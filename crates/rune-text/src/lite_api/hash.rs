@@ -291,7 +291,7 @@ impl Source {
     }
 
     pub fn sort_dedup_replacements(reps: &mut Vec<(u32, u32, String)>) {
-        reps.sort_by_key(|(s, e, _)| (*s, *e));
+        rune_core::sort::sort_by_u64_key_stable(reps, |&(s, e, _)| (u64::from(s) << 32) | u64::from(e));
         reps.dedup_by_key(|(s, e, _)| (*s, *e));
     }
 

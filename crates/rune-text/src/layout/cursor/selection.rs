@@ -187,7 +187,7 @@ fn finish_line_intervals(
 ) {
     // Unstable is exact here: intervals with bit-equal `x0` merge into one by commutative
     // max/min whichever comes first, so their relative order never changes the boxes.
-    intervals.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+    rune_core::sort::small_sort_unstable_by(intervals, |p, q| p.0.total_cmp(&q.0).is_lt());
     // Merge in place: `dedup_by` hands each interval with the last one kept, which absorbs it.
     intervals.dedup_by(|&mut (x0, x1, y0, y1), last| {
         let touches = x0 <= last.1 + 0.5;
@@ -337,7 +337,7 @@ impl CachedBoxLine {
             }
         });
         if !sorted {
-            clusters.sort_unstable_by_key(|&(bs, _, _)| bs);
+            rune_core::sort::small_sort_unstable_by(&mut clusters, |a, b| a.0 < b.0);
         }
         let mut replaced_images: Vec<(usize, usize, usize, f64, f64, f64, f64)> = Vec::new();
         for_each_pill_box_with_lookup(layout, line, true, pill_lookup, |ib, index, replaced_end| {
@@ -354,7 +354,7 @@ impl CachedBoxLine {
             }
         });
         if replaced_images.len() > 1 {
-            replaced_images.sort_unstable_by_key(|img| img.0);
+            rune_core::sort::small_sort_unstable_by(&mut replaced_images, |a, b| a.0 < b.0);
             let mut max_end = 0usize;
             for img in &mut replaced_images {
                 max_end = max_end.max(img.1);
@@ -510,7 +510,7 @@ pub(super) fn line_stops(line: &LineView<'_>, base_rtl: bool) -> Vec<(usize, f32
     // One logical-order pass (`(start, vis_idx)`) — skipped when already sorted (LTR lines) —
     // avoids separate `bytes` and `by_end` allocations/sorts on non-overlapping lines.
     if !clusters.is_sorted_by_key(|c| (c.start, c.vis_idx)) {
-        clusters.sort_unstable_by_key(|c| (c.start, c.vis_idx));
+        rune_core::sort::small_sort_unstable_by(&mut clusters, |a, b| (a.start, a.vis_idx) < (b.start, b.vis_idx));
     }
     let has_overlap = clusters.windows(2).any(|w| w[0].end > w[1].start);
 
@@ -520,7 +520,7 @@ pub(super) fn line_stops(line: &LineView<'_>, base_rtl: bool) -> Vec<(usize, f32
             bytes.push(c.start);
             bytes.push(c.end);
         }
-        bytes.sort_unstable();
+        rune_core::sort::sort_usize(&mut bytes);
         bytes.dedup();
         bytes.into_iter().map(|b| (b, primary_x_on_line(line, base_rtl, b))).collect()
     } else {
@@ -574,7 +574,7 @@ pub(super) fn line_stops(line: &LineView<'_>, base_rtl: bool) -> Vec<(usize, f32
         a.1.total_cmp(&b.1).then_with(|| if base_rtl { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) })
     };
     if !stops.is_sorted_by(|a, b| cmp_stop(a, b) != std::cmp::Ordering::Greater) {
-        stops.sort_unstable_by(cmp_stop);
+        rune_core::sort::small_sort_unstable_by(&mut stops, |a, b| cmp_stop(a, b).is_lt());
     }
     stops
 }

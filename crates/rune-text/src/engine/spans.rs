@@ -238,9 +238,9 @@ pub fn flatten_spans<'a, 's>(
     let mut styles = Vec::with_capacity(1 + override_spans.len());
     styles.push(default_span.clone());
     styles.extend(override_spans.iter().cloned());
-    scratch.boundaries.sort_unstable();
+    rune_core::sort::sort_usize(&mut scratch.boundaries);
     scratch.boundaries.dedup();
-    scratch.events.sort_unstable_by_key(|&(s, _, id)| (s, id));
+    rune_core::sort::small_sort_unstable_by(&mut scratch.events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
 
     scratch.char_style_indices.reserve(char_count);
     scratch.active.clear();

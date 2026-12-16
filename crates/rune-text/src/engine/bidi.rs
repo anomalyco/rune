@@ -399,7 +399,7 @@ impl BidiResolver {
         if self.bracket_pairs.len() == base_pairs { return; }
         let embed_dir = if (level & 1) != 0 { BidiClass::RightToLeft } else { BidiClass::LeftToRight };
         let pairs = &mut self.bracket_pairs[base_pairs..];
-        pairs.sort_unstable_by_key(|p| p.0);
+        rune_core::sort::small_sort_unstable_by(pairs, |a, b| a.0 < b.0);
         for pair in pairs {
             let mut pair_dir = BidiClass::OtherNeutral;
             for &ty in &types[(pair.0 + 1)..pair.1] {

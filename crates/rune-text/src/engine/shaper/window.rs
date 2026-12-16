@@ -227,7 +227,7 @@ pub(super) fn itemize_segments_into(
         }
     }
     if !box_splits.is_empty() {
-        box_splits.sort_unstable();
+        rune_core::sort::sort_usize(box_splits);
         box_splits.dedup();
         snap_sorted_offsets(
             &text[byte_range.clone()],

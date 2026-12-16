@@ -482,7 +482,7 @@ impl<T, P: Copy> IntervalIndex<T, P> {
         init_max: P, mut max_p: impl FnMut(P, P) -> P,
     ) -> Self {
         if !sorted {
-            entries.sort_unstable_by(|a, b| cmp(&a.0, &b.0));
+            rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| cmp(&a.0, &b.0).is_lt());
         }
         let mut cur_max = init_max;
         for (_, max_end) in &mut entries {

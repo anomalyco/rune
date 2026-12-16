@@ -474,7 +474,7 @@ impl TextSystem {
             Cow::Borrowed(spec.line_widgets)
         } else {
             let mut v = spec.line_widgets.to_vec();
-            v.sort_by_key(|w| w.at);
+            rune_core::sort::sort_by_u64_key_stable(&mut v, |w| u64::from(w.at));
             Cow::Owned(v)
         };
         let mut placed_widgets: Vec<PlacedLineWidget> = Vec::with_capacity(sorted_widgets.len());

@@ -337,7 +337,7 @@ fn materialize_font_tables<'a>(
         });
     }
     // Tags are unique per font (`mod.rs` rejects duplicate tags), so the unstable sort matches.
-    out.sort_unstable_by_key(|t| t.tag);
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a.tag < b.tag);
     Ok(out)
 }
 

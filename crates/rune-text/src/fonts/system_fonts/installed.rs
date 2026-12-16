@@ -519,8 +519,8 @@ pub(super) fn finalize(raw: Vec<RawFamily>) -> Vec<InstalledFamily> {
 
     // Case-insensitive duplicates merge above, so every lowercase key is unique and the order is
     // total: unstable is exact.
-    entries.sort_unstable_by(|(a_low, a), (b_low, b)| {
-        a_low.cmp(b_low).then_with(|| a.name.cmp(&b.name))
+    rune_core::sort::small_sort_unstable_by(&mut entries, |(a_low, a), (b_low, b)| {
+        a_low.cmp(b_low).then_with(|| a.name.cmp(&b.name)).is_lt()
     });
     entries.into_iter().map(|(_, family)| family).collect()
 }

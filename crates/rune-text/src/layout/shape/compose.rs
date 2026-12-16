@@ -139,9 +139,9 @@ impl SpanArena {
         if events.is_empty() {
             return Vec::new();
         }
-        cuts.sort_unstable();
+        rune_core::sort::sort_usize(&mut cuts);
         cuts.dedup();
-        events.sort_unstable_by_key(|&(s, _, idx)| (s, idx));
+        rune_core::sort::small_sort_unstable_by(&mut events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
 
         let mut active: Vec<(usize, usize)> = Vec::new();
         let mut ev_cursor = 0usize;
@@ -272,7 +272,7 @@ pub(super) fn push_inline_boxes(
         }
     }
     out.extend_from_slice(&scratch.placed_boxes);
-    out.sort_by_key(|b| b.index);
+    rune_core::sort::sort_by_u64_key_stable(out, |b| b.index as u64);
 }
 
 /// Computes the default OpenType feature list for a paragraph matching

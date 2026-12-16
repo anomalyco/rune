@@ -24,7 +24,10 @@ pub(crate) fn hidden_axes(font: &FontRef<'_>, weight: f32) -> Vec<crate::engine:
     }
     // Of instances at one weight (SF's grades), the one nearest the hidden defaults.
     let off_default = |v: &[f32]| hidden.iter().zip(v).map(|(&i, x)| (x - axes[i].1).abs()).sum::<f32>();
-    points.sort_by(|a, b| a.0.total_cmp(&b.0).then(off_default(&a.1).total_cmp(&off_default(&b.1))));
+    rune_core::sort::sort_by_u64_key_stable(&mut points, |p| {
+        (u64::from(rune_core::sort::f32_sort_key(p.0)) << 32)
+            | u64::from(rune_core::sort::f32_sort_key(off_default(&p.1)))
+    });
     points.dedup_by(|b, a| a.0 == b.0);
     let (Some(first), Some(last)) = (points.first(), points.last()) else { return Vec::new() };
     let values: Vec<f32> = if weight <= first.0 {

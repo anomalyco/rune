@@ -294,7 +294,7 @@ impl TextSystem {
                     .map(|s| (s.start as usize).min(len)..(s.end as usize).min(len))
                     .filter(|r| !r.is_empty()),
             );
-            mono_ranges.sort_unstable_by_key(|r| r.start);
+            rune_core::sort::small_sort_unstable_by(mono_ranges, |a, b| a.start < b.start);
 
             for (script_range, tag) in script_runs {
                 cuts.clear();
@@ -317,7 +317,7 @@ impl TextSystem {
                         cuts.push(re.min(script_range.end));
                     }
                 }
-                cuts.sort_unstable();
+                rune_core::sort::sort_usize(cuts);
                 cuts.dedup();
                 for w in cuts.windows(2) {
                     let (a, b) = (w[0], w[1]);

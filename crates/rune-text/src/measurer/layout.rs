@@ -347,7 +347,7 @@ impl CustomTextLayout {
             if intervals.is_empty() {
                 continue;
             }
-            intervals.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+            rune_core::sort::small_sort_unstable_by(&mut intervals, |p, q| p.0.total_cmp(&q.0).is_lt());
             intervals.dedup_by(|&mut (x0, x1), last| {
                 let touches = x0 <= last.1 + 1e-3
                     || (x0 <= last.1 + 0.5

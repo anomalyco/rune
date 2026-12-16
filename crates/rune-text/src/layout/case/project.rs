@@ -109,7 +109,7 @@ pub(super) fn push_cased_gap(
             cuts.push(e);
         }
     }
-    cuts.sort_unstable();
+    rune_core::sort::sort_usize(&mut cuts);
     cuts.dedup();
     let mut run: Option<(usize, usize, Option<TextCase>)> = None;
     for w in cuts.windows(2) {

@@ -510,8 +510,8 @@ fn bands_into_with_scratch(
     texels.resize(1 + r, [0; 4]);
     for (b, bucket) in active.iter_mut().enumerate() {
         if bucket.len() > SORT_MIN {
-            bucket.sort_unstable_by(|&a, &c| {
-                elements[c].x_max().total_cmp(&elements[a].x_max()).then_with(|| a.cmp(&c))
+            rune_core::sort::small_sort_unstable_by(bucket, |&a, &c| {
+                elements[c].x_max().total_cmp(&elements[a].x_max()).then_with(|| a.cmp(&c)).is_lt()
             });
         }
         texels[1 + b] = [texels.len() as u32, bucket.len() as u32, 0, 0];

@@ -488,7 +488,7 @@ impl TextSystem {
                 .drain(..)
                 .partition(|f| WINDOWS_TEXT_SYMBOLS.contains(f));
             // Stable and keyed once per family, not once per comparison.
-            text.sort_by_cached_key(|f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f));
+            rune_core::sort::sort_by_u64_key_stable(&mut text, |f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f).map_or(0, |i| i as u64 + 1));
             self.symbol_families = text.into_iter().chain(rest).collect();
         }
         if !entries.is_empty() {

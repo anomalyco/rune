@@ -316,11 +316,12 @@ impl WrapStage {
         self.staged.normalize(max_bytes.saturating_sub(fixed_live), fixed_live);
         if self.runs.len() > 1 {
             if !self.runs.is_sorted_by_key(|d| d.raw_start) {
-                self.runs.sort_unstable_by(|a, b| {
+                rune_core::sort::small_sort_unstable_by(&mut self.runs, |a, b| {
                     a.raw_start
                         .cmp(&b.raw_start)
                         .then_with(|| a.raw_end.cmp(&b.raw_end))
                         .then_with(|| a.pre_lines_hash.cmp(&b.pre_lines_hash))
+                        .is_lt()
                 });
             }
             let mut w = 0usize;
