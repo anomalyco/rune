@@ -19,6 +19,7 @@ impl Default for Store {
             #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
             pinned: Default::default(),
             layer_blur: Default::default(),
+            blur_atlas: Default::default(),
             backdrop_blur_base: Default::default(),
             backdrop_composite_base: Default::default(),
             backdrop_composite_pipelines: Default::default(),
@@ -79,6 +80,7 @@ impl Store {
             .saturating_add(list_bytes(&self.lcd_atlas_shaders))
             .saturating_add(list_bytes(&self.lcd_pipelines))
             .saturating_add(list_bytes(&self.layer_blur))
+            .saturating_add(list_bytes(&self.blur_atlas))
             .saturating_add(list_bytes(&self.backdrop_blur_base))
             .saturating_add(list_bytes(&self.backdrop_composite_base))
             .saturating_add(list_bytes(&self.backdrop_composite_pipelines))
@@ -125,6 +127,7 @@ impl Store {
                 .map(|(_, v)| 1 + usize::from(v.atlas.is_some()))
                 .sum::<usize>()
             + self.layer_blur.entries.len() * 5
+            + self.blur_atlas.entries.iter().map(|(_, ba)| ba.pipeline_count()).sum::<usize>()
             + self.backdrop_blur_base.entries.len() * 2
             + self.backdrop_composite_pipelines.entries.len() * 3
             + self.backdrop_blit.entries.len()
@@ -186,6 +189,7 @@ impl Store {
 
         let layouts = self.ubers.entries.len() * 2
             + self.layer_blur.entries.len()
+            + self.blur_atlas.entries.len() * 3
             + self.backdrop_blur_base.entries.len() * 2
             + self.backdrop_composite_base.entries.len()
             + usize::from(self.backdrop_blit_base.is_some()) * 2
@@ -196,6 +200,7 @@ impl Store {
             + usize::from(self.element_shader_base.is_some()) * 2;
 
         let samplers = self.layer_blur.entries.len()
+            + self.blur_atlas.entries.len()
             + self.backdrop_blur_base.entries.len()
             + usize::from(self.element_shader_base.is_some());
 

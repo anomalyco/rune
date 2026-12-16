@@ -234,6 +234,7 @@ struct Store {
     #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
     pinned: BoundedList<(rune_gpu::TextureFormat, bool), Vec<Option<rune_gpu::RenderPipeline>>>,
     layer_blur: BoundedList<(rune_gpu::TextureFormat, bool), layer_blur::Pipeline>,
+    blur_atlas: BoundedList<(UberKey, rune_gpu::TextureFormat, rune_gpu::TextureFormat), crate::layers::blur_atlas::BlurAtlasPipelines>,
     backdrop_blur_base: BoundedList<(rune_gpu::TextureFormat, bool), BackdropBlurBase>,
     backdrop_composite_base: BoundedList<(UberKey, bool), BackdropCompositeBase>,
     backdrop_composite_pipelines: BoundedList<(UberKey, rune_gpu::TextureFormat, bool), BackdropCompositePipelines>,
@@ -341,6 +342,7 @@ cached_pipelines! {
     #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
     pinned: get_pinned / put_pinned (format: rune_gpu::TextureFormat, precompiled: bool) -> Vec<Option<rune_gpu::RenderPipeline>>;
     layer_blur: get_layer_blur / put_layer_blur (format: rune_gpu::TextureFormat, precompiled: bool) -> layer_blur::Pipeline;
+    blur_atlas: get_blur_atlas / put_blur_atlas (uber: UberKey, layer_format: rune_gpu::TextureFormat, surface_format: rune_gpu::TextureFormat) -> crate::layers::blur_atlas::BlurAtlasPipelines;
     backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (format: rune_gpu::TextureFormat, precompiled: bool) -> BackdropBlurBase;
     backdrop_composite_base: get_backdrop_composite_base / put_backdrop_composite_base (uber: UberKey, precompiled: bool) -> BackdropCompositeBase;
     backdrop_composite_pipelines: get_backdrop_composite_pipeline / put_backdrop_composite_pipeline (uber: UberKey, format: rune_gpu::TextureFormat, precompiled: bool) -> BackdropCompositePipelines;

@@ -431,6 +431,7 @@ impl Browser {
         {
             self.webgl_restoring = true;
             let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
+            let prewarm_effects = self.prewarm_effects;
             let (pending, proxy, shared) = (
                 self.pending.clone(),
                 self.proxy.clone(),
@@ -439,7 +440,7 @@ impl Browser {
             wasm_bindgen_futures::spawn_local(async move {
                 let result =
                     gpu::try_webgl2(&canvas, features, &shared.quitting, reject_software).await;
-                deliver_gpu(result, canvas_now, srgb_blend, pending, proxy, shared, false).await;
+                deliver_gpu(result, canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, false).await;
             });
         }
         #[cfg(not(feature = "webgl"))]

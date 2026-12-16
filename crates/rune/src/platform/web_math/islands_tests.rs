@@ -66,6 +66,7 @@ fn make_pair(poll: Option<fn(&mut CounterState, f64, &mut crate::Tx) -> bool>) -
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
+        prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let primary = SharedIslandRuntime::from_primary(
         rt,
@@ -289,6 +290,7 @@ fn shared_web_island_exposes_canvas_id_as_window_key() {
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
+        prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let mut primary = SharedIslandRuntime::from_primary(
         rt,
@@ -405,6 +407,7 @@ fn local_only_handler_el_poll_update_and_focus_in_island_a_do_not_dirty_island_b
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
+        prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let mut island_a = SharedIslandRuntime::from_primary(
         rt,
@@ -561,6 +564,7 @@ fn shared_island_and_primary_both_run_on_frame_drawn_with_independent_trees_and_
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
+        prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let mut primary = SharedIslandRuntime::from_primary(
         rt,

@@ -224,6 +224,7 @@ impl Renderer {
     /// Validates `BlurAtlasPipelines` in its own error scope so refusal falls back to own-target
     /// `layer_blur::Pipeline` without poisoning `Feature::LayerBlur`.
     pub(crate) fn run_blur_atlas_breaker(&mut self, device: &rune_gpu::Device, event: Event) {
+        let was_working = self.breakers.blur_atlas.working();
         let mut queue: std::collections::VecDeque<Effect> = self.breakers.step_blur_atlas(event).into_iter().collect();
         while let Some(effect) = queue.pop_front() {
             match effect {
@@ -249,6 +250,24 @@ impl Renderer {
                 Effect::Report(why) => report_blur_atlas(device, &why),
             }
         }
+        if !was_working && self.breakers.blur_atlas.working() {
+            self.cache_validated_blur_atlas_pipelines(device);
+        }
+    }
+
+    /// Publishes validated `BlurAtlasPipelines` into `DevicePipelineCache` only after the GPU
+    /// error scope confirms zero errors (`Verdict::Now(None)` / `Event::Answered { error: None }`).
+    fn cache_validated_blur_atlas_pipelines(&self, device: &rune_gpu::Device) {
+        let Some(ba) = self.layers.blur_atlas.pipelines.as_ref() else { return };
+        let layer_fmt = self.layer_format();
+        let main_fmt = self.format;
+        if let Some(c) = super::pipelines::cache::for_device(device)
+            && c.get_blur_atlas(self.uber_key, layer_fmt, main_fmt).is_none()
+        {
+            let mut to_cache = ba.clone();
+            to_cache.drop_shader_modules();
+            c.put_blur_atlas(self.uber_key, layer_fmt, main_fmt, to_cache);
+        }
     }
 
     fn build_blur_atlas_pipelines(&mut self, device: &rune_gpu::Device) {
@@ -271,6 +290,13 @@ impl Renderer {
         let main_fmt = self.format;
         let blur_fmt = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_fmt };
         let comp_main = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { main_fmt };
+        if !refused
+            && self.layers.blur_atlas.pipelines.is_none()
+            && let Some(cached) = super::pipelines::cache::for_device(device)
+                .and_then(|c| c.get_blur_atlas(self.uber_key, layer_fmt, main_fmt))
+        {
+            self.layers.blur_atlas.pipelines = Some(cached);
+        }
         let cache = self
             .layers
             .blur_atlas

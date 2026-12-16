@@ -324,6 +324,7 @@ impl Browser {
         };
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
         let transparent = self.transparent;
+        let prewarm_effects = self.prewarm_effects;
         let probe_target = self.webgpu_probe_target(&window, Some(size), srgb_blend);
         let (pending, proxy, shared) = (
             self.pending_webgpu_recovery.clone(),
@@ -341,7 +342,7 @@ impl Browser {
                 Ok((gpu, surface)) => {
                     let renderer = if let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb_blend, transparent)
                     {
-                        let warmed = pipelines::warm(&gpu.device, format).await;
+                        let warmed = pipelines::warm(&gpu.device, format, prewarm_effects, &shared).await;
                         if warmed.is_some() {
                             crate::marks::mark("web.gpu.warmed");
                         }

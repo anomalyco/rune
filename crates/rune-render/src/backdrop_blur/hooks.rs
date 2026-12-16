@@ -34,7 +34,7 @@ pub(crate) struct BackdropBlurHooks {
     pub(crate) give_back: fn(&mut BackdropBlur),
     pub(crate) drop_shader_module: fn(&mut BackdropBlur),
     pub(crate) warm_backdrop_blur_pipelines: fn(&mut Renderer, &rune_gpu::Device, bool),
-    pub(crate) prewarm_backdrop_blur_for_cache: fn(&mut Renderer, &rune_gpu::Device),
+    pub(crate) prewarm_backdrop_blur_for_cache: fn(&crate::effect_warm::WebEffectWarmContext, &rune_gpu::Device),
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) build_warmed_for_worker: fn(
         &rune_gpu::Device,
@@ -75,7 +75,7 @@ fn register_backdrop_blur_cold() {
             give_back: BackdropBlur::give_back,
             drop_shader_module: BackdropBlur::drop_shader_module,
             warm_backdrop_blur_pipelines: Renderer::warm_backdrop_blur_pipelines_impl,
-            prewarm_backdrop_blur_for_cache: Renderer::prewarm_backdrop_blur_for_cache_impl,
+            prewarm_backdrop_blur_for_cache: crate::effect_warm::WebEffectWarmContext::prewarm_backdrop_blur_impl,
             #[cfg(not(target_arch = "wasm32"))]
             build_warmed_for_worker: crate::effect_warm::worker::build_backdrop_blur_impl,
         })
