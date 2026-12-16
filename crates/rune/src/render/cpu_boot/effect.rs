@@ -345,7 +345,7 @@ impl CpuEffectSite<'_> {
             let py = self.origin[1] + y as f32 + 0.5;
             for x in sx..sx + sw {
                 let p = [self.origin[0] + x as f32 + 0.5, py];
-                let c = shade::boxes(&fb, Kind::Rect, p);
+                let c = shade::boxes(&fb, Kind::Rect, p, false, self.srgb_blend);
                 if c == [0.0; 4] {
                     continue;
                 }

@@ -280,6 +280,11 @@ impl<'a> Scene<'a> {
         self
     }
 
+    #[doc(hidden)]
+    pub fn dither(self, _on: bool) -> Self {
+        self
+    }
+
     pub fn font_smoothing(self, _mode: FontSmoothing) -> Self {
         self
     }

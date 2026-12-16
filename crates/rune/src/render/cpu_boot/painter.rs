@@ -383,14 +383,15 @@ impl CpuPainter {
             return Ok(p);
         }
         if let Some(why) = scene.blocking_needs_gpu() { return Err(why); }
+        let dither_changed = self.flags.is_some_and(|f| f.dither != scene.dither);
         self.flags = Some(scene.flags());
         let wide = Threads { pool: &self.pool, extra: self.pool.threads() - 1 };
         self.spare_bins.refill_with_cache(scene, &mut self.bins_scratch, Some((&mut self.layer_cache, &mut self.image_stamps, &wide)));
         let binned = crate::time::now();
         damage::hashes(scene, &self.spare_bins, &mut self.each, &mut self.next, &mut self.flats, &mut self.image_stamps, &wide);
         self.peak_flats = self.peak_flats.max(self.flats.len());
-        // Pixels stay where they were only in rows as far apart as before.
-        if self.stride != target.stride { self.hashes.clear(); }
+        // Pixels stay where they were only in rows as far apart as before (and with the same dither flag).
+        if self.stride != target.stride || dither_changed { self.hashes.clear(); }
         self.dirty.clear();
         let all = self.hashes.is_empty();
         let resized = self.size != scene.size;

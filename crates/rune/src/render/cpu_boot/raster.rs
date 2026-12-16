@@ -349,6 +349,9 @@ impl Painter<'_, '_> {
     }
 
     #[inline]
+    fn dither_on(&self) -> bool { self.scene.dither && self.depth == 0 }
+
+    #[inline]
     fn slot(&self, x: u32, y: u32) -> usize { ((y - self.tile[1]) * TILE_W + (x - self.tile[0])) as usize }
 
     /// Blends premultiplied `c` into pixel `(x, y)` of whatever is being drawn into.
@@ -481,6 +484,8 @@ impl Painter<'_, '_> {
     /// row where the clip is whole or vertically faded with constant row alpha.
     fn shaded(&mut self, i: &Instance, kind: Kind, r: [u32; 4], clip: &Clip, solid: Option<Solid>) {
         let gradient_row = kind == Kind::Gradient && i.params[0] <= 0.0;
+        let (dither, srgb_blend) = (self.dither_on(), self.scene.srgb_blend);
+        let dither_grad_span = gradient_row && dither && i.fill != i.uv;
         let segs = self.segments(r, solid, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             if seg.vis.is_empty() { continue; }
@@ -499,9 +504,19 @@ impl Painter<'_, '_> {
                 if kind == Kind::Radial {
                     // A gradient's colour moves along the span; only its coverage is whole there.
                     for x in ia.max(va)..ib.min(vb) {
-                        let c = shade::radial(i, [x as f32 + 0.5, py], true);
+                        let c = shade::radial(i, [x as f32 + 0.5, py], true, dither, srgb_blend);
                         if c != [0.0; 4] {
                             self.put(x, y, if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) });
+                        }
+                    }
+                } else if dither_grad_span {
+                    let (sa, sb) = (ia.max(va), ib.min(vb));
+                    if sb > sa {
+                        self.stats.span_px += u64::from(sb - sa);
+                        let local_y = py - i.rect[1];
+                        for x in sa..sb {
+                            let d = rune_paint::dither::dither_gradient(c, i.fill, i.uv, [x as f32 + 0.5 - i.rect[0], local_y], srgb_blend);
+                            if d != [0.0; 4] { self.put(x, y, if row_alpha == 1.0 { d } else { d.map(|v| v * row_alpha) }); }
                         }
                     }
                 } else {
@@ -565,7 +580,7 @@ impl Painter<'_, '_> {
     #[inline]
     fn pixel(&mut self, i: &Instance, kind: Kind, clip: &Clip, whole: (f32, f32), row_alpha: f32, x: u32, y: u32) {
         let p = [x as f32 + 0.5, y as f32 + 0.5];
-        let c = shade::boxes(i, kind, p);
+        let c = shade::boxes(i, kind, p, self.dither_on(), self.scene.srgb_blend);
         if c == [0.0; 4] { return; }
         let a = if p[0] >= whole.0 && p[0] <= whole.1 { row_alpha } else { clip.alpha(p) };
         self.stats.shaded_px += 1;

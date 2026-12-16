@@ -598,7 +598,7 @@ fn same(
         return if marker {
             layer_same(bins, prev, n, m, 0, 0) && layer_covers(scene, bins, n, both, dx, dy)
         } else {
-            flat_over(a, both) || (dx == 0 && rows_alike(a, both)) || (dy == 0 && cols_alike(a, both))
+            flat_over(a, both) || (dx == 0 && rows_alike(a, both, scene.dither)) || (dy == 0 && cols_alike(a, both))
         };
     }
     if !moved_by(a, b, dx, dy) { return false; }
@@ -711,13 +711,13 @@ fn corner_reach(i: &Instance) -> f32 {
 /// Whether an instance in place draws every row of `r` alike: a box or a shadow whose rows
 /// there are all in its straight middle, far enough from its top and bottom edges and corners
 /// that what it draws depends on x alone, inside a clip that cuts them alike.
-fn rows_alike(i: &Instance, r: [f32; 4]) -> bool {
+pub(super) fn rows_alike(i: &Instance, r: [f32; 4], dither: bool) -> bool {
     let (top, bottom) = (r[1] + 0.5, r[3] - 0.5);
     let middle = |margin: f32| top >= i.rect[1] + margin && bottom <= i.rect[1] + i.rect[3] - margin;
     let reach = corner_reach(i);
     let alike = match i.kind() {
         Some(Kind::Rect) => i.uv[2] >= 0.0 && !has_sides(i) && !is_slanted(i) && middle(reach + 4.0 * (i.params[0].max(0.0) + i.params[2].max(shader_consts::SOFT_MIN)) + 4.0),
-        Some(Kind::Shadow) => i.uv[2] <= 0.0 && middle(reach + shader_consts::SHADOW_INSIDE_SIGMA * i.params[2].max(shader_consts::SHADOW_MIN_SIGMA) + 1.0),
+        Some(Kind::Shadow) => !(dither && i.params[2] > 0.5 && i.fill[3] > 0.0) && i.uv[2] <= 0.0 && middle(reach + shader_consts::SHADOW_INSIDE_SIGMA * i.params[2].max(shader_consts::SHADOW_MIN_SIGMA) + 1.0),
         Some(
             Kind::Glyph | Kind::Inset | Kind::Gradient | Kind::Segment | Kind::Triangle
             | Kind::Image | Kind::Layer | Kind::LayerEnd | Kind::Dashed | Kind::Radial

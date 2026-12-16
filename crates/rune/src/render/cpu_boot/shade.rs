@@ -15,6 +15,8 @@ pub(super) use image_sample::{
 };
 pub(super) use shadow::{SHADOW_INSIDE, inset_shadow_row, shadow_cov, shadow_row};
 
+use rune_paint::dither::{dither_alpha, dither_gradient};
+
 use crate::render::instance::shader_consts;
 use crate::render::{CONTINUOUS_K, Instance, Kind};
 
@@ -377,12 +379,13 @@ pub(super) fn has_sides(i: &Instance) -> bool {
 /// The colour (premultiplied, before the clip) of one of the box kinds (`KIND_RECT`,
 /// `KIND_SHADOW`, `KIND_INSET`, `KIND_GRADIENT`, `KIND_SEGMENT`, `KIND_TRIANGLE`, `KIND_DASHED`,
 /// `KIND_RADIAL`) at pixel centre `p`: the `fs` branch for its kind.
-pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
+pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2], dither: bool, srgb_blend: bool) -> [f32; 4] {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
     let center = [i.rect[0] + half[0], i.rect[1] + half[1]];
+    let local = [p[0] - i.rect[0], p[1] - i.rect[1]];
     let q = [p[0] - center[0], p[1] - center[1]];
     let soft = i.params[2].max(shader_consts::SOFT_MIN);
-    let t_y = || clamp01((p[1] - i.rect[1]) / i.rect[3].max(1.0));
+    let t_y = || clamp01(local[1] / i.rect[3].max(1.0));
     match kind {
         Kind::Rect => {
             let slanted = is_slanted(i);
@@ -416,7 +419,7 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
         Kind::Shadow => {
             let sigma = i.params[2].max(shader_consts::SHADOW_MIN_SIGMA);
             let cov = shadow::shadow(q, half, sigma, shadow::shadow_radii(i, half));
-            shadow::shadow_cutout(i, p, cov)
+            shadow::shadow_cutout(i, p, cov, dither)
         }
         Kind::Inset => {
             let spread = i.params[0];
@@ -437,16 +440,19 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
                     i.radii.map(|r| (r.abs() - spread).min(m).max(0.0)),
                 )
             };
-            scale4(i.fill, box_cov(q, half, i.radii) * (1.0 - clamp01(lit)))
+            let c = scale4(i.fill, box_cov(q, half, i.radii) * (1.0 - clamp01(lit)));
+            if dither && i.params[2] >= shader_consts::INSET_SHARP_SIGMA { dither_alpha(c, local) } else { c }
         }
         Kind::Gradient => {
             let d = sd_rounded(q, half, i.radii);
             let t = t_y();
             let bw = i.params[0];
             if bw > 0.0 {
+                let raw = mix4(i.border, i.uv, t);
+                let edge = if dither { dither_gradient(raw, i.border, i.uv, local, srgb_blend) } else { raw };
                 border_over(
                     i.fill,
-                    mix4(i.border, i.uv, t),
+                    edge,
                     d,
                     d + bw,
                     soft,
@@ -455,7 +461,9 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
                     i.radii != [0.0; 4],
                 )
             } else {
-                scale4(mix4(i.fill, i.uv, t), clamp01(0.5 - d / (soft * 2.0)))
+                let raw = mix4(i.fill, i.uv, t);
+                let col = if dither { dither_gradient(raw, i.fill, i.uv, local, srgb_blend) } else { raw };
+                scale4(col, clamp01(0.5 - d / (soft * 2.0)))
             }
         }
         Kind::Segment => scale4(
@@ -479,7 +487,6 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
             ),
         ),
         Kind::Dashed if i.uv[3] > 0.5 => {
-            let local = [p[0] - i.rect[0], p[1] - i.rect[1]];
             scale4(
                 i.fill,
                 deco_line_cov(local, [i.rect[2], i.rect[3]], i.params[0], i.uv),
@@ -492,18 +499,12 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
             if ring == 0.0 {
                 return [0.0; 4];
             }
-            let (s, total) = ring_arc(
-                [p[0] - i.rect[0], p[1] - i.rect[1]],
-                [i.rect[2], i.rect[3]],
-                i.radii,
-                bw,
-            );
-            scale4(
-                mix4(i.fill, i.border, t_y()),
-                ring * dash_cov(s, total, [i.uv[0], i.uv[1], i.uv[2]]),
-            )
+            let (s, total) = ring_arc(local, [i.rect[2], i.rect[3]], i.radii, bw);
+            let raw = mix4(i.fill, i.border, t_y());
+            let col = if dither { dither_gradient(raw, i.fill, i.border, local, srgb_blend) } else { raw };
+            scale4(col, ring * dash_cov(s, total, [i.uv[0], i.uv[1], i.uv[2]]))
         }
-        Kind::Radial => radial(i, p, false),
+        Kind::Radial => radial(i, p, false, dither, srgb_blend),
         Kind::Glyph
         | Kind::Image
         | Kind::Layer
@@ -515,7 +516,7 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
 
 /// `KIND_RADIAL` at `p`: a radial, conic or angled linear stop segment. `inside` says `p` is where the
 /// rounded rect covers the pixel whole, so its distance needn't be taken (its coverage is 1).
-pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
+pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool, dither: bool, srgb_blend: bool) -> [f32; 4] {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
     let q = [p[0] - (i.rect[0] + half[0]), p[1] - (i.rect[1] + half[1])];
     let soft = i.params[2].max(shader_consts::SOFT_MIN);
@@ -571,7 +572,9 @@ pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
     } else {
         clamp01((t - t0) / (t1 - t0))
     };
-    scale4(mix4(i.fill, i.border, u), cov)
+    let raw = mix4(i.fill, i.border, u);
+    let col = if dither { dither_gradient(raw, i.fill, i.border, [p[0] - i.rect[0], p[1] - i.rect[1]], srgb_blend) } else { raw };
+    scale4(col, cov)
 }
 
 /// Whether row `py`, from pixel centre `x0` to `x1`, is all outside a linear `KIND_RADIAL`

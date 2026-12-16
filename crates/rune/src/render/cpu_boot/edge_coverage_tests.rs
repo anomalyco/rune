@@ -114,7 +114,7 @@ fn ref_paint_top(instances: &[Instance], size: (u32, u32), clear: [f32; 4]) -> V
             let py = y as f32 + 0.5;
             for x in b[0] as u32..b[2] as u32 {
                 let px = x as f32 + 0.5;
-                let col = shade::boxes(i, kind, [px, py]);
+                let col = shade::boxes(i, kind, [px, py], false, true);
                 if col == [0.0; 4] {
                     continue;
                 }
@@ -156,7 +156,7 @@ fn ref_paint_in_layer(
             let py = y as f32 + 0.5;
             for x in b[0] as u32..b[2] as u32 {
                 let px = x as f32 + 0.5;
-                let col = shade::boxes(i, kind, [px, py]);
+                let col = shade::boxes(i, kind, [px, py], false, true);
                 if col == [0.0; 4] {
                     continue;
                 }

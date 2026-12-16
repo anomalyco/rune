@@ -173,7 +173,7 @@ fn vertical_scroll_fade_spans_match_scalar_oracle_and_preserve_non_occlusion() {
         for y in 0..size.1 {
             for x in 0..size.0 {
                 let p = [x as f32 + 0.5, y as f32 + 0.5];
-                let c = shade::boxes(inst, kind, p);
+                let c = shade::boxes(inst, kind, p, false, true);
                 if c == [0.0; 4] { continue; }
                 let a = clip.alpha(p);
                 if a > 0.0 {

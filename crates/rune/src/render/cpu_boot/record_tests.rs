@@ -89,6 +89,7 @@ fn round_trip_preserves_valid_playback_and_inactive_image_gaps() {
         effects_unchanged: false,
         cpu_effects: false,
         degraded: false,
+        dither: false,
     };
 
     let encoded = encode(&scene);
@@ -370,6 +371,7 @@ fn encode_handles_extreme_image_width_without_overflow_and_decode_rejects_it() {
         effects_unchanged: false,
         cpu_effects: false,
         degraded: false,
+        dither: false,
     };
     let encoded = encode(&scene);
     assert!(Recording::decode(&encoded).is_none());

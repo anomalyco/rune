@@ -10,6 +10,7 @@
 #![deny(unsafe_code)]
 
 mod bounds;
+pub mod dither;
 mod f16;
 mod homography;
 mod instance;
@@ -20,6 +21,10 @@ pub mod shader_consts;
 pub use bounds::{
     LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, turned_bounds,
     unturn_point_2x3,
+};
+pub use dither::{
+    DITHER_ZERO_GATE, GRADIENT_ALPHA_DITHER, GRADIENT_RGB_DITHER, SHADOW_ALPHA_DITHER,
+    can_skip_dithered_alpha_8bit, dither_alpha, dither_gradient, grain, pcg2d, zero_gate,
 };
 pub use f16::{f16_bits_to_f32, f32_to_f16_bits};
 pub use homography::{
@@ -38,6 +43,8 @@ pub use layer::{ClipCurve, LayerSpec, MAX_LAYER_BLUR_SIGMA, layer_blur_sigma};
 pub use place::Points;
 pub use rune_core::{Blend, BlendMode, Color};
 
+#[cfg(test)]
+mod dither_tests;
 #[cfg(test)]
 mod f16_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]

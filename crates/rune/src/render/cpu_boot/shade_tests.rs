@@ -81,8 +81,8 @@ fn mixed_corner_shadow_is_mirror_symmetric() {
     let right_tail = outer_shadow(rect, [12.0, 4.0, 12.0, 12.0], 2.5);
     for dy in [-18.0f32, -15.0, -12.0, 0.0, 12.0, 15.0, 18.0] {
         for dx in [-43.0f32, -39.0, -35.0, -20.0, 0.0, 20.0, 35.0, 39.0, 43.0] {
-            let a = boxes(&left_tail, Kind::Shadow, [cx + dx, cy + dy])[3];
-            let b = boxes(&right_tail, Kind::Shadow, [cx - dx, cy + dy])[3];
+            let a = boxes(&left_tail, Kind::Shadow, [cx + dx, cy + dy], false, true)[3];
+            let b = boxes(&right_tail, Kind::Shadow, [cx - dx, cy + dy], false, true)[3];
             assert!(
                 (a - b).abs() <= 1e-5,
                 "outer shadow not mirror-symmetric at offset ({dx}, {dy}): left_tail={a}, mirrored right_tail={b}",
@@ -90,8 +90,8 @@ fn mixed_corner_shadow_is_mirror_symmetric() {
         }
     }
     // Just outside the tight 4 px top-left corner must be darker than outside the 12 px top-right corner.
-    let near_small = boxes(&left_tail, Kind::Shadow, [cx - 38.0, cy - 14.0])[3];
-    let near_large = boxes(&left_tail, Kind::Shadow, [cx + 38.0, cy - 14.0])[3];
+    let near_small = boxes(&left_tail, Kind::Shadow, [cx - 38.0, cy - 14.0], false, true)[3];
+    let near_large = boxes(&left_tail, Kind::Shadow, [cx + 38.0, cy - 14.0], false, true)[3];
     assert!(
         near_small > near_large + 0.2,
         "tight corner must cast a fuller shadow than rounded corner: small={near_small}, large={near_large}",
@@ -102,8 +102,8 @@ fn mixed_corner_shadow_is_mirror_symmetric() {
     let inset_right = inset_shadow(rect, [12.0, 4.0, 12.0, 12.0], 2.0, 2.5, [0.0, 2.0]);
     for dy in [-14.0f32, -10.0, 0.0, 10.0, 14.0] {
         for dx in [-36.0f32, -32.0, -20.0, 0.0, 20.0, 32.0, 36.0] {
-            let a = boxes(&inset_left, Kind::Inset, [cx + dx, cy + dy])[3];
-            let b = boxes(&inset_right, Kind::Inset, [cx - dx, cy + dy])[3];
+            let a = boxes(&inset_left, Kind::Inset, [cx + dx, cy + dy], false, true)[3];
+            let b = boxes(&inset_right, Kind::Inset, [cx - dx, cy + dy], false, true)[3];
             assert!(
                 (a - b).abs() <= 1e-5,
                 "inset shadow not mirror-symmetric at offset ({dx}, {dy}): inset_left={a}, mirrored inset_right={b}",
@@ -133,7 +133,7 @@ fn mixed_corner_shadow_matches_gaussian_blur_reference() {
             for out in [1.0f32, 2.0, 4.0] {
                 let d = r * (1.0 - diag) - out * diag;
                 let p = [sx * (half[0] - d), sy * (half[1] - d)];
-                let got = boxes(&inst, Kind::Shadow, [cx + p[0], cy + p[1]])[3];
+                let got = boxes(&inst, Kind::Shadow, [cx + p[0], cy + p[1]], false, true)[3];
                 let want = gaussian_blur_box(p, half, radii, sigma);
                 assert!(
                     (got - want).abs() <= 0.02,
@@ -166,8 +166,8 @@ fn shadow_row_matches_per_pixel_shadow_for_mixed_and_equal_corners() {
                 let px = x as f32 + 0.5;
                 let dx = px - cx;
                 let cov = if row.inside(dx) { SHADOW_INSIDE } else { row.sum(dx) };
-                let from_row = shadow_cov(inst, &row, px, cov);
-                let per_px = boxes(inst, Kind::Shadow, [px, py]);
+                let from_row = shadow_cov(inst, &row, px, cov, false);
+                let per_px = boxes(inst, Kind::Shadow, [px, py], false, true);
                 assert_eq!(
                     from_row.map(f32::to_bits),
                     per_px.map(f32::to_bits),

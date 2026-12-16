@@ -54,7 +54,7 @@ impl Painter<'_, '_> {
                             if h <= 0.0 {
                                 continue;
                             }
-                            let c = shade::boxes(leaf, Kind::Rect, [px, py]);
+                            let c = shade::boxes(leaf, Kind::Rect, [px, py], false, self.scene.srgb_blend);
                             if c == [0.0; 4] {
                                 continue;
                             }
