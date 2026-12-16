@@ -1,5 +1,5 @@
 //! Window descriptions shared by the native shell and deterministic headless selection.
-use crate::{App, AppSpec};
+use crate::app::{App, AppSpec};
 
 mod display;
 mod erased;
@@ -105,7 +105,7 @@ impl<S: 'static> WindowSpec<S> {
     }
     forward_app_builders! {
         /// Configure this window's frame, including headless traffic-light placement.
-        chrome(chrome: crate::Chrome);
+        chrome(chrome: crate::app::Chrome);
         /// This window draws its own titlebar, like `App::titlebar`.
         titlebar(titlebar: crate::Titlebar);
         /// Composite this window's translucent fills, blurs, shadows, images and video in sRGB

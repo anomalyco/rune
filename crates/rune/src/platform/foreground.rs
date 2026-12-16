@@ -120,7 +120,7 @@ fn headless() -> bool {
     crate::app::headless_run::headless_runtime_noted()
         || crate::app::headless_run::any_scoped_headless_active()
         || crate::app::headless_run().is_some()
-        || crate::is_headless()
+        || crate::app::is_headless()
         || crate::compose::offscreen_dialogs_suppressed()
 }
 
