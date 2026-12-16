@@ -1,6 +1,8 @@
 //! Build a cold layout using first-party Stage-1 [`ShapedParagraph`] + Stage-2 [`BrokenParagraph`],
 //! reusing its backing `BrokenParagraph` across correction passes.
 
+use rune_core::zeroize::Zeroizing;
+
 use crate::engine::{
     LineHeight as EngineLineHeight, SpanInput, VerticalAlign as EngineVerticalAlign,
 };
@@ -143,7 +145,7 @@ impl TextSystem {
         let spaced;
         let orig_text = text;
         let text = if let Some(first) = first_tab {
-            spaced = zeroize::Zeroizing::new(crate::layout::rich::replace_tabs_with_spaces(text, first));
+            spaced = Zeroizing::new(crate::layout::rich::replace_tabs_with_spaces(text, first));
             spaced.as_str()
         } else {
             text

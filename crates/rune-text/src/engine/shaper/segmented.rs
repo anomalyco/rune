@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use zeroize::Zeroize as _;
+use rune_core::zeroize::{Zeroize, Zeroizing};
 
 use super::super::ascii_table::segment::{INLINE_DIRTY_SPANS, MAX_DIRTY_SPANS};
 use super::super::ascii_table::{ASCII_START, AsciiShapeTable, SegmentPlan, reserve_ascii_edit_headroom};
@@ -33,7 +33,7 @@ struct SpanContext {
     right_seam_byte: Option<u8>,
 }
 
-impl zeroize::Zeroize for SpanContext {
+impl Zeroize for SpanContext {
     fn zeroize(&mut self) {
         self.pre.zeroize();
         self.post.zeroize();
@@ -97,7 +97,7 @@ struct CachedDirtySpan {
     ctx: SpanContext,
 }
 
-impl zeroize::Zeroize for CachedDirtySpan {
+impl Zeroize for CachedDirtySpan {
     fn zeroize(&mut self) {
         self.text_end.zeroize();
         self.glyph_end.zeroize();
@@ -630,8 +630,8 @@ impl SegmentedAsciiScratch {
         let extra = if suffix == 0 { plan.dirty_bytes().saturating_sub(old_text_start) } else { 0 };
         let mut s_infos = Vec::with_capacity(extra);
         let mut s_pos = Vec::with_capacity(extra);
-        let mut s_bytes = zeroize::Zeroizing::new(Vec::with_capacity(extra));
-        let mut s_spans = zeroize::Zeroizing::new(Vec::with_capacity(mid_new));
+        let mut s_bytes = Zeroizing::new(Vec::with_capacity(extra));
+        let mut s_spans = Zeroizing::new(Vec::with_capacity(mid_new));
         let targets = Some((&mut *s_bytes, &mut *s_spans, old_glyph_start, old_text_start));
         if !runner.shape_spans_into(&dirty_spans[prefix..(m_new - suffix)], &mut s_infos, &mut s_pos, None, targets) {
             return self.fail_and_clear(runner);
@@ -753,7 +753,7 @@ fn replace_slice<T: Copy>(vec: &mut Vec<T>, start: usize, end: usize, replacemen
     }
 }
 
-fn replace_slice_zeroize<T: Copy + zeroize::Zeroize>(vec: &mut Vec<T>, start: usize, end: usize, replacement: &[T]) {
+fn replace_slice_zeroize<T: Copy + Zeroize>(vec: &mut Vec<T>, start: usize, end: usize, replacement: &[T]) {
     let (old_len, new_len, tail_len) = (end - start, replacement.len(), vec.len() - end);
     if new_len == old_len {
         vec[start..end].copy_from_slice(replacement);

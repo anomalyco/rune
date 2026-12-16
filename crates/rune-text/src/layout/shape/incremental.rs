@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rune_core::tok::{Family, OpticalSize};
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 use crate::engine::breaker::splice::{
     IncrementalBreakDiff, rebreak_incremental_from, scan_broken_top2,
