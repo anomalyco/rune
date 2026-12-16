@@ -6,6 +6,7 @@
 
 use std::ops::Range;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::fonts::blob::FontBlob;
@@ -64,7 +65,7 @@ pub struct AsciiFontHint {
     pub index: u32,
 }
 
-enum AsciiTableState { Cold(u8), Ready(Box<AsciiShapeTable>), Ineligible }
+enum AsciiTableState { Cold(u8), Ready(Arc<AsciiShapeTable>), Ineligible }
 
 /// First-party `harfrust` shaper with LRU caches and verified-ASCII fast path.
 pub struct Shaper {
@@ -86,6 +87,7 @@ pub struct Shaper {
     pub ascii_fast_path: bool,
     pub ascii_font_hint: Option<AsciiFontHint>,
     pub ascii_hits: u64,
+    last_ascii_table: Option<(Arc<AsciiShapeTable>, f32)>,
     last_reported_bytes: usize,
 }
 
@@ -120,8 +122,19 @@ impl Shaper {
             ascii_fast_path: true,
             ascii_font_hint: None,
             ascii_hits: 0,
+            last_ascii_table: None,
             last_reported_bytes: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn clear_last_ascii_table(&mut self) {
+        self.last_ascii_table = None;
+    }
+
+    #[inline]
+    pub(crate) fn take_last_ascii_table(&mut self) -> Option<(Arc<AsciiShapeTable>, f32)> {
+        self.last_ascii_table.take()
     }
 
     #[doc(hidden)] #[inline]
@@ -147,6 +160,7 @@ impl Shaper {
         self.plan_cache.clear();
         self.metrics_cache.clear();
         self.ascii_cache.clear();
+        self.last_ascii_table = None;
         self.seg_scratch.clear_and_shrink();
         self.buffer = Some(harfrust::UnicodeBuffer::new());
         self.peak_buffer_chars = 0;
@@ -377,6 +391,7 @@ impl Shaper {
                         let (metrics, upem) = resolve_metrics_in(
                             &mut self.metrics_cache, &blob, face_index, style.font_size, table.normalized_coords(), grew,
                         );
+                        self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem));
                         let metrics_index = builder.intern_metrics(metrics);
                         emit_ascii_run(
                             builder, text, byte_range, char_range, analysis.char_info(),
@@ -433,7 +448,10 @@ impl Shaper {
                 blob.data(), face_index, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, buffer,
             );
             buffer = returned;
-            self.ascii_cache.insert(plan_key, built.map_or(AsciiTableState::Ineligible, AsciiTableState::Ready));
+            self.ascii_cache.insert(
+                plan_key,
+                built.map_or(AsciiTableState::Ineligible, |t| AsciiTableState::Ready(Arc::from(t))),
+            );
             *grew = true;
             if let Some(used_mask) = run_ascii_mask {
                 if let Some(AsciiTableState::Ready(t)) = self.ascii_cache.get_mut(plan_key) {
@@ -441,6 +459,7 @@ impl Shaper {
                         let (metrics, upem) = resolve_metrics_in(
                             &mut self.metrics_cache, &blob, face_index, style.font_size, t.normalized_coords(), grew,
                         );
+                        self.last_ascii_table = Some((Arc::clone(t), style.font_size / upem));
                         let metrics_index = builder.intern_metrics(metrics);
                         emit_ascii_run(
                             builder, text, byte_range, char_range, analysis.char_info(),
@@ -485,6 +504,7 @@ impl Shaper {
                 let (metrics, upem) = resolve_metrics_in(
                     &mut self.metrics_cache, &blob, face_index, style.font_size, table.normalized_coords(), grew,
                 );
+                self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem));
                 let metrics_index = builder.intern_metrics(metrics);
                 let (sg, gi, gp) = match &result {
                     segmented::SegmentedShapeResult::Retained => self.seg_scratch.output(),
@@ -531,6 +551,11 @@ impl Shaper {
         );
         let coords = harf_shaper.coords();
         let (metrics, upem) = resolve_metrics_in(&mut self.metrics_cache, &blob, face_index, style.font_size, coords, grew);
+        if run_ascii_mask.is_some()
+            && let Some(AsciiTableState::Ready(table)) = self.ascii_cache.get_mut(plan_key)
+        {
+            self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem));
+        }
         let metrics_index = builder.intern_metrics(metrics);
         emit_harfrust_run(
             builder, text, byte_range, char_range, analysis.char_info(),

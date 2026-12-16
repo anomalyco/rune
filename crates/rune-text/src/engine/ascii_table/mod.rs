@@ -121,6 +121,11 @@ impl AsciiShapeTable {
     }
 
     #[inline]
+    pub fn has_any_kerning(&self) -> bool {
+        self.kern_first_mask != 0 && self.kern_second_mask != 0
+    }
+
+    #[inline]
     pub fn has_kerning_for(&self, used_mask: u128) -> bool {
         (used_mask & self.kern_first_mask) != 0 && (used_mask & self.kern_second_mask) != 0
     }

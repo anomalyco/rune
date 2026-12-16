@@ -595,8 +595,12 @@ impl TextSystem {
                 (p.height, p.widths) = (if p.is_blank() { p.layout.height().max(line) } else { p.layout.height() }, [p.layout.width(), p.layout.full_width()]);
                 p.refresh_visual_lines();
             }
-            let py = if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 };
-            p.set_placement(py, want_frac, line_offset);
+            let (py, y_frac) = if !shaped {
+                Paragraph::waiting_y_parts(y)
+            } else {
+                (if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 }, want_frac)
+            };
+            p.set_placement(py, y_frac, line_offset);
             line_offset = line_offset.saturating_add(flow::para_visual_lines(p).min(u32::MAX as usize) as u32);
             y = if shaped { y + f64::from(p.height) } else if let Some(lh) = waiting_line_h { lazy::advance_waiting_y(y, p.lines, lh) } else { y + f64::from(p.height) };
         }

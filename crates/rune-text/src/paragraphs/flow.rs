@@ -243,7 +243,7 @@ impl<'a> TextFlow<'a> {
         if let TextFlow::Paragraphs(pl) = self && !p.shaped
             && let Some(wl) = waiting::line_at(pl, &p, at)
         {
-            return (wl.y, wl.y + wl.height);
+            return (wl.box_top, wl.box_bottom);
         }
         let c = Cursor::from_byte_index(p.layout, p.shaped(at), side);
         match cursor::line_block_bounds(&c, p.layout) {

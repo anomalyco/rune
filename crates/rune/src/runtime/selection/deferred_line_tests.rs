@@ -107,7 +107,7 @@ fn assert_text_line_matches(before: TextLine, after: TextLine, label: &str) {
         "{label}: rect.h mismatch before={before:?} after={after:?}"
     );
     assert!(
-        (before.rect[2] - after.rect[2]).abs() <= 4.0,
+        (before.rect[2] - after.rect[2]).abs() <= 0.5,
         "{label}: rect.w mismatch before={before:?} after={after:?}"
     );
 }
@@ -326,5 +326,116 @@ fn deferred_input_queries_stay_exact_under_active_shift_table_crlf_and_display_t
     assert_rect_close(caret2_before, rt2.input_caret("editor").unwrap(), 1e-3, "unfocused-xform: caret");
     for ((n, before), &(_, b)) in lines2_before.into_iter().zip(u_probes.iter()) {
         assert_text_line_matches(before, rt2.text_line("editor", b).unwrap(), &format!("unfocused-xform: {n}"));
+    }
+}
+
+fn deferred_view_lh22(s: &DeferredApp, cx: &mut Cx<DeferredApp>) -> El {
+    s.seen_caret.set(cx.caret("editor"));
+    col().size(520.0, 260.0).child(
+        text_input(&s.edit, TextStyle::new(14.0, 400.0).lh(22.0))
+            .key("editor")
+            .w(480.0)
+            .on_edit(|s: &mut DeferredApp| &mut s.edit),
+    )
+}
+
+#[test]
+fn deferred_fractional_dpi_line_bounds_and_first_edit_caret_in_view() {
+    let base_doc = (0..2_000)
+        .map(|i| format!("line {i:04}: AVATAR To Wa 0123456789"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let base_ranges = line_ranges(&base_doc);
+    let at_mid = base_ranges[1_000].0 + 14;
+
+    for scale in [1.25_f32, 1.333, 1.75, 2.0] {
+        let label = format!("dpi-{scale}");
+        let mut edit = TextEdit::new(base_doc.clone());
+        edit.focused = true;
+        edit.set_caret(at_mid);
+
+        let mut rt = Runtime::with_text(
+            DeferredApp { edit, seen_caret: Cell::new(None) },
+            deferred_view_lh22,
+            (520.0, 260.0),
+            Env::new(true, scale),
+            embedded_text(),
+        );
+        init_without_bg_fill(&mut rt);
+
+        let pl0 = editor_layout(&rt, "editor");
+        assert!(pl0.waiting(), "{label}: first frame must retain waiting runs");
+        let q1 = base_ranges[400].0 + 6;
+        let q3 = base_ranges[1_500].0 + 6;
+        assert!(
+            !TextFlow::Paragraphs(&pl0).piece_at(q1).shaped
+                && !TextFlow::Paragraphs(&pl0).piece_at(q3).shaped,
+            "{label}: distant runs must remain unshaped"
+        );
+
+        let probes = [
+            ("line0", 0),
+            ("line4", base_ranges[4].0),
+            ("line5", base_ranges[5].0),
+            ("line515", base_ranges[515].0),
+            ("line516", base_ranges[516].0),
+            ("q1", q1),
+            ("mid", at_mid),
+            ("q3", q3),
+            ("eof", base_doc.len()),
+        ];
+        let caret_before = rt.input_caret("editor").expect("caret before drain");
+        let vl_before = rt.input_visual_line("editor").expect("vl before drain");
+        let lines_before: Vec<(&str, TextLine)> = probes
+            .iter()
+            .map(|&(name, b)| (name, rt.text_line("editor", b).unwrap()))
+            .collect();
+
+        drain_input(&mut rt, "editor");
+        rt.invalidate();
+        init_without_bg_fill(&mut rt);
+        assert!(!editor_layout(&rt, "editor").waiting(), "{label}: drained layout must be settled");
+
+        assert_eq!(vl_before, rt.input_visual_line("editor").unwrap(), "{label}: visual_line");
+        assert_rect_close(caret_before, rt.input_caret("editor").unwrap(), 1e-3, &format!("{label}: caret"));
+        for ((name, before), &(_, b)) in lines_before.into_iter().zip(probes.iter()) {
+            let after = rt.text_line("editor", b).unwrap();
+            assert_text_line_matches(before, after, &format!("{label}: text_line({name})"));
+        }
+
+        // First-edit "x" and "AV\nx" on a fresh deferred layout must keep caret and lines exact.
+        for insert_str in ["x", "AV\nx"] {
+            let elabel = format!("{label}-edit-{insert_str:?}");
+            let mut e2 = TextEdit::new(base_doc.clone());
+            e2.focused = true;
+            e2.set_caret(at_mid);
+            let mut rt2 = Runtime::with_text(
+                DeferredApp { edit: e2, seen_caret: Cell::new(None) },
+                deferred_view_lh22,
+                (520.0, 260.0),
+                Env::new(true, scale),
+                embedded_text(),
+            );
+            init_without_bg_fill(&mut rt2);
+            rt2.state.edit.insert(insert_str);
+            rt2.invalidate();
+            init_without_bg_fill(&mut rt2);
+
+            let focus_after_edit = rt2.state.edit.focus;
+            assert!(editor_layout(&rt2, "editor").waiting(), "{elabel}: layout must stay deferred");
+            let vl_b = rt2.input_visual_line("editor").unwrap();
+            let caret_b = rt2.input_caret("editor").unwrap();
+            let tl_focus_b = rt2.text_line("editor", focus_after_edit).unwrap();
+            let tl_q3_b = rt2.text_line("editor", q3 + insert_str.len()).unwrap();
+
+            drain_input(&mut rt2, "editor");
+            rt2.invalidate();
+            init_without_bg_fill(&mut rt2);
+
+            assert_eq!(vl_b, rt2.input_visual_line("editor").unwrap(), "{elabel}: visual_line");
+            assert_rect_close(caret_b, rt2.input_caret("editor").unwrap(), 1e-3, &format!("{elabel}: caret"));
+            assert_text_line_matches(tl_focus_b, rt2.text_line("editor", focus_after_edit).unwrap(), &format!("{elabel}: focus line"));
+            assert_text_line_matches(tl_q3_b, rt2.text_line("editor", q3 + insert_str.len()).unwrap(), &format!("{elabel}: distant q3"));
+        }
     }
 }

@@ -657,8 +657,12 @@ impl TextSystem {
                         exact_int_y &= p.height.fract() == 0.0;
                         any_tail_rebroken = true;
                     }
-                    let py = if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 };
-                    p.set_placement(py, want_frac, line_offset);
+                    let (py, y_frac) = if !shaped {
+                        Paragraph::waiting_y_parts(y)
+                    } else {
+                        (if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 }, want_frac)
+                    };
+                    p.set_placement(py, y_frac, line_offset);
                     #[cfg(test)]
                     if p.visual_lines_overflowed() {
                         note_tail_layout_read();

@@ -63,7 +63,7 @@ fn assert_bb_close(a: BoundingBox, b: BoundingBox, x_tol: f32, y_tol: f32, label
 
 fn check_waiting_parity(sep: &str, style: TextStyle, x_tol: f32, label: &str) {
     let mut ts = local_text_system();
-    let (mut doc, _) = build_doc(1_500, sep, |i| format!("row {i:04} alpha beta 0123456789"));
+    let (mut doc, _) = build_doc(1_500, sep, |i| format!("row {i:04} AVATAR To Wa 0123456789"));
     let max_w = Some(480.0);
     let model = 42u64;
     let hash0 = keying::fx_hash_bytes(doc.as_bytes());
@@ -233,8 +233,8 @@ fn waiting_text_flow_parity_with_drained_paragraph_layout() {
     let prop = TextStyle::new(14.0, 400.0).lh(20.0);
     check_waiting_parity("\n", mono, 0.05, "lf-mono");
     check_waiting_parity("\r\n", mono, 0.05, "crlf-mono");
-    check_waiting_parity("\n", prop, 2.5, "lf-inter");
-    check_waiting_parity("\r\n", prop, 2.5, "crlf-inter");
+    check_waiting_parity("\n", prop, 0.5, "lf-inter");
+    check_waiting_parity("\r\n", prop, 0.5, "crlf-inter");
 }
 
 #[test]
@@ -283,4 +283,115 @@ fn waiting_alignment_trailing_spaces_and_prepare_byte_targeted_fill() {
     let id_after = pl.id();
     ts.prepare_byte(&mut pl, target);
     assert_eq!(pl.id(), id_after, "prepare_byte on already-shaped row must fast-exit");
+}
+
+#[test]
+fn waiting_forced_rtl_parity_with_drained_paragraph_layout() {
+    let mut ts = local_text_system();
+    let max_w = Some(480.0);
+    for (style, x_tol, tag) in [
+        (TextStyle::new(14.0, 400.0).mono().lh(20.0), 0.1, "mono"),
+        (TextStyle::new(14.0, 400.0).lh(20.0), 0.5, "inter"),
+    ] {
+        let (doc, ranges) = build_doc(1_200, "\n", |i| match i % 5 {
+            0 => format!("row {i:04} AVATAR To Wa"),
+            1 => format!("abc {i:04}   "),
+            2 => "---".to_owned(),
+            3 => format!("({i:04})"),
+            _ => format!("{i:04} - 456"),
+        });
+        let input = TextInput {
+            by_paragraph: true,
+            dir: TextDir::Fixed(Flow::Rtl),
+            ..TextInput::plain(&doc, &[], style)
+        };
+        for align in [Alignment::Start, Alignment::Center, Alignment::End] {
+            let label = format!("rtl-{tag}-{align:?}");
+            let pl = expect_pl(ts.layout_text_owned(&input, true, 1.0, max_w, align, None), &label);
+            assert!(pl.waiting(), "{label}: forced-RTL layout must retain waiting runs");
+            let drained = finish_fill(&mut ts, Rc::clone(&pl));
+            let (w, d) = (TextFlow::Paragraphs(&pl), TextFlow::Paragraphs(&drained));
+
+            for li in [600, 601, 602, 603, 604] {
+                let (ls, le) = ranges[li];
+                let mid = ls + (le - ls) / 2;
+                assert!(!pl.piece_at(ls).shaped, "{label}: line {li} must be unshaped");
+                for at in [ls, mid, le] {
+                    assert_eq!(w.line_edge(at, false), d.line_edge(at, false), "{label}: line_edge start {li}:{at}");
+                    assert_eq!(w.line_edge(at, true), d.line_edge(at, true), "{label}: line_edge end {li}:{at}");
+                    assert_eq!(
+                        w.line_edge_with_affinity(at, crate::Affinity::Downstream, true),
+                        d.line_edge_with_affinity(at, crate::Affinity::Downstream, true),
+                        "{label}: line_edge_aff {li}:{at}"
+                    );
+                    assert_bb_close(
+                        w.caret(at, crate::Affinity::Downstream, 1.5),
+                        d.caret(at, crate::Affinity::Downstream, 1.5),
+                        x_tol,
+                        1e-3,
+                        &format!("{label}: caret line {li} at {at}"),
+                    );
+                }
+                let (y0, y1) = d.line_bounds(ls, crate::Affinity::Downstream);
+                let ym = 0.5 * (y0 + y1);
+                for hx in [-4.0, 0.0, 520.0] {
+                    let wh = w.hit(hx, ym);
+                    let dh = d.hit(hx, ym);
+                    assert_eq!((wh.index, wh.side, wh.before), (dh.index, dh.side, dh.before), "{label}: hit({hx}) line {li}");
+                }
+                for down in [false, true] {
+                    let wm = w.move_line(ls, down, Some(520.0));
+                    let dm = d.move_line(ls, down, Some(520.0));
+                    assert_eq!(wm.map(|(b, _)| b), dm.map(|(b, _)| b), "{label}: move_line(down={down}) line {li}");
+                }
+            }
+            let (a, b) = (ranges[600].0 + 2, ranges[604].0 + 4);
+            let wr = w.range_boxes_with_lines(a, b, false);
+            let dr = d.range_boxes_with_lines(a, b, false);
+            assert_eq!(wr.len(), dr.len(), "{label}: range_boxes count");
+            for (i, ((wb, _, wli), (db, _, dli))) in wr.iter().zip(dr.iter()).enumerate() {
+                assert_eq!(*wli, *dli, "{label}: range_boxes[{i}] visual line");
+                assert_bb_close(*wb, *db, x_tol, 1e-3, &format!("{label}: range_boxes[{i}]"));
+            }
+        }
+    }
+}
+
+#[test]
+fn waiting_fractional_scale_vertical_parity() {
+    let mut ts = local_text_system();
+    let style = TextStyle::new(14.0, 400.0).lh(22.0);
+    let (doc, ranges) = build_doc(1_200, "\n", |i| format!("row {i:04} AVATAR To Wa 012345"));
+    let max_w = Some(480.0);
+    for scale in [1.25_f32, 1.333, 1.75] {
+        let label = format!("scale-{scale}");
+        let pl = expect_pl(
+            ts.layout_text_owned(&editor_input(&doc, style), true, scale, max_w.map(|w| w * scale), Alignment::Start, None),
+            &label,
+        );
+        assert!(pl.waiting(), "{label}: layout must stay waiting");
+        let drained = finish_fill(&mut ts, Rc::clone(&pl));
+        let (w, d) = (TextFlow::Paragraphs(&pl), TextFlow::Paragraphs(&drained));
+        for li in [0, 3, 4, 5, 6, 100, 515, 516, 517, 900, 1_199] {
+            let (ls, le) = ranges[li];
+            let mid = ls + (le - ls) / 2;
+            let (wy0, wy1) = w.line_bounds(mid, crate::Affinity::Downstream);
+            let (dy0, dy1) = d.line_bounds(mid, crate::Affinity::Downstream);
+            assert!(
+                (wy0 - dy0).abs() <= 1e-3 && (wy1 - dy1).abs() <= 1e-3,
+                "{label}: line_bounds line {li}: waiting=({wy0},{wy1}) drained=({dy0},{dy1})"
+            );
+            assert_bb_close(
+                w.caret(mid, crate::Affinity::Downstream, 1.5 * scale),
+                d.caret(mid, crate::Affinity::Downstream, 1.5 * scale),
+                0.5,
+                1e-3,
+                &format!("{label}: caret line {li}"),
+            );
+        }
+        let (a, b) = (ranges[200].0 + 3, ranges[205].1);
+        let ws = w.line_span(a, b, 22.0 * scale).unwrap();
+        let ds = d.line_span(a, b, 22.0 * scale).unwrap();
+        assert!((ws.0 - ds.0).abs() <= 1e-3 && (ws.1 - ds.1).abs() <= 1e-3, "{label}: line_span {ws:?} vs {ds:?}");
+    }
 }
