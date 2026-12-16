@@ -1,0 +1,1 @@
+- Fix colliding Metal `[[buffer(N)]]`, `[[texture(N)]]`, and `[[sampler(N)]]` slots in `rune-gpu`'s WGSL-to-MSL translator when globals are absent from `binding_map`, by pruning unreachable globals and helpers for the selected `entry_point` (respecting lexical local shadowing) and reserving slots claimed by `binding_map` and `immediates_buffer` (#8192).

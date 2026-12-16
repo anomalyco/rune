@@ -7,7 +7,11 @@ use std::fmt::Write as _;
 
 use super::ast::*;
 use super::check::{Type, ValidatedModule, parse_mat_alias, parse_mat_dims};
+#[cfg(test)]
+mod binding_tests;
+mod bindings;
 mod helpers;
+use bindings::{ResolvedGlobals, resolve_globals};
 use helpers::*;
 use super::{WgslError, WgslStage};
 
@@ -81,69 +85,8 @@ pub(super) struct MslWriter<'a> {
 
 impl<'a> MslWriter<'a> {
     fn new(module: &'a ValidatedModule, opts: &'a MslOptions) -> Self {
-        let mut next_buf = 0u8;
-        let mut next_tex = 0u8;
-        let mut next_smp = 0u8;
-
-        let has_imm = module
-            .globals()
-            .iter()
-            .any(|g| g.space == AddressSpace::Immediate);
-        let imm_slot = opts.immediates_buffer.unwrap_or(0);
-        if has_imm && next_buf <= imm_slot {
-            next_buf = imm_slot.saturating_add(1);
-        }
-
-        let mut globals = Vec::new();
-        let mut workgroup_globals = Vec::new();
-        for g in module.globals() {
-            if g.space == AddressSpace::Workgroup {
-                workgroup_globals.push((g.name.clone(), g.ty.clone()));
-                continue;
-            }
-            if g.space == AddressSpace::Private {
-                continue;
-            }
-            let slot = if g.space == AddressSpace::Immediate {
-                MslBindTarget { buffer: Some(imm_slot), ..Default::default() }
-            } else if let (Some(gr), Some(bi)) = (g.group, g.binding)
-                && let Some(&explicit) = opts.binding_map.get(&(gr, bi))
-            {
-                explicit
-            } else {
-                match &g.ty {
-                    Type::Sampler | Type::SamplerComparison => {
-                        let s = next_smp;
-                        next_smp = next_smp.saturating_add(1);
-                        MslBindTarget { sampler: Some(s), ..Default::default() }
-                    }
-                    Type::Texture2d(_)
-                    | Type::Texture3d(_)
-                    | Type::Texture2dArray(_)
-                    | Type::TextureCube(_)
-                    | Type::TextureDepth2d
-                    | Type::TextureStorage2d { .. } => {
-                        let t = next_tex;
-                        next_tex = next_tex.saturating_add(1);
-                        MslBindTarget { texture: Some(t), ..Default::default() }
-                    }
-                    _ => {
-                        let b = next_buf;
-                        next_buf = next_buf.saturating_add(1);
-                        let mutable = g.space == AddressSpace::Storage
-                            && g.access != Some(AccessMode::Read);
-                        MslBindTarget { buffer: Some(b), mutable, ..Default::default() }
-                    }
-                }
-            };
-            globals.push(GlobalSlot {
-                name: g.name.clone(),
-                space: g.space,
-                access: g.access,
-                ty: g.ty.clone(),
-                slot,
-            });
-        }
+        let ResolvedGlobals { globals, workgroup_globals, reachable_fns } =
+            resolve_globals(module, opts);
 
         let struct_names = module.structs().keys().cloned().collect();
         let mut helper_names = HashSet::new();
@@ -158,7 +101,7 @@ impl<'a> MslWriter<'a> {
                         io_structs.insert(sn.clone(), st);
                     }
                 }
-            } else {
+            } else if reachable_fns.as_ref().is_none_or(|rf| rf.contains(&f.name)) {
                 helper_names.insert(f.name.clone());
             }
         }
@@ -258,7 +201,7 @@ impl<'a> MslWriter<'a> {
 
         // Functions (helpers first, then entry points)
         for f in &self.module.ast.functions {
-            if entry_stage(&f.attrs).is_none() {
+            if entry_stage(&f.attrs).is_none() && self.helper_names.contains(&f.name) {
                 self.write_function(f, None)?;
             }
         }
