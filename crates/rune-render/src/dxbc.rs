@@ -65,93 +65,8 @@ mod passes;
 #[cfg(target_os = "windows")]
 pub use passes::*;
 
-/// Callback returned by patched `wgpu-hal` Vulkan to release captured `NagaShader` IR.
-pub(crate) type IrReleaser = Box<dyn FnOnce() -> usize + Send + Sync>;
-
-mod vulkan_ir {
-    use super::IrReleaser;
-
-    /// Direct `VulkanRenderPipeline` destroys `VkShaderModule` immediately and retains zero shader IR.
-    pub(crate) fn capture<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
-        (f(), None)
-    }
-}
-
-/// RAII owner for Vulkan `ShaderModule::Intermediate` Naga IR captured while compiling WGSL.
-///
-/// Cloned shader handles share one `Arc<ShaderIrGuard>` so the IR stays live while any Rune
-/// handle may still compile pipelines from that module, and frees immediately when the final Rune
-/// handle drops — even while `wgpu-core`'s `RenderPipeline::_shader_modules` retains the module.
-pub(crate) struct ShaderIrGuard {
-    release: Option<IrReleaser>,
-}
-
-impl ShaderIrGuard {
-    pub(crate) fn new(release: Option<IrReleaser>) -> Option<std::sync::Arc<Self>> {
-        release.map(|r| std::sync::Arc::new(Self { release: Some(r) }))
-    }
-}
-
-impl Drop for ShaderIrGuard {
-    fn drop(&mut self) {
-        if let Some(release) = self.release.take() {
-            release();
-        }
-    }
-}
-
-/// Captures Vulkan `ShaderModule::Intermediate` Naga IR created during `f` (test helper).
-#[cfg(all(test, any(target_os = "android", target_os = "linux")))]
-pub(crate) fn capture_vulkan_ir<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
-    vulkan_ir::capture(f)
-}
-
-mod private {
-    pub trait Sealed {}
-}
-
-/// Sealed marker trait for return types of [`release_vulkan_ir_after`] that cannot carry a raw
-/// `wgpu::ShaderModule` (whose Vulkan Naga IR is freed as soon as `f` returns).
-pub(crate) trait SealedIrFreeOutput: private::Sealed {}
-
-impl private::Sealed for rune_gpu::RenderPipeline {}
-impl SealedIrFreeOutput for rune_gpu::RenderPipeline {}
-
-impl private::Sealed for rune_gpu::ComputePipeline {}
-impl SealedIrFreeOutput for rune_gpu::ComputePipeline {}
-
-impl<T: SealedIrFreeOutput> private::Sealed for Option<T> {}
-impl<T: SealedIrFreeOutput> SealedIrFreeOutput for Option<T> {}
-
-impl<T: SealedIrFreeOutput, E: SealedIrFreeOutput> private::Sealed for Result<T, E> {}
-impl<T: SealedIrFreeOutput, E: SealedIrFreeOutput> SealedIrFreeOutput for Result<T, E> {}
-
-impl<T: SealedIrFreeOutput, const N: usize> private::Sealed for [T; N] {}
-impl<T: SealedIrFreeOutput, const N: usize> SealedIrFreeOutput for [T; N] {}
-
-impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput> private::Sealed for (A, B) {}
-impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput> SealedIrFreeOutput for (A, B) {}
-
-impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput, C: SealedIrFreeOutput> private::Sealed for (A, B, C) {}
-impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput, C: SealedIrFreeOutput> SealedIrFreeOutput for (A, B, C) {}
-
-/// Runs a one-shot WGSL shader + pipeline build and immediately releases any captured Vulkan
-/// `NagaShader` IR once `f` returns. The [`SealedIrFreeOutput`] bound prevents returning a raw
-/// `wgpu::ShaderModule` at compile time so the local module must be dropped inside `f`.
-pub(crate) fn release_vulkan_ir_after<R: SealedIrFreeOutput>(f: impl FnOnce() -> R) -> R {
-    let (out, releaser) = vulkan_ir::capture(f);
-    if let Some(release) = releaser {
-        release();
-    }
-    out
-}
-
-/// Shader-free render pipeline descriptor for [`TrackedShader::create_render_pipeline`],
-/// [`Shaders::create_render_pipeline`], and [`create_render_pipeline_pair`].
-///
-/// Taking concrete descriptor data instead of passing `&wgpu::ShaderModule` to a caller closure
-/// guarantees no caller can clone or smuggle a detached `wgpu::ShaderModule` without its
-/// `Arc<ShaderIrGuard>`.
+/// Render pipeline descriptor helper for [`Shaders::create_render_pipeline`] and
+/// [`create_render_pipeline_pair`].
 pub(crate) struct RenderPipelineSpec<'a> {
     pub label: Option<&'a str>,
     pub layout: Option<&'a rune_gpu::PipelineLayout>,
@@ -164,22 +79,21 @@ pub(crate) struct RenderPipelineSpec<'a> {
     pub cache: Option<&'a rune_gpu::PipelineCache>,
 }
 
-/// Builds a render pipeline from a tracked vertex/fragment shader pair without exposing either
-/// underlying `wgpu::ShaderModule` outside this module.
+/// Builds a render pipeline from a vertex/fragment shader pair.
 pub(crate) fn create_render_pipeline_pair(
     device: &rune_gpu::Device,
-    vertex: &TrackedShader,
-    fragment: &TrackedShader,
+    vertex: &rune_gpu::ShaderModule,
+    fragment: &rune_gpu::ShaderModule,
+    precompiled: bool,
     spec: &RenderPipelineSpec<'_>,
 ) -> rune_gpu::RenderPipeline {
-    let precompiled = vertex.precompiled && fragment.precompiled;
     crate::pipelines::cache::create_render_pipeline_with_meta(
         device,
         &rune_gpu::RenderPipelineDescriptor {
             label: spec.label,
             layout: spec.layout,
             vertex: rune_gpu::VertexState {
-                module: &vertex.module,
+                module: vertex,
                 entry_point: spec.vertex_entry,
                 compilation_options: Default::default(),
                 buffers: spec.vertex_buffers,
@@ -188,7 +102,7 @@ pub(crate) fn create_render_pipeline_pair(
             depth_stencil: None,
             multisample: Default::default(),
             fragment: Some(rune_gpu::FragmentState {
-                module: &fragment.module,
+                module: fragment,
                 entry_point: spec.fragment_entry,
                 compilation_options: rune_gpu::PipelineCompilationOptions {
                     constants: spec.fragment_constants,
@@ -203,114 +117,55 @@ pub(crate) fn create_render_pipeline_pair(
     )
 }
 
-/// Single `wgpu::ShaderModule` paired with an optional Vulkan Naga IR release guard.
-///
-/// Cloning keeps the shared `Arc<ShaderIrGuard>` alive so no surviving handle can outlive its
-/// Vulkan Naga IR and fail a later pipeline build. The inner `wgpu::ShaderModule` stays private
-/// (no `Deref`, raw getter, or borrowing closure) so callers can only build pipelines directly
-/// and never detach or clone a bare `wgpu::ShaderModule`.
-#[derive(Clone)]
-pub struct TrackedShader {
-    module: rune_gpu::ShaderModule,
-    ir_guard: Option<std::sync::Arc<ShaderIrGuard>>,
+/// Builds a render pipeline using `shader` for both vertex and fragment stages.
+pub(crate) fn create_render_pipeline_with_shader(
+    device: &rune_gpu::Device,
+    shader: &rune_gpu::ShaderModule,
     precompiled: bool,
+    spec: &RenderPipelineSpec<'_>,
+) -> rune_gpu::RenderPipeline {
+    create_render_pipeline_pair(device, shader, shader, precompiled, spec)
 }
 
-impl TrackedShader {
-    /// Wraps an already-built `wgpu::ShaderModule` (such as precompiled bytecode or test shaders)
-    /// without a Vulkan Naga IR guard.
-    pub fn untracked(module: rune_gpu::ShaderModule) -> Self {
-        Self { module, ir_guard: None, precompiled: true }
-    }
-
-    /// Creates a WGSL `wgpu::ShaderModule` and binds any captured Vulkan Naga IR to the lifetime
-    /// of this [`TrackedShader`] and its clones.
-    pub fn from_wgsl(device: &rune_gpu::Device, label: Option<&str>, wgsl: &str) -> Self {
-        let (module, releaser) = vulkan_ir::capture(|| {
-            device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
-                label,
-                source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
-            })
-        });
-        Self { module, ir_guard: ShaderIrGuard::new(releaser), precompiled: false }
-    }
-
-    /// Builds a render pipeline using this shader for both vertex and fragment stages without
-    /// exposing the underlying `wgpu::ShaderModule`.
-    pub(crate) fn create_render_pipeline(
-        &self,
-        device: &rune_gpu::Device,
-        spec: &RenderPipelineSpec<'_>,
-    ) -> rune_gpu::RenderPipeline {
-        create_render_pipeline_pair(device, self, self, spec)
-    }
-
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn with_test_guard(module: rune_gpu::ShaderModule, ir_guard: Option<std::sync::Arc<ShaderIrGuard>>) -> Self {
-        Self { module, ir_guard, precompiled: false }
-    }
-
-    #[cfg(all(test, any(target_os = "android", target_os = "linux")))]
-    pub(crate) fn has_ir_guard(&self) -> bool {
-        self.ir_guard.is_some()
-    }
-}
-
-impl PartialEq for TrackedShader {
-    fn eq(&self, other: &Self) -> bool {
-        self.module == other.module
-    }
-}
-
-impl Eq for TrackedShader {}
-
-impl std::fmt::Debug for TrackedShader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TrackedShader")
-            .field("module", &self.module)
-            .field("tracked", &self.ir_guard.is_some())
-            .finish()
-    }
+/// Creates a WGSL shader module on `device`.
+pub(crate) fn shader_from_wgsl(
+    device: &rune_gpu::Device,
+    label: Option<&str>,
+    wgsl: &str,
+) -> rune_gpu::ShaderModule {
+    device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+        label,
+        source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
+    })
 }
 
 /// The uber shader's modules: one WGSL (or metallib) module for both stages, or one
 /// precompiled module per stage.
-///
-/// Both stages are [`TrackedShader`] handles carrying the shared `Arc<ShaderIrGuard>`, so cloning
-/// `vertex` or `fragment` preserves the Vulkan Naga IR lifetime and never exposes a detached raw
-/// `wgpu::ShaderModule`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shaders {
-    pub vertex: TrackedShader,
-    pub fragment: TrackedShader,
+    pub vertex: rune_gpu::ShaderModule,
+    pub fragment: rune_gpu::ShaderModule,
+    pub(crate) precompiled: bool,
 }
 
 impl Shaders {
     pub fn one(module: rune_gpu::ShaderModule) -> Self {
-        let tracked = TrackedShader::untracked(module);
-        Self { vertex: tracked.clone(), fragment: tracked }
+        Self { vertex: module.clone(), fragment: module, precompiled: true }
     }
 
-    /// Creates a single WGSL `wgpu::ShaderModule` for both stages and binds any captured Vulkan
-    /// Naga IR to the lifetime of both [`TrackedShader`] fields and all their clones.
+    /// Creates a single WGSL `ShaderModule` for both stages.
     pub fn from_wgsl(device: &rune_gpu::Device, label: Option<&str>, wgsl: &str) -> Self {
-        let tracked = TrackedShader::from_wgsl(device, label, wgsl);
-        Self { vertex: tracked.clone(), fragment: tracked }
+        let module = shader_from_wgsl(device, label, wgsl);
+        Self { vertex: module.clone(), fragment: module, precompiled: false }
     }
 
-    /// Builds a render pipeline using `self.vertex` and `self.fragment` without exposing
-    /// detached raw `wgpu::ShaderModule` handles.
+    /// Builds a render pipeline using `self.vertex` and `self.fragment`.
     pub(crate) fn create_render_pipeline(
         &self,
         device: &rune_gpu::Device,
         spec: &RenderPipelineSpec<'_>,
     ) -> rune_gpu::RenderPipeline {
-        create_render_pipeline_pair(device, &self.vertex, &self.fragment, spec)
-    }
-
-    #[cfg(all(test, any(target_os = "android", target_os = "linux")))]
-    pub(crate) fn has_ir_guard(&self) -> bool {
-        self.vertex.has_ir_guard() && self.fragment.has_ir_guard()
+        create_render_pipeline_pair(device, &self.vertex, &self.fragment, self.precompiled, spec)
     }
 }
 
@@ -489,8 +344,9 @@ pub(super) fn load<T>(
 ) -> Option<(Shaders, T)> {
     load_modules(device, &[(vertex, "vs"), (fragment, "fs")], what, fresh, otherwise, |modules| {
         let shaders = Shaders {
-            vertex: TrackedShader::untracked(modules[0].clone()),
-            fragment: TrackedShader::untracked(modules[1].clone()),
+            vertex: modules[0].clone(),
+            fragment: modules[1].clone(),
+            precompiled: true,
         };
         let pipeline = make_pipeline(&shaders);
         (shaders, pipeline)

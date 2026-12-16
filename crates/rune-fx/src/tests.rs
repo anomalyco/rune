@@ -460,31 +460,15 @@ fn blur_attachments_clear_at_their_first_pass_of_a_frame_and_load_after() {
 }
 
 #[test]
-fn support_needs_vertex_and_fragment_storage_and_two_buffers() {
-    let full = rune_gpu::DownlevelCapabilities::default();
-    assert_eq!(fx_support(&full, &rune_gpu::Limits::default()), Ok(()));
-    assert_eq!(fx_support(&full, &rune_gpu::Limits::downlevel_defaults()), Ok(()));
-    // WebGL2 (matches wgpu-hal's GLES 3.0 adapter flags): no storage buffers in any stage.
-    let webgl2 = rune_gpu::DownlevelCapabilities {
-        flags: rune_gpu::DownlevelFlags::NON_POWER_OF_TWO_MIPMAPPED_TEXTURES
-            | rune_gpu::DownlevelFlags::COMPARISON_SAMPLERS
-            | rune_gpu::DownlevelFlags::SHADER_F16_IN_F32
-            | rune_gpu::DownlevelFlags::MSL2_1,
-        ..rune_gpu::DownlevelCapabilities::default()
-    };
-    assert_eq!(fx_support(&webgl2, &rune_gpu::Limits::downlevel_webgl2_defaults()), Err(FxUnsupported::VertexStorage));
-    let empty = rune_gpu::DownlevelCapabilities { flags: rune_gpu::DownlevelFlags::empty(), ..full.clone() };
-    assert_eq!(fx_support(&empty, &rune_gpu::Limits::downlevel_webgl2_defaults()), Err(FxUnsupported::VertexStorage));
+fn support_needs_two_storage_buffers() {
+    assert_eq!(fx_support(&rune_gpu::Limits::default()), Ok(()));
+    assert_eq!(fx_support(&rune_gpu::Limits::downlevel_defaults()), Ok(()));
     assert_eq!(
-        fx_support(&full, &rune_gpu::Limits::downlevel_webgl2_defaults()),
+        fx_support(&rune_gpu::Limits::downlevel_webgl2_defaults()),
         Err(FxUnsupported::StorageBuffers { needed: 2, allowed: 0 })
     );
-    let fragment_only = rune_gpu::DownlevelCapabilities { flags: rune_gpu::DownlevelFlags::all() - rune_gpu::DownlevelFlags::VERTEX_STORAGE, ..full.clone() };
-    assert_eq!(fx_support(&fragment_only, &rune_gpu::Limits::default()), Err(FxUnsupported::VertexStorage));
-    let vertex_only = rune_gpu::DownlevelCapabilities { flags: rune_gpu::DownlevelFlags::all() - rune_gpu::DownlevelFlags::FRAGMENT_STORAGE, ..full.clone() };
-    assert_eq!(fx_support(&vertex_only, &rune_gpu::Limits::default()), Err(FxUnsupported::FragmentStorage));
     let one = rune_gpu::Limits { max_storage_buffers_per_shader_stage: 1, ..rune_gpu::Limits::default() };
-    assert_eq!(fx_support(&full, &one), Err(FxUnsupported::StorageBuffers { needed: 2, allowed: 1 }));
+    assert_eq!(fx_support(&one), Err(FxUnsupported::StorageBuffers { needed: 2, allowed: 1 }));
 }
 
 #[test]

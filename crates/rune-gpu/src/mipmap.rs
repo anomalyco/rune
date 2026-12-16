@@ -221,11 +221,6 @@ pub(crate) const fn classify_texture_format(format: TextureFormat) -> TextureFor
     classify_texture_format_impl!(format, TextureFormat)
 }
 
-#[cfg(all(not(wgpu_backend), not(target_arch = "wasm32"), any(test, all(target_vendor = "apple", feature = "metal-backend"))))]
-pub(crate) const fn classify_wgpu_texture_format(format: wgpu::TextureFormat) -> TextureFormatClass {
-    use wgpu::TextureFormat as WgpuTf;
-    classify_texture_format_impl!(format, WgpuTf)
-}
 
 /// Whether `format` is supported by Metal's hardware blit `generateMipmapsForTexture:` when
 /// `features` are enabled on the device.

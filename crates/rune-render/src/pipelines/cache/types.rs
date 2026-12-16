@@ -208,7 +208,7 @@ pub struct BackdropFilterPipelines {
 pub struct DamageBlitBase {
     pub layout: rune_gpu::BindGroupLayout,
     pub pipeline_layout: rune_gpu::PipelineLayout,
-    pub module: Option<dxbc::TrackedShader>,
+    pub module: Option<rune_gpu::ShaderModule>,
 }
 
 /// Immutable bind-group layout, pipeline layout, and shader for `pass::blit::BackdropBlit`.
@@ -216,14 +216,14 @@ pub struct DamageBlitBase {
 pub struct BackdropBlitBase {
     pub layout: rune_gpu::BindGroupLayout,
     pub pipeline_layout: rune_gpu::PipelineLayout,
-    pub module: Option<dxbc::TrackedShader>,
+    pub module: Option<rune_gpu::ShaderModule>,
 }
 
 /// Immutable pipeline layout and shader for `damaged::Clear`.
 #[derive(Clone)]
 pub struct DamageClearBase {
     pub pipeline_layout: rune_gpu::PipelineLayout,
-    pub module: Option<dxbc::TrackedShader>,
+    pub module: Option<rune_gpu::ShaderModule>,
 }
 
 /// Immutable bind-group layout, pipeline layout, and shaders for `surface_alpha::AlphaSurface`.

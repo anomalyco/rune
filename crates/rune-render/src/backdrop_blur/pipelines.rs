@@ -137,13 +137,11 @@ impl WarmedBackdropBlur {
                 let precompiled = None;
                 #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
                 let (down, up) = precompiled.unwrap_or_else(|| {
-                    crate::dxbc::release_vulkan_ir_after(|| {
-                        let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
-                            label: Some("backdrop blur"),
-                            source: rune_gpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
-                        });
-                        (pass(&shader, &shader, "fs_down"), pass(&shader, &shader, "fs_up"))
-                    })
+                    let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+                        label: Some("backdrop blur"),
+                        source: rune_gpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
+                    });
+                    (pass(&shader, &shader, "fs_down"), pass(&shader, &shader, "fs_up"))
                 });
                 let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
                     label: Some("backdrop blur"),

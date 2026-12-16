@@ -16,13 +16,12 @@ use wasm_bindgen::prelude::*;
 use crate::types::{
     BufferAddress, BufferAsyncError, BufferTransition, Color, CommandEncoderDescriptor,
     DynamicOffset, Extent3d, IndexFormat, Label, LoadOp, MapMode, Operations,
-    RenderBundleDepthStencil, RenderBundleDescriptor, StoreOp, TexelCopyBufferInfo,
-    TexelCopyTextureInfo, TextureFormat, TextureTransition,
+    StoreOp, TexelCopyBufferInfo, TexelCopyTextureInfo, TextureTransition,
 };
 
 use super::bindings::{
-    GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder, GpuRenderBundle,
-    GpuRenderBundleEncoder, GpuRenderPassEncoder, hot, js_obj, set_atom, set_bool, set_cached_str,
+    GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder,
+    GpuRenderPassEncoder, hot, js_obj, set_atom, set_bool,
     set_f64, set_label, set_prop, set_u32,
 };
 use super::cache::{
@@ -34,7 +33,7 @@ use super::resources::{
     WebGpuBuffer, WebGpuBufferSlice, WebGpuQuerySet, WebGpuTexture, WebGpuTextureView,
     clamp_buffer_range,
 };
-use super::{next_encoder_identity, texture_format_to_webgpu};
+use super::next_encoder_identity;
 
 pub(crate) struct PendingBufferMap {
     pub(crate) buffer: WebGpuBuffer,
@@ -117,14 +116,6 @@ pub struct ComputePassDescriptor<'a> {
     pub timestamp_writes: Option<ComputePassTimestampWrites<'a>>,
 }
 
-#[derive(Clone, Debug)]
-pub struct RenderBundleEncoderDescriptor<'a> {
-    pub label: Label<'a>,
-    pub color_formats: &'a [Option<TextureFormat>],
-    pub depth_stencil: Option<RenderBundleDepthStencil>,
-    pub sample_count: u32,
-    pub multiview: Option<core::num::NonZeroU32>,
-}
 
 /// Concrete browser `GPUCommandBuffer` carrying deferred submit callbacks and retained buffers.
 pub struct WebGpuCommandBuffer {
@@ -503,17 +494,6 @@ impl WebGpuRenderPass<'_> {
     pub fn begin_occlusion_query(&mut self, query_index: u32) { self.raw().begin_occlusion_query(query_index); }
     pub fn end_occlusion_query(&mut self) { self.raw().end_occlusion_query(); }
 
-    pub fn execute_bundles<'b, I: IntoIterator<Item = &'b WebGpuRenderBundle>>(&mut self, bundles: I) {
-        let arr = Array::new();
-        for bundle in bundles {
-            if let Some(retained) = self.retained.as_ref() {
-                retain_slice_into(retained, bundle.buffers());
-            }
-            arr.push(bundle.raw.as_ref());
-        }
-        self.raw().execute_bundles(&arr);
-    }
-
     pub fn push_debug_group(&mut self, label: &str) { self.raw().push_debug_group(label); }
     pub fn pop_debug_group(&mut self) { self.raw().pop_debug_group(); }
     pub fn insert_debug_marker(&mut self, label: &str) { self.raw().insert_debug_marker(label); }
@@ -573,91 +553,6 @@ impl WebGpuComputePass<'_> {
     pub fn insert_debug_marker(&mut self, label: &str) { self.raw().insert_debug_marker(label); }
 }
 
-/// Concrete browser `GPURenderBundle` handle carrying referenced buffers for deferred `.destroy()`.
-#[derive(Clone, Debug)]
-pub struct WebGpuRenderBundle {
-    pub(crate) raw: Rc<GpuRenderBundle>,
-    pub(crate) buffers: Rc<[WebGpuBuffer]>,
-}
-
-impl WebGpuRenderBundle {
-    #[inline]
-    pub(crate) fn buffers(&self) -> &[WebGpuBuffer] { &self.buffers }
-}
-
-/// Concrete browser `GPURenderBundleEncoder`.
-pub struct WebGpuRenderBundleEncoder<'a> {
-    raw: GpuRenderBundleEncoder,
-    buffers: Vec<WebGpuBuffer>,
-    _marker: PhantomData<&'a WebGpuDevice>,
-}
-
-impl fmt::Debug for WebGpuRenderBundleEncoder<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("WebGpuRenderBundleEncoder").finish() } }
-
-impl WebGpuRenderBundleEncoder<'_> {
-    pub fn set_pipeline(&mut self, pipeline: &WebGpuRenderPipeline) { self.raw.set_pipeline(pipeline.raw()); }
-
-    pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b WebGpuBindGroup>>, offsets: &[DynamicOffset]) {
-        let bg_opt = bind_group.into();
-        if let Some(bg) = bg_opt {
-            for b in bg.buffers() { push_unique_buffer(&mut self.buffers, b); }
-        }
-        let bg = bg_opt.map(WebGpuBindGroup::raw);
-        if offsets.is_empty() {
-            self.raw.set_bind_group(index, bg);
-        } else {
-            let arr = Uint32Array::from(offsets);
-            self.raw.set_bind_group_with_offsets(index, bg, &arr, 0, offsets.len() as u32);
-        }
-    }
-
-    pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: WebGpuBufferSlice<'_>) {
-        push_unique_buffer(&mut self.buffers, buffer_slice.buffer());
-        self.raw.set_vertex_buffer(
-            slot, Some(buffer_slice.buffer().raw()), buffer_slice.offset() as f64, buffer_slice.byte_len() as f64,
-        );
-    }
-
-    pub fn set_index_buffer(&mut self, buffer_slice: WebGpuBufferSlice<'_>, index_format: IndexFormat) {
-        push_unique_buffer(&mut self.buffers, buffer_slice.buffer());
-        with_atom(index_format_atom(index_format), |fmt| {
-            self.raw.set_index_buffer(
-                buffer_slice.buffer().raw(),
-                fmt,
-                buffer_slice.offset() as f64,
-                buffer_slice.byte_len() as f64,
-            );
-        });
-    }
-
-    pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) { self.raw.draw(vertices.end.saturating_sub(vertices.start), instances.end.saturating_sub(instances.start), vertices.start, instances.start); }
-
-    pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) { self.raw.draw_indexed(indices.end.saturating_sub(indices.start), instances.end.saturating_sub(instances.start), indices.start, base_vertex, instances.start); }
-
-    pub fn draw_indirect(&mut self, indirect_buffer: &WebGpuBuffer, indirect_offset: BufferAddress) {
-        push_unique_buffer(&mut self.buffers, indirect_buffer);
-        self.raw.draw_indirect(indirect_buffer.raw(), indirect_offset as f64);
-    }
-
-    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &WebGpuBuffer, indirect_offset: BufferAddress) {
-        push_unique_buffer(&mut self.buffers, indirect_buffer);
-        self.raw.draw_indexed_indirect(indirect_buffer.raw(), indirect_offset as f64);
-    }
-
-    pub fn push_debug_group(&mut self, label: &str) { self.raw.push_debug_group(label); }
-    pub fn pop_debug_group(&mut self) { self.raw.pop_debug_group(); }
-    pub fn insert_debug_marker(&mut self, label: &str) { self.raw.insert_debug_marker(label); }
-
-    #[must_use] pub fn finish(self, desc: &RenderBundleDescriptor<Label<'_>>) -> WebGpuRenderBundle {
-        let obj = js_obj();
-        set_label(&obj, desc.label);
-        WebGpuRenderBundle {
-            raw: Rc::new(self.raw.finish_with_descriptor(&obj)),
-            buffers: Rc::from(self.buffers),
-        }
-    }
-}
-
 impl WebGpuDevice {
     #[must_use] pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<Label<'_>>) -> WebGpuCommandEncoder {
         let raw = match desc.label {
@@ -670,35 +565,6 @@ impl WebGpuDevice {
             pending_maps: RefCell::new(Vec::new()),
             work_done: RefCell::new(Vec::new()),
             retained_buffers: Rc::new(RefCell::new(Vec::new())),
-        }
-    }
-
-    #[must_use] pub fn create_render_bundle_encoder<'a>(
-        &'a self,
-        desc: &RenderBundleEncoderDescriptor<'_>,
-    ) -> WebGpuRenderBundleEncoder<'a> {
-        let obj = js_obj();
-        set_label(&obj, desc.label);
-        let formats = Array::new();
-        for fmt in desc.color_formats {
-            match fmt.and_then(texture_format_to_webgpu) {
-                Some(name) => with_cached_str(name, |v| { formats.push(v); }),
-                None => { formats.push(&JsValue::NULL); }
-            }
-        }
-        set_prop(&obj, Atom::ColorFormats, formats.as_ref());
-        if let Some(ds) = &desc.depth_stencil {
-            if let Some(name) = texture_format_to_webgpu(ds.format) {
-                set_cached_str(&obj, Atom::DepthStencilFormat, name);
-            }
-            set_bool(&obj, Atom::DepthReadOnly, ds.depth_read_only);
-            set_bool(&obj, Atom::StencilReadOnly, ds.stencil_read_only);
-        }
-        set_u32(&obj, Atom::SampleCount, desc.sample_count.max(1));
-        WebGpuRenderBundleEncoder {
-            raw: self.raw().create_render_bundle_encoder(&obj),
-            buffers: Vec::new(),
-            _marker: PhantomData,
         }
     }
 }

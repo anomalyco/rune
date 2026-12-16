@@ -131,6 +131,7 @@ impl<T> Default for Parked<T> {
 }
 
 impl<T> Parked<T> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
         self.waiting
             .lock()
@@ -225,6 +226,7 @@ impl CompletionWorker {
     }
 
     pub(crate) fn spawn_with(
+        #[allow(unused_mut)]
         mut poll: impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>
         + Send
         + 'static,

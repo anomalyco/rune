@@ -168,7 +168,7 @@ fn shader_purge_decrements_wgpu_cpu_gauge_by_purged_shader_modules() {
     let cache = DevicePipelineCache::new(Some(test_device_id(0xC3)));
     let baseline = cache.wgpu_cpu_leased_bytes();
     cache.put_lcd_shader(false, dxbc::Shaders::one(lcd_mod));
-    cache.put_csd_corners_shader(dxbc::TrackedShader::untracked(csd_mod));
+    cache.put_csd_corners_shader(csd_mod);
 
     let with_shaders = cache.wgpu_cpu_leased_bytes();
     let expected_delta = 2 * rune_gpu::WGPU_CPU_SHADER_MODULE_BYTES;

@@ -98,44 +98,6 @@ fn gate_feature_limits(limits: &mut crate::Limits, required_features: crate::Fea
     if !required_features.contains(crate::Features::MULTIVIEW) {
         limits.max_multiview_view_count = 0;
     }
-    let any_binding_array = crate::Features::TEXTURE_BINDING_ARRAY
-        | crate::Features::BUFFER_BINDING_ARRAY
-        | crate::Features::STORAGE_RESOURCE_BINDING_ARRAY
-        | crate::Features::ACCELERATION_STRUCTURE_BINDING_ARRAY;
-    if !required_features.intersects(any_binding_array) {
-        limits.max_binding_array_elements_per_shader_stage = 0;
-        limits.max_binding_array_sampler_elements_per_shader_stage = 0;
-    }
-    if !required_features.contains(crate::Features::ACCELERATION_STRUCTURE_BINDING_ARRAY) {
-        limits.max_binding_array_acceleration_structure_elements_per_shader_stage = 0;
-    }
-    if !required_features.contains(crate::Features::EXPERIMENTAL_MESH_SHADER) {
-        limits.max_task_workgroup_total_count = 0;
-        limits.max_task_workgroups_per_dimension = 0;
-        limits.max_mesh_workgroup_total_count = 0;
-        limits.max_mesh_workgroups_per_dimension = 0;
-        limits.max_task_invocations_per_workgroup = 0;
-        limits.max_task_invocations_per_dimension = 0;
-        limits.max_mesh_invocations_per_workgroup = 0;
-        limits.max_mesh_invocations_per_dimension = 0;
-        limits.max_task_payload_size = 0;
-        limits.max_mesh_output_vertices = 0;
-        limits.max_mesh_output_primitives = 0;
-        limits.max_mesh_output_layers = 0;
-        limits.max_mesh_multiview_view_count = 0;
-    } else if !required_features.contains(crate::Features::EXPERIMENTAL_MESH_SHADER_MULTIVIEW) {
-        limits.max_mesh_multiview_view_count = 0;
-    }
-    if !required_features.contains(crate::Features::EXPERIMENTAL_RAY_QUERY) {
-        limits.max_blas_primitive_count = 0;
-        limits.max_blas_geometry_count = 0;
-        limits.max_tlas_instance_count = 0;
-        limits.max_acceleration_structures_per_shader_stage = 0;
-    }
-    if !required_features.contains(crate::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES) {
-        limits.max_ray_dispatch_count = 0;
-        limits.max_ray_recursion_depth = 0;
-    }
 }
 
 #[cfg(test)]

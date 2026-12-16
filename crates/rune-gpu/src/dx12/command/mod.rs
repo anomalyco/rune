@@ -125,7 +125,6 @@ impl Dx12QuerySet {
         let heap_ty = match desc.ty {
             types::QueryType::Occlusion => D3D12_QUERY_HEAP_TYPE_OCCLUSION,
             types::QueryType::Timestamp => D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-            types::QueryType::PipelineStatistics(_) => D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
         };
         let qdesc = D3D12_QUERY_HEAP_DESC { Type: heap_ty, Count: desc.count, NodeMask: 0 };
         let mut raw: Option<ID3D12QueryHeap> = None;
@@ -469,7 +468,6 @@ impl Dx12CommandEncoder {
         let qtype = match query_set.ty {
             types::QueryType::Timestamp => D3D12_QUERY_TYPE_TIMESTAMP,
             types::QueryType::Occlusion => D3D12_QUERY_TYPE_OCCLUSION,
-            types::QueryType::PipelineStatistics(_) => D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
         };
         // SAFETY: resolving queries into live `destination` buffer in `COPY_DEST`.
         unsafe {

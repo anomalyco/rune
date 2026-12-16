@@ -6,8 +6,6 @@
 //! [`rune_render::RendererCore`] with Rune's optional [`gpu_loss::GpuHost`] attachment and
 //! `Runtime`-facing offscreen/subtree-capture entry points.
 
-use crate::pixels::ImageAtlas;
-use crate::text::Atlas;
 
 mod device;
 mod facade;
@@ -355,75 +353,6 @@ pub struct Renderer {
     pub(self) gpu_host: Option<gpu_loss::GpuHost>,
 }
 
-impl Renderer {
-    #[doc(hidden)]
-    pub fn make_compact_glyph_unfaded(&self, device: &rune_gpu::Device) {
-        self.core.make_compact_glyph_unfaded(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_compact_glyph_lcd_unfaded(&self, device: &rune_gpu::Device) {
-        self.core.make_compact_glyph_lcd_unfaded(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_compact_glyph_lcd_gray(&self, device: &rune_gpu::Device) {
-        self.core.make_compact_glyph_lcd_gray(device);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[doc(hidden)]
-    pub fn make_image_fast(&self, device: &rune_gpu::Device) {
-        self.core.make_image_fast(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_backdrop_filter_composite(&self, device: &rune_gpu::Device) {
-        self.core.make_backdrop_filter_composite(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_affine_layer(&self, device: &rune_gpu::Device) {
-        self.core.make_affine_layer(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_layer_mask(&self, device: &rune_gpu::Device) {
-        self.core.make_layer_mask(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_scroll_fade_blur_pass1(&self, device: &rune_gpu::Device) {
-        self.core.make_scroll_fade_blur_pass1(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_scroll_fade_blur_composite(&self, device: &rune_gpu::Device) {
-        self.core.make_scroll_fade_blur_composite(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_drop_shadow_alpha_blur(&self, device: &rune_gpu::Device) {
-        self.core.make_drop_shadow_alpha_blur(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_drop_shadow_composite(&self, device: &rune_gpu::Device) {
-        self.core.make_drop_shadow_composite(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_cutout(&self, device: &rune_gpu::Device) {
-        self.core.make_cutout(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_motion_blur(&self, device: &rune_gpu::Device) {
-        self.core.make_motion_blur(device);
-    }
-}
-
-#[cfg(test)]
 impl std::ops::Deref for Renderer {
     type Target = rune_render::RendererCore;
     #[inline]
@@ -432,7 +361,6 @@ impl std::ops::Deref for Renderer {
     }
 }
 
-#[cfg(test)]
 impl std::ops::DerefMut for Renderer {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {

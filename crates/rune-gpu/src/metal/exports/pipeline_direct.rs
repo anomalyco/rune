@@ -28,7 +28,6 @@ use super::super::shader::{BindSamplerTarget, Point, ShaderStage, compile_direct
 use super::command::{
     BindGroupDescriptor, BindingResource, ComputePipelineDescriptor, RenderPipelineDescriptor,
 };
-use super::convert::to_wgpu_texture_format;
 use super::resources::{BindGroup, ComputePipeline, RenderPipeline};
 
 pub(super) fn create_bind_group_direct(
@@ -49,14 +48,14 @@ pub(super) fn create_bind_group_direct(
     for entry in layout.entries.iter() {
         let Some(given) = desc.entries.iter().find(|e| e.binding == entry.binding) else {
             shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 format!("{label}: missing binding {}", entry.binding),
             );
             group.invalid = true;
             return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
         };
         let dyn_idx = match entry.ty {
-            wgpu::BindingType::Buffer { has_dynamic_offset: true, .. } => {
+            crate::types::BindingType::Buffer { has_dynamic_offset: true, .. } => {
                 dynamic += 1;
                 Some(dynamic - 1)
             }
@@ -66,7 +65,7 @@ pub(super) fn create_bind_group_direct(
             bound_buffers.push(b.buffer.clone());
         }
         if let (
-            wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { .. }, .. },
+            crate::types::BindingType::Buffer { ty: crate::types::BufferBindingType::Storage { .. }, .. },
             BindingResource::Buffer(b),
         ) = (&entry.ty, &given.resource)
         {
@@ -97,7 +96,7 @@ pub(super) fn create_bind_group_direct(
             let slot = match try_target(entry, &mut counts[s]) {
                 Ok(slot) => slot,
                 Err(msg) => {
-                    shared.report(wgpu::ErrorFilter::Validation, format!("{label}: {msg}"));
+                    shared.report(crate::types::ErrorFilter::Validation, format!("{label}: {msg}"));
                     group.invalid = true;
                     return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
                 }
@@ -188,7 +187,7 @@ pub(super) fn create_bind_group_direct(
                 }
                 _ => {
                     shared.report(
-                        wgpu::ErrorFilter::Validation,
+                        crate::types::ErrorFilter::Validation,
                         format!("{label}: binding {} array resource requires direct binding array", entry.binding),
                     );
                     group.invalid = true;
@@ -261,7 +260,7 @@ pub(super) fn create_compute_pipeline_direct(
                     }
                 }
                 Err(err) => {
-                    shared.report(wgpu::ErrorFilter::Internal, format!("{label}: {err}"));
+                    shared.report(crate::types::ErrorFilter::Internal, format!("{label}: {err}"));
                     ComputePipeline { raw: None, layouts: Vec::new() }
                 }
             }
@@ -344,7 +343,7 @@ pub(super) fn create_render_pipeline_direct(
     let d = MTLRenderPipelineDescriptor::new();
     d.setVertexFunction(Some(&vs.function));
     let mut sized = [vs.sized, Vec::new()];
-    let mut color_buf = [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
+    let mut color_buf = [None; super::super::pass::MAX_COLOR_ATTACHMENTS];
     let mut color_len = 0usize;
     if let Some(frag) = &desc.fragment {
         match compile_direct(
@@ -368,15 +367,15 @@ pub(super) fn create_render_pipeline_direct(
                 return RenderPipeline::new(None, Vec::new());
             }
         }
-        color_len = frag.targets.len().min(crate::bundle_check::MAX_COLOR_ATTACHMENTS);
+        color_len = frag.targets.len().min(super::super::pass::MAX_COLOR_ATTACHMENTS);
         for (i, slot) in frag.targets.iter().enumerate() {
             let Some(target) = slot else { continue };
-            let wf = to_wgpu_texture_format(target.format);
+            let wf = target.format;
             if i < color_buf.len() {
                 color_buf[i] = Some(wf);
             }
             let Some(mtl_fmt) = try_pixel_format(wf) else {
-                shared.report(wgpu::ErrorFilter::Validation, format!("{label}: unsupported target format {:?}", target.format));
+                shared.report(crate::types::ErrorFilter::Validation, format!("{label}: unsupported target format {:?}", target.format));
                 return RenderPipeline::new(None, Vec::new());
             };
             // SAFETY: `i < frag.targets.len() <= 8`.
@@ -413,9 +412,9 @@ pub(super) fn create_render_pipeline_direct(
                     types::VertexStepMode::Instance => MTLVertexStepFunction::PerInstance,
                 });
                 for a in vb.attributes {
-                    let Some(fmt) = to_wgpu_vertex_format(a.format).and_then(try_vertex_format) else {
+                    let Some(fmt) = Some(a.format).and_then(try_vertex_format) else {
                         shared.report(
-                            wgpu::ErrorFilter::Validation,
+                            crate::types::ErrorFilter::Validation,
                             format!("{label}: unsupported vertex attribute format {:?}", a.format),
                         );
                         return RenderPipeline::new(None, Vec::new());
@@ -433,10 +432,10 @@ pub(super) fn create_render_pipeline_direct(
     let mut writes_depth = false;
     let mut writes_stencil = false;
     if let Some(ds) = &desc.depth_stencil {
-        let wgpu_ds_fmt = to_wgpu_texture_format(ds.format);
+        let wgpu_ds_fmt = ds.format;
         let Some(mtl_ds_fmt) = try_pixel_format(wgpu_ds_fmt) else {
             shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 format!("{label}: unsupported depth/stencil format {:?}", ds.format),
             );
             return RenderPipeline::new(None, Vec::new());
@@ -463,12 +462,12 @@ pub(super) fn create_render_pipeline_direct(
         }
         let Some(mtl_ds) = shared.device.newDepthStencilStateWithDescriptor(&ds_desc) else {
             shared.report(
-                wgpu::ErrorFilter::OutOfMemory,
+                crate::types::ErrorFilter::OutOfMemory,
                 format!("{label}: Metal could not create depth stencil state"),
             );
             return RenderPipeline::new(None, Vec::new());
         };
-        let bias = wgpu::DepthBiasState {
+        let bias = crate::types::DepthBiasState {
             constant: ds.bias.constant,
             slope_scale: ds.bias.slope_scale,
             clamp: ds.bias.clamp,
@@ -486,7 +485,7 @@ pub(super) fn create_render_pipeline_direct(
     ) {
         Ok(s) => s,
         Err(err) => {
-            shared.report(wgpu::ErrorFilter::Internal, format!("{label}: {err}"));
+            shared.report(crate::types::ErrorFilter::Internal, format!("{label}: {err}"));
             return RenderPipeline::new(None, Vec::new());
         }
     };
@@ -508,9 +507,9 @@ pub(super) fn create_render_pipeline_direct(
     } else {
         MTLDepthClipMode::Clip
     };
-    let pass_context = crate::bundle_check::PassContext::new(
+    let pass_context = super::super::pass::PassContext::new(
         &color_buf[..color_len],
-        desc.depth_stencil.as_ref().map(|ds| to_wgpu_texture_format(ds.format)),
+        desc.depth_stencil.as_ref().map(|ds| ds.format),
         desc.multisample.count.max(1),
         desc.multiview_mask,
         !writes_depth,
@@ -537,54 +536,6 @@ pub(super) fn create_render_pipeline_direct(
         })), Vec::new())
 }
 
-fn to_wgpu_vertex_format(f: types::VertexFormat) -> Option<wgpu::VertexFormat> {
-    use types::VertexFormat as V;
-    use wgpu::VertexFormat as W;
-    Some(match f {
-        V::Uint8 => W::Uint8,
-        V::Uint8x2 => W::Uint8x2,
-        V::Uint8x4 => W::Uint8x4,
-        V::Sint8 => W::Sint8,
-        V::Sint8x2 => W::Sint8x2,
-        V::Sint8x4 => W::Sint8x4,
-        V::Unorm8 => W::Unorm8,
-        V::Unorm8x2 => W::Unorm8x2,
-        V::Unorm8x4 => W::Unorm8x4,
-        V::Snorm8 => W::Snorm8,
-        V::Snorm8x2 => W::Snorm8x2,
-        V::Snorm8x4 => W::Snorm8x4,
-        V::Uint16 => W::Uint16,
-        V::Uint16x2 => W::Uint16x2,
-        V::Uint16x4 => W::Uint16x4,
-        V::Sint16 => W::Sint16,
-        V::Sint16x2 => W::Sint16x2,
-        V::Sint16x4 => W::Sint16x4,
-        V::Unorm16 => W::Unorm16,
-        V::Unorm16x2 => W::Unorm16x2,
-        V::Unorm16x4 => W::Unorm16x4,
-        V::Snorm16 => W::Snorm16,
-        V::Snorm16x2 => W::Snorm16x2,
-        V::Snorm16x4 => W::Snorm16x4,
-        V::Float16 => W::Float16,
-        V::Float16x2 => W::Float16x2,
-        V::Float16x4 => W::Float16x4,
-        V::Float32 => W::Float32,
-        V::Float32x2 => W::Float32x2,
-        V::Float32x3 => W::Float32x3,
-        V::Float32x4 => W::Float32x4,
-        V::Uint32 => W::Uint32,
-        V::Uint32x2 => W::Uint32x2,
-        V::Uint32x3 => W::Uint32x3,
-        V::Uint32x4 => W::Uint32x4,
-        V::Sint32 => W::Sint32,
-        V::Sint32x2 => W::Sint32x2,
-        V::Sint32x3 => W::Sint32x3,
-        V::Sint32x4 => W::Sint32x4,
-        V::Unorm10_10_10_2 => W::Unorm10_10_10_2,
-        V::Unorm8x4Bgra => W::Unorm8x4Bgra,
-        V::Float64 | V::Float64x2 | V::Float64x3 | V::Float64x4 => return None,
-    })
-}
 
 fn map_compare(c: types::CompareFunction) -> MTLCompareFunction {
     match c {

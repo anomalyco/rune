@@ -121,7 +121,7 @@ mod macos {
         let native = crate::gpu::metal::raw_device(&gpu.device).is_some();
         #[cfg(not(feature = "metal-backend"))]
         let native = false;
-        assert!(native || gpu.device.features().contains(rune_gpu::Features::PASSTHROUGH_SHADERS));
+        assert!(native);
         assert_eq!(renderer.format, rune_gpu::TextureFormat::Bgra8Unorm);
         // `prewarm_gpu_with` handed over the device the window took, before its first frame.
         let handle = handed.recv_timeout(std::time::Duration::from_secs(30)).expect("the prewarmed device's handle");

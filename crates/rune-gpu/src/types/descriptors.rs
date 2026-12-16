@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use super::{
     BufferAddress, BufferUsages, BufferUses, ExperimentalFeatures, Features, Label, Limits,
-    MemoryHints, PipelineStatisticsTypes, Trace,
+    MemoryHints, Trace,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -222,7 +222,6 @@ impl<L> QuerySetDescriptor<L> {
 pub enum QueryType {
     Occlusion,
     Timestamp,
-    PipelineStatistics(PipelineStatisticsTypes),
 }
 
 #[derive(Clone, Debug)]
@@ -238,63 +237,6 @@ pub struct ShaderModuleDescriptor<'a> {
     pub source: ShaderSource<'a>,
 }
 
-#[derive(Debug, Clone)]
-pub struct PassthroughShaderEntryPoint<'a> {
-    pub name: Cow<'a, str>,
-    pub workgroup_size: (u32, u32, u32),
-}
-
-#[derive(Debug, Clone)]
-pub struct CreateShaderModuleDescriptorPassthrough<'a, L> {
-    pub label: L,
-    pub entry_points: Cow<'a, [PassthroughShaderEntryPoint<'a>]>,
-    pub spirv: Option<Cow<'a, [u32]>>,
-    pub dxil: Option<Cow<'a, [u8]>>,
-    pub hlsl: Option<Cow<'a, str>>,
-    pub metallib: Option<Cow<'a, [u8]>>,
-    pub msl: Option<Cow<'a, str>>,
-    pub glsl: Option<Cow<'a, str>>,
-    pub wgsl: Option<Cow<'a, str>>,
-}
-
-impl<'a, L> CreateShaderModuleDescriptorPassthrough<'a, L> {
-    #[must_use]
-    pub fn map_label<K>(
-        &self,
-        fun: impl FnOnce(&L) -> K,
-    ) -> CreateShaderModuleDescriptorPassthrough<'a, K> {
-        CreateShaderModuleDescriptorPassthrough {
-            label: fun(&self.label),
-            entry_points: self.entry_points.clone(),
-            spirv: self.spirv.clone(),
-            dxil: self.dxil.clone(),
-            hlsl: self.hlsl.clone(),
-            metallib: self.metallib.clone(),
-            msl: self.msl.clone(),
-            glsl: self.glsl.clone(),
-            wgsl: self.wgsl.clone(),
-        }
-    }
-}
-
-impl<L: Default> Default for CreateShaderModuleDescriptorPassthrough<'_, L> {
-    fn default() -> Self {
-        Self {
-            label: Default::default(),
-            entry_points: Cow::Borrowed(&[]),
-            spirv: None,
-            dxil: None,
-            metallib: None,
-            msl: None,
-            hlsl: None,
-            glsl: None,
-            wgsl: None,
-        }
-    }
-}
-
-pub type ShaderModuleDescriptorPassthrough<'a> =
-    CreateShaderModuleDescriptorPassthrough<'a, Label<'a>>;
 
 #[derive(Debug, Clone)]
 pub struct CompilationInfo {

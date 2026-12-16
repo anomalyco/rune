@@ -25,10 +25,6 @@ use crate::types::{
 use super::super::compute::MetalComputePass;
 use super::super::encode::{MetalCommandBuffer, MetalEncoder};
 use super::super::pass::MetalPass;
-use super::convert::{
-    to_wgpu_aspect, to_wgpu_color, to_wgpu_extent, to_wgpu_index_format, to_wgpu_load_op,
-    to_wgpu_origin, to_wgpu_store_op, to_wgpu_subresource_range, to_wgpu_texel_layout,
-};
 use super::resources::{
     BindGroup, BindGroupLayout, Buffer, BufferSlice, ComputePipeline, ExternalTexture,
     PipelineCache, PipelineLayout, QuerySet, RenderPipeline, Sampler, ShaderModule, Texture,
@@ -223,7 +219,7 @@ impl CommandEncoder {
     fn ensure_unlocked(&self, op: &str) -> bool {
         if self.active_pass.load(Ordering::Acquire) {
             self.shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 format!("CommandEncoder::{op}: cannot encode while a render or compute pass is still active"),
             );
             false
@@ -235,7 +231,7 @@ impl CommandEncoder {
     fn check_gpu_buffer(&self, op: &str, buffer: &Buffer) -> bool {
         if buffer.is_mapped_or_pending() {
             self.shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 format!("CommandEncoder::{op}: cannot access a mapped or pending-map buffer on the GPU"),
             );
             return false;
@@ -316,12 +312,12 @@ impl CommandEncoder {
         }
         self.raw.copy_buffer_to_texture_direct(
             &source.buffer.raw,
-            to_wgpu_texel_layout(source.layout),
+            source.layout,
             &destination.texture.raw,
             destination.mip_level,
-            to_wgpu_origin(destination.origin),
-            to_wgpu_aspect(destination.aspect),
-            to_wgpu_extent(copy_size),
+            destination.origin,
+            destination.aspect,
+            copy_size,
         );
     }
 
@@ -339,11 +335,11 @@ impl CommandEncoder {
         self.raw.copy_texture_to_buffer_direct(
             &source.texture.raw,
             source.mip_level,
-            to_wgpu_origin(source.origin),
-            to_wgpu_aspect(source.aspect),
+            source.origin,
+            source.aspect,
             &destination.buffer.raw,
-            to_wgpu_texel_layout(destination.layout),
-            to_wgpu_extent(copy_size),
+            destination.layout,
+            copy_size,
         );
     }
 
@@ -357,13 +353,13 @@ impl CommandEncoder {
         self.raw.copy_texture_to_texture_direct(
             &source.texture.raw,
             source.mip_level,
-            to_wgpu_origin(source.origin),
-            to_wgpu_aspect(source.aspect),
+            source.origin,
+            source.aspect,
             &destination.texture.raw,
             destination.mip_level,
-            to_wgpu_origin(destination.origin),
-            to_wgpu_aspect(destination.aspect),
-            to_wgpu_extent(copy_size),
+            destination.origin,
+            destination.aspect,
+            copy_size,
         );
     }
 
@@ -394,7 +390,7 @@ impl CommandEncoder {
         super::super::clear::encode_clear_texture_direct(
             &self.raw,
             &texture.raw,
-            &to_wgpu_subresource_range(range),
+            range,
         );
     }
 
@@ -468,7 +464,7 @@ impl CommandEncoder {
             .is_err()
         {
             self.shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 "CommandEncoder::begin_render_pass: another pass is already active on this encoder".into(),
             );
             return RenderPass {
@@ -490,9 +486,9 @@ impl CommandEncoder {
                     view: &att.view.raw,
                     depth_slice: att.depth_slice,
                     resolve_target: att.resolve_target.map(|r| &*r.raw),
-                    ops: wgpu::Operations {
-                        load: to_wgpu_load_op(att.ops.load, to_wgpu_color),
-                        store: to_wgpu_store_op(att.ops.store),
+                    ops: crate::types::Operations {
+                        load: att.ops.load,
+                        store: (att.ops.store),
                     },
                 })
             })
@@ -502,13 +498,13 @@ impl CommandEncoder {
             .as_ref()
             .map(|ds| DirectDepthStencilAttachment {
                 view: &ds.view.raw,
-                depth_ops: ds.depth_ops.map(|o| wgpu::Operations {
-                    load: to_wgpu_load_op(o.load, |v| v),
-                    store: to_wgpu_store_op(o.store),
+                depth_ops: ds.depth_ops.map(|o| crate::types::Operations {
+                    load: o.load,
+                    store: (o.store),
                 }),
-                stencil_ops: ds.stencil_ops.map(|o| wgpu::Operations {
-                    load: to_wgpu_load_op(o.load, |v| v),
-                    store: to_wgpu_store_op(o.store),
+                stencil_ops: ds.stencil_ops.map(|o| crate::types::Operations {
+                    load: o.load,
+                    store: (o.store),
                 }),
             });
         let ts_writes = desc.timestamp_writes.as_ref().map(|t| {
@@ -539,7 +535,7 @@ impl CommandEncoder {
             .is_err()
         {
             self.shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 "CommandEncoder::begin_compute_pass: another pass is already active on this encoder".into(),
             );
             return ComputePass {
@@ -607,7 +603,7 @@ impl Drop for RenderPass<'_> {
 }
 
 impl RenderPass<'_> {
-    /// Erases the borrow on [`CommandEncoder`], matching `wgpu::RenderPass::forget_lifetime`.
+    /// Erases the borrow on [`CommandEncoder`], matching `crate::types::RenderPass::forget_lifetime`.
     #[must_use]
     pub fn forget_lifetime(mut self) -> RenderPass<'static> {
         RenderPass {
@@ -622,7 +618,7 @@ impl RenderPass<'_> {
     fn check_buf(&self, op: &str, buffer: &Buffer) -> bool {
         if buffer.is_mapped_or_pending() {
             self.shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 format!("RenderPass::{op}: cannot bind a mapped or pending-map buffer"),
             );
             return false;
@@ -662,7 +658,7 @@ impl RenderPass<'_> {
     pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'_>, index_format: IndexFormat) {
         if !self.check_buf("set_index_buffer", buffer_slice.buffer) { return; }
         if let Some(p) = &mut self.raw {
-            p.set_index_buffer_raw(&buffer_slice.buffer.raw.store, to_wgpu_index_format(index_format), buffer_slice.offset);
+            p.set_index_buffer_raw(&buffer_slice.buffer.raw.store, index_format, buffer_slice.offset);
         }
     }
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
@@ -732,7 +728,7 @@ impl Drop for ComputePass<'_> {
 }
 
 impl ComputePass<'_> {
-    /// Erases the borrow on [`CommandEncoder`], matching `wgpu::ComputePass::forget_lifetime`.
+    /// Erases the borrow on [`CommandEncoder`], matching `crate::types::ComputePass::forget_lifetime`.
     #[must_use]
     pub fn forget_lifetime(mut self) -> ComputePass<'static> {
         ComputePass {
@@ -747,7 +743,7 @@ impl ComputePass<'_> {
     fn check_buf(&self, op: &str, buffer: &Buffer) -> bool {
         if buffer.is_mapped_or_pending() {
             self.shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 format!("ComputePass::{op}: cannot bind a mapped or pending-map buffer"),
             );
             return false;

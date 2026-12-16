@@ -1,5 +1,5 @@
 //! Pure, cross-platform parameter packing and validation helpers for WebGPU external textures
-//! (`wgpu::Features::EXTERNAL_TEXTURE`, `texture_external`) on Rune's native Metal backend.
+//! (`crate::types::Features::EXTERNAL_TEXTURE`, `texture_external`) on Rune's native Metal backend.
 //!
 //! Because `wgpu` forwards calls on a `custom` backend without running `wgpu-core`'s validation
 //! pass, these helpers enforce `wgpu-core` 30.0.1's exact feature gates, plane-count/component
@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+#![cfg_attr(not(test), allow(dead_code))]
 use core::mem::{offset_of, size_of};
 
 /// Exact byte size of Naga's `NagaExternalTextureParams` MSL uniform struct (16-byte aligned).
@@ -44,8 +45,8 @@ fn invalid(args: std::fmt::Arguments<'_>) -> String {
 pub(crate) struct ExternalTextureParams {
     pub(crate) yuv_conversion_matrix: [f32; 16],
     pub(crate) gamut_conversion_matrix: [f32; 12],
-    pub(crate) src_transfer_function: wgpu::ExternalTextureTransferFunction,
-    pub(crate) dst_transfer_function: wgpu::ExternalTextureTransferFunction,
+    pub(crate) src_transfer_function: crate::types::ExternalTextureTransferFunction,
+    pub(crate) dst_transfer_function: crate::types::ExternalTextureTransferFunction,
     pub(crate) sample_transform: [f32; 6],
     pub(crate) load_transform: [f32; 6],
     pub(crate) size: [u32; 2],
@@ -69,7 +70,7 @@ const _: () = {
 impl ExternalTextureParams {
     /// Packs `desc` into Naga's `NagaExternalTextureParams` layout, inserting the required
     /// 4th-float padding element after each column of the 3x3 `gamut_conversion_matrix`.
-    pub(crate) fn from_desc(desc: &wgpu::ExternalTextureDescriptor<'_>) -> Self {
+    pub(crate) fn from_desc(desc: &crate::ExternalTextureDescriptor<'_>) -> Self {
         let g = desc.gamut_conversion_matrix;
         Self {
             yuv_conversion_matrix: desc.yuv_conversion_matrix,
@@ -88,8 +89,8 @@ impl ExternalTextureParams {
         }
     }
 
-    /// Identity single-plane parameters used when a regular `wgpu::TextureView` is bound directly
-    /// to a `wgpu::BindingType::ExternalTexture` layout entry (`size: [0, 0]` tells Naga to query
+    /// Identity single-plane parameters used when a regular `crate::types::TextureView` is bound directly
+    /// to a `crate::types::BindingType::ExternalTexture` layout entry (`size: [0, 0]` tells Naga to query
     /// plane 0's dimensions). Matches `wgpu-core`'s `default_external_texture_params_buffer`.
     pub(crate) fn default_for_texture_view() -> Self {
         Self {
@@ -104,8 +105,8 @@ impl ExternalTextureParams {
                 0.0, 1.0, 0.0, 0.0,
                 0.0, 0.0, 1.0, 0.0,
             ],
-            src_transfer_function: wgpu::ExternalTextureTransferFunction::default(),
-            dst_transfer_function: wgpu::ExternalTextureTransferFunction::default(),
+            src_transfer_function: crate::types::ExternalTextureTransferFunction::default(),
+            dst_transfer_function: crate::types::ExternalTextureTransferFunction::default(),
             sample_transform: [
                 1.0, 0.0,
                 0.0, 1.0,
@@ -164,21 +165,21 @@ impl ExternalTextureParams {
 /// Texture view metadata inspected during external-texture creation and bind-group validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlaneInfo {
-    pub(crate) format: wgpu::TextureFormat,
-    pub(crate) aspect: wgpu::TextureAspect,
-    pub(crate) dimension: wgpu::TextureViewDimension,
+    pub(crate) format: crate::types::TextureFormat,
+    pub(crate) aspect: crate::types::TextureAspect,
+    pub(crate) dimension: crate::types::TextureViewDimension,
     pub(crate) sample_count: u32,
     pub(crate) mip_level_count: u32,
-    pub(crate) usage: wgpu::TextureUsages,
+    pub(crate) usage: crate::types::TextureUsages,
 }
 
-/// Ensures `wgpu::Features::EXTERNAL_TEXTURE` was enabled on the device.
-pub(crate) fn require_feature(device_features: wgpu::Features, context: &str) -> Result<(), String> {
-    if device_features.contains(wgpu::Features::EXTERNAL_TEXTURE) {
+/// Ensures `crate::types::Features::EXTERNAL_TEXTURE` was enabled on the device.
+pub(crate) fn require_feature(device_features: crate::types::Features, context: &str) -> Result<(), String> {
+    if device_features.contains(crate::types::Features::EXTERNAL_TEXTURE) {
         Ok(())
     } else {
         Err(invalid(format_args!(
-            "{context}: external textures require wgpu::Features::EXTERNAL_TEXTURE to be enabled on the device"
+            "{context}: external textures require crate::types::Features::EXTERNAL_TEXTURE to be enabled on the device"
         )))
     }
 }
@@ -186,20 +187,20 @@ pub(crate) fn require_feature(device_features: wgpu::Features, context: &str) ->
 /// Returns the required channel count for plane index `plane` of `format`, or `None` if `plane` is
 /// out of range for `format`.
 pub(crate) const fn expected_plane_components(
-    format: wgpu::ExternalTextureFormat,
+    format: crate::types::ExternalTextureFormat,
     plane: usize,
 ) -> Option<u8> {
     match format {
-        wgpu::ExternalTextureFormat::Rgba => match plane {
+        crate::types::ExternalTextureFormat::Rgba => match plane {
             0 => Some(4),
             _ => None,
         },
-        wgpu::ExternalTextureFormat::Nv12 => match plane {
+        crate::types::ExternalTextureFormat::Nv12 => match plane {
             0 => Some(1),
             1 => Some(2),
             _ => None,
         },
-        wgpu::ExternalTextureFormat::Yu12 => match plane {
+        crate::types::ExternalTextureFormat::Yu12 => match plane {
             0..=2 => Some(1),
             _ => None,
         },
@@ -208,8 +209,8 @@ pub(crate) const fn expected_plane_components(
 
 /// Validates a `Device::create_external_texture` call against `wgpu-core` 30.0.1 rules.
 pub(crate) fn validate_create_external_texture(
-    device_features: wgpu::Features,
-    desc: &wgpu::ExternalTextureDescriptor<'_>,
+    device_features: crate::types::Features,
+    desc: &crate::ExternalTextureDescriptor<'_>,
     planes: &[PlaneInfo],
     label: &str,
 ) -> Result<(), String> {
@@ -236,13 +237,13 @@ pub(crate) fn validate_create_external_texture(
                 plane.aspect,
             )));
         };
-        if !matches!(sample_type, wgpu::TextureSampleType::Float { filterable: true }) {
+        if !matches!(sample_type, crate::types::TextureSampleType::Float { filterable: true }) {
             return Err(invalid(format_args!(
                 "{label}: external texture plane {i} expects a filterable float sample type, got {:?} ({sample_type:?})",
                 plane.format,
             )));
         }
-        if plane.dimension != wgpu::TextureViewDimension::D2 {
+        if plane.dimension != crate::types::TextureViewDimension::D2 {
             return Err(invalid(format_args!(
                 "{label}: external texture plane {i} expects 2D view dimension, got {:?}",
                 plane.dimension,
@@ -262,7 +263,7 @@ pub(crate) fn validate_create_external_texture(
                 plane.format,
             )));
         }
-        if !plane.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+        if !plane.usage.contains(crate::types::TextureUsages::TEXTURE_BINDING) {
             return Err(invalid(format_args!(
                 "{label}: external texture plane {i} is missing TextureUsages::TEXTURE_BINDING",
             )));
@@ -271,14 +272,14 @@ pub(crate) fn validate_create_external_texture(
     Ok(())
 }
 
-/// Validates binding a plain `wgpu::TextureView` directly to a `wgpu::BindingType::ExternalTexture`
+/// Validates binding a plain `crate::types::TextureView` directly to a `crate::types::BindingType::ExternalTexture`
 /// layout entry (WebGPU / `wgpu-core` 30.0.1 `texture_use_parameters`).
 pub(crate) fn validate_texture_view_binding(
     binding: u32,
     view: PlaneInfo,
     label: &str,
 ) -> Result<(), String> {
-    if view.dimension != wgpu::TextureViewDimension::D2 {
+    if view.dimension != crate::types::TextureViewDimension::D2 {
         return Err(invalid(format_args!(
             "{label}: binding {binding} external texture expects 2D TextureView dimension, got {:?}",
             view.dimension,
@@ -292,9 +293,9 @@ pub(crate) fn validate_texture_view_binding(
     }
     if !matches!(
         view.format,
-        wgpu::TextureFormat::Rgba8Unorm
-            | wgpu::TextureFormat::Bgra8Unorm
-            | wgpu::TextureFormat::Rgba16Float
+        crate::types::TextureFormat::Rgba8Unorm
+            | crate::types::TextureFormat::Bgra8Unorm
+            | crate::types::TextureFormat::Rgba16Float
     ) {
         return Err(invalid(format_args!(
             "{label}: binding {binding} external texture accepts Rgba8Unorm, Bgra8Unorm, or Rgba16Float TextureView, got {:?}",
@@ -307,7 +308,7 @@ pub(crate) fn validate_texture_view_binding(
             view.sample_count,
         )));
     }
-    if !view.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+    if !view.usage.contains(crate::types::TextureUsages::TEXTURE_BINDING) {
         return Err(invalid(format_args!(
             "{label}: binding {binding} TextureView is missing TextureUsages::TEXTURE_BINDING",
         )));
@@ -315,16 +316,16 @@ pub(crate) fn validate_texture_view_binding(
     Ok(())
 }
 
-/// Validates a `wgpu::BindGroupLayoutEntry` whose type is `BindingType::ExternalTexture`.
+/// Validates a `crate::types::BindGroupLayoutEntry` whose type is `BindingType::ExternalTexture`.
 pub(crate) fn validate_bind_group_layout_entry(
-    device_features: wgpu::Features,
-    entry: &wgpu::BindGroupLayoutEntry,
+    device_features: crate::types::Features,
+    entry: &crate::types::BindGroupLayoutEntry,
     label: &str,
 ) -> Result<(), String> {
-    if !matches!(entry.ty, wgpu::BindingType::ExternalTexture) {
+    if !matches!(entry.ty, crate::types::BindingType::ExternalTexture) {
         return Ok(());
     }
-    if !device_features.contains(wgpu::Features::EXTERNAL_TEXTURE) {
+    if !device_features.contains(crate::types::Features::EXTERNAL_TEXTURE) {
         require_feature(device_features, &format!("{label} (binding {})", entry.binding))?;
     }
     if entry.count.is_some() {

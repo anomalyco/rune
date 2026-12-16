@@ -85,8 +85,6 @@ extern "C" {
     pub fn create_render_pipeline_async(this: &GpuDevice, descriptor: &Object) -> Promise;
     #[wasm_bindgen(method, js_name = createCommandEncoder)]
     pub fn create_command_encoder_empty(this: &GpuDevice) -> GpuCommandEncoder;
-    #[wasm_bindgen(method, js_name = createRenderBundleEncoder)]
-    pub fn create_render_bundle_encoder(this: &GpuDevice, descriptor: &Object) -> GpuRenderBundleEncoder;
     #[wasm_bindgen(method, js_name = createQuerySet)]
     pub fn create_query_set(this: &GpuDevice, descriptor: &Object) -> GpuQuerySet;
     #[wasm_bindgen(method, js_name = pushErrorScope)]
@@ -270,8 +268,6 @@ extern "C" {
     pub fn begin_occlusion_query(this: &GpuRenderPassEncoder, query_index: u32);
     #[wasm_bindgen(method, js_name = endOcclusionQuery)]
     pub fn end_occlusion_query(this: &GpuRenderPassEncoder);
-    #[wasm_bindgen(method, js_name = executeBundles)]
-    pub fn execute_bundles(this: &GpuRenderPassEncoder, bundles: &Array);
     #[wasm_bindgen(method, js_name = pushDebugGroup)]
     pub fn push_debug_group(this: &GpuRenderPassEncoder, group_label: &str);
     #[wasm_bindgen(method, js_name = popDebugGroup)]
@@ -305,45 +301,6 @@ extern "C" {
     pub fn insert_debug_marker(this: &GpuComputePassEncoder, marker_label: &str);
     #[wasm_bindgen(method)]
     pub fn end(this: &GpuComputePassEncoder);
-
-    #[derive(Clone, Debug)]
-    #[wasm_bindgen(js_name = GPURenderBundleEncoder)]
-    pub type GpuRenderBundleEncoder;
-    #[wasm_bindgen(method, js_name = setPipeline)]
-    pub fn set_pipeline(this: &GpuRenderBundleEncoder, pipeline: &GpuRenderPipeline);
-    #[wasm_bindgen(method, js_name = setBindGroup)]
-    pub fn set_bind_group(this: &GpuRenderBundleEncoder, index: u32, bind_group: Option<&GpuBindGroup>);
-    #[wasm_bindgen(method, js_name = setBindGroup)]
-    pub fn set_bind_group_with_offsets(
-        this: &GpuRenderBundleEncoder, index: u32, bind_group: Option<&GpuBindGroup>,
-        offsets: &Uint32Array, start: u32, length: u32,
-    );
-    #[wasm_bindgen(method, js_name = setIndexBuffer)]
-    pub fn set_index_buffer(this: &GpuRenderBundleEncoder, buffer: &GpuBuffer, fmt: &JsValue, offset: f64, size: f64);
-    #[wasm_bindgen(method, js_name = setVertexBuffer)]
-    pub fn set_vertex_buffer(this: &GpuRenderBundleEncoder, slot: u32, buffer: Option<&GpuBuffer>, offset: f64, size: f64);
-    #[wasm_bindgen(method)]
-    pub fn draw(this: &GpuRenderBundleEncoder, verts: u32, insts: u32, first_vert: u32, first_inst: u32);
-    #[wasm_bindgen(method, js_name = drawIndexed)]
-    pub fn draw_indexed(
-        this: &GpuRenderBundleEncoder, idx_count: u32, insts: u32, first_idx: u32, base_vert: i32, first_inst: u32,
-    );
-    #[wasm_bindgen(method, js_name = drawIndirect)]
-    pub fn draw_indirect(this: &GpuRenderBundleEncoder, buffer: &GpuBuffer, offset: f64);
-    #[wasm_bindgen(method, js_name = drawIndexedIndirect)]
-    pub fn draw_indexed_indirect(this: &GpuRenderBundleEncoder, buffer: &GpuBuffer, offset: f64);
-    #[wasm_bindgen(method, js_name = pushDebugGroup)]
-    pub fn push_debug_group(this: &GpuRenderBundleEncoder, group_label: &str);
-    #[wasm_bindgen(method, js_name = popDebugGroup)]
-    pub fn pop_debug_group(this: &GpuRenderBundleEncoder);
-    #[wasm_bindgen(method, js_name = insertDebugMarker)]
-    pub fn insert_debug_marker(this: &GpuRenderBundleEncoder, marker_label: &str);
-    #[wasm_bindgen(method, js_name = finish)]
-    pub fn finish_with_descriptor(this: &GpuRenderBundleEncoder, descriptor: &Object) -> GpuRenderBundle;
-
-    #[derive(Clone, Debug)]
-    #[wasm_bindgen(js_name = GPURenderBundle)]
-    pub type GpuRenderBundle;
 
     #[derive(Clone, Debug)]
     #[wasm_bindgen(js_name = GPUQuerySet)]

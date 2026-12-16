@@ -29,6 +29,7 @@ const MAX_DETACHED_REAPERS: usize = 4;
 
 static DETACHED_REAPERS: AtomicUsize = AtomicUsize::new(0);
 
+#[allow(deprecated)]
 fn try_reserve_reaper_slot() -> bool {
     DETACHED_REAPERS
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {

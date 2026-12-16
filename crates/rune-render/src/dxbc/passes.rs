@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::{ABI_MATCHES, Shaders, TrackedShader, WGSL, emit_precompiled_fallback, load, load_modules};
+use super::{ABI_MATCHES, Shaders, WGSL, emit_precompiled_fallback, load, load_modules};
 
 // The built-in passes besides the uber shader, compiled by regen_dxbc from their WGSL as wgpu
 // would, and the BLAKE3 of the WGSL each came from (`uber/pass_dxbc_hash.rs`).
@@ -136,8 +136,9 @@ pub fn backdrop_composite(device: &rune_gpu::Device, wgsl: &str) -> Option<Shade
         fresh,
         WGSL,
         |m| Shaders {
-            vertex: TrackedShader::untracked(m[0].clone()),
-            fragment: TrackedShader::untracked(m[1].clone()),
+            vertex: m[0].clone(),
+            fragment: m[1].clone(),
+            precompiled: true,
         },
     )
 }
@@ -260,8 +261,9 @@ fn load_paired_pass<T>(
         WGSL,
         |m| {
             let shaders = Shaders {
-                vertex: TrackedShader::untracked(m[0].clone()),
-                fragment: TrackedShader::untracked(m[1].clone()),
+                vertex: m[0].clone(),
+                fragment: m[1].clone(),
+                precompiled: true,
             };
             let pipeline = make_pipeline(&shaders);
             (shaders, pipeline)

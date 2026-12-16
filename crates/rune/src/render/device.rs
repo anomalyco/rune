@@ -622,11 +622,6 @@ impl Gpu {
         descriptor.backend_options.dx12.latency_waitable_object = rune_gpu::Dx12UseFrameLatencyWaitableObject::DontWait;
         // Shipped `dxcompiler.dll` beside the executable by full path, else FXC (`d3dcompiler_47.dll`).
         descriptor.backend_options.dx12.shader_compiler = Self::dx12_compiler();
-        // Honour `WGPU_GL_FENCE_BEHAVIOR`, `WGPU_GLES_MINOR_VERSION`, and `WGPU_GL_DEBUG_FNS`.
-        // Use `default().with_env()` rather than `from_env_or_default()` because `wgpu-types`
-        // 30.0.1's `from_env_or_default()` hardcodes `GlFenceBehavior::Normal` instead of reading
-        // `WGPU_GL_FENCE_BEHAVIOR`.
-        descriptor.backend_options.gl = rune_gpu::GlBackendOptions::default().with_env();
         descriptor
     }
 
@@ -717,9 +712,6 @@ mod adapter_tests;
 #[cfg(test)]
 #[path = "device_power_tests.rs"]
 mod power_tests;
-#[cfg(test)]
-#[path = "device_gl_tests.rs"]
-mod gl_tests;
 
 #[cfg(test)]
 mod meta_tests {

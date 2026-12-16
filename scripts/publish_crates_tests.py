@@ -290,7 +290,7 @@ class PublishCratesTests(unittest.TestCase):
         for _folder, _repo_pkg, pub_name, _lib_name, _lic in EXPECTED_CRATES:
             self.assertEqual(patches[pub_name]["path"], f"../unpacked/{pub_name}-{TEST_VERSION}")
 
-        root_patches = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))["patch"]["crates-io"]
+        root_patches = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")).get("patch", {}).get("crates-io", {})
         for crate_name, spec in root_patches.items():
             self.assertEqual(patches[crate_name]["path"], f"../../src/{spec['path']}")
 

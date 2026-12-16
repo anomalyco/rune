@@ -17,7 +17,6 @@ fn adapter_info(name: &str, device_type: rune_gpu::DeviceType, backend: rune_gpu
         subgroup_min_size: 0,
         subgroup_max_size: 0,
         transient_saves_memory: None,
-        limit_bucket: None,
     }
 }
 

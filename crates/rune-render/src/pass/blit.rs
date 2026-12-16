@@ -107,11 +107,7 @@ pub fn is_sampleable_d2_source(src_tex: &rune_gpu::Texture, view_format: rune_gp
 /// never on the steady-state per-frame reuse fast path.
 pub fn should_prefer_blit(adapter: Option<&rune_gpu::Adapter>) -> bool {
     if let Some(adapter) = adapter {
-        return matches!(adapter.get_info().backend, rune_gpu::Backend::Metal)
-            && adapter
-                .get_downlevel_capabilities()
-                .flags
-                .contains(rune_gpu::DownlevelFlags::BASE_VERTEX);
+        return matches!(adapter.get_info().backend, rune_gpu::Backend::Metal);
     }
     cfg!(target_vendor = "apple")
 }
@@ -322,7 +318,7 @@ impl BackdropBlit {
         let pipeline = cache.as_ref().and_then(|c| c.get_backdrop_blit(format)).unwrap_or_else(|| {
             let module = base.module.get_or_insert_with(|| {
                 base_missing = false;
-                let m = crate::dxbc::TrackedShader::from_wgsl(device, Some("backdrop blit"), BACKDROP_BLIT_WGSL);
+                let m = crate::dxbc::shader_from_wgsl(device, Some("backdrop blit"), BACKDROP_BLIT_WGSL);
                 if let Some(c) = &cache {
                     c.put_backdrop_blit_base(super::super::pipelines::cache::BackdropBlitBase {
                         layout: base.layout.clone(),
@@ -465,7 +461,7 @@ impl WarmedBackdropBlit {
         let base_missing = cached_base.is_none();
         let mut base = cached_base.unwrap_or_else(|| BackdropBlit::make_base(device));
         let module = base.module.take().unwrap_or_else(|| {
-            crate::dxbc::TrackedShader::from_wgsl(device, Some("backdrop blit"), BACKDROP_BLIT_WGSL)
+            crate::dxbc::shader_from_wgsl(device, Some("backdrop blit"), BACKDROP_BLIT_WGSL)
         });
         let mut pipelines = Vec::with_capacity(formats.len());
         for fmt in formats {

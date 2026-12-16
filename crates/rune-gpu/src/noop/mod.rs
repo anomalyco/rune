@@ -23,7 +23,7 @@ use crate::error_hub::{ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backend, Backends, BufferAddress, BufferDescriptor, BufferSize,
     CommandEncoderDescriptor, CreateSurfaceError, DeviceDescriptor, DeviceKey, DeviceType,
-    DisplayHdrInfo, DownlevelCapabilities, ErrorFilter, ExternalTextureDescriptor, Extent3d,
+    DisplayHdrInfo, ErrorFilter, ExternalTextureDescriptor, Extent3d,
     Features, InstanceDescriptor, InternalCounters, Label, Limits, MAXIMUM_SUBGROUP_MAX_SIZE,
     MINIMUM_SUBGROUP_MIN_SIZE, NoopBackendOptions, PipelineCacheDescriptor, PollError, PollStatus,
     PollType, PresentationTimestamp, QuerySetDescriptor, RequestAdapterError,
@@ -236,7 +236,6 @@ impl NoopAdapter {
     #[must_use] pub fn get_info(&self) -> AdapterInfo { self.info.clone() }
     #[must_use] pub fn features(&self) -> Features { self.features }
     #[must_use] pub fn limits(&self) -> Limits { self.limits.clone() }
-    #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
     #[must_use] pub fn is_surface_supported(&self, _surface: &NoopSurface<'_>) -> bool { false }
     #[must_use] pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
         format.guaranteed_format_features(self.features)

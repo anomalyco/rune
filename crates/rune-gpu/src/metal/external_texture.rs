@@ -1,4 +1,4 @@
-//! Metal external textures (`wgpu::ExternalTexture`, `texture_external`): wraps 1–3 validated 2D
+//! Metal external textures (`crate::types::ExternalTexture`, `texture_external`): wraps 1–3 validated 2D
 //! plane texture views together with an immutable 208-byte `NagaExternalTextureParams` shared
 //! uniform buffer matching `wgpu` 30.0.1's MSL lowering.
 
@@ -9,7 +9,6 @@ use std::sync::Arc;
 use objc2::rc::Retained;
 use objc2_metal::{MTLResource, MTLTexture};
 use rune_core::sync::Mutex;
-use wgpu::custom::ExternalTextureInterface;
 
 use crate::external_texture::{
     ExternalTextureParams, PARAMS_BYTES, PlaneInfo, expand_plane_indices, require_feature,
@@ -33,7 +32,7 @@ enum ExternalTextureState {
     Live(ExternalTextureLive),
     /// Creation failed (validation or OOM already reported to the device error scope).
     Invalid,
-    /// Explicitly destroyed via `wgpu::ExternalTexture::destroy`.
+    /// Explicitly destroyed via `crate::types::ExternalTexture::destroy`.
     Destroyed,
 }
 
@@ -49,7 +48,7 @@ pub(super) struct BoundExternalTexture {
     pub(super) params: Arc<Store>,
 }
 
-/// Native Metal backing type for `wgpu::ExternalTexture`.
+/// Native Metal backing type for `crate::types::ExternalTexture`.
 pub(crate) struct MetalExternalTexture {
     device_id: usize,
     state: Mutex<ExternalTextureState>,
@@ -92,14 +91,14 @@ impl MetalExternalTexture {
     /// and returns a `MetalExternalTexture` (reporting errors to `shared` instead of panicking).
     pub(crate) fn new(
         shared: &Shared,
-        device_features: wgpu::Features,
-        desc: &wgpu::ExternalTextureDescriptor<'_>,
-        planes: &[&wgpu::TextureView],
+        device_features: crate::types::Features,
+        desc: &crate::ExternalTextureDescriptor<'_>,
+        planes: &[&MetalView],
     ) -> Self {
         let device_id = shared.device_id();
         let label = desc.label.unwrap_or("external texture");
         if let Err(msg) = require_feature(device_features, label) {
-            shared.report(wgpu::ErrorFilter::Validation, msg);
+            shared.report(crate::types::ErrorFilter::Validation, msg);
             return Self::invalid(device_id);
         }
 
@@ -107,16 +106,16 @@ impl MetalExternalTexture {
         let mut infos = Vec::with_capacity(planes.len());
         let mut has_invalid_view = false;
         for (i, plane) in planes.iter().enumerate() {
-            let Some(mv) = plane.as_custom::<MetalView>() else {
+            let mv = *plane; if false {
                 shared.report(
-                    wgpu::ErrorFilter::Validation,
+                    crate::types::ErrorFilter::Validation,
                     format!("{label}: external texture plane {i} does not belong to Rune's Metal backend"),
                 );
                 return Self::invalid(device_id);
             };
             if !view_matches_device(shared, &mv.raw) {
                 shared.report(
-                    wgpu::ErrorFilter::Validation,
+                    crate::types::ErrorFilter::Validation,
                     format!("{label}: external texture plane {i} belongs to a different device"),
                 );
                 return Self::invalid(device_id);
@@ -129,7 +128,7 @@ impl MetalExternalTexture {
         }
 
         if let Err(msg) = validate_create_external_texture(device_features, desc, &infos, label) {
-            shared.report(wgpu::ErrorFilter::Validation, msg);
+            shared.report(crate::types::ErrorFilter::Validation, msg);
             return Self::invalid(device_id);
         }
         if has_invalid_view {
@@ -141,7 +140,7 @@ impl MetalExternalTexture {
         let params_label = desc.label.map(|l| format!("{l} params"));
         let Some(buf) = BufferRaw::with_bytes(shared, &bytes, params_label.as_deref()) else {
             shared.report(
-                wgpu::ErrorFilter::OutOfMemory,
+                crate::types::ErrorFilter::OutOfMemory,
                 format!(
                     "{label}: Metal could not allocate {PARAMS_BYTES}-byte external texture params buffer"
                 ),
@@ -169,7 +168,7 @@ impl MetalExternalTexture {
     ) -> Option<BoundExternalTexture> {
         if self.device_id != shared.device_id() {
             shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 format!("{label}: binding {binding} external texture belongs to a different device"),
             );
             return None;
@@ -180,7 +179,7 @@ impl MetalExternalTexture {
             ExternalTextureState::Destroyed => {
                 drop(guard);
                 shared.report(
-                    wgpu::ErrorFilter::Validation,
+                    crate::types::ErrorFilter::Validation,
                     format!("{label}: binding {binding} external texture has been destroyed"),
                 );
                 None
@@ -200,8 +199,8 @@ impl MetalExternalTexture {
     }
 }
 
-impl ExternalTextureInterface for MetalExternalTexture {
-    fn destroy(&self) {
+impl MetalExternalTexture {
+    pub(crate) fn destroy(&self) {
         let old = {
             let mut guard = self.state.lock();
             if matches!(*guard, ExternalTextureState::Live(_)) {
@@ -214,25 +213,19 @@ impl ExternalTextureInterface for MetalExternalTexture {
     }
 }
 
-/// Validates and expands a plain `wgpu::TextureView` bound directly to a
-/// `wgpu::BindingType::ExternalTexture` layout entry, repeating the view across all 3 plane slots
+/// Validates and expands a plain `crate::types::TextureView` bound directly to a
+/// `crate::types::BindingType::ExternalTexture` layout entry, repeating the view across all 3 plane slots
 /// and pairing it with `shared`'s lazy identity `NagaExternalTextureParams` buffer.
 pub(super) fn bind_texture_view(
     shared: &Shared,
-    view: &wgpu::TextureView,
+    view: &MetalView,
     binding: u32,
     label: &str,
 ) -> Option<BoundExternalTexture> {
-    let Some(mv) = view.as_custom::<MetalView>() else {
-        shared.report(
-            wgpu::ErrorFilter::Validation,
-            format!("{label}: binding {binding} TextureView does not belong to Rune's Metal backend"),
-        );
-        return None;
-    };
+    let mv = view;
     if !view_matches_device(shared, &mv.raw) {
         shared.report(
-            wgpu::ErrorFilter::Validation,
+            crate::types::ErrorFilter::Validation,
             format!("{label}: binding {binding} TextureView belongs to a different device"),
         );
         return None;
@@ -241,7 +234,7 @@ pub(super) fn bind_texture_view(
         return None;
     };
     if let Err(msg) = validate_texture_view_binding(binding, view_plane_info(&mv.raw), label) {
-        shared.report(wgpu::ErrorFilter::Validation, msg);
+        shared.report(crate::types::ErrorFilter::Validation, msg);
         return None;
     }
     let params = shared.default_external_texture_params()?;

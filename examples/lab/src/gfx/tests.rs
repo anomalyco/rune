@@ -181,8 +181,7 @@ fn amd_removed_device_recreation_needs_release_gpu() {
 
     let request_amd = |adapter: &rune_gpu::Adapter| -> Result<(rune_gpu::Device, rune_gpu::Queue), String> {
         let optional = rune_gpu::Features::TIMESTAMP_QUERY
-            | rune_gpu::Features::DUAL_SOURCE_BLENDING
-            | rune_gpu::Features::PASSTHROUGH_SHADERS;
+            | rune_gpu::Features::DUAL_SOURCE_BLENDING;
         let required_features = adapter.features() & optional;
         let limits = adapter.limits();
         rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
@@ -346,8 +345,7 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
 
     let open_device = |adapter: &rune_gpu::Adapter| -> (rune_gpu::Device, rune_gpu::Queue) {
         let optional = rune_gpu::Features::TIMESTAMP_QUERY
-            | rune_gpu::Features::DUAL_SOURCE_BLENDING
-            | rune_gpu::Features::PASSTHROUGH_SHADERS;
+            | rune_gpu::Features::DUAL_SOURCE_BLENDING;
         let required_features = adapter.features() & optional;
         let limits = adapter.limits();
         rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {

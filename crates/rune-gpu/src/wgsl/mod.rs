@@ -163,6 +163,8 @@ static RUNTIME_HOOKS: OnceLock<WgslRuntimeHooks> = OnceLock::new();
 pub fn register_runtime_hooks() -> bool {
     #[cfg(target_os = "windows")]
     install_dx12_hook();
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    crate::metal::register_wgsl_compiler();
     RUNTIME_HOOKS
         .set(WgslRuntimeHooks {
             to_msl: compile_to_msl,

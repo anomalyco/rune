@@ -75,8 +75,7 @@ fn map_range_type(ty: &types::BindingType) -> Option<D3D12_DESCRIPTOR_RANGE_TYPE
             ty: types::BufferBindingType::Storage { read_only: true },
             ..
         }
-        | types::BindingType::Texture { .. }
-        | types::BindingType::AccelerationStructure { .. } => Some(D3D12_DESCRIPTOR_RANGE_TYPE_SRV),
+        | types::BindingType::Texture { .. } => Some(D3D12_DESCRIPTOR_RANGE_TYPE_SRV),
         types::BindingType::Buffer {
             ty: types::BufferBindingType::Storage { read_only: false },
             ..

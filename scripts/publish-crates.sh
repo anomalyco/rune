@@ -244,13 +244,9 @@ done <<< "$(awk '
     }
   }
   END {
-    if (bad || seen == 0 || seen != parsed) { exit 1 }
+    if (bad || seen != parsed) { exit 1 }
   }
 ' "$SRC/Cargo.toml")"
-if [ "${#PATCHED_VENDOR_CRATES[@]}" -eq 0 ]; then
-  echo "error: no [patch.crates-io] path entries found in $SRC/Cargo.toml" >&2
-  exit 1
-fi
 
 # Locate the crates.io README template (prefer archived copy, fall back to script's sibling).
 if [ -f "$SRC/scripts/publish-crates-readme.md" ]; then

@@ -12,7 +12,6 @@
 #![allow(unsafe_code)]
 
 pub mod command;
-pub(crate) mod convert;
 mod pipeline_direct;
 pub mod resources;
 pub mod surface;
@@ -23,7 +22,6 @@ use core::ffi::c_void;
 use core::fmt;
 use core::future::{Ready, ready};
 use core::sync::atomic::Ordering;
-use std::borrow::Cow;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -35,12 +33,12 @@ pub use raw_window_handle as rwh;
 
 pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
-    AdapterInfo, AllocatorReport, Backends, BufferDescriptor, CreateSurfaceError, DeviceDescriptor, DeviceKey, DownlevelCapabilities, ErrorFilter,
+    AdapterInfo, AllocatorReport, Backends, BufferDescriptor, CreateSurfaceError, DeviceDescriptor, DeviceKey, ErrorFilter,
     ExternalTextureParams, Features, InstanceDescriptor,
     InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError, PollStatus, PollType,
-    PresentationTimestamp, QuerySetDescriptor, QueryType, RequestAdapterError,
+    PresentationTimestamp, QuerySetDescriptor, RequestAdapterError,
     RequestAdapterOptions, RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor,
-    ShaderSource, SurfaceTarget, SurfaceTargetUnsafe, TextureFormat, TextureFormatFeatures,
+    SurfaceTarget, SurfaceTargetUnsafe, TextureFormat, TextureFormatFeatures,
     WgslLanguageFeatures,
 };
 
@@ -133,7 +131,7 @@ impl Instance {
                 incompatible_surface_backends: Backends::empty(),
             }));
         }
-        let Some(dev) = super::preferred(super::devices(), convert::to_wgpu_power_pref(options.power_preference)) else {
+        let Some(dev) = super::preferred(super::devices(), options.power_preference) else {
             return ready(Err(RequestAdapterError::NotFound {
                 active_backends: Backends::METAL,
                 requested_backends: Backends::METAL,
@@ -248,35 +246,12 @@ impl fmt::Debug for Adapter {
 }
 
 impl Adapter {
-    #[must_use] pub fn get_info(&self) -> AdapterInfo { convert::from_wgpu_adapter_info(super::info(&self.0.device)) }
-    #[must_use] pub fn features(&self) -> Features { convert::from_wgpu_features(self.0.features) }
-    #[must_use] pub fn limits(&self) -> Limits { convert::from_wgpu_limits(&super::limits(&self.0.device, self.0.caps)) }
-    #[must_use]
-    pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities {
-        let mut downlevel = DownlevelCapabilities::default();
-        downlevel.flags.set(
-            crate::types::DownlevelFlags::INDIRECT_EXECUTION,
-            crate::features::supports_indirect_first_instance(self.0.caps),
-        );
-        downlevel
-    }
+    #[must_use] pub fn get_info(&self) -> AdapterInfo { super::info(&self.0.device) }
+    #[must_use] pub fn features(&self) -> Features { self.0.features }
+    #[must_use] pub fn limits(&self) -> Limits { super::limits(&self.0.device, self.0.caps) }
     #[must_use] pub fn is_surface_supported(&self, _surface: &Surface<'_>) -> bool { true }
-    #[must_use]
-    pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
-        let samples = crate::features::SampleCounts {
-            x2: self.0.device.supportsTextureSampleCount(2),
-            x4: self.0.device.supportsTextureSampleCount(4),
-            x8: self.0.device.supportsTextureSampleCount(8),
-        };
-        let w = crate::features::texture_format_features(
-            convert::to_wgpu_texture_format(format),
-            self.0.features,
-            samples,
-        );
-        TextureFormatFeatures {
-            allowed_usages: convert::from_wgpu_texture_usages(w.allowed_usages),
-            flags: crate::types::TextureFormatFeatureFlags::from_bits_truncate(w.flags.bits()),
-        }
+    #[must_use] pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
+        format.guaranteed_format_features(self.features())
     }
     #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
         PresentationTimestamp(super::query::presentation_timestamp().0)
@@ -286,20 +261,7 @@ impl Adapter {
         &self,
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Ready<Result<(Device, Queue), RequestDeviceError>> {
-        let wgpu_desc = wgpu::DeviceDescriptor {
-            label: desc.label,
-            required_features: convert::to_wgpu_features(desc.required_features),
-            required_limits: convert::to_wgpu_limits(&desc.required_limits),
-            experimental_features: if desc.experimental_features.is_enabled() {
-                // SAFETY: caller explicitly enabled experimental features on `desc`.
-                unsafe { wgpu::ExperimentalFeatures::enabled() }
-            } else {
-                wgpu::ExperimentalFeatures::disabled()
-            },
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        };
-        match super::device::new(self.0.device.clone(), self.0.caps, self.0.features, &wgpu_desc) {
+        match super::device::new(self.0.device.clone(), self.0.caps, self.0.features, desc) {
             Ok((dev, queue)) => ready(Ok((Device(Arc::new(dev)), Queue(Arc::new(queue))))),
             Err(err) => ready(Err(RequestDeviceError::from_message(err.to_string()))),
         }
@@ -332,9 +294,9 @@ impl Device {
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 {
         self.0.shared.error_gen.load(Ordering::Acquire).saturating_add(self.0.shared.error_hub.error_gen())
     }
-    #[must_use] pub fn features(&self) -> Features { convert::from_wgpu_features(self.0.features) }
-    #[must_use] pub fn limits(&self) -> Limits { convert::from_wgpu_limits(&self.0.limits) }
-    #[must_use] pub fn adapter_info(&self) -> AdapterInfo { convert::from_wgpu_adapter_info(super::info(&self.0.shared.device)) }
+    #[must_use] pub fn features(&self) -> Features { self.0.features }
+    #[must_use] pub fn limits(&self) -> Limits { self.0.limits.clone() }
+    #[must_use] pub fn adapter_info(&self) -> AdapterInfo { super::info(&self.0.shared.device) }
     #[must_use] pub fn current_allocated_size(&self) -> Option<u64> { self.0.current_allocated_size() }
 
     /// Direct typed borrow of the underlying Apple `id<MTLDevice>`.
@@ -360,23 +322,7 @@ impl Device {
         desc: &TextureDescriptor<'_>,
         owner: Owner,
     ) -> Texture {
-        let view_fmts: Vec<wgpu::TextureFormat> = desc
-            .view_formats
-            .iter()
-            .copied()
-            .map(convert::to_wgpu_texture_format)
-            .collect();
-        let wgpu_desc = wgpu::TextureDescriptor {
-            label: desc.label,
-            size: convert::to_wgpu_extent(desc.size),
-            mip_level_count: desc.mip_level_count,
-            sample_count: desc.sample_count,
-            dimension: convert::to_wgpu_texture_dim(desc.dimension),
-            format: convert::to_wgpu_texture_format(desc.format),
-            usage: convert::to_wgpu_texture_usages(desc.usage),
-            view_formats: &view_fmts,
-        };
-        Texture::new(MetalTexture::from_raw(raw, &wgpu_desc, owner))
+        Texture::new(MetalTexture::from_raw(raw, desc, owner))
     }
 
     /// Zero-copy `IOSurfaceRef` -> `MTLTexture` import via
@@ -396,7 +342,7 @@ impl Device {
     ) -> Result<Texture, String> {
         // SAFETY: caller guarantees `io_surface` is a live `IOSurfaceRef` matching `desc`/`plane`.
         let mtl = unsafe {
-            convert::new_texture_from_iosurface(
+            new_texture_from_iosurface(
                 &self.0.shared.device,
                 io_surface,
                 plane,
@@ -410,25 +356,12 @@ impl Device {
     /// Loads a precompiled Metal binary library (`.metallib`) directly without `passthrough`.
     pub fn create_shader_metallib(
         &self,
-        label: Label<'_>,
+        _label: Label<'_>,
         bytes: &[u8],
         entry_points: &[(&str, [u32; 3])],
     ) -> Result<ShaderModule, String> {
-        let eps: Vec<wgpu::PassthroughShaderEntryPoint<'_>> = entry_points
-            .iter()
-            .map(|&(name, wg)| wgpu::PassthroughShaderEntryPoint {
-                name: Cow::Borrowed(name),
-                workgroup_size: (wg[0], wg[1], wg[2]),
-            })
-            .collect();
-        let desc = wgpu::ShaderModuleDescriptorPassthrough {
-            label,
-            entry_points: Cow::Owned(eps),
-            metallib: Some(Cow::Borrowed(bytes)),
-            ..Default::default()
-        };
         Ok(ShaderModule {
-            raw: Arc::new(RawShaderModule::passthrough(&self.0.shared, &desc)),
+            raw: Arc::new(RawShaderModule::from_metallib(&self.0.shared, bytes, entry_points)),
         })
     }
 
@@ -454,11 +387,7 @@ impl Device {
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
         self.0.shared.error_hub.fire_pending_destroy_on_poll();
-        self.0
-            .shared
-            .poll(convert::to_wgpu_poll_type(poll_type))
-            .map(convert::from_wgpu_poll_status)
-            .map_err(convert::from_wgpu_poll_error)
+        self.0.shared.poll(poll_type.map_index(|s| s.index))
     }
 
     #[must_use]
@@ -481,7 +410,7 @@ impl Device {
             MetalBuffer::new(
                 &self.0.shared,
                 desc.size,
-                convert::to_wgpu_buffer_usages(desc.usage),
+                desc.usage,
                 desc.label,
             ),
             desc.mapped_at_creation,
@@ -490,44 +419,17 @@ impl Device {
 
     #[must_use]
     pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
-        let view_fmts: Vec<wgpu::TextureFormat> = desc
-            .view_formats
-            .iter()
-            .copied()
-            .map(convert::to_wgpu_texture_format)
-            .collect();
-        let wgpu_desc = wgpu::TextureDescriptor {
-            label: desc.label,
-            size: convert::to_wgpu_extent(desc.size),
-            mip_level_count: desc.mip_level_count,
-            sample_count: desc.sample_count,
-            dimension: convert::to_wgpu_texture_dim(desc.dimension),
-            format: convert::to_wgpu_texture_format(desc.format),
-            usage: convert::to_wgpu_texture_usages(desc.usage),
-            view_formats: &view_fmts,
-        };
-        Texture::new(MetalTexture::new(&self.0.shared, self.0.features, &wgpu_desc))
+        Texture::new(MetalTexture::new(&self.0.shared, self.0.features, desc))
     }
 
     #[must_use]
     pub fn create_sampler(&self, desc: &SamplerDescriptor<Label<'_>>) -> Sampler {
-        let wgpu_desc = convert::to_wgpu_sampler_desc(desc);
-        Sampler {
-            raw: Arc::new(MetalSampler::new(&self.0.shared, &wgpu_desc)),
-        }
+        Sampler { raw: Arc::new(MetalSampler::new(&self.0.shared, desc)) }
     }
 
     #[must_use]
     pub fn create_bind_group_layout(&self, desc: &BindGroupLayoutDescriptor<'_>) -> BindGroupLayout {
-        let entries: Vec<wgpu::BindGroupLayoutEntry> =
-            desc.entries.iter().map(convert::to_wgpu_bgl_entry).collect();
-        let wgpu_desc = wgpu::BindGroupLayoutDescriptor {
-            label: desc.label,
-            entries: &entries,
-        };
-        BindGroupLayout {
-            raw: Arc::new(RawBindGroupLayout::new(&self.0.shared, self.0.features, &wgpu_desc)),
-        }
+        BindGroupLayout { raw: Arc::new(RawBindGroupLayout::new(&self.0.shared, self.0.features, desc)) }
     }
 
     #[must_use]
@@ -558,18 +460,7 @@ impl Device {
 
     #[must_use]
     pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
-        let src = match desc.source {
-            ShaderSource::Wgsl(s) => wgpu::ShaderSource::Wgsl(s),
-            _ => wgpu::ShaderSource::Wgsl(Cow::Borrowed("")),
-        };
-        let wgpu_desc = wgpu::ShaderModuleDescriptor { label: desc.label, source: src };
-        ShaderModule {
-            raw: Arc::new(RawShaderModule::new(
-                &self.0.shared,
-                wgpu_desc,
-                wgpu::ShaderRuntimeChecks::checked(),
-            )),
-        }
+        ShaderModule { raw: Arc::new(RawShaderModule::new(&self.0.shared, desc, crate::types::ShaderRuntimeChecks::checked())) }
     }
 
     #[must_use]
@@ -592,12 +483,7 @@ impl Device {
     /// Caller guarantees serialized binary archive bytes come from a trusted source.
     #[must_use]
     pub unsafe fn create_pipeline_cache(&self, desc: &PipelineCacheDescriptor<'_>) -> PipelineCache {
-        let wgpu_desc = wgpu::PipelineCacheDescriptor {
-            label: desc.label,
-            data: desc.data,
-            fallback: desc.fallback,
-        };
-        let (cache, refused) = RawPipelineCache::new(&self.0.shared.device, &wgpu_desc);
+        let (cache, refused) = RawPipelineCache::new(&self.0.shared.device, desc);
         if refused && !desc.fallback {
             let label = desc.label.unwrap_or("PipelineCache");
             self.0.shared.error_hub.report_validation(format!(
@@ -609,17 +495,8 @@ impl Device {
 
     #[must_use]
     pub fn create_query_set(&self, desc: &QuerySetDescriptor<Label<'_>>) -> QuerySet {
-        let wgpu_desc = wgpu::QuerySetDescriptor {
-            label: desc.label,
-            ty: match desc.ty {
-                QueryType::Occlusion => wgpu::QueryType::Occlusion,
-                QueryType::Timestamp => wgpu::QueryType::Timestamp,
-                QueryType::PipelineStatistics(_) => wgpu::QueryType::Occlusion,
-            },
-            count: desc.count,
-        };
         QuerySet {
-            raw: Arc::new(RawQuerySet::new(&self.0.shared, &wgpu_desc)),
+            raw: Arc::new(RawQuerySet::new(&self.0.shared, desc)),
             ty: desc.ty,
             count: desc.count,
         }
@@ -642,7 +519,7 @@ impl Device {
         .map(|buf| Arc::new(super::store::Store::new(buf)));
         if params_store.is_none() {
             self.0.shared.report(
-                wgpu::ErrorFilter::OutOfMemory,
+                ErrorFilter::OutOfMemory,
                 "Metal could not allocate 208-byte external texture params buffer".into(),
             );
         }
@@ -668,3 +545,82 @@ impl Device {
 
 #[cfg(test)]
 mod tests;
+
+/// Zero-copy `IOSurfaceRef` -> `MTLTexture` import via
+/// `-[MTLDevice newTextureWithDescriptor:iosurface:plane:]` without `CVMetalTextureCache`.
+unsafe fn new_texture_from_iosurface(
+    device: &ProtocolObject<dyn MTLDevice>,
+    io_surface: *mut c_void,
+    plane: usize,
+    metal_format: MTLPixelFormat,
+    desc: &TextureDescriptor<'_>,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
+    use objc2_metal::{MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
+    if io_surface.is_null() {
+        return Err("texture_from_iosurface: null IOSurfaceRef".to_owned());
+    }
+    if desc.dimension != crate::types::TextureDimension::D2 {
+        return Err(format!("texture_from_iosurface: requires TextureDimension::D2, got {:?}", desc.dimension));
+    }
+    if desc.mip_level_count != 1 {
+        return Err(format!("texture_from_iosurface: requires mip_level_count == 1, got {}", desc.mip_level_count));
+    }
+    if desc.sample_count != 1 {
+        return Err(format!("texture_from_iosurface: requires sample_count == 1, got {}", desc.sample_count));
+    }
+    if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers != 1 {
+        return Err(format!("texture_from_iosurface: invalid 2D single-layer extent {:?}", desc.size));
+    }
+    if plane >= 3 {
+        return Err(format!("texture_from_iosurface: plane index {plane} out of range (0..3)"));
+    }
+    if metal_format == MTLPixelFormat::Invalid {
+        return Err("texture_from_iosurface: MTLPixelFormat::Invalid is not allowed".to_owned());
+    }
+    let expected_mtl = super::format::try_pixel_format(desc.format);
+    let planar_ok = matches!(
+        (desc.format, plane, metal_format),
+        (TextureFormat::NV12, 0, MTLPixelFormat::R8Unorm)
+            | (TextureFormat::NV12, 1, MTLPixelFormat::RG8Unorm)
+            | (TextureFormat::P010, 0, MTLPixelFormat::R16Unorm)
+            | (TextureFormat::P010, 1, MTLPixelFormat::RG16Unorm)
+    );
+    let compact_ok = super::format::compact_format_of_mtl(metal_format).is_some()
+        && desc.format == TextureFormat::Rgba16Float;
+    if !planar_ok && !compact_ok {
+        if plane != 0 {
+            return Err(format!("texture_from_iosurface: non-zero plane {plane} requires planar format (NV12/P010), got {:?}", desc.format));
+        }
+        if expected_mtl != Some(metal_format) {
+            return Err(format!("texture_from_iosurface: metal_format {metal_format:?} does not match descriptor format {:?}", desc.format));
+        }
+    }
+    let mtl_desc = MTLTextureDescriptor::new();
+    mtl_desc.setTextureType(MTLTextureType::Type2D);
+    mtl_desc.setPixelFormat(metal_format);
+    // SAFETY: validated non-zero width/height for a single-mip 2D IOSurface plane.
+    unsafe {
+        mtl_desc.setWidth(desc.size.width as usize);
+        mtl_desc.setHeight(desc.size.height as usize);
+        mtl_desc.setDepth(1);
+        mtl_desc.setArrayLength(1);
+        mtl_desc.setMipmapLevelCount(1);
+    }
+    let mut usage = MTLTextureUsage::Unknown;
+    if desc.usage.intersects(crate::types::TextureUsages::TEXTURE_BINDING | crate::types::TextureUsages::STORAGE_BINDING) {
+        usage |= MTLTextureUsage::ShaderRead;
+    }
+    if desc.usage.contains(crate::types::TextureUsages::STORAGE_BINDING) {
+        usage |= MTLTextureUsage::ShaderWrite;
+    }
+    if desc.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT) {
+        usage |= MTLTextureUsage::RenderTarget;
+    }
+    mtl_desc.setUsage(usage);
+    mtl_desc.setStorageMode(MTLStorageMode::Shared);
+    // SAFETY: caller guarantees `io_surface` is a valid `IOSurfaceRef` compatible with `mtl_desc` and `plane`.
+    let tex: Option<Retained<ProtocolObject<dyn MTLTexture>>> = unsafe {
+        objc2::msg_send![device, newTextureWithDescriptor: &*mtl_desc, iosurface: io_surface, plane: plane]
+    };
+    tex.ok_or_else(|| format!("-[MTLDevice newTextureWithDescriptor:iosurface:plane:{plane}] returned nil ({}x{}, format={metal_format:?})", desc.size.width, desc.size.height))
+}

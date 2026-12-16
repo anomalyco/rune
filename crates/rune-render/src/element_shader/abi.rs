@@ -726,7 +726,7 @@ pub fn build_pipeline(
     full.push_str(ELEMENT_SHADER_PRELUDE_WGSL);
     full.push('\n');
     full.push_str(spec.source());
-    let pipeline = crate::dxbc::release_vulkan_ir_after(|| {
+    let pipeline = {
         rune_gpu::register_wgsl_compiler();
         let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("element shader"),
@@ -761,7 +761,7 @@ pub fn build_pipeline(
                 cache: pipeline_cache.as_deref(),
             },
         )
-    });
+    };
     super::super::pipelines::cache::note_pipeline_compiled(device);
     pipeline
 }

@@ -16,7 +16,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::types::{
     AdapterInfo, AllocatorReport, Backend, Backends, CreateSurfaceError, DeviceDescriptor,
-    DeviceKey, DeviceLostReason, DeviceType, DownlevelCapabilities, Error, ErrorFilter, Features,
+    DeviceKey, DeviceLostReason, DeviceType, Error, ErrorFilter, Features,
     InstanceDescriptor, InternalCounters, Label, Limits, MAXIMUM_SUBGROUP_MAX_SIZE,
     MINIMUM_SUBGROUP_MIN_SIZE, PollError, PollStatus, PollType, PresentationTimestamp,
     RequestAdapterError, RequestAdapterOptions, RequestDeviceError, SurfaceTarget, TextureFormat,
@@ -233,7 +233,6 @@ impl WebGpuAdapter {
     #[must_use] pub fn features(&self) -> Features { self.features }
     #[must_use] pub fn limits(&self) -> Limits { self.limits.clone() }
     #[must_use] pub fn get_info(&self) -> AdapterInfo { self.info.clone() }
-    #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
     #[must_use] pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
         format.guaranteed_format_features(self.features)
     }

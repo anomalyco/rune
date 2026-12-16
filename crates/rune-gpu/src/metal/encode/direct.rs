@@ -19,8 +19,8 @@ use super::super::write_check::{
 fn place_direct(
     texture: &TextureRaw,
     mip: u32,
-    orig: wgpu::Origin3d,
-    aspect: wgpu::TextureAspect,
+    orig: crate::types::Origin3d,
+    aspect: crate::types::TextureAspect,
 ) -> Place {
     Place {
         target: Target::of(texture),
@@ -36,12 +36,12 @@ impl MetalEncoder {
     pub(in crate::metal) fn copy_buffer_to_texture_direct(
         &self,
         src_buf: &MetalBuffer,
-        layout: wgpu::TexelCopyBufferLayout,
+        layout: crate::types::TexelCopyBufferLayout,
         dst_tex: &MetalTexture,
         mip_level: u32,
-        dst_origin: wgpu::Origin3d,
-        aspect: wgpu::TextureAspect,
-        size: wgpu::Extent3d,
+        dst_origin: crate::types::Origin3d,
+        aspect: crate::types::TextureAspect,
+        size: crate::types::Extent3d,
     ) {
         let dst = &dst_tex.raw;
         if !dst.is_valid() || !src_buf.store.is_valid() {
@@ -90,11 +90,11 @@ impl MetalEncoder {
         &self,
         src_tex: &MetalTexture,
         mip_level: u32,
-        src_origin: wgpu::Origin3d,
-        aspect: wgpu::TextureAspect,
+        src_origin: crate::types::Origin3d,
+        aspect: crate::types::TextureAspect,
         dst_buf: &MetalBuffer,
-        layout: wgpu::TexelCopyBufferLayout,
-        size: wgpu::Extent3d,
+        layout: crate::types::TexelCopyBufferLayout,
+        size: crate::types::Extent3d,
     ) {
         let src = &src_tex.raw;
         if !src.is_valid() || !dst_buf.store.is_valid() {
@@ -134,13 +134,13 @@ impl MetalEncoder {
         &self,
         src_tex: &MetalTexture,
         src_mip: u32,
-        src_origin: wgpu::Origin3d,
-        src_aspect: wgpu::TextureAspect,
+        src_origin: crate::types::Origin3d,
+        src_aspect: crate::types::TextureAspect,
         dst_tex: &MetalTexture,
         dst_mip: u32,
-        dst_origin: wgpu::Origin3d,
-        dst_aspect: wgpu::TextureAspect,
-        size: wgpu::Extent3d,
+        dst_origin: crate::types::Origin3d,
+        dst_aspect: crate::types::TextureAspect,
+        size: crate::types::Extent3d,
     ) {
         let (src, dst) = (&src_tex.raw, &dst_tex.raw);
         let (Some(src_raw), Some(dst_raw)) = (src.raw.as_ref(), dst.raw.as_ref()) else {

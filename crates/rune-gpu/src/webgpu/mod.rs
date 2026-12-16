@@ -569,7 +569,6 @@ pub const fn query_type_to_webgpu(ty: QueryType) -> Option<&'static str> {
     match ty {
         QueryType::Occlusion => Some("occlusion"),
         QueryType::Timestamp => Some("timestamp"),
-        QueryType::PipelineStatistics(_) => None,
     }
 }
 
@@ -593,11 +592,10 @@ pub mod exports {
         crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
 
     pub use super::command::{
-        ComputePassDescriptor, ComputePassTimestampWrites, RenderBundleEncoderDescriptor,
+        ComputePassDescriptor, ComputePassTimestampWrites,
         RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
         RenderPassTimestampWrites, WebGpuCommandBuffer as CommandBuffer,
         WebGpuCommandEncoder as CommandEncoder, WebGpuComputePass as ComputePass,
-        WebGpuRenderBundle as RenderBundle, WebGpuRenderBundleEncoder as RenderBundleEncoder,
         WebGpuRenderPass as RenderPass,
     };
     pub use super::device::{

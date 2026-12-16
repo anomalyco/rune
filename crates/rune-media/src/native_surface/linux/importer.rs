@@ -119,7 +119,7 @@ impl Importer {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn is_idle(&self) -> bool {
         self.reads.is_idle()
             && self.pending_copy.is_none()

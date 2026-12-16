@@ -14,7 +14,8 @@ use objc2_metal::{
 };
 use rune_core::sync::Mutex;
 
-use crate::bundle_check::PassContext;
+pub(super) mod context;
+pub(super) use context::{MAX_COLOR_ATTACHMENTS, PassContext};
 use crate::query_check::OcclusionTracker;
 use super::binding::{BoundGroup, StageSlots, StoreCache};
 use super::compute::PassBindings;
@@ -29,11 +30,7 @@ use super::{Obj, Shared, send_sync};
 
 pub(super) mod begin;
 mod indirect;
-mod interface;
 
-#[cfg(all(test, wgpu_backend))]
-#[path = "pass_tests.rs"]
-mod pass_tests;
 
 #[cfg(test)]
 thread_local! {
@@ -62,11 +59,7 @@ pub(super) fn slot_binds() -> usize {
     SLOT_BIND_CALLS.with(std::cell::Cell::get)
 }
 
-#[cfg(test)]
-use super::binding::{INLINE_U32, SmallU32};
-pub(super) use super::binding::GROUPS;
-
-/// WebGPU `max_vertex_buffers` (matches `wgpu::Limits::default()`), stored inline to avoid
+/// WebGPU `max_vertex_buffers` (matches `crate::types::Limits::default()`), stored inline to avoid
 /// per-pass heap allocation and support O(1) slot deduplication.
 pub(super) const VERTEX_SLOTS: usize = 8;
 
@@ -185,7 +178,7 @@ pub(super) fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut
 
 impl MetalPass {
     fn invalid(rec: Arc<Mutex<Rec>>) -> Self {
-        Self::new(rec, None, PassContext::default(), [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS], Keep::default(), PassBindings::new(), None)
+        Self::new(rec, None, PassContext::default(), [None; MAX_COLOR_ATTACHMENTS], Keep::default(), PassBindings::new(), None)
     }
 
     fn new(
@@ -297,13 +290,13 @@ impl MetalPass {
             |groups, scratch, keep, state| pipeline.sized.iter().enumerate().all(|(s, sized)| {
                 sized.is_empty() || layout.stages[s].sizes_buffer.is_none_or(|slot| {
                     state.slots[s].invalidate_buffer(usize::from(slot));
-                    super::arg_buffer::upload_render_sizes(rec, enc, s, slot, groups, sized, scratch, keep, &mut state.vertex_clobbered)
+                    context::upload_render_sizes(rec, enc, s, slot, groups, sized, scratch, keep, &mut state.vertex_clobbered)
                 })
             }),
             |immediates, state| for s in 0..2 {
                 if let Some(slot) = layout.stages[s].immediates_buffer {
                     state.slots[s].invalidate_buffer(usize::from(slot));
-                    super::arg_buffer::set_render_bytes(enc, s, immediates, usize::from(slot), &mut state.vertex_clobbered);
+                    context::set_render_bytes(enc, s, immediates, usize::from(slot), &mut state.vertex_clobbered);
                 }
             },
         )
@@ -344,7 +337,7 @@ fn apply(
             let at = usize::from(base.buffers + b.slot);
             let addr = Retained::as_ptr(&buffer.raw).cast::<()>().addr();
             if stage_slots.bind_buffer(at, addr, offset) {
-                super::arg_buffer::set_render_buffer(raw, s, &buffer.raw, offset, at, &mut state.vertex_clobbered);
+                context::set_render_buffer(raw, s, &buffer.raw, offset, at, &mut state.vertex_clobbered);
                 #[cfg(test)]
                 note_slot_bind();
                 keep.retain(buffer);
@@ -380,29 +373,9 @@ fn apply(
                 }
             }
         }
-        if !binds.arg_buffers.is_empty() {
-            for (slot, _) in &binds.arg_buffers {
-                stage_slots.invalidate_buffer(usize::from(base.buffers + slot));
-            }
-            super::arg_buffer::apply_render(raw, s, base.buffers, &binds.arg_buffers, &mut state.vertex_clobbered);
-        }
-        #[cfg(feature = "metal-ray-query")]
-        for (slot, _) in &binds.acceleration_structures {
-            stage_slots.invalidate_buffer(usize::from(base.buffers + slot));
-        }
     }
-    if !group.indirect_resources.is_empty() {
-        super::arg_buffer::use_render_resources(raw, &group.indirect_resources);
-    }
-    #[cfg(feature = "metal-ray-query")]
-    {
-        super::ray_query::apply_render(rec, raw, group, bases, keep, &mut state.vertex_clobbered)
-    }
-    #[cfg(not(feature = "metal-ray-query"))]
-    {
-        let _ = (rec, keep);
-        true
-    }
+    let _ = (rec, keep);
+    true
 }
 
 
@@ -428,7 +401,7 @@ impl Drop for MetalPass {
         }
         if let Some(index) = unclosed && !std::thread::panicking() {
             shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 format!("RenderPass ended with active occlusion query {index} (missing end_occlusion_query)"),
             );
         }
@@ -491,23 +464,23 @@ impl MetalPass {
         self.pipeline = Some(Arc::clone(next));
     }
 
-    pub(super) fn set_bind_group_raw(&mut self, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[wgpu::DynamicOffset]) {
+    pub(super) fn set_bind_group_raw(&mut self, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) {
         if self.raw.is_some() { self.bindings.set_bind_group_raw(&self.rec, &mut self.keep, index, group, offsets); }
     }
 
-    pub(super) fn set_index_buffer_raw(&mut self, store: &Arc<Store>, format: wgpu::IndexFormat, offset: wgpu::BufferAddress) {
+    pub(super) fn set_index_buffer_raw(&mut self, store: &Arc<Store>, format: crate::types::IndexFormat, offset: crate::types::BufferAddress) {
         if self.raw.is_none() { return }
         let Some(raw) = store.current() else { self.index = None; self.index_invalid = true; return; };
         let (kind, stride) = match format {
-            wgpu::IndexFormat::Uint16 => (MTLIndexType::UInt16, 2),
-            wgpu::IndexFormat::Uint32 => (MTLIndexType::UInt32, 4),
+            crate::types::IndexFormat::Uint16 => (MTLIndexType::UInt16, 2),
+            crate::types::IndexFormat::Uint32 => (MTLIndexType::UInt32, 4),
         };
         self.keep.retain(&raw);
         self.index = Some((store.clone(), raw, offset, kind, stride));
         self.index_invalid = false;
     }
 
-    pub(super) fn set_vertex_buffer_raw(&mut self, slot: u32, store: Option<&Arc<Store>>, offset: wgpu::BufferAddress) {
+    pub(super) fn set_vertex_buffer_raw(&mut self, slot: u32, store: Option<&Arc<Store>>, offset: crate::types::BufferAddress) {
         if self.raw.is_none() { return }
         let slot_idx = slot as usize;
         if slot_idx >= VERTEX_SLOTS {
@@ -592,6 +565,6 @@ impl MetalPass {
     }
 
     fn report_foreign(&self, call: &str, what: &str) {
-        self.shared_arc().report(wgpu::ErrorFilter::Validation, format!("{call}: {what} does not belong to Rune's Metal backend"));
+        self.shared_arc().report(crate::types::ErrorFilter::Validation, format!("{call}: {what} does not belong to Rune's Metal backend"));
     }
 }

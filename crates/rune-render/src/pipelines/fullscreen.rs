@@ -5,7 +5,7 @@
 
 enum FullscreenShaders<'a> {
     Raw { vertex: &'a rune_gpu::ShaderModule, fragment: &'a rune_gpu::ShaderModule },
-    Tracked { vertex: &'a crate::dxbc::TrackedShader, fragment: &'a crate::dxbc::TrackedShader },
+    Tracked { vertex: &'a rune_gpu::ShaderModule, fragment: &'a rune_gpu::ShaderModule },
 }
 
 /// One fullscreen pass's inputs. [`FullscreenPipeline::new`] takes the common shape
@@ -39,7 +39,7 @@ impl<'a> FullscreenPipeline<'a> {
     pub(crate) fn tracked(
         label: &'a str,
         layout: &'a rune_gpu::PipelineLayout,
-        shader: &'a crate::dxbc::TrackedShader,
+        shader: &'a rune_gpu::ShaderModule,
         format: rune_gpu::TextureFormat,
     ) -> Self {
         Self::with_shaders(label, layout, FullscreenShaders::Tracked { vertex: shader, fragment: shader }, format)
@@ -154,6 +154,7 @@ pub fn fullscreen_pipeline(device: &rune_gpu::Device, pass: FullscreenPipeline<'
             device,
             vertex,
             fragment,
+            false,
             &crate::dxbc::RenderPipelineSpec {
                 label: Some(pass.label),
                 layout: Some(pass.layout),

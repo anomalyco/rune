@@ -375,7 +375,6 @@ source = "{git(MIRROR, REV)}"
             spec.get("package", key) if isinstance(spec, dict) else key
             for key, spec in root_manifest.get("patch", {}).get("crates-io", {}).items()
         }
-        self.assertTrue(expected, "root Cargo.toml must declare [patch.crates-io] entries")
         toml_block_re = re.compile(r"```toml\r?\n(.*?)\r?\n```", re.DOTALL)
         for rel in ("README.md", "crates/rune/README.md", "scripts/publish-crates-readme.md"):
             text = (repo_root / rel).read_text(encoding="utf-8")
@@ -384,6 +383,9 @@ source = "{git(MIRROR, REV)}"
                 for match in toml_block_re.finditer(text)
                 if "[patch.crates-io]" in match.group(1)
             ]
+            if not expected:
+                self.assertFalse(patch_blocks, f"{rel} still documents [patch.crates-io] after zero-vendor retirement")
+                continue
             self.assertTrue(patch_blocks, f"{rel} has no ```toml block with [patch.crates-io]")
             for parsed in patch_blocks:
                 actual = {
@@ -391,7 +393,6 @@ source = "{git(MIRROR, REV)}"
                     for key, spec in parsed.get("patch", {}).get("crates-io", {}).items()
                 }
                 self.assertEqual(actual, expected, f"{rel} [patch.crates-io] drifted from Cargo.toml")
-
 
 if __name__ == "__main__":
     unittest.main()

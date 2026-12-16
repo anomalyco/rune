@@ -206,8 +206,8 @@ impl FxRenderer {
     /// Whether rune-fx can draw on this adapter and device. Effects read storage buffers in vertex
     /// and fragment shaders, which WebGL2 and some downlevel adapters lack; skip effects when this
     /// is an error instead of calling `new`.
-    pub fn supported(adapter: &rune_gpu::Adapter, device: &rune_gpu::Device) -> Result<(), FxUnsupported> {
-        fx_support(&adapter.get_downlevel_capabilities(), &device.limits())
+    pub fn supported(_adapter: &rune_gpu::Adapter, device: &rune_gpu::Device) -> Result<(), FxUnsupported> {
+        fx_support(&device.limits())
     }
 
     /// Panics if the device allows fewer storage buffers per shader stage than rune-fx binds (as on
