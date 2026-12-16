@@ -17,7 +17,7 @@ use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
 use rune_objc::app_kit::{
-    NSEvent, NSEventMask, NSEventType, NSSharingService, NSSharingServicePicker, NSView, NSWindow,
+    NSEvent, NSEventMask, NSEventType, NSSharingService, NSSharingServicePicker, NSWindow,
 };
 use rune_objc::foundation::{NSMutableArray, NSRectEdge, NSThread, NSURL};
 use rune_objc::runtime::objc_getProtocol;
@@ -309,13 +309,8 @@ fn escape(window: Retained<NSWindow>, pressed: bool, repeat: bool) -> bool {
 /// hidden or closed by then answers `None`.
 pub(crate) fn show(shown: Shown, window: &winit::window::Window) {
     let Shown { share, anchor, reply } = shown;
-    // TODO(rune-objc): remove cast once `platform::macos::content_view` returns `rune_objc::Retained`.
     let view = if NSThread::is_main_thread() {
-        crate::platform::macos::content_view(window).and_then(|v| {
-            // SAFETY: `objc2::rc::Retained::into_raw` transfers the exact `+1` retain count of
-            // the live `NSView` into `rune_objc::Retained::from_retained`.
-            unsafe { Retained::from_retained(objc2::rc::Retained::into_raw(v).cast::<NSView>()) }
-        })
+        crate::platform::macos::content_view(window)
     } else {
         None
     };

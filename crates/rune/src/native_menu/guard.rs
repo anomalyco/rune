@@ -107,15 +107,12 @@ pub(super) fn list_window_impl(window: &winit::window::Window) {
     if !rune_objc::foundation::NSThread::is_main_thread() {
         return;
     }
-    let Some(objc_window) = crate::platform::macos::ns_window(window) else { return };
-    // TODO(rune-objc): remove bridge once platform::macos migrates
-    // SAFETY: `objc_window` owns a live `NSWindow` for the rest of this function (`+0` borrow);
-    // `rune_objc::app_kit::NSWindow` is an align-1 zero-sized opaque wrapper.
-    let window = unsafe { &*std::ptr::from_ref(&*objc_window).cast::<rune_objc::app_kit::NSWindow>() };
+    let Some(window) = crate::platform::macos::ns_window(window) else { return };
     // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
     let app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
     // SAFETY: main thread; `window` is live and `isExcludedFromWindowsMenu` returns `BOOL`.
-    let excluded: rune_objc::BOOL = unsafe { rune_objc::msg_send![window, isExcludedFromWindowsMenu] };
+    let excluded: rune_objc::BOOL =
+        unsafe { rune_objc::msg_send![&*window, isExcludedFromWindowsMenu] };
     if rune_objc::from_objc_bool(excluded) {
         return;
     }

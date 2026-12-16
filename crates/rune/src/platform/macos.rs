@@ -83,32 +83,6 @@ pub fn panel_reattach_count() -> usize {
     PANEL_REATTACHED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-// TODO(rune-objc): Drop these pointer-bridge helpers once remaining `crates/rune` callers and
-// sibling modules (`pointer.rs`, `presentation.rs`, `surface.rs`, `document.rs`, `tabbing.rs`,
-// `restorable_state.rs`, `geometry.rs`) exchange `rune_objc` types directly.
-#[allow(unsafe_code)]
-#[inline]
-unsafe fn to_objc2_retained<T, U: objc2::Message>(r: Retained<T>) -> objc2::rc::Retained<U> {
-    let raw = r.into_raw().cast::<U>();
-    // SAFETY: Caller transfers `+1` ownership of a valid Objective-C object compatible with `U`.
-    unsafe { objc2::rc::Retained::from_raw(raw) }.expect("Retained::into_raw is non-null")
-}
-
-#[allow(unsafe_code)]
-#[inline]
-unsafe fn from_objc2_retained<T: objc2::Message, U>(r: objc2::rc::Retained<T>) -> Retained<U> {
-    let raw = objc2::rc::Retained::into_raw(r).cast::<U>();
-    // SAFETY: Caller transfers `+1` ownership of a valid Objective-C object compatible with `U`.
-    unsafe { Retained::from_retained(raw) }.expect("objc2 Retained::into_raw is non-null")
-}
-
-#[allow(unsafe_code)]
-#[inline]
-unsafe fn borrow_cast<T, U>(r: &T) -> &U {
-    // SAFETY: Both `T` and `U` are align-1 zero-sized opaque Objective-C wrappers for the same object.
-    unsafe { &*ptr::from_ref(r).cast::<U>() }
-}
-
 #[allow(unsafe_code)]
 mod overlay_panel {
     use std::cell::UnsafeCell;
@@ -380,17 +354,13 @@ pub(crate) fn set_dock_icon(visible: bool) {
     // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
     let app = unsafe { NSApplication::shared_application() };
     if visible {
-        // TODO(rune-objc): pass `&app` directly once `native_menu::promote_default_menu` migrates.
-        // SAFETY: Both `NSApplication` types are align-1 opaque wrappers around `NSApplication *`.
-        let objc2_app = unsafe { borrow_cast::<NSApplication, objc2_app_kit::NSApplication>(&*app) };
-        crate::native_menu::promote_default_menu(objc2_app);
+        crate::native_menu::promote_default_menu(&app);
     }
     let _ = app.set_activation_policy(policy);
 }
 
 #[allow(unsafe_code)]
 #[link(name = "CoreFoundation", kind = "framework")]
-#[allow(clashing_extern_declarations)]
 unsafe extern "C-unwind" {
     fn CFRunLoopPerformBlock(
         run_loop: rune_objc::cf::CFRunLoopRef,
@@ -422,26 +392,12 @@ pub(crate) fn run_later(what: &'static str, f: impl FnOnce() + 'static) {
 }
 
 /// Rune's content view (`RuneView`). Once a [`Panel`] adopts it, its hosting window is the panel.
-// TODO(rune-objc): return `Option<rune_objc::Retained<NSView>>` once all callers migrate.
-#[allow(unsafe_code)]
-pub(crate) fn content_view(
-    window: &winit::window::Window,
-) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
-    rune_content_view(window).map(|v| {
-        // SAFETY: Transfers `+1` ownership between align-1 opaque `NSView` wrappers.
-        unsafe { to_objc2_retained(v) }
-    })
+pub(crate) fn content_view(window: &winit::window::Window) -> Option<Retained<NSView>> {
+    rune_content_view(window)
 }
 
-// TODO(rune-objc): return `Option<rune_objc::Retained<NSWindow>>` once all callers migrate.
-#[allow(unsafe_code)]
-pub(crate) fn ns_window(
-    window: &winit::window::Window,
-) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
-    rune_ns_window(window).map(|w| {
-        // SAFETY: Transfers `+1` ownership between align-1 opaque `NSWindow` wrappers.
-        unsafe { to_objc2_retained(w) }
-    })
+pub(crate) fn ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
+    rune_ns_window(window)
 }
 
 /// Positive AppKit `NSWindow.windowNumber` for `window` (or its adopting `NSPanel`).
@@ -477,13 +433,10 @@ pub(crate) fn top_window_at_local_point(
 
 /// Whether `window` is an `NSPanel` instance (an overlay or an ordinary window adopted by
 /// `Panel::adopt_window`).
-// TODO(rune-objc): take `&rune_objc::AnyObject` once `window/chrome/mac.rs` migrates.
 #[allow(unsafe_code)]
-pub(crate) fn is_panel_object(window: &objc2::runtime::AnyObject) -> bool {
+pub(crate) fn is_panel_object(window: &AnyObject) -> bool {
     // SAFETY: `window` is a live ObjC instance; `isKindOfClass:` returns `BOOL`.
-    let panel: BOOL = unsafe {
-        msg_send![borrow_cast::<objc2::runtime::AnyObject, AnyObject>(window), isKindOfClass: ptr::from_ref(class!(NSPanel))]
-    };
+    let panel: BOOL = unsafe { msg_send![window, isKindOfClass: ptr::from_ref(class!(NSPanel))] };
     from_objc_bool(panel)
 }
 
@@ -543,11 +496,13 @@ impl MiniaturizeObserver {
     ) -> Option<Self> {
         let ns_win = rune_ns_window(window)?;
         let center = NSNotificationCenter::default_center();
-        Some(Self::from_center_rune(center, ns_win.as_any_object(), on_change))
+        Some(Self::from_center(center, ns_win.as_any_object(), on_change))
     }
 
+    /// Registers both observers on an explicit `NSNotificationCenter` (also callable from unit
+    /// tests with a local center and dummy `NSObject`).
     #[allow(unsafe_code)]
-    fn from_center_rune(
+    pub(crate) fn from_center(
         center: Retained<NSNotificationCenter>,
         object: &AnyObject,
         on_change: Arc<dyn Fn(bool) + Send + Sync>,
@@ -565,20 +520,6 @@ impl MiniaturizeObserver {
         ];
         Self { center, tokens }
     }
-
-    /// Registers both observers on an explicit `NSNotificationCenter` (also callable from unit
-    /// tests with a local center and dummy `NSObject`).
-    // TODO(rune-objc): take `rune_objc` types directly once `window/handle/minimized_tests.rs` migrates.
-    #[allow(unsafe_code)]
-    pub(crate) fn from_center(
-        center: objc2::rc::Retained<objc2_foundation::NSNotificationCenter>,
-        object: &objc2::runtime::AnyObject,
-        on_change: Arc<dyn Fn(bool) + Send + Sync>,
-    ) -> Self {
-        // SAFETY: Transfers `+1` `NSNotificationCenter` ownership and borrows live `object` (`+0`).
-        let (center, object) = unsafe { (from_objc2_retained(center), borrow_cast(object)) };
-        Self::from_center_rune(center, object, on_change)
-    }
 }
 
 impl Drop for MiniaturizeObserver {
@@ -592,15 +533,13 @@ impl Drop for MiniaturizeObserver {
 /// Whether key-value observing (or another runtime subclass that hides itself from `-class`)
 /// sits on `object`. Placing a Rune per-instance subclass above KVO's crashes Foundation when
 /// an observer is removed.
-// TODO(rune-objc): take `&rune_objc::AnyObject` once `frame/present_time.rs` migrates.
 #[allow(unsafe_code)]
-pub(crate) unsafe fn kvo_observed(object: &objc2::runtime::AnyObject) -> bool {
+pub(crate) unsafe fn kvo_observed(object: &AnyObject) -> bool {
     // SAFETY: caller guarantees `object` is a live ObjC instance; `-class` and `object_getClass`
     // return registered `Class` descriptors.
     let (reported, actual) = unsafe {
-        let obj = borrow_cast::<objc2::runtime::AnyObject, AnyObject>(object);
-        let reported: *const Class = msg_send![obj, class];
-        (reported, object_getClass(ptr::from_ref(obj)))
+        let reported: *const Class = msg_send![object, class];
+        (reported, object_getClass(ptr::from_ref(object)))
     };
     if actual.is_null() { return false; }
     // SAFETY: `actual` is a non-null registered Objective-C class.
@@ -609,11 +548,10 @@ pub(crate) unsafe fn kvo_observed(object: &objc2::runtime::AnyObject) -> bool {
 }
 
 /// Whether any class in `object`'s runtime superclass chain starts with `prefix`.
-// TODO(rune-objc): take `&rune_objc::AnyObject` once `frame/present_time.rs` migrates.
 #[allow(unsafe_code)]
-pub(crate) fn has_subclass(object: &objc2::runtime::AnyObject, prefix: &[u8]) -> bool {
+pub(crate) fn has_subclass(object: &AnyObject, prefix: &[u8]) -> bool {
     // SAFETY: `object` is a live Objective-C instance.
-    let mut cls = unsafe { object_getClass(ptr::from_ref(object).cast::<AnyObject>()) };
+    let mut cls = unsafe { object_getClass(ptr::from_ref(object)) };
     while !cls.is_null() {
         // SAFETY: `cls` is a non-null registered Objective-C class.
         let name = unsafe { CStr::from_ptr(class_getName(cls)) };
@@ -656,10 +594,7 @@ const _: () = {
 fn configure_native(window: &NSWindow, options: &crate::MacWindowOptions, wide_color: bool) {
     if let Some(shadow) = options.shadow { window.set_has_shadow(shadow); }
     if let Some(level) = options.level { window.set_level(level); }
-    // TODO(rune-objc): pass `window` directly once `surface.rs`, `document.rs`, and `tabbing.rs` drop shims.
-    // SAFETY: Both `NSWindow` types are align-1 opaque wrappers around `NSWindow *`.
-    let objc2_win = unsafe { borrow_cast::<NSWindow, objc2_app_kit::NSWindow>(window) };
-    apply_window_color_space(objc2_win, options.color_space, wide_color);
+    apply_window_color_space(window, options.color_space, wide_color);
     // AppKit saves nothing of a window it could not restore (`launch::ignore_saved_windows`).
     if launch::ignores_saved_windows() {
         // SAFETY: every caller runs on the AppKit main thread.
@@ -668,30 +603,22 @@ fn configure_native(window: &NSWindow, options: &crate::MacWindowOptions, wide_c
     if let Some(bits) = options.window_collection_behavior() {
         window.set_collection_behavior(NSWindowCollectionBehavior(bits));
     }
-    if let Some(exclude) = options.exclude_from_capture { set_sharing_rune(window, exclude); }
+    if let Some(exclude) = options.exclude_from_capture { set_sharing(window, exclude); }
     if let Some(path) = options.represented_file.as_deref() {
-        document::apply_represented_file(objc2_win, Some(path), options.title_from_file, None);
+        document::apply_represented_file(window, Some(path), options.title_from_file, None);
     }
-    if options.document_edited { document::apply_document_edited(objc2_win, true); }
-    tabbing::apply_options(objc2_win, options);
+    if options.document_edited { document::apply_document_edited(window, true); }
+    tabbing::apply_options(window, options);
 }
 
 /// `sharingType` none keeps the window out of captures; read-only lets recorders see it.
-fn set_sharing_rune(window: &NSWindow, exclude: bool) {
+fn set_sharing(window: &NSWindow, exclude: bool) {
     window.set_sharing_type(if exclude { NSWindowSharingType::None } else { NSWindowSharingType::ReadOnly });
-}
-
-// TODO(rune-objc): take `&rune_objc::app_kit::NSWindow` once `presentation.rs` drops its cast.
-#[allow(unsafe_code)]
-fn set_sharing(window: &objc2_app_kit::NSWindow, exclude: bool) {
-    // SAFETY: Both `NSWindow` types are align-1 opaque wrappers around `NSWindow *`.
-    let window = unsafe { borrow_cast(window) };
-    set_sharing_rune(window, exclude);
 }
 
 /// Sets or clears capture exclusion on an ordinary macOS window.
 pub(crate) fn set_exclude_from_capture(window: &winit::window::Window, exclude: bool) {
-    if let Some(window) = rune_ns_window(window) { set_sharing_rune(&window, exclude); }
+    if let Some(window) = rune_ns_window(window) { set_sharing(&window, exclude); }
 }
 
 /// Orders a window front without making it key or activating the app.
@@ -746,11 +673,9 @@ pub(crate) struct Panel {
     presence: Rc<Cell<Presence>>,
     wake: Option<crate::Waker>,
     ordinary: bool,
-    // TODO(rune-objc): switch these three fields to `rune_objc::Retained` once `pointer.rs` and
-    // `presentation.rs` drop their `objc2` field adapters.
-    panel: objc2::rc::Retained<objc2_app_kit::NSPanel>,
-    window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
-    view: objc2::rc::Retained<objc2_app_kit::NSView>,
+    panel: Retained<NSPanel>,
+    window: Retained<NSWindow>,
+    view: Retained<NSView>,
 }
 
 pub(crate) fn overlay_panel_native_options(level: OverlayLevel, color_space: crate::MacColorSpace) -> crate::MacWindowOptions {
@@ -761,26 +686,14 @@ pub(crate) fn overlay_panel_native_options(level: OverlayLevel, color_space: cra
 }
 
 impl Panel {
-    #[allow(unsafe_code)]
     #[inline]
-    fn panel_ref(&self) -> &NSPanel {
-        // SAFETY: Both `NSPanel` types are align-1 opaque wrappers around `NSPanel *`.
-        unsafe { borrow_cast(&*self.panel) }
-    }
+    fn panel_ref(&self) -> &NSPanel { &self.panel }
 
-    #[allow(unsafe_code)]
     #[inline]
-    fn window_ref(&self) -> &NSWindow {
-        // SAFETY: Both `NSWindow` types are align-1 opaque wrappers around `NSWindow *`.
-        unsafe { borrow_cast(&*self.window) }
-    }
+    fn window_ref(&self) -> &NSWindow { &self.window }
 
-    #[allow(unsafe_code)]
     #[inline]
-    fn view_ref(&self) -> &NSView {
-        // SAFETY: Both `NSView` types are align-1 opaque wrappers around `NSView *`.
-        unsafe { borrow_cast(&*self.view) }
-    }
+    fn view_ref(&self) -> &NSView { &self.view }
 
     #[allow(clippy::too_many_arguments)]
     pub fn adopt(window: &winit::window::Window, at: crate::overlay::Placement, interactive: bool, options: &OverlayOptions, pointer_edge: crate::PointerEdgePolicy, color_space: crate::MacColorSpace, wide_color: bool, wake: Option<crate::Waker>) -> Option<Panel> {
@@ -890,11 +803,7 @@ impl Panel {
         }
         // SAFETY: Forwarding the source window's existing delegate to `panel` on the main thread.
         unsafe { panel.set_delegate(ns_window.delegate().as_deref()) };
-        // SAFETY: Transfers `+1` ownership of `panel`, `ns_window`, and `view` into `Panel`.
-        let (panel, window, view) = unsafe {
-            (to_objc2_retained(panel), to_objc2_retained(ns_window), to_objc2_retained(view))
-        };
-        Some(Panel { monitors: RefCell::new(None), pointer, options: options.clone(), follow_mode: Cell::new(follow_mode), presence, wake, ordinary, panel, window, view })
+        Some(Panel { monitors: RefCell::new(None), pointer, options: options.clone(), follow_mode: Cell::new(follow_mode), presence, wake, ordinary, panel, window: ns_window, view })
     }
 
     pub fn place_sized(&self, at: crate::overlay::Placement, options: &OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
@@ -944,8 +853,7 @@ impl Panel {
         Some(moved)
     }
 
-    // TODO(rune-objc): return `Option<rune_objc::NSRect>` once `overlay/geometry.rs` migrates.
-    pub fn rect(&self, at: crate::overlay::Placement, options: &OverlayOptions) -> Option<objc2_foundation::NSRect> {
+    pub fn rect(&self, at: crate::overlay::Placement, options: &OverlayOptions) -> Option<NSRect> {
         overlay_rect_on(at, options, self.panel_ref().screen().map(|s| rune_screen_id(&s)))
     }
 
@@ -1033,24 +941,21 @@ pub(crate) mod test_pasteboard {
     use rune_objc::{NSString, Retained, class, msg_send};
 
     /// A private named pasteboard, released globally when dropped.
-    // TODO(rune-objc): hold `rune_objc::Retained<NSPasteboard>` once `drop_tests.rs` and
-    // `services_tests.rs` drop their `objc2` `Board` wrappers.
-    pub(crate) struct Board(objc2::rc::Retained<objc2_app_kit::NSPasteboard>);
+    pub(crate) struct Board(Retained<NSPasteboard>);
 
     impl Drop for Board {
         fn drop(&mut self) {
             // SAFETY: `self.0` is a private named pasteboard created via `pasteboardWithName:` and
             // released once on drop.
             unsafe {
-                let pb = super::borrow_cast::<objc2_app_kit::NSPasteboard, NSPasteboard>(&*self.0);
-                let (): () = msg_send![pb, releaseGlobally];
+                let (): () = msg_send![&*self.0, releaseGlobally];
             }
         }
     }
 
     impl std::ops::Deref for Board {
-        type Target = objc2_app_kit::NSPasteboard;
-        fn deref(&self) -> &objc2_app_kit::NSPasteboard { &self.0 }
+        type Target = NSPasteboard;
+        fn deref(&self) -> &NSPasteboard { &self.0 }
     }
 
     fn create_rune() -> Option<Retained<NSPasteboard>> {
@@ -1066,11 +971,7 @@ pub(crate) mod test_pasteboard {
     }
 
     fn create_board() -> Option<Board> {
-        create_rune().map(|pb| {
-            // SAFETY: Transfers `+1` ownership between align-1 opaque `NSPasteboard` wrappers.
-            let pb = unsafe { super::to_objc2_retained(pb) };
-            Board(pb)
-        })
+        create_rune().map(Board)
     }
 
     /// Whether this session has a pasteboard server.
@@ -1078,9 +979,7 @@ pub(crate) mod test_pasteboard {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAILABLE.get_or_init(|| {
             let probe = std::panic::catch_unwind(|| {
-                let Some(guard) = create_board() else { return false };
-                // SAFETY: Both `NSPasteboard` types are align-1 opaque wrappers.
-                let pb = unsafe { super::borrow_cast::<objc2_app_kit::NSPasteboard, NSPasteboard>(&*guard) };
+                let Some(pb) = create_board() else { return false };
                 pb.clear_contents();
                 let item = NSPasteboardItem::new();
                 let kind = NSString::from_str("public.utf8-plain-text");

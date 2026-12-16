@@ -466,12 +466,7 @@ pub(super) fn show(
     if !NSThread::is_main_thread() {
         return false;
     }
-    let Some(objc_view) = crate::platform::macos::content_view(window) else { return false };
-    // TODO(rune-objc): remove bridge once platform::macos migrates
-    let view_raw = objc2::rc::Retained::into_raw(objc_view).cast::<NSView>();
-    // SAFETY: `objc2::rc::Retained::into_raw` transfers a non-null `+1` owned `NSView *`;
-    // `Retained::from_retained` adopts that retain count.
-    let Some(view) = (unsafe { Retained::from_retained(view_raw) }) else { return false };
+    let Some(view) = crate::platform::macos::content_view(window) else { return false };
     let mut ids = Vec::new();
     collect_ids(&show.menu, &mut ids);
     let target = Target::new(Picks { ids, picked: RefCell::default() });

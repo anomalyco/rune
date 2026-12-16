@@ -322,15 +322,9 @@ fn decode_image(bytes: &[u8]) -> Option<rune_objc::Retained<rune_objc::app_kit::
     (size.width > 0.0 && size.height > 0.0).then_some(image)
 }
 
-// TODO(rune-objc): return `Option<rune_objc::Retained<rune_objc::app_kit::NSImage>>` directly
-// once `native_menu::about_panel` migrates off `objc2`.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-pub(crate) fn decode(bytes: &[u8]) -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
-    let raw = decode_image(bytes)?.into_raw().cast::<objc2_app_kit::NSImage>();
-    // SAFETY: `into_raw` transfers the owned `+1` `NSImage` pointer to `objc2::rc::Retained`
-    // without changing its retain count.
-    unsafe { objc2::rc::Retained::from_raw(raw) }
+pub(crate) fn decode(bytes: &[u8]) -> Option<rune_objc::Retained<rune_objc::app_kit::NSImage>> {
+    decode_image(bytes)
 }
 
 #[cfg(target_os = "macos")]

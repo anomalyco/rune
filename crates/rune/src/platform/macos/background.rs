@@ -183,8 +183,6 @@ impl WindowBackgroundSync {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod native {
-    use std::ptr::NonNull;
-
     use rune_objc::app_kit::{NSColor, NSColorSpace, NSWindow};
     use rune_objc::core_graphics::{CGColor, CGColorSpace};
     use rune_objc::{CGFloat, CfRef, Retained};
@@ -226,7 +224,7 @@ mod native {
     /// channels in `space`, bypassing `-[NSColor CGColor]` so `DeviceRgb` stays
     /// `kCGColorSpaceDeviceRGB` and extended-sRGB Display P3 channels stay unclamped in
     /// `kCGColorSpaceExtendedSRGB` across macOS SDKs.
-    pub(crate) fn rune_cg_color(
+    pub(crate) fn cg_color(
         rgba: [f32; 4],
         space: BackgroundColorSpace,
     ) -> Option<CfRef<CGColor>> {
@@ -241,16 +239,6 @@ mod native {
         unsafe { CGColor::new(Some(&cs), comps.as_ptr()) }
     }
 
-    // TODO(rune-objc): Return `Option<CfRef<CGColor>>` once `dot_cycle.rs` migrates.
-    pub(crate) fn cg_color(
-        rgba: [f32; 4],
-        space: BackgroundColorSpace,
-    ) -> Option<objc2_core_foundation::CFRetained<objc2_core_graphics::CGColor>> {
-        let raw = rune_cg_color(rgba, space)?.into_raw().cast_mut().cast();
-        let ptr = NonNull::new(raw)?;
-        // SAFETY: Transfers the `+1` CoreFoundation retain count from `CfRef` to `CFRetained`.
-        Some(unsafe { objc2_core_foundation::CFRetained::from_raw(ptr) })
-    }
 
     /// Small seam over `NSWindow` so macOS unit tests verify `NSWindow::setBackgroundColor:`
     /// and the `isOpaque` guard without opening a visible window.
@@ -299,7 +287,7 @@ mod native {
 
 #[cfg(target_os = "macos")]
 #[allow(unused_imports)]
-pub(crate) use native::{apply_window_background, cg_color, rune_cg_color};
+pub(crate) use native::{apply_window_background, cg_color};
 
 #[cfg(test)]
 #[path = "background_tests.rs"]

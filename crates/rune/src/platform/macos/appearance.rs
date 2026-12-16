@@ -24,18 +24,7 @@ use std::{
 
 /// Returns the existing `NSApplication` singleton on the main thread, or `None` if AppKit's
 /// global `NSApp` has not been initialized yet.
-// TODO(rune-objc): Return `Option<rune_objc::Retained<NSApplication>>` and drop `MainThreadMarker`
-// once `quit/mac.rs`, `quit/tests.rs`, and `taskbar/macos.rs` migrate.
-pub(crate) fn existing_shared_app(
-    mtm: objc2::MainThreadMarker,
-) -> Option<objc2::rc::Retained<objc2_app_kit::NSApplication>> {
-    if !winit::platform::macos::has_shared_application() {
-        return None;
-    }
-    Some(objc2_app_kit::NSApplication::sharedApplication(mtm))
-}
-
-fn rune_existing_shared_app() -> Option<Retained<NSApplication>> {
+pub(crate) fn existing_shared_app() -> Option<Retained<NSApplication>> {
     if !NSThread::is_main_thread() || !winit::platform::macos::has_shared_application() {
         return None;
     }
@@ -49,7 +38,7 @@ fn rune_existing_shared_app() -> Option<Retained<NSApplication>> {
 /// for `Dark`. Native menus, open/save panels, traffic lights, system materials, and
 /// windows without a per-window override follow it.
 pub(crate) fn set_app_appearance(scheme: crate::ColorScheme) {
-    let Some(app) = rune_existing_shared_app() else {
+    let Some(app) = existing_shared_app() else {
         return;
     };
     // Snapshot the live OS appearance before an app-wide override masks `NSApp.effectiveAppearance`,
@@ -143,7 +132,7 @@ fn live_app_effective_dark(app: &NSApplication) -> Option<bool> {
 }
 
 fn live_app_effective_dark_on_main() -> Option<bool> {
-    let app = rune_existing_shared_app()?;
+    let app = existing_shared_app()?;
     live_app_effective_dark(&app)
 }
 
@@ -327,7 +316,7 @@ fn watch_app_effective_appearance() {
     if WATCHING_APP_APPEARANCE.get() {
         return;
     }
-    let Some(app) = rune_existing_shared_app() else {
+    let Some(app) = existing_shared_app() else {
         return;
     };
     if !app.responds_to_selector(sel!(effectiveAppearance)) {

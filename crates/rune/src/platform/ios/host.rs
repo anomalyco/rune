@@ -452,8 +452,7 @@ mod native {
                             msg_send_super![this, superclass, buildMenuWithBuilder: builder];
                     }
                 }
-                // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
-                crate::native_menu::ios::build_menu_with_builder(builder.cast());
+                crate::native_menu::ios::build_menu_with_builder(builder);
             }
         }))
         .is_err()
@@ -482,8 +481,7 @@ mod native {
                         let _: () = msg_send_super![this, superclass, validateCommand: command];
                     }
                 }
-                // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
-                let _handled = crate::native_menu::ios::handle_validate_command(command.cast());
+                let _handled = crate::native_menu::ios::handle_validate_command(command);
             }
         }))
         .is_err()
@@ -503,10 +501,9 @@ mod native {
                 return NO;
             }
             if action == sel!(runeMenuCommand:) {
-                // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
                 // SAFETY: UIKit calls `canPerformAction:withSender:` on the main thread.
                 return objc_bool(unsafe {
-                    crate::native_menu::ios::can_perform_menu_command(sender.cast())
+                    crate::native_menu::ios::can_perform_menu_command(sender)
                 });
             }
             // SAFETY: forward unrecognized selectors to `UIResponder`'s superclass implementation.
@@ -537,9 +534,8 @@ mod native {
         sender: *mut AnyObject,
     ) {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
             // SAFETY: UIKit delivers `runeMenuCommand:` on the main thread with a live `UICommand *`.
-            unsafe { crate::native_menu::ios::handle_perform_command(sender.cast()) };
+            unsafe { crate::native_menu::ios::handle_perform_command(sender) };
         }))
         .is_err()
         {

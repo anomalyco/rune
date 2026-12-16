@@ -69,25 +69,17 @@ pub(super) fn apply_document_edited_to(target: &impl DocumentTarget, edited: boo
 
 /// Applies `represented_file` (and optionally derives the title) to an `NSWindow` or adopted
 /// `NSPanel`.
-// TODO(rune-objc): Take `&rune_objc::app_kit::NSWindow` once `platform/macos.rs` migrates.
-#[allow(unsafe_code)]
 pub(crate) fn apply_represented_file(
-    window: &objc2_app_kit::NSWindow,
+    window: &NSWindow,
     path: Option<&Path>,
     title_from_file: bool,
     fallback_title: Option<&str>,
 ) {
-    // SAFETY: Both `NSWindow` types are align-1 zero-sized opaque wrappers around `NSWindow *`.
-    let window = unsafe { &*std::ptr::from_ref(window).cast::<NSWindow>() };
     apply_represented_file_to(window, path, title_from_file, fallback_title);
 }
 
 /// Applies `documentEdited` to an `NSWindow` or adopted `NSPanel`.
-// TODO(rune-objc): Take `&rune_objc::app_kit::NSWindow` once `platform/macos.rs` migrates.
-#[allow(unsafe_code)]
-pub(crate) fn apply_document_edited(window: &objc2_app_kit::NSWindow, edited: bool) {
-    // SAFETY: Both `NSWindow` types are align-1 zero-sized opaque wrappers around `NSWindow *`.
-    let window = unsafe { &*std::ptr::from_ref(window).cast::<NSWindow>() };
+pub(crate) fn apply_document_edited(window: &NSWindow, edited: bool) {
     apply_document_edited_to(window, edited);
 }
 

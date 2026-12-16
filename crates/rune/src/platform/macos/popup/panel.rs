@@ -9,7 +9,7 @@ use rune_objc::app_kit::{
 use rune_objc::{AnyObject, NO, NSPoint, NSRect, NSSize, Retained, autoreleasepool, msg_send};
 
 use super::geometry::{AppKitRect, MacScreenMetrics};
-use crate::platform::macos::geometry::{primary_screen_height_on_main, rune_screens};
+use crate::platform::macos::geometry::{primary_screen_height, rune_screens};
 use crate::platform::macos::surface::apply_window_color_space;
 
 const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions = NSAutoresizingMaskOptions(
@@ -154,7 +154,7 @@ pub(super) fn query_screen_metrics() -> Vec<MacScreenMetrics> {
 
 /// Computes `window`'s content-rect top-left origin in Rune top-down global desktop points.
 pub(super) fn window_content_origin_top_left(window: &NSWindow) -> Option<(f32, f32)> {
-    let primary_height = primary_screen_height_on_main()?;
+    let primary_height = primary_screen_height()?;
     let content = window.content_rect_for_frame_rect(window.frame());
     Some((
         content.origin.x as f32,
@@ -229,10 +229,7 @@ impl NativePopupPanel {
                 | NSWindowCollectionBehavior::Transient
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
-        // TODO(rune-objc): Drop cast once `platform/macos/surface.rs` takes `&rune_objc::app_kit::NSWindow`.
-        // SAFETY: `NSPanel` inherits from `NSWindow`; both wrappers are align-1 opaque ZSTs.
-        let objc_panel = unsafe { &*panel.as_ptr().cast::<objc2_app_kit::NSWindow>() };
-        apply_window_color_space(objc_panel, crate::MacColorSpace::Srgb, false);
+        apply_window_color_space(&panel, crate::MacColorSpace::Srgb, false);
 
         if panel.window_number() <= 0 {
             return None;

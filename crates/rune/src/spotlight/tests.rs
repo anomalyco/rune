@@ -688,7 +688,6 @@ fn macos_continue_user_activity_type_encoding_and_payload_extraction() {
     };
 
     #[link(name = "objc", kind = "dylib")]
-    #[allow(clashing_extern_declarations)]
     unsafe extern "C" {
         fn class_getInstanceMethod(class: *const Class, selector: Sel) -> *const std::ffi::c_void;
         fn method_getTypeEncoding(method: *const std::ffi::c_void) -> *const std::ffi::c_char;

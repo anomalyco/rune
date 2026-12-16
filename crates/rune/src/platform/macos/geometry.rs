@@ -5,28 +5,12 @@ use rune_objc::app_kit::{NSDisplayGamut, NSEvent, NSScreen, NSView, NSWindow};
 use rune_objc::foundation::NSThread;
 use rune_objc::{AnyObject, NSPoint, NSRect, NSSize, NSString, Retained, autoreleasepool, msg_send};
 
-// TODO(rune-objc): Remove once `platform/macos.rs` returns `rune_objc::Retained<NSWindow>`.
-#[allow(unsafe_code)]
 pub(super) fn rune_ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
-    let raw = objc2::rc::Retained::into_raw(super::ns_window(window)?);
-    // SAFETY: Transfers `+1` ownership between align-1 opaque `NSWindow` wrappers.
-    unsafe { Retained::from_retained(raw.cast()) }
+    super::ns_window(window)
 }
 
-// TODO(rune-objc): Remove once `platform/macos.rs` returns `rune_objc::Retained<NSView>`.
-#[allow(unsafe_code)]
 pub(super) fn rune_content_view(window: &winit::window::Window) -> Option<Retained<NSView>> {
-    let raw = objc2::rc::Retained::into_raw(super::content_view(window)?);
-    // SAFETY: Transfers `+1` ownership between align-1 opaque `NSView` wrappers.
-    unsafe { Retained::from_retained(raw.cast()) }
-}
-
-// TODO(rune-objc): Remove once `platform/macos.rs` and `overlay/geometry.rs` use `rune_objc::NSRect`.
-fn to_objc2_rect(r: NSRect) -> objc2_foundation::NSRect {
-    objc2_foundation::NSRect::new(
-        objc2_foundation::NSPoint::new(r.origin.x, r.origin.y),
-        objc2_foundation::NSSize::new(r.size.width, r.size.height),
-    )
+    super::content_view(window)
 }
 
 /// Returns all connected screens on the main thread, retaining each `NSScreen`.
@@ -93,18 +77,13 @@ pub(crate) fn place_window(window: &winit::window::Window, size: (f32, f32), req
     }
 }
 
-pub(super) fn primary_screen_height_on_main() -> Option<f64> {
+/// Primary screen height in AppKit logical points (`NSScreen::screens()[0].frame().size.height`),
+/// used to flip bottom-up AppKit coordinates into top-down global Rune points.
+pub(crate) fn primary_screen_height() -> Option<f64> {
     if !NSThread::is_main_thread() {
         return None;
     }
     autoreleasepool(|| rune_screens().first().map(|s| s.frame().size.height))
-}
-
-/// Primary screen height in AppKit logical points (`NSScreen::screens()[0].frame().size.height`),
-/// used to flip bottom-up AppKit coordinates into top-down global Rune points.
-// TODO(rune-objc): Drop `MainThreadMarker` once `desktop_pointer/macos.rs` migrates.
-pub(crate) fn primary_screen_height(_mtm: objc2::MainThreadMarker) -> Option<f64> {
-    primary_screen_height_on_main()
 }
 
 /// A window's outer frame, the visible area of its screen and its backing scale, in
@@ -129,7 +108,7 @@ pub(crate) fn window_geometry(window: &winit::window::Window) -> Option<([f32; 4
 
 /// A window's content top-left in top-down global points: the panel's once one adopts it.
 pub(crate) fn content_origin(window: &winit::window::Window) -> Option<(f32, f32)> {
-    let primary = primary_screen_height_on_main()?;
+    let primary = primary_screen_height()?;
     let ns = rune_ns_window(window)?;
     let r = ns.content_rect_for_frame_rect(ns.frame());
     Some((r.origin.x as f32, (primary - r.origin.y - r.size.height) as f32))
@@ -167,7 +146,7 @@ pub(crate) fn outer_size(window: &winit::window::Window, (w, h): (f32, f32)) -> 
 /// Converts a content rect `[x, y, w, h]` in top-down global points to its `NSWindow` outer
 /// frame rect in top-down global points via `frameRectForContentRect:`.
 pub(crate) fn outer_rect_for_content(window: &winit::window::Window, [x, y, w, h]: [f32; 4]) -> Option<[f32; 4]> {
-    let primary = primary_screen_height_on_main()?;
+    let primary = primary_screen_height()?;
     let ns = rune_ns_window(window)?;
     let content = NSRect::new(
         NSPoint::new(f64::from(x), primary - f64::from(y) - f64::from(h)),
@@ -185,7 +164,7 @@ pub(crate) fn outer_rect_for_content(window: &winit::window::Window, [x, y, w, h
 /// Converts an `NSWindow` outer frame rect `[x, y, w, h]` in top-down global points to its
 /// content rect in top-down global points via `contentRectForFrameRect:`.
 pub(crate) fn content_rect_for_outer(window: &winit::window::Window, [x, y, w, h]: [f32; 4]) -> Option<[f32; 4]> {
-    let primary = primary_screen_height_on_main()?;
+    let primary = primary_screen_height()?;
     let ns = rune_ns_window(window)?;
     let outer = NSRect::new(
         NSPoint::new(f64::from(x), primary - f64::from(y) - f64::from(h)),
@@ -235,7 +214,7 @@ pub(crate) fn current_outer_size(window: &winit::window::Window) -> Option<(f32,
 /// Moves a window's outer frame to `rect` (top-down global points) without drawing: the
 /// caller draws its content at the new size in the same frame.
 pub(crate) fn set_window_frame(window: &winit::window::Window, [x, y, w, h]: [f32; 4]) {
-    let (Some(primary), Some(ns)) = (primary_screen_height_on_main(), rune_ns_window(window)) else { return };
+    let (Some(primary), Some(ns)) = (primary_screen_height(), rune_ns_window(window)) else { return };
     let rect = NSRect::new(NSPoint::new(f64::from(x), primary - f64::from(y) - f64::from(h)), NSSize::new(f64::from(w), f64::from(h)));
     if ns.frame() != rect { ns.set_frame(rect, false); }
 }
@@ -248,7 +227,7 @@ pub(crate) fn set_outer_frame(
     position: (f64, f64),
     size: (f32, f32),
 ) -> Option<(f32, f32)> {
-    let primary = primary_screen_height_on_main()?;
+    let primary = primary_screen_height()?;
     let ns = rune_ns_window(window)?;
     let [x, y, w, h] = crate::window::handle::top_down_to_appkit_rect(primary, position, size);
     let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
@@ -327,11 +306,10 @@ pub(crate) fn screen_bounds() -> (Vec<crate::window::placement::MacScreenBounds>
     })
 }
 
-// TODO(rune-objc): Return `Option<rune_objc::NSRect>` once `platform/macos.rs` and `overlay/geometry.rs` migrate.
 pub(crate) fn overlay_rect(
     at: crate::overlay::Placement,
     options: &OverlayOptions,
-) -> Option<objc2_foundation::NSRect> {
+) -> Option<NSRect> {
     overlay_rect_on(at, options, None)
 }
 
@@ -350,13 +328,6 @@ pub(super) fn rune_screen_id(screen: &NSScreen) -> u32 {
     }
 }
 
-// TODO(rune-objc): Take `&rune_objc::app_kit::NSScreen` once `platform/macos.rs` migrates.
-#[allow(unsafe_code)]
-pub(super) fn screen_id(screen: &objc2_app_kit::NSScreen) -> u32 {
-    // SAFETY: Both `NSScreen` types are align-1 zero-sized opaque wrappers around `NSScreen *`.
-    let screen = unsafe { &*std::ptr::from_ref(screen).cast::<NSScreen>() };
-    rune_screen_id(screen)
-}
 
 pub(super) fn contains_pointer(screen: &NSScreen, pointer: NSPoint) -> bool {
     contains_appkit_rect(screen.frame(), pointer)
@@ -460,15 +431,12 @@ pub(super) fn overlay_screen_area_on(options: &OverlayOptions, previous: Option<
     Some((frame.size.width as f32, frame.size.height as f32))
 }
 
-// TODO(rune-objc): Return `Option<rune_objc::NSRect>` once `platform/macos.rs` migrates.
-pub(super) fn overlay_rect_on(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>) -> Option<objc2_foundation::NSRect> {
+pub(super) fn overlay_rect_on(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>) -> Option<NSRect> {
     overlay_rect_on_sized(at, options, previous, crate::ContentSizing::Fixed, crate::PointerEdgePolicy::Clamp).map(|(r, _)| r)
 }
 
-// TODO(rune-objc): Return `Option<(rune_objc::NSRect, u32)>` once `platform/macos.rs` migrates.
-pub(super) fn overlay_rect_on_sized(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) -> Option<(objc2_foundation::NSRect, u32)> {
+pub(super) fn overlay_rect_on_sized(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) -> Option<(NSRect, u32)> {
     overlay_rect_on_sized_with(at, options, previous, sizing, false, policy)
-        .map(|(r, sid)| (to_objc2_rect(r), sid))
 }
 
 pub(super) fn overlay_rect_on_sized_with(

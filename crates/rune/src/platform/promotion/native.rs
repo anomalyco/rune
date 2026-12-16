@@ -7,7 +7,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use rune_objc::app_kit::{NSView, NSWindow};
+use rune_objc::app_kit::NSView;
 use rune_objc::foundation::NSThread;
 use rune_objc::{
     AnyObject, BOOL, Class, Imp, NO, Retained, Sel, Weak, YES, class, from_objc_bool, ivar_ptr_mut,
@@ -27,16 +27,6 @@ unsafe extern "C" {
     // common-modes pseudo-mode; a freshly allocated `NSString` with the same text is treated
     // as an ordinary mode name and never ticks.
     static NSRunLoopCommonModes: *const AnyObject;
-}
-
-// TODO(rune-objc): return `Option<Retained<NSView>>` directly once
-// `platform::macos::content_view` migrates off `objc2`.
-fn content_view(window: &Window) -> Option<Retained<NSView>> {
-    let view = crate::platform::macos::content_view(window)?;
-    let raw = objc2::rc::Retained::into_raw(view).cast::<NSView>();
-    // SAFETY: `into_raw` transfers the owned `+1` `NSView` pointer to `rune_objc::Retained`
-    // without changing its retain count.
-    unsafe { Retained::from_retained(raw) }
 }
 
 #[link(name = "QuartzCore", kind = "framework")]
@@ -209,7 +199,7 @@ impl CaDisplayLink {
         if !NSThread::is_main_thread() {
             return None;
         }
-        let view = content_view(window)?;
+        let view = crate::platform::macos::content_view(window)?;
         if !view.responds_to_selector(sel!(displayLinkWithTarget:selector:)) {
             return None;
         }
@@ -279,7 +269,7 @@ impl CaDisplayLink {
     /// Whether `window`'s current content view is still the same live `NSView` this link was
     /// created from.
     pub(crate) fn matches_view(&self, window: &Window) -> bool {
-        let Some(view) = content_view(window) else {
+        let Some(view) = crate::platform::macos::content_view(window) else {
             return false;
         };
         let ptr = Retained::as_ptr(&view) as usize;
@@ -387,11 +377,7 @@ fn new_promotion_target() -> Retained<AnyObject> {
 
 /// Reads `NSScreen.maximumFramesPerSecond` (macOS 12+) for `window`'s current screen.
 pub(crate) fn screen_max_refresh_hz(window: &Window) -> Option<f64> {
-    // TODO(rune-objc): use `platform::macos::ns_window` directly once it migrates off `objc2`.
-    let ns_window = crate::platform::macos::ns_window(window)?;
-    let win_ptr = objc2::rc::Retained::as_ptr(&ns_window).cast::<NSWindow>();
-    // SAFETY: `ns_window` is a live `NSWindow` kept alive across this borrow.
-    let screen = unsafe { &*win_ptr }.screen()?;
+    let screen = crate::platform::macos::ns_window(window)?.screen()?;
     let fps = screen.maximum_frames_per_second()?;
     (fps > 0).then_some(fps as f64)
 }
@@ -417,7 +403,7 @@ impl PromotionHint {
     /// Re-binds the weak `NSView` pointer; if the window's content view ever changes,
     /// invalidates the old `CADisplayLink` so the next active `sync` attaches to the new view.
     pub(crate) fn set_view(&mut self, window: &Window) {
-        let Some(view) = content_view(window) else {
+        let Some(view) = crate::platform::macos::content_view(window) else {
             if self.view_ptr != 0 {
                 self.invalidate();
                 self.view = None;

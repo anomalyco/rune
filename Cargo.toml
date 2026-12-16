@@ -246,18 +246,10 @@ rune-zstd = { path = "crates/rune-zstd" }
 rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.
-block2 = "0.6"
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
 js-sys = "0.3"
 libc = "0.2.191"
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false }
-objc2-core-foundation = { version = "0.3", default-features = false }
-objc2-core-graphics = { version = "0.3", default-features = false }
-objc2-core-video = { version = "0.3", default-features = false }
-objc2-foundation = { version = "0.3", default-features = false }
-objc2-metal = { version = "0.3", default-features = false }
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
 raw-window-handle = "0.6"
 serde = "1"

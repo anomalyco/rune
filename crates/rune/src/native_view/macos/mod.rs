@@ -33,9 +33,9 @@ use std::cell::{Cell, RefCell};
 use std::ptr;
 use std::rc::{Rc, Weak};
 
-use rune_objc::app_kit::{NSAutoresizingMaskOptions, NSView, NSWindowOrderingMode};
+use rune_objc::app_kit::{NSView, NSWindowOrderingMode};
 use rune_objc::foundation::NSThread;
-use rune_objc::{AnyObject, NSRect, Retained, msg_send, objc_bool};
+use rune_objc::{AnyObject, Retained, msg_send, objc_bool};
 
 use crate::system_material::{PresentFlag, STATIC_SETTLE_FRAMES, material_sync_flag};
 
@@ -48,7 +48,7 @@ pub(crate) use self::backend::Backend;
 pub(crate) use self::shell::{NativeViews, register_native_views};
 #[cfg(test)]
 pub(crate) use self::shell::native_views_hook_registered;
-use self::views::{AUTORESIZE_WIDTH_HEIGHT, HostIvars, HostView, Transaction};
+use self::views::{AUTORESIZE_WIDTH_HEIGHT, HostIvars, Transaction, alloc_host};
 use self::watch::{DispatchState, FirstResponderWatch};
 
 /// Between `RuneMaterialHost` (`zPosition = 0.0`) and `CAMetalLayer` / CPU `CALayer` (`1.0`).
@@ -60,48 +60,6 @@ struct Tracked {
     id: NativeViewId,
     weak: Weak<NativeViewInner>,
     applied: Option<AppliedState>,
-}
-
-// TODO(rune-objc): remove once `platform/macos.rs` returns `rune_objc::Retained<NSView>`.
-#[inline]
-fn from_objc2_ns_view(view: objc2::rc::Retained<objc2_app_kit::NSView>) -> Retained<NSView> {
-    let raw = objc2::rc::Retained::into_raw(view).cast::<NSView>();
-    // SAFETY: transfers the `+1` retain count of a non-null `NSView` from `objc2`.
-    unsafe { Retained::from_retained(raw) }.expect("objc2 Retained pointer is non-null")
-}
-
-// TODO(rune-objc): remove once `watch.rs` and `shell.rs` drop their `objc2` bridges.
-#[inline]
-fn to_objc2_ns_view(view: Retained<NSView>) -> objc2::rc::Retained<objc2_app_kit::NSView> {
-    let raw = view.into_raw().cast::<objc2_app_kit::NSView>();
-    // SAFETY: transfers the `+1` retain count of a non-null `NSView` to `objc2`.
-    unsafe { objc2::rc::Retained::from_raw(raw) }.expect("rune_objc Retained pointer is non-null")
-}
-
-// TODO(rune-objc): remove once `views.rs` and `backend.rs` replace the `HostView` `objc2` shell.
-#[inline]
-fn as_host_view(view: &NSView) -> &HostView {
-    // SAFETY: `self.host` and `self.under_host` are created exclusively by `alloc_host_view`
-    // (`HostView`), and both `NSView` and `HostView` are align-1 opaque wrappers.
-    unsafe { &*ptr::from_ref(view).cast::<HostView>() }
-}
-
-// TODO(rune-objc): allocate directly via `rune_objc::ClassBuilder` once `views.rs` replaces
-// its `objc2::define_class!` `HostView` shell.
-fn alloc_host_view(ivars: HostIvars, bounds: NSRect) -> Option<Retained<NSView>> {
-    let mtm = objc2::MainThreadMarker::new()?;
-    let frame = objc2_core_foundation::CGRect {
-        origin: objc2_core_foundation::CGPoint { x: bounds.origin.x, y: bounds.origin.y },
-        size: objc2_core_foundation::CGSize { width: bounds.size.width, height: bounds.size.height },
-    };
-    // SAFETY: `mtm` proves AppKit main thread; `initWithFrame:` is `NSView`'s designated
-    // initializer immediately following `set_ivars`.
-    let host: objc2::rc::Retained<HostView> = unsafe {
-        objc2::msg_send![super(mtm.alloc::<HostView>().set_ivars(ivars)), initWithFrame: frame]
-    };
-    let raw = objc2::rc::Retained::into_raw(host).cast::<NSView>();
-    // SAFETY: transfers the `+1` retain count of the newly initialized `HostView` (`NSView` subclass).
-    unsafe { Retained::from_retained(raw) }
 }
 
 #[inline]
@@ -197,17 +155,10 @@ impl NativeViewsInner {
             return;
         };
         let mut slot = self.watch.borrow_mut();
-        // TODO(rune-objc): pass `window.as_ptr()` / `&window` directly once `watch.rs` drops `objc2`.
-        if slot.as_ref().is_some_and(|w| w.watches_ptr(window.as_ptr().cast_const().cast())) {
+        if slot.as_ref().is_some_and(|w| w.watches_ptr(window.as_ptr())) {
             return;
         }
-        let raw = window.into_raw().cast::<objc2_app_kit::NSWindow>();
-        // SAFETY: transfers the `+1` retain count of a live `NSWindow` to `objc2`.
-        let objc_window = unsafe { objc2::rc::Retained::from_raw(raw) };
-        let Some(objc_window) = objc_window else {
-            return;
-        };
-        *slot = FirstResponderWatch::attach(&objc_window, &self.dispatch);
+        *slot = FirstResponderWatch::attach(&window, &self.dispatch);
     }
 
     fn sync_dispatch_slots(&self) {
@@ -227,10 +178,10 @@ impl NativeViewsInner {
     }
 
     #[inline]
-    fn host_for(&self, placement: NativeViewPlacement) -> Option<&HostView> {
+    fn host_for(&self, placement: NativeViewPlacement) -> Option<&NSView> {
         match placement {
-            NativeViewPlacement::Above => self.host.as_deref().map(as_host_view),
-            NativeViewPlacement::Under => self.under_host.as_deref().map(as_host_view),
+            NativeViewPlacement::Above => self.host.as_deref(),
+            NativeViewPlacement::Under => self.under_host.as_deref(),
         }
     }
 
@@ -283,7 +234,7 @@ impl NativeViewsInner {
             let Some(view) = crate::platform::macos::content_view(window) else {
                 return false;
             };
-            self.view = Some(from_objc2_ns_view(view));
+            self.view = Some(view);
             self.metal = crate::gpu::with_layer(surface, |layer| {
                 // SAFETY: `layer` is a live `CAMetalLayer` borrowed for the closure duration.
                 unsafe { Retained::retain_raw(ptr::from_ref(layer).cast_mut()) }
@@ -373,7 +324,7 @@ impl NativeViewsInner {
             return present();
         }
         if self.view.is_none() {
-            self.view = crate::platform::macos::content_view(window).map(from_objc2_ns_view);
+            self.view = crate::platform::macos::content_view(window);
         }
         self.active = !draws.is_empty();
         if shown_matches_draws(&self.shown, draws, scale)
@@ -397,10 +348,10 @@ impl NativeViewsInner {
         for entry in self.tracked.drain(..) {
             if let Some(inner) = entry.weak.upgrade() {
                 if let Some(host) = above.as_deref() {
-                    let _had = inner.backend.detach_if_in_host(as_host_view(host));
+                    let _had = inner.backend.detach_if_in_host(host);
                 }
                 if let Some(host) = under.as_deref() {
-                    let _had = inner.backend.detach_if_in_host(as_host_view(host));
+                    let _had = inner.backend.detach_if_in_host(host);
                 }
             }
         }
@@ -421,13 +372,11 @@ impl NativeViewsInner {
     }
 
     fn alloc_host(&self, parent: &NSView) -> Option<Retained<NSView>> {
-        let host = alloc_host_view(
+        let host = alloc_host(
             HostIvars { watch: Rc::downgrade(&self.watch) },
             parent.bounds(),
         )?;
-        // TODO(rune-objc): switch directly to `rune_objc::app_kit::NSAutoresizingMaskOptions`
-        // once `views.rs` drops `AUTORESIZE_WIDTH_HEIGHT`.
-        host.set_autoresizing_mask(NSAutoresizingMaskOptions(AUTORESIZE_WIDTH_HEIGHT.0));
+        host.set_autoresizing_mask(AUTORESIZE_WIDTH_HEIGHT);
         host.set_wants_layer(true);
         Some(host)
     }
@@ -481,9 +430,7 @@ impl NativeViewsInner {
                 let (): () = msg_send![layer, setZPosition: z_pos];
             }
         }
-        let above_view = self.host.clone().map(to_objc2_ns_view);
-        let under_view = self.under_host.clone().map(to_objc2_ns_view);
-        self.dispatch.set_views(Some(to_objc2_ns_view(parent)), above_view, under_view);
+        self.dispatch.set_views(Some(parent), self.host.clone(), self.under_host.clone());
         self.ensure_responder_watch();
         Some(host)
     }
@@ -497,12 +444,12 @@ impl NativeViewsInner {
                     && let Some(inner) = entry.weak.upgrade()
                 {
                     if let Some(host) = self.host.as_deref()
-                        && inner.backend.hide_if_in_host(as_host_view(host))
+                        && inner.backend.hide_if_in_host(host)
                     {
                         needs_reclaim = true;
                     }
                     if let Some(host) = self.under_host.as_deref()
-                        && inner.backend.hide_if_in_host(as_host_view(host))
+                        && inner.backend.hide_if_in_host(host)
                     {
                         needs_reclaim = true;
                     }
@@ -532,11 +479,10 @@ impl NativeViewsInner {
             let Some(target_host) = self.ensure_host(draw.placement) else {
                 continue;
             };
-            let clip_view = clip.as_rune_view();
             let state = AppliedState::from_draw(draw, scale);
-            let was_in_target = inner.backend.is_in_host(as_host_view(&target_host));
+            let was_in_target = inner.backend.is_in_host(&target_host);
             if !was_in_target {
-                target_host.add_subview(clip_view);
+                target_host.add_subview(clip);
             }
             let prev = if let Some(entry) = self.tracked.iter_mut().find(|t| t.id == draw.view_id) {
                 if was_in_target {
@@ -564,9 +510,7 @@ impl NativeViewsInner {
             if went_inert {
                 needs_reclaim = true;
             }
-            // SAFETY: `clip_view` is a live non-null `NSView` kept alive by `inner`.
-            let clip_ns = unsafe { Retained::retain_raw(clip_view.as_ptr()) }
-                .expect("objc_retain returned NULL for a live ClipView");
+            let clip_ns = Retained::clone(clip);
             match draw.placement {
                 NativeViewPlacement::Above => visible_above.push(clip_ns),
                 NativeViewPlacement::Under => visible_under.push(clip_ns),
@@ -582,12 +526,12 @@ impl NativeViewsInner {
                 && let Some(inner) = entry.weak.upgrade()
             {
                 if let Some(host) = self.host.as_deref()
-                    && inner.backend.hide_if_in_host(as_host_view(host))
+                    && inner.backend.hide_if_in_host(host)
                 {
                     needs_reclaim = true;
                 }
                 if let Some(host) = self.under_host.as_deref()
-                    && inner.backend.hide_if_in_host(as_host_view(host))
+                    && inner.backend.hide_if_in_host(host)
                 {
                     needs_reclaim = true;
                 }
@@ -614,17 +558,16 @@ impl NativeViewsInner {
         self.dispatch.flush();
     }
 
-    // TODO(rune-objc): take `&NSView` directly once `shell.rs` drops its `objc2` bridge.
     #[cfg(test)]
     pub(super) fn sync_into_view(
         &mut self,
-        parent: &objc2_app_kit::NSView,
+        parent: &NSView,
         draws: &[NativeViewDraw],
         scale: f32,
     ) {
         if self.view.is_none() {
-            // SAFETY: `parent` is a live `NSView` on the main thread; both wrappers are align-1 ZSTs.
-            self.view = unsafe { Retained::retain_raw(ptr::from_ref(parent).cast_mut().cast()) };
+            // SAFETY: `parent` is a live `NSView` on the main thread.
+            self.view = unsafe { Retained::retain_raw(parent.as_ptr()) };
         }
         self.active = !draws.is_empty();
         let mut tx = Transaction::begin();
@@ -632,16 +575,14 @@ impl NativeViewsInner {
         tx.commit();
     }
 
-    // TODO(rune-objc): return `Option<Retained<NSView>>` once `shell.rs` drops its `objc2` bridge.
     #[cfg(test)]
-    pub(super) fn host_view(&self) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
-        self.host.clone().map(to_objc2_ns_view)
+    pub(super) fn host_view(&self) -> Option<Retained<NSView>> {
+        self.host.clone()
     }
 
-    // TODO(rune-objc): return `Option<Retained<NSView>>` once `shell.rs` drops its `objc2` bridge.
     #[cfg(test)]
-    pub(super) fn under_host_view(&self) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
-        self.under_host.clone().map(to_objc2_ns_view)
+    pub(super) fn under_host_view(&self) -> Option<Retained<NSView>> {
+        self.under_host.clone()
     }
 
     #[cfg(test)]

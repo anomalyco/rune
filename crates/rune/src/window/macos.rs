@@ -387,6 +387,7 @@ mod live {
             }
         }
 
+        #[allow(unsafe_code)]
         fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut PreparedFrame) -> bool {
             let Some(plan) = prepared.as_ref() else { return false };
             let rt = host.app.rt();
@@ -408,9 +409,12 @@ mod live {
                 && state.owed
                 && host.options.transparent
                 && let Some(ns) = crate::platform::macos::ns_window(&l.window)
-                && ns.hasShadow()
             {
-                ns.invalidateShadow();
+                // SAFETY: `ns` is a live `NSWindow` on the main thread; `hasShadow` returns `BOOL`.
+                let has_shadow: rune_objc::BOOL = unsafe { rune_objc::msg_send![&*ns, hasShadow] };
+                if rune_objc::from_objc_bool(has_shadow) {
+                    ns.invalidate_shadow();
+                }
             }
             false
         }

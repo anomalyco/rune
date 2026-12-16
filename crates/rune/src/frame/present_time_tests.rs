@@ -189,15 +189,9 @@ fn kvo_observed_layer_hook_in_both_orders() {
         // SAFETY: `cls` is a non-null registered Objective-C class returned by `object_getClass`.
         unsafe { CStr::from_ptr(class_getName(cls)).to_bytes() }
     };
-    // TODO(rune-objc): pass `obj.clone()` directly once `frame::present_time::metal::LayerHook`
-    // migrates off `objc2`.
-    let to_objc2 = |obj: &Retained<NSObject>| -> objc2::rc::Retained<objc2::runtime::AnyObject> {
-        // SAFETY: `clone().into_raw()` transfers one owned `+1` retain count on the live
-        // `NSObject` directly into `objc2::rc::Retained::from_raw`.
-        unsafe {
-            objc2::rc::Retained::from_raw(obj.clone().into_raw().cast())
-                .expect("non-null retained NSObject")
-        }
+    let to_any = |obj: &Retained<NSObject>| -> Retained<AnyObject> {
+        // SAFETY: `NSObject` is an Objective-C object; `cast` preserves the `+1` retain count.
+        unsafe { obj.clone().cast::<AnyObject>() }
     };
 
     autoreleasepool(|| {
@@ -208,7 +202,7 @@ fn kvo_observed_layer_hook_in_both_orders() {
         let below = NSObject::new();
         let log = Arc::new(metal::Log::untraced());
         let hook =
-            metal::LayerHook::hook_instance(to_objc2(&below), log.clone()).expect("hook plain object");
+            metal::LayerHook::hook_instance(to_any(&below), log.clone()).expect("hook plain object");
         let hooked_class = isa_of(&below);
         assert!(class_name(hooked_class).starts_with(b"RunePresentTimed_"));
 
@@ -234,7 +228,7 @@ fn kvo_observed_layer_hook_in_both_orders() {
 
         // After KVO restores our leftover class, re-hooking reuses it rather than stacking a second one.
         let again =
-            metal::LayerHook::hook_instance(to_objc2(&below), log).expect("re-hook leftover class");
+            metal::LayerHook::hook_instance(to_any(&below), log).expect("re-hook leftover class");
         assert!(std::ptr::eq(isa_of(&below), hooked_class));
         drop(again);
         assert!(!class_name(isa_of(&below)).starts_with(b"RunePresentTimed_"));
@@ -255,7 +249,7 @@ fn kvo_observed_layer_hook_in_both_orders() {
 
         let log = Arc::new(metal::Log::untraced());
         assert!(
-            metal::LayerHook::hook_instance(to_objc2(&above), log).is_none(),
+            metal::LayerHook::hook_instance(to_any(&above), log).is_none(),
             "skip already KVO-observed object"
         );
         assert!(std::ptr::eq(isa_of(&above), kvo_class), "KVO's class must stay on top");

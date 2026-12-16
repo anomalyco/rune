@@ -148,23 +148,12 @@ unsafe fn new_layer(scale: f64) -> Option<Retained<AnyObject>> {
 ///
 /// # Safety
 /// `layer` must be a live `CALayer` accessed on the main thread.
-unsafe fn set_layer_color_rune(layer: &AnyObject, rgba: [f32; 4], space: BackgroundColorSpace) {
-    // TODO(rune-objc): call `background::rune_cg_color` once `background::cg_color` is removed.
+unsafe fn set_layer_color(layer: &AnyObject, rgba: [f32; 4], space: BackgroundColorSpace) {
     let Some(cg_color) = background::cg_color(rgba, space) else { return };
-    let cg_ptr: *const CGColor =
-        objc2_core_foundation::CFRetained::as_ptr(&cg_color).as_ptr().cast_const().cast();
+    let cg_ptr: *const CGColor = cg_color.as_ptr();
     // SAFETY: `cg_color` stays retained across `setBackgroundColor:`, which retains the
     // resulting `CGColorRef` on `layer`.
     unsafe { let (): () = msg_send![layer, setBackgroundColor: cg_ptr]; }
-}
-
-// TODO(rune-objc): take `&AnyObject` directly once `dot_cycle_tests.rs` drops `as_objc2_obj`.
-#[cfg(test)]
-unsafe fn set_layer_color(layer: &objc2::runtime::AnyObject, rgba: [f32; 4], space: BackgroundColorSpace) {
-    // SAFETY: both `AnyObject` types are align-1 opaque wrappers around `struct objc_object`.
-    let layer = unsafe { &*ptr::from_ref(layer).cast::<AnyObject>() };
-    // SAFETY: forwarded from caller.
-    unsafe { set_layer_color_rune(layer, rgba, space) };
 }
 
 /// Builds a linear repeating `CAKeyframeAnimation` on `"opacity"` matching `curve`.
@@ -540,11 +529,10 @@ impl DotCycleLayers {
         self.slots = next_slots;
     }
 
-    // TODO(rune-objc): take `&AnyObject` directly once `dot_cycle_tests.rs` drops `as_objc2_obj`.
     #[cfg(test)]
     pub(super) fn sync_into_root_layer_for_test(
         &mut self,
-        root_layer: &objc2::runtime::AnyObject,
+        root_layer: &AnyObject,
         draws: &[HostDotCycleDraw],
         scale: f32,
         color: DotCycleColorConfig,
@@ -552,35 +540,30 @@ impl DotCycleLayers {
         media_now: f64,
     ) {
         if self.root_layer.is_none() {
-            // SAFETY: test passes a live `CALayer` on the main thread; both wrappers are align-1 ZSTs.
-            self.root_layer = unsafe { Retained::retain_raw(ptr::from_ref(root_layer).cast_mut().cast()) };
+            // SAFETY: test passes a live `CALayer` on the main thread.
+            self.root_layer = unsafe { Retained::retain_raw(ptr::from_ref(root_layer).cast_mut()) };
         }
         let mut tx = Transaction::begin();
         self.sync_draws_at(draws, scale, color, rt_clock, media_now);
         tx.commit();
     }
 
-    // TODO(rune-objc): return `Option<&AnyObject>` once `dot_cycle_tests.rs` drops `as_rune_obj`.
     #[cfg(test)]
-    pub(super) fn host_layer_for_test(&self) -> Option<&objc2::runtime::AnyObject> {
-        self.host_layer.as_deref().map(|layer| {
-            // SAFETY: both `AnyObject` types are align-1 opaque wrappers around `struct objc_object`.
-            unsafe { &*ptr::from_ref(layer).cast::<objc2::runtime::AnyObject>() }
-        })
+    pub(super) fn host_layer_for_test(&self) -> Option<&AnyObject> {
+        self.host_layer.as_deref()
     }
 
-    // TODO(rune-objc): return `*const AnyObject` once `dot_cycle_tests.rs` drops `as_rune_ptr`.
     #[cfg(test)]
     pub(super) fn slot_pointers_for_test(
         &self,
-    ) -> Vec<(*const objc2::runtime::AnyObject, *const objc2::runtime::AnyObject, Vec<*const objc2::runtime::AnyObject>)> {
+    ) -> Vec<(*const AnyObject, *const AnyObject, Vec<*const AnyObject>)> {
         self.slots
             .iter()
             .map(|s| {
                 (
-                    s.clip_layer.as_ptr().cast_const().cast(),
-                    s.body_layer.as_ptr().cast_const().cast(),
-                    s.dot_layers.iter().map(|d| d.as_ptr().cast_const().cast()).collect(),
+                    s.clip_layer.as_ptr().cast_const(),
+                    s.body_layer.as_ptr().cast_const(),
+                    s.dot_layers.iter().map(|d| d.as_ptr().cast_const()).collect(),
                 )
             })
             .collect()
@@ -674,7 +657,7 @@ fn update_slot(slot: &mut SpinnerSlot, desired: &AppliedSpinner, epoch: f64, med
                     let (): () = msg_send![&**dot_layer, setCornerRadius: rad as CGFloat];
                     if !curve_obj.is_null() { let (): () = msg_send![&**dot_layer, setCornerCurve: curve_obj]; }
                 }
-                if color_changed { set_layer_color_rune(dot_layer, desired.rgba, desired.color_space); }
+                if color_changed { set_layer_color(dot_layer, desired.rgba, desired.color_space); }
                 if scale_changed { let (): () = msg_send![&**dot_layer, setContentsScale: desired.scale as CGFloat]; }
                 if !same_epoch
                     && let Some(curve) = dot.cycle
@@ -720,7 +703,7 @@ unsafe fn build_dot_layers(
             let (): () = msg_send![&*dot_layer, setFrame: cg_rect([dx, dy, dw, dh])];
             let (): () = msg_send![&*dot_layer, setCornerRadius: rad as CGFloat];
             if !curve_obj.is_null() { let (): () = msg_send![&*dot_layer, setCornerCurve: curve_obj]; }
-            set_layer_color_rune(&dot_layer, desired.rgba, desired.color_space);
+            set_layer_color(&dot_layer, desired.rgba, desired.color_space);
             match dot.cycle {
                 Some(curve) => {
                     let (): () = msg_send![&*dot_layer, setOpacity: curve.still.clamp(0.0, 1.0)];

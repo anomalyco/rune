@@ -2,21 +2,11 @@
 
 use std::ptr;
 
-use super::{Slot, as_rune_obj};
+use super::Slot;
 #[cfg(feature = "macos-backdrop")]
 use crate::system_material::BackdropConfig;
 use crate::system_material::{MaterialParams, Mode, SystemMaterial, visual_effect_config};
 use rune_objc::{AnyObject, CGPoint, CGRect, CGSize, Class, Retained, YES, lookup_class, msg_send};
-
-// TODO(rune-objc): remove once `Slot.view`, `macos.rs`, and `sync.rs` drop their `objc2` bridges.
-#[inline]
-fn into_objc2_retained(
-    obj: Retained<AnyObject>,
-) -> objc2::rc::Retained<objc2::runtime::AnyObject> {
-    let raw = obj.into_raw().cast::<objc2::runtime::AnyObject>();
-    // SAFETY: transfers the `+1` retain count of a non-null Objective-C object to `objc2`.
-    unsafe { objc2::rc::Retained::from_raw(raw) }.expect("rune_objc Retained pointer is non-null")
-}
 
 pub(super) fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect { origin: CGPoint { x, y }, size: CGSize { width: w, height: h } }
@@ -78,22 +68,20 @@ impl Mode {
 }
 
 /// A transparent material view in `host` with default parameters (used by tests).
-// TODO(rune-objc): take `&AnyObject` directly once `macos.rs` drops `as_objc_obj`.
 #[cfg(test)]
 pub(in crate::system_material) fn make_view(
     material: SystemMaterial,
-    host: &objc2::runtime::AnyObject,
+    host: &AnyObject,
 ) -> Option<Slot> {
     make_view_with_params(material, MaterialParams::new(), host)
 }
 
 /// A transparent material view in `host`, validating initial `Backdrop` filters before attaching
 /// the view to `host`.
-// TODO(rune-objc): take `&AnyObject` directly once `sync.rs` and `backdrop.rs` drop `objc2`.
 pub(super) fn make_view_with_params(
     material: SystemMaterial,
     params: MaterialParams,
-    host: &objc2::runtime::AnyObject,
+    host: &AnyObject,
 ) -> Option<Slot> {
     if material == SystemMaterial::Backdrop {
         #[cfg(feature = "macos-backdrop")]
@@ -104,7 +92,6 @@ pub(super) fn make_view_with_params(
             return None;
         }
     }
-    let host = as_rune_obj(host);
     let glass = material == SystemMaterial::Glass;
     let class = if glass { glass_effect_class() } else { lookup_class(c"NSVisualEffectView") }?;
     // SAFETY: AppKit initializers and setters on the main thread; the view is retained by its slot.
@@ -137,7 +124,7 @@ pub(super) fn make_view_with_params(
         (view, ve_config)
     };
     Some(Slot {
-        view: into_objc2_retained(view),
+        view,
         material,
         glass,
         owner: None,
@@ -151,26 +138,19 @@ pub(super) fn make_view_with_params(
 }
 
 /// Retains winit's content `NSView` as `AnyObject`.
-// TODO(rune-objc): return `Option<Retained<AnyObject>>` once `macos.rs` and `platform/macos.rs` migrate.
 pub(super) fn retain_content_view(
     window: &winit::window::Window,
-) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+) -> Option<Retained<AnyObject>> {
     let view = crate::platform::macos::content_view(window)?;
-    let raw = objc2::rc::Retained::into_raw(view).cast::<AnyObject>();
-    // SAFETY: transfers the `+1` retain count of winit's content view into `rune_objc`.
-    let retained = unsafe { Retained::from_retained(raw) }?;
-    Some(into_objc2_retained(retained))
+    // SAFETY: `NSView` is an Objective-C object; `cast` preserves the `+1` retain count.
+    Some(unsafe { view.cast::<AnyObject>() })
 }
 
 /// The surface's CAMetalLayer, when it is one on Metal.
-// TODO(rune-objc): return `Option<Retained<AnyObject>>` once `macos.rs` drops `from_objc_retained`.
-pub(super) fn metal_layer(
-    surface: &rune_gpu::Surface<'_>,
-) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
-    let retained = crate::gpu::with_layer(surface, |layer| {
+pub(super) fn metal_layer(surface: &rune_gpu::Surface<'_>) -> Option<Retained<AnyObject>> {
+    crate::gpu::with_layer(surface, |layer| {
         // SAFETY: `layer` is a live `CAMetalLayer` borrowed for the closure duration.
         unsafe { Retained::retain_raw(ptr::from_ref(layer).cast_mut()) }
     })
-    .flatten()?;
-    Some(into_objc2_retained(retained))
+    .flatten()
 }

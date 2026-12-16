@@ -126,24 +126,15 @@ fn build_ns_cursor(d: &Decoded) -> Result<Retained<NSCursor>, String> {
     })
 }
 
-// TODO(rune-objc): Return `rune_objc::Retained<NSCursor>` once `input/cursor/image_tests.rs` migrates.
-fn to_objc2_cursor(cursor: Retained<NSCursor>) -> objc2::rc::Retained<objc2_app_kit::NSCursor> {
-    let raw = cursor.into_raw().cast::<objc2_app_kit::NSCursor>();
-    // SAFETY: Transfers the `+1` retain count from `rune_objc::Retained` to `objc2::rc::Retained`.
-    unsafe { objc2::rc::Retained::from_raw(raw) }.expect("live NSCursor pointer was null")
-}
-
 /// An NSCursor whose image is sized in points with `d`'s pixels as its bitmap, so a 2x PNG is
 /// sharp on Retina and its size in points everywhere.
-// TODO(rune-objc): Return `rune_objc::Retained<NSCursor>` once `input/cursor/image_tests.rs` migrates.
 #[cfg(all(test, feature = "png"))]
-pub(crate) fn ns_cursor(
-    d: &Decoded,
-) -> Result<objc2::rc::Retained<objc2_app_kit::NSCursor>, String> {
-    build_ns_cursor(d).map(to_objc2_cursor)
+pub(crate) fn ns_cursor(d: &Decoded) -> Result<Retained<NSCursor>, String> {
+    build_ns_cursor(d)
 }
 
-fn resolve_rune_cursor(cursor: Cursor) -> Option<Retained<NSCursor>> {
+/// Resolves AppKit's `NSCursor` for `cursor` without calling `-[NSCursor set]`. Main thread.
+pub(crate) fn resolve_ns_cursor(cursor: Cursor) -> Option<Retained<NSCursor>> {
     if !NSThread::is_main_thread() {
         return None;
     }
@@ -155,19 +146,11 @@ fn resolve_rune_cursor(cursor: Cursor) -> Option<Retained<NSCursor>> {
     Some(resolved)
 }
 
-/// Resolves AppKit's `NSCursor` for `cursor` without calling `-[NSCursor set]`. Main thread.
-// TODO(rune-objc): Return `rune_objc::Retained<NSCursor>` once `image_tests.rs` migrates.
-pub(crate) fn resolve_ns_cursor(
-    cursor: Cursor,
-) -> Option<objc2::rc::Retained<objc2_app_kit::NSCursor>> {
-    resolve_rune_cursor(cursor).map(to_objc2_cursor)
-}
-
 /// `[NSCursor set]` for `cursor`. Main thread.
 pub(crate) fn set_ns_cursor(cursor: Cursor) {
     #[cfg(feature = "macos-background-cursor")]
     sets_cursor_in_background();
-    if let Some(ns) = resolve_rune_cursor(cursor) {
+    if let Some(ns) = resolve_ns_cursor(cursor) {
         ns.set();
     }
 }

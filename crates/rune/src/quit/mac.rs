@@ -27,9 +27,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune_objc::app_kit::{NSApplication, NSWindow};
+use rune_objc::cf::{CFRunLoopGetMain, CFRunLoopRef, CFRunLoopWakeUp, kCFRunLoopCommonModes};
 use rune_objc::foundation::NSThread;
 use rune_objc::quartz_core::CATransaction;
-use rune_objc::{AnyObject, Block, RcBlock, Retained, autoreleasepool, class, lookup_class, msg_send};
+use rune_objc::{AnyObject, RcBlock, autoreleasepool, class, lookup_class, msg_send};
 
 use super::request::{self, ConsentEffect, ConsentEvent, ReplyDecision};
 use super::{QuitReason, mac_ae};
@@ -40,17 +41,8 @@ static FOREIGN_DELEGATE: AtomicBool = AtomicBool::new(false);
 static WARNED_FOREIGN: AtomicBool = AtomicBool::new(false);
 
 #[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    static kCFRunLoopCommonModes: *const c_void;
-    fn CFRunLoopGetMain() -> *mut c_void;
-    // TODO(rune-objc): drop `#[allow(clashing_extern_declarations)]` once `platform/macos.rs`
-    // migrates `CFRunLoopPerformBlock` from `block2::Block` to `rune_objc::Block`. Both types are
-    // `#[repr(C)]` thin single-word pointers to `Block_layout`; `platform` precedes `quit` in
-    // `lib.rs`, so this allow suppresses the temporary cross-module declaration mismatch here
-    // without re-introducing `block2`.
-    #[allow(clashing_extern_declarations)]
-    fn CFRunLoopPerformBlock(run_loop: *mut c_void, mode: *const c_void, block: &Block<dyn Fn()>);
-    fn CFRunLoopWakeUp(run_loop: *mut c_void);
+unsafe extern "C-unwind" {
+    fn CFRunLoopPerformBlock(run_loop: CFRunLoopRef, mode: *const c_void, block: *const c_void);
 }
 
 /// `NSTerminateNow`.
@@ -205,7 +197,7 @@ pub(super) fn schedule_reply() {
     // valid for the process lifetime, and `CFRunLoopPerformBlock` copies `block`.
     unsafe {
         let run_loop = CFRunLoopGetMain();
-        CFRunLoopPerformBlock(run_loop, kCFRunLoopCommonModes, &block);
+        CFRunLoopPerformBlock(run_loop, kCFRunLoopCommonModes.cast(), block.as_raw());
         CFRunLoopWakeUp(run_loop);
     }
 }
@@ -235,15 +227,6 @@ fn flush_reply() {
     }
 }
 
-// TODO(rune-objc): remove bridge once `platform::macos::appearance::existing_shared_app` migrates.
-fn existing_shared_app() -> Option<Retained<NSApplication>> {
-    let mtm = objc2::MainThreadMarker::new()?;
-    let app = crate::platform::macos::appearance::existing_shared_app(mtm)?;
-    // SAFETY: `objc2::rc::Retained::into_raw` transfers the exact `+1` retain count of the live
-    // `NSApplication` pointer into `rune_objc::Retained::from_retained`.
-    unsafe { Retained::from_retained(objc2::rc::Retained::into_raw(app).cast::<NSApplication>()) }
-}
-
 /// Orders every `NSWindow` in `NSApp.windows` off screen and flushes Core Animation
 /// synchronously before `quit.last` (`storage::close()`, WAL flush, trace finish) runs on a fast
 /// exit, matching Windows's instant window teardown.
@@ -254,7 +237,7 @@ pub(super) fn order_out_own_windows() {
     if !NSThread::is_main_thread() {
         return;
     }
-    let Some(app) = existing_shared_app() else {
+    let Some(app) = crate::platform::macos::appearance::existing_shared_app() else {
         return;
     };
     autoreleasepool(|| {

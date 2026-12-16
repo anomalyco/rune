@@ -79,7 +79,6 @@ fn unwatch_live_end_inner(token: &AnyObject) {
 
 /// Turns `presentsWithTransaction` off when AppKit ends the user's live resize: winit sends
 /// no event for `windowDidEndLiveResize:`, so an idle window draws no frame after mouse-up.
-#[cfg(feature = "desktop-shell")]
 pub(in crate::system_material) fn watch_live_end(
     window: &AnyObject,
     layer: &Retained<AnyObject>,
@@ -88,39 +87,6 @@ pub(in crate::system_material) fn watch_live_end(
     watch_live_end_inner(window, layer, flag)
 }
 
-#[cfg(feature = "desktop-shell")]
 pub(in crate::system_material) fn unwatch_live_end(token: &AnyObject) {
-    unwatch_live_end_inner(token);
-}
-
-/// Turns `presentsWithTransaction` off when AppKit ends the user's live resize: winit sends
-/// no event for `windowDidEndLiveResize:`, so an idle window draws no frame after mouse-up.
-// TODO(rune-objc): drop `objc2` bridge once `desktop_shell_stubs::system_material` migrates.
-#[cfg(not(feature = "desktop-shell"))]
-pub(in crate::system_material) fn watch_live_end(
-    window: &objc2::runtime::AnyObject,
-    layer: &objc2::rc::Retained<objc2::runtime::AnyObject>,
-    flag: Rc<Cell<PresentFlag>>,
-) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
-    // SAFETY: `objc2::runtime::AnyObject` and `rune_objc::AnyObject` are both align-1 zero-sized
-    // opaque wrappers around `struct objc_object`; `retain_raw` takes a temporary `+1` retain.
-    let (window, layer) = unsafe {
-        let window = &*std::ptr::from_ref(window).cast::<AnyObject>();
-        let layer = Retained::retain_raw(
-            objc2::rc::Retained::as_ptr(layer).cast::<AnyObject>().cast_mut(),
-        )?;
-        (window, layer)
-    };
-    let token = watch_live_end_inner(window, &layer, flag)?;
-    // SAFETY: transfers the `+1` retain count of the non-null observer token to `objc2`.
-    unsafe { objc2::rc::Retained::from_raw(token.into_raw().cast()) }
-}
-
-// TODO(rune-objc): drop `objc2` bridge once `desktop_shell_stubs::system_material` migrates.
-#[cfg(not(feature = "desktop-shell"))]
-pub(in crate::system_material) fn unwatch_live_end(token: &objc2::runtime::AnyObject) {
-    // SAFETY: `objc2::runtime::AnyObject` and `rune_objc::AnyObject` are both align-1 zero-sized
-    // opaque wrappers around `struct objc_object`.
-    let token = unsafe { &*std::ptr::from_ref(token).cast::<AnyObject>() };
     unwatch_live_end_inner(token);
 }

@@ -475,14 +475,11 @@ mod macos {
     /// `NSDraggingDestination` callbacks to the status bar button without adding subviews or
     /// altering click/menu handling. Returns `false` if `view` is already KVO-observed.
     unsafe fn subclass_button_view(view: &AnyObject) -> bool {
-        // TODO(rune-objc): remove bridge once platform::macos migrates
-        // SAFETY: `view` is a live ObjC instance borrowed for this call (`+0`).
-        let objc_view = unsafe { &*ptr::from_ref(view).cast::<objc2::runtime::AnyObject>() };
-        if has_subclass(objc_view, DROP_CLASS_PREFIX) {
+        if has_subclass(view, DROP_CLASS_PREFIX) {
             return true;
         }
         // SAFETY: caller guarantees `view` is a live ObjC view on the main thread.
-        if unsafe { kvo_observed(objc_view) } {
+        if unsafe { kvo_observed(view) } {
             return false;
         }
         // SAFETY: `view` is a live non-null Objective-C instance.

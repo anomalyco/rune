@@ -134,7 +134,7 @@ mod runtime {
     use crate::taskbar::{AppBadge, AppBadgeError};
     use rune_objc::app_kit::NSApplication;
     use rune_objc::foundation::NSThread;
-    use rune_objc::{NSString, Retained};
+    use rune_objc::NSString;
     use std::cell::RefCell;
 
     thread_local! {
@@ -142,14 +142,7 @@ mod runtime {
         static STATE: RefCell<DockBadgeState> = RefCell::new(DockBadgeState::default());
     }
 
-    // TODO(rune-objc): remove bridge once `platform::macos::appearance::existing_shared_app` migrates.
-    fn existing_shared_app() -> Option<Retained<NSApplication>> {
-        let mtm = objc2::MainThreadMarker::new()?;
-        let app = crate::platform::macos::appearance::existing_shared_app(mtm)?;
-        // SAFETY: `objc2::rc::Retained::into_raw` transfers the exact `+1` retain count of the
-        // live `NSApplication` pointer into `rune_objc::Retained::from_retained`.
-        unsafe { Retained::from_retained(objc2::rc::Retained::into_raw(app).cast::<NSApplication>()) }
-    }
+    use crate::platform::macos::appearance::existing_shared_app;
 
     fn write_dock_tile(app: &NSApplication, badge: Option<AppBadge>) {
         let tile = app.dock_tile();

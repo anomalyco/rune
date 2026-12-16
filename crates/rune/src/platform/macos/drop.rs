@@ -559,8 +559,9 @@ mod promise_receiver_tests {
         crate::testing::on_main();
     }
 
-    // TODO(rune-objc): Drop `MainThreadMarker` once `register_main_thread_tests!` migrates.
-    fn receivers_dropped_off_main_deallocate_on_main_thread_on_main(_mtm: objc2::MainThreadMarker) {
+    fn receivers_dropped_off_main_deallocate_on_main_thread_on_main(
+        _mtm: crate::testing::MainThreadMarker,
+    ) {
         DEALLOC_COUNT.store(0, Ordering::SeqCst);
         DEALLOC_ON_MAIN.store(false, Ordering::SeqCst);
 

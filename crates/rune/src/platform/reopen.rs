@@ -62,7 +62,7 @@ pub(crate) use mac::{accessory, front, install, unhide};
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod mac {
-    use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy, NSWindow};
+    use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy};
     use rune_objc::foundation::NSThread;
 
     /// Calls `reopen` on the main thread each time the app is reopened; it returns whether the
@@ -100,11 +100,8 @@ mod mac {
         if !NSThread::is_main_thread() { return; }
         // SAFETY: verified main thread above.
         unsafe { NSApplication::shared_application() }.activate_ignoring_other_apps(true);
-        // TODO(rune-objc): use `platform::macos::ns_window` directly once it migrates off `objc2`.
         if let Some(window) = crate::platform::macos::ns_window(window) {
-            let ptr = std::ptr::from_ref(&*window).cast::<NSWindow>();
-            // SAFETY: `window` is a live `NSWindow` kept alive across this borrow on the main thread.
-            unsafe { &*ptr }.make_key_and_order_front(None);
+            window.make_key_and_order_front(None);
         }
     }
 }

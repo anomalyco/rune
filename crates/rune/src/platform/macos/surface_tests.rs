@@ -13,18 +13,11 @@ fn layer_colorspace_name(layer: &CAMetalLayer) -> Option<String> {
     layer.colorspace().and_then(|s| s.name()).map(|n| n.to_string_utf8())
 }
 
-// TODO(rune-objc): Remove once `surface.rs` migrates off `objc2`.
-fn retain_objc2_color_space(cs: Option<&objc2_app_kit::NSColorSpace>) -> Option<Retained<NSColorSpace>> {
+fn retain_color_space(cs: Option<&NSColorSpace>) -> Option<Retained<NSColorSpace>> {
     cs.and_then(|c| {
-        // SAFETY: Both `NSColorSpace` types are align-1 opaque wrappers; `retain_raw` adds `+1`.
-        unsafe { Retained::retain_raw(std::ptr::from_ref(c).cast_mut().cast()) }
+        // SAFETY: `c` is a live `NSColorSpace`; `retain_raw` adds a balanced `+1` retain count.
+        unsafe { Retained::retain_raw(c.as_ptr()) }
     })
-}
-
-// TODO(rune-objc): Remove once `surface::layer_occluded` takes `&rune_objc::AnyObject`.
-fn is_layer_occluded(layer: &CALayer) -> bool {
-    // SAFETY: `CALayer` and `objc2::runtime::AnyObject` are align-1 opaque wrappers; `layer` is live.
-    unsafe { layer_occluded(&*layer.as_ptr().cast::<objc2::runtime::AnyObject>()) }
 }
 
 /// A late drawable stays at the window's top left at its own size, rather than stretching
@@ -76,9 +69,9 @@ fn window_color_space_seam_sets_srgb_and_clears_unmanaged() {
     }
 
     impl ColorSpaceTarget for FakeWindow {
-        fn set_color_space(&self, color_space: Option<&objc2_app_kit::NSColorSpace>) {
+        fn set_color_space(&self, color_space: Option<&NSColorSpace>) {
             self.calls.set(self.calls.get() + 1);
-            *self.space.borrow_mut() = retain_objc2_color_space(color_space);
+            *self.space.borrow_mut() = retain_color_space(color_space);
         }
     }
 
@@ -206,8 +199,8 @@ fn overlay_panel_color_space_options_drive_panel_seam_and_metal_layer() {
         space: RefCell<Option<Retained<NSColorSpace>>>,
     }
     impl ColorSpaceTarget for FakePanel {
-        fn set_color_space(&self, color_space: Option<&objc2_app_kit::NSColorSpace>) {
-            *self.space.borrow_mut() = retain_objc2_color_space(color_space);
+        fn set_color_space(&self, color_space: Option<&NSColorSpace>) {
+            *self.space.borrow_mut() = retain_color_space(color_space);
         }
     }
 
@@ -645,13 +638,13 @@ fn layer_occluded_skips_delegates_without_a_window() {
     // SAFETY: Delegates outlive the walks and are cleared to null below.
     unsafe {
         layer.set_delegate(plain.as_objc_ptr());
-        assert!(!is_layer_occluded(&layer), "no window anywhere up the tree");
+        assert!(!layer_occluded(layer.as_any_object()), "no window anywhere up the tree");
         parent.set_delegate(covered.as_ptr());
-        assert!(is_layer_occluded(&layer), "the walk passes a delegate without a window");
+        assert!(layer_occluded(layer.as_any_object()), "the walk passes a delegate without a window");
         layer.set_delegate(bare.as_ptr());
-        assert!(!is_layer_occluded(&layer), "a window without an occlusion state reads as on screen");
+        assert!(!layer_occluded(layer.as_any_object()), "a window without an occlusion state reads as on screen");
         layer.set_delegate(covered.as_ptr());
-        assert!(is_layer_occluded(&layer), "the first view's window decides");
+        assert!(layer_occluded(layer.as_any_object()), "the first view's window decides");
         layer.set_delegate(std::ptr::null());
         parent.set_delegate(std::ptr::null());
     }

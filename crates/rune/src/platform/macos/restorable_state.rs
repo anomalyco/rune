@@ -279,12 +279,9 @@ pub(crate) fn restore(window: &winit::window::Window, bytes: &[u8]) -> bool {
 
 /// Restores previously archived AppKit state directly onto `window` (an ordinary `NSWindow` or
 /// adopted `NSPanel`) before its first order-in, then re-applies its pre-restore explicit bounds.
-// TODO(rune-objc): Take `&rune_objc::app_kit::NSWindow` once `platform/macos.rs` migrates.
-pub(crate) fn restore_ns_window(window: &objc2_app_kit::NSWindow, bytes: &[u8]) -> bool {
+pub(crate) fn restore_ns_window(window: &NSWindow, bytes: &[u8]) -> bool {
     if bytes.is_empty() || !NSThread::is_main_thread() {
         return false;
     }
-    // SAFETY: Both `NSWindow` types are align-1 zero-sized opaque wrappers around `NSWindow *`.
-    let window = unsafe { &*std::ptr::from_ref(window).cast::<NSWindow>() };
     restore_with_target(window, bytes)
 }

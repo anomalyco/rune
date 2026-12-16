@@ -8,14 +8,6 @@ use crate::machine::{Attempt, Effects};
 use super::{Panel, set_sharing};
 use super::presence::{Effect, Event, Presence};
 
-// TODO(rune-objc): Remove once `Panel::panel` in `platform/macos.rs` uses `rune_objc::Retained<NSPanel>`.
-#[allow(unsafe_code)]
-fn retain_objc2_panel(panel: &objc2_app_kit::NSPanel) -> Retained<NSPanel> {
-    let raw = std::ptr::from_ref(panel).cast_mut().cast::<NSPanel>();
-    // SAFETY: `panel` is a live `NSPanel`; `retain_raw` adds a balanced `+1` retain count.
-    unsafe { Retained::retain_raw(raw) }.expect("live NSPanel pointer was null")
-}
-
 pub(crate) struct Prewarm {
     presence: Rc<Cell<Presence>>,
     panel: Retained<NSPanel>,
@@ -36,16 +28,10 @@ fn step(presence: &Cell<Presence>, event: Event) -> Effects<Effect> {
     effects
 }
 
-#[allow(unsafe_code)]
 fn carry_out(panel: &Retained<NSPanel>, presence: &Rc<Cell<Presence>>, effects: Effects<Effect>) {
     for effect in effects {
         match effect {
-            Effect::SetSharing(exclude) => {
-                // TODO(rune-objc): Drop cast once `super::set_sharing` takes `&rune_objc::app_kit::NSWindow`.
-                // SAFETY: `NSPanel` inherits from `NSWindow`; both wrappers are align-1 opaque ZSTs.
-                let win = unsafe { &*panel.as_ptr().cast::<objc2_app_kit::NSWindow>() };
-                set_sharing(win, exclude);
-            }
+            Effect::SetSharing(exclude) => set_sharing(panel, exclude),
             Effect::RejoinSpaces => rejoin_spaces(panel),
             Effect::OrderIn { clear_alpha } => if !panel.is_visible() {
                 if clear_alpha { panel.set_alpha_value(0.0); }
@@ -122,16 +108,14 @@ impl Panel {
         let effects = step(&self.presence, Event::Show { fade });
         self.refresh_monitors();
         self.pointer.observe(&self.panel, self.wake.as_ref());
-        let panel = retain_objc2_panel(&self.panel);
-        carry_out(&panel, &self.presence, effects);
+        carry_out(&self.panel, &self.presence, effects);
     }
 
     pub fn prewarm(&self) -> Prewarm {
         debug_assert!(self.options.prewarm);
         let effects = step(&self.presence, Event::PrewarmBegins);
-        let panel = retain_objc2_panel(&self.panel);
-        carry_out(&panel, &self.presence, effects);
-        Prewarm { presence: self.presence.clone(), panel }
+        carry_out(&self.panel, &self.presence, effects);
+        Prewarm { presence: self.presence.clone(), panel: self.panel.clone() }
     }
 
     /// Hides the panel, fading its alpha out over `fade` (instantly when zero). Input stops at
@@ -139,16 +123,14 @@ impl Panel {
     pub fn hide(&self, fade: Duration) {
         let effects = step(&self.presence, Event::Hide { fade });
         self.stop_pointer();
-        let panel = retain_objc2_panel(&self.panel);
-        carry_out(&panel, &self.presence, effects);
+        carry_out(&self.panel, &self.presence, effects);
     }
 
     /// `sharingType` none while shown, or read-only so recorders see the panel again. Hidden,
     /// the panel stays read-only and the request applies at its next show.
     pub fn set_capture_exclusion(&self, exclude: bool) -> crate::OverlaySupport {
         let effects = step(&self.presence, Event::Request { exclude });
-        let panel = retain_objc2_panel(&self.panel);
-        carry_out(&panel, &self.presence, effects);
+        carry_out(&self.panel, &self.presence, effects);
         self.capture_exclusion()
     }
 }

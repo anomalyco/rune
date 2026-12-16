@@ -43,42 +43,9 @@ const BOOL_GETTER_TYPES: &CStr = c"B@:";
 #[cfg(not(target_arch = "aarch64"))]
 const BOOL_GETTER_TYPES: &CStr = c"c@:";
 
-// TODO(rune-objc): remove `objc2` pointer bridges once `views.rs`, `platform::macos`, and
-// `platform::cpu_frames` migrate to `rune_objc`.
-#[inline]
-pub(super) fn as_rune_obj(obj: &objc2::runtime::AnyObject) -> &AnyObject {
-    // SAFETY: `objc2::runtime::AnyObject` and `rune_objc::AnyObject` are both align-1 zero-sized
-    // opaque wrappers around `struct objc_object`.
-    unsafe { &*ptr::from_ref(obj).cast::<AnyObject>() }
-}
-
-#[inline]
-pub(super) fn as_objc_obj(obj: &AnyObject) -> &objc2::runtime::AnyObject {
-    // SAFETY: `rune_objc::AnyObject` and `objc2::runtime::AnyObject` are both align-1 zero-sized
-    // opaque wrappers around `struct objc_object`.
-    unsafe { &*ptr::from_ref(obj).cast::<objc2::runtime::AnyObject>() }
-}
-
-#[inline]
-fn from_objc_retained(obj: objc2::rc::Retained<objc2::runtime::AnyObject>) -> Retained<AnyObject> {
-    let raw = objc2::rc::Retained::into_raw(obj).cast::<AnyObject>();
-    // SAFETY: transfers the `+1` retain count of a non-null Objective-C object from `objc2`.
-    unsafe { Retained::from_retained(raw) }.expect("objc2 Retained pointer is non-null")
-}
-
-#[cfg(feature = "macos-backdrop")]
-#[inline]
-pub(super) fn into_objc_retained(
-    obj: Retained<AnyObject>,
-) -> objc2::rc::Retained<objc2::runtime::AnyObject> {
-    let raw = obj.into_raw().cast::<objc2::runtime::AnyObject>();
-    // SAFETY: transfers the `+1` retain count of a non-null Objective-C object to `objc2`.
-    unsafe { objc2::rc::Retained::from_raw(raw) }.expect("rune_objc Retained pointer is non-null")
-}
-
 #[cfg(test)]
 pub(super) fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
-    views::make_view(material, as_objc_obj(host))
+    views::make_view(material, host)
 }
 
 /// The host view: flipped, so frames come straight from Rune's top-left points, never hit by
@@ -139,8 +106,7 @@ pub(super) fn host_class() -> Option<&'static Class> {
 }
 
 pub(super) struct Slot {
-    // TODO(rune-objc): switch to `rune_objc::Retained<AnyObject>` once `views.rs` migrates.
-    pub(super) view: objc2::rc::Retained<objc2::runtime::AnyObject>,
+    pub(super) view: Retained<AnyObject>,
     pub(super) material: SystemMaterial,
     /// `NSGlassEffectView`, which rounds itself; the effect views round their layer.
     pub(super) glass: bool,
@@ -162,7 +128,7 @@ pub(super) struct Slot {
 #[cfg(test)]
 impl Slot {
     pub(in crate::system_material) fn view(&self) -> &AnyObject {
-        as_rune_obj(&self.view)
+        &self.view
     }
 }
 
@@ -309,8 +275,7 @@ impl Materials {
         if on && self.live_end.is_none()
             && let (Some(win), Some(metal)) = (crate::platform::macos::ns_window(window), metal_layer(surface))
         {
-            let metal = from_objc_retained(metal);
-            self.live_end = watch_live_end(as_rune_obj(&win), &metal, self.flag.clone());
+            self.live_end = watch_live_end(win.as_any_object(), &metal, self.flag.clone());
         }
         if let Some(on) = self.update_flag(|f| f.live(on)) { crate::platform::macos::present_with_transaction(surface, on); }
     }
@@ -338,27 +303,19 @@ impl Materials {
     /// Reconciles native material views for a CPU-rendered (`CALayer`) window without touching
     /// `wgpu` or Metal. Returns `true` when the caller must rebuild this frame's instance stream
     /// for the updated [`Self::native`] state before painting.
-    // TODO(rune-objc): take `&Retained<AnyObject>` once `platform::cpu_frames` migrates.
     pub(crate) fn update_cpu(
         &mut self,
         transparent: bool,
         found: bool,
         window: &winit::window::Window,
-        layer: &objc2::rc::Retained<objc2::runtime::AnyObject>,
+        layer: &Retained<AnyObject>,
     ) -> bool {
         let next = cpu_material_update(self.active, transparent, found, self.mode);
         if next.active && self.view.is_none() {
             let Some(view) = retain_content_view(window) else { return false };
-            self.view = Some(from_objc_retained(view));
+            self.view = Some(view);
         }
-        // SAFETY: `layer` is a live `CALayer` retained by the caller; `retain_raw` takes a
-        // balanced `+1` handle released before `update_cpu` returns.
-        let Some(layer) = (unsafe {
-            Retained::retain_raw(objc2::rc::Retained::as_ptr(layer).cast::<AnyObject>().cast_mut())
-        }) else {
-            return false;
-        };
-        self.apply_cpu_update(next, &layer)
+        self.apply_cpu_update(next, layer)
     }
 
     #[cfg(test)]
@@ -426,10 +383,10 @@ impl Materials {
         window: &winit::window::Window,
         surface: &rune_gpu::Surface<'_>,
     ) -> Option<bool> {
-        let metal = from_objc_retained(metal_layer(surface)?);
+        let metal = metal_layer(surface)?;
         let view = match self.view.clone() {
             Some(view) => view,
-            None => from_objc_retained(retain_content_view(window)?),
+            None => retain_content_view(window)?,
         };
         Some(self.attach_metal_layer(&view, &metal))
     }
@@ -619,7 +576,7 @@ impl Materials {
 
     #[cfg(test)]
     pub(super) fn slot_view(&self, index: usize) -> Option<&AnyObject> {
-        self.slots.get(index).map(|s| as_rune_obj(&s.view))
+        self.slots.get(index).map(|s| &*s.view)
     }
 
     #[cfg(test)]

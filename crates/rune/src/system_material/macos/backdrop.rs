@@ -20,7 +20,7 @@ use rune_objc::{
     from_objc_bool, lookup_class, msg_send, objc_bool, sel,
 };
 
-use super::{Slot, as_rune_obj, into_objc_retained};
+use super::Slot;
 use crate::native_view::cutout::ClipMask;
 use crate::system_material::{
     BackdropColorMatrix, BackdropConfig, BackdropFilterSpec, SystemMaterial, backdrop_available,
@@ -352,9 +352,7 @@ pub(super) unsafe fn apply_filters(view: &AnyObject, config: BackdropConfig) -> 
 /// validates and installs the initial `CAFilter` chain for `config`, and only attaches the view
 /// to `host` once every requested filter succeeds. Returns `None` on any failure so callers fall
 /// back cleanly to `SystemMaterial::Popover`.
-// TODO(rune-objc): take `&AnyObject` once `system_material/macos/views.rs` migrates.
-pub(super) fn make_view(host: &objc2::runtime::AnyObject, config: BackdropConfig) -> Option<Slot> {
-    let host = as_rune_obj(host);
+pub(super) fn make_view(host: &AnyObject, config: BackdropConfig) -> Option<Slot> {
     let classes = backdrop_classes()?;
     if config.needs_tone_filters() && !classes.has_tone_filters {
         return None;
@@ -387,7 +385,7 @@ pub(super) fn make_view(host: &objc2::runtime::AnyObject, config: BackdropConfig
         let (): () = msg_send![&view, displayIfNeeded];
 
         Some(Slot {
-            view: into_objc_retained(view),
+            view,
             material: SystemMaterial::Backdrop,
             glass: false,
             owner: None,

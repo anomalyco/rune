@@ -7,12 +7,12 @@
 
 #![allow(unsafe_code)]
 
-use std::ptr;
+use std::{mem, ptr};
 
 use rune_objc::foundation::NSThread;
 use rune_objc::{
-    AnyObject, BOOL, Class, NSString, Retained, Sel, from_objc_bool, lookup_class, msg_send,
-    msg_send_super, objc_bool, sel,
+    AnyObject, BOOL, Class, ClassBuilder, Imp, NSString, Retained, Sel, from_objc_bool,
+    lookup_class, msg_send, msg_send_super, objc_bool, sel,
 };
 
 use super::{
@@ -453,13 +453,11 @@ unsafe fn insert_new_top_menu(
     }
 }
 
-// TODO(rune-objc): remove bridge once platform::ios migrates
 /// Populates `UIMenuSystem.mainSystem` from Rune's active menu plan inside `buildMenuWithBuilder:`.
 ///
 /// # Safety
 /// `builder` must be null or a live `id<UIMenuBuilder>` passed by UIKit on the main thread.
-pub(crate) unsafe fn build_menu_with_builder(builder: *mut objc2::runtime::AnyObject) {
-    let builder = builder.cast::<AnyObject>();
+pub(crate) unsafe fn build_menu_with_builder(builder: *mut AnyObject) {
     if builder.is_null() {
         return;
     }
@@ -607,7 +605,13 @@ unsafe fn extract_rune_token(sender: *mut AnyObject) -> Option<CommandToken> {
     }
 }
 
-unsafe fn handle_validate_command_inner(command: *mut AnyObject) -> bool {
+/// Updates `command`'s `attributes` (`UIMenuElementAttributesDisabled`) and `state`
+/// (`UIMenuElementStateOn`/`Off`) from Rune's live menu store when `command` is a Rune command.
+/// Returns `true` if `command` belonged to Rune.
+///
+/// # Safety
+/// `command` must be null or a live `UICommand *` passed by UIKit on the main thread.
+pub(crate) unsafe fn handle_validate_command(command: *mut AnyObject) -> bool {
     // SAFETY: caller passes null or a live main-thread `UICommand *`.
     let Some(token) = (unsafe { extract_rune_token(command) }) else {
         return false;
@@ -631,19 +635,11 @@ unsafe fn handle_validate_command_inner(command: *mut AnyObject) -> bool {
     true
 }
 
-// TODO(rune-objc): remove bridge once platform::ios migrates
-/// Updates `command`'s `attributes` (`UIMenuElementAttributesDisabled`) and `state`
-/// (`UIMenuElementStateOn`/`Off`) from Rune's live menu store when `command` is a Rune command.
-/// Returns `true` if `command` belonged to Rune.
+/// Dispatches a selected Rune `UICommand` / `UIKeyCommand` into the active `App`'s action sink.
 ///
 /// # Safety
-/// `command` must be null or a live `UICommand *` passed by UIKit on the main thread.
-pub(crate) unsafe fn handle_validate_command(command: *mut objc2::runtime::AnyObject) -> bool {
-    // SAFETY: caller passes null or a live main-thread `UICommand *`; pointer cast preserves `+0`.
-    unsafe { handle_validate_command_inner(command.cast::<AnyObject>()) }
-}
-
-unsafe fn handle_perform_command_inner(sender: *mut AnyObject) {
+/// `sender` must be null or a live Objective-C object passed by UIKit on the main thread.
+pub(crate) unsafe fn handle_perform_command(sender: *mut AnyObject) {
     // SAFETY: caller passes null or a live main-thread Objective-C object.
     let Some(token) = (unsafe { extract_rune_token(sender) }) else {
         return;
@@ -653,24 +649,12 @@ unsafe fn handle_perform_command_inner(sender: *mut AnyObject) {
     }
 }
 
-// TODO(rune-objc): remove bridge once platform::ios migrates
-/// Dispatches a selected Rune `UICommand` / `UIKeyCommand` into the active `App`'s action sink.
-///
-/// # Safety
-/// `sender` must be null or a live Objective-C object passed by UIKit on the main thread.
-pub(crate) unsafe fn handle_perform_command(sender: *mut objc2::runtime::AnyObject) {
-    // SAFETY: caller passes null or a live main-thread Objective-C object; pointer cast preserves `+0`.
-    unsafe { handle_perform_command_inner(sender.cast::<AnyObject>()) };
-}
-
-// TODO(rune-objc): remove bridge once platform::ios migrates
 /// Answers `canPerformAction:@selector(runeMenuCommand:) withSender:` for both `RuneView` and
 /// `RuneIosAppDelegate`.
 ///
 /// # Safety
 /// `sender` must be null or a live Objective-C object passed by UIKit on the main thread.
-pub(crate) unsafe fn can_perform_menu_command(sender: *mut objc2::runtime::AnyObject) -> bool {
-    let sender = sender.cast::<AnyObject>();
+pub(crate) unsafe fn can_perform_menu_command(sender: *mut AnyObject) -> bool {
     let has_plist = !sender.is_null() && {
         // SAFETY: `sender` is a non-null live main-thread Objective-C object.
         unsafe { responds_to(sender.cast_const(), sel!(propertyList)) }
@@ -687,43 +671,33 @@ pub(crate) unsafe fn can_perform_menu_command(sender: *mut objc2::runtime::AnyOb
     can_perform_token(token)
 }
 
-// TODO(rune-objc): remove bridge once platform::ios migrates
 /// Registers `validateCommand:` and `runeMenuCommand:` on `RuneView` so commands validate and
 /// dispatch directly on the first responder (supporting both standalone and embedded `RuneView`).
 ///
 /// # Safety
 /// Must be called once while constructing `RuneView`'s `UIView` subclass.
-pub(crate) unsafe fn register_view_methods(builder: &mut objc2::runtime::ClassBuilder) {
+pub(crate) unsafe fn register_view_methods(builder: &mut ClassBuilder) {
+    type CmdFn = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
     // SAFETY: method signatures match UIKit's `UIResponder` ABI contracts.
     unsafe {
-        builder.add_method(
-            objc2::sel!(validateCommand:),
-            view_validate_command
-                as extern "C" fn(
-                    *mut objc2::runtime::AnyObject,
-                    objc2::runtime::Sel,
-                    *mut objc2::runtime::AnyObject,
-                ),
+        let _ = builder.add_method(
+            sel!(validateCommand:),
+            mem::transmute::<CmdFn, Imp>(view_validate_command),
+            c"v@:@",
         );
-        builder.add_method(
-            objc2::sel!(runeMenuCommand:),
-            view_perform_menu_command
-                as extern "C" fn(
-                    *mut objc2::runtime::AnyObject,
-                    objc2::runtime::Sel,
-                    *mut objc2::runtime::AnyObject,
-                ),
+        let _ = builder.add_method(
+            sel!(runeMenuCommand:),
+            mem::transmute::<CmdFn, Imp>(view_perform_menu_command),
+            c"v@:@",
         );
     }
 }
 
-extern "C" fn view_validate_command(
-    this: *mut objc2::runtime::AnyObject,
-    _cmd: objc2::runtime::Sel,
-    command: *mut objc2::runtime::AnyObject,
+extern "C-unwind" fn view_validate_command(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    command: *mut AnyObject,
 ) {
-    let this = this.cast::<AnyObject>();
-    let command = command.cast::<AnyObject>();
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if this.is_null() || command.is_null() {
             return;
@@ -737,7 +711,7 @@ extern "C" fn view_validate_command(
                     let (): () = msg_send_super![this, superclass, validateCommand: command];
                 }
             }
-            let _handled = handle_validate_command_inner(command);
+            let _handled = handle_validate_command(command);
         }
     }))
     .is_err()
@@ -746,15 +720,14 @@ extern "C" fn view_validate_command(
     }
 }
 
-extern "C" fn view_perform_menu_command(
-    _this: *mut objc2::runtime::AnyObject,
-    _cmd: objc2::runtime::Sel,
-    sender: *mut objc2::runtime::AnyObject,
+extern "C-unwind" fn view_perform_menu_command(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    sender: *mut AnyObject,
 ) {
-    let sender = sender.cast::<AnyObject>();
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: UIKit delivers `runeMenuCommand:` on the main thread with a live `UICommand *`.
-        unsafe { handle_perform_command_inner(sender) };
+        unsafe { handle_perform_command(sender) };
     }))
     .is_err()
     {

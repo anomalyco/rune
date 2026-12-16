@@ -736,12 +736,7 @@ pub(in super::super) fn show_outcome(
     options: FileDialogOptions,
     window: &winit::window::Window,
 ) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
-    // TODO(rune-objc): remove cast once `platform::macos::ns_window` returns `rune_objc::Retained`.
-    let parent = crate::platform::macos::ns_window(window).and_then(|win| {
-        // SAFETY: `objc2::rc::Retained::into_raw` transfers the exact `+1` retain count of the
-        // live `NSWindow` into `rune_objc::Retained::from_retained`.
-        unsafe { Retained::from_retained(objc2::rc::Retained::into_raw(win).cast::<NSWindow>()) }
-    });
+    let parent = crate::platform::macos::ns_window(window);
     match kind {
         FileDialogKind::Save => Box::pin(start_save(options, parent)),
         FileDialogKind::Open | FileDialogKind::Folder => {

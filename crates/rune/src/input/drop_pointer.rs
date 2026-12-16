@@ -32,13 +32,17 @@ impl DropPointer {
     }
 
     /// The pointer over `window`'s content, in window points.
+    #[cfg_attr(target_os = "macos", allow(unsafe_code))]
     pub(crate) fn sample_window(&self, window: &Window) -> Option<(f32, f32)> {
         #[cfg(target_os = "macos")]
         {
             let view = crate::platform::macos::content_view(window)?;
             let ns = view.window()?;
-            let p = view.convertPoint_fromView(ns.mouseLocationOutsideOfEventStream(), None);
-            let y = if view.isFlipped() { p.y } else { view.bounds().size.height - p.y };
+            // SAFETY: `ns` is a live `NSWindow` on the main thread.
+            let win_pt: rune_objc::NSPoint =
+                unsafe { rune_objc::msg_send![&*ns, mouseLocationOutsideOfEventStream] };
+            let p = view.convert_point_from_view(win_pt, None);
+            let y = if view.is_flipped() { p.y } else { view.bounds().size.height - p.y };
             return Some((p.x as f32, y as f32));
         }
         #[cfg(target_os = "windows")]

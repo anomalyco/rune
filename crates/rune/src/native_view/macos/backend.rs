@@ -24,14 +24,15 @@ use super::focus::{
     enter_container, is_responder_inside_container, is_responder_inside_view, link_key_views,
 };
 use super::views::{
-    ClipIvars, ClipView, HostView, TabStopIvars, alloc_clip, alloc_container, alloc_tab_stop,
-    cg_rect, resize_subviews_to_bounds,
+    ClipIvars, TabStopIvars, alloc_clip, alloc_container, alloc_tab_stop, cg_rect,
+    resize_subviews_to_bounds,
 };
 
 pub(crate) struct Backend {
     alive: Cell<bool>,
-    // TODO(rune-objc): switch to `rune_objc::Retained<NSView>` once `native_view/macos/mod.rs` migrates.
-    pub(super) clip: Option<objc2::rc::Retained<ClipView>>,
+    pub(super) clip: Option<Retained<NSView>>,
+    hit_enabled: Rc<Cell<bool>>,
+    mask: Rc<RefCell<ClipMask>>,
     before: Option<Retained<NSView>>,
     container: Option<Retained<NSView>>,
     after: Option<Retained<NSView>>,
@@ -41,31 +42,34 @@ pub(crate) struct Backend {
 impl Backend {
     pub(crate) fn new(id: NativeViewId) -> Self {
         let inbox = Rc::new(RefCell::new(None));
-        let empty = |inbox| Self {
+        let hit_enabled = Rc::new(Cell::new(true));
+        let mask = Rc::new(RefCell::new(ClipMask::default()));
+        let empty = |inbox, hit_enabled, mask| Self {
             alive: Cell::new(false),
             clip: None,
+            hit_enabled,
+            mask,
             before: None,
             container: None,
             after: None,
             inbox,
         };
         if !NSThread::is_main_thread() {
-            return empty(inbox);
+            return empty(inbox, hit_enabled, mask);
         }
         let zero = cg_rect([0.0; 4]);
-        let hit_enabled = Rc::new(Cell::new(true));
         let Some(container) = alloc_container(zero) else {
-            return empty(inbox);
+            return empty(inbox, hit_enabled, mask);
         };
         let Some(clip) = alloc_clip(
             ClipIvars {
                 hit_enabled: Rc::clone(&hit_enabled),
                 container: ObjcWeak::from_retained(&container),
-                mask: Rc::new(RefCell::new(ClipMask::default())),
+                mask: Rc::clone(&mask),
             },
             zero,
         ) else {
-            return empty(inbox);
+            return empty(inbox, hit_enabled, mask);
         };
         let Some(before) = alloc_tab_stop(
             TabStopIvars {
@@ -76,40 +80,41 @@ impl Backend {
             },
             zero,
         ) else {
-            return empty(inbox);
+            return empty(inbox, hit_enabled, mask);
         };
         let Some(after) = alloc_tab_stop(
             TabStopIvars {
                 view_id: id,
                 dir: FocusDir::Forward,
-                hit_enabled,
+                hit_enabled: Rc::clone(&hit_enabled),
                 inbox: Rc::clone(&inbox),
             },
             zero,
         ) else {
-            return empty(inbox);
+            return empty(inbox, hit_enabled, mask);
         };
-        let clip_view = clip.as_rune_view();
-        clip_view.set_wants_layer(true);
-        clip_view.set_hidden(true);
-        if clip_view.responds_to_selector(sel!(setClipsToBounds:)) {
+        clip.set_wants_layer(true);
+        clip.set_hidden(true);
+        if clip.responds_to_selector(sel!(setClipsToBounds:)) {
             // SAFETY: verified `setClipsToBounds:` exists on our live main-thread `NSView`.
             unsafe {
-                let (): () = msg_send![clip_view, setClipsToBounds: YES];
+                let (): () = msg_send![&*clip, setClipsToBounds: YES];
             }
         }
-        if let Some(layer) = clip_view.layer() {
+        if let Some(layer) = clip.layer() {
             layer.set_masks_to_bounds(true);
         }
         container.set_wants_layer(true);
         // Mount sentinels inside `clip` as siblings of `container` so `container.subviews`
         // remains strictly application-owned and `has_subviews()` never counts sentinels.
-        clip_view.add_subview(&before);
-        clip_view.add_subview(&container);
-        clip_view.add_subview(&after);
+        clip.add_subview(&before);
+        clip.add_subview(&container);
+        clip.add_subview(&after);
         Self {
             alive: Cell::new(true),
             clip: Some(clip),
+            hit_enabled,
+            mask,
             before: Some(before),
             container: Some(container),
             after: Some(after),
@@ -122,9 +127,7 @@ impl Backend {
     }
 
     pub(super) fn clip_retained(&self) -> Option<Retained<NSView>> {
-        let clip = self.clip.as_ref()?;
-        // SAFETY: `clip` is a live `NSView` owned by `self`; `retain_raw` adds a `+1` reference.
-        unsafe { Retained::retain_raw(clip.as_rune_view().as_ptr()) }
+        self.clip.clone()
     }
 
     pub(super) fn relink_key_views(&self) {
@@ -153,10 +156,10 @@ impl Backend {
         ) else {
             return false;
         };
-        if !clip.hit_enabled().get() {
+        if !self.hit_enabled.get() {
             return false;
         }
-        enter_container(window, content_view, clip.as_rune_view(), before, container, after, dir)
+        enter_container(window, content_view, clip, before, container, after, dir)
     }
 
     pub(super) fn contains_active_responder(&self, responder: Option<&NSResponder>) -> bool {
@@ -166,21 +169,20 @@ impl Backend {
         let (Some(clip), Some(container)) = (self.clip.as_ref(), self.container.as_ref()) else {
             return false;
         };
-        if !clip.hit_enabled().get() || clip.as_rune_view().is_hidden() {
+        if !self.hit_enabled.get() || clip.is_hidden() {
             return false;
         }
         is_responder_inside_container(responder, container)
     }
 
     pub(super) fn holds_first_responder(&self) -> bool {
-        let Some(clip) = self.clip.as_ref() else {
+        let Some(clip) = self.clip.as_deref() else {
             return false;
         };
-        let clip_view = clip.as_rune_view();
-        let Some(win) = clip_view.window() else {
+        let Some(win) = clip.window() else {
             return false;
         };
-        is_responder_inside_view(win.first_responder().as_deref(), clip_view)
+        is_responder_inside_view(win.first_responder().as_deref(), clip)
     }
 
     #[inline]
@@ -232,11 +234,10 @@ impl Backend {
     }
 
     pub(super) fn apply_state(&self, prev: Option<&AppliedState>, next: &AppliedState) {
-        let (Some(clip), Some(container)) = (self.clip.as_ref(), self.container.as_ref()) else {
+        let (Some(clip_view), Some(container)) = (self.clip.as_deref(), self.container.as_ref()) else {
             return;
         };
-        let clip_view = clip.as_rune_view();
-        clip.hit_enabled().set(next.hit_enabled);
+        self.hit_enabled.set(next.hit_enabled);
         if prev.is_none() {
             clip_view.set_hidden(false);
         }
@@ -279,7 +280,7 @@ impl Backend {
                     }
                 }
             }
-            *clip.mask().borrow_mut() = mask;
+            *self.mask.borrow_mut() = mask;
         }
         let inner_changed = prev.is_none_or(|p| p.inner_frame != next.inner_frame);
         if inner_changed {
@@ -311,7 +312,7 @@ impl Backend {
         }
     }
 
-    pub(super) fn hide_if_in_host(&self, host: &HostView) -> bool {
+    pub(super) fn hide_if_in_host(&self, host: &NSView) -> bool {
         let Some(clip) = self.clip.as_ref() else {
             return false;
         };
@@ -319,11 +320,11 @@ impl Backend {
             return false;
         }
         let had_responder = self.holds_first_responder();
-        clip.as_rune_view().set_hidden(true);
+        clip.set_hidden(true);
         had_responder
     }
 
-    pub(super) fn detach_if_in_host(&self, host: &HostView) -> bool {
+    pub(super) fn detach_if_in_host(&self, host: &NSView) -> bool {
         let Some(clip) = self.clip.as_ref() else {
             return false;
         };
@@ -331,16 +332,16 @@ impl Backend {
             return false;
         }
         let had_responder = self.holds_first_responder();
-        clip.as_rune_view().remove_from_superview();
+        clip.remove_from_superview();
         had_responder
     }
 
-    pub(super) fn is_in_host(&self, host: &HostView) -> bool {
+    pub(super) fn is_in_host(&self, host: &NSView) -> bool {
         let Some(clip) = self.clip.as_ref() else {
             return false;
         };
-        let sup = clip.as_rune_view().superview();
-        sup.as_deref().is_some_and(|s| ptr::eq(s, host.as_rune_view()))
+        let sup = clip.superview();
+        sup.as_deref().is_some_and(|s| ptr::eq(s, host))
     }
 
     #[cfg(test)]
@@ -366,7 +367,7 @@ impl Drop for Backend {
         if NSThread::is_main_thread()
             && let Some(clip) = self.clip.as_ref()
         {
-            clip.as_rune_view().remove_from_superview();
+            clip.remove_from_superview();
         }
         self.after = None;
         self.container = None;

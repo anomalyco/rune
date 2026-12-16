@@ -6,8 +6,6 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
-#[cfg(feature = "desktop-shell")]
-use rune_objc::from_objc_bool;
 use rune_objc::{
     AnyObject, BOOL, CGFloat, CGPoint, Class, Retained, Sel, lookup_class, msg_send,
     msg_send_super, objc_bool, sel,
@@ -50,12 +48,7 @@ pub(super) fn rune_view_class() -> &'static Class {
             presses::register_methods(builder);
             edit_actions::register_methods(builder);
             #[cfg(feature = "desktop-shell")]
-            {
-                // TODO(rune-objc): restore `crate::native_menu::ios::register_view_methods(builder)`
-                // once `native_menu::ios` migrates from `objc2::runtime::ClassBuilder` to `rune_objc::ClassBuilder`.
-                add_method!(builder, sel!(validateCommand:), c"v@:@", view_validate_command => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
-                add_method!(builder, sel!(runeMenuCommand:), c"v@:@", view_perform_menu_command => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
-            }
+            crate::native_menu::ios::register_view_methods(builder);
             undo::register_motion_methods(builder);
             #[cfg(feature = "accessibility")]
             accessibility::register_view_methods(builder);
@@ -63,48 +56,6 @@ pub(super) fn rune_view_class() -> &'static Class {
             add_method!(builder, sel!(dealloc), c"v@:", dealloc_view => extern "C-unwind" fn(*mut AnyObject, Sel));
         }
     })
-}
-
-#[cfg(feature = "desktop-shell")]
-extern "C-unwind" fn view_validate_command(this: *mut AnyObject, _cmd: Sel, command: *mut AnyObject) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if this.is_null() || command.is_null() {
-            return;
-        }
-        // SAFETY: `this` is a live `RuneView` on the main thread; check superclass support first.
-        unsafe {
-            if let Some(superclass) = lookup_class(c"UIView") {
-                let has_super: BOOL =
-                    msg_send![superclass, instancesRespondToSelector: sel!(validateCommand:)];
-                if from_objc_bool(has_super) {
-                    let _: () = msg_send_super![this, superclass, validateCommand: command];
-                }
-            }
-            // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
-            let _handled = crate::native_menu::ios::handle_validate_command(command.cast());
-        }
-    }))
-    .is_err()
-    {
-        eprintln!("rune: iOS menu validateCommand callback panicked");
-    }
-}
-
-#[cfg(feature = "desktop-shell")]
-extern "C-unwind" fn view_perform_menu_command(
-    _this: *mut AnyObject,
-    _cmd: Sel,
-    sender: *mut AnyObject,
-) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
-        // SAFETY: UIKit delivers `runeMenuCommand:` on the main thread with a live `UICommand *`.
-        unsafe { crate::native_menu::ios::handle_perform_command(sender.cast()) };
-    }))
-    .is_err()
-    {
-        eprintln!("rune: iOS menu command callback panicked");
-    }
 }
 
 extern "C-unwind" fn layer_class(_cls: *const Class, _cmd: Sel) -> *const Class {

@@ -182,14 +182,7 @@ pub(super) fn toggle_tab_bar_on(target: &impl TabbingTarget) -> bool {
 
 /// Applies configured `tabbingIdentifier` and `tabbingMode` to an ordinary macOS `NSWindow`.
 /// Adopted `NSPanel`s are ignored.
-// TODO(rune-objc): Take `&rune_objc::app_kit::NSWindow` once `platform/macos.rs` migrates.
-#[allow(unsafe_code)]
-pub(crate) fn apply_options(
-    window: &objc2_app_kit::NSWindow,
-    options: &crate::MacWindowOptions,
-) {
-    // SAFETY: Both `NSWindow` types are align-1 zero-sized opaque wrappers around `NSWindow *`.
-    let window = unsafe { &*std::ptr::from_ref(window).cast::<NSWindow>() };
+pub(crate) fn apply_options(window: &NSWindow, options: &crate::MacWindowOptions) {
     apply_options_to(window, options.tabbing_identifier.as_deref(), options.tabbing_mode);
 }
 

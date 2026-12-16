@@ -44,8 +44,8 @@ mod macos;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use macos as host;
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
-pub(crate) fn will_suppress_left_mouse_down(event: &objc2_app_kit::NSEvent) -> bool {
-    will_suppress_left_mouse_down_bridge(event)
+pub(crate) fn will_suppress_left_mouse_down(event: &rune_objc::app_kit::NSEvent) -> bool {
+    popup_menu_hooks().is_some_and(|h| (h.will_suppress_left_mouse_down)(event))
 }
 #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 mod win32;
@@ -569,18 +569,6 @@ impl Drop for Presenter {
 #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 pub(super) fn pending_turn() -> Option<Waker> {
     crate::sync::lock_unpoisoned(&PENDING_TURN).clone()
-}
-
-// TODO(rune-objc): remove bridge once platform::macos migrates
-#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
-#[allow(unsafe_code)]
-fn will_suppress_left_mouse_down_bridge(event: &objc2_app_kit::NSEvent) -> bool {
-    popup_menu_hooks().is_some_and(|h| {
-        // SAFETY: `event` is a live `NSEvent` borrowed for this call on the main thread (`+0`);
-        // `rune_objc::app_kit::NSEvent` is an align-1 zero-sized opaque wrapper.
-        let event = unsafe { &*std::ptr::from_ref(event).cast::<rune_objc::app_kit::NSEvent>() };
-        (h.will_suppress_left_mouse_down)(event)
-    })
 }
 
 #[cfg(test)]

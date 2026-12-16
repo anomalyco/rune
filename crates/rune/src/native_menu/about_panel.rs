@@ -256,11 +256,8 @@ mod macos {
                     let image = crate::platform::app_icon::decode(bytes).ok_or_else(|| {
                         "AboutPanel::show: the icon bytes aren't an image AppKit reads".to_owned()
                     })?;
-                    // TODO(rune-objc): remove bridge once platform::app_icon migrates
-                    let raw = objc2::rc::Retained::into_raw(image).cast::<AnyObject>();
-                    // SAFETY: `objc2::rc::Retained::into_raw` transfers a non-null `+1` owned
-                    // `NSImage *`; `Retained::from_retained` adopts that retain count.
-                    unsafe { Retained::from_retained(raw) }.expect("NSImage pointer was non-null")
+                    // SAFETY: `NSImage` is an Objective-C subclass of `NSObject`; `cast` preserves `+1`.
+                    unsafe { image.cast::<AnyObject>() }
                 }
             };
             keys.push(option_key(key, &copyright_key));

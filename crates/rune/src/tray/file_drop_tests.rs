@@ -191,20 +191,6 @@ mod macos_tests {
         test_pasteboard::{self, Board},
     };
 
-    // TODO(rune-objc): remove bridge once platform::macos migrates
-    fn as_pasteboard(board: &Board) -> &NSPasteboard {
-        // SAFETY: `board` owns a live `NSPasteboard` for its borrow (`+0`).
-        unsafe { &*ptr::from_ref(&**board).cast::<NSPasteboard>() }
-    }
-
-    // TODO(rune-objc): remove bridge once platform::macos migrates
-    fn view_has_subclass(view: &NSView, prefix: &[u8]) -> bool {
-        // SAFETY: `view` is a live `NSView` borrowed for this call (`+0`).
-        let objc_view =
-            unsafe { &*ptr::from_ref(view.as_any_object()).cast::<objc2::runtime::AnyObject>() };
-        has_subclass(objc_view, prefix)
-    }
-
     struct FakeDragInfoIvars {
         pasteboard: Retained<NSPasteboard>,
         source_mask: usize,
@@ -330,7 +316,7 @@ mod macos_tests {
 
     fn board_with_items(items: &[(&str, &str)]) -> Option<Board> {
         let pb = test_pasteboard::unique()?;
-        write_items(as_pasteboard(&pb), items);
+        write_items(&pb, items);
         Some(pb)
     }
 
@@ -346,7 +332,7 @@ mod macos_tests {
     #[test]
     fn macos_pasteboard_extracts_local_and_reference_file_urls_and_rejects_remote() {
         let Some(pb) = test_pasteboard::unique() else { return };
-        let pb_ref = as_pasteboard(&pb);
+        let pb_ref: &NSPasteboard = &pb;
         let tmp =
             std::env::temp_dir().join(format!("rune-tray-drop-ref-{}.txt", std::process::id()));
         std::fs::write(&tmp, b"untouched").expect("create temp drop file");
@@ -399,7 +385,7 @@ mod macos_tests {
             Arc::new(move |ev| cb_events.lock().unwrap().push(ev)),
         );
         assert!(!reg.is_overlay_subview());
-        assert!(view_has_subclass(&view, b"RuneTrayDrop_"));
+        assert!(has_subclass(view.as_any_object(), b"RuneTrayDrop_"));
         // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit `NSString *` constant.
         let file_url_name = unsafe { NSString::read_ptr(NSPasteboardTypeFileURL) };
         assert_eq!(registered_types(&view), vec![file_url_name.clone()]);
@@ -410,7 +396,7 @@ mod macos_tests {
             ("public.file-url", "file://evil.example.com/b.txt"),
             ("public.utf8-plain-text", "hello"),
         ]) {
-            let info = make_drag_info(as_pasteboard(&remote_pb), 1 | 4 | 16);
+            let info = make_drag_info(&remote_pb, 1 | 4 | 16);
             // SAFETY: invoking `NSDraggingDestination` selectors on subclassed `NSView` on main thread.
             unsafe {
                 let entered: usize = msg_send![&view, draggingEntered: info.as_ptr()];
@@ -431,7 +417,7 @@ mod macos_tests {
             ("public.file-url", "file://localhost/tmp/one.txt"),
             ("public.file-url", "https://evil.example/skip"),
         ]) {
-            let move_only = make_drag_info(as_pasteboard(&local_pb), 16);
+            let move_only = make_drag_info(&local_pb, 16);
             // SAFETY: invoking `NSDraggingDestination` selectors on subclassed `NSView` on main thread.
             unsafe {
                 let entered: usize = msg_send![&view, draggingEntered: move_only.as_ptr()];
@@ -441,7 +427,7 @@ mod macos_tests {
             }
             assert!(events.lock().unwrap().is_empty());
 
-            let copy_info = make_drag_info(as_pasteboard(&local_pb), 1 | 4 | 16);
+            let copy_info = make_drag_info(&local_pb, 1 | 4 | 16);
             // SAFETY: invoking `NSDraggingDestination` selectors on subclassed `NSView` on main thread.
             unsafe {
                 let entered: usize = msg_send![&view, draggingEntered: copy_info.as_ptr()];
@@ -582,7 +568,7 @@ mod macos_tests {
         assert!(!from_objc_bool(is_a11y));
 
         if let Some(pb) = board_with_items(&[("public.file-url", "file:///tmp/kvo-drop.txt")]) {
-            let info = make_drag_info(as_pasteboard(&pb), 1);
+            let info = make_drag_info(&pb, 1);
             // SAFETY: invoking `NSDraggingDestination` selectors on overlay subview on main thread.
             unsafe {
                 let entered: usize = msg_send![&overlay, draggingEntered: info.as_ptr()];

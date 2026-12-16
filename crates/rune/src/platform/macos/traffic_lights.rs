@@ -22,8 +22,6 @@ use winit::window::Window;
 
 use super::geometry::rune_ns_window;
 
-// TODO(rune-objc): remove once #8459 lands and a11y/macos/app.rs migrates.
-#[allow(clashing_extern_declarations)]
 #[link(name = "objc", kind = "dylib")]
 unsafe extern "C" {
     fn class_getInstanceMethod(class: *const Class, selector: Sel) -> *const c_void;
