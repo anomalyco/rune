@@ -12,8 +12,9 @@ use super::pairs;
 /// present.
 ///
 /// Truncated escapes (such as a trailing `ESC` or an unterminated CSI sequence at EOF) are
-/// dropped without panicking. Every skipped byte is ASCII (`< 0x80`), so slicing stays on valid
-/// UTF-8 character boundaries when escapes appear beside or inside multi-byte text.
+/// dropped without panicking. A bare `ESC` followed by a non-Fe byte (neither `[` nor
+/// `0x40..=0x5f`) is preserved verbatim. Every skipped byte is ASCII (`< 0x80`), so slicing stays
+/// on valid UTF-8 character boundaries when escapes appear beside or inside multi-byte text.
 pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
     let bytes = patch.as_bytes();
     let Some(first) = bytes.iter().position(|&b| b == 0x1b) else {
@@ -27,28 +28,30 @@ pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
             i += 1;
             continue;
         }
-        out.push_str(&patch[seg_start..i]);
-        match bytes.get(i + 1).copied() {
+        let end = match bytes.get(i + 1).copied() {
             Some(b'[') => {
-                i += 2;
-                while i < bytes.len() && (0x30..=0x3f).contains(&bytes[i]) {
-                    i += 1;
+                let mut j = i + 2;
+                while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+                    j += 1;
                 }
-                while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
-                    i += 1;
+                while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                    j += 1;
                 }
-                if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
-                    i += 1;
+                if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                    j += 1;
                 }
+                j
             }
-            Some(0x40..=0x5f) => {
-                i += 2;
-            }
-            _ => {
+            Some(0x40..=0x5f) => i + 2,
+            None => i + 1,
+            Some(_) => {
                 i += 1;
+                continue;
             }
-        }
-        seg_start = i;
+        };
+        out.push_str(&patch[seg_start..i]);
+        i = end;
+        seg_start = end;
     }
     out.push_str(&patch[seg_start..]);
     Cow::Owned(out)

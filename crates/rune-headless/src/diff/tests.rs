@@ -158,13 +158,18 @@ fn strip_ansi_and_parse_handle_bare_hunks_utf8_and_truncated_escapes() {
     // CSI intermediate bytes and 2-byte Fe escapes.
     assert_eq!(strip_ansi("a\x1b[0 qb\x1bMc"), "abc");
 
+    // Bare ESC followed by a non-Fe byte is preserved verbatim.
+    assert_eq!(strip_ansi("a\x1bzb"), "a\x1bzb");
+    assert_eq!(strip_ansi("a\x1bzb\x1b[31mc\x1b[m"), "a\x1bzbc");
+    assert_eq!(strip_ansi("a\x1b\x1b[31mb"), "a\x1bb");
+
     // Truncated and UTF-8-adjacent escapes never panic or slice mid-codepoint.
     assert_eq!(strip_ansi("\x1b"), "");
     assert_eq!(strip_ansi("ok\x1b"), "ok");
     assert_eq!(strip_ansi("ok\x1b["), "ok");
     assert_eq!(strip_ansi("ok\x1b[32"), "ok");
     assert_eq!(strip_ansi("ok\x1b[32é"), "oké");
-    assert_eq!(strip_ansi("ok\x1bé"), "oké");
+    assert_eq!(strip_ansi("ok\x1bé"), "ok\x1bé");
     assert_eq!(strip_ansi("日本語\x1b[31m中\x1b[m文"), "日本語中文");
 }
 
