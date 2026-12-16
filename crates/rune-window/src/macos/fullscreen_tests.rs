@@ -1,0 +1,503 @@
+//! Unit and main-thread AppKit tests for macOS fullscreen, zoom, and style-mask handling.
+
+use rune_objc::app_kit::NSWindowStyleMask;
+use rune_objc::{NSPoint, NSRect, NSSize};
+
+use crate::dpi::PhysicalPosition;
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+}
+
+#[test]
+fn fullscreen_target_window_level_maps_exclusive_borderless_and_windowed() {
+    use rune_objc::app_kit::NSWindowLevel;
+    use rune_objc::core_graphics::{kCGFloatingWindowLevel, kCGNormalWindowLevel};
+
+    use super::fullscreen::{fullscreen_target_window_level, rects_approx_eq, window_level_to_ns};
+    use crate::dpi::PhysicalSize;
+    use crate::monitor::{
+        MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeHandle, VideoModeInfo,
+    };
+    use crate::window::{Fullscreen, WindowLevel};
+
+    let monitor = MonitorHandle::new(MonitorInfo {
+        name: Some("Test Display".into()),
+        size: PhysicalSize::new(1920, 1080),
+        position: PhysicalPosition::new(0, 0),
+        scale_factor: 2.0,
+        refresh_rate_millihertz: Some(60_000),
+        native_id: MonitorNativeId::MacOS { display_id: 1 },
+        video_modes: vec![],
+    });
+    let mode = VideoModeHandle::new(
+        monitor.clone(),
+        VideoModeInfo {
+            size: PhysicalSize::new(1920, 1080),
+            bit_depth: 32,
+            refresh_rate_millihertz: 60_000,
+        },
+    );
+    let exclusive = Fullscreen::Exclusive(mode);
+    let borderless_some = Fullscreen::Borderless(Some(monitor));
+    let borderless_none = Fullscreen::Borderless(None);
+
+    let normal = kCGNormalWindowLevel as NSWindowLevel;
+    let floating = kCGFloatingWindowLevel as NSWindowLevel;
+    let below = (kCGNormalWindowLevel - 1) as NSWindowLevel;
+    let shielding: NSWindowLevel = 1_000;
+
+    assert_eq!(window_level_to_ns(WindowLevel::Normal), normal);
+    assert_eq!(window_level_to_ns(WindowLevel::AlwaysOnTop), floating);
+    assert_eq!(window_level_to_ns(WindowLevel::AlwaysOnBottom), below);
+
+    for base in [WindowLevel::AlwaysOnBottom, WindowLevel::Normal, WindowLevel::AlwaysOnTop] {
+        assert_eq!(fullscreen_target_window_level(Some(&exclusive), base, shielding), shielding + 1);
+        assert_eq!(fullscreen_target_window_level(Some(&borderless_some), base, shielding), normal);
+        assert_eq!(fullscreen_target_window_level(Some(&borderless_none), base, shielding), normal);
+        assert_eq!(fullscreen_target_window_level(None, base, shielding), window_level_to_ns(base));
+    }
+
+    let base_rect = rect(10.0, 20.0, 800.0, 600.0);
+    assert!(rects_approx_eq(base_rect, rect(10.4, 19.6, 800.4, 599.6)));
+    assert!(!rects_approx_eq(base_rect, rect(10.5, 20.0, 800.0, 600.0)));
+    assert!(!rects_approx_eq(base_rect, rect(10.0, 20.5, 800.0, 600.0)));
+    assert!(!rects_approx_eq(base_rect, rect(10.0, 20.0, 800.5, 600.0)));
+    assert!(!rects_approx_eq(base_rect, rect(10.0, 20.0, 800.0, 600.5)));
+}
+
+#[test]
+fn exclusive_to_borderless_presentation_options_never_apply_windowed_opts() {
+    use rune_objc::app_kit::NSApplicationPresentationOptions;
+
+    use super::fullscreen::borderless_presentation_options_from_exclusive;
+
+    let default_borderless = NSApplicationPresentationOptions::FullScreen
+        | NSApplicationPresentationOptions::AutoHideDock
+        | NSApplicationPresentationOptions::AutoHideMenuBar;
+    let game_borderless = NSApplicationPresentationOptions::FullScreen
+        | NSApplicationPresentationOptions::HideDock
+        | NSApplicationPresentationOptions::HideMenuBar;
+
+    // No saved options or windowed options saved during direct None -> Exclusive
+    // must fall back to fullscreen-compatible borderless options.
+    assert_eq!(borderless_presentation_options_from_exclusive(None, false), default_borderless);
+    assert_eq!(borderless_presentation_options_from_exclusive(None, true), game_borderless);
+    assert_eq!(
+        borderless_presentation_options_from_exclusive(
+            Some(NSApplicationPresentationOptions::Default),
+            false,
+        ),
+        default_borderless,
+    );
+    assert_eq!(
+        borderless_presentation_options_from_exclusive(
+            Some(NSApplicationPresentationOptions::Default),
+            true,
+        ),
+        game_borderless,
+    );
+
+    // Fullscreen options saved during Borderless -> Exclusive are preserved verbatim.
+    let saved_fs = NSApplicationPresentationOptions::FullScreen
+        | NSApplicationPresentationOptions::AutoHideMenuBar;
+    assert_eq!(borderless_presentation_options_from_exclusive(Some(saved_fs), false), saved_fs);
+    assert_eq!(borderless_presentation_options_from_exclusive(Some(saved_fs), true), saved_fs);
+}
+
+const APPKIT_CHILD_ENV: &str = "RUNE_WINDOW_APPKIT_CHILD";
+
+type MainThreadTest = (&'static str, fn(super::MainThreadMarker));
+
+const MAIN_THREAD_TESTS: &[MainThreadTest] = &[
+    (
+        concat!(module_path!(), "::simple_fullscreen_preserves_outer_frame_and_content_rect_across_cycles"),
+        simple_fullscreen_preserves_outer_frame_and_content_rect_across_cycles_on_main,
+    ),
+    (
+        concat!(module_path!(), "::non_resizable_fullsize_is_zoomed_and_set_style_mask_preserve_responder"),
+        non_resizable_fullsize_is_zoomed_and_set_style_mask_preserve_responder_on_main,
+    ),
+    (
+        concat!(module_path!(), "::exclusive_fullscreen_preserves_shield_level_and_restores_window_level"),
+        exclusive_fullscreen_preserves_shield_level_and_restores_window_level_on_main,
+    ),
+];
+
+fn test_key_matches(key: &str, name: &str) -> bool {
+    key == name || key.strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::")) == Some(name)
+}
+
+#[allow(unsafe_code)]
+extern "C" fn run_appkit_child() {
+    let Some(name) = rune_core::env::var_os(APPKIT_CHILD_ENV) else {
+        return;
+    };
+    let name = name.to_string_lossy();
+    let Some(mtm) = super::MainThreadMarker::new() else {
+        return;
+    };
+    let Some((_, body)) = MAIN_THREAD_TESTS.iter().find(|(k, _)| test_key_matches(k, &name)) else {
+        return;
+    };
+    let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rune_objc::autoreleasepool(|| body(mtm));
+    }))
+    .is_ok();
+    std::process::exit(if passed { 0 } else { 1 });
+}
+
+#[allow(unsafe_code)]
+#[used]
+// SAFETY: Mach-O `__DATA,__mod_init_func` holds C-ABI function pointers invoked by dyld on the
+// main thread before `main`.
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static RUN_APPKIT_CHILD: extern "C" fn() = run_appkit_child;
+
+fn run_on_appkit_main() {
+    let name = std::thread::current()
+        .name()
+        .map(str::to_owned)
+        .expect("main-thread test must run on a named test thread");
+    if let Some(mtm) = super::MainThreadMarker::new() {
+        let (_, body) = MAIN_THREAD_TESTS
+            .iter()
+            .find(|(k, _)| test_key_matches(k, &name))
+            .unwrap_or_else(|| panic!("{name}: missing main-thread test body"));
+        rune_objc::autoreleasepool(|| body(mtm));
+        return;
+    }
+    assert!(
+        rune_core::env::var_os(APPKIT_CHILD_ENV).is_none(),
+        "{name}: still off main thread in AppKit child re-run",
+    );
+    let exe = std::env::current_exe().expect("current test binary path");
+    let status = std::process::Command::new(exe)
+        .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+        .env(APPKIT_CHILD_ENV, &name)
+        .status()
+        .expect("spawn main-thread AppKit test child");
+    assert!(status.success(), "{name}: main-thread AppKit run failed ({status})");
+}
+
+struct TestWindowGuard {
+    delegate: rune_objc::Retained<super::window_delegate::RuneWindowDelegate>,
+    _app_delegate: rune_objc::Retained<super::app::RuneApplicationDelegate>,
+}
+
+impl TestWindowGuard {
+    fn new(mtm: super::MainThreadMarker, attrs: crate::window::WindowAttributes) -> Self {
+        // SAFETY: `mtm` proves main-thread execution.
+        let app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
+        let _ =
+            app.set_activation_policy(rune_objc::app_kit::NSApplicationActivationPolicy::Accessory);
+        let app_delegate = super::app::RuneApplicationDelegate::new(
+            mtm,
+            None,
+            false,
+            false,
+            false,
+            std::rc::Rc::new(super::event_loop::PanicInfo::default()),
+        );
+        let delegate = super::window_delegate::RuneWindowDelegate::new(&app_delegate, attrs, mtm)
+            .expect("create RuneWindowDelegate for test");
+        Self { delegate, _app_delegate: app_delegate }
+    }
+}
+
+impl Drop for TestWindowGuard {
+    fn drop(&mut self) {
+        self.delegate.window().close();
+    }
+}
+
+#[allow(unsafe_code)]
+mod test_views {
+    use std::sync::OnceLock;
+
+    use rune_objc::app_kit::NSView;
+    use rune_objc::{
+        AnyObject, BOOL, Class, NSRect, Retained, Sel, YES, class, msg_send, register_once, sel,
+    };
+
+    use super::super::MainThreadMarker;
+    use super::super::objc::{ENC_BOOL_0, add_m, impl_objc_subclass};
+
+    impl_objc_subclass!(TestFocusableChildView => NSView);
+
+    static TEST_VIEW_CLASS: OnceLock<&'static Class> = OnceLock::new();
+
+    unsafe extern "C-unwind" fn imp_accepts_first_responder(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+    ) -> BOOL {
+        YES
+    }
+
+    impl TestFocusableChildView {
+        fn class() -> &'static Class {
+            register_once(
+                &TEST_VIEW_CLASS,
+                class!(NSView),
+                c"RuneWindowTestFocusableChildView",
+                |b| {
+                    // SAFETY: IMP signature matches `-[NSResponder acceptsFirstResponder]`.
+                    unsafe {
+                        add_m!(
+                            b,
+                            sel!(acceptsFirstResponder),
+                            imp_accepts_first_responder,
+                            unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL,
+                            ENC_BOOL_0
+                        );
+                    }
+                },
+            )
+        }
+
+        pub(super) fn new(_mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+            let cls = Self::class();
+            // SAFETY: `alloc` + designated `NSView::initWithFrame:` on the AppKit main thread
+            // (`_mtm` witness) returns a `+1` retained `TestFocusableChildView`.
+            let raw: *mut Self = unsafe {
+                let alloc: *mut AnyObject = msg_send![cls, alloc];
+                msg_send![alloc, initWithFrame: frame]
+            };
+            // SAFETY: `raw` is `+1` retained per the `init` method family.
+            unsafe { Retained::from_retained(raw) }
+                .expect("TestFocusableChildView initWithFrame: failed")
+        }
+    }
+}
+
+#[test]
+fn simple_fullscreen_preserves_outer_frame_and_content_rect_across_cycles() {
+    run_on_appkit_main();
+}
+
+fn simple_fullscreen_preserves_outer_frame_and_content_rect_across_cycles_on_main(
+    mtm: super::MainThreadMarker,
+) {
+    use rune_objc::app_kit::NSScreen;
+    use rune_objc::{BOOL, from_objc_bool, msg_send};
+
+    use super::fullscreen::rects_approx_eq;
+    use crate::dpi::{LogicalSize, Size};
+    use crate::window::WindowAttributes;
+
+    let mut attrs = WindowAttributes::default();
+    attrs.visible = false;
+    attrs.decorations = true;
+    attrs.resizable = true;
+    attrs.inner_size = Some(Size::Logical(LogicalSize::new(500.0, 360.0)));
+
+    let guard = TestWindowGuard::new(mtm, attrs);
+    let delegate = &guard.delegate;
+    let screen = delegate.window().screen().or_else(|| {
+        // SAFETY: `mtm` proves main-thread execution.
+        unsafe { NSScreen::main_screen() }
+    });
+    if screen.is_none() {
+        return;
+    }
+
+    let orig_mask = delegate.window().style_mask();
+    let orig_frame = delegate.window().frame();
+    let orig_content = delegate.window().content_rect_for_frame_rect(orig_frame);
+    assert!(
+        orig_frame.size.height > orig_content.size.height,
+        "titled window must include titlebar height: frame={orig_frame:?}, content={orig_content:?}",
+    );
+
+    for cycle in 0..3 {
+        assert!(delegate.set_simple_fullscreen(true), "cycle {cycle}: enter simple fullscreen");
+        assert!(delegate.simple_fullscreen(), "cycle {cycle}: simple_fullscreen active");
+        assert!(delegate.set_simple_fullscreen(false), "cycle {cycle}: exit simple fullscreen");
+        assert!(!delegate.simple_fullscreen(), "cycle {cycle}: simple_fullscreen inactive");
+
+        let frame = delegate.window().frame();
+        let content = delegate.window().content_rect_for_frame_rect(frame);
+        assert_eq!(delegate.window().style_mask(), orig_mask, "cycle {cycle}: styleMask mismatch");
+        // SAFETY: `delegate.window()` is a live `RuneWindow` on the main thread.
+        let movable: BOOL = unsafe { msg_send![delegate.window(), isMovable] };
+        assert!(from_objc_bool(movable), "cycle {cycle}: window must be movable after exit");
+        assert!(
+            rects_approx_eq(frame, orig_frame),
+            "cycle {cycle}: outer frame drifted: got {frame:?}, expected {orig_frame:?}",
+        );
+        assert!(
+            rects_approx_eq(content, orig_content),
+            "cycle {cycle}: content rect drifted: got {content:?}, expected {orig_content:?}",
+        );
+    }
+}
+
+#[test]
+fn non_resizable_fullsize_is_zoomed_and_set_style_mask_preserve_responder() {
+    run_on_appkit_main();
+}
+
+fn non_resizable_fullsize_is_zoomed_and_set_style_mask_preserve_responder_on_main(
+    mtm: super::MainThreadMarker,
+) {
+    use std::ptr;
+
+    use rune_objc::Retained;
+    use rune_objc::app_kit::NSResponder;
+
+    use super::fullscreen::rects_approx_eq;
+    use crate::dpi::{LogicalSize, Size};
+    use crate::window::WindowAttributes;
+
+    let mut attrs = WindowAttributes::default();
+    attrs.visible = false;
+    attrs.decorations = true;
+    attrs.resizable = false;
+    attrs.macos.fullsize_content_view = true;
+    attrs.inner_size = Some(Size::Logical(LogicalSize::new(420.0, 300.0)));
+
+    let guard = TestWindowGuard::new(mtm, attrs);
+    let delegate = &guard.delegate;
+    let window = delegate.window();
+
+    let child = test_views::TestFocusableChildView::new(mtm, rect(0.0, 0.0, 120.0, 40.0));
+    delegate.view().add_subview(&*child);
+    let child_resp: &NSResponder = &*child;
+    assert!(window.make_first_responder(Some(child_resp)));
+    assert!(
+        window.first_responder().is_some_and(|r| ptr::eq(Retained::as_ptr(&r), child_resp)),
+        "child NSView must be active first responder before probing is_zoomed",
+    );
+
+    let before_mask = window.style_mask();
+    assert!(before_mask.contains(NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView));
+    assert!(!before_mask.contains(NSWindowStyleMask::Resizable));
+    let before_content = window.content_rect_for_frame_rect(window.frame());
+
+    assert!(!delegate.is_zoomed());
+    assert_eq!(window.style_mask(), before_mask, "is_zoomed must not mutate styleMask");
+    assert!(
+        rects_approx_eq(window.content_rect_for_frame_rect(window.frame()), before_content),
+        "is_zoomed must not shift content rect",
+    );
+    assert!(
+        window.first_responder().is_some_and(|r| ptr::eq(Retained::as_ptr(&r), child_resp)),
+        "is_zoomed must preserve child NSView first responder",
+    );
+
+    // Style mask changes must preserve an attached child NSView first responder.
+    let toggled = before_mask | NSWindowStyleMask::Resizable;
+    delegate.set_style_mask(toggled);
+    assert_eq!(window.style_mask(), toggled);
+    assert!(
+        window.first_responder().is_some_and(|r| ptr::eq(Retained::as_ptr(&r), child_resp)),
+        "set_style_mask must preserve attached child NSView first responder",
+    );
+    delegate.set_style_mask(NSWindowStyleMask::Borderless);
+    assert!(
+        window.first_responder().is_some_and(|r| ptr::eq(Retained::as_ptr(&r), child_resp)),
+        "set_style_mask to Borderless must restore attached child NSView first responder",
+    );
+    delegate.set_style_mask(toggled);
+    assert!(
+        window.first_responder().is_some_and(|r| ptr::eq(Retained::as_ptr(&r), child_resp)),
+        "set_style_mask back from Borderless must preserve attached child NSView first responder",
+    );
+
+    // Detaching the child NSView causes set_style_mask to fall back safely to RuneView.
+    child.remove_from_superview();
+    delegate.set_style_mask(before_mask);
+    assert_eq!(window.style_mask(), before_mask);
+    let view = delegate.view();
+    let view_resp: &NSResponder = &*view;
+    assert!(
+        window.first_responder().is_some_and(|r| ptr::eq(Retained::as_ptr(&r), view_resp)),
+        "set_style_mask must fall back to RuneView when previous child NSView is detached",
+    );
+}
+
+#[test]
+fn exclusive_fullscreen_preserves_shield_level_and_restores_window_level() {
+    run_on_appkit_main();
+}
+
+fn exclusive_fullscreen_preserves_shield_level_and_restores_window_level_on_main(
+    mtm: super::MainThreadMarker,
+) {
+    use rune_objc::app_kit::NSWindowLevel;
+    use rune_objc::core_graphics::CGShieldingWindowLevel;
+
+    use super::fullscreen::window_level_to_ns;
+    use crate::dpi::PhysicalSize;
+    use crate::monitor::{
+        MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeHandle, VideoModeInfo,
+    };
+    use crate::window::{Fullscreen, WindowAttributes, WindowLevel};
+
+    let mut attrs = WindowAttributes::default();
+    attrs.visible = false;
+    attrs.window_level = WindowLevel::AlwaysOnTop;
+
+    let guard = TestWindowGuard::new(mtm, attrs);
+    let delegate = &guard.delegate;
+    assert_eq!(delegate.state().window_level.get(), WindowLevel::AlwaysOnTop);
+    assert_eq!(delegate.window().level(), window_level_to_ns(WindowLevel::AlwaysOnTop));
+
+    let synthetic_monitor = MonitorHandle::new(MonitorInfo {
+        name: Some("Synthetic".into()),
+        size: PhysicalSize::new(1920, 1080),
+        position: PhysicalPosition::new(0, 0),
+        scale_factor: 2.0,
+        refresh_rate_millihertz: Some(60_000),
+        native_id: MonitorNativeId::Unknown(0),
+        video_modes: vec![],
+    });
+    let mode = VideoModeHandle::new(
+        synthetic_monitor,
+        VideoModeInfo {
+            size: PhysicalSize::new(1920, 1080),
+            bit_depth: 32,
+            refresh_rate_millihertz: 60_000,
+        },
+    );
+    delegate.state().fullscreen.replace(Some(Fullscreen::Exclusive(mode)));
+    // SAFETY: Stateless CoreGraphics query for the shielding window level.
+    let shield_level = unsafe { CGShieldingWindowLevel() } as NSWindowLevel + 1;
+    delegate.reassert_exclusive_fullscreen_level();
+    assert_eq!(delegate.window().level(), shield_level);
+
+    // Updating window_level while Exclusive is active records it without demoting below shield.
+    delegate.set_window_level(WindowLevel::AlwaysOnBottom);
+    assert_eq!(delegate.state().window_level.get(), WindowLevel::AlwaysOnBottom);
+    assert_eq!(delegate.window().level(), shield_level);
+
+    // Restoring from fullscreen restores the recorded non-fullscreen window level.
+    delegate.restore_state_from_fullscreen();
+    assert_eq!(delegate.window().level(), window_level_to_ns(WindowLevel::AlwaysOnBottom));
+
+    // Hiding a window before native fullscreen enters releases Exclusive state & shield level.
+    let mode2 = VideoModeHandle::new(
+        MonitorHandle::new(MonitorInfo {
+            name: Some("Synthetic".into()),
+            size: PhysicalSize::new(1920, 1080),
+            position: PhysicalPosition::new(0, 0),
+            scale_factor: 2.0,
+            refresh_rate_millihertz: Some(60_000),
+            native_id: MonitorNativeId::Unknown(0),
+            video_modes: vec![],
+        }),
+        VideoModeInfo {
+            size: PhysicalSize::new(1920, 1080),
+            bit_depth: 32,
+            refresh_rate_millihertz: 60_000,
+        },
+    );
+    delegate.state().initial_fullscreen.set(true);
+    delegate.state().fullscreen.replace(Some(Fullscreen::Exclusive(mode2)));
+    delegate.reassert_exclusive_fullscreen_level();
+    assert_eq!(delegate.window().level(), shield_level);
+    delegate.set_visible(false);
+    assert!(delegate.state().fullscreen.borrow().is_none());
+    assert!(delegate.state().pending_fullscreen.borrow().is_none());
+    assert_eq!(delegate.window().level(), window_level_to_ns(WindowLevel::AlwaysOnBottom));
+}

@@ -18,6 +18,8 @@ pub(crate) mod window;
 pub(crate) mod window_delegate;
 
 #[cfg(test)]
+mod fullscreen_tests;
+#[cfg(test)]
 mod tests;
 
 use std::any::Any;

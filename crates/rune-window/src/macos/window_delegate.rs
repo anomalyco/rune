@@ -9,10 +9,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rune_objc::app_kit::{
     NSAppearance, NSApplication, NSApplicationPresentationOptions, NSRequestUserAttentionType,
-    NSWindow, NSWindowButton, NSWindowLevel, NSWindowOcclusionState, NSWindowSharingType,
+    NSResponder, NSView, NSWindow, NSWindowButton, NSWindowOcclusionState, NSWindowSharingType,
     NSWindowStyleMask,
 };
-use rune_objc::core_graphics::{kCGFloatingWindowLevel, kCGNormalWindowLevel};
 use rune_objc::foundation::{
     NSDictionary, NSKeyValueChangeNewKey, NSKeyValueChangeOldKey, NSKeyValueObservingOptions,
     NSNotification, NSNumber, NSObject,
@@ -28,7 +27,7 @@ use super::app::RuneApplicationDelegate;
 use super::event_loop::RunLoop;
 use super::fullscreen::{
     FullscreenHideAction, FullscreenHideEvent, FullscreenHideState, appearance_to_theme,
-    restore_and_release_display, theme_to_appearance,
+    restore_and_release_display, theme_to_appearance, window_level_to_ns,
 };
 use super::monitor::flip_window_screen_coordinates;
 use super::objc::{
@@ -81,6 +80,7 @@ pub(crate) struct DelegateState {
     pub(crate) closing: Cell<bool>,
     pub(crate) fullscreen_retry_gen: Cell<u64>,
     pub(crate) pending_fullscreen_retry_gen: Cell<Option<u64>>,
+    pub(crate) window_level: Cell<WindowLevel>,
     observing_appearance: Cell<bool>,
 }
 
@@ -395,6 +395,7 @@ impl RuneWindowDelegate {
         self.ivars().initial_fullscreen.set(false);
         self.invalidate_fullscreen_retry();
         self.ivars().in_fullscreen_transition.set(false);
+        self.reassert_exclusive_fullscreen_level();
         let action = self.step_fullscreen_hide(FullscreenHideEvent::DidEnterFullScreen);
         if action != FullscreenHideAction::None {
             self.ivars().target_fullscreen.replace(None);
@@ -431,10 +432,14 @@ impl RuneWindowDelegate {
             self.apply_fullscreen_hide_action(action);
             return;
         }
+        let retry_fs = self.ivars().fullscreen.borrow().clone();
+        self.restore_state_from_fullscreen();
         if self.ivars().initial_fullscreen.get()
             && !self.ivars().closing.get()
             && self.window().is_visible()
+            && retry_fs.is_some()
         {
+            self.ivars().pending_fullscreen.replace(retry_fs);
             let token = NSNumber::new_u64(self.arm_fullscreen_retry());
             // SAFETY: Schedules `retryInitialFullScreen:` on `self` (retaining the delegate)
             // with a monotonic generation token checked before calling `toggleFullScreen:`.
@@ -445,8 +450,6 @@ impl RuneWindowDelegate {
                     0.5,
                 );
             }
-        } else {
-            self.restore_state_from_fullscreen();
         }
     }
 
@@ -549,6 +552,7 @@ impl RuneWindowDelegate {
             closing: Cell::new(false),
             fullscreen_retry_gen: Cell::new(0),
             pending_fullscreen_retry_gen: Cell::new(None),
+            window_level: Cell::new(attrs.window_level),
             observing_appearance: Cell::new(false),
         };
         // SAFETY: `alloc` + writing `_rune_ivars` + designated `-[NSObject init]` returns a `+1`
@@ -669,9 +673,27 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn set_style_mask(&self, mask: NSWindowStyleMask) {
-        self.window().set_style_mask(mask);
-        let view = self.view();
-        let _ = self.window().make_first_responder(Some(&*view));
+        let window = self.window();
+        let prev = window.first_responder();
+        window.set_style_mask(mask);
+
+        let win_ns: &NSWindow = window;
+        let win_resp: &NSResponder = win_ns;
+        let is_attached_responder = |r: &NSResponder| {
+            !ptr::eq(r, win_resp)
+                && down_ref::<NSView>(r.as_any_object(), class!(NSView))
+                    .is_none_or(|v| v.window().is_some_and(|w| ptr::eq(&*w, win_ns)))
+        };
+
+        let curr = window.first_responder();
+        if curr.as_deref().is_some_and(is_attached_responder) {
+            return;
+        }
+        let prev_attached = prev.as_deref().filter(|p| is_attached_responder(*p));
+        if prev_attached.is_none_or(|p| !window.make_first_responder(Some(p))) {
+            let view = self.view();
+            let _ = window.make_first_responder(Some(&*view));
+        }
     }
 
     pub(crate) fn scale_factor(&self) -> f64 { self.effective_window().backing_scale_factor() }
@@ -801,12 +823,10 @@ impl RuneWindowDelegate {
     pub(crate) fn is_decorated(&self) -> bool { self.ivars().decorations.get() }
 
     pub(crate) fn set_window_level(&self, level: WindowLevel) {
-        let ns_level = match level {
-            WindowLevel::AlwaysOnTop => kCGFloatingWindowLevel as NSWindowLevel,
-            WindowLevel::AlwaysOnBottom => (kCGNormalWindowLevel - 1) as NSWindowLevel,
-            WindowLevel::Normal => kCGNormalWindowLevel as NSWindowLevel,
-        };
-        self.geometry_window().set_level(ns_level);
+        self.ivars().window_level.set(level);
+        if !matches!(*self.ivars().fullscreen.borrow(), Some(Fullscreen::Exclusive(_))) {
+            self.geometry_window().set_level(window_level_to_ns(level));
+        }
     }
 
     pub(crate) fn set_ime_cursor_area(&self, spot: Position, size: Size) {
