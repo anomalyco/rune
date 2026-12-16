@@ -204,6 +204,46 @@ fn prepare_icon_with_viewport_rejects_non_finite_or_non_positive_sizes() {
     assert!(prepare_icon_with_viewport(&over, [10.0, 5.0, f32::INFINITY, 50.0], press, 2.0, true).is_none());
 }
 
+#[cfg(feature = "png")]
+#[test]
+fn prepare_icon_clamps_extreme_hotspot_and_press_deltas_without_negation_overflow() {
+    use super::icon::{negate_hotspot_coord, prepare_icon_with_viewport};
+
+    let base = DragImage::rgba(8, 8, &[255u8; 8 * 8 * 4]).unwrap();
+    let rect = [0.0, 0.0, 16.0, 16.0];
+    let press = (0.0, 0.0);
+
+    // Explicit `i32::MIN` previously saturated to `i32::MIN` and overflowed on `-hx`.
+    let min_hot = base.clone().hotspot(i32::MIN as f32, i32::MAX as f32);
+    let p_min = prepare_icon(&min_hot, rect, press, 1.0).unwrap();
+    assert_eq!(p_min.offset, (i32::MAX, i32::MIN + 1));
+
+    // Reversed extremes and finite `f32` limits clamp symmetrically when `frame` remains finite.
+    let rev_hot = base.clone().hotspot(i32::MAX as f32, i32::MIN as f32);
+    assert_eq!(prepare_icon(&rev_hot, rect, press, 1.0).unwrap().offset, (i32::MIN + 1, i32::MAX));
+
+    let ext_hot = base.clone().hotspot(f32::MIN, f32::MAX);
+    let p_ext = prepare_icon_with_viewport(&ext_hot, rect, press, 1.0, true).unwrap();
+    assert_eq!(p_ext.offset, (i32::MAX, i32::MIN + 1));
+
+    // Extreme `press - frame` deltas are subtracted in `f64` so neither `i32` negation nor `f32`
+    // subtraction overflows.
+    let over = base.over_element();
+    let p_delta =
+        prepare_icon(&over, [2.0e9_f32, -2.0e9_f32, 16.0, 16.0], (-2.0e9_f32, 2.0e9_f32), 1.0)
+            .unwrap();
+    assert_eq!(p_delta.offset, (i32::MAX, i32::MIN + 1));
+
+    let p_f32_ovf =
+        prepare_icon(&over, [f32::MAX, f32::MIN, 16.0, 16.0], (f32::MIN, f32::MAX), 1.0).unwrap();
+    assert_eq!(p_f32_ovf.offset, (i32::MAX, i32::MIN + 1));
+
+    // Non-finite hotspot coordinates are rejected.
+    assert_eq!(negate_hotspot_coord(f64::NAN), None);
+    assert_eq!(negate_hotspot_coord(f64::INFINITY), None);
+    assert_eq!(negate_hotspot_coord(f64::NEG_INFINITY), None);
+}
+
 #[cfg(all(feature = "png", unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod wire_mock {
     use std::collections::HashSet;

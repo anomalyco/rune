@@ -535,7 +535,7 @@ impl Dispatch<WlDataSource, ClipboardSource> for QueueState {
 }
 
 impl Controller {
-    fn hold_clipboard(&mut self, wake: Waker) -> WindowToken {
+    pub(super) fn hold_clipboard(&mut self, wake: Waker) -> WindowToken {
         self.clipboard_token += 1;
         let token = self.clipboard_token;
         self.state.wakers.add(token, wake);
@@ -549,7 +549,9 @@ impl Controller {
     }
 
     pub(super) fn is_dead(&self) -> bool {
-        self.dead || foreign_connection_is_dead(&self.conn)
+        self.dead
+            || !self.liveness.load(Ordering::Acquire)
+            || foreign_connection_is_dead(&self.conn)
     }
 
     pub(super) fn needs_wayland_wake(&self) -> bool {
@@ -595,7 +597,9 @@ impl Controller {
                 owned.offer.fire_lost();
             }
         }
-        if let Some(rx) = &self.clipboard_rx {
+        let rx = self.clipboard_rx.take();
+        self.unlink_clipboard();
+        if let Some(rx) = rx {
             for cmd in rx.try_iter() {
                 if let ClipboardCmd::Write { offer, cancelled, reply, .. } = cmd
                     && !cancelled.swap(true, Ordering::AcqRel)
