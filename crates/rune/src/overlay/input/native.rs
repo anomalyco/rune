@@ -203,25 +203,14 @@ impl OverlayCore {
         }
     }
 
-    /// Starts the native window move loop for a window-backed overlay, clearing drag-out and
-    /// native pointer capture because the OS move loop consumes mouse-up.
+    /// Starts the native window move loop for a window-backed overlay, clearing native and runtime
+    /// pointer capture only when the OS accepts the drag (since the move loop consumes mouse-up).
+    /// Returns `false` leaving pointer capture untouched when no drag starts.
     fn begin_window_drag(&mut self, app: &mut dyn OverlayApp) -> bool {
         app.rt_mut().disarm_drag_out();
-        #[cfg(test)]
-        if self.test_window_backing && self.surface.live().is_none() {
-            self.test_window_drags += 1;
-            self.position_owner.step(PositionEvent::DragStarted);
-            self.release_pointer_for_window_drag(app);
-            let rt = app.rt();
-            self.apply_input(rt);
-            self.apply_cursor(rt);
-            self.dirty = true;
-            return true;
-        }
-        let Some(window) = self.live_window().cloned() else {
+        if !self.try_start_window_drag(app) {
             return false;
-        };
-        self.start_native_window_drag(app, &window);
+        }
         // The OS move loop consumes mouse-up, so release native pointer capture now rather than
         // waiting for a missed-release grace or leaving input regions stuck captured.
         #[cfg(target_os = "macos")]
@@ -236,6 +225,20 @@ impl OverlayCore {
         true
     }
 
+    fn try_start_window_drag(&mut self, app: &mut dyn OverlayApp) -> bool {
+        #[cfg(test)]
+        if self.test_window_backing && self.surface.live().is_none() {
+            if self.test_window_drag_fail { return false; }
+            self.test_window_drags += 1;
+            self.position_owner.step(PositionEvent::DragStarted);
+            return true;
+        }
+        let Some(window) = self.live_window().cloned() else {
+            return false;
+        };
+        self.start_native_window_drag(app, &window)
+    }
+
     fn release_pointer_for_window_drag(&mut self, app: &mut dyn OverlayApp) {
         if app.rt().has_active_pointer_interaction() {
             app.rt_mut().cancel_pointer();
@@ -245,10 +248,11 @@ impl OverlayCore {
         let _ = self.pointer_owner.step(pointer_inject::OwnershipEvent::Reset);
     }
 
-    fn start_native_window_drag(&mut self, app: &mut dyn OverlayApp, window: &Arc<Window>) {
+    fn start_native_window_drag(&mut self, app: &mut dyn OverlayApp, window: &Arc<Window>) -> bool {
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.panel {
-            if panel.drag_window() {
+            let Some(moved) = panel.try_drag_window() else { return false };
+            if moved {
                 self.step_position_owner(PositionEvent::DragMoved);
                 self.sync_live_origin(app.rt_mut());
                 let scale = crate::window::backing_scale(window);
@@ -259,12 +263,15 @@ impl OverlayCore {
                     self.rescale(app, &gpu, scale);
                 }
             }
-            return;
+            return true;
         }
         #[cfg(not(target_os = "macos"))]
         let _ = app;
         if window.drag_window().is_ok() {
             self.step_position_owner(PositionEvent::DragStarted);
+            true
+        } else {
+            false
         }
     }
 

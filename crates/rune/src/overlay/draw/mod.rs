@@ -260,6 +260,10 @@ impl OverlayCore {
             self.dirty = true;
             if !app.rt().pointer_captured() && !app.rt().any_button_down() {
                 let _ = self.pointer_owner.step(pointer_inject::OwnershipEvent::Reset);
+                #[cfg(target_os = "macos")]
+                if let Some(panel) = &self.panel && panel.pointer_captured() {
+                    panel.pointer_released();
+                }
                 let rt = app.rt();
                 self.apply_input(rt);
                 self.apply_cursor(rt);

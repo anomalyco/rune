@@ -3,11 +3,13 @@
 use super::*;
 
 impl OverlayCore {
-    /// Routes a native touch event, ignoring it while injected input owns the pointer, cancelling
-    /// the contact if it starts a native window drag, and flushing deferred input and cursor state
-    /// when a contact ends or cancels.
+    /// Routes a native touch event, claiming native pointer ownership while a contact is active,
+    /// ignoring new touches while injected input owns the pointer (while still forwarding `Ended` /
+    /// `Cancelled` when a contact is already active), cancelling the contact if it starts a native
+    /// window drag, and releasing ownership plus flushing deferred input/cursor on end or cancel.
     pub(in crate::overlay) fn handle_touch(&mut self, app: &mut dyn OverlayApp, touch: &winit::event::Touch) {
-        if self.pointer_owner.is_injected() {
+        let is_end = matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled);
+        if self.pointer_owner.is_injected() && !(is_end && app.rt().touching()) {
             return;
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -16,9 +18,12 @@ impl OverlayCore {
         {
             crate::platform::wayland::pointer::note_window_motion(window, touch.location.x, touch.location.y);
         }
-        let is_end = matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled);
-        let is_edge = is_end || touch.phase == winit::event::TouchPhase::Started;
+        let is_start = touch.phase == winit::event::TouchPhase::Started;
+        let is_edge = is_end || is_start;
         app.touch(touch);
+        if is_start && app.rt().touching() {
+            let _ = self.pointer_owner.step(super::super::pointer_inject::OwnershipEvent::TouchStart);
+        }
         if self.take_titlebar_action(app) {
             if touch.phase != winit::event::TouchPhase::Cancelled {
                 let cancelled = winit::event::Touch { phase: winit::event::TouchPhase::Cancelled, ..*touch };
@@ -39,6 +44,14 @@ impl OverlayCore {
             self.release_frame_hold();
         }
         if is_end {
+            if !app.rt().touching() && !self.pointer_owner.is_injected() {
+                let ev = if app.rt().any_button_down() {
+                    super::super::pointer_inject::OwnershipEvent::TouchEnd
+                } else {
+                    super::super::pointer_inject::OwnershipEvent::Reset
+                };
+                let _ = self.pointer_owner.step(ev);
+            }
             let rt = app.rt();
             self.apply_input(rt);
             self.apply_cursor(rt);

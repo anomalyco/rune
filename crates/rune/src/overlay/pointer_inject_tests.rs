@@ -675,15 +675,24 @@ fn blur_and_layer_focus_loss_reset_pointer_ownership_and_flush_deferred_input() 
     overlay.dispatch_pointer(InputSource::Native, PointerInput::down(20.0, 20.0, PointerButton::Primary));
     assert!(overlay.rt.pointer_captured());
     overlay.core.control_click = true;
+    overlay.core.position_owner = PositionOwner::Dragging;
     overlay.core.pending_input = Some(OverlayInput::Regions);
     overlay.apply_input();
     assert_eq!(overlay.core.options.input, OverlayInput::All);
     overlay.dispatch_pointer(InputSource::Native, PointerInput::Cancel);
-    assert!(!overlay.core.control_click);
-    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
-    assert!(!overlay.rt.pointer_captured());
-    assert_eq!(overlay.core.options.input, OverlayInput::Regions);
-    assert_eq!(overlay.core.pending_input, None);
+    assert!(!overlay.core.control_click && !overlay.rt.pointer_captured());
+    assert_eq!((overlay.core.pointer_owner, overlay.core.position_owner), (PointerOwnership::Idle, PositionOwner::Managed));
+    assert_eq!((overlay.core.options.input, overlay.core.pending_input), (OverlayInput::Regions, None));
+    // While idle (e.g. after begin_window_drag), only native Cancel clears Dragging; User stays pinned.
+    overlay.core.position_owner = PositionOwner::Dragging;
+    overlay.dispatch_pointer(InputSource::Injected, PointerInput::Cancel);
+    assert_eq!(overlay.core.position_owner, PositionOwner::Dragging);
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::Cancel);
+    assert_eq!(overlay.core.position_owner, PositionOwner::Managed);
+    overlay.core.position_owner = PositionOwner::User;
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::Cancel);
+    assert_eq!(overlay.core.position_owner, PositionOwner::User);
+    overlay.core.position_owner = PositionOwner::Managed;
 
     // 2. Normal focused -> unfocused transition resets ownership/position and flushes pending_input.
     overlay.core.options.input = OverlayInput::All;
@@ -693,13 +702,7 @@ fn blur_and_layer_focus_loss_reset_pointer_ownership_and_flush_deferred_input() 
     overlay.core.control_click = true;
     overlay.core.position_owner = PositionOwner::Dragging;
     overlay.core.mods = ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::CAPS_LOCK;
-    overlay.rt.set_key_modifier_state(
-        KeyModifierState::default()
-            .with_alt_graph(true)
-            .with_hyper(true)
-            .with_xkb_meta(true)
-            .with_caps_lock(true),
-    );
+    overlay.rt.set_key_modifier_state(KeyModifierState::default().with_alt_graph(true).with_hyper(true).with_xkb_meta(true).with_caps_lock(true));
     overlay.core.pending_input = Some(OverlayInput::None);
     overlay.apply_input();
     assert_eq!(overlay.core.options.input, OverlayInput::All);
@@ -815,10 +818,8 @@ fn begin_window_drag_and_popup_release_clear_pointer_ownership_and_apply_pending
     overlay.left_button(true, Some((120.0, 15.0)));
     assert_eq!(overlay.core.test_window_drags, 1);
     assert!(overlay.rt.core().any_button_down());
-    assert_eq!(
-        overlay.core.pointer_owner,
-        PointerOwnership::Captured { owner: InputSource::Native, buttons: button_mask(PointerButton::Primary) }
-    );
+    let native_primary = PointerOwnership::Captured { owner: InputSource::Native, buttons: button_mask(PointerButton::Primary) };
+    assert_eq!(overlay.core.pointer_owner, native_primary);
     overlay.core.pending_input = Some(OverlayInput::None);
     overlay.cursor_moved(140.0, 15.0);
     assert_eq!(overlay.core.test_window_drags, 2);
@@ -844,9 +845,23 @@ fn begin_window_drag_and_popup_release_clear_pointer_ownership_and_apply_pending
     assert!(overlay.core.dirty);
     assert!(!overlay.rt.pointer_captured());
     assert!(!overlay.rt.core().any_button_down());
-    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
-    assert_eq!(overlay.core.options.input, OverlayInput::Regions);
-    assert_eq!(overlay.core.pending_input, None);
+    assert_eq!((overlay.core.pointer_owner, overlay.core.options.input, overlay.core.pending_input), (PointerOwnership::Idle, OverlayInput::Regions, None));
+
+    // 4. Failed drag_window() leaves held capture, ownership, position owner, and pending input untouched.
+    overlay.core.test_window_drag_fail = true;
+    overlay.core.options.input = OverlayInput::All;
+    overlay.core.position_owner = PositionOwner::Managed;
+    overlay.core.pending_input = Some(OverlayInput::None);
+    overlay.rt.core_mut().set_defer_titlebar_drag(false);
+    overlay.rt.frame(1.0);
+    overlay.left_button(true, Some((60.0, 15.0)));
+    assert_eq!((overlay.core.test_window_drags, overlay.core.position_owner), (2, PositionOwner::Managed));
+    assert_eq!(overlay.core.pointer_owner, native_primary);
+    assert!(overlay.rt.core().any_button_down());
+    assert_eq!((overlay.core.options.input, overlay.core.pending_input), (OverlayInput::All, Some(OverlayInput::None)));
+    overlay.left_button(false, Some((60.0, 15.0)));
+    assert!(!overlay.rt.core().any_button_down());
+    overlay.core.test_window_drag_fail = false;
 }
 
 #[test]
@@ -862,13 +877,7 @@ fn touch_respects_injected_ownership_flushes_pending_input_on_end_and_hide_clear
             .child(el().key("bar").size(200.0, 30.0).hit().window_drag())
             .child(el().key("drag").size(200.0, 90.0).hit().on_drag(|_: &mut (), _: &mut Drag, _| {}))
     }
-    let touch = |phase: TouchPhase, x: f64, y: f64, id: u64| Touch {
-        device_id: DeviceId::dummy(),
-        phase,
-        location: PhysicalPosition::new(x, y),
-        force: None,
-        id,
-    };
+    let touch = |phase, x, y, id| Touch { device_id: DeviceId::dummy(), phase, location: PhysicalPosition::new(x, y), force: None, id };
 
     let app = AppSpec::new("touch-hide", (200.0, 120.0), || (), view);
     let spec = OverlaySpec::new("touch-hide", app.size, view)
@@ -904,17 +913,38 @@ fn touch_respects_injected_ownership_flushes_pending_input_on_end_and_hide_clear
     ] {
         overlay.core.options.input = start_input;
         overlay.touch_event(&touch(TouchPhase::Started, 20.0, 60.0, id));
-        assert!(overlay.rt.core().touching());
-        assert!(overlay.rt.pointer_captured());
+        assert!(overlay.rt.core().touching() && overlay.rt.pointer_captured());
+        assert!(matches!(overlay.core.pointer_owner, PointerOwnership::Captured { owner: InputSource::Native, .. }));
+        // Mid-contact injected move cannot steal ownership; synthetic Primary Up cannot drop touch bit.
+        handle.send_pointer(PointerInput::move_to(100.0, 60.0));
+        overlay.drain_injected_pointers();
+        assert!(!overlay.core.pointer_owner.is_injected());
+        assert!(!step_vec(&mut overlay.core.pointer_owner, OwnershipEvent::Up { source: InputSource::Native, button: PointerButton::Primary }).is_empty());
+        assert!(matches!(overlay.core.pointer_owner, PointerOwnership::Captured { owner: InputSource::Native, .. }));
         overlay.core.pending_input = Some(next_input);
         overlay.apply_input();
         assert_eq!(overlay.core.options.input, start_input);
         overlay.touch_event(&touch(end_phase, 20.0, 60.0, id));
-        assert!(!overlay.rt.core().touching());
-        assert!(!overlay.rt.pointer_captured());
-        assert_eq!(overlay.core.options.input, next_input);
-        assert_eq!(overlay.core.pending_input, None);
+        assert!(!overlay.rt.core().touching() && !overlay.rt.pointer_captured());
+        assert_eq!((overlay.core.pointer_owner, overlay.core.options.input, overlay.core.pending_input), (PointerOwnership::Idle, next_input, None));
     }
+
+    // 2b. Multi-touch keeps native ownership until the last finger lifts; stranded Cancelled still clears touch.
+    overlay.core.options.input = OverlayInput::All;
+    overlay.touch_event(&touch(TouchPhase::Started, 20.0, 60.0, 10));
+    overlay.touch_event(&touch(TouchPhase::Started, 30.0, 60.0, 11));
+    overlay.touch_event(&touch(TouchPhase::Ended, 30.0, 60.0, 11));
+    assert!(overlay.rt.core().touching());
+    handle.send_pointer(PointerInput::move_to(100.0, 60.0));
+    overlay.drain_injected_pointers();
+    assert!(!overlay.core.pointer_owner.is_injected());
+    overlay.touch_event(&touch(TouchPhase::Ended, 20.0, 60.0, 10));
+    assert!(!overlay.rt.core().touching() && overlay.core.pointer_owner == PointerOwnership::Idle);
+    overlay.touch_event(&touch(TouchPhase::Started, 20.0, 60.0, 12));
+    overlay.core.pointer_owner = PointerOwnership::Hovering(InputSource::Injected);
+    overlay.touch_event(&touch(TouchPhase::Cancelled, 20.0, 60.0, 12));
+    assert!(!overlay.rt.core().touching() && overlay.core.pointer_owner == PointerOwnership::Hovering(InputSource::Injected));
+    overlay.core.pointer_owner = PointerOwnership::Idle;
 
     // 3. Touch drag past slop starting a native window drag cancels the touch contact and capture.
     overlay.core.options.input = OverlayInput::All;
@@ -933,6 +963,16 @@ fn touch_respects_injected_ownership_flushes_pending_input_on_end_and_hide_clear
     assert_eq!(overlay.core.pending_input, None);
     overlay.touch_event(&touch(TouchPhase::Ended, 40.0, 15.0, 5));
     assert_eq!(overlay.core.position_owner, PositionOwner::Managed);
+    // Failed touch window drag keeps the touch contact, ownership, and pending input intact until lift.
+    overlay.rt.frame(1.0);
+    overlay.core.test_window_drag_fail = true;
+    overlay.core.pending_input = Some(OverlayInput::None);
+    overlay.touch_event(&touch(TouchPhase::Started, 80.0, 15.0, 6));
+    overlay.touch_event(&touch(TouchPhase::Moved, 100.0, 15.0, 6));
+    assert!(overlay.core.test_window_drags == 1 && overlay.rt.core().touching() && overlay.core.pending_input == Some(OverlayInput::None));
+    overlay.touch_event(&touch(TouchPhase::Ended, 100.0, 15.0, 6));
+    assert!(!overlay.rt.core().touching() && overlay.core.pointer_owner == PointerOwnership::Idle && overlay.core.pending_input.is_none());
+    overlay.core.test_window_drag_fail = false;
 
     // 4. Hiding a KeyPolicy::None overlay clears held and extended modifiers across repeated hides.
     fn empty_view(_: &(), _: &mut Cx<()>) -> El { el().size(100.0, 40.0) }
@@ -944,18 +984,8 @@ fn touch_respects_injected_ownership_flushes_pending_input_on_end_and_hide_clear
     for _ in 0..2 {
         non_key.presence = Presence::Shown { occluded: false };
         non_key.core.mods = ModifiersState::CONTROL | ModifiersState::CAPS_LOCK;
-        non_key.rt.core_mut().physical_input(PhysicalInput::Modifiers(Mods {
-            ctrl: true,
-            shift: true,
-            ..Default::default()
-        }));
-        non_key.rt.set_key_modifier_state(
-            KeyModifierState::default()
-                .with_alt_graph(true)
-                .with_hyper(true)
-                .with_xkb_meta(true)
-                .with_caps_lock(true),
-        );
+        non_key.rt.core_mut().physical_input(PhysicalInput::Modifiers(Mods { ctrl: true, shift: true, ..Default::default() }));
+        non_key.rt.set_key_modifier_state(KeyModifierState::default().with_alt_graph(true).with_hyper(true).with_xkb_meta(true).with_caps_lock(true));
         non_key.hide();
         assert!(non_key.core.mods == ModifiersState::empty());
         assert_eq!(non_key.rt.held_mods(), Mods::default());

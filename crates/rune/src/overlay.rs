@@ -654,6 +654,8 @@ pub(in crate::overlay) struct OverlayCore {
     #[cfg(test)]
     test_window_backing: bool,
     #[cfg(test)]
+    test_window_drag_fail: bool,
+    #[cfg(test)]
     test_window_drags: u32,
     #[cfg(test)]
     pub(in crate::overlay) test_activation_source:

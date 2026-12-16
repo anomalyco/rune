@@ -677,18 +677,19 @@ impl Panel {
     /// source frame is synced here) and ordinary adopted panels (`Panel::adopt_window`, whose
     /// `panel_bridge` already forwards `frame` and `performWindowDragWithEvent:` to this panel).
     /// Returns whether the panel's frame moved during the drag.
-    pub fn drag_window(&self) -> bool {
-        let Some(mtm) = MainThreadMarker::new() else { return false };
-        let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else { return false };
+    pub fn drag_window(&self) -> bool { self.try_drag_window().unwrap_or(false) }
+
+    /// Like [`Self::drag_window`], returning `None` when no main thread or current event is
+    /// available to start the drag, or `Some(moved)` after `performWindowDragWithEvent:` ends.
+    pub(crate) fn try_drag_window(&self) -> Option<bool> {
+        let mtm = MainThreadMarker::new()?;
+        let event = NSApplication::sharedApplication(mtm).currentEvent()?;
         let before = self.panel.frame();
         self.panel.performWindowDragWithEvent(&event);
         let after = self.panel.frame();
-        if after != before {
-            if !self.ordinary { self.window.setFrame_display(after, false); }
-            true
-        } else {
-            false
-        }
+        let moved = after != before;
+        if moved && !self.ordinary { self.window.setFrame_display(after, false); }
+        Some(moved)
     }
 
     pub fn rect(&self, at: crate::overlay::Placement, options: &OverlayOptions) -> Option<NSRect> {
