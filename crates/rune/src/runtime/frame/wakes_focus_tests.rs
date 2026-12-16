@@ -313,7 +313,10 @@ fn cx_window_focused_rebuilds_reading_view_and_matches_runtime() {
         let sub_cx: Cx<()> = cx.retype();
         s.absorbed_seen.set(sub_cx.window_focused());
         cx.absorb(sub_cx);
-        el().key(if focused { "focused" } else { "blurred" }).size(80.0, 40.0)
+        // Disable exit fade so the swapped root unmounts before the resize-only `Relayout` check.
+        el().key(if focused { "focused" } else { "blurred" })
+            .transition(crate::Transition::none())
+            .size(80.0, 40.0)
     }
 
     let mut rt = Runtime::new(

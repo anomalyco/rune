@@ -99,7 +99,7 @@ pub(crate) fn frame(
     let window = scale / zoom;
     let bar_h = system_bar_height(caption.height, window, zoom);
     let csd_radius = if caption.csd_radius > 0.0 { caption.csd_radius / zoom } else { 0.0 };
-    let outer = el().key(FRAME_KEY);
+    let outer = el().key(FRAME_KEY).transition(crate::Transition::none());
     let outer = if show_bar { outer.pt(bar_h) } else { outer };
     outer
         .child(root)
@@ -116,7 +116,7 @@ pub(crate) fn frame(
 /// a modal is open dismisses the modal instead of resizing.
 pub(crate) fn resize_edges_frame(root: El, sides: linux::Sides, zoom: f32, fit_height: bool) -> El {
     let root = if fit_height { root.w_full() } else { root.w_full().h_full() };
-    el().key(FRAME_KEY).child(root).children(sides.any().then(|| edges(SERVER_EDGES_KEY, zoom, sides)))
+    el().key(FRAME_KEY).transition(crate::Transition::none()).child(root).children(sides.any().then(|| edges(SERVER_EDGES_KEY, zoom, sides)))
 }
 
 /// The frame `frame` puts around the view's root.

@@ -119,7 +119,9 @@ fn view_panic_shows_default_fallback_copy_and_reload_recovers() {
     assert_eq!(text_of(&rt, "rune-panic-heading").as_deref(), Some("Something went wrong in this window"));
     assert_eq!(text_of(&rt, "rune-panic-details").as_deref(), Some("[view] view exploded"));
 
-    // Clicking Copy details puts the formatted details into copy_request.
+    // Clicking Copy details calls `Tx::copy_if_registered`, so register the lazy clipboard hook
+    // in this isolated test process before asserting the formatted details land in `copy_request`.
+    crate::clipboard::register_clipboard();
     click_key(&mut rt, "rune-panic-copy");
     assert_eq!(rt.copy_request.as_ref().map(|c| c.content().text()), Some("[view] view exploded"));
 

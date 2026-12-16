@@ -24,6 +24,19 @@ fn config() -> rune_gpu::SurfaceConfiguration {
     }
 }
 
+/// Simulates the GPU renderer consuming pending glyph/image atlas uploads when a frame presents.
+fn simulate_gpu_upload<S: 'static>(rt: &mut Runtime<S>) {
+    let core = rt.core_mut();
+    let _ = core.text.atlas.take_fills();
+    core.text.atlas.dirty = None;
+    for p in &mut core.text.atlas.pages {
+        p.dirty = None;
+    }
+    for p in &mut core.images.pages {
+        p.dirty = None;
+    }
+}
+
 #[test]
 fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
     fn view(_: &(), cx: &mut Cx<()>) -> El {
@@ -63,6 +76,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
     assert!(!rt.frame(0.0));
     assert!(!rt.core().tooltip_fading());
     let base_len = rt.instances.len();
+    simulate_gpu_upload(&mut rt);
     assert!(Presented::settle_with_policy(
         &mut presented,
         rt.core(),
@@ -80,6 +94,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
     assert!(!rt.frame(0.01));
     assert!(rt.help_tooltip().is_none());
     assert!(!rt.core().tooltip_fading());
+    simulate_gpu_upload(&mut rt);
     assert!(Presented::settle_with_policy(
         &mut presented,
         rt.core(),
@@ -109,6 +124,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
     assert!(!timer_wants_open, "120 Hz mid-vblank (now + 6 ms) precedes 8.33 ms RESUME_STEP fade wake");
     assert!(!idle_120hz_open, "runtime_idle must be false mid-fade under 120 Hz next_tick");
     assert!(!Presented::runtime_idle(rt.core(), false, None));
+    simulate_gpu_upload(&mut rt);
     assert!(!Presented::settle_with_policy(
         &mut presented,
         rt.core(),
@@ -169,6 +185,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
         }
         assert!(!idle_120hz, "step {step}: runtime_idle must be false under 120 Hz next_tick");
         assert!(!Presented::runtime_idle(rt.core(), false, None));
+        simulate_gpu_upload(&mut rt);
         assert!(!Presented::settle_with_policy(
             &mut presented,
             rt.core(),
@@ -202,6 +219,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
     let (timer_wants_land, idle_120hz_land) = check_idle_120hz(&mut rt, false);
     assert!(!timer_wants_land);
     assert!(idle_120hz_land, "settled tooltip must allow idle under 120 Hz next_tick");
+    simulate_gpu_upload(&mut rt);
     assert!(Presented::settle_with_policy(
         &mut presented,
         rt.core(),
@@ -240,6 +258,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
     let (timer_wants_exit0, idle_120hz_exit0) = check_idle_120hz(&mut rt, false);
     assert!(!timer_wants_exit0);
     assert!(!idle_120hz_exit0);
+    simulate_gpu_upload(&mut rt);
     assert!(!Presented::settle_with_policy(
         &mut presented,
         rt.core(),
@@ -275,6 +294,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
         }
         assert!(!Presented::runtime_idle(rt.core(), false, None));
         assert!(!check_idle_120hz(&mut rt, false).1);
+        simulate_gpu_upload(&mut rt);
         assert!(!Presented::settle_with_policy(
             &mut presented,
             rt.core(),
@@ -305,6 +325,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
     assert_eq!(rt.core().motion_wake_deadline(), None);
     assert_eq!(rt.wake_deadline(), None);
     assert!(check_idle_120hz(&mut rt, false).1);
+    simulate_gpu_upload(&mut rt);
     assert!(Presented::settle_with_policy(
         &mut presented,
         rt.core(),
