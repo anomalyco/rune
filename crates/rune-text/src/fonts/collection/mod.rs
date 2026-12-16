@@ -107,8 +107,8 @@ impl FaceInfo {
             FontStyle::Italic => (STYLE_ITALIC, 0),
             FontStyle::Oblique(None) => (STYLE_OBLIQUE_DEFAULT, 0),
             FontStyle::Oblique(Some(deg)) => {
-                let q8 = (deg.clamp(-127.0, 127.0) * 256.0).round() as i16;
-                (STYLE_OBLIQUE_ANGLE, q8)
+                let d = if deg.is_finite() { deg.clamp(-127.0, 127.0) } else { 14.0 };
+                (STYLE_OBLIQUE_ANGLE, (d * 256.0).round() as i16)
             }
         };
         let mut flags = style_bits;
@@ -141,8 +141,8 @@ impl FaceInfo {
             index,
             source_id,
             charmap_offset: charmap_index.subtable_offset,
-            weight: weight.value(),
-            width: width.ratio(),
+            weight: matching::sanitize_weight_value(weight.value()),
+            width: matching::sanitize_width_ratio(width.ratio()),
             flags,
             oblique_angle_q8,
         }
@@ -686,6 +686,7 @@ impl FontCollection {
         language: Option<Language>, family_buf: &mut Vec<FamilyId>,
         buckets: &mut Vec<(FamilyId, Attributes, u32, u32)>, faces_out: &mut Vec<FaceInfo>,
     ) {
+        let attrs = matching::sanitize_attributes(attrs);
         self.with_read(|d| {
             Self::fill_cluster_families(d, families, is_emoji, script, language, family_buf);
             for &fid in family_buf.iter() {

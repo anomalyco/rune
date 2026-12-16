@@ -6,10 +6,50 @@ use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
 use super::FaceInfo;
-use crate::fonts::locale::{Attributes, FontStyle, Synthesis};
+use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth, Synthesis};
 
 const DEFAULT_OBLIQUE_ANGLE: f32 = 14.0;
 const STACK_CAP: usize = 16;
+
+#[inline]
+pub(crate) fn sanitize_width_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() && ratio > 0.0 { ratio.clamp(0.01, 100.0) } else { FontWidth::NORMAL.ratio() }
+}
+
+#[inline]
+pub(crate) fn sanitize_weight_value(weight: f32) -> f32 {
+    if weight.is_finite() { weight.clamp(1.0, 1000.0) } else { FontWeight::NORMAL.value() }
+}
+
+/// Normalizes requested matching attributes to finite, CSS Fonts 4-bounded values.
+#[inline]
+pub(crate) fn sanitize_attributes(attrs: Attributes) -> Attributes {
+    let style = match attrs.style {
+        FontStyle::Oblique(angle) => FontStyle::Oblique(
+            angle.filter(|d| d.is_finite()).map(|d| if d == 0.0 { 0.0 } else { d.clamp(-90.0, 90.0) }),
+        ),
+        other => other,
+    };
+    Attributes {
+        width: FontWidth::from_ratio(sanitize_width_ratio(attrs.width.ratio())),
+        style,
+        weight: FontWeight::new(sanitize_weight_value(attrs.weight.value())),
+    }
+}
+
+#[inline]
+fn sanitized_range((lo, hi): (f32, f32), fallback: f32, min: f32, max: f32, positive: bool) -> (f32, f32) {
+    let a = if lo.is_finite() && (!positive || lo > 0.0) { lo.clamp(min, max) } else { fallback };
+    let b = if hi.is_finite() && (!positive || hi > 0.0) { hi.clamp(min, max) } else { fallback };
+    (a.min(b), a.max(b))
+}
+
+#[inline]
+fn sanitized_bucket(f: &FaceInfo) -> ((f32, f32), FontStyle, (f32, f32)) {
+    let w = sanitized_range(f.width_range(), sanitize_width_ratio(f.width().ratio()), 0.01, 100.0, true);
+    let wt = sanitized_range(f.weight_range(), sanitize_weight_value(f.weight().value()), 1.0, 1000.0, false);
+    (w, f.style(), wt)
+}
 
 #[derive(Clone, Copy)]
 struct Candidate {
@@ -42,13 +82,12 @@ enum CandidateBuf {
 impl CandidateBuf {
     fn from_faces(faces: &[FaceInfo]) -> Self {
         let make = |(i, f): (usize, &FaceInfo)| {
-            let (w_min, w_max) = f.width_range();
-            let (wt_min, wt_max) = f.weight_range();
+            let ((w_min, w_max), style, (wt_min, wt_max)) = sanitized_bucket(f);
             Candidate {
                 index: i,
                 width_min: (w_min * 100.0).round() as i32,
                 width_max: (w_max * 100.0).round() as i32,
-                style: f.style(),
+                style,
                 weight_min: wt_min,
                 weight_max: wt_max,
                 has_slnt: f.has_slant_axis(),
@@ -114,8 +153,9 @@ fn oblique_style(style: FontStyle) -> Option<(FontStyle, f32)> {
     }
 }
 
+#[inline]
 fn cmp_f32(a: f32, b: f32) -> Ordering {
-    a.partial_cmp(&b).unwrap_or(Ordering::Less)
+    a.total_cmp(&b)
 }
 
 /// Retains candidates matching the CSS Fonts 4 § 5.2 winning width (range containment = distance
@@ -359,6 +399,7 @@ pub(crate) fn match_face(
     attrs: Attributes,
     synthesize_style: bool,
 ) -> Option<usize> {
+    let attrs = sanitize_attributes(attrs);
     match faces.len() {
         0 => return None,
         1 => return Some(0),
@@ -383,16 +424,16 @@ pub(crate) fn visit_matching_faces<B>(
     synthesize_style: bool,
     mut visit: impl FnMut(&FaceInfo) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
+    let attrs = sanitize_attributes(attrs);
     match faces.len() {
         0 => return ControlFlow::Continue(()),
         1 => return visit(&faces[0]),
         _ => {}
     }
     let winning_bucket = if let Some(best_idx) = match_face(faces, attrs, synthesize_style) {
-        let best = &faces[best_idx];
-        let bucket = (best.width_range(), best.style(), best.weight_range());
+        let bucket = sanitized_bucket(&faces[best_idx]);
         for face in faces {
-            if (face.width_range(), face.style(), face.weight_range()) == bucket {
+            if sanitized_bucket(face) == bucket {
                 visit(face)?;
             }
         }
@@ -405,7 +446,7 @@ pub(crate) fn visit_matching_faces<B>(
         && let Some(def_idx) = match_face(faces, default_attrs, synthesize_style)
     {
         let def = &faces[def_idx];
-        let def_bucket = (def.width_range(), def.style(), def.weight_range());
+        let def_bucket = sanitized_bucket(def);
         if winning_bucket != Some(def_bucket) {
             visit(def)?;
         }
@@ -415,6 +456,7 @@ pub(crate) fn visit_matching_faces<B>(
 
 /// Computes variable-axis settings and faux bold/oblique synthesis for `face` against `attrs`.
 pub(crate) fn compute_synthesis(face: &FaceInfo, attrs: Attributes) -> Synthesis {
+    let attrs = sanitize_attributes(attrs);
     let mut synth = Synthesis::default();
     let mut len = 0usize;
     if face.has_width_axis() && face.width() != attrs.width {

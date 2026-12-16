@@ -697,10 +697,9 @@ fn for_each_matching_face_matches_matching_faces_across_60_plus_queries() {
                     }
                 }
             }
-            // NaN weight causes `match_face` to return `None` on multi-face families; must still
-            // fall back to the family's `Attributes::default()` face rather than returning empty.
+            // NaN weight sanitizes to `FontWeight::NORMAL` and visits the family's default bucket.
             let nan_attrs = Attributes::new(FontWidth::NORMAL, FontStyle::Normal, FontWeight::new(f32::NAN));
-            let expected_nan = reference_matching(col, fid, nan_attrs);
+            let expected_nan = reference_matching(col, fid, Attributes::default());
             let mut visited_nan = Vec::new();
             assert!(col.for_each_matching_face(fid, nan_attrs, |f| {
                 visited_nan.push(face_sig(f));
@@ -712,7 +711,7 @@ fn for_each_matching_face_matches_matching_faces_across_60_plus_queries() {
                 col.matching_faces(fid, nan_attrs).iter().map(face_sig).collect::<Vec<_>>(),
             );
             if fid != super::FamilyId::new(9999) {
-                assert_eq!(visited_nan.len(), 1, "NaN weight must still visit default face for {fid:?}");
+                assert!(!visited_nan.is_empty(), "NaN weight must match default bucket for {fid:?}");
             }
         }
     }
@@ -929,4 +928,64 @@ fn zero_alloc_face_walk_nfd_direct_ranking_and_mixed_script_shaping_zero_ulp_par
             assert_eq!(ga.advance.to_bits(), gb.advance.to_bits());
         }
     }
+}
+
+#[test]
+fn non_finite_attributes_match_multi_face_families_dedup_buckets_and_keep_synthesis_finite() {
+    use std::ops::ControlFlow;
+    use crate::fonts::collection::{AxisInfo, matching};
+
+    let blob = FontBlob::from_static(INTER_REG);
+    let cmap = scan::CharmapIndex { subtable_offset: 0, is_symbol: false, is_mac_roman: false };
+    let mk = |idx: u32, w: f32, st: FontStyle, wt: f32, axes: Option<Arc<[AxisInfo]>>| {
+        FaceInfo::new(blob.clone(), idx, SourceId::new(idx), FontWidth::from_ratio(w), st, FontWeight::new(wt), axes, cmap, false)
+    };
+
+    // FaceInfo::new sanitizes non-finite oblique angle (14.0), weight (400.0), and width (1.0).
+    let bad_face = mk(0, f32::NAN, FontStyle::Oblique(Some(f32::NAN)), f32::INFINITY, None);
+    assert_eq!((bad_face.width(), bad_face.weight(), bad_face.style()), (FontWidth::NORMAL, FontWeight::NORMAL, FontStyle::Oblique(Some(14.0))));
+    let clamped = mk(1, 999.0, FontStyle::Oblique(Some(-200.0)), -50.0, None);
+    assert_eq!((clamped.width(), clamped.weight(), clamped.style()), (FontWidth::from_ratio(100.0), FontWeight::new(1.0), FontStyle::Oblique(Some(-127.0))));
+    let neg_w = mk(2, -2.0, FontStyle::Oblique(Some(f32::NEG_INFINITY)), 2000.0, None);
+    assert_eq!((neg_w.width(), neg_w.weight(), neg_w.style()), (FontWidth::NORMAL, FontWeight::new(1000.0), FontStyle::Oblique(Some(14.0))));
+
+    // sanitize_attributes normalizes -0.0 oblique to +0.0 and clamps/falls back out-of-range inputs.
+    let nz = matching::sanitize_attributes(Attributes::new(FontWidth::from_ratio(0.0), FontStyle::Oblique(Some(-0.0)), FontWeight::new(0.0)));
+    assert_eq!((nz.width, nz.weight), (FontWidth::NORMAL, FontWeight::new(1.0)));
+    assert!(matches!(nz.style, FontStyle::Oblique(Some(d)) if d.to_bits() == 0));
+
+    // Corrupt/inverted axis bounds still match cleanly and keep synthesis finite on multi-face sets.
+    let axes: Arc<[AxisInfo]> = Arc::from([
+        AxisInfo { tag: *b"wdth", min: f32::NAN, default: 100.0, max: 150.0 },
+        AxisInfo { tag: *b"wght", min: 900.0, default: f32::NAN, max: 100.0 },
+        AxisInfo { tag: *b"slnt", min: -20.0, default: 0.0, max: 20.0 },
+    ]);
+    let var_face = mk(3, 1.0, FontStyle::Normal, 400.0, Some(axes));
+    let static_600 = mk(4, 1.0, FontStyle::Normal, 600.0, None);
+    let faces = [var_face.clone(), static_600, clamped];
+    let bad_attrs = [
+        Attributes::new(FontWidth::from_ratio(f32::NAN), FontStyle::Oblique(Some(f32::NAN)), FontWeight::new(f32::NAN)),
+        Attributes::new(FontWidth::from_ratio(f32::INFINITY), FontStyle::Oblique(Some(f32::INFINITY)), FontWeight::new(f32::NEG_INFINITY)),
+        Attributes::new(FontWidth::from_ratio(-1.0), FontStyle::Oblique(Some(120.0)), FontWeight::new(5000.0)),
+    ];
+    for attrs in bad_attrs {
+        assert_eq!(matching::match_face(&faces, attrs, true), Some(0));
+        let mut visited = 0usize;
+        assert!(matching::visit_matching_faces(&faces, attrs, true, |_| { visited += 1; ControlFlow::<()>::Continue(()) }).is_continue());
+        assert!(visited >= 1);
+        assert!(matching::compute_synthesis(&var_face, attrs).variation_settings().iter().all(|&(_, v)| v.is_finite()));
+    }
+    assert_eq!(matching::match_face(&[bad_face, var_face], bad_attrs[0], true), Some(0));
+
+    // populate_cluster_buckets deduplicates repeated non-finite attribute queries.
+    let mut col = FontCollection::new();
+    col.register_fonts(FontBlob::from_static(INTER_REG), None);
+    col.register_fonts(FontBlob::from_static(INTER_SEMI), None);
+    let fid = col.family_id("Inter").unwrap();
+    let (mut fam_buf, mut buckets, mut faces_out) = (Vec::new(), Vec::new(), Vec::new());
+    for attrs in [bad_attrs[0], bad_attrs[1], bad_attrs[0]] {
+        col.populate_cluster_buckets(&[fid], attrs, false, Script::from_bytes(*b"Latn"), None, &mut fam_buf, &mut buckets, &mut faces_out);
+    }
+    assert_eq!((buckets.len(), faces_out.len()), (1, 1));
+    assert_eq!(buckets[0].1, Attributes::new(FontWidth::NORMAL, FontStyle::Oblique(None), FontWeight::NORMAL));
 }
