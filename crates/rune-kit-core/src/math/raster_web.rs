@@ -3,8 +3,7 @@
 
 use std::fmt::Write as _;
 
-use skrifa::outline::{DrawSettings, OutlineGlyph, OutlinePen};
-use skrifa::prelude::{LocationRef, Size};
+use rune_font::{FontRef, GlyphId, GlyphScratch, OutlineSink};
 use wasm_bindgen::{JsCast, JsValue};
 
 use super::raster::{FontFaces, RasterBackend, walk_display_list};
@@ -17,7 +16,7 @@ struct WebPen {
     has_ops: bool,
 }
 
-impl OutlinePen for WebPen {
+impl OutlineSink for WebPen {
     fn move_to(&mut self, x: f32, y: f32) {
         self.has_ops = true;
         self.path.move_to(self.ox + f64::from(x), self.oy - f64::from(y));
@@ -237,16 +236,17 @@ struct WebBackend<'a> {
 impl RasterBackend for WebBackend<'_> {
     fn draw_glyph(
         &mut self,
-        outline: OutlineGlyph<'_>,
-        font_px: f32,
+        font: &FontRef<'_>,
+        gid: GlyphId,
+        scale: f32,
+        scratch: &mut GlyphScratch,
         ox: f32,
         oy: f32,
         rgba: [u8; 4],
     ) -> Option<()> {
         let path = web_sys::Path2d::new().ok()?;
         let mut pen = WebPen { path, ox: f64::from(ox), oy: f64::from(oy), has_ops: false };
-        let settings = DrawSettings::unhinted(Size::new(font_px), LocationRef::default());
-        if outline.draw(settings, &mut pen).is_err() {
+        if font.outline_glyph_scaled(gid, &[], scale, scratch, &mut pen).is_err() {
             return Some(());
         }
         if pen.has_ops {

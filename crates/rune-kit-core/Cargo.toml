@@ -9,6 +9,7 @@ description = "Core implementation of generic, themable components for Rune (`Ki
 procwatch = { workspace = true }
 rune = { workspace = true }
 rune-deflate = { workspace = true, default-features = false, optional = true }
+rune-font = { workspace = true, optional = true }
 rune-headless = { workspace = true }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
 rune-highlights = { workspace = true, optional = true }
@@ -17,7 +18,6 @@ rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 # Search's accent folding (`search`): NFD decomposition (shared with `rune-text`).
 rune-unicode = { workspace = true }
-skrifa = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 rune-svg = { workspace = true, optional = true }
@@ -98,7 +98,7 @@ mermaid = ["markdown", "dep:rune-mermaid"]
 math = [
     "markdown",
     "dep:rune-deflate",
-    "dep:skrifa",
+    "dep:rune-font",
     "dep:rune-svg",
     "dep:wasmi",
     "dep:js-sys",
