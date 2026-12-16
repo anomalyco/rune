@@ -294,7 +294,7 @@ fn vulkan_exports_offscreen_render_readback_forget_lifetime_and_validation() {
     assert!(rune_core::task::block_on(scope2.pop()).is_some());
     drop(bad_enc);
 }
-fn spirv_fullscreen_tri_vs() -> Vec<u32> {
+pub(super) fn spirv_fullscreen_tri_vs() -> Vec<u32> {
     const fn op(len: u32, code: u32) -> u32 { (len << 16) | code }
     vec![
         0x0723_0203, 0x0001_0000, 0, 35, 0,
@@ -825,7 +825,7 @@ fn vulkan_exports_unrelated_submit_does_not_consume_active_surface() {
         usage: TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let _ = rune_core::task::block_on(scope_bad.pop());
+    assert!(rune_core::task::block_on(scope_bad.pop()).is_some());
     let bad_view = bad_tex.create_view(&crate::types::TextureViewDescriptor::default());
     assert_eq!(bad_view, bad_view, "invalid TextureView Eq must be reflexive");
     let bad_sampler = super::resources::Sampler { raw: None };

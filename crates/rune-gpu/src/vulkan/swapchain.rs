@@ -297,51 +297,60 @@ impl VulkanSurfaceTexture {
         let wait_sems = [sem];
         let wait_stages = [vk::PipelineStageFlags::TOP_OF_PIPE];
         let dev = &self.generation.device;
-        let _sub = lock_unpoison(&dev.submit_lock);
-        if let Ok((serial, signal)) = dev.sync.prepare_submit(&dev.raw) {
-            let (mut sig_sems, mut sig_vals) = (Vec::new(), Vec::new());
-            let fence = match &signal {
-                super::sync::SubmitSignal::Timeline { semaphore, value } => {
-                    sig_sems.push(*semaphore);
-                    sig_vals.push(*value);
-                    vk::Fence::null()
+        let mut hardware_lost = false;
+        {
+            let _sub = lock_unpoison(&dev.submit_lock);
+            if let Ok((serial, signal)) = dev.sync.prepare_submit(&dev.raw) {
+                let (mut sig_sems, mut sig_vals) = (Vec::new(), Vec::new());
+                let fence = match &signal {
+                    super::sync::SubmitSignal::Timeline { semaphore, value } => {
+                        sig_sems.push(*semaphore);
+                        sig_vals.push(*value);
+                        vk::Fence::null()
+                    }
+                    super::sync::SubmitSignal::Fence { slot, .. } => slot.raw,
+                };
+                let mut tl = vk::TimelineSemaphoreSubmitInfo {
+                    signal_semaphore_value_count: sig_vals.len() as u32,
+                    p_signal_semaphore_values: sig_vals.as_ptr(),
+                    ..Default::default()
+                };
+                let mut info = vk::SubmitInfo {
+                    wait_semaphore_count: wait_sems.len() as u32,
+                    p_wait_semaphores: wait_sems.as_ptr(),
+                    p_wait_dst_stage_mask: wait_stages.as_ptr(),
+                    signal_semaphore_count: sig_sems.len() as u32,
+                    p_signal_semaphores: sig_sems.as_ptr(),
+                    ..Default::default()
+                };
+                if matches!(signal, super::sync::SubmitSignal::Timeline { .. }) {
+                    // SAFETY: `info` and `tl` have Vulkan headers and stay live across `vkQueueSubmit`.
+                    unsafe { vk::push_next(&mut info, &mut tl) };
                 }
-                super::sync::SubmitSignal::Fence { slot, .. } => slot.raw,
-            };
-            let mut tl = vk::TimelineSemaphoreSubmitInfo {
-                signal_semaphore_value_count: sig_vals.len() as u32,
-                p_signal_semaphore_values: sig_vals.as_ptr(),
-                ..Default::default()
-            };
-            let mut info = vk::SubmitInfo {
-                wait_semaphore_count: wait_sems.len() as u32,
-                p_wait_semaphores: wait_sems.as_ptr(),
-                p_wait_dst_stage_mask: wait_stages.as_ptr(),
-                signal_semaphore_count: sig_sems.len() as u32,
-                p_signal_semaphores: sig_sems.as_ptr(),
-                ..Default::default()
-            };
-            if matches!(signal, super::sync::SubmitSignal::Timeline { .. }) {
-                // SAFETY: `info` and `tl` have Vulkan headers and stay live across `vkQueueSubmit`.
-                unsafe { vk::push_next(&mut info, &mut tl) };
+                let res = {
+                    let _q = lock_unpoison(&dev.queue_lock);
+                    // SAFETY: minimal empty submit consuming signaled `acquire` semaphore.
+                    unsafe { dev.raw.queue_submit(dev.graphics_queue, &[info], fence) }
+                };
+                match res {
+                    Ok(()) => {
+                        dev.sync.commit_submit(signal, Vec::new());
+                        lock_unpoison(&self.generation.acquire_semaphores[self.acquire_sem_idx])
+                            .previously_used_serial = serial;
+                        self.generation.mark_used(serial);
+                    }
+                    Err(err) => {
+                        dev.sync.rollback_submit(signal);
+                        if err == vk::Result::ERROR_DEVICE_LOST {
+                            dev.mark_hardware_lost_locked();
+                            hardware_lost = true;
+                        }
+                    }
+                }
             }
-            let res = {
-                let _q = lock_unpoison(&dev.queue_lock);
-                // SAFETY: minimal empty submit consuming signaled `acquire` semaphore.
-                unsafe { dev.raw.queue_submit(dev.graphics_queue, &[info], fence) }
-            };
-            match res {
-                Ok(()) => {
-                    dev.sync.commit_submit(signal, Vec::new());
-                    lock_unpoison(&self.generation.acquire_semaphores[self.acquire_sem_idx])
-                        .previously_used_serial = serial;
-                    self.generation.mark_used(serial);
-                }
-                Err(err) => {
-                    dev.sync.rollback_submit(signal);
-                    if err == vk::Result::ERROR_DEVICE_LOST { dev.mark_lost(); }
-                }
-            }
+        }
+        if hardware_lost {
+            dev.notify_hardware_lost();
         }
         self.acquire_consumed = true;
     }

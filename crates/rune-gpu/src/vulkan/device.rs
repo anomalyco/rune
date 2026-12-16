@@ -5,7 +5,7 @@
 use core::ffi::{CStr, c_char};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use super::vk_ffi as vk;
 
@@ -96,6 +96,8 @@ pub struct VulkanDeviceShared {
     pub has_independent_blend: bool,
     pub has_descriptor_indexing: bool,
     pub has_descriptor_binding_partially_bound: bool,
+    pub has_extended_usage: bool,
+    pub has_image_format_list: bool,
 
     hardware_lost: AtomicBool,
     error_gen: AtomicU64,
@@ -114,6 +116,7 @@ pub struct VulkanDeviceShared {
     pub(crate) command_pools: CommandPoolRecycler,
     pub(crate) descriptor_arena: DescriptorArena,
     pub(crate) upload_ring: UploadRing,
+    pub(crate) pending_init_textures: Mutex<Vec<Weak<VulkanTextureInner>>>,
     pub(crate) sync: VulkanSync,
 }
 
@@ -156,6 +159,7 @@ impl VulkanDeviceShared {
 
 impl Drop for VulkanDeviceShared {
     fn drop(&mut self) {
+        lock_unpoison(&self.pending_init_textures).clear();
         if !self.sync.shutdown(self) {
             // Non-device-loss idle wait failure: conservatively leak the parent `VkInstance` ref
             // and skip destroying child pools/allocations/`VkDevice` while live children may run.
@@ -317,6 +321,9 @@ impl VulkanDevice {
             has_independent_blend: enabled_v10.independent_blend == vk::TRUE,
             has_descriptor_indexing: has_indexing,
             has_descriptor_binding_partially_bound: has_partially_bound,
+            has_extended_usage: dev_ver >= vk::API_VERSION_1_1,
+            has_image_format_list: dev_ver >= vk::API_VERSION_1_2
+                || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
             features: {
                 let mut f = adapter.features();
                 if !(enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
@@ -341,6 +348,7 @@ impl VulkanDevice {
             command_pools: CommandPoolRecycler::default(),
             descriptor_arena: DescriptorArena::new(),
             upload_ring: UploadRing::new(),
+            pending_init_textures: Mutex::new(Vec::new()),
             sync,
         });
 
@@ -395,34 +403,56 @@ impl VulkanDevice {
     }
 
     pub fn create_texture(&self, desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>) -> Result<VulkanTexture, VulkanError> {
+        super::texture::validate_texture_desc(&self.shared, desc)?;
+        let vk_format = super::texture_format_to_vk(desc.format);
+        let mut vk_view_formats = vec![vk_format];
+        let mut has_distinct_alias = false;
+        for &vf in desc.view_formats {
+            if vf != desc.format { has_distinct_alias = true; }
+            let vkf = super::texture_format_to_vk(vf);
+            if !vk_view_formats.contains(&vkf) { vk_view_formats.push(vkf); }
+        }
         let mut flags = vk::ImageCreateFlags::empty();
-        if !desc.view_formats.is_empty() { flags |= vk::ImageCreateFlags::MUTABLE_FORMAT; }
-        // P2-2: `CUBE_COMPATIBLE` requires square 2D images with >= 6 array layers.
+        if has_distinct_alias {
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+            if self.shared.has_extended_usage { flags |= vk::ImageCreateFlags::EXTENDED_USAGE; }
+        }
+        // P2-2: `CUBE_COMPATIBLE` requires single-sampled square 2D images with >= 6 array layers.
         if desc.dimension == TextureDimension::D2
+            && desc.sample_count == 1
             && desc.size.width == desc.size.height
             && desc.size.depth_or_array_layers >= 6
         {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
-        let array_layers = if desc.dimension == TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers.max(1) };
-        let depth = if desc.dimension == TextureDimension::D3 { desc.size.depth_or_array_layers.max(1) } else { 1 };
-        let mip_levels = desc.mip_level_count.max(1);
-        let info = vk::ImageCreateInfo {
+        let array_layers = if desc.dimension == TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
+        let depth = if desc.dimension == TextureDimension::D3 { desc.size.depth_or_array_layers } else { 1 };
+        let mip_levels = desc.mip_level_count;
+        let mut info = vk::ImageCreateInfo {
             flags,
             image_type: super::texture_dim_to_vk(desc.dimension),
-            format: super::texture_format_to_vk(desc.format),
-            extent: vk::Extent3D { width: desc.size.width.max(1), height: desc.size.height.max(1), depth },
+            format: vk_format,
+            extent: vk::Extent3D { width: desc.size.width, height: desc.size.height, depth },
             mip_levels,
             array_layers,
             samples: super::sample_count_to_vk(desc.sample_count),
             tiling: vk::ImageTiling::OPTIMAL,
-            usage: super::texture_usage_to_vk(desc.usage, desc.format),
+            usage: super::texture_usage_to_vk(desc.usage, desc.format) | vk::ImageUsageFlags::TRANSFER_DST,
             sharing_mode: vk::SharingMode::EXCLUSIVE,
             initial_layout: vk::ImageLayout::UNDEFINED,
             ..Default::default()
         };
+        let mut format_list = vk::ImageFormatListCreateInfo {
+            view_format_count: vk_view_formats.len() as u32,
+            p_view_formats: vk_view_formats.as_ptr(),
+            ..Default::default()
+        };
+        if has_distinct_alias && self.shared.has_image_format_list {
+            // SAFETY: `info` and `format_list` have Vulkan headers and stay live across `vkCreateImage`.
+            unsafe { vk::push_next(&mut info, &mut format_list) };
+        }
 
-        // SAFETY: `info` has valid dimensions, format, and usage flags.
+        // SAFETY: `info` and any chained `format_list` have valid dimensions, format, and usage flags.
         let raw = unsafe { self.shared.raw.create_image(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateImage", e))?;
         // SAFETY: `raw` is a live `VkImage` on `self.shared.raw`.
@@ -445,8 +475,9 @@ impl VulkanDevice {
             return Err(VulkanError::from_vk("vkBindImageMemory", err));
         }
 
+        let init_state = super::state_for_layout(super::texture::initial_texture_layout(desc.usage));
         let subresources = (mip_levels as usize).saturating_mul(array_layers as usize).max(1);
-        Ok(VulkanTexture {
+        let tex = VulkanTexture {
             inner: Arc::new(VulkanTextureInner {
                 shared: Arc::clone(&self.shared),
                 raw,
@@ -455,15 +486,18 @@ impl VulkanDevice {
                 extent: desc.size,
                 mip_level_count: mip_levels,
                 array_layer_count: array_layers,
-                sample_count: desc.sample_count.max(1),
+                sample_count: desc.sample_count,
                 dimension: desc.dimension,
                 usage: desc.usage,
+                view_formats: Arc::from(desc.view_formats),
                 view_components: vk::ComponentMapping::default(),
-                subresource_states: Mutex::new(vec![ImageAccessState::UNDEFINED; subresources]),
+                subresource_states: Mutex::new(vec![init_state; subresources]),
                 last_used_serial: AtomicU64::new(0),
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
-        })
+        };
+        lock_unpoison(&self.shared.pending_init_textures).push(Arc::downgrade(&tex.inner));
+        Ok(tex)
     }
 
     /// Wraps an external `VkImage` (dmabuf / `AHardwareBuffer`) with identity component swizzle.
@@ -535,6 +569,7 @@ impl VulkanDevice {
                 sample_count: desc.sample_count.max(1),
                 dimension: desc.dimension,
                 usage: desc.usage,
+                view_formats: Arc::from(desc.view_formats),
                 view_components,
                 subresource_states: Mutex::new(vec![init_state; subresources]),
                 last_used_serial: AtomicU64::new(0),
@@ -677,7 +712,14 @@ impl VulkanDevice {
                 }
             }
             PollType::Wait { submission_index, timeout } => {
-                let target = submission_index.unwrap_or_else(|| self.shared.sync.last_submitted_serial());
+                let last = self.shared.sync.last_submitted_serial();
+                let target = match submission_index {
+                    Some(req) if req > last => {
+                        return Err(VulkanError::WrongSubmissionIndex { requested: req, last });
+                    }
+                    Some(req) => req,
+                    None => last,
+                };
                 if self.shared.sync.wait_for_serial(&self.shared, target, timeout)? {
                     Ok(PollStatus::WaitSucceeded)
                 } else {

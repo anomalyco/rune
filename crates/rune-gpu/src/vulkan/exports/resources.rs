@@ -28,7 +28,10 @@ use super::command::{BindingResource, BufferBinding};
 pub(super) fn report_vk_error(hub: &ErrorHub, err: &VulkanError) {
     match err {
         VulkanError::OutOfMemory => hub.report_oom(err.to_string()),
-        VulkanError::InvalidArgument(_) | VulkanError::Unsupported(_) | VulkanError::BufferMapped => {
+        VulkanError::InvalidArgument(_)
+        | VulkanError::Unsupported(_)
+        | VulkanError::BufferMapped
+        | VulkanError::WrongSubmissionIndex { .. } => {
             hub.report_validation(err.to_string())
         }
         VulkanError::DeviceLost => {

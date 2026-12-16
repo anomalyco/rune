@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use super::vk_ffi as vk;
 
 use crate::types::{
-    Extent3d, Label, Origin3d, TexelCopyTextureInfo, TextureAspect, TextureDimension,
-    TextureFormat, TextureUsages, TextureViewDescriptor, TextureViewDimension,
+    Extent3d, Features, Label, Origin3d, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureFormatFeatureFlags, TextureUsages,
+    TextureViewDescriptor, TextureViewDimension,
 };
 
 use super::allocator::VulkanAllocation;
@@ -24,6 +25,192 @@ pub enum TextureMemoryKind {
     Swapchain,
 }
 
+/// Returns the layout every newly created owned texture transitions to after lazy zero-init.
+#[must_use]
+pub(crate) fn initial_texture_layout(usage: TextureUsages) -> vk::ImageLayout {
+    if usage.contains(TextureUsages::TEXTURE_BINDING) {
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    } else if usage.contains(TextureUsages::STORAGE_BINDING) {
+        vk::ImageLayout::GENERAL
+    } else {
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL
+    }
+}
+
+/// Validates a `TextureDescriptor` against WebGPU rules and device capabilities.
+pub(crate) fn validate_texture_desc(
+    shared: &VulkanDeviceShared,
+    desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>,
+) -> Result<(), VulkanError> {
+    if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
+        return Err(VulkanError::InvalidArgument("texture extent dimensions must be non-zero"));
+    }
+    match desc.dimension {
+        TextureDimension::D1 => {
+            if desc.size.width > shared.limits.max_texture_dimension_1d
+                || desc.size.height != 1
+                || desc.size.depth_or_array_layers != 1
+            {
+                return Err(VulkanError::InvalidArgument("invalid 1D texture extent"));
+            }
+        }
+        TextureDimension::D2 => {
+            if desc.size.width > shared.limits.max_texture_dimension_2d
+                || desc.size.height > shared.limits.max_texture_dimension_2d
+                || desc.size.depth_or_array_layers > shared.limits.max_texture_array_layers
+            {
+                return Err(VulkanError::InvalidArgument("2D texture extent exceeds device limits"));
+            }
+        }
+        TextureDimension::D3 => {
+            let max_3d = shared.limits.max_texture_dimension_3d;
+            if desc.size.width > max_3d
+                || desc.size.height > max_3d
+                || desc.size.depth_or_array_layers > max_3d
+            {
+                return Err(VulkanError::InvalidArgument("3D texture extent exceeds device limits"));
+            }
+        }
+    }
+    let max_mips = desc.size.max_mips(desc.dimension);
+    if desc.mip_level_count == 0 || desc.mip_level_count > max_mips {
+        return Err(VulkanError::InvalidArgument("texture mip_level_count out of range"));
+    }
+    if desc.usage.is_empty() {
+        return Err(VulkanError::InvalidArgument("texture usage must not be empty"));
+    }
+    if !TextureUsages::all().contains(desc.usage) {
+        return Err(VulkanError::InvalidArgument("texture usage contains unknown bits"));
+    }
+    if desc.format.is_compressed() {
+        validate_compressed_texture_desc(shared.features, desc)?;
+    }
+    validate_sample_count(shared, desc)?;
+    for &vf in desc.view_formats {
+        if vf.remove_srgb_suffix() != desc.format.remove_srgb_suffix() {
+            return Err(VulkanError::InvalidArgument(
+                "texture view_format is incompatible with texture format",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_compressed_texture_desc(
+    features: Features,
+    desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>,
+) -> Result<(), VulkanError> {
+    let required = desc.format.required_features();
+    if required.is_empty() || !features.contains(required) {
+        return Err(VulkanError::Unsupported("compressed texture format feature is not enabled"));
+    }
+    match desc.dimension {
+        TextureDimension::D2 => {}
+        TextureDimension::D3 => {
+            let sliced = if desc.format.is_bcn() {
+                Some(Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
+            } else if desc.format.is_astc() {
+                Some(Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D)
+            } else {
+                None
+            };
+            if sliced.is_none_or(|f| !features.contains(f)) {
+                return Err(VulkanError::InvalidArgument(
+                    "compressed texture format does not support D3",
+                ));
+            }
+        }
+        TextureDimension::D1 => {
+            return Err(VulkanError::InvalidArgument(
+                "compressed texture format does not support D1",
+            ));
+        }
+    }
+    let allowed = TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING;
+    if !(desc.usage - allowed).is_empty() {
+        return Err(VulkanError::InvalidArgument(
+            "compressed texture usage must be a subset of COPY_SRC | COPY_DST | TEXTURE_BINDING",
+        ));
+    }
+    let (bw, bh) = desc.format.block_dimensions();
+    if !desc.size.width.is_multiple_of(bw) || !desc.size.height.is_multiple_of(bh) {
+        return Err(VulkanError::InvalidArgument(
+            "compressed texture extent must be a multiple of block dimensions",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_sample_count(
+    shared: &VulkanDeviceShared,
+    desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>,
+) -> Result<(), VulkanError> {
+    if desc.sample_count != 1 && desc.sample_count != 4 {
+        return Err(VulkanError::InvalidArgument("texture sample_count must be 1 or 4"));
+    }
+    if desc.sample_count == 1 {
+        return Ok(());
+    }
+    if desc.dimension != TextureDimension::D2
+        || desc.mip_level_count != 1
+        || desc.size.depth_or_array_layers != 1
+        || !desc.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+        || desc.usage.intersects(TextureUsages::STORAGE_BINDING | TextureUsages::STORAGE_ATOMIC)
+        || desc.format.is_compressed()
+    {
+        return Err(VulkanError::InvalidArgument(
+            "multisampled texture must be 2D, 1 mip, 1 layer, uncompressed, with RENDER_ATTACHMENT and no STORAGE_BINDING",
+        ));
+    }
+    let fmt_flags = desc
+        .format
+        .guaranteed_format_features(
+            shared.features | Features::DEPTH32FLOAT_STENCIL8 | Features::TEXTURE_FORMAT_16BIT_NORM,
+        )
+        .flags;
+    if !fmt_flags.contains(TextureFormatFeatureFlags::MULTISAMPLE_X4) {
+        return Err(VulkanError::InvalidArgument("texture format does not support multisampling"));
+    }
+    let sample = super::sample_count_to_vk(desc.sample_count);
+    if !device_supports_sample_count(shared, desc, sample) {
+        return Err(VulkanError::Unsupported(
+            "device does not support requested sample_count for texture",
+        ));
+    }
+    Ok(())
+}
+
+fn device_supports_sample_count(
+    shared: &VulkanDeviceShared,
+    desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>,
+    sample: vk::SampleCountFlags,
+) -> bool {
+    if !shared.instance.raw.has_props2() {
+        return true;
+    }
+    let info = vk::PhysicalDeviceImageFormatInfo2 {
+        format: super::texture_format_to_vk(desc.format),
+        ty: super::texture_dim_to_vk(desc.dimension),
+        tiling: vk::ImageTiling::OPTIMAL,
+        usage: super::texture_usage_to_vk(desc.usage, desc.format) | vk::ImageUsageFlags::TRANSFER_DST,
+        flags: vk::ImageCreateFlags::empty(),
+        ..Default::default()
+    };
+    let mut props = vk::ImageFormatProperties2::default();
+    // SAFETY: `info` and `props` are stack-allocated with valid Vulkan headers.
+    match unsafe {
+        shared.instance.raw.get_physical_device_image_format_properties2(
+            shared.physical_device,
+            &info,
+            &mut props,
+        )
+    } {
+        Ok(()) => props.image_format_properties.sample_counts.contains(sample),
+        Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT) => true,
+        Err(_) => false,
+    }
+}
+
 pub(crate) struct VulkanTextureInner {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pub(crate) raw: vk::Image,
@@ -35,6 +222,7 @@ pub(crate) struct VulkanTextureInner {
     pub(crate) sample_count: u32,
     pub(crate) dimension: TextureDimension,
     pub(crate) usage: TextureUsages,
+    pub(crate) view_formats: Arc<[TextureFormat]>,
     pub(crate) view_components: vk::ComponentMapping,
     pub(crate) subresource_states: Mutex<Vec<ImageAccessState>>,
     pub(crate) last_used_serial: AtomicU64,
@@ -130,22 +318,121 @@ impl VulkanTexture {
     }
 
     pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> Result<VulkanTextureView, VulkanError> {
-        let format = desc.format.unwrap_or(self.inner.format);
-        let dim = desc.dimension.unwrap_or(match self.inner.dimension {
+        let view_usage = desc.usage.unwrap_or(self.inner.usage);
+        if view_usage.is_empty()
+            || !TextureUsages::all().contains(view_usage)
+            || !self.inner.usage.contains(view_usage)
+        {
+            return Err(VulkanError::InvalidArgument(
+                "texture view usage must be a non-empty subset of texture usage",
+            ));
+        }
+        let default_format = self
+            .inner
+            .format
+            .aspect_specific_format(desc.aspect)
+            .ok_or(VulkanError::InvalidArgument("texture view aspect is invalid for texture format"))?;
+        let format = desc.format.unwrap_or(default_format);
+        if format != default_format {
+            let color_alias = desc.aspect == TextureAspect::All
+                && !self.inner.format.is_depth_stencil_format()
+                && !self.inner.format.is_multi_planar_format()
+                && self.inner.view_formats.contains(&format)
+                && format.remove_srgb_suffix() == self.inner.format.remove_srgb_suffix();
+            if !color_alias {
+                return Err(VulkanError::InvalidArgument(
+                    "texture view format must match texture format or declared view_formats",
+                ));
+            }
+        }
+        if format.is_srgb()
+            && view_usage.intersects(TextureUsages::STORAGE_BINDING | TextureUsages::STORAGE_ATOMIC)
+        {
+            return Err(VulkanError::InvalidArgument(
+                "sRGB texture view does not support storage usage",
+            ));
+        }
+        if desc.mip_level_count == Some(0) {
+            return Err(VulkanError::InvalidArgument("texture view mip_level_count must be > 0"));
+        }
+        if desc.array_layer_count == Some(0) {
+            return Err(VulkanError::InvalidArgument("texture view array_layer_count must be > 0"));
+        }
+        let view_dim = desc.dimension.unwrap_or(match self.inner.dimension {
             TextureDimension::D1 => TextureViewDimension::D1,
             TextureDimension::D2 if self.inner.array_layer_count > 1 => TextureViewDimension::D2Array,
             TextureDimension::D2 => TextureViewDimension::D2,
             TextureDimension::D3 => TextureViewDimension::D3,
         });
-        let level_count = desc.mip_level_count.unwrap_or(self.inner.mip_level_count.saturating_sub(desc.base_mip_level)).max(1);
-        let layer_count = desc.array_layer_count.unwrap_or(self.inner.array_layer_count.saturating_sub(desc.base_array_layer)).max(1);
-        let info = vk::ImageViewCreateInfo {
+        if view_dim.compatible_texture_dimension() != self.inner.dimension {
+            return Err(VulkanError::InvalidArgument(
+                "texture view dimension is incompatible with texture dimension",
+            ));
+        }
+        if desc.base_mip_level >= self.inner.mip_level_count {
+            return Err(VulkanError::InvalidArgument("texture view base_mip_level out of bounds"));
+        }
+        let level_count = desc.mip_level_count.unwrap_or(self.inner.mip_level_count - desc.base_mip_level);
+        if desc.base_mip_level.checked_add(level_count).is_none_or(|end| end > self.inner.mip_level_count) {
+            return Err(VulkanError::InvalidArgument("texture view mip range out of bounds"));
+        }
+        if desc.base_array_layer >= self.inner.array_layer_count {
+            return Err(VulkanError::InvalidArgument("texture view base_array_layer out of bounds"));
+        }
+        let remaining_layers = self.inner.array_layer_count - desc.base_array_layer;
+        let layer_count = desc.array_layer_count.unwrap_or(match view_dim {
+            TextureViewDimension::D1 | TextureViewDimension::D2 | TextureViewDimension::D3 => 1,
+            TextureViewDimension::Cube => 6,
+            TextureViewDimension::D2Array | TextureViewDimension::CubeArray => remaining_layers,
+        });
+        if desc.base_array_layer.checked_add(layer_count).is_none_or(|end| end > self.inner.array_layer_count) {
+            return Err(VulkanError::InvalidArgument("texture view array layer range out of bounds"));
+        }
+        let is_square = self.inner.extent.width == self.inner.extent.height;
+        match view_dim {
+            TextureViewDimension::D1 | TextureViewDimension::D2 | TextureViewDimension::D3 => {
+                if layer_count != 1 {
+                    return Err(VulkanError::InvalidArgument(
+                        "non-array texture view must have array_layer_count == 1",
+                    ));
+                }
+            }
+            TextureViewDimension::D2Array => {}
+            TextureViewDimension::Cube => {
+                if layer_count != 6 || !is_square {
+                    return Err(VulkanError::InvalidArgument(
+                        "cube texture view requires square texture and array_layer_count == 6",
+                    ));
+                }
+            }
+            TextureViewDimension::CubeArray => {
+                if !layer_count.is_multiple_of(6) || !is_square {
+                    return Err(VulkanError::InvalidArgument(
+                        "cube array texture view requires square texture and array_layer_count multiple of 6",
+                    ));
+                }
+            }
+        }
+        if self.inner.sample_count > 1 && view_dim != TextureViewDimension::D2 {
+            return Err(VulkanError::InvalidArgument(
+                "multisampled texture view must have dimension D2",
+            ));
+        }
+
+        let vk_format = if self.inner.format.is_combined_depth_stencil_format()
+            && matches!(desc.aspect, TextureAspect::DepthOnly | TextureAspect::StencilOnly)
+        {
+            super::texture_format_to_vk(self.inner.format)
+        } else {
+            super::texture_format_to_vk(format)
+        };
+        let mut info = vk::ImageViewCreateInfo {
             image: self.inner.raw,
-            view_type: super::texture_view_dim_to_vk(dim),
-            format: super::texture_format_to_vk(format),
+            view_type: super::texture_view_dim_to_vk(view_dim),
+            format: vk_format,
             components: self.inner.view_components,
             subresource_range: vk::ImageSubresourceRange {
-                aspect_mask: super::texture_aspect_flags(format, desc.aspect),
+                aspect_mask: super::texture_aspect_flags(self.inner.format, desc.aspect),
                 base_mip_level: desc.base_mip_level,
                 level_count,
                 base_array_layer: desc.base_array_layer,
@@ -153,6 +440,18 @@ impl VulkanTexture {
             },
             ..Default::default()
         };
+        let vk_view_usage = super::texture_usage_to_vk(view_usage, self.inner.format);
+        let mut usage_info = vk::ImageViewUsageCreateInfo {
+            usage: vk_view_usage,
+            ..Default::default()
+        };
+        if self.inner.shared.has_extended_usage
+            && view_usage != self.inner.usage
+            && !vk_view_usage.is_empty()
+        {
+            // SAFETY: `info` and `usage_info` have Vulkan headers and stay live across `vkCreateImageView`.
+            unsafe { vk::push_next(&mut info, &mut usage_info) };
+        }
         // SAFETY: `self.inner.raw` is kept alive by the view's `Arc`.
         let raw = unsafe { self.inner.shared.raw.create_image_view(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateImageView", e))?;
