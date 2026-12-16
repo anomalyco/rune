@@ -23,7 +23,16 @@ export const DEFAULT_BUDGETS = Object.freeze({
 
 const SPLIT_SUBMODULE_RE = /\bweb_split::(settings|dashboard|shared)::/;
 const CALLER_STUB_RE = /\bweb_split::(?:settings::load_settings|dashboard::load_dashboard)\b/g;
-const CHUNK_FILE_RE = /^[a-z0-9][a-z0-9_-]*\.[0-9a-f]{12}\.wasm$/;
+const UNTAGGED_CHUNK_FILE_RE = /^[a-z0-9][a-z0-9_-]*\.[0-9a-f]{12}\.wasm$/;
+
+function chunkFileMatches(file, expectedName, expectedChunkTag) {
+    if (typeof file !== 'string') return false;
+    if (expectedChunkTag) {
+        const prefix = `${expectedName}.${expectedChunkTag}.`;
+        return file.startsWith(prefix) && /^[0-9a-f]{12}\.wasm$/.test(file.slice(prefix.length));
+    }
+    return UNTAGGED_CHUNK_FILE_RE.test(file) && file.startsWith(`${expectedName}.`);
+}
 
 function sha256Hex(bytes) {
     return createHash('sha256').update(bytes).digest('hex');
@@ -84,6 +93,10 @@ export function verifySplitBuild(dir, options = {}) {
         expectedChunks = ['dashboard', 'settings'],
         requireShared = true,
         requireLoader = false,
+        requireUnstampedLoader = false,
+        manifestFile = 'split-manifest.json',
+        expectedMainFile = 'app_bg.wasm',
+        expectedChunkTag = null,
         checkBudgets = !expectNames,
         maxMainRawBytes = DEFAULT_BUDGETS.maxMainRawBytes,
         maxMainBrotliBytes = DEFAULT_BUDGETS.maxMainBrotliBytes,
@@ -91,48 +104,66 @@ export function verifySplitBuild(dir, options = {}) {
     } = options;
 
     const errors = [];
-    const manifestPath = join(dir, 'split-manifest.json');
+    const manifestPath = join(dir, manifestFile);
     if (!existsSync(manifestPath)) {
-        return { ok: false, errors: [`missing split-manifest.json in ${dir}`], manifest: null, summary: null };
+        return { ok: false, errors: [`missing ${manifestFile} in ${dir}`], manifest: null, summary: null };
     }
 
     let manifest;
     try {
         manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
     } catch (err) {
-        return { ok: false, errors: [`invalid split-manifest.json: ${err.message}`], manifest: null, summary: null };
+        return { ok: false, errors: [`invalid ${manifestFile}: ${err.message}`], manifest: null, summary: null };
     }
 
     if (typeof manifest.build_id !== 'string' || !/^[0-9a-f]{16}$/.test(manifest.build_id)) {
         errors.push(`invalid manifest.build_id: ${JSON.stringify(manifest.build_id)}`);
     }
-    if (requireLoader && !existsSync(join(dir, 'chunk-loader.js'))) {
-        errors.push('missing chunk-loader.js in split build output');
+    if (expectedChunkTag !== null) {
+        if (manifest.chunk_tag !== expectedChunkTag) {
+            errors.push(`expected manifest.chunk_tag === ${JSON.stringify(expectedChunkTag)}, got ${JSON.stringify(manifest.chunk_tag)}`);
+        }
+    } else if (manifest.chunk_tag !== undefined && manifest.chunk_tag !== null) {
+        errors.push(`unexpected manifest.chunk_tag on untagged variant: ${JSON.stringify(manifest.chunk_tag)}`);
+    }
+    if (requireLoader) {
+        const loaderPath = join(dir, 'chunk-loader.js');
+        if (!existsSync(loaderPath)) {
+            errors.push('missing chunk-loader.js in split build output');
+        } else {
+            const loaderSrc = readFileSync(loaderPath, 'utf8');
+            const manifestDecl = loaderSrc.match(/const\s+SPLIT_MANIFEST\s*=\s*([^\n;]+)/);
+            if (manifestDecl && manifestDecl[1].trim() !== 'null') {
+                errors.push('chunk-loader.js must remain unstamped (const SPLIT_MANIFEST = null;)');
+            } else if (requireUnstampedLoader && (!manifestDecl || manifestDecl[1].trim() !== 'null')) {
+                errors.push('chunk-loader.js is missing unstamped `const SPLIT_MANIFEST = null;` declaration');
+            }
+        }
     }
 
     const mainMeta = manifest.main;
-    if (!mainMeta || mainMeta.file !== 'app_bg.wasm') {
-        errors.push(`expected manifest.main.file === "app_bg.wasm", got ${JSON.stringify(mainMeta?.file)}`);
+    if (!mainMeta || mainMeta.file !== expectedMainFile) {
+        errors.push(`expected manifest.main.file === ${JSON.stringify(expectedMainFile)}, got ${JSON.stringify(mainMeta?.file)}`);
     }
-    const mainArt = readArtifact(dir, mainMeta?.file ?? 'app_bg.wasm', 'main', errors);
+    const mainArt = readArtifact(dir, mainMeta?.file ?? expectedMainFile, 'main', errors);
     let mainBrotliBytes = null;
     if (mainArt) {
         if (mainMeta?.sha256 && mainMeta.sha256 !== mainArt.sha256) {
             errors.push(`main sha256 mismatch: manifest=${mainMeta.sha256}, disk=${mainArt.sha256}`);
         }
         if (!hasCustomSection(mainArt.parsed, 'rune_build_id')) {
-            errors.push('app_bg.wasm is missing rune_build_id custom section');
+            errors.push(`${expectedMainFile} is missing rune_build_id custom section`);
         }
         if (expectNames && !mainArt.parsed.hasNameSection) {
-            errors.push('app_bg.wasm is missing expected `name` custom section (--names build)');
+            errors.push(`${expectedMainFile} is missing expected \`name\` custom section (--names build)`);
         }
         if (!expectNames && mainArt.parsed.hasNameSection) {
-            errors.push('app_bg.wasm retained `name` custom section in stripped release build');
+            errors.push(`${expectedMainFile} retained \`name\` custom section in stripped release build`);
         }
         if (typeof mainMeta?.raw_bytes === 'number' && mainMeta.raw_bytes !== mainArt.bytes.length) {
             errors.push(`main raw_bytes mismatch: manifest=${mainMeta.raw_bytes}, disk=${mainArt.bytes.length}`);
         }
-        const brFilePath = join(dir, `${mainMeta?.file ?? 'app_bg.wasm'}.br`);
+        const brFilePath = join(dir, `${mainMeta?.file ?? expectedMainFile}.br`);
         mainBrotliBytes = existsSync(brFilePath)
             ? readFileSync(brFilePath).length
             : measureBrotli(mainArt.bytes);
@@ -140,16 +171,16 @@ export function verifySplitBuild(dir, options = {}) {
             if (!Number.isFinite(maxMainRawBytes) || maxMainRawBytes <= 0) {
                 errors.push(`invalid maxMainRawBytes ceiling: ${String(maxMainRawBytes)}`);
             } else if (!Number.isFinite(mainArt.bytes.length) || mainArt.bytes.length <= 0) {
-                errors.push('app_bg.wasm raw size could not be measured (fail-closed budget check)');
+                errors.push(`${expectedMainFile} raw size could not be measured (fail-closed budget check)`);
             } else if (mainArt.bytes.length > maxMainRawBytes) {
-                errors.push(`app_bg.wasm raw size ${mainArt.bytes.length} exceeds ceiling ${maxMainRawBytes}`);
+                errors.push(`${expectedMainFile} raw size ${mainArt.bytes.length} exceeds ceiling ${maxMainRawBytes}`);
             }
             if (!Number.isFinite(maxMainBrotliBytes) || maxMainBrotliBytes <= 0) {
                 errors.push(`invalid maxMainBrotliBytes ceiling: ${String(maxMainBrotliBytes)}`);
             } else if (!Number.isFinite(mainBrotliBytes) || mainBrotliBytes <= 0) {
-                errors.push('app_bg.wasm brotli size could not be measured (fail-closed budget check)');
+                errors.push(`${expectedMainFile} brotli size could not be measured (fail-closed budget check)`);
             } else if (mainBrotliBytes > maxMainBrotliBytes) {
-                errors.push(`app_bg.wasm brotli size ${mainBrotliBytes} exceeds ceiling ${maxMainBrotliBytes}`);
+                errors.push(`${expectedMainFile} brotli size ${mainBrotliBytes} exceeds ceiling ${maxMainBrotliBytes}`);
             }
         }
         if (expectNames) {
@@ -158,7 +189,7 @@ export function verifySplitBuild(dir, options = {}) {
                 .filter((name) => SPLIT_SUBMODULE_RE.test(name) && !isSplitCallerStub(name));
             if (leaked.length > 0) {
                 errors.push(
-                    `app_bg.wasm leaked ${leaked.length} split-chunk symbol(s): ${leaked.slice(0, 6).join(', ')}`,
+                    `${expectedMainFile} leaked ${leaked.length} split-chunk symbol(s): ${leaked.slice(0, 6).join(', ')}`,
                 );
             }
         }
@@ -169,7 +200,7 @@ export function verifySplitBuild(dir, options = {}) {
         if (!manifest.shared || manifest.shared.name !== 'shared') {
             errors.push('manifest.shared is missing (expected auto-extracted shared chunk)');
         } else {
-            if (!CHUNK_FILE_RE.test(manifest.shared.file)) {
+            if (!chunkFileMatches(manifest.shared.file, 'shared', expectedChunkTag)) {
                 errors.push(`shared chunk filename is not content-addressed: ${manifest.shared.file}`);
             }
             sharedArt = readArtifact(dir, manifest.shared.file, 'shared', errors);
@@ -212,7 +243,7 @@ export function verifySplitBuild(dir, options = {}) {
             errors.push(`manifest.chunks is missing expected chunk "${name}"`);
             continue;
         }
-        if (!CHUNK_FILE_RE.test(meta.file) || !meta.file.startsWith(`${name}.`)) {
+        if (!chunkFileMatches(meta.file, name, expectedChunkTag)) {
             errors.push(`chunk "${name}" filename is not content-addressed: ${meta.file}`);
         }
         if (!Array.isArray(meta.split_points) || meta.split_points.length === 0) {
@@ -271,10 +302,94 @@ export function verifySplitBuild(dir, options = {}) {
  * Verifies two independent `--split` build directories produced 100% byte-identical manifests,
  * build IDs, filenames, hashes, and `.wasm` binaries.
  */
-export function verifyDeterminism(dirA, dirB) {
+/**
+ * Verifies a `--split --dual-gpu` build directory containing both the slim WebGPU split build
+ * (`app_bg.wasm` + `split-manifest.json`) and the tagged WebGL2 fallback split build
+ * (`app-webgl_bg.wasm` + `split-manifest-webgl.json`), one unstamped `chunk-loader.js`,
+ * `loader.js` with stamped split `BUILD_VERSIONS`, matching logical chunk sets, and non-colliding
+ * chunk filenames across variants.
+ */
+export function verifyDualSplitBuild(dir, options = {}) {
     const errors = [];
-    const manTextA = readFileSync(join(dirA, 'split-manifest.json'), 'utf8');
-    const manTextB = readFileSync(join(dirB, 'split-manifest.json'), 'utf8');
+    const webgpu = verifySplitBuild(dir, {
+        ...options,
+        manifestFile: 'split-manifest.json',
+        expectedMainFile: 'app_bg.wasm',
+        expectedChunkTag: null,
+        requireLoader: true,
+        requireUnstampedLoader: true,
+    });
+    for (const e of webgpu.errors) errors.push(`[webgpu] ${e}`);
+
+    const webgl = verifySplitBuild(dir, {
+        ...options,
+        manifestFile: 'split-manifest-webgl.json',
+        expectedMainFile: 'app-webgl_bg.wasm',
+        expectedChunkTag: 'webgl',
+        requireLoader: false,
+    });
+    for (const e of webgl.errors) errors.push(`[webgl] ${e}`);
+
+    const loaderPath = join(dir, 'loader.js');
+    if (!existsSync(loaderPath)) {
+        errors.push('missing loader.js in dual-GPU split build output');
+    } else {
+        const loaderSrc = readFileSync(loaderPath, 'utf8');
+        const match = loaderSrc.match(/const\s+BUILD_VERSIONS\s*=\s*(\{[\s\S]*?\});/);
+        if (!match) {
+            errors.push('loader.js is missing stamped BUILD_VERSIONS object');
+        } else {
+            try {
+                const versions = JSON.parse(match[1]);
+                if (!versions.chunkLoader || typeof versions.chunkLoader !== 'string') {
+                    errors.push('loader.js BUILD_VERSIONS is missing chunkLoader hash');
+                }
+                if (!versions.webgpu?.manifest || typeof versions.webgpu.manifest !== 'string') {
+                    errors.push('loader.js BUILD_VERSIONS.webgpu is missing manifest hash');
+                }
+                if (!versions.webgl?.manifest || typeof versions.webgl.manifest !== 'string') {
+                    errors.push('loader.js BUILD_VERSIONS.webgl is missing manifest hash');
+                }
+            } catch (err) {
+                errors.push(`loader.js BUILD_VERSIONS is not valid JSON: ${err.message}`);
+            }
+        }
+    }
+
+    if (webgpu.manifest && webgl.manifest) {
+        const gpuNames = (webgpu.manifest.chunks ?? []).map((c) => c.name).sort();
+        const glNames = (webgl.manifest.chunks ?? []).map((c) => c.name).sort();
+        if (JSON.stringify(gpuNames) !== JSON.stringify(glNames)) {
+            errors.push(
+                `logical chunk sets differ across variants: webgpu=${JSON.stringify(gpuNames)} !== webgl=${JSON.stringify(glNames)}`,
+            );
+        }
+        if (webgpu.manifest.build_id === webgl.manifest.build_id) {
+            errors.push(`webgpu and webgl variants must have distinct build_id values (both ${webgpu.manifest.build_id})`);
+        }
+        const gpuFiles = new Set([
+            webgpu.manifest.shared?.file,
+            ...(webgpu.manifest.chunks ?? []).map((c) => c.file),
+        ].filter(Boolean));
+        const glFiles = [
+            webgl.manifest.shared?.file,
+            ...(webgl.manifest.chunks ?? []).map((c) => c.file),
+        ].filter(Boolean);
+        for (const f of glFiles) {
+            if (gpuFiles.has(f)) {
+                errors.push(`chunk filename collision between webgpu and webgl variants: ${f}`);
+            }
+        }
+    }
+
+    return { ok: errors.length === 0, errors, webgpu, webgl };
+}
+
+export function verifyDeterminism(dirA, dirB, options = {}) {
+    const manifestFile = options.manifestFile ?? 'split-manifest.json';
+    const errors = [];
+    const manTextA = readFileSync(join(dirA, manifestFile), 'utf8');
+    const manTextB = readFileSync(join(dirB, manifestFile), 'utf8');
     const manA = JSON.parse(manTextA);
     const manB = JSON.parse(manTextB);
 
@@ -282,7 +397,7 @@ export function verifyDeterminism(dirA, dirB) {
         errors.push(`build_id drift across identical builds: ${manA.build_id} !== ${manB.build_id}`);
     }
     if (manTextA !== manTextB) {
-        errors.push('split-manifest.json bytes differ across identical builds');
+        errors.push(`${manifestFile} bytes differ across identical builds`);
     }
 
     const filesA = [manA.main?.file, manA.shared?.file, ...(manA.chunks ?? []).map((c) => c.file)].filter(Boolean);
@@ -315,6 +430,7 @@ function parseCliArgs(argv) {
     const opts = {
         pkg: 'web-split',
         outRoot: null,
+        dualGpu: false,
         skipRegression: false,
         keepTmp: false,
         maxMainRawBytes: DEFAULT_BUDGETS.maxMainRawBytes,
@@ -326,6 +442,7 @@ function parseCliArgs(argv) {
         if (a === '-h' || a === '--help') opts.help = true;
         else if (a === '--package') opts.pkg = argv[++i];
         else if (a === '--out-root') opts.outRoot = argv[++i];
+        else if (a === '--dual-gpu') opts.dualGpu = true;
         else if (a === '--skip-regression') opts.skipRegression = true;
         else if (a === '--keep-tmp') opts.keepTmp = true;
         else if (a === '--max-main-raw') opts.maxMainRawBytes = Number(argv[++i]);
@@ -338,44 +455,49 @@ function parseCliArgs(argv) {
 function runCli() {
     const opts = parseCliArgs(process.argv.slice(2));
     if (opts.help) {
-        console.log('Usage: node scripts/check-web-split.mjs [--package web-split] [--out-root DIR] [--skip-regression] [--keep-tmp] [--max-main-raw BYTES] [--max-main-brotli BYTES]');
+        console.log('Usage: node scripts/check-web-split.mjs [--package web-split] [--dual-gpu] [--out-root DIR] [--skip-regression] [--keep-tmp] [--max-main-raw BYTES] [--max-main-brotli BYTES]');
         return;
     }
 
     const workRoot = opts.outRoot ? resolve(opts.outRoot) : mkdtempSync(join(tmpdir(), 'rune-check-web-split-'));
     const ownTmp = !opts.outRoot;
+    const baseExtra = opts.dualGpu ? ['--dual-gpu'] : [];
+    const verify = (dir, verifyOpts) => (opts.dualGpu
+        ? verifyDualSplitBuild(dir, verifyOpts)
+        : verifySplitBuild(dir, { ...verifyOpts, requireLoader: true, requireUnstampedLoader: true }));
     try {
         const dirA = join(workRoot, 'stripped-a');
         const dirB = join(workRoot, 'stripped-b');
         const namedDir = join(workRoot, 'named');
         const regDir = join(workRoot, 'planted-regression');
 
-        console.log(`[check-web-split] 1/3 deterministic stripped builds (${opts.pkg})...`);
-        runWebBuild(opts.pkg, [], dirA);
-        runWebBuild(opts.pkg, [], dirB);
+        console.log(`[check-web-split] 1/3 deterministic stripped builds (${opts.pkg}${opts.dualGpu ? ' --dual-gpu' : ''})...`);
+        runWebBuild(opts.pkg, baseExtra, dirA);
+        runWebBuild(opts.pkg, baseExtra, dirB);
 
-        const checkA = verifySplitBuild(dirA, {
+        const checkA = verify(dirA, {
             expectNames: false,
-            requireLoader: true,
             maxMainRawBytes: opts.maxMainRawBytes,
             maxMainBrotliBytes: opts.maxMainBrotliBytes,
         });
         if (!checkA.ok) throw new Error(`stripped build A failed:\n- ${checkA.errors.join('\n- ')}`);
-        const checkB = verifySplitBuild(dirB, {
+        const checkB = verify(dirB, {
             expectNames: false,
-            requireLoader: true,
             maxMainRawBytes: opts.maxMainRawBytes,
             maxMainBrotliBytes: opts.maxMainBrotliBytes,
         });
         if (!checkB.ok) throw new Error(`stripped build B failed:\n- ${checkB.errors.join('\n- ')}`);
         const det = verifyDeterminism(dirA, dirB);
         if (!det.ok) throw new Error(`determinism check failed:\n- ${det.errors.join('\n- ')}`);
+        if (opts.dualGpu) {
+            const detGl = verifyDeterminism(dirA, dirB, { manifestFile: 'split-manifest-webgl.json' });
+            if (!detGl.ok) throw new Error(`webgl determinism check failed:\n- ${detGl.errors.join('\n- ')}`);
+        }
 
-        console.log(`[check-web-split] 2/3 named symbol-ownership build (${opts.pkg} --names)...`);
-        runWebBuild(opts.pkg, ['--names'], namedDir);
-        const named = verifySplitBuild(namedDir, {
+        console.log(`[check-web-split] 2/3 named symbol-ownership build (${opts.pkg} --names${opts.dualGpu ? ' --dual-gpu' : ''})...`);
+        runWebBuild(opts.pkg, [...baseExtra, '--names'], namedDir);
+        const named = verify(namedDir, {
             expectNames: true,
-            requireLoader: true,
             checkBudgets: false,
         });
         if (!named.ok) throw new Error(`named symbol-ownership check failed:\n- ${named.errors.join('\n- ')}`);
@@ -386,6 +508,7 @@ function runCli() {
             const reg = verifySplitBuild(regDir, {
                 expectNames: true,
                 requireLoader: true,
+                requireUnstampedLoader: true,
                 checkBudgets: false,
             });
             const caughtLeak = !reg.ok && reg.errors.some((e) => e.includes('app_bg.wasm leaked'));
@@ -396,8 +519,12 @@ function runCli() {
             }
         }
 
+        const primarySummary = opts.dualGpu ? checkA.webgpu.summary : checkA.summary;
+        const extraMsg = opts.dualGpu
+            ? ` webgl_build_id=${checkA.webgl.summary.buildId} webgl_raw=${checkA.webgl.summary.mainRawBytes}`
+            : '';
         console.log(
-            `[check-web-split] PASS build_id=${checkA.summary.buildId} main_raw=${checkA.summary.mainRawBytes} main_brotli=${checkA.summary.mainBrotliBytes} shared=${checkA.summary.sharedFile}`,
+            `[check-web-split] PASS build_id=${primarySummary.buildId} main_raw=${primarySummary.mainRawBytes} main_brotli=${primarySummary.mainBrotliBytes} shared=${primarySummary.sharedFile}${extraMsg}`,
         );
     } finally {
         if (ownTmp && !opts.keepTmp) {

@@ -246,7 +246,7 @@ fn plan_hold_layout_collapses(
     scene: &Scene,
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    flying: &[(NodeId, MRect)],
+    flying: &super::flying::FlyingIndex,
     reduced_motion: bool,
     nodes: &[Node],
     old_nodes: &[Node],
@@ -269,7 +269,7 @@ fn plan_hold_layout_collapses(
         if old.is_moved_stub() || !old.in_flow() || node_index.contains_key(&old.id) || !scene.contains(old.id) {
             continue;
         }
-        if !flying.is_empty() && flying.iter().any(|f| f.0 == old.id) {
+        if flying.contains(old.id) {
             continue;
         }
         let Some(old_parent_idx) = old.parent() else { continue };

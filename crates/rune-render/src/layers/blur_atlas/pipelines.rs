@@ -10,6 +10,7 @@ use super::{
 };
 
 /// Lazily compiled pipelines for batched blur passes and atlas compositing.
+#[derive(Clone)]
 pub struct BlurAtlasPipelines {
     blur_bind_layout: rune_gpu::BindGroupLayout,
     blur_pipeline_layout: rune_gpu::PipelineLayout,
@@ -220,6 +221,11 @@ impl BlurAtlasPipelines {
     #[inline]
     pub fn get_composite(&self, format: rune_gpu::TextureFormat) -> Option<&rune_gpu::RenderPipeline> {
         self.composite_entries.iter().find(|(f, _)| *f == format).map(|(_, p)| p)
+    }
+
+    #[inline]
+    pub(crate) fn pipeline_count(&self) -> usize {
+        self.blur_entries.len() + self.composite_entries.len()
     }
 }
 pub(super) const BLUR_QUAD_ATTRS: [rune_gpu::VertexAttribute; 5] = [

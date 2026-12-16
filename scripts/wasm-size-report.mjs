@@ -253,7 +253,7 @@ function demangleV0Rust(raw) {
     const parsed = parsePath(0, 0);
     if (parsed && parsed.text) return parsed.text;
 
-    const crateMatch = body.match(/C(?:s[0-9a-zA-Z]*_)?(?:u)?(\d+)_?([A-Za-z_][A-Za-z0-9_]*)/);
+    const crateMatch = body.match(/C(?:s[0-9a-zA-Z]*_)?(?:u)?([1-9]\d*)_?([A-Za-z_][A-Za-z0-9_]*)/);
     if (crateMatch) {
         const len = Number.parseInt(crateMatch[1], 10);
         const ident = crateMatch[2].slice(0, len);
@@ -262,18 +262,149 @@ function demangleV0Rust(raw) {
     return null;
 }
 
-export function demangleRustSymbol(raw) {
-    if (!raw) return '<unnamed>';
-    return demangleLegacyRust(raw) ?? demangleV0Rust(raw) ?? raw.replace(/::h[0-9a-f]{16}$/, '');
+const V0_CRATE_DISAMBIGUATOR_RE = /([A-Za-z_][A-Za-z0-9_]*)\[[0-9a-f]{1,16}\](?=::)/g;
+const TYPE_PREFIX_RE = /^(?:#\[splat\]\s+|&(?:'[A-Za-z0-9_]+\s+)?(?:mut\s+)?|\*(?:const|mut)\s+|(?:dyn|impl)\s+|for<[^>]*>\s+|[\[(]\s*)+/;
+
+function matchCharLiteralEnd(s, i) {
+    if (i + 2 >= s.length) return -1;
+    if (s[i + 1] === '\\') {
+        const next = s[i + 2];
+        if (next === 'x') {
+            if (i + 5 < s.length && /^[0-9a-fA-F]{2}$/.test(s.slice(i + 3, i + 5)) && s[i + 5] === "'") {
+                return i + 5;
+            }
+            return -1;
+        }
+        if (next === 'u' && s[i + 3] === '{') {
+            const closeBrace = s.indexOf('}', i + 4);
+            if (closeBrace > i + 4 && closeBrace - (i + 4) <= 8 && s[closeBrace + 1] === "'") {
+                return closeBrace + 1;
+            }
+            return -1;
+        }
+        return i + 3 < s.length && s[i + 3] === "'" ? i + 3 : -1;
+    }
+    if (s[i + 1] === "'") return -1;
+    const cp = s.codePointAt(i + 1);
+    const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+    return i + 1 + step < s.length && s[i + 1 + step] === "'" ? i + 1 + step : -1;
 }
 
-function firstCrateFromTypeExpr(expr) {
-    const cleaned = expr
-        .trim()
-        .replace(/^(?:&(?:'[a-zA-Z0-9_]+\s+)?(?:mut\s+)?|\*(?:const|mut)\s+|dyn\s+|impl\s+|[\[(])+/, '')
-        .trim();
+function stripV0CrateDisambiguators(s) {
+    if (!s.includes('[')) return s;
+    if (!s.includes('"') && !s.includes("'")) {
+        return s.replace(V0_CRATE_DISAMBIGUATOR_RE, '$1');
+    }
+    let out = '';
+    let segStart = 0;
+    let i = 0;
+    while (i < s.length) {
+        const ch = s[i];
+        if (ch === '"') {
+            if (i > segStart) out += s.slice(segStart, i).replace(V0_CRATE_DISAMBIGUATOR_RE, '$1');
+            const litStart = i;
+            i++;
+            while (i < s.length) {
+                if (s[i] === '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (s[i] === '"') {
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            out += s.slice(litStart, i);
+            segStart = i;
+            continue;
+        }
+        if (ch === "'") {
+            const end = matchCharLiteralEnd(s, i);
+            if (end > i) {
+                if (i > segStart) out += s.slice(segStart, i).replace(V0_CRATE_DISAMBIGUATOR_RE, '$1');
+                out += s.slice(i, end + 1);
+                i = end + 1;
+                segStart = i;
+                continue;
+            }
+        }
+        i++;
+    }
+    if (segStart < s.length) {
+        out += s.slice(segStart).replace(V0_CRATE_DISAMBIGUATOR_RE, '$1');
+    }
+    return out;
+}
+
+export function demangleRustSymbol(raw) {
+    if (!raw) return '<unnamed>';
+    const demangled = demangleLegacyRust(raw) ?? demangleV0Rust(raw) ?? raw.replace(/::h[0-9a-f]{16}$/, '');
+    return stripV0CrateDisambiguators(demangled);
+}
+
+function findMatchingAngle(s) {
+    if (!s.startsWith('<')) return null;
+    let depth = 0;
+    let topAsIdx = -1;
+    for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (ch === '"') {
+            i++;
+            while (i < s.length) {
+                if (s[i] === '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (s[i] === '"') break;
+                i++;
+            }
+            continue;
+        }
+        if (ch === "'") {
+            const end = matchCharLiteralEnd(s, i);
+            if (end > i) {
+                i = end;
+                continue;
+            }
+        }
+        if (ch === '<') {
+            depth++;
+        } else if (ch === '>' && (i === 0 || s[i - 1] !== '-')) {
+            depth--;
+            if (depth === 0) {
+                return { closeIdx: i, topAsIdx };
+            }
+        } else if (depth === 1 && topAsIdx < 0 && s.startsWith(' as ', i)) {
+            topAsIdx = i;
+        }
+    }
+    return null;
+}
+
+function firstCrateFromTypeExpr(expr, depth = 0) {
+    if (depth > 8) return null;
+    const cleaned = expr.trim().replace(TYPE_PREFIX_RE, '').trim();
+    if (cleaned.startsWith('<')) {
+        return extractCrateFromAngle(cleaned, depth + 1);
+    }
     const match = cleaned.match(/^([A-Za-z_][A-Za-z0-9_]*)::/);
     return match ? match[1] : null;
+}
+
+function extractCrateFromAngle(s, depth = 0) {
+    if (depth > 8) return null;
+    const matched = findMatchingAngle(s);
+    if (!matched || matched.closeIdx <= 1) return null;
+    const { closeIdx, topAsIdx } = matched;
+    if (topAsIdx > 1) {
+        const lhs = firstCrateFromTypeExpr(s.slice(1, topAsIdx), depth);
+        if (lhs) return lhs;
+        const rhs = firstCrateFromTypeExpr(s.slice(topAsIdx + 4, closeIdx), depth);
+        if (rhs) return rhs;
+        return null;
+    }
+    return firstCrateFromTypeExpr(s.slice(1, closeIdx), depth);
 }
 
 export function extractCrateName(symbol) {
@@ -281,31 +412,8 @@ export function extractCrateName(symbol) {
     const name = demangleRustSymbol(symbol);
 
     if (name.startsWith('<')) {
-        let depth = 0;
-        let closeIdx = -1;
-        let topAsIdx = -1;
-        for (let i = 0; i < name.length; i++) {
-            const ch = name[i];
-            if (ch === '<') depth++;
-            else if (ch === '>') {
-                depth--;
-                if (depth === 0) { closeIdx = i; break; }
-            } else if (depth === 1 && name.startsWith(' as ', i)) {
-                topAsIdx = i;
-            }
-        }
-        if (closeIdx > 1) {
-            const inside = name.slice(1, closeIdx);
-            if (topAsIdx > 1) {
-                const lhs = firstCrateFromTypeExpr(inside.slice(0, topAsIdx - 1));
-                if (lhs) return lhs;
-                const rhs = firstCrateFromTypeExpr(inside.slice(topAsIdx + 3));
-                if (rhs) return rhs;
-            } else {
-                const lhs = firstCrateFromTypeExpr(inside);
-                if (lhs) return lhs;
-            }
-        }
+        const fromAngle = extractCrateFromAngle(name, 0);
+        if (fromAngle) return fromAngle;
     }
 
     const pathMatch = name.match(/^([A-Za-z_][A-Za-z0-9_]*)::/);
@@ -661,6 +769,9 @@ export function formatTextReport(report, options = {}) {
             lines.push(`  ${fmtInt(fn.bytes).padStart(10)} ${fmtPct(fn.share).padStart(7)}  ${fn.name}`);
         }
     }
+    if (report.webgl) {
+        lines.push('', formatTextReport(report.webgl, { twiggy: null }));
+    }
     return lines.join('\n');
 }
 
@@ -679,6 +790,7 @@ function tryRunTwiggy(wasmPath, topN = 15) {
 function runCli(argv) {
     let stripIn = null, stripOut = null, brotliPath = null, brotliStrip = false;
     let wasmPath = null, namedPath = null, manifestPath = null, autoManifest = true;
+    let webglWasmPath = null, webglNamedPath = null, webglManifestPath = null;
     let json = false, topN = 20, useTwiggy = true;
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
@@ -691,6 +803,9 @@ function runCli(argv) {
         else if (arg === '--wasm') wasmPath = argv[++i];
         else if (arg === '--named') namedPath = argv[++i];
         else if (arg === '--manifest' || arg === '--split-manifest') manifestPath = argv[++i];
+        else if (arg === '--webgl-wasm') webglWasmPath = argv[++i];
+        else if (arg === '--webgl-named') webglNamedPath = argv[++i];
+        else if (arg === '--webgl-manifest') webglManifestPath = argv[++i];
         else if (arg === '--no-manifest') autoManifest = false;
         else if (arg === '--json') json = true;
         else if (arg === '--top') topN = Math.max(1, Number.parseInt(argv[++i], 10) || 20);
@@ -714,7 +829,7 @@ function runCli(argv) {
         return;
     }
     if (!wasmPath) {
-        console.error('usage: wasm-size-report.mjs --wasm FILE [--named FILE] [--manifest FILE] [--json] [--top N]');
+        console.error('usage: wasm-size-report.mjs --wasm FILE [--named FILE] [--manifest FILE] [--webgl-wasm FILE] [--webgl-manifest FILE] [--json] [--top N]');
         process.exit(2);
     }
 
@@ -729,6 +844,21 @@ function runCli(argv) {
     }
     if (effectiveManifest) {
         report.split = analyzeSplitManifest(effectiveManifest, report);
+    }
+    if (webglWasmPath) {
+        const glShipped = new Uint8Array(readFileSync(webglWasmPath));
+        const effGlNamed = webglNamedPath || webglWasmPath;
+        const glNamed = effGlNamed === webglWasmPath ? glShipped : new Uint8Array(readFileSync(effGlNamed));
+        const glReport = analyzeWasm(glShipped, glNamed, { file: webglWasmPath, topCrates: topN, topFuncs: Math.min(topN, 15) });
+        let effGlManifest = webglManifestPath;
+        if (!effGlManifest && autoManifest) {
+            const sibling = join(dirname(webglWasmPath), 'split-manifest-webgl.json');
+            if (existsSync(sibling)) effGlManifest = sibling;
+        }
+        if (effGlManifest) {
+            glReport.split = analyzeSplitManifest(effGlManifest, glReport);
+        }
+        report.webgl = glReport;
     }
     const twiggy = useTwiggy ? tryRunTwiggy(effectiveNamedPath, Math.min(topN, 15)) : null;
 

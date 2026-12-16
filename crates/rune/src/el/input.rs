@@ -450,7 +450,7 @@ impl El {
         on: bool,
         f: impl Fn(&mut S, bool, &mut Tx) + 'static,
     ) -> Self {
-        self.handlers.on_spellcheck =
+        rune_render::layers::register_layer_effects(); self.handlers.on_spellcheck =
             Some((on, Rc::new(move |s, on, tx| f(downcast::<S>(s), on, tx))));
         self
     }
@@ -544,7 +544,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        if let Some(input) = self
+        rune_render::layers::register_layer_effects(); if let Some(input) = self
             .cold
             .get_mut_if_some()
             .and_then(|c| c.input.as_deref_mut())
@@ -565,7 +565,7 @@ impl El {
     /// Runs existing-first, reborrowing state across layers and meeting [`Tx::live_only`] /
     /// [`Tx::local_only`] flags. Zero extra `Rc` indirection when empty.
     pub fn chain_on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        if let Some(input) = self
+        rune_render::layers::register_layer_effects(); if let Some(input) = self
             .cold
             .get_mut_if_some()
             .and_then(|c| c.input.as_deref_mut())

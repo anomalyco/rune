@@ -31,6 +31,7 @@ pub use dt_field::DateTimeField;
 pub use dt_state::DateTimeFieldState;
 pub use keys::picker_key_event;
 pub use labels::{DateLabels, DayLabelFormatter, GridLabelFormatter, MonthTitleFormatter};
+pub use rune::locale::{DateLocaleData, DateLocaleSource, NameWidth};
 pub use machine::{
     DateSegment, DateTimeSegment, PickerButtonState, SegmentEditEffect, SegmentEditEvent,
     SegmentEditPhase, SegmentState, TimeSegment, TimeSeparator, date_segments, date_time_segments,
@@ -64,3 +65,7 @@ mod range_tests;
 #[cfg(test)]
 #[path = "locale_paste_tests.rs"]
 mod locale_paste_tests;
+
+#[cfg(test)]
+#[path = "locale_labels_tests.rs"]
+mod locale_labels_tests;

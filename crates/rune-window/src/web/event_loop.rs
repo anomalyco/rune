@@ -684,6 +684,7 @@ impl<T: 'static> RunnerInner<T> {
         }
         if let Some(ev) = initial { self.core.events.borrow_mut().push_front(ev); }
         let active = self.active_loop();
+        let _turn_clock = rune_core::time::enter_turn_clock();
         let taken_app = self.app.borrow_mut().take();
         if let Some(mut app) = taken_app {
             app.new_events(&active, cause);
@@ -691,9 +692,13 @@ impl<T: 'static> RunnerInner<T> {
             self.drain_destroyed_windows(app.as_mut(), &active);
 
             let redraws = std::mem::take(&mut *self.core.redraw_pending.borrow_mut());
-            for window_id in redraws {
-                app.window_event(&active, window_id, WindowEvent::RedrawRequested);
-                self.drain_queued(app.as_mut(), &active);
+            if !redraws.is_empty() {
+                rune_core::time::refresh_turn_clock();
+                for window_id in redraws {
+                    app.window_event(&active, window_id, WindowEvent::RedrawRequested);
+                    self.drain_queued(app.as_mut(), &active);
+                }
+                rune_core::time::refresh_turn_clock();
             }
             self.drain_destroyed_windows(app.as_mut(), &active);
 
@@ -728,9 +733,9 @@ impl<T: 'static> RunnerInner<T> {
                     });
                     RunningPhase::Poll(timeout)
                 }
-                ControlFlow::Wait => RunningPhase::Wait { start: rune_core::time::now() },
+                ControlFlow::Wait => RunningPhase::Wait { start: rune_core::time::turn_now() },
                 ControlFlow::WaitUntil(end) => {
-                    let start = rune_core::time::now();
+                    let start = rune_core::time::refresh_turn_clock();
                     let delay_ms = end.checked_duration_since(start).map_or(0, |d| d.as_millis().min(i32::MAX as u128) as i32);
                     let weak = Rc::downgrade(self);
                     let timeout = TimeoutRequest::new(self.core.window.clone(), delay_ms, move || {

@@ -151,10 +151,12 @@ impl IslandManager {
                         shared_gpu.device.clone(),
                         shared_gpu.queue.clone(),
                     );
-                    let (gpu_slot, gpu_proxy, features, shared_core, control) = (
+                    let (gpu_slot, gpu_proxy, features, srgb_blend, prewarm_effects, shared_core, control) = (
                         pending_gpu.clone(),
                         proxy.clone(),
                         pending.compositor_features,
+                        pending.srgb_blend,
+                        pending.prewarm_effects,
                         pending.shared.clone(),
                         pending.control.clone(),
                     );
@@ -181,7 +183,34 @@ impl IslandManager {
                                     gpu_proxy.send_event(Wake::Islands).ok();
                                     return;
                                 }
-                                share_webgpu_canvas(instance, adapter, device, queue, profile, &gpu_canvas)
+                                match share_webgpu_canvas(instance, adapter, device, queue, profile, &gpu_canvas) {
+                                    Ok(mut ready) => {
+                                        if !prewarm_effects.is_empty()
+                                            && let Some(format) = super::super::pipelines::surface_render_format(
+                                                &ready.gpu,
+                                                &ready.surface,
+                                                srgb_blend,
+                                            )
+                                            && let Ok(renderer) =
+                                                crate::render::Renderer::try_new(&ready.gpu.device, format)
+                                        {
+                                            let ctx = renderer.core.web_effect_warm_context();
+                                            let bg_device = ready.gpu.device.clone();
+                                            let bg_shared = shared_core.clone();
+                                            wasm_bindgen_futures::spawn_local(async move {
+                                                super::super::pipelines::warm_effects_after_core(
+                                                    bg_device,
+                                                    ctx,
+                                                    prewarm_effects,
+                                                    bg_shared,
+                                                );
+                                            });
+                                            ready.renderer = Some(renderer);
+                                        }
+                                        Ok(ready)
+                                    }
+                                    Err(err) => Err(err),
+                                }
                             }
                             Err(why) => {
                                 let summary = super::super::health::summary(&device);
@@ -227,11 +256,12 @@ impl IslandManager {
                         gpu_proxy.send_event(Wake::Islands).ok();
                     });
                 } else {
-                    let (gpu_slot, gpu_proxy, features, srgb_blend, shared_core, control) = (
+                    let (gpu_slot, gpu_proxy, features, srgb_blend, prewarm_effects, shared_core, control) = (
                         pending_gpu.clone(),
                         proxy.clone(),
                         pending.compositor_features,
                         pending.srgb_blend,
+                        pending.prewarm_effects,
                         pending.shared.clone(),
                         pending.control.clone(),
                     );
@@ -243,7 +273,7 @@ impl IslandManager {
                                 let renderer = if backend == rune_gpu::Backend::BrowserWebGpu
                                     && let Some(format) = super::super::pipelines::surface_render_format(&gpu, &surface, srgb_blend)
                                 {
-                                    let warmed = super::super::pipelines::warm(&gpu.device, format).await;
+                                    let warmed = super::super::pipelines::warm(&gpu.device, format, prewarm_effects, &shared_core).await;
                                     if warmed.is_some() {
                                         crate::marks::mark("web.gpu.warmed");
                                     }

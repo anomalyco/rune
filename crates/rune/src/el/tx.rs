@@ -39,8 +39,8 @@ pub(crate) use commit::{Commit, MotionSource};
 pub(crate) use elements::GpuResourcesRead;
 pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
 pub(crate) use pick::{
-    AnchorReadFn, ElementsReadFn, FrameDamageReadFn, LayoutReadFn, PickFn, PickRead, PickStackFn,
-    PresentedReadFn, ScrollOffsetReadFn, TextHitFn, TextLineFn, TextOffsetFn,
+    ElementsReadFn, FrameDamageReadFn, LayoutReadFn,
+    PickRead, PresentedReadFn,
 };
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub(crate) use keymap::{KeymapSnapshot, KeymapTxOp};

@@ -465,15 +465,7 @@ define_class!(
         #[unsafe(method_id(accessibilityAttributeValue:))]
         fn accessibility_attribute_value(&self, attr: &NSString) -> Option<Retained<NSString>> {
             self.resolve(|node| {
-                if attr == ns_string!("AXBrailleLabel") && node.has_braille_label() {
-                    return node.braille_label().map(NSString::from_str);
-                } else if attr == ns_string!("AXBrailleRoleDescription")
-                    && node.has_braille_role_description()
-                {
-                    return node.braille_role_description().map(NSString::from_str);
-                } else if attr == ns_string!("AXDOMIdentifier") && node.has_html_id() {
-                    return node.html_id().map(NSString::from_str);
-                } else if attr == ns_string!("AXARIACurrent") {
+                if attr == ns_string!("AXARIACurrent") {
                     return aria_current_str(node).map(NSString::from_str);
                 }
                 None

@@ -384,6 +384,7 @@ fn on_system_settings_change(
     let refresh_theme = message == WM_SETTINGCHANGE && should_refresh_color_policy_area(area_utf16);
     if message == WM_SETTINGCHANGE {
         crate::platform::scroll_bars::notify_wm_setting_change();
+        crate::runtime::invalidate_windows_wheel_spi_cache();
         super::touch_input::on_wm_setting_change(hwnd as HWND, area_utf16);
     }
     #[cfg(feature = "windows-system-material")]

@@ -430,48 +430,45 @@ impl RuntimeCore {
         if kind == CommitKind::Remount {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
-                let boundary_env = commit::remount::RemountBoundaryEnv {
-                    selection_paths: this.remount_selection_paths(&selection),
-                    has_focus_or_ime_pending: this.kbd.focus_request.is_some()
-                        || this.kbd.pending_virtual_focus.is_some()
-                        || this.edit.caret_follow
-                        || this.edit.caret_follow_check.is_some()
-                        || this.edit.app_ime_owner.is_some(),
-                    has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
-                    above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
-                    has_active_live_sizes: this.frame.live_size_springs
-                        || !this.frame.live_size_patches.is_empty(),
-                    spine_motion_scrolls: this.remount_spine_motion_scrolls(),
-                    #[cfg(test)]
-                    force_full_solve: this.commit.reuse.force_full_remount_solve,
-                    #[cfg(test)]
-                    inject_mid_pass_epoch_bump: std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump),
+                let build_boundary_env = |this: &mut RuntimeCore, inject_bump: bool| {
+                    let _ = inject_bump;
+                    commit::remount::RemountBoundaryEnv {
+                        selection_paths: this.remount_selection_paths(&selection),
+                        has_focus_or_ime_pending: this.kbd.focus_request.is_some()
+                            || this.kbd.pending_virtual_focus.is_some()
+                            || this.edit.caret_follow
+                            || this.edit.caret_follow_check.is_some()
+                            || this.edit.app_ime_owner.is_some(),
+                        has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
+                        above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
+                        has_active_live_sizes: this.frame.live_size_springs
+                            || !this.frame.live_size_patches.is_empty(),
+                        spine_motion_scrolls: this.remount_spine_motion_scrolls(),
+                        #[cfg(test)]
+                        force_full_solve: this.commit.reuse.force_full_remount_solve,
+                        #[cfg(test)]
+                        inject_mid_pass_epoch_bump: if inject_bump {
+                            std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump)
+                        } else {
+                            false
+                        },
+                    }
                 };
                 let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
-                let retry_env = (!full_virtual_window).then(|| {
-                    #[cfg(test)]
-                    let mut env = boundary_env.clone();
-                    #[cfg(not(test))]
-                    let env = boundary_env.clone();
-                    #[cfg(test)]
-                    { env.inject_mid_pass_epoch_bump = false; }
-                    env
-                });
+                let can_retry = !full_virtual_window;
+                let boundary_env = build_boundary_env(this, true);
                 let (m, text) = this.reused_measurement(app, true);
                 let outcome = match m.remount_virtuals_pass(
                     text,
                     boundary_env,
                     full_virtual_window,
-                    retry_env.is_some(),
+                    can_retry,
                     false,
                 ) {
-                    commit::remount::RemountOutcome::Retry => {
-                        if let Some(env) = retry_env {
-                            let (m, text) = this.reused_measurement(app, true);
-                            m.remount_virtuals_pass(text, env, true, false, true)
-                        } else {
-                            commit::remount::RemountOutcome::Retry
-                        }
+                    commit::remount::RemountOutcome::Retry if can_retry => {
+                        let retry_env = build_boundary_env(this, false);
+                        let (m, text) = this.reused_measurement(app, true);
+                        m.remount_virtuals_pass(text, retry_env, true, false, true)
                     }
                     other => other,
                 };

@@ -1,0 +1,1 @@
+- Unified `LayoutStore` slot reconciliation between `sync_node_hinted` and `splice_parked_node`, cached Windows `SPI_GETWHEELSCROLLLINES` / `SPI_GETWHEELSCROLLCHARS` queries, eliminated `O(N)` tree scans and heap allocations across scroll, sticky, anchor, and commit hot paths, and avoided eager `RemountBoundaryEnv` cloning on virtual-scroll remounts.

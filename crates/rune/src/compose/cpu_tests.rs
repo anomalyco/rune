@@ -8,7 +8,7 @@ use std::sync::{
 
 use super::*;
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
-use crate::{App, AppSpec, Color, CpuFirst, Cx, El, Env, Runtime, effect, el};
+use crate::{App, AppSpec, Color, CpuFirst, Cx, Env, Runtime, effect, el};
 
 const MARK_BG: u32 = 101;
 const MARK_GPU_ONLY: u32 = 202;

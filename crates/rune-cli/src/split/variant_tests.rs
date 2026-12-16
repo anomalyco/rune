@@ -1,0 +1,362 @@
+//! Unit tests for per-variant `--chunk-tag` splitting, manifest serialization, and finalization.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use wasmparser::Validator;
+
+use crate::args::{Command, help_text, parse};
+use crate::split::abi::{SPLIT_POINTS_SECTION, is_valid_build_id};
+use crate::split::emit::{read_build_id, strip_build_id_section};
+use crate::split::manifest::{
+    SplitManifest, chunk_filename_with_tag, finalize_manifest_dir, finalize_manifest_dir_with_tag,
+    validate_chunk_tag,
+};
+use crate::split::patch::{
+    encode_uleb128_u32_padded5, write_custom_section, write_section, write_sleb128_i64, write_str,
+    write_uleb128_u32,
+};
+use crate::split::{
+    SPLIT_HELP, SplitArgs, SplitMode, split_wasm_bytes, split_wasm_bytes_with_tag,
+    split_wasm_file_with_tag,
+};
+
+static VARIANT_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = VARIANT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rune-cli-split-variant-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn svec(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn push_body(
+    sec_code: &mut Vec<u8>,
+    relocs: &mut Vec<(u8, u32, u32, Option<i32>)>,
+    body: &[u8],
+    local_relocs: &[(u8, usize, u32, Option<i32>)],
+) {
+    write_uleb128_u32(body.len() as u32, sec_code);
+    let base = sec_code.len();
+    sec_code.extend_from_slice(body);
+    for &(ty, off, sym, addend) in local_relocs {
+        relocs.push((ty, (base + off) as u32, sym, addend));
+    }
+}
+
+fn encode_reloc_section(target_ord: u32, entries: &[(u8, u32, u32, Option<i32>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_uleb128_u32(target_ord, &mut out);
+    write_uleb128_u32(entries.len() as u32, &mut out);
+    for &(ty, off, sym, addend) in entries {
+        out.push(ty);
+        write_uleb128_u32(off, &mut out);
+        write_uleb128_u32(sym, &mut out);
+        if let Some(a) = addend {
+            write_sleb128_i64(a as i64, &mut out);
+        }
+    }
+    out
+}
+
+/// Minimal valid `--emit-relocs` fixture with `main`, `shared`, `alpha`, and `beta`.
+fn build_dual_variant_fixture() -> Vec<u8> {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    let mut section_ord = 0u32;
+
+    // Type 0: () -> i32
+    write_section(1, &[0x01, 0x60, 0x00, 0x01, 0x7F], &mut wasm);
+    section_ord += 1;
+
+    // 4 defined funcs (0..=3), all type 0:
+    //   0: main_entry    -> split_alpha() + split_beta()
+    //   1: split_alpha   -> shared_helper() + 10
+    //   2: split_beta    -> shared_helper() + 20
+    //   3: shared_helper -> 7
+    write_section(3, &[0x04, 0x00, 0x00, 0x00, 0x00], &mut wasm);
+    section_ord += 1;
+
+    // Table 0 (funcref, min 1) + Memory 0 (min 1)
+    write_section(4, &[0x01, 0x70, 0x00, 0x01], &mut wasm);
+    section_ord += 1;
+    write_section(5, &[0x01, 0x00, 0x01], &mut wasm);
+    section_ord += 1;
+
+    // Exports: main_entry (func 0), memory (mem 0), __indirect_function_table (table 0)
+    let mut sec_exp = Vec::new();
+    write_uleb128_u32(3, &mut sec_exp);
+    write_str("main_entry", &mut sec_exp);
+    sec_exp.extend_from_slice(&[0x00, 0x00]);
+    write_str("memory", &mut sec_exp);
+    sec_exp.extend_from_slice(&[0x02, 0x00]);
+    write_str("__indirect_function_table", &mut sec_exp);
+    sec_exp.extend_from_slice(&[0x01, 0x00]);
+    write_section(7, &sec_exp, &mut wasm);
+    section_ord += 1;
+
+    // Code section
+    let code_ord = section_ord;
+    let mut sec_code = Vec::new();
+    let mut code_relocs: Vec<(u8, u32, u32, Option<i32>)> = Vec::new();
+    write_uleb128_u32(4, &mut sec_code);
+
+    // Func 0: main_entry
+    {
+        let mut b = vec![0x00, 0x10];
+        let o1 = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(1));
+        b.push(0x10);
+        let o2 = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(2));
+        b.extend_from_slice(&[0x6A, 0x0B]);
+        push_body(&mut sec_code, &mut code_relocs, &b, &[(0, o1, 1, None), (0, o2, 2, None)]);
+    }
+    // Func 1: split_alpha
+    {
+        let mut b = vec![0x00, 0x10];
+        let o = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(3));
+        b.extend_from_slice(&[0x41, 0x0A, 0x6A, 0x0B]);
+        push_body(&mut sec_code, &mut code_relocs, &b, &[(0, o, 3, None)]);
+    }
+    // Func 2: split_beta
+    {
+        let mut b = vec![0x00, 0x10];
+        let o = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(3));
+        b.extend_from_slice(&[0x41, 0x14, 0x6A, 0x0B]);
+        push_body(&mut sec_code, &mut code_relocs, &b, &[(0, o, 3, None)]);
+    }
+    // Func 3: shared_helper
+    push_body(&mut sec_code, &mut code_relocs, &[0x00, 0x41, 0x07, 0x0B], &[]);
+    write_section(10, &sec_code, &mut wasm);
+
+    // Linking symbol table (4 defined function symbols: 0..=3)
+    let mut symtab = Vec::new();
+    write_uleb128_u32(4, &mut symtab);
+    for (idx, name) in [
+        (0u32, "main_entry"),
+        (1, "split_alpha"),
+        (2, "split_beta"),
+        (3, "shared_helper"),
+    ] {
+        symtab.push(0);
+        write_uleb128_u32(0, &mut symtab);
+        write_uleb128_u32(idx, &mut symtab);
+        write_str(name, &mut symtab);
+    }
+    let mut linking = Vec::new();
+    write_uleb128_u32(2, &mut linking);
+    linking.push(8);
+    write_uleb128_u32(symtab.len() as u32, &mut linking);
+    linking.extend_from_slice(&symtab);
+    write_custom_section("linking", &linking, &mut wasm);
+
+    write_custom_section("reloc.CODE", &encode_reloc_section(code_ord, &code_relocs), &mut wasm);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\nsplit_beta\tbeta\n", &mut wasm);
+
+    Validator::new().validate_all(&wasm).expect("valid dual variant fixture");
+    wasm
+}
+
+#[test]
+fn parse_split_supports_chunk_tag_and_validates_lowercase_ascii() {
+    assert!(SPLIT_HELP.contains("--chunk-tag"));
+    assert!(help_text(Some("split")).contains("--chunk-tag"));
+
+    let tagged = parse(&svec(&[
+        "rune",
+        "split",
+        "app.wasm",
+        "--out-dir",
+        "dist/web",
+        "--pre-opt",
+        "--chunk-tag",
+        "webgl",
+        "--manifest",
+        "dist/split-manifest-webgl.json",
+    ]))
+    .unwrap();
+    assert_eq!(
+        tagged,
+        Command::Split(SplitArgs {
+            mode: SplitMode::SplitTagged {
+                input: PathBuf::from("app.wasm"),
+                out_dir: PathBuf::from("dist/web"),
+                pre_opt: true,
+                chunk_tag: "webgl".to_string(),
+            },
+            manifest: Some(PathBuf::from("dist/split-manifest-webgl.json")),
+        })
+    );
+
+    let fin_tagged = parse(&svec(&[
+        "rune",
+        "split",
+        "--finalize-manifest",
+        "dist/web",
+        "--chunk-tag=webgl_2-alt",
+    ]))
+    .unwrap();
+    assert_eq!(
+        fin_tagged,
+        Command::Split(SplitArgs {
+            mode: SplitMode::FinalizeManifestTagged {
+                dir: PathBuf::from("dist/web"),
+                chunk_tag: "webgl_2-alt".to_string(),
+            },
+            manifest: None,
+        })
+    );
+
+    for good in ["a", "0", "webgl", "webgl2", "gpu_v2-beta"] {
+        assert_eq!(validate_chunk_tag(good).unwrap(), good);
+    }
+    for bad in ["", "WebGL", "-webgl", "_webgl", "web.gl", "web/gl", "web gl", ".."] {
+        assert!(validate_chunk_tag(bad).is_err(), "expected `{bad}` to be rejected");
+        assert!(
+            parse(&svec(&["rune", "split", "app.wasm", "--out-dir", "d", "--chunk-tag", bad]))
+                .is_err(),
+            "CLI must reject invalid --chunk-tag `{bad}`"
+        );
+    }
+}
+
+#[test]
+fn split_wasm_bytes_with_tag_namespaces_chunk_files_build_id_and_omits_none_in_json() {
+    let fixture = build_dual_variant_fixture();
+    let untagged = split_wasm_bytes(&fixture, false).expect("untagged split");
+    let untagged_explicit = split_wasm_bytes_with_tag(&fixture, false, None).expect("none tag");
+    assert_eq!(untagged.manifest, untagged_explicit.manifest);
+    assert_eq!(untagged.manifest.chunk_tag, None);
+
+    let untagged_json = untagged.manifest.to_json_string().unwrap();
+    assert!(
+        !untagged_json.contains("\"chunk_tag\""),
+        "untagged manifest JSON must omit chunk_tag for byte-identical compatibility"
+    );
+    assert_eq!(SplitManifest::from_json_str(&untagged_json).unwrap(), untagged.manifest);
+
+    let webgl = split_wasm_bytes_with_tag(&fixture, false, Some("webgl")).expect("webgl split");
+    assert_eq!(webgl.manifest.chunk_tag.as_deref(), Some("webgl"));
+    assert!(is_valid_build_id(&webgl.manifest.build_id));
+    assert_ne!(
+        webgl.manifest.build_id, untagged.manifest.build_id,
+        "chunk_tag must fold into build_id even for identical input bytes"
+    );
+
+    let webgl_json = webgl.manifest.to_json_string().unwrap();
+    assert!(webgl_json.contains("\"chunk_tag\": \"webgl\""));
+    assert_eq!(SplitManifest::from_json_str(&webgl_json).unwrap(), webgl.manifest);
+
+    let shared = webgl.manifest.shared.as_ref().expect("shared chunk");
+    assert!(shared.file.starts_with("shared.webgl."));
+    assert!(shared.file.ends_with(".wasm"));
+    assert_eq!(
+        chunk_filename_with_tag("shared", &webgl.files[&shared.file], Some("webgl")),
+        shared.file
+    );
+
+    for chunk in &webgl.manifest.chunks {
+        let prefix = format!("{}.webgl.", chunk.name);
+        assert!(chunk.file.starts_with(&prefix), "unexpected chunk file: {}", chunk.file);
+        assert!(chunk.file.ends_with(".wasm"));
+        assert_eq!(
+            chunk_filename_with_tag(&chunk.name, &webgl.files[&chunk.file], Some("webgl")),
+            chunk.file
+        );
+        Validator::new().validate_all(&webgl.files[&chunk.file]).unwrap();
+    }
+    assert_eq!(
+        read_build_id(&webgl.files["main.wasm"]).unwrap().as_deref(),
+        Some(webgl.manifest.build_id.as_str())
+    );
+}
+
+#[test]
+fn finalize_manifest_preserves_chunk_tag_and_rejects_mismatched_tag() {
+    let tmp = TempDir::new("finalize-tag");
+    let input_path = tmp.path().join("app.wasm");
+    let out_dir = tmp.path().join("dist");
+    fs::write(&input_path, build_dual_variant_fixture()).unwrap();
+
+    let pre = split_wasm_file_with_tag(&input_path, &out_dir, true, None, Some("webgl"))
+        .expect("pre-opt tagged split");
+    assert_eq!(pre.chunk_tag.as_deref(), Some("webgl"));
+    assert!(pre.shared.as_ref().unwrap().file.starts_with("shared.webgl."));
+    assert!(pre.chunks.iter().all(|c| c.file.contains(".webgl.")));
+
+    // Mismatched --chunk-tag on --finalize-manifest MUST be rejected.
+    let err = finalize_manifest_dir_with_tag(&out_dir, None, Some("other")).unwrap_err();
+    assert!(err.message.contains("--chunk-tag"));
+
+    // Simulate wasm-opt stripping main.wasm and editing beta chunk bytes.
+    let old_main = fs::read(out_dir.join(&pre.main.file)).unwrap();
+    fs::write(out_dir.join(&pre.main.file), strip_build_id_section(&old_main).unwrap()).unwrap();
+    let old_beta = pre.chunks.iter().find(|c| c.name == "beta").unwrap().file.clone();
+    let mut opt_beta = fs::read(out_dir.join(&old_beta)).unwrap();
+    write_custom_section("opt_sim", b"webgl-opt", &mut opt_beta);
+    Validator::new().validate_all(&opt_beta).unwrap();
+    let expected_beta = chunk_filename_with_tag("beta", &opt_beta, Some("webgl"));
+    fs::write(out_dir.join(&old_beta), &opt_beta).unwrap();
+
+    // Matching --chunk-tag finalizes and renames tagged chunk cleanly.
+    let fin =
+        finalize_manifest_dir_with_tag(&out_dir, None, Some("webgl")).expect("matching finalize");
+    assert_eq!(fin.chunk_tag.as_deref(), Some("webgl"));
+    assert_ne!(fin.build_id, pre.build_id);
+    assert_eq!(fin.chunks.iter().find(|c| c.name == "beta").unwrap().file, expected_beta);
+    assert!(out_dir.join(&expected_beta).is_file());
+    assert!(!out_dir.join(&old_beta).exists());
+    assert!(fin.shared.as_ref().unwrap().file.starts_with("shared.webgl."));
+    assert_eq!(
+        read_build_id(&fs::read(out_dir.join(&fin.main.file)).unwrap()).unwrap().as_deref(),
+        Some(fin.build_id.as_str())
+    );
+
+    // Calling finalize_manifest_dir without --chunk-tag preserves the manifest's tag idempotently.
+    assert_eq!(finalize_manifest_dir(&out_dir, None).expect("idempotent finalize"), fin);
+
+    // Untagged manifest rejects --finalize-manifest with --chunk-tag.
+    let plain_dir = tmp.path().join("plain");
+    split_wasm_file_with_tag(&input_path, &plain_dir, true, None, None).expect("untagged split");
+    let mismatch_err =
+        finalize_manifest_dir_with_tag(&plain_dir, None, Some("webgl")).unwrap_err();
+    assert!(mismatch_err.message.contains("--chunk-tag"));
+}
+
+#[test]
+fn manifest_from_json_rejects_invalid_chunk_tag_values() {
+    let fixture = build_dual_variant_fixture();
+    let out = split_wasm_bytes_with_tag(&fixture, false, Some("webgl")).unwrap();
+    let valid_json = out.manifest.to_json_string().unwrap();
+
+    let upper_json = valid_json.replace("\"webgl\"", "\"WebGL\"");
+    assert!(SplitManifest::from_json_str(&upper_json).is_err());
+
+    let num_json = valid_json.replace("\"webgl\"", "123");
+    assert!(SplitManifest::from_json_str(&num_json).is_err());
+}

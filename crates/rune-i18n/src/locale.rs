@@ -124,12 +124,23 @@ pub fn negotiate<'a>(preferred: impl IntoIterator<Item = &'a str>, supported: &[
     negotiate_inner(&mut preferred.into_iter(), supported)
 }
 
+fn is_pseudo_region(region: Option<&str>) -> bool {
+    region.is_some_and(|r| r.eq_ignore_ascii_case("XA") || r.eq_ignore_ascii_case("XB"))
+}
+
+fn is_pseudo_tag<T: NegotiateTag>(tag: &T) -> bool {
+    is_pseudo_region(tag.raw_region()) || is_pseudo_region(tag.max_region())
+}
+
 fn negotiate_with<T: NegotiateTag>(
     preferred: &mut dyn Iterator<Item = &str>,
     supported: &[&str],
     mut parse: impl FnMut(&str) -> Option<T>,
 ) -> Option<usize> {
-    let targets: Vec<Option<T>> = supported.iter().map(|tag| parse(tag)).collect();
+    let targets: Vec<Option<T>> = supported
+        .iter()
+        .map(|tag| parse(tag).filter(|t| !is_pseudo_tag(t)))
+        .collect();
     let find = |pred: &dyn Fn(&T) -> bool| targets.iter().position(|t| t.as_ref().is_some_and(pred));
 
     preferred.filter_map(parse).find_map(|source| {

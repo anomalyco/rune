@@ -115,6 +115,7 @@ impl hit::HitState {
 impl requests::ScrollTables {
     pub(super) fn rest(&mut self, idle_rest: bool) {
         shrink_vec(&mut self.stuck, 32);
+        self.sticky_nodes.shrink_to_fit();
         self.sticky_frame.rest(32, idle_rest);
         shrink_vec(&mut self.sticky_bands, 32);
         shrink_map(&mut self.fold_sections, 16);

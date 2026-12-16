@@ -44,6 +44,7 @@ pub(super) struct PendingApp {
     pub(super) click_through_empty: bool,
     pub(super) preserve_host_focus: bool,
     pub(super) srgb_blend: bool,
+    pub(super) prewarm_effects: crate::PrewarmEffects,
     pub(super) keep_awake: bool,
     pub(super) inhibit_shortcuts: bool,
     pub(super) confirm_leave: bool,
@@ -442,6 +443,10 @@ impl<S: 'static> TypedWebApp<S> {
         let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let families = app.spec.families;
         let srgb_blend = app.runtime.srgb_blend;
+        let prewarm_effects = rune_render::effect_warm::resolve_web_prewarm_effects(
+            app.prewarm_effects,
+            app.prewarm_effects_explicit,
+        );
         let cpu_first = app.cpu_first;
         let web_idle_surface_reconfigure = app.web_idle_surface_reconfigure;
         let test_id_attribute = app.runtime.test_id_attribute.clone();
@@ -487,6 +492,7 @@ impl<S: 'static> TypedWebApp<S> {
                     inhibit_shortcuts,
                     cpu_first,
                     web_idle_surface_reconfigure,
+                    prewarm_effects,
                 };
                 let shared_rt = super::web_math::islands::SharedIslandRuntime::from_primary(
                     rt,
@@ -571,6 +577,10 @@ impl<S: 'static> TypedWebApp<S> {
         let click_through_empty = app.click_through_empty;
         let preserve_host_focus = app.preserve_host_focus;
         let srgb_blend = app.runtime.srgb_blend;
+        let prewarm_effects = rune_render::effect_warm::resolve_web_prewarm_effects(
+            app.prewarm_effects,
+            app.prewarm_effects_explicit,
+        );
         let keep_awake = app.keep_awake;
         let inhibit_shortcuts = app.inhibit_shortcuts;
         let confirm_leave = app.confirm_leave;
@@ -618,6 +628,7 @@ impl<S: 'static> TypedWebApp<S> {
             click_through_empty,
             preserve_host_focus,
             srgb_blend,
+            prewarm_effects,
             keep_awake,
             inhibit_shortcuts,
             confirm_leave,

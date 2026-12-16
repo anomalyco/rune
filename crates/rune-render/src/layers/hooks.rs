@@ -88,8 +88,8 @@ pub(crate) struct LayerEffectsHooks {
         fn(&rune_gpu::Device, rune_gpu::TextureFormat) -> layer_blur::Pipeline,
     pub(crate) build_blur_atlas_pipelines: fn(&mut Renderer, &rune_gpu::Device),
     pub(crate) clear_blur_atlas_all: fn(&mut Layers),
-    pub(crate) prewarm_layer_blur_for_cache: fn(&mut Renderer, &rune_gpu::Device),
-    pub(crate) prewarm_blur_atlas_for_cache: fn(&mut Renderer, &rune_gpu::Device, bool),
+    pub(crate) prewarm_layer_blur_for_cache: fn(&crate::effect_warm::WebEffectWarmContext, &rune_gpu::Device),
+    pub(crate) prewarm_blur_atlas_for_cache: fn(&crate::effect_warm::WebEffectWarmContext, &rune_gpu::Device),
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) build_layer_blur: fn(
         &rune_gpu::Device,
@@ -184,8 +184,8 @@ fn register_layer_effects_cold() {
             new_layer_blur_uncached: layer_blur::Pipeline::new_uncached_inner,
             build_blur_atlas_pipelines: Renderer::build_blur_atlas_pipelines_impl,
             clear_blur_atlas_all: clear_blur_atlas_all_impl,
-            prewarm_layer_blur_for_cache: Renderer::prewarm_layer_blur_for_cache_impl,
-            prewarm_blur_atlas_for_cache: Renderer::prewarm_blur_atlas_for_cache_impl,
+            prewarm_layer_blur_for_cache: crate::effect_warm::WebEffectWarmContext::prewarm_layer_blur_impl,
+            prewarm_blur_atlas_for_cache: crate::effect_warm::WebEffectWarmContext::prewarm_blur_atlas_impl,
             #[cfg(not(target_arch = "wasm32"))]
             build_layer_blur: crate::effect_warm::worker::build_layer_blur_impl,
             #[cfg(not(target_arch = "wasm32"))]

@@ -1,9 +1,13 @@
 //! Verifies that `El` visual/motion/scroll/backdrop/shader/effect/handler modifiers register their
 //! corresponding `rune-render` lazy `OnceLock` hook tables.
+//!
+//! Because `OnceLock` stays registered for the lifetime of a test process, per-entry-point
+//! fresh-process isolation coverage lives in `crates/rune/tests/layer_hook_unregistered.rs`.
 
 use crate::{
-    ActionHandler, BackdropBlur, BlendMode, Color, ElementShader, GrowthSpec, KeyHandler,
-    MotionBlur, ScrollFade, ShaderSpec, Tx, col, el,
+    ActionHandler, BackdropBlur, BlendMode, Color, DragItem, ElementShader, GrowthSpec,
+    KeyHandler, MotionBlur, PasteContentHandler, PasteHandler, PopupMenu, ScrollFade, ShaderSpec,
+    TextEdit, TextStyle, Tx, a11y, col, el, text, text_input,
 };
 
 #[test]
@@ -89,5 +93,60 @@ fn el_effect_sibling_setters_and_interactive_entry_points_register_layer_effects
     assert!(
         rune_render::layers::layer_effects_registered(),
         "El::growth must register LAYER_EFFECTS_HOOK"
+    );
+
+    let edit = TextEdit::new("");
+    let _field = text_input(&edit, TextStyle::new(14.0, 400.0))
+        .on_submit(|_: &mut (), _: &mut Tx| {})
+        .on_spellcheck(true, |_: &mut (), _, _: &mut Tx| {})
+        .chain_on_input_key(|_: &mut (), _, _: &mut Tx| false)
+        .chain_on_submit(|_: &mut (), _: &mut Tx| {});
+    let _paste = PasteHandler::new(|_: &mut (), _, _: &mut Tx| {});
+    let _paste_any = PasteHandler::any(|_, _: &mut Tx| {});
+    let _paste_erased = PasteHandler::from_erased(|_, _, _| {});
+    let _paste_content = PasteContentHandler::new(|_: &mut (), _, _: &mut Tx| {});
+    let _paste_content_any = PasteContentHandler::any(|_, _| {});
+    let _paste_content_erased = PasteContentHandler::from_erased(|_, _, _| {});
+    let _handlers = el()
+        .on_paste(|_: &mut (), _, _: &mut Tx| {})
+        .on_paste_content(|_: &mut (), _, _: &mut Tx| {})
+        .chain_on_key(|_: &mut (), _, _: &mut Tx| false)
+        .chain_on_key_preview(|_: &mut (), _, _: &mut Tx| false)
+        .chain_on_key_up(|_: &mut (), _, _: &mut Tx| false)
+        .chain_on_focus_change(|_: &mut (), _, _: &mut Tx| {})
+        .chain_on_focus_within_change(|_: &mut (), _, _: &mut Tx| {})
+        .on_step(|_: &mut (), _, _: &mut Tx| {})
+        .modal(true, |_: &mut ()| {})
+        .on_escape(|_: &mut (), _: &mut Tx| {})
+        .chain_on_escape(|_: &mut (), _: &mut Tx| {})
+        .key_layer(|_: &mut (), _, _: &mut Tx| false)
+        .key_layer_up(|_: &mut (), _, _: &mut Tx| false)
+        .on_focus_group_move(|_: &mut (), _, _: &mut Tx| {})
+        .on_focus_group_move_handler(|_, _, _| {})
+        .on_a11y_action(|_: &mut (), _, _: a11y::Action, _: &mut Tx| false)
+        .on_magic_tap(|_: &mut (), _: &mut Tx| false)
+        .on_at_bottom(|_: &mut (), _| {})
+        .on_growth_settled(|_: &mut ()| {})
+        .on_far_from_bottom(40.0, |_: &mut (), _| {})
+        .on_scroll_tail_gap(40.0, |_: &mut (), _| {})
+        .on_near_top(40.0, |_: &mut (), _| {})
+        .on_scroll_snap(|_: &mut (), _| {});
+    let _selectable = text("copyable").selectable(true);
+    let _virtual = col().virtual_rows(1, 24.0, |_: &(), _| "r0".into(), |_: &(), _| el());
+    let mut tx = Tx::default();
+    tx.focus("field", false);
+    tx.focus_in("scope", "field", false);
+    tx.focus_when_shown("field", false);
+    tx.focus_when_shown_in("scope", "field", false);
+    tx.focus_next_in("scope", true);
+    tx.focus_previous_in("scope", true);
+    tx.return_focus("field", false);
+    tx.blur();
+    tx.restore_menu_return_focus();
+    tx.handoff_drag_out(DragItem::new().text("drag"));
+    tx.popup_menu(PopupMenu::new(), "trigger", |_: &mut (), _, _| {});
+    assert!(
+        rune_render::layers::layer_effects_registered(),
+        "text input, focus, selection, paste, modal, scroll, popup menu, and virtual entry points must register LAYER_EFFECTS_HOOK"
     );
 }

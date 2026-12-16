@@ -313,3 +313,151 @@ test('prefetch swallows transient network errors without poisoning cache so late
 
     loader.destroy();
 });
+
+test('load() classifies HTTP 404/410 on content-addressed chunks as STALE while keeping 503, compileMain, and getManifest as FETCH (#8009)', async () => {
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: {
+            file: 'app_bg.wasm',
+            hash: '0'.repeat(64),
+            raw_bytes: mainWasm.length,
+            brotli_bytes: null,
+        },
+        shared: null,
+        chunks: [
+            {
+                name: 'missing404',
+                file: 'missing404.111111111111.wasm',
+                hash: '1'.repeat(64),
+                raw_bytes: 16,
+                brotli_bytes: null,
+                imports: ['main'],
+                split_points: [],
+            },
+            {
+                name: 'gone410',
+                file: 'gone410.222222222222.wasm',
+                hash: '2'.repeat(64),
+                raw_bytes: 16,
+                brotli_bytes: null,
+                imports: ['main'],
+                split_points: [],
+            },
+            {
+                name: 'busy503',
+                file: 'busy503.333333333333.wasm',
+                hash: '3'.repeat(64),
+                raw_bytes: 16,
+                brotli_bytes: null,
+                imports: ['main'],
+                split_points: [],
+            },
+        ],
+    };
+
+    const target = {};
+    const loader = createSplitLoader({
+        global: target,
+        manifest,
+        baseUrl: 'https://example.test/app',
+        fetch: async (url) => {
+            if (url.endsWith('missing404.111111111111.wasm')) return { ok: false, status: 404 };
+            if (url.endsWith('gone410.222222222222.wasm')) return { ok: false, status: 410 };
+            if (url.endsWith('busy503.333333333333.wasm')) return { ok: false, status: 503 };
+            return { ok: false, status: 404 };
+        },
+    });
+    const mainModule = await WebAssembly.compile(mainWasm);
+    const mainInstance = await WebAssembly.instantiate(mainModule);
+    loader.bindMain(mainInstance.exports, { mainModule });
+
+    await assert.rejects(
+        () => loader.load('missing404'),
+        (err) => err instanceof SplitLoadError
+            && err.code === 'STALE'
+            && err.status === 404
+            && err.expected === MAIN_BUILD_ID
+            && err.found === 'http-404',
+    );
+    await assert.rejects(
+        () => loader.load('gone410'),
+        (err) => err instanceof SplitLoadError
+            && err.code === 'STALE'
+            && err.status === 410
+            && err.expected === MAIN_BUILD_ID
+            && err.found === 'http-410',
+    );
+    await assert.rejects(
+        () => loader.load('busy503'),
+        (err) => err instanceof SplitLoadError
+            && err.code === 'FETCH'
+            && err.status === 503,
+    );
+    loader.destroy();
+
+    // compileMain and getManifest MUST keep HTTP 404 as FETCH (not STALE).
+    const remoteLoader = createSplitLoader({
+        global: {},
+        manifestUrl: 'https://example.test/app/split-manifest.json',
+        fetch: async () => ({ ok: false, status: 404 }),
+    });
+    await assert.rejects(
+        () => remoteLoader.compileMain('https://example.test/app/app_bg.wasm'),
+        (err) => err instanceof SplitLoadError && err.code === 'FETCH' && err.status === 404,
+    );
+    await assert.rejects(
+        () => remoteLoader.getManifest(),
+        (err) => err instanceof SplitLoadError && err.code === 'FETCH' && err.status === 404,
+    );
+    remoteLoader.destroy();
+});
+
+test('compileMain + external getManifest publish __runeBuildId and __runeSplitChunks before bindMain (frame 0)', async () => {
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: {
+            file: 'app_bg.wasm',
+            hash: '0'.repeat(64),
+            raw_bytes: mainWasm.length,
+            brotli_bytes: null,
+        },
+        shared: null,
+        chunks: [
+            {
+                name: 'charts',
+                file: 'charts.aaaaaaaaaaaa.wasm',
+                hash: 'a'.repeat(64),
+                raw_bytes: 16,
+                brotli_bytes: null,
+                imports: ['main'],
+                split_points: [],
+            },
+        ],
+    };
+    const target = {};
+    const loader = createSplitLoader({
+        global: target,
+        manifestUrl: 'https://example.test/app/split-manifest.json',
+        fetch: async (url) => {
+            if (url.endsWith('split-manifest.json')) {
+                return { ok: true, status: 200, json: async () => manifest };
+            }
+            if (url.endsWith('app_bg.wasm')) {
+                return { ok: true, status: 200, arrayBuffer: async () => mainWasm.buffer.slice(mainWasm.byteOffset, mainWasm.byteOffset + mainWasm.byteLength) };
+            }
+            return { ok: false, status: 404 };
+        },
+    });
+    assert.deepEqual(target[SPLIT_CHUNKS_GLOBAL](), []);
+    assert.equal(BUILD_ID_GLOBAL in target, false);
+
+    await Promise.all([
+        loader.compileMain('https://example.test/app/app_bg.wasm'),
+        loader.getManifest(),
+    ]);
+    assert.deepEqual(target[SPLIT_CHUNKS_GLOBAL](), ['charts']);
+    assert.equal(target[BUILD_ID_GLOBAL], MAIN_BUILD_ID);
+    loader.destroy();
+});

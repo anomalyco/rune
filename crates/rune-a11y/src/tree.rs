@@ -353,15 +353,14 @@ impl A11yTree {
     }
 
     #[inline]
-    pub fn toolkit_name(&self) -> &str {
-        self.tree_info.toolkit_name.as_deref().unwrap_or("Rune")
+    pub fn toolkit_name(&self) -> &'static str {
+        self.tree_info.toolkit_name.unwrap_or("Rune")
     }
 
     #[inline]
-    pub fn toolkit_version(&self) -> Option<&str> {
+    pub fn toolkit_version(&self) -> Option<&'static str> {
         self.tree_info
             .toolkit_version
-            .as_deref()
             .filter(|_| self.tree_info.toolkit_name.is_some())
     }
 
@@ -525,7 +524,7 @@ impl A11yTree {
             root_id: self.root_id,
             focus_id: self.focus_id,
             is_host_focused: self.is_host_focused,
-            tree_info: self.tree_info.clone(),
+            tree_info: self.tree_info,
             tree_id: self.tree_id,
             tx: tx::TxScratch::default(),
         };

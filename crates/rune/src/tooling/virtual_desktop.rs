@@ -42,6 +42,7 @@ struct Desk {
     /// Output origin in global points, and points to pixels.
     origin: (f32, f32),
     scale: f32,
+    clipboard: crate::clipboard::MemoryClipboard,
     script_prefs: crate::tooling::LivePrefs,
 }
 
@@ -195,6 +196,7 @@ impl Desk {
                 let is_target = args.window.as_deref() == Some(spec.key());
                 let mut member = spec.desktop(args, false, self.scale)?;
                 member.apply_prefs(self.script_prefs);
+                member.use_clipboard(&self.clipboard);
                 if is_target && args.tree.is_some() { member.enable_key_warnings(); }
                 member.start(desktop);
                 let idx = self.members.len();

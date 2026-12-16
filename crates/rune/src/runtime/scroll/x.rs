@@ -26,14 +26,14 @@ pub(in crate::runtime) use lock::{WheelLock, WheelOwner};
 /// was turned by the system or comes from a trackpad.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn wheel_delta_routed(
-    delta: winit::event::MouseScrollDelta,
+    delta: rune_window::event::MouseScrollDelta,
     scale: f32,
     shift: bool,
     line_points: f32,
 ) -> (f32, f32, Option<f32>) {
     let (dx, dy) = match delta {
-        winit::event::MouseScrollDelta::PixelDelta(p) => (p.x as f32 / scale, p.y as f32 / scale),
-        winit::event::MouseScrollDelta::LineDelta(x, y) => (x * line_points, y * line_points),
+        rune_window::event::MouseScrollDelta::PixelDelta(p) => (p.x as f32 / scale, p.y as f32 / scale),
+        rune_window::event::MouseScrollDelta::LineDelta(x, y) => (x * line_points, y * line_points),
     };
     if shift && dx == 0.0 {
         (dy, 0.0, (dy != 0.0).then_some(dy))
@@ -44,7 +44,7 @@ pub(crate) fn wheel_delta_routed(
 
 #[cfg(test)]
 pub(crate) fn wheel_delta(
-    delta: winit::event::MouseScrollDelta,
+    delta: rune_window::event::MouseScrollDelta,
     scale: f32,
     shift: bool,
     line_points: f32,
@@ -63,17 +63,82 @@ pub(crate) const LINE_POINTS: f32 = if cfg!(target_os = "linux") {
     40.0
 };
 
+/// Process-wide cache for Windows `SPI_GETWHEELSCROLLLINES` and `SPI_GETWHEELSCROLLCHARS` so
+/// wheel notches avoid synchronous Win32 `SystemParametersInfoW` syscalls. Packs `(gen << 32) | val`
+/// per axis with `UNSET = u32::MAX - 1` so `u32::MAX` (`WHEEL_PAGESCROLL`) remains a distinct
+/// cached value, failed queries never poison the cache, and `WM_SETTINGCHANGE` invalidates
+/// immediately and race-freely via [`invalidate_windows_wheel_spi_cache`].
+#[cfg(any(target_os = "windows", test))]
+pub(super) struct WindowsWheelSpiCache {
+    lines: std::sync::atomic::AtomicU64,
+    chars: std::sync::atomic::AtomicU64,
+    epoch: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl WindowsWheelSpiCache {
+    const UNSET: u32 = u32::MAX - 1;
+
+    pub(super) const fn new() -> Self {
+        Self {
+            lines: std::sync::atomic::AtomicU64::new(Self::UNSET as u64),
+            chars: std::sync::atomic::AtomicU64::new(Self::UNSET as u64),
+            epoch: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn get_or_query(
+        &self,
+        horizontal: bool,
+        default: u32,
+        query: impl FnOnce() -> Option<u32>,
+    ) -> u32 {
+        use std::sync::atomic::Ordering;
+        let slot = if horizontal { &self.chars } else { &self.lines };
+        let epoch_before = self.epoch.load(Ordering::Acquire);
+        let packed = slot.load(Ordering::Acquire);
+        if (packed >> 32) as u32 == epoch_before {
+            let cached = packed as u32;
+            if cached != Self::UNSET {
+                return cached;
+            }
+        }
+        let Some(count) = query() else {
+            return default;
+        };
+        if count != Self::UNSET && self.epoch.load(Ordering::Acquire) == epoch_before {
+            slot.store((u64::from(epoch_before) << 32) | u64::from(count), Ordering::Release);
+        }
+        count
+    }
+}
+
+#[cfg(target_os = "windows")]
+static WINDOWS_WHEEL_SPI_CACHE: WindowsWheelSpiCache = WindowsWheelSpiCache::new();
+
+/// Invalidates cached Windows `SPI_GETWHEELSCROLLLINES` / `SPI_GETWHEELSCROLLCHARS` values on
+/// `WM_SETTINGCHANGE` so the next wheel notch re-queries `SystemParametersInfoW`.
+#[cfg(target_os = "windows")]
+pub(crate) fn invalidate_windows_wheel_spi_cache() {
+    WINDOWS_WHEEL_SPI_CACHE.invalidate();
+}
+
 #[cfg(any(target_os = "windows", test))]
 impl RuntimeCore {
     /// Resolves Windows `LineDelta` points per notch from an `SPI_GETWHEELSCROLLLINES` /
     /// `SPI_GETWHEELSCROLLCHARS` `count`: `(routed_points, vertical_points, page)`.
     pub(crate) fn resolve_windows_wheel_points(
         &self,
-        delta: winit::event::MouseScrollDelta,
+        delta: rune_window::event::MouseScrollDelta,
         count: u32,
         shift: bool,
     ) -> (f32, f32, bool) {
-        let winit::event::MouseScrollDelta::LineDelta(x, y) = delta else {
+        let rune_window::event::MouseScrollDelta::LineDelta(x, y) = delta else {
             return (0.0, 0.0, false);
         };
         let horizontal = x != 0.0;
@@ -119,25 +184,27 @@ impl RuntimeCore {
     #[allow(unsafe_code)]
     pub(crate) fn windows_wheel_points(
         &self,
-        delta: winit::event::MouseScrollDelta,
+        delta: rune_window::event::MouseScrollDelta,
         shift: bool,
     ) -> (f32, f32, bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
         };
-        let winit::event::MouseScrollDelta::LineDelta(x, _) = delta else {
+        let rune_window::event::MouseScrollDelta::LineDelta(x, _) = delta else {
             return (0.0, 0.0, false);
         };
-        let (setting, default) = if x != 0.0 {
+        let horizontal = x != 0.0;
+        let (setting, default) = if horizontal {
             (SPI_GETWHEELSCROLLCHARS, 1u32)
         } else {
             (SPI_GETWHEELSCROLLLINES, 3u32)
         };
-        let mut count = default;
-        // SAFETY: both SPI queries write one UINT. Read per event so Settings changes apply immediately.
-        if unsafe { SystemParametersInfoW(setting, 0, (&raw mut count).cast(), 0) } == 0 {
-            count = default;
-        }
+        let count = WINDOWS_WHEEL_SPI_CACHE.get_or_query(horizontal, default, || {
+            let mut count = default;
+            // SAFETY: both SPI queries write one UINT into `count`.
+            (unsafe { SystemParametersInfoW(setting, 0, (&raw mut count).cast(), 0) } != 0)
+                .then_some(count)
+        });
         self.resolve_windows_wheel_points(delta, count, shift)
     }
 }

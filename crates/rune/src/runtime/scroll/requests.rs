@@ -31,6 +31,7 @@ pub(in crate::runtime) enum WebWheelClaim {
 pub(crate) struct ScrollTables {
     /// Each node's sticky shift `[dx, dy]` this frame (points), while `has_sticky`.
     pub(in crate::runtime) stuck: Vec<[f32; 2]>,
+    pub(in crate::runtime) sticky_nodes: super::sticky::StickyIndex,
     /// Per node, what its children stick within: the nearest vertical viewport's top and
     /// bottom, then the node's own content box top and bottom (unscaled points), while
     /// `has_sticky`.
@@ -79,6 +80,7 @@ impl ScrollTables {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             stuck: Vec::new(),
+            sticky_nodes: Default::default(),
             sticky_frame: crate::runtime::paint::inh::StickyFrameTable::new(),
             sticky_bands: Vec::new(),
             fold_sections: HashMap::default(),

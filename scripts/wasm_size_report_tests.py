@@ -273,5 +273,330 @@ class WasmSizeReportPyTests(unittest.TestCase):
             self.assertIn("Unsafe filename", err.getvalue())
 
 
+    def test_webgl_wasm_and_manifest_top_level_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            gpu_main = mod.strip_name_section(build_synthetic_wasm())
+            gl_main = build_synthetic_wasm()
+            chunk = mod.strip_name_section(build_synthetic_wasm())
+            gpu_path = tdir / "app_bg.wasm"
+            gl_path = tdir / "app-webgl_bg.wasm"
+            gpu_path.write_bytes(gpu_main)
+            gl_path.write_bytes(gl_main)
+            (tdir / "settings.111111111111.wasm").write_bytes(chunk)
+            (tdir / "settings.webgl.222222222222.wasm").write_bytes(chunk)
+            gpu_man = tdir / "split-manifest.json"
+            gl_man = tdir / "split-manifest-webgl.json"
+            gpu_man.write_text(json.dumps({
+                "build_id": "1111222233334444",
+                "main": {"file": "app_bg.wasm", "raw_bytes": len(gpu_main)},
+                "shared": None,
+                "chunks": [{"name": "settings", "file": "settings.111111111111.wasm", "raw_bytes": len(chunk)}],
+            }), encoding="utf-8")
+            gl_man.write_text(json.dumps({
+                "build_id": "5555666677778888",
+                "chunk_tag": "webgl",
+                "main": {"file": "app-webgl_bg.wasm", "raw_bytes": len(gl_main)},
+                "shared": None,
+                "chunks": [{"name": "settings", "file": "settings.webgl.222222222222.wasm", "raw_bytes": len(chunk)}],
+            }), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mod.main([
+                    "--wasm", str(gpu_path), "--manifest", str(gpu_man),
+                    "--webgl-wasm", str(gl_path), "--webgl-manifest", str(gl_man),
+                    "--json", "--no-twiggy",
+                ])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["sizes"]["raw"], len(gpu_main))
+            self.assertEqual(data["split"]["build_id"], "1111222233334444")
+            self.assertEqual(data["webgl"]["sizes"]["raw"], len(gl_main))
+            self.assertEqual(data["webgl"]["split"]["build_id"], "5555666677778888")
+            self.assertEqual(data["webgl"]["split"]["chunks"][0]["file"], "settings.webgl.222222222222.wasm")
+
+    def test_v0_disambiguators_and_full_symbol_matrix(self) -> None:
+        cases = [
+            # 16-hex, 15-hex, and 1-hex v0 crate disambiguators
+            (
+                "rune[a1b2c3d4e5f60718]::runtime::paint::draw",
+                "rune::runtime::paint::draw",
+                "rune",
+            ),
+            (
+                "rune_render[a1b2c3d4e5f6071]::gpu::submit",
+                "rune_render::gpu::submit",
+                "rune_render",
+            ),
+            (
+                "rune_kit[f]::button::render",
+                "rune_kit::button::render",
+                "rune_kit",
+            ),
+            # <Type<OtherCrate::G>>::method and <Type as OtherCrate::Trait>::method
+            (
+                "<rune[1234abcd]::Cache<other_crate[9a0b]::Entry>>::get",
+                "<rune::Cache<other_crate::Entry>>::get",
+                "rune",
+            ),
+            (
+                "<Type<other_crate[9a0b]::G>>::method",
+                "<Type<other_crate::G>>::method",
+                "<extern>",
+            ),
+            (
+                "<Type as other_crate[5678ef01]::Trait>::method",
+                "<Type as other_crate::Trait>::method",
+                "other_crate",
+            ),
+            # <[f32] as rune_math::SimdSlice>::sum preserving [f32] / [f64]
+            (
+                "<[f32] as rune_math[abc123def456]::SimdSlice>::sum",
+                "<[f32] as rune_math::SimdSlice>::sum",
+                "rune_math",
+            ),
+            (
+                "<[f64] as rune_math[abc123def456]::SimdSlice>::dot",
+                "<[f64] as rune_math::SimdSlice>::dot",
+                "rune_math",
+            ),
+            # Function pointer arrow `->` inside angle-bracketed impl
+            (
+                "<fn(core[1234567890abcdef]::Fmt) -> core[1234567890abcdef]::Res as rune[fedcba9876543210]::FmtFn>::call",
+                "<fn(core::Fmt) -> core::Res as rune::FmtFn>::call",
+                "rune",
+            ),
+            # Higher-ranked trait bound for<'a> and reference/dyn qualifiers
+            (
+                "<&mut dyn for<'a> rune[abcdef0123456789]::Widget<'a>>::paint",
+                "<&mut dyn for<'a> rune::Widget<'a>>::paint",
+                "rune",
+            ),
+            (
+                "<&'a mut dyn for<'b, 'c> rune[f]::Widget<'b>>::paint",
+                "<&'a mut dyn for<'b, 'c> rune::Widget<'b>>::paint",
+                "rune",
+            ),
+            # Char-literal and quoted-string const generics without eating lifetimes
+            (
+                "<Scanner<'<'> as rune_svg[12345678]::Parse>::parse",
+                "<Scanner<'<'> as rune_svg::Parse>::parse",
+                "rune_svg",
+            ),
+            (
+                "<Scanner<'>'> as rune_svg[12345678]::Parse>::parse",
+                "<Scanner<'>'> as rune_svg::Parse>::parse",
+                "rune_svg",
+            ),
+            (
+                r"<Scanner<'\''> as rune_svg[12345678]::Parse>::parse",
+                r"<Scanner<'\''> as rune_svg::Parse>::parse",
+                "rune_svg",
+            ),
+            (
+                r"<Scanner<'\\'> as rune_svg[12345678]::Parse>::parse",
+                r"<Scanner<'\\'> as rune_svg::Parse>::parse",
+                "rune_svg",
+            ),
+            (
+                r'<ConstStr<"a\" > as evil::X"> as rune_svg[12345678]::Parse>::parse',
+                r'<ConstStr<"a\" > as evil::X"> as rune_svg::Parse>::parse',
+                "rune_svg",
+            ),
+            # Free closure
+            (
+                "rune[a1b2c3d4e5f60718]::runtime::spawn::{closure#0}",
+                "rune::runtime::spawn::{closure#0}",
+                "rune",
+            ),
+            # Nested <<...>> closures/futures
+            (
+                "<<rune[a1b2c3d4e5f60718]::RuntimeCore>::build::{closure#0} as core[0123456789abcdef]::future::Future>::poll",
+                "<<rune::RuntimeCore>::build::{closure#0} as core::future::Future>::poll",
+                "rune",
+            ),
+            (
+                "<<str as rune_text[1234567890abcdef]::Measure>::measure::{closure#0} as core[fedcba9876543210]::ops::FnMut<()>>::call_mut",
+                "<<str as rune_text::Measure>::measure::{closure#0} as core::ops::FnMut<()>>::call_mut",
+                "rune_text",
+            ),
+            # std / core / alloc
+            (
+                "std[1122334455667788]::panicking::begin_panic",
+                "std::panicking::begin_panic",
+                "std",
+            ),
+            (
+                "core[2233445566778899]::fmt::write",
+                "core::fmt::write",
+                "core",
+            ),
+            (
+                "alloc[33445566778899aa]::raw_vec::finish_grow",
+                "alloc::raw_vec::finish_grow",
+                "alloc",
+            ),
+            # dlmalloc[hash]::... vs raw C dlmalloc
+            (
+                "dlmalloc[0123456789abcdef]::dlmalloc::Dlmalloc::malloc",
+                "dlmalloc::dlmalloc::Dlmalloc::malloc",
+                "dlmalloc",
+            ),
+            (
+                "dlmalloc",
+                "dlmalloc",
+                "<extern>",
+            ),
+            # Runtime, wasm_bindgen, and non-Rust bracketed C symbols
+            (
+                "__wasm_call_ctors",
+                "__wasm_call_ctors",
+                "<runtime>",
+            ),
+            (
+                "__wbindgen_malloc",
+                "__wbindgen_malloc",
+                "wasm_bindgen",
+            ),
+            (
+                "c_sym[deadbeef]",
+                "c_sym[deadbeef]",
+                "<extern>",
+            ),
+            # Quoted const-generic literals preserve crate[hex]:: contents verbatim
+            (
+                'rune[a1b2]::Tag<"crate[abc]::x">::run',
+                'rune::Tag<"crate[abc]::x">::run',
+                "rune",
+            ),
+            (
+                '<ConstStr<"crate[abc]::x"> as rune_svg[1234]::Parse>::parse',
+                '<ConstStr<"crate[abc]::x"> as rune_svg::Parse>::parse',
+                "rune_svg",
+            ),
+            (
+                """<Scanner<'"'> as rune_svg[1234]::Parse>::parse""",
+                """<Scanner<'"'> as rune_svg::Parse>::parse""",
+                "rune_svg",
+            ),
+            # Explicit type-prefix parity: #[splat], *const, *mut, impl, '_
+            (
+                "<#[splat] rune_math[abc123]::Vec4>::splat",
+                "<#[splat] rune_math::Vec4>::splat",
+                "rune_math",
+            ),
+            (
+                "<*const rune_gpu[deadbeef]::RawBuf>::addr",
+                "<*const rune_gpu::RawBuf>::addr",
+                "rune_gpu",
+            ),
+            (
+                "<*mut rune_gpu[deadbeef]::RawBuf>::write",
+                "<*mut rune_gpu::RawBuf>::write",
+                "rune_gpu",
+            ),
+            (
+                "<impl rune_kit[f]::Theme as core[1234]::clone::Clone>::clone",
+                "<impl rune_kit::Theme as core::clone::Clone>::clone",
+                "rune_kit",
+            ),
+            (
+                "<&'_ mut rune_text[1234]::Span<'_>>::len",
+                "<&'_ mut rune_text::Span<'_>>::len",
+                "rune_text",
+            ),
+            # Legacy mangled (including generic $u...$ and $SP$ escapes) and already-demangled legacy
+            (
+                "_ZN4rune7runtime14foo$u7b$0$u7d$17h0123456789abcdefE",
+                "rune::runtime::foo{0}",
+                "rune",
+            ),
+            (
+                "_ZN4rune7runtime7at$SP$017h0123456789abcdefE",
+                "rune::runtime::at@0",
+                "rune",
+            ),
+            (
+                "rune::runtime::paint::draw::h0123456789abcdef",
+                "rune::runtime::paint::draw",
+                "rune",
+            ),
+            # Raw v0 mangled paths including closure namespace NC0... fallback
+            (
+                "_RNvC4rune3foo",
+                "rune::foo",
+                "rune",
+            ),
+            (
+                "_RNvCs1234_10read_fonts5table4head",
+                "read_fonts::table",
+                "read_fonts",
+            ),
+            (
+                "_RNC0_Cs1234_9rune_text",
+                "rune_text::_RNC0_Cs1234_9rune_text",
+                "rune_text",
+            ),
+        ]
+        for raw, expected_demangled, expected_crate in cases:
+            with self.subTest(symbol=raw):
+                self.assertEqual(mod.demangle(raw), expected_demangled)
+                self.assertEqual(mod.crate_of(raw), expected_crate)
+
+        self.assertEqual(mod.crate_of(""), "<unnamed>")
+
+        # Deeply nested angle brackets respect depth bound
+        deep = "<<<<<<<<<<rune[a]::X>::a>::b>::c>::d>::e>::f>::g>::h>::i>::j"
+        self.assertIsInstance(mod.crate_of(deep), str)
+
+    def test_v0_demangled_wasm_end_to_end_round_trip(self) -> None:
+        funcs = [
+            (300, "rune[a1b2c3d4e5f60718]::runtime::paint::draw"),
+            (220, "<<rune[a1b2c3d4e5f60718]::RuntimeCore>::build::{closure#0} as core[0123456789abcdef]::future::Future>::poll"),
+            (180, "<<str as rune_text[1234567890abcdef]::Measure>::measure::{closure#0} as core[fedcba9876543210]::ops::FnMut<()>>::call_mut"),
+            (150, "<[f32] as rune_math[abc123def456789]::SimdSlice>::sum"),
+            (120, "<fn(core[1234567890abcdef]::Fmt) -> core[1234567890abcdef]::Res as rune[fedcba9876543210]::FmtFn>::call"),
+            (100, "<&mut dyn for<'a> rune_kit[f]::Widget<'a>>::paint"),
+            (90, "dlmalloc[0123456789abcdef]::dlmalloc::Dlmalloc::malloc"),
+            (60, "__wbindgen_malloc"),
+            (50, "__wasm_call_ctors"),
+            (40, "dlmalloc"),
+        ]
+        code = bytearray(encode_u32(len(funcs)))
+        names: list[tuple[int, str]] = []
+        for idx, (size, name) in enumerate(funcs):
+            code += encode_u32(size) + bytes([0x01]) * size
+            names.append((idx, name))
+        wasm_blob = HEADER + encode_section(10, bytes(code)) + encode_name_section(names)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wasm_path = Path(tmp) / "v0_app_bg.wasm"
+            wasm_path.write_bytes(wasm_blob)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = mod.main(["--wasm", str(wasm_path), "--json", "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            report = json.loads(out.getvalue())
+
+        crates = {c["crate"]: c for c in report["crates"]}
+        self.assertEqual(
+            [c["crate"] for c in report["crates"]],
+            ["rune", "rune_text", "rune_math", "rune_kit", "dlmalloc", "wasm_bindgen", "<runtime>", "<extern>"],
+        )
+        self.assertEqual(crates["rune"]["functions"], 3)
+        self.assertEqual(crates["rune_text"]["functions"], 1)
+        self.assertEqual(crates["rune_math"]["functions"], 1)
+        self.assertEqual(crates["rune_kit"]["functions"], 1)
+        self.assertEqual(crates["dlmalloc"]["functions"], 1)
+        self.assertEqual(crates["<extern>"]["functions"], 1)
+        self.assertEqual(crates["<extern>"]["bytes"], 41)
+
+        for fn in report["top_functions"]:
+            self.assertNotRegex(fn["name"], r"\[[0-9a-f]{1,16}\]::")
+        self.assertTrue(
+            any(fn["name"] == "<[f32] as rune_math::SimdSlice>::sum" for fn in report["top_functions"])
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
