@@ -80,7 +80,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         source, live, live_reflow,
         #[cfg(debug_assertions)]
         live_source: _,
-        positioned, links, helps, on_link, on_link_secondary, on_link_hover, on_link_focus, on_hover_offset, advance_in,
+        positioned, links, link_cursor, helps, on_link, on_link_secondary, on_link_hover, on_link_focus, on_hover_offset, advance_in,
         caret, caret_style, selection_style, uncopied, rings,
         hanging_indent, line_layouts, middle_truncate, strikes, double_strikes,
         double_underlines, overlines, text_decorations, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements,
@@ -100,6 +100,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
             _ => false,
         }
         && a.links == *links
+        && a.link_cursor == *link_cursor
         && a.helps.len() == helps.len()
         && a.helps.iter().zip(helps).all(|(x, y)| same_text_help(x, y))
         && a.on_link.is_some() == on_link.is_some()
@@ -168,7 +169,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
     }
     let crate::el::TextCold {
         rare, selection, copy_prefix, span_radius, text_indent, fade_em,
-        copy_breaks, align_y, mono_tab_columns, link_cursor, secure_revealed, secure_concealed, lang,
+        copy_breaks, align_y, mono_tab_columns, secure_revealed, secure_concealed, lang,
     } = &**b;
     a.selection == *selection
         && a.copy_prefix == *copy_prefix
@@ -178,7 +179,6 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.copy_breaks == *copy_breaks
         && a.align_y == *align_y
         && a.mono_tab_columns == *mono_tab_columns
-        && a.link_cursor == *link_cursor
         && a.secure_revealed == *secure_revealed
         && a.secure_concealed == *secure_concealed
         && a.lang == *lang

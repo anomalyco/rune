@@ -165,7 +165,7 @@ fn collect_portals(
             lang_set: meta.owner_lang_set() || ctx.lang_set,
             instant_changes: meta.owner_instant_changes() || ctx.instant_changes,
             instant_entrances: meta.owner_instant_entrances() || ctx.instant_entrances,
-            trace_namespace: meta.owner_trace_namespace.or(ctx.trace_namespace),
+            trace_namespace: meta.owner_trace_namespace.as_deref().copied().or(ctx.trace_namespace),
             motion: meta.owner_motion.or(ctx.motion),
         };
         (Some(saved), b)
@@ -452,7 +452,7 @@ fn finalize_portal_content(
         flags: PortalFlags::from_bits(meta_flags),
         owner_flow: ctx.flow,
         owner_lang: ctx.lang,
-        owner_trace_namespace: ctx.trace_namespace,
+        owner_trace_namespace: ctx.trace_namespace.map(Box::new),
         owner_motion: ctx.motion,
         target_escape_band,
     });

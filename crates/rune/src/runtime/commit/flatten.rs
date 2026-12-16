@@ -235,7 +235,7 @@ fn enter_node<E: FlattenEl>(
     let trace_namespace = el_ref
         .cold
         .trace_namespace
-        .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace))
+        .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace.as_deref().copied()))
         .or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
     let memo = el_ref
         .cold

@@ -270,8 +270,8 @@ pub(crate) struct PortalMeta {
     pub(crate) owner_flow: Flow,
     /// Inherited `El::lang` at the logical owner call site when `owner_lang_set()` is true.
     pub(crate) owner_lang: Option<crate::text::Language>,
-    /// Inherited `El::trace_namespace` at the logical owner call site.
-    pub(crate) owner_trace_namespace: Option<(&'static str, &'static str)>,
+    /// Inherited `El::trace_namespace` at the logical owner call site (boxed to keep `PortalMeta <= 128 B`).
+    pub(crate) owner_trace_namespace: Option<Box<(&'static str, &'static str)>>,
     /// Inherited explicit `El::motion` spring at the logical owner call site, if any.
     pub(crate) owner_motion: Option<Spring>,
     /// Default [`EscapeBand`] inherited from the resolved [`El::overlay_target`] host, if any.
