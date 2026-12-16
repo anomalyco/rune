@@ -11,7 +11,7 @@ use super::abi::{
 use super::ycbcr_blit::BlitKey;
 use crate::native_surface::vk_sync_fd;
 use crate::native_surface::{ColorInfo, Matrix, pipeline};
-use ash::vk;
+use rune_gpu::vk;
 
 pub(super) fn vk_target_format(format: rune_gpu::TextureFormat) -> Result<vk::Format, String> {
     match format {
@@ -54,7 +54,7 @@ fn is_ycbcr_vk_format(format: vk::Format) -> bool {
 
 /// Records `spec` for `images` into `cmd`.
 pub(super) fn encode_barrier_into(
-    raw: &ash::Device,
+    raw: &vk::Device,
     cmd: vk::CommandBuffer,
     spec: AhbBarrierSpec,
     images: &[vk::Image],
@@ -144,18 +144,14 @@ pub(super) fn import_ahb_image(
     ) else {
         return Err("AHardwareBuffer import needs Rune's Vulkan backend".to_string());
     };
-    let ext_ahb = ash::android::external_memory_android_hardware_buffer::Device::new(
-        instance, raw_device,
-    );
-
     let mut fmt_props = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
     let (allocation_size, memory_type_bits) = {
-        let mut ahb_props =
-            vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut fmt_props);
+        let mut ahb_props = vk::AndroidHardwareBufferPropertiesANDROID::default();
         // SAFETY: `ahb_ptr` is kept alive by the caller's `OwnedAhb`; `fmt_props` stays pinned on
         // stack for `vkGetAndroidHardwareBufferPropertiesANDROID`.
         unsafe {
-            ext_ahb.get_android_hardware_buffer_properties(
+            vk::push_next(&mut ahb_props, &mut fmt_props);
+            raw_device.get_android_hardware_buffer_properties(
                 ahb_ptr.cast::<vk::AHardwareBuffer>(),
                 &mut ahb_props,
             )
@@ -228,8 +224,8 @@ pub(super) fn import_ahb_image(
                 // SAFETY: invoked after all GPU commands referencing `image` complete while
                 // `drop_device` (`VkDevice`) is still alive.
                 unsafe {
-                    drop_device.destroy_image(image, None);
-                    drop_device.free_memory(memory, None);
+                    drop_device.destroy_image(image);
+                    drop_device.free_memory(memory);
                 }
             });
             // SAFETY: `image` and `memory` belong to `device`, match `desc`, and enter in
@@ -263,8 +259,8 @@ pub(super) fn import_ahb_image(
                 // SAFETY: invoked after all GPU commands referencing `image` complete while
                 // `drop_device` (`VkDevice`) is still alive.
                 unsafe {
-                    drop_device.destroy_image(image, None);
-                    drop_device.free_memory(memory, None);
+                    drop_device.destroy_image(image);
+                    drop_device.free_memory(memory);
                 }
             });
             // SAFETY: `image` and `memory` belong to `device`, match `desc`, and enter in
@@ -345,7 +341,7 @@ pub(super) fn import_ahb_image(
 
 #[allow(clippy::too_many_arguments)]
 fn create_and_bind_ahb_image(
-    raw_device: &ash::Device,
+    raw_device: &vk::Device,
     ahb_ptr: *mut std::ffi::c_void,
     size: [u32; 2],
     vk_format: vk::Format,
@@ -354,47 +350,59 @@ fn create_and_bind_ahb_image(
     allocation_size: vk::DeviceSize,
     memory_type_index: u32,
 ) -> Result<(vk::Image, vk::DeviceMemory), String> {
-    let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default()
-        .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
-    let mut ext_fmt = vk::ExternalFormatANDROID::default().external_format(external_format);
-    let mut img_info = vk::ImageCreateInfo::default()
-        .image_type(vk::ImageType::TYPE_2D)
-        .format(vk_format)
-        .extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 })
-        .mip_levels(1)
-        .array_layers(1)
-        .samples(vk::SampleCountFlags::TYPE_1)
-        .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(usage)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
-        .push_next(&mut ext_mem);
-    if external_format != 0 {
-        img_info = img_info.push_next(&mut ext_fmt);
-    }
+    let mut ext_mem = vk::ExternalMemoryImageCreateInfo {
+        handle_types: vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID,
+        ..Default::default()
+    };
+    let mut ext_fmt = vk::ExternalFormatANDROID { external_format, ..Default::default() };
+    let mut img_info = vk::ImageCreateInfo {
+        image_type: vk::ImageType::TYPE_2D,
+        format: vk_format,
+        extent: vk::Extent3D { width: size[0], height: size[1], depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: vk::SampleCountFlags::TYPE_1,
+        tiling: vk::ImageTiling::OPTIMAL,
+        usage,
+        sharing_mode: vk::SharingMode::EXCLUSIVE,
+        initial_layout: vk::ImageLayout::UNDEFINED,
+        ..Default::default()
+    };
     // SAFETY: `ext_mem` and `ext_fmt` remain pinned on the stack across `create_image`.
-    let image = unsafe { raw_device.create_image(&img_info, None) }
-        .map_err(|e| format!("create AHardwareBuffer VkImage: {e}"))?;
+    let image = unsafe {
+        vk::push_next(&mut img_info, &mut ext_mem);
+        if external_format != 0 {
+            vk::push_next(&mut img_info, &mut ext_fmt);
+        }
+        raw_device.create_image(&img_info)
+    }
+    .map_err(|e| format!("create AHardwareBuffer VkImage: {e}"))?;
 
     // Per `VUID-vkGetImageMemoryRequirements-image-04004`, never call `get_image_memory_requirements`
     // on an unbound AHB image; use `allocation_size` and `memory_type_index` from
     // `vkGetAndroidHardwareBufferPropertiesANDROID` directly, with `VkMemoryDedicatedAllocateInfo`
     // referencing `image` (`VUID-VkMemoryAllocateInfo-pNext-02390`).
-    let mut import_info = vk::ImportAndroidHardwareBufferInfoANDROID::default()
-        .buffer(ahb_ptr.cast::<vk::AHardwareBuffer>());
-    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
-    let alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(allocation_size)
-        .memory_type_index(memory_type_index)
-        .push_next(&mut import_info)
-        .push_next(&mut dedicated_info);
+    let mut import_info = vk::ImportAndroidHardwareBufferInfoANDROID {
+        buffer: ahb_ptr.cast::<vk::AHardwareBuffer>(),
+        ..Default::default()
+    };
+    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo { image, ..Default::default() };
+    let mut alloc_info = vk::MemoryAllocateInfo {
+        allocation_size,
+        memory_type_index,
+        ..Default::default()
+    };
     // SAFETY: `import_info` and `dedicated_info` stay pinned on the stack while `allocate_memory`
     // runs; Vulkan acquires its own internal reference to `ahb_ptr` on success.
-    let memory = match unsafe { raw_device.allocate_memory(&alloc_info, None) } {
+    let memory = match unsafe {
+        vk::push_next(&mut alloc_info, &mut import_info);
+        vk::push_next(&mut alloc_info, &mut dedicated_info);
+        raw_device.allocate_memory(&alloc_info)
+    } {
         Ok(mem) => mem,
         Err(e) => {
             // SAFETY: destroys the unbound `image` on allocation failure.
-            unsafe { raw_device.destroy_image(image, None) };
+            unsafe { raw_device.destroy_image(image) };
             return Err(format!("import AHardwareBuffer Vulkan memory: {e}"));
         }
     };
@@ -402,8 +410,8 @@ fn create_and_bind_ahb_image(
     if let Err(e) = unsafe { raw_device.bind_image_memory(image, memory, 0) } {
         // SAFETY: frees imported memory and destroys `image` on bind failure.
         unsafe {
-            raw_device.free_memory(memory, None);
-            raw_device.destroy_image(image, None);
+            raw_device.free_memory(memory);
+            raw_device.destroy_image(image);
         }
         return Err(format!("bind AHardwareBuffer memory: {e}"));
     }

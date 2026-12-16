@@ -6,11 +6,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
-
+use super::vk_ffi as vk;
 use super::{VulkanError, build_buf_img_copy, check_same_device, lock_unpoison, state_for_layout, validate_buffer_span};
 use super::descriptors::{VulkanBindGroup, VulkanTextureView};
-use super::device::{ImageAccessState, Maintenance1Source, VulkanDeviceShared, VulkanTexture};
+use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture};
 use super::pipeline::{
     ColorAttachmentKey, DepthStencilAttachmentKey, PoolTrimEffect, PoolTrimEvent, PoolTrimState,
     RenderPassKey, VulkanComputePipeline, VulkanRenderPipeline, get_or_create_render_pass,
@@ -34,26 +33,26 @@ pub struct VulkanCommandPool {
 }
 
 impl VulkanCommandPool {
-    pub(crate) fn new(raw_device: &ash::Device, family_index: u32) -> Result<Self, VulkanError> {
-        let info = vk::CommandPoolCreateInfo::default().queue_family_index(family_index).flags(vk::CommandPoolCreateFlags::TRANSIENT);
+    pub(crate) fn new(raw_device: &vk::Device, family_index: u32) -> Result<Self, VulkanError> {
+        let info = vk::CommandPoolCreateInfo { queue_family_index: family_index, flags: vk::CommandPoolCreateFlags::TRANSIENT, ..Default::default() };
         // SAFETY: `family_index` is the validated graphics queue family on `raw_device`.
-        let raw = unsafe { raw_device.create_command_pool(&info, None) }.map_err(|e| VulkanError::from_vk("vkCreateCommandPool", e))?;
+        let raw = unsafe { raw_device.create_command_pool(&info) }.map_err(|e| VulkanError::from_vk("vkCreateCommandPool", e))?;
         Ok(Self { raw, family_index, free: Vec::new(), discarded: Vec::new(), submitted: Vec::new(), framebuffers: Vec::new(), pool_trim: PoolTrimState::Calm, current_submission_commands: 0 })
     }
 
-    pub(crate) fn allocate_one(&mut self, raw_device: &ash::Device) -> Result<vk::CommandBuffer, VulkanError> {
+    pub(crate) fn allocate_one(&mut self, raw_device: &vk::Device) -> Result<vk::CommandBuffer, VulkanError> {
         if let Some(buf) = self.free.pop() { return Ok(buf); }
-        let info = vk::CommandBufferAllocateInfo::default().command_pool(self.raw).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+        let info = vk::CommandBufferAllocateInfo { command_pool: self.raw, level: vk::CommandBufferLevel::PRIMARY, command_buffer_count: 1, ..Default::default() };
         // SAFETY: `self.raw` is a live `VkCommandPool` on `raw_device`.
         let mut bufs = unsafe { raw_device.allocate_command_buffers(&info) }
             .map_err(|e| VulkanError::from_vk("vkAllocateCommandBuffers", e))?;
         Ok(bufs.pop().unwrap())
     }
 
-    pub(crate) fn reset_after_completion(&mut self, raw_device: &ash::Device, maintenance1: &Maintenance1Source) {
+    pub(crate) fn reset_after_completion(&mut self, raw_device: &vk::Device) {
         for fb in self.framebuffers.drain(..) {
             // SAFETY: submission referencing `fb` has finished on the GPU.
-            unsafe { raw_device.destroy_framebuffer(fb, None) };
+            unsafe { raw_device.destroy_framebuffer(fb) };
         }
         let commands = core::mem::take(&mut self.current_submission_commands);
         let trim_effect = self.pool_trim.step(PoolTrimEvent::Reset { commands });
@@ -61,13 +60,13 @@ impl VulkanCommandPool {
         let has_unused = !self.free.is_empty();
 
         if has_unused || trim_effect == PoolTrimEffect::RecreatePool {
-            let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.family_index).flags(vk::CommandPoolCreateFlags::TRANSIENT);
+            let info = vk::CommandPoolCreateInfo { queue_family_index: self.family_index, flags: vk::CommandPoolCreateFlags::TRANSIENT, ..Default::default() };
             // SAFETY: creates a replacement `TRANSIENT` pool on `raw_device`.
-            if let Ok(new_pool) = unsafe { raw_device.create_command_pool(&info, None) } {
+            if let Ok(new_pool) = unsafe { raw_device.create_command_pool(&info) } {
                 self.submitted.clear();
                 self.free.clear();
                 // SAFETY: all buffers from `self.raw` are idle.
-                unsafe { raw_device.destroy_command_pool(self.raw, None) };
+                unsafe { raw_device.destroy_command_pool(self.raw) };
                 self.raw = new_pool;
                 self.pool_trim.step(PoolTrimEvent::Recreated);
                 return;
@@ -83,22 +82,17 @@ impl VulkanCommandPool {
         self.free.append(&mut self.submitted);
         // SAFETY: all buffers in `self.raw` are idle.
         unsafe { raw_device.reset_command_pool(self.raw, vk::CommandPoolResetFlags::empty()) }.ok();
-        match maintenance1 {
-            // SAFETY: `VK_KHR_maintenance1` extension loader is live.
-            Maintenance1Source::Extension(ext) => unsafe { ext.trim_command_pool(self.raw, vk::CommandPoolTrimFlagsKHR::empty()) },
-            // SAFETY: Vulkan 1.1+ promoted `vkTrimCommandPool`.
-            Maintenance1Source::Promoted => unsafe { raw_device.trim_command_pool(self.raw, vk::CommandPoolTrimFlags::empty()) },
-            Maintenance1Source::None => {}
-        }
+        // SAFETY: `trim_command_pool` is a no-op if neither Vulkan 1.1 nor `VK_KHR_maintenance1` is present.
+        unsafe { raw_device.trim_command_pool(self.raw, vk::CommandPoolTrimFlags::empty()) };
     }
 
-    pub(crate) fn destroy(mut self, raw_device: &ash::Device) {
+    pub(crate) fn destroy(mut self, raw_device: &vk::Device) {
         for fb in self.framebuffers.drain(..) {
             // SAFETY: pool is idle or device is shutting down.
-            unsafe { raw_device.destroy_framebuffer(fb, None) };
+            unsafe { raw_device.destroy_framebuffer(fb) };
         }
         // SAFETY: destroys pool and frees all its buffers.
-        unsafe { raw_device.destroy_command_pool(self.raw, None) };
+        unsafe { raw_device.destroy_command_pool(self.raw) };
     }
 }
 
@@ -108,13 +102,13 @@ pub(crate) struct CommandPoolRecycler {
 }
 
 impl CommandPoolRecycler {
-    pub(crate) fn acquire(&self, raw: &ash::Device, family: u32) -> Result<VulkanCommandPool, VulkanError> {
+    pub(crate) fn acquire(&self, raw: &vk::Device, family: u32) -> Result<VulkanCommandPool, VulkanError> {
         if let Some(pool) = lock_unpoison(&self.pools).pop() { return Ok(pool); }
         VulkanCommandPool::new(raw, family)
     }
 
-    pub(crate) fn recycle(&self, raw: &ash::Device, m1: &Maintenance1Source, mut pool: VulkanCommandPool) {
-        pool.reset_after_completion(raw, m1);
+    pub(crate) fn recycle(&self, raw: &vk::Device, mut pool: VulkanCommandPool) {
+        pool.reset_after_completion(raw);
         let overflow = {
             let mut guard = lock_unpoison(&self.pools);
             if guard.len() < MAX_IDLE_COMMAND_POOLS { guard.push(pool); None } else { Some(pool) }
@@ -122,7 +116,7 @@ impl CommandPoolRecycler {
         if let Some(excess) = overflow { excess.destroy(raw); }
     }
 
-    pub(crate) fn destroy_all(&self, raw: &ash::Device) {
+    pub(crate) fn destroy_all(&self, raw: &vk::Device) {
         let pools = core::mem::take(&mut *lock_unpoison(&self.pools));
         for pool in pools { pool.destroy(raw); }
     }
@@ -239,7 +233,7 @@ impl VulkanCommandEncoder {
                 return Err(err);
             }
         };
-        let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let begin = vk::CommandBufferBeginInfo { flags: vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT, ..Default::default() };
         // SAFETY: `active` was freshly allocated/reset from `pool` on `shared.raw`.
         if let Err(err) = unsafe { shared.raw.begin_command_buffer(active, &begin) } {
             pool.discarded.push(active);
@@ -434,7 +428,7 @@ impl VulkanCommandEncoder {
                     entry.2 = target;
                     continue;
                 }
-                let barrier = vk::ImageMemoryBarrier::default().src_access_mask(prev.access).dst_access_mask(target.access).old_layout(prev.layout).new_layout(target.layout).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).image(tex.raw()).subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: 1 });
+                let barrier = vk::ImageMemoryBarrier { src_access_mask: prev.access, dst_access_mask: target.access, old_layout: prev.layout, new_layout: target.layout, src_queue_family_index: vk::QUEUE_FAMILY_IGNORED, dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED, image: tex.raw(), subresource_range: vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: 1 }, ..Default::default() };
                 // SAFETY: `self.active` is recording and `tex` is retained in `self.uses`.
                 unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, prev.stage, target.stage, vk::DependencyFlags::empty(), &[], &[], &[barrier]) };
                 entry.2 = target;
@@ -446,13 +440,13 @@ impl VulkanCommandEncoder {
     }
 
     pub(crate) fn emit_transfer_write_barrier(&mut self) {
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_READ);
+        let mb = vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_READ, ..Default::default() };
         // SAFETY: global execution + memory barrier on recording `self.active`.
         unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
     }
 
     pub(crate) fn emit_compute_write_barrier(&mut self) {
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_READ);
+        let mb = vk::MemoryBarrier { src_access_mask: vk::AccessFlags::SHADER_WRITE, dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_READ, ..Default::default() };
         let dst_stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST;
         // SAFETY: global compute write->read/write/indirect barrier on recording `self.active`.
         unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, vk::PipelineStageFlags::COMPUTE_SHADER, dst_stages, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
@@ -468,9 +462,9 @@ impl VulkanCommandEncoder {
         &mut self,
         src_stage: vk::PipelineStageFlags,
         dst_stage: vk::PipelineStageFlags,
-        memory_barriers: &[vk::MemoryBarrier<'_>],
-        buffer_barriers: &[vk::BufferMemoryBarrier<'_>],
-        image_barriers: &[vk::ImageMemoryBarrier<'_>],
+        memory_barriers: &[vk::MemoryBarrier],
+        buffer_barriers: &[vk::BufferMemoryBarrier],
+        image_barriers: &[vk::ImageMemoryBarrier],
     ) {
         // SAFETY: caller guarantees handle validity and lifetime through submission completion.
         unsafe {
@@ -559,15 +553,15 @@ impl VulkanCommandEncoder {
         let (width, height) = expected_extent
             .ok_or(VulkanError::InvalidArgument("render pass requires at least one attachment"))?;
         let render_pass = get_or_create_render_pass(&self.shared, &RenderPassKey { color_attachments: color_keys, depth_stencil: ds_key })?;
-        let fb_info = vk::FramebufferCreateInfo::default().render_pass(render_pass).attachments(&fb_views).width(width).height(height).layers(1);
+        let fb_info = vk::FramebufferCreateInfo { render_pass, attachment_count: fb_views.len() as u32, p_attachments: fb_views.as_ptr(), width, height, layers: 1, ..Default::default() };
         // SAFETY: `render_pass` and `fb_views` are verified on `self.shared.raw`.
-        let framebuffer = unsafe { self.shared.raw.create_framebuffer(&fb_info, None) }
+        let framebuffer = unsafe { self.shared.raw.create_framebuffer(&fb_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateFramebuffer", e))?;
         if let Some(pool) = self.pool.as_mut() { pool.framebuffers.push(framebuffer); }
 
         let vp = super::pass_state::flipped_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0)?;
         self.pass_binds.reset();
-        let begin = vk::RenderPassBeginInfo::default().render_pass(render_pass).framebuffer(framebuffer).render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } }).clear_values(&clears);
+        let begin = vk::RenderPassBeginInfo { render_pass, framebuffer, render_area: vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } }, clear_value_count: clears.len() as u32, p_clear_values: clears.as_ptr(), ..Default::default() };
         // SAFETY: `self.active` is recording outside a render pass; `framebuffer` outlives submit.
         unsafe {
             self.shared.raw.cmd_begin_render_pass(self.active, &begin, vk::SubpassContents::INLINE);

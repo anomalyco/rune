@@ -2,7 +2,7 @@
 
 use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
 use crate::native_surface::vk_sync_fd;
-use ash::vk;
+use rune_gpu::vk;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 

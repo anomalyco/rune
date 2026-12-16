@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
+use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::device::VulkanDeviceShared;
@@ -114,16 +114,16 @@ impl SwapchainRetired {
         let Self { raw, views, semaphores, surface_handle } = self;
         for view in views {
             // SAFETY: all submissions referencing this swapchain generation have completed.
-            unsafe { shared.raw.destroy_image_view(view, None) };
+            unsafe { shared.raw.destroy_image_view(view) };
         }
         for sem in semaphores {
             // SAFETY: all submissions referencing this swapchain generation have completed.
-            unsafe { shared.raw.destroy_semaphore(sem, None) };
+            unsafe { shared.raw.destroy_semaphore(sem) };
         }
         if raw != vk::SwapchainKHR::null() {
             // SAFETY: all acquired textures and submissions referencing `raw` have finished, and
             // `surface_handle` keeps the parent `VkSurfaceKHR` alive across this call.
-            unsafe { shared.swapchain_loader.destroy_swapchain(raw, None) };
+            unsafe { shared.raw.destroy_swapchain(raw) };
         }
         drop(surface_handle);
     }
@@ -199,15 +199,15 @@ impl Drop for SwapchainBuildGuard<'_> {
     fn drop(&mut self) {
         for v in self.views.drain(..) {
             // SAFETY: error-path teardown of freshly created views.
-            unsafe { self.device.raw.destroy_image_view(v, None) };
+            unsafe { self.device.raw.destroy_image_view(v) };
         }
         for s in self.semaphores.drain(..) {
             // SAFETY: error-path teardown of freshly created semaphores.
-            unsafe { self.device.raw.destroy_semaphore(s, None) };
+            unsafe { self.device.raw.destroy_semaphore(s) };
         }
         if self.raw != vk::SwapchainKHR::null() {
             // SAFETY: error-path teardown of freshly created swapchain.
-            unsafe { self.device.swapchain_loader.destroy_swapchain(self.raw, None) };
+            unsafe { self.device.raw.destroy_swapchain(self.raw) };
         }
     }
 }
@@ -250,26 +250,28 @@ impl VulkanSurfaceTexture {
         self.generation.present_semaphores[self.index as usize]
     }
 
-    pub(crate) fn record_layout_barrier(&self, raw: &ash::Device, cmd: vk::CommandBuffer, new: vk::ImageLayout) -> bool {
+    pub(crate) fn record_layout_barrier(&self, raw: &vk::Device, cmd: vk::CommandBuffer, new: vk::ImageLayout) -> bool {
         let old = self.generation.image_layout(self.index);
         let src = super::state_for_layout(old);
         let dst = super::state_for_layout(new);
         if old == new && !src.has_write_access() { return false; }
-        let barrier = vk::ImageMemoryBarrier::default()
-            .src_access_mask(src.access)
-            .dst_access_mask(dst.access)
-            .old_layout(old)
-            .new_layout(new)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(self.raw_image())
-            .subresource_range(vk::ImageSubresourceRange {
+        let barrier = vk::ImageMemoryBarrier {
+            src_access_mask: src.access,
+            dst_access_mask: dst.access,
+            old_layout: old,
+            new_layout: new,
+            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            image: self.raw_image(),
+            subresource_range: vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
                 layer_count: 1,
-            });
+            },
+            ..Default::default()
+        };
         // SAFETY: `self.raw_image()` is kept alive by `self.generation` and `cmd` is recording.
         unsafe { raw.cmd_pipeline_barrier(cmd, src.stage, dst.stage, vk::DependencyFlags::empty(), &[], &[], &[barrier]) };
         self.generation.set_image_layout(self.index, new);
@@ -306,13 +308,22 @@ impl VulkanSurfaceTexture {
                 }
                 super::sync::SubmitSignal::Fence { slot, .. } => slot.raw,
             };
-            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sig_vals);
-            let mut info = vk::SubmitInfo::default()
-                .wait_semaphores(&wait_sems)
-                .wait_dst_stage_mask(&wait_stages)
-                .signal_semaphores(&sig_sems);
+            let mut tl = vk::TimelineSemaphoreSubmitInfo {
+                signal_semaphore_value_count: sig_vals.len() as u32,
+                p_signal_semaphore_values: sig_vals.as_ptr(),
+                ..Default::default()
+            };
+            let mut info = vk::SubmitInfo {
+                wait_semaphore_count: wait_sems.len() as u32,
+                p_wait_semaphores: wait_sems.as_ptr(),
+                p_wait_dst_stage_mask: wait_stages.as_ptr(),
+                signal_semaphore_count: sig_sems.len() as u32,
+                p_signal_semaphores: sig_sems.as_ptr(),
+                ..Default::default()
+            };
             if matches!(signal, super::sync::SubmitSignal::Timeline { .. }) {
-                info = info.push_next(&mut tl);
+                // SAFETY: `info` and `tl` have Vulkan headers and stay live across `vkQueueSubmit`.
+                unsafe { vk::push_next(&mut info, &mut tl) };
             }
             let res = {
                 let _q = lock_unpoison(&dev.queue_lock);
@@ -360,16 +371,14 @@ impl VulkanSwapchain {
         old: Option<VulkanSwapchain>,
     ) -> Result<Self, VulkanError> {
         let surface = surface_handle.raw;
-        let surface_loader = device
-            .instance
-            .surface_loader
-            .as_ref()
-            .ok_or(VulkanError::Unsupported("VK_KHR_surface"))?;
+        if !device.instance.raw.has_surface() {
+            return Err(VulkanError::Unsupported("VK_KHR_surface"));
+        }
         // SAFETY: `device.physical_device` and `surface` belong to `device.instance`.
-        let caps = unsafe { surface_loader.get_physical_device_surface_capabilities(device.physical_device, surface) }
+        let caps = unsafe { device.instance.raw.get_physical_device_surface_capabilities(device.physical_device, surface) }
             .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?;
         // SAFETY: `device.physical_device` and `surface` belong to `device.instance`.
-        let modes = unsafe { surface_loader.get_physical_device_surface_present_modes(device.physical_device, surface) }
+        let modes = unsafe { device.instance.raw.get_physical_device_surface_present_modes(device.physical_device, surface) }
             .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
 
         let vk_format = super::texture_format_to_vk(config.format);
@@ -388,23 +397,25 @@ impl VulkanSwapchain {
             .filter(|o| Arc::ptr_eq(&o.generation.device, device))
             .map_or(vk::SwapchainKHR::null(), |o| o.generation.raw);
 
-        let create_info = vk::SwapchainCreateInfoKHR::default()
-            .surface(surface)
-            .min_image_count(min_image_count)
-            .image_format(vk_format)
-            .image_color_space(surface_color_space_to_vk(config.color_space))
-            .image_extent(extent)
-            .image_array_layers(1)
-            .image_usage(image_usage)
-            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(caps.current_transform)
-            .composite_alpha(select_composite_alpha(config.alpha_mode, caps.supported_composite_alpha))
-            .present_mode(select_present_mode(config.present_mode, &modes))
-            .clipped(true)
-            .old_swapchain(old_handle);
+        let create_info = vk::SwapchainCreateInfoKHR {
+            surface,
+            min_image_count,
+            image_format: vk_format,
+            image_color_space: surface_color_space_to_vk(config.color_space),
+            image_extent: extent,
+            image_array_layers: 1,
+            image_usage,
+            image_sharing_mode: vk::SharingMode::EXCLUSIVE,
+            pre_transform: caps.current_transform,
+            composite_alpha: select_composite_alpha(config.alpha_mode, caps.supported_composite_alpha),
+            present_mode: select_present_mode(config.present_mode, &modes),
+            clipped: vk::TRUE,
+            old_swapchain: old_handle,
+            ..Default::default()
+        };
 
         // SAFETY: `create_info` references a live `surface` and (if non-null) an `old_swapchain` on `device`.
-        let raw = unsafe { device.swapchain_loader.create_swapchain(&create_info, None) }
+        let raw = unsafe { device.raw.create_swapchain(&create_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateSwapchainKHR", e))?;
         let mut guard = SwapchainBuildGuard { device, raw, views: Vec::new(), semaphores: Vec::new() };
 
@@ -413,23 +424,25 @@ impl VulkanSwapchain {
         drop(old);
 
         // SAFETY: `guard.raw` is a newly created live `VkSwapchainKHR`.
-        let images = unsafe { device.swapchain_loader.get_swapchain_images(guard.raw) }
+        let images = unsafe { device.raw.get_swapchain_images(guard.raw) }
             .map_err(|e| VulkanError::from_vk("vkGetSwapchainImagesKHR", e))?;
 
         for &image in &images {
-            let view_info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(vk_format)
-                .subresource_range(vk::ImageSubresourceRange {
+            let view_info = vk::ImageViewCreateInfo {
+                image,
+                view_type: vk::ImageViewType::TYPE_2D,
+                format: vk_format,
+                subresource_range: vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
                     level_count: 1,
                     base_array_layer: 0,
                     layer_count: 1,
-                });
+                },
+                ..Default::default()
+            };
             // SAFETY: `image` is a live swapchain image with `vk_format`.
-            let view = unsafe { device.raw.create_image_view(&view_info, None) }
+            let view = unsafe { device.raw.create_image_view(&view_info) }
                 .map_err(|e| VulkanError::from_vk("vkCreateImageView(swapchain)", e))?;
             guard.views.push(view);
         }
@@ -438,7 +451,7 @@ impl VulkanSwapchain {
         let mut acquire_semaphores = Vec::with_capacity(sem_count);
         for _ in 0..sem_count {
             // SAFETY: creates a binary acquire semaphore on `device.raw`.
-            let s = unsafe { device.raw.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+            let s = unsafe { device.raw.create_semaphore(&vk::SemaphoreCreateInfo::default()) }
                 .map_err(|e| VulkanError::from_vk("vkCreateSemaphore(acquire)", e))?;
             guard.semaphores.push(s);
             acquire_semaphores.push(Mutex::new(AcquireSemSlot { acquire: s, previously_used_serial: 0 }));
@@ -446,7 +459,7 @@ impl VulkanSwapchain {
         let mut present_semaphores = Vec::with_capacity(images.len());
         for _ in 0..images.len() {
             // SAFETY: creates a binary present semaphore on `device.raw`.
-            let s = unsafe { device.raw.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+            let s = unsafe { device.raw.create_semaphore(&vk::SemaphoreCreateInfo::default()) }
                 .map_err(|e| VulkanError::from_vk("vkCreateSemaphore(present)", e))?;
             guard.semaphores.push(s);
             present_semaphores.push(s);
@@ -514,7 +527,7 @@ impl VulkanSwapchain {
 
         // SAFETY: `self.generation.raw` and `acq_sem` are live and idle on `self.generation.device`.
         let result = unsafe {
-            self.generation.device.swapchain_loader.acquire_next_image(
+            self.generation.device.raw.acquire_next_image(
                 self.generation.raw, timeout_ns, acq_sem, vk::Fence::null(),
             )
         };
@@ -565,29 +578,36 @@ impl VulkanSwapchain {
         let wait_sems = [texture.present_semaphore()];
         let swapchains = [self.generation.raw];
         let indices = [texture.index];
-        let mut info = vk::PresentInfoKHR::default()
-            .wait_semaphores(&wait_sems)
-            .swapchains(&swapchains)
-            .image_indices(&indices);
+        let mut info = vk::PresentInfoKHR {
+            wait_semaphore_count: wait_sems.len() as u32,
+            p_wait_semaphores: wait_sems.as_ptr(),
+            swapchain_count: swapchains.len() as u32,
+            p_swapchains: swapchains.as_ptr(),
+            p_image_indices: indices.as_ptr(),
+            ..Default::default()
+        };
 
         let rects = self.present_rects.take_for_present();
         let region;
         let mut regions;
         if !rects.is_empty() {
-            region = [vk::PresentRegionKHR::default().rectangles(&rects)];
-            regions = vk::PresentRegionsKHR::default().regions(&region);
-            info = info.push_next(&mut regions);
+            region = [vk::PresentRegionKHR {
+                rectangle_count: rects.len() as u32,
+                p_rectangles: rects.as_ptr(),
+            }];
+            regions = vk::PresentRegionsKHR {
+                swapchain_count: region.len() as u32,
+                p_regions: region.as_ptr(),
+                ..Default::default()
+            };
+            // SAFETY: `info` and `regions` have Vulkan headers and outlive `vkQueuePresentKHR`.
+            unsafe { vk::push_next(&mut info, &mut regions) };
         }
 
         let present_result = {
             let _lock = lock_unpoison(&queue.shared.queue_lock);
             // SAFETY: serialized by `queue_lock`; `info`, `regions`, `region`, and `rects` outlive the call.
-            unsafe {
-                self.generation
-                    .device
-                    .swapchain_loader
-                    .queue_present(queue.shared.graphics_queue, &info)
-            }
+            unsafe { self.generation.device.raw.queue_present(queue.shared.graphics_queue, &info) }
         };
         texture.presented_or_discarded = true;
         self.present_rects.on_present_result(present_result.is_ok());

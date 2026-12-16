@@ -7,7 +7,7 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
+use super::vk_ffi as vk;
 
 use crate::types::{
     BufferDescriptor, BufferUsages, ExternalTextureDescriptor, ExternalTextureParams, Extent3d,
@@ -106,11 +106,9 @@ impl VulkanQuerySet {
             QueryType::Occlusion => vk::QueryType::OCCLUSION,
             QueryType::Timestamp => vk::QueryType::TIMESTAMP,
         };
-        let info = vk::QueryPoolCreateInfo::default()
-            .query_type(vk_ty)
-            .query_count(desc.count);
+        let info = vk::QueryPoolCreateInfo { query_type: vk_ty, query_count: desc.count, ..Default::default() };
         // SAFETY: `info` has valid query type and positive query count on `shared.raw`.
-        let raw = unsafe { shared.raw.create_query_pool(&info, None) }
+        let raw = unsafe { shared.raw.create_query_pool(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateQueryPool", e))?;
         Ok(Self {
             inner: Arc::new(VulkanQuerySetInner {
@@ -614,7 +612,7 @@ impl VulkanCommandEncoder {
     /// submitted command buffer finishes executing on the GPU.
     pub unsafe fn with_raw_vk_cmd<R>(
         &mut self,
-        f: impl FnOnce(&ash::Device, vk::CommandBuffer) -> R,
+        f: impl FnOnce(&vk::Device, vk::CommandBuffer) -> R,
     ) -> R {
         self.record_cmd(1);
         f(&self.shared.raw, self.active)

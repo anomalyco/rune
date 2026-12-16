@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use ash::vk;
+use super::vk_ffi as vk;
 
 use super::{VulkanError, lock_unpoison};
 
@@ -341,7 +341,7 @@ unsafe impl Send for Slab {}
 
 /// RAII rollback guard for a freshly allocated raw `VkDeviceMemory` + global slot.
 struct RawMemoryGuard<'a> {
-    raw: &'a ash::Device,
+    raw: &'a vk::Device,
     live_counter: &'a AtomicU32,
     memory: vk::DeviceMemory,
     was_mapped: bool,
@@ -363,7 +363,7 @@ impl Drop for RawMemoryGuard<'_> {
                 unsafe { self.raw.unmap_memory(self.memory) };
             }
             // SAFETY: `memory` is unbound and freed on rollback.
-            unsafe { self.raw.free_memory(self.memory, None) };
+            unsafe { self.raw.free_memory(self.memory) };
             release_slot(self.live_counter);
         }
     }
@@ -375,13 +375,13 @@ struct FreedMemory {
 }
 
 impl FreedMemory {
-    fn destroy(self, raw: &ash::Device, live_counter: &AtomicU32) {
+    fn destroy(self, raw: &vk::Device, live_counter: &AtomicU32) {
         if self.was_mapped {
             // SAFETY: `memory` has zero live suballocations referencing its mapped pointer.
             unsafe { raw.unmap_memory(self.memory) };
         }
         // SAFETY: `memory` is unbound and freed strictly outside allocator locks.
-        unsafe { raw.free_memory(self.memory, None) };
+        unsafe { raw.free_memory(self.memory) };
         release_slot(live_counter);
     }
 }
@@ -484,8 +484,10 @@ impl VulkanAllocator {
         }
     }
 
-    pub fn allocate(
-        &self, raw: &ash::Device, reqs: vk::MemoryRequirements, class: MemoryClass, kind: AllocationKind,
+    /// # Safety
+    /// `raw` must wrap the live `VkDevice` that owns this allocator and outlives the allocation.
+    pub(crate) unsafe fn allocate(
+        &self, raw: &vk::Device, reqs: vk::MemoryRequirements, class: MemoryClass, kind: AllocationKind,
     ) -> Result<VulkanAllocation, VulkanError> {
         let (memory_type_index, is_coherent) = self
             .find_memory_type(reqs.memory_type_bits, class)
@@ -575,7 +577,7 @@ impl VulkanAllocator {
 
     #[allow(clippy::too_many_arguments)]
     fn alloc_dedicated(
-        &self, raw: &ash::Device, size: u64, memory_type_index: u32, is_coherent: bool,
+        &self, raw: &vk::Device, size: u64, memory_type_index: u32, is_coherent: bool,
         wants_map: bool, dedicated_kind: Option<AllocationKind>, reserved_host_slot: bool, reserved_image_slot: bool,
     ) -> Result<VulkanAllocation, VulkanError> {
         let (guard, mapped_ptr) = self.alloc_raw_guarded(raw, size, memory_type_index, wants_map, dedicated_kind)?;
@@ -593,23 +595,26 @@ impl VulkanAllocator {
     }
 
     fn alloc_raw_guarded<'a>(
-        &'a self, raw: &'a ash::Device, size: u64, memory_type_index: u32, wants_map: bool, dedicated_kind: Option<AllocationKind>,
+        &'a self, raw: &'a vk::Device, size: u64, memory_type_index: u32, wants_map: bool, dedicated_kind: Option<AllocationKind>,
     ) -> Result<(RawMemoryGuard<'a>, Option<NonNull<u8>>), VulkanError> {
         if !try_reserve_slot(&self.live_vk_allocations, self.max_memory_allocations) {
             return Err(VulkanError::OutOfMemory);
         }
         let mut dedicated_info = dedicated_kind.map(|k| match k {
-            AllocationKind::Buffer(buf) => vk::MemoryDedicatedAllocateInfo::default().buffer(buf),
-            AllocationKind::Image(img) => vk::MemoryDedicatedAllocateInfo::default().image(img),
+            AllocationKind::Buffer(buf) => vk::MemoryDedicatedAllocateInfo { buffer: buf, ..Default::default() },
+            AllocationKind::Image(img) => vk::MemoryDedicatedAllocateInfo { image: img, ..Default::default() },
         });
-        let mut alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(size)
-            .memory_type_index(memory_type_index);
+        let mut alloc_info = vk::MemoryAllocateInfo {
+            allocation_size: size,
+            memory_type_index,
+            ..Default::default()
+        };
         if let Some(ref mut d) = dedicated_info {
-            alloc_info = alloc_info.push_next(d);
+            // SAFETY: both structs have Vulkan headers and stay live across `vkAllocateMemory`.
+            unsafe { vk::push_next(&mut alloc_info, d) };
         }
         // SAFETY: `alloc_info` uses a validated memory type index and positive size.
-        let memory = match unsafe { raw.allocate_memory(&alloc_info, None) } {
+        let memory = match unsafe { raw.allocate_memory(&alloc_info) } {
             Ok(m) => m,
             Err(err) => {
                 release_slot(&self.live_vk_allocations);
@@ -629,7 +634,9 @@ impl VulkanAllocator {
         Ok((guard, mapped_ptr))
     }
 
-    pub fn free(&self, raw: &ash::Device, allocation: VulkanAllocation) {
+    /// # Safety
+    /// `raw` must wrap the live `VkDevice` that created `allocation`, and `allocation` must be idle.
+    pub(crate) unsafe fn free(&self, raw: &vk::Device, allocation: VulkanAllocation) {
         let freed: Option<FreedMemory> = match allocation.backing {
             BackingKind::Dedicated { reserved_host_slot, reserved_image_slot } => {
                 if reserved_host_slot { release_slot(&self.dedicated_host_buffers); }
@@ -655,19 +662,23 @@ impl VulkanAllocator {
         }
     }
 
-    pub fn flush_range(&self, raw: &ash::Device, alloc: &VulkanAllocation, rel_offset: u64, len: u64) -> Result<(), VulkanError> {
+    /// # Safety
+    /// `raw` must wrap the live `VkDevice` owning `alloc`, and `alloc` must remain mapped.
+    pub(crate) unsafe fn flush_range(&self, raw: &vk::Device, alloc: &VulkanAllocation, rel_offset: u64, len: u64) -> Result<(), VulkanError> {
         if alloc.is_coherent || len == 0 { return Ok(()); }
         let (offset, size) = compute_non_coherent_range(alloc.offset, alloc.backing_size, rel_offset, len, self.non_coherent_atom_size);
-        let range = vk::MappedMemoryRange::default().memory(alloc.memory).offset(offset).size(size);
+        let range = vk::MappedMemoryRange { memory: alloc.memory, offset, size, ..Default::default() };
         // SAFETY: `alloc.memory` is persistently mapped and `(offset, size)` is atom-aligned and clamped.
         unsafe { raw.flush_mapped_memory_ranges(&[range]) }
             .map_err(|e| VulkanError::from_vk("vkFlushMappedMemoryRanges", e))
     }
 
-    pub fn invalidate_range(&self, raw: &ash::Device, alloc: &VulkanAllocation, rel_offset: u64, len: u64) -> Result<(), VulkanError> {
+    /// # Safety
+    /// `raw` must wrap the live `VkDevice` owning `alloc`, and `alloc` must remain mapped.
+    pub(crate) unsafe fn invalidate_range(&self, raw: &vk::Device, alloc: &VulkanAllocation, rel_offset: u64, len: u64) -> Result<(), VulkanError> {
         if alloc.is_coherent || len == 0 { return Ok(()); }
         let (offset, size) = compute_non_coherent_range(alloc.offset, alloc.backing_size, rel_offset, len, self.non_coherent_atom_size);
-        let range = vk::MappedMemoryRange::default().memory(alloc.memory).offset(offset).size(size);
+        let range = vk::MappedMemoryRange { memory: alloc.memory, offset, size, ..Default::default() };
         // SAFETY: `alloc.memory` is persistently mapped and `(offset, size)` is atom-aligned and clamped.
         unsafe { raw.invalidate_mapped_memory_ranges(&[range]) }
             .map_err(|e| VulkanError::from_vk("vkInvalidateMappedMemoryRanges", e))
@@ -695,7 +706,7 @@ impl VulkanAllocator {
         }
     }
 
-    pub(crate) fn destroy_all(&self, raw: &ash::Device) {
+    pub(crate) fn destroy_all(&self, raw: &vk::Device) {
         let to_free: Vec<FreedMemory> = {
             let mut state = lock_unpoison(&self.state);
             state.pools.drain().flat_map(|(_, slabs)| slabs).map(|s| FreedMemory {

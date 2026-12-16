@@ -1,4 +1,4 @@
-//! Direct static Vulkan (`ash 0.38`) backend for Linux and Android.
+//! Direct static Vulkan backend for Linux and Android (first-party `vk_ffi`).
 //!
 //! Zero-vtable concrete `Vulkan*` handles with a custom two-tier memory allocator (lowest-address
 //! TLSF slabs `< 256 KiB` + capped `VkMemoryDedicatedAllocateInfo` allocations `>= 256 KiB`),
@@ -25,6 +25,7 @@ pub mod surface;
 pub mod swapchain;
 pub mod sync;
 pub mod texture;
+pub mod vk_ffi;
 
 /// Standalone `rune-gpu` API types (bit-for-bit `wgpu-types` compatible, zero `wgpu` dependency).
 pub mod types {
@@ -45,8 +46,7 @@ pub use descriptors::{
     VulkanBindResource, VulkanPipelineLayout, VulkanSampler, VulkanTextureView,
 };
 pub use device::{
-    DeviceKey, ImageAccessState, Maintenance1Source, TextureMemoryKind, TimelineSource,
-    VulkanDevice, VulkanDeviceShared, VulkanTexture,
+    DeviceKey, ImageAccessState, TextureMemoryKind, VulkanDevice, VulkanDeviceShared, VulkanTexture,
 };
 pub use instance::{
     VulkanAdapter, VulkanAdapterInfo, VulkanInstance, VulkanInstanceShared,
@@ -89,7 +89,7 @@ pub(crate) fn check_same_device(
 
 use core::fmt;
 
-use ash::vk;
+use self::vk_ffi as vk;
 
 use crate::types::{
     AddressMode, Extent3d, Origin3d, AstcBlock, AstcChannel, BlendFactor, BlendOperation, BufferUsages,

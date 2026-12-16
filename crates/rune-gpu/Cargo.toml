@@ -76,9 +76,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-ash = "0.38"
 libc = { workspace = true }
-libloading = "0.8"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rune-staging = { workspace = true }

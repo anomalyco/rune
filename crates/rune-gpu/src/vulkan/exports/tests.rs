@@ -48,7 +48,7 @@ fn vulkan_exports_facade_copy_clear_query_and_deferred_destroy() {
         );
         assert_ne!((bus, dev), ("00", "00"), "unpopulated PCI bus/device must be omitted");
     }
-    if !adapter.0.supports_extension(ash::ext::pci_bus_info::NAME) {
+    if !adapter.0.supports_extension(super::super::vk_ffi::EXT_PCI_BUS_INFO_NAME) {
         assert!(
             info.device_pci_bus_id.is_empty(),
             "device_pci_bus_id must stay empty without VK_EXT_pci_bus_info",
@@ -746,7 +746,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 
 #[test]
 fn vulkan_exports_unrelated_submit_does_not_consume_active_surface() {
-    use ash::vk::{self, Handle};
+    use super::super::vk_ffi as vk;
     use std::sync::Mutex;
 
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
