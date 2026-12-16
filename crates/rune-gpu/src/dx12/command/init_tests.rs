@@ -11,8 +11,8 @@ use crate::dx12::{
 use crate::lazy_init::SubresourceRange;
 use crate::win_com::d3d12::{
     D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
 };
 use crate::types::{
     BufferDescriptor, BufferUsages, Color, CommandEncoderDescriptor, DeviceDescriptor, Extent3d,
@@ -881,7 +881,7 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
     assert_eq!(ds.committed_subresource_state(d_sub), D3D12_RESOURCE_STATE_DEPTH_WRITE);
     assert_eq!(ds.committed_subresource_state(s_sub), D3D12_RESOURCE_STATE_DEPTH_WRITE);
     assert_eq!(ds.committed_subresource_state(0), D3D12_RESOURCE_STATE_COMMON);
-    assert_eq!(s8.committed_subresource_state(0), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    assert_eq!(s8.committed_subresource_state(0), D3D12_RESOURCE_STATE_DEPTH_READ);
     assert_eq!(s8.committed_subresource_state(1), D3D12_RESOURCE_STATE_DEPTH_WRITE);
     let (dw, srv) = (D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     let ds_s = mk_tex(8, 8, 2, 2, 1, Tf::Depth24PlusStencil8, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);

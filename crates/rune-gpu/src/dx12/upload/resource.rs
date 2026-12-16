@@ -6,7 +6,7 @@
 
 use std::ptr::{self, NonNull};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -550,7 +550,9 @@ impl Dx12Texture {
 
         let dsv = if is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
             let h = self.heaps.dsv.alloc(&self.device)?;
-            let dsv_desc = build_dsv_desc(self, format, view_dim, base_mip, base_layer, layer_count);
+            let dsv_desc = build_dsv_desc(
+                self, format, view_dim, base_mip, base_layer, layer_count, D3D12_DSV_FLAG_NONE,
+            );
             // SAFETY: `self.resource` and `h.raw` are valid for creating a DSV.
             unsafe { self.device.CreateDepthStencilView(&self.resource, Some(&dsv_desc), h.raw) };
             Some(h)
@@ -595,7 +597,9 @@ impl Dx12Texture {
             base_layer,
             layer_count,
             aspect: desc.aspect,
-            inner: Arc::new(Dx12TextureViewInner { rtv, dsv, srv, uav, heaps: Arc::clone(&self.heaps) }),
+            inner: Arc::new(Dx12TextureViewInner {
+                rtv, dsv, ro_dsvs: Default::default(), srv, uav, heaps: Arc::clone(&self.heaps),
+            }),
         })
     }
 
@@ -617,7 +621,7 @@ impl Dx12Texture {
         };
         let (rtv, dsv) = if is_depth {
             let h = self.heaps.dsv.alloc(&self.device)?;
-            let d = build_dsv_desc(self, self.format, view_dim, mip, layer, 1);
+            let d = build_dsv_desc(self, self.format, view_dim, mip, layer, 1, D3D12_DSV_FLAG_NONE);
             // SAFETY: `self.resource` and `h.raw` are valid for creating a DSV.
             unsafe { self.device.CreateDepthStencilView(&self.resource, Some(&d), h.raw) };
             (None, Some(h))
@@ -637,7 +641,9 @@ impl Dx12Texture {
             base_layer: layer,
             layer_count: 1,
             aspect: types::TextureAspect::All,
-            inner: Arc::new(Dx12TextureViewInner { rtv, dsv, srv: None, uav: None, heaps: Arc::clone(&self.heaps) }),
+            inner: Arc::new(Dx12TextureViewInner {
+                rtv, dsv, ro_dsvs: Default::default(), srv: None, uav: None, heaps: Arc::clone(&self.heaps),
+            }),
         }))
     }
 }
@@ -645,6 +651,8 @@ impl Dx12Texture {
 struct Dx12TextureViewInner {
     rtv: Option<CpuHandle>,
     dsv: Option<CpuHandle>,
+    /// Lazily created read-only DSV variants indexed by `(flags.0 - 1) as usize` (`1..=3`).
+    ro_dsvs: [OnceLock<CpuHandle>; 3],
     srv: Option<CpuHandle>,
     uav: Option<CpuHandle>,
     heaps: Arc<DescriptorHeaps>,
@@ -657,6 +665,9 @@ impl Drop for Dx12TextureViewInner {
         unsafe {
             if let Some(h) = self.rtv { self.heaps.rtv.free(h); }
             if let Some(h) = self.dsv { self.heaps.dsv.free(h); }
+            for slot in &mut self.ro_dsvs {
+                if let Some(h) = slot.take() { self.heaps.dsv.free(h); }
+            }
             if let Some(h) = self.srv { self.heaps.cbv_cpu.free(h); }
             if let Some(h) = self.uav { self.heaps.cbv_cpu.free(h); }
         }
@@ -685,6 +696,42 @@ impl Dx12TextureView {
     #[inline]
     pub(crate) fn dsv(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         self.inner.dsv.map(|h| h.raw)
+    }
+    /// Returns the CPU DSV handle matching `flags` (`0..=3`), lazily creating and caching read-only
+    /// variants (`READ_ONLY_DEPTH`, `READ_ONLY_STENCIL`, or both) without poisoning on alloc failure.
+    pub(crate) fn dsv_with_flags(
+        &self,
+        flags: D3D12_DSV_FLAGS,
+    ) -> Result<Option<D3D12_CPU_DESCRIPTOR_HANDLE>, Dx12Error> {
+        if flags == D3D12_DSV_FLAG_NONE {
+            return Ok(self.dsv());
+        }
+        if !(1..=3).contains(&flags.0) {
+            return Err(Dx12Error::InvalidArgument(format!("invalid DSV flags: {}", flags.0)));
+        }
+        if self.inner.dsv.is_none() {
+            return Ok(None);
+        }
+        let slot = &self.inner.ro_dsvs[(flags.0 - 1) as usize];
+        if let Some(h) = slot.get() {
+            return Ok(Some(h.raw));
+        }
+        let h = self.inner.heaps.dsv.alloc(&self.texture.device)?;
+        let dsv_desc = build_dsv_desc(
+            &self.texture, self.format, self.dimension,
+            self.base_mip, self.base_layer, self.layer_count, flags,
+        );
+        // SAFETY: `self.texture.resource` and `h.raw` are valid; `self.inner.dsv.is_some()` confirms
+        // depth/stencil `RENDER_ATTACHMENT` compatibility, and `flags` is in `1..=3`.
+        unsafe { self.texture.device.CreateDepthStencilView(&self.texture.resource, Some(&dsv_desc), h.raw) };
+        match slot.set(h) {
+            Ok(()) => Ok(Some(h.raw)),
+            Err(dup) => {
+                // SAFETY: `dup` lost the `OnceLock::set` race and was never returned or submitted.
+                unsafe { self.inner.heaps.dsv.free(dup) };
+                Ok(slot.get().map(|existing| existing.raw))
+            }
+        }
     }
     #[inline]
     pub(crate) fn srv(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {

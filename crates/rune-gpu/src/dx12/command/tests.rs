@@ -249,3 +249,297 @@ fn inferred_view_dimension_and_srv_uav_array_slice_descriptors() {
         assert_eq!((arr.MipSlice, arr.FirstArraySlice, arr.ArraySize, arr.PlaneSlice), (1, 1, 1, 0));
     }
 }
+
+#[test]
+fn combine_texture_state_merges_depth_read_srv_and_copy_source_only() {
+    use super::clear::{
+        TEXTURE_COMBINABLE_READ_STATES, combine_texture_state, is_combinable_texture_read_state,
+    };
+
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let present = D3D12_RESOURCE_STATE_PRESENT;
+    let dr = D3D12_RESOURCE_STATE_DEPTH_READ;
+    let cs = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    let dw = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let copy_dst = D3D12_RESOURCE_STATE_COPY_DEST;
+
+    assert_eq!(TEXTURE_COMBINABLE_READ_STATES, dr | cs | ps | copy_src);
+    for st in [dr, cs, ps, copy_src, dr | ps, cs | ps, dr | cs | ps, dr | cs | ps | copy_src] {
+        assert!(is_combinable_texture_read_state(st), "expected {st:?} to be combinable");
+    }
+    for st in [
+        common,
+        present,
+        dw,
+        rt,
+        uav,
+        copy_dst,
+        D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+        D3D12_RESOURCE_STATE_RESOLVE_DEST,
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        dr | dw,
+        ps | copy_dst,
+    ] {
+        assert!(!is_combinable_texture_read_state(st), "expected {st:?} NOT to be combinable");
+        assert_eq!(combine_texture_state(dr | ps, st), st);
+        assert_eq!(combine_texture_state(st, dr), dr);
+    }
+
+    let dr_ps = combine_texture_state(dr, ps);
+    assert_eq!(dr_ps, dr | ps);
+    assert_eq!(combine_texture_state(dr_ps, dr), dr_ps);
+    assert_eq!(combine_texture_state(dr_ps, ps), dr_ps);
+    let dr_srv = combine_texture_state(dr_ps, cs);
+    assert_eq!(dr_srv, dr | ps | cs);
+    let all = combine_texture_state(dr_srv, copy_src);
+    assert_eq!(all, TEXTURE_COMBINABLE_READ_STATES);
+    assert_eq!(combine_texture_state(all, copy_src), all);
+    assert_eq!(combine_texture_state(uav, uav), uav);
+}
+
+#[test]
+fn plan_dsv_attachment_assigns_exact_read_only_flags_and_per_plane_states() {
+    use super::clear::plan_dsv_attachment;
+    use crate::types::{TextureAspect as Ta, TextureFormat as Tf};
+
+    let none = D3D12_DSV_FLAG_NONE;
+    let ro_d = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+    let ro_s = D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+    let dw = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    let dr = D3D12_RESOURCE_STATE_DEPTH_READ;
+
+    for fmt in [Tf::Depth24PlusStencil8, Tf::Depth32FloatStencil8] {
+        assert_eq!(plan_dsv_attachment(fmt, Ta::All, true, true), (none, [Some(dw), Some(dw)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::All, false, true), (ro_d, [Some(dr), Some(dw)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::All, true, false), (ro_s, [Some(dw), Some(dr)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::All, false, false), (ro_d | ro_s, [Some(dr), Some(dr)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::DepthOnly, true, true), (ro_s, [Some(dw), Some(dr)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::StencilOnly, true, true), (ro_d, [Some(dr), Some(dw)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::DepthOnly, false, true), (ro_d | ro_s, [Some(dr), Some(dr)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::StencilOnly, true, false), (ro_d | ro_s, [Some(dr), Some(dr)]));
+    }
+
+    assert_eq!(plan_dsv_attachment(Tf::Stencil8, Ta::All, false, true), (ro_d, [Some(dr), Some(dw)]));
+    assert_eq!(plan_dsv_attachment(Tf::Stencil8, Ta::All, true, true), (ro_d, [Some(dr), Some(dw)]));
+    assert_eq!(plan_dsv_attachment(Tf::Stencil8, Ta::All, false, false), (ro_d | ro_s, [Some(dr), Some(dr)]));
+
+    for fmt in [Tf::Depth16Unorm, Tf::Depth24Plus, Tf::Depth32Float] {
+        for has_stencil in [false, true] {
+            let (wf, wp) = plan_dsv_attachment(fmt, Ta::All, true, has_stencil);
+            assert_eq!((wf, wp), (none, [Some(dw), None]));
+            assert!(!wf.contains(ro_s));
+
+            let (rf, rp) = plan_dsv_attachment(fmt, Ta::All, false, has_stencil);
+            assert_eq!((rf, rp), (ro_d, [Some(dr), None]));
+            assert!(!rf.contains(ro_s));
+        }
+        assert_eq!(plan_dsv_attachment(fmt, Ta::DepthOnly, false, false), (ro_d, [Some(dr), None]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::DepthOnly, true, false), (none, [Some(dw), None]));
+    }
+}
+
+#[test]
+fn non_adjacent_pending_barrier_coalescing_eliminates_duplicate_subresource_transitions() {
+    use super::PendingBarrier;
+    use super::clear::coalesce_transition_entry;
+
+    let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    let dw = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    let dr = D3D12_RESOURCE_STATE_DEPTH_READ;
+    let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    let ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    let copy_dst = D3D12_RESOURCE_STATE_COPY_DEST;
+    let tb = |resource, subresource, before, after| PendingBarrier {
+        resource, subresource, before, after, is_uav: false,
+    };
+    let ub = |resource, subresource| PendingBarrier {
+        resource, subresource, before: uav, after: uav, is_uav: true,
+    };
+
+    // Non-adjacent texture subresource merge and round-trip cancellation across another resource.
+    let mut b: Vec<PendingBarrier<u32>> = Vec::new();
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, dw, dw));
+    assert!(b.is_empty());
+    assert!(coalesce_transition_entry(&mut b, &1, 0, dw, dr));
+    assert!(coalesce_transition_entry(&mut b, &2, 0, rt, ps));
+    assert!(coalesce_transition_entry(&mut b, &1, 1, dw, ps));
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, dr, dr | ps));
+    assert_eq!(b, [tb(1, 0, dw, dr | ps), tb(2, 0, rt, ps), tb(1, 1, dw, ps)]);
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, dr | ps, dw));
+    assert_eq!(b, [tb(2, 0, rt, ps), tb(1, 1, dw, ps)]);
+
+    // Non-adjacent buffer transitions (`ALL_SUBRESOURCES`) coalesce and cancel cleanly.
+    b.clear();
+    assert!(coalesce_transition_entry(&mut b, &10, all, copy_dst, copy_src));
+    assert!(coalesce_transition_entry(&mut b, &11, all, copy_dst, uav));
+    assert!(!coalesce_transition_entry(&mut b, &10, all, copy_src, copy_src | ps));
+    assert_eq!(b, [tb(10, all, copy_dst, copy_src | ps), tb(11, all, copy_dst, uav)]);
+    assert!(!coalesce_transition_entry(&mut b, &10, all, copy_src | ps, copy_dst));
+    assert_eq!(b, [tb(11, all, copy_dst, uav)]);
+
+    // Pending UAV barriers stay untouched across transition coalescing, including `UAV -> SRV -> UAV`.
+    b = vec![ub(1, 0)];
+    assert!(coalesce_transition_entry(&mut b, &1, 0, uav, ps));
+    assert_eq!(b, [ub(1, 0), tb(1, 0, uav, ps)]);
+    assert!(coalesce_transition_entry(&mut b, &2, 0, rt, ps));
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, ps, uav));
+    assert_eq!(b, [ub(1, 0), tb(2, 0, rt, ps)]);
+
+    // A cancelling `UAV -> SRV -> UAV` round-trip without a prior UAV barrier converts into one.
+    b.clear();
+    assert!(coalesce_transition_entry(&mut b, &1, 0, uav, ps));
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, ps, uav));
+    assert_eq!(b, [ub(1, 0)]);
+
+    b = vec![ub(10, all)];
+    assert!(coalesce_transition_entry(&mut b, &10, all, uav, ps));
+    assert!(!coalesce_transition_entry(&mut b, &10, all, ps, uav));
+    assert_eq!(b, [ub(10, all)]);
+
+    b = vec![tb(1, 0, rt, uav), ub(1, 0), ub(1, 1), ub(2, 0)];
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, uav, ps));
+    assert_eq!(b, [tb(1, 0, rt, ps), ub(1, 0), ub(1, 1), ub(2, 0)]);
+
+    b = vec![ub(1, 0), tb(1, 0, rt, uav)];
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, uav, rt));
+    assert_eq!(b, [ub(1, 0)]);
+
+    b = vec![tb(1, 0, rt, uav)];
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, uav, rt));
+    assert!(b.is_empty());
+
+    // Never coalesce across a mismatched `ALL_SUBRESOURCES` boundary for the same resource.
+    b = vec![tb(3, 0, dw, dr), tb(3, all, dr, ps)];
+    assert!(coalesce_transition_entry(&mut b, &3, 0, ps, copy_src));
+    assert_eq!(b, [tb(3, 0, dw, dr), tb(3, all, dr, ps), tb(3, 0, ps, copy_src)]);
+}
+
+#[test]
+fn writable_dsv_ops_masks_read_only_and_aspect_excluded_planes() {
+    use super::clear::{plan_dsv_attachment, writable_dsv_ops};
+    use crate::types::{LoadOp, Operations, StoreOp, TextureAspect as Ta, TextureFormat as Tf};
+
+    let dw = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    let d_clear = Some(Operations { load: LoadOp::Clear(1.0_f32), store: StoreOp::Store });
+    let d_discard = Some(Operations { load: LoadOp::Load, store: StoreOp::Discard });
+    let s_clear = Some(Operations { load: LoadOp::Clear(7_u32), store: StoreOp::Store });
+    let s_discard = Some(Operations { load: LoadOp::Load, store: StoreOp::Discard });
+
+    let mask = |fmt: Tf, aspect: Ta, d: Option<Operations<f32>>, s: Option<Operations<u32>>| {
+        let (flags, planes) = plan_dsv_attachment(fmt, aspect, d.is_some(), s.is_some());
+        let (out_d, out_s) = writable_dsv_ops(fmt, flags, d, s);
+        assert_eq!(out_d.is_some(), planes[0] == Some(dw), "{fmt:?} {aspect:?}");
+        assert_eq!(out_s.is_some(), planes[1] == Some(dw), "{fmt:?} {aspect:?}");
+        (out_d, out_s)
+    };
+
+    for fmt in [Tf::Depth24PlusStencil8, Tf::Depth32FloatStencil8] {
+        assert_eq!(mask(fmt, Ta::All, d_clear, s_clear), (d_clear, s_clear));
+        assert_eq!(mask(fmt, Ta::All, None, s_clear), (None, s_clear));
+        assert_eq!(mask(fmt, Ta::All, d_clear, None), (d_clear, None));
+        assert_eq!(mask(fmt, Ta::DepthOnly, d_clear, s_clear), (d_clear, None));
+        assert_eq!(mask(fmt, Ta::DepthOnly, d_clear, s_discard), (d_clear, None));
+        assert_eq!(mask(fmt, Ta::StencilOnly, d_clear, s_clear), (None, s_clear));
+        assert_eq!(mask(fmt, Ta::StencilOnly, d_discard, s_clear), (None, s_clear));
+    }
+
+    assert_eq!(mask(Tf::Stencil8, Ta::All, d_clear, s_clear), (None, s_clear));
+    assert_eq!(mask(Tf::Stencil8, Ta::StencilOnly, d_clear, s_clear), (None, s_clear));
+    assert_eq!(mask(Tf::Stencil8, Ta::DepthOnly, d_clear, s_clear), (None, None));
+
+    for fmt in [Tf::Depth16Unorm, Tf::Depth24Plus, Tf::Depth32Float] {
+        assert_eq!(mask(fmt, Ta::All, d_clear, s_clear), (d_clear, None));
+        assert_eq!(mask(fmt, Ta::DepthOnly, d_clear, s_clear), (d_clear, None));
+        assert_eq!(mask(fmt, Ta::StencilOnly, d_clear, s_clear), (None, None));
+    }
+
+    let (flags, _) = plan_dsv_attachment(Tf::Rgba8Unorm, Ta::All, true, true);
+    assert_eq!(writable_dsv_ops(Tf::Rgba8Unorm, flags, d_clear, s_clear), (None, None));
+}
+
+#[test]
+fn depth_stencil_lazy_init_omits_excluded_planes_and_keeps_included_readonly() {
+    use super::clear::{dsv_included_planes, plan_dsv_attachment, writable_dsv_ops};
+    use super::init::depth_stencil_lazy_init_planes;
+    use crate::types::{LoadOp, Operations, StoreOp, TextureAspect as Ta, TextureFormat as Tf};
+
+    let d_clear = Some(Operations { load: LoadOp::Clear(1.0_f32), store: StoreOp::Store });
+    let d_clear_discard =
+        Some(Operations { load: LoadOp::Clear(1.0_f32), store: StoreOp::Discard });
+    let d_load_discard = Some(Operations { load: LoadOp::Load, store: StoreOp::Discard });
+    let s_clear = Some(Operations { load: LoadOp::Clear(7_u32), store: StoreOp::Store });
+    let s_load_store = Some(Operations { load: LoadOp::Load, store: StoreOp::Store });
+    let s_load_discard = Some(Operations { load: LoadOp::Load, store: StoreOp::Discard });
+
+    let record = |tex_fmt: Tf,
+                  view_fmt: Tf,
+                  aspect: Ta,
+                  d: Option<Operations<f32>>,
+                  s: Option<Operations<u32>>| {
+        let (d_inc, s_inc) = dsv_included_planes(view_fmt, aspect);
+        let (flags, _) = plan_dsv_attachment(view_fmt, aspect, d.is_some(), s.is_some());
+        let (eff_d, eff_s) = writable_dsv_ops(view_fmt, flags, d, s);
+        let (planes, len) = depth_stencil_lazy_init_planes(tex_fmt, d_inc, s_inc, eff_d, eff_s);
+        planes[..len].to_vec()
+    };
+
+    for fmt in [Tf::Depth24PlusStencil8, Tf::Depth32FloatStencil8] {
+        // DepthOnly: stencil plane 1 is omitted (neither needs_clear nor next_init recorded).
+        assert_eq!(record(fmt, fmt, Ta::DepthOnly, None, s_clear), [(0, true, true)]);
+        assert_eq!(record(fmt, fmt, Ta::DepthOnly, d_clear, s_clear), [(0, false, true)]);
+        assert_eq!(
+            record(fmt, fmt, Ta::DepthOnly, d_clear_discard, s_load_discard),
+            [(0, false, false)]
+        );
+        // StencilOnly: depth plane 0 is omitted; stencil retains lazy-init plane index 1.
+        assert_eq!(record(fmt, fmt, Ta::StencilOnly, d_clear, None), [(1, true, true)]);
+        assert_eq!(record(fmt, fmt, Ta::StencilOnly, d_clear, s_clear), [(1, false, true)]);
+        assert_eq!(
+            record(fmt, fmt, Ta::StencilOnly, d_load_discard, s_load_store),
+            [(1, true, true)]
+        );
+        // All: genuinely included read-only planes still record `(plane, true, true)`.
+        assert_eq!(
+            record(fmt, fmt, Ta::All, None, s_clear),
+            [(0, true, true), (1, false, true)]
+        );
+        assert_eq!(
+            record(fmt, fmt, Ta::All, d_clear_discard, None),
+            [(0, false, false), (1, true, true)]
+        );
+        assert_eq!(record(fmt, fmt, Ta::All, None, None), [(0, true, true), (1, true, true)]);
+    }
+
+    // Single-aspect view formats over a combined depth-stencil texture omit the absent plane.
+    assert_eq!(
+        record(Tf::Depth24PlusStencil8, Tf::Stencil8, Ta::All, d_clear, s_clear),
+        [(1, false, true)]
+    );
+    assert_eq!(
+        record(Tf::Depth24PlusStencil8, Tf::Depth24Plus, Ta::All, d_clear, s_clear),
+        [(0, false, true)]
+    );
+
+    // Single-aspect textures omit everything when excluded and preserve lazy-init plane index 0.
+    assert_eq!(record(Tf::Stencil8, Tf::Stencil8, Ta::All, None, None), [(0, true, true)]);
+    assert_eq!(record(Tf::Stencil8, Tf::Stencil8, Ta::All, d_clear, s_clear), [(0, false, true)]);
+    assert!(record(Tf::Stencil8, Tf::Stencil8, Ta::DepthOnly, d_clear, s_clear).is_empty());
+
+    assert_eq!(record(Tf::Depth32Float, Tf::Depth32Float, Ta::All, None, None), [(0, true, true)]);
+    assert_eq!(
+        record(Tf::Depth32Float, Tf::Depth32Float, Ta::DepthOnly, None, s_clear),
+        [(0, true, true)]
+    );
+    assert_eq!(
+        record(Tf::Depth32Float, Tf::Depth32Float, Ta::DepthOnly, d_clear, s_clear),
+        [(0, false, true)]
+    );
+    assert!(record(Tf::Depth32Float, Tf::Depth32Float, Ta::StencilOnly, d_clear, s_clear).is_empty());
+}

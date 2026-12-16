@@ -100,12 +100,13 @@ pub(crate) struct RecordedBufferState {
     pub final_state: D3D12_RESOURCE_STATES,
 }
 
-struct PendingBarrier {
-    resource: ID3D12Resource,
-    subresource: u32,
-    before: D3D12_RESOURCE_STATES,
-    after: D3D12_RESOURCE_STATES,
-    is_uav: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::dx12::command) struct PendingBarrier<R = ID3D12Resource> {
+    pub(in crate::dx12::command) resource: R,
+    pub(in crate::dx12::command) subresource: u32,
+    pub(in crate::dx12::command) before: D3D12_RESOURCE_STATES,
+    pub(in crate::dx12::command) after: D3D12_RESOURCE_STATES,
+    pub(in crate::dx12::command) is_uav: bool,
 }
 
 /// Concrete finished DX12 command buffer ready for `Dx12Queue::submit`.
@@ -265,7 +266,8 @@ impl Dx12CommandEncoder {
                 let _ = self.encoding.step(EncodingEvent::QueueBarrier);
             }
             Some((first, prev)) => {
-                if prev == target {
+                let next = clear::combine_texture_state(prev, target);
+                if prev == next {
                     if target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
                         self.pending_barriers.push(PendingBarrier {
                             resource: texture.resource.clone(),
@@ -278,28 +280,12 @@ impl Dx12CommandEncoder {
                     }
                     return;
                 }
-                entry.subs[idx] = Some((first, target));
-                if let Some(last) = self.pending_barriers.last_mut() {
-                    if !last.is_uav
-                        && last.resource == texture.resource
-                        && last.subresource == subresource
-                        && last.after == prev
-                    {
-                        last.after = target;
-                        if last.before == last.after {
-                            self.pending_barriers.pop();
-                        }
-                        return;
-                    }
+                entry.subs[idx] = Some((first, next));
+                if clear::coalesce_transition_entry(
+                    &mut self.pending_barriers, &texture.resource, subresource, prev, next,
+                ) {
+                    let _ = self.encoding.step(EncodingEvent::QueueBarrier);
                 }
-                self.pending_barriers.push(PendingBarrier {
-                    resource: texture.resource.clone(),
-                    subresource,
-                    before: prev,
-                    after: target,
-                    is_uav: false,
-                });
-                let _ = self.encoding.step(EncodingEvent::QueueBarrier);
             }
         }
     }
@@ -355,27 +341,12 @@ impl Dx12CommandEncoder {
                 return;
             }
             rec.final_state = next;
-            if let Some(last) = self.pending_barriers.last_mut() {
-                if !last.is_uav
-                    && last.resource == buffer.resource
-                    && last.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
-                    && last.after == prev
-                {
-                    last.after = next;
-                    if last.before == last.after {
-                        self.pending_barriers.pop();
-                    }
-                    return;
-                }
+            if clear::coalesce_transition_entry(
+                &mut self.pending_barriers, &buffer.resource,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, prev, next,
+            ) {
+                let _ = self.encoding.step(EncodingEvent::QueueBarrier);
             }
-            self.pending_barriers.push(PendingBarrier {
-                resource: buffer.resource.clone(),
-                subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                before: prev,
-                after: next,
-                is_uav: false,
-            });
-            let _ = self.encoding.step(EncodingEvent::QueueBarrier);
         } else {
             self.local_buf_states.insert(
                 id,
@@ -594,16 +565,26 @@ impl Dx12CommandEncoder {
         }
 
         let validated_ds = if let Some(ref ds) = desc.depth_stencil_attachment {
+            let (depth_included, stencil_included) =
+                clear::dsv_included_planes(ds.view.format, ds.view.aspect);
+            let (dsv_flags, ds_planes) = clear::plan_dsv_attachment(
+                ds.view.format, ds.view.aspect, ds.depth_ops.is_some(), ds.stencil_ops.is_some(),
+            );
             let dsv = ds
                 .view
-                .dsv()
+                .dsv_with_flags(dsv_flags)?
                 .ok_or_else(|| Dx12Error::InvalidArgument("depth attachment lacks DSV".into()))?;
-            init::push_depth_stencil_lazy_init(&mut pending_lazy, ds.view, ds.depth_ops, ds.stencil_ops);
+            let (depth_ops, stencil_ops) =
+                clear::writable_dsv_ops(ds.view.format, dsv_flags, ds.depth_ops, ds.stencil_ops);
+            init::push_depth_stencil_lazy_init(
+                &mut pending_lazy, ds.view, depth_included, stencil_included, depth_ops,
+                stencil_ops,
+            );
             if vp_w == 0 {
                 vp_w = (ds.view.texture.size.width >> ds.view.base_mip).max(1);
                 vp_h = (ds.view.texture.size.height >> ds.view.base_mip).max(1);
             }
-            Some((ds, dsv))
+            Some((ds, dsv, ds_planes, depth_ops, stencil_ops))
         } else {
             None
         };
@@ -623,16 +604,16 @@ impl Dx12CommandEncoder {
             }
             raw_rtvs.push(rtv);
         }
-        let dsv_info = validated_ds.map(|(ds, dsv)| {
-            self.queue_texture_view(ds.view, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        let dsv_info = validated_ds.map(|(ds, dsv, ds_planes, depth_ops, stencil_ops)| {
+            self.queue_dsv_attachment_planes(ds.view, ds_planes);
             self.retained.views.push(ds.view.clone());
             self.retained.textures.push(ds.view.texture.clone());
-            (dsv, ds.view.format, ds.depth_ops, ds.stencil_ops)
+            (dsv, depth_ops, stencil_ops)
         });
 
         self.flush_pending_barriers();
         let list = self.list.as_deref().expect("list opened above");
-        let dsv_raw = dsv_info.map(|(h, _, _, _)| h);
+        let dsv_raw = dsv_info.map(|(h, _, _)| h);
         // SAFETY: all RTV/DSV handles belong to live views retained until fence completion.
         unsafe {
             list.OMSetRenderTargets(
@@ -649,26 +630,25 @@ impl Dx12CommandEncoder {
                 unsafe { list.ClearRenderTargetView(rtv, &rgba, None) };
             }
         }
-        if let Some((dsv, ds_format, d_ops, s_ops)) = dsv_info {
+        if let Some((dsv, d_ops, s_ops)) = dsv_info {
             let mut flags = D3D12_CLEAR_FLAGS(0);
             let mut depth = 1.0f32;
             let mut stencil = 0u8;
-            if ds_format.has_depth_aspect()
-                && let Some(ops) = d_ops
+            if let Some(ops) = d_ops
                 && let types::LoadOp::Clear(v) = ops.load
             {
                 flags |= D3D12_CLEAR_FLAG_DEPTH;
                 depth = v;
             }
-            if ds_format.has_stencil_aspect()
-                && let Some(ops) = s_ops
+            if let Some(ops) = s_ops
                 && let types::LoadOp::Clear(v) = ops.load
             {
                 flags |= D3D12_CLEAR_FLAG_STENCIL;
                 stencil = v as u8;
             }
             if flags.0 != 0 {
-                // SAFETY: `dsv` is bound in `DEPTH_WRITE` state with format-valid clear flags.
+                // SAFETY: `writable_dsv_ops` only yields `Some` for writable, aspect-present
+                // planes transitioned to `DEPTH_WRITE` (never marked read-only on `dsv`).
                 unsafe { list.ClearDepthStencilView(dsv, flags, depth, stencil, None) };
             }
         }
