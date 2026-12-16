@@ -39,7 +39,7 @@ pub(super) fn offscreen_node_rect_px(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn offscreen_still_hidden_x(
+pub(super) fn offscreen_still_hidden_xy(
     rt: &RuntimeCore,
     i: usize,
     r: PaintRec,
@@ -49,6 +49,7 @@ pub(super) fn offscreen_still_hidden_x(
     vp_edges: u8,
     fade_changed: bool,
     ddx_px: f32,
+    ddy_px: f32,
 ) -> bool {
     if (sr.flags & shift::SHIFT_OFF) == 0
         || (fade_changed && (sr.flags & shift::INNER_CLIP) != 0)
@@ -72,19 +73,23 @@ pub(super) fn offscreen_still_hidden_x(
         ]
     };
     let b = if has_round { sr.bounds } else { sr.cull };
-    let y_out = b[3] < v[1] - 3.0 || b[1] > v[3] + 3.0;
-    if !(y_out || b[2] + ddx_px < v[0] - 3.0 || b[0] + ddx_px > v[2] + 3.0) {
+    let y_out = b[3] + ddy_px < v[1] - 3.0 || b[1] + ddy_px > v[3] + 3.0;
+    let x_out = b[2] + ddx_px < v[0] - 3.0 || b[0] + ddx_px > v[2] + 3.0;
+    if !(y_out || x_out) {
         return false;
     }
-    y_out
-        || !rt.tree.nodes[i..rt.paint.keep.end[i] as usize]
-            .iter()
-            .any(|n| {
-                n.text_spec().is_some_and(|sp| {
-                    !sp.cold.line_layouts.is_empty()
-                        && (sp.cold.has_nowrap_line_layout() || sp.cold.has_negative_line_layout())
-                })
+    let y_toward = (b[3] < v[1] - 3.0 && ddy_px > 0.0) || (b[1] > v[3] + 3.0 && ddy_px < 0.0);
+    if y_out && !(y_toward && !x_out) {
+        return true;
+    }
+    !rt.tree.nodes[i..rt.paint.keep.end[i] as usize]
+        .iter()
+        .any(|n| {
+            n.text_spec().is_some_and(|sp| {
+                !sp.cold.line_layouts.is_empty()
+                    && (sp.cold.has_nowrap_line_layout() || sp.cold.has_negative_line_layout())
             })
+        })
 }
 
 #[inline(always)]
