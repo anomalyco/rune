@@ -8,7 +8,7 @@ mod arena_tests;
 
 use super::*;
 
-pub(super) static NODES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.nodes");
+pub(super) use rune_el::runtime::node_pack::NODES_GAUGE;
 
 const QUARTER_OCTAVE_THRESHOLD_BYTES: usize = 128 * 1024;
 const QUARTER_OCTAVE_PAGE_BYTES: usize = 4096;

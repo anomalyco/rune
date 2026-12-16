@@ -595,6 +595,7 @@ fn collect_ids(menu: &PopupMenu, ids: &mut Vec<String>) {
             PopupEntry::Item(item) => ids.push(item.id.clone()),
             PopupEntry::Submenu { menu, .. } => collect_ids(menu, ids),
             PopupEntry::Separator => {}
+            _ => {}
         }
     }
 }
@@ -655,6 +656,7 @@ fn build(
                 ns_item.set_enabled(*enabled);
                 ns_menu.add_item(&ns_item);
             }
+            _ => {}
         }
     }
     ns_menu

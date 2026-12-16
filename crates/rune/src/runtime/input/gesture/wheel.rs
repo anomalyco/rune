@@ -95,7 +95,7 @@ impl RuntimeCore {
             .time
             .filter(|t| t.is_finite())
             .unwrap_or_else(|| self.event_time_for(ev.touch));
-        let ev = WheelEvent { x, y, time: Some(time), ..ev };
+        let ev = { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev.time = Some(time); _ev };
         if ev.touch {
             self.touch_wheel_event_at(ev, (x, y));
             return (true, true);
@@ -115,7 +115,7 @@ impl RuntimeCore {
                 None => self.active_modal().is_some() || self.pointer_locked(),
             };
             let redraw = if claimed && ev.phase != GesturePhase::Moved {
-                let ev = WheelEvent { momentum: ev.momentum || self.scroll.wheel_momentum(), ..ev };
+                let ev = { let mut _ev = ev; _ev.momentum = ev.momentum || self.scroll.wheel_momentum(); _ev };
                 let phased = self.scroll.wheel_phased();
                 if let Some(start) = self.offer_wheel(gesture, ev) {
                     self.wheel_scroll_for(gesture, ev, phased, start);
@@ -211,14 +211,11 @@ impl RuntimeCore {
         }
         let would_notch = self.scroll.wheel_would_be_notched(now, ev.notch);
         let check_ev = if ev.notch && !would_notch {
-            WheelEvent { notch: false, precise: true, ticks: None, ticks_x: None, ..ev }
+            { let mut _ev = ev; _ev.notch = false; _ev.precise = true; _ev.ticks = None; _ev.ticks_x = None; _ev }
         } else {
-            WheelEvent { notch: would_notch, ..ev }
+            { let mut _ev = ev; _ev.notch = would_notch; _ev }
         };
-        let check_ev = WheelEvent {
-            momentum: check_ev.momentum || self.scroll.wheel_momentum(),
-            ..check_ev
-        };
+        let check_ev = { let mut _ev = check_ev; _ev.momentum = check_ev.momentum || self.scroll.wheel_momentum(); _ev };
         if self.modal_wheel_dismiss_target(gesture, check_ev, phased).is_some()
             || matches!(self.scroll.wheel_owner(), WheelOwner::Handler(_))
             || self.scroll.wheel_forward_of(gesture).is_some()
@@ -261,14 +258,11 @@ impl RuntimeCore {
         self.dismiss_help_on_scroll();
         let notched = self.scroll.wheel_notched(now, ev.notch);
         let ev = if ev.notch && !notched {
-            WheelEvent { notch: false, precise: true, ticks: None, ticks_x: None, ..ev }
+            { let mut _ev = ev; _ev.notch = false; _ev.precise = true; _ev.ticks = None; _ev.ticks_x = None; _ev }
         } else {
-            WheelEvent { notch: notched, ..ev }
+            { let mut _ev = ev; _ev.notch = notched; _ev }
         };
-        let ev = WheelEvent {
-            momentum: ev.momentum || self.scroll.wheel_momentum(),
-            ..ev
-        };
+        let ev = { let mut _ev = ev; _ev.momentum = ev.momentum || self.scroll.wheel_momentum(); _ev };
         if !self.dismiss_modal_on_wheel(gesture, ev, phased)
             && let Some(start) = self.offer_wheel(gesture, ev)
         {
@@ -569,7 +563,7 @@ impl RuntimeCore {
         drop(tx.take_cold(|cold| &mut cold.wheel_route));
         let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
-        let changed = Tx::took(f(app.states(), WheelEvent { x, y, ..ev }, tx), tx);
+        let changed = Tx::took(f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx), tx);
         finish_gesture_motion(tx, changed, wheel_snaps(ev), prev);
         if changed && self.is_node_local_only(i) {
             tx.local_only = true;
@@ -598,7 +592,7 @@ impl RuntimeCore {
         drop(tx.take_cold(|cold| &mut cold.wheel_route));
         let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
-        let raw = f(app.states(), WheelEvent { x, y, ..ev }, tx);
+        let raw = f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx);
         let route = tx.take_cold(|cold| &mut cold.wheel_route);
         let took = Tx::took(raw && !matches!(route, Some(WheelRoute::Release)), tx);
         finish_gesture_motion(tx, took, wheel_snaps(ev), prev);

@@ -15,6 +15,7 @@ impl RuntimeCore {
     }
 
     fn new_inner(viewport: (f32, f32), env: Env, text: TextSystem, scratch: bool) -> Self {
+        crate::init_rune_el_hooks();
         if !scratch {
             crate::frame::profile::install_text_hook();
             crate::tooling::perf_warn::warm();

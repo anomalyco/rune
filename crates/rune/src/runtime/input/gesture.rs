@@ -108,7 +108,7 @@ impl RuntimeCore {
     pub fn wheel_event(&mut self, ev: WheelEvent) {
         let (x, y) = self.locked_point(ev.x, ev.y);
         let time = ev.time.filter(|t| t.is_finite()).unwrap_or_else(|| self.event_time_for(ev.touch));
-        let ev = WheelEvent { x, y, time: Some(time), ..ev };
+        let ev = { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev.time = Some(time); _ev };
         if ev.touch {
             self.touch_wheel_event_at(ev, (x, y));
             return;
@@ -132,15 +132,15 @@ impl RuntimeCore {
         let ev = if moved {
             let notched = self.scroll.wheel_notched(self.now_clock(), ev.notch);
             if ev.notch && !notched {
-                WheelEvent { notch: false, precise: true, ticks: None, ticks_x: None, ..ev }
+                { let mut _ev = ev; _ev.notch = false; _ev.precise = true; _ev.ticks = None; _ev.ticks_x = None; _ev }
             } else {
-                WheelEvent { notch: notched, ..ev }
+                { let mut _ev = ev; _ev.notch = notched; _ev }
             }
         } else {
             ev
         };
         if moved || ev.phase != GesturePhase::Moved {
-            let ev = WheelEvent { momentum: ev.momentum || self.scroll.wheel_momentum(), ..ev };
+            let ev = { let mut _ev = ev; _ev.momentum = ev.momentum || self.scroll.wheel_momentum(); _ev };
             let gesture = self.scroll.wheel_gesture();
             let phased = self.scroll.wheel_phased();
             if !(moved && self.dismiss_modal_on_wheel(gesture, ev, phased))
@@ -241,7 +241,7 @@ impl RuntimeCore {
     /// or mutating `WheelLock`.
     pub(in crate::runtime) fn touch_wheel_event_at(&mut self, ev: WheelEvent, hit: (f32, f32)) {
         let time = ev.time.filter(|t| t.is_finite()).unwrap_or_else(|| self.event_time_for(true));
-        let ev = WheelEvent { touch: true, time: Some(time), ..ev };
+        let ev = { let mut _ev = ev; _ev.touch = true; _ev.time = Some(time); _ev };
         self.offer_phased_gesture(
             PhasedChannel::TouchWheel,
             ev.phase,
@@ -422,7 +422,7 @@ impl RuntimeCore {
         let (i, f) = self.gesture_handler_at(path, cancelled_end, |g| g.magnify.clone())?;
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let prev = begin_gesture_motion(tx);
-        let took = Tx::took(f(app.states(), MagnifyEvent { x, y, ..ev }, tx), tx);
+        let took = Tx::took(f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx), tx);
         finish_gesture_motion(tx, took, ev.phase == GesturePhase::Moved && !ev.wheel, prev);
         if took && self.is_node_local_only(i) { tx.local_only = true; }
         Some(took)
@@ -433,7 +433,7 @@ impl RuntimeCore {
         let (i, f) = self.gesture_handler_at(path, cancelled_end, |g| g.rotate.clone())?;
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let prev = begin_gesture_motion(tx);
-        let took = Tx::took(f(app.states(), RotateEvent { x, y, ..ev }, tx), tx);
+        let took = Tx::took(f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx), tx);
         finish_gesture_motion(tx, took, ev.phase == GesturePhase::Moved, prev);
         if took && self.is_node_local_only(i) { tx.local_only = true; }
         Some(took)

@@ -310,7 +310,7 @@ impl PointerState {
             PointerButton::Middle => Self::BTN_MIDDLE,
             PointerButton::Back => Self::BTN_BACK,
             PointerButton::Forward => Self::BTN_FORWARD,
-            PointerButton::Other(_) => 0,
+            PointerButton::Other(_) | _ => 0,
         }
     }
 

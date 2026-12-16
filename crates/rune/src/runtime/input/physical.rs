@@ -227,6 +227,7 @@ impl RuntimeCore {
             crate::KeyFallback::Minimize => Unhandled::Minimize,
             crate::KeyFallback::Menu => Unhandled::Menu(std::sync::Arc::new(|| {})),
             crate::KeyFallback::WindowMenu => Unhandled::WindowMenu,
+            _ => Unhandled::Close,
         };
         self.physical_then(app, event, Some(key), base, Some(unhandled));
     }

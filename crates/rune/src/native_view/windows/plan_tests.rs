@@ -2,6 +2,7 @@
 //! physical-pixel clip/container rect math, `CreateRoundRectRgn` clamping, visibility/modal/inert
 //! state transitions, Z-order reversal, `WS_EX_TRANSPARENT` toggling, and Tab key classification.
 
+use crate::native_view::NativeViewTestExt;
 use crate::native_view::focus::FocusDir;
 use crate::{Cx, El, Env, NativeView, Runtime, el};
 

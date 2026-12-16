@@ -257,6 +257,7 @@ impl Client {
                         (self.wake)();
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -302,4 +303,3 @@ fn js_error_message(err: &wasm_bindgen::JsValue) -> String {
         .or_else(|| err.as_string())
         .unwrap_or_else(|| "Clipboard write denied by the browser.".into())
 }
-

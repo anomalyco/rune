@@ -544,10 +544,7 @@ impl RuntimeCore {
                     let moved = target != i;
                     let move_info = (moved && self.tree.nodes[g].focus.on_group_move.is_some()).then(|| {
                         self.virtual_focus_group_move_in_group(g, &items, target)
-                            .unwrap_or_else(|| crate::FocusGroupMove {
-                                index: next,
-                                key: self.tree.nodes[target].key.as_deref().map(str::to_owned),
-                            })
+                            .unwrap_or_else(|| crate::FocusGroupMove::from_parts(next, self.tree.nodes[target].key.as_deref().map(str::to_owned)))
                     });
                     self.focus_and_reveal(app, target, tx);
                     if self.run_focus_group_callbacks(app, g, target, moved, move_info, physical_key, tx) {

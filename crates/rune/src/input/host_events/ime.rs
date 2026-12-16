@@ -447,6 +447,7 @@ pub(crate) fn winit_ime_purpose(purpose: crate::ImePurpose) -> winit::window::Im
         crate::ImePurpose::Normal => winit::window::ImePurpose::Normal,
         crate::ImePurpose::Password => winit::window::ImePurpose::Password,
         crate::ImePurpose::Terminal => winit::window::ImePurpose::Terminal,
+        _ => winit::window::ImePurpose::Normal,
     }
 }
 

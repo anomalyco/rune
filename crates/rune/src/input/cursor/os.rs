@@ -226,6 +226,7 @@ pub(crate) fn icon(c: Cursor) -> CursorIcon {
         Cursor::Help => CursorIcon::Help,
         Cursor::Progress => CursorIcon::Progress,
         Cursor::Wait => CursorIcon::Wait,
+        _ => CursorIcon::Default,
     }
 }
 

@@ -157,13 +157,7 @@ pub(crate) fn compute_intersection(
         if target[2] > 0.0 { target[2] } else { 0.0 },
         if target[3] > 0.0 { target[3] } else { 0.0 },
     ];
-    let empty = |root_rect: [f32; 4]| crate::IntersectionEntry {
-        is_intersecting: false,
-        intersection_ratio: 0.0,
-        intersection_rect: [0.0; 4],
-        target_rect,
-        root_rect,
-    };
+    let empty = |root_rect: [f32; 4]| crate::IntersectionEntry::from_parts(false, 0.0, [0.0; 4], target_rect, root_rect);
     let Some(root) = root else { return empty([0.0; 4]); };
     if !(root[2] > 0.0 && root[3] > 0.0) {
         return empty([0.0; 4]);
@@ -213,13 +207,7 @@ pub(crate) fn compute_intersection(
     } else {
         ((f64::from(iw) * f64::from(ih)) / (f64::from(tw) * f64::from(th))).clamp(0.0, 1.0) as f32
     };
-    crate::IntersectionEntry {
-        is_intersecting: true,
-        intersection_ratio: ratio,
-        intersection_rect: [ix0, iy0, iw, ih],
-        target_rect,
-        root_rect,
-    }
+    crate::IntersectionEntry::from_parts(true, ratio, [ix0, iy0, iw, ih], target_rect, root_rect)
 }
 
 /// Counts how many sorted ascending `thresholds` in `0.0..=1.0` are currently met.

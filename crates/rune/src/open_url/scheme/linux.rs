@@ -359,12 +359,12 @@ pub(super) fn status_in_xdg(
     use_xdg_mime_fallback: bool,
 ) -> UrlSchemeStatus {
     let Some(xdg) = xdg else {
-        return UrlSchemeStatus { handler: None, can_claim: false };
+        return UrlSchemeStatus::from_parts(None, false);
     };
     let can_claim = identity.is_some();
     let mime = format!("x-scheme-handler/{scheme}");
     let Some(desktop_id) = resolve_default_desktop_id(xdg, &mime, use_xdg_mime_fallback) else {
-        return UrlSchemeStatus { handler: None, can_claim };
+        return UrlSchemeStatus::from_parts(None, can_claim);
     };
     let found = find_desktop_file(xdg, &desktop_id);
     let path_env = xdg.path_env.as_deref();
@@ -383,10 +383,7 @@ pub(super) fn status_in_xdg(
         }
         None => (desktop_id.strip_suffix(".desktop").map(str::to_owned), None),
     };
-    UrlSchemeStatus {
-        handler: Some(UrlSchemeHandler { name, path, id: Some(desktop_id), is_current_app }),
-        can_claim,
-    }
+    UrlSchemeStatus::from_parts(Some(UrlSchemeHandler::from_parts(name, path, Some(desktop_id), is_current_app)), can_claim)
 }
 
 /// Ensures a `.desktop` file declaring `x-scheme-handler/<scheme>` exists for this app and returns

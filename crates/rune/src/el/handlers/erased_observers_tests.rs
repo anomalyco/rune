@@ -378,7 +378,7 @@ fn all_handle_constructors_call_ptr_eq_and_debug() {
     assert_eq!(app.drag_ends, [DragOutcome::Cancelled, DragOutcome::Copied]);
 
     // AnyPressHandler
-    let pe = PointerEvent { x: 7.0, y: 8.0, w: 20.0, h: 20.0, window_x: 7.0, window_y: 8.0, ..PointerEvent::default() };
+    let pe = { let mut _v = PointerEvent::default(); _v.x = 7.0; _v.y = 8.0; _v.w = 20.0; _v.h = 20.0; _v.window_x = 7.0; _v.window_y = 8.0; _v };
     let ap = AnyPressHandler::new(|s: &mut App, b, p, _| s.any_presses.push((b, p.x, p.y)));
     assert!(ap.ptr_eq(&ap.clone()));
     assert!(format!("{ap:?}").contains("AnyPressHandler"));

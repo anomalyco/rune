@@ -54,6 +54,7 @@ fn source_rank(source: crate::ScrollSource) -> u8 {
         crate::ScrollSource::EdgeReturn => 2,
         crate::ScrollSource::Momentum => 3,
         crate::ScrollSource::Direct => 4,
+        _ => 0,
     }
 }
 

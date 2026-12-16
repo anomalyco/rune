@@ -33,6 +33,7 @@ pub mod headless;
 #[doc(hidden)]
 pub mod hosted_surface;
 pub mod hour_cycle;
+pub mod key_code;
 pub mod keys;
 #[doc(hidden)]
 pub mod languages;
@@ -117,6 +118,7 @@ pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
 pub use hour_cycle::HourCycle;
+pub use key_code::KeyCode;
 pub use keys::{Key, KeyEvent, KeyModifierState, KeyPlatform, KeySide, MediaKey, Modifier, Mods};
 #[doc(hidden)]
 pub use keys::{ALT, CTRL, HYPER, PRIMARY, SHIFT, SUPER, fold, held};

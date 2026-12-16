@@ -239,11 +239,7 @@ pub(super) fn outcome_from_panel_response(
                 return Ok(DialogAnswer::Single(None));
             }
             let paths = if multiple { paths } else { paths.into_iter().take(1).collect() };
-            Ok(DialogAnswer::Choice(Some(FileDialogChoice {
-                paths,
-                filter_index: None,
-                checked,
-            })))
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice::from_parts(paths, None, checked))))
         }
         PanelResponse::Cancel => Ok(if multiple {
             DialogAnswer::Many(None)
@@ -275,11 +271,7 @@ pub(super) fn save_outcome_from_panel_response(
                 .ok()
                 .and_then(|i| filters.get(i))
                 .map(|entry| entry.original_index);
-            Ok(DialogAnswer::Choice(Some(FileDialogChoice {
-                paths: vec![path],
-                filter_index,
-                checked,
-            })))
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice::from_parts(vec![path], filter_index, checked))))
         }
         PanelResponse::Cancel => Ok(DialogAnswer::Saved(None)),
         PanelResponse::Aborted(code) => Err(super::FileDialogError(format!(

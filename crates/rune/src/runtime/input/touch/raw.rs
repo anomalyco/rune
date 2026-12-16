@@ -75,10 +75,7 @@ fn resolve_touch_telemetry(id: u64, telemetry: Option<PointerTelemetry>) -> Poin
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn build_touch_event(id: u64, phase: TouchPhase, local: [f32; 2], size: [f32; 2], start: [f32; 2], win: (f32, f32), time: f64, telemetry: PointerTelemetry) -> TouchEvent {
-    TouchEvent {
-        id, phase, x: local[0], y: local[1], w: size[0], h: size[1],
-        start_x: start[0], start_y: start[1], window_x: win.0, window_y: win.1, time, telemetry,
-    }
+    TouchEvent::from_parts(id, phase, local[0], local[1], size[0], size[1], start[0], start[1], win.0, win.1, time, telemetry)
 }
 
 struct EnqueuedContact {

@@ -17,8 +17,8 @@ use zeroize::Zeroizing;
 
 #[cfg(target_os = "linux")]
 mod primary;
-mod requests;
-pub(crate) mod tx;
+pub(crate) use rune_el::clipboard::requests;
+pub(crate) use rune_el::clipboard::tx;
 pub(crate) mod watch;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -637,6 +637,7 @@ impl Client {
                         self.fire_wake();
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -790,6 +791,7 @@ fn flush_to_memory(rt: &mut crate::runtime::RuntimeCore, m: &MemoryClipboard) {
                     },
                 );
             }
+            _ => {}
         }
     }
 }

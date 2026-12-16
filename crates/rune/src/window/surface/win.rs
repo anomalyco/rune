@@ -734,7 +734,7 @@ impl Win {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.window.drag_resize_window(edge.into()).is_ok()
+            self.window.drag_resize_window(crate::windows::resize_direction(edge)).is_ok()
         }
         #[cfg(target_os = "macos")]
         {

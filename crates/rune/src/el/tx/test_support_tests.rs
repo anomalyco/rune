@@ -150,31 +150,31 @@ fn focus_kind_precedence_and_blur() {
     assert!(tx.requested().blur());
     assert_eq!(
         tx.requested().focus(),
-        Some(FocusRequest { scope: None, key: "modal-input", ring: true, kind: FocusKind::Focus }),
+        Some(FocusRequest::from_parts(None, "modal-input", true, FocusKind::Focus)),
     );
 
     tx.focus_in("row-2", "grip", true);
     assert_eq!(
         tx.requested().focus(),
-        Some(FocusRequest { scope: Some("row-2"), key: "grip", ring: true, kind: FocusKind::Focus }),
+        Some(FocusRequest::from_parts(Some("row-2"), "grip", true, FocusKind::Focus)),
     );
 
     tx.focus_when_shown_in("row-3", "grip", false);
     assert_eq!(
         tx.requested().focus(),
-        Some(FocusRequest { scope: Some("row-3"), key: "grip", ring: false, kind: FocusKind::WhenShown }),
+        Some(FocusRequest::from_parts(Some("row-3"), "grip", false, FocusKind::WhenShown)),
     );
 
     tx.focus_next_in("settings", true);
     assert_eq!(
         tx.requested().focus(),
-        Some(FocusRequest { scope: Some("settings"), key: "", ring: true, kind: FocusKind::NextIn }),
+        Some(FocusRequest::from_parts(Some("settings"), "", true, FocusKind::NextIn)),
     );
 
     tx.focus_previous_in("settings", false);
     assert_eq!(
         tx.requested().focus(),
-        Some(FocusRequest { scope: Some("settings"), key: "", ring: false, kind: FocusKind::PreviousIn }),
+        Some(FocusRequest::from_parts(Some("settings"), "", false, FocusKind::PreviousIn)),
     );
 }
 
@@ -194,12 +194,12 @@ fn reveals_and_scrolls_to_bottom_preserve_order_and_options() {
     assert_eq!(
         reveals,
         [
-            RevealRequest { scope: None, key: "row-1", highlight: None, center: false, unless_visible: false, animated: false },
-            RevealRequest { scope: Some("list"), key: "row-2", highlight: None, center: false, unless_visible: false, animated: false },
-            RevealRequest { scope: None, key: "row-3", highlight: None, center: true, unless_visible: false, animated: true },
-            RevealRequest { scope: Some("list"), key: "row-4", highlight: None, center: true, unless_visible: false, animated: false },
-            RevealRequest { scope: Some("list"), key: "row-5", highlight: None, center: true, unless_visible: true, animated: true },
-            RevealRequest { scope: Some("doc"), key: "para-1", highlight: Some("hit-3"), center: true, unless_visible: false, animated: true },
+            RevealRequest::from_parts(None, "row-1", None, false, false, false),
+            RevealRequest::from_parts(Some("list"), "row-2", None, false, false, false),
+            RevealRequest::from_parts(None, "row-3", None, true, false, true),
+            RevealRequest::from_parts(Some("list"), "row-4", None, true, false, false),
+            RevealRequest::from_parts(Some("list"), "row-5", None, true, true, true),
+            RevealRequest::from_parts(Some("doc"), "para-1", Some("hit-3"), true, false, true),
         ],
     );
     let bottoms: Vec<_> = tx.requested().scrolls_to_bottom().collect();
@@ -253,9 +253,9 @@ fn keyed_wakes_coalesce_and_participate_in_next_wake() {
     assert_eq!(
         keyed,
         [
-            KeyedWakeRequest { key: DEBOUNCE, kind: KeyedWakeKind::After(Duration::from_millis(200)) },
-            KeyedWakeRequest { key: POLL, kind: KeyedWakeKind::At(10.125) },
-            KeyedWakeRequest { key: CANCELLED, kind: KeyedWakeKind::Cancel },
+            KeyedWakeRequest::from_parts(DEBOUNCE, KeyedWakeKind::After(Duration::from_millis(200))),
+            KeyedWakeRequest::from_parts(POLL, KeyedWakeKind::At(10.125)),
+            KeyedWakeRequest::from_parts(CANCELLED, KeyedWakeKind::Cancel),
         ],
     );
     assert_eq!(tx.requested().next_wake(), Some(Duration::from_millis(125)));

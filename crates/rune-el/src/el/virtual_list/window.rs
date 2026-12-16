@@ -1,0 +1,243 @@
+//! Visible range, mounted window placement and window coverage queries of a [`VirtualList`].
+use super::*;
+
+/// Tolerance (points) for [`crate::el::VisibleRows::fully_visible`] containment so fractional
+/// scroll offsets or sub-pixel rounding at the viewport edge do not exclude an otherwise
+/// fully-visible row.
+#[doc(hidden)] pub const FULLY_VISIBLE_TOLERANCE_PT: f64 = 1.0;
+
+impl VirtualList {
+    /// The item index range intersecting the scroll viewport (`offset .. offset + viewport`).
+    pub fn visible_range(&self, offset: f64, pinned: bool) -> Range<usize> {
+        if self.row_count() == 0 { return 0..0; }
+        let max = self.camera_max_offset();
+        let offset = if pinned { max } else { offset.clamp(0.0, max) };
+        let pad = self.pad_start_f64();
+        let start = self.extents.first_ending_after_with_pad(pad, offset);
+        let end = self.extents.first_starting_at_or_after_with_pad(pad, offset + f64::from(self.viewport)).max(start);
+        self.item_range_of_rows(start..end)
+    }
+
+    /// Overlapping and fully-visible item index ranges for a scroll viewport scrolled to
+    /// `scroll_offset` along this list's axis (or pinned to its end when `pinned`), after
+    /// shrinking the viewport's leading edge by `leading_inset` and trailing edge by
+    /// `trailing_inset` (both in points, measured from the scroll viewport's edges).
+    pub fn visible_rows_with_inset(
+        &self,
+        scroll_offset: f64,
+        pinned: bool,
+        leading_inset: f64,
+        trailing_inset: f64,
+    ) -> crate::el::VisibleRows {
+        if self.row_count() == 0 {
+            return crate::el::VisibleRows::default();
+        }
+        let vp = f64::from(self.viewport);
+        if !vp.is_finite() || vp <= 0.0 {
+            return crate::el::VisibleRows::default();
+        }
+        let lead = if leading_inset.is_finite() { leading_inset.max(0.0) } else { 0.0 };
+        let trail = if trailing_inset.is_finite() { trailing_inset.max(0.0) } else { 0.0 };
+        if lead + trail >= vp {
+            return crate::el::VisibleRows::default();
+        }
+        let top = self.top;
+        // Preserve negative top rubber-band overscroll offsets so `[vis_start, vis_end]` tracks
+        // the true visible content window instead of over-reporting clipped trailing rows.
+        let scroll = if scroll_offset.is_finite() { scroll_offset } else { 0.0 };
+        let end_inset = f64::from(self.viewport_end_inset.max(0.0));
+        let raw_list_start = if self.nested || (!self.sole_scroll_child && self.tail > 0.0) {
+            if pinned {
+                self.extent() + self.tail + end_inset - vp
+            } else {
+                scroll - top
+            }
+        } else if pinned {
+            scroll.max((top + self.extent() + end_inset - vp).max(0.0)) - top
+        } else {
+            scroll - top
+        };
+        let vis_start = raw_list_start + lead;
+        let vis_end = raw_list_start + vp - trail;
+        if vis_start >= vis_end {
+            return crate::el::VisibleRows::default();
+        }
+        let pad = self.pad_start_f64();
+        let ov_start = self.extents.first_ending_after_with_pad(pad, vis_start);
+        let ov_end = self.extents.first_starting_at_or_after_with_pad(pad, vis_end).max(ov_start);
+        let overlapping = if ov_start < ov_end {
+            self.item_range_of_rows(ov_start..ov_end)
+        } else {
+            0..0
+        };
+        let full_start = self
+            .extents
+            .first_starting_at_or_after_with_pad(pad, vis_start - FULLY_VISIBLE_TOLERANCE_PT)
+            .max(ov_start);
+        let full_end = self
+            .extents
+            .first_ending_after_with_pad(pad, vis_end + FULLY_VISIBLE_TOLERANCE_PT)
+            .min(ov_end);
+        let fully_visible = if full_start < full_end {
+            self.item_range_of_rows(full_start..full_end)
+        } else {
+            0..0
+        };
+        crate::el::VisibleRows { overlapping, fully_visible }
+    }
+
+    /// Picks the items to mount for `offset`, clamped to the list's extent. With `budget` (the
+    /// keys shown last commit), unpinned lists mount at most [`INDEXED_BUDGET`] of new rows per
+    /// side beyond the viewport while pinned lists mount their full end window; see
+    /// [`Self::select_with`] for freshly mounted/restored pinned overscan deferral.
+    #[cfg(any(test, feature = "test-helpers"))] pub fn select(&mut self, offset: f64, pinned: bool, budget: Option<&HashSet<RowKey>>) {
+        self.select_with(offset, pinned, budget.map_or(SelectBudget::None, SelectBudget::Scroll), true);
+    }
+
+    /// Keeps the items mounted now (clamped to the list), sets the anchor for `offset` as
+    /// [`select_with`](Self::select_with) does, and re-derives the space before and after them.
+    pub fn hold(&mut self, offset: f64, pinned: bool) {
+        let max = self.camera_max_offset();
+        let offset = if pinned { max } else if self.passed { offset } else { offset.min(max) };
+        let disable = pinned || self.passed || !self.anchors_at(offset);
+        self.anchor_offset = (!disable).then_some(offset);
+        self.anchor = if disable { None } else { self.anchor_at(offset) };
+        let rows = self.row_count();
+        let cur = self.mounted_row_range();
+        self.place(cur.start.min(rows)..cur.end.min(rows));
+    }
+
+    #[doc(hidden)] pub fn place(&mut self, row_range: Range<usize>) {
+        let rows = self.row_count();
+        let total = self.prefix(rows);
+        let (start, end) = (row_range.start.min(rows), row_range.end.max(row_range.start).min(rows));
+        let next_range = self.item_range_of_rows(start..end);
+        let next_before = self.prefix(start);
+        let next_after = if start < end { (total - self.row_end(end)).max(0.0) } else { (total - next_before).max(0.0) };
+        let prev = (self.range.clone(), self.before_f64.to_bits(), self.after_f64.to_bits(), self.layout_origin.to_bits(), self.tail_omitted.to_bits());
+        self.range = next_range;
+        (self.before_f64, self.after_f64) = (next_before, next_after);
+        (self.before, self.after) = (self.before_f64 as f32, self.after_f64 as f32);
+        (self.layout_origin, self.tail_omitted) = self.rebase_omissions();
+        let next_pinned = if !self.horizontal { self.compute_pinned_headers() } else { PinnedHeaders::EMPTY };
+        let pinned_changed = self.pinned_headers != next_pinned;
+        self.pinned_headers = next_pinned;
+        if pinned_changed || prev != (self.range.clone(), self.before_f64.to_bits(), self.after_f64.to_bits(), self.layout_origin.to_bits(), self.tail_omitted.to_bits()) {
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
+    }
+
+    #[doc(hidden)] pub fn anchor_at(&self, offset: f64) -> Option<(RowKey, f64)> {
+        if !self.anchors_at(offset) { return None; }
+        let pad = self.pad_start_f64();
+        let range = self.visible_range(offset, false);
+        range.clone().find(|&i| !self.is_row_no_anchor(i) && self.measured[self.row_of_item(i)].is_some())
+            .or_else(|| (!self.known.is_empty()).then(|| range.into_iter().find(|&i| !self.is_row_no_anchor(i) && self.known_height(self.row_of_item(i)).is_some())).flatten())
+            .map(|i| (self.keys[i].clone(), pad + self.prefix(self.row_of_item(i))))
+            .or_else(|| self.first_visible(offset, |_| true))
+    }
+
+    /// The rows within the overscan around `offset`: rows ending at or before its start go,
+    /// rows starting before its end stay.
+    #[doc(hidden)] pub fn overscan(&self, offset: f64) -> (usize, usize) {
+        let (pad, vp) = (self.pad_start_f64(), f64::from(self.viewport));
+        let overscan = f64::from(self.overscan_vp());
+        let lo = offset - vp * overscan;
+        let hi = offset + vp * (1.0 + overscan);
+        let start = self.extents.first_ending_after_with_pad(pad, lo);
+        (start, self.extents.first_starting_at_or_after_with_pad(pad, hi))
+    }
+
+    /// How much mounted content lies outside the overscan around `offset`: rows that grew since
+    /// the window was picked and lay out for nothing.
+    #[doc(hidden)] pub fn spare(&self, offset: f64, pinned: bool) -> f32 {
+        if pinned || self.keys.is_empty() { return 0.0; }
+        let cur = self.mounted_row_range();
+        let passed = self.passed || (!self.sole_scroll_child && offset >= self.extent());
+        let clamped = if passed { offset } else { offset.min(self.camera_max_offset()) };
+        let (start, end) = self.overscan(clamped);
+        let above = self.prefix(start.min(cur.end)) - self.prefix(cur.start.min(start));
+        let below = self.row_end(cur.end) - self.row_end(end.max(cur.start).min(cur.end));
+        (above.max(0.0) + below.max(0.0)) as f32
+    }
+
+    pub fn anchor_delta(&self) -> f64 {
+        let Some((key, old)) = &self.anchor else { return 0.0 };
+        let Some(i) = self.index_of(key) else { return 0.0 };
+        f64::from(self.pad_start()) + self.item_offset(i) - old
+    }
+
+    pub fn needs_window(&self, offset: f64, pinned: bool) -> bool {
+        let rows = self.row_count();
+        if rows == 0 { return false; }
+        if self.viewport > 0.0 && self.has_deferred_overscan_fill() {
+            return true;
+        }
+        self.needs_mounted_window(offset, pinned)
+    }
+
+    /// Geometric window-edge check over the currently mounted row interval, ignoring any pending
+    /// deferred offscreen overscan hydration so `VirtualWindowCertificate` can certify `PoseOnly`
+    /// scrolling while the viewport stays inside currently mounted rows.
+    pub fn needs_mounted_window(&self, offset: f64, pinned: bool) -> bool {
+        let rows = self.row_count();
+        if rows == 0 { return false; }
+        let cur = self.mounted_row_range();
+        if pinned {
+            return cur.end != rows;
+        }
+        // A shared-viewport list scrolled past its trailing overscan still holding mounted rows
+        // (or a pinned header) must request a window pass so those offscreen rows evict cleanly.
+        if !self.sole_scroll_child
+            && (self.passed || offset >= self.extent())
+            && (cur.start < cur.end || !self.pinned_headers.is_empty())
+        {
+            let (want_start, want_end) = self.overscan(offset);
+            if want_start >= want_end {
+                return true;
+            }
+        }
+        let (pad, vp) = (f64::from(self.pad_start()), f64::from(self.viewport));
+        let edge = vp * f64::from(self.edge_vp());
+        let top = pad + self.row_end(cur.start.min(rows));
+        (cur.start > 0 && offset < top + edge)
+            || (cur.end < rows && offset + vp > pad + self.prefix(cur.end) - edge)
+    }
+
+    /// Whether the viewport at `offset` (or the end when `pinned`) reaches an unmounted row,
+    /// leaving part of it blank. An edge inside the inter-row gap immediately before `range.start`
+    /// or after `range.end - 1` belongs to no row and is covered.
+    pub fn viewport_uncovered(&self, offset: f64, pinned: bool) -> bool {
+        let rows = self.row_count();
+        if rows == 0 { return false; }
+        let cur = self.mounted_row_range();
+        let passed = self.passed || (!self.sole_scroll_child && offset >= self.extent());
+        let offset = if pinned { self.camera_max_offset() } else if passed { offset } else { offset.min(self.camera_max_offset()) };
+        let (pad, vp) = (f64::from(self.pad_start()), f64::from(self.viewport));
+        let prev_end = pad + self.row_end(cur.start.min(rows));
+        (cur.start > 0 && offset < prev_end)
+            || (cur.end < rows && offset + vp > pad + self.prefix(cur.end))
+    }
+
+    /// How many rows of the overscan around `offset` are still unmounted: zero when the window
+    /// is filled. The fill measures this at its bound to tell a list that is still making
+    /// progress from one whose heights keep changing under it. Only the overscan's own rows
+    /// count: after a jump the mounted window may lie wholly above or below it, and the rows
+    /// between the two are wanted by neither. A pinned list wants the overscan at its end,
+    /// extended by [`Self::pinned_window_start`] up to [`Self::pinned_rows`] rows within its
+    /// pixel ceiling, as [`select_with`](Self::select_with) mounts them.
+    #[doc(hidden)] pub fn unfilled(&self, offset: f64, pinned: bool) -> usize {
+        if self.keys.is_empty() { return 0; }
+        let cur = self.mounted_row_range();
+        let (start, end) = if pinned {
+            let (start, end) = self.overscan(self.camera_max_offset());
+            (self.pinned_window_start(start, end), end)
+        } else {
+            let passed = self.passed || (!self.sole_scroll_child && offset >= self.extent());
+            let clamped = if passed { offset } else { offset.min(self.camera_max_offset()) };
+            self.overscan(clamped)
+        };
+        let mounted = cur.end.min(end).saturating_sub(cur.start.max(start));
+        end.saturating_sub(start) - mounted
+    }
+}

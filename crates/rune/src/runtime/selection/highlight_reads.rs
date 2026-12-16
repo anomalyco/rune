@@ -184,25 +184,13 @@ impl RuntimeCore {
 
         let (node, range) = first_match?;
         let Some([x0, y0, x1, y1]) = win_union else {
-            return Some(HighlightAnchor {
-                node,
-                range,
-                window_rect: None,
-                viewport_rect: None,
-                visible: false,
-            });
+            return Some(HighlightAnchor::from_parts(node, range, None, None, false));
         };
         let (w, h) = (x1 - x0, y1 - y0);
         let window_rect = [x0, y0, w, h];
         let viewport_rect = [x0 - vp_win[0], y0 - vp_win[1], w, h];
         let visible = rect_visible_in_viewport(viewport_rect, vp_win[2], vp_win[3]);
-        Some(HighlightAnchor {
-            node,
-            range,
-            window_rect: Some(window_rect),
-            viewport_rect: Some(viewport_rect),
-            visible,
-        })
+        Some(HighlightAnchor::from_parts(node, range, Some(window_rect), Some(viewport_rect), visible))
     }
 
     /// Captures pre-commit `previous_key` anchors for any uncaptured post-layout highlight reads
@@ -256,14 +244,7 @@ impl RuntimeCore {
         previous_anchor: Option<HighlightAnchor>,
     ) -> HighlightLayoutBatch {
         let Some(v) = self.live_vertical_scroll_viewport(index, &query.viewport) else {
-            return HighlightLayoutBatch {
-                viewport_rect: None,
-                scroll_offset: [0.0, 0.0],
-                scroll_max: [0.0, 0.0],
-                previous_anchor,
-                matched_previous: None,
-                highlights: vec![None; query.keys.len()],
-            };
+            return HighlightLayoutBatch::from_parts(None, [0.0, 0.0], [0.0, 0.0], previous_anchor, None, vec![None; query.keys.len()]);
         };
         let nodes = &self.tree.nodes;
         let vp_win = self.placed(nodes, v, true);
@@ -271,14 +252,7 @@ impl RuntimeCore {
         let scroll_offset = st.map_or([0.0, 0.0], |s| [s.x.shift() as f32, s.offset as f32]);
         let scroll_max = st.map_or([0.0, 0.0], |s| [s.x.max as f32, s.max as f32]);
         if query.keys.is_empty() {
-            return HighlightLayoutBatch {
-                viewport_rect: Some(vp_win),
-                scroll_offset,
-                scroll_max,
-                previous_anchor,
-                matched_previous: None,
-                highlights: Vec::new(),
-            };
+            return HighlightLayoutBatch::from_parts(Some(vp_win), scroll_offset, scroll_max, previous_anchor, None, Vec::new());
         }
 
         let mut wanted_by_tail: HashMap<&str, Vec<usize>> = HashMap::default();
@@ -291,14 +265,7 @@ impl RuntimeCore {
             }
         }
         if wanted_by_tail.is_empty() {
-            return HighlightLayoutBatch {
-                viewport_rect: Some(vp_win),
-                scroll_offset,
-                scroll_max,
-                previous_anchor,
-                matched_previous: None,
-                highlights: vec![None; query.keys.len()],
-            };
+            return HighlightLayoutBatch::from_parts(Some(vp_win), scroll_offset, scroll_max, previous_anchor, None, vec![None; query.keys.len()]);
         }
 
         struct Accum {
@@ -436,24 +403,11 @@ impl RuntimeCore {
                 }
                 let [x0, y0, x1, y1] = acc.win_union;
                 let (w, h) = (x1 - x0, y1 - y0);
-                Some(HighlightLayout {
-                    node: acc.node,
-                    range: acc.range,
-                    window_rect: [x0, y0, w, h],
-                    viewport_rect: [x0 - vp_win[0], y0 - vp_win[1], w, h],
-                    lines: acc.lines,
-                })
+                Some(HighlightLayout::from_parts(acc.node, acc.range, [x0, y0, w, h], [x0 - vp_win[0], y0 - vp_win[1], w, h], acc.lines))
             })
             .collect();
 
-        HighlightLayoutBatch {
-            viewport_rect: Some(vp_win),
-            scroll_offset,
-            scroll_max,
-            previous_anchor,
-            matched_previous,
-            highlights,
-        }
+        HighlightLayoutBatch::from_parts(Some(vp_win), scroll_offset, scroll_max, previous_anchor, matched_previous, highlights)
     }
 
     /// Resolves and delivers batched post-layout highlight reads queued on `tx` after the current

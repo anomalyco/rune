@@ -432,7 +432,7 @@ impl RuntimeCore {
             .as_deref()
             .map(str::to_owned)
             .or_else(|| v.keys.get(index).map(|k| k.as_str().to_owned()));
-        Some(crate::FocusGroupMove { index, key })
+        Some(crate::FocusGroupMove::from_parts(index, key))
     }
 
     /// Builds the [`FocusGroupMove`] payload for mounted `target` inside virtual list `list_path`.

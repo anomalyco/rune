@@ -328,32 +328,20 @@ fn run(
             let answer = if multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder) {
                 outcome_many(status, &reply_uris).map(|opt| {
                     opt.map_or(DialogAnswer::Many(None), |paths| {
-                        DialogAnswer::Choice(Some(FileDialogChoice {
-                            paths,
-                            filter_index: None,
-                            checked: reply_checked,
-                        }))
+                        DialogAnswer::Choice(Some(FileDialogChoice::from_parts(paths, None, reply_checked)))
                     })
                 })
             } else if kind == FileDialogKind::Save {
                 let selected = current_filter(&results);
                 outcome_save(status, &reply_uris, selected.as_ref(), &sent_filters).map(|opt| {
                     opt.map_or(DialogAnswer::Saved(None), |c| {
-                        DialogAnswer::Choice(Some(FileDialogChoice {
-                            paths: vec![c.path],
-                            filter_index: c.filter_index,
-                            checked: reply_checked,
-                        }))
+                        DialogAnswer::Choice(Some(FileDialogChoice::from_parts(vec![c.path], c.filter_index, reply_checked)))
                     })
                 })
             } else {
                 outcome(status, &reply_uris).map(|opt| {
                     opt.map_or(DialogAnswer::Single(None), |path| {
-                        DialogAnswer::Choice(Some(FileDialogChoice {
-                            paths: vec![path],
-                            filter_index: None,
-                            checked: reply_checked,
-                        }))
+                        DialogAnswer::Choice(Some(FileDialogChoice::from_parts(vec![path], None, reply_checked)))
                     })
                 })
             };

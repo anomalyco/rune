@@ -446,7 +446,7 @@ const fn standard_button_bit(button: PointerButton) -> u8 {
         PointerButton::Middle => 1 << 2,
         PointerButton::Back => 1 << 3,
         PointerButton::Forward => 1 << 4,
-        PointerButton::Other(_) => 0,
+        PointerButton::Other(_) | _ => 0,
     }
 }
 

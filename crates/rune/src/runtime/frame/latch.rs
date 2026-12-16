@@ -362,10 +362,7 @@ impl RuntimeCore {
                             self.edit.next_clipboard_read += 1;
                             let id = self.edit.next_clipboard_read;
                             self.edit.clipboard_reads.push((id, false, read));
-                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
-                                id,
-                                kind: crate::ClipboardReadKind::Content,
-                            });
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::Content));
                         }
                     }
                     crate::el::PendingClipboardRead::Formats(read) => {
@@ -373,10 +370,7 @@ impl RuntimeCore {
                             self.edit.next_clipboard_read += 1;
                             let id = self.edit.next_clipboard_read;
                             self.edit.clipboard_formats_reads.push((id, false, read));
-                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
-                                id,
-                                kind: crate::ClipboardReadKind::Formats,
-                            });
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::Formats));
                         }
                     }
                     crate::el::PendingClipboardRead::Format { mime, cb } => {
@@ -384,10 +378,7 @@ impl RuntimeCore {
                             self.edit.next_clipboard_read += 1;
                             let id = self.edit.next_clipboard_read;
                             self.edit.clipboard_format_reads.push((id, false, read));
-                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
-                                id,
-                                kind: crate::ClipboardReadKind::Format { mime },
-                            });
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::Format { mime }));
                         }
                     }
                     crate::el::PendingClipboardRead::PrimarySelection(read) => {
@@ -404,10 +395,7 @@ impl RuntimeCore {
                             if let Some(text) = own {
                                 let _ = self.primary_read_result(id, text.clone());
                             } else {
-                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
-                                    id,
-                                    kind: crate::ClipboardReadKind::PrimarySelection,
-                                });
+                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::PrimarySelection));
                             }
                         }
                     }
@@ -429,10 +417,7 @@ impl RuntimeCore {
                                     .flatten();
                                 let _ = self.format_read_result(id, bytes);
                             } else {
-                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
-                                    id,
-                                    kind: crate::ClipboardReadKind::PrimarySelectionFormat { mime },
-                                });
+                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::PrimarySelectionFormat { mime }));
                             }
                         }
                     }

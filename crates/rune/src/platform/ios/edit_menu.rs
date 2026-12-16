@@ -182,6 +182,7 @@ fn plan_edit_sections(
                     });
                 }
             }
+            _ => {}
         }
     }
     if !current.is_empty() {

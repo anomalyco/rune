@@ -184,22 +184,7 @@ impl state::PaintState {
             {
                 pages = None;
             }
-            *row.drawn.borrow_mut() = pages.map(|pages| DrawnRow {
-                key: key(text.emit_key()),
-                y: ry0,
-                clip_y: [clip[1], clip[3]],
-                min_glyph_y1: bounds.min_glyph_y1,
-                max_glyph_y0: bounds.max_glyph_y0,
-                min_rel_y: bounds.min_rel_y,
-                max_rel_y: bounds.max_rel_y,
-                has_shape,
-                has_radial,
-                instances: instances[start..].to_vec(),
-                pages,
-                glyphs: *glyph_count - glyphs,
-                #[cfg(test)]
-                hits: std::cell::Cell::new(0),
-            });
+            *row.drawn.borrow_mut() = pages.map(|pages| DrawnRow::new(key(text.emit_key()), ry0, [clip[1], clip[3]], bounds.min_glyph_y1, bounds.max_glyph_y0, bounds.min_rel_y, bounds.max_rel_y, has_shape, has_radial, instances[start..].to_vec(), pages, *glyph_count - glyphs));
         }
         text.set_emit(crate::text::outline::Emit::Atlas);
     }

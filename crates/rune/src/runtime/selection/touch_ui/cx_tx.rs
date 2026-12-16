@@ -13,64 +13,8 @@ use crate::runtime::layout_read::SelectedRange;
 use crate::runtime::selectable::virtual_selection::{OrderStep, TreeOrder, VirtualEnd};
 use crate::runtime::selection::positioned::PositionedTransform;
 
-/// The layout-read key [`Cx::touch_selection_snapshot`] reads under (no element key starts with
-/// `'\u{1}'`).
-pub(crate) const TOUCH_SELECTION: &str = "\u{1}touch_selection";
 
-/// Coordinate tolerance (view points) below which handle geometry is treated as unchanged.
-const TOUCH_HANDLE_EPS: f32 = 1e-3;
-
-/// Queued in-tree touch selection handle operation recorded on `TxCold` in call order.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum TouchHandleOp {
-    Grab(TouchSelectionHandle, f32, f32),
-    Drag(f32, f32),
-    Release,
-}
-
-#[inline]
-fn float_moved(a: f32, b: f32) -> bool {
-    (a - b).abs().partial_cmp(&TOUCH_HANDLE_EPS).is_none_or(std::cmp::Ordering::is_gt)
-}
-
-#[inline]
-fn anchor_moved(a: TouchHandleAnchor, b: TouchHandleAnchor) -> bool {
-    a.visible != b.visible
-        || float_moved(a.x, b.x)
-        || float_moved(a.top, b.top)
-        || float_moved(a.bottom, b.bottom)
-}
-
-#[inline]
-fn rect_moved(a: [f32; 4], b: [f32; 4]) -> bool {
-    a.iter().zip(b).any(|(&x, y)| float_moved(x, y))
-}
-
-/// Whether two [`TouchSelectionSnapshot`] values differ enough to re-run a view or invalidate a
-/// `memo`: `1e-3` pt tolerance on coordinates and exact equality on flags, kind, and revision.
-pub(crate) fn touch_selection_moved(
-    a: Option<&TouchSelectionSnapshot>,
-    b: Option<&TouchSelectionSnapshot>,
-) -> bool {
-    match (a, b) {
-        (None, None) => false,
-        (Some(a), Some(b)) => {
-            a.kind != b.kind
-                || a.editable != b.editable
-                || a.can_copy != b.can_copy
-                || a.can_select_all != b.can_select_all
-                || a.revision != b.revision
-                || anchor_moved(a.start, b.start)
-                || match (a.end, b.end) {
-                    (None, None) => false,
-                    (Some(ae), Some(be)) => anchor_moved(ae, be),
-                    _ => true,
-                }
-                || rect_moved(a.content_rect, b.content_rect)
-        }
-        _ => true,
-    }
-}
+pub(crate) use rune_el::runtime::touch_ui::{TOUCH_SELECTION, TouchHandleOp, touch_selection_moved};
 
 fn node_disabled_in(nodes: &[Node], i: usize) -> bool {
     std::iter::successors(Some(i), |&p| nodes[p].parent()).any(|k| nodes[k].a11y.disabled)
@@ -101,6 +45,8 @@ fn node_hidden_in(nodes: &[Node], i: usize) -> bool {
     }
     false
 }
+
+
 
 impl RuntimeCore {
     /// Clipped handle anchors and toolbar content rect for the active field or selectable text
@@ -530,68 +476,5 @@ impl RuntimeCore {
                 oy + bb.y1 / s,
             ]);
         }
-    }
-}
-
-impl<S> Cx<S> {
-    /// Clipped handle anchors and toolbar content rect for the active focused text field or
-    /// `El::selectable` selection in logical view points (before [`Self::zoom`]), or `None` when
-    /// no touch-selectable caret or range is active.
-    ///
-    /// Participates in layout settling, scroll updates, and [`memo`](crate::memo) invalidation:
-    /// views and memos reading this re-run when a handle appears, disappears, clips out of view,
-    /// changes kind/flags/revision, or moves past `1e-3` pt. For in-tree handle overlays, mark
-    /// each handle element with
-    /// [`El::preserve_focus_on_press`](crate::El::preserve_focus_on_press)`(true)` and
-    /// [`El::keeps_text_selection`](crate::El::keeps_text_selection)`()` so grabbing a handle
-    /// keeps the focused field and active selection intact, and drive drags with
-    /// [`Tx::touch_handle_grab`](crate::Tx::touch_handle_grab),
-    /// [`Tx::touch_handle_drag`](crate::Tx::touch_handle_drag), and
-    /// [`Tx::touch_handle_release`](crate::Tx::touch_handle_release).
-    #[track_caller]
-    #[inline(always)]
-    pub fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
-        layout_read::note_read_at(
-            &mut self.core.layout_reads.borrow_mut(),
-            TOUCH_SELECTION,
-            None,
-            Some(std::panic::Location::caller()),
-        );
-        let snap = self.core.layout.touch_selection.as_deref().copied();
-        crate::memo::read_touch_selection(snap);
-        snap
-    }
-}
-
-impl crate::Tx {
-    /// Starts dragging touch selection handle `handle` at view point `(x, y)` (matching
-    /// [`Cx::touch_selection_snapshot`](crate::Cx::touch_selection_snapshot) and
-    /// [`Drag::window_point`](crate::Drag::window_point)).
-    ///
-    /// Mark in-tree handle elements with
-    /// [`El::preserve_focus_on_press`](crate::El::preserve_focus_on_press)`(true)` and
-    /// [`El::keeps_text_selection`](crate::El::keeps_text_selection)`()` so pressing a handle does
-    /// not blur the focused field or clear the selection. Non-finite coordinates are ignored.
-    pub fn touch_handle_grab(&mut self, handle: TouchSelectionHandle, x: f32, y: f32) {
-        crate::runtime::hooks::register_selection();
-        self.cold_mut()
-            .touch_handle_ops
-            .push(TouchHandleOp::Grab(handle, x, y));
-    }
-
-    /// Moves the currently grabbed touch selection handle to view point `(x, y)`, stopping short
-    /// of the opposite end and driving viewport edge-scroll near scroll edges. Non-finite
-    /// coordinates are ignored.
-    pub fn touch_handle_drag(&mut self, x: f32, y: f32) {
-        self.cold_mut()
-            .touch_handle_ops
-            .push(TouchHandleOp::Drag(x, y));
-    }
-
-    /// Releases any grabbed touch selection handle and stops edge scroll.
-    pub fn touch_handle_release(&mut self) {
-        self.cold_mut()
-            .touch_handle_ops
-            .push(TouchHandleOp::Release);
     }
 }

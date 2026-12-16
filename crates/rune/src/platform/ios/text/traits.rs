@@ -315,7 +315,7 @@ impl TextTraits {
                 return_inserts_newline: false,
                 autofill: None,
             },
-            ImePurpose::Normal => Self {
+            ImePurpose::Normal | _ => Self {
                 keyboard_type: UI_KEYBOARD_TYPE_DEFAULT,
                 return_key_type: UI_RETURN_KEY_DEFAULT,
                 autocorrection_type: UI_TEXT_AUTOCORRECTION_DEFAULT,

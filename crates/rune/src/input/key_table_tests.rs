@@ -21,7 +21,7 @@ fn tables_have_unique_entries_and_consistent_mappings() {
     for k in NAMED_KEYS {
         assert!(chords.insert(k.chord), "duplicate ChordKey: {:?}", k.chord);
         assert!(winit_keys.insert(k.winit), "duplicate NamedKey: {:?}", k.winit);
-        assert_eq!(key_from_winit(k.winit), Some(k.key.clone()));
+        assert_eq!(super::key_from_named(k.winit), Some(k.key.clone()));
         assert_eq!(named_key_from_str(k.dom_name), Some(k.key.clone()));
         assert_eq!(dom_key(&k.key).as_deref(), Some(k.dom_name));
         assert_eq!(key_from_dom(k.dom_name), Some(k.key.clone()));

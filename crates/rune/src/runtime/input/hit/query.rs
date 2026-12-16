@@ -22,16 +22,7 @@ impl RuntimeCore {
     pub(crate) fn pointer_event(&self, i: usize, x: f32, y: f32) -> PointerEvent {
         let r = self.tree.nodes[i].target;
         let [lx, ly] = self.to_local(i, x, y);
-        PointerEvent {
-            x: lx,
-            y: ly,
-            w: (r[2] - r[0]).max(0.0),
-            h: (r[3] - r[1]).max(0.0),
-            window_x: x,
-            window_y: y,
-            pressing: self.pointer.any_button_down(),
-            telemetry: self.pointer.current_telemetry(),
-        }
+        PointerEvent::from_parts(lx, ly, (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0), x, y, self.pointer.any_button_down(), self.pointer.current_telemetry())
     }
 
     /// Window point (x, y) in node `i`'s own layout points: from its top-left as drawn, divided

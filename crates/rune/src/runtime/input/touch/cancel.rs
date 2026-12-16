@@ -145,7 +145,7 @@ impl RuntimeCore {
                         .cancelled(cancelled)
                         .precise(true)
                         .touch(true);
-                    let ev = crate::WheelEvent { time: Some(self.event_time_for(true)), ..ev };
+                    let ev = { let mut _ev = ev; _ev.time = Some(self.event_time_for(true)); _ev };
                     self.cancel_phased_touch_gesture(
                         PhasedChannel::TouchWheel,
                         gesture_dispatch::Gesture::TouchWheel(ev),

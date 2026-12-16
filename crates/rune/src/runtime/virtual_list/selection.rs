@@ -34,27 +34,7 @@ pub(crate) const MAX_VIRTUAL_COPY_ROWS: usize = 10_000;
 /// virtual rows (4 MiB). Past this cap, collection stops and truncates on a character boundary.
 pub(crate) const MAX_VIRTUAL_COPY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Identity of a selection endpoint inside a virtual list: `(row key/index, element path within
-/// the row, text offset)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct VirtualEnd {
-    pub list_path: String,
-    pub row_key: String,
-    pub row_index: usize,
-    pub rel_path: String,
-    pub offset: usize,
-}
-
-impl VirtualEnd {
-    pub fn full_path(&self) -> String {
-        let row = crate::runtime::flatten::node_path(&self.list_path, Some(&self.row_key), 0);
-        if self.rel_path.is_empty() {
-            row
-        } else {
-            format!("{row}/{}", self.rel_path)
-        }
-    }
-}
+pub(crate) use rune_el::runtime::virtual_selection_host::VirtualEnd;
 
 /// A resolved selection endpoint: either a mounted node index in `Runtime::nodes` or an offscreen
 /// text `(virtual_list_iter_index, text_index)` in `PinnedSelection::texts`.

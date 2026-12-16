@@ -487,6 +487,7 @@ fn shape(c: crate::el::Cursor) -> Shape {
         Cursor::Help => Shape::Help,
         Cursor::Progress => Shape::Progress,
         Cursor::Wait => Shape::Wait,
+        _ => Shape::Default,
     }
 }
 impl Dispatch<WlCallback, u64> for State {

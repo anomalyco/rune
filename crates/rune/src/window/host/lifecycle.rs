@@ -243,7 +243,7 @@ impl Host {
 
     pub(in crate::window) fn set_size_limits(&mut self, limits: crate::window::spec::WindowSizeLimits) {
         let prev = self.options.size_limits(self.geometry.min_size);
-        limits.apply_to_options(&mut self.options);
+        crate::window::spec::limits::apply_to_options(limits, &mut self.options);
         let next = self.options.size_limits(self.geometry.min_size);
         let Some(w) = &mut self.win else { return };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

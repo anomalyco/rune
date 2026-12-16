@@ -40,10 +40,7 @@ pub(super) type Q5 = [i32; 5];
 /// a [`Shot`].
 #[inline]
 pub fn shot_from_q5(q: Q5) -> Shot {
-    Shot {
-        rect: [q[0], q[1], q[2], q[3]].map(|v| v as f32 / 100.0),
-        opacity: q[4] as f32 / 1000.0,
-    }
+    Shot::of(&q)
 }
 
 /// Converts a [`SemanticNode`]'s quantized rect and opacity into a [`Shot`].

@@ -44,21 +44,21 @@ fn apply_to_options_persists_through_size_limits_and_recreate_attributes() {
     assert_eq!(options.size_limits(app_min), ((420.0, 560.0), None));
 
     // Lowering the floor overrides AppSpec::min_size and survives window recreation.
-    WindowSizeLimits::new(Some((200.0, 240.0)), None).apply_to_options(&mut options);
+    super::apply_to_options(WindowSizeLimits::new(Some((200.0, 240.0)), None), &mut options);
     assert_eq!(options.size_limits(app_min), ((200.0, 240.0), None));
     let attrs = options.attributes("watch", (200.0, 240.0), app_min, true);
     assert_eq!(attrs.min_inner_size, Some(Size::Logical(LogicalSize::new(200.0, 240.0))));
     assert_eq!(attrs.max_inner_size, None);
 
     // Raising min and adding max persists both bounds into recreated attributes.
-    WindowSizeLimits::new(Some((300.0, 360.0)), Some((640.0, 800.0))).apply_to_options(&mut options);
+    super::apply_to_options(WindowSizeLimits::new(Some((300.0, 360.0)), Some((640.0, 800.0))), &mut options);
     assert_eq!(options.size_limits(app_min), ((300.0, 360.0), Some((640.0, 800.0))));
     let attrs = options.attributes("phone", (420.0, 560.0), app_min, true);
     assert_eq!(attrs.min_inner_size, Some(Size::Logical(LogicalSize::new(300.0, 360.0))));
     assert_eq!(attrs.max_inner_size, Some(Size::Logical(LogicalSize::new(640.0, 800.0))));
 
     // Clearing both limits (None, None) removes the floor instead of falling back to AppSpec::min_size.
-    WindowSizeLimits::new(None, None).apply_to_options(&mut options);
+    super::apply_to_options(WindowSizeLimits::new(None, None), &mut options);
     assert_eq!(options.size_limits(app_min), ((0.0, 0.0), None));
     let attrs = options.attributes("free", (160.0, 180.0), app_min, true);
     assert_eq!(attrs.min_inner_size, Some(Size::Logical(LogicalSize::new(0.0, 0.0))));

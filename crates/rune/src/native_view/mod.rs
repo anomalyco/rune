@@ -556,3 +556,21 @@ impl<S: 'static> crate::Runtime<S> {
         self.core().native_views()
     }
 }
+
+#[cfg(test)]
+pub(crate) trait NativeViewTestExt {
+    fn native_view_with_placement(self, view: &NativeView, placement: NativeViewPlacement) -> Self;
+}
+#[cfg(test)]
+impl NativeViewTestExt for crate::El {
+    fn native_view_with_placement(mut self, view: &NativeView, placement: NativeViewPlacement) -> Self {
+        crate::native_view::register_native_view();
+        crate::el::used::mark_native_view();
+        self.cold_mut().native_view = Some(crate::el::HostedNativeView::new(
+            view.with_placement(placement),
+            view.id().get(),
+            matches!(placement, NativeViewPlacement::Under),
+        ));
+        self
+    }
+}
