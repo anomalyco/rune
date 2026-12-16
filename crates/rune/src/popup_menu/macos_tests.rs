@@ -1,9 +1,14 @@
+#![allow(unsafe_code)]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSView};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use std::ptr;
+
+use rune_objc::app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSView};
+use rune_objc::{
+    AnyObject, BOOL, NSPoint, NSRect, NSSize, Retained, Sel, class, from_objc_bool, msg_send, sel,
+};
 
 use super::{
     AnchorBounds, DismissedAnchor, LeftMouseDownInfo, MenuOutcome, MouseEventStamp, OwnedMenu,
@@ -21,27 +26,28 @@ fn sample_menu() -> PopupMenu {
         .selected("copy")
 }
 
-#[allow(unsafe_code)]
-fn make_owned(mtm: MainThreadMarker, spec: &PopupMenu) -> OwnedMenu {
+fn make_owned(spec: &PopupMenu) -> OwnedMenu {
     let mut ids = Vec::new();
     collect_ids(spec, &mut ids);
-    // SAFETY: NSObject initialization follows set_ivars, on the main thread.
-    let target: objc2::rc::Retained<Target> = unsafe {
-        objc2::msg_send![super(mtm.alloc().set_ivars(Picks { ids, picked: std::cell::RefCell::default() })), init]
-    };
+    let target = Target::new(Picks { ids, picked: std::cell::RefCell::default() });
     let mut positioned = None;
-    let menu = build(mtm, spec, &target, &mut 0, spec.positioned(), &mut positioned);
+    let menu = build(spec, &target, &mut 0, spec.positioned(), &mut positioned);
     OwnedMenu { menu, positioned, target }
 }
 
 fn all_items_cleared(menu: &NSMenu) -> bool {
-    for i in 0..menu.numberOfItems() {
-        let Some(item) = menu.itemAtIndex(i) else { continue };
-        if item.isSeparatorItem() { continue; }
+    for i in 0..menu.number_of_items() {
+        let Some(item) = menu.item_at_index(i) else { continue };
+        if item.is_separator_item() { continue; }
         if let Some(submenu) = item.submenu() {
             if !all_items_cleared(&submenu) { return false; }
-        } else if item.target().is_some() || item.action().is_some() {
-            return false;
+        } else {
+            // SAFETY: main-thread `NSMenuItem`; `-target` and `-action` return nullable pointers/SEL.
+            let (target, action): (*mut AnyObject, Option<Sel>) =
+                unsafe { (msg_send![&item, target], msg_send![&item, action]) };
+            if !target.is_null() || action.is_some() {
+                return false;
+            }
         }
     }
     true
@@ -157,9 +163,10 @@ fn dismissed_anchor_passes_and_disarms_on_outside_other_window_or_newer_click() 
 #[test]
 fn cancelled_session_still_clears_menu_and_submenu_targets() { crate::testing::on_main(); }
 
+// TODO(rune-objc): remove MainThreadMarker parameter once testing::register_main_thread_tests migrates
 /// AppKit menus require the main thread; `on_main` runs this body on it.
-fn cancelled_session_still_clears_menu_and_submenu_targets_on_main(mtm: MainThreadMarker) {
-    let owned = make_owned(mtm, &sample_menu());
+fn cancelled_session_still_clears_menu_and_submenu_targets_on_main(_mtm: objc2::MainThreadMarker) {
+    let owned = make_owned(&sample_menu());
     let menu_ref = owned.menu.clone();
     assert!(!all_items_cleared(&menu_ref), "built menu items initially point at Target");
 
@@ -180,9 +187,9 @@ fn cancelled_session_still_clears_menu_and_submenu_targets_on_main(mtm: MainThre
 #[test]
 fn normal_and_unwinding_sessions_clear_targets_and_resolve_once() { crate::testing::on_main(); }
 
-fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(mtm: MainThreadMarker) {
+fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(_mtm: objc2::MainThreadMarker) {
     // Normal path: targets stay wired while open runs, then clear before resolve/wake.
-    let owned = make_owned(mtm, &sample_menu());
+    let owned = make_owned(&sample_menu());
     let menu_ref = owned.menu.clone();
     let session = Session::default();
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -198,7 +205,7 @@ fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(mtm: Mai
     assert_eq!(session.take_answer(), Some((Some("copy".into()), None)));
 
     // Unwind path: targets still clear if open panics.
-    let owned = make_owned(mtm, &sample_menu());
+    let owned = make_owned(&sample_menu());
     let menu_ref = owned.menu.clone();
     let session = Session::default();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -211,11 +218,11 @@ fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(mtm: Mai
 #[test]
 fn run_menu_returns_dismissed_anchor_only_when_resolved_unpicked() { crate::testing::on_main(); }
 
-fn run_menu_returns_dismissed_anchor_only_when_resolved_unpicked_on_main(mtm: MainThreadMarker) {
+fn run_menu_returns_dismissed_anchor_only_when_resolved_unpicked_on_main(_mtm: objc2::MainThreadMarker) {
     let expected = DismissedAnchor::new(11, sample_flipped_bounds(), 50.0, None, None);
 
     // Dismissed while active -> returns anchor suppression and wakes once.
-    let owned = make_owned(mtm, &sample_menu());
+    let owned = make_owned(&sample_menu());
     let session = Session::default();
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_ref = wakes.clone();
@@ -230,7 +237,7 @@ fn run_menu_returns_dismissed_anchor_only_when_resolved_unpicked_on_main(mtm: Ma
     assert_eq!(session.take_answer(), Some((None, None)));
 
     // Cancelled mid-tracking -> suppresses nothing and does not wake.
-    let owned = make_owned(mtm, &sample_menu());
+    let owned = make_owned(&sample_menu());
     let session = Session::default();
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_ref = wakes.clone();
@@ -250,20 +257,26 @@ fn run_menu_returns_dismissed_anchor_only_when_resolved_unpicked_on_main(mtm: Ma
 #[test]
 fn synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly() { crate::testing::on_main(); }
 
-fn synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly_on_main(mtm: MainThreadMarker) {
-    let mk = |ty, x, y, time, win, num| {
-        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            ty,
-            NSPoint::new(x, y),
-            NSEventModifierFlags::empty(),
-            time,
-            win,
-            None,
-            num,
-            1,
-            if ty == NSEventType::LeftMouseDown { 1.0 } else { 0.0 },
-        )
-        .expect("synthetic NSEvent")
+fn synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly_on_main(_mtm: objc2::MainThreadMarker) {
+    let mk = |ty: NSEventType, x: f64, y: f64, time: f64, win: isize, num: isize| -> Retained<NSEvent> {
+        let pressure: f32 = if ty == NSEventType::LeftMouseDown { 1.0 } else { 0.0 };
+        // SAFETY: all 9 arguments match `+[NSEvent mouseEventWithType:...]` ABI; returns `+0` or null.
+        let raw: *mut NSEvent = unsafe {
+            msg_send![
+                class!(NSEvent),
+                mouseEventWithType: ty,
+                location: NSPoint::new(x, y),
+                modifierFlags: NSEventModifierFlags::empty(),
+                timestamp: time,
+                windowNumber: win,
+                context: ptr::null::<AnyObject>(),
+                eventNumber: num,
+                clickCount: 1isize,
+                pressure: pressure
+            ]
+        };
+        // SAFETY: `raw` is null or a live `NSEvent *`.
+        unsafe { Retained::retain_raw(raw) }.expect("synthetic NSEvent")
     };
 
     let up = mk(NSEventType::LeftMouseUp, 60.0, 160.0, 10.0, 7, 1);
@@ -305,10 +318,10 @@ fn synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly_on_main(mtm: M
     assert_eq!(PENDING_DISMISS.with(std::cell::Cell::get), None);
 
     // Real headless NSView coordinate projection and degenerate rect rejection.
-    let view = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(200.0, 120.0)),
-    );
+    // SAFETY: `on_main` runs this body on the macOS main thread.
+    let view = unsafe {
+        NSView::with_frame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(200.0, 120.0)))
+    };
     let projected = AnchorBounds::from_view_rect(&view, [20.0, 10.0, 50.0, 24.0]).expect("valid rect");
     assert!(projected.contains(20.0, 10.0));
     assert!(!projected.contains(70.0, 10.0));
@@ -319,33 +332,32 @@ fn synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly_on_main(mtm: M
 #[test]
 fn symbol_items_request_visible_image() { crate::testing::on_main(); }
 
-#[allow(unsafe_code)]
-fn symbol_items_request_visible_image_on_main(mtm: MainThreadMarker) {
+fn symbol_items_request_visible_image_on_main(_mtm: objc2::MainThreadMarker) {
     let spec = PopupMenu::new()
         .item(PopupItem::new("plain", "Plain"))
         .item(PopupItem::new("folder", "Folder").symbol("folder"))
         .submenu("More", PopupMenu::new().item(PopupItem::new("copy", "Copy").symbol("doc.on.doc")));
-    let owned = make_owned(mtm, &spec);
-    let plain = owned.menu.itemAtIndex(0).expect("plain item");
-    let folder = owned.menu.itemAtIndex(1).expect("folder item");
-    let sub_item = owned.menu.itemAtIndex(2).expect("submenu item");
-    let sub_copy = sub_item.submenu().expect("submenu").itemAtIndex(0).expect("submenu copy item");
+    let owned = make_owned(&spec);
+    let plain = owned.menu.item_at_index(0).expect("plain item");
+    let folder = owned.menu.item_at_index(1).expect("folder item");
+    let sub_item = owned.menu.item_at_index(2).expect("submenu item");
+    let sub_copy = sub_item.submenu().expect("submenu").item_at_index(0).expect("submenu copy item");
 
-    // SAFETY: `image` returns an optional `NSImage` on any macOS version; `respondsToSelector:`
+    // SAFETY: `image` returns a nullable `NSImage *` on any macOS version; `respondsToSelector:`
     // guards the macOS 27+ `preferredImageVisibility` getter, which returns an `NSInteger`.
     unsafe {
-        let plain_img: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = objc2::msg_send![&*plain, image];
-        let folder_img: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = objc2::msg_send![&*folder, image];
-        let sub_copy_img: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = objc2::msg_send![&*sub_copy, image];
-        assert!(plain_img.is_none(), "item without symbol has no image");
-        assert!(folder_img.is_some(), "top-level symbol item gets an NSImage");
-        assert!(sub_copy_img.is_some(), "submenu symbol item gets an NSImage");
+        let plain_img: *mut AnyObject = msg_send![&plain, image];
+        let folder_img: *mut AnyObject = msg_send![&folder, image];
+        let sub_copy_img: *mut AnyObject = msg_send![&sub_copy, image];
+        assert!(plain_img.is_null(), "item without symbol has no image");
+        assert!(!folder_img.is_null(), "top-level symbol item gets an NSImage");
+        assert!(!sub_copy_img.is_null(), "submenu symbol item gets an NSImage");
 
-        let has_visibility: bool = objc2::msg_send![&*folder, respondsToSelector: objc2::sel!(preferredImageVisibility)];
-        if has_visibility {
-            let plain_vis: isize = objc2::msg_send![&*plain, preferredImageVisibility];
-            let folder_vis: isize = objc2::msg_send![&*folder, preferredImageVisibility];
-            let sub_copy_vis: isize = objc2::msg_send![&*sub_copy, preferredImageVisibility];
+        let has_visibility: BOOL = msg_send![&folder, respondsToSelector: sel!(preferredImageVisibility)];
+        if from_objc_bool(has_visibility) {
+            let plain_vis: isize = msg_send![&plain, preferredImageVisibility];
+            let folder_vis: isize = msg_send![&folder, preferredImageVisibility];
+            let sub_copy_vis: isize = msg_send![&sub_copy, preferredImageVisibility];
             assert_eq!(plain_vis, 0, "item without symbol keeps default automatic visibility");
             assert_eq!(folder_vis, super::IMAGE_VISIBILITY_VISIBLE, "top-level symbol item requests visible image");
             assert_eq!(sub_copy_vis, super::IMAGE_VISIBILITY_VISIBLE, "submenu symbol item requests visible image");

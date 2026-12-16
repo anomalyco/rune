@@ -64,16 +64,18 @@ pub(super) fn bar_state<R>(f: impl FnOnce(&mut bar_wait::BarWait) -> R) -> R {
 /// `default_macos::ensure`, once a launch's waiting menu bar is made: winit's default menu is
 /// the root it keeps.
 #[cfg(target_os = "macos")]
-pub(super) fn ensure_default_menu(app: &objc2_app_kit::NSApplication) -> objc2::rc::Retained<objc2_app_kit::NSMenu> {
+pub(super) fn ensure_default_menu(
+    app: &rune_objc::app_kit::NSApplication,
+) -> rune_objc::Retained<rune_objc::app_kit::NSMenu> {
     bar_ready_impl();
-    default_macos::ensure(app)
+    default_macos::ensure_objc(app)
 }
 
 /// `default_macos::promote`, once a launch's waiting menu bar is made.
 #[cfg(target_os = "macos")]
-pub(super) fn promote_default_menu_impl(app: &objc2_app_kit::NSApplication) {
+pub(super) fn promote_default_menu_impl(app: &rune_objc::app_kit::NSApplication) {
     bar_ready_impl();
-    default_macos::promote(app);
+    default_macos::promote_objc(app);
 }
 
 /// The event loop starts a regular app with winit's default menu turned off: the menu bar is
@@ -102,13 +104,31 @@ pub(super) fn bar_ready_impl() -> bool {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub(super) fn list_window_impl(window: &winit::window::Window) {
-    let (Some(mtm), Some(window)) = (objc2::MainThreadMarker::new(), crate::platform::macos::ns_window(window)) else { return };
-    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    if !rune_objc::foundation::NSThread::is_main_thread() {
+        return;
+    }
+    let Some(objc_window) = crate::platform::macos::ns_window(window) else { return };
+    // TODO(rune-objc): remove bridge once platform::macos migrates
+    // SAFETY: `objc_window` owns a live `NSWindow` for the rest of this function (`+0` borrow);
+    // `rune_objc::app_kit::NSWindow` is an align-1 zero-sized opaque wrapper.
+    let window = unsafe { &*std::ptr::from_ref(&*objc_window).cast::<rune_objc::app_kit::NSWindow>() };
+    // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
+    let app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
+    // SAFETY: main thread; `window` is live and `isExcludedFromWindowsMenu` returns `BOOL`.
+    let excluded: rune_objc::BOOL = unsafe { rune_objc::msg_send![window, isExcludedFromWindowsMenu] };
+    if rune_objc::from_objc_bool(excluded) {
+        return;
+    }
+    let title = window.title();
     // SAFETY: main thread; the window and its title are retained across AppKit's own call for
     // a window's item (it adds the item when the window has none).
     unsafe {
-        if window.isExcludedFromWindowsMenu() { return; }
-        let _: () = objc2::msg_send![&*app, changeWindowsItem: &*window, title: &*window.title(), filename: false];
+        let (): () = rune_objc::msg_send![
+            &app,
+            changeWindowsItem: window.as_ptr(),
+            title: title.as_objc_ptr(),
+            filename: rune_objc::NO
+        ];
     }
 }
 
@@ -506,6 +526,7 @@ impl MenuGuard {
         hooks::drain(self);
     }
 
+    #[cfg_attr(target_os = "macos", allow(unsafe_code))]
     pub(super) fn drain_impl(&mut self) {
         #[cfg(target_os = "windows")]
         if self.win32.is_none() && let Some(guard) = self.win32_modal_turns.take() {
@@ -626,8 +647,10 @@ impl MenuGuard {
         });
         // The app's labels may have changed with its language since the menus were made.
         #[cfg(target_os = "macos")]
-        if !headless && let Some(mtm) = objc2::MainThreadMarker::new() {
-            default_macos::relabel(&objc2_app_kit::NSApplication::sharedApplication(mtm));
+        if !headless && rune_objc::foundation::NSThread::is_main_thread() {
+            // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
+            let app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
+            default_macos::relabel_objc(&app);
         }
         self.placed = Placed::Synced(revision);
         if let Err(error) = result {

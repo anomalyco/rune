@@ -3,8 +3,7 @@
 
 #![allow(unsafe_code)]
 
-use objc2::rc::Retained;
-use objc2_foundation::NSString;
+use rune_objc::{AnyObject, NSString};
 
 use super::{UiKeyInput, UiKeyInputSpecial};
 
@@ -12,41 +11,41 @@ use super::{UiKeyInput, UiKeyInputSpecial};
 unsafe extern "C" {
     // SAFETY: immutable, non-null global `NSString * const` constants exported by UIKit
     // (iOS 7.0–15.0; Rune targets iOS 15.0+).
-    static UIKeyInputEscape: &'static NSString;
-    static UIKeyInputUpArrow: &'static NSString;
-    static UIKeyInputDownArrow: &'static NSString;
-    static UIKeyInputLeftArrow: &'static NSString;
-    static UIKeyInputRightArrow: &'static NSString;
-    static UIKeyInputPageUp: &'static NSString;
-    static UIKeyInputPageDown: &'static NSString;
-    static UIKeyInputHome: &'static NSString;
-    static UIKeyInputEnd: &'static NSString;
-    static UIKeyInputDelete: &'static NSString;
-    static UIKeyInputF1: &'static NSString;
-    static UIKeyInputF2: &'static NSString;
-    static UIKeyInputF3: &'static NSString;
-    static UIKeyInputF4: &'static NSString;
-    static UIKeyInputF5: &'static NSString;
-    static UIKeyInputF6: &'static NSString;
-    static UIKeyInputF7: &'static NSString;
-    static UIKeyInputF8: &'static NSString;
-    static UIKeyInputF9: &'static NSString;
-    static UIKeyInputF10: &'static NSString;
-    static UIKeyInputF11: &'static NSString;
-    static UIKeyInputF12: &'static NSString;
+    static UIKeyInputEscape: *const AnyObject;
+    static UIKeyInputUpArrow: *const AnyObject;
+    static UIKeyInputDownArrow: *const AnyObject;
+    static UIKeyInputLeftArrow: *const AnyObject;
+    static UIKeyInputRightArrow: *const AnyObject;
+    static UIKeyInputPageUp: *const AnyObject;
+    static UIKeyInputPageDown: *const AnyObject;
+    static UIKeyInputHome: *const AnyObject;
+    static UIKeyInputEnd: *const AnyObject;
+    static UIKeyInputDelete: *const AnyObject;
+    static UIKeyInputF1: *const AnyObject;
+    static UIKeyInputF2: *const AnyObject;
+    static UIKeyInputF3: *const AnyObject;
+    static UIKeyInputF4: *const AnyObject;
+    static UIKeyInputF5: *const AnyObject;
+    static UIKeyInputF6: *const AnyObject;
+    static UIKeyInputF7: *const AnyObject;
+    static UIKeyInputF8: *const AnyObject;
+    static UIKeyInputF9: *const AnyObject;
+    static UIKeyInputF10: *const AnyObject;
+    static UIKeyInputF11: *const AnyObject;
+    static UIKeyInputF12: *const AnyObject;
 }
 
 /// Owned or UIKit-exported `NSString` for `UIKeyCommand.input`.
 pub(super) enum ResolvedKeyInput {
-    Owned(Retained<NSString>),
-    Static(&'static NSString),
+    Owned(NSString),
+    Static(*const AnyObject),
 }
 
 impl ResolvedKeyInput {
-    pub(super) fn as_ns_string(&self) -> &NSString {
+    pub(super) fn as_objc_ptr(&self) -> *const AnyObject {
         match self {
-            Self::Owned(s) => s,
-            Self::Static(s) => s,
+            Self::Owned(s) => s.as_objc_ptr(),
+            Self::Static(s) => *s,
         }
     }
 }

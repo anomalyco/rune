@@ -1,28 +1,50 @@
 use std::sync::{Arc, Mutex};
 
-use objc2::{MainThreadMarker, msg_send, rc::Retained};
-use objc2_app_kit::{NSEventModifierFlags, NSMenu};
+use rune_objc::app_kit::{NSEventModifierFlags, NSMenu, NSMenuItem};
+use rune_objc::{AnyObject, BOOL, Retained, Sel, from_objc_bool, msg_send};
 
-use super::{build_menu, clear_menu_targets};
 use super::super::super::{MAX_SUBMENU_DEPTH, TrayEvent, TrayItem};
+use super::{build_menu, clear_menu_targets};
 use crate::{KeyPlatform, Shortcut};
 
 fn mac_shortcut(accel: &str) -> Shortcut {
     Shortcut::parse_on(accel, KeyPlatform::Mac).unwrap()
 }
 
+fn item_is_enabled(item: &NSMenuItem) -> bool {
+    // SAFETY: main-thread `NSMenuItem`; `-isEnabled` returns `BOOL`.
+    let ok: BOOL = unsafe { msg_send![item, isEnabled] };
+    from_objc_bool(ok)
+}
+
+fn item_modifier_mask(item: &NSMenuItem) -> NSEventModifierFlags {
+    // SAFETY: main-thread `NSMenuItem`; `-keyEquivalentModifierMask` returns `NSUInteger`.
+    unsafe { msg_send![item, keyEquivalentModifierMask] }
+}
+
+fn menu_autoenables(menu: &NSMenu) -> bool {
+    // SAFETY: main-thread `NSMenu`; `-autoenablesItems` returns `BOOL`.
+    let ok: BOOL = unsafe { msg_send![menu, autoenablesItems] };
+    from_objc_bool(ok)
+}
+
 fn all_targets_cleared(root: &NSMenu) -> bool {
-    let mut stack: Vec<Retained<NSMenu>> = vec![Retained::from(root)];
+    // SAFETY: `root` is a valid live `NSMenu`.
+    let retained = unsafe { Retained::retain_raw(root.as_ptr()) }.expect("retain NSMenu");
+    let mut stack: Vec<Retained<NSMenu>> = vec![retained];
     while let Some(menu) = stack.pop() {
-        for i in 0..menu.numberOfItems() {
-            let Some(item) = menu.itemAtIndex(i) else { continue };
-            if item.isSeparatorItem() {
+        for i in 0..menu.number_of_items() {
+            let Some(item) = menu.item_at_index(i) else { continue };
+            if item.is_separator_item() {
                 continue;
             }
             if let Some(sub) = item.submenu() {
                 stack.push(sub);
             }
-            if item.target().is_some() || item.action().is_some() {
+            // SAFETY: main-thread `NSMenuItem`; `-target` and `-action` return nullable pointers/SEL.
+            let (target, action): (*mut AnyObject, Option<Sel>) =
+                unsafe { (msg_send![&item, target], msg_send![&item, action]) };
+            if !target.is_null() || action.is_some() {
                 return false;
             }
         }
@@ -35,7 +57,10 @@ fn macos_submenus_key_equivalents_dispatch_and_recursive_clear() {
     crate::testing::on_main();
 }
 
-fn macos_submenus_key_equivalents_dispatch_and_recursive_clear_on_main(mtm: MainThreadMarker) {
+// TODO(rune-objc): remove MainThreadMarker parameter once testing::register_main_thread_tests migrates
+fn macos_submenus_key_equivalents_dispatch_and_recursive_clear_on_main(
+    _mtm: objc2::MainThreadMarker,
+) {
     let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let seen = events.clone();
     let items = vec![
@@ -60,70 +85,70 @@ fn macos_submenus_key_equivalents_dispatch_and_recursive_clear_on_main(mtm: Main
         TrayItem::action("quit", "Quit").key_equivalent(mac_shortcut("mod+q")),
     ];
 
-    let (menu, target) = build_menu(mtm, &items, Arc::new(move |ev| seen.lock().unwrap().push(ev)));
-    assert_eq!(menu.numberOfItems(), 6);
+    let (menu, target) = build_menu(&items, Arc::new(move |ev| seen.lock().unwrap().push(ev)));
+    assert_eq!(menu.number_of_items(), 6);
 
     // Top-level Preferences… -> ⌘,
-    let prefs = menu.itemAtIndex(0).unwrap();
+    let prefs = menu.item_at_index(0).unwrap();
     assert_eq!(prefs.title().to_string(), "Preferences…");
-    assert_eq!(prefs.keyEquivalent().to_string(), ",");
-    assert_eq!(prefs.keyEquivalentModifierMask(), NSEventModifierFlags::Command);
+    assert_eq!(prefs.key_equivalent().to_string(), ",");
+    assert_eq!(item_modifier_mask(&prefs), NSEventModifierFlags::Command);
 
     // Nested submenu Recent -> doc1 (⇧⌘O), separator, More -> pin (⌃⌥P, checked).
-    let recent_item = menu.itemAtIndex(1).unwrap();
+    let recent_item = menu.item_at_index(1).unwrap();
     assert_eq!(recent_item.title().to_string(), "Recent");
-    assert!(recent_item.isEnabled());
+    assert!(item_is_enabled(&recent_item));
     let recent_sub = recent_item.submenu().expect("Recent submenu");
     assert_eq!(recent_sub.title().to_string(), "Recent");
-    assert_eq!(recent_sub.numberOfItems(), 3);
-    assert!(!recent_sub.autoenablesItems());
+    assert_eq!(recent_sub.number_of_items(), 3);
+    assert!(!menu_autoenables(&recent_sub));
 
-    let doc1 = recent_sub.itemAtIndex(0).unwrap();
-    assert_eq!(doc1.keyEquivalent().to_string(), "o");
+    let doc1 = recent_sub.item_at_index(0).unwrap();
+    assert_eq!(doc1.key_equivalent().to_string(), "o");
     assert_eq!(
-        doc1.keyEquivalentModifierMask(),
+        item_modifier_mask(&doc1),
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift
     );
-    assert!(recent_sub.itemAtIndex(1).unwrap().isSeparatorItem());
+    assert!(recent_sub.item_at_index(1).unwrap().is_separator_item());
 
-    let more_sub = recent_sub.itemAtIndex(2).unwrap().submenu().expect("More submenu");
-    assert_eq!(more_sub.numberOfItems(), 1);
-    let pin = more_sub.itemAtIndex(0).unwrap();
+    let more_sub = recent_sub.item_at_index(2).unwrap().submenu().expect("More submenu");
+    assert_eq!(more_sub.number_of_items(), 1);
+    let pin = more_sub.item_at_index(0).unwrap();
     assert_eq!(pin.state(), 1);
-    assert_eq!(pin.keyEquivalent().to_string(), "p");
+    assert_eq!(pin.key_equivalent().to_string(), "p");
     assert_eq!(
-        pin.keyEquivalentModifierMask(),
+        item_modifier_mask(&pin),
         NSEventModifierFlags::Control | NSEventModifierFlags::Option
     );
 
     // Empty submenu has 0 children and stays enabled.
-    let empty_item = menu.itemAtIndex(2).unwrap();
-    assert!(empty_item.isEnabled());
-    assert_eq!(empty_item.submenu().expect("Empty submenu").numberOfItems(), 0);
+    let empty_item = menu.item_at_index(2).unwrap();
+    assert!(item_is_enabled(&empty_item));
+    assert_eq!(empty_item.submenu().expect("Empty submenu").number_of_items(), 0);
 
     // Disabled submenu marks both header and descendants disabled and suppresses picks.
-    let locked_item = menu.itemAtIndex(3).unwrap();
-    assert!(!locked_item.isEnabled());
-    let secret = locked_item.submenu().expect("Locked submenu").itemAtIndex(0).unwrap();
-    assert!(!secret.isEnabled());
+    let locked_item = menu.item_at_index(3).unwrap();
+    assert!(!item_is_enabled(&locked_item));
+    let secret = locked_item.submenu().expect("Locked submenu").item_at_index(0).unwrap();
+    assert!(!item_is_enabled(&secret));
 
     // Plain item has empty keyEquivalent and empty modifier mask.
-    let plain = menu.itemAtIndex(4).unwrap();
-    assert_eq!(plain.keyEquivalent().to_string(), "");
-    assert_eq!(plain.keyEquivalentModifierMask(), NSEventModifierFlags::empty());
+    let plain = menu.item_at_index(4).unwrap();
+    assert_eq!(plain.key_equivalent().to_string(), "");
+    assert_eq!(item_modifier_mask(&plain), NSEventModifierFlags::empty());
 
     // Quit -> ⌘Q.
-    let quit = menu.itemAtIndex(5).unwrap();
-    assert_eq!(quit.keyEquivalent().to_string(), "q");
-    assert_eq!(quit.keyEquivalentModifierMask(), NSEventModifierFlags::Command);
+    let quit = menu.item_at_index(5).unwrap();
+    assert_eq!(quit.key_equivalent().to_string(), "q");
+    assert_eq!(item_modifier_mask(&quit), NSEventModifierFlags::Command);
 
     // Dispatch picks across nested submenus and disabled submenu.
     // SAFETY: `target` implements `runeTrayMenuPick:` on the main thread.
     unsafe {
-        let _: () = msg_send![&*target, runeTrayMenuPick: &*doc1];
-        let _: () = msg_send![&*target, runeTrayMenuPick: &*pin];
-        let _: () = msg_send![&*target, runeTrayMenuPick: &*secret];
-        let _: () = msg_send![&*target, runeTrayMenuPick: &*quit];
+        let (): () = msg_send![&target, runeTrayMenuPick: doc1.as_ptr()];
+        let (): () = msg_send![&target, runeTrayMenuPick: pin.as_ptr()];
+        let (): () = msg_send![&target, runeTrayMenuPick: secret.as_ptr()];
+        let (): () = msg_send![&target, runeTrayMenuPick: quit.as_ptr()];
     }
     assert_eq!(
         *events.lock().unwrap(),
@@ -145,17 +170,17 @@ fn macos_submenu_depth_is_bounded_at_max_submenu_depth() {
     crate::testing::on_main();
 }
 
-fn macos_submenu_depth_is_bounded_at_max_submenu_depth_on_main(mtm: MainThreadMarker) {
+fn macos_submenu_depth_is_bounded_at_max_submenu_depth_on_main(_mtm: objc2::MainThreadMarker) {
     let mut current = TrayItem::action("deep", "Deep");
     for level in (0..(MAX_SUBMENU_DEPTH + 4)).rev() {
         current = TrayItem::submenu(format!("L{level}"), vec![current]);
     }
-    let (menu, _target) = build_menu(mtm, &[current], Arc::new(|_| {}));
+    let (menu, _target) = build_menu(&[current], Arc::new(|_| {}));
 
     let mut cursor = menu.clone();
     let mut levels = 0usize;
-    while cursor.numberOfItems() > 0 {
-        let item = cursor.itemAtIndex(0).unwrap();
+    while cursor.number_of_items() > 0 {
+        let item = cursor.item_at_index(0).unwrap();
         let Some(sub) = item.submenu() else {
             panic!("deep leaf must not be emitted past MAX_SUBMENU_DEPTH");
         };
@@ -163,7 +188,7 @@ fn macos_submenu_depth_is_bounded_at_max_submenu_depth_on_main(mtm: MainThreadMa
         cursor = sub;
     }
     assert_eq!(levels, MAX_SUBMENU_DEPTH + 1);
-    assert_eq!(cursor.numberOfItems(), 0);
+    assert_eq!(cursor.number_of_items(), 0);
     clear_menu_targets(&menu);
 }
 

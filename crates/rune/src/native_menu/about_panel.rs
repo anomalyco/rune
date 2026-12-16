@@ -193,20 +193,16 @@ pub(crate) enum OptionValue<'a> {
 #[allow(unsafe_code)]
 mod macos {
     use super::{AboutOptionKey, AboutPanel, OptionValue};
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::AnyObject;
-    use objc2::{AnyThread, MainThreadMarker};
-    use objc2_app_kit::{
+    use rune_objc::app_kit::{
         NSAboutPanelOptionApplicationIcon, NSAboutPanelOptionApplicationName,
-        NSAboutPanelOptionApplicationVersion, NSAboutPanelOptionCredits, NSAboutPanelOptionKey,
+        NSAboutPanelOptionApplicationVersion, NSAboutPanelOptionCredits,
         NSAboutPanelOptionVersion, NSApplication, NSColor, NSFont, NSFontAttributeName,
         NSForegroundColorAttributeName,
     };
-    use objc2_foundation::{
-        NSAttributedString, NSAttributedStringKey, NSDictionary, NSString, ns_string,
-    };
+    use rune_objc::foundation::{NSAttributedString, NSDictionary, NSThread};
+    use rune_objc::{AnyObject, NSString, Retained, autoreleasepool};
 
-    fn option_key(key: AboutOptionKey) -> &'static NSAboutPanelOptionKey {
+    fn option_key(key: AboutOptionKey, copyright_key: &NSString) -> *const AnyObject {
         // SAFETY: Every `NSAboutPanelOption*` static is an immutable AppKit `NSString * const`
         // global exported by AppKit; `"Copyright"` has no static symbol and is documented by
         // AppKit as the literal string key `"Copyright"`.
@@ -215,7 +211,7 @@ mod macos {
                 AboutOptionKey::ApplicationName => NSAboutPanelOptionApplicationName,
                 AboutOptionKey::ApplicationVersion => NSAboutPanelOptionApplicationVersion,
                 AboutOptionKey::Version => NSAboutPanelOptionVersion,
-                AboutOptionKey::Copyright => ns_string!("Copyright"),
+                AboutOptionKey::Copyright => copyright_key.as_objc_ptr(),
                 AboutOptionKey::Credits => NSAboutPanelOptionCredits,
                 AboutOptionKey::ApplicationIcon => NSAboutPanelOptionApplicationIcon,
             }
@@ -223,67 +219,72 @@ mod macos {
     }
 
     fn credits_attributed_string(text: &str) -> Retained<NSAttributedString> {
-        let font = NSFont::systemFontOfSize(NSFont::smallSystemFontSize());
-        let color = NSColor::labelColor();
-        let font_obj: &AnyObject = &font;
-        let color_obj: &AnyObject = &color;
+        let font = NSFont::system_font_of_size(NSFont::small_system_font_size());
+        let color = NSColor::label_color();
         // SAFETY: `NSFontAttributeName` and `NSForegroundColorAttributeName` are immutable static
         // AppKit attribute-key constants, and `font` / `color` match their documented value types.
         let attrs = unsafe {
-            NSDictionary::<NSAttributedStringKey, AnyObject>::from_slices(
+            NSDictionary::from_pairs(
                 &[NSFontAttributeName, NSForegroundColorAttributeName],
-                &[font_obj, color_obj],
+                &[font.as_objc_ptr().cast_const(), color.as_objc_ptr().cast_const()],
             )
         };
         let string = NSString::from_str(text);
-        // SAFETY: `NSAttributedString::alloc()` returns a freshly allocated instance, `string` is
-        // a live `NSString`, and `attrs` holds valid `NSAttributedStringKey` -> object entries.
-        unsafe {
-            NSAttributedString::initWithString_attributes(
-                NSAttributedString::alloc(),
-                &string,
-                Some(&attrs),
-            )
-        }
+        // SAFETY: `string` is a live `NSString`, and `attrs` holds valid `NSAttributedStringKey`
+        // -> object entries matching AppKit's expected types.
+        unsafe { NSAttributedString::with_string_attributes(&string, Some(&attrs)) }
     }
 
     pub(super) fn build_options_dictionary(
         panel: &AboutPanel,
-    ) -> Result<Retained<NSDictionary<NSAboutPanelOptionKey, AnyObject>>, String> {
+    ) -> Result<Retained<NSDictionary>, String> {
         let entries = panel.plan();
         if entries.is_empty() {
             return Ok(NSDictionary::new());
         }
-        let mut keys: Vec<&NSAboutPanelOptionKey> = Vec::with_capacity(entries.len());
+        let copyright_key = NSString::from_str("Copyright");
+        let mut keys: Vec<*const AnyObject> = Vec::with_capacity(entries.len());
         let mut values: Vec<Retained<AnyObject>> = Vec::with_capacity(entries.len());
         for (key, value) in entries {
             let object: Retained<AnyObject> = match value {
-                OptionValue::String(text) => NSString::from_str(text).into_super().into_super(),
+                OptionValue::String(text) => NSString::from_str(text).into_retained(),
                 OptionValue::AttributedString(text) => {
-                    credits_attributed_string(text).into_super().into_super()
+                    // SAFETY: `NSAttributedString` is an Objective-C subclass of `NSObject`.
+                    unsafe { credits_attributed_string(text).cast::<AnyObject>() }
                 }
                 OptionValue::Image(bytes) => {
                     let image = crate::platform::app_icon::decode(bytes).ok_or_else(|| {
                         "AboutPanel::show: the icon bytes aren't an image AppKit reads".to_owned()
                     })?;
-                    image.into_super().into_super()
+                    // TODO(rune-objc): remove bridge once platform::app_icon migrates
+                    let raw = objc2::rc::Retained::into_raw(image).cast::<AnyObject>();
+                    // SAFETY: `objc2::rc::Retained::into_raw` transfers a non-null `+1` owned
+                    // `NSImage *`; `Retained::from_retained` adopts that retain count.
+                    unsafe { Retained::from_retained(raw) }.expect("NSImage pointer was non-null")
                 }
             };
-            keys.push(option_key(key));
+            keys.push(option_key(key, &copyright_key));
             values.push(object);
         }
-        Ok(NSDictionary::from_retained_objects(&keys, &values))
+        let value_ptrs: Vec<*const AnyObject> =
+            values.iter().map(|v| v.as_ptr().cast_const()).collect();
+        // SAFETY: Every pointer in `keys` and `value_ptrs` is non-null and kept alive by AppKit
+        // statics, `copyright_key`, or `values` for the duration of `from_pairs`, and every key
+        // is an `NSString` conforming to `NSCopying`.
+        Ok(unsafe { NSDictionary::from_pairs(&keys, &value_ptrs) })
     }
 
     pub(super) fn show(panel: &AboutPanel) -> Result<(), String> {
-        let mtm = MainThreadMarker::new()
-            .ok_or_else(|| "AboutPanel::show must be called on the main thread".to_owned())?;
-        autoreleasepool(|_| {
+        if !NSThread::is_main_thread() {
+            return Err("AboutPanel::show must be called on the main thread".to_owned());
+        }
+        autoreleasepool(|| {
             let options = build_options_dictionary(panel)?;
-            let app = NSApplication::sharedApplication(mtm);
-            // SAFETY: `mtm` proves main-thread execution, and `options` contains only valid
-            // `NSAboutPanelOptionKey` entries with values matching AppKit's documented types.
-            unsafe { app.orderFrontStandardAboutPanelWithOptions(&options) };
+            // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
+            let app = unsafe { NSApplication::shared_application() };
+            // SAFETY: Main thread; `options` contains only valid `NSAboutPanelOptionKey` entries
+            // with values matching AppKit's documented types.
+            unsafe { app.order_front_standard_about_panel_with_options(&options) };
             Ok(())
         })
     }

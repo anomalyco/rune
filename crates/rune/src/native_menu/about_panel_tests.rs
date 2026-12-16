@@ -99,11 +99,21 @@ fn show_returns_unsupported_error_off_macos() {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod macos_tests {
+    use std::ptr;
+
     use super::super::macos::build_options_dictionary;
     use super::*;
-    use objc2_app_kit::NSImage;
-    use objc2_foundation::{NSAttributedString, NSString, ns_string};
+    use rune_objc::app_kit::NSImage;
+    use rune_objc::foundation::NSAttributedString;
+    use rune_objc::{AnyObject, BOOL, Class, NSString, Retained, class, from_objc_bool, msg_send};
+
+    fn is_kind_of(obj: &AnyObject, cls: &Class) -> bool {
+        // SAFETY: `obj` is a live Objective-C object and `cls` is a valid registered class.
+        let ok: BOOL = unsafe { msg_send![obj, isKindOfClass: ptr::from_ref(cls)] };
+        from_objc_bool(ok)
+    }
 
     fn sample_png() -> Vec<u8> {
         crate::tooling::test_png::encode_solid_rgba(16, 16, [40, 120, 220, 255])
@@ -144,30 +154,29 @@ mod macos_tests {
         let dict = build_options_dictionary(&panel).unwrap();
         assert_eq!(dict.count(), 6);
 
-        let str_for = |key: &NSString| {
-            dict.objectForKey(key)
-                .unwrap_or_else(|| panic!("missing key {key}"))
-                .downcast::<NSString>()
-                .unwrap()
-                .to_string()
+        let str_for = |key: &str| {
+            let obj = dict
+                .object_for_str_key(&NSString::from_str(key))
+                .unwrap_or_else(|| panic!("missing key {key}"));
+            assert!(is_kind_of(&obj, class!(NSString)), "expected NSString for {key}");
+            // SAFETY: Verified `NSString` via `isKindOfClass:`.
+            unsafe { NSString::read_ptr(obj.as_ptr().cast_const()) }
         };
-        assert_eq!(str_for(ns_string!("ApplicationName")), "Demo");
-        assert_eq!(str_for(ns_string!("ApplicationVersion")), "Sürüm 2.1");
-        assert_eq!(str_for(ns_string!("Version")), "");
-        assert_eq!(str_for(ns_string!("Copyright")), "© 2026 Demo");
+        assert_eq!(str_for("ApplicationName"), "Demo");
+        assert_eq!(str_for("ApplicationVersion"), "Sürüm 2.1");
+        assert_eq!(str_for("Version"), "");
+        assert_eq!(str_for("Copyright"), "© 2026 Demo");
 
-        let credits = dict
-            .objectForKey(ns_string!("Credits"))
-            .unwrap()
-            .downcast::<NSAttributedString>()
-            .unwrap();
+        let credits_obj = dict.object_for_str_key(&NSString::from_str("Credits")).unwrap();
+        assert!(is_kind_of(&credits_obj, class!(NSAttributedString)));
+        // SAFETY: Verified `NSAttributedString` via `isKindOfClass:`.
+        let credits: Retained<NSAttributedString> = unsafe { credits_obj.cast() };
         assert_eq!(credits.string().to_string(), "Built with Rune.");
 
-        let icon = dict
-            .objectForKey(ns_string!("ApplicationIcon"))
-            .unwrap()
-            .downcast::<NSImage>()
-            .unwrap();
+        let icon_obj = dict.object_for_str_key(&NSString::from_str("ApplicationIcon")).unwrap();
+        assert!(is_kind_of(&icon_obj, class!(NSImage)));
+        // SAFETY: Verified `NSImage` via `isKindOfClass:`.
+        let icon: Retained<NSImage> = unsafe { icon_obj.cast() };
         let size = icon.size();
         assert_eq!((size.width, size.height), (16.0, 16.0));
     }

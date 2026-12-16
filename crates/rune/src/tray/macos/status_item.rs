@@ -1,14 +1,13 @@
 //! The `NSStatusItem` seam: `StatusItemHost` and the system-backed `SystemStatusItem`.
 
 use std::cell::{Cell, RefCell};
+use std::ptr;
 
-use objc2::{MainThreadMarker, rc::Retained, sel};
-use objc2_app_kit::{
-    NSAccessibility, NSCellImagePosition, NSEventMask, NSFont, NSFontWeightRegular, NSImage,
-    NSImageScaling, NSMenu, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem,
-    NSVariableStatusItemLength, NSView,
+use rune_objc::app_kit::{
+    NSCellImagePosition, NSEventMask, NSFont, NSFontWeightRegular, NSImage, NSImageScaling, NSMenu,
+    NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSView,
 };
-use objc2_foundation::NSString;
+use rune_objc::{AnyObject, NSString, Retained, msg_send, objc_bool, sel};
 
 use super::super::{
     Handler, TrayError, file_drop::TrayDropRegistration, macos_screen_rect_to_physical,
@@ -24,10 +23,10 @@ pub(in crate::tray) trait StatusItemHost: 'static {
     fn set_tooltip(&self, tooltip: Option<&str>);
     fn set_accessibility(&self, identifier: Option<&str>, label: Option<&str>);
     fn set_highlighted(&self, highlighted: bool);
-    fn screen_rect(&self, mtm: MainThreadMarker) -> Option<[i32; 4]>;
+    fn screen_rect(&self) -> Option<[i32; 4]>;
     fn set_menu(&self, menu: Option<&NSMenu>);
     fn pop_up_menu(&self, menu: &NSMenu);
-    fn set_accept_file_drops(&self, _mtm: MainThreadMarker, _on_event: Option<Handler>) {}
+    fn set_accept_file_drops(&self, _on_event: Option<Handler>) {}
     fn on_main(&self, work: Box<dyn FnOnce() + Send>) {
         crate::platform::main_queue::on_main(work);
     }
@@ -44,50 +43,51 @@ pub(super) struct SystemStatusItem {
 
 impl SystemStatusItem {
     pub(super) fn new(
-        mtm: MainThreadMarker,
         bar: Retained<NSStatusBar>,
         target: &ButtonTarget,
     ) -> Result<Self, TrayError> {
-        let item = bar.statusItemWithLength(NSVariableStatusItemLength);
-        let Some(button) = item.button(mtm) else {
-            bar.removeStatusItem(&item);
+        let item = bar.status_item_with_length(NSVariableStatusItemLength);
+        let Some(button) = item.button() else {
+            bar.remove_status_item(&item);
             return Err(TrayError::Backend("NSStatusItem has no button".into()));
         };
-        button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        button.set_image_scaling(NSImageScaling::ScaleProportionallyDown);
         // Monospaced digits in the menu-bar font so live counters keep steady width.
-        let bar_font_size = NSFont::menuBarFontOfSize(0.0).pointSize();
+        let bar_font_size = NSFont::menu_bar_font_of_size(0.0).point_size();
         // SAFETY: `NSFontWeightRegular` is an immutable AppKit font-weight constant.
-        let font = NSFont::monospacedDigitSystemFontOfSize_weight(bar_font_size, unsafe { NSFontWeightRegular });
-        button.setFont(Some(&font));
+        let font = NSFont::monospaced_digit_system_font_of_size_weight(bar_font_size, unsafe {
+            NSFontWeightRegular
+        });
+        button.set_font(Some(&font));
         // SAFETY: main-thread AppKit button; `target` is retained in `ITEMS` until `remove`
         // clears both target and action.
         unsafe {
-            button.setTarget(Some(target));
-            button.setAction(Some(sel!(runeTrayClick:)));
+            button.set_target(Some(target.as_any_object()));
+            button.set_action(Some(sel!(runeTrayClick:)));
         }
-        let _ = button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
+        let _ = button.send_action_on(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
         Ok(Self { bar, item, button, drop_target: RefCell::new(None), removed: Cell::new(false) })
     }
 }
 
 impl StatusItemHost for SystemStatusItem {
     fn set_image(&self, image: &NSImage) {
-        self.button.setImage(Some(image));
+        self.button.set_image(Some(image));
     }
 
     fn set_title(&self, title: &str) {
         if title.is_empty() {
-            self.button.setTitle(&NSString::from_str(""));
-            self.button.setImagePosition(NSCellImagePosition::ImageOnly);
+            self.button.set_title(&NSString::from_str(""));
+            self.button.set_image_position(NSCellImagePosition::ImageOnly);
         } else {
-            self.button.setImagePosition(NSCellImagePosition::ImageLeading);
-            self.button.setTitle(&NSString::from_str(title));
+            self.button.set_image_position(NSCellImagePosition::ImageLeading);
+            self.button.set_title(&NSString::from_str(title));
         }
     }
 
     fn set_tooltip(&self, tooltip: Option<&str>) {
         let tip = tooltip.filter(|s| !s.is_empty()).map(NSString::from_str);
-        self.button.setToolTip(tip.as_deref());
+        self.button.set_tool_tip(tip.as_ref());
     }
 
     fn set_accessibility(&self, identifier: Option<&str>, label: Option<&str>) {
@@ -96,28 +96,43 @@ impl StatusItemHost for SystemStatusItem {
         }
         let identifier = identifier.filter(|s| !s.is_empty()).map(NSString::from_str);
         let label = label.filter(|s| !s.is_empty()).map(NSString::from_str);
-        self.button.setAccessibilityIdentifier(identifier.as_deref());
-        self.button.setAccessibilityLabel(label.as_deref());
-        if let Some(image) = self.button.image() {
-            image.setAccessibilityDescription(label.as_deref());
+        self.button.set_accessibility_identifier(identifier.as_ref());
+        self.button.set_accessibility_label(label.as_ref());
+        // SAFETY: `self.button` is a live `NSStatusBarButton`; `-image` returns a nullable `+0` `NSImage *`.
+        let raw_image: *mut NSImage = unsafe { msg_send![&self.button, image] };
+        // SAFETY: `raw_image` is null or a live `NSImage *`.
+        if let Some(image) = unsafe { Retained::retain_raw(raw_image) } {
+            let desc_ptr = label.as_ref().map_or(ptr::null(), NSString::as_objc_ptr);
+            // SAFETY: `image` is a live `NSImage`; `-setAccessibilityDescription:` takes nullable `NSString *`.
+            unsafe {
+                let (): () = msg_send![&image, setAccessibilityDescription: desc_ptr];
+            }
         }
     }
 
     fn set_highlighted(&self, highlighted: bool) {
         if !self.removed.get() {
-            self.button.highlight(highlighted);
+            // SAFETY: `self.button` is a live `NSStatusBarButton`; `-highlight:` takes `BOOL`.
+            unsafe {
+                let (): () = msg_send![&self.button, highlight: objc_bool(highlighted)];
+            }
         }
     }
 
-    fn screen_rect(&self, mtm: MainThreadMarker) -> Option<[i32; 4]> {
+    fn screen_rect(&self) -> Option<[i32; 4]> {
         if self.removed.get() {
             return None;
         }
         let window = self.button.window()?;
-        let in_window = self.button.convertRect_toView(self.button.bounds(), None);
-        let rect = window.convertRectToScreen(in_window);
-        let primary_height = NSScreen::screens(mtm).iter().next()?.frame().size.height;
-        let scale = window.backingScaleFactor();
+        let in_window = self.button.convert_rect_to_view(self.button.bounds(), None);
+        let rect = window.convert_rect_to_screen(in_window);
+        // SAFETY: `SystemStatusItem` is only accessed on the macOS main thread.
+        let screens = unsafe { NSScreen::screens() };
+        let first = screens.object_at_index(0)?;
+        // SAFETY: `+[NSScreen screens]` contains `NSScreen` instances.
+        let primary: Retained<NSScreen> = unsafe { first.cast::<NSScreen>() };
+        let primary_height = primary.frame().size.height;
+        let scale = window.backing_scale_factor();
         macos_screen_rect_to_physical(
             rect.origin.x,
             rect.origin.y,
@@ -130,7 +145,7 @@ impl StatusItemHost for SystemStatusItem {
 
     fn set_menu(&self, menu: Option<&NSMenu>) {
         if !self.removed.get() {
-            self.item.setMenu(menu);
+            self.item.set_menu(menu);
         }
     }
 
@@ -138,14 +153,16 @@ impl StatusItemHost for SystemStatusItem {
         if self.removed.get() {
             return;
         }
-        self.item.setMenu(Some(menu));
+        self.item.set_menu(Some(menu));
         // SAFETY: main-thread status bar button; with `item.menu` set, `performClick:` opens
         // and tracks the status item's menu synchronously with native highlight and placement.
-        unsafe { self.button.performClick(None) };
-        self.item.setMenu(None);
+        unsafe {
+            let (): () = msg_send![&self.button, performClick: ptr::null::<AnyObject>()];
+        }
+        self.item.set_menu(None);
     }
 
-    fn set_accept_file_drops(&self, mtm: MainThreadMarker, on_event: Option<Handler>) {
+    fn set_accept_file_drops(&self, on_event: Option<Handler>) {
         let previous = self.drop_target.borrow_mut().take();
         drop(previous);
         if self.removed.get() {
@@ -154,7 +171,7 @@ impl StatusItemHost for SystemStatusItem {
         if let Some(on_event) = on_event {
             let button_view: &NSView = &self.button;
             *self.drop_target.borrow_mut() =
-                Some(TrayDropRegistration::install(mtm, button_view, on_event));
+                Some(TrayDropRegistration::install(button_view, on_event));
         }
     }
 
@@ -166,10 +183,10 @@ impl StatusItemHost for SystemStatusItem {
         drop(previous);
         // SAFETY: main-thread button; clear the non-retaining target before dropping it.
         unsafe {
-            self.button.setTarget(None);
-            self.button.setAction(None);
+            self.button.set_target(None);
+            self.button.set_action(None);
         }
-        self.item.setMenu(None);
-        self.bar.removeStatusItem(&self.item);
+        self.item.set_menu(None);
+        self.bar.remove_status_item(&self.item);
     }
 }

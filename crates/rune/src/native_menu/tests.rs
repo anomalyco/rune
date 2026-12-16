@@ -397,16 +397,39 @@ fn unsupported_native_platform_is_a_noop_but_headless_works() {
 #[test]
 fn macos_native_submenus_build_fire_and_clear() { crate::testing::on_main(); }
 
+// TODO(rune-objc): remove MainThreadMarker parameter once testing::register_main_thread_tests migrates
 /// AppKit menus require the main thread; `on_main` runs this body on it.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn macos_native_submenus_build_fire_and_clear_on_main(mtm: objc2::MainThreadMarker) {
+fn macos_native_submenus_build_fire_and_clear_on_main(_mtm: objc2::MainThreadMarker) {
     use std::sync::Mutex;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem};
+    use rune_objc::{AnyObject, BOOL, Sel, from_objc_bool, msg_send};
 
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    app.setMainMenu(None);
+    let is_enabled = |item: &NSMenuItem| -> bool {
+        // SAFETY: main-thread `NSMenuItem`; `-isEnabled` returns `BOOL`.
+        let ok: BOOL = unsafe { msg_send![item, isEnabled] };
+        from_objc_bool(ok)
+    };
+    let has_target = |item: &NSMenuItem| -> bool {
+        // SAFETY: main-thread `NSMenuItem`; `-target` returns nullable `id`.
+        let raw: *mut AnyObject = unsafe { msg_send![item, target] };
+        !raw.is_null()
+    };
+    let action_of = |item: &NSMenuItem| -> Option<Sel> {
+        // SAFETY: main-thread `NSMenuItem`; `-action` returns nullable `SEL`.
+        unsafe { msg_send![item, action] }
+    };
+    let perform_action = |menu: &NSMenu, index: isize| {
+        // SAFETY: main-thread `NSMenu` with bounded item index.
+        unsafe {
+            let (): () = msg_send![menu, performActionForItemAtIndex: index];
+        }
+    };
+    // SAFETY: `on_main` runs this body on the macOS main thread.
+    let app = unsafe { NSApplication::shared_application() };
+    app.set_activation_policy(NSApplicationActivationPolicy::Accessory);
+    app.set_main_menu(None);
 
     let hits: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink_hits = hits.clone();
@@ -448,70 +471,70 @@ fn macos_native_submenus_build_fire_and_clear_on_main(mtm: objc2::MainThreadMark
     native.set(&descriptions, sink).unwrap();
 
     {
-        let root = app.mainMenu().expect("main menu installed");
-        let session_top = (0..root.numberOfItems())
-            .filter_map(|i| root.itemAtIndex(i))
+        let root = app.main_menu().expect("main menu installed");
+        let session_top = (0..root.number_of_items())
+            .filter_map(|i| root.item_at_index(i))
             .find(|i| default_macos::name(i) == "Session")
             .expect("Session top-level menu");
         let session = session_top.submenu().expect("Session submenu");
         // Update parent menu as AppKit does before tracking, to verify disabled submenus stay disabled.
         session.update();
-        assert_eq!(session.numberOfItems(), 3);
+        assert_eq!(session.number_of_items(), 3);
 
-        let attach_item = session.itemAtIndex(0).unwrap();
-        let detach_item = session.itemAtIndex(1).unwrap();
-        let disabled_top_item = session.itemAtIndex(2).unwrap();
+        let attach_item = session.item_at_index(0).unwrap();
+        let detach_item = session.item_at_index(1).unwrap();
+        let disabled_top_item = session.item_at_index(2).unwrap();
         assert_eq!(attach_item.title().to_string(), "Attach");
-        assert!(attach_item.isEnabled());
+        assert!(is_enabled(&attach_item));
         assert_eq!(detach_item.title().to_string(), "Detach");
         assert_eq!(disabled_top_item.title().to_string(), "Disabled Top");
-        assert!(!disabled_top_item.isEnabled(), "disabled top-level submenu must stay disabled after menu.update()");
+        assert!(!is_enabled(&disabled_top_item), "disabled top-level submenu must stay disabled after menu.update()");
 
         let attach_menu = attach_item.submenu().expect("Attach NSMenu");
         attach_menu.update();
-        assert_eq!(attach_menu.numberOfItems(), 3);
-        let prod_item = attach_menu.itemAtIndex(0).unwrap();
-        let offline_item = attach_menu.itemAtIndex(1).unwrap();
-        let empty_item = attach_menu.itemAtIndex(2).unwrap();
+        assert_eq!(attach_menu.number_of_items(), 3);
+        let prod_item = attach_menu.item_at_index(0).unwrap();
+        let offline_item = attach_menu.item_at_index(1).unwrap();
+        let empty_item = attach_menu.item_at_index(2).unwrap();
         assert_eq!(prod_item.title().to_string(), "prod");
-        assert!(prod_item.isEnabled());
+        assert!(is_enabled(&prod_item));
         assert_eq!(offline_item.title().to_string(), "offline");
-        assert!(!offline_item.isEnabled(), "disabled nested submenu must stay disabled");
+        assert!(!is_enabled(&offline_item), "disabled nested submenu must stay disabled");
         assert_eq!(empty_item.title().to_string(), "Empty");
-        assert_eq!(empty_item.submenu().unwrap().numberOfItems(), 0);
+        assert_eq!(empty_item.submenu().unwrap().number_of_items(), 0);
 
         // Deeply nested leaf items: checked state, separator, disabled leaf, and firing via AppKit.
         let prod_menu = prod_item.submenu().expect("prod NSMenu");
-        assert_eq!(prod_menu.numberOfItems(), 3);
-        let main_item = prod_menu.itemAtIndex(0).unwrap();
-        let sep_item = prod_menu.itemAtIndex(1).unwrap();
-        let logs_item = prod_menu.itemAtIndex(2).unwrap();
+        assert_eq!(prod_menu.number_of_items(), 3);
+        let main_item = prod_menu.item_at_index(0).unwrap();
+        let sep_item = prod_menu.item_at_index(1).unwrap();
+        let logs_item = prod_menu.item_at_index(2).unwrap();
         assert_eq!(main_item.title().to_string(), "main");
         assert_eq!(main_item.state(), 1);
-        assert!(main_item.isEnabled());
-        assert!(sep_item.isSeparatorItem());
+        assert!(is_enabled(&main_item));
+        assert!(sep_item.is_separator_item());
         assert_eq!(logs_item.title().to_string(), "logs");
-        assert!(!logs_item.isEnabled());
+        assert!(!is_enabled(&logs_item));
 
-        prod_menu.performActionForItemAtIndex(0);
-        prod_menu.performActionForItemAtIndex(2);
+        perform_action(&prod_menu, 0);
+        perform_action(&prod_menu, 2);
         // Child inside disabled submenu must not fire even if invoked directly.
         let offline_menu = offline_item.submenu().expect("offline NSMenu");
-        let unreachable_item = offline_menu.itemAtIndex(0).unwrap();
-        assert!(!unreachable_item.isEnabled());
-        offline_menu.performActionForItemAtIndex(0);
+        let unreachable_item = offline_menu.item_at_index(0).unwrap();
+        assert!(!is_enabled(&unreachable_item));
+        perform_action(&offline_menu, 0);
         assert_eq!(*hits.lock().unwrap(), ["prod:main"]);
 
         // Dropping Native clears nested targets recursively and removes the empty Session menu.
         drop(native);
-        assert!(main_item.target().is_none(), "nested leaf target must be cleared on teardown");
-        assert!(main_item.action().is_none(), "nested leaf action must be cleared on teardown");
-        assert!(unreachable_item.target().is_none(), "disabled nested leaf target must be cleared");
-        let still_has_session = (0..root.numberOfItems())
-            .filter_map(|i| root.itemAtIndex(i))
+        assert!(!has_target(&main_item), "nested leaf target must be cleared on teardown");
+        assert!(action_of(&main_item).is_none(), "nested leaf action must be cleared on teardown");
+        assert!(!has_target(&unreachable_item), "disabled nested leaf target must be cleared");
+        let still_has_session = (0..root.number_of_items())
+            .filter_map(|i| root.item_at_index(i))
             .any(|i| default_macos::name(&i) == "Session");
         assert!(!still_has_session, "empty custom top-level menu should be removed on teardown");
-        app.setMainMenu(None);
+        app.set_main_menu(None);
     }
 }
 
@@ -793,46 +816,67 @@ fn stale_menu_dispatch_does_not_animate_co_drained_background_update() {
 #[test]
 fn macos_replacing_the_jump_menu_detaches_the_old_menus_items() { crate::testing::on_main(); }
 
+// TODO(rune-objc): remove MainThreadMarker parameter once testing::register_main_thread_tests migrates
 #[cfg(target_os = "macos")]
-fn macos_replacing_the_jump_menu_detaches_the_old_menus_items_on_main(mtm: objc2::MainThreadMarker) {
+#[allow(unsafe_code)]
+fn macos_replacing_the_jump_menu_detaches_the_old_menus_items_on_main(
+    _mtm: objc2::MainThreadMarker,
+) {
     use crate::jump_list::{JumpItem, JumpList};
-    use objc2::sel;
+    use rune_objc::app_kit::NSMenuItem;
+    use rune_objc::{AnyObject, Sel, msg_send, sel};
+
+    let has_target = |item: &NSMenuItem| -> bool {
+        // SAFETY: main-thread `NSMenuItem`; `-target` returns nullable `id`.
+        let raw: *mut AnyObject = unsafe { msg_send![item, target] };
+        !raw.is_null()
+    };
+    let action_of = |item: &NSMenuItem| -> Option<Sel> {
+        // SAFETY: main-thread `NSMenuItem`; `-action` returns nullable `SEL`.
+        unsafe { msg_send![item, action] }
+    };
 
     let list = |argument: &str| {
         JumpList::new()
             .task(JumpItem::new("New Window", argument))
             .category("Recent", vec![JumpItem::new("Project", format!("{argument}/project"))])
     };
-    macos::install_jump_menu(mtm, &list("first"));
+    macos::install_jump_menu(&list("first"));
     // The Dock may keep the menu it was given after the app replaces it.
     let first = macos::answered_dock_menu().expect("jump list answers as the Dock menu");
-    let actions: Vec<_> = (0..first.numberOfItems()).filter_map(|i| first.itemAtIndex(i)).filter(|i| i.target().is_some()).collect();
+    let actions: Vec<_> = (0..first.number_of_items())
+        .filter_map(|i| first.item_at_index(i))
+        .filter(|i| has_target(i))
+        .collect();
     assert_eq!(actions.len(), 2, "each entry has a target");
-    assert!(actions.iter().all(|i| i.action() == Some(sel!(runeMenuAction:))));
+    assert!(actions.iter().all(|i| action_of(i) == Some(sel!(runeMenuAction:))));
 
-    macos::install_jump_menu(mtm, &list("second"));
+    macos::install_jump_menu(&list("second"));
     let second = macos::answered_dock_menu().expect("replacement answers as the Dock menu");
-    assert!(!std::ptr::eq(&*first, &*second));
-    for item in (0..first.numberOfItems()).filter_map(|i| first.itemAtIndex(i)) {
-        assert!(item.target().is_none(), "a replaced jump menu's item keeps no released target");
-        assert!(item.action().is_none(), "a replaced jump menu's item sends nothing");
+    assert!(!std::ptr::eq(first.as_ptr(), second.as_ptr()));
+    for item in (0..first.number_of_items()).filter_map(|i| first.item_at_index(i)) {
+        assert!(!has_target(&item), "a replaced jump menu's item keeps no released target");
+        assert!(action_of(&item).is_none(), "a replaced jump menu's item sends nothing");
     }
-    let live = second.itemAtIndex(0).expect("first task");
-    assert!(live.target().is_some());
-    assert_eq!(live.action(), Some(sel!(runeMenuAction:)));
+    let live = second.item_at_index(0).expect("first task");
+    assert!(has_target(&live));
+    assert_eq!(action_of(&live), Some(sel!(runeMenuAction:)));
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_app_menu_title_does_not_duplicate_app_menu() { crate::testing::on_main(); }
 
+// TODO(rune-objc): remove MainThreadMarker parameter once testing::register_main_thread_tests migrates
 #[cfg(target_os = "macos")]
-fn macos_app_menu_title_does_not_duplicate_app_menu_on_main(mtm: objc2::MainThreadMarker) {
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+#[allow(unsafe_code)]
+fn macos_app_menu_title_does_not_duplicate_app_menu_on_main(_mtm: objc2::MainThreadMarker) {
+    use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy};
 
-    let ns_app = NSApplication::sharedApplication(mtm);
-    ns_app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    ns_app.setMainMenu(None);
+    // SAFETY: `on_main` runs this body on the macOS main thread.
+    let ns_app = unsafe { NSApplication::shared_application() };
+    ns_app.set_activation_policy(NSApplicationActivationPolicy::Accessory);
+    ns_app.set_main_menu(None);
 
     let app = app()
         .app_menu_title("MyApp")
@@ -841,9 +885,9 @@ fn macos_app_menu_title_does_not_duplicate_app_menu_on_main(mtm: objc2::MainThre
     let mut guard = MenuGuard::attach(&app.shared, false);
     assert!(app.handle().take_menu_errors().is_empty());
 
-    let root = ns_app.mainMenu().expect("main menu installed");
-    let top_titles: Vec<String> = (0..root.numberOfItems())
-        .filter_map(|i| root.itemAtIndex(i))
+    let root = ns_app.main_menu().expect("main menu installed");
+    let top_titles: Vec<String> = (0..root.number_of_items())
+        .filter_map(|i| root.item_at_index(i))
         .map(|item| default_macos::name(&item))
         .collect();
     assert!(
@@ -853,11 +897,11 @@ fn macos_app_menu_title_does_not_duplicate_app_menu_on_main(mtm: objc2::MainThre
     assert!(top_titles.iter().any(|t| t == "File"), "File menu present: {top_titles:?}");
 
     let app_sub = root
-        .itemAtIndex(0)
+        .item_at_index(0)
         .and_then(|item| item.submenu())
         .expect("native OS app menu at index 0");
-    let settings_count = (0..app_sub.numberOfItems())
-        .filter_map(|i| app_sub.itemAtIndex(i))
+    let settings_count = (0..app_sub.number_of_items())
+        .filter_map(|i| app_sub.item_at_index(i))
         .filter(|item| item.title().to_string() == "Settings")
         .count();
     assert_eq!(settings_count, 1, "Location::App item appears once in the native app menu");
@@ -868,7 +912,7 @@ fn macos_app_menu_title_does_not_duplicate_app_menu_on_main(mtm: objc2::MainThre
     assert_eq!(rt.app_menu_title(), Some("MyApp"));
 
     drop(guard);
-    ns_app.setMainMenu(None);
+    ns_app.set_main_menu(None);
 }
 
 #[cfg(target_os = "macos")]
