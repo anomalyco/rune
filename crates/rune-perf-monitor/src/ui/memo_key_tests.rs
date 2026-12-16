@@ -69,8 +69,15 @@ fn push_drawn_with_cache(
 ) {
     let obs = panel.observer();
     let dur = Duration::from_secs_f64(work_ms / 1_000.0);
+    // AttemptReducer requires an enclosing Redraw stage to collect and close per-frame timings.
+    if stage != FrameStage::Redraw {
+        obs.observe_stage_parts_for_test(at, FrameStage::Redraw, StageBoundary::Begin, Some(seq));
+    }
     obs.observe_stage_parts_for_test(at, stage, StageBoundary::Begin, Some(seq));
     obs.observe_stage_parts_for_test(at + dur, stage, StageBoundary::End, Some(seq));
+    if stage != FrameStage::Redraw {
+        obs.observe_stage_parts_for_test(at + dur, FrameStage::Redraw, StageBoundary::End, Some(seq));
+    }
     obs.observe_encoded_parts_for_test(
         at + dur,
         seq,
