@@ -113,6 +113,14 @@ pub mod authenticode;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub mod win_install;
 
+#[cfg(any(
+    feature = "ed25519-sign",
+    feature = "manifest-sign",
+    feature = "packaging",
+    test
+))]
+pub mod zeroize;
+
 /// Returns `true` on desktop targets where native in-app staging and binary patching are supported.
 pub const fn is_desktop_target() -> bool {
     !cfg!(any(

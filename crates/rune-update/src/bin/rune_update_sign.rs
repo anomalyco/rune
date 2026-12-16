@@ -22,7 +22,7 @@ use rune_update::packaging::manifest::{
     DeltaArtifactInput, ManifestBuildInput, TargetArtifactInput, build_and_sign_manifest,
     generate_keypair, sha256_reader,
 };
-use zeroize::Zeroizing;
+use rune_update::zeroize::Zeroizing;
 
 const TOP_HELP: &str = "\
 Usage: rune-update-sign <command> [options]
