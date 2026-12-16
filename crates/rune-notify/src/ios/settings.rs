@@ -3,9 +3,9 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 
-use block2::Block;
-use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2::{class, msg_send};
+use rune_objc::{
+    AnyObject, BOOL, Block, autoreleasepool, class, from_objc_bool, lookup_class, msg_send,
+};
 
 use crate::OpenSettingsError;
 use crate::settings::select_ios_settings_url;
@@ -38,7 +38,7 @@ unsafe fn uikit_string_constant(symbol: &CStr) -> Option<String> {
 fn resolve_settings_url() -> Option<String> {
     // SAFETY: `uikit_string_constant` reads immutable UIKit `NSString * const` globals inside an
     // autorelease pool.
-    objc2::rc::autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let notif = uikit_string_constant(c"UIApplicationOpenNotificationSettingsURLString");
         let app = uikit_string_constant(c"UIApplicationOpenSettingsURLString");
         select_ios_settings_url(notif.as_deref(), app.as_deref()).map(str::to_owned)
@@ -48,8 +48,8 @@ fn resolve_settings_url() -> Option<String> {
 unsafe fn open_url_on_main(url: &str) -> Result<(), OpenSettingsError> {
     // SAFETY: caller guarantees execution on UIKit's main thread; wrapped in an autorelease pool
     // and every ObjC pointer is checked for null before messaging.
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let ns_url_cls = AnyClass::get(c"NSURL")
+    autoreleasepool(|| unsafe {
+        let ns_url_cls = lookup_class(c"NSURL")
             .ok_or_else(|| OpenSettingsError::Failed("NSURL unavailable".into()))?;
         let ns_str = ns(url);
         if ns_str.is_null() {
@@ -61,7 +61,7 @@ unsafe fn open_url_on_main(url: &str) -> Result<(), OpenSettingsError> {
                 "NSURL.URLWithString: returned nil".into(),
             ));
         }
-        let app_cls = AnyClass::get(c"UIApplication")
+        let app_cls = lookup_class(c"UIApplication")
             .ok_or_else(|| OpenSettingsError::Failed("UIApplication unavailable".into()))?;
         let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
         if app.is_null() {
@@ -74,7 +74,7 @@ unsafe fn open_url_on_main(url: &str) -> Result<(), OpenSettingsError> {
             app,
             openURL: ns_url,
             options: options,
-            completionHandler: ptr::null::<Block<dyn Fn(Bool)>>()
+            completionHandler: ptr::null::<Block<dyn Fn(BOOL)>>()
         ];
         Ok(())
     })
@@ -102,8 +102,8 @@ pub(crate) fn open_settings() -> Result<(), OpenSettingsError> {
         )
     })?;
     // SAFETY: `NSThread.isMainThread` is a thread-safe Foundation class getter.
-    let is_main: bool = unsafe { msg_send![class!(NSThread), isMainThread] };
-    if is_main {
+    let is_main: BOOL = unsafe { msg_send![class!(NSThread), isMainThread] };
+    if from_objc_bool(is_main) {
         // SAFETY: verified `NSThread.isMainThread == true`.
         unsafe { open_url_on_main(&url) }
     } else {

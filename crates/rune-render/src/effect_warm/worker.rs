@@ -471,7 +471,7 @@ impl Renderer {
             .name("rune-effect-warm".into())
             .spawn(move || {
                 #[cfg(target_vendor = "apple")]
-                objc2::rc::autoreleasepool(|_| run_worker(job, prefer_backdrop_blit));
+                rune_objc::autoreleasepool(|| run_worker(job, prefer_backdrop_blit));
                 #[cfg(not(target_vendor = "apple"))]
                 run_worker(job, prefer_backdrop_blit);
             });

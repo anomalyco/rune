@@ -18,10 +18,10 @@ pub fn launch() {
     // SAFETY: called on the main thread at launch before the event loop; `sharedApplication` and
     // `setActivationPolicy:` are standard AppKit selectors.
     unsafe {
-        use objc2::{class, msg_send, runtime::AnyObject};
+        use rune_objc::{AnyObject, BOOL, class, msg_send};
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         // NSApplicationActivationPolicyProhibited: winit's activation at launch does nothing.
-        let _: bool = msg_send![app, setActivationPolicy: 2isize];
+        let _: BOOL = msg_send![app, setActivationPolicy: 2isize];
         after(0);
     }
 }
@@ -34,14 +34,14 @@ extern "C" fn check(tries: *mut std::ffi::c_void) {
     // SAFETY: dispatched onto the main queue by `after`, so AppKit main-thread calls are valid;
     // `tries` is an integer count round-tripped through the context pointer, never dereferenced.
     unsafe {
-        use objc2::{class, msg_send, runtime::AnyObject};
+        use rune_objc::{AnyObject, BOOL, class, from_objc_bool, msg_send};
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-        let hidden: bool = msg_send![app, isHidden];
+        let hidden: BOOL = msg_send![app, isHidden];
         let tries = tries as usize;
-        if !hidden && tries < 20 {
+        if !from_objc_bool(hidden) && tries < 20 {
             return after(tries + 1);
         }
-        let _: bool = msg_send![app, setActivationPolicy: 0isize];
+        let _: BOOL = msg_send![app, setActivationPolicy: 0isize];
         let _: () = msg_send![app, unhideWithoutActivation];
     }
 }

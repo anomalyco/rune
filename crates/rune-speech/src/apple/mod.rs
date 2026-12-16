@@ -8,10 +8,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use objc2::msg_send;
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2_foundation::NSString;
+use rune_objc::{AnyObject, BOOL, NSString, Retained, autoreleasepool, lookup_class, msg_send};
 
 use crate::machine::{SpeechBackend, SpeechSink};
 use crate::model::{
@@ -66,8 +63,8 @@ pub(crate) struct AppleBackend {
 
 impl AppleBackend {
     pub(crate) fn new(sink: SpeechSink) -> Arc<dyn SpeechBackend> {
-        // `AnyClass::get` is a thread-safe read of the Objective-C runtime class table.
-        let available = AnyClass::get(c"AVSpeechSynthesizer").is_some();
+        // `lookup_class` is a thread-safe read of the Objective-C runtime class table.
+        let available = lookup_class(c"AVSpeechSynthesizer").is_some();
         let slot = Arc::new(SynthSlot {
             pair: Mutex::new(None),
             delegate_ptr: AtomicUsize::new(0),
@@ -170,9 +167,9 @@ impl SpeechBackend for AppleBackend {
             let Some(pair) = pair else {
                 return;
             };
-            autoreleasepool(|_| {
+            autoreleasepool(|| {
                 // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
-                let _: bool = unsafe {
+                let _: BOOL = unsafe {
                     msg_send![&*pair.synth, pauseSpeakingAtBoundary: AV_SPEECH_BOUNDARY_IMMEDIATE]
                 };
             });
@@ -192,9 +189,9 @@ impl SpeechBackend for AppleBackend {
             let Some(pair) = pair else {
                 return;
             };
-            autoreleasepool(|_| {
+            autoreleasepool(|| {
                 // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
-                let _: bool = unsafe { msg_send![&*pair.synth, continueSpeaking] };
+                let _: BOOL = unsafe { msg_send![&*pair.synth, continueSpeaking] };
             });
         });
         Ok(())
@@ -211,9 +208,9 @@ impl SpeechBackend for AppleBackend {
                 return;
             };
             delegate::clear_utterances(pair.delegate_ptr);
-            autoreleasepool(|_| {
+            autoreleasepool(|| {
                 // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
-                let _: bool = unsafe {
+                let _: BOOL = unsafe {
                     msg_send![&*pair.synth, stopSpeakingAtBoundary: AV_SPEECH_BOUNDARY_IMMEDIATE]
                 };
             });
@@ -233,12 +230,12 @@ impl SpeechBackend for AppleBackend {
                 return;
             };
             delegate::unregister_delegate(pair.delegate_ptr);
-            autoreleasepool(|_| {
+            autoreleasepool(|| {
                 // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
                 // Detaching its delegate and stopping speech before release prevents late callbacks.
                 unsafe {
                     let _: () = msg_send![&*pair.synth, setDelegate: ptr::null_mut::<AnyObject>()];
-                    let _: bool = msg_send![
+                    let _: BOOL = msg_send![
                         &*pair.synth,
                         stopSpeakingAtBoundary: AV_SPEECH_BOUNDARY_IMMEDIATE
                     ];
@@ -291,22 +288,21 @@ fn ensure_synth_on_main(slot: &SynthSlot, sink: &SpeechSink) -> Option<Arc<Synth
 
 fn create_synthesizer_on_main(sink: &SpeechSink) -> Option<SynthPair> {
     debug_assert!(is_main_thread());
-    autoreleasepool(|_| {
-        let synth_cls = AnyClass::get(c"AVSpeechSynthesizer")?;
+    autoreleasepool(|| {
+        let synth_cls = lookup_class(c"AVSpeechSynthesizer")?;
         // SAFETY: Running on the main thread; `AVSpeechSynthesizer` and `RuneSpeechDelegate`
-        // respond to `new`.
-        let (synth, delegate): (Option<Retained<AnyObject>>, Option<Retained<AnyObject>>) = unsafe {
-            (
-                msg_send![synth_cls, new],
-                msg_send![delegate::delegate_class(), new],
-            )
+        // respond to `new`, each returning a `+1` retained instance (or null).
+        let (synth, delegate) = unsafe {
+            let synth_raw: *mut AnyObject = msg_send![synth_cls, new];
+            let delegate_raw: *mut AnyObject = msg_send![delegate::delegate_class(), new];
+            (Retained::from_retained(synth_raw), Retained::from_retained(delegate_raw))
         };
         let (synth, delegate) = (synth?, delegate?);
-        let delegate_ptr = Retained::as_ptr(&delegate) as usize;
+        let delegate_ptr = delegate.as_ptr() as usize;
         delegate::register_delegate(delegate_ptr, sink.clone());
         // SAFETY: Both `synth` and `delegate` are live retained Objective-C objects on the main thread.
         unsafe {
-            let _: () = msg_send![&*synth, setDelegate: Retained::as_ptr(&delegate) as *mut AnyObject];
+            let _: () = msg_send![&*synth, setDelegate: delegate.as_ptr()];
         }
         Some(SynthPair { synth, _delegate: delegate, delegate_ptr })
     })
@@ -319,13 +315,17 @@ fn speak_on_synth(
     options: &SpeechOptions,
 ) -> Result<(), SpeechError> {
     debug_assert!(is_main_thread());
-    autoreleasepool(|_| {
-        let utt_cls = AnyClass::get(c"AVSpeechUtterance")
+    autoreleasepool(|| {
+        let utt_cls = lookup_class(c"AVSpeechUtterance")
             .ok_or_else(|| SpeechError::Unavailable("AVSpeechUtterance unavailable".into()))?;
         let ns_text = NSString::from_str(text);
-        // SAFETY: `utt_cls` is `AVSpeechUtterance` and `ns_text` is a live `NSString`.
-        let utterance: Option<Retained<AnyObject>> =
-            unsafe { msg_send![utt_cls, speechUtteranceWithString: &*ns_text] };
+        // SAFETY: `utt_cls` is `AVSpeechUtterance` and `ns_text` is a live `NSString`;
+        // `speechUtteranceWithString:` returns an autoreleased (`+0`) instance (or null).
+        let utterance = unsafe {
+            let raw: *mut AnyObject =
+                msg_send![utt_cls, speechUtteranceWithString: ns_text.as_objc_ptr()];
+            Retained::retain_raw(raw)
+        };
         let utterance = utterance
             .ok_or_else(|| SpeechError::Backend("failed to create AVSpeechUtterance".into()))?;
 
@@ -340,15 +340,15 @@ fn speak_on_synth(
             let _: () = msg_send![&*utterance, setVolume: volume];
         }
 
-        if let Some(voice_cls) = AnyClass::get(c"AVSpeechSynthesisVoice") {
+        if let Some(voice_cls) = lookup_class(c"AVSpeechSynthesisVoice") {
             let voice_ptr: *mut AnyObject = if let Some(voice_id) = options.voice_id() {
                 let ns_id = NSString::from_str(voice_id);
                 // SAFETY: `voice_cls` is `AVSpeechSynthesisVoice`, `ns_id` is a live `NSString`.
-                unsafe { msg_send![voice_cls, voiceWithIdentifier: &*ns_id] }
+                unsafe { msg_send![voice_cls, voiceWithIdentifier: ns_id.as_objc_ptr()] }
             } else if let Some(lang) = options.language_tag() {
                 let ns_lang = NSString::from_str(lang);
                 // SAFETY: `voice_cls` is `AVSpeechSynthesisVoice`, `ns_lang` is a live `NSString`.
-                unsafe { msg_send![voice_cls, voiceWithLanguage: &*ns_lang] }
+                unsafe { msg_send![voice_cls, voiceWithLanguage: ns_lang.as_objc_ptr()] }
             } else {
                 ptr::null_mut()
             };
@@ -360,13 +360,13 @@ fn speak_on_synth(
             }
         }
 
-        let utt_ptr = Retained::as_ptr(&utterance) as usize;
+        let utt_ptr = utterance.as_ptr() as usize;
         delegate::register_utterance(pair.delegate_ptr, utt_ptr, id, Utf16Map::new(text));
 
         // SAFETY: `pair.synth` and `utterance` are live on the main thread; `AVSpeechSynthesizer`
         // retains `utterance`.
         unsafe {
-            let _: () = msg_send![&*pair.synth, speakUtterance: &*utterance];
+            let _: () = msg_send![&*pair.synth, speakUtterance: utterance.as_ptr()];
         }
         Ok(())
     })
@@ -374,8 +374,8 @@ fn speak_on_synth(
 
 fn enumerate_voices_on_main() -> Arc<[SpeechVoice]> {
     debug_assert!(is_main_thread());
-    autoreleasepool(|_| {
-        let Some(voice_cls) = AnyClass::get(c"AVSpeechSynthesisVoice") else {
+    autoreleasepool(|| {
+        let Some(voice_cls) = lookup_class(c"AVSpeechSynthesisVoice") else {
             return Arc::from([]);
         };
         // SAFETY: `speechVoices` and `voiceWithLanguage:nil` are class methods on

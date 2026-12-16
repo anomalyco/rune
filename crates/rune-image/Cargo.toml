@@ -125,8 +125,7 @@ rune-avif-parse = { workspace = true, optional = true }
 yuv = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { workspace = true }
-objc2-foundation = { workspace = true, features = ["std", "NSGeometry", "NSObject", "NSString", "objc2-core-foundation"] }
+rune-objc = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rune-codecs = { workspace = true, default-features = false }
