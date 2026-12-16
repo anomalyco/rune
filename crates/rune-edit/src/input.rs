@@ -9,9 +9,24 @@ use crate::display_map::{TransformShift, push_transform_shift};
 mod motion;
 mod paste;
 
+/// Steps `at` back by one byte when it lands strictly between `\r` and `\n`.
+#[inline]
+pub(super) fn snap_mid_crlf(bytes: &[u8], at: usize) -> usize {
+    if at > 0 && bytes.get(at - 1) == Some(&b'\r') && bytes.get(at) == Some(&b'\n') {
+        at - 1
+    } else {
+        at
+    }
+}
+
 pub(super) fn str_line_edge(s: &str, at: usize, end: bool) -> usize {
+    let bytes = s.as_bytes();
+    let at = snap_mid_crlf(bytes, s.floor_char_boundary(at.min(s.len())));
     if end {
-        s[at..].find('\n').map_or(s.len(), |i| at + i)
+        s[at..].find('\n').map_or(s.len(), |i| {
+            let nl = at + i;
+            if nl > 0 && bytes[nl - 1] == b'\r' { nl - 1 } else { nl }
+        })
     } else {
         s[..at].rfind('\n').map_or(0, |i| i + 1)
     }
@@ -210,15 +225,13 @@ impl TextEdit {
                         return out;
                     }
                     let (a, b) = self.range();
-                    let end = if a == b { self.line_edge(layout, true) } else { b };
-                    let to = if end > a {
-                        end
-                    } else if a < self.text.len() && self.text.as_bytes()[a] == b'\n' {
-                        next_char(&self.text, a)
+                    let (from, to) = if a == b {
+                        let end = self.line_edge(layout, true);
+                        self.kill_to_end_range(a, end, true)
                     } else {
-                        a
+                        (a, b)
                     };
-                    if to > a { self.replace((a, to), "", EditKind::DeleteRun); }
+                    if to > from { self.replace((from, to), "", EditKind::DeleteRun); }
                     return out;
                 }
             };

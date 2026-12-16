@@ -81,7 +81,7 @@ fn ensure_cached_line<'a>(s: &str, j: usize, cache: &'a mut Option<CachedLine>) 
     let reuse = cache.as_ref().is_some_and(|c| c.start <= j && j <= c.end);
     if !reuse {
         let start = line_start_in(s, j);
-        let end = s[j..].find('\n').map_or(s.len(), |k| j + k);
+        let end = super::input::str_line_edge(s, j, true);
         *cache = Some(CachedLine { start, end, runs: runs(&s[start..end]) });
     }
     cache.as_ref().expect("cached line populated")
@@ -106,10 +106,11 @@ fn run_before_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(u
 
 /// The run starting at or holding byte `j` in `s`: its end, and what it is.
 fn run_after_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(usize, Run)> {
-    if j >= s.len() {
+    let b = s.as_bytes();
+    if j >= b.len() {
         return None;
     }
-    if s.as_bytes()[j] == b'\n' {
+    if b[j] == b'\n' || (b[j] == b'\r' && b.get(j + 1) == Some(&b'\n')) {
         return Some((next_char(s, j), Run::Break));
     }
     let c = ensure_cached_line(s, j, cache);
@@ -121,36 +122,58 @@ fn run_after_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(us
         .map(|r| (c.start + r.1, r.2))
 }
 
+#[inline]
+fn clamp_pill(s: &str, (pa, pb): (usize, usize)) -> Option<(usize, usize)> {
+    let len = s.len();
+    let a = s.floor_char_boundary(pa.min(len));
+    let b = s.floor_char_boundary(pb.min(len));
+    (a < b).then_some((a, b))
+}
+
 /// One word back from byte `i` in `s`, treating each byte range in `pills` as an atomic word.
 /// Shared by `TextEdit` and selectable-text caret browsing.
 #[doc(hidden)]
 pub fn prev_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
-    let pill_before = |at: usize| pills.iter().find(|&&(a, b)| a < at && at <= b).map(|&(a, _)| a);
+    let pill_before = |at: usize| {
+        pills.iter().find_map(|&p| {
+            let (a, b) = clamp_pill(s, p)?;
+            (a < at && at <= b).then_some(a)
+        })
+    };
+    let bytes = s.as_bytes();
+    let snap_back = |at: usize| super::input::snap_mid_crlf(bytes, at);
     let mut cache: Option<CachedLine> = None;
-    let mut j = i.min(s.len());
-    loop {
+    let mut j = snap_back(s.floor_char_boundary(i.min(s.len())));
+    let out = loop {
         if let Some(start) = pill_before(j) {
-            return start;
+            break start;
         }
-        let Some((start, run)) = run_before_in(s, j, &mut cache) else { return 0 };
+        let Some((start, run)) = run_before_in(s, j, &mut cache) else { break 0 };
         match run {
             // Spaces back to the line's start stop there, as Chromium's caret does.
-            Run::Space if start > 0 && s.as_bytes()[start - 1] == b'\n' => return start,
+            Run::Space if start > 0 && bytes[start - 1] == b'\n' => break start,
             Run::Space | Run::Break => {
                 // A pill is one word: stepping back over the spaces before it stops at its
                 // end, and the step after that takes the pill whole.
                 if pill_before(start).is_some() {
-                    return start;
+                    break start;
                 }
                 j = start;
             }
             Run::Word | Run::Punct => {
                 // A word runs back to a pill's end at most.
-                let pill_end = pills.iter().filter(|&&(_, b)| start < b && b < j).map(|&(_, b)| b).max();
-                return pill_end.unwrap_or(start);
+                let pill_end = pills
+                    .iter()
+                    .filter_map(|&p| {
+                        let (_, b) = clamp_pill(s, p)?;
+                        (start < b && b < j).then_some(b)
+                    })
+                    .max();
+                break pill_end.unwrap_or(start);
             }
         }
-    }
+    };
+    snap_back(out)
 }
 
 /// One word forward from byte `i` in `s`, treating each byte range in `pills` as an atomic word.
@@ -163,20 +186,34 @@ pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
 /// [`next_word_in`] evaluated under `platform`'s word-landing conventions.
 #[doc(hidden)]
 pub fn next_word_in_on(s: &str, i: usize, pills: &[(usize, usize)], platform: super::KeyPlatform) -> usize {
-    let pill_after = |at: usize| pills.iter().find(|&&(a, b)| a <= at && at < b).map(|&(_, b)| b);
-    let clip_to_pill_start = |from: usize, end: usize| {
-        pills.iter().filter(|&&(a, _)| from < a && a < end).map(|&(a, _)| a).min().unwrap_or(end)
+    let pill_after = |at: usize| {
+        pills.iter().find_map(|&p| {
+            let (a, b) = clamp_pill(s, p)?;
+            (a <= at && at < b).then_some(b)
+        })
     };
+    let clip_to_pill_start = |from: usize, end: usize| {
+        pills
+            .iter()
+            .filter_map(|&p| {
+                let (a, _) = clamp_pill(s, p)?;
+                (from < a && a < end).then_some(a)
+            })
+            .min()
+            .unwrap_or(end)
+    };
+    let bytes = s.as_bytes();
+    let snap_fwd = |at: usize| if super::input::snap_mid_crlf(bytes, at) < at { at + 1 } else { at };
     let len = s.len();
     let mut cache: Option<CachedLine> = None;
-    let mut j = i.min(len);
-    if !platform.mac() {
+    let mut j = s.floor_char_boundary(i.min(len));
+    let out = if !platform.mac() {
         match pill_after(j) {
             Some(end) => j = end,
             None => match run_after_in(s, j, &mut cache) {
                 Some((end, Run::Word | Run::Punct)) => j = clip_to_pill_start(j, end),
                 // From spaces (or a line's end), the next word's start (or the next line's).
-                Some((end, Run::Space | Run::Break)) => return end,
+                Some((end, Run::Space | Run::Break)) => return snap_fwd(end),
                 None => return len,
             },
         }
@@ -186,18 +223,20 @@ pub fn next_word_in_on(s: &str, i: usize, pills: &[(usize, usize)], platform: su
         {
             j = end;
         }
-        return j;
-    }
-    loop {
-        if let Some(end) = pill_after(j) {
-            return end;
+        j
+    } else {
+        loop {
+            if let Some(end) = pill_after(j) {
+                break end;
+            }
+            let Some((end, run)) = run_after_in(s, j, &mut cache) else { break len };
+            match run {
+                Run::Space | Run::Break => j = end,
+                Run::Word | Run::Punct => break clip_to_pill_start(j, end),
+            }
         }
-        let Some((end, run)) = run_after_in(s, j, &mut cache) else { return len };
-        match run {
-            Run::Space | Run::Break => j = end,
-            Run::Word | Run::Punct => return clip_to_pill_start(j, end),
-        }
-    }
+    };
+    snap_fwd(out)
 }
 
 impl TextEdit {
