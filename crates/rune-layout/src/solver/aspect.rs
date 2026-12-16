@@ -1,7 +1,7 @@
 //! CSS Sizing 4 post-clamp `aspect_ratio` transfer helpers for containers, leaves, flex items,
 //! and grid items.
 
-use crate::geom::{Rect, Size};
+use crate::geom::{AvailableSpace, Rect, Size};
 use crate::length::{
     Dimension, ExpandedDimension, ExpandedLengthPercentageAuto, LengthPercentageAuto,
 };
@@ -108,12 +108,83 @@ fn round_if(v: f32, round: bool) -> f32 {
     if round { (v + 0.5).floor() } else { v }
 }
 
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn finite_opt(v: Option<f32>) -> Option<f32> {
+    v.filter(|x| x.is_finite())
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn finite_non_neg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn finite_rect(r: Rect<f32>) -> Rect<f32> {
+    r.map(finite_or_zero)
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn finite_rect_non_neg(r: Rect<f32>) -> Rect<f32> {
+    r.map(finite_non_neg)
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn finite_sum_axes(r: Rect<f32>) -> Size<f32> {
+    Size {
+        width: finite_non_neg(r.left + r.right),
+        height: finite_non_neg(r.top + r.bottom),
+    }
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn finite_size_non_neg(s: Size<f32>) -> Size<f32> {
+    s.map(finite_non_neg)
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn finite_size_opt(s: Size<Option<f32>>) -> Size<Option<f32>> {
+    s.map(finite_opt)
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn sanitize_min_max(
+    min: Size<Option<f32>>,
+    max: Size<Option<f32>>,
+) -> (Size<Option<f32>>, Size<Option<f32>>) {
+    let min = finite_size_opt(min);
+    let max = min.zip_map(finite_size_opt(max), |lo, hi| match (lo, hi) {
+        (Some(lo), Some(hi)) => Some(hi.max(lo)),
+        (_, hi) => hi,
+    });
+    (min, max)
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn sanitize_available_space(space: AvailableSpace) -> AvailableSpace {
+    match space {
+        AvailableSpace::Definite(v) if v.is_finite() => AvailableSpace::Definite(v),
+        AvailableSpace::Definite(_) => AvailableSpace::MaxContent,
+        other => other,
+    }
+}
+
+#[inline]
+fn pb_axis(style: &LayoutStyle, parent_width: Option<f32>, is_width: bool) -> f32 {
+    let parent_width = finite_opt(parent_width);
+    let padding = finite_rect_non_neg(style.padding().resolve_or_zero(parent_width));
+    let border = finite_rect_non_neg(style.border().resolve_or_zero(parent_width));
+    axis(finite_sum_axes(finite_rect_non_neg(padding + border)), is_width)
+}
+
 #[inline]
 fn border_box_floor(style: &LayoutStyle, parent_width: Option<f32>, is_width: bool) -> f32 {
     if style.box_sizing() == BoxSizing::BorderBox {
-        let padding = style.padding().resolve_or_zero(parent_width);
-        let border = style.border().resolve_or_zero(parent_width);
-        axis((padding + border).sum_axes(), is_width)
+        pb_axis(style, parent_width, is_width)
     } else {
         0.0
     }
@@ -130,9 +201,11 @@ pub(crate) fn container_aspect_override(
         return None;
     }
     let ratio = style.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0)?;
+    let parent_size = finite_size_opt(parent_size);
+    let known_dimensions = finite_size_opt(known_dimensions);
     let raw_size = style.size();
-    let res_w = raw_size.width.maybe_resolve(parent_size.width);
-    let res_h = raw_size.height.maybe_resolve(parent_size.height);
+    let res_w = finite_opt(raw_size.width.maybe_resolve(parent_size.width));
+    let res_h = finite_opt(raw_size.height.maybe_resolve(parent_size.height));
     let eff_w = known_dimensions.width.or(res_w);
     let eff_h = known_dimensions.height.or(res_h);
     let w_def = match (eff_w, eff_h) {
@@ -141,15 +214,28 @@ pub(crate) fn container_aspect_override(
         (Some(_), None) => true,
         (None, Some(_)) => false,
     };
-    let val = if w_def { res_w? } else { res_h? };
+    let is_content_box = style.box_sizing() == BoxSizing::ContentBox;
+    let pb_def = pb_axis(style, parent_size.width, w_def);
+    let val = if let Some(k) = axis(known_dimensions, w_def) {
+        if is_content_box { (k - pb_def).max(0.0) } else { k }
+    } else if w_def {
+        res_w?
+    } else {
+        res_h?
+    };
     let (min_v, max_v) = (axis(style.min_size(), w_def), axis(style.max_size(), w_def));
     let parent_axis = axis(parent_size, w_def);
-    let floor = border_box_floor(style, parent_size.width, w_def);
-    let clamped = val
-        .maybe_clamp(min_v.maybe_resolve(parent_axis), max_v.maybe_resolve(parent_axis))
-        .max(floor);
+    let min_r = finite_opt(min_v.maybe_resolve(parent_axis));
+    let max_r = finite_opt(max_v.maybe_resolve(parent_axis))
+        .map(|hi| min_r.map_or(hi, |lo| hi.max(lo)));
+    let floor = if is_content_box { 0.0 } else { pb_def };
+    let clamped = val.maybe_clamp(min_r, max_r).max(floor);
+    let transferred = if w_def { clamped / ratio } else { clamped * ratio };
+    if !transferred.is_finite() {
+        return Some(AspectOverride { size: raw_size, aspect_ratio: None });
+    }
     let mut size = raw_size;
-    *axis_mut(&mut size, !w_def) = Dimension::length(if w_def { clamped / ratio } else { clamped * ratio });
+    *axis_mut(&mut size, !w_def) = Dimension::length(transferred);
     Some(AspectOverride { size, aspect_ratio: None })
 }
 
@@ -170,16 +256,27 @@ fn flex_parent_resolution(
     ctx: ContainerCtx,
 ) -> (FlexDirection, Size<Option<f32>>, Size<Option<f32>>) {
     let dir = style.flex_direction();
-    let parent_size = ctx.parent_size;
-    let padding = style.padding().resolve_or_zero(parent_size.width);
-    let border = style.border().resolve_or_zero(parent_size.width);
-    let pb_sum = padding.sum_axes() + border.sum_axes();
+    let parent_size = finite_size_opt(ctx.parent_size);
+    let known_dimensions = finite_size_opt(ctx.known_dimensions);
+    let padding = finite_rect_non_neg(style.padding().resolve_or_zero(parent_size.width));
+    let border = finite_rect_non_neg(style.border().resolve_or_zero(parent_size.width));
+    let pb_rect = finite_rect_non_neg(padding + border);
+    let pb_sum = finite_sum_axes(pb_rect);
     let adj = if style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
     let (eff_size, eff_ratio) = resolve_container_size_and_ratio(style, ctx);
-    let min_size = style.min_size().maybe_resolve(parent_size).maybe_apply_aspect_ratio(eff_ratio).maybe_add(adj);
-    let max_size = style.max_size().maybe_resolve(parent_size).maybe_apply_aspect_ratio(eff_ratio).maybe_add(adj);
+    let (min_size, max_size) = sanitize_min_max(
+        style.min_size().maybe_resolve(parent_size).map(finite_opt).maybe_apply_aspect_ratio(eff_ratio).maybe_add(adj),
+        style.max_size().maybe_resolve(parent_size).map(finite_opt).maybe_apply_aspect_ratio(eff_ratio).maybe_add(adj),
+    );
     let clamped_style = if ctx.sizing_mode == SizingMode::InherentSize {
-        eff_size.maybe_resolve(parent_size).maybe_apply_aspect_ratio(eff_ratio).maybe_add(adj).maybe_clamp(min_size, max_size)
+        finite_size_opt(
+            eff_size
+                .maybe_resolve(parent_size)
+                .map(finite_opt)
+                .maybe_apply_aspect_ratio(eff_ratio)
+                .maybe_add(adj),
+        )
+        .maybe_clamp(min_size, max_size)
     } else {
         Size::NONE
     };
@@ -187,16 +284,17 @@ fn flex_parent_resolution(
         (Some(a), Some(b)) if b <= a => Some(a),
         _ => None,
     });
-    let node_outer = ctx.known_dimensions.or(mm_def.or(clamped_style).maybe_max(pb_sum));
-    let gutter = style.overflow().transpose().map(|o| if o == Overflow::Scroll { style.scrollbar_width() } else { 0.0 });
-    let mut inset: Rect<f32> = padding + border;
-    inset.bottom += gutter.y;
+    let node_outer = known_dimensions.or(mm_def.or(clamped_style).maybe_max(pb_sum));
+    let sw = finite_non_neg(style.scrollbar_width());
+    let gutter = style.overflow().transpose().map(|o| if o == Overflow::Scroll { sw } else { 0.0 });
+    let mut inset = pb_rect;
+    inset.bottom = finite_non_neg(inset.bottom + gutter.y);
     match style.direction() {
-        Direction::Ltr => inset.right += gutter.x,
-        Direction::Rtl => inset.left += gutter.x,
+        Direction::Ltr => inset.right = finite_non_neg(inset.right + gutter.x),
+        Direction::Rtl => inset.left = finite_non_neg(inset.left + gutter.x),
     }
-    let node_inner = node_outer.maybe_sub(inset.sum_axes());
-    let kd_def = ctx.known_dimensions_are_definite.zip_map(ctx.known_dimensions, |d, k| d || k.is_none());
+    let node_inner = finite_size_opt(node_outer.maybe_sub(finite_sum_axes(inset)));
+    let kd_def = ctx.known_dimensions_are_definite.zip_map(known_dimensions, |d, k| d || k.is_none());
     let main_def = axis(kd_def, dir.is_row());
     let mut pct_res = node_inner;
     if !main_def {
@@ -263,8 +361,8 @@ pub(crate) fn flex_child_aspect_override(
         raw_max.height = round_lpa(raw_max.height);
         raw_fb = round_dim(raw_fb);
     }
-    let res_main = axis(raw_size, row).maybe_resolve(main_basis);
-    let res_cross = axis(raw_size, !row).maybe_resolve(cross_basis);
+    let res_main = finite_opt(axis(raw_size, row).maybe_resolve(main_basis));
+    let res_cross = finite_opt(axis(raw_size, !row).maybe_resolve(cross_basis));
     match (res_main, res_cross) {
         (Some(_), Some(_)) => Some(FlexAspectOverride {
             size: raw_size,
@@ -274,14 +372,25 @@ pub(crate) fn flex_child_aspect_override(
         }),
         (None, None) => None,
         (None, Some(cross_val)) => {
-            let min_c = axis(raw_min, !row).maybe_resolve(cross_basis);
-            let max_c = axis(raw_max, !row).maybe_resolve(cross_basis);
+            let min_c = finite_opt(axis(raw_min, !row).maybe_resolve(cross_basis));
+            let max_c = finite_opt(axis(raw_max, !row).maybe_resolve(cross_basis))
+                .map(|hi| min_c.map_or(hi, |lo| hi.max(lo)));
             let floor_c = border_box_floor(child_style, node_inner.width, !row);
             let clamped_c = cross_val.maybe_clamp(min_c, max_c).max(floor_c);
             let mut transferred = if row { clamped_c * ratio } else { clamped_c / ratio };
-            let fb_res = raw_fb.maybe_resolve(main_basis);
+            if !transferred.is_finite() {
+                return Some(FlexAspectOverride {
+                    size: raw_size,
+                    min_size: raw_min,
+                    flex_basis: raw_fb,
+                    aspect_ratio: None,
+                });
+            }
+            let fb_res = finite_opt(raw_fb.maybe_resolve(main_basis));
             let fb_exp = raw_fb.expand();
-            let max_m = axis(raw_max, row).maybe_resolve(main_basis);
+            let min_m = finite_opt(axis(raw_min, row).maybe_resolve(main_basis));
+            let max_m = finite_opt(axis(raw_max, row).maybe_resolve(main_basis))
+                .map(|hi| min_m.map_or(hi, |lo| hi.max(lo)));
             if fb_res.is_some() || matches!(fb_exp, ExpandedDimension::Stretch) {
                 let mut min_size = raw_min;
                 let ov_m = if row { child_style.overflow().x } else { child_style.overflow().y };
@@ -299,7 +408,6 @@ pub(crate) fn flex_child_aspect_override(
                 });
             }
             if child_style.flex_grow() == 0.0 && child_style.flex_shrink() == 0.0 {
-                let min_m = axis(raw_min, row).maybe_resolve(main_basis);
                 transferred = transferred.maybe_clamp(min_m, max_m);
             }
             let mut size = raw_size;
@@ -314,10 +422,20 @@ pub(crate) fn flex_child_aspect_override(
             if child_style.flex_grow() != 0.0 || child_style.flex_shrink() != 0.0 {
                 return None;
             }
-            let min_m = axis(raw_min, row).maybe_resolve(main_basis);
-            let max_m = axis(raw_max, row).maybe_resolve(main_basis);
+            let min_m = finite_opt(axis(raw_min, row).maybe_resolve(main_basis));
+            let max_m = finite_opt(axis(raw_max, row).maybe_resolve(main_basis))
+                .map(|hi| min_m.map_or(hi, |lo| hi.max(lo)));
             let floor_m = border_box_floor(child_style, node_inner.width, row);
             let clamped_m = main_val.maybe_clamp(min_m, max_m).max(floor_m);
+            let transferred = if row { clamped_m / ratio } else { clamped_m * ratio };
+            if !transferred.is_finite() {
+                return Some(FlexAspectOverride {
+                    size: raw_size,
+                    min_size: raw_min,
+                    flex_basis: raw_fb,
+                    aspect_ratio: None,
+                });
+            }
             if (clamped_m - main_val).abs() == 0.0 {
                 return None;
             }
@@ -363,8 +481,8 @@ pub(crate) fn grid_child_aspect_override(child_style: &LayoutStyle) -> Option<Gr
     let raw_max = child_style.max_size();
     let w_exp = raw_size.width.expand();
     let h_exp = raw_size.height.expand();
-    let w_def = matches!(w_exp, ExpandedDimension::Length(_) | ExpandedDimension::Percent(_));
-    let h_def = matches!(h_exp, ExpandedDimension::Length(_) | ExpandedDimension::Percent(_));
+    let w_def = matches!(w_exp, ExpandedDimension::Length(v) | ExpandedDimension::Percent(v) if v.is_finite());
+    let h_def = matches!(h_exp, ExpandedDimension::Length(v) | ExpandedDimension::Percent(v) if v.is_finite());
     let def_w = match (w_def, h_def) {
         (true, true) => {
             return Some(GridAspectOverride {
@@ -382,15 +500,20 @@ pub(crate) fn grid_child_aspect_override(child_style: &LayoutStyle) -> Option<Gr
     let def_exp = if def_w { w_exp } else { h_exp };
     let (def_min, def_max) = (axis(raw_min, def_w), axis(raw_max, def_w));
     let transfer = |v: f32| if def_w { v / ratio } else { v * ratio };
-    let min_v = def_min.maybe_resolve(None);
-    let max_v = def_max.maybe_resolve(None);
+    let min_v = finite_opt(def_min.maybe_resolve(None));
+    let max_v = finite_opt(def_max.maybe_resolve(None))
+        .map(|hi| min_v.map_or(hi, |lo| hi.max(lo)));
     if let ExpandedDimension::Length(len) = def_exp
+        && len.is_finite()
         && (def_min.is_auto() || min_v.is_some())
         && (def_max.is_auto() || max_v.is_some())
     {
         let clamped = len.maybe_clamp(min_v, max_v).max(pb);
+        let transferred = transfer(clamped);
         let mut size = raw_size;
-        *axis_mut(&mut size, !def_w) = Dimension::length(transfer(clamped));
+        if transferred.is_finite() {
+            *axis_mut(&mut size, !def_w) = Dimension::length(transferred);
+        }
         return Some(GridAspectOverride {
             size,
             min_size: raw_min,
@@ -402,10 +525,16 @@ pub(crate) fn grid_child_aspect_override(child_style: &LayoutStyle) -> Option<Gr
     let mut max_size = raw_max;
     let mut changed = false;
     if let Some(m) = max_v {
-        changed |= tighten_lpa(axis_mut(&mut max_size, !def_w), transfer(m.maybe_max(min_v).max(pb)), true);
+        let transferred = transfer(m.maybe_max(min_v).max(pb));
+        if transferred.is_finite() {
+            changed |= tighten_lpa(axis_mut(&mut max_size, !def_w), transferred, true);
+        }
     }
     if let Some(m) = min_v {
-        changed |= tighten_lpa(axis_mut(&mut min_size, !def_w), transfer(m.max(pb)), false);
+        let transferred = transfer(m.max(pb));
+        if transferred.is_finite() {
+            changed |= tighten_lpa(axis_mut(&mut min_size, !def_w), transferred, false);
+        }
     }
     changed.then_some(GridAspectOverride {
         size: raw_size,
@@ -417,10 +546,13 @@ pub(crate) fn grid_child_aspect_override(child_style: &LayoutStyle) -> Option<Gr
 
 #[inline]
 fn tighten_lpa(target: &mut LengthPercentageAuto, transferred: f32, is_max: bool) -> bool {
+    if !transferred.is_finite() {
+        return false;
+    }
     let replace = match target.expand() {
         ExpandedLengthPercentageAuto::Auto => true,
         ExpandedLengthPercentageAuto::Length(existing) => {
-            if is_max { transferred < existing } else { transferred > existing }
+            !existing.is_finite() || if is_max { transferred < existing } else { transferred > existing }
         }
         _ => false,
     };

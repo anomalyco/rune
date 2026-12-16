@@ -87,6 +87,14 @@ pub struct BoxLayout {
 
 const _: () = assert!(core::mem::size_of::<BoxLayout>() == 32);
 
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+fn finite_inset_side(padding: f32, border: f32) -> f32 {
+    let p = if padding.is_finite() { padding.max(0.0) } else { 0.0 };
+    let b = if border.is_finite() { border.max(0.0) } else { 0.0 };
+    let sum = p + b;
+    if sum.is_finite() { sum } else { f32::MAX }
+}
+
 impl BoxLayout {
     pub const ZERO: Self = Self { x: 0.0, y: 0.0, w: 0.0, h: 0.0, inset: [0.0; 4] };
 
@@ -98,10 +106,10 @@ impl BoxLayout {
             w: l.size.width,
             h: l.size.height,
             inset: [
-                l.padding.left + l.border.left,
-                l.padding.top + l.border.top,
-                l.padding.right + l.border.right,
-                l.padding.bottom + l.border.bottom,
+                finite_inset_side(l.padding.left, l.border.left),
+                finite_inset_side(l.padding.top, l.border.top),
+                finite_inset_side(l.padding.right, l.border.right),
+                finite_inset_side(l.padding.bottom, l.border.bottom),
             ],
         }
     }

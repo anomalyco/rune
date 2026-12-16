@@ -66,6 +66,9 @@ impl CollapsibleMarginSet {
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn from_margin(margin: f32) -> Self {
+        if !margin.is_finite() {
+            return Self::ZERO;
+        }
         if margin.is_sign_positive() {
             Self { positive: margin, negative: 0.0 }
         } else {
@@ -75,6 +78,9 @@ impl CollapsibleMarginSet {
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn collapse_with_margin(mut self, margin: f32) -> Self {
+        if !margin.is_finite() {
+            return self;
+        }
         if margin.is_sign_positive() {
             self.positive = self.positive.max(margin);
         } else {
