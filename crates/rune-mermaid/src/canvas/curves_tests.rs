@@ -221,10 +221,11 @@ fn zoomed_mermaid_diagram_renders_analytic_fills_and_falls_back_past_area_budget
     );
     rt.frame(0.0);
 
+    // 70 pt Windfoil text glyph outlines use radii[2] = ppem/upem ≈ 0.035; diagram fills use zoom_scale >= 1.0.
     let outlines_1x = rt
         .instances
         .iter()
-        .filter(|i| i.params[1] == rune::render::KIND_GLYPH && i.radii[3] > 0.0)
+        .filter(|i| i.params[1] == rune::render::KIND_GLYPH && i.radii[3] > 0.0 && i.radii[2] >= 0.5)
         .count();
     assert!(outlines_1x >= 3, "cylinder body + lid + stadium should emit analytic outlines, got {outlines_1x}");
     let cached_1x = rt.text.atlas.outlines.diagram_cache().len();
@@ -263,7 +264,7 @@ fn zoomed_mermaid_diagram_renders_analytic_fills_and_falls_back_past_area_budget
     let outlines_5x = rt
         .instances
         .iter()
-        .filter(|i| i.params[1] == rune::render::KIND_GLYPH && i.radii[3] > 0.0)
+        .filter(|i| i.params[1] == rune::render::KIND_GLYPH && i.radii[3] > 0.0 && i.radii[2] >= 0.5)
         .count();
     let tris_after = rt.instances.iter().filter(|i| i.params[1] == rune::render::KIND_TRIANGLE).count();
     assert!(outlines_5x < outlines_1x, "oversized zoomed node fills must drop from analytic outlines");
