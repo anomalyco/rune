@@ -550,9 +550,7 @@ impl Renderer {
         let id = (instances.as_ptr().addr(), instances.len());
         self.uploads.next = Some((paint, patched, id));
         self.uploads.next_prefix = prefix.map(|p| (p, id));
-        crate::damaged::lock(&self.damage)
-            .scratch
-            .clear_pending_verified_prefix();
+        self.clear_damage_verified_prefix();
     }
 
     /// Cumulative telemetry for verified same-offset prefix skipping and shadow diffing.
@@ -598,9 +596,7 @@ impl Renderer {
     ) -> usize {
         let id = (instances.as_ptr().addr(), instances.len());
         let Some(proof) = proof else {
-            crate::damaged::lock(&self.damage)
-                .scratch
-                .clear_pending_verified_prefix();
+            self.clear_damage_verified_prefix();
             return 0;
         };
         let verified = match (&self.uploads.baseline, self.uploads.shadow_stamp.as_ref()) {
@@ -638,9 +634,7 @@ impl Renderer {
         } else {
             0
         };
-        crate::damaged::lock(&self.damage)
-            .scratch
-            .set_pending_verified_prefix(base_gen, proof.next_stream_gen, id, verified);
+        self.set_damage_verified_prefix(base_gen, proof.next_stream_gen, id, verified);
         verified
     }
 
@@ -732,9 +726,7 @@ impl Renderer {
         target_viewport: (u32, u32),
         srgb_mode: (bool, bool, [u32; 2]),
     ) {
-        crate::damaged::lock(&self.damage)
-            .scratch
-            .clear_pending_verified_prefix();
+        self.clear_damage_verified_prefix();
         let Some(proof) = installed_proof.filter(|p| {
             p.next_stream_gen != 0
                 && matches!(self.uploads.baseline, super::Baseline::Shadow { .. })
