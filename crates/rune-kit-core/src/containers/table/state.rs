@@ -20,8 +20,25 @@ type IdAt<'a> = dyn Fn(usize) -> Cow<'a, str> + 'a;
 pub(super) enum KeyOutcome {
     Ignored,
     Handled,
-    Moved,
-    Open(usize),
+    Moved(String),
+    Open(String),
+}
+
+pub(super) struct ClickPlan {
+    id: String,
+    anchor_idx: Option<usize>,
+    range: Option<(usize, Vec<String>)>,
+}
+
+pub(super) enum KeyPlan {
+    Ignored,
+    Handled,
+    Open(String),
+    SelectAll(HashSet<String>),
+    ResetSelection,
+    CollapseTo { row: usize, id: String },
+    Select { target: usize, target_id: String, moved: bool },
+    Extend { target: usize, target_id: String, set_anchor: bool, selected: HashSet<String>, moved: bool },
 }
 
 /// Computes a uniform scale factor for un-overridden `Width::Flex` columns when one or more
@@ -496,62 +513,64 @@ impl TableState {
         Self::find_at(self.anchor.as_deref()?, &self.anchor_hint, len, id_at)
     }
 
-    /// A click on row `i` with `mods`, as [`super::Table`] handles it.
-    pub(super) fn click(&mut self, i: usize, len: usize, mods: rune::Mods, id_at: &IdAt<'_>) {
-        let anchor_idx = if self.multi && mods.shift { self.anchor_row(len, id_at) } else { None };
+    /// Pre-reads row ids for a click on row `i` under a shared borrow so the caller can commit
+    /// the selection with a single mutable borrow and no `mem::take` window.
+    pub(super) fn plan_click(&self, i: usize, len: usize, mods: rune::Mods, id_at: &IdAt<'_>) -> ClickPlan {
+        let id = id_at(i).into_owned();
+        if self.multi && mods.shift {
+            let anchor_idx = self.anchor_row(len, id_at);
+            let a_idx = anchor_idx.unwrap_or(i);
+            let (lo, hi) = (a_idx.min(i), a_idx.max(i));
+            let range = (lo..=hi).map(|j| id_at(j).into_owned()).collect();
+            ClickPlan { id, anchor_idx, range: Some((lo, range)) }
+        } else {
+            ClickPlan { id, anchor_idx: None, range: None }
+        }
+    }
+
+    /// Commits a planned click on row `i` and returns the clicked row's id.
+    pub(super) fn apply_click(&mut self, i: usize, mods: rune::Mods, plan: ClickPlan) -> String {
         let (cur_idx, anc_idx) = htable::apply_row_click(
             &mut self.selected,
             &mut self.cursor,
             &mut self.anchor,
-            anchor_idx,
+            plan.anchor_idx,
             i,
             self.multi,
             mods,
-            |j| id_at(j).into_owned(),
+            |j| {
+                if let Some((lo, ids)) = &plan.range
+                    && let Some(id) = j.checked_sub(*lo).and_then(|k| ids.get(k))
+                {
+                    id.clone()
+                } else {
+                    plan.id.clone()
+                }
+            },
         );
         self.cursor_hint.set(cur_idx);
         self.anchor_hint.set(anc_idx);
+        plan.id
     }
 
-    /// Selects from the anchor to row `i`.
-    fn extend(&mut self, i: usize, len: usize, id_at: &IdAt<'_>) {
-        let anchor = self.anchor_row(len, id_at).unwrap_or_else(|| {
-            self.anchor = Some(id_at(i).into_owned());
-            self.anchor_hint.set(i);
-            i
-        });
-        let (a, b) = (anchor.min(i), anchor.max(i));
-        self.selected.clear();
-        self.selected.reserve(b - a + 1);
-        for j in a..=b {
-            self.selected.insert(id_at(j).into_owned());
-        }
-        self.cursor = Some(id_at(i).into_owned());
-        self.cursor_hint.set(i);
-    }
-
-    /// Applies a key to `len` rows named by `id_at`. Returns `Some(row)` for Return on a row.
-    pub(super) fn handle_key(&mut self, ev: &KeyEvent, len: usize, id_at: &IdAt<'_>, table_key: &str, tx: &mut Tx) -> KeyOutcome {
+    /// Pre-reads row ids for a keyboard action under a shared borrow so the caller can apply the
+    /// mutation with a single mutable borrow and queue any reveal strictly afterward.
+    pub(super) fn plan_key(&self, ev: &KeyEvent, len: usize, key_repeat: bool, id_at: &IdAt<'_>) -> KeyPlan {
         let page = page_size(self.viewport, self.row_height);
         let Some(action) = NavPolicy::list(self.multi).decode(ev, page) else {
-            return KeyOutcome::Ignored;
+            return KeyPlan::Ignored;
         };
         let at = self.cursor_row(len, id_at);
         let (target, extend) = match action {
-            NavAction::SelectAll if len == 0 => return KeyOutcome::Ignored,
+            NavAction::SelectAll if len == 0 => return KeyPlan::Ignored,
             NavAction::SelectAll => {
-                self.selected.clear();
-                self.selected.reserve(len);
-                for i in 0..len {
-                    self.selected.insert(id_at(i).into_owned());
-                }
-                return KeyOutcome::Handled;
+                return KeyPlan::SelectAll((0..len).map(|i| id_at(i).into_owned()).collect());
             }
             NavAction::Activate => {
                 return match at {
-                    Some(_) if tx.key_repeat() => KeyOutcome::Handled,
-                    Some(r) => KeyOutcome::Open(r),
-                    None => KeyOutcome::Ignored,
+                    Some(_) if key_repeat => KeyPlan::Handled,
+                    Some(r) => KeyPlan::Open(id_at(r).into_owned()),
+                    None => KeyPlan::Ignored,
                 };
             }
             NavAction::Escape => {
@@ -559,40 +578,74 @@ impl TableState {
                     && (self.cursor.is_some()
                         || (self.anchor.is_some() && self.anchor_row(len, id_at).is_none()))
                 {
-                    self.reset_selection();
-                    return KeyOutcome::Handled;
+                    return KeyPlan::ResetSelection;
                 }
                 if self.multi && self.selected.len() > 1 {
-                    if let Some(r) = at {
-                        self.cursor_hint.set(r);
-                        self.anchor_hint.set(r);
-                        self.select(id_at(r).into_owned());
-                    } else {
-                        self.reset_selection();
-                    }
-                    return KeyOutcome::Handled;
+                    return match at {
+                        Some(r) => KeyPlan::CollapseTo { row: r, id: id_at(r).into_owned() },
+                        None => KeyPlan::ResetSelection,
+                    };
                 }
-                return KeyOutcome::Ignored;
+                return KeyPlan::Ignored;
             }
             NavAction::Move { step, extend } => match step.target(at, len, false) {
                 Some(target) => (target, extend),
-                None => return KeyOutcome::Ignored,
+                None => return KeyPlan::Ignored,
             },
         };
-        let target_id = id_at(target);
-        let moved = self.cursor.as_deref() != Some(target_id.as_ref())
-            || !self.selected.contains(target_id.as_ref());
+        let target_id = id_at(target).into_owned();
+        let moved = self.cursor.as_deref() != Some(target_id.as_str())
+            || !self.selected.contains(target_id.as_str());
         if extend && self.multi {
-            self.extend(target, len, id_at);
-            tx.scroll_into_view_in(table_key.to_owned(), target_id.into_owned());
+            let anchor_idx = self.anchor_row(len, id_at);
+            let a_idx = anchor_idx.unwrap_or(target);
+            let (a, b) = (a_idx.min(target), a_idx.max(target));
+            let selected = (a..=b).map(|j| id_at(j).into_owned()).collect();
+            KeyPlan::Extend { target, target_id, set_anchor: anchor_idx.is_none(), selected, moved }
         } else {
-            self.cursor_hint.set(target);
-            self.anchor_hint.set(target);
-            let id = target_id.into_owned();
-            tx.scroll_into_view_in(table_key.to_owned(), id.clone());
-            self.select(id);
+            KeyPlan::Select { target, target_id, moved }
         }
-        if moved { KeyOutcome::Moved } else { KeyOutcome::Handled }
+    }
+
+    /// Commits a planned keyboard action and returns the outcome plus any row id to scroll into view.
+    pub(super) fn apply_key(&mut self, plan: KeyPlan) -> (KeyOutcome, Option<String>) {
+        match plan {
+            KeyPlan::Ignored => (KeyOutcome::Ignored, None),
+            KeyPlan::Handled => (KeyOutcome::Handled, None),
+            KeyPlan::Open(id) => (KeyOutcome::Open(id), None),
+            KeyPlan::SelectAll(selected) => {
+                self.selected = selected;
+                (KeyOutcome::Handled, None)
+            }
+            KeyPlan::ResetSelection => {
+                self.reset_selection();
+                (KeyOutcome::Handled, None)
+            }
+            KeyPlan::CollapseTo { row, id } => {
+                self.cursor_hint.set(row);
+                self.anchor_hint.set(row);
+                self.select(id);
+                (KeyOutcome::Handled, None)
+            }
+            KeyPlan::Select { target, target_id, moved } => {
+                self.cursor_hint.set(target);
+                self.anchor_hint.set(target);
+                self.select(target_id.clone());
+                let out = if moved { KeyOutcome::Moved(target_id.clone()) } else { KeyOutcome::Handled };
+                (out, Some(target_id))
+            }
+            KeyPlan::Extend { target, target_id, set_anchor, selected, moved } => {
+                if set_anchor {
+                    self.anchor = Some(target_id.clone());
+                    self.anchor_hint.set(target);
+                }
+                self.selected = selected;
+                self.cursor = Some(target_id.clone());
+                self.cursor_hint.set(target);
+                let out = if moved { KeyOutcome::Moved(target_id.clone()) } else { KeyOutcome::Handled };
+                (out, Some(target_id))
+            }
+        }
     }
 
     pub(super) fn report_header_width(&mut self, width: f32, tx: &mut Tx) {

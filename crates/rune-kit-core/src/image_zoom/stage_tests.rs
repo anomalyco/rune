@@ -315,3 +315,373 @@ fn stage_actual_size_and_level_agree_for_tiny_positive_fit_ratio() {
     assert!((rect[2] - 1.0e10).abs() / 1.0e10 < 1e-5);
     assert!((rect[3] - 1.0e10).abs() / 1.0e10 < 1e-5);
 }
+
+struct OptSlot {
+    slot_id: u64,
+    zoom: StageZoom,
+}
+
+fn opt_slot(slot_id: u64) -> OptSlot {
+    OptSlot { slot_id, zoom: StageZoom::new() }
+}
+
+fn opt_slot_zoomed(slot_id: u64, factor: f32) -> OptSlot {
+    let mut zoom = StageZoom::new();
+    zoom.measure([400.0, 300.0], [1600.0, 1200.0], false);
+    zoom.zoom_by(factor, &mut Tx::default());
+    OptSlot { slot_id, zoom }
+}
+
+fn center_of(r: [f32; 4]) -> (f32, f32) {
+    (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+}
+
+fn button_rect<S>(rt: &rune::Runtime<S>, label: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.role == "button" && e.label.as_deref() == Some(label))
+        .unwrap_or_else(|| panic!("missing button {label}"))
+        .rect
+}
+
+#[test]
+fn stage_new_opt_some_parity_and_same_turn_replacement_on_press_release() {
+    struct App {
+        slot: Option<OptSlot>,
+        fallback: StageZoom,
+        watch_id: u64,
+        declined: usize,
+    }
+
+    fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+        let (expected, zoom) = match &s.slot {
+            Some(slot) => (Some(slot.slot_id), &slot.zoom),
+            None => (None, &s.fallback),
+        };
+        let stage = Stage::new_opt(
+            move |s: &mut App| {
+                let matches = expected.is_some_and(|id| s.slot.as_ref().is_some_and(|st| st.slot_id == id));
+                if !matches {
+                    if expected == Some(s.watch_id) {
+                        s.declined += 1;
+                    }
+                    return None;
+                }
+                s.slot.as_mut().map(|slot| &mut slot.zoom)
+            },
+            [1600.0, 1200.0],
+            el().key("stage-picture").fill(rune::Color::WHITE),
+        )
+        .build(zoom, &Kit::neutral(true), [400.0, 300.0]);
+        rune::col().size(400.0, 300.0).child(stage)
+    }
+
+    let mut rt = rune::Runtime::new(
+        App { slot: Some(opt_slot(1)), fallback: StageZoom::new(), watch_id: 0, declined: 0 },
+        view,
+        (400.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Parity with Stage::new when the lens returns Some: click zooms to 1:1, second click resets.
+    rt.pointer_down(200.0, 150.0);
+    rt.pointer_up(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.slot.as_ref().unwrap().zoom.scale() > 1.0);
+    rt.frame(1.0);
+    rt.pointer_down(200.0, 150.0);
+    rt.pointer_up(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.slot.as_ref().unwrap().zoom.scale(), 1.0);
+    rt.frame(1.0);
+
+    // 1. Same-turn replacement before commit: retired gen-1 lens executes and declines.
+    rt.state.watch_id = 1;
+    rt.state.declined = 0;
+    rt.pointer_down(200.0, 150.0);
+    rt.update(|s, _| s.slot = Some(opt_slot(2)));
+    rt.pointer_up(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.3);
+    assert!(rt.state.declined > 0, "retired gen-1 lens must run and decline before commit");
+    assert_eq!(rt.state.slot.as_ref().unwrap().slot_id, 2);
+    assert_eq!(rt.state.slot.as_ref().unwrap().zoom.scale(), 1.0);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+
+    // 2. Same-key rebuild between press and release refreshes the held drag handler to gen 3;
+    // releasing the orphaned drag must NOT trigger a zoom-toggle click on gen 3's fresh StageZoom.
+    rt.frame(1.0);
+    rt.pointer_down(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.slot = Some(opt_slot(3)));
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.3);
+    assert_eq!(rt.state.slot.as_ref().unwrap().slot_id, 3);
+    assert_eq!(rt.state.slot.as_ref().unwrap().zoom.scale(), 1.0);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+
+    // 3. Same-turn Option removal between press and release exits cleanly without live_only warnings.
+    rt.frame(1.0);
+    rt.state.watch_id = 3;
+    rt.state.declined = 0;
+    rt.pointer_down(200.0, 150.0);
+    rt.update(|s, _| s.slot = None);
+    rt.pointer_up(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.3);
+    assert!(rt.state.declined > 0, "retired gen-3 lens must run and decline on removal");
+    assert!(rt.state.slot.is_none());
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+}
+
+#[test]
+fn stage_new_opt_replacement_and_removal_mid_pan_drag() {
+    struct App {
+        slot: Option<OptSlot>,
+        watch_id: u64,
+        declined: usize,
+    }
+
+    fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+        let root = rune::col().size(400.0, 300.0);
+        let Some(slot) = &s.slot else {
+            return root;
+        };
+        let expected = slot.slot_id;
+        let stage = Stage::new_opt(
+            move |s: &mut App| {
+                if !s.slot.as_ref().is_some_and(|st| st.slot_id == expected) {
+                    if expected == s.watch_id {
+                        s.declined += 1;
+                    }
+                    return None;
+                }
+                s.slot.as_mut().map(|st| &mut st.zoom)
+            },
+            [1600.0, 1200.0],
+            el().key("stage-picture").fill(rune::Color::WHITE),
+        )
+        .build(&slot.zoom, &Kit::neutral(true), [400.0, 300.0]);
+        root.child(stage)
+    }
+
+    let mut rt = rune::Runtime::new(
+        App { slot: Some(opt_slot_zoomed(1, 2.0)), watch_id: 1, declined: 0 },
+        view,
+        (400.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Begin panning generation 1.
+    rt.pointer_move(200.0, 150.0);
+    rt.pointer_down(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(224.0, 162.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.slot.as_ref().unwrap().zoom.panning());
+    assert!(rt.state.slot.as_ref().unwrap().zoom.offset()[0] > 0.0);
+
+    // Same-turn replacement before commit: queued Phase::Move invokes retired gen-1 declining lens.
+    rt.state.declined = 0;
+    rt.update(|s, _| s.slot = Some(opt_slot(2)));
+    rt.pointer_move(240.0, 170.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.declined > 0, "retired gen-1 lens must run on queued move before commit");
+
+    // The frame above committed gen 2 on the same keys, refreshing the held drag handler to gen 2;
+    // subsequent move and release must not pan or toggle zoom on gen 2's fresh StageZoom.
+    rt.pointer_move(250.0, 175.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(250.0, 175.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.3);
+    let slot2 = rt.state.slot.as_ref().unwrap();
+    assert_eq!(slot2.slot_id, 2);
+    assert_eq!(slot2.zoom.scale(), 1.0);
+    assert_eq!(slot2.zoom.offset(), [0.0, 0.0]);
+    assert!(!slot2.zoom.panning());
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+
+    // Subsequent click on generation 2 still zooms normally.
+    rt.frame(1.0);
+    rt.pointer_down(200.0, 150.0);
+    rt.pointer_up(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.slot.as_ref().unwrap().zoom.scale() > 1.0);
+
+    // Start panning generation 2, then remove Option mid-drag.
+    rt.frame(1.0);
+    rt.pointer_down(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(220.0, 160.0);
+    rt.frame(1.0 / 60.0);
+    rt.state.watch_id = 2;
+    rt.state.declined = 0;
+    rt.update(|s, _| s.slot = None);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(240.0, 170.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(240.0, 170.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.3);
+    assert!(rt.state.declined > 0, "retired gen-2 lens must decline on cancelled drag after removal");
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+}
+
+#[test]
+fn stage_new_opt_declined_wheel_and_magnify_bubble_to_outer_listeners() {
+    struct App {
+        slot: Option<OptSlot>,
+        fallback: StageZoom,
+        outer_wheel: usize,
+        outer_magnify: usize,
+    }
+
+    fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+        let (expected, zoom) = match &s.slot {
+            Some(slot) => (Some(slot.slot_id), &slot.zoom),
+            None => (None, &s.fallback),
+        };
+        let stage = Stage::new_opt(
+            move |s: &mut App| {
+                let id = expected?;
+                s.slot.as_mut().filter(|st| st.slot_id == id).map(|st| &mut st.zoom)
+            },
+            [1600.0, 1200.0],
+            el().key("stage-picture").fill(rune::Color::WHITE),
+        )
+        .build(zoom, &Kit::neutral(true), [400.0, 300.0]);
+        rune::col()
+            .size(400.0, 300.0)
+            .on_wheel(|s: &mut App, _, _| {
+                s.outer_wheel += 1;
+                true
+            })
+            .on_magnify(|s: &mut App, _, _| {
+                s.outer_magnify += 1;
+                true
+            })
+            .child(stage)
+    }
+
+    let mut rt = rune::Runtime::new(
+        App { slot: Some(opt_slot(1)), fallback: StageZoom::new(), outer_wheel: 0, outer_magnify: 0 },
+        view,
+        (400.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+
+    // Live slot consumes pinch-wheel and magnify.
+    rt.wheel_event(WheelEvent::new(0.0, -10.0).at(200.0, 150.0).mods(cmd));
+    rt.magnify_event(MagnifyEvent::new(0.2).at(200.0, 150.0).phase(GesturePhase::Began).wheel(true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.outer_wheel, rt.state.outer_magnify), (0, 0));
+    assert!(rt.state.slot.as_ref().unwrap().zoom.scale() > 1.0);
+
+    // Same-turn generation replacement declines both events so outer listeners receive them.
+    rt.update(|s, _| s.slot = Some(opt_slot(2)));
+    rt.wheel_event(WheelEvent::new(0.0, -10.0).at(200.0, 150.0).mods(cmd));
+    rt.magnify_event(MagnifyEvent::new(0.2).at(200.0, 150.0).phase(GesturePhase::Began).wheel(true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.outer_wheel, rt.state.outer_magnify), (1, 1));
+    assert_eq!(rt.state.slot.as_ref().unwrap().zoom.scale(), 1.0);
+
+    // Mounted stage whose lens returns None also bubbles pinch-wheel and magnify.
+    rt.update(|s, _| s.slot = None);
+    rt.frame(1.0 / 60.0);
+    rt.wheel_event(WheelEvent::new(0.0, -10.0).at(200.0, 150.0).mods(cmd));
+    rt.magnify_event(MagnifyEvent::new(0.2).at(200.0, 150.0).phase(GesturePhase::Began).wheel(true));
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.3);
+    assert_eq!((rt.state.outer_wheel, rt.state.outer_magnify), (2, 2));
+    assert_eq!(rt.state.fallback.scale(), 1.0);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+}
+
+#[test]
+fn stage_new_opt_preview_controls_and_build_auto_layout_reports() {
+    struct App {
+        slot: Option<OptSlot>,
+        fallback: StageZoom,
+    }
+
+    fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+        let (expected, zoom) = match &s.slot {
+            Some(slot) => (Some(slot.slot_id), &slot.zoom),
+            None => (None, &s.fallback),
+        };
+        let stage = Stage::new_opt(
+            move |s: &mut App| {
+                let id = expected?;
+                s.slot.as_mut().filter(|st| st.slot_id == id).map(|st| &mut st.zoom)
+            },
+            [1600.0, 1200.0],
+            el().key("stage-picture").fill(rune::Color::WHITE),
+        )
+        .labels("ZoomInOpt", "ZoomOutOpt", "FitOpt", "ControlsOpt")
+        .build_auto(zoom, &Kit::neutral(true));
+        row().w_full().h_full().child(el().w(200.0).h_full()).child(stage)
+    }
+
+    let mut rt = rune::Runtime::new(
+        App { slot: Some(opt_slot(1)), fallback: StageZoom::new() },
+        view,
+        (600.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.slot.as_ref().unwrap().zoom.measured_size(), Some([400.0, 300.0]));
+
+    // Live ZoomIn button steps zoom up.
+    let (ix, iy) = center_of(button_rect(&rt, "ZoomInOpt"));
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    rt.frame(1.0 / 60.0);
+    assert!((rt.state.slot.as_ref().unwrap().zoom.scale() - 1.25).abs() < 1e-4);
+
+    // Same-turn replacement between press and release on ZoomIn leaves new slot at 1.0.
+    rt.frame(1.0);
+    rt.pointer_down(ix, iy);
+    rt.update(|s, _| s.slot = Some(opt_slot(2)));
+    rt.pointer_up(ix, iy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.slot.as_ref().unwrap().zoom.scale(), 1.0);
+
+    // Same-turn removal on ZoomOut exits cleanly.
+    rt.update(|s, _| s.slot = Some(opt_slot_zoomed(3, 2.0)));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let (ox, oy) = center_of(button_rect(&rt, "ZoomOutOpt"));
+    rt.pointer_down(ox, oy);
+    rt.update(|s, _| s.slot = None);
+    rt.pointer_up(ox, oy);
+    rt.frame(1.0 / 60.0);
+
+    // Same-turn replacement on Fit preserves the new slot's 2.0 scale.
+    rt.update(|s, _| s.slot = Some(opt_slot_zoomed(4, 2.0)));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let (fx, fy) = center_of(button_rect(&rt, "FitOpt"));
+    rt.pointer_down(fx, fy);
+    rt.update(|s, _| s.slot = Some(opt_slot_zoomed(5, 2.0)));
+    rt.pointer_up(fx, fy);
+    rt.frame(1.0 / 60.0);
+    assert!((rt.state.slot.as_ref().unwrap().zoom.scale() - 2.0).abs() < 1e-4);
+
+    // build_auto layout report while lens returns None is a no-op with no live_only warnings.
+    rt.update(|s, _| s.slot = None);
+    rt.frame(1.0 / 60.0);
+    rt.set_viewport((700.0, 360.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.3);
+    assert_eq!(rt.state.fallback.measured_size(), None);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+}

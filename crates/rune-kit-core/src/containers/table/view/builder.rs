@@ -11,6 +11,14 @@ use crate::containers::table::tree::DEFAULT_TREE_INDENT;
 use crate::containers::table::{Cell, SortDir, TableColumn, TableRole, TableState, TableStyle, ViewportScrollBar, scroll_bar_setters};
 use crate::overlays::combobox::builder_setters;
 
+fn pin_get_opt<S, F: for<'a> Fn(&'a S) -> Option<&'a TableState> + 'static>(f: F) -> F {
+    f
+}
+
+fn pin_get_mut_opt<S, F: for<'a> Fn(&'a mut S) -> Option<&'a mut TableState> + 'static>(f: F) -> F {
+    f
+}
+
 impl<S: 'static> Table<S> {
     fn empty(
         role: Option<TableRole>,
@@ -45,6 +53,28 @@ impl<S: 'static> Table<S> {
     pub fn new(
         get: impl Fn(&S) -> &TableState + 'static,
         get_mut: impl Fn(&mut S) -> &mut TableState + 'static,
+        len: impl Fn(&S) -> usize + 'static,
+        row_id: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+    ) -> Self {
+        Self::new_opt(
+            pin_get_opt(move |s| Some(get(s))),
+            pin_get_mut_opt(move |s| Some(get_mut(s))),
+            len,
+            row_id,
+        )
+    }
+
+    /// Like [`Self::new`], except `get` and `get_mut` may return `None` when the [`TableState`] is
+    /// absent (for example, after a dialog closes or a generation slot is replaced).
+    ///
+    /// Interactive chrome stays enabled (unlike [`Self::new_static`]). When `get` returns `None`,
+    /// builds fall back to a default [`TableState`] with zero rows and skip `len`, `row_id`,
+    /// `cell`, `virtual_row_heights`, `row_nesting`, and `header_cell`. When `get_mut` returns `None`,
+    /// handlers exit without invoking callbacks, key handlers return `false`, and none call
+    /// `Tx::live_only`.
+    pub fn new_opt(
+        get: impl Fn(&S) -> Option<&TableState> + 'static,
+        get_mut: impl Fn(&mut S) -> Option<&mut TableState> + 'static,
         len: impl Fn(&S) -> usize + 'static,
         row_id: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
     ) -> Self {
@@ -402,7 +432,7 @@ impl<S: 'static> Table<S> {
     /// under [`Self::header`] size each cell with [`TableColumn::size_el`] and
     /// [`TableState::column_width`], so they line up with the header's columns.
     pub fn visible_columns(&self, s: &S) -> Vec<TableColumn> {
-        let state = self.handlers.get.as_ref().map_or(&self.core.fallback_state, |g| g(s));
+        let state = self.handlers.get.as_ref().and_then(|g| g(s)).unwrap_or(&self.core.fallback_state);
         state.visible_columns(&self.core.columns)
     }
 
@@ -437,19 +467,25 @@ impl<S: 'static> Table<S> {
     /// ```
     pub fn header(mut self, s: &S, k: &Kit) -> El {
         let fallback = std::mem::take(&mut self.core.fallback_state);
-        let state = self.handlers.get.as_ref().map_or(&fallback, |g| g(s));
+        let resolved = self.handlers.get.as_ref().and_then(|g| g(s));
+        let missing = self.handlers.get.is_some() && resolved.is_none();
+        let state = resolved.unwrap_or(&fallback);
         let mut header_els = std::mem::take(&mut self.core.header_els);
-        let mut custom = resolve_header_fn(&mut header_els, self.handlers.header_cell.as_ref(), s, k);
+        let header_cell = self.handlers.header_cell.as_ref().filter(|_| !missing);
+        let mut custom = resolve_header_fn(&mut header_els, header_cell, s, k);
         self.core.header(state, k, &self.handlers, self.handlers.row_nesting.is_some(), &mut custom)
     }
 
     /// The table, filling the height its parent gives it.
     pub fn build(mut self, s: &S, k: &Kit) -> El {
         let fallback = std::mem::take(&mut self.core.fallback_state);
-        let state = self.handlers.get.as_ref().map_or(&fallback, |g| g(s));
-        let count = (self.handlers.len)(s);
+        let resolved = self.handlers.get.as_ref().and_then(|g| g(s));
+        let missing = self.handlers.get.is_some() && resolved.is_none();
+        let state = resolved.unwrap_or(&fallback);
+        let count = if missing { 0 } else { (self.handlers.len)(s) };
         let mut header_els = std::mem::take(&mut self.core.header_els);
-        let mut custom = resolve_header_fn(&mut header_els, self.handlers.header_cell.as_ref(), s, k);
+        let header_cell = self.handlers.header_cell.as_ref().filter(|_| !missing);
+        let mut custom = resolve_header_fn(&mut header_els, header_cell, s, k);
         self.core.build(state, count, k, &self.handlers, self.handlers.row_nesting.is_some(), &mut custom)
     }
 }

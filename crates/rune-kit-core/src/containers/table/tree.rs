@@ -130,12 +130,16 @@ pub(super) fn prepend_tree_chrome(
 pub(super) fn bind_chevron_toggle<S: 'static>(
     chevron: El,
     i: usize,
+    get_mut: Option<GetMutFn<S>>,
     len: LenFn<S>,
     row_id: RowIdFn<S>,
     nesting: NestingFn<S>,
     on_toggle: Option<ToggleFn<S>>,
 ) -> El {
     chevron.on_press(move |s: &mut S, tx: &mut Tx| {
+        if get_mut.as_ref().is_some_and(|gm| gm(s).is_none()) {
+            return;
+        }
         if i >= len(s) {
             tx.live_only();
             return;
@@ -173,11 +177,15 @@ pub(super) fn handle_tree_key<S: 'static>(
     h: &TreeKeyCtx<S>,
     tx: &mut Tx,
 ) -> bool {
+    if (h.get_mut)(s).is_none() || (h.get)(s).is_none() {
+        return false;
+    }
     let n = (h.len)(s);
     if n == 0 {
         return false;
     }
-    let Some(cursor) = (h.get)(s).cursor_row(n, &|j| (h.row_id)(s, j)) else {
+    let s_ref: &S = &*s;
+    let Some(cursor) = (h.get)(s_ref).and_then(|st| st.cursor_row(n, &|j| (h.row_id)(s_ref, j))) else {
         return false;
     };
     match decide_treegrid_key(ev, tx.key_direction(), tx.key_repeat(), cursor, n, |j| (h.nesting)(s, j)) {
@@ -187,6 +195,9 @@ pub(super) fn handle_tree_key<S: 'static>(
             true
         }
         TreeGridKeyAction::Toggle { row, open } => {
+            if (h.get_mut)(s).is_none() || (h.get)(s).is_none() {
+                return false;
+            }
             if let Some(f) = &h.on_toggle {
                 let id = (h.row_id)(s, row).into_owned();
                 f(s, &id, open, tx);
@@ -196,8 +207,14 @@ pub(super) fn handle_tree_key<S: 'static>(
             true
         }
         TreeGridKeyAction::Move { target } => {
+            if (h.get_mut)(s).is_none() {
+                return false;
+            }
             let id = (h.row_id)(s, target).into_owned();
-            (h.get_mut)(s).move_cursor_to(target, id.clone(), &h.table_key, tx);
+            let Some(st) = (h.get_mut)(s) else {
+                return false;
+            };
+            st.move_cursor_to(target, id.clone(), &h.table_key, tx);
             if let Some(f) = &h.on_select {
                 f(s, &id, tx);
             }
