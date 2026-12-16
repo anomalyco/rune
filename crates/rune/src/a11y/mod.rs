@@ -99,6 +99,17 @@ pub(crate) fn macos_assistive_client_active() -> bool { !env_a11y_disabled() && 
 #[cfg(all(not(feature = "accessibility"), target_os = "macos"))]
 pub(crate) fn macos_assistive_client_active() -> bool { false }
 
+#[cfg(all(feature = "accessibility", target_os = "windows"))]
+static WINDOWS_SCREEN_READER: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// Registers the host Windows screen-reader probe (`SPI_GETSCREENREADER`) once per process so
+/// `a11y` stays decoupled from `crate::platform::win32`. Returns `false` until registered.
+#[cfg(all(feature = "accessibility", target_os = "windows"))]
+#[inline]
+pub(crate) fn register_screen_reader_probe(probe: fn() -> bool) {
+    WINDOWS_SCREEN_READER.get_or_init(|| probe);
+}
+
 /// Whether the OS reports an active screen reader (VoiceOver / Switch Control /
 /// `AXEnhancedUserInterface` on macOS, `SPI_GETSCREENREADER` on Windows, or AT-SPI
 /// `ScreenReaderEnabled` on Linux); `AXManualAccessibility`-only tools return `false`.
@@ -108,7 +119,7 @@ pub(crate) fn system_screen_reader_active() -> bool {
     #[cfg(all(feature = "accessibility", target_os = "macos"))]
     return macos::screen_reader_active();
     #[cfg(all(feature = "accessibility", target_os = "windows"))]
-    return crate::platform::win32::screen_reader();
+    return WINDOWS_SCREEN_READER.get().is_some_and(|probe| probe());
     #[cfg(all(feature = "accessibility", target_os = "linux"))]
     return unix::screen_reader_active();
     #[allow(unreachable_code)]

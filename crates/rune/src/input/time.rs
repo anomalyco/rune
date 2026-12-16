@@ -2,32 +2,12 @@
 //! event inside a scope holding its arrival time; the runtime stamps the actions that event
 //! queues with it, and each handler sees its own action's stamp.
 
-use std::cell::Cell;
-
 use crate::time::Instant;
 
-thread_local! {
-    static CURRENT: Cell<Option<Instant>> = const { Cell::new(None) };
-    static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-/// When this thread's windows last took an input event (a key, the pointer, a wheel, a touch,
-/// a file drag/drop or a gesture) from the platform: the moment it was dispatched, not its
-/// `Tx::input_time`, so input dispatched after a frame is always later than that frame. `None`
-/// before any.
-pub fn last_input() -> Option<Instant> { LAST.with(Cell::get) }
-
-/// Records `at` as the latest live input dispatch time for [`last_input`].
-pub(crate) fn record_last(at: Instant) { LAST.with(|c| c.set(Some(at))); }
-
-/// A scope for live host input delivered outside a winit `WindowEvent`
-/// (native file drag-and-drop steps, Wayland layer-shell input, browser DOM input), stamped now
-/// and recorded for [`last_input`].
-pub(crate) fn arrived_now() -> Scope {
-    let now = crate::time::turn_now();
-    record_last(now);
-    scope(Some(now))
-}
+pub use rune_core::input_scope::time::last_input;
+pub(crate) use rune_core::input_scope::time::{current, scope};
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_imports))]
+pub(crate) use rune_core::input_scope::time::{Scope, arrived_now, record_last};
 
 /// Whether a browser `dom_event` `kind` is live user input that stamps `Tx::input_time` and
 /// [`last_input`]. (`"touch_hold"` is stamped separately only when it fires a hold.)
@@ -39,20 +19,6 @@ pub(crate) fn is_web_dom_input(kind: &str) -> bool {
             | "key" | "tab_enter" | "paste" | "a11y_press" | "a11y_link" | "a11y_custom" | "a11y_value" | "leave" | "wheel_page" | "hover" | "pointer_motion"
             | "file_drag_over" | "file_drag_leave" | "file_drop"
     )
-}
-
-/// The arrival time of the input being dispatched on this thread, if any.
-pub(crate) fn current() -> Option<Instant> { CURRENT.with(Cell::get) }
-
-/// Holds an arrival time until dropped, then restores the one before it.
-#[must_use]
-pub(crate) struct Scope(Option<Instant>);
-
-/// Dispatch with `at` as the input's arrival time (`None` for work no input caused).
-pub(crate) fn scope(at: Option<Instant>) -> Scope { Scope(CURRENT.with(|c| c.replace(at))) }
-
-impl Drop for Scope {
-    fn drop(&mut self) { CURRENT.with(|c| c.set(self.0)); }
 }
 
 /// The input events whose handlers see an arrival time.
@@ -96,7 +62,7 @@ pub(crate) fn arrived(event: &winit::event::WindowEvent) -> Option<Scope> {
         crate::marks::first_input(given);
     }
     let now = crate::time::turn_now();
-    LAST.with(|c| c.set(Some(now)));
+    record_last(now);
     Some(scope(Some(native(kind).unwrap_or(now))))
 }
 

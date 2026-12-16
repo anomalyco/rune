@@ -3,26 +3,16 @@
 //! Combines the window's own focus reports (`WindowEvent::Focused`) with the platform's word
 //! when the host supplies one (Windows `WM_MOUSEACTIVATE` and macOS `acceptsFirstMouse:`).
 
-use std::cell::Cell;
-
 use crate::PressActivation;
 
-/// What the host platform knows about whether the mouse-down currently being dispatched brought
-/// its window to the front.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos", test)), allow(dead_code))]
-pub(crate) enum PlatformActivation {
-    /// The platform cannot tell whether a press immediately after focus caused that focus
-    /// (X11, Wayland, web, headless).
-    #[default]
-    Unknown,
-    /// The platform explicitly reports this press did not activate the window (Windows without
-    /// `WM_MOUSEACTIVATE`, macOS without `acceptsFirstMouse:`).
-    Ordinary,
-    /// The platform explicitly reports this press activated the window (Windows `WM_MOUSEACTIVATE`,
-    /// macOS `acceptsFirstMouse:`).
-    Activating,
-}
+pub(crate) use rune_core::input_scope::press_activation::{PlatformActivation, current};
+#[allow(unused_imports)]
+pub(crate) use rune_core::input_scope::press_activation::Scope;
+#[cfg_attr(
+    all(not(test), any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+    allow(unused_imports)
+)]
+pub(crate) use rune_core::input_scope::press_activation::scope;
 
 /// Per-window focus/press state for classifying [`PressActivation`].
 ///
@@ -68,34 +58,6 @@ impl WindowFocusActivation {
                 PlatformActivation::Ordinary | PlatformActivation::Unknown => PressActivation::Ordinary,
             },
         }
-    }
-}
-
-thread_local! {
-    static CURRENT: Cell<PlatformActivation> = const { Cell::new(PlatformActivation::Unknown) };
-}
-
-/// The platform's activation verdict for the mouse-down currently being dispatched on this thread.
-#[inline]
-pub(crate) fn current() -> PlatformActivation {
-    CURRENT.with(Cell::get)
-}
-
-/// Holds a [`PlatformActivation`] verdict until dropped, then restores the previous one.
-#[must_use]
-#[cfg_attr(all(target_arch = "wasm32", not(test)), allow(dead_code))]
-pub(crate) struct Scope(PlatformActivation);
-
-/// Dispatches with `activation` as the platform's verdict for mouse presses on this thread.
-#[cfg_attr(all(target_arch = "wasm32", not(test)), allow(dead_code))]
-#[inline]
-pub(crate) fn scope(activation: PlatformActivation) -> Scope {
-    Scope(CURRENT.with(|c| c.replace(activation)))
-}
-
-impl Drop for Scope {
-    fn drop(&mut self) {
-        CURRENT.with(|c| c.set(self.0));
     }
 }
 

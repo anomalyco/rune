@@ -320,8 +320,8 @@ pub(crate) fn render_tier_for_adapter(info: &rune_gpu::AdapterInfo) -> RenderTie
     RenderTier::for_gpu(software)
 }
 
-/// Registers cold host services (post-compile glibc heap trim, worker CPU clocks, or browser
-/// WebGPU JS error scopes) into [`rune_render`] once per process.
+/// Registers cold host services (post-compile glibc heap trim, worker CPU clocks, the Windows
+/// accessibility screen-reader probe, or browser WebGPU JS error scopes) once per process.
 pub(crate) fn ensure_host_services() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
@@ -341,6 +341,8 @@ pub(crate) fn ensure_host_services() {
                 let _ = crate::frame::host_clock::cycles_per_ns_waiting();
             },
         });
+        #[cfg(all(target_os = "windows", feature = "accessibility"))]
+        crate::a11y::register_screen_reader_probe(crate::platform::win32::screen_reader);
         #[cfg(target_arch = "wasm32")]
         rune_render::register_web_host_services(rune_render::WebHostServices {
             push_scopes: crate::platform::web::health::push_owned_scopes,
