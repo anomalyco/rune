@@ -568,7 +568,7 @@ fn analyze_items(
                 collect_non_doc_attr_idents(attrs, &mut out.pinned);
                 collect_use_rename_idents(tree, &mut out.pinned);
             }
-            Item::Fn(f) => analyze_fn(f, f.ident == "main", &mut out.pinned)?,
+            Item::Fn(f) => analyze_fn(f, canonical_ident(f.ident) == "main", &mut out.pinned)?,
             Item::Impl(imp) => {
                 collect_non_doc_attr_idents(&imp.attrs, &mut out.pinned);
                 collect_idents(imp.header_generics_and_ty, &mut out.pinned);
@@ -726,7 +726,9 @@ impl ScrubCtx {
                     self.emit_items(sub, false, out)?;
                     out.push_str(" }");
                 }
-                Item::Fn(f) => self.emit_fn(f, !in_impl && f.ident == "main", out)?,
+                Item::Fn(f) => {
+                    self.emit_fn(f, !in_impl && canonical_ident(f.ident) == "main", out)?;
+                }
                 Item::Const(c) => self.emit_const(c, out),
                 Item::Impl(imp) if !imp.has_trait && inert(&imp.attrs) => {
                     write_spaced(imp.header, out);

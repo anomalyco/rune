@@ -152,6 +152,8 @@ fn raw_ident_const_pinning_and_keyword_fn_names() {
         ("const N: usize = 4; struct S([u8; r#N]);", "const N: usize = 8; struct S([u8; r#N]);"),
         ("const r#type: usize = 4; struct S([u8; r#type]);", "const r#type: usize = 8; struct S([u8; r#type]);"),
         ("const r#TITLE: &str = \"a\"; fn main() { let _ = TITLE; }", "const r#TITLE: &str = \"b\"; fn main() { let _ = TITLE; }"),
+        ("const TITLE: &str = \"a\"; fn r#main() { let _ = TITLE; }", "const TITLE: &str = \"b\"; fn r#main() { let _ = TITLE; }"),
+        ("fn r#main() { let _ = 1; }", "fn r#main() { let _ = 2; }"),
         ("fn view() { const r#N: usize = 4; struct L([u8; N]); }", "fn view() { const r#N: usize = 8; struct L([u8; N]); }"),
         ("fn view() { const N: usize = 4; struct L([u8; r#N]); }", "fn view() { const N: usize = 8; struct L([u8; r#N]); }"),
         ("const fn r#match() -> u32 { 1 }", "const fn r#match() -> u32 { 2 }"),
@@ -192,6 +194,8 @@ fn format_string_placeholders_pin_consts_only_in_pinned_contexts() {
     for (before, after) in [
         ("const TITLE: &str = \"a\"; fn main() { println!(\"{TITLE}\"); }", "const TITLE: &str = \"b\"; fn main() { println!(\"{TITLE}\"); }"),
         ("const TITLE: &str = \"a\"; fn main() { println!(\"{r#TITLE}\"); }", "const TITLE: &str = \"b\"; fn main() { println!(\"{r#TITLE}\"); }"),
+        ("const TITLE: &str = \"a\"; fn main() { println!(\"{TITLE }\"); }", "const TITLE: &str = \"b\"; fn main() { println!(\"{TITLE }\"); }"),
+        ("const TITLE: &str = \"a\"; fn main() { println!(\"{ r#TITLE }\"); }", "const TITLE: &str = \"b\"; fn main() { println!(\"{ r#TITLE }\"); }"),
         ("const TITLE: &str = \"a\"; fn main() { println!(r#\"{TITLE}\"#); }", "const TITLE: &str = \"b\"; fn main() { println!(r#\"{TITLE}\"#); }"),
         ("const TITLE: &str = \"a\"; fn main() { println!(\"{{{TITLE}}}\"); }", "const TITLE: &str = \"b\"; fn main() { println!(\"{{{TITLE}}}\"); }"),
         ("const WIDTH: usize = 4; fn main() { println!(\"{:WIDTH$}\", 1); }", "const WIDTH: usize = 8; fn main() { println!(\"{:WIDTH$}\", 1); }"),

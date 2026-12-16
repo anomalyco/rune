@@ -171,7 +171,7 @@ fn collect_format_str_idents(raw: &str, out: &mut HashSet<String>) {
         let (arg, fmt_spec) = placeholder
             .split_once(':')
             .map_or((placeholder, None), |(a, s)| (a, Some(s)));
-        let ident = canonical_ident(arg);
+        let ident = canonical_ident(arg.trim());
         if !ident.is_empty() && scan_ident_end(ident, 0) == ident.len() {
             out.insert(ident.to_owned());
         }

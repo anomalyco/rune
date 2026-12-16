@@ -31,8 +31,17 @@ pub(crate) fn read_control_line<R: BufRead>(
     reader: &mut R,
     limit: usize,
 ) -> io::Result<Option<String>> {
+    read_control_line_inner(reader, limit, |_| Ok(()))
+}
+
+fn read_control_line_inner<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+    mut before_fill: impl FnMut(&R) -> io::Result<()>,
+) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
+        before_fill(reader)?;
         let chunk = match reader.fill_buf() {
             Ok(chunk) => chunk,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -180,17 +189,35 @@ impl DevStateHandoff {
         let start = monotonic_now();
         let mut saved = false;
         for mut stream in clients {
-            let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
+            let Some(remaining) = timeout
+                .checked_sub(start.elapsed())
+                .filter(|rem| !rem.is_zero())
+            else {
                 break;
-            }
+            };
             stream.set_write_timeout(Some(remaining)).ok();
-            stream.set_read_timeout(Some(remaining)).ok();
             if stream.write_all(b"SAVE\n").is_err() || stream.flush().is_err() {
                 continue;
             }
             let mut reader = BufReader::with_capacity(MAX_CONTROL_LINE_BYTES + 1, stream);
-            if let Ok(Some(reply)) = read_control_line(&mut reader, MAX_CONTROL_LINE_BYTES)
+            let reply = read_control_line_inner(
+                &mut reader,
+                MAX_CONTROL_LINE_BYTES,
+                |r: &BufReader<TcpStream>| {
+                    let Some(rem) = timeout
+                        .checked_sub(start.elapsed())
+                        .filter(|rem| !rem.is_zero())
+                    else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "control line read timed out",
+                        ));
+                    };
+                    r.get_ref().set_read_timeout(Some(rem)).ok();
+                    Ok(())
+                },
+            );
+            if let Ok(Some(reply)) = reply
                 && reply.starts_with("OK")
             {
                 saved = true;
