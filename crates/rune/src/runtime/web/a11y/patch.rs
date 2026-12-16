@@ -386,6 +386,11 @@ impl PatchState {
         self.diff_owned(items.to_vec(), None, None, None)
     }
 
+    #[inline]
+    pub(super) fn synced_build_id(&self) -> Option<u64> {
+        self.synced_build_id
+    }
+
     #[cfg(test)]
     pub(crate) fn last_stats(&self) -> PatchDiffStats {
         self.last_stats

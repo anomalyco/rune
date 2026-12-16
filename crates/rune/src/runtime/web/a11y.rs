@@ -77,6 +77,8 @@ pub(crate) struct A11yMirror {
     labels_epoch: u64,
     focused_path: String,
     json: String,
+    /// `tree_cache` build id last observed by `web_a11y`, kept independent of `patch.synced_build_id`.
+    snapshot_build_id: Option<u64>,
     /// Content revision of `tree_cache` last serialized into `json`.
     json_content_id: Option<u64>,
     tree_cache: tree::MirrorTreeCache,

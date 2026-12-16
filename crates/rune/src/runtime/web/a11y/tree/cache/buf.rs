@@ -12,7 +12,7 @@ use super::super::super::{A11yItem, patch};
 use super::super::{MirrorSink, OWN_NONE};
 use crate::TextCase;
 use crate::el::Flow;
-use crate::runtime::{HashMap, Node};
+use crate::runtime::{HashMap, HashSet, Node};
 use crate::tok::TextStyle;
 
 pub(super) const NONE: u32 = u32::MAX;
@@ -163,6 +163,7 @@ pub(super) struct OpenRec {
 #[derive(Default)]
 pub(in super::super::super) struct CachedBuf {
     pub(in super::super::super) build_id: u64,
+    pub(in super::super::super) has_dup_keys: bool,
     pub(super) global: GlobalStamp,
     pub(super) commits: u64,
     pub(super) nodes_gen: u64,
@@ -201,6 +202,8 @@ pub(in super::super::super) struct MirrorTreeCache {
     pub(super) rec_stack: Vec<OpenRec>,
     pub(super) by_id: HashMap<NodeId, u32>,
     pub(super) key_buf: String,
+    live_keys: HashSet<Rc<str>>,
+    old_spans: Vec<(usize, usize)>,
     #[cfg(test)]
     pub(super) last_stats: MirrorWalkStats,
 }
@@ -244,13 +247,117 @@ impl MirrorTreeCache {
         if self.by_id.capacity() > n_cap { self.by_id.shrink_to(0); }
         self.key_buf.clear();
         if self.key_buf.capacity() > OVERSIZED_FLOOR { self.key_buf.shrink_to(0); }
+        let i_cap = self.cur.items.len().saturating_mul(2).max(OVERSIZED_FLOOR);
+        clear_if_over(&mut self.old_spans, i_cap);
+        if self.live_keys.capacity() > i_cap {
+            let target = self.live_keys.len().saturating_add(self.live_keys.len() / 4).max(64);
+            self.live_keys.shrink_to(target);
+        }
         trim_keep(&mut self.ends);
         trim_keep(&mut self.selects);
     }
+
+    /// Updates `cur.has_dup_keys` and the incremental `live_keys` set in `O(1)` when unchanged,
+    /// `O(K)` when gap keys stay identical, `O(K_old + K_new)` on unique deltas, and `O(N)` only
+    /// on cold builds or after a snapshot containing duplicate keys.
+    pub(super) fn update_has_dup_keys(&mut self, can_use_prev: bool, unchanged: bool) {
+        if unchanged {
+            self.cur.has_dup_keys = self.prev.has_dup_keys;
+            return;
+        }
+        if can_use_prev && !self.prev.has_dup_keys {
+            if self.prev.items.len() == self.cur.items.len()
+                && all_gaps_same_key(&self.prev.items, &self.cur.items, &self.reused_spans)
+            {
+                self.cur.has_dup_keys = false;
+                return;
+            }
+            self.old_spans.clear();
+            self.old_spans.reserve(self.reused_spans.len());
+            let (mut sorted, mut prev_os) = (true, 0usize);
+            for sp in &self.reused_spans {
+                if sp.old_start < prev_os { sorted = false; }
+                prev_os = sp.old_start;
+                self.old_spans.push((sp.old_start, sp.len));
+            }
+            if !sorted { self.old_spans.sort_unstable_by_key(|&(s, _)| s); }
+            let mut end = 0usize;
+            let disjoint = self.old_spans.iter().all(|&(s, l)| {
+                let Some(next_end) = s.checked_add(l) else { return false; };
+                let ok = s >= end && next_end <= self.prev.items.len();
+                end = next_end;
+                ok
+            });
+            if disjoint {
+                let mut pos = 0usize;
+                for &(s, l) in &self.old_spans {
+                    for oi in pos..s {
+                        let ks: &str = &self.prev.items[oi].key;
+                        self.live_keys.remove(ks);
+                    }
+                    pos = s + l;
+                }
+                for oi in pos..self.prev.items.len() {
+                    let ks: &str = &self.prev.items[oi].key;
+                    self.live_keys.remove(ks);
+                }
+                let mut dup = false;
+                let mut npos = 0usize;
+                'outer: for sp in &self.reused_spans {
+                    for ni in npos..sp.new_start {
+                        if !self.live_keys.insert(Rc::clone(&self.cur.items[ni].key)) {
+                            dup = true;
+                            break 'outer;
+                        }
+                    }
+                    npos = sp.new_start + sp.len;
+                }
+                if !dup {
+                    for ni in npos..self.cur.items.len() {
+                        if !self.live_keys.insert(Rc::clone(&self.cur.items[ni].key)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if dup { self.live_keys.clear(); }
+                self.cur.has_dup_keys = dup;
+                return;
+            }
+        }
+        self.live_keys.clear();
+        self.live_keys.reserve(self.cur.items.len());
+        let mut dup = false;
+        for ci in &self.cur.items {
+            if !self.live_keys.insert(Rc::clone(&ci.key)) {
+                dup = true;
+                break;
+            }
+        }
+        if dup { self.live_keys.clear(); }
+        self.cur.has_dup_keys = dup;
+    }
+}
+
+fn all_gaps_same_key(prev: &[CachedItem], cur: &[CachedItem], spans: &[ReusedItemSpan]) -> bool {
+    let mut pos = 0usize;
+    for sp in spans {
+        if sp.old_start != sp.new_start { return false; }
+        for idx in pos..sp.new_start {
+            let (ok, nk): (&str, &str) = (&prev[idx].key, &cur[idx].key);
+            if ok != nk { return false; }
+        }
+        pos = sp.new_start + sp.len;
+    }
+    for idx in pos..cur.len() {
+        let (ok, nk): (&str, &str) = (&prev[idx].key, &cur[idx].key);
+        if ok != nk { return false; }
+    }
+    true
 }
 
 /// Returns `true` when `spans` cover `0..next_len` identically with matching outer parents.
-pub(in super::super::super) fn covers_all_unchanged(prev_len: usize, next_len: usize, spans: &[ReusedItemSpan]) -> bool {
+pub(super) fn covers_all_unchanged(prev_len: usize, next_len: usize, spans: &[ReusedItemSpan]) -> bool {
     if prev_len != next_len { return false; }
     let mut cur = 0usize;
     for sp in spans {

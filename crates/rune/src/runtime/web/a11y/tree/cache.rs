@@ -18,7 +18,7 @@ use crate::runtime::{Node, RuntimeCore};
 
 mod buf;
 
-pub(in super::super) use buf::{CachedBuf, CachedItem, MirrorTreeCache, ReusedItemSpan, covers_all_unchanged};
+pub(in super::super) use buf::{CachedBuf, CachedItem, MirrorTreeCache, ReusedItemSpan};
 #[cfg(test)]
 use buf::MirrorWalkStats;
 use buf::{
@@ -26,8 +26,8 @@ use buf::{
     F_FLOW_WORD, F_HAS_RELATION, F_INLINE_CANDIDATE, F_MERGED_INTO_PREV, F_NON_CONTIG,
     F_NO_REUSE_MASK, F_PASS1_MASK, F_POSITIONED_TEXT, F_SCROLLER, F_SUBTREE_GONE, F_VIRTUAL,
     F_VIRTUAL_LIST, GlobalStamp, NO_SCROLL, NONE, OpenRec, WebInh, close_web_node, copy_subtree,
-    opt_to_u32, parents_match, push_reused_span, restore_inline, same_shift, sum_shifts,
-    u32_to_opt,
+    covers_all_unchanged, opt_to_u32, parents_match, push_reused_span, restore_inline, same_shift,
+    sum_shifts, u32_to_opt,
 };
 
 const INH_IN_CONTROL: u16 = 1 << 0;
@@ -363,7 +363,12 @@ impl RuntimeCore {
                             key: Rc::clone(&old_ci.key), flow: old_ci.flow, rev: old_ci.rev, owner: i as u32, skip_len: 1,
                         });
                     }
-                    push_reused_span(&mut cache.reused_spans, old_is, new_is, own_len, old_outer, outer_parent, parent_same);
+                    push_reused_span(&mut cache.reused_spans, old_is, new_is, 1, old_outer, outer_parent, parent_same);
+                    if own_len > 1 {
+                        // Emit reused custom-action buttons under the container itself so Tier-3
+                        // order rebuilds never skip them when only the container is dirty.
+                        push_reused_span(&mut cache.reused_spans, old_is + 1, new_is + 1, own_len - 1, Some(old_is), Some(new_is), true);
+                    }
                     cache.open_stack.push((end, new_is));
                     if prev_r.own_kind == OWN_SCROLL_X { cache.scrollers.push((end, self.node_scroll_shift(i, true))); }
                     else if prev_r.own_kind == OWN_APP_SCROLL { cache.scrollers.push((end, self.node_scroll_shift(i, false))); }
@@ -431,6 +436,7 @@ impl RuntimeCore {
 
         let unchanged = can_use_prev && covers_all_unchanged(cache.prev.items.len(), cache.cur.items.len(), &cache.reused_spans);
         cache.unchanged = unchanged;
+        cache.update_has_dup_keys(can_use_prev, unchanged);
         if !unchanged || cache.content_id == 0 { cache.content_id = cache.content_id.wrapping_add(1).max(1); }
         #[cfg(test)] { stats.unchanged = unchanged; cache.last_stats = stats; }
         cache.release_oversized_scratch();

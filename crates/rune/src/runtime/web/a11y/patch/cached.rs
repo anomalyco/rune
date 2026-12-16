@@ -5,9 +5,7 @@ use std::rc::Rc;
 
 use serde_json::{Value, json};
 
-use super::super::tree::cache::{
-    CachedBuf, CachedItem, MirrorTreeCache, ReusedItemSpan, covers_all_unchanged,
-};
+use super::super::tree::cache::{CachedBuf, CachedItem, MirrorTreeCache, ReusedItemSpan};
 use super::{DiffScratch, OrderEntry, PatchState, SentEntry, SentItem, build_patch_value};
 use crate::runtime::HashMap;
 
@@ -130,7 +128,7 @@ fn sync_order_entry(
 
 impl PatchState {
     /// Diffs the latest cached mirror snapshot against the previously sent state using:
-    /// - Tier 1: `O(spans)` zero-item-change root-metadata-only check.
+    /// - Tier 1: `O(1)` zero-item-change root-metadata-only check (when keys are unique).
     /// - Tier 2: `O(K)` same-order-topology probe of only the `K` non-reused items.
     /// - Tier 3: span-skipping general diff when keys are unique and `prev` matches `sent`.
     /// - Full fallback when `!can_delta` or duplicate keys exist.
@@ -142,9 +140,10 @@ impl PatchState {
         field_labels: (&str, &str),
     ) -> Option<Value> {
         let (prev, next, spans) = (cache.prev_buf(), cache.cur_buf(), cache.reused_spans());
+        let unchanged = cache.last_sync_unchanged();
         let next_id = next.build_id;
         #[cfg(test)] { self.last_stats = super::PatchDiffStats::default(); }
-        let out = self.diff_cached_inner(prev, next, spans, root_dir, root_lang, field_labels);
+        let out = self.diff_cached_inner(prev, next, spans, unchanged, root_dir, root_lang, field_labels);
         // Always advance `synced_build_id` before returning, including on `None` returns.
         self.synced_build_id = Some(next_id);
         out
@@ -155,18 +154,19 @@ impl PatchState {
         prev: &CachedBuf,
         next: &CachedBuf,
         spans: &[ReusedItemSpan],
+        unchanged: bool,
         root_dir: &'static str,
         root_lang: Option<&str>,
         field_labels: (&str, &str),
     ) -> Option<Value> {
         let can_delta = self.synced_build_id == Some(prev.build_id) && prev.build_id != 0;
-        if can_delta && covers_all_unchanged(prev.items.len(), next.items.len(), spans) {
+        if !can_delta || self.sent_has_dup_keys || prev.has_dup_keys || next.has_dup_keys {
+            return self.diff_cached_full(next, root_dir, root_lang, field_labels);
+        }
+        if unchanged {
             #[cfg(test)] { self.last_stats.tier = 1; }
             let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
             return build_patch_value(Vec::new(), Vec::new(), serde_json::Map::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
-        }
-        if !can_delta || self.sent_has_dup_keys {
-            return self.diff_cached_full(next, root_dir, root_lang, field_labels);
         }
         // Tier 2: same length, identical span offsets and parents, and matching `(key, parent_key)`
         // at every non-reused index -> zero order scans and zero `sent.retain` scans.
@@ -302,9 +302,13 @@ impl PatchState {
                 while s_idx < spans.len() && spans[s_idx].new_start + spans[s_idx].len <= k { s_idx += 1; }
                 let in_span = spans.get(s_idx).filter(|sp| k >= sp.new_start);
                 if let Some(sp) = in_span && k == sp.new_start {
+                    let sp_end = sp.new_start + sp.len;
                     let ok: &str = sp.new_outer_parent.map_or("", |p| &next.items[p].key);
-                    if !parent_slot.contains_key(ok) {
-                        k = sp.new_start + sp.len;
+                    let first_skip = next.items[k].skip_len.max(1) as usize;
+                    let first_k: &str = &next.items[k].key;
+                    let closed_clean = first_skip == 1 || (k + first_skip <= sp_end && !parent_slot.contains_key(first_k));
+                    if !parent_slot.contains_key(ok) && closed_clean {
+                        k = sp_end;
                         continue;
                     }
                 }

@@ -148,7 +148,7 @@ fn typing_in_1000_row_thread_rebuilds_zero_messages_and_skips_patch_diff() {
         let mut list = col().key("list").w_full();
         for i in 0..1_000usize {
             list = list.child(memo(format!("m-{i}"), 0u64, move || {
-                text(format!("Message {i}")).key(format!("t-{i}")).w_full().h(24.0)
+                text(format!("Message {i}")).w_full().h(24.0)
             }));
         }
         let pane = col().key("pane").w_full().h(500.0).scroll(ScrollSpec { stick_bottom: false }).child(list);
@@ -218,7 +218,7 @@ fn touch_and_wheel_scroll_settle_on_long_thread_rebuilds_only_scroller_and_stick
         let mut list = col().key("list").w_full();
         for i in 0..1_000usize {
             list = list.child(memo(format!("r-{i}"), 0u64, move || {
-                text(format!("Row {i}")).key(format!("t-{i}")).w_full().h(40.0)
+                text(format!("Row {i}")).w_full().h(40.0)
             }));
         }
         col().w_full().h_full().child(
@@ -318,12 +318,12 @@ fn streaming_tokens_in_1000_row_thread_rebuilds_only_active_message() {
         let mut list = col().key("list").w_full();
         for i in 0..999usize {
             list = list.child(memo(format!("m-{i}"), 0u64, move || {
-                text(format!("Message {i}")).key(format!("t-{i}")).w_full().h(24.0)
+                text(format!("Message {i}")).w_full().h(24.0)
             }));
         }
         let active = s.active.clone();
         list = list.child(memo("m-999", s.rev, move || {
-            text(active).key("t-999").w_full().h(24.0)
+            text(active).w_full().h(24.0)
         }));
         col().w_full().h_full().child(
             col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
@@ -351,7 +351,7 @@ fn streaming_tokens_in_1000_row_thread_rebuilds_only_active_message() {
         let mut list = col().key("list").w_full();
         for i in 0..999usize {
             list = list.child(memo(format!("m-{i}"), 0u64, move || {
-                text(format!("Message {i}")).key(format!("t-{i}")).w_full().h(24.0)
+                text(format!("Message {i}")).w_full().h(24.0)
             }));
         }
         list = list.child(text("live 0").key("t-999").live_text(live).w_full().h(24.0));
@@ -410,10 +410,10 @@ fn inline_joins_flow_paragraphs_focus_handoff_and_cross_subtree_relations_match_
             .child(flow_row)
             .child(text_input(&s.fa, st).key("fa").single_line().label("A").size(160.0, 28.0).on_edit(|s: &mut State| &mut s.fa))
             .child(text_input(&s.fb, st).key("fb").single_line().label("B").size(160.0, 28.0).on_edit(|s: &mut State| &mut s.fb))
-            .child(memo("ext-m", s.title_ver, move || text(title).key("ext-title").h(20.0)))
+            .child(memo("ext-title", s.title_ver, move || text(title).h(20.0)))
             .child(text("desc0").key("ext-desc").live_text(&s.live_desc).h(20.0))
-            .child(memo("panel-m", 0u64, || {
-                el().key("panel").role("region").labelled_by("ext-title").described_by("ext-desc").size(120.0, 24.0)
+            .child(memo("panel", 0u64, || {
+                el().role("region").labelled_by("ext-title").described_by("ext-desc").size(120.0, 24.0)
             }))
     }
 
@@ -430,6 +430,9 @@ fn inline_joins_flow_paragraphs_focus_handoff_and_cross_subtree_relations_match_
     let mut mirror = A11yMirror::default();
     let mut model = MirrorModel::default();
     assert_synced(&rt, &mut mirror, &mut model, "init");
+    assert!(model.nodes.values().any(|v| {
+        v["p"].as_str().is_some_and(|p| p.ends_with("/panel")) && v["t"] == "Title A" && v["d"] == "desc0"
+    }));
 
     // 1. Inline join merges into a previously reused trailing item, edits while merged, then splits.
     rt.update(|s, _| s.split_inline = false);
@@ -643,4 +646,189 @@ fn differential_multi_commit_ui_fuzz_matches_fresh_full_walk_and_patch() {
         }
         assert_eq!(last_snap, rt.a11y_json(), "fuzz-{step}: snapshot diverges");
     }
+}
+
+#[test]
+fn tier3_custom_action_container_preserves_order_on_sibling_insert_and_remove() {
+    struct State {
+        items: Vec<&'static str>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut card = col()
+            .key("card")
+            .role("region")
+            .label("Card")
+            .size(300.0, 200.0)
+            .a11y_action("pin", "Pin", |_: &mut State, _| {})
+            .a11y_action("mute", "Mute", |_: &mut State, _| {});
+        for &name in &s.items {
+            card = card.child(text(name).key(name).h(20.0));
+        }
+        col().size(320.0, 220.0).child(card)
+    }
+
+    let mut rt = Runtime::new(State { items: vec!["a", "b"] }, view, (320.0, 220.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    let mut model = MirrorModel::default();
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "ca-init").is_some());
+
+    let card_key = model
+        .nodes
+        .iter()
+        .find_map(|(k, v)| v["p"].as_str().is_some_and(|p| p.ends_with("/card")).then(|| k.clone()))
+        .expect("card container present");
+    let card_path = model.nodes[&card_key]["p"].as_str().unwrap().to_owned();
+    let pin_key = format!("button:{card_path}\x1fpin");
+    let mute_key = format!("button:{card_path}\x1fmute");
+    let expected_kids = |items: &[&str]| -> Vec<String> {
+        let mut kids = vec![pin_key.clone(), mute_key.clone()];
+        kids.extend(items.iter().map(|name| format!("p:{card_path}/{name}")));
+        kids
+    };
+    assert_eq!(model.children.get(&card_key), Some(&expected_kids(&["a", "b"])));
+
+    let steps: &[(&str, Vec<&'static str>)] = &[
+        ("ca-append", vec!["a", "b", "c"]),
+        ("ca-prepend", vec!["z", "a", "b", "c"]),
+        ("ca-remove-mid", vec!["z", "b", "c"]),
+        ("ca-empty", vec![]),
+        ("ca-readd", vec!["x"]),
+    ];
+    for (label, next) in steps {
+        let next_items = next.clone();
+        rt.update(move |s, _| s.items = next_items);
+        rt.frame(0.0);
+        assert!(sync_and_check(&rt, &mut mirror, &mut model, label).is_some());
+        assert_eq!(mirror.patch.last_stats().tier, 3, "{label}: expected Tier 3 diff");
+        assert_eq!(
+            model.children.get(&card_key),
+            Some(&expected_kids(next)),
+            "{label}: reused custom-action buttons must stay at the head of card's order",
+        );
+    }
+}
+
+#[test]
+fn interleaved_web_a11y_snapshot_and_patch_on_same_mirror_stay_synced() {
+    struct State {
+        label: &'static str,
+        draft: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .size(320.0, 200.0)
+            .child(text(s.label).key("msg").h(24.0))
+            .child(
+                text_input(&s.draft, crate::tok::type_::BODY)
+                    .key("draft")
+                    .single_line()
+                    .size(200.0, 32.0)
+                    .on_edit(|s: &mut State| &mut s.draft),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State { label: "v0", draft: TextEdit::new("") },
+        view,
+        (320.0, 200.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("draft", true));
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    let mut model = MirrorModel::default();
+
+    // 1. Snapshot first, then patch on the same frame: patch must still flush.
+    let snap0 = rt.core().web_a11y(&mut mirror).expect("initial snapshot").to_owned();
+    assert_eq!(snap0, rt.a11y_json());
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "init-patch-after-snap").is_some());
+    assert!(rt.core().web_a11y(&mut mirror).is_none());
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
+
+    // 2. Snapshot advances shared stamps; subsequent frame event and patch must stay pending.
+    rt.update(|s, _| s.label = "v1");
+    rt.frame(0.0);
+    let snap1 = rt.core().web_a11y(&mut mirror).expect("snap v1").to_owned();
+    assert_eq!(snap1, rt.a11y_json());
+    let ev = rt.core().web_a11y_frame_event(&mut mirror, crate::time::now(), false);
+    assert!(matches!(ev, super::super::super::schedule::ScheduleEvent::Frame { dirty: true, .. }));
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "patch-v1-after-snap").is_some());
+    assert!(rt.core().web_a11y(&mut mirror).is_none());
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
+
+    // 3. Patch advances shared stamps; subsequent snapshot must still serialize.
+    rt.update(|s, _| s.label = "v2");
+    rt.frame(0.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "patch-v2").is_some());
+    let snap2 = rt.core().web_a11y(&mut mirror).expect("snap v2 after patch").to_owned();
+    assert_eq!(snap2, rt.a11y_json());
+    assert!(rt.core().web_a11y(&mut mirror).is_none());
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
+
+    // 4. No-op mirror commit (typing in focused field): both stay quiet via Tier 1.
+    rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "noop-patch").is_none());
+    assert_eq!(mirror.patch.last_stats().tier, 1);
+    assert!(rt.core().web_a11y(&mut mirror).is_none());
+}
+
+#[test]
+fn duplicate_keys_bypass_tier1_and_use_full_fallback() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 100.0).child(text("Only").key("dup").h(20.0))
+    }
+    let mut rt = Runtime::new((), view, (200.0, 100.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let mut cache = super::MirrorTreeCache::default();
+    let mut patch = PatchState::default();
+    rt.core().sync_web_a11y_cache(&mut cache);
+    assert!(!cache.cur_buf().has_dup_keys);
+    assert!(patch.diff_cached(&cache, "ltr", None, ("Text input", "Password input")).is_some());
+
+    // Duplicate the single cached item so both `prev` and `cur` carry `has_dup_keys = true`.
+    let first = &cache.cur.items[0];
+    let dup = super::CachedItem {
+        item: std::rc::Rc::clone(&first.item),
+        parent: first.parent,
+        key: std::rc::Rc::clone(&first.key),
+        flow: first.flow,
+        rev: first.rev,
+        owner: first.owner,
+        skip_len: first.skip_len,
+    };
+    cache.cur.items.push(dup);
+    cache.cur.build_id = 2;
+    cache.unchanged = false;
+    cache.update_has_dup_keys(false, false);
+    assert!(cache.cur.has_dup_keys);
+    let _p1 = patch.diff_cached(&cache, "ltr", None, ("Text input", "Password input"));
+    assert_eq!(patch.last_stats().tier, 0);
+
+    // Even when `last_sync_unchanged()` is true, duplicate keys must bypass Tier 1.
+    let copy_items: Vec<super::CachedItem> = cache
+        .cur
+        .items
+        .iter()
+        .map(|ci| super::CachedItem {
+            item: std::rc::Rc::clone(&ci.item),
+            parent: ci.parent,
+            key: std::rc::Rc::clone(&ci.key),
+            flow: ci.flow,
+            rev: ci.rev,
+            owner: ci.owner,
+            skip_len: ci.skip_len,
+        })
+        .collect();
+    cache.prev.build_id = 2;
+    cache.prev.has_dup_keys = true;
+    cache.prev.items = copy_items;
+    cache.cur.build_id = 3;
+    cache.unchanged = true;
+    cache.update_has_dup_keys(true, true);
+    assert!(cache.cur.has_dup_keys);
+    assert!(patch.diff_cached(&cache, "ltr", None, ("Text input", "Password input")).is_none());
+    assert_eq!(patch.last_stats().tier, 0);
 }

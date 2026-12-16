@@ -323,7 +323,7 @@ impl RuntimeCore {
         let sd = self.scroll_digest();
         let pd = self.positioned_digest_for(mirror);
         let moving = self.web_a11y_spatial_moving(mirror);
-        let dirty = self.web_a11y_needs_sync_with(mirror, sd, pd, moving);
+        let dirty = self.web_a11y_needs_sync_with(mirror, sd, pd, moving) || !patch_is_current(mirror);
         let cur = FrameStamp {
             commits: self.commit.commits,
             non_virtual_commits: self.commit.non_virtual_commits,
@@ -376,34 +376,36 @@ impl RuntimeCore {
         let sd = self.scroll_digest();
         let pd = self.positioned_digest_for(mirror);
         let moving = self.web_a11y_spatial_moving(mirror);
-        if !self.web_a11y_needs_sync_with(mirror, sd, pd, moving) {
+        let needs_sync = self.web_a11y_needs_sync_with(mirror, sd, pd, moving);
+        if !needs_sync && patch_is_current(mirror) {
             return None;
         }
-        mirror.moving = moving;
-        mirror.built_at = self.clock;
-        mirror.built_spatial_rev = mirror.spatial_rev;
-        mirror.commits = self.commit.commits;
-        mirror.non_virtual_commits = self.commit.non_virtual_commits;
-        mirror.live_text_gen = self.frame.live_text_gen;
-        mirror.live_layout_gen = self.frame.live_layout_gen;
-        mirror.viewport = self.mirror_viewport();
-        mirror.zoom = self.zoom().to_bits();
-        mirror.scroll_digest = sd;
-        mirror.positioned_digest = pd;
+        let root_dir = self.web_a11y_root_dir();
+        let root_lang = self.web_a11y_root_lang();
+        if needs_sync || mirror.tree_cache.cur_buf().build_id == 0 {
+            mirror.moving = moving;
+            mirror.built_at = self.clock;
+            mirror.built_spatial_rev = mirror.spatial_rev;
+            mirror.commits = self.commit.commits;
+            mirror.non_virtual_commits = self.commit.non_virtual_commits;
+            mirror.live_text_gen = self.frame.live_text_gen;
+            mirror.live_layout_gen = self.frame.live_layout_gen;
+            mirror.viewport = self.mirror_viewport();
+            mirror.zoom = self.zoom().to_bits();
+            mirror.scroll_digest = sd;
+            mirror.positioned_digest = pd;
+            mirror.root_dir = Some(root_dir);
+            mirror.root_lang = root_lang;
+            mirror.labels_epoch = crate::labels::epoch();
+            self.kbd.focus.path().unwrap_or_default().clone_into(&mut mirror.focused_path);
+            mirror.built = true;
+            self.sync_web_a11y_cache(&mut mirror.tree_cache);
+        }
         mirror.last_frame = Some(FrameStamp {
             commits: self.commit.commits,
             non_virtual_commits: self.commit.non_virtual_commits,
             scroll_digest: sd,
         });
-        let labels_epoch = crate::labels::epoch();
-        let root_dir = self.web_a11y_root_dir();
-        let root_lang = self.web_a11y_root_lang();
-        mirror.root_dir = Some(root_dir);
-        mirror.root_lang = root_lang;
-        mirror.labels_epoch = labels_epoch;
-        self.kbd.focus.path().unwrap_or_default().clone_into(&mut mirror.focused_path);
-        mirror.built = true;
-        self.sync_web_a11y_cache(&mut mirror.tree_cache);
         let lang_str = root_lang.map(|l| l.to_string());
         let (text_label, password_label) = super::patch::resolved_field_labels();
         let patch = mirror.patch.diff_cached(
@@ -433,39 +435,43 @@ impl RuntimeCore {
             || (moving && self.clock - mirror.built_at >= MOVING_EVERY)
             || mirror.built_spatial_rev != mirror.spatial_rev;
         let focused = self.kbd.focus.path().unwrap_or_default();
-        if mirror.commits == self.commit.commits
-            && mirror.live_text_gen == self.frame.live_text_gen
-            && mirror.live_layout_gen == self.frame.live_layout_gen
-            && mirror.viewport == vp
-            && !zoom_changed
-            && mirror.scroll_digest == sd
-            && mirror.positioned_digest == pd
-            && mirror.focused_path == focused
-            && !follow
-            && !mirror.json.is_empty()
-        {
+        let snap_needs_sync = !mirror.built
+            || mirror.commits != self.commit.commits
+            || mirror.live_text_gen != self.frame.live_text_gen
+            || mirror.live_layout_gen != self.frame.live_layout_gen
+            || mirror.viewport != vp
+            || zoom_changed
+            || mirror.scroll_digest != sd
+            || mirror.positioned_digest != pd
+            || mirror.focused_path != focused
+            || follow;
+        let cache_id = mirror.tree_cache.cur_buf().build_id;
+        let snap_current = cache_id != 0
+            && mirror.snapshot_build_id == Some(cache_id)
+            && !mirror.json.is_empty();
+        if !snap_needs_sync && snap_current {
             return None;
         }
-        mirror.moving = moving;
-        mirror.built_at = self.clock;
-        mirror.built_spatial_rev = mirror.spatial_rev;
-        mirror.commits = self.commit.commits;
-        mirror.non_virtual_commits = self.commit.non_virtual_commits;
-        mirror.live_text_gen = self.frame.live_text_gen;
-        mirror.live_layout_gen = self.frame.live_layout_gen;
-        mirror.viewport = vp;
-        mirror.zoom = zoom;
-        mirror.scroll_digest = sd;
-        mirror.positioned_digest = pd;
-        focused.clone_into(&mut mirror.focused_path);
-        mirror.built = true;
-        self.sync_web_a11y_cache(&mut mirror.tree_cache);
+        if snap_needs_sync || cache_id == 0 {
+            mirror.moving = moving;
+            mirror.built_at = self.clock;
+            mirror.built_spatial_rev = mirror.spatial_rev;
+            mirror.commits = self.commit.commits;
+            mirror.non_virtual_commits = self.commit.non_virtual_commits;
+            mirror.live_text_gen = self.frame.live_text_gen;
+            mirror.live_layout_gen = self.frame.live_layout_gen;
+            mirror.viewport = vp;
+            mirror.zoom = zoom;
+            mirror.scroll_digest = sd;
+            mirror.positioned_digest = pd;
+            focused.clone_into(&mut mirror.focused_path);
+            mirror.built = true;
+            self.sync_web_a11y_cache(&mut mirror.tree_cache);
+        }
+        let cur_id = mirror.tree_cache.cur_buf().build_id;
         let content_id = mirror.tree_cache.content_id();
-        if !zoom_changed
-            && mirror.tree_cache.last_sync_unchanged()
-            && mirror.json_content_id == Some(content_id)
-            && !mirror.json.is_empty()
-        {
+        if !zoom_changed && mirror.json_content_id == Some(content_id) && !mirror.json.is_empty() {
+            mirror.snapshot_build_id = Some(cur_id);
             mirror.tree_cache.release_oversized_prev();
             return None;
         }
@@ -475,6 +481,7 @@ impl RuntimeCore {
             .iter()
             .map(|ci| Value::Object(super::patch::item_json_fields(&ci.item, ci.parent)))
             .collect();
+        mirror.snapshot_build_id = Some(cur_id);
         mirror.json_content_id = Some(content_id);
         mirror.tree_cache.release_oversized_prev();
         let next = serde_json::to_string(&values).unwrap_or_else(|_| "[]".into());
@@ -484,4 +491,10 @@ impl RuntimeCore {
         mirror.json = next;
         Some(&mirror.json)
     }
+}
+
+#[inline]
+fn patch_is_current(mirror: &A11yMirror) -> bool {
+    let id = mirror.tree_cache.cur_buf().build_id;
+    id != 0 && mirror.patch.synced_build_id() == Some(id)
 }
