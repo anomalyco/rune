@@ -58,7 +58,7 @@ impl RuntimeCore {
     /// Like [`Self::caption_dark_with_app`], reading the process-wide app scheme.
     #[inline]
     pub(crate) fn caption_dark(&self) -> bool {
-        self.caption_dark_with_app(crate::window::app_color_scheme())
+        self.caption_dark_with_app(crate::runtime::host_hooks::app_color_scheme())
     }
 
     /// Updates the stored per-window [`ColorScheme`](crate::ColorScheme) and marks the view dirty

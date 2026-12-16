@@ -388,7 +388,7 @@ impl Measurement<'_> {
             self.caret.clone(),
             self.layout_seen.clone(),
         );
-        let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
+        let view_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::View);
         let state = self.app.states_ref();
         let mut nested_virtual = false;
         let mut retained_blocker: Option<String> = None;

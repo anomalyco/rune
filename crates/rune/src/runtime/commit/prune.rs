@@ -536,7 +536,7 @@ impl RuntimeCore {
     #[inline(never)]
     pub(in crate::runtime) fn prune_exited(&mut self) {
         let _apply_time = (!self.tree.nodes.is_empty())
-            .then(|| crate::frame::profile::Scope::new(crate::frame::profile::Phase::Apply));
+            .then(|| crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Apply));
         let old_present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut present_unchanged = self.commit.apply_scratch.prev_summary.matches(
             self.tree.nodes_gen(),
