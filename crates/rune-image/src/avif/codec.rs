@@ -1,4 +1,4 @@
-//! Direct native AVIF decoder built on `rune-avif-parse`, `rav1d`, and `yuv`.
+//! Direct native AVIF decoder built on `rune-avif-parse` and `rav1d`, with safe-Rust YUV conversion.
 //!
 //! Enforces the caller's [`ImageLimits`] in three layers:
 //! 1. Before opening `rav1d`: rejects zero-pixel budgets (since `0` disables `frame_size_limit`).

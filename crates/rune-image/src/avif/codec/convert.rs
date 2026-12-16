@@ -4,9 +4,6 @@ use std::ffi::c_int;
 
 use rav1d::include::dav1d::headers::{DAV1D_MC_IDENTITY, DAV1D_MC_UNKNOWN, Dav1dMatrixCoefficients};
 use rav1d::include::dav1d::picture::Dav1dPicture;
-// Only these two enum types remain across the untouched `picture.rs` boundary (Step A cutover);
-// all planar conversions below run on first-party safe Rust with zero `yuv` function calls.
-use yuv::{YuvRange, YuvStandardMatrix};
 
 use super::super::checked_rgba_bytes_with;
 use super::super::limits::too_large;
@@ -21,46 +18,25 @@ use crate::{ImageError, ImageLimits};
 const FIXED_SHIFT: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Range {
+pub(super) enum Range {
     Limited,
     Full,
 }
 
-impl Range {
-    #[inline]
-    fn from_yuv(range: YuvRange) -> Self {
-        match range {
-            YuvRange::Limited => Self::Limited,
-            YuvRange::Full => Self::Full,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum StandardMatrix {
+pub(super) enum StandardMatrix {
     Bt601,
     Bt709,
     Bt2020,
     Smpte240,
+    #[cfg_attr(not(test), allow(dead_code))]
     Bt470_6,
     Fcc,
+    #[cfg_attr(not(test), allow(dead_code))]
     Custom(f64, f64),
 }
 
 impl StandardMatrix {
-    #[inline]
-    fn from_yuv(matrix: YuvStandardMatrix) -> Self {
-        match matrix {
-            YuvStandardMatrix::Bt601 => Self::Bt601,
-            YuvStandardMatrix::Bt709 => Self::Bt709,
-            YuvStandardMatrix::Bt2020 => Self::Bt2020,
-            YuvStandardMatrix::Smpte240 => Self::Smpte240,
-            YuvStandardMatrix::Bt470_6 => Self::Bt470_6,
-            YuvStandardMatrix::Fcc => Self::Fcc,
-            YuvStandardMatrix::Custom(kr, kb) => Self::Custom(f64::from(kr), f64::from(kb)),
-        }
-    }
-
     #[inline]
     fn kr_kb(self) -> (f64, f64) {
         match self {
@@ -88,7 +64,7 @@ impl ColorMatrix {
         match matrix {
             Matrix::Identity => Self::Identity,
             Matrix::YCgCo => Self::YCgCo,
-            Matrix::Standard(m) => Self::Standard(StandardMatrix::from_yuv(m)),
+            Matrix::Standard(m) => Self::Standard(m),
         }
     }
 }
@@ -237,7 +213,7 @@ pub(super) fn picture_to_rgba(pic: &Dav1dPicture, limits: ImageLimits) -> Result
         8 | 10 | 12 | 16 => pic.p.bpc as u32,
         _ => return Err(invalid("unsupported bit depth")),
     };
-    let range = Range::from_yuv(picture_range(pic));
+    let range = picture_range(pic);
 
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(byte_len).map_err(|_| too_large())?;
@@ -453,7 +429,7 @@ pub(super) fn apply_alpha(
         8 | 10 | 12 | 16 => alpha.p.bpc as u32,
         _ => return Err(invalid("unsupported alpha bit depth")),
     };
-    let range = Range::from_yuv(picture_range(alpha));
+    let range = picture_range(alpha);
     let (w_usize, h_usize) = (w as usize, h as usize);
     validate_dst(w_usize, h_usize, pixels)?;
     if bpc == 8 {
