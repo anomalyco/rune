@@ -26,6 +26,7 @@ members = [
     "crates/rune-split-macro",
     "crates/rune-svg",
     "crates/rune-text",
+    "crates/rune-toml",
     "crates/rune-transfer",
     "crates/rune-unicode",
     "crates/rune-update",
@@ -195,6 +196,7 @@ rune-staging = { path = "crates/rune-staging" }
 rune-svg = { path = "crates/rune-svg", default-features = false }
 rune-taffy = { path = "crates/rune-taffy" }
 rune-text = { path = "crates/rune-text", default-features = false, features = ["text-full"] }
+rune-toml = { path = "crates/rune-toml" }
 rune-transfer = { path = "crates/rune-transfer", default-features = false }
 rune-unicode = { path = "crates/rune-unicode" }
 rune-update = { path = "crates/rune-update", default-features = false }
