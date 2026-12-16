@@ -482,12 +482,89 @@ mod ops {
         done
     }
 
+    #[allow(unsafe_code)]
     fn clear_notifications(spec: &ProductSpec) -> bool {
-        use windows::UI::Notifications::ToastNotificationManager;
-        let id = windows::core::HSTRING::from(spec.app_id.as_str());
-        ToastNotificationManager::History()
-            .and_then(|h| h.ClearWithId(&id))
-            .is_ok()
+        use core::ffi::c_void;
+        use core::mem::{offset_of, size_of};
+        use core::ptr;
+        use rune_core::com::{
+            ComInterface, ComPtr, Guid, HResult, IInspectableVtbl,
+            winrt::{ro_get_activation_factory, with_hstring_ref},
+        };
+        use windows_sys::Win32::System::Com::CoIncrementMTAUsage;
+
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct IToastNotificationManagerStatics2Vtbl {
+            base: IInspectableVtbl,
+            History: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
+        }
+        struct IToastNotificationManagerStatics2;
+        // SAFETY: Matches `IToastNotificationManagerStatics2` ABI in `windows v0.62.2`.
+        unsafe impl ComInterface for IToastNotificationManagerStatics2 {
+            type Vtbl = IToastNotificationManagerStatics2Vtbl;
+            const IID: Guid = Guid::from_u128(0x7ab93c52_0e48_4750_ba9d_1a4113981847);
+        }
+
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct IToastNotificationHistoryVtbl {
+            base: IInspectableVtbl,
+            _remove_group: usize,
+            _remove_group_with_id: usize,
+            _remove_grouped_tag_with_id: usize,
+            _remove_grouped_tag: usize,
+            _remove: usize,
+            _clear: usize,
+            ClearWithId: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
+        }
+        struct IToastNotificationHistory;
+        // SAFETY: Matches `IToastNotificationHistory` ABI in `windows v0.62.2`.
+        unsafe impl ComInterface for IToastNotificationHistory {
+            type Vtbl = IToastNotificationHistoryVtbl;
+            const IID: Guid = Guid::from_u128(0x5caddc63_01d3_4c97_986f_0533483fee14);
+        }
+
+        const _: () = {
+            const PTR: usize = size_of::<usize>();
+            assert!(size_of::<IToastNotificationManagerStatics2Vtbl>() == 7 * PTR);
+            assert!(offset_of!(IToastNotificationManagerStatics2Vtbl, History) == 6 * PTR);
+            assert!(size_of::<IToastNotificationHistoryVtbl>() == 13 * PTR);
+            assert!(offset_of!(IToastNotificationHistoryVtbl, ClearWithId) == 12 * PTR);
+        };
+
+        const CLASS: &str = "Windows.UI.Notifications.ToastNotificationManager";
+        let factory = match ro_get_activation_factory::<IToastNotificationManagerStatics2>(CLASS) {
+            Ok(f) => f,
+            Err(HResult::CO_E_NOTINITIALIZED) => {
+                // Match `windows-core`'s factory loader: keep the MTA alive without binding this
+                // thread to an apartment, then retry once.
+                let mut cookie = ptr::null_mut();
+                // SAFETY: `cookie` is a writable out-parameter for `CoIncrementMTAUsage`.
+                unsafe { CoIncrementMTAUsage(&raw mut cookie) };
+                let Ok(f) = ro_get_activation_factory::<IToastNotificationManagerStatics2>(CLASS)
+                else {
+                    return false;
+                };
+                f
+            }
+            Err(_) => return false,
+        };
+        let mut raw_history = ptr::null_mut();
+        // SAFETY: `factory` is live and `raw_history` receives one owned history reference.
+        if unsafe { (factory.vtbl().History)(factory.as_raw(), &raw mut raw_history) }.is_err() {
+            return false;
+        }
+        // SAFETY: `History` succeeded and transferred one owned reference to `raw_history`.
+        let Some(history) = (unsafe { ComPtr::<IToastNotificationHistory>::from_raw(raw_history) })
+        else {
+            return false;
+        };
+        with_hstring_ref(&spec.app_id, |id| {
+            // SAFETY: `history` is live and `id` is a valid fast-pass `HSTRING` for this call.
+            unsafe { (history.vtbl().ClearWithId)(history.as_raw(), id) }.ok()
+        })
+        .is_ok()
     }
 
     // Windows-only: `set_readonly(false)` clears `FILE_ATTRIBUTE_READONLY`, not Unix permissions.

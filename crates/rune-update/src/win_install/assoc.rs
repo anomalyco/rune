@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use windows_registry::CURRENT_USER;
+use rune_core::com::HResult;
+use rune_core::win_reg::CURRENT_USER;
 
 use super::product::{ProductSpec, WinFileAssoc};
 
@@ -71,16 +72,16 @@ pub fn write_scheme_under(
     }
     let exe_str = exe.to_string_lossy();
     let key = CURRENT_USER
-        .create(format!(r"{classes_base}\{scheme}"))
+        .create(&format!(r"{classes_base}\{scheme}"))
         .map_err(|e| format!("{scheme}: {e}"))?;
-    let err = |e: windows::core::Error| format!("{scheme}: {e}");
-    key.set_string("", format!("URL:{name}")).map_err(err)?;
+    let err = |e: HResult| format!("{scheme}: {e}");
+    key.set_string("", &format!("URL:{name}")).map_err(err)?;
     key.set_string("URL Protocol", "").map_err(err)?;
     key.create("DefaultIcon")
-        .and_then(|k| k.set_string("", format!("\"{exe_str}\",0")))
+        .and_then(|k| k.set_string("", &format!("\"{exe_str}\",0")))
         .map_err(err)?;
     key.create(r"shell\open\command")
-        .and_then(|k| k.set_string("", format!("\"{exe_str}\" \"%1\"")))
+        .and_then(|k| k.set_string("", &format!("\"{exe_str}\" \"%1\"")))
         .map_err(err)?;
     Ok(())
 }
@@ -104,7 +105,7 @@ pub fn scheme_command_under(classes_base: &str, scheme: &str) -> Option<String> 
         return None;
     }
     let key = CURRENT_USER
-        .open(format!(r"{classes_base}\{scheme}"))
+        .open(&format!(r"{classes_base}\{scheme}"))
         .ok()?;
     key.get_string("URL Protocol").ok()?;
     key.open(r"shell\open\command")
@@ -123,7 +124,7 @@ pub fn remove_scheme_if_ours_under(
     }
     let path = format!(r"{classes_base}\{scheme}");
     let command = CURRENT_USER
-        .open(format!(r"{path}\shell\open\command"))
+        .open(&format!(r"{path}\shell\open\command"))
         .ok()?
         .get_string("")
         .ok()?;
@@ -172,9 +173,9 @@ pub fn write_file_assoc_under(
     let prog_key = CURRENT_USER
         .create(&prog_path)
         .map_err(|e| format!("file assoc {prog_id}: {e}"))?;
-    let err = |e: windows::core::Error| format!("file assoc {prog_id}: {e}");
+    let err = |e: HResult| format!("file assoc {prog_id}: {e}");
     prog_key
-        .set_string("", assoc.effective_description(app_name))
+        .set_string("", &assoc.effective_description(app_name))
         .map_err(err)?;
     if !assoc.mime.trim().is_empty() {
         prog_key
@@ -183,11 +184,11 @@ pub fn write_file_assoc_under(
     }
     prog_key
         .create("DefaultIcon")
-        .and_then(|k| k.set_string("", format!("\"{exe_str}\",0")))
+        .and_then(|k| k.set_string("", &format!("\"{exe_str}\",0")))
         .map_err(err)?;
     prog_key
         .create(r"shell\open\command")
-        .and_then(|k| k.set_string("", format!("\"{exe_str}\" \"%1\"")))
+        .and_then(|k| k.set_string("", &format!("\"{exe_str}\" \"%1\"")))
         .map_err(err)?;
 
     let ext_path = format!(r"{classes_base}\.{ext}");
@@ -224,7 +225,7 @@ pub fn prog_id_command_under(classes_base: &str, prog_id: &str) -> Option<String
         return None;
     }
     CURRENT_USER
-        .open(format!(r"{classes_base}\{prog_id}\shell\open\command"))
+        .open(&format!(r"{classes_base}\{prog_id}\shell\open\command"))
         .ok()?
         .get_string("")
         .ok()
@@ -237,7 +238,7 @@ pub fn has_open_with_progid_under(classes_base: &str, ext: &str, prog_id: &str) 
         return false;
     }
     CURRENT_USER
-        .open(format!(r"{classes_base}\.{ext}\OpenWithProgids"))
+        .open(&format!(r"{classes_base}\.{ext}\OpenWithProgids"))
         .and_then(|k| k.get_value(prog_id))
         .is_ok()
 }
@@ -265,11 +266,7 @@ pub fn remove_file_assoc_if_ours_under(
     }
     let mut done = Vec::new();
     let open_with_path = format!(r"{classes_base}\.{ext}\OpenWithProgids");
-    if let Ok(key) = CURRENT_USER
-        .options()
-        .read()
-        .write()
-        .open(&open_with_path)
+    if let Ok(key) = CURRENT_USER.open_rw(&open_with_path)
         && key.remove_value(&prog_id).is_ok()
     {
         done.push(format!(r"removed HKCU\{open_with_path}\{prog_id}"));
@@ -324,11 +321,7 @@ pub fn remove_file_assocs_if_ours_under(
             continue;
         }
         let open_with_path = format!(r"{classes_base}\.{ext}\OpenWithProgids");
-        if let Ok(key) = CURRENT_USER
-            .options()
-            .read()
-            .write()
-            .open(&open_with_path)
+        if let Ok(key) = CURRENT_USER.open_rw(&open_with_path)
             && key.remove_value(&prog_id).is_ok()
         {
             done.push(format!(r"removed HKCU\{open_with_path}\{prog_id}"));
