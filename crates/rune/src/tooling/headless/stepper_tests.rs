@@ -208,6 +208,21 @@ fn stage_accumulator_tracks_nested_and_repeated_layout_and_paint_spans() {
     assert_eq!(acc.paint_ms(), 0.0);
 }
 
+#[test]
+fn headless_stepper_size_is_pointer_sized_and_independent_of_state() {
+    assert_eq!(std::mem::size_of::<HeadlessStepper<()>>(), std::mem::size_of::<usize>());
+    assert_eq!(
+        std::mem::size_of::<HeadlessStepper<[u8; 256 * 1024]>>(),
+        std::mem::size_of::<usize>(),
+    );
+    const fn read_const<S: 'static>(
+        s: &HeadlessStepper<S>,
+    ) -> (u64, f64, (u32, u32), (f32, f32), f32, f64) {
+        (s.frame_index(), s.time_s(), s.pixel_size(), s.logical_size(), s.scale(), s.fps())
+    }
+    let _ = read_const::<()>;
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_tests {
     use std::sync::Arc;
@@ -547,5 +562,42 @@ mod gpu_tests {
             (i32::from(px[3]) - 128).abs() <= 3,
             "alpha must be ~128, got {px:?}"
         );
+    }
+
+    #[test]
+    fn headless_stepper_runs_on_1mib_thread_stack() {
+        if !Gpu::test_adapter_available() {
+            return;
+        }
+        let handle = std::thread::Builder::new()
+            .name("rune-stepper-1mib".into())
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let spec = AppSpec::new("Test", (64.0, 64.0), || (), |_: &(), _: &mut Cx<()>| el());
+                let mut stepper = App::new(spec)
+                    .headless_stepper(HeadlessStepperConfig::default())
+                    .expect("create stepper on 1 MiB stack");
+                let (frame, timings) = stepper.step_and_read_rgba().expect("step and read");
+                assert_eq!(frame.size(), stepper.pixel_size());
+                assert_eq!(timings.frame_index, 0);
+                let shared_gpu = Arc::clone(stepper.gpu());
+                stepper.finish().expect("finish stepper");
+
+                let spec2 =
+                    AppSpec::new("Shared", (32.0, 32.0), || (), |_: &(), _: &mut Cx<()>| el());
+                let mut shared = App::new(spec2)
+                    .headless_stepper_with_gpu(
+                        shared_gpu,
+                        HeadlessStepperConfig::default().scale(1.0),
+                    )
+                    .expect("create shared-gpu stepper on 1 MiB stack");
+                let (frame2, _) = shared.step_and_read_rgba().expect("step shared");
+                assert_eq!(frame2.size(), (32, 32));
+                shared.finish().expect("finish shared stepper");
+            })
+            .expect("spawn 1 MiB thread");
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
