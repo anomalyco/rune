@@ -2007,7 +2007,7 @@ name = "procwatch"
 version = "0.1.0"
 dependencies = [
  "libc",
- "serde_json",
+ "rune-json",
 ]
 
 [[package]]
@@ -2705,7 +2705,7 @@ name = "rune-preview"
 version = "0.0.1"
 dependencies = [
  "libc",
- "serde_json",
+ "rune-json",
 ]
 
 [[package]]
