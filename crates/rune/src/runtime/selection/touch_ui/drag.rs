@@ -1,5 +1,7 @@
 //! Grab, move, and release touch selection handles in fields and selectable text.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use super::Handle;
 use crate::runtime::selectable::virtual_selection::EndRef;
 use crate::runtime::selectable::{Unit, phase};

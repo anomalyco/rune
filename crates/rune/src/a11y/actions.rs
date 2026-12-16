@@ -7,6 +7,8 @@
 //! targeting unmounted, replaced, exiting, or modal-occluded nodes are rejected before mutating
 //! state, while incremental node updates within the same generation remain valid.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use rune_a11y::{Action as Ak, ActionData, ActionRequest, NodeId as AkId, ScrollUnit};
 
 use super::node;

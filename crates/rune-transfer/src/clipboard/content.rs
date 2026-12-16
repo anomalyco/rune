@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-use rune_edit::Wiped;
+use rune_core::Wiped;
 use super::{WebFile, sanitize_html};
 
 /// What a copy puts on the clipboard, or what a paste found there: plain text, and optionally

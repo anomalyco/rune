@@ -3,6 +3,8 @@
 //! text field, handing off to OS `drag_out` (`DragItem::text`) when leaving the window, and
 //! inserting external text drags at the hovered caret offset.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 mod apply;
 
 use super::click::{hit, unit_at};

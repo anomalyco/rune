@@ -6,6 +6,8 @@
 //! non-text attribute rebuilds while keeping retained heap strictly bounded (`<= 256` entries
 //! and `<= 256 KiB`).
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 

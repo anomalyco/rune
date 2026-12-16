@@ -2,6 +2,8 @@
 //! tree, exposing misspelled words via `rune_a11y::Node::set_is_spelling_error` while respecting
 //! `El::spellcheck_skip`, atomic `Mark::Pill` chips, typing-pause suppression, and `.secure()`.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use crate::runtime::semantic::SemanticView;
 
 use super::runs::Line;

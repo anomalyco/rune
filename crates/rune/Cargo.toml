@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "spellcheck", "svg", "svg-raster", "text-edit", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -15,7 +15,7 @@ default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fon
 # `tooling::set_tree_hook`, and `PassTimings::to_json_value`). On by default and implied by
 # `devtools`, `tooling`, `hot`, and `text-compare`. Disable with `default-features = false`
 # so lean native apps omit `serde_json`, `serde_core`, `itoa`, and `zmij` completely.
-json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit/json", "rune-image/json"]
+json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -227,7 +227,17 @@ split = ["dep:rune-split-macro"]
 # `default-features = false` or a permissive-only licence policy), `spellbook` and the web
 # dictionary loader are not compiled and `El::spellcheck` falls back to a no-op on Linux and web.
 # No effect on Windows (`ISpellChecker`) or macOS (`NSSpellChecker`).
-hunspell = ["rune-spell/hunspell"]
+hunspell = ["spellcheck", "rune-spell?/hunspell"]
+# Platform spellchecking (`rune::spell`, `El::spellcheck`) via `rune-spell`. On by default and
+# implied by `hunspell`. Disable with `default-features = false` so lean builds omit `rune-spell`
+# and fall back to a no-op stub module.
+spellcheck = ["dep:rune-spell"]
+# Rich and single-line text-field editing (`TextEdit`, `SecretInput`, undo history, IME
+# composition, and HTML import/export) via `rune-edit`. On by default; disable with
+# `default-features = false` so lean builds omit `rune-edit`, leave `EDIT_HOOK` unregistered,
+# and compile a minimal stub module while keeping `Key`, `KeyEvent`, `Mods`, and `KeyPlatform`
+# from `rune-core`.
+text-edit = ["dep:rune-edit"]
 # Linux/Wayland compatibility feature (no-op). Rune now renders its own GPU Linux/Wayland system
 # headerbar directly on compositors without server-side decorations (`zxdg_decoration_manager_v1`
 # absent) without `sctk-adwaita` or `ab_glyph`. Retained in `default` so downstream manifests
@@ -287,7 +297,7 @@ rune-a11y = { workspace = true }
 procwatch = { workspace = true }
 subsecond = { version = "=0.7.10", optional = true }
 rune-core = { workspace = true }
-rune-edit = { workspace = true }
+rune-edit = { workspace = true, optional = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-media = { workspace = true, optional = true }
@@ -297,7 +307,7 @@ rune-present = { workspace = true }
 rune-preview = { workspace = true, optional = true }
 rune-render = { workspace = true }
 rune-speech = { workspace = true, optional = true }
-rune-spell = { workspace = true, default-features = false }
+rune-spell = { workspace = true, default-features = false, optional = true }
 rune-split-macro = { workspace = true, optional = true }
 rune-staging = { workspace = true }
 rune-taffy = { workspace = true }

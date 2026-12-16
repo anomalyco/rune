@@ -3,6 +3,8 @@
 //! the caret; a selectable text's lines likewise; a text's inline links as link nodes; and its
 //! named inline icons as images.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code, unused_imports))]
+
 use rune_a11y::{Action as Ak, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection, TextPosition, TextSelection};
 use std::borrow::Cow;
 

@@ -11,7 +11,11 @@
 //! `field_menu.rs` (including its `PopupMenu` root), `paint/content/text/field.rs`, host IME
 //! dispatch, and `a11y` edit/spelling paths automatically with zero feature-flag friction.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code, unused_imports))]
+
+#[cfg_attr(not(feature = "text-edit"), allow(dead_code))]
 mod a11y;
+#[cfg_attr(not(feature = "text-edit"), allow(dead_code))]
 mod runtime;
 
 pub(in crate::runtime) use a11y::{
@@ -267,16 +271,17 @@ pub(crate) struct EditHooks {
     pub(in crate::runtime) placeholder_measure_key: fn(&InputSpec, &crate::el::TextSpec, f32) -> u64,
 }
 
+#[cfg(feature = "text-edit")]
 static EDIT_HOOK: HookSlot<EditHooks> = HookSlot::new();
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(feature = "text-edit", not(any(target_os = "ios", target_os = "android"))))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn ime_blur_cleanup_impl(window: &winit::window::Window) {
     crate::platform::ime::cancel(window);
     crate::platform::ime::sync_cursor_area(window, None);
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(feature = "text-edit", not(any(target_os = "ios", target_os = "android"))))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn key_commands_from_macos_selectors_impl(selectors: &[String]) -> crate::edit::KeyCommands {
     crate::edit::KeyCommands::from_macos_selectors(selectors)
@@ -286,12 +291,16 @@ fn key_commands_from_macos_selectors_impl(selectors: &[String]) -> crate::edit::
 /// hooks) on first text-input or IME construction.
 #[inline]
 pub(crate) fn register_edit() {
-    if EDIT_HOOK.get().is_some() {
-        return;
+    #[cfg(feature = "text-edit")]
+    {
+        if EDIT_HOOK.get().is_some() {
+            return;
+        }
+        register_edit_cold();
     }
-    register_edit_cold();
 }
 
+#[cfg(feature = "text-edit")]
 fn extract_html_pills_impl(html: &str) -> Vec<(std::ops::Range<usize>, String)> {
     rune_edit::TextEdit::from_html(html)
         .pills()
@@ -299,6 +308,7 @@ fn extract_html_pills_impl(html: &str) -> Vec<(std::ops::Range<usize>, String)> 
         .collect()
 }
 
+#[cfg(feature = "text-edit")]
 #[cold]
 #[inline(never)]
 fn register_edit_cold() {
@@ -397,7 +407,14 @@ fn register_edit_cold() {
 /// in this process.
 #[inline(always)]
 pub(crate) fn edit() -> Option<&'static EditHooks> {
-    EDIT_HOOK.get()
+    #[cfg(feature = "text-edit")]
+    {
+        EDIT_HOOK.get()
+    }
+    #[cfg(not(feature = "text-edit"))]
+    {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

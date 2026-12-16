@@ -2,6 +2,8 @@
 //! across desktop windows (`window::host`), window-backed overlays (`overlay`), and Wayland
 //! layer-shell overlays.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::window::Window;
 

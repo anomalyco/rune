@@ -20,7 +20,6 @@ x11 = ["rune-core/x11"]
 [dependencies]
 rune-codecs = { workspace = true, default-features = false, optional = true }
 rune-core = { workspace = true }
-rune-edit = { workspace = true }
 rune-image = { workspace = true }
 zeroize = { workspace = true }
 
@@ -52,6 +51,7 @@ rune-win32 = { workspace = true }
 rune-core = { workspace = true, features = ["wayland"] }
 
 [dev-dependencies]
+rune-edit = { workspace = true }
 serde_json = { workspace = true }
 
 [lints]

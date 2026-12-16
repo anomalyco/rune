@@ -47,7 +47,7 @@ pub enum Purpose {
 pub enum Forms {
     /// A plain field or a plain `on_paste`.
     Text,
-    /// A rich [`TextEdit`](rune_edit::TextEdit) with no hook: text, HTML and RTF.
+    /// A rich `TextEdit` with no hook: text, HTML and RTF.
     Rich,
     /// A hook (`on_input_paste`, `on_paste_content`): every form, images too.
     All,

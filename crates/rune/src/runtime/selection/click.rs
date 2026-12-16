@@ -4,6 +4,9 @@
 //!
 //! Word and paragraph boundaries and drag extension share `selectable`'s `Unit`, `unit_at` and
 //! `extend`.
+
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use std::collections::VecDeque;
 
 pub(in crate::runtime) use super::field_lines::{geometry_word_hit, hit_input_geometry, resolve_input_hit};

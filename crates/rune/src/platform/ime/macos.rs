@@ -3,6 +3,7 @@
 //! `rune-window` (`WindowExtMacOS`), with zero Objective-C swizzles or process-global tables.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
 
 use std::ops::Range;
 

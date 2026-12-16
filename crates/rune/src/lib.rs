@@ -57,6 +57,9 @@ pub mod compose;
 pub mod credentials;
 pub mod desktop_pointer;
 pub mod drag_out;
+#[cfg(not(feature = "text-edit"))]
+#[doc(hidden)]
+pub mod edit_stub;
 pub mod el;
 pub mod file_dialog;
 pub mod handoff;
@@ -94,6 +97,9 @@ pub mod rewind;
 pub(crate) use devtools::rewind;
 pub mod runtime;
 pub mod share;
+#[cfg(not(feature = "spellcheck"))]
+#[doc(hidden)]
+pub mod spell_stub;
 pub mod split;
 pub mod spotlight;
 pub mod taskbar;
@@ -465,7 +471,11 @@ pub use rune_core::{
     hour_cycle, is_dotlottie_bytes, latest, live, locale, machine, marks, network, on_diagnostic,
     prefs, selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked, vector,
 };
+#[cfg(feature = "text-edit")]
 pub use rune_edit as edit;
+#[cfg(not(feature = "text-edit"))]
+#[doc(hidden)]
+pub use edit_stub as edit;
 pub use rune_image as image;
 #[cfg(feature = "media")]
 pub use rune_media as media;
@@ -519,7 +529,11 @@ pub use rune_speech::{
     FakeSpeech, FakeUtterance, MAX_UTTERANCE_BYTES, Speech, SpeechError, SpeechEvent,
     SpeechOptions, SpeechState, SpeechVoice, SpeechVoiceQuality, UtteranceId,
 };
+#[cfg(feature = "spellcheck")]
 pub use rune_spell as spell;
+#[cfg(not(feature = "spellcheck"))]
+#[doc(hidden)]
+pub use spell_stub as spell;
 #[cfg(feature = "split")]
 pub use rune_split_macro::split;
 pub use runtime::elements::inspect::{
