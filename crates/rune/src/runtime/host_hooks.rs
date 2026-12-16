@@ -12,7 +12,9 @@
 //! from `hooks/edit.rs` and `hooks/shell.rs` on first edit/share use so apps without text
 //! fields or share sheets keep dead-stripping intact under Thin LTO.
 
-#![forbid(unsafe_code)]
+// Keep `deny` (rather than `forbid`) so `bootstrap`'s two Windows `SystemParametersInfoW` probes
+// can opt in locally until `bootstrap.rs` moves out into `crates/rune/src/lib.rs`.
+#![deny(unsafe_code)]
 
 #[cfg(not(any(
     target_os = "ios",
