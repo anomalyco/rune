@@ -31,6 +31,16 @@ impl Renderer {
         viewport: (u32, u32),
         staging: &rune_staging::Staging,
     ) -> bool {
+        self.can_keep_unchanged_layers_inner(instance_len, viewport, staging, false)
+    }
+
+    fn can_keep_unchanged_layers_inner(
+        &self,
+        instance_len: usize,
+        viewport: (u32, u32),
+        staging: &rune_staging::Staging,
+        ignore_guard_viewport: bool,
+    ) -> bool {
         let layers = &self.layers;
         let ctx = self.descriptor_ctx(staging);
         let has_retained_effects = !layers.pending_masks.is_empty()
@@ -54,8 +64,12 @@ impl Renderer {
                 .as_ref()
                 .is_some_and(element_shader::Cache::checking)
             || layers.has_pending_cache_renders()
-            || layers.plan_guard
-                != Some(self.layer_plan_guard_with_lost(instance_len, viewport, staging.lost()))
+            || !layers.plan_guard.is_some_and(|g| {
+                let expected =
+                    self.layer_plan_guard_with_lost(instance_len, viewport, staging.lost());
+                g == expected
+                    || (ignore_guard_viewport && g.matches_ignoring_viewport(expected))
+            })
         {
             return false;
         }
@@ -280,15 +294,24 @@ impl Renderer {
         staging: &rune_staging::Staging,
         first_changed: usize,
     ) -> bool {
-        if !self.can_keep_unchanged_layers(instances.len(), viewport, staging) {
+        let all_inline = !self.layers.plan.is_empty()
+            && self.layers.planner.dispositions.len() == self.layers.plan.len()
+            && self
+                .layers
+                .planner
+                .dispositions
+                .iter()
+                .all(|&d| d == Disposition::Inline);
+        if !self.can_keep_unchanged_layers_inner(instances.len(), viewport, staging, all_inline) {
             return false;
         }
         let layers = &self.layers;
-        let all_inline = layers
-            .planner
-            .dispositions
-            .iter()
-            .all(|&d| d == Disposition::Inline);
+        let viewport_changed = layers.viewport != viewport
+            || layers.plan_guard.is_some_and(|g| g.viewport != viewport);
+        if viewport_changed && !all_inline {
+            return false;
+        }
+        let check_from = if viewport_changed { 0 } else { first_changed };
         if all_inline
             && (layers.hazards.has_shader
                 || layers.hazards.non_finite
@@ -312,7 +335,7 @@ impl Renderer {
         let mut eff_stack = [NO_CLIP; INLINE_CLIP_STACK];
         let mut eff_overflow: Vec<[f32; 4]> = Vec::new();
         for (i, l) in layers.plan.iter().enumerate() {
-            if (l.end as usize) < first_changed {
+            if (l.end as usize) < check_from {
                 continue;
             }
             if layers.planner.dispositions[i] != Disposition::Inline
@@ -341,7 +364,7 @@ impl Renderer {
             let limit = match l.parent {
                 None => NO_CLIP,
                 Some(p) => {
-                    if p >= i || (layers.plan[p].end as usize) < first_changed {
+                    if p >= i || (layers.plan[p].end as usize) < check_from {
                         return false;
                     }
                     if p < INLINE_CLIP_STACK {
@@ -379,7 +402,7 @@ impl Renderer {
         if any_clip_changed {
             for i in 0..self.layers.plan.len() {
                 let l = self.layers.plan[i];
-                if (l.end as usize) < first_changed {
+                if (l.end as usize) < check_from {
                     continue;
                 }
                 let clip = instances[l.begin as usize].clip;
@@ -393,6 +416,14 @@ impl Renderer {
                 self.layers.plan[i].clip = clip;
                 self.layers.plan[i].limit = limit;
             }
+        }
+        if viewport_changed {
+            self.layers.viewport = viewport;
+            self.layers.plan_guard = Some(self.layer_plan_guard_with_lost(
+                instances.len(),
+                viewport,
+                staging.lost(),
+            ));
         }
         true
     }

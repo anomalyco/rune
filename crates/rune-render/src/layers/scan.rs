@@ -66,6 +66,13 @@ pub struct PlanGuard {
     surface_hash: [u64; 2],
 }
 
+impl PlanGuard {
+    #[inline]
+    pub(super) fn matches_ignoring_viewport(self, other: Self) -> bool {
+        Self { viewport: other.viewport, ..self } == other
+    }
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<PlanGuard>() <= 72);

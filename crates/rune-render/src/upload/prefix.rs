@@ -394,9 +394,8 @@ pub fn validate_prefix_proof_with_mode_and_context(
         return rej(RejectReason::StreamOrPaintMismatch);
     };
     let ctx = scope_ctx.copied().unwrap_or_default();
-    if env.target_viewport != stamp.target_viewport
-        || proof.paint_vp_bits != stamp.paint_vp_bits
-        || proof.scale_bits != stamp.scale_bits
+    // Instances store device pixels normalized by Globals.viewport, so viewport resizes stay valid.
+    if proof.scale_bits != stamp.scale_bits
         || env.srgb_mode != stamp.srgb_mode
         || !spans::clean_spans_clear_of_custom_draws(
             proof,

@@ -67,6 +67,9 @@ impl Renderer {
             || (has_layers
                 && if !layers_touched {
                     self.can_keep_unchanged_layers(instances.len(), viewport, staging)
+                        || (same_layer_structure
+                            && self.layers.viewport != viewport
+                            && self.try_keep_inline_only_layers(instances, viewport, staging, 0))
                 } else {
                     same_layer_structure
                         && self.try_keep_inline_only_layers(

@@ -186,7 +186,7 @@ fn pack_from_matches_full_pack_across_targeted_boundaries() {
     layered_mid[15] = gray_glyph(40.0, 16.0, 0, [0.2, 0.4, 0.9, 1.0]);
     let retained =
         assert_pack_from_matches_fresh(&mut plan, &layered_mid, 15, "edit inside nested layer");
-    assert_eq!(retained, 10);
+    assert_eq!(retained, 20);
     assert_eq!(plan.runs.len(), 2);
 
     // Remove layer_begin (index 10) and layer_end (index 23): exposes nested glyphs.
@@ -800,7 +800,7 @@ fn single_pass_style_hash_handles_64_style_block_wrap_and_rollback_identically()
         split_edit_idx + 2,
         "hash table resume after block-1 rollback",
     );
-    assert_eq!(retained, 124 + 8);
+    assert_eq!(retained, 124 + 8 + 72);
 }
 
 #[test]
