@@ -347,9 +347,16 @@ impl PaintKeep {
     pub(in crate::runtime) fn matches_cur_nodes_gen(&self, nodes_gen: u64) -> bool { self.cur_nodes_gen == Some(nodes_gen) }
     #[inline]
     pub(in crate::runtime) fn subtree_end_for_gen(&self, o: usize, nodes_len: usize, nodes_gen: u64) -> Option<usize> {
-        (self.cur_nodes_gen == Some(nodes_gen) && self.recs.len() == nodes_len)
-            .then(|| self.recs.get(o).map(|r| r.end as usize))
-            .flatten()
+        let end = if self.cur_nodes_gen == Some(nodes_gen) && self.recs.len() == nodes_len {
+            self.recs.get(o)?.end
+        } else if self.end_nodes_gen == Some(nodes_gen) && self.end.len() == nodes_len {
+            *self.end.get(o)?
+        } else if self.prev_nodes_gen == Some(nodes_gen) && self.prev.len() == nodes_len {
+            self.prev.get(o)?.end
+        } else {
+            return None;
+        };
+        Some(end as usize)
     }
 
     #[inline]
