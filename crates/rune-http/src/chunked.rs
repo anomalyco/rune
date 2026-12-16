@@ -144,6 +144,15 @@ impl<R: Read> Read for ChunkedReader<R> {
                                     "unexpected EOF inside chunk body",
                                 ));
                             }
+                            Ok(n) if n > want => {
+                                self.state = State::Failed;
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "reader reported {n} bytes for a {want}-byte chunk buffer"
+                                    ),
+                                ));
+                            }
                             Ok(n) => n,
                             Err(err) => return Err(err),
                         }
@@ -164,6 +173,16 @@ impl<R: Read> Read for ChunkedReader<R> {
                                 return Err(io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
                                     "unexpected EOF in chunked framing",
+                                ));
+                            }
+                            Ok(n) if n > self.buf.len() => {
+                                self.state = State::Failed;
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "reader reported {n} bytes for a {}-byte framing buffer",
+                                        self.buf.len()
+                                    ),
                                 ));
                             }
                             Ok(n) => {

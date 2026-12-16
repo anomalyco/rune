@@ -227,6 +227,12 @@ impl Response {
             match self.body.read(&mut scratch[..probe]) {
                 Ok(0) => return Ok(out),
                 Ok(n) => {
+                    if n > probe {
+                        return Err(Error::Io(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("reader reported {n} bytes for a {probe}-byte body buffer"),
+                        )));
+                    }
                     if n > remaining {
                         return Err(Error::InvalidResponse(format!(
                             "response body exceeds limit of {max_bytes} bytes"
@@ -281,6 +287,11 @@ pub(crate) fn validate_request_headers(
             ));
         }
         if name.eq_ignore_ascii_case("host") {
+            if flags.has_host {
+                return Err(Error::InvalidHeader(
+                    "duplicate Host header in request".to_owned(),
+                ));
+            }
             flags.has_host = true;
         } else if name.eq_ignore_ascii_case("connection") {
             flags.has_connection = true;

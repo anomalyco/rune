@@ -881,3 +881,98 @@ fn review_regressions_deadlines_cidr_connect_1xx_framing_extensions_and_header_c
     );
     assert_eq!(decoy.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
+
+struct BogusCountReader {
+    prefix: &'static [u8],
+    pos: usize,
+    over_write: bool,
+}
+
+impl Read for BogusCountReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let take = buf.len().min(self.prefix.len() - self.pos);
+            buf[..take].copy_from_slice(&self.prefix[self.pos..self.pos + take]);
+            self.pos += take;
+            return Ok(take);
+        }
+        Ok(buf.len() + 1)
+    }
+}
+
+impl Write for BogusCountReader {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(if self.over_write { buf.len() + 1 } else { buf.len() })
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+impl IoStream for BogusCountReader {
+    fn set_read_timeout(&mut self, _: Option<Duration>) -> io::Result<()> { Ok(()) }
+    fn set_write_timeout(&mut self, _: Option<Duration>) -> io::Result<()> { Ok(()) }
+}
+
+struct BogusTls(&'static [u8], bool);
+
+impl TlsConnector for BogusTls {
+    fn connect(&self, _: &str, _: Box<dyn IoStream>) -> Result<Box<dyn IoStream>> {
+        Ok(Box::new(BogusCountReader { prefix: self.0, pos: 0, over_write: self.1 }))
+    }
+}
+
+#[test]
+fn guards_overreporting_readers_geometric_read_head_and_duplicate_host() {
+    let is_invalid = |err: Error| {
+        assert!(matches!(&err, Error::Io(e) if e.kind() == ErrorKind::InvalidData), "got: {err:?}");
+    };
+    let mut bad_head = BogusCountReader { prefix: b"", pos: 0, over_write: false };
+    let mut seed = Vec::new();
+    is_invalid(read_head(&mut bad_head, &mut seed, 64).expect_err("over-read in read_head"));
+
+    let mut out = [0u8; 16];
+    for prefix in [&b""[..], &b"4\r\n"[..]] {
+        let mut r = ChunkedReader::new(BogusCountReader { prefix, pos: 0, over_write: false });
+        assert_eq!(r.read(&mut out).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(r.read(&mut out).unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    // Over-reporting write, fixed-length BodyReader, and UntilEof read_to_end_limited counts.
+    let sink = TcpListener::bind("127.0.0.1:0").expect("bind sink");
+    let url = format!("https://127.0.0.1:{}/", sink.local_addr().expect("addr").port());
+    let via = |p: &'static [u8], ow| direct_client().with_tls(Arc::new(BogusTls(p, ow)));
+    is_invalid(via(b"", true).get(url.as_str()).expect_err("over-write"));
+    let mut resp = via(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n", false)
+        .get(url.as_str())
+        .expect("fixed head");
+    assert_eq!(resp.body().read(&mut out).unwrap_err().kind(), ErrorKind::InvalidData);
+    assert!(resp.body().read(&mut out).is_err());
+    let resp = via(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", false)
+        .get(url.as_str())
+        .expect("eof head");
+    is_invalid(resp.read_to_end_limited(4).expect_err("over-read before limit"));
+    drop(sink);
+
+    // Geometric growth for read_head across 32 KiB+ headers, clamped to max_header_bytes.
+    let big_head = format!("HTTP/1.1 200 OK\r\nX-Pad: {}\r\n\r\n", "a".repeat(32 * 1024));
+    let mut wire = big_head.as_bytes().to_vec();
+    wire.extend_from_slice(b"tail");
+    for (limit, expected_cap) in [(64 * 1024, 64 * 1024), (40 * 1024, 40 * 1024)] {
+        let mut cursor = wire.as_slice();
+        seed.clear();
+        let got = read_head(&mut cursor, &mut seed, limit).expect("32 KiB header");
+        assert_eq!(got, big_head.as_bytes());
+        assert_eq!(seed, b"tail");
+        assert_eq!(got.capacity(), expected_cap);
+    }
+
+    // Duplicate Host headers (case-insensitive) are rejected before dialing.
+    let decoy = TcpListener::bind("127.0.0.1:0").expect("bind decoy");
+    let d_port = decoy.local_addr().expect("addr").port();
+    decoy.set_nonblocking(true).ok();
+    let dup = Request::get(format!("http://127.0.0.1:{d_port}/"))
+        .header("Host", "a.example")
+        .header("host", "b.example");
+    let err = direct_client().send(&dup).expect_err("duplicate Host");
+    assert!(matches!(err, Error::InvalidHeader(_)), "got: {err:?}");
+    assert_eq!(decoy.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}

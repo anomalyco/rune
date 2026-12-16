@@ -440,6 +440,13 @@ impl Read for BodyReader {
                             ),
                         ))
                     }
+                    Ok(n) if n > want => {
+                        *failed = true;
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("reader reported {n} bytes for a {want}-byte body buffer"),
+                        ))
+                    }
                     Ok(n) => {
                         *remaining -= n as u64;
                         Ok(n)
@@ -460,6 +467,15 @@ pub(crate) fn write_all_retry(stream: &mut dyn Write, mut buf: &[u8]) -> Result<
                 return Err(Error::Io(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "failed to write request bytes to stream",
+                )));
+            }
+            Ok(n) if n > buf.len() => {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "writer reported {n} bytes for a {}-byte request buffer",
+                        buf.len()
+                    ),
                 )));
             }
             Ok(n) => buf = &buf[n..],
