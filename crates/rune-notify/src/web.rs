@@ -11,9 +11,9 @@
 use std::cell::{Cell, RefCell};
 
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
+use rune_core::web_promise::{JsFuture, spawn_local};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use super::web_format::{self, MAX_TRACKED_NOTIFICATIONS, WebNotificationOptions, WebTracker};
 use super::{DeliveredNotification, Notification, Permission};

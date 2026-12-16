@@ -9,10 +9,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use js_sys::{Array, Object, Promise};
+use rune_core::web_promise::{JsFuture, spawn_local};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::types::{
     AdapterInfo, AllocatorReport, Backend, Backends, CreateSurfaceError, DeviceDescriptor,
