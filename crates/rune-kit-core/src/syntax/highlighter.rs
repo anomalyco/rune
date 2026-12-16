@@ -322,7 +322,20 @@ impl fmt::Debug for Highlighter {
 /// overlapping, at most [`MAX_TOKENS`] of them.
 fn tidy(mut v: Vec<Highlight>, src: &str) -> Vec<Highlight> {
     v.retain(|(r, _)| r.start < r.end && r.end <= src.len() && src.is_char_boundary(r.start) && src.is_char_boundary(r.end));
-    v.sort_by_key(|(r, _)| r.start);
+    if !v.is_sorted_by_key(|(r, _)| r.start) {
+        let mut order: Vec<usize> = (0..v.len()).collect();
+        order.sort_unstable_by(|&a, &b| v[a].0.start.cmp(&v[b].0.start).then_with(|| a.cmp(&b)));
+        for start in 0..order.len() {
+            let mut cur = start;
+            while order[cur] != start {
+                let next = order[cur];
+                order[cur] = cur;
+                v.swap(cur, next);
+                cur = next;
+            }
+            order[cur] = cur;
+        }
+    }
     let mut last = 0;
     v.retain(|(r, _)| {
         let keep = r.start >= last;

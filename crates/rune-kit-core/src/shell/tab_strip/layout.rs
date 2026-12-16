@@ -360,7 +360,7 @@ impl<'a> TabStripCore<'a> {
         for b in &mut breaks {
             b.before = b.before.min(count);
         }
-        breaks.sort_by_key(|b| b.before);
+        group::stable_sort_by_key(&mut breaks, |b| b.before);
         // A break's length along the strip with the gaps it brings: one more gap in a horizontal
         // row; down a sidebar the tabs reach half the gap toward it and it pads the other half,
         // on each side something stands on.
