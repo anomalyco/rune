@@ -8,6 +8,101 @@ fn no_transition_sets_transition_none() {
 }
 
 #[test]
+fn uses_vector_symbols_truth_table_and_vector_shape() {
+    use rune_el::runtime_pods::titlebar::caption::uses_vector_symbols;
+
+    // Windows and non-Apple/Android Unix (e.g. Linux) with `desktop-shell` emit vector symbols.
+    assert!(uses_vector_symbols(true, true, false, false));
+    // macOS, iOS, Android, and wasm32 with `desktop-shell` (no `headless`) keep flat symbols.
+    assert!(!uses_vector_symbols(false, true, false, false));
+    // Lean builds without `desktop-shell` or `headless` keep flat symbols on every platform.
+    assert!(!uses_vector_symbols(true, false, false, false));
+    assert!(!uses_vector_symbols(false, false, false, false));
+    // `headless` and `test` always select vector symbols.
+    assert!(uses_vector_symbols(false, false, true, false));
+    assert!(uses_vector_symbols(false, false, false, true));
+
+    // Exhaustive 16-row truth table.
+    for is_win_or_unix_desktop in [false, true] {
+        for desktop_shell in [false, true] {
+            for headless in [false, true] {
+                for is_test in [false, true] {
+                    let expected = (is_win_or_unix_desktop && desktop_shell) || headless || is_test;
+                    assert_eq!(
+                        uses_vector_symbols(
+                            is_win_or_unix_desktop,
+                            desktop_shell,
+                            headless,
+                            is_test,
+                        ),
+                        expected,
+                        "desktop={is_win_or_unix_desktop} desktop_shell={desktop_shell} headless={headless} test={is_test}",
+                    );
+                }
+            }
+        }
+    }
+
+    // `rune`'s dev-dependency enables `rune-el/headless`, so `symbol_el` takes its vector branch
+    // here and attaches a `Shape` to every caption button glyph.
+    let is_win_or_unix_desktop = cfg!(any(
+        target_os = "windows",
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android"),
+        ),
+    ));
+    assert!(uses_vector_symbols(
+        is_win_or_unix_desktop,
+        cfg!(feature = "desktop-shell"),
+        true,
+        cfg!(test),
+    ));
+    for (button, maximized) in [
+        (CaptionButton::Minimize, false),
+        (CaptionButton::Maximize, false),
+        (CaptionButton::Maximize, true),
+        (CaptionButton::Close, false),
+    ] {
+        let mut rt = Runtime::new(
+            (button, maximized),
+            |&(btn, max): &(CaptionButton, bool), _: &mut Cx<(CaptionButton, bool)>| {
+                el().size(ROUND_CIRCLE, ROUND_CIRCLE).child(
+                    symbol_el(
+                        btn,
+                        max,
+                        Color::WHITE,
+                        (ROUND_CIRCLE, ROUND_CIRCLE),
+                        (1.0, 1.0),
+                    )
+                    .key("vec"),
+                )
+            },
+            (ROUND_CIRCLE, ROUND_CIRCLE),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let vec_idx = rt
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("vec"))
+            .expect("missing vector symbol node");
+        assert!(
+            rt.tree.nodes[vec_idx]
+                .vis
+                .cold
+                .get()
+                .and_then(|c| c.shape.as_ref())
+                .is_some(),
+            "{button:?} max={maximized}: vector symbol_el must carry a Shape",
+        );
+    }
+}
+
+#[test]
 fn flat_caption_symbols_match_vector_bounds_and_preserve_ink() {
     #[derive(Clone, Copy)]
     struct Case {
