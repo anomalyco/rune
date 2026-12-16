@@ -17,9 +17,7 @@ use super::analyze::Analysis;
 use super::ascii_table::{AsciiShapeTable, scan_plain_ascii};
 use super::shaped::ShapedParagraphBuilder;
 use super::spans::{FlattenedSpans, SpanInput};
-use super::unicode::{
-    is_cjk_common_char, is_cjk_script, is_neutral_script, script_to_harfrust, script_to_iso15924,
-};
+use super::unicode::script_to_harfrust;
 use super::{BidiLevel, FontMetrics, InlineBox, Variation};
 
 mod cache;
@@ -83,6 +81,8 @@ pub struct Shaper {
     face_buckets: FaceBucketCache,
     char_bytes_scratch: Vec<u32>,
     char_offsets_scratch: Vec<usize>,
+    segments_scratch: Vec<window::ItemizedSegment>,
+    box_splits_scratch: Vec<usize>,
     peak_buffer_chars: usize,
     harf_bytes_submitted: usize,
     pub ascii_fast_path: bool,
@@ -118,6 +118,8 @@ impl Shaper {
             face_buckets: FaceBucketCache::default(),
             char_bytes_scratch: Vec::new(),
             char_offsets_scratch: Vec::new(),
+            segments_scratch: Vec::new(),
+            box_splits_scratch: Vec::new(),
             peak_buffer_chars: 0,
             harf_bytes_submitted: 0,
             ascii_fast_path: true,
@@ -171,6 +173,8 @@ impl Shaper {
         self.face_buckets.clear_and_shrink();
         drop_vec(&mut self.char_bytes_scratch);
         drop_vec(&mut self.char_offsets_scratch);
+        drop_vec(&mut self.segments_scratch);
+        drop_vec(&mut self.box_splits_scratch);
         self.sync_retained_bytes();
     }
 
@@ -198,6 +202,8 @@ impl Shaper {
             + self.face_buckets.retained_bytes()
             + self.char_bytes_scratch.capacity() * std::mem::size_of::<u32>()
             + self.char_offsets_scratch.capacity() * std::mem::size_of::<usize>()
+            + self.segments_scratch.capacity() * std::mem::size_of::<window::ItemizedSegment>()
+            + self.box_splits_scratch.capacity() * std::mem::size_of::<usize>()
             + unicode_buffer_bytes
     }
 
@@ -223,16 +229,22 @@ impl Shaper {
         let char_count = analysis.char_info().len();
         self.face_buckets.begin_shape();
         self.seg_scratch.on_shape_text_start(char_count);
-        let segments = itemize_segments_in(text, 0..text.len(), analysis, flattened, inline_boxes);
+        let mut segments = std::mem::take(&mut self.segments_scratch);
+        let mut box_splits = std::mem::take(&mut self.box_splits_scratch);
+        window::itemize_segments_into(
+            text, 0..text.len(), analysis, flattened, inline_boxes, &mut box_splits, &mut segments,
+        );
         let mut grew = false;
-        for seg in segments {
+        for seg in &segments {
             let style = &flattened.styles[seg.style_index as usize];
             let _ = self.shape_segment(
                 text, analysis, flattened, style, seg.style_index,
-                seg.byte_range, seg.char_range, seg.script, seg.bidi_level,
+                seg.byte_range.clone(), seg.char_range.clone(), seg.script, seg.bidi_level,
                 collection, builder, &mut grew, true, None,
             );
         }
+        self.segments_scratch = segments;
+        self.box_splits_scratch = box_splits;
         let shrunk = self.seg_scratch.on_shape_text_end(char_count);
         if grew || shrunk || self.retained_bytes() != self.last_reported_bytes {
             self.sync_retained_bytes();
@@ -623,91 +635,6 @@ fn resolve_metrics_in(
         });
     *grew |= inserted;
     *val
-}
-
-struct ItemizedSegment {
-    byte_range: Range<usize>,
-    char_range: Range<usize>,
-    style_index: u32,
-    script: Script,
-    bidi_level: BidiLevel,
-}
-
-fn itemize_segments_in(
-    text: &str,
-    byte_range: Range<usize>,
-    analysis: &Analysis,
-    flattened: &FlattenedSpans<'_, '_>,
-    inline_boxes: &[InlineBox],
-) -> Vec<ItemizedSegment> {
-    let infos = analysis.char_info();
-    let char_count = infos.len();
-    if char_count == 0 { return Vec::new(); }
-    let has_splitting_box = inline_boxes.iter().any(|b| !b.is_transparent_overlay());
-    if analysis.is_plain_ascii && analysis.bidi_levels().is_empty() && analysis.paragraph_level().is_ltr()
-        && !flattened.has_multiple_styles && !has_splitting_box
-    {
-        let style_index = flattened.runs.first().map_or(0, |r| r.style_index);
-        return vec![ItemizedSegment {
-            byte_range, char_range: 0..char_count, style_index,
-            script: Script::from_bytes(*b"Latn"), bidi_level: BidiLevel::new(0),
-        }];
-    }
-    let slice = &text[byte_range.clone()];
-    let mut out = Vec::new();
-    let mut box_idx = 0_usize;
-    let mut chars = slice.char_indices().enumerate().peekable();
-    let (mut seg_start_c, mut seg_start_b) = (0_usize, byte_range.start);
-    while seg_start_c < char_count {
-        let start_si = flattened.char_style_index(seg_start_c);
-        let start_style = &flattened.styles[start_si as usize];
-        let start_lvl = analysis.level_at(seg_start_c);
-        let mut resolved_script = infos[seg_start_c].script;
-        let start_ch = chars.next().map(|(_, (_, ch))| ch);
-        let mut cjk_common_seen = start_ch.is_some_and(|ch| is_cjk_common_char(ch, resolved_script));
-        while box_idx < inline_boxes.len()
-            && (inline_boxes[box_idx].is_transparent_overlay() || inline_boxes[box_idx].index <= seg_start_b)
-        {
-            box_idx += 1;
-        }
-        let (end_c, end_b) = loop {
-            let Some(&(ci, (rel_bi, ch))) = chars.peek() else { break (char_count, byte_range.end) };
-            let bi = byte_range.start + rel_bi;
-            while box_idx < inline_boxes.len() && inline_boxes[box_idx].is_transparent_overlay() {
-                box_idx += 1;
-            }
-            if box_idx < inline_boxes.len() && inline_boxes[box_idx].index == bi { break (ci, bi); }
-            let si = flattened.char_style_index(ci);
-            if si != start_si && !flattened.styles[si as usize].same_shaping_as(start_style) { break (ci, bi); }
-            if analysis.level_at(ci) != start_lvl { break (ci, bi); }
-            let sc = infos[ci].script;
-            if is_cjk_common_char(ch, sc) {
-                if !is_neutral_script(resolved_script) && !is_cjk_script(resolved_script) {
-                    break (ci, bi);
-                }
-                cjk_common_seen = true;
-            } else if !is_neutral_script(sc) {
-                if cjk_common_seen && !is_cjk_script(sc) {
-                    break (ci, bi);
-                }
-                if is_neutral_script(resolved_script) {
-                    resolved_script = sc;
-                } else if sc != resolved_script {
-                    break (ci, bi);
-                }
-            }
-            chars.next();
-        };
-        let iso = if is_neutral_script(resolved_script) {
-            if cjk_common_seen { Script::from_bytes(*b"Hani") } else { Script::from_bytes(*b"Latn") }
-        } else {
-            script_to_iso15924(resolved_script)
-        };
-        out.push(ItemizedSegment { byte_range: seg_start_b..end_b, char_range: seg_start_c..end_c, style_index: start_si, script: iso, bidi_level: start_lvl });
-        seg_start_c = end_c;
-        seg_start_b = end_b;
-    }
-    out
 }
 
 fn build_harfrust_features(style: &SpanInput<'_>, out: &mut Vec<harfrust::Feature>) {
