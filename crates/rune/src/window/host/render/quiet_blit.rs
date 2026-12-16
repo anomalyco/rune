@@ -133,11 +133,30 @@ pub(super) fn ui_baseline_ready_for_unchanged_draw(
             .matches_prepared_ui_baseline(rt.upload_baseline_paint(false), rt.instances.len())
 }
 
+/// Returns `false` when `partial-damage` is disabled so callers fall back to whole-frame drawing.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(feature = "partial-damage", test))
+))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn retained_ready_for_unchanged_blit(
+    _renderer: &crate::render::Renderer,
+    _dst: &rune_gpu::Texture,
+    _surface_format: rune_gpu::TextureFormat,
+    _target_format: rune_gpu::TextureFormat,
+    _size: (u32, u32),
+    _clear: [f32; 4],
+    _now: crate::time::Instant,
+) -> bool {
+    false
+}
+
 /// Checks whether `renderer` already holds a current retained-damage texture matching `target`
 /// for an `UnchangedPresentBlit` frame (refreshing an active unfocused window's TTL so stationary
 /// `after_presented` bursts stay on the zero-alloc cached blit path without rebuilding or
 /// diffing instances).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "partial-damage", test)))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn retained_ready_for_unchanged_blit(
     renderer: &crate::render::Renderer,
@@ -254,7 +273,27 @@ pub(super) fn try_draw_empty_damage_blit_core(
     )
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+/// Returns `false` when `partial-damage` is disabled so callers fall back to whole-frame drawing.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(feature = "partial-damage", test))
+))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn try_draw_cached_retained_blit_core(
+    _renderer: &crate::render::Renderer,
+    _encoder: &mut rune_gpu::CommandEncoder,
+    _target: &rune_gpu::TextureView,
+    _surface_format: rune_gpu::TextureFormat,
+    _target_format: rune_gpu::TextureFormat,
+    _size: (u32, u32),
+    _clear: [f32; 4],
+    _require_synthetic_arm: bool,
+) -> bool {
+    false
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "partial-damage", test)))]
 #[allow(clippy::too_many_arguments)]
 fn try_draw_cached_retained_blit_core(
     renderer: &crate::render::Renderer,

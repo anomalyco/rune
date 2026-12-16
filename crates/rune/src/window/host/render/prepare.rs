@@ -554,16 +554,40 @@ pub(super) enum UnfocusedQuietArm {
     NotApplicable,
     /// Unfocused quiet-blit priming (`PrimingUnfocused`) or allocation (`Behind`) was armed on
     /// `DamageState`; skip `arm_damage_culled_with_synthetic`.
+    #[cfg_attr(
+        any(target_arch = "wasm32", not(any(feature = "partial-damage", test))),
+        allow(dead_code)
+    )]
     ArmedDirectly,
     /// Rejected due to clear, size, or policy cap; caller records whole-frame reason.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Rejected(&'static str),
 }
 
+/// Whole-frame fallback when `partial-damage` is disabled.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(feature = "partial-damage", test))
+))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_unfocused_synthetic_quiet_blit(
+    _renderer: &crate::render::Renderer,
+    _device: &rune_gpu::Device,
+    _draw: &[[u32; 4]],
+    _clear: [f32; 4],
+    _size: (u32, u32),
+    _format: rune_gpu::TextureFormat,
+    _copy_dst: bool,
+    _now: crate::time::Instant,
+) -> UnfocusedQuietArm {
+    UnfocusedQuietArm::Rejected("whole frames")
+}
+
 /// Advances unfocused `RetainedState` for an actively paced empty-damage (`synthetic_present`)
 /// frame so stationary unfocused windows can prime and execute `EmptyDamageBlitGate` while still
 /// expiring cleanly after `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`) of unfocused idle.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "partial-damage", test)))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_unfocused_synthetic_quiet_blit(
     renderer: &crate::render::Renderer,
