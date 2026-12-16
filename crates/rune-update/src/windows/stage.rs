@@ -401,7 +401,9 @@ pub(super) fn validate_and_collect_binaries(root: &Path) -> Result<Vec<PathBuf>,
             if bundle::is_reparse_or_symlink(&meta) {
                 return Err(bundle::reparse_err(&path));
             }
-            entries_seen += 1;
+            entries_seen = entries_seen
+                .checked_add(1)
+                .ok_or_else(|| "staged bundle entry count overflow".to_string())?;
             if entries_seen > bundle::MAX_BUNDLE_ENTRIES {
                 return Err(format!(
                     "bundle exceeds {} entries",
