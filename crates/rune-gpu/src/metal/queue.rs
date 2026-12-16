@@ -210,6 +210,19 @@ impl MetalQueue {
             }
             recorded.commit_pending_inits();
             recorded.commit_pending_discards();
+            for (prior_cb, prior_wait) in recorded.prior_cbs.drain(..) {
+                st.last += 1;
+                self.0.commit_pending(
+                    &mut st,
+                    Pending {
+                        value: st.last,
+                        cb: prior_cb,
+                        keep: Keep::default(),
+                        drawable: None,
+                        has_external_wait: prior_wait,
+                    },
+                );
+            }
             let (raw_cb, mut keep) = recorded.close();
             st.last += 1;
             let value = st.last;

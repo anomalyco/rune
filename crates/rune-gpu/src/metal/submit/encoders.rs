@@ -14,7 +14,7 @@ use rune_objc::metal::{
 };
 use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 
-use super::super::encode::{clear_subresource, zero_shared_subresource};
+use super::super::encode::{MAX_PASSES_PER_CB, clear_subresource, zero_shared_subresource};
 use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
 use super::{Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
@@ -390,27 +390,42 @@ impl Shared {
             return;
         }
         let mut st = self.lock();
-        if st.clears.is_none() {
+        let alloc_clears = |st: &mut State| -> bool {
             let Some(cb) = self.command_buffer() else {
-                self.fail_locked(st, "Metal could not create a command buffer");
-                return;
+                return false;
             };
             #[cfg(debug_assertions)]
             cb.set_label(Some(&NSString::from_str("rune metal lazy clears")));
             let keep = st.take_keep(8);
             st.clears = Some(Clears { cb, keep });
+            true
+        };
+        if st.clears.is_none() && !alloc_clears(&mut st) {
+            self.fail_locked(st, "Metal could not create a command buffer");
+            return;
         }
+        let mut in_cb = 0u32;
         let mut failed = false;
-        if let Some(clears) = st.clears.as_mut() {
-            for sub in iter {
-                if !clear_subresource(self, &clears.cb, texture, sub.mip, sub.layer) {
-                    failed = true;
-                    break;
+        for sub in iter {
+            if in_cb == MAX_PASSES_PER_CB {
+                if let Some(clears) = st.clears.as_mut() {
+                    clears.keep.push(texture.clone());
                 }
+                self.commit_clears(&mut st);
+                if !alloc_clears(&mut st) {
+                    self.fail_locked(st, "Metal could not create a command buffer");
+                    return;
+                }
+                in_cb = 0;
             }
-            if !failed {
-                clears.keep.push(texture.clone());
+            let Some(clears) = st.clears.as_ref() else {
+                break;
+            };
+            if !clear_subresource(self, &clears.cb, texture, sub.mip, sub.layer) {
+                failed = true;
+                break;
             }
+            in_cb += 1;
         }
         if failed {
             if let Some(Clears { cb, mut keep }) = st.clears.take() {
@@ -418,6 +433,8 @@ impl Shared {
                 keep.clear();
             }
             self.fail_locked(st, "Metal could not create a clear render encoder");
+        } else if let Some(clears) = st.clears.as_mut() {
+            clears.keep.push(texture.clone());
         }
     }
 

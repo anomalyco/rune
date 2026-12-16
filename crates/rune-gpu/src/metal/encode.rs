@@ -3,6 +3,9 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(test)]
+#[path = "encode/chunk_tests.rs"]
+mod chunk_tests;
 mod direct;
 mod shared;
 
@@ -25,6 +28,8 @@ use super::submit::Keep;
 use super::write_check::{BufferSide, Span, WriteError};
 use super::{Obj, Shared, send_sync};
 
+pub(in crate::metal) const MAX_PASSES_PER_CB: u32 = 256;
+const MAX_PRIOR_CBS: usize = 31;
 const REC_SCRATCH_TRIM_CAP: usize = 256;
 
 fn trim_scratch_vec<T>(vec: &mut Vec<T>) {
@@ -39,6 +44,12 @@ fn trim_scratch_vec<T>(vec: &mut Vec<T>) {
 pub(super) struct Rec {
     shared: Option<Arc<Shared>>,
     open: Open,
+    /// Earlier command buffers rotated out when passes reach `MAX_PASSES_PER_CB`, each paired
+    /// with whether that chunk encoded an external `MTLEvent` wait. Declared before `keep` so
+    /// implicit drop order releases command buffers before their unretained resources.
+    prior_cbs: Vec<(Obj<MTLCommandBuffer>, bool)>,
+    pub(super) passes_in_cb: u32,
+    chunk_external_wait: bool,
     pub(super) keep: Keep,
     /// Whether a pass drew into a drawable, so the buffer waits for its present.
     pub(super) drawable: bool,
@@ -102,6 +113,7 @@ super::shader::debug_stub!(MetalEncoder, MetalCommandBuffer);
 
 #[derive(Debug)]
 pub(super) struct Recorded {
+    pub(super) prior_cbs: Vec<(Obj<MTLCommandBuffer>, bool)>,
     pub(super) cb: Obj<MTLCommandBuffer>,
     pub(super) keep: Keep,
     pub(super) drawable: bool,
@@ -121,6 +133,9 @@ impl Rec {
         Self {
             shared: Some(shared),
             open: Open::Empty,
+            prior_cbs: Vec::new(),
+            passes_in_cb: 0,
+            chunk_external_wait: false,
             keep,
             drawable: false,
             has_external_wait: false,
@@ -140,6 +155,8 @@ impl Rec {
         debug_assert!(self.is_parked_empty());
         self.shared = Some(shared);
         self.open = Open::Empty;
+        self.passes_in_cb = 0;
+        self.chunk_external_wait = false;
         self.keep = keep;
         self.drawable = false;
         self.has_external_wait = false;
@@ -151,6 +168,9 @@ impl Rec {
     }
 
     fn clear_scratch_for_pool(&mut self) {
+        trim_scratch_vec(&mut self.prior_cbs);
+        self.passes_in_cb = 0;
+        self.chunk_external_wait = false;
         self.drawable = false;
         self.has_external_wait = false;
         self.dispatch_lost = false;
@@ -167,6 +187,9 @@ impl Rec {
     pub(super) fn is_parked_empty(&self) -> bool {
         self.shared.is_none()
             && matches!(self.open, Open::Empty)
+            && self.passes_in_cb == 0
+            && !self.chunk_external_wait
+            && self.prior_cbs.is_empty()
             && self.signals.is_empty()
             && self.pending_inits.is_empty()
             && self.pending_cpu_zeroes.is_empty()
@@ -174,7 +197,8 @@ impl Rec {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        self.signals.capacity() * std::mem::size_of::<(Obj<MTLEvent>, u64)>()
+        self.prior_cbs.capacity() * std::mem::size_of::<(Obj<MTLCommandBuffer>, bool)>()
+            + self.signals.capacity() * std::mem::size_of::<(Obj<MTLEvent>, u64)>()
             + self.pending_inits.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
             + self.pending_cpu_zeroes.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
             + self.pending_discards.capacity() * std::mem::size_of::<(Arc<TextureRaw>, Subresource)>()
@@ -186,6 +210,9 @@ impl Rec {
     /// and recording device loss for dispatch once the caller drops the `Rec` lock.
     pub(super) fn poison(&mut self, message: &str) {
         let prev = std::mem::replace(&mut self.open, Open::Poisoned);
+        self.prior_cbs.clear();
+        self.passes_in_cb = 0;
+        self.chunk_external_wait = false;
         if let Some(cb) = prev.close() {
             drop(cb);
             self.shared().recording.fetch_sub(1, Ordering::AcqRel);
@@ -244,6 +271,40 @@ impl Rec {
         self.cb()
     }
 
+    /// The buffer for opening a new render or compute pass: closes any open blit encoder and, once
+    /// `passes_in_cb` reaches `MAX_PASSES_PER_CB` (while `prior_cbs.len() < MAX_PRIOR_CBS`), rotates
+    /// the active buffer into `prior_cbs` and allocates a fresh one without incrementing
+    /// `Shared::recording` again.
+    pub(super) fn begin_pass_buffer(&mut self) -> Option<&MTLCommandBuffer> {
+        if let Open::Blit(..) = self.open
+            && let Some(cb) = std::mem::take(&mut self.open).close()
+        {
+            self.open = Open::Buffer(cb);
+        }
+        if self.passes_in_cb >= MAX_PASSES_PER_CB
+            && self.prior_cbs.len() < MAX_PRIOR_CBS
+            && matches!(self.open, Open::Buffer(_))
+        {
+            let Some(next_cb) = self.shared().command_buffer() else {
+                self.poison("Metal could not create a command buffer");
+                return None;
+            };
+            #[cfg(debug_assertions)]
+            {
+                let label = self.label.as_deref().unwrap_or("rune metal encoder");
+                next_cb.set_label(Some(&NSString::from_str(label)));
+            }
+            let Open::Buffer(prev_cb) = std::mem::replace(&mut self.open, Open::Buffer(next_cb))
+            else {
+                unreachable!("checked above");
+            };
+            let prev_wait = std::mem::take(&mut self.chunk_external_wait);
+            self.prior_cbs.push((prev_cb, prev_wait));
+            self.passes_in_cb = 0;
+        }
+        self.cb()
+    }
+
     pub(super) fn blit(&mut self, reason: &'static str) -> Option<&MTLBlitCommandEncoder> {
         if !matches!(self.open, Open::Blit(..)) {
             self.cb()?;
@@ -276,9 +337,13 @@ impl Drop for Rec {
     /// buffer, reading their attachments, so the buffer goes before what it used.
     fn drop(&mut self) {
         let Some(shared) = self.shared.take() else {
-            debug_assert!(matches!(self.open, Open::Empty));
+            debug_assert!(matches!(self.open, Open::Empty) && self.prior_cbs.is_empty());
+            self.prior_cbs.clear();
             return;
         };
+        self.prior_cbs.clear();
+        self.passes_in_cb = 0;
+        self.chunk_external_wait = false;
         if std::mem::take(&mut self.open).close().is_some() { shared.recording.fetch_sub(1, Ordering::AcqRel); }
         shared.recycle(std::mem::take(&mut self.keep));
     }
@@ -333,6 +398,7 @@ impl MetalEncoder {
             let Some(cb) = rec.pass_buffer() else { return };
             cb.encode_wait_for_event(&event, value);
             rec.has_external_wait = true;
+            rec.chunk_external_wait = true;
             rec.keep([Arc::new(KeptEvent(event)) as _]);
         });
     }
@@ -349,6 +415,9 @@ impl MetalEncoder {
             }
             std::mem::take(&mut rec.open).close().map(|cb| {
                 let shared = rec.shared_arc();
+                let prior_cbs = std::mem::take(&mut rec.prior_cbs);
+                rec.passes_in_cb = 0;
+                rec.chunk_external_wait = false;
                 for (event, value) in rec.signals.drain(..) {
                     cb.encode_signal_event(&event, value);
                     rec.keep.push(Arc::new(KeptEvent(event)) as _);
@@ -369,6 +438,7 @@ impl MetalEncoder {
                     std::mem::replace(&mut rec.pending_discards, shared.pool.take_pending_discards())
                 };
                 Recorded {
+                    prior_cbs,
                     cb,
                     keep: std::mem::take(&mut rec.keep),
                     drawable: rec.drawable,
@@ -398,6 +468,7 @@ impl Drop for MetalEncoder {
             return;
         };
         // Drop any unfinished buffer before recycling `keep` so Metal never reads freed attachments.
+        rec.prior_cbs.clear();
         if std::mem::take(&mut rec.open).close().is_some() {
             shared.recording.fetch_sub(1, Ordering::AcqRel);
         }
@@ -450,6 +521,7 @@ impl Recorded {
 
     /// No longer recording: submitted, or dropped unsubmitted.
     pub(super) fn close(self) -> (Obj<MTLCommandBuffer>, Keep) {
+        drop(self.prior_cbs);
         self.shared.recording.fetch_sub(1, Ordering::AcqRel);
         self.shared.pool.recycle_pending_inits(self.pending_inits);
         self.shared.pool.recycle_pending_cpu_zeroes(self.pending_cpu_zeroes);
@@ -460,8 +532,9 @@ impl Recorded {
 
 impl Drop for MetalCommandBuffer {
     fn drop(&mut self) {
-        if let Some(recorded) = self.0.get_mut().take() {
+        if let Some(mut recorded) = self.0.get_mut().take() {
             let shared = recorded.shared.clone();
+            recorded.prior_cbs.clear();
             let (cb, keep) = recorded.close();
             drop(cb);
             shared.recycle(keep);

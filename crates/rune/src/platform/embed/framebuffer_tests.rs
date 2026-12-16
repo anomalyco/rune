@@ -17,10 +17,12 @@ use crate::{Color, Cx, El, col};
 
 /// Polls Metal work to completion before and after presenting so tight test loops retire frames cleanly.
 fn draw_frame<S: 'static>(host: &mut LayerHost<S>) -> super::EmbedFrame {
-    let _ = host.core.gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
-    let frame = host.frame();
-    let _ = host.core.gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
-    frame
+    rune_objc::autoreleasepool(|| {
+        let _ = host.core.gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
+        let frame = host.frame();
+        let _ = host.core.gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
+        frame
+    })
 }
 
 #[test]

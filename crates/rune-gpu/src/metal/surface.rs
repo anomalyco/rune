@@ -450,8 +450,16 @@ impl MetalSurface {
             // blocking the AppKit main thread indefinitely if WindowServer holds all drawables.
             #[cfg(target_os = "macos")]
             {
+                let detached = layer.superlayer().is_none() && layer.delegate().is_none();
                 layer.set_allows_next_drawable_timeout(true);
-                layer.set_display_sync_enabled(!matches!(config.present_mode, crate::types::PresentMode::Immediate | crate::types::PresentMode::AutoNoVsync));
+                layer.set_display_sync_enabled(
+                    !detached
+                        && !matches!(
+                            config.present_mode,
+                            crate::types::PresentMode::Immediate
+                                | crate::types::PresentMode::AutoNoVsync
+                        ),
+                );
             }
             (prev_shared, prev_configured)
         };
