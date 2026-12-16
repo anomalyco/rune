@@ -28,6 +28,7 @@ members = [
     "crates/rune-text",
     "crates/rune-transfer",
     "crates/rune-unicode",
+    "crates/rune-unix",
     "crates/rune-update",
     "crates/rune-ref",
     "crates/rune-justify",
@@ -198,6 +199,7 @@ rune-taffy = { path = "crates/rune-taffy" }
 rune-text = { path = "crates/rune-text", default-features = false, features = ["text-full"] }
 rune-transfer = { path = "crates/rune-transfer", default-features = false }
 rune-unicode = { path = "crates/rune-unicode" }
+rune-unix = { path = "crates/rune-unix" }
 rune-update = { path = "crates/rune-update", default-features = false }
 rune-webp = { path = "crates/rune-webp" }
 rune-win32 = { path = "crates/rune-win32" }
