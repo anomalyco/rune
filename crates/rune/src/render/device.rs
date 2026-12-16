@@ -62,9 +62,6 @@ pub struct Gpu {
     /// Monotonic policy epoch active when this device was created (`crate::gpu::selector::policy_epoch`).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) policy_epoch: u64,
-    /// Monotonic frame counter for periodic non-blocking encoder polling (`EncoderPoll::Periodic`).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) encoder_poll_counter: std::sync::atomic::AtomicU32,
 }
 
 /// Latched process-wide once a Linux direct-driver Vulkan instance fails to serve a device or
