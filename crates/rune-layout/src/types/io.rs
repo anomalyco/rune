@@ -161,6 +161,11 @@ impl OofCandidates {
     }
 
     #[inline(always)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |v| v.capacity() * core::mem::size_of::<OofCandidate>())
+    }
+
+    #[inline(always)]
     pub fn as_slice(&self) -> &[OofCandidate] {
         self.0.as_deref().unwrap_or(&[])
     }

@@ -1,5 +1,5 @@
-//! Compact 56-byte inline layout cache with 9-slot second-chance clock replacement and
-//! parent-size axis masking.
+//! Compact 56-byte inline layout cache with 9-bucket direct-mapped placement (dynamic inline `m0`
+//! plus 8-slot overflow) and parent-size axis masking.
 
 mod key;
 mod pool;
@@ -9,7 +9,7 @@ use crate::types::{
     Baselines, ClearState, CollapsibleMarginSet, LayoutInput, LayoutOutput, NodeId, RunMode,
 };
 
-use key::{CacheKey, cache_mode};
+use key::{CacheKey, cache_mode, compute_cache_slot};
 pub use pool::CacheOverflowPool;
 pub(crate) use pool::ParkedColdFinal;
 use pool::{ColdFinalOutput, CompactMeasureEntry};
@@ -22,12 +22,10 @@ const OVERFLOW_MEASURES: usize = CACHE_SIZE - INLINE_MEASURES;
 pub const NO_OVERFLOW: u32 = u32::MAX;
 
 const MEASURE_MASK_BITS: u32 = (1 << CACHE_SIZE) - 1;
-const INLINE_MEASURE_MASK: u32 = (1 << INLINE_MEASURES) - 1;
-const OVERFLOW_MEASURE_MASK: u32 = MEASURE_MASK_BITS & !INLINE_MEASURE_MASK;
 const FINAL_VALID_BIT: u32 = 1 << 9;
 const VALID_BITS_MASK: u32 = MEASURE_MASK_BITS | FINAL_VALID_BIT;
-const RECENT_SHIFT: u32 = 10;
-const NEXT_SHIFT: u32 = 19;
+const M0_BUCKET_SHIFT: u32 = 10;
+const M0_BUCKET_MASK: u32 = 0xF << M0_BUCKET_SHIFT;
 const MODE_SHIFT: u32 = 23;
 const M0_DEF_SHIFT: u32 = 26;
 const FINAL_OVERFLOW_BR_EQ_SIZE_BIT: u32 = 1 << 28;
@@ -89,11 +87,24 @@ impl CompactCache {
             | (((kd_def & 0b11) as u32) << FINAL_DEF_SHIFT);
     }
     #[inline(always)]
-    fn next_measure_entry(&self) -> u8 { ((self.final_entry.meta >> NEXT_SHIFT) & 0xF) as u8 }
+    fn m0_bucket(&self) -> usize {
+        ((self.final_entry.meta >> M0_BUCKET_SHIFT) & 0xF) as usize
+    }
     #[inline(always)]
-    fn set_next_measure_entry(&mut self, next: u8) {
-        self.final_entry.meta =
-            (self.final_entry.meta & !(0xF << NEXT_SHIFT)) | (((next & 0xF) as u32) << NEXT_SHIFT);
+    fn set_m0_bucket(&mut self, bucket: usize) {
+        debug_assert!(bucket < CACHE_SIZE);
+        self.final_entry.meta = (self.final_entry.meta & !M0_BUCKET_MASK)
+            | (((bucket as u32) & 0xF) << M0_BUCKET_SHIFT);
+    }
+    #[inline(always)]
+    fn overflow_index(bucket: usize, m0_b: usize) -> usize {
+        debug_assert!(bucket < CACHE_SIZE && m0_b < CACHE_SIZE && bucket != m0_b);
+        if bucket < m0_b { bucket } else { bucket - 1 }
+    }
+    #[inline(always)]
+    fn overflow_measure_bits(&self) -> u32 {
+        let m = self.final_entry.meta & MEASURE_MASK_BITS;
+        if m == 0 { 0 } else { m & !(1u32 << self.m0_bucket()) }
     }
     #[inline(always)]
     fn mode(&self) -> u8 { ((self.final_entry.meta >> MODE_SHIFT) & 0x7) as u8 }
@@ -126,11 +137,13 @@ impl CompactCache {
         if (meta & VALID_BITS_MASK) == 0 || self.mode() != cache_mode(input) {
             return None;
         }
-        let key = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h);
         match input.run_mode {
             RunMode::PerformLayout => {
-                if (meta & FINAL_VALID_BIT) == 0
-                    || self.final_entry.kd_available_space != key.kd_available_space
+                if (meta & FINAL_VALID_BIT) == 0 {
+                    return None;
+                }
+                let key = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h);
+                if self.final_entry.kd_available_space != key.kd_available_space
                     || self.final_entry.parent_size != key.parent_size
                     || self.final_kd_def() != key.kd_def
                 {
@@ -166,45 +179,32 @@ impl CompactCache {
                 Some(out)
             }
             RunMode::ComputeSize => {
-                let measure_mask = meta & MEASURE_MASK_BITS;
-                if measure_mask == 0 {
+                let bucket = compute_cache_slot(input.known_dimensions, input.available_space);
+                if (meta & (1u32 << bucket)) == 0 {
                     return None;
                 }
-                if (measure_mask & 1) != 0 {
-                    let e = &self.m0;
-                    if e.kd_available_space == key.kd_available_space
-                        && self.m0_kd_def() == key.kd_def
-                        && CacheKey::parent_size_values(e.parent_size)
-                            == CacheKey::parent_size_values(key.parent_size)
-                        && CacheKey::size_is_valid_for(e.parent_size, key.parent_size)
-                    {
-                        self.final_entry.meta |= 1 << RECENT_SHIFT;
-                        return Some(LayoutOutput::from_outer_size(e.size));
+                let key = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h);
+                let m0_b = self.m0_bucket();
+                let (e, kd_def) = if bucket == m0_b {
+                    (&self.m0, self.m0_kd_def())
+                } else {
+                    if overflow == NO_OVERFLOW {
+                        return None;
                     }
+                    let ov = &pool.entries[overflow as usize];
+                    let ov_idx = Self::overflow_index(bucket, m0_b);
+                    (&ov.measures[ov_idx], ((ov.kd_defs >> (ov_idx * 2)) & 0b11) as u8)
+                };
+                if e.kd_available_space == key.kd_available_space
+                    && kd_def == key.kd_def
+                    && CacheKey::parent_size_values(e.parent_size)
+                        == CacheKey::parent_size_values(key.parent_size)
+                    && CacheKey::size_is_valid_for(e.parent_size, key.parent_size)
+                {
+                    Some(LayoutOutput::from_outer_size(e.size))
+                } else {
+                    None
                 }
-                if overflow == NO_OVERFLOW {
-                    return None;
-                }
-                let ov = &pool.entries[overflow as usize];
-                for index in INLINE_MEASURES..CACHE_SIZE {
-                    if (measure_mask & (1 << index)) == 0 {
-                        continue;
-                    }
-                    let ov_idx = index - INLINE_MEASURES;
-                    let e = &ov.measures[ov_idx];
-                    let kd_def = ((ov.kd_defs >> (ov_idx * 2)) & 0b11) as u8;
-                    if e.kd_available_space == key.kd_available_space
-                        && kd_def == key.kd_def
-                        && CacheKey::parent_size_values(e.parent_size)
-                            == CacheKey::parent_size_values(key.parent_size)
-                        && CacheKey::size_is_valid_for(e.parent_size, key.parent_size)
-                    {
-                        let size = e.size;
-                        self.final_entry.meta |= 1 << (RECENT_SHIFT + index as u32);
-                        return Some(LayoutOutput::from_outer_size(size));
-                    }
-                }
-                None
             }
             RunMode::PerformHiddenLayout => None,
         }
@@ -282,7 +282,7 @@ impl CompactCache {
                     });
                 } else if *overflow != NO_OVERFLOW {
                     pool.entries[*overflow as usize].cold_final = None;
-                    if (self.final_entry.meta & OVERFLOW_MEASURE_MASK) == 0 {
+                    if self.overflow_measure_bits() == 0 {
                         pool.release(overflow);
                     }
                 }
@@ -294,54 +294,15 @@ impl CompactCache {
                 {
                     return;
                 }
-                let measure_mask = self.final_entry.meta & MEASURE_MASK_BITS;
-                if measure_mask != 0 {
-                    if (measure_mask & 1) != 0
-                        && self.m0.kd_available_space == key.kd_available_space
-                        && self.m0.parent_size == key.parent_size
-                        && self.m0_kd_def() == key.kd_def
-                    {
-                        self.m0.size = layout_output.size;
-                        self.final_entry.meta |= 1 << RECENT_SHIFT;
-                        return;
-                    }
-                    if *overflow != NO_OVERFLOW {
-                        let ov = &mut pool.entries[*overflow as usize];
-                        for index in INLINE_MEASURES..CACHE_SIZE {
-                            if (measure_mask & (1 << index)) == 0 {
-                                continue;
-                            }
-                            let ov_idx = index - INLINE_MEASURES;
-                            let e = &mut ov.measures[ov_idx];
-                            let kd_def = ((ov.kd_defs >> (ov_idx * 2)) & 0b11) as u8;
-                            if e.kd_available_space == key.kd_available_space
-                                && e.parent_size == key.parent_size
-                                && kd_def == key.kd_def
-                            {
-                                e.size = layout_output.size;
-                                self.final_entry.meta |= 1 << (RECENT_SHIFT + index as u32);
-                                return;
-                            }
-                        }
-                    }
-                }
-                let mut next = self.next_measure_entry();
-                while (self.final_entry.meta & (1 << (RECENT_SHIFT + next as u32))) != 0 {
-                    self.final_entry.meta &= !(1 << (RECENT_SHIFT + next as u32));
-                    next += 1;
-                    if next == CACHE_SIZE as u8 {
-                        next = 0;
-                    }
-                }
-                let entry_index = next as usize;
-                self.final_entry.meta |=
-                    (1 << entry_index) | (1 << (RECENT_SHIFT + entry_index as u32));
+                let bucket = compute_cache_slot(input.known_dimensions, input.available_space);
                 let new_entry = CompactMeasureEntry {
                     kd_available_space: key.kd_available_space,
                     parent_size: key.parent_size,
                     size: layout_output.size,
                 };
-                if entry_index == 0 {
+                let measure_mask = self.final_entry.meta & MEASURE_MASK_BITS;
+                if measure_mask == 0 || bucket == self.m0_bucket() {
+                    self.set_m0_bucket(bucket);
                     self.set_m0_kd_def(key.kd_def);
                     self.m0 = new_entry;
                 } else {
@@ -349,17 +310,13 @@ impl CompactCache {
                         *overflow = pool.alloc();
                     }
                     let ov = &mut pool.entries[*overflow as usize];
-                    let ov_idx = entry_index - INLINE_MEASURES;
+                    let ov_idx = Self::overflow_index(bucket, self.m0_bucket());
                     let shift = ov_idx * 2;
                     ov.kd_defs = (ov.kd_defs & !(0b11u16 << shift))
                         | (((key.kd_def & 0b11) as u16) << shift);
                     ov.measures[ov_idx] = new_entry;
                 }
-                next += 1;
-                if next == CACHE_SIZE as u8 {
-                    next = 0;
-                }
-                self.set_next_measure_entry(next);
+                self.final_entry.meta |= 1u32 << bucket;
             }
             RunMode::PerformHiddenLayout => {}
         }
@@ -371,6 +328,7 @@ impl CompactCache {
             pool.release(overflow);
         }
         if (self.final_entry.meta & VALID_BITS_MASK) == 0 {
+            debug_assert_eq!(self.m0_bucket(), 0);
             return ClearState::AlreadyEmpty;
         }
         self.final_entry.meta &= 0x7 << MODE_SHIFT;
@@ -383,9 +341,8 @@ impl CompactCache {
         overflow: &mut u32,
         pool: &mut CacheOverflowPool,
     ) {
+        self.final_entry.meta &= !(MEASURE_MASK_BITS | M0_BUCKET_MASK);
         self.strip_overflow_measures(overflow, pool);
-        self.final_entry.meta &= !(INLINE_MEASURE_MASK | (INLINE_MEASURE_MASK << RECENT_SHIFT));
-        self.set_next_measure_entry(0);
         self.final_entry.parent_size = 0;
     }
 
@@ -395,9 +352,13 @@ impl CompactCache {
         if idx == NO_OVERFLOW {
             return;
         }
-        self.final_entry.meta &= !(OVERFLOW_MEASURE_MASK | (OVERFLOW_MEASURE_MASK << RECENT_SHIFT));
-        let next = if (self.final_entry.meta & INLINE_MEASURE_MASK) != 0 { 1 } else { 0 };
-        self.set_next_measure_entry(next);
+        let m = self.final_entry.meta & MEASURE_MASK_BITS;
+        if m != 0 {
+            let keep = 1u32 << self.m0_bucket();
+            self.final_entry.meta = (self.final_entry.meta & !MEASURE_MASK_BITS) | (m & keep);
+        } else {
+            self.final_entry.meta &= !M0_BUCKET_MASK;
+        }
         let ov = &mut pool.entries[idx as usize];
         ov.kd_defs = 0;
         if ov.cold_final.is_none() {
@@ -430,7 +391,7 @@ impl CompactCache {
         if !all_valid {
             self.final_entry.meta &= !FINAL_VALID_BIT;
             pool.entries[idx as usize].cold_final = None;
-            if (self.final_entry.meta & OVERFLOW_MEASURE_MASK) == 0 {
+            if self.overflow_measure_bits() == 0 {
                 pool.release(overflow);
             }
         }

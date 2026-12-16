@@ -2,7 +2,7 @@
 //! cold final-layout payloads.
 
 use crate::geom::{Point, Size};
-use crate::types::{CollapsibleMarginSet, OofCandidate, OofCandidates};
+use crate::types::{CollapsibleMarginSet, OofCandidates};
 
 use super::{NO_OVERFLOW, OVERFLOW_MEASURES};
 
@@ -204,15 +204,260 @@ impl CacheOverflowPool {
             .entries
             .iter()
             .filter_map(|ov| ov.cold_final.as_ref())
-            .map(|c| {
-                let slice = c.oof_candidates.as_slice();
-                if slice.is_empty() {
-                    0
-                } else {
-                    core::mem::size_of::<Vec<OofCandidate>>() + core::mem::size_of_val(slice)
-                }
-            })
+            .map(|c| c.oof_candidates.heap_bytes())
             .sum();
         entries_bytes + free_bytes + oof_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::CompactCache;
+    use super::super::key::compute_cache_slot;
+    use super::*;
+    use crate::geom::{AvailableSpace, Line, Rect};
+    use crate::types::{
+        AxisStaticPosition, Baselines, LayoutInput, LayoutOutput, NodeId, OofCandidate, Position,
+        RequestedAxis, RunMode, SizingMode,
+    };
+
+    fn bucket_input(bucket: usize) -> LayoutInput {
+        use AvailableSpace::{Definite, MaxContent, MinContent};
+        let (kd, avs) = match bucket {
+            0 => (Size::new(Some(100.0), Some(50.0)), Size::new(Definite(100.0), Definite(50.0))),
+            1 => (Size::new(Some(100.0), None), Size::new(Definite(100.0), MaxContent)),
+            2 => (Size::new(Some(100.0), None), Size::new(Definite(100.0), MinContent)),
+            3 => (Size::new(None, Some(50.0)), Size::new(Definite(100.0), Definite(50.0))),
+            4 => (Size::new(None, Some(50.0)), Size::new(MinContent, Definite(50.0))),
+            5 => (Size::NONE, Size::new(MaxContent, MaxContent)),
+            6 => (Size::NONE, Size::new(Definite(100.0), MaxContent)),
+            7 => (Size::NONE, Size::new(MinContent, MaxContent)),
+            8 => (Size::NONE, Size::new(Definite(100.0), MinContent)),
+            _ => unreachable!("bucket out of range"),
+        };
+        LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: SizingMode::ContentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: kd,
+            known_dimensions_are_definite: Size::new(bucket % 2 == 1, bucket % 3 == 1),
+            parent_size: Size::NONE,
+            available_space: avs,
+            vertical_margins_are_collapsible: Line::FALSE,
+        }
+    }
+
+    fn final_input() -> LayoutInput {
+        LayoutInput {
+            run_mode: RunMode::PerformLayout,
+            sizing_mode: SizingMode::ContentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: Size::new(Some(50.0), Some(20.0)),
+            known_dimensions_are_definite: Size::new(true, true),
+            parent_size: Size::NONE,
+            available_space: Size::MAX_CONTENT,
+            vertical_margins_are_collapsible: Line::FALSE,
+        }
+    }
+
+    fn sample_oof(node: u64) -> OofCandidate {
+        OofCandidate {
+            node: NodeId::new(node),
+            order: 0,
+            position: Position::Absolute,
+            static_position: Point::new(AxisStaticPosition::default(), AxisStaticPosition::default()),
+        }
+    }
+
+    #[test]
+    fn compute_cache_slot_partitions_all_inputs() {
+        use AvailableSpace::{Definite, MaxContent, MinContent};
+        let kds = [None, Some(10.0)];
+        let avs = [Definite(10.0), MinContent, MaxContent];
+        let mut counts = [0usize; 9];
+        for kw in kds {
+            for kh in kds {
+                for aw in avs {
+                    for ah in avs {
+                        let slot = compute_cache_slot(Size::new(kw, kh), Size::new(aw, ah));
+                        counts[slot] += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(counts, [9, 6, 3, 6, 3, 2, 2, 3, 2]);
+        for b in 0..9 {
+            let inp = bucket_input(b);
+            assert_eq!(compute_cache_slot(inp.known_dimensions, inp.available_space), b);
+        }
+    }
+
+    #[test]
+    fn all_nine_buckets_coexist_and_strip_preserves_nonzero_m0() {
+        for first in 0..9 {
+            let mut pool = CacheOverflowPool::new();
+            let mut cache = CompactCache::new();
+            let mut ov = NO_OVERFLOW;
+
+            let first_in = bucket_input(first);
+            let first_sz = Size::new(first as f32 + 1.0, 10.0);
+            cache.store(&mut ov, &mut pool, &first_in, LayoutOutput::from_outer_size(first_sz));
+            assert_eq!(ov, NO_OVERFLOW);
+            assert_eq!(cache.m0_bucket(), first);
+
+            for b in 0..9 {
+                if b == first {
+                    continue;
+                }
+                let inp = bucket_input(b);
+                cache.store(
+                    &mut ov,
+                    &mut pool,
+                    &inp,
+                    LayoutOutput::from_outer_size(Size::new(b as f32 + 1.0, 10.0)),
+                );
+            }
+            assert_ne!(ov, NO_OVERFLOW);
+            assert_eq!(pool.live_count(), 1);
+
+            for b in 0..9 {
+                let mut inp = bucket_input(b);
+                let hit = cache.get(ov, &pool, &inp).expect("bucket hit");
+                assert_eq!(hit.size, Size::new(b as f32 + 1.0, 10.0));
+                if inp.known_dimensions.width.is_some() {
+                    inp.known_dimensions_are_definite.width = !inp.known_dimensions_are_definite.width;
+                    assert!(cache.get(ov, &pool, &inp).is_none());
+                    inp.known_dimensions_are_definite.width = !inp.known_dimensions_are_definite.width;
+                }
+                if inp.known_dimensions.height.is_some() {
+                    inp.known_dimensions_are_definite.height =
+                        !inp.known_dimensions_are_definite.height;
+                    assert!(cache.get(ov, &pool, &inp).is_none());
+                }
+            }
+
+            cache.strip_overflow_measures(&mut ov, &mut pool);
+            assert_eq!(ov, NO_OVERFLOW);
+            assert_eq!(pool.live_count(), 0);
+            assert_eq!(cache.m0_bucket(), first);
+            assert_eq!(cache.get(ov, &pool, &first_in).expect("m0 retained").size, first_sz);
+            for b in 0..9 {
+                if b != first {
+                    assert!(cache.get(ov, &pool, &bucket_input(b)).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_release_and_style_restore_respect_dynamic_m0() {
+        let mut pool = CacheOverflowPool::new();
+        let mut cache = CompactCache::new();
+        let mut ov = NO_OVERFLOW;
+        let b5 = bucket_input(5);
+        let b0 = bucket_input(0);
+        let fin = final_input();
+        let cold_out = LayoutOutput::from_sizes_and_baselines(
+            Size::new(50.0, 20.0),
+            Rect { left: -4.0, top: 0.0, right: 50.0, bottom: 20.0 },
+            Baselines::from_first(Some(12.0)),
+        );
+        let inline_out = LayoutOutput::from_sizes_and_baselines(
+            Size::new(50.0, 20.0),
+            Rect::ZERO,
+            Baselines::from_first(Some(12.0)),
+        );
+
+        // m0 = bucket 5 + cold_final (no overflow measures): dropping cold_final must release ov.
+        cache.store(&mut ov, &mut pool, &b5, LayoutOutput::from_outer_size(Size::new(6.0, 1.0)));
+        cache.store(&mut ov, &mut pool, &fin, cold_out.clone());
+        assert_ne!(ov, NO_OVERFLOW);
+        cache.strip_overflow_measures(&mut ov, &mut pool);
+        assert_ne!(ov, NO_OVERFLOW);
+        assert!(cache.get(ov, &pool, &b5).is_some());
+        cache.store(&mut ov, &mut pool, &fin, inline_out.clone());
+        assert_eq!(ov, NO_OVERFLOW);
+
+        // m0 = bucket 5 + bucket 0 in overflow: remap failure must keep ov for bucket 0.
+        cache.store(&mut ov, &mut pool, &b0, LayoutOutput::from_outer_size(Size::new(1.0, 1.0)));
+        let mut oof_out = inline_out.clone();
+        oof_out.oof_candidates.push(sample_oof(1));
+        cache.store(&mut ov, &mut pool, &fin, oof_out.clone());
+        cache.remap_oof_candidates(&mut ov, &mut pool, &[0, u32::MAX], u32::MAX);
+        assert_ne!(ov, NO_OVERFLOW);
+        assert!(cache.get(ov, &pool, &fin).is_none());
+        assert!(cache.get(ov, &pool, &b0).is_some());
+        assert!(cache.get(ov, &pool, &b5).is_some());
+
+        // invalidate_for_style_restore keeps FINAL_VALID_BIT, resets parent_size & m0_bucket, and
+        // releases ov when no cold_final remains.
+        cache.store(&mut ov, &mut pool, &fin, inline_out);
+        cache.invalidate_for_style_restore(&mut ov, &mut pool);
+        assert_eq!(ov, NO_OVERFLOW);
+        assert!(!cache.is_empty());
+        assert_eq!(cache.final_first_baseline(), Some(12.0));
+        assert_eq!(cache.m0_bucket(), 0);
+        assert!(cache.get(ov, &pool, &fin).is_none());
+        assert!(cache.get(ov, &pool, &b5).is_none());
+        assert!(cache.get(ov, &pool, &b0).is_none());
+
+        // With cold_final present, invalidate_for_style_restore retains ov while dropping measures.
+        cache.store(&mut ov, &mut pool, &b5, LayoutOutput::from_outer_size(Size::new(6.0, 1.0)));
+        cache.store(&mut ov, &mut pool, &fin, cold_out);
+        cache.invalidate_for_style_restore(&mut ov, &mut pool);
+        assert_ne!(ov, NO_OVERFLOW);
+        assert_eq!(pool.entries[ov as usize].kd_defs, 0);
+        assert_eq!(cache.m0_bucket(), 0);
+        assert!(!cache.is_empty());
+        assert!(cache.get(ov, &pool, &b5).is_none());
+        assert!(cache.get(ov, &pool, &fin).is_none());
+
+        // Remap failure with only m0 = bucket 5 (no overflow measure) releases ov.
+        cache.clear(&mut ov, &mut pool);
+        cache.store(&mut ov, &mut pool, &b5, LayoutOutput::from_outer_size(Size::new(6.0, 1.0)));
+        cache.store(&mut ov, &mut pool, &fin, oof_out);
+        cache.remap_oof_candidates(&mut ov, &mut pool, &[0, u32::MAX], u32::MAX);
+        assert_eq!(ov, NO_OVERFLOW);
+        assert!(cache.get(ov, &pool, &b5).is_some());
+    }
+
+    #[test]
+    fn overflow_pool_heap_bytes_counts_oof_vec_capacity_without_inline_header() {
+        let mut pool = CacheOverflowPool::new();
+        assert_eq!(pool.heap_bytes(), 0);
+
+        let cand = sample_oof(7);
+        let mut oof = OofCandidates::new();
+        let mut ref_vec = Vec::new();
+        for _ in 0..3 {
+            oof.push(cand);
+            ref_vec.push(cand);
+        }
+        let mut out = LayoutOutput::from_outer_size(Size::new(50.0, 20.0));
+        out.oof_candidates = oof;
+
+        let mut cache = CompactCache::new();
+        let mut ov = NO_OVERFLOW;
+        cache.store(&mut ov, &mut pool, &final_input(), out);
+        assert_ne!(ov, NO_OVERFLOW);
+
+        let expected_entries = pool.entries.capacity() * core::mem::size_of::<CacheOverflow>();
+        let expected_free = pool.free.capacity() * core::mem::size_of::<u32>();
+        let expected_oof = ref_vec.capacity() * core::mem::size_of::<OofCandidate>();
+        assert_eq!(
+            pool.entries[ov as usize]
+                .cold_final
+                .as_ref()
+                .expect("cold final")
+                .oof_candidates
+                .heap_bytes(),
+            expected_oof,
+        );
+        assert_eq!(pool.heap_bytes(), expected_entries + expected_free + expected_oof);
+        let naive_with_header = expected_entries
+            + expected_free
+            + core::mem::size_of::<Vec<OofCandidate>>()
+            + 3 * core::mem::size_of::<OofCandidate>();
+        assert_ne!(pool.heap_bytes(), naive_with_header);
     }
 }
