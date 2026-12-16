@@ -576,3 +576,64 @@ fn format_chunk_filename_handles_short_and_utf8_hashes() {
     );
     assert_eq!(format_chunk_filename("alpha", "🦀🦀🦀🦀", None), "alpha.🦀🦀🦀🦀.wasm");
 }
+
+#[test]
+fn attach_relocs_rejects_unmapped_code_and_data_relocs() {
+    fn build(
+        with_sections: bool,
+        code_relocs: Option<&[(u8, u32, u32, Option<i32>)]>,
+        data_relocs: Option<&[(u8, u32, u32, Option<i32>)]>,
+    ) -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        if with_sections {
+            write_section(1, &[0x01, 0x60, 0x00, 0x01, 0x7F], &mut wasm);
+            write_section(3, &[0x02, 0x00, 0x00], &mut wasm);
+            write_section(5, &[0x01, 0x00, 0x01], &mut wasm);
+            // count (0), body0 len (1), body0 (2..6), body1 len (6), body1 (7..11).
+            write_section(
+                10,
+                &[0x02, 0x04, 0x00, 0x41, 0x00, 0x0B, 0x04, 0x00, 0x41, 0x01, 0x0B],
+                &mut wasm,
+            );
+            // count (0), active mem0 i32.const 16 end len=4 (1..6), payload (6..10).
+            write_section(11, &[0x01, 0x00, 0x41, 0x10, 0x0B, 0x04, 0, 0, 0, 0], &mut wasm);
+        }
+        if let Some(entries) = code_relocs {
+            write_custom_section("reloc.CODE", &encode_reloc_section(3, entries), &mut wasm);
+        }
+        if let Some(entries) = data_relocs {
+            write_custom_section("reloc.DATA", &encode_reloc_section(4, entries), &mut wasm);
+        }
+        Validator::new().validate_all(&wasm).expect("valid reloc fixture");
+        wasm
+    }
+
+    parse_wasm_module(&build(true, Some(&[(8, 2, 0, Some(0))]), Some(&[(2, 6, 0, None)])))
+        .expect("in-bounds relocs");
+    parse_wasm_module(&build(false, Some(&[]), Some(&[]))).expect("empty relocs without sections");
+
+    for off in [0u32, 1, 6, 11, 100] {
+        let err = parse_wasm_module(&build(true, Some(&[(8, off, 0, Some(0))]), None)).unwrap_err();
+        assert!(
+            err.message.contains("outside any function body"),
+            "code off {off}: {}",
+            err.message
+        );
+    }
+    assert!(parse_wasm_module(&build(true, Some(&[(8, u32::MAX, 0, Some(0))]), None)).is_err());
+
+    for off in [0u32, 1, 3, 5, 10, 100] {
+        let err = parse_wasm_module(&build(true, None, Some(&[(2, off, 0, None)]))).unwrap_err();
+        assert!(
+            err.message.contains("outside any data segment payload"),
+            "data off {off}: {}",
+            err.message
+        );
+    }
+    assert!(parse_wasm_module(&build(true, None, Some(&[(2, u32::MAX, 0, None)]))).is_err());
+
+    let no_code = parse_wasm_module(&build(false, Some(&[(8, 0, 0, Some(0))]), None)).unwrap_err();
+    assert!(no_code.message.contains("outside any function body"), "{}", no_code.message);
+    let no_data = parse_wasm_module(&build(false, None, Some(&[(2, 0, 0, None)]))).unwrap_err();
+    assert!(no_data.message.contains("outside any data segment payload"), "{}", no_data.message);
+}
