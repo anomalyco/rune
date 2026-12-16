@@ -31,7 +31,9 @@ use super::super::state::WaylandState;
 
 use super::configure::{
     ActiveTouches, ConfigureOutcome, ConfirmedConfigure, PendingConfigure, XdgDecorationMode,
-    evaluate_configure, opaque_region_rects,
+    XdgSizeConstraintOp, XdgSizeConstraints, clamp_u32_to_xdg_i32, clamp_xdg_extent,
+    commit_pending_configure, opaque_region_rects, plan_xdg_size_constraint_ops,
+    resolve_xdg_size_constraints, xdg_window_geometry,
 };
 
 /// Snapshot of an entered pointer's identity and latest serials needed by window requests.
@@ -181,8 +183,8 @@ impl WaylandWindowState {
         }
         let region = self.compositor.create_region(&self.qh, ());
         let (rects, count) = opaque_region_rects(
-            self.size.width as i32,
-            self.size.height as i32,
+            clamp_u32_to_xdg_i32(self.size.width),
+            clamp_u32_to_xdg_i32(self.size.height),
             self.effective_corner_radius(),
         );
         for &(x, y, w, h) in &rects[..count] {
@@ -192,70 +194,66 @@ impl WaylandWindowState {
         region.destroy();
     }
 
+    pub(crate) fn resolved_size_constraints(&self) -> XdgSizeConstraints {
+        resolve_xdg_size_constraints(
+            self.resizable,
+            self.size,
+            self.min_inner_size,
+            self.max_inner_size,
+        )
+    }
+
     pub(crate) fn apply_size_constraints(&self) {
-        let (min_w, min_h) = if self.resizable {
-            self.min_inner_size.map_or((1, 1), |s| (s.width.max(1) as i32, s.height.max(1) as i32))
-        } else {
-            (self.size.width as i32, self.size.height as i32)
-        };
-        let (max_w, max_h) = if self.resizable {
-            self.max_inner_size.map_or((0, 0), |s| (s.width as i32, s.height as i32))
-        } else {
-            (self.size.width as i32, self.size.height as i32)
-        };
-        self.xdg_toplevel.set_min_size(min_w, min_h);
-        self.xdg_toplevel.set_max_size(max_w, max_h);
+        self.apply_size_constraints_from(None);
+    }
+
+    pub(crate) fn apply_size_constraints_from(
+        &self,
+        prev: Option<XdgSizeConstraints>,
+    ) -> (XdgSizeConstraints, bool) {
+        let next = self.resolved_size_constraints();
+        let (ops, count) = plan_xdg_size_constraint_ops(prev, next);
+        for &op in &ops[..count] {
+            match op {
+                XdgSizeConstraintOp::Min(w, h) => self.xdg_toplevel.set_min_size(w, h),
+                XdgSizeConstraintOp::Max(w, h) => self.xdg_toplevel.set_max_size(w, h),
+            }
+        }
+        (next, count > 0)
+    }
+
+    pub(crate) fn apply_window_geometry(&self) {
+        let w = clamp_u32_to_xdg_i32(self.size.width);
+        let h = clamp_u32_to_xdg_i32(self.size.height);
+        if let Some((x, y, w, h)) = xdg_window_geometry(self.initial_configure_done, 0, 0, w, h) {
+            self.xdg_surface.set_window_geometry(x, y, w, h);
+        }
     }
 
     pub(crate) fn apply_viewport(&self) {
         if let Some(vp) = self.viewport.as_ref() {
-            vp.set_destination(self.size.width.max(1) as i32, self.size.height.max(1) as i32);
+            vp.set_destination(
+                clamp_xdg_extent(self.size.width) as i32,
+                clamp_xdg_extent(self.size.height) as i32,
+            );
         } else if self.wl_surface.version() >= 3 {
             self.wl_surface.set_buffer_scale(self.scale_factor.round().max(1.0) as i32);
         }
     }
 
     pub(crate) fn apply_configure(&mut self) -> ConfigureOutcome {
-        let pending = self.pending_configure;
-        let next = ConfirmedConfigure {
-            states: pending.states,
-            decoration_mode: pending.decoration_mode,
-            capabilities: pending.capabilities,
-            has_capabilities: pending.has_capabilities,
-        };
-        let mut target_w = pending.new_size.0.unwrap_or(self.size.width).max(1);
-        let mut target_h = pending.new_size.1.unwrap_or(self.size.height).max(1);
-        if let Some((bw, bh)) = pending.suggested_bounds {
-            if pending.new_size.0.is_none() && bw > 0 {
-                target_w = target_w.min(bw);
-            }
-            if pending.new_size.1.is_none() && bh > 0 {
-                target_h = target_h.min(bh);
-            }
-        }
-        if let Some(min) = self.min_inner_size {
-            target_w = target_w.max(min.width);
-            target_h = target_h.max(min.height);
-        }
-        if let Some(max) = self.max_inner_size {
-            if max.width > 0 {
-                target_w = target_w.min(max.width);
-            }
-            if max.height > 0 {
-                target_h = target_h.min(max.height);
-            }
-        }
-        let target_size = LogicalSize::new(target_w.max(1), target_h.max(1));
-        let outcome = evaluate_configure(
+        let (next, target_size, outcome) = commit_pending_configure(
             self.xdg_toplevel.version(),
+            &mut self.pending_configure,
             self.last_configure,
-            next,
+            self.resizable,
             self.size,
-            target_size,
+            self.min_inner_size,
+            self.max_inner_size,
         );
         self.last_configure = Some(next);
         self.size = target_size;
-        self.xdg_surface.set_window_geometry(0, 0, target_size.width as i32, target_size.height as i32);
+        self.apply_window_geometry();
         self.apply_viewport();
         self.reload_opaque_region();
         outcome

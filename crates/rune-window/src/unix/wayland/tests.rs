@@ -12,8 +12,11 @@ use crate::window::{ImePurpose, WaylandWmCapabilities, WindowId};
 use super::cursor::parse_xcursor;
 use super::shm::rgba_to_premultiplied_argb8888;
 use super::window::configure::{
-    ConfirmedConfigure, XdgDecorationMode, XdgWindowStates, evaluate_configure,
-    parse_wm_capabilities,
+    ConfirmedConfigure, PendingConfigure, XdgDecorationMode, XdgSizeConstraintOp,
+    XdgSizeConstraints, XdgWindowStates, clamp_u32_to_xdg_i32, clamp_xdg_size,
+    commit_pending_configure, evaluate_configure, normalize_xdg_min_max, opaque_region_rects,
+    parse_wm_capabilities, plan_xdg_size_constraint_ops, resolve_configure_size,
+    resolve_xdg_size_constraints, xdg_window_geometry,
 };
 
 fn build_synthetic_xcursor(width: u32, height: u32, xhot: u32, yhot: u32, fill: [u8; 4]) -> Vec<u8> {
@@ -140,5 +143,265 @@ fn wayland_text_input_end_to_end_leave_clears_preedit_without_wire_commit() {
     assert_eq!(
         leave.events,
         vec![(wid, Ime::Preedit(String::new(), None)), (wid, Ime::Disabled)]
+    );
+}
+
+#[test]
+fn xdg_min_max_normalization_clamps_negatives_overflow_and_inverted_axes() {
+    assert_eq!(
+        normalize_xdg_min_max((-5, -1), (-3, 200)),
+        XdgSizeConstraints { min: (0, 0), max: (0, 200) }
+    );
+    assert_eq!(
+        normalize_xdg_min_max((i32::MIN, 500), (i32::MIN, 300)),
+        XdgSizeConstraints { min: (0, 300), max: (0, 300) }
+    );
+    // Per-axis inversion: bounded X clamps min down to max; unbounded Y (max == 0) stays intact.
+    assert_eq!(
+        normalize_xdg_min_max((800, 600), (400, 0)),
+        XdgSizeConstraints { min: (400, 600), max: (400, 0) }
+    );
+    assert_eq!(
+        normalize_xdg_min_max((200, 900), (0, 350)),
+        XdgSizeConstraints { min: (200, 350), max: (0, 350) }
+    );
+
+    // u32::MAX clamps to i32::MAX instead of wrapping negative.
+    assert_eq!(clamp_u32_to_xdg_i32(u32::MAX), i32::MAX);
+    assert_eq!(clamp_u32_to_xdg_i32(0), 0);
+    assert_eq!(
+        clamp_xdg_size(LogicalSize::new(0, u32::MAX)),
+        LogicalSize::new(1, i32::MAX as u32)
+    );
+    assert_eq!(
+        resolve_xdg_size_constraints(
+            true,
+            LogicalSize::new(800, 600),
+            Some(LogicalSize::new(u32::MAX, 0)),
+            Some(LogicalSize::new(u32::MAX, 0)),
+        ),
+        XdgSizeConstraints { min: (i32::MAX, 1), max: (i32::MAX, 0) }
+    );
+    // Missing bounds default to (1, 1) min and (0, 0) unbounded max when resizable.
+    assert_eq!(
+        resolve_xdg_size_constraints(true, LogicalSize::new(800, 600), None, None),
+        XdgSizeConstraints { min: (1, 1), max: (0, 0) }
+    );
+    // Non-resizable pins both min and max to the clamped window size.
+    assert_eq!(
+        resolve_xdg_size_constraints(
+            false,
+            LogicalSize::new(0, u32::MAX),
+            Some(LogicalSize::new(400, 300)),
+            Some(LogicalSize::new(500, 400)),
+        ),
+        XdgSizeConstraints { min: (1, i32::MAX), max: (1, i32::MAX) }
+    );
+}
+
+#[test]
+fn xdg_size_constraint_planner_avoids_transient_invalid_intermediate_states() {
+    let assert_valid = |state: XdgSizeConstraints| {
+        assert!(state.min.0 >= 0 && state.min.1 >= 0);
+        assert!(state.max.0 >= 0 && state.max.1 >= 0);
+        assert!(state.max.0 == 0 || state.min.0 <= state.max.0, "invalid X: {state:?}");
+        assert!(state.max.1 == 0 || state.min.1 <= state.max.1, "invalid Y: {state:?}");
+    };
+    let apply = |initial: XdgSizeConstraints, ops: &[XdgSizeConstraintOp]| {
+        let mut cur = initial;
+        for &op in ops {
+            match op {
+                XdgSizeConstraintOp::Min(w, h) => cur.min = (w, h),
+                XdgSizeConstraintOp::Max(w, h) => cur.max = (w, h),
+            }
+            assert_valid(cur);
+        }
+        cur
+    };
+
+    // Initial creation starts from (0, 0) / (0, 0).
+    let target = XdgSizeConstraints { min: (400, 300), max: (800, 600) };
+    let (ops, count) = plan_xdg_size_constraint_ops(None, target);
+    assert_eq!(
+        &ops[..count],
+        &[XdgSizeConstraintOp::Min(400, 300), XdgSizeConstraintOp::Max(800, 600)]
+    );
+    assert_eq!(apply(XdgSizeConstraints::default(), &ops[..count]), target);
+
+    // No-op emits zero requests.
+    let (_, noop_count) = plan_xdg_size_constraint_ops(Some(target), target);
+    assert_eq!(noop_count, 0);
+
+    // Shrinking sends min before max.
+    let shrunk = XdgSizeConstraints { min: (200, 150), max: (300, 250) };
+    let (ops, count) = plan_xdg_size_constraint_ops(Some(target), shrunk);
+    assert_eq!(
+        &ops[..count],
+        &[XdgSizeConstraintOp::Min(200, 150), XdgSizeConstraintOp::Max(300, 250)]
+    );
+    assert_eq!(apply(target, &ops[..count]), shrunk);
+
+    // Expanding sends max before min.
+    let expanded = XdgSizeConstraints { min: (900, 700), max: (1000, 900) };
+    let (ops, count) = plan_xdg_size_constraint_ops(Some(target), expanded);
+    assert_eq!(
+        &ops[..count],
+        &[XdgSizeConstraintOp::Max(1000, 900), XdgSizeConstraintOp::Min(900, 700)]
+    );
+    assert_eq!(apply(target, &ops[..count]), expanded);
+
+    // Opposite-direction conflict across X and Y clears max to (0, 0) first.
+    let crossed = XdgSizeConstraints { min: (900, 150), max: (1000, 250) };
+    let (ops, count) = plan_xdg_size_constraint_ops(Some(target), crossed);
+    assert_eq!(
+        &ops[..count],
+        &[
+            XdgSizeConstraintOp::Max(0, 0),
+            XdgSizeConstraintOp::Min(900, 150),
+            XdgSizeConstraintOp::Max(1000, 250),
+        ]
+    );
+    assert_eq!(apply(target, &ops[..count]), crossed);
+
+    // Exhaustive transition grid over bounded and unbounded axes.
+    let samples = [
+        XdgSizeConstraints { min: (0, 0), max: (0, 0) },
+        XdgSizeConstraints { min: (1, 1), max: (0, 0) },
+        XdgSizeConstraints { min: (200, 200), max: (300, 300) },
+        XdgSizeConstraints { min: (400, 400), max: (800, 800) },
+        XdgSizeConstraints { min: (900, 900), max: (1000, 0) },
+        XdgSizeConstraints { min: (900, 100), max: (1000, 200) },
+        XdgSizeConstraints { min: (100, 900), max: (0, 1000) },
+        XdgSizeConstraints { min: (500, 500), max: (500, 500) },
+    ];
+    for prev in samples {
+        for next in samples {
+            let (ops, count) = plan_xdg_size_constraint_ops(Some(prev), next);
+            assert_eq!(apply(prev, &ops[..count]), next);
+        }
+    }
+}
+
+#[test]
+fn xdg_window_geometry_rejects_unconfigured_and_non_positive_sizes() {
+    assert_eq!(xdg_window_geometry(false, 0, 0, 800, 600), None);
+    assert_eq!(xdg_window_geometry(true, 0, 0, 0, 600), None);
+    assert_eq!(xdg_window_geometry(true, 0, 0, 800, 0), None);
+    assert_eq!(xdg_window_geometry(true, 0, 0, -1, 600), None);
+    assert_eq!(xdg_window_geometry(true, 0, 0, 800, i32::MIN), None);
+    assert_eq!(xdg_window_geometry(true, 0, 0, 1, 1), Some((0, 0, 1, 1)));
+    assert_eq!(
+        xdg_window_geometry(true, 4, 8, i32::MAX, i32::MAX),
+        Some((4, 8, i32::MAX, i32::MAX))
+    );
+    // Opaque region computation does not overflow `2 * r` at `i32::MAX`.
+    assert_eq!(opaque_region_rects(i32::MAX, i32::MAX, f32::MAX).1, 0);
+}
+
+#[test]
+fn pending_configure_clears_new_size_across_cycles_and_obeys_compositor_axes() {
+    let min = Some(LogicalSize::new(400, 300));
+    let max = Some(LogicalSize::new(1280, 720));
+
+    // Cycle 1: compositor configures 1000x650, consuming pending `new_size`.
+    let mut pending = PendingConfigure {
+        new_size: (Some(1000), Some(650)),
+        suggested_bounds: Some((1200, 700)),
+        states: XdgWindowStates::ACTIVATED,
+        decoration_mode: XdgDecorationMode::Client,
+        capabilities: WaylandWmCapabilities::empty(),
+        has_capabilities: false,
+    };
+    let (c1, sz1, out1) =
+        commit_pending_configure(6, &mut pending, None, true, LogicalSize::new(800, 600), min, max);
+    assert_eq!(sz1, LogicalSize::new(1000, 650));
+    assert!(out1.resized);
+    assert_eq!(pending.new_size, (None, None));
+    assert_eq!(pending.suggested_bounds, Some((1200, 700)));
+
+    // Client resizes locally to 640x480; Cycle 2 updates only decoration mode (no toplevel
+    // configure). Stale 1000x650 must NOT be replayed.
+    pending.decoration_mode = XdgDecorationMode::Server;
+    let (c2, sz2, out2) = commit_pending_configure(
+        6,
+        &mut pending,
+        Some(c1),
+        true,
+        LogicalSize::new(640, 480),
+        min,
+        max,
+    );
+    assert_eq!(sz2, LogicalSize::new(640, 480));
+    assert!(out2.resized);
+    assert_eq!(pending.new_size, (None, None));
+
+    // Cycle 3: explicit (0, 0) (both `Some(0)` and `None`) falls back to client-chosen size clamped
+    // to `suggested_bounds` and normalized `min`/`max`.
+    pending.new_size = (Some(0), None);
+    let (_, sz3, _) = commit_pending_configure(
+        6,
+        &mut pending,
+        Some(c2),
+        true,
+        LogicalSize::new(1600, 200),
+        min,
+        max,
+    );
+    assert_eq!(sz3, LogicalSize::new(1200, 300));
+    assert_eq!(pending.new_size, (None, None));
+
+    // Maximized/fullscreen/resizing/tiled configures with non-zero dimensions must be obeyed even
+    // when outside client min/max (otherwise the compositor raises `invalid_surface_state`).
+    for states in [
+        XdgWindowStates::MAXIMIZED,
+        XdgWindowStates::FULLSCREEN,
+        XdgWindowStates::TILED_LEFT | XdgWindowStates::TILED_RIGHT,
+        XdgWindowStates::RESIZING,
+    ] {
+        let cfg = PendingConfigure {
+            new_size: (Some(1920), Some(1080)),
+            suggested_bounds: Some((1200, 700)),
+            states,
+            ..PendingConfigure::default()
+        };
+        assert_eq!(
+            resolve_configure_size(cfg, true, LogicalSize::new(800, 600), min, max),
+            LogicalSize::new(1920, 1080),
+            "must obey larger compositor axis for {states:?}"
+        );
+        let smaller = PendingConfigure { new_size: (Some(320), Some(200)), ..cfg };
+        assert_eq!(
+            resolve_configure_size(smaller, true, LogicalSize::new(800, 600), min, max),
+            LogicalSize::new(320, 200),
+            "must obey smaller compositor axis for {states:?}"
+        );
+    }
+
+    // Confirmed maximized/fullscreen blocks conflicting client-initiated resize.
+    assert!(ConfirmedConfigure { states: XdgWindowStates::MAXIMIZED, ..c2 }.is_maximized_or_fullscreen());
+    assert!(ConfirmedConfigure { states: XdgWindowStates::FULLSCREEN, ..c2 }.is_maximized_or_fullscreen());
+    assert!(!ConfirmedConfigure { states: XdgWindowStates::ACTIVATED, ..c2 }.is_maximized_or_fullscreen());
+    assert!(!ConfirmedConfigure { states: XdgWindowStates::TILED_LEFT, ..c2 }.is_maximized_or_fullscreen());
+
+    // Oversized compositor/client dimensions clamp to i32::MAX, never wrapping negative.
+    let huge = PendingConfigure {
+        new_size: (Some(u32::MAX), None),
+        ..PendingConfigure::default()
+    };
+    assert_eq!(
+        resolve_configure_size(huge, true, LogicalSize::new(800, u32::MAX), None, None),
+        LogicalSize::new(i32::MAX as u32, i32::MAX as u32)
+    );
+    // Inverted min/max on a client-chosen configure clamps min down to max.
+    let client_chosen = PendingConfigure::default();
+    assert_eq!(
+        resolve_configure_size(
+            client_chosen,
+            true,
+            LogicalSize::new(600, 600),
+            Some(LogicalSize::new(800, 200)),
+            Some(LogicalSize::new(400, 0)),
+        ),
+        LogicalSize::new(400, 600)
     );
 }

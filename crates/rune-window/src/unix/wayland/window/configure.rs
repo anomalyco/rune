@@ -1,5 +1,6 @@
-//! Pure-Rust Wayland `xdg_toplevel` configure state, occlusion transitions, opaque-region cutouts,
-//! pointer-warp bounds checks, and active-touch interactive serial tracking.
+//! Pure-Rust Wayland `xdg_toplevel` configure state, size-constraint normalization,
+//! `xdg_surface` geometry guards, occlusion transitions, opaque-region cutouts, pointer-warp
+//! bounds checks, and active-touch interactive serial tracking.
 
 use rune_alloc::bitflags;
 
@@ -89,6 +90,167 @@ pub(crate) fn parse_wm_capabilities(bytes: &[u8]) -> WaylandWmCapabilities {
     caps
 }
 
+/// Clamps a logical `u32` bound into Wayland's non-negative `0..=i32::MAX` wire range so casting
+/// to `i32` can never wrap negative and trigger a fatal `invalid_size` disconnect.
+#[inline]
+pub(crate) fn clamp_u32_to_xdg_i32(value: u32) -> i32 {
+    value.min(i32::MAX as u32) as i32
+}
+
+/// Clamps a logical surface extent into `1..=i32::MAX` for non-zero Wayland geometry and viewport
+/// destinations.
+#[inline]
+pub(crate) fn clamp_xdg_extent(value: u32) -> u32 {
+    value.clamp(1, i32::MAX as u32)
+}
+
+/// Clamps both axes of a logical window size into `1..=i32::MAX`.
+#[inline]
+pub(crate) fn clamp_xdg_size(size: LogicalSize<u32>) -> LogicalSize<u32> {
+    LogicalSize::new(clamp_xdg_extent(size.width), clamp_xdg_extent(size.height))
+}
+
+/// Normalized `xdg_toplevel` `set_min_size` / `set_max_size` bounds in logical coordinates.
+///
+/// Every component lies in `0..=i32::MAX`, and on each axis either `max == 0` (unbounded) or
+/// `min <= max`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct XdgSizeConstraints {
+    pub(crate) min: (i32, i32),
+    pub(crate) max: (i32, i32),
+}
+
+/// Ordered `xdg_toplevel` size-constraint request emitted by [`plan_xdg_size_constraint_ops`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum XdgSizeConstraintOp {
+    Min(i32, i32),
+    Max(i32, i32),
+}
+
+/// Normalizes signed `xdg_toplevel` min/max bounds per axis.
+///
+/// Negative components are clamped to `0` (unbounded), and whenever `max > 0 && min > max`, `min`
+/// is clamped down to `max` so neither `set_min_size`/`set_max_size` nor the subsequent commit
+/// raises `invalid_size` or `invalid_surface_state`.
+#[inline]
+pub(crate) fn normalize_xdg_min_max(min: (i32, i32), max: (i32, i32)) -> XdgSizeConstraints {
+    let max_w = max.0.max(0);
+    let max_h = max.1.max(0);
+    let mut min_w = min.0.max(0);
+    let mut min_h = min.1.max(0);
+    if max_w > 0 && min_w > max_w {
+        min_w = max_w;
+    }
+    if max_h > 0 && min_h > max_h {
+        min_h = max_h;
+    }
+    XdgSizeConstraints { min: (min_w, min_h), max: (max_w, max_h) }
+}
+
+/// Resolves normalized `xdg_toplevel` min/max bounds from window state.
+///
+/// Fixed-size (`!resizable`) windows pin both min and max to `size` clamped to `1..=i32::MAX`.
+/// Resizable windows default missing minimums to `(1, 1)` and missing maximums to `(0, 0)`
+/// (unbounded per axis).
+pub(crate) fn resolve_xdg_size_constraints(
+    resizable: bool,
+    size: LogicalSize<u32>,
+    min_inner_size: Option<LogicalSize<u32>>,
+    max_inner_size: Option<LogicalSize<u32>>,
+) -> XdgSizeConstraints {
+    if !resizable {
+        let fixed = (clamp_xdg_extent(size.width) as i32, clamp_xdg_extent(size.height) as i32);
+        return XdgSizeConstraints { min: fixed, max: fixed };
+    }
+    let min = min_inner_size
+        .map_or((1, 1), |s| (clamp_xdg_extent(s.width) as i32, clamp_xdg_extent(s.height) as i32));
+    let max = max_inner_size
+        .map_or((0, 0), |s| (clamp_u32_to_xdg_i32(s.width), clamp_u32_to_xdg_i32(s.height)));
+    normalize_xdg_min_max(min, max)
+}
+
+/// Plans the minimal sequence of `set_min_size` / `set_max_size` requests from `prev` to `next`
+/// without creating a transient `min > max > 0` state on either axis between requests.
+///
+/// Pass `prev = None` on a freshly created `xdg_toplevel` (compositor defaults are `(0, 0)`).
+pub(crate) fn plan_xdg_size_constraint_ops(
+    prev: Option<XdgSizeConstraints>,
+    next: XdgSizeConstraints,
+) -> ([XdgSizeConstraintOp; 3], usize) {
+    let next = normalize_xdg_min_max(next.min, next.max);
+    let pad = XdgSizeConstraintOp::Max(0, 0);
+    let Some(prev) = prev else {
+        return (
+            [
+                XdgSizeConstraintOp::Min(next.min.0, next.min.1),
+                XdgSizeConstraintOp::Max(next.max.0, next.max.1),
+                pad,
+            ],
+            2,
+        );
+    };
+    let prev = normalize_xdg_min_max(prev.min, prev.max);
+    if prev == next {
+        return ([pad; 3], 0);
+    }
+    if prev.max == next.max {
+        return ([XdgSizeConstraintOp::Min(next.min.0, next.min.1), pad, pad], 1);
+    }
+    if prev.min == next.min {
+        return ([XdgSizeConstraintOp::Max(next.max.0, next.max.1), pad, pad], 1);
+    }
+    let min_exceeds_prev_max = (prev.max.0 > 0 && next.min.0 > prev.max.0)
+        || (prev.max.1 > 0 && next.min.1 > prev.max.1);
+    let max_below_prev_min = (next.max.0 > 0 && next.max.0 < prev.min.0)
+        || (next.max.1 > 0 && next.max.1 < prev.min.1);
+    if min_exceeds_prev_max && max_below_prev_min {
+        (
+            [
+                XdgSizeConstraintOp::Max(0, 0),
+                XdgSizeConstraintOp::Min(next.min.0, next.min.1),
+                XdgSizeConstraintOp::Max(next.max.0, next.max.1),
+            ],
+            3,
+        )
+    } else if min_exceeds_prev_max {
+        (
+            [
+                XdgSizeConstraintOp::Max(next.max.0, next.max.1),
+                XdgSizeConstraintOp::Min(next.min.0, next.min.1),
+                pad,
+            ],
+            2,
+        )
+    } else {
+        (
+            [
+                XdgSizeConstraintOp::Min(next.min.0, next.min.1),
+                XdgSizeConstraintOp::Max(next.max.0, next.max.1),
+                pad,
+            ],
+            2,
+        )
+    }
+}
+
+/// Validates an `xdg_surface.set_window_geometry` rectangle before marshalling.
+///
+/// Returns `None` before the initial `xdg_surface.configure` or whenever `width <= 0 || height <= 0`
+/// so the client never triggers `invalid_size` or `invalid_surface_state`.
+#[inline]
+pub(crate) fn xdg_window_geometry(
+    initial_configure_done: bool,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if !initial_configure_done || width <= 0 || height <= 0 {
+        return None;
+    }
+    Some((x, y, width, height))
+}
+
 /// Uncommitted configure fields accumulated before `xdg_surface.configure`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PendingConfigure {
@@ -98,6 +260,21 @@ pub(crate) struct PendingConfigure {
     pub(crate) decoration_mode: XdgDecorationMode,
     pub(crate) capabilities: WaylandWmCapabilities,
     pub(crate) has_capabilities: bool,
+}
+
+impl PendingConfigure {
+    /// Captures the pending configure for `xdg_surface.configure` and clears the transient
+    /// `new_size` so a later configure cycle that omits `xdg_toplevel.configure` (for example a
+    /// decoration-mode or WM-capability update) cannot replay a stale size.
+    ///
+    /// Latched protocol fields (`suggested_bounds`, `states`, `decoration_mode`, `capabilities`)
+    /// remain intact until overwritten by a subsequent event.
+    #[inline]
+    pub(crate) fn take_for_commit(&mut self) -> Self {
+        let snapshot = *self;
+        self.new_size = (None, None);
+        snapshot
+    }
 }
 
 /// Confirmed configure snapshot captured on `xdg_surface.configure`.
@@ -114,6 +291,14 @@ impl ConfirmedConfigure {
         !self.states.contains(XdgWindowStates::MAXIMIZED)
             && !self.states.contains(XdgWindowStates::FULLSCREEN)
             && !self.states.is_tiled()
+    }
+
+    /// Returns whether the compositor owns the window geometry ceiling/exact size (`maximized` or
+    /// `fullscreen`), so client-initiated `request_inner_size` must not emit a conflicting
+    /// `xdg_surface.set_window_geometry`.
+    #[inline]
+    pub(crate) fn is_maximized_or_fullscreen(self) -> bool {
+        self.states.intersects(XdgWindowStates::MAXIMIZED.union(XdgWindowStates::FULLSCREEN))
     }
 
     pub(crate) fn wm_state(self, xdg_toplevel_version: u32) -> WaylandWmState {
@@ -180,6 +365,90 @@ pub(crate) fn evaluate_configure(
     ConfigureOutcome { resized, occluded }
 }
 
+/// Resolves the target logical size for an `xdg_surface.configure` cycle.
+///
+/// Positive compositor-supplied axes are obeyed directly (clamped only to `1..=i32::MAX`) so
+/// client `min`/`max` bounds never override or exceed `maximized`, `fullscreen`, `tiled`, or
+/// `resizing` configures and trigger `invalid_surface_state`. Omitted (`None` or `0`) axes are
+/// client-chosen: they start from `current_size` and clamp to `suggested_bounds` and the
+/// normalized size constraints.
+pub(crate) fn resolve_configure_size(
+    pending: PendingConfigure,
+    resizable: bool,
+    current_size: LogicalSize<u32>,
+    min_inner_size: Option<LogicalSize<u32>>,
+    max_inner_size: Option<LogicalSize<u32>>,
+) -> LogicalSize<u32> {
+    let constraints =
+        resolve_xdg_size_constraints(resizable, current_size, min_inner_size, max_inner_size);
+    let (bounds_w, bounds_h) = pending.suggested_bounds.unwrap_or((0, 0));
+    LogicalSize::new(
+        resolve_configure_axis(
+            pending.new_size.0,
+            current_size.width,
+            bounds_w,
+            constraints.min.0 as u32,
+            constraints.max.0 as u32,
+        ),
+        resolve_configure_axis(
+            pending.new_size.1,
+            current_size.height,
+            bounds_h,
+            constraints.min.1 as u32,
+            constraints.max.1 as u32,
+        ),
+    )
+}
+
+#[inline]
+fn resolve_configure_axis(
+    configured: Option<u32>,
+    current: u32,
+    suggested_bound: u32,
+    min: u32,
+    max: u32,
+) -> u32 {
+    if let Some(axis) = configured.filter(|&v| v > 0) {
+        return clamp_xdg_extent(axis);
+    }
+    let mut axis = clamp_xdg_extent(current);
+    if suggested_bound > 0 {
+        axis = axis.min(suggested_bound);
+    }
+    if min > 0 {
+        axis = axis.max(min);
+    }
+    if max > 0 {
+        axis = axis.min(max);
+    }
+    clamp_xdg_extent(axis)
+}
+
+/// Consumes `pending`'s transient `new_size`, resolves the confirmed snapshot and target size,
+/// and evaluates whether resize or occlusion events are due.
+pub(crate) fn commit_pending_configure(
+    xdg_toplevel_version: u32,
+    pending: &mut PendingConfigure,
+    previous: Option<ConfirmedConfigure>,
+    resizable: bool,
+    current_size: LogicalSize<u32>,
+    min_inner_size: Option<LogicalSize<u32>>,
+    max_inner_size: Option<LogicalSize<u32>>,
+) -> (ConfirmedConfigure, LogicalSize<u32>, ConfigureOutcome) {
+    let snapshot = pending.take_for_commit();
+    let next = ConfirmedConfigure {
+        states: snapshot.states,
+        decoration_mode: snapshot.decoration_mode,
+        capabilities: snapshot.capabilities,
+        has_capabilities: snapshot.has_capabilities,
+    };
+    let target_size =
+        resolve_configure_size(snapshot, resizable, current_size, min_inner_size, max_inner_size);
+    let outcome =
+        evaluate_configure(xdg_toplevel_version, previous, next, current_size, target_size);
+    (next, target_size, outcome)
+}
+
 /// Active touches on a window `(id, seat, down_serial)` in arrival order.
 #[derive(Debug)]
 pub(crate) struct ActiveTouches<S> {
@@ -239,7 +508,7 @@ pub(crate) fn opaque_region_rects(
         return ([(0, 0, i32::MAX, i32::MAX), (0, 0, 0, 0), (0, 0, 0, 0)], 1);
     }
     let r = raw.min(width / 2 + width % 2).min(height / 2 + height % 2);
-    match (width > 2 * r, height > 2 * r) {
+    match (width - r > r, height - r > r) {
         (true, true) => (
             [
                 (r, 0, width - 2 * r, r),
