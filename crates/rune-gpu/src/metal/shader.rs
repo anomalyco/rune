@@ -150,7 +150,7 @@ pub(super) fn wgsl_compiler_hooks() -> Option<&'static WgslCompilerHooks> {
         return Some(hooks);
     }
     #[cfg(feature = "metal-wgsl-compiler")]
-    if crate::wgsl::hooks::wgsl_hooks_or_lazy().is_some() {
+    if crate::wgsl::hooks::wgsl_hooks_or_lazy_for(crate::wgsl::hooks::HOOK_MSL).is_some() {
         register_hook_bridge_cold();
         return WGSL_COMPILER_HOOK.get();
     }
@@ -590,7 +590,7 @@ pub(super) fn register_builtin_wgsl_compiler() {
 #[cold]
 #[inline(never)]
 fn register_builtin_wgsl_compiler_cold() {
-    let _ = crate::wgsl::hooks::ensure_builtin_wgsl_hooks();
+    let _ = crate::wgsl::hooks::ensure_builtin_wgsl_hooks(crate::wgsl::hooks::HOOK_MSL);
     register_hook_bridge_cold();
 }
 
@@ -607,7 +607,7 @@ fn register_hook_bridge_cold() {
 
 #[cfg(feature = "metal-wgsl-compiler")]
 fn parse_wgsl_builtin(label: &str, source: &str) -> Result<ParsedIr, String> {
-    let Some(table) = crate::wgsl::hooks::wgsl_hooks() else {
+    let Some(table) = crate::wgsl::hooks::wgsl_hooks_for(crate::wgsl::hooks::HOOK_MSL) else {
         return Err(missing_wgsl_compiler_error(label));
     };
     (table.parse_msl)(label, source)
@@ -622,7 +622,7 @@ fn translate_raw_builtin(
     _points: bool,
     _lang: (u8, u8),
 ) -> Result<Msl, String> {
-    let Some(table) = crate::wgsl::hooks::wgsl_hooks() else {
+    let Some(table) = crate::wgsl::hooks::wgsl_hooks_for(crate::wgsl::hooks::HOOK_MSL) else {
         return Err(missing_wgsl_compiler_error(point.entry.unwrap_or("shader")));
     };
     let stage = match point.kind {

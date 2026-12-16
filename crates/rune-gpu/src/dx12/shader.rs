@@ -105,7 +105,7 @@ pub fn wgsl_compiler() -> Option<Dx12WgslCompilerHooks> {
         return Some(hooks);
     }
     #[cfg(feature = "wgsl-compiler")]
-    if crate::wgsl::hooks::wgsl_hooks_or_lazy().is_some() {
+    if crate::wgsl::hooks::wgsl_hooks_or_lazy_for(crate::wgsl::hooks::HOOK_HLSL).is_some() {
         let _ = install_hook_bridge();
         return WGSL_HOOKS.get().copied();
     }
@@ -127,7 +127,7 @@ fn compile_dx12_via_hooks(
     bindings: &RootSignatureBindings,
     constants: &[(&str, f64)],
 ) -> Result<Vec<u8>, String> {
-    let table = crate::wgsl::hooks::wgsl_hooks()
+    let table = crate::wgsl::hooks::wgsl_hooks_for(crate::wgsl::hooks::HOOK_HLSL)
         .ok_or_else(|| ShaderError::NoWgslCompiler.to_string())?;
     let req = crate::wgsl::hooks::HlslEmitRequest {
         source,

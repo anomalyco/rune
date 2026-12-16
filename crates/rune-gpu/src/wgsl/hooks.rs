@@ -9,6 +9,7 @@
 
 use std::any::Any;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Type-erased parsed WGSL module (`ValidatedModule` when backed by the built-in compiler).
 pub type ParsedWgsl = Box<dyn Any + Send + Sync>;
@@ -94,41 +95,67 @@ pub struct WgslHookTable {
 }
 
 static WGSL_HOOKS: OnceLock<WgslHookTable> = OnceLock::new();
+static WGSL_HOOK_MASK: AtomicU8 = AtomicU8::new(0);
 
-/// Installs the process-wide runtime WGSL compiler hook table.
+pub(crate) const HOOK_MSL: u8 = 1 << 0;
+pub(crate) const HOOK_HLSL: u8 = 1 << 1;
+pub(crate) const HOOK_SPV: u8 = 1 << 2;
+pub(crate) const HOOK_ALL: u8 = HOOK_MSL | HOOK_HLSL | HOOK_SPV;
+
+/// Installs the process-wide runtime WGSL compiler hook table and enables all backend slots.
 ///
 /// First registration wins; subsequent calls are ignored and return `false`.
 #[inline]
 pub fn install_wgsl_hooks(table: WgslHookTable) -> bool {
-    WGSL_HOOKS.set(table).is_ok()
+    if WGSL_HOOKS.set(table).is_ok() {
+        WGSL_HOOK_MASK.fetch_or(HOOK_ALL, Ordering::Release);
+        true
+    } else {
+        false
+    }
 }
 
-/// Returns the currently installed runtime WGSL compiler hook table, if registered.
+/// Returns the currently installed runtime WGSL compiler hook table when all backend slots are
+/// enabled (via [`install_wgsl_hooks`] or full runtime hook registration).
 #[inline]
 pub fn wgsl_hooks() -> Option<WgslHookTable> {
-    WGSL_HOOKS.get().copied()
+    wgsl_hooks_for(HOOK_ALL)
 }
 
-/// Returns the installed hook table, lazily wiring the built-in compiler when
+/// Returns the installed hook table when every backend bit in `mask` is enabled.
+#[inline]
+pub(crate) fn wgsl_hooks_for(mask: u8) -> Option<WgslHookTable> {
+    if (WGSL_HOOK_MASK.load(Ordering::Acquire) & mask) == mask {
+        WGSL_HOOKS.get().copied()
+    } else {
+        None
+    }
+}
+
+/// Returns the installed hook table for `mask`, lazily wiring the built-in compiler when
 /// `rune_core::render_used::wgsl_compiler_used` is latched.
 #[inline]
-pub(crate) fn wgsl_hooks_or_lazy() -> Option<WgslHookTable> {
-    if let Some(table) = WGSL_HOOKS.get().copied() {
+pub(crate) fn wgsl_hooks_or_lazy_for(mask: u8) -> Option<WgslHookTable> {
+    if let Some(table) = wgsl_hooks_for(mask) {
         return Some(table);
     }
     if rune_core::render_used::wgsl_compiler_used() {
-        let _ = ensure_builtin_wgsl_hooks();
-        return WGSL_HOOKS.get().copied();
+        let _ = ensure_builtin_wgsl_hooks(mask);
+        return wgsl_hooks_for(mask);
     }
     None
 }
 
-/// Installs the in-crate built-in WGSL compiler into `WGSL_HOOKS` when unregistered.
+/// Installs the in-crate built-in WGSL compiler into `WGSL_HOOKS` when unregistered and enables
+/// the backend bits in `mask`.
 #[cold]
 #[inline(never)]
-pub(crate) fn ensure_builtin_wgsl_hooks() -> bool {
-    if WGSL_HOOKS.get().is_some() {
-        return false;
-    }
-    super::install_builtin_hook_table()
+pub(crate) fn ensure_builtin_wgsl_hooks(mask: u8) -> bool {
+    let installed = if WGSL_HOOKS.get().is_none() {
+        WGSL_HOOKS.set(super::builtin_hook_table()).is_ok()
+    } else {
+        false
+    };
+    let prev = WGSL_HOOK_MASK.fetch_or(mask, Ordering::Release);
+    installed || (prev & mask) != mask
 }

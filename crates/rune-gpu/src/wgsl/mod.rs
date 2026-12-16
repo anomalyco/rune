@@ -256,19 +256,19 @@ fn emit_spv_hook(req: &hooks::SpvEmitRequest<'_>) -> Result<hooks::SpvEmitRespon
         .map_err(|e| e.to_string())
 }
 
-fn install_builtin_hook_table() -> bool {
-    hooks::install_wgsl_hooks(hooks::WgslHookTable {
+fn builtin_hook_table() -> hooks::WgslHookTable {
+    hooks::WgslHookTable {
         parse_msl: parse_msl_hook,
         emit_msl: emit_msl_hook,
         emit_hlsl: emit_hlsl_hook,
         emit_spv: emit_spv_hook,
-    })
+    }
 }
 
 /// Registers the first-party zero-dependency `rune_gpu::wgsl` translator into the process-wide
 /// lazy `OnceLock` hook table (and installs the DX12 WGSL hook on Windows).
 pub fn register_runtime_hooks() -> bool {
-    let _ = install_builtin_hook_table();
+    let _ = hooks::ensure_builtin_wgsl_hooks(hooks::HOOK_ALL);
     #[cfg(target_os = "windows")]
     let _ = install_dx12_hook();
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
@@ -310,7 +310,7 @@ pub fn compile_wgsl_to_spirv(
     source: &str,
     constants: &[(&str, f64)],
 ) -> Option<Result<Vec<u32>, String>> {
-    let table = hooks::wgsl_hooks_or_lazy()?;
+    let table = hooks::wgsl_hooks_or_lazy_for(hooks::HOOK_SPV)?;
     let req = hooks::SpvEmitRequest { source, constants, entry_point: None };
     Some((table.emit_spv)(&req).map(|resp| resp.words))
 }
@@ -357,6 +357,6 @@ pub fn compile_to_hlsl_with_bindings(
 /// runtime WGSL compiler hook on the direct DX12 backend.
 #[cfg(target_os = "windows")]
 pub fn install_dx12_hook() -> bool {
-    let _ = install_builtin_hook_table();
+    let _ = hooks::ensure_builtin_wgsl_hooks(hooks::HOOK_HLSL);
     crate::dx12::shader::install_hook_bridge()
 }

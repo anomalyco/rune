@@ -628,7 +628,7 @@ impl VulkanDevice {
         }
         #[cfg(feature = "wgsl-compiler")]
         {
-            let Some(table) = crate::wgsl::hooks::wgsl_hooks_or_lazy() else {
+            let Some(table) = crate::wgsl::hooks::wgsl_hooks_or_lazy_for(crate::wgsl::hooks::HOOK_SPV) else {
                 return Err(VulkanError::Unsupported(
                     "WGSL source not found in precompiled builtin_spv archive",
                 ));
