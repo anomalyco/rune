@@ -1,8 +1,9 @@
 //! Deferred anchored-overlay placement and `DEFERRED_OFFSCREEN` reused-span fast placement.
 
 use super::{
-    MIN_ZOOM, MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed,
-    anchor_position, in_subtree, inherited_zoom, sticky, zoomed_gap, zoomed_rect,
+    MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_position,
+    clean_viewport_bounds, clear_resolved_anchor, in_subtree, inherited_zoom, rect_all_finite,
+    sanitize_zoom, sticky, store_resolved_anchor, zoomed_gap, zoomed_rect,
 };
 use crate::runtime::memo_reuse::ReusedSpan;
 
@@ -130,7 +131,7 @@ impl Measurement<'_> {
                 let a = nodes[i].above.as_ref().unwrap().clone();
                 let inset_win = self.anchor_window_bounds(false);
                 let win = if a.backdrop {
-                    [0.0, 0.0, self.viewport.0, self.viewport.1]
+                    clean_viewport_bounds(self.viewport)
                 } else {
                     inset_win
                 };
@@ -146,17 +147,7 @@ impl Measurement<'_> {
                     )),
                     None => a.explicit_target(),
                 }) else {
-                    nodes[i].local.x = 0.0;
-                    nodes[i].local.y = 0.0;
-                    nodes[i].target = [0.0; 4];
-                    if let Some(rare) = nodes[i]
-                        .cold
-                        .get_mut_if_some()
-                        .and_then(|c| c.rare.get_mut_if_some())
-                        && rare.resolved_anchor.is_some()
-                    {
-                        rare.resolved_anchor = None;
-                    }
+                    clear_resolved_anchor(&mut nodes[i]);
                     progressed = true;
                     continue;
                 };
@@ -182,9 +173,21 @@ impl Measurement<'_> {
                     )
                 };
                 let (w, h) = (nodes[i].local.w, nodes[i].local.h);
-                let (x, y, mut side, mut align) = anchor_position(&a, target, (w, h), bounds);
+                if !rect_all_finite(target) || !rect_all_finite(bounds) || !w.is_finite() || !h.is_finite() {
+                    clear_resolved_anchor(&mut nodes[i]);
+                    progressed = true;
+                    continue;
+                }
+                let clean_a;
+                let a_base = if a.gap.is_finite() {
+                    &a
+                } else {
+                    clean_a = zoomed_gap(&a, 1.0);
+                    &clean_a
+                };
+                let (x, y, mut side, mut align) = anchor_position(a_base, target, (w, h), bounds);
                 if let Some(j) = j {
-                    let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
+                    let k = sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale));
                     if (k - 1.0).abs() > 1e-5 {
                         let zt = zoomed_rect(
                             nodes,
@@ -205,17 +208,24 @@ impl Measurement<'_> {
                             self.viewport,
                             win,
                         );
-                        let za = zoomed_gap(&a, k);
-                        (_, _, side, align) = anchor_position(&za, zt, (w * k, h * k), zb);
+                        if rect_all_finite(zt) && rect_all_finite(zb) {
+                            let za = zoomed_gap(&a, k);
+                            let (zw, zh) = (w * k, h * k);
+                            let scaled = (
+                                if zw.is_finite() { zw.max(0.0) } else { 0.0 },
+                                if zh.is_finite() { zh.max(0.0) } else { 0.0 },
+                            );
+                            (_, _, side, align) = anchor_position(&za, zt, scaled, zb);
+                        }
                     }
                 }
                 let (px, py) = nodes[i]
                     .parent()
                     .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-                nodes[i].local.x = x - px;
-                nodes[i].local.y = y - py;
-                nodes[i].target = [x, y, x + w, y + h];
-                nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
+                if !store_resolved_anchor(&mut nodes[i], (x, y), (px, py), (w, h), (side, align)) {
+                    progressed = true;
+                    continue;
+                }
                 for c in i + 1..nodes.len() {
                     let Some(p) = nodes[c].parent() else { break };
                     if p < i {
@@ -233,17 +243,7 @@ impl Measurement<'_> {
             }
             if !progressed {
                 for (i, _, _) in next {
-                    nodes[i].local.x = 0.0;
-                    nodes[i].local.y = 0.0;
-                    nodes[i].target = [0.0; 4];
-                    if let Some(rare) = nodes[i]
-                        .cold
-                        .get_mut_if_some()
-                        .and_then(|c| c.rare.get_mut_if_some())
-                        && rare.resolved_anchor.is_some()
-                    {
-                        rare.resolved_anchor = None;
-                    }
+                    clear_resolved_anchor(&mut nodes[i]);
                 }
                 break;
             }
