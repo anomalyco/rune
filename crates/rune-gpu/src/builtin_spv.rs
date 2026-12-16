@@ -271,10 +271,13 @@ pub fn register_uber_spv_library() {
 ///
 /// Flat-frame binaries that never touch offscreen layers, backdrop blur, or mipmaps never call
 /// this, letting Thin LTO dead-strip `effects_vulkan.spv` and `EFFECTS_ENTRIES`. Idempotent;
-/// no-op on non-Vulkan targets outside tests.
+/// no-op on non-Vulkan targets or when the `effects-shaders` feature is disabled outside tests.
 #[inline]
 pub fn register_effects_spv_library() {
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android", test),
+        any(feature = "effects-shaders", test),
+    ))]
     {
         static EFFECTS_ARCHIVE: &AlignedSpv<[u8]> =
             &AlignedSpv(*include_bytes!("shaders/effects_vulkan.spv"));

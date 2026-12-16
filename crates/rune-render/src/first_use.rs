@@ -4,11 +4,9 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::csd_corners::CsdCorners;
+#[cfg(any(feature = "layer-effects", test))]
 use super::{
-    Renderer,
     backdrop_blur::{BackdropBlur, filter::BackdropFilterGpu},
-    damaged::retained::{Blit as DamageBlit, Clear as DamageClear, OffsetBlit as DamageOffsetBlit},
-    draw::compact_glyph::pipeline as compact_glyph,
     layer_blur,
     layers::{
         affine::AffinePipelines,
@@ -19,11 +17,17 @@ use super::{
         motion_blur::MotionBlurPipelines,
         scroll_fade_blur::ScrollFadeBlurPipelines,
     },
+};
+use super::{
+    Renderer,
+    damaged::retained::{Blit as DamageBlit, Clear as DamageClear, OffsetBlit as DamageOffsetBlit},
+    draw::compact_glyph::pipeline as compact_glyph,
     pass::blit::BackdropBlit,
     surface_alpha::AlphaSurface,
     variant,
 };
 
+#[cfg(any(feature = "layer-effects", test))]
 fn build_mipmap_downsample(device: &rune_gpu::Device) {
     let tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("mipmap builtin warmup"),
@@ -47,19 +51,27 @@ impl Renderer {
     /// Makes and drops a backdrop blur with its composite for this renderer's format, for regen_dxbc.
     #[doc(hidden)]
     pub fn make_backdrop_blur(&self, device: &rune_gpu::Device) {
+        #[cfg(any(feature = "layer-effects", test))]
         BackdropBlur::new(device, &self.bind_layout, self.uber_key, self.layer_format())
             .ensure_composite(device, self.format);
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let _ = device;
     }
 
     /// Makes and drops the batched blur-atlas pass and composite pipelines from WGSL, for
     /// `regen_dxbc` and `builtin_shaders`.
     #[doc(hidden)]
     pub fn make_blur_atlas(&self, device: &rune_gpu::Device) {
-        rune_gpu::register_effects_metallib();
-        let mut p = BlurAtlasPipelines::new(device, &self.bind_layout);
-        p.ensure_blur(device, self.layer_format());
-        p.ensure_for_format(device, self.format);
-        p.ensure_for_format(device, self.layer_format());
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            rune_gpu::register_effects_metallib();
+            let mut p = BlurAtlasPipelines::new(device, &self.bind_layout);
+            p.ensure_blur(device, self.layer_format());
+            p.ensure_for_format(device, self.format);
+            p.ensure_for_format(device, self.layer_format());
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let _ = device;
     }
 
     /// Makes and drops the 24 B compact gray-glyph pipeline from WGSL against this renderer's
@@ -112,10 +124,13 @@ impl Renderer {
     /// Builds every built-in pipeline whose layout depends on this renderer's group 0 bind layout
     /// (`Classic` 6-binding vs `Windfoil` 7-binding).
     fn build_layout_builtins(&self, device: &rune_gpu::Device) {
-        self.make_backdrop_blur(device);
-        let mut filter = BackdropFilterGpu::new(device, &self.bind_layout, self.uber_key);
-        filter.ensure_composite(device, self.format);
-        self.make_blur_atlas(device);
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            self.make_backdrop_blur(device);
+            let mut filter = BackdropFilterGpu::new(device, &self.bind_layout, self.uber_key);
+            filter.ensure_composite(device, self.format);
+            self.make_blur_atlas(device);
+        }
         self.make_compact_glyph(device);
         drop(compact_glyph::compile_unfaded_wgsl_now(device, &self.bind_layout, self.format));
         drop(compact_glyph::compile_lcd_gray_wgsl_now(device, &self.bind_layout, self.format));
@@ -124,19 +139,22 @@ impl Renderer {
             drop(compact_glyph::compile_lcd_unfaded_wgsl_now(device, &self.bind_layout, self.format));
             self.make_glyph_lcd_atlas(device);
         }
-        let mut ds = DropShadowPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
-        ds.ensure_for_format(device, self.format);
-        let mut sfb = ScrollFadeBlurPipelines::new(device, &self.bind_layout, self.uber_key);
-        sfb.ensure_pass1(device, self.layer_format());
-        sfb.ensure_for_format(device, self.format);
-        let mut mask = MaskPipelines::new(device, &self.bind_layout, self.uber_key);
-        mask.ensure_for_format(device, self.format);
-        let mut affine = AffinePipelines::new(device, &self.bind_layout, self.uber_key);
-        affine.ensure_for_format(device, self.format);
-        let mut cutout = InlineCutoutPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
-        cutout.ensure_for_format(device, self.format);
-        let mut mb = MotionBlurPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
-        mb.ensure_for_format(device, self.format);
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            let mut ds = DropShadowPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
+            ds.ensure_for_format(device, self.format);
+            let mut sfb = ScrollFadeBlurPipelines::new(device, &self.bind_layout, self.uber_key);
+            sfb.ensure_pass1(device, self.layer_format());
+            sfb.ensure_for_format(device, self.format);
+            let mut mask = MaskPipelines::new(device, &self.bind_layout, self.uber_key);
+            mask.ensure_for_format(device, self.format);
+            let mut affine = AffinePipelines::new(device, &self.bind_layout, self.uber_key);
+            affine.ensure_for_format(device, self.format);
+            let mut cutout = InlineCutoutPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
+            cutout.ensure_for_format(device, self.format);
+            let mut mb = MotionBlurPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
+            mb.ensure_for_format(device, self.format);
+        }
     }
 
     /// Makes, times and drops every built-in pass Rune ships, in milliseconds each.
@@ -148,12 +166,16 @@ impl Renderer {
             start.elapsed().as_secs_f64() * 1e3
         }
         let mut out = vec![
+            #[cfg(any(feature = "layer-effects", test))]
             ("backdrop_blur", ms(|| self.make_backdrop_blur(device))),
+            #[cfg(any(feature = "layer-effects", test))]
             ("backdrop_filter", ms(|| {
                 let mut f = BackdropFilterGpu::new(device, &self.bind_layout, self.uber_key);
                 f.ensure_composite(device, self.format);
             })),
+            #[cfg(any(feature = "layer-effects", test))]
             ("layer_blur", ms(|| drop(layer_blur::Pipeline::new(device, self.layer_format())))),
+            #[cfg(any(feature = "layer-effects", test))]
             ("blur_atlas", ms(|| self.make_blur_atlas(device))),
             ("compact_glyph", ms(|| {
                 self.make_compact_glyph(device);
@@ -173,6 +195,7 @@ impl Renderer {
                 #[cfg(not(target_arch = "wasm32"))]
                 drop(CsdCorners::new(device, self.format));
             })),
+            #[cfg(any(feature = "layer-effects", test))]
             ("layer_effects", ms(|| {
                 let mut ds = DropShadowPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
                 ds.ensure_blur_pipeline(device);
@@ -189,6 +212,7 @@ impl Renderer {
                 let mut mb = MotionBlurPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
                 mb.ensure_for_format(device, self.format);
             })),
+            #[cfg(any(feature = "layer-effects", test))]
             ("mipmap", ms(|| build_mipmap_downsample(device))),
         ];
         #[cfg(feature = "media")]
@@ -222,7 +246,10 @@ pub fn make_straight_alpha(device: &rune_gpu::Device, format: rune_gpu::TextureF
 /// Makes and drops the layer blur's pipelines from their WGSL, for regen_dxbc.
 #[doc(hidden)]
 pub fn make_layer_blur(device: &rune_gpu::Device) {
+    #[cfg(any(feature = "layer-effects", test))]
     drop(layer_blur::Pipeline::new(device, rune_gpu::TextureFormat::Rgba8Unorm));
+    #[cfg(not(any(feature = "layer-effects", test)))]
+    let _ = device;
 }
 
 /// First 32 hex chars of the BLAKE3 of `wgsl` with `\r\n` normalised to `\n`, matching

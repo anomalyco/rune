@@ -66,6 +66,7 @@ pub(crate) const UBER_ENTRIES: &[BuiltinDxbcEntry] = &[
     BuiltinDxbcEntry { key: "f7a0aa1e99089f11f0fcd0a634ecbbf0:vs", byte_offset: 248944, byte_len: 1084 },
 ];
 
+#[cfg(any(feature = "effects-shaders", test))]
 #[rustfmt::skip]
 pub(crate) const EFFECTS_ENTRIES: &[BuiltinDxbcEntry] = &[
     BuiltinDxbcEntry { key: "01cdc66592d6430dbc4ec44d19f07afc:fs", byte_offset: 0, byte_len: 20696 },

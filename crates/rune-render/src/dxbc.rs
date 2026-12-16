@@ -214,11 +214,13 @@ impl Shaders {
     /// Creates a single WGSL `ShaderModule` for both stages of a built-in `effects_*` shader,
     /// registering the lazy effects archive without pulling `uber_*` archives into callers.
     #[inline]
+    #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
     pub(crate) fn from_effect_wgsl(
         device: &rune_gpu::Device,
         label: Option<&str>,
         wgsl: &str,
     ) -> Self {
+        #[cfg(any(feature = "layer-effects", test))]
         rune_gpu::register_effects_metallib();
         Self::from_flat_wgsl(device, label, wgsl)
     }

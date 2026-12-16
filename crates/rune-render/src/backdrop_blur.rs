@@ -8,20 +8,32 @@
 
 use super::*;
 
+#[cfg(any(feature = "layer-effects", test))]
 mod draw;
+#[cfg(any(feature = "layer-effects", test))]
 pub mod filter;
+#[cfg(any(feature = "layer-effects", test))]
 pub mod hooks;
+#[cfg(any(feature = "layer-effects", test))]
 pub mod pipelines;
+#[cfg(any(feature = "layer-effects", test))]
 pub mod plan;
+#[cfg(any(feature = "layer-effects", test))]
 mod prefix;
 
+#[cfg(any(feature = "layer-effects", test))]
 pub use hooks::register_backdrop_blur;
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hooks::backdrop_blur_registered;
 
+#[cfg(any(feature = "layer-effects", test))]
 pub use filter::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, FILTER_COMPOSITE_WGSL, filter_composite_wgsl};
+#[cfg(any(feature = "layer-effects", test))]
 pub use pipelines::WarmedBackdropBlur;
+#[cfg(any(feature = "layer-effects", test))]
 pub use plan::{LayerStep, Plan, level_scissor, plan_region};
+#[cfg(any(feature = "layer-effects", test))]
 #[cfg(any(test, feature = "test-hooks"))]
 pub use plan::{levels, pyramid_target_size, target_capacity};
 
@@ -73,12 +85,15 @@ pub fn jimenez_down13(taps: [[f32; 4]; 13]) -> [f32; 4] {
     })
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// The down and up passes' shader (`backdrop_blur.wgsl`).
 pub const BLUR_WGSL: &str = super::uber_wgsl::BACKDROP_BLUR;
 
+#[cfg(any(feature = "layer-effects", test))]
 /// The composite's shader: the clip helpers, then `backdrop_composite.wgsl`.
 pub fn composite_wgsl() -> String { [CLIP_WGSL, "\n", super::uber_wgsl::BACKDROP_COMPOSITE].concat() }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Level {
@@ -93,6 +108,7 @@ pub struct Level {
     pub place: [f32; 4],
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 const _: () = {
     assert!(std::mem::size_of::<Level>() == 64);
     assert!(std::mem::offset_of!(Level, w) == 0);
@@ -100,11 +116,15 @@ const _: () = {
     assert!(std::mem::offset_of!(Level, map) == 32);
     assert!(std::mem::offset_of!(Level, place) == 48);
 };
+#[cfg(any(feature = "layer-effects", test))]
 crate::pod::impl_pod_zeroable!(Level { w: [f32; 4], region: [f32; 4], map: [f32; 4], place: [f32; 4] });
 
+#[cfg(any(feature = "layer-effects", test))]
 static NEXT_PYRAMID_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+#[cfg(any(feature = "layer-effects", test))]
 static NEXT_PYRAMID_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[cfg(any(feature = "layer-effects", test))]
 /// One record's pyramid run, prepared with its uniforms and batch placement.
 #[derive(Clone, Copy)]
 pub struct Record {
@@ -134,6 +154,7 @@ pub struct Record {
     pub filter_preserves_alpha: bool,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 impl Record {
     pub(crate) fn cache_key(&self) -> plan::CachedRecord {
         plan::CachedRecord {
@@ -149,6 +170,7 @@ impl Record {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Fail-closed signature of everything rendered into the root pass up to the final
 /// `KIND_BACKDROP_BLUR` record of a single root-pass batch, used to reuse a confirmed GPU
 /// pyramid across whole-frame `ActivePass::Owned` redraws when only foreground content after
@@ -167,12 +189,14 @@ pub struct BackdropPrefixSig {
     pub hash: (u64, u64),
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[derive(Clone, Copy)]
 pub struct Batch {
     /// Exclusive end index inside `BackdropBlur::batch_members` / `batch_regions`.
     pub end: u32,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 pub struct EncodedBatch {
     pub epoch: u64,
     pub format: rune_gpu::TextureFormat,
@@ -184,6 +208,7 @@ pub struct EncodedBatch {
     pub records: Vec<plan::CachedRecord>,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 pub struct Pyramid {
     /// Monotonic rebuild generation so lazy filter bind groups track `up[0]` lifetime.
     pub generation: u64,
@@ -210,6 +235,7 @@ pub struct Pyramid {
     pub encoded: std::sync::Mutex<Option<EncodedBatch>>,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 pub struct BackdropBlur {
     pub warmed: WarmedBackdropBlur,
     pub _dummy_texture: rune_staging::OwnedTexture,
@@ -246,6 +272,7 @@ pub struct BackdropBlur {
     pub encoded_passes: std::sync::atomic::AtomicU64,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 impl BackdropBlur {
     pub fn from_warmed(device: &rune_gpu::Device, warmed: WarmedBackdropBlur) -> Self {
         hooks::register_backdrop_blur();
@@ -720,6 +747,7 @@ impl BackdropBlur {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[cold]
 #[inline(never)]
 fn log_encode_batch_fallback(
@@ -737,6 +765,7 @@ fn log_encode_batch_fallback(
     });
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Writes the `SLOTS` dynamic uniform entries for `record` into `dst` and returns the record's
 /// `place` vector (`[virt_origin.x, virt_origin.y, extent.x, extent.y]`).
 pub(crate) fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32, pyramid_size: [u32; 2], corner: [f32; 2], held: [f32; 2]) -> [f32; 4] {
@@ -786,3 +815,340 @@ pub(crate) fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32,
     }
     place
 }
+
+#[cfg(not(any(feature = "layer-effects", test)))]
+#[allow(dead_code)]
+mod stub {
+    use std::hash::{Hash, Hasher};
+
+    use super::{Instance, MIPS, Renderer, SIGMAS, STEP};
+    use crate::ActivePass;
+
+    pub mod hooks {
+        use super::WarmedBackdropBlur;
+        use super::BackdropBlur;
+        use crate::{Instance, Renderer};
+
+        pub(crate) struct BackdropBlurHooks {
+            pub(crate) has_active_backdrop_blur: fn(&Renderer, (u32, u32), bool) -> bool,
+        }
+
+        #[inline]
+        pub fn register_backdrop_blur() {}
+
+        #[inline(always)]
+        pub(crate) fn get() -> Option<&'static BackdropBlurHooks> {
+            None
+        }
+
+        #[inline]
+        pub(crate) fn from_warmed(
+            _device: &rune_gpu::Device,
+            _warmed: WarmedBackdropBlur,
+        ) -> Option<BackdropBlur> {
+            None
+        }
+
+        #[inline]
+        pub(crate) fn bind_backdrop(
+            _blur: &mut BackdropBlur,
+            _device: &rune_gpu::Device,
+            _format: rune_gpu::TextureFormat,
+            _view: &rune_gpu::TextureView,
+        ) {
+        }
+
+        #[inline]
+        pub(crate) fn unbind_backdrop(_blur: &mut BackdropBlur, _format: rune_gpu::TextureFormat) {}
+
+        #[inline]
+        pub(crate) fn ensure_composite(
+            _blur: &mut BackdropBlur,
+            _device: &rune_gpu::Device,
+            _format: rune_gpu::TextureFormat,
+        ) {
+        }
+
+        #[inline]
+        pub(crate) fn drop_pyramid(_blur: &mut BackdropBlur) {}
+
+        #[inline]
+        pub(crate) fn give_back(_blur: &mut BackdropBlur) {}
+
+        #[inline]
+        pub(crate) fn drop_shader_module(_blur: &mut BackdropBlur) {}
+    }
+
+    pub mod filter {
+        use super::{Hash, Hasher};
+        use super::super::SLOT;
+
+        pub const BACKDROP_FILTER_PARAM: f32 = 1.0;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct BackdropFilterDraw {
+            pub instance: u32,
+            pub matrix: rune_core::ColorMatrix,
+            pub state_hash: u64,
+        }
+
+        impl BackdropFilterDraw {
+            #[inline]
+            pub fn new(instance: u32, matrix: rune_core::ColorMatrix) -> Self {
+                let matrix = matrix.canonicalize();
+                let mut h = rune_motion::Fx::default();
+                matrix.hash(&mut h);
+                Self { instance, matrix, state_hash: h.finish() }
+            }
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct BackdropCompositeUniform {
+            pub place: [f32; 4],
+            pub r_row: [f32; 4],
+            pub g_row: [f32; 4],
+            pub b_row: [f32; 4],
+            pub a_row: [f32; 4],
+            pub bias: [f32; 4],
+        }
+
+        const _: () = {
+            assert!(size_of::<BackdropCompositeUniform>() == 96);
+            assert!(size_of::<BackdropCompositeUniform>() <= SLOT as usize);
+        };
+        crate::pod::impl_pod_zeroable!(BackdropCompositeUniform {
+            place: [f32; 4], r_row: [f32; 4], g_row: [f32; 4], b_row: [f32; 4], a_row: [f32; 4], bias: [f32; 4],
+        });
+
+        impl BackdropCompositeUniform {
+            #[inline]
+            pub fn from_matrix(place: [f32; 4], matrix: rune_core::ColorMatrix) -> Self {
+                let m = matrix.to_array();
+                Self {
+                    place,
+                    r_row: [m[0], m[1], m[2], m[3]],
+                    g_row: [m[5], m[6], m[7], m[8]],
+                    b_row: [m[10], m[11], m[12], m[13]],
+                    a_row: [m[15], m[16], m[17], m[18]],
+                    bias: [m[4], m[9], m[14], m[19]],
+                }
+            }
+
+            #[inline]
+            pub fn preserves_alpha(&self) -> bool {
+                self.a_row == [0.0, 0.0, 0.0, 1.0] && self.bias[3] == 0.0
+            }
+        }
+
+        pub const FILTER_COMPOSITE_WGSL: &str = "";
+
+        #[inline]
+        pub fn filter_composite_wgsl() -> String {
+            String::new()
+        }
+
+        #[inline]
+        pub const fn backdrop_filter_composite_abi_hash() -> u64 {
+            0x0d5e_17a3_6d89_4633
+        }
+    }
+
+    pub struct WarmedBackdropBlur {
+        pub format: rune_gpu::TextureFormat,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Plan {
+        pub levels: usize,
+        pub share: f32,
+        pub region: [f32; 4],
+        pub origin: [f32; 2],
+        pub size: [u32; 2],
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum LayerStep {
+        Skip { end: u32 },
+        Inline,
+        Composite { end: u32, bounds: [f32; 4] },
+        Barrier,
+    }
+
+    pub fn levels(sigma: f32, top: usize) -> (usize, f32) {
+        let top = top.clamp(1, SIGMAS.len() - 1);
+        let sigma = sigma.clamp(SIGMAS[0], SIGMAS[top]);
+        let n = (1..=top).find(|&n| sigma <= SIGMAS[n]).unwrap_or(top);
+        let (a, b) = (SIGMAS[n - 1], SIGMAS[n]);
+        (n, ((sigma * sigma - a * a) / (b * b - a * a)).clamp(0.0, 1.0))
+    }
+
+    pub fn plan_region(i: &Instance, viewport: (u32, u32)) -> Option<Plan> {
+        let sigma = i.params[0];
+        if !sigma.is_finite() || !i.rect.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let (n, share) = levels(sigma, MIPS as usize - 1);
+        let reach = sigma.max(0.0).min(SIGMAS[n]) * 3.0 + 2.0;
+        let v = [viewport.0 as f32, viewport.1 as f32];
+        let region = [
+            (i.rect[0] - reach).max(0.0),
+            (i.rect[1] - reach).max(0.0),
+            (i.rect[0] + i.rect[2] + reach).min(v[0]),
+            (i.rect[1] + i.rect[3] + reach).min(v[1]),
+        ];
+        if !(region[2] > region[0] && region[3] > region[1]) {
+            return None;
+        }
+        let align = (2u32 << n) as f32;
+        let origin = [(region[0] / align).floor() * align, (region[1] / align).floor() * align];
+        let size = [0, 1].map(|k| ((((region[k + 2] - origin[k]) / 2.0).ceil() as u32).next_multiple_of(STEP)).max(STEP));
+        Some(Plan { levels: n, share, region, origin, size })
+    }
+
+    pub fn level_scissor(region: [f32; 4], origin: [f32; 2], pyramid: [u32; 2], m: usize) -> (u32, u32, u32, u32) {
+        let k = (2u32 << m) as f32;
+        let (w, h) = ((pyramid[0] >> m).max(1), (pyramid[1] >> m).max(1));
+        let x = (((region[0] - origin[0]) / k).floor() as u32).saturating_sub(2).min(w - 1);
+        let y = (((region[1] - origin[1]) / k).floor() as u32).saturating_sub(2).min(h - 1);
+        let r = (((region[2] - origin[0]) / k).ceil() as u32 + 2).min(w);
+        let b = (((region[3] - origin[1]) / k).ceil() as u32 + 2).min(h);
+        (x, y, r.max(x + 1), b.max(y + 1))
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct BackdropPrefixSig;
+
+    pub struct BackdropBlur {
+        pub first: Vec<(rune_gpu::TextureFormat, rune_gpu::BindGroup)>,
+        pub prepared_prefix_sig: Option<BackdropPrefixSig>,
+        pub white_uploaded: bool,
+    }
+
+    impl BackdropBlur {
+        #[inline]
+        pub fn is_idle(&self) -> bool {
+            true
+        }
+
+        #[inline]
+        pub fn residency_bytes(&self) -> (u64, u32, u64, u64, u32) {
+            (0, 0, 0, 0, 0)
+        }
+
+        #[inline]
+        pub fn gpu_resource_bytes(&self) -> (u64, u32, u64, u32) {
+            (0, 0, 0, 0)
+        }
+    }
+
+    impl Renderer {
+        #[doc(hidden)]
+        pub fn set_backdrop_filters(&mut self, filters: &[filter::BackdropFilterDraw]) {
+            self.layers.pending_backdrop_filters.clear();
+            self.layers.pending_backdrop_filters.extend_from_slice(filters);
+            if !self.layers.pending_backdrop_filters.is_sorted_by_key(|f| f.instance) {
+                self.layers.pending_backdrop_filters.sort_unstable_by_key(|f| f.instance);
+            }
+        }
+
+        #[inline]
+        pub(crate) fn root_blur_occluded(&self, _at: u32, _cull_root_blurs: bool) -> bool {
+            false
+        }
+
+        #[inline]
+        pub fn has_backdrop_blur(&self) -> bool {
+            false
+        }
+
+        #[inline]
+        pub fn has_backdrop_blur_at(&self, _at: u32) -> bool {
+            false
+        }
+
+        #[inline]
+        pub fn is_backdrop_blur_single_batch(&self) -> bool {
+            false
+        }
+
+        #[inline]
+        pub fn backdrop_blur_pyramid_epoch(&self) -> Option<u64> {
+            None
+        }
+
+        #[inline]
+        pub fn has_cached_backdrop_blur(
+            &self,
+            _at: u32,
+            _format: rune_gpu::TextureFormat,
+            _expected_epoch: u64,
+        ) -> bool {
+            false
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[inline]
+        pub fn prepare_backdrop_blur(
+            &mut self,
+            _device: &rune_gpu::Device,
+            _queue: &rune_gpu::Queue,
+            _instances: &[Instance],
+            _viewport: (u32, u32),
+            _byte_source: bool,
+            _unsubmitted_flush: bool,
+            _cull_root_blurs: bool,
+        ) {
+        }
+
+        #[inline]
+        pub fn draw_backdrop_blur(
+            &self,
+            _pass: &mut ActivePass<'_, '_>,
+            _format: rune_gpu::TextureFormat,
+            _at: u32,
+            _instance: &Instance,
+            _target: Option<usize>,
+            _cull_end: u32,
+        ) {
+        }
+
+        #[inline]
+        pub(crate) fn root_pass_clear_bits(
+            &self,
+            _view: &rune_gpu::TextureView,
+            _load: &rune_gpu::LoadOp<rune_gpu::Color>,
+            _raw_range: &std::ops::Range<u32>,
+            _unscaled_viewport: bool,
+        ) -> Option<[u64; 4]> {
+            None
+        }
+
+        #[inline]
+        pub(crate) fn whole_pass_cached_blur_epoch(
+            &self,
+            _view: &rune_gpu::TextureView,
+            _format: rune_gpu::TextureFormat,
+            _load: &rune_gpu::LoadOp<rune_gpu::Color>,
+            _raw_range: &std::ops::Range<u32>,
+            _unscaled_viewport: bool,
+        ) -> Option<u64> {
+            None
+        }
+
+        #[inline]
+        pub(crate) fn record_backdrop_blur_read(&self, _encoder: &mut rune_gpu::CommandEncoder) {}
+    }
+}
+
+#[cfg(not(any(feature = "layer-effects", test)))]
+pub use stub::{
+    BackdropBlur, BackdropPrefixSig, LayerStep, Plan, WarmedBackdropBlur, filter,
+    filter::{
+        BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, FILTER_COMPOSITE_WGSL,
+        filter_composite_wgsl,
+    },
+    hooks,
+    hooks::register_backdrop_blur,
+    level_scissor, levels, plan_region,
+};
