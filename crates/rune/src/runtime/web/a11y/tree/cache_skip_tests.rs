@@ -442,3 +442,35 @@ fn sticky_header_scroll_updates_static_child_parent_relative_coords() {
     rt.frame(0.0);
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "sticky-child-return").is_some());
 }
+
+#[test]
+fn sibling_run_skip_does_not_bypass_inline_join_across_unmirrored_spacer_after_lang_change() {
+    struct State { lead_lang: &'static str, rev: u64 }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let lang = s.lead_lang;
+        row()
+            .key("line")
+            .size(300.0, 32.0)
+            .child(memo("lead", s.rev, move || text("Hello ").lang(lang)))
+            .child(memo("spacer", 0u64, || el().size(0.0, 0.0)))
+            .child(memo("tail", 0u64, || text("world").lang("fr")))
+    }
+
+    let mut rt = Runtime::new(State { lead_lang: "en", rev: 0 }, view, (320.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut mirror, mut model) = (A11yMirror::default(), MirrorModel::default());
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "lang-spacer-init").is_some());
+    assert_eq!(rt.web_a11y_items().len(), 2, "en and fr tokens must stay separate");
+
+    // Switching lead to "fr" lets tail join lead right across the unmirrored spacer memo.
+    rt.update(|s, _| { s.lead_lang = "fr"; s.rev = 1; });
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "lang-spacer-join").is_some());
+    assert_eq!(rt.web_a11y_items().len(), 1, "matching fr tokens must join across unmirrored spacer");
+
+    // Switching lead back to "en" splits them cleanly again.
+    rt.update(|s, _| { s.lead_lang = "en"; s.rev = 2; });
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "lang-spacer-split").is_some());
+    assert_eq!(rt.web_a11y_items().len(), 2, "diverging en/fr tokens must split again");
+}

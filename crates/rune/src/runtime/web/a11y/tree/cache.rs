@@ -267,7 +267,7 @@ impl RuntimeCore {
                 && let Some(run) = try_skip_sibling_run(
                     self, nodes, prev_nodes, prev_poses, prev_items_len, spatial_dirty,
                     &skip_ctx, parent_rec, i, o, sp, entering, up_pose, parent_is_vl,
-                    parent_is_growth, inline, stage.new_items_len,
+                    parent_is_growth, inline,
                 )
             {
                 commit_skipped_sibling_run(

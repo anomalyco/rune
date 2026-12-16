@@ -378,7 +378,6 @@ pub(super) fn try_skip_sibling_run(
     parent_is_virtual_list: bool,
     parent_is_growth: bool,
     inline: Option<Inline>,
-    new_items_len: usize,
 ) -> Option<SiblingRunSkip> {
     let p = parent_rec.node;
     if !ctx.strict_preorder
@@ -428,10 +427,13 @@ pub(super) fn try_skip_sibling_run(
     {
         return None;
     }
+    // Bail out if an incoming inline run belongs to this parent: an unmirrored leading spacer
+    // inside `i..run_end` would carry that inline state into a later text sibling that must now
+    // be checked for joining (e.g. after a preceding sibling's language changed).
     if first_r.items_start == NONE
         || first_r.inh != entering
+        || inline.is_some_and(|l| l.parent == Some(p))
         || has_index_in_range(spatial_dirty, i, run_end)
-        || would_join_inline(core, &nodes[i], first_r.flags, entering, ctx.root_lang, inline, new_items_len)
     {
         return None;
     }
