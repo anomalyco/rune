@@ -22,6 +22,7 @@ pub(super) struct MeasureRequest {
     pub(super) slot: SlotId,
     pub(super) input: LayoutInput,
     pub(super) extra_margin: f32,
+    pub(super) clamp: Option<f32>,
 }
 
 
@@ -98,6 +99,8 @@ pub(super) fn ensure_measured(
     kind: MeasureKind,
     other_size: Option<f32>,
     area: Size<Option<f32>>,
+    auto_min_is_content: bool,
+    fixed_track_limit: Option<f32>,
 ) -> Result<f32, MeasureRequest> {
     let item = &mut solver.store.scratch.grid_items[item_idx];
     item.invalidate_axis_cache(axis, other_size);
@@ -116,41 +119,42 @@ pub(super) fn ensure_measured(
     let border = item.border.resolve_or_zero(area.width).map(finite_or_zero);
     let pb = (pad + border).map(finite_or_zero).sum_axes().map(finite_or_zero);
     let pb_axis = pb.get(axis);
-    let adj = if item.box_sizing == BoxSizing::ContentBox { pb_axis } else { 0.0 };
+    let adj_size = if item.box_sizing == BoxSizing::ContentBox { pb } else { Size::ZERO };
+    let adj = adj_size.get(axis);
     let min_style = finite(item.min_size.get(axis).maybe_resolve(area.get(axis)).map(|v| v + adj));
     let max_style = finite(item.max_size.get(axis).maybe_resolve(area.get(axis)).map(|v| v + adj));
-    let pref_style = finite(item.size.get(axis).maybe_resolve(area.get(axis)).map(|v| v + adj));
-    let is_scroll = item.overflow.get(axis).is_scroll_container();
+    let pref_style = item
+        .size
+        .maybe_resolve(area)
+        .map(finite)
+        .maybe_apply_aspect_ratio(item.aspect_ratio)
+        .maybe_add(adj_size)
+        .map(finite)
+        .get(axis);
 
-    if kind == MeasureKind::Minimum {
+    if let Some(p) = pref_style {
+        let clamped = finite_add(p.maybe_clamp(min_style, max_style).max(pb_axis), margins);
+        match kind {
+            MeasureKind::Minimum => item.minimum_cache.set(axis, Some(clamped)),
+            MeasureKind::MinContent => item.min_content_cache.set(axis, Some(clamped)),
+            MeasureKind::MaxContent => item.max_content_cache.set(axis, Some(clamped)),
+        }
+        return Ok(clamped);
+    }
+
+    let size_dim = item.size.get(axis);
+    let size_behaves_as_auto = !size_dim.is_sizing_keyword() || size_dim.is_stretch();
+    if kind == MeasureKind::Minimum && size_behaves_as_auto {
         if let Some(ms) = min_style {
             let v = finite_add(ms.max(pb_axis), margins);
             item.minimum_cache.set(axis, Some(v));
             return Ok(v);
         }
-        if is_scroll {
+        let is_scroll = item.overflow.get(axis).is_scroll_container();
+        if is_scroll || !auto_min_is_content {
             let v = finite_add(pb_axis, margins);
             item.minimum_cache.set(axis, Some(v));
             return Ok(v);
-        }
-    }
-
-    if let Some(p) = pref_style {
-        let clamped = finite_add(p.maybe_clamp(min_style, max_style).max(pb_axis), margins);
-        match kind {
-            MeasureKind::Minimum => {
-                // Bounded by preferred size; still measure min-content only if smaller.
-                item.minimum_cache.set(axis, Some(clamped));
-                return Ok(clamped);
-            }
-            MeasureKind::MinContent => {
-                item.min_content_cache.set(axis, Some(clamped));
-                return Ok(clamped);
-            }
-            MeasureKind::MaxContent => {
-                item.max_content_cache.set(axis, Some(clamped));
-                return Ok(clamped);
-            }
         }
     }
 
@@ -175,9 +179,13 @@ pub(super) fn ensure_measured(
         available_space: avail,
         vertical_margins_are_collapsible: Line::FALSE,
     };
+    let clamp = (kind == MeasureKind::Minimum && size_behaves_as_auto)
+        .then_some(fixed_track_limit)
+        .flatten()
+        .map(|lim| lim.max(pb_axis));
     if let Some(out) = solver.try_eval_immediate(slot, inp, false) {
         let raw = out.size.get(axis);
-        let val = record_measured(solver, item_idx, axis, kind, raw, margins);
+        let val = record_measured(solver, item_idx, axis, kind, raw, margins, clamp);
         Ok(val)
     } else {
         Err(MeasureRequest {
@@ -186,6 +194,7 @@ pub(super) fn ensure_measured(
             slot,
             input: inp,
             extra_margin: margins,
+            clamp,
         })
     }
 }
@@ -197,9 +206,12 @@ pub(super) fn record_measured(
     kind: MeasureKind,
     raw_size: f32,
     margins: f32,
+    clamp: Option<f32>,
 ) -> f32 {
     let item = &mut solver.store.scratch.grid_items[item_idx];
-    let v = finite_add(finite_or_zero(raw_size), finite_or_zero(margins));
+    let raw = finite_or_zero(raw_size);
+    let raw = clamp.map_or(raw, |c| raw.min(c));
+    let v = finite_add(raw, finite_or_zero(margins));
     match kind {
         MeasureKind::Minimum => item.minimum_cache.set(axis, Some(v)),
         MeasureKind::MinContent => item.min_content_cache.set(axis, Some(v)),

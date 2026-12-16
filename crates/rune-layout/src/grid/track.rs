@@ -15,7 +15,7 @@ use super::measure::{MeasureKind, MeasureRequest, ensure_measured, span_other_si
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrackStage {
     Init,
-    Intrinsic { span: u16, substep: u8, cursor: u32 },
+    Intrinsic { span: u16, substep: u8, flex_phase: bool, cursor: u32 },
     MeasureFlex { cursor: u32 },
     Finalize,
 }
@@ -104,18 +104,22 @@ pub(super) fn step_size_tracks(
                     t.incurred_increase = 0.0;
                     t.infinitely_growable = false;
                 }
-                let has_intrinsic = tracks.iter().any(|t| !t.is_collapsed && t.has_intrinsic());
-                if has_intrinsic
-                    && let Some(span) =
-                        next_item_span(&solver.store.scratch.grid_items[ib..ie], axis, 0)
-                {
-                    *stage = TrackStage::Intrinsic { span, substep: 0, cursor: ib as u32 };
+                let has_intrinsic = tracks.iter().any(|t| {
+                    !t.is_collapsed
+                        && !t.is_gutter
+                        && (t.has_intrinsic()
+                            || (axis_inner.is_none()
+                                && (t.min.uses_percentage() || t.max.uses_percentage())))
+                });
+                *stage = if has_intrinsic {
+                    next_intrinsic_stage(&solver.store.scratch, axis, col_range, row_range, item_range, 0)
                 } else {
-                    *stage = TrackStage::MeasureFlex { cursor: ib as u32 };
-                }
+                    TrackStage::MeasureFlex { cursor: ib as u32 }
+                };
             }
-            TrackStage::Intrinsic { span, substep, cursor } => {
+            TrackStage::Intrinsic { span, substep, flex_phase, cursor } => {
                 // substep: 0=minimum->min, 1=min_content->min, 2=max_content->min, 3=min_content->max, 4=max_content->max
+                // CSS Grid §11.5: commit non-flex items by increasing span first, then all flex-spanning items together.
                 let kind = match substep {
                     0 => MeasureKind::Minimum,
                     1 | 3 => MeasureKind::MinContent,
@@ -124,36 +128,87 @@ pub(super) fn step_size_tracks(
                 let updates_max = substep >= 3;
                 let mut cur = cursor as usize;
                 while cur < ie {
-                    let (item_span, c0, c1, oc0, oc1) = {
+                    let (item_span, c0, c1, oc0, oc1, item_is_scroll) = {
                         let it = &solver.store.scratch.grid_items[cur];
                         let (a0, a1) = it.cell_range(axis);
                         let (b0, b1) = it.cell_range(axis.other());
-                        (it.span_on(axis), a0, a1, b0, b1)
+                        (it.span_on(axis), a0, a1, b0, b1, it.overflow.get(axis).is_scroll_container())
                     };
-                    if item_span != span {
-                        cur += 1;
-                        continue;
-                    }
-                    let (other_sz, any_affected) = {
+                    if !flex_phase && item_span != span { cur += 1; continue; }
+                    let (other_sz, spans_auto_min, any_affected, fixed_limit, full_limit) = {
                         let sc = &mut solver.store.scratch;
                         let (tracks, other_tracks) = split_tracks(sc, axis, cb, ce, rb, re);
+                        if item_spans_flex(tracks, c0, c1) != flex_phase { cur += 1; continue; }
                         let osz = span_other_size(other_tracks, oc0, oc1, use_other_base, other_inner);
+                        let sam = (c0..c1).any(|c| {
+                            let t = &tracks[2 * c + 1];
+                            !t.is_collapsed && !t.is_gutter && min_behaves_as_auto(t.min, axis_inner)
+                        });
                         let affected = (c0..c1).any(|c| {
                             let t = &tracks[2 * c + 1];
-                            !t.is_collapsed && !t.is_gutter && track_affected(t, substep)
+                            !t.is_collapsed && !t.is_gutter && track_affected(t, substep, axis_inner, flex_phase)
                         });
-                        (osz, affected)
+                        let (fix_l, full_l) = if affected && substep == 0 {
+                            (
+                                spanned_track_limit(tracks, c0, c1, axis_inner, false),
+                                spanned_track_limit(tracks, c0, c1, axis_inner, true),
+                            )
+                        } else { (None, None) };
+                        (osz, sam, affected, fix_l, full_l)
                     };
-                    if !any_affected {
-                        cur += 1;
-                        continue;
-                    }
-                    let area = Size::from_axes(axis, axis_inner, other_sz);
-                    let contrib = match ensure_measured(solver, cur, axis, kind, other_sz, area) {
-                        Ok(v) => v,
-                        Err(req) => {
-                            *stage = TrackStage::Intrinsic { span, substep, cursor: cur as u32 };
-                            return Err(req);
+                    if !any_affected { cur += 1; continue; }
+                    let auto_min_is_content = spans_auto_min && (item_span == 1 || !flex_phase);
+                    // CSS Grid §11.5: sized-axis percentages behave as `auto` until spanned tracks are sized.
+                    let area = Size::from_axes(axis, None, other_sz);
+                    let contrib = if substep == 0 {
+                        let min_c = match ensure_measured(
+                            solver, cur, axis, kind, other_sz, area, auto_min_is_content, fixed_limit,
+                        ) {
+                            Ok(v) => v,
+                            Err(req) => {
+                                *stage = TrackStage::Intrinsic { span, substep, flex_phase, cursor: cur as u32 };
+                                return Err(req);
+                            }
+                        };
+                        if matches!(axis_avail, AvailableSpace::MinContent | AvailableSpace::MaxContent)
+                            && !item_is_scroll
+                        {
+                            let mc = match ensure_measured(
+                                solver, cur, axis, MeasureKind::MinContent, other_sz, area, false, None,
+                            ) {
+                                Ok(v) => v,
+                                Err(req) => {
+                                    *stage = TrackStage::Intrinsic { span, substep, flex_phase, cursor: cur as u32 };
+                                    return Err(req);
+                                }
+                            };
+                            let limited_mc = full_limit.map_or(mc, |l| mc.min(l)).max(min_c);
+                            if flex_phase {
+                                let (tracks, _) = split_tracks(&mut solver.store.scratch, axis, cb, ce, rb, re);
+                                let (mut inflex_sum, mut flex_sum) = (0.0f32, 0.0f32);
+                                for i in (2 * c0 + 1)..=(2 * c1 - 1) {
+                                    let t = &tracks[i];
+                                    if t.is_collapsed { continue; }
+                                    if t.is_gutter || !t.is_flexible() {
+                                        inflex_sum += t.base_size;
+                                    } else {
+                                        flex_sum += finite_flex(t);
+                                    }
+                                }
+                                min_c.max(inflex_sum + (limited_mc - inflex_sum).max(0.0) * flex_sum.min(1.0))
+                            } else {
+                                limited_mc
+                            }
+                        } else {
+                            min_c
+                        }
+                    } else {
+                        match ensure_measured(solver, cur, axis, kind, other_sz, area, false, None) {
+                            Ok(v) => v,
+                            Err(req) => {
+                                *stage = TrackStage::Intrinsic { span, substep, flex_phase, cursor: cur as u32 };
+                                return Err(req);
+                            }
                         }
                     };
                     let (tracks, _) = split_tracks(&mut solver.store.scratch, axis, cb, ce, rb, re);
@@ -161,9 +216,7 @@ pub(super) fn step_size_tracks(
                     let mut eligible = 0usize;
                     for i in (2 * c0 + 1)..=(2 * c1 - 1) {
                         let t = &tracks[i];
-                        if t.is_collapsed {
-                            continue;
-                        }
+                        if t.is_collapsed { continue; }
                         if t.is_gutter {
                             current += t.base_size;
                         } else {
@@ -172,47 +225,51 @@ pub(super) fn step_size_tracks(
                             } else {
                                 t.base_size
                             };
-                            if track_affected(t, substep) {
+                            if track_affected(t, substep, axis_inner, flex_phase) {
                                 eligible += 1;
                             }
                         }
                     }
                     let extra = if contrib.is_finite() { (contrib - current).max(0.0) } else { 0.0 };
                     if extra > 0.0 && eligible > 0 {
-                        distribute_extra(tracks, c0, c1, substep, extra, updates_max, axis_inner);
+                        distribute_extra(
+                            tracks, c0, c1, substep, extra, updates_max, axis_inner, flex_phase, item_is_scroll,
+                        );
                     }
                     cur += 1;
                 }
-                // Commit planned increases for this (span, substep).
+                // Commit planned increases for this (phase, span, substep).
                 {
                     let (tracks, _) = split_tracks(&mut solver.store.scratch, axis, cb, ce, rb, re);
                     for t in tracks.iter_mut() {
-                        if t.planned_increase > 0.0 {
-                            if updates_max {
+                        if updates_max {
+                            if t.planned_increase > 0.0 {
                                 if t.growth_limit.is_infinite() {
                                     t.growth_limit = t.base_size + t.planned_increase;
+                                    t.infinitely_growable = substep == 3;
                                 } else {
                                     t.growth_limit += t.planned_increase;
+                                    if substep != 3 { t.infinitely_growable = false; }
                                 }
-                            } else {
-                                t.base_size += t.planned_increase;
-                                if t.growth_limit < t.base_size {
-                                    t.growth_limit = t.base_size;
-                                }
+                                t.planned_increase = 0.0;
+                            } else if substep == 4 {
+                                t.infinitely_growable = false;
                             }
+                        } else if t.planned_increase > 0.0 {
+                            t.base_size += t.planned_increase;
+                            if t.growth_limit < t.base_size { t.growth_limit = t.base_size; }
                             t.planned_increase = 0.0;
                         }
                     }
                 }
-                if substep < 4 {
-                    *stage = TrackStage::Intrinsic { span, substep: substep + 1, cursor: ib as u32 };
-                } else if let Some(next_span) =
-                    next_item_span(&solver.store.scratch.grid_items[ib..ie], axis, span)
-                {
-                    *stage = TrackStage::Intrinsic { span: next_span, substep: 0, cursor: ib as u32 };
+                let max_substep = if flex_phase { 2 } else { 4 };
+                *stage = if substep < max_substep {
+                    TrackStage::Intrinsic { span, substep: substep + 1, flex_phase, cursor: ib as u32 }
+                } else if !flex_phase {
+                    next_intrinsic_stage(&solver.store.scratch, axis, col_range, row_range, item_range, span)
                 } else {
-                    *stage = TrackStage::MeasureFlex { cursor: ib as u32 };
-                }
+                    TrackStage::MeasureFlex { cursor: ib as u32 }
+                };
             }
             TrackStage::MeasureFlex { cursor } => {
                 let need_flex = expand_avail == AvailableSpace::MaxContent && {
@@ -232,18 +289,12 @@ pub(super) fn step_size_tracks(
                         (a0, a1, b0, b1)
                     };
                     let (spans_flex, other_sz) = {
-                        let sc = &mut solver.store.scratch;
-                        let (tracks, other_tracks) = split_tracks(sc, axis, cb, ce, rb, re);
-                        let sf = (c0..c1).any(|c| {
-                            let t = &tracks[2 * c + 1];
-                            !t.is_collapsed && !t.is_gutter && t.is_flexible()
-                        });
-                        let osz = span_other_size(other_tracks, oc0, oc1, use_other_base, other_inner);
-                        (sf, osz)
+                        let (tracks, other_tracks) = split_tracks(&mut solver.store.scratch, axis, cb, ce, rb, re);
+                        (item_spans_flex(tracks, c0, c1), span_other_size(other_tracks, oc0, oc1, use_other_base, other_inner))
                     };
                     if spans_flex {
-                        let area = Size::from_axes(axis, axis_inner, other_sz);
-                        if let Err(req) = ensure_measured(solver, cur, axis, MeasureKind::MaxContent, other_sz, area) {
+                        let area = Size::from_axes(axis, None, other_sz);
+                        if let Err(req) = ensure_measured(solver, cur, axis, MeasureKind::MaxContent, other_sz, area, false, None) {
                             *stage = TrackStage::MeasureFlex { cursor: cur as u32 };
                             return Err(req);
                         }
@@ -277,61 +328,166 @@ pub(super) fn step_size_tracks(
 }
 
 #[inline]
-fn next_item_span(items: &[GridItemState], axis: AbstractAxis, after: u16) -> Option<u16> {
-    items.iter().map(|it| it.span_on(axis)).filter(|&s| s > after).min()
+fn item_spans_flex(tracks: &[GridTrackState], c0: usize, c1: usize) -> bool {
+    (c0..c1).any(|c| { let t = &tracks[2 * c + 1]; !t.is_collapsed && !t.is_gutter && t.is_flexible() })
+}
+
+fn next_intrinsic_stage(
+    sc: &crate::scratch::SolverScratch, axis: AbstractAxis,
+    (cb, ce): (usize, usize), (rb, re): (usize, usize), (ib, ie): (usize, usize), after_span: u16,
+) -> TrackStage {
+    let tracks = match axis {
+        AbstractAxis::Inline => &sc.grid_cols[cb..ce],
+        AbstractAxis::Block => &sc.grid_rows[rb..re],
+    };
+    let has_flex = tracks.iter().any(|t| !t.is_collapsed && !t.is_gutter && t.is_flexible());
+    let (mut best, mut any_flex) = (None::<u16>, false);
+    for it in &sc.grid_items[ib..ie] {
+        let (c0, c1) = it.cell_range(axis);
+        if has_flex && item_spans_flex(tracks, c0, c1) {
+            any_flex = true;
+        } else {
+            let s = it.span_on(axis);
+            if s > after_span && best.is_none_or(|b| s < b) { best = Some(s); }
+        }
+    }
+    let cursor = ib as u32;
+    if let Some(span) = best {
+        TrackStage::Intrinsic { span, substep: 0, flex_phase: false, cursor }
+    } else if any_flex {
+        TrackStage::Intrinsic { span: 0, substep: 0, flex_phase: true, cursor }
+    } else {
+        TrackStage::MeasureFlex { cursor }
+    }
 }
 
 #[inline]
-fn track_affected(t: &GridTrackState, substep: u8) -> bool {
+fn min_behaves_as_auto(min: CompactLength, axis_inner: Option<f32>) -> bool {
+    min.is_auto() || (axis_inner.is_none() && min.uses_percentage())
+}
+
+#[inline]
+fn max_behaves_as_auto(max: CompactLength, axis_inner: Option<f32>) -> bool {
+    max.is_auto() || (axis_inner.is_none() && max.uses_percentage())
+}
+
+#[inline]
+fn definite_limit(t: &GridTrackState, axis_inner: Option<f32>, include_fit_content: bool) -> Option<f32> {
+    let raw = definite_finite(t.max, axis_inner).or_else(|| {
+        if include_fit_content { t.fit_content_limit(axis_inner).filter(|v| v.is_finite()) } else { None }
+    })?;
+    Some(definite_finite(t.min, axis_inner).map_or(raw, |lo| raw.max(lo)))
+}
+
+#[inline]
+fn spanned_track_limit(
+    tracks: &[GridTrackState], c0: usize, c1: usize, axis_inner: Option<f32>, include_fit_content: bool,
+) -> Option<f32> {
+    if c0 >= c1 { return Some(0.0); }
+    let mut sum = 0.0f32;
+    for i in (2 * c0 + 1)..=(2 * c1 - 1) {
+        let t = &tracks[i];
+        if t.is_collapsed { continue; }
+        sum += if t.is_gutter { t.base_size } else { definite_limit(t, axis_inner, include_fit_content)? };
+    }
+    sum.is_finite().then_some(sum)
+}
+
+#[inline]
+fn track_affected(t: &GridTrackState, substep: u8, axis_inner: Option<f32>, spans_flex: bool) -> bool {
+    if spans_flex && (!t.is_flexible() || substep >= 3) {
+        return false;
+    }
     match substep {
-        0 => t.min.is_auto(),
-        1 => t.min.is_min_content() || t.min.is_auto(),
+        0 => min_behaves_as_auto(t.min, axis_inner) || t.min.is_min_content() || t.min.is_max_content(),
+        1 => t.min.is_min_content() || t.min.is_max_content(),
         2 => t.min.is_max_content(),
-        3 => t.max.is_min_content() || t.max.is_auto() || t.max.is_fit_content(),
-        _ => t.max.is_max_content() || t.max.is_auto() || t.max.is_fit_content(),
+        3 => {
+            t.max.is_min_content()
+                || t.max.is_max_content()
+                || max_behaves_as_auto(t.max, axis_inner)
+                || t.max.is_fit_content()
+        }
+        _ => t.max.is_max_content() || max_behaves_as_auto(t.max, axis_inner) || t.max.is_fit_content(),
     }
 }
 
 fn distribute_extra(
-    tracks: &mut [GridTrackState],
-    c0: usize,
-    c1: usize,
-    substep: u8,
-    mut remaining: f32,
-    updates_max: bool,
-    axis_inner: Option<f32>,
+    tracks: &mut [GridTrackState], c0: usize, c1: usize, substep: u8, mut remaining: f32,
+    updates_max: bool, axis_inner: Option<f32>, spans_flex: bool, item_is_scroll: bool,
 ) {
     for c in c0..c1 {
         tracks[2 * c + 1].incurred_increase = 0.0;
     }
-    let max_iters = tracks.len().saturating_add(1);
-    let mut iters = 0usize;
-    loop {
-        if !remaining.is_finite() || remaining <= 1e-4 || iters >= max_iters {
-            break;
+    distribute_pass(
+        tracks, c0, c1, &mut remaining, substep, updates_max, axis_inner, spans_flex, item_is_scroll, false,
+        |t| {
+            track_affected(t, substep, axis_inner, spans_flex)
+                && (!updates_max || t.growth_limit.is_infinite() || t.infinitely_growable)
+        },
+    );
+    if remaining.is_finite() && remaining > 1e-4 {
+        let prefer_intrinsic_max = !updates_max
+            && (c0..c1).any(|c| {
+                let t = &tracks[2 * c + 1];
+                !t.is_collapsed
+                    && track_affected(t, substep, axis_inner, spans_flex)
+                    && (t.has_intrinsic_max() || max_behaves_as_auto(t.max, axis_inner))
+            });
+        distribute_pass(
+            tracks, c0, c1, &mut remaining, substep, updates_max, axis_inner, spans_flex, item_is_scroll, true,
+            |t| {
+                track_affected(t, substep, axis_inner, spans_flex)
+                    && (!prefer_intrinsic_max
+                        || t.has_intrinsic_max()
+                        || max_behaves_as_auto(t.max, axis_inner))
+            },
+        );
+    }
+    for c in c0..c1 {
+        let t = &mut tracks[2 * c + 1];
+        if t.incurred_increase > t.planned_increase {
+            t.planned_increase = t.incurred_increase;
         }
-        iters += 1;
-        let mut active = 0usize;
+    }
+}
+
+#[inline]
+fn distribute_pass<F: FnMut(&GridTrackState) -> bool>(
+    tracks: &mut [GridTrackState], c0: usize, c1: usize, remaining: &mut f32, substep: u8,
+    updates_max: bool, axis_inner: Option<f32>, spans_flex: bool, item_is_scroll: bool,
+    beyond_limits: bool, mut include: F,
+) {
+    let max_iters = tracks.len().saturating_add(1);
+    for _ in 0..max_iters {
+        if !remaining.is_finite() || *remaining <= 1e-4 { break; }
+        let (mut active, mut flex_sum) = (0usize, 0.0f32);
         for c in c0..c1 {
             let t = &tracks[2 * c + 1];
-            if !t.is_collapsed && track_affected(t, substep) {
-                let cap = track_headroom(t, updates_max, axis_inner);
+            if !t.is_collapsed && include(t) {
+                let cap = track_headroom(t, substep, updates_max, axis_inner, item_is_scroll, beyond_limits);
                 if cap > t.incurred_increase + 1e-4 {
                     active += 1;
+                    if spans_flex { flex_sum += finite_flex(t); }
                 }
             }
         }
-        if active == 0 {
-            break;
-        }
-        let share = remaining / active as f32;
-        let mut spent = 0.0f32;
-        let mut any_clamped = false;
+        if active == 0 { break; }
+        let use_flex = spans_flex && flex_sum.is_finite() && flex_sum > 0.0;
+        let (mut spent, mut any_clamped) = (0.0f32, false);
         for c in c0..c1 {
             let t = &mut tracks[2 * c + 1];
-            if !t.is_collapsed && track_affected(t, substep) {
-                let cap = track_headroom(t, updates_max, axis_inner);
+            if !t.is_collapsed && include(t) {
+                let cap = track_headroom(t, substep, updates_max, axis_inner, item_is_scroll, beyond_limits);
                 if cap > t.incurred_increase + 1e-4 {
+                    let share = if use_flex {
+                        let f = finite_flex(t);
+                        if f <= 0.0 { continue; }
+                        *remaining * (f / flex_sum)
+                    } else {
+                        *remaining / active as f32
+                    };
+                    if !share.is_finite() { continue; }
                     let room = (cap - t.incurred_increase).max(0.0);
                     if share >= room {
                         any_clamped = true;
@@ -344,32 +500,34 @@ fn distribute_extra(
                 }
             }
         }
-        remaining -= spent;
-        if !any_clamped || remaining <= 1e-4 || spent <= 1e-5 {
-            break;
-        }
-    }
-    for c in c0..c1 {
-        let t = &mut tracks[2 * c + 1];
-        if t.incurred_increase > t.planned_increase {
-            t.planned_increase = t.incurred_increase;
-        }
+        *remaining -= spent;
+        if !any_clamped || *remaining <= 1e-4 || spent <= 1e-5 { break; }
     }
 }
 
 #[inline]
-fn track_headroom(t: &GridTrackState, updates_max: bool, axis_inner: Option<f32>) -> f32 {
+fn track_headroom(
+    t: &GridTrackState, substep: u8, updates_max: bool, axis_inner: Option<f32>,
+    item_is_scroll: bool, beyond_limits: bool,
+) -> f32 {
+    let fit_lim = t.fit_content_limit(axis_inner).filter(|v| v.is_finite());
     if updates_max {
-        if let Some(limit) = t.fit_content_limit(axis_inner) {
+        if substep == 4 || item_is_scroll {
             let cur = if t.growth_limit.is_finite() { t.growth_limit } else { t.base_size };
-            (limit - cur).max(0.0)
+            fit_lim.map_or(f32::INFINITY, |lim| (lim - cur).max(0.0))
         } else {
             f32::INFINITY
         }
-    } else if t.growth_limit.is_finite() {
-        (t.growth_limit - t.base_size).max(0.0)
     } else {
-        f32::INFINITY
+        let scroll_cap = if item_is_scroll { fit_lim } else { None };
+        let cap = if beyond_limits {
+            scroll_cap
+        } else if t.growth_limit.is_finite() {
+            Some(scroll_cap.map_or(t.growth_limit, |lim| t.growth_limit.min(lim)))
+        } else {
+            scroll_cap
+        };
+        cap.map_or(f32::INFINITY, |lim| (lim - t.base_size).max(0.0))
     }
 }
 

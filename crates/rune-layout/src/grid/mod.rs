@@ -28,7 +28,7 @@ pub(super) enum GridStep {
         pass: u8,
         use_other_base: bool,
         stage: track::TrackStage,
-        pending: Option<(u32, measure::MeasureKind, f32)>,
+        pending: Option<(u32, measure::MeasureKind, f32, Option<f32>)>,
         saved_col_sum: f32,
     },
     Baselines {
@@ -95,9 +95,9 @@ pub(crate) fn step_grid(
                 let ax = *axis;
                 let ps = *pass;
                 let uob = *use_other_base;
-                if let Some((item_idx, kind, extra_m)) = pending.take() {
+                if let Some((item_idx, kind, extra_m, clamp)) = pending.take() {
                     let raw = child_out.take().expect("grid track measure").size.get(ax);
-                    measure::record_measured(solver, item_idx as usize, ax, kind, raw, extra_m);
+                    measure::record_measured(solver, item_idx as usize, ax, kind, raw, extra_m, clamp);
                 }
                 let align = match ax {
                     AbstractAxis::Inline => s.justify_content,
@@ -126,7 +126,7 @@ pub(crate) fn step_grid(
                     s.max_size.get(ax).maybe_sub(s.content_inset.grid_axis_sum(ax)),
                     align,
                 ) {
-                    *pending = Some((req.item_idx, req.kind, req.extra_margin));
+                    *pending = Some((req.item_idx, req.kind, req.extra_margin, req.clamp));
                     return StepOutcome::PushChild { slot: req.slot, input: req.input, round_for_parent: false };
                 }
                 if ax == AbstractAxis::Inline {
