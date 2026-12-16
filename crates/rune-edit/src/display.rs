@@ -397,22 +397,50 @@ impl TextEdit {
         out
     }
 
-    /// Soft-break line indices mapped into `self.display().0` when whole lines are concealed.
+    /// Soft-break line indices mapped into `self.display().0` across concealed lines,
+    /// multi-line replacements, and active IME preedit.
     #[doc(hidden)]
     pub fn display_soft_breaks(&self) -> Vec<u32> {
-        if self.soft_breaks.is_empty() || !self.has_display_transforms() {
-            return self.soft_breaks.to_vec();
+        if self.soft_breaks.is_empty() || self.secure {
+            return Vec::new();
         }
-        let (disp_text, _) = self.display();
+        let model_lines = 1 + count_newlines(self.text.as_bytes());
+        let raw = self.soft_breaks.as_slice();
+        let canonical = raw.windows(2).all(|w| w[0] < w[1])
+            && raw.iter().all(|&idx| idx > 0 && (idx as usize) < model_lines);
+        let soft: std::borrow::Cow<'_, [u32]> = if canonical {
+            std::borrow::Cow::Borrowed(raw)
+        } else {
+            let mut sb: Vec<u32> = raw
+                .iter()
+                .copied()
+                .filter(|&idx| idx > 0 && (idx as usize) < model_lines)
+                .collect();
+            sb.sort_unstable();
+            sb.dedup();
+            std::borrow::Cow::Owned(sb)
+        };
+        if soft.is_empty() || (!self.has_display_transforms() && self.preedit().is_none()) {
+            return soft.into_owned();
+        }
+        let (disp_text, preedit_range) = self.display();
         let map = self.display_map_cow();
-        let mut out = Vec::with_capacity(self.soft_breaks.len());
+        let mut out = Vec::with_capacity(soft.len());
         let mut line_idx = 0u32;
         let mut cursor = LineCursor::new(&self.text);
         for (i, b) in disp_text.bytes().enumerate() {
             if b == b'\n' {
                 line_idx += 1;
-                let ml = cursor.line_of_byte(map.display_to_model(i + 1)) as u32;
-                if self.soft_breaks.binary_search(&ml).is_ok() {
+                if preedit_range.is_some_and(|(ps, pe)| (ps..pe).contains(&i))
+                    || map.replacement_at_display(i).is_some()
+                {
+                    continue;
+                }
+                let ml = cursor.line_of_byte(map.display_to_model(i + 1));
+                if ml > 0
+                    && ml < model_lines
+                    && u32::try_from(ml).is_ok_and(|n| soft.binary_search(&n).is_ok())
+                {
                     out.push(line_idx);
                 }
             }

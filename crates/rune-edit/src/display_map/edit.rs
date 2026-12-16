@@ -501,29 +501,32 @@ impl TextEdit {
     /// span at `byte`, or `span.model.start` when strictly inside a replacement span).
     #[doc(hidden)]
     pub fn model_index_start(&self, byte: usize) -> usize {
-        if !self.has_display_transforms() {
+        if self.secure || (!self.has_display_transforms() && self.preedit().is_none()) {
             return self.model_index(byte);
         }
-        self.display_map_plain().display_to_model_start(byte)
+        Self::clamp_char_boundary(&self.text, self.display_map_cow().display_to_model_start(byte))
     }
 
     /// Display -> model mapping snapping strictly inside a replacement span to its nearer model
     /// edge (used by pointer hit-testing and Up/Down line moves).
     #[doc(hidden)]
     pub fn model_index_nearest(&self, byte: usize) -> usize {
-        if !self.has_replacements() {
+        if self.secure || (!self.has_replacements() && self.preedit().is_none()) {
             return self.model_index(byte);
         }
-        self.display_map_plain().display_to_model_nearest(byte)
+        Self::clamp_char_boundary(&self.text, self.display_map_cow().display_to_model_nearest(byte))
     }
 
     /// Display -> model mapping while stepping `forward` or backward across visual clusters so
     /// stepping into a replacement span crosses it atomically.
     pub(crate) fn model_index_stepping(&self, byte: usize, forward: bool) -> usize {
-        if !self.has_replacements() {
+        if self.secure || (!self.has_replacements() && self.preedit().is_none()) {
             return self.model_index(byte);
         }
-        self.display_map_plain().display_to_model_stepping(byte, forward)
+        Self::clamp_char_boundary(
+            &self.text,
+            self.display_map_cow().display_to_model_stepping(byte, forward),
+        )
     }
 
     /// Model byte range of the non-empty replacement span containing display byte `byte`, if
@@ -533,7 +536,10 @@ impl TextEdit {
         if !self.has_replacements() {
             return None;
         }
-        self.display_map_plain().replacement_at_display(byte)
+        let r = self.display_map_cow().replacement_at_display(byte)?;
+        let s = Self::clamp_char_boundary(&self.text, r.start);
+        let e = Self::clamp_char_boundary(&self.text, r.end);
+        (s < e).then_some(s..e)
     }
 
     /// Display byte offset where an active IME preedit begins (accounting for display

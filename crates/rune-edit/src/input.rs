@@ -67,10 +67,12 @@ impl TextEdit {
         self.anchor = 0;
         self.focus = self.text.len();
         self.secondary.clear();
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
         self.typing = Typing::Inherited;
     }
 
     pub(super) fn finish_vertical_move(&mut self, target: usize, down: bool, extend: bool, kept: Option<f32>) {
+        let target = Self::clamp_char_boundary(&self.text, target);
         if extend {
             self.focus = self.extend_out_of_rule(target, down);
             self.snap_to_pills();
@@ -80,6 +82,7 @@ impl TextEdit {
             let landed = self.out_of_rule(target, down);
             self.set_caret(landed);
         }
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
         self.column = kept.map_or(Column::Free, Column::Kept);
     }
 
@@ -111,6 +114,7 @@ impl TextEdit {
 
     pub(super) fn set(&mut self, i: usize, extend: bool) {
         // A caret moving into a pill or horizontal rule steps over it, the way it was going.
+        let i = Self::clamp_char_boundary(&self.text, i);
         let forward = i > self.focus;
         let i = self.out_of_pill(i, forward);
         let i = self.out_of_display_transform(i, forward);
@@ -121,6 +125,7 @@ impl TextEdit {
         }
         self.snap_to_pills();
         self.snap_to_display_transforms();
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
         self.typing = Typing::Inherited;
         self.affinity = Affinity::Downstream;
     }
@@ -144,6 +149,7 @@ impl TextEdit {
         } else {
             self.set_with_affinity((i, side), extend);
         }
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
         self.typing = Typing::Inherited;
     }
 

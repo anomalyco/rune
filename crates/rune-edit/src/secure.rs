@@ -444,10 +444,10 @@ impl TextEdit {
                 chars * '•'.len_utf8()
             }
             Masking::Plain | Masking::Shown => {
-                if self.has_display_transforms() {
-                    self.transform_model_to_display(byte)
+                if !self.secure && (self.has_display_transforms() || self.preedit().is_some()) {
+                    self.display_map_cow().model_to_display(byte)
                 } else {
-                    byte.min(self.text.len())
+                    Self::clamp_char_boundary(&self.text, byte)
                 }
             }
         }
@@ -466,11 +466,12 @@ impl TextEdit {
                 }
             }
             Masking::Plain | Masking::Shown => {
-                if self.has_display_transforms() {
-                    self.transform_display_to_model(byte)
+                let raw = if !self.secure && (self.has_display_transforms() || self.preedit().is_some()) {
+                    self.display_map_cow().display_to_model(byte)
                 } else {
                     byte.min(self.text.len())
-                }
+                };
+                Self::clamp_char_boundary(&self.text, raw)
             }
         }
     }
@@ -481,10 +482,13 @@ impl TextEdit {
             if a == b || self.text.is_empty() { (0, 0) } else { (0, MULTILINE_SECURE_MASK.len()) }
         } else if a == b || !self.has_replacements() {
             (self.display_index(a), self.display_index(b))
-        } else if a < b {
-            (self.transform_model_to_display(a), self.transform_model_to_display_end(b))
         } else {
-            (self.transform_model_to_display_end(a), self.transform_model_to_display(b))
+            let map = self.display_map_cow();
+            if a < b {
+                (map.model_to_display(a), map.model_to_display_end(b))
+            } else {
+                (map.model_to_display_end(a), map.model_to_display(b))
+            }
         }
     }
 
