@@ -129,6 +129,9 @@ pub(crate) fn parse(_header: SourceLine<'_>, body: &[SourceLine<'_>], max_items:
     }
     // Frames still open at the end close there.
     p.s.events.extend((0..p.depth).map(|_| Event::End));
+    if p.s.events.len() + p.s.boxes.len() > max_items {
+        return Err(ParseFail::ItemLimit { limit: max_items, kind: "items" });
+    }
     if p.s.participants.is_empty() {
         return Err(skipped.into_no_items());
     }

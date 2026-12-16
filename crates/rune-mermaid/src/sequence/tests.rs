@@ -233,3 +233,13 @@ fn self_messages_advance_autonumber_and_duplicate_create_or_many_boxes_stay_safe
             > head_x(&narrow_span, "n:p1") - head_x(&narrow_span, "n:p0") + 20.0
     );
 }
+
+#[test]
+fn auto_closed_frames_count_toward_item_limit() {
+    let src = "sequenceDiagram\n  box Group\n    participant A\n  end\n  loop unclosed\n";
+    assert!(matches!(
+        crate::try_parse_with(src, 2),
+        Err(crate::MermaidError::ItemLimitExceeded { limit: 2, kind: "items", .. })
+    ));
+    assert!(crate::try_parse_with(src, 3).is_ok());
+}
