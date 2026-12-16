@@ -499,7 +499,7 @@ fn retained_painter_soundness_partial_damage_idle_zero_tiles_and_memory_bounds()
 
     // Frame 3: change ONLY the left tile under the bounded effect -> must expand across BOTH tiles
     // of the bounded effect (no double-blending on tile 1!) while keeping right-side tiles clean!
-    rt.update(|s, _| s.left_r = 220);
+    rt.update(|s, tx| { s.left_r = 220; tx.instant(); });
     rt.frame(0.016);
     let s3 = scene_of(&rt, size, [0.0, 0.0, 0.0, 1.0]).effects_unchanged(true);
     let p3 = painter
@@ -513,7 +513,7 @@ fn retained_painter_soundness_partial_damage_idle_zero_tiles_and_memory_bounds()
     assert_eq!(retained, fresh, "retained multi-frame paint_with must match fresh paint bit-for-bit (no double-blending)");
 
     // Frame 4: change ONLY right-side rect outside bounded slot -> effect hook is NOT called!
-    rt.update(|s, _| s.right_b = 250);
+    rt.update(|s, tx| { s.right_b = 250; tx.instant(); });
     rt.frame(0.016);
     let s4 = scene_of(&rt, size, [0.0, 0.0, 0.0, 1.0]).effects_unchanged(true);
     let mut right_calls = 0usize;

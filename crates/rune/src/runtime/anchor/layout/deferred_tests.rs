@@ -334,7 +334,6 @@ fn ancestor_memo_span_wakeup_lands_exact_scene_width_after_resize() {
         let header = text(format!("hdr-{}", s.tick));
         let body = crate::memo("list-memo", 0u32, || {
             col()
-                .key("vp")
                 .w_full()
                 .grow(1.0)
                 .scroll(ScrollSpec::default())
@@ -381,7 +380,7 @@ fn ancestor_memo_span_wakeup_lands_exact_scene_width_after_resize() {
     //    waking root, so `Scene` lands exact width 820.0 immediately.
     rt.update(|s, tx| {
         s.tick = 1;
-        tx.scroll_to_y("vp", 2400.0);
+        tx.scroll_to_y("list-memo", 2400.0);
         tx.instant();
     });
     rt.frame(2.0 / 60.0);
@@ -482,10 +481,13 @@ fn isolated_splice_shifting_list_with_equal_node_count_keeps_relayout_sound() {
     // Isolated RetainedRegion splice removing 2 nodes before `list` and adding 2 after `list`
     // keeps `nodes.len()` identical while shifting `list_idx` by -2.
     for rt in [&mut culled, &mut unculled] {
-        rt.state.header_n = 2;
-        rt.state.footer_n = 3;
-        rt.state.header_reg.invalidate();
-        rt.state.footer_reg.invalidate();
+        rt.update_retained(|s, tx| {
+            s.header_n = 2;
+            s.footer_n = 3;
+            s.header_reg.invalidate();
+            s.footer_reg.invalidate();
+            tx.instant();
+        });
         rt.frame(1.0 / 60.0);
     }
 

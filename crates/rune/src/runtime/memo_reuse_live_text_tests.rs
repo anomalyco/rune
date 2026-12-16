@@ -401,6 +401,7 @@ fn memo_single_line_live_text_resize_keeps_reserved_width_with_zero_reshapes() {
     assert_eq!(width(&rt), w0);
 
     let layouts_before = rt.core().text.cached_layout_count();
+    assert_eq!(layouts_before, 1, "Frame-0 placeholder must stay cached before aging out");
     rt.invalidate();
     rt.frame(dt);
     assert_eq!(width(&rt), w0);
@@ -410,9 +411,10 @@ fn memo_single_line_live_text_resize_keeps_reserved_width_with_zero_reshapes() {
     rt.frame(dt);
     assert_eq!(width(&rt), w0, "window resize must preserve reserved width of placeholder");
     assert_eq!(rt.stats.shaped, 0, "window resize of single-line LiveText must shape 0 times");
+    // Unreferenced Frame-0 placeholder ages out after PROB_MAX_AGE_COMMITS (live updates stay uncached).
     let layouts_after = rt.core().text.cached_layout_count();
-    assert!(
-        layouts_after >= 1 && layouts_after <= layouts_before,
-        "resize with single-line LiveText must not grow shared layout cache (after={layouts_after}, before={layouts_before})"
+    assert_eq!(
+        layouts_after, 0,
+        "unreferenced Frame-0 placeholder must age out without caching live updates (before={layouts_before})"
     );
 }

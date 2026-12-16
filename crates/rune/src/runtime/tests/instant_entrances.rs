@@ -230,7 +230,7 @@ fn memo_nest_view(s: &MemoNestApp, _: &mut Cx<MemoNestApp>) -> El {
         let nested = s.nested;
         let outer_toast = s.outer_toast;
         let page = memo("mw-page", (s.ver, nested, outer_toast), move || {
-            let mut p = col().key("page").size(280.0, 180.0).fill(Color::WHITE).mount_whole()
+            let mut p = col().size(280.0, 180.0).fill(Color::WHITE).mount_whole()
                 .child(el().key("base").size(80.0, 20.0).fill(Color::WHITE));
             if nested {
                 p = p.child(
@@ -259,7 +259,7 @@ fn mount_whole_memo_reuse_remount_and_nested_mount_whole() {
     // Mount memoized page whole.
     rt.update(|s, tx| { tx.animated(); s.mounted = true; });
     rt.frame(1.0 / 120.0);
-    assert_eq!(opacity_of(&rt, "page"), Some(1.0));
+    assert_eq!(opacity_of(&rt, "mw-page"), Some(1.0));
     assert_eq!(opacity_of(&rt, "base"), Some(1.0));
 
     // Both alternating summary mount_whole buffers are pre-warmed on mount so steady-state commits
@@ -272,7 +272,7 @@ fn mount_whole_memo_reuse_remount_and_nested_mount_whole() {
     // Steady-state memo reuse hits: alternating buffers swap the same allocations with zero growth.
     rt.update(|s, tx| { tx.animated(); s.unrelated += 1; });
     rt.frame(1.0 / 120.0);
-    assert_eq!(phase_of(&rt, "page"), Some(PresencePhase::Present));
+    assert_eq!(phase_of(&rt, "mw-page"), Some(PresencePhase::Present));
     assert_eq!(
         rt.commit.mount_whole_buffer_caps(),
         (n_cap0, n_ptr0, p_cap0, p_ptr0, w_cap0, w_ptr0),
@@ -298,11 +298,11 @@ fn mount_whole_memo_reuse_remount_and_nested_mount_whole() {
     // Unmount and settle, then remount from memo: must mount whole again.
     rt.update(|s, tx| { tx.settle(); s.mounted = false; });
     rt.frame(1.0 / 120.0);
-    assert!(info_of(&rt, "page").is_none());
+    assert!(info_of(&rt, "mw-page").is_none());
 
     rt.update(|s, tx| { tx.animated(); s.mounted = true; s.nested = false; s.outer_toast = false; });
     rt.frame(1.0 / 120.0);
-    assert_eq!(opacity_of(&rt, "page"), Some(1.0), "remounted page mounts whole again");
+    assert_eq!(opacity_of(&rt, "mw-page"), Some(1.0), "remounted page mounts whole again");
     assert_eq!(opacity_of(&rt, "base"), Some(1.0));
 }
 
