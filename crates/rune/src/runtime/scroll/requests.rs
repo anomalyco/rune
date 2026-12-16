@@ -646,15 +646,11 @@ impl RuntimeCore {
             tx.cold_mut().scroll_to.extend(pending_reveals);
         }
         let snaps = tx.commit.snaps();
-        let Some(cold) = tx.cold.as_deref_mut().filter(|cold| cold.scrolls()) else {
-            // No request: only the caret to follow, if that.
-            if follow {
-                self.drop_caret_scroll_holds();
-                self.step_scroll(0.0);
-                self.follow_caret(app);
-            }
+        if !tx.cold().is_some_and(|cold| cold.scrolls()) {
+            self.finish_caret_scroll(app, follow, None);
             return;
-        };
+        }
+        let cold = tx.cold.as_deref_mut().expect("scrolls checked");
         let destination = !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty() || !cold.scroll_flings.is_empty();
         if !cold.scroll_stops.is_empty() { self.stop_scrolls(std::mem::take(&mut cold.scroll_stops)); }
         let released = if cold.scroll_releases.is_empty() {
@@ -663,16 +659,16 @@ impl RuntimeCore {
             let keys = std::mem::take(&mut cold.scroll_releases);
             self.release_stick_bottoms(&keys)
         };
-        if cold.scroll_to.is_empty() && !destination && !follow { return; }
+        if cold.scroll_to.is_empty() && !destination && !follow && self.edit.reflow_caret.is_none() { return; }
         if destination || cold.scroll_to.iter().any(|r| !r.unless_visible) {
             self.drop_scroll_holds();
         } else if follow {
             self.drop_caret_scroll_holds();
         }
         for r in cold.scroll_to.drain(..) { self.reveal_row(app, &r, snaps, &released); }
-        if !destination && !follow { return; }
-        self.step_scroll(0.0);
-        if follow { self.follow_caret(app); }
+        if !destination && !follow && self.edit.reflow_caret.is_none() { return; }
+        self.finish_caret_scroll(app, follow, Some(&*tx));
+        let cold = tx.cold.as_deref_mut().expect("scrolls checked");
         if snaps {
             for (_, animated) in &mut cold.scroll_bottom { *animated = false; }
             for r in &mut cold.scroll_offsets { r.glide = None; }

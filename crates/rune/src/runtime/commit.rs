@@ -625,7 +625,7 @@ impl RuntimeCore {
             }
         }
         self.note_drawn_rows();
-        self.capture_resize_proportions(tx);
+        self.capture_resize_proportions(tx); self.capture_reflow_caret(tx);
         self.commit.apply_scratch.released_layouts.clear();
         self.edit.selectable.unfroze_dirty = false;
         self.prepare_keymap_cx();
