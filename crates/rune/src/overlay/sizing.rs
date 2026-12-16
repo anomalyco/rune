@@ -14,8 +14,7 @@ pub use content::ContentSizing;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod fit;
 
-/// Optional `(min_size, max_size)` logical-point bounds for a content-sized root.
-pub(crate) type SizeLimits = (Option<(f32, f32)>, Option<(f32, f32)>);
+pub(crate) use rune_el::runtime_pods::overlay::SizeLimits;
 
 /// Configured content-sizing mode and optional logical-point bounds for an overlay.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

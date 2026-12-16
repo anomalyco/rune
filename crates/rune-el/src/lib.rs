@@ -27,6 +27,7 @@
 #[doc(hidden)] pub mod quit;
 #[doc(hidden)] pub mod rewind;
 #[doc(hidden)] pub mod runtime;
+#[doc(hidden)] pub mod runtime_pods;
 #[doc(hidden)] pub mod share;
 #[doc(hidden)] pub mod shortcuts;
 #[cfg(not(feature = "spellcheck"))]

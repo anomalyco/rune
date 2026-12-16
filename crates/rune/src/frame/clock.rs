@@ -19,46 +19,7 @@ use crate::runtime::{AppDriver, RuntimeCore};
 use crate::time::Instant;
 use rune_motion::TrackId;
 
-/// The most a frame steps motion it starts. Its first frame shows one 120 Hz frame of movement,
-/// instead of repeating its start pose or jumping ahead by a late frame's gap or the time
-/// spent idle.
-pub(crate) const RESUME_STEP: f64 = 1.0 / 120.0;
-
-/// The longest gap, in seconds, charged to running motion. A hitch someone sees lasts a few
-/// frames; 250 ms is 30 frames at 120 Hz, past any hitch worth keeping time through and still
-/// shorter than a typical spring takes to settle. A longer gap means the host was suspended
-/// (App Nap, a debugger, sleep, a stalled main thread), hidden or occluded, so running motion
-/// moves at most this far rather than teleporting to its end.
-pub(crate) const MAX_GAP: f64 = 0.25;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Step {
-    /// Charged only to motion already running, before this frame's commits.
-    pub catch_up: f64,
-    /// This frame's step for all motion, including what its commits start.
-    pub dt: f64,
-}
-
-impl Step {
-    pub(crate) fn total(self) -> f64 {
-        self.catch_up + self.dt
-    }
-}
-
-/// The step for a frame `gap` seconds after the last. `running`: motion was still running
-/// after the previous frame. Running motion gets the whole gap, at most [`MAX_GAP`]; what
-/// starts on the frame gets at most [`RESUME_STEP`] of it. With nothing running the frame
-/// steps `gap` clamped to `0.0..=RESUME_STEP`, so motion it starts never jumps over a long
-/// idle and high-rate (>120 Hz) rest frames never advance animation time faster than wall
-/// clock.
-pub(crate) fn split(gap: f64, running: bool) -> Step {
-    let total = gap.clamp(0.0, MAX_GAP);
-    let dt = total.min(RESUME_STEP);
-    Step {
-        catch_up: if running { total - dt } else { 0.0 },
-        dt,
-    }
-}
+pub(crate) use rune_core::runtime_pods::frame_clock::{MAX_GAP, RESUME_STEP, Step, split};
 
 /// Steps `rt` by a frame `gap` seconds after the last, for hosts without presentation times
 /// (the hot loop). Without a wall clock, timers and poll still see the
