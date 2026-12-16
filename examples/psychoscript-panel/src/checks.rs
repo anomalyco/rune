@@ -128,20 +128,88 @@ fn numbers() -> Check {
         data.get("big").as_i64(),
         data.get("half").as_f64(),
     );
-    #[derive(serde::Deserialize, Debug, PartialEq)]
+    #[derive(Debug, PartialEq)]
     struct Values {
         small: i64,
         big: i64,
         half: f64,
     }
+    impl<'de> serde::Deserialize<'de> for Values {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ValuesVisitor;
+            impl<'de> serde::de::Visitor<'de> for ValuesVisitor {
+                type Value = Values;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("struct Values")
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Values, A::Error> {
+                    Ok(Values {
+                        small: seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::missing_field("small"))?,
+                        big: seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::missing_field("big"))?,
+                        half: seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::missing_field("half"))?,
+                    })
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Values, A::Error> {
+                    let (mut small, mut big, mut half) = (None, None, None);
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "small" => {
+                                if small.is_some() {
+                                    return Err(serde::de::Error::duplicate_field("small"));
+                                }
+                                small = Some(map.next_value()?);
+                            }
+                            "big" => {
+                                if big.is_some() {
+                                    return Err(serde::de::Error::duplicate_field("big"));
+                                }
+                                big = Some(map.next_value()?);
+                            }
+                            "half" => {
+                                if half.is_some() {
+                                    return Err(serde::de::Error::duplicate_field("half"));
+                                }
+                                half = Some(map.next_value()?);
+                            }
+                            _ => {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    Ok(Values {
+                        small: small.ok_or_else(|| serde::de::Error::missing_field("small"))?,
+                        big: big.ok_or_else(|| serde::de::Error::missing_field("big"))?,
+                        half: half.ok_or_else(|| serde::de::Error::missing_field("half"))?,
+                    })
+                }
+            }
+            deserializer.deserialize_struct("Values", &["small", "big", "half"], ValuesVisitor)
+        }
+    }
+    let expected = Values {
+        small: 3,
+        big: 1 << 40,
+        half: 2.5,
+    };
     let decoded = data.decode::<Values>().map_err(|e| e.to_string());
+    let positional = Data::List(vec![Data::Integer(3), Data::Integer(1 << 40), Data::Number(2.5)])
+        .decode::<Values>()
+        .map_err(|e| e.to_string());
     let ok = via_data == (Some(3), Some(1 << 40), Some(2.5))
-        && decoded
-            == Ok(Values {
-                small: 3,
-                big: 1 << 40,
-                half: 2.5,
-            });
+        && decoded.as_ref() == Ok(&expected)
+        && positional.as_ref() == Ok(&expected);
     check(
         "numbers",
         ok,

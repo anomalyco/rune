@@ -9,8 +9,6 @@ use crate::props::{NodeProps, PropsPatch};
 
 /// Caller-assigned stable identifier for a node in an embedded [`crate::TreeStore`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(transparent))]
 pub struct NodeId(pub u32);
 
 impl NodeId {
@@ -39,8 +37,6 @@ impl fmt::Display for NodeId {
 
 /// Element primitive kind for an embedded node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
 pub enum NodeKind {
     /// Generic box container (`rune::el()`).
     Box,
@@ -66,8 +62,6 @@ impl NodeKind {
 
 /// Colour specification accepted by embedded node properties.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(untagged))]
 pub enum ColorSpec {
     /// Hex sRGB string: `"#rgb"`, `"#rrggbb"`, or `"#rrggbbaa"`.
     Hex(String),
@@ -103,8 +97,6 @@ macro_rules! wire_enum {
     ($(#[$m:meta])* $name:ident { $($v:ident),+ $(,)? }) => {
         $(#[$m])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-        #[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
         pub enum $name { $($v),+ }
     };
     ($(#[$m:meta])* $name:ident => $to:ident() -> $T:ident { $($v:ident),+ $(,)? }) => {
@@ -144,8 +136,6 @@ wire_enum! {
 
 /// Child clipping mode for containers.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(tag = "mode", rename_all = "snake_case"))]
 pub enum ClipMode {
     /// Rounded-rectangle clip with the given corner radius in points.
     Rounded { radius: f32 },
@@ -191,21 +181,11 @@ wire_enum! {
 
 /// Recursive full-tree snapshot used for initial mounts or full-tree replacement.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct TreeSpec {
     pub id: NodeId,
     pub kind: NodeKind,
-    #[cfg_attr(
-        feature = "json",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
     pub key: Option<String>,
-    #[cfg_attr(feature = "json", serde(default))]
     pub props: NodeProps,
-    #[cfg_attr(
-        feature = "json",
-        serde(default, skip_serializing_if = "Vec::is_empty")
-    )]
     pub children: Vec<TreeSpec>,
 }
 
@@ -248,7 +228,6 @@ impl TreeSpec {
 
 /// Ordered batch of incremental [`TreeOp`] mutations.
 #[derive(Clone, Debug, Default, PartialEq)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct Patch {
     pub ops: Vec<TreeOp>,
 }
@@ -274,8 +253,6 @@ impl Patch {
 
 /// Single flat-ID incremental mutation against a [`crate::TreeStore`].
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(tag = "op", rename_all = "snake_case"))]
 pub enum TreeOp {
     /// Removes all nodes and controlled inputs and resets the root to `None`.
     Clear,
@@ -285,12 +262,7 @@ pub enum TreeOp {
     Create {
         id: NodeId,
         kind: NodeKind,
-        #[cfg_attr(
-            feature = "json",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
         key: Option<String>,
-        #[cfg_attr(feature = "json", serde(default))]
         props: NodeProps,
     },
     /// Updates the caller-facing key reported in [`EmbedEvent`]s for `id`.
@@ -308,15 +280,7 @@ pub enum TreeOp {
     SetValue {
         id: NodeId,
         value: String,
-        #[cfg_attr(
-            feature = "json",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
         ack_seq: Option<u64>,
-        #[cfg_attr(
-            feature = "json",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
         selection: Option<[usize; 2]>,
     },
     /// Replaces `parent`'s ordered child list (rejects duplicates and cycles).
@@ -328,10 +292,6 @@ pub enum TreeOp {
     InsertChild {
         parent: NodeId,
         child: NodeId,
-        #[cfg_attr(
-            feature = "json",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
         index: Option<usize>,
     },
     /// Detaches `child` from `parent` while keeping `child` allocated for possible reuse.
@@ -348,7 +308,6 @@ pub enum TreeOp {
     /// direct children detached in the store.
     Remove {
         id: NodeId,
-        #[cfg_attr(feature = "json", serde(default))]
         recursive: bool,
     },
     /// Replaces the set of nodes observed for [`EmbedEvent::LayoutRect`] reports.
@@ -356,7 +315,6 @@ pub enum TreeOp {
     /// Requests programmatic keyboard focus on `id` (`ring` controls focus-ring visibility).
     Focus {
         id: NodeId,
-        #[cfg_attr(feature = "json", serde(default))]
         ring: bool,
     },
     /// Clears keyboard focus.
@@ -366,7 +324,6 @@ pub enum TreeOp {
         id: NodeId,
         x: f32,
         y: f32,
-        #[cfg_attr(feature = "json", serde(default))]
         instant: bool,
     },
     /// Scrolls enclosing scroll viewports to reveal `id`.
@@ -375,31 +332,17 @@ pub enum TreeOp {
 
 /// Event emitted from Rune back to the driving external runtime.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(tag = "type", rename_all = "snake_case"))]
 pub enum EmbedEvent {
     Press {
         id: NodeId,
-        #[cfg_attr(
-            feature = "json",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
         key: Option<String>,
     },
     DoublePress {
         id: NodeId,
-        #[cfg_attr(
-            feature = "json",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
         key: Option<String>,
     },
     Input {
         id: NodeId,
-        #[cfg_attr(
-            feature = "json",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
         key: Option<String>,
         value: String,
         seq: u64,
@@ -408,38 +351,22 @@ pub enum EmbedEvent {
     },
     Submit {
         id: NodeId,
-        #[cfg_attr(
-            feature = "json",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
         key: Option<String>,
         value: String,
         seq: u64,
     },
     Focus {
         id: NodeId,
-        #[cfg_attr(
-            feature = "json",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
         key: Option<String>,
         focused: bool,
     },
     Hover {
         id: NodeId,
-        #[cfg_attr(
-            feature = "json",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
         key: Option<String>,
         hovered: bool,
     },
     LayoutRect {
         id: NodeId,
-        #[cfg_attr(
-            feature = "json",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
         key: Option<String>,
         rect: [f32; 4],
         scale: f32,
@@ -452,8 +379,6 @@ pub enum EmbedEvent {
 
 /// Canonical wire command envelope shared by `wasm-bindgen` and desktop stdio/IPC hosts.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(tag = "cmd", rename_all = "snake_case"))]
 pub enum HostCommand {
     ReplaceTree {
         tree: TreeSpec,
@@ -466,7 +391,6 @@ pub enum HostCommand {
     },
     Focus {
         id: NodeId,
-        #[cfg_attr(feature = "json", serde(default))]
         ring: bool,
     },
     Blur,
@@ -474,7 +398,6 @@ pub enum HostCommand {
         id: NodeId,
         x: f32,
         y: f32,
-        #[cfg_attr(feature = "json", serde(default))]
         instant: bool,
     },
     ScrollIntoView {

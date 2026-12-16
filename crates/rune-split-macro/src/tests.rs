@@ -1,0 +1,283 @@
+use crate::expand::{expand_split, split_symbol_name};
+use crate::tokens::{Delim, SpanId, Tok, format_toks, lex_str};
+
+fn expand_str(attr: &str, item: &str) -> Result<String, String> {
+    let attr_toks = lex_str(attr).expect("test attr lex");
+    let item_toks = lex_str(item).expect("test item lex");
+    let tokens = expand_split(&attr_toks, &item_toks).map_err(|e| e.to_string())?;
+    let rendered = format_toks(&tokens);
+    // Re-lex rendered output to confirm delimiters and literals stay balanced and valid.
+    lex_str(&rendered).expect("generated split expansion must re-lex cleanly");
+    Ok(rendered)
+}
+
+fn sym_for(
+    logical: &str,
+    override_sym: Option<&str>,
+    fn_ident: &str,
+    args: &[&str],
+    ret: &str,
+) -> String {
+    let parsed_args: Vec<Vec<Tok>> = args.iter().map(|s| lex_str(s).unwrap()).collect();
+    let arg_refs: Vec<&[Tok]> = parsed_args.iter().map(Vec::as_slice).collect();
+    let parsed_ret = lex_str(ret).unwrap();
+    split_symbol_name(logical, override_sym, fn_ident, &arg_refs, &parsed_ret)
+}
+
+#[test]
+fn default_logical_name_uses_fn_ident_and_deterministic_hash() {
+    let sym = sym_for("open_editor", None, "open_editor", &["u32"], "String");
+    assert!(sym.starts_with("__rune_split_impl_open_editor_open_editor_"));
+    assert_eq!(
+        sym.len(),
+        "__rune_split_impl_open_editor_open_editor_".len() + 8
+    );
+
+    let out = expand_str(
+        "",
+        r#"
+        pub async fn open_editor(id: u32) -> String {
+            format!("{id}")
+        }
+        "#,
+    )
+    .expect("expansion should succeed");
+
+    assert!(out.contains("Result < String , :: rune :: split :: SplitError >"));
+    assert!(out.contains(":: rune :: split :: hook :: dispatch (\"open_editor\""));
+    assert!(out.contains(".rune_split_points"));
+    assert!(out.contains("__rune_split_guard_"));
+    assert!(out.contains(&sym));
+    assert!(out.contains(&format!("b\"{sym}\\topen_editor\\n\"")));
+    assert!(out.contains(":: rune :: split :: loader :: ensure_loaded (\"open_editor\")"));
+}
+
+#[test]
+fn explicit_logical_name_and_unit_return() {
+    let sym = sym_for("feature/charts", None, "build_chart", &[], "()");
+    assert!(sym.starts_with("__rune_split_impl_feature_charts_build_chart_"));
+
+    let out = expand_str("\"feature/charts\"", "async fn build_chart() {}")
+        .expect("expansion should succeed");
+
+    assert!(out.contains("Result < () , :: rune :: split :: SplitError >"));
+    assert!(out.contains(&sym));
+    assert!(out.contains(&format!("b\"{sym}\\tfeature/charts\\n\"")));
+    assert!(out.contains(":: rune :: split :: hook :: dispatch (\"feature/charts\""));
+}
+
+#[test]
+fn explicit_symbol_option_disambiguates_same_chunk_same_fn() {
+    let sym_a = sym_for("shared", Some("mod_a::open"), "open", &[], "()");
+    let sym_b = sym_for("shared", Some("mod_b::open"), "open", &[], "()");
+    assert_ne!(sym_a, sym_b);
+    assert!(sym_a.starts_with("__rune_split_impl_shared_mod_a_open_"));
+    assert!(sym_b.starts_with("__rune_split_impl_shared_mod_b_open_"));
+
+    let out_a = expand_str("\"shared\", symbol = \"mod_a::open\"", "async fn open() {}")
+        .expect("expansion should succeed");
+    let out_b = expand_str("\"shared\", symbol = \"mod_b::open\"", "async fn open() {}")
+        .expect("expansion should succeed");
+    assert!(out_a.contains(&sym_a));
+    assert!(out_b.contains(&sym_b));
+    assert!(out_a.contains(":: rune :: split :: hook :: dispatch (\"shared\""));
+
+    let sym_only = expand_str("symbol = \"custom_open\"", "async fn open() {}")
+        .expect("expansion should succeed");
+    assert!(sym_only.contains("__rune_split_impl_open_custom_open_"));
+    assert!(sym_only.contains(":: rune :: split :: hook :: dispatch (\"open\""));
+}
+
+#[test]
+fn symbol_hashes_prevent_collisions_and_are_deterministic() {
+    let a1 = sym_for("a/b", None, "open", &["u32"], "()");
+    let a2 = sym_for("a/b", None, "open", &["u32"], "()");
+    let b = sym_for("a_b", None, "open", &["u32"], "()");
+    let diff_sig = sym_for("a/b", None, "open", &["i64"], "()");
+    let diff_ret = sym_for("a/b", None, "open", &["u32"], "String");
+
+    assert_eq!(a1, a2, "symbol generation must be deterministic");
+    assert_ne!(a1, b, "raw logical_name differences must hash distinctly");
+    assert_ne!(a1, diff_sig, "parameter type differences must hash distinctly");
+    assert_ne!(a1, diff_ret, "return type differences must hash distinctly");
+}
+
+#[test]
+fn handles_mut_destructured_wildcard_and_attr_params() {
+    let out = expand_str(
+        "\"math\",",
+        r#"
+        #[doc = "sums"]
+        #[inline]
+        pub(crate) async fn sum_pair(
+            mut acc: i32,
+            (a, b): (i32, i32),
+            _: u8,
+            #[allow(unused)] ref tag: String,
+        ) -> i32 {
+            acc += a + b;
+            acc
+        }
+        "#,
+    )
+    .expect("expansion should succeed");
+
+    assert!(out.contains("# [doc = \"sums\"] # [inline]"));
+    assert!(out.contains("pub (crate) async fn sum_pair"));
+    assert!(out.contains("acc : i32 , __rune_split_arg_1 : (i32 , i32) , __rune_split_arg_2 : u8"));
+    assert!(out.contains("# [allow (unused)] __rune_split_arg_3 : String"));
+    assert!(out.contains("let mut acc = acc ;"));
+    assert!(out.contains("let (a , b) = __rune_split_arg_1 ;"));
+    assert!(out.contains("let _ = __rune_split_arg_2 ;"));
+    assert!(out.contains("let ref tag = __rune_split_arg_3 ;"));
+}
+
+#[test]
+fn preserves_body_span_and_supports_raw_strings_and_empty_generics() {
+    let body_span = SpanId(42);
+    let item = vec![
+        Tok::Ident("async".into(), SpanId(1)),
+        Tok::Ident("fn".into(), SpanId(2)),
+        Tok::Ident("run".into(), SpanId(3)),
+        Tok::Punct('<', true, SpanId(4)),
+        Tok::Punct('>', false, SpanId(5)),
+        Tok::Group(Delim::Paren, Vec::new(), SpanId(6)),
+        Tok::Group(Delim::Brace, vec![Tok::Lit("7".into(), SpanId(7))], body_span),
+    ];
+    let attr = lex_str(r##"r#"lazy/chunk"#, symbol = "k""##).unwrap();
+    let expanded = expand_split(&attr, &item).expect("empty generics and raw string should work");
+    fn has_span(toks: &[Tok], target: SpanId) -> bool {
+        toks.iter().any(|t| {
+            t.span() == target || matches!(t, Tok::Group(_, inner, _) if has_span(inner, target))
+        })
+    }
+    assert!(has_span(&expanded, body_span));
+    assert!(has_span(&expanded, SpanId(7)));
+}
+
+#[test]
+fn rejects_non_async_const_unsafe_extern_and_variadic_fns() {
+    let err = expand_str("", "fn sync_fn() -> u32 { 1 }").expect_err("non-async fn must fail");
+    assert!(err.contains("async fn"));
+
+    let err = expand_str("", "const async fn c() {}").expect_err("const fn must fail");
+    assert!(err.contains("const fn"));
+
+    let err = expand_str("", "async unsafe fn u() {}").expect_err("unsafe fn must fail");
+    assert!(err.contains("unsafe fn"));
+
+    let err = expand_str("", "async extern \"C\" fn e() {}").expect_err("extern fn must fail");
+    assert!(err.contains("extern"));
+
+    let err = expand_str("", "async fn v(x: i32, ...) {}").expect_err("variadic fn must fail");
+    assert!(err.contains("variadic"));
+}
+
+#[test]
+fn rejects_generics_and_where_clauses() {
+    let err = expand_str("", "async fn gen<T>(x: T) -> T { x }").expect_err("generic fn must fail");
+    assert!(err.contains("generic"));
+
+    let err = expand_str("", "async fn bounded() where u32: Copy {}")
+        .expect_err("where clause must fail");
+    assert!(err.contains("generic"));
+}
+
+#[test]
+fn rejects_impl_trait_param_and_return() {
+    let err = expand_str("", "async fn f(x: impl Clone) {}").expect_err("impl Trait param must fail");
+    assert!(err.contains("impl Trait"));
+
+    let err = expand_str("", "async fn f2(x: Option<Vec<impl Clone>>) {}")
+        .expect_err("nested impl Trait param must fail");
+    assert!(err.contains("impl Trait"));
+
+    let err = expand_str("", "async fn g() -> impl Clone { 1_u8 }")
+        .expect_err("impl Trait return must fail");
+    assert!(err.contains("impl Trait"));
+}
+
+#[test]
+fn rejects_self_receiver_and_bad_attr_args() {
+    for sig in [
+        "async fn m(&self) {}",
+        "async fn m(&mut self) {}",
+        "async fn m(&'a self) {}",
+        "async fn m(self) {}",
+        "async fn m(mut self) {}",
+        "async fn m(self: Box<Self>) {}",
+    ] {
+        let err = expand_str("", sig).expect_err("self receiver must fail");
+        assert!(err.contains("self"), "{sig}: {err}");
+    }
+
+    for bad_attr in [
+        r#""""#,
+        r#""bad\nname""#,
+        r#"123"#,
+        r#""a", "b""#,
+        r#""a", unknown = "x""#,
+        r#""a", symbol = """#,
+        r#""a", symbol = "has space""#,
+        r#""a", symbol = "x", symbol = "y""#,
+        r#""a" "b""#,
+        r#"b"bytes""#,
+    ] {
+        assert!(
+            expand_str(bad_attr, "async fn ok() {}").is_err(),
+            "invalid attribute must fail: {bad_attr}"
+        );
+    }
+}
+
+#[test]
+fn handles_generic_param_commas_and_braced_const_generic_return() {
+    let out = expand_str(
+        "\"net\"",
+        "pub async fn fetch(x: Result<u32, String>, y: HashMap<String, Vec<u8>>) -> Buf<{4}> { Buf::new() }",
+    )
+    .expect("generic commas and braced const generic return must succeed");
+    assert!(
+        out.contains("x : Result < u32 , String >, y : HashMap < String , Vec < u8 >>"),
+        "unexpected expansion: {out}"
+    );
+    assert!(out.contains("Result < Buf < { 4 } > , :: rune :: split :: SplitError >"));
+    assert!(out.contains("Buf :: new ()"));
+
+    // Braced const generic in a `where` clause still triggers the generic-fn error cleanly.
+    let err = expand_str("", "async fn f() where Foo<{4}>: Bar {}")
+        .expect_err("where clause with braced const generic must fail");
+    assert!(err.contains("generic"));
+}
+
+#[test]
+fn canonical_type_spacing_produces_identical_symbol_hashes() {
+    let compact = sym_for("c", None, "f", &["Vec<Vec<u8>>", "&&'static str"], "fn(u32)->&str");
+    let spaced = sym_for(
+        "c",
+        None,
+        "f",
+        &["Vec < Vec < u8 > >", "& & 'static str"],
+        "fn (u32) -> & str",
+    );
+    assert_eq!(compact, spaced);
+
+    let buf_compact = sym_for("c", None, "f", &["Result<u32,String>"], "Buf<{4}>");
+    let buf_spaced = sym_for("c", None, "f", &["Result<u32, String>"], "Buf<{ 4 }>");
+    assert_eq!(buf_compact, buf_spaced);
+
+    // Distinct nested const generic values still hash distinctly.
+    let buf_other = sym_for("c", None, "f", &["Result<u32, String>"], "Buf<{ 8 }>");
+    assert_ne!(buf_spaced, buf_other);
+
+    // Multi-byte UTF-8 inside comments/strings in the lexer never panics.
+    assert!(lex_str("/* café 🦀 */ async fn f() { let _ = \"naïve\"; }").is_ok());
+}
+
+#[test]
+fn compile_error_tokens_end_with_semicolon() {
+    let err = crate::tokens::MacroError::new(SpanId(9), "boom");
+    let toks = crate::tokens::compile_error_tokens(&err);
+    assert_eq!(format_toks(&toks), ":: core :: compile_error ! (\"boom\") ;");
+    assert!(toks.iter().all(|t| t.span() == SpanId(9)));
+}
