@@ -150,27 +150,27 @@ impl<S: 'static> SharedCtx<S> {
                 }
                 true
             }
-            MediaViewerKeyAction::Undo => {
+            MediaViewerKeyAction::Undo | MediaViewerKeyAction::Redo => {
                 if self.read_only {
                     return false;
                 }
-                if mv.undo() {
-                    tx.live_only();
-                    if let Some(cb) = &self.on_annotation_change {
-                        cb(state, tx);
-                    }
+                let had_gesture = mv.phase().is_drawing() || mv.phase().is_erasing();
+                let settled = mv.settle_active_annotation_gesture();
+                let changed = if matches!(action, MediaViewerKeyAction::Undo) {
+                    mv.undo()
+                } else {
+                    mv.redo()
+                };
+                if !changed && had_gesture {
+                    mv.sync_live_shapes();
                 }
-                true
-            }
-            MediaViewerKeyAction::Redo => {
-                if self.read_only {
-                    return false;
-                }
-                if mv.redo() {
+                if settled || changed || had_gesture {
                     tx.live_only();
-                    if let Some(cb) = &self.on_annotation_change {
-                        cb(state, tx);
-                    }
+                }
+                if (settled || changed)
+                    && let Some(cb) = &self.on_annotation_change
+                {
+                    cb(state, tx);
                 }
                 true
             }

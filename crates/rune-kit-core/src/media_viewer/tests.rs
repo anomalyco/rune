@@ -846,6 +846,36 @@ fn mid_gesture_mutations_slot_scoped_erasing_and_escape_wipe_callback_stay_consi
     up(&mut rt, 750.0, 310.0);
     assert_eq!(ids(&rt), vec![11, 13]);
 
+    // Single fast Phase::Move crossing the SplitWipe divider splits at the divider for both axes.
+    for (orient, strokes, from, to) in [
+        (
+            WipeOrientation::Vertical,
+            [(14, MediaSlot::Primary, 0.2, 0.3, 0.5), (15, MediaSlot::Secondary, 0.2, 0.3, 0.5),
+             (16, MediaSlot::Secondary, 0.7, 0.8, 0.5), (17, MediaSlot::Primary, 0.7, 0.8, 0.5)],
+            (100.0, 350.0),
+            (900.0, 350.0),
+        ),
+        (
+            WipeOrientation::Horizontal,
+            [(14, MediaSlot::Primary, 0.45, 0.55, 0.25), (15, MediaSlot::Secondary, 0.45, 0.55, 0.25),
+             (16, MediaSlot::Secondary, 0.45, 0.55, 0.75), (17, MediaSlot::Primary, 0.45, 0.55, 0.75)],
+            (500.0, 575.0),
+            (500.0, 125.0),
+        ),
+    ] {
+        rt.state.viewer.clear_all_annotations();
+        rt.state.viewer.set_wipe_orientation(orient);
+        for (id, slot, x0, x1, y) in strokes {
+            rt.state.viewer.add_annotation(line(id, 0, slot, x0, x1, y));
+        }
+        rt.frame(1.0);
+        down(&mut rt, from.0, from.1);
+        mv(&mut rt, to.0, to.1);
+        up(&mut rt, to.0, to.1);
+        assert_eq!(ids(&rt), vec![15, 17]);
+    }
+    rt.state.viewer.set_wipe_orientation(WipeOrientation::Vertical);
+
     // StepFrames and SetMode settle active erasing and emit on_annotation_change once.
     rt.state.viewer.clear_all_annotations();
     rt.state.viewer.set_mode(ViewerMode::Single);
@@ -863,6 +893,30 @@ fn mid_gesture_mutations_slot_scoped_erasing_and_escape_wipe_callback_stay_consi
         up(&mut rt, 250.0, 390.0);
         assert_eq!(rt.state.ann_changes, before + 1);
         assert!(rt.state.viewer.undo() && ids(&rt) == vec![20]);
+    }
+
+    // Redo and Undo mid-erase settle erasing (clearing redo stack) and still emit on_annotation_change.
+    rt.state.viewer.set_mode(ViewerMode::Single);
+    rt.state.viewer.set_playhead(0);
+    rt.state.viewer.clear_all_annotations();
+    rt.state.viewer.add_annotation(line(25, 0, MediaSlot::Primary, 0.2, 0.3, 0.5));
+    rt.state.viewer.add_annotation(line(26, 0, MediaSlot::Primary, 0.7, 0.8, 0.5));
+    assert!(rt.state.viewer.undo() && rt.state.viewer.can_redo());
+    for (shift, expected_ids, expect_can_redo) in [(true, vec![], false), (false, vec![25], true)] {
+        rt.frame(1.0);
+        let before = rt.state.ann_changes;
+        down(&mut rt, 250.0, 310.0);
+        mv(&mut rt, 250.0, 390.0);
+        rt.key(KeyEvent { key: Key::Command('z'), mods: Mods { cmd: true, shift, ..Mods::default() } });
+        rt.frame(0.016);
+        assert!(matches!(rt.state.viewer.phase(), MediaViewerPhase::Idle) && rt.state.viewer.eraser_preview.is_none());
+        assert_eq!((ids(&rt), rt.state.viewer.can_redo()), (expected_ids, expect_can_redo));
+        assert_eq!(rt.state.ann_changes, before + 1);
+        up(&mut rt, 250.0, 390.0);
+        assert_eq!(rt.state.ann_changes, before + 1);
+        if shift {
+            assert!(rt.state.viewer.undo() && ids(&rt) == vec![25]);
+        }
     }
 
     // Direct mutations settle Drawing/Erasing; set_mode resets incompatible wipe/pan phases.
