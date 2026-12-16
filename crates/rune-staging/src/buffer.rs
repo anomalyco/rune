@@ -476,7 +476,7 @@ impl Readback {
 
     #[inline]
     pub fn row_bytes(&self) -> usize {
-        self.width as usize * self.bytes_per_pixel as usize
+        (self.width as usize).saturating_mul(self.bytes_per_pixel as usize)
     }
 
     /// Records a copy of `texture`'s mip 0 from `(0, 0, 0)` into this readback buffer.
