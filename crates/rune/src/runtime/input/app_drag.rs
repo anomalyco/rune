@@ -4,15 +4,15 @@
 //! crossed `drag_threshold` and source yielded `Some(DragPayload)`) -> `Idle` (dropped,
 //! cancelled, escaped, or completed remotely in another window).
 
-use crate::app_drag::{
-    AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn,
-    PayloadDragOutcome, PayloadHoverFn,
+use rune_el::app_drag::{
+    AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn, PayloadDragOutcome, PayloadHoverFn,
 };
 use crate::machine::Effects;
 
 use super::*;
 
 mod dispatch;
+pub(crate) mod global;
 mod handoff;
 mod pointer;
 
@@ -199,7 +199,7 @@ pub(in crate::runtime) struct AppDragState {
 impl AppDragState {
     pub(in crate::runtime) fn new() -> Self {
         Self {
-            window_id: crate::app_drag::alloc_window_id(),
+            window_id: global::alloc_window_id(),
             phase: AppDragPhase::Idle,
             end_handler: None,
             hovered: None,
@@ -212,7 +212,7 @@ impl AppDragState {
     #[inline] pub(in crate::runtime) fn is_idle(&self) -> bool { matches!(self.phase, AppDragPhase::Idle) }
     #[inline] pub(in crate::runtime) fn is_pending(&self) -> bool { matches!(self.phase, AppDragPhase::Pending { .. }) }
     #[inline] pub(in crate::runtime) fn pending_path(&self) -> Option<&str> { match &self.phase { AppDragPhase::Pending { path, .. } => Some(path), _ => None } }
-    #[inline] pub(in crate::runtime) fn owns_active(&self) -> bool { matches!(&self.phase, AppDragPhase::Dragging { id, .. } if crate::app_drag::is_global_id(*id)) }
+    #[inline] pub(in crate::runtime) fn owns_active(&self) -> bool { matches!(&self.phase, AppDragPhase::Dragging { id, .. } if global::is_global_id(*id)) }
     #[inline] pub(in crate::runtime) fn has_hover(&self) -> bool { self.hovered.is_some() }
 
     pub(in crate::runtime) fn rebind_path(&mut self, old: &str, next: &str) {
@@ -225,9 +225,9 @@ impl AppDragState {
 
     pub(in crate::runtime) fn clear_for_stage(&mut self) {
         if let AppDragPhase::Dragging { id, source_window, .. } = &self.phase {
-            crate::app_drag::clear_global_if_owner(*source_window, *id);
+            global::clear_global_if_owner(*source_window, *id);
         }
-        crate::app_drag::clear_pending_ends_for(self.window_id);
+        global::clear_pending_ends_for(self.window_id);
         self.phase = AppDragPhase::Idle;
         self.end_handler = None;
         self.hovered = None;
@@ -240,9 +240,9 @@ impl AppDragState {
 impl Drop for AppDragState {
     fn drop(&mut self) {
         if let AppDragPhase::Dragging { id, source_window, .. } = &self.phase {
-            crate::app_drag::clear_global_if_owner(*source_window, *id);
+            global::clear_global_if_owner(*source_window, *id);
         }
-        crate::app_drag::clear_pending_ends_for(self.window_id);
+        global::clear_pending_ends_for(self.window_id);
     }
 }
 
@@ -250,18 +250,18 @@ impl RuntimeCore {
     /// Reconciles cross-window drag outcomes and stale hovers at the start of a frame.
     /// Zero lock acquisition when this window is neither dragging nor hovering a drop target.
     pub(in crate::runtime) fn sync_remote_app_drag(&mut self) {
-        if self.scroll.drag_edge.active() && !crate::app_drag::is_globally_active() && self.pointer.press.held().is_none() {
+        if self.scroll.drag_edge.active() && !global::is_globally_active() && self.pointer.press.held().is_none() {
             self.stop_drag_edge_scroll();
         }
         if self.pointer.app_drag.is_idle() && !self.pointer.app_drag.has_hover() {
             return;
         }
         if let Some(hovered) = &self.pointer.app_drag.hovered
-            && !crate::app_drag::is_global_id(hovered.id)
+            && !global::is_global_id(hovered.id)
         {
             self.app_drag_pointer_leave();
         }
-        let ended = crate::app_drag::drain_pending_ends(self.pointer.app_drag.window_id);
+        let ended = global::drain_pending_ends(self.pointer.app_drag.window_id);
         for (id, outcome) in ended {
             let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::RemoteFinished { id, outcome });
             for effect in effects {
@@ -283,7 +283,7 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn has_app_drag_pending(&self) -> bool {
         if self.pointer.app_drag.preview.has_stale_drawn()
-            || (self.scroll.drag_edge.active() && !crate::app_drag::is_globally_active() && self.pointer.press.held().is_none())
+            || (self.scroll.drag_edge.active() && !global::is_globally_active() && self.pointer.press.held().is_none())
         {
             return true;
         }
@@ -291,17 +291,17 @@ impl RuntimeCore {
             return false;
         }
         if let Some(hovered) = &self.pointer.app_drag.hovered
-            && !crate::app_drag::is_global_id(hovered.id)
+            && !global::is_global_id(hovered.id)
         {
             return true;
         }
-        crate::app_drag::has_pending_ends_for(self.pointer.app_drag.window_id)
+        global::has_pending_ends_for(self.pointer.app_drag.window_id)
     }
 
     /// Whether an in-app payload drag session is currently active anywhere in this process.
     #[inline]
     pub fn is_app_dragging(&self) -> bool {
-        crate::app_drag::is_globally_active()
+        global::is_globally_active()
     }
 
     /// Key (or path when unkeyed) of the currently hovered in-app drop target in this window.
@@ -389,7 +389,7 @@ impl RuntimeCore {
         };
         if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
             let id = *id;
-            if crate::app_drag::take_global_if_id(id).is_some() {
+            if global::take_global_if_id(id).is_some() {
                 self.pointer.app_drag.handoff = None;
                 let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Cancel);
                 self.app_drag_pointer_leave();

@@ -15,14 +15,9 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::num::NonZeroU64;
 use std::rc::{Rc, Weak};
 
-mod defaults;
-mod headless;
-mod headless_lifecycle;
-mod host_runtime;
-pub(crate) use defaults::SharedWindowDefaults;
-pub(crate) use headless::HeadlessSharedState;
-pub(crate) use headless_lifecycle::HeadlessLifecycle;
-pub(crate) use host_runtime::HostRuntime;
+pub(crate) use crate::app::shared_runtime::{
+    HeadlessLifecycle, HeadlessSharedState, HostRuntime, SharedWindowDefaults,
+};
 #[cfg(test)]
 #[path = "shared_state/turn_scope_tests.rs"]
 mod turn_scope_tests;
@@ -416,7 +411,7 @@ impl<S: 'static> SharedRuntime<S> {
     }
 
     #[inline(always)]
-    fn in_turn_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub(crate) fn in_turn_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         if self.hooks.as_ref().is_none_or(|h| h.turn_scope.is_none() || h.turn_scope_open) {
             return f(self);
         }
@@ -506,7 +501,7 @@ impl<S: 'static> SharedRuntime<S> {
     }
 
     #[inline(never)]
-    pub(super) fn update_inner_dyn(
+    pub(crate) fn update_inner_dyn(
         &mut self,
         f: &mut dyn FnMut(&mut S, &mut Tx) -> bool,
         ordered: bool,
@@ -568,7 +563,7 @@ impl<S: 'static> SharedRuntime<S> {
     }
 
     #[inline(never)]
-    pub(super) fn with_runtime_temporarily_dyn(&mut self, f: &mut dyn FnMut(&mut Runtime<S>)) {
+    pub(crate) fn with_runtime_temporarily_dyn(&mut self, f: &mut dyn FnMut(&mut Runtime<S>)) {
         struct Guard<'a, S: 'static> {
             slot: &'a mut SharedRuntime<S>,
             rt: Option<Runtime<S>>,

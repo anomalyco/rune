@@ -161,63 +161,16 @@ fn dispatch_open_with_for_platform(
 }
 
 
-impl crate::runtime::HostState {
-    pub(crate) fn open_paths(&mut self, requests: Vec<PathRequest>) {
-        self.dispatch_paths(requests, dispatch_native);
-    }
-
-    pub(crate) fn dispatch_paths(
-        &mut self,
-        requests: Vec<PathRequest>,
-        mut launch: impl FnMut(PathRequest) -> Result<(), OpenPathError>,
-    ) {
-        for request in requests {
-            if self.open_urls_natively {
-                let verb = request.action.verb();
-                let display = request.path.display().to_string();
-                if let Err(e) = launch(request) {
-                    eprintln!("rune: {verb}({display}): {e}");
-                }
-            } else {
-                self.push_path_request(request);
-            }
-        }
-    }
-
-    pub(crate) fn open_paths_with(&mut self, requests: Vec<OpenWithRequest>) {
-        self.dispatch_open_with(requests, dispatch_open_with_native);
-    }
-
-    pub(crate) fn dispatch_open_with(
-        &mut self,
-        requests: Vec<OpenWithRequest>,
-        mut launch: impl FnMut(OpenWithRequest) -> Result<(), OpenPathError>,
-    ) {
-        for request in requests {
-            if self.open_urls_natively {
-                let app = request.application.display().to_string();
-                if let Err(e) = launch(request) {
-                    eprintln!("rune: open_paths_with({app}): {e}");
-                }
-            } else {
-                self.push_open_with_request(request);
-            }
-        }
-    }
+#[inline]
+pub(crate) fn dispatch_path_native(request: PathRequest) -> Result<(), OpenPathError> {
+    dispatch_native(request)
 }
 
-impl crate::runtime::RuntimeCore {
-    #[inline]
-    pub(crate) fn open_paths(&mut self, requests: Vec<PathRequest>) {
-        if crate::compose::offscreen_dialogs_suppressed() { return; }
-        self.host.open_paths(requests);
-    }
-
-    #[inline]
-    pub(crate) fn open_paths_with(&mut self, requests: Vec<OpenWithRequest>) {
-        if crate::compose::offscreen_dialogs_suppressed() { return; }
-        self.host.open_paths_with(requests);
-    }
+#[inline]
+pub(crate) fn dispatch_open_with_path_native(
+    request: OpenWithRequest,
+) -> Result<(), OpenPathError> {
+    dispatch_open_with_native(request)
 }
 
 /// Encodes an absolute Unix path's raw bytes as an RFC 8089 `file://` URI for

@@ -1,0 +1,481 @@
+//! Inherent `Runtime<S>`, `RuntimeCore`, and `HostState` methods folded back into `runtime`
+//! from host modules (`haptics`, `look_up`, `web_image`, `open_path`, `compose`, and
+//! `app::shared_runtime`) so `rune-runtime` can extract without `E0116` coherence violations.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use rune_el::haptics::Haptic;
+use rune_el::look_up::{LookUpAnchor, LookUpRequest, PendingLookUp};
+#[cfg(feature = "desktop-shell")]
+use rune_el::open_path::OpenPathError;
+use rune_el::open_path::{OpenWithRequest, PathRequest};
+use rune_el::web_image::WebImageDraw;
+
+use super::*;
+use crate::app::shared_runtime::headless::{HeadlessSecondaryExt, HeadlessSharedExt};
+use crate::app::shared_runtime::headless_lifecycle::HeadlessLifecycleExt;
+use crate::{
+    ClockChangeKind, CloseResponse, NetworkStatus, QuitCleanupStatus, QuitReason, QuitResponse,
+    SharedWindowSpec, WindowHandle,
+};
+
+#[inline(never)]
+fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<rune_render::EffectSlot<'_>> {
+    rune_render::effect_slots_in(instances).find(|slot| slot.mark == mark)
+}
+
+#[cfg(feature = "desktop-shell")]
+impl HostState {
+    pub(crate) fn open_paths(&mut self, requests: Vec<PathRequest>) {
+        self.dispatch_paths(requests, crate::open_path::dispatch_path_native);
+    }
+
+    pub(crate) fn dispatch_paths(
+        &mut self,
+        requests: Vec<PathRequest>,
+        mut launch: impl FnMut(PathRequest) -> Result<(), OpenPathError>,
+    ) {
+        for request in requests {
+            if self.open_urls_natively {
+                let verb = request.action.verb();
+                let display = request.path.display().to_string();
+                if let Err(e) = launch(request) {
+                    eprintln!("rune: {verb}({display}): {e}");
+                }
+            } else {
+                self.push_path_request(request);
+            }
+        }
+    }
+
+    pub(crate) fn open_paths_with(&mut self, requests: Vec<OpenWithRequest>) {
+        self.dispatch_open_with(requests, crate::open_path::dispatch_open_with_path_native);
+    }
+
+    pub(crate) fn dispatch_open_with(
+        &mut self,
+        requests: Vec<OpenWithRequest>,
+        mut launch: impl FnMut(OpenWithRequest) -> Result<(), OpenPathError>,
+    ) {
+        for request in requests {
+            if self.open_urls_natively {
+                let app = request.application.display().to_string();
+                if let Err(e) = launch(request) {
+                    eprintln!("rune: open_paths_with({app}): {e}");
+                }
+            } else {
+                self.push_open_with_request(request);
+            }
+        }
+    }
+}
+
+impl RuntimeCore {
+    pub(crate) fn resolve_look_up_anchor(&self, anchor: &LookUpAnchor) -> Option<[f32; 4]> {
+        let view_rect = match anchor {
+            LookUpAnchor::Key(key) => self.anchor_rect(key)?,
+            &LookUpAnchor::Point(x, y) => {
+                if !x.is_finite() || !y.is_finite() {
+                    return None;
+                }
+                [x, y, 0.0, 0.0]
+            }
+            &LookUpAnchor::Rect([x, y, w, h]) => {
+                if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+                    return None;
+                }
+                [x, y, w.max(0.0), h.max(0.0)]
+            }
+            _ => return None,
+        };
+        Some(self.to_window(view_rect))
+    }
+
+    pub(crate) fn queue_look_ups(&mut self, pending: Vec<PendingLookUp>) {
+        if pending.is_empty() || rune_core::offscreen_latch::offscreen_dialogs_suppressed() {
+            return;
+        }
+        // Drain and discard on non-Apple live hosts so the queue never grows unboundedly.
+        if self.host.open_urls_natively && !cfg!(any(target_os = "macos", target_os = "ios")) {
+            return;
+        }
+        for item in pending {
+            let rect = self.resolve_look_up_anchor(&item.anchor);
+            self.host
+                .push_look_up_request(LookUpRequest::new(item.term, item.anchor, rect));
+        }
+    }
+
+    #[cfg(feature = "desktop-shell")]
+    #[inline]
+    pub(crate) fn open_paths(&mut self, requests: Vec<PathRequest>) {
+        if rune_core::offscreen_latch::offscreen_dialogs_suppressed() {
+            return;
+        }
+        self.host.open_paths(requests);
+    }
+
+    #[cfg(not(feature = "desktop-shell"))]
+    #[inline(always)]
+    pub(crate) fn open_paths(&mut self, _requests: Vec<PathRequest>) {}
+
+    #[cfg(feature = "desktop-shell")]
+    #[inline]
+    pub(crate) fn open_paths_with(&mut self, requests: Vec<OpenWithRequest>) {
+        if rune_core::offscreen_latch::offscreen_dialogs_suppressed() {
+            return;
+        }
+        self.host.open_paths_with(requests);
+    }
+
+    #[cfg(not(feature = "desktop-shell"))]
+    #[inline(always)]
+    pub(crate) fn open_paths_with(&mut self, _requests: Vec<OpenWithRequest>) {}
+
+    /// Virtual wall-clock override snapshot, exposed for `app::shared_runtime`.
+    #[inline(always)]
+    pub(crate) fn virtual_wall_now(&self) -> Option<crate::time::SystemTime> {
+        self.frame.virtual_wall_now(self.clock)
+    }
+
+    /// Updates live-lane visibility directly, exposed for hidden secondary window setup in
+    /// `app::shared_runtime`.
+    #[inline(always)]
+    pub(crate) fn set_live_lane_visible(&mut self, visible: bool) {
+        self.frame.live.set_visible(visible);
+    }
+
+    /// Whether the last focus notification recorded for this core reported focus across all
+    /// targets (including `wasm32`), exposed for `app::shared_runtime`.
+    #[inline(always)]
+    pub(crate) fn is_window_focused(&self) -> bool {
+        self.host.window_focused == Some(true)
+    }
+
+    /// Marks a focused core unfocused when a headless secondary window hides, dirtying the view
+    /// only if the last commit read `Cx::window_focused`.
+    #[inline(always)]
+    pub(crate) fn clear_window_focus_if_focused(&mut self) {
+        if self.host.window_focused == Some(true) {
+            self.host.window_focused = Some(false);
+            if self.window_focused_read() {
+                self.commit.dirty = true;
+            }
+        }
+    }
+}
+
+impl<S: 'static> Runtime<S> {
+    /// Takes the haptics handlers asked for since the last call, oldest first: for an
+    /// embedding host to play after each frame, and for headless tests to assert on.
+    ///
+    /// At most 32 requests are kept (oldest dropped first), with a 30 ms same-kind cooldown on
+    /// the runtime clock. Shown macOS windows and overlays drain and play them automatically via
+    /// `NSHapticFeedbackManager`; Android's `RuneView` drains and plays them after each drawn
+    /// frame via `View.performHapticFeedback`; Windows, Linux and Web windows drain and discard
+    /// them.
+    ///
+    /// ```
+    /// # use rune::{Env, Haptic, Runtime, el};
+    /// let mut rt = Runtime::new((), |_, _| el().size(10.0, 10.0), (10.0, 10.0), Env::default());
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.haptic(Haptic::Selection));
+    /// assert_eq!(rt.take_haptics(), [Haptic::Selection]);
+    /// assert!(rt.take_haptics().is_empty());
+    /// ```
+    pub fn take_haptics(&mut self) -> Vec<Haptic> {
+        self.core_mut().host.haptics.take()
+    }
+
+    /// Visible [`El::web_image`] / [`El::web_image_fit`] elements from the last built frame, in
+    /// paint order and CSS pixels.
+    pub fn web_images(&self) -> &[WebImageDraw] {
+        self.core().web_images()
+    }
+
+    #[inline]
+    pub fn effect_slots(&self) -> impl Iterator<Item = rune_render::EffectSlot<'_>> {
+        rune_render::effect_slots_in(&self.instances)
+    }
+
+    #[inline]
+    pub fn effect_slot(&self, mark: u32) -> Option<rune_render::EffectSlot<'_>> {
+        find_effect_slot(&self.instances, mark)
+    }
+
+    /// Attaches headless `AppHandle` delivery and shared-window hosting to a primary runtime built
+    /// by [`App::headless_runtime`](crate::App::headless_runtime) and materializes any startup
+    /// [`App::shared_window`](crate::App::shared_window) or
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) specs.
+    #[inline(always)]
+    pub(crate) fn attach_headless_shared_windows(
+        &mut self,
+        shared: Arc<crate::app::Shared<S>>,
+        woken: Arc<AtomicBool>,
+        defaults: crate::runtime::SharedWindowDefaults,
+        env: Env,
+        startup: Vec<(SharedWindowSpec<S>, WindowHandle)>,
+    ) {
+        HeadlessSharedExt::attach_headless_shared_windows(
+            self, shared, woken, defaults, env, startup,
+        );
+    }
+
+    /// Fast inline guard draining queued `AppHandle` updates and wake requests on a headless
+    /// primary runtime before a frame runs. Zero-cost when no headless host is attached.
+    #[inline(always)]
+    pub(crate) fn drain_headless_handle_updates(&mut self) {
+        if self.hooks.shared_windows.is_some() {
+            HeadlessSharedExt::drain_headless_handle_updates(self);
+        }
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn headless_handle_woken(&self) -> bool {
+        HeadlessSharedExt::headless_handle_woken(self)
+    }
+
+    /// Keys of currently open secondary shared windows attached to this headless runtime (from
+    /// [`App::shared_window`](crate::App::shared_window),
+    /// [`Tx::open_shared_window`](crate::Tx::open_shared_window), or
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window)), in open order.
+    ///
+    /// Closed or hidden secondary windows are excluded. Always empty for a standalone
+    /// [`Runtime::new`] without shared windows.
+    #[inline(always)]
+    pub fn shared_window_keys(&self) -> Vec<&str> {
+        HeadlessSharedExt::shared_window_keys(self)
+    }
+
+    /// Key of the currently focused open window across the primary window and attached secondary
+    /// shared windows, or `None` when no open window holds focus.
+    ///
+    /// Updated by [`Runtime::window_focus`], [`Tx::focus_window`], and [`WindowHandle::focus`] on
+    /// runtimes built by [`App::headless_runtime`](crate::App::headless_runtime). For a standalone
+    /// [`Runtime::new`] without shared windows, returns [`Self::window_key`] while
+    /// [`Self::window_focused`] is `true`.
+    #[inline(always)]
+    pub fn focused_window_key(&self) -> Option<&str> {
+        HeadlessSharedExt::focused_window_key(self)
+    }
+
+    /// Drives the open secondary shared window keyed `key` as a plain `&mut Runtime<S>` borrowing
+    /// `self.state`.
+    ///
+    /// Before calling `f`, pending shared-state revisions from other windows mark `key`'s view
+    /// dirty. After `f` returns, peers (including the primary window) are marked dirty only when
+    /// a non-`local_only` mutation occurred during `f` (honoring [`Tx::local_only`],
+    /// [`El::local_only`](crate::El::local_only), [`Tx::live_only`], and pure-local focus/hover
+    /// interactions), and any [`Tx::open_shared_window`], [`Tx::focus_window`], or
+    /// [`Tx::close_window`] requests queued during `f` are drained immediately.
+    ///
+    /// Returns `None` when no open secondary shared window with `key` exists.
+    #[inline(always)]
+    pub fn with_window<R>(&mut self, key: &str, f: impl FnOnce(&mut Runtime<S>) -> R) -> Option<R> {
+        HeadlessSharedExt::with_window(self, key, f)
+    }
+
+    /// Requests closing the open secondary shared window keyed `key` as if the user clicked its
+    /// close button.
+    ///
+    /// Runs [`SharedWindowSpec::on_close_request`](crate::SharedWindowSpec::on_close_request) in
+    /// that window's context (so [`Tx::window_key`] reports `Some(key)`). When allowed (or when no
+    /// close-request hook is set), runs
+    /// [`SharedWindowSpec::on_close`](crate::SharedWindowSpec::on_close), closes or hides the
+    /// window according to [`SharedWindowSpec::keep_running`](crate::SharedWindowSpec::keep_running),
+    /// and returns `true`. Returns `false` when vetoed with [`CloseResponse::Defer`] (unless the
+    /// hook itself called [`Tx::close_window`]) or when no open secondary window has `key`.
+    #[inline(always)]
+    pub fn request_close_window(&mut self, key: &str) -> bool {
+        HeadlessSharedExt::request_close_window(self, key)
+    }
+
+    /// Fast inline guard keeping headless multi-window focus mutually exclusive when the primary
+    /// window's focus changes. Zero-cost when no headless shared-window host is attached.
+    #[inline(always)]
+    pub(crate) fn sync_headless_primary_focus(&mut self, focused: bool) {
+        if self.hooks.shared_windows.is_some() {
+            HeadlessSharedExt::sync_headless_primary_focus(self, focused);
+        }
+    }
+
+    /// Fast inline guard draining headless shared-window opens, closes, focus, and handle requests.
+    /// Zero-cost when `self` has no headless shared-window host attached.
+    #[inline(always)]
+    pub(crate) fn drain_headless_shared_windows(&mut self) {
+        if self.hooks.shared_windows.is_some() {
+            HeadlessSharedExt::drain_headless_shared_windows(self);
+        }
+    }
+
+    /// Broadcasts [`Runtime::set_network_status`] across the primary runtime and every attached
+    /// headless secondary window, returning whether any window's stored status changed.
+    #[inline(always)]
+    pub(crate) fn set_network_status_all(&mut self, status: NetworkStatus) -> bool {
+        HeadlessSecondaryExt::set_network_status_all(self, status)
+    }
+
+    /// Broadcasts [`Runtime::notify_clock_change`] across the primary runtime and every attached
+    /// headless secondary window.
+    #[inline(always)]
+    pub(crate) fn notify_clock_change_all(&mut self, kind: ClockChangeKind) {
+        HeadlessSecondaryExt::notify_clock_change_all(self, kind);
+    }
+
+    /// Broadcasts [`Runtime::set_wall_time`] across the primary runtime and every attached
+    /// headless secondary window.
+    #[inline(always)]
+    pub(crate) fn set_wall_time_all(&mut self, at: crate::time::SystemTime) {
+        HeadlessSecondaryExt::set_wall_time_all(self, at);
+    }
+
+    /// Broadcasts [`Runtime::advance_wall_time`] across the primary runtime and every attached
+    /// headless secondary window.
+    #[inline(always)]
+    pub(crate) fn advance_wall_time_all(&mut self, by: std::time::Duration) {
+        HeadlessSecondaryExt::advance_wall_time_all(self, by);
+    }
+
+    /// Attaches the main window's close and quit hooks captured by
+    /// [`App::headless_runtime`](crate::App::headless_runtime).
+    #[inline(always)]
+    pub(crate) fn attach_headless_lifecycle(
+        &mut self,
+        lifecycle: crate::runtime::HeadlessLifecycle<S>,
+    ) {
+        HeadlessLifecycleExt::attach_headless_lifecycle(self, lifecycle);
+    }
+
+    /// Whether the main window's close has been accepted via [`Self::request_close`] (or closed as
+    /// part of an accepted [`Self::request_quit`]).
+    ///
+    /// Returns `false` before close is accepted, while close requests are deferred with
+    /// [`CloseResponse::Defer`], and while an accepted interactive quit is still waiting on
+    /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup).
+    #[inline(always)]
+    pub fn window_closed(&self) -> bool {
+        HeadlessLifecycleExt::window_closed(self)
+    }
+
+    /// Whether an application quit has been accepted via [`Self::request_quit`].
+    ///
+    /// Returns `false` before quit is accepted and while quit requests are deferred with
+    /// [`QuitResponse::Defer`].
+    #[inline(always)]
+    pub fn quitted(&self) -> bool {
+        HeadlessLifecycleExt::quitted(self)
+    }
+
+    /// The [`QuitReason`] accepted by [`Self::request_quit`], or `None` while the app is still
+    /// running (including after deferred quit requests).
+    #[inline(always)]
+    pub fn quit_reason(&self) -> Option<QuitReason> {
+        HeadlessLifecycleExt::quit_reason(self)
+    }
+
+    /// Current phase of [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) on this headless
+    /// runtime.
+    ///
+    /// Returns [`QuitCleanupStatus::Idle`] before an accepted interactive quit, after deferred
+    /// quit requests, when no `on_quit_cleanup` hook is registered, or when
+    /// [`QuitReason::SessionEnd`] skipped cleanup up front. Updated during [`Self::request_quit`]
+    /// and on each [`Self::frame`] step against the virtual runtime clock.
+    #[inline(always)]
+    pub fn quit_cleanup_status(&self) -> QuitCleanupStatus {
+        HeadlessLifecycleExt::quit_cleanup_status(self)
+    }
+
+    /// Requests closing the main window in-process as if the user clicked its close button or
+    /// triggered an unhandled close shortcut.
+    ///
+    /// Runs [`App::on_close_request`](crate::App::on_close_request) inside a normal update
+    /// transaction (so [`Tx::window_key`] reports `Some("main")`, state mutations mark the view
+    /// dirty for the next [`Self::frame`], and shared-state peers sync). When allowed—or when no
+    /// close-request hook is registered, or when the hook itself calls [`Tx::close_window`]—runs
+    /// [`App::on_close`](crate::App::on_close), winds down the main window, records
+    /// [`Self::window_closed`] as `true`, and returns [`CloseResponse::Close`]. When vetoed with
+    /// [`CloseResponse::Defer`], skips `on_close`, leaves [`Self::window_closed`] `false`, and
+    /// returns [`CloseResponse::Defer`].
+    ///
+    /// Calling `request_close` after the main window is already closed—or while an accepted
+    /// interactive [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) phase is already
+    /// waiting—returns [`CloseResponse::Close`] without running `on_close_request` or duplicating
+    /// `on_close`. For secondary shared windows, call [`Self::request_close_window`] on the
+    /// primary runtime instead; calling `request_close` on a secondary runtime lent to
+    /// [`Self::with_window`] is a no-op returning [`CloseResponse::Defer`].
+    #[inline(always)]
+    pub fn request_close(&mut self) -> CloseResponse {
+        HeadlessLifecycleExt::request_close(self)
+    }
+
+    /// Requests quitting the application in-process with `reason`, as if the OS delivered an
+    /// application-level quit request (Dock Quit, ⌘Q, or logout/shutdown with
+    /// [`QuitReason::SessionEnd`]).
+    ///
+    /// Runs [`App::on_quit_request`](crate::App::on_quit_request) or
+    /// [`App::on_quit_request_with_reason`](crate::App::on_quit_request_with_reason) inside a
+    /// normal update transaction with [`crate::quit_reason`] set to `Some(reason)`,
+    /// [`crate::session_ending`] set to `reason.is_session_end()`, and [`crate::quitting`]
+    /// `false`. When vetoed with [`QuitResponse::Defer`] (and the hook did not call
+    /// [`Tx::quit`] or [`Tx::relaunch`]), skips `on_quit`, `on_quit_cleanup`, and `on_close`,
+    /// keeps open secondary windows open, leaves [`Self::quitted`] `false` and
+    /// [`Self::quit_reason`] `None`, and returns [`QuitResponse::Defer`].
+    ///
+    /// When allowed—or when no quit-request hook is registered, or when the hook itself calls
+    /// [`Tx::quit`] or [`Tx::relaunch`]—records [`Self::quitted`] as `true` and
+    /// [`Self::quit_reason`] as `Some(reason)`, then runs [`App::on_quit`](crate::App::on_quit).
+    /// When [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) is registered and `reason` is
+    /// not [`QuitReason::SessionEnd`], hides the main window unless
+    /// [`App::keep_visible_during_quit_cleanup`](crate::App::keep_visible_during_quit_cleanup) is
+    /// set, runs `on_quit_cleanup` once with a [`QuitCleanup`](crate::QuitCleanup) completion
+    /// token, and tracks its timeout on the virtual runtime clock across [`Self::frame`] steps
+    /// (observable via [`Self::quit_cleanup_status`] and [`Self::wake_deadline`]). Main and
+    /// secondary window closes (`on_close`, bypassing `on_close_request`) run immediately if the
+    /// token finishes synchronously, the timeout is zero, no cleanup hook is registered, or
+    /// `reason` is [`QuitReason::SessionEnd`]; otherwise they wait until the token completes, the
+    /// timeout expires, or a follow-up `request_quit(QuitReason::SessionEnd)` cuts cleanup short.
+    ///
+    /// Calling `request_quit` after a quit has already been accepted returns
+    /// [`QuitResponse::Quit`] without re-running hooks or extending an active cleanup deadline
+    /// (except [`QuitReason::SessionEnd`] arriving during an active wait, which cuts cleanup short
+    /// and closes remaining windows immediately). Calling `request_quit` on a secondary runtime
+    /// lent to [`Self::with_window`] is a no-op returning [`QuitResponse::Defer`].
+    #[inline(always)]
+    pub fn request_quit(&mut self, reason: QuitReason) -> QuitResponse {
+        HeadlessLifecycleExt::request_quit(self, reason)
+    }
+
+    /// Returns the active virtual-clock deadline for an in-progress headless
+    /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) phase, or `None` when idle/done.
+    #[inline(always)]
+    pub(crate) fn headless_quit_cleanup_deadline(&self) -> Option<f64> {
+        if self.hooks.headless_lifecycle.is_some() {
+            HeadlessLifecycleExt::headless_quit_cleanup_deadline(self)
+        } else {
+            None
+        }
+    }
+
+    /// Fast inline guard polling an active headless
+    /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) barrier and virtual-clock timeout
+    /// after each frame. Zero-cost when no cleanup wait is active.
+    #[inline(always)]
+    pub(crate) fn poll_headless_quit_cleanup(&mut self) {
+        if self.hooks.headless_lifecycle.is_some() {
+            HeadlessLifecycleExt::poll_headless_quit_cleanup(self);
+        }
+    }
+
+    /// Fast inline guard running [`App::on_ready`](crate::App::on_ready) once after the first
+    /// frame on runtimes built with
+    /// [`App::headless_runtime_with_on_ready`](crate::App::headless_runtime_with_on_ready).
+    /// Zero-cost when no `on_ready` hook is pending.
+    #[inline(always)]
+    pub(crate) fn run_headless_on_ready(&mut self) {
+        if self.hooks.headless_lifecycle.as_deref().is_some_and(|l| l.on_ready.is_some()) {
+            HeadlessLifecycleExt::run_headless_on_ready(self);
+        }
+    }
+}

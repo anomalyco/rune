@@ -11,12 +11,13 @@
 
 use std::sync::Arc;
 
+use super::headless::{HeadlessSecondaryOps, HeadlessSharedExt};
 use crate::app::{QuitCleanupHook, QuitRequestHook};
 use crate::el::Shell;
 use crate::quit::cleanup::CleanupBarrier;
 use crate::quit::{ScopedQuit, with_scoped_quit};
-use crate::runtime::{Runtime, Tx};
-use crate::{CloseResponse, QuitCleanupStatus, QuitReason, QuitResponse};
+use crate::runtime::Runtime;
+use crate::{CloseResponse, QuitCleanupStatus, QuitReason, QuitResponse, Tx};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeadlessCleanupOutcome {
@@ -151,10 +152,36 @@ impl<S: 'static> Drop for HeadlessLifecycle<S> {
     }
 }
 
-impl<S: 'static> Runtime<S> {
+/// Host-side implementation of headless close/quit/ready lifecycle operations, forwarded from
+/// inherent `Runtime<S>` methods in `crate::runtime::api::host_ext`.
+pub(crate) trait HeadlessLifecycleExt<S: 'static> {
+    fn attach_headless_lifecycle(&mut self, lifecycle: HeadlessLifecycle<S>);
+    fn window_closed(&self) -> bool;
+    fn quitted(&self) -> bool;
+    fn quit_reason(&self) -> Option<QuitReason>;
+    fn quit_cleanup_status(&self) -> QuitCleanupStatus;
+    fn request_close(&mut self) -> CloseResponse;
+    fn request_quit(&mut self, reason: QuitReason) -> QuitResponse;
+    fn headless_quit_cleanup_deadline(&self) -> Option<f64>;
+    fn poll_headless_quit_cleanup(&mut self);
+    fn run_headless_on_ready(&mut self);
+}
+
+trait HeadlessLifecyclePriv<S: 'static> {
+    fn is_lent_secondary_window(&self) -> bool;
+    fn is_headless_quit_cleanup_waiting(&self) -> bool;
+    fn headless_lifecycle_mut(&mut self) -> &mut HeadlessLifecycle<S>;
+    fn poll_headless_quit_cleanup_cold(&mut self);
+    fn abort_headless_quit_cleanup_for_session_end(&mut self);
+    fn run_headless_on_ready_cold(&mut self);
+    fn finish_headless_quit_close_unscoped(&mut self);
+    fn complete_headless_main_close(&mut self);
+}
+
+impl<S: 'static> HeadlessLifecycleExt<S> for Runtime<S> {
     /// Attaches the main window's close and quit hooks captured by
     /// [`App::headless_runtime`](crate::App::headless_runtime).
-    pub(crate) fn attach_headless_lifecycle(&mut self, lifecycle: HeadlessLifecycle<S>) {
+    fn attach_headless_lifecycle(&mut self, lifecycle: HeadlessLifecycle<S>) {
         self.hooks.headless_lifecycle = Some(Box::new(lifecycle));
     }
 
@@ -164,7 +191,7 @@ impl<S: 'static> Runtime<S> {
     /// Returns `false` before close is accepted, while close requests are deferred with
     /// [`CloseResponse::Defer`], and while an accepted interactive quit is still waiting on
     /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup).
-    pub fn window_closed(&self) -> bool {
+    fn window_closed(&self) -> bool {
         self.hooks.headless_lifecycle.as_deref().is_some_and(|l| l.closed)
     }
 
@@ -172,13 +199,13 @@ impl<S: 'static> Runtime<S> {
     ///
     /// Returns `false` before quit is accepted and while quit requests are deferred with
     /// [`QuitResponse::Defer`].
-    pub fn quitted(&self) -> bool {
+    fn quitted(&self) -> bool {
         self.hooks.headless_lifecycle.as_deref().is_some_and(|l| l.quit_reason.is_some())
     }
 
     /// The [`QuitReason`] accepted by [`Self::request_quit`], or `None` while the app is still
     /// running (including after deferred quit requests).
-    pub fn quit_reason(&self) -> Option<QuitReason> {
+    fn quit_reason(&self) -> Option<QuitReason> {
         self.hooks.headless_lifecycle.as_deref().and_then(|l| l.quit_reason)
     }
 
@@ -189,7 +216,7 @@ impl<S: 'static> Runtime<S> {
     /// quit requests, when no `on_quit_cleanup` hook is registered, or when
     /// [`QuitReason::SessionEnd`] skipped cleanup up front. Updated during [`Self::request_quit`]
     /// and on each [`Self::frame`] step against the virtual runtime clock.
-    pub fn quit_cleanup_status(&self) -> QuitCleanupStatus {
+    fn quit_cleanup_status(&self) -> QuitCleanupStatus {
         self.hooks
             .headless_lifecycle
             .as_deref()
@@ -214,7 +241,7 @@ impl<S: 'static> Runtime<S> {
     /// `on_close`. For secondary shared windows, call [`Self::request_close_window`] on the
     /// primary runtime instead; calling `request_close` on a secondary runtime lent to
     /// [`Self::with_window`] is a no-op returning [`CloseResponse::Defer`].
-    pub fn request_close(&mut self) -> CloseResponse {
+    fn request_close(&mut self) -> CloseResponse {
         if self.is_lent_secondary_window() {
             return CloseResponse::Defer;
         }
@@ -277,7 +304,7 @@ impl<S: 'static> Runtime<S> {
     /// (except [`QuitReason::SessionEnd`] arriving during an active wait, which cuts cleanup short
     /// and closes remaining windows immediately). Calling `request_quit` on a secondary runtime
     /// lent to [`Self::with_window`] is a no-op returning [`QuitResponse::Defer`].
-    pub fn request_quit(&mut self, reason: QuitReason) -> QuitResponse {
+    fn request_quit(&mut self, reason: QuitReason) -> QuitResponse {
         if self.is_lent_secondary_window() {
             return QuitResponse::Defer;
         }
@@ -365,6 +392,39 @@ impl<S: 'static> Runtime<S> {
         QuitResponse::Quit
     }
 
+    /// Returns the active virtual-clock deadline for an in-progress headless
+    /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) phase, or `None` when idle/done.
+    #[inline(always)]
+    fn headless_quit_cleanup_deadline(&self) -> Option<f64> {
+        self.hooks
+            .headless_lifecycle
+            .as_deref()
+            .and_then(|l| l.quit_cleanup.deadline())
+    }
+
+    /// Fast inline guard polling an active headless
+    /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) barrier and virtual-clock timeout
+    /// after each frame. Zero-cost when no cleanup wait is active.
+    #[inline(always)]
+    fn poll_headless_quit_cleanup(&mut self) {
+        if self.is_headless_quit_cleanup_waiting() {
+            self.poll_headless_quit_cleanup_cold();
+        }
+    }
+
+    /// Fast inline guard running [`App::on_ready`](crate::App::on_ready) once after the first
+    /// frame on runtimes built with
+    /// [`App::headless_runtime_with_on_ready`](crate::App::headless_runtime_with_on_ready).
+    /// Zero-cost when no `on_ready` hook is pending.
+    #[inline(always)]
+    fn run_headless_on_ready(&mut self) {
+        if self.hooks.headless_lifecycle.as_deref().is_some_and(|l| l.on_ready.is_some()) {
+            self.run_headless_on_ready_cold();
+        }
+    }
+}
+
+impl<S: 'static> HeadlessLifecyclePriv<S> for Runtime<S> {
     fn is_lent_secondary_window(&self) -> bool {
         self.hooks.shared_windows.as_deref().is_some_and(super::HeadlessSharedState::is_secondary)
     }
@@ -378,26 +438,6 @@ impl<S: 'static> Runtime<S> {
 
     fn headless_lifecycle_mut(&mut self) -> &mut HeadlessLifecycle<S> {
         self.hooks.headless_lifecycle.get_or_insert_with(Box::default)
-    }
-
-    /// Returns the active virtual-clock deadline for an in-progress headless
-    /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) phase, or `None` when idle/done.
-    #[inline(always)]
-    pub(crate) fn headless_quit_cleanup_deadline(&self) -> Option<f64> {
-        self.hooks
-            .headless_lifecycle
-            .as_deref()
-            .and_then(|l| l.quit_cleanup.deadline())
-    }
-
-    /// Fast inline guard polling an active headless
-    /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) barrier and virtual-clock timeout
-    /// after each frame. Zero-cost when no cleanup wait is active.
-    #[inline(always)]
-    pub(crate) fn poll_headless_quit_cleanup(&mut self) {
-        if self.is_headless_quit_cleanup_waiting() {
-            self.poll_headless_quit_cleanup_cold();
-        }
     }
 
     #[cold]
@@ -442,17 +482,6 @@ impl<S: 'static> Runtime<S> {
             with_scoped_quit(ScopedQuit::Quitting(QuitReason::SessionEnd), || {
                 self.finish_headless_quit_close_unscoped();
             });
-        }
-    }
-
-    /// Fast inline guard running [`App::on_ready`](crate::App::on_ready) once after the first
-    /// frame on runtimes built with
-    /// [`App::headless_runtime_with_on_ready`](crate::App::headless_runtime_with_on_ready).
-    /// Zero-cost when no `on_ready` hook is pending.
-    #[inline(always)]
-    pub(crate) fn run_headless_on_ready(&mut self) {
-        if self.hooks.headless_lifecycle.as_deref().is_some_and(|l| l.on_ready.is_some()) {
-            self.run_headless_on_ready_cold();
         }
     }
 

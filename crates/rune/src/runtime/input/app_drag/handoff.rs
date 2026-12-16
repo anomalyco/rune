@@ -184,7 +184,7 @@ impl RuntimeCore {
             AppDragPhase::Dragging { id, source_path, .. } => (*id, source_path.clone()),
             _ => return false,
         };
-        if crate::app_drag::take_global_if_id(id).is_none() {
+        if super::global::take_global_if_id(id).is_none() {
             return false;
         }
         let dual = self.pointer.app_drag.handoff.take();

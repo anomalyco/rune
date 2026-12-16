@@ -1,13 +1,103 @@
 //! Open, show, hide, and close secondary windows in a headless runtime.
 
+use super::HeadlessSharedPriv;
 use crate::app::WindowRequest;
 use crate::el::Shell;
 use crate::runtime::Runtime;
 use crate::window::WakeEvent;
 use crate::{CloseResponse, SharedWindowSpec};
 
-impl<S: 'static> Runtime<S> {
-    pub(super) fn drain_pending_shared_opens(&mut self) -> bool {
+/// Host-side secondary-window broadcasts, forwarded from inherent `Runtime<S>` methods in
+/// `crate::runtime::api::host_ext`.
+pub(crate) trait HeadlessSecondaryExt<S: 'static> {
+    fn set_network_status_all(&mut self, status: crate::NetworkStatus) -> bool;
+    fn notify_clock_change_all(&mut self, kind: crate::ClockChangeKind);
+    fn set_wall_time_all(&mut self, at: crate::time::SystemTime);
+    fn advance_wall_time_all(&mut self, by: std::time::Duration);
+}
+
+pub(in crate::app::shared_runtime) trait HeadlessSecondaryOps<S: 'static> {
+    fn drain_pending_shared_opens(&mut self) -> bool;
+    fn drain_secondary_handles(&mut self) -> bool;
+    fn drain_secondary_shell_requests(&mut self) -> bool;
+    fn show_secondary_by_index(&mut self, idx: usize) -> bool;
+    fn hide_secondary_by_index(&mut self, idx: usize) -> bool;
+    fn request_close_by_index(&mut self, idx: usize) -> bool;
+    fn close_all_secondary_windows(&mut self);
+    fn close_secondary_by_index(&mut self, idx: usize) -> (bool, bool);
+}
+
+impl<S: 'static> HeadlessSecondaryExt<S> for Runtime<S> {
+    /// Broadcasts [`Runtime::set_network_status`] across the primary runtime and every attached
+    /// headless secondary window, returning whether any window's stored status changed.
+    fn set_network_status_all(&mut self, status: crate::NetworkStatus) -> bool {
+        self.drain_headless_shared_windows();
+        let mut changed = if self.window_closed() {
+            self.core_mut().sync_network_status(status)
+        } else {
+            self.with_scoped_driver(|core, app| core.set_network_status(app, status))
+        };
+        let len = self.headless_host().map_or(0, |h| h.windows.len());
+        for i in 0..len {
+            if self.headless_host().is_none_or(|h| i >= h.windows.len()) {
+                break;
+            }
+            changed |= self.with_secondary_index(i, true, |w| {
+                w.with_scoped_driver(|core, app| core.set_network_status(app, status))
+            });
+        }
+        self.drain_headless_shared_windows();
+        changed
+    }
+
+    /// Broadcasts [`Runtime::notify_clock_change`] across the primary runtime and every attached
+    /// headless secondary window.
+    fn notify_clock_change_all(&mut self, kind: crate::ClockChangeKind) {
+        self.drain_headless_shared_windows();
+        if !self.window_closed() {
+            self.with_scoped_driver(|core, app| core.notify_clock_change_with_driver(app, kind));
+        }
+        let len = self.headless_host().map_or(0, |h| h.windows.len());
+        for i in 0..len {
+            if self.headless_host().is_none_or(|h| i >= h.windows.len()) {
+                break;
+            }
+            self.with_secondary_index(i, true, |w| {
+                w.with_scoped_driver(|core, app| core.notify_clock_change_with_driver(app, kind));
+            });
+        }
+        self.drain_headless_shared_windows();
+    }
+
+    /// Broadcasts [`Runtime::set_wall_time`] across the primary runtime and every attached
+    /// headless secondary window.
+    fn set_wall_time_all(&mut self, at: crate::time::SystemTime) {
+        self.drain_headless_shared_windows();
+        self.core_mut().set_wall_time_core(at);
+        if let Some(host) = self.headless_host_mut() {
+            for win in &mut host.windows {
+                win.core.set_wall_time_core(at);
+            }
+        }
+        self.drain_headless_shared_windows();
+    }
+
+    /// Broadcasts [`Runtime::advance_wall_time`] across the primary runtime and every attached
+    /// headless secondary window.
+    fn advance_wall_time_all(&mut self, by: std::time::Duration) {
+        self.drain_headless_shared_windows();
+        self.core_mut().advance_wall_time_core(by);
+        if let Some(host) = self.headless_host_mut() {
+            for win in &mut host.windows {
+                win.core.advance_wall_time_core(by);
+            }
+        }
+        self.drain_headless_shared_windows();
+    }
+}
+
+impl<S: 'static> HeadlessSecondaryOps<S> for Runtime<S> {
+    fn drain_pending_shared_opens(&mut self) -> bool {
         let from_handle = self
             .headless_host()
             .map(|host| host.shared.take_shared_windows())
@@ -36,7 +126,7 @@ impl<S: 'static> Runtime<S> {
         let primary_key = self.core().window_key().unwrap_or("main").to_owned();
         let env = self.core().env;
         let initial_network = self.network_status();
-        let initial_virtual_wall = self.core().frame.virtual_wall_now(self.core().clock);
+        let initial_virtual_wall = self.core().virtual_wall_now();
         let mut added = false;
         for (spec, handle) in from_handle {
             let Some(host) = self.headless_host_mut() else { break };
@@ -79,74 +169,7 @@ impl<S: 'static> Runtime<S> {
         added
     }
 
-    /// Broadcasts [`Runtime::set_network_status`] across the primary runtime and every attached
-    /// headless secondary window, returning whether any window's stored status changed.
-    pub(crate) fn set_network_status_all(&mut self, status: crate::NetworkStatus) -> bool {
-        self.drain_headless_shared_windows();
-        let mut changed = if self.window_closed() {
-            self.core_mut().sync_network_status(status)
-        } else {
-            self.with_scoped_driver(|core, app| core.set_network_status(app, status))
-        };
-        let len = self.headless_host().map_or(0, |h| h.windows.len());
-        for i in 0..len {
-            if self.headless_host().is_none_or(|h| i >= h.windows.len()) {
-                break;
-            }
-            changed |= self.with_secondary_index(i, true, |w| {
-                w.with_scoped_driver(|core, app| core.set_network_status(app, status))
-            });
-        }
-        self.drain_headless_shared_windows();
-        changed
-    }
-
-    /// Broadcasts [`Runtime::notify_clock_change`] across the primary runtime and every attached
-    /// headless secondary window.
-    pub(crate) fn notify_clock_change_all(&mut self, kind: crate::ClockChangeKind) {
-        self.drain_headless_shared_windows();
-        if !self.window_closed() {
-            self.with_scoped_driver(|core, app| core.notify_clock_change_with_driver(app, kind));
-        }
-        let len = self.headless_host().map_or(0, |h| h.windows.len());
-        for i in 0..len {
-            if self.headless_host().is_none_or(|h| i >= h.windows.len()) {
-                break;
-            }
-            self.with_secondary_index(i, true, |w| {
-                w.with_scoped_driver(|core, app| core.notify_clock_change_with_driver(app, kind));
-            });
-        }
-        self.drain_headless_shared_windows();
-    }
-
-    /// Broadcasts [`Runtime::set_wall_time`] across the primary runtime and every attached
-    /// headless secondary window.
-    pub(crate) fn set_wall_time_all(&mut self, at: crate::time::SystemTime) {
-        self.drain_headless_shared_windows();
-        self.core_mut().set_wall_time_core(at);
-        if let Some(host) = self.headless_host_mut() {
-            for win in &mut host.windows {
-                win.core.set_wall_time_core(at);
-            }
-        }
-        self.drain_headless_shared_windows();
-    }
-
-    /// Broadcasts [`Runtime::advance_wall_time`] across the primary runtime and every attached
-    /// headless secondary window.
-    pub(crate) fn advance_wall_time_all(&mut self, by: std::time::Duration) {
-        self.drain_headless_shared_windows();
-        self.core_mut().advance_wall_time_core(by);
-        if let Some(host) = self.headless_host_mut() {
-            for win in &mut host.windows {
-                win.core.advance_wall_time_core(by);
-            }
-        }
-        self.drain_headless_shared_windows();
-    }
-
-    pub(super) fn drain_secondary_handles(&mut self) -> bool {
+    fn drain_secondary_handles(&mut self) -> bool {
         let mut changed = false;
         let mut i = 0;
         loop {
@@ -220,7 +243,7 @@ impl<S: 'static> Runtime<S> {
         changed
     }
 
-    pub(super) fn drain_secondary_shell_requests(&mut self) -> bool {
+    fn drain_secondary_shell_requests(&mut self) -> bool {
         let mut changed = false;
         let mut i = 0;
         loop {
@@ -296,12 +319,7 @@ impl<S: 'static> Runtime<S> {
         if let Some(host) = self.headless_host_mut() {
             let win = &mut host.windows[idx];
             win.hidden = true;
-            if win.core.host.window_focused == Some(true) {
-                win.core.host.window_focused = Some(false);
-                if win.core.window_focused_read() {
-                    win.core.commit.dirty = true;
-                }
-            }
+            win.core.clear_window_focus_if_focused();
             if host.focused_window.as_deref() == Some(win.key.as_str()) {
                 host.focused_window = None;
             }
@@ -309,7 +327,7 @@ impl<S: 'static> Runtime<S> {
         true
     }
 
-    pub(super) fn request_close_by_index(&mut self, idx: usize) -> bool {
+    fn request_close_by_index(&mut self, idx: usize) -> bool {
         let on_close_request = {
             let Some(host) = self.headless_host() else { return false };
             if host.windows[idx].hidden {
@@ -344,7 +362,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Closes every currently open secondary shared window (bypassing their `on_close_request`
     /// hooks and running each open window's `on_close`), as during an accepted application quit.
-    pub(in crate::runtime::shared_state) fn close_all_secondary_windows(&mut self) {
+    fn close_all_secondary_windows(&mut self) {
         let mut i = 0;
         loop {
             let hidden = self.headless_host().and_then(|h| h.windows.get(i).map(|w| w.hidden));

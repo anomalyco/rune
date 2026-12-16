@@ -141,6 +141,8 @@ mod presence;
 mod requests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod retire_tests;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) mod runtime_hooks;
 pub(crate) mod sizing;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/surface.rs"]

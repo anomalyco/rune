@@ -20,11 +20,3 @@ pub fn open_paths_with(
 ) -> Result<(), OpenPathError> {
     Err(OpenPathError::Unsupported)
 }
-
-impl crate::runtime::RuntimeCore {
-    #[inline(always)]
-    pub(crate) fn open_paths(&mut self, _requests: Vec<PathRequest>) {}
-
-    #[inline(always)]
-    pub(crate) fn open_paths_with(&mut self, _requests: Vec<OpenWithRequest>) {}
-}
