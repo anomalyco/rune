@@ -305,7 +305,11 @@ impl LayoutStore {
 
         let (dirty, now_commit_dirty) = match mode {
             ReconcileMode::Live { .. } => {
-                let dirty = style_changed || kids_changed || measure_changed || children_dirty;
+                let dirty = style_changed
+                    || kids_changed
+                    || measure_changed
+                    || children_dirty
+                    || (was_mutated && self.caches[idx].is_empty());
                 if dirty {
                     self.caches[idx]
                         .clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);

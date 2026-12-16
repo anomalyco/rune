@@ -89,7 +89,7 @@ impl LayoutStore {
     pub(crate) fn clear_box_layout(&mut self, idx: usize) {
         self.boxes[idx] = BoxLayout::ZERO;
         if !self.uniform_grids.is_empty() {
-            self.uniform_grids.clear();
+            self.uniform_grids.remove(&(idx as u64));
         }
         self.mark_box_written(idx);
     }
@@ -243,7 +243,9 @@ impl LayoutStore {
         if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {
             self.grid_infos.remove(&(id.0 as u64));
         }
-        self.uniform_grids.clear();
+        if !self.uniform_grids.is_empty() {
+            self.uniform_grids.remove(&(id.0 as u64));
+        }
         self.caches[idx]
             .invalidate_for_style_restore(&mut self.cache_overflow[idx], &mut self.cache_overflows);
         self.mark_box_written(idx);
