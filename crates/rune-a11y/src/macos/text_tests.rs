@@ -814,6 +814,171 @@ fn set_selected_text_range_reentrant_action_handler_on_main() {
     );
 }
 
+fn ax_attribute_value(node: &PlatformNode, attr: *const AnyObject) -> Option<String> {
+    let raw: *mut AnyObject = unsafe { msg_send![node, accessibilityAttributeValue: attr] };
+    (!raw.is_null()).then(|| unsafe { NSString::read_ptr(raw.cast_const()) })
+}
+
+fn attr_str_at(
+    attr_str: &NSAttributedString,
+    key: *const AnyObject,
+    index: usize,
+) -> (Option<String>, NSRange) {
+    let mut eff = NSRange::new(0, 0);
+    let raw: *mut AnyObject = unsafe {
+        msg_send![attr_str, attribute: key, atIndex: index, effectiveRange: &raw mut eff]
+    };
+    let val = unsafe { Retained::retain_raw(raw) }.map(|obj| {
+        let is_str: BOOL =
+            unsafe { msg_send![&obj, isKindOfClass: ptr::from_ref(class!(NSString))] };
+        assert!(from_objc_bool(is_str), "expected NSString attribute");
+        unsafe { NSString::read_ptr(obj.as_ptr().cast_const()) }
+    });
+    (val, eff)
+}
+
+fn ascii_run(val: &str, lang: Option<&str>, misspelled: bool) -> Node {
+    let mut run = Node::new(Role::TextRun);
+    run.set_value(val);
+    run.set_character_lengths(vec![1; val.len()]);
+    if let Some(tag) = lang { run.set_language(tag); }
+    if misspelled { run.set_is_spelling_error(); }
+    run
+}
+
+fn style_span(node: &PlatformNode, index: NSInteger) -> (usize, usize) {
+    let r = ax_style_range_for_index(node, index);
+    (r.location, r.length)
+}
+
+#[test]
+fn ax_language_selector_inheritance_and_empty_reset() {
+    use crate::{AriaCurrent, tree::NoopChangeHandler};
+
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+    let plain = Node::new(Role::Label);
+    let mut aria = Node::new(Role::Label);
+    aria.set_aria_current(AriaCurrent::Page);
+    let mut group = Node::new(Role::Group);
+    group.set_language("fr");
+    group.set_children(vec![NodeId(4), NodeId(5)]);
+    let child = Node::new(Role::Label);
+    let mut reset = Node::new(Role::Group);
+    reset.set_language("");
+    reset.set_children(vec![NodeId(6), NodeId(7)]);
+    let reset_child = Node::new(Role::Label);
+    let mut override_child = Node::new(Role::Label);
+    override_child.set_language("de");
+
+    let nodes = vec![
+        (NodeId(0), root), (NodeId(1), plain), (NodeId(2), aria), (NodeId(3), group),
+        (NodeId(4), child), (NodeId(5), reset), (NodeId(6), reset_child), (NodeId(7), override_child),
+    ];
+    let (ctx, _) = make_context(TreeUpdate {
+        nodes, tree: Some(TreeInfo::new(NodeId(0))), tree_id: TreeId::ROOT,
+        focus: NodeId(0), kind: UpdateKind::Full,
+    });
+    let (lang_key, attr_sel) = (ns_string!("AXLanguage"), sel!(accessibilityAttributeValue:));
+    let [p, a, g, c, r, rc, oc] = [1, 2, 3, 4, 5, 6, 7].map(|id| platform_node(&ctx, NodeId(id)));
+    assert!(!allowed(&p, attr_sel) && ax_attribute_value(&p, lang_key).is_none());
+    assert!(allowed(&a, attr_sel) && ax_attribute_value(&a, lang_key).is_none());
+    assert_eq!(ax_attribute_value(&a, ns_string!("AXARIACurrent")).as_deref(), Some("page"));
+    assert!(allowed(&g, attr_sel) && ax_attribute_value(&g, lang_key).as_deref() == Some("fr"));
+    assert!(allowed(&c, attr_sel) && ax_attribute_value(&c, lang_key).as_deref() == Some("fr"));
+    assert!(!allowed(&r, attr_sel) && ax_attribute_value(&r, lang_key).is_none());
+    assert!(!allowed(&rc, attr_sel) && ax_attribute_value(&rc, lang_key).is_none());
+    assert!(allowed(&oc, attr_sel) && ax_attribute_value(&oc, lang_key).as_deref() == Some("de"));
+
+    let mut plain_ja = Node::new(Role::Label);
+    plain_ja.set_language("ja");
+    let mut child_reset = Node::new(Role::Label);
+    child_reset.set_language("");
+    ctx.write_tree().apply_update(TreeUpdate {
+        nodes: vec![(NodeId(1), plain_ja), (NodeId(4), child_reset)],
+        tree: None, tree_id: TreeId::ROOT, focus: NodeId(0), kind: UpdateKind::Incremental,
+    }, &mut NoopChangeHandler);
+    assert!(allowed(&p, attr_sel) && ax_attribute_value(&p, lang_key).as_deref() == Some("ja"));
+    assert!(!allowed(&c, attr_sel) && ax_attribute_value(&c, lang_key).is_none());
+}
+
+#[test]
+fn attributed_string_and_style_range_expose_ax_language_and_split_runs() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(20)]);
+    let sel_at = |node| TextSelection {
+        anchor: TextPosition { node, character_index: 0 },
+        focus: TextPosition { node, character_index: 0 },
+    };
+
+    let mut field = Node::new(Role::TextInput);
+    field.set_language("en");
+    field.set_value("Hi monde! ok");
+    field.set_children(vec![NodeId(10), NodeId(11), NodeId(12), NodeId(13)]);
+    field.set_text_selection(sel_at(NodeId(10)));
+    let (mut r0, mut r1) = (ascii_run("Hi ", None, false), ascii_run("monde", Some("fr"), false));
+    let (mut r2, mut r3) = (ascii_run("! ", Some("fr"), true), ascii_run("ok", Some(""), false));
+    r0.set_next_on_line(NodeId(11));
+    r1.set_previous_on_line(NodeId(10));
+    r1.set_next_on_line(NodeId(12));
+    r2.set_previous_on_line(NodeId(11));
+    r2.set_next_on_line(NodeId(13));
+    r3.set_previous_on_line(NodeId(12));
+
+    let mut lf = Node::new(Role::MultilineTextInput);
+    lf.set_language("en");
+    lf.set_value("Hi monde ok");
+    lf.set_text_selection(sel_at(NodeId(20)));
+    lf.set_children(vec![NodeId(21)]);
+    let mut lbox = Node::new(Role::GenericContainer);
+    lbox.set_class_name("\x1frune-lines");
+    lbox.set_author_id("77:0");
+    lbox.set_children(vec![NodeId(22), NodeId(23)]);
+    let (mut seg0, mut seg1) = (Node::new(Role::GenericContainer), Node::new(Role::GenericContainer));
+    for (seg, span) in [(&mut seg0, "0:3"), (&mut seg1, "3:8")] {
+        seg.set_class_name("\x1frune-line");
+        seg.set_author_id(span);
+    }
+    seg0.set_next_on_line(NodeId(23));
+    seg1.set_previous_on_line(NodeId(22));
+    seg1.set_language("fr");
+
+    let nodes = vec![
+        (NodeId(0), root), (NodeId(1), field), (NodeId(10), r0), (NodeId(11), r1),
+        (NodeId(12), r2), (NodeId(13), r3), (NodeId(20), lf), (NodeId(21), lbox),
+        (NodeId(22), seg0), (NodeId(23), seg1),
+    ];
+    let (ctx, _) = make_context(TreeUpdate {
+        nodes, tree: Some(TreeInfo::new(NodeId(0))), tree_id: TreeId::ROOT,
+        focus: NodeId(1), kind: UpdateKind::Full,
+    });
+    let lang_key = ns_string!("AXLanguage");
+    let marked_key = unsafe { NSAccessibilityMarkedMisspelledTextAttribute };
+    let misspelled_key = unsafe { NSAccessibilityMisspelledTextAttribute };
+
+    let el = platform_node(&ctx, NodeId(1));
+    let attr = ax_attributed_string_for_range(&el, NSRange::new(0, 12)).expect("attributed text");
+    assert_eq!(attr.string().to_string(), "Hi monde! ok");
+    let (l0, e0) = attr_str_at(&attr, lang_key, 0);
+    assert_eq!((l0.as_deref(), e0.location, e0.length), (Some("en"), 0, 3));
+    assert_eq!(attr_str_at(&attr, lang_key, 3).0.as_deref(), Some("fr"));
+    assert_eq!(attr_str_at(&attr, lang_key, 8).0.as_deref(), Some("fr"));
+    let (m2, mr2) = attr_bool_at(&attr, marked_key, 8);
+    assert_eq!((m2, mr2.location, mr2.length), (Some(true), 8, 2));
+    assert_eq!(attr_bool_at(&attr, misspelled_key, 8).0, Some(true));
+    let (l3, e3) = attr_str_at(&attr, lang_key, 10);
+    assert_eq!((l3, e3.location, e3.length), (None, 10, 2));
+    assert_eq!((style_span(&el, 1), style_span(&el, 4)), ((0, 3), (3, 5)));
+    assert_eq!((style_span(&el, 8), style_span(&el, 10)), ((8, 2), (10, 2)));
+
+    let long_el = platform_node(&ctx, NodeId(20));
+    let lattr = ax_attributed_string_for_range(&long_el, NSRange::new(0, 11)).expect("long text");
+    assert_eq!(attr_str_at(&lattr, lang_key, 0).0.as_deref(), Some("en"));
+    assert_eq!(attr_str_at(&lattr, lang_key, 3).0.as_deref(), Some("fr"));
+    assert_eq!(attr_str_at(&lattr, lang_key, 8).0.as_deref(), Some("en"));
+    assert_eq!((style_span(&long_el, 1), style_span(&long_el, 4), style_span(&long_el, 9)), ((0, 3), (3, 5), (8, 3)));
+}
+
 super::super::super::adapter::tests::register_main_thread_tests! {
     set_selected_text_range_reentrant_action_handler_avoids_borrow_mut_error => set_selected_text_range_reentrant_action_handler_on_main,
 }

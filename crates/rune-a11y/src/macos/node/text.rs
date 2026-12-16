@@ -11,12 +11,12 @@ use rune_objc::foundation::{
 use rune_objc::{NSInteger, NSPoint, NSRange, NSRect, NSSize, NSString, Retained, msg_send};
 
 use crate::long_text::{
-    Text, Unit, bounding_boxes, byte_at_point, drawn_state, long_text, spelling_run_at,
-    spelling_spans,
+    DrawnLine, Text, Unit, bounding_boxes, byte_at_point, drawn_state, long_text,
 };
 use crate::text::{TextPosition as ResolvedPosition, TextRange};
 use crate::{Action, ActionData, ActionRequest, NodeRef, Point, Rect, TextPosition, TextSelection};
 
+use super::super::ns_string;
 use super::PlatformNode;
 
 pub(crate) fn from_ns_range<'a>(node: &'a NodeRef<'a>, ns_range: NSRange) -> Option<TextRange<'a>> {
@@ -90,27 +90,118 @@ pub(crate) fn to_ns_rect(view: &NSView, rect: Rect) -> NSRect {
     window.convert_rect_to_screen(rect)
 }
 
+struct LongStyleSpan<'a> {
+    start: usize,
+    end: usize,
+    is_spelling_error: bool,
+    language: Option<&'a str>,
+}
+
+fn attributed_text_part_with_lang(
+    text: &str,
+    is_spelling_error: bool,
+    language: Option<&str>,
+) -> Retained<NSAttributedString> {
+    let ns_text = NSString::from_str(text);
+    if !is_spelling_error && language.is_none() {
+        return NSAttributedString::from_nsstring(&ns_text);
+    }
+    let capacity = usize::from(is_spelling_error) * 2 + usize::from(language.is_some());
+    let attrs = NSMutableDictionary::with_capacity(capacity);
+    if is_spelling_error {
+        let yes = NSNumber::new_bool(true);
+        // SAFETY: `NSAccessibility*Attribute` extern statics are immutable AppKit `NSString *` keys
+        // conforming to `NSCopying`, and `yes` is a live `NSNumber` boolean.
+        unsafe {
+            attrs.set_object_for_key(
+                yes.as_any_object(),
+                NSAccessibilityMarkedMisspelledTextAttribute,
+            );
+            attrs.set_object_for_key(yes.as_any_object(), NSAccessibilityMisspelledTextAttribute);
+        }
+    }
+    if let Some(tag) = language {
+        let ns_lang = NSString::from_str(tag).into_retained();
+        // SAFETY: `ns_string!("AXLanguage")` is a process-lifetime non-null `NSString *` key
+        // conforming to `NSCopying`, and `ns_lang` is a live `NSString` value.
+        unsafe {
+            attrs.set_object_for_key(&ns_lang, ns_string!("AXLanguage"));
+        }
+    }
+    // SAFETY: `attrs` contains `NSString` accessibility attribute keys paired with matching
+    // `NSNumber` / `NSString` values.
+    unsafe { NSAttributedString::with_string_attributes(&ns_text, Some(&attrs)) }
+}
+
 fn attributed_text_part(
-    _node: &NodeRef<'_>,
+    node: &NodeRef<'_>,
     text: &str,
     is_spelling_error: bool,
 ) -> Retained<NSAttributedString> {
-    let ns_text = NSString::from_str(text);
-    if !is_spelling_error {
-        return NSAttributedString::from_nsstring(&ns_text);
+    attributed_text_part_with_lang(text, is_spelling_error, node.language())
+}
+
+/// Merged contiguous UTF-8 byte spans of drawn segments whose spelling or resolved language
+/// differs from the field's default `(false, field_lang)`.
+fn long_style_spans<'a>(
+    drawn: &[DrawnLine<'a>],
+    field_lang: Option<&'a str>,
+) -> Vec<LongStyleSpan<'a>> {
+    let mut out: Vec<LongStyleSpan<'a>> = Vec::new();
+    for d in drawn {
+        if d.start >= d.end {
+            continue;
+        }
+        let is_spelling_error = d.node.data().is_spelling_error();
+        let language = d.node.language();
+        if !is_spelling_error && language == field_lang {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && last.end == d.start
+            && last.is_spelling_error == is_spelling_error
+            && last.language == language
+        {
+            last.end = d.end;
+        } else {
+            out.push(LongStyleSpan {
+                start: d.start,
+                end: d.end,
+                is_spelling_error,
+                language,
+            });
+        }
     }
-    let attrs = NSMutableDictionary::with_capacity(2);
-    let yes = NSNumber::new_bool(true);
-    // SAFETY: `NSAccessibility*Attribute` extern statics are immutable AppKit `NSString *` keys
-    // conforming to `NSCopying`, and `yes` is a live `NSNumber` boolean.
-    unsafe {
-        attrs.set_object_for_key(
-            yes.as_any_object(),
-            NSAccessibilityMarkedMisspelledTextAttribute,
-        );
-        attrs.set_object_for_key(yes.as_any_object(), NSAccessibilityMisspelledTextAttribute);
-        NSAttributedString::with_string_attributes(&ns_text, Some(&attrs))
+    out
+}
+
+/// Contiguous `(start, end)` UTF-8 byte span sharing uniform `(is_spelling_error, language)`
+/// attributes around byte offset `at`, falling back to `(false, field_lang)` outside drawn lines.
+fn long_style_run_at<'a>(
+    drawn: &[DrawnLine<'a>],
+    text_len: usize,
+    at: usize,
+    field_lang: Option<&'a str>,
+) -> (usize, usize) {
+    let at = at.min(text_len);
+    let spans = long_style_spans(drawn, field_lang);
+    if spans.is_empty() {
+        return (0, text_len);
     }
+    if at == text_len {
+        return spans.last().map_or((0, text_len), |span| {
+            if span.end == text_len { (span.start, span.end) } else { (span.end, text_len) }
+        });
+    }
+    let idx = spans.partition_point(|span| span.end <= at);
+    if let Some(span) = spans.get(idx)
+        && span.start <= at
+    {
+        return (span.start, span.end);
+    }
+    let start = if idx > 0 { spans[idx - 1].end } else { 0 };
+    let end = spans.get(idx).map_or(text_len, |span| span.start);
+    (start, end)
 }
 
 fn long_ns_range(text: Text<'_>, a: usize, b: usize, key: u64) -> NSRange {
@@ -285,9 +376,9 @@ impl PlatformNode {
                     let (): () = msg_send![&result, beginEditing];
                 }
                 let mut cursor = a;
-                for (ea, eb) in spelling_spans(&state.lines) {
-                    let ov_start = cursor.max(a.max(ea));
-                    let ov_end = b.min(eb);
+                for span in long_style_spans(&state.lines, node.language()) {
+                    let ov_start = cursor.max(a.max(span.start));
+                    let ov_end = b.min(span.end);
                     if ov_start >= ov_end {
                         continue;
                     }
@@ -299,7 +390,11 @@ impl PlatformNode {
                                 msg_send![&result, appendAttributedString: part.as_ptr()];
                         }
                     }
-                    let part = attributed_text_part(node, text.slice(ov_start, ov_end), true);
+                    let part = attributed_text_part_with_lang(
+                        text.slice(ov_start, ov_end),
+                        span.is_spelling_error,
+                        span.language,
+                    );
                     // SAFETY: `result` and `part` are valid attributed strings.
                     unsafe {
                         let (): () = msg_send![&result, appendAttributedString: part.as_ptr()];
@@ -423,7 +518,8 @@ impl PlatformNode {
             if let Some((text, _)) = long_text(node) {
                 let state = drawn_state(node, text);
                 let at = text.from_utf16_with(index.max(0) as _, state.content_key);
-                let (span_a, span_b, _) = spelling_run_at(&state.lines, text.len(), at);
+                let (span_a, span_b) =
+                    long_style_run_at(&state.lines, text.len(), at, node.language());
                 return long_ns_range(text, span_a, span_b, state.content_key);
             }
             if node.supports_text_ranges()
@@ -442,12 +538,14 @@ impl PlatformNode {
                 let mut run_end = end.to_global_utf16_index();
                 let cur = pos.to_global_utf16_index();
                 let want_spelling = pos.inner_node().data().is_spelling_error();
+                let want_lang = pos.inner_node().language();
                 let mut at = run_start;
                 let mut past_cur = false;
                 fmt_range.traverse_text::<_, ()>(|run_node, slice| {
                     let len = slice.encode_utf16().count();
                     let next = at + len;
-                    let matches = run_node.data().is_spelling_error() == want_spelling;
+                    let matches = run_node.data().is_spelling_error() == want_spelling
+                        && run_node.language() == want_lang;
                     if !past_cur {
                         if next <= cur {
                             if !matches {
