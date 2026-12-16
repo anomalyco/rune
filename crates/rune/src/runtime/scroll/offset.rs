@@ -95,10 +95,13 @@ impl ScrollRequest {
 }
 
 #[inline]
-fn clamp_axis_offset(v: f64, max: f64) -> f64 {
-    let hi = if max.is_finite() && max > 0.0 { max } else { 0.0 };
-    let clamped = v.min(hi);
-    if clamped <= 0.0 { 0.0 } else { clamped }
+fn sanitize_glide_spring(s: Spring) -> Spring {
+    if s.duration.is_finite() && s.duration > 0.0 && s.duration < 1e4 && s.bounce.is_finite() && s.bounce > -1.0 && s.bounce < 1.0 { s } else { crate::tok::motion::GLIDE }
+}
+#[inline]
+pub(in crate::runtime::scroll) fn clamp_axis_offset(v: f64, max: f64) -> f64 {
+    let hi = super::snap::clamp_max(max);
+    if v.is_nan() || v <= 0.0 { 0.0 } else if v >= hi { hi } else { v }
 }
 
 impl RuntimeCore {
@@ -169,23 +172,25 @@ impl RuntimeCore {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.x.motion = XMotion::Rest; }
                 } else {
                     self.cancel_glide_reveal_for(id);
+                    self.interrupt_scroll_coast(Some((id, false)));
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                        st.drop_slack_away_from_end(to.min(st.max));
+                        st.drop_slack_away_from_end(clamp_axis_offset(to, st.max));
                         st.halt();
                     }
                 }
                 continue;
             }
-            let Some(i) = self.scroll_viewport_on(&r.key, r.x.is_some(), r.y.is_some()) else { continue };
+            let (rx, ry) = (r.x.filter(|v| !v.is_nan()), r.y.filter(|v| !v.is_nan()));
+            let Some(i) = self.scroll_viewport_on(&r.key, rx.is_some(), ry.is_some()) else { continue };
             let (id, axes) = (self.tree.nodes[i].id, self.tree.nodes[i].scroll_axes);
-            if r.x.is_some() && axes.x() { self.interrupt_scroll_coast(Some((id, true))); }
-            if r.y.is_some() && axes.y() {
+            if rx.is_some() && axes.x() { self.interrupt_scroll_coast(Some((id, true))); }
+            if ry.is_some() && axes.y() {
                 self.cancel_glide_reveal_for(id);
                 self.interrupt_scroll_coast(Some((id, false)));
             }
             let (view_w, view_h) = (f64::from(self.tree.nodes[i].local.w), f64::from(self.tree.nodes[i].local.h));
             let Some((base_x, max_x, base_y, max_y)) = self.scroll.scrolls.get_mut(&id).map(|st| {
-                if r.relative && r.y.is_some_and(f64::is_finite) && axes.y() { st.fold_slack(); }
+                if r.relative && ry.is_some_and(f64::is_finite) && axes.y() { st.fold_slack(); }
                 let bx = match st.x.motion {
                     XMotion::Glide { aim, .. } => clamp_axis_offset(aim, st.x.max),
                     _ => jumps.iter().rev().find(|&&(jid, h, ..)| jid == id && h)
@@ -198,36 +203,36 @@ impl RuntimeCore {
                 };
                 (bx, st.x.max, by, st.max)
             }) else { continue };
-            let snap_x = r.x.filter(|_| axes.x()).and_then(|x| {
+            let snap_x = rx.filter(|_| axes.x()).and_then(|x| {
                 if r.relative {
                     let next = base_x + x;
                     if !next.is_finite() { return None; }
                     let raw = clamp_axis_offset(next, max_x);
                     Some(self.snap_step_target(i, true, base_x, raw, max_x, (raw - base_x).signum(), raw != base_x))
                 } else {
-                    Some(self.snap_offset_target(i, true, x.max(0.0), max_x))
+                    Some(self.snap_offset_target(i, true, if x.is_finite() { x.max(0.0) } else { clamp_axis_offset(x, max_x) }, max_x))
                 }
             });
-            let snap_y = r.y.filter(|_| axes.y()).and_then(|y| {
+            let snap_y = ry.filter(|_| axes.y()).and_then(|y| {
                 if r.relative {
                     let next = base_y + y;
                     if !next.is_finite() { return None; }
                     let raw = clamp_axis_offset(next, max_y);
                     Some(self.snap_step_target(i, false, base_y, raw, max_y, (raw - base_y).signum(), raw != base_y))
                 } else {
-                    Some(self.snap_offset_target(i, false, y.max(0.0), max_y))
+                    Some(self.snap_offset_target(i, false, if y.is_finite() { y.max(0.0) } else { clamp_axis_offset(y, max_y) }, max_y))
                 }
             });
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
-            let glide = r.glide.filter(|_| animate);
+            let glide = r.glide.map(sanitize_glide_spring).filter(|_| animate);
             if glide.is_some() { st.spring = glide; }
             let mut started_glide = false;
             if let Some(to) = snap_x {
                 // A glide that starts during a wheel's ease keeps the ease's speed.
                 let v = match st.x.motion { XMotion::Glide { v, .. } => v, XMotion::Wheel(c) => c.velocity() as f32, _ => 0.0 };
-                if let Some(spring) = glide && (to.min(st.x.max) - st.x.offset).abs() > 0.5 {
-                    let end = to.min(st.x.max);
-                    if r.pre_jump {
+                let end = clamp_axis_offset(to, st.x.max);
+                if let Some(spring) = glide && (end - st.x.offset).abs() > 0.5 {
+                    if r.pre_jump && view_w.is_finite() && view_w > 0.0 {
                         // A long trip cuts to a couple of viewports out first, as a glide to the bottom does.
                         let reach = scroll_bottom::GLIDE_REACH * view_w;
                         let before = st.x.offset;
@@ -242,14 +247,14 @@ impl RuntimeCore {
                 }
             }
             if let Some(to) = snap_y {
-                let end = to.min(st.max);
+                let end = clamp_axis_offset(to, st.max);
                 if end < st.max - 1e-6 {
                     st.drop_slack_away_from_end(end);
                 } else {
                     st.fold_slack();
                 }
                 if let Some(spring) = glide && (end - st.offset).abs() > 0.5 {
-                    if r.pre_jump {
+                    if r.pre_jump && view_h.is_finite() && view_h > 0.0 {
                         let reach = scroll_bottom::GLIDE_REACH * view_h;
                         let before = st.offset;
                         st.offset = st.offset.clamp(end - reach, end + reach);
@@ -456,8 +461,9 @@ impl RuntimeCore {
 /// repeat sending a glide one row on at a time does, run as one motion rather than steps.
 pub(in crate::runtime) fn retarget_v(spring: Spring, offset: f64, v: f32, to: f64) -> f32 {
     let d = (offset - to) as f32;
-    let most = spring.omega() * d.abs();
-    if v * d < 0.0 && v.abs() > most { -d.signum() * most } else { v }
+    if !offset.is_finite() || !to.is_finite() || !v.is_finite() || !d.is_finite() { return 0.0; }
+    let most = sanitize_glide_spring(spring).omega() * d.abs();
+    if v * d < 0.0 && most.is_finite() && v.abs() > most { -d.signum() * most } else { v }
 }
 
 /// How near its end a glide lands, in points: its speed, in points a second, under 40 times that.
@@ -467,12 +473,15 @@ const LAND: f32 = 0.1;
 pub(in crate::runtime) fn glide_axis(spring: Spring, offset: &mut f64, glide: &mut Option<f32>, to: f64, dt: f32) -> bool {
     let Some(v) = *glide else { return false };
     // Sample the displacement, not the absolute offset: f32 loses sub-point precision far down.
-    let (d, v) = spring.sample((*offset - to) as f32, v, 0.0, dt);
+    let disp = (*offset - to) as f32;
+    if !offset.is_finite() || !to.is_finite() || !v.is_finite() || !disp.is_finite() {
+        *offset = if to.is_finite() { to } else if offset.is_finite() { *offset } else { 0.0 };
+        *glide = None; return false;
+    }
+    let (d, v) = sanitize_glide_spring(spring).sample(disp, v, 0.0, if dt.is_finite() { dt.max(0.0) } else { 0.0 });
     // Lands under a tenth of a point out, so the last step is no bigger than the ones before it.
-    if d.abs() < LAND && v.abs() < 40.0 * LAND {
-        *offset = to;
-        *glide = None;
-        return false;
+    if !d.is_finite() || !v.is_finite() || (d.abs() < LAND && v.abs() < 40.0 * LAND) {
+        *offset = to; *glide = None; return false;
     }
     *offset = to + f64::from(d);
     *glide = Some(v);
@@ -482,7 +491,7 @@ pub(in crate::runtime) fn glide_axis(spring: Spring, offset: &mut f64, glide: &m
 impl ScrollState {
     /// The spring the running glide steps on.
     pub(in crate::runtime) fn glide_spring(&self) -> Spring {
-        self.spring.unwrap_or(crate::tok::motion::GLIDE)
+        self.spring.map_or(crate::tok::motion::GLIDE, sanitize_glide_spring)
     }
 
     /// A hand, its momentum or a glide is moving the content this frame: what
