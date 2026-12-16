@@ -78,6 +78,7 @@ members = [
     "examples/android-gallery",
     "examples/android-hello",
     "examples/hello",
+    "examples/hello-400k",
     "examples/hello-floor",
     "examples/ios-hello",
     "examples/launch-floor",
