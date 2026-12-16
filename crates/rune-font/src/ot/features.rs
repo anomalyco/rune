@@ -318,25 +318,21 @@ impl RangedPlan {
     }
 }
 
-/// Returns `true` when the effective (last-wins) global feature settings in `features` match
-/// `stored` without heap allocation.
+/// Returns `true` when the last-occurrence-ordered global feature settings in `features` match
+/// `stored` without heap allocation, preserving relative order across tags (required for mutually
+/// exclusive AAT selectors such as `tnum` vs `pnum`).
 pub(crate) fn globals_match(stored: &[FeatureSetting], features: &[Feature]) -> bool {
-    let last_stored = |tag: Tag| stored.iter().rev().find(|s| s.tag == tag).map(|s| s.value);
-    let last_feat = |tag: Tag| {
-        features
-            .iter()
-            .rev()
-            .find(|f| f.is_global() && f.tag == tag)
-            .map(|f| f.value)
-    };
-    stored
-        .iter()
-        .all(|s| last_stored(s.tag) != Some(s.value) || last_feat(s.tag) == Some(s.value))
-        && features.iter().all(|f| {
-            !f.is_global()
-                || last_feat(f.tag) != Some(f.value)
-                || last_stored(f.tag) == Some(f.value)
-        })
+    let stored_eff = stored.iter().enumerate().filter_map(|(i, s)| {
+        (!stored[i + 1..].iter().any(|later| later.tag == s.tag)).then_some((s.tag, s.value))
+    });
+    let feat_eff = features.iter().enumerate().filter_map(|(i, f)| {
+        (f.is_global()
+            && !features[i + 1..]
+                .iter()
+                .any(|later| later.is_global() && later.tag == f.tag))
+        .then_some((f.tag, f.value))
+    });
+    stored_eff.eq(feat_eff)
 }
 
 /// Returns `true` when `tag` is enabled at `cluster` given default/global state `base`.

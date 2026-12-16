@@ -6,7 +6,6 @@ use alloc::vec::Vec;
 use crate::be::{GlyphId, Tag, try_reserve};
 use crate::cmap::{Cmap, VariationGlyph};
 use crate::error::FontError;
-use crate::ot::complex::merge_cluster_range;
 use crate::ot::fallback::is_unicode_mark;
 use crate::ot::lang::Language;
 use crate::ot::layout::GlyphInfo as Slot;
@@ -329,23 +328,71 @@ impl GlyphBuffer {
 }
 
 /// Merges Unicode combining marks (`Mn`/`Me`/`Mc`) into their preceding base cluster for
-/// [`BufferClusterLevel::MonotoneGraphemes`].
-pub(crate) fn merge_grapheme_clusters(glyphs: &mut [Slot]) {
+/// [`BufferClusterLevel::MonotoneGraphemes`] in strict `O(n)` time (even for decreasing
+/// caller-assigned clusters), reusing `runs` as a `(start, cluster, _)` run stack.
+pub(crate) fn merge_grapheme_clusters(
+    glyphs: &mut [Slot],
+    runs: &mut Vec<(u32, u32, i32)>,
+) -> Result<(), FontError> {
+    let n = glyphs.len();
+    if n < 2 {
+        return Ok(());
+    }
+    runs.clear();
+    let mut fwd_end = 0usize;
+    let mut fwd_cluster = 0u32;
     let mut i = 0usize;
-    while i < glyphs.len() {
-        if is_unicode_mark(glyphs[i].codepoint) {
-            i += 1;
-            continue;
-        }
+    while i < n {
         let start = i;
         i += 1;
-        while i < glyphs.len() && is_unicode_mark(glyphs[i].codepoint) {
-            i += 1;
+        if !is_unicode_mark(glyphs[start].codepoint) {
+            while i < n && is_unicode_mark(glyphs[i].codepoint) {
+                i += 1;
+            }
         }
-        if i - start >= 2 {
-            merge_cluster_range(glyphs, start, i);
+        let span_end = i;
+        let eff = |k: usize, fe: usize, fc: u32| if k < fe { fc } else { glyphs[k].cluster };
+        let first_c = eff(start, fwd_end, fwd_cluster);
+        let last_c = eff(span_end - 1, fwd_end, fwd_cluster);
+        let mut min_c = first_c;
+        for k in start + 1..span_end {
+            min_c = min_c.min(eff(k, fwd_end, fwd_cluster));
+        }
+        if span_end - start >= 2 && min_c != last_c {
+            let mut ext = span_end;
+            while ext < n && glyphs[ext].cluster == last_c {
+                ext += 1;
+            }
+            if ext > span_end {
+                fwd_end = ext;
+                fwd_cluster = min_c;
+            }
+        }
+        let mut run_start = u32::try_from(start).map_err(|_| FontError::Overflow)?;
+        if span_end - start >= 2 && min_c != first_c {
+            while let Some(&(prev_start, prev_c, _)) = runs.last() {
+                if prev_c != first_c {
+                    break;
+                }
+                run_start = prev_start;
+                runs.pop();
+            }
+        }
+        if runs.last().is_none_or(|&(_, prev_c, _)| prev_c != min_c) {
+            runs.try_reserve(1).map_err(|_| FontError::OutOfMemory)?;
+            runs.push((run_start, min_c, 0));
         }
     }
+    for k in 0..runs.len() {
+        let start = runs[k].0 as usize;
+        let end = runs.get(k + 1).map_or(n, |next| next.0 as usize);
+        let c = runs[k].1;
+        for g in &mut glyphs[start..end] {
+            g.cluster = c;
+        }
+    }
+    runs.clear();
+    Ok(())
 }
 
 /// Enforces non-decreasing logical-order clusters after substitutions and reorderings when input

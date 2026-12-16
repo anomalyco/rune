@@ -575,7 +575,7 @@ impl ShapePlan {
         let ivs = varied.then(|| gdef.as_ref().and_then(Gdef::item_var_store)).flatten();
         let input_monotone = cluster_level.is_monotone() && is_non_decreasing_clusters(&buf.glyphs);
         if cluster_level == BufferClusterLevel::MonotoneGraphemes {
-            merge_grapheme_clusters(&mut buf.glyphs);
+            merge_grapheme_clusters(&mut buf.glyphs, &mut buf.attach_stack)?;
         }
         compose_missing_marks(cmap, &mut buf.glyphs);
         let has_fraction = self.ranged.apply_masks(&mut buf.glyphs, features, is_rtl);

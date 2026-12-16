@@ -247,3 +247,18 @@ pub(crate) fn advance_state(
     *state = new_state;
     true
 }
+
+/// Returns `(is_eot, class)` for `idx`, yielding `None` at slice end when `emit_eot` is `false`.
+#[inline]
+pub(crate) fn next_class(
+    stx: &StxHeader<'_>,
+    glyphs: &[crate::ot::layout::GlyphInfo],
+    idx: usize,
+    emit_eot: bool,
+) -> Option<(bool, u16)> {
+    if idx >= glyphs.len() {
+        emit_eot.then_some((true, CLASS_EOT))
+    } else {
+        Some((false, stx.class_of(glyphs[idx].gid.0)))
+    }
+}

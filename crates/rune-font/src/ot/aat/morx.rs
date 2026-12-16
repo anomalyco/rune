@@ -10,7 +10,7 @@ use crate::ot::aat::feat::{
     Feat, FeatureSelector, has_ranged_aat_feature, resolve_chain_flags, resolve_cluster_chain_flags,
 };
 use crate::ot::aat::state::{
-    CLASS_EOT, STATE_SOT, StxHeader, advance_state as step_stx, lookup_u16,
+    STATE_SOT, StxHeader, advance_state as step_stx, lookup_u16, next_class,
 };
 use crate::ot::aat::{
     DELETED_GLYPH, MAX_AAT_CHAINS, MAX_AAT_LIG_ACTIONS, MAX_AAT_LIG_STACK, MAX_AAT_SUBTABLES,
@@ -230,11 +230,11 @@ fn dispatch_subtable(
     budget: &mut usize,
 ) -> Result<(), FontError> {
     match sub_type {
-        0 => apply_rearrangement(body, glyphs, budget),
-        1 => apply_contextual(body, glyphs, has_deleted, budget),
-        2 => apply_ligature(body, glyphs, has_deleted, budget),
+        0 => apply_rearrangement(body, glyphs, true, budget),
+        1 => apply_contextual(body, glyphs, true, has_deleted, budget),
+        2 => apply_ligature(body, glyphs, true, has_deleted, budget),
         4 => apply_non_contextual(body, glyphs, has_deleted, budget),
-        5 => return apply_insertion(body, glyphs, max_len, has_deleted, budget),
+        5 => return apply_insertion(body, glyphs, true, max_len, has_deleted, budget),
         _ => {}
     }
     Ok(())
@@ -275,17 +275,19 @@ fn apply_subtable_ranged(
             i += 1;
         }
         let end = i;
+        // Only emit `CLASS_EOT` at the true end of the buffer, not at interior feature cuts.
+        let emit_eot = end == glyphs.len();
         match sub_type {
-            0 => apply_rearrangement(body, &mut glyphs[start..end], budget),
-            1 => apply_contextual(body, &mut glyphs[start..end], has_deleted, budget),
-            2 => apply_ligature(body, &mut glyphs[start..end], has_deleted, budget),
+            0 => apply_rearrangement(body, &mut glyphs[start..end], emit_eot, budget),
+            1 => apply_contextual(body, &mut glyphs[start..end], emit_eot, has_deleted, budget),
+            2 => apply_ligature(body, &mut glyphs[start..end], emit_eot, has_deleted, budget),
             4 => apply_non_contextual(body, &mut glyphs[start..end], has_deleted, budget),
             5 => {
                 let mut sub = Vec::new();
                 try_reserve(&mut sub, end - start)?;
                 sub.extend_from_slice(&glyphs[start..end]);
                 let sub_max = max_len.saturating_sub(glyphs.len() - (end - start));
-                apply_insertion(body, &mut sub, sub_max, has_deleted, budget)?;
+                apply_insertion(body, &mut sub, emit_eot, sub_max, has_deleted, budget)?;
                 let new_len = sub.len();
                 glyphs.splice(start..end, sub);
                 i = start + new_len;
@@ -296,7 +298,7 @@ fn apply_subtable_ranged(
     Ok(())
 }
 
-fn apply_rearrangement(body: &[u8], glyphs: &mut [GlyphInfo], budget: &mut usize) {
+fn apply_rearrangement(body: &[u8], glyphs: &mut [GlyphInfo], emit_eot: bool, budget: &mut usize) {
     let Some(stx) = StxHeader::parse(body, 4) else {
         return;
     };
@@ -308,11 +310,8 @@ fn apply_rearrangement(body: &[u8], glyphs: &mut [GlyphInfo], budget: &mut usize
 
     while *budget > 0 {
         *budget -= 1;
-        let is_eot = idx >= glyphs.len();
-        let class = if is_eot {
-            CLASS_EOT
-        } else {
-            stx.class_of(glyphs[idx].gid.0)
+        let Some((is_eot, class)) = next_class(&stx, glyphs, idx, emit_eot) else {
+            break;
         };
         let Some((new_state, flags, _)) = stx.entry(state, class) else {
             break;
@@ -369,6 +368,7 @@ fn rearrange_span(glyphs: &mut [GlyphInfo], start: usize, end: usize, verb: usiz
 fn apply_contextual(
     body: &[u8],
     glyphs: &mut [GlyphInfo],
+    emit_eot: bool,
     has_deleted: &mut bool,
     budget: &mut usize,
 ) {
@@ -386,11 +386,8 @@ fn apply_contextual(
 
     while *budget > 0 {
         *budget -= 1;
-        let is_eot = idx >= glyphs.len();
-        let class = if is_eot {
-            CLASS_EOT
-        } else {
-            stx.class_of(glyphs[idx].gid.0)
+        let Some((is_eot, class)) = next_class(&stx, glyphs, idx, emit_eot) else {
+            break;
         };
         let Some((new_state, flags, extra)) = stx.entry(state, class) else {
             break;
@@ -442,6 +439,7 @@ fn lookup_subst_table(subst_tables: &[u8], table_idx: u16, gid: u16) -> Option<u
 fn apply_ligature(
     body: &[u8],
     glyphs: &mut [GlyphInfo],
+    emit_eot: bool,
     has_deleted: &mut bool,
     budget: &mut usize,
 ) {
@@ -463,11 +461,8 @@ fn apply_ligature(
 
     while *budget > 0 {
         *budget -= 1;
-        let is_eot = idx >= glyphs.len();
-        let class = if is_eot {
-            CLASS_EOT
-        } else {
-            stx.class_of(glyphs[idx].gid.0)
+        let Some((is_eot, class)) = next_class(&stx, glyphs, idx, emit_eot) else {
+            break;
         };
         let Some((new_state, flags, extra)) = stx.entry(state, class) else {
             break;
@@ -626,6 +621,7 @@ fn apply_non_contextual(
 fn apply_insertion(
     body: &[u8],
     glyphs: &mut Vec<GlyphInfo>,
+    emit_eot: bool,
     max_len: usize,
     has_deleted: &mut bool,
     budget: &mut usize,
@@ -643,11 +639,8 @@ fn apply_insertion(
 
     while *budget > 0 {
         *budget -= 1;
-        let is_eot = idx >= glyphs.len();
-        let class = if is_eot {
-            CLASS_EOT
-        } else {
-            stx.class_of(glyphs[idx].gid.0)
+        let Some((is_eot, class)) = next_class(&stx, glyphs, idx, emit_eot) else {
+            break;
         };
         let Some((new_state, flags, extra)) = stx.entry(state, class) else {
             break;

@@ -10,7 +10,8 @@ use crate::be::{F2Dot14, tags};
 use crate::ot::aat::state::{lookup_u16, lookup_u32};
 use crate::ot::aat::{TAG_KERX, TAG_MORX, TAG_TRAK};
 use crate::ot::buffer::{BufferClusterLevel, UnicodeBuffer};
-use crate::ot::features::{Feature, TAG_DNOM, TAG_FRAC, TAG_NUMR};
+use crate::ot::features::{Feature, TAG_DNOM, TAG_FRAC, TAG_NUMR, globals_match};
+use crate::ot::shape::FeatureSetting;
 use crate::ot::shape::{Direction, ShapePlan};
 use crate::ot::shaper::{ShapeOptions, ShaperData, ShaperInstance};
 use crate::sfnt::FontRef;
@@ -397,7 +398,9 @@ fn aat_review_regressions_lookups_morx_kerx_and_trak() {
         pu16(&mut kf1, v);
     }
     kf1.extend_from_slice(&ke);
-    pi16(&mut kf1, 20 | 1);
+    // First value is even (non-terminating) so a misordered F1_RESET would pop gid 1 and add +100.
+    pi16(&mut kf1, 20);
+    pi16(&mut kf1, 100 | 1);
     let mut kt = base_tables(4, &[('a', 1), ('b', 2)], &[500; 4]);
     kt.push((
         TAG_KERX,
@@ -415,6 +418,18 @@ fn aat_review_regressions_lookups_morx_kerx_and_trak() {
     );
     assert_eq!(kg.glyph_positions()[0].y_offset, 0);
     assert_eq!(kg.glyph_positions()[1].y_offset, 60);
+
+    // Ranged kern=0 on cluster 1 disables cross-stream Format 1 adjustment on gid 2.
+    let kg_off = shape_buf(
+        &ksfnt,
+        tags::LATN,
+        Direction::LeftToRight,
+        None,
+        &[Feature::with_range(tags::KERN, 0, 1, 2)],
+        None,
+        |b| b.push_str("ab"),
+    );
+    assert_eq!(kg_off.glyph_positions()[1].y_offset, 0);
 
     // trak applies once per cluster and respects ranged trak=0.
     let mut trak = Vec::new();
@@ -452,4 +467,149 @@ fn aat_review_regressions_lookups_morx_kerx_and_trak() {
             .collect::<Vec<_>>(),
         [510, 500, 500, 510]
     );
+}
+
+#[test]
+fn rtl_cross_stream_aat_order_ranged_eot_and_decreasing_clusters() {
+    // Cached global feature ordering: mutually exclusive AAT pairs must not collide.
+    let stored = [
+        FeatureSetting::on(tags::TNUM),
+        FeatureSetting::on(tags::PNUM),
+    ];
+    assert!(!globals_match(
+        &stored,
+        &[Feature::on(tags::PNUM), Feature::on(tags::TNUM)]
+    ));
+    assert!(globals_match(
+        &stored,
+        &[
+            Feature::off(tags::TNUM),
+            Feature::on(tags::TNUM),
+            Feature::on(tags::PNUM)
+        ],
+    ));
+
+    // RTL cross-stream propagation flows visually left-to-right (matching HarfRust).
+    // Logical [a(1), b(2), c(3)] -> visual [c(3), b(2), a(1)]; f0 (3, 2) -> +40 raises b & a.
+    let mut f0 = Vec::new();
+    for v in [1u32, 0, 0, 0] {
+        pu32(&mut f0, v);
+    }
+    pu16(&mut f0, 3);
+    pu16(&mut f0, 2);
+    pi16(&mut f0, 40);
+    let mut rt = base_tables(
+        6,
+        &[('a', 1), ('b', 2), ('c', 3), ('\u{0301}', 4)],
+        &[500; 6],
+    );
+    rt.push((TAG_KERX, wrap_kerx(2, &[(0x4000_0000, 0, &f0)])));
+    let rsfnt = build_sfnt(rt);
+    let rg = shape_buf(
+        &rsfnt,
+        tags::LATN,
+        Direction::RightToLeft,
+        None,
+        &[],
+        None,
+        |b| b.push_str("abc"),
+    );
+    assert_eq!(
+        rg.glyph_positions()
+            .iter()
+            .map(|p| p.y_offset)
+            .collect::<Vec<_>>(),
+        [0, 40, 40]
+    );
+
+    // Decreasing alternating base/mark clusters [3, 2, 2, 1, 1, 0] merge cleanly to all 0 in O(n).
+    let dg = shape_buf(
+        &rsfnt,
+        tags::LATN,
+        Direction::LeftToRight,
+        None,
+        &[],
+        None,
+        |b| {
+            b.set_cluster_level(BufferClusterLevel::MonotoneGraphemes);
+            for (ch, cl) in [
+                ('a', 3),
+                ('\u{0301}', 2),
+                ('a', 2),
+                ('\u{0301}', 1),
+                ('a', 1),
+                ('\u{0301}', 0),
+            ] {
+                b.add(ch, cl);
+            }
+        },
+    );
+    assert_eq!(
+        dg.glyph_infos()
+            .iter()
+            .map(|i| i.cluster)
+            .collect::<Vec<_>>(),
+        [0, 0, 0, 0, 0, 0]
+    );
+
+    // Ranged morx must NOT emit a synthetic EOT transition at an interior feature cut.
+    let cc = aat_lookup8(1, &[4]);
+    let mut cs = vec![0u16; 2 * 5];
+    cs[4] = 1; // state 0 + gid1 -> SET_MARK, goto 1
+    cs[5] = 2; // state 1 + EOT -> subst marked gid1 -> 9
+    let mut ce = Vec::new();
+    for (ns, fl, mi, ci) in [
+        (0u16, 0u16, 0xFFFFu16, 0xFFFFu16),
+        (1, 0x8000, 0xFFFF, 0xFFFF),
+        (0, 0, 0, 0xFFFF),
+    ] {
+        pu16(&mut ce, ns);
+        pu16(&mut ce, fl);
+        pu16(&mut ce, mi);
+        pu16(&mut ce, ci);
+    }
+    let mut stbl = Vec::new();
+    pu32(&mut stbl, 4);
+    stbl.extend_from_slice(&aat_lookup8(1, &[9]));
+    let mut cb = Vec::new();
+    let co = 20u32;
+    let so = co + cc.len() as u32;
+    let eo = so + (cs.len() * 2) as u32;
+    for v in [5u32, co, so, eo, eo + ce.len() as u32] {
+        pu32(&mut cb, v);
+    }
+    cb.extend_from_slice(&cc);
+    for v in cs {
+        pu16(&mut cb, v);
+    }
+    cb.extend_from_slice(&ce);
+    cb.extend_from_slice(&stbl);
+    let mut mt = base_tables(10, &[('a', 1), ('b', 2)], &[500; 10]);
+    mt.push((
+        TAG_MORX,
+        wrap_morx(2, 1, &[(1, 3, 0, !1u32)], &[(1, 1, &cb)]),
+    ));
+    let msfnt = build_sfnt(mt);
+    // Cut at index 1 (interior): no fake EOT on 'a'.
+    let m_cut = shape_buf(
+        &msfnt,
+        tags::LATN,
+        Direction::LeftToRight,
+        None,
+        &[Feature::with_range(tags::LIGA, 0, 1, 2)],
+        None,
+        |b| b.push_str("ab"),
+    );
+    assert_eq!(m_cut.glyph_infos()[0].glyph_id, 1);
+    // True end of buffer on 'a': EOT fires -> 9.
+    let m_end = shape_buf(
+        &msfnt,
+        tags::LATN,
+        Direction::LeftToRight,
+        None,
+        &[],
+        None,
+        |b| b.push_str("a"),
+    );
+    assert_eq!(m_end.glyph_infos()[0].glyph_id, 9);
 }

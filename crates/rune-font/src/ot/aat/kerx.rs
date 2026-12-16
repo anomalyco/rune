@@ -194,10 +194,12 @@ impl<'a> Kerx<'a> {
             let cross_stream = (cov & COV_CROSS_STREAM) != 0;
             if !seen_cross_stream && cross_stream {
                 seen_cross_stream = true;
-                // Link glyphs into a logical-order cursive chain; RTL reversal flips `-1` to `+1`.
+                // Match HarfRust `aat/kerx.rs`: logical chain is `-1` for LTR and `+1` for RTL so
+                // RTL reversal + chain negation propagates adjustments visually left-to-right.
+                let chain = if is_rtl { 1 } else { -1 };
                 for g in glyphs.iter_mut() {
                     g.attach_type = ATTACH_CURSIVE;
-                    g.attach_chain = -1;
+                    g.attach_chain = chain;
                 }
             }
             let reverse = is_rtl != ((cov & COV_BACKWARDS) != 0);
@@ -383,7 +385,7 @@ fn apply_format_1(
                 };
                 last = (raw & 1) != 0;
                 let val = (raw & !1) as i32;
-                if pos >= glyphs.len() {
+                if pos >= glyphs.len() || !kern_at(glyphs[pos].cluster) {
                     continue;
                 }
                 if cross_stream {
@@ -394,7 +396,7 @@ fn apply_format_1(
                     } else if glyphs[pos].attach_type != ATTACH_NONE {
                         glyphs[pos].y_offset += val as f32;
                     }
-                } else if kern_at(glyphs[pos].cluster) {
+                } else {
                     glyphs[pos].x_advance += val as f32;
                     glyphs[pos].x_offset += val as f32;
                 }
