@@ -11,7 +11,7 @@ pub(crate) mod use_shaper;
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
-use crate::be::{F2Dot14, Tag, tags, try_reserve, try_resize_fill, u16_at, u32_at};
+use crate::be::{F2Dot14, Tag, tags, tail_at, try_reserve, try_resize_fill, u16_at, u32_at};
 use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::ot::context::BufEdit;
@@ -30,6 +30,8 @@ pub use use_shaper::{USE_TABLE_BYTES, UseCategory, categorize as use_category};
 
 pub(crate) const INSERTION_SORT_LIMIT: usize = 32;
 const MAX_STAGED_LINKS: usize = 262_144;
+const MAX_FEATURE_SUBSTS: usize = 65_536;
+const STAGED_MIN_CAP: usize = 64;
 const STAGED_RESERVE_CHUNK: usize = 1024;
 const STAGED_DEDUP_THRESHOLD: usize = 4096;
 
@@ -546,6 +548,7 @@ pub(crate) fn collect_staged_lookups(
     };
 
     let subst_table = layout.matching_feature_subst(coords);
+    let subst_index = index_feature_subst(subst_table)?;
     let mut remaining_links = MAX_STAGED_LINKS;
     let mut dedup_at = STAGED_DEDUP_THRESHOLD;
     let mut has_kern = false;
@@ -561,6 +564,7 @@ pub(crate) fn collect_staged_lookups(
             is_rtl,
             features,
             subst_table,
+            &subst_index,
             &mut remaining_links,
             &mut dedup_at,
             out,
@@ -584,6 +588,7 @@ pub(crate) fn collect_staged_lookups(
                 is_rtl,
                 features,
                 subst_table,
+                &subst_index,
                 &mut remaining_links,
                 &mut dedup_at,
                 out,
@@ -621,15 +626,51 @@ fn dedup_staged_lookups(out: &mut Vec<LookupEntry>) {
     out.truncate(write);
 }
 
-fn add_staged_feature(
-    layout: &LayoutTable<'_>,
+fn index_feature_subst(subst_table: Option<&[u8]>) -> Result<Vec<(u16, u32)>, FontError> {
+    let Some(subst) = subst_table else {
+        return Ok(Vec::new());
+    };
+    if u16_at(subst, 0) != Some(1) {
+        return Ok(Vec::new());
+    }
+    let count = u16_at(subst, 4).unwrap_or(0) as usize;
+    let avail = count
+        .min(subst.len().saturating_sub(6) / 6)
+        .min(MAX_FEATURE_SUBSTS);
+    if avail == 0 {
+        return Ok(Vec::new());
+    }
+    let mut index = Vec::new();
+    try_reserve(&mut index, avail)?;
+    let mut sorted = true;
+    for i in 0..avail {
+        let base = 6 + i * 6;
+        if let (Some(fi), Some(off)) = (u16_at(subst, base), u32_at(subst, base + 2)) {
+            if let Some(&(prev, _)) = index.last()
+                && fi < prev
+            {
+                sorted = false;
+            }
+            index.push((fi, off));
+        }
+    }
+    if !sorted {
+        index.sort_by_key(|&(fi, _)| fi);
+    }
+    index.dedup_by_key(|entry| entry.0);
+    Ok(index)
+}
+
+fn add_staged_feature<'a>(
+    layout: &LayoutTable<'a>,
     shaper: ComplexShaper,
     is_gpos: bool,
     feature_idx: u16,
     required: bool,
     is_rtl: bool,
     features: &[FeatureSetting],
-    subst_table: Option<&[u8]>,
+    subst_table: Option<&'a [u8]>,
+    subst_index: &[(u16, u32)],
     remaining_links: &mut usize,
     dedup_at: &mut usize,
     out: &mut Vec<LookupEntry>,
@@ -665,7 +706,15 @@ fn add_staged_feature(
         (None, None, true) => (0, 0, 1),
         (None, None, false) => return Ok(false),
     };
-    let Some(feat) = layout.feature_table(feature_idx, subst_table) else {
+    let Some(feat) = subst_table
+        .and_then(|st| {
+            let pos = subst_index
+                .binary_search_by_key(&feature_idx, |&(i, _)| i)
+                .ok()?;
+            tail_at(st, subst_index[pos].1 as usize)
+        })
+        .or_else(|| layout.feature_table(feature_idx, None))
+    else {
         return Ok(false);
     };
     let lc = u16_at(feat, 2).unwrap_or(0) as usize;
@@ -677,6 +726,7 @@ fn add_staged_feature(
         return Ok(false);
     }
     let mut offset = 0usize;
+    let mut added_any = false;
     while offset < take {
         let end = (offset + STAGED_RESERVE_CHUNK).min(take);
         for i in offset..end {
@@ -684,7 +734,19 @@ fn add_staged_feature(
                 && li < layout.lookup_count
             {
                 if out.len() == out.capacity() {
-                    try_reserve(out, end - i)?;
+                    let needed = end - i;
+                    let required_len = out.len().saturating_add(needed);
+                    let max_cap = out
+                        .len()
+                        .saturating_add(*remaining_links)
+                        .saturating_add(take - i)
+                        .min(MAX_STAGED_LINKS)
+                        .max(required_len);
+                    let grow_to = required_len
+                        .max(out.capacity().saturating_mul(2))
+                        .max(STAGED_MIN_CAP)
+                        .min(max_cap);
+                    try_reserve(out, grow_to - out.len())?;
                 }
                 out.push(LookupEntry {
                     index: li,
@@ -693,6 +755,7 @@ fn add_staged_feature(
                     mask,
                     stage,
                 });
+                added_any = true;
             }
         }
         if out.len() >= *dedup_at {
@@ -701,5 +764,5 @@ fn add_staged_feature(
         }
         offset = end;
     }
-    Ok(tag == tags::KERN)
+    Ok(tag == tags::KERN && added_any)
 }

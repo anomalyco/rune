@@ -1,8 +1,8 @@
 mod common;
 
 use common::{
-    base_tables, build_layout, build_lookup, build_sfnt, cov1, gsub_multiple, gsub_single2, pi32,
-    pu16, pu32,
+    approx, base_tables, build_layout, build_lookup, build_sfnt, cov1, gsub_multiple, gsub_single2,
+    pi16, pi32, pu16, pu32,
 };
 use rune_font::{
     Cmap, ComplexShaper, Direction, EmbeddedBitmaps, FontError, FontRef, GlyphId, IndicScript,
@@ -740,6 +740,11 @@ fn complex_staged_lookups_repeated_and_aliased_features_bounded() {
         2,
     ));
     assert_eq!(p_heap.gsub_lookup_count(), 2);
+
+    // Many single-lookup features grow `out` geometrically past `STAGED_MIN_CAP` (64).
+    let (sf, sl) = (vec![(tags::CCMP, 0usize); 200], (0..200u16).collect::<Vec<_>>());
+    let p_single = plan_for(build_aliased_gsub(tags::DEV2, 0xFFFF, &sl, &sf, &[&[0]], 1));
+    assert_eq!(p_single.gsub_lookup_count(), 1);
 }
 
 #[test]
@@ -895,4 +900,57 @@ fn myanmar_and_indic_post_gsub_large_syllable_reordering_is_linear_and_exact() {
     let sorted = format!("\u{0924}{}", "\u{093E}".repeat(40));
     plain_plan.shape(&plain_font, &sorted, &[], &mut buf).unwrap();
     assert_eq!(shape_clusters(&buf), (0..41u32).map(|i| i * 3).collect::<Vec<_>>());
+}
+
+#[test]
+fn complex_staged_oob_kern_and_feature_subst_semantics() {
+    // Out-of-bounds `GPOS` `kern` lookups must not suppress legacy `kern` fallback.
+    let mut kern = Vec::new();
+    for v in [0u16, 1, 0, 20, 0x0001, 1, 0, 0, 0, 1, 2] { pu16(&mut kern, v); }
+    pi16(&mut kern, -40);
+    let kern_adv = |lidxs: &[u16]| {
+        let gpos = build_script_layout(tags::DEV2, &[(tags::KERN, lidxs)], &[build_lookup(2, 0, None, &[])]);
+        let mut t = base_tables(4, &[('\u{0915}', 1), ('\u{0916}', 2)], &[0, 400, 300]);
+        t.extend([(tags::GPOS, gpos), (tags::KERN, kern.clone())]);
+        let bytes = build_sfnt(SFNT_TRUETYPE, t);
+        let font = FontRef::from_data(&bytes).unwrap();
+        let plan = ShapePlan::new(&font, tags::DEV2, None, Direction::Ltr, &[], &[]).unwrap();
+        let mut buf = ShapeBuffer::new();
+        plan.shape(&font, "\u{0915}\u{0916}", &[], &mut buf).unwrap();
+        (plan.gpos_lookup_count(), buf.glyphs()[0].x_advance)
+    };
+    assert_eq!(kern_adv(&[99, 100]).0, 0);
+    assert!(approx(kern_adv(&[99, 100]).1, 360.0));
+    assert_eq!(kern_adv(&[99, 0]).0, 1);
+    assert!(approx(kern_adv(&[99, 0]).1, 400.0));
+
+    // Indexed `FeatureTableSubstitution` preserves first-match order on unsorted duplicates,
+    // falls back to the base `FeatureList` when the first match is out-of-bounds, and leaves
+    // unmatched features untouched.
+    let mut fv = Vec::new();
+    for v in [1u16, 0] { pu16(&mut fv, v); }
+    for v in [1u32, 0, 16] { pu32(&mut fv, v); }
+    for v in [1u16, 0, 4] { pu16(&mut fv, v); }
+    for (fi, off) in [(1u16, 0xFFFFu32), (0, 36), (0, 42), (1, 30)] {
+        pu16(&mut fv, fi);
+        pu32(&mut fv, off);
+    }
+    for li in [4u16, 1, 2] {
+        for v in [0u16, 1, li] { pu16(&mut fv, v); }
+    }
+    let lookups: Vec<Vec<u8>> = [(1, 10), (1, 11), (1, 12), (2, 20), (2, 21), (3, 30)]
+        .into_iter()
+        .map(|(a, b)| build_lookup(1, 0, None, &[&gsub_single2(&[a], &[b])]))
+        .collect();
+    let mut gsub = build_layout(&[(tags::CCMP, &[0]), (tags::LOCL, &[3]), (tags::CALT, &[5])], &lookups, Some(&fv));
+    gsub[16..20].copy_from_slice(&tags::DEV2.to_bytes());
+    let mut t = base_tables(32, &[('\u{0915}', 1), ('\u{0916}', 2), ('\u{0917}', 3)], &[]);
+    t.push((tags::GSUB, gsub));
+    let bytes = build_sfnt(SFNT_TRUETYPE, t);
+    let font = FontRef::from_data(&bytes).unwrap();
+    let plan = ShapePlan::new(&font, tags::DEV2, None, Direction::Ltr, &[], &[]).unwrap();
+    let mut buf = ShapeBuffer::new();
+    plan.shape(&font, "\u{0915}\u{0916}\u{0917}", &[], &mut buf).unwrap();
+    assert_eq!(plan.gsub_lookup_count(), 3);
+    assert_eq!(shape_gids(&buf), vec![11, 20, 30]);
 }
