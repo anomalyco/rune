@@ -15,6 +15,7 @@ core-video = []
 io-surface = []
 quartz-core = []
 metal = []
+app-kit = []
 
 [dependencies]
 

@@ -10,9 +10,7 @@ use core::marker::{PhantomData, PhantomPinned};
 use core::mem;
 use core::ptr::{self, NonNull};
 
-#[cfg(any(feature = "foundation", feature = "quartz-core", feature = "metal"))]
-pub(crate) use dispatch::ObjcObject;
-pub use dispatch::{__send_msg, __send_msg_super, MsgArgs, Receiver};
+pub use dispatch::{__send_msg, __send_msg_super, MsgArgs, ObjcObject, Receiver};
 
 /// Marker making opaque Objective-C / CoreFoundation structs `!Send`, `!Sync`,
 /// `!Unpin`, and `!Freeze` (interior-mutable behind shared references).
@@ -72,6 +70,8 @@ opaque_objc_type! {
 
 // SAFETY: `AnyObject` is a `#[repr(C)]` align-1 zero-sized opaque wrapper.
 unsafe impl RefType for AnyObject {}
+// SAFETY: `AnyObject` directly represents an opaque Objective-C object instance.
+unsafe impl ObjcObject for AnyObject {}
 // SAFETY: `Class` is a `#[repr(C)]` align-1 zero-sized opaque wrapper.
 unsafe impl RefType for Class {}
 // SAFETY: `Protocol` is a `#[repr(C)]` align-1 zero-sized opaque wrapper.
@@ -422,6 +422,9 @@ unsafe extern "C-unwind" {
     pub fn objc_retain(obj: *mut AnyObject) -> *mut AnyObject;
     pub fn objc_release(obj: *mut AnyObject);
     pub fn objc_autorelease(obj: *mut AnyObject) -> *mut AnyObject;
+    pub fn objc_initWeak(location: *mut *mut AnyObject, obj: *mut AnyObject) -> *mut AnyObject;
+    pub fn objc_loadWeakRetained(location: *mut *mut AnyObject) -> *mut AnyObject;
+    pub fn objc_destroyWeak(location: *mut *mut AnyObject);
     pub fn objc_autoreleasePoolPush() -> *mut c_void;
     pub fn objc_autoreleasePoolPop(pool: *mut c_void);
     pub fn objc_msgSend();

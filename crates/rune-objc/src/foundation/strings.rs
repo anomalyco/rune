@@ -12,7 +12,7 @@ use crate::retained::Retained;
 use crate::runtime::{AnyObject, BOOL, NSRange, NSUInteger, from_objc_bool};
 use crate::{class, msg_send};
 
-use super::sys::{NSAttributedString, NSData, NSDictionary, NSMutableAttributedString};
+use super::sys::{NSAttributedString, NSData, NSDictionary, NSMutableAttributedString, NSObject};
 
 impl NSString {
     /// Returns the length of this string in UTF-16 code units.
@@ -282,5 +282,89 @@ impl NSMutableAttributedString {
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), setAttributedString: other.as_ptr()];
         }
+    }
+}
+
+/// Raw bitmask alias for [`NSTextCheckingType`] (`NSTextCheckingTypes`).
+pub type NSTextCheckingTypes = u64;
+
+define_bitflags! {
+    /// Kinds of data detected by Foundation's `NSDataDetector` and AppKit's
+    /// `NSSpellChecker` (`NSTextCheckingType`).
+    pub struct NSTextCheckingType(u64) {
+        const Orthography = 1 << 0;
+        const Spelling = 1 << 1;
+        const Grammar = 1 << 2;
+        const Date = 1 << 3;
+        const Address = 1 << 4;
+        const Link = 1 << 5;
+        const Quote = 1 << 6;
+        const Dash = 1 << 7;
+        const Replacement = 1 << 8;
+        const Correction = 1 << 9;
+        const RegularExpression = 1 << 10;
+        const PhoneNumber = 1 << 11;
+        const TransitInformation = 1 << 12;
+    }
+}
+
+define_objc_type! {
+    /// Opaque `NSTextCheckingResult` instance describing a single detected
+    /// match (such as a misspelled word or grammar issue).
+    pub struct NSTextCheckingResult;
+}
+
+define_objc_type! {
+    /// Opaque `NSOrthography` instance describing the linguistic script and
+    /// language content of a text segment.
+    pub struct NSOrthography;
+}
+
+impl_objc_deref!(NSTextCheckingResult => NSObject);
+impl_objc_deref!(NSOrthography => NSObject);
+
+impl NSTextCheckingResult {
+    /// Returns the kind of match represented by this result (`-[NSTextCheckingResult resultType]`).
+    #[inline]
+    pub fn result_type(&self) -> NSTextCheckingType {
+        // SAFETY: `self` is a valid `NSTextCheckingResult`.
+        unsafe { msg_send![self.as_objc_ptr(), resultType] }
+    }
+
+    /// Returns the UTF-16 character range of the match (`-[NSTextCheckingResult range]`).
+    #[inline]
+    pub fn range(&self) -> NSRange {
+        // SAFETY: `self` is a valid `NSTextCheckingResult`.
+        unsafe { msg_send![self.as_objc_ptr(), range] }
+    }
+}
+
+impl NSOrthography {
+    /// Returns the dominant ISO 15924 script identifier (`-[NSOrthography dominantScript]`).
+    #[inline]
+    pub fn dominant_script(&self) -> NSString {
+        // SAFETY: `self` is a valid `NSOrthography`.
+        let raw: *const AnyObject = unsafe { msg_send![self.as_objc_ptr(), dominantScript] };
+        // SAFETY: Retains the toll-free bridged `NSString *`.
+        unsafe { NSString::retain_ptr(raw) }.expect("NSOrthography.dominantScript returned NULL")
+    }
+
+    /// Returns the dominant BCP 47 language identifier (`-[NSOrthography dominantLanguage]`).
+    #[inline]
+    pub fn dominant_language(&self) -> NSString {
+        // SAFETY: `self` is a valid `NSOrthography`.
+        let raw: *const AnyObject = unsafe { msg_send![self.as_objc_ptr(), dominantLanguage] };
+        // SAFETY: Retains the toll-free bridged `NSString *`.
+        unsafe { NSString::retain_ptr(raw) }.expect("NSOrthography.dominantLanguage returned NULL")
+    }
+
+    /// Returns the map from ISO 15924 script codes to arrays of language
+    /// identifiers (`-[NSOrthography languageMap]`).
+    #[inline]
+    pub fn language_map(&self) -> Retained<NSDictionary> {
+        // SAFETY: `self` is a valid `NSOrthography`.
+        let raw: *mut NSDictionary = unsafe { msg_send![self.as_objc_ptr(), languageMap] };
+        // SAFETY: Retains the returned dictionary.
+        unsafe { Retained::retain_raw(raw) }.expect("NSOrthography.languageMap returned NULL")
     }
 }

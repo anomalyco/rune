@@ -1,15 +1,20 @@
-//! RAII ownership for Objective-C objects ([`Retained`]) and unwind-safe
-//! autorelease pool scoping ([`autoreleasepool`]).
+//! RAII ownership for Objective-C objects ([`Retained`]), zeroing weak
+//! references ([`Weak`]), and unwind-safe autorelease pool scoping
+//! ([`autoreleasepool`]).
 
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::fmt;
+use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ops::Deref;
-use core::ptr::NonNull;
+use core::ptr::{self, NonNull};
+use std::boxed::Box;
 
 use crate::runtime::{
-    AnyObject, RefType, objc_autorelease, objc_autoreleasePoolPop, objc_autoreleasePoolPush,
-    objc_release, objc_retain,
+    AnyObject, ObjcObject, RefType, objc_autorelease, objc_autoreleasePoolPop,
+    objc_autoreleasePoolPush, objc_destroyWeak, objc_initWeak, objc_loadWeakRetained, objc_release,
+    objc_retain,
 };
 
 /// Owning, reference-counted smart pointer to an Objective-C object.
@@ -141,6 +146,165 @@ impl<T> fmt::Debug for Retained<T> {
 impl<T> fmt::Pointer for Retained<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Pointer::fmt(&self.ptr, f)
+    }
+}
+
+/// Zeroing weak reference to an Objective-C object.
+///
+/// The weak-pointer slot registered with `objc_initWeak` is heap-allocated and
+/// kept at a fixed address for the entire lifetime of this `Weak<T>` so moving
+/// a `Weak<T>` value never moves the address stored in `libobjc`'s global weak
+/// side table. On [`Drop`], `objc_destroyWeak` unregisters the slot before the
+/// heap allocation is freed.
+///
+/// Guaranteed to have the same layout as a single non-null pointer, so
+/// `Option<Weak<T>>` uses the null-pointer optimization.
+#[repr(transparent)]
+pub struct Weak<T> {
+    /// Heap-pinned weak slot allocated via `Box::into_raw` so moving `Weak<T>`
+    /// never invalidates the address tracked by `libobjc`. Held as `NonNull`
+    /// rather than `Box` to avoid asserting exclusive aliasing while `libobjc`
+    /// zeroes the slot concurrently under its side-table lock.
+    slot: NonNull<UnsafeCell<*mut AnyObject>>,
+    _marker: PhantomData<Retained<T>>,
+}
+
+impl<T> Weak<T> {
+    /// Allocates an empty weak reference whose [`Self::load`] always returns
+    /// `None`.
+    #[inline]
+    pub fn empty() -> Self {
+        // SAFETY: Passing null initializes an empty weak slot without touching
+        // any Objective-C object.
+        unsafe { Self::from_raw(ptr::null_mut()) }
+    }
+
+    /// Creates a weak reference from a raw, nullable Objective-C object
+    /// pointer. Returns an empty weak reference when `ptr` is null.
+    ///
+    /// # Safety
+    ///
+    /// If non-null, `ptr` must point to a valid Objective-C object of type `T`
+    /// that remains alive (or is being safely deallocated under ARC weak-table
+    /// rules) for the duration of `objc_initWeak`, and must support weak
+    /// references (`allowsWeakReference`). If `T: RefType`, `ptr` must satisfy
+    /// [`RefType`]'s borrowing invariant when loaded.
+    #[inline]
+    pub unsafe fn from_raw(ptr: *mut T) -> Self {
+        let raw = Box::into_raw(Box::new(UnsafeCell::new(ptr::null_mut::<AnyObject>())));
+        // SAFETY: `raw` is a freshly allocated, aligned, non-null heap slot
+        // initialized to null; `UnsafeCell::raw_get` yields its `*mut *mut AnyObject`
+        // address without creating an intermediate reference. Caller guarantees
+        // `ptr` is null or a valid Objective-C object of type `T`.
+        let _ = unsafe { objc_initWeak(UnsafeCell::raw_get(raw), ptr.cast::<AnyObject>()) };
+        // SAFETY: `Box::into_raw` never returns null.
+        let slot = unsafe { NonNull::new_unchecked(raw) };
+        Self {
+            slot,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Atomically loads and retains the referenced object via
+    /// `objc_loadWeakRetained`, returning `None` if it is empty or has been
+    /// deallocated (or has begun deallocation).
+    #[inline]
+    pub fn load(&self) -> Option<Retained<T>> {
+        // SAFETY: `self.slot` points to a live heap slot initialized by
+        // `objc_initWeak` and not yet destroyed; `objc_loadWeakRetained`
+        // returns null or a `+1` retained pointer of type `T`.
+        let raw = unsafe { objc_loadWeakRetained(UnsafeCell::raw_get(self.slot.as_ptr())) };
+        // SAFETY: `raw` is null or a `+1` retained `T` instance.
+        unsafe { Retained::from_retained(raw.cast::<T>()) }
+    }
+}
+
+impl<T: ObjcObject> Weak<T> {
+    /// Creates a weak reference to a borrowed Objective-C object `obj`.
+    ///
+    /// Restricted to [`ObjcObject`] so CoreFoundation-only wrappers (such as
+    /// `CVDisplayLink`) cannot be passed here. Calling this on a class whose
+    /// `allowsWeakReference` returns `NO` (such as `NSFont`) aborts in
+    /// `libobjc`, matching Objective-C `__weak` semantics.
+    #[inline]
+    pub fn new(obj: &T) -> Self {
+        // SAFETY: `obj` is a valid live borrowed Objective-C instance of `T`
+        // for the duration of `objc_initWeak`.
+        unsafe { Self::from_raw(ptr::from_ref(obj).cast_mut()) }
+    }
+
+    /// Creates a weak reference to an Objective-C object owned by `obj`.
+    ///
+    /// Restricted to [`ObjcObject`] so erased or CoreFoundation-only `Retained`
+    /// handles are rejected at compile time. Calling this on a class whose
+    /// `allowsWeakReference` returns `NO` (such as `NSFont`) aborts in
+    /// `libobjc`, matching Objective-C `__weak` semantics.
+    #[inline]
+    pub fn from_retained(obj: &Retained<T>) -> Self {
+        // SAFETY: `obj` keeps the underlying `T` Objective-C instance alive for
+        // the entire `objc_initWeak` call.
+        unsafe { Self::from_raw(obj.as_ptr()) }
+    }
+}
+
+impl<T> Clone for Weak<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self.load() {
+            // SAFETY: `self` was constructed from a valid Objective-C object of
+            // type `T`, and `strong` keeps it alive across `objc_initWeak`.
+            Some(strong) => unsafe { Self::from_raw(strong.as_ptr()) },
+            None => Self::empty(),
+        }
+    }
+}
+
+impl<T> Default for Weak<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T> Drop for Weak<T> {
+    #[inline]
+    fn drop(&mut self) {
+        let raw = self.slot.as_ptr();
+        // SAFETY: `raw` is the heap-pinned slot allocated by `Box::into_raw`
+        // and initialized by `objc_initWeak`. `objc_destroyWeak` removes the
+        // address from `libobjc`'s global weak side table under its internal
+        // lock before `Box::from_raw` frees the allocation.
+        unsafe {
+            objc_destroyWeak(UnsafeCell::raw_get(raw));
+            drop(Box::from_raw(raw));
+        }
+    }
+}
+
+impl<T: ObjcObject> From<&Retained<T>> for Weak<T> {
+    #[inline]
+    fn from(obj: &Retained<T>) -> Self {
+        Self::from_retained(obj)
+    }
+}
+
+impl<T: ObjcObject> From<Retained<T>> for Weak<T> {
+    #[inline]
+    fn from(obj: Retained<T>) -> Self {
+        Self::from_retained(&obj)
+    }
+}
+
+impl<T: ObjcObject> From<&T> for Weak<T> {
+    #[inline]
+    fn from(obj: &T) -> Self {
+        Self::new(obj)
+    }
+}
+
+impl<T> fmt::Debug for Weak<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("(Weak)")
     }
 }
 

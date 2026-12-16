@@ -21,5 +21,6 @@ mod value;
 
 pub use crate::cf::NSString;
 pub use crate::runtime::{CGFloat, NSInteger, NSPoint, NSRange, NSRect, NSSize, NSUInteger};
+pub use strings::{NSOrthography, NSTextCheckingResult, NSTextCheckingType, NSTextCheckingTypes};
 pub use sys::*;
 pub use types::*;

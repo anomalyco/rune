@@ -1,6 +1,7 @@
 //! Zero-dependency, minimal Objective-C runtime, Clang block ABI,
 //! CoreFoundation, and opt-in Apple framework bindings (`Foundation`,
-//! `CoreGraphics`, `CoreText`, `CoreVideo`, `IOSurface`, `QuartzCore`, `Metal`)
+//! `CoreGraphics`, `CoreText`, `CoreVideo`, `IOSurface`, `QuartzCore`, `Metal`,
+//! `AppKit`)
 //! for Apple targets.
 //!
 //! On non-Apple targets and `wasm32`, this crate compiles to an empty
@@ -19,6 +20,7 @@
 //! - `io-surface`: links `IOSurface` and exposes [`io_surface`].
 //! - `quartz-core`: links `QuartzCore` and exposes [`quartz_core`].
 //! - `metal`: links `Metal` and exposes [`metal`].
+//! - `app-kit`: links `AppKit` and exposes `app_kit` (macOS-only).
 
 #![cfg_attr(not(all(target_vendor = "apple", not(target_family = "wasm"))), no_std)]
 #![cfg_attr(
@@ -41,11 +43,14 @@
         feature = "io-surface",
         feature = "quartz-core",
         feature = "metal",
+        all(target_os = "macos", feature = "app-kit"),
     )
 ))]
 #[macro_use]
 mod macros;
 
+#[cfg(all(target_os = "macos", not(target_family = "wasm"), feature = "app-kit"))]
+pub mod app_kit;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub mod block;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
@@ -176,6 +181,8 @@ pub use class_builder::register_once;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use retained::Retained;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+pub use retained::Weak;
+#[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use retained::autoreleasepool;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use runtime::AnyObject;
@@ -217,6 +224,8 @@ pub use runtime::NSRect;
 pub use runtime::NSSize;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use runtime::NSUInteger;
+#[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+pub use runtime::ObjcObject;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use runtime::Protocol;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
