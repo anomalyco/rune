@@ -8,6 +8,8 @@
 
 mod resource;
 mod ring;
+#[cfg(test)]
+mod ring_tests;
 
 pub use resource::{Dx12Buffer, Dx12Sampler, Dx12Texture, Dx12TextureView};
 pub(crate) use ring::UploadSlabPin;
@@ -671,4 +673,91 @@ pub(crate) fn resolve_dx12_texture_copy(
     // SAFETY: `tex.resource` is a live `ID3D12Resource` whose descriptor is immutable.
     let raw_res_format = unsafe { tex.resource.GetDesc() }.Format;
     resolve_texture_copy_plane(tex.format, raw_res_format, tex.plane_slice, aspect)
+}
+
+/// Validated staging geometry for [`UploadRing::stage_texture_write`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StagedTextureWritePlan {
+    pub plane: u32,
+    pub footprint_format: DXGI_FORMAT,
+    pub height_blocks: u32,
+    pub dense_row: u32,
+    pub src_row_stride: u32,
+    pub src_rows_per_img: u32,
+    pub dst_row_pitch: u32,
+    pub slice_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Validates single-sample destination, mip/plane bounds, full-subresource depth-stencil coverage,
+/// block alignment, and 256-byte row pitch / 512-byte multi-layer slice sizing for a staged write.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_staged_texture_write(
+    format: types::TextureFormat,
+    dimension: types::TextureDimension,
+    tex_size: types::Extent3d,
+    mip_level_count: u32,
+    sample_count: u32,
+    mip_level: u32,
+    origin: types::Origin3d,
+    layout: types::TexelCopyBufferLayout,
+    size: types::Extent3d,
+    resolved: ResolvedTextureCopyPlane,
+) -> Result<StagedTextureWritePlan, Dx12Error> {
+    if sample_count != 1 {
+        return Err(Dx12Error::InvalidArgument(
+            "write_texture does not support multisampled textures".into(),
+        ));
+    }
+    if mip_level >= mip_level_count {
+        return Err(Dx12Error::InvalidArgument("write_texture mip_level out of range".into()));
+    }
+    let ((bw, bh), bpb) = (resolved.block_dim, resolved.bytes_per_block);
+    let mip_ext = subsampled_mip_extent(
+        format, tex_size.mip_level_size(mip_level, dimension), resolved.subsampling, "write_texture",
+    )?;
+    if resolved.requires_full_subresource
+        && !is_full_subresource_slice(dimension, mip_ext, origin, size)
+    {
+        return Err(Dx12Error::InvalidArgument(
+            "write_texture depth-stencil copy must cover the full subresource".into(),
+        ));
+    }
+    let end_x = origin.x.checked_add(size.width)
+        .ok_or_else(|| Dx12Error::InvalidArgument("write_texture x + width overflow".into()))?;
+    let end_y = origin.y.checked_add(size.height)
+        .ok_or_else(|| Dx12Error::InvalidArgument("write_texture y + height overflow".into()))?;
+    let end_z = origin.z.checked_add(size.depth_or_array_layers)
+        .ok_or_else(|| Dx12Error::InvalidArgument("write_texture z + depth overflow".into()))?;
+    if end_x > mip_ext.width || end_y > mip_ext.height || end_z > mip_ext.depth_or_array_layers {
+        return Err(Dx12Error::InvalidArgument("write_texture region exceeds mip extent".into()));
+    }
+    if origin.x % bw != 0 || origin.y % bh != 0 || size.width % bw != 0 || size.height % bh != 0 {
+        return Err(Dx12Error::InvalidArgument(
+            "write_texture origin/size must align to format block dimensions".into(),
+        ));
+    }
+    let (width_blocks, height_blocks) = (size.width / bw, size.height / bh);
+    let dense_row = width_blocks.checked_mul(bpb)
+        .ok_or_else(|| Dx12Error::InvalidArgument("write_texture row size overflow".into()))?;
+    let src_row_stride = layout.bytes_per_row.unwrap_or(dense_row);
+    if src_row_stride < dense_row {
+        return Err(Dx12Error::InvalidArgument("bytes_per_row smaller than row size".into()));
+    }
+    let align_mask = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1;
+    let dst_row_pitch = dense_row.checked_add(align_mask)
+        .ok_or_else(|| Dx12Error::InvalidArgument("write_texture row pitch overflow".into()))?
+        & !align_mask;
+    let src_rows_per_img = layout.rows_per_image.unwrap_or(height_blocks);
+    if src_rows_per_img < height_blocks {
+        return Err(Dx12Error::InvalidArgument("rows_per_image smaller than height blocks".into()));
+    }
+    let (slice_bytes, total_bytes) = staged_texture_upload_layout(
+        dimension, dst_row_pitch, height_blocks, size.depth_or_array_layers,
+    )?;
+    Ok(StagedTextureWritePlan {
+        plane: resolved.plane, footprint_format: resolved.footprint_format,
+        height_blocks, dense_row, src_row_stride, src_rows_per_img,
+        dst_row_pitch, slice_bytes, total_bytes,
+    })
 }
