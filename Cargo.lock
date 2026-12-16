@@ -3120,6 +3120,13 @@ name = "rune-unicode"
 version = "0.1.0"
 
 [[package]]
+name = "rune-unix"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "rune-update"
 version = "0.0.1"
 dependencies = [

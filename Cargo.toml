@@ -38,6 +38,7 @@ members = [
     "crates/rune-toml",
     "crates/rune-transfer",
     "crates/rune-unicode",
+    "crates/rune-unix",
     "crates/rune-update",
     "crates/rune-ref",
     "crates/rune-justify",
@@ -219,6 +220,7 @@ rune-time = { path = "crates/rune-time" }
 rune-toml = { path = "crates/rune-toml" }
 rune-transfer = { path = "crates/rune-transfer", default-features = false }
 rune-unicode = { path = "crates/rune-unicode" }
+rune-unix = { path = "crates/rune-unix" }
 rune-update = { path = "crates/rune-update", default-features = false }
 rune-webp = { path = "crates/rune-webp" }
 rune-win32 = { path = "crates/rune-win32" }
