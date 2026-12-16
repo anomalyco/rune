@@ -1,0 +1,388 @@
+//! Regression tests covering block/member limit configuration, sync-flush streaming,
+//! transient reader error recovery, fallible capacity clamping, and zlib CINFO window enforcement.
+
+use rune_deflate::{
+    DeflateError, GzipLimits, InflateLimits, InflateScratch, compress_gzip, compress_raw,
+    decompress_gzip, decompress_gzip_with_limits, decompress_raw, decompress_zlib,
+    inflate_raw_stream_with_limits,
+};
+
+struct BitPacker {
+    out: Vec<u8>,
+    buf: u64,
+    len: u32,
+}
+
+impl BitPacker {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            buf: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, val: u32, n: u32) {
+        self.buf |= u64::from(val) << self.len;
+        self.len += n;
+        while self.len >= 8 {
+            self.out.push((self.buf & 0xff) as u8);
+            self.buf >>= 8;
+            self.len -= 8;
+        }
+    }
+
+    fn push_msb(&mut self, val: u32, n: u32) {
+        self.push(val.reverse_bits() >> (32 - n), n);
+    }
+
+    fn align_byte(&mut self) {
+        while self.len >= 8 {
+            self.out.push((self.buf & 0xff) as u8);
+            self.buf >>= 8;
+            self.len -= 8;
+        }
+        if self.len > 0 {
+            self.out.push((self.buf & 0xff) as u8);
+            self.buf = 0;
+            self.len = 0;
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.align_byte();
+        self.out.extend_from_slice(bytes);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.align_byte();
+        self.out
+    }
+}
+
+#[test]
+fn deflate_allows_many_non_consecutive_empty_blocks_and_many_stored_blocks() {
+    // 1. 80 sync-flushed single-byte stored blocks interleaved with 80 empty stored blocks.
+    // Because each non-empty block resets the consecutive empty-block counter, all 80 decode cleanly.
+    let mut synced = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0u8..80 {
+        synced.extend_from_slice(&[0x00, 0x01, 0x00, 0xfe, 0xff, i]);
+        synced.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]); // sync flush
+        expected.push(i);
+    }
+    synced.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]); // final empty block
+    assert_eq!(decompress_raw(&synced).unwrap(), expected);
+
+    // 2. 4,200 one-byte stored blocks decode cleanly with default `max_blocks: None`.
+    let count = 4_200usize;
+    let mut many = Vec::with_capacity(count * 6);
+    let mut many_expected = Vec::with_capacity(count);
+    for i in 0..count {
+        let bfinal = u8::from(i + 1 == count);
+        let byte = (i & 0xff) as u8;
+        many.extend_from_slice(&[bfinal, 0x01, 0x00, 0xfe, 0xff, byte]);
+        many_expected.push(byte);
+    }
+    assert_eq!(decompress_raw(&many).unwrap(), many_expected);
+
+    // 3. Opt-in `max_blocks` cap rejects streams exceeding the configured count.
+    let mut out = Vec::new();
+    let mut scratch = InflateScratch::new();
+    let strict = InflateLimits {
+        max_blocks: Some(4_096),
+        ..InflateLimits::new(many_expected.len())
+    };
+    assert_eq!(
+        inflate_raw_stream_with_limits(&many, 0, &mut out, strict, &mut scratch),
+        Err(DeflateError::TooManyBlocks)
+    );
+
+    // 4. Opt-in `max_consecutive_empty_blocks: None` permits >64 consecutive empty blocks.
+    let mut empty_run = Vec::new();
+    for _ in 0..70 {
+        empty_run.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+    }
+    empty_run.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+    assert_eq!(decompress_raw(&empty_run), Err(DeflateError::TooManyBlocks));
+    out.clear();
+    let permissive = InflateLimits {
+        max_consecutive_empty_blocks: None,
+        ..InflateLimits::new(64)
+    };
+    assert_eq!(
+        inflate_raw_stream_with_limits(&empty_run, 0, &mut out, permissive, &mut scratch),
+        Ok(empty_run.len())
+    );
+    assert!(out.is_empty());
+}
+
+#[test]
+fn gzip_allows_non_consecutive_empty_members_and_4097_members_by_default() {
+    let empty_m = compress_gzip(b"", 1);
+    let one_m = compress_gzip(b"x", 1);
+
+    // 1. 70 empty members separated by non-empty members reset the consecutive counter.
+    let mut interleaved = Vec::new();
+    for _ in 0..70 {
+        interleaved.extend_from_slice(&one_m);
+        interleaved.extend_from_slice(&empty_m);
+    }
+    assert_eq!(decompress_gzip(&interleaved).unwrap(), vec![b'x'; 70]);
+
+    // 2. 4,097 concatenated non-empty members decode cleanly when `max_members` is `None`.
+    let count = 4_097usize;
+    let mut many = Vec::with_capacity(one_m.len() * count);
+    for _ in 0..count {
+        many.extend_from_slice(&one_m);
+    }
+    assert_eq!(decompress_gzip(&many).unwrap(), vec![b'x'; count]);
+
+    // 3. Opt-in `max_members` rejects 4,097 members when capped at 4,096.
+    let mut out = Vec::new();
+    let mut scratch = InflateScratch::new();
+    let strict = GzipLimits {
+        max_members: Some(4_096),
+        ..GzipLimits::new(count)
+    };
+    assert_eq!(
+        decompress_gzip_with_limits(&many, &mut out, strict, &mut scratch),
+        Err(DeflateError::TooManyBlocks)
+    );
+
+    // 4. Opt-in `max_consecutive_empty_members: None` permits >64 consecutive empty members.
+    let mut empty_flood = Vec::new();
+    for _ in 0..70 {
+        empty_flood.extend_from_slice(&empty_m);
+    }
+    assert_eq!(
+        decompress_gzip(&empty_flood),
+        Err(DeflateError::TooManyBlocks)
+    );
+    out.clear();
+    let permissive = GzipLimits {
+        max_consecutive_empty_members: None,
+        ..GzipLimits::new(64)
+    };
+    assert_eq!(
+        decompress_gzip_with_limits(&empty_flood, &mut out, permissive, &mut scratch),
+        Ok(empty_flood.len())
+    );
+    assert!(out.is_empty());
+}
+
+#[test]
+fn zlib_enforces_cinfo_window_size() {
+    fn wrap_zlib_cinfo(cinfo: u8, raw: &[u8], payload: &[u8]) -> Vec<u8> {
+        let cmf = (cinfo << 4) | 8;
+        let rem = (u16::from(cmf) << 8) % 31;
+        let flg = if rem == 0 { 0 } else { (31 - rem) as u8 };
+        let mut out = vec![cmf, flg];
+        out.extend_from_slice(raw);
+        out.extend_from_slice(&rune_deflate::adler32(payload).to_be_bytes());
+        out
+    }
+
+    // Build a raw DEFLATE stream containing 257 distinct/known prefix bytes followed by a
+    // fixed-Huffman match of length 3 at distance `dist` (256 vs 257).
+    let build_raw_with_dist = |dist: usize| -> (Vec<u8>, Vec<u8>) {
+        let mut payload: Vec<u8> = (0..257).map(|i| (i as u8).wrapping_mul(13)).collect();
+        let mut p = BitPacker::new();
+        // Block 1: non-final stored block emitting the 257-byte prefix.
+        p.push(0, 1);
+        p.push(0, 2);
+        let n = payload.len() as u16;
+        p.push_bytes(&n.to_le_bytes());
+        p.push_bytes(&(!n).to_le_bytes());
+        p.push_bytes(&payload);
+        // Block 2: final fixed-Huffman block emitting length=3 (sym 257 -> 7-bit 0000001) at `dist`.
+        p.push(1, 1);
+        p.push(1, 2);
+        p.push_msb(0b000_0001, 7);
+        if dist == 256 {
+            // Distance code 15: base 193, 6 extra bits -> 256 - 193 = 63.
+            p.push_msb(15, 5);
+            p.push(63, 6);
+        } else {
+            assert_eq!(dist, 257);
+            // Distance code 16: base 257, 7 extra bits -> 0.
+            p.push_msb(16, 5);
+            p.push(0, 7);
+        }
+        p.push_msb(0, 7); // EOB
+        let start = payload.len() - dist;
+        for i in 0..3 {
+            let b = payload[start + i];
+            payload.push(b);
+        }
+        (p.finish(), payload)
+    };
+
+    let (raw_256, pay_256) = build_raw_with_dist(256);
+    let (raw_257, pay_257) = build_raw_with_dist(257);
+
+    // CINFO = 0 advertises a 256-byte window: dist=256 passes, dist=257 is rejected.
+    let z0_ok = wrap_zlib_cinfo(0, &raw_256, &pay_256);
+    let z0_bad = wrap_zlib_cinfo(0, &raw_257, &pay_257);
+    assert_eq!(decompress_zlib(&z0_ok).unwrap(), pay_256);
+    assert_eq!(decompress_zlib(&z0_bad), Err(DeflateError::InvalidDistance));
+
+    // CINFO = 1 advertises a 512-byte window: dist=257 passes.
+    let z1_ok = wrap_zlib_cinfo(1, &raw_257, &pay_257);
+    assert_eq!(decompress_zlib(&z1_ok).unwrap(), pay_257);
+}
+
+#[test]
+fn output_limit_clamped_near_isize_max_does_not_panic() {
+    let sample = compress_raw(b"hello fallible reserve", 6);
+    assert_eq!(
+        rune_deflate::decompress_raw_limit(&sample, usize::MAX).unwrap(),
+        b"hello fallible reserve"
+    );
+    // Exact limit matches without overshooting reservation past max_output_bytes.
+    let mut out = Vec::new();
+    let mut scratch = InflateScratch::new();
+    let limits = InflateLimits::new(22);
+    inflate_raw_stream_with_limits(&sample, 0, &mut out, limits, &mut scratch).unwrap();
+    assert_eq!(out, b"hello fallible reserve");
+    assert_eq!(out.capacity(), 22);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn encoder_flush_emits_sync_flush_before_finish() {
+    use rune_deflate::{Encoder, Format};
+    use std::cell::RefCell;
+    use std::io::{self, Write};
+    use std::rc::Rc;
+
+    #[derive(Clone, Default)]
+    struct SharedBuf {
+        bytes: Rc<RefCell<Vec<u8>>>,
+        flushes: Rc<RefCell<usize>>,
+    }
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            *self.flushes.borrow_mut() += 1;
+            Ok(())
+        }
+    }
+
+    for level in [0u8, 1, 6, 9] {
+        for fmt in [Format::Raw, Format::Zlib, Format::Gzip] {
+            let sink = SharedBuf::default();
+            let mut enc = Encoder::new(sink.clone(), fmt, level);
+
+            enc.write_all(b"first flushed chunk! ").unwrap();
+            assert_eq!(sink.bytes.borrow().len(), 0);
+
+            enc.flush().unwrap();
+            let after_first = sink.bytes.borrow().clone();
+            assert!(
+                !after_first.is_empty(),
+                "flush produced no bytes (fmt={fmt:?}, level={level})"
+            );
+            assert!(
+                after_first.ends_with(&[0x00, 0x00, 0xff, 0xff]),
+                "missing RFC 1951 sync-flush marker (fmt={fmt:?}, level={level})"
+            );
+            assert_eq!(*sink.flushes.borrow(), 1);
+
+            // Redundant flush with empty buffer does not emit extra sync-flush bytes.
+            enc.flush().unwrap();
+            assert_eq!(sink.bytes.borrow().len(), after_first.len());
+
+            // 70 repeated flush cycles verify consecutive-empty-block counter resets cleanly.
+            let mut expected = b"first flushed chunk! ".to_vec();
+            for i in 0u8..70 {
+                let piece = [b'A' + (i % 26); 12];
+                enc.write_all(&piece).unwrap();
+                enc.flush().unwrap();
+                expected.extend_from_slice(&piece);
+            }
+
+            let finished_sink = enc.finish().unwrap();
+            let wire = finished_sink.bytes.borrow().clone();
+            assert!(wire.len() > after_first.len());
+
+            let decoded = match fmt {
+                Format::Raw => decompress_raw(&wire).unwrap(),
+                Format::Zlib => decompress_zlib(&wire).unwrap(),
+                Format::Gzip => decompress_gzip(&wire).unwrap(),
+            };
+            assert_eq!(decoded, expected, "fmt={fmt:?}, level={level}");
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn decoder_recovers_from_would_block_and_interrupted() {
+    use rune_deflate::{Decoder, Format, compress_zlib};
+    use std::io::{self, Read};
+
+    struct FlakyReader {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+        yields: usize,
+    }
+
+    impl Read for FlakyReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.step += 1;
+            if self.step == 1 || self.step == 3 || (self.pos == self.data.len() && self.yields < 3) {
+                self.yields += 1;
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "try later"));
+            }
+            if self.step == 4 {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let take = buf.len().min(7).min(self.data.len() - self.pos);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    let payload = b"transient io recovery across wouldblock and eintr!".repeat(20);
+    let wires = [
+        (Format::Raw, compress_raw(&payload, 6)),
+        (Format::Zlib, compress_zlib(&payload, 6)),
+        (Format::Gzip, compress_gzip(&payload, 6)),
+    ];
+
+    for (fmt, wire) in wires {
+        let reader = FlakyReader {
+            data: wire,
+            pos: 0,
+            step: 0,
+            yields: 0,
+        };
+        let mut dec = Decoder::with_limit(reader, fmt, payload.len());
+        let mut out = Vec::new();
+        let mut scratch = [0u8; 31];
+        let mut would_blocks = 0usize;
+        loop {
+            match dec.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&scratch[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    would_blocks += 1;
+                    assert!(would_blocks < 16, "stuck in WouldBlock loop");
+                }
+                Err(e) => panic!("unexpected error for {fmt:?}: {e}"),
+            }
+        }
+        assert!(would_blocks >= 2, "expected WouldBlock retries for {fmt:?}");
+        assert_eq!(out, payload, "mismatch for {fmt:?}");
+    }
+}
