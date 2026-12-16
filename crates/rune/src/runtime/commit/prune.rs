@@ -43,7 +43,7 @@ impl RuntimeCore {
         } = self;
         tree.path_ids.retain(|_, id| {
             tree.node_index.contains_key(id)
-                || (keep_parked && commit.memo.parked.contains_node_id(*id))
+                || (keep_parked && commit.memo_reuse.parked.contains_node_id(*id))
                 || scroll.scrolls.contains_key(id)
                 || motion.stacks.contains_key(id)
                 || motion.grows.contains_key(id)
@@ -69,7 +69,7 @@ impl RuntimeCore {
         }
         for (path, id) in &tree.path_ids {
             if !tree.node_index.contains_key(id)
-                && !commit.memo.parked.contains_node_id(*id)
+                && !commit.memo_reuse.parked.contains_node_id(*id)
                 && (scroll.scrolls.contains_key(id)
                     || motion.stacks.contains_key(id)
                     || motion.grows.contains_key(id)
@@ -83,9 +83,9 @@ impl RuntimeCore {
 
     fn prune_path_ids_inner(&mut self, keep_parked: bool) {
         let parked_count = if keep_parked {
-            self.commit.memo.parked.parked_id_count()
+            self.commit.memo_reuse.parked.parked_id_count()
         } else {
-            self.commit.memo.parked.mark_path_ids_pruned();
+            self.commit.memo_reuse.parked.mark_path_ids_pruned();
             self.tree.parked_paths_exact = false;
             0
         };
@@ -163,7 +163,7 @@ impl RuntimeCore {
                         return false;
                     };
                     if tree.node_index.contains_key(&id)
-                        || commit.memo.parked.contains_node_id(id)
+                        || commit.memo_reuse.parked.contains_node_id(id)
                     {
                         return false;
                     }
@@ -187,7 +187,7 @@ impl RuntimeCore {
                             return;
                         };
                         if tree.node_index.contains_key(&id)
-                            || commit.memo.parked.contains_node_id(id)
+                            || commit.memo_reuse.parked.contains_node_id(id)
                         {
                             return;
                         }
@@ -597,7 +597,10 @@ impl RuntimeCore {
             self.text.touch_kept_layouts_now();
             self.text.end_commit();
         }
-        self.commit.memo.on_prune(&remap);
+        self.commit.memo.present_len = remap
+            .get(..self.commit.memo.present_len.min(remap.len()))
+            .map_or(0, |s| s.iter().filter(|r| r.is_some()).count());
+        self.commit.memo_reuse.on_prune(&remap);
         self.commit.a11y_reused.on_prune(prev_nodes_gen, self.tree.nodes_gen(), &remap);
         remap.clear();
         self.commit.apply_scratch.remap = remap;

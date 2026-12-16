@@ -593,7 +593,7 @@ fn incremental_path_ids_pruning_matches_full_retain_including_parked_and_reveals
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
-    assert!(rt.commit.memo.parked.parked_id_count() >= 12, "parked tab must register parked_ids");
+    assert!(rt.commit.memo_reuse.parked.parked_id_count() >= 12, "parked tab must register parked_ids");
     assert!(rt.motion.has_reveal(rev_id), "unmounted reveal must remain pinned");
     for (p, id) in &parked_paths {
         assert_eq!(rt.tree.path_ids.get(p.as_str()).copied(), Some(*id));
@@ -643,7 +643,7 @@ fn incremental_path_ids_pruning_matches_full_retain_including_parked_and_reveals
         .iter()
         .filter(|(_, id)| {
             rt.tree.node_index.contains_key(id)
-                || rt.commit.memo.parked.contains_node_id(**id)
+                || rt.commit.memo_reuse.parked.contains_node_id(**id)
                 || rt.scroll.scrolls.contains_key(id)
                 || rt.motion.stacks.contains_key(id)
                 || rt.motion.grows.contains_key(id)
@@ -728,7 +728,7 @@ fn detached_picked_path_never_evades_pruning_after_active_trim_with_parked_tab()
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
-    assert!(rt.commit.memo.parked.parked_id_count() >= 12);
+    assert!(rt.commit.memo_reuse.parked.parked_id_count() >= 12);
     rt.core_mut().trim_unused();
     assert!(!rt.tree.parked_paths_exact, "trim_unused() must mark parked path residency unverified");
 

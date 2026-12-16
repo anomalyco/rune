@@ -310,7 +310,7 @@ impl RuntimeCore {
     /// `rest()` calls allocation-free while preserving `prune_path_ids` postconditions.
     fn prune_path_ids_if_needed(&mut self) {
         let already_pruned = !self.tree.parked_paths_exact
-            && self.commit.memo.parked.parked_id_count() == 0
+            && self.commit.memo_reuse.parked.parked_id_count() == 0
             && self.tree.retired_paths.is_empty()
             && self.tree.path_ids.len()
                 == self
@@ -328,7 +328,7 @@ impl RuntimeCore {
                 })
             });
         if already_pruned {
-            self.commit.memo.parked.mark_path_ids_pruned();
+            self.commit.memo_reuse.parked.mark_path_ids_pruned();
             self.tree.retired_paths = Vec::new();
             types::NodePath::without_retired_tracking(types::NodePath::clear_retired);
             return;

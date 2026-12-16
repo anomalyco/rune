@@ -78,10 +78,9 @@ impl super::MemoCache {
 
     /// Drops proven-cold entries whose stamp is at least `max_age_s` old at `now_s`, then every
     /// proven-cold parent whose `nested` references a dropped entry, to a fixed point. Never
-    /// drops a live entry or one a live entry reaches through `nested`. Prunes orphaned
-    /// `flattened` spans and resyncs the gauges when anything went. Returns how many went.
+    /// drops a live entry or one a live entry reaches through `nested`. Resyncs the gauges when
+    /// anything went. Returns how many went.
     pub(super) fn expire_aged_cold(&mut self, now_s: f64, max_age_s: f64) -> usize {
-        self.parked.trim_unused(now_s, max_age_s);
         let since = self.last_since;
         if !now_s.is_finite()
             || since == 0
@@ -152,7 +151,6 @@ impl super::MemoCache {
         if dropped.is_empty() {
             return 0;
         }
-        self.prune_flattened();
         self.sync_gauges();
         dropped.len()
     }

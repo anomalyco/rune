@@ -233,16 +233,14 @@ fn memo_gauges_track_tables_and_budget_cached_closures_in_cold_cap() {
     use super::{MEMO_LIVE_GAUGE, entry_cold_bytes};
 
     let mut cache = MemoCache::default();
-    cache.flattened.reserve(64);
-    cache.flattened_lists.reserve(32);
-    cache.flattened_siblings.reserve(32);
-    cache.pure_counts.reserve(32);
-    cache.split_scratch.reserve(256);
+    cache.pure_counts.reserve(128);
+    cache.nested_scratch.reserve(256);
+    cache.cold_evict_scratch.reserve(128);
     cache.sync_gauges();
     if procwatch::gauges_enabled() {
         let tables_before = cache.gauges.table_bytes();
-        let flat_entry = std::mem::size_of::<(u64, crate::runtime::memo_reuse::FlattenedMemo)>();
-        assert!(tables_before >= 64 * flat_entry);
+        let pure_entry = std::mem::size_of::<((u64, u64, u64, u64), u32)>();
+        assert!(tables_before >= 128 * pure_entry);
         assert!(MEMO_LIVE_GAUGE.get() >= tables_before as i64);
         cache.rest();
         assert!(cache.gauges.table_bytes() <= tables_before);
@@ -568,19 +566,10 @@ fn cold_slru_and_ghost_ring_resist_scans_promote_cyclic_tabs_and_flush_on_rest()
     assert!(!ring.contains(1));
     assert!(ring.contains(GHOST_RING_CAP as u64 + 64));
 
-    // 3. MemoCache::rest() flushes all cold entries to 0 B, clears the ghost ring, and releases
-    //    `park_staging` capacity (which `table_bytes()` accounts for while active).
-    cache.park_staging.reserve(64);
-    cache.sync_tables_gauge();
-    let staging_cap_bytes =
-        cache.park_staging.capacity() * std::mem::size_of::<crate::runtime::memo_reuse::ParkedFlatSubtree>();
-    if procwatch::gauges_enabled() {
-        assert!(cache.gauges.table_bytes() >= staging_cap_bytes);
-    }
+    // 3. MemoCache::rest() flushes all cold entries to 0 B and clears the ghost ring.
     cache.rest();
     assert_eq!(cache.cold_bytes(), 0, "rest() must flush cold bytes to 0 B");
     assert_eq!(cache.ghost.len(), 0, "rest() must clear ghost ring");
-    assert_eq!(cache.park_staging.capacity(), 0, "rest() must release park_staging capacity");
     assert_cold_gauge_exact(&cache);
 }
 

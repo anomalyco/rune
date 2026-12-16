@@ -166,6 +166,7 @@ impl RuntimeCore {
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
             layout: &mut self.commit.layout, node_index: &mut self.tree.node_index,
             path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, memo: &mut self.commit.memo,
+            memo_reuse: &mut self.commit.memo_reuse,
             next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls, scroll_requests: &self.scroll.requests,
             resize_proportions: &mut self.commit.resize_proportions, touch_scroll: self.pointer.touch_scroll_mut(),
             virtuals: &mut self.commit.virtuals, recent_virtuals: &mut self.commit.recent_virtuals,
@@ -331,6 +332,7 @@ impl Measurement<'_> {
         payload: Box<dyn std::any::Any + Send>,
     ) {
         *self.memo = emptied;
+        *self.memo_reuse = memo_reuse::MemoReuseCache::default();
         self.abandon_build_staging();
         let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
         let context = panic_recovery::format_panic_context(self.window_key.as_deref(), element_context);
@@ -396,6 +398,7 @@ impl Measurement<'_> {
                 let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
                 drop(loc_guard);
                 drop(memo);
+                *self.memo_reuse = memo_reuse::MemoReuseCache::default();
                 self.abandon_build_staging();
                 let context = panic_recovery::format_panic_context(self.window_key.as_deref(), None);
                 let report = self.panic.note_view_panic(
@@ -414,8 +417,8 @@ impl Measurement<'_> {
         nodes.clear();
         *self.spare_nodes = nodes;
         reused.clear();
-        self.memo.pending_scratch = pending;
-        self.memo.reused_scratch = reused;
+        self.memo_reuse.pending_scratch = pending;
+        self.memo_reuse.reused_scratch = reused;
         if self.committing {
             *self.layout = taffy;
         }
@@ -449,6 +452,7 @@ impl Measurement<'_> {
                 return (root, cx, memo);
             }
             drop(memo);
+            *self.memo_reuse = memo_reuse::MemoReuseCache::default();
             self.abandon_build_staging();
             cx = fresh_cx(self);
             memo = self.enter_memo(fallback_emptied, &cx);
@@ -584,6 +588,7 @@ impl Measurement<'_> {
                         // The failed build's memo scope, cache and context writes go; the startup
                         // view builds from scratch against the retained state.
                         drop(memo);
+                        *self.memo_reuse = memo_reuse::MemoReuseCache::default();
                         self.clear_view_reads(); self.abandon_build_staging();
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();
@@ -610,7 +615,7 @@ impl Measurement<'_> {
             // Both paths finish the memo here, after the rows are built.
             let (memo, replayed) = memo.finish();
             drop(view_time);
-            *self.memo = memo;
+            self.restore_memo(memo);
             if let Some(read) = &mut self.a11y_view
                 && (read.is_some() || cx.a11y_read.get())
             {
@@ -655,23 +660,23 @@ impl Measurement<'_> {
             let root_authored_height = Some(root.style.size().height);
             relayout::apply_root_sizing(&mut root.style, self.viewport, self.content_sizing, self.content_limits);
             let (mut pending, reused, root_id, missed_virtual_memo) = {
-                let mut pending = std::mem::take(&mut self.memo.pending_scratch);
+                let mut pending = std::mem::take(&mut self.memo_reuse.pending_scratch);
                 pending.clear();
-                let mut reused = std::mem::take(&mut self.memo.reused_scratch);
+                let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
                 reused.clear();
-                let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
+                let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
                 path_buf.clear();
-                self.memo.parked.begin_flatten();
+                self.memo_reuse.parked.begin_flatten();
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
                     old_present_len: self.memo.present_len,
                     old_node_index: &*self.node_index,
                     old_cursor: 0,
                     committing: self.committing,
-                    committed: &self.memo.flattened,
-                    committed_lists: &self.memo.flattened_lists,
-                    committed_siblings: Some(&self.memo.flattened_siblings),
-                    parked: Some((&self.memo.parked, self.text_epoch)),
+                    committed: &self.memo_reuse.flattened,
+                    committed_lists: &self.memo_reuse.flattened_lists,
+                    committed_siblings: Some(&self.memo_reuse.flattened_siblings),
+                    parked: Some((&self.memo_reuse.parked, self.text_epoch)),
                     retained: Some(&*self.retained),
                     pending,
                     reused,
@@ -692,7 +697,7 @@ impl Measurement<'_> {
                 );
                 let (pending, reused, missed) = (memo_ctx.pending, memo_ctx.reused, memo_ctx.missed_virtual_memo);
                 path_buf.clear();
-                self.memo.path_scratch = path_buf;
+                self.memo_reuse.path_scratch = path_buf;
                 (pending, reused, root_id, missed)
             };
             if missed_virtual_memo && keep_windows {
@@ -726,7 +731,7 @@ impl Measurement<'_> {
                 }
             }
             if self.committing {
-                memo_reuse::stage_unmounted_for_park(self.memo, self.nodes, self.tables, &mut taffy, &pending, self.virtuals, self.text_epoch, self.commits);
+                memo_reuse::stage_unmounted_for_park(self.memo_reuse, self.memo, self.nodes, self.tables, &mut taffy, &pending, self.virtuals, self.text_epoch, self.commits);
                 release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
             }
             taffy.finish_flatten();

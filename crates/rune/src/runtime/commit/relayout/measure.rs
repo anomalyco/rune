@@ -56,10 +56,10 @@ impl Measurement<'_> {
             }
         }
         self.mark_quiet_rows(&mut nodes);
-        let mut reused = std::mem::take(&mut self.memo.reused_scratch);
-        let mut split = std::mem::take(&mut self.memo.split_scratch);
+        let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
+        let mut split = std::mem::take(&mut self.memo_reuse.split_scratch);
         build_relayout_spans(self.nodes, &nodes, self.virtuals, self.path_ids, self.node_index, self.prev_eager_culls, &mut split, &mut reused);
-        self.memo.split_scratch = split;
+        self.memo_reuse.split_scratch = split;
         let root = nodes[0].taffy;
         let mut style = taffy.style(root).clone();
         if let Some(h) = prev_root_height {
@@ -130,7 +130,7 @@ impl Measurement<'_> {
         if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move(&nodes) {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             reused.clear();
-            self.memo.reused_scratch = reused;
+            self.memo_reuse.reused_scratch = reused;
             nodes.clear();
             *self.spare_nodes = nodes;
             *self.layout = layout;

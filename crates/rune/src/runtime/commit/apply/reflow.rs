@@ -50,7 +50,7 @@ impl RuntimeCore {
         // A full-width rule can sit between adjacent rows.
         if source + 1 == row && !nodes[source].has_text() { source = aligned(source)?; }
 
-        let path = &mut self.commit.memo.path_scratch;
+        let path = &mut self.commit.memo_reuse.path_scratch;
         path.clear();
         path.push_str(nodes[source].path.as_str());
         element_path::push_segment(path, Some(key), 0);

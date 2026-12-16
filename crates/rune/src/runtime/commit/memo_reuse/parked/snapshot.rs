@@ -412,16 +412,17 @@ fn build_parked_subtree(
     Some(ParkedFlatSubtree::new_pending(core))
 }
 
-/// Snapshots eligible unmounted flattened memo/list/sibling spans into `memo.park_staging` before
-/// `taffy.finish_flatten()` recycles their outgoing Taffy slots.
+/// Snapshots eligible unmounted flattened memo/list/sibling spans into `memo_reuse.park_staging`
+/// before `taffy.finish_flatten()` recycles their outgoing Taffy slots.
 ///
 /// Preserves Pass 1's staged outgoing snapshots across measurement retries of the same commit
-/// (`memo.park_staging_commit == Some(commit_seq)`), filtering out any span that the retry pass
-/// mounted while skipping parking altogether when the outgoing committed `text_epoch` already
+/// (`memo_reuse.park_staging_commit == Some(commit_seq)`), filtering out any span that the retry
+/// pass mounted while skipping parking altogether when the outgoing committed `text_epoch` already
 /// lags `incoming_text_epoch`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn stage_unmounted_for_park(
-    memo: &mut crate::memo::MemoCache,
+    memo_reuse: &mut MemoReuseCache,
+    memo: &crate::memo::MemoCache,
     old_nodes: &[Node],
     tables: &types::NodeTables,
     taffy: &mut LayoutEngine,
@@ -430,16 +431,16 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
     incoming_text_epoch: u64,
     commit_seq: u64,
 ) {
-    let same_commit_retry = memo.park_staging_commit == Some(commit_seq);
-    let outgoing_epoch = memo.committed_text_epoch;
+    let same_commit_retry = memo_reuse.park_staging_commit == Some(commit_seq);
+    let outgoing_epoch = memo_reuse.committed_text_epoch;
     if outgoing_epoch != incoming_text_epoch {
-        memo.park_staging.clear();
-        memo.park_staging_commit = Some(commit_seq);
+        memo_reuse.park_staging.clear();
+        memo_reuse.park_staging_commit = Some(commit_seq);
         return;
     }
     if !same_commit_retry {
-        memo.park_staging.clear();
-        memo.park_staging_commit = Some(commit_seq);
+        memo_reuse.park_staging.clear();
+        memo_reuse.park_staging_commit = Some(commit_seq);
     }
 
     let mut pending_keys: HashSet<ParkedKey> = HashSet::default();
@@ -454,18 +455,18 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
             }
         }
     };
-    if same_commit_retry && !memo.park_staging.is_empty() {
+    if same_commit_retry && !memo_reuse.park_staging.is_empty() {
         fill_pending(&mut pending_keys);
-        memo.park_staging.retain(|entry| {
+        memo_reuse.park_staging.retain(|entry| {
             !pending_keys.contains(&entry.core.key) && !taffy.is_used_this_commit(entry.core.root_id.0)
         });
     }
 
     let old_present_len = memo.present_len.min(old_nodes.len());
     if old_present_len < MIN_PARK_LEN
-        || (memo.flattened.is_empty()
-            && memo.flattened_lists.is_empty()
-            && memo.flattened_siblings.is_empty())
+        || (memo_reuse.flattened.is_empty()
+            && memo_reuse.flattened_lists.is_empty()
+            && memo_reuse.flattened_siblings.is_empty())
     {
         return;
     }
@@ -479,17 +480,17 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
             && taffy.can_reuse(flat.root_id.0, old_live[flat.start].taffy)
     };
     let mut candidates: Vec<(ParkedKey, usize, usize)> = Vec::new();
-    for (&id, flat) in &memo.flattened {
+    for (&id, flat) in &memo_reuse.flattened {
         if eligible(flat) && !under_mounted_virtual_list(old_live, flat.start, taffy) {
             candidates.push((ParkedKey::Memo(id), flat.start, flat.len));
         }
     }
-    for (&id, flat) in &memo.flattened_lists {
+    for (&id, flat) in &memo_reuse.flattened_lists {
         if eligible(flat) {
             candidates.push((ParkedKey::List(id), flat.start, flat.len));
         }
     }
-    for (&key, flat) in &memo.flattened_siblings {
+    for (&key, flat) in &memo_reuse.flattened_siblings {
         if eligible(flat) {
             candidates.push((ParkedKey::Sibling(key), flat.start, flat.len));
         }
@@ -500,7 +501,7 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
 
     fill_pending(&mut pending_keys);
     candidates.retain(|&(key, _, _)| {
-        !pending_keys.contains(&key) && !memo.park_staging.iter().any(|e| e.core.key == key)
+        !pending_keys.contains(&key) && !memo_reuse.park_staging.iter().any(|e| e.core.key == key)
     });
     if candidates.is_empty() {
         return;
@@ -508,7 +509,9 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
 
     // Build one sorted span index for O(M log M) nested-span lookup.
     let mut all_spans = Vec::with_capacity(
-        memo.flattened.len() + memo.flattened_lists.len() + memo.flattened_siblings.len(),
+        memo_reuse.flattened.len()
+            + memo_reuse.flattened_lists.len()
+            + memo_reuse.flattened_siblings.len(),
     );
     let mut push_span = |target: FlatTarget, nf: &FlattenedMemo| {
         if nf.len > 0 {
@@ -521,15 +524,15 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
             });
         }
     };
-    for (&id, nf) in &memo.flattened { push_span(FlatTarget::Memo(id), nf); }
-    for (&id, nf) in &memo.flattened_lists { push_span(FlatTarget::List(id), nf); }
-    for (&k, nf) in &memo.flattened_siblings { push_span(FlatTarget::Sibling(k), nf); }
+    for (&id, nf) in &memo_reuse.flattened { push_span(FlatTarget::Memo(id), nf); }
+    for (&id, nf) in &memo_reuse.flattened_lists { push_span(FlatTarget::List(id), nf); }
+    for (&k, nf) in &memo_reuse.flattened_siblings { push_span(FlatTarget::Sibling(k), nf); }
     all_spans.sort_unstable_by_key(|s| (s.start, Reverse(s.len)));
     candidates.sort_unstable_by_key(|&(_, start, len)| (start, Reverse(len)));
 
-    let max_bytes = memo.parked.byte_budget();
-    let mut staged_nodes: usize = memo.park_staging.iter().map(|e| e.core.nodes.len()).sum();
-    let mut staged_bytes: usize = memo
+    let max_bytes = memo_reuse.parked.byte_budget();
+    let mut staged_nodes: usize = memo_reuse.park_staging.iter().map(|e| e.core.nodes.len()).sum();
+    let mut staged_bytes: usize = memo_reuse
         .park_staging
         .iter()
         .map(|e| e.core.estimated_bytes)
@@ -542,7 +545,7 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
     let mut probe_seen: HashSet<usize> = HashSet::default();
 
     for (key, start, len) in candidates {
-        if memo.park_staging.len() >= MAX_PARKED_SUBTREES
+        if memo_reuse.park_staging.len() >= MAX_PARKED_SUBTREES
             || staged_nodes.saturating_add(len) > MAX_PARKED_NODES
             || staged_bytes >= max_bytes
         {
@@ -553,14 +556,14 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
             continue;
         }
         let Some(flat) = (match key {
-            ParkedKey::Memo(id) => memo.flattened.get(&id),
-            ParkedKey::List(id) => memo.flattened_lists.get(&id),
-            ParkedKey::Sibling(k) => memo.flattened_siblings.get(&k),
+            ParkedKey::Memo(id) => memo_reuse.flattened.get(&id),
+            ParkedKey::List(id) => memo_reuse.flattened_lists.get(&id),
+            ParkedKey::Sibling(k) => memo_reuse.flattened_siblings.get(&k),
         }) else {
             continue;
         };
         if let Some(reused_core) = try_reuse_live_core(
-            &memo.parked,
+            &memo_reuse.parked,
             key,
             flat,
             old_live,
@@ -572,7 +575,8 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
             staged_nodes += reused_core.nodes.len();
             staged_bytes = staged_bytes.saturating_add(reused_core.estimated_bytes);
             max_covered_end = max_covered_end.max(end);
-            memo.park_staging
+            memo_reuse
+                .park_staging
                 .push(ParkedFlatSubtree::new_pending(reused_core));
             continue;
         }
@@ -605,7 +609,7 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
             staged_nodes += parked.core.nodes.len();
             staged_bytes = staged_bytes.saturating_add(parked.core.estimated_bytes);
             max_covered_end = max_covered_end.max(end);
-            memo.park_staging.push(parked);
+            memo_reuse.park_staging.push(parked);
         }
     }
 }

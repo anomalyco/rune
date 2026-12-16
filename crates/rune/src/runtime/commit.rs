@@ -180,6 +180,7 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) eager_scroll_cull: eager_scroll_cull::EagerScrollCullState,
     gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
+    pub(in crate::runtime) memo_reuse: memo_reuse::MemoReuseCache,
     pub(in crate::runtime) a11y_reused: memo_reuse::A11yReusedTracker,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
@@ -241,6 +242,7 @@ impl CommitState {
             eager_scroll_cull: eager_scroll_cull::EagerScrollCullState::default(),
             gauges: parked_virtuals::CommitGauges::new(),
             memo: Default::default(),
+            memo_reuse: Default::default(),
             a11y_reused: Default::default(),
             memo_since: 0,
             apply_scratch: Default::default(),
@@ -356,7 +358,9 @@ impl CommitState {
     }
 
     pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
-        self.memo.trim_unused(now_s);
+        self.flush_dead_built_ids();
+        let expired = self.memo.trim_unused(now_s);
+        self.memo_reuse.trim_unused(now_s, &self.memo, expired);
         self.retained.trim_unused();
         self.recent_virtuals.trim_unused(now_s);
         self.layout_seen.trim_unused(now_s);
@@ -370,7 +374,9 @@ impl CommitState {
     /// virtual lists, and layout state intact.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(in crate::runtime) fn trim_after_view_close(&mut self) {
-        self.memo.flush_cold_after_view_close();
+        self.flush_dead_built_ids();
+        let flushed = self.memo.flush_cold_after_view_close();
+        self.memo_reuse.rest(&self.memo, flushed);
         self.retained.trim_unused();
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
@@ -380,7 +386,9 @@ impl CommitState {
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
-        self.memo.rest();
+        self.flush_dead_built_ids();
+        let flushed = self.memo.rest();
+        self.memo_reuse.rest(&self.memo, flushed);
         self.a11y_reused.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
@@ -504,8 +512,22 @@ impl CommitState {
     }
 
     #[inline]
+    fn flush_dead_built_ids(&mut self) {
+        if !self.memo.dead_built_ids().is_empty() {
+            self.memo_reuse.evict_built_ids(self.memo.dead_built_ids());
+            self.memo.clear_dead_built_ids();
+        }
+    }
+    #[inline]
+    fn keep_memo_since(&mut self, since: u64, now_s: f64) {
+        self.flush_dead_built_ids();
+        if self.memo.keep_since(since, now_s) { self.memo_reuse.prune_against(&self.memo); }
+        self.memo_reuse.sync_tables_gauge();
+    }
+    #[inline]
     pub(crate) fn clear_memo(&mut self) {
         self.memo.clear();
+        self.memo_reuse.clear();
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
         for v in self.virtuals.values_mut() {
@@ -514,8 +536,11 @@ impl CommitState {
         self.sync_layout_gauge();
     }
     #[inline] pub(crate) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
-    #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() }
-    #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) { self.memo.evict_prefix(prefix); }
+    #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() || self.memo_reuse.has_pixels() }
+    #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) {
+        self.flush_dead_built_ids();
+        if self.memo.evict_prefix(prefix) { self.memo_reuse.prune_after_prefix_evict(&self.memo); }
+    }
     #[cfg(test)] #[inline] pub(in crate::runtime) fn memo_builds(&self) -> usize { self.memo.builds }
     #[cfg(test)] #[inline] pub(crate) fn memo_len(&self) -> usize { self.memo.len() }
     #[cfg(test)] #[inline] pub(crate) fn memo_live_len(&self) -> usize { self.memo.live_len() }
@@ -569,10 +594,11 @@ impl CommitState {
         *spare_nodes = measured.nodes;
         if let Some(mut pending) = measured.memo_flattened {
             pending.clear();
-            self.memo.pending_scratch = pending;
+            self.memo_reuse.pending_scratch = pending;
         }
         measured.memo_reused.clear();
-        self.memo.reused_scratch = measured.memo_reused;
+        self.memo_reuse.reused_scratch = measured.memo_reused;
+        self.memo_reuse.sync_tables_gauge();
         if let Some(checkpoint) = measured.virtual_splice_rollback.take() {
             checkpoint.rollback(
                 &mut self.virtuals,
@@ -686,7 +712,7 @@ impl RuntimeCore {
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
         let cold_now_s = self.memo_cold_clock();
-        self.commit.memo.keep_since(self.commit.memo_since, cold_now_s);
+        self.commit.keep_memo_since(self.commit.memo_since, cold_now_s);
         self.commit.recent_virtuals.stamp_pending(cold_now_s);
         self.commit.layout_seen.stamp_pending_cold(cold_now_s);
         if self.commit.layout.needs_compact() {

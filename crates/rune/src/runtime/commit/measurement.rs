@@ -92,6 +92,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     pub(in crate::runtime) tables: &'a mut types::NodeTables,
     pub(in crate::runtime) memo: &'a mut crate::memo::MemoCache,
+    pub(in crate::runtime) memo_reuse: &'a mut memo_reuse::MemoReuseCache,
     pub(in crate::runtime) next_id: &'a mut u64,
     pub(in crate::runtime) scrolls: &'a mut HashMap<NodeId, ScrollState>,
     pub(in crate::runtime) scroll_requests: &'a scroll::requests::Requests,
@@ -176,5 +177,16 @@ impl Measurement<'_> {
         if let Some(slot) = self.view_reads.as_deref_mut() {
             *slot = None;
         }
+    }
+
+    /// Restores `memo` from an ended scope and evicts any runtime reuse spans whose `Built::id`
+    /// was superseded during that scope.
+    #[inline]
+    pub(super) fn restore_memo(&mut self, mut memo: crate::memo::MemoCache) {
+        if !memo.dead_built_ids().is_empty() {
+            self.memo_reuse.evict_built_ids(memo.dead_built_ids());
+            memo.clear_dead_built_ids();
+        }
+        *self.memo = memo;
     }
 }

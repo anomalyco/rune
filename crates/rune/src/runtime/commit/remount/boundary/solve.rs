@@ -417,7 +417,7 @@ impl Measurement<'_> {
         reused: &[memo_reuse::ReusedSpan],
         emit_boundary: EmitBoundary,
         env: &RemountBoundaryEnv,
-    ) -> Result<(usize, crate::memo::CleanScrollport), (RemountBoundaryBlocker, Option<usize>)> {
+    ) -> Result<(usize, memo_reuse::CleanScrollport), (RemountBoundaryBlocker, Option<usize>)> {
         #[cfg(not(test))]
         let _ = env;
         let new_scroll_idx = emit_boundary.new_scroll_idx;
@@ -456,7 +456,7 @@ impl Measurement<'_> {
         let clean_prev_range = (scroll_id != NodeId(0))
             .then(|| {
                 self.commits.checked_sub(1).and_then(|prev_commit| {
-                    self.memo.remount_clean_scrollport.and_then(|s| {
+                    self.memo_reuse.remount_clean_scrollport.and_then(|s| {
                         (s.scroll_id == scroll_id
                             && s.scroll_taffy == scroll_taffy
                             && s.commit == prev_commit
@@ -478,13 +478,13 @@ impl Measurement<'_> {
         ) {
             Ok(v) => v,
             Err(blocker) => {
-                self.memo.remount_clean_scrollport = None;
+                self.memo_reuse.remount_clean_scrollport = None;
                 return Err((blocker, Some(new_scroll_idx)));
             }
         };
         #[cfg(test)]
         {
-            self.memo.remount_last_interior_visited = interior_visited;
+            self.memo_reuse.remount_last_interior_visited = interior_visited;
         }
         #[cfg(not(test))]
         let _ = interior_visited;
@@ -698,7 +698,7 @@ impl Measurement<'_> {
         propagate_spine_first_baseline(taffy, nodes, new_scroll_idx);
 
         let _ = any_kept;
-        let clean = crate::memo::CleanScrollport {
+        let clean = memo_reuse::CleanScrollport {
             scroll_id: nodes[new_scroll_idx].id,
             scroll_taffy,
             commit: self.commits,

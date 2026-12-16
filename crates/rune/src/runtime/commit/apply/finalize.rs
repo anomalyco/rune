@@ -92,10 +92,10 @@ impl RuntimeCore {
         scratch.old_finder.reset();
         // Drop any staged parked subtree whose outgoing root was already `Exiting` before
         // `retire_removed_nodes` starts new exit transitions.
-        if !self.commit.memo.park_staging.is_empty() {
+        if !self.commit.memo_reuse.park_staging.is_empty() {
             let scene = &self.scene;
             self.commit
-                .memo
+                .memo_reuse
                 .park_staging
                 .retain(|p| !matches!(scene.phase(p.root_id), Some(PresencePhase::Exiting { .. })));
         }
@@ -307,7 +307,8 @@ impl RuntimeCore {
         let had_reused = !memo_reused.is_empty();
         let frozen_texts = (!self.edit.selectable.frozen_texts.is_empty())
             .then_some(&self.edit.selectable.frozen_texts);
-        self.commit.memo.commit_flattened_with_frozen(
+        self.commit.memo.present_len = present_len;
+        self.commit.memo_reuse.commit_flattened_with_frozen(
             &self.tree.nodes,
             present_len,
             memo_flattened,
@@ -316,7 +317,7 @@ impl RuntimeCore {
         );
         let park_now_s = self.memo_cold_clock();
         self.commit
-            .memo
+            .memo_reuse
             .commit_parked(kind == relayout::CommitKind::Rebuild, park_now_s);
         if self.commit.retained.is_active() || kind == relayout::CommitKind::Retained {
             let env_stamp = self.retained_env_stamp();
@@ -361,7 +362,7 @@ impl RuntimeCore {
             self.host.clock_generation_cached = true;
         }
         skip_spans.clear();
-        self.commit.memo.skip_scratch = skip_spans;
+        self.commit.memo_reuse.skip_scratch = skip_spans;
         self.find_app_root();
         self.commit.commit_gen = self.commit.commit_gen.wrapping_add(1);
         match eager_scroll_culls {
@@ -431,7 +432,7 @@ impl RuntimeCore {
         }
         self.text.end_commit();
         self.commit.text_epoch = self.text.text_epoch();
-        self.commit.memo.committed_text_epoch = self.commit.text_epoch;
+        self.commit.memo_reuse.committed_text_epoch = self.commit.text_epoch;
         #[cfg(debug_assertions)]
         if viewport_resized {
             self.warn_resize_overflows();

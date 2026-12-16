@@ -104,6 +104,7 @@ impl RuntimeCore {
         let before = self.text.layout_keys();
         let (mut nodes, mut spare_nodes, mut layout) = (Vec::new(), Vec::new(), LayoutEngine::new());
         let (mut node_index, mut path_ids, mut tables, mut memo) = (NodeIndex::default(), HashMap::default(), types::NodeTables::default(), crate::memo::MemoCache::default());
+        let mut memo_reuse = memo_reuse::MemoReuseCache::default();
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
         let mut recent_virtuals = parked_virtuals::RecentVirtuals::default();
         let mut virtual_items = virtual_items::VirtualItemsState::default();
@@ -158,6 +159,7 @@ impl RuntimeCore {
             path_ids: &mut path_ids,
             tables: &mut tables,
             memo: &mut memo,
+            memo_reuse: &mut memo_reuse,
             next_id: &mut next_id,
             scrolls: &mut scrolls,
             scroll_requests: &scroll_requests,

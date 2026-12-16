@@ -229,7 +229,7 @@ impl Measurement<'_> {
         if let Some(reason) = fallback {
             let (memo, _) = memo_guard.finish();
             drop(view_time);
-            *self.memo = memo;
+            self.restore_memo(memo);
             self.retained.note_fallback(reason);
             return SpliceOutcome::Fallback;
         }
@@ -281,7 +281,7 @@ impl Measurement<'_> {
             if let Err(reason) = win_res {
                 let (memo, _) = memo_guard.finish();
                 drop(view_time);
-                *self.memo = memo;
+                self.restore_memo(memo);
                 if let Some(cp) = self.splice_undo.take() {
                     cp.rollback_measurement(&mut self);
                 }
@@ -292,7 +292,7 @@ impl Measurement<'_> {
 
         let (memo, replayed) = memo_guard.finish();
         drop(view_time);
-        *self.memo = memo;
+        self.restore_memo(memo);
         self.caret_read |= extra_caret_read || replayed.caret;
         self.edr_headroom_read |= extra_edr_read || replayed.edr_headroom;
         for hash in extra_shader_reads.into_iter().chain(replayed.shader_statuses) {
@@ -304,7 +304,7 @@ impl Measurement<'_> {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
 
-        let mut on_spine = std::mem::take(&mut self.memo.remount_spine);
+        let mut on_spine = std::mem::take(&mut self.memo_reuse.remount_spine);
         on_spine.clear();
         on_spine.resize(old_len, false);
         for plan in &plans {
@@ -332,13 +332,13 @@ impl Measurement<'_> {
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
         types::reserve_quarter_octave(&mut nodes, old_len.max(32));
-        let mut pending = std::mem::take(&mut self.memo.pending_scratch);
+        let mut pending = std::mem::take(&mut self.memo_reuse.pending_scratch);
         pending.clear();
-        let mut reused = std::mem::take(&mut self.memo.reused_scratch);
+        let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
         reused.clear();
-        let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
+        let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
         path_buf.clear();
-        let mut old_to_new = std::mem::take(&mut self.memo.remount_old_to_new);
+        let mut old_to_new = std::mem::take(&mut self.memo_reuse.remount_old_to_new);
         old_to_new.clear();
         old_to_new.resize(old_len, u32::MAX);
         let empty_committed = HashMap::default();
@@ -526,11 +526,11 @@ impl Measurement<'_> {
         }
 
         on_spine.clear();
-        self.memo.remount_spine = on_spine;
+        self.memo_reuse.remount_spine = on_spine;
         old_to_new.clear();
-        self.memo.remount_old_to_new = old_to_new;
+        self.memo_reuse.remount_old_to_new = old_to_new;
         path_buf.clear();
-        self.memo.path_scratch = path_buf;
+        self.memo_reuse.path_scratch = path_buf;
 
         taffy.finish_flatten();
         if let Some(reason) = post_flatten_blocker {
@@ -544,8 +544,8 @@ impl Measurement<'_> {
             *self.spare_nodes = nodes;
             pending.clear();
             reused.clear();
-            self.memo.pending_scratch = pending;
-            self.memo.reused_scratch = reused;
+            self.memo_reuse.pending_scratch = pending;
+            self.memo_reuse.reused_scratch = reused;
             *self.layout = taffy;
             if let Some(cp) = self.splice_undo.take() {
                 cp.rollback_measurement(&mut self);
@@ -630,8 +630,8 @@ impl Measurement<'_> {
             *self.spare_nodes = nodes;
             pending.clear();
             reused.clear();
-            self.memo.pending_scratch = pending;
-            self.memo.reused_scratch = reused;
+            self.memo_reuse.pending_scratch = pending;
+            self.memo_reuse.reused_scratch = reused;
             *self.layout = layout;
             if let Some(cp) = self.splice_undo.take() {
                 cp.rollback_measurement(&mut self);

@@ -258,11 +258,6 @@ fn aged_child_cascades_through_younger_cold_parents_but_never_a_live_root() {
         cache.entries.contains_key("live/kid"),
         "live-reachable nested memo never expires"
     );
-    let ids: crate::runtime::HashSet<u64> = cache.entries.values().map(|e| e.built.id).collect();
-    assert!(
-        cache.flattened.keys().all(|id| ids.contains(id)),
-        "no orphaned flattened span"
-    );
     if procwatch::gauges_enabled() {
         // The recount moves the forced `live/kid` (which allocated EntryCold when forced cold)
         // from live to cold; nothing else survives cold.
