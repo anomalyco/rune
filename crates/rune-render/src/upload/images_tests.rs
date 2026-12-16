@@ -299,3 +299,268 @@ fn external_standalone_image_texture_sets_render_attachment_and_plain_view_forma
     );
     assert!(!native.usage().contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT));
 }
+
+#[test]
+fn multi_mip_standalone_sync_then_worker_adoption_preserves_ref_count_and_single_vram_copy() {
+    let _lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let mut images = ImageAtlas::default();
+
+    let cache = rune_image::ImageCache::new(Arc::new(|| {}));
+    let side = rune_image::STANDALONE_IMAGE_THRESHOLD + 64;
+    let img = cache.rgba(side, side, vec![180u8; side as usize * side as usize * 4]);
+    assert_eq!(img.wait(), Ok([side, side]));
+
+    let mip_hi = images.place(img.pixels(), [side as f32, side as f32]).expect("place mip 0");
+    let quarter = (side / 4) as f32;
+    let mip_lo = images.place(img.pixels(), [quarter, quarter]).expect("place lower mip");
+    assert_ne!(mip_hi.page, mip_lo.page, "distinct mip levels must occupy distinct pages");
+    let meta_hi = images.pages[mip_hi.page].standalone_meta().expect("standalone mip 0");
+    let meta_lo = images.pages[mip_lo.page].standalone_meta().expect("standalone lower mip");
+    assert_eq!(meta_hi.source_id, meta_lo.source_id);
+    assert_ne!(meta_hi.mip_level, meta_lo.mip_level);
+    let source_id = meta_hi.source_id;
+
+    renderer.upload_images(&device, &queue, &mut images);
+    let sync_tex = renderer
+        .uploads
+        .block_images
+        .standalone_textures
+        .get(&source_id)
+        .map(|st| {
+            assert_eq!(st.ref_count, 2);
+            st.texture.clone_handle()
+        })
+        .expect("sync standalone texture entry");
+    let expected_bytes = crate::residency::texture_logical_bytes(&sync_tex);
+    assert_eq!(renderer.image_texture_count(), 1);
+    assert_eq!(renderer.image_texture_bytes(), expected_bytes);
+
+    let key = crate::DeviceKey::next();
+    renderer.set_device_key(key);
+    let lost = Arc::new(AtomicBool::new(false));
+    let _guard = crate::upload::worker::ImageUploadGuard::register(&device, &queue, key, lost);
+    let dev_key = key.as_u64();
+    img.warm();
+    let deadline = rune_core::time::now() + std::time::Duration::from_secs(5);
+    while !img.is_resident_on(dev_key) {
+        assert!(
+            rune_core::time::now() < deadline,
+            "warmed standalone image must publish a worker texture handle"
+        );
+        std::thread::yield_now();
+    }
+    assert!(images.page_gpu_handle(mip_hi.page, dev_key).is_some());
+
+    let mut dropped_or_replaced = false;
+    let retry = renderer.upload_standalone_page(
+        &device,
+        &queue,
+        &mut images,
+        mip_hi.page,
+        meta_hi,
+        Some(dev_key),
+        false,
+        &mut dropped_or_replaced,
+    );
+    assert!(!retry);
+    assert!(!dropped_or_replaced);
+
+    let st = renderer
+        .uploads
+        .block_images
+        .standalone_textures
+        .get(&source_id)
+        .expect("shared standalone entry preserved");
+    assert_eq!(st.ref_count, 2);
+    assert!(st.texture.as_ref() == &sync_tex, "live covering sync texture must be kept");
+    assert!(renderer.images[mip_hi.page].as_ref().is_some_and(|(t, _)| t.as_ref() == &sync_tex));
+    assert!(renderer.images[mip_lo.page].as_ref().is_some_and(|(t, _)| t.as_ref() == &sync_tex));
+    assert_eq!(renderer.image_texture_count(), 1);
+    assert_eq!(renderer.image_texture_bytes(), expected_bytes);
+
+    assert!(renderer.unbind_image_page(mip_hi.page));
+    assert_eq!(
+        renderer.uploads.block_images.standalone_textures.get(&source_id).map(|e| e.ref_count),
+        Some(1)
+    );
+    assert!(renderer.unbind_image_page(mip_lo.page));
+    assert!(!renderer.uploads.block_images.standalone_textures.contains_key(&source_id));
+    assert_eq!(renderer.image_texture_count(), 0);
+}
+
+#[test]
+fn standalone_generation_reload_unbinds_stale_sibling_mip_immediately() {
+    let _lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let mut images = ImageAtlas::default();
+
+    let cache = rune_image::ImageCache::new(Arc::new(|| {}));
+    let side = rune_image::STANDALONE_IMAGE_THRESHOLD + 64;
+    let img = cache.rgba(side, side, vec![120u8; side as usize * side as usize * 4]);
+    assert_eq!(img.wait(), Ok([side, side]));
+
+    let mip_hi = images.place(img.pixels(), [side as f32, side as f32]).expect("place mip 0");
+    let quarter = (side / 4) as f32;
+    let mip_lo = images.place(img.pixels(), [quarter, quarter]).expect("place lower mip");
+    assert_ne!(mip_hi.page, mip_lo.page);
+    let meta_hi = images.pages[mip_hi.page].standalone_meta().expect("standalone mip 0");
+    let source_id = meta_hi.source_id;
+
+    renderer.upload_images(&device, &queue, &mut images);
+    let gen1_tex = renderer
+        .uploads
+        .block_images
+        .standalone_textures
+        .get(&source_id)
+        .expect("gen 1 entry")
+        .texture
+        .clone_handle();
+    assert_eq!(
+        renderer.uploads.block_images.standalone_textures.get(&source_id).map(|e| e.ref_count),
+        Some(2)
+    );
+
+    let mut reloaded_meta = meta_hi;
+    reloaded_meta.generation = meta_hi.generation + 1;
+    let mut dropped_or_replaced = false;
+    let retry = renderer.upload_standalone_page(
+        &device,
+        &queue,
+        &mut images,
+        mip_hi.page,
+        reloaded_meta,
+        None,
+        false,
+        &mut dropped_or_replaced,
+    );
+    assert!(!retry);
+    assert!(dropped_or_replaced);
+
+    assert!(renderer.images[mip_lo.page].is_none(), "stale sibling mip must be unbound immediately");
+    assert!(renderer.uploads.block_images.keys[mip_lo.page].is_none());
+    assert!(renderer.uploads.block_images.page_kinds[mip_lo.page].is_none());
+
+    let st = renderer
+        .uploads
+        .block_images
+        .standalone_textures
+        .get(&source_id)
+        .expect("gen 2 entry");
+    assert_eq!(st.generation, reloaded_meta.generation);
+    assert_eq!(st.ref_count, 1);
+    assert!(st.texture.as_ref() != &gen1_tex, "generation reload must install a fresh texture");
+    assert!(
+        renderer.images[mip_hi.page]
+            .as_ref()
+            .is_some_and(|(t, _)| t.as_ref() == st.texture.as_ref())
+    );
+    assert_eq!(renderer.image_texture_count(), 1);
+}
+
+#[test]
+fn oversized_unmapped_mip_request_leaves_zero_orphan_standalone_textures() {
+    let _lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let mut images = ImageAtlas::default();
+
+    let cache = rune_image::ImageCache::new(Arc::new(|| {}));
+    let side = rune_image::STANDALONE_IMAGE_THRESHOLD + 64;
+    let img = cache.rgba(side, side, vec![90u8; side as usize * side as usize * 4]);
+    assert_eq!(img.wait(), Ok([side, side]));
+
+    let placed = images.place(img.pixels(), [side as f32, side as f32]).expect("place standalone");
+    let mut meta = images.pages[placed.page].standalone_meta().expect("standalone meta");
+    let source_id = meta.source_id;
+    super::super::hooks::sync_image_page_vectors(&mut renderer, images.pages.len());
+
+    meta.mip_level = meta.mip_count + 4;
+    let mut dropped_or_replaced = false;
+    let retry = renderer.upload_standalone_page(
+        &device,
+        &queue,
+        &mut images,
+        placed.page,
+        meta,
+        None,
+        true,
+        &mut dropped_or_replaced,
+    );
+    assert!(!retry);
+    assert!(renderer.images[placed.page].is_none());
+    assert!(
+        !renderer.uploads.block_images.standalone_textures.contains_key(&source_id),
+        "unmapped mip request must not insert a ref_count == 0 orphan entry"
+    );
+    assert_eq!(renderer.image_texture_count(), 0);
+
+    let probe = Renderer::standalone_image_texture(
+        &device,
+        rune_gpu::TextureFormat::Rgba8UnormSrgb,
+        16,
+        16,
+        2,
+    );
+    assert!(
+        renderer
+            .ensure_shared_standalone_entry(
+                &device,
+                &images,
+                placed.page,
+                source_id,
+                0,
+                probe.clone(),
+                1,
+                0,
+                rune_gpu::TextureFormat::Rgba8UnormSrgb,
+                0,
+                0,
+                &mut dropped_or_replaced,
+            )
+            .is_none()
+    );
+    assert!(
+        renderer
+            .ensure_shared_standalone_entry(
+                &device,
+                &images,
+                placed.page,
+                source_id,
+                u32::MAX,
+                probe.clone(),
+                1,
+                0,
+                rune_gpu::TextureFormat::Rgba8UnormSrgb,
+                u32::MAX,
+                2,
+                &mut dropped_or_replaced,
+            )
+            .is_none()
+    );
+    assert!(renderer.uploads.block_images.standalone_textures.is_empty());
+
+    renderer.clear_images();
+    renderer.uploads.block_images.standalone_textures.insert(
+        source_id,
+        super::super::compressed::BlockGpuTexture {
+            texture: probe.into(),
+            generation: 1,
+            alloc_id: 0,
+            format: rune_gpu::TextureFormat::Rgba8UnormSrgb,
+            base_mip: 0,
+            mip_count: 2,
+            ref_count: 0,
+        },
+    );
+    assert!(renderer.prune_images(&ImageAtlas::default()));
+    assert!(renderer.uploads.block_images.standalone_textures.is_empty());
+}
