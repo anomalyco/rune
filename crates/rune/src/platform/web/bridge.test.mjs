@@ -12932,3 +12932,51 @@ test('forwardPointerToCanvas preserves src.timeStamp when forwarding touches fro
         bridge.destroy(h);
     }
 });
+
+test('sync wires autocapitalize and autocorrect overrides, preserves defaults, and clamps secure fields', () => {
+    const { h } = setup();
+    try {
+        // Empty overrides preserve InputMode::Text defaults on <textarea>.
+        bridge.sync(h, 'plain', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.field, h.textarea);
+        assert.equal(h.textarea.getAttribute('autocapitalize'), 'sentences');
+        assert.equal(h.textarea.getAttribute('autocorrect'), 'on');
+        assert.equal(h.textarea.spellcheck, true);
+
+        // Explicit autocapitalize overrides keep autocorrect heuristic intact when empty.
+        for (const mode of ['none', 'words', 'sentences', 'characters']) {
+            bridge.sync(h, 'plain', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, '', mode, '');
+            assert.equal(h.textarea.getAttribute('autocapitalize'), mode);
+            assert.equal(h.textarea.getAttribute('autocorrect'), 'on');
+            assert.equal(h.textarea.spellcheck, true);
+        }
+
+        // Explicit autocorrect="off" disables autocorrect and spellcheck without changing autocapitalize heuristic.
+        bridge.sync(h, 'plain', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, '', '', 'off');
+        assert.equal(h.textarea.getAttribute('autocapitalize'), 'sentences');
+        assert.equal(h.textarea.getAttribute('autocorrect'), 'off');
+        assert.equal(h.textarea.spellcheck, false);
+
+        // Explicit overrides on single-line semantic <input> override email/search heuristics.
+        bridge.sync(h, 'email', '', 0, 0, 0, false, true, 'email', 'email', '', false, '', '', '', false, '', 'words', 'on');
+        assert.equal(h.field, h.input);
+        assert.equal(h.input.getAttribute('autocapitalize'), 'words');
+        assert.equal(h.input.getAttribute('autocorrect'), 'on');
+        assert.equal(h.input.spellcheck, true);
+
+        // Clearing overrides restores email heuristics.
+        bridge.sync(h, 'email', '', 0, 0, 0, false, true, 'email', 'email', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.input.getAttribute('autocapitalize'), 'none');
+        assert.equal(h.input.getAttribute('autocorrect'), 'off');
+        assert.equal(h.input.spellcheck, false);
+
+        // Secure password fields stay clamped regardless of explicit overrides.
+        bridge.sync(h, 'pw', '', 0, 0, 0, true, true, 'text', 'current-password', '', false, '', '', '', false, '', 'characters', 'on');
+        assert.equal(h.field, h.password);
+        assert.equal(h.password.getAttribute('autocapitalize'), 'off');
+        assert.equal(h.password.getAttribute('autocorrect'), 'off');
+        assert.equal(h.password.spellcheck, false);
+    } finally {
+        bridge.destroy(h);
+    }
+});

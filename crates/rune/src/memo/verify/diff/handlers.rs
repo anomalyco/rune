@@ -194,6 +194,8 @@ pub(super) fn diff_input(
         || ia.input_mode != ib.input_mode
         || ia.enter_key_hint != ib.enter_key_hint
         || ia.autofill != ib.autofill
+        || ia.autocapitalize != ib.autocapitalize
+        || ia.autocorrect != ib.autocorrect
     {
         return Some(diff(path, "input", None));
     }

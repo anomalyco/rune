@@ -24,6 +24,8 @@ pub(crate) mod traits;
 pub(crate) mod undo;
 
 #[cfg(test)]
+mod autocap_tests;
+#[cfg(test)]
 mod autofill_tests;
 #[cfg(test)]
 mod geometry_tests;

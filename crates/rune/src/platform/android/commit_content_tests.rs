@@ -212,7 +212,8 @@ fn payload_validation_enforces_size_cap_container_headers_and_link_sanitization(
 
 #[test]
 fn editor_config_clamps_accepts_content_false_on_secure_fields() {
-    let plain = editor_config_with_content(InputMode::Text, false, false, None, true).unwrap();
+    let plain =
+        editor_config_with_content(InputMode::Text, false, false, None, true, None, None).unwrap();
     assert!(plain.accepts_content);
 
     for mode in [
@@ -221,7 +222,8 @@ fn editor_config_clamps_accepts_content_false_on_secure_fields() {
         InputMode::Numeric,
         InputMode::Decimal,
     ] {
-        let secure = editor_config_with_content(mode, true, true, None, true).unwrap();
+        let secure =
+            editor_config_with_content(mode, true, true, None, true, None, None).unwrap();
         assert!(
             !secure.accepts_content,
             "secure {mode:?} field must never advertise contentMimeTypes"
@@ -229,7 +231,7 @@ fn editor_config_clamps_accepts_content_false_on_secure_fields() {
     }
 
     assert_eq!(
-        editor_config_with_content(InputMode::None, false, false, None, true),
+        editor_config_with_content(InputMode::None, false, false, None, true, None, None),
         None
     );
 }

@@ -5,7 +5,7 @@
 //! off-device.
 
 use crate::runtime::RuntimeCore;
-use crate::{Autofill, InputMode};
+use crate::{Autocapitalize, Autofill, InputMode};
 
 // Android `android.text.InputType` constants.
 pub(crate) const TYPE_CLASS_TEXT: i32 = 0x0000_0001;
@@ -14,7 +14,12 @@ pub(crate) const TYPE_CLASS_PHONE: i32 = 0x0000_0003;
 pub(crate) const TYPE_TEXT_VARIATION_URI: i32 = 0x0000_0010;
 pub(crate) const TYPE_TEXT_VARIATION_EMAIL_ADDRESS: i32 = 0x0000_0020;
 pub(crate) const TYPE_TEXT_VARIATION_PASSWORD: i32 = 0x0000_0080;
+pub(crate) const TYPE_TEXT_FLAG_CAP_CHARACTERS: i32 = 0x0000_1000;
+pub(crate) const TYPE_TEXT_FLAG_CAP_WORDS: i32 = 0x0000_2000;
+pub(crate) const TYPE_TEXT_FLAG_CAP_SENTENCES: i32 = 0x0000_4000;
+pub(crate) const TYPE_TEXT_FLAG_AUTO_CORRECT: i32 = 0x0000_8000;
 pub(crate) const TYPE_TEXT_FLAG_MULTI_LINE: i32 = 0x0002_0000;
+pub(crate) const TYPE_TEXT_FLAG_NO_SUGGESTIONS: i32 = 0x0008_0000;
 pub(crate) const TYPE_NUMBER_VARIATION_PASSWORD: i32 = 0x0000_0010;
 pub(crate) const TYPE_NUMBER_FLAG_DECIMAL: i32 = 0x0000_2000;
 
@@ -129,7 +134,7 @@ pub(crate) const fn editor_config(
     secure: bool,
     autofill: Option<Autofill>,
 ) -> Option<EditorConfig> {
-    editor_config_with_content(mode, single_line, secure, autofill, false)
+    editor_config_with_content(mode, single_line, secure, autofill, false, None, None)
 }
 
 /// Maps Rune's `InputMode`, `single_line`, `El::secure`, `El::autofill`, and rich-content
@@ -141,12 +146,14 @@ pub(crate) const fn editor_config_with_content(
     secure: bool,
     autofill: Option<Autofill>,
     accepts_content: bool,
+    autocapitalize: Option<Autocapitalize>,
+    autocorrect: Option<bool>,
 ) -> Option<EditorConfig> {
     if matches!(mode, InputMode::None) {
         return None;
     }
 
-    let input_type = if secure {
+    let mut input_type = if secure {
         match mode {
             InputMode::Numeric => TYPE_CLASS_NUMBER | TYPE_NUMBER_VARIATION_PASSWORD,
             InputMode::Decimal => {
@@ -185,6 +192,31 @@ pub(crate) const fn editor_config_with_content(
         }
     };
 
+    // Apply text-class flags only to non-secure `TYPE_CLASS_TEXT` fields: `TYPE_TEXT_FLAG_CAP_*`
+    // overlaps `TYPE_NUMBER_FLAG_SIGNED` (0x1000) and `TYPE_NUMBER_FLAG_DECIMAL` (0x2000).
+    if !secure && (input_type & 0x0f) == TYPE_CLASS_TEXT {
+        if let Some(cap) = autocapitalize {
+            input_type &= !(TYPE_TEXT_FLAG_CAP_CHARACTERS
+                | TYPE_TEXT_FLAG_CAP_WORDS
+                | TYPE_TEXT_FLAG_CAP_SENTENCES);
+            input_type |= match cap {
+                Autocapitalize::None => 0,
+                Autocapitalize::Characters => TYPE_TEXT_FLAG_CAP_CHARACTERS,
+                Autocapitalize::Words => TYPE_TEXT_FLAG_CAP_WORDS,
+                Autocapitalize::Sentences => TYPE_TEXT_FLAG_CAP_SENTENCES,
+            };
+        }
+        if let Some(correct) = autocorrect {
+            if correct {
+                input_type =
+                    (input_type & !TYPE_TEXT_FLAG_NO_SUGGESTIONS) | TYPE_TEXT_FLAG_AUTO_CORRECT;
+            } else {
+                input_type =
+                    (input_type & !TYPE_TEXT_FLAG_AUTO_CORRECT) | TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            }
+        }
+    }
+
     let mut ime_options = IME_FLAG_NO_EXTRACT_UI | IME_FLAG_NO_FULLSCREEN;
     if secure {
         ime_options |= IME_FLAG_NO_PERSONALIZED_LEARNING;
@@ -213,6 +245,8 @@ pub(crate) fn active_editor_config(rt: &RuntimeCore) -> Option<EditorConfig> {
             secure,
             rt.focused_editable_autofill(),
             rt.focused_editable_accepts_content(),
+            rt.focused_editable_autocapitalize(),
+            rt.focused_editable_autocorrect(),
         );
     }
     rt.ime_area.map(|_| {

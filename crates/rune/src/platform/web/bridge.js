@@ -367,7 +367,7 @@ function applyEnterKeyHint(field, mode, secure, hint) {
     else field.removeAttribute('enterkeyhint');
 }
 
-function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = '') {
+function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = '', autocapitalize = '', autocorrect = '') {
     const mode = inputMode || 'text';
     const af = autofill || '';
     const hint = enterKeyHint || '';
@@ -392,12 +392,14 @@ function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = 
         if (name) { field.name = name; field.setAttribute('name', name); }
         else { field.name = ''; field.removeAttribute('name'); }
     }
-    const noCorrect = NO_AUTOCORRECT_MODES.has(mode) || NO_AUTOCORRECT_AUTOFILL.has(af);
-    const autoCap = noCorrect || mode === 'search'
+    const heuristicNoCorrect = NO_AUTOCORRECT_MODES.has(mode) || NO_AUTOCORRECT_AUTOFILL.has(af);
+    const heuristicAutoCap = heuristicNoCorrect || mode === 'search'
         ? 'none'
         : WORDS_AUTOCAP_AUTOFILL.has(af)
         ? 'words'
         : 'sentences';
+    const autoCap = autocapitalize || heuristicAutoCap;
+    const noCorrect = autocorrect === 'off' ? true : autocorrect === 'on' ? false : heuristicNoCorrect;
     field.setAttribute('autocapitalize', autoCap);
     field.setAttribute('autocorrect', noCorrect ? 'off' : 'on');
     field.spellcheck = !noCorrect;
@@ -545,7 +547,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         document.body.append(a11y);
     }
     const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
-        inputMode: 'text', enterKeyHint: '', autofill: '', peerKey: '', peerSecure: false,
+        inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, copyText: '', composing: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
@@ -2622,7 +2624,7 @@ export function sync(
     h, key, text, base, anchor, focus, secure,
     singleLine = false, inputMode = 'text', autofill = '',
     peerKey = '', peerSecure = false, peerAutofill = '', peerType = '', testId = '',
-    appIme = false, enterKeyHint = '',
+    appIme = false, enterKeyHint = '', autocapitalize = '', autocorrect = '',
 ) {
     const wantAppIme = !key && !!appIme;
     if (h.composing && ((key && key === h.key) || (wantAppIme && h.appIme))) return;
@@ -2641,9 +2643,11 @@ export function sync(
     const mode = wantAppIme ? 'text' : (inputMode || 'text');
     const af = wantAppIme ? '' : (autofill || '');
     const hint = wantAppIme ? '' : (enterKeyHint || '');
+    const autoCap = wantAppIme ? '' : (autocapitalize || '');
+    const autoCorr = wantAppIme ? '' : (autocorrect || '');
     const useInput = !secure && !wantAppIme && !!singleLine && (mode !== 'text' || af !== '');
     h.key = key; h.appIme = wantAppIme; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs;
-    h.inputMode = mode; h.enterKeyHint = hint; h.autofill = af;
+    h.inputMode = mode; h.enterKeyHint = hint; h.autofill = af; h.autocapitalize = autoCap; h.autocorrect = autoCorr;
     h.peerKey = key ? (peerKey || '') : '';
     h.peerSecure = key ? !!peerSecure : false;
     h.password.value = '';
@@ -2722,7 +2726,7 @@ export function sync(
         } else if (h.field.getAttribute(h.testIdAttr) !== null) {
             h.field.removeAttribute(h.testIdAttr);
         }
-        applyInputSemantics(h.field, mode, af, secure, hint);
+        applyInputSemantics(h.field, mode, af, secure, hint, autoCap, autoCorr);
         if (h.field === h.textarea) {
             if (h.textarea.value !== dom) h.textarea.value = dom;
             h.input.value = '';
@@ -7062,7 +7066,7 @@ export function destroy(h) {
     h.syntheticGestureWheel = false;
     cancelA11y(h);
     for (const remove of h.listeners) remove();
-    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.selection = null; h.enterKeyHint = ''; h.compositionPending = false; h.compositionJustEnded = false; h.peerKey = ''; h.peerSecure = false;
+    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.selection = null; h.enterKeyHint = ''; h.autocapitalize = ''; h.autocorrect = ''; h.compositionPending = false; h.compositionJustEnded = false; h.peerKey = ''; h.peerSecure = false;
     h.a11yNodes.clear();
     h.a11yByPath.clear();
     h.mirrorSel = false;
