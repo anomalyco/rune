@@ -70,7 +70,7 @@ pub fn dump(rec: &Recording, filter: &str, from: usize, to: usize) -> String {
         .map(|s| s.path.as_str())
         .filter(|p| p.contains(filter))
         .collect();
-    vp_paths.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut vp_paths, |a, b| a < b);
     vp_paths.dedup();
     for vp in vp_paths {
         writeln!(out, "viewport {vp}").ok();

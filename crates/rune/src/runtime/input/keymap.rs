@@ -514,7 +514,7 @@ impl RuntimeCore {
                 }
             }
         }
-        available_actions.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut available_actions, |a, b| a < b);
         available_actions.dedup();
         Some(Rc::new(KeymapSnapshot {
             context,

@@ -108,7 +108,7 @@ pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
     }
     let mut cells = out.into_inner().unwrap();
     // Each index comes from `enumerate` once, so the unstable sort yields the same order.
-    cells.sort_unstable_by_key(|c| c.0);
+    rune_core::sort::small_sort_unstable_by(&mut cells, |a, b| a.0 < b.0);
     cells.into_iter().map(|c| c.1).collect()
 }
 
@@ -236,7 +236,7 @@ fn report_with(cells: &[Cell], rows: &[AllowRow], list_allowed: bool, whole: boo
     }
     let frames: usize = cells.iter().map(|c| c.frames).sum();
     let summary = format!("motion gate: {} cells, {frames} frames, {failing} findings ({allowed_n} allowed, {} unused allow rows) in {secs:.1} s\n", cells.len(), unused.len());
-    failed_kinds.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut failed_kinds, |a, b| a < b);
     failed_kinds.dedup();
     for r in RULES.iter().filter(|r| failed_kinds.contains(&r.kind)) {
         writeln!(text, "  {}: {} ({})", r.kind, r.means, r.threshold).ok();

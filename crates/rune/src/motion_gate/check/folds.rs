@@ -303,7 +303,7 @@ fn watched_for_finish_snap(rec: &Recording, loops: &HashSet<usize>) -> Vec<usize
         }
     }
     let mut sorted: Vec<usize> = ids.into_iter().collect();
-    sorted.sort_unstable();
+    rune_core::sort::sort_usize(&mut sorted);
     sorted
 }
 

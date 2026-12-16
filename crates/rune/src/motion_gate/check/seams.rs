@@ -18,7 +18,9 @@ fn count_glyph_lines(t: &Track, k: usize) -> Option<usize> {
         return None;
     }
     let mut ys: Vec<f32> = origins.iter().map(|o| o[1]).collect();
-    ys.sort_unstable_by(f32::total_cmp);
+    rune_core::sort::small_sort_unstable_by(&mut ys, |a, b| {
+        rune_core::sort::f32_sort_key(*a) < rune_core::sort::f32_sort_key(*b)
+    });
     let mut lines = 1usize;
     let mut last_y = ys[0];
     for &y in &ys[1..] {

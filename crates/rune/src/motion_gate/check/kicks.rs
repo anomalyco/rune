@@ -89,7 +89,11 @@ pub(super) fn kicks(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
         }
         n
     };
-    hits.sort_by_key(|(i, f)| (depth(*i), f.frame));
+    // Break `(depth, frame)` ties by track index `a.0`, which strictly increases in insertion
+    // order (`enumerate` with `break`), preserving stability without narrowing `usize` keys.
+    rune_core::sort::small_sort_unstable_by(&mut hits, |a, b| {
+        (depth(a.0), a.1.frame, a.0) < (depth(b.0), b.1.frame, b.0)
+    });
     for (i, f) in hits {
         let up = family(i);
         let near = |&(j, k): &(usize, usize)| k.abs_diff(f.frame) <= window && (up.contains(&j) || tr[j].parent.is_some_and(|p| up.contains(&p)));

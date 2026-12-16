@@ -252,9 +252,9 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     };
     let paired = handovers::check(rec, &mut out);
     let mut left: HashMap<usize, Vec<(usize, Snap)>> = HashMap::new(); // frame → (track, last state) of pop-outs
-    let mut ks: Vec<&usize> = deaths.keys().collect();
-    ks.sort_unstable();
-    for &k in ks {
+    let mut ks: Vec<usize> = deaths.keys().copied().collect();
+    rune_core::sort::sort_usize(&mut ks);
+    for k in ks {
         for i in outermost(&deaths[&k]) {
             if paired.deaths.contains(&(k, i)) { continue; }
             let Some(last) = tr[i].at(k - 1).copied() else { continue };
@@ -280,9 +280,9 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             }
         }
     }
-    let mut ks: Vec<&usize> = births.keys().collect();
-    ks.sort_unstable();
-    for &k in ks {
+    let mut ks: Vec<usize> = births.keys().copied().collect();
+    rune_core::sort::sort_usize(&mut ks);
+    for k in ks {
         for i in outermost(&births[&k]) {
             if paired.births.contains(&(k, i)) { continue; }
             let t = &tr[i];
@@ -593,7 +593,15 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         };
         out.push(Finding { kind: "invariant", element: short(element), frame: *frame, detail });
     }
-    out.sort_by_key(|f| (f.frame, f.kind));
+    if out.len() > 1 && !out.is_sorted_by_key(|f| (f.frame, f.kind)) {
+        // Pair with the original index so `(frame, kind)` (> 64 bits) stays stable without
+        // pulling in `driftsort`.
+        let mut indexed: Vec<(usize, Finding)> = out.into_iter().enumerate().collect();
+        rune_core::sort::small_sort_unstable_by(&mut indexed, |a, b| {
+            (a.1.frame, a.1.kind, a.0) < (b.1.frame, b.1.kind, b.0)
+        });
+        out = indexed.into_iter().map(|(_, f)| f).collect();
+    }
     out
 }
 

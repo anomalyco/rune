@@ -221,7 +221,9 @@ fn check_frame_deadline(rec: &Recording, out: &mut Vec<Finding>) {
     }
 
     let mut sorted: Vec<f32> = active.iter().map(|&(_, ms)| ms).collect();
-    sorted.sort_unstable_by(f32::total_cmp);
+    rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| {
+        rune_core::sort::f32_sort_key(*a) < rune_core::sort::f32_sort_key(*b)
+    });
     let p50 = sorted[sorted.len() / 2];
     let p99_idx = ((0.99 * sorted.len() as f64).floor() as usize).min(sorted.len() - 1);
     let p99 = sorted[p99_idx];
