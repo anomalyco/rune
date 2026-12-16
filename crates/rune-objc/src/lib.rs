@@ -1,11 +1,20 @@
-//! Zero-dependency, minimal Objective-C runtime, Clang block ABI, and
-//! CoreFoundation bindings for Apple targets.
+//! Zero-dependency, minimal Objective-C runtime, Clang block ABI,
+//! CoreFoundation, and opt-in Apple graphics/GPU bindings (`CoreGraphics`,
+//! `IOSurface`, `QuartzCore`, `Metal`) for Apple targets.
 //!
 //! On non-Apple targets and `wasm32`, this crate compiles to an empty
-//! `#![no_std]` crate. On 64-bit Apple targets (`aarch64` and `x86_64`), it
-//! links only the system `objc` dynamic library and the `CoreFoundation`
-//! framework (plus `libSystem`, already linked by `std`, for the Clang block
-//! runtime symbols).
+//! `#![no_std]` crate. On 64-bit Apple targets (`aarch64` and `x86_64`), the
+//! default feature set links only the system `objc` dynamic library and the
+//! `CoreFoundation` framework (plus `libSystem`, already linked by `std`, for
+//! the Clang block runtime symbols).
+//!
+//! Optional additive features link their corresponding Apple framework only
+//! when enabled:
+//!
+//! - `core-graphics`: links `CoreGraphics` and exposes [`core_graphics`].
+//! - `io-surface`: links `IOSurface` and exposes [`io_surface`].
+//! - `quartz-core`: links `QuartzCore` and exposes [`quartz_core`].
+//! - `metal`: links `Metal` and exposes [`metal`].
 
 #![cfg_attr(
     not(all(target_vendor = "apple", not(target_family = "wasm"))),
@@ -20,12 +29,49 @@
     allow(unsafe_code)
 )]
 
+#[cfg(all(
+    target_vendor = "apple",
+    not(target_family = "wasm"),
+    any(
+        feature = "core-graphics",
+        feature = "io-surface",
+        feature = "quartz-core",
+        feature = "metal",
+    )
+))]
+#[macro_use]
+mod macros;
+
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub mod block;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub mod cf;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub mod class_builder;
+#[cfg(all(
+    target_vendor = "apple",
+    not(target_family = "wasm"),
+    feature = "core-graphics"
+))]
+pub mod core_graphics;
+#[cfg(all(
+    target_vendor = "apple",
+    not(target_family = "wasm"),
+    feature = "io-surface"
+))]
+pub mod io_surface;
+#[cfg(all(
+    target_vendor = "apple",
+    not(target_family = "wasm"),
+    feature = "metal"
+))]
+pub mod metal;
+#[cfg(all(
+    target_vendor = "apple",
+    not(target_family = "wasm"),
+    feature = "quartz-core"
+))]
+pub mod quartz_core;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub mod retained;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]

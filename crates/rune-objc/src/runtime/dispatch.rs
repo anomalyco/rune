@@ -8,6 +8,8 @@ use core::ptr::{self, NonNull};
 use crate::cf::NSString;
 use crate::retained::Retained;
 
+#[cfg(any(feature = "quartz-core", feature = "metal"))]
+use super::RefType;
 use super::{AnyObject, Class, Imp, Sel, msg_send_fn, msg_send_super_fn, objc_super};
 
 mod sealed {
@@ -150,6 +152,39 @@ unsafe impl Receiver for &NSString {
     #[inline]
     fn as_receiver_ptr(self) -> *mut AnyObject {
         self.as_objc_ptr().cast_mut()
+    }
+}
+
+/// Crate-internal marker for concrete opaque Objective-C object wrappers
+/// accepted directly by reference in [`crate::msg_send!`].
+///
+/// # Safety
+///
+/// Implementors must represent valid Objective-C object instances (never
+/// `AnyObject`, `Class`, `Retained<T>`, or `NSString`) whose pointer is
+/// ABI-compatible with `*mut AnyObject`.
+#[cfg(any(feature = "quartz-core", feature = "metal"))]
+pub(crate) unsafe trait ObjcObject: RefType {}
+
+#[cfg(any(feature = "quartz-core", feature = "metal"))]
+impl<T: ObjcObject> sealed::Sealed for &T {}
+#[cfg(any(feature = "quartz-core", feature = "metal"))]
+// SAFETY: Shared reference to a live concrete Objective-C object wrapper.
+unsafe impl<T: ObjcObject> Receiver for &T {
+    #[inline]
+    fn as_receiver_ptr(self) -> *mut AnyObject {
+        ptr::from_ref(self).cast_mut().cast()
+    }
+}
+
+#[cfg(any(feature = "quartz-core", feature = "metal"))]
+impl<T: ObjcObject> sealed::Sealed for &mut T {}
+#[cfg(any(feature = "quartz-core", feature = "metal"))]
+// SAFETY: Exclusive reference to a live concrete Objective-C object wrapper.
+unsafe impl<T: ObjcObject> Receiver for &mut T {
+    #[inline]
+    fn as_receiver_ptr(self) -> *mut AnyObject {
+        ptr::from_mut(self).cast()
     }
 }
 
