@@ -175,6 +175,17 @@ pub(super) fn check_member_ty(
     }
     match cur {
         Type::Struct(sn) => {
+            if let Some(elem) = match sn.as_str() {
+                "__atomic_compare_exchange_result<u32>" => Some(Scalar::U32),
+                "__atomic_compare_exchange_result<i32>" => Some(Scalar::I32),
+                _ => None,
+            } {
+                return match field {
+                    "old_value" => Ok(Type::Scalar(elem)),
+                    "exchanged" => Ok(Type::Scalar(Scalar::Bool)),
+                    _ => Err(WgslError::at(span, format!("unknown field '{field}' on struct '{sn}'"))),
+                };
+            }
             let sl = ctx.structs.get(sn).ok_or_else(|| {
                 WgslError::at(span, format!("unknown struct '{sn}'"))
             })?;

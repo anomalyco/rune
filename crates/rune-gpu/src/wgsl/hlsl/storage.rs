@@ -1,0 +1,339 @@
+//! HLSL SM 5.1 lowering for WGSL `var<storage>` buffers mapped to DX12 raw
+//! `ByteAddressBuffer` / `RWByteAddressBuffer` views.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+use super::HlslWriter;
+use super::helpers::{
+    assign_to_bin_op, collect_hlsl_buffer_structs, hlsl_ident, hlsl_type_from_resolved,
+    is_abstract_literal,
+};
+use crate::wgsl::ast::{AccessMode, AssignOp, Expr, UnOp};
+use crate::wgsl::check::{Scalar, Type};
+
+/// Strips leading address-of (`&`) operators from a place expression.
+pub(super) fn unwrap_addr_of(mut expr: &Expr) -> &Expr {
+    while let Expr::Unary { op: UnOp::AddrOf, expr: inner } = expr {
+        expr = inner;
+    }
+    expr
+}
+
+pub(super) fn raw_load_expr(buf_expr: &str, off_expr: &str, ty: &Type, is_rw: bool) -> String {
+    match ty {
+        Type::Scalar(Scalar::U32) | Type::Atomic(Scalar::U32) => {
+            format!("{buf_expr}.Load({off_expr})")
+        }
+        Type::Scalar(Scalar::I32) | Type::Atomic(Scalar::I32) => {
+            format!("asint({buf_expr}.Load({off_expr}))")
+        }
+        Type::Scalar(Scalar::F32) => format!("asfloat({buf_expr}.Load({off_expr}))"),
+        Type::Vec(n, Scalar::U32) => format!("{buf_expr}.Load{n}({off_expr})"),
+        Type::Vec(n, Scalar::I32) => format!("asint({buf_expr}.Load{n}({off_expr}))"),
+        Type::Vec(n, Scalar::F32) => format!("asfloat({buf_expr}.Load{n}({off_expr}))"),
+        Type::Mat(c, r, Scalar::F32) => {
+            let col_stride = if *r == 2 { 8u32 } else { 16u32 };
+            let cols: Vec<String> = (0..*c)
+                .map(|i| {
+                    format!(
+                        "asfloat({buf_expr}.Load{r}(({off_expr}) + {}u))",
+                        u32::from(i) * col_stride
+                    )
+                })
+                .collect();
+            format!("float{c}x{r}({})", cols.join(", "))
+        }
+        Type::Struct(sn) => {
+            let tag = if is_rw { "rw" } else { "ro" };
+            format!("_rune_load_{tag}_{sn}({buf_expr}, {off_expr})")
+        }
+        _ => format!("{buf_expr}.Load({off_expr})"),
+    }
+}
+
+pub(super) fn raw_store_stmt(buf_expr: &str, off_expr: &str, ty: &Type, val: &str) -> String {
+    match ty {
+        Type::Scalar(Scalar::U32) | Type::Atomic(Scalar::U32) => {
+            format!("{buf_expr}.Store({off_expr}, (uint)({val}))")
+        }
+        Type::Scalar(Scalar::I32 | Scalar::F32) | Type::Atomic(Scalar::I32) => {
+            format!("{buf_expr}.Store({off_expr}, asuint({val}))")
+        }
+        Type::Vec(n, Scalar::U32) => format!("{buf_expr}.Store{n}({off_expr}, {val})"),
+        Type::Vec(n, Scalar::I32 | Scalar::F32) => {
+            format!("{buf_expr}.Store{n}({off_expr}, asuint({val}))")
+        }
+        Type::Mat(c, r, Scalar::F32) => {
+            format!("_rune_store_mat{c}x{r}({buf_expr}, {off_expr}, {val})")
+        }
+        Type::Struct(sn) => format!("_rune_store_{sn}({buf_expr}, {off_expr}, {val})"),
+        _ => format!("{buf_expr}.Store({off_expr}, asuint({val}))"),
+    }
+}
+
+impl<'a> HlslWriter<'a> {
+    pub(super) fn write_raw_storage_struct_helpers(&mut self) {
+        let mut needed = HashSet::new();
+        for ty in self.raw_storage.values() {
+            collect_hlsl_buffer_structs(ty, self.module, &mut needed);
+        }
+        if needed.is_empty() {
+            return;
+        }
+        for s in &self.module.ast.structs {
+            if !needed.contains(&s.name) {
+                continue;
+            }
+            let Some(sl) = self.module.struct_layout_for(&s.name, false) else { continue };
+            if sl.fields.iter().any(|fl| matches!(fl.ty, Type::Array { len: None, .. })) {
+                continue;
+            }
+            let is_buf = self.buffer_structs.contains(&s.name);
+            for (tag, buf_ty, is_rw) in
+                [("ro", "ByteAddressBuffer", false), ("rw", "RWByteAddressBuffer", true)]
+            {
+                writeln!(
+                    self.out,
+                    "{} _rune_load_{tag}_{}({buf_ty} _b, uint _off) {{",
+                    s.name, s.name
+                )
+                .ok();
+                writeln!(self.out, "    {} _r = ({})0;", s.name, s.name).ok();
+                for fl in &sl.fields {
+                    let fid = hlsl_ident(&fl.name);
+                    if is_buf && let Type::Mat(c, 2, Scalar::F32) = fl.ty {
+                        for i in 0..c {
+                            writeln!(
+                                self.out,
+                                "    _r.{fid}_col{i} = asfloat(_b.Load2(_off + {}u));",
+                                fl.offset + u32::from(i) * 8
+                            )
+                            .ok();
+                        }
+                    } else if let Type::Array { elem, len: Some(n), stride } = &fl.ty {
+                        let st = (*stride).max(4);
+                        if is_buf && let Type::Mat(c, 2, Scalar::F32) = **elem {
+                            writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{").ok();
+                            for k in 0..c {
+                                writeln!(
+                                    self.out,
+                                    "        _r.{fid}[_i].col{k} = asfloat(_b.Load2(_off + {}u + _i * {st}u + {}u));",
+                                    fl.offset,
+                                    u32::from(k) * 8
+                                )
+                                .ok();
+                            }
+                            self.out.push_str("    }\n");
+                        } else {
+                            let eoff = format!("(_off + {}u + _i * {st}u)", fl.offset);
+                            let load = raw_load_expr("_b", &eoff, elem, is_rw);
+                            writeln!(
+                                self.out,
+                                "    for (uint _i = 0u; _i < {n}u; _i++) {{ _r.{fid}[_i] = {load}; }}"
+                            )
+                            .ok();
+                        }
+                    } else {
+                        let foff = format!("(_off + {}u)", fl.offset);
+                        let load = raw_load_expr("_b", &foff, &fl.ty, is_rw);
+                        writeln!(self.out, "    _r.{fid} = {load};").ok();
+                    }
+                }
+                self.out.push_str("    return _r;\n}\n");
+            }
+            writeln!(
+                self.out,
+                "void _rune_store_{}(RWByteAddressBuffer _b, uint _off, {} _v) {{",
+                s.name, s.name
+            )
+            .ok();
+            for fl in &sl.fields {
+                let fid = hlsl_ident(&fl.name);
+                if is_buf && let Type::Mat(c, 2, Scalar::F32) = fl.ty {
+                    for i in 0..c {
+                        writeln!(
+                            self.out,
+                            "    _b.Store2(_off + {}u, asuint(_v.{fid}_col{i}));",
+                            fl.offset + u32::from(i) * 8
+                        )
+                        .ok();
+                    }
+                } else if let Type::Array { elem, len: Some(n), stride } = &fl.ty {
+                    let step = (*stride).max(4);
+                    if is_buf && let Type::Mat(c, 2, Scalar::F32) = **elem {
+                        writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{").ok();
+                        for k in 0..c {
+                            writeln!(
+                                self.out,
+                                "        _b.Store2(_off + {}u + _i * {step}u + {}u, asuint(_v.{fid}[_i].col{k}));",
+                                fl.offset,
+                                u32::from(k) * 8
+                            )
+                            .ok();
+                        }
+                        self.out.push_str("    }\n");
+                    } else {
+                        let eoff = format!("(_off + {}u + _i * {step}u)", fl.offset);
+                        let st = raw_store_stmt("_b", &eoff, elem, &format!("_v.{fid}[_i]"));
+                        writeln!(
+                            self.out,
+                            "    for (uint _i = 0u; _i < {n}u; _i++) {{ {st}; }}"
+                        )
+                        .ok();
+                    }
+                } else {
+                    let foff = format!("(_off + {}u)", fl.offset);
+                    let fval = format!("_v.{fid}");
+                    let st = raw_store_stmt("_b", &foff, &fl.ty, &fval);
+                    writeln!(self.out, "    {st};").ok();
+                }
+            }
+            self.out.push_str("}\n\n");
+        }
+    }
+
+    fn is_rw_storage(&self, name: &str) -> bool {
+        self.module
+            .globals()
+            .iter()
+            .find(|g| g.name == name)
+            .is_some_and(|g| g.access == Some(AccessMode::ReadWrite))
+    }
+
+    pub(super) fn has_rw_storage(&self) -> bool {
+        self.raw_storage.keys().any(|name| self.is_rw_storage(name))
+    }
+
+    fn resolve_raw_storage_place(&self, expr: &Expr) -> Option<(String, bool, String, Type)> {
+        self.resolve_raw_storage_place_inner(expr, false)
+    }
+
+    fn resolve_raw_storage_place_inner(
+        &self,
+        expr: &Expr,
+        cache_indices: bool,
+    ) -> Option<(String, bool, String, Type)> {
+        match expr {
+            Expr::Ident(name)
+                if !self.locals.contains_key(name) && !self.local_array_elems.contains_key(name) =>
+            {
+                let ty = self.raw_storage.get(name)?;
+                Some((hlsl_ident(name), self.is_rw_storage(name), "0u".to_owned(), ty.clone()))
+            }
+            Expr::Member { base, field } => {
+                let (buf, is_rw, base_off, base_ty) =
+                    self.resolve_raw_storage_place_inner(base, cache_indices)?;
+                let Type::Struct(sn) = base_ty else { return None };
+                let sl = self.module.struct_layout_for(&sn, false)?;
+                let fl = sl.fields.iter().find(|f| f.name == *field)?;
+                let off = if base_off == "0u" {
+                    format!("{}u", fl.offset)
+                } else {
+                    format!("({base_off} + {}u)", fl.offset)
+                };
+                Some((buf, is_rw, off, fl.ty.clone()))
+            }
+            Expr::Index { base, index } => {
+                let (buf, is_rw, base_off, base_ty) =
+                    self.resolve_raw_storage_place_inner(base, cache_indices)?;
+                let (step_stride, elem_ty) = match base_ty {
+                    Type::Array { elem, stride, .. } => (stride.max(4), *elem),
+                    Type::Mat(_, r, Scalar::F32) => {
+                        (if r == 2 { 8 } else { 16 }, Type::Vec(r, Scalar::F32))
+                    }
+                    _ => return None,
+                };
+                let idx = if cache_indices {
+                    self.emit_index_cached(index)
+                } else {
+                    self.emit_expr(index)
+                };
+                let step = format!("((uint)({idx}) * {step_stride}u)");
+                let off = if base_off == "0u" { step } else { format!("({base_off} + {step})") };
+                Some((buf, is_rw, off, elem_ty))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves `arrayLength(&buf)` or `arrayLength(&buf.tail)` into
+    /// `(buffer_ident, is_rw, byte_offset_expr, elem_stride_bytes, static_len)`.
+    pub(super) fn resolve_raw_storage_array_info(
+        &self,
+        expr: &Expr,
+    ) -> Option<(String, bool, String, u32, Option<u32>)> {
+        let (buf, is_rw, off, ty) = self.resolve_raw_storage_place(unwrap_addr_of(expr))?;
+        let Type::Array { len, stride, .. } = ty else { return None };
+        Some((buf, is_rw, off, stride.max(4), len))
+    }
+
+    /// Resolves an `atomic*(&place, ...)` operand backed by a raw storage buffer into
+    /// `(buffer_ident, is_rw, byte_offset_expr, atomic_scalar)`.
+    pub(super) fn resolve_raw_storage_atomic_place(
+        &self,
+        expr: &Expr,
+    ) -> Option<(String, bool, String, Scalar)> {
+        let (buf, is_rw, off, ty) = self.resolve_raw_storage_place(unwrap_addr_of(expr))?;
+        let Type::Atomic(scalar) = ty else { return None };
+        Some((buf, is_rw, off, scalar))
+    }
+
+    pub(super) fn try_emit_raw_storage_ident_load(&self, name: &str) -> Option<String> {
+        if self.locals.contains_key(name) || self.local_array_elems.contains_key(name) {
+            return None;
+        }
+        let ty = self.raw_storage.get(name)?;
+        if matches!(ty, Type::Array { .. }) {
+            return None;
+        }
+        Some(raw_load_expr(&hlsl_ident(name), "0u", ty, self.is_rw_storage(name)))
+    }
+
+    pub(super) fn try_emit_raw_storage_place_load(&self, expr: &Expr) -> Option<String> {
+        let (buf, is_rw, off, ty) = self.resolve_raw_storage_place(expr)?;
+        if matches!(ty, Type::Array { .. }) {
+            return None;
+        }
+        Some(raw_load_expr(&buf, &off, &ty, is_rw))
+    }
+
+    pub(super) fn try_emit_raw_storage_store(
+        &self,
+        lhs: &Expr,
+        op: AssignOp,
+        rhs: &Expr,
+    ) -> Option<String> {
+        let saved_hoisted = self.hoisted_stmts.borrow().len();
+        let Some((buf, _, off, elem_ty)) =
+            self.resolve_raw_storage_place_inner(lhs, op != AssignOp::Assign)
+        else {
+            self.hoisted_stmts.borrow_mut().truncate(saved_hoisted);
+            return None;
+        };
+        if matches!(elem_ty, Type::Array { .. }) {
+            self.hoisted_stmts.borrow_mut().truncate(saved_hoisted);
+            return None;
+        }
+        let rhs_s = self.emit_expr(rhs);
+        let val = if op == AssignOp::Assign {
+            rhs_s
+        } else {
+            let cur_load = raw_load_expr(&buf, &off, &elem_ty, true);
+            let lt = hlsl_type_from_resolved(&elem_ty);
+            let rt = self.infer_hlsl_expr_type(rhs);
+            self.format_binary_op(
+                assign_to_bin_op(op),
+                &cur_load,
+                &lt,
+                false,
+                &rhs_s,
+                &rt,
+                is_abstract_literal(rhs),
+            )
+        };
+        Some(raw_store_stmt(&buf, &off, &elem_ty, &val))
+    }
+}

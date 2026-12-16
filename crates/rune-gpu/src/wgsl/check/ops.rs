@@ -5,7 +5,7 @@
 use super::matrix::{check_matrix_binary, contains_runtime_sized_array, validate_mat_ctor_args};
 use super::{CheckCtx, ConstValue, Scalar, StructLayout, Type, parse_mat_alias, parse_mat_dims};
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::{AddressSpace, BinOp, Expr, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
+use crate::wgsl::ast::{AccessMode, AddressSpace, BinOp, Expr, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
 use crate::wgsl::lexer::Span;
 
 fn scalar_of_ty(ty: &Type) -> Scalar {
@@ -531,6 +531,69 @@ pub(super) fn resolve_std_builtin_return(
         | "textureNumLevels" | "textureNumLayers" | "textureNumSamples" | "atomicLoad"
         | "atomicAdd" | "atomicSub" | "atomicMax" | "atomicMin" | "atomicAnd" | "atomicOr"
         | "atomicXor" | "atomicExchange" => Type::Scalar(Scalar::U32),
+        "atomicCompareExchangeWeak" => {
+            if args.len() != 3 || arg_tys.len() != 3 {
+                return Err(WgslError::at(
+                    span,
+                    format!("atomicCompareExchangeWeak() expects 3 arguments, got {}", arg_tys.len()),
+                ));
+            }
+            let bad_ptr = || {
+                WgslError::at(
+                    span,
+                    format!(
+                        "atomicCompareExchangeWeak() requires a writable pointer to atomic<i32> or atomic<u32>, got {:?}",
+                        arg_tys[0]
+                    ),
+                )
+            };
+            let Type::Ptr {
+                space: AddressSpace::Workgroup | AddressSpace::Storage,
+                inner,
+                access: AccessMode::ReadWrite,
+            } = &arg_tys[0]
+            else {
+                return Err(bad_ptr());
+            };
+            let Type::Atomic(scalar @ (Scalar::I32 | Scalar::U32)) = inner.as_ref() else {
+                return Err(bad_ptr());
+            };
+            let expected = Type::Scalar(*scalar);
+            for (label, (expr, got)) in
+                [("compare", (&args[1], &arg_tys[1])), ("value", (&args[2], &arg_tys[2]))]
+            {
+                if !types_compatible_with_expr_in(&expected, got, expr, consts) {
+                    return Err(WgslError::at(
+                        span,
+                        format!(
+                            "atomicCompareExchangeWeak() {label} argument type mismatch: expected {expected:?}, got {got:?}"
+                        ),
+                    ));
+                }
+                if is_abstract_int_expr_in(consts, expr)
+                    && eval_abstract_i64(expr, consts).is_none_or(|v| match *scalar {
+                        Scalar::I32 => i32::try_from(v).is_err(),
+                        Scalar::U32 => u32::try_from(v).is_err(),
+                        _ => true,
+                    })
+                {
+                    return Err(WgslError::at(
+                        span,
+                        format!(
+                            "atomicCompareExchangeWeak() {label} argument out of {scalar:?} range"
+                        ),
+                    ));
+                }
+            }
+            Type::Struct(
+                if *scalar == Scalar::I32 {
+                    "__atomic_compare_exchange_result<i32>"
+                } else {
+                    "__atomic_compare_exchange_result<u32>"
+                }
+                .to_owned(),
+            )
+        }
         "unpack2x16float" | "unpack2x16snorm" | "unpack2x16unorm" => Type::Vec(2, Scalar::F32),
         "unpack4x8snorm" | "unpack4x8unorm" => Type::Vec(4, Scalar::F32),
         "textureDimensions" if matches!(arg_tys.len(), 1 | 2) => match arg_tys.first() {

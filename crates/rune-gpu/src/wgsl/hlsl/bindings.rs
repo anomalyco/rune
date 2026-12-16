@@ -6,12 +6,15 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use super::helpers::{entry_stage, hlsl_ident, hlsl_scalar, hlsl_type_from_resolved};
-use super::matrix::emit_cbuffer_global;
+use super::helpers::{entry_stage, format_hlsl_f32, hlsl_ident, hlsl_scalar, hlsl_type_from_resolved};
+use super::matrix::{emit_cbuffer_global, topo_sorted_consts};
 use super::texture::hlsl_storage_tex_elem;
 use super::{HlslOptions, HlslWriter};
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::{AccessMode, AddressSpace, Expr, FnDecl, Stmt, TemplateArg, TypeExpr};
+use crate::wgsl::ast::{
+    AccessMode, AddressSpace, Expr, FnDecl, Stmt, TemplateArg, TypeExpr, collect_fn_calls,
+    is_entry_point_fn,
+};
 use crate::wgsl::check::{GlobalBindingInfo, Type, ValidatedModule};
 
 /// First free sampler register in `space0` past DX12's reserved `s0..s4095` sampler heap ranges.
@@ -149,10 +152,16 @@ impl<'a> ReachabilityWalker<'a, '_> {
                 self.walk_block(body, scopes);
             }
             Stmt::Loop { body, continuing, .. } => {
-                self.walk_block(body, scopes);
-                if let Some(cont) = continuing {
-                    self.walk_block(cont, scopes);
+                scopes.push(HashSet::new());
+                for s in body {
+                    self.walk_stmt(s, scopes);
                 }
+                if let Some(cont) = continuing {
+                    for s in cont {
+                        self.walk_stmt(s, scopes);
+                    }
+                }
+                scopes.pop();
             }
             Stmt::Switch { selector, cases, .. } => {
                 self.walk_expr(selector, scopes);
@@ -356,7 +365,130 @@ pub(super) fn alloc_reg(
     Err(WgslError::msg(format!("exhausted HLSL '{class}' register space")))
 }
 
+/// Returns reachable non-entry helper functions ordered callee-before-caller using an explicit
+/// post-order workstack (no recursion; preserves declaration order for independent helpers).
+pub(super) fn topo_sorted_reachable_helpers<'a>(
+    functions: &'a [FnDecl],
+    reachable: &Reachability,
+) -> Vec<&'a FnDecl> {
+    let by_name: HashMap<&'a str, &'a FnDecl> = functions
+        .iter()
+        .filter(|f| !is_entry_point_fn(f) && reachable.includes_fn(&f.name))
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+    let mut visited: HashSet<&'a str> = HashSet::with_capacity(by_name.len());
+    let mut order: Vec<&'a FnDecl> = Vec::with_capacity(by_name.len());
+    let mut stack: Vec<(&'a FnDecl, bool)> = Vec::new();
+    let mut calls: Vec<&'a str> = Vec::new();
+    for f in functions {
+        if !by_name.contains_key(f.name.as_str()) || visited.contains(f.name.as_str()) {
+            continue;
+        }
+        stack.push((f, false));
+        while let Some((cur, done)) = stack.pop() {
+            if done {
+                order.push(cur);
+                continue;
+            }
+            if !visited.insert(cur.name.as_str()) {
+                continue;
+            }
+            stack.push((cur, true));
+            calls.clear();
+            collect_fn_calls(&cur.body, &mut calls);
+            for &callee in calls.iter().rev() {
+                if let Some(&dep) = by_name.get(callee)
+                    && !visited.contains(callee)
+                {
+                    stack.push((dep, false));
+                }
+            }
+        }
+    }
+    order
+}
+
 impl<'a> HlslWriter<'a> {
+    pub(super) fn write_consts_and_overrides(&mut self) -> Result<(), WgslError> {
+        for c in topo_sorted_consts(&self.module.ast.consts) {
+            let ident = hlsl_ident(&c.name);
+            if let Some((elem_ty, len, rhs)) =
+                self.try_format_array_init(c.ty.as_ref(), Some(&c.init))
+            {
+                writeln!(self.out, "static const {elem_ty} {ident}[{len}] = {rhs};").ok();
+                continue;
+            }
+            if self.is_array_decl(c.ty.as_ref(), Some(&c.init)) {
+                return Err(WgslError::msg(format!(
+                    "HLSL: cannot determine constant length for array '{}'",
+                    c.name
+                )));
+            }
+            let ty_str = c.ty.as_ref().map(|t| self.hlsl_type_expr(t)).unwrap_or_else(|| {
+                let ty = self.infer_hlsl_expr_type(&c.init);
+                self.const_types_cache.borrow_mut().insert(c.name.clone(), ty.clone());
+                ty
+            });
+            let expr = self.emit_expr(&c.init);
+            writeln!(self.out, "static const {ty_str} {ident} = {expr};").ok();
+        }
+        for o in &self.module.ast.overrides {
+            let ty_str = o
+                .ty
+                .as_ref()
+                .map(|t| self.hlsl_type_expr(t))
+                .or_else(|| {
+                    self.module.overrides.get(&o.name).map(|(t, _)| hlsl_type_from_resolved(t))
+                })
+                .unwrap_or_else(|| "float".to_owned());
+            let val = if let Some(&v) = self.opts.overrides.get(&o.name) {
+                match ty_str.as_str() {
+                    "bool" => if v != 0.0 { "true".to_owned() } else { "false".to_owned() },
+                    "uint" => format!("{}u", v as u32),
+                    "int" => format!("{}", v as i32),
+                    _ => format_hlsl_f32(v),
+                }
+            } else if let Some(init) = &o.init {
+                self.emit_expr(init)
+            } else {
+                "0".to_owned()
+            };
+            writeln!(self.out, "static const {ty_str} {} = {val};", hlsl_ident(&o.name)).ok();
+        }
+        if !self.module.ast.consts.is_empty() || !self.module.ast.overrides.is_empty() {
+            self.out.push('\n');
+        }
+        Ok(())
+    }
+
+    fn format_hlsl_global_type_and_dims(&self, ty: &Type) -> (String, String) {
+        let mut cur = ty;
+        let mut dims = String::new();
+        while let Type::Array { elem, len: Some(n), .. } = cur {
+            write!(dims, "[{n}]").ok();
+            cur = elem;
+        }
+        (hlsl_type_from_resolved(cur), dims)
+    }
+
+    fn format_array_init_expr(&self, ty: &Type, expr: &Expr) -> String {
+        let Type::Array { elem, len: Some(_), .. } = ty else {
+            return self.emit_expr(expr);
+        };
+        match expr {
+            Expr::Call { callee, args, .. } if callee == "array" && !args.is_empty() => {
+                let elems: Vec<String> =
+                    args.iter().map(|a| self.format_array_init_expr(elem, a)).collect();
+                format!("{{ {} }}", elems.join(", "))
+            }
+            Expr::Call { callee, .. } if callee == "array" => {
+                let (base_ty, dims) = self.format_hlsl_global_type_and_dims(ty);
+                format!("({base_ty}{dims})0")
+            }
+            other => self.emit_expr(other),
+        }
+    }
+
     pub(super) fn write_globals(&mut self) -> Result<(), WgslError> {
         let globals: &'a [GlobalBindingInfo] = self.module.globals();
         let mut cbv = Some((0u32, 0u32));
@@ -450,14 +582,32 @@ impl<'a> HlslWriter<'a> {
                 continue;
             }
             if g.space == AddressSpace::Private {
-                let ty = hlsl_type_from_resolved(&g.ty);
-                writeln!(self.out, "static {ty} {};", g.name).ok();
+                let (base_ty, dims) = self.format_hlsl_global_type_and_dims(&g.ty);
+                if let Type::Array { elem, .. } = &g.ty {
+                    self.global_array_elems.insert(g.name.clone(), hlsl_type_from_resolved(elem));
+                }
+                let init_expr = self
+                    .module
+                    .ast
+                    .globals
+                    .iter()
+                    .find(|d| d.name == g.name)
+                    .and_then(|d| d.init.as_ref());
+                let init = match init_expr {
+                    Some(e) if !dims.is_empty() => self.format_array_init_expr(&g.ty, e),
+                    Some(e) => self.emit_expr(e),
+                    None => format!("({base_ty}{dims})0"),
+                };
+                writeln!(self.out, "static {base_ty} {}{dims} = {init};", hlsl_ident(&g.name)).ok();
                 emitted_any = true;
                 continue;
             }
             if g.space == AddressSpace::Workgroup {
-                let ty = hlsl_type_from_resolved(&g.ty);
-                writeln!(self.out, "groupshared {ty} {};", g.name).ok();
+                let (base_ty, dims) = self.format_hlsl_global_type_and_dims(&g.ty);
+                if let Type::Array { elem, .. } = &g.ty {
+                    self.global_array_elems.insert(g.name.clone(), hlsl_type_from_resolved(elem));
+                }
+                writeln!(self.out, "groupshared {base_ty} {}{dims};", hlsl_ident(&g.name)).ok();
                 emitted_any = true;
                 continue;
             }
@@ -472,7 +622,7 @@ impl<'a> HlslWriter<'a> {
                         } else {
                             "_SamplerHeap"
                         };
-                        writeln!(self.out, "#define {} {heap}[_SamplerIdx_{}[{ord}]]", g.name, key.0)
+                        writeln!(self.out, "#define {} {heap}[_SamplerIdx_{}[{ord}]]", hlsl_ident(&g.name), key.0)
                             .ok();
                     } else {
                         let (sp, reg) = match explicit {
@@ -505,7 +655,7 @@ impl<'a> HlslWriter<'a> {
                         } else {
                             "SamplerState"
                         };
-                        writeln!(self.out, "{st} {} : register(s{reg}, space{sp});", g.name).ok();
+                        writeln!(self.out, "{st} {} : register(s{reg}, space{sp});", hlsl_ident(&g.name)).ok();
                     }
                     emitted_any = true;
                 }
@@ -540,7 +690,7 @@ impl<'a> HlslWriter<'a> {
                         self.out,
                         "{kind}<{}4> {} : register(t{reg}, space{sp});",
                         hlsl_scalar(*s),
-                        g.name
+                        hlsl_ident(&g.name)
                     )
                     .ok();
                     emitted_any = true;
@@ -554,7 +704,7 @@ impl<'a> HlslWriter<'a> {
                         .global_ast_type(&g.name)
                         .map(|te| self.hlsl_type_expr(te))
                         .unwrap_or_else(|| "Texture2D<float>".to_owned());
-                    writeln!(self.out, "{ty} {} : register(t{reg}, space{sp});", g.name).ok();
+                    writeln!(self.out, "{ty} {} : register(t{reg}, space{sp});", hlsl_ident(&g.name)).ok();
                     emitted_any = true;
                 }
                 Type::TextureStorage2d { format, .. } => {
@@ -566,7 +716,7 @@ impl<'a> HlslWriter<'a> {
                     writeln!(
                         self.out,
                         "RWTexture2D<{elem}> {} : register(u{reg}, space{sp});",
-                        g.name
+                        hlsl_ident(&g.name)
                     )
                     .ok();
                     emitted_any = true;
