@@ -163,6 +163,41 @@ pub(crate) fn seconds_to_mf_ticks(seconds: f64) -> i64 {
     ticks as i64
 }
 
+/// Minimum audio sample rate (Hz) accepted from a Media Foundation audio stream.
+#[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
+pub(crate) const MIN_MF_AUDIO_RATE: u32 = 8_000;
+/// Maximum audio sample rate (Hz) accepted from a Media Foundation audio stream.
+#[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
+pub(crate) const MAX_MF_AUDIO_RATE: u32 = 384_000;
+
+/// Validates a Media Foundation audio sample rate against `[MIN_MF_AUDIO_RATE, MAX_MF_AUDIO_RATE]`.
+#[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
+pub(crate) fn validate_mf_audio_rate(rate: u32) -> Result<(), String> {
+    if !(MIN_MF_AUDIO_RATE..=MAX_MF_AUDIO_RATE).contains(&rate) {
+        return Err(format!(
+            "audio sample rate {rate} Hz outside supported range {MIN_MF_AUDIO_RATE}..={MAX_MF_AUDIO_RATE}"
+        ));
+    }
+    Ok(())
+}
+
+/// Converts a Media Foundation presentation duration in 100 ns ticks to seconds, returning `0.0`
+/// when the tick count is `0` (unknown) or exceeds `MAX_MF_TICKS`.
+#[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
+pub(crate) fn normalize_mf_duration_ticks(ticks: u64) -> f64 {
+    const TICKS_PER_SECOND: f64 = 10_000_000.0;
+    if ticks == 0 || ticks > MAX_MF_TICKS as u64 {
+        return 0.0;
+    }
+    ticks as f64 / TICKS_PER_SECOND
+}
+
+/// Rounds an NV12 layer size up to even pixel dimensions clamped to `2..=MAX_MF_VIDEO_DIM`.
+#[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
+pub(crate) fn even_layer_size((w, h): (u32, u32)) -> (u32, u32) {
+    ((w.clamp(2, MAX_MF_VIDEO_DIM) + 1) & !1, (h.clamp(2, MAX_MF_VIDEO_DIM) + 1) & !1)
+}
+
 /// Clamps an `MF_MT_MINIMUM_DISPLAY_APERTURE` box `(offset_x, offset_y, width, height)` inside
 /// `coded` (`>= 2 x 2`), keeping all four coordinates even and at least `2 x 2`.
 pub(crate) fn clamp_aperture(

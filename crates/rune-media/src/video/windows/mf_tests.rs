@@ -1,7 +1,8 @@
 use super::{
-    Anchor, LayerColorSpace, MAX_MF_TICKS, MAX_MF_VIDEO_DIM, MAX_MF_VIDEO_PIXELS, clamp_aperture,
-    layer_input_space, mf_picture_color, nv12_luma_rows, par_display_width, seconds_to_mf_ticks,
-    validate_mf_coded_size,
+    Anchor, LayerColorSpace, MAX_MF_AUDIO_RATE, MAX_MF_TICKS, MAX_MF_VIDEO_DIM,
+    MAX_MF_VIDEO_PIXELS, MIN_MF_AUDIO_RATE, clamp_aperture, even_layer_size, layer_input_space,
+    mf_picture_color, normalize_mf_duration_ticks, nv12_luma_rows, par_display_width,
+    seconds_to_mf_ticks, validate_mf_audio_rate, validate_mf_coded_size,
 };
 use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Orient, Transfer, nv12_reference};
 use std::time::Duration;
@@ -377,4 +378,37 @@ fn mf_buffer_lock_guard_unlocks_2d_and_1d_buffers_on_drop_and_unwind() {
     assert!(unwind_2d.is_err());
     assert_eq!(unlocks_2d.load(Ordering::SeqCst), 2);
     assert_eq!(unlocks_1d.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn mf_audio_rate_duration_ticks_and_even_layer_size_bounds() {
+    assert_eq!(MIN_MF_AUDIO_RATE, 8_000);
+    assert_eq!(MAX_MF_AUDIO_RATE, 384_000);
+    for rate in [MIN_MF_AUDIO_RATE, 44_100, 48_000, MAX_MF_AUDIO_RATE] {
+        assert_eq!(validate_mf_audio_rate(rate), Ok(()), "rate={rate}");
+    }
+    for rate in [0, 1, MIN_MF_AUDIO_RATE - 1, MAX_MF_AUDIO_RATE + 1, u32::MAX] {
+        assert!(validate_mf_audio_rate(rate).is_err(), "rate={rate}");
+    }
+
+    assert_eq!(normalize_mf_duration_ticks(0), 0.0);
+    assert_eq!(normalize_mf_duration_ticks(10_000_000), 1.0);
+    assert_eq!(normalize_mf_duration_ticks(25_000_000), 2.5);
+    let max_secs = normalize_mf_duration_ticks(MAX_MF_TICKS as u64);
+    assert!(max_secs.is_finite() && max_secs > 0.0);
+    assert_eq!(normalize_mf_duration_ticks(MAX_MF_TICKS as u64 + 1), 0.0);
+    assert_eq!(normalize_mf_duration_ticks(i64::MAX as u64), 0.0);
+    assert_eq!(normalize_mf_duration_ticks(u64::MAX), 0.0);
+
+    assert_eq!(even_layer_size((0, 1)), (2, 2));
+    assert_eq!(even_layer_size((2, 3)), (2, 4));
+    assert_eq!(even_layer_size((1920, 1081)), (1920, 1082));
+    assert_eq!(
+        even_layer_size((MAX_MF_VIDEO_DIM - 1, MAX_MF_VIDEO_DIM)),
+        (MAX_MF_VIDEO_DIM, MAX_MF_VIDEO_DIM)
+    );
+    assert_eq!(
+        even_layer_size((MAX_MF_VIDEO_DIM + 1, u32::MAX)),
+        (MAX_MF_VIDEO_DIM, MAX_MF_VIDEO_DIM)
+    );
 }

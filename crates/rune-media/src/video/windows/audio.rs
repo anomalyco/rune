@@ -300,20 +300,21 @@ impl Drop for Output {
 
 /// A decoded float sample's interleaved values.
 fn samples(sample: &IMFSample) -> Option<Vec<f32>> {
-    // SAFETY: the buffer is locked for the copy and unlocked after it; Media Foundation promises
-    // neither alignment nor a non-null pointer for an empty buffer, so the bytes are read as bytes.
+    // SAFETY: the buffer is locked for the copy and unlocked unconditionally by
+    // `MfBufferLockGuard` on return or unwind; Media Foundation promises neither alignment nor a
+    // non-null pointer for an empty buffer, so the bytes are read as bytes.
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer().ok()?;
         let (mut base, mut len) = (std::ptr::null_mut(), 0u32);
         buffer.Lock(&mut base, None, Some(&mut len)).ok()?;
+        let _lock = super::mf::MfBufferLockGuard::OneD(&buffer);
+        let len = usize::try_from(len).ok().filter(|&n| n <= isize::MAX as usize)?;
         let bytes: &[u8] = if base.is_null() || len == 0 {
             &[]
         } else {
-            std::slice::from_raw_parts(base, len as usize)
+            std::slice::from_raw_parts(base, len)
         };
-        let values = decode_f32_samples(bytes);
-        buffer.Unlock().ok();
-        Some(values)
+        Some(decode_f32_samples(bytes))
     }
 }
 

@@ -327,8 +327,9 @@ impl Stream {
                     message: "audio output device reported zero buffer frames".into(),
                 });
             }
-            let latency =
-                Duration::from_nanos(client.GetStreamLatency().unwrap_or(0).max(0) as u64 * 100);
+            let latency = Duration::from_nanos(
+                (client.GetStreamLatency().unwrap_or(0).max(0) as u64).saturating_mul(100),
+            );
             let position = client
                 .GetService::<IAudioClock>()
                 .ok()
@@ -454,7 +455,7 @@ impl Stream {
         });
         let qpc = reading.map(|_| query_performance_counter());
         let wait = heard_wait(self.latency, padding, rate, bias, written, reading, qpc);
-        now + Duration::from_secs_f64(wait)
+        Duration::try_from_secs_f64(wait).ok().and_then(|d| now.checked_add(d)).unwrap_or(now)
     }
 }
 

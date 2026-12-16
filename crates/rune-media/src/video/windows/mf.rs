@@ -464,6 +464,7 @@ unsafe fn sound(lib: &Library, reader: &IMFSourceReader, index: u32) -> Result<S
         let current = reader.GetCurrentMediaType(index).map_err(mf_message)?;
         let channels = current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2).clamp(1, 8) as u16;
         let rate = current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(48_000);
+        super::machine::validate_mf_audio_rate(rate)?;
         Ok(Sound { channels, rate })
     }
 }
@@ -507,7 +508,7 @@ pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
     }
 }
 
-/// The clip's length in seconds, 0 when it doesn't say (a live stream).
+/// The clip's length in seconds, 0 when unknown (a live stream) or out of range.
 pub(super) unsafe fn duration(reader: &IMFSourceReader) -> f64 {
     // SAFETY: a presentation attribute read; `PropVariant` clears itself via `PropVariantClear`.
     unsafe {
@@ -515,9 +516,11 @@ pub(super) unsafe fn duration(reader: &IMFSourceReader) -> f64 {
             return 0.0;
         };
         if v.vt() == VT_UI8 {
-            v.as_raw().Anonymous.Anonymous.Anonymous.uhVal as f64 / TICKS
+            super::machine::normalize_mf_duration_ticks(v.as_raw().Anonymous.Anonymous.Anonymous.uhVal)
         } else {
-            v.as_i64().map_or(0.0, |n| n.max(0) as f64 / TICKS)
+            v.as_i64()
+                .and_then(|n| u64::try_from(n).ok())
+                .map_or(0.0, super::machine::normalize_mf_duration_ticks)
         }
     }
 }

@@ -104,7 +104,7 @@ impl Layer {
         if picture.orient != Orient::default() {
             return Err("a rotated clip draws in the UI".into());
         }
-        let buffer = even(size);
+        let buffer = super::machine::even_layer_size(size);
         let create = create_surface_handle_fn()?;
         // SAFETY: the cached documented entry point at its documented signature; the handle it
         // writes is owned by this layer. The swap chain is made on the decoders' live device.
@@ -156,7 +156,7 @@ impl Layer {
         if size == self.size {
             return Ok(());
         }
-        let buffer = even(size);
+        let buffer = super::machine::even_layer_size(size);
         // The output view holds the old buffer: it goes before the buffers are made again.
         self.processor = None;
         // SAFETY: no view of the swap chain's buffers is alive.
@@ -291,11 +291,6 @@ fn dxgi_color_space(space: LayerColorSpace) -> DXGI_COLOR_SPACE_TYPE {
 /// The decoder's YCbCr encoding as DXGI names it.
 fn input_space(picture: &Picture) -> DXGI_COLOR_SPACE_TYPE {
     dxgi_color_space(layer_input_space(picture.color.matrix, picture.format))
-}
-
-/// NV12 needs even sides.
-fn even((w, h): (u32, u32)) -> (u32, u32) {
-    ((w.max(2) + 1) & !1, (h.max(2) + 1) & !1)
 }
 
 #[cfg(test)]

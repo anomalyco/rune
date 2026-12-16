@@ -27,8 +27,8 @@ use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 use super::still::ComGuard;
 use crate::win_com::mf::{
-    IMFDXGIBuffer, IMFSample, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR,
+    IMFDXGIBuffer, IMFMediaSource, IMFSample, MF_SOURCE_READER_ANY_STREAM,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
 };
 use rune_gpu::win_com::{ComInterface, D3D11_BIND_DECODER, DxWrapper, ID3D11Texture2D};
 
@@ -237,12 +237,22 @@ impl Decoder {
             let (device, t_device) = device.and_then(|d| d.join().ok()).unwrap_or((None, 0));
             (device, source, t_device)
         });
-        let source = source?;
+        struct SourceShutdownGuard(Option<IMFMediaSource>);
+        impl Drop for SourceShutdownGuard {
+            fn drop(&mut self) {
+                if let Some(s) = self.0.take() {
+                    // SAFETY: `s` is owned by this guard and was not transferred to `mf::open`.
+                    unsafe { s.Shutdown() }.ok();
+                }
+            }
+        }
+        let mut source = SourceShutdownGuard(Some(source?));
         let t_source = us(t0);
         rune_core::marks::mark("video.device");
         // Software decoding still uploads its pictures from this thread, not the UI's.
         let manager = device.as_ref().filter(|_| !software).map(|d| d.manager(lib)).transpose()?;
         let decode = manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
+        let source = source.0.take().expect("source guard remains armed until mf::open");
         let mut opened = mf::open(lib, source, job.kind, decode, true)?;
         let t_reader = us(t0);
         let duration = opened.duration;
