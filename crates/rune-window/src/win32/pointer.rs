@@ -201,13 +201,16 @@ pub(crate) unsafe fn handle_pointer_message(
             let button = decode_xbutton(get_xbutton_wparam(wparam as u32));
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
             unsafe { emit_button_down(window, lparam, userdata, button, ButtonDownKind::X) };
-            Some(ProcResult::Value(0))
+            // Win32 requires `TRUE` (1) when handling `WM_XBUTTON*`; returning 0 lets mouse
+            // driver hooks synthesize fallback navigation chords (e.g. `Alt+Left`/`Alt+Right`).
+            Some(ProcResult::Value(1))
         }
         WM_XBUTTONUP => {
             let button = decode_xbutton(get_xbutton_wparam(wparam as u32));
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
             unsafe { emit_button_up(window, lparam, userdata, button) };
-            Some(ProcResult::Value(0))
+            // Win32 requires `TRUE` (1) when handling `WM_XBUTTON*` (matching `WM_XBUTTONDOWN`).
+            Some(ProcResult::Value(1))
         }
         WM_CAPTURECHANGED => {
             let gaining = ptr::with_exposed_provenance_mut::<c_void>(lparam as usize);
@@ -714,3 +717,7 @@ fn resolve_pointer_capture_info(
 fn normalize_pressure(pressure: u32) -> Option<Force> {
     (1..=1024).contains(&pressure).then(|| Force::Normalized(f64::from(pressure) / 1024.0))
 }
+
+#[cfg(test)]
+#[path = "pointer_xbutton_tests.rs"]
+mod xbutton_tests;
