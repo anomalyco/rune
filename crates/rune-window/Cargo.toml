@@ -8,7 +8,7 @@ description = "First-party windowing foundation for Rune: DPI geometry, cursors,
 [features]
 default = []
 macos = []
-windows = ["dep:windows"]
+windows = ["dep:windows-sys"]
 wayland = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols"]
 wayland-dlopen = ["wayland", "wayland-backend/dlopen"]
 x11 = ["dep:x11rb", "dep:libloading", "xkbcommon-dl/x11"]
@@ -159,7 +159,7 @@ objc2-foundation = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, optional = true, features = [
+windows-sys = { workspace = true, optional = true, features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

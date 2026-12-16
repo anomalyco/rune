@@ -2,17 +2,18 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::ptr;
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::{
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleBitmap, DeleteObject, GetDC, ReleaseDC, SetBitmapBits,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIcon, CreateIconIndirect, DestroyCursor, DestroyIcon, HCURSOR, HICON, ICON_BIG,
     ICON_SMALL, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LoadImageW, SendMessageW, WM_SETICON,
 };
-use windows::core::{BOOL, PCWSTR};
+use windows_sys::core::PCWSTR;
 
 use crate::cursor::{CursorIcon, CustomCursorSource};
 use crate::dpi::PhysicalSize;
@@ -70,19 +71,19 @@ impl WinIcon {
         }
         // SAFETY: `and_mask` is 1-bpp WORD-aligned and `bgra` covers `width * height` pixels at 32 bpp.
         let handle = unsafe {
-            CreateIcon(None, width as i32, height as i32, 1, 32, and_mask.as_ptr(), bgra.as_ptr())
-        }
-        .map_err(|_| BadIcon::OsError(io::Error::last_os_error()))?;
+            CreateIcon(ptr::null_mut(), width as i32, height as i32, 1, 32, and_mask.as_ptr(), bgra.as_ptr())
+        };
+        if handle.is_null() { return Err(BadIcon::OsError(io::Error::last_os_error())); }
         Ok(Self { inner: Arc::new(RaiiIcon { handle }) })
     }
 
     fn from_resource(resource_id: u16, size: Option<PhysicalSize<u32>>) -> Result<Self, BadIcon> {
-        Self::from_resource_ptr(PCWSTR::from_raw(std::ptr::without_provenance::<u16>(resource_id as usize)), size)
+        Self::from_resource_ptr(std::ptr::without_provenance::<u16>(resource_id as usize), size)
     }
 
     fn from_resource_name(name: &str, size: Option<PhysicalSize<u32>>) -> Result<Self, BadIcon> {
         let wide = encode_wide(name);
-        Self::from_resource_ptr(PCWSTR(wide.as_ptr()), size)
+        Self::from_resource_ptr(wide.as_ptr(), size)
     }
 
     fn from_resource_ptr(
@@ -93,16 +94,16 @@ impl WinIcon {
         // SAFETY: loads an icon resource from the current module instance.
         let handle = unsafe {
             LoadImageW(
-                Some(get_instance_handle().into()),
+                get_instance_handle(),
                 resource,
                 IMAGE_ICON,
                 width,
                 height,
                 LR_DEFAULTSIZE,
             )
-        }
-        .map_err(|_| BadIcon::OsError(io::Error::last_os_error()))?;
-        Ok(Self { inner: Arc::new(RaiiIcon { handle: HICON(handle.0) }) })
+        };
+        if handle.is_null() { return Err(BadIcon::OsError(io::Error::last_os_error())); }
+        Ok(Self { inner: Arc::new(RaiiIcon { handle }) })
     }
 
     /// Assigns this icon to `hwnd`'s `Small` or `Big` slot via `WM_SETICON`.
@@ -112,8 +113,8 @@ impl WinIcon {
             SendMessageW(
                 hwnd,
                 WM_SETICON,
-                Some(WPARAM(icon_type as usize)),
-                Some(LPARAM(self.inner.handle.0 as isize)),
+                icon_type as usize,
+                self.inner.handle as isize,
             )
         });
     }
@@ -123,7 +124,7 @@ impl WinIcon {
 pub(crate) fn unset_for_window(hwnd: HWND, icon_type: IconType) {
     // SAFETY: passing `LPARAM(0)` resets the icon slot to default.
     crate::win32::ignore(unsafe {
-        SendMessageW(hwnd, WM_SETICON, Some(WPARAM(icon_type as usize)), Some(LPARAM(0)))
+        SendMessageW(hwnd, WM_SETICON, icon_type as usize, 0)
     });
 }
 
@@ -176,41 +177,41 @@ pub(crate) fn create_custom_cursor(source: &CustomCursorSource) -> io::Result<Ar
 
     // SAFETY: standard GDI/User32 bitmap-to-cursor creation with strict cleanup on every error path.
     unsafe {
-        let hdc_screen = GetDC(None);
-        if hdc_screen.0.is_null() {
+        let hdc_screen = GetDC(ptr::null_mut());
+        if hdc_screen.is_null() {
             return Err(io::Error::last_os_error());
         }
         let hbm_color = CreateCompatibleBitmap(hdc_screen, w, h);
-        ReleaseDC(None, hdc_screen);
-        if hbm_color.0.is_null() {
+        ReleaseDC(ptr::null_mut(), hdc_screen);
+        if hbm_color.is_null() {
             return Err(io::Error::last_os_error());
         }
         if SetBitmapBits(hbm_color, bgra.len() as u32, bgra.as_ptr().cast::<c_void>()) == 0 {
-            crate::win32::ignore(DeleteObject(hbm_color.into()));
+            crate::win32::ignore(DeleteObject(hbm_color));
             return Err(io::Error::last_os_error());
         }
 
         let mask_stride_bytes = (((w + 15) >> 4) << 1) as usize;
         let mask_bits = vec![0xffu8; mask_stride_bytes * (h as usize)];
-        let hbm_mask = CreateBitmap(w, h, 1, 1, Some(mask_bits.as_ptr().cast::<c_void>()));
-        if hbm_mask.0.is_null() {
-            crate::win32::ignore(DeleteObject(hbm_color.into()));
+        let hbm_mask = CreateBitmap(w, h, 1, 1, mask_bits.as_ptr().cast::<c_void>());
+        if hbm_mask.is_null() {
+            crate::win32::ignore(DeleteObject(hbm_color));
             return Err(io::Error::last_os_error());
         }
 
         let icon_info = ICONINFO {
-            fIcon: BOOL(0),
+            fIcon: 0,
             xHotspot: u32::from(source.hotspot_x()),
             yHotspot: u32::from(source.hotspot_y()),
             hbmMask: hbm_mask,
             hbmColor: hbm_color,
         };
         let created = CreateIconIndirect(&icon_info);
-        crate::win32::ignore(DeleteObject(hbm_color.into()));
-        crate::win32::ignore(DeleteObject(hbm_mask.into()));
+        crate::win32::ignore(DeleteObject(hbm_color));
+        crate::win32::ignore(DeleteObject(hbm_mask));
 
-        let hicon = created.map_err(|_| io::Error::last_os_error())?;
-        Ok(Arc::new(RaiiCursor { handle: HCURSOR(hicon.0) }))
+        if created.is_null() { return Err(io::Error::last_os_error()); }
+        Ok(Arc::new(RaiiCursor { handle: created }))
     }
 }
 /// Builds a 1-bpp WORD-aligned monochrome AND mask for Win32 `CreateIcon` (MSB-first,

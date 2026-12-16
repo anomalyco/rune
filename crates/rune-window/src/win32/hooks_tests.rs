@@ -2,10 +2,11 @@
 //! re-entrant `WM_NCDESTROY` teardown, panic containment, and paste-waker replacement.
 
 use std::cell::{Cell, RefCell};
+use std::ptr;
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{LPARAM, POINTS, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::Foundation::{POINTS, RECT};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WM_COMMAND, WM_ENTERMENULOOP,
     WM_EXITMENULOOP, WM_GETOBJECT, WM_SIZING, WM_USER, WM_WTSSESSION_CHANGE,
     WMSZ_RIGHT, WS_OVERLAPPEDWINDOW,
@@ -33,7 +34,7 @@ use super::window::pack_points;
 
 #[test]
 fn window_flags_no_activate_and_tool_window_and_word_extractors() {
-    use windows::Win32::UI::WindowsAndMessaging::{
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
         WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
@@ -41,10 +42,10 @@ fn window_flags_no_activate_and_tool_window_and_word_extractors() {
     let (_, ex) = base.to_window_styles();
     assert_eq!(ex & WS_EX_NOACTIVATE, WS_EX_NOACTIVATE);
     assert_eq!(ex & WS_EX_TOOLWINDOW, WS_EX_TOOLWINDOW);
-    assert_eq!((ex & WS_EX_APPWINDOW).0, 0, "TOOL_WINDOW must clear WS_EX_APPWINDOW");
+    assert_eq!(ex & WS_EX_APPWINDOW, 0, "TOOL_WINDOW must clear WS_EX_APPWINDOW");
 
     for (x, y) in [(0i16, 0i16), (-1920, -100), (-1, -1), (i16::MIN, i16::MAX)] {
-        let lp = pack_points(POINTS { x, y }).0;
+        let lp = pack_points(POINTS { x, y });
         assert_eq!(loword_i16(lp), x);
         assert_eq!(hiword_i16(lp), y);
         assert_eq!(loword_u16(lp), x as u16);
@@ -54,7 +55,7 @@ fn window_flags_no_activate_and_tool_window_and_word_extractors() {
 
 #[test]
 fn unified_wndproc_standalone_hooks_dispatch_order_deferred_actions_and_teardown() {
-    let hwnd = create_standalone_hwnd(WS_OVERLAPPEDWINDOW.0, 0, [40, 40, 400, 300], false)
+    let hwnd = create_standalone_hwnd(WS_OVERLAPPEDWINDOW, 0, [40, 40, 400, 300], false)
         .expect("standalone RuneWndProc HWND");
     assert!(is_rune_hwnd(hwnd));
 
@@ -179,7 +180,7 @@ fn unified_wndproc_standalone_hooks_dispatch_order_deferred_actions_and_teardown
     let mut msg = MSG::default();
     // SAFETY: drains queued messages for this thread's test window.
     unsafe {
-        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
             DispatchMessageW(&msg);
         }
     }
@@ -276,7 +277,7 @@ fn buffered_pen_cancel_during_finger_event_retains_pen_telemetry_and_pointer_id(
 
 #[test]
 fn hook_panic_is_caught_inside_wndproc_and_reentrant_ncdestroy_is_safe() {
-    let hwnd = create_standalone_hwnd(WS_OVERLAPPEDWINDOW.0, 0, [0, 0, 100, 100], false)
+    let hwnd = create_standalone_hwnd(WS_OVERLAPPEDWINDOW, 0, [0, 0, 100, 100], false)
         .expect("standalone HWND");
 
     struct PanickingChrome;
@@ -323,21 +324,21 @@ fn hook_panic_is_caught_inside_wndproc_and_reentrant_ncdestroy_is_safe() {
 fn read_setting_change_area_handles_null_empty_and_bounded_utf16() {
     let mut buf = [0u16; 128];
     // SAFETY: null `LPARAM(0)` is safe and returns `None`.
-    assert_eq!(unsafe { read_setting_change_area(LPARAM(0), &mut buf) }, None);
+    assert_eq!(unsafe { read_setting_change_area(0, &mut buf) }, None);
 
     let empty = [0u16];
-    let lp_empty = LPARAM(empty.as_ptr().expose_provenance() as isize);
+    let lp_empty = empty.as_ptr().expose_provenance() as isize;
     // SAFETY: `empty` is NUL-terminated UTF-16.
     assert_eq!(unsafe { read_setting_change_area(lp_empty, &mut buf) }, Some(&[][..]));
 
     let slate: Vec<u16> = "ConvertibleSlateMode\0".encode_utf16().collect();
-    let lp_slate = LPARAM(slate.as_ptr().expose_provenance() as isize);
+    let lp_slate = slate.as_ptr().expose_provenance() as isize;
     // SAFETY: `slate` is NUL-terminated UTF-16.
     let got = unsafe { read_setting_change_area(lp_slate, &mut buf) }.unwrap();
     assert_eq!(String::from_utf16_lossy(got), "ConvertibleSlateMode");
 
     let long = [u16::from(b'x'); 200];
-    let lp_long = LPARAM(long.as_ptr().expose_provenance() as isize);
+    let lp_long = long.as_ptr().expose_provenance() as isize;
     // SAFETY: `long` has >128 `u16` elements; scan stops strictly at 128.
     let got_long = unsafe { read_setting_change_area(lp_long, &mut buf) }.unwrap();
     assert_eq!(got_long.len(), 128);

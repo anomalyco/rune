@@ -22,8 +22,7 @@ runtime = [
     "dep:icu_plurals",
     "dep:icu_provider",
     "dep:writeable",
-    "dep:windows",
-    "dep:windows-registry",
+    "dep:windows-sys",
     "dep:objc2-foundation",
     "dep:js-sys",
     "dep:wasm-bindgen",
@@ -52,8 +51,7 @@ icu_provider = { version = "2", features = ["sync"], optional = true }
 writeable = { version = "0.6", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization"], optional = true }
-windows-registry = { version = "0.6", optional = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization"], optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSEnumerator", "NSLocale", "NSString"], optional = true }

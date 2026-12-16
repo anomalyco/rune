@@ -2,20 +2,21 @@
 
 use std::ffi::c_void;
 use std::mem::{self, size_of};
+use std::ptr;
 
-use windows::Win32::Devices::HumanInterfaceDevice::{
+use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
 };
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VIRTUAL_KEY, VK_NUMLOCK, VK_SHIFT,
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_NUMLOCK, VK_SHIFT,
 };
-use windows::Win32::UI::Input::{
+use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
     RAWKEYBOARD, RID_INPUT, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD,
     RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     RI_KEY_E0, RI_KEY_E1, RI_MOUSE_BUTTON_1_DOWN, RI_MOUSE_BUTTON_1_UP, RI_MOUSE_BUTTON_2_DOWN,
     RI_MOUSE_BUTTON_2_UP, RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_3_UP, RI_MOUSE_BUTTON_4_DOWN,
     RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL,
@@ -30,7 +31,7 @@ use crate::keyboard::{KeyCode, PhysicalKey};
 /// Registers or unregisters raw mouse and keyboard hardware events for `target`.
 pub(crate) fn register_all_mice_and_keyboards(target: HWND, filter: DeviceEvents) -> bool {
     let (hwnd_target, flags) = match filter {
-        DeviceEvents::Never => (HWND::default(), RIDEV_REMOVE),
+        DeviceEvents::Never => (ptr::null_mut(), RIDEV_REMOVE),
         DeviceEvents::WhenFocused => (target, RIDEV_DEVNOTIFY),
         DeviceEvents::Always => (target, RIDEV_DEVNOTIFY | RIDEV_INPUTSINK),
     };
@@ -49,7 +50,7 @@ pub(crate) fn register_all_mice_and_keyboards(target: HWND, filter: DeviceEvents
         },
     ];
     // SAFETY: `devices` is a valid slice of initialized `RAWINPUTDEVICE` structs.
-    unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) }.is_ok()
+    unsafe { RegisterRawInputDevices(devices.as_ptr(), devices.len() as u32, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
 }
 
 /// Reads the `RAWINPUT` payload for a `WM_INPUT` message handle.
@@ -63,7 +64,7 @@ pub(crate) fn get_raw_input_data(handle: HRAWINPUT) -> Option<RAWINPUT> {
         GetRawInputData(
             handle,
             RID_INPUT,
-            Some((&raw mut data).cast::<c_void>()),
+            (&raw mut data).cast::<c_void>(),
             &mut data_size,
             header_size,
         )
@@ -73,11 +74,11 @@ pub(crate) fn get_raw_input_data(handle: HRAWINPUT) -> Option<RAWINPUT> {
 
 /// Decodes a `RAWINPUT` packet into zero or more [`DeviceEvent`]s and forwards them via `emit`.
 pub(crate) fn dispatch_raw_input(data: RAWINPUT, mut emit: impl FnMut(DeviceId, DeviceEvent)) {
-    let device_id = DeviceId(data.header.hDevice.0 as usize as u64);
-    if data.header.dwType == RIM_TYPEMOUSE.0 {
+    let device_id = DeviceId(data.header.hDevice as usize as u64);
+    if data.header.dwType == RIM_TYPEMOUSE {
         // SAFETY: `dwType == RIM_TYPEMOUSE` guarantees the `mouse` union field is active.
         let mouse = unsafe { data.data.mouse };
-        if (mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0) == 0 {
+        if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
             let x = f64::from(mouse.lLastX);
             let y = f64::from(mouse.lLastY);
             if x != 0.0 {
@@ -107,7 +108,7 @@ pub(crate) fn dispatch_raw_input(data: RAWINPUT, mut emit: impl FnMut(DeviceId, 
                 emit(device_id, DeviceEvent::Button { button: idx as u32, state });
             }
         }
-    } else if data.header.dwType == RIM_TYPEKEYBOARD.0 {
+    } else if data.header.dwType == RIM_TYPEKEYBOARD {
         // SAFETY: `dwType == RIM_TYPEKEYBOARD` guarantees the `keyboard` union field is active.
         let keyboard = unsafe { data.data.keyboard };
         let state = match keyboard.Message {
@@ -159,7 +160,7 @@ fn get_keyboard_physical_key(keyboard: RAWKEYBOARD) -> Option<PhysicalKey> {
     if scancode == 0xe11d || scancode == 0xe02a {
         return None;
     }
-    let vkey = VIRTUAL_KEY(keyboard.VKey);
+    let vkey = keyboard.VKey;
     let physical_key = if vkey == VK_NUMLOCK {
         PhysicalKey::Code(KeyCode::NumLock)
     } else {

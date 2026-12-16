@@ -343,24 +343,25 @@ pub fn detect_windows_monitor(hmonitor: isize) -> Option<SubpixelOrder> {
 #[cfg(target_os = "windows")]
 mod windows_platform {
     use super::*;
-    use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory,
+    use crate::dwrite_com::{
+        DWRITE_FACTORY_TYPE_SHARED, IDWriteFactory, IDWriteRenderingParams, create_factory,
     };
-    use windows::Win32::Graphics::Gdi::HMONITOR;
+    use rune_core::com::ComPtr;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SPI_GETFONTSMOOTHING, SPI_GETFONTSMOOTHINGORIENTATION, SPI_GETFONTSMOOTHINGTYPE,
         SystemParametersInfoW,
     };
 
     pub(super) fn detect_default() -> SubpixelOrder {
-        // SAFETY: `DWriteCreateFactory` creates/fetches the shared COM factory; `CreateRenderingParams`
-        // and `GetPixelGeometry` are read-only COM methods on the returned reference-counted object.
-        let dwrite = unsafe {
-            DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
-                .and_then(|factory| factory.CreateRenderingParams())
-                .map(|params| from_dwrite_pixel_geometry(params.GetPixelGeometry().0))
-                .ok()
-        };
+        let dwrite = create_factory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).and_then(|factory| {
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: `factory` is a live `IDWriteFactory`; `CreateRenderingParams` writes an owned ref.
+            let hr = unsafe { (factory.vtbl().CreateRenderingParams)(factory.as_raw(), &mut raw) };
+            // SAFETY: `CreateRenderingParams` succeeded and transferred one owned reference.
+            let params = hr.is_ok().then(|| unsafe { ComPtr::<IDWriteRenderingParams>::from_raw(raw) }).flatten()?;
+            // SAFETY: `GetPixelGeometry` is a read-only COM method returning an `i32` enum.
+            Some(from_dwrite_pixel_geometry(unsafe { (params.vtbl().GetPixelGeometry)(params.as_raw()) }))
+        });
         if let Some(order) = dwrite {
             return order;
         }
@@ -371,14 +372,16 @@ mod windows_platform {
         if hmonitor == 0 {
             return None;
         }
-        let hm = HMONITOR(hmonitor as *mut std::ffi::c_void);
+        let hm = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(hmonitor as usize);
+        let factory = create_factory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?;
+        let mut raw = std::ptr::null_mut();
         // SAFETY: `hm` is a non-null monitor handle supplied by `MonitorFromWindow`; DirectWrite
         // returns an error `HRESULT` if the handle is invalid instead of dereferencing it.
-        unsafe {
-            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-            let params = factory.CreateMonitorRenderingParams(hm).ok()?;
-            Some(from_dwrite_pixel_geometry(params.GetPixelGeometry().0))
-        }
+        let hr = unsafe { (factory.vtbl().CreateMonitorRenderingParams)(factory.as_raw(), hm, &mut raw) };
+        // SAFETY: `CreateMonitorRenderingParams` succeeded and transferred one owned reference.
+        let params = hr.is_ok().then(|| unsafe { ComPtr::<IDWriteRenderingParams>::from_raw(raw) }).flatten()?;
+        // SAFETY: `GetPixelGeometry` is a read-only COM method returning an `i32` enum.
+        Some(from_dwrite_pixel_geometry(unsafe { (params.vtbl().GetPixelGeometry)(params.as_raw()) }))
     }
 
     fn detect_spi() -> Option<SubpixelOrder> {

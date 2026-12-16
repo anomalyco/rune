@@ -8,14 +8,16 @@
 
 #![allow(unsafe_code)]
 
-use rune_core::HashMap;
+use std::ptr;
 
+use rune_core::HashMap;
+use rune_core::com::{ComPtr, IUnknown};
 use skrifa::instance::NormalizedCoord;
 use skrifa::{FontRef, MetadataProvider, Tag};
-use windows::Win32::Graphics::DirectWrite::*;
-use windows::core::Interface;
+use windows_sys::Win32::Foundation::RECT;
 
 use super::{owner, skia_gamma};
+use crate::dwrite_com::*;
 use crate::{Atlas, AtlasGlyph, Rasterized};
 
 /// Faces (a font at one set of variation coordinates), and font sources, kept before the cache
@@ -53,21 +55,21 @@ pub(crate) struct Job<'a> {
 /// Fields drop in order: the faces and sources, whose files the loader serves, before the loader
 /// and the factory it's registered with.
 pub(crate) struct DirectWrite {
-    faces: HashMap<(u64, u32, u64), Option<IDWriteFontFace>>,
+    faces: HashMap<(u64, u32, u64), Option<ComPtr<IDWriteFontFace>>>,
     /// Per font blob and index: its resource and the `gasp` facts the rendering mode needs.
     sources: HashMap<(u64, u32), Option<Source>>,
     /// Retired (unregistered and dropped) when sources clear so DirectWrite releases in-memory
     /// font file entries and their `Owner` blob references, then lazily recreated on the next miss.
-    loader: Option<IDWriteInMemoryFontFileLoader>,
+    loader: Option<ComPtr<IDWriteInMemoryFontFileLoader>>,
     /// The same factory as IDWriteFactory2, whose glyph analysis takes a grid-fit mode.
-    factory2: IDWriteFactory2,
-    factory: IDWriteFactory6,
+    factory2: ComPtr<IDWriteFactory2>,
+    factory: ComPtr<IDWriteFactory6>,
     tables: [Option<Box<[u8; 256]>>; 8],
     scratch: Vec<u8>,
 }
 
 struct Source {
-    resource: IDWriteFontResource,
+    resource: ComPtr<IDWriteFontResource>,
     /// The `gasp` ranges (max ppem, behaviour) when its version is 1 or later.
     gasp: Option<Box<[(u16, u16)]>>,
     /// The font has TrueType bytecode (`maxp.maxSizeOfInstructions` above zero).
@@ -78,17 +80,31 @@ struct Source {
 const _: () = assert!(std::mem::size_of::<Source>() <= 32);
 
 impl DirectWrite {
+    fn create_and_register_loader(
+        factory: &ComPtr<IDWriteFactory6>,
+    ) -> Option<ComPtr<IDWriteInMemoryFontFileLoader>> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: `factory` is a live `IDWriteFactory6` (inherits `IDWriteFactory5`).
+        let hr = unsafe { (factory.vtbl().base.CreateInMemoryFontFileLoader)(factory.as_raw(), &mut raw) };
+        // SAFETY: `CreateInMemoryFontFileLoader` succeeded and transferred one owned reference.
+        let loader = hr.is_ok().then(|| unsafe { ComPtr::<IDWriteInMemoryFontFileLoader>::from_raw(raw) }).flatten()?;
+        // SAFETY: `loader` inherits `IDWriteFontFileLoader` at vtable offset 0.
+        let reg_hr = unsafe {
+            (factory.vtbl().base.base.base.base.base.base.RegisterFontFileLoader)(
+                factory.as_raw(),
+                loader.as_raw(),
+            )
+        };
+        reg_hr.is_ok().then_some(loader)
+    }
+
     /// The shared DirectWrite factory, or None where the system lacks variable-font support
     /// (`IDWriteFactory6`, Windows 10 1803).
     pub(crate) fn new() -> Option<DirectWrite> {
-        // SAFETY: plain COM factory creation; the interfaces are reference counted.
-        unsafe {
-            let factory: IDWriteFactory6 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-            let factory2 = factory.cast().ok()?;
-            let loader = factory.CreateInMemoryFontFileLoader().ok()?;
-            factory.RegisterFontFileLoader(&loader).ok()?;
-            Some(DirectWrite { faces: HashMap::default(), sources: HashMap::default(), loader: Some(loader), factory2, factory, tables: Default::default(), scratch: Vec::new() })
-        }
+        let factory = create_factory::<IDWriteFactory6>(DWRITE_FACTORY_TYPE_SHARED)?;
+        let factory2 = factory.query_interface::<IDWriteFactory2>().ok()?;
+        let loader = Self::create_and_register_loader(&factory)?;
+        Some(DirectWrite { faces: HashMap::default(), sources: HashMap::default(), loader: Some(loader), factory2, factory, tables: Default::default(), scratch: Vec::new() })
     }
 
     /// Rasterises `job` into `atlas` with Skia's gamma table for its luminance; None when
@@ -99,23 +115,40 @@ impl DirectWrite {
         let advance = 0.0f32;
         let offset = DWRITE_GLYPH_OFFSET::default();
         let run = DWRITE_GLYPH_RUN {
-            fontFace: std::mem::ManuallyDrop::new(Some(face)),
+            fontFace: face.as_raw(),
             fontEmSize: em,
             glyphCount: 1,
             glyphIndices: &index,
             glyphAdvances: &advance,
             glyphOffsets: &offset,
-            isSideways: false.into(),
+            isSideways: 0,
             bidiLevel: 0,
         };
         let lean = (job.skew as f32).to_radians().tan();
         let transform = DWRITE_MATRIX { m11: 1.0, m12: 0.0, m21: -lean, m22: 1.0, dx: job.phase_x, dy: job.shift_y };
-        // SAFETY: `run` borrows locals that outlive the analysis; the face is released below.
-        let made = unsafe {
-            let analysis = self.factory2.CreateGlyphRunAnalysis(&run, Some(&transform), mode, DWRITE_MEASURING_MODE_NATURAL,
-                DWRITE_GRID_FIT_MODE_ENABLED, DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, 0.0, 0.0);
-            analysis.and_then(|a| {
-                let mut bounds = a.GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1)?;
+        let mut raw_analysis = ptr::null_mut();
+        // SAFETY: `run` and `transform` borrow stack locals (and `face` stays alive until `drop(face)`).
+        let hr = unsafe {
+            (self.factory2.vtbl().CreateGlyphRunAnalysis)(
+                self.factory2.as_raw(),
+                &run,
+                &transform,
+                mode,
+                DWRITE_MEASURING_MODE_NATURAL,
+                DWRITE_GRID_FIT_MODE_ENABLED,
+                DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+                0.0,
+                0.0,
+                &mut raw_analysis,
+            )
+        };
+        let made = if hr.is_ok()
+            // SAFETY: `CreateGlyphRunAnalysis` succeeded and transferred one owned reference.
+            && let Some(a) = unsafe { ComPtr::<IDWriteGlyphRunAnalysis>::from_raw(raw_analysis) }
+        {
+            let mut bounds = RECT::default();
+            // SAFETY: `a` is a live `IDWriteGlyphRunAnalysis` and `bounds` is writable.
+            if unsafe { (a.vtbl().GetAlphaTextureBounds)(a.as_raw(), DWRITE_TEXTURE_CLEARTYPE_3x1, &mut bounds) }.is_ok() {
                 // Smoothed vertically, a glyph shifted down part of a pixel inks one more row.
                 // Its unshifted mask keeps that row, empty, so a gliding glyph's quad keeps one
                 // size across its y phases and moves rather than growing and shrinking.
@@ -125,26 +158,46 @@ impl DirectWrite {
                 let (w, h) = ((bounds.right - bounds.left).max(0) as u32, (bounds.bottom - bounds.top).max(0) as u32);
                 self.scratch.clear();
                 self.scratch.resize((w * h * 3) as usize, 0);
-                if w > 0 && h > 0 {
-                    a.CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut self.scratch)?;
-                }
-                // Skia's A8 from LCD (`RGBToA8`): each pixel's three subpixel coverages, averaged.
-                if !job.lcd {
-                    for i in 0..(w * h) as usize {
-                        let rgb = &self.scratch[i * 3..i * 3 + 3];
-                        self.scratch[i] = ((rgb[0] as u32 + rgb[1] as u32 + rgb[2] as u32) / 3) as u8;
+                let ok = if w > 0 && h > 0 {
+                    // SAFETY: `self.scratch` holds `w * h * 3` writable bytes for `CLEARTYPE_3x1`.
+                    unsafe {
+                        (a.vtbl().CreateAlphaTexture)(
+                            a.as_raw(),
+                            DWRITE_TEXTURE_CLEARTYPE_3x1,
+                            &bounds,
+                            self.scratch.as_mut_ptr(),
+                            self.scratch.len() as u32,
+                        )
                     }
-                    self.scratch.truncate((w * h) as usize);
-                } else if job.bgr {
-                    // DirectWrite `CLEARTYPE_3x1` emits spatial left-to-right coverages; swap outer
-                    // R/B channels so the shared RGB `lcd_mask` shader drives BGR panels accurately.
-                    crate::raster::subpixel::swap_lcd_bgr(&mut self.scratch);
+                    .is_ok()
+                } else {
+                    true
+                };
+                if ok {
+                    // Skia's A8 from LCD (`RGBToA8`): each pixel's three subpixel coverages, averaged.
+                    if !job.lcd {
+                        for i in 0..(w * h) as usize {
+                            let rgb = &self.scratch[i * 3..i * 3 + 3];
+                            self.scratch[i] = ((rgb[0] as u32 + rgb[1] as u32 + rgb[2] as u32) / 3) as u8;
+                        }
+                        self.scratch.truncate((w * h) as usize);
+                    } else if job.bgr {
+                        // DirectWrite `CLEARTYPE_3x1` emits spatial left-to-right coverages; swap outer
+                        // R/B channels so the shared RGB `lcd_mask` shader drives BGR panels accurately.
+                        crate::raster::subpixel::swap_lcd_bgr(&mut self.scratch);
+                    }
+                    Some((bounds, w, h))
+                } else {
+                    None
                 }
-                Ok((bounds, w, h))
-            })
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        drop(std::mem::ManuallyDrop::into_inner(run.fontFace));
-        let (bounds, w, h) = made.ok()?;
+        drop(face);
+        let (bounds, w, h) = made?;
         if w == 0 || h == 0 || !self.scratch.iter().any(|&c| c != 0) {
             return Some(Rasterized::Empty);
         }
@@ -160,7 +213,7 @@ impl DirectWrite {
     }
 
     /// `job`'s face, the rendering mode Skia picks for its size and the em size to ask for.
-    fn face(&mut self, job: &Job<'_>) -> Option<(IDWriteFontFace, DWRITE_RENDERING_MODE, f32)> {
+    fn face(&mut self, job: &Job<'_>) -> Option<(ComPtr<IDWriteFontFace>, DWRITE_RENDERING_MODE, f32)> {
         let source_key = (job.key.0, job.key.1);
         if (self.faces.len() >= MAX_FACES && !self.faces.contains_key(&job.key))
             || (self.sources.len() >= MAX_FACES && !self.sources.contains_key(&source_key))
@@ -175,8 +228,21 @@ impl DirectWrite {
         let (mode, em) = rendering_mode(source, job.ppem);
         let face = self.faces.entry(job.key).or_insert_with(|| {
             let axes = axis_values(job.font, job.coords);
+            let mut raw = ptr::null_mut();
             // SAFETY: the resource outlives the call; DirectWrite copies the axis values.
-            unsafe { source.resource.CreateFontFace(DWRITE_FONT_SIMULATIONS_NONE, &axes).ok()?.cast().ok() }
+            // `axes.as_ptr()` stays non-null even when empty (matching `_In_reads_`).
+            let hr = unsafe {
+                (source.resource.vtbl().CreateFontFace)(
+                    source.resource.as_raw(),
+                    DWRITE_FONT_SIMULATIONS_NONE,
+                    axes.as_ptr(),
+                    axes.len() as u32,
+                    &mut raw,
+                )
+            };
+            // SAFETY: `CreateFontFace` succeeded and transferred one owned reference (`IDWriteFontFace5`).
+            let unk = hr.is_ok().then(|| unsafe { ComPtr::<IUnknown>::from_raw(raw) }).flatten()?;
+            unk.query_interface::<IDWriteFontFace>().ok()
         });
         Some((face.clone()?, mode, em))
     }
@@ -188,8 +254,13 @@ impl DirectWrite {
         self.faces.clear();
         self.sources.clear();
         if let Some(loader) = self.loader.take() {
-            // SAFETY: `loader` was registered with `self.factory` in `new` or `source`.
-            unsafe { self.factory.UnregisterFontFileLoader(&loader) }.ok();
+            // SAFETY: `loader` was registered with `self.factory` in `new` or `make_source`.
+            let _hr = unsafe {
+                (self.factory.vtbl().base.base.base.base.base.base.UnregisterFontFileLoader)(
+                    self.factory.as_raw(),
+                    loader.as_raw(),
+                )
+            };
         }
     }
 
@@ -254,34 +325,44 @@ impl DirectWrite {
     #[cfg(test)]
     pub(crate) fn loader_file_count(&self) -> u32 {
         // SAFETY: `GetFileCount` is a read-only COM query on a live `IDWriteInMemoryFontFileLoader`.
-        self.loader.as_ref().map_or(0, |l| unsafe { l.GetFileCount() })
+        self.loader.as_ref().map_or(0, |l| unsafe { (l.vtbl().GetFileCount)(l.as_raw()) })
     }
 
     fn make_source(
-        factory: &IDWriteFactory6,
-        loader_slot: &mut Option<IDWriteInMemoryFontFileLoader>,
+        factory: &ComPtr<IDWriteFactory6>,
+        loader_slot: &mut Option<ComPtr<IDWriteInMemoryFontFileLoader>>,
         font: &FontRef<'_>,
         blob: &crate::fonts::blob::FontBlob,
         index: u32,
     ) -> Option<Source> {
         if loader_slot.is_none() {
-            // SAFETY: plain COM loader creation and registration on `factory`.
-            let loader = unsafe {
-                let loader = factory.CreateInMemoryFontFileLoader().ok()?;
-                factory.RegisterFontFileLoader(&loader).ok()?;
-                loader
-            };
-            *loader_slot = Some(loader);
+            *loader_slot = Some(Self::create_and_register_loader(factory)?);
         }
         let loader = loader_slot.as_ref()?;
         let data = blob.as_ref();
-        // SAFETY: the owner keeps `data` alive for as long as DirectWrite holds the reference,
+        let owner = owner::new(blob.clone());
+        let mut raw_file = ptr::null_mut();
+        // SAFETY: `owner` keeps `data` alive for as long as DirectWrite holds the reference,
         // so it reads the bytes in place instead of copying them.
-        let resource = unsafe {
-            let owner = owner::new(blob.clone());
-            let file = loader.CreateInMemoryFontFileReference(factory, data.as_ptr().cast(), data.len() as u32, &owner).ok()?;
-            factory.CreateFontResource(&file, index).ok()?
+        let hr_file = unsafe {
+            (loader.vtbl().CreateInMemoryFontFileReference)(
+                loader.as_raw(),
+                factory.as_raw(),
+                data.as_ptr().cast(),
+                data.len() as u32,
+                owner.as_raw(),
+                &mut raw_file,
+            )
         };
+        // SAFETY: `CreateInMemoryFontFileReference` succeeded and transferred one owned reference.
+        let file = hr_file.is_ok().then(|| unsafe { ComPtr::<IDWriteFontFile>::from_raw(raw_file) }).flatten()?;
+        let mut raw_res = ptr::null_mut();
+        // SAFETY: `factory` and `file` are live DirectWrite COM objects.
+        let hr_res = unsafe {
+            (factory.vtbl().CreateFontResource)(factory.as_raw(), file.as_raw(), index, &mut raw_res)
+        };
+        // SAFETY: `CreateFontResource` succeeded and transferred one owned reference.
+        let resource = hr_res.is_ok().then(|| unsafe { ComPtr::<IDWriteFontResource>::from_raw(raw_res) }).flatten()?;
         Some(Source { resource, gasp: gasp(font), hinted: hinted(font) })
     }
 }
@@ -347,7 +428,7 @@ fn axis_values(font: &FontRef<'_>, coords: &[i16]) -> Vec<DWRITE_FONT_AXIS_VALUE
                 };
                 (first_at(false) + first_at(true)) * 0.5
             };
-            DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(v.tag().to_be_bytes())), value }
+            DWRITE_FONT_AXIS_VALUE { axisTag: u32::from_le_bytes(v.tag().to_be_bytes()), value }
         })
         .collect()
 }

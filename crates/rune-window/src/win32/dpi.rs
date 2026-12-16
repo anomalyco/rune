@@ -1,18 +1,19 @@
 //! Per-monitor DPI awareness, DPI queries, maximized frame overhang math, and `WM_DPICHANGED`.
 
 use std::mem;
+use std::ptr;
 use std::sync::{Arc, Mutex, Once};
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, S_OK, WPARAM};
-use windows::Win32::Graphics::Gdi::{
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, S_OK, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
     GetDC, GetDeviceCaps, GetMonitorInfoW, HMONITOR, LOGPIXELSX, MONITOR_DEFAULTTONEAREST,
     MONITORINFO, MonitorFromRect, MonitorFromWindow, ReleaseDC,
 };
-use windows::Win32::UI::HiDpi::{
+use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI, PROCESS_PER_MONITOR_DPI_AWARE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, IsProcessDPIAware, IsZoomed,
     MINMAXINFO, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOZORDER, SYSTEM_METRICS_INDEX, SetWindowPos, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
@@ -44,7 +45,7 @@ pub(crate) fn become_dpi_aware() {
         // SAFETY: process-wide DPI awareness calls with documented Win32 constants.
         unsafe {
             if let Some(set_ctx) = dll::set_process_dpi_awareness_context() {
-                if !set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool() {
+                if set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
                     crate::win32::ignore(set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE));
                 }
             } else if let Some(set_awareness) = dll::set_process_dpi_awareness() {
@@ -86,7 +87,7 @@ pub(crate) unsafe fn hwnd_dpi(hwnd: HWND) -> u32 {
     if let Some(get_dpi_for_monitor) = dll::get_dpi_for_monitor() {
         // SAFETY: caller guarantees `hwnd` is a valid Win32 window handle.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        if !monitor.0.is_null() {
+        if !monitor.is_null() {
             let mut dpi_x = 0u32;
             let mut dpi_y = 0u32;
             // SAFETY: out pointers are valid stack locals.
@@ -101,15 +102,15 @@ pub(crate) unsafe fn hwnd_dpi(hwnd: HWND) -> u32 {
     }
     // SAFETY: `IsProcessDPIAware`, `GetDC`, `GetDeviceCaps`, and `ReleaseDC` are safe Win32 calls.
     unsafe {
-        if !IsProcessDPIAware().as_bool() {
+        if IsProcessDPIAware() == 0 {
             return BASE_DPI;
         }
-        let hdc = GetDC(Some(hwnd));
-        if hdc.0.is_null() {
+        let hdc = GetDC(hwnd);
+        if hdc.is_null() {
             return BASE_DPI;
         }
-        let dpi = GetDeviceCaps(Some(hdc), LOGPIXELSX);
-        ReleaseDC(Some(hwnd), hdc);
+        let dpi = GetDeviceCaps(hdc, LOGPIXELSX as i32);
+        ReleaseDC(hwnd, hdc);
         if dpi > 0 { dpi as u32 } else { BASE_DPI }
     }
 }
@@ -150,10 +151,10 @@ pub(crate) unsafe fn handle_dpichanged(
     lparam: LPARAM,
     userdata: &WindowData,
 ) {
-    let new_dpi = u32::from(loword(wparam.0 as u32));
+    let new_dpi = u32::from(loword(wparam as u32));
     let new_scale = dpi_to_scale_factor(new_dpi);
     // SAFETY: queries Win32 maximized state BEFORE acquiring `window_state_lock()`.
-    let zoomed_before = unsafe { IsZoomed(window) }.as_bool();
+    let zoomed_before = unsafe { IsZoomed(window) } != 0;
     let (old_scale, allow_resize, flags) = {
         let mut state = userdata.window_state_lock();
         let old = state.scale_factor;
@@ -167,7 +168,7 @@ pub(crate) unsafe fn handle_dpichanged(
         (old, allow, state.window_flags)
     };
 
-    let rect_ptr = std::ptr::with_exposed_provenance::<RECT>(lparam.0 as usize);
+    let rect_ptr = std::ptr::with_exposed_provenance::<RECT>(lparam as usize);
     // SAFETY: `lparam` addresses a valid suggested `RECT` during `WM_DPICHANGED`.
     let suggested_rect = unsafe { rect_ptr.read() };
 
@@ -214,14 +215,14 @@ pub(crate) unsafe fn handle_dpichanged(
         false
     } else {
         // SAFETY: queries Win32 maximized state AFTER releasing `window_state_lock()`.
-        let zoomed = unsafe { IsZoomed(window) }.as_bool();
+        let zoomed = unsafe { IsZoomed(window) } != 0;
         should_refit_maximized_on_dpi_change(cur_flags, in_fs, zoomed, false)
     };
 
     let (outer_rect, swp) = if still_maximized {
         // SAFETY: resolves target monitor from the OS suggested rect (fallback: window).
         let mut mon = unsafe { MonitorFromRect(&suggested_rect, MONITOR_DEFAULTTONEAREST) };
-        if mon.0.is_null() {
+        if mon.is_null() {
             // SAFETY: fallback to window's current monitor.
             mon = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
         }
@@ -230,7 +231,7 @@ pub(crate) unsafe fn handle_dpichanged(
             ..Default::default()
         };
         // SAFETY: `info.cbSize` is initialized and `mon` is non-null.
-        let got_info = !mon.0.is_null() && unsafe { GetMonitorInfoW(mon, &mut info) }.as_bool();
+        let got_info = !mon.is_null() && unsafe { GetMonitorInfoW(mon, &mut info) } != 0;
         let rect = if got_info {
             let (fx, fy) = maximized_frame_overhang(new_dpi);
             maximized_outer_rect(info.rcWork, fx, fy)
@@ -251,7 +252,7 @@ pub(crate) unsafe fn handle_dpichanged(
         if dragging_window {
             let mut cursor = POINT::default();
             // SAFETY: queries current cursor screen position to preserve drag grab ratio.
-            if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+            if unsafe { GetCursorPos(&mut cursor) } != 0 {
                 let sug_w = (suggested_rect.right - suggested_rect.left) as f64;
                 if sug_w > 0.0 {
                     let ratio = f64::from(cursor.x - suggested_rect.left) / sug_w;
@@ -269,7 +270,7 @@ pub(crate) unsafe fn handle_dpichanged(
     crate::win32::ignore(unsafe {
         SetWindowPos(
             window,
-            None,
+            ptr::null_mut(),
             outer_rect.left,
             outer_rect.top,
             outer_rect.right - outer_rect.left,
@@ -312,23 +313,23 @@ pub(crate) unsafe fn handle_sizing(
         && ratio.1.is_finite()
         && ratio.0 > 0.0
         && ratio.1 > 0.0
-        && lparam.0 != 0
-        && (WMSZ_LEFT..=WMSZ_BOTTOMRIGHT).contains(&(wparam.0 as u32))
+        && lparam != 0
+        && (WMSZ_LEFT..=WMSZ_BOTTOMRIGHT).contains(&(wparam as u32))
         && !is_maximized(window)
     {
         let (mut wr, mut cr) = (RECT::default(), RECT::default());
         // SAFETY: queries outer and client rects of live `window` on this UI thread.
-        if unsafe { GetWindowRect(window, &mut wr).is_ok() && GetClientRect(window, &mut cr).is_ok() } {
+        if unsafe { GetWindowRect(window, &mut wr) != 0 && GetClientRect(window, &mut cr) != 0 } {
             let chrome_w = ((wr.right - wr.left) - (cr.right - cr.left)).max(0);
             let chrome_h = ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0);
             let min_c = min_size.map(|s| (s.width.max(1), s.height.max(1)));
             let max_c = max_size.map(|s| (s.width.max(1), s.height.max(1)));
-            let rect_ptr = std::ptr::with_exposed_provenance_mut::<RECT>(lparam.0 as usize);
+            let rect_ptr = std::ptr::with_exposed_provenance_mut::<RECT>(lparam as usize);
             // SAFETY: `lparam` addresses a live `RECT` during `WM_SIZING`.
             let old = unsafe { rect_ptr.read() };
             let [left, top, right, bottom] = crate::platform::windows::adjust_win32_aspect_sizing_rect(
                 [old.left, old.top, old.right, old.bottom],
-                wparam.0 as u32,
+                wparam as u32,
                 (chrome_w, chrome_h),
                 ratio,
                 min_c,
@@ -342,7 +343,7 @@ pub(crate) unsafe fn handle_sizing(
 
     let Some(inc) = inc else { return ProcResult::Value(0) };
 
-    let rect_ptr = std::ptr::with_exposed_provenance_mut::<RECT>(lparam.0 as usize);
+    let rect_ptr = std::ptr::with_exposed_provenance_mut::<RECT>(lparam as usize);
     // SAFETY: `lparam` addresses a live `RECT` during `WM_SIZING`.
     let mut rect = unsafe { rect_ptr.read() };
     let adj = flags.adjust_rect(window, rect).unwrap_or(rect);
@@ -368,12 +369,12 @@ pub(crate) unsafe fn handle_sizing(
             dh -= (height + dh) - max.height;
         }
     }
-    match wparam.0 as u32 {
+    match wparam as u32 {
         WMSZ_LEFT | WMSZ_BOTTOMLEFT | WMSZ_TOPLEFT => rect.left -= dw,
         WMSZ_RIGHT | WMSZ_BOTTOMRIGHT | WMSZ_TOPRIGHT => rect.right += dw,
         _ => {}
     }
-    match wparam.0 as u32 {
+    match wparam as u32 {
         WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT => rect.top -= dh,
         WMSZ_BOTTOM | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => rect.bottom += dh,
         _ => {}
@@ -385,7 +386,7 @@ pub(crate) unsafe fn handle_sizing(
 
 /// Applies `min_size` and `max_size` outer track bounds during `WM_GETMINMAXINFO`.
 pub(crate) unsafe fn handle_getminmaxinfo(window: HWND, lparam: LPARAM, userdata: &WindowData) {
-    let mmi_ptr = std::ptr::with_exposed_provenance_mut::<MINMAXINFO>(lparam.0 as usize);
+    let mmi_ptr = std::ptr::with_exposed_provenance_mut::<MINMAXINFO>(lparam as usize);
     let (flags, scale, min_size, max_size) = {
         let state = userdata.window_state_lock();
         (state.window_flags, state.scale_factor, state.min_size, state.max_size)

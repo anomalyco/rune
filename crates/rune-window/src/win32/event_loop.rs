@@ -14,20 +14,20 @@ use std::time::Duration;
 
 use raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, WindowsDisplayHandle};
 use rune_core::time::now;
-use windows::Win32::Foundation::{GetLastError, HANDLE, HWND, LPARAM, WAIT_FAILED, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
-use windows::Win32::System::Threading::{
+use windows_sys::Win32::Foundation::{GetLastError, HWND, WAIT_FAILED};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThreadId, INFINITE,
     SetWaitableTimer, TIMER_ALL_ACCESS,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GWL_STYLE, GWL_USERDATA, MSG,
     MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
     QS_ALLINPUT, RegisterClassExW, RegisterWindowMessageA, TranslateMessage, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP,
     WS_VISIBLE,
 };
-use windows::core::{BOOL, PCSTR, PCWSTR};
+use windows_sys::core::BOOL;
 
 use crate::backend::{
     ActiveLoopBackend, DisplayBackend, EventLoopBackend, ProxyBackend,
@@ -107,7 +107,7 @@ impl LazyMessageId {
         if cached != 0 { return cached; }
         debug_assert!(self.name.last() == Some(&0));
         // SAFETY: `self.name` is a static NUL-terminated ASCII string.
-        let id = unsafe { RegisterWindowMessageA(PCSTR(self.name.as_ptr())) };
+        let id = unsafe { RegisterWindowMessageA(self.name.as_ptr()) };
         assert_ne!(id, 0, "RegisterWindowMessageA failed");
         self.id.store(id, Ordering::Relaxed);
         id
@@ -160,9 +160,9 @@ impl EventLoopThreadExecutor {
         }
         // SAFETY: posts a payload-free wake signal (`WPARAM(0)`) to the helper HWND.
         let posted = unsafe {
-            PostMessageW(Some(self.target_window.raw()), EXEC_MSG_ID.get(), WPARAM(0), LPARAM(0))
+            PostMessageW(self.target_window.raw(), EXEC_MSG_ID.get(), 0, 0)
         };
-        if posted.is_err() {
+        if posted == 0 {
             let mut cancelled: Option<ThreadExecTask> = None;
             let rejected = {
                 let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,9 +232,9 @@ impl<T: Send + 'static> ProxyBackend<T> for Win32EventLoopProxy<T> {
         }
         // SAFETY: `PostMessageW` safely wakes the thread event target window from any thread.
         let posted = unsafe {
-            PostMessageW(Some(self.target_window.raw()), USER_EVENT_MSG_ID.get(), WPARAM(0), LPARAM(0))
+            PostMessageW(self.target_window.raw(), USER_EVENT_MSG_ID.get(), 0, 0)
         };
-        if posted.is_err() {
+        if posted == 0 {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = q.iter().rposition(|(entry_id, _)| *entry_id == id) {
                 if let Some((_, ev)) = q.remove(pos) {
@@ -435,7 +435,7 @@ fn dispatch_peeked_messages(runner: &EventLoopRunner) {
     loop {
         // SAFETY: standard Win32 message pump on the event loop thread.
         unsafe {
-            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { break; }
+            if PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) == 0 { break; }
             ignore(TranslateMessage(&msg));
             DispatchMessageW(&msg);
         }
@@ -454,8 +454,8 @@ pub(super) fn create_event_target_window() -> HWND {
     let wc = WNDCLASSEXW {
         cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(thread_event_target_callback),
-        hInstance: hinstance.into(),
-        lpszClassName: PCWSTR(class_name.as_ptr()),
+        hInstance: hinstance,
+        lpszClassName: class_name.as_ptr(),
         ..Default::default()
     };
     // SAFETY: registers the thread-event-target window class (idempotent if already registered).
@@ -466,17 +466,17 @@ pub(super) fn create_event_target_window() -> HWND {
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-            PCWSTR(class_name.as_ptr()), PCWSTR(title.as_ptr()), WS_OVERLAPPED,
-            0, 0, 0, 0, None, None, Some(hinstance.into()), None,
+            class_name.as_ptr(), title.as_ptr(), WS_OVERLAPPED,
+            0, 0, 0, 0, ptr::null_mut(), ptr::null_mut(), hinstance, ptr::null(),
         )
-    }
-    .expect("CreateWindowExW failed for Rune thread event target");
+    };
+    assert!(!hwnd.is_null(), "CreateWindowExW failed for Rune thread event target");
 
-    let cloak = BOOL(1);
+    let cloak: BOOL = 1;
     // SAFETY: cloaks the helper window BEFORE setting `WS_VISIBLE` so UIA and pickers ignore it.
-    ignore(unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&raw const cloak).cast::<c_void>(), mem::size_of::<BOOL>() as u32) });
+    ignore(unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK as u32, (&raw const cloak).cast::<c_void>(), mem::size_of::<BOOL>() as u32) });
     // SAFETY: sets `WS_VISIBLE | WS_POPUP` so `WM_PAINT` still fires during modal loops.
-    unsafe { set_window_long(hwnd, GWL_STYLE, (WS_VISIBLE | WS_POPUP).0 as isize) };
+    unsafe { set_window_long(hwnd, GWL_STYLE, (WS_VISIBLE | WS_POPUP) as isize) };
     hwnd
 }
 
@@ -503,11 +503,10 @@ fn dur2timeout(dur: Duration) -> u32 {
 fn create_high_resolution_timer() -> Option<OwnedHandle> {
     // SAFETY: creates an unnamed high-resolution waitable timer.
     let handle = unsafe {
-        CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
-    }
-    .ok()?;
+        CreateWaitableTimerExW(ptr::null(), ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
+    };
     // SAFETY: `handle` is an owned non-null kernel timer handle.
-    (!handle.0.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle.0) })
+    (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 unsafe fn set_high_resolution_timer(timer: RawHandle, timeout: Duration) -> Result<(), u32> {
@@ -517,10 +516,12 @@ unsafe fn set_high_resolution_timer(timer: RawHandle, timeout: Duration) -> Resu
         timeout.as_secs() * INTERVALS_PER_SEC + u64::from(timeout.subsec_nanos() / INTERVAL_NS);
     let due_time = -(intervals as i64);
     // SAFETY: `timer` is a valid waitable timer handle and `due_time` is negative relative 100ns ticks.
-    unsafe { SetWaitableTimer(HANDLE(timer), &due_time, 0, None, None, false) }.map_err(|_| {
+    if unsafe { SetWaitableTimer(timer, &due_time, 0, None, ptr::null(), 0) } != 0 {
+        Ok(())
+    } else {
         // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
-        unsafe { GetLastError().0 }
-    })
+        Err(unsafe { GetLastError() })
+    }
 }
 
 fn wait_for_messages_impl(high_res_timer: &mut Option<OwnedHandle>, control_flow: ControlFlow) {
@@ -543,11 +544,11 @@ fn wait_for_messages_impl(high_res_timer: &mut Option<OwnedHandle>, control_flow
         _ => false,
     };
     let wait_ms = timeout.map_or(INFINITE, dur2timeout);
-    let handles = [HANDLE(raw_timer.unwrap_or(ptr::null_mut()))];
-    let slice = if use_timer { &handles[..1] } else { &handles[..0] };
+    let handles = [raw_timer.unwrap_or(ptr::null_mut())];
+    let (count, ptr) = if use_timer { (1, handles.as_ptr()) } else { (0, ptr::null()) };
     // SAFETY: `QS_ALLINPUT` ensures UIA accessibility and posted wake messages unblock the wait.
     let res = unsafe {
-        MsgWaitForMultipleObjectsEx(Some(slice), wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        MsgWaitForMultipleObjectsEx(count, ptr, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
     };
     if res == WAIT_FAILED {
         // SAFETY: `GetLastError` reads the calling thread's last Win32 error code before

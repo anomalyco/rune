@@ -2,13 +2,14 @@
 
 use std::io;
 use std::mem;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bitflags::bitflags;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::InvalidateRgn;
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMenu,
     GetWindowLongW, GetWindowPlacement, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed,
     MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
@@ -392,14 +393,14 @@ impl WindowFlags {
             unsafe {
                 crate::win32::ignore(SetWindowPos(
                     window,
-                    Some(insert_after),
+                    insert_after,
                     0,
                     0,
                     0,
                     0,
                     SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 ));
-                crate::win32::ignore(InvalidateRgn(window, None, false));
+                crate::win32::ignore(InvalidateRgn(window, ptr::null_mut(), 0));
             }
         }
 
@@ -437,8 +438,8 @@ impl WindowFlags {
                 | if new.contains(Self::CLOSABLE) { MF_ENABLED } else { MF_DISABLED };
             // SAFETY: updates the Close menu item on `window`'s system menu.
             unsafe {
-                let menu = GetSystemMenu(window, false);
-                if !menu.0.is_null() {
+                let menu = GetSystemMenu(window, 0);
+                if !menu.is_null() {
                     crate::win32::ignore(EnableMenuItem(menu, SC_CLOSE, flags));
                 }
             }
@@ -460,11 +461,11 @@ impl WindowFlags {
             crate::win32::ignore(SendMessageW(
                 window,
                 SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(),
-                Some(WPARAM(1)),
-                Some(LPARAM(0)),
+                1,
+                0,
             ));
             if !new.contains(Self::MINIMIZED) {
-                let is_zoomed = IsZoomed(window).as_bool();
+                let is_zoomed = IsZoomed(window) != 0;
                 let hidden_restore = if !new.contains(Self::VISIBLE)
                     && new.contains(Self::MAXIMIZED)
                     && !is_zoomed
@@ -479,12 +480,12 @@ impl WindowFlags {
                         length: mem::size_of::<WINDOWPLACEMENT>() as u32,
                         ..Default::default()
                     };
-                    if GetWindowPlacement(window, &mut placement).is_ok()
+                    if GetWindowPlacement(window, &mut placement) != 0
                         && placement.rcNormalPosition.right > placement.rcNormalPosition.left
                         && placement.rcNormalPosition.bottom > placement.rcNormalPosition.top
                     {
                         placement.flags &= !WPF_RESTORETOMAXIMIZED;
-                        placement.showCmd = SW_HIDE.0 as u32;
+                        placement.showCmd = SW_HIDE as u32;
                         Some(placement)
                     } else {
                         None
@@ -492,8 +493,8 @@ impl WindowFlags {
                 } else {
                     None
                 };
-                SetWindowLongW(window, GWL_STYLE, style.0 as i32);
-                SetWindowLongW(window, GWL_EXSTYLE, style_ex.0 as i32);
+                SetWindowLongW(window, GWL_STYLE, style as i32);
+                SetWindowLongW(window, GWL_EXSTYLE, style_ex as i32);
                 if let Some(placement) = hidden_restore {
                     crate::win32::ignore(SetWindowPlacement(window, &placement));
                 }
@@ -506,12 +507,12 @@ impl WindowFlags {
             {
                 swp |= SWP_NOACTIVATE;
             }
-            crate::win32::ignore(SetWindowPos(window, None, 0, 0, 0, 0, swp));
+            crate::win32::ignore(SetWindowPos(window, ptr::null_mut(), 0, 0, 0, 0, swp));
             crate::win32::ignore(SendMessageW(
                 window,
                 SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(),
-                Some(WPARAM(0)),
-                Some(LPARAM(0)),
+                0,
+                0,
             ));
         }
     }
@@ -519,25 +520,27 @@ impl WindowFlags {
     pub(crate) fn adjust_rect(self, hwnd: HWND, mut rect: RECT) -> io::Result<RECT> {
         // SAFETY: reads `hwnd` styles and adjusts `rect` for its non-client frame at current DPI.
         unsafe {
-            let mut style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
-            let style_ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+            let mut style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let style_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             if !self.contains(Self::MARKER_DECORATIONS) {
                 style &= !(WS_CAPTION | WS_SIZEBOX);
             }
-            let has_menu = !GetMenu(hwnd).0.is_null();
+            let has_menu = !GetMenu(hwnd).is_null();
             if let (Some(get_dpi), Some(adjust_for_dpi)) =
                 (dll::get_dpi_for_window(), dll::adjust_window_rect_ex_for_dpi())
             {
                 let dpi = get_dpi(hwnd);
-                if adjust_for_dpi(&mut rect, style, has_menu.into(), style_ex, dpi).as_bool() {
+                if adjust_for_dpi(&mut rect, style, i32::from(has_menu), style_ex, dpi) != 0 {
                     Ok(rect)
                 } else {
                     Err(io::Error::last_os_error())
                 }
             } else {
-                AdjustWindowRectEx(&mut rect, style, has_menu, style_ex)
-                    .map(|()| rect)
-                    .map_err(|_| io::Error::last_os_error())
+                if AdjustWindowRectEx(&mut rect, style, i32::from(has_menu), style_ex) != 0 {
+                    Ok(rect)
+                } else {
+                    Err(io::Error::last_os_error())
+                }
             }
         }
     }
@@ -557,14 +560,14 @@ impl WindowFlags {
         unsafe {
             crate::win32::ignore(SetWindowPos(
                 hwnd,
-                None,
+                ptr::null_mut(),
                 0,
                 0,
                 outer.width as i32,
                 outer.height as i32,
                 SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOREPOSITION | SWP_NOMOVE | SWP_NOACTIVATE,
             ));
-            crate::win32::ignore(InvalidateRgn(hwnd, None, false));
+            crate::win32::ignore(InvalidateRgn(hwnd, ptr::null_mut(), 0));
         }
     }
 }

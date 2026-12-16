@@ -25,6 +25,8 @@ use rune_core::tok::{Family, TextStyle};
 mod atlas;
 mod block;
 mod direction;
+#[cfg(target_os = "windows")]
+pub(crate) mod dwrite_com;
 #[doc(hidden)]
 pub mod engine;
 #[doc(hidden)]

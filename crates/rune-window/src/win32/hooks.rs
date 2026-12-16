@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use bitflags::bitflags;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     DM_POINTERHITTEST, HTCLIENT, MA_ACTIVATE, PostMessageW, WM_ACTIVATE, WM_ACTIVATEAPP,
     WM_COMMAND, WM_ENTERMENULOOP, WM_EXITMENULOOP, WM_GETOBJECT, WM_IME_COMPOSITION,
     WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_REQUEST, WM_IME_STARTCOMPOSITION,
@@ -135,7 +135,7 @@ pub(crate) struct PressPointScope {
 
 impl PressPointScope {
     pub(crate) fn enter(hwnd: HWND, x: i32, y: i32, activated: Option<bool>) -> Self {
-        let raw = hwnd.0 as isize;
+        let raw = hwnd as isize;
         let prev_point = ACTIVE_PRESS_POINT.replace(Some((raw, x, y)));
         let prev_activated = activated.map(|act| ACTIVE_BUTTON_ACTIVATED.replace(Some((raw, act))));
         Self { prev_point, prev_activated }
@@ -199,10 +199,10 @@ pub(crate) unsafe fn read_setting_change_area(
     lparam: LPARAM,
     buf: &mut [u16; 128],
 ) -> Option<&[u16]> {
-    if lparam.0 == 0 {
+    if lparam == 0 {
         return None;
     }
-    let ptr = std::ptr::with_exposed_provenance::<u16>(lparam.0 as usize);
+    let ptr = std::ptr::with_exposed_provenance::<u16>(lparam as usize);
     let mut len = 0usize;
     while len < buf.len() {
         // SAFETY: `lparam` on `WM_SETTINGCHANGE` addresses a NUL-terminated UTF-16 string.
@@ -249,7 +249,7 @@ pub(crate) unsafe fn handle_system_settings_change(
     };
     let hook = *SYSTEM_SETTINGS_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hook) = hook {
-        hook(window.0 as isize, msg, wparam.0, area, &mut run_theme_check);
+        hook(window as isize, msg, wparam, area, &mut run_theme_check);
     } else {
         run_theme_check();
     }
@@ -257,13 +257,13 @@ pub(crate) unsafe fn handle_system_settings_change(
 
 pub(crate) fn register_live_window(hwnd: HWND, ptr: NonNull<WindowData>) {
     LIVE_WINDOWS.with(|map| {
-        map.borrow_mut().insert(hwnd.0 as isize, ptr);
+        map.borrow_mut().insert(hwnd as isize, ptr);
     });
 }
 
 pub(crate) fn unregister_live_window(hwnd: HWND) {
     LIVE_WINDOWS.with(|map| {
-        map.borrow_mut().remove(&(hwnd.0 as isize));
+        map.borrow_mut().remove(&(hwnd as isize));
     });
 }
 
@@ -440,9 +440,9 @@ impl WindowHooks {
         self.deferred_actions.borrow_mut().push_back((id, action));
         // SAFETY: posts registered `DEFERRED_ACTION_MSG_ID` to live UI-thread `hwnd`.
         let posted = unsafe {
-            PostMessageW(Some(hwnd), DEFERRED_ACTION_MSG_ID.get(), WPARAM(id as usize), LPARAM(0))
+            PostMessageW(hwnd, DEFERRED_ACTION_MSG_ID.get(), id as usize, 0)
         };
-        if posted.is_err() {
+        if posted == 0 {
             let dropped = {
                 let mut q = self.deferred_actions.borrow_mut();
                 q.iter().position(|(k, _)| *k == id).and_then(|pos| q.remove(pos))
@@ -476,7 +476,7 @@ impl WindowHooks {
         if mask.is_empty() {
             return core(lparam);
         }
-        let raw_hwnd = hwnd.0 as isize;
+        let raw_hwnd = hwnd as isize;
 
         // 1. popup_parents (LIFO reverse order)
         if mask.contains(HookMask::POPUP_PARENT) {
@@ -595,7 +595,7 @@ impl WindowHooks {
     /// Extracts every hook out of its `RefCell` before invoking `on_ncdestroy` or dropping it, and
     /// loop-drains deferred actions strictly AFTER all `on_ncdestroy` callbacks finish.
     pub(crate) fn on_ncdestroy(&self, hwnd: HWND) {
-        let raw = hwnd.0 as isize;
+        let raw = hwnd as isize;
         self.mask.set(HookMask::empty());
         self.mouse_activate_pending.set(None);
         self.paste_pending.set(0);
@@ -664,7 +664,7 @@ pub(crate) fn take_hwnd_pending_pastes(hwnd: isize) -> u32 {
 }
 
 pub(crate) fn post_hwnd_deferred_action(hwnd: isize, action: Box<dyn FnOnce(bool)>) -> bool {
-    let raw = HWND(std::ptr::with_exposed_provenance_mut::<c_void>(hwnd as usize));
+    let raw = std::ptr::with_exposed_provenance_mut::<c_void>(hwnd as usize);
     with_live_window(hwnd, |wd| wd.hooks.post_deferred_action(raw, action)).unwrap_or(false)
 }
 
@@ -751,7 +751,7 @@ impl Win32Window {
         if self.is_destroyed() || !self.in_event_loop_thread() {
             return None;
         }
-        let raw = self.hwnd().0 as isize;
+        let raw = self.hwnd() as isize;
         (raw != 0).then_some(raw)
     }
     pub(crate) fn set_no_activate(&self, on: bool) { self.update_flags(move |f| f.set(WindowFlags::NO_ACTIVATE, on)); }

@@ -5,22 +5,23 @@
 //! can never hijack an optional OS API lookup.
 
 use std::ffi::c_void;
+use std::ptr;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, NTSTATUS, RECT};
-use windows::Win32::Graphics::Gdi::HMONITOR;
-use windows::Win32::System::LibraryLoader::{
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE, HWND, NTSTATUS, RECT};
+use windows_sys::Win32::Graphics::Gdi::HMONITOR;
+use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows::Win32::UI::HiDpi::{
+use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, MONITOR_DPI_TYPE, PROCESS_DPI_AWARENESS,
 };
-use windows::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     SYSTEM_METRICS_INDEX, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
-use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR};
+use windows_sys::core::{BOOL, HRESULT};
 
 /// Undocumented `SetWindowCompositionAttribute` payload for dark-mode title bar tinting.
 #[repr(C)]
@@ -66,31 +67,32 @@ pub(crate) fn load_system32_dll(dll_name: &str) -> Option<HMODULE> {
     let wide: Vec<u16> = dll_name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is NUL-terminated UTF-16 and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts
     // resolution strictly to the OS System32 directory.
-    unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
+    let m = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    (!m.is_null()).then_some(m)
 }
 
 fn user32() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
-    (*MOD.get_or_init(|| load_system32_dll("user32.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
+    (*MOD.get_or_init(|| load_system32_dll("user32.dll").map(|m| m as isize)))
+        .map(|raw| std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize))
 }
 
 fn shcore() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
-    (*MOD.get_or_init(|| load_system32_dll("shcore.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
+    (*MOD.get_or_init(|| load_system32_dll("shcore.dll").map(|m| m as isize)))
+        .map(|raw| std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize))
 }
 
 fn uxtheme() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
-    (*MOD.get_or_init(|| load_system32_dll("uxtheme.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
+    (*MOD.get_or_init(|| load_system32_dll("uxtheme.dll").map(|m| m as isize)))
+        .map(|raw| std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize))
 }
 
 fn ntdll() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
-    (*MOD.get_or_init(|| load_system32_dll("ntdll.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
+    (*MOD.get_or_init(|| load_system32_dll("ntdll.dll").map(|m| m as isize)))
+        .map(|raw| std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize))
 }
 
 fn proc_by_name(module: Option<HMODULE>, name: &'static [u8]) -> Option<*const c_void> {
@@ -98,14 +100,14 @@ fn proc_by_name(module: Option<HMODULE>, name: &'static [u8]) -> Option<*const c
     let module = module?;
     // SAFETY: `module` is a live System32 HMODULE kept loaded for the process lifetime and
     // `name` is a NUL-terminated ASCII symbol name.
-    let f = unsafe { GetProcAddress(module, PCSTR(name.as_ptr())) }?;
+    let f = unsafe { GetProcAddress(module, name.as_ptr()) }?;
     Some(f as *const c_void)
 }
 
 fn proc_by_ordinal(module: Option<HMODULE>, ordinal: u16) -> Option<*const c_void> {
     let module = module?;
     // SAFETY: `MAKEINTRESOURCEA(ordinal)` passes an integer ordinal in the low 16 bits of PCSTR.
-    let f = unsafe { GetProcAddress(module, PCSTR::from_raw(std::ptr::without_provenance::<u8>(ordinal as usize))) }?;
+    let f = unsafe { GetProcAddress(module, std::ptr::without_provenance::<u8>(ordinal as usize)) }?;
     Some(f as *const c_void)
 }
 
