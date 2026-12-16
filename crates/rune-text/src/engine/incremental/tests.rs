@@ -55,6 +55,7 @@ fn assert_shaped_eq_0ulp(label: &str, a: &ShapedParagraph, b: &ShapedParagraph) 
         assert_eq!(ra.cluster_range(), rb.cluster_range(), "{label}: run {i} clusters");
         assert_eq!(ra.bidi_level, rb.bidi_level, "{label}: run {i} bidi_level");
         assert_eq!(ra.font_size.to_bits(), rb.font_size.to_bits(), "{label}: run {i} font_size");
+        assert_eq!(ra.advance.to_bits(), rb.advance.to_bits(), "{label}: run {i} advance");
         assert_eq!(ra.synth_bold, rb.synth_bold, "{label}: run {i} synth_bold");
         assert_eq!(ra.flags, rb.flags, "{label}: run {i} flags");
         assert_eq!(a.run_coords(i), b.run_coords(i), "{label}: run {i} coords");
@@ -329,4 +330,54 @@ fn stage1_preserves_adjacent_same_face_distinct_script_prefix_and_suffix_runs() 
     let cold_bp = cold_sc.break_paragraph(cold_shaped, &break_params);
     assert_eq!(target.lines.len(), cold_bp.lines.len());
     assert_eq!(target.glyph_slices, cold_bp.glyph_slices, "prefix/suffix glyph_slices must match cold 1:1");
+}
+
+#[test]
+fn stage1_run_advance_0ulp_parity_on_2048_n_to_h_no_kern_14px() {
+    use crate::engine::Feature;
+
+    let (fonts, sans) = make_collection();
+    let no_kern = [Feature::new(*b"kern", 0)];
+    let mut span = default_span(&sans, 14.0);
+    span.features = &no_kern;
+
+    let old_text = "n".repeat(2_048);
+    let mut new_text = old_text.clone();
+    new_text.replace_range(1_024..1_025, "h");
+
+    for ascii_fast in [true, false] {
+        let mut scratch = EngineScratch::new();
+        scratch.shaper.ascii_fast_path = ascii_fast;
+        let old_shaped = scratch.shape_paragraph(
+            &old_text, &span, &[], &[], &[], BaseDirection::Ltr,
+            AnalysisMode::default(), LineBreakConfig::default(), true, &fonts,
+        );
+        let params = IncrementalShapeParams {
+            old_shaped: &old_shaped,
+            old_text: &old_text,
+            new_text: &new_text,
+            edit_start: 1_024,
+            old_edit_end: 1_025,
+            new_edit_end: 1_025,
+            default_span: &span,
+            default_style_idx: 0,
+            base_direction: BaseDirection::Ltr,
+            mode: AnalysisMode::default(),
+            line_break: LineBreakConfig::default(),
+            whole_text_is_plain_ascii: true,
+            has_bidi: false,
+            has_brackets_or_explicit: false,
+            verified_faces: None,
+        };
+        let out = scratch.try_shape_incremental(&fonts, &params).expect("must hit Stage-1 incremental");
+        let cold = shape_cold(&fonts, &span, &new_text, BaseDirection::Ltr, ascii_fast);
+        assert_eq!(out.shaped.runs.len(), 1);
+        assert_eq!(cold.runs.len(), 1);
+        assert_eq!(
+            out.shaped.runs[0].advance.to_bits(),
+            cold.runs[0].advance.to_bits(),
+            "ascii_fast={ascii_fast}: 2048 'n'->'h' at 14px kern=0 must match ShapedRun.advance bit-for-bit",
+        );
+        assert_shaped_eq_0ulp(&format!("2048_n_to_h ascii_fast={ascii_fast}"), &out.shaped, &cold);
+    }
 }

@@ -295,9 +295,12 @@ impl RunEmitter {
         self.runs.push(run);
     }
 
-    fn push_or_coalesce(&mut self, run: ShapedRun, style_idx: u32, coords: &[i16]) {
+    /// Appends `run`, coalescing with the immediately preceding run when all attributes match.
+    /// Returns `(run_index, coalesced)` when a non-empty run was emitted; caller recomputes
+    /// `advance` in exact left-to-right `Shaper` order whenever `coalesced` or the run was split.
+    fn push_or_coalesce(&mut self, run: ShapedRun, style_idx: u32, coords: &[i16]) -> Option<(usize, bool)> {
         if run.cluster_start >= run.cluster_end {
-            return;
+            return None;
         }
         let can_coalesce = self.runs.last().is_some_and(|prev| {
             let prev_style = *self.run_style_indices.last().unwrap_or(&0);
@@ -316,14 +319,15 @@ impl RunEmitter {
                 && self.last_coords() == coords
         });
         if can_coalesce {
-            let prev = self.runs.last_mut().expect("checked Some");
+            let idx = self.runs.len() - 1;
+            let prev = &mut self.runs[idx];
             prev.byte_end = run.byte_end;
             prev.cluster_end = run.cluster_end;
             prev.glyph_end = run.glyph_end;
-            prev.advance += run.advance;
-            return;
+            return Some((idx, true));
         }
         self.push_verbatim(run, style_idx, coords);
+        Some((self.runs.len() - 1, false))
     }
 }
 
@@ -445,18 +449,20 @@ pub(super) fn splice_shaped_paragraph(
     }
 
     // 4. Splice runs, preserving untouched prefix & suffix run boundaries 1:1 (never coalescing
-    //    adjacent distinct-script same-face runs) and computing split advances in O(window).
+    //    adjacent distinct-script same-face runs). Untouched runs keep their exact original
+    //    `advance`; every split or coalesced run is recorded in `dirty_advances` and recomputed
+    //    left-to-right once the spliced `ligature_advances` table is ready for 0-ULP parity.
     let mut emitter = RunEmitter::from_old(old, old.runs.len() + win.runs.len());
+    let mut dirty_advances: Vec<usize> = Vec::with_capacity(4);
+    let mark_dirty = |list: &mut Vec<usize>, idx: usize| {
+        if !list.contains(&idx) {
+            list.push(idx);
+        }
+    };
     let start_ri = old.runs.partition_point(|r| (r.cluster_end as usize) <= old_right_seam);
-    let mid_run_count = win
-        .runs
-        .iter()
-        .filter(|r| (r.cluster_start as usize).max(win_left_seam) < (r.cluster_end as usize).min(win_right_seam))
-        .count();
 
-    // 4a. Prefix runs overlapping 0..left_seam (strictly verbatim; no prefix coalescing!).
+    // 4a. Prefix runs overlapping 0..left_seam (strictly verbatim; no prefix coalescing).
     let mut split_left_ri: Option<usize> = None;
-    let mut same_run_single_mid = false;
     for (ri, run) in old.runs.iter().enumerate() {
         let rs = run.cluster_start as usize;
         let re = (run.cluster_end as usize).min(left_seam);
@@ -469,22 +475,13 @@ pub(super) fn splice_shaped_paragraph(
             emitter.push_verbatim(*run, style_idx, coords);
         } else {
             split_left_ri = Some(ri);
-            let byte_end = old.cluster_byte_range(re - 1).end as u32;
-            let glyph_end = old_prefix_glyph_end as u32;
-            let adv = if ri == start_ri && old_right_seam < run.cluster_end as usize && mid_run_count == 1 {
-                same_run_single_mid = true;
-                run.advance - sum_cluster_advances(&old.clusters, &old.ligature_advances, left_seam, old_right_seam)
-            } else if (run.cluster_end as usize) <= old_right_seam {
-                run.advance - sum_cluster_advances(&old.clusters, &old.ligature_advances, re, run.cluster_end as usize)
-            } else {
-                sum_cluster_advances(&old.clusters, &old.ligature_advances, rs, re)
-            };
             let mut split = *run;
-            split.byte_end = byte_end;
+            split.byte_end = old.cluster_byte_range(re - 1).end as u32;
             split.cluster_end = re as u32;
-            split.glyph_end = glyph_end;
-            split.advance = adv;
+            split.glyph_end = old_prefix_glyph_end as u32;
+            let idx = emitter.runs.len();
             emitter.push_verbatim(split, style_idx, coords);
+            mark_dirty(&mut dirty_advances, idx);
             break;
         }
     }
@@ -514,27 +511,28 @@ pub(super) fn splice_shaped_paragraph(
         } else {
             prefix_glyph_end(&win.runs, &win.clusters, &win.large_cluster_glyph_lens, win.glyphs.len(), re)
         };
-        let new_gs = shift_u32(g_start as u32, mid_glyph_delta)?;
-        let new_ge = shift_u32(g_end as u32, mid_glyph_delta)?;
-        let adv = if rs == run.cluster_start as usize && re == run.cluster_end as usize {
-            run.advance
-        } else {
-            sum_cluster_advances(&win.clusters, &win.ligature_advances, rs, re)
-        };
+        let is_split = rs != run.cluster_start as usize || re != run.cluster_end as usize;
         let mut nr = *run;
         nr.byte_start = byte_start;
         nr.byte_end = byte_end;
         nr.cluster_start = new_cs;
         nr.cluster_end = new_ce;
-        nr.glyph_start = new_gs;
-        nr.glyph_end = new_ge;
+        nr.glyph_start = shift_u32(g_start as u32, mid_glyph_delta)?;
+        nr.glyph_end = shift_u32(g_end as u32, mid_glyph_delta)?;
         nr.face_id = face_id;
         nr.metrics_index = metrics_index;
-        nr.advance = adv;
         if is_first_mid && split_left_ri.is_some() {
-            emitter.push_or_coalesce(nr, default_style_idx, coords);
+            if let Some((idx, coalesced)) = emitter.push_or_coalesce(nr, default_style_idx, coords)
+                && (coalesced || is_split)
+            {
+                mark_dirty(&mut dirty_advances, idx);
+            }
         } else {
+            let idx = emitter.runs.len();
             emitter.push_verbatim(nr, default_style_idx, coords);
+            if is_split {
+                mark_dirty(&mut dirty_advances, idx);
+            }
         }
         is_first_mid = false;
     }
@@ -550,13 +548,10 @@ pub(super) fn splice_shaped_paragraph(
         }
         let coords = old.run_coords(ri);
         let style_idx = old.run_style_indices.get(ri).copied().unwrap_or(0);
-        let new_cs = shift_u32(rs as u32, cluster_delta)?;
-        let new_ce = shift_u32(re as u32, cluster_delta)?;
         let mut nr = *run;
-        nr.cluster_start = new_cs;
-        nr.cluster_end = new_ce;
-        let split_right = rs > run.cluster_start as usize;
-        if !split_right {
+        nr.cluster_start = shift_u32(rs as u32, cluster_delta)?;
+        nr.cluster_end = shift_u32(re as u32, cluster_delta)?;
+        if rs == run.cluster_start as usize {
             nr.byte_start = shift_u32(run.byte_start, byte_delta)?;
             nr.byte_end = shift_u32(run.byte_end, byte_delta)?;
             nr.glyph_start = shift_u32(run.glyph_start, suffix_glyph_delta)?;
@@ -567,14 +562,9 @@ pub(super) fn splice_shaped_paragraph(
             nr.byte_end = shift_u32(run.byte_end, byte_delta)?;
             nr.glyph_start = shift_u32(old_suffix_glyph_start as u32, suffix_glyph_delta)?;
             nr.glyph_end = shift_u32(run.glyph_end, suffix_glyph_delta)?;
-            nr.advance = if same_run_single_mid && Some(ri) == split_left_ri {
-                0.0
-            } else if (run.cluster_start as usize) >= left_seam {
-                run.advance - sum_cluster_advances(&old.clusters, &old.ligature_advances, run.cluster_start as usize, rs)
-            } else {
-                sum_cluster_advances(&old.clusters, &old.ligature_advances, rs, re)
-            };
-            emitter.push_or_coalesce(nr, style_idx, coords);
+            if let Some((idx, _)) = emitter.push_or_coalesce(nr, style_idx, coords) {
+                mark_dirty(&mut dirty_advances, idx);
+            }
         }
         if old_first_suffix_ri.is_none() {
             old_first_suffix_ri = Some(ri);
@@ -642,6 +632,19 @@ pub(super) fn splice_shaped_paragraph(
         mid_cluster_delta,
         cluster_delta,
     )?;
+
+    // Recompute every split/coalesced run's advance in exact left-to-right `Shaper` order
+    // (0-ULP parity with `emit_harfrust_slice` / `emit_clean_ascii_slice`); untouched runs retain
+    // their original `advance` verbatim.
+    for idx in dirty_advances {
+        let r = &mut emitter.runs[idx];
+        r.advance = sum_cluster_advances(
+            &clusters,
+            &ligature_advances,
+            r.cluster_start as usize,
+            r.cluster_end as usize,
+        );
+    }
 
     let logical_items: Box<[LogicalItem]> = (0..emitter.runs.len() as u32)
         .map(LogicalItem::TextRun)

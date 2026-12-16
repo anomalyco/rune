@@ -150,6 +150,10 @@ fn assert_layout_0ulp(label: &str, a: &BrokenParagraph, b: &BrokenParagraph, tex
     assert_eq!(a.full_width().to_bits(), b.full_width().to_bits(), "{label}: full_width");
     assert_eq!(a.height().to_bits(), b.height().to_bits(), "{label}: height");
     assert_eq!(a.line_byte_ranges, b.line_byte_ranges, "{label}: line_byte_ranges");
+    assert_eq!(a.shaped.runs.len(), b.shaped.runs.len(), "{label}: shaped.runs.len");
+    for (ri, (ra, rb)) in a.shaped.runs.iter().zip(b.shaped.runs.iter()).enumerate() {
+        assert_eq!(ra.advance.to_bits(), rb.advance.to_bits(), "{label}: shaped.runs[{ri}].advance");
+    }
     for (li, (la, lb)) in a.lines().zip(b.lines()).enumerate() {
         let (ma, mb) = (la.metrics(), lb.metrics());
         assert_eq!(ma.baseline.to_bits(), mb.baseline.to_bits(), "{label}: line {li} baseline");
@@ -536,4 +540,28 @@ fn changing_text_or_hanging_indent_alongside_edit_never_reuses_stale_positions()
     let mut cold2 = isolated_inter();
     let l_cold2 = cold2.layout_input(&in2, 1.0, Some(260.0), Alignment::Start, Keep::Cached);
     assert_layout_0ulp("indent_steady_edit", &l_inc2, &l_cold2, &edited2, style.size);
+}
+
+#[test]
+fn run_advance_0ulp_parity_2048_n_to_h_14px_kern_disabled() {
+    let style = TextStyle::new(14.0, 400.0);
+    let no_kern = [(*b"kern", 0u16)];
+    let old_text = "n".repeat(2_048);
+    let mut new_text = old_text.clone();
+    new_text.replace_range(1_024..1_025, "h");
+
+    let mut inc = isolated_inter();
+    let in0 = TextInput { element_features: &no_kern, ..TextInput::plain(&old_text, &[], style) };
+    let _ = inc.layout_input(&in0, 1.0, Some(320.0), Alignment::Start, Keep::Cached);
+    inc.end_commit();
+
+    let _ = take_incremental_hits();
+    let in1 = TextInput { element_features: &no_kern, ..TextInput::plain(&new_text, &[], style) };
+    let l_inc = inc.layout_input(&in1, 1.0, Some(320.0), Alignment::Start, Keep::Cached);
+    let (hits, _) = take_incremental_hits();
+    assert_eq!(hits, 1, "2048 'n'->'h' edit must hit incremental path");
+
+    let mut cold = isolated_inter();
+    let l_cold = cold.layout_input(&in1, 1.0, Some(320.0), Alignment::Start, Keep::Cached);
+    assert_layout_0ulp("layout_2048_n_to_h_no_kern", &l_inc, &l_cold, &new_text, style.size);
 }
