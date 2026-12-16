@@ -173,3 +173,91 @@ pub mod rest {
     /// How long a window or overlay draws nothing before it gives back what its screen doesn't use.
     pub const REST_AFTER: Duration = Duration::from_secs(2);
 }
+
+/// Frame profiling phase identifiers, phase count, and raw thread-CPU clock mark.
+pub mod frame_profile {
+    #[cfg(windows)]
+    use std::sync::OnceLock;
+
+    /// Frame phases timed by opt-in profiling, commit budgets, interaction timing, and stage
+    /// hooks. Variant order matches the indices of `[T; PHASES]`.
+    #[derive(Clone, Copy)]
+    pub enum Phase {
+        View,
+        Commit,
+        Layout,
+        Text,
+        Paint,
+        Apply,
+    }
+
+    /// Phases timed, each with a wall and a CPU column.
+    pub const PHASES: usize = 6;
+
+    /// A reading of this thread's CPU clock in its raw units (`thread_cpu_mark`), taken now and
+    /// converted later (`thread_cpu_since`): a mark taken before Windows knows the cycles' rate
+    /// still measures from that moment once it does.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ThreadCpuMark(u64);
+
+    #[cfg(windows)]
+    static RAW_CPU_NS: OnceLock<fn(u64) -> Option<f64>> = OnceLock::new();
+
+    /// Registers the host raw-cycle-to-nanosecond converter used by `ThreadCpuMark::delta_ns` on
+    /// Windows.
+    ///
+    /// Kept behind a one-time hook while `crates/rune/src/frame/live_log.rs` calls
+    /// `ThreadCpuMark::delta_ns` directly; switching that single call to
+    /// `raw_cpu_ns(a.raw_delta(b))` allows removing this hook and `delta_ns`.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    #[inline]
+    pub fn register_raw_cpu_ns(convert: fn(u64) -> Option<f64>) {
+        RAW_CPU_NS.get_or_init(|| convert);
+    }
+
+    impl ThreadCpuMark {
+        /// Wraps a raw host thread-CPU reading (cycles on Windows, ns elsewhere).
+        #[doc(hidden)]
+        #[inline]
+        pub const fn from_raw(raw: u64) -> Self {
+            Self(raw)
+        }
+
+        /// Returns the raw host thread-CPU reading (cycles on Windows, ns elsewhere).
+        #[doc(hidden)]
+        #[inline]
+        pub const fn raw(self) -> u64 {
+            self.0
+        }
+
+        /// Raw thread-CPU units elapsed from `self` to `later` (cycles on Windows, ns elsewhere).
+        #[doc(hidden)]
+        #[inline]
+        pub const fn raw_delta(self, later: Self) -> u64 {
+            later.0.saturating_sub(self.0)
+        }
+
+        /// Nanoseconds of thread CPU from `self` to `later`, or `None` until Windows knows the
+        /// cycles' rate or where there is no CPU clock.
+        #[doc(hidden)]
+        #[inline]
+        pub fn delta_ns(self, later: Self) -> Option<f64> {
+            #[cfg(windows)]
+            {
+                RAW_CPU_NS
+                    .get()
+                    .and_then(|convert| convert(self.raw_delta(later)))
+            }
+            #[cfg(unix)]
+            {
+                Some(self.raw_delta(later) as f64)
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = (self, later);
+                None
+            }
+        }
+    }
+}

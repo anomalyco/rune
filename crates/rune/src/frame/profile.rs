@@ -1,11 +1,8 @@
 //! Opt-in headless phase timings. No clocks or allocator hooks in ordinary builds.
 //! Commit and Layout include their nested phases; these overlapping times must not be summed.
-#[derive(Clone, Copy)]
-pub(crate) enum Phase { View, Commit, Layout, Text, Paint, Apply }
-
-/// Phases timed, each with a wall and a CPU column.
-#[cfg_attr(not(feature = "frame-profile"), allow(dead_code))]
-pub const PHASES: usize = 6;
+pub(crate) use rune_core::runtime_pods::frame_profile::Phase;
+#[cfg_attr(not(feature = "frame-profile"), allow(unused_imports))]
+pub use rune_core::runtime_pods::frame_profile::PHASES;
 
 /// Converts raw `thread_cpu` units (cycles on Windows, ns elsewhere) to nanoseconds, or
 /// `None` until Windows knows the cycles' rate or where there is no CPU clock.
@@ -279,37 +276,20 @@ pub fn thread_cpu_ns() -> Option<f64> {
     #[cfg(not(any(unix, windows)))]
     None
 }
-/// A reading of this thread's CPU clock in its raw units ([`thread_cpu_mark`]), taken now and
-/// converted later ([`thread_cpu_since`]): a mark taken before Windows knows the cycles' rate still
-/// measures from that moment once it does.
-#[derive(Clone, Copy, Debug)]
-pub struct ThreadCpuMark(
-    // Only unix/windows CPU clocks or frame-profile read the raw timestamp.
-    #[cfg_attr(not(any(unix, windows, feature = "frame-profile")), allow(dead_code))]
-    u64,
-);
 
-#[cfg(feature = "frame-profile")]
-impl ThreadCpuMark {
-    /// Raw thread-CPU units elapsed from `self` to `later` (cycles on Windows, ns elsewhere).
-    pub(crate) fn raw_delta(self, later: Self) -> u64 {
-        later.0.saturating_sub(self.0)
-    }
-
-    /// Nanoseconds of thread CPU from `self` to `later`, or `None` until Windows knows the
-    /// cycles' rate or where there is no CPU clock.
-    pub(crate) fn delta_ns(self, later: Self) -> Option<f64> {
-        raw_cpu_ns(self.raw_delta(later))
-    }
-}
+pub use rune_core::runtime_pods::frame_profile::ThreadCpuMark;
 
 /// This thread's CPU clock now, raw; `None` where there is none or it can't be read. On Windows it
 /// also starts measuring the cycles' rate (no wait).
 pub fn thread_cpu_mark() -> Option<ThreadCpuMark> {
     #[cfg(windows)]
-    super::host_clock::cycles_per_ns();
+    {
+        super::host_clock::cycles_per_ns();
+        #[cfg(feature = "frame-profile")]
+        rune_core::runtime_pods::frame_profile::register_raw_cpu_ns(raw_cpu_ns);
+    }
     #[cfg(any(unix, windows))]
-    return super::host_clock::thread_cpu().map(ThreadCpuMark);
+    return super::host_clock::thread_cpu().map(ThreadCpuMark::from_raw);
     #[cfg(not(any(unix, windows)))]
     None
 }
@@ -318,7 +298,7 @@ pub fn thread_cpu_mark() -> Option<ThreadCpuMark> {
 /// rate is known (Windows, the first 20 ms) or when the clock can't be read.
 pub fn thread_cpu_since(mark: ThreadCpuMark) -> Option<f64> {
     #[cfg(any(unix, windows))]
-    return super::host_clock::thread_cpu().and_then(|now| super::host_clock::cpu_ns(now.saturating_sub(mark.0)));
+    return super::host_clock::thread_cpu().and_then(|now| super::host_clock::cpu_ns(now.saturating_sub(mark.raw())));
     #[cfg(not(any(unix, windows)))]
     {
         let _ = mark;
