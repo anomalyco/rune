@@ -1,0 +1,1 @@
+- The scroll thumb no longer steps backwards when a return to the bottom starts as the list grows, just after a wheel scroll.

@@ -74,6 +74,7 @@ pub(super) struct Follow {
     pub shows: bool,
     pub overlay: bool,
     pub scrolled: bool,
+    pub programmatic: bool,
     pub instant: bool,
     pub resized: bool,
     pub lengthened: bool,
@@ -218,15 +219,19 @@ fn hold(state: &mut BarState) -> Effects<Effect> {
 fn follow(state: &mut BarState, f: Follow) -> Effects<Effect> {
     let prev = *state;
     let gliding = prev.gliding(f.now);
+    // A programmatic return can start while the last wheel pulse is still
+    // visible. Snapping to a longer feed then kicks the thumb backwards.
+    // Actual input (or the pose driver) still takes over immediately.
+    let held = matches!(
+        prev,
+        BarState::Overlay {
+            phase: Phase::Pulsing { hold_until, .. } | Phase::HeldScrolled { hold_until },
+            ..
+        } if f.now < hold_until
+    );
     let gesture_active = f.scrolled
         || GLIDE_SUPPRESSED.with(std::cell::Cell::get)
-        || matches!(
-            prev,
-            BarState::Overlay {
-                phase: Phase::Pulsing { hold_until, .. } | Phase::HeldScrolled { hold_until },
-                ..
-            } if f.now < hold_until
-        );
+        || (held && !f.programmatic && !gliding);
     // A shown bar glides when its content changes length; nothing glides where nobody can see
     // it, and an active scroll gesture or an instant change lands it at once.
     let glides = f.shows

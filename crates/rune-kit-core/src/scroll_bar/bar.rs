@@ -757,6 +757,7 @@ impl Bar {
             shows,
             overlay,
             scrolled,
+            programmatic: at.source == rune::ScrollSource::Programmatic,
             instant,
             resized,
             lengthened,
