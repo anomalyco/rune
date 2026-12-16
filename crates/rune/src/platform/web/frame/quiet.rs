@@ -2,7 +2,7 @@
 //! and `Running::last_presented` reconciliation extracted from `platform/web/frame.rs`.
 
 use crate::frame::host_step::{FrameHost, Gate, StepInfo};
-use crate::window::{Presented, RestEvent};
+use crate::window::{Presented, rest};
 
 use super::WebFrameHost;
 use super::super::gpu::Draw;
@@ -157,8 +157,10 @@ impl WebFrameHost<'_> {
         if active {
             Presented::clear_valid(&mut self.r.last_presented);
             self.r.frame_cap.note_unchanged_active(now);
-            let mut rest_redraw = self.r.step_rest(RestEvent::Woke { now });
-            rest_redraw |= self.r.step_rest(RestEvent::Drew { now, low: false });
+            let mut rest_redraw = false;
+            for event in rest::after_draw_events(now, false) {
+                rest_redraw |= self.r.step_rest(event);
+            }
             let urgent_now = urgent_redraw
                 || self.r.app.rt_mut().take_urgent_frame()
                 || self.r.app.rt().has_pending_frame_captures()

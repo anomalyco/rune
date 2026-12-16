@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use super::{
-    PRESSED_AFTER, REST_AFTER, Rest, RestEffect, RestEvent, SUSTAINED_TRIM_AFTER, step,
-    step_with_delay,
+    PRESSED_AFTER, REST_AFTER, Rest, RestEffect, RestEvent, SUSTAINED_TRIM_AFTER,
+    after_draw_events, step, step_with_delay,
 };
 
 #[test]
@@ -821,4 +821,69 @@ fn duration_max_rest_after_does_not_panic_and_keeps_low_memory_and_sustained_tri
         vec![RestEffect::GiveBackAll],
     );
     assert_eq!(state, Rest::Rested);
+}
+
+#[test]
+fn after_draw_events_refresh_due_before_woke_and_preserve_sustained_trim() {
+    let step_after_draw = |state: &mut Rest, now, low| -> Vec<RestEffect> {
+        after_draw_events(now, low)
+            .into_iter()
+            .flat_map(|event| step(state, event))
+            .collect()
+    };
+
+    let t0 = crate::time::now();
+    let mut state = Rest::default();
+    assert!(step_after_draw(&mut state, t0, false).is_empty());
+    let initial_due = t0 + REST_AFTER;
+    assert_eq!(state.deadline(), Some(initial_due));
+
+    // An active frame arriving right at `due` (e.g. delayed rAF) refreshes `due` without resting.
+    assert!(step_after_draw(&mut state, initial_due, false).is_empty());
+    assert_eq!(state.deadline(), Some(initial_due + REST_AFTER));
+    assert!(matches!(state, Rest::Drawing { .. }));
+
+    // A slow frame strictly past `due` (< SUSTAINED_TRIM_AFTER) still avoids GiveBackUnused and
+    // preserves the original `soft_due` deadline.
+    let slow = initial_due + REST_AFTER + Duration::from_secs(3);
+    assert!(slow < t0 + SUSTAINED_TRIM_AFTER);
+    assert!(step_after_draw(&mut state, slow, false).is_empty());
+    assert_eq!(
+        state,
+        Rest::Drawing {
+            due: slow + REST_AFTER,
+            soft_due: t0 + SUSTAINED_TRIM_AFTER,
+        },
+    );
+
+    // Once `now >= soft_due` on a later active frame (even after another >= REST_AFTER gap),
+    // `TrimUnused` still fires once and re-arms `soft_due` while staying in `Drawing`.
+    let trim_at = t0 + SUSTAINED_TRIM_AFTER;
+    assert_eq!(
+        step_after_draw(&mut state, trim_at, false),
+        vec![RestEffect::TrimUnused],
+    );
+    assert_eq!(
+        state,
+        Rest::Drawing {
+            due: trim_at + REST_AFTER,
+            soft_due: trim_at + SUSTAINED_TRIM_AFTER,
+        },
+    );
+
+    // An idle wake without a draw still emits GiveBackUnused at the refreshed `due`.
+    let idle_at = trim_at + REST_AFTER;
+    assert_eq!(
+        step(&mut state, RestEvent::Woke { now: idle_at })
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackUnused],
+    );
+    assert_eq!(state, Rest::Idle);
+
+    // Under low-memory pressure, an active frame at `PRESSED_AFTER` also refreshes `due`.
+    let t_low = idle_at + Duration::from_secs(5);
+    assert!(step_after_draw(&mut state, t_low, true).is_empty());
+    assert!(step_after_draw(&mut state, t_low + PRESSED_AFTER, true).is_empty());
+    assert_eq!(state.deadline(), Some(t_low + PRESSED_AFTER + PRESSED_AFTER));
 }

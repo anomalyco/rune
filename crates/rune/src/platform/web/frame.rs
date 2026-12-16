@@ -657,8 +657,9 @@ impl FrameHost for WebFrameHost<'_> {
         if self.drawn {
             if !pure_reclaim {
                 self.r.frame_cap.note_presented(now, submitted);
-                rest_redraw |= self.r.step_rest(crate::window::RestEvent::Woke { now });
-                rest_redraw |= self.r.step_rest(crate::window::RestEvent::Drew { now, low: false });
+                for event in crate::window::rest::after_draw_events(now, false) {
+                    rest_redraw |= self.r.step_rest(event);
+                }
             }
             self.r.finish_in_canvas_present();
             let rt = self.r.app.rt_mut();
