@@ -1,10 +1,8 @@
-#![allow(unsafe_code)]
-
 use std::cell::RefCell;
+use std::ptr;
 use std::rc::Rc;
 
-use rune_objc::foundation::NSArray;
-use rune_objc::{BOOL, Retained, Sel, Weak, from_objc_bool, msg_send, objc_bool, sel};
+use rune_objc::{Retained, Weak, sel};
 
 use crate::{
     A11yTree, Action, ActionHandler, ActionRequest, Node, NodeId, Role, TreeId, TreeInfo,
@@ -52,73 +50,9 @@ fn platform_node(ctx: &Rc<Context>, target: NodeId) -> Retained<PlatformNode> {
     ctx.get_or_create_platform_node(id)
 }
 
-fn allowed(node: &PlatformNode, selector: Sel) -> bool {
-    // SAFETY: macOS test invoking `isAccessibilitySelectorAllowed:` on a test-thread `PlatformNode`.
-    let ok: BOOL = unsafe { msg_send![node, isAccessibilitySelectorAllowed: selector] };
-    from_objc_bool(ok)
-}
-
-fn ax_selected(node: &PlatformNode) -> bool {
-    // SAFETY: macOS test invoking `isAccessibilitySelected` on a test-thread `PlatformNode`.
-    let ok: BOOL = unsafe { msg_send![node, isAccessibilitySelected] };
-    from_objc_bool(ok)
-}
-
-fn set_ax_selected(node: &PlatformNode, selected: bool) {
-    // SAFETY: macOS test invoking `setAccessibilitySelected:` on a test-thread `PlatformNode`.
-    unsafe {
-        let () = msg_send![node, setAccessibilitySelected: objc_bool(selected)];
-    }
-}
-
-fn set_ax_disclosed(node: &PlatformNode, disclosed: bool) {
-    // SAFETY: macOS test invoking `setAccessibilityDisclosed:` on a test-thread `PlatformNode`.
-    unsafe {
-        let () = msg_send![node, setAccessibilityDisclosed: objc_bool(disclosed)];
-    }
-}
-
-fn ax_pick(node: &PlatformNode) -> bool {
-    // SAFETY: macOS test invoking `accessibilityPerformPick` on a test-thread `PlatformNode`.
-    let ok: BOOL = unsafe { msg_send![node, accessibilityPerformPick] };
-    from_objc_bool(ok)
-}
-
-fn ax_press(node: &PlatformNode) -> bool {
-    // SAFETY: macOS test invoking `accessibilityPerformPress` on a test-thread `PlatformNode`.
-    let ok: BOOL = unsafe { msg_send![node, accessibilityPerformPress] };
-    from_objc_bool(ok)
-}
-
-fn ax_disclosed_rows(node: &PlatformNode) -> Option<Retained<NSArray>> {
-    // SAFETY: macOS test invoking `accessibilityDisclosedRows` returning `+0` `NSArray *` or nil.
-    let raw: *mut NSArray = unsafe { msg_send![node, accessibilityDisclosedRows] };
-    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
-    unsafe { Retained::retain_raw(raw) }
-}
-
-fn ax_disclosed_by_row(node: &PlatformNode) -> Option<Retained<PlatformNode>> {
-    // SAFETY: macOS test invoking `accessibilityDisclosedByRow` returning `+0` `PlatformNode *` or nil.
-    let raw: *mut PlatformNode = unsafe { msg_send![node, accessibilityDisclosedByRow] };
-    // SAFETY: `raw` is null or a valid `+0` `PlatformNode *` returned above.
-    unsafe { Retained::retain_raw(raw) }
-}
-
 fn node_id_of(node: &PlatformNode, ctx: &Rc<Context>) -> NodeId {
     let tree = ctx.read_tree();
     tree.locate_node(node.ivars().node_id).unwrap().0
-}
-
-fn row_ids(rows: &NSArray, ctx: &Rc<Context>) -> Vec<NodeId> {
-    let tree = ctx.read_tree();
-    (0..rows.count())
-        .map(|i| {
-            let r = rows.object_at_index(i).expect("row index in bounds");
-            // SAFETY: Every element returned by `PlatformNode` row selectors is a `PlatformNode`.
-            let node = unsafe { &*r.as_ptr().cast::<PlatformNode>() };
-            tree.locate_node(node.ivars().node_id).unwrap().0
-        })
-        .collect()
 }
 
 fn drain_actions(actions: &Rc<RefCell<Vec<ActionRequest>>>) -> Vec<(NodeId, Action)> {
@@ -131,20 +65,31 @@ fn drain_actions(actions: &Rc<RefCell<Vec<ActionRequest>>>) -> Vec<(NodeId, Acti
 
 fn assert_disclosed_rows(ctx: &Rc<Context>, id: u64, expected: Option<&[u64]>) {
     let node = platform_node(ctx, NodeId(id));
-    let raw = ax_disclosed_rows(&node);
+    let raw = node.disclosed_rows();
     match expected {
         Some(ids) => {
             assert!(
-                allowed(&node, sel!(accessibilityDisclosedRows)),
+                node.is_selector_allowed(sel!(accessibilityDisclosedRows)),
                 "node {id} should allow accessibilityDisclosedRows"
             );
-            let actual = row_ids(&raw.unwrap_or_else(|| panic!("node {id} missing AXDisclosedRows")), ctx);
-            let want: Vec<NodeId> = ids.iter().copied().map(NodeId).collect();
-            assert_eq!(actual, want, "node {id} AXDisclosedRows mismatch");
+            let rows = raw.unwrap_or_else(|| panic!("node {id} missing AXDisclosedRows"));
+            assert_eq!(
+                rows.count(),
+                ids.len(),
+                "node {id} AXDisclosedRows count mismatch"
+            );
+            for (i, &want_id) in ids.iter().enumerate() {
+                let actual = rows.object_at_index(i).expect("row index in bounds");
+                let want = platform_node(ctx, NodeId(want_id));
+                assert!(
+                    ptr::eq(actual.as_ptr(), want.as_objc_ptr()),
+                    "node {id} AXDisclosedRows[{i}] mismatch: expected NodeId({want_id}) ({want:p}), got {actual:p}"
+                );
+            }
         }
         None => {
             assert!(
-                !allowed(&node, sel!(accessibilityDisclosedRows)),
+                !node.is_selector_allowed(sel!(accessibilityDisclosedRows)),
                 "node {id} must not allow accessibilityDisclosedRows"
             );
             assert!(raw.is_none(), "node {id} must return nil AXDisclosedRows");
@@ -154,11 +99,11 @@ fn assert_disclosed_rows(ctx: &Rc<Context>, id: u64, expected: Option<&[u64]>) {
 
 fn assert_disclosed_by_row(ctx: &Rc<Context>, id: u64, expected: Option<u64>) {
     let node = platform_node(ctx, NodeId(id));
-    let raw = ax_disclosed_by_row(&node);
+    let raw = node.disclosed_by_row();
     match expected {
         Some(parent) => {
             assert!(
-                allowed(&node, sel!(accessibilityDisclosedByRow)),
+                node.is_selector_allowed(sel!(accessibilityDisclosedByRow)),
                 "node {id} should allow accessibilityDisclosedByRow"
             );
             let actual = node_id_of(
@@ -169,7 +114,7 @@ fn assert_disclosed_by_row(ctx: &Rc<Context>, id: u64, expected: Option<u64>) {
         }
         None => {
             assert!(
-                !allowed(&node, sel!(accessibilityDisclosedByRow)),
+                !node.is_selector_allowed(sel!(accessibilityDisclosedByRow)),
                 "node {id} must not allow accessibilityDisclosedByRow"
             );
             assert!(raw.is_none(), "node {id} must return nil AXDisclosedByRow");
@@ -268,38 +213,38 @@ fn expandable_items_block_click_selection_while_plain_items_allow_it() {
     for id in [2u64, 3, 5, 6, 7, 12, 22, 31, 32] {
         let node = platform_node(&ctx, NodeId(id));
         assert!(
-            !allowed(&node, sel!(setAccessibilitySelected:)),
+            !node.is_selector_allowed(sel!(setAccessibilitySelected:)),
             "node {id} must not allow setAccessibilitySelected:"
         );
         assert!(
-            !allowed(&node, sel!(accessibilityPerformPick)),
+            !node.is_selector_allowed(sel!(accessibilityPerformPick)),
             "node {id} must not allow accessibilityPerformPick"
         );
-        set_ax_selected(&node, true);
-        set_ax_selected(&node, false);
-        assert!(!ax_pick(&node), "node {id} pick must return false");
+        node.set_selected(true);
+        node.set_selected(false);
+        assert!(!node.pick(), "node {id} pick must return false");
     }
     assert!(drain_actions(&actions).is_empty());
 
     // Tabs remain excluded from AXSelected by `NodeWrapper::is_item_like`.
     for id in [31u64, 32] {
         let node = platform_node(&ctx, NodeId(id));
-        assert!(!allowed(&node, sel!(isAccessibilitySelected)));
+        assert!(!node.is_selector_allowed(sel!(isAccessibilitySelected)));
     }
 
     // Expandable tree rows still read AXSelected and accept explicit press/disclosure actions.
     let closed = platform_node(&ctx, NodeId(2));
     let open = platform_node(&ctx, NodeId(3));
-    assert!(allowed(&closed, sel!(isAccessibilitySelected)));
-    assert!(allowed(&open, sel!(isAccessibilitySelected)));
-    assert!(!ax_selected(&closed));
-    assert!(ax_selected(&open));
-    assert!(allowed(&closed, sel!(accessibilityPerformPress)));
-    assert!(allowed(&closed, sel!(setAccessibilityDisclosed:)));
-    assert!(allowed(&open, sel!(setAccessibilityDisclosed:)));
-    set_ax_disclosed(&closed, true);
-    set_ax_disclosed(&open, false);
-    assert!(ax_press(&closed));
+    assert!(closed.is_selector_allowed(sel!(isAccessibilitySelected)));
+    assert!(open.is_selector_allowed(sel!(isAccessibilitySelected)));
+    assert!(!closed.is_selected());
+    assert!(open.is_selected());
+    assert!(closed.is_selector_allowed(sel!(accessibilityPerformPress)));
+    assert!(closed.is_selector_allowed(sel!(setAccessibilityDisclosed:)));
+    assert!(open.is_selector_allowed(sel!(setAccessibilityDisclosed:)));
+    closed.set_disclosed(true);
+    open.set_disclosed(false);
+    assert!(closed.press());
     assert_eq!(
         drain_actions(&actions),
         vec![
@@ -312,11 +257,11 @@ fn expandable_items_block_click_selection_while_plain_items_allow_it() {
     // Plain selectable, clickable non-tab items still dispatch Click on selection and pick.
     for id in [4u64, 11, 21] {
         let node = platform_node(&ctx, NodeId(id));
-        assert!(allowed(&node, sel!(setAccessibilitySelected:)));
-        assert!(allowed(&node, sel!(accessibilityPerformPick)));
-        set_ax_selected(&node, false);
-        set_ax_selected(&node, true);
-        assert!(ax_pick(&node));
+        assert!(node.is_selector_allowed(sel!(setAccessibilitySelected:)));
+        assert!(node.is_selector_allowed(sel!(accessibilityPerformPick)));
+        node.set_selected(false);
+        node.set_selected(true);
+        assert!(node.pick());
         assert_eq!(
             drain_actions(&actions),
             vec![(NodeId(id), Action::Click), (NodeId(id), Action::Click)],
