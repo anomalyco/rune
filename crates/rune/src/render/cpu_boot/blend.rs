@@ -158,8 +158,9 @@ pub(super) fn over_lcd_row(
 }
 
 /// Interpolates B, G, R, A pixel `p` toward premultiplied RGBA `col` by coverage `cov`
-/// (`col * cov + dst * (1 - cov)`) in 8-bit steps. Matches `over_rgba` byte-for-byte when
-/// `col[3] == 1.0`, without leaking sharp destination pixels when `col[3] < 1.0`.
+/// (`col * cov + dst * (1 - cov)`) in 8-bit steps, clamping `cov` to `0.0..=1.0` (`NaN` and
+/// `<= 0.0` leave `p` unchanged). Matches `over_rgba` byte-for-byte when `col[3] == 1.0`,
+/// without leaking sharp destination pixels when `col[3] < 1.0`.
 #[inline]
 pub(super) fn lerp_rgba(p: &mut [u8], col: [f32; 4], cov: f32) {
     let cov = unit_opacity(cov);
@@ -173,7 +174,8 @@ pub(super) fn lerp_rgba(p: &mut [u8], col: [f32; 4], cov: f32) {
 /// via [`opaque`] with zero destination reads.
 ///
 /// Matches [`lerp_rgba`] byte-for-byte for every `col[3]` in `0.0..=1.0` whenever
-/// `steps(cov) == 255.0` (callers pass `col.map(|v| v * cov)` when `cov != 1.0`).
+/// `steps(cov) == 255.0` (callers clamp `cov` to `0.0..=1.0` first and pass
+/// `col.map(|v| v * cov)` when `cov != 1.0`).
 #[inline]
 pub(super) fn write_opaque_row(dst: &mut [u8], sample: impl FnMut(usize) -> [f32; 4]) {
     lanes::write_opaque_row(dst, sample);

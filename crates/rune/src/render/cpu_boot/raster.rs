@@ -606,8 +606,8 @@ impl Painter<'_, '_> {
             let py = y as f32 + 0.5;
             let row_alpha = seg.row_alpha(clip, py);
             if !(row_alpha > 0.0) { continue; }
-            let cov = opacity * row_alpha;
-            if !(cov > 0.0) { continue; }
+            let cov = unit_opacity(opacity * row_alpha);
+            if cov <= 0.0 { continue; }
             let (steps_cov, keep) = if self.depth == 0 {
                 let sc = blend::steps(cov);
                 if sc <= 0.0 { continue; }

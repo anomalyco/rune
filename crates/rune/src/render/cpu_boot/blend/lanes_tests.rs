@@ -465,6 +465,8 @@ fn over_mask_layer_row_matches_scalar_oracle_across_modes_gammas_and_widths() {
 
 #[test]
 fn opaque_matches_lerp_rgba_exhaustively_when_steps_cov_is_255() {
+    use crate::render::cpu_boot::raster::unit_opacity;
+
     // Exhaustive over all 256 source and 256 destination byte levels at cov == 1.0, including
     // transparent col[3] < 1.0 (gated on steps(cov) == 255.0, never col[3] == 1.0).
     assert_eq!(steps(1.0), 255.0);
@@ -491,7 +493,7 @@ fn opaque_matches_lerp_rgba_exhaustively_when_steps_cov_is_255() {
     }
     assert_eq!(steps(f32::from_bits(min_255.to_bits() - 1)), 254.0);
     let below_one = f32::from_bits(1.0f32.to_bits() - 1);
-    let covs = [min_255, 254.6 / 255.0, 254.9 / 255.0, below_one, 1.0, 1.25];
+    let covs = [min_255, 254.6 / 255.0, 254.9 / 255.0, below_one, 1.0, 1.25, f32::INFINITY];
     let arbitrary_cols: &[[f32; 4]] = &[
         [0.0, 0.0, 0.0, 0.0],
         [0.5, 0.5, 0.5, 0.0],
@@ -501,8 +503,9 @@ fn opaque_matches_lerp_rgba_exhaustively_when_steps_cov_is_255() {
     ];
     for &cov in &covs {
         assert_eq!(steps(cov), 255.0, "expected steps({cov}) == 255.0");
+        let clamped = unit_opacity(cov);
         for &col in arbitrary_cols {
-            let scaled = if cov == 1.0 { col } else { col.map(|v| v * cov) };
+            let scaled = if clamped == 1.0 { col } else { col.map(|v| v * clamped) };
             let want = opaque(scaled);
             for d in [0u8, 1, 127, 128, 254, 255] {
                 let mut got = [d, 255 - d, d ^ 0x55, d ^ 0xaa];
@@ -510,14 +513,13 @@ fn opaque_matches_lerp_rgba_exhaustively_when_steps_cov_is_255() {
                 assert_eq!(got, want, "steps(cov)==255 mismatch at cov={cov} col={col:?} d={d}");
             }
         }
-        if cov <= 1.0 {
-            // On exact u8/255 grid channels, opaque(col) itself matches lerp_rgba(dst, col, cov).
-            for s in 0u8..=255 {
-                let col = [s as f32 / 255.0; 4];
-                let mut got = [17, 128, 241, 255];
-                lerp_rgba(&mut got, col, cov);
-                assert_eq!(got, opaque(col), "u8 grid mismatch at cov={cov} s={s}");
-            }
+        // On exact u8/255 grid channels, opaque(col) itself matches lerp_rgba(dst, col, cov)
+        // (including cov > 1.0, which lerp_rgba clamps to 1.0).
+        for s in 0u8..=255 {
+            let col = [s as f32 / 255.0; 4];
+            let mut got = [17, 128, 241, 255];
+            lerp_rgba(&mut got, col, cov);
+            assert_eq!(got, opaque(col), "u8 grid mismatch at cov={cov} s={s}");
         }
     }
 }
