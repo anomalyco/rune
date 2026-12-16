@@ -85,11 +85,11 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
     let cache = scan.take_if(|s| runs.is_some() && s.key == key);
     let lines = match (&cache, runs) {
         (Some(c), _) => c.ends.len(),
-        (None, Some(_)) => count_newlines(&spec.content.as_bytes()[a..z]) + 1,
-        (None, None) => 0,
+        (None, Some(r)) if r.edit => count_newlines(&spec.content.as_bytes()[a..z]) + 1,
+        _ => 0,
     };
     let runs = runs.filter(|r| !r.edit || lines > LAZY_MIN || (!spec.wrap_anywhere && r.ascii.narrow(r.max_width)));
-    let mut record = (runs.is_some() && cache.is_none()).then(|| LineScan { key, ends: Vec::with_capacity(lines), flags: Vec::with_capacity(lines) });
+    let mut record = (runs.is_some_and(|r| r.edit) && cache.is_none()).then(|| LineScan { key, ends: Vec::with_capacity(lines), flags: Vec::with_capacity(lines) });
     let mut split = spec.content[a..z].split('\n');
     let is_narrow = !spec.wrap_anywhere && runs.is_some_and(|r| r.ascii.narrow(r.max_width));
     let allow_pairs = !is_narrow && runs.is_some_and(|r| r.max_width.is_none_or(|w| w > 0.0));
@@ -246,16 +246,19 @@ pub(super) struct ReuseBounds {
 }
 
 fn diff_cached(old: &[u8], new: &[u8], last: &mut Option<([usize; 4], usize, usize)>) -> (usize, usize) {
+    let same_len = old.len() == new.len();
+    if same_len && std::ptr::eq(old.as_ptr(), new.as_ptr()) { return (old.len(), old.len()); }
     let texts = [old.as_ptr().addr(), old.len(), new.as_ptr().addr(), new.len()];
-    match *last {
-        Some((t, p, s)) if t == texts => (p, s),
-        _ => {
-            let prefix = common_start(old, new);
-            let suffix = common_end(old, new);
-            *last = Some((texts, prefix, suffix));
-            (prefix, suffix)
-        }
+    let min_len = old.len().min(new.len());
+    if let Some((t, p, s)) = *last && t == texts && p <= min_len && s <= min_len
+        && old[..p] == new[..p] && ((same_len && p == min_len) || old[old.len() - s..] == new[new.len() - s..])
+    {
+        return (p, s);
     }
+    let prefix = common_start(old, new);
+    let suffix = if same_len && prefix == min_len { prefix } else { common_end(old, new) };
+    *last = Some((texts, prefix, suffix));
+    (prefix, suffix)
 }
 
 #[inline]
@@ -447,7 +450,7 @@ pub(super) fn reuse_bounds_validated(
     start_flow: Flow,
     last: &mut Option<([usize; 4], usize, usize)>,
 ) -> Option<ReuseBounds> {
-    let keyed = prev.keyed.as_ref().filter(|k| k.style_key == style_key && k.start_flow == start_flow)?;
+    let keyed = prev.keyed.as_ref().filter(|k| k.style_key == style_key && k.start_flow == start_flow && k.forced == forced)?;
     let old_len = keyed.doc_len;
     let new_bytes = content.as_bytes();
     let new_len = new_bytes.len();
@@ -584,7 +587,7 @@ pub(super) fn reuse_bounds_validated(
         return None;
     };
 
-    let (mut prefix, suffix) = bound_by_spans(
+    let (mut prefix, suffix, spans_eq) = bound_by_spans(
         old_spans,
         keyed.disjoint_spans,
         old_len,
@@ -594,6 +597,29 @@ pub(super) fn reuse_bounds_validated(
         raw_prefix,
         raw_suffix,
     );
+    let ps = &prev.paragraphs;
+    let verify_lazy = |pre: usize, suf_start: usize| {
+        lazy_content.or_else(|| prev.lazy.as_deref().map(|l| &l.content)).is_none_or(|lo| {
+            if certified {
+                lo.boundary_windows_match(old_len, pre, suf_start, new_bytes)
+            } else {
+                lo.len() == old_len
+                    && lo.bytes_eq(0..pre, &new_bytes[..pre])
+                    && lo.bytes_eq(suf_start..old_len, &new_bytes[new_len - (old_len - suf_start)..])
+            }
+        })
+    };
+    if spans_eq && old_len == new_len && prefix == old_len
+        && (ps.is_empty() || prev.paragraph(ps.len() - 1)?.end_byte() == new_len)
+    {
+        return verify_lazy(old_len, old_len).then(|| ReuseBounds {
+            head_len: ps.len(),
+            tail_start: ps.len(),
+            byte_delta: 0,
+            entering: ps.last().map_or(start_flow, Paragraph::flow),
+            certified,
+        });
+    }
     let mut suffix = suffix.min(old_len.min(new_len) - prefix);
     while prefix > 0 && !content.is_char_boundary(prefix) {
         prefix -= 1;
@@ -601,7 +627,6 @@ pub(super) fn reuse_bounds_validated(
     while suffix > 0 && !content.is_char_boundary(new_len - suffix) {
         suffix -= 1;
     }
-    let ps = &prev.paragraphs;
     // Before the edit: paragraph `i` ends before `prefix` iff its following line starts at `<= prefix`.
     let h = prev.partition_point_start_byte_le(prefix).saturating_sub(1);
     let t = prev.partition_point_start_byte_le(old_len - suffix);
@@ -642,17 +667,8 @@ pub(super) fn reuse_bounds_validated(
     if dirty_end < at || !content.is_char_boundary(at) || !content.is_char_boundary(dirty_end) {
         return None;
     }
-    if let Some(lazy_old) = lazy_content.or_else(|| prev.lazy.as_deref().map(|l| &l.content)) {
-        let ok = if certified {
-            lazy_old.boundary_windows_match(old_len, prefix, old_len - suffix, new_bytes)
-        } else {
-            lazy_old.len() == old_len
-                && lazy_old.bytes_eq(0..prefix, &new_bytes[..prefix])
-                && lazy_old.bytes_eq(old_len - suffix..old_len, &new_bytes[new_len - suffix..new_len])
-        };
-        if !ok {
-            return None;
-        }
+    if !verify_lazy(prefix, old_len - suffix) {
+        return None;
     }
     Some(ReuseBounds {
         head_len: h,
@@ -675,9 +691,9 @@ fn bound_by_spans(
     new_len: usize,
     mut prefix: usize,
     mut suffix: usize,
-) -> (usize, usize) {
+) -> (usize, usize, bool) {
     if old_spans.is_empty() && new_spans.is_empty() {
-        return (prefix, suffix);
+        return (prefix, suffix, true);
     }
     let lo = old_spans.iter().zip(new_spans).take_while(|(a, b)| {
         a.start == b.start && a.end == b.end && a.layout_attr_key() == b.layout_attr_key()
@@ -729,7 +745,7 @@ fn bound_by_spans(
     if let Some(e) = max_end(new_suf, new_disjoint) {
         suffix = suffix.min(new_len.saturating_sub(e));
     }
-    (prefix, suffix)
+    (prefix, suffix, !shifted && lo == old_spans.len() && lo == new_spans.len())
 }
 
 /// How many bytes two texts share from their start: compared 4 KB at a time (one memcmp each;

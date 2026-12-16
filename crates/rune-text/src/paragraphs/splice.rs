@@ -716,7 +716,7 @@ impl TextSystem {
             let actual = paragraphs.iter().filter(|p| p.is_shaped() && !p.is_base_clean()).count() as u32;
             debug_assert_eq!(unclean_shaped, actual);
         }
-        let mut keyed = Keyed::new(self.last_paragraphs.as_deref(), content, hint, layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y);
+        let mut keyed = Keyed::new(self.last_paragraphs.as_deref(), content, hint, layout_spans, layout_disjoint, style_key, start_flow, forced, width_top2, full_width_top2, exact_int_y);
         if input && can_defer { keyed.set_evict_meta(prev_lazy_meta.as_ref(), cache_key, spec, forced, allow_fw); }
         keyed.set_shifts(next_shifts);
         keyed.set_fallback_summary(final_primary, unclean_shaped);

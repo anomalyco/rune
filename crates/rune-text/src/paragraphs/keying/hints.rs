@@ -243,6 +243,7 @@ pub(crate) struct Keyed {
     pub(in crate::paragraphs) disjoint_spans: bool,
     pub(in crate::paragraphs) style_key: u64,
     pub(in crate::paragraphs) start_flow: Flow,
+    pub(in crate::paragraphs) forced: Option<Flow>,
     pub(in crate::paragraphs) width_top2: Top2Width,
     pub(in crate::paragraphs) full_width_top2: Top2Width,
     /// True when every paragraph boundary `y` is an exact integer below `2^24`, so
@@ -290,6 +291,7 @@ impl Keyed {
         disjoint_spans: bool,
         style_key: u64,
         start_flow: Flow,
+        forced: Option<Flow>,
         width_top2: Top2Width,
         full_width_top2: Top2Width,
         exact_int_y: bool,
@@ -334,6 +336,7 @@ impl Keyed {
             disjoint_spans,
             style_key,
             start_flow,
+            forced,
             width_top2,
             full_width_top2,
             exact_int_y,

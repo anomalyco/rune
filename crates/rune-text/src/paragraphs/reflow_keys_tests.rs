@@ -232,7 +232,7 @@ fn width_reflow_of_blank_separated_note_stages_only_last_record_and_preserves_he
                 let _ = layout::take_staged_found_stats();
                 let next = relayout(&mut ts, &spec, true, scale, next_w, Alignment::Start, cur, use_owned, &label);
                 let (staged_len, staged_cap) = layout::take_staged_found_stats();
-                assert_eq!(staged_len, 1, "{label}: unchanged reflow must stage only the last record");
+                assert_eq!(staged_len, 0, "{label}: unchanged reflow must stage 0 records");
                 assert!(staged_cap <= 8, "{label}: staged Vec capacity ({staged_cap}) must stay <= 8");
                 assert_eq!(snapshot_digest(&held, &digest_indices), held_before, "{label}: held snapshot must remain bit-exact");
                 if settled {
@@ -273,7 +273,7 @@ fn hebrew_rtl_head_flow_and_direction_flip_suffix_rekey_preserve_prefill_eager_w
         let _ = layout::take_staged_found_stats();
         let pl1 = relayout(&mut ts, &spec0, true, scale, Some(200.0), Alignment::Start, pl0, false, "rtl-head-resize");
         let (staged_len, staged_cap) = layout::take_staged_found_stats();
-        assert_eq!(staged_len, 1, "unchanged Hebrew note resize must stage only the trailing neutral line");
+        assert_eq!(staged_len, 0, "unchanged Hebrew note resize must stage 0 records");
         assert!(staged_cap <= 8, "staged capacity ({staged_cap}) must stay <= 8");
         assert_eq!(pl1.paragraphs[19].flow(), Flow::Rtl, "trailing neutral line must inherit head_flow == Flow::Rtl");
         assert_full_parity(&drain_isolated(&pl1), &cold_drained(&spec0, true, scale, Some(200.0), Alignment::Start), &samples0, "rtl-head-resize");
@@ -461,12 +461,12 @@ fn waiting_runs_partial_fill_and_overflow_split_compose_with_streamed_head_and_t
     let initial_runs = pl0.paragraphs.iter().filter(|p| !p.is_shaped() && p.is_run()).count();
     assert_eq!(initial_runs, 3, "1,200 lines must produce 3 waiting runs (RUN_LINES = 512)");
 
-    // 1. Fitting narrow (520 -> 460): streams head/tail with 1 staged record and 0 run rescans.
+    // 1. Fitting narrow (520 -> 460): streams head/tail with 0 staged records and 0 run rescans.
     let _ = layout::take_staged_found_stats();
     let _ = layout::take_rebreak_run_rescans();
     let mut pl1 = relayout(&mut ts, &spec0, true, scale, Some(460.0), Alignment::Start, pl0, false, "fit-460");
     let (staged_len, staged_cap) = layout::take_staged_found_stats();
-    assert_eq!(staged_len, 1, "fit-460 must stage only the last record");
+    assert_eq!(staged_len, 0, "fit-460 must stage 0 records");
     assert!(staged_cap <= 8, "fit-460 staged cap ({staged_cap}) must stay <= 8");
     assert_eq!(layout::take_rebreak_run_rescans(), 0, "fit-460 must skip all 3 waiting runs");
     assert_prefill_parity(&pl1, &cold_raw(&spec0, true, scale, Some(460.0), Alignment::Start), "fit-460");
@@ -479,7 +479,7 @@ fn waiting_runs_partial_fill_and_overflow_split_compose_with_streamed_head_and_t
     let _ = layout::take_rebreak_run_rescans();
     let pl2 = relayout(&mut ts, &spec0, true, scale, Some(420.0), Alignment::Start, pl1, false, "partial-420");
     let (staged_len, staged_cap) = layout::take_staged_found_stats();
-    assert_eq!(staged_len, 1, "partial-420 must stage only the last record");
+    assert_eq!(staged_len, 0, "partial-420 must stage 0 records");
     assert!(staged_cap <= 8, "partial-420 staged cap ({staged_cap}) must stay <= 8");
     assert_eq!(layout::take_rebreak_run_rescans(), single_waiting, "partial-420 must skip all packed subruns");
     let cold420 = cold_drained(&spec0, true, scale, Some(420.0), Alignment::Start);
@@ -492,7 +492,7 @@ fn waiting_runs_partial_fill_and_overflow_split_compose_with_streamed_head_and_t
     let _ = layout::take_rebreak_run_rescans();
     let pl3 = relayout(&mut ts, &spec0, true, scale, Some(220.0), Alignment::Start, pl2, false, "overflow-220");
     let (staged_len, staged_cap) = layout::take_staged_found_stats();
-    assert_eq!(staged_len, 1, "overflow-220 must stage only the last record");
+    assert_eq!(staged_len, 0, "overflow-220 must stage 0 records");
     assert!(staged_cap <= 8, "overflow-220 staged cap ({staged_cap}) must stay <= 8");
     assert_eq!(layout::take_rebreak_run_rescans(), 1, "overflow-220 must rescan only the overflowing run");
     let wide_p = pl3
