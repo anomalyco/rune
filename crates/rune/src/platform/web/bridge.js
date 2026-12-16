@@ -361,6 +361,9 @@ function clipboardFiles(data) {
 // Note: active single-line email/numeric inputs stay `type="text"` (with `inputMode="email|numeric|decimal"`
 // and `autocomplete`) because WHATWG HTML disallows `selectionStart`/`setSelectionRange` on
 // `type="email"` and `type="number"`, while `search`, `url`, `tel`, and `password` support them.
+// HTML `<input type="url">` disables autocapitalization and autocorrection regardless of explicit
+// attributes, so non-secure URL inputs that explicitly enable either use `type="text"` with
+// `inputMode="url"` to preserve the URL keyboard.
 function applyEnterKeyHint(field, mode, secure, hint) {
     const effectiveHint = hint || (!secure && mode === 'search' ? 'search' : '');
     if (effectiveHint) field.setAttribute('enterkeyhint', effectiveHint);
@@ -383,10 +386,14 @@ function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = 
         return;
     }
     if (field.tagName === 'INPUT') {
+        const enableUrlAssist = (!!autocapitalize && autocapitalize !== 'none' && autocapitalize !== 'off')
+            || autocorrect === 'on';
+        const isUrl = mode !== 'search' && (mode === 'url' || af === 'url');
         const nextType = mode === 'search' ? 'search'
-            : (mode === 'url' || af === 'url') ? 'url'
+            : isUrl ? (enableUrlAssist ? 'text' : 'url')
             : (mode === 'tel' || af === 'tel') ? 'tel'
             : 'text';
+        if (isUrl && enableUrlAssist) field.inputMode = 'url';
         if (field.type !== nextType) field.type = nextType;
         const name = af && af !== 'off' ? af : (mode !== 'text' && mode !== 'none' ? mode : '');
         if (name) { field.name = name; field.setAttribute('name', name); }
@@ -2711,7 +2718,7 @@ export function sync(
         h.setAppImeEnabled?.(false);
         const mirrorField = activeAutoTextbox(h, key);
         parkHiddenFields(h);
-        applyEnterKeyHint(mirrorField, mode, secure, hint);
+        applyInputSemantics(mirrorField, mode, af, secure, hint, autoCap, autoCorr);
         h.selection = null;
         if ((editing && active !== mirrorField) || (active === h.canvas && !h.pendingFieldBlur)) {
             mirrorField.focus({ preventScroll: true });
@@ -2727,6 +2734,7 @@ export function sync(
             h.field.removeAttribute(h.testIdAttr);
         }
         applyInputSemantics(h.field, mode, af, secure, hint, autoCap, autoCorr);
+        h.inputMode = h.field.inputMode;
         if (h.field === h.textarea) {
             if (h.textarea.value !== dom) h.textarea.value = dom;
             h.input.value = '';
@@ -2748,7 +2756,7 @@ export function sync(
         if (editing && active !== h.field) activate(h);
         else if (active === h.canvas && !h.pendingFieldBlur) focusInput(h);
         else {
-            h.field.inputMode = mode;
+            h.field.inputMode = h.inputMode;
             if (active === h.field) h.domFocused = true;
             reselect(h);
         }
@@ -4955,6 +4963,15 @@ function syncAutoTextboxHandoff(h) {
     const active = document.activeElement;
     const onHidden = active === h.textarea || active === h.input || active === h.password;
     parkHiddenFields(h);
+    applyInputSemantics(
+        mirrorField,
+        h.inputMode,
+        h.autofill,
+        h.field === h.password || !!mirrorField._secure,
+        h.enterKeyHint,
+        h.autocapitalize,
+        h.autocorrect,
+    );
     if (onHidden) {
         const prev = h.syncing;
         h.syncing = true;

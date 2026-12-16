@@ -12980,3 +12980,139 @@ test('sync wires autocapitalize and autocorrect overrides, preserves defaults, a
         bridge.destroy(h);
     }
 });
+
+test('sync keeps type="url" unless non-secure explicit overrides enable autocapitalize or autocorrect', () => {
+    const { h } = setup();
+    try {
+        // Default URL input keeps type="url" and inputMode="url".
+        bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.field, h.input);
+        assert.equal(h.input.type, 'url');
+        assert.equal(h.input.inputMode, 'url');
+        assert.equal(h.input.getAttribute('autocapitalize'), 'none');
+        assert.equal(h.input.getAttribute('autocorrect'), 'off');
+        assert.equal(h.input.spellcheck, false);
+
+        // Disabling overrides keep type="url".
+        for (const [cap, corr] of [['none', ''], ['off', ''], ['', 'off'], ['none', 'off'], ['off', 'off']]) {
+            bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', cap, corr);
+            assert.equal(h.input.type, 'url', `expected type="url" for cap=${cap}, corr=${corr}`);
+            assert.equal(h.input.inputMode, 'url');
+        }
+
+        // Enabling autocapitalize switches to type="text" while preserving inputMode="url".
+        for (const cap of ['sentences', 'words', 'characters']) {
+            bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', cap, '');
+            assert.equal(h.input.type, 'text', `expected type="text" for cap=${cap}`);
+            assert.equal(h.input.inputMode, 'url');
+            assert.equal(h.input.getAttribute('autocapitalize'), cap);
+            assert.equal(h.input.getAttribute('autocorrect'), 'off');
+            assert.equal(h.input.spellcheck, false);
+        }
+
+        // Enabling autocorrect switches to type="text" while preserving inputMode="url".
+        for (const cap of ['', 'none']) {
+            bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', cap, 'on');
+            assert.equal(h.input.type, 'text', `expected type="text" for cap=${cap}, corr=on`);
+            assert.equal(h.input.inputMode, 'url');
+            assert.equal(h.input.getAttribute('autocapitalize'), 'none');
+            assert.equal(h.input.getAttribute('autocorrect'), 'on');
+            assert.equal(h.input.spellcheck, true);
+        }
+
+        // Autofill-only URL keeps type="url" when unset and preserves inputMode="url" on fallback.
+        bridge.sync(h, 'site-af', '', 0, 0, 0, false, true, 'text', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.input.type, 'url');
+        bridge.sync(h, 'site-af', '', 0, 0, 0, false, true, 'text', 'url', '', false, '', '', '', false, '', 'words', '');
+        assert.equal(h.input.type, 'text');
+        assert.equal(h.input.inputMode, 'url');
+        assert.equal(h.input.getAttribute('autocapitalize'), 'words');
+
+        // Clearing overrides restores type="url".
+        bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.input.type, 'url');
+        assert.equal(h.input.inputMode, 'url');
+
+        // Secure URL input remains password-typed and clamped despite enabling overrides.
+        bridge.sync(h, 'pw-url', '', 0, 0, 0, true, true, 'url', 'current-password', '', false, '', '', '', false, '', 'words', 'on');
+        assert.equal(h.field, h.password);
+        assert.equal(h.password.type, 'password');
+        assert.equal(h.password.getAttribute('autocapitalize'), 'off');
+        assert.equal(h.password.getAttribute('autocorrect'), 'off');
+        assert.equal(h.password.spellcheck, false);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('automation textboxes apply autocapitalize, autocorrect, and secure clamping on sync and a11y handoff', () => {
+    const ctx = setup();
+    const hAuto = bridge.mount(ctx.canvas, () => {}, false, false, false, 'data-testid', true);
+    try {
+        // 1. Direct sync on existing automation mirror textboxes.
+        bridge.syncA11y(hAuto, JSON.stringify([
+            { k: 'textbox', g: 'textarea', p: '#0/note', r: [0, 0, 240, 60], o: 'textbox', t: 'Note', v: '', ml: true },
+            { k: 'textbox', g: 'input', p: '#0/url', r: [0, 70, 240, 32], o: 'textbox', t: 'Website', v: '' },
+            { k: 'textbox', g: 'input', p: '#0/pw', r: [0, 110, 240, 32], o: 'textbox', t: 'Password', sec: true },
+        ]));
+        const noteEl = hAuto.a11yByPath.get('#0/note');
+        const urlEl = hAuto.a11yByPath.get('#0/url');
+        const pwEl = hAuto.a11yByPath.get('#0/pw');
+
+        bridge.sync(hAuto, '#0/note', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, 'send', 'characters', 'off');
+        assert.equal(noteEl.getAttribute('autocapitalize'), 'characters');
+        assert.equal(noteEl.getAttribute('autocorrect'), 'off');
+        assert.equal(noteEl.spellcheck, false);
+        assert.equal(noteEl.getAttribute('enterkeyhint'), 'send');
+
+        bridge.sync(hAuto, '#0/url', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', 'words', 'on');
+        assert.equal(urlEl.type, 'text');
+        assert.equal(urlEl.inputMode, 'url');
+        assert.equal(urlEl.getAttribute('autocapitalize'), 'words');
+        assert.equal(urlEl.getAttribute('autocorrect'), 'on');
+        assert.equal(urlEl.spellcheck, true);
+
+        bridge.sync(hAuto, '#0/url', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(urlEl.type, 'url');
+        assert.equal(urlEl.inputMode, 'url');
+        assert.equal(urlEl.getAttribute('autocapitalize'), 'none');
+        assert.equal(urlEl.getAttribute('autocorrect'), 'off');
+        assert.equal(urlEl.spellcheck, false);
+
+        bridge.sync(hAuto, '#0/pw', '', 0, 0, 0, true, true, 'text', 'current-password', '', false, '', '', '', false, 'done', 'characters', 'on');
+        assert.equal(pwEl.type, 'password');
+        assert.equal(pwEl.getAttribute('autocapitalize'), 'off');
+        assert.equal(pwEl.getAttribute('autocorrect'), 'off');
+        assert.equal(pwEl.spellcheck, false);
+        assert.equal(pwEl.getAttribute('enterkeyhint'), 'done');
+
+        // 2. Accessibility handoff when sync runs before the automation textbox mounts.
+        bridge.sync(hAuto, '#0/late-url', '', 0, 0, 0, false, true, 'text', 'url', '', false, '', '', '', false, 'go', 'words', 'on');
+        bridge.syncA11y(hAuto, JSON.stringify([
+            { k: 'textbox', g: 'input', p: '#0/late-url', r: [0, 0, 240, 32], o: 'textbox', t: 'Late URL', v: '' },
+        ]));
+        const lateUrl = hAuto.a11yByPath.get('#0/late-url');
+        assert.equal(lateUrl.type, 'text');
+        assert.equal(lateUrl.inputMode, 'url');
+        assert.equal(lateUrl.getAttribute('autocapitalize'), 'words');
+        assert.equal(lateUrl.getAttribute('autocorrect'), 'on');
+        assert.equal(lateUrl.spellcheck, true);
+        assert.equal(lateUrl.getAttribute('enterkeyhint'), 'go');
+
+        // 3. Incremental a11y patch handoff clamps secure automation textboxes too.
+        bridge.sync(hAuto, '#0/late-pw', '', 0, 0, 0, true, true, 'text', 'new-password', '', false, '', '', '', false, 'done', 'characters', 'on');
+        bridge.syncA11y(hAuto, JSON.stringify({
+            p: 1,
+            u: [{ k: 'textbox', g: 'input', p: '#0/late-pw', r: [0, 40, 240, 32], o: 'textbox', t: 'Late PW', sec: true }],
+        }));
+        const latePw = hAuto.a11yByPath.get('#0/late-pw');
+        assert.equal(latePw.type, 'password');
+        assert.equal(latePw.getAttribute('autocapitalize'), 'off');
+        assert.equal(latePw.getAttribute('autocorrect'), 'off');
+        assert.equal(latePw.spellcheck, false);
+        assert.equal(latePw.getAttribute('enterkeyhint'), 'done');
+    } finally {
+        bridge.destroy(hAuto);
+        bridge.destroy(ctx.h);
+    }
+});
