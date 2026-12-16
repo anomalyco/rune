@@ -32,11 +32,17 @@ pub const DRAG_THRESHOLD: f32 = 3.0;
 /// Zoom factor for one wheel event of `delta_y` (browser sign: positive scrolls down), clamped
 /// so a coarse mouse-wheel notch acts as a controlled step rather than a jump.
 pub fn wheel_zoom_factor(delta_y: f32) -> f32 {
+    if delta_y.is_nan() {
+        return 1.0;
+    }
     (-delta_y.clamp(-30.0, 30.0) / 100.0).exp()
 }
 
 /// Zoom factor for one trackpad pinch / magnification event `delta`.
 pub fn magnify_zoom_factor(delta: f32) -> f32 {
+    if !delta.is_finite() {
+        return 1.0;
+    }
     (1.0 + delta).max(0.01)
 }
 
@@ -137,8 +143,16 @@ pub fn step_gesture_with_threshold(
             Effects::none()
         }
         (ZoomPanGesture::Pressed { travel, moved, before }, ZoomPanEvent::Moved { travel: to }) => {
+            if !to[0].is_finite() || !to[1].is_finite() {
+                return Effects::none();
+            }
+            let threshold = if threshold.is_finite() { threshold.max(0.0) } else { DRAG_THRESHOLD };
             let delta = [to[0] - travel[0], to[1] - travel[1]];
-            if delta == [0.0, 0.0] || (!moved && to[0].hypot(to[1]) < threshold) {
+            if !delta[0].is_finite()
+                || !delta[1].is_finite()
+                || delta == [0.0, 0.0]
+                || (!moved && to[0].hypot(to[1]) < threshold)
+            {
                 return Effects::none();
             }
             *state = ZoomPanGesture::Pressed { travel: to, moved: true, before };
@@ -486,14 +500,23 @@ impl ZoomPan {
 
     /// Pans by `delta` viewport points (clamped when bounded). Returns `true` when the view moved.
     pub fn pan_by(&mut self, delta: [f32; 2], tx: &mut Tx) -> bool {
+        if !delta[0].is_finite() || !delta[1].is_finite() {
+            return false;
+        }
         let (scale, pan) = self.resolved();
         self.hold(scale, [pan[0] + delta[0], pan[1] + delta[1]], tx)
     }
 
     /// Holds an explicit `(scale, pan)` if it changes the resolved view.
     fn hold(&mut self, scale: f32, pan: [f32; 2], tx: &mut Tx) -> bool {
+        if !scale.is_finite() || !pan[0].is_finite() || !pan[1].is_finite() {
+            return false;
+        }
         let g = self.geom.get();
         let next = (scale, g.clamp_pan_rotated(scale, pan, self.rotation));
+        if !next.0.is_finite() || !next.1[0].is_finite() || !next.1[1].is_finite() {
+            return false;
+        }
         if next == self.resolved() {
             return false;
         }

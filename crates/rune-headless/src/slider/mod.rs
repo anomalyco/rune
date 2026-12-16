@@ -56,8 +56,9 @@ pub(super) fn value_to_fraction(min: f32, max: f32, v: f32) -> f32 {
 }
 
 pub(super) fn pointer_frac(lx: f32, knob: f32, travel: f32) -> f32 {
-    if travel > 0.0 {
-        ((lx - knob * 0.5) / travel).clamp(0.0, 1.0)
+    if lx.is_finite() && knob.is_finite() && travel.is_finite() && travel > 0.0 {
+        let frac = (f64::from(lx) - f64::from(knob) * 0.5) / f64::from(travel);
+        frac.clamp(0.0, 1.0) as f32
     } else {
         0.0
     }
@@ -109,13 +110,16 @@ pub(super) fn step_slider_drag(
                 d.data = pre;
                 g.knobless || knob_grab_offset(g.start_lx, frac_of(pre), g.knob, g.travel).is_none()
             };
-            if jump {
+            if jump && g.cur_lx.is_finite() {
                 let next = to_value(g.cur_lx);
                 live.set(next);
                 emit_change(s, next, false, tx);
             }
         }
         Phase::Move => {
+            if !g.cur_lx.is_finite() {
+                return;
+            }
             let next = to_value(g.cur_lx - grab_offset(d.data));
             live.set(next);
             tx.instant();
@@ -134,7 +138,7 @@ pub(super) fn step_slider_drag(
                 } else if !started_mixed {
                     emit_change(s, d.data, true, tx);
                 }
-            } else {
+            } else if g.cur_lx.is_finite() {
                 let next = to_value(g.cur_lx - grab_offset(d.data));
                 live.set(next);
                 emit_change(s, next, true, tx);
@@ -180,21 +184,26 @@ pub(super) fn wire_slider_actions(
 
 macro_rules! slider_spec_range_methods {
     () => {
+        fn ordered_bounds(self) -> (f32, f32) {
+            crate::slider::normalize_range(self.min..=self.max)
+        }
         /// Minimum bound widened to `f64`.
         pub fn min64(self) -> f64 {
-            f64::from(self.min)
+            f64::from(self.ordered_bounds().0)
         }
         /// Maximum bound widened to `f64`.
         pub fn max64(self) -> f64 {
-            f64::from(self.max)
+            f64::from(self.ordered_bounds().1)
         }
         /// Range span (`max - min`) widened to `f64`.
         pub fn span64(self) -> f64 {
-            self.max64() - self.min64()
+            let (min, max) = self.ordered_bounds();
+            f64::from(max) - f64::from(min)
         }
         /// Normalized position of `v` in `0.0..=1.0` (`0.0` for collapsed ranges or `NaN`).
         pub fn frac(self, v: f32) -> f32 {
-            crate::slider::value_to_fraction(self.min, self.max, v)
+            let (min, max) = self.ordered_bounds();
+            crate::slider::value_to_fraction(min, max, v)
         }
     };
 }
@@ -334,35 +343,41 @@ impl SliderSpec {
 
     /// Clamps `target` to `[min, max]` and snaps it to `explicit_step` when set.
     pub fn snap(self, target: f64) -> f32 {
-        let (min64, max64) = (self.min64(), self.max64());
-        let clamped = target.clamp(min64, max64);
+        let (min, max) = self.ordered_bounds();
+        let (min64, max64) = (f64::from(min), f64::from(max));
+        let clamped = if target.is_nan() { min64 } else { target.clamp(min64, max64) };
         let snapped = match self.explicit_step {
-            Some(step) if step > 0.0 => {
+            Some(step) if step.is_finite() && step > 0.0 => {
                 let n = ((clamped - min64) / step).round();
-                (min64 + n * step).clamp(min64, max64)
+                if n.is_finite() { (min64 + n * step).clamp(min64, max64) } else { clamped }
             }
             _ => clamped,
         };
-        (snapped as f32).clamp(self.min, self.max)
+        (snapped as f32).clamp(min, max)
     }
 
     /// Maps a normalized `0.0..=1.0` fraction onto the snapped value in `[min, max]`.
     pub fn value_from_frac(self, frac: f32) -> f32 {
-        let f = f64::from(frac.clamp(0.0, 1.0));
-        self.snap(self.min64() + f * self.span64())
+        let f = if frac.is_nan() { 0.0 } else { f64::from(frac.clamp(0.0, 1.0)) };
+        let (min, max) = self.ordered_bounds();
+        let (min64, max64) = (f64::from(min), f64::from(max));
+        self.snap(min64 + f * (max64 - min64))
     }
 
     /// Steps `current` by `delta` keyboard increments (`±1` for arrows, `±10` for PageUp/PageDown).
     pub fn step_by(self, current: f32, delta: i32) -> f32 {
-        if self.span64() <= 0.0 || self.kbd_step <= 0.0 {
-            return self.min;
+        let (min, max) = self.ordered_bounds();
+        let (min64, max64) = (f64::from(min), f64::from(max));
+        if max64 - min64 <= 0.0 || !self.kbd_step.is_finite() || self.kbd_step <= 0.0 {
+            return min;
         }
-        let target = f64::from(current) + f64::from(delta) * self.kbd_step;
+        let base = if current.is_nan() { min64 } else { f64::from(current) };
+        let target = base + f64::from(delta) * self.kbd_step;
         if self.explicit_kbd_step.is_some() {
             // An explicit `keyboard_step` steps directly by that increment without re-snapping onto
             // `step`, so sub-step or non-multiple intervals (e.g. `step(1.0).keyboard_step(0.4)` or
             // `1.5`) never stall or round away from the requested keyboard step.
-            (target.clamp(self.min64(), self.max64()) as f32).clamp(self.min, self.max)
+            (target.clamp(min64, max64) as f32).clamp(min, max)
         } else {
             self.snap(target)
         }
@@ -370,7 +385,8 @@ impl SliderSpec {
 
     /// Returns `max` when `to_max` is `true`, otherwise `min`.
     pub fn limit(self, to_max: bool) -> f32 {
-        if to_max { self.max } else { self.min }
+        let (min, max) = self.ordered_bounds();
+        if to_max { max } else { min }
     }
 
     /// Resolves an assistive `SetValue` request, ignoring non-finite values.

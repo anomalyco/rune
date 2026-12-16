@@ -4,11 +4,18 @@ pub const DEFAULT_MIN_SCALE: f32 = 0.25;
 /// Default maximum scale factor.
 pub const DEFAULT_MAX_SCALE: f32 = 8.0;
 
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// Keeps one axis of a scaled item of `size` covering a `viewport` it overflows, and centred in
 /// one it fits. Adds `0.0` so `-0.0` normalizes to `0.0`.
 pub fn clamp_axis(offset: f32, size: f32, viewport: f32) -> f32 {
-    let limit = ((size - viewport) / 2.0).max(0.0);
-    offset.clamp(-limit, limit) + 0.0
+    if !offset.is_finite() || !size.is_finite() || !viewport.is_finite() {
+        return 0.0;
+    }
+    let limit = ((f64::from(size) - f64::from(viewport)) * 0.5).max(0.0);
+    (f64::from(offset).clamp(-limit, limit) as f32) + 0.0
 }
 
 /// Whether a zoom/pan canvas clamps panning to its content bounds or allows free movement in an
@@ -179,14 +186,33 @@ impl ZoomPanGeom {
 
     /// Padded inner viewport area in which fitted content stays.
     pub fn room(&self) -> [f32; 2] {
-        [
-            (self.viewport[0] - 2.0 * self.padding).max(1.0),
-            (self.viewport[1] - 2.0 * self.padding).max(1.0),
-        ]
+        let pad = finite_or_zero(self.padding);
+        let axis = |v: f32| {
+            let v = finite_or_zero(v);
+            (f64::from(v) - 2.0 * f64::from(pad)).clamp(1.0, f64::from(f32::MAX)) as f32
+        };
+        [axis(self.viewport[0]), axis(self.viewport[1])]
     }
 
     fn viewport_room(&self) -> [f32; 2] {
-        [self.viewport[0].max(1.0), self.viewport[1].max(1.0)]
+        [
+            finite_or_zero(self.viewport[0]).max(1.0),
+            finite_or_zero(self.viewport[1]).max(1.0),
+        ]
+    }
+
+    fn sanitized_scale_bounds(&self) -> (f32, f32) {
+        let lo = if self.min_scale.is_finite() && self.min_scale > 0.0 {
+            self.min_scale
+        } else {
+            DEFAULT_MIN_SCALE
+        };
+        let hi = if self.max_scale.is_finite() && self.max_scale > 0.0 {
+            self.max_scale
+        } else {
+            DEFAULT_MAX_SCALE
+        };
+        (lo, hi.max(lo))
     }
 
     /// Effective content `[width, height]` after applying `turn`.
@@ -194,9 +220,14 @@ impl ZoomPanGeom {
         turn.rotated_size(self.content)
     }
 
-    /// Clamps `scale` to `[min_scale, max(min_scale, max_scale)]`.
+    /// Clamps `scale` to finite positive `[min_scale, max(min_scale, max_scale)]` bounds.
     pub fn clamp_scale(&self, scale: f32) -> f32 {
-        scale.clamp(self.min_scale, self.max_scale.max(self.min_scale))
+        let (lo, hi) = self.sanitized_scale_bounds();
+        if scale.is_nan() {
+            1.0_f32.clamp(lo, hi)
+        } else {
+            scale.clamp(lo, hi)
+        }
     }
 
     /// Scale factor that fits `self.content` inside [`Self::room`], respecting `grows` and scale limits.
@@ -227,14 +258,21 @@ impl ZoomPanGeom {
 
     /// Like [`Self::fit_rect`], accounting for a discrete content rotation `turn`.
     pub fn fit_rect_rotated(&self, world_rect: [f32; 4], turn: QuarterTurn) -> (f32, [f32; 2]) {
+        if !world_rect.iter().all(|v| v.is_finite()) {
+            return (self.fit_scale_with(ZoomFitMode::Fit, turn), [0.0, 0.0]);
+        }
         let room = self.room();
         let [rw, rh] = turn.rotated_size([world_rect[2].max(1.0), world_rect[3].max(1.0)]);
         let raw = (room[0] / rw).min(room[1] / rh);
         let raw = if self.grows { raw } else { raw.min(1.0) };
         let scale = self.clamp_scale(raw);
-        let cx = world_rect[0] + world_rect[2] * 0.5;
-        let cy = world_rect[1] + world_rect[3] * 0.5;
-        let d_rot = turn.rotate_vec([cx - self.content[0] * 0.5, cy - self.content[1] * 0.5]);
+        let content_x = finite_or_zero(self.content[0]);
+        let content_y = finite_or_zero(self.content[1]);
+        let cx = f64::from(world_rect[0]) + f64::from(world_rect[2]) * 0.5;
+        let cy = f64::from(world_rect[1]) + f64::from(world_rect[3]) * 0.5;
+        let dx = (cx - f64::from(content_x) * 0.5) as f32;
+        let dy = (cy - f64::from(content_y) * 0.5) as f32;
+        let d_rot = turn.rotate_vec([dx, dy]);
         let pan = [-d_rot[0] * scale + 0.0, -d_rot[1] * scale + 0.0];
         (scale, self.clamp_pan_rotated(scale, pan, turn))
     }
@@ -248,6 +286,8 @@ impl ZoomPanGeom {
 
     /// Like [`Self::clamp_pan`], clamping against the rotated content extent for `turn`.
     pub fn clamp_pan_rotated(&self, scale: f32, pan: [f32; 2], turn: QuarterTurn) -> [f32; 2] {
+        let pan = [finite_or_zero(pan[0]) + 0.0, finite_or_zero(pan[1]) + 0.0];
+        let scale = if scale.is_finite() { scale.max(0.0) } else { 0.0 };
         match self.bounds {
             CanvasBounds::Bounded => {
                 let room = self.room();
@@ -265,7 +305,7 @@ impl ZoomPanGeom {
                     clamp_axis(pan[1], size[1] * scale, room[1]),
                 ]
             }
-            CanvasBounds::Unbounded => [pan[0] + 0.0, pan[1] + 0.0],
+            CanvasBounds::Unbounded => pan,
         }
     }
 
@@ -376,7 +416,7 @@ impl ZoomPanGeom {
     }
 
     /// Like [`Self::zoom_about`], clamping the resulting pan against the rotated content bounds for
-    /// `turn`.
+    /// `turn`. Returns `None` when `target_scale` is `NaN` or `anchor` is non-finite.
     pub fn zoom_about_rotated(
         &self,
         from_scale: f32,
@@ -385,16 +425,19 @@ impl ZoomPanGeom {
         anchor: [f32; 2],
         turn: QuarterTurn,
     ) -> Option<(f32, [f32; 2])> {
-        if target_scale.is_nan() {
+        if target_scale.is_nan() || !anchor[0].is_finite() || !anchor[1].is_finite() {
             return None;
         }
         let next = self.clamp_scale(target_scale);
+        let from_scale = if from_scale.is_finite() { from_scale } else { self.clamp_scale(1.0) };
         let denom = if from_scale.abs() < f32::EPSILON { f32::EPSILON } else { from_scale };
-        let ratio = next / denom;
-        let a = [anchor[0] - self.viewport[0] / 2.0, anchor[1] - self.viewport[1] / 2.0];
+        let ratio = f64::from(next) / f64::from(denom);
+        let from_pan = [finite_or_zero(from_pan[0]), finite_or_zero(from_pan[1])];
+        let ax = f64::from(anchor[0]) - f64::from(finite_or_zero(self.viewport[0])) * 0.5;
+        let ay = f64::from(anchor[1]) - f64::from(finite_or_zero(self.viewport[1])) * 0.5;
         let raw_pan = [
-            a[0] - (a[0] - from_pan[0]) * ratio,
-            a[1] - (a[1] - from_pan[1]) * ratio,
+            (ax - (ax - f64::from(from_pan[0])) * ratio) as f32,
+            (ay - (ay - f64::from(from_pan[1])) * ratio) as f32,
         ];
         Some((next, self.clamp_pan_rotated(next, raw_pan, turn)))
     }
