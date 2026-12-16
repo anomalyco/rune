@@ -603,6 +603,40 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     }
     drop((enc4, cb_b, bg4, cg4));
 
+    // Tracked encoder A held + external borrowed encoder B drawn -> A submits -> next prepare
+    // still rotates away from B's uniforms (does not rely on global `outstanding_encoders`).
+    let mut enc_a = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_a, &view, [0.0, 0.0, 0.0, 1.0]);
+    assert!(renderer.uploads.outstanding_encoders.load(Ordering::Acquire) > 0);
+    assert!(!renderer.layers.drop_shadow.borrowed_read_pending.load(Ordering::Acquire));
+    let (cg_ab, cb_ab) = {
+        let p = renderer.layers.drop_shadow.pipelines.as_ref().unwrap();
+        (p.comp_slab_gen, p.comp_uniforms.clone_handle())
+    };
+    let mut enc_b = device.create_command_encoder(&Default::default());
+    {
+        let mut rpass = enc_b.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            label: Some("external borrowed pass while A tracked"),
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &view, depth_slice: None, resolve_target: None,
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        renderer.draw_range(&mut rpass, crate::OFFSCREEN_FORMAT, 0..instances.len() as u32);
+    }
+    assert!(renderer.layers.drop_shadow.borrowed_read_pending.load(Ordering::Acquire));
+    let _ = renderer.submit(&queue, enc_a);
+    let _ = rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely());
+    assert_eq!(renderer.uploads.outstanding_encoders.load(Ordering::Acquire), 0);
+    renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
+    {
+        let p = renderer.layers.drop_shadow.pipelines.as_ref().unwrap();
+        assert!(p.comp_slab_gen != cg_ab && p.comp_uniforms.clone_handle() != cb_ab);
+        assert!(!renderer.layers.drop_shadow.borrowed_read_pending.load(Ordering::Acquire));
+    }
+    drop((enc_b, cb_ab));
+
     // Deferred rotation on empty blur frames rotates on the next non-empty write.
     {
         let p = renderer.layers.drop_shadow.pipelines.as_mut().unwrap();

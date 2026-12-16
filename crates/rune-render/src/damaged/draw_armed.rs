@@ -375,7 +375,8 @@ impl Renderer {
                 let mut active = ActivePass::borrowed_within(&mut pass, rect)
                     .with_opaque(opaque)
                     .with_unscaled_viewport(unscaled)
-                    .with_cached_blur_epoch(cached_blur_epoch);
+                    .with_cached_blur_epoch(cached_blur_epoch)
+                    .with_tracked_encoder(true);
                 active.set_scissor(None, size);
                 match runs.as_deref().and_then(|r| r.get(n)) {
                     // Only what reaches the rectangle (`arm_cycle`): none of the rest draws there.

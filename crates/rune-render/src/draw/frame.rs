@@ -348,7 +348,8 @@ impl Renderer {
             self.validate_layer_range(&range);
             let mut active = ActivePass::borrowed(&mut pass)
                 .with_opaque(load_is_opaque(&load))
-                .with_unscaled_viewport(unscaled);
+                .with_unscaled_viewport(unscaled)
+                .with_tracked_encoder(true);
             self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
             let read_tiled = active.read_tiled();
             drop(active);

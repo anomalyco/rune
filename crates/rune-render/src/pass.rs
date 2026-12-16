@@ -154,6 +154,8 @@ pub struct BorrowedPass<'a, 'p> {
     bound: Option<[u32; 4]>,
     /// Whether every destination pixel inside `bound` is guaranteed to have `alpha == 1.0`.
     opaque: bool,
+    /// Whether this pass's backing `CommandEncoder` is tracked by `Renderer::flush_uploads`.
+    tracked_encoder: bool,
     /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching the
     /// prepared target size (required for write-only `PINNED_SLOT_RECT_OPAQUE`).
     unscaled_viewport: bool,
@@ -221,6 +223,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 scissor: None,
                 bound: None,
                 opaque: false,
+                tracked_encoder: false,
                 unscaled_viewport: false,
                 cached_blur_epoch: None,
                 reused_blur: false,
@@ -238,6 +241,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 scissor: None,
                 bound: Some(bound),
                 opaque: false,
+                tracked_encoder: false,
                 unscaled_viewport: false,
                 cached_blur_epoch: None,
                 reused_blur: false,
@@ -310,6 +314,26 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             ActivePass::Parked => {}
         }
         self
+    }
+
+    /// Marks whether the `CommandEncoder` backing a [`ActivePass::Borrowed`] pass is tracked by
+    /// `Renderer::flush_uploads` (internal draw, damage, and pose passes). External passes
+    /// (`Renderer::draw_range`) default to `false` so caches fail closed even while an unrelated
+    /// internal encoder is outstanding.
+    #[inline]
+    pub(crate) fn with_tracked_encoder(mut self, tracked: bool) -> Self {
+        if let ActivePass::Borrowed { state } = &mut self { state.tracked_encoder = tracked; }
+        self
+    }
+
+    /// Whether this pass's backing `CommandEncoder` is known to be tracked by this renderer.
+    #[inline]
+    pub(crate) fn has_tracked_encoder(&self) -> bool {
+        match self {
+            ActivePass::Borrowed { state } => state.tracked_encoder,
+            ActivePass::Owned(_) => true,
+            ActivePass::Parked => false,
+        }
     }
 
     /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching prepared size.

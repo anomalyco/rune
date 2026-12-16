@@ -108,7 +108,8 @@ impl Renderer {
                 if !prefix.is_empty() {
                     if has_layers {
                         let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
-                            .with_unscaled_viewport(unscaled_viewport);
+                            .with_unscaled_viewport(unscaled_viewport)
+                            .with_tracked_encoder(true);
                         self.draw_layer_range(
                             &mut active,
                             self.format,
@@ -161,7 +162,8 @@ impl Renderer {
                     let suffix = plan.retained_end..plan.total_instances;
                     if has_layers {
                         let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
-                            .with_unscaled_viewport(unscaled_viewport);
+                            .with_unscaled_viewport(unscaled_viewport)
+                            .with_tracked_encoder(true);
                         self.draw_layer_range(
                             &mut active,
                             self.format,

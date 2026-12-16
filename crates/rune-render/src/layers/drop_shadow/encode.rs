@@ -235,12 +235,12 @@ impl Renderer {
         target: &Target,
         layer_index: usize,
     ) {
+        let pass_tracked = pass.has_tracked_encoder();
         let drew = self.draw_drop_shadow_pass_inner(pass, format, blend, target, &target.composite, layer_index);
-        // Non-backdrop `Renderer::draw`, `draw_armed`, and pose draws also wrap their pass in
-        // `ActivePass::Borrowed`, but their encoder is already tracked via `flush_uploads` and
-        // `encode_drop_shadow_blurs`. Only flag passes with no tracked encoder (e.g. an external
-        // `draw_range` call after submission) so normal draw -> submit reuses uniform slabs.
-        if drew && !self.drop_shadow_encoder_tracked(layer_index) {
+        // Internal borrowed passes (non-backdrop `Renderer::draw`, `draw_armed`, pose) opt into
+        // `tracked_encoder = true` after `flush_uploads`. External `draw_range` passes stay
+        // `false` so an unrelated outstanding internal encoder cannot mask a held external pass.
+        if drew && (!pass_tracked || !self.drop_shadow_encoder_tracked(layer_index)) {
             self.mark_borrowed_drop_shadow_read(layer_index);
         }
     }
