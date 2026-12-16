@@ -816,7 +816,7 @@ fn unit_pair_table_bypass_and_rejection_controls() {
     let mono_style = TextStyle::new(13.0, 400.0).mono().lh(18.0);
     let non_ascii_doc = build_doc(100, |i| format!("AV {} {i:02}", "café Ω ".repeat(90)));
     let tab_doc = build_doc(100, |i| format!("\tAV {} {i:02}", "To Wa ".repeat(120)));
-    let arrow_doc = build_doc(900, |i| format!("row {i:04} a->b alpha beta gamma delta epsilon zeta eta theta iota kappa"));
+    let arrow_doc = build_doc(1_000, |i| format!("row {i:04} a->b alpha beta gamma delta epsilon zeta eta theta iota kappa"));
     assert!(non_ascii_doc.len() >= 64 * 1024 && tab_doc.len() >= 64 * 1024 && arrow_doc.len() >= 64 * 1024);
 
     let cases_e2e: &[(&str, &str, TextStyle, f32, Option<f32>, TextDir)] = &[
