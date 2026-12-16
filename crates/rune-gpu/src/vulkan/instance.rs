@@ -482,6 +482,12 @@ pub struct VulkanAdapter {
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
 }
 
+/// Whether a Vulkan graphics queue family advertises usable GPU timestamp queries.
+#[inline]
+pub(crate) const fn vulkan_supports_timestamp_query(timestamp_valid_bits: u32, timestamp_period: f32) -> bool {
+    timestamp_valid_bits > 0 && timestamp_period.is_finite() && timestamp_period > 0.0
+}
+
 impl VulkanAdapter {
     fn probe(
         instance: Arc<VulkanInstanceShared>,
@@ -611,6 +617,12 @@ impl VulkanAdapter {
             && supported_extensions.iter().any(|e| e.as_c_str() == vk::KHR_EXTERNAL_MEMORY_FD_NAME)
         {
             features |= Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        }
+        if qfamilies
+            .get(graphics_queue_family as usize)
+            .is_some_and(|q| vulkan_supports_timestamp_query(q.timestamp_valid_bits, props.limits.timestamp_period))
+        {
+            features |= Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
         }
         features |= Features::PIPELINE_CACHE;
 

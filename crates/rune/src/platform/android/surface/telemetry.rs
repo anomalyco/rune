@@ -29,6 +29,60 @@ pub(crate) const fn should_arm_gpu_timing(adpf_v2: bool, obs_enabled: bool) -> b
     adpf_v2 || obs_enabled
 }
 
+/// Returns whether an attached custom compositor blocks Android's pre-acquire unchanged-frame
+/// skip because it draws its own content, is animating, requested a follow-up redraw, or the UI
+/// stream carries compositor markers (`El::effect` or non-zero `El::mark`).
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(crate) fn compositor_blocks_unchanged_skip<S: 'static>(
+    compositor: Option<&dyn crate::compose::Compositor<S>>,
+    rt: &crate::runtime::RuntimeCore,
+) -> bool {
+    compositor.is_some_and(|c| {
+        c.draws_own()
+            || c.animating()
+            || rt.frame.compositor_redraw_requested()
+            || rt.paint.has_compositor_markers()
+    })
+}
+
+/// Returns whether Android may snapshot the just-presented surface as an unchanged-frame skip
+/// baseline for subsequent turns.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(crate) const fn can_record_android_presented(
+    surface_presented: bool,
+    gpu_lost: bool,
+    compositor_active: bool,
+    revs_advanced: bool,
+) -> bool {
+    surface_presented && !gpu_lost && !compositor_active && !revs_advanced
+}
+
+/// Returns whether Android may arm asynchronous GPU timestamp queries for the current frame.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(crate) const fn can_time_android_gpu(
+    wants_gpu_timing: bool,
+    gpu_lost: bool,
+    features: rune_gpu::Features,
+) -> bool {
+    wants_gpu_timing && !gpu_lost && features.contains(rune_gpu::Features::TIMESTAMP_QUERY)
+}
+
+/// Returns whether Android should bracket the frame command encoder with encoder-level timestamps
+/// instead of relying on `Renderer`'s internal render-pass timestamp writes.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(crate) const fn use_encoder_gpu_timer(
+    has_compositor: bool,
+    features: rune_gpu::Features,
+) -> bool {
+    has_compositor
+        && features.contains(rune_gpu::Features::TIMESTAMP_QUERY)
+        && features.contains(rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+}
+
 /// Shifts `t0` forward by any post-step `Acquire` wait (`acquire_dur`) so
 /// `encode_ms = (encoded - report_started) - update_ms` reflects CPU upload/encode/submit work
 /// without counting swapchain acquisition or `PresentWorker` wait backpressure.

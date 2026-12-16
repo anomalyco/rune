@@ -230,3 +230,15 @@ fn pick_selects_compositor_nvidia_dgpu_over_amd_igpu_using_queried_pci_bus_id() 
         ("amd", crate::pick::Reason::LowPower, Some(2)),
     );
 }
+
+#[test]
+fn vulkan_supports_timestamp_query_requires_valid_bits_and_positive_finite_period() {
+    assert!(vulkan_supports_timestamp_query(64, 1.0));
+    assert!(vulkan_supports_timestamp_query(36, 52.083332));
+    assert!(!vulkan_supports_timestamp_query(0, 1.0), "zero valid bits disables timestamps");
+    assert!(!vulkan_supports_timestamp_query(64, 0.0), "zero period disables timestamps");
+    assert!(!vulkan_supports_timestamp_query(64, -1.0), "negative period disables timestamps");
+    assert!(!vulkan_supports_timestamp_query(64, f32::NAN), "NaN period disables timestamps");
+    assert!(!vulkan_supports_timestamp_query(64, f32::INFINITY), "infinite period disables timestamps");
+    assert!(!vulkan_supports_timestamp_query(64, f32::NEG_INFINITY), "neg-inf period disables timestamps");
+}
