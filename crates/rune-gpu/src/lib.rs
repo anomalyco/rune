@@ -60,6 +60,9 @@ mod noop_interop;
 pub mod types;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod vulkan;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[doc(hidden)]
+pub use crate::vulkan::vk_ffi as vk;
 #[cfg(any(direct_webgpu, test))]
 pub mod webgpu;
 pub mod wgsl;

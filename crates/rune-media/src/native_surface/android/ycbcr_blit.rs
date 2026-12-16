@@ -9,7 +9,7 @@ mod pipeline;
 use super::abi::{AhbBarrierSpec, ExternalQueueFamily, ReadTarget, TransferPhase};
 use super::blit_target::{BlitTarget, create_blit_target};
 use super::vulkan::encode_barrier_into;
-use ash::vk;
+use rune_gpu::vk;
 use pipeline::CachedBlitPipeline;
 use std::sync::{Arc, Mutex};
 
@@ -44,7 +44,7 @@ impl Drop for DescriptorPoolGuard {
         // dropped before `Arc<DescriptorPoolGuard>` reaches 0.
         if let Some(raw) = self.device.try_raw_vk_device() {
             // SAFETY: `pool` belongs to `raw` and has no remaining live sets.
-            unsafe { raw.destroy_descriptor_pool(pool, None) };
+            unsafe { raw.destroy_descriptor_pool(pool) };
         }
     }
 }
@@ -76,9 +76,9 @@ impl Drop for CachedBlitSource {
             // SAFETY: destroys `VkImageView`, `VkImage`, then frees imported `VkDeviceMemory`
             // (releasing Vulkan's internal `AHardwareBuffer` reference).
             unsafe {
-                raw.destroy_image_view(self.view, None);
-                raw.destroy_image(self.image, None);
-                raw.free_memory(self.memory, None);
+                raw.destroy_image_view(self.view);
+                raw.destroy_image(self.image);
+                raw.free_memory(self.memory);
             }
         }
     }
@@ -108,7 +108,7 @@ impl BlitInFlight {
                 }
                 DescOwnership::OneShot(pool) => {
                     // SAFETY: one-shot pool owned exclusively by this `BlitInFlight`.
-                    unsafe { raw.destroy_descriptor_pool(pool, None) };
+                    unsafe { raw.destroy_descriptor_pool(pool) };
                 }
             }
         }
@@ -140,13 +140,13 @@ impl Drop for YcbcrBlitCache {
         }
         for (_, rp) in self.render_passes.drain(..) {
             // SAFETY: all framebuffers and pipelines referencing `rp` have been retired/destroyed.
-            unsafe { raw.destroy_render_pass(rp, None) };
+            unsafe { raw.destroy_render_pass(rp) };
         }
         for module in
             [self.vs.take(), self.fs_alpha.take(), self.fs_opaque.take()].into_iter().flatten()
         {
             // SAFETY: pipelines using these shader modules were already destroyed above.
-            unsafe { raw.destroy_shader_module(module, None) };
+            unsafe { raw.destroy_shader_module(module) };
         }
     }
 }
@@ -186,8 +186,8 @@ impl YcbcrBlitCache {
             if let Some(raw) = device.try_raw_vk_device() {
                 // SAFETY: `src_image` and `src_memory` were never submitted to any queue.
                 unsafe {
-                    raw.destroy_image(src_image, None);
-                    raw.free_memory(src_memory, None);
+                    raw.destroy_image(src_image);
+                    raw.free_memory(src_memory);
                 }
             }
         };
@@ -213,24 +213,27 @@ impl YcbcrBlitCache {
         // Per `VUID-VkImageViewCreateInfo-pNext-01970`, `VkImageViewCreateInfo::components`
         // must be `IDENTITY` when `VkSamplerYcbcrConversionInfo` / `externalFormat` is active.
         let mut ycbcr_info = vk::SamplerYcbcrConversionInfo::default();
-        let mut view_info = vk::ImageViewCreateInfo::default()
-            .image(src_image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(key.vk_format)
-            .components(vk::ComponentMapping::default())
-            .subresource_range(vk::ImageSubresourceRange {
+        let mut view_info = vk::ImageViewCreateInfo {
+            image: src_image,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: key.vk_format,
+            components: vk::ComponentMapping::default(),
+            subresource_range: vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
                 layer_count: 1,
-            });
+            },
+            ..Default::default()
+        };
         if let Some(conv) = conversion {
-            ycbcr_info = ycbcr_info.conversion(conv);
-            view_info = view_info.push_next(&mut ycbcr_info);
+            ycbcr_info.conversion = conv;
+            // SAFETY: both structs have Vulkan headers and stay live across `create_image_view`.
+            unsafe { vk::push_next(&mut view_info, &mut ycbcr_info) };
         }
         // SAFETY: `src_image` is bound; `view_info` and `ycbcr_info` stay pinned on stack.
-        let view = match unsafe { raw.create_image_view(&view_info, None) } {
+        let view = match unsafe { raw.create_image_view(&view_info) } {
             Ok(v) => v,
             Err(e) => {
                 destroy_src(&self.device);
@@ -265,14 +268,19 @@ impl YcbcrBlitCache {
         let (desc_ownership, desc_set) = self.allocate_descriptor_set(set_layout)?;
 
         if let Some(raw) = self.device.try_raw_vk_device() {
-            let img_info = [vk::DescriptorImageInfo::default()
-                .image_view(source.view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let write = [vk::WriteDescriptorSet::default()
-                .dst_set(desc_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&img_info)];
+            let img_info = [vk::DescriptorImageInfo {
+                image_view: source.view,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ..Default::default()
+            }];
+            let write = [vk::WriteDescriptorSet {
+                dst_set: desc_set,
+                dst_binding: 0,
+                descriptor_count: img_info.len() as u32,
+                descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                p_image_info: img_info.as_ptr(),
+                ..Default::default()
+            }];
             // SAFETY: `desc_set` was allocated from `set_layout` with immutable sampler binding 0.
             unsafe { raw.update_descriptor_sets(&write, &[]) };
         }
@@ -304,10 +312,12 @@ impl YcbcrBlitCache {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent: vk::Extent2D { width: size[0], height: size[1] },
                 };
-                let rp_begin = vk::RenderPassBeginInfo::default()
-                    .render_pass(render_pass)
-                    .framebuffer(target.framebuffer)
-                    .render_area(render_area);
+                let rp_begin = vk::RenderPassBeginInfo {
+                    render_pass,
+                    framebuffer: target.framebuffer,
+                    render_area,
+                    ..Default::default()
+                };
                 raw.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
                 raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
                 let viewport = [vk::Viewport {
@@ -355,12 +365,15 @@ impl YcbcrBlitCache {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 descriptor_count: 64,
             }];
-            let pool_info = vk::DescriptorPoolCreateInfo::default()
-                .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                .max_sets(64)
-                .pool_sizes(&pool_sizes);
+            let pool_info = vk::DescriptorPoolCreateInfo {
+                flags: vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET,
+                max_sets: 64,
+                pool_size_count: pool_sizes.len() as u32,
+                p_pool_sizes: pool_sizes.as_ptr(),
+                ..Default::default()
+            };
             // SAFETY: valid descriptor pool creation on `raw`.
-            if let Ok(pool) = unsafe { raw.create_descriptor_pool(&pool_info, None) } {
+            if let Ok(pool) = unsafe { raw.create_descriptor_pool(&pool_info) } {
                 self.shared_pool = Some(Arc::new(DescriptorPoolGuard {
                     device: self.device.clone(),
                     pool: Mutex::new(pool),
@@ -372,9 +385,12 @@ impl YcbcrBlitCache {
             let pool = crate::lock::lock(&guard.pool);
             if *pool != vk::DescriptorPool::null() {
                 let layouts = [layout];
-                let alloc = vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(*pool)
-                    .set_layouts(&layouts);
+                let alloc = vk::DescriptorSetAllocateInfo {
+                    descriptor_pool: *pool,
+                    descriptor_set_count: layouts.len() as u32,
+                    p_set_layouts: layouts.as_ptr(),
+                    ..Default::default()
+                };
                 // SAFETY: `pool` is serialized by `guard.pool` mutex.
                 if let Ok(sets) = unsafe { raw.allocate_descriptor_sets(&alloc) }
                     && let Some(&set) = sets.first()
@@ -389,21 +405,28 @@ impl YcbcrBlitCache {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
             descriptor_count: 1,
         }];
-        let pool_info =
-            vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes);
+        let pool_info = vk::DescriptorPoolCreateInfo {
+            max_sets: 1,
+            pool_size_count: pool_sizes.len() as u32,
+            p_pool_sizes: pool_sizes.as_ptr(),
+            ..Default::default()
+        };
         // SAFETY: creates a fallback one-shot pool for one descriptor set.
-        let pool = unsafe { raw.create_descriptor_pool(&pool_info, None) }
+        let pool = unsafe { raw.create_descriptor_pool(&pool_info) }
             .map_err(|e| format!("create AHB descriptor pool: {e}"))?;
         let layouts = [layout];
-        let alloc = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(pool)
-            .set_layouts(&layouts);
+        let alloc = vk::DescriptorSetAllocateInfo {
+            descriptor_pool: pool,
+            descriptor_set_count: layouts.len() as u32,
+            p_set_layouts: layouts.as_ptr(),
+            ..Default::default()
+        };
         // SAFETY: `pool` was freshly created for 1 `COMBINED_IMAGE_SAMPLER` set.
         let sets = match unsafe { raw.allocate_descriptor_sets(&alloc) } {
             Ok(s) => s,
             Err(e) => {
                 // SAFETY: destroys freshly created empty one-shot pool on error.
-                unsafe { raw.destroy_descriptor_pool(pool, None) };
+                unsafe { raw.destroy_descriptor_pool(pool) };
                 return Err(format!("allocate AHB descriptor set: {e}"));
             }
         };

@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use ash::vk;
+use super::vk_ffi as vk;
 
 use super::command::VulkanCommandEncoder;
 use super::descriptors::{VulkanBindGroup, VulkanPipelineLayout};

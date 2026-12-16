@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ash::vk;
+use crate::vulkan::vk_ffi as vk;
 
 use crate::types::TextureAspect;
 use crate::vulkan::command::{VulkanCommandBuffer, VulkanCommandEncoder};
@@ -37,7 +37,7 @@ pub(crate) struct FixupTransition {
 pub(crate) struct MemoryFixupBarrier {
     pub(crate) src_stage: vk::PipelineStageFlags,
     pub(crate) dst_stage: vk::PipelineStageFlags,
-    pub(crate) barrier: vk::MemoryBarrier<'static>,
+    pub(crate) barrier: vk::MemoryBarrier,
 }
 
 /// Planned `VkImageMemoryBarrier` reconciling a subresource's tracked state to `assumed_initial`.
@@ -45,7 +45,7 @@ pub(crate) struct MemoryFixupBarrier {
 pub(crate) struct ImageFixupBarrier {
     pub(crate) src_stage: vk::PipelineStageFlags,
     pub(crate) dst_stage: vk::PipelineStageFlags,
-    pub(crate) barrier: vk::ImageMemoryBarrier<'static>,
+    pub(crate) barrier: vk::ImageMemoryBarrier,
 }
 
 /// Barriers to emit in a preamble command buffer immediately before `cb_i`.
@@ -121,11 +121,11 @@ where
                     plan.memory_barriers.push(MemoryFixupBarrier {
                         src_stage,
                         dst_stage: vk::PipelineStageFlags::ALL_COMMANDS,
-                        barrier: vk::MemoryBarrier::default()
-                            .src_access_mask(cur.access)
-                            .dst_access_mask(
-                                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                            ),
+                        barrier: vk::MemoryBarrier {
+                            src_access_mask: cur.access,
+                            dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                            ..Default::default()
+                        },
                     });
                 }
             } else if cur.layout != tr.assumed_initial.layout || cur.has_write_access() {
@@ -138,21 +138,23 @@ where
                 plan.image_barriers.push(ImageFixupBarrier {
                     src_stage,
                     dst_stage,
-                    barrier: vk::ImageMemoryBarrier::default()
-                        .src_access_mask(cur.access)
-                        .dst_access_mask(tr.assumed_initial.access)
-                        .old_layout(cur.layout)
-                        .new_layout(tr.assumed_initial.layout)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(tr.image)
-                        .subresource_range(vk::ImageSubresourceRange {
+                    barrier: vk::ImageMemoryBarrier {
+                        src_access_mask: cur.access,
+                        dst_access_mask: tr.assumed_initial.access,
+                        old_layout: cur.layout,
+                        new_layout: tr.assumed_initial.layout,
+                        src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                        dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                        image: tr.image,
+                        subresource_range: vk::ImageSubresourceRange {
                             aspect_mask: tr.aspect_mask,
                             base_mip_level: tr.mip,
                             level_count: 1,
                             base_array_layer: tr.layer,
                             layer_count: 1,
-                        }),
+                        },
+                        ..Default::default()
+                    },
                 });
             }
         }

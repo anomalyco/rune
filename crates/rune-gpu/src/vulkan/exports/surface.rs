@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
+use super::super::vk_ffi as vk;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
@@ -223,7 +223,7 @@ impl fmt::Debug for SurfaceTexture {
 }
 
 pub(crate) fn take_matching_active_surfaces(
-    active_surfaces: &Mutex<std::collections::HashMap<ash::vk::Image, SharedFrameSlot>>,
+    active_surfaces: &Mutex<std::collections::HashMap<vk::Image, SharedFrameSlot>>,
     cbs: &[super::super::command::VulkanCommandBuffer],
 ) -> Vec<SharedFrameSlot> {
     let mut map = active_surfaces.lock().unwrap_or_else(|e| e.into_inner());

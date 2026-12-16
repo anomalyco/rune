@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ash::vk;
+use rune_gpu::vk;
 use rune_gpu::vulkan::descriptors::{VulkanBindGroupEntry, VulkanBindResource};
 use rune_gpu::vulkan::device::supports_dedicated_allocation;
 use rune_gpu::vulkan::pipeline::is_valid_pipeline_cache_blob;
@@ -31,7 +31,7 @@ use rune_gpu::vulkan::{
     BufferMapState, COMMAND_SHRINK_FACTOR, COMMAND_SPIKE_MIN, COOLDOWN_RESETS, ColorAttachment,
     ComputePipelineDesc, DEDICATED_THRESHOLD, MAX_DEDICATED_DEVICE_IMAGES,
     MAX_DEDICATED_HOST_BUFFERS, PoolTrimEffect, PoolTrimEvent, PoolTrimState, PresentRects,
-    PresentRectsMode, RenderPassDesc, RetainedObject, RetainedResources, TimelineSource, TlsfPool,
+    PresentRectsMode, RenderPassDesc, RetainedObject, RetainedResources, TlsfPool,
     VulkanError, VulkanInstance, VulkanPhysicalProperties, VulkanSync, clamp_present_rect,
     compute_non_coherent_range, dedicated_device_image_cap, dedicated_host_buffer_cap,
     with_direct_drivers,
@@ -131,7 +131,7 @@ fn dedicated_allocation_caps_and_support_matrix() {
     assert_eq!(dedicated_device_image_cap(4096), MAX_DEDICATED_DEVICE_IMAGES);
     assert!(dedicated_host_buffer_cap(4096) + dedicated_device_image_cap(4096) < 4096);
 
-    let with_ext = [ash::khr::dedicated_allocation::NAME];
+    let with_ext = [vk::KHR_DEDICATED_ALLOCATION_NAME];
     assert!(supports_dedicated_allocation(&with_ext, vk::API_VERSION_1_0, vk::API_VERSION_1_0));
     assert!(supports_dedicated_allocation(&[], vk::API_VERSION_1_1, vk::API_VERSION_1_1));
     assert!(!supports_dedicated_allocation(&[], vk::API_VERSION_1_0, vk::API_VERSION_1_1));
@@ -514,7 +514,7 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
     for h in handles { h.join().expect("thread ok"); }
 
     // P0-8: FenceRing fallback initializes cleanly without timeline semaphores.
-    let fence_sync = VulkanSync::new(device.raw(), TimelineSource::None).expect("fence sync");
+    let fence_sync = VulkanSync::new_fence_ring();
     assert!(!fence_sync.uses_timeline_semaphore());
 
     // Shader header validation + typed CreateSurfaceError + raw swizzle drop callback.

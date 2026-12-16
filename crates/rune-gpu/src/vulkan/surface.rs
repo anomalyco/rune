@@ -6,7 +6,7 @@
 use core::time::Duration;
 use std::sync::{Arc, Mutex, Weak};
 
-use ash::{khr, vk};
+use super::vk_ffi as vk;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use super::{VulkanError, lock_unpoison};
@@ -56,11 +56,11 @@ impl Drop for VulkanSurfaceHandle {
     fn drop(&mut self) {
         match &mut self.destroy {
             SurfaceDestroyer::Live { instance } => {
-                if let Some(loader) = instance.surface_loader.as_ref() {
+                if instance.raw.has_surface() {
                     // SAFETY: all swapchain generations and retired swapchains referencing this
                     // surface have already destroyed their `VkSwapchainKHR` and dropped their
                     // `Arc<VulkanSurfaceHandle>`; `instance` stays alive until after this call.
-                    unsafe { loader.destroy_surface(self.raw, None) };
+                    unsafe { instance.raw.destroy_surface(self.raw) };
                 }
             }
             #[cfg(test)]
@@ -96,7 +96,7 @@ impl VulkanInstance {
         display: Option<RawDisplayHandle>,
         window: RawWindowHandle,
     ) -> Result<VulkanSurface, CreateSurfaceError> {
-        if self.shared.surface_loader.is_none() {
+        if !self.supports_extension(vk::KHR_SURFACE_NAME) || !self.shared.raw.has_surface() {
             return Err(CreateSurfaceError::from_message(
                 "VK_KHR_surface is not enabled on this Vulkan instance",
             ));
@@ -105,20 +105,18 @@ impl VulkanInstance {
         let raw = match (display, window) {
             #[cfg(target_os = "linux")]
             (Some(RawDisplayHandle::Wayland(d)), RawWindowHandle::Wayland(w)) => {
-                if !self.supports_extension(khr::wayland_surface::NAME) {
+                if !self.supports_extension(vk::KHR_WAYLAND_SURFACE_NAME) {
                     return Err(CreateSurfaceError::from_message(
                         "VK_KHR_wayland_surface is not supported by the Vulkan driver",
                     ));
                 }
-                let loader = khr::wayland_surface::Instance::new(
-                    &self.shared.entry,
-                    &self.shared.raw,
-                );
-                let info = vk::WaylandSurfaceCreateInfoKHR::default()
-                    .display(d.display.as_ptr())
-                    .surface(w.surface.as_ptr());
+                let info = vk::WaylandSurfaceCreateInfoKHR {
+                    display: d.display.as_ptr(),
+                    surface: w.surface.as_ptr(),
+                    ..Default::default()
+                };
                 // SAFETY: caller guarantees `display` and `surface` are live Wayland pointers.
-                unsafe { loader.create_wayland_surface(&info, None) }.map_err(|e| {
+                unsafe { self.shared.raw.create_wayland_surface(&info) }.map_err(|e| {
                     CreateSurfaceError::from_message(format!(
                         "vkCreateWaylandSurfaceKHR failed: {e:?}"
                     ))
@@ -126,7 +124,7 @@ impl VulkanInstance {
             }
             #[cfg(target_os = "linux")]
             (Some(RawDisplayHandle::Xcb(d)), RawWindowHandle::Xcb(w)) => {
-                if !self.supports_extension(khr::xcb_surface::NAME) {
+                if !self.supports_extension(vk::KHR_XCB_SURFACE_NAME) {
                     return Err(CreateSurfaceError::from_message(
                         "VK_KHR_xcb_surface is not supported by the Vulkan driver",
                     ));
@@ -136,13 +134,13 @@ impl VulkanInstance {
                         "XCB display handle has null connection pointer",
                     ));
                 };
-                let loader =
-                    khr::xcb_surface::Instance::new(&self.shared.entry, &self.shared.raw);
-                let info = vk::XcbSurfaceCreateInfoKHR::default()
-                    .connection(conn.as_ptr())
-                    .window(w.window.get());
+                let info = vk::XcbSurfaceCreateInfoKHR {
+                    connection: conn.as_ptr(),
+                    window: w.window.get(),
+                    ..Default::default()
+                };
                 // SAFETY: caller guarantees `connection` and `window` are valid live XCB handles.
-                unsafe { loader.create_xcb_surface(&info, None) }.map_err(|e| {
+                unsafe { self.shared.raw.create_xcb_surface(&info) }.map_err(|e| {
                     CreateSurfaceError::from_message(format!(
                         "vkCreateXcbSurfaceKHR failed: {e:?}"
                     ))
@@ -150,7 +148,7 @@ impl VulkanInstance {
             }
             #[cfg(target_os = "linux")]
             (Some(RawDisplayHandle::Xlib(d)), RawWindowHandle::Xlib(w)) => {
-                if !self.supports_extension(khr::xlib_surface::NAME) {
+                if !self.supports_extension(vk::KHR_XLIB_SURFACE_NAME) {
                     return Err(CreateSurfaceError::from_message(
                         "VK_KHR_xlib_surface is not supported by the Vulkan driver",
                     ));
@@ -160,13 +158,13 @@ impl VulkanInstance {
                         "Xlib display handle has null Display pointer",
                     ));
                 };
-                let loader =
-                    khr::xlib_surface::Instance::new(&self.shared.entry, &self.shared.raw);
-                let info = vk::XlibSurfaceCreateInfoKHR::default()
-                    .dpy(dpy.as_ptr())
-                    .window(w.window);
+                let info = vk::XlibSurfaceCreateInfoKHR {
+                    dpy: dpy.as_ptr(),
+                    window: w.window,
+                    ..Default::default()
+                };
                 // SAFETY: caller guarantees `dpy` and `window` are valid live Xlib handles.
-                unsafe { loader.create_xlib_surface(&info, None) }.map_err(|e| {
+                unsafe { self.shared.raw.create_xlib_surface(&info) }.map_err(|e| {
                     CreateSurfaceError::from_message(format!(
                         "vkCreateXlibSurfaceKHR failed: {e:?}"
                     ))
@@ -174,17 +172,17 @@ impl VulkanInstance {
             }
             #[cfg(target_os = "android")]
             (_, RawWindowHandle::AndroidNdk(w)) => {
-                if !self.supports_extension(khr::android_surface::NAME) {
+                if !self.supports_extension(vk::KHR_ANDROID_SURFACE_NAME) {
                     return Err(CreateSurfaceError::from_message(
                         "VK_KHR_android_surface is not supported by the Vulkan driver",
                     ));
                 }
-                let loader =
-                    khr::android_surface::Instance::new(&self.shared.entry, &self.shared.raw);
-                let info =
-                    vk::AndroidSurfaceCreateInfoKHR::default().window(w.a_native_window.as_ptr());
+                let info = vk::AndroidSurfaceCreateInfoKHR {
+                    window: w.a_native_window.as_ptr(),
+                    ..Default::default()
+                };
                 // SAFETY: caller guarantees `a_native_window` is a valid live `ANativeWindow*`.
-                unsafe { loader.create_android_surface(&info, None) }.map_err(|e| {
+                unsafe { self.shared.raw.create_android_surface(&info) }.map_err(|e| {
                     CreateSurfaceError::from_message(format!(
                         "vkCreateAndroidSurfaceKHR failed: {e:?}"
                     ))
@@ -214,7 +212,7 @@ impl VulkanInstance {
         &self,
         raw: vk::SurfaceKHR,
     ) -> Result<VulkanSurface, CreateSurfaceError> {
-        if self.shared.surface_loader.is_none() {
+        if !self.supports_extension(vk::KHR_SURFACE_NAME) || !self.shared.raw.has_surface() {
             return Err(CreateSurfaceError::from_message(
                 "VK_KHR_surface is not enabled on this Vulkan instance",
             ));
@@ -237,13 +235,13 @@ impl VulkanSurface {
     /// Checks whether `adapter`'s graphics queue family supports presenting to this surface.
     #[must_use]
     pub fn is_adapter_supported(&self, adapter: &VulkanAdapter) -> bool {
-        let Some(loader) = self.instance.surface_loader.as_ref() else {
+        if !self.instance.raw.has_surface() {
             return false;
-        };
+        }
         let raw = self.surface_handle.raw;
         // SAFETY: `adapter.physical_device` and `raw` belong to the same `VkInstance`.
         unsafe {
-            loader.get_physical_device_surface_support(
+            self.instance.raw.get_physical_device_surface_support(
                 adapter.physical_device,
                 adapter.graphics_queue_family,
                 raw,
@@ -257,25 +255,23 @@ impl VulkanSurface {
         &self,
         adapter: &VulkanAdapter,
     ) -> Result<SurfaceCapabilities, VulkanError> {
-        let loader = self
-            .instance
-            .surface_loader
-            .as_ref()
-            .ok_or(VulkanError::Unsupported("VK_KHR_surface"))?;
+        if !self.instance.raw.has_surface() {
+            return Err(VulkanError::Unsupported("VK_KHR_surface"));
+        }
         let raw = self.surface_handle.raw;
         // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
         let caps = unsafe {
-            loader.get_physical_device_surface_capabilities(adapter.physical_device, raw)
+            self.instance.raw.get_physical_device_surface_capabilities(adapter.physical_device, raw)
         }
         .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?;
         // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
         let vk_formats = unsafe {
-            loader.get_physical_device_surface_formats(adapter.physical_device, raw)
+            self.instance.raw.get_physical_device_surface_formats(adapter.physical_device, raw)
         }
         .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceFormatsKHR", e))?;
         // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
         let vk_modes = unsafe {
-            loader.get_physical_device_surface_present_modes(adapter.physical_device, raw)
+            self.instance.raw.get_physical_device_surface_present_modes(adapter.physical_device, raw)
         }
         .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
 

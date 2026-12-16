@@ -1,0 +1,261 @@
+//! Vulkan C ABI layout, alignment, field-offset, and `p_next` chain lock tests for `vk_ffi`.
+
+use core::ffi::c_void;
+use core::mem::{align_of, offset_of, size_of};
+
+use super::*;
+
+#[test]
+fn dispatchable_and_nondispatchable_handle_abi() {
+    // Dispatchable handles are pointer-sized; non-dispatchable handles are always u64 per spec.
+    assert_eq!(size_of::<InstanceHandle>(), size_of::<*mut c_void>());
+    assert_eq!(size_of::<PhysicalDevice>(), size_of::<*mut c_void>());
+    assert_eq!(size_of::<DeviceHandle>(), size_of::<*mut c_void>());
+    assert_eq!(size_of::<Queue>(), size_of::<*mut c_void>());
+    assert_eq!(size_of::<CommandBuffer>(), size_of::<*mut c_void>());
+
+    assert_eq!(size_of::<Buffer>(), 8);
+    assert_eq!(size_of::<DeviceMemory>(), 8);
+    assert_eq!(size_of::<Image>(), 8);
+    assert_eq!(size_of::<ImageView>(), 8);
+    assert_eq!(size_of::<Sampler>(), 8);
+    assert_eq!(size_of::<SamplerYcbcrConversion>(), 8);
+    assert_eq!(size_of::<ShaderModule>(), 8);
+    assert_eq!(size_of::<Pipeline>(), 8);
+    assert_eq!(size_of::<PipelineCache>(), 8);
+    assert_eq!(size_of::<PipelineLayout>(), 8);
+    assert_eq!(size_of::<RenderPass>(), 8);
+    assert_eq!(size_of::<Framebuffer>(), 8);
+    assert_eq!(size_of::<DescriptorSetLayout>(), 8);
+    assert_eq!(size_of::<DescriptorPool>(), 8);
+    assert_eq!(size_of::<DescriptorSet>(), 8);
+    assert_eq!(size_of::<CommandPool>(), 8);
+    assert_eq!(size_of::<Fence>(), 8);
+    assert_eq!(size_of::<Semaphore>(), 8);
+    assert_eq!(size_of::<QueryPool>(), 8);
+    assert_eq!(size_of::<SurfaceKHR>(), 8);
+    assert_eq!(size_of::<SwapchainKHR>(), 8);
+
+    // Dispatchable handles and loader tables are Send + Sync automatically.
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<InstanceHandle>();
+    assert_send_sync::<PhysicalDevice>();
+    assert_send_sync::<DeviceHandle>();
+    assert_send_sync::<Queue>();
+    assert_send_sync::<CommandBuffer>();
+    assert_send_sync::<DynLib>();
+    assert_send_sync::<Entry>();
+    assert_send_sync::<Instance>();
+    assert_send_sync::<Device>();
+}
+
+#[test]
+fn fixed_array_driver_output_struct_sizes_and_alignments() {
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<PhysicalDeviceLimits>(), 504);
+        assert_eq!(align_of::<PhysicalDeviceLimits>(), 8);
+        assert_eq!(size_of::<PhysicalDeviceProperties>(), 824);
+        assert_eq!(align_of::<PhysicalDeviceProperties>(), 8);
+        assert_eq!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>(), 96);
+        assert_eq!(align_of::<PhysicalDeviceDescriptorIndexingFeatures>(), 8);
+        assert_eq!(size_of::<PhysicalDeviceDrmPropertiesEXT>(), 56);
+        assert_eq!(size_of::<PhysicalDevicePCIBusInfoPropertiesEXT>(), 32);
+        assert_eq!(size_of::<AndroidHardwareBufferPropertiesANDROID>(), 32);
+        assert_eq!(size_of::<AndroidHardwareBufferFormatPropertiesANDROID>(), 72);
+    }
+    #[cfg(all(target_pointer_width = "32", not(target_arch = "x86")))]
+    {
+        assert_eq!(align_of::<u64>(), 8);
+        assert_eq!(size_of::<PhysicalDeviceLimits>(), 496);
+        assert_eq!(align_of::<PhysicalDeviceLimits>(), 8);
+        assert_eq!(size_of::<PhysicalDeviceProperties>(), 816);
+        assert_eq!(align_of::<PhysicalDeviceProperties>(), 8);
+        assert_eq!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>(), 88);
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        assert_eq!(align_of::<u64>(), 4);
+        assert_eq!(size_of::<PhysicalDeviceLimits>(), 488);
+        assert_eq!(align_of::<PhysicalDeviceLimits>(), 4);
+        assert_eq!(size_of::<PhysicalDeviceProperties>(), 800);
+        assert_eq!(align_of::<PhysicalDeviceProperties>(), 4);
+        assert_eq!(size_of::<PhysicalDeviceMemoryProperties>(), 456);
+        assert_eq!(align_of::<PhysicalDeviceMemoryProperties>(), 4);
+        assert_eq!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>(), 88);
+    }
+    #[cfg(not(target_arch = "x86"))]
+    {
+        assert_eq!(size_of::<PhysicalDeviceMemoryProperties>(), 520);
+        assert_eq!(align_of::<PhysicalDeviceMemoryProperties>(), 8);
+    }
+
+    assert_eq!(size_of::<PhysicalDeviceSparseProperties>(), 20);
+    assert_eq!(align_of::<PhysicalDeviceSparseProperties>(), 4);
+    assert_eq!(size_of::<PhysicalDeviceFeatures>(), 220);
+    assert_eq!(align_of::<PhysicalDeviceFeatures>(), 4);
+    assert_eq!(size_of::<ExtensionProperties>(), 260);
+    assert_eq!(size_of::<ClearColorValue>(), 16);
+    assert_eq!(size_of::<ClearValue>(), 16);
+}
+
+#[test]
+fn critical_struct_field_offsets_match_vulkan_c_spec() {
+    assert_eq!(offset_of!(PhysicalDeviceProperties, device_name), 20);
+    assert_eq!(offset_of!(PhysicalDeviceProperties, pipeline_cache_uuid), 276);
+    #[cfg(not(target_arch = "x86"))]
+    {
+        assert_eq!(offset_of!(PhysicalDeviceProperties, limits), 296);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, buffer_image_granularity), 48);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, max_compute_work_group_count), 220);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, max_compute_work_group_size), 236);
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        assert_eq!(offset_of!(PhysicalDeviceProperties, limits), 292);
+        assert_eq!(offset_of!(PhysicalDeviceProperties, sparse_properties), 780);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, buffer_image_granularity), 44);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, max_compute_work_group_count), 216);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, max_compute_work_group_size), 232);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, min_memory_map_alignment), 296);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, min_uniform_buffer_offset_alignment), 308);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, non_coherent_atom_size), 480);
+    }
+    #[cfg(all(target_pointer_width = "32", not(target_arch = "x86")))]
+    {
+        assert_eq!(offset_of!(PhysicalDeviceProperties, sparse_properties), 792);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, min_memory_map_alignment), 300);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, min_uniform_buffer_offset_alignment), 312);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, non_coherent_atom_size), 488);
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(offset_of!(PhysicalDeviceProperties, sparse_properties), 800);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, min_memory_map_alignment), 304);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, min_uniform_buffer_offset_alignment), 320);
+        assert_eq!(offset_of!(PhysicalDeviceLimits, non_coherent_atom_size), 496);
+    }
+
+    assert_eq!(offset_of!(PhysicalDeviceMemoryProperties, memory_types), 4);
+    assert_eq!(offset_of!(PhysicalDeviceMemoryProperties, memory_heap_count), 260);
+    assert_eq!(offset_of!(PhysicalDeviceMemoryProperties, memory_heaps), 264);
+}
+
+#[test]
+fn default_s_types_and_push_next_chain_order() {
+    let mut props2 = PhysicalDeviceProperties2::default();
+    let mut pci = PhysicalDevicePCIBusInfoPropertiesEXT::default();
+    let mut drm = PhysicalDeviceDrmPropertiesEXT::default();
+
+    assert_eq!(props2.s_type, StructureType::PHYSICAL_DEVICE_PROPERTIES_2);
+    assert_eq!(pci.s_type, StructureType::PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT);
+    assert_eq!(drm.s_type, StructureType::PHYSICAL_DEVICE_DRM_PROPERTIES_EXT);
+    assert!(props2.p_next.is_null());
+
+    // SAFETY: all three structs start with `(StructureType, *mut c_void)` and live on stack.
+    unsafe {
+        push_next(&mut props2, &mut pci);
+        push_next(&mut props2, &mut drm);
+    }
+
+    // Prepends in LIFO order: props2 -> drm -> pci -> null.
+    let first = props2.p_next.cast::<BaseOutStructure>();
+    assert!(!first.is_null());
+    // SAFETY: `first` points to live stack-allocated `drm`.
+    unsafe {
+        assert_eq!((*first).s_type, StructureType::PHYSICAL_DEVICE_DRM_PROPERTIES_EXT);
+        let second = (*first).p_next;
+        assert!(!second.is_null());
+        assert_eq!((*second).s_type, StructureType::PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT);
+        assert!((*second).p_next.is_null());
+    }
+}
+
+#[test]
+fn loader_gates_promoted_and_extension_commands_on_negotiated_version_and_exts() {
+    use core::ffi::{CStr, c_char};
+    use std::sync::{Arc, Mutex};
+
+    static QUERIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    unsafe extern "system" fn dummy_fn() {}
+    unsafe extern "system" fn fake_gipa(_inst: InstanceHandle, name: *const c_char) -> PFN_vkVoidFunction {
+        // SAFETY: loader passes static NUL-terminated C string literals.
+        let s = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+        QUERIED.lock().unwrap().push(s);
+        Some(dummy_fn)
+    }
+    unsafe extern "system" fn fake_gdpa(_dev: DeviceHandle, name: *const c_char) -> PFN_vkVoidFunction {
+        // SAFETY: loader passes static NUL-terminated C string literals.
+        let s = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+        QUERIED.lock().unwrap().push(s);
+        Some(dummy_fn)
+    }
+
+    let lib = Arc::new(DynLib::open_self());
+    let h_inst = InstanceHandle::from_raw(1);
+    let h_dev = DeviceHandle::from_raw(1);
+
+    // Instance 1.0 with no extensions: must NOT trust non-null core 1.1 or KHR symbols.
+    QUERIED.lock().unwrap().clear();
+    // SAFETY: `fake_gipa` returns valid non-null function pointers for inspection without invocation.
+    let i10 = unsafe { Instance::load(Arc::clone(&lib), fake_gipa, h_inst, API_VERSION_1_0, InstanceExtensions::default()) }.unwrap();
+    assert!(!i10.has_props2());
+    assert!(!i10.has_props2_khr());
+    assert!(!i10.has_surface());
+    assert_eq!(Arc::strong_count(&lib), 2);
+    let i10_clone = i10.clone();
+    assert_eq!(Arc::strong_count(&lib), 3);
+    drop(i10_clone);
+    assert_eq!(Arc::strong_count(&lib), 2);
+    let q = QUERIED.lock().unwrap().clone();
+    assert!(!q.iter().any(|s| s == "vkGetPhysicalDeviceProperties2" || s == "vkGetPhysicalDeviceProperties2KHR"));
+
+    // Instance 1.0 with KHR_get_physical_device_properties2: resolves KHR only, never core 1.1.
+    QUERIED.lock().unwrap().clear();
+    let exts = InstanceExtensions { khr_get_physical_device_properties2: true, khr_surface: true, ..Default::default() };
+    // SAFETY: `fake_gipa` returns valid non-null function pointers for inspection without invocation.
+    let i10_khr = unsafe { Instance::load(Arc::clone(&lib), fake_gipa, h_inst, API_VERSION_1_0, exts) }.unwrap();
+    assert!(i10_khr.has_props2());
+    assert!(i10_khr.has_props2_khr());
+    assert!(i10_khr.has_surface());
+    let q = QUERIED.lock().unwrap().clone();
+    assert!(!q.iter().any(|s| s == "vkGetPhysicalDeviceProperties2"));
+    assert!(q.iter().any(|s| s == "vkGetPhysicalDeviceProperties2KHR"));
+
+    // Device 1.0 with no extensions: ignores non-null core 1.1/1.2 and KHR symbols.
+    QUERIED.lock().unwrap().clear();
+    // SAFETY: `fake_gdpa` returns valid non-null function pointers for inspection without invocation.
+    let d10 = unsafe { Device::load(Arc::clone(&lib), fake_gdpa, h_dev, API_VERSION_1_0, DeviceExtensions::default()) }.unwrap();
+    assert!(!d10.has_trim_command_pool());
+    assert!(!d10.has_bind_image_memory2());
+    assert!(!d10.has_timeline_semaphore());
+    assert!(!d10.has_swapchain());
+    let q = QUERIED.lock().unwrap().clone();
+    assert!(!q.iter().any(|s| s == "vkTrimCommandPool" || s == "vkTrimCommandPoolKHR" || s == "vkWaitSemaphores" || s == "vkWaitSemaphoresKHR"));
+
+    // Device 1.1 with KHR_timeline_semaphore: core 1.1 trim/bind2, KHR timeline (never core 1.2).
+    QUERIED.lock().unwrap().clear();
+    let dexts = DeviceExtensions { khr_timeline_semaphore: true, khr_swapchain: true, ..Default::default() };
+    // SAFETY: `fake_gdpa` returns valid non-null function pointers for inspection without invocation.
+    let d11 = unsafe { Device::load(Arc::clone(&lib), fake_gdpa, h_dev, API_VERSION_1_1, dexts) }.unwrap();
+    assert!(d11.has_trim_command_pool());
+    assert!(d11.has_bind_image_memory2());
+    assert!(d11.has_timeline_semaphore());
+    assert!(d11.has_swapchain());
+    let q = QUERIED.lock().unwrap().clone();
+    assert!(q.iter().any(|s| s == "vkTrimCommandPool"));
+    assert!(!q.iter().any(|s| s == "vkWaitSemaphores"));
+    assert!(q.iter().any(|s| s == "vkWaitSemaphoresKHR"));
+
+    // Device 1.2 with no extensions: core 1.2 timeline resolves without KHR.
+    QUERIED.lock().unwrap().clear();
+    // SAFETY: `fake_gdpa` returns valid non-null function pointers for inspection without invocation.
+    let d12 = unsafe { Device::load(Arc::clone(&lib), fake_gdpa, h_dev, API_VERSION_1_2, DeviceExtensions::default()) }.unwrap();
+    assert!(d12.has_timeline_semaphore());
+    let q = QUERIED.lock().unwrap().clone();
+    assert!(q.iter().any(|s| s == "vkWaitSemaphores"));
+    assert!(!q.iter().any(|s| s == "vkWaitSemaphoresKHR"));
+
+    drop((i10, i10_khr, d10, d11, d12));
+    assert_eq!(Arc::strong_count(&lib), 1);
+}

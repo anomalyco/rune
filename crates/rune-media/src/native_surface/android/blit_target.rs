@@ -6,7 +6,7 @@
 use super::abi::select_memory_type;
 use super::vulkan::vk_target_format;
 use crate::native_surface::pipeline;
-use ash::vk;
+use rune_gpu::vk;
 
 // Validated with `glslc --target-env=vulkan1.0 -O` and `spirv-val --target-env vulkan1.0`.
 // Source:
@@ -129,19 +129,21 @@ pub(super) fn create_blit_target(
         return Err("AHardwareBuffer blit needs Rune's Vulkan backend".to_string());
     };
 
-    let img_info = vk::ImageCreateInfo::default()
-        .image_type(vk::ImageType::TYPE_2D)
-        .format(vk_fmt)
-        .extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 })
-        .mip_levels(1)
-        .array_layers(1)
-        .samples(vk::SampleCountFlags::TYPE_1)
-        .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let img_info = vk::ImageCreateInfo {
+        image_type: vk::ImageType::TYPE_2D,
+        format: vk_fmt,
+        extent: vk::Extent3D { width: size[0], height: size[1], depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: vk::SampleCountFlags::TYPE_1,
+        tiling: vk::ImageTiling::OPTIMAL,
+        usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        sharing_mode: vk::SharingMode::EXCLUSIVE,
+        initial_layout: vk::ImageLayout::UNDEFINED,
+        ..Default::default()
+    };
     // SAFETY: valid non-external 2D `VkImageCreateInfo` on `raw`.
-    let image = unsafe { raw.create_image(&img_info, None) }
+    let image = unsafe { raw.create_image(&img_info) }
         .map_err(|e| format!("create AHB blit target image: {e}"))?;
 
     // SAFETY: `image` is a non-external Vulkan image, so querying its requirements is valid.
@@ -159,20 +161,24 @@ pub(super) fn create_blit_target(
         vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw(),
     ) else {
         // SAFETY: destroys the unbound `image` on error.
-        unsafe { raw.destroy_image(image, None) };
+        unsafe { raw.destroy_image(image) };
         return Err("no compatible Vulkan memory type for AHB blit target".into());
     };
-    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-    let alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(req.size)
-        .memory_type_index(mem_idx)
-        .push_next(&mut dedicated);
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo { image, ..Default::default() };
+    let mut alloc_info = vk::MemoryAllocateInfo {
+        allocation_size: req.size,
+        memory_type_index: mem_idx,
+        ..Default::default()
+    };
     // SAFETY: `dedicated` stays pinned on the stack across `allocate_memory`.
-    let memory = match unsafe { raw.allocate_memory(&alloc_info, None) } {
+    let memory = match unsafe {
+        vk::push_next(&mut alloc_info, &mut dedicated);
+        raw.allocate_memory(&alloc_info)
+    } {
         Ok(mem) => mem,
         Err(e) => {
             // SAFETY: destroys the unbound `image` on error.
-            unsafe { raw.destroy_image(image, None) };
+            unsafe { raw.destroy_image(image) };
             return Err(format!("allocate AHB blit target memory: {e}"));
         }
     };
@@ -180,50 +186,55 @@ pub(super) fn create_blit_target(
     if let Err(e) = unsafe { raw.bind_image_memory(image, memory, 0) } {
         // SAFETY: frees unreferenced `memory` and destroys `image` on bind failure.
         unsafe {
-            raw.free_memory(memory, None);
-            raw.destroy_image(image, None);
+            raw.free_memory(memory);
+            raw.destroy_image(image);
         }
         return Err(format!("bind AHB blit target memory: {e}"));
     }
-    let view_info = vk::ImageViewCreateInfo::default()
-        .image(image)
-        .view_type(vk::ImageViewType::TYPE_2D)
-        .format(vk_fmt)
-        .subresource_range(vk::ImageSubresourceRange {
+    let view_info = vk::ImageViewCreateInfo {
+        image,
+        view_type: vk::ImageViewType::TYPE_2D,
+        format: vk_fmt,
+        subresource_range: vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             base_mip_level: 0,
             level_count: 1,
             base_array_layer: 0,
             layer_count: 1,
-        });
+        },
+        ..Default::default()
+    };
     // SAFETY: `image` is bound and matches `vk_fmt`.
-    let view = match unsafe { raw.create_image_view(&view_info, None) } {
+    let view = match unsafe { raw.create_image_view(&view_info) } {
         Ok(v) => v,
         Err(e) => {
             // SAFETY: destroys unsubmitted `image` and frees `memory` on error.
             unsafe {
-                raw.destroy_image(image, None);
-                raw.free_memory(memory, None);
+                raw.destroy_image(image);
+                raw.free_memory(memory);
             }
             return Err(format!("create AHB blit target view: {e}"));
         }
     };
     let attachments = [view];
-    let fb_info = vk::FramebufferCreateInfo::default()
-        .render_pass(render_pass)
-        .attachments(&attachments)
-        .width(size[0])
-        .height(size[1])
-        .layers(1);
+    let fb_info = vk::FramebufferCreateInfo {
+        render_pass,
+        attachment_count: attachments.len() as u32,
+        p_attachments: attachments.as_ptr(),
+        width: size[0],
+        height: size[1],
+        layers: 1,
+        ..Default::default()
+    };
     // SAFETY: `render_pass` and `view` share `vk_fmt`, 1x MSAA, and single layer.
-    let framebuffer = match unsafe { raw.create_framebuffer(&fb_info, None) } {
+    let framebuffer = match unsafe { raw.create_framebuffer(&fb_info) } {
         Ok(fb) => fb,
         Err(e) => {
             // SAFETY: destroys unsubmitted `view`, `image`, and frees `memory` on error.
             unsafe {
-                raw.destroy_image_view(view, None);
-                raw.destroy_image(image, None);
-                raw.free_memory(memory, None);
+                raw.destroy_image_view(view);
+                raw.destroy_image(image);
+                raw.free_memory(memory);
             }
             return Err(format!("create AHB blit framebuffer: {e}"));
         }
@@ -235,10 +246,10 @@ pub(super) fn create_blit_target(
         // SAFETY: invoked when the texture retires after all GPU work referencing `image`
         // completes while `drop_device` (`VkDevice`) is still alive.
         unsafe {
-            drop_device.destroy_framebuffer(framebuffer, None);
-            drop_device.destroy_image_view(view, None);
-            drop_device.destroy_image(image, None);
-            drop_device.free_memory(memory, None);
+            drop_device.destroy_framebuffer(framebuffer);
+            drop_device.destroy_image_view(view);
+            drop_device.destroy_image(image);
+            drop_device.free_memory(memory);
         }
     });
     // SAFETY: `image` and `memory` belong to `device`, match `desc`, and enter/leave in

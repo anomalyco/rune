@@ -3,12 +3,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ash::vk::{self, Handle as _};
+use crate::vulkan::vk_ffi as vk;
 
 use super::fixup::{FixupTransition, plan_batch_layout_fixups};
 use super::{RetainedObject, RetainedResources, SubmitSignal, VulkanSync};
 use crate::types::{DeviceDescriptor, InstanceFlags, PowerPreference};
-use crate::vulkan::device::{ImageAccessState, TimelineSource};
+use crate::vulkan::device::ImageAccessState;
 use crate::vulkan::surface::VulkanSurfaceHandle;
 use crate::vulkan::swapchain::SwapchainRetired;
 use crate::vulkan::{VulkanInstance, lock_unpoison, state_for_layout};
@@ -341,7 +341,8 @@ fn fence_ring_concurrent_waiters_pin_slots_safely() {
     let Ok(inst) = VulkanInstance::new(InstanceFlags::empty()) else { return };
     let Ok(Some(adapter)) = inst.request_adapter(PowerPreference::None, None) else { return };
     let Ok((device, _queue)) = adapter.open(&DeviceDescriptor::default()) else { return };
-    let sync = Arc::new(VulkanSync::new(device.raw(), TimelineSource::None).expect("fence sync"));
+    // SAFETY: `device` outlives `sync` and `sync.shutdown(&device.shared)` runs before return.
+    let sync = Arc::new(unsafe { VulkanSync::new(device.raw(), false) }.expect("fence sync"));
     assert!(!sync.uses_timeline_semaphore());
 
     for _ in 0..4 {

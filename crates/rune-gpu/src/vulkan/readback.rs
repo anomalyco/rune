@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
+use super::vk_ffi as vk;
 
 use super::{VulkanError, lock_unpoison};
 use super::allocator::{AllocationKind, MemoryClass, VulkanAllocation, VulkanAllocator, align_up};
@@ -54,11 +54,12 @@ impl UploadSlab {
         m.pinned_submissions = m.pinned_submissions.saturating_add(1);
     }
 
-    pub(crate) fn destroy_raw(&self, raw: &ash::Device, allocator: &VulkanAllocator) {
+    pub(crate) fn destroy_raw(&self, raw: &vk::Device, allocator: &VulkanAllocator) {
         if let Some(alloc) = lock_unpoison(&self.allocation).take() {
             // SAFETY: slab has zero active leases/pins or device is shutting down after idle wait.
-            unsafe { raw.destroy_buffer(self.buffer, None) };
-            allocator.free(raw, alloc);
+            unsafe { raw.destroy_buffer(self.buffer) };
+            // SAFETY: `alloc` was created from `allocator` on live `raw`.
+            unsafe { allocator.free(raw, alloc) };
         }
     }
 }
@@ -81,7 +82,7 @@ pub struct UploadRef {
 /// Pins `active_leases` on the slab so `seal` / `unpin` can NEVER reset or free the slab while
 /// this guard is alive (P0-1), and flushes non-coherent host memory with atom alignment (P1-6).
 pub struct UploadSliceGuard<'a> {
-    raw: &'a ash::Device,
+    raw: &'a vk::Device,
     allocator: &'a VulkanAllocator,
     slab: Arc<UploadSlab>,
     rel_offset: u64,
@@ -99,7 +100,8 @@ impl UploadSliceGuard<'_> {
         if self.flushed { return Ok(()); }
         self.flushed = true;
         if let Some(ref alloc) = *lock_unpoison(&self.slab.allocation) {
-            self.allocator.flush_range(self.raw, alloc, self.rel_offset, self.slice.len() as u64)?;
+            // SAFETY: `self.raw` owns the persistently mapped upload slab `alloc`.
+            unsafe { self.allocator.flush_range(self.raw, alloc, self.rel_offset, self.slice.len() as u64) }?;
         }
         Ok(())
     }
@@ -146,7 +148,7 @@ impl UploadRing {
 
     pub fn alloc_slice<'a>(
         &'a self,
-        raw: &'a ash::Device,
+        raw: &'a vk::Device,
         allocator: &'a VulkanAllocator,
         size: u64,
         align: u64,
@@ -190,28 +192,32 @@ impl UploadRing {
         // Allocate fresh slab outside ring mutex.
         let oversized = size > UPLOAD_SLAB_SIZE;
         let slab_size = if oversized { size } else { UPLOAD_SLAB_SIZE };
-        let buf_info = vk::BufferCreateInfo::default()
-            .size(slab_size)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buf_info = vk::BufferCreateInfo {
+            size: slab_size,
+            usage: vk::BufferUsageFlags::TRANSFER_SRC,
+            sharing_mode: vk::SharingMode::EXCLUSIVE,
+            ..Default::default()
+        };
         // SAFETY: `buf_info` has positive size and `TRANSFER_SRC` usage.
-        let buffer = unsafe { raw.create_buffer(&buf_info, None) }
+        let buffer = unsafe { raw.create_buffer(&buf_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateBuffer(upload_slab)", e))?;
         // SAFETY: `buffer` is a live `VkBuffer` on `raw`.
         let reqs = unsafe { raw.get_buffer_memory_requirements(buffer) };
-        let allocation = match allocator.allocate(raw, reqs, MemoryClass::HostUpload, AllocationKind::Buffer(buffer)) {
+        // SAFETY: `raw` owns `allocator` and `buffer`.
+        let allocation = match unsafe { allocator.allocate(raw, reqs, MemoryClass::HostUpload, AllocationKind::Buffer(buffer)) } {
             Ok(a) => a,
             Err(err) => {
                 // SAFETY: destroy unbound buffer on error.
-                unsafe { raw.destroy_buffer(buffer, None) };
+                unsafe { raw.destroy_buffer(buffer) };
                 return Err(err);
             }
         };
         // SAFETY: `allocation` satisfies `reqs` for `buffer`.
         if let Err(err) = unsafe { raw.bind_buffer_memory(buffer, allocation.memory(), allocation.offset()) } {
             // SAFETY: destroy unbound buffer before freeing memory.
-            unsafe { raw.destroy_buffer(buffer, None) };
-            allocator.free(raw, allocation);
+            unsafe { raw.destroy_buffer(buffer) };
+            // SAFETY: `allocation` came from `allocator` on live `raw`.
+            unsafe { allocator.free(raw, allocation) };
             return Err(VulkanError::from_vk("vkBindBufferMemory(upload_slab)", err));
         }
 
@@ -269,7 +275,7 @@ impl UploadRing {
 
     /// Releases one submission pin on `slab` after GPU completion. Never resets or frees a slab
     /// while `active_leases > 0`, `dirty_since_submit`, or `pinned_submissions > 0` (P0-1).
-    pub(crate) fn unpin_slab(&self, raw: &ash::Device, allocator: &VulkanAllocator, slab: &Arc<UploadSlab>) {
+    pub(crate) fn unpin_slab(&self, raw: &vk::Device, allocator: &VulkanAllocator, slab: &Arc<UploadSlab>) {
         let to_destroy: Vec<Arc<UploadSlab>> = {
             let mut state = lock_unpoison(&self.state);
             {
@@ -305,7 +311,7 @@ impl UploadRing {
         }
     }
 
-    pub(crate) fn destroy_all(&self, raw: &ash::Device, allocator: &VulkanAllocator) {
+    pub(crate) fn destroy_all(&self, raw: &vk::Device, allocator: &VulkanAllocator) {
         let slabs = core::mem::take(&mut lock_unpoison(&self.state).slabs);
         for slab in slabs {
             slab.destroy_raw(raw, allocator);
@@ -494,28 +500,32 @@ impl VulkanBuffer {
         } else {
             MemoryClass::GpuOnly
         };
-        let info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(super::buffer_usage_to_vk(desc.usage))
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let info = vk::BufferCreateInfo {
+            size,
+            usage: super::buffer_usage_to_vk(desc.usage),
+            sharing_mode: vk::SharingMode::EXCLUSIVE,
+            ..Default::default()
+        };
         // SAFETY: `info` has positive size and valid Vulkan buffer usage flags.
-        let raw = unsafe { shared.raw.create_buffer(&info, None) }
+        let raw = unsafe { shared.raw.create_buffer(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateBuffer", e))?;
         // SAFETY: `raw` is a live `VkBuffer` on `shared.raw`.
         let reqs = unsafe { shared.raw.get_buffer_memory_requirements(raw) };
-        let alloc = match shared.allocator.allocate(&shared.raw, reqs, class, AllocationKind::Buffer(raw)) {
+        // SAFETY: `shared.raw` owns `shared.allocator` and `raw`.
+        let alloc = match unsafe { shared.allocator.allocate(&shared.raw, reqs, class, AllocationKind::Buffer(raw)) } {
             Ok(a) => a,
             Err(err) => {
                 // SAFETY: destroy unbound buffer on allocation failure.
-                unsafe { shared.raw.destroy_buffer(raw, None) };
+                unsafe { shared.raw.destroy_buffer(raw) };
                 return Err(err);
             }
         };
         // SAFETY: `alloc` satisfies `reqs` for `raw`.
         if let Err(err) = unsafe { shared.raw.bind_buffer_memory(raw, alloc.memory(), alloc.offset()) } {
             // SAFETY: destroy unbound buffer before freeing memory.
-            unsafe { shared.raw.destroy_buffer(raw, None) };
-            shared.allocator.free(&shared.raw, alloc);
+            unsafe { shared.raw.destroy_buffer(raw) };
+            // SAFETY: `alloc` came from `shared.allocator` on live `shared.raw`.
+            unsafe { shared.allocator.free(&shared.raw, alloc) };
             return Err(VulkanError::from_vk("vkBindBufferMemory", err));
         }
         let mut map_state = BufferMapState::default();
@@ -573,9 +583,12 @@ impl VulkanBuffer {
         match lock_unpoison(&self.inner.map_state).try_complete(map_gen, completed)? {
             Some((MapMode::Read, mapped_range)) => {
                 if let Some(ref alloc) = self.inner.allocation {
-                    self.inner.shared.allocator.invalidate_range(
-                        &self.inner.shared.raw, alloc, mapped_range.start, mapped_range.end - mapped_range.start,
-                    )?;
+                    // SAFETY: `self.inner.shared.raw` owns the mapped allocation `alloc`.
+                    unsafe {
+                        self.inner.shared.allocator.invalidate_range(
+                            &self.inner.shared.raw, alloc, mapped_range.start, mapped_range.end - mapped_range.start,
+                        )
+                    }?;
                 }
                 Ok(map_gen)
             }
@@ -645,12 +658,15 @@ impl VulkanBuffer {
                 let res = match lock_unpoison(&inner.map_state).try_complete(map_gen, completed) {
                     Ok(Some((MapMode::Read, mapped_range))) => {
                         if let Some(ref alloc) = inner.allocation {
-                            inner.shared.allocator.invalidate_range(
-                                &inner.shared.raw,
-                                alloc,
-                                mapped_range.start,
-                                mapped_range.end - mapped_range.start,
-                            ).ok();
+                            // SAFETY: `inner.shared.raw` owns the mapped allocation `alloc`.
+                            unsafe {
+                                inner.shared.allocator.invalidate_range(
+                                    &inner.shared.raw,
+                                    alloc,
+                                    mapped_range.start,
+                                    mapped_range.end - mapped_range.start,
+                                )
+                            }.ok();
                         }
                         Ok(())
                     }
@@ -727,7 +743,8 @@ impl DerefMut for MappedLeaseMut {
 impl Drop for MappedLeaseMut {
     fn drop(&mut self) {
         if let Some(ref alloc) = self.inner.allocation {
-            self.inner.shared.allocator.flush_range(&self.inner.shared.raw, alloc, self.rel_offset, self.len as u64).ok();
+            // SAFETY: `self.inner.shared.raw` owns the mapped allocation `alloc`.
+            unsafe { self.inner.shared.allocator.flush_range(&self.inner.shared.raw, alloc, self.rel_offset, self.len as u64) }.ok();
         }
         lock_unpoison(&self.inner.map_state).release_write_lease();
     }

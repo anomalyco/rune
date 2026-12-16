@@ -46,8 +46,8 @@ pub use abi::{
 };
 
 const _: () = {
-    assert!(abi::VK_QUEUE_FAMILY_EXTERNAL == ash::vk::QUEUE_FAMILY_EXTERNAL);
-    assert!(abi::VK_QUEUE_FAMILY_FOREIGN_EXT == ash::vk::QUEUE_FAMILY_FOREIGN_EXT);
+    assert!(abi::VK_QUEUE_FAMILY_EXTERNAL == rune_gpu::vk::QUEUE_FAMILY_EXTERNAL);
+    assert!(abi::VK_QUEUE_FAMILY_FOREIGN_EXT == rune_gpu::vk::QUEUE_FAMILY_FOREIGN_EXT);
 };
 
 type CopyEntry = (rune_gpu::Device, [rune_gpu::Texture; 2], Option<Arc<()>>);
@@ -60,11 +60,11 @@ type CopyEntry = (rune_gpu::Device, [rune_gpu::Texture; 2], Option<Arc<()>>);
 pub(super) struct DirectSampleState {
     pub(super) device: rune_gpu::Device,
     pub(super) textures: [rune_gpu::Texture; 2],
-    pub(super) raw_image: ash::vk::Image,
+    pub(super) raw_image: rune_gpu::vk::Image,
     pub(super) external_queue_family: abi::ExternalQueueFamily,
     pub(super) queue_family_index: u32,
     pub(super) lease: Option<Arc<()>>,
-    pub(super) wait_sem: Option<ash::vk::Semaphore>,
+    pub(super) wait_sem: Option<rune_gpu::vk::Semaphore>,
 }
 
 impl Drop for DirectSampleState {
@@ -371,8 +371,8 @@ pub(crate) fn prepare_direct_submit<'a>(
     queue: &rune_gpu::Queue,
     buffers: impl IntoIterator<Item = &'a HardwareBuffer>,
 ) -> (Option<DirectBarriers>, Option<acquire::WaitSemGuard>) {
-    let mut images: Vec<ash::vk::Image> = Vec::new();
-    let mut wait_sems: Vec<ash::vk::Semaphore> = Vec::new();
+    let mut images: Vec<rune_gpu::vk::Image> = Vec::new();
+    let mut wait_sems: Vec<rune_gpu::vk::Semaphore> = Vec::new();
     let mut barrier_params: Option<(abi::ExternalQueueFamily, u32)> = None;
 
     for hb in buffers {
