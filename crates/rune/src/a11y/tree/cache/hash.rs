@@ -9,7 +9,7 @@ use rune_a11y::Role;
 use rune_core::fx::FxHasher;
 
 use super::super::super::node::A11yModalMask;
-use super::super::{Slot, Walk, scroll};
+use super::super::{Slot, Walk, WalkFlags, scroll};
 use super::NONE;
 use crate::runtime::Node;
 use crate::runtime::semantic::SemanticView;
@@ -130,19 +130,11 @@ impl InhState {
         ordered_list: bool,
     ) -> u64 {
         let mut h = FxHasher::default();
-        let walk_bits = u32::from(self.walk.gone)
-            | (u32::from(self.walk.modal_gone) << 1)
-            | (u32::from(self.walk.scrolled) << 2)
-            | (u32::from(self.walk.in_sticky) << 3)
-            | (u32::from(self.walk.secure) << 4)
-            | (u32::from(self.walk.delegated_a11y) << 5)
-            | (u32::from(self.walk.in_transform) << 6)
-            | (u32::from(self.walk.in_leaf_control) << 7);
-        let bits = walk_bits
-            | (u32::from(self.flags.0 & InhFlags::HASH_MASK) << 8)
-            | (u32::from(direct_parent) << 16)
-            | (u32::from(ordered_list) << 17)
-            | (u32::from(self.flags.has(InhFlags::ANC_PRESS_DISABLED)) << 18);
+        let bits = u32::from(self.walk.flags.0)
+            | (u32::from(self.flags.0 & InhFlags::HASH_MASK) << 9)
+            | (u32::from(direct_parent) << 17)
+            | (u32::from(ordered_list) << 18)
+            | (u32::from(self.flags.has(InhFlags::ANC_PRESS_DISABLED)) << 19);
         (bits, parent_role as u8).hash(&mut h);
         // Inside a transform-origin container (`in_transform == true`), every descendant validates
         // its container-local bounds in `node_geom_hash` and any `long_field` reading `clip_y` is
@@ -150,7 +142,7 @@ impl InhState {
         // across rigid container translations, while `hash_clip` hashes any descendant
         // `El::a11y_clip` viewport shifted into the active container/scroll coordinate space so
         // scrolling or moving a clip viewport relative to its children still invalidates cleanly.
-        if !self.walk.in_transform {
+        if !self.walk.flags.has(WalkFlags::IN_TRANSFORM) {
             (
                 self.walk.shift.map(f64::to_bits),
                 self.walk.clip_y.map(f32::to_bits),
@@ -178,7 +170,10 @@ pub(super) fn step_child_inh(
     let nodes = view.nodes();
     let pn = &nodes[p];
     let mut cw = Walk {
-        gone: post.gone || post.secure,
+        flags: post.flags.with(
+            WalkFlags::GONE,
+            post.flags.has(WalkFlags::GONE) || post.flags.has(WalkFlags::SECURE),
+        ),
         ..post
     };
     let p_role = (slots[post.slot].element == Some(p)).then_some(slots[post.slot].role);

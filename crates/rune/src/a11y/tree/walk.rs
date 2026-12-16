@@ -7,7 +7,7 @@ use super::cache::SpokenCache;
 use super::super::node::{self, A11yModalMask};
 use super::super::{roles, text};
 use super::{
-    ANNOUNCER, Found, ROOT, Slot, TOOLTIP, Walk, WalkView, element_id, hash_str, lines_box_id,
+    ANNOUNCER, Found, ROOT, Slot, TOOLTIP, Walk, WalkFlags, WalkView, element_id, hash_str, lines_box_id,
     link_id, live_muted, mix, rect, round, scroll, split_id,
 };
 use crate::runtime::Node;
@@ -175,27 +175,36 @@ pub(super) fn visit_node(
 ) -> VisitResult {
     let nodes = view.nodes();
     let n = &nodes[i];
-    w.in_sticky = w.in_sticky || view.has_anchor(i) || (ctx.has_sticky && view.has_sticky_at(i));
-    w.secure = w.secure || n.is_secure();
-    if !w.gone {
-        w.gone = n.is_moved_stub()
+    if view.has_anchor(i) || (ctx.has_sticky && view.has_sticky_at(i)) {
+        w.flags.set(WalkFlags::IN_STICKY);
+    }
+    if n.is_secure() {
+        w.flags.set(WalkFlags::SECURE);
+    }
+    if !w.flags.has(WalkFlags::GONE)
+        && (n.is_moved_stub()
             || n.a11y.hidden
             || n.hidden()
             || n.vis.opacity <= 0.01
             || (ctx.has_exiting && view.is_exiting(n.id))
             || !view.scene_contains(n.id)
-            || crate::runtime::is_elided_inline_child(nodes, i);
+            || crate::runtime::is_elided_inline_child(nodes, i))
+    {
+        w.flags.set(WalkFlags::GONE);
     }
-    if !w.gone && !w.modal_gone {
-        w.modal_gone = ctx.modal_mask.is_some_and(|m| !m.visible(i));
+    if !w.flags.has(WalkFlags::GONE)
+        && !w.flags.has(WalkFlags::MODAL_GONE)
+        && ctx.modal_mask.is_some_and(|m| !m.visible(i))
+    {
+        w.flags.set(WalkFlags::MODAL_GONE);
     }
-    if w.modal_gone
-        && !w.gone
+    if w.flags.has(WalkFlags::MODAL_GONE)
+        && !w.flags.has(WalkFlags::GONE)
         && let Some(sig) = node::live_sig(view, i, content_print, ctx.rels)
     {
         out.modal_hidden_live.push((element_id(n.id).0, sig));
     }
-    let resolved_role = if w.gone || w.modal_gone {
+    let resolved_role = if w.flags.has(WalkFlags::GONE) || w.flags.has(WalkFlags::MODAL_GONE) {
         None
     } else {
         node::role(view, i)
@@ -255,7 +264,7 @@ pub(super) fn visit_node(
     }
     if n.scroll.is_some() && view.has_scroll(n.id) {
         out.scrollers.push((i, *w));
-    } else if w.in_sticky {
+    } else if w.flags.has(WalkFlags::IN_STICKY) {
         let d = view.drawn()[i];
         out.sticky_nodes.push((
             i,
@@ -307,7 +316,7 @@ pub(super) fn visit_node(
     });
     w.slot = out.slots.len() - 1;
     if roles::leaf_control(resolved_role) {
-        w.in_leaf_control = true;
+        w.flags.set(WalkFlags::IN_LEAF_CONTROL);
     }
     VisitResult {
         emitted: true,
@@ -396,7 +405,10 @@ pub(super) fn walk(
         let n = &nodes[i];
         let up = n.parent().map_or(root_walk, |p| walk_buf[p]);
         let mut w = Walk {
-            gone: up.gone || up.secure,
+            flags: up.flags.with(
+                WalkFlags::GONE,
+                up.flags.has(WalkFlags::GONE) || up.flags.has(WalkFlags::SECURE),
+            ),
             ..up
         };
         if let Some(p) = n.parent() {

@@ -323,40 +323,78 @@ pub(crate) struct Changes {
     pub(crate) moved: bool,
 }
 
+/// Bit-packed inherited flags carried by [`Walk`] so [`Walk`] stays `<= 80 B` (keeping
+/// `cache::hash::InhState <= 96 B`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub(super) struct WalkFlags(pub(super) u16);
+
+impl WalkFlags {
+    /// Left out with everything inside it for a non-modal reason (hidden, exiting, secure, ...).
+    pub(super) const GONE: u16 = 1 << 0;
+    /// Left out solely because an open modal sits above it.
+    pub(super) const MODAL_GONE: u16 = 1 << 1;
+    /// Inside a scroll viewport, so it can be scrolled into view.
+    pub(super) const SCROLLED: u16 = 1 << 2;
+    /// This element or an ancestor is sticky (`sticky_top` / `sticky_bottom` / `sticky_left`,
+    /// a `Tx::keep_on_screen` hold) or anchored (`El::anchored` / `El::above`), so its
+    /// content-space box may move relative to enclosing scroll viewports on scroll.
+    pub(super) const IN_STICKY: u16 = 1 << 3;
+    /// Inside a secure ancestor: descendants are omitted so a secure container never leaks its
+    /// children's text into the tree.
+    pub(super) const SECURE: u16 = 1 << 4;
+    /// Inside a live, enabled, allowed ancestor with `El::on_a11y_action`.
+    pub(super) const DELEGATED_A11Y: u16 = 1 << 5;
+    /// Inside an emitted transform-origin container whose `Affine::translate` places its
+    /// subtree in container-local coordinates.
+    pub(super) const IN_TRANSFORM: u16 = 1 << 6;
+    /// Inside a leaf control (`roles::leaf_control`), where `repeats_control` may elide children.
+    pub(super) const IN_LEAF_CONTROL: u16 = 1 << 7;
+    /// Nearest emitted accessibility ancestor carries a non-empty `language` tag, so a cleared
+    /// (`.lang("")`) or `.secure()` descendant must emit `""` to stop native inheritance.
+    pub(super) const IN_LANG: u16 = 1 << 8;
+
+    #[inline]
+    pub(super) const fn has(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    pub(super) fn set(&mut self, bit: u16) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    pub(super) fn set_to(&mut self, bit: u16, on: bool) {
+        if on {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    #[inline]
+    pub(super) const fn with(self, bit: u16, on: bool) -> Self {
+        Self(if on { self.0 | bit } else { self.0 & !bit })
+    }
+}
+
 /// One element's place while a tree builds.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Walk {
     /// Index into the walk's slots of the nearest ancestor in the tree (0: the root).
     slot: usize,
-    /// Left out with everything inside it for a non-modal reason (hidden, exiting, secure, ...).
-    gone: bool,
-    /// Left out solely because an open modal sits above it.
-    modal_gone: bool,
     /// How far the scroll viewports above carried it, x and y in points: added back so its
     /// bounds stay in its viewport's content space.
     pub(super) shift: [f64; 2],
-    /// Inside a scroll viewport, so it can be scrolled into view.
-    pub(super) scrolled: bool,
-    /// This element or an ancestor is sticky (`sticky_top` / `sticky_bottom` / `sticky_left`,
-    /// a `Tx::keep_on_screen` hold) or anchored (`El::anchored` / `El::above`), so its
-    /// content-space box may move relative to enclosing scroll viewports on scroll.
-    pub(super) in_sticky: bool,
-    /// Inside an emitted transform-origin container whose `Affine::translate` places its
-    /// subtree in container-local coordinates.
-    pub(super) in_transform: bool,
-    /// Inside a leaf control (`roles::leaf_control`), where `repeats_control` may elide children.
-    pub(super) in_leaf_control: bool,
     /// Vertical window-space clip band from clipping/scrolling ancestors, for a long field's
     /// drawn-line geometry.
     pub(super) clip_y: [f32; 2],
     /// Unrounded `El::a11y_clip` viewport intersection in window points (with `x0 > x1` or
     /// `y0 > y1` representing disjoint nested viewports).
     pub(super) clip: Option<AkRect>,
-    /// Inside a secure ancestor: descendants are omitted so a secure container never leaks its
-    /// children's text into the tree.
-    secure: bool,
-    /// Inside a live, enabled, allowed ancestor with `El::on_a11y_action`.
-    pub(super) delegated_a11y: bool,
+    /// Inherited walk state flags.
+    pub(super) flags: WalkFlags,
 }
 
 /// A node the walk found: the element it is (`None` for the root), where it is, and its

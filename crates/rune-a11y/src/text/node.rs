@@ -41,10 +41,32 @@ macro_rules! inherited_text_properties {
 
 inherited_text_properties! {
     (text_direction, TextDirection),
-    (language, &'a str),
+}
+
+impl<'a> TextPosition<'a> {
+    #[inline]
+    pub fn language(&self) -> Option<&'a str> {
+        self.inner.node.language()
+    }
+}
+
+impl<'a> TextRange<'a> {
+    #[inline]
+    pub fn language(&self) -> TextRangePropertyValue<Option<&'a str>> {
+        self.fetch_property(NodeRef::language)
+    }
 }
 
 impl<'a> NodeRef<'a> {
+    /// Resolved BCP 47 language tag inherited from ancestors.
+    ///
+    /// An explicit empty tag (`set_language("")`) stops ancestor inheritance and resolves to
+    /// `None`; `clear_language()` removes the override so the node inherits again.
+    #[inline]
+    pub fn language(&self) -> Option<&'a str> {
+        self.fetch_inherited_property(Node::language)
+            .filter(|lang| !lang.is_empty())
+    }
 
     pub(crate) fn text_attributes_differ(&self, other: &Self) -> bool {
         self.language() != other.language()

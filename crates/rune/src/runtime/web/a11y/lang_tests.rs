@@ -20,12 +20,23 @@ fn find_key<'a>(items: &'a [Value], key: &str) -> &'a Value {
 fn mirror_emits_lg_on_diff_resets_with_empty_and_omits_on_secure() {
     struct State {
         pw: TextEdit,
+        pw_root: TextEdit,
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
         col()
             .size(400.0, 300.0)
             .child(text("山田太郎").key("jp").lang("ja"))
+            .child(
+                text_input(&s.pw_root, TextStyle::new(14.0, 400.0))
+                    .key("pw-root")
+                    .single_line()
+                    .secure()
+                    .lang("fr")
+                    .label("Root password")
+                    .size(160.0, 24.0)
+                    .on_edit(|s: &mut State| &mut s.pw_root),
+            )
             .child(
                 col()
                     .key("region-jp")
@@ -48,15 +59,21 @@ fn mirror_emits_lg_on_diff_resets_with_empty_and_omits_on_secure() {
             )
     }
 
-    let mut rt = Runtime::new(State { pw: TextEdit::default() }, view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        State { pw: TextEdit::default(), pw_root: TextEdit::default() },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(0.0);
     let items = items_json(&rt);
     assert_eq!(find_key(&items, "jp")["lg"], "ja");
+    assert_eq!(find_key(&items, "pw-root").get("lg"), None, "secure input omits scrubbed own lang");
     assert_eq!(find_key(&items, "region-jp")["lg"], "ja");
     assert_eq!(find_key(&items, "same").get("lg"), None, "inherited lang is omitted");
     assert_eq!(find_key(&items, "fr")["lg"], "fr");
     assert_eq!(find_key(&items, "reset")["lg"], "", "explicit clear resets container lang");
-    assert_eq!(find_key(&items, "pw").get("lg"), None, "secure input omits lang");
+    assert_eq!(find_key(&items, "pw")["lg"], "", "secure input resets inherited container lang");
 }
 
 #[test]

@@ -714,3 +714,58 @@ fn locale_and_language_text_attribute_reflect_node_and_runs() {
     assert_eq!(attrs.get("language").map(String::as_str), Some("fr"));
     assert_eq!((start, end), (3, 8));
 }
+
+#[test]
+fn locale_and_language_attribute_respect_empty_reset_under_ancestor() {
+    let mut root = Node::new(Role::Window);
+    root.set_language("fr");
+    root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+
+    let mut inh = Node::new(Role::Label);
+    inh.set_author_id("inh");
+
+    let mut clr = Node::new(Role::Label);
+    clr.set_author_id("clr");
+    clr.set_language("");
+
+    let mut field = Node::new(Role::MultilineTextInput);
+    field.set_author_id("fld");
+    field.set_value("Hi ok");
+    field.set_children(vec![NodeId(10), NodeId(11)]);
+    field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(10), character_index: 0 },
+        focus: TextPosition { node: NodeId(10), character_index: 0 },
+    });
+
+    let mut r0 = Node::new(Role::TextRun);
+    r0.set_value("Hi ");
+    r0.set_character_lengths(vec![1; 3]);
+    r0.set_character_positions(vec![0.0, 8.0, 16.0]);
+    r0.set_character_widths(vec![8.0; 3]);
+    r0.set_bounds(Rect::new(0.0, 0.0, 24.0, 16.0));
+    r0.set_next_on_line(NodeId(11));
+
+    let mut r1 = Node::new(Role::TextRun);
+    r1.set_value("ok");
+    r1.set_language("");
+    r1.set_character_lengths(vec![1; 2]);
+    r1.set_character_positions(vec![0.0, 8.0]);
+    r1.set_character_widths(vec![8.0; 2]);
+    r1.set_bounds(Rect::new(24.0, 0.0, 40.0, 16.0));
+    r1.set_previous_on_line(NodeId(10));
+
+    let adapter = build_adapter(vec![
+        (NodeId(0), root),
+        (NodeId(1), inh),
+        (NodeId(2), clr),
+        (NodeId(3), field),
+        (NodeId(10), r0),
+        (NodeId(11), r1),
+    ]);
+    assert_eq!(node_by_key(&adapter, "inh").locale().unwrap(), "fr");
+    assert_eq!(node_by_key(&adapter, "clr").locale().unwrap(), "");
+    let fld = node_by_key(&adapter, "fld");
+    assert_eq!(fld.text_attribute_value(0, "language").unwrap(), "fr");
+    assert_eq!(fld.text_attribute_value(3, "language").unwrap(), "");
+    assert!(!fld.text_attributes(3).unwrap().0.contains_key("language"));
+}

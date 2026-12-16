@@ -713,3 +713,53 @@ fn uia_culture_property_and_text_attribute_map_bcp47_and_mixed() {
         assert_mixed(&mixed_v);
     }
 }
+
+#[test]
+fn uia_culture_returns_empty_on_explicit_reset_under_ancestor() {
+    let mut root = Node::new(Role::Window);
+    root.set_language("fr-FR");
+    root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+
+    let mut inh = Node::new(Role::Label);
+    inh.set_label("Bonjour");
+
+    let mut clr = Node::new(Role::Label);
+    clr.set_label("Default");
+    clr.set_language("");
+
+    let mut clr_in = Node::new(Role::TextInput);
+    clr_in.set_language("");
+    clr_in.set_children(vec![NodeId(10)]);
+    let mut r0 = Node::new(Role::TextRun);
+    r0.set_value("ok");
+    r0.set_character_lengths(vec![1; 2]);
+
+    let ctx = make_context(vec![
+        (NodeId(0), root),
+        (NodeId(1), inh),
+        (NodeId(2), clr),
+        (NodeId(3), clr_in),
+        (NodeId(10), r0),
+    ]);
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        let inh_el = ctx.get_or_create_platform_node(NodeId(1)).unwrap().into_simple();
+        let inh_v = test_client::get_property_value(&inh_el, UIA_CulturePropertyId).unwrap();
+        assert_eq!(inh_v.vt(), VT_I4);
+        assert_eq!(inh_v.as_raw().Anonymous.Anonymous.Anonymous.lVal, 0x040C);
+
+        let clr_el = ctx.get_or_create_platform_node(NodeId(2)).unwrap().into_simple();
+        let clr_v = test_client::get_property_value(&clr_el, UIA_CulturePropertyId).unwrap();
+        assert_eq!(clr_v.vt(), VT_EMPTY);
+
+        let in_el = ctx.get_or_create_platform_node(NodeId(3)).unwrap().into_simple();
+        let tp: ComPtr<ITextProvider> = test_client::get_pattern_provider(&in_el, UIA_TextPatternId)
+            .unwrap()
+            .unwrap()
+            .cast()
+            .unwrap();
+        let doc = test_client::document_range(&tp).unwrap();
+        let attr_v = test_client::range_get_attribute_value(&doc, UIA_CultureAttributeId).unwrap();
+        assert_eq!(attr_v.vt(), VT_EMPTY);
+    }
+}

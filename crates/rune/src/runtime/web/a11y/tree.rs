@@ -208,7 +208,7 @@ impl RuntimeCore {
         let parent_lang = parent.map_or(state.root_lang, |p| sink.lang_at(p));
         let node_lang = (!node_secure).then(|| self.tree.tables.node_lang(n)).flatten();
         let eff_lang = node_lang.or(state.root_lang);
-        let item_lang = (!node_secure && eff_lang != parent_lang).then_some(eff_lang);
+        let item_lang = (eff_lang != parent_lang).then_some(eff_lang);
         let last_item_lang = sink.last_lang();
         if self.host.page.is_some() && n.scroll_axes == ScrollAxes::X {
             let shift = self.node_scroll_shift(i, true);

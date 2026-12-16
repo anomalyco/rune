@@ -86,7 +86,7 @@ impl Tree<'_> {
             if n.role() != Role::Label && let Some(value) = n.value() { v["value"] = value.into(); }
             if let Some(d) = n.description() { v["description"] = d.into(); }
             if let Some(p) = n.placeholder() { v["placeholder"] = p.into(); }
-            if let Some(lang) = n.language() { v["language"] = lang.into(); }
+            if let Some(lang) = n.language().filter(|s| !s.is_empty()) { v["language"] = lang.into(); }
         }
         if n.numeric_value().is_some()
             || n.min_numeric_value().is_some()
