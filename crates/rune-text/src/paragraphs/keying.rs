@@ -4,9 +4,8 @@ use std::hash::{Hash, Hasher};
 
 use super::*;
 
-mod hints;
+pub(crate) mod hints;
 pub(super) use hints::*;
-pub(crate) use hints::{fx_hash_bytes, lookup_edit_hint};
 
 /// A paragraph found in a text: its bytes, direction, key and isolated pills, and for a run of
 /// waiting lines its height, width and line count.

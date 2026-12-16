@@ -260,3 +260,73 @@ fn stage1_fail_closed_on_brackets_newlines_controls_and_unseen_face() {
     };
     assert!(scratch.try_shape_incremental(&fonts, &params).is_none(), "unseen face must abort");
 }
+
+#[test]
+fn stage1_preserves_adjacent_same_face_distinct_script_prefix_and_suffix_runs() {
+    use crate::engine::breaker::splice::{IncrementalBreakDiff, rebreak_incremental_from, scan_broken_top2};
+    use crate::engine::{Alignment, BreakParams, BrokenParagraph};
+
+    let (fonts, sans) = make_collection();
+    let span = default_span(&sans, 14.0);
+    let prefix = "Hello Привет Alpha Бета Gamma Дельта ";
+    let mid_part = "The quick brown fox jumps over the lazy dog repeatedly in the middle section. ".repeat(5);
+    let suffix = " Tail Latin Кириллица Omega Сигма end.";
+    let old_text = format!("{prefix}{mid_part}{suffix}");
+
+    let mut scratch = EngineScratch::new();
+    let old_shaped = scratch.shape_paragraph(
+        &old_text, &span, &[], &[], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &fonts,
+    );
+    // Inter covers both Latin and Cyrillic, so the prefix must contain multiple adjacent
+    // same-face runs split only by script boundary.
+    assert!(old_shaped.runs.len() >= 6, "expected distinct Latin/Cyrillic runs (got {})", old_shaped.runs.len());
+    assert_eq!(old_shaped.faces.len(), 1, "Inter must serve both Latin and Cyrillic with one face");
+
+    let break_params = BreakParams { max_width: Some(240.0), alignment: Alignment::Start, ..BreakParams::default() };
+    let old_bp = scratch.break_paragraph(Arc::clone(&old_shaped), &break_params);
+
+    let edit_at = prefix.len() + mid_part.len() / 2;
+    let mut new_text = old_text.clone();
+    new_text.insert_str(edit_at, "XYZ");
+    let params = IncrementalShapeParams {
+        old_shaped: &old_shaped,
+        old_text: &old_text,
+        new_text: &new_text,
+        edit_start: edit_at,
+        old_edit_end: edit_at,
+        new_edit_end: edit_at + 3,
+        default_span: &span,
+        default_style_idx: 0,
+        base_direction: BaseDirection::Ltr,
+        mode: AnalysisMode::default(),
+        line_break: LineBreakConfig::default(),
+        whole_text_is_plain_ascii: false,
+        has_bidi: false,
+        has_brackets_or_explicit: false,
+        verified_faces: None,
+    };
+    let out = scratch.try_shape_incremental(&fonts, &params).expect("must hit Stage-1 incremental");
+    assert_eq!(out.run_delta, 0, "untouched prefix/suffix distinct-script runs must not coalesce");
+    let cold_shaped = shape_cold(&fonts, &span, &new_text, BaseDirection::Ltr, true);
+    assert_shaped_eq_0ulp("same_face_distinct_script_prefix", &out.shaped, &cold_shaped);
+
+    let diff = IncrementalBreakDiff {
+        diff_start_byte: out.diff_start_byte,
+        diff_end_old_byte: out.diff_end_old_byte,
+        diff_end_new_byte: out.diff_end_new_byte,
+        byte_delta: out.byte_delta,
+        cluster_delta: out.cluster_delta,
+        run_delta: out.run_delta,
+    };
+    let mut target = BrokenParagraph::empty();
+    let _ = rebreak_incremental_from(
+        &old_bp, &mut target, &out.shaped, diff, &break_params,
+        Some(scan_broken_top2(&old_bp)), &mut scratch.breaker_scratch,
+    )
+    .expect("must hit Stage-2 incremental with untouched multi-run prefix");
+    let mut cold_sc = EngineScratch::new();
+    let cold_bp = cold_sc.break_paragraph(cold_shaped, &break_params);
+    assert_eq!(target.lines.len(), cold_bp.lines.len());
+    assert_eq!(target.glyph_slices, cold_bp.glyph_slices, "prefix/suffix glyph_slices must match cold 1:1");
+}

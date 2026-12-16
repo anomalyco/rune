@@ -146,6 +146,21 @@ pub(crate) fn rebreak_incremental_from(
     if old.lines[0].top.to_bits() != expected_top0.to_bits() {
         return None;
     }
+    let norm_f32 = |v: f32| if v == 0.0 { 0.0 } else { v };
+    let old_first_indent = old.lines[0]
+        .extra_pos(0, &old.line_extras)
+        .map_or(0.0, |ep| old.line_extras[ep].indent);
+    if norm_f32(old_first_indent).to_bits() != norm_f32(params.first_indent).to_bits() {
+        return None;
+    }
+    if old.lines.len() >= 2 {
+        let old_hang_indent = old.lines[1]
+            .extra_pos(1, &old.line_extras)
+            .map_or(0.0, |ep| old.line_extras[ep].indent);
+        if norm_f32(old_hang_indent).to_bits() != norm_f32(params.hanging_indent).to_bits() {
+            return None;
+        }
+    }
 
     let k = old
         .line_byte_ranges

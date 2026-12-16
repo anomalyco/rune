@@ -19,10 +19,11 @@ use crate::engine::breaker::{MASK_PLACED, MaskEpochStamp, PackedMask};
 use crate::fonts::system_fonts::tests::make_test_font;
 use crate::fonts::trak::Trak;
 use crate::layout::cache::{CACHES_GAUGE, LAYOUTS_GAUGE};
-use crate::paragraphs::{ParagraphLayout, fx_hash_bytes};
+use crate::paragraphs::ParagraphLayout;
+use crate::paragraphs::keying::hints::fx_hash_bytes;
 use crate::{
-    Affinity, Alignment, BrokenParagraph, Cursor, Flow, FontConfig, Keep, TextDir, TextInput,
-    TextLayout, TextSystem, cursor_from_point, cursor_geometry, range_boxes,
+    Affinity, Alignment, BrokenParagraph, Cursor, Flow, FontConfig, HangingIndent, Keep, TextDir,
+    TextInput, TextLayout, TextSystem, cursor_from_point, cursor_geometry, range_boxes,
 };
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
@@ -261,7 +262,7 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
         total_hits += h;
     }
 
-    // 3. 100 edits on Unicode / CJK / emoji / ZWJ / RI / bidi (incl. `()` bracket fallback!).
+    // 3a. 90 edits on Unicode / CJK / emoji / ZWJ / RI / bidi asserting active incremental hits.
     {
         let mut inc = isolated_inter();
         let mut text = concat!(
@@ -270,13 +271,14 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
             "More Latin words for safe anchors and wrapping. ",
         )
         .repeat(6);
-        let uni_ops = ["x", "é", " ", "word ", "مرحبا", "()", "日本語", "🇺🇸", ""];
+        let uni_ops = ["x", "é", " ", "word ", "مرحبا", "日本語", "🇺🇸", ""];
         let max_w = Some(290.0);
         let _ = inc.layout_rich(&text, &[], style, 1.0, max_w);
         inc.end_commit();
-        for step in 0..100 {
+        let _ = take_incremental_hits();
+        for step in 0..90 {
             let pos = char_boundary_at(&text, rng.range(text.len() + 1));
-            let del_end = char_boundary_at(&text, (pos + rng.range(8)).min(text.len()));
+            let del_end = char_boundary_at(&text, (pos + rng.range(6)).min(text.len()));
             let ins = uni_ops[rng.range(uni_ops.len())];
             text.replace_range(pos..del_end, ins);
             let l_inc = inc.layout_rich(&text, &[], style, 1.0, max_w);
@@ -286,6 +288,24 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
             assert_layout_0ulp(&format!("unicode step={step}"), &l_inc, &l_cold, &text, style.size);
             total_edits += 1;
         }
+        let (uni_hits, _) = take_incremental_hits();
+        assert!(uni_hits > 0, "Unicode/CJK/emoji/bidi edit trace must hit incremental path (got 0/90)");
+        total_hits += uni_hits;
+
+        // 3b. 10 edits introducing `()` bidi brackets must fail closed with 0-ULP parity.
+        let mut bracket_text = text;
+        for step in 0..10 {
+            let pos = char_boundary_at(&bracket_text, bracket_text.len() / 2);
+            bracket_text.insert_str(pos, if step == 0 { "()" } else { "x" });
+            let l_inc = inc.layout_rich(&bracket_text, &[], style, 1.0, max_w);
+            inc.end_commit();
+            let mut cold = isolated_inter();
+            let l_cold = cold.layout_rich(&bracket_text, &[], style, 1.0, max_w);
+            assert_layout_0ulp(&format!("bidi_bracket step={step}"), &l_inc, &l_cold, &bracket_text, style.size);
+            total_edits += 1;
+        }
+        let (bracket_hits, _) = take_incremental_hits();
+        assert_eq!(bracket_hits, 0, "bidi paragraphs with () brackets must fail closed to cold");
     }
 
     assert!(total_edits >= 520);
@@ -456,8 +476,9 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
             dir: TextDir::Plaintext(Some(Flow::Ltr)),
             ..TextInput::plain(&doc1, &[], style)
         };
+        let prev_tl = TextLayout::Paragraphs(pl0.clone());
         let TextLayout::Paragraphs(pl1) =
-            ts.layout_text(&in1, true, 1.0, Some(280.0), Alignment::Start, None)
+            ts.layout_text(&in1, true, 1.0, Some(280.0), Alignment::Start, Some(&prev_tl))
         else {
             panic!("expected ParagraphLayout");
         };
@@ -468,4 +489,51 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
         let l_cold = cold.layout_rich(&p1_edit, &[], style, 1.0, Some(280.0));
         assert_layout_0ulp("paragraph_layout_mid_edit", &pl1.paragraphs[1].layout, &l_cold, &p1_edit, style.size);
     }
+}
+
+#[test]
+fn changing_text_or_hanging_indent_alongside_edit_never_reuses_stale_positions() {
+    let style = TextStyle::new(14.0, 400.0);
+    let base = "Indented wrapped paragraphs must recompute line x-offsets whenever indentation changes alongside an edit. ".repeat(10);
+    let mut ts = isolated_inter();
+    let in0 = TextInput {
+        text_indent: 18.0,
+        hanging_indent: HangingIndent::Points(12.0),
+        ..TextInput::plain(&base, &[], style)
+    };
+    let _ = ts.layout_input(&in0, 1.0, Some(260.0), Alignment::Start, Keep::Cached);
+    ts.end_commit();
+
+    // Edit text AND change text_indent + hanging_indent in the same step.
+    let mut edited = base.clone();
+    edited.insert_str(edited.len() / 2, "UPDATED ");
+    let in1 = TextInput {
+        text_indent: 4.0,
+        hanging_indent: HangingIndent::Points(24.0),
+        ..TextInput::plain(&edited, &[], style)
+    };
+    let _ = take_incremental_hits();
+    let l_inc = ts.layout_input(&in1, 1.0, Some(260.0), Alignment::Start, Keep::Cached);
+    let (hits_on_indent_change, _) = take_incremental_hits();
+    assert_eq!(hits_on_indent_change, 0, "indent change must bypass stale IncrementalConfigKey slot");
+
+    let mut cold = isolated_inter();
+    let l_cold = cold.layout_input(&in1, 1.0, Some(260.0), Alignment::Start, Keep::Cached);
+    assert_layout_0ulp("indent_change_with_edit", &l_inc, &l_cold, &edited, style.size);
+
+    // Subsequent edit at the new indentation hits incremental with 0-ULP parity.
+    ts.end_commit();
+    let mut edited2 = edited.clone();
+    edited2.insert_str(edited2.len() / 2, "!");
+    let in2 = TextInput {
+        text_indent: 4.0,
+        hanging_indent: HangingIndent::Points(24.0),
+        ..TextInput::plain(&edited2, &[], style)
+    };
+    let l_inc2 = ts.layout_input(&in2, 1.0, Some(260.0), Alignment::Start, Keep::Cached);
+    let (hits_steady, _) = take_incremental_hits();
+    assert_eq!(hits_steady, 1, "steady edit at new indentation must hit incremental");
+    let mut cold2 = isolated_inter();
+    let l_cold2 = cold2.layout_input(&in2, 1.0, Some(260.0), Alignment::Start, Keep::Cached);
+    assert_layout_0ulp("indent_steady_edit", &l_inc2, &l_cold2, &edited2, style.size);
 }

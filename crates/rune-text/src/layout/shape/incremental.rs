@@ -26,7 +26,8 @@ use crate::fonts::fallback;
 use crate::fonts::locale::{FontStyle, FontWeight, Language};
 use crate::layout::cache::CacheLease;
 use crate::layout::id::LayoutId;
-use crate::paragraphs::{Top2Width, fx_hash_bytes, lookup_edit_hint};
+use crate::paragraphs::Top2Width;
+use crate::paragraphs::keying::hints::{fx_hash_bytes, lookup_edit_hint};
 use crate::{CodeBlockLayout, Keep, LineHeightMode, TextInput, TextSystem};
 
 use super::{LINE_BREAK_CONFIG, justify, line_break};
@@ -70,6 +71,8 @@ pub(crate) struct IncrementalConfigKey {
     byte_order: bool,
     no_wrap_analysis: bool,
     wrap_anywhere: bool,
+    text_indent_bits: u32,
+    hanging_indent_bits: (u8, u32),
     allow_keyboard_route: bool,
     chosen_language: Option<Language>,
 }
@@ -115,6 +118,12 @@ impl IncrementalConfigKey {
             byte_order,
             no_wrap_analysis,
             wrap_anywhere: spec.wrap_anywhere,
+            text_indent_bits: if spec.text_indent.is_finite() && spec.text_indent != 0.0 {
+                spec.text_indent.to_bits()
+            } else {
+                0
+            },
+            hanging_indent_bits: spec.hanging_indent.hash_bits(),
             allow_keyboard_route,
             chosen_language,
         }
@@ -482,7 +491,7 @@ impl TextSystem {
                     }
                 } else if cache {
                     let is_match = |e: &crate::Entry<Rc<BrokenParagraph>>| {
-                        e.shape == slot.shape_key && crate::layout::id::of(&e.value) == Some(slot.layout_id)
+                        e.shape() == slot.shape_key && crate::layout::id::of(&e.value) == Some(slot.layout_id)
                     };
                     if self.layouts.get(&slot.last_key).is_some_and(is_match) {
                         return Some((idx, Some(slot.last_key)));
@@ -670,7 +679,8 @@ impl TextSystem {
         if let Some(slot) = self.incremental_edit.slots[slot_idx].as_mut() {
             let inserted = &text[matched.edit_start..matched.new_edit_end];
             if text.len() > slot.text.capacity() {
-                slot.text.reserve((text.len() - slot.text.len()).saturating_add(TEXT_GROWTH_HEADROOM));
+                let extra = (text.len() - slot.text.len()).saturating_add(TEXT_GROWTH_HEADROOM);
+                slot.text.reserve(extra);
             }
             slot.text.replace_range(matched.edit_start..matched.old_edit_end, inserted);
             slot.text_hash = matched.new_text_hash;

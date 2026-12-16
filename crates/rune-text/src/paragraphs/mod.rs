@@ -30,7 +30,7 @@ mod fallback_retain_tests;
 #[cfg(test)]
 mod fill_reuse_tests;
 mod flow;
-mod keying;
+pub(crate) mod keying;
 mod layout;
 mod lazy;
 #[cfg(test)]
@@ -58,10 +58,10 @@ mod splice_tests;
 mod tests;
 mod types;
 
-use keying::{EditHint, Found, Keyed, ReuseBounds, Runs, count_newlines, flow_of, key_paragraphs, next_line_start, with_isolates};
+use keying::{EditHint, Found, Keyed, ReuseBounds, Runs, count_newlines, flow_of, key_paragraphs, lookup_edit_hint, next_line_start, with_isolates};
 #[cfg(test)]
 use keying::reuse_bounds;
-pub(crate) use keying::{LineScan, fx_hash_bytes, lookup_edit_hint};
+pub(crate) use keying::LineScan;
 pub use keying::{common_end, common_start};
 pub use lazy::AsciiLine;
 pub(crate) use lazy::Lazy;

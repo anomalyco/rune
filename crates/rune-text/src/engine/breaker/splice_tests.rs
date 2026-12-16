@@ -316,3 +316,71 @@ fn stage2_inline_glyph_overflow_above_32768_clears_and_shrinks() {
     assert_eq!(target.broken_glyphs.capacity(), 0);
     assert_eq!(target.glyph_masks.capacity(), 0);
 }
+
+#[test]
+fn stage2_rejects_mismatched_first_or_hanging_indent() {
+    let (fonts, sans) = make_collection();
+    let mut span = SpanInput::plain(sans.clone(), 14.0);
+    span.line_height = LineHeight::Absolute(20.0);
+    let text = "Changing paragraph indentation alongside an edit must never reuse stale prefix lines. ".repeat(10);
+    let old_params = BreakParams {
+        max_width: Some(260.0),
+        alignment: Alignment::Start,
+        first_indent: 16.0,
+        hanging_indent: 8.0,
+        ..BreakParams::default()
+    };
+    let mut scratch = EngineScratch::new();
+    let old_shaped = scratch.shape_paragraph(
+        &text, &span, &[], &[], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &fonts,
+    );
+    let old_bp = scratch.break_paragraph(old_shaped, &old_params);
+    assert!(old_bp.lines.len() >= 3);
+
+    let mid = text.len() / 2;
+    let mut next = text.clone();
+    next.insert_str(mid, "Z");
+    let s1 = scratch
+        .try_shape_incremental(
+            &fonts,
+            &IncrementalShapeParams {
+                old_shaped: &old_bp.shaped,
+                old_text: &text,
+                new_text: &next,
+                edit_start: mid,
+                old_edit_end: mid,
+                new_edit_end: mid + 1,
+                default_span: &span,
+                default_style_idx: 0,
+                base_direction: BaseDirection::Ltr,
+                mode: AnalysisMode::default(),
+                line_break: LineBreakConfig::default(),
+                whole_text_is_plain_ascii: true,
+                has_bidi: false,
+                has_brackets_or_explicit: false,
+                verified_faces: None,
+            },
+        )
+        .expect("s1 hit");
+    let diff = IncrementalBreakDiff {
+        diff_start_byte: s1.diff_start_byte,
+        diff_end_old_byte: s1.diff_end_old_byte,
+        diff_end_new_byte: s1.diff_end_new_byte,
+        byte_delta: s1.byte_delta,
+        cluster_delta: s1.cluster_delta,
+        run_delta: s1.run_delta,
+    };
+
+    let mut target = BrokenParagraph::empty();
+    let bad_first = BreakParams { first_indent: 0.0, ..old_params };
+    assert!(
+        rebreak_incremental_from(&old_bp, &mut target, &s1.shaped, diff, &bad_first, None, &mut scratch.breaker_scratch).is_none(),
+        "mismatched first_indent must reject incremental Stage-2",
+    );
+    let bad_hang = BreakParams { hanging_indent: 24.0, ..old_params };
+    assert!(
+        rebreak_incremental_from(&old_bp, &mut target, &s1.shaped, diff, &bad_hang, None, &mut scratch.breaker_scratch).is_none(),
+        "mismatched hanging_indent must reject incremental Stage-2",
+    );
+}
