@@ -244,27 +244,135 @@ fn peek_after(text: &str, mut from: usize, base_lb: Lb, opts: LineBreakOptions) 
 }
 
 #[inline]
-const fn is_break_normal(right: char, ja_zh: bool) -> bool {
-    ja_zh && matches!(right, '\u{301C}' | '\u{30A0}')
+const fn is_tailored_ns(ch: char, opts: LineBreakOptions) -> bool {
+    match opts.strictness {
+        LineBreakStrictness::Normal => opts.ja_zh && matches!(ch, '\u{301C}' | '\u{30A0}'),
+        LineBreakStrictness::Loose => {
+            matches!(
+                ch,
+                '\u{3005}' | '\u{303B}' | '\u{309D}' | '\u{309E}' | '\u{30FD}' | '\u{30FE}'
+            ) || (opts.ja_zh
+                && matches!(
+                    ch,
+                    '\u{301C}'
+                        | '\u{30A0}'
+                        | '\u{30FB}'
+                        | '\u{FF1A}'
+                        | '\u{FF1B}'
+                        | '\u{FF65}'
+                        | '\u{203C}'
+                        | '\u{2047}'..='\u{2049}'
+                ))
+        }
+        LineBreakStrictness::Strict | LineBreakStrictness::Anywhere => false,
+    }
 }
 
+/// Returns `true` when CSS Text 3 `Normal` or `Loose` relaxes a UAX #14 prohibition for
+/// `(st.prev, right)` and no higher-precedence non-relaxed `LB12..LB22` rule forbids breaking.
+/// Returning `false` falls through to base UAX #14 so non-relaxed prohibitions and non-CJK
+/// (`ja_zh == false`) breaks such as `LB18` and `LB31` are preserved.
 #[inline]
-const fn is_break_loose(left: Tok, right: Tok, ja_zh: bool) -> Option<bool> {
+fn allows_css_tailored_break(
+    st: &RuleState,
+    right: Tok,
+    text: &str,
+    after_right: usize,
+    opts: LineBreakOptions,
+) -> bool {
+    let left = st.prev;
     let l = left.lb;
     let r = right.lb;
-    Some(match (r, right.ch as u32, l, left.ch as u32) {
-        (_, 0x2010 | 0x2013, Lb::ID, _) => true,
-        (Lb::NS, 0x301C | 0x30A0, _, _) => ja_zh,
-        (Lb::NS, 0x3005 | 0x303B | 0x309D | 0x309E | 0x30FD | 0x30FE, _, _) => true,
-        (Lb::NS, 0x30FB | 0xFF1A | 0xFF1B | 0xFF65 | 0x203C | 0x2047..=0x2049, _, _) => ja_zh,
-        (Lb::IN, _, Lb::IN, _) => true,
-        (Lb::EX, 0xFF01 | 0xFF1F, _, _) => ja_zh,
-        (Lb::PO, _, _, _) if right.is_ea => ja_zh,
-        (Lb::PO, 0x00B0 | 0x2030 | 0x2032 | 0x2033 | 0x2035 | 0x2103 | 0x2109, _, _) => ja_zh,
-        (_, _, Lb::PR, _) if left.is_ea => ja_zh,
-        (_, _, Lb::PR, 0x00A4 | 0x00B1 | 0x20AC | 0x2116) => ja_zh,
-        _ => return None,
-    })
+    let loose = opts.strictness == LineBreakStrictness::Loose;
+    let relax_ns = r == Lb::NS && is_tailored_ns(right.ch, opts);
+    let relax_hh = loose && l == Lb::ID && matches!(right.ch, '\u{2010}' | '\u{2013}');
+    let relax_in = loose && l == Lb::IN && r == Lb::IN;
+    let relax_ex = loose && opts.ja_zh && r == Lb::EX && matches!(right.ch, '\u{FF01}' | '\u{FF1F}');
+    let relax_po = loose
+        && opts.ja_zh
+        && r == Lb::PO
+        && (right.is_ea
+            || matches!(
+                right.ch,
+                '\u{00B0}' | '\u{2030}' | '\u{2032}' | '\u{2033}' | '\u{2035}' | '\u{2103}'
+                    | '\u{2109}'
+            ));
+    let relax_pr = loose
+        && opts.ja_zh
+        && l == Lb::PR
+        && (left.is_ea || matches!(left.ch, '\u{00A4}' | '\u{00B1}' | '\u{20AC}' | '\u{2116}'));
+
+    if !(relax_ns || relax_hh || relax_in || relax_ex || relax_po || relax_pr) {
+        return false;
+    }
+
+    // LB12 (GL ×), LB12a ([^SP BA HY HH] × GL), LB13 (× [CL CP EX SY], except tailored EX).
+    if l == Lb::GL
+        || (r == Lb::GL && !matches!(l, Lb::SP | Lb::BA | Lb::HY | Lb::HH))
+        || matches!(r, Lb::CL | Lb::CP | Lb::SY)
+        || (r == Lb::EX && !relax_ex)
+    {
+        return false;
+    }
+    // LB14 (OP SP* ×) and LB15a (QU_Pi SP* ×).
+    if l == Lb::OP
+        || st.lb15a_qu
+        || (l == Lb::SP && matches!(st.sp_run, SpRun::Op | SpRun::QuPi))
+    {
+        return false;
+    }
+    // LB15b (× SP* QU_Pf before closing/break/space context).
+    if r == Lb::QU && right.is_pf {
+        let n1 = peek_after(text, after_right, r, opts).map(|(t, _)| t.lb);
+        if is_lb15b_follow(n1) {
+            return false;
+        }
+    }
+    // LB15c / LB15d (× IS; defer SP ÷ IS NU to base UAX #14).
+    if r == Lb::IS {
+        return false;
+    }
+    // LB16 ((CL | CP) SP* × NS, except tailored NS) and LB17 (B2 SP* × B2).
+    if (!relax_ns
+        && r == Lb::NS
+        && (matches!(l, Lb::CL | Lb::CP) || (l == Lb::SP && st.sp_run == SpRun::ClCp)))
+        || (r == Lb::B2 && (l == Lb::B2 || (l == Lb::SP && st.sp_run == SpRun::B2)))
+    {
+        return false;
+    }
+    // LB18 (SP ÷).
+    if l == Lb::SP {
+        return true;
+    }
+    // LB19 & LB19a (QU).
+    if (r == Lb::QU && !right.is_pi) || (l == Lb::QU && !left.is_pf) {
+        return false;
+    }
+    if r == Lb::QU
+        && (!left.is_ea
+            || peek_after(text, after_right, r, opts).is_none_or(|(t, _)| !t.is_ea))
+    {
+        return false;
+    }
+    if l == Lb::QU && (!right.is_ea || st.prev2.is_none_or(|p| !p.is_ea)) {
+        return false;
+    }
+    // LB20 (÷ CB, CB ÷).
+    if l == Lb::CB || r == Lb::CB {
+        return true;
+    }
+    // LB21 (× [BA HH HY NS], BB ×, except tailored HH/NS), LB21a (HL (HY|HH) × [^HL]),
+    // LB22 (× IN, except tailored IN ÷ IN).
+    if matches!(r, Lb::BA | Lb::HY)
+        || (r == Lb::HH && !relax_hh)
+        || (r == Lb::NS && !relax_ns)
+        || l == Lb::BB
+        || (st.hl_hy && r != Lb::HL)
+        || (r == Lb::IN && !relax_in)
+    {
+        return false;
+    }
+    true
 }
 
 #[inline]
@@ -512,14 +620,12 @@ impl Iterator for LineBreakBoundaries<'_> {
                             && right.is_keep_all)
                     {
                         false // LB8a (ZWJ ×), non-tailorable LB11 (WJ), or CSS keep-all
-                    } else if o.strictness == LineBreakStrictness::Normal
-                        && is_break_normal(ch, o.ja_zh)
+                    } else if matches!(
+                        o.strictness,
+                        LineBreakStrictness::Normal | LineBreakStrictness::Loose
+                    ) && allows_css_tailored_break(state, right, s, after, o)
                     {
                         true
-                    } else if o.strictness == LineBreakStrictness::Loose
-                        && let Some(brk) = is_break_loose(state.prev, right, o.ja_zh)
-                    {
-                        brk
                     } else {
                         match pair_cell(left_lb, right.lb) {
                             0 => true,

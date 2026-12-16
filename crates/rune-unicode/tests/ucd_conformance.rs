@@ -658,3 +658,71 @@ fn official_property_parity_all_scalars() {
     }
     println!("UCD property parity: {checked} scalars + {scx_count} ScriptExtensions passed");
 }
+
+#[test]
+fn css_normal_and_loose_respect_uax14_non_tailorable_rules_and_non_cjk_fallthrough() {
+    fn seg(s: &str, strictness: LineBreakStrictness, ja_zh: bool) -> Vec<&str> {
+        let bs: Vec<usize> = line_break_boundaries(
+            s,
+            LineBreakOptions {
+                strictness,
+                word_option: LineBreakWordOption::Normal,
+                ja_zh,
+            },
+        )
+        .collect();
+        bs.windows(2).map(|w| &s[w[0]..w[1]]).collect()
+    }
+
+    // Wave dash (U+301C) tailored in Normal and Loose when ja_zh must still obey LB14 and LB12.
+    for mode in [LineBreakStrictness::Normal, LineBreakStrictness::Loose] {
+        assert_eq!(seg("「〜」", mode, true), vec!["「〜」"], "{mode:?}");
+        assert_eq!(seg("( 〜)", mode, true), vec!["( 〜)"], "{mode:?}");
+        assert_eq!(seg("\u{00A0}〜", mode, true), vec!["\u{00A0}〜"], "{mode:?}");
+    }
+
+    // Iteration mark (U+3005) tailored unconditionally in Loose must still obey LB14, LB12, LB15a.
+    for ja_zh in [false, true] {
+        assert_eq!(seg("「々」", LineBreakStrictness::Loose, ja_zh), vec!["「々」"], "ja_zh={ja_zh}");
+        assert_eq!(seg("( 々)", LineBreakStrictness::Loose, ja_zh), vec!["( 々)"], "ja_zh={ja_zh}");
+        assert_eq!(
+            seg("\u{00A0}々", LineBreakStrictness::Loose, ja_zh),
+            vec!["\u{00A0}々"],
+            "ja_zh={ja_zh}"
+        );
+        assert_eq!(
+            seg("\u{201C} 々\u{201D}", LineBreakStrictness::Loose, ja_zh),
+            vec!["\u{201C} 々\u{201D}"],
+            "ja_zh={ja_zh}"
+        );
+    }
+
+    // Tailored EX (U+FF01) and PO (U+2103) in Loose still obey LB14 (OP ×).
+    assert_eq!(seg("「！」", LineBreakStrictness::Loose, true), vec!["「！」"]);
+    assert_eq!(seg("「℃」", LineBreakStrictness::Loose, true), vec!["「℃」"]);
+    // Tailored EX/PO still relax where no higher-precedence non-relaxed rule forbids breaking.
+    assert_eq!(seg("a ！", LineBreakStrictness::Loose, true), vec!["a ", "！"]);
+    assert_eq!(seg("100℃", LineBreakStrictness::Loose, true), vec!["100", "℃"]);
+    assert_eq!(seg("100℃", LineBreakStrictness::Loose, false), vec!["100℃"]);
+
+    // Tailored PR in Loose still obeys LB12a, LB13, LB15b, LB15d, LB19/LB19a, LB21, and LB22.
+    assert_eq!(seg("€)", LineBreakStrictness::Loose, true), vec!["€)"]);
+    assert_eq!(seg("￥」", LineBreakStrictness::Loose, true), vec!["￥」"]);
+    assert_eq!(seg("€,", LineBreakStrictness::Loose, true), vec!["€,"]);
+    assert_eq!(seg("€\u{00A0}", LineBreakStrictness::Loose, true), vec!["€\u{00A0}"]);
+    assert_eq!(seg("€\u{201D}", LineBreakStrictness::Loose, true), vec!["€\u{201D}"]);
+    assert_eq!(seg("€\u{201C}文", LineBreakStrictness::Loose, true), vec!["€\u{201C}文"]);
+    assert_eq!(seg("￥\u{201D}文", LineBreakStrictness::Loose, true), vec!["￥\u{201D}", "文"]);
+    assert_eq!(seg("€-", LineBreakStrictness::Loose, true), vec!["€-"]);
+    assert_eq!(seg("￥…", LineBreakStrictness::Loose, true), vec!["￥…"]);
+    // Tailored NS/PR/PO also obey LB21a (HL (HY|HH) × [^HL]) and LB19a (QU × [^EA]).
+    assert_eq!(seg("\u{05D0}-々", LineBreakStrictness::Loose, false), vec!["\u{05D0}-々"]);
+    assert_eq!(seg("文\u{201D}℃", LineBreakStrictness::Loose, true), vec!["文\u{201D}℃"]);
+
+    // Non-CJK (ja_zh == false) falls through to base UAX #14 instead of suppressing LB18/LB31.
+    assert_eq!(seg("a 〜", LineBreakStrictness::Normal, false), vec!["a ", "〜"]);
+    assert_eq!(seg("a 〜", LineBreakStrictness::Loose, false), vec!["a ", "〜"]);
+    assert_eq!(seg("100 ℃", LineBreakStrictness::Loose, false), vec!["100 ", "℃"]);
+    assert_eq!(seg("€—", LineBreakStrictness::Loose, false), vec!["€", "—"]);
+    assert_eq!(seg("€€", LineBreakStrictness::Loose, false), vec!["€", "€"]);
+}
