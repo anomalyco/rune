@@ -40,7 +40,7 @@ pub struct RunePin {
 impl RunePin {
     pub fn new(rev: &str, required_patches: &[String]) -> Self {
         let mut patches = required_patches.to_vec();
-        patches.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut patches, |a, b| a < b);
         patches.dedup();
         Self {
             rev: rev.to_string(),

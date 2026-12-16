@@ -437,7 +437,7 @@ fn normalize_rev(rev: &str) -> Result<String, CliError> {
 }
 
 fn sorted_patches(mut patches: Vec<String>) -> Vec<String> {
-    patches.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut patches, |a, b| a < b);
     patches.dedup();
     patches
 }

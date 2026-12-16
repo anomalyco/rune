@@ -372,7 +372,7 @@ pub fn prune_workspace_manifest(ws_toml: &str, staged_dirs: &[String]) -> Result
             .filter(|d| !excluded.contains(*d) && patterns.iter().any(|pat| glob::matches(d, pat)))
             .cloned()
             .collect();
-        kept.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut kept, |a, b| a < b);
         kept.dedup();
 
         updates.push((key, Value::Array(kept.into_iter().map(Value::String).collect())));

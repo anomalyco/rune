@@ -133,7 +133,7 @@ fn collect_nested_package_prefixes<'a>(
             }
         }
     }
-    nested.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut nested, |a, b| a < b);
     let mut prev: Option<&str> = None;
     nested.retain(|&candidate| {
         if prev.is_some_and(|p| candidate.starts_with(p)) {
@@ -166,7 +166,7 @@ pub fn classify_change(
     if !diff.added.is_empty() || !diff.removed.is_empty() {
         let mut names = diff.added;
         names.extend(diff.removed);
-        names.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut names, |a, b| a < b);
         return Some(ChangeDecision::Restart {
             reason: format!("files added/removed: {}", Joined(names.as_slice(), ", ")),
         });

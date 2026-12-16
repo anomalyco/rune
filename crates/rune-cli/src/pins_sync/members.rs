@@ -196,7 +196,7 @@ fn expand_member_dirs(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, CliErr
         }
         dirs = next;
     }
-    dirs.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut dirs, |a, b| a < b);
     dirs.dedup();
     Ok(dirs)
 }
@@ -257,6 +257,6 @@ fn child_dirs(dir: &Path) -> Result<Vec<PathBuf>, CliError> {
             children.push(entry.path());
         }
     }
-    children.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
     Ok(children)
 }

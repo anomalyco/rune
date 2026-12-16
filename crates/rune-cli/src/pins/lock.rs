@@ -219,7 +219,7 @@ pub(crate) fn find_unused_patch_leaks(
             .filter(|v| !v.is_empty())
             .map(ToString::to_string)
             .collect();
-        registry_versions.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut registry_versions, |a, b| a < b);
         registry_versions.dedup();
         if !registry_versions.is_empty() {
             leaks.push(UnusedPatchLeak {
@@ -327,7 +327,7 @@ pub(super) fn check_lock(
                 .to_string(),
         );
         for (commit, names) in &mut commits {
-            names.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(names, |a, b| a < b);
             problems.push(format!("  {commit}: {}", Csv(names.as_slice())));
         }
     }
