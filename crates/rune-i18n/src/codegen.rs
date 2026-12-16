@@ -13,30 +13,73 @@
 //! is the source: its keys are the catalog's keys. A base whose source has `base.one` and
 //! `base.other` is a plural, and every locale's `base.<category>` messages join the catalog.
 
+#![forbid(unsafe_code)]
+
+mod pseudo;
+mod sha256;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::{fs, io};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::PluralCategory;
+pub use pseudo::{Pseudo, PseudoMode};
 
-/// Reads the catalogs in `dir` and writes `i18n.rs` to `out_dir`, with each locale's text blob
-/// and span table beside it in `out_dir/i18n/`. Include the result with
+/// Build-time options for [`generate_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Keep only the source locale embedded while loading other locales at run time. `None`
+    /// auto-detects browser `wasm32-unknown-unknown` (matching [`generate`]).
+    pub later: Option<bool>,
+    /// Validate every catalog message as ICU MessageFormat at build time.
+    pub icu: bool,
+    /// Derive pseudo-locales (`en-XA`, `ar-XB`) from the source locale at build time.
+    pub pseudo: Option<Pseudo>,
+}
+
+impl Options {
+    /// Default options matching [`generate`]: browser-only lazy loading, no ICU validation, and no
+    /// derived pseudo-locales.
+    pub const fn new() -> Self {
+        Self {
+            later: None,
+            icu: false,
+            pseudo: None,
+        }
+    }
+
+    /// Explicitly overrides whether non-source locales are emitted as lazy runtime blobs.
+    pub const fn with_later(mut self, later: bool) -> Self {
+        self.later = Some(later);
+        self
+    }
+
+    /// Enables or disables build-time ICU MessageFormat validation for all catalog messages.
+    pub const fn with_icu(mut self, icu: bool) -> Self {
+        self.icu = icu;
+        self
+    }
+
+    /// Configures build-time derived pseudo-locales (`en-XA`, `ar-XB`).
+    pub const fn with_pseudo(mut self, pseudo: Pseudo) -> Self {
+        self.pseudo = Some(pseudo);
+        self
+    }
+}
+
+/// Reads the catalogs in `dir` and writes `i18n.rs` to `out_dir`, with each locale's text blob,
+/// span table, and `manifest.json` beside it in `out_dir/i18n/`. Include the result with
 /// `include!(concat!(env!("OUT_DIR"), "/i18n.rs"))`; it defines `KEYS`, `PLURALS` and `CATALOG`.
 /// Prints `cargo:rerun-if-changed` for `dir`, so a new or edited catalog rebuilds.
 ///
 /// A web build keeps the source locale's messages in its module and loads the one a page shows
-/// at run time (`Catalog::load_json`), as [`generate_later`] does for any target.
+/// at run time (`Messages::later_web` / `LocaleLoader` / `Catalog::load_json`), as
+/// [`generate_later`] does for any target.
 pub fn generate(dir: &Path, out_dir: &Path) -> io::Result<()> {
-    let arch = std::env::var_os("CARGO_CFG_TARGET_ARCH");
-    let os = std::env::var_os("CARGO_CFG_TARGET_OS");
-    write(
-        dir,
-        out_dir,
-        is_browser_target(arch.as_deref(), os.as_deref()),
-    )
+    generate_with(dir, out_dir, Options::default())
 }
 
 /// Returns `true` only for browser WebAssembly (`wasm32-unknown-unknown`), excluding WASI and
@@ -46,14 +89,25 @@ fn is_browser_target(arch: Option<&std::ffi::OsStr>, os: Option<&std::ffi::OsStr
 }
 
 /// As [`generate`], with only the source locale's messages in the program: every other locale
-/// comes at run time, from its blob in `out_dir/i18n/` (`<id>.txt` and `<id>.spans`, which the
-/// app ships as files: `Catalog::load_blob`) or from JSON (`Catalog::load_json`). For an app
-/// whose exe should not carry every language.
+/// comes at run time, from its blob in `out_dir/i18n/` (`<id>.txt` and `<id>.spans`, or hashed
+/// web assets listed in `out_dir/i18n/manifest.json`) or from JSON (`Catalog::load_json`). For an
+/// app whose exe should not carry every language.
 pub fn generate_later(dir: &Path, out_dir: &Path) -> io::Result<()> {
-    write(dir, out_dir, true)
+    generate_with(dir, out_dir, Options::new().with_later(true))
 }
 
-fn write(dir: &Path, out_dir: &Path, later: bool) -> io::Result<()> {
+/// As [`generate`], configured by [`Options`] (lazy runtime blobs, build-time ICU MessageFormat
+/// validation, and derived `en-XA` / `ar-XB` pseudo-locales).
+pub fn generate_with(dir: &Path, out_dir: &Path, options: Options) -> io::Result<()> {
+    let later = options.later.unwrap_or_else(|| {
+        let arch = std::env::var_os("CARGO_CFG_TARGET_ARCH");
+        let os = std::env::var_os("CARGO_CFG_TARGET_OS");
+        is_browser_target(arch.as_deref(), os.as_deref())
+    });
+    write(dir, out_dir, later, options)
+}
+
+fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Result<()> {
     println!("cargo:rerun-if-changed={}", dir.display());
     let manifest = read_json(&dir.join("locales.json"))?;
     let layers: Vec<&str> = manifest["layers"]
@@ -62,9 +116,9 @@ fn write(dir: &Path, out_dir: &Path, later: bool) -> io::Result<()> {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let locales = locales(&manifest)?;
+    let mut locales = locales(&manifest)?;
 
-    let messages: Vec<BTreeMap<String, String>> = locales
+    let mut messages: Vec<BTreeMap<String, String>> = locales
         .iter()
         .map(|locale| {
             let mut merged = BTreeMap::new();
@@ -87,20 +141,69 @@ fn write(dir: &Path, out_dir: &Path, later: bool) -> io::Result<()> {
         })
         .collect::<io::Result<_>>()?;
 
-    let source = &messages[0];
-    let mut one_key = String::new();
-    let mut plurals: Vec<&str> = source
-        .keys()
-        .filter_map(|key| key.strip_suffix(".other"))
-        .filter(|base| {
-            one_key.clear();
-            one_key.push_str(*base);
-            one_key.push_str(".one");
-            source.contains_key(one_key.as_str())
-        })
-        .collect();
-    plurals.sort_unstable();
-    let mut keys: BTreeSet<&str> = source.keys().map(String::as_str).collect();
+    if options.icu {
+        for (locale, map) in locales.iter().zip(&messages) {
+            for (key, text) in map {
+                if let Err(err) = crate::icu::validate_icu(text) {
+                    return Err(invalid(format!("{}.{key}: {err}", locale.id)));
+                }
+            }
+        }
+    }
+
+    let plural_owned: Vec<String> = {
+        let source = &messages[0];
+        let mut one_key = String::new();
+        let mut bases: Vec<String> = source
+            .keys()
+            .filter_map(|key| key.strip_suffix(".other"))
+            .filter(|base| {
+                one_key.clear();
+                one_key.push_str(*base);
+                one_key.push_str(".one");
+                source.contains_key(one_key.as_str())
+            })
+            .map(str::to_owned)
+            .collect();
+        bases.sort_unstable();
+        bases
+    };
+    let plurals: Vec<&str> = plural_owned.iter().map(String::as_str).collect();
+
+    if let Some(pseudo) = options.pseudo
+        && pseudo.is_active()
+    {
+        if pseudo.en_xa
+            && !locales
+                .iter()
+                .any(|l| l.id.eq_ignore_ascii_case("en-XA") || l.tag.eq_ignore_ascii_case("en-XA"))
+        {
+            let derived = pseudo::derive_en_xa(&messages[0]);
+            locales.push(Locale {
+                id: "en-XA".to_owned(),
+                tag: "en-XA".to_owned(),
+                label: "Pseudo (en-XA)".to_owned(),
+                rtl: false,
+            });
+            messages.push(derived);
+        }
+        if pseudo.ar_xb
+            && !locales
+                .iter()
+                .any(|l| l.id.eq_ignore_ascii_case("ar-XB") || l.tag.eq_ignore_ascii_case("ar-XB"))
+        {
+            let derived = pseudo::derive_ar_xb(&messages[0], &plurals);
+            locales.push(Locale {
+                id: "ar-XB".to_owned(),
+                tag: "ar-XB".to_owned(),
+                label: "Pseudo RTL (ar-XB)".to_owned(),
+                rtl: true,
+            });
+            messages.push(derived);
+        }
+    }
+
+    let mut keys: BTreeSet<&str> = messages[0].keys().map(String::as_str).collect();
     for locale in &messages {
         keys.extend(locale.keys().map(String::as_str).filter(|key| {
             key.rsplit_once('.').is_some_and(|(base, category)| {
@@ -115,6 +218,8 @@ fn write(dir: &Path, out_dir: &Path, later: bool) -> io::Result<()> {
         crate::catalog::fallback_parents(locales.iter().map(|locale| locale.tag.as_str()));
     let blobs = out_dir.join("i18n");
     fs::create_dir_all(&blobs)?;
+
+    let mut assets: Vec<LocaleAssets> = Vec::with_capacity(locales.len());
     for (index, (locale, map)) in locales.iter().zip(&messages).enumerate() {
         // A right-to-left locale's missing message is isolated with LRI/PDI only when the
         // resolved ancestor in its BCP 47 parent chain is left-to-right, so an untranslated
@@ -134,12 +239,26 @@ fn write(dir: &Path, out_dir: &Path, later: bool) -> io::Result<()> {
                 |anc, k| messages[anc].get(k).map(String::as_str),
             )
         });
-        fs::write(blobs.join([locale.id.as_str(), ".txt"].concat()), text)?;
-        fs::write(blobs.join([locale.id.as_str(), ".spans"].concat()), spans)?;
+        let txt_file = [locale.id.as_str(), ".txt"].concat();
+        let spans_file = [locale.id.as_str(), ".spans"].concat();
+        let txt_hash = sha256::sha256_16(text.as_bytes());
+        let spans_hash = sha256::sha256_16(&spans);
+        fs::write(blobs.join(&txt_file), &text)?;
+        fs::write(blobs.join(&spans_file), &spans)?;
+        assets.push(LocaleAssets {
+            txt_asset: format!("i18n/{}.{txt_hash}.txt", locale.id),
+            spans_asset: format!("i18n/{}.{spans_hash}.spans", locale.id),
+            txt_file,
+            spans_file,
+            txt_hash,
+            spans_hash,
+        });
     }
+
+    write_manifest(&blobs.join("manifest.json"), &locales, &assets, later)?;
     fs::write(
         out_dir.join("i18n.rs"),
-        source_file(&keys, &plurals, &locales, later),
+        source_file(&keys, &plurals, &locales, &assets, later),
     )
 }
 
@@ -148,6 +267,53 @@ struct Locale {
     tag: String,
     label: String,
     rtl: bool,
+}
+
+struct LocaleAssets {
+    txt_file: String,
+    txt_asset: String,
+    txt_hash: String,
+    spans_file: String,
+    spans_asset: String,
+    spans_hash: String,
+}
+
+fn write_manifest(
+    path: &Path,
+    locales: &[Locale],
+    assets: &[LocaleAssets],
+    later: bool,
+) -> io::Result<()> {
+    let entries: Vec<Value> = locales
+        .iter()
+        .zip(assets)
+        .enumerate()
+        .map(|(i, (locale, asset))| {
+            json!({
+                "id": locale.id,
+                "tag": locale.tag,
+                "embedded": !(later && i > 0),
+                "txt": {
+                    "file": asset.txt_file,
+                    "asset": asset.txt_asset,
+                    "sha256_16": asset.txt_hash,
+                },
+                "spans": {
+                    "file": asset.spans_file,
+                    "asset": asset.spans_asset,
+                    "sha256_16": asset.spans_hash,
+                },
+            })
+        })
+        .collect();
+    let doc = json!({
+        "version": 1,
+        "later": later,
+        "locales": entries,
+    });
+    let mut rendered = serde_json::to_string_pretty(&doc).map_err(|e| invalid(e.to_string()))?;
+    rendered.push('\n');
+    fs::write(path, rendered)
 }
 
 fn locales(manifest: &Value) -> io::Result<Vec<Locale>> {
@@ -179,9 +345,15 @@ fn locales(manifest: &Value) -> io::Result<Vec<Locale>> {
 
 /// Writes to a `String` can't fail, so each `write!` ends in `.ok()` instead of an `expect` that
 /// would keep a panic path for an error that never comes.
-fn source_file(keys: &[&str], plurals: &[&str], locales: &[Locale], later: bool) -> String {
+fn source_file(
+    keys: &[&str],
+    plurals: &[&str],
+    locales: &[Locale],
+    assets: &[LocaleAssets],
+    later: bool,
+) -> String {
     let mut out =
-        String::with_capacity(512 + keys.len() * 32 + plurals.len() * 64 + locales.len() * 192);
+        String::with_capacity(512 + keys.len() * 32 + plurals.len() * 64 + locales.len() * 224);
     out.push_str(
         "// Generated by rune_i18n::codegen. Do not edit.\n\npub const KEYS: &[&str] = &[\n",
     );
@@ -230,9 +402,14 @@ fn source_file(keys: &[&str], plurals: &[&str], locales: &[Locale], later: bool)
         locales.len()
     )
     .ok();
-    for (i, locale) in locales.iter().enumerate() {
+    for (i, (locale, asset)) in locales.iter().zip(assets).enumerate() {
         if later && i > 0 {
-            out.push_str("    ::rune_i18n::Messages::later(),\n");
+            writeln!(
+                out,
+                "    ::rune_i18n::Messages::later_web({:?}, {:?}),",
+                asset.txt_asset, asset.spans_asset
+            )
+            .ok();
             continue;
         }
         writeln!(
