@@ -165,6 +165,16 @@ impl<'a> HlslWriter<'a> {
 
         // Top-level constants (topological order so chained consts compile in FXC)
         for c in topo_sorted_consts(&self.module.ast.consts) {
+            if let Some((elem_ty, len, rhs)) = self.try_format_array_init(c.ty.as_ref(), Some(&c.init)) {
+                writeln!(self.out, "static const {elem_ty} {}[{len}] = {rhs};", c.name).ok();
+                continue;
+            }
+            if self.is_array_decl(c.ty.as_ref(), Some(&c.init)) {
+                return Err(WgslError::msg(format!(
+                    "HLSL: cannot determine constant length for array '{}'",
+                    c.name
+                )));
+            }
             let ty_str = c
                 .ty
                 .as_ref()
@@ -213,10 +223,10 @@ impl<'a> HlslWriter<'a> {
         // Bound globals matching `Dx12PipelineLayout` register cursors
         self.write_globals()?;
 
-        // Functions (helpers then entry points)
-        for f in &self.module.ast.functions {
-            if entry_stage(&f.attrs).is_none() && self.reachable.includes_fn(&f.name) {
-                self.write_function(f, None);
+        // Functions (helpers in topological callee-first order, then entry points)
+        for f in topo_sorted_helpers(&self.module.ast.functions) {
+            if self.reachable.includes_fn(&f.name) {
+                self.write_function(f, None)?;
             }
         }
         for f in &self.module.ast.functions {
@@ -224,13 +234,13 @@ impl<'a> HlslWriter<'a> {
                 if self.opts.entry_point.as_deref().is_some_and(|n| n != f.name) {
                     continue;
                 }
-                self.write_function(f, Some(stage));
+                self.write_function(f, Some(stage))?;
             }
         }
         Ok(())
     }
 
-    fn write_function(&mut self, f: &FnDecl, stage: Option<WgslStage>) {
+    fn write_function(&mut self, f: &FnDecl, stage: Option<WgslStage>) -> Result<(), WgslError> {
         self.locals.clear();
         self.local_array_elems.clear();
         self.local_renames.clear();
@@ -290,9 +300,10 @@ impl<'a> HlslWriter<'a> {
         }
         writeln!(self.out, "){ret_sem} {{").ok();
         for stmt in &f.body {
-            self.write_stmt(stmt, 1);
+            self.write_stmt(stmt, 1)?;
         }
         self.out.push_str("}\n\n");
+        Ok(())
     }
 
     fn alloc_local_ident(&mut self, name: &str) -> String {
@@ -323,107 +334,44 @@ impl<'a> HlslWriter<'a> {
         self.local_renames.get(name).cloned().unwrap_or_else(|| hlsl_ident(name))
     }
 
-    fn write_scoped_stmts(&mut self, stmts: &[Stmt], indent: usize) {
+    fn write_scoped_stmts(&mut self, stmts: &[Stmt], indent: usize) -> Result<(), WgslError> {
         let saved_locals = self.locals.clone();
         let saved_arrays = self.local_array_elems.clone();
         let saved_renames = self.local_renames.clone();
         for s in stmts {
-            self.write_stmt(s, indent);
+            self.write_stmt(s, indent)?;
         }
         self.locals = saved_locals;
         self.local_array_elems = saved_arrays;
         self.local_renames = saved_renames;
+        Ok(())
     }
 
-    fn write_stmt(&mut self, stmt: &Stmt, indent: usize) {
+    fn write_stmt(&mut self, stmt: &Stmt, indent: usize) -> Result<(), WgslError> {
         let pad = "    ".repeat(indent);
         match stmt {
             Stmt::Block(stmts) => {
                 writeln!(self.out, "{pad}{{").ok();
-                self.write_scoped_stmts(stmts, indent + 1);
+                self.write_scoped_stmts(stmts, indent + 1)?;
                 writeln!(self.out, "{pad}}}").ok();
             }
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
-                if let Expr::Call { callee, template_args, args } = init
-                    && callee == "array"
-                {
-                    let elem_ty = match template_args.first() {
-                        Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
-                        _ => args
-                            .first()
-                            .map(|e| self.infer_hlsl_expr_type(e))
-                            .unwrap_or_else(|| "float".to_owned()),
-                    };
-                    let elems: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
-                    let decl_name = self.alloc_local_ident(name);
-                    self.locals.remove(name);
-                    self.local_array_elems.insert(name.clone(), elem_ty.clone());
-                    writeln!(
-                        self.out,
-                        "{pad}const {elem_ty} {decl_name}[{}] = {{ {} }};",
-                        elems.len(),
-                        elems.join(", ")
-                    )
-                    .ok();
-                    return;
-                }
-                let ty_str = ty
-                    .as_ref()
-                    .map(|t| self.hlsl_type_expr(t))
-                    .unwrap_or_else(|| self.infer_hlsl_expr_type(init));
-                let rhs = self.emit_expr(init);
-                let decl_name = self.alloc_local_ident(name);
-                self.local_array_elems.remove(name);
-                self.locals.insert(name.clone(), ty_str.clone());
-                writeln!(self.out, "{pad}const {ty_str} {decl_name} = {rhs};").ok();
+                let decl = self.format_local_decl(name, ty.as_ref(), Some(init), true, "float")?;
+                writeln!(self.out, "{pad}{decl};").ok();
             }
             Stmt::Var { name, ty, init, .. } => {
-                if let Some(Expr::Call { callee, template_args, args }) = init
-                    && callee == "array"
-                {
-                    let elem_ty = match template_args.first() {
-                        Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
-                        _ => args
-                            .first()
-                            .map(|e| self.infer_hlsl_expr_type(e))
-                            .unwrap_or_else(|| "float".to_owned()),
-                    };
-                    let elems: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
-                    let decl_name = self.alloc_local_ident(name);
-                    self.locals.remove(name);
-                    self.local_array_elems.insert(name.clone(), elem_ty.clone());
-                    writeln!(
-                        self.out,
-                        "{pad}{elem_ty} {decl_name}[{}] = {{ {} }};",
-                        elems.len(),
-                        elems.join(", ")
-                    )
-                    .ok();
-                    return;
-                }
-                let ty_str = ty
-                    .as_ref()
-                    .map(|t| self.hlsl_type_expr(t))
-                    .or_else(|| init.as_ref().map(|e| self.infer_hlsl_expr_type(e)))
-                    .unwrap_or_else(|| "float".to_owned());
-                let rhs = init.as_ref().map(|e| self.emit_expr(e));
-                let decl_name = self.alloc_local_ident(name);
-                self.local_array_elems.remove(name);
-                self.locals.insert(name.clone(), ty_str.clone());
-                if let Some(rhs) = rhs {
-                    writeln!(self.out, "{pad}{ty_str} {decl_name} = {rhs};").ok();
-                } else {
-                    writeln!(self.out, "{pad}{ty_str} {decl_name} = ({ty_str})0;").ok();
-                }
+                let decl =
+                    self.format_local_decl(name, ty.as_ref(), init.as_ref(), false, "float")?;
+                writeln!(self.out, "{pad}{decl};").ok();
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
                 if let Some(store) = self.try_emit_raw_storage_store(lhs, *op, rhs) {
                     writeln!(self.out, "{pad}{store};").ok();
-                    return;
+                    return Ok(());
                 }
                 if let Some(split) = self.try_emit_split_mat_member_write(lhs, *op, rhs) {
                     writeln!(self.out, "{pad}{split}").ok();
-                    return;
+                    return Ok(());
                 }
                 let stmt_s = self.emit_assign_expr(lhs, *op, rhs);
                 writeln!(self.out, "{pad}{stmt_s};").ok();
@@ -437,7 +385,7 @@ impl<'a> HlslWriter<'a> {
                 let op = if *incr { AssignOp::Add } else { AssignOp::Sub };
                 if let Some(store) = self.try_emit_raw_storage_store(lhs, op, &one) {
                     writeln!(self.out, "{pad}{store};").ok();
-                    return;
+                    return Ok(());
                 }
                 let l = self.emit_expr(lhs);
                 writeln!(self.out, "{pad}{l}{};", if *incr { "++" } else { "--" }).ok();
@@ -454,10 +402,10 @@ impl<'a> HlslWriter<'a> {
             Stmt::If { cond, then_body, else_body, .. } => {
                 let c = self.emit_expr(cond);
                 writeln!(self.out, "{pad}if ({c}) {{").ok();
-                self.write_scoped_stmts(then_body, indent + 1);
+                self.write_scoped_stmts(then_body, indent + 1)?;
                 if let Some(eb) = else_body {
                     writeln!(self.out, "{pad}}} else {{").ok();
-                    self.write_scoped_stmts(eb, indent + 1);
+                    self.write_scoped_stmts(eb, indent + 1)?;
                 }
                 writeln!(self.out, "{pad}}}").ok();
             }
@@ -465,18 +413,18 @@ impl<'a> HlslWriter<'a> {
                 let saved_locals = self.locals.clone();
                 let saved_arrays = self.local_array_elems.clone();
                 let saved_renames = self.local_renames.clone();
-                let init_s = init
-                    .as_deref()
-                    .map(|s| self.inline_simple_stmt(s))
-                    .unwrap_or_default();
+                let init_s = match init.as_deref() {
+                    Some(s) => self.inline_simple_stmt(s)?,
+                    None => String::new(),
+                };
                 let cond_s = cond.as_ref().map(|e| self.emit_expr(e)).unwrap_or_default();
-                let upd_s = update
-                    .as_deref()
-                    .map(|s| self.inline_simple_stmt(s))
-                    .unwrap_or_default();
+                let upd_s = match update.as_deref() {
+                    Some(s) => self.inline_simple_stmt(s)?,
+                    None => String::new(),
+                };
                 writeln!(self.out, "{pad}for ({init_s}; {cond_s}; {upd_s}) {{").ok();
                 self.continuing_stack.push(HlslLoopFrame::Plain);
-                self.write_scoped_stmts(body, indent + 1);
+                self.write_scoped_stmts(body, indent + 1)?;
                 self.continuing_stack.pop();
                 self.locals = saved_locals;
                 self.local_array_elems = saved_arrays;
@@ -487,7 +435,7 @@ impl<'a> HlslWriter<'a> {
                 let c = self.emit_expr(cond);
                 writeln!(self.out, "{pad}while ({c}) {{").ok();
                 self.continuing_stack.push(HlslLoopFrame::Plain);
-                self.write_scoped_stmts(body, indent + 1);
+                self.write_scoped_stmts(body, indent + 1)?;
                 self.continuing_stack.pop();
                 writeln!(self.out, "{pad}}}").ok();
             }
@@ -497,17 +445,17 @@ impl<'a> HlslWriter<'a> {
                     writeln!(self.out, "{pad}    bool _rune_cont = false;").ok();
                     writeln!(self.out, "{pad}    do {{").ok();
                     self.continuing_stack.push(HlslLoopFrame::Continuing);
-                    self.write_scoped_stmts(body, indent + 2);
+                    self.write_scoped_stmts(body, indent + 2)?;
                     self.continuing_stack.pop();
                     writeln!(self.out, "{pad}        _rune_cont = true;").ok();
                     writeln!(self.out, "{pad}    }} while (false);").ok();
                     writeln!(self.out, "{pad}    if (!_rune_cont) {{ break; }}").ok();
                     self.continuing_stack.push(HlslLoopFrame::Plain);
-                    self.write_scoped_stmts(cont, indent + 1);
+                    self.write_scoped_stmts(cont, indent + 1)?;
                     self.continuing_stack.pop();
                 } else {
                     self.continuing_stack.push(HlslLoopFrame::Plain);
-                    self.write_scoped_stmts(body, indent + 1);
+                    self.write_scoped_stmts(body, indent + 1)?;
                     self.continuing_stack.pop();
                 }
                 writeln!(self.out, "{pad}}}").ok();
@@ -531,7 +479,7 @@ impl<'a> HlslWriter<'a> {
                         writeln!(self.out, "{pad}    default:").ok();
                     }
                     writeln!(self.out, "{pad}    {{").ok();
-                    self.write_scoped_stmts(&case.body, indent + 2);
+                    self.write_scoped_stmts(&case.body, indent + 2)?;
                     writeln!(self.out, "{pad}        break;\n{pad}    }}").ok();
                 }
                 writeln!(self.out, "{pad}}}").ok();
@@ -557,37 +505,61 @@ impl<'a> HlslWriter<'a> {
                 writeln!(self.out, "{pad}{s};").ok();
             }
         }
+        Ok(())
     }
 
-    fn inline_simple_stmt(&mut self, stmt: &Stmt) -> String {
+    fn format_local_decl(
+        &mut self,
+        name: &str,
+        ty: Option<&TypeExpr>,
+        init: Option<&Expr>,
+        is_const: bool,
+        default_ty: &str,
+    ) -> Result<String, WgslError> {
+        let kw = if is_const { "const " } else { "" };
+        if let Some((elem_ty, len, rhs)) = self.try_format_array_init(ty, init) {
+            let decl_name = self.alloc_local_ident(name);
+            self.locals.remove(name);
+            let decl = format!("{kw}{elem_ty} {decl_name}[{len}] = {rhs}");
+            self.local_array_elems.insert(name.to_owned(), elem_ty);
+            return Ok(decl);
+        }
+        if self.is_array_decl(ty, init) {
+            return Err(WgslError::msg(format!(
+                "HLSL: cannot determine constant length for array '{name}'"
+            )));
+        }
+        let ty_str = ty
+            .map(|t| self.hlsl_type_expr(t))
+            .or_else(|| init.map(|e| self.infer_hlsl_expr_type(e)))
+            .unwrap_or_else(|| default_ty.to_owned());
+        let rhs = init.map(|e| self.emit_expr(e));
+        let decl_name = self.alloc_local_ident(name);
+        self.local_array_elems.remove(name);
+        self.locals.insert(name.to_owned(), ty_str.clone());
+        Ok(match rhs {
+            Some(rhs) => format!("{kw}{ty_str} {decl_name} = {rhs}"),
+            None => format!("{kw}{ty_str} {decl_name} = ({ty_str})0"),
+        })
+    }
+
+    fn inline_simple_stmt(&mut self, stmt: &Stmt) -> Result<String, WgslError> {
         match stmt {
             Stmt::Var { name, ty, init, .. } => {
-                let ty_str = ty
-                    .as_ref()
-                    .map(|t| self.hlsl_type_expr(t))
-                    .or_else(|| init.as_ref().map(|e| self.infer_hlsl_expr_type(e)))
-                    .unwrap_or_else(|| "uint".to_owned());
-                let rhs = init.as_ref().map(|e| self.emit_expr(e));
-                let decl_name = self.alloc_local_ident(name);
-                self.local_array_elems.remove(name);
-                self.locals.insert(name.clone(), ty_str.clone());
-                if let Some(rhs) = rhs {
-                    format!("{ty_str} {decl_name} = {rhs}")
-                } else {
-                    format!("{ty_str} {decl_name} = ({ty_str})0")
-                }
+                self.format_local_decl(name, ty.as_ref(), init.as_ref(), false, "uint")
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
-                if let Some(store) = self.try_emit_raw_storage_store(lhs, *op, rhs) {
-                    return store;
-                }
-                self.emit_assign_expr(lhs, *op, rhs)
+                Ok(if let Some(store) = self.try_emit_raw_storage_store(lhs, *op, rhs) {
+                    store
+                } else {
+                    self.emit_assign_expr(lhs, *op, rhs)
+                })
             }
             Stmt::IncrDecr { lhs, incr, .. } => {
-                format!("{}{}", self.emit_expr(lhs), if *incr { "++" } else { "--" })
+                Ok(format!("{}{}", self.emit_expr(lhs), if *incr { "++" } else { "--" }))
             }
-            Stmt::Expr(e) => self.emit_expr(e),
-            _ => String::new(),
+            Stmt::Expr(e) => Ok(self.emit_expr(e)),
+            _ => Ok(String::new()),
         }
     }
 
@@ -657,7 +629,7 @@ impl<'a> HlslWriter<'a> {
                 if self.struct_names.contains(callee) {
                     return format!("_ctor_{callee}({})", a.join(", "));
                 }
-                if let Some(hlsl_ty) = self.hlsl_ctor_name(callee, template_args) {
+                if let Some(hlsl_ty) = self.hlsl_ctor_name(callee, template_args, args) {
                     if self.struct_names.contains(&hlsl_ty) {
                         return format!("_ctor_{hlsl_ty}({})", a.join(", "));
                     }

@@ -59,6 +59,120 @@ pub(super) fn collect_space_structs(
     out
 }
 
+pub(super) fn resolve_ptr_type(
+    ctx: &CheckCtx,
+    args: &[TemplateArg],
+    span: Span,
+) -> Result<Type, WgslError> {
+    if !matches!(args.len(), 2 | 3) {
+        return Err(WgslError::at(span, "ptr expects 2 or 3 template arguments"));
+    }
+    let space = match args.first() {
+        Some(TemplateArg::Type(TypeExpr::Named(s))) => match s.as_str() {
+            "function" => AddressSpace::Function,
+            "private" => AddressSpace::Private,
+            "workgroup" => AddressSpace::Workgroup,
+            "uniform" => AddressSpace::Uniform,
+            "storage" => AddressSpace::Storage,
+            other => return Err(WgslError::at(span, format!("invalid ptr address space '{other}'"))),
+        },
+        _ => return Err(WgslError::at(span, "ptr requires an address space")),
+    };
+    let explicit = match args.get(2) {
+        Some(TemplateArg::Type(TypeExpr::Named(a))) if a == "read" => Some(AccessMode::Read),
+        Some(TemplateArg::Type(TypeExpr::Named(a))) if a == "read_write" => {
+            Some(AccessMode::ReadWrite)
+        }
+        Some(_) => return Err(WgslError::at(span, "invalid ptr access mode")),
+        None => None,
+    };
+    let access = match (space, explicit) {
+        (
+            AddressSpace::Function | AddressSpace::Private | AddressSpace::Workgroup,
+            None | Some(AccessMode::ReadWrite),
+        )
+        | (AddressSpace::Storage, Some(AccessMode::ReadWrite)) => AccessMode::ReadWrite,
+        (AddressSpace::Uniform | AddressSpace::Storage, None | Some(AccessMode::Read)) => {
+            AccessMode::Read
+        }
+        _ => return Err(WgslError::at(span, "invalid ptr access mode for address space")),
+    };
+    let Some(TemplateArg::Type(t)) = args.get(1) else {
+        return Err(WgslError::at(span, "ptr requires a pointee type"));
+    };
+    let inner = ctx.resolve_type_with_uniform(t, span, space == AddressSpace::Uniform)?;
+    if matches!(inner, Type::Ptr { .. }) {
+        return Err(WgslError::at(span, "pointer-to-pointer types are not allowed"));
+    }
+    Ok(Type::Ptr { space, inner: Box::new(inner), access })
+}
+
+pub(super) fn check_member_ty(
+    ctx: &CheckCtx,
+    base_ty: &Type,
+    field: &str,
+    span: Span,
+) -> Result<Type, WgslError> {
+    let mut cur = base_ty;
+    while let Type::Ptr { inner, .. } = cur {
+        cur = inner;
+    }
+    match cur {
+        Type::Struct(sn) => {
+            let sl = ctx.structs.get(sn).ok_or_else(|| {
+                WgslError::at(span, format!("unknown struct '{sn}'"))
+            })?;
+            sl.fields
+                .iter()
+                .find(|f| f.name == field)
+                .map(|f| f.ty.clone())
+                .ok_or_else(|| {
+                    WgslError::at(span, format!("unknown field '{field}' on struct '{sn}'"))
+                })
+        }
+        Type::Vec(vec_len, s) => {
+            let n = field.len();
+            let valid_xyzw = field.bytes().all(|c| matches!(c, b'x' | b'y' | b'z' | b'w'));
+            let valid_rgba = field.bytes().all(|c| matches!(c, b'r' | b'g' | b'b' | b'a'));
+            if n == 0 || n > 4 || (!valid_xyzw && !valid_rgba) {
+                return Err(WgslError::at(span, format!("invalid vector swizzle '.{field}'")));
+            }
+            for c in field.bytes() {
+                let idx = match c {
+                    b'x' | b'r' => 0u8,
+                    b'y' | b'g' => 1,
+                    b'z' | b'b' => 2,
+                    _ => 3,
+                };
+                if idx >= *vec_len {
+                    return Err(WgslError::at(
+                        span,
+                        format!("swizzle '.{field}' component out of range for vec{vec_len}"),
+                    ));
+                }
+            }
+            Ok(if n == 1 { Type::Scalar(*s) } else { Type::Vec(n as u8, *s) })
+        }
+        other => Err(WgslError::at(
+            span,
+            format!("cannot access member '.{field}' on {other:?}"),
+        )),
+    }
+}
+
+pub(super) fn index_result_ty(bt: Type) -> Type {
+    let inner = match bt {
+        Type::Ptr { inner, .. } => *inner,
+        other => other,
+    };
+    match inner {
+        Type::Array { elem, .. } => *elem,
+        Type::Vec(_, s) => Type::Scalar(s),
+        Type::Mat(_, r, s) => Type::Vec(r, s),
+        _ => Type::Scalar(Scalar::F32),
+    }
+}
+
 pub(super) fn apply_uniform_array_stride(ty: Type) -> Result<Type, WgslError> {
     match ty {
         Type::Array { elem, len, stride } => Ok(Type::Array {
@@ -142,6 +256,126 @@ pub(super) fn detect_const_cycles(consts: &[ConstDecl]) -> Result<(), WgslError>
         }
     }
     Ok(())
+}
+
+fn visit_fn_calls<'a>(
+    decl: &'a FnDecl,
+    by_name: &HashMap<&'a str, &'a FnDecl>,
+    state: &mut HashMap<&'a str, u8>,
+) -> Result<(), WgslError> {
+    state.insert(decl.name.as_str(), 1);
+    let mut calls = Vec::new();
+    collect_fn_calls(&decl.body, &mut calls);
+    for callee in calls {
+        if let Some(&target) = by_name.get(callee) {
+            if is_entry_point_fn(target) {
+                return Err(WgslError::at(
+                    decl.span,
+                    format!("cannot call entry point '{callee}' from '{}'", decl.name),
+                ));
+            }
+            match state.get(callee).copied().unwrap_or(0) {
+                1 => {
+                    return Err(WgslError::at(
+                        decl.span,
+                        format!("recursive function call involving '{}'", decl.name),
+                    ));
+                }
+                0 => visit_fn_calls(target, by_name, state)?,
+                _ => {}
+            }
+        }
+    }
+    state.insert(decl.name.as_str(), 2);
+    Ok(())
+}
+
+pub(super) fn validate_call_graph(functions: &[FnDecl]) -> Result<(), WgslError> {
+    let by_name: HashMap<&str, &FnDecl> = functions.iter().map(|f| (f.name.as_str(), f)).collect();
+    let mut state: HashMap<&str, u8> = HashMap::with_capacity(functions.len());
+    for f in functions {
+        if state.get(f.name.as_str()).copied().unwrap_or(0) == 0 {
+            visit_fn_calls(f, &by_name, &mut state)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_abstract_int_vec_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Call { callee, template_args, args }
+            if matches!(callee.as_str(), "vec2" | "vec3" | "vec4")
+                && template_args.is_empty()
+                && !args.is_empty()
+                && args.iter().all(is_abstract_int_expr)
+    )
+}
+
+pub(super) fn validate_mat_ctor_args(
+    c: u8,
+    r: u8,
+    s: Scalar,
+    args: &[Expr],
+    arg_tys: &[Type],
+    span: Span,
+) -> Result<(), WgslError> {
+    if args.is_empty() {
+        return Ok(());
+    }
+    if args.len() == 1 {
+        if matches!(arg_tys[0], Type::Mat(ac, ar, Scalar::F32 | Scalar::F16) if ac == c && ar == r) {
+            return Ok(());
+        }
+        return Err(WgslError::at(
+            span,
+            format!(
+                "mat{c}x{r} single-argument constructor requires mat{c}x{r}<f32|f16>, got {:?}",
+                arg_tys[0]
+            ),
+        ));
+    }
+    let cols = usize::from(c);
+    let total = cols * usize::from(r);
+    if args.len() == cols {
+        let col_ty = Type::Vec(r, s);
+        for (idx, (arg, got)) in args.iter().zip(arg_tys).enumerate() {
+            let explicit_int_vec =
+                matches!(got, Type::Vec(_, Scalar::I32)) && !is_abstract_int_vec_expr(arg);
+            if explicit_int_vec || !types_compatible_with_expr(&col_ty, got, arg) {
+                return Err(WgslError::at(
+                    span,
+                    format!(
+                        "mat{c}x{r} column {} mismatch: expected {col_ty:?}, got {got:?}",
+                        idx + 1
+                    ),
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if args.len() == total {
+        let scalar_ty = Type::Scalar(s);
+        for (idx, (arg, got)) in args.iter().zip(arg_tys).enumerate() {
+            if !types_compatible_with_expr(&scalar_ty, got, arg) {
+                return Err(WgslError::at(
+                    span,
+                    format!(
+                        "mat{c}x{r} component {} mismatch: expected {scalar_ty:?}, got {got:?}",
+                        idx + 1
+                    ),
+                ));
+            }
+        }
+        return Ok(());
+    }
+    Err(WgslError::at(
+        span,
+        format!(
+            "mat{c}x{r} constructor expects 0, 1, {cols}, or {total} arguments, got {}",
+            args.len()
+        ),
+    ))
 }
 
 pub(super) fn resolve_const_types<'a>(

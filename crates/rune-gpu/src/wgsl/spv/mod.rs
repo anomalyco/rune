@@ -609,10 +609,8 @@ impl<'a> SpvBuilder<'a> {
 
         // 2. Emit helper functions first so entry points can call them.
         let funcs = self.module.ast.functions.clone();
-        for f in &funcs {
-            if entry_stage(&f.attrs).is_none() {
-                expr::emit_helper_fn(self, f)?;
-            }
+        for f in topo_sorted_helpers(&funcs) {
+            expr::emit_helper_fn(self, f)?;
         }
 
         // 3. Emit entry points.

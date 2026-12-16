@@ -63,20 +63,16 @@ pub(super) fn needs_hlsl_mul(op: BinOp, lt: &str, rt: &str) -> bool {
 }
 
 pub(super) fn infer_hlsl_binary_type(op: BinOp, lt: &str, rt: &str) -> String {
-    if matches!(
-        op,
-        BinOp::Eq
-            | BinOp::Ne
-            | BinOp::Lt
-            | BinOp::Le
-            | BinOp::Gt
-            | BinOp::Ge
-            | BinOp::LogAnd
-            | BinOp::LogOr
-    ) {
+    let (ls, rs) = (parse_hlsl_shape(lt), parse_hlsl_shape(rt));
+    if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+        return match (ls, rs) {
+            (HlslShape::Vec(_, n), _) | (_, HlslShape::Vec(_, n)) => format!("bool{n}"),
+            _ => "bool".to_owned(),
+        };
+    }
+    if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
         return "bool".to_owned();
     }
-    let (ls, rs) = (parse_hlsl_shape(lt), parse_hlsl_shape(rt));
     if op == BinOp::Mul {
         return match (ls, rs) {
             (HlslShape::Mat(s, _, r), HlslShape::Vec(..)) => format!("{s}{r}"),

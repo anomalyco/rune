@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet};
+
 use super::lexer::Span;
 
 #[derive(Clone, Debug, Default)]
@@ -68,7 +70,7 @@ pub struct OverrideDecl {
     pub span: Span,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AddressSpace {
     Function,
     Private,
@@ -369,4 +371,133 @@ fn expr_calls_builtin(expr: &Expr, callee: &str) -> bool {
             name == callee || args.iter().any(|a| expr_calls_builtin(a, callee))
         }
     }
+}
+
+/// Returns `true` if `f` carries a `@vertex`, `@fragment`, or `@compute` attribute.
+pub(crate) fn is_entry_point_fn(f: &FnDecl) -> bool {
+    f.attrs.iter().any(|a| matches!(a.name.as_str(), "vertex" | "fragment" | "compute"))
+}
+
+/// Appends every callee identifier appearing inside `stmts` in deterministic traversal order.
+pub(crate) fn collect_fn_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Block(body) => collect_fn_calls(body, out),
+            Stmt::Let { init, .. } | Stmt::Const { init, .. } => collect_expr_calls(init, out),
+            Stmt::Var { init, .. } => {
+                if let Some(e) = init {
+                    collect_expr_calls(e, out);
+                }
+            }
+            Stmt::Assign { lhs, rhs, .. } => {
+                collect_expr_calls(lhs, out);
+                collect_expr_calls(rhs, out);
+            }
+            Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => collect_expr_calls(rhs, out),
+            Stmt::IncrDecr { lhs, .. } => collect_expr_calls(lhs, out),
+            Stmt::Return { value, .. } => {
+                if let Some(e) = value {
+                    collect_expr_calls(e, out);
+                }
+            }
+            Stmt::If { cond, then_body, else_body, .. } => {
+                collect_expr_calls(cond, out);
+                collect_fn_calls(then_body, out);
+                if let Some(eb) = else_body {
+                    collect_fn_calls(eb, out);
+                }
+            }
+            Stmt::For { init, cond, update, body, .. } => {
+                if let Some(i) = init {
+                    collect_fn_calls(std::slice::from_ref(i.as_ref()), out);
+                }
+                if let Some(c) = cond {
+                    collect_expr_calls(c, out);
+                }
+                if let Some(u) = update {
+                    collect_fn_calls(std::slice::from_ref(u.as_ref()), out);
+                }
+                collect_fn_calls(body, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_expr_calls(cond, out);
+                collect_fn_calls(body, out);
+            }
+            Stmt::Loop { body, continuing, .. } => {
+                collect_fn_calls(body, out);
+                if let Some(cont) = continuing {
+                    collect_fn_calls(cont, out);
+                }
+            }
+            Stmt::Switch { selector, cases, .. } => {
+                collect_expr_calls(selector, out);
+                for case in cases {
+                    for sel in &case.selectors {
+                        collect_expr_calls(sel, out);
+                    }
+                    collect_fn_calls(&case.body, out);
+                }
+            }
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
+        }
+    }
+}
+
+fn collect_expr_calls<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Lit(_) | Expr::Ident(_) => {}
+        Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
+            collect_expr_calls(expr, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_calls(left, out);
+            collect_expr_calls(right, out);
+        }
+        Expr::Index { base, index } => {
+            collect_expr_calls(base, out);
+            collect_expr_calls(index, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            out.push(callee.as_str());
+            for a in args {
+                collect_expr_calls(a, out);
+            }
+        }
+    }
+}
+
+/// Returns non-entry helper functions ordered so every callee precedes every caller,
+/// preserving deterministic declaration order for independent functions (and terminating on cycles).
+pub(crate) fn topo_sorted_helpers(functions: &[FnDecl]) -> Vec<&FnDecl> {
+    let by_name: HashMap<&str, &FnDecl> = functions
+        .iter()
+        .filter(|f| !is_entry_point_fn(f))
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+    let mut visited: HashSet<&str> = HashSet::with_capacity(by_name.len());
+    let mut order: Vec<&FnDecl> = Vec::with_capacity(by_name.len());
+    fn visit<'a>(
+        f: &'a FnDecl,
+        by_name: &HashMap<&'a str, &'a FnDecl>,
+        visited: &mut HashSet<&'a str>,
+        order: &mut Vec<&'a FnDecl>,
+    ) {
+        if !visited.insert(f.name.as_str()) {
+            return;
+        }
+        let mut calls = Vec::new();
+        collect_fn_calls(&f.body, &mut calls);
+        for callee in calls {
+            if let Some(&dep) = by_name.get(callee) {
+                visit(dep, by_name, visited, order);
+            }
+        }
+        order.push(f);
+    }
+    for f in functions {
+        if !is_entry_point_fn(f) {
+            visit(f, &by_name, &mut visited, &mut order);
+        }
+    }
+    order
 }
