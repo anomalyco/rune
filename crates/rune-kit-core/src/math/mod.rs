@@ -548,7 +548,7 @@ fn set_web_math_base_url_inner(base_url: &str) {
 /// Sends what a full queue held back while it has room (on the UI thread: the web worker's queue
 /// lives there).
 fn pump_waiting() {
-    loop {
+    while !RESTING_ALL.load(Ordering::Acquire) {
         let Some(job) = CACHE.get().and_then(|c| c.lock().ok()?.waiting.pop_front()) else { return };
         if !send(job.key.clone(), job.em_pt, job.ink, job.scale) {
             if let Ok(mut guard) = cache().lock() {
@@ -669,15 +669,14 @@ fn poll_or_enqueue_styled(source: &str, display: bool, body_pt: f32, ink: Color,
         Miss(MathKey),
     }
     let (outcome, seen, evicted) = {
-        let Ok(mut guard) = cache().lock() else {
-            return MathStatus::Failed;
-        };
-        RESTING_ALL.store(false, Ordering::Release);
+        let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
         guard.commit = guard.commit.max(commit);
         // Read with the status, so a render finishing before the row's build ends still moves it.
         let seen = guard.finished.get(trimmed, display);
         if let Some(status) = guard.hit_borrowed(&lookup, commit) {
             (Outcome::Hit(status), seen, Vec::new())
+        } else if RESTING_ALL.load(Ordering::Acquire) {
+            (Outcome::Hit(MathStatus::Pending), seen, Vec::new())
         } else {
             let key = lookup.to_owned_key();
             let evicted = guard.insert_returning_evicted(key.clone(), CacheEntry::Pending);
@@ -694,7 +693,7 @@ fn poll_or_enqueue_styled(source: &str, display: bool, body_pt: f32, ink: Color,
                 // The queue is full: the render waits its turn (still Pending), or, past that, this build
                 // shows the code and the next build of the row asks again.
                 let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
-                if guard.waiting.len() < MAX_WAITING {
+                if !RESTING_ALL.load(Ordering::Acquire) && guard.waiting.len() < MAX_WAITING {
                     guard.waiting.push_back(Waiting { key: key.clone(), em_pt: body_pt, ink, scale });
                     MathStatus::Pending
                 } else {

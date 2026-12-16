@@ -217,3 +217,60 @@ fn late_finish_job_after_last_client_drops_does_not_repopulate_cache() {
     drop(resting);
     assert!(!is_rendered(LATE_TEX));
 }
+
+#[test]
+fn polling_while_resting_does_not_let_late_finish_job_repopulate_cache() {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    const PENDING_TEX: &str = "__test_late_pending_after_rest_poll__";
+    const FAILED_TEX: &str = "__test_cached_fail_after_rest_poll__";
+    const UNRELATED_TEX: &str = "__test_unrelated_miss_after_rest_poll__";
+    let pending_key = MathKey::new(PENDING_TEX, 14.0, Color::WHITE, 2.0);
+    let failed_key = MathKey::new(FAILED_TEX, 14.0, Color::WHITE, 2.0);
+    let unrelated_key = MathKey::new(UNRELATED_TEX, 14.0, Color::WHITE, 2.0);
+    let mk_raster = || raster::Rasterized {
+        pixels: Pixels::new(),
+        width_pt: 12.0,
+        height_pt: 12.0,
+        baseline_pt: 9.0,
+        margin_pt: 2.0,
+        byte_len: 64,
+    };
+
+    let client = Client::default();
+    {
+        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(pending_key.clone(), CacheEntry::Pending);
+        guard.insert(failed_key.clone(), CacheEntry::Failed);
+    }
+    drop(client);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    hibernate_worker_for_test();
+
+    // Polling a cached failure, the pending key, or an unrelated formula must keep resting intact.
+    assert!(matches!(poll_or_enqueue(FAILED_TEX, 14.0, Color::WHITE, 2.0), MathStatus::Failed));
+    assert!(matches!(poll_or_enqueue(PENDING_TEX, 14.0, Color::WHITE, 2.0), MathStatus::Pending));
+    assert!(matches!(poll_or_enqueue(UNRELATED_TEX, 14.0, Color::WHITE, 2.0), MathStatus::Pending));
+
+    finish_job(pending_key.clone(), Some(mk_raster()));
+    assert!(!is_rendered(PENDING_TEX), "polling after last Client drops must not let late finish_job repopulate CACHE");
+    {
+        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.entries.contains_key(&pending_key), "discarded pending entry must be removed");
+        assert!(!guard.entries.contains_key(&unrelated_key), "resting miss must not insert a Pending entry");
+        assert!(!guard.waiting.iter().any(|w| w.key == unrelated_key), "resting miss must not queue Waiting work");
+    }
+
+    let resting = Client::default();
+    cache().lock().unwrap_or_else(|e| e.into_inner()).insert(pending_key.clone(), CacheEntry::Pending);
+    resting.rest();
+    assert!(matches!(poll_or_enqueue(FAILED_TEX, 14.0, Color::WHITE, 2.0), MathStatus::Failed));
+    finish_job(pending_key, Some(mk_raster()));
+    assert!(!is_rendered(PENDING_TEX), "polling a cached failure while resting must not let late finish_job repopulate CACHE");
+
+    cache().lock().unwrap_or_else(|e| e.into_inner()).remove_entry(&failed_key);
+    drop(resting);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    assert_eq!(raster::font_store_bytes(), 0);
+}
