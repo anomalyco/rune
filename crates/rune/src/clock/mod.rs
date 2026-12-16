@@ -15,30 +15,7 @@ pub(crate) use rune_core::clock_conv::{
     unix_ns_to_unix_ms,
 };
 
-/// Kind of system wall-clock or time-zone change delivered to
-/// [`App::on_clock_change`](crate::App::on_clock_change),
-/// [`WindowSpec::on_clock_change`](crate::WindowSpec::on_clock_change),
-/// [`OverlaySpec::on_clock_change`](crate::OverlaySpec::on_clock_change), and
-/// [`Runtime::set_on_clock_change`](crate::Runtime::set_on_clock_change).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ClockChangeKind {
-    /// The system time zone or daylight-saving rules changed (macOS/iOS
-    /// `NSSystemTimeZoneDidChangeNotification`, Windows `WM_TIMECHANGE` / `WM_SETTINGCHANGE`
-    /// time-zone change, Linux `/etc/localtime` or `TZ` change, Android
-    /// `ACTION_TIMEZONE_CHANGED`, or web `Date.getTimezoneOffset()` change on resume).
-    TimeZoneChanged,
-    /// A significant calendar or sleep/wake discontinuity occurred (macOS
-    /// `NSWorkspaceDidWakeNotification`, iOS `UIApplicationSignificantTimeChangeNotification`,
-    /// Windows `PBT_APMRESUMEAUTOMATIC`, Android `ACTION_DATE_CHANGED`, or web
-    /// `visibilitychange` waking from background tab suspension with coarse wall-clock drift).
-    SignificantTimeChange,
-    /// The system wall clock was adjusted manually or stepped by NTP (macOS/iOS
-    /// `NSSystemClockDidChangeNotification`, Windows `WM_TIMECHANGE`, Linux `timerfd`
-    /// `CLOCK_REALTIME` `TFD_TIMER_CANCEL_ON_SET`, Android `ACTION_TIME_CHANGED`, or web
-    /// backward/stepped wall-clock drift detection).
-    SystemClockAdjusted,
-}
+pub use rune_core::runtime_pods::clock::ClockChangeKind;
 
 /// [`App::on_clock_change`](crate::App::on_clock_change)'s UI-thread hook signature.
 pub(crate) type OnClockChange<S> = fn(&mut S, ClockChangeKind, &mut crate::Tx);

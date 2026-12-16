@@ -719,9 +719,7 @@ pub(crate) fn local_rect(at: crate::overlay::Placement, placement: Option<Overla
     local_rect_with_pointer(at, placement, area, None)
 }
 
-pub(crate) fn contains(rect: [f32; 4], x: f32, y: f32) -> bool {
-    x >= rect[0] && y >= rect[1] && x < rect[2] && y < rect[3]
-}
+pub(crate) use rune_el::runtime_pods::overlay::contains;
 
 /// Bounds and pointer share one native coordinate space. Never rescale desktop origins.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

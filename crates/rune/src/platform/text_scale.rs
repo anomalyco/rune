@@ -25,19 +25,7 @@ mod win;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use linux_display::LinuxDisplayState;
 
-/// Default text-size scale factor when no OS preference or preset is active.
-pub(crate) const DEFAULT: f32 = 1.0;
-/// Lower bound for a sanitized text-size scale factor (covers Chrome's minimum font size and iOS XS).
-pub(crate) const MIN: f32 = 0.25;
-/// Upper bound for a sanitized text-size scale factor (covers iOS Accessibility XXXL 53/17 ≈ 3.12
-/// and Chrome's 72 px maximum 4.5).
-pub(crate) const MAX: f32 = 5.0;
-
-/// Sanitizes a positive finite scale factor into `MIN..=MAX`, rejecting zero, negative, NaN or
-/// infinite values.
-pub(crate) fn sanitize(scale: f32) -> Option<f32> {
-    (scale.is_finite() && scale > 0.0).then(|| scale.clamp(MIN, MAX))
-}
+pub(crate) use rune_core::runtime_pods::text_scale::{DEFAULT, MAX, MIN, sanitize};
 
 /// Converts a double-precision scale factor (Linux portal/GSettings, WinRT `TextScaleFactor`)
 /// into a sanitized `f32`.

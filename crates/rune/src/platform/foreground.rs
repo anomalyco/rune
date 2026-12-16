@@ -16,20 +16,13 @@
 //! [`ForegroundRequest`] entries into a thread-local capture buffer (drained via
 //! [`crate::Runtime::take_foreground_requests`]) without touching desktop focus.
 
-use std::cell::RefCell;
-
 use crate::raw_window_handle::RawWindowHandle;
+use rune_el::runtime_pods::foreground::{is_thread_capturing, record_request};
 
-/// A foreground hand-off request recorded on the current thread during headless runs or tests
-/// (drained via [`crate::Runtime::take_foreground_requests`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForegroundRequest {
-    /// [`allow_foreground`] was called for a specific process ID (`Some(pid)`) or any process
-    /// (`None`, corresponding to Win32 `ASFW_ANY`).
-    AllowProcess(Option<u32>),
-    /// [`bring_window_to_front`] was called with a Win32 `HWND` value (`isize`).
-    BringWin32WindowToFront(isize),
-}
+pub use rune_el::runtime_pods::foreground::ForegroundRequest;
+pub(crate) use rune_el::runtime_pods::foreground::{HeadlessForegroundLease, take_requests};
+#[cfg(test)]
+pub(crate) use rune_el::runtime_pods::foreground::{headless_runtime_count, with_capture};
 
 /// Win32 `ASFW_ANY` (`(DWORD)-1`, `0xFFFF_FFFF`): permits any process to call
 /// `SetForegroundWindow`.
@@ -53,69 +46,6 @@ pub(crate) const fn resolve_process_id(pid: Option<u32>) -> u32 {
     match pid {
         Some(id) => id,
         None => ANY_PROCESS_ID,
-    }
-}
-
-struct CaptureSlot {
-    #[cfg(test)]
-    scoped_depth: usize,
-    headless_runtimes: usize,
-    requests: Vec<ForegroundRequest>,
-}
-
-thread_local! {
-    static CAPTURE: RefCell<CaptureSlot> = const {
-        RefCell::new(CaptureSlot {
-            #[cfg(test)]
-            scoped_depth: 0,
-            headless_runtimes: 0,
-            requests: Vec::new(),
-        })
-    };
-}
-
-/// RAII lease held by [`crate::runtime::window_requests::HostState`] while a standalone or
-/// headless [`crate::Runtime`] is alive on the creating thread.
-///
-/// Arming on `Runtime::new` / `Runtime::with_text` / `App::headless_runtime` (and disarming on
-/// drop) enables deterministic thread-local capture even in downstream test crates that compile
-/// `rune` without `cfg(test)`, while native windowed hosts keep an unarmed lease so OS Win32
-/// calls dispatch normally.
-pub(crate) struct HeadlessForegroundLease {
-    armed: bool,
-}
-
-impl HeadlessForegroundLease {
-    #[inline]
-    pub(crate) const fn unarmed() -> Self {
-        Self { armed: false }
-    }
-
-    #[inline]
-    pub(crate) fn arm(&mut self) {
-        if !self.armed {
-            CAPTURE.with(|slot| {
-                slot.borrow_mut().headless_runtimes += 1;
-            });
-            self.armed = true;
-        }
-    }
-
-    #[inline]
-    pub(crate) fn disarm(&mut self) {
-        if self.armed {
-            CAPTURE.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                slot.headless_runtimes = slot.headless_runtimes.saturating_sub(1);
-            });
-            self.armed = false;
-        }
-    }
-}
-
-impl Drop for HeadlessForegroundLease {
-    fn drop(&mut self) {
-        self.disarm();
     }
 }
 
@@ -182,25 +112,8 @@ pub fn bring_window_to_front(window: RawWindowHandle) -> bool {
     platform_bring_win32_to_front(hwnd)
 }
 
-/// Drains and returns all [`ForegroundRequest`]s captured on the current thread.
-pub(crate) fn take_requests() -> Vec<ForegroundRequest> {
-    CAPTURE.with(|slot| std::mem::take(&mut slot.borrow_mut().requests))
-}
-
-fn record_request(request: ForegroundRequest) {
-    CAPTURE.with(|slot| slot.borrow_mut().requests.push(request));
-}
-
 fn is_capturing() -> bool {
-    let thread_armed = CAPTURE.with(|slot| {
-        let slot = slot.borrow();
-        #[cfg(test)]
-        if slot.scoped_depth > 0 {
-            return true;
-        }
-        slot.headless_runtimes > 0
-    });
-    thread_armed || headless()
+    is_thread_capturing() || headless()
 }
 
 fn headless() -> bool {
@@ -248,44 +161,6 @@ fn platform_bring_win32_to_front(raw_hwnd: isize) -> bool {
 #[cfg(not(target_os = "windows"))]
 fn platform_bring_win32_to_front(_raw_hwnd: isize) -> bool {
     false
-}
-
-#[cfg(test)]
-pub(crate) fn headless_runtime_count() -> usize {
-    CAPTURE.with(|slot| slot.borrow().headless_runtimes)
-}
-
-/// Runs `f` inside an isolated thread-local foreground capture scope, returning `f`'s output and
-/// every [`ForegroundRequest`] recorded on the current thread during `f`.
-///
-/// Any outer captured requests are saved and restored when `f` returns or unwinds.
-#[cfg(test)]
-pub(crate) fn with_capture<R>(f: impl FnOnce() -> R) -> (R, Vec<ForegroundRequest>) {
-    struct Guard {
-        saved: Vec<ForegroundRequest>,
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let saved = std::mem::take(&mut self.saved);
-            CAPTURE.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                slot.scoped_depth = slot.scoped_depth.saturating_sub(1);
-                slot.requests = saved;
-            });
-        }
-    }
-
-    let saved = CAPTURE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        slot.scoped_depth += 1;
-        std::mem::take(&mut slot.requests)
-    });
-    let guard = Guard { saved };
-    let out = f();
-    let captured = take_requests();
-    drop(guard);
-    (out, captured)
 }
 
 #[cfg(test)]

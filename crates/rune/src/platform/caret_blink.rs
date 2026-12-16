@@ -5,67 +5,22 @@
 
 #![allow(unsafe_code)]
 
-/// Default symmetric on/off blink duration in milliseconds where the platform exposes no rate.
-pub(crate) const DEFAULT_BLINK_MS: f64 = 500.0;
+pub(crate) use rune_core::runtime_pods::caret_blink::CaretBlinkTiming;
+#[allow(unused_imports)]
+pub(crate) use rune_core::runtime_pods::caret_blink::{DEFAULT_BLINK_MS, MAX_BLINK_MS, MIN_BLINK_MS};
+
 /// Default AppKit on/off blink duration in milliseconds when `NSUserDefaults` omits the keys.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const MACOS_DEFAULT_BLINK_MS: f64 = 560.0;
 /// Default Windows on/off blink duration in milliseconds when `GetCaretBlinkTime` fails (returns 0).
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) const WINDOWS_DEFAULT_BLINK_MS: f64 = 530.0;
-/// Minimum allowed on/off phase in milliseconds to prevent spin from malformed OS settings.
-pub(crate) const MIN_BLINK_MS: f64 = 50.0;
-/// Maximum allowed on/off phase in milliseconds.
-pub(crate) const MAX_BLINK_MS: f64 = 60_000.0;
 /// Bounds for a Linux full-cycle `cursor-blink-time` / `CursorBlinkRate` value in milliseconds
 /// (half on, half off).
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MIN_LINUX_CYCLE_MS: u32 = 100;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MAX_LINUX_CYCLE_MS: u32 = 120_000;
-
-/// System caret blink durations in seconds: visible (`on`) followed by hidden (`off`).
-/// `None` where `Option<CaretBlinkTiming>` is stored means the user disabled blinking (steady caret).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct CaretBlinkTiming {
-    pub(crate) on: f64,
-    pub(crate) off: f64,
-}
-
-impl CaretBlinkTiming {
-    /// Fallback timing (0.5 s on, 0.5 s off) for web, headless, and platforms without a system rate.
-    pub(crate) const DEFAULT: Self = Self {
-        on: DEFAULT_BLINK_MS / 1000.0,
-        off: DEFAULT_BLINK_MS / 1000.0,
-    };
-
-    /// Builds a timing from millisecond on/off periods, returning `None` when either side is
-    /// non-positive or non-finite (steady caret), and clamping positive values to
-    /// `MIN_BLINK_MS..=MAX_BLINK_MS`.
-    #[inline]
-    pub(crate) fn from_millis(on_ms: f64, off_ms: f64) -> Option<Self> {
-        if !on_ms.is_finite() || !off_ms.is_finite() || on_ms <= 0.0 || off_ms <= 0.0 {
-            return None;
-        }
-        Some(Self {
-            on: on_ms.clamp(MIN_BLINK_MS, MAX_BLINK_MS) / 1000.0,
-            off: off_ms.clamp(MIN_BLINK_MS, MAX_BLINK_MS) / 1000.0,
-        })
-    }
-
-    /// Builds a timing from second on/off periods, returning `None` when either side is
-    /// non-positive or non-finite, and clamping positive values to the safe millisecond range.
-    #[inline]
-    pub(crate) fn from_secs(on: f64, off: f64) -> Option<Self> {
-        Self::from_millis(on * 1000.0, off * 1000.0)
-    }
-
-    /// Returns the `(on, off)` durations in seconds.
-    #[inline]
-    pub(crate) const fn as_secs_pair(self) -> (f64, f64) {
-        (self.on, self.off)
-    }
-}
 
 /// Decodes Windows' `GetCaretBlinkTime()` return value (milliseconds):
 /// - `u32::MAX` (`INFINITE`) means the user disabled caret blinking -> `None` (steady caret).

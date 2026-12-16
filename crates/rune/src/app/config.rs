@@ -31,7 +31,7 @@ pub(crate) fn ambient_period_from_fps(fps: f32) -> Option<std::time::Duration> {
 /// to `None` (platform default).
 #[inline]
 pub(crate) fn normalize_wheel_line(points: f32) -> Option<f32> {
-    (points.is_finite() && points > 0.0).then_some(points)
+    rune_el::runtime_pods::app::normalize_wheel_line(points)
 }
 
 /// Settings and callbacks copied from an `App` or `OverlaySpec` into its `Runtime`.
@@ -85,7 +85,7 @@ impl<S: 'static> RuntimeConfig<S> {
     /// (uncapped display rate).
     #[inline]
     pub(crate) fn normalize_reveal_fps(fps: f32) -> f32 {
-        normalize_fps_cap(fps)
+        rune_el::runtime_pods::app::normalize_reveal_fps(fps)
     }
 }
 

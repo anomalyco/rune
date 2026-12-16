@@ -125,7 +125,7 @@ pub(crate) fn normalize_access_key(key: char) -> Option<char> {
 /// Normalizes an optional app-menu title (`App::app_menu_title` / `AppHandle::set_app_menu_title`),
 /// trimming surrounding whitespace and treating empty or whitespace-only strings as `None`.
 pub(crate) fn normalize_app_menu_title(title: Option<&str>) -> Option<&str> {
-    title.map(str::trim).filter(|s| !s.is_empty())
+    rune_el::runtime_pods::native_menu::normalize_app_menu_title(title)
 }
 
 #[derive(Clone)]
