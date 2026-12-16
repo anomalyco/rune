@@ -3,7 +3,8 @@
 //! column-then-row IDCT parity.
 
 use rune_jpeg::{
-    DecodeLimits, Encoding, JpegError, decode_info, decode_raw, decode_rgb8, decode_rgba8,
+    ColorSpace, DecodeLimits, Encoding, JpegError, decode_info, decode_raw, decode_rgb8,
+    decode_rgba8,
 };
 
 const ZIGZAG: [usize; 64] = [
@@ -496,4 +497,134 @@ fn idct_dc5_ac1_5_equals_129_end_to_end() {
     s.extend_from_slice(&[0xFF, 0xD9]);
     let dec = decode_raw(&s, DecodeLimits::default()).unwrap();
     assert_eq!(&dec.pixels[..8], &[129, 129, 129, 129, 128, 128, 128, 128]);
+}
+
+#[test]
+fn jpeg_info_clamps_mutated_num_components_and_caps_byte_len_at_isize_max() {
+    let mut s = vec![0xFF, 0xD8];
+    push_sof(&mut s, 0xC0, 8, 8, &[(1, 1, 1, 0)]);
+    s.extend_from_slice(&[0xFF, 0xD9]);
+    let mut info = decode_info(&s, DecodeLimits::default()).unwrap();
+    assert_eq!(info.components().len(), 1);
+
+    info.num_components = 4;
+    assert_eq!(info.components().len(), 4);
+    info.num_components = 5;
+    assert_eq!(info.components().len(), 4);
+    info.num_components = u8::MAX;
+    assert_eq!(info.components().len(), 4);
+
+    // Pick `width * height = 2^(usize::BITS - 3)` so `* 4` equals `isize::MAX + 1` (rejected)
+    // while `* 3` remains within `isize::MAX` (accepted) on both 32-bit and 64-bit targets.
+    let hi = (usize::BITS - 3).div_ceil(2);
+    let lo = (usize::BITS - 3) / 2;
+    info.width = 1u32 << hi;
+    info.height = 1u32 << lo;
+    assert_eq!(info.rgba8_byte_len(), None);
+    assert_eq!(info.rgb8_byte_len(), Some(3usize << (hi + lo)));
+    assert_eq!(info.raw_byte_len(), Some(1usize << (hi + lo)));
+
+    info.color_space = ColorSpace::Cmyk;
+    assert_eq!(info.raw_byte_len(), None);
+
+    info.width = (1u32 << hi) - 1;
+    assert_eq!(info.rgba8_byte_len(), Some(((1usize << hi) - 1) * (1usize << lo) * 4));
+
+    info.width = u32::MAX;
+    info.height = u32::MAX;
+    info.color_space = ColorSpace::Gray;
+    assert_eq!(info.raw_byte_len(), None);
+    assert_eq!(info.rgba8_byte_len(), None);
+}
+
+#[test]
+fn truncated_or_invalid_large_jpegs_fail_before_output_allocation() {
+    let lim = DecodeLimits::unlimited();
+    let build = |sof: u8,
+                 w: u16,
+                 h: u16,
+                 comps: &[(u8, u8, u8, u8)],
+                 scan_comps: &[(u8, u8)],
+                 ss: u8,
+                 se: u8,
+                 with_dqt: bool,
+                 tail: &[u8]| {
+        let mut s = vec![0xFF, 0xD8];
+        if with_dqt {
+            push_dqt8(&mut s, 0, 1);
+        }
+        push_sof(&mut s, sof, w, h, comps);
+        push_std_tables(&mut s);
+        push_sos(&mut s, scan_comps, ss, se, 0, 0);
+        s.extend_from_slice(tail);
+        s
+    };
+
+    let gray: &[(u8, u8, u8, u8)] = &[(1, 1, 1, 0)];
+    let gray_scan: &[(u8, u8)] = &[(1, 0x00)];
+    let ycbcr420: &[(u8, u8, u8, u8)] = &[(1, 2, 2, 0), (2, 1, 1, 0), (3, 1, 1, 0)];
+    let ycbcr_scan: &[(u8, u8)] = &[(1, 0x00), (2, 0x00), (3, 0x00)];
+
+    // 16,384 x 16,384 RGBA fits `isize::MAX` on both 32-bit and 64-bit targets (1 GiB).
+    let (w, h) = (16_384u16, 16_384u16);
+
+    // Missing quantization table takes precedence over `UnexpectedEof` on every decode path.
+    assert_eq!(
+        decode_rgba8(&build(0xC0, w, h, gray, gray_scan, 0, 63, false, &[]), lim),
+        Err(JpegError::MissingQuantTable(0))
+    );
+    assert_eq!(
+        decode_rgba8(&build(0xC0, w, h, ycbcr420, ycbcr_scan, 0, 63, false, &[]), lim),
+        Err(JpegError::MissingQuantTable(0))
+    );
+    assert_eq!(
+        decode_rgba8(&build(0xC2, w, h, gray, gray_scan, 0, 0, false, &[]), lim),
+        Err(JpegError::MissingQuantTable(0))
+    );
+
+    // Truncated scan payloads and streams missing EOI fail before output/strip/coeff allocation.
+    for &(sof, comps, scan_comps, ss, se) in &[
+        (0xC0u8, gray, gray_scan, 0u8, 63u8),
+        (0xC0, ycbcr420, ycbcr_scan, 0, 63),
+        (0xC2, gray, gray_scan, 0, 0),
+        (0xC2, gray, gray_scan, 1, 63),
+    ] {
+        assert_eq!(
+            decode_rgba8(&build(sof, w, h, comps, scan_comps, ss, se, true, &[0x00]), lim),
+            Err(JpegError::UnexpectedEof)
+        );
+        assert_eq!(
+            decode_rgba8(
+                &build(sof, w, h, comps, scan_comps, ss, se, true, &[0x00, 0xFF, 0xD9]),
+                lim,
+            ),
+            Err(JpegError::UnexpectedEof)
+        );
+    }
+
+    // Subsequent progressive scan with fewer bytes than its minimum bit bound also fails preflight.
+    let mut multi = build(0xC2, 32, 32, gray, gray_scan, 1, 63, true, &[]);
+    let mut bw = BitWriter::new();
+    bw.put_ac(0x40); // EOB4 base run = 16 blocks (covers all 4x4 blocks).
+    bw.put(0, 4);
+    multi.extend_from_slice(&bw.finish());
+    push_sos(&mut multi, gray_scan, 0, 0, 0, 0);
+    multi.extend_from_slice(&[0x00, 0xFF, 0xD9]); // 16 DC blocks require >= 2 bytes before EOI.
+    assert_eq!(decode_raw(&multi, DecodeLimits::default()), Err(JpegError::UnexpectedEof));
+
+    // Max-dimension 65,535 x 65,535 (16 GiB RGBA) also fails preflight without allocating on 64-bit.
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(
+            decode_rgba8(&build(0xC0, u16::MAX, u16::MAX, gray, gray_scan, 0, 63, false, &[]), lim),
+            Err(JpegError::MissingQuantTable(0))
+        );
+        assert_eq!(
+            decode_rgba8(
+                &build(0xC2, u16::MAX, u16::MAX, gray, gray_scan, 1, 63, true, &[0x00, 0xFF, 0xD9]),
+                lim,
+            ),
+            Err(JpegError::UnexpectedEof)
+        );
+    }
 }
