@@ -2,6 +2,8 @@
 
 pub(crate) mod layout;
 pub(crate) mod surrogate;
+#[cfg(test)]
+mod tests;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::ptr;
@@ -76,6 +78,8 @@ impl KeyEventBuilder {
                 MatchResult::MessagesToDispatch(self.pending.complete_multi(events))
             }
             WM_KILLFOCUS => {
+                *self.event_info.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.building.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.surrogates.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.translated.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 let kbd_state = get_kbd_state();
@@ -83,6 +87,7 @@ impl KeyEventBuilder {
                 MatchResult::MessagesToDispatch(self.pending.complete_multi(events))
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                *self.event_info.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let vkey = wparam as u16;
                 if vkey != VK_PACKET {
                     self.surrogates.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -235,12 +240,7 @@ impl KeyEventBuilder {
                     let layout = LayoutCache::current_layout();
                     let kbd_state = get_kbd_state();
                     let mod_state = WindowsModifiers::active_modifiers(&kbd_state);
-                    let ctrl_on = if layout.has_alt_graph {
-                        let alt_on = mod_state.contains(WindowsModifiers::ALT);
-                        !alt_on && mod_state.contains(WindowsModifiers::CONTROL)
-                    } else {
-                        mod_state.contains(WindowsModifiers::CONTROL)
-                    };
+                    let ctrl_on = effective_ctrl(mod_state, layout.has_alt_graph);
                     if !ctrl_on || ev_info.vkey == VK_PACKET {
                         ev_info.text = PartialText::FromUtf16;
                     } else {
@@ -307,6 +307,9 @@ impl KeyEventBuilder {
     }
 
     fn synthesize_kbd_state(state: ElementState, key_state: &[u8; 256]) -> Vec<MessageAsKeyEvent> {
+        const MODIFIER_VKS: [VIRTUAL_KEY; 6] =
+            [VK_LCONTROL, VK_LSHIFT, VK_LMENU, VK_RCONTROL, VK_RSHIFT, VK_RMENU];
+
         let mut events = Vec::new();
         let layout = LayoutCache::current_layout();
         let hkl = hkl_from_u64(layout.hkl);
@@ -322,15 +325,16 @@ impl KeyEventBuilder {
             is_down[usize::from(generic)] = false;
         }
 
-        for (vk, &down) in is_down.iter().enumerate() {
-            if !down {
-                continue;
+        let mut push_vk = |vkey: VIRTUAL_KEY, down: &mut [bool; 256]| {
+            let slot = &mut down[usize::from(vkey)];
+            if !*slot {
+                return;
             }
-            let vkey = vk as u16;
+            *slot = false;
             // SAFETY: queries Win32 extended scancode for the active layout.
-            let scancode = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC_EX, hkl) };
+            let scancode = unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl) };
             if scancode == 0 {
-                continue;
+                return;
             }
             let physical_key = from_win32_scancode(scancode);
             let mods = if caps_lock_on { WindowsModifiers::CAPS_LOCK } else { WindowsModifiers::empty() };
@@ -351,9 +355,39 @@ impl KeyEventBuilder {
                 },
                 is_synthetic: true,
             });
+        };
+
+        push_vk(VK_CAPITAL, &mut is_down);
+        match state {
+            ElementState::Pressed => {
+                for vk in 0u16..256 {
+                    if !MODIFIER_VKS.contains(&vk) {
+                        push_vk(vk, &mut is_down);
+                    }
+                }
+                for vk in MODIFIER_VKS {
+                    push_vk(vk, &mut is_down);
+                }
+            }
+            ElementState::Released => {
+                for vk in MODIFIER_VKS {
+                    push_vk(vk, &mut is_down);
+                }
+                for vk in 0u16..256 {
+                    push_vk(vk, &mut is_down);
+                }
+            }
         }
         events
     }
+}
+
+/// Returns whether `CONTROL` acts as a real Control modifier rather than Windows' synthetic
+/// `Ctrl+Alt` `AltGr` pair.
+#[inline]
+fn effective_ctrl(mods: WindowsModifiers, has_alt_graph: bool) -> bool {
+    mods.contains(WindowsModifiers::CONTROL)
+        && !(has_alt_graph && mods.contains(WindowsModifiers::ALT))
 }
 
 enum PartialLogicalKey {
@@ -407,7 +441,8 @@ impl PartialKeyEventInfo {
         let mods_without_ctrl = mods.remove_only_ctrl();
         let num_lock_on = (kbd_state[usize::from(VK_NUMLOCK)] & 1) != 0;
 
-        let code_as_key = if mods.contains(WindowsModifiers::CONTROL) {
+        let ctrl_on = effective_ctrl(mods, layout.has_alt_graph);
+        let code_as_key = if ctrl_on {
             match physical_key {
                 PhysicalKey::Code(KeyCode::NumLock) => Some(Key::Named(NamedKey::NumLock)),
                 PhysicalKey::Code(KeyCode::Pause) => Some(Key::Named(NamedKey::Pause)),
@@ -423,9 +458,7 @@ impl PartialKeyEventInfo {
 
         let logical_key = if let Some(key) = code_as_key.clone() {
             PartialLogicalKey::This(key)
-        } else if is_pressed
-            && (vkey == VK_PACKET || (key_is_char && !mods.contains(WindowsModifiers::CONTROL)))
-        {
+        } else if is_pressed && (vkey == VK_PACKET || (key_is_char && !ctrl_on)) {
             PartialLogicalKey::TextOr(prelim)
         } else {
             PartialLogicalKey::This(prelim)

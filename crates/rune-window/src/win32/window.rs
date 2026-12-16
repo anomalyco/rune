@@ -296,14 +296,17 @@ impl WindowBackend for Win32Window {
         crate::win32::ignore(unsafe { RedrawWindow(self.hwnd(), ptr::null(), ptr::null_mut(), RDW_INTERNALPAINT) });
     }
     fn reset_dead_keys(&self) {
-        // SAFETY: feeds an empty keyboard state for `VK_SPACE` to clear any pending dead-key state.
-        unsafe {
-            let vk = u32::from(VK_SPACE);
-            let sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
-            let kbd = [0u8; 256];
-            let mut buf = [0u16; 8];
-            let _ = ToUnicode(vk, sc, kbd.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 0);
-        }
+        self.thread_executor.execute_in_thread(|| {
+            // SAFETY: feeds an empty keyboard state for `VK_SPACE` on the UI thread to clear any
+            // pending dead-key state.
+            unsafe {
+                let vk = u32::from(VK_SPACE);
+                let sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+                let kbd = [0u8; 256];
+                let mut buf = [0u16; 8];
+                let _ = ToUnicode(vk, sc, kbd.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 0);
+            }
+        });
     }
     fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
         WindowArea::Inner.get_rect(self.hwnd()).map(|r| PhysicalPosition::new(r.left, r.top))
@@ -448,9 +451,8 @@ impl WindowBackend for Win32Window {
     fn set_ime_allowed(&self, allowed: bool) {
         let (window, state) = (self.window, Arc::clone(&self.window_state));
         self.thread_executor.execute_in_thread(move || {
-            state.lock().unwrap_or_else(|e| e.into_inner()).ime_allowed = allowed;
-            // SAFETY: associates or detaches IMM32 context on the UI thread.
-            unsafe { ImeContext::set_ime_allowed(window.raw(), allowed) };
+            // SAFETY: updates IMM32 context and state on the UI thread without holding `state`.
+            unsafe { ImeContext::apply_set_ime_allowed(window.raw(), allowed, &state) };
         });
     }
     fn focus_window(&self) {

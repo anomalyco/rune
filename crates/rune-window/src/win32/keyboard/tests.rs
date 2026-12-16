@@ -1,0 +1,343 @@
+//! Deterministic regression tests for `KeyEventBuilder` focus-blur and re-keydown clearing,
+//! synthetic focus modifier ordering, AltGr effective-Control handling, and `ToUnicodeEx` dead-key
+//! decoding with `wFlags = 0x4`.
+
+use std::ffi::c_void;
+use std::ptr;
+
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyboardLayoutList, HKL, KLF_NOTELLSHELL, LoadKeyboardLayoutW, MAPVK_VK_TO_VSC_EX,
+    MapVirtualKeyExW, ToUnicodeEx, UnloadKeyboardLayout, VK_A, VK_B, VK_BACK, VK_CAPITAL,
+    VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_OEM_7, VK_RCONTROL, VK_RMENU,
+    VK_RSHIFT, VK_SHIFT, VK_SPACE,
+};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
+    MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
+    WM_KILLFOCUS, WM_SYSCHAR,
+};
+
+use crate::event::ElementState;
+use crate::keyboard::scancode::from_win32_scancode;
+use crate::keyboard::{Key, KeyCode, NativeKeyCode, PhysicalKey, SmolStr};
+
+use super::layout::{LayoutCache, ToUnicodeResult, WindowsModifiers, decode_dead_key, hkl_from_u64};
+use super::super::dark_mode::win10_build_version;
+use super::super::encode_wide;
+use super::super::hooks::{create_standalone_hwnd, destroy_standalone_hwnd};
+use super::super::ignore;
+use super::super::wndproc::ProcResult;
+use super::{KeyEventBuilder, effective_ctrl};
+
+struct StandaloneHwnd(isize);
+
+impl StandaloneHwnd {
+    fn new() -> Self {
+        let raw = create_standalone_hwnd(0, 0, [0, 0, 0, 0], true)
+            .expect("standalone message-only test HWND creation failed");
+        Self(raw)
+    }
+
+    fn raw(&self) -> HWND {
+        ptr::with_exposed_provenance_mut::<c_void>(self.0 as usize)
+    }
+
+    fn drain_key_messages(&self) {
+        let mut msg = MSG::default();
+        // SAFETY: drains queued keyboard messages targeting this thread's test HWND.
+        while unsafe { PeekMessageW(&mut msg, self.raw(), WM_KEYFIRST, WM_KEYLAST, PM_REMOVE) } != 0 {}
+    }
+}
+
+impl Drop for StandaloneHwnd {
+    fn drop(&mut self) {
+        self.drain_key_messages();
+        destroy_standalone_hwnd(self.0);
+    }
+}
+
+#[test]
+fn killfocus_and_subsequent_keydown_clear_stale_event_info() {
+    let win = StandaloneHwnd::new();
+    let hwnd = win.raw();
+    let builder = KeyEventBuilder::default();
+    let down_a: isize = 0x001E_0001;
+    let down_b: isize = 0x0030_0001;
+    let mut result = ProcResult::DefWindowProc(0);
+
+    let stash_pending_a = || {
+        let mut res = ProcResult::DefWindowProc(0);
+        // SAFETY: queues a scalar `WM_CHAR` on this thread's test HWND so `WM_KEYDOWN` peeks it.
+        let posted = unsafe { PostMessageW(hwnd, WM_CHAR, 'a' as usize, down_a) };
+        assert_ne!(posted, 0);
+        let events =
+            builder.process_message(hwnd, WM_KEYDOWN, usize::from(VK_A), down_a, false, &mut res);
+        assert!(events.is_empty(), "WM_KEYDOWN followed by WM_CHAR should wait for WM_CHAR");
+        win.drain_key_messages();
+        assert!(builder.event_info.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        assert_eq!(*builder.building.lock().unwrap_or_else(|e| e.into_inner()), Some(down_a));
+    };
+
+    // `WM_KEYDOWN` -> `WM_KILLFOCUS` -> bare `WM_CHAR` must never resurrect pre-blur `KeyA`.
+    stash_pending_a();
+    ignore(builder.process_message(hwnd, WM_KILLFOCUS, 0, 0, false, &mut result));
+    assert!(builder.event_info.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    assert!(builder.building.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+    let char_events =
+        builder.process_message(hwnd, WM_CHAR, 'z' as usize, down_a, false, &mut result);
+    assert_eq!(char_events.len(), 1);
+    assert_eq!(
+        char_events[0].event.physical_key,
+        PhysicalKey::Unidentified(NativeKeyCode::Unidentified)
+    );
+    assert_eq!(char_events[0].event.logical_key, Key::Character(SmolStr::new("z")));
+    assert_eq!(char_events[0].event.text.as_deref(), Some("z"));
+
+    // `WM_KEYDOWN` -> `WM_KILLFOCUS` -> bare `WM_SYSCHAR` must be ignored.
+    stash_pending_a();
+    ignore(builder.process_message(hwnd, WM_KILLFOCUS, 0, 0, false, &mut result));
+    let sys_events =
+        builder.process_message(hwnd, WM_SYSCHAR, 'z' as usize, 1, false, &mut result);
+    assert!(sys_events.is_empty());
+
+    // A new `WM_KEYDOWN` clears any stale `event_info` before completing.
+    stash_pending_a();
+    let next_events =
+        builder.process_message(hwnd, WM_KEYDOWN, usize::from(VK_B), down_b, false, &mut result);
+    assert_eq!(next_events.len(), 1);
+    assert_eq!(next_events[0].event.physical_key, PhysicalKey::Code(KeyCode::KeyB));
+    assert!(builder.event_info.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+    // Stale `event_info` is also cleared before `is_fake` can return early on `Ctrl` + `AltGr`.
+    stash_pending_a();
+    let down_ralt: isize = 0x0138_0001;
+    let down_lctrl: isize = 0x001D_0001;
+    // SAFETY: queues a scalar extended `VK_RMENU` `WM_KEYDOWN` on this thread's test HWND.
+    let posted = unsafe { PostMessageW(hwnd, WM_KEYDOWN, usize::from(VK_RMENU), down_ralt) };
+    assert_ne!(posted, 0);
+    ignore(builder.process_message(
+        hwnd,
+        WM_KEYDOWN,
+        usize::from(VK_LCONTROL),
+        down_lctrl,
+        false,
+        &mut result,
+    ));
+    win.drain_key_messages();
+    assert!(builder.event_info.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+}
+
+#[test]
+fn synthesize_kbd_state_orders_modifiers_and_deduplicates() {
+    let layout = LayoutCache::current_layout();
+    let hkl = hkl_from_u64(layout.hkl);
+    // SAFETY: queries extended scancode for `VK_A` on the active layout.
+    let a_sc = unsafe { MapVirtualKeyExW(u32::from(VK_A), MAPVK_VK_TO_VSC_EX, hkl) };
+    assert_ne!(a_sc, 0);
+    let key_a = from_win32_scancode(a_sc);
+
+    let mut kbd = [0u8; 256];
+    for vk in [
+        VK_CAPITAL,
+        VK_BACK,
+        VK_A,
+        VK_SHIFT,
+        VK_CONTROL,
+        VK_MENU,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LMENU,
+        VK_RMENU,
+    ] {
+        kbd[usize::from(vk)] = 0x80;
+    }
+
+    let released = KeyEventBuilder::synthesize_kbd_state(ElementState::Released, &kbd);
+    assert!(released.iter().all(|e| e.is_synthetic && e.event.state == ElementState::Released));
+    let released_keys: Vec<PhysicalKey> = released.iter().map(|e| e.event.physical_key).collect();
+    assert_eq!(
+        released_keys,
+        [
+            PhysicalKey::Code(KeyCode::CapsLock),
+            PhysicalKey::Code(KeyCode::ControlLeft),
+            PhysicalKey::Code(KeyCode::ShiftLeft),
+            PhysicalKey::Code(KeyCode::AltLeft),
+            PhysicalKey::Code(KeyCode::ControlRight),
+            PhysicalKey::Code(KeyCode::ShiftRight),
+            PhysicalKey::Code(KeyCode::AltRight),
+            PhysicalKey::Code(KeyCode::Backspace),
+            key_a,
+        ]
+    );
+
+    let pressed = KeyEventBuilder::synthesize_kbd_state(ElementState::Pressed, &kbd);
+    assert!(pressed.iter().all(|e| e.is_synthetic && e.event.state == ElementState::Pressed));
+    let pressed_keys: Vec<PhysicalKey> = pressed.iter().map(|e| e.event.physical_key).collect();
+    assert_eq!(
+        pressed_keys,
+        [
+            PhysicalKey::Code(KeyCode::CapsLock),
+            PhysicalKey::Code(KeyCode::Backspace),
+            key_a,
+            PhysicalKey::Code(KeyCode::ControlLeft),
+            PhysicalKey::Code(KeyCode::ShiftLeft),
+            PhysicalKey::Code(KeyCode::AltLeft),
+            PhysicalKey::Code(KeyCode::ControlRight),
+            PhysicalKey::Code(KeyCode::ShiftRight),
+            PhysicalKey::Code(KeyCode::AltRight),
+        ]
+    );
+
+    // Toggled-only Caps Lock (bit 0 set, bit 7 clear) must not emit a synthetic key event.
+    let mut toggled_only = [0u8; 256];
+    toggled_only[usize::from(VK_CAPITAL)] = 0x01;
+    assert!(KeyEventBuilder::synthesize_kbd_state(ElementState::Released, &toggled_only).is_empty());
+}
+
+#[test]
+fn effective_ctrl_ignores_alt_graph_ctrl_alt_pair() {
+    let none = WindowsModifiers::empty();
+    let ctrl = WindowsModifiers::CONTROL;
+    let alt = WindowsModifiers::ALT;
+    let ctrl_alt = WindowsModifiers::CONTROL | WindowsModifiers::ALT;
+
+    assert!(!effective_ctrl(none, false));
+    assert!(!effective_ctrl(none, true));
+    assert!(!effective_ctrl(alt, false));
+    assert!(!effective_ctrl(alt, true));
+    assert!(effective_ctrl(ctrl, false));
+    assert!(effective_ctrl(ctrl, true));
+    assert!(effective_ctrl(ctrl_alt, false));
+    assert!(!effective_ctrl(ctrl_alt, true));
+}
+
+#[test]
+fn decode_dead_key_and_live_to_unicode_preserve_state() {
+    assert_eq!(decode_dead_key(&[u16::from(b'^'), 0], -1), ToUnicodeResult::Dead(Some('^')));
+    assert_eq!(decode_dead_key(&[0xD83D, 0xDE00, 0], -2), ToUnicodeResult::Dead(Some('😀')));
+    assert_eq!(decode_dead_key(&[0xD83D, 0xDE00], -1), ToUnicodeResult::Dead(None));
+    assert_eq!(decode_dead_key(&[], -1), ToUnicodeResult::Dead(None));
+    assert_eq!(decode_dead_key(&[0x00B4, 0], i32::MIN), ToUnicodeResult::Dead(Some('\u{00B4}')));
+
+    if !win10_build_version().is_some_and(|b| b >= 14393) {
+        return;
+    }
+
+    // Probe US-International (`00020409`) without activating it; skip cleanly if unavailable.
+    // SAFETY: queries count of currently loaded keyboard layouts.
+    let count = unsafe { GetKeyboardLayoutList(0, ptr::null_mut()) };
+    let existing: Vec<HKL> = if count > 0 {
+        let mut list = vec![ptr::null_mut(); count as usize];
+        // SAFETY: `list` has `count` writable `HKL` slots.
+        let filled = unsafe { GetKeyboardLayoutList(count, list.as_mut_ptr()) };
+        list.truncate(filled.max(0) as usize);
+        list
+    } else {
+        Vec::new()
+    };
+    let klid = encode_wide("00020409");
+    // SAFETY: loads US-International without activating it or notifying the shell.
+    let hkl = unsafe { LoadKeyboardLayoutW(klid.as_ptr(), KLF_NOTELLSHELL) };
+    if hkl.is_null() {
+        return;
+    }
+    let was_loaded = existing.contains(&hkl);
+
+    struct LayoutGuard {
+        hkl: HKL,
+        unload: bool,
+        sc_space: u32,
+    }
+    impl Drop for LayoutGuard {
+        fn drop(&mut self) {
+            let kbd = [0u8; 256];
+            let mut buf = [0u16; 8];
+            // SAFETY: clears any pending dead key on the test thread before returning.
+            ignore(unsafe {
+                ToUnicodeEx(
+                    u32::from(VK_SPACE),
+                    self.sc_space,
+                    kbd.as_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    0,
+                    self.hkl,
+                )
+            });
+            if self.unload {
+                // SAFETY: unloads the layout this test loaded and never activated.
+                ignore(unsafe { UnloadKeyboardLayout(self.hkl) });
+            }
+        }
+    }
+
+    // SAFETY: queries extended scancodes on `hkl`.
+    let (sc_quote, sc_a, sc_b, sc_space) = unsafe {
+        (
+            MapVirtualKeyExW(u32::from(VK_OEM_7), MAPVK_VK_TO_VSC_EX, hkl),
+            MapVirtualKeyExW(u32::from(VK_A), MAPVK_VK_TO_VSC_EX, hkl),
+            MapVirtualKeyExW(u32::from(VK_B), MAPVK_VK_TO_VSC_EX, hkl),
+            MapVirtualKeyExW(u32::from(VK_SPACE), MAPVK_VK_TO_VSC_EX, hkl),
+        )
+    };
+    let _guard = LayoutGuard { hkl, unload: !was_loaded, sc_space };
+    if sc_quote == 0 || sc_a == 0 || sc_b == 0 || sc_space == 0 {
+        return;
+    }
+
+    let kbd = [0u8; 256];
+    let mut buf = [0u16; 8];
+    // SAFETY: clears any pre-existing dead-key state on the calling thread.
+    ignore(unsafe {
+        ToUnicodeEx(u32::from(VK_SPACE), sc_space, kbd.as_ptr(), buf.as_mut_ptr(), 8, 0, hkl)
+    });
+
+    let probed = LayoutCache::to_unicode_string(&kbd, u32::from(VK_OEM_7), sc_quote, hkl);
+    if !matches!(probed, ToUnicodeResult::Dead(Some(_))) {
+        return;
+    }
+
+    // Probing with `wFlags = 0x4` must not arm a pending dead key on the calling thread.
+    // SAFETY: translates `VK_A` into `buf` with clean keyboard state.
+    let plain_len = unsafe {
+        ToUnicodeEx(u32::from(VK_A), sc_a, kbd.as_ptr(), buf.as_mut_ptr(), 8, 0, hkl)
+    };
+    assert_eq!(plain_len, 1);
+    assert_eq!(buf[0], u16::from(b'a'));
+
+    // Probing another key with `wFlags = 0x4` must also preserve an already-pending dead key.
+    // SAFETY: establishes baseline dead-key + `'a'` composition on `hkl`.
+    let planted_base = unsafe {
+        ToUnicodeEx(u32::from(VK_OEM_7), sc_quote, kbd.as_ptr(), buf.as_mut_ptr(), 8, 0, hkl)
+    };
+    if planted_base >= 0 {
+        return;
+    }
+    // SAFETY: consumes the baseline dead key with `'a'`.
+    let base_len = unsafe {
+        ToUnicodeEx(u32::from(VK_A), sc_a, kbd.as_ptr(), buf.as_mut_ptr(), 8, 0, hkl)
+    };
+    if base_len <= 0 {
+        return;
+    }
+    let expected = buf[..(base_len as usize).min(buf.len())].to_vec();
+    if expected == [u16::from(b'a')] {
+        return;
+    }
+
+    // SAFETY: plants a dead key on the calling thread.
+    let planted = unsafe {
+        ToUnicodeEx(u32::from(VK_OEM_7), sc_quote, kbd.as_ptr(), buf.as_mut_ptr(), 8, 0, hkl)
+    };
+    assert!(planted < 0);
+    ignore(LayoutCache::to_unicode_string(&kbd, u32::from(VK_B), sc_b, hkl));
+    // SAFETY: consumes the still-pending dead key with `'a'`.
+    let after_len = unsafe {
+        ToUnicodeEx(u32::from(VK_A), sc_a, kbd.as_ptr(), buf.as_mut_ptr(), 8, 0, hkl)
+    };
+    assert!(after_len > 0);
+    assert_eq!(&buf[..(after_len as usize).min(buf.len())], expected.as_slice());
+}

@@ -13,6 +13,7 @@ crate::link::link!("user32.dll" "system" {
     pub fn GetKeyState(nvirtkey: i32) -> i16;
     pub fn GetLastInputInfo(plii: *mut LASTINPUTINFO) -> crate::core::BOOL;
     pub fn IsWindowEnabled(hwnd: crate::Win32::Foundation::HWND) -> crate::core::BOOL;
+    pub fn LoadKeyboardLayoutW(pwszklid: crate::core::PCWSTR, flags: ACTIVATE_KEYBOARD_LAYOUT_FLAGS) -> HKL;
     pub fn MapVirtualKeyExW(ucode: u32, umaptype: MAP_VIRTUAL_KEY_TYPE, dwhkl: HKL) -> u32;
     pub fn MapVirtualKeyW(ucode: u32, umaptype: MAP_VIRTUAL_KEY_TYPE) -> u32;
     pub fn RegisterHotKey(hwnd: crate::Win32::Foundation::HWND, id: i32, fsmodifiers: HOT_KEY_MODIFIERS, vk: u32) -> crate::core::BOOL;
@@ -23,15 +24,18 @@ crate::link::link!("user32.dll" "system" {
     pub fn ToUnicode(wvirtkey: u32, wscancode: u32, lpkeystate: *const u8, pwszbuff: crate::core::PWSTR, cchbuff: i32, wflags: u32) -> i32;
     pub fn ToUnicodeEx(wvirtkey: u32, wscancode: u32, lpkeystate: *const u8, pwszbuff: crate::core::PWSTR, cchbuff: i32, wflags: u32, dwhkl: HKL) -> i32;
     pub fn TrackMouseEvent(lpeventtrack: *mut TRACKMOUSEEVENT) -> crate::core::BOOL;
+    pub fn UnloadKeyboardLayout(hkl: HKL) -> crate::core::BOOL;
     pub fn UnregisterHotKey(hwnd: crate::Win32::Foundation::HWND, id: i32) -> crate::core::BOOL;
 });
 
+pub type ACTIVATE_KEYBOARD_LAYOUT_FLAGS = u32;
 pub type HKL = *mut ::core::ffi::c_void;
 pub type HOT_KEY_MODIFIERS = u32;
 pub type MAP_VIRTUAL_KEY_TYPE = u32;
 pub type TRACKMOUSEEVENT_FLAGS = u32;
 pub type VIRTUAL_KEY = u16;
 
+pub const KLF_NOTELLSHELL: ACTIVATE_KEYBOARD_LAYOUT_FLAGS = 128u32;
 pub const MAPVK_VK_TO_VSC: MAP_VIRTUAL_KEY_TYPE = 0u32;
 pub const MAPVK_VK_TO_VSC_EX: MAP_VIRTUAL_KEY_TYPE = 4u32;
 pub const MAPVK_VSC_TO_VK_EX: MAP_VIRTUAL_KEY_TYPE = 3u32;
@@ -49,6 +53,7 @@ pub const VK_ACCEPT: VIRTUAL_KEY = 30u16;
 pub const VK_ADD: VIRTUAL_KEY = 107u16;
 pub const VK_APPS: VIRTUAL_KEY = 93u16;
 pub const VK_ATTN: VIRTUAL_KEY = 246u16;
+pub const VK_B: VIRTUAL_KEY = 66u16;
 pub const VK_BACK: VIRTUAL_KEY = 8u16;
 pub const VK_BROWSER_BACK: VIRTUAL_KEY = 166u16;
 pub const VK_BROWSER_FAVORITES: VIRTUAL_KEY = 171u16;
@@ -136,6 +141,7 @@ pub const VK_NUMPAD6: VIRTUAL_KEY = 102u16;
 pub const VK_NUMPAD7: VIRTUAL_KEY = 103u16;
 pub const VK_NUMPAD8: VIRTUAL_KEY = 104u16;
 pub const VK_NUMPAD9: VIRTUAL_KEY = 105u16;
+pub const VK_OEM_7: VIRTUAL_KEY = 222u16;
 pub const VK_OEM_ATTN: VIRTUAL_KEY = 240u16;
 pub const VK_OEM_AUTO: VIRTUAL_KEY = 243u16;
 pub const VK_OEM_BACKTAB: VIRTUAL_KEY = 245u16;

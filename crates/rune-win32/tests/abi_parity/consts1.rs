@@ -313,6 +313,9 @@ fn consts1() {
     check_val!(Win32::UI::Shell::TBPF_INDETERMINATE);
     check_val!(Win32::UI::Shell::TBPF_NOPROGRESS);
     check_val!(Win32::UI::Shell::TBPF_PAUSED);
+    check_val!(Win32::UI::Input::KeyboardAndMouse::KLF_NOTELLSHELL);
+    check_val!(Win32::UI::Input::KeyboardAndMouse::VK_B);
+    check_val!(Win32::UI::Input::KeyboardAndMouse::VK_OEM_7);
     // SAFETY: Both constants expand via `w!` to NUL-terminated static UTF-16 literals.
     unsafe {
         assert_eq!(

@@ -226,4 +226,5 @@ fn layout1() {
     check_default::<rune_win32::Win32::UI::Shell::SHELLEXECUTEINFOW>();
     check_layout!(Win32::UI::Shell::SHELLEXECUTEINFOW_0);
     check_default::<rune_win32::Win32::UI::Shell::SHELLEXECUTEINFOW_0>();
+    check_layout!(Win32::UI::Input::KeyboardAndMouse::ACTIVATE_KEYBOARD_LAYOUT_FLAGS);
 }

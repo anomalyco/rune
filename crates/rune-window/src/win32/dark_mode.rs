@@ -19,7 +19,7 @@ use crate::window::Theme;
 use super::dll::{self, WCA_USEDARKMODECOLORS, WindowCompositionAttribData};
 use super::encode_wide;
 
-fn win10_build_version() -> Option<u32> {
+pub(crate) fn win10_build_version() -> Option<u32> {
     static BUILD: OnceLock<Option<u32>> = OnceLock::new();
     *BUILD.get_or_init(|| {
         let rtl_get_version = dll::rtl_get_version()?;
