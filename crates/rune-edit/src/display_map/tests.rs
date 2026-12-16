@@ -64,7 +64,7 @@ fn canonicalize_sorts_merges_and_clamps_utf8_boundaries() {
         assert_eq!(e.model_index_start(d), e.text.floor_char_boundary(m_start));
     }
     for m in 0..=e.text.len() {
-        assert_eq!(e.display_index(m), map.model_to_display(m));
+        assert_eq!(e.display_index(m), map.model_to_display(e.text.floor_char_boundary(m)));
     }
 }
 

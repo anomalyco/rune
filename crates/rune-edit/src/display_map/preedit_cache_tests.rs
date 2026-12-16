@@ -637,6 +637,7 @@ fn preedit_layout_navigation_and_kill_never_slice_mid_utf8_or_misfire_replacemen
     vert.set_caret(0);
     vert.ime(&Ime::Preedit("x".into(), Some((1, 1)), Vec::new()));
     assert_eq!(vert.display(), ("xa🌍🌍".into(), Some((0, 1))));
+    assert_eq!(vert.display_index(3), 2);
     assert!(matches!(vert.display_map_cow(), Cow::Borrowed(_)));
     vert.key_in_on(&KeyEvent::from(Key::Down), Some(flow), KeyPlatform::Linux);
     assert_eq!(vert.range(), (5, 5));
@@ -697,6 +698,9 @@ fn preedit_layout_navigation_and_kill_never_slice_mid_utf8_or_misfire_replacemen
     assert_eq!(rep.display_selection_range(3, 1), (9, 7));
     assert_eq!(rep.display_selection_range(0, 6), (0, 9));
     assert_eq!(rep.display_selection_range(6, 0), (9, 0));
+    assert_eq!(rep.display_selection_range(1, 7), (7, 9));
+    assert_eq!(rep.display_selection_range(7, 1), (9, 7));
+    assert_eq!(rep.display_selection_range(6, 7), (9, 9));
     assert_eq!(rep.display_selection_range(1, 8), (7, 11));
     assert_eq!(rep.display_selection_range(8, 1), (11, 7));
 }
