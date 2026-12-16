@@ -565,6 +565,8 @@ impl Dx12CommandEncoder {
         }
 
         let validated_ds = if let Some(ref ds) = desc.depth_stencil_attachment {
+            let (depth_included, stencil_included) =
+                clear::dsv_included_planes(ds.view.format, ds.view.aspect);
             let (dsv_flags, ds_planes) = clear::plan_dsv_attachment(
                 ds.view.format, ds.view.aspect, ds.depth_ops.is_some(), ds.stencil_ops.is_some(),
             );
@@ -574,7 +576,10 @@ impl Dx12CommandEncoder {
                 .ok_or_else(|| Dx12Error::InvalidArgument("depth attachment lacks DSV".into()))?;
             let (depth_ops, stencil_ops) =
                 clear::writable_dsv_ops(ds.view.format, dsv_flags, ds.depth_ops, ds.stencil_ops);
-            init::push_depth_stencil_lazy_init(&mut pending_lazy, ds.view, depth_ops, stencil_ops);
+            init::push_depth_stencil_lazy_init(
+                &mut pending_lazy, ds.view, depth_included, stencil_included, depth_ops,
+                stencil_ops,
+            );
             if vp_w == 0 {
                 vp_w = (ds.view.texture.size.width >> ds.view.base_mip).max(1);
                 vp_h = (ds.view.texture.size.height >> ds.view.base_mip).max(1);

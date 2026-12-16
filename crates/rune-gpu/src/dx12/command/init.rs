@@ -543,29 +543,44 @@ pub(super) fn push_color_attachment_lazy_init<'a>(
     }
 }
 
-pub(super) fn push_depth_stencil_lazy_init<'a>(
-    out: &mut Vec<PendingLazyInit<'a>>,
-    view: &'a Dx12TextureView,
+/// Returns `(planes, len)` of `(plane, needs_clear, next_init)` entries for included depth/stencil
+/// planes only (omitting excluded planes; keeping included `None`-op planes as `(p, true, true)`).
+pub(super) fn depth_stencil_lazy_init_planes(
+    texture_format: types::TextureFormat,
+    depth_included: bool,
+    stencil_included: bool,
     depth_ops: Option<types::Operations<f32>>,
     stencil_ops: Option<types::Operations<u32>>,
-) {
-    if view.texture.lazy_init.is_none() {
-        return;
-    }
-    let (has_d, has_s) = (view.texture.format.has_depth_aspect(), view.texture.format.has_stencil_aspect());
-    let mut planes = [(0u32, false, false); 2];
-    let mut len = 0usize;
-    if has_d {
+) -> ([(u32, bool, bool); 2], usize) {
+    let (has_d, has_s) = (texture_format.has_depth_aspect(), texture_format.has_stencil_aspect());
+    let (mut planes, mut len) = ([(0u32, false, false); 2], 0usize);
+    if has_d && depth_included {
         let needs_clear = depth_ops.is_none_or(|o| !matches!(o.load, types::LoadOp::Clear(_)));
         planes[len] = (0, needs_clear, depth_ops.is_none_or(|o| o.store == types::StoreOp::Store));
         len += 1;
     }
-    if has_s {
+    if has_s && stencil_included {
         let needs_clear = stencil_ops.is_none_or(|o| !matches!(o.load, types::LoadOp::Clear(_)));
         let next_init = stencil_ops.is_none_or(|o| o.store == types::StoreOp::Store);
         planes[len] = (u32::from(has_d), needs_clear, next_init);
         len += 1;
     }
+    (planes, len)
+}
+
+pub(super) fn push_depth_stencil_lazy_init<'a>(
+    out: &mut Vec<PendingLazyInit<'a>>,
+    view: &'a Dx12TextureView,
+    depth_included: bool,
+    stencil_included: bool,
+    depth_ops: Option<types::Operations<f32>>,
+    stencil_ops: Option<types::Operations<u32>>,
+) {
+    if view.texture.lazy_init.is_none() { return; }
+    let (planes, len) = depth_stencil_lazy_init_planes(
+        view.texture.format, depth_included, stencil_included, depth_ops, stencil_ops,
+    );
+    if len == 0 { return; }
     for layer in view_layer_range(view) {
         out.push(PendingLazyInit { texture: &view.texture, mip: view.base_mip, layer, planes, len });
     }

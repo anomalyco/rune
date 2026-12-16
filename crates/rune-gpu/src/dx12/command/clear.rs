@@ -38,6 +38,19 @@ pub(crate) const fn combine_texture_state(
     }
 }
 
+/// Returns `(depth_included, stencil_included)` for a depth/stencil view with `view_format` and
+/// `aspect`, excluding planes absent from `view_format` or excluded by `aspect`.
+#[inline]
+pub(super) fn dsv_included_planes(
+    view_format: types::TextureFormat,
+    aspect: types::TextureAspect,
+) -> (bool, bool) {
+    (
+        view_format.has_depth_aspect() && aspect != types::TextureAspect::StencilOnly,
+        view_format.has_stencil_aspect() && aspect != types::TextureAspect::DepthOnly,
+    )
+}
+
 /// Plans `D3D12_DSV_FLAGS` and per-plane target states (`[plane 0, plane 1]`) for a render-pass
 /// depth-stencil attachment.
 ///
@@ -51,28 +64,23 @@ pub(crate) fn plan_dsv_attachment(
     has_depth_ops: bool,
     has_stencil_ops: bool,
 ) -> (D3D12_DSV_FLAGS, [Option<D3D12_RESOURCE_STATES>; 2]) {
+    let (depth_included, stencil_included) = dsv_included_planes(view_format, aspect);
     if d3d12_plane_count(view_format) == 2 {
-        let depth_write = view_format.has_depth_aspect()
-            && aspect != types::TextureAspect::StencilOnly
-            && has_depth_ops;
-        let stencil_write = view_format.has_stencil_aspect()
-            && aspect != types::TextureAspect::DepthOnly
-            && has_stencil_ops;
         let mut flags = D3D12_DSV_FLAG_NONE;
-        let p0 = if depth_write {
+        let p0 = if depth_included && has_depth_ops {
             D3D12_RESOURCE_STATE_DEPTH_WRITE
         } else {
             flags |= D3D12_DSV_FLAG_READ_ONLY_DEPTH;
             D3D12_RESOURCE_STATE_DEPTH_READ
         };
-        let p1 = if stencil_write {
+        let p1 = if stencil_included && has_stencil_ops {
             D3D12_RESOURCE_STATE_DEPTH_WRITE
         } else {
             flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
             D3D12_RESOURCE_STATE_DEPTH_READ
         };
         (flags, [Some(p0), Some(p1)])
-    } else if has_depth_ops && aspect != types::TextureAspect::StencilOnly {
+    } else if depth_included && has_depth_ops {
         (D3D12_DSV_FLAG_NONE, [Some(D3D12_RESOURCE_STATE_DEPTH_WRITE), None])
     } else {
         (D3D12_DSV_FLAG_READ_ONLY_DEPTH, [Some(D3D12_RESOURCE_STATE_DEPTH_READ), None])

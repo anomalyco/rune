@@ -463,3 +463,83 @@ fn writable_dsv_ops_masks_read_only_and_aspect_excluded_planes() {
     let (flags, _) = plan_dsv_attachment(Tf::Rgba8Unorm, Ta::All, true, true);
     assert_eq!(writable_dsv_ops(Tf::Rgba8Unorm, flags, d_clear, s_clear), (None, None));
 }
+
+#[test]
+fn depth_stencil_lazy_init_omits_excluded_planes_and_keeps_included_readonly() {
+    use super::clear::{dsv_included_planes, plan_dsv_attachment, writable_dsv_ops};
+    use super::init::depth_stencil_lazy_init_planes;
+    use crate::types::{LoadOp, Operations, StoreOp, TextureAspect as Ta, TextureFormat as Tf};
+
+    let d_clear = Some(Operations { load: LoadOp::Clear(1.0_f32), store: StoreOp::Store });
+    let d_clear_discard =
+        Some(Operations { load: LoadOp::Clear(1.0_f32), store: StoreOp::Discard });
+    let d_load_discard = Some(Operations { load: LoadOp::Load, store: StoreOp::Discard });
+    let s_clear = Some(Operations { load: LoadOp::Clear(7_u32), store: StoreOp::Store });
+    let s_load_store = Some(Operations { load: LoadOp::Load, store: StoreOp::Store });
+    let s_load_discard = Some(Operations { load: LoadOp::Load, store: StoreOp::Discard });
+
+    let record = |tex_fmt: Tf,
+                  view_fmt: Tf,
+                  aspect: Ta,
+                  d: Option<Operations<f32>>,
+                  s: Option<Operations<u32>>| {
+        let (d_inc, s_inc) = dsv_included_planes(view_fmt, aspect);
+        let (flags, _) = plan_dsv_attachment(view_fmt, aspect, d.is_some(), s.is_some());
+        let (eff_d, eff_s) = writable_dsv_ops(view_fmt, flags, d, s);
+        let (planes, len) = depth_stencil_lazy_init_planes(tex_fmt, d_inc, s_inc, eff_d, eff_s);
+        planes[..len].to_vec()
+    };
+
+    for fmt in [Tf::Depth24PlusStencil8, Tf::Depth32FloatStencil8] {
+        // DepthOnly: stencil plane 1 is omitted (neither needs_clear nor next_init recorded).
+        assert_eq!(record(fmt, fmt, Ta::DepthOnly, None, s_clear), [(0, true, true)]);
+        assert_eq!(record(fmt, fmt, Ta::DepthOnly, d_clear, s_clear), [(0, false, true)]);
+        assert_eq!(
+            record(fmt, fmt, Ta::DepthOnly, d_clear_discard, s_load_discard),
+            [(0, false, false)]
+        );
+        // StencilOnly: depth plane 0 is omitted; stencil retains lazy-init plane index 1.
+        assert_eq!(record(fmt, fmt, Ta::StencilOnly, d_clear, None), [(1, true, true)]);
+        assert_eq!(record(fmt, fmt, Ta::StencilOnly, d_clear, s_clear), [(1, false, true)]);
+        assert_eq!(
+            record(fmt, fmt, Ta::StencilOnly, d_load_discard, s_load_store),
+            [(1, true, true)]
+        );
+        // All: genuinely included read-only planes still record `(plane, true, true)`.
+        assert_eq!(
+            record(fmt, fmt, Ta::All, None, s_clear),
+            [(0, true, true), (1, false, true)]
+        );
+        assert_eq!(
+            record(fmt, fmt, Ta::All, d_clear_discard, None),
+            [(0, false, false), (1, true, true)]
+        );
+        assert_eq!(record(fmt, fmt, Ta::All, None, None), [(0, true, true), (1, true, true)]);
+    }
+
+    // Single-aspect view formats over a combined depth-stencil texture omit the absent plane.
+    assert_eq!(
+        record(Tf::Depth24PlusStencil8, Tf::Stencil8, Ta::All, d_clear, s_clear),
+        [(1, false, true)]
+    );
+    assert_eq!(
+        record(Tf::Depth24PlusStencil8, Tf::Depth24Plus, Ta::All, d_clear, s_clear),
+        [(0, false, true)]
+    );
+
+    // Single-aspect textures omit everything when excluded and preserve lazy-init plane index 0.
+    assert_eq!(record(Tf::Stencil8, Tf::Stencil8, Ta::All, None, None), [(0, true, true)]);
+    assert_eq!(record(Tf::Stencil8, Tf::Stencil8, Ta::All, d_clear, s_clear), [(0, false, true)]);
+    assert!(record(Tf::Stencil8, Tf::Stencil8, Ta::DepthOnly, d_clear, s_clear).is_empty());
+
+    assert_eq!(record(Tf::Depth32Float, Tf::Depth32Float, Ta::All, None, None), [(0, true, true)]);
+    assert_eq!(
+        record(Tf::Depth32Float, Tf::Depth32Float, Ta::DepthOnly, None, s_clear),
+        [(0, true, true)]
+    );
+    assert_eq!(
+        record(Tf::Depth32Float, Tf::Depth32Float, Ta::DepthOnly, d_clear, s_clear),
+        [(0, false, true)]
+    );
+    assert!(record(Tf::Depth32Float, Tf::Depth32Float, Ta::StencilOnly, d_clear, s_clear).is_empty());
+}
