@@ -600,7 +600,7 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
 fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
     let Some((_inst, _adapter, device, queue)) = try_open_device() else { return };
     let extent = Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
-    let desc = TextureDescriptor {
+    let desc: TextureDescriptor<_, &[TextureFormat]> = TextureDescriptor {
         label: Some("reordered_undef"),
         size: extent,
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,

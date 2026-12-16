@@ -682,7 +682,7 @@ impl VulkanBuffer {
                         }
                         _ => true,
                     };
-                    if !invalid_ok { let _ = state.unmap(); }
+                    if !invalid_ok { state.unmap().ok(); }
                     if invalid_ok && state.try_complete(map_gen, completed).ok().flatten().is_some() {
                         Ok(())
                     } else {
@@ -690,7 +690,7 @@ impl VulkanBuffer {
                     }
                 } else {
                     if matches!(*state, BufferMapState::Pending { generation, .. } if generation == map_gen.0) {
-                        let _ = state.unmap();
+                        state.unmap().ok();
                     }
                     Err(BufferAsyncError)
                 }
