@@ -642,7 +642,7 @@ pub(super) fn text_html_bounded(
     let images: Vec<(usize, usize)> = spec.labelled_images().map(|(a, b, _)| (a as usize, b as usize)).collect();
     cuts.extend(images.iter().flat_map(|&(a, b)| [a, b]));
     cuts.retain(|&c| c <= content.len() && content.is_char_boundary(c) && !images.iter().any(|&(a, b)| a < c && c < b));
-    cuts.sort_unstable();
+    rune_core::sort::sort_usize(&mut cuts);
     cuts.dedup();
     let cap = writer.remaining().map_or(content.len(), |rem| content.len().min(rem));
     let mut out = String::with_capacity(cap);

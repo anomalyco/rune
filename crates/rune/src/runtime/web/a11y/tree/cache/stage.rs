@@ -287,7 +287,7 @@ impl MirrorTreeCache {
             } else {
                 self.old_spans_map.reserve(self.reused_spans.len());
                 for sp in &self.reused_spans { self.old_spans_map.push((sp.old_start, sp.len, sp.new_start)); }
-                self.old_spans_map.sort_unstable_by_key(|&(os, _, _)| os);
+                rune_core::sort::small_sort_unstable_by(&mut self.old_spans_map, |a, b| a.0 < b.0);
                 let mut end = 0usize;
                 self.old_spans_map.iter().all(|&(os, l, _)| {
                     let Some(ne) = os.checked_add(l) else { return false; };
@@ -340,7 +340,9 @@ impl MirrorTreeCache {
                     old_ns.push((os, len as usize));
                 }
             }
-            if !sorted { old_ns.sort_unstable_by_key(|&(os, _)| os); }
+            if !sorted {
+                rune_core::sort::small_sort_unstable_by(old_ns, |a, b| a.0 < b.0);
+            }
             let old_n_len = self.cur.nodes.len();
             let mut pos = 0usize;
             for &(os, l) in old_ns.iter() {

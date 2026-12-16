@@ -1,0 +1,1 @@
+- Route the 12 `sort_unstable*` call sites in `rune::runtime::web` (web accessibility mirror diffing/cache and static HTML/CSS export) through `rune_core::sort::sort_usize` and `rune_core::sort::small_sort_unstable_by` to deduplicate `core::slice` `ipnsort` instantiations without changing ordering semantics or crate dependencies.

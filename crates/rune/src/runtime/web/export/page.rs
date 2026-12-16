@@ -554,7 +554,9 @@ pub(crate) fn page_with_limit(
             continue;
         }
         let mut sorted: Vec<(&String, &String)> = rules.iter().collect();
-        sorted.sort_unstable_by(|a, b| a.1.len().cmp(&b.1.len()).then(a.1.cmp(b.1)));
+        rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| {
+            (a.1.len(), a.1) < (b.1.len(), b.1)
+        });
         if k > 0 {
             decl_buf.clear();
             write!(decl_buf, "@media (min-width:{}px){{", widths[k].0).ok();

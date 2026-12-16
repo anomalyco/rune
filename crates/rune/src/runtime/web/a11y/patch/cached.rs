@@ -222,7 +222,9 @@ impl PatchState {
             prev_os = sp.old_start;
             self.scratch.old_spans.push((sp.old_start, sp.len));
         }
-        if !sorted { self.scratch.old_spans.sort_unstable_by_key(|&(s, _)| s); }
+        if !sorted {
+            rune_core::sort::small_sort_unstable_by(&mut self.scratch.old_spans, |a, b| a.0 < b.0);
+        }
         let mut check_end = 0usize;
         for &(s, l) in &self.scratch.old_spans {
             if s < check_end || s + l > prev.items_len {
@@ -302,7 +304,7 @@ impl PatchState {
                 removed.push(oks.to_owned());
             }
         }
-        removed.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut removed, |a, b| a < b);
         for_each_new_gap(next.items.len(), spans, |ni| {
             mark(parent_slot, parent_rc(&next.items, ni, &empty));
             true
@@ -440,7 +442,7 @@ impl PatchState {
         self.sent.retain(|k, entry| {
             if entry.seen_epoch == epoch { true } else { removed.push(k.clone()); false }
         });
-        removed.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut removed, |a, b| a < b);
         let mut upserts = Vec::new();
         for &idx in upsert_order.iter() {
             let ks: &str = &items[idx].key;
