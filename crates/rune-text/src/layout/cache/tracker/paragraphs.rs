@@ -372,11 +372,11 @@ impl Cache<Rc<ParagraphLayout>> {
         let mut seen: rune_core::fx::FxHashSet<usize> = rune_core::fx::FxHashSet::default();
         let mut total = 0usize;
         for entry in self.map.values() {
-            if let Some((addr, bytes)) = entry.value.wrap_cache_accounting()
-                && seen.insert(addr)
-            {
-                total = total.saturating_add(bytes);
-            }
+            entry.value.visit_wrap_cache_allocs(|addr, bytes| {
+                if seen.insert(addr) {
+                    total = total.saturating_add(bytes);
+                }
+            });
         }
         total
     }

@@ -3,9 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+use std::any::Any;
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::rc::Rc;
+#[cfg(test)]
+use std::rc::Weak;
 
 use crate::layout::cache::CacheLease;
 
@@ -38,7 +42,7 @@ impl WrapLineage {
     }
 
     #[inline] fn add(&self, delta: usize) { self.live_bytes.set(self.live_bytes.get().saturating_add(delta)); }
-    #[inline] fn live_bytes(&self) -> usize { self.live_bytes.get() }
+    #[cfg(test)] #[inline] fn live_bytes(&self) -> usize { self.live_bytes.get() }
 
     #[inline]
     fn sub(&self, delta: usize) {
@@ -137,6 +141,15 @@ impl ChunkedRows {
 #[inline] const fn max_chunks_for(row_budget: usize) -> usize { row_budget.saturating_sub(lineage_box_bytes()) / PER_CHUNK_BYTES }
 #[inline] const fn max_chunked_rows(row_budget: usize) -> usize { max_chunks_for(row_budget).saturating_mul(CHUNK_ROWS) }
 #[inline] const fn chunked_bytes_for(rows: usize) -> usize { lineage_box_bytes().saturating_add(rows.div_ceil(CHUNK_ROWS).saturating_mul(PER_CHUNK_BYTES)) }
+#[inline] const fn should_chunk(rows: usize, max_bytes: usize) -> bool { max_bytes >= CHUNK_MIN_BUDGET && rows > CHUNK_MIN_ROWS }
+
+fn downgrade_to_flat(cr: &ChunkedRows, keep: usize) -> RowStorage {
+    if keep == 0 { return RowStorage::empty(); }
+    let mut flat = Vec::new();
+    flat.reserve_exact(keep);
+    push_chunked_to_vec(cr, 0, keep, &mut flat);
+    RowStorage::Flat(flat)
+}
 
 fn push_chunked_to_vec(src: &ChunkedRows, mut lo: usize, hi: usize, out: &mut Vec<FixedWrapRow>) {
     while lo < hi {
@@ -235,9 +248,16 @@ impl RowStorage {
     #[inline] pub(super) fn sync_lineage_own(&mut self, own: usize) { if let Self::Chunked(cr) = self { cr.sync_own(own); } }
     #[inline] pub(super) fn shrink_to_fit(&mut self) { match self { Self::Flat(v) => v.shrink_to_fit(), Self::Chunked(cr) => cr.chunks.shrink_to_fit() } }
 
-    #[inline]
-    fn want_chunked(&self, total_rows: usize, max_bytes: usize) -> bool {
-        max_bytes >= CHUNK_MIN_BUDGET && (matches!(self, Self::Chunked(_)) || total_rows > CHUNK_MIN_ROWS)
+    fn merged_row_count(&self, staged: &[FixedWrapRow], limit: usize) -> usize {
+        let (mut i, mut j, mut count) = (0usize, 0usize, 0usize);
+        while count < limit && i < self.len() && j < staged.len() {
+            let Some(o) = self.get(i) else { break };
+            let n = staged[j];
+            if o.end_u32() <= n.raw_start { count += 1; i += 1; }
+            else if o.raw_start < n.end_u32() { i += 1; }
+            else { count += 1; j += 1; }
+        }
+        count.saturating_add(self.len() - i).saturating_add(staged.len() - j).min(limit)
     }
 
     #[inline]
@@ -288,10 +308,13 @@ impl RowStorage {
     }
 
     #[inline]
-    pub(super) fn lineage_accounting(&self) -> Option<(usize, usize)> {
-        match self {
-            Self::Flat(_) => None,
-            Self::Chunked(cr) => Some((Rc::as_ptr(&cr.lineage).addr(), cr.lineage.live_bytes())),
+    pub(super) fn visit_allocs(&self, mut f: impl FnMut(usize, usize)) {
+        if let Self::Chunked(cr) = self {
+            f(Rc::as_ptr(&cr.lineage).addr(), lineage_box_bytes());
+            let chunk_bytes = row_chunk_box_bytes();
+            for ch in &cr.chunks {
+                f(Rc::as_ptr(ch).addr(), chunk_bytes);
+            }
         }
     }
 
@@ -395,8 +418,14 @@ impl RowStorage {
     }
 
     pub(super) fn merge_sorted(&mut self, mut staged: Vec<FixedWrapRow>, row_budget: usize, max_bytes: usize) {
-        if !self.want_chunked(self.len().saturating_add(staged.len()), max_bytes) {
-            let max_rows = row_budget / ROW_BYTES;
+        let raw_sum = self.len().saturating_add(staged.len());
+        let max_chunked = if max_bytes >= CHUNK_MIN_BUDGET { max_chunked_rows(row_budget) } else { 0 };
+        let use_chunked = max_chunked > CHUNK_MIN_ROWS
+            && raw_sum > CHUNK_MIN_ROWS
+            && self.merged_row_count(&staged, CHUNK_MIN_ROWS + 1) > CHUNK_MIN_ROWS;
+        if !use_chunked {
+            let mut max_rows = row_budget / ROW_BYTES;
+            if max_bytes >= CHUNK_MIN_BUDGET { max_rows = max_rows.min(CHUNK_MIN_ROWS); }
             if max_rows == 0 { *self = Self::empty(); return; }
             if self.is_empty() {
                 staged.truncate(max_rows);
@@ -470,30 +499,31 @@ impl RowStorage {
     pub(super) fn plan_splice_budget(
         &self, kept_rows: usize, ins_len: usize, row_data_budget: usize, max_bytes: usize,
     ) -> (usize, usize) {
-        if !self.want_chunked(kept_rows.saturating_add(ins_len), max_bytes) {
-            let allowed = ins_len.min((row_data_budget / ROW_BYTES).saturating_sub(kept_rows));
-            let cur_cap = match self { Self::Flat(v) => v.capacity().saturating_mul(ROW_BYTES), Self::Chunked(_) => 0 };
-            return (allowed, cur_cap.max(kept_rows.saturating_add(allowed).saturating_mul(ROW_BYTES)));
+        let max_chunked = if max_bytes >= CHUNK_MIN_BUDGET { max_chunked_rows(row_data_budget) } else { 0 };
+        let cur_flat = match self { Self::Flat(v) => v.capacity().saturating_mul(ROW_BYTES), Self::Chunked(_) => 0 };
+        if !should_chunk(kept_rows.saturating_add(ins_len), max_bytes) || max_chunked <= CHUNK_MIN_ROWS {
+            let mut flat_cap = row_data_budget / ROW_BYTES;
+            if max_bytes >= CHUNK_MIN_BUDGET { flat_cap = flat_cap.min(CHUNK_MIN_ROWS); }
+            let allowed = ins_len.min(flat_cap.saturating_sub(kept_rows));
+            return (allowed, cur_flat.max(kept_rows.saturating_add(allowed).saturating_mul(ROW_BYTES)));
         }
-        let allowed = ins_len.min(max_chunked_rows(row_data_budget).saturating_sub(kept_rows));
+        let allowed = ins_len.min(max_chunked.saturating_sub(kept_rows));
         let total = kept_rows.saturating_add(allowed);
+        if total <= CHUNK_MIN_ROWS {
+            return (allowed, cur_flat.max(total.saturating_mul(ROW_BYTES)));
+        }
         let cur_ptr = match self { Self::Chunked(_) => self.pointer_vec_bytes(), Self::Flat(_) => 0 };
-        let next_bytes = if total == 0 {
-            0
-        } else {
-            let retained = lineage_box_bytes()
-                .saturating_add(cur_ptr)
-                .saturating_add(total.div_ceil(CHUNK_ROWS).saturating_mul(row_chunk_box_bytes()));
-            chunked_bytes_for(total).max(retained)
-        };
-        (allowed, next_bytes)
+        let retained = lineage_box_bytes()
+            .saturating_add(cur_ptr)
+            .saturating_add(total.div_ceil(CHUNK_ROWS).saturating_mul(row_chunk_box_bytes()));
+        (allowed, chunked_bytes_for(total).max(retained))
     }
 
     pub(super) fn splice_rows(&mut self, r_lo: usize, r_hi: usize, new_rows: Vec<FixedWrapRow>, max_bytes: usize) {
-        if r_lo == r_hi && new_rows.is_empty() { return; }
+        if r_lo == r_hi && new_rows.is_empty() && !matches!(self, Self::Chunked(cr) if cr.len <= CHUNK_MIN_ROWS) { return; }
         let new_len = self.len() - (r_hi - r_lo) + new_rows.len();
         if new_len == 0 { *self = Self::empty(); return; }
-        let want_chunked = self.want_chunked(new_len, max_bytes);
+        let want_chunked = should_chunk(new_len, max_bytes);
         if r_hi - r_lo == new_rows.len() && want_chunked == matches!(self, Self::Chunked(_)) {
             for (off, row) in new_rows.into_iter().enumerate() { self.set(r_lo + off, row); }
             return;
@@ -533,12 +563,7 @@ impl RowStorage {
                 if v.capacity() > max_rows { v.shrink_to_fit(); }
             }
             Self::Chunked(cr) if max_bytes < CHUNK_MIN_BUDGET => {
-                let keep = cr.len.min(row_budget / ROW_BYTES);
-                if keep == 0 { *self = Self::empty(); return; }
-                let mut flat = Vec::new();
-                flat.reserve_exact(keep);
-                push_chunked_to_vec(cr, 0, keep, &mut flat);
-                *self = Self::Flat(flat);
+                *self = downgrade_to_flat(cr, cr.len.min(row_budget / ROW_BYTES));
             }
             Self::Chunked(cr) => {
                 let max_chunks = max_chunks_for(row_budget);
@@ -547,9 +572,18 @@ impl RowStorage {
                     cr.chunks.truncate(max_chunks);
                     cr.len = cr.chunks.len() * CHUNK_ROWS;
                 }
+                if cr.len <= CHUNK_MIN_ROWS { *self = downgrade_to_flat(cr, cr.len); return; }
                 if cr.chunks.capacity() > max_chunks { cr.chunks.shrink_to_fit(); }
             }
         }
+    }
+
+    #[cfg(test)] #[inline] pub(super) fn is_chunked(&self) -> bool { matches!(self, Self::Chunked(_)) }
+    #[cfg(test)] #[inline] pub(super) fn lineage_live_bytes(&self) -> Option<usize> {
+        match self { Self::Chunked(cr) => Some(cr.lineage.live_bytes()), Self::Flat(_) => None }
+    }
+    #[cfg(test)] #[inline] pub(super) fn lineage_weak(&self) -> Option<Weak<dyn Any>> {
+        match self { Self::Chunked(cr) => Some(Rc::downgrade(&cr.lineage) as Weak<dyn Any>), Self::Flat(_) => None }
     }
 
     #[cfg(test)]

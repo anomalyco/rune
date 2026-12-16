@@ -604,6 +604,9 @@ impl FixedWrapCache {
     }
     #[cfg(test)]
     pub(super) fn shared_chunk_count(&self, other: &Self) -> usize { self.rows.shared_chunk_count(&other.rows) }
+    #[cfg(test)] pub(super) fn is_chunked(&self) -> bool { self.rows.is_chunked() }
+    #[cfg(test)] pub(super) fn lineage_live_bytes(&self) -> Option<usize> { self.rows.lineage_live_bytes() }
+    #[cfg(test)] pub(super) fn lineage_weak(&self) -> Option<std::rc::Weak<dyn std::any::Any>> { self.rows.lineage_weak() }
     #[cfg(test)] pub(super) fn row_count(&self) -> usize { self.rows.len() }
     #[cfg(test)] pub(super) fn run_count(&self) -> usize { self.runs.len() }
     #[cfg(test)] pub(super) fn shift_count(&self) -> usize { self.shifts.len() }
@@ -643,11 +646,14 @@ impl ParagraphLayout {
         self.lazy.as_deref().is_some_and(|lz| lz.wrap_cache.is_some())
     }
 
+    /// Visits `(alloc_addr, heap_bytes)` for every allocation reachable from this layout's
+    /// `FixedWrapCache` (`Rc<RefCell<FixedWrapCache>>` own bytes plus shared chunk/lineage boxes).
     #[inline]
-    pub(crate) fn wrap_cache_accounting(&self) -> Option<(usize, usize)> {
-        let wc = self.lazy.as_deref()?.wrap_cache.as_ref()?;
-        let c = wc.try_borrow().ok()?;
-        Some(c.rows.lineage_accounting().unwrap_or_else(|| (Rc::as_ptr(wc).addr(), c.heap_bytes())))
+    pub(crate) fn visit_wrap_cache_allocs(&self, mut f: impl FnMut(usize, usize)) {
+        let Some(wc) = self.lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()) else { return };
+        let Ok(c) = wc.try_borrow() else { return };
+        f(Rc::as_ptr(wc).addr(), c.own_heap_bytes());
+        c.rows.visit_allocs(f);
     }
 
     /// Returns `(lazy_addr, lazy_strong, lazy_weak, wc_addr, wc_strong, wc_weak)` for
