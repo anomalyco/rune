@@ -179,9 +179,9 @@ pub(super) struct RestingStore {
     pub(super) pending_roots: Vec<u32>,
     /// Reusable `(depth, active_parent, resting_child)` seeds for `seed_marked_resting_bfs`.
     pub(super) active_seeds: Vec<(u32, u32, u32)>,
-    /// Reusable `(depth, active_slot, had_pending)` queue for promoted resting children during
+    /// Reusable `(depth, key, active_slot, had_pending)` queue for promoted resting children during
     /// mixed active/resting BFS presentation.
-    pub(super) promoted_active: VecDeque<(u32, usize, bool)>,
+    pub(super) promoted_active: VecDeque<(u32, present::BfsKey, usize, bool)>,
     /// Reusable active-parent slot buffer for `seed_marked_resting_bfs`.
     pub(super) touched_active_parents: Vec<u32>,
     pub(super) live: usize,
@@ -348,7 +348,7 @@ impl RestingStore {
             .saturating_add(
                 self.promoted_active
                     .capacity()
-                    .saturating_mul(size_of::<(u32, usize, bool)>()),
+                    .saturating_mul(size_of::<(u32, present::BfsKey, usize, bool)>()),
             )
             .saturating_add(self.touched_active_parents.capacity().saturating_mul(size_of::<u32>()))
     }

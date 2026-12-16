@@ -429,3 +429,231 @@ fn sparse_resting_sibling_resize_preserves_exact_order_across_monotonic_and_recy
     assert_eq!(empty.resting_len(), 0);
     assert!(!empty.resting.slots_reordered);
 }
+
+#[test]
+fn remove_track_then_snap_or_set_to_base_re_presents_with_matching_dirty_scope() {
+    let mut s = Scene::new();
+    let r = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let (n1, n2, parent, child) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+    s.insert(n1, NodeSpec::new(r), Mount::Initial);
+    s.insert(n2, NodeSpec::new(r), Mount::Initial);
+    s.insert(parent, NodeSpec::new(r), Mount::Initial);
+    s.insert_lazy_resting(
+        child,
+        Some(parent),
+        None,
+        Rect::new(4.0, 4.0, 12.0, 12.0),
+        1.0,
+        Corners::ZERO,
+        Color::TRANSPARENT,
+        None,
+        false,
+        0.0,
+    );
+    s.set(n1, prop::OPACITY, 0.5);
+    s.set(n2, prop::OPACITY, 0.4);
+    s.set(parent, prop::FILL, Color::rgba(0.8, 0.1, 0.1, 1.0));
+    s.frame_at(0.0);
+    assert!((s.presented(n1).unwrap().opacity - 0.5).abs() < 1e-6);
+    assert!((s.presented(n2).unwrap().opacity - 0.4).abs() < 1e-6);
+    assert!(s.is_resting(child));
+
+    // Removing the track and snapping to base 1.0 clears stale cache and marks n1 dirty.
+    s.store_mut().remove(n1, prop::OPACITY);
+    s.snap(n1, prop::OPACITY, 1.0);
+    let i1 = s.slot(n1).unwrap();
+    assert!(s.node_track(i1, prop::OPACITY.id).is_none());
+    assert!(!s.store().has(n1, prop::OPACITY));
+    assert!(s.nodes[i1].is_dirty());
+    s.frame_at(1.0 / 60.0);
+    assert_eq!(s.changed().len(), 1);
+    assert_eq!(s.changed()[0].node, n1);
+    assert!((s.presented(n1).unwrap().opacity - 1.0).abs() < 1e-6);
+    assert_eq!(s.paint_changed(), &[n1]);
+
+    // Repeating snap to base once cleared is a no-op.
+    s.snap(n1, prop::OPACITY, 1.0);
+    s.frame_at(2.0 / 60.0);
+    assert!(s.changed().is_empty());
+
+    // `set` to base 1.0 after removing the track also re-presents base 1.0.
+    s.store_mut().remove(n2, prop::OPACITY);
+    s.set(n2, prop::OPACITY, 1.0);
+    s.frame_at(3.0 / 60.0);
+    assert_eq!(s.changed().len(), 1);
+    assert_eq!(s.changed()[0].node, n2);
+    assert!((s.presented(n2).unwrap().opacity - 1.0).abs() < 1e-6);
+
+    // Self-only FILL marks paint_dirty only and does not promote or emit the resting child.
+    s.store_mut().remove(parent, prop::FILL);
+    s.snap(parent, prop::FILL, Color::TRANSPARENT);
+    let pi = s.slot(parent).unwrap();
+    assert!(!s.nodes[pi].is_dirty() && s.nodes[pi].is_paint_dirty());
+    s.frame_at(4.0 / 60.0);
+    assert!(s.is_resting(child));
+    assert_eq!(s.changed().len(), 1);
+    assert_eq!(s.changed()[0].node, parent);
+    assert_eq!(s.presented(parent).unwrap().fill, Color::TRANSPARENT);
+}
+
+#[test]
+fn animate_offset_axes_flushes_due_delayed_segment_before_sampling_velocity() {
+    let mut delayed = Scene::new();
+    let mut ticked = Scene::new();
+    let n = NodeId(1);
+    let r = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let anim = Anim { delay: 0.1, ..Anim::new(Curve::Spring(Spring::SMOOTH)) };
+    for scene in [&mut delayed, &mut ticked] {
+        scene.insert(n, NodeSpec::new(r), Mount::Initial);
+        scene.frame_at(0.0);
+        scene.animate(n, prop::OFFSET, Vec2::new(100.0, -60.0), anim);
+    }
+
+    // Advance past delay (0.1s) to 0.22s without ticking `delayed`; tick `ticked` as reference.
+    ticked.frame_at(0.22);
+    delayed.set_time(0.22);
+    let expected_v = ticked.store().sample_velocity(n, prop::OFFSET).unwrap();
+    assert!(expected_v.x > 50.0 && expected_v.y < -50.0, "expected_v={expected_v:?}");
+
+    let target = Vec2::new(-40.0, 20.0);
+    let springs = [Spring::SMOOTH, Spring::new(0.4, 0.0)];
+    delayed.animate_offset_axes(n, target, springs);
+    ticked.animate_offset_axes(n, target, springs);
+
+    let got_v = delayed.store().sample_velocity(n, prop::OFFSET).unwrap();
+    let ref_v = ticked.store().sample_velocity(n, prop::OFFSET).unwrap();
+    let got_x = delayed.store().sample(n, prop::OFFSET).unwrap();
+    let ref_x = ticked.store().sample(n, prop::OFFSET).unwrap();
+    assert!((got_v.x - ref_v.x).abs() < 1e-3 && (got_v.y - ref_v.y).abs() < 1e-3, "{got_v:?} vs {ref_v:?}");
+    assert!((got_v.x - expected_v.x).abs() < 1e-2 && (got_v.y - expected_v.y).abs() < 1e-2);
+    assert!((got_x.x - ref_x.x).abs() < 1e-4 && (got_x.y - ref_x.y).abs() < 1e-4, "{got_x:?} vs {ref_x:?}");
+
+    delayed.frame_at(0.28);
+    ticked.frame_at(0.28);
+    assert_presented_bits_eq(&delayed.presented(n).unwrap(), &ticked.presented(n).unwrap(), "post-retarget");
+}
+
+#[test]
+fn mixed_active_roots_resting_children_and_scale_change_match_eager_bfs_order() {
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+    let (a_root, b_root, a_child, b_child) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+    let ids = [a_root, b_root, a_child, b_child];
+    let ar = Rect::new(0.0, 0.0, 120.0, 60.0);
+    let br = Rect::new(200.0, 0.0, 120.0, 60.0);
+    let cr = Rect::new(4.0, 4.0, 60.0, 20.0);
+
+    lazy.insert(a_root, NodeSpec::new(ar), Mount::Initial);
+    lazy.insert(b_root, NodeSpec::new(br), Mount::Initial);
+    lazy.insert_lazy_resting(a_child, Some(a_root), None, cr, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0);
+    lazy.insert_lazy_resting(b_child, Some(b_root), None, cr, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0);
+    eager.insert(a_root, NodeSpec::new(ar), Mount::Initial);
+    eager.insert(b_root, NodeSpec::new(br), Mount::Initial);
+    eager.insert(a_child, NodeSpec::new(cr).parent(a_root), Mount::Initial);
+    eager.insert(b_child, NodeSpec::new(cr).parent(b_root), Mount::Initial);
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+    assert!(lazy.is_resting(a_child) && lazy.is_resting(b_child));
+
+    // 1. Sparse mixed BFS: animating A's scale + instant moves on both a and b emits [A, a, b].
+    for scene in [&mut lazy, &mut eager] {
+        scene.animate(a_root, prop::SCALE, 1.2, Spring::SMOOTH);
+        scene.set_frame(a_child, Rect::new(10.0, 10.0, 64.0, 20.0), LayoutAnim::INSTANT);
+        scene.set_frame(b_child, Rect::new(12.0, 10.0, 68.0, 20.0), LayoutAnim::INSTANT);
+    }
+    lazy.frame_at(1.0 / 60.0);
+    eager.frame_at(1.0 / 60.0);
+    assert!(lazy.is_resting(a_child) && lazy.is_resting(b_child));
+    assert_eq!(lazy.changed().iter().map(|p| p.node).collect::<Vec<_>>(), vec![a_root, a_child, b_child]);
+    assert_scene_eq(&lazy, &eager, &ids, "mixed-sparse-a-scale");
+
+    // 2. Full mixed BFS (`scale_changed = false`) emits the same [A, a, b] order.
+    lazy.force_full_present = true;
+    for scene in [&mut lazy, &mut eager] {
+        scene.set_frame(a_child, Rect::new(12.0, 10.0, 66.0, 20.0), LayoutAnim::INSTANT);
+        scene.set_frame(b_child, Rect::new(14.0, 10.0, 70.0, 20.0), LayoutAnim::INSTANT);
+    }
+    lazy.frame_at(2.0 / 60.0);
+    eager.frame_at(2.0 / 60.0);
+    lazy.force_full_present = false;
+    assert_eq!(lazy.changed().iter().map(|p| p.node).collect::<Vec<_>>(), vec![a_root, a_child, b_child]);
+    assert_scene_eq(&lazy, &eager, &ids, "mixed-all-a-scale");
+
+    // 3. `scale_changed = true` with A scaling and instant moves on a and b emits [A, B, a, b].
+    for scene in [&mut lazy, &mut eager] {
+        scene.set_pixel_scale(1.5);
+        scene.set_frame(a_child, Rect::new(14.3, 10.7, 70.0, 20.0), LayoutAnim::INSTANT);
+        scene.set_frame(b_child, Rect::new(16.3, 10.7, 72.0, 20.0), LayoutAnim::INSTANT);
+    }
+    lazy.frame_at(3.0 / 60.0);
+    eager.frame_at(3.0 / 60.0);
+    assert!(lazy.is_resting(a_child) && lazy.is_resting(b_child));
+    assert_eq!(lazy.changed().iter().map(|p| p.node).collect::<Vec<_>>(), vec![a_root, b_root, a_child, b_child]);
+    assert_scene_eq(&lazy, &eager, &ids, "scale-changed-a-scale");
+
+    // 4. `scale_changed = true` while B promotes b and A keeps a resting still emits [A, B, a, b].
+    for scene in [&mut lazy, &mut eager] {
+        scene.set_pixel_scale(2.0);
+        scene.set_frame(b_root, Rect::new(220.0, 0.0, 120.0, 60.0), Spring::SMOOTH);
+    }
+    lazy.frame_at(4.0 / 60.0);
+    eager.frame_at(4.0 / 60.0);
+    assert!(lazy.is_resting(a_child) && !lazy.is_resting(b_child));
+    assert_eq!(lazy.changed().iter().map(|p| p.node).collect::<Vec<_>>(), vec![a_root, b_root, a_child, b_child]);
+    assert_scene_eq(&lazy, &eager, &ids, "scale-changed-b-promote");
+}
+
+#[test]
+fn replaced_store_colliding_track_id_invalidates_cache_for_different_owner() {
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let (a, b) = (NodeId(1), NodeId(2));
+
+    // Different node and property reusing the exact same (index, generation) on snap to base.
+    let mut s = Scene::new();
+    s.insert(a, NodeSpec::new(r), Mount::Initial);
+    s.insert(b, NodeSpec::new(r), Mount::Initial);
+    s.set(a, prop::OFFSET, Vec2::new(10.0, 20.0));
+    let old_tid = s.store().track_id(a, prop::OFFSET).unwrap();
+    s.frame_at(0.0);
+    assert!((s.presented(a).unwrap().rect.x - 10.0).abs() < 1e-6);
+
+    *s.store_mut() = AnimationStore::new();
+    let new_tid = s.store_mut().set(b, prop::OPACITY, 0.35);
+    assert_eq!(old_tid, new_tid);
+    let ai = s.slot(a).unwrap();
+    assert!(!s.has_track(ai, prop::OFFSET));
+    s.snap(a, prop::OFFSET, Vec2::ZERO);
+    assert!(s.node_track(ai, prop::OFFSET.id).is_none());
+    s.frame_at(1.0 / 60.0);
+    assert_eq!(s.presented(a).unwrap().rect.x, 0.0);
+    assert!((s.get(b, prop::OPACITY).unwrap() - 0.35).abs() < 1e-6);
+    assert_eq!(s.store().owner(new_tid), Some((b, prop::OPACITY.id)));
+
+    // Colliding (index, generation) during `animate_offset_axes` allocates a fresh track for `a`.
+    let mut s2 = Scene::new();
+    s2.insert(a, NodeSpec::new(r), Mount::Initial);
+    s2.insert(b, NodeSpec::new(r), Mount::Initial);
+    s2.set(a, prop::OFFSET, Vec2::new(5.0, 6.0));
+    let old2 = s2.store().track_id(a, prop::OFFSET).unwrap();
+    *s2.store_mut() = AnimationStore::new();
+    let collide = s2.store_mut().set(b, prop::OPACITY, 0.25);
+    assert_eq!(old2, collide);
+    s2.animate_offset_axes(a, Vec2::new(30.0, -10.0), [Spring::SMOOTH, Spring::SMOOTH]);
+    assert_ne!(s2.node_track(s2.slot(a).unwrap(), prop::OFFSET.id), Some(collide));
+    s2.frame_at(5.0);
+    assert!((s2.get(b, prop::OPACITY).unwrap() - 0.25).abs() < 1e-6);
+    assert!((s2.get(a, prop::OFFSET).unwrap().x - 30.0).abs() < 1e-3);
+
+    // Same node, different property reusing the same (index, generation) is also rejected.
+    let mut s3 = Scene::new();
+    s3.insert(a, NodeSpec::new(r), Mount::Initial);
+    s3.set(a, prop::OPACITY, 0.5);
+    let old3 = s3.store().track_id(a, prop::OPACITY).unwrap();
+    *s3.store_mut() = AnimationStore::new();
+    let collide3 = s3.store_mut().set(a, prop::SCALE, 1.5);
+    assert_eq!(old3, collide3);
+    let a3 = s3.slot(a).unwrap();
+    assert!(!s3.has_track(a3, prop::OPACITY));
+    assert_eq!(s3.sync_node_track(a3, prop::OPACITY), None);
+    assert!(s3.node_track(a3, prop::OPACITY.id).is_none());
+}

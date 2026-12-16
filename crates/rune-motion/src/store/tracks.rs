@@ -61,6 +61,19 @@ impl AnimationStore {
         let now = self.time_of(t);
         self.t_settle_at[t] <= now && self.t_next_due[t].is_finite()
     }
+
+    /// Applies any delayed pending segments on `id` that are due at its current clock time.
+    #[inline]
+    pub(crate) fn flush_due_track(&mut self, id: TrackId) {
+        if !self.contains(id) {
+            return;
+        }
+        let t = id.index as usize;
+        let now = self.time_of(t);
+        if self.t_next_due[t] <= now {
+            self.apply_due(t, now);
+        }
+    }
 }
 
 impl AnimationStore {

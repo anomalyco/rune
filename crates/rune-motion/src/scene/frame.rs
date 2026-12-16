@@ -307,10 +307,12 @@ impl Scene {
             }
         }
         self.dirty_slots.clear();
-        if !scale_changed
-            && (self.resting.has_pending_frames() || !self.resting.active_children.is_empty())
+        if self.resting.live_len() > 0
+            && (scale_changed
+                || self.resting.has_pending_frames()
+                || !self.resting.active_children.is_empty())
         {
-            self.present_mixed_all(scale, reduced);
+            self.present_mixed_all(scale, reduced, scale_changed);
         } else {
             for k in 0..self.order.len() {
                 let i = self.order[k] as usize;
@@ -334,10 +336,6 @@ impl Scene {
             self.rebuild_order();
         }
         self.presented_scale = scale;
-        if scale_changed && self.resting.live_len() > 0 {
-            self.apply_pending_resting_frames_only();
-            self.emit_resting_on_scale_change();
-        }
         self.resting.mark_all_presented();
     }
 

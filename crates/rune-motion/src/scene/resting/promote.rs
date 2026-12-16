@@ -210,7 +210,9 @@ impl Scene {
         active_parent: usize,
         prev: PrevActivePose,
         next_depth: u32,
-        promoted_active: &mut VecDeque<(u32, usize, bool)>,
+        parent_key: present::BfsKey,
+        promoted_active: &mut VecDeque<(u32, present::BfsKey, usize, bool)>,
+        next_seq: &mut u32,
     ) {
         let Some((first, _last)) = self.resting.active_children.remove(&(active_parent as u32)) else {
             self.nodes[active_parent].set_has_resting_children(false);
@@ -234,7 +236,9 @@ impl Scene {
                 false,
             );
             self.nodes[new_slot as usize].clear_present_dirty();
-            promoted_active.push_back((next_depth, new_slot as usize, had_pending));
+            let seq = *next_seq;
+            *next_seq += 1;
+            promoted_active.push_back((next_depth, parent_key.with_seq(seq), new_slot as usize, had_pending));
             c = next_sib;
         }
     }
