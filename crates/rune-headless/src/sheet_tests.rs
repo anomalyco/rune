@@ -238,3 +238,26 @@ fn upward_drag_above_large_applies_rubber_band() {
     let visual = s.visual_drag_dy(m);
     assert!(visual < 0.0 && visual > -MAX_RUBBER_BAND, "expected top rubber band, got {visual}");
 }
+
+#[test]
+fn horizontal_safe_area_insets_and_sanitization() {
+    let cfg = SheetConfig::default();
+    let m = SheetMetrics::new((844.0, 390.0), [0.0, 18.0, 21.0, 59.0], 0.0);
+    assert_eq!(m.safe_top, 0.0);
+    assert_eq!(m.safe_right, 18.0);
+    assert_eq!(m.safe_bottom, 21.0);
+    assert_eq!(m.safe_left, 59.0);
+
+    let layout = m.layout(SheetDetent::Medium, &cfg);
+    assert_eq!(layout.content_left_padding, 59.0);
+    assert_eq!(layout.content_right_padding, 18.0);
+    assert_eq!(layout.content_bottom_padding, 21.0);
+
+    let bad = SheetMetrics::new((844.0, 390.0), [f32::INFINITY, f32::NAN, -5.0, -12.0], 0.0);
+    assert_eq!((bad.safe_top, bad.safe_right, bad.safe_bottom, bad.safe_left), (0.0, 0.0, 0.0, 0.0));
+    let bad_layout = bad.layout(SheetDetent::Medium, &cfg);
+    assert_eq!(
+        (bad_layout.content_left_padding, bad_layout.content_right_padding, bad_layout.content_bottom_padding),
+        (0.0, 0.0, 0.0)
+    );
+}

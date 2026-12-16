@@ -455,3 +455,112 @@ fn desktop_dialog_presentation_pads_body_matching_sheet_and_respects_custom_padd
         "zero padding headerless height",
     );
 }
+
+#[test]
+fn landscape_sheet_insets_content_for_horizontal_safe_area() {
+    struct SafeApp {
+        sheet: SheetState,
+        with_header: bool,
+        with_footer: bool,
+        padding: Option<f32>,
+    }
+
+    fn safe_view(s: &SafeApp, cx: &mut Cx<SafeApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut builder = Sheet::new("land", &s.sheet)
+            .desktop_presentation(SheetDesktopPresentation::Sheet)
+            .reduced_motion(true)
+            .child(el().key("body-fill").w_full().h(32.0))
+            .bind(|s: &mut SafeApp| &mut s.sheet);
+        if s.with_header {
+            builder = builder
+                .title("Share document")
+                .description("Choose who can view this file")
+                .close_button(true);
+        }
+        if s.with_footer {
+            builder = builder.footer(
+                row().child(Button::new("Done").on_press(|_: &mut SafeApp| {}).build(&k).key("done-btn")),
+            );
+        }
+        if let Some(p) = s.padding {
+            builder = builder.padding(p);
+        }
+        builder.build(&k, cx, &mut layer);
+        root(col().w_full().h_full(), layer)
+    }
+
+    let step = |rt: &mut Runtime<SafeApp>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    };
+    let mount = |with_header: bool, with_footer: bool, padding: Option<f32>, safe: [f32; 4]| {
+        let mut sheet = SheetState::new();
+        drop(sheet.open_at(SheetDetent::Large));
+        let mut rt = Runtime::new(
+            SafeApp { sheet, with_header, with_footer, padding },
+            safe_view,
+            (844.0, 390.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_safe_area(safe);
+        step(&mut rt);
+        rt
+    };
+    let assert_full_width = |rt: &Runtime<SafeApp>| {
+        let panel = elem(rt, &sheet_key("land"));
+        let grabber = elem(rt, &sheet_grabber_key("land"));
+        let pill = elem(rt, "pill");
+        assert_near(panel.rect[0], 0.0, "panel starts at left viewport edge");
+        assert_near(panel.rect[2], 844.0, "panel spans full viewport width");
+        assert_near(grabber.rect[0], 0.0, "grabber starts at left viewport edge");
+        assert_near(grabber.rect[2], 844.0, "grabber spans full viewport width");
+        assert_near(pill.rect[0] + pill.rect[2] * 0.5, 422.0, "grabber pill stays centered");
+    };
+    let assert_within = |r: [f32; 4], safe_left: f32, safe_right: f32, label: &str| {
+        assert!(r[0] >= safe_left, "{label} left {} intrudes into safe_left {safe_left}", r[0]);
+        assert!(
+            r[0] + r[2] <= 844.0 - safe_right,
+            "{label} right {} intrudes into safe_right {safe_right}",
+            r[0] + r[2]
+        );
+    };
+
+    // Asymmetric landscape safe area (notch on left): [top, right, bottom, left].
+    let mut rt = mount(true, true, None, [0.0, 18.0, 21.0, 59.0]);
+    assert_full_width(&rt);
+    assert_eq!(elem(&rt, "header").inset, [75.0, 4.0, 34.0, 8.0]);
+    assert_eq!(elem(&rt, "body").inset, [75.0, 4.0, 34.0, 16.0]);
+    assert_eq!(elem(&rt, "footer").inset, [75.0, 12.0, 34.0, 33.0]);
+    let fill = elem(&rt, "body-fill");
+    assert_near(fill.rect[0], 75.0, "body child left inset");
+    assert_near(fill.rect[0] + fill.rect[2], 844.0 - 34.0, "body child right inset");
+    assert_within(fill.rect, 59.0, 18.0, "body-fill");
+    assert_within(elem(&rt, "close").rect, 59.0, 18.0, "close");
+    assert_within(elem(&rt, "done-btn").rect, 59.0, 18.0, "done-btn");
+
+    // Rotate 180 deg so notch moves to the right edge.
+    rt.set_safe_area([0.0, 59.0, 21.0, 18.0]);
+    step(&mut rt);
+    assert_full_width(&rt);
+    assert_eq!(elem(&rt, "header").inset, [34.0, 4.0, 75.0, 8.0]);
+    assert_eq!(elem(&rt, "body").inset, [34.0, 4.0, 75.0, 16.0]);
+    assert_eq!(elem(&rt, "footer").inset, [34.0, 12.0, 75.0, 33.0]);
+    let fill_rot = elem(&rt, "body-fill");
+    assert_near(fill_rot.rect[0], 34.0, "rotated body child left inset");
+    assert_near(fill_rot.rect[0] + fill_rot.rect[2], 844.0 - 75.0, "rotated body child right inset");
+    assert_within(fill_rot.rect, 18.0, 59.0, "rotated body-fill");
+    assert_within(elem(&rt, "close").rect, 18.0, 59.0, "rotated close");
+    assert_within(elem(&rt, "done-btn").rect, 18.0, 59.0, "rotated done-btn");
+
+    // Custom padding (24 pt) without header or footer combines padding with horizontal + bottom insets.
+    let rt_bare = mount(false, false, Some(24.0), [0.0, 18.0, 21.0, 59.0]);
+    assert!(rt_bare.elements().iter().all(|e| e.key.as_deref() != Some("header") && e.key.as_deref() != Some("footer")));
+    assert_full_width(&rt_bare);
+    assert_eq!(elem(&rt_bare, "body").inset, [83.0, 4.0, 42.0, 45.0]);
+    let bare_fill = elem(&rt_bare, "body-fill");
+    assert_near(bare_fill.rect[0], 83.0, "custom padded body child left");
+    assert_near(bare_fill.rect[0] + bare_fill.rect[2], 844.0 - 42.0, "custom padded body child right");
+}

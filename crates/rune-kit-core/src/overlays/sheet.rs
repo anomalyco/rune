@@ -387,6 +387,8 @@ impl<'a> Sheet<'a> {
     ) {
         let detent = cfg.clamp_detent(self.state.detent());
         let layout = metrics.layout(detent, &cfg);
+        let pad_left = self.padding + layout.content_left_padding;
+        let pad_right = self.padding + layout.content_right_padding;
         let anim: Anim = if reduced { Anim::INSTANT } else { self.motion.unwrap_or(k.motion.disclosure).into() };
         let radius = k.radius.xl.max(MIN_SHEET_CORNER_RADIUS);
 
@@ -462,7 +464,8 @@ impl<'a> Sheet<'a> {
             let mut header = row()
                 .key("header")
                 .w_full()
-                .px(self.padding)
+                .pl(pad_left)
+                .pr(pad_right)
                 .pt(if self.grabber { 4.0 } else { self.padding })
                 .pb(8.0)
                 .gap(8.0)
@@ -494,7 +497,8 @@ impl<'a> Sheet<'a> {
                 .shrink()
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .px(self.padding)
+                .pl(pad_left)
+                .pr(pad_right)
                 .pt(4.0)
                 .pb(body_pb)
                 .children(self.body),
@@ -504,7 +508,8 @@ impl<'a> Sheet<'a> {
             panel = panel.child(
                 row().key("footer")
                     .w_full()
-                    .px(self.padding)
+                    .pl(pad_left)
+                    .pr(pad_right)
                     .pt(12.0)
                     .pb(12.0 + layout.content_bottom_padding)
                     .items_center()
