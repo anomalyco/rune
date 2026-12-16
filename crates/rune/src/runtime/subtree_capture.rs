@@ -1,6 +1,9 @@
 //! Queued [`Tx::capture_subtree`] requests, validation, completion, cancellation, headless CPU
-//! fulfillment, and public runtime capture entry points (`Runtime::capture_subtree_pixels`,
-//! `CpuPainter::capture_subtree`, and `Renderer::capture_subtree_pixels`).
+//! fulfillment, and `Runtime::capture_subtree_pixels`.
+//!
+//! Host-typed `CpuPainter::capture_subtree`, `Renderer::capture_subtree_pixels`, and GPU
+//! readback submission/failure live in [`crate::render::runtime_hooks`] and
+//! `crate::render::offscreen`.
 
 use super::*;
 use crate::el::{SubtreeCaptureFn, SubtreeCaptureRequest};
@@ -118,11 +121,9 @@ impl RuntimeCore {
         any
     }
 
-    /// Validates pending [`Tx::capture_subtree`] requests against `renderer.max_texture_dim()`
-    /// and submits prepared captures to `queue`, cancelling immediately on a lost device and
-    /// resolving any same-turn validation or submit failures.
-    ///
-    /// Returns `true` if at least one request resolved immediately so the host schedules a redraw.
+    /// Compatibility forwarder for [`crate::render::runtime_hooks::submit_gpu_subtree_captures`].
+    #[doc(hidden)]
+    #[inline(always)]
     pub(crate) fn submit_gpu_subtree_captures(
         &mut self,
         queue: &mut crate::render::subtree_readback::SubtreeReadbackQueue,
@@ -130,36 +131,19 @@ impl RuntimeCore {
         renderer: &mut crate::render::Renderer,
         wake: impl Fn() + Send + Sync + Clone + 'static,
     ) -> bool {
-        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
-        if !cfg!(feature = "hot") && !crate::el::used::subtree_capture_used() {
-            return false;
-        }
-        if gpu.is_lost() {
-            return self.cancel_pending_subtree_captures("GPU device lost");
-        }
-        let (prepared, mut resolved) = self.prepare_pending_subtree_captures(renderer.max_texture_dim());
-        if !prepared.is_empty() {
-            let immediate = queue.submit(gpu, renderer, &mut self.images, &mut self.text.atlas, &prepared, wake);
-            resolved |= self.resolve_subtree_captures(immediate);
-        }
-        resolved
+        crate::render::runtime_hooks::submit_gpu_subtree_captures(self, queue, gpu, renderer, wake)
     }
 
-    /// Drains all in-flight captures from `queue` as failed with `reason`, then cancels any
-    /// pending unstarted requests with the same `reason`.
+    /// Compatibility forwarder for [`crate::render::runtime_hooks::fail_gpu_subtree_captures`].
+    #[doc(hidden)]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline(always)]
     pub(crate) fn fail_gpu_subtree_captures(
         &mut self,
         queue: &mut crate::render::subtree_readback::SubtreeReadbackQueue,
         reason: &str,
     ) {
-        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
-        if !cfg!(feature = "hot") && !crate::el::used::subtree_capture_used() {
-            return;
-        }
-        let failed = queue.fail_all(reason);
-        self.resolve_subtree_captures(failed);
-        self.cancel_pending_subtree_captures(reason);
+        crate::render::runtime_hooks::fail_gpu_subtree_captures(self, queue, reason);
     }
 
     /// Runs the stored callback for `Action::SubtreeCapture`.
@@ -225,62 +209,6 @@ impl RuntimeCore {
             &mut self.text.atlas,
             &self.images,
             None,
-        )
-    }
-}
-
-impl crate::render::cpu_boot::CpuPainter {
-    /// Captures the isolated element subtree named `key` from `rt` into straight-alpha sRGB
-    /// [`Pixels`](crate::Pixels) at `rt`'s physical scale, with transparent background outside the
-    /// element and excluding surrounding siblings, ancestor backgrounds, and overlays.
-    ///
-    /// Uses this painter's worker pool without disturbing its retained window buffer or tile cache.
-    pub fn capture_subtree<S: 'static>(
-        &mut self,
-        rt: &mut crate::Runtime<S>,
-        key: &str,
-    ) -> Result<crate::Pixels, String> {
-        crate::el::used::mark_subtree_capture();
-        self.capture_subtree_core(rt.core_mut(), key)
-    }
-
-    pub(crate) fn capture_subtree_core(
-        &mut self,
-        rt: &mut RuntimeCore,
-        key: &str,
-    ) -> Result<crate::Pixels, String> {
-        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
-        debug_assert!(cfg!(feature = "hot") || crate::el::used::subtree_capture_used());
-        let capture = rt.prepare_subtree_capture(key)?;
-        self.capture_prepared_subtree(&capture, key, &mut rt.text.atlas, &rt.images)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl crate::render::Renderer {
-    /// Synchronously captures the isolated element subtree named `key` from `rt` on the GPU into
-    /// straight-alpha sRGB [`Pixels`](crate::Pixels) at `rt`'s physical scale.
-    ///
-    /// Supports all GPU-only features (layer blur, arbitrary rotation, linear blending). Call
-    /// [`Runtime::frame`](crate::Runtime::frame) before capturing. For live windowed apps, prefer
-    /// [`Tx::capture_subtree`](crate::Tx::capture_subtree) which reads back asynchronously without
-    /// blocking the UI thread.
-    pub fn capture_subtree_pixels<S: 'static>(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        rt: &mut crate::Runtime<S>,
-        key: &str,
-    ) -> Result<crate::Pixels, String> {
-        crate::el::used::mark_subtree_capture();
-        let core = rt.core_mut();
-        let capture = core.prepare_subtree_capture_bounded(key, self.max_texture_dim())?;
-        self.capture_prepared_subtree_pixels(
-            device,
-            queue,
-            &mut core.images,
-            &mut core.text.atlas,
-            &capture,
         )
     }
 }

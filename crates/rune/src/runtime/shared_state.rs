@@ -614,10 +614,10 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     core.motion.enable_motion_needs_cause();
     core.set_window_key(Some(p.key));
     core.host.window_title.start(p.title);
-    core.set_system_contrast(crate::platform::preferences::contrast_preset());
-    core.set_system_increased_contrast(crate::platform::preferences::increased_contrast_preset());
-    core.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency_preset());
-    if let Some(text_scale) = crate::platform::text_scale::preset() {
+    core.set_system_contrast(crate::runtime::host_hooks::contrast_preset());
+    core.set_system_increased_contrast(crate::runtime::host_hooks::increased_contrast_preset());
+    core.set_system_reduced_transparency(crate::runtime::host_hooks::reduced_transparency_preset());
+    if let Some(text_scale) = crate::runtime::host_hooks::text_scale_preset() {
         core.set_system_text_scale(text_scale);
     }
     core.set_live_waker(p.waker.clone());

@@ -373,3 +373,5 @@ impl std::ops::DerefMut for Renderer {
         &mut self.core
     }
 }
+
+pub(crate) mod runtime_hooks;

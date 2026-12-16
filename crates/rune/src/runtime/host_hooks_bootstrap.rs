@@ -215,6 +215,10 @@ pub(super) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         text_scale_sanitize: sanitize_text_scale,
         #[cfg(any(feature = "a11y-tree", test))]
         reduced_transparency: crate::platform::preferences::reduced_transparency,
+        contrast_preset: crate::platform::preferences::contrast_preset,
+        increased_contrast_preset: crate::platform::preferences::increased_contrast_preset,
+        reduced_transparency_preset: crate::platform::preferences::reduced_transparency_preset,
+        text_scale_preset: crate::platform::text_scale::preset,
         #[cfg(any(feature = "a11y-tree", test))]
         bold_text: crate::platform::preferences::bold_text,
         #[cfg(any(feature = "a11y-tree", test))]

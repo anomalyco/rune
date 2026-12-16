@@ -39,7 +39,7 @@ impl super::Renderer {
         let core = rt.core_mut();
         self.upload_images(device, queue, &mut core.images);
         #[cfg(feature = "media")]
-        crate::runtime::hooks::prepare_gpu_surfaces(self, device, queue, core, size);
+        super::runtime_hooks::prepare_gpu_surfaces(self, device, queue, core, size);
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let (plan, base_stream_rev) = {
             let bridge = core
@@ -154,7 +154,7 @@ impl super::Renderer {
         let size = (target.width, target.height);
         self.upload_images(device, queue, &mut rt.images);
         #[cfg(feature = "media")]
-        crate::runtime::hooks::prepare_gpu_surfaces(self, device, queue, rt, size);
+        super::runtime_hooks::prepare_gpu_surfaces(self, device, queue, rt, size);
         self.set_fade_stops(rt.fade_stops());
         self.set_element_shaders(rt.element_shaders());
         self.set_layer_masks(rt.layer_masks());
@@ -245,6 +245,35 @@ pub fn write_png(
             std::io::ErrorKind::Unsupported,
             "write_png is unsupported on wasm32 without the `png` feature",
         ))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl super::Renderer {
+    /// Synchronously captures the isolated element subtree named `key` from `rt` on the GPU into
+    /// straight-alpha sRGB [`Pixels`](crate::Pixels) at `rt`'s physical scale.
+    ///
+    /// Supports all GPU-only features (layer blur, arbitrary rotation, linear blending). Call
+    /// [`Runtime::frame`](crate::Runtime::frame) before capturing. For live windowed apps, prefer
+    /// [`Tx::capture_subtree`](crate::Tx::capture_subtree) which reads back asynchronously without
+    /// blocking the UI thread.
+    pub fn capture_subtree_pixels<S: 'static>(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        rt: &mut crate::Runtime<S>,
+        key: &str,
+    ) -> Result<crate::Pixels, String> {
+        crate::el::used::mark_subtree_capture();
+        let core = rt.core_mut();
+        let capture = core.prepare_subtree_capture_bounded(key, self.max_texture_dim())?;
+        self.capture_prepared_subtree_pixels(
+            device,
+            queue,
+            &mut core.images,
+            &mut core.text.atlas,
+            &capture,
+        )
     }
 }
 
