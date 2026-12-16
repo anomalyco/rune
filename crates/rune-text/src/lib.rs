@@ -44,6 +44,8 @@ pub mod fonts;
 pub mod icon;
 #[cfg(feature = "text-full")]
 mod layout;
+#[cfg(not(feature = "text-full"))]
+mod lite_api;
 #[cfg(feature = "text-full")]
 mod measure;
 #[cfg(feature = "text-full")]
@@ -75,6 +77,8 @@ mod whitespace;
 
 #[cfg(feature = "text-full")]
 pub use exports::*;
+#[cfg(not(feature = "text-full"))]
+pub use lite_api::*;
 
 #[cfg(feature = "text-system")]
 pub use system_text::GlyphMask;

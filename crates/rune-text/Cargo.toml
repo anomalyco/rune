@@ -20,11 +20,7 @@ text-full = [
     "dep:objc2-core-graphics",
     "dep:objc2-core-text",
     "dep:procwatch",
-    "dep:rune-core",
-    "dep:rune-image",
     "dep:rune-justify",
-    "dep:rune-motion",
-    "dep:rune-paint",
     "dep:rune-svg",
     "dep:rune-unicode",
     "dep:skrifa",
@@ -43,7 +39,6 @@ text-system = [
     "dep:objc2-core-foundation",
     "dep:objc2-core-graphics",
     "dep:objc2-core-text",
-    "dep:rune-core",
     "dep:rune-win32",
 ]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js`,
@@ -94,11 +89,11 @@ autohint-shaping = ["text-full", "skrifa/autohint_shaping"]
 bytemuck = { workspace = true, optional = true }
 harfrust = { workspace = true, optional = true }
 procwatch = { workspace = true, optional = true }
-rune-core = { workspace = true, optional = true }
-rune-image = { workspace = true, optional = true }
+rune-core = { workspace = true }
+rune-image = { workspace = true }
 rune-justify = { workspace = true, optional = true }
-rune-motion = { workspace = true, optional = true }
-rune-paint = { workspace = true, optional = true }
+rune-motion = { workspace = true }
+rune-paint = { workspace = true }
 rune-svg = { workspace = true, optional = true }
 # Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
 rune-unicode = { workspace = true, optional = true }
