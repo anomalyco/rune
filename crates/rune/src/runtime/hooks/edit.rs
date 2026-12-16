@@ -32,14 +32,9 @@ pub(crate) use a11y::{
 };
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-#[allow(unused_imports)]
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use crate::input::host_events::ime_hooks::{
-    host_ime, ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands, sync_ime,
-};
-#[cfg(target_os = "windows")]
-#[allow(unused_imports)]
-pub(crate) use crate::input::host_events::ime_hooks::{
-    ime_install, ime_take_layout_changed, prewarm_win32_ime,
+    ime_take_direct_commit, ime_take_key_commands,
 };
 
 use super::{HookSlot, register_selection};
@@ -266,6 +261,10 @@ fn key_commands_from_macos_selectors_impl(selectors: &[String]) -> crate::edit::
 pub(crate) fn register_edit() {
     #[cfg(feature = "text-edit")]
     {
+        // Mirror direct registrations into `USED_EDIT` so `input::host_events::ime_hooks` sees
+        // them without depending on `EDIT_HOOK`. Kept outside `register_edit_cold` so Thin LTO
+        // sees no `USED_EDIT` load -> cold registration -> store cycle when editing is unused.
+        crate::el::used::mark_edit();
         if EDIT_HOOK.get().is_some() {
             return;
         }
@@ -285,7 +284,6 @@ fn extract_html_pills_impl(html: &str) -> Vec<(std::ops::Range<usize>, String)> 
 #[cold]
 #[inline(never)]
 fn register_edit_cold() {
-    crate::el::used::mark_edit();
     rune_render::layers::register_layer_isolation();
     register_selection();
     crate::runtime::host_hooks::register_clipboard();
