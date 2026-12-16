@@ -179,7 +179,23 @@ pub(crate) fn match_context<'a>(
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<ContextMatch<'a>> {
-    if pos >= glyphs.len()
+    let mut local = 4096usize;
+    match_context_budgeted(sub, glyphs, pos, limit, filter, gdef, header, &mut local)
+}
+
+/// Matches a `SequenceContext` subtable at `pos`, charging rule evaluations against `budget`.
+pub(crate) fn match_context_budgeted<'a>(
+    sub: &'a [u8],
+    glyphs: &[GlyphInfo],
+    pos: usize,
+    limit: usize,
+    filter: ContextFilter,
+    gdef: Option<&Gdef<'_>>,
+    header: &LookupHeader<'_>,
+    budget: &mut usize,
+) -> Option<ContextMatch<'a>> {
+    if *budget == 0
+        || pos >= glyphs.len()
         || pos >= limit
         || pos > u32::MAX as usize
         || !filter.matches(glyphs[pos])
@@ -200,7 +216,7 @@ pub(crate) fn match_context<'a>(
                 return None;
             }
             let set = non_null_tail(sub, 6 + cov_idx * 2)?;
-            match_seq_rule_set(set, RuleMatcher::Glyph, ctx, pos)
+            match_seq_rule_set(set, RuleMatcher::Glyph, ctx, pos, budget)
         }
         2 => {
             coverage_index(non_null_tail(sub, 2)?, glyphs[pos].gid)?;
@@ -210,9 +226,10 @@ pub(crate) fn match_context<'a>(
                 return None;
             }
             let set = non_null_tail(sub, 8 + cls * 2)?;
-            match_seq_rule_set(set, matcher, ctx, pos)
+            match_seq_rule_set(set, matcher, ctx, pos, budget)
         }
         3 => {
+            *budget -= 1;
             let glyph_count = u16_at(sub, 2)? as usize;
             let rec_count = u16_at(sub, 4)? as usize;
             if glyph_count == 0 || glyph_count > MAX_CONTEXT_LENGTH {
@@ -256,7 +273,24 @@ pub(crate) fn match_chain_context<'a>(
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<ContextMatch<'a>> {
-    if pos >= glyphs.len()
+    let mut local = 4096usize;
+    match_chain_context_budgeted(sub, glyphs, pos, limit, filter, gdef, header, &mut local)
+}
+
+/// Matches a `ChainedSequenceContext` subtable at `pos`, charging rule evaluations against
+/// `budget`.
+pub(crate) fn match_chain_context_budgeted<'a>(
+    sub: &'a [u8],
+    glyphs: &[GlyphInfo],
+    pos: usize,
+    limit: usize,
+    filter: ContextFilter,
+    gdef: Option<&Gdef<'_>>,
+    header: &LookupHeader<'_>,
+    budget: &mut usize,
+) -> Option<ContextMatch<'a>> {
+    if *budget == 0
+        || pos >= glyphs.len()
         || pos >= limit
         || pos > u32::MAX as usize
         || !filter.matches(glyphs[pos])
@@ -282,6 +316,7 @@ pub(crate) fn match_chain_context<'a>(
                 (RuleMatcher::Glyph, RuleMatcher::Glyph, RuleMatcher::Glyph),
                 ctx,
                 pos,
+                budget,
             )
         }
         2 => {
@@ -294,10 +329,14 @@ pub(crate) fn match_chain_context<'a>(
                 return None;
             }
             let set = non_null_tail(sub, 12 + cls * 2)?;
-            match_chain_rule_set(set, (back_m, in_m, look_m), ctx, pos)
+            match_chain_rule_set(set, (back_m, in_m, look_m), ctx, pos, budget)
         }
         3 => {
+            *budget -= 1;
             let back_count = u16_at(sub, 2)? as usize;
+            if back_count > MAX_CONTEXT_LENGTH {
+                return None;
+            }
             let back_offs = slice_at(sub, 4, back_count.checked_mul(2)?)?;
             let in_pos = 4 + back_count * 2;
             let in_count = u16_at(sub, in_pos)? as usize;
@@ -307,6 +346,9 @@ pub(crate) fn match_chain_context<'a>(
             let in_offs = slice_at(sub, in_pos + 2, in_count.checked_mul(2)?)?;
             let look_pos = in_pos + 2 + in_count * 2;
             let look_count = u16_at(sub, look_pos)? as usize;
+            if look_count > MAX_CONTEXT_LENGTH {
+                return None;
+            }
             let look_offs = slice_at(sub, look_pos + 2, look_count.checked_mul(2)?)?;
             let rec_pos = look_pos + 2 + look_count * 2;
             let rec_count = u16_at(sub, rec_pos)? as usize;
@@ -359,11 +401,17 @@ fn match_seq_rule_set<'a>(
     matcher: RuleMatcher<'_>,
     ctx: MatchCtx<'_, '_>,
     pos: usize,
+    budget: &mut usize,
 ) -> Option<ContextMatch<'a>> {
     let rule_count = u16_at(set, 0)? as usize;
+    let max_rules = set.len().saturating_sub(2) / 2;
     let mut positions = [0u32; MAX_CONTEXT_LENGTH];
     positions[0] = pos as u32;
-    for i in 0..rule_count {
+    for i in 0..rule_count.min(max_rules) {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
         let Some(rule) = non_null_tail(set, 2 + i * 2) else {
             continue;
         };
@@ -412,9 +460,11 @@ fn match_chain_rule_set<'a>(
     matchers: (RuleMatcher<'_>, RuleMatcher<'_>, RuleMatcher<'_>),
     ctx: MatchCtx<'_, '_>,
     pos: usize,
+    budget: &mut usize,
 ) -> Option<ContextMatch<'a>> {
     let (back_m, in_m, look_m) = matchers;
     let rule_count = u16_at(set, 0)? as usize;
+    let max_rules = set.len().saturating_sub(2) / 2;
     let look_ctx = MatchCtx {
         limit: ctx.glyphs.len(),
         filter: ContextFilter::NONE,
@@ -422,13 +472,20 @@ fn match_chain_rule_set<'a>(
     };
     let mut positions = [0u32; MAX_CONTEXT_LENGTH];
     positions[0] = pos as u32;
-    for i in 0..rule_count {
+    for i in 0..rule_count.min(max_rules) {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
         let Some(rule) = non_null_tail(set, 2 + i * 2) else {
             continue;
         };
         let Some(back_count) = u16_at(rule, 0).map(|c| c as usize) else {
             continue;
         };
+        if back_count > MAX_CONTEXT_LENGTH {
+            continue;
+        }
         let Some(back_seq) = back_count.checked_mul(2).and_then(|n| slice_at(rule, 2, n)) else {
             continue;
         };
@@ -450,6 +507,9 @@ fn match_chain_rule_set<'a>(
         let Some(look_count) = u16_at(rule, look_pos).map(|c| c as usize) else {
             continue;
         };
+        if look_count > MAX_CONTEXT_LENGTH {
+            continue;
+        }
         let Some(look_seq) = look_count
             .checked_mul(2)
             .and_then(|n| slice_at(rule, look_pos + 2, n))
