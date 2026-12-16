@@ -35,7 +35,7 @@ impl RuntimeCore {
         range: &std::ops::Range<usize>,
     ) {
         let old = std::mem::take(&mut stack.seams);
-        if stack.reorder.jumps.is_empty() && old.is_empty() {
+        if stack.reorder.is_empty() && old.is_empty() {
             return;
         }
         let mut previous: Option<(usize, Face, f32)> = None;
