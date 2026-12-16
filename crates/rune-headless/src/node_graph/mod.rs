@@ -15,8 +15,10 @@ mod interaction;
 mod layers;
 mod look;
 mod machine;
+mod markers;
 mod navigation;
 mod ports;
+mod routing;
 mod state;
 mod types;
 mod validation;
@@ -55,10 +57,17 @@ pub use machine::NodeGraphPhase;
 pub use machine::decode_node_graph_key;
 pub use machine::decode_node_graph_key_with;
 pub use machine::step_phase;
+pub use markers::DEFAULT_EDGE_MARKER_SIZE;
+pub use markers::EdgeMarker;
+pub use markers::EdgeMarkerKind;
+pub use markers::EdgeMarkers;
 pub use navigation::ArrowKeys;
 pub use navigation::DEFAULT_REVEAL_MARGIN;
 pub use ports::node_el_key;
 pub use ports::port_el_key;
+pub use routing::DEFAULT_PARALLEL_EDGE_SPACING;
+pub use routing::DEFAULT_SELF_LOOP_RADIUS;
+pub use routing::EdgeRouting;
 pub use state::NodeGraphState;
 pub use types::COARSE_NUDGE_MULTIPLIER;
 pub use types::ChangePhase;
@@ -94,6 +103,7 @@ pub use validation::ConnectionRules;
 pub use validation::connection_count;
 pub use validation::has_cycle;
 pub use validation::validate_connection;
+pub use validation::validate_connection_with_self_loops;
 pub use validation::would_create_cycle;
 pub use view::HeadlessNodeGraph;
 pub use view::NodeGraph;
@@ -104,6 +114,8 @@ mod features_tests;
 mod keyboard_tests;
 #[cfg(test)]
 mod look_tests;
+#[cfg(test)]
+mod multigraph_tests;
 #[cfg(test)]
 mod style_tests;
 #[cfg(test)]
