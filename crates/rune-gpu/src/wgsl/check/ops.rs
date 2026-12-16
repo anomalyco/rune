@@ -5,7 +5,7 @@
 use super::matrix::{check_matrix_binary, contains_runtime_sized_array, validate_mat_ctor_args};
 use super::{CheckCtx, ConstValue, Scalar, StructLayout, Type, parse_mat_alias, parse_mat_dims};
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::{AddressSpace, BinOp, Expr, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
+use crate::wgsl::ast::{AccessMode, AddressSpace, BinOp, Expr, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
 use crate::wgsl::lexer::Span;
 
 fn scalar_of_ty(ty: &Type) -> Scalar {
@@ -456,7 +456,9 @@ pub(super) fn validate_array_length_call(arg_tys: &[Type], span: Span) -> Result
 
 pub(super) fn resolve_std_builtin_return(
     callee: &str,
+    args: &[Expr],
     arg_tys: &[Type],
+    consts: &dyn Fn(&str) -> Option<ConstValue>,
     span: Span,
 ) -> Result<Option<Type>, WgslError> {
     let first_ty = || arg_tys.first().cloned().unwrap_or(Type::Scalar(Scalar::F32));
@@ -504,13 +506,50 @@ pub(super) fn resolve_std_builtin_return(
         | "textureNumLevels" | "textureNumLayers" | "textureNumSamples" | "atomicLoad"
         | "atomicAdd" | "atomicSub" | "atomicMax" | "atomicMin" | "atomicAnd" | "atomicOr"
         | "atomicXor" | "atomicExchange" => Type::Scalar(Scalar::U32),
-        "atomicCompareExchangeWeak" if arg_tys.len() == 3 => {
-            let signed = matches!(
-                arg_tys.first(),
-                Some(Type::Ptr { inner, .. }) if matches!(inner.as_ref(), Type::Atomic(Scalar::I32))
-            );
+        "atomicCompareExchangeWeak" => {
+            if args.len() != 3 || arg_tys.len() != 3 {
+                return Err(WgslError::at(
+                    span,
+                    format!("atomicCompareExchangeWeak() expects 3 arguments, got {}", arg_tys.len()),
+                ));
+            }
+            let bad_ptr = || {
+                WgslError::at(
+                    span,
+                    format!(
+                        "atomicCompareExchangeWeak() requires a writable pointer to atomic<i32> or atomic<u32>, got {:?}",
+                        arg_tys[0]
+                    ),
+                )
+            };
+            let Type::Ptr {
+                space: AddressSpace::Workgroup | AddressSpace::Storage,
+                inner,
+                access: AccessMode::ReadWrite,
+            } = &arg_tys[0]
+            else {
+                return Err(bad_ptr());
+            };
+            let Type::Atomic(scalar @ (Scalar::I32 | Scalar::U32)) = inner.as_ref() else {
+                return Err(bad_ptr());
+            };
+            let expected = Type::Scalar(*scalar);
+            for (label, (expr, got)) in
+                [("compare", (&args[1], &arg_tys[1])), ("value", (&args[2], &arg_tys[2]))]
+            {
+                if !types_compatible_with_expr_in(&expected, got, expr, consts)
+                    || (*scalar == Scalar::U32 && has_negative_abstract_int(expr, consts))
+                {
+                    return Err(WgslError::at(
+                        span,
+                        format!(
+                            "atomicCompareExchangeWeak() {label} argument type mismatch: expected {expected:?}, got {got:?}"
+                        ),
+                    ));
+                }
+            }
             Type::Struct(
-                if signed {
+                if *scalar == Scalar::I32 {
                     "__atomic_compare_exchange_result<i32>"
                 } else {
                     "__atomic_compare_exchange_result<u32>"

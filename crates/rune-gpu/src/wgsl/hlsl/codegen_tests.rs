@@ -613,6 +613,15 @@ fn cs_main(@builtin(local_invocation_index) li: u32) {
     assert_eq!(wg_hlsl.source.matches(u32_struct).count(), 1, "HLSL:\n{}", wg_hlsl.source);
     assert!(!wg_hlsl.source.contains("_rune_rw_atomic_cmpxchg_u32"), "HLSL:\n{}", wg_hlsl.source);
     verify_hlsl_with_fxc("atomic_cmpxchg_wg_only", &wg_hlsl.source, &wg_hlsl.entry_points);
+    for bad in [
+        "var<workgroup> x: u32; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&x, 0u, 1u); }",
+        "var<workgroup> g: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, 0i, 1u); }",
+        "var<workgroup> g: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, 0u, 1i); }",
+        "@group(0) @binding(0) var<storage, read> ro: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&ro, 0u, 1u); }",
+    ] {
+        assert!(parse_and_validate(bad).is_err(), "expected validation error for: {bad}");
+    }
+    assert!(parse_and_validate("var<workgroup> g: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, 0, 1); }").is_ok());
 }
 
 #[test]
@@ -697,7 +706,8 @@ fn cs_main(@builtin(local_invocation_index) li: u32) {
         .collect();
     validated.ast.consts.push(ConstDecl { name: "cyc0".to_owned(), ty: None, init: Expr::Ident("cyc1".to_owned()), span: Span::default() });
     validated.ast.consts.push(ConstDecl { name: "cyc1".to_owned(), ty: None, init: Expr::Ident("cyc0".to_owned()), span: Span::default() });
-    let writer = HlslWriter::new(&validated, &HlslOptions::default());
+    let opts = HlslOptions::default();
+    let writer = HlslWriter::new(&validated, &opts);
     assert_eq!(writer.const_array_spec(&format!("a{}", DEEP - 1)), Some(("float".to_owned(), 4)));
     assert_eq!(writer.const_array_cache.borrow().len(), DEEP);
     assert_eq!(writer.const_array_spec("a1"), Some(("float".to_owned(), 4)));
