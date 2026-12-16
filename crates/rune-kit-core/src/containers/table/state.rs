@@ -372,7 +372,12 @@ impl TableState {
     /// The width the user gave `column` by dragging, if any.
     pub fn column_width(&self, column: &str) -> Option<f32> { self.widths.get(column).copied() }
     /// Sets `column`'s width as a drag does (the table clamps it to the column's bounds).
-    pub fn set_column_width(&mut self, column: impl Into<String>, w: f32) { self.widths.insert(column.into(), w); }
+    /// Non-finite values are ignored; negative values clamp to `0.0`.
+    pub fn set_column_width(&mut self, column: impl Into<String>, w: f32) {
+        if w.is_finite() {
+            self.widths.insert(column.into(), w.max(0.0));
+        }
+    }
     /// Puts `column` back to its declared width.
     pub fn reset_column_width(&mut self, column: &str) { self.widths.remove(column); }
 
@@ -388,7 +393,13 @@ impl TableState {
     /// assert!(state.is_column_hidden("size"));
     /// assert_eq!(state.column_width("size"), Some(140.0));
     /// ```
-    pub fn hide_column(&mut self, column: impl Into<String>) { self.hidden.insert(column.into()); }
+    pub fn hide_column(&mut self, column: impl Into<String>) {
+        let col_id = column.into();
+        if self.held_column_id() == Some(col_id.as_str()) {
+            self.reorder.release();
+        }
+        self.hidden.insert(col_id);
+    }
     /// Shows a previously hidden `column`, restoring any resized width it had before hiding.
     ///
     /// ```
@@ -414,7 +425,7 @@ impl TableState {
     /// ```
     pub fn set_column_hidden(&mut self, column: impl Into<String>, hidden: bool) {
         if hidden {
-            self.hidden.insert(column.into());
+            self.hide_column(column);
         } else {
             self.hidden.remove(&column.into());
         }

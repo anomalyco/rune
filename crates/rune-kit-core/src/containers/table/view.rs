@@ -49,7 +49,7 @@ pub(super) trait TableBind {
     fn bind_header_layout(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize, live_only: bool) -> El;
     fn bind_header_sort(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El;
     fn bind_header_secondary_press(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El;
-    fn bind_header_reorder(&self, cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El;
+    fn bind_header_reorder(&self, cell: El, col_id: String, columns: Rc<[TableColumn]>, held: bool) -> El;
     fn needs_fit_measure(&self) -> bool;
     fn bind_resize(
         &self,
@@ -145,7 +145,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         })
     }
 
-    fn bind_header_reorder(&self, mut cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El {
+    fn bind_header_reorder(&self, mut cell: El, col_id: String, columns: Rc<[TableColumn]>, held: bool) -> El {
         let (Some(f), Some(get_mut)) = (self.on_reorder.clone(), self.get_mut.clone()) else {
             return cell;
         };
@@ -163,8 +163,14 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             });
         }
         cell.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-            if let Some((from, to)) = get_mut(s).and_then(|st| st.reorder_drag(&columns, index, d)) {
+            let Some(st) = get_mut(s) else {
+                return;
+            };
+            let (moved, visual_changed) = st.reorder_drag(&columns, &col_id, d);
+            if let Some((from, to)) = moved {
                 f(s, from, to, tx);
+            } else if !visual_changed {
+                tx.live_only();
             }
         })
     }

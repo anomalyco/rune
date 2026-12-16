@@ -551,3 +551,81 @@ fn auto_row_height_measures_wrapped_content_reflows_on_resize_and_stretches_froz
         w1_wide.rect[3]
     );
 }
+
+#[test]
+fn sub_slop_header_reorder_pointer_moves_do_not_rebuild_table_view() {
+    struct ReorderApp {
+        table: TableState,
+        builds: StdCell<usize>,
+        moves: Vec<(usize, usize)>,
+    }
+    fn view(s: &ReorderApp, _: &mut Cx<ReorderApp>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        let k = Kit::neutral(true);
+        col().size(480.0, 200.0).child(
+            Table::new(
+                |s: &ReorderApp| &s.table,
+                |s: &mut ReorderApp| &mut s.table,
+                |_| 2,
+                |_, i| Cow::Owned(format!("r{i}")),
+            )
+            .column(TableColumn::new("a", "Alpha").width(150.0))
+            .column(TableColumn::new("b", "Beta").width(150.0))
+            .column(TableColumn::new("c", "Gamma").width(150.0))
+            .cell(|_, i, col| Cell::text(format!("{i}:{col}")))
+            .on_reorder(|s: &mut ReorderApp, from, to, _| s.moves.push((from, to)))
+            .build(s, &k)
+            .h(200.0),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        ReorderApp { table: TableState::new(), builds: StdCell::new(0), moves: Vec::new() },
+        view,
+        (480.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    step(&mut rt, 4);
+
+    let alpha = find_one(&rt, |e| e.role == "columnheader" && e.key.as_deref() == Some("a"));
+    let (x, y) = (alpha.rect[0] + alpha.rect[2] * 0.5, alpha.rect[1] + alpha.rect[3] * 0.5);
+
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x, y);
+    step(&mut rt, 2);
+    assert!(rt.state.table.holding_column());
+    assert_eq!(rt.state.table.dragged_column(), None);
+
+    // Moves within the 4 pt reorder slop call tx.live_only() with zero view rebuilds or commits.
+    rt.check_live_only(false);
+    let (builds0, commits0, skips0) = (rt.state.builds.get(), rt.stats.commits, rt.live_only_events());
+    for dx in [1.0, 2.5, 4.0, -2.0] {
+        rt.pointer_move(x + dx, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.builds.get(), builds0, "sub-slop move dx={dx} must not rebuild view");
+        assert_eq!(rt.stats.commits, commits0, "sub-slop move dx={dx} must not commit");
+        assert_eq!(rt.state.table.dragged_column(), None, "sub-slop move dx={dx} must not start drag");
+    }
+    assert!(rt.live_only_events() > skips0, "sub-slop moves must take the tx.live_only fast path");
+
+    // Re-enable debug live_only verification to confirm no stale-view warnings fire.
+    rt.check_live_only(true);
+    rt.frame(0.3);
+    rt.pointer_move(x + 3.0, y);
+    rt.frame(0.3);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+
+    // Crossing the slop arms the drag and rebuilds to lift the header.
+    let builds1 = rt.state.builds.get();
+    rt.pointer_move(x + 24.0, y);
+    step(&mut rt, 2);
+    assert_eq!(rt.state.table.dragged_column(), Some((0, 24.0)));
+    assert!(rt.state.builds.get() > builds1);
+
+    rt.pointer_up(x + 24.0, y);
+    step(&mut rt, 2);
+    assert!(!rt.state.table.holding_column());
+    assert_eq!(rt.state.table.dragged_column(), None);
+    assert!(rt.state.moves.is_empty());
+}
