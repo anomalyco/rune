@@ -52,7 +52,7 @@ impl UniformDirtyState {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn dirty_slice(&self) -> Option<&[u32]> {
         match self {
             Self::Clean => Some(&[]),
@@ -225,7 +225,7 @@ impl UniformGridCache {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) fn rect_bits(r: Rect<f32>) -> [u32; 4] {
     [r.left.to_bits(), r.right.to_bits(), r.top.to_bits(), r.bottom.to_bits()]
 }

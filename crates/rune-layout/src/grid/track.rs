@@ -20,25 +20,25 @@ pub(crate) enum TrackStage {
     Finalize,
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn definite_value(raw: CompactLength, parent: Option<f32>) -> Option<f32> {
     raw.resolve_to_option(parent)
 }
 
 /// Maps expansion space so indefinite axes size to content, not definite parent space (§11.7–§11.8).
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn expansion_available_space(axis: AbstractAxis, inner: Option<f32>, avail: AvailableSpace) -> AvailableSpace {
     inner.map_or(if axis == AbstractAxis::Inline && avail == AvailableSpace::MinContent {
         AvailableSpace::MinContent
     } else { AvailableSpace::MaxContent }, AvailableSpace::Definite)
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn definite_finite(raw: CompactLength, parent: Option<f32>) -> Option<f32> {
     definite_value(raw, parent).filter(|v| v.is_finite()).map(|v| v.max(0.0))
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn finite_flex(t: &GridTrackState) -> f32 {
     let f = t.flex_factor();
     if f.is_finite() && f > 0.0 { f } else { 0.0 }

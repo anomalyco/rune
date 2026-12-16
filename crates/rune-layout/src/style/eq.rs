@@ -319,7 +319,7 @@ impl LayoutStyle {
         !self.whole_rows() && self.to_style() == *other
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn hot_fields_eq_ignoring_disp_hidden(&self, other: &Self) -> bool {
         let mode_mask = !(MODE_DISPLAY_MASK | MODE_BASIS_ZERO);
         self.size_vals == other.size_vals
@@ -373,7 +373,7 @@ impl From<&LayoutStyle> for Style {
 }
 
 impl PartialEq for LayoutStyle {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn eq(&self, other: &Self) -> bool {
         if self.extra.is_none() && other.extra.is_none() {
             return self.hot_fields_eq_ignoring_disp_hidden(other)
@@ -386,7 +386,7 @@ impl PartialEq for LayoutStyle {
 }
 
 impl PartialEq<Style> for LayoutStyle {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn eq(&self, other: &Style) -> bool {
         self.eq_style(other)
     }

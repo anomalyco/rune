@@ -102,29 +102,29 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn ov_mut(&mut self) -> &mut ColdOverflowSizes {
         self.overflow.get_or_insert_with(Default::default)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn prune_ov(&mut self) {
         if self.overflow.as_deref().is_some_and(ColdOverflowSizes::is_empty) {
             self.overflow = None;
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) const fn position(&self) -> Position {
         decode_pos_3bit(self.tags >> BM_POS_SHIFT)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_position(&mut self, p: Position) {
         self.tags = (self.tags & !(0b111 << BM_POS_SHIFT)) | (encode_pos_3bit(p) << BM_POS_SHIFT);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) const fn box_sizing(&self) -> BoxSizing {
         if (self.tags & BM_BOX_SIZING_BIT) != 0 {
             BoxSizing::ContentBox
@@ -133,7 +133,7 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_box_sizing(&mut self, bs: BoxSizing) {
         if bs == BoxSizing::ContentBox {
             self.tags |= BM_BOX_SIZING_BIT;
@@ -142,12 +142,12 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) const fn direction(&self) -> Direction {
         if (self.tags & BM_DIR_RTL_BIT) != 0 { Direction::Rtl } else { Direction::Ltr }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_direction(&mut self, d: Direction) {
         if d == Direction::Rtl {
             self.tags |= BM_DIR_RTL_BIT;
@@ -156,17 +156,17 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) const fn grid_auto_flow(&self) -> GridAutoFlow {
         decode_flow(self.tags >> BM_FLOW_SHIFT)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_grid_auto_flow(&mut self, f: GridAutoFlow) {
         self.tags = (self.tags & !(0b11 << BM_FLOW_SHIFT)) | (encode_flow(f) << BM_FLOW_SHIFT);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) const fn aspect_ratio(&self) -> Option<f32> {
         if (self.tags & BM_HAS_ASPECT_BIT) != 0 {
             Some(f32::from_bits(self.aspect_ratio_bits))
@@ -175,7 +175,7 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_aspect_ratio(&mut self, ratio: Option<f32>) {
         match ratio {
             Some(r) => {
@@ -189,7 +189,7 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) const fn text_align(&self) -> TextAlign {
         match self.misc_flags & MISC_TEXT_ALIGN_MASK {
             0 => TextAlign::Auto,
@@ -199,17 +199,17 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_text_align(&mut self, ta: TextAlign) {
         self.misc_flags = (self.misc_flags & !MISC_TEXT_ALIGN_MASK) | (ta as u8);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) const fn contain(&self) -> Contain {
         Contain::from_bits_truncate(self.contain)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn margin(&self) -> Rect<LengthPercentageAuto> {
         let t = self.tags >> BM_MARGIN_SHIFT;
         Rect {
@@ -220,7 +220,7 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn inset(&self) -> Rect<LengthPercentageAuto> {
         let t = self.tags >> BM_INSET_SHIFT;
         Rect {
@@ -231,7 +231,7 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn border(&self) -> Rect<LengthPercentage> {
         let t = self.tags >> BM_BORDER_SHIFT;
         Rect {
@@ -242,7 +242,7 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn flex_basis(&self) -> Dimension {
         if let Some(ov) = self.overflow.as_deref()
             && (ov.present & OV_BASIS) != 0
@@ -255,7 +255,7 @@ impl BoxModelStyle {
         unpack_dim_2bit(self.flex_basis_val, ((self.tags >> BM_BASIS_SHIFT) & 0b11) as u16)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_flex_basis(&mut self, basis: Dimension) {
         let raw = basis.into_raw();
         let code = match raw.tag() {
@@ -284,33 +284,33 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_margin_side(&mut self, side_idx: usize, m: f32) {
         self.margin_vals[side_idx] = m.to_bits();
         self.tags &= !(0b11 << (BM_MARGIN_SHIFT + (side_idx as u32) * 2));
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_inset_raw(&mut self, vals: [u32; 4], tag_byte: u8) {
         self.inset_vals = vals;
         self.tags = (self.tags & !(0xFF << BM_INSET_SHIFT)) | ((tag_byte as u32) << BM_INSET_SHIFT);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_margin_raw(&mut self, vals: [u32; 4], tag_byte: u8) {
         self.margin_vals = vals;
         self.tags =
             (self.tags & !(0xFF << BM_MARGIN_SHIFT)) | ((tag_byte as u32) << BM_MARGIN_SHIFT);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn set_border_raw(&mut self, vals: [u32; 4], tag_bits: u8) {
         self.border_vals = vals;
         self.tags =
             (self.tags & !(0xF << BM_BORDER_SHIFT)) | (((tag_bits & 0xF) as u32) << BM_BORDER_SHIFT);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn order(&self) -> i32 {
         self.overflow
             .as_deref()
@@ -318,7 +318,7 @@ impl BoxModelStyle {
             .map_or(0, |o| o.order)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn scrollbar_width(&self) -> f32 {
         self.overflow
             .as_deref()
@@ -326,17 +326,17 @@ impl BoxModelStyle {
             .map_or(0.0, |o| f32::from_bits(o.scrollbar_bits))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn has_cold_padding(&self) -> bool {
         self.overflow.as_deref().is_some_and(|o| (o.present & OV_PAD) != 0)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn has_cold_gap(&self) -> bool {
         self.overflow.as_deref().is_some_and(|o| (o.present & OV_GAP) != 0)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn ensure_padding(&mut self, (vals, pct): ([u32; 4], u8)) {
         let ov = self.ov_mut();
         if (ov.present & OV_PAD) == 0 {
@@ -346,7 +346,7 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn ensure_gap(&mut self, ls: &LayoutStyle) {
         let ov = self.ov_mut();
         if (ov.present & OV_GAP) == 0 {
@@ -357,7 +357,7 @@ impl BoxModelStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     const fn has_percent_margin(&self) -> bool {
         let m = self.tags >> BM_MARGIN_SHIFT;
         (m & 0b11) == 1 || ((m >> 2) & 0b11) == 1 || ((m >> 4) & 0b11) == 1 || ((m >> 6) & 0b11) == 1
@@ -454,7 +454,7 @@ pub(crate) enum ColdStyle {
 const _: () = assert!(core::mem::size_of::<ColdStyle>() <= 112);
 
 impl ColdStyle {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn bm(&self) -> &BoxModelStyle {
         match self {
             Self::BoxModel(bm) => bm,
@@ -462,7 +462,7 @@ impl ColdStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn bm_mut(&mut self) -> &mut BoxModelStyle {
         match self {
             Self::BoxModel(bm) => bm,
@@ -470,7 +470,7 @@ impl ColdStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn grid(&self) -> Option<&GridStyle> {
         match self {
             Self::BoxModel(_) => None,
@@ -478,7 +478,7 @@ impl ColdStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn has_grid_fields(&self) -> bool {
         self.grid().is_some_and(|g| !g.is_empty())
     }
