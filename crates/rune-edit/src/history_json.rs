@@ -179,7 +179,7 @@ fn chain_holds(doc: &str, undo: &[Step], redo: &[Step]) -> bool {
             meta_holds(metas[to], k[to], &text)
         })
     });
-    text.zeroize();
+    wipe(&mut text);
     holds
 }
 

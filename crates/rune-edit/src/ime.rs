@@ -4,8 +4,6 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use zeroize::Zeroize;
-
 use rune_core::machine::Effects;
 
 /// One input method event. Plain typing arrives as keys (`Key::Text`); these carry what an
@@ -34,7 +32,7 @@ pub enum Ime {
 impl Drop for Ime {
     fn drop(&mut self) {
         match self {
-            Self::Preedit(text, ..) | Self::Commit(text) => text.zeroize(),
+            Self::Preedit(text, ..) | Self::Commit(text) => crate::wipe(text),
             Self::Select(_) | Self::Enabled | Self::Disabled => {}
         }
     }
@@ -292,7 +290,7 @@ pub(super) fn step<'a>(composition: &mut Composition, event: Event<'a>) -> Effec
 
 fn wipe(composition: &mut Composition) {
     if let Composition::Composing(state) = composition {
-        state.text.zeroize();
+        crate::wipe(&mut state.text);
     }
 }
 
@@ -426,7 +424,7 @@ impl crate::TextEdit {
             if let Effect::Commit(s) = effect {
                 self.commit_composed(&s);
                 if let Cow::Owned(mut owned) = s {
-                    owned.zeroize();
+                    crate::wipe(&mut owned);
                 }
                 finished = true;
             }

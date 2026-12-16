@@ -504,7 +504,7 @@ impl TextEdit {
                 ime::Effect::Commit(s) => {
                     self.commit_composed(&s);
                     if let std::borrow::Cow::Owned(mut owned) = s {
-                        owned.zeroize();
+                        wipe(&mut owned);
                     }
                 }
                 // Reconversion: the composition that follows replaces the selection.
