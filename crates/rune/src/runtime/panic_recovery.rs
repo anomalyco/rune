@@ -24,7 +24,7 @@ use crate::el::{El, Tx, TxHandler, col, el, row, text};
 use crate::machine::Effects;
 use crate::tok::TextStyle;
 
-use super::{AppDriver, CommitWhy, Env, RuntimeCore};
+use super::{Action, AppDriver, CommitWhy, Env, RuntimeCore, selectable};
 
 mod location;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -309,6 +309,8 @@ impl PanicRecovery {
     const FLAG_IN_HOOK: u8 = 1 << 1;
     const FLAG_CAUGHT_IN_FRAME: u8 = 1 << 2;
     const FLAG_CAPTURE_LOCATION: u8 = 1 << 3;
+    const FLAG_NEEDS_TEARDOWN: u8 = 1 << 4;
+    const FLAG_IN_TEARDOWN: u8 = 1 << 5;
 
     #[inline]
     fn set_flag(&mut self, bit: u8, on: bool) {
@@ -349,6 +351,15 @@ impl PanicRecovery {
         self.set_flag(Self::FLAG_IN_HOOK, on);
     }
 
+    #[inline] fn in_teardown(&self) -> bool { self.flags & Self::FLAG_IN_TEARDOWN != 0 }
+    #[inline] fn set_in_teardown(&mut self, on: bool) { self.set_flag(Self::FLAG_IN_TEARDOWN, on); }
+    #[inline]
+    fn take_pending_teardown(&mut self) -> bool {
+        let pending = self.flags & Self::FLAG_NEEDS_TEARDOWN != 0;
+        self.set_flag(Self::FLAG_NEEDS_TEARDOWN, false);
+        pending
+    }
+
     #[inline]
     pub(crate) fn is_panicked(&self) -> bool {
         matches!(self.state, RecoveryState::Panicked { .. })
@@ -382,6 +393,7 @@ impl PanicRecovery {
         now: f64,
     ) -> PanicReport {
         self.set_flag(Self::FLAG_CAUGHT_IN_FRAME, true);
+        self.set_flag(Self::FLAG_NEEDS_TEARDOWN, true);
         let effects = step(
             &mut self.state,
             RecoveryEvent::Panicked {
@@ -468,6 +480,7 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
                         .child(
                             el()
                                 .key("rune-panic-reload")
+                                .role("button").focusable(true).press_on_return().tab_always(true)
                                 .px(14.0)
                                 .py(8.0)
                                 .radius(6.0)
@@ -482,6 +495,7 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
                         .child(
                             el()
                                 .key("rune-panic-copy")
+                                .role("button").focusable(true).press_on_return().tab_always(true)
                                 .px(14.0)
                                 .py(8.0)
                                 .radius(6.0)
@@ -574,9 +588,7 @@ impl RuntimeCore {
         let context = format_panic_context(self.window_key(), element_context);
         let now = self.now_clock();
         self.commit.panic.set_flag(PanicRecovery::FLAG_CAUGHT_IN_FRAME, true);
-        self.kbd.clear_held();
-        self.stop_drag_edge_scroll();
-        self.clear_pointer_for_stage();
+        self.teardown_on_caught_panic(app);
         let effects = step(
             &mut self.commit.panic.state,
             RecoveryEvent::Panicked {
@@ -603,9 +615,64 @@ impl RuntimeCore {
         }
     }
 
-    /// Delivers a deferred `on_panic` notification recorded during `measure_view` once
-    /// `commit` has `&mut dyn AppDriver` again.
+    /// Tears down transient input, IME, drag, selection, interactive keyboard, and pop-up state
+    /// after a caught panic so nothing stays latched behind the fallback view.
+    fn teardown_on_caught_panic(&mut self, app: &mut dyn AppDriver) {
+        if self.commit.panic.in_teardown() { return; }
+        self.commit.panic.set_flag(PanicRecovery::FLAG_NEEDS_TEARDOWN, false);
+        self.commit.panic.set_in_teardown(true);
+        self.kbd.clear_held();
+        self.disarm_space_for_pointer(None);
+        self.cancel_pending_keymap();
+        self.cancel_pending_pastes();
+        self.finish_touch_keyboard_dismiss(true);
+        self.drop_drag_out_request();
+        self.select_step(selectable::phase::Event::Release);
+        self.edit.clear_input_click();
+        self.stop_drag_edge_scroll();
+        self.clear_pointer_for_stage();
+        let was_app_composing = self.edit.app_ime_composing();
+        let had_empty_ime = std::mem::take(&mut self.edit.ime_empty_preedit);
+        let had_field_composing = self.focused_input().is_some_and(|i| i.edit.is_composing());
+        let _ = self.edit.step_app_ime(&crate::Ime::Disabled);
+        self.edit.app_ime_owner = None;
+        self.kbd.clear_ime_key_up();
+        let mut dropped_ime = false;
+        self.frame.queue.retain(|action| {
+            let is_ime = matches!(
+                action,
+                Action::Ime(_)
+                    | Action::FinishIme { .. }
+                    | Action::KeyboardEdit { .. }
+                    | Action::KeyboardClosed(_)
+                    | Action::Key { ime_commit: true, .. }
+            );
+            dropped_ime |= is_ime;
+            !is_ime
+        });
+        if was_app_composing || had_empty_ime || dropped_ime || had_field_composing {
+            self.edit.ime_reset = true;
+            self.edit.composition_gen = self.edit.composition_gen.wrapping_add(1);
+        }
+        self.clear_popup_fallback();
+        if !self.host.popups.is_empty() {
+            let _scope = RecoveryScopeGuard::enter();
+            for _ in 0..64 {
+                let (this, driver) = (&mut *self, &mut *app);
+                if catch_unwind(AssertUnwindSafe(|| this.cancel_popups(driver))).is_ok() { break; }
+                self.clear_popup_fallback();
+            }
+            if !self.host.popups.is_empty() { self.host.popups = Default::default(); }
+        }
+        self.commit.panic.set_in_teardown(false);
+    }
+
+    /// Runs any deferred view-panic teardown and delivers a deferred `on_panic` notification
+    /// recorded during `measure_view` once `commit` has `&mut dyn AppDriver` again.
     pub(in crate::runtime) fn flush_pending_panic_hook(&mut self, app: &mut dyn AppDriver) {
+        if self.commit.panic.take_pending_teardown() {
+            self.teardown_on_caught_panic(app);
+        }
         if let Some(report) = self.commit.panic.take_pending_notify() {
             self.invoke_on_panic(app, &report);
         }
@@ -714,3 +781,7 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "panic_recovery/teardown_tests.rs"]
+mod teardown_tests;
