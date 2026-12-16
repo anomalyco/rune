@@ -535,15 +535,17 @@ fn layout_slot_enforces_source_precedence_and_avoids_redundant_redraws() {
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
 fn parse_portal_button_placement_handles_nested_variants_and_rejects_bad_types() {
-    use zbus::zvariant::{Array, Signature, StructureBuilder, Value};
+    use rune_dbus::{Signature, Value};
 
-    fn make_asas<'a>(left: Vec<&'a str>, right: Vec<&'a str>) -> Value<'a> {
-        let s = StructureBuilder::new()
-            .append_field(Value::Array(Array::from(left)))
-            .append_field(Value::Array(Array::from(right)))
-            .build()
-            .unwrap();
-        Value::Structure(s)
+    fn str_array(items: Vec<&str>) -> Value {
+        Value::Array(
+            Signature::from_static("s"),
+            items.into_iter().map(Value::from).collect(),
+        )
+    }
+
+    fn make_asas(left: Vec<&str>, right: Vec<&str>) -> Value {
+        Value::Struct(vec![str_array(left), str_array(right)])
     }
 
     // Direct `(asas)` (leading cluster).
@@ -554,12 +556,12 @@ fn parse_portal_button_placement_handles_nested_variants_and_rejects_bad_types()
     );
     // Single-wrapped (`ReadOne`) and double-wrapped (`Read`) variants.
     let trailing = make_asas(vec![], vec!["close"]);
-    let once = Value::Value(Box::new(trailing));
+    let once = Value::Variant(Box::new(trailing));
     assert_eq!(
         parse_portal_button_placement(&once),
         Some(ButtonLayout { buttons: [Some(Close), None, None], leading: false }),
     );
-    let twice = Value::Value(Box::new(once));
+    let twice = Value::Variant(Box::new(once));
     assert_eq!(
         parse_portal_button_placement(&twice),
         Some(ButtonLayout { buttons: [Some(Close), None, None], leading: false }),
@@ -572,37 +574,19 @@ fn parse_portal_button_placement_handles_nested_variants_and_rejects_bad_types()
     // Malformed / wrong D-Bus types return None.
     assert_eq!(parse_portal_button_placement(&Value::Str("appmenu:close".into())), None);
     assert_eq!(parse_portal_button_placement(&Value::U32(1)), None);
-    let one_field = Value::Structure(
-        StructureBuilder::new()
-            .append_field(Value::Array(Array::from(vec!["close"])))
-            .build()
-            .unwrap(),
-    );
+    let one_field = Value::Struct(vec![str_array(vec!["close"])]);
     assert_eq!(parse_portal_button_placement(&one_field), None);
-    let three_fields = Value::Structure(
-        StructureBuilder::new()
-            .append_field(Value::Array(Array::from(vec!["close"])))
-            .append_field(Value::Array(Array::new(&Signature::Str)))
-            .append_field(Value::Array(Array::new(&Signature::Str)))
-            .build()
-            .unwrap(),
-    );
+    let three_fields = Value::Struct(vec![str_array(vec!["close"]), str_array(vec![]), str_array(vec![])]);
     assert_eq!(parse_portal_button_placement(&three_fields), None);
-    let wrong_empty_elem = Value::Structure(
-        StructureBuilder::new()
-            .append_field(Value::Array(Array::new(&Signature::U32)))
-            .append_field(Value::Array(Array::new(&Signature::Str)))
-            .build()
-            .unwrap(),
-    );
+    let wrong_empty_elem = Value::Struct(vec![
+        Value::Array(Signature::from_static("u"), Vec::new()),
+        str_array(vec![]),
+    ]);
     assert_eq!(parse_portal_button_placement(&wrong_empty_elem), None);
-    let wrong_elem = Value::Structure(
-        StructureBuilder::new()
-            .append_field(Value::Array(Array::from(vec![1u32])))
-            .append_field(Value::Array(Array::from(vec!["close"])))
-            .build()
-            .unwrap(),
-    );
+    let wrong_elem = Value::Struct(vec![
+        Value::Array(Signature::from_static("u"), vec![Value::U32(1)]),
+        str_array(vec!["close"]),
+    ]);
     assert_eq!(parse_portal_button_placement(&wrong_elem), None);
 }
 

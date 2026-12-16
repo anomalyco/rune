@@ -13,7 +13,7 @@ default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fon
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
 # `serde_json::Value` inspection APIs such as `Runtime::accessibility_json`, `Runtime::a11y_json`,
 # `tooling::set_tree_hook`, and `PassTimings::to_json_value`). On by default and implied by
-# `devtools`, `tooling`, `hot`, `dbus`, and `text-compare`. Disable with `default-features = false`
+# `devtools`, `tooling`, `hot`, and `text-compare`. Disable with `default-features = false`
 # so lean native apps omit `serde_json`, `serde_core`, `itoa`, and `zmij` completely.
 json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit/json", "rune-image/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
@@ -74,7 +74,7 @@ segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 frame-profile = ["tooling", "rune-render/frame-profile"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
 alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render/alloc-sites"]
-# Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over zbus on Linux.
+# Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
 native-file-dialog = ["dbus"]
 hot = ["dep:subsecond", "devtools"]
 # macOS: let an overlay set its element's cursor while its app isn't frontmost. macOS ignores
@@ -250,7 +250,7 @@ wayland-csd-frame = []
 # Linux/Wayland compatibility feature (no-op, implies `wayland-csd-frame`). Rune's GPU Linux
 # system headerbar always renders the window title without `sctk-adwaita` or `ab_glyph`.
 wayland-csd-title = ["wayland-csd-frame"]
-# Linux desktop services over D-Bus (zbus over async-io): the desktop's light or dark preference
+# Linux desktop services over D-Bus (first-party synchronous rune-dbus): the desktop's light or dark preference
 # (the Settings portal), the system tray (`Tray`), global shortcuts on Wayland (the
 # GlobalShortcuts portal), the Secret Service (`rune::credentials`) and, with `native-file-dialog`,
 # the FileChooser portal. Off, those D-Bus crates are not compiled for Rune's own services: a
@@ -258,7 +258,7 @@ wayland-csd-title = ["wayland-csd-frame"]
 # Wayland session's global shortcuts return `ShortcutError::Unsupported` (X11 shortcuts keep
 # working with the `x11` feature) and `Credentials::system` returns `CredentialError::Unsupported`.
 # No effect on other platforms.
-dbus = ["dep:async-channel", "dep:async-executor", "dep:async-io", "dep:futures-lite", "dep:serde", "dep:zbus", "json"]
+dbus = ["dep:rune-dbus"]
 # Linux and the BSDs: X11 windows (winit's X11 backend), the XWayland overlay fallback, X11 global
 # shortcuts, X11 window menus, WM state, aspect-ratio hints and pointer/display queries (x11rb),
 # and the clipboard through arboard. Off, none of them are built and no X library is linked:
@@ -388,12 +388,8 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Wind
 
 
 [target.'cfg(target_os = "linux")'.dependencies]
-async-channel = { version = "2", optional = true }
-async-executor = { version = "1", optional = true }
-async-io = { version = "2", optional = true }
-futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
 libc = { workspace = true }
-zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
+rune-dbus = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).

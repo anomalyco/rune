@@ -3,19 +3,16 @@
 //! `org.freedesktop.login1.Session` `LockedHint` property). Falls back cleanly to a no-op when
 //! the system D-Bus or `org.freedesktop.login1` is unavailable.
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use futures_lite::{FutureExt, StreamExt};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-use zbus::{Connection, Proxy};
+use rune_dbus::{Connection, MatchRule, ObjectPath, PollSource, SubscriptionId, Value, VarDict, Wakeup, poll_until};
 
 use super::{
     AsyncIdleCache, PowerEmit, linux_mutter_idle_from_ms, linux_screensaver_idle_from_secs,
     map_logind_prepare_for_sleep, step_logind_locked_hint,
 };
-use crate::platform::portal;
 
 const LOGIN1_DEST: &str = "org.freedesktop.login1";
 const LOGIN1_PATH: &str = "/org/freedesktop/login1";
@@ -61,7 +58,9 @@ impl IdleSession {
     }
 
     fn reset(&mut self) {
-        self.conn = None;
+        if let Some(conn) = self.conn.take() {
+            conn.close();
+        }
         self.backend = None;
     }
 }
@@ -72,72 +71,50 @@ enum ProbeOutcome {
     ConnectionLost,
 }
 
-fn is_connection_error(err: &zbus::Error) -> bool {
-    matches!(err, zbus::Error::InputOutput(_) | zbus::Error::Connection(_, _))
+fn query_screensaver(conn: &Connection, path: &str) -> ProbeOutcome {
+    match conn.call::<_, u32>(
+        Some(SCREENSAVER_DEST),
+        path,
+        Some(SCREENSAVER_IFACE),
+        "GetSessionIdleTime",
+        &(),
+        IDLE_RPC_TIMEOUT,
+    ) {
+        Ok(secs) => ProbeOutcome::Ok(linux_screensaver_idle_from_secs(secs)),
+        Err(err) if err.is_disconnect() => ProbeOutcome::ConnectionLost,
+        Err(_) => ProbeOutcome::Unavailable,
+    }
 }
 
-async fn query_screensaver(conn: &Connection, path: &str) -> ProbeOutcome {
-    let reply = portal::timeout(
-        IDLE_RPC_TIMEOUT,
-        conn.call_method(
-            Some(SCREENSAVER_DEST),
-            path,
-            Some(SCREENSAVER_IFACE),
-            "GetSessionIdleTime",
+fn query_backend(conn: &Connection, backend: IdleBackend) -> ProbeOutcome {
+    match backend {
+        IdleBackend::Mutter => match conn.call::<_, u64>(
+            Some(MUTTER_IDLE_DEST),
+            MUTTER_IDLE_PATH,
+            Some(MUTTER_IDLE_IFACE),
+            "GetIdletime",
             &(),
-        ),
-    )
-    .await;
-    match reply {
-        Some(Ok(msg)) => match msg.body().deserialize::<u32>() {
-            Ok(secs) => ProbeOutcome::Ok(linux_screensaver_idle_from_secs(secs)),
+            IDLE_RPC_TIMEOUT,
+        ) {
+            Ok(ms) => ProbeOutcome::Ok(linux_mutter_idle_from_ms(ms)),
+            Err(err) if err.is_disconnect() => ProbeOutcome::ConnectionLost,
             Err(_) => ProbeOutcome::Unavailable,
         },
-        Some(Err(err)) if is_connection_error(&err) => ProbeOutcome::ConnectionLost,
-        Some(Err(_)) | None => ProbeOutcome::Unavailable,
+        IdleBackend::ScreenSaverPrimary => query_screensaver(conn, SCREENSAVER_PRIMARY_PATH),
+        IdleBackend::ScreenSaverFallback => query_screensaver(conn, SCREENSAVER_FALLBACK_PATH),
     }
 }
 
-async fn query_backend(conn: &Connection, backend: IdleBackend) -> ProbeOutcome {
-    match backend {
-        IdleBackend::Mutter => {
-            let reply = portal::timeout(
-                IDLE_RPC_TIMEOUT,
-                conn.call_method(
-                    Some(MUTTER_IDLE_DEST),
-                    MUTTER_IDLE_PATH,
-                    Some(MUTTER_IDLE_IFACE),
-                    "GetIdletime",
-                    &(),
-                ),
-            )
-            .await;
-            match reply {
-                Some(Ok(msg)) => match msg.body().deserialize::<u64>() {
-                    Ok(ms) => ProbeOutcome::Ok(linux_mutter_idle_from_ms(ms)),
-                    Err(_) => ProbeOutcome::Unavailable,
-                },
-                Some(Err(err)) if is_connection_error(&err) => ProbeOutcome::ConnectionLost,
-                Some(Err(_)) | None => ProbeOutcome::Unavailable,
-            }
-        }
-        IdleBackend::ScreenSaverPrimary => query_screensaver(conn, SCREENSAVER_PRIMARY_PATH).await,
-        IdleBackend::ScreenSaverFallback => query_screensaver(conn, SCREENSAVER_FALLBACK_PATH).await,
-    }
-}
-
-async fn query_system_idle_time(session: &mut IdleSession) -> Option<Duration> {
+fn query_system_idle_time(session: &mut IdleSession) -> Option<Duration> {
     if session.conn.is_none() {
-        let conn = portal::timeout(IDLE_RPC_TIMEOUT, Box::pin(Connection::session()))
-            .await?
-            .ok()?;
+        let conn = Connection::session_timeout(IDLE_RPC_TIMEOUT).ok()?;
         session.conn = Some(conn);
     }
     let conn = session.conn.clone()?;
     let preferred = session.backend;
 
     if let Some(backend) = preferred {
-        match query_backend(&conn, backend).await {
+        match query_backend(&conn, backend) {
             ProbeOutcome::Ok(idle) => return Some(idle),
             ProbeOutcome::Unavailable => {}
             ProbeOutcome::ConnectionLost => {
@@ -151,7 +128,7 @@ async fn query_system_idle_time(session: &mut IdleSession) -> Option<Duration> {
         if preferred == Some(backend) {
             continue;
         }
-        match query_backend(&conn, backend).await {
+        match query_backend(&conn, backend) {
             ProbeOutcome::Ok(idle) => {
                 session.backend = Some(backend);
                 return Some(idle);
@@ -175,118 +152,139 @@ pub(super) fn system_idle_time() -> Option<Duration> {
         .get_or_init(|| {
             let mut session = IdleSession::new();
             AsyncIdleCache::new(IDLE_CACHE_REFRESH, IDLE_CACHE_UNAVAILABLE_RETRY, move || {
-                async_io::block_on(query_system_idle_time(&mut session))
+                query_system_idle_time(&mut session)
             })
         })
         .query()
 }
 
+struct StopSignal {
+    stopped: AtomicBool,
+    wakeup: Wakeup,
+}
+
+impl StopSignal {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self { stopped: AtomicBool::new(false), wakeup: Wakeup::new()? })
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.wakeup.wake();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
 /// Background D-Bus watcher for systemd-logind sleep/wake and session-lock events.
-/// Dropping closes the stop channel so the worker exits without blocking the UI thread.
+/// Dropping signals the wakeup FD so the worker exits without blocking the UI thread.
 pub(super) struct LinuxPowerWatch {
-    _stop: async_channel::Sender<()>,
+    stop: Arc<StopSignal>,
+}
+
+impl Drop for LinuxPowerWatch {
+    fn drop(&mut self) {
+        self.stop.stop();
+    }
 }
 
 impl LinuxPowerWatch {
     pub(super) fn new(emit: PowerEmit) -> Option<Self> {
-        let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+        let stop = Arc::new(StopSignal::new().ok()?);
+        let worker_stop = Arc::clone(&stop);
         let spawned = std::thread::Builder::new()
             .name("rune-power-watch".into())
-            .spawn(move || {
-                async_io::block_on(watch(emit, stop_rx));
-            });
-        spawned.ok().map(|_| Self { _stop: stop_tx })
+            .spawn(move || watch(emit, worker_stop));
+        spawned.ok().map(|_| Self { stop })
     }
 }
 
-fn bool_value(value: &Value<'_>) -> Option<bool> {
-    match value {
-        Value::Bool(b) => Some(*b),
-        Value::Value(inner) => bool_value(inner),
-        _ => None,
-    }
+fn setup_logind() -> Option<(Connection, SubscriptionId, Option<SubscriptionId>)> {
+    let conn = Connection::system_timeout(RPC_TIMEOUT).ok()?;
+    let sleep_rule = MatchRule::signal()
+        .sender(LOGIN1_DEST)
+        .path(LOGIN1_PATH)
+        .interface(LOGIN1_MANAGER_IFACE)
+        .member("PrepareForSleep");
+    let sleep_sub = match conn.subscribe(sleep_rule, RPC_TIMEOUT) {
+        Ok(sub) => sub,
+        Err(_) => {
+            conn.close();
+            return None;
+        }
+    };
+
+    // Session lock/unlock tracking is best-effort: containers or headless scopes may lack a
+    // logind session while still receiving system-wide PrepareForSleep signals.
+    let session_path: Option<ObjectPath> = conn
+        .call(
+            Some(LOGIN1_DEST),
+            LOGIN1_PATH,
+            Some(LOGIN1_MANAGER_IFACE),
+            "GetSessionByPID",
+            &(std::process::id(),),
+            RPC_TIMEOUT,
+        )
+        .or_else(|_| {
+            conn.call(
+                Some(LOGIN1_DEST),
+                LOGIN1_PATH,
+                Some(LOGIN1_MANAGER_IFACE),
+                "GetSession",
+                &("auto",),
+                RPC_TIMEOUT,
+            )
+        })
+        .ok();
+    let session_props = session_path.and_then(|path| {
+        let rule = MatchRule::signal()
+            .sender(LOGIN1_DEST)
+            .path(path.as_str())
+            .interface(DBUS_PROPS_IFACE)
+            .member("PropertiesChanged");
+        conn.subscribe(rule, RPC_TIMEOUT).ok()
+    });
+    Some((conn, sleep_sub, session_props))
 }
 
-enum Next {
-    Stop,
-    Sleep(Option<zbus::Message>),
-    SessionProps(Option<zbus::Message>),
-}
-
-async fn watch(emit: PowerEmit, stop_rx: async_channel::Receiver<()>) {
-    let setup = portal::timeout(RPC_TIMEOUT, async {
-        let conn = Connection::system().await.ok()?;
-        let manager = Proxy::new(&conn, LOGIN1_DEST, LOGIN1_PATH, LOGIN1_MANAGER_IFACE)
-            .await
-            .ok()?;
-        let sleep_signals = manager.receive_signal("PrepareForSleep").await.ok()?;
-
-        // Session lock/unlock tracking is best-effort: containers or headless scopes may lack a
-        // logind session while still receiving system-wide PrepareForSleep signals.
-        let session_path: Option<OwnedObjectPath> = match manager
-            .call::<_, _, OwnedObjectPath>("GetSessionByPID", &(std::process::id(),))
-            .await
-        {
-            Ok(path) => Some(path),
-            Err(_) => manager
-                .call::<_, _, OwnedObjectPath>("GetSession", &("auto",))
-                .await
-                .ok(),
-        };
-        let session_props = match session_path {
-            Some(path) => match Proxy::new(&conn, LOGIN1_DEST, path, DBUS_PROPS_IFACE).await {
-                Ok(proxy) => proxy.receive_signal("PropertiesChanged").await.ok(),
-                Err(_) => None,
-            },
-            None => None,
-        };
-        Some((conn, sleep_signals, session_props))
-    })
-    .await
-    .flatten();
-
-    let Some((_conn, mut sleep_signals, mut session_props)) = setup else { return };
+fn watch(emit: PowerEmit, stop: Arc<StopSignal>) {
+    let Some((conn, sleep_sub, session_props)) = setup_logind() else { return };
     let mut last_locked: Option<bool> = None;
 
-    loop {
-        let next = async {
-            stop_rx.recv().await.ok();
-            Next::Stop
+    while !stop.is_stopped() {
+        while let Some(message) = conn.try_next_signal(sleep_sub) {
+            if let Ok(going_to_sleep) = message.decode_body::<bool>() {
+                emit(map_logind_prepare_for_sleep(going_to_sleep));
+            }
         }
-        .or(async { Next::Sleep(sleep_signals.next().await) })
-        .or(async {
-            match session_props.as_mut() {
-                Some(stream) => Next::SessionProps(stream.next().await),
-                None => std::future::pending().await,
-            }
-        })
-        .await;
-
-        match next {
-            Next::Stop | Next::Sleep(None) => return,
-            Next::Sleep(Some(message)) => {
-                if let Ok(going_to_sleep) = message.body().deserialize::<bool>() {
-                    emit(map_logind_prepare_for_sleep(going_to_sleep));
-                }
-            }
-            Next::SessionProps(None) => {
-                session_props = None;
-            }
-            Next::SessionProps(Some(message)) => {
-                let Ok((iface, changed, _invalidated)) = message
-                    .body()
-                    .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+        if let Some(sub) = session_props {
+            while let Some(message) = conn.try_next_signal(sub) {
+                let Ok((iface, changed, _invalidated)) =
+                    message.decode_body::<(String, VarDict, Vec<String>)>()
                 else {
                     continue;
                 };
                 if iface == LOGIN1_SESSION_IFACE
-                    && let Some(val) = changed.get("LockedHint")
-                    && let Some(locked) = bool_value(val)
+                    && let Some(locked) = changed.get("LockedHint").and_then(Value::as_bool)
                     && let Some(event) = step_logind_locked_hint(&mut last_locked, locked)
                 {
                     emit(event);
                 }
             }
         }
+
+        let mut sources = [
+            PollSource::read(conn.as_fd()),
+            PollSource::read(stop.wakeup.as_fd()),
+        ];
+        if poll_until(&mut sources, None).is_err() || stop.is_stopped() {
+            break;
+        }
+        if sources[0].is_readable() && conn.pump_incoming().is_err() {
+            break;
+        }
     }
+    conn.close();
 }

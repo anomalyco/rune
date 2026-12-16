@@ -1,18 +1,15 @@
 //! Session D-Bus worker for Linux Unity `LauncherEntry` updates and optional cross-process
-//! queued-name aggregation (`zbus` over `async-io`).
+//! queued-name aggregation over `rune-dbus`.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use async_channel::{Receiver, Sender, unbounded};
-use futures_lite::{FutureExt, StreamExt};
-use zbus::fdo::RequestNameReply;
-use zbus::message::{Header, Type};
-use zbus::zvariant::Value;
-use zbus::{Connection, MatchRule, Message, MessageStream, Proxy};
-
-use crate::platform::portal;
+use rune_dbus::{
+    CallContext, Connection, DbusDecode, Decoder, EncodedBody, Interface, MatchRule, MethodError,
+    PollSource, SubscriptionId, TryRecv, Value, WakeReceiver, WakeSender, fdo, poll_until,
+    wake_channel,
+};
 
 use super::linux::{
     AGGREGATOR_INTERFACE, AGGREGATOR_NAMESPACE, LAUNCHER_INTERFACE, LAUNCHER_SIGNAL,
@@ -20,6 +17,8 @@ use super::linux::{
     coordinator_bus_name, coordinator_object_path, launcher_app_uri, launcher_object_path,
 };
 
+const DBUS_NAME: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -30,16 +29,16 @@ enum WorkerEvent {
     PeerClear { desktop_id: String, sender: String },
 }
 
-static WORKER: OnceLock<Option<Sender<WorkerEvent>>> = OnceLock::new();
+static WORKER: OnceLock<Option<WakeSender<WorkerEvent>>> = OnceLock::new();
 
-fn worker() -> Option<&'static Sender<WorkerEvent>> {
+fn worker() -> Option<&'static WakeSender<WorkerEvent>> {
     WORKER
         .get_or_init(|| {
-            let (tx, rx) = unbounded();
+            let (tx, rx) = wake_channel().ok()?;
             let worker_tx = tx.clone();
             std::thread::Builder::new()
                 .name("rune-taskbar-dbus".into())
-                .spawn(move || async_io::block_on(run(worker_tx, rx)))
+                .spawn(move || run(worker_tx, rx))
                 .ok()?;
             Some(tx)
         })
@@ -60,7 +59,7 @@ pub(super) fn set_multiprocess_if_running(enabled: bool) {
 
 /// Encodes `state` into the `a{sv}` D-Bus variant dictionary expected by
 /// `com.canonical.Unity.LauncherEntry.Update`.
-pub(super) fn encode_properties(state: LauncherEntryState) -> HashMap<&'static str, Value<'static>> {
+pub(super) fn encode_properties(state: LauncherEntryState) -> HashMap<&'static str, Value> {
     state
         .encode_properties()
         .into_iter()
@@ -81,49 +80,81 @@ pub(super) fn encode_properties(state: LauncherEntryState) -> HashMap<&'static s
 pub(super) fn build_update_signal(
     desktop_id: &str,
     state: LauncherEntryState,
-) -> Option<zbus::Result<Message>> {
+) -> Option<rune_dbus::Result<rune_dbus::Message>> {
     let uri = launcher_app_uri(desktop_id)?;
     let path = launcher_object_path(desktop_id)?;
     let props = encode_properties(state);
-    Some(
-        Message::signal(path.as_str(), LAUNCHER_INTERFACE, LAUNCHER_SIGNAL)
-            .and_then(|builder| builder.build(&(uri, props))),
-    )
+    Some(rune_dbus::Message::signal(
+        1,
+        None,
+        path.as_str(),
+        LAUNCHER_INTERFACE,
+        LAUNCHER_SIGNAL,
+        &(uri, props),
+    ))
 }
 
 struct AggregatorIface {
     desktop_id: String,
-    events: Sender<WorkerEvent>,
+    events: WakeSender<WorkerEvent>,
 }
 
-#[zbus::interface(name = "dev.rune.TaskbarBadge.Aggregator")]
-impl AggregatorIface {
-    fn report(
-        &self,
-        #[zbus(header)] header: Header<'_>,
-        count: i64,
-        progress_rank: u8,
-        urgent: bool,
-    ) {
-        let Some(sender) = header.sender().map(|s| s.as_str().to_owned()) else { return };
-        let contribution = LauncherEntryState::from_wire(count, progress_rank, urgent);
-        self.events
-            .try_send(WorkerEvent::PeerReport {
-                desktop_id: self.desktop_id.clone(),
-                sender,
-                contribution,
-            })
-            .ok();
+impl Interface for AggregatorIface {
+    fn name(&self) -> &'static str {
+        AGGREGATOR_INTERFACE
     }
 
-    fn clear(&self, #[zbus(header)] header: Header<'_>) {
-        let Some(sender) = header.sender().map(|s| s.as_str().to_owned()) else { return };
-        self.events
-            .try_send(WorkerEvent::PeerClear {
-                desktop_id: self.desktop_id.clone(),
-                sender,
-            })
-            .ok();
+    fn introspect_methods(&self, out: &mut String) {
+        out.push_str(
+            "    <method name=\"Report\"><arg name=\"count\" type=\"x\" direction=\"in\"/><arg name=\"progress_rank\" type=\"y\" direction=\"in\"/><arg name=\"urgent\" type=\"b\" direction=\"in\"/></method>\n\
+             \x20   <method name=\"Clear\"/>\n",
+        );
+    }
+
+    fn expected_method_signature(&self, member: &str) -> Option<&'static str> {
+        match member {
+            "Report" => Some("xyb"),
+            "Clear" => Some(""),
+            _ => None,
+        }
+    }
+
+    fn call(
+        &self,
+        ctx: &CallContext<'_>,
+        member: &str,
+        args: &mut Decoder<'_>,
+    ) -> Result<EncodedBody, MethodError> {
+        match member {
+            "Report" => {
+                let count = i64::decode(args)?;
+                let progress_rank = u8::decode(args)?;
+                let urgent = bool::decode(args)?;
+                if let Some(sender) = ctx.sender().map(str::to_owned) {
+                    let contribution = LauncherEntryState::from_wire(count, progress_rank, urgent);
+                    self.events
+                        .try_send(WorkerEvent::PeerReport {
+                            desktop_id: self.desktop_id.clone(),
+                            sender,
+                            contribution,
+                        })
+                        .ok();
+                }
+                Ok(EncodedBody::empty())
+            }
+            "Clear" => {
+                if let Some(sender) = ctx.sender().map(str::to_owned) {
+                    self.events
+                        .try_send(WorkerEvent::PeerClear {
+                            desktop_id: self.desktop_id.clone(),
+                            sender,
+                        })
+                        .ok();
+                }
+                Ok(EncodedBody::empty())
+            }
+            _ => Err(MethodError::unknown_method(member)),
+        }
     }
 }
 
@@ -155,141 +186,158 @@ impl EntryRuntime {
     }
 }
 
-async fn setup_session() -> zbus::Result<(Connection, MessageStream, zbus::proxy::SignalStream<'static>)> {
-    let conn = Connection::session().await?;
-    let owner_rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .sender("org.freedesktop.DBus")?
-        .interface("org.freedesktop.DBus")?
-        .path("/org/freedesktop/DBus")?
-        .member("NameOwnerChanged")?
-        .arg0ns(AGGREGATOR_NAMESPACE)?
-        .build();
-    let coord_owners = MessageStream::for_match_rule(owner_rule, &conn, None).await?;
-    let bus = Proxy::new(&conn, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
-    let disconnects = bus.receive_signal_with_args("NameOwnerChanged", &[(2, "")]).await?;
+fn setup_session() -> rune_dbus::Result<(Connection, SubscriptionId, SubscriptionId)> {
+    let conn = Connection::session_timeout(CONNECT_TIMEOUT)?;
+    let owner_rule = MatchRule::signal()
+        .sender(DBUS_NAME)
+        .interface(DBUS_NAME)
+        .path(DBUS_PATH)
+        .member("NameOwnerChanged")
+        .arg0namespace(AGGREGATOR_NAMESPACE);
+    let coord_owners = match conn.subscribe(owner_rule, CONNECT_TIMEOUT) {
+        Ok(sub) => sub,
+        Err(e) => {
+            conn.close();
+            return Err(e);
+        }
+    };
+    let disconnect_rule = MatchRule::signal()
+        .sender(DBUS_NAME)
+        .interface(DBUS_NAME)
+        .path(DBUS_PATH)
+        .member("NameOwnerChanged")
+        .arg(2, "");
+    let disconnects = match conn.subscribe(disconnect_rule, CONNECT_TIMEOUT) {
+        Ok(sub) => sub,
+        Err(e) => {
+            conn.close();
+            return Err(e);
+        }
+    };
     Ok((conn, coord_owners, disconnects))
 }
 
-async fn run(events_tx: Sender<WorkerEvent>, events_rx: Receiver<WorkerEvent>) {
-    let Some(Ok((conn, mut coord_owners, mut disconnects))) =
-        portal::timeout(CONNECT_TIMEOUT, Box::pin(setup_session())).await
-    else {
+fn run(events_tx: WakeSender<WorkerEvent>, events_rx: WakeReceiver<WorkerEvent>) {
+    let Ok((conn, coord_owners, disconnects)) = setup_session() else {
         // No reachable session bus: degrade silently as a no-op without blocking UI.
         return;
     };
-    let my_unique_name = conn.unique_name().map(|n| n.as_str().to_owned()).unwrap_or_default();
+    let my_unique_name = conn.unique_name().unwrap_or_default().to_owned();
     let mut entries: HashMap<String, EntryRuntime> = HashMap::new();
     let mut bus_to_desktop: HashMap<String, String> = HashMap::new();
     let mut multiprocess = false;
 
-    enum Wake {
-        Event(Option<WorkerEvent>),
-        CoordOwner(Option<zbus::Result<Message>>),
-        Disconnect(Option<Message>),
-    }
-
-    loop {
-        let next = async { Wake::Event(events_rx.recv().await.ok()) }
-            .or(async { Wake::CoordOwner(coord_owners.next().await) })
-            .or(async { Wake::Disconnect(disconnects.next().await) })
-            .await;
-
-        match next {
-            Wake::Event(Some(WorkerEvent::Updates { updates, multiprocess: want_multi })) => {
-                if multiprocess != want_multi {
-                    multiprocess = want_multi;
-                    for entry in entries.values_mut() {
-                        let actions = entry.machine.set_multiprocess(multiprocess);
-                        run_actions(&conn, &events_tx, entry, actions).await;
-                    }
-                }
-                for update in updates {
-                    let is_new = !entries.contains_key(&update.desktop_id);
-                    if is_new {
-                        let Some(entry) = EntryRuntime::new(update.desktop_id.clone()) else {
-                            continue;
-                        };
-                        bus_to_desktop.insert(entry.bus_name.clone(), entry.desktop_id.clone());
-                        entries.insert(update.desktop_id.clone(), entry);
-                    }
-                    if let Some(entry) = entries.get_mut(&update.desktop_id) {
-                        if is_new && multiprocess {
-                            let prep = entry.machine.set_multiprocess(true);
-                            let local = entry.machine.set_local(update.state);
-                            run_actions(&conn, &events_tx, entry, prep).await;
-                            run_actions(&conn, &events_tx, entry, local).await;
-                        } else {
-                            let actions = entry.machine.set_local(update.state);
-                            run_actions(&conn, &events_tx, entry, actions).await;
-                        }
-                    }
-                }
-            }
-            Wake::Event(Some(WorkerEvent::SetMultiprocess(want_multi))) => {
-                if multiprocess != want_multi {
-                    multiprocess = want_multi;
-                    for entry in entries.values_mut() {
-                        let actions = entry.machine.set_multiprocess(multiprocess);
-                        run_actions(&conn, &events_tx, entry, actions).await;
-                    }
-                }
-            }
-            Wake::Event(Some(WorkerEvent::PeerReport { desktop_id, sender, contribution })) => {
-                if let Some(entry) = entries.get_mut(&desktop_id) {
-                    let actions = entry.machine.on_peer_report(&sender, &my_unique_name, contribution);
-                    run_actions(&conn, &events_tx, entry, actions).await;
-                }
-            }
-            Wake::Event(Some(WorkerEvent::PeerClear { desktop_id, sender })) => {
-                if let Some(entry) = entries.get_mut(&desktop_id) {
-                    let actions = entry.machine.on_peer_clear(&sender, &my_unique_name);
-                    run_actions(&conn, &events_tx, entry, actions).await;
-                }
-            }
-            Wake::CoordOwner(Some(Ok(msg))) => {
-                if let Ok((name, _, new_owner)) = msg.body().deserialize::<(String, String, String)>()
-                    && let Some(desktop_id) = bus_to_desktop.get(&name)
-                    && let Some(entry) = entries.get_mut(desktop_id)
-                {
-                    let actions = entry.machine.on_owner_changed(&new_owner, &my_unique_name);
-                    run_actions(&conn, &events_tx, entry, actions).await;
-                }
-            }
-            Wake::CoordOwner(Some(Err(_))) => {}
-            Wake::Disconnect(Some(msg)) => {
-                if let Ok((name, old_owner, new_owner)) = msg.body().deserialize::<(String, String, String)>()
-                    && new_owner.is_empty()
-                {
-                    let vanished = if old_owner.starts_with(':') { &old_owner } else { &name };
-                    if vanished.starts_with(':') {
+    'worker: loop {
+        events_rx.clear_wakeup();
+        loop {
+            match events_rx.try_recv() {
+                TryRecv::Item(WorkerEvent::Updates { updates, multiprocess: want_multi }) => {
+                    if multiprocess != want_multi {
+                        multiprocess = want_multi;
                         for entry in entries.values_mut() {
-                            let actions = entry.machine.on_name_removed(vanished);
-                            run_actions(&conn, &events_tx, entry, actions).await;
+                            let actions = entry.machine.set_multiprocess(multiprocess);
+                            execute_actions(&conn, &events_tx, entry, actions);
+                        }
+                    }
+                    for update in updates {
+                        let is_new = !entries.contains_key(&update.desktop_id);
+                        if is_new {
+                            let Some(entry) = EntryRuntime::new(update.desktop_id.clone()) else {
+                                continue;
+                            };
+                            bus_to_desktop.insert(entry.bus_name.clone(), entry.desktop_id.clone());
+                            entries.insert(update.desktop_id.clone(), entry);
+                        }
+                        if let Some(entry) = entries.get_mut(&update.desktop_id) {
+                            if is_new && multiprocess {
+                                let prep = entry.machine.set_multiprocess(true);
+                                let local = entry.machine.set_local(update.state);
+                                execute_actions(&conn, &events_tx, entry, prep);
+                                execute_actions(&conn, &events_tx, entry, local);
+                            } else {
+                                let actions = entry.machine.set_local(update.state);
+                                execute_actions(&conn, &events_tx, entry, actions);
+                            }
+                        }
+                    }
+                }
+                TryRecv::Item(WorkerEvent::SetMultiprocess(want_multi)) => {
+                    if multiprocess != want_multi {
+                        multiprocess = want_multi;
+                        for entry in entries.values_mut() {
+                            let actions = entry.machine.set_multiprocess(multiprocess);
+                            execute_actions(&conn, &events_tx, entry, actions);
+                        }
+                    }
+                }
+                TryRecv::Item(WorkerEvent::PeerReport { desktop_id, sender, contribution }) => {
+                    if let Some(entry) = entries.get_mut(&desktop_id) {
+                        let actions =
+                            entry.machine.on_peer_report(&sender, &my_unique_name, contribution);
+                        execute_actions(&conn, &events_tx, entry, actions);
+                    }
+                }
+                TryRecv::Item(WorkerEvent::PeerClear { desktop_id, sender }) => {
+                    if let Some(entry) = entries.get_mut(&desktop_id) {
+                        let actions = entry.machine.on_peer_clear(&sender, &my_unique_name);
+                        execute_actions(&conn, &events_tx, entry, actions);
+                    }
+                }
+                TryRecv::Empty => break,
+                TryRecv::Closed => break 'worker,
+            }
+        }
+
+        let mut did_disconnect_rpc = false;
+        while let Some(msg) = conn.try_next_signal(coord_owners) {
+            if let Ok((name, _, new_owner)) = msg.decode_body::<(String, String, String)>()
+                && let Some(desktop_id) = bus_to_desktop.get(&name)
+                && let Some(entry) = entries.get_mut(desktop_id)
+            {
+                let actions = entry.machine.on_owner_changed(&new_owner, &my_unique_name);
+                if !actions.is_empty() {
+                    did_disconnect_rpc = true;
+                    execute_actions(&conn, &events_tx, entry, actions);
+                }
+            }
+        }
+        while let Some(msg) = conn.try_next_signal(disconnects) {
+            if let Ok((name, old_owner, new_owner)) = msg.decode_body::<(String, String, String)>()
+                && new_owner.is_empty()
+            {
+                let vanished = if old_owner.starts_with(':') { &old_owner } else { &name };
+                if vanished.starts_with(':') {
+                    for entry in entries.values_mut() {
+                        let actions = entry.machine.on_name_removed(vanished);
+                        if !actions.is_empty() {
+                            did_disconnect_rpc = true;
+                            execute_actions(&conn, &events_tx, entry, actions);
                         }
                     }
                 }
             }
-            Wake::Event(None) | Wake::CoordOwner(None) | Wake::Disconnect(None) => break,
+        }
+        if did_disconnect_rpc {
+            continue;
+        }
+
+        let mut sources = [
+            PollSource::read(conn.as_fd()),
+            PollSource::read(events_rx.as_fd()),
+        ];
+        if poll_until(&mut sources, None).is_err() {
+            break 'worker;
+        }
+        if sources[0].is_readable() && conn.pump_incoming().is_err() {
+            break 'worker;
         }
     }
+    conn.close();
 }
 
-/// Boxes non-empty D-Bus action batches so `execute_actions` stays off `run`'s steady-state future.
-async fn run_actions(
+fn execute_actions(
     conn: &Connection,
-    events_tx: &Sender<WorkerEvent>,
-    entry: &mut EntryRuntime,
-    actions: Vec<PeerAction>,
-) {
-    if !actions.is_empty() {
-        Box::pin(execute_actions(conn, events_tx, entry, actions)).await;
-    }
-}
-
-async fn execute_actions(
-    conn: &Connection,
-    events_tx: &Sender<WorkerEvent>,
+    events_tx: &WakeSender<WorkerEvent>,
     entry: &mut EntryRuntime,
     actions: Vec<PeerAction>,
 ) {
@@ -301,84 +349,71 @@ async fn execute_actions(
                         desktop_id: entry.desktop_id.clone(),
                         events: events_tx.clone(),
                     };
-                    if conn.object_server().at(entry.agg_path.as_str(), iface).await.is_ok() {
-                        entry.served = true;
-                    }
+                    conn.serve_at(entry.agg_path.as_str(), iface);
+                    entry.served = true;
                 }
-                let reply = portal::timeout(
-                    RPC_TIMEOUT,
-                    conn.request_name_with_flags(entry.bus_name.as_str(), Default::default()),
-                )
-                .await;
-                let is_owner = match reply {
-                    Some(Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner)) => true,
-                    Some(Ok(RequestNameReply::InQueue | RequestNameReply::Exists)) => false,
+                let is_owner = match conn.request_name(entry.bus_name.as_str(), 0, RPC_TIMEOUT) {
+                    Ok(
+                        fdo::REQUEST_NAME_REPLY_PRIMARY_OWNER
+                        | fdo::REQUEST_NAME_REPLY_ALREADY_OWNER,
+                    ) => true,
+                    Ok(fdo::REQUEST_NAME_REPLY_IN_QUEUE | fdo::REQUEST_NAME_REPLY_EXISTS) => false,
                     // If name acquisition failed transiently, fall back to emitting directly rather
                     // than dropping local updates.
-                    Some(Err(_)) | None => true,
+                    Ok(_) | Err(_) => true,
                 };
                 let follow_up = entry.machine.on_name_requested(is_owner);
                 for next in follow_up {
-                    execute_leaf(conn, entry, next).await;
+                    execute_leaf(conn, entry, next);
                 }
             }
             PeerAction::ReleaseQueuedName => {
-                portal::timeout(RPC_TIMEOUT, conn.release_name(entry.bus_name.as_str())).await;
+                conn.release_name(entry.bus_name.as_str(), RPC_TIMEOUT).ok();
                 if entry.served {
-                    conn.object_server()
-                        .remove::<AggregatorIface, _>(entry.agg_path.as_str())
-                        .await
-                        .ok();
+                    conn.remove_interface(entry.agg_path.as_str(), AGGREGATOR_INTERFACE);
                     entry.served = false;
                 }
             }
-            leaf => execute_leaf(conn, entry, leaf).await,
+            leaf => execute_leaf(conn, entry, leaf),
         }
     }
 }
 
-async fn execute_leaf(conn: &Connection, entry: &EntryRuntime, action: PeerAction) {
+fn execute_leaf(conn: &Connection, entry: &EntryRuntime, action: PeerAction) {
     match action {
         PeerAction::EmitSignal(state) => {
             let props = encode_properties(state);
-            portal::timeout(
-                RPC_TIMEOUT,
-                conn.emit_signal(
-                    Option::<&str>::None,
-                    entry.launcher_path.as_str(),
-                    LAUNCHER_INTERFACE,
-                    LAUNCHER_SIGNAL,
-                    &(&entry.app_uri, props),
-                ),
+            conn.emit_signal(
+                None,
+                entry.launcher_path.as_str(),
+                LAUNCHER_INTERFACE,
+                LAUNCHER_SIGNAL,
+                &(&entry.app_uri, props),
             )
-            .await;
+            .ok();
         }
         PeerAction::SendReport(state) => {
             let wire = state.to_wire();
-            portal::timeout(
+            conn.call::<_, ()>(
+                Some(entry.bus_name.as_str()),
+                entry.agg_path.as_str(),
+                Some(AGGREGATOR_INTERFACE),
+                "Report",
+                &wire,
                 RPC_TIMEOUT,
-                conn.call_method(
-                    Some(entry.bus_name.as_str()),
-                    entry.agg_path.as_str(),
-                    Some(AGGREGATOR_INTERFACE),
-                    "Report",
-                    &wire,
-                ),
             )
-            .await;
+            .ok();
         }
         PeerAction::SendClear => {
-            portal::timeout(
+            conn.call::<_, ()>(
+                Some(entry.bus_name.as_str()),
+                entry.agg_path.as_str(),
+                Some(AGGREGATOR_INTERFACE),
+                "Clear",
+                &(),
                 RPC_TIMEOUT,
-                conn.call_method(
-                    Some(entry.bus_name.as_str()),
-                    entry.agg_path.as_str(),
-                    Some(AGGREGATOR_INTERFACE),
-                    "Clear",
-                    &(),
-                ),
             )
-            .await;
+            .ok();
         }
         PeerAction::AcquireQueuedName | PeerAction::ReleaseQueuedName => {}
     }

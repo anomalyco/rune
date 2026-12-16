@@ -28,18 +28,12 @@ pub(super) fn parse_xdg_accent_rgb(r: f64, g: f64, b: f64) -> Option<Color> {
 /// Unwraps an XDG `org.freedesktop.appearance` `accent-color` portal value (`(ddd)`), recursively
 /// stripping nested `v` variants (`Read` wraps twice, `ReadOne` once).
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-pub(crate) fn parse_portal_accent(value: &zbus::zvariant::Value<'_>) -> Option<Color> {
-    use zbus::zvariant::Value;
-    match value {
-        Value::Structure(structure) => {
-            let [Value::F64(r), Value::F64(g), Value::F64(b)] = structure.fields() else {
-                return None;
-            };
-            parse_xdg_accent_rgb(*r, *g, *b)
-        }
-        Value::Value(inner) => parse_portal_accent(inner),
-        _ => None,
-    }
+pub(crate) fn parse_portal_accent(value: &rune_dbus::Value) -> Option<Color> {
+    use rune_dbus::Value;
+    let [Value::F64(r), Value::F64(g), Value::F64(b)] = value.as_struct()? else {
+        return None;
+    };
+    parse_xdg_accent_rgb(*r, *g, *b)
 }
 
 /// Thread-safe slot for the Linux XDG Settings portal's `accent-color`.

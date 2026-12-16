@@ -7,15 +7,14 @@
 
 #[cfg(all(target_os = "linux", feature = "dbus", x11))]
 mod imp {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, OnceLock, mpsc};
     use std::time::Duration;
 
-    use zbus::{Connection, Proxy};
+    use rune_dbus::Connection;
 
     use crate::platform::idle_inhibit::machine::{
         RefCountEffect, RefCountEvent, RefCountState, step_refcount,
     };
-    use crate::platform::portal;
 
     const DEST: &str = "org.freedesktop.ScreenSaver";
     const PRIMARY_PATH: &str = "/org/freedesktop/ScreenSaver";
@@ -30,7 +29,7 @@ mod imp {
 
     struct SharedWorker {
         state: Mutex<RefCountState>,
-        tx: OnceLock<Option<async_channel::Sender<Cmd>>>,
+        tx: OnceLock<Option<mpsc::Sender<Cmd>>>,
     }
 
     static WORKER: OnceLock<SharedWorker> = OnceLock::new();
@@ -42,70 +41,58 @@ mod imp {
         })
     }
 
-    fn sender() -> Option<&'static async_channel::Sender<Cmd>> {
+    fn sender() -> Option<&'static mpsc::Sender<Cmd>> {
         worker()
             .tx
             .get_or_init(|| {
-                let (tx, rx) = async_channel::unbounded::<Cmd>();
+                let (tx, rx) = mpsc::channel::<Cmd>();
                 let spawned = std::thread::Builder::new()
                     .name("rune-idle-inhibit".into())
-                    .spawn(move || {
-                        async_io::block_on(run_worker(rx));
-                    });
+                    .spawn(move || run_worker(rx));
                 spawned.ok().map(|_| tx)
             })
             .as_ref()
     }
 
-    async fn connect_proxy() -> Option<(Connection, Proxy<'static>, &'static str)> {
-        let conn = portal::timeout(RPC_TIMEOUT, Connection::session()).await?.ok()?;
-        if let Some(Ok(p)) = portal::timeout(RPC_TIMEOUT, Proxy::new(&conn, DEST, PRIMARY_PATH, IFACE)).await {
-            return Some((conn, p, PRIMARY_PATH));
-        }
-        let p = portal::timeout(RPC_TIMEOUT, Proxy::new(&conn, DEST, FALLBACK_PATH, IFACE))
-            .await?
-            .ok()?;
-        Some((conn, p, FALLBACK_PATH))
-    }
-
-    async fn call_inhibit(
+    fn call_inhibit(
         conn: &Connection,
-        proxy: &mut Proxy<'static>,
         path: &mut &'static str,
         app: &str,
         reason: &str,
     ) -> Option<u32> {
-        if let Some(Ok(cookie)) = portal::timeout(
+        if let Ok(cookie) = conn.call::<_, u32>(
+            Some(DEST),
+            path,
+            Some(IFACE),
+            "Inhibit",
+            &(app, reason),
             RPC_TIMEOUT,
-            proxy.call::<_, _, u32>("Inhibit", &(app, reason)),
-        )
-        .await
-        {
+        ) {
             return Some(cookie);
         }
         // Some desktops only expose the legacy `/ScreenSaver` object path.
         if *path == PRIMARY_PATH
-            && let Some(Ok(fallback)) =
-                portal::timeout(RPC_TIMEOUT, Proxy::new(conn, DEST, FALLBACK_PATH, IFACE)).await
-            && let Some(Ok(cookie)) = portal::timeout(
+            && let Ok(cookie) = conn.call::<_, u32>(
+                Some(DEST),
+                FALLBACK_PATH,
+                Some(IFACE),
+                "Inhibit",
+                &(app, reason),
                 RPC_TIMEOUT,
-                fallback.call::<_, _, u32>("Inhibit", &(app, reason)),
             )
-            .await
         {
-            *proxy = fallback;
             *path = FALLBACK_PATH;
             return Some(cookie);
         }
         None
     }
 
-    async fn run_worker(rx: async_channel::Receiver<Cmd>) {
-        let mut session: Option<(Connection, Proxy<'static>, &'static str)> = None;
+    fn run_worker(rx: mpsc::Receiver<Cmd>) {
+        let mut session: Option<(Connection, &'static str)> = None;
         let mut active_cookie: Option<u32> = None;
         let mut logged_failure = false;
 
-        while let Ok(mut cmd) = rx.recv().await {
+        while let Ok(mut cmd) = rx.recv() {
             // Coalesce bursty toggles so only the latest desired state runs over D-Bus.
             while let Ok(newer) = rx.try_recv() {
                 cmd = newer;
@@ -116,10 +103,12 @@ mod imp {
                         continue;
                     }
                     if session.is_none() {
-                        session = connect_proxy().await;
+                        session = Connection::session_timeout(RPC_TIMEOUT)
+                            .ok()
+                            .map(|conn| (conn, PRIMARY_PATH));
                     }
-                    if let Some((conn, proxy, path)) = session.as_mut()
-                        && let Some(cookie) = call_inhibit(conn, proxy, path, &app, &reason).await
+                    if let Some((conn, path)) = session.as_mut()
+                        && let Some(cookie) = call_inhibit(conn, path, &app, &reason)
                     {
                         active_cookie = Some(cookie);
                         continue;
@@ -131,13 +120,17 @@ mod imp {
                 }
                 Cmd::UnInhibit => {
                     if let Some(cookie) = active_cookie.take()
-                        && let Some((_, proxy, _)) = session.as_ref()
+                        && let Some((conn, path)) = session.as_ref()
                     {
-                        let _ = portal::timeout(
+                        conn.call::<_, ()>(
+                            Some(DEST),
+                            path,
+                            Some(IFACE),
+                            "UnInhibit",
+                            &(cookie,),
                             RPC_TIMEOUT,
-                            proxy.call::<_, _, ()>("UnInhibit", &(cookie,)),
                         )
-                        .await;
+                        .ok();
                     }
                 }
             }
@@ -172,7 +165,7 @@ mod imp {
                 } else {
                     reason.to_owned()
                 };
-                if tx.try_send(Cmd::Inhibit { app, reason }).is_err() {
+                if tx.send(Cmd::Inhibit { app, reason }).is_err() {
                     let mut state = crate::sync::lock_unpoisoned(&worker().state);
                     let _ = step_refcount(&mut state, RefCountEvent::AcquireFailed);
                     return Err("X11 idle-inhibit D-Bus worker closed");
@@ -195,7 +188,7 @@ mod imp {
                 }
             }
             if disengage && let Some(tx) = sender() {
-                tx.try_send(Cmd::UnInhibit).ok();
+                tx.send(Cmd::UnInhibit).ok();
             }
         }
     }

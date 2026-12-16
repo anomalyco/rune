@@ -344,10 +344,9 @@ fn start_worker_once(watch: &OnceLock<()>, for_desktop_setting: bool, start: imp
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 mod dbus {
-    use futures_lite::{FutureExt, StreamExt};
     use std::{sync::{Arc, Mutex, Weak, atomic::AtomicBool, mpsc}, time::{Duration, Instant}};
+    use rune_dbus::{Connection, MatchRule, PollSource, TryRecv, Value, poll_until};
     use winit::window::Window;
-    use zbus::{Connection, Proxy, zvariant::{OwnedValue, Value}};
 
     use super::*;
     use crate::platform::accent::{PortalAccent, parse_portal_accent};
@@ -495,27 +494,22 @@ mod dbus {
         windows.push(Arc::downgrade(window));
     }
 
-    fn unwrap_variant<'a, 'b>(mut value: &'a Value<'b>) -> &'a Value<'b> {
-        while let Value::Value(inner) = value { value = inner; }
-        value
-    }
-
     /// Unwraps a `u32` portal value (`color-scheme`, `contrast`, `reduced-motion`). Portals
     /// answer `v`, and `Read` (before `ReadOne`) wraps it twice.
-    pub(super) fn scheme(value: &Value<'_>) -> Option<u32> {
-        match unwrap_variant(value) { Value::U32(x) => Some(*x), _ => None }
+    pub(super) fn scheme(value: &Value) -> Option<u32> {
+        value.as_u32()
     }
 
     /// Unwraps a `bool` portal value (`org.gnome.desktop.interface` `enable-animations`).
-    pub(super) fn bool_value(value: &Value<'_>) -> Option<bool> {
-        match unwrap_variant(value) { Value::Bool(b) => Some(*b), _ => None }
+    pub(super) fn bool_value(value: &Value) -> Option<bool> {
+        value.as_bool()
     }
 
     /// Unwraps a positive millisecond portal value (`org.gnome.desktop.peripherals.mouse`
     /// `double-click`, exposed as `i32` by GSettings portals or `u32`). Returns `None` for
     /// non-positive or non-integer values.
-    pub(super) fn millis_value(value: &Value<'_>) -> Option<u32> {
-        match unwrap_variant(value) {
+    pub(super) fn millis_value(value: &Value) -> Option<u32> {
+        match value.unwrap_variants() {
             Value::I32(ms) => u32::try_from(*ms).ok().filter(|&ms| ms > 0),
             Value::U32(ms) => (*ms > 0).then_some(*ms),
             _ => None,
@@ -523,8 +517,8 @@ mod dbus {
     }
 
     /// Unwraps a floating-point portal value (`org.gnome.desktop.interface` `text-scaling-factor`).
-    pub(super) fn f64_value(value: &Value<'_>) -> Option<f64> {
-        match unwrap_variant(value) {
+    pub(super) fn f64_value(value: &Value) -> Option<f64> {
+        match value.unwrap_variants() {
             Value::F64(x) => Some(*x),
             Value::I32(x) => Some(f64::from(*x)),
             Value::U32(x) => Some(f64::from(*x)),
@@ -532,8 +526,8 @@ mod dbus {
         }
     }
 
-    fn blink_time_value(value: &Value<'_>) -> Option<u32> {
-        match unwrap_variant(value) {
+    fn blink_time_value(value: &Value) -> Option<u32> {
+        match value.unwrap_variants() {
             Value::I32(ms) => Some(if *ms <= 0 { 0 } else { *ms as u32 }),
             Value::U32(ms) => Some(*ms),
             _ => None,
@@ -541,8 +535,8 @@ mod dbus {
     }
 
     /// Unwraps a string portal value (`org.gnome.desktop.wm.preferences` `button-layout`).
-    pub(super) fn string_value<'a>(value: &'a Value<'_>) -> Option<&'a str> {
-        match unwrap_variant(value) { Value::Str(s) => Some(s.as_str()), _ => None }
+    pub(super) fn string_value(value: &Value) -> Option<&str> {
+        value.as_str()
     }
 
     fn redraw_windows() {
@@ -554,22 +548,22 @@ mod dbus {
         for window in live { window.request_redraw(); }
     }
 
-    fn store_scheme(value: &Value<'_>) { if let Some(v) = scheme(value) && record_scheme(&SCHEME, v) { redraw_windows(); } }
-    fn store_accent(value: &Value<'_>) { if let Some(c) = parse_portal_accent(value) && ACCENT.record(c) { redraw_windows(); } }
-    fn store_contrast(value: &Value<'_>) { if let Some(v) = scheme(value) && record_contrast(&CONTRAST, v) { redraw_windows(); } }
-    fn store_reduced_motion(value: &Value<'_>) { if let Some(v) = scheme(value) && record_reduced_motion(&MOTION, v) { redraw_windows(); } }
-    fn store_reduced_transparency(value: &Value<'_>) { if let Some(v) = scheme(value) && record_reduced_transparency(&REDUCED_TRANSPARENCY, v) { redraw_windows(); } }
-    fn store_enable_animations(value: &Value<'_>) { if let Some(v) = bool_value(value) && record_enable_animations(&MOTION, v) { redraw_windows(); } }
-    fn store_overlay_scrolling(value: &Value<'_>) { if let Some(v) = bool_value(value) && OVERLAY_SCROLLING.record_portal(v) { redraw_windows(); } }
-    fn store_double_click(value: &Value<'_>) { if let Some(v) = millis_value(value) && record_double_click(&DOUBLE_CLICK, v) { redraw_windows(); } }
-    fn store_text_scale(value: &Value<'_>) { if let Some(s) = f64_value(value) && record_text_scale(&TEXT_SCALE, s) { redraw_windows(); } }
-    fn store_clock_format(value: &Value<'_>) { if let Some(s) = string_value(value) && record_clock_format(&CLOCK_FORMAT, s) { redraw_windows(); } }
-    fn store_cursor_blink(value: &Value<'_>) { if let Some(on) = bool_value(value) && CURSOR_BLINK.record_portal_on(on) { redraw_windows(); } }
-    fn store_cursor_blink_time(value: &Value<'_>) { if let Some(ms) = blink_time_value(value) && CURSOR_BLINK.record_portal_time(ms) { redraw_windows(); } }
-    fn store_button_layout(value: &Value<'_>) { if let Some(l) = string_value(value) && crate::titlebar::linux::set_desktop_layout(l) { redraw_windows(); } }
+    fn store_scheme(value: &Value) { if let Some(v) = scheme(value) && record_scheme(&SCHEME, v) { redraw_windows(); } }
+    fn store_accent(value: &Value) { if let Some(c) = parse_portal_accent(value) && ACCENT.record(c) { redraw_windows(); } }
+    fn store_contrast(value: &Value) { if let Some(v) = scheme(value) && record_contrast(&CONTRAST, v) { redraw_windows(); } }
+    fn store_reduced_motion(value: &Value) { if let Some(v) = scheme(value) && record_reduced_motion(&MOTION, v) { redraw_windows(); } }
+    fn store_reduced_transparency(value: &Value) { if let Some(v) = scheme(value) && record_reduced_transparency(&REDUCED_TRANSPARENCY, v) { redraw_windows(); } }
+    fn store_enable_animations(value: &Value) { if let Some(v) = bool_value(value) && record_enable_animations(&MOTION, v) { redraw_windows(); } }
+    fn store_overlay_scrolling(value: &Value) { if let Some(v) = bool_value(value) && OVERLAY_SCROLLING.record_portal(v) { redraw_windows(); } }
+    fn store_double_click(value: &Value) { if let Some(v) = millis_value(value) && record_double_click(&DOUBLE_CLICK, v) { redraw_windows(); } }
+    fn store_text_scale(value: &Value) { if let Some(s) = f64_value(value) && record_text_scale(&TEXT_SCALE, s) { redraw_windows(); } }
+    fn store_clock_format(value: &Value) { if let Some(s) = string_value(value) && record_clock_format(&CLOCK_FORMAT, s) { redraw_windows(); } }
+    fn store_cursor_blink(value: &Value) { if let Some(on) = bool_value(value) && CURSOR_BLINK.record_portal_on(on) { redraw_windows(); } }
+    fn store_cursor_blink_time(value: &Value) { if let Some(ms) = blink_time_value(value) && CURSOR_BLINK.record_portal_time(ms) { redraw_windows(); } }
+    fn store_button_layout(value: &Value) { if let Some(l) = string_value(value) && crate::titlebar::linux::set_desktop_layout(l) { redraw_windows(); } }
 
     /// The caption buttons a window with Rune's own frame draws (`titlebar::linux`).
-    fn store_button_placement(value: &Value<'_>) -> bool {
+    fn store_button_placement(value: &Value) -> bool {
         let Some(layout) = crate::titlebar::linux::parse_portal_button_placement(value) else { return false };
         if crate::titlebar::linux::set_desktop_layout_placement(layout) { redraw_windows(); }
         true
@@ -578,22 +572,25 @@ mod dbus {
     fn start() {
         let (ready, first) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("rune-appearance-portal".into()).spawn(move || {
-            async_io::block_on(watch(ready));
+            watch(ready);
         });
         if worker.is_ok() { *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = Some((first, crate::time::now())); }
     }
 
-    async fn read_setting(portal: &Proxy<'_>, namespace: &str, key: &str) -> Result<OwnedValue, bool> {
-        match portal.call::<_, _, OwnedValue>("ReadOne", &(namespace, key)).await {
+    fn read_setting(conn: &Connection, namespace: &str, key: &str, timeout: Duration) -> Result<Value, bool> {
+        if timeout.is_zero() {
+            return Err(false);
+        }
+        match conn.call::<_, Value>(Some(DEST), PATH, Some(INTERFACE), "ReadOne", &(namespace, key), timeout) {
             Ok(v) => Ok(v),
-            Err(first) => match portal.call::<_, _, OwnedValue>("Read", &(namespace, key)).await {
+            Err(first) => match conn.call::<_, Value>(Some(DEST), PATH, Some(INTERFACE), "Read", &(namespace, key), timeout) {
                 Ok(v) => Ok(v),
                 Err(second) => Err(portal::is_unavailable(&first) && portal::is_unavailable(&second)),
             },
         }
     }
 
-    const INITIAL_KEYS: &[(&str, &str, fn(&Value<'_>))] = &[
+    const INITIAL_KEYS: &[(&str, &str, fn(&Value))] = &[
         (APPEARANCE_NAMESPACE, ACCENT_COLOR_KEY, store_accent),
         (APPEARANCE_NAMESPACE, CONTRAST_KEY, store_contrast),
         (APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY, store_reduced_motion),
@@ -607,43 +604,80 @@ mod dbus {
         (GNOME_INTERFACE_NAMESPACE, OVERLAY_SCROLLING_KEY, store_overlay_scrolling),
     ];
 
-    async fn watch(ready: mpsc::SyncSender<()>) {
-        let app_owns_prefs = left_to_app();
-        let setup = portal::timeout(RPC_TIMEOUT, async {
-            let conn = Connection::session().await.ok()?;
-            let portal = Proxy::new(&conn, DEST, PATH, INTERFACE).await.ok()?;
-            // Subscribe first, so a change between the read and the subscription isn't lost.
-            let changes = portal.receive_signal("SettingChanged").await.ok()?;
-            if app_owns_prefs {
-                return Some((conn, portal, changes));
-            }
-            let scheme_res = read_setting(&portal, APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY).await;
-            if let Ok(v) = &scheme_res { store_scheme(v); }
-            let (read_ok, unavailable) = if matches!(scheme_res, Err(true)) {
-                (false, true)
-            } else {
-                let mut read_ok = scheme_res.is_ok();
-                for &(ns, key, store) in INITIAL_KEYS {
-                    let res = read_setting(&portal, ns, key).await;
-                    if let Ok(v) = &res { store(v); }
-                    read_ok |= res.is_ok();
-                }
-                // Prefer standard XDG `button-placement` (`(asas)`); fall back to GNOME `button-layout`.
-                let placement_res = read_setting(&portal, APPEARANCE_NAMESPACE, BUTTON_PLACEMENT_KEY).await;
-                read_ok |= placement_res.is_ok();
-                if !placement_res.as_ref().is_ok_and(|v| store_button_placement(v)) {
-                    let res = read_setting(&portal, WM_NAMESPACE, BUTTON_LAYOUT_KEY).await;
-                    if let Ok(v) = &res { store_button_layout(v); }
-                    read_ok |= res.is_ok();
-                }
-                (read_ok, false)
-            };
-            if !portal::should_watch_settings(read_ok, unavailable) {
-                conn.close().await.ok();
+    fn setup_portal(app_owns_prefs: bool) -> Option<(Connection, rune_dbus::SubscriptionId)> {
+        let deadline = crate::time::now() + RPC_TIMEOUT;
+        let rem = || deadline.saturating_duration_since(crate::time::now());
+        let conn = Connection::session_timeout(rem()).ok()?;
+        // Subscribe first, so a change between the read and the subscription isn't lost.
+        let rule = MatchRule::signal()
+            .sender(DEST)
+            .path(PATH)
+            .interface(INTERFACE)
+            .member("SettingChanged");
+        let changes = match conn.subscribe(rule, rem()) {
+            Ok(sub) => sub,
+            Err(_) => {
+                conn.close();
                 return None;
             }
-            Some((conn, portal, changes))
-        }).await.flatten();
+        };
+        if app_owns_prefs {
+            return Some((conn, changes));
+        }
+        let scheme_res = read_setting(&conn, APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, rem());
+        if let Ok(v) = &scheme_res { store_scheme(v); }
+        let (read_ok, unavailable) = if matches!(scheme_res, Err(true)) {
+            (false, true)
+        } else {
+            let mut read_ok = scheme_res.is_ok();
+            for &(ns, key, store) in INITIAL_KEYS {
+                let res = read_setting(&conn, ns, key, rem());
+                if let Ok(v) = &res { store(v); }
+                read_ok |= res.is_ok();
+            }
+            // Prefer standard XDG `button-placement` (`(asas)`); fall back to GNOME `button-layout`.
+            let placement_res = read_setting(&conn, APPEARANCE_NAMESPACE, BUTTON_PLACEMENT_KEY, rem());
+            read_ok |= placement_res.is_ok();
+            if !placement_res.as_ref().is_ok_and(store_button_placement) {
+                let res = read_setting(&conn, WM_NAMESPACE, BUTTON_LAYOUT_KEY, rem());
+                if let Ok(v) = &res { store_button_layout(v); }
+                read_ok |= res.is_ok();
+            }
+            (read_ok, false)
+        };
+        if !portal::should_watch_settings(read_ok, unavailable) {
+            conn.close();
+            return None;
+        }
+        Some((conn, changes))
+    }
+
+    fn apply_setting_changed(namespace: &str, key: &str, value: &Value) {
+        if let Some(key_kind) = rune_key(namespace, key, left_to_app()) {
+            match key_kind {
+                PortalKey::ColorScheme => { store_scheme(value); keep_now(); }
+                PortalKey::AccentColor => store_accent(value),
+                PortalKey::Contrast => store_contrast(value),
+                PortalKey::ReducedMotion => { store_reduced_motion(value); keep_now(); }
+                PortalKey::ReducedTransparency => store_reduced_transparency(value),
+                PortalKey::ButtonPlacement => { store_button_placement(value); }
+                PortalKey::EnableAnimations => { store_enable_animations(value); keep_now(); }
+                PortalKey::TextScalingFactor => store_text_scale(value),
+                PortalKey::ClockFormat => store_clock_format(value),
+                PortalKey::CursorBlink => store_cursor_blink(value),
+                PortalKey::CursorBlinkTime => store_cursor_blink_time(value),
+                PortalKey::OverlayScrolling => store_overlay_scrolling(value),
+                PortalKey::DoubleClick => store_double_click(value),
+                PortalKey::ButtonLayout => store_button_layout(value),
+            }
+        }
+        // Rune's own keys first; the app's callbacks run on their own thread.
+        crate::platform::desktop_settings::changed(namespace, key, value);
+    }
+
+    fn watch(ready: mpsc::SyncSender<()>) {
+        let app_owns_prefs = left_to_app();
+        let setup = setup_portal(app_owns_prefs);
         if !app_owns_prefs && !left_to_app() {
             if !has_portal_scheme(SCHEME.load(Ordering::Relaxed))
                 && let Some(dark) = crate::platform::linux_color_scheme::read_color_scheme_fallback()
@@ -688,59 +722,53 @@ mod dbus {
             keep_now();
         }
         ready.send(()).ok();
-        let Some((_conn, portal, mut changes)) = setup else { return };
+        let Some((conn, changes)) = setup else { return };
         // Keys an app follows (`rune::desktop_setting`) are read here, between signals, so a read
         // never lands after a newer `SettingChanged`.
-        let reads = crate::platform::desktop_settings::reads();
+        let mut reads = crate::platform::desktop_settings::take_reads();
         loop {
-            let next = async { Next::Signal(changes.next().await) }
-                .or(async {
-                    match reads.recv().await {
-                        Ok(key) => Next::Read(key),
-                        Err(_) => std::future::pending().await,
-                    }
-                })
-                .await;
-            let message = match next {
-                Next::Signal(Some(message)) => message,
-                Next::Signal(None) => return,
-                Next::Read((namespace, key)) => {
-                    if let Some(Ok(value)) = portal::timeout(RPC_TIMEOUT, read_setting(&portal, &namespace, &key)).await {
-                        crate::platform::desktop_settings::changed(&namespace, &key, &value);
-                    }
-                    continue;
-                }
-            };
-            let Ok((namespace, key, value)) = message.body().deserialize::<(String, String, OwnedValue)>() else {
-                continue;
-            };
-            if let Some(key_kind) = rune_key(&namespace, &key, left_to_app()) {
-                match key_kind {
-                    PortalKey::ColorScheme => { store_scheme(&value); keep_now(); }
-                    PortalKey::AccentColor => store_accent(&value),
-                    PortalKey::Contrast => store_contrast(&value),
-                    PortalKey::ReducedMotion => { store_reduced_motion(&value); keep_now(); }
-                    PortalKey::ReducedTransparency => store_reduced_transparency(&value),
-                    PortalKey::ButtonPlacement => { store_button_placement(&value); }
-                    PortalKey::EnableAnimations => { store_enable_animations(&value); keep_now(); }
-                    PortalKey::TextScalingFactor => store_text_scale(&value),
-                    PortalKey::ClockFormat => store_clock_format(&value),
-                    PortalKey::CursorBlink => store_cursor_blink(&value),
-                    PortalKey::CursorBlinkTime => store_cursor_blink_time(&value),
-                    PortalKey::OverlayScrolling => store_overlay_scrolling(&value),
-                    PortalKey::DoubleClick => store_double_click(&value),
-                    PortalKey::ButtonLayout => store_button_layout(&value),
+            while let Some(message) = conn.try_next_signal(changes) {
+                if let Ok((namespace, key, value)) = message.decode_body::<(String, String, Value)>() {
+                    apply_setting_changed(&namespace, &key, &value);
                 }
             }
-            // Rune's own keys first; the app's callbacks run on their own thread.
-            crate::platform::desktop_settings::changed(&namespace, &key, &value);
+            let mut did_read = false;
+            if let Some(rx) = reads.as_ref() {
+                rx.clear_wakeup();
+                loop {
+                    match rx.try_recv() {
+                        TryRecv::Item((namespace, key)) => {
+                            did_read = true;
+                            if let Ok(value) = read_setting(&conn, &namespace, &key, RPC_TIMEOUT) {
+                                crate::platform::desktop_settings::changed(&namespace, &key, &value);
+                            }
+                        }
+                        TryRecv::Empty => break,
+                        TryRecv::Closed => {
+                            reads = None;
+                            break;
+                        }
+                    }
+                }
+            }
+            // Synchronous `ReadOne`/`Read` RPCs drain the socket and buffer incoming
+            // `SettingChanged` signals inside `conn`; re-drain them before sleeping on `poll(2)`.
+            if did_read {
+                continue;
+            }
+            let mut sources = [
+                PollSource::read(conn.as_fd()),
+                PollSource::optional_read(reads.as_ref().map(|r| r.as_fd())),
+            ];
+            let active_len = if reads.is_some() { 2 } else { 1 };
+            if poll_until(&mut sources[..active_len], None).is_err() {
+                break;
+            }
+            if sources[0].is_readable() && conn.pump_incoming().is_err() {
+                break;
+            }
         }
-    }
-
-    /// What the worker's loop woke for: a portal signal, or a key an app began to follow.
-    enum Next {
-        Signal(Option<zbus::Message>),
-        Read((String, String)),
+        conn.close();
     }
 }
 

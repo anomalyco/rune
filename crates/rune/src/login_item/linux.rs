@@ -500,116 +500,92 @@ pub(super) mod live {
         use std::collections::HashMap;
         use std::time::Duration;
 
-        use zbus::{Connection, Proxy, zvariant::Value};
+        use rune_dbus::{Connection, Error, Value};
 
-        use crate::platform::portal::{self, DEST, PATH, RequestError, RequestTimeouts};
+        use crate::platform::portal::{self, RequestError, RequestTimeouts};
 
         const INTERFACE: &str = "org.freedesktop.portal.Background";
         const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
-        async_io::block_on(async {
-            let conn = match portal::timeout(RPC_TIMEOUT, Connection::session()).await {
-                Some(Ok(conn)) => conn,
-                Some(Err(e)) => {
-                    return Err(LoginItemError::Unsupported(format!(
-                        "session bus unavailable: {e}"
-                    )));
-                }
-                None => return Err(LoginItemError::Failed("session bus timed out".into())),
-            };
-            portal::register_app_id(&conn).await;
-            let proxy = match portal::timeout(
-                RPC_TIMEOUT,
-                Proxy::new(&conn, DEST, PATH, INTERFACE),
-            )
-            .await
+        let conn = match Connection::session_timeout(RPC_TIMEOUT) {
+            Ok(conn) => conn,
+            Err(Error::TimedOut) => {
+                return Err(LoginItemError::Failed("session bus timed out".into()));
+            }
+            Err(e) => {
+                return Err(LoginItemError::Unsupported(format!(
+                    "session bus unavailable: {e}"
+                )));
+            }
+        };
+        portal::register_app_id(&conn);
+
+        let token = portal::next_token("login_item");
+        let mut opts: HashMap<&str, Value> = HashMap::from([
+            ("handle_token", Value::from(token.as_str())),
+            ("autostart", Value::from(enabled)),
+            ("background", Value::from(enabled)),
+            ("dbus-activatable", Value::from(false)),
+        ]);
+        if enabled && !args.is_empty() {
+            let mut cmd = Vec::with_capacity(args.len() + 1);
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(name) = exe.file_name().and_then(|n| n.to_str())
             {
-                Some(Ok(proxy)) => proxy,
-                Some(Err(e)) if portal::is_unavailable(&e) => {
-                    conn.close().await.ok();
-                    return Err(LoginItemError::Unsupported(
-                        "XDG Background portal is unavailable".into(),
-                    ));
-                }
-                Some(Err(e)) => {
-                    conn.close().await.ok();
-                    return Err(LoginItemError::Failed(format!("background portal proxy: {e}")));
-                }
-                None => {
-                    conn.close().await.ok();
-                    return Err(LoginItemError::Failed("background portal timed out".into()));
-                }
-            };
-
-            let token = portal::next_token("login_item");
-            let mut opts: HashMap<&str, Value<'_>> = HashMap::from([
-                ("handle_token", Value::from(token.as_str())),
-                ("autostart", Value::from(enabled)),
-                ("background", Value::from(enabled)),
-                ("dbus-activatable", Value::from(false)),
-            ]);
-            if enabled && !args.is_empty() {
-                let mut cmd = Vec::with_capacity(args.len() + 1);
-                if let Ok(exe) = std::env::current_exe()
-                    && let Some(name) = exe.file_name().and_then(|n| n.to_str())
-                {
-                    cmd.push(name.to_owned());
-                    cmd.extend_from_slice(args);
-                    opts.insert("commandline", Value::from(cmd));
-                }
+                cmd.push(name.to_owned());
+                cmd.extend_from_slice(args);
+                opts.insert("commandline", Value::from(cmd));
             }
+        }
 
-            let resp = portal::request(
-                &conn,
-                &proxy,
-                &token,
-                "RequestBackground",
-                &("", opts),
-                RequestTimeouts { rpc: RPC_TIMEOUT, response: None },
-                std::future::pending::<()>(),
-            )
-            .await;
-            conn.close().await.ok();
+        let resp = portal::request(
+            &conn,
+            INTERFACE,
+            &token,
+            "RequestBackground",
+            &("", opts),
+            RequestTimeouts { rpc: RPC_TIMEOUT, response: None },
+            None,
+        );
+        conn.close();
 
-            match resp {
-                Ok((0, results)) => {
-                    let autostart = results
-                        .get("autostart")
-                        .and_then(|v| v.try_clone().ok())
-                        .and_then(|v| bool::try_from(v).ok())
-                        .unwrap_or(enabled);
-                    Ok(if autostart {
-                        LoginItemStatus::Enabled
-                    } else {
-                        LoginItemStatus::Disabled
-                    })
-                }
-                Ok((1, _)) => Err(LoginItemError::Denied(
-                    "background portal request was cancelled".into(),
-                )),
-                Ok((code, _)) => Err(LoginItemError::Failed(format!(
-                    "background portal returned response {code}"
-                ))),
-                Err(RequestError::Unavailable) => Err(LoginItemError::Unsupported(
-                    "XDG Background portal is unavailable".into(),
-                )),
-                Err(RequestError::Dbus(e)) if portal::is_unavailable(&e) => Err(
-                    LoginItemError::Unsupported("XDG Background portal is unavailable".into()),
-                ),
-                Err(RequestError::Dbus(e)) => {
-                    Err(LoginItemError::Failed(format!("background portal: {e}")))
-                }
-                Err(RequestError::TimedOut) => {
-                    Err(LoginItemError::Failed("background portal timed out".into()))
-                }
-                Err(RequestError::Disconnected) => Err(LoginItemError::Failed(
-                    "background portal disconnected before replying".into(),
-                )),
-                Err(RequestError::Cancelled) => Err(LoginItemError::Denied(
-                    "background portal request was cancelled".into(),
-                )),
+        match resp {
+            Ok((0, results)) => {
+                let autostart = results
+                    .get("autostart")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(enabled);
+                Ok(if autostart {
+                    LoginItemStatus::Enabled
+                } else {
+                    LoginItemStatus::Disabled
+                })
             }
-        })
+            Ok((1, _)) => Err(LoginItemError::Denied(
+                "background portal request was cancelled".into(),
+            )),
+            Ok((code, _)) => Err(LoginItemError::Failed(format!(
+                "background portal returned response {code}"
+            ))),
+            Err(RequestError::Unavailable) => Err(LoginItemError::Unsupported(
+                "XDG Background portal is unavailable".into(),
+            )),
+            Err(RequestError::Dbus(e)) if portal::is_unavailable(&e) => Err(
+                LoginItemError::Unsupported("XDG Background portal is unavailable".into()),
+            ),
+            Err(RequestError::Dbus(e)) => {
+                Err(LoginItemError::Failed(format!("background portal: {e}")))
+            }
+            Err(RequestError::TimedOut) => {
+                Err(LoginItemError::Failed("background portal timed out".into()))
+            }
+            Err(RequestError::Disconnected) => Err(LoginItemError::Failed(
+                "background portal disconnected before replying".into(),
+            )),
+            Err(RequestError::Cancelled) => Err(LoginItemError::Denied(
+                "background portal request was cancelled".into(),
+            )),
+        }
     }
 
     #[cfg(not(feature = "dbus"))]

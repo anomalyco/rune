@@ -207,14 +207,13 @@ pub(crate) fn lazy_portal_offer_for_paths(paths: Vec<PathBuf>) -> LazyPayload {
 mod dbus {
     use std::collections::HashMap;
     use std::ffi::CString;
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
-    use zbus::fdo;
-    use zbus::zvariant::{Fd, OwnedValue, Value};
+    use rune_dbus::{Connection, Error, Value};
 
     use super::{
         Check, CheckEffect, CheckEvent, DEST, FD_BATCH_LIMIT, HOLD_AFTER_DROP, INTERFACE, PATH,
@@ -303,79 +302,51 @@ mod dbus {
         if !should_run {
             return;
         }
-        let outcome = async_io::block_on(probe_version_at(None, RPC_TIMEOUT));
+        let outcome = probe_version_at(None, RPC_TIMEOUT);
         let mut state = CHECK.lock().unwrap_or_else(|e| e.into_inner());
         step(&mut state, CheckEvent::ProbeAnswered { attempt, outcome });
     }
 
-    fn is_probe_unavailable(err: &zbus::Error) -> bool {
+    fn is_probe_unavailable(err: &Error) -> bool {
         if crate::platform::portal::is_unavailable(err) {
             return true;
         }
-        match err {
-            zbus::Error::FDO(fdo_err) => matches!(
-                **fdo_err,
-                fdo::Error::UnknownProperty(_) | fdo::Error::InvalidArgs(_)
-            ),
-            zbus::Error::MethodError(name, _, _) => matches!(
-                name.as_str(),
-                "org.freedesktop.DBus.Error.UnknownProperty"
-                    | "org.freedesktop.DBus.Error.InvalidArgs"
-            ),
-            _ => false,
-        }
+        matches!(
+            err.error_name(),
+            Some("org.freedesktop.DBus.Error.UnknownProperty" | "org.freedesktop.DBus.Error.InvalidArgs")
+        )
     }
 
-    async fn connect_bus(
-        address: Option<&str>,
-        rpc_timeout: Duration,
-    ) -> Result<zbus::Connection, zbus::Error> {
-        let connect = async {
-            match address {
-                Some(addr) => zbus::connection::Builder::address(addr)?.build().await,
-                None => zbus::Connection::session().await,
-            }
-        };
-        match crate::platform::portal::timeout(rpc_timeout, connect).await {
-            Some(res) => res,
-            None => Err(zbus::Error::Failure("D-Bus connect timed out".to_owned())),
+    fn connect_bus(address: Option<&str>, rpc_timeout: Duration) -> Result<Connection, Error> {
+        match address {
+            Some(addr) => Connection::connect_address(addr, rpc_timeout),
+            None => Connection::session_timeout(rpc_timeout),
         }
     }
 
     /// Queries `org.freedesktop.DBus.Properties.Get(INTERFACE, "version")` (`u32 >= 1`) against
     /// `address` (or the session bus when `None`), closing the temporary connection before return.
-    pub(crate) async fn probe_version_at(
-        address: Option<&str>,
-        rpc_timeout: Duration,
-    ) -> ProbeOutcome {
-        let Ok(conn) = connect_bus(address, rpc_timeout).await else {
+    pub(crate) fn probe_version_at(address: Option<&str>, rpc_timeout: Duration) -> ProbeOutcome {
+        let Ok(conn) = connect_bus(address, rpc_timeout) else {
             return ProbeOutcome::TransientError;
         };
-        let call = conn.call_method(
+        let outcome = match conn.call::<_, Value>(
             Some(DEST),
             PATH,
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &(INTERFACE, "version"),
-        );
-        let outcome = match crate::platform::portal::timeout(rpc_timeout, call).await {
-            Some(Ok(reply)) => match reply.body().deserialize::<OwnedValue>() {
-                Ok(val) => match u32::try_from(val) {
-                    Ok(version) if version >= 1 => ProbeOutcome::Available,
-                    Ok(_) | Err(_) => ProbeOutcome::Unavailable,
-                },
-                Err(_) => ProbeOutcome::Unavailable,
+            rpc_timeout,
+        ) {
+            Ok(val) => match val.as_u32() {
+                Some(version) if version >= 1 => ProbeOutcome::Available,
+                Some(_) | None => ProbeOutcome::Unavailable,
             },
-            Some(Err(err)) => {
-                if is_probe_unavailable(&err) {
-                    ProbeOutcome::Unavailable
-                } else {
-                    ProbeOutcome::TransientError
-                }
-            }
-            None => ProbeOutcome::TransientError,
+            Err(Error::Protocol(_)) => ProbeOutcome::Unavailable,
+            Err(err) if is_probe_unavailable(&err) => ProbeOutcome::Unavailable,
+            Err(_) => ProbeOutcome::TransientError,
         };
-        conn.close().await.ok();
+        conn.close();
         outcome
     }
 
@@ -392,7 +363,7 @@ mod dbus {
     }
 
     struct ActiveSession {
-        live: Mutex<Option<(zbus::Connection, String)>>,
+        live: Mutex<Option<(Connection, String)>>,
         key_bytes: Arc<[u8]>,
     }
 
@@ -438,12 +409,12 @@ mod dbus {
             self.session
                 .get_or_init(|| {
                     let fds = open_all_fds(paths)?;
-                    async_io::block_on(start_and_add_files(
+                    start_and_add_files(
                         self.address.as_deref(),
                         fds,
                         self.rpc_timeout,
                         self.check_target(),
-                    ))
+                    )
                 })
                 .as_ref()
                 .map(|active| Arc::clone(&active.key_bytes))
@@ -470,7 +441,7 @@ mod dbus {
             let rpc_timeout = self.rpc_timeout;
             let hold = self.hold_after_drop;
             rune_core::task::spawn_after("rune-portal-filetransfer-hold", hold, move || {
-                async_io::block_on(close_transfer(conn, key, rpc_timeout));
+                close_transfer(conn, key, rpc_timeout);
             })
             .ok();
         }
@@ -509,23 +480,26 @@ mod dbus {
         step(&mut state, CheckEvent::TransferUnavailable);
     }
 
-    async fn close_transfer(conn: zbus::Connection, key: String, rpc_timeout: Duration) {
-        let stop = async {
-            conn.call_method(Some(DEST), PATH, Some(INTERFACE), "StopTransfer", &(key.as_str(),))
-                .await
-                .ok();
-        };
-        crate::platform::portal::timeout(rpc_timeout, stop).await;
-        conn.close().await.ok();
+    fn close_transfer(conn: Connection, key: String, rpc_timeout: Duration) {
+        conn.call::<_, ()>(
+            Some(DEST),
+            PATH,
+            Some(INTERFACE),
+            "StopTransfer",
+            &(key.as_str(),),
+            rpc_timeout,
+        )
+        .ok();
+        conn.close();
     }
 
-    async fn start_and_add_files(
+    fn start_and_add_files(
         address: Option<&str>,
         fds: Vec<OwnedFd>,
         rpc_timeout: Duration,
         check: &Mutex<Check>,
     ) -> Option<ActiveSession> {
-        let conn = match connect_bus(address, rpc_timeout).await {
+        let conn = match connect_bus(address, rpc_timeout) {
             Ok(conn) => conn,
             Err(_) => {
                 mark_transfer_unavailable(check);
@@ -533,70 +507,64 @@ mod dbus {
             }
         };
 
-        let mut start_opts: HashMap<&str, Value<'_>> = HashMap::with_capacity(2);
+        let mut start_opts: HashMap<&str, Value> = HashMap::with_capacity(2);
         start_opts.insert("writeable", Value::from(false));
         start_opts.insert("autostop", Value::from(false));
 
-        let start_reply = match crate::platform::portal::timeout(
+        let key: String = match conn.call(
+            Some(DEST),
+            PATH,
+            Some(INTERFACE),
+            "StartTransfer",
+            &(start_opts,),
             rpc_timeout,
-            conn.call_method(Some(DEST), PATH, Some(INTERFACE), "StartTransfer", &(start_opts,)),
-        )
-        .await
-        {
-            Some(Ok(msg)) => msg,
-            Some(Err(err)) => {
+        ) {
+            Ok(key) => key,
+            Err(Error::TimedOut) => {
+                mark_transfer_unavailable(check);
+                conn.close();
+                return None;
+            }
+            Err(err) => {
                 if crate::platform::portal::is_unavailable(&err) {
                     mark_transfer_unavailable(check);
                 }
-                conn.close().await.ok();
-                return None;
-            }
-            None => {
-                mark_transfer_unavailable(check);
-                conn.close().await.ok();
+                conn.close();
                 return None;
             }
         };
 
-        let Ok(key) = start_reply.body().deserialize::<String>() else {
-            conn.close().await.ok();
-            return None;
-        };
         if key.is_empty() || key.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
             if !key.is_empty() {
-                close_transfer(conn, key, rpc_timeout).await;
+                close_transfer(conn, key, rpc_timeout);
             } else {
-                conn.close().await.ok();
+                conn.close();
             }
             return None;
         }
 
-        let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        let empty_opts: HashMap<&str, Value> = HashMap::new();
         for chunk in fds.chunks(FD_BATCH_LIMIT) {
-            let fd_args: Vec<Fd<'_>> = chunk.iter().map(Fd::from).collect();
-            let add_res = crate::platform::portal::timeout(
+            let fd_args: Vec<BorrowedFd<'_>> = chunk.iter().map(AsFd::as_fd).collect();
+            match conn.call::<_, ()>(
+                Some(DEST),
+                PATH,
+                Some(INTERFACE),
+                "AddFiles",
+                &(key.as_str(), fd_args, &empty_opts),
                 rpc_timeout,
-                conn.call_method(
-                    Some(DEST),
-                    PATH,
-                    Some(INTERFACE),
-                    "AddFiles",
-                    &(key.as_str(), fd_args, &empty_opts),
-                ),
-            )
-            .await;
-            match add_res {
-                Some(Ok(_)) => {}
-                Some(Err(err)) => {
+            ) {
+                Ok(()) => {}
+                Err(Error::TimedOut) => {
+                    mark_transfer_unavailable(check);
+                    close_transfer(conn, key, rpc_timeout);
+                    return None;
+                }
+                Err(err) => {
                     if crate::platform::portal::is_unavailable(&err) {
                         mark_transfer_unavailable(check);
                     }
-                    close_transfer(conn, key, rpc_timeout).await;
-                    return None;
-                }
-                None => {
-                    mark_transfer_unavailable(check);
-                    close_transfer(conn, key, rpc_timeout).await;
+                    close_transfer(conn, key, rpc_timeout);
                     return None;
                 }
             }

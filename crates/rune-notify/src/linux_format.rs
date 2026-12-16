@@ -488,7 +488,7 @@ pub(crate) struct PortalButton<'a> {
     pub(crate) action: Cow<'a, str>,
 }
 
-/// Structured `AddNotification` payload prior to `zvariant::Value` encoding.
+/// Structured `AddNotification` payload prior to `rune_dbus::Value` encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PortalPayload<'a> {
     pub(crate) id: &'a str,
