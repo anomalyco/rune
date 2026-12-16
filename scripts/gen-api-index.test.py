@@ -46,8 +46,8 @@ class GenApiIndexTests(unittest.TestCase):
             "`Tx::live_only(&mut self)`",
             '`Tx::requested(&self) -> Requested<\'_>` `[cfg(feature = "test-support")]`',
             '`Tx::at(clock: f64) -> Tx` `[cfg(feature = "test-support")]`',
-            '`El::video(self, video: &Player, fit: SurfaceFit) -> Self` `[cfg(feature = "media")]`',
-            '`El::native_surface(self, surface: &NativeSurface, fit: SurfaceFit) -> Self` `[cfg(feature = "media")]`',
+            '`El::video(self, video: &(impl rune_core::hosted_surface::AsHostedVideo + ? Sized), fit: SurfaceFit) -> Self` `[cfg(feature = "media")]`',
+            '`El::native_surface(self, surface: &(impl rune_core::hosted_surface::AsHostedSurface + ? Sized), fit: SurfaceFit) -> Self` `[cfg(feature = "media")]`',
             "`App::try_run(self) -> Result<(), String>` —",
             "`App::try_run_report(self) -> Result<Option<&'static HeadlessRun>, String>` —",
         ):
