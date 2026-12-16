@@ -4,7 +4,7 @@ use super::{
     InputSource, MAX_QUEUED, OwnershipEffect, OwnershipEvent, PointerOwnership, PointerQueue,
     button_mask, screen_to_local,
 };
-use crate::overlay::{KeyPolicy, Overlay, OverlayOptions, OverlaySpec, Presence};
+use crate::overlay::{KeyPolicy, Overlay, OverlayCore, OverlayOptions, OverlaySpec, Presence};
 use crate::tooling::AppSpec;
 use crate::{
     Cx, Drag, El, GesturePhase, Haptic, Mods, OverlayInput, PointerButton, PointerInput,
@@ -973,6 +973,12 @@ fn touch_respects_injected_ownership_flushes_pending_input_on_end_and_hide_clear
     overlay.touch_event(&touch(TouchPhase::Ended, 100.0, 15.0, 6));
     assert!(!overlay.rt.core().touching() && overlay.core.pointer_owner == PointerOwnership::Idle && overlay.core.pending_input.is_none());
     overlay.core.test_window_drag_fail = false;
+    // 3b. Uncaptured touch under mid-contact OverlayInput::None drops Started/Moved and finishes Ended/Cancelled.
+    for (id, x, end) in [(13, 150.0, TouchPhase::Ended), (14, 180.0, TouchPhase::Cancelled)] {
+        overlay.core.options.input = OverlayInput::All; overlay.touch_event(&touch(TouchPhase::Started, x, 15.0, id)); overlay.core.pending_input = Some(OverlayInput::None); overlay.apply_input(); overlay.core.dirty = false;
+        overlay.touch_event(&touch(TouchPhase::Started, 20.0, 60.0, id + 10)); overlay.touch_event(&touch(TouchPhase::Moved, x - 20.0, 15.0, id));
+        assert!(!overlay.core.dirty && overlay.rt.core().touching() && !overlay.rt.pointer_captured() && overlay.core.options.input == OverlayInput::None && !OverlayCore::accepts_touch(end, false, false));
+        overlay.core.pending_input = Some(OverlayInput::Regions); overlay.touch_event(&touch(end, x, 15.0, id)); assert!(!overlay.rt.core().touching() && !overlay.rt.core().any_button_down() && overlay.core.pointer_owner == PointerOwnership::Idle && overlay.core.options.input == OverlayInput::Regions && overlay.core.pending_input.is_none()); }
 
     // 4. Hiding a KeyPolicy::None overlay clears held and extended modifiers across repeated hides.
     fn empty_view(_: &(), _: &mut Cx<()>) -> El { el().size(100.0, 40.0) }

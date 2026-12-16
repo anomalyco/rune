@@ -3,13 +3,27 @@
 use super::*;
 
 impl OverlayCore {
+    /// Whether a native touch event should be delivered: `Started` and `Moved` require
+    /// `input_enabled`, while `Ended` and `Cancelled` still finish an active contact if input was
+    /// disabled mid-touch.
+    pub(in crate::overlay) fn accepts_touch(
+        phase: winit::event::TouchPhase,
+        input_enabled: bool,
+        touching: bool,
+    ) -> bool {
+        input_enabled
+            || (touching && matches!(phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled))
+    }
+
     /// Routes a native touch event, claiming native pointer ownership while a contact is active,
-    /// ignoring new touches while injected input owns the pointer (while still forwarding `Ended` /
-    /// `Cancelled` when a contact is already active), cancelling the contact if it starts a native
-    /// window drag, and releasing ownership plus flushing deferred input/cursor on end or cancel.
+    /// ignoring new touches when input is disabled or injected input owns the pointer (while still
+    /// forwarding `Ended` / `Cancelled` when a contact is already active), cancelling the contact
+    /// if it starts a native window drag, and releasing ownership plus flushing deferred
+    /// input/cursor on end or cancel.
     pub(in crate::overlay) fn handle_touch(&mut self, app: &mut dyn OverlayApp, touch: &winit::event::Touch) {
         let is_end = matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled);
-        if self.pointer_owner.is_injected() && !(is_end && app.rt().touching()) {
+        let input_enabled = self.options.input.resolved(self.interactive) != OverlayInput::None;
+        if !Self::accepts_touch(touch.phase, input_enabled && !self.pointer_owner.is_injected(), app.rt().touching()) {
             return;
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -210,7 +224,7 @@ impl OverlayCore {
                     core.release_frame_hold();
                 }
             }
-            WindowEvent::Touch(touch) if input_enabled => {
+            WindowEvent::Touch(touch) if Self::accepts_touch(touch.phase, input_enabled, app.rt().touching()) => {
                 core.handle_touch(app, &touch);
             }
             WindowEvent::ModifiersChanged(m) => {
