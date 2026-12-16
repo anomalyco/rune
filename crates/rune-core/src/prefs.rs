@@ -1,5 +1,5 @@
 //! A small store for an app's settings (text size, last-used options): JSON in the platform's
-//! config directory, read and written with serde.
+//! config directory, encoded as RFC 8259 JSON via `rune-json`.
 //!
 //! ```no_run
 //! # #[cfg(feature = "json")]
@@ -47,17 +47,19 @@ use std::{
 use crate::fs::{rename_replace, write_atomic};
 
 #[cfg(feature = "json")]
-use serde::{Serialize, de::DeserializeOwned};
-#[cfg(feature = "json")]
-use serde_json::Value;
+use rune_json::Value;
 
 mod storage;
 #[cfg(feature = "json")]
 mod store;
+#[cfg(feature = "json")]
+mod value;
 
 pub use storage::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
 #[cfg(feature = "json")]
 pub(crate) use store::StringStore;
+#[cfg(feature = "json")]
+pub use value::{FromPrefsValue, PrefsValue, ToPrefsValue};
 
 #[cfg(feature = "json")]
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
@@ -200,19 +202,19 @@ impl Prefs {
 
     /// The value under `key`, or `None` if it is unset or isn't a `T` (a setting written by
     /// another version of the app).
-    pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        T::deserialize(self.values.get(key)?).ok()
+    pub fn get<T: FromPrefsValue>(&self, key: &str) -> Option<T> {
+        T::from_prefs_value(self.values.get(key)?)
     }
 
     /// Sets `key` and saves. Reloads the latest persisted settings before applying `key` so
     /// concurrent tabs or processes keep keys they wrote. On an error the value is still set for
     /// this run.
-    pub fn set<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), PrefsError> {
-        let value = match serde_json::to_value(value) {
+    pub fn set<T: ToPrefsValue + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), PrefsError> {
+        let value = match value.to_prefs_value() {
             Ok(value) => value,
-            Err(e) => {
+            Err(why) => {
                 self.last_save_ok = false;
-                return Err(PrefsError::Serialize(e.to_string()));
+                return Err(PrefsError::Serialize(why));
             }
         };
         self.mutate(Mutation::Set(key, value))
@@ -515,7 +517,7 @@ fn read_file_map_locked(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    if let Ok(values) = serde_json::from_slice(&bytes) {
+    if let Some(values) = value::parse_map_bytes(&bytes) {
         return Ok(Some(values));
     }
     quarantine_corrupt_file(path, &bytes, lock)?;
@@ -531,7 +533,7 @@ fn try_load_shared(path: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    if let Ok(values) = serde_json::from_slice(&bytes) {
+    if let Some(values) = value::parse_map_bytes(&bytes) {
         return Ok(Some(values));
     }
     drop(lock);
@@ -604,11 +606,11 @@ fn mutate_file(
         *values = merged;
         return Ok(());
     }
-    let json = match serde_json::to_vec_pretty(&merged) {
+    let json = match value::write_map_pretty(&merged) {
         Ok(json) => json,
-        Err(e) => {
+        Err(err) => {
             apply_fallback(is_set, key, &mut merged, values);
-            return Err(PrefsError::Serialize(e.to_string()));
+            return Err(err);
         }
     };
     match write_atomic(path, &json) {
@@ -634,8 +636,7 @@ fn clear_file(path: &Path, values: &BTreeMap<String, Value>) -> Result<(), Prefs
         return Ok(());
     }
     drop(read_file_map_locked(path, &lock).map_err(classify_io_error)?);
-    let json =
-        serde_json::to_vec_pretty(values).map_err(|e| PrefsError::Serialize(e.to_string()))?;
+    let json = value::write_map_pretty(values)?;
     write_atomic(path, &json).map_err(classify_io_error)
 }
 

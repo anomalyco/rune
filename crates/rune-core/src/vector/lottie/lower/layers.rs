@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::fx::FxHashMap;
-use serde_json::{Map, Value};
+use rune_json::Value;
 
 use crate::color::Color;
 use crate::shape::{Area, FillRule, Path};
@@ -11,7 +11,7 @@ use crate::vector::{MAX_GROUP_DEPTH, Track, VectorGroup, VectorMatte, VectorMatt
 use crate::vector::lottie::anim::{LowerCtx, TimeMap, path_track_vertex_count};
 use crate::vector::lottie::compose::parse_transform;
 use crate::vector::lottie::limits::{LottieError, LottieWarningKind};
-use crate::vector::lottie::parse::{field_array, field_bool, field_f32, field_f64, field_i64, field_str, parse_hex_color};
+use crate::vector::lottie::parse::{JsonObj, field_array, field_bool, field_f32, field_f64, field_i64, field_str, obj_get, parse_hex_color};
 use crate::vector::lottie::shapes::lower_shape_items;
 
 use super::masks::{extract_layer_mask, extract_matte_path};
@@ -23,7 +23,7 @@ pub(super) fn lower_layers<'a>(
     comp_op: f64,
     comp_dur: f32,
     time: TimeMap,
-    precomps: &HashMap<&'a str, &'a Map<String, Value>>,
+    precomps: &HashMap<&'a str, &'a JsonObj>,
     precomp_stack: &mut Vec<&'a str>,
     depth: usize,
     ctx: &mut LowerCtx<'_>,
@@ -172,7 +172,7 @@ pub(super) fn lower_layers<'a>(
             continue;
         }
 
-        let (xform, opacity) = parse_transform(layer.get("ks"), time, ctx)?;
+        let (xform, opacity) = parse_transform(obj_get(layer, "ks"), time, ctx)?;
         let mut group = VectorGroup::new().transform(xform).opacity(opacity);
         if let Some(nm) = field_str(layer, "nm") {
             group = group.name(nm);
@@ -246,7 +246,7 @@ pub(super) fn lower_layers<'a>(
 }
 
 fn wrap_with_parents(
-    layer: &Map<String, Value>,
+    layer: &JsonObj,
     mut group: VectorGroup,
     layers: &[Value],
     by_ind: &FxHashMap<i64, usize>,
@@ -268,7 +268,7 @@ fn wrap_with_parents(
         hops += 1;
         let Some(&p_idx) = by_ind.get(&pid) else { break };
         let Some(p_layer) = layers[p_idx].as_object() else { break };
-        let (p_xform, _) = parse_transform(p_layer.get("ks"), time, ctx)?;
+        let (p_xform, _) = parse_transform(obj_get(p_layer, "ks"), time, ctx)?;
         group = VectorGroup::new().transform(p_xform).group(group);
         cur_parent = field_i64(p_layer, "parent");
     }

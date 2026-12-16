@@ -1,14 +1,12 @@
 //! Bodymovin repeater (`rp`) expansion: copy-count budgeting against the lowered subtree's node,
 //! vertex, and keyframe cost, then per-copy stepped transform and opacity groups.
 
-use serde_json::{Map, Value};
-
 use super::super::anim::{
     LowerCtx, TimeMap, parse_scalar_track, path_track_vertex_count, path_vertex_count,
 };
 use super::super::compose::parse_transform;
 use super::super::limits::LottieError;
-use super::super::parse::field_obj;
+use super::super::parse::{JsonObj, field_obj, obj_get};
 use super::{fill_copy_cost, stroke_copy_cost};
 use crate::vector::item::VectorGeometry;
 use crate::vector::scene::{MAX_GROUP_DEPTH, VectorGroup, VectorNode};
@@ -110,13 +108,13 @@ fn repeater_scale(base: f32, k: f32) -> f32 {
 }
 
 pub(super) fn apply_repeater(
-    rp: &Map<String, Value>,
+    rp: &JsonObj,
     base_nodes: Vec<VectorNode>,
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Vec<VectorNode>, LottieError> {
-    let copies_t = parse_scalar_track(rp.get("c"), 1.0, 1.0, time, ctx)?;
-    let offset_t = parse_scalar_track(rp.get("o"), 0.0, 1.0, time, ctx)?;
+    let copies_t = parse_scalar_track(obj_get(rp, "c"), 1.0, 1.0, time, ctx)?;
+    let offset_t = parse_scalar_track(obj_get(rp, "o"), 0.0, 1.0, time, ctx)?;
     let copies = (copies_t.sample(0.0).round() as isize).clamp(0, ctx.limits.max_repeater_copies as isize) as usize;
     if copies == 0 {
         return Ok(Vec::new());
@@ -147,10 +145,10 @@ pub(super) fn apply_repeater(
     }
     let offset = offset_t.sample(0.0);
     let tr = field_obj(rp, "tr");
-    let (step_xform_t, _) = parse_transform(rp.get("tr"), time, ctx)?;
+    let (step_xform_t, _) = parse_transform(obj_get(rp, "tr"), time, ctx)?;
     let step_t2d = step_xform_t.sample(0.0);
-    let so = parse_scalar_track(tr.and_then(|m| m.get("so")), 100.0, 0.01, time, ctx)?.sample(0.0);
-    let eo = parse_scalar_track(tr.and_then(|m| m.get("eo")), 100.0, 0.01, time, ctx)?.sample(0.0);
+    let so = parse_scalar_track(tr.and_then(|m| obj_get(m, "so")), 100.0, 0.01, time, ctx)?.sample(0.0);
+    let eo = parse_scalar_track(tr.and_then(|m| obj_get(m, "eo")), 100.0, 0.01, time, ctx)?.sample(0.0);
 
     let mut out = Vec::with_capacity(copies);
     for idx in 0..copies {

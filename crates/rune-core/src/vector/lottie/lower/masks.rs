@@ -1,6 +1,6 @@
 //! Lower additive masks and track-matte geometry into animated paths.
 
-use serde_json::{Map, Value};
+use rune_json::Value;
 
 use crate::shape::Path;
 use crate::vector::{
@@ -12,12 +12,12 @@ use crate::vector::lottie::anim::{
 };
 use crate::vector::lottie::compose::parse_transform;
 use crate::vector::lottie::limits::{LottieError, LottieWarningKind};
-use crate::vector::lottie::parse::{field_array, field_bool, field_f32, field_i64, field_str};
+use crate::vector::lottie::parse::{JsonObj, field_array, field_bool, field_f32, field_i64, field_str, obj_get};
 
 use super::find_group_transform;
 
 pub(super) fn extract_layer_mask(
-    layer: &Map<String, Value>,
+    layer: &JsonObj,
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Option<VectorClip>, LottieError> {
@@ -34,7 +34,7 @@ pub(super) fn extract_layer_mask(
         }
         let inv = field_bool(m, "inv");
         if mode == "a" && !inv && first_clip.is_none() {
-            let path = parse_path_track(m.get("pt"), false, time, ctx)?;
+            let path = parse_path_track(obj_get(m, "pt"), false, time, ctx)?;
             first_clip = Some(VectorClip::new(path));
         } else {
             ctx.warn(
@@ -48,11 +48,11 @@ pub(super) fn extract_layer_mask(
 
 /// Extracts a primary path from a track-matte source layer transformed into parent space.
 pub(super) fn extract_matte_path(
-    matte_layer: &Map<String, Value>,
+    matte_layer: &JsonObj,
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Option<Track<Path>>, LottieError> {
-    let (matte_xform, _) = parse_transform(matte_layer.get("ks"), time, ctx)?;
+    let (matte_xform, _) = parse_transform(obj_get(matte_layer, "ks"), time, ctx)?;
     let ty = field_i64(matte_layer, "ty").unwrap_or(-1);
     let local_path: Option<Track<Path>> = match ty {
         1 => {
@@ -97,18 +97,18 @@ fn extract_first_shape_path(
         match field_str(item, "ty").unwrap_or("") {
             "sh" => {
                 let rev = field_i64(item, "d").unwrap_or(1) == 3;
-                return Ok(Some(parse_path_track(item.get("ks"), rev, time, ctx)?));
+                return Ok(Some(parse_path_track(obj_get(item, "ks"), rev, time, ctx)?));
             }
             "rc" => {
-                let c = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
-                let s = parse_vec2_track(item.get("s"), [0.0, 0.0], 1.0, time, ctx)?;
-                let r = parse_scalar_track(item.get("r"), 0.0, 1.0, time, ctx)?;
+                let c = parse_vec2_track(obj_get(item, "p"), [0.0, 0.0], 1.0, time, ctx)?;
+                let s = parse_vec2_track(obj_get(item, "s"), [0.0, 0.0], 1.0, time, ctx)?;
+                let r = parse_scalar_track(obj_get(item, "r"), 0.0, 1.0, time, ctx)?;
                 let p = sample_rect_to_path(&c, &s, &r, ctx)?;
                 return Ok(Some(p));
             }
             "el" => {
-                let c = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
-                let r = parse_vec2_track(item.get("s"), [0.0, 0.0], 0.5, time, ctx)?;
+                let c = parse_vec2_track(obj_get(item, "p"), [0.0, 0.0], 1.0, time, ctx)?;
+                let r = parse_vec2_track(obj_get(item, "s"), [0.0, 0.0], 0.5, time, ctx)?;
                 let p = sample_ellipse_to_path(&c, &r, ctx)?;
                 return Ok(Some(p));
             }

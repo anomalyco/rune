@@ -1,11 +1,11 @@
 //! dotLottie `manifest.json` parsing (v1/v2 animation entries, initial selection, theme and
 //! state-machine ids, and spec version detection).
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::super::limits::{LottieError, LottieLimits};
 use super::super::parse::{
-    field_array, field_f64, field_i64, field_obj, field_str, parse_bounded_json,
+    field_array, field_f64, field_i64, field_obj, field_str, obj_get, parse_bounded_json,
 };
 use super::super::zip::ZipEntries;
 use super::{
@@ -63,10 +63,9 @@ pub(super) fn parse_manifest(
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let speed = field_f64(obj, "speed").filter(|s| s.is_finite() && *s > 0.0);
-        let loop_animation = obj.get("loop").map(|v| match v {
+        let loop_animation = obj_get(obj, "loop").map(|v| match v {
             Value::Bool(b) => *b,
-            Value::Number(n) => n.as_i64().is_some_and(|i| i != 0),
-            _ => false,
+            v => v.as_i64().is_some_and(|i| i != 0),
         });
         let direction = field_i64(obj, "direction").and_then(|d| match d {
             1 => Some(1i8),
@@ -108,12 +107,12 @@ pub(super) fn parse_manifest(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let themes = parse_id_list(root.get("themes"));
-    let state_machines = parse_id_list(root.get("stateMachines"));
+    let themes = parse_id_list(obj_get(root, "themes"));
+    let state_machines = parse_id_list(obj_get(root, "stateMachines"));
 
-    let version_is_v2 = match root.get("version") {
+    let version_is_v2 = match obj_get(root, "version") {
         Some(Value::String(s)) => s.trim().starts_with('2'),
-        Some(Value::Number(n)) => n.as_u64() == Some(2) || n.as_f64().is_some_and(|v| v >= 2.0),
+        Some(v) if v.is_number() => v.as_u64() == Some(2) || v.as_f64().is_some_and(|n| n >= 2.0),
         _ => false,
     };
     let layout_is_v2 = entries.order.iter().any(|p| p.starts_with("a/"));

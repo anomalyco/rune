@@ -25,7 +25,7 @@ use std::cell::Cell;
 use crate::HashMap;
 
 #[cfg(feature = "json")]
-use serde_json::Value;
+use rune_json::{Node, Value};
 
 pub use crate::color::{ Color, hex, srgb_decode, srgb_encode };
 
@@ -117,67 +117,128 @@ fn theme_err(args: std::fmt::Arguments<'_>) -> String {
     std::fmt::format(args)
 }
 
+#[cfg(feature = "json")]
+fn build_theme<'a, P, T, N>(
+    name: Option<&'a str>,
+    blend_mode: Option<&'a str>,
+    blend_over: Option<&'a str>,
+    palette: Option<(usize, P)>,
+    tokens: (usize, T),
+    numbers: Option<(usize, N)>,
+    dark: bool,
+) -> Result<Theme, String>
+where
+    P: IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    T: IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    N: IntoIterator<Item = (&'a str, Option<f64>)>,
+{
+    let (palette_len, palette_strs) = if let Some((len, iter)) = palette {
+        let mut map = HashMap::with_capacity_and_hasher(len, Default::default());
+        for (k, opt_s) in iter {
+            if let Some(s) = opt_s {
+                map.insert(k, s);
+            } else {
+                map.remove(k);
+            }
+        }
+        (map.len(), map)
+    } else {
+        (0, HashMap::default())
+    };
+    let resolve = |val: &str| -> Result<Color, String> {
+        if let Some(c) = hex(val) {
+            return Ok(c);
+        }
+        let p = palette_strs
+            .get(val)
+            .copied()
+            .ok_or_else(|| theme_err(format_args!("theme: unknown colour {val:?}")))?;
+        hex(p).ok_or_else(|| theme_err(format_args!("theme: bad hex {p:?} for {val:?}")))
+    };
+    let (tokens_len, tokens_iter) = tokens;
+    let mut colors = HashMap::with_capacity_and_hasher(tokens_len + palette_len, Default::default());
+    for (&k, &s) in &palette_strs {
+        if let Some(c) = hex(s) {
+            colors.insert(k.to_owned(), c);
+        }
+    }
+    for (k, opt_s) in tokens_iter {
+        let Some(s) = opt_s else { continue };
+        colors.insert(
+            k.to_owned(),
+            resolve(s).map_err(|mut e| {
+                e.push_str(" (token ");
+                e.push_str(k);
+                e.push(')');
+                e
+            })?,
+        );
+    }
+    let blend_bg = if blend_mode == Some("srgb") {
+        colors.get(blend_over.unwrap_or("")).copied()
+    } else {
+        None
+    };
+    let numbers = if let Some((len, iter)) = numbers {
+        let mut map = HashMap::with_capacity_and_hasher(len, Default::default());
+        for (k, opt_f) in iter {
+            if let Some(f) = opt_f {
+                map.insert(k.to_owned(), f as f32);
+            }
+        }
+        map
+    } else {
+        HashMap::default()
+    };
+    let name = name.unwrap_or("theme").to_owned();
+    Ok(Theme { name, dark, blend_bg, colors, numbers })
+}
+
 impl Theme {
     #[cfg(feature = "json")]
     pub fn from_json(src: &str, dark: bool) -> Result<Theme, String> {
-        Theme::from_value(&serde_json::from_str(src).map_err(|e| theme_err(format_args!("theme: {e}")))?, dark)
+        let doc = rune_json::parse(src).map_err(|e| theme_err(format_args!("theme: {e}")))?;
+        let v = doc.root();
+        let mode = if dark { "dark" } else { "light" };
+        let tokens = v
+            .get(mode)
+            .and_then(|t| Some((t.len(), t.iter_object()?)))
+            .ok_or_else(|| ["theme: no \"", mode, "\" section"].concat())?;
+        let palette = v.get("palette").and_then(|p| Some((p.len(), p.iter_object()?)));
+        let numbers = v.get("numbers").and_then(|n| Some((n.len(), n.iter_object()?)));
+        let blend = v.get("blend");
+        build_theme(
+            v.get("name").and_then(Node::as_str),
+            blend.and_then(|b| b.get("mode")).and_then(Node::as_str),
+            blend.and_then(|b| b.get("over")).and_then(Node::as_str),
+            palette.map(|(len, it)| (len, it.map(|(k, val)| (k, val.as_str())))),
+            (tokens.0, tokens.1.map(|(k, val)| (k, val.as_str()))),
+            numbers.map(|(len, it)| (len, it.map(|(k, val)| (k, val.as_f64())))),
+            dark,
+        )
     }
 
     /// [`Theme::from_json`] from the document already parsed, for a caller that reads more of it
     /// or builds both appearances from one parse.
     #[cfg(feature = "json")]
     pub fn from_value(v: &Value, dark: bool) -> Result<Theme, String> {
-        let palette = v.get("palette").and_then(Value::as_object);
         let mode = if dark { "dark" } else { "light" };
-        let tokens = v.get(mode).and_then(Value::as_object).ok_or_else(|| ["theme: no \"", mode, "\" section"].concat())?;
-        let resolve = |val: &str| -> Result<Color, String> {
-            if let Some(c) = hex(val) {
-                return Ok(c);
-            }
-            let p = palette.and_then(|p| p.get(val)).and_then(Value::as_str).ok_or_else(|| theme_err(format_args!("theme: unknown colour {val:?}")))?;
-            hex(p).ok_or_else(|| theme_err(format_args!("theme: bad hex {p:?} for {val:?}")))
-        };
-        let mut colors = HashMap::with_capacity_and_hasher(
-            tokens.len() + palette.map_or(0, serde_json::Map::len),
-            Default::default(),
-        );
-        for (k, val) in tokens {
-            let Some(s) = val.as_str() else { continue };
-            colors.insert(k.clone(), resolve(s).map_err(|mut e| {
-                e.push_str(" (token ");
-                e.push_str(k);
-                e.push(')');
-                e
-            })?);
-        }
-        if let Some(p) = palette {
-            for (k, val) in p {
-                if !colors.contains_key(k)
-                    && let Some(c) = val.as_str().and_then(hex)
-                {
-                    colors.insert(k.clone(), c);
-                }
-            }
-        }
+        let tokens = v
+            .get(mode)
+            .and_then(Value::as_object)
+            .ok_or_else(|| ["theme: no \"", mode, "\" section"].concat())?;
+        let palette = v.get("palette").and_then(Value::as_object);
+        let numbers = v.get("numbers").and_then(Value::as_object);
         let blend = v.get("blend");
-        let mut blend_bg = None;
-        if blend.and_then(|b| b.get("mode")).and_then(Value::as_str) == Some("srgb") {
-            let over = blend.and_then(|b| b.get("over")).and_then(Value::as_str).unwrap_or("");
-            blend_bg = colors.get(over).copied();
-        }
-        let numbers = if let Some(n) = v.get("numbers").and_then(Value::as_object) {
-            let mut map = HashMap::with_capacity_and_hasher(n.len(), Default::default());
-            for (k, val) in n {
-                if let Some(f) = val.as_f64() {
-                    map.insert(k.clone(), f as f32);
-                }
-            }
-            map
-        } else {
-            HashMap::default()
-        };
-        let name = v.get("name").and_then(Value::as_str).unwrap_or("theme").to_owned();
-        Ok(Theme { name, dark, blend_bg, colors, numbers })
+        build_theme(
+            v.get("name").and_then(Value::as_str),
+            blend.and_then(|b| b.get("mode")).and_then(Value::as_str),
+            blend.and_then(|b| b.get("over")).and_then(Value::as_str),
+            palette.map(|p| (p.len(), p.iter().map(|(k, val)| (k.as_str(), val.as_str())))),
+            (tokens.len(), tokens.iter().map(|(k, val)| (k.as_str(), val.as_str()))),
+            numbers.map(|n| (n.len(), n.iter().map(|(k, val)| (k.as_str(), val.as_f64())))),
+            dark,
+        )
     }
 
     /// A colour token as the theme authors it, never re-solved for the blend mode, or None.
@@ -250,5 +311,29 @@ mod tests {
         let want = srgb_decode((a * 255.0 + (1.0 - a) * 22.0) / 255.0);
         let got = c.a * c.r + (1.0 - c.a) * bg.r;
         assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn from_json_matches_from_value() {
+        let src = r##"{
+            "name": "Demo",
+            "blend": { "mode": "srgb", "over": "bg" },
+            "palette": { "ink": "#111111", "ink": "#222222", "bad": "nope" },
+            "dark": { "bg": "ink", "fg": "#ffffff", "ignored": 12 },
+            "numbers": { "radius": 8 }
+        }"##;
+        let from_str = Theme::from_json(src, true).expect("parse from str");
+        let parsed = rune_json::parse_owned(src).expect("parse owned");
+        let from_val = Theme::from_value(&parsed, true).expect("parse from value");
+        assert_eq!(from_str.name, "Demo");
+        assert_eq!(from_str.name, from_val.name);
+        assert_eq!(from_str.authored("bg"), hex("#222222"));
+        assert_eq!(from_str.authored("bg"), from_val.authored("bg"));
+        assert_eq!(from_str.authored("fg"), hex("#ffffff"));
+        assert_eq!(from_str.num("radius"), 8.0);
+        assert_eq!(from_str.num("radius"), from_val.num("radius"));
+        assert_eq!(from_str.authored("bad"), None);
+        assert!(Theme::from_json(src, false).is_err());
     }
 }

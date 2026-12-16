@@ -3,7 +3,7 @@
 
 use std::f32::consts::PI;
 
-use serde_json::{Map, Value};
+use rune_json::Value;
 
 use crate::color::{Color, srgb_decode};
 use crate::shape::Gradient as ShapeGradient;
@@ -13,7 +13,7 @@ use super::anim::{
     parse_scalar_track, parse_vec2_track,
 };
 use super::limits::LottieError;
-use super::parse::{field_f64, field_i64, field_obj, val_f32};
+use super::parse::{JsonObj, field_f64, field_i64, field_obj, obj_get, val_f32};
 use super::super::track::{Track, TrackEasing, TrackKey, VectorLerp};
 use super::super::transform::Transform2D;
 
@@ -107,13 +107,13 @@ fn build_shape_gradient(
 /// Decodes a Bodymovin gradient fill (`gf`) or gradient stroke (`gs`) object into
 /// `Track<ShapeGradient>`.
 pub(super) fn parse_gradient_track(
-    item: &Map<String, Value>,
+    item: &JsonObj,
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Track<ShapeGradient>, LottieError> {
     let is_radial = field_i64(item, "t").unwrap_or(1) == 2;
-    let start_track = parse_vec2_track(item.get("s"), [0.0, 0.0], 1.0, time, ctx)?;
-    let end_track = parse_vec2_track(item.get("e"), [100.0, 0.0], 1.0, time, ctx)?;
+    let start_track = parse_vec2_track(obj_get(item, "s"), [0.0, 0.0], 1.0, time, ctx)?;
+    let end_track = parse_vec2_track(obj_get(item, "e"), [100.0, 0.0], 1.0, time, ctx)?;
 
     let Some(g_obj) = field_obj(item, "g") else {
         return Ok(Track::constant(ShapeGradient::linear([0.0, 0.0], [1.0, 0.0], [])));
@@ -123,7 +123,7 @@ pub(super) fn parse_gradient_track(
         return Ok(Track::constant(ShapeGradient::linear([0.0, 0.0], [1.0, 0.0], [])));
     };
     check_expression(k_prop, ctx);
-    let Some(k_val) = k_prop.get("k") else {
+    let Some(k_val) = obj_get(k_prop, "k") else {
         return Ok(Track::constant(ShapeGradient::linear([0.0, 0.0], [1.0, 0.0], [])));
     };
 
@@ -147,11 +147,11 @@ pub(super) fn parse_gradient_track(
         for (idx, entry) in arr.iter().enumerate() {
             let Some(kf) = entry.as_object() else { continue };
             let Some(frame) = field_f64(kf, "t") else { continue };
-            let raw_arr = kf.get("s").and_then(Value::as_array).or_else(|| {
+            let raw_arr = obj_get(kf, "s").and_then(Value::as_array).or_else(|| {
                 idx.checked_sub(1)
                     .and_then(|p| arr.get(p))
                     .and_then(Value::as_object)
-                    .and_then(|p| p.get("e"))
+                    .and_then(|p| obj_get(p, "e"))
                     .and_then(Value::as_array)
             });
             let stops = match raw_arr {
@@ -370,14 +370,14 @@ pub(super) fn parse_transform(
         return Ok((Track::constant(Transform2D::IDENTITY), Track::constant(1.0)));
     };
     let deg_to_rad = PI / 180.0;
-    let anchor = parse_vec2_track(ks.get("a"), [0.0, 0.0], 1.0, time, ctx)?;
-    let position = parse_vec2_track(ks.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
-    let scale = parse_vec2_track(ks.get("s"), [100.0, 100.0], 0.01, time, ctx)?;
-    let rot_prop = ks.get("r").or_else(|| ks.get("rz"));
+    let anchor = parse_vec2_track(obj_get(ks, "a"), [0.0, 0.0], 1.0, time, ctx)?;
+    let position = parse_vec2_track(obj_get(ks, "p"), [0.0, 0.0], 1.0, time, ctx)?;
+    let scale = parse_vec2_track(obj_get(ks, "s"), [100.0, 100.0], 0.01, time, ctx)?;
+    let rot_prop = obj_get(ks, "r").or_else(|| obj_get(ks, "rz"));
     let rotate = parse_scalar_track(rot_prop, 0.0, deg_to_rad, time, ctx)?;
-    let skew = parse_scalar_track(ks.get("sk"), 0.0, deg_to_rad, time, ctx)?;
-    let skew_axis = parse_scalar_track(ks.get("sa"), 0.0, deg_to_rad, time, ctx)?;
-    let opacity = parse_scalar_track(ks.get("o"), 100.0, 0.01, time, ctx)?;
+    let skew = parse_scalar_track(obj_get(ks, "sk"), 0.0, deg_to_rad, time, ctx)?;
+    let skew_axis = parse_scalar_track(obj_get(ks, "sa"), 0.0, deg_to_rad, time, ctx)?;
+    let opacity = parse_scalar_track(obj_get(ks, "o"), 100.0, 0.01, time, ctx)?;
 
     let a_c = anchor.is_constant();
     let p_c = position.is_constant();

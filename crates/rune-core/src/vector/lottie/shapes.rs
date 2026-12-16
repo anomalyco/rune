@@ -3,7 +3,7 @@
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use serde_json::{Map, Value};
+use rune_json::Value;
 
 use crate::color::Color;
 use crate::shape::{
@@ -17,7 +17,7 @@ use super::anim::{
 use super::compose::{gradient_heap_stop_units, parse_gradient_track};
 use super::limits::{LottieError, LottieWarningKind};
 use super::lower::find_group_transform;
-use super::parse::{field_array, field_bool, field_f32, field_i64, field_str};
+use super::parse::{JsonObj, field_array, field_bool, field_f32, field_i64, field_str, obj_get};
 use super::super::item::VectorShape;
 use super::super::morph::{MorphPath, ellipse_path, regular_polygon_path, star_path};
 use super::super::scene::{MAX_GROUP_DEPTH, VectorGroup, VectorNode};
@@ -117,13 +117,13 @@ enum ShapeGeom {
 }
 
 fn parse_trim(
-    item: &Map<String, Value>,
+    item: &JsonObj,
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<TrimSpec, LottieError> {
-    let raw_s = parse_scalar_track(item.get("s"), 0.0, 0.01, time, ctx)?;
-    let raw_e = parse_scalar_track(item.get("e"), 100.0, 0.01, time, ctx)?;
-    let offset = parse_scalar_track(item.get("o"), 0.0, 1.0 / 360.0, time, ctx)?;
+    let raw_s = parse_scalar_track(obj_get(item, "s"), 0.0, 0.01, time, ctx)?;
+    let raw_e = parse_scalar_track(obj_get(item, "e"), 100.0, 0.01, time, ctx)?;
+    let offset = parse_scalar_track(obj_get(item, "o"), 0.0, 1.0 / 360.0, time, ctx)?;
 
     // Normalize start > end (Lottie permits reversed trim bounds) into start <= end.
     if raw_s.is_constant() && raw_e.is_constant() {
@@ -181,7 +181,7 @@ pub(super) fn lower_shape_items(
 
     let mut group_trim: Option<TrimSpec> = inherited_trim.cloned();
     let mut round_radius: Option<Track<f32>> = None;
-    let mut repeater: Option<&Map<String, Value>> = None;
+    let mut repeater: Option<&JsonObj> = None;
     let mut geoms: Vec<(usize, ShapeGeom, bool)> = Vec::new();
 
     for (idx, iv) in items.iter().enumerate() {
@@ -195,7 +195,7 @@ pub(super) fn lower_shape_items(
                 ctx.count_shape()?;
                 let rev = field_i64(item, "d").unwrap_or(1) == 3;
                 let before_verts = ctx.vertices_seen;
-                let track = parse_path_track(item.get("ks"), rev, time, ctx)?;
+                let track = parse_path_track(obj_get(item, "ks"), rev, time, ctx)?;
                 let charged = ctx.vertices_seen.saturating_sub(before_verts);
                 geoms.push((
                     idx,
@@ -205,15 +205,15 @@ pub(super) fn lower_shape_items(
             }
             "rc" => {
                 ctx.count_shape()?;
-                let center = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
-                let size = parse_vec2_track(item.get("s"), [0.0, 0.0], 1.0, time, ctx)?;
-                let radius = parse_scalar_track(item.get("r"), 0.0, 1.0, time, ctx)?;
+                let center = parse_vec2_track(obj_get(item, "p"), [0.0, 0.0], 1.0, time, ctx)?;
+                let size = parse_vec2_track(obj_get(item, "s"), [0.0, 0.0], 1.0, time, ctx)?;
+                let radius = parse_scalar_track(obj_get(item, "r"), 0.0, 1.0, time, ctx)?;
                 geoms.push((idx, ShapeGeom::Rect { center, size, radius }, false));
             }
             "el" => {
                 ctx.count_shape()?;
-                let center = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
-                let radius = parse_vec2_track(item.get("s"), [0.0, 0.0], 0.5, time, ctx)?;
+                let center = parse_vec2_track(obj_get(item, "p"), [0.0, 0.0], 1.0, time, ctx)?;
+                let radius = parse_vec2_track(obj_get(item, "s"), [0.0, 0.0], 0.5, time, ctx)?;
                 // Bake constant center directly into the flattened path so gradient coordinates
                 // remain group-local on the emitted `VectorShape` (identity local transform).
                 // Like `ShapeGeom::Ellipse`, `d` is ignored so static and animated ellipses match.
@@ -230,11 +230,11 @@ pub(super) fn lower_shape_items(
             "sr" => {
                 ctx.count_shape()?;
                 let is_star = field_i64(item, "sy").unwrap_or(1) == 1;
-                let pts_t = parse_scalar_track(item.get("pt"), 5.0, 1.0, time, ctx)?;
-                let or_t = parse_scalar_track(item.get("or"), 20.0, 1.0, time, ctx)?;
-                let ir_t = parse_scalar_track(item.get("ir"), 10.0, 1.0, time, ctx)?;
-                let center = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
-                let rotate = parse_scalar_track(item.get("r"), 0.0, PI / 180.0, time, ctx)?;
+                let pts_t = parse_scalar_track(obj_get(item, "pt"), 5.0, 1.0, time, ctx)?;
+                let or_t = parse_scalar_track(obj_get(item, "or"), 20.0, 1.0, time, ctx)?;
+                let ir_t = parse_scalar_track(obj_get(item, "ir"), 10.0, 1.0, time, ctx)?;
+                let center = parse_vec2_track(obj_get(item, "p"), [0.0, 0.0], 1.0, time, ctx)?;
+                let rotate = parse_scalar_track(obj_get(item, "r"), 0.0, PI / 180.0, time, ctx)?;
                 // `VectorGeometry` has no animated polystar variant: `pt`/`or`/`ir` are sampled
                 // at `t = 0.0` (and `os`/`is` ignored), while `p` and `r` animate via transform.
                 let count = (pts_t.sample(0.0).round() as isize).clamp(3, 256) as usize;
@@ -263,7 +263,7 @@ pub(super) fn lower_shape_items(
                 group_trim = Some(parse_trim(item, time, ctx)?);
             }
             "rd" => {
-                round_radius = Some(parse_scalar_track(item.get("r"), 0.0, 1.0, time, ctx)?);
+                round_radius = Some(parse_scalar_track(obj_get(item, "r"), 0.0, 1.0, time, ctx)?);
             }
             "rp" => {
                 repeater = Some(item);
@@ -335,8 +335,8 @@ pub(super) fn lower_shape_items(
                 }
             }
             "fl" => {
-                let color = parse_color_track(item.get("c"), Color::WHITE, time, ctx)?;
-                let opacity = parse_scalar_track(item.get("o"), 100.0, 0.01, time, ctx)?;
+                let color = parse_color_track(obj_get(item, "c"), Color::WHITE, time, ctx)?;
+                let opacity = parse_scalar_track(obj_get(item, "o"), 100.0, 0.01, time, ctx)?;
                 let rule = if field_i64(item, "r").unwrap_or(1) == 2 {
                     FillRule::EvenOdd
                 } else {
@@ -347,7 +347,7 @@ pub(super) fn lower_shape_items(
             }
             "gf" => {
                 let grad = parse_gradient_track(item, time, ctx)?;
-                let opacity = parse_scalar_track(item.get("o"), 100.0, 0.01, time, ctx)?;
+                let opacity = parse_scalar_track(obj_get(item, "o"), 100.0, 0.01, time, ctx)?;
                 let rule = if field_i64(item, "r").unwrap_or(1) == 2 {
                     FillRule::EvenOdd
                 } else {
@@ -378,7 +378,7 @@ pub(super) fn lower_shape_items(
 }
 
 fn parse_stroke(
-    item: &Map<String, Value>,
+    item: &JsonObj,
     is_gradient: bool,
     trim: Option<&TrimSpec>,
     time: TimeMap,
@@ -396,10 +396,10 @@ fn parse_stroke(
             Track::try_from_keys(keys).unwrap_or_else(|| Track::constant(Color::WHITE))
         }
     } else {
-        parse_color_track(item.get("c"), Color::WHITE, time, ctx)?
+        parse_color_track(obj_get(item, "c"), Color::WHITE, time, ctx)?
     };
-    let width = parse_scalar_track(item.get("w"), 1.0, 1.0, time, ctx)?;
-    let opacity = parse_scalar_track(item.get("o"), 100.0, 0.01, time, ctx)?;
+    let width = parse_scalar_track(obj_get(item, "w"), 1.0, 1.0, time, ctx)?;
+    let opacity = parse_scalar_track(obj_get(item, "o"), 100.0, 0.01, time, ctx)?;
     let cap = match field_i64(item, "lc").unwrap_or(2) {
         1 => LineCap::Butt,
         3 => LineCap::Square,
@@ -426,10 +426,10 @@ fn parse_stroke(
             let Some(dobj) = dv.as_object() else { continue };
             match field_str(dobj, "n").unwrap_or("") {
                 "o" => {
-                    dash_offset = Some(parse_scalar_track(dobj.get("v"), 0.0, 1.0, time, ctx)?);
+                    dash_offset = Some(parse_scalar_track(obj_get(dobj, "v"), 0.0, 1.0, time, ctx)?);
                 }
                 "d" | "g" => {
-                    let v = parse_scalar_track(dobj.get("v"), 0.0, 1.0, time, ctx)?;
+                    let v = parse_scalar_track(obj_get(dobj, "v"), 0.0, 1.0, time, ctx)?;
                     if dash_array.len() < MAX_DASH_ARRAY_LEN {
                         dash_array.push(v.sample(0.0).max(0.0));
                     }
