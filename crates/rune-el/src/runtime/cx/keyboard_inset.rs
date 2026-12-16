@@ -1,8 +1,6 @@
 //! Animated software-keyboard inset transitions and scroll-driven interactive keyboard dismissal.
 
-use rune_motion::{Easing, NodeId};
-
-use crate::el::KeyboardDismissMode;
+use rune_motion::Easing;
 
 /// Default UIKit keyboard show/hide animation duration in seconds.
 #[doc(hidden)] pub const DEFAULT_KEYBOARD_ANIM_SECS: f32 = 0.25;
@@ -10,7 +8,7 @@ use crate::el::KeyboardDismissMode;
 /// pin the display link indefinitely.
 #[doc(hidden)] pub const MAX_KEYBOARD_ANIM_SECS: f32 = 5.0;
 /// Downward touch velocity (view points per second) above which releasing an engaged
-/// [`KeyboardDismissMode::Interactive`] drag commits dismissal even above the midpoint.
+/// [`KeyboardDismissMode::Interactive`](crate::el::KeyboardDismissMode::Interactive) drag commits dismissal even above the midpoint.
 #[doc(hidden)] pub const INTERACTIVE_DISMISS_VELOCITY_PTS_PER_SEC: f32 = 300.0;
 
 /// Timing curve for an animated software-keyboard inset transition.
@@ -137,7 +135,7 @@ impl KeyboardInsetAnim {
 }
 
 /// Tracks the live animated `keyboard_inset`, its settled `target`, any active UIKit-curve
-/// transition, and any in-progress [`KeyboardDismissMode::Interactive`] scroll drag.
+/// transition, and any in-progress [`KeyboardDismissMode::Interactive`](crate::el::KeyboardDismissMode::Interactive) scroll drag.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[doc(hidden)] pub struct KeyboardInsetTracker {
     current: f32,

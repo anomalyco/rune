@@ -26,12 +26,12 @@
 //! - **Other platforms** (web, iOS, Android): `url_scheme_status` reports `can_claim: false` and
 //!   `handler: None`; claiming, registering, and restoring return [`UrlSchemeError::Unsupported`].
 
-use std::fmt;
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+#[cfg(all(feature = "desktop-shell", test))]
+use std::task::Waker;
+use std::task::{Context, Poll};
 
 #[cfg(all(feature = "desktop-shell", any(test, target_os = "linux")))]
 pub(crate) mod linux;
@@ -49,7 +49,9 @@ mod tests;
 pub use token::UrlSchemeRestoreToken;
 
 pub use rune_el::open_url::scheme::{UrlSchemeError, UrlSchemeHandler, UrlSchemeRestore, UrlSchemeStatus};
-pub(crate) use rune_el::open_url::scheme::{Reply, Request, Slot, check, is_scheme, MAX_LEN, poll_slot};
+#[cfg(all(feature = "desktop-shell", test))]
+pub(crate) use rune_el::open_url::scheme::MAX_LEN;
+pub(crate) use rune_el::open_url::scheme::{Reply, Request, Slot, check, is_scheme, poll_slot};
 
 /// Holds a queued request inside an `AppHandle::update_if` closure; answers `Failed` if the
 /// update is dropped without running.

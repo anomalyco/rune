@@ -69,15 +69,6 @@ fn paint_inline_icon_impl(
     paint.inline(icon, px, drawn, at, fg, rate, playback, scope_id);
 }
 
-/// Registers the SVG icon subsystem hooks on first icon construction.
-#[inline]
-pub(crate) fn register_icon() {
-    if ICON_HOOK.get().is_some() {
-        return;
-    }
-    register_icon_cold();
-}
-
 #[cold]
 #[inline(never)]
 fn register_icon_cold() {

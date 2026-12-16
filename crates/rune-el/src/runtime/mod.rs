@@ -102,5 +102,4 @@ pub mod rest {
     pub use rune_core::rest_hooks::{hash_usable_cap, register_thread_rest_hook, register_thread_trim_hook};
 }
 use crate::color::Color;
-use crate::el::El;
 use std::rc::Rc;

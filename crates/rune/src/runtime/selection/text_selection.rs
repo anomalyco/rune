@@ -1,6 +1,4 @@
-use std::ops::Range;
 use std::rc::Rc;
-use super::*;
 pub use rune_el::runtime::text_selection::*;
 
 /// The commit, the selection's ends and whether a press is making it: what a selection read

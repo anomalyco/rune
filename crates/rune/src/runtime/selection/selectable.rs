@@ -42,7 +42,6 @@ mod runs;
 mod units;
 pub(in crate::runtime) use bands::{group_bands, pick_band_text};
 pub(crate) use copy_join::CopyJoin;
-pub(crate) use selection_toolbar::OnPress;
 pub(crate) use text_selection::LazyVirtualSelection;
 pub(in crate::runtime) use text_selection::{Heard, Snapshot};
 pub use text_selection::{

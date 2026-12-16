@@ -1,5 +1,9 @@
 pub use rune_el::haptics::{Haptic, HapticOutcome, ImpactStrength};
-pub(crate) use rune_el::haptics::{COOLDOWN_SECS, CooldownEffect, CooldownEvent, CooldownState, Haptics, MAX_PENDING, step_cooldown};
+pub(crate) use rune_el::haptics::Haptics;
+#[cfg(test)]
+pub(crate) use rune_el::haptics::{
+    CooldownEffect, CooldownEvent, CooldownState, MAX_PENDING, step_cooldown,
+};
 
 /// Drains pending haptics for a desktop, overlay or web host. When `play` is true on a live
 /// macOS window/overlay (`rt.host.open_urls_natively`), performs them via

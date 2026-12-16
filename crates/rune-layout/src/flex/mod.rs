@@ -59,7 +59,7 @@ pub(super) enum BaseWait {
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum FlexStep {
+enum FlexStep {
     Cull(cull::CullResumeState),
     FastRow(fast_row::FastRowResumeState),
     FastCol(fast_col::FastColResumeState),
@@ -127,7 +127,7 @@ pub(crate) struct FlexResumeState {
     pub(super) item_end: u32,
     pub(super) line_base: u32,
     pub(super) line_end: u32,
-    pub(super) step: FlexStep,
+    step: FlexStep,
 }
 
 #[inline]

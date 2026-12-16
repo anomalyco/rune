@@ -1,8 +1,8 @@
 //! Non-blocking frame pixel readback for screenshots and live color sampling:
-//! [`Tx::capture_frame`], [`Tx::capture_frame_rect`], [`Tx::capture_frame_linear`], and
-//! [`Tx::capture_frame_rect_linear`].
+//! [`Tx::capture_frame`](crate::Tx::capture_frame), [`Tx::capture_frame_rect`](crate::Tx::capture_frame_rect), [`Tx::capture_frame_linear`](crate::Tx::capture_frame_linear), and
+//! [`Tx::capture_frame_rect_linear`](crate::Tx::capture_frame_rect_linear).
 //!
-//! A handler or [`AppHandle::update`](crate::AppHandle::update) queues a capture on [`Tx`]. The
+//! A handler or [`AppHandle::update`](crate::AppHandle::update) queues a capture on [`crate::Tx`]. The
 //! next rendered frame copies its pixels (either from the presented GPU surface / straight-alpha
 //! composition texture via a staged `COPY_SRC` readback, or from the CPU painter's buffer) and
 //! delivers straight sRGB RGBA8 [`FramePixels`] or straight linear extended-sRGB
@@ -10,11 +10,9 @@
 
 mod decode;
 
-use std::cell::Cell;
-use std::fmt;
-use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 
+#[cfg(test)]
 use crate::Tx;
 use crate::runtime::Waker;
 

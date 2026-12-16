@@ -1,5 +1,4 @@
 use std::ops::Deref;
-use std::rc::Rc;
 use crate::el::TextSpec;
 mod pool;
 use pool::{alloc_extra_box, recycle_extra_box};

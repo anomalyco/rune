@@ -13,7 +13,8 @@ mod drag;
 use super::*;
 use super::selectable::virtual_selection::EndRef;
 use crate::runtime::turn::Turn;
-pub(crate) use cx_tx::{TOUCH_SELECTION, TouchHandleOp, touch_selection_moved};
+#[cfg(test)]
+pub(crate) use cx_tx::{TouchHandleOp, touch_selection_moved};
 pub(in crate::runtime) use drag::HandleDrag;
 
 pub use rune_el::runtime::touch_ui::{TouchHandleAnchor, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot};

@@ -1,4 +1,4 @@
-//! Native pop-up and context menus. A handler asks with [`Tx::popup_menu`]; once the handler's
+//! Native pop-up and context menus. A handler asks with [`Tx::popup_menu`](crate::Tx::popup_menu); once the handler's
 //! frame is done the window opens the menu, and the callback runs with the picked item's id, or
 //! `None` when the menu is dismissed. The answer goes through the same path as
 //! [`Runtime::update`], so it commits on the next frame.
@@ -25,8 +25,7 @@ use winit::window::Window;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::runtime::Waker;
 #[cfg(test)]
-use crate::{Runtime, Shortcut};
-use crate::{PointerPress, Tx};
+use crate::{PointerPress, Runtime, Shortcut, Tx};
 
 pub(crate) use rune_el::popup_menu::field;
 pub(crate) use rune_el::popup_menu::menu;
@@ -85,7 +84,7 @@ mod host {
 }
 
 /// Whether this platform shows native pop-up menus (macOS and Windows). Where it doesn't,
-/// [`Tx::popup_menu`] calls back with `None` straight away, so an app can draw its own menu
+/// [`Tx::popup_menu`](crate::Tx::popup_menu) calls back with `None` straight away, so an app can draw its own menu
 /// instead.
 pub fn popup_menu_supported() -> bool { host::SUPPORTED }
 
@@ -156,7 +155,7 @@ pub(crate) fn start(turn: Waker) {
 }
 
 pub use rune_el::popup_menu::{PopupAnchor, PopupMenuError};
-pub(crate) use rune_el::popup_menu::{Call, PickFn, Request};
+pub(crate) use rune_el::popup_menu::Request;
 
 pub(crate) use rune_el::popup_menu::Show;
 

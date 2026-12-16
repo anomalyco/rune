@@ -20,7 +20,7 @@ use crate::runtime::RuntimeCore;
 pub(crate) use order::{OrderStep, TreeOrder};
 #[path = "pins.rs"]
 pub(crate) mod pins;
-pub(crate) use pins::{OffscreenText, PinnedSelection, Pins, PinsEvent, Scope, Source};
+pub(crate) use pins::{OffscreenText, Pins, PinsEvent, Scope, Source};
 #[cfg(test)]
 pub(crate) use row_walk::{collect_row_into_pins, collect_virtual_row_selection};
 pub(crate) use row_walk::{collect_row_into_pins_with_state, collect_virtual_row_selection_with_state};

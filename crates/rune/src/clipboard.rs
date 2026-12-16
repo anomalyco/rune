@@ -18,6 +18,7 @@ use rune_core::zeroize::Zeroizing;
 #[cfg(target_os = "linux")]
 mod primary;
 pub(crate) use rune_el::clipboard::requests;
+#[cfg(any(target_os = "linux", test))]
 pub(crate) use rune_el::clipboard::tx;
 pub(crate) mod watch;
 #[cfg(target_arch = "wasm32")]
@@ -76,8 +77,10 @@ pub use rune_transfer::clipboard::{
     SecretCopy, SecretState, WebFile, is_valid_mime, sanitize_html,
 };
 pub(crate) use rune_transfer::clipboard::{
-    CopyReply, Forms, Purpose, Reply, Request, Route, is_plain_text_mime, valid_image_size,
+    CopyReply, Forms, Purpose, Reply, Request, Route, is_plain_text_mime,
 };
+#[cfg(test)]
+pub(crate) use rune_transfer::clipboard::valid_image_size;
 #[cfg(all(
     unix,
     not(any(target_os = "macos", target_os = "ios", target_os = "android"))

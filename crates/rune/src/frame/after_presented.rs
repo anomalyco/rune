@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::rc::Rc;
 pub use rune_el::frame::after_presented::PresentedOutcome;
 pub(crate) use rune_el::frame::after_presented::{AfterPresentedFn, MAX_PENDING, MAX_WAYLAND_DISCARD_RETRIES};
 

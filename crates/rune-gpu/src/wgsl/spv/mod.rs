@@ -17,7 +17,7 @@ mod layout;
 mod matrix;
 mod texture;
 use image::{PrivConstCtx, reject_runtime_array, validate_storage_runtime_array};
-pub(crate) use image::{emit_io_var, field_binding_is_flat, resolve_ast_type, spv_builtin_id};
+pub(crate) use image::{emit_io_var, field_binding_is_flat, resolve_ast_type};
 pub(crate) use texture::{is_ast_depth_array_2d, is_ast_ms_2d, spv_sampled_scalar};
 use texture::storage_format_info;
 #[cfg(test)]

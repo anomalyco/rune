@@ -8,10 +8,10 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::sync::Arc;
 
-use super::link_menu::{ContextMenuTarget, ImageMenuTarget, build_context_menu};
+#[cfg(test)]
+use super::link_menu::ImageMenuTarget;
+use super::link_menu::{ContextMenuTarget, build_context_menu};
 use super::*;
 
 #[cfg(any(not(target_arch = "wasm32"), test))]

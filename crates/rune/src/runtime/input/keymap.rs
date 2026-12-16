@@ -5,7 +5,6 @@
 //! (`self.clock`, exposed via `poll_wake_deadline_with` -> `Runtime::wake_deadline()`) with
 //! `Attempt`-fenced state transitions in [`ChordMachine`] and zero `Instant::now` calls.
 
-use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::el::{KeymapSnapshot, KeymapTxOp};

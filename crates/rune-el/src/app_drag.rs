@@ -7,11 +7,9 @@
 //! per-move lock cost.
 
 use std::any::{Any, TypeId};
-use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::el::{El, PointerEvent, Tx};
 use crate::states::{States, StatesRef};

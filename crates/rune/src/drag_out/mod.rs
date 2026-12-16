@@ -18,7 +18,9 @@ pub use rune_transfer::drag_out::{
     DRAG_THRESHOLD, DragImage, DragItem, DragOperation, DragOperations, DragOutcome,
     MAX_CUSTOM_DATA_BYTES, MAX_CUSTOM_DATA_ENTRIES, PromisedFile,
 };
-pub(crate) use rune_transfer::drag_out::{DragEnds, DragOutStart, encode_png, past_threshold};
+pub(crate) use rune_transfer::drag_out::{DragEnds, DragOutStart, past_threshold};
+#[cfg(test)]
+pub(crate) use rune_transfer::drag_out::encode_png;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use rune_transfer::drag_out::{

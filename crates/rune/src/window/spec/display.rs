@@ -40,7 +40,7 @@ impl PlaceRequest {
 
 pub use rune_el::window::resize::{ResizeAnchor, ResizeEdge};
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(any(target_os = "ios", target_os = "android")), any(test, not(any(target_arch = "wasm32", target_os = "macos")))))]
 pub(crate) const fn resize_direction(edge: ResizeEdge) -> winit::window::ResizeDirection {
     match edge {
         ResizeEdge::North => winit::window::ResizeDirection::North,

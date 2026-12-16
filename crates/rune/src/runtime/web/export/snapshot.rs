@@ -1,10 +1,6 @@
 //! Runtime static HTML/CSS first-frame snapshot matching CLI `--html` (`[data-rune-static]`),
 //! with strict escaping, unconditional `El::secure` redaction, and safe output size bounds.
 
-use std::borrow::Cow;
-use std::fmt;
-
-use crate::el::Tx;
 use crate::runtime::RuntimeCore;
 
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]

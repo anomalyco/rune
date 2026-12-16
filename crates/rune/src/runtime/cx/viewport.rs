@@ -1,4 +1,3 @@
-use super::*;
 use crate::runtime::RuntimeCore;
 pub(crate) use rune_el::runtime::cx::viewport::*;
 
