@@ -49,10 +49,16 @@ impl Scene {
     /// Retarget the two offset lanes independently, keeping each component's velocity.
     pub fn animate_offset_axes(&mut self, id: NodeId, to: Vec2, [x, y]: [Spring; 2]) {
         let Some(i) = self.active_or_promote(id) else { return };
-        self.ensure_prop(i, prop::OFFSET);
-        let t = self.node_track(i, prop::OFFSET.id).unwrap().index_usize();
-        let v = self.store.velocity(id, prop::OFFSET).unwrap_or(Vec2::ZERO);
-        self.store.animate_axes_2(t, [to.x, to.y], [x.into(), y.into()], [v.x, v.y]);
+        let tid = match self.sync_node_track(i, prop::OFFSET) {
+            Some(tid) => tid,
+            None => {
+                self.track_set(i, prop::OFFSET, Vec2::ZERO);
+                self.node_track(i, prop::OFFSET.id).unwrap()
+            }
+        };
+        self.store.set_scene_owned(tid, true);
+        let v = self.store.sample_velocity(id, prop::OFFSET).unwrap_or(Vec2::ZERO);
+        self.store.animate_axes_2(tid.index_usize(), [to.x, to.y], [x.into(), y.into()], [v.x, v.y]);
         self.mark_dirty(i);
         self.intent(id, Intent::POSITION, x.duration.max(y.duration));
     }
@@ -191,11 +197,66 @@ impl Scene {
     }
 
     pub(super) fn has_track<T: Animatable>(&self, i: usize, p: Prop<T>) -> bool {
-        self.node_track(i, p.id).is_some()
+        self.node_track(i, p.id).is_some_and(|t| self.store.contains(t))
             || (p.id == prop::PRESENCE_OPACITY.id
                 && !self.presence_opacity_tracks.is_empty()
-                && self.presence_opacity_tracks.contains_key(&self.nodes[i].id.0))
+                && self
+                    .presence_opacity_tracks
+                    .get(&self.nodes[i].id.0)
+                    .copied()
+                    .is_some_and(|t| self.store.contains(t)))
             || self.store.has(self.nodes[i].id, p)
+    }
+
+    /// Returns the live cached [`TrackId`] for `(i, p)`, clearing any stale cache entry and
+    /// re-binding from `self.store` when the track was created directly via `store_mut()`.
+    pub(super) fn sync_node_track<T>(&mut self, i: usize, p: Prop<T>) -> Option<TrackId> {
+        if (p.id.0 as usize) < B {
+            if let Some(tid) = self.node_track(i, p.id) {
+                if self.store.contains(tid) {
+                    return Some(tid);
+                }
+                self.clear_node_track(i, p.id);
+            }
+        } else if p.id == prop::PRESENCE_OPACITY.id
+            && !self.presence_opacity_tracks.is_empty()
+            && let Some(tid) = self.presence_opacity_tracks.get(&self.nodes[i].id.0).copied()
+        {
+            if self.store.contains(tid) {
+                return Some(tid);
+            }
+            self.presence_opacity_tracks.remove(&self.nodes[i].id.0);
+        }
+        let tid = self.store.track_id(self.nodes[i].id, p)?;
+        if (p.id.0 as usize) < B {
+            self.set_node_track(i, p.id, tid);
+        } else if p.id == prop::PRESENCE_OPACITY.id {
+            self.presence_opacity_tracks.insert(self.nodes[i].id.0, tid);
+        }
+        Some(tid)
+    }
+
+    /// Binds any pre-existing live tracks for active node `i` from `self.store` into the node's
+    /// track cache and marks `i` changed according to each track's property scope.
+    pub(super) fn bind_existing_store_tracks(&mut self, i: usize) {
+        let id = self.nodes[i].id;
+        if !self.store.has_node_tracks(id) {
+            return;
+        }
+        let nodes = &mut self.nodes;
+        let hot_tracks = &mut self.hot_tracks;
+        let cold_tracks = &mut self.cold_tracks;
+        let presence_opacity_tracks = &mut self.presence_opacity_tracks;
+        let dirty_slots = &mut self.dirty_slots;
+        let dirty_all = self.dirty_all;
+        self.store.for_each_node_track(id, |p, tid| {
+            if (p.0 as usize) < B {
+                Self::set_node_track_parts(nodes, hot_tracks, cold_tracks, i, p, tid);
+            } else if p == prop::PRESENCE_OPACITY.id {
+                presence_opacity_tracks.insert(id.0, tid);
+            }
+            Self::push_changed(nodes, dirty_slots, dirty_all, i, p);
+        });
     }
 
     /// The property has no track and `value` is its base value: it shows `value` already, and

@@ -166,7 +166,8 @@ impl Scene {
         }
         self.order_dirty = true;
         self.mark_dirty(i as usize);
-        if self.store.has(id, prop::PRESENCE) {
+        self.bind_existing_store_tracks(i as usize);
+        if self.node_track(i as usize, prop::PRESENCE.id).is_some() {
             self.track_set(i as usize, prop::PRESENCE, 1.0);
         }
         i
@@ -382,6 +383,7 @@ impl Scene {
         self.index.insert(id.0, i);
         self.order_dirty = true;
         self.mark_dirty(i as usize);
+        self.bind_existing_store_tracks(i as usize);
         self.apply(i as usize, acts);
     }
 

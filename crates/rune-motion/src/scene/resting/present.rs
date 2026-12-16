@@ -75,28 +75,40 @@ impl Scene {
                 self.emit_or_traverse_resting_item(item, scale, &mut queue);
             }
         } else {
-            // Fast path 2: all maximal dirty resting roots share one parent — walk its sibling list
-            // once into one BFS queue for exact level and sibling order with zero ancestor marking.
+            // Fast path 2: all maximal dirty resting roots share one parent — sort slot indices in
+            // O(K log K) while sibling lists stay strictly increasing, or walk the sibling list
+            // once when recycled slots broke monotonicity.
             let p0 = self.resting.nodes[roots[0] as usize].parent;
             if roots.iter().all(|&r| self.resting.nodes[r as usize].parent == p0) {
-                let first = match decode_slot(p0) {
-                    None => self.resting.root_head,
-                    Some(SlotRef::Resting(pr)) => self.resting.nodes[pr].first_child,
-                    Some(SlotRef::Active(ap)) => self
-                        .resting
-                        .active_children
-                        .get(&(ap as u32))
-                        .map_or(NONE, |&(f, _)| f),
-                };
-                if queue.capacity() < roots.len() {
-                    queue.reserve(roots.len());
-                }
-                let mut c = first;
-                while c != NONE {
-                    if self.resting.nodes[c as usize].has_pending_frame() {
-                        queue.push_back(RestingBfsItem::pending_root(0, c));
+                if !self.resting.slots_reordered {
+                    roots.sort_unstable();
+                    roots.dedup();
+                    if queue.capacity() < roots.len() {
+                        queue.reserve(roots.len());
                     }
-                    c = self.resting.nodes[c as usize].next_sibling;
+                    for &r in &roots {
+                        queue.push_back(RestingBfsItem::pending_root(0, r));
+                    }
+                } else {
+                    let first = match decode_slot(p0) {
+                        None => self.resting.root_head,
+                        Some(SlotRef::Resting(pr)) => self.resting.nodes[pr].first_child,
+                        Some(SlotRef::Active(ap)) => self
+                            .resting
+                            .active_children
+                            .get(&(ap as u32))
+                            .map_or(NONE, |&(f, _)| f),
+                    };
+                    if queue.capacity() < roots.len() {
+                        queue.reserve(roots.len());
+                    }
+                    let mut c = first;
+                    while c != NONE {
+                        if self.resting.nodes[c as usize].has_pending_frame() {
+                            queue.push_back(RestingBfsItem::pending_root(0, c));
+                        }
+                        c = self.resting.nodes[c as usize].next_sibling;
+                    }
                 }
                 while let Some(item) = queue.pop_front() {
                     self.emit_or_traverse_resting_item(item, scale, &mut queue);
@@ -351,7 +363,7 @@ impl Scene {
         resting_queue: &mut VecDeque<RestingBfsItem>,
     ) {
         let Some((prev_pose, needs_promote)) =
-            self.present_node_capture_resting(i, scale, reduced, own, parent_dirty, true)
+            self.present_node_capture_resting(i, scale, reduced, own, parent_dirty, cascades, true)
         else {
             return;
         };
@@ -364,7 +376,7 @@ impl Scene {
                 return;
             };
             let ar = &self.rests[i];
-            let anc_intent = self.nodes[i].last.parent_intent_bits();
+            let anc_intent = self.nodes[i].last.cascaded_intent_bits();
             let mut ch = first;
             while ch != NONE {
                 resting_queue.push_back(RestingBfsItem {
@@ -454,14 +466,19 @@ impl Scene {
     ) {
         queue.clear();
         active_seeds.clear();
-        let mut has_active_parents = false;
+        let mut touched_active = core::mem::take(&mut self.resting.touched_active_parents);
+        touched_active.clear();
+        let mut has_resting_roots = false;
         for &r in roots {
             let mut cur = self.resting.nodes[r as usize].parent;
             loop {
                 match decode_slot(cur) {
-                    None => break,
-                    Some(SlotRef::Active(_)) => {
-                        has_active_parents = true;
+                    None => {
+                        has_resting_roots = true;
+                        break;
+                    }
+                    Some(SlotRef::Active(ap)) => {
+                        touched_active.push(ap as u32);
                         break;
                     }
                     Some(SlotRef::Resting(pr)) => {
@@ -474,16 +491,20 @@ impl Scene {
                 }
             }
         }
-        let mut r = self.resting.root_head;
-        while r != NONE {
-            let rn = &self.resting.nodes[r as usize];
-            if rn.has_pending_frame() || rn.has_subtree_pending() {
-                queue.push_back(RestingBfsItem::pending_root(0, r));
+        if has_resting_roots {
+            let mut r = self.resting.root_head;
+            while r != NONE {
+                let rn = &self.resting.nodes[r as usize];
+                if rn.has_pending_frame() || rn.has_subtree_pending() {
+                    queue.push_back(RestingBfsItem::pending_root(0, r));
+                }
+                r = rn.next_sibling;
             }
-            r = rn.next_sibling;
         }
-        if has_active_parents && !self.resting.active_children.is_empty() {
-            for &ap in &self.order {
+        if !touched_active.is_empty() && !self.resting.active_children.is_empty() {
+            touched_active.sort_unstable_by_key(|&ap| self.order_pos[ap as usize]);
+            touched_active.dedup();
+            for &ap in &touched_active {
                 if let Some(&(first, _)) = self.resting.active_children.get(&ap) {
                     let mut c = first;
                     let mut d_opt: Option<u32> = None;
@@ -498,6 +519,8 @@ impl Scene {
                 }
             }
         }
+        touched_active.clear();
+        self.resting.touched_active_parents = touched_active;
     }
 
     fn emit_or_traverse_resting_item(
@@ -542,7 +565,7 @@ impl Scene {
                                 ar.origin_x,
                                 ar.origin_y,
                                 false,
-                                an.last.parent_intent_bits(),
+                                0,
                                 true,
                             )
                         }
@@ -555,7 +578,7 @@ impl Scene {
                                 pose.origin_x64,
                                 pose.origin_y64,
                                 false,
-                                pose.anc_parent_intent,
+                                0,
                                 true,
                             )
                         } else {

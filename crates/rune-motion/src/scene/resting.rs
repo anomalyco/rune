@@ -182,11 +182,15 @@ pub(super) struct RestingStore {
     /// Reusable `(depth, active_slot, had_pending)` queue for promoted resting children during
     /// mixed active/resting BFS presentation.
     pub(super) promoted_active: VecDeque<(u32, usize, bool)>,
+    /// Reusable active-parent slot buffer for `seed_marked_resting_bfs`.
+    pub(super) touched_active_parents: Vec<u32>,
     pub(super) live: usize,
     /// Non-zero epoch stamped on newly inserted resting nodes; bumped in O(1) on `frame()` /
     /// `present()` whenever `has_unpresented` is set.
     pub(super) current_epoch: u16,
     pub(super) has_unpresented: bool,
+    /// True once a recycled slot linked out of increasing order inside any resting sibling list.
+    pub(super) slots_reordered: bool,
 }
 
 impl RestingStore {
@@ -204,9 +208,11 @@ impl RestingStore {
             pending_roots: Vec::new(),
             active_seeds: Vec::new(),
             promoted_active: VecDeque::new(),
+            touched_active_parents: Vec::new(),
             live: 0,
             current_epoch: 1,
             has_unpresented: false,
+            slots_reordered: false,
         }
     }
 
@@ -303,6 +309,9 @@ impl RestingStore {
         if self.promoted_active.capacity() > 0 {
             self.promoted_active = VecDeque::new();
         }
+        if self.touched_active_parents.capacity() > 0 {
+            self.touched_active_parents = Vec::new();
+        }
     }
 
     pub(super) fn estimated_bytes(&self) -> usize {
@@ -341,6 +350,7 @@ impl RestingStore {
                     .capacity()
                     .saturating_mul(size_of::<(u32, usize, bool)>()),
             )
+            .saturating_add(self.touched_active_parents.capacity().saturating_mul(size_of::<u32>()))
     }
 }
 
@@ -353,7 +363,7 @@ pub(super) struct PrevActivePose {
     pub(super) origin_y: f64,
     pub(super) rest_x: f64,
     pub(super) rest_y: f64,
-    pub(super) moving: bool,
+    pub(super) origin_moving: bool,
     pub(super) parent_intent: u32,
 }
 
@@ -481,7 +491,7 @@ impl Scene {
     /// Falls back automatically to [`Self::insert_resting_child`] whenever motion tracing is
     /// active, the node rides a parent edge, has a custom transition anchor/reveal, mounts a
     /// custom transition while another presence transition is active, already holds a
-    /// `prop::PRESENCE` track, or is already mounted in this scene.
+    /// track in the animation store, or is already mounted in this scene.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_lazy_resting(
         &mut self,
@@ -500,7 +510,7 @@ impl Scene {
         if self.trace.is_some()
             || ride_trailing
             || rv != 0.0
-            || (self.store.track_len() > 0 && self.store.has(id, prop::PRESENCE))
+            || self.store.has_node_tracks(id)
         {
             return self.insert_resting_child(
                 id,
@@ -619,6 +629,7 @@ impl Scene {
                 if tail == NONE {
                     self.resting.root_head = r;
                 } else {
+                    self.resting.slots_reordered |= r <= tail;
                     self.resting.nodes[tail as usize].next_sibling = r;
                 }
                 self.resting.root_tail = r;
@@ -629,6 +640,7 @@ impl Scene {
                 if tail == NONE {
                     self.resting.nodes[pr].first_child = r;
                 } else {
+                    self.resting.slots_reordered |= r <= tail;
                     self.resting.nodes[tail as usize].next_sibling = r;
                 }
                 self.resting.nodes[pr].last_child = r;
@@ -637,6 +649,7 @@ impl Scene {
                 let ap_u32 = ap as u32;
                 if let Some(&mut (_, ref mut tail)) = self.resting.active_children.get_mut(&ap_u32) {
                     let prev = *tail;
+                    self.resting.slots_reordered |= r <= prev;
                     self.resting.nodes[r as usize].prev_sibling = prev;
                     self.resting.nodes[prev as usize].next_sibling = r;
                     *tail = r;
@@ -761,36 +774,10 @@ impl Scene {
             self.resting.live -= 1;
             self.exited.push(id);
         }
-    }
-
-    /// Updates a resting node's transition, preserving its prior insertion look identically to
-    /// [`Scene::set_node_transition`]. Stays resting when the node has `LandedIdentity` or when
-    /// the new transition shares the same insertion effect; promotes to active when a
-    /// `LandedTransition` node replaces its insertion look with a different one.
-    pub(super) fn set_resting_transition(&mut self, r: usize, transition: Transition) {
-        let rn = self.resting.nodes[r];
-        let id = rn.id;
-        let old_tid = rn.transition;
-        let old_trans = self.transitions.get(old_tid, id);
-        if old_trans == transition {
-            return;
-        }
-        if !rn.landed_identity() {
-            let old_fx = phase::fx_of(&old_trans.insertion.kit_rules(false));
-            let new_fx = phase::fx_of(&transition.insertion.kit_rules(false));
-            if !storage::fx_bits_eq(&old_fx, &new_fx) {
-                let i = self.promote_resting(r);
-                self.set_node_transition(i, transition);
-                return;
-            }
-        }
-        let new_tid = self.transitions.intern(id, transition);
-        if old_tid != new_tid {
-            self.transitions.release(old_tid, id);
-            self.resting.nodes[r].transition = new_tid;
+        if self.resting.live == 0 {
+            self.resting.slots_reordered = false;
         }
     }
-
 }
 
 #[cfg(test)]
