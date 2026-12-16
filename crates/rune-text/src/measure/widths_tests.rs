@@ -472,6 +472,27 @@ fn stream_line_metrics_zero_ulp_parity_matrix() {
     for (tag, opts) in [("font_metrics", fm), ("byte_order", bo)] {
         assert_stream_metrics_zero_ulp(&mut ts_stream, &mut ts_ref, &hybrid, mono_frac, Some(180.0), opts, false, tag);
     }
+
+    // Tracked tabs at the exact `f32` rounding boundary (39.5 vs 39.500004 in IBM Plex Mono 13 px,
+    // tracking 0.1, 4-col tabs) must fall back to chunked shaping for 0-ULP wrap parity.
+    let tracked_tab_style = TextStyle::new(13.0, 400.0).mono().tracking(0.1);
+    let tracked_tab_opts = RichLayoutOptions::new()
+        .direction(Direction::Ltr)
+        .mono_tab_columns(NonZeroU8::new(4).unwrap());
+    for (label, doc) in [("single", "\tX"), ("multiline", "a\n\tX\nb")] {
+        for &w in &[Some(39.5), None] {
+            assert_stream_metrics_zero_ulp(
+                &mut ts_stream,
+                &mut ts_ref,
+                doc,
+                tracked_tab_style,
+                w,
+                tracked_tab_opts,
+                false,
+                &format!("tracked_tab_{label}_w={w:?}"),
+            );
+        }
+    }
 }
 
 #[test]

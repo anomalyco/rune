@@ -121,11 +121,10 @@ impl AsciiPairCache {
 /// HarfRust-audited eligibility for zero-shape 0-ULP streaming ASCII line breaking.
 pub(crate) enum AsciiFastBreak {
     /// Unkerned fixed-pitch face where every printable ASCII byte is eligible with no GSUB
-    /// ligature or contextual fallback pairs (or a `wasm32` `web-browser` `platform_face` with
-    /// no SFNT GSUB table).
+    /// ligature or contextual fallback pairs.
     Unconditional,
     /// Unkerned fixed-pitch face with an `AsciiShapeTable` carrying partial `eligible_mask`
-    /// coverage or GSUB fallback/context masks; wrapped lines must pass
+    /// coverage or GSUB fallback/context masks; every line must pass
     /// `AsciiShapeTable::can_shape`.
     Guarded(std::sync::Arc<crate::engine::ascii_table::AsciiShapeTable>),
     /// Not eligible for zero-shape streaming breaking (missing table, proportional, or kerned).

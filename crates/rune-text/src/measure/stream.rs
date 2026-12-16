@@ -5,9 +5,9 @@
 //! `TextSystem`'s layout cache or `LayoutPool`, and without growing `EngineScratch` past
 //! `OVERSIZED_SCRATCH_TEXT_BYTES`.
 //!
-//! When `style` resolves to a HarfRust-audited unkerned fixed-pitch [`AsciiLine`] (or a browser
-//! `platform_face` on `wasm32` `web-browser`), eligible printable-ASCII / `\t` lines are measured
-//! and soft-wrapped directly via [`FixedWrapCfg`] with zero shaping calls. Ineligible lines are
+//! When `style` resolves to a HarfRust-audited unkerned fixed-pitch [`AsciiLine`], eligible
+//! printable-ASCII / `\t` lines are measured and soft-wrapped directly via [`FixedWrapCfg`] with
+//! zero shaping calls. Ineligible lines are
 //! coalesced into contiguous `<= 16 KiB` / `<= 512`-line chunks and shaped through a single scoped
 //! ephemeral `BrokenParagraph`, re-anchored onto the stream's running unrounded `y: f64` cursor.
 
@@ -263,6 +263,10 @@ impl<F: FnMut(MeasuredLineMetrics)> StreamState<'_, F> {
         let mut pos = 0usize;
         let mut trailing_nl = false;
         let mut pending: Option<(usize, usize, usize)> = None;
+        // Wrapped tracked tabs follow a different `f32` addition order from `FixedWrapCfg`
+        // (e.g. `39.5` vs `39.500004` on IBM Plex Mono 13 px, tracking `0.1`, 4-col tabs), so
+        // route them through chunked shaping for 0-ULP wrap parity.
+        let tracked_wrap = fw_cfg.is_some() && self.style.tracking != 0.0;
 
         while pos < len {
             let nl = find_lf(bytes, pos);
@@ -285,9 +289,8 @@ impl<F: FnMut(MeasuredLineMetrics)> StreamState<'_, F> {
             } else {
                 let fast_has_tab = match &ascii.fast_break {
                     AsciiFastBreak::Unconditional => scan_printable_or_tab(line_bytes),
-                    AsciiFastBreak::Guarded(_) if fw_cfg.is_none() => {
-                        scan_printable_or_tab(line_bytes)
-                    }
+                    // Verify `Guarded` tables even when unwrapped so lines carrying GSUB fallback
+                    // or ligature pairs still shape through the oracle chunk path.
                     AsciiFastBreak::Guarded(table) => {
                         scan_printable_or_tab_mask(line_bytes).and_then(|(has_tab, used_mask)| {
                             let ok = ascii.can_fast_break(
@@ -309,7 +312,8 @@ impl<F: FnMut(MeasuredLineMetrics)> StreamState<'_, F> {
                         })
                     }
                     AsciiFastBreak::Ineligible => None,
-                };
+                }
+                .filter(|&has_tab| !(has_tab && tracked_wrap));
 
                 if let Some(has_tab) = fast_has_tab {
                     self.flush_pending(text, &mut pending);

@@ -272,6 +272,7 @@ impl<'a> CodeView<'a> {
                     line_starts,
                 },
                 !wrap_pending,
+                false,
             );
             let settled = wrap_confirmed
                 || (explicit_wrap_width.is_some()

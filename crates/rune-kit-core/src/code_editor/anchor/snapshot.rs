@@ -24,7 +24,7 @@ impl CodeLayoutSnapshot {
         let starts = resolve_line_starts(source, opts.line_starts);
         let line_count = starts.len().max(1);
         let fold_map = FoldMap::new(line_count, folds);
-        Self::build_with_folds_inner(source, starts, fold_map, None, opts, true)
+        Self::build_with_folds_inner(source, starts, fold_map, None, opts, true, false)
     }
 
     pub(in crate::code_editor) fn build_with_folds_inner(
@@ -34,6 +34,7 @@ impl CodeLayoutSnapshot {
         byte_map: Option<FoldByteMap>,
         opts: CodeLayoutOptions<'_>,
         measure_rows: bool,
+        secure: bool,
     ) -> Self {
         let first_line = opts.first_line.max(1);
         let pad_y = if opts.pad_y.is_finite() { opts.pad_y.max(0.0) } else { 0.0 };
@@ -75,7 +76,7 @@ impl CodeLayoutSnapshot {
                 opts.style,
                 wrap_width,
                 layout_opts,
-                false,
+                secure,
                 |line| {
                     let start = line.range.start.min(disp_bytes.len());
                     let end = line.range.end.min(disp_bytes.len()).max(start);

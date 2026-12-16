@@ -303,7 +303,8 @@ impl TextSystem {
             advance.iter().all(|a| a.is_finite()).then(|| {
                 let (widest, narrowest) = (advance.iter().copied().fold(0.0, f32::max), advance.iter().copied().fold(f32::INFINITY, f32::min));
                 let fixed_pitch = (widest - narrowest).abs() <= 1e-4;
-                let fast_break = if fixed_pitch
+                let fast_break = if !is_platform_face
+                    && fixed_pitch
                     && narrowest > 0.0
                     && kern.is_none()
                     && l.shaped.quantize
@@ -332,7 +333,9 @@ impl TextSystem {
                                 AsciiFastBreak::Guarded(table)
                             }
                         }
-                        None if is_platform_face => AsciiFastBreak::Unconditional,
+                        // `wasm32` `web-browser` `platform_face` is excluded above: Canvas measures
+                        // contextual prefixes, so equal isolated advances cannot prove
+                        // kerning/ligature parity.
                         None => AsciiFastBreak::Ineligible,
                     }
                 } else {

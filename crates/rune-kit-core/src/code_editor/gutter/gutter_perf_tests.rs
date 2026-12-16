@@ -750,6 +750,15 @@ fn make_large_typ_fixture(lines: usize) -> String {
     out
 }
 
+fn isolated_text_system(inter: &'static [u8], plex: &'static [u8]) -> rune::text::TextSystem {
+    rune::text::TextSystem::with_config(
+        rune::text::FontConfig::new()
+            .fonts(&[inter, plex])
+            .families("Inter", "IBM Plex Mono")
+            .system_fonts(false),
+    )
+}
+
 fn assert_snapshot_matches_oracle(
     snap: &crate::code_editor::CodeLayoutSnapshot,
     src: &str,
@@ -760,7 +769,7 @@ fn assert_snapshot_matches_oracle(
     ctx: &str,
 ) {
     let opts = rune::text::RichLayoutOptions::new().direction(rune::Direction::Ltr);
-    let mut ts_ref = rune::text::TextSystem::new(&[inter, plex], ("Inter", "IBM Plex Mono"));
+    let mut ts_ref = isolated_text_system(inter, plex);
     let oracle = rune::text::lend(&mut ts_ref, || {
         rune::text::measure_line_metrics_with(src, style, Some(wrap_width), opts)
     });
@@ -816,8 +825,8 @@ fn large_tex_and_typ_cold_open_wrap_settle_and_tab_switch_stay_within_shape_budg
     let typ_clone = typ_src.as_ref().clone();
 
     // 1. Cold-open 8k .tex with wrap + syntax, then tab-switch to 25k .typ.
+    // Avoid `with_fonts` so streaming measurement uses `rt.text` directly instead of `OVERRIDE`.
     std::thread::spawn(move || {
-        let _fonts = rune::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
         let style = Kit::neutral(true).ty.mono;
         let handle = crate::code_editor::CodeLayoutHandle::new();
         let mut rt = Runtime::with_text(
@@ -830,7 +839,7 @@ fn large_tex_and_typ_cold_open_wrap_settle_and_tab_switch_stay_within_shape_budg
             view,
             (480.0, 220.0),
             Env::new(true, 1.0),
-            rune::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+            isolated_text_system(INTER, PLEX),
         );
         let mut t = 0.0;
         for _ in 0..4 {
@@ -841,7 +850,11 @@ fn large_tex_and_typ_cold_open_wrap_settle_and_tab_switch_stay_within_shape_budg
             }
         }
         assert!(handle.is_wrap_settled(), "8k .tex cold open must settle wrap");
-        assert!(rt.text.shaped <= 96, "8k .tex cold open shaped {} > 96", rt.text.shaped);
+        assert!(
+            rt.text.shaped > 0 && rt.text.shaped <= 96,
+            "8k .tex cold open shaped {} not in 1..=96",
+            rt.text.shaped,
+        );
         let tex_snap = handle.snapshot().expect("8k .tex snapshot");
         assert_eq!(tex_snap.source_len(), tex_clone.len());
         let tex_w = tex_snap.wrap_width().expect("8k .tex wrap_width");
@@ -872,9 +885,9 @@ fn large_tex_and_typ_cold_open_wrap_settle_and_tab_switch_stay_within_shape_budg
     .unwrap();
 
     // 2. Fresh-thread cold-open 25k .typ (cold TextSystem + cold GutterCaches) + 0-ULP parity.
+    // Avoid `with_fonts` so streaming measurement uses `rt.text` directly instead of `OVERRIDE`.
     let typ_cold = typ_src.as_ref().clone();
     std::thread::spawn(move || {
-        let _fonts = rune::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
         let style = Kit::neutral(true).ty.mono;
         let handle = crate::code_editor::CodeLayoutHandle::new();
         let mut rt = Runtime::with_text(
@@ -887,7 +900,7 @@ fn large_tex_and_typ_cold_open_wrap_settle_and_tab_switch_stay_within_shape_budg
             view,
             (480.0, 220.0),
             Env::new(true, 1.0),
-            rune::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+            isolated_text_system(INTER, PLEX),
         );
         let mut t = 0.0;
         for _ in 0..4 {
@@ -898,7 +911,11 @@ fn large_tex_and_typ_cold_open_wrap_settle_and_tab_switch_stay_within_shape_budg
             }
         }
         assert!(handle.is_wrap_settled(), "25k .typ cold open must settle wrap");
-        assert!(rt.text.shaped <= 96, "25k .typ cold open shaped {} > 96", rt.text.shaped);
+        assert!(
+            rt.text.shaped > 0 && rt.text.shaped <= 96,
+            "25k .typ cold open shaped {} not in 1..=96",
+            rt.text.shaped,
+        );
         let snap = handle.snapshot().expect("25k .typ cold snapshot");
         assert_eq!(snap.source_len(), typ_cold.len());
         let w = snap.wrap_width().expect("25k .typ wrap_width");
