@@ -626,7 +626,7 @@ fn dedup_staged_lookups(out: &mut Vec<LookupEntry>) {
     out.truncate(write);
 }
 
-fn index_feature_subst(subst_table: Option<&[u8]>) -> Result<Vec<(u16, u32)>, FontError> {
+fn index_feature_subst(subst_table: Option<&[u8]>) -> Result<Vec<(u16, u32, u32)>, FontError> {
     let Some(subst) = subst_table else {
         return Ok(Vec::new());
     };
@@ -646,16 +646,16 @@ fn index_feature_subst(subst_table: Option<&[u8]>) -> Result<Vec<(u16, u32)>, Fo
     for i in 0..avail {
         let base = 6 + i * 6;
         if let (Some(fi), Some(off)) = (u16_at(subst, base), u32_at(subst, base + 2)) {
-            if let Some(&(prev, _)) = index.last()
+            if let Some(&(prev, _, _)) = index.last()
                 && fi < prev
             {
                 sorted = false;
             }
-            index.push((fi, off));
+            index.push((fi, i as u32, off));
         }
     }
     if !sorted {
-        index.sort_by_key(|&(fi, _)| fi);
+        index.sort_unstable_by_key(|&(fi, ord, _)| (fi, ord));
     }
     index.dedup_by_key(|entry| entry.0);
     Ok(index)
@@ -670,7 +670,7 @@ fn add_staged_feature<'a>(
     is_rtl: bool,
     features: &[FeatureSetting],
     subst_table: Option<&'a [u8]>,
-    subst_index: &[(u16, u32)],
+    subst_index: &[(u16, u32, u32)],
     remaining_links: &mut usize,
     dedup_at: &mut usize,
     out: &mut Vec<LookupEntry>,
@@ -709,9 +709,9 @@ fn add_staged_feature<'a>(
     let Some(feat) = subst_table
         .and_then(|st| {
             let pos = subst_index
-                .binary_search_by_key(&feature_idx, |&(i, _)| i)
+                .binary_search_by_key(&feature_idx, |&(i, _, _)| i)
                 .ok()?;
-            tail_at(st, subst_index[pos].1 as usize)
+            tail_at(st, subst_index[pos].2 as usize)
         })
         .or_else(|| layout.feature_table(feature_idx, None))
     else {
