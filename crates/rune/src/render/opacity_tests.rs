@@ -156,7 +156,9 @@ fn every_kind_declares_opacity_fields_and_end_layer_preserves_non_colour_payload
             radii: [4.0, 5.0, 6.0, 7.0],
             fill: [0.2, 0.4, 0.6, 0.8],
             border: [4172.0, 128.0, 64.0, 48.0],
-            params: [2.0, kind.as_f32(), 5.0, 3.0],
+            // Plain `Kind::Layer` uses `params[3] = 0.0`; `3.0` is `LAYER_AFFINE_PARAM`,
+            // whose `fill[0]` carries the hardware-bilinear flag rather than colour.
+            params: [2.0, kind.as_f32(), 5.0, if kind == Kind::Layer { 0.0 } else { 3.0 }],
             uv: [16.0, 24.0, 32.0, 40.0],
             clip: NO_CLIP,
             fade: [0; 4],

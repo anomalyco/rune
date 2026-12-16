@@ -419,7 +419,7 @@ impl Instance {
     /// native surfaces. Primitive bounds (including shadow support) expand it during prepare.
     #[inline]
     pub fn begin_layer(bounds: [f32; 4], clip: [f32; 4], spec: LayerSpec) -> Self {
-        let mut instance = Self { rect: bounds, clip, fill: [0.0, 0.0, 0.0, spec.opacity.clamp(0.0, 1.0)],
+        let mut instance = Self { rect: bounds, clip, fill: [0.0, 0.0, 0.0, sanitize_unit_opacity(spec.opacity)],
             params: [if spec.blend == Blend::PlusLighter { shader_consts::LAYER_ADDITIVE_PARAM } else { 0.0 }, KIND_LAYER,
                 layer_blur_sigma(spec.blur), 0.0], ..Self::zeroed() };
         instance.round_clip(spec.clip_radius, spec.clip_curve);
@@ -430,6 +430,14 @@ impl Instance {
     /// The contents draw upright; the layer's clip applies after the turn. Layer records keep
     /// it in `border[1..4]` as `[angle, pivot.x, pivot.y]`.
     pub fn turned(mut self, angle: f32, pivot: [f32; 2]) -> Self {
+        if self.is_perspective_layer() {
+            self.params[3] = 0.0;
+            self.uv[..2].fill(0.0);
+            self.fill[..3].fill(0.0);
+        } else if self.is_affine_layer() {
+            self.params[3] = 0.0;
+            self.uv[..2].fill(0.0);
+        }
         self.border = [0.0, angle, pivot[0], pivot[1]];
         self
     }
@@ -503,6 +511,11 @@ impl Instance {
     #[inline]
     pub fn with_fade_stops(mut self, stops: [f32; 2]) -> Self {
         if matches!(self.kind(), Some(Kind::Layer)) {
+            if self.is_affine_layer() || self.is_perspective_layer() {
+                self.border = [0.0; 4];
+                self.uv[..2].fill(0.0);
+                self.fill[2] = 0.0;
+            }
             self.params[3] = LAYER_FADE_STOPS_PARAM;
             self.fill[0] = stops[0];
             self.fill[1] = stops[1];
@@ -579,7 +592,7 @@ impl Instance {
         if !matches!(self.kind(), Some(Kind::Effect)) {
             return None;
         }
-        if self.rect[2] <= 0.0 || self.rect[3] <= 0.0 {
+        if !self.rect.iter().all(|v| v.is_finite()) || self.rect[2] <= 0.0 || self.rect[3] <= 0.0 {
             return None;
         }
         let tag_f = self.fill[2];
@@ -594,7 +607,10 @@ impl Instance {
         if (alphas & EFFECT_FALLBACK_MASK) != EFFECT_FALLBACK_TAG {
             return None;
         }
-        let opacity = self.fill[3].clamp(0.0, 1.0);
+        if !self.fill[3].is_finite() {
+            return None;
+        }
+        let opacity = sanitize_unit_opacity(self.fill[3]);
         if opacity <= 0.0 {
             return None;
         }
@@ -626,7 +642,11 @@ impl Instance {
         let slant = self.border[2];
         let uv = if slant.is_finite() && slant != 0.0 {
             let max_t = self.rect[2] / self.rect[3];
-            [slant.clamp(-max_t, max_t), 0.0, 0.0, -1.0]
+            if max_t.is_finite() && max_t >= 0.0 {
+                [slant.clamp(-max_t, max_t), 0.0, 0.0, -1.0]
+            } else {
+                [0.0; 4]
+            }
         } else {
             [0.0; 4]
         };
@@ -662,26 +682,32 @@ impl Instance {
         }
     }
 
-    /// Scales only the colour and opacity fields of this instance by `opacity`, leaving
+    /// Scales only the colour and opacity fields of this instance by `opacity` (clamping finite
+    /// positive factors to `1.0` and mapping non-finite or non-positive factors to `0.0`), leaving
     /// non-colour payloads (outline glyph records, wrapped-image placement rects, layer pivots,
-    /// effect marks, wrap modes, etc.) untouched.
+    /// affine/perspective/fade-stops layer payloads, effect marks, wrap modes, etc.) untouched.
     #[doc(hidden)]
     pub fn scale_opacity(&mut self, opacity: f32) {
+        let opacity = if opacity.is_finite() && opacity > 0.0 { opacity.min(1.0) } else { 0.0 };
         if opacity == 1.0 {
             return;
         }
         let Some(kind) = self.kind() else {
             return;
         };
-        if self.is_perspective_layer() || self.layer_fade_stops().is_some() {
-            self.fill[3] *= opacity;
+        let scale_ch = |v: f32| if opacity == 0.0 { 0.0 } else { v * opacity };
+        if self.is_affine_layer()
+            || self.is_perspective_layer()
+            || self.layer_fade_stops().is_some()
+        {
+            self.fill[3] = scale_ch(self.fill[3]);
             return;
         }
         let f = kind.opacity_fields();
-        if f.fill { self.fill = self.fill.map(|v| v * opacity); }
-        if f.border { self.border = self.border.map(|v| v * opacity); }
-        if f.uv { self.uv = self.uv.map(|v| v * opacity); }
-        if f.params_w { self.params[3] *= opacity; }
+        if f.fill { self.fill = self.fill.map(scale_ch); }
+        if f.border { self.border = self.border.map(scale_ch); }
+        if f.uv { self.uv = self.uv.map(scale_ch); }
+        if f.params_w { self.params[3] = scale_ch(self.params[3]); }
     }
 }
 
@@ -695,6 +721,23 @@ const LAYER_ISOLATE_BIT: u32 = 1 << 8;
 /// in synthetic `KIND_EFFECT` test fixtures from being misread as a fallback.
 const EFFECT_FALLBACK_TAG: u32 = 0x00A5_0000;
 const EFFECT_FALLBACK_MASK: u32 = 0x00FF_0000;
+
+/// Clamps an opacity to canonical `0.0..=1.0`, mapping `NaN`, `-Inf`, and `-0.0` to `+0.0` and
+/// `+Inf` to `1.0`.
+#[allow(clippy::manual_clamp)]
+#[inline]
+fn sanitize_unit_opacity(v: f32) -> f32 {
+    if !v.is_finite() {
+        return if v > 0.0 { 1.0 } else { 0.0 };
+    }
+    if v <= 0.0 {
+        return 0.0;
+    }
+    if v >= 1.0 {
+        return 1.0;
+    }
+    v
+}
 
 #[inline]
 fn color_to_srgb_u8(c: Color) -> [u8; 4] {
@@ -717,3 +760,6 @@ pub const fn effect_mark(i: &Instance) -> u32 {
 #[cfg(test)]
 #[path = "clip_radii_tests.rs"]
 mod clip_radii_tests;
+#[cfg(test)]
+#[path = "instance_abi_tests.rs"]
+mod instance_abi_tests;
