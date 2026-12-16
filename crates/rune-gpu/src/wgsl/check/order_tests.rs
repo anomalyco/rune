@@ -214,6 +214,69 @@ fn cs_main() {}
     assert_eq!(alias_names, vec!["Alpha", "Beta", "Gamma"]);
     assert_eq!(struct_names, vec!["First", "Second"]);
     assert_eq!(const_names, vec!["K1", "K2"]);
+
+    let forward_struct = r#"
+struct S { b: B, }
+alias A = f32;
+alias B = u32;
+@compute @workgroup_size(1)
+fn cs_main() {}
+"#;
+    let fwd = parse_and_validate(forward_struct).expect("forward struct with aliases validates");
+    let fwd_aliases: Vec<&str> = fwd.ast.aliases.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(fwd_aliases, vec!["A", "B"]);
+}
+
+#[test]
+fn rejects_deep_nested_array_alias_without_overflow() {
+    use std::fmt::Write as _;
+
+    let build_nested = |depth: usize, reverse: bool| {
+        let mut src = String::new();
+        if reverse {
+            for i in (1..=depth).rev() {
+                writeln!(src, "alias A{i} = array<A{}, 1>;", i - 1).ok();
+            }
+            src.push_str("alias A0 = u32;\n");
+        } else {
+            src.push_str("alias A0 = u32;\n");
+            for i in 1..=depth {
+                writeln!(src, "alias A{i} = array<A{}, 1>;", i - 1).ok();
+            }
+        }
+        src.push_str("@compute @workgroup_size(1) fn cs_main() {}\n");
+        src
+    };
+
+    assert!(
+        parse_and_validate(&build_nested(super::MAX_TYPE_DEPTH, false)).is_ok(),
+        "nesting at MAX_TYPE_DEPTH should succeed"
+    );
+    for (label, depth, reverse) in [
+        ("just over limit", super::MAX_TYPE_DEPTH + 1, false),
+        ("200-level forward", 200, false),
+        ("200-level reverse", 200, true),
+    ] {
+        let Err(err) = parse_and_validate(&build_nested(depth, reverse)) else {
+            panic!("{label}: expected depth error");
+        };
+        assert!(
+            err.message.contains("depth"),
+            "{label}: expected error containing `depth`, got `{}`",
+            err.message
+        );
+    }
+
+    let mut ptr_src = String::from("alias A0 = u32;\n");
+    for i in 1..=super::MAX_TYPE_DEPTH {
+        writeln!(ptr_src, "alias A{i} = array<A{}, 1>;", i - 1).ok();
+    }
+    writeln!(ptr_src, "alias P = ptr<function, A{}>;", super::MAX_TYPE_DEPTH).ok();
+    ptr_src.push_str("@compute @workgroup_size(1) fn cs_main() {}\n");
+    let Err(err) = parse_and_validate(&ptr_src) else {
+        panic!("ptr wrapping MAX_TYPE_DEPTH array: expected depth error");
+    };
+    assert!(err.message.contains("depth"), "expected `depth`, got `{}`", err.message);
 }
 
 #[test]

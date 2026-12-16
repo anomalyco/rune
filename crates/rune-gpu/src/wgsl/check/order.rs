@@ -2,14 +2,15 @@
 //!
 //! WGSL makes module-scope `const`, `alias`, and `struct` declarations visible across the whole
 //! module regardless of source order. This pass validates uniqueness across `const`/`alias`/`struct`
-//! names, runs an iterative 3-color DFS over the unified declaration graph (starting in ascending
-//! source-span order so independent declarations keep their original relative order), resolves
-//! constants, aliases, and structs in post-order, and rewrites `Module::{consts, aliases, structs}`
-//! so downstream backends emit every dependency before its dependents.
+//! names, runs a min-heap Kahn topological sort keyed by ascending source-span position so
+//! independent declarations preserve their exact original relative order, resolves constants,
+//! aliases, and structs in dependency order, and rewrites `Module::{consts, aliases, structs}` so
+//! downstream backends emit every dependency before its dependents.
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use super::matrix::{collect_expr_idents, collect_space_structs, collect_type_idents};
 use super::{CheckCtx, Scalar, Type};
@@ -49,24 +50,10 @@ enum DeclNode {
     Struct(usize),
 }
 
-#[derive(Clone, Copy)]
-struct DeclCounts {
-    consts: usize,
-    aliases: usize,
-}
-
 impl DeclNode {
     fn index(self) -> usize {
         match self {
             Self::Const(i) | Self::Alias(i) | Self::Struct(i) => i,
-        }
-    }
-
-    fn slot(self, counts: DeclCounts) -> usize {
-        match self {
-            Self::Const(i) => i,
-            Self::Alias(i) => counts.consts + i,
-            Self::Struct(i) => counts.consts + counts.aliases + i,
         }
     }
 
@@ -114,12 +101,34 @@ fn collect_decl_refs<'a>(node: DeclNode, ast: &'a Module, out: &mut Vec<&'a str>
     }
 }
 
+fn find_cycle_error(
+    ast: &Module,
+    ordered_roots: &[DeclNode],
+    deps: &[Vec<usize>],
+    in_degree: &[usize],
+) -> WgslError {
+    // Every vertex left with `in_degree > 0` after Kahn's sort has at least one remaining
+    // dependency in `deps`, so walking forward along remaining dependencies stops on a cycle node.
+    let mut cur = in_degree.iter().position(|&d| d > 0).unwrap_or(0);
+    let mut visited = vec![false; ordered_roots.len()];
+    while !visited[cur] {
+        visited[cur] = true;
+        if let Some(&next) = deps[cur].iter().find(|&&d| in_degree[d] > 0) {
+            cur = next;
+        } else {
+            break;
+        }
+    }
+    let (kind, name, span) = ordered_roots[cur].meta(ast);
+    let what = if kind == DeclKind::Const { "constant" } else { "type" };
+    WgslError::at(span, format!("cyclic {what} declaration involving '{name}'"))
+}
+
 pub(super) fn resolve_module_declarations(
     ast: &mut Module,
     ctx: &mut CheckCtx,
 ) -> Result<(), WgslError> {
-    let counts = DeclCounts { consts: ast.consts.len(), aliases: ast.aliases.len() };
-    let total = counts.consts + counts.aliases + ast.structs.len();
+    let total = ast.consts.len() + ast.aliases.len() + ast.structs.len();
 
     let mut ordered_roots = Vec::with_capacity(total);
     ordered_roots.extend((0..ast.consts.len()).map(DeclNode::Const));
@@ -130,11 +139,11 @@ pub(super) fn resolve_module_declarations(
         (span.start, span.end, kind.tie_rank(), n.index())
     });
 
-    let mut nodes: HashMap<&str, DeclNode> = HashMap::with_capacity(total);
-    for &node in &ordered_roots {
+    let mut nodes: HashMap<&str, usize> = HashMap::with_capacity(total);
+    for (rank, &node) in ordered_roots.iter().enumerate() {
         let (kind, name, span) = node.meta(ast);
-        if let Some(prev) = nodes.insert(name, node) {
-            let (prev_kind, _, _) = prev.meta(ast);
+        if let Some(prev_rank) = nodes.insert(name, rank) {
+            let (prev_kind, _, _) = ordered_roots[prev_rank].meta(ast);
             let msg = if prev_kind == kind {
                 format!("duplicate {} '{name}'", kind.label())
             } else {
@@ -148,49 +157,47 @@ pub(super) fn resolve_module_declarations(
         }
     }
 
-    let mut state = vec![0u8; total];
-    let mut post_order = Vec::with_capacity(total);
-    let mut stack: Vec<(DeclNode, bool)> = Vec::new();
+    let mut deps = vec![Vec::new(); total];
+    let mut dependents = vec![Vec::new(); total];
+    let mut in_degree = vec![0usize; total];
+    let mut seen_stamp = vec![usize::MAX; total];
     let mut refs: Vec<&str> = Vec::new();
-
-    for &root in &ordered_roots {
-        if state[root.slot(counts)] != 0 {
-            continue;
-        }
-        stack.push((root, false));
-        while let Some((node, done)) = stack.pop() {
-            let slot = node.slot(counts);
-            if done {
-                state[slot] = 2;
-                post_order.push(node);
-                continue;
-            }
-            if state[slot] != 0 {
-                continue;
-            }
-            state[slot] = 1;
-            stack.push((node, true));
-            collect_decl_refs(node, ast, &mut refs);
-            for &dep_name in refs.iter().rev() {
-                if let Some(&dep) = nodes.get(dep_name) {
-                    let dep_slot = dep.slot(counts);
-                    if state[dep_slot] == 1 {
-                        let (kind, name, span) = dep.meta(ast);
-                        let what = if kind == DeclKind::Const { "constant" } else { "type" };
-                        return Err(WgslError::at(
-                            span,
-                            format!("cyclic {what} declaration involving '{name}'"),
-                        ));
-                    }
-                    if state[dep_slot] == 0 {
-                        stack.push((dep, false));
-                    }
-                }
+    for (rank, &node) in ordered_roots.iter().enumerate() {
+        collect_decl_refs(node, ast, &mut refs);
+        for &dep_name in &refs {
+            if let Some(&dep) = nodes.get(dep_name)
+                && seen_stamp[dep] != rank
+            {
+                seen_stamp[dep] = rank;
+                deps[rank].push(dep);
+                dependents[dep].push(rank);
+                in_degree[rank] += 1;
             }
         }
     }
     drop(refs);
     drop(nodes);
+
+    let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    for (rank, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse(rank));
+        }
+    }
+
+    let mut post_order = Vec::with_capacity(total);
+    while let Some(Reverse(rank)) = ready.pop() {
+        post_order.push(ordered_roots[rank]);
+        for &next in &dependents[rank] {
+            in_degree[next] -= 1;
+            if in_degree[next] == 0 {
+                ready.push(Reverse(next));
+            }
+        }
+    }
+    if post_order.len() < total {
+        return Err(find_cycle_error(ast, &ordered_roots, &deps, &in_degree));
+    }
 
     let uniform_names = collect_space_structs(ast, AddressSpace::Uniform);
     let storage_names = collect_space_structs(ast, AddressSpace::Storage);
@@ -219,8 +226,9 @@ pub(super) fn resolve_module_declarations(
             }
             DeclNode::Alias(i) => {
                 let a = &ast.aliases[i];
-                let ty = ctx.resolve_type(&a.ty, a.span)?;
+                let (ty, depth) = ctx.resolve_type_at_depth(&a.ty, a.span, false, 0)?;
                 ctx.aliases.insert(a.name.clone(), ty);
+                ctx.alias_depths.insert(a.name.clone(), depth);
                 alias_order.push(i);
             }
             DeclNode::Struct(i) => {

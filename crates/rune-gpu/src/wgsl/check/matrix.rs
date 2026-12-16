@@ -58,7 +58,8 @@ pub(super) fn resolve_ptr_type(
     ctx: &CheckCtx,
     args: &[TemplateArg],
     span: Span,
-) -> Result<Type, WgslError> {
+    depth: usize,
+) -> Result<(Type, usize), WgslError> {
     if !matches!(args.len(), 2 | 3) {
         return Err(WgslError::at(span, "ptr expects 2 or 3 template arguments"));
     }
@@ -95,11 +96,12 @@ pub(super) fn resolve_ptr_type(
     let Some(TemplateArg::Type(t)) = args.get(1) else {
         return Err(WgslError::at(span, "ptr requires a pointee type"));
     };
-    let inner = ctx.resolve_type_with_uniform(t, span, space == AddressSpace::Uniform)?;
+    let (inner, inner_depth) =
+        ctx.resolve_type_at_depth(t, span, space == AddressSpace::Uniform, depth + 1)?;
     if matches!(inner, Type::Ptr { .. }) {
         return Err(WgslError::at(span, "pointer-to-pointer types are not allowed"));
     }
-    Ok(Type::Ptr { space, inner: Box::new(inner), access })
+    Ok((Type::Ptr { space, inner: Box::new(inner), access }, inner_depth + 1))
 }
 
 pub(super) fn check_member_ty(
