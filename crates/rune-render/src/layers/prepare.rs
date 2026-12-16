@@ -663,6 +663,12 @@ impl Renderer {
     #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
     #[inline]
     pub fn precheck_layer_features(&mut self, device: &rune_gpu::Device, instances: &[Instance]) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if super::hooks::shader_effects().is_none()
+            && instances.iter().any(|i| i.kind() == Some(Kind::Layer))
+        {
+            super::hooks::register_layer_effects();
+        }
         if let Some(h) = super::hooks::get() {
             (h.precheck_layer_features)(self, device, instances);
         } else {
