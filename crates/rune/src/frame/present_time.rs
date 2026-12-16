@@ -8,6 +8,8 @@
 //! `present_ms`, with `present_dt_ms` from the previous presented frame. Other platforms
 //! have no reliable source and write neither.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::collections::VecDeque;
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]

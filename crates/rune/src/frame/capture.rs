@@ -602,6 +602,7 @@ pub(crate) fn encode_gpu_captures(
 
 impl GpuCaptureBatch {
     /// Fails every request in this batch with `error`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn fail(
         self,
         error: CaptureError,

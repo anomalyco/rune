@@ -128,12 +128,15 @@ pub use device::{
 pub(crate) use device::{cancel_prewarm, prewarm_gpu_for, reopen_prewarm, shutdown_prewarm};
 #[cfg(target_os = "linux")]
 pub(crate) use device::set_linux_display_handle;
-pub(crate) use device::{choose_gpu_backend, discard_prewarm};
+pub(crate) use device::choose_gpu_backend;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use device::discard_prewarm;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use gpu_loss::RecoverWake;
 pub use loss_latch::GpuLossPolicy;
 pub use offscreen::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, write_png};
 pub(crate) use subtree_readback::SubtreeCapture;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use surface_setup::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface_setup::format_window_setup_error;

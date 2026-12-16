@@ -135,6 +135,7 @@ impl RuntimeCore {
 
     /// The staged playground story's subtree as `ExportNode`s (omitting playground chrome),
     /// matching the root styling of [`Self::export_nodes`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn export_stage_nodes(&self) -> Vec<ExportNode> {
         self.export_subtree_with_options(self.app_root(), true, None, 0)
             .expect("unbounded export cannot exceed byte limit")

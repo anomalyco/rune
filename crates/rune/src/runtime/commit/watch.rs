@@ -16,11 +16,13 @@ impl CommitState {
         self.watch.cause = 0;
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn take_commit_why(&mut self) -> u16 {
         std::mem::take(&mut self.commit_why)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn clear_commit_why(&mut self) {
         self.commit_why = 0;

@@ -333,6 +333,7 @@ impl FrameState {
         self.trace_channels.is_some()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn trace_channels(&self) -> Option<&HashMap<&'static str, (&'static str, f32)>> {
         #[cfg(target_arch = "wasm32")]
@@ -341,6 +342,7 @@ impl FrameState {
         self.trace_channels.as_ref()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn enable_trace_channels(&mut self, enabled: bool) {
         #[cfg(target_arch = "wasm32")]

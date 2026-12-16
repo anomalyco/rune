@@ -445,6 +445,7 @@ impl MenuGuard {
         !before && runtime_core.needs_commit()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn fire(&self, selector: &str) -> Result<(), MenuError> {
         hooks::register_native_menu();
         let Some(core) = self.core.upgrade() else { return Err(MenuError::NotRunning) };

@@ -27,7 +27,7 @@ pub(crate) use display::macos_visible_frame_to_work_area;
 pub(crate) use display::native_bounds_for;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use erased::flatten;
-pub(crate) use erased::{has_opened, take_opened, validate};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))] pub(crate) use erased::{has_opened, take_opened, validate};
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(unused_imports))]
 pub(crate) use erased::flatten_with_overlays;
 pub(crate) use limits::WindowSizeLimits;

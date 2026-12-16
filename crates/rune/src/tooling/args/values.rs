@@ -37,6 +37,7 @@ impl PreferPrefs {
     }
 
     /// Applies each `Some` preference onto `rt` through its normal host setters.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn apply_to(self, rt: &mut RuntimeCore) {
         if let Some(v) = self.reduce_motion { rt.set_system_reduced_motion(v); }
         if let Some(v) = self.reduce_transparency { rt.set_system_reduced_transparency(v); }

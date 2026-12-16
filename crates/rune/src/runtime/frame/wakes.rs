@@ -403,6 +403,7 @@ impl RuntimeCore {
     }
 
     /// Includes wakes queued by handlers that have not yet been scheduled on the clock.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_pending_wakes(&self) -> bool {
         self.frame.pending.has_arming_wakes() || self.wake_deadline().is_some()
     }

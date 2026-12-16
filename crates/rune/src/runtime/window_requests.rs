@@ -732,6 +732,7 @@ impl HostState {
         self.popups.is_open()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(super) fn clear_titlebar(&mut self) {
         self.titlebar.clear();

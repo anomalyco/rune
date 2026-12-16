@@ -39,6 +39,7 @@ pub(in crate::runtime) const P_RADIAL: [Prop<Color>; 8] = [
     Prop::custom(87, PropClass::Color),
 ];
 /// A property's name in traces.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
     const BUILTIN: [&str; 12] = ["opacity", "frame", "offset", "scale", "rotation", "blur", "radius", "fill", "mask", "scroll", "presence", "travel"];
     match id {

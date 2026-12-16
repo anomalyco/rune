@@ -20,6 +20,7 @@ pub fn scene_clock() -> SceneClock {
 }
 
 /// Runs `f` (a scene fn or `init`) with `clock` as the scene clock.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn with_scene_clock<T>(clock: SceneClock, f: impl FnOnce() -> T) -> T {
     struct Restore(SceneClock);
     impl Drop for Restore {
@@ -203,6 +204,7 @@ pub(crate) fn with_scene_setup_windows<T>(
 /// and returns its result alongside any [`scene_hover`] / [`scene_focus`] calls it recorded.
 /// Any [`scene_window`] specs recorded inside `f` are scoped to `f` and dropped on return or
 /// unwind.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn with_scene_setup<T>(f: impl FnOnce() -> T) -> (T, SceneSetup) {
     let (out, setup, windows) = with_scene_setup_windows(f);
     drop(windows);

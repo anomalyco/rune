@@ -123,7 +123,7 @@ pub(crate) struct WindowRequests {
 impl WindowRequests {
     /// Asks something of the window itself: show, hide or close it, focus or minimize it, or
     /// move it. A request added here reaches both `only_updates` and `Shared::window_pending`.
-    fn asks_window(&self) -> bool {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] fn asks_window(&self) -> bool {
         self.window.is_some()
             || self.activation.is_some()
             || self.position.is_some()
@@ -570,7 +570,7 @@ impl SharedCore {
         batch
     }
 
-    pub(crate) fn asks_window(&self) -> bool {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn asks_window(&self) -> bool {
         self.requests.lock().unwrap().asks_window()
     }
 
@@ -580,7 +580,7 @@ impl SharedCore {
         q.quit.is_some() || q.quit_consent.is_some()
     }
 
-    pub(crate) fn take_place(&self) -> Option<crate::windows::PlaceRequest> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn take_place(&self) -> Option<crate::windows::PlaceRequest> {
         self.requests.lock().unwrap().place.take()
     }
 

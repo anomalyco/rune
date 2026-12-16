@@ -38,6 +38,7 @@ struct SharedPeer {
 
 /// Non-generic coordination core behind [`SharedState<S>`]: revision counter, peer waker registry,
 /// and inherited [`SharedWindowDefaults`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct SharedStateCore {
     revision: Cell<u64>,
     peers: RefCell<Vec<SharedPeer>>,
@@ -45,6 +46,7 @@ struct SharedStateCore {
     defaults: RefCell<Option<SharedWindowDefaults>>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl SharedStateCore {
     #[inline(never)]
     fn new() -> Rc<Self> {
@@ -123,12 +125,14 @@ impl SharedStateCore {
 }
 
 /// Runs `run` inside `catch_unwind` once per crate instead of monomorphizing landing pads per `S`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline(never)]
 pub(crate) fn catch_unwind_erased(run: &mut dyn FnMut()) -> Option<Box<dyn Any + Send>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).err()
 }
 
 /// Delivers a caught panic from a turn-scope hook into `RuntimeCore::handle_caught_panic`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[cold]
 #[inline(never)]
 pub(crate) fn report_caught_update_panic(
@@ -141,6 +145,7 @@ pub(crate) fn report_caught_update_panic(
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[cold]
 #[inline(never)]
 fn finish_shared_update_panic(
@@ -158,12 +163,14 @@ fn finish_shared_update_panic(
 
 /// Single-threaded UI-thread owner of `S` shared across a primary window and its shared
 /// secondary windows.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct SharedState<S: 'static> {
     core: Rc<SharedStateCore>,
     state: RefCell<Option<S>>,
     turn_scope: Cell<Option<crate::app::TurnScope<S>>>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl<S: 'static> SharedState<S> {
     /// Creates an empty late-bound slot populated when the primary window runs `init`/`--scene`.
     #[inline]
@@ -288,6 +295,7 @@ impl Drop for PeerSubscription {
 /// the tree out and back, so no placeholder `RuntimeCore` (and no `TextSystem`) is built.
 pub(crate) struct CoreSlot(Option<RuntimeCore>);
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl CoreSlot {
     #[inline(always)]
     fn new(core: RuntimeCore) -> Self {
@@ -324,6 +332,7 @@ impl std::ops::DerefMut for CoreSlot {
 }
 
 /// One window's retained tree, hooks, and subscription to a shared [`SharedState<S>`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct SharedRuntime<S: 'static> {
     pub(crate) core: CoreSlot,
     pub(crate) shared: Rc<SharedState<S>>,
@@ -335,6 +344,7 @@ pub(crate) struct SharedRuntime<S: 'static> {
     hooks: Option<RuntimeHooks<S>>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl<S: 'static> SharedRuntime<S> {
     pub(crate) fn new(
         mut core: RuntimeCore,
@@ -697,6 +707,7 @@ pub(crate) fn shared_window_parts<S: 'static>(
 }
 
 /// Builds a [`SharedRuntime<S>`] for a shared secondary window described by `spec`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn shared_runtime_for_spec<S: 'static>(
     spec: &SharedWindowSpec<S>,
     shared: Rc<SharedState<S>>,

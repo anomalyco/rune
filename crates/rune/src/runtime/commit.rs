@@ -339,7 +339,7 @@ impl CommitState {
     pub(in crate::runtime) fn note_commit_kind(&mut self, kind: &'static str) {
         self.last_commit_kind = Some(kind);
     }
-    pub(crate) fn take_commit_kind(&mut self) -> Option<&'static str> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn take_commit_kind(&mut self) -> Option<&'static str> {
         self.last_commit_kind.take()
     }
 

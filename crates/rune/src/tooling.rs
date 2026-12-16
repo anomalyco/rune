@@ -470,7 +470,7 @@ pub(crate) const WITHOUT_TOOLING: &str = "this build has no agent tooling (--sna
 #[derive(Debug)]
 pub(crate) enum StartError {
     Window(String),
-    Headless(String),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] Headless(String),
     #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
     CheckFailed(String),
     #[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
@@ -752,7 +752,7 @@ pub(crate) mod headless_run;
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) mod inspect_socket;
 #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
-pub(crate) use crate::devtools::inspect_socket;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))] pub(crate) use crate::devtools::inspect_socket;
 #[cfg(any(feature = "tooling", feature = "devtools", test))] pub(crate) mod interaction;
 pub(crate) mod perf_warn;
 #[cfg(feature = "devtools")] pub mod preview;

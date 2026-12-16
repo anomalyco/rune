@@ -1,0 +1,1 @@
+- **Clear 128 `wasm32-unknown-unknown` `rustc` warnings across `rune` and `rune-image`:** Scope `dead_code` and `unused_imports` attributes to `wasm32` (and narrow `Gpu::webgl2_required_limits_for` to `not(test)`) across 65 files so WebGPU, WebGL2, and companion `wasm32` checks drop native-only warning noise without hiding native dead code or changing runtime behavior.

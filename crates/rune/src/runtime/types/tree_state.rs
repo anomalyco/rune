@@ -576,6 +576,7 @@ impl TreeState {
     }
 
     /// The path of the element keyed `key`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn key_path(&self, key: &str) -> Option<String> {
         self.nodes

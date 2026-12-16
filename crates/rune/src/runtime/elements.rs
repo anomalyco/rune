@@ -234,7 +234,7 @@ impl Pose {
 impl RuntimeCore {
     /// Tracks the last tick sampled, by element path and property name: what spent this
     /// frame animating. Tracks of nodes no longer in the tree report their node id.
-    pub(crate) fn touched_tracks(&self) -> Vec<(String, &'static str, bool)> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn touched_tracks(&self) -> Vec<(String, &'static str, bool)> {
         let store = self.scene.store();
         let mut out: Vec<_> = store.touched_tracks().map(|(track, node, p)| {
             let path = self.tree.node_by_id(node).map_or_else(|| format!("node:{}", node.0), |n| n.path.to_string());
@@ -699,7 +699,7 @@ impl RuntimeCore {
 
     /// Presented shadows for every presented node that has at least one, keyed by element path,
     /// for `--tree` JSON.
-    pub(crate) fn presented_shadows_by_path(&self) -> HashMap<String, Vec<crate::el::Shadow>> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn presented_shadows_by_path(&self) -> HashMap<String, Vec<crate::el::Shadow>> {
         self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
             self.scene.presented(n.id)?;
             let shadows = self.presented_shadows_at(i);
@@ -709,7 +709,7 @@ impl RuntimeCore {
 
     /// Unscaled local first-baseline offset (layout points from the element's top border edge)
     /// for each presented node that produced one, keyed by element path, for `--tree` JSON.
-    pub(crate) fn presented_baselines_by_path(&self) -> HashMap<String, f32> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn presented_baselines_by_path(&self) -> HashMap<String, f32> {
         let s = self.env.scale;
         self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
             self.scene.presented(n.id)?;

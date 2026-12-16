@@ -23,6 +23,7 @@ pub(crate) enum Cover {
 }
 
 /// A shown window's sight.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sight {
     Seen,
