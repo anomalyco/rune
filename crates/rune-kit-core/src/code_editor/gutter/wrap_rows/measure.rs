@@ -89,22 +89,17 @@ fn is_strict_majority_default(line_count: usize, override_count: usize, default_
     override_count.saturating_mul(2) < line_count && default_h.is_finite() && default_h > 0.0
 }
 
-/// Rebases sparse overrides onto the modal `first_subrow_height` across all lines.
-/// When `exact_modal` is `true`, breaks ties identically to [`StreamingMetricsBuilder::finish`].
+/// Rebases sparse overrides onto the modal `first_subrow_height` across all lines,
+/// breaking ties identically to [`StreamingMetricsBuilder::finish`].
 fn rebase_overrides(
     rows: &VisualRowCounts,
     default_row_height: &mut f32,
     overrides: &mut Vec<(u32, f32, f32)>,
     line_px: f32,
-    exact_modal: bool,
 ) {
     let line_count = rows.line_count();
     let old_default = *default_row_height;
-    if exact_modal {
-        if overrides.is_empty() || is_strict_majority_default(line_count, overrides.len(), old_default) {
-            return;
-        }
-    } else if overrides.len() <= line_count / 2 {
+    if overrides.is_empty() || is_strict_majority_default(line_count, overrides.len(), old_default) {
         return;
     }
     let mut counts: HashMap<u32, usize> = HashMap::new();
@@ -135,10 +130,8 @@ fn rebase_overrides(
         };
         push_override_if_needed(idx, vis, lh, fh, new_default, &mut rebased);
     }
-    if exact_modal || rebased.len() < overrides.len() {
-        *default_row_height = new_default;
-        *overrides = rebased;
-    }
+    *default_row_height = new_default;
+    *overrides = rebased;
 }
 
 #[derive(Clone, Copy)]
@@ -434,14 +427,12 @@ fn metrics_match_old(old: &CachedLineMetrics, idx: usize, lm: LineRowMetrics, de
 }
 
 /// Patches sorted, non-overlapping same-length spans `(lo, start_in_changed, end_in_changed)` onto
-/// `old`, reusing `old` when all patched metrics are unchanged (unless `exact_modal` rebases a
-/// non-majority default height).
+/// `old`, reusing `old` when all patched metrics are unchanged and its default height stays exact.
 pub(super) fn patch_measured_spans(
     old: &CachedLineMetrics,
     changed: &[LineRowMetrics],
     span_offsets: &[(usize, usize, usize)],
     line_px: f32,
-    exact_modal: bool,
 ) -> CachedLineMetrics {
     let mut default_row_height = old.default_row_height();
     let unchanged = span_offsets.iter().all(|&(lo, s, e)| {
@@ -452,15 +443,12 @@ pub(super) fn patch_measured_spans(
     });
     let old_ov = old.height_overrides();
     if unchanged {
-        if !exact_modal
-            || old_ov.is_empty()
-            || is_strict_majority_default(old.line_count(), old_ov.len(), default_row_height)
-        {
+        if old_ov.is_empty() || is_strict_majority_default(old.line_count(), old_ov.len(), default_row_height) {
             return old.clone();
         }
         let mut rebased = old_ov.to_vec();
         let before = default_row_height.to_bits();
-        rebase_overrides(old.rows_ref(), &mut default_row_height, &mut rebased, line_px, true);
+        rebase_overrides(old.rows_ref(), &mut default_row_height, &mut rebased, line_px);
         if default_row_height.to_bits() == before {
             return old.clone();
         }
@@ -494,7 +482,7 @@ pub(super) fn patch_measured_spans(
         }
     }
     new_overrides.extend_from_slice(&old_ov[ov_pos..]);
-    rebase_overrides(&new_rows, &mut default_row_height, &mut new_overrides, line_px, exact_modal);
+    rebase_overrides(&new_rows, &mut default_row_height, &mut new_overrides, line_px);
     CachedLineMetrics::from_parts(new_rows, default_row_height, new_overrides.into())
 }
 
@@ -554,7 +542,7 @@ pub(super) fn build_same_len_blocks(
         span_offsets.push((lo, out_start, scratch.changed.len()));
     }
 
-    patch_measured_spans(old, &scratch.changed, &span_offsets, line_px, false)
+    patch_measured_spans(old, &scratch.changed, &span_offsets, line_px)
 }
 
 /// Re-measures only `[prefix .. line_count - suffix)` and splices rows and height overrides.
@@ -640,7 +628,7 @@ pub(super) fn build_spliced(
             }
         }
     }
-    rebase_overrides(&new_rows, &mut default_row_height, &mut new_overrides, line_px, false);
+    rebase_overrides(&new_rows, &mut default_row_height, &mut new_overrides, line_px);
     CachedLineMetrics::from_parts(new_rows, default_row_height, new_overrides.into())
 }
 

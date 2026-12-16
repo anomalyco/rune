@@ -378,7 +378,7 @@ fn measure_from_narrower(
     if span_offsets.is_empty() {
         return Some(ref_cached.clone());
     }
-    Some(patch_measured_spans(ref_cached, &scratch.changed, &span_offsets, style.line_px(), true))
+    Some(patch_measured_spans(ref_cached, &scratch.changed, &span_offsets, style.line_px()))
 }
 
 struct WidthReuseResult {

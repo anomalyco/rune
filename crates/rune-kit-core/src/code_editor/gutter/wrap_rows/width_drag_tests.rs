@@ -282,23 +282,34 @@ fn five_hundred_frame_drag_preserves_warm_siblings_and_tier2_superblock_parity()
     .unwrap();
 }
 
+fn make_line(slice: &str, base: usize, end: LineEnd, top: f32, height: f32) -> MeasuredLine {
+    let mut x = 0.0f32;
+    let mut clusters = Vec::new();
+    let mut carets = vec![CaretStop { byte: base, side: CaretSide::Downstream, x: 0.0 }];
+    for (rel, ch) in slice.char_indices() {
+        let b0 = base + rel;
+        let b1 = b0 + ch.len_utf8();
+        clusters.push(VisualCluster { bytes: b0..b1, x: x..x + 8.0 });
+        x += 8.0;
+        carets.push(CaretStop { byte: b1, side: CaretSide::Downstream, x });
+    }
+    MeasuredLine {
+        bytes: base..base + slice.len(),
+        end,
+        top,
+        height,
+        baseline: top + 13.5,
+        advance: x,
+        full_advance: x,
+        clusters,
+        carets,
+    }
+}
+
 #[test]
 fn non_monotone_widths_custom_measurer_line_starts_and_modal_ties() {
     // 1. Custom TextMeasurer (non-monotone: wraps only when width > 200) bypasses cross-width reuse.
     struct NonMonotoneMeasurer;
-    fn make_line(slice: &str, base: usize, end: LineEnd, top: f32, height: f32) -> MeasuredLine {
-        let mut x = 0.0f32;
-        let mut clusters = Vec::new();
-        let mut carets = vec![CaretStop { byte: base, side: CaretSide::Downstream, x: 0.0 }];
-        for (rel, ch) in slice.char_indices() {
-            let b0 = base + rel;
-            let b1 = b0 + ch.len_utf8();
-            clusters.push(VisualCluster { bytes: b0..b1, x: x..x + 8.0 });
-            x += 8.0;
-            carets.push(CaretStop { byte: b1, side: CaretSide::Downstream, x });
-        }
-        MeasuredLine { bytes: base..base + slice.len(), end, top, height, baseline: top + 13.5, advance: x, full_advance: x, clusters, carets }
-    }
     impl TextMeasurer for NonMonotoneMeasurer {
         fn layout(&self, req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
             let split = matches!(req.width, TextWidth::AtMost(w) if w > 200.0);
@@ -389,6 +400,96 @@ fn non_monotone_widths_custom_measurer_line_starts_and_modal_ties() {
 }
 
 #[test]
+fn incremental_edit_modal_tie_then_widen_matches_oracle() {
+    // 1. Default measurer: 50/50 tie after incremental edit stays exact when widening single-row docs.
+    for (seed_tall, edit_idx, replacement) in [(5usize, 1usize, "plain"), (3usize, 3usize, "中文 🚀")] {
+        std::thread::spawn(move || {
+            let style = Kit::neutral(true).ty.mono;
+            let mut lines: Vec<&str> = (0..8).map(|i| if i < seed_tall { "中文 🚀" } else { "plain" }).collect();
+            let doc0 = lines.join("\n");
+            let _ = line_metrics_per_logical_line(&doc0, lines.len(), style, Some(600.0), false, None);
+
+            lines[edit_idx] = replacement;
+            let doc1 = lines.join("\n");
+            take_measured_logical_lines();
+            let edited = line_metrics_per_logical_line(&doc1, lines.len(), style, Some(600.0), false, None);
+            assert_eq!(take_measured_logical_lines(), 1, "seed_tall={seed_tall}: expected single-line splice");
+            let oracle_edit = line_metrics_per_logical_line_uncached(&doc1, lines.len(), style, Some(600.0), false, None);
+            take_measured_logical_lines();
+            assert_metrics_eq(&edited, &oracle_edit, &format!("modal tie edit seed_tall={seed_tall}"));
+            assert!(edited.is_uniform_one(), "seed_tall={seed_tall}: expected single-row doc at 600 pt");
+
+            for w in [Some(900.0_f32), None] {
+                take_measured_logical_lines();
+                let widened = line_metrics_per_logical_line(&doc1, lines.len(), style, w, false, None);
+                assert_eq!(take_measured_logical_lines(), 0, "seed_tall={seed_tall} w={w:?}: expected 0 re-measures");
+                let oracle_wide = line_metrics_per_logical_line_uncached(&doc1, lines.len(), style, w, false, None);
+                take_measured_logical_lines();
+                assert_metrics_eq(&widened, &oracle_wide, &format!("modal tie widen seed_tall={seed_tall} w={w:?}"));
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    // 2. Deterministic two-height measurer: verify exact 50/50 tie rebasing on both splice and Tier 2 blocks.
+    struct TwoHeightMeasurer {
+        short_h: f32,
+        tall_h: f32,
+    }
+    impl TextMeasurer for TwoHeightMeasurer {
+        fn layout(&self, req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+            let mut lines = Vec::new();
+            let mut y = 0.0f32;
+            let mut start = 0usize;
+            let bytes = req.display.as_bytes();
+            loop {
+                let rel_nl = bytes[start..].iter().position(|&b| b == b'\n');
+                let end = rel_nl.map_or(bytes.len(), |r| start + r);
+                let line_end = if rel_nl.is_some() { LineEnd::HardBreak } else { LineEnd::EndOfText };
+                let slice = &req.display[start..end];
+                let h = if slice == "T" { self.tall_h } else { self.short_h };
+                lines.push(make_line(slice, start, line_end, y, h));
+                y += h;
+                let Some(r) = rel_nl else { break };
+                start += r + 1;
+            }
+            Some(MeasuredText { lines })
+        }
+    }
+
+    std::thread::spawn(|| {
+        let style = Kit::neutral(true).ty.mono;
+        let short_h = style.line_px() + 1.0;
+        let tall_h = style.line_px() + 7.0;
+        let mut ts = TextSystem::default().with_measurer(Rc::new(TwoHeightMeasurer { short_h, tall_h }));
+        rune::text::lend(&mut ts, || {
+            for (label, n, seed_tall, edit_idx, expected_measured) in [
+                ("tier1_splice", 8usize, 5usize, 1usize, 1usize),
+                ("tier2_blocks", 22_000, 11_001, 0, 32),
+            ] {
+                let mut lines: Vec<&str> = (0..n).map(|i| if i < seed_tall { "T" } else { "S" }).collect();
+                let doc0 = lines.join("\n");
+                let seeded = line_metrics_per_logical_line(&doc0, n, style, Some(600.0), false, None);
+                assert_eq!(seeded.default_row_height().to_bits(), tall_h.to_bits(), "{label}: seeded majority");
+
+                lines[edit_idx] = "S";
+                let doc1 = lines.join("\n");
+                take_measured_logical_lines();
+                let edited = line_metrics_per_logical_line(&doc1, n, style, Some(600.0), false, None);
+                assert_eq!(take_measured_logical_lines(), expected_measured, "{label}: incremental line count");
+                let oracle = line_metrics_per_logical_line_uncached(&doc1, n, style, Some(600.0), false, None);
+                take_measured_logical_lines();
+                assert_eq!(edited.default_row_height().to_bits(), short_h.to_bits(), "{label}: 50/50 tie must rebase");
+                assert_metrics_eq(&edited, &oracle, label);
+            }
+        });
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn folded_gutter_plan_cache_parity_across_nested_folds_width_drag_and_caret_moves() {
     std::thread::spawn(|| {
         let style = Kit::neutral(true).ty.mono;
@@ -431,7 +532,7 @@ fn folded_gutter_plan_cache_parity_across_nested_folds_width_drag_and_caret_move
         for (cfg_label, ranges) in &fold_configs {
             let fm = FoldMap::new(line_count, ranges);
             let fm_opt = fm.has_folds().then_some(&fm);
-            let disp = fm_opt.map_or_else(|| src.clone(), |f| f.display_text(&src, None));
+            let disp = fm_opt.map_or_else(|| src.clone(), |f| f.display_text(&src, None).into_owned());
 
             for &w in &[Some(480.0_f32), Some(320.0), Some(200.0), Some(140.0), Some(260.0), Some(480.0), None] {
                 let mut first_plan: Option<GutterPlan> = None;
@@ -462,8 +563,8 @@ fn folded_gutter_plan_cache_parity_across_nested_folds_width_drag_and_caret_move
                     assert!(bytes_now > 0 && bytes_now <= TEST_MAX_PLAN_CACHE_BYTES, "{cfg_label} bytes={bytes_now}");
                     if let Some(prev) = &first_plan {
                         assert_eq!(bytes_now, cached_bytes_at_w, "{cfg_label} w={w:?}: caret move must hit cache");
-                        assert!(Rc::ptr_eq(&got.fold_markers, &prev.fold_markers));
-                        assert!(Rc::ptr_eq(&got.collapsed_fold_ends, &prev.collapsed_fold_ends));
+                        assert_eq!(got.fold_markers, prev.fold_markers);
+                        assert_eq!(got.collapsed_fold_ends, prev.collapsed_fold_ends);
                         assert!(Rc::ptr_eq(&got.vis_sources, &prev.vis_sources));
                     } else {
                         cached_bytes_at_w = bytes_now;
