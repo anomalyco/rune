@@ -237,7 +237,7 @@ impl TimeField {
         }
 
         self.common
-            .finish_container(show_invalid, seg_row, self.trailing, wire.as_ref())
+            .finish_container(&prefix, show_invalid, seg_row, self.trailing, wire.as_ref())
     }
 }
 

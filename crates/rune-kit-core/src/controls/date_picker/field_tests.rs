@@ -440,3 +440,49 @@ fn kit_fields_forward_year_navigation_and_on_paste_rejected() {
         ]
     );
 }
+
+#[test]
+fn kit_reexports_segment_types_and_preserves_paste_across_unwired_build() {
+    use rune::ClipboardContent;
+
+    use crate::{
+        DateSegment, DateTimeFieldState, DateTimeSegment, SegmentEditPhase, TimeFieldState,
+        TimeSegment, TimeValue,
+    };
+
+    let mut rt = mount(Harness::with(None));
+    assert!(!rt.state.date.has_draft());
+    assert_eq!(rt.state.date.draft(DateSegment::Month), None);
+
+    // Leading '0' enters Typing without exposing Some(0) as the month draft.
+    click(&mut rt, "due-month");
+    send_key(&mut rt, Key::Text("0".into()));
+    assert_eq!(
+        rt.state.date.phase(),
+        SegmentEditPhase::Typing { segment: DateSegment::Month, buffer: 0, digits: 1 }
+    );
+    assert_eq!(rt.state.date.draft(DateSegment::Month), None);
+    assert!(rt.state.date.has_draft());
+    send_key(&mut rt, Key::Text("5".into()));
+    assert_eq!(rt.state.date.month(), Some(5));
+    assert_eq!(rt.state.date.draft(DateSegment::Month), Some(5));
+
+    // Re-exported time and date-time segment types match the state draft accessors.
+    let mut time = TimeFieldState::empty();
+    let dt = DateTimeFieldState::empty();
+    assert_eq!(time.draft(TimeSegment::Hour), None);
+    assert_eq!(dt.draft(DateTimeSegment::Time(TimeSegment::Minute)), None);
+    time.set_value(TimeValue::hm(13, 30));
+    assert_eq!(time.draft(TimeSegment::Period), Some(1));
+
+    // An unwired same-key kit DateField dry render must not drop an in-flight paste.
+    send_key(&mut rt, Key::Command('v'));
+    let k = Kit::neutral(true);
+    let mut scratch = Vec::new();
+    let _ = DateField::new(&rt.state.date).key("due").build(&k, &mut scratch);
+    let reqs = rt.take_clipboard_read_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(rt.complete_clipboard_read(reqs[0].id, ClipboardContent::new("2026-07-04")));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 7, 4));
+}

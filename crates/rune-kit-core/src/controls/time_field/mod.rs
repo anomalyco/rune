@@ -11,7 +11,7 @@ pub(crate) mod picker;
 pub(crate) mod segment_ui;
 
 use rune::{Color, El, TextStyle, row};
-use rune_headless::{DatePickerPopover, TimeSegment};
+use rune_headless::DatePickerPopover;
 
 use self::picker::{BindPopover, wrap_styled_picker_popover};
 use self::segment_ui::{SegmentLook, field_colors_and_height, leading_icon, time_separator_el};
@@ -20,8 +20,8 @@ use crate::{Kit, State, glyphs};
 
 pub use date_time::DateTimeField;
 pub use rune_headless::{
-    DateFieldFormat, DateOrder, DateSep, DateTimeFieldState, DateTimeValue, DateValue, HourCycle,
-    ParseDateTimeError, TimeFieldState, TimeValue, Weekday,
+    DateFieldFormat, DateOrder, DateSep, DateTimeFieldState, DateTimeSegment, DateTimeValue,
+    DateValue, HourCycle, ParseDateTimeError, TimeFieldState, TimeSegment, TimeValue, Weekday,
 };
 
 /// Shared `Kit` presentation and accessibility state for [`TimeField`], [`DateTimeField`], and

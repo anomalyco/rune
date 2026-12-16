@@ -42,6 +42,27 @@ impl DateSlots {
         DateValue::new(self.year?, self.month?, self.day?)
     }
 
+    pub(crate) const fn has_any(&self) -> bool {
+        self.year.is_some() || self.month.is_some() || self.day.is_some()
+    }
+
+    pub(crate) const fn draft(&self, seg: DateSegment) -> Option<u32> {
+        match seg {
+            DateSegment::Year => match self.year {
+                Some(y) if y >= 0 => Some(y as u32),
+                _ => None,
+            },
+            DateSegment::Month => match self.month {
+                Some(m) => Some(m as u32),
+                None => None,
+            },
+            DateSegment::Day => match self.day {
+                Some(d) => Some(d as u32),
+                None => None,
+            },
+        }
+    }
+
     pub(crate) fn max_day(&self) -> u8 {
         let y = self.year.unwrap_or(DEFAULT_STEP_YEAR);
         let m = self.month.unwrap_or(1);

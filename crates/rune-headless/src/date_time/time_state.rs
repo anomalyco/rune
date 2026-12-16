@@ -67,6 +67,47 @@ impl TimeFieldState {
         self.value
     }
 
+    /// Current draft value stored in `segment`, or `None` if that segment is still empty
+    /// (`TimeSegment::Period` returns `Some(0)` for AM and `Some(1)` for PM; hours use canonical
+    /// 24-hour form `0..=23`).
+    pub fn draft(&self, segment: TimeSegment) -> Option<u32> {
+        match segment {
+            TimeSegment::Hour => self.hour.map(u32::from),
+            TimeSegment::Minute => self.minute.map(u32::from),
+            TimeSegment::Second => self.second.map(u32::from),
+            TimeSegment::Period => self.pm.map(u32::from),
+        }
+    }
+
+    /// Current draft hour slot in canonical 24-hour form (`0..=23`), if entered.
+    pub fn hour(&self) -> Option<u8> {
+        self.hour
+    }
+
+    /// Current draft minute slot (`0..=59`), if entered.
+    pub fn minute(&self) -> Option<u8> {
+        self.minute
+    }
+
+    /// Current draft second slot (`0..=59`), if entered.
+    pub fn second(&self) -> Option<u8> {
+        self.second
+    }
+
+    /// Current draft AM/PM period (`Some(false)` for AM, `Some(true)` for PM), if entered.
+    pub fn is_pm(&self) -> Option<bool> {
+        self.pm
+    }
+
+    /// Whether any segment currently holds a draft value or an active in-progress digit buffer.
+    pub fn has_draft(&self) -> bool {
+        self.hour.is_some()
+            || self.minute.is_some()
+            || self.second.is_some()
+            || self.pm.is_some()
+            || matches!(self.phase, SegmentEditPhase::Typing { .. })
+    }
+
     /// Whether the accepted value is empty (`None`).
     pub fn is_empty(&self) -> bool {
         self.value.is_none()

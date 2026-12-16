@@ -61,6 +61,33 @@ impl DateFieldState {
         self.value
     }
 
+    /// Current draft value stored in `segment`, or `None` if that segment is still empty
+    /// (including while a leading `'0'` is buffered before a valid digit is applied).
+    pub fn draft(&self, segment: DateSegment) -> Option<u32> {
+        self.slots.draft(segment)
+    }
+
+    /// Current draft year slot, if entered.
+    pub fn year(&self) -> Option<i32> {
+        self.slots.year
+    }
+
+    /// Current draft month slot (`1..=12`), if entered.
+    pub fn month(&self) -> Option<u8> {
+        self.slots.month
+    }
+
+    /// Current draft day slot (`1..=31`), if entered.
+    pub fn day(&self) -> Option<u8> {
+        self.slots.day
+    }
+
+    /// Whether any segment currently holds a draft value or an active in-progress digit buffer
+    /// (such as a leading `'0'` typed into an empty month, day, or year segment).
+    pub fn has_draft(&self) -> bool {
+        self.slots.has_any() || matches!(self.phase, SegmentEditPhase::Typing { .. })
+    }
+
     /// Whether the accepted value is empty (`None`).
     pub fn is_empty(&self) -> bool {
         self.value.is_none()
