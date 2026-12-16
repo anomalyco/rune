@@ -534,12 +534,18 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
         ServerCmd::PtrButton {
             ptr: ptr_id,
             serial: 16,
+            button: BTN_RIGHT,
+            pressed: false,
+        },
+        ServerCmd::PtrButton {
+            ptr: ptr_id,
+            serial: 17,
             button: BTN_LEFT,
             pressed: true,
         },
         ServerCmd::PtrLeave {
             ptr: ptr_id,
-            serial: 17,
+            serial: 18,
             surface: parent_sid,
         },
     ] {
@@ -618,7 +624,7 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
         })
         .expect("enter child");
     assert!(leave_root < enter_child);
-    // Only the pressed button on parent_wl emitted OutsidePointerPress (not release serial 15).
+    // Only the pressed button on parent_wl emitted OutsidePointerPress (not releases serial 15/16).
     let outside_count = evs
         .iter()
         .filter(|e| matches!(e, WirePopupEvent::OutsidePointerPress))

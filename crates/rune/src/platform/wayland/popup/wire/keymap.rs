@@ -1,24 +1,157 @@
-//! Lazy per-seat XKB keymap, modifier decoding, and fallback physical-key translation for Wayland
-//! `xdg_popup` surfaces.
+//! Lazy per-seat XKB keymap, modifier decoding, XKB dead-key compose, post-transition dual-modifier
+//! tracking, and fallback physical-key translation for Wayland `xdg_popup` surfaces.
 //!
-//! Reuses Rune's canonical `layer_shell::xkb`, `layer_shell_machine::{keyboard, keymap_cache}`,
-//! `input::xkb_mods`, `input::key_table::mods_from_keys`, `shortcuts::us_char`,
+//! Reuses Rune's canonical `layer_shell::xkb`, `layer_shell_machine::{compose_cache, keyboard,
+//! keymap_cache}`, `input::{dead_key, xkb_mods, key_table::mods_from_keys}`, `shortcuts::us_char`,
 //! `window::consumed_from`, and winit's `PhysicalKeyExtScancode` in pure safe Rust.
 
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 
 use winit::platform::scancode::PhysicalKeyExtScancode;
 
+use crate::input::dead_key;
 use crate::input::key_table::mods_from_keys;
 use crate::input::xkb_mods::{ResolvedModMasks, resolve_keymap_masks};
 use crate::platform::layer_shell::{modifier_keysym, named_keysym, xkb};
+use crate::platform::layer_shell_machine::compose_cache::{
+    Compiled, ComposePool, Lookup, MAX_LOCALES, compile_for_locale,
+};
 use crate::platform::layer_shell_machine::keyboard::{
-    ComposeOutcome, ModState, decode_keymap, key_event_from, physical_text, xkb_keycode,
+    ComposeAction, ComposeOutcome, ModState, compose_action, compose_locale, decode_keymap,
+    key_event_from, key_event_with_compose, physical_text, xkb_keycode,
 };
 use crate::platform::layer_shell_machine::keymap_cache::KeymapCache;
 use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode};
+
+// Per-side modifier bits so releasing one side (e.g. `ShiftLeft` while `ShiftRight` is still held)
+// keeps the modifier active until the peer releases or authoritative `wl_keyboard.modifiers` clears
+// it.
+const HELD_SHIFT_L: u16 = 1 << 0;
+const HELD_SHIFT_R: u16 = 1 << 1;
+const HELD_CTRL_L: u16 = 1 << 2;
+const HELD_CTRL_R: u16 = 1 << 3;
+const HELD_ALT_L: u16 = 1 << 4;
+const HELD_ALT_R: u16 = 1 << 5;
+const HELD_SUPER_L: u16 = 1 << 6;
+const HELD_SUPER_R: u16 = 1 << 7;
+const HELD_HYPER_L: u16 = 1 << 8;
+const HELD_HYPER_R: u16 = 1 << 9;
+const HELD_META_L: u16 = 1 << 10;
+const HELD_META_R: u16 = 1 << 11;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModKey {
+    Shift(u16, u16),
+    Ctrl(u16, u16),
+    Alt(u16, u16),
+    Super(u16, u16),
+    AltGraph,
+    Hyper(u16, u16),
+    Meta(u16, u16),
+}
+
+fn mod_key_from_xkb(
+    sym: u32,
+    base_sym: Option<u32>,
+    logical_modifier: Option<Modifier>,
+) -> Option<ModKey> {
+    match logical_modifier {
+        // Predict press/release only for momentary `ISO_Level3_Shift` (0xfe03); latch/lock
+        // (`0xfe04`/`0xfe05`) remain governed by authoritative `wl_keyboard.modifiers`.
+        Some(Modifier::AltGraph) if sym == 0xfe03 => return Some(ModKey::AltGraph),
+        Some(Modifier::HyperLeft) => return Some(ModKey::Hyper(HELD_HYPER_L, HELD_HYPER_R)),
+        Some(Modifier::HyperRight) => return Some(ModKey::Hyper(HELD_HYPER_R, HELD_HYPER_L)),
+        Some(Modifier::MetaLeft) => return Some(ModKey::Meta(HELD_META_L, HELD_META_R)),
+        Some(Modifier::MetaRight) => return Some(ModKey::Meta(HELD_META_R, HELD_META_L)),
+        _ => {}
+    }
+    // `Shift+Alt_L` / `Shift+Alt_R` produce `Meta_L` / `Meta_R` while level 0 stays `Alt_L`/`Alt_R`.
+    let lookup = match (sym, base_sym) {
+        (0xffe7 | 0xffe8, Some(base @ (0xffe9 | 0xffea))) => base,
+        _ => sym,
+    };
+    Some(match lookup {
+        0xffe1 => ModKey::Shift(HELD_SHIFT_L, HELD_SHIFT_R),
+        0xffe2 => ModKey::Shift(HELD_SHIFT_R, HELD_SHIFT_L),
+        0xffe3 => ModKey::Ctrl(HELD_CTRL_L, HELD_CTRL_R),
+        0xffe4 => ModKey::Ctrl(HELD_CTRL_R, HELD_CTRL_L),
+        0xffe9 => ModKey::Alt(HELD_ALT_L, HELD_ALT_R),
+        0xffea => ModKey::Alt(HELD_ALT_R, HELD_ALT_L),
+        0xffeb => ModKey::Super(HELD_SUPER_L, HELD_SUPER_R),
+        0xffec => ModKey::Super(HELD_SUPER_R, HELD_SUPER_L),
+        _ => return None,
+    })
+}
+
+fn mod_key_from_physical(physical: Option<PhysicalKeyCode>) -> Option<ModKey> {
+    Some(match physical? {
+        PhysicalKeyCode::ShiftLeft => ModKey::Shift(HELD_SHIFT_L, HELD_SHIFT_R),
+        PhysicalKeyCode::ShiftRight => ModKey::Shift(HELD_SHIFT_R, HELD_SHIFT_L),
+        PhysicalKeyCode::ControlLeft => ModKey::Ctrl(HELD_CTRL_L, HELD_CTRL_R),
+        PhysicalKeyCode::ControlRight => ModKey::Ctrl(HELD_CTRL_R, HELD_CTRL_L),
+        PhysicalKeyCode::AltLeft => ModKey::Alt(HELD_ALT_L, HELD_ALT_R),
+        PhysicalKeyCode::AltRight => ModKey::Alt(HELD_ALT_R, HELD_ALT_L),
+        PhysicalKeyCode::SuperLeft => ModKey::Super(HELD_SUPER_L, HELD_SUPER_R),
+        PhysicalKeyCode::SuperRight => ModKey::Super(HELD_SUPER_R, HELD_SUPER_L),
+        _ => return None,
+    })
+}
+fn reconcile_held_mod_sides(held: &mut u16, mods: Mods, ext: KeyModifierState) {
+    if !mods.shift {
+        *held &= !(HELD_SHIFT_L | HELD_SHIFT_R);
+    }
+    if !mods.ctrl {
+        *held &= !(HELD_CTRL_L | HELD_CTRL_R);
+    }
+    if !mods.alt {
+        *held &= !(HELD_ALT_L | HELD_ALT_R);
+    }
+    if !mods.logo {
+        *held &= !(HELD_SUPER_L | HELD_SUPER_R);
+    }
+    if !ext.hyper() {
+        *held &= !(HELD_HYPER_L | HELD_HYPER_R);
+    }
+    if !ext.xkb_meta() {
+        *held &= !(HELD_META_L | HELD_META_R);
+    }
+}
+
+fn step_side(held: &mut u16, side: u16, peer: u16, pressed: bool) -> bool {
+    if pressed {
+        *held |= side;
+        true
+    } else {
+        *held &= !side;
+        (*held & peer) != 0
+    }
+}
+
+fn apply_mod_transition(
+    (mods, ext): (Mods, KeyModifierState),
+    key: ModKey,
+    pressed: bool,
+    held: &mut u16,
+) -> (Mods, KeyModifierState) {
+    let mut shift = mods.shift;
+    let mut ctrl = mods.ctrl;
+    let mut alt = mods.alt;
+    let mut logo = mods.logo;
+    let mut next_ext = ext;
+    match key {
+        ModKey::Shift(s, p) => shift = step_side(held, s, p, pressed),
+        ModKey::Ctrl(s, p) => ctrl = step_side(held, s, p, pressed),
+        ModKey::Alt(s, p) => alt = step_side(held, s, p, pressed),
+        ModKey::Super(s, p) => logo = step_side(held, s, p, pressed),
+        ModKey::AltGraph => next_ext = ext.with_alt_graph(pressed),
+        ModKey::Hyper(s, p) => next_ext = ext.with_hyper(step_side(held, s, p, pressed)),
+        ModKey::Meta(s, p) => next_ext = ext.with_xkb_meta(step_side(held, s, p, pressed)),
+    }
+    (mods_from_keys(shift, ctrl, alt, logo), next_ext)
+}
 
 #[derive(Clone)]
 struct CompiledPopupKeymap {
@@ -31,6 +164,9 @@ thread_local! {
     /// close cycles (libxkbcommon refcounts are not atomic, so the cache stays UI-thread-local).
     static POPUP_KEYMAP_CACHE: RefCell<KeymapCache<CompiledPopupKeymap>> =
         const { RefCell::new(KeymapCache::new()) };
+    /// Bounded thread-local XKB compose-table pool matching `platform::layer_shell::compose`.
+    static POPUP_COMPOSE_POOL: RefCell<ComposePool<xkb::compose::Table, xkb::compose::OwnedSendTable>> =
+        RefCell::new(ComposePool::new(MAX_LOCALES));
 }
 
 fn compile_cached_keymap(text: String) -> Option<CompiledPopupKeymap> {
@@ -42,6 +178,128 @@ fn compile_cached_keymap(text: String) -> Option<CompiledPopupKeymap> {
             Some(CompiledPopupKeymap { keymap, mod_masks })
         })
     })
+}
+
+fn current_compose_locale() -> String {
+    compose_locale(rune_core::env::var)
+}
+
+fn compile_compose_table(locale: &str) -> Option<xkb::compose::Table> {
+    let context = xkb::Context::new()?;
+    xkb::compose::Table::new_from_locale(&context, OsStr::new(locale))
+}
+
+fn compose_worker(locale: &str, try_c: bool) -> Compiled<xkb::compose::OwnedSendTable> {
+    compile_for_locale(locale, try_c, |loc| {
+        xkb::compose::OwnedSendTable::new_from_locale(OsStr::new(loc))
+    })
+}
+
+fn compose_state_from(table: Option<xkb::compose::Table>) -> Option<xkb::compose::State> {
+    table.and_then(|t| xkb::compose::State::new(&t))
+}
+
+#[derive(Default)]
+enum PopupComposeSlot {
+    #[default]
+    None,
+    Pending(String),
+    Ready(xkb::compose::State),
+    Unavailable,
+}
+
+impl PopupComposeSlot {
+    fn on_keymap(&mut self, has_xkb: bool) {
+        if !has_xkb {
+            *self = Self::None;
+            return;
+        }
+        match self {
+            Self::Ready(compose) => compose.reset(),
+            Self::Unavailable => {}
+            Self::None | Self::Pending(_) => {
+                let locale = match self {
+                    Self::Pending(loc) => std::mem::take(loc),
+                    _ => current_compose_locale(),
+                };
+                let lookup = POPUP_COMPOSE_POOL.with(|cell| {
+                    cell.borrow_mut().try_get(
+                        &locale,
+                        xkb::compose::OwnedSendTable::into_table,
+                        compose_worker,
+                        compile_compose_table,
+                    )
+                });
+                *self = match lookup {
+                    Lookup::Ready(table) => match compose_state_from(table) {
+                        Some(state) => Self::Ready(state),
+                        None => Self::Unavailable,
+                    },
+                    Lookup::Pending => Self::Pending(locale),
+                };
+            }
+        }
+    }
+
+    fn for_key(&mut self, action: ComposeAction) -> Option<&mut xkb::compose::State> {
+        if action == ComposeAction::Feed
+            && let Self::Pending(locale) = self
+        {
+            let locale = std::mem::take(locale);
+            let table = POPUP_COMPOSE_POOL.with(|cell| {
+                cell.borrow_mut().wait(
+                    &locale,
+                    xkb::compose::OwnedSendTable::into_table,
+                    compile_compose_table,
+                )
+            });
+            *self = match compose_state_from(table) {
+                Some(state) => Self::Ready(state),
+                None => Self::Unavailable,
+            };
+        }
+        match self {
+            Self::Ready(compose) => Some(compose),
+            Self::None | Self::Pending(_) | Self::Unavailable => None,
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Self::Ready(compose) = self {
+            compose.reset();
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::None;
+    }
+}
+
+fn feed_compose(compose: &mut xkb::compose::State, sym: xkb::Keysym) -> ComposeOutcome {
+    use xkb::compose::{FeedResult, Status};
+    match compose.feed(sym) {
+        FeedResult::Ignored => ComposeOutcome::Nothing,
+        FeedResult::Accepted => match compose.status() {
+            Status::Nothing => ComposeOutcome::Nothing,
+            Status::Composing => ComposeOutcome::Composing,
+            Status::Composed => {
+                let text = compose.utf8();
+                compose.reset();
+                ComposeOutcome::Composed(text)
+            }
+            Status::Cancelled => {
+                compose.reset();
+                ComposeOutcome::Cancelled
+            }
+        },
+    }
+}
+
+fn physical_from_raw(raw_key: u32) -> Option<PhysicalKeyCode> {
+    match PhysicalKeyCode::from_scancode(raw_key) {
+        winit::keyboard::PhysicalKey::Code(code) => Some(code),
+        _ => None,
+    }
 }
 
 /// Reads a `wl_keyboard.keymap` fd from offset `0` via `read_exact_at` without moving the shared
@@ -62,11 +320,17 @@ pub(super) struct TranslatedKey {
     pub(super) modifier_state: KeyModifierState,
 }
 
-/// Per-seat lazy XKB state and last `wl_keyboard.modifiers` snapshot.
+/// Per-seat lazy XKB state, compose slot, and last `wl_keyboard.modifiers` snapshot.
 pub(super) struct SeatKeymap {
     xkb: Option<xkb::State>,
     mod_masks: ResolvedModMasks,
     mod_state: Option<ModState>,
+    /// Post-transition modifier snapshot predicted from modifier `wl_keyboard.key` events (or
+    /// `wl_keyboard.enter.keys`) until the next authoritative `wl_keyboard.modifiers` arrives.
+    pending_mods: Option<(Mods, KeyModifierState)>,
+    held_mod_sides: u16,
+    compose: PopupComposeSlot,
+    escape_cancel: dead_key::State,
 }
 
 impl Default for SeatKeymap {
@@ -75,24 +339,125 @@ impl Default for SeatKeymap {
             xkb: None,
             mod_masks: ResolvedModMasks::fallback(),
             mod_state: None,
+            pending_mods: None,
+            held_mod_sides: 0,
+            compose: PopupComposeSlot::None,
+            escape_cancel: dead_key::State::default(),
         }
     }
 }
 
 impl SeatKeymap {
+    #[cfg(test)]
+    pub(super) fn from_in_memory_for_test(
+        keymap_src: &str,
+        compose_src: Option<&str>,
+    ) -> Option<Self> {
+        let context = xkb::Context::new()?;
+        let keymap = xkb::Keymap::new_from_str(&context, keymap_src)?;
+        let mod_masks = resolve_keymap_masks(&keymap);
+        let state = xkb::State::new(&keymap)?;
+        let compose = match compose_src {
+            Some(src) => {
+                let table =
+                    xkb::compose::Table::new_from_buffer(&context, src.as_bytes(), "en_US.UTF-8")?;
+                PopupComposeSlot::Ready(xkb::compose::State::new(&table)?)
+            }
+            None => PopupComposeSlot::Unavailable,
+        };
+        Some(Self {
+            xkb: Some(state),
+            mod_masks,
+            mod_state: None,
+            pending_mods: None,
+            held_mod_sides: 0,
+            compose,
+            escape_cancel: dead_key::State::default(),
+        })
+    }
+
     pub(super) fn clear(&mut self) {
         self.xkb = None;
         self.mod_masks = ResolvedModMasks::fallback();
         self.mod_state = None;
+        self.pending_mods = None;
+        self.held_mod_sides = 0;
+        self.compose.clear();
+        self.escape_cancel.reset();
     }
 
     pub(super) fn clear_xkb(&mut self) {
         self.xkb = None;
         self.mod_masks = ResolvedModMasks::fallback();
+        self.pending_mods = None;
+        self.compose.clear();
+        self.escape_cancel.reset();
+        let (mods, ext) = self.decoded_mods();
+        reconcile_held_mod_sides(&mut self.held_mod_sides, mods, ext);
+    }
+
+    pub(super) fn reset_compose(&mut self) {
+        self.compose.reset();
+        self.escape_cancel.reset();
+    }
+
+    pub(super) fn clear_pending_modifiers(&mut self) {
+        self.pending_mods = None;
+        self.held_mod_sides = 0;
     }
 
     pub(super) const fn has_mod_state(&self) -> bool {
-        self.mod_state.is_some()
+        self.mod_state.is_some() || self.pending_mods.is_some()
+    }
+
+    fn allow_mod_key(&self, key: ModKey) -> bool {
+        if self.xkb.is_none() {
+            return true;
+        }
+        match key {
+            ModKey::AltGraph => self.mod_masks.alt_graph != 0,
+            ModKey::Hyper(..) => self.mod_masks.hyper != 0,
+            ModKey::Meta(..) => self.mod_masks.meta != 0,
+            _ => true,
+        }
+    }
+
+    fn apply_mod_key(&mut self, key: ModKey, pressed: bool) {
+        if !self.allow_mod_key(key) {
+            return;
+        }
+        let next =
+            apply_mod_transition(self.current_mods(), key, pressed, &mut self.held_mod_sides);
+        self.pending_mods = Some(next);
+    }
+
+    fn resolve_mod_key(&self, raw_key: u32, physical: Option<PhysicalKeyCode>) -> Option<ModKey> {
+        if let (Some(xkb), Some(code_raw)) = (&self.xkb, xkb_keycode(raw_key)) {
+            let code = xkb::Keycode::new(code_raw);
+            let sym = xkb.key_get_one_sym(code);
+            let base_raw = xkb
+                .keymap()
+                .key_get_syms_by_level(code, xkb.key_get_layout(code), 0)
+                .first()
+                .map(|s| s.raw());
+            let logical_modifier = modifier_keysym(sym.raw(), base_raw);
+            mod_key_from_xkb(sym.raw(), base_raw, logical_modifier)
+        } else {
+            mod_key_from_physical(physical)
+        }
+    }
+
+    /// Seeds held-modifier tracking from `wl_keyboard.enter`'s `keys` `wl_array` (native-endian
+    /// `u32` evdev scancodes) so modifiers held at enter time are visible even before the
+    /// following `wl_keyboard.modifiers` event arrives.
+    pub(super) fn note_entered_keys(&mut self, keys: &[u8]) {
+        for chunk in keys.chunks_exact(4) {
+            let raw_key = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let physical = physical_from_raw(raw_key);
+            if let Some(mk) = self.resolve_mod_key(raw_key, physical) {
+                self.apply_mod_key(mk, true);
+            }
+        }
     }
 
     pub(super) fn apply_keymap_fd(&mut self, fd: OwnedFd, size: u32) {
@@ -111,6 +476,11 @@ impl SeatKeymap {
         if self.xkb.is_none() {
             self.mod_masks = ResolvedModMasks::fallback();
         }
+        self.pending_mods = None;
+        let (mods, ext) = self.decoded_mods();
+        reconcile_held_mod_sides(&mut self.held_mod_sides, mods, ext);
+        self.compose.on_keymap(self.xkb.is_some());
+        self.escape_cancel.reset();
     }
 
     pub(super) fn apply_modifiers(
@@ -129,9 +499,12 @@ impl SeatKeymap {
         if let Some(xkb) = &mut self.xkb {
             xkb.update_mask(depressed, latched, locked, 0, 0, group);
         }
+        self.pending_mods = None;
+        let (mods, ext) = self.decoded_mods();
+        reconcile_held_mod_sides(&mut self.held_mod_sides, mods, ext);
     }
 
-    pub(super) fn current_mods(&self) -> (Mods, KeyModifierState) {
+    fn decoded_mods(&self) -> (Mods, KeyModifierState) {
         if let Some(xkb) = &self.xkb {
             let masks = self.mod_masks;
             let active =
@@ -173,25 +546,74 @@ impl SeatKeymap {
         (mods, ext)
     }
 
-    pub(super) fn translate_key(&self, raw_key: u32, pressed: bool) -> TranslatedKey {
-        let physical = match PhysicalKeyCode::from_scancode(raw_key) {
-            winit::keyboard::PhysicalKey::Code(code) => Some(code),
-            _ => None,
-        };
-        let (mods, modifier_state) = self.current_mods();
-        if let (Some(xkb), Some(code_raw)) = (&self.xkb, xkb_keycode(raw_key)) {
-            let code = xkb::Keycode::new(code_raw);
-            let sym = xkb.key_get_one_sym(code);
-            let base_sym = xkb
-                .keymap()
-                .key_get_syms_by_level(code, xkb.key_get_layout(code), 0)
-                .first()
-                .copied();
+    pub(super) fn current_mods(&self) -> (Mods, KeyModifierState) {
+        self.pending_mods.unwrap_or_else(|| self.decoded_mods())
+    }
+
+    pub(super) fn translate_key(
+        &mut self,
+        raw_key: u32,
+        pressed: bool,
+        repeat: bool,
+    ) -> TranslatedKey {
+        let physical = physical_from_raw(raw_key);
+        let xkb_lookup = self
+            .xkb
+            .as_ref()
+            .zip(xkb_keycode(raw_key))
+            .map(|(xkb, code_raw)| {
+                let code = xkb::Keycode::new(code_raw);
+                let sym = xkb.key_get_one_sym(code);
+                let base_sym = xkb
+                    .keymap()
+                    .key_get_syms_by_level(code, xkb.key_get_layout(code), 0)
+                    .first()
+                    .copied();
+                let state_utf8 = xkb.key_get_utf8(code);
+                (sym, base_sym, state_utf8)
+            });
+        if let Some((sym, base_sym, state_utf8)) = xkb_lookup {
+            let base_raw = base_sym.map(xkb::Keysym::raw);
             let named = named_keysym(sym.raw());
-            let logical_modifier = modifier_keysym(sym.raw(), base_sym.map(xkb::Keysym::raw));
-            let state_utf8 = xkb.key_get_utf8(code);
+            let logical_modifier = modifier_keysym(sym.raw(), base_raw);
+            // Keep pre-transition modifiers for `compose_action` so tapping `Control` alone does
+            // not abort an in-progress dead-key sequence, while exposing post-transition modifiers
+            // on the emitted event before `wl_keyboard.modifiers` arrives.
+            let (pre_mods, _) = self.current_mods();
+            if !repeat && let Some(mk) = mod_key_from_xkb(sym.raw(), base_raw, logical_modifier) {
+                self.apply_mod_key(mk, pressed);
+            }
+            let (mods, modifier_state) = self.current_mods();
+            let is_escape = named == Some(Key::Escape);
+            let action = compose_action(pressed, repeat, pre_mods);
+            let outcome = match (self.compose.for_key(action), action) {
+                (Some(compose), ComposeAction::Feed) => feed_compose(compose, sym),
+                (Some(compose), ComposeAction::ResetAndBypass) => {
+                    compose.reset();
+                    ComposeOutcome::Nothing
+                }
+                (_, ComposeAction::Bypass) | (None, _) => ComposeOutcome::Nothing,
+            };
+            let swallowed = if matches!(outcome, ComposeOutcome::Cancelled) && is_escape {
+                self.escape_cancel.arm_swallow_escape();
+                true
+            } else {
+                self.escape_cancel
+                    .step_escape_swallow(is_escape, pressed, repeat)
+            };
+            if swallowed {
+                return TranslatedKey {
+                    physical,
+                    logical: None,
+                    text: None,
+                    consumed_mods: Mods::default(),
+                    logical_modifier: None,
+                    mods,
+                    modifier_state,
+                };
+            }
             let sym_utf8 = xkb::keysym_to_utf8(sym);
-            let text = physical_text(pressed, &ComposeOutcome::Nothing, &state_utf8, &sym_utf8);
+            let text = physical_text(pressed, &outcome, &state_utf8, &sym_utf8);
             let unmodified = base_sym.map(xkb::keysym_to_utf8).filter(|t| {
                 !t.is_empty()
                     && !if t.is_ascii() {
@@ -202,8 +624,14 @@ impl SeatKeymap {
             });
             let consumed_mods =
                 crate::window::consumed_from(false, mods, text.as_deref(), unmodified.as_deref());
-            let logical =
-                key_event_from(named, xkb::keysym_to_utf32(sym), state_utf8, mods, physical);
+            let logical = key_event_with_compose(
+                outcome,
+                named,
+                xkb::keysym_to_utf32(sym),
+                state_utf8,
+                mods,
+                physical,
+            );
             return TranslatedKey {
                 physical,
                 logical,
@@ -214,6 +642,10 @@ impl SeatKeymap {
                 modifier_state,
             };
         }
+        if !repeat && let Some(mk) = mod_key_from_physical(physical) {
+            self.apply_mod_key(mk, pressed);
+        }
+        let (mods, modifier_state) = self.current_mods();
         let (logical, text) = fallback_key_from_physical(physical, raw_key, mods, pressed);
         TranslatedKey {
             physical,
@@ -311,3 +743,7 @@ fn fallback_key_from_physical(
     }
     (None, None)
 }
+
+#[cfg(test)]
+#[path = "keymap_tests.rs"]
+mod tests;
