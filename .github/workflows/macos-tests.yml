@@ -78,6 +78,11 @@ jobs:
     if: needs.changes.outputs.test == 'true'
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 120
+    env:
+      # At opt-level=0, `rune --lib` test __text hits 644.5 MiB, exceeding Xcode ld-prime's +/-128 MiB arm64_b26
+      # reach; opt-level="s" below shrinks it ~3-4x while avoiding the rustc 1.99.1 aarch64 opt-level=1 PartialEq
+      # miscompile (Cargo.toml:258). Cap parallel jobs at 4 to bound rustc RSS on 6-vCPU runners.
+      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@v5
       - uses: taiki-e/install-action@nextest
@@ -87,9 +92,11 @@ jobs:
           cache-on-failure: true
       # Keep shader freshness, pipeline, rendering, font, menu, and macos_harness tests enabled.
       # Timestamp query tests self-skip when the virtual Metal adapter lacks TIMESTAMP_QUERY.
+      # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
       - name: Run unified rune unit, integration, motion stability, and macos_harness tests
         run: >-
           cargo nextest run --profile ci --no-fail-fast
+          --config 'profile.test.package.rune.opt-level="s"'
           -p rune
           --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
