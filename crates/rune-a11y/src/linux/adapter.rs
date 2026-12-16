@@ -93,8 +93,11 @@ impl EventSink {
 fn node_text<'a>(node: &NodeRef<'a>) -> Option<Cow<'a, str>> {
     if node.supports_text_ranges() {
         Some(Cow::Owned(node.document_range().text()))
+    } else if let Some((text, _)) = long_text(node) {
+        Some(Cow::Borrowed(text.0))
     } else {
-        long_text(node).map(|(text, _)| Cow::Borrowed(text.0))
+        // Never read raw `node.data().value()` so unmasked password inputs stay redacted.
+        node.is_text_input().then_some(Cow::Borrowed(""))
     }
 }
 
@@ -193,7 +196,11 @@ impl<'a> AdapterChangeHandler<'a> {
 
     fn emit_text_change_if_needed_parent(&mut self, old_node: &NodeRef<'_>, new_node: &NodeRef<'_>) {
         let id = new_node.id();
-        if self.checked_text_change.contains(&id) { return; }
+        if self.checked_text_change.contains(&id)
+            || (!NodeWrapper(old_node).supports_text() && !NodeWrapper(new_node).supports_text())
+        {
+            return;
+        }
         let (Some(old_text), Some(new_text)) = (node_text(old_node), node_text(new_node)) else {
             return;
         };
@@ -300,25 +307,59 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
 
     fn node_updated(&mut self, old_node: &NodeRef<'_>, new_node: &NodeRef<'_>, _flags: ChangeFlags) {
         self.emit_text_change_if_needed(old_node, new_node);
-        let (filter_old, filter_new) = (filter(old_node), filter(new_node));
-        if filter_new != filter_old {
-            if filter_new == FilterResult::Include {
-                if filter_old == FilterResult::ExcludeSubtree { self.add_subtree(new_node); } else { self.add_node(new_node); }
-            } else if filter_old == FilterResult::Include {
-                if filter_new == FilterResult::ExcludeSubtree { self.remove_subtree(old_node); } else { self.remove_node(old_node); }
+        match (filter(old_node), filter(new_node)) {
+            (FilterResult::ExcludeSubtree, FilterResult::Include) => self.add_subtree(new_node),
+            (FilterResult::ExcludeNode, FilterResult::Include) => self.add_node(new_node),
+            (FilterResult::Include, FilterResult::ExcludeSubtree) => self.remove_subtree(old_node),
+            (FilterResult::Include, FilterResult::ExcludeNode) => self.remove_node(old_node),
+            (FilterResult::ExcludeNode, FilterResult::ExcludeSubtree) => {
+                for child in old_node.filtered_children(&filter) {
+                    self.remove_subtree(&child);
+                }
             }
-        } else if filter_new == FilterResult::Include {
-            let (old_wrap, new_wrap) = (NodeWrapper(old_node), NodeWrapper(new_node));
-            let (old_ifaces, new_ifaces) = (old_wrap.interfaces(), new_wrap.interfaces());
-            let kept = old_ifaces & new_ifaces;
-            self.adapter.unregister_interfaces(new_wrap.id(), old_ifaces ^ kept);
-            self.adapter.register_interfaces(new_node.id(), new_ifaces ^ kept);
-            let bounds = *self.adapter.context.read_root_window_bounds();
-            new_wrap.notify_changes(&bounds, self.adapter, &old_wrap);
-            self.emit_text_selection_change(Some(old_node), new_node);
-            if new_node.is_selected() != old_node.is_selected() {
-                self.enqueue_selection_changed_if_needed(new_node);
+            (FilterResult::ExcludeSubtree, FilterResult::ExcludeNode) => {
+                for child in new_node.filtered_children(&filter) {
+                    self.add_subtree(&child);
+                }
             }
+            (FilterResult::Include, FilterResult::Include) => {
+                let (old_wrap, new_wrap) = (NodeWrapper(old_node), NodeWrapper(new_node));
+                let (old_ifaces, new_ifaces) = (old_wrap.interfaces(), new_wrap.interfaces());
+                let kept = old_ifaces & new_ifaces;
+                self.adapter.unregister_interfaces(new_wrap.id(), old_ifaces ^ kept);
+                self.adapter.register_interfaces(new_node.id(), new_ifaces ^ kept);
+                let clips = old_node.clips_children() || new_node.clips_children();
+                if clips {
+                    for new_child in new_node.filtered_children(&filter) {
+                        if old_node
+                            .tree
+                            .node_by_id(new_child.id())
+                            .is_some_and(|old| filter(&old) == FilterResult::ExcludeSubtree)
+                        {
+                            self.add_subtree(&new_child);
+                        }
+                    }
+                }
+                let bounds = *self.adapter.context.read_root_window_bounds();
+                new_wrap.notify_changes(&bounds, self.adapter, &old_wrap);
+                if clips {
+                    for old_child in old_node.filtered_children(&filter) {
+                        if new_node
+                            .tree
+                            .node_by_id(old_child.id())
+                            .is_some_and(|new| filter(&new) == FilterResult::ExcludeSubtree)
+                        {
+                            self.remove_subtree(&old_child);
+                        }
+                    }
+                }
+                self.emit_text_selection_change(Some(old_node), new_node);
+                if new_node.is_selected() != old_node.is_selected() {
+                    self.enqueue_selection_changed_if_needed(new_node);
+                }
+            }
+            (FilterResult::ExcludeNode, FilterResult::ExcludeNode)
+            | (FilterResult::ExcludeSubtree, FilterResult::ExcludeSubtree) => {}
         }
     }
 
@@ -399,6 +440,13 @@ impl TreeAdapter {
         let adapter = Self { id, sink, context };
         adapter.register_tree();
         if let Some(focus_id) = focus_id {
+            {
+                let tree = adapter.context.read_tree();
+                let root = tree.root();
+                if root.role() == Role::Window {
+                    adapter.window_activated(&NodeWrapper(&root));
+                }
+            }
             adapter.emit_object_event(focus_id, ObjectEvent::StateChanged(State::Focused, true));
         }
         adapter
@@ -412,7 +460,7 @@ impl TreeAdapter {
             }
         }
         let mut objects_to_add = Vec::new();
-        let (adapter_index, root_id) = {
+        let (adapter_index, root_id, is_window) = {
             let tree = self.context.read_tree();
             let mut app_context = self.context.write_app_context();
             app_context.toolkit_name = Some(tree.toolkit_name());
@@ -420,13 +468,16 @@ impl TreeAdapter {
             let adapter_index = app_context.adapter_index(self.id).unwrap();
             let root = tree.root();
             let root_id = root.id();
+            let is_window = root.role() == Role::Window;
             objects_to_add.push((root_id, NodeWrapper(&root).interfaces()));
             add_children(root, &mut objects_to_add);
-            (adapter_index, root_id)
+            (adapter_index, root_id, is_window)
         };
         for (id, interfaces) in objects_to_add {
             self.register_interfaces(id, interfaces);
-            if id == root_id { self.window_created(adapter_index, id); }
+        }
+        if is_window {
+            self.window_created(adapter_index, root_id);
         }
     }
 
