@@ -1,8 +1,8 @@
 use std::cell::Cell;
 
 use crate::{
-    Cx, Direction, El, Env, Live, Runtime, ScrollSpec, TextEdit, TextStyle, col, el, row,
-    text_input,
+    Cx, Direction, El, Env, GrowthSpec, Live, Runtime, ScrollSpec, TextEdit, TextStyle, col, el,
+    row, text_input,
 };
 
 const INTER: &[u8] = include_bytes!("../../../../assets/Inter-Regular.ttf");
@@ -389,7 +389,7 @@ fn scroll_anchor_explicit_scroll_to_stick_bottom_and_cx_caret_cooperate() {
     // 3. `stick_bottom: true` — detached stays detached (`let_down`), pinned unpins if caret pushed off.
     let mut rt_det = make_note_rt(80, 79, (360.0, 300.0), true, false);
     let max_narrow = scroll_state(&rt_det, "viewport").max;
-    rt_det.update(move |_, tx| tx.scroll_to_instant("viewport", 0.0, (max_narrow - 40.0).max(0.0) as f32));
+    rt_det.update(move |_, tx| tx.scroll_to_instant("viewport", 0.0, (max_narrow - 20.0).max(0.0) as f32));
     rt_det.frame(1.0 / 60.0);
     assert!(!scroll_state(&rt_det, "viewport").pinned(), "scrolled up detaches stick_bottom");
     assert_caret_visible_y(&rt_det, "viewport", "field", "detached caret visible before widen");
@@ -450,11 +450,12 @@ fn scroll_xy_ltr_and_rtl_reveal_caret_horizontally_on_narrow() {
         )
     }
 
-    for (label, dir, caret_at_end) in [("ltr", Direction::Ltr, true), ("rtl", Direction::Rtl, false)] {
+    for (label, dir) in [("ltr", Direction::Ltr), ("rtl", Direction::Rtl)] {
         let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi";
         let mut edit = TextEdit::new(line);
         edit.focused = true;
-        let pos = if caret_at_end { line.len() } else { 0 };
+        // Logical end sits on the trailing visual edge in both LTR (right) and RTL (left).
+        let pos = line.len();
         edit.anchor = pos;
         edit.focus = pos;
 
@@ -502,6 +503,7 @@ fn virtualized_text_input_rows_remount_and_keep_caret_visible_on_narrow() {
                         .key("rows")
                         .w_full()
                         .gap(8.0)
+                        .growth(GrowthSpec::default())
                         .children(children)
                         .virtualize(40.0),
                 ),
@@ -620,6 +622,7 @@ fn virtualized_height_only_resize_never_remounts_or_moves_scroll() {
                         .key("rows")
                         .w_full()
                         .gap(8.0)
+                        .growth(GrowthSpec::default())
                         .children(children)
                         .virtualize(40.0),
                 ),

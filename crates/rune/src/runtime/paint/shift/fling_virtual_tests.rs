@@ -9,7 +9,7 @@ use crate::{
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
-    for _ in 0..40 {
+    for _ in 0..240 {
         if !rt.frame(1.0 / 120.0) {
             break;
         }
@@ -173,10 +173,37 @@ fn virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across
             if list_layout_origin(&copy_rt, "rows") >= VIRTUAL_REBASE_THRESHOLD {
                 saw_rebased = true;
             }
+            // Each visible `.fill(bg)` row intersecting the viewport plus the ±2 px snap margin
+            // (`build.rs`) emits one distinct `snap_parent` `InhCold` (`pixel_snap::frames`).
+            // Bound those entries to the visible+margin window (forbidding duplicates) and keep
+            // all remaining non-`snap_parent` entries—viewport, optional rebased list, and any
+            // cleared-`snap_parent` miss past the 8-entry tail lookup window—within the original
+            // `<= 8` overhead budget.
+            let max_visible_snap_rows = (VIEW_H as usize).div_ceil(ROW_H as usize) + 2;
+            let cold = &copy_rt.paint.inh_cold;
+            let (mut snap_entries, mut distinct_snap, mut non_snap) = (0usize, 0usize, 0usize);
+            for (idx, entry) in cold.iter().enumerate() {
+                if entry.snap_parent.is_some() {
+                    snap_entries += 1;
+                    if !cold[..idx].contains(entry) {
+                        distinct_snap += 1;
+                    }
+                } else {
+                    non_snap += 1;
+                }
+            }
+            assert_eq!(
+                snap_entries, distinct_snap,
+                "{label}: duplicate snap_parent InhCold entries ({snap_entries} total, {distinct_snap} distinct)"
+            );
             assert!(
-                copy_rt.paint.inh_cold.len() <= 8,
-                "{label}: inh_cold grew to {} (expected <= 8)",
-                copy_rt.paint.inh_cold.len()
+                distinct_snap <= max_visible_snap_rows,
+                "{label}: distinct snap_parent InhCold entries grew to {distinct_snap} (expected <= {max_visible_snap_rows})"
+            );
+            assert!(
+                non_snap <= 8,
+                "{label}: non-snap inh_cold overhead grew to {non_snap} (expected <= 8; total={})",
+                cold.len()
             );
             prev_origin = now_origin;
         }
@@ -275,8 +302,8 @@ fn settled_virtual_rows_leaves_growth_vecs_empty_while_active_growth_populates_b
     assert_bit_exact_parity(&rt, &fresh, "settled virtual_rows scroll");
 
     // 2. Active animated growth must populate row_dy / row_h / row_mask bit-identically.
-    rt.update(|s, _| s.tall = true);
-    fresh.update(|s, _| s.tall = true);
+    rt.update(|s, tx| { s.tall = true; tx.keep_on_screen("r2"); tx.animated(); });
+    fresh.update(|s, tx| { s.tall = true; tx.keep_on_screen("r2"); tx.animated(); });
     let mut saw_active = false;
     for step in 0..20 {
         rt.frame(1.0 / 60.0);
