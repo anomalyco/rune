@@ -114,7 +114,43 @@ fn require_cycle() -> Check {
     )
 }
 
-/// Whole numbers come across as integers, through `Data` and through `Data::decode`.
+fn write_data_json(
+    data: &Data,
+    writer: &mut rune_json::JsonWriter<'_, String>,
+) -> Result<(), rune_json::JsonError> {
+    match data {
+        Data::Nil => writer.null(),
+        Data::Bool(b) => writer.bool(*b),
+        Data::Integer(i) => writer.i64(*i),
+        Data::Number(n) if n.is_finite() => writer.f64(*n),
+        Data::Number(_) => writer.null(),
+        Data::String(s) => writer.str(s),
+        Data::Bytes(bytes) => {
+            writer.begin_array()?;
+            for &b in bytes {
+                writer.u64(u64::from(b))?;
+            }
+            writer.end_array()
+        }
+        Data::List(items) => {
+            writer.begin_array()?;
+            for item in items {
+                write_data_json(item, writer)?;
+            }
+            writer.end_array()
+        }
+        Data::Map(fields) => {
+            writer.begin_object()?;
+            for (k, v) in fields {
+                writer.key(k)?;
+                write_data_json(v, writer)?;
+            }
+            writer.end_object()
+        }
+    }
+}
+
+/// Whole numbers come across as integers, through `Data` and through `rune_json` decoding.
 fn numbers() -> Check {
     let script = Script::new(
         "nums",
@@ -134,68 +170,78 @@ fn numbers() -> Check {
         big: i64,
         half: f64,
     }
-    impl<'de> serde::Deserialize<'de> for Values {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct ValuesVisitor;
-            impl<'de> serde::de::Visitor<'de> for ValuesVisitor {
-                type Value = Values;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("struct Values")
+    impl Values {
+        fn from_json_str(raw: &str) -> Result<Self, String> {
+            let opts = rune_json::ParseOptions {
+                reject_duplicate_keys: true,
+                ..rune_json::ParseOptions::new()
+            };
+            let doc = rune_json::parse_with(raw, opts).map_err(|e| e.to_string())?;
+            Self::from_node(doc.root())
+        }
+
+        fn from_data(data: &Data) -> Result<Self, String> {
+            let mut raw = String::new();
+            let mut writer = rune_json::JsonWriter::compact(&mut raw);
+            write_data_json(data, &mut writer).map_err(|e| e.to_string())?;
+            writer.finish().map_err(|e| e.to_string())?;
+            Self::from_json_str(&raw)
+        }
+
+        fn from_node(node: rune_json::Node<'_>) -> Result<Self, String> {
+            if let Some(mut seq) = node.iter_array() {
+                let small = seq
+                    .next()
+                    .ok_or("missing field `small`")?
+                    .as_i64()
+                    .ok_or("expected integer for `small`")?;
+                let big = seq
+                    .next()
+                    .ok_or("missing field `big`")?
+                    .as_i64()
+                    .ok_or("expected integer for `big`")?;
+                let half = seq
+                    .next()
+                    .ok_or("missing field `half`")?
+                    .as_f64()
+                    .ok_or("expected number for `half`")?;
+                if seq.next().is_some() {
+                    return Err("trailing elements in struct Values".into());
                 }
-                fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                    self,
-                    mut seq: A,
-                ) -> Result<Values, A::Error> {
-                    Ok(Values {
-                        small: seq
-                            .next_element()?
-                            .ok_or_else(|| serde::de::Error::missing_field("small"))?,
-                        big: seq
-                            .next_element()?
-                            .ok_or_else(|| serde::de::Error::missing_field("big"))?,
-                        half: seq
-                            .next_element()?
-                            .ok_or_else(|| serde::de::Error::missing_field("half"))?,
-                    })
-                }
-                fn visit_map<A: serde::de::MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> Result<Values, A::Error> {
-                    let (mut small, mut big, mut half) = (None, None, None);
-                    while let Some(key) = map.next_key::<String>()? {
-                        match key.as_str() {
-                            "small" => {
-                                if small.is_some() {
-                                    return Err(serde::de::Error::duplicate_field("small"));
-                                }
-                                small = Some(map.next_value()?);
-                            }
-                            "big" => {
-                                if big.is_some() {
-                                    return Err(serde::de::Error::duplicate_field("big"));
-                                }
-                                big = Some(map.next_value()?);
-                            }
-                            "half" => {
-                                if half.is_some() {
-                                    return Err(serde::de::Error::duplicate_field("half"));
-                                }
-                                half = Some(map.next_value()?);
-                            }
-                            _ => {
-                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                            }
+                return Ok(Self { small, big, half });
+            }
+            let Some(map) = node.iter_object() else {
+                return Err("expected struct Values".into());
+            };
+            let (mut small, mut big, mut half) = (None, None, None);
+            for (key, value) in map {
+                match key {
+                    "small" => {
+                        if small.is_some() {
+                            return Err("duplicate field `small`".into());
                         }
+                        small = Some(value.as_i64().ok_or("expected integer for `small`")?);
                     }
-                    Ok(Values {
-                        small: small.ok_or_else(|| serde::de::Error::missing_field("small"))?,
-                        big: big.ok_or_else(|| serde::de::Error::missing_field("big"))?,
-                        half: half.ok_or_else(|| serde::de::Error::missing_field("half"))?,
-                    })
+                    "big" => {
+                        if big.is_some() {
+                            return Err("duplicate field `big`".into());
+                        }
+                        big = Some(value.as_i64().ok_or("expected integer for `big`")?);
+                    }
+                    "half" => {
+                        if half.is_some() {
+                            return Err("duplicate field `half`".into());
+                        }
+                        half = Some(value.as_f64().ok_or("expected number for `half`")?);
+                    }
+                    _ => {}
                 }
             }
-            deserializer.deserialize_struct("Values", &["small", "big", "half"], ValuesVisitor)
+            Ok(Self {
+                small: small.ok_or("missing field `small`")?,
+                big: big.ok_or("missing field `big`")?,
+                half: half.ok_or("missing field `half`")?,
+            })
         }
     }
     let expected = Values {
@@ -203,17 +249,21 @@ fn numbers() -> Check {
         big: 1 << 40,
         half: 2.5,
     };
-    let decoded = data.decode::<Values>().map_err(|e| e.to_string());
-    let positional = Data::List(vec![Data::Integer(3), Data::Integer(1 << 40), Data::Number(2.5)])
-        .decode::<Values>()
-        .map_err(|e| e.to_string());
+    let decoded = Values::from_data(&data);
+    let positional = Values::from_data(&Data::List(vec![
+        Data::Integer(3),
+        Data::Integer(1 << 40),
+        Data::Number(2.5),
+    ]));
+    let rejects_dup = Values::from_json_str(r#"{"small":3,"small":4,"big":0,"half":0.0}"#).is_err();
     let ok = via_data == (Some(3), Some(1 << 40), Some(2.5))
         && decoded.as_ref() == Ok(&expected)
-        && positional.as_ref() == Ok(&expected);
+        && positional.as_ref() == Ok(&expected)
+        && rejects_dup;
     check(
         "numbers",
         ok,
-        format!("Data: {via_data:?}; Data::decode: {decoded:?}"),
+        format!("Data: {via_data:?}; rune_json decode: {decoded:?}"),
     )
 }
 

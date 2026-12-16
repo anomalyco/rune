@@ -2,6 +2,7 @@
 
 use std::io::{BufWriter, Write};
 
+use rune_json::JsonSink;
 use rune_ref::{Frame, Scene, generate};
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -74,25 +75,66 @@ fn parse_blame(xy: &str) -> Result<(u32, u32), Box<dyn std::error::Error>> {
     Ok((x.parse()?, y.parse()?))
 }
 
-fn write_json_pretty_stdout<T: serde::Serialize>(
+/// Adapts a `Write` stream (such as `BufWriter`) into a `rune_json::JsonSink` so large replay
+/// exports stream in `O(1)` memory instead of buffering the full JSON payload.
+///
+/// Latches the first I/O error and drops subsequent writes until [`Self::finish`] returns it.
+struct IoJsonSink<W> {
+    writer: W,
+    error: Option<std::io::Error>,
+}
+
+impl<W: Write> IoJsonSink<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            error: None,
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        if let Some(err) = self.error {
+            return Err(err);
+        }
+        self.writer.flush()
+    }
+}
+
+impl<W: Write> JsonSink for IoJsonSink<W> {
+    fn push_str(&mut self, s: &str) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Err(err) = self.writer.write_all(s.as_bytes()) {
+            self.error = Some(err);
+        }
+    }
+
+    fn push_char(&mut self, ch: char) {
+        let mut buf = [0u8; 4];
+        self.push_str(ch.encode_utf8(&mut buf));
+    }
+}
+
+fn write_json_pretty_stdout<T: rune_ref::json::ToJson>(
     value: &T,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stdout = std::io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer_pretty(&mut writer, value)?;
-    writer.write_all(b"\n")?;
-    writer.flush()?;
+    let mut sink = IoJsonSink::new(BufWriter::new(stdout.lock()));
+    rune_ref::json::to_sink_pretty(&mut sink, value)?;
+    sink.push_char('\n');
+    sink.finish()?;
     Ok(())
 }
 
-fn write_json_pretty_file<T: serde::Serialize>(
+fn write_json_pretty_file<T: rune_ref::json::ToJson>(
     path: &str,
     value: &T,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = std::fs::File::create(path)?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer_pretty(&mut writer, value)?;
-    writer.flush()?;
+    let mut sink = IoJsonSink::new(BufWriter::new(file));
+    rune_ref::json::to_sink_pretty(&mut sink, value)?;
+    sink.finish()?;
     Ok(())
 }
 
@@ -100,7 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let outputs = Outputs::parse(&args)?;
     let scene: Scene = if let Some(path) = flag_value(&args, "--scene") {
-        serde_json::from_slice(&std::fs::read(path)?)?
+        rune_ref::json::from_slice(&std::fs::read(path)?)?
     } else {
         generate::seeded(
             flag_value(&args, "--seed").map(str::parse).transpose()?.unwrap_or(0),
@@ -226,5 +268,65 @@ mod tests {
         let ok_args = argv(&["--blame", "63,63"]);
         let ok = Outputs::parse(&ok_args).unwrap();
         assert!(ok.validate_blame(&scene).is_ok());
+    }
+
+    #[test]
+    fn io_json_sink_streams_and_latches_first_error() {
+        struct FailAfter {
+            remaining: usize,
+            writes: usize,
+            flushed: bool,
+            out: Vec<u8>,
+        }
+        impl Write for FailAfter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                if self.remaining == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "pipe closed",
+                    ));
+                }
+                let n = buf.len().min(self.remaining);
+                self.out.extend_from_slice(&buf[..n]);
+                self.remaining -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushed = true;
+                Ok(())
+            }
+        }
+
+        let mut buf = Vec::new();
+        let mut ok_sink = IoJsonSink::new(BufWriter::new(&mut buf));
+        let atlas = rune_ref::Atlas {
+            width: 1,
+            height: 1,
+            data: vec![42],
+        };
+        rune_ref::json::to_sink_pretty(&mut ok_sink, &atlas).unwrap();
+        ok_sink.push_char('\n');
+        ok_sink.finish().unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            format!("{}\n", rune_ref::json::to_string_pretty(&atlas).unwrap())
+        );
+
+        let mut failing = FailAfter {
+            remaining: 2,
+            writes: 0,
+            flushed: false,
+            out: Vec::new(),
+        };
+        let mut err_sink = IoJsonSink::new(&mut failing);
+        err_sink.push_str("abcd");
+        err_sink.push_str("efgh");
+        err_sink.push_char('!');
+        let err = err_sink.finish().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(failing.out, b"ab");
+        assert_eq!(failing.writes, 2);
+        assert!(!failing.flushed);
     }
 }

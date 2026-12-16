@@ -11,9 +11,9 @@ autotests = false
 default = ["runtime"]
 # Full runtime translator, CLDR/Intl formatting, locale negotiation, and OS language detection.
 # Disable (`default-features = false, features = ["codegen"]`) in build scripts so host `build.rs`
-# compiles only `serde_json` without `rune-core` or OS bindings.
+# compiles only `rune-json` without `rune-core` or OS bindings.
 runtime = [
-    "dep:serde_json",
+    "dep:rune-json",
     "dep:rune-core",
     "dep:windows-sys",
     "dep:objc2-foundation",
@@ -22,11 +22,11 @@ runtime = [
     "dep:web-sys",
 ]
 # `rune_i18n::codegen`: turns a folder of JSON catalogs into Rust for an app's build script.
-codegen = ["dep:serde_json"]
+codegen = ["dep:rune-json"]
 
 [dependencies]
 # Catalogs read from JSON: at build time (`codegen`), and at run time on the web.
-serde_json = { workspace = true, optional = true }
+rune-json = { workspace = true, optional = true }
 # The BCP 47 tag rules and OS language-list shapes the runtime reads too.
 rune-core = { workspace = true, optional = true }
 

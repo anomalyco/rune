@@ -589,14 +589,21 @@ impl Catalog {
     }
 
     fn parse_json(&self, json: &str) -> Result<(Box<str>, Box<[u8]>), String> {
-        let serde_json::Value::Object(map) =
-            serde_json::from_str(json).map_err(|e| e.to_string())?
-        else {
+        let doc = rune_json::parse(json).map_err(|e| e.to_string())?;
+        let Some(entries) = doc.root().iter_object() else {
             return Err("not a JSON object".into());
         };
+        let mut map = HashMap::with_capacity(entries.len());
+        for (key, value) in entries {
+            if let Some(text) = value.as_str() {
+                map.insert(key, text);
+            } else {
+                map.remove(key);
+            }
+        }
         // Store only the locale's own keys so load order across BCP 47 ancestors never freezes
         // fallbacks; RTL -> LTR LRI/PDI isolation happens lazily on lookup.
-        let own = |key: &str| map.get(key).and_then(serde_json::Value::as_str);
+        let own = |key: &str| map.get(key).copied();
         let (text, spans) = blob(self.keys, own, |_| None);
         Ok((text.into_boxed_str(), spans.into_boxed_slice()))
     }

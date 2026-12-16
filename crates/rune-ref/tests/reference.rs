@@ -76,8 +76,23 @@ fn provenance_and_diff_name_the_source() {
 
 #[test]
 fn canonical_hashes() {
-    let expected: Vec<(u64, String)> =
-        serde_json::from_str(include_str!("../goldens.json")).unwrap();
+    let doc = rune_json::parse(include_str!("../goldens.json")).unwrap();
+    let expected: Vec<(u64, String)> = doc
+        .root()
+        .iter_array()
+        .expect("goldens.json must be an array")
+        .map(|entry| {
+            let mut pair = entry.iter_array().expect("golden entry must be an array");
+            let seed = pair.next().and_then(|n| n.as_u64()).expect("golden seed");
+            let hash = pair
+                .next()
+                .and_then(|n| n.as_str())
+                .expect("golden hash")
+                .to_owned();
+            assert!(pair.next().is_none(), "unexpected trailing golden field");
+            (seed, hash)
+        })
+        .collect();
     assert!(!expected.is_empty(), "canonical hashes must be recorded");
     for (seed, hash) in expected {
         assert_eq!(

@@ -2156,8 +2156,8 @@ name = "psychoscript-panel"
 version = "0.0.1"
 dependencies = [
  "rune",
+ "rune-json",
  "rune-psychoscript",
- "serde",
  "wasm-bindgen",
 ]
 
@@ -2585,7 +2585,7 @@ dependencies = [
  "js-sys",
  "objc2-foundation",
  "rune-core",
- "serde_json",
+ "rune-json",
  "wasm-bindgen",
  "web-sys",
  "windows-sys",
@@ -2858,9 +2858,8 @@ dependencies = [
  "rune-core",
  "rune-fx",
  "rune-gpu",
+ "rune-json",
  "rune-paint",
- "serde",
- "serde_json",
 ]
 
 [[package]]
