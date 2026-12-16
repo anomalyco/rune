@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+pub mod audit;
 mod be;
 mod bitmap;
 mod cff;

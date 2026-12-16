@@ -11,7 +11,7 @@ use crate::sfnt::FontRef;
 
 const LOOKUP_PAIR_POS: u16 = 2;
 const LOOKUP_EXTENSION_POS: u16 = 9;
-const MAX_LEGACY_KERN_SUBTABLES: u32 = 64;
+pub(crate) const MAX_LEGACY_KERN_SUBTABLES: u32 = 64;
 const MAX_GPOS_KERN_SUBTABLES: usize = 1024;
 const MAX_GPOS_KERN_SKIPPED: usize = 65_536;
 
@@ -110,14 +110,33 @@ impl<'a> Kern<'a> {
         }
         total
     }
+
+    /// Returns `true` when this `kern` table uses Apple AAT version 1.0 framing.
+    #[inline]
+    pub const fn is_aat(&self) -> bool {
+        self.is_aat
+    }
+
+    /// Returns the declared subtable count from the `kern` table header.
+    #[inline]
+    pub const fn subtable_count(&self) -> u32 {
+        self.n_tables
+    }
+
+    /// Returns a zero-copy, fail-closed iterator over the subtables of this `kern` table.
+    ///
+    /// Truncated headers, out-of-bounds lengths, or tables declaring more than 64 subtables yield
+    /// `Err(FontError::InvalidTable(tags::KERN))` and terminate the iterator.
+    #[inline]
+    pub fn subtables(&self) -> crate::audit::KernSubtables<'a> {
+        crate::audit::new_kern_subtables(self.data, self.is_aat, self.n_tables)
+    }
 }
 
-fn search_kern_format_0(body: &[u8], needle: u32) -> Option<i16> {
-    let n_pairs = u16_at(body, 0)? as usize;
+pub(crate) fn search_kern_pairs(pairs: &[u8], n_pairs: usize, needle: u32) -> Option<i16> {
     if n_pairs == 0 {
         return None;
     }
-    let pairs = slice_at(body, 8, n_pairs.checked_mul(6)?)?;
     let mut lo = 0usize;
     let mut hi = n_pairs;
     while lo < hi {
@@ -130,6 +149,12 @@ fn search_kern_format_0(body: &[u8], needle: u32) -> Option<i16> {
         }
     }
     None
+}
+
+fn search_kern_format_0(body: &[u8], needle: u32) -> Option<i16> {
+    let n_pairs = u16_at(body, 0)? as usize;
+    let pairs = slice_at(body, 8, n_pairs.checked_mul(6)?)?;
+    search_kern_pairs(pairs, n_pairs, needle)
 }
 
 /// Zero-copy `GPOS` `kern` feature reader supporting `PairPos` Format 1 & 2 and `ExtensionPos`.
