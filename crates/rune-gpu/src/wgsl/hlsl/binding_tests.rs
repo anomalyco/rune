@@ -183,6 +183,8 @@ fn fs_keep() -> @location(0) vec4<f32> {
 "#;
     let mut ord_opts =
         HlslOptions { entry_point: Some("fs_keep".to_owned()), ..Default::default() };
+    ord_opts.resource_map.insert((0, 0), (0, 0));
+    ord_opts.resource_map.insert((0, 1), (0, 1));
     ord_opts.resource_map.insert((0, 2), (0, 0));
     ord_opts.sampler_index_buffers.insert(0, (0, 1));
     let ord = compile_to_hlsl(ordinal_src, &ord_opts).expect("compile fs_keep");
@@ -850,4 +852,79 @@ fn fs_c(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     assert!(out_ext.source.contains("Texture2D<float4> tex_b : register(t1, space0);"));
     assert!(out_ext.source.contains("cbuffer _U_u_b_extra : register(b1, space0)"));
     assert_no_duplicate_registers(&out_ext.source);
+}
+
+#[test]
+fn unreachable_sampler_compacts_fallback_ordinal_and_honors_explicit_layout() {
+    let src = r#"
+@group(0) @binding(99) var unused_s: sampler;
+@group(0) @binding(0) var used_s: sampler;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+
+@fragment
+fn fs_used() -> @location(0) vec4<f32> {
+    return textureSample(tex, used_s, vec2<f32>(0.5, 0.5));
+}
+"#;
+    // Fallback numbering skips unreachable samplers even when unshadowed, matching a single-slot
+    // DX12 sampler index buffer for fs_used.
+    let mut fallback =
+        HlslOptions { entry_point: Some("fs_used".to_owned()), ..Default::default() };
+    fallback.resource_map.insert((0, 1), (0, 0));
+    fallback.sampler_index_buffers.insert(0, (0, 1));
+    let out_fb = compile_to_hlsl(src, &fallback).expect("compile fs_used fallback");
+    assert!(!out_fb.source.contains("#define unused_s"), "HLSL:\n{}", out_fb.source);
+    assert!(
+        out_fb.source.contains("#define used_s _SamplerHeap[_SamplerIdx_0[0]]"),
+        "unused earlier sampler must not bump used_s to ordinal 1:\n{}",
+        out_fb.source
+    );
+    assert_no_duplicate_registers(&out_fb.source);
+    verify_hlsl_with_fxc("unused_sampler_fallback_ord0", &out_fb.source, &out_fb.entry_points);
+
+    // Whole-module compilation preserves declaration order when no explicit ordinals are supplied.
+    let whole = HlslOptions { entry_point: None, ..fallback.clone() };
+    let out_whole = compile_to_hlsl(src, &whole).expect("compile whole module");
+    assert!(out_whole.source.contains("#define unused_s _SamplerHeap[_SamplerIdx_0[0]]"));
+    assert!(out_whole.source.contains("#define used_s _SamplerHeap[_SamplerIdx_0[1]]"));
+
+    // Explicit resource_map ordinals honor caller-declared Dx12BindGroupLayout order even when an
+    // earlier sampler in the layout is pruned.
+    let mut explicit = fallback;
+    explicit.resource_map.insert((0, 99), (0, 0));
+    explicit.resource_map.insert((0, 0), (0, 2));
+    let out_exp = compile_to_hlsl(src, &explicit).expect("compile fs_used explicit");
+    assert!(
+        out_exp.source.contains("#define used_s _SamplerHeap[_SamplerIdx_0[2]]"),
+        "explicit layout ordinal must be preserved:\n{}",
+        out_exp.source
+    );
+
+    // Reversed explicit layout order and partial maps skip explicitly claimed ordinals.
+    let pair_src = r#"
+@group(0) @binding(0) var s_first: sampler;
+@group(0) @binding(1) var s_second: sampler;
+@group(0) @binding(2) var tex: texture_2d<f32>;
+
+@fragment
+fn fs_pair() -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(0.5, 0.5);
+    return textureSample(tex, s_first, uv) + textureSample(tex, s_second, uv);
+}
+"#;
+    let mut rev = HlslOptions { entry_point: Some("fs_pair".to_owned()), ..Default::default() };
+    rev.resource_map.insert((0, 1), (0, 0));
+    rev.resource_map.insert((0, 0), (0, 1));
+    rev.resource_map.insert((0, 2), (0, 0));
+    rev.sampler_index_buffers.insert(0, (0, 1));
+    let out_rev = compile_to_hlsl(pair_src, &rev).expect("compile fs_pair reversed");
+    assert!(out_rev.source.contains("#define s_first _SamplerHeap[_SamplerIdx_0[1]]"));
+    assert!(out_rev.source.contains("#define s_second _SamplerHeap[_SamplerIdx_0[0]]"));
+    assert_no_duplicate_registers(&out_rev.source);
+    verify_hlsl_with_fxc("sampler_reversed_explicit_ord", &out_rev.source, &out_rev.entry_points);
+
+    rev.resource_map.remove(&(0, 0));
+    let out_partial = compile_to_hlsl(pair_src, &rev).expect("compile fs_pair partial");
+    assert!(out_partial.source.contains("#define s_second _SamplerHeap[_SamplerIdx_0[0]]"));
+    assert!(out_partial.source.contains("#define s_first _SamplerHeap[_SamplerIdx_0[1]]"));
 }

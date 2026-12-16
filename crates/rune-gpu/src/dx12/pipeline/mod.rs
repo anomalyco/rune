@@ -163,6 +163,9 @@ impl Dx12PipelineLayout {
                 match entry.ty {
                     types::BindingType::Sampler(_) => {
                         vis_static |= types::ShaderStages::all();
+                        bindings
+                            .resource_map
+                            .push(((group_idx as u32, entry.binding), (0, sampler_count)));
                         sampler_count += entry.count.map_or(1, NonZeroU32::get);
                     }
                     types::BindingType::Buffer {
