@@ -2755,6 +2755,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-jpeg"
+version = "0.1.0"
+
+[[package]]
 name = "rune-json"
 version = "0.1.0"
 
