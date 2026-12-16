@@ -240,4 +240,20 @@ fn inline_edit_rejects_filtered_out_nodes_and_clears_when_hidden_by_filter_or_co
     assert!(st.begin_edit_stem("src/lib.rs", "lib.rs"));
     st.collapse_all();
     assert_eq!(st.editing(), None, "collapse_all clears descendant edit state");
+
+    // Filtered folder with no matching children must never emit TreeKey::Open on Enter or Space.
+    st.filter(&|i| ids[i] == "src");
+    st.select("src");
+    assert_eq!(st.row(0).unwrap().1.expanded, None);
+    let mut tx = Tx::default();
+    assert_eq!(
+        st.handle_key(&KeyEvent { key: Key::Enter, mods: Mods::NONE }, &|i| ids[i], &mut tx),
+        TreeKey::Handled,
+        "Enter on filtered folder without matching children must not open it as a file",
+    );
+    assert_eq!(
+        st.handle_key(&KeyEvent { key: Key::Text(" ".into()), mods: Mods::NONE }, &|i| ids[i], &mut tx),
+        TreeKey::Handled,
+        "Space on filtered folder without matching children must not open it as a file",
+    );
 }

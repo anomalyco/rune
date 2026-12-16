@@ -12,8 +12,9 @@ pub(super) struct TreeEdit {
 }
 
 impl TreeState {
-    /// Verifies `id` exists and is not hidden by an active filter, expands collapsed ancestors so
-    /// the row is visible, and confirms it appears in the visible row list.
+    /// Verifies `id` exists and is not hidden by an active filter, reveals it if collapsed
+    /// (without mutating underlying branch expansion while a filter is active), and confirms it
+    /// appears in the visible row list.
     fn prepare_edit(&mut self, id: &str) -> bool {
         let Some(&idx) = self.index.get(id) else {
             return false;
@@ -21,7 +22,17 @@ impl TreeState {
         if !self.shown(idx) {
             return false;
         }
-        self.expand_to(id);
+        if self.visible_row(id).is_none() {
+            if self.filter.is_some() {
+                let mut p = self.nodes[idx].parent;
+                while let Some(j) = p {
+                    self.set_open(j, true);
+                    p = self.nodes[j].parent;
+                }
+            } else {
+                self.expand_to(id);
+            }
+        }
         self.visible_row(id).is_some()
     }
 

@@ -527,6 +527,9 @@ impl TreeState {
             self.set_open(i, !self.open(i));
             return TreeKey::Handled;
         }
+        if self.nodes[i].branch || !self.nodes[i].children.is_empty() {
+            return TreeKey::Handled;
+        }
         TreeKey::Open(self.nodes[i].id.clone())
     }
 
