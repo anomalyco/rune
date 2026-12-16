@@ -154,7 +154,7 @@ pub(crate) fn prepare_for_browser<'a>(
     }
 
     // At most two disjoint root attributes (`width` and `height`), so `span.start` is unique.
-    edits.sort_unstable_by_key(|(span, _)| span.start);
+    rune_core::sort::small_sort_unstable_by(&mut edits, |(a, _), (b, _)| a.start < b.start);
     let mut out = String::with_capacity(text.len() + append.len() + 32);
     let mut cursor = 0usize;
     for (span, replacement) in edits {

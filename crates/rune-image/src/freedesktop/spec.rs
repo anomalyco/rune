@@ -130,10 +130,11 @@ fn lookup_in_theme(index: &ThemeIndex, stem: &str, size: u32, scale: u32) -> Opt
     }
     let mut ranked: Vec<usize> = (0..index.directories.len()).collect();
     // The trailing index `i` makes every key unique, so an unstable sort is exact.
-    ranked.sort_unstable_by_key(|&i| {
+    let key = |i: usize| {
         let d = &index.directories[i];
         (d.size_distance(size, scale), !d.covers(size, scale), d.scale != scale, i)
-    });
+    };
+    rune_core::sort::small_sort_unstable_by(&mut ranked, |&a, &b| key(a) < key(b));
     ranked.into_iter().find_map(|i| check_dir(&index.directories[i]))
 }
 

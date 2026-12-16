@@ -266,9 +266,13 @@ fn synthesize_theme_index(theme_roots: Vec<PathBuf>) -> ThemeIndex {
     }
     // `seen` keeps every `rel_path` unique, so the key is a total order and an unstable sort
     // is exact.
-    dirs.sort_unstable_by(|a, b| {
-        let rank = |t: DirType| match t { DirType::Fixed | DirType::Threshold => 0u8, DirType::Scalable => 1u8 };
-        (rank(a.dir_type), a.size.saturating_mul(a.scale), &a.rel_path).cmp(&(rank(b.dir_type), b.size.saturating_mul(b.scale), &b.rel_path))
+    rune_core::sort::small_sort_unstable_by(&mut dirs, |a, b| {
+        let rank = |t: DirType| match t {
+            DirType::Fixed | DirType::Threshold => 0u8,
+            DirType::Scalable => 1u8,
+        };
+        (rank(a.dir_type), a.size.saturating_mul(a.scale), &a.rel_path)
+            < (rank(b.dir_type), b.size.saturating_mul(b.scale), &b.rel_path)
     });
     let mut index = ThemeIndex { inherits: Vec::new(), directories: dirs, theme_roots, approx_bytes: 0 };
     index.recompute_bytes();
