@@ -554,10 +554,17 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     assert!(renderer.layers.drop_shadow.active[0].blur_jobs.is_empty(), "expected cache hit");
     assert_eq!(renderer.uploads.outstanding_encoders.load(Ordering::Acquire), 0);
     assert!(!renderer.uploads.unsubmitted_flush.load(Ordering::Acquire));
-    let (cg_hit, cb_hit) = {
-        let p = renderer.layers.drop_shadow.pipelines.as_ref().unwrap();
-        (p.comp_slab_gen, p.comp_uniforms.clone_handle())
+    // The settled `prepare` after `drop((enc1, enc2))` parked the 3 idle dead-unconfirmed blur
+    // entries from frames 2..=4 and popped 1 for the submitted frame, leaving 2 warm spares
+    // within `SPARE_R8_IDLE_FRAMES`. The in-flight reader pass below must drop `work_r8` without
+    // parking it or popping those pre-existing idle spares.
+    let (cg_hit, cb_hit, spares_before, spare_bytes_before) = {
+        let ds = &renderer.layers.drop_shadow;
+        let p = ds.pipelines.as_ref().unwrap();
+        assert!(ds.work_r8.is_some());
+        (p.comp_slab_gen, p.comp_uniforms.clone_handle(), ds.spare_r8.len(), ds.spare_r8.total_bytes())
     };
+    assert_eq!(spares_before, 2);
     let mut enc3 = device.create_command_encoder(&Default::default());
     let mut recorded = Vec::new();
     let target0 = renderer.layers.targets[0].as_ref().expect("layer target");
@@ -569,7 +576,10 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
         let ds = &renderer.layers.drop_shadow;
         let p = ds.pipelines.as_ref().unwrap();
         assert!(p.comp_slab_gen != cg_hit && p.comp_uniforms.clone_handle() != cb_hit);
-        assert!(p.blur_rotate_pending && ds.work_r8.is_none() && ds.spare_r8.is_empty());
+        assert!(p.blur_rotate_pending);
+        assert!(ds.work_r8.is_none());
+        assert_eq!(ds.spare_r8.len(), spares_before);
+        assert_eq!(ds.spare_r8.total_bytes(), spare_bytes_before);
     }
     drop((enc3, cb_hit));
     assert!(!renderer.layers.drop_shadow.cache[ci].encode_sync.has_unsubmitted_readers());
