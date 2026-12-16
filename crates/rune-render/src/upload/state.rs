@@ -110,6 +110,9 @@ pub struct Uploads {
     pub promoted: Vec<Instance>,
     /// Reused dirty wide-span scratch collected before filtering out compact gray-glyph runs.
     pub dirty_spans: Vec<(std::ops::Range<usize>, image_fast::SpanImageScan)>,
+    /// Sorted disjoint root instance ranges skipped from wide GPU uploads when `CompactGlyphGpu`
+    /// was dropped without an intervening `prepare` (e.g. failed uber rebind or host loss).
+    pub(crate) orphaned_wide_skipped: Vec<std::ops::Range<u32>>,
     /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
     pub occlusion: occlude::Occlusion,
     /// Precomputed per-run expanded bounds for disjoint `Rect`/`Glyph` hoisting when
@@ -178,6 +181,7 @@ impl Default for Uploads {
             lists: Vec::new(),
             promoted: Vec::new(),
             dirty_spans: Vec::new(),
+            orphaned_wide_skipped: Vec::new(),
             occlusion: occlude::Occlusion::default(),
             run_bounds: Vec::new(),
             run_bounds_len: 0,
@@ -299,6 +303,8 @@ impl Uploads {
                 * std::mem::size_of::<Instance>()
                 + self.dirty_spans.capacity()
                     * std::mem::size_of::<(std::ops::Range<usize>, image_fast::SpanImageScan)>()
+                + self.orphaned_wide_skipped.capacity()
+                    * std::mem::size_of::<std::ops::Range<u32>>()
                 + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>();
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
@@ -310,6 +316,7 @@ impl Uploads {
         self.lists = Vec::new();
         self.promoted = Vec::new();
         self.dirty_spans = Vec::new();
+        self.orphaned_wide_skipped = Vec::new();
         self.occlusion.give_back();
         self.run_bounds = Vec::new();
         self.run_bounds_len = 0;
@@ -329,6 +336,9 @@ impl Uploads {
         }
         self.promoted = Vec::new();
         self.dirty_spans = Vec::new();
+        if self.orphaned_wide_skipped.is_empty() {
+            self.orphaned_wide_skipped = Vec::new();
+        }
         self.occlusion.trim_unused();
         if !self.run_bounds_valid || self.run_bounds.is_empty() {
             self.run_bounds = Vec::new();

@@ -21,9 +21,23 @@ use crate::{Instance, Renderer};
 
 impl Renderer {
     fn apply_compact_lifecycle(&mut self, event: CompactLifecycleEvent) {
+        let mut prev_skipped = self.compact_glyphs.active().map_or_else(Vec::new, |cg| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if matches!(event, CompactLifecycleEvent::FormatBuildStarted(_) | CompactLifecycleEvent::FormatBuildFinished) {
+                return Vec::new();
+            }
+            cg.wide_skipped.clone()
+        });
         for effect in self.compact_glyphs.step(event) {
             match effect {
-                CompactLifecycleEffect::ForgetInstances => self.forget_instances(),
+                CompactLifecycleEffect::ForgetInstances => {
+                    // Guard orphaned skipped ranges until the next `prepare` refills `instances`.
+                    if !prev_skipped.is_empty() && self.count > 0 {
+                        self.uploads.orphaned_wide_skipped = std::mem::take(&mut prev_skipped);
+                        self.uploads.sync_gauge();
+                    }
+                    self.forget_instances();
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 CompactLifecycleEffect::DrainWorker(thread) => {
                     self.compact_glyph_draining.push_and_reap(thread);

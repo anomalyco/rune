@@ -12,9 +12,30 @@ use crate::draw::compact_glyph::pipeline::{
     get_or_build_lcd_unfaded_pipeline, get_or_build_pipeline, get_or_build_unfaded_pipeline,
     supports_compact_glyphs, supports_compact_lcd_glyphs, try_get_cached_lcd_gray_pipeline,
 };
-use crate::pipelines::cache::UberKey;
+use crate::pipelines::cache::{CompactGlyphBase, UberKey};
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+std::thread_local! {
+    static REFUSE_COMPACT_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 impl CompactGlyphGpu {
+    /// Tests: forces [`Self::rebuild_for_uber`] to return `false` on the current thread so the
+    /// failed synchronous uber-rebind path is deterministic across all GPU backends.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in crate::draw::compact_glyph) fn with_rebuild_for_uber_refused<R>(
+        refuse: bool,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                REFUSE_COMPACT_REBUILD.with(|c| c.set(self.0));
+            }
+        }
+        let _guard = Guard(REFUSE_COMPACT_REBUILD.with(|c| c.replace(refuse)));
+        f()
+    }
     pub fn try_new(
         device: &rune_gpu::Device,
         uber_key: UberKey,
@@ -273,33 +294,32 @@ impl CompactGlyphGpu {
             && extra.iter().all(|&(fmt, _)| self.pipeline_for(fmt).is_some())
     }
 
-    /// Ensures grayscale LCD fallback pipelines (`fs_glyph_compact_lcd_gray`) exist for `primary`
-    /// (when dual-source LCD cannot draw `primary`) and every secondary format in `extra` while
-    /// `wide_skipped` holds active packed LCD runs.
+    /// Builds (or retrieves from cache) grayscale LCD fallback pipelines for `primary` (when
+    /// `include_primary`) and every distinct secondary format in `extra` while `wide_skipped`
+    /// holds active packed LCD runs, returning `None` on failure without mutating `self`.
     pub(in crate::draw::compact_glyph) fn ensure_lcd_gray_for_active_skipped(
-        &mut self,
+        &self,
         device: &rune_gpu::Device,
         uber_key: UberKey,
-        uber_bgl: &rune_gpu::BindGroupLayout,
+        base: &mut CompactGlyphBase,
         primary: rune_gpu::TextureFormat,
         extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
-    ) -> bool {
+        include_primary: bool,
+    ) -> Option<Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>> {
         if self.wide_skipped.is_empty() || !self.plan.has_lcd_runs() {
-            return true;
+            return Some(Vec::new());
         }
-        if !self.can_draw_lcd(primary)
-            && !self.ensure_lcd_gray_fallback(device, uber_key, uber_bgl, primary)
-        {
-            return false;
+        let mut out = Vec::with_capacity(usize::from(include_primary) + extra.len());
+        if include_primary {
+            out.push((primary, get_or_build_lcd_gray_pipeline(device, uber_key, base, primary)?));
         }
         for &(fmt, _) in extra {
-            if fmt != primary
-                && !self.ensure_lcd_gray_fallback(device, uber_key, uber_bgl, fmt)
-            {
-                return false;
+            if fmt == primary || out.iter().any(|(f, _)| *f == fmt) {
+                continue;
             }
+            out.push((fmt, get_or_build_lcd_gray_pipeline(device, uber_key, base, fmt)?));
         }
-        true
+        Some(out)
     }
 
     /// Looks up cached grayscale LCD fallback pipelines for `primary` (when `include_primary`) and
@@ -435,6 +455,10 @@ impl CompactGlyphGpu {
         extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
         want_lcd: bool,
     ) -> bool {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if REFUSE_COMPACT_REBUILD.with(std::cell::Cell::get) {
+            return false;
+        }
         let mut base = get_or_build_base(device, uber_key, uber_bgl);
         let Some(primary_pipe) = get_or_build_pipeline(device, uber_key, &mut base, primary) else {
             return false;
@@ -470,6 +494,17 @@ impl CompactGlyphGpu {
                 next_extra_unfaded.push((fmt, u));
             }
         }
+        let include_primary = !matches!(lcd_pipeline, CompactLcdPipeline::Built(_));
+        let Some(next_lcd_gray) = self.ensure_lcd_gray_for_active_skipped(
+            device,
+            uber_key,
+            &mut base,
+            primary,
+            &next_extra,
+            include_primary,
+        ) else {
+            return false;
+        };
         self.style_bgl = base.style_bgl;
         self.style_bind_group = Self::style_bind(device, &self.style_bgl, &self.style_buffer);
         self.pipeline_format = primary;
@@ -479,7 +514,7 @@ impl CompactGlyphGpu {
         self.extra_unfaded_pipelines = next_extra_unfaded;
         self.lcd_pipeline = lcd_pipeline;
         self.lcd_unfaded_pipeline = lcd_unfaded;
-        self.lcd_gray_pipelines.clear();
-        self.ensure_lcd_gray_for_active_skipped(device, uber_key, uber_bgl, primary, extra)
+        self.lcd_gray_pipelines = next_lcd_gray;
+        true
     }
 }

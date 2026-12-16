@@ -779,3 +779,71 @@ fn native_lcd_background_build_keeps_active_gray_compact_buffers_and_zero_wide_r
     r.add_layer_target_format(&device, OFFSCREEN_FORMAT_LINEAR);
     assert!(!r.compact_glyphs.active().expect("active").has_all_gray_formats(OFFSCREEN_FORMAT, &r.extra));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_windfoil_rebind_guards_orphaned_wide_skipped_until_next_prepare() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use super::{
+        CompactGlyphBuilding, CompactGlyphGpu, CompactLifecycleEvent, supports_compact_glyphs,
+    };
+    use crate::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer};
+
+    let Some((_adapter, device, queue)) = test_adapter_device_and_queue() else { return };
+    if !supports_compact_glyphs(&device) { return; }
+    let extra_fmt = OFFSCREEN_FORMAT_LINEAR;
+    let mut instances: Vec<Instance> = (0..12).map(|i| gray_glyph(i as f32 * 8.0, 0.0, 0, [1.0; 4])).collect();
+    instances.push(rect_inst(100.0));
+    let mut atlas = rune_text::Atlas::new();
+
+    // Active: refused sync rebuild transitions to Unsupported without exposing unwritten wide slots.
+    let mut r = Renderer::new_classic(&device, OFFSCREEN_FORMAT);
+    r.add_format(&device, extra_fmt);
+    r.set_glyph_pack_telemetry(true);
+    activate_compact_gray(&mut r, &device, &queue, &mut atlas, &instances);
+    assert_eq!(r.compact_glyphs.active().expect("active").wide_skipped, vec![0..12]);
+    let adopted = CompactGlyphGpu::with_rebuild_for_uber_refused(true, || {
+        r.select(&device, variant::Event::OutlinesWanted)
+    });
+    assert!(adopted);
+    assert!(r.compact_glyphs.is_unsupported() && r.compact_glyphs.active().is_none());
+    assert_eq!(r.uploads.orphaned_wide_skipped, vec![0..12]);
+    let _ = r.take_glyph_pack_stats();
+    draw_primary_and_extra(&r, &device, &queue, extra_fmt, instances.len() as u32);
+    let guarded = r.take_glyph_pack_stats();
+    assert_eq!(guarded.emitted_instances, 2, "only the 1 rect per pass may draw while 0..12 is orphaned");
+    assert_eq!(guarded.unmeasured_shadow_absent_glyphs, 0);
+    assert_eq!(guarded.emitted_glyph_instances, 0);
+    assert_eq!(guarded.compact_drawn_glyphs, 0);
+
+    // Next prepare refills wide instances from Baseline::Empty and clears the orphan guard.
+    r.prepare_ui(&device, &queue, &mut atlas, &instances, (128, 64));
+    assert!(r.uploads.orphaned_wide_skipped.is_empty());
+    assert!(r.compact_glyphs.is_unsupported());
+    let _ = r.take_glyph_pack_stats();
+    draw_primary_and_extra(&r, &device, &queue, extra_fmt, instances.len() as u32);
+    let repaired = r.take_glyph_pack_stats();
+    assert_eq!(repaired.emitted_instances, 26);
+    assert_eq!(repaired.emitted_glyph_instances, 24);
+    assert_eq!(repaired.compact_drawn_glyphs, 0);
+
+    // ActiveBuilding: refused sync rebuild also retires the stale worker and guards 0..12.
+    let mut r2 = Renderer::new_classic(&device, OFFSCREEN_FORMAT);
+    r2.add_format(&device, extra_fmt);
+    r2.set_glyph_pack_telemetry(true);
+    activate_compact_gray(&mut r2, &device, &queue, &mut atlas, &instances);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stub = Box::new(CompactGlyphBuilding::test_stub(CompactGlyphPlan::default(), Arc::clone(&cancel)));
+    assert!(r2.compact_glyphs.step(CompactLifecycleEvent::FormatBuildStarted(stub)).is_empty());
+    assert!(CompactGlyphGpu::with_rebuild_for_uber_refused(true, || {
+        r2.select(&device, variant::Event::OutlinesWanted)
+    }));
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(r2.compact_glyphs.is_unsupported() && r2.compact_glyphs.active().is_none());
+    assert_eq!(r2.uploads.orphaned_wide_skipped, vec![0..12]);
+    let _ = r2.take_glyph_pack_stats();
+    draw_primary_and_extra(&r2, &device, &queue, extra_fmt, instances.len() as u32);
+    let guarded2 = r2.take_glyph_pack_stats();
+    assert_eq!(guarded2.emitted_instances, 2);
+    assert_eq!(guarded2.unmeasured_shadow_absent_glyphs, 0);
+}

@@ -557,6 +557,10 @@ impl Renderer {
         };
         dirty_spans.clear();
         self.uploads.dirty_spans = dirty_spans;
+        if !self.uploads.orphaned_wide_skipped.is_empty() {
+            self.uploads.orphaned_wide_skipped = Vec::new();
+            self.uploads.sync_gauge();
+        }
 
         self.uploads.record_prefix_upload_stats(
             decision,
