@@ -24,7 +24,8 @@ const FALLBACK_FILENAME: &str = "file";
 /// separated by `/` or `\`; rejects empty, `.`, `..`, and dot-only names; replaces Windows-illegal
 /// characters (`< > : " | ? *`) with `_`; trims leading whitespace and trailing dots/spaces;
 /// prefixes Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
-/// `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`) with `_`; and truncates cleanly within 255 UTF-8 bytes
+/// `COM¹`..`COM³`, `LPT1`..`LPT9`, `LPT¹`..`LPT³`, `CONIN$`, `CONOUT$`) with `_`; and truncates
+/// cleanly within 255 UTF-8 bytes
 /// and 255 UTF-16 code units while preserving a reasonable extension.
 pub fn sanitize_promise_name(raw: &str) -> String {
     let cleaned: Cow<'_, str> = if raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
@@ -67,19 +68,32 @@ pub fn sanitize_promise_name(raw: &str) -> String {
     } else {
         Cow::Borrowed(trimmed)
     };
-    let name = truncate_filename(prefixed, MAX_FILENAME_UNITS);
-    let final_len = {
+    let is_invalid = |s: &str| {
+        s.is_empty()
+            || s == "."
+            || s == ".."
+            || s.chars().all(|c| c == '.')
+            || !is_single_normal_component(s)
+    };
+    let mut name = truncate_filename(prefixed, MAX_FILENAME_UNITS);
+    let mut final_len = {
         let final_trimmed = name.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
-        if final_trimmed.is_empty()
-            || final_trimmed == "."
-            || final_trimmed == ".."
-            || final_trimmed.chars().all(|c| c == '.')
-            || !is_single_normal_component(final_trimmed)
-        {
+        if is_invalid(final_trimmed) {
             return FALLBACK_FILENAME.to_owned();
         }
         final_trimmed.len()
     };
+    if is_windows_reserved(&name[..final_len]) {
+        let mut guarded = String::with_capacity(final_len + 1);
+        guarded.push('_');
+        guarded.push_str(&name[..final_len]);
+        name = truncate_filename(Cow::Owned(guarded), MAX_FILENAME_UNITS);
+        let retrimmed = name.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        if is_invalid(retrimmed) {
+            return FALLBACK_FILENAME.to_owned();
+        }
+        final_len = retrimmed.len();
+    }
     match name {
         Cow::Owned(mut s) => {
             s.truncate(final_len);
@@ -143,8 +157,11 @@ fn is_bidi_control(c: char) -> bool {
 }
 
 fn is_windows_reserved(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(char::is_whitespace);
     let bytes = stem.as_bytes();
+    if bytes.len() == 5 && matches!(bytes[3..], [0xC2, 0xB9 | 0xB2 | 0xB3]) {
+        return bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT");
+    }
     if bytes.len() < 3 || bytes.len() > 7 || !stem.is_ascii() {
         return false;
     }

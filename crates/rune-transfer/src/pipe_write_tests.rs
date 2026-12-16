@@ -103,6 +103,221 @@ fn write_bounded_enforces_size_cap_epipe_timeout_and_cancel() {
     assert_eq!(write_bounded(&mut d, b"hi", 64, PIPE_WRITE_TIMEOUT), WriteOutcome::Error);
 }
 
+#[test]
+fn pipe_read_and_write_guard_zero_overflow_timeouts_and_oversized_counts() {
+    use crate::pipe::{Driver as ReadDriver, Poll as ReadPoll, Read, ReadOutcome, read_bounded};
+
+    struct RawReadDriver {
+        now: Instant,
+        cancelled: bool,
+        polls: VecDeque<ReadPoll>,
+        reads: VecDeque<Read>,
+        fill: Vec<u8>,
+        seen_timeouts: Vec<i32>,
+    }
+
+    impl ReadDriver for RawReadDriver {
+        fn now(&mut self) -> Instant { self.now }
+        fn cancelled(&self) -> bool { self.cancelled }
+        fn poll(&mut self, timeout_ms: i32) -> ReadPoll {
+            self.seen_timeouts.push(timeout_ms);
+            self.polls.pop_front().unwrap_or(ReadPoll::Error)
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Read {
+            if !self.fill.is_empty() {
+                let n = self.fill.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.fill[..n]);
+                self.fill.drain(..n);
+            }
+            self.reads.pop_front().unwrap_or(Read::Eof)
+        }
+    }
+
+    struct RawWriteDriver {
+        now: Instant,
+        cancelled: bool,
+        polls: VecDeque<Poll>,
+        writes: VecDeque<Write>,
+        seen_timeouts: Vec<i32>,
+    }
+
+    impl Driver for RawWriteDriver {
+        fn now(&mut self) -> Instant { self.now }
+        fn cancelled(&self) -> bool { self.cancelled }
+        fn poll_writable(&mut self, timeout_ms: i32) -> Poll {
+            self.seen_timeouts.push(timeout_ms);
+            self.polls.pop_front().unwrap_or(Poll::Error)
+        }
+        fn write(&mut self, _buf: &[u8]) -> Write {
+            self.writes.pop_front().unwrap_or(Write::Error)
+        }
+    }
+
+    let now = rune_core::time::now();
+    let mut r = RawReadDriver {
+        now,
+        cancelled: false,
+        polls: VecDeque::new(),
+        reads: VecDeque::new(),
+        fill: Vec::new(),
+        seen_timeouts: Vec::new(),
+    };
+    assert_eq!(read_bounded(&mut r, 16, Duration::ZERO), Some(ReadOutcome::TimedOut));
+    assert!(r.seen_timeouts.is_empty());
+    r.cancelled = true;
+    assert_eq!(read_bounded(&mut r, 16, Duration::ZERO), None);
+    assert!(r.seen_timeouts.is_empty());
+
+    let mut r_max = RawReadDriver {
+        now,
+        cancelled: false,
+        polls: VecDeque::from([ReadPoll::TimedOut, ReadPoll::Readable]),
+        reads: VecDeque::from([Read::Bytes(2), Read::Eof]),
+        fill: b"ok".to_vec(),
+        seen_timeouts: Vec::new(),
+    };
+    assert_eq!(
+        read_bounded(&mut r_max, 16, Duration::MAX),
+        Some(ReadOutcome::Bytes(b"ok".to_vec())),
+    );
+    assert_eq!(r_max.seen_timeouts, [i32::MAX, i32::MAX]);
+
+    for (max_bytes, reported, expected) in [
+        (8usize, 10usize, ReadOutcome::Error),
+        (usize::MAX, usize::MAX, ReadOutcome::Error),
+        (4usize, 5usize, ReadOutcome::TooLarge),
+    ] {
+        let mut r_bad = RawReadDriver {
+            now,
+            cancelled: false,
+            polls: VecDeque::from([ReadPoll::Readable]),
+            reads: VecDeque::from([Read::Bytes(reported)]),
+            fill: Vec::new(),
+            seen_timeouts: Vec::new(),
+        };
+        assert_eq!(read_bounded(&mut r_bad, max_bytes, Duration::from_secs(1)), Some(expected));
+    }
+
+    let mut w = RawWriteDriver {
+        now,
+        cancelled: false,
+        polls: VecDeque::new(),
+        writes: VecDeque::new(),
+        seen_timeouts: Vec::new(),
+    };
+    assert_eq!(write_bounded(&mut w, b"hi", 16, Duration::ZERO), WriteOutcome::TimedOut);
+    assert!(w.seen_timeouts.is_empty());
+    w.cancelled = true;
+    assert_eq!(write_bounded(&mut w, b"hi", 16, Duration::ZERO), WriteOutcome::Cancelled);
+    assert!(w.seen_timeouts.is_empty());
+
+    let mut w_max = RawWriteDriver {
+        now,
+        cancelled: false,
+        polls: VecDeque::from([Poll::TimedOut, Poll::Writable]),
+        writes: VecDeque::from([Write::Bytes(2)]),
+        seen_timeouts: Vec::new(),
+    };
+    assert_eq!(write_bounded(&mut w_max, b"hi", 16, Duration::MAX), WriteOutcome::Complete);
+    assert_eq!(w_max.seen_timeouts, [i32::MAX, i32::MAX]);
+
+    let mut w_round = RawWriteDriver {
+        now,
+        cancelled: false,
+        polls: VecDeque::from([Poll::Writable]),
+        writes: VecDeque::from([Write::Bytes(2)]),
+        seen_timeouts: Vec::new(),
+    };
+    assert_eq!(
+        write_bounded(&mut w_round, b"hi", 16, Duration::from_nanos(1_500_000)),
+        WriteOutcome::Complete,
+    );
+    assert_eq!(w_round.seen_timeouts, [2]);
+
+    for writes in [
+        &[Write::Bytes(3)][..],
+        &[Write::Bytes(usize::MAX)][..],
+        &[Write::Bytes(1), Write::Bytes(2)][..],
+    ] {
+        let mut w_bad = RawWriteDriver {
+            now,
+            cancelled: false,
+            polls: VecDeque::from([Poll::Writable; 2]),
+            writes: writes.iter().copied().collect(),
+            seen_timeouts: Vec::new(),
+        };
+        assert_eq!(
+            write_bounded(&mut w_bad, b"hi", 16, Duration::from_secs(1)),
+            WriteOutcome::Error,
+        );
+    }
+}
+
+#[test]
+fn pipe_read_and_write_recheck_deadline_before_io() {
+    use crate::pipe::{Driver as ReadDriver, Poll as ReadPoll, Read, ReadOutcome, read_bounded};
+
+    struct TickingReadDriver {
+        now: Instant,
+        poll_dt: Duration,
+        reads: VecDeque<(Read, Duration)>,
+        read_calls: usize,
+    }
+
+    impl ReadDriver for TickingReadDriver {
+        fn now(&mut self) -> Instant { self.now }
+        fn cancelled(&self) -> bool { false }
+        fn poll(&mut self, _timeout_ms: i32) -> ReadPoll {
+            self.now += self.poll_dt;
+            ReadPoll::Readable
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Read {
+            self.read_calls += 1;
+            let (res, dt) = self.reads.pop_front().unwrap_or((Read::Eof, Duration::ZERO));
+            if let Read::Bytes(n) = res {
+                buf[..n].fill(b'a');
+            }
+            self.now += dt;
+            res
+        }
+    }
+
+    // Inner read loop stops at the deadline on late poll, continuous reads, and Interrupted.
+    for (poll_ms, first, expected_calls) in [
+        (50, Read::Eof, 0),
+        (0, Read::Bytes(1), 1),
+        (0, Read::Interrupted, 1),
+    ] {
+        let mut r = TickingReadDriver {
+            now: rune_core::time::now(),
+            poll_dt: Duration::from_millis(poll_ms),
+            reads: VecDeque::from([
+                (first, Duration::from_millis(50)),
+                (Read::Eof, Duration::ZERO),
+            ]),
+            read_calls: 0,
+        };
+        assert_eq!(
+            read_bounded(&mut r, 16, Duration::from_millis(50)),
+            Some(ReadOutcome::TimedOut),
+        );
+        assert_eq!(r.read_calls, expected_calls);
+    }
+
+    // Poll::Writable returning at or after the deadline times out without calling write.
+    for elapsed_ms in [50, 60] {
+        let mut d = FakeDriver::new();
+        d.polls.push_back((Poll::Writable, Duration::from_millis(elapsed_ms)));
+        d.writes.push_back(Write::Bytes(2));
+        assert_eq!(
+            write_bounded(&mut d, b"hi", 64, Duration::from_millis(50)),
+            WriteOutcome::TimedOut,
+        );
+        assert!(d.written.is_empty());
+        assert_eq!(d.writes.len(), 1);
+    }
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
 mod unix_pipe_tests {

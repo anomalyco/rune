@@ -496,3 +496,60 @@ fn cf_hdrop_rejects_interior_nul_injection_and_skips_empty_paths() {
         );
     }
 }
+
+#[test]
+fn drag_image_dib_layout_validates_dimensions_scale_and_hotspot() {
+    let bounds = [0.0, 0.0, 100.0, 40.0];
+    let press = (50.0, 60.0);
+    let centered = DragImage::png(Vec::new());
+
+    // Zero, out-of-range i32, overflowing, and > 64 MiB dimensions are rejected.
+    for (w, h) in [
+        (0, 16),
+        (16, 0),
+        (i32::MAX as u32 + 1, 1),
+        (1, i32::MAX as u32 + 1),
+        (u32::MAX, u32::MAX),
+        (65_536, 65_536),
+        (4_096, 4_097),
+    ] {
+        assert_eq!(drag_image_dib_layout(w, h, &centered, bounds, press, 1.0), None);
+    }
+
+    // Exact 64 MiB cap (4096 x 4096 x 4) succeeds with top-down negative height.
+    assert_eq!(
+        drag_image_dib_layout(4_096, 4_096, &centered, bounds, press, 1.0),
+        Some((4_096, 4_096, -4_096, MAX_DRAG_IMAGE_DIB_BYTES, (2_048, 2_048))),
+    );
+
+    // Non-finite or non-positive scales fall back to 1.0.
+    for bad_scale in [0.0, -0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            drag_image_dib_layout(48, 32, &centered, bounds, press, bad_scale),
+            Some((48, 32, -32, 48 * 32 * 4, (24, 16))),
+        );
+    }
+
+    // Extreme subnormal scale producing an infinite frame falls back to a finite 0 offset.
+    assert_eq!(
+        drag_image_dib_layout(100, 100, &centered, bounds, press, f32::MIN_POSITIVE),
+        Some((100, 100, -100, 100 * 100 * 4, (0, 0))),
+    );
+
+    // Hotspots clamp to 0..=w and 0..=h, and non-finite press/size coordinates fall back to 0.
+    let out_of_bounds = DragImage::png(Vec::new()).size(48.0, 32.0).hotspot(-10.0, 200.0);
+    assert_eq!(
+        drag_image_dib_layout(48, 32, &out_of_bounds, bounds, press, 1.0),
+        Some((48, 32, -32, 48 * 32 * 4, (0, 32))),
+    );
+    let non_finite_size =
+        DragImage::png(Vec::new()).size(f32::NAN, f32::INFINITY).hotspot(10.0, 10.0);
+    assert_eq!(
+        drag_image_dib_layout(48, 32, &non_finite_size, bounds, press, 1.0),
+        Some((48, 32, -32, 48 * 32 * 4, (0, 0))),
+    );
+    assert_eq!(
+        drag_image_dib_layout(48, 32, &centered, bounds, (f32::NAN, f32::INFINITY), 1.0),
+        Some((48, 32, -32, 48 * 32 * 4, (0, 0))),
+    );
+}

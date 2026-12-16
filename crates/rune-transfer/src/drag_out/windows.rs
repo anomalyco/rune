@@ -464,23 +464,70 @@ unsafe fn set(data: &ComPtr<IDataObject>, format: u16, medium: HGLOBAL) {
     }
 }
 
+/// Maximum byte size accepted for a 32-bit BGRA Win32 drag-image DIB section (64 MiB).
+#[cfg(any(test, feature = "png"))]
+const MAX_DRAG_IMAGE_DIB_BYTES: usize = 64 * 1024 * 1024;
+
+/// Validates `width` x `height` for a top-down 32-bit BGRA DIB section and computes its clamped
+/// pointer hotspot offset.
+///
+/// Returns `(bi_width, height, bi_height, byte_len, (offset_x, offset_y))`, where `bi_height` is
+/// `-height` for a top-down DIB.
+#[cfg(any(test, feature = "png"))]
+fn drag_image_dib_layout(
+    width: u32,
+    height: u32,
+    picture: &DragImage,
+    bounds: [f32; 4],
+    press: (f32, f32),
+    scale: f32,
+) -> Option<(i32, i32, i32, usize, (i32, i32))> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = i32::try_from(width).ok()?;
+    let h = i32::try_from(height).ok()?;
+    let neg_h = h.checked_neg()?;
+    let w_usize = usize::try_from(w).ok()?;
+    let h_usize = usize::try_from(h).ok()?;
+    let byte_len = w_usize.checked_mul(h_usize)?.checked_mul(4)?;
+    if byte_len > MAX_DRAG_IMAGE_DIB_BYTES {
+        return None;
+    }
+    let eff_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let [fx, fy, fw, fh] = picture.frame(bounds, press, (w as f32 / eff_scale, h as f32 / eff_scale));
+    let clamp_axis = |origin: f32, extent: f32, cursor: f32, limit: i32| -> i32 {
+        if !origin.is_finite() || !extent.is_finite() || !cursor.is_finite() {
+            return 0;
+        }
+        let scaled = ((cursor - origin) / extent.max(1.0)) * limit as f32;
+        if scaled.is_finite() {
+            (scaled.round().clamp(0.0, limit as f32) as i32).clamp(0, limit)
+        } else {
+            0
+        }
+    };
+    let offset = (clamp_axis(fx, fw, press.0, w), clamp_axis(fy, fh, press.1, h));
+    Some((w, h, neg_h, byte_len, offset))
+}
+
 /// The picture as the drag image manager takes it: a top-down 32-bit DIB of premultiplied BGRA,
 /// with where the pointer sits in it.
 #[cfg(feature = "png")]
 fn drag_image(picture: &DragImage, start: &DragOutStart, scale: f32) -> Option<SHDRAGIMAGE> {
     let rgba = rune_image::png_rgba8(picture.png_data()).ok()?;
-    let (w, h) = (rgba.width() as i32, rgba.height() as i32);
-    let [fx, fy, fw, fh] = picture.frame(start.bounds, start.press, (w as f32 / scale, h as f32 / scale));
-    let offset = POINT {
-        x: (((start.press.0 - fx) / fw.max(1.0)) * w as f32).round().clamp(0.0, w as f32) as i32,
-        y: (((start.press.1 - fy) / fh.max(1.0)) * h as f32).round().clamp(0.0, h as f32) as i32,
-    };
+    let (w, h, neg_h, byte_len, (ox, oy)) =
+        drag_image_dib_layout(rgba.width(), rgba.height(), picture, start.bounds, start.press, scale)?;
+    if rgba.as_raw().len() != byte_len {
+        return None;
+    }
+    let offset = POINT { x: ox, y: oy };
     use rune_win32::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject};
     // SAFETY: a plain C struct, all zeroes valid.
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
-    info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
+    info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: neg_h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
     let mut bits: *mut c_void = ptr::null_mut();
-    // SAFETY: a DIB section of w x h 32-bit pixels, which `bits` then points into.
+    // SAFETY: a DIB section of validated w x h 32-bit pixels (top-down via neg_h), which `bits` then points into.
     let bitmap = unsafe { CreateDIBSection(ptr::null_mut(), &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0) };
     if bitmap.is_null() { return None; }
     if bits.is_null() {
@@ -488,8 +535,9 @@ fn drag_image(picture: &DragImage, start: &DragOutStart, scale: f32) -> Option<S
         unsafe { DeleteObject(bitmap); }
         return None;
     }
-    // SAFETY: the section holds exactly w * h * 4 bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize) };
+    // SAFETY: `drag_image_dib_layout` validated `byte_len == w * h * 4 <= MAX_DRAG_IMAGE_DIB_BYTES`,
+    // matching the backing buffer of the 32-bit `CreateDIBSection` returned above.
+    let out = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), byte_len) };
     for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(rgba.pixels()) {
         let a = u32::from(p[3]);
         let pre = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
