@@ -4,15 +4,40 @@
 pub(crate) mod blur;
 pub(crate) mod ops;
 pub(crate) mod parse;
+#[cfg(test)]
+mod tests;
 
 use rune_core::HashMap as FxHashMap;
 use crate::geom::Transform;
 
 use crate::blit::pixmap::{BlendMode, Pixmap};
 use crate::compile::defs::Units;
-use crate::compile::shapes::{concat_tf, tf_scale};
+use crate::compile::shapes::concat_tf;
 use crate::compile::{ColorInterp, DrawCmd, FilterInput, FilterPlan, FilterPrimKind};
 use crate::limits::{CompileBudget, SvgError};
+
+/// Maximum number of primitives allowed inside a single parsed or executed filter graph.
+pub(crate) const MAX_FILTER_PRIMITIVES: usize = 256;
+
+#[inline]
+fn sanitize_unit_scale(v: f64) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v.min(f64::from(f32::MAX)) as f32
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn scale_blur(std_dev: f32, unit_scale: f32) -> f32 {
+    (f64::from(std_dev.max(0.0)) * f64::from(unit_scale)).min(f64::from(f32::MAX)) as f32
+}
+
+#[inline]
+fn scale_offset(delta: f32, unit_scale: f32) -> f32 {
+    (f64::from(delta) * f64::from(unit_scale))
+        .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+}
 
 /// Outcome of one cooperative step of [`FilterExecState`].
 pub(crate) enum FilterStep<'a> {
@@ -56,14 +81,17 @@ impl<'a> FilterExecState<'a> {
         layer_tf: Transform,
         vp: [f32; 2],
     ) -> Self {
-        let (sx, sy) = tf_scale(concat_tf(layer_tf, plan.owner_ctm));
-        let (unit_sx, unit_sy) = match (plan.primitive_units, plan.owner_bbox) {
+        let combined = concat_tf(layer_tf, plan.owner_ctm);
+        let sx = f64::from(combined.xx).hypot(f64::from(combined.xy));
+        let sy = f64::from(combined.yx).hypot(f64::from(combined.yy));
+        let (raw_ux, raw_uy) = match (plan.primitive_units, plan.owner_bbox) {
             (Units::ObjectBoundingBox, Some(b)) => (
-                sx * (b[2] - b[0]).max(0.0),
-                sy * (b[3] - b[1]).max(0.0),
+                sx * (f64::from(b[2]) - f64::from(b[0])).max(0.0),
+                sy * (f64::from(b[3]) - f64::from(b[1])).max(0.0),
             ),
             _ => (sx, sy),
         };
+        let (unit_sx, unit_sy) = (sanitize_unit_scale(raw_ux), sanitize_unit_scale(raw_uy));
         let plane_bytes = source_graphic.data().len() as u64;
         Self {
             plan,
@@ -101,72 +129,120 @@ impl<'a> FilterExecState<'a> {
         budget: &mut CompileBudget,
     ) -> Result<(), SvgError> {
         self.extra_live_bytes = self.extra_live_bytes.saturating_add(charged_bytes);
-        let prim_result = self.plan.prims[self.prim_idx].result.clone();
-        self.store_result(pm, prim_result.as_deref(), budget)?;
+        let Some(prim) = self.plan.prims.get(self.prim_idx) else {
+            self.release_all_extra(budget);
+            return Err(SvgError::new("SVG filter sub-render index out of range"));
+        };
+        let prim_result = prim.result.clone();
+        if let Err(e) = self.store_result(pm, prim_result.as_deref(), budget) {
+            self.release_all_extra(budget);
+            return Err(e);
+        }
         self.prim_idx += 1;
         Ok(())
     }
 
     /// Steps the filter graph iteratively until either a `<feImage>` sub-render is needed or
-    /// the filter completes.
+    /// the filter completes, releasing all extra tracked buffer bytes on any error exit.
     pub(crate) fn step(
         mut self: Box<Self>,
         budget: &mut CompileBudget,
     ) -> Result<Result<Pixmap, (Box<Self>, FilterStep<'a>)>, SvgError> {
+        match self.step_inner(budget) {
+            Ok(Some(step)) => Ok(Err((self, step))),
+            Ok(None) => {
+                // Finish: transfer the single final pixmap's charge to caller and release all other buffers.
+                let final_pm = match self.last.take() {
+                    Some(pm) => {
+                        // `last` accounts for `plane` inside `extra_live_bytes`, while `source_graphic`
+                        // accounts for `plane` in the caller's `LayerFrame`. Releasing all `extra_live_bytes`
+                        // leaves exactly `plane` charged on the caller's `LayerFrame` for `final_pm`!
+                        self.release_all_extra(budget);
+                        pm
+                    }
+                    None => {
+                        self.release_all_extra(budget);
+                        self.source_graphic
+                    }
+                };
+                Ok(Ok(final_pm))
+            }
+            Err(e) => {
+                self.release_all_extra(budget);
+                Err(e)
+            }
+        }
+    }
+
+    fn step_inner(&mut self, budget: &mut CompileBudget) -> Result<Option<FilterStep<'a>>, SvgError> {
         let w = self.source_graphic.width();
         let h = self.source_graphic.height();
         let plane = self.plane_bytes;
+        let expected_len = blur::checked_rgba_len(w, h)?;
+        if self.source_graphic.data().len() != expected_len || plane != expected_len as u64 {
+            return Err(SvgError::new("SVG filter buffer size mismatch"));
+        }
+        let prims = self.plan.prims.as_slice();
+        if prims.len() > MAX_FILTER_PRIMITIVES {
+            return Err(SvgError::new(format!(
+                "SVG filter exceeds maximum primitive count of {MAX_FILTER_PRIMITIVES}"
+            )));
+        }
 
-        while self.prim_idx < self.plan.prims.len() {
-            let prim = &self.plan.prims[self.prim_idx];
+        while self.prim_idx < prims.len() {
+            budget.charge_resource_ref(1)?;
+            let prim = &prims[self.prim_idx];
             let interp = prim.interp;
             let result_name = prim.result.clone();
 
-            let res_pm: Result<Pixmap, SvgError> = match &prim.kind {
+            let pm = match &prim.kind {
                 FilterPrimKind::Image { pixmap: None, cmds } if !cmds.is_empty() => {
-                    let step = FilterStep::NeedSubRender {
+                    return Ok(Some(FilterStep::NeedSubRender {
                         cmds,
                         width: w,
                         height: h,
                         layer_tf: self.layer_tf,
                         vp: self.vp,
-                    };
-                    return Ok(Err((self, step)));
+                    }));
                 }
                 FilterPrimKind::Image { pixmap, .. } => {
-                    budget.charge_bytes(plane).and_then(|_| {
-                        self.extra_live_bytes += plane;
-                        let mut out = Pixmap::new(w, h)
-                            .ok_or_else(|| SvgError::new("SVG filter buffer is empty"))?;
-                        if let Some(pm) = pixmap {
-                            out.composite_pixmap(pm, 0, 0, 1.0, BlendMode::Normal);
-                        }
-                        Ok(out)
-                    })
+                    budget.charge_bytes(plane)?;
+                    self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
+                    let mut out = Pixmap::new(w, h)
+                        .ok_or_else(|| SvgError::new("SVG filter buffer is empty"))?;
+                    if let Some(pm) = pixmap {
+                        out.composite_pixmap(pm, 0, 0, 1.0, BlendMode::Normal);
+                    }
+                    out
                 }
                 FilterPrimKind::GaussianBlur { input, std_x, std_y } => {
-                    let (sx, sy) = (*std_x * self.unit_sx, *std_y * self.unit_sy);
+                    if !std_x.is_finite() || !std_y.is_finite() {
+                        return Err(SvgError::new("SVG blur stdDeviation is non-finite"));
+                    }
+                    let (sx, sy) = (scale_blur(*std_x, self.unit_sx), scale_blur(*std_y, self.unit_sy));
                     self.ensure_input_ready(input, budget)?;
                     let inp_ref = self.borrow_input(input);
-                    let res = if interp == ColorInterp::LinearRgb {
+                    let out = if interp == ColorInterp::LinearRgb {
                         budget.charge_bytes(plane)?;
                         let lin = ops::srgb_to_linear_pixmap(inp_ref);
                         let blurred = blur::gaussian_blur(&lin, sx, sy, budget);
                         drop(lin);
                         budget.release_bytes(plane);
                         let blurred = blurred?;
-                        budget.charge_bytes(plane)?;
+                        if let Err(e) = budget.charge_bytes(plane) {
+                            drop(blurred);
+                            budget.release_bytes(plane);
+                            return Err(e);
+                        }
                         let srgb = ops::linear_to_srgb_pixmap(&blurred);
                         drop(blurred);
                         budget.release_bytes(plane);
-                        Ok(srgb)
+                        srgb
                     } else {
-                        blur::gaussian_blur(inp_ref, sx, sy, budget)
+                        blur::gaussian_blur(inp_ref, sx, sy, budget)?
                     };
-                    if res.is_ok() {
-                        self.extra_live_bytes += plane;
-                    }
-                    res
+                    self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
+                    out
                 }
                 FilterPrimKind::DropShadow {
                     input,
@@ -176,42 +252,44 @@ impl<'a> FilterExecState<'a> {
                     std_y,
                     color,
                 } => {
-                    let (odx, ody) = (*dx * self.unit_sx, *dy * self.unit_sy);
-                    let (sx, sy) = (*std_x * self.unit_sx, *std_y * self.unit_sy);
+                    if !dx.is_finite() || !dy.is_finite() || !std_x.is_finite() || !std_y.is_finite() {
+                        return Err(SvgError::new("SVG drop-shadow parameter is non-finite"));
+                    }
+                    let (odx, ody) = (scale_offset(*dx, self.unit_sx), scale_offset(*dy, self.unit_sy));
+                    let (sx, sy) = (scale_blur(*std_x, self.unit_sx), scale_blur(*std_y, self.unit_sy));
                     let col = *color;
                     self.ensure_input_ready(input, budget)?;
                     let inp_ref = self.borrow_input(input);
-                    let res = blur::drop_shadow(inp_ref, odx, ody, sx, sy, col, budget);
-                    if res.is_ok() {
-                        self.extra_live_bytes += plane;
-                    }
-                    res
+                    let out = blur::drop_shadow(inp_ref, odx, ody, sx, sy, col, budget)?;
+                    self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
+                    out
                 }
                 FilterPrimKind::Offset { input, dx, dy } => {
-                    let (odx, ody) = (*dx * self.unit_sx, *dy * self.unit_sy);
+                    if !dx.is_finite() || !dy.is_finite() {
+                        return Err(SvgError::new("SVG offset parameter is non-finite"));
+                    }
+                    let (odx, ody) = (scale_offset(*dx, self.unit_sx), scale_offset(*dy, self.unit_sy));
                     self.ensure_input_ready(input, budget)?;
-                    budget.charge_bytes(plane).map(|_| {
-                        self.extra_live_bytes += plane;
-                        ops::fe_offset(self.borrow_input(input), odx, ody)
-                    })
+                    budget.charge_bytes(plane)?;
+                    self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
+                    ops::fe_offset(self.borrow_input(input), odx, ody)
                 }
                 FilterPrimKind::Flood { color } => {
                     let col = *color;
-                    budget.charge_bytes(plane).and_then(|_| {
-                        self.extra_live_bytes += plane;
-                        ops::fe_flood(w, h, col)
-                            .ok_or_else(|| SvgError::new("SVG filter buffer is empty"))
-                    })
+                    budget.charge_bytes(plane)?;
+                    self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
+                    ops::fe_flood(w, h, col)
+                        .ok_or_else(|| SvgError::new("SVG filter buffer is empty"))?
                 }
                 FilterPrimKind::ColorMatrix { input, op } => {
                     self.ensure_input_ready(input, budget)?;
-                    self.run_single_input_op(input, interp, budget, |p| ops::fe_color_matrix(p, op))
+                    self.run_single_input_op(input, interp, budget, |p| ops::fe_color_matrix(p, op))?
                 }
                 FilterPrimKind::Blend { in1, in2, mode } => {
                     let m = *mode;
                     self.ensure_input_ready(in1, budget)?;
                     self.ensure_input_ready(in2, budget)?;
-                    self.run_dual_input_op(in1, in2, interp, budget, |a, b| ops::fe_blend(a, b, m))
+                    self.run_dual_input_op(in1, in2, interp, budget, |a, b| ops::fe_blend(a, b, m))?
                 }
                 FilterPrimKind::Composite { in1, in2, op } => {
                     let o = *op;
@@ -219,69 +297,43 @@ impl<'a> FilterExecState<'a> {
                     self.ensure_input_ready(in2, budget)?;
                     self.run_dual_input_op(in1, in2, interp, budget, |a, b| {
                         ops::fe_composite(a, b, o)
-                    })
+                    })?
                 }
                 FilterPrimKind::Merge { inputs } => {
                     for inp in inputs {
                         self.ensure_input_ready(inp, budget)?;
                     }
-                    budget.charge_bytes(plane).and_then(|_| {
-                        let mut out = Pixmap::new(w, h)
-                            .ok_or_else(|| SvgError::new("SVG filter buffer is empty"))?;
-                        for inp in inputs {
-                            let layer = self.borrow_input(inp);
-                            if interp == ColorInterp::LinearRgb {
-                                budget.charge_bytes(plane)?;
-                                let lin = ops::srgb_to_linear_pixmap(layer);
-                                out.composite_pixmap(&lin, 0, 0, 1.0, BlendMode::Normal);
-                                drop(lin);
-                                budget.release_bytes(plane);
-                            } else {
-                                out.composite_pixmap(layer, 0, 0, 1.0, BlendMode::Normal);
-                            }
-                        }
+                    budget.charge_bytes(plane)?;
+                    self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
+                    let mut out = Pixmap::new(w, h)
+                        .ok_or_else(|| SvgError::new("SVG filter buffer is empty"))?;
+                    for inp in inputs {
+                        let layer = self.borrow_input(inp);
                         if interp == ColorInterp::LinearRgb {
                             budget.charge_bytes(plane)?;
-                            let srgb = ops::linear_to_srgb_pixmap(&out);
-                            drop(out);
+                            let lin = ops::srgb_to_linear_pixmap(layer);
+                            out.composite_pixmap(&lin, 0, 0, 1.0, BlendMode::Normal);
+                            drop(lin);
                             budget.release_bytes(plane);
-                            out = srgb;
+                        } else {
+                            out.composite_pixmap(layer, 0, 0, 1.0, BlendMode::Normal);
                         }
-                        self.extra_live_bytes += plane;
-                        Ok(out)
-                    })
+                    }
+                    if interp == ColorInterp::LinearRgb {
+                        budget.charge_bytes(plane)?;
+                        let srgb = ops::linear_to_srgb_pixmap(&out);
+                        drop(out);
+                        budget.release_bytes(plane);
+                        out = srgb;
+                    }
+                    out
                 }
             };
 
-            let pm = match res_pm {
-                Ok(pm) => pm,
-                Err(e) => {
-                    self.release_all_extra(budget);
-                    return Err(e);
-                }
-            };
-            if let Err(e) = self.store_result(pm, result_name.as_deref(), budget) {
-                self.release_all_extra(budget);
-                return Err(e);
-            }
+            self.store_result(pm, result_name.as_deref(), budget)?;
             self.prim_idx += 1;
         }
-
-        // Finish: transfer the single final pixmap's charge to caller and release all other buffers.
-        let final_pm = match self.last.take() {
-            Some(pm) => {
-                // `last` accounts for `plane` inside `extra_live_bytes`, while `source_graphic`
-                // accounts for `plane` in the caller's `LayerFrame`. Releasing all `extra_live_bytes`
-                // leaves exactly `plane` charged on the caller's `LayerFrame` for `final_pm`!
-                self.release_all_extra(budget);
-                pm
-            }
-            None => {
-                self.release_all_extra(budget);
-                self.source_graphic
-            }
-        };
-        Ok(Ok(final_pm))
+        Ok(None)
     }
 
     fn ensure_input_ready(
@@ -291,7 +343,7 @@ impl<'a> FilterExecState<'a> {
     ) -> Result<(), SvgError> {
         if matches!(inp, FilterInput::SourceAlpha) && self.src_alpha.is_none() {
             budget.charge_bytes(self.plane_bytes)?;
-            self.extra_live_bytes += self.plane_bytes;
+            self.extra_live_bytes = self.extra_live_bytes.saturating_add(self.plane_bytes);
             self.src_alpha = Some(ops::source_alpha(&self.source_graphic));
         }
         Ok(())
@@ -345,7 +397,7 @@ impl<'a> FilterExecState<'a> {
             budget.charge_bytes(plane)?;
             op(self.borrow_input(input))
         };
-        self.extra_live_bytes += plane;
+        self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
         Ok(out)
     }
 
@@ -373,13 +425,13 @@ impl<'a> FilterExecState<'a> {
             if let Err(e) = budget.charge_bytes(plane) {
                 drop(a_lin);
                 drop(b_lin);
-                budget.release_bytes(plane * 2);
+                budget.release_bytes(plane.saturating_mul(2));
                 return Err(e);
             }
             let out_lin = op(&a_lin, &b_lin);
             drop(a_lin);
             drop(b_lin);
-            budget.release_bytes(plane * 2);
+            budget.release_bytes(plane.saturating_mul(2));
             if let Err(e) = budget.charge_bytes(plane) {
                 drop(out_lin);
                 budget.release_bytes(plane);
@@ -393,7 +445,7 @@ impl<'a> FilterExecState<'a> {
             budget.charge_bytes(plane)?;
             op(self.borrow_input(in1), self.borrow_input(in2))
         };
-        self.extra_live_bytes += plane;
+        self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
         Ok(out)
     }
 
@@ -408,7 +460,7 @@ impl<'a> FilterExecState<'a> {
             let replacing = self.named.contains_key(name);
             if !replacing {
                 budget.charge_bytes(plane)?;
-                self.extra_live_bytes += plane;
+                self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
             }
             self.named.insert(name.into(), pm.clone());
         }

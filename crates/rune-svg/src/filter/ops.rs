@@ -71,8 +71,23 @@ fn lin_to_srgb_f32(c: f32) -> f32 {
     }
 }
 
+const IDENTITY_COLOR_MATRIX: [f32; 20] = [
+    1.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 1.0, 0.0,
+];
+
+#[inline]
+fn clamp01(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+}
+
 /// `feOffset`: translates `src` by `(dx, dy)` integer pixels.
 pub(crate) fn fe_offset(src: &Pixmap, dx: f32, dy: f32) -> Pixmap {
+    if !dx.is_finite() || !dy.is_finite() {
+        return src.clone();
+    }
     let Some(mut out) = Pixmap::new(src.width(), src.height()) else {
         return src.clone();
     };
@@ -93,24 +108,43 @@ pub(crate) fn fe_flood(w: u32, h: u32, color: [u8; 4]) -> Option<Pixmap> {
 /// `feColorMatrix`: transforms unpremultiplied RGBA channels by a 4x5 matrix and re-premultiplies.
 pub(crate) fn fe_color_matrix(src: &Pixmap, op: &ColorMatrixOp) -> Pixmap {
     let m: [f32; 20] = match op {
-        ColorMatrixOp::Matrix(mat) => *mat,
+        ColorMatrixOp::Matrix(mat) => {
+            if mat.iter().all(|v| v.is_finite()) {
+                *mat
+            } else {
+                IDENTITY_COLOR_MATRIX
+            }
+        }
         ColorMatrixOp::Saturate(s) => {
             let s = *s;
-            [
-                0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0,
-                0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0,
-                0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0,
-                0.0, 0.0, 0.0, 1.0, 0.0,
-            ]
+            if !s.is_finite() {
+                IDENTITY_COLOR_MATRIX
+            } else {
+                [
+                    0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+                    0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+                    0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0, 0.0,
+                ]
+            }
         }
         ColorMatrixOp::HueRotate(deg) => {
-            let (sin, cos) = deg.to_radians().sin_cos();
-            [
-                0.213 + cos * 0.787 - sin * 0.213, 0.715 - cos * 0.715 - sin * 0.715, 0.072 - cos * 0.072 + sin * 0.928, 0.0, 0.0,
-                0.213 - cos * 0.213 + sin * 0.143, 0.715 + cos * 0.285 + sin * 0.140, 0.072 - cos * 0.072 - sin * 0.283, 0.0, 0.0,
-                0.213 - cos * 0.213 - sin * 0.787, 0.715 - cos * 0.715 + sin * 0.715, 0.072 + cos * 0.928 + sin * 0.072, 0.0, 0.0,
-                0.0, 0.0, 0.0, 1.0, 0.0,
-            ]
+            if !deg.is_finite() {
+                IDENTITY_COLOR_MATRIX
+            } else {
+                let rad = deg.to_radians();
+                let (sin, cos) = rad.sin_cos();
+                if !rad.is_finite() || !sin.is_finite() || !cos.is_finite() {
+                    IDENTITY_COLOR_MATRIX
+                } else {
+                    [
+                        0.213 + cos * 0.787 - sin * 0.213, 0.715 - cos * 0.715 - sin * 0.715, 0.072 - cos * 0.072 + sin * 0.928, 0.0, 0.0,
+                        0.213 - cos * 0.213 + sin * 0.143, 0.715 + cos * 0.285 + sin * 0.140, 0.072 - cos * 0.072 - sin * 0.283, 0.0, 0.0,
+                        0.213 - cos * 0.213 - sin * 0.787, 0.715 - cos * 0.715 + sin * 0.715, 0.072 + cos * 0.928 + sin * 0.072, 0.0, 0.0,
+                        0.0, 0.0, 0.0, 1.0, 0.0,
+                    ]
+                }
+            }
         }
         ColorMatrixOp::LuminanceToAlpha => [
             0.0, 0.0, 0.0, 0.0, 0.0,
@@ -129,10 +163,10 @@ pub(crate) fn fe_color_matrix(src: &Pixmap, op: &ColorMatrixOp) -> Pixmap {
         } else {
             (0.0, 0.0, 0.0)
         };
-        let nr = (m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4]).clamp(0.0, 1.0);
-        let ng = (m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9]).clamp(0.0, 1.0);
-        let nb = (m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14]).clamp(0.0, 1.0);
-        let na = (m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19]).clamp(0.0, 1.0);
+        let nr = clamp01(m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4]);
+        let ng = clamp01(m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9]);
+        let nb = clamp01(m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14]);
+        let na = clamp01(m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19]);
         dst[0] = ((nr * na) * 255.0).round() as u8;
         dst[1] = ((ng * na) * 255.0).round() as u8;
         dst[2] = ((nb * na) * 255.0).round() as u8;
@@ -157,6 +191,15 @@ pub(crate) fn fe_blend(in1: &Pixmap, in2: &Pixmap, mode: BlendMode) -> Pixmap {
 
 /// `feComposite`: Porter-Duff or arithmetic compositing of `in1` over `in2`.
 pub(crate) fn fe_composite(in1: &Pixmap, in2: &Pixmap, op: CompositeOp) -> Pixmap {
+    let op = match op {
+        CompositeOp::Arithmetic { k1, k2, k3, k4 } => CompositeOp::Arithmetic {
+            k1: if k1.is_finite() { k1 } else { 0.0 },
+            k2: if k2.is_finite() { k2 } else { 0.0 },
+            k3: if k3.is_finite() { k3 } else { 0.0 },
+            k4: if k4.is_finite() { k4 } else { 0.0 },
+        },
+        other => other,
+    };
     let mut data = vec![0u8; in1.data().len()];
     for ((dst, s1), s2) in data
         .chunks_exact_mut(4)
@@ -177,7 +220,7 @@ pub(crate) fn fe_composite(in1: &Pixmap, in2: &Pixmap, op: CompositeOp) -> Pixma
                 CompositeOp::Lighter => c1 + c2,
                 CompositeOp::Arithmetic { k1, k2, k3, k4 } => k1 * c1 * c2 + k2 * c1 + k3 * c2 + k4,
             };
-            dst[c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst[c] = (clamp01(v) * 255.0).round() as u8;
         }
         // Keep premultiplied invariant `rgb <= a`.
         let a = dst[3];

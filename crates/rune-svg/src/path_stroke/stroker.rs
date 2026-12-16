@@ -15,10 +15,10 @@ use crate::geom::{Cap, Join, Point, Transform};
 use super::conic::Conic;
 use super::geom::{
     PathDirection, SCALAR_NEARLY_ZERO, SCALAR_ROOT_2_OVER_2, is_nearly_zero,
-    pt_equals_within_tolerance, pt_neg, pt_rotate_ccw, pt_rotate_cw, pt_scale, pt_set_length,
-    pt_set_normalize,
+    pt_equals_within_tolerance, pt_is_finite, pt_neg, pt_rotate_ccw, pt_rotate_cw, pt_scale,
+    pt_set_length, pt_set_normalize,
 };
-use super::{PathBuf, PathBuilder, Segment, SegmentsIter};
+use super::{MAX_RES_SCALE, MIN_RES_SCALE, PathBuf, PathBuilder, Segment, SegmentsIter};
 
 /// Stroke style parameters using `crate::geom::{Cap, Join}` directly.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -203,15 +203,23 @@ impl PathStroker {
         res_scale: f32,
         out: &mut PathBuf,
     ) -> bool {
-        if !stroke.width.is_finite() || stroke.width <= 0.0 {
+        let radius = stroke.width * 0.5;
+        if !radius.is_finite()
+            || radius <= 0.0
+            || !res_scale.is_finite()
+            || res_scale <= 0.0
+            || !path.points.iter().copied().all(pt_is_finite)
+            || !path.weights.iter().all(|w| w.is_finite())
+        {
             out.clear();
             return false;
         }
+        let res_scale = res_scale.clamp(MIN_RES_SCALE, MAX_RES_SCALE);
 
         let mut line_join = stroke.join;
         let mut inv_miter_limit = 0.0;
         if line_join == Join::Miter {
-            if stroke.miter_limit <= 1.0 {
+            if !stroke.miter_limit.is_finite() || stroke.miter_limit <= 1.0 {
                 line_join = Join::Bevel;
             } else {
                 inv_miter_limit = 1.0 / stroke.miter_limit;
@@ -229,7 +237,7 @@ impl PathStroker {
         self.outer.conic_tolerance = conic_tol;
         self.cusper.conic_tolerance = conic_tol;
 
-        self.radius = stroke.width * 0.5;
+        self.radius = radius;
         self.inv_miter_limit = inv_miter_limit;
 
         self.first_normal = Point::ZERO;
@@ -251,7 +259,7 @@ impl PathStroker {
         self.inner.reserve(path.verbs.len(), path.points.len());
         self.outer.clear();
         self.outer
-            .reserve(path.verbs.len() * 3, path.points.len() * 3);
+            .reserve(path.verbs.len().saturating_mul(3), path.points.len().saturating_mul(3));
         self.cusper.clear();
 
         self.stroke_type = StrokeType::Outer;

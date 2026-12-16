@@ -18,6 +18,8 @@ use crate::css::color::{parse_color, parse_url_ref};
 use crate::limits::{CompileBudget, SvgError, SvgOptions};
 use crate::xml::{Length, NodeId, NsKind, XmlDoc};
 
+use super::MAX_FILTER_PRIMITIVES;
+
 /// Deferred `<feImage>` sub-scene queued onto `CompileEngine`'s explicit heap worklist.
 pub(crate) enum PendingFeImage {
     ElementRef { prim_idx: usize, target: NodeId },
@@ -188,22 +190,14 @@ fn parse_filter_element(
             let ry = fy.unwrap_or(Length::Percent(-0.1)).resolve_bbox(bh, font_size);
             let rw = fw.unwrap_or(Length::Percent(1.2)).resolve_bbox(bw, font_size);
             let rh = fh.unwrap_or(Length::Percent(1.2)).resolve_bbox(bh, font_size);
-            if rw > 0.0 && rh > 0.0 {
-                Some([b[0] + rx, b[1] + ry, b[0] + rx + rw, b[1] + ry + rh])
-            } else {
-                None
-            }
+            finite_region(b[0] + rx, b[1] + ry, rw, rh)
         }
         (Units::UserSpaceOnUse, _) => {
             let rx = fx.unwrap_or(Length::Percent(-0.1)).resolve(vp[0], font_size);
             let ry = fy.unwrap_or(Length::Percent(-0.1)).resolve(vp[1], font_size);
             let rw = fw.unwrap_or(Length::Percent(1.2)).resolve(vp[0], font_size);
             let rh = fh.unwrap_or(Length::Percent(1.2)).resolve(vp[1], font_size);
-            if rw > 0.0 && rh > 0.0 {
-                Some([rx, ry, rx + rw, ry + rh])
-            } else {
-                None
-            }
+            finite_region(rx, ry, rw, rh)
         }
         _ => None,
     };
@@ -212,9 +206,19 @@ fn parse_filter_element(
     let mut pending_images = Vec::new();
     let mut ancestors = ancestor_chain(doc, prim_parent);
     for child in doc.children(prim_parent) {
+        budget.charge_nodes(1)?;
         let Some((NsKind::Svg, tag)) = doc.element_tag(child) else {
             continue;
         };
+        if !is_filter_primitive_tag(tag) {
+            continue;
+        }
+        if prims.len() >= MAX_FILTER_PRIMITIVES {
+            return Err(SvgError::new(format!(
+                "SVG filter exceeds maximum primitive count of {MAX_FILTER_PRIMITIVES}"
+            )));
+        }
+        budget.charge_resource_ref(1)?;
         ancestors.push(child);
         let props = sheet.resolve_props(doc, &ancestors, budget)?;
         ancestors.pop();
@@ -235,8 +239,8 @@ fn parse_filter_element(
                     .attr(child, "stdDeviation")
                     .map(parse_number_list)
                     .unwrap_or_default();
-                let sx = nums.first().copied().unwrap_or(0.0).max(0.0);
-                let sy = nums.get(1).copied().unwrap_or(sx).max(0.0);
+                let sx = finite_or(nums.first().copied().unwrap_or(0.0), 0.0).max(0.0);
+                let sy = finite_or(nums.get(1).copied().unwrap_or(sx), sx).max(0.0);
                 FilterPrimKind::GaussianBlur {
                     input: in1,
                     std_x: sx,
@@ -244,20 +248,14 @@ fn parse_filter_element(
                 }
             }
             "feDropShadow" => {
-                let dx = doc
-                    .attr(child, "dx")
-                    .and_then(|s| s.trim().parse::<f32>().ok())
-                    .unwrap_or(2.0);
-                let dy = doc
-                    .attr(child, "dy")
-                    .and_then(|s| s.trim().parse::<f32>().ok())
-                    .unwrap_or(2.0);
+                let dx = parse_finite_f32(doc.attr(child, "dx"), 2.0);
+                let dy = parse_finite_f32(doc.attr(child, "dy"), 2.0);
                 let nums = doc
                     .attr(child, "stdDeviation")
                     .map(parse_number_list)
                     .unwrap_or_default();
-                let sx = nums.first().copied().unwrap_or(2.0).max(0.0);
-                let sy = nums.get(1).copied().unwrap_or(sx).max(0.0);
+                let sx = finite_or(nums.first().copied().unwrap_or(2.0), 2.0).max(0.0);
+                let sy = finite_or(nums.get(1).copied().unwrap_or(sx), sx).max(0.0);
                 let mut col = props
                     .get("flood-color")
                     .and_then(|v| parse_color(v, current_color))
@@ -276,14 +274,8 @@ fn parse_filter_element(
                 }
             }
             "feOffset" => {
-                let dx = doc
-                    .attr(child, "dx")
-                    .and_then(|s| s.trim().parse::<f32>().ok())
-                    .unwrap_or(0.0);
-                let dy = doc
-                    .attr(child, "dy")
-                    .and_then(|s| s.trim().parse::<f32>().ok())
-                    .unwrap_or(0.0);
+                let dx = parse_finite_f32(doc.attr(child, "dx"), 0.0);
+                let dy = parse_finite_f32(doc.attr(child, "dy"), 0.0);
                 FilterPrimKind::Offset { input: in1, dx, dy }
             }
             "feFlood" => {
@@ -304,12 +296,16 @@ fn parse_filter_element(
                     .map(parse_number_list)
                     .unwrap_or_default();
                 let op = match kind_str {
-                    "saturate" => ColorMatrixOp::Saturate(vals.first().copied().unwrap_or(1.0)),
-                    "hueRotate" => ColorMatrixOp::HueRotate(vals.first().copied().unwrap_or(0.0)),
+                    "saturate" => {
+                        ColorMatrixOp::Saturate(finite_or(vals.first().copied().unwrap_or(1.0), 1.0))
+                    }
+                    "hueRotate" => {
+                        ColorMatrixOp::HueRotate(finite_or(vals.first().copied().unwrap_or(0.0), 0.0))
+                    }
                     "luminanceToAlpha" => ColorMatrixOp::LuminanceToAlpha,
                     _ => {
                         let mut m = [0.0f32; 20];
-                        if vals.len() >= 20 {
+                        if vals.len() >= 20 && vals[..20].iter().all(|v| v.is_finite()) {
                             m.copy_from_slice(&vals[..20]);
                         } else {
                             m[0] = 1.0;
@@ -339,10 +335,10 @@ fn parse_filter_element(
                     "xor" => CompositeOp::Xor,
                     "lighter" => CompositeOp::Lighter,
                     "arithmetic" => CompositeOp::Arithmetic {
-                        k1: doc.attr(child, "k1").and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
-                        k2: doc.attr(child, "k2").and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
-                        k3: doc.attr(child, "k3").and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
-                        k4: doc.attr(child, "k4").and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
+                        k1: parse_finite_f32(doc.attr(child, "k1"), 0.0),
+                        k2: parse_finite_f32(doc.attr(child, "k2"), 0.0),
+                        k3: parse_finite_f32(doc.attr(child, "k3"), 0.0),
+                        k4: parse_finite_f32(doc.attr(child, "k4"), 0.0),
                     },
                     _ => CompositeOp::Over,
                 };
@@ -351,7 +347,9 @@ fn parse_filter_element(
             "feMerge" => {
                 let mut inputs = Vec::new();
                 for mn in doc.children(child) {
+                    budget.charge_nodes(1)?;
                     if matches!(doc.element_tag(mn), Some((NsKind::Svg, "feMergeNode"))) {
+                        budget.charge_resource_ref(1)?;
                         inputs.push(parse_filter_input(doc.attr(mn, "in"), prims.is_empty()));
                     }
                 }
@@ -439,6 +437,11 @@ fn parse_css_filter_functions(
         let args = after[..close].trim();
         rest = after[close + 1..].trim_start();
         budget.charge_resource_ref(1)?;
+        if prims.len() >= MAX_FILTER_PRIMITIVES {
+            return Err(SvgError::new(format!(
+                "SVG filter exceeds maximum primitive count of {MAX_FILTER_PRIMITIVES}"
+            )));
+        }
 
         let input = if prims.is_empty() {
             FilterInput::SourceGraphic
@@ -446,7 +449,8 @@ fn parse_css_filter_functions(
             FilterInput::Previous
         };
         if name.eq_ignore_ascii_case("blur") {
-            let r = Length::parse(args).map_or(0.0, |l| l.resolve(0.0, 12.0)).max(0.0);
+            let r = finite_or(Length::parse(args).map_or(0.0, |l| l.resolve(0.0, 12.0)), 0.0)
+                .max(0.0);
             prims.push(FilterPrim {
                 kind: FilterPrimKind::GaussianBlur {
                     input,
@@ -486,7 +490,10 @@ fn parse_css_filter_functions(
             let mut col = current_color;
             for tok in args.split_ascii_whitespace() {
                 if let Some(len) = Length::parse(tok) {
-                    nums.push(len.resolve(0.0, 12.0));
+                    let v = len.resolve(0.0, 12.0);
+                    if v.is_finite() {
+                        nums.push(v);
+                    }
                 } else if let Some(c) = parse_color(tok, current_color) {
                     col = c;
                 }
@@ -533,6 +540,45 @@ fn parse_filter_input(raw: Option<&str>, is_first: bool) -> FilterInput {
         Some("SourceAlpha") => FilterInput::SourceAlpha,
         Some(name) => FilterInput::Named(name.into()),
     }
+}
+
+#[inline]
+fn finite_or(v: f32, default: f32) -> f32 {
+    if v.is_finite() { v } else { default }
+}
+
+#[inline]
+fn parse_finite_f32(raw: Option<&str>, default: f32) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+fn finite_region(x0: f32, y0: f32, rw: f32, rh: f32) -> Option<[f32; 4]> {
+    if !(x0.is_finite() && y0.is_finite() && rw.is_finite() && rh.is_finite()) {
+        return None;
+    }
+    if rw <= 0.0 || rh <= 0.0 {
+        return None;
+    }
+    let x1 = x0 + rw;
+    let y1 = y0 + rh;
+    (x1.is_finite() && y1.is_finite()).then_some([x0, y0, x1, y1])
+}
+
+fn is_filter_primitive_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "feGaussianBlur"
+            | "feDropShadow"
+            | "feOffset"
+            | "feFlood"
+            | "feColorMatrix"
+            | "feBlend"
+            | "feComposite"
+            | "feMerge"
+            | "feImage"
+    )
 }
 
 fn parse_color_interp(raw: &str) -> ColorInterp {
