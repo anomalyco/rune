@@ -49,10 +49,11 @@ extern "C" {
     /// Aborts an in-flight `fetchBytes` request registered under `cancel_id`, if still active.
     #[wasm_bindgen(js_name = cancelFetch)]
     pub(crate) fn cancel_fetch(cancel_id: u32);
-    /// Resolves to `[width, height, bitmapId, Uint8Array | null]`. Still images with either side
-    /// over 512 px stay registered as a live `ImageBitmap` (`bitmapId != 0`, fourth slot `null`)
-    /// for zero-readback `copyExternalImageToTexture` uploads; smaller stills return straight sRGB
-    /// RGBA (`bitmapId == 0`, fourth slot `Uint8Array`).
+    /// Resolves to `[width, height, bitmapId, Uint8Array | null]`. When `allow_bitmap` is true
+    /// (provably opaque still) and either side is over 512 px, the image stays registered as a
+    /// live `ImageBitmap` (`bitmapId != 0`, fourth slot `null`) for zero-readback
+    /// `copyExternalImageToTexture` uploads; otherwise returns straight sRGB RGBA (`bitmapId == 0`,
+    /// fourth slot `Uint8Array`).
     #[wasm_bindgen(js_name = decodeStillImage)]
     fn decode_still_image(
         bytes: &[u8],
@@ -62,6 +63,7 @@ extern "C" {
         max_raster_px: u32,
         resize_width: u32,
         resize_height: u32,
+        allow_bitmap: bool,
     ) -> js_sys::Promise;
     /// Closes and removes a registered `ImageBitmap` returned by `decodeStillImage`.
     #[wasm_bindgen(js_name = closeBitmap)]
@@ -494,11 +496,25 @@ pub(super) async fn decode_and_land_in_browser(
     if !keep_going() {
         return None;
     }
+    // Restrict the zero-readback `ImageBitmap` fast path strictly to provably opaque stills:
+    // Rune's `Mip` contract uses linear-light premultiplication (`srgb_encode(C_linear * A)`),
+    // whereas browser `copyExternalImageToTexture` premultiplies in encoded sRGB (darkening
+    // translucent pixels). When `A == 1.0` everywhere the two are identical.
+    let proven_opaque = bitmap::header_proven_opaque(bytes);
     let max_source_side = if max_raster_px.is_some() { limits.max_source_side() } else { limits.max_side() };
     let (rw, rh) = resize_target.unwrap_or((0, 0));
     let still = match browser_still_reply(
         label,
-        decode_still_image(bytes, mime, limits.max_side(), max_source_side, max_raster_px.unwrap_or(0), rw, rh),
+        decode_still_image(
+            bytes,
+            mime,
+            limits.max_side(),
+            max_source_side,
+            max_raster_px.unwrap_or(0),
+            rw,
+            rh,
+            proven_opaque,
+        ),
     )
     .await
     {
@@ -507,6 +523,10 @@ pub(super) async fn decode_and_land_in_browser(
     };
     match still {
         StillReply::Bitmap(w, h, id) => {
+            if !proven_opaque {
+                close_bitmap(id.get());
+                return Some(Err(ImageError(format!("{label}: bitmap fast path requires proven-opaque image"))));
+            }
             // Wrap immediately so dropping on cancellation or budget failure closes the bitmap.
             let web_bitmap = bitmap::WebBitmap::new(w, h, id, !limits.mips());
             if !keep_going() {
@@ -515,14 +535,13 @@ pub(super) async fn decode_and_land_in_browser(
             if w == 0 || h == 0 || !limits.fits(w, h, 4) {
                 return Some(Err(ImageError(format!("{label}: exceeds pixel budget"))));
             }
-            let opaque = bitmap::header_proven_opaque(bytes);
             Some(Ok(Decoded {
                 mips: crate::MipChain::from_web_bitmap(web_bitmap),
                 blocks: None,
                 motion: None,
                 intrinsic: None,
                 gamut: crate::ColorGamut::Srgb,
-                opaque,
+                opaque: true,
             }))
         }
         StillReply::Rgba(w, h, rgba) => {

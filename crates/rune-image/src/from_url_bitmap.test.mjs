@@ -313,3 +313,92 @@ test('acquireBitmapGpuSource returns bitmap directly on exact match and GPU-acce
         },
     );
 });
+
+test('decodeStillImage with allowBitmap = false takes RGBA path even above 512 px and closes bitmap', async () => {
+    const baseCount = liveBitmapCount();
+    const env = makeTrackingCanvasEnv();
+    const bmp = makeFakeBitmap(516, 2, 'translucent', [255, 255, 255, 128]);
+    await withGlobals(
+        { OffscreenCanvas: env.FakeOffscreenCanvas, createImageBitmap: async () => bmp },
+        async () => {
+            const [w, h, id, rgba] = await decodeStillImage(
+                new Uint8Array([1]),
+                'image/png',
+                4096,
+                4096,
+                0,
+                0,
+                0,
+                false,
+            );
+            assert.equal(w, 516);
+            assert.equal(h, 2);
+            assert.equal(id, 0);
+            assert.ok(rgba instanceof Uint8Array);
+            assert.equal(rgba.byteLength, 516 * 2 * 4);
+            assert.deepEqual([...rgba.slice(0, 4)], [255, 255, 255, 128]);
+            assert.equal(bmp.closed, 1);
+            assert.equal(liveBitmapCount(), baseCount);
+            assert.equal(env.readbacks.length, 1);
+            assert.equal(env.created[0].width, 0);
+            assert.equal(env.created[0].height, 0);
+        },
+    );
+});
+
+test('decodeStillImage registers > 512 px bitmap only after nextTask resolves and closes it if nextTask rejects', async () => {
+    const baseCount = liveBitmapCount();
+    const bmpOk = makeFakeBitmap(800, 600, 'yield-ok');
+    let releaseYield;
+    let yieldStarted;
+    const yieldGate = new Promise((r) => { yieldStarted = r; });
+    await withGlobals(
+        {
+            OffscreenCanvas: undefined,
+            document: undefined,
+            createImageBitmap: async () => bmpOk,
+            scheduler: {
+                yield: () => new Promise((resolve) => {
+                    releaseYield = resolve;
+                    yieldStarted();
+                }),
+            },
+        },
+        async () => {
+            const pending = decodeStillImage(new Uint8Array([1]), 'image/jpeg', 4096, 4096, 0, 0, 0, true);
+            await yieldGate;
+            assert.equal(liveBitmapCount(), baseCount, 'bitmap must not be registered before nextTask resolves');
+            assert.equal(bmpOk.closed, 0);
+            releaseYield();
+            const [w, h, id, rgba] = await pending;
+            assert.equal(w, 800);
+            assert.equal(h, 600);
+            assert.ok(id >= 1);
+            assert.equal(rgba, null);
+            assert.equal(liveBitmapCount(), baseCount + 1);
+            closeBitmap(id);
+            assert.equal(bmpOk.closed, 1);
+            assert.equal(liveBitmapCount(), baseCount);
+        },
+    );
+
+    const bmpErr = makeFakeBitmap(800, 600, 'yield-abort');
+    await withGlobals(
+        {
+            OffscreenCanvas: undefined,
+            document: undefined,
+            createImageBitmap: async () => bmpErr,
+            scheduler: {
+                yield: () => Promise.reject(new Error('yield aborted')),
+            },
+        },
+        async () => {
+            await assert.rejects(
+                () => decodeStillImage(new Uint8Array([1]), 'image/jpeg', 4096, 4096, 0, 0, 0, true),
+                /yield aborted/,
+            );
+            assert.equal(bmpErr.closed, 1, 'bitmap must close when nextTask rejects');
+            assert.equal(liveBitmapCount(), baseCount, 'liveBitmaps must not leak on rejected yield');
+        },
+    );
+});

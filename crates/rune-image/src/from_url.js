@@ -547,10 +547,11 @@ function validateBitmapSide(value, name) {
     return n;
 }
 
-// Decodes a still raster image off the main thread. Images with either side over 512 px remain in
-// `liveBitmaps` and return `[width, height, id, null]` (zero `OffscreenCanvas` / `getImageData`
-// readback) so WebGPU uploads them directly via `copyExternalImageToTexture`. Smaller images
-// (`<= 512 × 512`) return `[width, height, 0, Uint8Array]` and close their temporary `ImageBitmap`.
+// Decodes a still raster image off the main thread. When `allowBitmap` is true and either side is
+// over 512 px, the decoded `ImageBitmap` stays in `liveBitmaps` and returns
+// `[width, height, id, null]` (zero `OffscreenCanvas` / `getImageData` readback) so WebGPU uploads
+// it directly via `copyExternalImageToTexture`. Smaller images (`<= 512 × 512`) or images with
+// `allowBitmap === false` return `[width, height, 0, Uint8Array]` and close their `ImageBitmap`.
 export async function decodeStillImage(
     bytes,
     mime,
@@ -559,6 +560,7 @@ export async function decodeStillImage(
     maxRasterPx = 0,
     resizeWidth = 0,
     resizeHeight = 0,
+    allowBitmap = true,
 ) {
     const src = typeof SharedArrayBuffer === 'function' && bytes?.buffer instanceof SharedArrayBuffer
         ? bytes.slice()
@@ -572,7 +574,6 @@ export async function decodeStillImage(
         opts.resizeQuality = 'high';
     }
     let bitmap = await createImageBitmap(blob, opts);
-    let reply;
     try {
         const maxSideInt = validateBitmapSide(maxSide, 'maxSide');
         const maxSourceInt = validateBitmapSide(maxSourceSide == null ? maxSideInt : maxSourceSide, 'maxSourceSide');
@@ -597,7 +598,7 @@ export async function decodeStillImage(
         if (outW > maxSideInt || outH > maxSideInt) {
             throw new Error(`${outW}×${outH} is over ${maxSideInt} pixels a side`);
         }
-        if (outW > STANDALONE_BITMAP_THRESHOLD || outH > STANDALONE_BITMAP_THRESHOLD) {
+        if (allowBitmap && (outW > STANDALONE_BITMAP_THRESHOLD || outH > STANDALONE_BITMAP_THRESHOLD)) {
             if (!useResize && rasterCap > 0 && (outW !== width || outH !== height)) {
                 const resized = await createImageBitmap(bitmap, {
                     resizeWidth: outW,
@@ -614,32 +615,37 @@ export async function decodeStillImage(
                     throw new Error(`${bitmap.width}×${bitmap.height} is over ${maxSideInt} pixels a side`);
                 }
             }
+            // Yield before registering so a rejected/aborted scheduler yield closes `bitmap`
+            // instead of leaving an unowned entry in `liveBitmaps`.
+            await nextTask();
+            const finalW = bitmap.width;
+            const finalH = bitmap.height;
             const id = registerBitmap(bitmap);
-            reply = [bitmap.width, bitmap.height, id, null];
             bitmap = null;
-        } else {
-            const { canvas, context } = createCanvas2d(outW, outH, true);
-            try {
-                if (outW !== width || outH !== height) {
-                    context.drawImage(bitmap, 0, 0, outW, outH);
-                } else {
-                    context.drawImage(bitmap, 0, 0);
-                }
-                const data = context.getImageData(0, 0, outW, outH).data;
-                reply = [outW, outH, 0, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)];
-            } finally {
-                canvas.width = 0;
-                canvas.height = 0;
-            }
-            safeCloseBitmap(bitmap);
-            bitmap = null;
+            return [finalW, finalH, id, null];
         }
+        let reply;
+        const { canvas, context } = createCanvas2d(outW, outH, true);
+        try {
+            if (outW !== width || outH !== height) {
+                context.drawImage(bitmap, 0, 0, outW, outH);
+            } else {
+                context.drawImage(bitmap, 0, 0);
+            }
+            const data = context.getImageData(0, 0, outW, outH).data;
+            reply = [outW, outH, 0, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)];
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+        }
+        safeCloseBitmap(bitmap);
+        bitmap = null;
+        await nextTask();
+        return reply;
     } catch (err) {
         safeCloseBitmap(bitmap);
         throw err;
     }
-    await nextTask();
-    return reply;
 }
 
 // Reads straight-alpha sRGB RGBA8 bytes from live `ImageBitmap` `id` at `(outW, outH)` without

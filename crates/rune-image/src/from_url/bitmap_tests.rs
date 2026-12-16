@@ -150,20 +150,22 @@ fn webp_opacity_rules() {
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8 ", &bad_vp8)])));
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8 ", &[0; 9])])));
 
-    // VP8L opaque vs alpha_is_used vs nonzero version vs bad signature.
-    let vp8l_ok = vp8l_payload(false, 0);
+    // VP8L bit-28 `alpha_is_used` is advisory, so ALL VP8L files must return false.
+    let vp8l_no_alpha_flag = vp8l_payload(false, 0);
     let vp8l_alpha = vp8l_payload(true, 0);
     let vp8l_bad_ver = vp8l_payload(false, 1);
-    assert!(header_proven_opaque(&make_webp(&[(b"VP8L", &vp8l_ok)])));
+    assert!(!header_proven_opaque(&make_webp(&[(b"VP8L", &vp8l_no_alpha_flag)])));
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8L", &vp8l_alpha)])));
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8L", &vp8l_bad_ver)])));
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8L", &[0x00, 0, 0, 0, 0])])));
 
-    // VP8X opaque (ICCP/EXIF/XMP bits allowed; 0x12 alpha|anim bits disallowed).
+    // VP8X opaque (ICCP/EXIF/XMP bits allowed; 0x12 alpha|anim bits disallowed; must contain VP8 ).
     let mut vp8x_ok = [0u8; 10];
     vp8x_ok[0] = 0x20 | 0x08 | 0x04;
     assert!(header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_ok), (b"VP8 ", &vp8)])));
-    assert!(header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_ok), (b"EXIF", &[1, 2, 3]), (b"VP8L", &vp8l_ok)])));
+    assert!(header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_ok), (b"EXIF", &[1, 2, 3]), (b"VP8 ", &vp8)])));
+    assert!(!header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_ok), (b"EXIF", &[1, 2, 3]), (b"VP8L", &vp8l_no_alpha_flag)])));
+    assert!(!header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_ok), (b"VP8 ", &vp8), (b"VP8L", &vp8l_no_alpha_flag)])));
 
     // VP8X with alpha or animation flag.
     let mut vp8x_alpha = [0u8; 10];
@@ -173,13 +175,14 @@ fn webp_opacity_rules() {
     vp8x_anim[0] = 0x02;
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_anim), (b"VP8 ", &vp8)])));
 
-    // VP8X without flag but containing ALPH, ANIM, ANMF, or alpha VP8L.
+    // VP8X without flag but containing ALPH, ANIM, ANMF, or VP8L.
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_ok), (b"ALPH", &[0]), (b"VP8 ", &vp8)])));
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_ok), (b"ANIM", &[0; 6]), (b"VP8 ", &vp8)])));
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_ok), (b"ANMF", &[0; 16])])));
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_ok), (b"VP8L", &vp8l_alpha)])));
-    // VP8X with no image chunk or wrong payload size.
+    // VP8X with no VP8 image chunk or wrong payload size.
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_ok)])));
+    assert!(!header_proven_opaque(&make_webp(&[(b"VP8X", &vp8x_ok), (b"EXIF", &[1, 2, 3])])));
     assert!(!header_proven_opaque(&make_webp(&[(b"VP8X", &[0u8; 9]), (b"VP8 ", &vp8)])));
 
     // Unclean RIFF (trailing byte or truncated).

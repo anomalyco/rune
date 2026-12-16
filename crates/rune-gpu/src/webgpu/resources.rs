@@ -567,6 +567,12 @@ impl WebGpuQueue {
     /// Uploads a `VideoFrame`, `ImageBitmap`, `HtmlCanvasElement`, `OffscreenCanvas`, or
     /// `HtmlVideoElement` directly into `destination` with zero CPU pixel copy.
     pub fn copy_external_image_to_texture(&self, source: &CopyExternalImageSourceInfo, destination: CopyExternalImageDestInfo<&WebGpuTexture>, copy_size: Extent3d) {
+        self.try_copy_external_image_to_texture(source, destination, copy_size).ok();
+    }
+
+    /// Like [`Self::copy_external_image_to_texture`], returning `Err` instead of trapping when the
+    /// browser throws synchronously (for example `InvalidStateError` on a detached `ImageBitmap`).
+    pub fn try_copy_external_image_to_texture(&self, source: &CopyExternalImageSourceInfo, destination: CopyExternalImageDestInfo<&WebGpuTexture>, copy_size: Extent3d) -> Result<(), String> {
         let src_obj = js_obj();
         set_prop(&src_obj, Atom::Source, source.source.as_js_value());
         set_prop(&src_obj, Atom::Origin, build_origin_2d(source.origin).as_ref());
@@ -578,7 +584,8 @@ impl WebGpuQueue {
 
         self.inner
             .raw
-            .copy_external_image_to_texture(&src_obj, &dst_obj, &build_extent_3d(copy_size));
+            .copy_external_image_to_texture(&src_obj, &dst_obj, &build_extent_3d(copy_size))
+            .map_err(|err| js_error_message(&err))
     }
 
     /// Submits command buffers, tracks in-flight queue completion accurately (including render-only

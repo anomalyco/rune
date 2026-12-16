@@ -103,8 +103,8 @@ extern "C" {
     pub fn write_buffer_with_byte_offset_and_byte_length(
         this: &GpuQueue, buffer: &GpuBuffer, buffer_offset: f64, data: &JsValue, data_offset: f64, size: f64,
     );
-    #[wasm_bindgen(method, js_name = copyExternalImageToTexture)]
-    pub fn copy_external_image_to_texture(this: &GpuQueue, source: &Object, destination: &Object, copy_size: &Object);
+    #[wasm_bindgen(method, catch, js_name = copyExternalImageToTexture)]
+    pub fn copy_external_image_to_texture(this: &GpuQueue, source: &Object, destination: &Object, copy_size: &Object) -> Result<(), JsValue>;
 
     #[derive(Clone, Debug)]
     #[wasm_bindgen(js_name = GPUCanvasContext)]

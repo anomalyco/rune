@@ -11,8 +11,9 @@ const PNG_MAX_CHUNK_LEN: usize = 0x7FFF_FFFF;
 /// - JPEG (`FF D8`)
 /// - PNG with color type `0` (gray), `2` (RGB), or `3` (indexed) reaching `IDAT` cleanly within
 ///   `<= 4096` chunks and with no `tRNS` chunk
-/// - WebP `VP8 `, `VP8L` (`alpha_is_used == 0`), or `VP8X` (`(flags & 0x12) == 0`, clean RIFF,
-///   no `ALPH`/`ANIM`/`ANMF`, and any `VP8L` having `alpha_is_used == 0`)
+/// - WebP simple lossy `VP8 ` (valid keyframe, no alpha) or clean `VP8X` (`(flags & 0x12) == 0`,
+///   no `ALPH`/`ANIM`/`ANMF`/`VP8L`, and a valid `VP8 ` chunk). `VP8L`'s bit-28 `alpha_is_used` is
+///   advisory rather than mathematical proof of opacity, so all `VP8L` images return `false`.
 /// - Uncompressed `BI_RGB` BMP (`dib_size >= 40`, `compression == 0`) with `bpp` in `{1, 4, 8, 24}`
 ///
 /// Returns `false` conservatively for all other formats, unknown chunks, or malformed/truncated
@@ -95,16 +96,6 @@ fn vp8_valid_keyframe(payload: &[u8]) -> bool {
     payload.len() >= 10 && (payload[0] & 1) == 0 && payload[3..6] == [0x9D, 0x01, 0x2A]
 }
 
-fn vp8l_opaque(payload: &[u8]) -> bool {
-    if payload.len() < 5 || payload[0] != 0x2F {
-        return false;
-    }
-    let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
-    let alpha_is_used = ((bits >> 28) & 1) != 0;
-    let version = bits >> 29;
-    !alpha_is_used && version == 0
-}
-
 fn webp_proven_opaque(bytes: &[u8]) -> bool {
     let Ok(riff_size) = usize::try_from(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]))
     else {
@@ -120,7 +111,6 @@ fn webp_proven_opaque(bytes: &[u8]) -> bool {
     };
     match &first_tag {
         b"VP8 " => pos == riff_end && vp8_valid_keyframe(first_payload),
-        b"VP8L" => pos == riff_end && vp8l_opaque(first_payload),
         b"VP8X" => {
             if first_payload.len() != 10 {
                 return false;
@@ -130,7 +120,7 @@ fn webp_proven_opaque(bytes: &[u8]) -> bool {
             if (flags & 0x12) != 0 {
                 return false;
             }
-            let mut has_image = false;
+            let mut has_vp8 = false;
             let mut chunks = 0usize;
             while pos < riff_end {
                 if chunks >= MAX_HEADER_CHUNKS {
@@ -142,24 +132,18 @@ fn webp_proven_opaque(bytes: &[u8]) -> bool {
                     return false;
                 };
                 match &tag {
-                    b"ALPH" | b"ANIM" | b"ANMF" | b"VP8X" => return false,
-                    b"VP8L" => {
-                        if !vp8l_opaque(payload) {
-                            return false;
-                        }
-                        has_image = true;
-                    }
+                    b"ALPH" | b"ANIM" | b"ANMF" | b"VP8L" | b"VP8X" => return false,
                     b"VP8 " => {
                         if !vp8_valid_keyframe(payload) {
                             return false;
                         }
-                        has_image = true;
+                        has_vp8 = true;
                     }
                     _ => {}
                 }
                 pos = next;
             }
-            pos == riff_end && has_image
+            pos == riff_end && has_vp8
         }
         _ => false,
     }
@@ -191,12 +175,22 @@ pub(crate) use web::WebBitmap;
 mod web {
     use std::any::Any;
     use std::num::NonZeroU32;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     use wasm_bindgen::JsCast;
 
     use crate::{IMAGE_CACHES_GAUGE, Mip, mips};
+
+    static NEXT_REALM: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static REALM_ID: u64 = NEXT_REALM.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn current_realm() -> u64 {
+        REALM_ID.with(|&id| id)
+    }
 
     struct MaterializedFull {
         mip0: Mip,
@@ -221,11 +215,16 @@ mod web {
     /// RAII handle to a browser-decoded `ImageBitmap` registered in `from_url.js`.
     ///
     /// Keeps the `NonZeroU32` registry id in an `AtomicU32` (`0` once closed after full `mip0`
-    /// materialization) so `WebBitmap` is `Send + Sync` with zero `unsafe`.
+    /// materialization) so `WebBitmap` is `Send + Sync` with zero `unsafe`. Because each JS realm
+    /// (window or Web Worker) owns an independent `liveBitmaps` map, `owner_realm` (`u64`) enforces
+    /// the single-realm invariant: every JS registry lookup or close is gated on
+    /// `self.owner_realm == current_realm()` so a foreign worker can never read or close an
+    /// unrelated realm's entry.
     pub(crate) struct WebBitmap {
         width: u32,
         height: u32,
         single_level: bool,
+        owner_realm: u64,
         bitmap_id: AtomicU32,
         full: OnceLock<Option<MaterializedFull>>,
         tail: OnceLock<Option<TailPyramid>>,
@@ -243,11 +242,17 @@ mod web {
                 width,
                 height,
                 single_level,
+                owner_realm: current_realm(),
                 bitmap_id: AtomicU32::new(bitmap_id.get()),
                 full: OnceLock::new(),
                 tail: OnceLock::new(),
                 scaled_cache: Mutex::new(None),
             }
+        }
+
+        #[inline]
+        fn is_owner_realm(&self) -> bool {
+            self.owner_realm == current_realm()
         }
 
         #[inline]
@@ -273,10 +278,16 @@ mod web {
 
         #[inline]
         fn bitmap_id(&self) -> Option<NonZeroU32> {
+            if !self.is_owner_realm() {
+                return None;
+            }
             NonZeroU32::new(self.bitmap_id.load(Ordering::Acquire))
         }
 
         fn close_now(&self) {
+            if !self.is_owner_realm() {
+                return;
+            }
             if let Some(id) = NonZeroU32::new(self.bitmap_id.swap(0, Ordering::AcqRel)) {
                 super::super::close_bitmap(id.get());
             }
@@ -316,7 +327,9 @@ mod web {
         /// Releases any temporary clamped canvas allocated by [`Self::take_external_gpu_source`].
         #[inline]
         pub(crate) fn release_external_gpu_source(&self) {
-            super::super::release_bitmap_gpu_source();
+            if self.is_owner_realm() {
+                super::super::release_bitmap_gpu_source();
+            }
         }
 
         /// Reads full-resolution straight-alpha sRGB RGBA8 directly from the live `ImageBitmap`
@@ -368,6 +381,10 @@ mod web {
             if level < first_lv || level >= total {
                 return None;
             }
+            if !self.is_owner_realm() {
+                let tail = self.tail.get().and_then(Option::as_ref)?;
+                return tail.mips.get(level - tail.first_level);
+            }
             let tail = self
                 .tail
                 .get_or_init(|| {
@@ -390,6 +407,9 @@ mod web {
         }
 
         fn materialize_full(&self) -> Option<&MaterializedFull> {
+            if !self.is_owner_realm() {
+                return self.full.get().and_then(Option::as_ref);
+            }
             self.full
                 .get_or_init(|| {
                     let straight = self.read_rgba_at(self.width, self.height)?;
@@ -455,6 +475,9 @@ mod web {
 
     impl Drop for WebBitmap {
         fn drop(&mut self) {
+            if !self.is_owner_realm() {
+                return;
+            }
             if let Some(id) = NonZeroU32::new(*self.bitmap_id.get_mut()) {
                 super::super::close_bitmap(id.get());
             }
