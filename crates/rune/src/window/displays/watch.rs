@@ -309,7 +309,7 @@ impl DisplayWatch {
         if self.hooks.is_empty() {
             #[cfg(all(target_os = "linux", x11))]
             if !crate::window::is_wayland(event_loop)
-                && crate::desktop_pointer::has_active_subscribers()
+                && crate::window::shell_hooks::desktop_pointer_has_active_subscribers()
             {
                 let current = super::read(event_loop);
                 super::remember(&current);

@@ -188,12 +188,12 @@ pub struct App<S: 'static> {
     #[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
-    pub(crate) on_power: Option<crate::power::OnPower<S>>,
+    pub(crate) on_power: Option<OnPower<S>>,
     pub(crate) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
     pub(crate) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
-    pub(crate) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
+    pub(crate) on_spotlight_open: Option<OnSpotlightOpen<S>>,
     pub(crate) on_share: Option<crate::share::incoming::OnShare<S>>,
     pub(crate) on_services: service::ServiceHandlers<S>,
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
@@ -715,6 +715,9 @@ pub use args::Args;
 pub use headless_run::{
     HeadlessRun, PointerAction, ScriptEvent, ScriptPoint, TimedEvent, WindowFrame, headless_run,
 };
+pub(crate) mod shell_hooks;
+pub use shell_hooks::PowerEvent;
+pub(crate) use shell_hooks::{OnPower, OnSpotlightOpen};
 
 #[cfg(test)]
 mod memory_tests;

@@ -325,7 +325,7 @@ impl<S: 'static> AppHandle<S> {
         on_event: impl FnMut(crate::DesktopPointerEvent) + Send + 'static,
     ) -> Result<crate::DesktopPointerSubscription, crate::DesktopPointerError> {
         check_running_for_desktop_pointer(&self.shared.core)?;
-        crate::desktop_pointer::observe_desktop_pointer(on_event)
+        super::shell_hooks::observe_desktop_pointer(on_event)
     }
 }
 
@@ -361,7 +361,7 @@ fn lock_session_core(
     }
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
-        let handle = crate::session_lock::hub().push_lock(on_event);
+        let handle = super::shell_hooks::session_lock_push_lock(on_event);
         core.wake();
         handle
     }
@@ -371,7 +371,7 @@ fn lock_session_core(
 fn unlock_session_core(core: &super::SharedCore) {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
-        crate::session_lock::hub().push_unlock(None);
+        super::shell_hooks::session_lock_push_unlock();
         core.wake();
     }
     #[cfg(any(target_arch = "wasm32", target_os = "android"))]

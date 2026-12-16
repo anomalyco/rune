@@ -358,6 +358,13 @@ pub(crate) use helpers::screen_origin_for;
 pub(crate) use wake::ParkedGpuInfo;
 pub(crate) use wake::{WakeEvent, WakeGate};
 
+#[path = "types/desktop_pointer_types.rs"]
+pub(crate) mod desktop_pointer_types;
+#[path = "types/taskbar_types.rs"]
+pub(crate) mod taskbar_types;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[path = "host/shell_hooks.rs"]
+pub(crate) mod shell_hooks;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use host::tooling_hooks;
 

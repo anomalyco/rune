@@ -26,10 +26,10 @@ use rune_win32::Win32::UI::WindowsAndMessaging::HICON;
 use super::win_com::ComGuard;
 use super::win_com::shell::{CLSID_TASKBAR_LIST, ITaskbarList3};
 
-use crate::taskbar::windows::{OverlayBadgeKind, overlay_payload, rasterize_badge_bgra};
+use crate::window::taskbar_types::{
+    OverlayBadgeKind, Taskbar, TaskbarProgress, overlay_payload, rasterize_badge_bgra,
+};
 use winit::platform::windows::WindowExtWindows;
-
-use crate::taskbar::{Taskbar, TaskbarProgress};
 /// Maximum number of cached `(OverlayBadgeKind, size)` overlay icons before evicting old handles.
 const MAX_CACHED_ICONS: usize = 64;
 
@@ -328,7 +328,7 @@ fn draw_badge(kind: OverlayBadgeKind, size: i32) -> Option<OwnedIcon> {
 #[cfg(test)]
 mod tests {
     use super::{IconCache, MAX_CACHED_ICONS, draw_badge};
-    use crate::taskbar::windows::OverlayBadgeKind;
+    use crate::window::taskbar_types::OverlayBadgeKind;
 
     #[test]
     fn owned_icon_and_cache_reuse_and_evict_deterministically() {

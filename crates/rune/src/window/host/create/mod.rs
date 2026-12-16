@@ -490,7 +490,7 @@ impl Host {
             .attach_macos_minimized(&window, panel.is_some());
         #[cfg(target_os = "linux")]
         if let Some(app_id) = self.app_id.as_deref() {
-            crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);
+            crate::window::shell_hooks::taskbar_register_window_app_id(u64::from(window.id()), app_id);
         }
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
         self.native_handle.native.concealed.store(false, Ordering::Release);

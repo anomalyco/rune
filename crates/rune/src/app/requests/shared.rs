@@ -78,7 +78,7 @@ impl<S: 'static> Shared<S> {
         &self,
         rt: &mut impl DrainRuntime<S>,
         on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
-        on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
+        on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
         after: impl FnMut(bool),
     ) -> WindowRequests
     where S: 'static {
@@ -91,7 +91,7 @@ impl<S: 'static> Shared<S> {
         &self,
         rt: &mut impl DrainRuntime<S>,
         on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
-        on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
+        on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
         on_services: Option<&mut super::super::service::ServiceHandlers<S>>,
         after: impl FnMut(bool),
     ) -> WindowRequests
@@ -104,7 +104,7 @@ impl<S: 'static> Shared<S> {
         &self,
         rt: &mut impl DrainRuntime<S>,
         on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
-        on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
+        on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
         on_services: Option<&mut super::super::service::ServiceHandlers<S>>,
         on_share: Option<&crate::share::incoming::OnShare<S>>,
         mut after: impl FnMut(bool),

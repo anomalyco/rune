@@ -99,7 +99,7 @@ fn resolve_pointer(tracker: &Mutex<HookTracker>, read_cursor: impl FnOnce() -> O
 pub(crate) struct RawPointerSample {
     pub(crate) x: i32,
     pub(crate) y: i32,
-    pub(crate) kind: crate::desktop_pointer::DesktopPointerKind,
+    pub(crate) kind: crate::window::desktop_pointer_types::DesktopPointerKind,
 }
 
 /// Failure starting the shared `WH_MOUSE_LL` hook for desktop pointer observation.
@@ -215,7 +215,7 @@ thread_local! {
 
 unsafe extern "system" fn hook(code: i32, kind: WPARAM, data: LPARAM) -> LRESULT {
     let message = kind as u32;
-    if code >= 0 && crate::desktop_pointer::is_win32_pointer_message(message) {
+    if code >= 0 && crate::window::desktop_pointer_types::is_win32_pointer_message(message) {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let ms = std::ptr::with_exposed_provenance::<MSLLHOOKSTRUCT>(data as usize);
             // SAFETY: for `WH_MOUSE_LL` with `code >= 0`, Windows passes a valid
@@ -223,7 +223,7 @@ unsafe extern "system" fn hook(code: i32, kind: WPARAM, data: LPARAM) -> LRESULT
             // across `CallNextHookEx`.
             let point = unsafe { (&raw const (*ms).pt).read() };
             let mouse_data = unsafe { (&raw const (*ms).mouseData).read() };
-            let Some(dp_kind) = crate::desktop_pointer::win32_message_kind(message, mouse_data)
+            let Some(dp_kind) = crate::window::desktop_pointer_types::win32_message_kind(message, mouse_data)
             else {
                 return;
             };
