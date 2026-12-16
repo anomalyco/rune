@@ -2,7 +2,7 @@
 
 use std::ptr;
 
-use jni_sys::{JNI_FALSE, JNI_TRUE, jbyte, jfieldID, jint, jmethodID, jsize, jvalue};
+use rune_core::android_ffi::{JNI_FALSE, JNI_TRUE, jbyte, jfieldID, jint, jmethodID, jsize, jvalue};
 
 use super::{Env, LocalClass, LocalRef, args_ptr};
 

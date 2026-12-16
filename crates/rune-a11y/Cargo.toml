@@ -8,8 +8,8 @@ description = "Rune's owned accessibility tree, text navigation, long-text range
 [features]
 default = []
 # Native Android TalkBack (`AccessibilityNodeProvider`) bridge (`rune_a11y::android`),
-# compiled only on Android directly over `jni-sys`.
-android = ["dep:jni-sys"]
+# compiled only on Android directly over `rune_core::android_ffi` JNI 1.6 bindings.
+android = []
 # Native Linux/Unix AT-SPI2 D-Bus bridge (`rune_a11y::linux`), compiled on desktop Unix targets.
 linux = ["dep:rune-dbus"]
 # Native macOS NSAccessibility bridge (`rune_a11y::macos`), compiled only on macOS.
@@ -20,8 +20,6 @@ windows = ["dep:windows", "dep:windows-core"]
 [dependencies]
 rune-core = { workspace = true }
 
-[target.'cfg(target_os = "android")'.dependencies]
-jni-sys = { version = "0.3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true, optional = true }

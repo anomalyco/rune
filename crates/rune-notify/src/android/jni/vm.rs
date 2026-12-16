@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::mem::transmute;
 use std::ptr::{self, NonNull};
 
-use jni_sys::{JNI_OK, JavaVM, jint, jsize};
+use rune_core::android_ffi::{JNI_OK, JavaVM, jint, jsize};
 
 // Android bionic `<dlfcn.h>` constants (differ between LP64 and ILP32).
 const RTLD_NOLOAD: c_int = 0x4;

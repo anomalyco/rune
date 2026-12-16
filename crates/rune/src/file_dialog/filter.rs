@@ -3,7 +3,7 @@
 //! [`FileDialogOptions::filter`](super::FileDialogOptions::filter) accepts both file extensions
 //! (`"png"`, `".png"`, `"*.png"`) and MIME patterns (`"image/*"`, `"image/png"`,
 //! `"application/pdf"`). Linux's XDG desktop portal forwards MIME patterns natively as type `1`;
-//! extension-only native pickers (Windows `IFileDialog`, macOS `rfd`) skip MIME entries instead
+//! extension-only native pickers (Windows `IFileDialog`, macOS `NSOpenPanel` / `NSSavePanel`) skip MIME entries instead
 //! of formatting bogus `*.image/*` globs.
 
 #![cfg_attr(
@@ -78,7 +78,7 @@ fn parse_mime_pattern(trimmed: &str) -> Option<String> {
     Some(trimmed.to_ascii_lowercase())
 }
 
-/// Extracts extension-only entries for extension-based pickers (such as macOS `rfd`), skipping
+/// Extracts extension-only entries for extension-based pickers (such as macOS AppKit panels), skipping
 /// MIME patterns so entries like `"image/*"` are never passed as filename extensions.
 #[cfg_attr(not(all(feature = "native-file-dialog", target_os = "macos")), allow(dead_code))]
 pub(crate) fn extension_only_filter(extensions: &[String]) -> Vec<String> {

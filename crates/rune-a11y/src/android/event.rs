@@ -5,7 +5,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(all(target_os = "android", feature = "android"))]
-use jni_sys::{JNIEnv, jint, jobject, jvalue};
+use rune_core::android_ffi::{JNIEnv, jint, jobject, jvalue};
 
 #[cfg(all(target_os = "android", feature = "android"))]
 use super::jni_ext::{Jni, Local, get_package_name, is_accessibility_enabled, jbool};

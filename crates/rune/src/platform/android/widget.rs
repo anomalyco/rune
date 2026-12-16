@@ -134,7 +134,7 @@ mod jni {
     use std::ptr;
     use std::sync::OnceLock;
 
-    use jni_sys::{JNI_FALSE, JNIEnv, jmethodID, jobject, jvalue};
+    use rune_core::android_ffi::{JNI_FALSE, JNIEnv, jmethodID, jobject, jvalue};
 
     use crate::platform::android::bridge::{
         LocalRef, jni_clear_exception, jni_delete_global_ref, method_id, to_jstring_ref,

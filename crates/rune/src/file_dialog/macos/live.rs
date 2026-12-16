@@ -1,4 +1,4 @@
-//! Live AppKit `NSOpenPanel` / `NSSavePanel` presentation and `rfd` bridge for macOS.
+//! Live AppKit `NSOpenPanel` / `NSSavePanel` presentation for macOS.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -24,13 +24,11 @@ use objc2_foundation::{
 
 use super::{
     OpenPanelConfig, PanelResponse, SaveFilterEntry, SavePanelConfig, outcome_from_panel_response,
-    sanitize_rfd_options, save_outcome_from_panel_response, uses_native_open_panel,
-    uses_native_save_panel,
+    save_outcome_from_panel_response,
 };
-use crate::file_dialog::filter::extension_only_filter;
 use crate::file_dialog::{
     DialogAnswer, DialogOutcome, FileDialogCheckbox, FileDialogChoiceResult, FileDialogError,
-    FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult, SaveFileChoice,
+    FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult,
     SaveFileDialogResult, default_checked_ids,
 };
 
@@ -599,96 +597,28 @@ fn start_save(
     }
 }
 
-fn rfd_dialog(kind: FileDialogKind, options: FileDialogOptions) -> rfd::AsyncFileDialog {
-    let options = sanitize_rfd_options(kind, options);
-    let mut dialog = rfd::AsyncFileDialog::new().set_title(options.title);
-    if let Some(directory) = options.directory {
-        dialog = dialog.set_directory(directory);
-    }
-    if let Some(file_name) = options.file_name {
-        dialog = dialog.set_file_name(file_name);
-    }
-    for (name, extensions) in options.filters {
-        let exts = extension_only_filter(&extensions);
-        if !exts.is_empty() {
-            dialog = dialog.add_filter(name, &exts);
-        }
-    }
-    dialog
-}
-
-/// Calling this starts the dialog (a sheet when parented); awaiting reads it.
-fn rfd_show(
-    dialog: rfd::AsyncFileDialog,
-    kind: FileDialogKind,
-) -> impl Future<Output = FileDialogResult> {
-    let file: Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>> = match kind {
-        FileDialogKind::Open => Box::pin(dialog.pick_file()),
-        FileDialogKind::Save => Box::pin(dialog.save_file()),
-        FileDialogKind::Folder => Box::pin(dialog.pick_folder()),
-    };
-    async move { Ok(file.await.map(|file| file.path().to_path_buf())) }
-}
-
-/// Calling this starts the multi-file Open dialog (a sheet when parented); awaiting reads it.
-fn rfd_show_files(dialog: rfd::AsyncFileDialog) -> impl Future<Output = FileDialogFilesResult> {
-    let files = dialog.pick_files();
-    async move {
-        Ok(files
-            .await
-            .map(|list| list.into_iter().map(|file| file.path().to_path_buf()).collect()))
-    }
-}
-
-/// Calling this starts the multi-folder Open dialog (a sheet when parented); awaiting reads it.
-fn rfd_show_folders(dialog: rfd::AsyncFileDialog) -> impl Future<Output = FileDialogFilesResult> {
-    let folders = dialog.pick_folders();
-    async move {
-        Ok(folders
-            .await
-            .map(|list| list.into_iter().map(|folder| folder.path().to_path_buf()).collect()))
-    }
-}
-
 pub(in super::super) async fn show(
     kind: FileDialogKind,
     options: FileDialogOptions,
 ) -> FileDialogResult {
-    if uses_native_open_panel(kind, &options) {
-        start(kind, false, options, None).await.map(DialogAnswer::into_single)
-    } else if uses_native_save_panel(kind, &options) {
-        start_save(options, None).await.map(DialogAnswer::into_single)
-    } else {
-        rfd_show(rfd_dialog(kind, options), kind).await
+    match kind {
+        FileDialogKind::Save => start_save(options, None).await.map(DialogAnswer::into_single),
+        FileDialogKind::Open | FileDialogKind::Folder => {
+            start(kind, false, options, None).await.map(DialogAnswer::into_single)
+        }
     }
 }
 
 pub(in super::super) async fn show_files(options: FileDialogOptions) -> FileDialogFilesResult {
-    if uses_native_open_panel(FileDialogKind::Open, &options) {
-        start(FileDialogKind::Open, true, options, None).await.map(DialogAnswer::into_many)
-    } else {
-        rfd_show_files(rfd_dialog(FileDialogKind::Open, options)).await
-    }
+    start(FileDialogKind::Open, true, options, None).await.map(DialogAnswer::into_many)
 }
 
 pub(in super::super) async fn show_folders(options: FileDialogOptions) -> FileDialogFilesResult {
-    if uses_native_open_panel(FileDialogKind::Folder, &options) {
-        start(FileDialogKind::Folder, true, options, None).await.map(DialogAnswer::into_many)
-    } else {
-        rfd_show_folders(rfd_dialog(FileDialogKind::Folder, options)).await
-    }
+    start(FileDialogKind::Folder, true, options, None).await.map(DialogAnswer::into_many)
 }
 
 pub(in super::super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResult {
-    if uses_native_save_panel(FileDialogKind::Save, &options) {
-        start_save(options, None)
-            .await
-            .map(DialogAnswer::into_save_choice)
-    } else {
-        rfd_show(rfd_dialog(FileDialogKind::Save, options), FileDialogKind::Save)
-            .await
-            .map(|opt| opt.map(|path| SaveFileChoice { path, filter_index: None }))
-    }
+    start_save(options, None).await.map(DialogAnswer::into_save_choice)
 }
 
 pub(in super::super) async fn show_choice(
@@ -698,28 +628,9 @@ pub(in super::super) async fn show_choice(
 ) -> FileDialogChoiceResult {
     let defaults = default_checked_ids(&options.checkboxes);
     let multiple = multiple && kind != FileDialogKind::Save;
-    let outcome = if kind == FileDialogKind::Save {
-        if uses_native_save_panel(kind, &options) {
-            start_save(options, None).await
-        } else {
-            rfd_show(rfd_dialog(kind, options), kind).await.map(|opt| {
-                DialogAnswer::Saved(opt.map(|path| SaveFileChoice { path, filter_index: None }))
-            })
-        }
-    } else if uses_native_open_panel(kind, &options) {
-        start(kind, multiple, options, None).await
-    } else if multiple && kind == FileDialogKind::Open {
-        rfd_show_files(rfd_dialog(FileDialogKind::Open, options))
-            .await
-            .map(DialogAnswer::Many)
-    } else if multiple && kind == FileDialogKind::Folder {
-        rfd_show_folders(rfd_dialog(FileDialogKind::Folder, options))
-            .await
-            .map(DialogAnswer::Many)
-    } else {
-        rfd_show(rfd_dialog(kind, options), kind)
-            .await
-            .map(DialogAnswer::Single)
+    let outcome = match kind {
+        FileDialogKind::Save => start_save(options, None).await,
+        FileDialogKind::Open | FileDialogKind::Folder => start(kind, multiple, options, None).await,
     };
     outcome.map(|ans| ans.into_choice(multiple, &defaults))
 }
@@ -730,31 +641,12 @@ pub(in super::super) fn show_outcome(
     options: FileDialogOptions,
     window: &winit::window::Window,
 ) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
-    if uses_native_open_panel(kind, &options) {
-        let parent = crate::platform::macos::ns_window(window);
-        Box::pin(start(kind, multiple, options, parent))
-    } else if uses_native_save_panel(kind, &options) {
-        let parent = crate::platform::macos::ns_window(window);
-        Box::pin(start_save(options, parent))
-    } else if multiple && kind == FileDialogKind::Open {
-        let files = rfd_show_files(rfd_dialog(FileDialogKind::Open, options).set_parent(window));
-        Box::pin(async move { files.await.map(DialogAnswer::Many) })
-    } else if multiple && kind == FileDialogKind::Folder {
-        let folders = rfd_show_folders(rfd_dialog(FileDialogKind::Folder, options).set_parent(window));
-        Box::pin(async move { folders.await.map(DialogAnswer::Many) })
-    } else if kind == FileDialogKind::Save {
-        let file = rfd_show(rfd_dialog(kind, options).set_parent(window), kind);
-        Box::pin(async move {
-            file.await.map(|opt| {
-                DialogAnswer::Saved(opt.map(|path| SaveFileChoice {
-                    path,
-                    filter_index: None,
-                }))
-            })
-        })
-    } else {
-        let file = rfd_show(rfd_dialog(kind, options).set_parent(window), kind);
-        Box::pin(async move { file.await.map(DialogAnswer::Single) })
+    let parent = crate::platform::macos::ns_window(window);
+    match kind {
+        FileDialogKind::Save => Box::pin(start_save(options, parent)),
+        FileDialogKind::Open | FileDialogKind::Folder => {
+            Box::pin(start(kind, multiple, options, parent))
+        }
     }
 }
 

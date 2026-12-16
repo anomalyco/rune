@@ -12,8 +12,8 @@ use std::ffi::c_void;
 use std::ptr;
 
 #[cfg(feature = "accessibility")]
-use jni_sys::jvalue;
-use jni_sys::{JNI_FALSE, JNIEnv, JNINativeMethod, jboolean, jfloat, jint, jlong, jobject, jstring};
+use rune_core::android_ffi::jvalue;
+use rune_core::android_ffi::{JNI_FALSE, JNIEnv, JNINativeMethod, jboolean, jfloat, jint, jlong, jobject, jstring};
 
 #[cfg(feature = "accessibility")]
 use super::bridge::{
@@ -209,7 +209,7 @@ unsafe extern "system" fn native_a11y_perform_action(
                 })
                 .unwrap_or(false);
                 return if handled {
-                    jni_sys::JNI_TRUE
+                    rune_core::android_ffi::JNI_TRUE
                 } else {
                     JNI_FALSE
                 };
@@ -230,7 +230,7 @@ unsafe extern "system" fn native_a11y_perform_action(
             };
             // SAFETY: `HOST` borrow has ended; raise queued events on the UI thread.
             unsafe { raise_events(env, this, events) };
-            jni_sys::JNI_TRUE
+            rune_core::android_ffi::JNI_TRUE
         }
     })
 }
@@ -260,7 +260,7 @@ unsafe extern "system" fn native_a11y_hover(
             };
             // SAFETY: `HOST` borrow has ended; raise queued hover events on the UI thread.
             unsafe { raise_events(env, this, events) };
-            jni_sys::JNI_TRUE
+            rune_core::android_ffi::JNI_TRUE
         }
     })
 }

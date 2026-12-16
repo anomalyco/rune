@@ -22,7 +22,7 @@ mod bridge {
     use std::ptr;
     use std::time::Duration;
 
-    use jni_sys::{JNIEnv, jfloat, jint, jobject};
+    use rune_core::android_ffi::{JNIEnv, jfloat, jint, jobject};
     use rune_a11y::ActionHandler;
     use rune_a11y::android::{PlatformAction, QueuedEvents};
 

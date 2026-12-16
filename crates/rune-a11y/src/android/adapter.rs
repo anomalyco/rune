@@ -8,7 +8,7 @@
 use core::ptr;
 
 #[cfg(all(target_os = "android", feature = "android"))]
-use jni_sys::{JNIEnv, jint, jobject, jvalue};
+use rune_core::android_ffi::{JNIEnv, jint, jobject, jvalue};
 
 use crate::geometry::Point;
 use crate::long_text::{drawn_state, long_text, long_text_selection};
@@ -104,7 +104,7 @@ impl State {
 }
 
 /// First-party Android accessibility adapter bridging [`A11yTree`] to Android's
-/// `AccessibilityNodeProvider` directly over raw `jni-sys`.
+/// `AccessibilityNodeProvider` directly over raw `rune_core::android_ffi`.
 #[derive(Debug, Default)]
 pub struct Adapter {
     node_id_map: NodeIdMap,

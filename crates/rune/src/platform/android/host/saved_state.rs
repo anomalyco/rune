@@ -10,7 +10,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use jni_sys::{JNIEnv, JNINativeMethod, jbyte, jbyteArray, jobject, jsize};
+use rune_core::android_ffi::{JNIEnv, JNINativeMethod, jbyte, jbyteArray, jobject, jsize};
 
 use crate::app::saved_state::{
     MAX_SAVED_STATE_BYTES, clear_pending, decode_bundle, stage_pending_bytes,

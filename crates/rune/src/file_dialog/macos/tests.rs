@@ -3,20 +3,9 @@ use std::path::PathBuf;
 use super::{
     DEFAULT_SAVE_FILTER_LABEL, OpenPanelConfig, SaveFilterEntry, SavePanelConfig,
     collect_allowed_file_types, format_save_filters, outcome_from_response,
-    save_outcome_from_response, uses_native_open_panel, uses_native_save_panel,
+    save_outcome_from_response,
 };
 use crate::file_dialog::{FileDialogKind, FileDialogOptions, SaveFileChoice};
-
-#[test]
-fn uses_native_open_panel_only_for_open_with_allow_directories() {
-    let default_opts = FileDialogOptions::default();
-    let allow_dirs = FileDialogOptions::default().allow_directories(true);
-
-    assert!(!uses_native_open_panel(FileDialogKind::Open, &default_opts));
-    assert!(uses_native_open_panel(FileDialogKind::Open, &allow_dirs));
-    assert!(!uses_native_open_panel(FileDialogKind::Save, &allow_dirs));
-    assert!(!uses_native_open_panel(FileDialogKind::Folder, &allow_dirs));
-}
 
 #[test]
 fn open_panel_config_sets_both_files_and_directories_when_allowed() {
@@ -154,21 +143,6 @@ fn outcome_from_response_maps_ok_cancel_single_and_multi() {
 }
 
 #[test]
-fn uses_native_save_panel_only_for_save_with_usable_extension_filters() {
-    let empty = FileDialogOptions::default();
-    let mime_only = FileDialogOptions::new().filter("Images", &["image/*", "image/png"]);
-    let with_ext = FileDialogOptions::new().filter("DXF", &["dxf"]);
-    let with_wildcard = FileDialogOptions::new().filter("All", &["*"]);
-
-    assert!(!uses_native_save_panel(FileDialogKind::Save, &empty));
-    assert!(!uses_native_save_panel(FileDialogKind::Save, &mime_only));
-    assert!(uses_native_save_panel(FileDialogKind::Save, &with_ext));
-    assert!(uses_native_save_panel(FileDialogKind::Save, &with_wildcard));
-    assert!(!uses_native_save_panel(FileDialogKind::Open, &with_ext));
-    assert!(!uses_native_save_panel(FileDialogKind::Folder, &with_ext));
-}
-
-#[test]
 fn save_panel_config_formats_filters_skips_mime_only_and_defaults_label() {
     let options = FileDialogOptions {
         title: "Save As".into(),
@@ -227,32 +201,12 @@ fn save_panel_config_formats_filters_skips_mime_only_and_defaults_label() {
 }
 
 #[test]
-fn custom_labels_and_message_enable_native_panels_and_ignore_blank_or_nul() {
-    let confirm = FileDialogOptions::new().confirm_label("Öffnen");
-    assert!(uses_native_open_panel(FileDialogKind::Open, &confirm));
-    assert!(uses_native_open_panel(FileDialogKind::Folder, &confirm));
-    assert!(!uses_native_open_panel(FileDialogKind::Save, &confirm));
-    assert!(uses_native_save_panel(FileDialogKind::Save, &confirm));
-
-    let msg = FileDialogOptions::new().message("Pick a workspace folder.");
-    assert!(uses_native_open_panel(FileDialogKind::Open, &msg));
-    assert!(uses_native_open_panel(FileDialogKind::Folder, &msg));
-    assert!(uses_native_save_panel(FileDialogKind::Save, &msg));
-
-    // name_field_label applies only to NSSavePanel, not NSOpenPanel.
-    let name_only = FileDialogOptions::new().name_field_label("Save as:");
-    assert!(!uses_native_open_panel(FileDialogKind::Open, &name_only));
-    assert!(!uses_native_open_panel(FileDialogKind::Folder, &name_only));
-    assert!(uses_native_save_panel(FileDialogKind::Save, &name_only));
-
+fn custom_labels_and_message_map_to_native_panels_and_ignore_blank_or_nul() {
     for ignored in ["", "   \t\n", "bad\0label"] {
         let opts = FileDialogOptions::new()
             .confirm_label(ignored)
             .name_field_label(ignored)
             .message(ignored);
-        assert!(!uses_native_open_panel(FileDialogKind::Open, &opts));
-        assert!(!uses_native_open_panel(FileDialogKind::Folder, &opts));
-        assert!(!uses_native_save_panel(FileDialogKind::Save, &opts));
 
         let open_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, false, &opts);
         assert_eq!(open_cfg.prompt, None);
@@ -293,8 +247,6 @@ fn open_panel_config_preserves_file_name_with_confirm_label_and_message() {
     }
     .confirm_label("Choose")
     .message("Pick a draft file to open.");
-
-    assert!(uses_native_open_panel(FileDialogKind::Open, &opts));
 
     let single = OpenPanelConfig::from_options(FileDialogKind::Open, false, &opts);
     assert_eq!(single.title.as_deref(), Some("Open Draft"));
@@ -692,9 +644,7 @@ fn panel_response_abort_maps_to_error_instead_of_silent_cancel() {
 }
 
 #[test]
-fn rfd_options_ignore_file_name_and_filters_for_folder_dialogs() {
-    use super::sanitize_rfd_options;
-
+fn folder_panel_config_ignores_file_name_and_filters_while_open_and_save_keep_them() {
     let opts = FileDialogOptions {
         title: "Add Folders".into(),
         directory: Some(PathBuf::from("/work")),
@@ -703,23 +653,23 @@ fn rfd_options_ignore_file_name_and_filters_for_folder_dialogs() {
     }
     .filter("Rust", &["rs"]);
 
-    let folder = sanitize_rfd_options(FileDialogKind::Folder, opts.clone());
-    assert_eq!(folder.title, "Add Folders");
+    let folder = OpenPanelConfig::from_options(FileDialogKind::Folder, false, &opts);
+    assert_eq!(folder.title.as_deref(), Some("Add Folders"));
     assert_eq!(folder.directory, Some(PathBuf::from("/work")));
     assert_eq!(folder.file_name, None);
-    assert!(folder.filters.is_empty());
+    assert_eq!(folder.allowed_file_types, None);
 
-    let open = sanitize_rfd_options(FileDialogKind::Open, opts.clone());
+    let open = OpenPanelConfig::from_options(FileDialogKind::Open, false, &opts);
     assert_eq!(open.file_name.as_deref(), Some("ignored.txt"));
-    assert_eq!(open.filters, opts.filters);
+    assert_eq!(open.allowed_file_types, Some(vec!["rs".to_owned()]));
 
-    let save = sanitize_rfd_options(FileDialogKind::Save, opts.clone());
+    let save = SavePanelConfig::from_options(&opts);
     assert_eq!(save.file_name.as_deref(), Some("ignored.txt"));
-    assert_eq!(save.filters, opts.filters);
+    assert_eq!(save.filters.len(), 1);
 }
 
 #[test]
-fn checkboxes_bypass_rfd_and_map_through_open_folder_and_save_configs() {
+fn checkboxes_map_through_open_folder_and_save_configs() {
     use super::{PanelResponse, outcome_from_panel_response, save_outcome_from_panel_response};
 
     let cb_opts = FileDialogOptions::new()
@@ -727,12 +677,6 @@ fn checkboxes_bypass_rfd_and_map_through_open_folder_and_save_configs() {
         .checkbox("readonly", "Open read-only", false)
         .checkbox("hidden", "Include hidden", true)
         .checkbox("readonly", "Duplicate", true);
-
-    assert!(uses_native_open_panel(FileDialogKind::Open, &cb_opts));
-    assert!(uses_native_open_panel(FileDialogKind::Folder, &cb_opts));
-    assert!(!uses_native_open_panel(FileDialogKind::Save, &cb_opts));
-    assert!(uses_native_save_panel(FileDialogKind::Save, &cb_opts));
-    assert!(!uses_native_save_panel(FileDialogKind::Open, &cb_opts));
 
     let open_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, false, &cb_opts);
     assert_eq!(open_cfg.checkboxes.len(), 2);

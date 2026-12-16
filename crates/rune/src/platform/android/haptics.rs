@@ -108,7 +108,7 @@ pub(crate) fn flush_with(
 
 /// Reads `android.os.Build.VERSION.SDK_INT` once from JNI, returning `0` if unavailable.
 #[cfg(target_os = "android")]
-pub(super) unsafe fn read_sdk_int(env: *mut jni_sys::JNIEnv) -> i32 {
+pub(super) unsafe fn read_sdk_int(env: *mut rune_core::android_ffi::JNIEnv) -> i32 {
     // SAFETY: `env` is a valid UI-thread `JNIEnv*`.
     unsafe {
         let Some(find_class) = (**env).FindClass else {
@@ -144,15 +144,15 @@ pub(super) unsafe fn read_sdk_int(env: *mut jni_sys::JNIEnv) -> i32 {
 /// Flushes drained haptics into `RuneView.performHaptic(Int)` over JNI.
 #[cfg(target_os = "android")]
 pub(super) unsafe fn flush_jni(
-    env: *mut jni_sys::JNIEnv,
-    view: jni_sys::jobject,
-    method: jni_sys::jmethodID,
+    env: *mut rune_core::android_ffi::JNIEnv,
+    view: rune_core::android_ffi::jobject,
+    method: rune_core::android_ffi::jmethodID,
     api_level: i32,
     play: bool,
     haptics: Vec<Haptic>,
 ) {
     flush_with(haptics, api_level, play, |code| {
-        let arg = jni_sys::jvalue { i: code };
+        let arg = rune_core::android_ffi::jvalue { i: code };
         // SAFETY: `env`, `view`, and `method` are valid JNI handles for `performHaptic(I)V`.
         unsafe {
             if let Some(call) = (**env).CallVoidMethodA {
@@ -164,11 +164,11 @@ pub(super) unsafe fn flush_jni(
 }
 
 #[cfg(target_os = "android")]
-unsafe fn clear_exception(env: *mut jni_sys::JNIEnv) {
+unsafe fn clear_exception(env: *mut rune_core::android_ffi::JNIEnv) {
     // SAFETY: `env` is a valid `JNIEnv*`.
     unsafe {
         if let Some(check) = (**env).ExceptionCheck
-            && check(env) != jni_sys::JNI_FALSE
+            && check(env) != rune_core::android_ffi::JNI_FALSE
             && let Some(clear) = (**env).ExceptionClear
         {
             clear(env);
