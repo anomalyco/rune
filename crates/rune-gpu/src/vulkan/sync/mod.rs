@@ -7,7 +7,7 @@ use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
-use std::time::Instant;
+use rune_core::time::Instant;
 
 use super::vk_ffi as vk;
 use super::{VulkanError, lock_unpoison};
@@ -221,7 +221,7 @@ impl VulkanSync {
             match deadline {
                 None => state = self.retire_cv.wait(state).unwrap_or_else(|e| e.into_inner()),
                 Some(end) => {
-                    let Some(rem) = end.checked_duration_since(Instant::now()) else { return false; };
+                    let Some(rem) = end.checked_duration_since(rune_core::time::now()) else { return false; };
                     if rem.is_zero() { return false; }
                     let (next, wait_res) = self.retire_cv.wait_timeout(state, rem).unwrap_or_else(|e| e.into_inner());
                     state = next;
@@ -411,7 +411,7 @@ impl VulkanSync {
             if shared.is_hardware_lost() { self.drain_hardware_lost(shared); }
             return Err(VulkanError::DeviceLost);
         }
-        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        let deadline = timeout.and_then(|d| rune_core::time::now().checked_add(d));
         if target_serial == 0 || self.last_completed.load(Ordering::Acquire) >= target_serial {
             let _ = self.poll_completed_up_to(shared, target_serial)?;
             return Ok(target_serial == 0 || self.wait_active_retires(target_serial, deadline));
