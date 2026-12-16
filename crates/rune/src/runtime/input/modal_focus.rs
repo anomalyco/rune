@@ -340,9 +340,19 @@ impl RuntimeCore {
                 }
             } else {
                 // Scoped modal already open: allow focus to remain on controls outside its host,
-                // but rescue focus if it is on an inert node or if a focused control inside this
-                // modal unmounted during the commit.
-                let focused_disallowed = self.focused_index().is_some_and(|j| !self.allowed(j));
+                // but rescue focus if it is on an inert node, blocked by this modal's own host
+                // mask, or if a focused control inside this modal unmounted during the commit.
+                let focused_disallowed = self.focused_index().is_some_and(|j| {
+                    !self.allowed(j)
+                        && (self.tree.nodes.get(j).is_some_and(|n| n.inert())
+                            || self.kbd.modal_scope.as_ref().is_some_and(|scope| {
+                                scope.layers.iter().find(|l| l.index == i).is_some_and(|l| {
+                                    l.host_nodes
+                                        .as_deref()
+                                        .is_some_and(|hn| hn.get(j).copied().unwrap_or(false))
+                                })
+                            }))
+                });
                 let lost_inside = self.kbd.pending_focus_step.is_none()
                     && self.focused_index().is_none()
                     && self.kbd.focus_before_commit.as_deref().is_some_and(|p| {

@@ -129,8 +129,7 @@ impl RuntimeCore {
         for index in focus::ancestor_indices(&self.tree.nodes, Some(start)) {
             let n = &self.tree.nodes[index];
             if self.subtree_exiting(index) || !self.allowed(index) { break; }
-            let disabled_input = n.input.is_some() && self.node_disabled(index);
-            if !disabled_input && (n.handlers.on_secondary_press.is_some() || self.secondary_link_at(index, x, y).is_some()) {
+            if !self.node_disabled(index) && (n.handlers.on_secondary_press.is_some() || self.secondary_link_at(index, x, y).is_some()) {
                 return Some(&n.path);
             }
             // A text field's own menu (`field_menu`) or an explicitly opted-in `El::image_menu`
@@ -470,10 +469,9 @@ impl RuntimeCore {
         };
         let Some(i) = self.live(path) else { return "" };
         let n = &self.tree.nodes[i];
-        if n.input.is_some() && self.node_disabled(i) { return ""; }
-        if matches!(link, Some(capture::SecondaryLink::Explicit(_)))
-            || n.handlers.on_secondary_press.is_some()
-            || (!self.node_disabled(i) && self.has_image_menu(i))
+        let disabled = self.node_disabled(i);
+        if n.input.is_some() && disabled { return ""; }
+        if !disabled && (matches!(link, Some(capture::SecondaryLink::Explicit(_))) || n.handlers.on_secondary_press.is_some() || self.has_image_menu(i))
             || self.selection_menu_provider(i).is_some()
         {
             return "app";
@@ -677,6 +675,7 @@ impl RuntimeCore {
                 if self.tree.nodes[i].handlers.on_secondary_press.is_none() && self.editable_field_menu(i) {
                     return self.field_menu(app, path, up, Some(up), touch, one);
                 }
+                if self.node_disabled(i) { return false; }
                 let Some(f) = self.tree.nodes[i].handlers.on_secondary_press.clone() else { return false };
                 log_event!(self, "secondary press {path}");
                 one.press_clicks = self.count_secondary_press(&path, up, touch, had_press_held, true);
@@ -724,7 +723,7 @@ impl RuntimeCore {
                     x = x.clamp(fx0, fx1);
                     y = y.clamp(fy0, fy1);
                 }
-                if let Some(f) = self.tree.nodes[active].handlers.on_secondary_press.clone() {
+                if !self.node_disabled(active) && let Some(f) = self.tree.nodes[active].handlers.on_secondary_press.clone() {
                     let path = self.tree.nodes[active].path.clone();
                     let point = self.pointer_event(active, x, y).with_mouse();
                     log_event!(self, "secondary press {path}");
@@ -756,8 +755,7 @@ impl RuntimeCore {
         for _ in 0..len {
             let Some(n) = self.tree.nodes.get(index) else { break };
             if !self.allowed(index) { break; }
-            let disabled_input = n.input.is_some() && self.node_disabled(index);
-            if !disabled_input && let Some(f) = n.handlers.on_secondary_press.clone() {
+            if !self.node_disabled(index) && let Some(f) = n.handlers.on_secondary_press.clone() {
                 let path = n.path.clone();
                 let point = self.pointer_event(index, x, y).with_mouse();
                 log_event!(self, "secondary press {path}");

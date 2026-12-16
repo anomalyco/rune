@@ -103,7 +103,7 @@ fn modal_and_non_modal_field_menu_keep_selection_with_inactive_style_and_zero_ca
             field.selection_color(PLAIN_SEL)
         };
         let mut root = col().size(400.0, 300.0).child(field)
-            .child(el().key("other").role("button").size(80.0, 28.0).focusable(true));
+            .child(el().key("other").role("button").absolute(260.0, 4.0).size(80.0, 28.0).focusable(true));
         if let Some(req) = &s.menu {
             let mut surface = col().key("field-menu").role("menu").focus_group().absolute(req.point().x, req.point().y);
             if s.modal {
@@ -308,33 +308,33 @@ fn dialog_listbox_front_dialog_and_pane_scoped_modals_isolate_held_selection() {
     rt.frame(0.0);
 
     for ov in [Overlay::Dialog, Overlay::Listbox] {
-        rt.update(|s, _| s.overlay = Overlay::None);
+        rt.update(|s, tx| { s.overlay = Overlay::None; tx.instant(); });
         rt.frame(0.0);
         focus_key(&mut rt, "bg-field");
         rt.update(|s, _| s.bg.set_selection(0, 10));
         rt.frame(0.0);
-        rt.update(|s, _| s.overlay = ov);
+        rt.update(|s, tx| { s.overlay = ov; tx.instant(); });
         rt.frame(0.0);
         assert!(snap_selections(&rt.frame_snapshot(0.0), "bg-field").is_empty() && elem(&rt, "bg-field").edit_range.is_none());
     }
 
-    rt.update(|s, _| s.overlay = Overlay::Dialog);
+    rt.update(|s, tx| { s.overlay = Overlay::Dialog; tx.instant(); });
     rt.frame(0.0);
     focus_key(&mut rt, "dlg-field");
     rt.update(|s, _| s.dlg.set_selection(0, 6));
     rt.frame(0.0);
-    rt.update(|s, _| s.overlay = Overlay::DialogWithMenu);
+    rt.update(|s, tx| { s.overlay = Overlay::DialogWithMenu; tx.instant(); });
     rt.frame(0.0);
     let snap = rt.frame_snapshot(0.0);
     assert_eq!((snap_selections(&snap, "dlg-field").len(), snap_selections(&snap, "bg-field").len()), (1, 0));
     assert_eq!((elem(&rt, "dlg-field").edit_range, elem(&rt, "bg-field").edit_range), (Some([0, 6]), None));
 
-    rt.update(|s, _| s.overlay = Overlay::None);
+    rt.update(|s, tx| { s.overlay = Overlay::None; tx.instant(); });
     rt.frame(0.0);
     focus_key(&mut rt, "bg-field");
     rt.update(|s, _| s.bg.set_selection(0, 10));
     rt.frame(0.0);
-    rt.update(|s, _| s.overlay = Overlay::ScopedPaneMenu);
+    rt.update(|s, tx| { s.overlay = Overlay::ScopedPaneMenu; tx.instant(); });
     rt.frame(0.0);
     assert_eq!(snap_selections(&rt.frame_snapshot(0.0), "bg-field").len(), 1);
     click(&mut rt, "pane-b-btn");
@@ -349,6 +349,7 @@ fn secondary_multi_selections_apply_inactive_foreground_ink_under_field_menu() {
         let mut root = col().size(320.0, 160.0).child(
             text_input(&s.edit, TextStyle::new(14.0, 400.0))
                 .key("field")
+                .color(Color { r: 0.85, g: 0.85, b: 0.85, a: 1.0 })
                 .selection_style(SelectionStyle::new(ACTIVE_BG).ink(ACTIVE_INK).inactive(INACTIVE_BG, Some(INACTIVE_INK)))
                 .on_edit(|s: &mut State| &mut s.edit)
                 .size(240.0, 32.0),

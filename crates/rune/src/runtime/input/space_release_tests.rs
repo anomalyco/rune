@@ -466,6 +466,7 @@ fn live_only_on_pressing_change_does_not_suppress_on_press_view_rebuild() {
         rt.stats.commits > commits_before,
         "passive on_pressing_change(false) calling tx.live_only() must not suppress on_press view rebuild"
     );
+    for _ in 0..120 { if !rt.frame(1.0 / 60.0) { break; } }
     let rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("btn")).unwrap().rect;
     assert!((rect[2] - 100.0).abs() < 0.01, "rebuilt view must reflect updated width (got {})", rect[2]);
 }
@@ -521,7 +522,7 @@ fn physical_space_up_without_logical_key_at_rest_disarms_and_resets_press_tracks
         "at-rest physical Space key-up without on_pressing_change must request a frame"
     );
     assert!(rt.core().commit.dirty, "disarming armed_space must dirty the local frame");
-    assert!(!rt.wants_key_up(), "armed_space must transition to Idle");
+    assert!(!rt.core().kbd.armed_space.is_held(), "armed_space must transition to Idle");
     assert_eq!(
         rt.core().frame.live_only_skips,
         skips_before,
@@ -529,6 +530,7 @@ fn physical_space_up_without_logical_key_at_rest_disarms_and_resets_press_tracks
     );
 
     rt.frame(1.0 / 60.0);
+    assert!(!rt.wants_key_up(), "wants_key_up must clear once the disarm commit runs");
     assert_eq!(rt.state.pressed, 0, "physical key-up without logical key must disarm without firing on_press");
     assert_eq!(rt.scene.store().target(id, P_PRESS), Some(0.0));
     assert_eq!(rt.scene.store().target(id, P_PRESS_SCALE), Some(1.0));

@@ -703,3 +703,104 @@ fn hard_disabled_and_non_pressable_aria_disabled_ancestors_always_block_press() 
     send_key(&mut rt, Key::Enter);
     assert_eq!(rt.state.blocked, 0, "hard-disabled and non-pressable aria_disabled ancestors must block all press paths");
 }
+
+#[test]
+fn disabled_secondary_press_stays_blocked_on_active_descendant_and_modal_repost() {
+    #[derive(Default)]
+    struct App {
+        disabled: bool,
+        menu_open: bool,
+        active_desc: u32,
+        reposted: u32,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut root = col()
+            .size(320.0, 140.0)
+            .child(
+                col()
+                    .key("list")
+                    .role("listbox")
+                    .size(160.0, 40.0)
+                    .focusable(true)
+                    .active_descendant("opt")
+                    .child(
+                        el().key("opt")
+                            .role("option")
+                            .size(160.0, 24.0)
+                            .aria_disabled(s.disabled)
+                            .on_secondary_press(|s: &mut App, _, _| s.active_desc += 1),
+                    ),
+            )
+            .child(
+                text("Copyable")
+                    .key("sel")
+                    .font(TextStyle::new(14.0, 400.0))
+                    .absolute(0.0, 60.0)
+                    .size(120.0, 30.0)
+                    .selectable(true)
+                    .aria_disabled(s.disabled)
+                    .on_secondary_press(|s: &mut App, _, _| s.reposted += 1),
+            );
+        if s.menu_open {
+            root = root.child(
+                col().key("menu")
+                    .role("menu")
+                    .absolute(180.0, 0.0)
+                    .size(100.0, 60.0)
+                    .modal_tx(true, |s: &mut App, tx| {
+                        s.menu_open = false;
+                        tx.instant();
+                    })
+                    .modal_secondary_repost(true),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        App { disabled: true, ..App::default() },
+        view,
+        (320.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. ContextMenu key skips disabled active descendant's on_secondary_press, then fires once enabled.
+    rt.update(|_, tx| tx.focus("list", true));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::ContextMenu);
+    assert_eq!(rt.state.active_desc, 0, "ContextMenu must not invoke disabled active descendant");
+
+    // 2. Same-frame modal repost onto a disabled selectable node must not invoke its on_secondary_press.
+    rt.update(|s, tx| {
+        s.menu_open = true;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    rt.secondary_down(40.0, 75.0);
+    rt.secondary_up(40.0, 75.0);
+    rt.frame(0.0);
+    assert!(!rt.state.menu_open, "outside secondary press must dismiss modal");
+    assert_eq!(rt.state.reposted, 0, "modal repost must not invoke disabled selectable node's on_secondary_press");
+
+    // 3. Re-enabling both nodes restores dispatch for both paths.
+    rt.update(|s, tx| {
+        s.disabled = false;
+        tx.focus("list", true);
+        tx.instant();
+    });
+    rt.frame(0.0);
+    send_key(&mut rt, Key::ContextMenu);
+    assert_eq!(rt.state.active_desc, 1, "enabled active descendant must receive ContextMenu");
+
+    rt.update(|s, tx| {
+        s.menu_open = true;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    rt.secondary_down(40.0, 75.0);
+    rt.secondary_up(40.0, 75.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.reposted, 1, "enabled selectable node must receive modal repost");
+}

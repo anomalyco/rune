@@ -581,17 +581,20 @@ fn full_volatile_wipe_and_zero_lease_on_grow_shrink_secure_unmount_trim_rest_and
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| s.insert("b"));
     rt.frame(2.0 / 60.0);
+    rt.update(|s, _| s.insert("c"));
+    rt.frame(3.0 / 60.0);
+    // Select-All commits first (parking `pooled_ptr`), then Delete pops and shrinks it to `cap == 0`.
     let (pooled_ptr, pooled_cap) = {
         let t = editor_node_text(&rt, "editor");
         (t.as_ptr(), t.capacity())
     };
-    rt.update(|s, _| s.insert("c"));
-    rt.frame(3.0 / 60.0);
-    // `pooled_ptr` is now parked in the pool; Select-All + Delete pops it and shrinks to `cap == 0`.
     rt.key(KeyEvent { key: Key::Command('a'), mods: Mods::CMD });
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.range(), (0, rt.state.text.len()));
+    assert_ne!(editor_node_text(&rt, "editor").as_ptr(), pooled_ptr);
     rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
     let (_, shrink_check) = watch_release(pooled_ptr, pooled_cap, || {
-        rt.frame(4.0 / 60.0);
+        rt.frame(5.0 / 60.0);
     });
     assert!(rt.state.text.is_empty(), "Select-All + Delete must clear model text");
     assert_eq!(shrink_check, ReleaseCheck::Zeroed, "Select-All + Delete must wipe old 1 MiB buffer");
