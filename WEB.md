@@ -107,6 +107,40 @@ import { bootRune } from './loader.js';
 await bootRune();
 ```
 
+### Browser baseline and unsupported browsers
+
+Before probing `navigator.gpu` or fetching any JS/Wasm bundle, `bootRune()` calls
+`checkWasmSupport()` to verify `WebAssembly` availability, confirm that an 8-byte minimal module
+validates and instantiates, and validate minimal probes for each required WebAssembly feature.
+
+- **Default feature baseline:** `mutable-globals`, `sign-ext`, `nontrapping-float-to-int`,
+  `multivalue`, `bulk-memory`, and `reference-types` (matching Chrome/Edge 96+, Firefox 79+, and
+  Safari/iOS Safari 15.0+). `scripts/web-build.sh` also scans each pre-`wasm-bindgen` `.wasm`
+  `target_features` custom section for extra opt-in features (`extended-const`, `simd128`,
+  `relaxed-simd`, `tail-call`, `exception-handling`, and `atomics` → `threads`), recording the
+  merged list in `assets.json` (`wasm_features`) and stamping it into `loader.js`.
+- **Content Security Policy:** Sites serving a CSP header must include `script-src
+  'wasm-unsafe-eval'`. If the browser blocks compiling the 8-byte probe, the check reports
+  `reason: 'csp-blocked'` with `unsupported: ['wasm-unsafe-eval']` without downloading the app.
+- **Handling unsupported browsers:** Pass `onUnsupported(unsupported, result)` to render fallback
+  UI instead of throwing (add `throwOnUnsupported: true` to still reject with `WasmUnsupportedError`),
+  or call `checkWasmSupport()` directly:
+
+```js
+import { bootRune, checkWasmSupport } from './loader.js';
+
+const support = await checkWasmSupport();
+if (!support.supported) {
+    console.warn(support.reason, support.unsupported);
+}
+
+await bootRune({
+    onUnsupported(missing, result) {
+        document.querySelector('#status').textContent = result.error.message;
+    },
+});
+```
+
 ## Code splitting and lazy loading (`--split`)
 
 Large features that are not needed on the first frame (inspectors, settings dialogs, charting or

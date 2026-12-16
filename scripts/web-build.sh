@@ -1372,8 +1372,114 @@ if __name__ == "__main__":
 PY
 }
 
+DEFAULT_WASM_FEATURES_JSON='["mutable-globals","sign-ext","nontrapping-float-to-int","multivalue","bulk-memory","reference-types"]'
+
+# Scans a pre-bindgen `.wasm` binary's `"target_features"` custom section(s) and prints the
+# merged, canonically ordered JSON array of required WebAssembly probe keys (always starting from
+# DEFAULT_WASM_FEATURES_JSON). Used (`+`, 0x2b) and required (`=`, 0x3d) entries matching known
+# VM feature probes are added; disallowed (`-`) and non-VM flags (such as `wide-arithmetic`) are
+# ignored.
+collect_wasm_features() {
+    local existing_json=${1:-} wasm_path=${2:-} out_val
+    out_val=$(python3 - "$existing_json" "$wasm_path" <<'PY'
+import json, pathlib, sys
+
+DEFAULTS = [
+    "mutable-globals",
+    "sign-ext",
+    "nontrapping-float-to-int",
+    "multivalue",
+    "bulk-memory",
+    "reference-types",
+]
+OPTIONAL_MAP = {
+    "extended-const": "extended-const",
+    "simd128": "simd128",
+    "relaxed-simd": "relaxed-simd",
+    "tail-call": "tail-call",
+    "exception-handling": "exception-handling",
+    "atomics": "threads",
+}
+CANONICAL_ORDER = DEFAULTS + [
+    "extended-const",
+    "simd128",
+    "relaxed-simd",
+    "tail-call",
+    "exception-handling",
+    "threads",
+]
+ALLOWED = set(CANONICAL_ORDER)
+
+present = set(DEFAULTS)
+existing_raw = sys.argv[1].strip()
+if existing_raw:
+    for item in json.loads(existing_raw):
+        if isinstance(item, str) and item in ALLOWED:
+            present.add(item)
+
+
+def read_u32(buf: bytes, pos: int, end: int):
+    val = 0
+    shift = 0
+    for i in range(5):
+        if pos >= end:
+            return None, end
+        byte = buf[pos]
+        pos += 1
+        if i == 4 and (byte & 0xF0):
+            return None, end
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, pos
+        shift += 7
+    return None, end
+
+
+wasm_arg = sys.argv[2]
+if wasm_arg:
+    data = pathlib.Path(wasm_arg).read_bytes()
+    if len(data) >= 8 and data[:8] == b"\x00asm\x01\x00\x00\x00":
+        pos = 8
+        n = len(data)
+        while pos < n:
+            sec_id = data[pos]
+            pos += 1
+            sec_size, pos = read_u32(data, pos, n)
+            if sec_size is None:
+                break
+            sec_end = pos + sec_size
+            if sec_end > n:
+                break
+            if sec_id == 0:
+                name_len, p = read_u32(data, pos, sec_end)
+                if name_len is not None and p + name_len <= sec_end and data[p:p + name_len] == b"target_features":
+                    p += name_len
+                    count, p = read_u32(data, p, sec_end)
+                    if count is not None:
+                        for _ in range(count):
+                            if p >= sec_end:
+                                break
+                            prefix = data[p]
+                            p += 1
+                            feat_len, p = read_u32(data, p, sec_end)
+                            if feat_len is None or p + feat_len > sec_end:
+                                break
+                            feat = data[p:p + feat_len].decode("utf-8", errors="replace")
+                            p += feat_len
+                            if prefix in (0x2B, 0x3D):
+                                mapped = OPTIONAL_MAP.get(feat)
+                                if mapped is not None:
+                                    present.add(mapped)
+            pos = sec_end
+
+print(json.dumps([f for f in CANONICAL_ORDER if f in present], separators=(",", ":")))
+PY
+) || return 1
+    printf '%s\n' "${out_val%$'\r'}"
+}
+
 stamp_loader_versions() {
-    local dir=$1
+    local dir=$1 wasm_features_json=${2:-$DEFAULT_WASM_FEATURES_JSON}
     local webgpu_js webgpu_wasm webgl_js webgl_wasm
     local chunk_loader_hash="" webgpu_manifest="" webgl_manifest=""
     webgpu_js=$(file_sha256_16 "$dir/app.js") || return 1
@@ -1386,7 +1492,7 @@ stamp_loader_versions() {
         webgl_manifest=$(file_sha256_16 "$dir/split-manifest-webgl.json") || return 1
     fi
     python3 - "$dir/loader.js" "$webgpu_js" "$webgpu_wasm" "$webgl_js" "$webgl_wasm" \
-        "$chunk_loader_hash" "$webgpu_manifest" "$webgl_manifest" <<'PY'
+        "$chunk_loader_hash" "$webgpu_manifest" "$webgl_manifest" "$wasm_features_json" <<'PY'
 import json, pathlib, sys
 
 loader_path = pathlib.Path(sys.argv[1])
@@ -1401,13 +1507,21 @@ if chunk_loader_hash or webgpu_manifest or webgl_manifest:
         "webgpu": {"js": sys.argv[2], "wasm": sys.argv[3], "manifest": webgpu_manifest},
         "webgl": {"js": sys.argv[4], "wasm": sys.argv[5], "manifest": webgl_manifest},
     }
-placeholder = "const BUILD_VERSIONS = null;"
+wasm_features = json.loads(sys.argv[9])
+if not isinstance(wasm_features, list):
+    sys.exit(f"expected JSON array for wasm features, got {type(wasm_features).__name__}")
 src = loader_path.read_text(encoding="utf-8")
-count = src.count(placeholder)
-if count != 1:
-    sys.exit(f"expected exactly 1 {placeholder!r} placeholder in {loader_path}, found {count}")
-replacement = "const BUILD_VERSIONS = " + json.dumps(versions, separators=(",", ":")) + ";"
-loader_path.write_text(src.replace(placeholder, replacement, 1), encoding="utf-8", newline="\n")
+for placeholder, value in (
+    ("const BUILD_VERSIONS = null;", versions),
+    ("const BUILD_WASM_FEATURES = null;", wasm_features),
+):
+    count = src.count(placeholder)
+    if count != 1:
+        sys.exit(f"expected exactly 1 {placeholder!r} placeholder in {loader_path}, found {count}")
+    prefix = placeholder[:-len("null;")]
+    replacement = prefix + json.dumps(value, separators=(",", ":")) + ";"
+    src = src.replace(placeholder, replacement, 1)
+loader_path.write_text(src, encoding="utf-8", newline="\n")
 PY
 }
 
@@ -1428,6 +1542,7 @@ build_wasm_variant() {
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
         return 1
     fi
+    build_wasm_features=$(collect_wasm_features "${build_wasm_features:-$DEFAULT_WASM_FEATURES_JSON}" "$artifact") || return 1
     # A release build drops the function-name section (over 40% of an unoptimized wasm); a `--dev`
     # build, or `--names` for profiling, keeps it so panics and profiles name their functions.
     # `--size-report` keeps the name section on a temporary copy so the shipped wasm stays stripped.
@@ -1595,6 +1710,7 @@ build_split_wasm() {
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
         return 1
     fi
+    build_wasm_features=$(collect_wasm_features "${build_wasm_features:-$DEFAULT_WASM_FEATURES_JSON}" "$artifact") || return 1
     local split_stage="$next_dir/.split-$out_name"
     rm -rf "$split_stage" || return 1
     mkdir -p "$split_stage" || return 1
@@ -1779,11 +1895,14 @@ PY
 # Writes `assets.json` (`schema: "rune-web-assets-v1"`) listing every runtime asset in `$next_dir`
 # with deterministic size and SHA-256 digests for service-worker precaching and CDN warm-up.
 write_assets_manifest() {
-    local next_dir=$1
-    python3 - "$next_dir" <<'PY'
+    local next_dir=$1 wasm_features_json=${2:-$DEFAULT_WASM_FEATURES_JSON}
+    python3 - "$next_dir" "$wasm_features_json" <<'PY'
 import hashlib, json, os, pathlib, re, sys
 
 next_dir = pathlib.Path(sys.argv[1])
+wasm_features = json.loads(sys.argv[2])
+if not isinstance(wasm_features, list):
+    sys.exit(f"expected JSON array for wasm features, got {type(wasm_features).__name__}")
 
 SIDE_PATTERNS = [
     (re.compile(r"^highlights\.[0-9a-f]{12}\.wasm$"), "highlights.wasm", "side_module"),
@@ -1855,6 +1974,7 @@ for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
 files.sort(key=lambda e: e["path"])
 doc = {
     "schema": "rune-web-assets-v1",
+    "wasm_features": wasm_features,
     "side_assets": dict(sorted(side_assets.items())),
     "files": files,
 }
@@ -2612,6 +2732,7 @@ build_once() {
         fi
     fi
     local report_named=""
+    local build_wasm_features="$DEFAULT_WASM_FEATURES_JSON"
     if $size_report && ! ($dev || $names); then
         report_named="$out/.wasm-size-report.named.wasm"
     fi
@@ -2651,9 +2772,9 @@ build_once() {
             return 1
         fi
         cp "$script_dir/web-loader.mjs" "$next/loader.js" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
-        stamp_loader_versions "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        stamp_loader_versions "$next" "$build_wasm_features" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
-    write_assets_manifest "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    write_assets_manifest "$next" "$build_wasm_features" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     publish_staged_output "$next" "$out" "$split" "$keep_chunks" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $html; then
         if [[ ! -e $out/index.html ]] || grep -qF "$marker" "$out/index.html"; then

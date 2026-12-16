@@ -10,6 +10,206 @@ export const WEBGPU_READY_GLOBAL = '__runeWebGpuReady';
 export const SPLIT_FALLBACK_STAGES = Object.freeze(['init', 'shader', 'handover_timeout', 'device_lost']);
 
 const BUILD_VERSIONS = null;
+const BUILD_WASM_FEATURES = null;
+
+export const DEFAULT_WASM_FEATURES = Object.freeze([
+    'mutable-globals',
+    'sign-ext',
+    'nontrapping-float-to-int',
+    'multivalue',
+    'bulk-memory',
+    'reference-types',
+]);
+
+export const MVP_WASM_BYTES = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+
+function wasmModule(...body) {
+    return new Uint8Array([...MVP_WASM_BYTES, ...body]);
+}
+
+export const WASM_FEATURE_PROBES = Object.freeze({
+    // (global (export "a") (mut i32) (i32.const 0))
+    'mutable-globals': wasmModule(
+        0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b,
+        0x07, 0x05, 0x01, 0x01, 0x61, 0x03, 0x00,
+    ),
+    // (func (result i32) i32.const 0 i32.extend8_s)
+    'sign-ext': wasmModule(
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x07, 0x01, 0x05, 0x00, 0x41, 0x00, 0xc0, 0x0b,
+    ),
+    // (func (param f32) (result i32) local.get 0 i32.trunc_sat_f32_s)
+    'nontrapping-float-to-int': wasmModule(
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7d, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0xfc, 0x00, 0x0b,
+    ),
+    // (func (result i32 i32) i32.const 0 i32.const 0)
+    'multivalue': wasmModule(
+        0x01, 0x06, 0x01, 0x60, 0x00, 0x02, 0x7f, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x08, 0x01, 0x06, 0x00, 0x41, 0x00, 0x41, 0x00, 0x0b,
+    ),
+    // (memory 1) (func i32.const 0 i32.const 0 i32.const 0 memory.fill)
+    'bulk-memory': wasmModule(
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xfc, 0x0b, 0x00, 0x0b,
+    ),
+    // (func (result externref) ref.null extern)
+    'reference-types': wasmModule(
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x6f,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x06, 0x01, 0x04, 0x00, 0xd0, 0x6f, 0x0b,
+    ),
+    // (global i32 (i32.add (i32.const 1) (i32.const 2)))
+    'extended-const': wasmModule(
+        0x06, 0x09, 0x01, 0x7f, 0x00, 0x41, 0x01, 0x41, 0x02, 0x6a, 0x0b,
+    ),
+    // (func (result v128) i32.const 0 i8x16.splat)
+    'simd128': wasmModule(
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x08, 0x01, 0x06, 0x00, 0x41, 0x00, 0xfd, 0x0f, 0x0b,
+    ),
+    // (func (param v128) (result v128) local.get 0 i32x4.relaxed_trunc_f32x4_s)
+    'relaxed-simd': wasmModule(
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7b, 0x01, 0x7b,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0xfd, 0x81, 0x02, 0x0b,
+    ),
+    // (func return_call 0)
+    'tail-call': wasmModule(
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x06, 0x01, 0x04, 0x00, 0x12, 0x00, 0x0b,
+    ),
+    // (tag) (func try_table (catch_all 0) end)
+    'exception-handling': wasmModule(
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x0d, 0x03, 0x01, 0x00, 0x00,
+        0x0a, 0x0a, 0x01, 0x08, 0x00, 0x1f, 0x40, 0x01, 0x02, 0x00, 0x0b, 0x0b,
+    ),
+    // (memory 1 1 shared)
+    'threads': wasmModule(
+        0x05, 0x04, 0x01, 0x03, 0x01, 0x01,
+    ),
+});
+
+const REQUIRED_WASM_APIS = Object.freeze(['validate', 'compile', 'instantiate']);
+const CSP_WASM_ERROR_RE = /content security policy|wasm-unsafe-eval|wasm-eval|unsafe-eval|\bcsp\b/i;
+
+function formatWasmUnsupportedMessage(reason, unsupported) {
+    switch (reason) {
+        case 'no-webassembly':
+            return 'WebAssembly is not supported in this browser.';
+        case 'incomplete-webassembly':
+            return `WebAssembly is incomplete in this browser (missing: ${unsupported.join(', ')}).`;
+        case 'invalid-mvp':
+            return 'WebAssembly failed minimal module validation in this browser.';
+        case 'csp-blocked':
+            return "WebAssembly compilation is blocked by Content Security Policy (allow 'wasm-unsafe-eval' in script-src).";
+        case 'compile-blocked':
+            return 'WebAssembly compilation is blocked in this browser.';
+        case 'missing-features':
+            return `Browser is missing required WebAssembly features: ${unsupported.join(', ')}.`;
+        default:
+            return `WebAssembly is not supported (${reason}).`;
+    }
+}
+
+export class WasmUnsupportedError extends Error {
+    constructor(reason, unsupported = [], options = {}) {
+        const list = Object.freeze([...unsupported]);
+        const message = options.message ?? formatWasmUnsupportedMessage(reason, list);
+        super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+        this.name = 'WasmUnsupportedError';
+        this.code = 'WASM_UNSUPPORTED';
+        this.reason = reason;
+        this.unsupported = list;
+        if (options.cause !== undefined && this.cause === undefined) {
+            this.cause = options.cause;
+        }
+    }
+}
+
+function resolveWebAssembly(options) {
+    if (Object.prototype.hasOwnProperty.call(options, 'webAssembly')) {
+        return options.webAssembly;
+    }
+    try {
+        return globalThis.WebAssembly;
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * Checks that WebAssembly is present, exposes `validate`/`compile`/`instantiate`, permits
+ * compiling and instantiating a minimal 8-byte module (detecting CSP `wasm-unsafe-eval` blocks),
+ * and validates every required WebAssembly feature probe before fetching any app binary.
+ */
+export async function checkWasmSupport(options = {}) {
+    const wasm = resolveWebAssembly(options);
+    const features = options.wasmFeatures ?? BUILD_WASM_FEATURES ?? DEFAULT_WASM_FEATURES;
+
+    if (!wasm || typeof wasm !== 'object') {
+        return { supported: false, reason: 'no-webassembly', unsupported: Object.freeze(['webassembly']) };
+    }
+
+    const missingApis = [];
+    for (const api of REQUIRED_WASM_APIS) {
+        if (typeof wasm[api] !== 'function') {
+            missingApis.push(`WebAssembly.${api}`);
+        }
+    }
+    if (missingApis.length > 0) {
+        return { supported: false, reason: 'incomplete-webassembly', unsupported: Object.freeze(missingApis) };
+    }
+
+    try {
+        if (wasm.validate(MVP_WASM_BYTES) !== true) {
+            return { supported: false, reason: 'invalid-mvp', unsupported: Object.freeze(['webassembly']) };
+        }
+    } catch (cause) {
+        return { supported: false, reason: 'invalid-mvp', unsupported: Object.freeze(['webassembly']), error: cause };
+    }
+
+    try {
+        await wasm.instantiate(MVP_WASM_BYTES);
+    } catch (cause) {
+        const isCsp = CSP_WASM_ERROR_RE.test(String(cause?.message ?? cause));
+        return isCsp
+            ? { supported: false, reason: 'csp-blocked', unsupported: Object.freeze(['wasm-unsafe-eval']), error: cause }
+            : { supported: false, reason: 'compile-blocked', unsupported: Object.freeze(['webassembly']), error: cause };
+    }
+
+    const unsupported = [];
+    for (const feature of features) {
+        const probe = Object.prototype.hasOwnProperty.call(WASM_FEATURE_PROBES, feature)
+            ? WASM_FEATURE_PROBES[feature]
+            : null;
+        if (!probe) {
+            unsupported.push(feature);
+            continue;
+        }
+        try {
+            if (wasm.validate(probe) !== true) {
+                unsupported.push(feature);
+            }
+        } catch {
+            unsupported.push(feature);
+        }
+    }
+    if (unsupported.length > 0) {
+        return { supported: false, reason: 'missing-features', unsupported: Object.freeze(unsupported) };
+    }
+
+    return { supported: true, reason: 'ok', unsupported: Object.freeze([]) };
+}
 
 function safeSessionStorage(storage) {
     if (storage !== undefined) return storage;
@@ -274,13 +474,40 @@ async function loadVariant(variant, options) {
 }
 
 /**
- * Selects and boots either the slim WebGPU build (`app.js`) or the WebGL2 fallback build
- * (`app-webgl.js`), composing with `chunk-loader.js` on split builds. In the WebGPU happy path,
- * the WebGL2 bundle is never fetched. On non-split builds, WebGPU init errors fall back to WebGL2
- * in-page; on split builds, fallback always goes through a one-shot `sessionStorage` reload so
- * page globals and wasm tables never mix across variants.
+ * Verifies WebAssembly support and required features via `checkWasmSupport`, then selects and
+ * boots either the slim WebGPU build (`app.js`) or the WebGL2 fallback build (`app-webgl.js`),
+ * composing with `chunk-loader.js` on split builds. When WebAssembly is unsupported, no GPU probe,
+ * storage read, listener, reload, or module/wasm fetch runs: `onUnsupported(unsupported, result)`
+ * is awaited if provided (returning `result` unless `throwOnUnsupported === true`), otherwise a
+ * `WasmUnsupportedError` is thrown. In the WebGPU happy path, the WebGL2 bundle is never fetched.
+ * On non-split builds, WebGPU init errors fall back to WebGL2 in-page; on split builds, fallback
+ * always goes through a one-shot `sessionStorage` reload so page globals and wasm tables never
+ * mix across variants.
  */
 export async function bootRune(options = {}) {
+    const wasmSupport = await checkWasmSupport(options);
+    if (!wasmSupport.supported) {
+        const error = new WasmUnsupportedError(wasmSupport.reason, wasmSupport.unsupported, {
+            cause: wasmSupport.error,
+        });
+        const result = {
+            supported: false,
+            variant: null,
+            reason: wasmSupport.reason,
+            unsupported: wasmSupport.unsupported,
+            error,
+            paths: null,
+        };
+        if (typeof options.onUnsupported === 'function') {
+            await options.onUnsupported(wasmSupport.unsupported, result);
+            if (options.throwOnUnsupported === true) {
+                throw error;
+            }
+            return result;
+        }
+        throw error;
+    }
+
     const selection = await selectGpuVariant(options);
     const storage = safeSessionStorage(options.storage);
     const isSplit = Boolean(variantPaths(selection.variant, options).manifest);
