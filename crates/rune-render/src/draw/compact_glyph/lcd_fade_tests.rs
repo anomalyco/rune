@@ -450,3 +450,400 @@ fn unfaded_run_tracking_and_standalone_wgsl_validation() {
         assert!(!lcd_mod.has_function("clip_alpha_stops"));
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn test_adapter_device_and_queue() -> Option<(rune_gpu::Adapter, rune_gpu::Device, rune_gpu::Queue)> {
+    let request = |adapter: rune_gpu::Adapter| {
+        let required_features = adapter.features() & rune_gpu::Features::DUAL_SOURCE_BLENDING;
+        let desc = rune_gpu::DeviceDescriptor { required_features, ..Default::default() };
+        let (device, queue) = rune_core::task::block_on(adapter.request_device(&desc)).ok()?;
+        Some((adapter, device, queue))
+    };
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    if let Ok(adapter) = rune_core::task::block_on(
+        instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+    ) && let Some(triple) = request(adapter)
+    {
+        return Some(triple);
+    }
+    #[cfg(feature = "test-gpu-noop")]
+    {
+        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = rune_gpu::Backends::NOOP;
+        descriptor.backend_options.noop.enable = true;
+        let instance = rune_gpu::Instance::new(descriptor);
+        let adapter = rune_core::task::block_on(
+            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+        )
+        .ok()?;
+        request(adapter)
+    }
+    #[cfg(not(feature = "test-gpu-noop"))]
+    {
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn activate_compact_gray(
+    renderer: &mut crate::Renderer,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    atlas: &mut rune_text::Atlas,
+    instances: &[Instance],
+) {
+    renderer.note_first_frame_submitted();
+    renderer.prepare_ui(device, queue, atlas, instances, (128, 64));
+    if renderer.compact_glyphs.is_building() {
+        renderer.wait_compact_glyphs();
+        renderer.prepare_ui(device, queue, atlas, instances, (128, 64));
+    }
+    renderer.submit_uploads();
+    assert!(renderer.compact_glyphs.is_active(), "compact gray stream must be active");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn seed_active_lcd_skipped(
+    renderer: &mut crate::Renderer,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    instances: &[Instance],
+) -> Vec<std::ops::Range<u32>> {
+    let staging = renderer.uploads.staging(device, queue);
+    let cg = renderer.compact_glyphs.active_mut().expect("active compact glyphs");
+    cg.plan.pack_with_lcd(instances, true);
+    assert!(cg.plan.has_lcd_runs());
+    let (uploaded, _) = cg.upload_delta_from(device, &staging, 0);
+    assert!(uploaded > 0);
+    cg.wide_skipped = cg.plan.runs.iter().map(|r| r.wide_range()).collect();
+    assert!(cg.ensure_lcd_gray_fallback(
+        device,
+        renderer.uber_key,
+        &renderer.bind_layout,
+        renderer.format,
+    ));
+    cg.wide_skipped.clone()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn draw_primary_and_extra(
+    renderer: &crate::Renderer,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    extra_fmt: rune_gpu::TextureFormat,
+    count: u32,
+) {
+    let target_primary = crate::Offscreen::with_format(device, 128, 64, renderer.format());
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target_primary.view, [0.0, 0.0, 0.0, 1.0]);
+    renderer.submit(queue, enc);
+
+    let target_extra = crate::Offscreen::with_format(device, 128, 64, extra_fmt);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc);
+    {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &target_extra.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                    store: rune_gpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        renderer.draw_range(&mut pass, extra_fmt, 0..count);
+    }
+    renderer.submit(queue, enc);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rebind_for_windfoil_with_active_lcd_wide_skipped_builds_lcd_gray_fallbacks_and_draws_cleanly() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use super::{
+        CompactGlyphBuilding, CompactLifecycleEvent, pipeline, supports_compact_glyphs,
+    };
+    use crate::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer, pipelines::cache::DevicePipelineGuard};
+
+    let Some((adapter, device, queue)) = test_adapter_device_and_queue() else { return };
+    if !supports_compact_glyphs(&device) { return; }
+    let _guard = DevicePipelineGuard::register(&adapter, &device);
+    let extra_fmt = OFFSCREEN_FORMAT_LINEAR;
+    let mut instances = Vec::with_capacity(24);
+    for i in 0..12 { instances.push(gray_glyph(i as f32 * 8.0, 0.0, 0, [1.0; 4])); }
+    for i in 0..12 { instances.push(lcd_atlas_glyph(i as f32 * 8.0, 16.0, 0, [1.0; 4])); }
+    let mut atlas = rune_text::Atlas::new();
+
+    // 1. Cold Windfoil cache: synchronous rebuild populates lcd_gray for primary + extra.
+    let mut r_cold = Renderer::new_classic(&device, OFFSCREEN_FORMAT);
+    r_cold.add_format(&device, extra_fmt);
+    activate_compact_gray(&mut r_cold, &device, &queue, &mut atlas, &instances);
+    let skipped = seed_active_lcd_skipped(&mut r_cold, &device, &queue, &instances);
+    assert_eq!(skipped, vec![0..12, 12..24]);
+    assert!(r_cold.select(&device, variant::Event::OutlinesWanted));
+    assert!(r_cold.compact_glyphs.is_active());
+    let cg_cold = r_cold.compact_glyphs.active().expect("active after cold rebind");
+    assert_eq!(cg_cold.wide_skipped, skipped);
+    assert!(cg_cold.plan.has_lcd_runs());
+    assert!(cg_cold.lcd_gray_pipeline_for(r_cold.format()).is_some());
+    assert!(cg_cold.lcd_gray_pipeline_for(extra_fmt).is_some());
+    draw_primary_and_extra(&r_cold, &device, &queue, extra_fmt, instances.len() as u32);
+
+    // 2. Partial cache miss (gray cached, lcd_gray missing on extra) returns false without clobbering.
+    let third_fmt = rune_gpu::TextureFormat::Bgra8Unorm;
+    let mut r_miss = Renderer::new_classic(&device, OFFSCREEN_FORMAT);
+    r_miss.add_format(&device, extra_fmt);
+    r_miss.add_format(&device, third_fmt);
+    activate_compact_gray(&mut r_miss, &device, &queue, &mut atlas, &instances);
+    let _ = seed_active_lcd_skipped(&mut r_miss, &device, &queue, &instances);
+    let mut wf_base = pipeline::get_or_build_base(&device, r_cold.uber_key, &r_cold.bind_layout);
+    assert!(pipeline::get_or_build_pipeline(&device, r_cold.uber_key, &mut wf_base, third_fmt).is_some());
+    let cg_miss = r_miss.compact_glyphs.active_mut().expect("active before miss");
+    let before_len = cg_miss.lcd_gray_pipelines.len();
+    let before_ptr = std::ptr::from_ref(cg_miss.lcd_gray_pipeline_for(OFFSCREEN_FORMAT).expect("classic fallback")).addr();
+    assert!(!cg_miss.try_rebind_cached(&device, r_cold.uber_key, &r_cold.bind_layout, OFFSCREEN_FORMAT, &r_miss.extra, false));
+    assert_eq!(cg_miss.lcd_gray_pipelines.len(), before_len);
+    assert_eq!(std::ptr::from_ref(cg_miss.lcd_gray_pipeline_for(OFFSCREEN_FORMAT).expect("preserved")).addr(), before_ptr);
+
+    // 3. Warm Windfoil cache (from ActiveBuilding): hits cache, retires stale worker, keeps fallbacks.
+    if crate::pipelines::cache::for_device(&device).is_some() {
+        assert!(pipeline::try_get_cached_lcd_gray_pipeline(&device, r_cold.uber_key, OFFSCREEN_FORMAT).is_some());
+        assert!(pipeline::try_get_cached_lcd_gray_pipeline(&device, r_cold.uber_key, extra_fmt).is_some());
+    }
+    let mut r_warm = Renderer::new_classic(&device, OFFSCREEN_FORMAT);
+    r_warm.add_format(&device, extra_fmt);
+    activate_compact_gray(&mut r_warm, &device, &queue, &mut atlas, &instances);
+    let _ = seed_active_lcd_skipped(&mut r_warm, &device, &queue, &instances);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stub = Box::new(CompactGlyphBuilding::test_stub(CompactGlyphPlan::default(), Arc::clone(&cancel)));
+    assert!(r_warm.compact_glyphs.step(CompactLifecycleEvent::FormatBuildStarted(stub)).is_empty());
+    assert!(r_warm.select(&device, variant::Event::OutlinesWanted));
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(r_warm.compact_glyphs.is_active());
+    let cg_warm = r_warm.compact_glyphs.active().expect("active after warm rebind");
+    assert_eq!(cg_warm.wide_skipped, skipped);
+    assert!(cg_warm.lcd_gray_pipeline_for(r_warm.format()).is_some());
+    assert!(cg_warm.lcd_gray_pipeline_for(extra_fmt).is_some());
+    draw_primary_and_extra(&r_warm, &device, &queue, extra_fmt, instances.len() as u32);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn uncached_windfoil_select_with_gray_wide_skipped_rebuilds_synchronously_preserving_skipped() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use super::{
+        CompactGlyphBuilding, CompactGlyphState, CompactLifecycleEvent, supports_compact_glyphs,
+    };
+    use crate::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer};
+
+    let Some((_adapter, device, queue)) = test_adapter_device_and_queue() else { return };
+    if !supports_compact_glyphs(&device) { return; }
+    let gray: Vec<Instance> = (0..12).map(|i| gray_glyph(i as f32 * 8.0, 0.0, 0, [1.0; 4])).collect();
+    let mut atlas = rune_text::Atlas::new();
+
+    // Active with non-empty wide_skipped (no DevicePipelineGuard -> guaranteed cache miss).
+    let mut r = Renderer::new_classic(&device, OFFSCREEN_FORMAT);
+    r.add_format(&device, OFFSCREEN_FORMAT_LINEAR);
+    activate_compact_gray(&mut r, &device, &queue, &mut atlas, &gray);
+    let (vb_before, sb_before) = {
+        let cg = r.compact_glyphs.active().expect("active");
+        assert_eq!(cg.wide_skipped, vec![0..12]);
+        (cg.vertex_buffer.buffer().clone(), cg.style_buffer.clone_handle())
+    };
+    assert!(r.select(&device, variant::Event::OutlinesWanted));
+    assert!(r.compact_glyphs.is_active(), "uncached rebind with wide_skipped must stay Active");
+    let cg = r.compact_glyphs.active().expect("active after rebuild");
+    assert_eq!(cg.wide_skipped, vec![0..12]);
+    assert_eq!(*cg.vertex_buffer.buffer(), vb_before);
+    assert_eq!(*cg.style_buffer, sb_before);
+    draw_primary_and_extra(&r, &device, &queue, OFFSCREEN_FORMAT_LINEAR, gray.len() as u32);
+
+    // ActiveBuilding with non-empty wide_skipped rebuilds synchronously and cancels stale worker.
+    let mut r2 = Renderer::new_classic(&device, OFFSCREEN_FORMAT);
+    r2.add_format(&device, OFFSCREEN_FORMAT_LINEAR);
+    activate_compact_gray(&mut r2, &device, &queue, &mut atlas, &gray);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stub = Box::new(CompactGlyphBuilding::test_stub(CompactGlyphPlan::default(), Arc::clone(&cancel)));
+    assert!(r2.compact_glyphs.step(CompactLifecycleEvent::FormatBuildStarted(stub)).is_empty());
+    assert!(r2.select(&device, variant::Event::OutlinesWanted));
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(r2.compact_glyphs.is_active());
+    assert_eq!(r2.compact_glyphs.active().expect("active").wide_skipped, vec![0..12]);
+    draw_primary_and_extra(&r2, &device, &queue, OFFSCREEN_FORMAT_LINEAR, gray.len() as u32);
+
+    // Empty wide_skipped stays off-thread in Building.
+    let mut r3 = Renderer::new_classic(&device, OFFSCREEN_FORMAT);
+    activate_compact_gray(&mut r3, &device, &queue, &mut atlas, &gray);
+    r3.prepare_ui(&device, &queue, &mut atlas, &[], (128, 64));
+    assert!(r3.select(&device, variant::Event::OutlinesWanted));
+    assert!(matches!(r3.compact_glyphs, CompactGlyphState::Building(_)));
+    r3.wait_compact_glyphs();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_lcd_background_build_keeps_active_gray_compact_buffers_and_zero_wide_repair() {
+    use super::{CompactGlyphState, supports_compact_lcd_glyphs};
+    use crate::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer};
+
+    let Some((_adapter, device, queue)) = test_adapter_device_and_queue() else { return };
+    if !supports_compact_lcd_glyphs(&device) { return; }
+    let mut instances = Vec::with_capacity(24);
+    for i in 0..12 { instances.push(gray_glyph(i as f32 * 8.0, 0.0, 0, [1.0; 4])); }
+    for i in 0..12 { instances.push(lcd_atlas_glyph(i as f32 * 8.0, 16.0, 0, [1.0; 4])); }
+
+    let mut r = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let _ = r.select(&device, variant::Event::OutlinesWanted);
+    r.set_glyph_pack_telemetry(true);
+    let mut atlas = rune_text::Atlas::new();
+    atlas.lcd = false;
+    atlas.lcd_wanted = true;
+    r.note_first_frame_submitted();
+    r.prepare_ui(&device, &queue, &mut atlas, &instances, (128, 64));
+    r.wait_lcd();
+    r.wait_compact_glyphs();
+    r.prepare_ui(&device, &queue, &mut atlas, &instances, (128, 64));
+    if r.compact_glyphs.is_building() {
+        r.wait_compact_glyphs();
+        r.prepare_ui(&device, &queue, &mut atlas, &instances, (128, 64));
+    }
+    r.submit_uploads();
+    if r.lcd.uber().is_none() { return; }
+    assert!(!r.lcd_frame && r.compact_glyphs.is_active());
+    let (vb_before, sb_before) = {
+        let cg = r.compact_glyphs.active().expect("active gray");
+        assert_eq!(cg.wide_skipped, vec![0..12]);
+        assert!(cg.lcd_needs_build(true));
+        (cg.vertex_buffer.buffer().clone(), cg.style_buffer.clone_handle())
+    };
+
+    // Enabling atlas.lcd starts the native LCD build without dropping gray buffers or repairing wide.
+    atlas.lcd = true;
+    let _ = r.take_glyph_pack_stats();
+    r.prepare_ui(&device, &queue, &mut atlas, &instances, (128, 64));
+    let start_stats = r.take_glyph_pack_stats();
+    assert!(matches!(r.compact_glyphs, CompactGlyphState::ActiveBuilding { .. }));
+    assert_eq!(start_stats.actual_upload_instances, 0);
+    assert_eq!(start_stats.compact_upload_glyphs, 0);
+    {
+        let cg = r.compact_glyphs.active().expect("active while building LCD");
+        assert_eq!(cg.wide_skipped, vec![0..12]);
+        assert_eq!(*cg.vertex_buffer.buffer(), vb_before);
+        assert_eq!(*cg.style_buffer, sb_before);
+    }
+    r.submit_uploads();
+
+    // Editing one gray glyph keeps buffers alive, uploads tight 24 B delta if still Pending, 0 wide repair.
+    instances[5].rect[0] += 1.0;
+    let _ = r.take_glyph_pack_stats();
+    r.prepare_ui(&device, &queue, &mut atlas, &instances, (128, 64));
+    let edit_stats = r.take_glyph_pack_stats();
+    assert!(!matches!(r.compact_glyphs, CompactGlyphState::Building(_)));
+    assert_eq!(edit_stats.actual_upload_instances, 0);
+    {
+        let cg = r.compact_glyphs.active().expect("still active");
+        assert_eq!(*cg.vertex_buffer.buffer(), vb_before);
+        assert_eq!(*cg.style_buffer, sb_before);
+        if r.compact_glyphs.is_building() {
+            assert_eq!(edit_stats.compact_upload_glyphs, 1);
+            assert_eq!(edit_stats.compact_style_upload_bytes, 0);
+            assert_eq!(cg.wide_skipped, vec![0..12]);
+            assert!(!cg.plan.has_lcd_runs());
+        }
+    }
+
+    if r.compact_glyphs.is_building() {
+        r.wait_compact_glyphs();
+        let _ = r.take_glyph_pack_stats();
+        r.prepare_ui(&device, &queue, &mut atlas, &instances, (128, 64));
+        assert_eq!(r.take_glyph_pack_stats().actual_upload_instances, 0);
+    }
+    assert!(r.compact_glyphs.is_active());
+    let cg = r.compact_glyphs.active().expect("active after LCD build");
+    assert_eq!(*cg.vertex_buffer.buffer(), vb_before);
+    assert_eq!(*cg.style_buffer, sb_before);
+    if cg.can_draw_lcd(OFFSCREEN_FORMAT) {
+        assert!(cg.plan.has_lcd_runs());
+        assert_eq!(cg.wide_skipped, vec![0..12, 12..24]);
+    } else {
+        assert_eq!(cg.wide_skipped, vec![0..12]);
+    }
+    assert!(cg.has_all_gray_formats(OFFSCREEN_FORMAT, &r.extra));
+    r.add_layer_target_format(&device, OFFSCREEN_FORMAT_LINEAR);
+    assert!(!r.compact_glyphs.active().expect("active").has_all_gray_formats(OFFSCREEN_FORMAT, &r.extra));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_windfoil_rebind_guards_orphaned_wide_skipped_until_next_prepare() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use super::{
+        CompactGlyphBuilding, CompactGlyphGpu, CompactLifecycleEvent, supports_compact_glyphs,
+    };
+    use crate::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer};
+
+    let Some((_adapter, device, queue)) = test_adapter_device_and_queue() else { return };
+    if !supports_compact_glyphs(&device) { return; }
+    let extra_fmt = OFFSCREEN_FORMAT_LINEAR;
+    let mut instances: Vec<Instance> = (0..12).map(|i| gray_glyph(i as f32 * 8.0, 0.0, 0, [1.0; 4])).collect();
+    instances.push(rect_inst(100.0));
+    let mut atlas = rune_text::Atlas::new();
+
+    // Active: refused sync rebuild transitions to Unsupported without exposing unwritten wide slots.
+    let mut r = Renderer::new_classic(&device, OFFSCREEN_FORMAT);
+    r.add_format(&device, extra_fmt);
+    r.set_glyph_pack_telemetry(true);
+    activate_compact_gray(&mut r, &device, &queue, &mut atlas, &instances);
+    assert_eq!(r.compact_glyphs.active().expect("active").wide_skipped, vec![0..12]);
+    let adopted = CompactGlyphGpu::with_rebuild_for_uber_refused(true, || {
+        r.select(&device, variant::Event::OutlinesWanted)
+    });
+    assert!(adopted);
+    assert!(r.compact_glyphs.is_unsupported() && r.compact_glyphs.active().is_none());
+    assert_eq!(r.uploads.orphaned_wide_skipped, vec![0..12]);
+    let _ = r.take_glyph_pack_stats();
+    draw_primary_and_extra(&r, &device, &queue, extra_fmt, instances.len() as u32);
+    let guarded = r.take_glyph_pack_stats();
+    assert_eq!(guarded.emitted_instances, 2, "only the 1 rect per pass may draw while 0..12 is orphaned");
+    assert_eq!(guarded.unmeasured_shadow_absent_glyphs, 0);
+    assert_eq!(guarded.emitted_glyph_instances, 0);
+    assert_eq!(guarded.compact_drawn_glyphs, 0);
+
+    // Next prepare refills wide instances from Baseline::Empty and clears the orphan guard.
+    r.prepare_ui(&device, &queue, &mut atlas, &instances, (128, 64));
+    assert!(r.uploads.orphaned_wide_skipped.is_empty());
+    assert!(r.compact_glyphs.is_unsupported());
+    let _ = r.take_glyph_pack_stats();
+    draw_primary_and_extra(&r, &device, &queue, extra_fmt, instances.len() as u32);
+    let repaired = r.take_glyph_pack_stats();
+    assert_eq!(repaired.emitted_instances, 26);
+    assert_eq!(repaired.emitted_glyph_instances, 24);
+    assert_eq!(repaired.compact_drawn_glyphs, 0);
+
+    // ActiveBuilding: refused sync rebuild also retires the stale worker and guards 0..12.
+    let mut r2 = Renderer::new_classic(&device, OFFSCREEN_FORMAT);
+    r2.add_format(&device, extra_fmt);
+    r2.set_glyph_pack_telemetry(true);
+    activate_compact_gray(&mut r2, &device, &queue, &mut atlas, &instances);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stub = Box::new(CompactGlyphBuilding::test_stub(CompactGlyphPlan::default(), Arc::clone(&cancel)));
+    assert!(r2.compact_glyphs.step(CompactLifecycleEvent::FormatBuildStarted(stub)).is_empty());
+    assert!(CompactGlyphGpu::with_rebuild_for_uber_refused(true, || {
+        r2.select(&device, variant::Event::OutlinesWanted)
+    }));
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(r2.compact_glyphs.is_unsupported() && r2.compact_glyphs.active().is_none());
+    assert_eq!(r2.uploads.orphaned_wide_skipped, vec![0..12]);
+    let _ = r2.take_glyph_pack_stats();
+    draw_primary_and_extra(&r2, &device, &queue, extra_fmt, instances.len() as u32);
+    let guarded2 = r2.take_glyph_pack_stats();
+    assert_eq!(guarded2.emitted_instances, 2);
+    assert_eq!(guarded2.unmeasured_shadow_absent_glyphs, 0);
+}

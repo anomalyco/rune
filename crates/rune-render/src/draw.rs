@@ -369,6 +369,9 @@ impl Renderer {
                 );
                 &cg.wide_skipped
             }
+            (None, None) if target.is_none() && !self.uploads.orphaned_wide_skipped.is_empty() => {
+                &self.uploads.orphaned_wide_skipped
+            }
             _ => &[],
         };
         let renderer_id = self.layers.descriptor_commit.renderer_id();
