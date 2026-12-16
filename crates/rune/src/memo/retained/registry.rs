@@ -4,7 +4,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use crate::runtime::{HashMap, ScopeNode, ViewportMetrics};
+use rune_core::HashMap;
+
+use crate::runtime::{ScopeNode, ViewportMetrics};
 
 use super::hub::{IngressQueue, RegionHub};
 use super::{RetainedBuilderFn, RetainedFallbackReason, RetainedStats};
@@ -13,7 +15,7 @@ static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
 
 fn shrink_map<K: Eq + std::hash::Hash, V>(m: &mut HashMap<K, V>, floor: usize) {
     let cap = (m.len().saturating_mul(2)).max(floor);
-    if m.capacity() > crate::runtime::hash_usable_cap(cap) {
+    if m.capacity() > rune_core::hash_usable_cap(cap) {
         m.shrink_to(cap);
     }
 }

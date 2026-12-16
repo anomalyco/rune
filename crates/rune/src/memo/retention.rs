@@ -124,7 +124,7 @@ const _: () = assert!(GHOST_RING_CAP.is_power_of_two());
 #[derive(Default)]
 pub(super) struct GhostRing {
     ring: Vec<u64>,
-    set: crate::runtime::HashSet<u64>,
+    set: rune_core::HashSet<u64>,
     cursor: usize,
 }
 
@@ -156,7 +156,7 @@ impl GhostRing {
     #[inline]
     pub(super) fn clear(&mut self) {
         self.ring = Vec::new();
-        self.set = crate::runtime::HashSet::default();
+        self.set = rune_core::HashSet::default();
         self.cursor = 0;
     }
 
@@ -464,7 +464,7 @@ impl MemoCache {
         let mut view_cold_bytes = 0u64;
         let mut vrow_cold_count = 0usize;
         let mut vrow_cold_bytes = 0u64;
-        let mut oversized_ids: Option<crate::runtime::HashSet<super::EntryKey>> = None;
+        let mut oversized_ids: Option<rune_core::HashSet<super::EntryKey>> = None;
         let mut retain_entry = |e: &mut super::Entry| -> bool {
             if e.pass >= since {
                 if e.cold.cold_since != 0 {
@@ -656,7 +656,7 @@ impl MemoCache {
         }
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
             let cap = m.len().saturating_add(m.len() / 4).max(floor);
-            if m.capacity() > crate::runtime::hash_usable_cap(cap) { m.shrink_to(cap); }
+            if m.capacity() > rune_core::hash_usable_cap(cap) { m.shrink_to(cap); }
         }
         shrink_map(&mut self.entries, 64);
         shrink_map(&mut self.digest_entries, 64);

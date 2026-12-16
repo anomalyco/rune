@@ -18,6 +18,7 @@ mod instance;
 mod layer;
 mod place;
 pub mod shader_consts;
+pub mod shader_spec;
 
 pub use atlas::{
     ATLAS_SIZE, AtlasCpuResidency, COVERAGE_LCD_BGR, COVERAGE_LCD_RGB, Fill, FillDriftSource,
@@ -49,6 +50,10 @@ pub use instance::{
 pub use layer::{ClipCurve, LayerSpec, MAX_LAYER_BLUR_SIGMA, layer_blur_sigma};
 pub use place::Points;
 pub use rune_core::{Blend, BlendMode, Color};
+pub use shader_spec::{
+    ELEMENT_SHADER_PRELUDE_WGSL, MAX_MASK_STOPS, MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES,
+    MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus,
+};
 
 #[cfg(test)]
 mod dither_tests;
