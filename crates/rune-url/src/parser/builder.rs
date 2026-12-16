@@ -2,6 +2,7 @@
 
 use alloc::borrow::{Cow, ToOwned};
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
 
@@ -125,9 +126,16 @@ pub(crate) fn push_path_segment(
 }
 
 /// Parses and normalizes a replacement path string for [`Url::set_path`].
-pub(crate) fn parse_path_override(scheme: &str, input: &str) -> Vec<String> {
+pub(crate) fn parse_path_override(scheme: &str, has_authority: bool, input: &str) -> Vec<String> {
     let cleaned = strip_tab_and_newline(input);
     let special = is_special_scheme(scheme);
+    if !special && cleaned.is_empty() {
+        return if has_authority {
+            Vec::new()
+        } else {
+            vec![String::new()]
+        };
+    }
     let start = usize::from(
         cleaned.starts_with('/') || (special && cleaned.starts_with('\\')),
     );

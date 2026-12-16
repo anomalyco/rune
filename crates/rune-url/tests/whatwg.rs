@@ -651,3 +651,146 @@ fn form_for_suffix_panics_on_non_char_boundary() {
     let mut s = String::from("caf\u{00e9}");
     Serializer::for_suffix(&mut s, 4).finish();
 }
+
+#[test]
+fn non_special_empty_paths_and_component_setter_edge_cases() {
+    let bare = Url::parse("foo://bar").unwrap();
+    assert_eq!(bare.path(), "");
+    assert!(bare.path_segments().is_none());
+    let rooted = Url::parse("foo://bar/").unwrap();
+    assert_eq!(rooted.path(), "/");
+    assert_eq!(rooted.path_segments().unwrap().collect::<Vec<_>>(), vec![""]);
+
+    let mut bare_mut = Url::parse("foo://bar").unwrap();
+    drop(bare_mut.path_segments_mut().unwrap());
+    assert_eq!(bare_mut.as_str(), "foo://bar");
+    assert!(bare_mut.path_segments().is_none());
+    bare_mut.path_segments_mut().unwrap().clear();
+    assert_eq!(bare_mut.as_str(), "foo://bar");
+    bare_mut.path_segments_mut().unwrap().push("x");
+    assert_eq!(bare_mut.as_str(), "foo://bar/x");
+
+    let mut with_host = Url::parse("foo://bar/old").unwrap();
+    with_host.set_path("");
+    assert_eq!(with_host.as_str(), "foo://bar");
+    assert_eq!(with_host.path(), "");
+    assert!(with_host.path_segments().is_none());
+    with_host.set_path("/");
+    assert_eq!(with_host.as_str(), "foo://bar/");
+    assert_eq!(with_host.path_segments().unwrap().collect::<Vec<_>>(), vec![""]);
+
+    let mut empty_host = Url::parse("foo:///old").unwrap();
+    empty_host.set_path("");
+    assert_eq!(empty_host.as_str(), "foo://");
+    assert!(empty_host.has_authority());
+    assert!(!empty_host.has_host());
+    assert_eq!(empty_host.path(), "");
+    assert!(empty_host.path_segments().is_none());
+
+    let mut no_auth = Url::parse("foo:/old").unwrap();
+    no_auth.set_path("");
+    assert_eq!(no_auth.as_str(), "foo:/");
+    assert!(!no_auth.has_authority());
+    assert!(!no_auth.cannot_be_a_base());
+    assert_eq!(no_auth.path(), "/");
+    assert_eq!(no_auth.path_segments().unwrap().collect::<Vec<_>>(), vec![""]);
+
+    let mut special = Url::parse("http://example.com/old").unwrap();
+    special.set_path("");
+    assert_eq!(special.as_str(), "http://example.com/");
+
+    for input in ["http://localhost/dir/a", "http://LOCALHOST/dir/a", "http://localhost:80/dir/a"] {
+        let mut local = Url::parse(input).unwrap();
+        local.set_scheme("file").unwrap();
+        assert_eq!(local.as_str(), "file:///dir/a", "input={input}");
+        assert_eq!(local.host(), None);
+        assert!(local.has_authority());
+    }
+    let mut local_port = Url::parse("http://localhost:8080/dir/a").unwrap();
+    assert_eq!(local_port.set_scheme("file"), Err(()));
+    let mut remote = Url::parse("http://example.com/dir/a").unwrap();
+    remote.set_scheme("file").unwrap();
+    assert_eq!(remote.as_str(), "file://example.com/dir/a");
+
+    let mut ctrl = Url::parse("https://example.com/").unwrap();
+    ctrl.set_username("a\tb\nc\rd").unwrap();
+    assert_eq!(ctrl.username(), "a%09b%0Ac%0Dd");
+    ctrl.set_password(Some("p\tq\nr\rs")).unwrap();
+    assert_eq!(ctrl.password(), Some("p%09q%0Ar%0Ds"));
+    ctrl.path_segments_mut().unwrap().push("s\t1\n2\r3").push(".\t");
+    assert_eq!(ctrl.path(), "/s%091%0A2%0D3/.%09");
+    let mut tab_pw = Url::parse("https://example.com/").unwrap();
+    tab_pw.set_password(Some("\t")).unwrap();
+    assert_eq!(tab_pw.password(), Some("%09"));
+
+    let mut non_special_ctrl = Url::parse("foo://bar/").unwrap();
+    non_special_ctrl.path_segments_mut().unwrap().push("s\t1\n2\r3");
+    assert_eq!(non_special_ctrl.path(), "/s%091%0A2%0D3");
+
+    #[cfg(feature = "std")]
+    {
+        let pipe = Url::from_unix_file_path("/C|/foo").unwrap();
+        assert_eq!(pipe.as_str(), "file:///C%7C/foo");
+        assert_eq!(pipe.to_unix_file_path().unwrap(), "/C|/foo");
+        assert_eq!(Url::from_unix_file_path("/a/b/..").unwrap().as_str(), "file:///a/");
+        assert_eq!(Url::from_unix_file_path("/a/.").unwrap().as_str(), "file:///a/");
+        assert_eq!(Url::from_unix_file_path("/a/..").unwrap().as_str(), "file:///");
+        assert_eq!(Url::from_unix_file_path("/C|/..").unwrap().as_str(), "file:///");
+
+        assert_eq!(
+            Url::from_windows_file_path(r"\\fileserver\share").unwrap().as_str(),
+            "file://fileserver/share"
+        );
+        assert_eq!(
+            Url::from_windows_file_path(r"\\fileserver\share\").unwrap().as_str(),
+            "file://fileserver/share/"
+        );
+        assert_eq!(
+            Url::from_windows_file_path(r"\\fileserver\share\..\other\a.txt")
+                .unwrap()
+                .as_str(),
+            "file://fileserver/share/other/a.txt"
+        );
+        assert_eq!(
+            Url::from_windows_file_path(r"\\fileserver\share\..").unwrap().as_str(),
+            "file://fileserver/share/"
+        );
+        let unc_pipe = Url::from_windows_file_path(r"\\fileserver\C|\a.txt").unwrap();
+        assert_eq!(unc_pipe.as_str(), "file://fileserver/C%7C/a.txt");
+        assert_eq!(unc_pipe.to_windows_file_path().unwrap(), r"\\fileserver\C|\a.txt");
+        assert_eq!(Url::from_windows_file_path(r"C:\..").unwrap().as_str(), "file:///C:/");
+        assert_eq!(Url::from_windows_file_path(r"C:\a\..\b").unwrap().as_str(), "file:///C:/b");
+
+        for bad in [
+            r"\\localhost\share\a.txt",
+            r"\\LOCALHOST\share\a.txt",
+            r"\\?\UNC\localhost\share\a.txt",
+            r"\\?\unc\LOCALHOST\share\a.txt",
+            r"\\[::1]\share\a.txt",
+            r"\\file%73erver\share\a.txt",
+            r"\\%6cocalhost\share\a.txt",
+            r"\\fileserver\",
+            r"\\fileserver\\share\a.txt",
+            r"\\fileserver\.\a.txt",
+            r"\\fileserver\..\a.txt",
+            r"\\fileserver\..",
+            r"\\fileserver\share:ads\a.txt",
+            r"\\fileserver\C:\a.txt",
+            r"\\fileserver\share\file:stream",
+            r"C:\dir\file:stream",
+            r"\\?\C:\dir\file:stream",
+        ] {
+            assert_eq!(Url::from_windows_file_path(bad), Err(()), "bad={bad}");
+        }
+
+        for raw in [
+            "file:///C:/dir/file%3Astream",
+            "file:///C:/dir/file%3astream",
+            "file:///C:/dir/file:stream",
+            "file://fileserver/share/file%3Astream",
+            "file://fileserver/share%3Aads/a",
+        ] {
+            assert_eq!(Url::parse(raw).unwrap().to_windows_file_path(), Err(()), "raw={raw}");
+        }
+    }
+}

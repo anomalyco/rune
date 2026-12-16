@@ -44,6 +44,9 @@ impl Url {
         }
         let mut builder = UrlBuilder::from_url(self);
         builder.scheme = next;
+        if builder.scheme == "file" && builder.host_str == "localhost" {
+            builder.clear_host(true);
+        }
         if builder.port == default_port(&builder.scheme) {
             builder.port = None;
         }
@@ -58,8 +61,7 @@ impl Url {
         }
         let mut builder = UrlBuilder::from_url(self);
         builder.username.clear();
-        let cleaned = strip_tab_and_newline(username);
-        append_percent_encoded(&mut builder.username, cleaned.as_bytes(), USERINFO);
+        append_percent_encoded(&mut builder.username, username.as_bytes(), USERINFO);
         *self = builder.finish().map_err(|_| ())?;
         Ok(())
     }
@@ -72,8 +74,7 @@ impl Url {
         let mut builder = UrlBuilder::from_url(self);
         builder.password.clear();
         if let Some(pw) = password {
-            let cleaned = strip_tab_and_newline(pw);
-            append_percent_encoded(&mut builder.password, cleaned.as_bytes(), USERINFO);
+            append_percent_encoded(&mut builder.password, pw.as_bytes(), USERINFO);
         }
         *self = builder.finish().map_err(|_| ())?;
         Ok(())
@@ -137,7 +138,11 @@ impl Url {
             return;
         }
         let mut builder = UrlBuilder::from_url(self);
-        builder.path = ParsedPath::List(parse_path_override(&builder.scheme, path));
+        builder.path = ParsedPath::List(parse_path_override(
+            &builder.scheme,
+            builder.has_authority,
+            path,
+        ));
         if let Ok(updated) = builder.finish() {
             *self = updated;
         }
@@ -257,8 +262,7 @@ impl PathSegmentsMut<'_> {
     /// yields the same URL, while `%` is percent-encoded to `%25` (so `"%2e%2e"` is appended
     /// literally as `"%252e%252e"`). Special URLs also encode `\\` as `%5C`.
     pub fn push(&mut self, segment: &str) -> &mut Self {
-        let cleaned = strip_tab_and_newline(segment);
-        if matches!(cleaned.as_ref(), "." | "..") {
+        if matches!(segment, "." | "..") {
             return self;
         }
         let set = if is_special_scheme(self.url.scheme()) {
@@ -266,8 +270,8 @@ impl PathSegmentsMut<'_> {
         } else {
             PATH_SEGMENT
         };
-        let mut out = String::with_capacity(cleaned.len());
-        append_percent_encoded(&mut out, cleaned.as_bytes(), set);
+        let mut out = String::with_capacity(segment.len());
+        append_percent_encoded(&mut out, segment.as_bytes(), set);
         self.segments.push(out);
         self.dirty = true;
         self
