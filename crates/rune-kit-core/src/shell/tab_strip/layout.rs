@@ -15,7 +15,7 @@ use super::widths::{
     CacheEpoch, FALLBACK_CONTENT_WIDTH, StripNaturalCache, apply_shrink_ratio, clamp_tab_width, intrinsic_shrink_ratio,
     mean_unpinned_width, scroll_bounds, shrink_intrinsic_bounds,
 };
-use super::band::{band, landing_slot, resolve_rtl_x, wrap_horizontal_scroll, wrap_vertical_scroll};
+use super::band::{band, landing_slot, resolve_rtl_x, vertical_content_height, wrap_horizontal_scroll, wrap_vertical_scroll};
 use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, group, tab};
 use crate::containers::table::ViewportScrollBar;
 use crate::{IconButton, Kit, Spinner};
@@ -779,9 +779,10 @@ impl<'a> TabStripCore<'a> {
         let root = if vertical {
             let list = rune_headless::tab_strip::aria_tab_list(col().key(st.list_key.clone()), self.label, None).w_full().pb(fade).children(tabs);
             let list = match kbd_ctx { Some(ctx) => bind.bind_list_key(list, ctx), None => list };
-            let scroll = col().key(st.scroll_key.clone()).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(fade).child(list);
-            let scroll = wrap_vertical_scroll(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, fade, st.base, bar_style);
-            col().key(self.key).w_full().grow(1.0).min_h(0.0).child(scroll).children(self.trailing).children(dwell_sentinel)
+            let basis = vertical_content_height(&pitches, &room, gap, st.drag.gap().map_or(0.0, |(_, p)| p), fade);
+            let scroll = col().key(st.scroll_key.clone()).w_full().grow(1.0).flex_basis(basis).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(fade).child(list);
+            let scroll = wrap_vertical_scroll(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, fade, st.base, bar_style, basis);
+            col().key(self.key).w_full().grow(1.0).flex_basis(basis).min_h(0.0).child(scroll).children(self.trailing).children(dwell_sentinel)
         } else {
             let list = rune_headless::tab_strip::aria_tab_list(row().key(st.list_key.clone()), self.label, None).gap(gap).center_y().children(tabs);
             let list = match kbd_ctx { Some(ctx) => bind.bind_list_key(list, ctx), None => list };

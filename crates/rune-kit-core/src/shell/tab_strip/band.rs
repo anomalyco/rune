@@ -124,11 +124,27 @@ pub(super) fn landing_slot(
     rune_headless::tab_strip::landing_slot_along(pitches, room, pinned, along)
 }
 
+/// Total vertical extent of a strip's list used as `flex-basis` on the vertical `.grow(1.0)`
+/// wrappers so an unbounded parent (such as an outer scroll container) keeps full content height
+/// instead of collapsing the inner viewport to 0 pt, while a bounded parent still shrinks to fit.
+pub(super) fn vertical_content_height(
+    pitches: &[f32],
+    room: &[f32],
+    gap: f32,
+    incoming: f32,
+    fade: f32,
+) -> f32 {
+    let tabs: f32 = pitches.iter().copied().sum();
+    let extra: f32 = room.iter().copied().sum();
+    let edge_gap = if pitches.iter().any(|&p| p > 0.0) { gap } else { 0.0 };
+    (tabs + extra + incoming - edge_gap + fade).max(0.0)
+}
+
 /// Attaches edge feathering to a vertical tab strip's scroll viewport. When `base` is opaque
 /// (`base.a >= 1.0`), uses stationary top and bottom `linear_gradient` scrims driven by
 /// `on_scroll_offset` `Live<f32>` `live_h_frac` so the strip avoids allocating an offscreen
 /// `Kind::Layer` pass; translucent surfaces fall back to `ScrollFade::feather`.
-pub(super) fn wrap_vertical_scrims(scroll: El, scroll_key: &str, fade: f32, base: Color) -> El {
+pub(super) fn wrap_vertical_scrims(scroll: El, scroll_key: &str, fade: f32, base: Color, content_h: f32) -> El {
     if fade <= 0.0 {
         return scroll;
     }
@@ -166,6 +182,7 @@ pub(super) fn wrap_vertical_scrims(scroll: El, scroll_key: &str, fade: f32, base
         .key([scroll_key, "-scrims"].concat())
         .w_full()
         .grow(1.0)
+        .flex_basis(content_h)
         .min_h(0.0)
         .child(scroll)
         .child(top_scrim)
@@ -179,17 +196,18 @@ pub(super) fn wrap_vertical_scroll(
     fade: f32,
     base: Color,
     bar: Option<crate::ScrollBarStyle>,
+    content_h: f32,
 ) -> El {
     let uses_scrim_wrapper = fade > 0.0 && base.a >= 1.0;
     match (uses_scrim_wrapper, bar) {
         (true, Some(style)) => crate::scroll_bar::attach_in_wrapper(style, scroll_key, scroll, |vp| {
-            wrap_vertical_scrims(vp, scroll_key, fade, base)
+            wrap_vertical_scrims(vp, scroll_key, fade, base, content_h)
         }),
-        (true, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base),
+        (true, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base, content_h),
         (false, Some(style)) => {
-            crate::ScrollBar::scroll_bar_styled(wrap_vertical_scrims(scroll, scroll_key, fade, base), style)
+            crate::ScrollBar::scroll_bar_styled(wrap_vertical_scrims(scroll, scroll_key, fade, base, content_h), style)
         }
-        (false, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base),
+        (false, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base, content_h),
     }
 }
 

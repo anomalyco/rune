@@ -15,7 +15,8 @@ const LONG_RTL: &str = "اقرأ دليل الترحيل الكامل وملاح
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
     rt.settle_all();
-    rt.frame(1.0 / 60.0);
+    // Advance past the default 100 ms hover-exit ease-out tween (not snapped by Commit::Settle).
+    rt.frame(0.15);
     rt.frame(1.0 / 60.0);
 }
 

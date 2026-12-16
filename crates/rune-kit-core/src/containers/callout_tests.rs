@@ -11,8 +11,9 @@ fn by_path<'a>(els: &'a [rune::ElementInfo], suffix: &str) -> &'a rune::ElementI
 #[test]
 fn callout_description_font_style_alias_color_and_wrap_anywhere() {
     const CUSTOM_INK: Color = Color { r: 0.72, g: 0.42, b: 0.88, a: 1.0 };
+    // No `/` or `-` so UAX #14 default `.wrap()` keeps this token on one line while `.wrap_anywhere()` breaks it.
     const LONG_TOKEN: &str =
-        "https://releases.example.com/builds/2026/12/callout-wrap-anywhere-long-unbroken-token";
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855e3b0c44298fc1c149afbf4c8996fb924";
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let k = Kit::neutral(true);

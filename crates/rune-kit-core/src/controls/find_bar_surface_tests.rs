@@ -19,6 +19,13 @@ fn has_path(els: &[rune::runtime::ElementInfo], suffix: &str) -> bool {
     els.iter().any(|e| e.path == suffix || e.path.ends_with(&format!("/{suffix}")))
 }
 
+fn color_close(a: Color, b: Color) -> bool {
+    (a.r - b.r).abs() < 1e-5
+        && (a.g - b.g).abs() < 1e-5
+        && (a.b - b.b).abs() < 1e-5
+        && (a.a - b.a).abs() < 1e-5
+}
+
 fn rect_inside(inner: [f32; 4], outer: [f32; 4]) -> bool {
     inner[2] > 0.0
         && inner[3] > 0.0
@@ -258,7 +265,12 @@ fn close_variant_skin_and_skin_with_override_only_close_button() {
     let hovered = rt.elements();
     let close_hover = find_path(&hovered, "variant-bar/close");
     assert_eq!(close_hover.hover, 1.0);
-    assert_eq!(close_hover.effective_fill, Some(k.c.danger.bg));
+    assert!(
+        close_hover.effective_fill.is_some_and(|c| color_close(c, k.c.danger.bg)),
+        "expected {:?}, got {:?}",
+        k.c.danger.bg,
+        close_hover.effective_fill,
+    );
     assert_eq!(find_path(&hovered, "variant-bar/close/icon").text_color, Some(k.c.danger.fg));
     assert_eq!(find_path(&hovered, "variant-bar/prev/icon").text_color, Some(k.c.icon_muted));
 
@@ -339,9 +351,10 @@ fn status_placement_inside_input_plain_boxed_a11y_and_colors() {
     }
 
     // Zero matches uses danger.fg; forced colors overrides to text_base.
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.active = None;
         s.total = 0;
+        tx.instant();
     });
     rt.frame(0.0);
     let els = rt.elements();
@@ -355,7 +368,10 @@ fn status_placement_inside_input_plain_boxed_a11y_and_colors() {
         assert_eq!(status_a11y["name"], "No matches");
     }
 
-    rt.update(|s, _| s.forced = Some(Color { r: 1.0, g: 1.0, b: 0.0, a: 1.0 }));
+    rt.update(|s, tx| {
+        s.forced = Some(Color { r: 1.0, g: 1.0, b: 0.0, a: 1.0 });
+        tx.instant();
+    });
     rt.frame(0.0);
     let els = rt.elements();
     for id in ["plain", "boxed"] {
@@ -446,10 +462,11 @@ fn status_placement_inside_input_order_path_stability_and_click_focus() {
     assert!(find_path(&rt.elements(), "find/query/value/input").focused);
 
     // Clearing the query (status -> None) and retyping (status -> Some) keeps clear's exact path.
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.query.replace_text("");
         s.active = None;
         s.total = 0;
+        tx.instant();
     });
     rt.frame(0.0);
     let empty_els = rt.elements();

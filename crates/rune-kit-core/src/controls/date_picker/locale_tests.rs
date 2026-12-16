@@ -103,6 +103,6 @@ fn kit_date_and_time_controls_honor_locale_and_explicit_precedence() {
     assert_eq!(find_a11y(&tree, "df-day").unwrap()["value"], "9");
     assert_eq!(find_a11y(&tree, "df-month").unwrap()["value"], "3");
     assert_eq!(find_a11y(&tree, "dfc-month").unwrap()["value"], "3");
-    assert_eq!(find_a11y(&tree, "pk-de-wd-0").unwrap()["label"], "Monday");
-    assert_eq!(find_a11y(&tree, "pk-ov-wd-0").unwrap()["label"], "Friday");
+    assert_eq!(find_a11y(&tree, "pk-de-wd-0").unwrap()["name"], "Monday");
+    assert_eq!(find_a11y(&tree, "pk-ov-wd-0").unwrap()["name"], "Friday");
 }
