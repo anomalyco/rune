@@ -1,0 +1,439 @@
+//! Inline scanners for backticks, autolinks, raw HTML, bare URLs, and optional math.
+//!
+//! All scanners pair with [`FailCache`] and [`BacktickIndex`] to guarantee linear-time
+//! behavior on adversarial inputs lacking closing delimiters.
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+use crate::blocks::html::{TagScan, find_bytes, scan_close_tag, scan_open_tag_cached};
+use crate::event::LinkType;
+use crate::util::is_ascii_ws;
+
+/// Monotonic failure watermarks preventing repeated scans to EOF when a closer is absent.
+#[derive(Default)]
+pub(super) struct FailCache {
+    pub(super) no_angle_close: usize,
+    pub(super) no_comment_close: usize,
+    pub(super) no_pi_close: usize,
+    pub(super) no_cdata_close: usize,
+    pub(super) no_single_quote: usize,
+    pub(super) no_double_quote: usize,
+    pub(super) no_single_dollar: usize,
+    pub(super) no_double_dollar: usize,
+    pub(super) no_close_paren: usize,
+    pub(super) no_close_bracket: usize,
+}
+
+/// Lazily populated index mapping each backtick-run length to its sorted `(start, end)`
+/// offsets in the current inline buffer, avoiding quadratic scans for mismatched runs.
+#[derive(Default)]
+pub(super) struct BacktickIndex {
+    built: bool,
+    runs: BTreeMap<usize, (usize, Vec<(usize, usize)>)>,
+}
+
+impl BacktickIndex {
+    pub(super) fn find_close(
+        &mut self,
+        bytes: &[u8],
+        open_end: usize,
+        len: usize,
+    ) -> Option<(usize, usize)> {
+        if !self.built {
+            self.built = true;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    let start = i;
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
+                    let run_len = i - start;
+                    self.runs
+                        .entry(run_len)
+                        .or_insert_with(|| (0, Vec::new()))
+                        .1
+                        .push((start, i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let (cursor, list) = self.runs.get_mut(&len)?;
+        while *cursor < list.len() && list[*cursor].0 < open_end {
+            *cursor += 1;
+        }
+        list.get(*cursor).copied()
+    }
+}
+
+/// Scans a CommonMark §6.5 URI or email autolink starting at `buf[start] == '<'`.
+/// Returns `(link_type, inner_start, inner_end, total_end)`.
+pub(super) fn scan_autolink(
+    buf: &str,
+    start: usize,
+    cache: &mut FailCache,
+) -> Option<(LinkType, usize, usize, usize)> {
+    let bytes = buf.as_bytes();
+    if start < cache.no_angle_close || bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let inner_start = start + 1;
+    let mut i = inner_start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'>' {
+            break;
+        }
+        if b <= 0x20 || b == 0x7F || b == b'<' {
+            return None;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() {
+        cache.no_angle_close = bytes.len();
+        return None;
+    }
+    let inner = &bytes[inner_start..i];
+    if is_uri_autolink(inner) {
+        return Some((LinkType::Autolink, inner_start, i, i + 1));
+    }
+    if is_email_autolink(inner) {
+        return Some((LinkType::Email, inner_start, i, i + 1));
+    }
+    None
+}
+
+fn is_uri_autolink(inner: &[u8]) -> bool {
+    let Some(colon) = inner.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    if colon < 2 || colon > 32 || !inner[0].is_ascii_alphabetic() {
+        return false;
+    }
+    inner[1..colon]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+}
+
+fn is_email_autolink(inner: &[u8]) -> bool {
+    let Some(at) = inner.iter().position(|&b| b == b'@') else {
+        return false;
+    };
+    if at == 0 || at + 1 >= inner.len() {
+        return false;
+    }
+    let local = &inner[..at];
+    let domain = &inner[at + 1..];
+    if !local.iter().all(|&b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'!'
+                    | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'/'
+                    | b'='
+                    | b'?'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'{'
+                    | b'|'
+                    | b'}'
+                    | b'~'
+                    | b'-'
+            )
+    }) {
+        return false;
+    }
+    for label in domain.split(|&b| b == b'.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label[0] == b'-'
+            || label[label.len() - 1] == b'-'
+            || !label
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Scans a CommonMark §6.6 raw inline HTML construct starting at `buf[start] == '<'`.
+/// Returns the exclusive end offset in `buf`.
+pub(super) fn scan_inline_html(buf: &str, start: usize, cache: &mut FailCache) -> Option<usize> {
+    let bytes = buf.as_bytes();
+    if start < cache.no_angle_close || bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let rest = &bytes[start..];
+    if rest.starts_with(b"<!--") {
+        // CommonMark 0.31 allows `<!-->` and `<!--->`.
+        if rest.starts_with(b"<!-->") {
+            return Some(start + 5);
+        }
+        if rest.starts_with(b"<!--->") {
+            return Some(start + 6);
+        }
+        if start < cache.no_comment_close {
+            return None;
+        }
+        let body_start = start + 4;
+        let Some(rel) = find_bytes(&bytes[body_start..], b"--") else {
+            cache.no_comment_close = bytes.len();
+            return None;
+        };
+        let dash = body_start + rel;
+        if bytes.get(dash + 2) != Some(&b'>') {
+            // Any later `<!--` whose body starts at or before `dash` hits this same
+            // disallowed `--` (or an earlier one), so advance the watermark.
+            cache.no_comment_close = cache.no_comment_close.max(dash.saturating_sub(3));
+            return None;
+        }
+        return Some(dash + 3);
+    }
+    if rest.starts_with(b"<?") {
+        if start < cache.no_pi_close {
+            return None;
+        }
+        let Some(rel) = find_bytes(&rest[2..], b"?>") else {
+            cache.no_pi_close = bytes.len();
+            return None;
+        };
+        return Some(start + 2 + rel + 2);
+    }
+    if rest.starts_with(b"<![CDATA[") {
+        if start < cache.no_cdata_close {
+            return None;
+        }
+        let Some(rel) = find_bytes(&rest[9..], b"]]>") else {
+            cache.no_cdata_close = bytes.len();
+            return None;
+        };
+        return Some(start + 9 + rel + 3);
+    }
+    if rest.len() >= 3 && rest[1] == b'!' && rest[2].is_ascii_alphabetic() {
+        let Some(rel) = rest[2..].iter().position(|&b| b == b'>') else {
+            cache.no_angle_close = bytes.len();
+            return None;
+        };
+        return Some(start + 2 + rel + 1);
+    }
+    if rest.starts_with(b"</") {
+        return scan_close_tag(rest).map(|len| start + len);
+    }
+    match scan_open_tag_cached(
+        rest,
+        start < cache.no_single_quote,
+        start < cache.no_double_quote,
+    ) {
+        TagScan::Matched(len) => Some(start + len),
+        TagScan::NoMatch => None,
+        TagScan::EofAngle => {
+            cache.no_angle_close = bytes.len();
+            None
+        }
+        TagScan::EofSingleQuote => {
+            cache.no_single_quote = bytes.len();
+            None
+        }
+        TagScan::EofDoubleQuote => {
+            cache.no_double_quote = bytes.len();
+            None
+        }
+    }
+}
+
+/// Scans a GFM §6.9 bare URL (`http://`, `https://`, or `www.`) at `start` within
+/// `slice[..end]`. Returns `(url_end, prepend_http)`.
+///
+/// Updates `last_scan_end` with the end of the inspected whitespace/`<`-delimited token
+/// once a scheme or `www.` prefix matches, keeping repeated invalid tokens `O(n)`.
+pub(super) fn scan_bare_url(
+    slice: &str,
+    start: usize,
+    end: usize,
+    last_scan_end: &mut usize,
+) -> Option<(usize, bool)> {
+    if start < *last_scan_end {
+        return None;
+    }
+    let bytes = slice.as_bytes();
+    if start > 0 {
+        let prev = bytes[start - 1];
+        if !is_ascii_ws(prev) && !matches!(prev, b'(' | b'*' | b'_' | b'~' | b'[') {
+            return None;
+        }
+    }
+    let rest = &bytes[start..end];
+    let (prefix_len, prepend_http) = if rest.len() > 8
+        && rest[..8].eq_ignore_ascii_case(b"https://")
+    {
+        (8, false)
+    } else if rest.len() > 7 && rest[..7].eq_ignore_ascii_case(b"http://") {
+        (7, false)
+    } else if rest.len() > 4 && rest[..4].eq_ignore_ascii_case(b"www.") {
+        (4, true)
+    } else {
+        return None;
+    };
+    let host_start = start + prefix_len;
+    let mut i = host_start;
+    while i < end && !is_ascii_ws(bytes[i]) && bytes[i] != b'<' {
+        i += 1;
+    }
+    *last_scan_end = i;
+    if i == host_start {
+        return None;
+    }
+    let url_end = trim_url_tail(bytes, start, i);
+    if url_end <= host_start {
+        return None;
+    }
+    // Validate the domain portion (up to the first `/`, `?`, `#`, or `:`).
+    let mut dom_end = host_start;
+    while dom_end < url_end && !matches!(bytes[dom_end], b'/' | b'?' | b'#' | b':') {
+        dom_end += 1;
+    }
+    if !is_valid_gfm_domain(&bytes[host_start..dom_end]) {
+        return None;
+    }
+    Some((url_end, prepend_http))
+}
+
+fn trim_url_tail(bytes: &[u8], start: usize, mut end: usize) -> usize {
+    let mut paren_counts: Option<(usize, usize)> = None;
+    loop {
+        if end <= start {
+            return end;
+        }
+        match bytes[end - 1] {
+            b'?' | b'!' | b'.' | b',' | b':' | b'*' | b'_' | b'~' => end -= 1,
+            b')' => {
+                let (opens, closes) = paren_counts.get_or_insert_with(|| {
+                    let mut o = 0usize;
+                    let mut c = 0usize;
+                    for &b in &bytes[start..end] {
+                        if b == b'(' {
+                            o += 1;
+                        } else if b == b')' {
+                            c += 1;
+                        }
+                    }
+                    (o, c)
+                });
+                if *closes > *opens {
+                    *closes -= 1;
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            b';' => {
+                let mut k = end - 1;
+                while k > start && bytes[k - 1].is_ascii_alphanumeric() {
+                    k -= 1;
+                }
+                if k > start && k < end - 1 && bytes[k - 1] == b'&' {
+                    end = k - 1;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    end
+}
+
+fn is_valid_gfm_domain(domain: &[u8]) -> bool {
+    if domain.is_empty() || domain[0] == b'.' || domain[domain.len() - 1] == b'.' {
+        return false;
+    }
+    let mut seg_count = 0usize;
+    let mut last_two_underscore = [false; 2];
+    for seg in domain.split(|&b| b == b'.') {
+        if seg.is_empty() {
+            return false;
+        }
+        let mut has_underscore = false;
+        for &b in seg {
+            if b == b'_' {
+                has_underscore = true;
+            } else if !b.is_ascii_alphanumeric() && b != b'-' && b < 0x80 {
+                return false;
+            }
+        }
+        last_two_underscore[0] = last_two_underscore[1];
+        last_two_underscore[1] = has_underscore;
+        seg_count += 1;
+    }
+    seg_count >= 2 && !last_two_underscore[0] && !last_two_underscore[1]
+}
+
+/// Scans `$...$` (inline) or `$$...$$` (display) math when [`crate::Options::ENABLE_MATH`]
+/// is enabled. Returns `(is_display, inner_start, inner_end, total_end)`.
+pub(super) fn scan_math(
+    buf: &str,
+    start: usize,
+    end: usize,
+    cache: &mut FailCache,
+) -> Option<(bool, usize, usize, usize)> {
+    let bytes = buf.as_bytes();
+    if start >= end || bytes[start] != b'$' {
+        return None;
+    }
+    if start + 1 < end && bytes[start + 1] == b'$' {
+        if start < cache.no_double_dollar || start + 2 >= end {
+            return None;
+        }
+        if bytes[start + 2] == b'$' {
+            return (start + 3 < end && bytes[start + 3] == b'$')
+                .then_some((true, start + 2, start + 2, start + 4));
+        }
+        let mut i = start + 2;
+        while i + 1 < end {
+            if bytes[i] == b'\\' {
+                i += if i + 1 < end && bytes[i + 1].is_ascii() { 2 } else { 1 };
+                continue;
+            }
+            if bytes[i] == b'$' && bytes[i + 1] == b'$' {
+                return Some((true, start + 2, i, i + 2));
+            }
+            i += 1;
+        }
+        cache.no_double_dollar = end;
+        return None;
+    }
+    if start < cache.no_single_dollar || start + 1 >= end {
+        return None;
+    }
+    if is_ascii_ws(bytes[start + 1]) {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < end {
+        if bytes[i] == b'\\' {
+            i += if i + 1 < end && bytes[i + 1].is_ascii() { 2 } else { 1 };
+            continue;
+        }
+        if bytes[i] == b'$' {
+            if is_ascii_ws(bytes[i - 1]) {
+                return None;
+            }
+            return Some((false, start + 1, i, i + 1));
+        }
+        i += 1;
+    }
+    cache.no_single_dollar = end;
+    None
+}
