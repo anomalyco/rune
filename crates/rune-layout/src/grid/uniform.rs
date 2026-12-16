@@ -115,8 +115,8 @@ pub(super) fn try_enter_uniform_grid(
     let tracks_h = rows as f32 * row_h + sum_axis_gaps(gap_h, rows);
     let min_sz = st.min_size().maybe_resolve(inputs.parent_size);
     let max_sz = st.max_size().maybe_resolve(inputs.parent_size);
-    let outer_w = known.width.unwrap_or(tracks_w + inset_sum.width).maybe_clamp(min_sz.width, max_sz.width).max(inset_sum.width);
-    let outer_h = known.height.unwrap_or(tracks_h + inset_sum.height).maybe_clamp(min_sz.height, max_sz.height).max(inset_sum.height);
+    let outer_w = super::resolve_outer_axis(known.width, tracks_w, inset_sum.width, min_sz.width, max_sz.width);
+    let outer_h = super::resolve_outer_axis(known.height, tracks_h, inset_sum.height, min_sz.height, max_sz.height);
     let node_key = node.0 as u64;
     let align_content = st.align_content();
     let justify_content = st.justify_content();

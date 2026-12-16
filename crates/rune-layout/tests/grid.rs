@@ -830,6 +830,42 @@ fn grid_fr_tracks_handle_non_finite_constraints_and_min_gt_max() {
     for &c in &kids {
         assert_box_finite(st_ff.box_layout(c));
     }
+
+    // Uniform fixed-track grid fast path sanitizes non-finite min/max constraints and keeps min > max.
+    for (min_w, max_w) in [
+        (Some(f32::INFINITY), None),
+        (Some(f32::INFINITY), Some(180.0)),
+        (Some(f32::NAN), Some(180.0)),
+        (Some(300.0), Some(180.0)),
+        (Some(300.0), Some(f32::NAN)),
+    ] {
+        let mut st_u = LayoutStore::new();
+        st_u.begin_commit();
+        let m0 = st_u.begin_children();
+        let (u0, _) = st_u.sync_node(2, 1, LayoutStyle::rune_base(FlexDirection::Row), None, false, m0, false);
+        let m1 = st_u.begin_children();
+        let (u1, _) = st_u.sync_node(3, 2, LayoutStyle::rune_base(FlexDirection::Row), None, false, m1, false);
+        let rm = st_u.begin_children();
+        st_u.push_child(u0);
+        st_u.push_child(u1);
+        let mut ug = LayoutStyle::rune_base(FlexDirection::Row);
+        if let Some(mn) = min_w { ug.set_min_width(length(mn)); }
+        if let Some(mx) = max_w { ug.set_max_width(length(mx)); }
+        ug.set_justify_content(JustifyContent::CENTER);
+        ug.set_grid_columns(&[(100.0, 0.0), (100.0, 0.0)]);
+        ug.set_grid_auto_rows(&[GridTrack::fixed(40.0)]);
+        let (ur, _) = st_u.sync_node(1, 0, ug, None, false, rm, false);
+        st_u.finish_flatten();
+        st_u.compute_layout(ur, Size::MAX_CONTENT, def_leaf);
+        assert_box_finite(st_u.box_layout(ur));
+        assert_box_finite(st_u.box_layout(u0));
+        assert_box_finite(st_u.box_layout(u1));
+        if min_w == Some(f32::INFINITY) && max_w.is_none() {
+            approx(st_u.box_layout(ur).w, 200.0);
+        } else if min_w == Some(300.0) {
+            approx(st_u.box_layout(ur).w, 300.0);
+        }
+    }
 }
 
 #[test]
