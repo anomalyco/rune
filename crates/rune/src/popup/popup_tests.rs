@@ -3,7 +3,8 @@ use std::rc::Rc;
 
 use super::host::BackendEvent;
 use super::{
-    CommitOrigin, DismissPhase, MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH, MAX_POPUPS_PER_HOST,
+    CommitOrigin, DismissPhase, MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH,
+    MAX_POPUP_SHADOW_INSETS, MAX_POPUPS_PER_HOST,
     PopupAnchorEdge, PopupAnchorRect, PopupConstraintAdjustment, PopupDismissReason, PopupEffect,
     PopupEvent, PopupFallbackReason, PopupGrabPolicy, PopupGravity, PopupHost, PopupId,
     PopupInputKind, PopupNotification, PopupOutcome, PopupParent, PopupPlacement, PopupSerial,
@@ -748,6 +749,102 @@ fn pointer_cancel_clears_runtime_capture_without_activating_button() {
     push(btn(14, false));
     let _ = host.poll_events();
     assert_eq!(host.drain_actions(), vec![PopupAction::new(id, "run")]);
+}
+
+#[test]
+fn popup_spec_native_shadow_and_shadow_insets_defaults_clamping_and_round_trip() {
+    let default_spec = PopupSpec::new(sample_placement());
+    assert!(default_spec.has_native_shadow());
+    assert_eq!(default_spec.get_shadow_insets(), 0.0);
+
+    let custom = PopupSpec::new(sample_placement())
+        .native_shadow(false)
+        .shadow_insets(18.5);
+    assert!(!custom.has_native_shadow());
+    assert_eq!(custom.get_shadow_insets(), 18.5);
+
+    // Non-finite and non-positive values clamp to 0.0; values above MAX clamp to MAX.
+    for zeroed in [
+        0.0_f32,
+        -0.0,
+        -12.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        let spec = PopupSpec::new(sample_placement()).shadow_insets(zeroed);
+        assert_eq!(spec.get_shadow_insets(), 0.0, "input={zeroed:?}");
+    }
+    let capped = PopupSpec::new(sample_placement()).shadow_insets(MAX_POPUP_SHADOW_INSETS + 50.0);
+    assert_eq!(capped.get_shadow_insets(), MAX_POPUP_SHADOW_INSETS);
+}
+
+#[test]
+fn host_threads_native_shadow_and_syncs_content_viewport_to_effective_shadow_insets() {
+    let (mut host, shared) = host_with_mock();
+    shared.borrow_mut().needs_runtime = true;
+
+    let observed_translucent = Rc::new(RefCell::new(None));
+    let observed_ref = Rc::clone(&observed_translucent);
+    let spec = PopupSpec::new(sample_placement())
+        .passive(true)
+        .native_shadow(false)
+        .shadow_insets(16.0);
+    let h = host
+        .open_with(&spec, move |rect, _| {
+            *observed_ref.borrow_mut() = Some(rect);
+            crate::el().w(rect.width()).h(rect.height())
+        })
+        .into_handle()
+        .expect("translucent popup");
+
+    assert!(host.popup_supports_transparency(h.id()));
+    assert_eq!(host.effective_shadow_insets(h.id()), 16.0);
+    assert!(shared.borrow().ops.iter().any(|op| {
+        matches!(
+            op,
+            MockOp::Open {
+                id,
+                passive: true,
+                native_shadow: false,
+                shadow_insets,
+                ..
+            } if *id == h.id() && (*shadow_insets - 16.0).abs() <= f32::EPSILON
+        )
+    }));
+
+    // Configured rect stays strictly the logical card bounds; PopupContent receives the expanded
+    // surface rect (logical + 2*bleed) so client-drawn .padding(bleed) + .elevate() renders cleanly.
+    let logical = PopupAnchorRect::new(40.0, 56.0, 180.0, 120.0);
+    map_popup(&mut host, &shared, h.id(), logical, 1);
+    assert_eq!(host.configured_rect(h.id()), Some(logical));
+    assert_eq!(
+        *observed_translucent.borrow(),
+        Some(PopupAnchorRect::new(24.0, 40.0, 212.0, 152.0))
+    );
+
+    // On an opaque WSI fallback, transparency is false, effective insets clamp to 0.0, and
+    // PopupContent stays at the exact logical card size with zero black border padding.
+    shared.borrow_mut().supports_transparency = false;
+    let observed_opaque = Rc::new(RefCell::new(None));
+    let observed_opaque_ref = Rc::clone(&observed_opaque);
+    let h_opaque = host
+        .open_with(&spec, move |rect, _| {
+            *observed_opaque_ref.borrow_mut() = Some(rect);
+            crate::el().w(rect.width()).h(rect.height())
+        })
+        .into_handle()
+        .expect("opaque popup");
+    assert!(!host.popup_supports_transparency(h_opaque.id()));
+    assert_eq!(host.effective_shadow_insets(h_opaque.id()), 0.0);
+    map_popup(&mut host, &shared, h_opaque.id(), logical, 2);
+    assert_eq!(host.configured_rect(h_opaque.id()), Some(logical));
+    assert_eq!(*observed_opaque.borrow(), Some(logical));
+
+    // Dismissed popups report no transparency and 0.0 effective insets.
+    host.dismiss(h.id(), PopupDismissReason::Programmatic);
+    assert!(!host.popup_supports_transparency(h.id()));
+    assert_eq!(host.effective_shadow_insets(h.id()), 0.0);
 }
 
 #[path = "host_input_tests.rs"]

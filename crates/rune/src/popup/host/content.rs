@@ -389,10 +389,7 @@ impl PopupHost {
             return false;
         };
         let scale = entry.effective_scale(default_scale);
-        let size = entry
-            .state
-            .rect()
-            .map_or(entry.initial_size, |r| (r.width(), r.height()));
+        let size = entry.surface_size();
         let slot = entry.content.get_or_insert_with(|| {
             Box::new(PopupContent::new_context(sender, size, scale, dark, srgb))
         });
@@ -423,10 +420,7 @@ impl PopupHost {
         let default_scale = self.scale_factor;
         if let Some(entry) = self.entries.get_mut(&id) {
             let scale = entry.effective_scale(default_scale);
-            let size = entry
-                .state
-                .rect()
-                .map_or(entry.initial_size, |r| (r.width(), r.height()));
+            let size = entry.surface_size();
             entry.content = Some(Box::new(PopupContent::new_context(
                 sender, size, scale, dark, srgb,
             )));
@@ -520,10 +514,7 @@ impl PopupHost {
             let default_scale = self.scale_factor;
             if let Some(entry) = self.entries.get_mut(&id) {
                 let scale = entry.effective_scale(default_scale);
-                let size = entry
-                    .state
-                    .rect()
-                    .map_or(entry.initial_size, |r| (r.width(), r.height()));
+                let size = entry.surface_size();
                 entry.content = Some(Box::new(PopupContent::new_stateful(
                     state, view, size, scale, dark, srgb,
                 )));

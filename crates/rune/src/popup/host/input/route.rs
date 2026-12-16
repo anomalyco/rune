@@ -16,7 +16,7 @@ impl PopupHost {
         if !entry.state.is_mapped() {
             return None;
         }
-        let rect = entry.state.rect()?;
+        let rect = entry.surface_rect(entry.state.rect()?);
         Some((rect, entry.effective_scale(self.scale_factor)))
     }
 

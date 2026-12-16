@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use rune_core::fx::FxHashSet;
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::WindowHandle;
 use crate::runtime::RuntimeCore;
@@ -23,6 +23,8 @@ pub(super) enum MockOp {
         scale: f32,
         grab: Option<(u32, u32)>,
         passive: bool,
+        native_shadow: bool,
+        shadow_insets: f32,
     },
     CommitConfigured {
         id: PopupId,
@@ -58,6 +60,8 @@ pub(super) enum MockOp {
 #[derive(Default)]
 pub(super) struct MockShared {
     pub(super) supported: bool,
+    pub(super) supports_transparency: bool,
+    pub(super) effective_insets: FxHashMap<PopupId, f32>,
     pub(super) needs_runtime: bool,
     pub(super) ops: Vec<MockOp>,
     pub(super) destroyed: Vec<PopupId>,
@@ -94,6 +98,7 @@ impl MockBackend {
     pub(super) fn create() -> (Box<dyn PopupBackend>, Rc<RefCell<MockShared>>) {
         let shared = Rc::new(RefCell::new(MockShared {
             supported: true,
+            supports_transparency: true,
             ..Default::default()
         }));
         (
@@ -151,10 +156,18 @@ impl PopupBackend for MockBackend {
             scale: req.scale_factor,
             grab: req.grab,
             passive: req.passive,
+            native_shadow: req.native_shadow,
+            shadow_insets: req.shadow_insets,
         });
         if let Some(err) = s.force_open_error {
             return Err(err);
         }
+        let eff = if s.supports_transparency {
+            super::super::sanitize_shadow_insets(req.shadow_insets)
+        } else {
+            0.0
+        };
+        s.effective_insets.insert(req.id, eff);
         if req.grab.is_some() {
             s.serial_guard_held = true;
         }
@@ -279,9 +292,22 @@ impl PopupBackend for MockBackend {
         let s = self.shared.borrow();
         s.frame_pending.contains(&id) || s.defer_for_frame_cb
     }
+    fn supports_transparency(&self, id: PopupId) -> bool {
+        let s = self.shared.borrow();
+        s.supports_transparency && s.effective_insets.contains_key(&id)
+    }
+    fn effective_shadow_insets(&self, id: PopupId) -> f32 {
+        self.shared
+            .borrow()
+            .effective_insets
+            .get(&id)
+            .copied()
+            .unwrap_or(0.0)
+    }
     fn destroy(&mut self, id: PopupId) {
         let mut s = self.shared.borrow_mut();
         s.frame_pending.remove(&id);
+        s.effective_insets.remove(&id);
         s.ops.push(MockOp::SurfaceDropped(id));
         s.ops.push(MockOp::Destroy(id));
         s.destroyed.push(id);
@@ -290,7 +316,9 @@ impl PopupBackend for MockBackend {
         self.shared.borrow_mut().pending_events.drain(..).collect()
     }
     fn shutdown(&mut self) {
-        self.shared.borrow_mut().ops.push(MockOp::Shutdown);
+        let mut s = self.shared.borrow_mut();
+        s.effective_insets.clear();
+        s.ops.push(MockOp::Shutdown);
     }
 }
 

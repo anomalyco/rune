@@ -10,7 +10,10 @@ pub(crate) use crate::popup::desktop_geometry::{
     ResolvedDesktopPopup as ResolvedWin32Popup, anchor_probe_point as anchor_probe_screen_point,
     physical_to_logical as physical_client_to_logical,
 };
-use crate::popup::desktop_geometry::{rescale_desktop_popup_rect, resolve_desktop_popup_geometry};
+use crate::popup::desktop_geometry::{
+    expand_physical_rect_for_shadow, rescale_desktop_popup_rect, resolve_desktop_popup_geometry,
+    shadow_bleed_px,
+};
 use crate::popup::{PopupAnchorRect, PopupPlacement, sanitize_scale_factor};
 
 /// Standard Windows 100% DPI baseline (`USER_DEFAULT_SCREEN_DPI`).
@@ -62,6 +65,69 @@ pub(crate) fn rescale_popup_rect(
         new_scale,
         max_texture_dim.max(1),
     )
+}
+
+/// Solves `placement` on logical card bounds inside `work_area`, then expands `physical_rect`
+/// outward by `effective_bleed` logical points on all four sides (pass `0.0` on opaque fallbacks
+/// so padding never renders an opaque border).
+pub(crate) fn resolve_popup_geometry_with_shadow(
+    placement: &PopupPlacement,
+    parent_client_origin: (i32, i32),
+    work_area: MonitorWorkArea,
+    scale_factor: f32,
+    max_texture_dim: u32,
+    effective_bleed: f32,
+) -> ResolvedWin32Popup {
+    let mut resolved = resolve_popup_geometry(
+        placement,
+        parent_client_origin,
+        work_area,
+        scale_factor,
+        max_texture_dim,
+    );
+    resolved.physical_rect = expand_physical_rect_for_shadow(
+        resolved.physical_rect,
+        effective_bleed,
+        resolved.scale_factor,
+        max_texture_dim.max(1),
+    );
+    resolved
+}
+
+/// Rescales a popup across a DPI change while keeping its logical card aligned and re-applying
+/// symmetric `effective_bleed` at `new_scale`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rescale_popup_rect_with_shadow(
+    current_surface_origin: (i32, i32),
+    parent_client_origin: (i32, i32),
+    logical_size: (f32, f32),
+    work_area: MonitorWorkArea,
+    old_scale: f32,
+    new_scale: f32,
+    max_texture_dim: u32,
+    effective_bleed: f32,
+) -> (PhysicalRect, PopupAnchorRect) {
+    let old_pad = shadow_bleed_px(effective_bleed, old_scale) as i32;
+    let card_origin = (
+        current_surface_origin.0.saturating_add(old_pad),
+        current_surface_origin.1.saturating_add(old_pad),
+    );
+    let (card_phys, logical_rect) = rescale_popup_rect(
+        card_origin,
+        parent_client_origin,
+        logical_size,
+        work_area,
+        new_scale,
+        max_texture_dim,
+    );
+    let surface_phys = expand_physical_rect_for_shadow(
+        card_phys,
+        effective_bleed,
+        new_scale,
+        max_texture_dim.max(1),
+    );
+    (surface_phys, logical_rect)
 }
 
 #[cfg(test)]

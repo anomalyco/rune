@@ -163,6 +163,7 @@ impl PopupBackend for WaylandBackend {
             req.scale_factor,
             grab,
             req.passive,
+            req.shadow_insets,
         )?;
         self.display_ptr = Some(opened.display_ptr);
         Ok(opened.grab_attached)
@@ -246,6 +247,21 @@ impl PopupBackend for WaylandBackend {
             return false;
         };
         crate::platform::wayland::popup::wire::is_frame_pending(ptr, self.key(id))
+    }
+
+    fn supports_transparency(&self, id: PopupId) -> bool {
+        let Some(ptr) = self.display_ptr else {
+            return false;
+        };
+        crate::platform::wayland::popup::wire::effective_shadow_insets(ptr, self.key(id)).is_some()
+    }
+
+    fn effective_shadow_insets(&self, id: PopupId) -> f32 {
+        let Some(ptr) = self.display_ptr else {
+            return 0.0;
+        };
+        crate::platform::wayland::popup::wire::effective_shadow_insets(ptr, self.key(id))
+            .unwrap_or(0.0)
     }
 
     fn destroy(&mut self, id: PopupId) {

@@ -83,3 +83,37 @@ fn fractional_hidpi_scale_clamps_without_edge_spillover_and_validates_inputs() {
     );
     assert_eq!(physical_to_logical(150, 75, 1.5), (100.0, 50.0));
 }
+
+#[test]
+fn x11_shadow_insets_expand_only_on_32bit_argb_and_clamp_to_zero_on_24bit_opaque() {
+    let work = X11WorkArea::new(0, 32, 1920, 1040);
+    // Anchor positioned so logical card fits above bottom work-area edge without flipping,
+    // verifying shadow_insets does not shift flip threshold.
+    let anchor = PopupAnchorRect::new(100.0, 880.0, 120.0, 32.0);
+    let placement = PopupPlacement::below(anchor, (200.0, 120.0), 4.0);
+
+    let base = resolve_x11_popup_geometry(&placement, (0, 0), work, 1.0, 8192).expect("base");
+    let (argb, argb_bleed) =
+        resolve_x11_popup_geometry_with_shadow(&placement, (0, 0), work, 1.0, 8192, 16.0, true)
+            .expect("32-bit ARGB");
+    let (opaque, opaque_bleed) =
+        resolve_x11_popup_geometry_with_shadow(&placement, (0, 0), work, 1.0, 8192, 16.0, false)
+            .expect("24-bit opaque");
+
+    assert!(!base.flipped_y && !argb.flipped_y && !opaque.flipped_y);
+    assert_eq!(argb_bleed, 16.0);
+    assert_eq!(argb.logical_rect, base.logical_rect);
+    assert_eq!(
+        argb.physical_rect,
+        X11Rect::new(
+            base.physical_rect.x - 16,
+            base.physical_rect.y - 16,
+            base.physical_rect.width + 32,
+            base.physical_rect.height + 32,
+        )
+    );
+
+    assert_eq!(opaque_bleed, 0.0);
+    assert_eq!(opaque.logical_rect, base.logical_rect);
+    assert_eq!(opaque.physical_rect, base.physical_rect);
+}

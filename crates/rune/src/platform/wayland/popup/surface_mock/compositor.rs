@@ -309,6 +309,8 @@ pub(in super::super) fn spawn_compositor(
                     3 if payload.len() >= 16 => {
                         emit(WireOp::WindowGeometry {
                             xdg_surface: sender,
+                            x: i32_at(&payload, 0),
+                            y: i32_at(&payload, 4),
                             w: i32_at(&payload, 8),
                             h: i32_at(&payload, 12),
                         });

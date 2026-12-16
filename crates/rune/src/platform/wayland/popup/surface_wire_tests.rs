@@ -8,8 +8,8 @@ use std::time::Duration;
 use super::super::positioner::PopupBufferLayout;
 use super::super::wire::{
     RawOpenParams, WireGrabRequest, WirePopupEvent, WirePopupKey, commit_configured, destroy_popup,
-    drain_events, mark_display_dead, open_raw_with_surface, present_frame, set_buffer_scale,
-    shutdown,
+    drain_events, effective_shadow_insets, mark_display_dead, open_raw_with_surface, present_frame,
+    set_buffer_scale, shutdown,
 };
 use super::surface_mock::{
     ServerCmd, TestHost, TimelineEvent, WireOp, sample_rt, spawn_compositor, spy_factory, wait_for,
@@ -50,6 +50,7 @@ fn popup_done_present_failure_direct_cascade_and_mark_display_dead_ordering() ->
                 scale_factor: 1.0,
                 grab: None,
                 passive: false,
+                shadow_insets: 0.0,
             },
             spy_factory(
                 Arc::clone(&comp.timeline),
@@ -123,6 +124,7 @@ fn popup_done_present_failure_direct_cascade_and_mark_display_dead_ordering() ->
                     required: true,
                 }),
                 passive: false,
+                shadow_insets: 0.0,
             },
             spy_factory(Arc::clone(&comp.timeline), None),
         )
@@ -209,6 +211,7 @@ fn popup_done_present_failure_direct_cascade_and_mark_display_dead_ordering() ->
                     required: true,
                 }),
                 passive: false,
+                shadow_insets: 0.0,
             },
             spy_factory(Arc::clone(&comp.timeline), None),
         )
@@ -268,6 +271,7 @@ fn popup_done_present_failure_direct_cascade_and_mark_display_dead_ordering() ->
                 scale_factor: 1.0,
                 grab: None,
                 passive: false,
+                shadow_insets: 0.0,
             },
             spy_factory(Arc::clone(&comp.timeline), None),
         )
@@ -324,6 +328,7 @@ fn popup_done_present_failure_direct_cascade_and_mark_display_dead_ordering() ->
                 scale_factor: 1.0,
                 grab: None,
                 passive: false,
+                shadow_insets: 0.0,
             },
             spy_factory(Arc::clone(&comp.timeline), None),
         )
@@ -396,6 +401,7 @@ fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> s
                     required: true,
                 }),
                 passive: false,
+                shadow_insets: 0.0,
             },
             spy_factory(Arc::clone(&comp1.timeline), None),
         )
@@ -415,6 +421,7 @@ fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> s
                 scale_factor: 1.0,
                 grab: None,
                 passive: false,
+                shadow_insets: 0.0,
             },
             spy_factory(Arc::clone(&comp1.timeline), None),
         )
@@ -454,6 +461,7 @@ fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> s
                 scale_factor: 1.5,
                 grab: None,
                 passive: false,
+                shadow_insets: 0.0,
             },
             spy_factory(Arc::clone(&comp2.timeline), None),
         )
@@ -594,6 +602,7 @@ fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> s
                     layout: PopupBufferLayout {
                         logical_width: 180,
                         logical_height: 120,
+                        shadow_insets: 0,
                         buffer_width: 225,
                         buffer_height: 150,
                         buffer_scale: 1,
@@ -667,6 +676,7 @@ fn passive_popup_attaches_and_destroys_empty_input_region_before_commit() -> std
                 scale_factor: 1.0,
                 grab: None,
                 passive: true,
+                shadow_insets: 0.0,
             },
             spy_factory(Arc::clone(&comp.timeline), None),
         )
@@ -737,6 +747,7 @@ fn passive_popup_attaches_and_destroys_empty_input_region_before_commit() -> std
                 scale_factor: 1.0,
                 grab: None,
                 passive: false,
+                shadow_insets: 0.0,
             },
             spy_factory(Arc::clone(&comp.timeline), None),
         )
@@ -749,6 +760,146 @@ fn passive_popup_attaches_and_destroys_empty_input_region_before_commit() -> std
             .iter()
             .any(|op| matches!(op, WireOp::CreateRegion(_) | WireOp::SetInputRegion { .. })),
         "interactive popup must keep default Wayland input region; ops={active_ops:?}"
+    );
+
+    shutdown();
+    let _ = wait_for(&comp.op_rx, |op| matches!(op, WireOp::DestroyWmBase(_)));
+    assert!(
+        comp.violations.lock().unwrap().is_empty(),
+        "violations: {:?}",
+        *comp.violations.lock().unwrap()
+    );
+    drop(host);
+    comp.finish();
+    Ok(())
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn shadow_insets_sets_inset_window_geometry_and_expands_buffer_and_viewport() -> std::io::Result<()>
+{
+    shutdown();
+    let (client, server) = UnixStream::pair()?;
+    let comp = spawn_compositor(server, true, false);
+    let host = TestHost::new(client);
+    let ptr = host.display_ptr;
+    let parent_ptr = host.parent_ptr;
+
+    let placement = PopupPlacement::at_point(20.0, 30.0, (240.0, 120.0));
+    let key = WirePopupKey {
+        host_id: 6,
+        popup_id: PopupId::from_raw(1),
+    };
+    // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
+    let _ = unsafe {
+        open_raw_with_surface(
+            host.display_handle(),
+            RawOpenParams {
+                key,
+                parent_xdg_surface: Some(parent_ptr),
+                parent_geometry: None,
+                parent_popup: None,
+                placement: &placement,
+                scale_factor: 1.5,
+                grab: None,
+                passive: true,
+                shadow_insets: 16.0,
+            },
+            spy_factory(Arc::clone(&comp.timeline), None),
+        )
+    }
+    .expect("open shadow-inset popup");
+    assert_eq!(effective_shadow_insets(ptr, key), Some(16.0));
+
+    let open_ops = wait_for(&comp.op_rx, |op| matches!(op, WireOp::SurfaceCommit(_)));
+    let (pxdg, ppop) = open_ops
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::GetPopup {
+                xdg_surface, popup, ..
+            } => Some((xdg_surface, popup)),
+            _ => None,
+        })
+        .expect("get_popup");
+    let psurf = open_ops
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::SurfaceCommit(s) => Some(s),
+            _ => None,
+        })
+        .expect("commit");
+    let vp_id = open_ops
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::GetViewport { viewport, surface } if surface == psurf => Some(viewport),
+            _ => None,
+        })
+        .expect("wp_viewport");
+
+    comp.send(ServerCmd::ConfigurePopup {
+        popup: ppop,
+        xdg_surface: pxdg,
+        x: 20,
+        y: 30,
+        w: 240,
+        h: 120,
+        serial: 91,
+    });
+    for _ in 0..8 {
+        host_read_once(&host.conn);
+        if !drain_events(ptr, 6).is_empty() {
+            break;
+        }
+    }
+
+    let mut rt = sample_rt();
+    assert_eq!(
+        commit_configured(ptr, key, 91, 240.0, 120.0, 1.5, rt.core_mut()),
+        Ok(PresentOutcome::Presented)
+    );
+    let commit_ops = wait_for(
+        &comp.op_rx,
+        |op| matches!(op, WireOp::SurfaceFrame { surface, .. } if *surface == psurf),
+    );
+    assert!(
+        commit_ops.contains(&WireOp::WindowGeometry {
+            xdg_surface: pxdg,
+            x: 16,
+            y: 16,
+            w: 240,
+            h: 120,
+        }),
+        "expected set_window_geometry(16, 16, 240, 120); ops={commit_ops:?}"
+    );
+    assert!(
+        commit_ops.contains(&WireOp::SetDestination {
+            viewport: vp_id,
+            w: 272,
+            h: 152,
+        }),
+        "expected wp_viewport.set_destination(272, 152); ops={commit_ops:?}"
+    );
+    let presented_expanded = comp.timeline.lock().unwrap().iter().any(|e| {
+        matches!(
+            e,
+            TimelineEvent::SurfacePresented {
+                surface_id,
+                layout: PopupBufferLayout {
+                    logical_width: 240,
+                    logical_height: 120,
+                    shadow_insets: 16,
+                    buffer_width: 408,
+                    buffer_height: 228,
+                    buffer_scale: 1,
+                    viewport_destination: Some((272, 152)),
+                },
+                ..
+            } if *surface_id == psurf
+        )
+    });
+    assert!(
+        presented_expanded,
+        "buffer must expand to (logical + 2*bleed) * scale = 408x228"
     );
 
     shutdown();

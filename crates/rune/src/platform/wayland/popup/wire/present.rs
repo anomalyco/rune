@@ -99,6 +99,7 @@ impl DisplayPopups {
             viewport.is_some(),
             wl_surface.version(),
             surface.max_texture_dim(),
+            staged.shadow_insets,
         )?;
         let (queue, qh, backend) = (&self.queue, self.queue.handle(), self.conn.backend());
         let (scale_state, frame_state) = (&mut staged.scale_state, &mut staged.frame_state);
@@ -107,7 +108,12 @@ impl DisplayPopups {
         let res = surface.configure_and_present(layout, rt, &mut || {
             if let Some(serial) = configure_serial {
                 xdg_surface.ack_configure(serial);
-                xdg_surface.set_window_geometry(0, 0, layout.logical_width, layout.logical_height);
+                xdg_surface.set_window_geometry(
+                    layout.shadow_insets,
+                    layout.shadow_insets,
+                    layout.logical_width,
+                    layout.logical_height,
+                );
             }
             apply_wire_scale_state(wl_surface, viewport.as_ref(), scale_state, layout);
             requested_cb = request_frame_callback(
@@ -161,7 +167,10 @@ impl DisplayPopups {
             proxies.xdg_surface.ack_configure(serial);
             let w = (width.round().clamp(1.0, i32::MAX as f32)) as i32;
             let h = (height.round().clamp(1.0, i32::MAX as f32)) as i32;
-            proxies.xdg_surface.set_window_geometry(0, 0, w, h);
+            let bleed = self.state.staged.get(&key).map_or(0, |s| s.shadow_insets);
+            proxies
+                .xdg_surface
+                .set_window_geometry(bleed, bleed, w, h);
             if let Some(staged) = self.state.staged.get_mut(&key)
                 && staged.phase != WirePopupPhase::Done
             {

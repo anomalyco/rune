@@ -114,6 +114,7 @@ struct PopupEntry {
     subtree_focus: SubtreeFocus,
     scale_authority: ScaleAuthority,
     frame_wait: PendingFrameWait,
+    effective_shadow_insets: f32,
     content: Option<Box<PopupContent>>,
 }
 
@@ -123,6 +124,28 @@ impl PopupEntry {
             ScaleAuthority::ProtocolFractional(scale) => scale,
             ScaleAuthority::Parent => self.state.scale_factor().unwrap_or(fallback),
         }
+    }
+
+    pub(super) fn surface_rect(&self, logical_rect: PopupAnchorRect) -> PopupAnchorRect {
+        let bleed = self.effective_shadow_insets;
+        if bleed <= 0.0 {
+            return logical_rect;
+        }
+        PopupAnchorRect::new(
+            logical_rect.x() - bleed,
+            logical_rect.y() - bleed,
+            logical_rect.width() + bleed * 2.0,
+            logical_rect.height() + bleed * 2.0,
+        )
+    }
+
+    pub(super) fn surface_size(&self) -> (f32, f32) {
+        let (w, h) = self
+            .state
+            .rect()
+            .map_or(self.initial_size, |r| (r.width(), r.height()));
+        let pad = self.effective_shadow_insets * 2.0;
+        (w + pad, h + pad)
     }
 }
 
@@ -437,6 +460,8 @@ impl PopupHost {
                 grab_required: spec.grab_policy() == PopupGrabPolicy::RequireGrab,
                 passive: spec.is_passive(),
                 dismiss_on_escape: spec.dismisses_on_escape(),
+                native_shadow: spec.has_native_shadow(),
+                shadow_insets: spec.get_shadow_insets(),
             },
         ) {
             Ok(attached) => attached,
@@ -461,6 +486,7 @@ impl PopupHost {
             },
         );
 
+        let effective_shadow_insets = self.backend.as_ref().effective_shadow_insets(id);
         self.entries.insert(
             id,
             PopupEntry {
@@ -475,6 +501,7 @@ impl PopupHost {
                 subtree_focus: SubtreeFocus::None,
                 scale_authority: ScaleAuthority::Parent,
                 frame_wait: PendingFrameWait::None,
+                effective_shadow_insets,
                 content: None,
             },
         );

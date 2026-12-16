@@ -5,6 +5,7 @@
 
 use super::positioner::{
     ParentGeometry, PopupBufferLayout, XdgPositionerParams, compute_popup_buffer_layout,
+    wayland_shadow_insets_i32,
 };
 use crate::popup::{PopupAnchorRect, PopupFallbackReason, PopupPlacement};
 
@@ -56,10 +57,11 @@ fn parent_geometry_preserves_content_and_translates_csd_set_parent_size() {
 fn compute_popup_buffer_layout_enforces_exact_scale_and_rejects_unsafe_fractional() {
     // Integer scale without wp_viewporter uses exact integer multiple + set_buffer_scale.
     assert_eq!(
-        compute_popup_buffer_layout(180.0, 120.0, 2.0, None, false, 6, 8192),
+        compute_popup_buffer_layout(180.0, 120.0, 2.0, None, false, 6, 8192, 0),
         Ok(PopupBufferLayout {
             logical_width: 180,
             logical_height: 120,
+            shadow_insets: 0,
             buffer_width: 360,
             buffer_height: 240,
             buffer_scale: 2,
@@ -70,21 +72,21 @@ fn compute_popup_buffer_layout_enforces_exact_scale_and_rejects_unsafe_fractiona
     // Fractional scale without wp_viewporter fails closed with UnsupportedFractionalScale.
     for frac in [1.25_f32, 1.5, 1.75] {
         assert_eq!(
-            compute_popup_buffer_layout(180.0, 120.0, frac, None, false, 6, 8192),
+            compute_popup_buffer_layout(180.0, 120.0, frac, None, false, 6, 8192, 0),
             Err(PopupFallbackReason::UnsupportedFractionalScale)
         );
     }
 
     // Integer scale > 1 on wl_surface v2 (no set_buffer_scale) without wp_viewporter fails closed.
     assert_eq!(
-        compute_popup_buffer_layout(180.0, 120.0, 2.0, None, false, 2, 8192),
+        compute_popup_buffer_layout(180.0, 120.0, 2.0, None, false, 2, 8192, 0),
         Err(PopupFallbackReason::UnsupportedFractionalScale)
     );
 
     // Integer buffer overflowing max_texture_dimension_2d without wp_viewporter fails closed so
     // buffer_dim == logical_dim * buffer_scale is never violated.
     assert_eq!(
-        compute_popup_buffer_layout(5000.0, 100.0, 2.0, None, false, 6, 8192),
+        compute_popup_buffer_layout(5000.0, 100.0, 2.0, None, false, 6, 8192, 0),
         Err(PopupFallbackReason::InvalidPlacement)
     );
 
@@ -92,10 +94,11 @@ fn compute_popup_buffer_layout_enforces_exact_scale_and_rejects_unsafe_fractiona
     // and honors exact wp_fractional_scale_v1 120ths halfway-away-from-zero math.
     let s140 = (140.0_f64 / 120.0) as f32;
     assert_eq!(
-        compute_popup_buffer_layout(101.0, 51.0, s140, Some(140), true, 6, 8192),
+        compute_popup_buffer_layout(101.0, 51.0, s140, Some(140), true, 6, 8192, 0),
         Ok(PopupBufferLayout {
             logical_width: 101,
             logical_height: 51,
+            shadow_insets: 0,
             // (101 * 140 + 60) / 120 = 14200 / 120 = 118; (51 * 140 + 60) / 120 = 7200 / 120 = 60.
             buffer_width: 118,
             buffer_height: 60,
@@ -106,10 +109,11 @@ fn compute_popup_buffer_layout_enforces_exact_scale_and_rejects_unsafe_fractiona
 
     // Clamping to max_dim IS safe when wp_viewport rescales to logical destination.
     assert_eq!(
-        compute_popup_buffer_layout(5000.0, 100.0, 2.0, None, true, 6, 8192),
+        compute_popup_buffer_layout(5000.0, 100.0, 2.0, None, true, 6, 8192, 0),
         Ok(PopupBufferLayout {
             logical_width: 5000,
             logical_height: 100,
+            shadow_insets: 0,
             buffer_width: 8192,
             buffer_height: 200,
             buffer_scale: 1,
@@ -119,12 +123,50 @@ fn compute_popup_buffer_layout_enforces_exact_scale_and_rejects_unsafe_fractiona
 
     // Non-positive or non-finite dimensions are rejected.
     assert_eq!(
-        compute_popup_buffer_layout(0.0, 40.0, 1.0, None, true, 6, 8192),
+        compute_popup_buffer_layout(0.0, 40.0, 1.0, None, true, 6, 8192, 0),
         Err(PopupFallbackReason::InvalidPlacement)
     );
     assert_eq!(
-        compute_popup_buffer_layout(f32::NAN, 40.0, 1.0, None, true, 6, 8192),
+        compute_popup_buffer_layout(f32::NAN, 40.0, 1.0, None, true, 6, 8192, 0),
         Err(PopupFallbackReason::InvalidPlacement)
+    );
+}
+
+#[test]
+fn compute_popup_buffer_layout_expands_buffer_and_viewport_by_shadow_insets_while_keeping_logical_geometry() {
+    assert_eq!(wayland_shadow_insets_i32(-4.0), 0);
+    assert_eq!(wayland_shadow_insets_i32(f32::NAN), 0);
+    assert_eq!(wayland_shadow_insets_i32(16.0), 16);
+    assert_eq!(wayland_shadow_insets_i32(200.0), 128);
+
+    // Integer 2x scale without wp_viewporter: logical geometry stays 200x100, surface is 232x132,
+    // buffer is 464x264 at buffer_scale=2.
+    assert_eq!(
+        compute_popup_buffer_layout(200.0, 100.0, 2.0, None, false, 6, 8192, 16),
+        Ok(PopupBufferLayout {
+            logical_width: 200,
+            logical_height: 100,
+            shadow_insets: 16,
+            buffer_width: 464,
+            buffer_height: 264,
+            buffer_scale: 2,
+            viewport_destination: None,
+        })
+    );
+
+    // Fractional 1.5x (180/120) WITH wp_viewporter: logical geometry stays 240x120,
+    // wp_viewport.set_destination receives (272, 152), and buffer is (408, 228).
+    assert_eq!(
+        compute_popup_buffer_layout(240.0, 120.0, 1.5, Some(180), true, 6, 8192, 16),
+        Ok(PopupBufferLayout {
+            logical_width: 240,
+            logical_height: 120,
+            shadow_insets: 16,
+            buffer_width: 408,
+            buffer_height: 228,
+            buffer_scale: 1,
+            viewport_destination: Some((272, 152)),
+        })
     );
 }
 
@@ -209,6 +251,7 @@ mod shutdown_wire_tests {
                         required: true,
                     }),
                     passive: false,
+                    shadow_insets: 0.0,
                 },
                 Box::new(|_, _, _| Err(PopupFallbackReason::SurfaceCreationFailed)),
             )
@@ -242,6 +285,7 @@ mod shutdown_wire_tests {
                         required: true,
                     }),
                     passive: false,
+                    shadow_insets: 0.0,
                 },
                 spy_factory(Arc::clone(&comp.timeline), None),
             )
@@ -301,6 +345,7 @@ mod shutdown_wire_tests {
                     scale_factor: 2.0,
                     grab: None,
                     passive: false,
+                    shadow_insets: 0.0,
                 },
                 spy_factory(Arc::clone(&comp.timeline), None),
             )
@@ -324,6 +369,8 @@ mod shutdown_wire_tests {
         }));
         assert!(ack_ops.contains(&WireOp::WindowGeometry {
             xdg_surface: root_xdg,
+            x: 0,
+            y: 0,
             w: 180,
             h: 120
         }));
@@ -342,6 +389,7 @@ mod shutdown_wire_tests {
                     scale_factor: 2.0,
                     grab: None,
                     passive: false,
+                    shadow_insets: 0.0,
                 },
                 spy_factory(Arc::clone(&comp.timeline), None),
             )

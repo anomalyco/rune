@@ -1,8 +1,10 @@
 use crate::popup::{PopupAnchorRect, PopupConstraintAdjustment, PopupPlacement};
 
+use super::super::machine::{PopupDwmChrome, WIN11_CORNER_BUILD, resolve_popup_window_chrome};
 use super::{
     MonitorWorkArea, PhysicalRect, WIN32_DEFAULT_DPI, anchor_probe_screen_point, dpi_to_scale,
     physical_client_to_logical, rescale_popup_rect, resolve_popup_geometry,
+    resolve_popup_geometry_with_shadow,
 };
 
 #[test]
@@ -157,4 +159,63 @@ fn anchor_probe_point_and_rescale_handle_dpi_change_cleanly() {
     assert_eq!(log, PopupAnchorRect::new(-40.0, 0.0, 200.0, 120.0));
 
     assert_eq!(physical_client_to_logical(150, 75, 1.5), (100.0, 50.0));
+}
+
+#[test]
+fn win32_shadow_insets_expand_only_under_direct_composition_and_clamp_to_zero_on_opaque_fallbacks() {
+    let dcomp = resolve_popup_window_chrome(Some(WIN11_CORNER_BUILD), true, false, true);
+    let opaque_w11 = resolve_popup_window_chrome(Some(WIN11_CORNER_BUILD), false, false, true);
+    let opaque_w10 = resolve_popup_window_chrome(Some(19045), false, false, true);
+
+    assert_eq!(dcomp.dwm, PopupDwmChrome::TransparentDirectComposition);
+    assert!(dcomp.dwm.supports_transparency());
+    assert_eq!(dcomp.dwm.effective_shadow_insets(16.0), 16.0);
+    assert_eq!(dcomp.dwm.effective_shadow_insets(f32::NAN), 0.0);
+    assert_eq!(dcomp.dwm.effective_shadow_insets(-8.0), 0.0);
+
+    assert_eq!(opaque_w11.dwm, PopupDwmChrome::OpaqueWin11RoundSmall);
+    assert!(!opaque_w11.dwm.supports_transparency());
+    assert_eq!(opaque_w11.dwm.effective_shadow_insets(16.0), 0.0);
+
+    assert_eq!(opaque_w10.dwm, PopupDwmChrome::OpaqueWin10DropShadow);
+    assert!(!opaque_w10.dwm.supports_transparency());
+    assert_eq!(opaque_w10.dwm.effective_shadow_insets(16.0), 0.0);
+
+    // 1920x1040 work area at 1.5x DPI (144 DPI): 16 pt bleed = 24 physical px on each side.
+    let work = MonitorWorkArea::new(0, 0, 1920, 1040);
+    let anchor = PopupAnchorRect::new(40.0, 60.0, 120.0, 32.0);
+    let placement = PopupPlacement::below(anchor, (200.0, 100.0), 6.0);
+
+    let base = resolve_popup_geometry(&placement, (100, 100), work, 1.5, 8192);
+    let dcomp_res = resolve_popup_geometry_with_shadow(
+        &placement,
+        (100, 100),
+        work,
+        1.5,
+        8192,
+        dcomp.dwm.effective_shadow_insets(16.0),
+    );
+    let opaque_res = resolve_popup_geometry_with_shadow(
+        &placement,
+        (100, 100),
+        work,
+        1.5,
+        8192,
+        opaque_w11.dwm.effective_shadow_insets(16.0),
+    );
+
+    // DComp expands physical_rect outward by 24 px on all 4 sides while keeping logical_rect exact.
+    assert_eq!(dcomp_res.logical_rect, base.logical_rect);
+    assert_eq!(
+        dcomp_res.physical_rect,
+        PhysicalRect::new(
+            base.physical_rect.x - 24,
+            base.physical_rect.y - 24,
+            base.physical_rect.width + 48,
+            base.physical_rect.height + 48,
+        )
+    );
+    // Opaque fallback keeps physical_rect identical to base (zero opaque shadow border).
+    assert_eq!(opaque_res.logical_rect, base.logical_rect);
+    assert_eq!(opaque_res.physical_rect, base.physical_rect);
 }

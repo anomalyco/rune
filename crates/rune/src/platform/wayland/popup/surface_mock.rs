@@ -100,6 +100,8 @@ pub(super) enum WireOp {
     },
     WindowGeometry {
         xdg_surface: u32,
+        x: i32,
+        y: i32,
         w: i32,
         h: i32,
     },

@@ -21,7 +21,7 @@ use crate::WindowHandle;
 use crate::platform::macos::geometry::rune_ns_window;
 use crate::popup::{
     BackendEvent, BackendOpenRequest, PopupAnchorRect, PopupBackend, PopupFallbackReason, PopupId,
-    PopupInputKind, PopupPlacement, PresentOutcome, sanitize_scale_factor,
+    PopupInputKind, PopupPlacement, PresentOutcome, sanitize_scale_factor, sanitize_shadow_insets,
 };
 use crate::runtime::RuntimeCore;
 
@@ -34,6 +34,7 @@ struct MacPopupEntry {
     parent_window: Retained<NSWindow>,
     parent_popup: Option<PopupId>,
     resolved: ResolvedMacPopupFrame,
+    shadow_insets: f32,
     grab_attached: bool,
     dismiss_on_escape: bool,
 }
@@ -287,10 +288,17 @@ impl PopupBackend for MacPopupBackend {
         let screen = Self::pick_screen(&parent_window, anchor_global, req.scale_factor)
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
         let max_dim = crate::window::max_surface_dim(crate::render::live_surface_gpu().as_deref());
-        let resolved = resolve_macos_popup_frame(req.placement, parent_origin, screen, max_dim)
-            .ok_or(PopupFallbackReason::InvalidPlacement)?;
+        let shadow_insets = sanitize_shadow_insets(req.shadow_insets);
+        let resolved = resolve_macos_popup_frame(
+            req.placement,
+            parent_origin,
+            screen,
+            max_dim,
+            shadow_insets,
+        )
+        .ok_or(PopupFallbackReason::InvalidPlacement)?;
 
-        let panel = NativePopupPanel::new(resolved.appkit_frame, req.passive)
+        let panel = NativePopupPanel::new(resolved.appkit_frame, req.passive, req.native_shadow)
             .ok_or(PopupFallbackReason::BackendError)?;
 
         // SAFETY: `panel.view()` is a live layer-backed `NSView` on the AppKit main thread, and
@@ -344,6 +352,7 @@ impl PopupBackend for MacPopupBackend {
                 parent_window,
                 parent_popup: req.parent_popup,
                 resolved,
+                shadow_insets,
                 grab_attached,
                 dismiss_on_escape: req.dismiss_on_escape,
             },
@@ -371,8 +380,10 @@ impl PopupBackend for MacPopupBackend {
             .as_mut()
             .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
         let max_dim = surface.max_texture_dim();
-        let phys_size = physical_drawable_size(rect.width(), rect.height(), scale_factor, max_dim)
-            .ok_or(PopupFallbackReason::InvalidPlacement)?;
+        let pad = entry.shadow_insets * 2.0;
+        let phys_size =
+            physical_drawable_size(rect.width() + pad, rect.height() + pad, scale_factor, max_dim)
+                .ok_or(PopupFallbackReason::InvalidPlacement)?;
 
         if !is_initial {
             entry.panel.set_frame(entry.resolved.appkit_frame);
@@ -434,8 +445,10 @@ impl PopupBackend for MacPopupBackend {
             .as_mut()
             .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
         let max_dim = surface.max_texture_dim();
-        let phys_size = physical_drawable_size(rect.width(), rect.height(), scale_factor, max_dim)
-            .ok_or(PopupFallbackReason::InvalidPlacement)?;
+        let pad = entry.shadow_insets * 2.0;
+        let phys_size =
+            physical_drawable_size(rect.width() + pad, rect.height() + pad, scale_factor, max_dim)
+                .ok_or(PopupFallbackReason::InvalidPlacement)?;
         surface.configure_and_present(phys_size, scale_factor, rt, false)
     }
 
@@ -450,7 +463,7 @@ impl PopupBackend for MacPopupBackend {
         if !NSThread::is_main_thread() {
             return Err(PopupFallbackReason::OffUiThread);
         }
-        let (parent_popup, max_dim) = {
+        let (parent_popup, max_dim, shadow_insets) = {
             let entry = self
                 .entries
                 .get(&id)
@@ -459,15 +472,16 @@ impl PopupBackend for MacPopupBackend {
                 .surface
                 .as_ref()
                 .map_or(8192, MacPopupSurface::max_texture_dim);
-            (entry.parent_popup, dim)
+            (entry.parent_popup, dim, entry.shadow_insets)
         };
         let (parent_window, parent_origin) =
             self.resolve_parent_context(parent, parent_popup)?;
         let anchor_global = parent_local_to_screen_top_left(parent_origin, placement.anchor_rect());
         let screen = Self::pick_screen(&parent_window, anchor_global, scale_factor)
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
-        let resolved = resolve_macos_popup_frame(placement, parent_origin, screen, max_dim)
-            .ok_or(PopupFallbackReason::InvalidPlacement)?;
+        let resolved =
+            resolve_macos_popup_frame(placement, parent_origin, screen, max_dim, shadow_insets)
+                .ok_or(PopupFallbackReason::InvalidPlacement)?;
 
         let configure_serial = self.alloc_configure_serial();
         let entry = self
@@ -518,6 +532,14 @@ impl PopupBackend for MacPopupBackend {
             }
         }
         Ok(())
+    }
+
+    fn supports_transparency(&self, id: PopupId) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    fn effective_shadow_insets(&self, id: PopupId) -> f32 {
+        self.entries.get(&id).map_or(0.0, |e| e.shadow_insets)
     }
 
     fn destroy(&mut self, id: PopupId) {
