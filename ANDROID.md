@@ -235,15 +235,21 @@ Android home screen widgets render inside the launcher process as `RemoteViews` 
 ```rust,ignore
 #[cfg(target_os = "android")]
 fn publish_inbox_widget(unread: u32, headline: String) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+
     let _ = rune::task::spawn("widget-snapshot", move || {
         let Some(dir) = rune::android::files_dir() else { return };
-        let tmp = dir.join("widget_snapshot.json.tmp");
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("widget_snapshot.{}.{}.tmp", std::process::id(), seq));
         let dst = dir.join("widget_snapshot.json");
         let payload = serde_json::json!({ "unread": unread, "headline": headline }).to_string();
         if std::fs::write(&tmp, payload).is_ok() && std::fs::rename(&tmp, &dst).is_ok() {
             let _ = rune::android::request_widget_update(".InboxWidgetProvider");
             // For ListView / GridView / StackView widgets, pass the generated R.id.* value:
             // let _ = rune::android::notify_widget_view_data_changed(".InboxWidgetProvider", list_view_id);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     });
 }

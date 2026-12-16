@@ -125,7 +125,7 @@ pub fn notify_widget_view_data_changed(provider_class: &str, view_id: i32) -> bo
 }
 
 #[cfg(target_os = "android")]
-pub(super) use self::jni::init_app_widget;
+pub(in crate::platform::android) use self::jni::init_app_widget;
 
 #[cfg(target_os = "android")]
 mod jni {
@@ -162,7 +162,7 @@ mod jni {
     ///
     /// # Safety
     /// `env`, `view`, and `get_app_widget` must be valid JNI handles on the calling thread.
-    pub(super) unsafe fn init_app_widget(
+    pub(in crate::platform::android) unsafe fn init_app_widget(
         env: *mut JNIEnv,
         view: jobject,
         get_app_widget: jmethodID,
