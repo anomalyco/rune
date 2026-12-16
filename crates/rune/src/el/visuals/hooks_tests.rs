@@ -1,10 +1,13 @@
 //! Verifies that `El` visual/motion/scroll/backdrop/shader/effect/handler modifiers register their
 //! corresponding `rune-render` lazy `OnceLock` hook tables.
+//!
+//! Because `OnceLock` stays registered for the lifetime of a test process, per-entry-point
+//! fresh-process isolation coverage lives in `crates/rune/tests/layer_hook_unregistered.rs`.
 
 use crate::{
     ActionHandler, BackdropBlur, BlendMode, Color, DragItem, ElementShader, GrowthSpec,
-    KeyHandler, MotionBlur, PasteContentHandler, PasteHandler, ScrollFade, ShaderSpec, TextEdit,
-    TextStyle, Tx, a11y, col, el, text, text_input,
+    KeyHandler, MotionBlur, PasteContentHandler, PasteHandler, PopupMenu, ScrollFade, ShaderSpec,
+    TextEdit, TextStyle, Tx, a11y, col, el, text, text_input,
 };
 
 #[test]
@@ -119,6 +122,7 @@ fn el_effect_sibling_setters_and_interactive_entry_points_register_layer_effects
         .key_layer(|_: &mut (), _, _: &mut Tx| false)
         .key_layer_up(|_: &mut (), _, _: &mut Tx| false)
         .on_focus_group_move(|_: &mut (), _, _: &mut Tx| {})
+        .on_focus_group_move_handler(|_, _, _| {})
         .on_a11y_action(|_: &mut (), _, _: a11y::Action, _: &mut Tx| false)
         .on_magic_tap(|_: &mut (), _: &mut Tx| false)
         .on_at_bottom(|_: &mut (), _| {})
@@ -128,12 +132,7 @@ fn el_effect_sibling_setters_and_interactive_entry_points_register_layer_effects
         .on_near_top(40.0, |_: &mut (), _| {})
         .on_scroll_snap(|_: &mut (), _| {});
     let _selectable = text("copyable").selectable(true);
-    let _virtual = col().virtual_rows(
-        1,
-        24.0,
-        |_: &(), _| "r0".into(),
-        |_: &(), _| el(),
-    );
+    let _virtual = col().virtual_rows(1, 24.0, |_: &(), _| "r0".into(), |_: &(), _| el());
     let mut tx = Tx::default();
     tx.focus("field", false);
     tx.focus_in("scope", "field", false);
@@ -141,9 +140,13 @@ fn el_effect_sibling_setters_and_interactive_entry_points_register_layer_effects
     tx.focus_when_shown_in("scope", "field", false);
     tx.focus_next_in("scope", true);
     tx.focus_previous_in("scope", true);
+    tx.return_focus("field", false);
+    tx.blur();
+    tx.restore_menu_return_focus();
     tx.handoff_drag_out(DragItem::new().text("drag"));
+    tx.popup_menu(PopupMenu::new(), "trigger", |_: &mut (), _, _| {});
     assert!(
         rune_render::layers::layer_effects_registered(),
-        "text input, focus, selection, paste, modal, scroll, and virtual entry points must register LAYER_EFFECTS_HOOK"
+        "text input, focus, selection, paste, modal, scroll, popup menu, and virtual entry points must register LAYER_EFFECTS_HOOK"
     );
 }

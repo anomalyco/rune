@@ -39,7 +39,7 @@ impl Tx {
     /// `focused` in the model without `on_edit` takes focus back on the next frame unless the
     /// model clears it too. Does nothing when nothing has focus.
     pub fn blur(&mut self) {
-        self.blur = true;
+        rune_render::layers::register_layer_effects(); self.blur = true;
     }
 
     /// Focus the element keyed `key` once this handler's change is on screen, as a web page's
@@ -155,7 +155,7 @@ impl Tx {
     /// focus ring), or blurs if nothing was focused before or the saved element is gone. Ignored
     /// when this transaction already issued an explicit [`Self::focus`] or [`Self::blur`].
     pub fn restore_menu_return_focus(&mut self) {
-        self.cold_mut().menu_return_focus = Some(MenuReturnFocusOp::Restore);
+        rune_render::layers::register_layer_effects(); self.cold_mut().menu_return_focus = Some(MenuReturnFocusOp::Restore);
     }
 
     /// Discards any saved pre-menubar focus target without moving focus.
