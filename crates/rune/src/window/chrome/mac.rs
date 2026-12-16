@@ -43,7 +43,7 @@ pub fn own_window_dragging(window: &Window) {
     let mask = win.style_mask();
     let full_size = mask.contains(NSWindowStyleMask::FullSizeContentView);
     let borderless = !mask.contains(NSWindowStyleMask::Titled);
-    let chrome = crate::Chrome { full_size_content: full_size, drag_regions: true, ..crate::Chrome::DEFAULT };
+    let chrome = crate::app::Chrome { full_size_content: full_size, drag_regions: true, ..crate::app::Chrome::DEFAULT };
     if !super::uses_drag_regions(chrome, borderless, panel) { return; }
     window.set_mouse_down_can_move_window(false);
 }

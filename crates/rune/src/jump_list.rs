@@ -67,7 +67,7 @@ impl JumpList {
 /// Replaces the app's jump list with `list`: on Windows off the UI thread, on macOS as the Dock
 /// menu (call it on the main thread). Does nothing elsewhere, and for headless runs.
 pub fn set_jump_list(list: JumpList) {
-    if crate::is_headless() { return; }
+    if crate::app::is_headless() { return; }
     #[cfg(target_os = "windows")]
     crate::platform::win32::jump_list::set(list);
     #[cfg(target_os = "macos")]

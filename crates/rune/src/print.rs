@@ -709,7 +709,7 @@ fn headless() -> bool {
     cfg!(test)
         || crate::credentials::headless_runtime_noted()
         || crate::app::headless_run().is_some()
-        || crate::is_headless()
+        || crate::app::is_headless()
 }
 
 #[cfg(target_os = "macos")]

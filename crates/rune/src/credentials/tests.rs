@@ -61,7 +61,7 @@ fn windows_and_an_apps_own_runtimes_keep_the_system_store() {
     // A thread of its own: the flag is per thread in tests, and other tests make headless runs.
     let noted = std::thread::spawn(|| {
         let spec = AppSpec::new("credentials", (20.0, 20.0), || (), view);
-        let _window = crate::tooling::runtime_for(&spec, (), spec.size, Env::new(true, 1.0), std::sync::Arc::new(|| {}));
+        let _window = crate::app::runtime_for(&spec, (), spec.size, Env::new(true, 1.0), std::sync::Arc::new(|| {}));
         let _offscreen = Runtime::new((), view, (20.0, 20.0), Env::new(true, 1.0));
         super::headless_runtime_noted()
     });

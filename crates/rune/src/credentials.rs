@@ -36,7 +36,7 @@
 //! Headless work never touches the person's store: [`Credentials::system`] hands it one
 //! in-memory store shared by the process, so a scripted run, an agent session or a test can
 //! write and read without a prompt and leaves nothing behind. That is the case once the process
-//! has a headless run (`--snap`, `--script`, `--tree`, `--html`; [`crate::tooling::headless_run`]
+//! has a headless run (`--snap`, `--script`, `--tree`, `--html`; [`headless_run`](fn@crate::app::headless_run)
 //! or [`crate::is_headless`]), once it has built an app with `App::headless_runtime`, and under
 //! `RUNE_CREDENTIALS=memory`. Windows, overlays and an app's own [`Runtime::new`](crate::Runtime::new)
 //! (for thumbnails or an export, say) keep the platform's store. So a test that drives a
@@ -306,7 +306,7 @@ fn headless() -> bool {
         || headless_runtime_noted()
         || rune_core::env::var(MEMORY_ENV).is_some_and(|v| v == "memory")
         || crate::app::headless_run().is_some()
-        || crate::is_headless()
+        || crate::app::is_headless()
 }
 
 fn check(name: &str) -> Result<(), CredentialError> {

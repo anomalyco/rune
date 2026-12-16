@@ -1,7 +1,7 @@
 //! Secondary native windows that share an existing app's state `S`.
 
 use super::{LinuxWindowOptions, MacWindowOptions, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
-use crate::{Chrome, CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
+use crate::{CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
 
 /// Description of a secondary native window that renders and mutates an existing app's shared
 /// state `S` with its own view function, retained tree, focus, clocks, and accessibility tree.
@@ -59,7 +59,7 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) resize_edges: ResizeEdges,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) transient: TransientSpec,
-    pub(crate) chrome: Chrome,
+    pub(crate) chrome: crate::app::Chrome,
     pub(crate) titlebar: Option<Titlebar>,
     pub(crate) color_scheme: ColorScheme,
     pub(crate) inhibit_shortcuts: bool,
@@ -186,7 +186,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             open_as: OpenAs::Normal, macos_window: MacWindowOptions::default(),
             windows_window: WindowsWindowOptions::default(), linux_window: LinuxWindowOptions::default(),
             resize_edges: ResizeEdges::Auto,
-            transient: TransientSpec::default(), chrome: Chrome::DEFAULT, titlebar: None,
+            transient: TransientSpec::default(), chrome: crate::app::Chrome::DEFAULT, titlebar: None,
             color_scheme: ColorScheme::System, inhibit_shortcuts: false, window_backdrop: WindowBackdrop::None,
             srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, ambient_period: None,
             unfocused_period: None, rest_after: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
@@ -231,7 +231,7 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// Retained across native recreation and ignored on other platforms.
         linux_window(options: LinuxWindowOptions) => linux_window;
         /// Configures this window's frame chrome, like [`App::chrome`](crate::App::chrome).
-        chrome(chrome: Chrome) => chrome;
+        chrome(chrome: crate::app::Chrome) => chrome;
         /// Overrides the light/dark appearance for this window.
         color_scheme(scheme: ColorScheme) => color_scheme;
         /// Deliver system keyboard shortcuts to this window while focused, like [`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts).
