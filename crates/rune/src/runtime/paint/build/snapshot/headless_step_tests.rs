@@ -120,6 +120,13 @@ fn zero_atlas_rasterization_and_geometry_hit_clip_rounded_parity() {
     assert_eq!(elem_geom(&rt_step), elem_geom(&rt_snap), "element geometry must match frame_snapshot");
     assert_eq!(rt_step.ime_area(), rt_snap.ime_area(), "ime_area must match frame_snapshot");
     assert!(rt_step.ime_area().is_some(), "focused input must publish ime_area");
+    assert_eq!(drawn_step.get(), drawn_snap.get(), "on_drawn_layout must match frame_snapshot on initial frame");
+    assert_eq!(vis_step.get(), vis_snap.get(), "on_visible must match frame_snapshot on initial frame");
+    // `report_drawn` and `report_visible` enqueue reports at the end of `step_motion` for the next frame.
+    assert!(rt_step.step_headless(0.0), "observer delivery step_headless must report changed");
+    let _ = rt_snap.frame_snapshot(0.0);
+    assert_eq!(rt_step.core().text.atlas.rasterized(), 0, "step_headless must not rasterize glyphs");
+    assert!(rt_step.core().instances.is_empty(), "step_headless must emit zero GPU instances");
     assert_eq!(drawn_step.get(), drawn_snap.get(), "on_drawn_layout must match frame_snapshot");
     assert!(drawn_step.get().is_some(), "on_drawn_layout must fire during step_headless");
     assert_eq!(vis_step.get(), vis_snap.get(), "on_visible must match frame_snapshot");

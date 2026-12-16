@@ -406,11 +406,12 @@ fn soft_fade_isolation_stays_scoped_to_below_sticky_x_subtree() {
             .scroll_fade(below)
             .child(
                 row().key("wrap").size(600.0, 40.0).fill(BLUE).child(
-                    col()
+                    row()
                         .key("nested_inner")
                         .size(300.0, 40.0)
                         .scroll_x()
-                        .child(el().key("inner_sticky").size(60.0, 40.0).fill(RED).sticky_left(0.0)),
+                        .child(el().key("inner_sticky").size(60.0, 40.0).fill(RED).sticky_left(0.0))
+                        .child(el().key("inner_mid").size(540.0, 40.0).fill(GREEN)),
                 ),
             );
         col()
