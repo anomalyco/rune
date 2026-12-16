@@ -72,6 +72,33 @@ fn components_to_track_def(comps: &[GridTemplateComponent]) -> Option<TrackDef> 
     if flat.is_empty() { None } else { Some(TrackDef::Explicit(flat.into_boxed_slice())) }
 }
 
+#[inline(always)]
+fn style_has_grid_tracks(s: &Style) -> bool {
+    (s.grid_template_columns.len()
+        | s.grid_template_rows.len()
+        | s.grid_auto_columns.len()
+        | s.grid_auto_rows.len())
+        != 0
+}
+
+#[inline(always)]
+fn mark_style_modes(s: &Style) {
+    crate::solver::mark_display(s.display);
+    if style_has_grid_tracks(s) {
+        crate::solver::mark_css_grid();
+    }
+}
+
+#[inline(always)]
+fn mark_style_mode_delta(prev_disp: Display, prev_has_grid: bool, next: &Style) {
+    if next.display != prev_disp {
+        crate::solver::mark_display(next.display);
+    }
+    if !prev_has_grid && style_has_grid_tracks(next) {
+        crate::solver::mark_css_grid();
+    }
+}
+
 impl LayoutStyle {
     pub(super) fn from_style_unhooked(s: Style) -> Self {
         let mut out = Self {
@@ -161,60 +188,53 @@ impl LayoutStyle {
         self.set_pad_side_lp(3, p.bottom);
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn from_style(s: Style) -> Self {
-        let out = Self::from_style_unhooked(s);
-        match out.display() {
-            Display::Grid => crate::register_css_grid_layout(),
-            Display::Block | Display::FlowRoot => crate::register_block_layout(),
-            Display::None if out.extra.as_deref().is_some_and(ColdStyle::has_grid_fields) => {
-                crate::register_css_grid_layout();
-            }
-            Display::Flex | Display::None => {}
-        }
-        out
+        mark_style_modes(&s);
+        Self::from_style_unhooked(s)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn from_style_ref(s: &Style) -> Self {
-        Self::from_style(s.clone())
+        mark_style_modes(s);
+        Self::from_style_unhooked(s.clone())
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn from_style_preserving_display(&self, s: Style) -> Self {
+        mark_style_modes(&s);
         let mut out = Self::from_style_unhooked(s);
-        match out.display() {
-            Display::Grid => crate::register_css_grid_layout(),
-            Display::Block | Display::FlowRoot => crate::register_block_layout(),
-            Display::None if out.extra.as_deref().is_some_and(ColdStyle::has_grid_fields) => {
-                crate::register_css_grid_layout();
-            }
-            Display::Flex | Display::None => {}
-        }
         if self.whole_rows() {
             out.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
         }
         out
     }
 
+    #[inline(always)]
     pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
         let whole = self.whole_rows();
         let mut s = self.to_style();
+        let prev_disp = s.display;
+        let prev_has_grid = style_has_grid_tracks(&s);
         f(&mut s);
-        *self = Self::from_style(s);
+        mark_style_mode_delta(prev_disp, prev_has_grid, &s);
+        *self = Self::from_style_unhooked(s);
         if whole {
             self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
         }
     }
 
+    #[inline(always)]
     pub fn modify_cold_preserve_display(&mut self, f: impl FnOnce(&mut Style)) {
         let whole = self.whole_rows();
         let prev_disp_bits = self.mode_flags & MODE_DISPLAY_MASK;
-        let prev_disp = self.display();
         let mut s = self.to_style();
+        let prev_disp = s.display;
+        let prev_has_grid = style_has_grid_tracks(&s);
         f(&mut s);
         let next_disp = s.display;
-        *self = Self::from_style(s);
+        mark_style_mode_delta(prev_disp, prev_has_grid, &s);
+        *self = Self::from_style_unhooked(s);
         if next_disp == prev_disp && prev_disp == Display::None {
             self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | prev_disp_bits;
         }
@@ -336,11 +356,11 @@ impl LayoutStyle {
 }
 
 impl From<Style> for LayoutStyle {
-    #[inline]
+    #[inline(always)]
     fn from(s: Style) -> Self { Self::from_style(s) }
 }
 impl From<&Style> for LayoutStyle {
-    #[inline]
+    #[inline(always)]
     fn from(s: &Style) -> Self { Self::from_style_ref(s) }
 }
 impl From<LayoutStyle> for Style {
