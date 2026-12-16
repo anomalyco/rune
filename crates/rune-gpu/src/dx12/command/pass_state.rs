@@ -13,9 +13,9 @@
 
 use std::sync::Arc;
 
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
-use windows::Win32::Graphics::Direct3D12::D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
-use windows::core::Interface;
+use crate::win_com::{
+    D3D_PRIMITIVE_TOPOLOGY, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, DxWrapper,
+};
 
 use crate::dx12::Dx12Error;
 use crate::dx12::pipeline::{

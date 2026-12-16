@@ -18,7 +18,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::win_com::d3d12::*;
 
 use super::Dx12Error;
 

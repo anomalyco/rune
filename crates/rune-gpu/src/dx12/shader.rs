@@ -12,10 +12,10 @@ use std::fmt;
 use std::ptr;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
-use windows::Win32::System::LibraryLoader::GetProcAddress;
-use windows::core::{HRESULT, Interface, PCSTR};
+use windows_sys::Win32::Foundation::HMODULE;
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+use crate::win_com::{DxWrapper, HResult, ID3DBlob};
 
 use crate::d3d11_interop::load_system_dll;
 
@@ -209,16 +209,16 @@ pub fn validate_dxbc_container(bytes: &[u8]) -> Result<(), ShaderError> {
 type D3DCompileFn = unsafe extern "system" fn(
     p_src_data: *const c_void,
     src_data_size: usize,
-    p_source_name: PCSTR,
+    p_source_name: *const u8,
     p_defines: *const c_void,
     p_include: *const c_void,
-    p_entrypoint: PCSTR,
-    p_target: PCSTR,
+    p_entrypoint: *const u8,
+    p_target: *const u8,
     flags1: u32,
     flags2: u32,
     pp_code: *mut *mut c_void,
     pp_error_msgs: *mut *mut c_void,
-) -> HRESULT;
+) -> HResult;
 
 static FXC_COMPILE_FN: OnceLock<D3DCompileFn> = OnceLock::new();
 
@@ -231,7 +231,7 @@ fn load_fxc_compile() -> Result<D3DCompileFn, ShaderError> {
     let module: HMODULE = load_system_dll("d3dcompiler_47.dll")
         .ok_or_else(|| ShaderError::CompilerUnavailable("d3dcompiler_47.dll missing in System32".into()))?;
     // SAFETY: `module` is a process-lifetime System32 `HMODULE` and symbol name is NUL-terminated.
-    let sym = unsafe { GetProcAddress(module, PCSTR(c"D3DCompile".as_ptr().cast())) }
+    let sym = unsafe { GetProcAddress(module, c"D3DCompile".as_ptr().cast()) }
         .ok_or_else(|| ShaderError::CompilerUnavailable("D3DCompile export missing".into()))?;
     // SAFETY: `D3DCompile` matches `D3DCompileFn` ABI.
     let func: D3DCompileFn = unsafe { std::mem::transmute_copy(&sym) };
@@ -264,11 +264,11 @@ pub fn compile_hlsl_fxc(
         compile(
             hlsl.as_ptr().cast(),
             hlsl.len(),
-            PCSTR::null(),
             ptr::null(),
             ptr::null(),
-            PCSTR(entry_c.as_ptr().cast()),
-            PCSTR(target_c.as_ptr().cast()),
+            ptr::null(),
+            entry_c.as_ptr().cast(),
+            target_c.as_ptr().cast(),
             D3DCOMPILE_OPT3,
             0,
             &mut code_raw,

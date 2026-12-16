@@ -11,21 +11,21 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{HMODULE, HWND};
-use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+use windows_sys::Win32::Foundation::{HMODULE, HWND};
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+use crate::win_com::{
+    ComInterface, ComUnknown, DxWrapper, Guid, HResult, IDCompositionDevice, IDCompositionTarget,
+    IDCompositionVisual, IDXGISwapChain3, hr_message,
 };
-use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
-use windows::Win32::System::LibraryLoader::GetProcAddress;
-use windows::core::{GUID, HRESULT, Interface, PCSTR};
 
 use crate::d3d11_interop::load_system_dll;
 
 type DCompositionCreateDevice2Fn = unsafe extern "system" fn(
     rendering_device: *mut c_void,
-    iid: *const GUID,
+    iid: *const Guid,
     dcomposition_device: *mut *mut c_void,
-) -> HRESULT;
+) -> HResult;
 
 static DCOMP_CREATE_FN: OnceLock<Result<DCompositionCreateDevice2Fn, &'static str>> =
     OnceLock::new();
@@ -34,7 +34,7 @@ fn load_dcomp_create_fn() -> Result<DCompositionCreateDevice2Fn, &'static str> {
     *DCOMP_CREATE_FN.get_or_init(|| {
         let module: HMODULE = load_system_dll("dcomp.dll").ok_or("dcomp.dll missing in System32")?;
         // SAFETY: `module` is a process-lifetime System32 `HMODULE` and symbol name is NUL-terminated.
-        let sym = unsafe { GetProcAddress(module, PCSTR(c"DCompositionCreateDevice2".as_ptr().cast())) }
+        let sym = unsafe { GetProcAddress(module, c"DCompositionCreateDevice2".as_ptr().cast()) }
             .ok_or("DCompositionCreateDevice2 export missing")?;
         // SAFETY: `DCompositionCreateDevice2` matches `DCompositionCreateDevice2Fn` ABI.
         let func: DCompositionCreateDevice2Fn = unsafe { std::mem::transmute_copy(&sym) };
@@ -64,10 +64,10 @@ impl DCompBound {
         unsafe {
             self.visual
                 .SetContent(swapchain)
-                .map_err(|e| format!("IDCompositionVisual::SetContent: {}", e.message()))?;
+                .map_err(|e| format!("IDCompositionVisual::SetContent: {}", hr_message(e)))?;
             self.device
                 .Commit()
-                .map_err(|e| format!("IDCompositionDevice::Commit: {}", e.message()))?;
+                .map_err(|e| format!("IDCompositionDevice::Commit: {}", hr_message(e)))?;
         }
         Ok(())
     }
@@ -76,7 +76,7 @@ impl DCompBound {
     pub fn clear_content(&self) {
         // SAFETY: passing `None` detaches the current visual content cleanly.
         unsafe {
-            self.visual.SetContent(None).ok();
+            self.visual.SetContent(None::<&ComUnknown>).ok();
             self.device.Commit().ok();
         }
     }
@@ -172,7 +172,7 @@ fn init_dcomp(hwnd: HWND) -> Result<DCompBound, String> {
     unsafe {
         create_fn(ptr::null_mut(), &IDCompositionDevice::IID, &mut raw_device)
             .ok()
-            .map_err(|e| format!("DCompositionCreateDevice2: {}", e.message()))?;
+            .map_err(|e| format!("DCompositionCreateDevice2: {}", hr_message(e)))?;
     }
     if raw_device.is_null() {
         return Err("DCompositionCreateDevice2 returned null".into());
@@ -181,13 +181,13 @@ fn init_dcomp(hwnd: HWND) -> Result<DCompBound, String> {
     let device = unsafe { IDCompositionDevice::from_raw(raw_device) };
     // SAFETY: `hwnd` is a caller-validated window handle; `false` attaches behind child HWNDs.
     let target = unsafe { device.CreateTargetForHwnd(hwnd, false) }
-        .map_err(|e| format!("IDCompositionDevice::CreateTargetForHwnd: {}", e.message()))?;
+        .map_err(|e| format!("IDCompositionDevice::CreateTargetForHwnd: {}", hr_message(e)))?;
     // SAFETY: creates a fresh `IDCompositionVisual` on the live `IDCompositionDevice`.
     let visual = unsafe { device.CreateVisual() }
-        .map_err(|e| format!("IDCompositionDevice::CreateVisual: {}", e.message()))?;
+        .map_err(|e| format!("IDCompositionDevice::CreateVisual: {}", hr_message(e)))?;
     // SAFETY: attaches `visual` as the root visual of `target`.
-    unsafe { target.SetRoot(&visual) }
-        .map_err(|e| format!("IDCompositionTarget::SetRoot: {}", e.message()))?;
+    unsafe { target.SetRoot(Some(&visual)) }
+        .map_err(|e| format!("IDCompositionTarget::SetRoot: {}", hr_message(e)))?;
     Ok(DCompBound {
         visual,
         target,
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn dcomp_state_transitions() {
         let mut state = DCompState::Cold;
-        let hwnd = HWND(ptr::without_provenance_mut(0x1234));
+        let hwnd: HWND = ptr::without_provenance_mut(0x1234);
         assert_eq!(
             state.step(DCompEvent::Bind { hwnd }),
             DCompEffect::Initialize { hwnd }

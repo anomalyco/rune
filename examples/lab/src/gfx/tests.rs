@@ -161,8 +161,7 @@ fn lab_gfx_release_gpu_drops_resources_and_rebuilds_cleanly() {
 #[allow(unsafe_code)]
 #[test]
 fn amd_removed_device_recreation_needs_release_gpu() {
-    use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
-    use windows::core::Interface;
+    use rune_gpu::win_com::{DxWrapper, ID3D12Device5};
 
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance = Gpu::instance();
@@ -325,8 +324,7 @@ fn amd_removed_device_recreation_needs_release_gpu() {
 fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
     use std::time::Duration;
     use rune_gpu::fallback::{GpuMode, LossEffect, LossEvent, LossState, Policy, step_loss};
-    use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
-    use windows::core::Interface;
+    use rune_gpu::win_com::{DxWrapper, ID3D12Device5};
 
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance = Gpu::instance();

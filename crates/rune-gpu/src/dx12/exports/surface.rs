@@ -4,9 +4,8 @@
 use core::fmt;
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::{HANDLE, RECT};
-use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
-use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, IDXGISwapChain3};
+use windows_sys::Win32::Foundation::{HANDLE, RECT};
+use crate::win_com::{DXGI_FRAME_STATISTICS, ID3D12Fence, IDXGISwapChain3};
 
 use crate::types::{
     BufferAddress, BufferSize, CommandEncoderDescriptor, DisplayHdrInfo, Extent3d, SubmissionIndex,

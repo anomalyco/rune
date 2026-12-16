@@ -25,8 +25,8 @@ use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::ptr;
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::*;
+use windows_sys::Win32::Foundation::RECT;
+use crate::win_com::{SendCom, d3d12::*};
 
 use crate::dx12::device::Dx12Device;
 use crate::dx12::pipeline::{Dx12BindGroup, Dx12ComputePipeline, Dx12RenderPipeline};
@@ -100,10 +100,10 @@ struct PendingBarrier {
 
 /// Concrete finished DX12 command buffer ready for `Dx12Queue::submit`.
 pub struct Dx12CommandBuffer {
-    pub(crate) allocator: Option<ID3D12CommandAllocator>,
+    pub(crate) allocator: Option<SendCom<ID3D12CommandAllocator>>,
     pub(crate) trim_state: Option<AllocatorTrimState>,
     pub(crate) stats: SubmissionStats,
-    pub(crate) list: Option<ID3D12GraphicsCommandList>,
+    pub(crate) list: Option<SendCom<ID3D12GraphicsCommandList>>,
     pub(crate) drain_marker: Option<(u32, u32)>,
     pub(crate) initial_tex_states: Vec<RecordedTextureStates>,
     pub(crate) initial_buf_states: Vec<RecordedBufferState>,
@@ -173,8 +173,8 @@ pub struct Dx12ComputePassDescriptor<'a> {
 /// until `Dx12Queue::submit()` so abandoned encoders never corrupt shared GPU state.
 pub struct Dx12CommandEncoder {
     pub(super) device: Dx12Device,
-    allocator: ID3D12CommandAllocator,
-    pub(super) list: Option<ID3D12GraphicsCommandList>,
+    allocator: SendCom<ID3D12CommandAllocator>,
+    pub(super) list: Option<SendCom<ID3D12GraphicsCommandList>>,
     encoding: EncodingState,
     list_state: ListState,
     trim_state: AllocatorTrimState,
@@ -192,7 +192,7 @@ pub struct Dx12CommandEncoder {
 impl Dx12CommandEncoder {
     pub(crate) fn new(device: &Dx12Device, label: types::Label<'_>) -> Result<Self, Dx12Error> {
         let (allocator, trim_state) = device.sync.acquire_allocator(device.vendor_id)?;
-        set_debug_name(&allocator, label);
+        set_debug_name(&*allocator, label);
         let mut encoding = EncodingState::Idle;
         let _ = encoding.step(EncodingEvent::Begin);
         Ok(Self {
@@ -386,14 +386,15 @@ impl Dx12CommandEncoder {
                     let _ = self.encoding.step(EncodingEvent::Fail);
                     Dx12Error::from_win("CreateCommandList", &e)
                 })?;
-                self.list = Some(list);
+                // SAFETY: command list is exclusively owned by this encoder and never aliased.
+                self.list = Some(unsafe { SendCom::from_wrapper(list) });
                 self.list_state = ListState::Open;
                 self.stats.lists += 1;
             }
             self.bind_descriptor_heaps();
         }
         self.flush_pending_barriers();
-        Ok(self.list.as_ref().expect("list opened above"))
+        Ok(self.list.as_deref().expect("list opened above"))
     }
 
     fn bind_descriptor_heaps(&self) {

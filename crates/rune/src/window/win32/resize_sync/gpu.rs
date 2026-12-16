@@ -11,12 +11,10 @@
 use rune_gpu::d3d11_interop::{
     D3d11Device, SharedFence, create_d3d11_device_for_luid, create_shared_fence, d3d12_device_luid,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
+use rune_gpu::win_com::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DxWrapper, IDXGIDevice3,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
-use windows::core::Interface;
 
 mod ring;
 #[cfg(test)]
@@ -159,7 +157,7 @@ impl DragDevice {
         // SAFETY: plain status query on the live D3D11 COM device.
         let d3d11_ok = d3d12_ok && unsafe { self.d3d11.device.GetDeviceRemovedReason() }.is_ok();
         // SAFETY: plain status query on the live DXGI factory.
-        let factory_current = d3d11_ok && unsafe { self.d3d11.factory.IsCurrent() }.as_bool();
+        let factory_current = d3d11_ok && unsafe { self.d3d11.factory.IsCurrent() };
         drag_device_usable(same_d3d12, d3d12_ok, d3d11_ok, factory_current)
     }
 
@@ -235,7 +233,7 @@ impl DragDevice {
                 unsafe {
                     self.release
                         .d3d11
-                        .SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE(self.fence_event))
+                        .SetEventOnCompletion(target, self.fence_event)
                 }
                 .map_err(|e| d3d_err("D3D11 release fence SetEventOnCompletion", &e))
             },

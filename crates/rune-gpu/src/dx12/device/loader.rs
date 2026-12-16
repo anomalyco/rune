@@ -8,12 +8,13 @@ use std::ptr;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use windows::Win32::Foundation::{FALSE, HMODULE};
-use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, ID3DBlob};
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::LibraryLoader::GetProcAddress;
-use windows::core::{BOOL, GUID, HRESULT, Interface, PCSTR};
+use windows_sys::Win32::Foundation::{FALSE, HMODULE};
+use windows_sys::core::BOOL;
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+use crate::win_com::d3d12::*;
+use crate::win_com::dxgi::*;
+use crate::win_com::{ComInterface, D3D_FEATURE_LEVEL, DxWrapper, Guid, HResult, ID3DBlob};
 
 use crate::d3d11_interop::load_system_dll;
 use crate::dx12::Dx12Error;
@@ -62,25 +63,25 @@ impl Drop for Dx12Live {
 type D3D12CreateDeviceFn = unsafe extern "system" fn(
     p_adapter: *mut c_void,
     minimum_feature_level: D3D_FEATURE_LEVEL,
-    riid: *const GUID,
+    riid: *const Guid,
     pp_device: *mut *mut c_void,
-) -> HRESULT;
+) -> HResult;
 
 type D3D12SerializeRootSignatureFn = unsafe extern "system" fn(
     p_root_signature: *const D3D12_ROOT_SIGNATURE_DESC,
     version: D3D_ROOT_SIGNATURE_VERSION,
     pp_blob: *mut *mut c_void,
     pp_error_blob: *mut *mut c_void,
-) -> HRESULT;
+) -> HResult;
 
 type D3D12GetDebugInterfaceFn =
-    unsafe extern "system" fn(riid: *const GUID, ppv_debug: *mut *mut c_void) -> HRESULT;
+    unsafe extern "system" fn(riid: *const Guid, ppv_debug: *mut *mut c_void) -> HResult;
 
 type CreateDXGIFactory2Fn = unsafe extern "system" fn(
     flags: u32,
-    riid: *const GUID,
+    riid: *const Guid,
     pp_factory: *mut *mut c_void,
-) -> HRESULT;
+) -> HResult;
 
 /// Dynamically loaded System32-only `d3d12.dll` + `dxgi.dll` entry points.
 /// Zero shader compiler DLL (`d3dcompiler_47.dll` / `dxcompiler.dll`) or `dcomp.dll` is loaded.
@@ -104,14 +105,14 @@ impl D3d12Lib {
             let dxgi_mod = load_system_dll("dxgi.dll").ok_or("dxgi.dll missing in System32")?;
             // SAFETY: System32 DLLs remain loaded for process lifetime; symbol names are NUL-terminated.
             unsafe {
-                let c_dev = GetProcAddress(d3d12_mod, PCSTR(c"D3D12CreateDevice".as_ptr().cast()))
+                let c_dev = GetProcAddress(d3d12_mod, c"D3D12CreateDevice".as_ptr().cast())
                     .ok_or("D3D12CreateDevice export missing")?;
                 let s_rs = GetProcAddress(
                     d3d12_mod,
-                    PCSTR(c"D3D12SerializeRootSignature".as_ptr().cast()),
+                    c"D3D12SerializeRootSignature".as_ptr().cast(),
                 )
                 .ok_or("D3D12SerializeRootSignature export missing")?;
-                let c_fac = GetProcAddress(dxgi_mod, PCSTR(c"CreateDXGIFactory2".as_ptr().cast()))
+                let c_fac = GetProcAddress(dxgi_mod, c"CreateDXGIFactory2".as_ptr().cast())
                     .ok_or("CreateDXGIFactory2 export missing")?;
                 Ok(Arc::new(Self {
                     d3d12_mod,
@@ -129,7 +130,7 @@ impl D3d12Lib {
         // SAFETY: optional debug interface queried strictly when validation is requested.
         unsafe {
             if let Some(sym) =
-                GetProcAddress(self.d3d12_mod, PCSTR(c"D3D12GetDebugInterface".as_ptr().cast()))
+                GetProcAddress(self.d3d12_mod, c"D3D12GetDebugInterface".as_ptr().cast())
             {
                 let func: D3D12GetDebugInterfaceFn = std::mem::transmute_copy(&sym);
                 let mut raw: *mut c_void = ptr::null_mut();
@@ -299,7 +300,7 @@ pub(crate) fn query_allow_tearing(factory: &IDXGIFactory4) -> bool {
             size_of::<BOOL>() as u32,
         )
     };
-    res.is_ok() && allow_tearing.as_bool()
+    res.is_ok() && allow_tearing != 0
 }
 
 pub(crate) fn decode_adapter_name(desc: &DXGI_ADAPTER_DESC1) -> String {

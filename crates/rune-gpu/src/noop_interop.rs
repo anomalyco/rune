@@ -98,12 +98,10 @@ mod vulkan_stubs {
 
 #[cfg(target_os = "windows")]
 mod dx12_stubs {
-    use windows::Win32::Foundation::{HANDLE, LUID, RECT};
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_STATES, ID3D12Device, ID3D12Fence, ID3D12Resource,
-    };
-    use windows::Win32::Graphics::Dxgi::{
-        DXGI_FRAME_STATISTICS, IDXGIAdapter1, IDXGIFactory4, IDXGISwapChain3,
+    use windows_sys::Win32::Foundation::{HANDLE, LUID, RECT};
+    use crate::win_com::{
+        D3D12_RESOURCE_STATES, DXGI_FRAME_STATISTICS, ID3D12Device, ID3D12Fence, ID3D12Resource,
+        IDXGIAdapter1, IDXGIFactory4, IDXGISwapChain3,
     };
 
     use crate::noop::resources::{NoopShaderModule, NoopTexture};

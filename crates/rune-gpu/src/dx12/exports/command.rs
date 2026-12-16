@@ -8,7 +8,7 @@ use core::ops::{Range, RangeBounds};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::win_com::d3d12::*;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{

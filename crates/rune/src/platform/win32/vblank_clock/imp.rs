@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Dxgi::{
+use rune_gpu::win_com::{
     CreateDXGIFactory1, DXGI_OUTPUT_DESC, IDXGIFactory1, IDXGIOutput,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -130,8 +130,8 @@ fn bind_dxgi_output(target: MonitorKey) -> Option<BoundDxgiOutput> {
             // SAFETY: `output` is a live `IDXGIOutput`.
             if let Ok(desc) = unsafe { output.GetDesc() } {
                 candidates.push((
-                    MonitorKey::from_raw(desc.Monitor.0 as usize),
-                    desc.AttachedToDesktop.as_bool(),
+                    MonitorKey::from_raw(desc.Monitor as usize),
+                    desc.AttachedToDesktop != 0,
                 ));
                 outputs.push((output, desc));
             }
@@ -221,7 +221,7 @@ impl Win10VblankBackend {
                             .bound
                             .as_ref()
                             // SAFETY: `factory` is a live `IDXGIFactory1`.
-                            .is_some_and(|b| unsafe { b.factory.IsCurrent() }.as_bool());
+                            .is_some_and(|b| unsafe { b.factory.IsCurrent() });
                         if let BindAction::Rebind(_) =
                             st.binding
                                 .prepare_wait(target_monitor, epoch, factory_current)
@@ -245,7 +245,7 @@ impl Win10VblankBackend {
                         let call_end_qpc = query_qpc().unwrap_or(call_start_qpc);
                         let hr = match wait_res {
                             Ok(()) => 0,
-                            Err(err) => err.code().0,
+                            Err(err) => err.0,
                         };
                         if st.binding.on_wait_hresult(hr) == DxgiWaitOutcome::ErrorRebind {
                             st.bound = None;

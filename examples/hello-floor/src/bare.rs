@@ -28,20 +28,18 @@ fn main() {
 #[cfg(windows)]
 #[allow(unsafe_code, clippy::unwrap_used, clippy::expect_used)]
 mod bare {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::ptr;
 
-    use windows::Win32::Foundation::*;
-    use windows::Win32::Graphics::Direct3D::*;
-    use windows::Win32::Graphics::Direct3D11::*;
-    use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::*;
-    use windows::Win32::Graphics::Dxgi::*;
-    use windows::Win32::Graphics::Gdi::*;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-    use windows::Win32::UI::HiDpi::*;
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    use windows::core::{Interface, w};
+    use rune_gpu::win_com::*;
+    use windows_sys::Win32::Foundation::*;
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::UI::HiDpi::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const BG: [f32; 4] = [0x1e as f32 / 255.0, 0x1e as f32 / 255.0, 0x1e as f32 / 255.0, 1.0];
 
@@ -67,6 +65,7 @@ mod bare {
 
     thread_local! {
         static GPU: RefCell<Gpu> = const { RefCell::new(Gpu::None) };
+        static BG_BRUSH: Cell<HBRUSH> = const { Cell::new(ptr::null_mut()) };
     }
 
     /// Clears and presents one frame (after a resize: at the new size), at the `frame` step.
@@ -89,10 +88,11 @@ mod bare {
                     }
                     Gpu::D3d12 { device, queue, alloc, list, swap, heap, fence, value } => {
                         if fence.GetCompletedValue() < *value {
-                            let e = CreateEventW(None, false, false, None).unwrap();
+                            let e = CreateEventW(ptr::null(), 0, 0, ptr::null());
+                            assert!(!e.is_null());
                             fence.SetEventOnCompletion(*value, e).unwrap();
                             WaitForSingleObject(e, INFINITE);
-                            CloseHandle(e).ok();
+                            CloseHandle(e);
                         }
                         if let Some((w, h)) = resize {
                             swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).ok();
@@ -134,21 +134,24 @@ mod bare {
                     let dc = BeginPaint(h, &mut ps);
                     // Whatever presents nothing shows the class's fill.
                     if GPU.with_borrow(|g| !matches!(g, Gpu::D3d12 { .. } | Gpu::D3d11 { draws: true, .. })) {
-                        FillRect(dc, &ps.rcPaint, CreateSolidBrush(COLORREF(0x001e1e1e)));
+                        let brush = BG_BRUSH.get();
+                        if !brush.is_null() {
+                            FillRect(dc, &ps.rcPaint, brush);
+                        }
                     }
-                    EndPaint(h, &ps).ok().ok();
-                    LRESULT(0)
+                    EndPaint(h, &ps);
+                    0
                 }
                 WM_SIZE => {
-                    let (w, hh) = ((lp.0 & 0xffff) as u32, ((lp.0 >> 16) & 0xffff) as u32);
+                    let (w, hh) = ((lp & 0xffff) as u32, ((lp >> 16) & 0xffff) as u32);
                     if w > 0 && hh > 0 {
                         draw(Some((w, hh)));
                     }
-                    LRESULT(0)
+                    0
                 }
                 WM_DESTROY => {
                     PostQuitMessage(0);
-                    LRESULT(0)
+                    0
                 }
                 _ => DefWindowProcW(h, m, wp, lp),
             }
@@ -169,19 +172,23 @@ mod bare {
         // SAFETY: plain Win32 and Direct3D calls on the process's first thread; every pointer
         // passed is to a local that outlives its call, and the interfaces are kept in `GPU`.
         unsafe {
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).ok();
-            let instance = GetModuleHandleW(None).unwrap();
-            let class = w!("hello-floor-bare");
-            let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance.into(), lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap(), hbrBackground: CreateSolidBrush(COLORREF(0x001e1e1e)), ..Default::default() };
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let instance = GetModuleHandleW(ptr::null());
+            let class = wide_nul("hello-floor-bare");
+            let title = wide_nul("Hello floor (bare)");
+            let bg_brush = CreateSolidBrush(0x001e_1e1e);
+            BG_BRUSH.set(bg_brush);
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance, lpszClassName: class.as_ptr(), hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW), hbrBackground: bg_brush, ..std::mem::zeroed() };
             RegisterClassW(&wc);
             let scale = GetDpiForSystem() as f32 / 96.0;
             let (cw, ch) = ((480.0 * scale) as i32, (320.0 * scale) as i32);
             let style = WS_OVERLAPPEDWINDOW;
             let mut r = RECT { left: 0, top: 0, right: cw, bottom: ch };
-            AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), GetDpiForSystem()).ok();
-            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("Hello floor (bare)"), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, None, None, Some(instance.into()), None).unwrap();
-            let on = windows::core::BOOL(1);
-            windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const on).cast(), 4).ok();
+            AdjustWindowRectExForDpi(&mut r, style, 0, 0, GetDpiForSystem());
+            let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, ptr::null_mut(), ptr::null_mut(), instance, ptr::null());
+            assert!(!hwnd.is_null());
+            let on: BOOL = 1;
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&raw const on).cast(), 4);
             let factory = || -> IDXGIFactory2 { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap() };
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: cw as u32,
@@ -203,7 +210,7 @@ mod bare {
             match api.as_str() {
                 "d3d11" => {
                     let (mut device, mut ctx) = (None, None);
-                    D3D11CreateDevice(&adapter(), D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx)).unwrap();
+                    D3D11CreateDevice(Some(&adapter()), D3D_DRIVER_TYPE_UNKNOWN, ptr::null_mut(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx)).unwrap();
                     let (device, ctx): (ID3D11Device, ID3D11DeviceContext) = (device.unwrap(), ctx.unwrap());
                     if step <= Step::Queue {
                         GPU.set(Gpu::D3d11Device { _device: device, _ctx: ctx });
@@ -214,7 +221,7 @@ mod bare {
                 }
                 "d3d12" => {
                     let mut device: Option<ID3D12Device> = None;
-                    D3D12CreateDevice(&adapter(), D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+                    D3D12CreateDevice(Some(&adapter()), D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
                     let device = device.unwrap();
                     if step == Step::Device {
                         GPU.set(Gpu::D3d12Device { _device: device });
@@ -248,10 +255,10 @@ mod bare {
         draw(None);
         // SAFETY: the window made by `run`, on its thread; `msg` is this loop's.
         unsafe {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE).ok().ok();
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                TranslateMessage(&msg).ok().ok();
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) != 0 {
+                TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }

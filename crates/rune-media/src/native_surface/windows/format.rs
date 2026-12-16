@@ -21,7 +21,7 @@ pub(crate) const MAX_SHARED_DIM: u32 = 16384;
 
 #[cfg(target_os = "windows")]
 const _: () = {
-    use ::windows::Win32::Graphics::Dxgi::Common::{
+    use rune_gpu::win_com::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
         DXGI_FORMAT_R16G16B16A16_FLOAT,
     };

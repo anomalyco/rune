@@ -19,6 +19,9 @@ pub mod d3d11_interop;
 pub mod direct;
 #[cfg(target_os = "windows")]
 pub mod dx12;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod win_com;
 pub mod dx12_compiler;
 pub mod error_hub;
 pub mod experimental;

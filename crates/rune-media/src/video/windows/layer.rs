@@ -19,13 +19,37 @@ use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
-use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::*;
-use windows::core::{HRESULT, Interface};
+use rune_gpu::win_com::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12, DXGI_FORMAT_UNKNOWN,
+    DXGI_PRESENT, DXGI_SAMPLE_DESC, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO, DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, DxWrapper, HResult,
+    ID3D11Texture2D, IDXGIDevice, IDXGIFactoryMedia, IDXGISwapChain3,
+};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_TEX2D_VPIV, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Resource as WinD3d11Resource, ID3D11VideoContext1,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_TYPE as WinColorSpace, DXGI_RATIONAL as WinRational,
+};
+use windows::core::{IUnknown as WinUnknown, Interface as WinInterface};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 
-type CreateSurfaceHandle = unsafe extern "system" fn(u32, *const core::ffi::c_void, *mut HANDLE) -> HRESULT;
+type CreateSurfaceHandle = unsafe extern "system" fn(u32, *const core::ffi::c_void, *mut HANDLE) -> HResult;
+
+#[cold]
+#[inline(never)]
+fn win_err_cold(what: &str, err: &windows::core::Error) -> String {
+    format!("{what}: {}", err.message())
+}
 
 fn create_surface_handle_fn() -> Result<CreateSurfaceHandle, &'static str> {
     static CREATE_SURFACE_HANDLE: OnceLock<Result<CreateSurfaceHandle, &'static str>> =
@@ -79,7 +103,7 @@ impl Drop for Layer {
     fn drop(&mut self) {
         // SAFETY: the handle this layer made and nobody else closes.
         unsafe {
-            CloseHandle(self.handle).ok();
+            CloseHandle(self.handle);
         }
     }
 }
@@ -95,25 +119,44 @@ impl Layer {
         // SAFETY: the cached documented entry point at its documented signature; the handle it
         // writes is owned by this layer. The swap chain is made on the decoders' live device.
         unsafe {
-            let mut handle = HANDLE::default();
-            create(ALL_ACCESS, std::ptr::null(), &mut handle).ok().map_err(|e| hr_err_cold("composition surface", &e))?;
-            let swap = match swap_chain(&device, handle, buffer) {
-                Ok(swap) => swap,
-                Err(e) => {
-                    CloseHandle(handle).ok();
-                    return Err(e);
+            struct SurfaceHandleGuard(HANDLE);
+            impl SurfaceHandleGuard {
+                fn into_raw(self) -> HANDLE {
+                    let h = self.0;
+                    std::mem::forget(self);
+                    h
                 }
+            }
+            impl Drop for SurfaceHandleGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        // SAFETY: closes the composition surface handle owned by this guard on error.
+                        unsafe { CloseHandle(self.0); }
+                    }
+                }
+            }
+            let mut raw_handle: HANDLE = std::ptr::null_mut();
+            create(ALL_ACCESS, std::ptr::null(), &mut raw_handle).ok().map_err(|e| hr_err_cold("composition surface", &e))?;
+            if raw_handle.is_null() {
+                return Err("composition surface: null handle".into());
+            }
+            let handle_guard = SurfaceHandleGuard(raw_handle);
+            let swap = swap_chain(&device, handle_guard.0, buffer)?;
+            let dev_raw = device.device.as_raw();
+            let video: ID3D11VideoDevice = WinUnknown::from_raw_borrowed(&dev_raw).ok_or("no video processor")?.cast().map_err(|_| "no video processor")?;
+            let context: ID3D11VideoContext1 = {
+                let ctx = crate::lock::lock(&device.context);
+                let ctx_raw = ctx.as_raw();
+                WinUnknown::from_raw_borrowed(&ctx_raw).ok_or("no video processor")?.cast().map_err(|_| "no video processor")?
             };
-            let video: ID3D11VideoDevice = device.device.cast().map_err(|_| "no video processor")?;
-            let context: ID3D11VideoContext1 = device.context.cast().map_err(|_| "no video processor")?;
-            Ok(Layer { id: next_id(), swap, handle, size, buffer, video, context, processor: None, inputs: VecDeque::new(), picture })
+            Ok(Layer { id: next_id(), swap, handle: handle_guard.into_raw(), size, buffer, video, context, processor: None, inputs: VecDeque::new(), picture })
         }
     }
 
     /// The layer's id and its DirectComposition surface handle, for the window's
     /// `CreateSurfaceFromHandle`.
     pub(super) fn surface(&self) -> LayerSurface {
-        LayerSurface { id: self.id, handle: self.handle.0 as usize }
+        LayerSurface { id: self.id, handle: self.handle as usize }
     }
 
     /// The video's place changed size: the swap chain follows; the next picture fills it.
@@ -145,7 +188,9 @@ impl Layer {
                 desc.Anonymous.Texture2D = D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: index };
                 let mut view = None;
                 // SAFETY: a view of a live decoder texture on this device.
-                unsafe { self.video.CreateVideoProcessorInputView(texture, enumerator, &desc, Some(&mut view)) }.map_err(|e| hr_err_cold("video input", &e))?;
+                let tex_raw = texture.as_raw();
+                let tex_win = unsafe { WinD3d11Resource::from_raw_borrowed(&tex_raw) }.ok_or("video input")?;
+                unsafe { self.video.CreateVideoProcessorInputView(tex_win, enumerator, &desc, Some(&mut view)) }.map_err(|e| win_err_cold("video input", &e))?;
                 let view = view.ok_or("video input")?;
                 // A decoder cycles a handful of textures; a new decoder's are new keys.
                 if self.inputs.len() >= 32 {
@@ -160,7 +205,7 @@ impl Layer {
         let done = unsafe { self.context.VideoProcessorBlt(processor, output, 0, std::slice::from_ref(&stream)) };
         // SAFETY: drops the reference the stream took above, once.
         unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
-        done.map_err(|e| hr_err_cold("scale picture", &e))
+        done.map_err(|e| win_err_cold("scale picture", &e))
     }
 
     /// Shows the last blitted picture at the display's next refresh.
@@ -174,7 +219,7 @@ impl Layer {
     /// to each present's next buffer).
     fn processor(&self) -> Result<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, ID3D11VideoProcessorOutputView), String> {
         let (x, y, w, h) = self.picture.crop;
-        let rate = DXGI_RATIONAL { Numerator: (1.0 / self.picture.frame().max(1e-3)).round() as u32, Denominator: 1 };
+        let rate = WinRational { Numerator: (1.0 / self.picture.frame().max(1e-3)).round() as u32, Denominator: 1 };
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
@@ -187,18 +232,20 @@ impl Layer {
         };
         // SAFETY: video processor setup on this device; the buffer is the swap chain's own.
         unsafe {
-            let enumerator = self.video.CreateVideoProcessorEnumerator(&desc).map_err(|e| hr_err_cold("video processor", &e))?;
-            let processor = self.video.CreateVideoProcessor(&enumerator, 0).map_err(|e| hr_err_cold("video processor", &e))?;
+            let enumerator = self.video.CreateVideoProcessorEnumerator(&desc).map_err(|e| win_err_cold("video processor", &e))?;
+            let processor = self.video.CreateVideoProcessor(&enumerator, 0).map_err(|e| win_err_cold("video processor", &e))?;
             let buffer: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(|e| hr_err_cold("video layer buffer", &e))?;
             let out = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, ..Default::default() };
             let mut output = None;
-            self.video.CreateVideoProcessorOutputView(&buffer, &enumerator, &out, Some(&mut output)).map_err(|e| hr_err_cold("video output", &e))?;
+            let buf_raw = buffer.as_raw();
+            let buf_win = WinD3d11Resource::from_raw_borrowed(&buf_raw).ok_or("video output")?;
+            self.video.CreateVideoProcessorOutputView(buf_win, &enumerator, &out, Some(&mut output)).map_err(|e| win_err_cold("video output", &e))?;
             let c = &self.context;
             c.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             // No denoising, edge enhancement or other "improvements": the picture as decoded.
             c.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            c.VideoProcessorSetStreamColorSpace1(&processor, 0, input_space(&self.picture));
-            c.VideoProcessorSetOutputColorSpace1(&processor, OUTPUT_COLOR_SPACE);
+            c.VideoProcessorSetStreamColorSpace1(&processor, 0, WinColorSpace(input_space(&self.picture).0));
+            c.VideoProcessorSetOutputColorSpace1(&processor, WinColorSpace(OUTPUT_COLOR_SPACE.0));
             let source = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
             let target = RECT { left: 0, top: 0, right: self.buffer.0 as i32, bottom: self.buffer.1 as i32 };
             c.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&source));
@@ -237,7 +284,7 @@ unsafe fn swap_chain(device: &Device, handle: HANDLE, size: (u32, u32)) -> Resul
     unsafe {
         let factory: IDXGIFactoryMedia = device.device.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|a| a.GetParent()).map_err(|e| hr_err_cold("DXGI media factory", &e))?;
         let swap: IDXGISwapChain3 = factory
-            .CreateSwapChainForCompositionSurfaceHandle(&device.device, Some(handle), &desc, None)
+            .CreateSwapChainForCompositionSurfaceHandle(&device.device, handle, &desc, None)
             .and_then(|s| s.cast())
             .map_err(|e| hr_err_cold("video layer", &e))?;
         swap.SetColorSpace1(OUTPUT_COLOR_SPACE).map_err(|e| hr_err_cold("video layer colours", &e))?;

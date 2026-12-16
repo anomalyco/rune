@@ -1,7 +1,7 @@
 //! Pure unit tests for DX12 buffer read-state combination (#7762) and placed `DEFAULT` heap
 //! alignment gating (#7761).
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::win_com::d3d12::*;
 
 use super::{combine_buffer_state, is_pure_generic_read_state};
 use crate::dx12::upload::{

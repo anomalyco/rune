@@ -162,14 +162,14 @@ pub(in crate::window::host) fn submit_and_present_window(
         && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
     {
         if let Some([left, top, right, bottom]) = coalesce_dx12_present_rects(rects.as_slice()) {
-            surface.set_present_rects(&[windows::Win32::Foundation::RECT {
+            surface.set_present_rects(&[windows_sys::Win32::Foundation::RECT {
                 left,
                 top,
                 right,
                 bottom,
             }]);
         } else {
-            let mut buf = [windows::Win32::Foundation::RECT {
+            let mut buf = [windows_sys::Win32::Foundation::RECT {
                 left: 0,
                 top: 0,
                 right: 0,
@@ -177,7 +177,7 @@ pub(in crate::window::host) fn submit_and_present_window(
             }; crate::render::MAX_RECTS];
             let count = rects.len().min(buf.len());
             for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects.as_slice()) {
-                *d = windows::Win32::Foundation::RECT {
+                *d = windows_sys::Win32::Foundation::RECT {
                     left,
                     top,
                     right,

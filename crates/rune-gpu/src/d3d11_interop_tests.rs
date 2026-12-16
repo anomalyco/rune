@@ -147,7 +147,7 @@ fn system_dll_cache_releases_lock_across_load_and_frees_racing_duplicate() {
 
 #[cfg(target_os = "windows")]
 mod win32 {
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use crate::win_com::DXGI_FORMAT_B8G8R8A8_UNORM;
 
     use super::super::{
         create_d3d11_device_for_luid, create_shared_fence, create_shared_render_target,

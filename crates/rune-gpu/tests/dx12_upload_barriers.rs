@@ -22,7 +22,7 @@ use rune_gpu::dx12::{
     Dx12Error, Dx12Instance, Dx12PipelineLayoutDescriptor, Dx12Queue,
     Dx12RenderPassColorAttachment, Dx12RenderPassDepthStencilAttachment, Dx12RenderPassDescriptor,
 };
-use windows::Win32::Graphics::Direct3D12::{
+use rune_gpu::win_com::{
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER,
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,

@@ -11,13 +11,14 @@ use std::ptr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-use windows::Win32::Foundation::LUID;
-use windows::Win32::Graphics::Direct3D::{
+use windows_sys::Win32::Foundation::{HWND, LUID};
+
+use crate::win_com::d3d12::*;
+use crate::win_com::dxgi::*;
+use crate::win_com::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1,
+    DxWrapper,
 };
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::*;
-use windows::core::Interface;
 
 pub(crate) use loader::{Dx12Counters, Dx12Live};
 use loader::{decode_adapter_name, query_allow_tearing, query_driver_version};
@@ -95,7 +96,7 @@ impl Dx12Instance {
     /// Returns whether this DXGI factory is still current (no display/adapter topology change).
     pub fn is_current(&self) -> bool {
         // SAFETY: `IsCurrent` is a read-only query on a live `IDXGIFactory4`.
-        unsafe { self.factory.IsCurrent() }.as_bool()
+        unsafe { self.factory.IsCurrent() }
     }
 
     /// Zero-device DXGI adapter enumeration: reads ONLY `IDXGIAdapter1::GetDesc1()` without ever
@@ -173,7 +174,7 @@ impl Dx12Instance {
     /// `hwnd` must be a valid Win32 window handle that outlives the returned [`Dx12Surface`].
     pub unsafe fn create_surface_for_hwnd(
         &self,
-        hwnd: windows::Win32::Foundation::HWND,
+        hwnd: HWND,
     ) -> Dx12Surface {
         Dx12Surface::for_hwnd(self.factory.clone(), self.allow_tearing, hwnd)
             .with_waitable_mode(self.waitable_mode.clone())
@@ -312,7 +313,7 @@ impl Dx12Adapter {
             )
         }
         .is_ok()
-            && arch.UMA.as_bool();
+            && arch.UMA != 0;
 
         let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         // SAFETY: `opts` matches `D3D12_FEATURE_D3D12_OPTIONS`.
