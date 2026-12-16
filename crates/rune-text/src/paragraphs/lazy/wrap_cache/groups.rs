@@ -11,13 +11,14 @@ use crate::layout::cache::CacheLease;
 use super::super::super::Flow;
 use super::super::fixed_wrap::{PROP_WRAP_MAX_BYTES, is_soft_wrap_before};
 use super::super::{AsciiLine, FixedWrapCfg, FixedWrapMetrics, advance_waiting_y};
-use super::rows::{CHUNK_ROWS, WrapLineage};
+use super::rows::CHUNK_ROWS;
+use super::stage::{GroupStage, GroupTag};
 use super::{FIXED_WRAP_ROW_MAX_BYTES, FixedWrapRow};
 
 /// Minimum source-row byte length eligible for compact break-group width caching.
 pub(crate) const GROUP_MIN_BYTES: usize = 48;
 /// Maximum encoded `u16` words stored for a single source row (`0..=1023`).
-const MAX_ROW_GROUP_WORDS: usize = 1023;
+pub(super) const MAX_ROW_GROUP_WORDS: usize = 1023;
 
 /// Value-based stamp key distinguishing exact break-group width encodings.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -147,7 +148,7 @@ pub(in crate::paragraphs) fn encode_break_groups(
         BreakGroupPlan::Proportional { table_addr, .. } if fw.proportional => {
             ascii.shape_plan.as_ref().filter(|sp| Arc::as_ptr(&sp.table).addr() == table_addr)
         }
-        BreakGroupPlan::FixedCell { cell_bits } if !fw.proportional && ascii.advance[0].to_bits() == cell_bits => None,
+        BreakGroupPlan::FixedCell { cell_bits, .. } if !fw.proportional && ascii.advance[0].to_bits() == cell_bits => None,
         _ => return false,
     };
     if fw.proportional && shape_plan.is_none() { return false; }
@@ -266,6 +267,33 @@ pub(in crate::paragraphs) fn measure_break_groups(
     Some(FixedWrapMetrics { height, widths: [width, full_width], lines, has_tab: false, w_lo: out_lo, w_hi: out_hi })
 }
 
+/// Shared accounting root for a lineage of copy-on-write `ChunkedRows` siblings.
+pub(super) struct WrapLineage {
+    live_bytes: std::cell::Cell<usize>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    lease: CacheLease,
+}
+
+#[inline] pub(super) const fn lineage_box_bytes() -> usize { (2 * size_of::<usize>()).saturating_add(size_of::<WrapLineage>()) }
+
+impl WrapLineage {
+    pub(super) fn new() -> Rc<Self> {
+        let base = lineage_box_bytes();
+        let mut lease = CacheLease::default();
+        lease.set(base);
+        Rc::new(Self { live_bytes: std::cell::Cell::new(base), lease })
+    }
+
+    #[inline] pub(super) fn add(&self, delta: usize) { self.live_bytes.set(self.live_bytes.get().saturating_add(delta)); }
+    #[cfg(test)] #[inline] pub(super) fn live_bytes(&self) -> usize { self.live_bytes.get() }
+    #[inline] pub(super) fn sub(&self, delta: usize) {
+        let cur = self.live_bytes.get();
+        debug_assert!(cur >= delta, "WrapLineage live_bytes underflow: cur={cur}, delta={delta}");
+        self.live_bytes.set(cur.saturating_sub(delta));
+    }
+    #[cfg(test)] #[inline] pub(super) fn header_lease_bytes(&self) -> usize { self.lease.bytes() }
+}
+
 /// Immutable-when-shared break-group word slab referenced by a `RowChunk` (cloned in `O(1)` across
 /// width-resize updates and byte-offset shifts).
 pub(super) struct GroupBlock {
@@ -371,6 +399,44 @@ impl FlatGroups {
         }
         Self { offs, words }
     }
+
+    /// Moves `groups.words` directly into [`FlatGroups`] when staged ranges are contiguously packed,
+    /// avoiding a transient duplicate word buffer; falls back to bounded copy when reordered.
+    pub(super) fn from_staged_packed(groups: GroupStage, row_count: usize, group_budget: usize, on_peak: impl FnOnce(usize)) -> Self {
+        let stage_bytes = groups.allocated_bytes();
+        let GroupStage { tags, mut words } = groups;
+        if row_count == 0 || words.is_empty() {
+            on_peak(stage_bytes);
+            return Self::empty();
+        }
+        let offs_bytes = row_count.saturating_add(1).saturating_mul(size_of::<u32>());
+        let (mut cursor, mut packed) = (0usize, true);
+        for i in 0..row_count {
+            let t = tags.get(i).copied().unwrap_or(GroupTag::NONE);
+            if t.is_none() { continue; }
+            if t.is_keep() || (t.raw() as u32 as usize) != cursor { packed = false; break; }
+            cursor = cursor.saturating_add((t.raw() >> 32) as usize);
+        }
+        if packed && cursor > 0 && stage_bytes.saturating_add(offs_bytes) <= group_budget {
+            let (mut offs, mut cur) = (Vec::new(), 0u32);
+            offs.reserve_exact(row_count + 1);
+            offs.push(0u32);
+            for i in 0..row_count {
+                let t = tags.get(i).copied().unwrap_or(GroupTag::NONE);
+                if !t.is_none() { cur = cur.saturating_add((t.raw() >> 32) as u32); }
+                offs.push(cur);
+            }
+            on_peak(stage_bytes.saturating_add(offs.capacity().saturating_mul(size_of::<u32>())));
+            drop(tags);
+            words.truncate(cursor);
+            words.shrink_to_fit();
+            let fg = Self { offs, words };
+            return if fg.heap_bytes() <= group_budget { fg } else { Self::empty() };
+        }
+        let fg = Self::from_rows_exact(row_count, |i| tags.get(i).copied().unwrap_or(GroupTag::NONE).slice(&words), group_budget.saturating_sub(stage_bytes));
+        on_peak(stage_bytes.saturating_add(fg.heap_bytes()));
+        fg
+    }
 }
 
 /// Bounded streaming builder for [`FlatGroups`] used during sorted flat merges.
@@ -389,17 +455,26 @@ impl FlatGroupsBuilder {
     }
 
     #[inline]
-    pub(super) fn push(&mut self, row_idx: usize, w: &[u16]) {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.offs.capacity().saturating_mul(size_of::<u32>()).saturating_add(self.words.capacity().saturating_mul(size_of::<u16>()))
+    }
+
+    #[inline] pub(super) fn push(&mut self, row_idx: usize, w: &[u16]) { self.push_bounded(row_idx, w, usize::MAX); }
+
+    #[inline]
+    pub(super) fn push_bounded(&mut self, row_idx: usize, w: &[u16], avail_total: usize) {
         if self.max_words == 0 { return; }
-        if !w.is_empty() && self.words.len().saturating_add(w.len()) <= self.max_words {
+        let offs_bytes = self.max_rows.saturating_add(1).saturating_mul(size_of::<u32>());
+        let max_w = self.max_words.min(avail_total.saturating_sub(offs_bytes) / size_of::<u16>());
+        let needed = self.words.len().saturating_add(w.len());
+        if !w.is_empty() && needed <= max_w && offs_bytes <= avail_total {
             if self.offs.is_empty() {
                 self.offs.reserve_exact(self.max_rows + 1);
                 self.offs.resize(row_idx + 1, 0);
             }
-            let needed = self.words.len() + w.len();
             if needed > self.words.capacity() {
                 let cur = self.words.capacity();
-                let next = if cur == 0 { 64.max(needed) } else { cur.saturating_mul(2).max(needed) }.min(self.max_words);
+                let next = if cur == 0 { 64.max(needed) } else { cur.saturating_mul(2).max(needed) }.min(max_w);
                 self.words.reserve_exact(next - self.words.len());
             }
             self.words.extend_from_slice(w);
@@ -415,156 +490,4 @@ impl FlatGroupsBuilder {
         let fg = FlatGroups { offs: self.offs, words: self.words };
         if fg.heap_bytes() <= group_budget { fg } else { FlatGroups::empty() }
     }
-}
-
-/// Compact per-staged-row tag parallel to `WrapStage::rows` (`0` = none, `u64::MAX` = keep).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct GroupTag(u64);
-
-impl GroupTag {
-    pub(super) const NONE: Self = Self(0);
-    pub(super) const KEEP: Self = Self(u64::MAX);
-
-    #[inline]
-    pub(super) fn from_range(start: usize, len: usize) -> Option<Self> {
-        if len == 0 || len > MAX_ROW_GROUP_WORDS { return None; }
-        let packed = u64::from(u32::try_from(start).ok()?) | ((len as u64) << 32);
-        debug_assert!(packed != 0 && packed != u64::MAX);
-        Some(Self(packed))
-    }
-
-    #[inline] pub(super) const fn is_keep(self) -> bool { self.0 == u64::MAX }
-    #[inline] pub(super) const fn is_none(self) -> bool { self.0 == 0 }
-
-    #[inline]
-    pub(super) fn slice<'a>(self, words: &'a [u16]) -> &'a [u16] {
-        if self.0 == 0 || self.0 == u64::MAX { &[] } else { &words[self.0 as u32 as usize..(self.0 as u32 as usize) + (self.0 >> 32) as usize] }
-    }
-}
-
-/// Pass-local break-group staging buffer parallel to `WrapStage::rows` (`0` bytes when unused).
-#[derive(Default)]
-pub(super) struct GroupStage {
-    pub(super) tags: Vec<GroupTag>,
-    pub(super) words: Vec<u16>,
-}
-
-impl GroupStage {
-    #[inline] pub(super) const fn new() -> Self { Self { tags: Vec::new(), words: Vec::new() } }
-
-    #[inline]
-    pub(super) fn allocated_bytes(&self) -> usize {
-        self.tags.capacity().saturating_mul(size_of::<GroupTag>())
-            .saturating_add(self.words.capacity().saturating_mul(size_of::<u16>()))
-    }
-
-    #[inline] pub(super) fn tag(&self, idx: usize) -> GroupTag { self.tags.get(idx).copied().unwrap_or(GroupTag::NONE) }
-    #[inline] pub(super) fn row_words(&self, idx: usize) -> &[u16] { self.tag(idx).slice(&self.words) }
-}
-
-/// Normalized staged rows paired with their optional parallel break-group metadata.
-pub(super) struct StagedRows {
-    pub(super) rows: Vec<FixedWrapRow>,
-    pub(super) groups: GroupStage,
-}
-
-impl StagedRows {
-    #[inline] pub(super) const fn empty() -> Self { Self { rows: Vec::new(), groups: GroupStage::new() } }
-    #[inline] pub(super) fn len(&self) -> usize { self.rows.len() }
-    #[inline] pub(super) fn is_empty(&self) -> bool { self.rows.is_empty() }
-
-    #[inline]
-    pub(super) fn truncate(&mut self, n: usize) {
-        self.rows.truncate(n);
-        if !self.groups.tags.is_empty() { self.groups.tags.truncate(n); }
-    }
-}
-
-#[inline]
-fn grow_cap_bounded(cur: usize, needed: usize, min_init: usize, elem: usize, max_bytes: usize) -> Option<usize> {
-    if needed <= cur { return Some(cur); }
-    let max_cap = max_bytes / elem;
-    if needed > max_cap { return None; }
-    Some(if cur == 0 { min_init.max(needed) } else { cur.saturating_mul(2).max(needed) }.min(max_cap))
-}
-
-#[inline]
-fn reserve_to<T>(vec: &mut Vec<T>, target_cap: usize) {
-    if target_cap > vec.capacity() { vec.reserve_exact(target_cap - vec.len()); }
-}
-
-/// Pushes one row with optional break-group words or `keep_existing` into `(rows, groups)` while
-/// keeping `rows + groups` capacity strictly inside `rem_bytes`.
-pub(super) fn push_staged_row(
-    rows: &mut Vec<FixedWrapRow>, groups: &mut GroupStage, row: FixedWrapRow,
-    words: Option<&[u16]>, keep_existing: bool, rem_bytes: usize,
-) {
-    const RB: usize = size_of::<FixedWrapRow>();
-    const TB: usize = size_of::<GroupTag>();
-    const WB: usize = size_of::<u16>();
-    let (next_r, tags_active) = (rows.len().saturating_add(1), !groups.tags.is_empty());
-    let (rc, tc, wc) = (rows.capacity(), groups.tags.capacity(), groups.words.capacity());
-
-    if let Some(ws) = words.filter(|w| !w.is_empty() && w.len() <= MAX_ROW_GROUP_WORDS)
-        && let Some(next_w) = groups.words.len().checked_add(ws.len())
-        && u32::try_from(groups.words.len()).is_ok()
-    {
-        let (min_r, min_t, min_w) = (next_r.max(rc).saturating_mul(RB), next_r.max(tc).saturating_mul(TB), next_w.max(wc).saturating_mul(WB));
-        if min_r.saturating_add(min_t).saturating_add(min_w) <= rem_bytes {
-            let nrc = grow_cap_bounded(rc, next_r, 16, RB, rem_bytes - min_t - min_w).unwrap_or(next_r.max(rc));
-            let ntc = grow_cap_bounded(tc, next_r, 16, TB, rem_bytes - nrc * RB - min_w).unwrap_or(next_r.max(tc));
-            let nwc = grow_cap_bounded(wc, next_w, 64, WB, rem_bytes - nrc * RB - ntc * TB).unwrap_or(next_w.max(wc));
-            reserve_to(rows, nrc);
-            reserve_to(&mut groups.tags, ntc);
-            reserve_to(&mut groups.words, nwc);
-            if !tags_active && !rows.is_empty() { groups.tags.resize(rows.len(), GroupTag::NONE); }
-            let start = groups.words.len();
-            groups.words.extend_from_slice(ws);
-            groups.tags.push(GroupTag::from_range(start, ws.len()).expect("checked range"));
-            rows.push(row);
-            return;
-        }
-    }
-
-    let word_bytes = wc.saturating_mul(WB);
-    if tags_active || keep_existing {
-        let (min_r, min_t) = (next_r.max(rc).saturating_mul(RB), next_r.max(tc).saturating_mul(TB));
-        if min_r.saturating_add(min_t).saturating_add(word_bytes) > rem_bytes { return; }
-        let nrc = grow_cap_bounded(rc, next_r, 16, RB, rem_bytes - min_t - word_bytes).unwrap_or(next_r.max(rc));
-        let ntc = grow_cap_bounded(tc, next_r, 16, TB, rem_bytes - nrc * RB - word_bytes).unwrap_or(next_r.max(tc));
-        reserve_to(rows, nrc);
-        reserve_to(&mut groups.tags, ntc);
-        if !tags_active && !rows.is_empty() { groups.tags.resize(rows.len(), GroupTag::NONE); }
-        groups.tags.push(if keep_existing { GroupTag::KEEP } else { GroupTag::NONE });
-        rows.push(row);
-        return;
-    }
-
-    let max_row_bytes = rem_bytes.saturating_sub(tc.saturating_mul(TB)).saturating_sub(word_bytes);
-    if let Some(nrc) = grow_cap_bounded(rc, next_r, 16, RB, max_row_bytes) {
-        reserve_to(rows, nrc);
-        rows.push(row);
-    }
-}
-
-/// Stable-sorts and overlap-deduplicates `(rows, tags)` in lockstep when `tags` is active.
-pub(super) fn normalize_rows_with_tags(rows: &mut Vec<FixedWrapRow>, tags: &mut Vec<GroupTag>) {
-    if rows.len() <= 1 { return; }
-    if !rows.is_sorted_by_key(|r| r.raw_start) {
-        let mut order: Vec<usize> = (0..rows.len()).collect();
-        order.sort_by_key(|&i| rows[i].raw_start);
-        let (mut nr, mut nt) = (Vec::with_capacity(order.len()), Vec::with_capacity(order.len()));
-        for i in order { nr.push(rows[i]); nt.push(tags[i]); }
-        (*rows, *tags) = (nr, nt);
-    }
-    let mut w = 0usize;
-    for r in 0..rows.len() {
-        if r + 1 < rows.len() && rows[r].raw_start == rows[r + 1].raw_start { continue; }
-        while w > 0 && rows[w - 1].end_u32() > rows[r].raw_start { w -= 1; }
-        rows[w] = rows[r];
-        tags[w] = tags[r];
-        w += 1;
-    }
-    rows.truncate(w);
-    tags.truncate(w);
 }

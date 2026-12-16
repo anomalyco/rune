@@ -17,6 +17,7 @@ mod groups_tests;
 mod mutate;
 mod rebreak;
 mod rows;
+mod stage;
 
 pub(in crate::paragraphs) use groups::{
     BreakGroupPlan, GROUP_MIN_BYTES, MonoCellSums, encode_break_groups, measure_break_groups,
@@ -28,6 +29,8 @@ pub(in crate::paragraphs) use rebreak::{
     take_wrap_cache_group_hits, take_wrap_cache_row_hits, take_wrap_cache_row_misses,
     take_wrap_cache_run_digest_hits, take_wrap_cache_run_rehashes,
 };
+#[cfg(test)]
+pub(super) use stage::take_wrap_cache_merge_peak_bytes;
 
 /// Maximum source-line byte length stored in a packed [`FixedWrapRow`] (`14` bits).
 pub(in crate::paragraphs) const FIXED_WRAP_ROW_MAX_BYTES: usize = (1 << 14) - 1;
@@ -118,10 +121,15 @@ impl FixedWrapRow {
     #[inline] const fn crlf(self) -> bool { self.packed & ROW_CRLF != 0 }
     #[inline] const fn sep_len(self) -> usize { if self.crlf() { 2 } else { 1 } }
     #[inline] fn hits(self, mw: f32) -> bool { self.w_lo <= mw && mw < self.w_hi }
+    #[inline] fn bits_eq(self, o: Self) -> bool {
+        self.raw_start == o.raw_start && self.packed == o.packed
+            && self.w_lo.to_bits() == o.w_lo.to_bits() && self.w_hi.to_bits() == o.w_hi.to_bits()
+            && self.width.to_bits() == o.width.to_bits() && self.full_width.to_bits() == o.full_width.to_bits()
+    }
 }
 
 /// Intermediate `KeyHasher` state captured right before hashing `(lines, "run")` for a span-free
-/// packed `fixed_wrap` run (`src_lines >= 2`).
+/// packed waiting run (`src_lines >= 2`) whose rows are cached (`fixed_wrap` or fully cached 1-line).
 #[derive(Clone, Copy, Debug)]
 struct FixedWrapRunDigest {
     raw_start: u32,
@@ -178,8 +186,7 @@ impl WrapCacheStamp {
 /// Pass-local staging buffer of newly measured [`FixedWrapRow`]s, optional break-group words, and
 /// [`FixedWrapRunDigest`]s in the *new* document's byte coordinates.
 pub(in crate::paragraphs) struct WrapStage {
-    rows: Vec<FixedWrapRow>,
-    groups: groups::GroupStage,
+    staged: stage::StagedRows,
     runs: Vec<FixedWrapRunDigest>,
     max_bytes: usize,
 }
@@ -191,10 +198,10 @@ impl Default for WrapStage {
 impl WrapStage {
     #[inline]
     pub(in crate::paragraphs) const fn with_max_bytes(max_bytes: usize) -> Self {
-        Self { rows: Vec::new(), groups: groups::GroupStage::new(), runs: Vec::new(), max_bytes }
+        Self { staged: stage::StagedRows::empty(), runs: Vec::new(), max_bytes }
     }
 
-    #[inline] pub(in crate::paragraphs) fn is_empty(&self) -> bool { self.rows.is_empty() && self.runs.is_empty() }
+    #[inline] pub(in crate::paragraphs) fn is_empty(&self) -> bool { self.staged.is_empty() && self.runs.is_empty() }
 
     #[inline]
     fn remaining_row_budget(&self) -> usize {
@@ -203,18 +210,14 @@ impl WrapStage {
 
     #[inline]
     pub(in crate::paragraphs) fn can_stage_groups(&self) -> bool {
-        let min_used = self.rows.len().saturating_mul(size_of::<FixedWrapRow>())
-            .saturating_add(if self.groups.tags.is_empty() { 0 } else { self.groups.tags.len().saturating_mul(size_of::<groups::GroupTag>()) })
-            .saturating_add(self.groups.words.len().saturating_mul(size_of::<u16>()));
-        min_used.saturating_add(size_of::<FixedWrapRow>() + size_of::<groups::GroupTag>() + size_of::<u16>())
-            <= self.remaining_row_budget()
+        self.staged.can_stage_groups(self.remaining_row_budget(), self.max_bytes)
     }
 
     #[inline]
     pub(in crate::paragraphs) fn push_row(&mut self, start: usize, byte_len: usize, m: FixedWrapMetrics, has_letter: bool, crlf: bool) {
         if let Some(row) = FixedWrapRow::new(start, byte_len, m, has_letter, crlf) {
             let rem = self.remaining_row_budget();
-            groups::push_staged_row(&mut self.rows, &mut self.groups, row, None, false, rem);
+            self.staged.push(row, None, false, rem, self.max_bytes);
         }
     }
 
@@ -222,7 +225,7 @@ impl WrapStage {
     pub(in crate::paragraphs) fn push_row_with_groups(&mut self, start: usize, byte_len: usize, m: FixedWrapMetrics, has_letter: bool, crlf: bool, words: &[u16]) {
         if let Some(row) = FixedWrapRow::new(start, byte_len, m, has_letter, crlf) {
             let rem = self.remaining_row_budget();
-            groups::push_staged_row(&mut self.rows, &mut self.groups, row, Some(words), false, rem);
+            self.staged.push(row, Some(words), false, rem, self.max_bytes);
         }
     }
 
@@ -230,16 +233,14 @@ impl WrapStage {
     pub(in crate::paragraphs) fn push_row_keep_groups(&mut self, start: usize, byte_len: usize, m: FixedWrapMetrics, has_letter: bool, crlf: bool) {
         if let Some(row) = FixedWrapRow::new(start, byte_len, m, has_letter, crlf) {
             let rem = self.remaining_row_budget();
-            groups::push_staged_row(&mut self.rows, &mut self.groups, row, None, true, rem);
+            self.staged.push(row, None, true, rem, self.max_bytes);
         }
     }
 
     #[inline]
     pub(in crate::paragraphs) fn push_run(&mut self, start: usize, end: usize, pre_lines_hash: u64) {
         let budget = payload_budget(self.max_bytes);
-        let row_bytes = self.rows.capacity().saturating_mul(size_of::<FixedWrapRow>())
-            .saturating_add(self.groups.allocated_bytes());
-        let max_run_bytes = (budget / 8).min(budget.saturating_sub(row_bytes));
+        let max_run_bytes = (budget / 8).min(budget.saturating_sub(self.staged.budget_bytes()));
         if self.runs.len().saturating_add(1).saturating_mul(size_of::<FixedWrapRunDigest>()) > max_run_bytes {
             return;
         }
@@ -249,55 +250,32 @@ impl WrapStage {
     }
 
     #[inline]
-    fn mark(&self) -> (usize, usize, usize, bool) {
-        (self.rows.len(), self.runs.len(), self.groups.words.len(), !self.groups.tags.is_empty())
+    fn mark(&self) -> (usize, usize, usize, usize, bool) {
+        let (a, b, c, d) = self.staged.mark();
+        (a, b, c, self.runs.len(), d)
     }
 
     #[inline]
-    fn rollback(&mut self, (rm, runm, wm, had_tags): (usize, usize, usize, bool)) {
-        self.rows.truncate(rm);
+    fn rollback(&mut self, (a, b, c, runm, d): (usize, usize, usize, usize, bool)) {
+        self.staged.rollback((a, b, c, d));
         self.runs.truncate(runm);
-        if had_tags { self.groups.tags.truncate(rm); } else { self.groups.tags.clear(); }
-        self.groups.words.truncate(wm);
     }
 
     #[inline]
-    fn into_parts(self) -> (groups::StagedRows, Vec<FixedWrapRunDigest>) {
-        (groups::StagedRows { rows: self.rows, groups: self.groups }, self.runs)
-    }
+    fn into_parts(self) -> (stage::StagedRows, Vec<FixedWrapRunDigest>) { (self.staged, self.runs) }
 
-    #[cfg(test)] pub(super) fn row_len(&self) -> usize { self.rows.len() }
+    #[cfg(test)] pub(super) fn row_len(&self) -> usize { self.staged.len() }
     #[cfg(test)] pub(super) fn allocated_bytes(&self) -> usize {
-        self.rows.capacity().saturating_mul(size_of::<FixedWrapRow>())
-            .saturating_add(self.groups.allocated_bytes())
-            .saturating_add(self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>()))
+        self.staged.allocated_bytes().saturating_add(self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>()))
     }
 
     fn normalize(&mut self) {
-        if self.rows.len() > 1 {
-            if !self.groups.tags.is_empty() {
-                groups::normalize_rows_with_tags(&mut self.rows, &mut self.groups.tags);
-            } else {
-                if !self.rows.is_sorted_by_key(|r| r.raw_start) { self.rows.sort_by_key(|r| r.raw_start); }
-                let mut w = 0usize;
-                for r in 0..self.rows.len() {
-                    if r + 1 < self.rows.len() && self.rows[r].raw_start == self.rows[r + 1].raw_start { continue; }
-                    while w > 0 && self.rows[w - 1].end_u32() > self.rows[r].raw_start { w -= 1; }
-                    self.rows[w] = self.rows[r];
-                    w += 1;
-                }
-                self.rows.truncate(w);
-            }
-        }
+        self.staged.normalize();
         if self.runs.len() > 1 {
-            if !self.runs.is_sorted_by_key(|d| d.raw_start) {
-                self.runs.sort_by_key(|d| d.raw_start);
-            }
+            if !self.runs.is_sorted_by_key(|d| d.raw_start) { self.runs.sort_by_key(|d| d.raw_start); }
             let mut w = 0usize;
             for r in 0..self.runs.len() {
-                while w > 0 && self.runs[w - 1].raw_end > self.runs[r].raw_start {
-                    w -= 1;
-                }
+                while w > 0 && self.runs[w - 1].raw_end > self.runs[r].raw_start { w -= 1; }
                 self.runs[w] = self.runs[r];
                 w += 1;
             }
@@ -306,10 +284,8 @@ impl WrapStage {
     }
 
     fn all_inside(&self, lo: usize, hi: usize) -> bool {
-        self.rows.iter().all(|r| {
-            let s = r.raw_start as usize;
-            s >= lo && s.saturating_add(r.byte_len()) <= hi
-        }) && self.runs.iter().all(|d| (d.raw_start as usize) >= lo && (d.raw_end as usize) <= hi)
+        self.staged.all_inside(lo, hi)
+            && self.runs.iter().all(|d| (d.raw_start as usize) >= lo && (d.raw_end as usize) <= hi)
     }
 }
 

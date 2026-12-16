@@ -125,9 +125,10 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
     let mut wrap_lookup = runs.as_mut().and_then(|r| r.wrap_lookup.take());
     let group_plan = runs.as_ref().and_then(|r| r.fixed_wrap.and_then(|fw| lazy::BreakGroupPlan::from_ascii_cfg(r.ascii, fw)));
     let (mut group_buf, mut mono_sums) = (Vec::new(), lazy::MonoCellSums::default());
-    let close = |run: &mut Option<(usize, usize, f32, [f32; 2], u32, u32, Flow, bool)>, found: &mut Vec<Found>, wrap_stage: &mut Option<&mut lazy::WrapStage>| {
+    let mut run_all_cached = false;
+    let close = |run: &mut Option<(usize, usize, f32, [f32; 2], u32, u32, Flow, bool)>, all_cached: bool, found: &mut Vec<Found>, wrap_stage: &mut Option<&mut lazy::WrapStage>| {
         if let Some((a, b, nh, widths, n, src_lines, flow, fixed_wrap)) = run.take() {
-            let (key, pre) = if fixed_wrap && src_lines >= 2 && wrap_stage.is_some() && layout_spans.is_empty() {
+            let (key, pre) = if !is_narrow && (fixed_wrap || all_cached) && flow != Flow::Rtl && src_lines >= 2 && wrap_stage.is_some() && layout_spans.is_empty() {
                 run_key_with_digest(&spec.content[a..b], a, b, style_key, flow, n, layout_spans, disjoint_spans)
             } else {
                 (run_key(spec.content, a, b, style_key, flow, n, layout_spans, disjoint_spans), None)
@@ -188,6 +189,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
             let mut letter = || *has_letter.get_or_insert_with(|| known.map_or_else(|| words.bytes().any(|b| b.is_ascii_alphabetic()), |f| f & LETTER != 0));
             let flow = forced.or_else(|| letter().then_some(Flow::Ltr)).unwrap_or(last_flow);
             let mut has_tab = false;
+            let mut row_cached = cached_row.is_some();
             let fits = if near || has_span || words.is_empty() || (spec.by_line && flow == Flow::Rtl) {
                 None
             } else if let Some((vlines, widths, _)) = cached_row {
@@ -209,6 +211,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                     && let Some(m) = lazy::measure_break_groups(plan, &group_buf, fw.max_width, line_h, &mut mono_sums)
                 {
                     ws.push_row_with_groups(a, words.len(), m, letter(), words.len() < raw_len, &group_buf);
+                    row_cached = true;
                 }
                 Some((h, [w, w], 1u32, false))
             } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false))
@@ -230,15 +233,15 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 rec.flags.push((if plain { PRINTABLE } else if tab { TAB_ASCII } else { 0 }) | if (plain || tab) && letter() { LETTER } else { 0 });
             }
             if let Some((height, w, vlines, wrapped)) = fits {
-                if run.is_some_and(|g| g.7 != wrapped || (wrapped && g.6 == Flow::Rtl) || (g.7 && flow == Flow::Rtl)) { close(&mut run, found, &mut wrap_stage); }
+                if run.is_some_and(|g| g.7 != wrapped || (wrapped && g.6 == Flow::Rtl) || (g.7 && flow == Flow::Rtl)) { close(&mut run, run_all_cached, found, &mut wrap_stage); }
                 match &mut run {
-                    Some(g) => { g.1 = b; g.2 += height; g.3 = [g.3[0].max(w[0]), g.3[1].max(w[1])]; g.4 = g.4.saturating_add(vlines); g.5 += 1; g.6 = flow; g.7 |= wrapped; }
-                    None => run = Some((a, b, height, w, vlines, 1, flow, wrapped)),
+                    Some(g) => { g.1 = b; g.2 += height; g.3 = [g.3[0].max(w[0]), g.3[1].max(w[1])]; g.4 = g.4.saturating_add(vlines); g.5 += 1; g.6 = flow; g.7 |= wrapped; run_all_cached &= row_cached || wrapped; }
+                    None => { run = Some((a, b, height, w, vlines, 1, flow, wrapped)); run_all_cached = row_cached || wrapped; }
                 }
-                if run.is_some_and(|g| g.5 as usize >= RUN_LINES) { close(&mut run, found, &mut wrap_stage); }
+                if run.is_some_and(|g| g.5 as usize >= RUN_LINES) { close(&mut run, run_all_cached, found, &mut wrap_stage); }
                 continue;
             }
-            close(&mut run, found, &mut wrap_stage);
+            close(&mut run, run_all_cached, found, &mut wrap_stage);
         }
         let isolates: Box<[(u32, u32)]> = spec.pills.iter().filter(|p| inside(p, a, b)).map(|p| (p.start - a as u32, p.end - a as u32)).collect();
         let flow = forced.or_else(|| flow_of(words, &isolates)).unwrap_or(last_flow);
@@ -276,7 +279,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         }
         found.push((a, b, flow, h.finish(), isolates, None));
     }
-    close(&mut run, found, &mut wrap_stage);
+    close(&mut run, run_all_cached, found, &mut wrap_stage);
     *scan = record.or(cache);
 }
 
@@ -308,6 +311,8 @@ pub(super) struct ReuseBounds {
     /// content, either via a same-commit `certified_shape_key == incoming_shape_key` match or via
     /// direct byte comparison against `LazyContent` (`common_prefix_suffix` / `eq_str`).
     pub(super) certified: bool,
+    /// Verified byte-level diff span `prefix..old_len - suffix` in `prev`'s coordinates.
+    pub(super) edit_old: (usize, usize),
 }
 
 fn diff_cached(old: &[u8], new: &[u8], last: &mut Option<([usize; 4], usize, usize)>) -> (usize, usize) {
@@ -565,6 +570,7 @@ pub(super) fn reuse_bounds_validated(
             byte_delta: 0,
             entering: ps.last().map_or(start_flow, Paragraph::flow),
             certified,
+            edit_old: (old_len, old_len),
         });
     }
     let mut suffix = suffix.min(old_len.min(new_len) - prefix);
@@ -623,6 +629,7 @@ pub(super) fn reuse_bounds_validated(
         byte_delta,
         entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow()),
         certified,
+        edit_old: (prefix, old_len - suffix),
     })
 }
 

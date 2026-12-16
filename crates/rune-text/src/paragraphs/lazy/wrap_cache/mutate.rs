@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::super::super::TextInput;
 use super::super::{AsciiLine, FixedWrapCfg};
-use super::groups::StagedRows;
+use super::stage::StagedRows;
 use super::{
     FIXED_WRAP_CACHE_MAX_BYTES, FixedWrapCache, FixedWrapRow, FixedWrapRunDigest,
     MAX_WRAP_SHIFTS, WrapCacheStamp, WrapShiftSpan, WrapStage, payload_budget,
@@ -272,16 +272,18 @@ impl FixedWrapCache {
             let mut replaced = false;
             if !self.rows.is_empty() && staged_rows.len() <= self.rows.len() / 8 {
                 replaced = true;
-                for (j, sr) in staged_rows.rows.iter().enumerate() {
+                for j in 0..staged_rows.len() {
+                    let sr = staged_rows.get(j);
                     let target = sr.raw_start as usize;
                     let idx = self.row_lower_bound(target);
-                    let tag = staged_rows.groups.tag(j);
+                    let (keep, none) = (staged_rows.tag_is_keep(j), staged_rows.tag_is_none(j));
+                    let old_empty = self.rows.row_groups(idx).is_empty();
                     if let Some(existing) = self.rows.get(idx)
                         && self.row_start_at(idx) == Some(target)
                         && existing.byte_len() == sr.byte_len()
-                        && (tag.is_keep() || (tag.is_none() && self.rows.row_groups(idx).is_empty()))
+                        && (keep || (none == old_empty))
                     {
-                        self.rows.set_row_keep(idx, FixedWrapRow { raw_start: existing.raw_start, ..*sr });
+                        self.rows.set_row_keep(idx, FixedWrapRow { raw_start: existing.raw_start, ..sr });
                     } else {
                         replaced = false;
                         break;

@@ -137,7 +137,7 @@ fn flush_subrun(
             let Some(words) = content.get(g.start..g.end) else { return false };
             *rehashes += 1;
             let (k, pre) = keying::run_key_with_digest(words, g.start, g.end, style_key, g.flow, g.lines, &[], true);
-            if g.fixed_wrap && g.src_lines >= 2 && let Some(pre) = pre {
+            if g.src_lines >= 2 && g.flow != Flow::Rtl && let Some(pre) = pre {
                 stage.push_run(g.start, g.end, pre);
             }
             k

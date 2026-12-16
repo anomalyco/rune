@@ -5,7 +5,6 @@
 
 #[cfg(test)]
 use std::any::Any;
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 #[cfg(test)]
@@ -13,44 +12,15 @@ use std::rc::Weak;
 
 use crate::layout::cache::CacheLease;
 
-use super::groups::{FlatGroups, FlatGroupsBuilder, GroupBlock, StagedRows, group_block_bytes};
-use super::mutate::splice_exact;
+use super::groups::{FlatGroups, FlatGroupsBuilder, GroupBlock, WrapLineage, group_block_bytes, lineage_box_bytes};
+use super::stage::{SlabStage, StagedRows, StagedSlab, from_slabs_to_flat, grow_cap_bounded, note_merge_peak, reserve_to};
 use super::{FixedWrapRow, WrapShiftSpan};
 
 pub(super) const CHUNK_ROWS: usize = 16;
 const CHUNK_MIN_ROWS: usize = 512;
-const CHUNK_MIN_BUDGET: usize = 64 * 1024;
+pub(super) const CHUNK_MIN_BUDGET: usize = 64 * 1024;
 const ROW_BYTES: usize = size_of::<FixedWrapRow>();
 
-/// Shared accounting root for a lineage of copy-on-write [`ChunkedRows`] siblings.
-pub(super) struct WrapLineage {
-    live_bytes: Cell<usize>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    lease: CacheLease,
-}
-
-#[inline] const fn lineage_box_bytes() -> usize { (2 * size_of::<usize>()).saturating_add(size_of::<WrapLineage>()) }
-
-impl WrapLineage {
-    fn new() -> Rc<Self> {
-        let base = lineage_box_bytes();
-        let mut lease = CacheLease::default();
-        lease.set(base);
-        Rc::new(Self { live_bytes: Cell::new(base), lease })
-    }
-
-    #[inline] pub(super) fn add(&self, delta: usize) { self.live_bytes.set(self.live_bytes.get().saturating_add(delta)); }
-    #[cfg(test)] #[inline] fn live_bytes(&self) -> usize { self.live_bytes.get() }
-
-    #[inline]
-    pub(super) fn sub(&self, delta: usize) {
-        let cur = self.live_bytes.get();
-        debug_assert!(cur >= delta, "WrapLineage live_bytes underflow: cur={cur}, delta={delta}");
-        self.live_bytes.set(cur.saturating_sub(delta));
-    }
-
-    #[cfg(test)] #[inline] fn header_lease_bytes(&self) -> usize { self.lease.bytes() }
-}
 
 /// Fixed-capacity immutable-when-shared page of up to [`CHUNK_ROWS`] cached wrap rows.
 struct RowChunk {
@@ -62,52 +32,76 @@ struct RowChunk {
     len: u8,
 }
 
-#[inline] const fn row_chunk_box_bytes() -> usize { (2 * size_of::<usize>()).saturating_add(size_of::<RowChunk>()) }
+#[inline] pub(super) const fn row_chunk_box_bytes() -> usize { (2 * size_of::<usize>()).saturating_add(size_of::<RowChunk>()) }
 
 const PER_CHUNK_BYTES: usize = size_of::<Rc<RowChunk>>().saturating_add(row_chunk_box_bytes());
 
 impl RowChunk {
     fn alloc(rows: [FixedWrapRow; CHUNK_ROWS], len: u8, groups: Option<Rc<GroupBlock>>, lineage: &Rc<WrapLineage>) -> Rc<Self> {
         debug_assert!(len > 0 && (len as usize) <= CHUNK_ROWS);
-        let bytes = row_chunk_box_bytes();
-        let mut lease = CacheLease::default();
+        let (bytes, mut lease) = (row_chunk_box_bytes(), CacheLease::default());
         lease.set(bytes);
         lineage.add(bytes);
         Rc::new(Self { rows, groups, lineage: Rc::clone(lineage), lease, len })
     }
-
     fn from_slice(slice: &[FixedWrapRow], groups: Option<Rc<GroupBlock>>, lineage: &Rc<WrapLineage>) -> Rc<Self> {
         debug_assert!(!slice.is_empty() && slice.len() <= CHUNK_ROWS);
         let mut rows = [FixedWrapRow::ZERO; CHUNK_ROWS];
         rows[..slice.len()].copy_from_slice(slice);
         Self::alloc(rows, slice.len() as u8, groups, lineage)
     }
-
     #[inline] fn as_slice(&self) -> &[FixedWrapRow] { &self.rows[..self.len as usize] }
     #[inline] fn row_groups(&self, ri: usize) -> &[u16] { self.groups.as_deref().map_or(&[], |g| g.row_words(ri)) }
     #[inline] fn group_bytes(&self) -> usize { self.groups.as_ref().map_or(0, |g| g.heap_bytes()) }
 }
-
 impl Drop for RowChunk { fn drop(&mut self) { self.lineage.sub(row_chunk_box_bytes()); } }
-
 #[inline]
 fn replace_chunk(slot: &mut Rc<RowChunk>, rows: [FixedWrapRow; CHUNK_ROWS], len: usize, lineage: &Rc<WrapLineage>) {
-    if let Some(chunk) = Rc::get_mut(slot) {
-        chunk.rows[..len].copy_from_slice(&rows[..len]);
-    } else {
-        let groups = slot.groups.clone();
-        *slot = RowChunk::alloc(rows, len as u8, groups, lineage);
-    }
+    if let Some(chunk) = Rc::get_mut(slot) { chunk.rows[..len].copy_from_slice(&rows[..len]); }
+    else { *slot = RowChunk::alloc(rows, len as u8, slot.groups.clone(), lineage); }
 }
 
-fn alloc_groups_bounded(mut offs: [u16; CHUNK_ROWS + 1], len: usize, words: &[u16], budget: usize, lineage: &Rc<WrapLineage>) -> (Option<Rc<GroupBlock>>, usize) {
+#[inline]
+fn alloc_groups_box(offs: [u16; CHUNK_ROWS + 1], words: Box<[u16]>, budget: usize, lineage: &Rc<WrapLineage>) -> (Option<Rc<GroupBlock>>, usize) {
     if words.is_empty() { return (None, 0); }
     let need = group_block_bytes(words.len());
     if need > budget { return (None, 0); }
+    (Some(GroupBlock::alloc(offs, words, lineage)), need)
+}
+
+fn alloc_groups_vec(mut offs: [u16; CHUNK_ROWS + 1], len: usize, mut words: Vec<u16>, budget: usize, lineage: &Rc<WrapLineage>) -> (Option<Rc<GroupBlock>>, usize) {
+    if words.is_empty() || group_block_bytes(words.len()) > budget { return (None, 0); }
     let end = words.len() as u16;
     for slot in &mut offs[len + 1..] { *slot = end; }
-    let mut exact = Vec::new(); exact.reserve_exact(words.len()); exact.extend_from_slice(words);
-    (Some(GroupBlock::alloc(offs, exact.into_boxed_slice(), lineage)), need)
+    words.shrink_to_fit();
+    alloc_groups_box(offs, words.into_boxed_slice(), budget, lineage)
+}
+
+fn from_slabs_chunked(mut sb: Box<SlabStage>, target: usize, row_budget: usize, rc_box: usize) -> RowStorage {
+    sb.truncate(target);
+    let mut n = sb.slabs.len();
+    while n > 0 && lineage_box_bytes().saturating_add(n.saturating_mul(size_of::<Rc<RowChunk>>())).saturating_add(sb.allocated_bytes()) > row_budget {
+        if !(0..n).rev().any(|ci| sb.strip_slab_words(ci)) { n -= 1; sb.drop_slab(n); sb.slabs.pop(); }
+    }
+    if n == 0 { return RowStorage::empty(); }
+    let (lineage, mut chunks) = (WrapLineage::new(), Vec::new());
+    chunks.reserve_exact(n);
+    let ptr_b = chunks.capacity().saturating_mul(size_of::<Rc<RowChunk>>());
+    let g_budget = row_budget.saturating_sub(lineage_box_bytes().saturating_add(ptr_b).saturating_add(n.saturating_mul(row_chunk_box_bytes())));
+    let (mut total_len, mut g_bytes) = (0usize, 0usize);
+    note_merge_peak(rc_box.saturating_add(lineage_box_bytes()).saturating_add(ptr_b).saturating_add(sb.allocated_bytes()));
+    for ci in 0..n {
+        let StagedSlab { rows, offs, len, words, .. } = *sb.take_slab(ci);
+        let built = lineage_box_bytes().saturating_add(ptr_b).saturating_add((ci + 1).saturating_mul(row_chunk_box_bytes())).saturating_add(g_bytes);
+        let gb_cap = g_budget.saturating_sub(g_bytes).min(row_budget.saturating_sub(built).saturating_sub(sb.allocated_bytes()));
+        let (gb, added) = alloc_groups_box(offs, words, gb_cap, &lineage);
+        g_bytes = g_bytes.saturating_add(added);
+        chunks.push(RowChunk::alloc(rows, len, gb, &lineage));
+        total_len += len as usize;
+        note_merge_peak(rc_box.saturating_add(built).saturating_add(added).saturating_add(sb.allocated_bytes()));
+    }
+    let cr = ChunkedRows { chunks, len: total_len, group_bytes: g_bytes, lineage, accounted_own: 0 };
+    if total_len <= CHUNK_MIN_ROWS { downgrade_to_flat(&cr, total_len, row_budget) } else { RowStorage::Chunked(cr) }
 }
 
 #[inline] fn shift_u32(raw: u32, delta: isize) -> Option<u32> { (raw as usize).checked_add_signed(delta).and_then(|v| u32::try_from(v).ok()) }
@@ -192,16 +186,31 @@ impl ChunkBuilder {
 
     #[inline]
     fn push_row(&mut self, row: FixedWrapRow, words: &[u16]) {
-        if self.tail_len == 0 {
-            self.tail_offs[0] = 0;
-            self.tail_words.clear();
-        }
+        if self.tail_len == 0 { self.tail_offs[0] = 0; self.tail_words.clear(); }
         self.tail[self.tail_len] = row;
-        if !words.is_empty() && self.group_bytes < self.group_budget { self.tail_words.extend_from_slice(words); }
+        if !words.is_empty() {
+            let avail = self.group_budget.saturating_sub(self.group_bytes).saturating_sub(group_block_bytes(0));
+            let needed = self.tail_words.len().saturating_add(words.len());
+            if let Some(cap) = grow_cap_bounded(self.tail_words.capacity(), needed, 32, size_of::<u16>(), avail) {
+                reserve_to(&mut self.tail_words, cap);
+                self.tail_words.extend_from_slice(words);
+            }
+        }
         self.tail_len += 1;
         self.tail_offs[self.tail_len] = self.tail_words.len() as u16;
         self.len += 1;
         if self.tail_len == CHUNK_ROWS { self.flush(); }
+    }
+
+    fn push_slab(&mut self, slab: Box<StagedSlab>, take: usize) {
+        let StagedSlab { rows, mut offs, mut words, .. } = *slab;
+        let end = usize::from(offs[take]);
+        if end == 0 { words = Box::default(); } else if end < words.len() { let mut v = words.into_vec(); v.truncate(end); v.shrink_to_fit(); words = v.into_boxed_slice(); }
+        for slot in &mut offs[take + 1..] { *slot = end as u16; }
+        let (gb, added) = alloc_groups_box(offs, words, self.group_budget.saturating_sub(self.group_bytes), &self.lineage);
+        self.group_bytes = self.group_bytes.saturating_add(added);
+        self.chunks.push(RowChunk::alloc(rows, take as u8, gb, &self.lineage));
+        self.len += take;
     }
 
     #[inline]
@@ -253,9 +262,25 @@ impl ChunkBuilder {
         for i in lo..hi { self.push_row(rows[i], groups.row_words(i)); }
     }
 
-    fn push_staged_range(&mut self, staged: &StagedRows, lo: usize, hi: usize) {
-        if staged.groups.words.is_empty() { self.push_plain_slice(&staged.rows[lo..hi]); return; }
-        for j in lo..hi { self.push_row(staged.rows[j], staged.groups.row_words(j)); }
+    fn push_staged_range(&mut self, staged: &mut StagedRows, mut lo: usize, hi: usize, is_final: bool) {
+        match staged {
+            StagedRows::Flat(rows, groups) => if groups.words.is_empty() { self.push_plain_slice(&rows[lo..hi]); } else { for j in lo..hi { self.push_row(rows[j], groups.row_words(j)); } },
+            StagedRows::Slabs(sb) => while lo < hi {
+                let (ci, ri) = (lo / CHUNK_ROWS, lo % CHUNK_ROWS);
+                let slen = sb.slabs[ci].as_deref().expect("staged slab").len as usize;
+                let take = (slen - ri).min(hi - lo);
+                if ri == 0 && self.tail_len == 0 && (take == CHUNK_ROWS || (is_final && lo + take == hi)) {
+                    let slab = sb.take_slab(ci);
+                    self.push_slab(slab, take);
+                } else if ri + take == slen {
+                    let slab = sb.take_slab(ci);
+                    for off in ri..slen { self.push_row(slab.rows[off], slab.row_words(off)); }
+                } else {
+                    for off in ri..ri + take { let s = sb.slabs[ci].as_deref().expect("staged slab"); self.push_row(s.rows[off], s.row_words(off)); }
+                }
+                lo += take;
+            },
+        }
     }
 
     fn push_chunked_range(&mut self, src: &ChunkedRows, mut lo: usize, hi: usize, is_final: bool) {
@@ -277,11 +302,10 @@ impl ChunkBuilder {
 
     fn flush(&mut self) {
         if self.tail_len == 0 { return; }
-        let (groups, gb) = alloc_groups_bounded(self.tail_offs, self.tail_len, &self.tail_words, self.group_budget.saturating_sub(self.group_bytes), &self.lineage);
+        let (groups, gb) = alloc_groups_vec(self.tail_offs, self.tail_len, std::mem::take(&mut self.tail_words), self.group_budget.saturating_sub(self.group_bytes), &self.lineage);
         self.group_bytes = self.group_bytes.saturating_add(gb);
         self.chunks.push(RowChunk::from_slice(&self.tail[..self.tail_len], groups, &self.lineage));
         self.tail_len = 0;
-        self.tail_words.clear();
     }
 
     fn finish(mut self) -> RowStorage {
@@ -314,11 +338,11 @@ impl RowStorage {
         match self { Self::Flat(v, g) => if idx < v.len() { g.row_words(idx) } else { &[] }, Self::Chunked(cr) => cr.row_groups(idx) }
     }
 
-    fn merged_row_count(&self, staged: &[FixedWrapRow], limit: usize) -> usize {
+    fn merged_row_count(&self, staged: &StagedRows, limit: usize) -> usize {
         let (mut i, mut j, mut count) = (0usize, 0usize, 0usize);
         while count < limit && i < self.len() && j < staged.len() {
             let Some(o) = self.get(i) else { break };
-            let n = staged[j];
+            let n = staged.get(j);
             if o.end_u32() <= n.raw_start { count += 1; i += 1; }
             else if o.raw_start < n.end_u32() { i += 1; }
             else { count += 1; j += 1; }
@@ -482,55 +506,62 @@ impl RowStorage {
     }
 
     pub(super) fn merge_sorted(&mut self, mut staged: StagedRows, row_budget: usize, max_bytes: usize) {
-        let raw_sum = self.len().saturating_add(staged.len());
+        staged.flush_slabs();
+        let (rc_box, raw_sum) = (super::rc_box_bytes(), self.len().saturating_add(staged.len()));
         let max_chunked = if max_bytes >= CHUNK_MIN_BUDGET { max_chunked_rows(row_budget) } else { 0 };
-        let use_chunked = max_chunked > CHUNK_MIN_ROWS && raw_sum > CHUNK_MIN_ROWS
-            && self.merged_row_count(&staged.rows, CHUNK_MIN_ROWS + 1) > CHUNK_MIN_ROWS;
+        let use_chunked = max_chunked > CHUNK_MIN_ROWS && raw_sum > CHUNK_MIN_ROWS && self.merged_row_count(&staged, CHUNK_MIN_ROWS + 1) > CHUNK_MIN_ROWS;
+        let keep_old = |s: &StagedRows, j: usize, old_g: &[u16]| s.tag_is_keep(j) || (!s.tag_is_none(j) && !old_g.is_empty());
         if !use_chunked {
             let mut max_rows = row_budget / ROW_BYTES;
             if max_bytes >= CHUNK_MIN_BUDGET { max_rows = max_rows.min(CHUNK_MIN_ROWS); }
             if max_rows == 0 { *self = Self::empty(); return; }
             if self.is_empty() {
-                staged.rows.truncate(max_rows);
-                if staged.rows.capacity() > staged.rows.len() { staged.rows.shrink_to_fit(); }
-                let gb = row_budget.saturating_sub(staged.rows.capacity().saturating_mul(ROW_BYTES));
-                let fg = if staged.groups.words.is_empty() { FlatGroups::empty() } else { FlatGroups::from_rows_exact(staged.rows.len(), |i| staged.groups.row_words(i), gb) };
-                *self = Self::Flat(staged.rows, fg);
+                let (rows, fg) = match staged {
+                    StagedRows::Flat(mut rows, groups) => {
+                        rows.truncate(max_rows);
+                        if rows.capacity() > rows.len() { rows.shrink_to_fit(); }
+                        let rb = rows.capacity().saturating_mul(ROW_BYTES);
+                        let fg = FlatGroups::from_staged_packed(groups, rows.len(), row_budget.saturating_sub(rb), |gp| note_merge_peak(rc_box.saturating_add(rb).saturating_add(gp)));
+                        (rows, fg)
+                    }
+                    StagedRows::Slabs(sb) => from_slabs_to_flat(sb, max_rows, row_budget, rc_box),
+                };
+                *self = Self::Flat(rows, fg);
                 return;
             }
-            let target = self.merged_row_count(&staged.rows, max_rows);
+            let target = self.merged_row_count(&staged, max_rows);
             let mut merged = Vec::new();
             merged.reserve_exact(target);
-            let gb_init = row_budget.saturating_sub(merged.capacity().saturating_mul(ROW_BYTES));
-            let mut fgb = FlatGroupsBuilder::new(target, gb_init);
+            let mut fgb = FlatGroupsBuilder::new(target, row_budget.saturating_sub(merged.capacity().saturating_mul(ROW_BYTES)));
             let (mut i, mut j) = (0usize, 0usize);
             while merged.len() < target && i < self.len() && j < staged.len() {
                 let Some(o) = self.get(i) else { break };
-                let n = staged.rows[j];
+                let n = staged.get(j);
                 if o.end_u32() <= n.raw_start { fgb.push(merged.len(), self.row_groups(i)); merged.push(o); i += 1; }
-                else if o.raw_start == n.raw_start && o.byte_len() == n.byte_len() && staged.groups.tag(j).is_keep() { fgb.push(merged.len(), self.row_groups(i)); merged.push(n); i += 1; j += 1; }
+                else if o.raw_start == n.raw_start && o.byte_len() == n.byte_len() && keep_old(&staged, j, self.row_groups(i)) { fgb.push(merged.len(), self.row_groups(i)); merged.push(n); i += 1; j += 1; staged.release_before(j); }
                 else if o.raw_start < n.end_u32() { i += 1; }
-                else { fgb.push(merged.len(), staged.groups.row_words(j)); merged.push(n); j += 1; }
+                else { fgb.push(merged.len(), staged.row_words(j)); merged.push(n); j += 1; staged.release_before(j); }
             }
             while merged.len() < target && let Some(o) = self.get(i) { fgb.push(merged.len(), self.row_groups(i)); merged.push(o); i += 1; }
-            while merged.len() < target && j < staged.len() { fgb.push(merged.len(), staged.groups.row_words(j)); merged.push(staged.rows[j]); j += 1; }
+            while merged.len() < target && j < staged.len() { fgb.push(merged.len(), staged.row_words(j)); merged.push(staged.get(j)); j += 1; staged.release_before(j); }
             if merged.capacity() > merged.len() { merged.shrink_to_fit(); }
             let (final_n, gb_final) = (merged.len(), row_budget.saturating_sub(merged.capacity().saturating_mul(ROW_BYTES)));
             *self = Self::Flat(merged, fgb.finish(final_n, gb_final));
             return;
         }
-        let target = self.merged_row_count(&staged.rows, max_chunked);
+        let target = self.merged_row_count(&staged, max_chunked);
         if target == 0 { *self = Self::empty(); return; }
+        let mut staged = match staged { StagedRows::Slabs(sb) if self.is_empty() => { *self = from_slabs_chunked(sb, target, row_budget, rc_box); return; } other => other };
         let mut b = ChunkBuilder::new(self.lineage_or_new(), target.div_ceil(CHUNK_ROWS), row_budget);
         let (mut i, mut j) = (0usize, 0usize);
         match self {
             Self::Flat(old, old_g) => {
                 while b.len < target && i < old.len() && j < staged.len() {
-                    let (o, n) = (old[i], staged.rows[j]);
+                    let (o, n) = (old[i], staged.get(j));
                     if o.end_u32() <= n.raw_start { b.push_row(o, old_g.row_words(i)); i += 1; }
-                    else if o.raw_start == n.raw_start && o.byte_len() == n.byte_len() && staged.groups.tag(j).is_keep() { b.push_row(n, old_g.row_words(i)); i += 1; j += 1; }
+                    else if o.raw_start == n.raw_start && o.byte_len() == n.byte_len() && keep_old(&staged, j, old_g.row_words(i)) { b.push_row(n, old_g.row_words(i)); i += 1; j += 1; staged.release_before(j); }
                     else if o.raw_start < n.end_u32() { i += 1; }
-                    else { b.push_row(n, staged.groups.row_words(j)); j += 1; }
+                    else { b.push_row(n, staged.row_words(j)); j += 1; staged.release_before(j); }
                 }
                 let take = (target - b.len).min(old.len() - i);
                 if take > 0 { b.push_flat_range(old, old_g, i, i + take); }
@@ -544,9 +575,9 @@ impl RowStorage {
                         let (mut new_rows, mut jj, mut ok, mut changed) = (chunk.rows, j, true, false);
                         for (ri, &o) in chunk.as_slice().iter().enumerate() {
                             if jj < staged.len() {
-                                let nr = staged.rows[jj];
-                                if nr.raw_start == o.raw_start && nr.byte_len() == o.byte_len() && staged.groups.tag(jj).is_keep() {
-                                    new_rows[ri] = nr; jj += 1; changed = true; continue;
+                                let nr = staged.get(jj);
+                                if nr.raw_start == o.raw_start && nr.byte_len() == o.byte_len() && keep_old(&staged, jj, chunk.row_groups(ri)) {
+                                    new_rows[ri] = nr; jj += 1; changed |= !nr.bits_eq(o); continue;
                                 }
                                 if nr.raw_start < o.end_u32() { ok = false; break; }
                             }
@@ -555,21 +586,22 @@ impl RowStorage {
                         if ok && (clen == CHUNK_ROWS || jj == staged.len()) {
                             if changed { b.push_replaced_chunk(new_rows, chunk.len, chunk.groups.as_ref()); } else { b.push_whole_chunk(chunk); }
                             (i, j) = (i + clen, jj);
+                            staged.release_before(j);
                             continue;
                         }
                     }
-                    let (o, n) = (chunk.rows[off], staged.rows[j]);
+                    let (o, n) = (chunk.rows[off], staged.get(j));
                     if o.end_u32() <= n.raw_start { b.push_row(o, chunk.row_groups(off)); i += 1; }
-                    else if o.raw_start == n.raw_start && o.byte_len() == n.byte_len() && staged.groups.tag(j).is_keep() { b.push_row(n, chunk.row_groups(off)); i += 1; j += 1; }
+                    else if o.raw_start == n.raw_start && o.byte_len() == n.byte_len() && keep_old(&staged, j, chunk.row_groups(off)) { b.push_row(n, chunk.row_groups(off)); i += 1; j += 1; staged.release_before(j); }
                     else if o.raw_start < n.end_u32() { i += 1; }
-                    else { b.push_row(n, staged.groups.row_words(j)); j += 1; }
+                    else { b.push_row(n, staged.row_words(j)); j += 1; staged.release_before(j); }
                 }
                 let take = (target - b.len).min(old.len - i);
                 if take > 0 { b.push_chunked_range(old, i, i + take, true); }
             }
         }
-        let take = (target - b.len).min(staged.len() - j);
-        if take > 0 { b.push_staged_range(&staged, j, j + take); }
+        let end = j + (target - b.len).min(staged.len() - j);
+        if end > j { b.push_staged_range(&mut staged, j, end, true); }
         *self = b.finish();
     }
 
@@ -600,13 +632,12 @@ impl RowStorage {
         let ins = new_rows.len();
         match self {
             Self::Flat(v, g) => {
-                for (off, &row) in new_rows.rows.iter().enumerate() { v[r_lo + off] = row; }
-                let changed = (0..ins).any(|j| { let t = new_rows.groups.tag(j); !t.is_keep() && (!t.is_none() || !g.is_empty()) });
-                if changed {
+                for off in 0..ins { v[r_lo + off] = new_rows.get(off); }
+                if (0..ins).any(|j| !new_rows.tag_is_keep(j) && (!new_rows.tag_is_none(j) || !g.is_empty())) {
                     let gb = row_budget.saturating_sub(v.capacity().saturating_mul(ROW_BYTES));
                     let rebuilt = FlatGroups::from_rows_exact(v.len(), |i| if i >= r_lo && i < r_lo + ins {
                         let j = i - r_lo;
-                        if new_rows.groups.tag(j).is_keep() { g.row_words(i) } else { new_rows.groups.row_words(j) }
+                        if new_rows.tag_is_keep(j) { g.row_words(i) } else { new_rows.row_words(j) }
                     } else { g.row_words(i) }, gb);
                     *g = rebuilt;
                 }
@@ -618,22 +649,18 @@ impl RowStorage {
                     let (lo_ri, hi_ri, mut rows, mut changed) = (r_lo.saturating_sub(chunk_start), (end - chunk_start).min(clen), cr.chunks[ci].rows, false);
                     for ri in lo_ri..hi_ri {
                         let j = chunk_start + ri - r_lo;
-                        rows[ri] = new_rows.rows[j];
-                        let t = new_rows.groups.tag(j);
-                        if !t.is_keep() && (had_gb || !t.is_none()) { changed = true; }
+                        rows[ri] = new_rows.get(j);
+                        if !new_rows.tag_is_keep(j) && (had_gb || !new_rows.tag_is_none(j)) { changed = true; }
                     }
                     if !changed { replace_chunk(&mut cr.chunks[ci], rows, clen, &cr.lineage); continue; }
                     let (mut offs, mut words) = ([0u16; CHUNK_ROWS + 1], Vec::new());
                     for ri in 0..clen {
-                        let w = if ri >= lo_ri && ri < hi_ri {
-                            let j = chunk_start + ri - r_lo;
-                            if new_rows.groups.tag(j).is_keep() { cr.chunks[ci].row_groups(ri) } else { new_rows.groups.row_words(j) }
-                        } else { cr.chunks[ci].row_groups(ri) };
+                        let w = if ri >= lo_ri && ri < hi_ri { let j = chunk_start + ri - r_lo; if new_rows.tag_is_keep(j) { cr.chunks[ci].row_groups(ri) } else { new_rows.row_words(j) } } else { cr.chunks[ci].row_groups(ri) };
                         words.extend_from_slice(w);
                         offs[ri + 1] = words.len() as u16;
                     }
                     let other_gb = cr.group_bytes.saturating_sub(cr.chunks[ci].group_bytes());
-                    let (new_groups, new_gb) = alloc_groups_bounded(offs, clen, &words, row_budget.saturating_sub(base.saturating_add(other_gb)), &cr.lineage);
+                    let (new_groups, new_gb) = alloc_groups_vec(offs, clen, words, row_budget.saturating_sub(base.saturating_add(other_gb)), &cr.lineage);
                     cr.group_bytes = other_gb.saturating_add(new_gb);
                     if let Some(chunk) = Rc::get_mut(&mut cr.chunks[ci]) { chunk.rows[..clen].copy_from_slice(&rows[..clen]); chunk.groups = new_groups; }
                     else { cr.chunks[ci] = RowChunk::alloc(rows, clen as u8, new_groups, &cr.lineage); }
@@ -642,23 +669,25 @@ impl RowStorage {
         }
     }
 
-    pub(super) fn splice_rows(&mut self, r_lo: usize, r_hi: usize, new_rows: StagedRows, row_budget: usize, max_bytes: usize) {
-        if r_lo == r_hi && new_rows.is_empty() && !matches!(self, Self::Chunked(cr) if cr.len <= CHUNK_MIN_ROWS) { return; }
-        let new_len = self.len() - (r_hi - r_lo) + new_rows.len();
+    pub(super) fn splice_rows(&mut self, r_lo: usize, r_hi: usize, mut new_rows: StagedRows, row_budget: usize, max_bytes: usize) {
+        new_rows.flush_slabs();
+        let ins = new_rows.len();
+        if r_lo == r_hi && ins == 0 && !matches!(self, Self::Chunked(cr) if cr.len <= CHUNK_MIN_ROWS) { return; }
+        let new_len = self.len() - (r_hi - r_lo) + ins;
         if new_len == 0 { *self = Self::empty(); return; }
         let want_chunked = should_chunk(new_len, max_bytes);
-        if r_hi - r_lo == new_rows.len() && !new_rows.is_empty() && want_chunked == matches!(self, Self::Chunked(_)) {
-            self.replace_same_len(r_lo, &new_rows, row_budget);
-            return;
-        }
+        if r_hi - r_lo == ins && ins > 0 && want_chunked == matches!(self, Self::Chunked(_)) { self.replace_same_len(r_lo, &new_rows, row_budget); return; }
         if !want_chunked {
             if let Self::Flat(v, g) = self {
-                let (ins, had_g, new_has_g) = (new_rows.len(), !g.is_empty(), !new_rows.groups.words.is_empty());
+                let (had_g, new_has_g) = (!g.is_empty(), new_rows.has_group_words());
                 let old_g = if had_g || new_has_g { std::mem::take(g) } else { FlatGroups::empty() };
-                splice_exact(v, r_lo, r_hi, new_rows.rows);
+                if r_lo != r_hi || ins != 0 {
+                    if new_len > v.capacity() { v.reserve_exact(new_len - v.len()); }
+                    v.splice(r_lo..r_hi, (0..ins).map(|j| new_rows.get(j)));
+                }
                 if had_g || new_has_g {
                     let gb = row_budget.saturating_sub(v.capacity().saturating_mul(ROW_BYTES));
-                    *g = FlatGroups::from_rows_exact(v.len(), |i| if i < r_lo { old_g.row_words(i) } else if i < r_lo + ins { new_rows.groups.row_words(i - r_lo) } else { old_g.row_words(r_hi + i - r_lo - ins) }, gb);
+                    *g = FlatGroups::from_rows_exact(v.len(), |i| if i < r_lo { old_g.row_words(i) } else if i < r_lo + ins { new_rows.row_words(i - r_lo) } else { old_g.row_words(r_hi + i - r_lo - ins) }, gb);
                 }
                 return;
             }
@@ -670,7 +699,7 @@ impl RowStorage {
             let mut fg = FlatGroupsBuilder::new(keep, gb);
             if let Self::Chunked(old) = self {
                 for i in 0..r_lo.min(keep) { fg.push(flat.len(), old.row_groups(i)); flat.push(old.get_at(i)); }
-                for j in 0..new_rows.len().min(keep - flat.len()) { fg.push(flat.len(), new_rows.groups.row_words(j)); flat.push(new_rows.rows[j]); }
+                for j in 0..ins.min(keep - flat.len()) { fg.push(flat.len(), new_rows.row_words(j)); flat.push(new_rows.get(j)); new_rows.release_before(j + 1); }
                 for off in 0..(old.len - r_hi).min(keep - flat.len()) { let i = r_hi + off; fg.push(flat.len(), old.row_groups(i)); flat.push(old.get_at(i)); }
             }
             let n = flat.len();
@@ -679,12 +708,8 @@ impl RowStorage {
         }
         let mut b = ChunkBuilder::new(self.lineage_or_new(), new_len.div_ceil(CHUNK_ROWS), row_budget);
         match self {
-            Self::Flat(old, old_g) => { b.push_flat_range(old, old_g, 0, r_lo); b.push_staged_range(&new_rows, 0, new_rows.len()); b.push_flat_range(old, old_g, r_hi, old.len()); }
-            Self::Chunked(old) => {
-                b.push_chunked_range(old, 0, r_lo, new_rows.is_empty() && r_hi == old.len);
-                b.push_staged_range(&new_rows, 0, new_rows.len());
-                b.push_chunked_range(old, r_hi, old.len, true);
-            }
+            Self::Flat(old, old_g) => { b.push_flat_range(old, old_g, 0, r_lo); b.push_staged_range(&mut new_rows, 0, ins, r_hi == old.len()); b.push_flat_range(old, old_g, r_hi, old.len()); }
+            Self::Chunked(old) => { b.push_chunked_range(old, 0, r_lo, ins == 0 && r_hi == old.len); b.push_staged_range(&mut new_rows, 0, ins, r_hi == old.len); b.push_chunked_range(old, r_hi, old.len, true); }
         }
         *self = b.finish();
     }
@@ -694,27 +719,16 @@ impl RowStorage {
             Self::Flat(v, g) => {
                 let max_rows = row_budget / ROW_BYTES;
                 if v.len() > max_rows { v.truncate(max_rows); *g = FlatGroups::empty(); }
+                if v.capacity().saturating_mul(ROW_BYTES).saturating_add(g.heap_bytes()) > row_budget { v.shrink_to_fit(); g.shrink_to_fit(); }
                 if v.capacity().saturating_mul(ROW_BYTES).saturating_add(g.heap_bytes()) > row_budget {
-                    v.shrink_to_fit();
-                    g.shrink_to_fit();
-                }
-                if v.capacity().saturating_mul(ROW_BYTES).saturating_add(g.heap_bytes()) > row_budget {
-                    let gb = row_budget.saturating_sub(v.capacity().saturating_mul(ROW_BYTES));
-                    let rebuilt = FlatGroups::from_rows_exact(v.len(), |i| g.row_words(i), gb);
-                    *g = rebuilt;
+                    let r = FlatGroups::from_rows_exact(v.len(), |i| g.row_words(i), row_budget.saturating_sub(v.capacity().saturating_mul(ROW_BYTES))); *g = r;
                 }
             }
-            Self::Chunked(cr) if max_bytes < CHUNK_MIN_BUDGET => {
-                *self = downgrade_to_flat(cr, cr.len.min(row_budget / ROW_BYTES), row_budget);
-            }
+            Self::Chunked(cr) if max_bytes < CHUNK_MIN_BUDGET => *self = downgrade_to_flat(cr, cr.len.min(row_budget / ROW_BYTES), row_budget),
             Self::Chunked(cr) => {
                 let max_chunks = max_chunks_for(row_budget);
                 if max_chunks == 0 { *self = Self::empty(); return; }
-                if cr.chunks.len() > max_chunks {
-                    cr.chunks.truncate(max_chunks);
-                    cr.len = cr.chunks.len() * CHUNK_ROWS;
-                    cr.recompute_group_bytes();
-                }
+                if cr.chunks.len() > max_chunks { cr.chunks.truncate(max_chunks); cr.len = cr.chunks.len() * CHUNK_ROWS; cr.recompute_group_bytes(); }
                 if cr.len <= CHUNK_MIN_ROWS { *self = downgrade_to_flat(cr, cr.len, row_budget); return; }
                 if cr.chunks.capacity() > cr.chunks.len() { cr.chunks.shrink_to_fit(); }
                 let base = lineage_box_bytes().saturating_add(cr.chunks.capacity().saturating_mul(size_of::<Rc<RowChunk>>())).saturating_add(cr.chunks.len().saturating_mul(row_chunk_box_bytes()));
@@ -736,46 +750,24 @@ impl RowStorage {
     #[cfg(test)] #[inline] pub(super) fn reserve(&mut self, extra_rows: usize) { match self { Self::Flat(v, _) => v.reserve(extra_rows), Self::Chunked(cr) => cr.chunks.reserve(extra_rows.div_ceil(CHUNK_ROWS)) } }
     #[cfg(test)] #[inline] pub(super) fn capacity(&self) -> usize { match self { Self::Flat(v, _) => v.capacity(), Self::Chunked(cr) => cr.chunks.capacity().saturating_mul(CHUNK_ROWS) } }
 
-    #[cfg(test)]
-    pub(super) fn gauge_bytes(&self) -> usize {
-        match self {
-            Self::Flat(_, _) => 0,
-            Self::Chunked(cr) => cr.chunks.iter().fold(cr.lineage.header_lease_bytes(), |acc, c| {
-                acc.saturating_add(c.lease.bytes()).saturating_add(c.groups.as_ref().map_or(0, |g| g.lease_bytes()))
-            }),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn collect_gauge_bytes(
-        &self, seen_lineage: &mut rune_core::fx::FxHashSet<usize>,
-        seen_chunks: &mut rune_core::fx::FxHashSet<usize>, seen_groups: &mut rune_core::fx::FxHashSet<usize>,
-        total: &mut usize,
-    ) {
+    #[cfg(test)] pub(super) fn gauge_bytes(&self) -> usize { match self { Self::Flat(_, _) => 0, Self::Chunked(cr) => cr.chunks.iter().fold(cr.lineage.header_lease_bytes(), |a, c| a.saturating_add(c.lease.bytes()).saturating_add(c.groups.as_ref().map_or(0, |g| g.lease_bytes()))) } }
+    #[cfg(test)] pub(super) fn group_block_count(&self) -> usize { match self { Self::Flat(_, _) => 0, Self::Chunked(cr) => cr.chunks.iter().filter(|c| c.groups.is_some()).count() } }
+    #[cfg(test)] pub(super) fn collect_gauge_bytes(&self, sl: &mut rune_core::fx::FxHashSet<usize>, sc: &mut rune_core::fx::FxHashSet<usize>, sg: &mut rune_core::fx::FxHashSet<usize>, total: &mut usize) {
         if let Self::Chunked(cr) = self {
-            if seen_lineage.insert(Rc::as_ptr(&cr.lineage).addr()) { *total = total.saturating_add(cr.lineage.header_lease_bytes()); }
+            if sl.insert(Rc::as_ptr(&cr.lineage).addr()) { *total = total.saturating_add(cr.lineage.header_lease_bytes()); }
             for c in &cr.chunks {
-                if seen_chunks.insert(Rc::as_ptr(c).addr()) { *total = total.saturating_add(c.lease.bytes()); }
-                if let Some(gb) = c.groups.as_ref() && seen_groups.insert(Rc::as_ptr(gb).addr()) { *total = total.saturating_add(gb.lease_bytes()); }
+                if sc.insert(Rc::as_ptr(c).addr()) { *total = total.saturating_add(c.lease.bytes()); }
+                if let Some(gb) = c.groups.as_ref() && sg.insert(Rc::as_ptr(gb).addr()) { *total = total.saturating_add(gb.lease_bytes()); }
             }
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn shared_chunk_count(&self, other: &Self) -> usize {
+    #[cfg(test)] pub(super) fn shared_chunk_count(&self, other: &Self) -> usize {
         let (Self::Chunked(a), Self::Chunked(b)) = (self, other) else { return 0 };
         let set: rune_core::fx::FxHashSet<usize> = a.chunks.iter().map(|c| Rc::as_ptr(c).addr()).collect();
         let mut seen = rune_core::fx::FxHashSet::default();
         b.chunks.iter().filter(|c| { let p = Rc::as_ptr(c).addr(); set.contains(&p) && seen.insert(p) }).count()
     }
-
-    #[cfg(test)]
-    pub(super) fn group_block_count(&self) -> usize {
-        match self { Self::Flat(_, _) => 0, Self::Chunked(cr) => cr.chunks.iter().filter(|c| c.groups.is_some()).count() }
-    }
-
-    #[cfg(test)]
-    pub(super) fn shared_group_block_count(&self, other: &Self) -> usize {
+    #[cfg(test)] pub(super) fn shared_group_block_count(&self, other: &Self) -> usize {
         let (Self::Chunked(a), Self::Chunked(b)) = (self, other) else { return 0 };
         let set: rune_core::fx::FxHashSet<usize> = a.chunks.iter().filter_map(|c| c.groups.as_ref().map(|g| Rc::as_ptr(g).addr())).collect();
         let mut seen = rune_core::fx::FxHashSet::default();

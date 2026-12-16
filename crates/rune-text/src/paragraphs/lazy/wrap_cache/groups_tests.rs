@@ -15,7 +15,9 @@ use super::super::{AsciiLine, FixedWrapCfg, FixedWrapMetrics, PROP_WRAP_MAX_BYTE
 use super::{
     BreakGroupPlan, FIXED_WRAP_CACHE_MAX_BYTES, FixedWrapCache, GROUP_MIN_BYTES, MonoCellSums,
     WrapCacheStamp, WrapStage, encode_break_groups, finish_layout_wrap_cache, measure_break_groups,
-    rc_box_bytes, take_wrap_cache_group_hits, take_wrap_cache_row_hits, take_wrap_cache_row_misses,
+    rc_box_bytes, take_wrap_cache_group_hits, take_wrap_cache_merge_peak_bytes,
+    take_wrap_cache_row_hits, take_wrap_cache_row_misses, take_wrap_cache_run_digest_hits,
+    take_wrap_cache_run_rehashes,
 };
 
 const INTER: &[u8] = include_bytes!("../../../../../rune/assets/Inter-Regular.ttf");
@@ -235,10 +237,11 @@ fn resize_760_to_387_to_760_hits_break_groups_across_single_line_and_wrapped_run
         assert_eq!(wc_of(&pl0).borrow().row_count(), deferred, "{name}: 1-line >=48B rows must stage");
         assert!(wc_of(&pl0).borrow().row_has_groups_at(0), "{name}: expected stored break groups");
 
-        let _ = (layout::take_rebreak_run_rescans(), take_wrap_cache_row_hits(), take_wrap_cache_row_misses(), take_wrap_cache_group_hits());
+        assert_eq!(wc_of(&pl0).borrow().run_count(), 1, "{name}: fully cached 1-line run must retain pre-lines digest");
+        let _ = (layout::take_rebreak_run_rescans(), take_wrap_cache_row_hits(), take_wrap_cache_row_misses(), take_wrap_cache_group_hits(), take_wrap_cache_run_digest_hits(), take_wrap_cache_run_rehashes());
         let pl1 = unwrap_pl(ts.layout_text_owned(&spec, true, scale, Some(w_narrow), Alignment::Start, Some(TextLayout::Paragraphs(pl0))));
-        let (rescans1, misses1, ghits1) = (layout::take_rebreak_run_rescans(), take_wrap_cache_row_misses(), take_wrap_cache_group_hits());
-        assert_eq!(rescans1, 0, "{name}: 760->387 must have 0 rescans");
+        let (rescans1, misses1, ghits1, dhits1, rehashes1) = (layout::take_rebreak_run_rescans(), take_wrap_cache_row_misses(), take_wrap_cache_group_hits(), take_wrap_cache_run_digest_hits(), take_wrap_cache_run_rehashes());
+        assert_eq!((rescans1, rehashes1, dhits1), (0, 0, 1), "{name}: 760->387 must have 0 rescans, 0 rehashes, 1 digest hit");
         assert_eq!((misses1, ghits1), (deferred, deferred), "{name}: 760->387 must hit break groups for every row");
         assert!(pl1.paragraphs.iter().any(|p| !p.is_shaped() && p.is_run() && p.is_fixed_wrap()), "{name}: expected wrapped run at 387");
         let cold_n = unwrap_pl(cold_ts.layout_text(&spec, true, scale, Some(w_narrow), Alignment::Start, None));
@@ -247,10 +250,10 @@ fn resize_760_to_387_to_760_hits_break_groups_across_single_line_and_wrapped_run
         // Clear layout cache so 387->760 is guaranteed to execute rebreak rather than hit pl0.
         ts.last_paragraphs = None;
         ts.paragraphs.clear();
-        let _ = (layout::take_rebreak_run_rescans(), take_wrap_cache_row_hits(), take_wrap_cache_row_misses(), take_wrap_cache_group_hits());
+        let _ = (layout::take_rebreak_run_rescans(), take_wrap_cache_row_hits(), take_wrap_cache_row_misses(), take_wrap_cache_group_hits(), take_wrap_cache_run_digest_hits(), take_wrap_cache_run_rehashes());
         let pl2 = unwrap_pl(ts.layout_text_owned(&spec, true, scale, Some(w_wide), Alignment::Start, Some(TextLayout::Paragraphs(pl1))));
-        let (rescans2, misses2, ghits2) = (layout::take_rebreak_run_rescans(), take_wrap_cache_row_misses(), take_wrap_cache_group_hits());
-        assert_eq!(rescans2, 0, "{name}: 387->760 must have 0 rescans");
+        let (rescans2, misses2, ghits2, dhits2, rehashes2) = (layout::take_rebreak_run_rescans(), take_wrap_cache_row_misses(), take_wrap_cache_group_hits(), take_wrap_cache_run_digest_hits(), take_wrap_cache_run_rehashes());
+        assert_eq!((rescans2, rehashes2, dhits2), (0, 0, 1), "{name}: 387->760 must have 0 rescans, 0 rehashes, 1 digest hit");
         assert_eq!((misses2, ghits2), (deferred, deferred), "{name}: 387->760 must hit break groups for every row");
         assert!(pl2.paragraphs.iter().all(|p| !p.is_fixed_wrap()), "{name}: return to 760 restores 1-line runs");
         let cold_w = unwrap_pl(cold_ts.layout_text(&spec, true, scale, Some(w_wide), Alignment::Start, None));
@@ -290,7 +293,10 @@ fn edit_splice_invalidates_only_touched_row_shifts_surviving_groups_and_serves_r
     let expected_blocks = deferred.div_ceil(16);
     assert_eq!(snap_wc.borrow().group_block_count(), expected_blocks);
 
-    // Edit middle deferred row 300 (changing length so tail rows shift).
+    // 1. Edit middle deferred row 300 inside the unsplit 512-row packed run (changing length so tail
+    // rows shift). Line-aligned edit invalidation preserves all 600 cached rows (including the 4
+    // leading and 24 trailing rows that `key_paragraphs` eagerly shapes) and keeps the 18 untouched
+    // prefix GroupBlocks shared; return resize hits break groups on every remaining waiting row.
     let touched = EAGER_START + 296;
     lines[touched] = lines[touched].replace("alpha", "alpha-edited-extra");
     let doc1 = lines.join("\n");
@@ -298,21 +304,50 @@ fn edit_splice_invalidates_only_touched_row_shifts_surviving_groups_and_serves_r
     assert_eq!(snap_wc.borrow().full_row_snapshot(), snap_rows, "snapshot must remain immutable");
     {
         let ed_wc = wc_of(&pl_ed);
-        assert!(ed_wc.borrow().row_count() >= deferred - 1);
-        assert!(snap_wc.borrow().shared_group_block_count(&ed_wc.borrow()) >= 18, "untouched prefix GroupBlocks must stay shared");
-        assert_eq!(ed_wc.borrow().gauge_bytes(), ed_wc.borrow().heap_bytes());
+        let c = ed_wc.borrow();
+        assert_eq!(c.row_count(), deferred, "surviving leading/trailing eager rows must remain cached");
+        assert!(c.row_has_groups_at(0) && c.row_has_groups_at(RUN_LINES - 1), "leading/trailing rows keep break groups");
+        assert!(snap_wc.borrow().shared_group_block_count(&c) >= 18, "untouched prefix GroupBlocks must stay shared");
+        assert_eq!(c.gauge_bytes(), c.heap_bytes());
     }
 
-    let single_waiting = pl_ed.paragraphs.iter().filter(|p| !p.is_shaped() && !p.is_run()).count();
+    let expected_waiting = deferred - EAGER_START - EAGER_END;
     let _ = (layout::take_rebreak_run_rescans(), take_wrap_cache_group_hits());
     let pl_ret = unwrap_pl(ts.layout_text_owned(&editor_input(&doc1, style), true, 1.0, Some(760.0), Alignment::Start, Some(TextLayout::Paragraphs(pl_ed))));
-    assert_eq!(layout::take_rebreak_run_rescans(), single_waiting);
-    assert!(take_wrap_cache_group_hits() >= deferred - 1, "surviving rows must serve return resize from break groups");
+    assert_eq!(layout::take_rebreak_run_rescans(), 0);
+    assert_eq!(take_wrap_cache_group_hits(), expected_waiting, "every remaining waiting row must serve return resize from break groups");
     let mut cold_ts = local_text_system();
     let cold_ret = unwrap_pl(cold_ts.layout_text(&editor_input(&doc1, style), true, 1.0, Some(760.0), Alignment::Start, None));
     assert_eq!(pl_ret.height.to_bits(), cold_ret.height.to_bits());
     assert_eq!(pl_ret.total_visual_lines(), cold_ret.total_visual_lines());
     assert_layout_bits_eq(&drain_clone(&pl_ret), &drain_clone(&cold_ret), "middle-edit-return-760");
+
+    // 2. Edit row 300 after filling only that visible row (fast O(1) edit splice): invalidates only
+    // the touched row (599 cached rows), keeps 18 prefix GroupBlocks shared, and serves all 599
+    // surviving waiting rows from break groups on return resize.
+    let mut ts_f = local_text_system();
+    let mut pl_f = unwrap_pl(ts_f.layout_text_owned(&editor_input(&doc0, style), true, 1.0, Some(387.0), Alignment::Start, None));
+    assert_eq!(pl_f.total_visual_lines(), total * 2);
+    let mid_y = (touched as f32 + 0.5) * (pl_f.height / total as f32);
+    assert!(ts_f.fill_paragraphs_in_place(&mut pl_f, Duration::MAX, (mid_y, mid_y), 0.0).is_some());
+    let snap_f = Rc::clone(&pl_f);
+    let snap_f_wc = wc_of(&snap_f);
+    let pl_f_ed = unwrap_pl(ts_f.layout_text_owned(&editor_input(&doc1, style), true, 1.0, Some(387.0), Alignment::Start, Some(TextLayout::Paragraphs(pl_f))));
+    {
+        let ed_wc = wc_of(&pl_f_ed);
+        let c = ed_wc.borrow();
+        assert_eq!(c.row_count(), deferred - 1, "only touched row should be invalidated on fast splice");
+        assert!(snap_f_wc.borrow().shared_group_block_count(&c) >= 18, "untouched prefix GroupBlocks must stay shared");
+        assert_eq!(c.gauge_bytes(), c.heap_bytes());
+    }
+    let single_waiting = pl_f_ed.paragraphs.iter().filter(|p| !p.is_shaped() && !p.is_run()).count();
+    assert!(single_waiting > 0, "expected unpacked single-line waiting neighbors");
+    let _ = (layout::take_rebreak_run_rescans(), take_wrap_cache_group_hits());
+    let pl_f_ret = unwrap_pl(ts_f.layout_text_owned(&editor_input(&doc1, style), true, 1.0, Some(760.0), Alignment::Start, Some(TextLayout::Paragraphs(pl_f_ed))));
+    assert_eq!(layout::take_rebreak_run_rescans(), single_waiting);
+    assert_eq!(take_wrap_cache_group_hits(), deferred - 1, "all 599 surviving waiting rows must hit break groups");
+    assert_eq!(pl_f_ret.height.to_bits(), cold_ret.height.to_bits());
+    assert_eq!(pl_f_ret.total_visual_lines(), cold_ret.total_visual_lines());
 
     // Eager byte-0 insert keeps 100% of GroupBlocks shared via shift span.
     let mut ts2 = local_text_system();
@@ -414,17 +449,39 @@ fn shared_cap_cow_chunks_gauge_and_clear_caches_stay_byte_exact() {
     let m = FixedWrapMetrics { height: 20.0, widths: [200.0, 200.0], lines: 1, has_tab: false, w_lo: 200.0, w_hi: f32::INFINITY };
     let words = [0x8100_u16; 24];
 
-    // 1. Tight flat and chunked caps stay bounded with zero overshoot during staging and merging.
-    for cap in [4096usize, 96 * 1024] {
+    // 1. Tight flat and chunked caps keep `staging + built <= cap` transiently and in steady state.
+    for cap in [4096usize, 64 * 1024, 96 * 1024] {
         let mut stage = WrapStage::with_max_bytes(cap);
         for i in 0..4_000usize {
             stage.push_row_with_groups(i * 64, 60, m, true, false, &words);
         }
         assert!(rc_box_bytes() + stage.allocated_bytes() <= cap, "stage exceeded cap {cap}");
+        let _ = take_wrap_cache_merge_peak_bytes();
         let rc = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, stage).expect("cache");
+        let peak = take_wrap_cache_merge_peak_bytes();
+        assert!(peak > 0 && peak <= cap, "cap {cap}: transient staging+built peak {peak} > {cap}");
         let c = rc.borrow();
         assert!(c.heap_bytes() <= cap, "cache {} > {cap}", c.heap_bytes());
         assert_eq!(c.gauge_bytes(), c.heap_bytes(), "cap {cap}: gauge != heap");
+        if cap == 96 * 1024 {
+            assert!(c.is_chunked() && c.row_count() > 512 && c.group_block_count() > 0);
+        }
+    }
+    // Slab-staged <= 512 rows merging into Flat under 64 KiB also keep combined peak <= cap.
+    {
+        let cap = 64 * 1024;
+        let wide_words = [0x8100_u16; 120];
+        let mut stage = WrapStage::with_max_bytes(cap);
+        for i in 0..450usize {
+            stage.push_row_with_groups(i * 64, 60, m, true, false, &wide_words);
+        }
+        assert!(rc_box_bytes() + stage.allocated_bytes() <= cap);
+        let _ = take_wrap_cache_merge_peak_bytes();
+        let rc = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, stage).expect("flat-from-slabs");
+        let peak = take_wrap_cache_merge_peak_bytes();
+        assert!(peak > 0 && peak <= cap, "slab->flat peak {peak} > {cap}");
+        let c = rc.borrow();
+        assert!(!c.is_chunked() && c.heap_bytes() <= cap && c.gauge_bytes() == c.heap_bytes());
     }
 
     // 2. Chunked cap enforcement sheds tail GroupBlocks first, then downgrades cleanly to Flat.

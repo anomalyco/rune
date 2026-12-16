@@ -155,7 +155,7 @@ fn split_fixed_wrap_run(
                 widths = [widths[0].max(w[0]), widths[1].max(w[1])];
                 lines = lines.saturating_add(vl);
             }
-            let (key, pre) = if wrapped && chunk.len() >= 2 && lazy.spans.is_empty() {
+            let (key, pre) = if (wrapped || used_cache) && chunk.len() >= 2 && lazy.spans.is_empty() {
                 if let Some(pre) = lazy.wrap_cache.as_ref().and_then(|wc| wc.try_borrow().ok()?.lookup_run_digest(&stamp, start, end)) {
                     (keying::finish_plain_run_key(pre, lines), None)
                 } else {
