@@ -4,6 +4,7 @@ use super::*;
 
 impl RuntimeCore {
     pub(crate) fn cancel_pointer(&mut self) {
+        self.cancel_touch_contacts(false);
         self.cancel_raw_touches();
         self.cancel_gesture_arena();
         self.cancel_pointer_keep_raw_touches();
@@ -20,6 +21,7 @@ impl RuntimeCore {
         self.pointer.autoscroll_cancel();
         self.cancel_drag();
         self.drop_drag_out_request();
+        self.release_handle_drag();
         self.edit.clear_input_click();
         self.edit.selectable.presses.clear();
         self.drop_press();
@@ -29,6 +31,20 @@ impl RuntimeCore {
         self.pointer.gesture_owners.clear();
         self.pointer_leave();
         self.drag_files_leave();
+    }
+
+    /// Releases any active selection-handle drag (host-driven or runtime field/selectable).
+    pub(in crate::runtime) fn release_handle_drag(&mut self) {
+        match &self.edit.handle_drag {
+            crate::runtime::selection::touch_ui::HandleDrag::Idle => {}
+            crate::runtime::selection::touch_ui::HandleDrag::Host(_) => {
+                self.virtual_selection_edge_scroll_stop();
+            }
+            crate::runtime::selection::touch_ui::HandleDrag::Field(_)
+            | crate::runtime::selection::touch_ui::HandleDrag::Selectable { .. } => {
+                self.touch_handle_release();
+            }
+        }
     }
 
     /// End a held drag without a drop: its handler hears `Phase::Up` with [`Drag::cancelled`]
@@ -330,3 +346,7 @@ fn matching_virtual_row_index(v: &crate::el::virtual_list::VirtualList, rest: &s
 #[cfg(test)]
 #[path = "drag_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cancel_touch_modal_tests.rs"]
+mod cancel_touch_modal_tests;

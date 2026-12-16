@@ -16,6 +16,7 @@ use super::touch_machine::{Finger, PanOrigin};
 use super::touch_machine::{
     Mode, SlopResolution, TouchEffect, TouchInput, TouchState, TwoFingerTargets, step_touch,
 };
+mod cancel;
 mod hold;
 mod press_delay;
 mod raw;
@@ -311,18 +312,8 @@ impl RuntimeCore {
     /// active gesture arena) when an OS-level grab (window drag, resize, or system window menu)
     /// takes over and may swallow subsequent `TouchPhase::Ended` / `Cancelled` events.
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
-    pub(crate) fn cancel_touch(&mut self, app: &dyn ViewDriver) {
-        if !self.pointer.touching() { return; }
-        let single_id = self.pointer.touch.state.single().map(|f| f.id);
-        if single_id.is_some() { self.finish_touch_keyboard_dismiss(true); }
-        let effects = self.pointer.touch.state.cancel_all();
-        let prev = (self.pointer.touch.in_touch, self.pointer.touch.event_id);
-        self.pointer.touch.in_touch = true;
-        if single_id.is_some() { self.pointer.touch.event_id = single_id; }
-        self.apply_touch_effects(app, effects);
-        (self.pointer.touch.in_touch, self.pointer.touch.event_id) = prev;
-        self.pointer.touch.down_telemetry = None;
-        self.pointer.touch.hold_selected_text = false;
+    pub(crate) fn cancel_touch(&mut self, _app: &dyn ViewDriver) {
+        self.cancel_touch_contacts(false);
         self.cancel_raw_touches();
         self.cancel_gesture_arena();
     }
