@@ -36,6 +36,7 @@ members = [
     "crates/procwatch",
     "crates/rune-register",
     "crates/rune-knobs",
+    "crates/rune-layout",
     "crates/rune-mac",
     "crates/rune-notify",
     "crates/rune-mermaid",
@@ -157,6 +158,7 @@ rune-image = { path = "crates/rune-image", default-features = false }
 rune-kit-core = { path = "crates/rune-kit-core", default-features = false }
 rune-kit = { path = "crates/rune-kit", default-features = false }
 rune-knobs = { path = "crates/rune-knobs" }
+rune-layout = { path = "crates/rune-layout" }
 rune-light = { path = "crates/rune-light" }
 rune-psychoscript = { path = "crates/rune-psychoscript" }
 rune-media = { path = "crates/rune-media", default-features = false }
