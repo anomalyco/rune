@@ -563,10 +563,10 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
-    fn resolve_array_ctor_dims(
+    fn resolve_array_ctor_dims<'b>(
         &self,
-        mut template_args: &[TemplateArg],
-        mut args: &[Expr],
+        mut template_args: &'b [TemplateArg],
+        mut args: &'b [Expr],
     ) -> Option<(String, String)> {
         let mut dims = String::new();
         loop {
@@ -600,7 +600,15 @@ impl<'a> HlslWriter<'a> {
                         dims.push_str(&d);
                         return Some((b, dims));
                     }
-                    Some(e) => return Some((self.infer_hlsl_expr_type(e), dims)),
+                    Some(e) => {
+                        let ty = self.infer_hlsl_expr_type(e);
+                        if let Some((base, rest)) = ty.split_once('[') {
+                            dims.push('[');
+                            dims.push_str(rest);
+                            return Some((base.to_owned(), dims));
+                        }
+                        return Some((ty, dims));
+                    }
                     None => return Some(("float".to_owned(), dims)),
                 },
             }

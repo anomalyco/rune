@@ -783,6 +783,14 @@ fn sum_u32_div(vals: array<u32, 2>) -> u32 {
     return vals[0u] / 2u + vals[1u];
 }
 
+fn sum_u32_grid_div(grid: array<array<u32, 2>, 2>) -> u32 {
+    return grid[0u][1u] / 2u + grid[1u][0u];
+}
+
+fn sum_u32_vec_grid_div(grid: array<array<vec2<u32>, 2>, 2>) -> u32 {
+    return grid[0u][1u][0u] / 2u;
+}
+
 @compute @workgroup_size(1)
 fn cs_main() {
     let scalar_var: f32 = 1.5;
@@ -814,7 +822,9 @@ fn cs_main() {
         + sum_nested_alias(priv_grid);
     let g = sum_u32_div(array<u32, 2>(8u, 3u));
     let h = sum_u32_div(array(4u, 5u));
-    out_buf[0u] = a + b + c + d + vec4<f32>(e, f, f32(g + h), 1.0);
+    let k = sum_u32_grid_div(array(array(8u, 4u), array(6u, 2u)));
+    let m = sum_u32_vec_grid_div(array<array<vec2<u32>, 2>, 2>());
+    out_buf[0u] = a + b + c + d + vec4<f32>(e, f, f32(g + h + k + m), 1.0);
 }
 "#;
     let validated = parse_and_validate(src).expect("validate phony assign and array params");
@@ -835,7 +845,14 @@ fn cs_main() {
     assert_eq!(writer.resolve_hlsl_type_array_dims(&arr_ty(f32_ty(), Some(0))), None);
     assert_eq!(
         writer.resolve_hlsl_type_array_dims(&arr_ty(arr_ty(f32_ty(), Some(2)), Some(3))),
-        Some(("float".to_owned(), "[3][2]".to_owned(), "float".to_owned())),
+        Some(("float".to_owned(), "[3][2]".to_owned(), "float[2]".to_owned())),
+    );
+    assert_eq!(
+        writer.resolve_hlsl_type_array_dims(&arr_ty(
+            arr_ty(arr_ty(f32_ty(), Some(2)), Some(3)),
+            Some(4),
+        )),
+        Some(("float".to_owned(), "[4][3][2]".to_owned(), "float[3][2]".to_owned())),
     );
     assert_eq!(
         writer.resolve_hlsl_type_array_dims(&TypeExpr::Named("ParamArray".to_owned())),
@@ -843,11 +860,11 @@ fn cs_main() {
     );
     assert_eq!(
         writer.resolve_hlsl_type_array_dims(&TypeExpr::Named("Grid3x2".to_owned())),
-        Some(("float".to_owned(), "[3][2]".to_owned(), "float".to_owned())),
+        Some(("float".to_owned(), "[3][2]".to_owned(), "float[2]".to_owned())),
     );
     assert_eq!(
         writer.resolve_hlsl_type_array_dims(&arr_ty(TypeExpr::Named("Row2".to_owned()), Some(3))),
-        Some(("float".to_owned(), "[3][2]".to_owned(), "float".to_owned())),
+        Some(("float".to_owned(), "[3][2]".to_owned(), "float[2]".to_owned())),
     );
 
     let hlsl = emit_hlsl(&validated, &opts).expect("emit phony assign and array params HLSL");
@@ -860,6 +877,10 @@ fn cs_main() {
         "float sum_nested_alias(float g[3][2])",
         "uint sum_u32_div(uint vals[2])",
         "_rune_div_uint(vals[0u], 2u)",
+        "uint sum_u32_grid_div(uint grid[2][2])",
+        "_rune_div_uint(grid[0u][1u], 2u)",
+        "uint sum_u32_vec_grid_div(uint2 grid[2][2])",
+        "_rune_div_uint(grid[0u][1u][0u], 2u)",
         "    _rune_at_1;\n",
         "    scalar_var;\n",
         "    float4(1.0, 2.0, 3.0, 4.0);\n",
@@ -871,6 +892,8 @@ fn cs_main() {
         "    float _rune_arr_9[3][2] = (float[3][2])0;\n",
         "    uint _rune_arr_10[2] = { 8u, 3u };\n",
         "    uint _rune_arr_11[2] = { 4u, 5u };\n",
+        "    uint _rune_arr_14[2][2] = { _rune_arr_12, _rune_arr_13 };\n",
+        "    uint2 _rune_arr_15[2][2] = (uint2[2][2])0;\n",
     ] {
         assert!(hlsl.source.contains(snippet), "missing `{snippet}` in:\n{}", hlsl.source);
     }

@@ -382,7 +382,9 @@ impl<'a> HlslWriter<'a> {
                 _ => break self.hlsl_type_expr(cur),
             }
         };
-        (!dims.is_empty()).then(|| (base_ty.clone(), dims, base_ty))
+        let (_, rest) = dims.split_once(']')?;
+        let elem_ty = format!("{base_ty}{rest}");
+        Some((base_ty, dims, elem_ty))
     }
 
     fn resolve_direct_array_spec(
@@ -781,7 +783,13 @@ impl<'a> HlslWriter<'a> {
                         return hlsl_type_from_resolved(elem);
                     }
                 }
-                match parse_hlsl_shape(&self.infer_hlsl_expr_type(base)) {
+                let base_ty = self.infer_hlsl_expr_type(base);
+                if let Some((head, tail)) = base_ty.split_once('[')
+                    && let Some((_, rest)) = tail.split_once(']')
+                {
+                    return format!("{head}{rest}");
+                }
+                match parse_hlsl_shape(&base_ty) {
                     HlslShape::Mat(s, _, r) => format!("{s}{r}"),
                     HlslShape::Vec(s, _) => s.to_owned(),
                     _ => "float".to_owned(),
