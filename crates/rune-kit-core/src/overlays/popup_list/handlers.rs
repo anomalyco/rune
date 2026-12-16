@@ -3,7 +3,8 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 use rune::{El, PointerButton, PointerEvent, ScrollPos, Tx, TxHandler, el};
 
@@ -22,11 +23,62 @@ pub(super) type OutsidePressFn<S> = Rc<dyn Fn(&mut S, PointerButton, PointerEven
 pub(super) type RowHeightFn<S> = Rc<dyn Fn(&S, usize) -> Option<f32>>;
 pub(super) type ScrollOffsetFn = Rc<dyn Fn(ScrollPos)>;
 
-/// Suppresses row hover callbacks when scroll or layout moves rows under a stationary pointer.
+const MAX_TRACKED_HOVER_SLOTS: usize = 64;
+
+type HoveredSlot = Rc<Cell<Option<usize>>>;
+
+struct HoverStore {
+    slots: HashMap<String, Weak<Cell<Option<usize>>>>,
+    prune_at: usize,
+}
+
+impl Default for HoverStore {
+    fn default() -> Self {
+        Self { slots: HashMap::new(), prune_at: MAX_TRACKED_HOVER_SLOTS }
+    }
+}
+
+impl HoverStore {
+    fn sweep_dead(&mut self) {
+        self.slots.retain(|_, slot| slot.strong_count() > 0);
+        self.prune_at = self.slots.len().saturating_mul(2).max(MAX_TRACKED_HOVER_SLOTS);
+    }
+}
+
+fn rest_hover_store(store: &mut HoverStore, _commit_gen: u64) {
+    store.sweep_dead();
+    if store.slots.is_empty() {
+        store.slots.shrink_to_fit();
+    } else {
+        let cap = store.slots.len().saturating_mul(2).max(8);
+        if store.slots.capacity() > crate::budget::hash_usable_cap(cap) {
+            store.slots.shrink_to(cap);
+        }
+    }
+}
+
+fn hovered_slot(key: &str) -> HoveredSlot {
+    let store = rune::runtime_slot(HoverStore::default, Some(rest_hover_store));
+    let mut store = store.borrow_mut();
+    if let Some(existing) = store.slots.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if store.slots.len() >= store.prune_at {
+        store.sweep_dead();
+    }
+    let created = Rc::new(Cell::new(None));
+    store.slots.insert(key.to_owned(), Rc::downgrade(&created));
+    created
+}
+
+/// Suppresses row hover callbacks when scroll or layout moves rows under a stationary pointer,
+/// and tracks the currently reported hovered row across rebuilds so non-selectable rows do not
+/// emit redundant `None` clears when nothing is hovered.
 #[derive(Clone, Default)]
 struct HoverGate {
     moved: Rc<Cell<bool>>,
     last_pos: Rc<Cell<Option<(f32, f32)>>>,
+    hovered: HoveredSlot,
 }
 
 impl HoverGate {
@@ -42,6 +94,7 @@ impl HoverGate {
     fn clear(&self) {
         self.moved.set(false);
         self.last_pos.set(None);
+        self.hovered.set(None);
     }
     fn take(&self) -> bool {
         self.moved.replace(false)
@@ -94,15 +147,23 @@ impl<S> Default for PopupHandlers<S> {
     }
 }
 
+impl<S> PopupHandlers<S> {
+    pub(super) fn attach_hover_slot(&mut self, key: &str) {
+        if self.on_hover_change.is_some() {
+            self.gate.hovered = hovered_slot(key);
+        }
+    }
+}
+
 impl<S: 'static> PopupBind for PopupHandlers<S> {
     fn bind_disabled_item(&self, mut item: El) -> El {
         if let Some(on_hover_change) = &self.on_hover_change {
             let (on_hover_change, gate) = (on_hover_change.clone(), self.gate.clone());
             // Use `on_hover_change` rather than `on_hover_handler` so disabled rows do not
             // claim `primary_target` and blur outside inputs on press while still reporting
-            // `None` when the pointer enters them.
+            // `None` when moving off an active hovered row.
             item = item.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
-                if !inside || !gate.take() {
+                if !inside || !gate.take() || gate.hovered.replace(None).is_none() {
                     tx.live_only();
                     return;
                 }
@@ -125,6 +186,7 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
                     f(s, index, tx);
                 }
                 if let Some(f) = &on_hover_change {
+                    gate.hovered.set(Some(index));
                     f(s, Some(index), tx);
                 }
             }));

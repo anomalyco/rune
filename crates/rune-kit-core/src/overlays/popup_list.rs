@@ -739,8 +739,10 @@ impl<S: 'static> PopupList<S> {
     ///     .build_list(&k);
     /// ```
     pub fn build_list(self, k: &Kit) -> El {
+        let mut handlers = self.handlers;
+        handlers.attach_hover_slot(&self.core.key);
         let instant = !self.core.animate_filtering;
-        let list = self.core.build_list(k, &self.handlers);
+        let list = self.core.build_list(k, &handlers);
         if instant { list.instant_changes() } else { list }
     }
 
@@ -748,6 +750,7 @@ impl<S: 'static> PopupList<S> {
         if !self.core.open {
             return;
         }
+        self.handlers.attach_hover_slot(&self.core.key);
         let outside_observer = if self.core.non_blocking_dismiss {
             let mut excluded = std::mem::take(&mut self.core.exclude_dismiss_keys);
             if self.core.exclude_anchor_press
