@@ -2,11 +2,12 @@
 //!
 //! Desktop window modules (`event_loop`, `handler`, `handler/lifecycle`, `app_events`,
 //! `app_events/exit`, `displays/watch`, `handle`, `startup`, `cpu_first/frame_host/setup`,
-//! `host/any_host/turn`, `host/create`, `host/draw/reacquire`, `host/lifecycle/close`,
-//! `host/lifecycle/show`, `host/render/submit`, `session_lock`, `macos`, `linux/cpu_frame`, and
-//! `win32/cpu_frame/backend`) call through [`WindowShellHooks`] instead of calling `tray`,
-//! `handoff`, `desktop_pointer`, `power::PowerWatch`, `open_url::instance`, `open_url::incoming`,
-//! `session_lock`, `taskbar`, `system_material`, or `native_view` helpers directly. While
+//! `host`, `host/any_host/turn`, `host/create`, `host/draw/reacquire`, `host/init`,
+//! `host/lifecycle/close`, `host/lifecycle/show`, `host/render/submit`, `session_lock`, `macos`,
+//! `linux/cpu_frame`, and `win32/cpu_frame/backend`) call through [`WindowShellHooks`] instead of
+//! calling `tray`, `handoff`, `desktop_pointer`, `power::PowerWatch`, `open_url::instance`,
+//! `open_url::incoming`, `session_lock`, `shortcuts`, `taskbar`, `system_material`, or
+//! `native_view` helpers directly. While
 //! `window` and those shell modules live in the same crate, the first call lazily invokes
 //! `crate::open_url::instance::ensure_window_shell_hooks()`; once `rune-shell` splits out above
 //! `rune-host`, the shell crate calls [`register`] directly (or leaves the table unregistered for
@@ -26,12 +27,19 @@ use std::sync::{Arc, OnceLock};
 ))]
 use crate::MaterialDraw;
 use crate::NativeViewDraw;
+// Temporary bridge re-exports while these `pub(crate)` handles remain in `open_url::incoming`
+// and `shortcuts`; replace with type-erased handles once `rune-shell` splits out and remaining
+// window callers switch over.
+pub(crate) use crate::open_url::incoming::Listeners as IncomingListeners;
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+use crate::platform::win32::dcomp_handover::Handover;
 use crate::runtime::RuntimeCore;
 // Temporary re-exports while these `pub(crate)` items remain in `crate::session_lock`;
 // move them here when `session_lock.rs` is lowered.
 pub(crate) use crate::session_lock::{HandleState, HubCommand, OnSessionLockEvent};
+pub(crate) use crate::shortcuts::Guard as ShortcutsGuard;
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-use crate::system_material::windows::EffectsPolicy;
+use crate::system_material::windows::{EffectsPolicy, Materials};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use crate::window::taskbar_types::Taskbar;
 use crate::window::{AnyHost, WakeEvent};
@@ -107,6 +115,25 @@ impl Drop for DesktopPointerRunningGuard {
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(crate) type RelaunchCallback = Box<dyn Fn() -> bool + Send + 'static>;
+
+/// Host-side inputs for updating Windows 11 `El::system_material` activation without exposing
+/// `system_material::Mode`, `EffectsPolicy`, or `MaterialInputs` to `window/host/draw`.
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowsMaterialFrame {
+    pub(crate) transparent: bool,
+    pub(crate) build: Option<u32>,
+    pub(crate) swapchain: rune_gpu::Dx12SwapchainKind,
+    pub(crate) alpha_mode: Option<rune_gpu::CompositeAlphaMode>,
+    pub(crate) cpu_painter: bool,
+    pub(crate) renderer_kind: crate::RendererKind,
+    pub(crate) device_type: Option<rune_gpu::DeviceType>,
+    pub(crate) window_backdrop: crate::WindowBackdrop,
+    pub(crate) has_handover: bool,
+    pub(crate) composition_topmost: bool,
+    pub(crate) has_native_views: bool,
+    pub(crate) high_contrast: bool,
+}
 
 /// Non-generic callbacks supplied by desktop-shell modules (or a future `rune-shell` crate).
 pub(crate) struct WindowShellHooks {
@@ -188,6 +215,15 @@ pub(crate) struct WindowShellHooks {
 
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     pub(crate) system_material_windows_current_policy: fn() -> EffectsPolicy,
+
+    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+    pub(crate) system_material_windows_update: fn(
+        &mut Materials,
+        Option<isize>,
+        WindowsMaterialFrame,
+        bool,
+        Option<&mut Handover>,
+    ) -> bool,
 
     #[cfg(target_os = "macos")]
     pub(crate) system_material_present_draws: fn(&RuntimeCore) -> (&[MaterialDraw], f32),
@@ -449,6 +485,20 @@ pub(crate) fn system_material_present_draws(rt: &RuntimeCore) -> (&[MaterialDraw
         return (hooks.system_material_present_draws)(rt);
     }
     (&[], rt.window_scale())
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+#[inline]
+pub(crate) fn system_material_windows_update(
+    materials: &mut Materials,
+    hwnd: Option<isize>,
+    frame: WindowsMaterialFrame,
+    found: bool,
+    handover: Option<&mut Handover>,
+) -> bool {
+    get().is_some_and(|hooks| {
+        (hooks.system_material_windows_update)(materials, hwnd, frame, found, handover)
+    })
 }
 
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

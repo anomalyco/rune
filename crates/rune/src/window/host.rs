@@ -175,7 +175,7 @@ pub(crate) struct Host {
     /// Per-turn accessibility gating and `FrameStage::A11y` attribution state.
     pub(in crate::window) a11y_turn: events::A11yTurnState,
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).
-    pub(in crate::window) _incoming: crate::open_url::incoming::Listeners,
+    pub(in crate::window) _incoming: super::shell_hooks::IncomingListeners,
     pub(in crate::window) release_gpu: bool,
     pub(in crate::window) release_gpu_minimized: Option<std::time::Duration>,
     pub(in crate::window) minimized_gpu: minimized_gpu::MinimizedGpu,
@@ -212,7 +212,7 @@ pub(crate) struct Host {
     pub(in crate::window) reopen: ReopenState,
     pub(in crate::window) shared: Arc<crate::app::SharedCore>,
     pub(in crate::window) overlay_defaults: crate::overlay::OverlayDefaults,
-    pub(in crate::window) shortcuts: crate::shortcuts::Guard,
+    pub(in crate::window) shortcuts: super::shell_hooks::ShortcutsGuard,
     pub(in crate::window) menus: crate::native_menu::MenuGuard,
     pub(in crate::window) popup: crate::popup_menu::Presenter,
     pub(in crate::window) file_dialog: crate::file_dialog::Presenter,

@@ -17,6 +17,7 @@ use crate::app::{Args, Chrome, runtime_for_configured};
 use crate::window::DriverBridge;
 use crate::window::file_drop::FileDrop;
 use crate::window::handle::WindowHandle;
+use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
 use crate::window::state::{Life, ReopenState, Rest};
 use crate::window::{WakeEvent, WakeGate};
 use crate::windows::{WindowOptions, WindowSpec};
@@ -135,14 +136,14 @@ pub(super) struct HostInit {
     pub(super) transient: crate::window::spec::TransientSpec,
     pub(super) open_inactive: bool,
     pub(super) open_as: crate::windows::OpenAs,
-    pub(super) shortcuts: crate::shortcuts::Guard,
+    pub(super) shortcuts: ShortcutsGuard,
     pub(super) menus: crate::native_menu::MenuGuard,
     pub(super) slot: usize,
     pub(super) initial_gpu: Option<Arc<Gpu>>,
     pub(super) gpu_pool: Rc<RefCell<Weak<Gpu>>>,
     pub(super) wayland: bool,
     pub(super) keeps_loop: bool,
-    pub(super) incoming: crate::open_url::incoming::Listeners,
+    pub(super) incoming: IncomingListeners,
 }
 
 impl Host {
@@ -152,7 +153,7 @@ impl Host {
         args: Args,
         cx: crate::window::Start<'_>,
         keeps_loop: bool,
-        incoming: crate::open_url::incoming::Listeners,
+        incoming: IncomingListeners,
     ) -> Self {
         let WindowSpec { mut app, mut options, key, on_created } = window_spec;
         if let Some(after) = options.apply_pending_extra(
@@ -326,7 +327,7 @@ impl Host {
         }
         if let Some(seed) = layout_seed.clone() { rt.core_mut().offer_layout_seed(seed); }
         shared.core.connect(prepared.waker.clone());
-        let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
+        let shortcuts = ShortcutsGuard::attach(&shared, prepared.waker.clone(), false, wayland);
         let mut menus = crate::native_menu::hooks::attach(&shared, false);
         menus.sync_app_menu_title(rt.core_mut());
         let shared_core = shared.core.clone();
