@@ -4,7 +4,7 @@ use super::*;
 
 impl requests::ScrollTables {
     /// Steps viewport `id`'s horizontal limit and momentum once `overflow` is known.
-    /// Returns `(moving, hand_stepped, elastic_motion)`.
+    /// Returns `(moving, hand_stepped, scroll_motion)`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::scroll) fn step_x_state(
         &mut self,
@@ -82,7 +82,7 @@ impl requests::ScrollTables {
         }
         let hand_stepped =
             hand && dt > 0.0 && ((st.x.offset - before).abs() > 1e-6 || (was_wheel && moving));
-        (moving, hand_stepped, elastic_motion)
+        (moving, hand_stepped, elastic_motion || stepped.source.is_some())
     }
 }
 
@@ -206,11 +206,11 @@ impl RuntimeCore {
             .get(&id)
             .is_some_and(|st| st.coast_keep_reduced[0]);
         let instant = (self.reduced_motion && !keep_reduced) || self.settled;
-        let (moving, hand_stepped, elastic_motion) = self.scroll.step_x_state(
+        let (moving, hand_stepped, scroll_motion) = self.scroll.step_x_state(
             id, overflow, dt, catch_up, scale, land_wheel, self.clock, track_hand, allow_rubber,
             instant, self.settled, shared_t_stop,
         );
-        if moving || hand_stepped || elastic_motion {
+        if moving || hand_stepped || scroll_motion {
             self.scroll.scroll_motion_frame = self.frame.last_outer_frame_id();
         }
         if hand_stepped {
