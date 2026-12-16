@@ -490,7 +490,7 @@ impl CutScratch {
         bounded::record_clamp_layout_bytes(e.head + ellipsis.len() + (content.len() - e.tail));
         e.spans_into(&spec.spans, &mut self.spans);
         if spec.redacted {
-            let s = zeroize::Zeroizing::new([&content[..e.head], ellipsis, &content[e.tail..]].concat());
+            let s = rune_core::zeroize::Zeroizing::new([&content[..e.head], ellipsis, &content[e.tail..]].concat());
             return text.layout_cut(input, &s, &self.spans, scale, max_w, align, false);
         }
         e.pills_into(&spec.cold.pills, &mut self.pills);

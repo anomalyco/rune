@@ -56,7 +56,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 #[cfg(test)]
 mod account_tests;

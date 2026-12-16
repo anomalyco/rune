@@ -106,7 +106,7 @@ fn layout_cut_custom(
         }
     };
     if spec.redacted {
-        let s = zeroize::Zeroizing::new([&content[..e.head], ellipsis, &content[e.tail..]].concat());
+        let s = rune_core::zeroize::Zeroizing::new([&content[..e.head], ellipsis, &content[e.tail..]].concat());
         return measure(&s);
     }
     scratch.clear();

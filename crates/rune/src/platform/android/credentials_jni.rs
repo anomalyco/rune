@@ -11,7 +11,7 @@ use std::ptr;
 use std::sync::OnceLock;
 
 use rune_core::android_ffi::{JNIEnv, jbyte, jbyteArray, jmethodID, jobject, jsize, jvalue};
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 use crate::credentials::CredentialError;
 use crate::credentials::android::{parse_delete_tag, parse_error_tag};
