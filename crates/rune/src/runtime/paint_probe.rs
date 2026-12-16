@@ -1,7 +1,7 @@
 //! What each node paints this frame, for `rune::motion_gate`: its presented colours, corners,
 //! blurs, shadow, effect payload, image and place in the paint order.
 use super::*;
-use crate::motion_gate::check::paint::{C_BORDER, C_FILL, C_GRADIENT, C_OUTLINE, C_SHADOW, C_TEXT, GlyphProbe, Paint, S_BACKDROP, S_BLUR, S_BORDER, S_RADIUS, S_SHADOW};
+use rune_el::runtime_pods::motion_gate::{C_BORDER, C_FILL, C_GRADIENT, C_OUTLINE, C_SHADOW, C_TEXT, FrameMeta, GlyphProbe, NodeMotionProbe, Paint, S_BACKDROP, S_BLUR, S_BORDER, S_RADIUS, S_SHADOW, ScrollSample, VerticalThumbMetrics};
 
 /// Per-node device-pixel geometry captured while `paint_rank` is active (`motion_gate`).
 #[derive(Clone, Debug)]
@@ -171,7 +171,7 @@ impl RuntimeCore {
                 intent,
                 own_intent: n.vis.motion_intent.bits(),
                 instant: n.instant_changes(),
-                at_once: crate::motion_gate::check::paint::at_once(v.instant_motion, v.blur_motion.as_deref().map(|a| a.curve == rune_motion::Curve::Instant)),
+                at_once: rune_el::runtime_pods::motion_gate::at_once(v.instant_motion, v.blur_motion.as_deref().map(|a| a.curve == rune_motion::Curve::Instant)),
                 pointer,
                 exact_px: probe.map(|p| p.exact_px),
                 box_px: probe.map(|p| p.box_px),
@@ -185,7 +185,7 @@ impl RuntimeCore {
     /// opacity target, and active spring tag) for `rune::motion_gate`.
     pub(crate) fn motion_probes(
         &self,
-    ) -> HashMap<(String, bool), crate::motion_gate::check::NodeMotionProbe> {
+    ) -> HashMap<(String, bool), NodeMotionProbe> {
         let mut out = HashMap::default();
         let s = self.env.scale.max(1e-3);
         let store = self.scene.store();
@@ -307,7 +307,7 @@ impl RuntimeCore {
             };
 
             out.entry((n.path.to_string(), exiting)).or_insert(
-                crate::motion_gate::check::NodeMotionProbe {
+                NodeMotionProbe {
                     ancestor_clip,
                     eff_opacity,
                     velocity,
@@ -325,7 +325,7 @@ impl RuntimeCore {
         &self,
         why: u16,
         script_step: Option<String>,
-    ) -> crate::motion_gate::check::FrameMeta {
+    ) -> FrameMeta {
         let wake_sources = if self.animating { self.anim_sources() } else { 0 };
         let wake_deadline_s = self.wake_deadline();
         let has_pending_wakes = self.has_pending_wakes();
@@ -343,7 +343,7 @@ impl RuntimeCore {
             reasons.push("poll-timer");
         }
         let wake_reason = (!reasons.is_empty()).then(|| reasons.join(","));
-        crate::motion_gate::check::FrameMeta {
+        FrameMeta {
             timestamp_s: self.now_clock(),
             scale: self.env.scale,
             script_step,
@@ -358,7 +358,7 @@ impl RuntimeCore {
 
     /// Rich post-keep vertical scroll viewport snapshots (including painted scrollbar rail & thumb)
     /// for `rune::motion_gate`.
-    pub(crate) fn rich_scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
+    pub(crate) fn rich_scroll_samples(&self) -> Vec<ScrollSample> {
         let mut out = Vec::new();
         for (i, n) in self.tree.nodes.iter().enumerate() {
             if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
@@ -443,7 +443,7 @@ impl RuntimeCore {
                     .and_then(|d| d.vertical_thumb_metrics(self.clock))
                     .or_else(|| {
                         r.data.iter()
-                            .find_map(|d| d.downcast_ref::<crate::motion_gate::VerticalThumbMetrics>())
+                            .find_map(|d| d.downcast_ref::<VerticalThumbMetrics>())
                             .map(|m| (m.min_thumb, m.device_pixels, m.clear_border))
                     })
             });
@@ -464,7 +464,7 @@ impl RuntimeCore {
                 || mode_scrolling
                 || touch_y;
 
-            out.push(crate::motion_gate::check::ScrollSample {
+            out.push(ScrollSample {
                 path: n.path.to_string(),
                 offset_y,
                 max_y: st.max as f32,

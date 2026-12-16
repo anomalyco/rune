@@ -468,7 +468,7 @@ impl RuntimeCore {
             self.tree.nodes[idx]
                 .native_view
                 .as_ref()
-                .is_some_and(|nv| nv.id() == view)
+                .is_some_and(|nv| nv.view_id() == view)
         };
         let host_pos = self
             .focused_index()
@@ -600,7 +600,7 @@ impl RuntimeCore {
             || self.tree.nodes[i]
                 .native_view
                 .as_ref()
-                .is_some_and(crate::NativeView::takes_tab_focus)
+                .is_some_and(crate::el::HostedNativeView::takes_tab_focus)
             || self.tree.nodes[i].focus.key.is_some()
             || self.tree.nodes[i].focus.tab_always
             || self.is_caret_browsing_node(&self.tree.nodes[i])

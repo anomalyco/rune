@@ -226,10 +226,10 @@ impl state::PaintState {
             };
             if !in_view { continue; }
             if materials.len() < max_native_materials {
-                let replayed = crate::system_material::MaterialDraw {
-                    id: m.id, material: m.material, rect: [x, y, rw, rh],
-                    radius: m.radius * k, continuous: m.continuous, opacity, params: m.params,
-                };
+                let replayed = crate::system_material::MaterialDraw::new(
+                    m.id, m.material, [x, y, rw, rh],
+                    m.radius * k, m.continuous, opacity, m.params,
+                );
                 materials.push(replayed);
                 #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
                 if m.windows_backdrop { windows_material_draws.push(replayed); }

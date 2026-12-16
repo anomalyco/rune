@@ -46,7 +46,7 @@ impl RuntimeCore {
             return None;
         }
         let nv = n.native_view.as_ref()?;
-        nv.takes_tab_focus().then(|| nv.id())
+        nv.takes_tab_focus().then(|| nv.view_id())
     }
 
     fn find_live_native_view_node(&self, view: crate::NativeViewId) -> Option<usize> {
@@ -55,7 +55,7 @@ impl RuntimeCore {
                 && self.tree.nodes[i]
                     .native_view
                     .as_ref()
-                    .is_some_and(|nv| nv.id() == view && nv.takes_tab_focus())
+                    .is_some_and(|nv| nv.view_id() == view && nv.takes_tab_focus())
         })
     }
 

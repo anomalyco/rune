@@ -288,15 +288,15 @@ fn theme_and_material_changes_update_visual_once_and_idle_frames_emit_zero_calls
     let mut seam = RecordingSeam::default();
     assert!(ctrl.update(Some(0xE002), base_inputs(), true, &mut seam));
 
-    let popover = MaterialDraw {
-        id: NodeId(7),
-        material: SystemMaterial::Popover,
-        rect: [40.0, 20.0, 220.0, 48.0],
-        radius: 24.0,
-        continuous: false,
-        opacity: 1.0,
-        params: crate::MaterialParams::new(),
-    };
+    let popover = MaterialDraw::new(
+        NodeId(7),
+        SystemMaterial::Popover,
+        [40.0, 20.0, 220.0, 48.0],
+        24.0,
+        false,
+        1.0,
+        crate::MaterialParams::new(),
+    );
     // Initial dark Popover frame: 1 update + 1 commit.
     assert!(ctrl.present(&[popover], true, &mut seam, || {}));
     assert_eq!(seam.updates.len(), 1);
@@ -325,7 +325,8 @@ fn theme_and_material_changes_update_visual_once_and_idle_frames_emit_zero_calls
     assert_eq!(seam.commits, 0);
 
     // Material switch Popover -> Glass: updates visual once and commits once.
-    let glass = MaterialDraw { material: SystemMaterial::Glass, ..popover };
+    let mut glass = popover;
+    glass.material = SystemMaterial::Glass;
     assert!(ctrl.present(&[glass], false, &mut seam, || {}));
     assert_eq!(seam.updates.len(), 1);
     assert_eq!(seam.commits, 1);
@@ -570,15 +571,15 @@ fn material_params_change_updates_visual_once_and_idle_stays_silent() {
     let mut seam = RecordingSeam::default();
     assert!(ctrl.update(Some(0xE010), base_inputs(), true, &mut seam));
 
-    let base_draw = MaterialDraw {
-        id: NodeId(42),
-        material: SystemMaterial::Glass,
-        rect: [10.0, 20.0, 200.0, 60.0],
-        radius: 20.0,
-        continuous: true,
-        opacity: 1.0,
-        params: MaterialParams::new().luminosity_opacity(0.65).saturation(1.6),
-    };
+    let base_draw = MaterialDraw::new(
+        NodeId(42),
+        SystemMaterial::Glass,
+        [10.0, 20.0, 200.0, 60.0],
+        20.0,
+        true,
+        1.0,
+        MaterialParams::new().luminosity_opacity(0.65).saturation(1.6),
+    );
     assert!(ctrl.present(&[base_draw], true, &mut seam, || {}));
     assert_eq!(seam.updates.len(), 1);
     assert_eq!(seam.commits, 1);
@@ -592,10 +593,8 @@ fn material_params_change_updates_visual_once_and_idle_stays_silent() {
     assert_eq!(seam.commits, 0);
 
     // Updating params updates the visual once and commits once.
-    let tuned_draw = MaterialDraw {
-        params: base_draw.params.tint_opacity(0.18).saturation(2.2),
-        ..base_draw
-    };
+    let mut tuned_draw = base_draw;
+    tuned_draw.params = base_draw.params.tint_opacity(0.18).saturation(2.2);
     assert!(ctrl.present(&[tuned_draw], true, &mut seam, || {}));
     assert_eq!(seam.updates.len(), 1);
     assert_eq!(seam.commits, 1);

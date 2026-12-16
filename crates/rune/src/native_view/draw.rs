@@ -1,10 +1,7 @@
 //! Per-frame native view draw list entries, deduplication, and point-space
 //! layout helpers shared across platform hosts.
 
-use std::fmt;
-use std::rc::{Rc, Weak};
-
-use rune_motion::NodeId;
+use std::rc::Rc;
 
 use crate::Occluder;
 
@@ -13,130 +10,27 @@ use super::{NativeViewId, NativeViewInner, NativeViewPlacement};
 
 /// One visible [`El::native_view`](crate::El::native_view) element as built this frame, in paint
 /// order and in the window's physical pixels (divide by the window scale for points via
-/// [`Self::points`]).
-///
-/// Elements that are unmounted, zero-sized, dimmed out (`opacity <= 0.001`), wholly clipped by a
-/// scroll view, clipping ancestor, or window edge, or covered by an active
-/// [`El::modal`](crate::El::modal) are omitted so the platform host hides their container.
-/// Elements inside an [`El::inert`](crate::El::inert) subtree without a modal remain listed with
-/// [`Self::inert`] set to `true` so the container stays visible while ignoring hit tests.
-#[derive(Clone)]
-#[non_exhaustive]
-pub struct NativeViewDraw {
-    /// The element's identity, stable across frames while it stays mounted.
-    pub id: NodeId,
-    /// The hosted [`NativeView`](super::NativeView) slot's unique identity.
-    pub view_id: NativeViewId,
-    /// Full unclipped element frame `[x, y, width, height]` from the window's top left, in
-    /// physical pixels.
-    pub rect: [f32; 4],
-    /// Visible rectangular clip `[x, y, width, height]` from the window's top left, in physical
-    /// pixels, when enclosing clips or the window bounds cut into [`Self::rect`], or `None` when
-    /// wholly visible.
-    pub clip: Option<[f32; 4]>,
-    /// Corner radius in physical pixels (largest corner), clamped to half the shorter side of
-    /// [`Self::rect`].
-    pub radius: f32,
-    /// Continuous corners (`El::continuous_corners`).
-    pub continuous: bool,
-    /// Effective opacity in `0.0..=1.0`, ancestors included.
-    pub opacity: f32,
-    /// Whether this hosted container composites above or beneath Rune's canvas.
-    pub placement: NativeViewPlacement,
-    /// Inside an [`El::inert`](crate::El::inert) subtree or behind a modal when hosted under the
-    /// canvas: container stays visible, hit-testing is disabled, and Tab skips it.
-    pub inert: bool,
-    /// Whether this hosted native view is exempted from system Smart Invert
-    /// (`UIView.accessibilityIgnoresInvertColors` on iOS; `true` by default unless opted out via
-    /// `El::ignores_invert_colors(false)`).
-    pub ignores_invert_colors: bool,
-    /// Visible Rune surfaces painted strictly above this hosted view that intersect its visible
-    /// bounds (anchored popovers, popup menu fallbacks, `El::help` tooltips, toasts, drag
-    /// previews, and higher `paint_order` overlays), in back-to-front paint order and physical
-    /// pixels (matching [`Self::rect`] and [`Self::clip`]).
-    ///
-    /// Empty when nothing is drawn above this view. Platform hosts automatically cut these
-    /// regions out of the hosted container's visible and hit-test area, and apps with custom
-    /// child-view integration can read them directly via [`Self::occluders_points`].
-    pub occluders: Vec<Occluder>,
-    /// Weak handle to the slot so the frame draw list never extends a dropped
-    /// [`NativeView`](super::NativeView)'s lifetime.
-    #[allow(dead_code)]
-    pub(crate) weak: Weak<NativeViewInner>,
-    /// Start index in `RuntimeCore::instances` of the 3-instance `BlendMode::DstOut` hole punch
-    /// emitted for a root-pass [`NativeViewPlacement::Under`] draw, used to neutralize earlier
-    /// duplicate punches when the same slot mounts again later in the same frame.
-    pub(crate) punch_at: Option<usize>,
-}
+/// [`NativeViewDraw::points`]).
+pub type NativeViewDraw = rune_el::runtime_pods::native_view::NativeViewDraw<Occluder>;
 
-impl NativeViewDraw {
-    /// The element's full frame, optional visible clip rect, and corner radius in window points,
-    /// given the window backing scale (`Runtime::window_scale`).
-    pub fn points(&self, scale: f32) -> ([f64; 4], Option<[f64; 4]>, f64) {
-        let s = f64::from(scale.max(1e-3));
-        (
-            self.rect.map(|v| f64::from(v) / s),
-            self.clip.map(|c| c.map(|v| f64::from(v) / s)),
-            f64::from(self.radius) / s,
-        )
-    }
-
-    /// Visible Rune surfaces drawn above this view converted to window points using the window
-    /// backing scale (`Runtime::window_scale`).
-    pub fn occluders_points(&self, scale: f32) -> Vec<Occluder> {
-        let s = scale.max(1e-3);
-        self.occluders
-            .iter()
-            .map(|occ| Occluder {
-                rect: occ.rect.map(|v| v / s),
-                radii: occ.radii.map(|v| v / s),
-                alpha: occ.alpha,
-                color: occ.color,
-            })
-            .collect()
-    }
-
-    /// Upgrades the slot if at least one strong [`NativeView`](super::NativeView) clone is still
-    /// alive.
-    #[allow(dead_code)]
+impl rune_el::runtime_pods::native_view::OccluderScale for Occluder {
     #[inline]
-    pub(crate) fn upgrade_inner(&self) -> Option<Rc<NativeViewInner>> {
-        self.weak.upgrade()
+    fn div_scale(self, scale: f32) -> Self {
+        Self {
+            rect: self.rect.map(|v| v / scale),
+            radii: self.radii.map(|v| v / scale),
+            alpha: self.alpha,
+            color: self.color,
+        }
     }
 }
 
-impl PartialEq for NativeViewDraw {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.view_id == other.view_id
-            && self.rect == other.rect
-            && self.clip == other.clip
-            && self.radius == other.radius
-            && self.continuous == other.continuous
-            && self.opacity == other.opacity
-            && self.placement == other.placement
-            && self.inert == other.inert
-            && self.ignores_invert_colors == other.ignores_invert_colors
-            && self.occluders == other.occluders
-    }
-}
-
-impl fmt::Debug for NativeViewDraw {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NativeViewDraw")
-            .field("id", &self.id)
-            .field("view_id", &self.view_id)
-            .field("rect", &self.rect)
-            .field("clip", &self.clip)
-            .field("radius", &self.radius)
-            .field("continuous", &self.continuous)
-            .field("opacity", &self.opacity)
-            .field("placement", &self.placement)
-            .field("inert", &self.inert)
-            .field("ignores_invert_colors", &self.ignores_invert_colors)
-            .field("occluders", &self.occluders)
-            .finish()
-    }
+/// Upgrades the slot if at least one strong [`NativeView`](super::NativeView) clone is still
+/// alive.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn upgrade_inner(draw: &NativeViewDraw) -> Option<Rc<NativeViewInner>> {
+    draw.weak.upgrade().and_then(|rc| rc.downcast::<NativeViewInner>().ok())
 }
 
 /// The native view draws and window backing scale to hand to the platform host.

@@ -17,21 +17,21 @@ fn test_config() -> rune_gpu::SurfaceConfiguration {
 
 fn draw_with(placement: NativeViewPlacement) -> NativeViewDraw {
     let nv = NativeView::new();
-    NativeViewDraw {
-        id: rune_motion::NodeId(1),
-        view_id: nv.id(),
-        rect: [0.0, 0.0, 100.0, 80.0],
-        clip: None,
-        radius: 0.0,
-        continuous: false,
-        opacity: 1.0,
+    NativeViewDraw::from_parts(
+        rune_motion::NodeId(1),
+        nv.id(),
+        [0.0, 0.0, 100.0, 80.0],
+        None,
+        0.0,
+        false,
+        1.0,
         placement,
-        inert: false,
-        ignores_invert_colors: true,
-        occluders: Vec::new(),
-        weak: nv.downgrade(),
-        punch_at: None,
-    }
+        false,
+        true,
+        Vec::new(),
+        nv.downgrade(),
+        None,
+    )
 }
 
 #[test]

@@ -381,7 +381,8 @@ impl super::OverlayCore {
 
     /// Active content-sizing mode with compositor-stretched axes stripped out.
     pub(super) fn effective_sizing_mode(&self) -> crate::ContentSizing {
-        self.sizing.mode.without_compositor_axes(self.compositor_sized_axes())
+        let stretched = self.compositor_sized_axes();
+        self.sizing.mode.without_stretched_axes(stretched.width, stretched.height)
     }
 
     /// Active `SizingConfig` with compositor-stretched axes stripped from `mode`.

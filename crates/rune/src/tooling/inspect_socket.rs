@@ -347,6 +347,7 @@ mod live_helpers {
 
     use crate::frame::capture::{CaptureKind, CapturedData};
     use crate::runtime::RuntimeCore;
+    use crate::tooling::PreferPrefsExt;
 
     use super::protocol::{ERR_GUARD_REQUIRED, ERR_RECORDING, WaitCondition};
     use super::query::AppearancePatch;

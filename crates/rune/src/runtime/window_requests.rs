@@ -286,7 +286,7 @@ pub(crate) struct HostState {
     #[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
     pub(crate) share_sheets: bool,
     /// The system share sheet asked for (`Tx::share`) and not yet answered.
-    pub(crate) sharing: crate::share::Sharing,
+    pub(crate) sharing: rune_el::runtime_pods::share::Sharing,
     /// True when the embedding host presents user-presence prompts itself rather than refusing them.
     #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
     pub(crate) user_presence_host: bool,

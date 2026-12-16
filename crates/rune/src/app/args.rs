@@ -5,15 +5,7 @@
 
 use std::path::PathBuf;
 
-/// Accessibility preference overrides supplied via `--prefer` or a `{"prefer": {...}}` script
-/// event. `None` leaves the runtime's current value (default `false`, or an active `RUNE_*`
-/// capture preset) untouched.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(crate) struct PreferPrefs {
-    pub(crate) reduce_motion: Option<bool>,
-    pub(crate) reduce_transparency: Option<bool>,
-    pub(crate) increase_contrast: Option<bool>,
-}
+pub(crate) use rune_el::runtime_pods::app::PreferPrefs;
 
 #[cfg_attr(
     any(

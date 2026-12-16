@@ -19,7 +19,7 @@ use crate::tooling::inspect_socket::recording::{
     LiveRecorder, MAX_ACTIVE_RECORDINGS, RecordConfig,
 };
 use crate::tooling::inspect_socket::transport::ReplyHandle;
-use crate::tooling::{Ev, Kind};
+use crate::tooling::{Ev, Kind, PreferPrefsExt};
 
 use super::super::windows::WindowPool;
 use super::dispatch::{HeadlessInspectBridge, PendingKind, find_window_index, resolve_window};

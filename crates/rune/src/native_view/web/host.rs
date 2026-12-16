@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use wasm_bindgen::{JsValue, prelude::*};
 
 use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
-use super::super::{NativeViewDraw, NativeViewId, NativeViewInner};
+use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, upgrade_inner};
 use super::plan::{WebSlotPlan, build_frame_plan, responder_command_json, to_json};
 
 #[wasm_bindgen(module = "/src/platform/web/bridge.js")]
@@ -109,7 +109,7 @@ impl NativeViewsInner {
                 .iter()
                 .rev()
                 .find(|d| d.view_id == plan.view_id)
-                .and_then(NativeViewDraw::upgrade_inner)
+                .and_then(upgrade_inner)
                 .is_some_and(|inner| {
                     inner.backend.is_backed() && !inner.backend.is_attached_to(self.host_id)
                 })
@@ -139,7 +139,7 @@ impl NativeViewsInner {
             let Some(draw) = draws.iter().rev().find(|d| d.view_id == plan.view_id) else {
                 continue;
             };
-            let Some(inner) = draw.upgrade_inner() else {
+            let Some(inner) = upgrade_inner(draw) else {
                 continue;
             };
             let Some((clip_el, container_el)) = inner.backend.dom_pair() else {
@@ -154,7 +154,7 @@ impl NativeViewsInner {
             if !self.tracked.iter().any(|t| t.id == plan.view_id) {
                 self.tracked.push(Tracked {
                     id: plan.view_id,
-                    weak: draw.weak.clone(),
+                    weak: Rc::downgrade(&inner),
                 });
             }
             plan.z_index = u32::try_from(effective.len() + 1).unwrap_or(u32::MAX);

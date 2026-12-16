@@ -322,15 +322,7 @@ mod macos_live {
     }
 
     fn draw_of(id: u64, material: SystemMaterial, rect: [f32; 4], radius: f32, opacity: f32) -> MaterialDraw {
-        MaterialDraw {
-            id: NodeId(id),
-            material,
-            rect,
-            radius,
-            continuous: true,
-            opacity,
-            params: MaterialParams::new(),
-        }
+        MaterialDraw::new(NodeId(id), material, rect, radius, true, opacity, MaterialParams::new())
     }
 
     #[test]

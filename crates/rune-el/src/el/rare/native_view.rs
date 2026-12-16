@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::el::El;
 
@@ -13,7 +13,7 @@ use crate::el::El;
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct HostedNativeView {
-    inner: Rc<dyn Any>,
+    inner: Rc<dyn HostedNativeViewSlot>,
     id: u64,
     under: bool,
 }
@@ -22,7 +22,7 @@ impl HostedNativeView {
     /// Wraps a concrete native-view handle together with its stable `id` and whether it is placed
     /// beneath Rune's canvas (`under`).
     #[inline]
-    pub fn new<T: Any + 'static>(view: T, id: u64, under: bool) -> Self {
+    pub fn new<T: HostedNativeViewSlot + 'static>(view: T, id: u64, under: bool) -> Self {
         Self {
             inner: Rc::new(view),
             id,
@@ -47,13 +47,13 @@ impl HostedNativeView {
     /// Borrows the underlying concrete native view if it has type `T`.
     #[inline]
     pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
-        self.inner.downcast_ref::<T>()
+        self.as_any().downcast_ref::<T>()
     }
 
     /// Clones the underlying concrete native view if it has type `T`.
     #[inline]
     pub fn downcast_clone<T: Clone + Any>(&self) -> Option<T> {
-        self.inner.downcast_ref::<T>().cloned()
+        self.as_any().downcast_ref::<T>().cloned()
     }
 }
 
@@ -98,7 +98,7 @@ impl AsHostedNativeView for HostedNativeView {
         Self {
             inner: Rc::clone(&self.inner),
             id: self.id,
-            under,
+            under: under && self.inner.under_supported(),
         }
     }
 }
@@ -171,4 +171,67 @@ impl El {
         self
     }
 
+}
+
+/// Type-erased runtime capabilities of a hosted native-view slot (`NativeViewInner` in `rune`).
+#[doc(hidden)]
+pub trait HostedNativeViewSlot: Any {
+    /// Whether the slot participates in keyboard Tab navigation.
+    fn takes_tab_focus(&self) -> bool;
+
+    /// Whether the slot currently hosts a classic Win32 child `HWND` (forces `Above` placement).
+    fn has_windows_hwnd_child(&self) -> bool;
+
+    /// Whether the host target supports placing the slot beneath Rune's canvas.
+    fn under_supported(&self) -> bool;
+}
+
+impl HostedNativeView {
+    /// Wraps a shared native-view slot directly without allocating an extra `Rc` wrapper.
+    #[inline]
+    pub fn from_slot(inner: Rc<dyn HostedNativeViewSlot>, id: u64, under: bool) -> Self {
+        Self { inner, id, under }
+    }
+
+    #[inline]
+    fn as_any(&self) -> &dyn Any {
+        &*self.inner
+    }
+
+    /// Stable process-unique [`NativeViewId`](crate::runtime_pods::native_view::NativeViewId)
+    /// for this hosted slot.
+    #[inline]
+    #[must_use]
+    pub const fn view_id(&self) -> crate::runtime_pods::native_view::NativeViewId {
+        crate::runtime_pods::native_view::NativeViewId::from_u64(self.id)
+    }
+
+    /// Configured placement relative to Rune's canvas.
+    #[inline]
+    #[must_use]
+    pub const fn placement(&self) -> crate::runtime_pods::native_view::NativeViewPlacement {
+        if self.under {
+            crate::runtime_pods::native_view::NativeViewPlacement::Under
+        } else {
+            crate::runtime_pods::native_view::NativeViewPlacement::Above
+        }
+    }
+
+    /// Whether the underlying slot participates in keyboard Tab navigation.
+    #[inline]
+    pub fn takes_tab_focus(&self) -> bool {
+        self.inner.takes_tab_focus()
+    }
+
+    /// Whether the underlying slot currently hosts a classic Win32 child `HWND`.
+    #[inline]
+    pub fn has_windows_hwnd_child(&self) -> bool {
+        self.inner.has_windows_hwnd_child()
+    }
+
+    /// Returns a type-erased weak handle pointing at the underlying slot allocation.
+    #[inline]
+    pub fn downgrade(&self) -> Weak<dyn Any> {
+        Rc::downgrade(&self.inner) as Weak<dyn Any>
+    }
 }

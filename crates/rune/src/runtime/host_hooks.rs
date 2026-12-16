@@ -138,7 +138,7 @@ pub(crate) struct WindowRuntimeHooks {
 pub(crate) struct ShareHostHooks {
     pub(crate) show_in_window: fn(&mut RuntimeCore, Option<&dyn Any>, Waker) -> bool,
     #[cfg(target_os = "macos")]
-    pub(crate) forget_native: fn(&crate::share::Sharing),
+    pub(crate) forget_native: fn(&rune_el::runtime_pods::share::Sharing),
 }
 
 static PLATFORM: OnceLock<PlatformRuntimeHooks> = OnceLock::new();

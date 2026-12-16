@@ -270,7 +270,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn paints(&self) -> HashMap<(String, bool), crate::motion_gate::check::paint::Paint> { self.core().paints() }
+    pub(crate) fn paints(&self) -> HashMap<(String, bool), rune_el::runtime_pods::motion_gate::Paint> { self.core().paints() }
 
     #[inline(always)]
     pub(crate) fn interaction_presented(&mut self, submitted: crate::time::Instant, presents_at: Option<crate::time::Instant>) {

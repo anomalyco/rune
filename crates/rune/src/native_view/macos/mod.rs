@@ -42,7 +42,7 @@ use crate::system_material::{PresentFlag, STATIC_SETTLE_FRAMES, material_sync_fl
 use super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::{
     AppliedState, NativeViewDraw, NativeViewId, NativeViewInner, NativeViewPlacement,
-    dedup_last_indices, shown_matches_draws,
+    dedup_last_indices, shown_matches_draws, upgrade_inner,
 };
 pub(crate) use self::backend::Backend;
 pub(crate) use self::shell::{NativeViews, register_native_views};
@@ -232,7 +232,7 @@ impl NativeViewsInner {
             let Some(host) = self.host_for(d.placement) else {
                 return true;
             };
-            d.upgrade_inner()
+            upgrade_inner(d)
                 .is_some_and(|inner| inner.backend.is_backed() && !inner.backend.is_in_host(host))
         })
     }
@@ -490,7 +490,7 @@ impl NativeViewsInner {
 
         for idx in winners {
             let draw = &draws[idx];
-            let Some(inner) = draw.upgrade_inner() else {
+            let Some(inner) = upgrade_inner(draw) else {
                 continue;
             };
             let Some(clip) = inner.backend.clip.as_ref() else {
@@ -514,7 +514,7 @@ impl NativeViewsInner {
             } else {
                 self.tracked.push(Tracked {
                     id: draw.view_id,
-                    weak: draw.weak.clone(),
+                    weak: Rc::downgrade(&inner),
                     applied: Some(state.clone()),
                 });
                 None

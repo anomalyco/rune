@@ -13,6 +13,8 @@ mod values;
 pub(crate) use values::Length;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) use values::PreferPrefs;
+#[allow(unused_imports)]
+pub(crate) use values::PreferPrefsExt;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 pub(crate) use values::TreeTime;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]

@@ -1,6 +1,6 @@
 //! Validate flag combinations and resolve the runtime settings they select.
 
-use super::Args;
+use super::{Args, PreferPrefsExt};
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 use super::Length;
 use crate::runtime::RuntimeCore;

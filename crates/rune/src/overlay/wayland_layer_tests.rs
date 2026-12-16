@@ -4,6 +4,16 @@ use crate::overlay::{OverlayOptions, OverlaySpec, Placement};
 use crate::app::AppSpec;
 use crate::{Align, ContentSizing, Cx, El, OverlayPlacement, ScreenEdge, col, el, text};
 
+trait ContentSizingExt {
+    fn without_compositor_axes(self, stretched: CompositorSizedAxes) -> Self;
+}
+
+impl ContentSizingExt for ContentSizing {
+    fn without_compositor_axes(self, stretched: CompositorSizedAxes) -> Self {
+        self.without_stretched_axes(stretched.width, stretched.height)
+    }
+}
+
 #[test]
 fn exclusive_zone_resolves_auto_none_reserve_ignore_and_raw_conversions() {
     let edge = Some(OverlayPlacement::Edge {
