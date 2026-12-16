@@ -617,11 +617,21 @@ fn cs_main(@builtin(local_invocation_index) li: u32) {
         "var<workgroup> x: u32; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&x, 0u, 1u); }",
         "var<workgroup> g: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, 0i, 1u); }",
         "var<workgroup> g: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, 0u, 1i); }",
+        "var<workgroup> g: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, -1, 1); }",
+        "var<workgroup> g: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, 0, 4294967296); }",
+        "var<workgroup> g: atomic<i32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, 2147483648, 0); }",
+        "var<workgroup> g: atomic<i32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, 0, -2147483649); }",
         "@group(0) @binding(0) var<storage, read> ro: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&ro, 0u, 1u); }",
     ] {
         assert!(parse_and_validate(bad).is_err(), "expected validation error for: {bad}");
     }
-    assert!(parse_and_validate("var<workgroup> g: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, 0, 1); }").is_ok());
+    for ok in [
+        "var<workgroup> g: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, 0, 1); }",
+        "var<workgroup> g: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, 0, 4294967295); }",
+        "var<workgroup> g: atomic<i32>; @compute @workgroup_size(1) fn f() { _ = atomicCompareExchangeWeak(&g, -2147483648, 2147483647); }",
+    ] {
+        assert!(parse_and_validate(ok).is_ok(), "expected validation success for: {ok}");
+    }
 }
 
 #[test]

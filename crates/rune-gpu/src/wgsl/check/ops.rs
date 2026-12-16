@@ -537,13 +537,25 @@ pub(super) fn resolve_std_builtin_return(
             for (label, (expr, got)) in
                 [("compare", (&args[1], &arg_tys[1])), ("value", (&args[2], &arg_tys[2]))]
             {
-                if !types_compatible_with_expr_in(&expected, got, expr, consts)
-                    || (*scalar == Scalar::U32 && has_negative_abstract_int(expr, consts))
-                {
+                if !types_compatible_with_expr_in(&expected, got, expr, consts) {
                     return Err(WgslError::at(
                         span,
                         format!(
                             "atomicCompareExchangeWeak() {label} argument type mismatch: expected {expected:?}, got {got:?}"
+                        ),
+                    ));
+                }
+                if is_abstract_int_expr_in(consts, expr)
+                    && eval_abstract_i64(expr, consts).is_none_or(|v| match *scalar {
+                        Scalar::I32 => i32::try_from(v).is_err(),
+                        Scalar::U32 => u32::try_from(v).is_err(),
+                        _ => true,
+                    })
+                {
+                    return Err(WgslError::at(
+                        span,
+                        format!(
+                            "atomicCompareExchangeWeak() {label} argument out of {scalar:?} range"
                         ),
                     ));
                 }
