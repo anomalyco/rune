@@ -1,6 +1,6 @@
 //! Registers desktop window tooling callbacks (`DesktopInspectBridge`, `TraceRecorder`,
 //! `WindowScriptSession`, launch/stall perf timers, interaction flush, and standalone headless
-//! overlay entry point) into [`crate::window::tooling_hooks`].
+//! window/overlay entry points) into [`crate::window::tooling_hooks`].
 
 #[cfg(any(
     feature = "tooling",
@@ -417,5 +417,7 @@ pub(crate) fn ensure_window_hooks() {
             test,
         ))]
         headless_overlay_standalone: super::headless::headless_overlay_standalone,
+        #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
+        headless_window_spec: crate::AnyWindowSpec::headless,
     });
 }

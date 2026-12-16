@@ -1,10 +1,10 @@
 //! Lazy `OnceLock` hook table decoupling `crate::window` from `crate::tooling`.
 //!
 //! Desktop window modules (`event_loop`, `geometry`, `host`, `host/init`, `host/stepping`,
-//! `host/window_script`, `win32/resize_sync/frame`, and `spec/erased` for standalone overlays)
-//! call through [`WindowToolingHooks`] instead of calling `tooling`'s trace writer, inspect
-//! socket launcher, window-script runner, launch/stall perf timers, interaction flusher, or
-//! standalone overlay headless entrypoint directly. While `window` and `tooling` live in the
+//! `host/window_script`, `startup`, `win32/resize_sync/frame`, and `spec/erased` for standalone
+//! overlays) call through [`WindowToolingHooks`] instead of calling `tooling`'s trace writer,
+//! inspect socket launcher, window-script runner, launch/stall perf timers, interaction flusher,
+//! or standalone headless window/overlay entrypoints directly. While `window` and `tooling` live in the
 //! same crate, the first call lazily invokes `crate::tooling::ensure_window_hooks()`; once
 //! `rune-devtools` splits out, the host crate calls [`register`] directly (or leaves the table
 //! unregistered for lean builds).
@@ -43,6 +43,8 @@ use std::sync::{Arc, Mutex};
 ))]
 use std::time::Duration;
 
+#[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
+use crate::AnyWindowSpec;
 #[cfg(any(
     feature = "tooling",
     feature = "hot",
@@ -315,6 +317,9 @@ pub(crate) struct WindowToolingHooks {
         test
     ))]
     pub(crate) headless_overlay_standalone: fn(OverlayHost, Args, f32) -> Result<(), StartError>,
+
+    #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
+    pub(crate) headless_window_spec: fn(AnyWindowSpec, Args, f32) -> Result<(), StartError>,
 }
 
 #[cfg(any(
@@ -500,6 +505,19 @@ pub(crate) fn headless_overlay_standalone(
 ) -> Result<(), StartError> {
     if let Some(hooks) = get() {
         return (hooks.headless_overlay_standalone)(host, args, scale);
+    }
+    Err(StartError::Window(WITHOUT_TOOLING.into()))
+}
+
+#[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
+#[inline]
+pub(crate) fn headless_window_spec(
+    spec: AnyWindowSpec,
+    args: Args,
+    scale: f32,
+) -> Result<(), StartError> {
+    if let Some(hooks) = get() {
+        return (hooks.headless_window_spec)(spec, args, scale);
     }
     Err(StartError::Window(WITHOUT_TOOLING.into()))
 }

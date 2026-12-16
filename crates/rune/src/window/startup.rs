@@ -277,32 +277,93 @@ impl Windows {
         reject_pending_opens(&mut self.hosts, crate::windows::take_opened());
     }
 
+    /// Resolves a dynamically opened (`open_window`) root's own `App::args` while it is still an
+    /// `AnyWindowSpec` (preserving its `WindowHandle` and `secondary = false` until
+    /// `window/spec/erased.rs` exposes a `(spec, handle, secondary)` constructor), running it
+    /// headless through `super::tooling_hooks::headless_window_spec` when requested.
+    #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
+    fn resolve_opened_root(
+        mut spec: AnyWindowSpec,
+        mut args: Args,
+    ) -> Result<Option<(AnyWindowSpec, Args)>, crate::app::StartError> {
+        if args.native {
+            args.trace = None;
+            args.frames = None;
+        }
+        let args = spec.try_resolve_args(args)?;
+        if args.headless() {
+            let scale = args.scale.unwrap_or(2.0);
+            super::tooling_hooks::headless_window_spec(spec, args, scale)?;
+            return Ok(None);
+        }
+        Ok(Some((spec, args)))
+    }
+
     /// Starts the windows `crate::open_window` asked for this turn, in fresh slots, each like
     /// a window the factory returned but without `--scene` or `--size`, which describe the
     /// launch's windows.
     fn open_requested(&mut self, event_loop: &ActiveEventLoop) {
         if self.factory.is_some() { return; }
         loop {
-            let mut raw = crate::windows::take_opened();
-            raw.extend(drain_host_shared_windows(
+            let opened = crate::windows::take_opened();
+            let shared = drain_host_shared_windows(
                 &mut self.hosts,
                 crate::quit::quitting() || crate::quit::cleanup::has_pending_quit(),
-            ));
-            let specs = crate::windows::flatten(raw);
-            if specs.is_empty() { return; }
+            );
+            if opened.is_empty() && shared.is_empty() { return; }
+            #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
+            let specs = {
+                let mut out = Vec::with_capacity(opened.len() + shared.len());
+                for root in opened {
+                    for (idx, spec) in crate::windows::flatten(std::iter::once(root)).into_iter().enumerate() {
+                        out.push((spec, idx == 0));
+                    }
+                }
+                out.extend(crate::windows::flatten(shared).into_iter().map(|spec| (spec, false)));
+                out
+            };
+            #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)))]
+            let specs = {
+                let mut raw = opened;
+                raw.extend(shared);
+                crate::windows::flatten(raw)
+            };
             let wayland = is_wayland(event_loop);
-            for spec in specs {
+            for entry in specs {
+                #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
+                let (spec, is_opened_root) = entry;
+                #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)))]
+                let spec = entry;
                 let Some(spec) = admit_open_spec(&self.hosts, spec, |h| h.finished(), |h| h.key()) else {
                     continue;
                 };
                 let mut args = self.args.clone();
                 (args.scene, args.size, args.stage) = (None, None, None);
+                #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
+                let (spec, args, traced) = if is_opened_root {
+                    match Self::resolve_opened_root(spec, args) {
+                        Ok(Some((spec, resolved))) => (spec, resolved, true),
+                        Ok(None) => {
+                            self.hosts.push(None);
+                            continue;
+                        }
+                        Err(err) => {
+                            crate::app::finish_start(Err(err));
+                            self.hosts.push(None);
+                            continue;
+                        }
+                    }
+                } else {
+                    (spec, args, false)
+                };
+                #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)))]
+                let traced = false;
                 let mut overlays = Vec::new();
                 let mut on_displays = Vec::new();
                 #[cfg(all(debug_assertions, not(target_os = "android")))]
                 let mut empty_dev_states = std::collections::HashMap::new();
                 let slot = self.hosts.len();
-                let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, dynamic: true, #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))] inspect_socket: self.inspect.is_some(), overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut empty_dev_states });
+                let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced, dynamic: true, #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))] inspect_socket: self.inspect.is_some(), overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut empty_dev_states });
                 self.hosts.push(host);
                 let mut live = false;
                 if let Some(Some(host)) = self.hosts.get_mut(slot) {
@@ -442,7 +503,14 @@ pub(crate) fn start<S: 'static>(mut spec: WindowSpec<S>, handle: Option<WindowHa
     #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
     if args.headless() {
         let scale = args.scale.unwrap_or(2.0);
-        crate::app::finish_start(crate::tooling::headless_window_spec_keyed(spec.key, spec.app, spec.options, handle, !keeps_loop, args, scale));
+        let erased = match (handle, keeps_loop) {
+            (None, true) => AnyWindowSpec::from(spec),
+            (Some(handle), false) => AnyWindowSpec::secondary(spec, handle),
+            (Some(_), true) | (None, false) => unreachable!(
+                "dynamic open_window roots run headless in Windows::open_requested before window::start"
+            ),
+        };
+        crate::app::finish_start(super::tooling_hooks::headless_window_spec(erased, args, scale));
         return None;
     }
     let incoming = crate::open_url::incoming::listen(&spec.app);

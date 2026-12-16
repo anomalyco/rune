@@ -364,7 +364,7 @@ impl Inbox<String> {
         self.listen_sink(glue, Arc::new(move |url: String| {
             handle.update(move |s, tx| {
                 #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("on_open_url", hook, s, url.as_str(), tx);
+                crate::app::tooling_hooks::patched_or_original!("on_open_url", hook, s, url.as_str(), tx);
                 #[cfg(not(feature = "hot"))]
                 hook(s, &url, tx);
             });
@@ -393,7 +393,7 @@ impl Inbox<Vec<PathBuf>> {
         self.listen_sink(glue, Arc::new(move |paths: Vec<PathBuf>| {
             handle.update(move |s, tx| {
                 #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("on_open_files", hook, s, paths.as_slice(), tx);
+                crate::app::tooling_hooks::patched_or_original!("on_open_files", hook, s, paths.as_slice(), tx);
                 #[cfg(not(feature = "hot"))]
                 hook(s, &paths, tx);
             });
