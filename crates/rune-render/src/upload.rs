@@ -446,6 +446,11 @@ impl Renderer {
         viewport: (u32, u32),
         byte_source: bool,
     ) -> bool {
+        // FlatCore rejects pose arming so wide-only pose passes never bypass compact glyph filtering.
+        if matches!(self.uber, variant::Uber::FlatCore) {
+            self.disarm_pose();
+            return false;
+        }
         self.prepare_inner_impl(
             device,
             queue,
@@ -653,7 +658,7 @@ impl Renderer {
             instances,
             is_ui,
             prefix_env.as_ref(),
-            !arming_pose,
+            !arming_pose || matches!(self.uber, variant::Uber::FlatCore),
         );
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_damage_loop_units_after_prepare(self.uploads.patched);

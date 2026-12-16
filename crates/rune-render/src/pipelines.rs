@@ -106,55 +106,74 @@ impl Renderer {
         let (uber, uber_key, built) = {
             let _ = classic;
             let uber_key = cache::UberKey::Classic { precompiled: false };
-            let device_cache = cache::for_device(device);
-            let pipe_key = cache::UberPipelineKey {
-                uber: uber_key,
-                format,
-                vertex_entry,
-                blend: Blend::SourceOver,
-            };
-            let cached_uber = device_cache.as_ref().and_then(|c| c.get_uber(uber_key));
-            let cached_pipe = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(pipe_key));
-            let built = match (cached_uber, cached_pipe) {
-                (Some(u), Some(pipeline)) => Ok((u.bind_layout, u.layout, u.shader, pipeline)),
-                (Some(u), None) => {
-                    let mut shader = u.shader;
-                    shader_check::checked_sync(device, || {
-                        Self::build_uber_pipeline_lazy(device, uber_key, &u.layout, &mut shader, format, vertex_entry, Blend::SourceOver)
-                    })
-                    .map(|(pipeline, rebuilt)| {
-                        if let Some(c) = &device_cache {
-                            if rebuilt && let Some(s) = &shader {
-                                c.set_uber_shader(uber_key, s.clone());
+            // FlatCore has no wide uber shader; reject init cleanly if the adapter cannot run the
+            // 2-group `glyph_compact_unfaded` pipeline rather than silently dropping text/shadows.
+            let built = if !crate::draw::compact_glyph::supports_compact_glyphs(device) {
+                Err(ShaderError {
+                    kind: shader_check::ShaderErrorKind::Rejected,
+                    message: "flat-core renderer requires compact glyph pipeline support (enable `uber-shaders`)".into(),
+                })
+            } else {
+                let device_cache = cache::for_device(device);
+                let pipe_key = cache::UberPipelineKey {
+                    uber: uber_key,
+                    format,
+                    vertex_entry,
+                    blend: Blend::SourceOver,
+                };
+                let cached_uber = device_cache.as_ref().and_then(|c| c.get_uber(uber_key));
+                let cached_pipe = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(pipe_key));
+                let built = match (cached_uber, cached_pipe) {
+                    (Some(u), Some(pipeline)) => Ok((u.bind_layout, u.layout, u.shader, pipeline)),
+                    (Some(u), None) => {
+                        let mut shader = u.shader;
+                        shader_check::checked_sync(device, || {
+                            Self::build_uber_pipeline_lazy(device, uber_key, &u.layout, &mut shader, format, vertex_entry, Blend::SourceOver)
+                        })
+                        .map(|(pipeline, rebuilt)| {
+                            if let Some(c) = &device_cache {
+                                if rebuilt && let Some(s) = &shader {
+                                    c.set_uber_shader(uber_key, s.clone());
+                                }
+                                c.put_uber_pipeline(pipe_key, pipeline.clone());
                             }
-                            c.put_uber_pipeline(pipe_key, pipeline.clone());
-                        }
-                        (u.bind_layout, u.layout, shader, pipeline)
-                    })
-                }
-                (None, _) => {
-                    let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
-                        label: None,
-                        entries: &metallib::uber_bind_entries(),
-                    });
-                    let layouts = [Some(&bgl)];
-                    let layout = device.create_pipeline_layout(&metallib::uber_pipeline_layout(&layouts));
-                    variant::compile_flat(device, super::uber_wgsl::rect_fast(), |shader| {
-                        Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver)
-                    })
-                    .map(|(shader, pipeline)| {
-                        if let Some(c) = &device_cache {
-                            c.put_uber(uber_key, cache::CachedUber {
-                                bind_layout: bgl.clone(),
-                                layout: layout.clone(),
-                                shader: Some(shader.clone()),
-                                source: variant::Source::Compiled,
-                            });
-                            c.put_uber_pipeline(pipe_key, pipeline.clone());
-                        }
-                        (bgl, layout, Some(shader), pipeline)
-                    })
-                }
+                            (u.bind_layout, u.layout, shader, pipeline)
+                        })
+                    }
+                    (None, _) => {
+                        let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+                            label: None,
+                            entries: &metallib::uber_bind_entries(),
+                        });
+                        let layouts = [Some(&bgl)];
+                        let layout = device.create_pipeline_layout(&metallib::uber_pipeline_layout(&layouts));
+                        variant::compile_flat(device, super::uber_wgsl::rect_fast(), |shader| {
+                            Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver)
+                        })
+                        .map(|(shader, pipeline)| {
+                            if let Some(c) = &device_cache {
+                                c.put_uber(uber_key, cache::CachedUber {
+                                    bind_layout: bgl.clone(),
+                                    layout: layout.clone(),
+                                    shader: Some(shader.clone()),
+                                    source: variant::Source::Compiled,
+                                });
+                                c.put_uber_pipeline(pipe_key, pipeline.clone());
+                            }
+                            (bgl, layout, Some(shader), pipeline)
+                        })
+                    }
+                };
+                built.and_then(|(bgl, layout, shader, pipeline)| {
+                    if crate::draw::compact_glyph::CompactGlyphGpu::ensure_flat_core_pipeline(device, uber_key, &bgl, format) {
+                        Ok((bgl, layout, shader, pipeline))
+                    } else {
+                        Err(ShaderError {
+                            kind: shader_check::ShaderErrorKind::Rejected,
+                            message: format!("flat-core renderer failed to build compact glyph pipeline for {format:?} (enable `uber-shaders`)"),
+                        })
+                    }
+                })
             };
             (variant::Uber::FlatCore, uber_key, built)
         };
@@ -608,6 +627,21 @@ impl Renderer {
             }
         };
         let old_format = self.format;
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        if !crate::draw::compact_glyph::CompactGlyphGpu::ensure_flat_core_pipeline(
+            device,
+            self.uber_key,
+            &self.bind_layout,
+            format,
+        ) {
+            if from_extra {
+                self.extra.push((format, next));
+            }
+            return Err(ShaderError {
+                kind: shader_check::ShaderErrorKind::Rejected,
+                message: format!("flat-core renderer failed to build compact glyph pipeline for {format:?} (enable `uber-shaders`)"),
+            });
+        }
         if !self.promote_compact_glyph_format(device, old_format, format) {
             if from_extra {
                 self.extra.push((format, next));

@@ -302,8 +302,8 @@ dbus = ["dep:rune-dbus", "rune-el/dbus"]
 # through Wayland's data-control protocol (`ext_data_control_v1` / `zwlr_data_control_v1`: text, HTML, files and PNG images).
 # No effect on other platforms.
 x11 = ["rune-window/x11", "rune-core/x11", "rune-transfer/x11"]
-# macOS and iOS: Rune's direct native Metal backend (no wgpu dependency).
-metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend"]
+# macOS and iOS: Rune's direct native Metal backend (implies `uber-shaders` until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`).
+metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend", "uber-shaders"]
 # Apple: opt-in direct native Metal backend forwarder (implies `metal-backend` and
 # `rune-render/direct-metal`).
 direct-metal = ["metal-backend", "rune-render/direct-metal"]

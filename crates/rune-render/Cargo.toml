@@ -17,8 +17,8 @@ gles = []
 # `Renderer::{build_surfaces,prepare_surfaces,surface_texture}`). On by default; off, `rune-media`
 # is omitted from the dependency graph and native-surface renderer hooks compile out.
 media = ["dep:rune-media"]
-# macOS and iOS: interoperate with Rune's native Metal backend (precompiled native metallibs and raw device checks).
-metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend"]
+# macOS and iOS: interoperate with Rune's native Metal backend (implies `uber-shaders` until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`).
+metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "uber-shaders"]
 # Apple: opt-in direct native Metal backend (standard `target_vendor = "apple"` + `metal-backend` cfg).
 direct-metal = ["metal-backend"]
 # Windows: opt-in direct static DX12 backend, forwarded to `rune-gpu/direct-dx12`.

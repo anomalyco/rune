@@ -14,7 +14,7 @@ name = "rune-www"
 path = "src/main.rs"
 
 [dependencies]
-rune = { workspace = true }
+rune = { workspace = true, features = ["uber-shaders"] }
 rune-kit = { workspace = true, default-features = true }
 rune-motion = { workspace = true }
 

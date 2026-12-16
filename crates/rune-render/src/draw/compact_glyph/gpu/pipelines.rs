@@ -36,6 +36,22 @@ impl CompactGlyphGpu {
         let _guard = Guard(REFUSE_COMPACT_REBUILD.with(|c| c.replace(refuse)));
         f()
     }
+    /// Verifies and caches `glyph_compact_unfaded` for `format` when booting or switching formats
+    /// in `Uber::FlatCore`, where text cannot fall back to a wide uber shader.
+    #[cfg(not(any(feature = "uber-shaders", test)))]
+    pub(crate) fn ensure_flat_core_pipeline(
+        device: &rune_gpu::Device,
+        uber_key: UberKey,
+        uber_bgl: &rune_gpu::BindGroupLayout,
+        format: rune_gpu::TextureFormat,
+    ) -> bool {
+        if !supports_compact_glyphs(device) {
+            return false;
+        }
+        let mut base = get_or_build_base(device, uber_key, uber_bgl);
+        get_or_build_unfaded_pipeline(device, uber_key, &mut base, format).is_some()
+    }
+
     pub fn try_new(
         device: &rune_gpu::Device,
         uber_key: UberKey,

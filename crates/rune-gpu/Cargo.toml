@@ -7,13 +7,14 @@ description = "Direct GPU backends (Metal, DX12, Vulkan, WebGPU, Noop), adapter 
 
 [features]
 default = ["metal-backend", "metal-wgsl-compiler", "uber-shaders", "wgsl-compiler"]
-# macOS and iOS: Rune's direct native Metal backend.
+# macOS and iOS: Rune's direct native Metal backend (implies `uber-shaders` until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`).
 metal-backend = [
     "dep:libc",
     "rune-objc/core-graphics",
     "rune-objc/foundation",
     "rune-objc/metal",
     "rune-objc/quartz-core",
+    "uber-shaders",
 ]
 # macOS and iOS: enable runtime WGSL->MSL translation via `rune_gpu::wgsl` for custom shaders.
 # Off (with `metal-backend` on), Apple builds serve built-in shaders solely from precompiled `.metallib` archives.

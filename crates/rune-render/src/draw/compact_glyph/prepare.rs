@@ -87,7 +87,11 @@ impl Renderer {
         self.lcd_frame && self.lcd.uber().is_some() && self.compact_glyphs_allowed()
     }
 
-    pub(crate) fn forget_compact_glyphs(&mut self) { if let Some(cg) = self.compact_glyphs.active_mut() { cg.forget(); } }
+    pub(crate) fn forget_compact_glyphs(&mut self) {
+        if let Some(cg) = self.compact_glyphs.active_mut() { cg.forget(); }
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        if let Some(s) = self.compact_glyphs.flat_shadows_slot_mut() { crate::draw::flat_shadows::forget_slot(s, false); }
+    }
 
     /// Builds (and caches in `DevicePipelineCache` unless bypassed via `without_pipeline_cache`)
     /// the `24 B` compact gray-glyph pipeline for this renderer's primary and layer formats so
@@ -457,11 +461,7 @@ impl Renderer {
                     instances, first_dirty, want_lcd, allow_lcd,
                 );
                 #[cfg(any(feature = "uber-shaders", test))]
-                if !cg.plan.matches_sync_basis(want_lcd, cg.can_draw_lcd(self.format))
-                    && let Some(wake) = &self.frame_wake
-                {
-                    wake.notify();
-                }
+                if !cg.plan.matches_sync_basis(want_lcd, cg.can_draw_lcd(self.format)) && let Some(w) = &self.frame_wake { w.notify(); }
                 return CompactPrepareOutcome { uploaded_glyphs, uploaded_style_bytes, deferred_event: None };
             }
             return CompactPrepareOutcome::empty();
@@ -506,7 +506,7 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         self.compact_glyph_draining.reap_finished();
         #[cfg(not(any(feature = "uber-shaders", test)))]
-        self.compact_glyphs.sync_flat_shadows(device, staging, instances);
+        if let Some(s) = self.compact_glyphs.flat_shadows_slot_mut() { crate::draw::flat_shadows::sync_slot(s, device, staging, instances); }
         if !allow_compact || !self.compact_glyphs_allowed() {
             if let Some(cg) = self.compact_glyphs.active_mut() {
                 cg.clear_plan_preserving_skipped();

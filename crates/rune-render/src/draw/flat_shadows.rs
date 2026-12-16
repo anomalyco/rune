@@ -6,6 +6,11 @@
 //! `params.y` (`Kind`) and renders every instance as a rounded rectangle with optional feather
 //! `params.z`, `Kind::Shadow` instances are lowered into a dedicated vertex buffer of outset,
 //! feathered `Kind::Rect` instances and non-rect wide markers/primitives are skipped during draw.
+//!
+//! `Renderer::try_create_warm` (and `try_set_format`) reject adapters/formats where
+//! `glyph_compact_unfaded` is unsupported or fails to build, so `CompactGlyphState::Unsupported`
+//! cannot silently drop text or shadows on boot. Call `forget_slot` on any upload invalidation or
+//! encoder rotation so shadow-only (`Inactive`) frames always re-upload cleanly.
 
 use std::fmt;
 use std::ops::Range;
@@ -92,8 +97,18 @@ impl FlatShadows {
     }
 
     pub(crate) fn mark_dirty(&mut self, force_recreate: bool) {
+        self.prev.clear();
         self.dirty = true;
         self.force_recreate |= force_recreate;
+    }
+}
+
+/// Invalidates any cached shadow upload (including shadow-only `Inactive` frames) so the next
+/// frame re-uploads, forcing GPU buffer reallocation when `force_recreate` is set.
+#[inline]
+pub(crate) fn forget_slot(slot: &mut Option<FlatShadows>, force_recreate: bool) {
+    if let Some(fs) = slot.as_mut() {
+        fs.mark_dirty(force_recreate);
     }
 }
 
