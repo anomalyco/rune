@@ -61,9 +61,10 @@ pub(crate) struct A11yMirror {
     positioned_nodes_stamp: Option<(u64, u64, usize)>,
     positioned_nodes: Vec<usize>,
     loop_nodes: Vec<usize>,
-    /// Last observed `Scene::mutation_gen()` and monotonic counter bumped when a direct spatial
-    /// scene property (e.g. zero-spring `live_offset`, `live_rect`, `live_scale`) is touched.
-    scene_mutation_gen: u64,
+    live_spatial_nodes: Vec<usize>,
+    live_spatial_digest: u64,
+    /// Monotonic counter bumped when a direct spatial scene property (e.g. zero-spring
+    /// `live_offset`, `live_rect`, `live_scale`) is touched.
     spatial_rev: u64,
     built_spatial_rev: u64,
     /// Scroll/commit stamp observed on the previous frame (`web_a11y_frame_event`).

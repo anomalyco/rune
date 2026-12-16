@@ -36,8 +36,14 @@ fn parent_origin(items: &[CachedItem], idx: usize) -> [f32; 2] {
 }
 
 #[inline]
-fn origins_match(prev: &[CachedItem], next: &[CachedItem], op: Option<usize>, np: Option<usize>) -> bool {
-    let oa = op.map_or([0.0f32, 0.0], |p| [prev[p].item.rect[0], prev[p].item.rect[1]]);
+fn origins_match(cache: &MirrorTreeCache, next: &[CachedItem], op: Option<usize>, np: Option<usize>) -> bool {
+    let oa = match op {
+        None => [0.0f32, 0.0],
+        Some(p) => match cache.prev_item_meta(p) {
+            Some((_, origin)) => origin,
+            None => return false,
+        },
+    };
     let na = np.map_or([0.0f32, 0.0], |p| [next[p].item.rect[0], next[p].item.rect[1]]);
     oa[0].to_bits() == na[0].to_bits() && oa[1].to_bits() == na[1].to_bits()
 }
@@ -58,13 +64,18 @@ fn for_each_new_gap(len: usize, spans: &[ReusedItemSpan], mut f: impl FnMut(usiz
 }
 
 #[inline]
-fn for_each_old_gap(len: usize, spans: &[(usize, usize)], mut f: impl FnMut(usize)) {
+fn for_each_old_gap(len: usize, spans: &[(usize, usize)], mut f: impl FnMut(usize) -> bool) -> bool {
     let mut cur = 0usize;
     for &(start, slen) in spans {
-        for idx in cur..start { f(idx); }
+        for idx in cur..start {
+            if !f(idx) { return false; }
+        }
         cur = start + slen;
     }
-    for idx in cur..len { f(idx); }
+    for idx in cur..len {
+        if !f(idx) { return false; }
+    }
+    true
 }
 
 fn upsert_one(
@@ -139,11 +150,9 @@ impl PatchState {
         root_lang: Option<&str>,
         field_labels: (&str, &str),
     ) -> Option<Value> {
-        let (prev, next, spans) = (cache.prev_buf(), cache.cur_buf(), cache.reused_spans());
-        let unchanged = cache.last_sync_unchanged();
-        let next_id = next.build_id;
+        let next_id = cache.cur_buf().build_id;
         #[cfg(test)] { self.last_stats = super::PatchDiffStats::default(); }
-        let out = self.diff_cached_inner(prev, next, spans, unchanged, root_dir, root_lang, field_labels);
+        let out = self.diff_cached_inner(cache, root_dir, root_lang, field_labels);
         // Always advance `synced_build_id` before returning, including on `None` returns.
         self.synced_build_id = Some(next_id);
         out
@@ -151,31 +160,37 @@ impl PatchState {
 
     fn diff_cached_inner(
         &mut self,
-        prev: &CachedBuf,
-        next: &CachedBuf,
-        spans: &[ReusedItemSpan],
-        unchanged: bool,
+        cache: &MirrorTreeCache,
         root_dir: &'static str,
         root_lang: Option<&str>,
         field_labels: (&str, &str),
     ) -> Option<Value> {
+        let (prev, next, spans) = (cache.prev_meta(), cache.cur_buf(), cache.reused_spans());
         let can_delta = self.synced_build_id == Some(prev.build_id) && prev.build_id != 0;
         if !can_delta || self.sent_has_dup_keys || prev.has_dup_keys || next.has_dup_keys {
             return self.diff_cached_full(next, root_dir, root_lang, field_labels);
         }
-        if unchanged {
+        if cache.last_sync_unchanged() {
             #[cfg(test)] { self.last_stats.tier = 1; }
             let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
             return build_patch_value(Vec::new(), Vec::new(), serde_json::Map::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
         }
+        let prev_gaps = cache.prev_gaps();
         // Tier 2: same length, identical span offsets and parents, and matching `(key, parent_key)`
         // at every non-reused index -> zero order scans and zero `sent.retain` scans.
-        if prev.items.len() == next.items.len()
+        if prev.items_len == next.items.len()
             && spans.iter().all(|sp| sp.old_start == sp.new_start && sp.parent_same)
-            && for_each_new_gap(next.items.len(), spans, |idx| {
-                let (ok, nk): (&str, &str) = (&prev.items[idx].key, &next.items[idx].key);
-                ok == nk && parent_key(&prev.items, idx) == parent_key(&next.items, idx)
-            })
+            && {
+                let mut gc = 0usize;
+                for_each_new_gap(next.items.len(), spans, |idx| {
+                    let Some(g) = prev_gaps.get(gc) else { return false; };
+                    if g.old_idx != idx { return false; }
+                    gc += 1;
+                    let (ok, nk): (&str, &str) = (&g.key, &next.items[idx].key);
+                    let opk: &str = &g.parent_key;
+                    ok == nk && opk == parent_key(&next.items, idx)
+                }) && gc == prev_gaps.len()
+            }
         {
             let mut upserts = Vec::new();
             #[cfg(test)] let mut sent_compared = 0usize;
@@ -187,18 +202,17 @@ impl PatchState {
             let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
             return build_patch_value(Vec::new(), upserts, serde_json::Map::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
         }
-        self.diff_cached_tier3(prev, next, spans, root_dir, root_lang, field_labels)
+        self.diff_cached_tier3(cache, root_dir, root_lang, field_labels)
     }
 
     fn diff_cached_tier3(
         &mut self,
-        prev: &CachedBuf,
-        next: &CachedBuf,
-        spans: &[ReusedItemSpan],
+        cache: &MirrorTreeCache,
         root_dir: &'static str,
         root_lang: Option<&str>,
         field_labels: (&str, &str),
     ) -> Option<Value> {
+        let (prev, next, spans, prev_gaps) = (cache.prev_meta(), cache.cur_buf(), cache.reused_spans(), cache.prev_gaps());
         let drop_epoch = self.bump_epoch();
         self.scratch.old_spans.clear();
         self.scratch.old_spans.reserve(spans.len());
@@ -211,17 +225,28 @@ impl PatchState {
         if !sorted { self.scratch.old_spans.sort_unstable_by_key(|&(s, _)| s); }
         let mut check_end = 0usize;
         for &(s, l) in &self.scratch.old_spans {
-            if s < check_end || s + l > prev.items.len() {
+            if s < check_end || s + l > prev.items_len {
                 return self.diff_cached_full(next, root_dir, root_lang, field_labels);
             }
             check_end = s + l;
         }
         // Mark the `K_old` non-reused previous keys so we can detect duplicate keys against the
         // retained reused set in `O(K_old + K_new)` before mutating any item or order entry.
-        for_each_old_gap(prev.items.len(), &self.scratch.old_spans, |oi| {
-            let ks: &str = &prev.items[oi].key;
+        let mut gc = 0usize;
+        let gaps_ok = for_each_old_gap(prev.items_len, &self.scratch.old_spans, |oi| {
+            let Some(g) = prev_gaps.get(gc) else { return false; };
+            if g.old_idx != oi { return false; }
+            gc += 1;
+            let ks: &str = &g.key;
             if let Some(e) = self.sent.get_mut(ks) { e.drop_epoch = drop_epoch; }
-        });
+            true
+        }) && gc == prev_gaps.len();
+        if !gaps_ok {
+            return self.diff_cached_full(next, root_dir, root_lang, field_labels);
+        }
+        if !spans.iter().all(|sp| sp.old_outer_parent.is_none_or(|p| cache.prev_item_meta(p).is_some())) {
+            return self.diff_cached_full(next, root_dir, root_lang, field_labels);
+        }
         self.scratch.key_seen.clear();
         let unique = for_each_new_gap(next.items.len(), spans, |ni| {
             let k = &next.items[ni].key;
@@ -245,7 +270,7 @@ impl PatchState {
             for ni in cur..sp.new_start {
                 upsert_one(&mut self.sent, &next.items, ni, &mut upserts, #[cfg(test)] &mut sent_compared);
             }
-            if !sp.parent_same && !origins_match(&prev.items, &next.items, sp.old_outer_parent, sp.new_outer_parent) {
+            if !sp.parent_same && !origins_match(cache, &next.items, sp.old_outer_parent, sp.new_outer_parent) {
                 for ni in sp.new_start..sp.new_start + sp.len {
                     if next.items[ni].parent == sp.new_outer_parent {
                         upsert_one(&mut self.sent, &next.items, ni, &mut upserts, #[cfg(test)] &mut sent_compared);
@@ -259,7 +284,7 @@ impl PatchState {
         }
 
         let empty = self.scratch.empty_key();
-        let DiffScratch { old_spans, key_seen, parent_slot, order_parents_rc, order_lists, .. } = &mut self.scratch;
+        let DiffScratch { key_seen, parent_slot, order_parents_rc, order_lists, .. } = &mut self.scratch;
         parent_slot.clear();
         order_parents_rc.clear();
         let mark = |parent_slot: &mut HashMap<Rc<str>, usize>, pk: &Rc<str>| {
@@ -267,16 +292,16 @@ impl PatchState {
             if !parent_slot.contains_key(ps) { parent_slot.insert(Rc::clone(pk), usize::MAX); }
         };
         let mut removed = Vec::new();
-        for_each_old_gap(prev.items.len(), old_spans, |oi| {
-            let ok = &prev.items[oi].key;
+        for g in prev_gaps {
+            let ok = &g.key;
             let oks: &str = ok;
-            mark(parent_slot, parent_rc(&prev.items, oi, &empty));
+            mark(parent_slot, &g.parent_key);
             if self.orders.contains_key(oks) { mark(parent_slot, ok); }
             if !key_seen.contains_key(oks) {
                 self.sent.remove(oks);
                 removed.push(oks.to_owned());
             }
-        });
+        }
         removed.sort_unstable();
         for_each_new_gap(next.items.len(), spans, |ni| {
             mark(parent_slot, parent_rc(&next.items, ni, &empty));
@@ -284,7 +309,7 @@ impl PatchState {
         });
         let (mut prev_oe, mut prev_ne) = (0usize, 0usize);
         for sp in spans {
-            let opk = opt_parent_rc(&prev.items, sp.old_outer_parent, &empty);
+            let opk = sp.old_outer_parent.and_then(|p| cache.prev_item_meta(p).map(|(k, _)| k)).unwrap_or(&empty);
             let npk = opt_parent_rc(&next.items, sp.new_outer_parent, &empty);
             let (os, ns): (&str, &str) = (opk, npk);
             if os != ns || sp.old_start != sp.new_start || sp.old_start != prev_oe || sp.new_start != prev_ne {
