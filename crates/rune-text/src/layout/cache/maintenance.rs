@@ -398,6 +398,8 @@ impl TextSystem {
                 self.layouts.trim_culled_shapes(CULLED_SHAPE_ACTIVE_SOFT_BYTES);
             }
         }
+        let keep_live_aux = mode == TrimMode::ActiveSoft;
+        self.tabular.trim(keep_live_aux);
         fn shrink_cache<T>(c: &mut Cache<T>, floor: usize) {
             let cap = c.len().saturating_add(c.len() >> 2).max(floor);
             if c.capacity() > crate::hash_usable_cap(cap) {
@@ -496,7 +498,7 @@ impl TextSystem {
         self.windows.trim(idle_rest);
         self.apple.trim();
         self.family_stacks.clear();
-        self.color_icons.trim();
+        self.color_icons.trim_with_mode(keep_held);
         self.animated_icons.trim(keep_held);
         self.dynamic_icons.trim();
         if idle_rest {

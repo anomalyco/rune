@@ -706,3 +706,173 @@ fn tabular_perf_bench() {
             bsm * 500.0 / 1e6, btm * 500.0 / 1e6, asm * 500.0 / 1e6, atm * 500.0 / 1e6);
     }
 }
+
+#[test]
+fn tabular_rest_reclaims_unheld_templates_while_preserving_held_slots_and_gauge() {
+    let mut text = text_with_test_fonts();
+    let style = TextStyle::new(12.0, 400.0).features("'tnum' 1");
+    let check_gauge = |ts: &TextSystem| {
+        if procwatch::gauges_enabled() {
+            assert_eq!(ts.tabular.gauge_bytes(), ts.tabular.bytes());
+            assert!(crate::layout::cache::CACHES_GAUGE.get() >= ts.tabular.gauge_bytes() as i64);
+        }
+    };
+    check_gauge(&text);
+    assert_eq!(text.tabular.bytes(), 0);
+
+    // Populate two held entries (one held by TabularGlyphs slot, one by layout Rc only),
+    // one observed-only entry, and 48 unheld verified templates to grow map capacity.
+    let mut held_slot = None;
+    let _ = text.layout_live_tabular_into("H00.00 bar", style, 1.0, &mut held_slot);
+    let _ = text.layout_live_tabular_into("H12.34 bar", style, 1.0, &mut held_slot);
+    assert!(held_slot.is_some());
+
+    let _ = text.layout_live_tabular("L00.00 bar", style, 1.0);
+    let (held_layout, held_layout_tab) = text.layout_live_tabular("L56.78 bar", style, 1.0);
+    assert!(held_layout_tab.is_some());
+    drop(held_layout_tab);
+
+    let (_, obs) = text.layout_live_tabular("O00.00 bar", style, 1.0);
+    assert!(obs.is_none());
+
+    for i in 0..48u32 {
+        let p = format!("U{}{}", (b'A' + (i / 26) as u8) as char, (b'a' + (i % 26) as u8) as char);
+        let _ = text.layout_live_tabular(&format!("{p} 00"), style, 1.0);
+        let (_, tab) = text.layout_live_tabular(&format!("{p} 99"), style, 1.0);
+        assert!(tab.is_some());
+    }
+    let peak_count = text.tabular_template_count();
+    let peak_cap = text.tabular.entries.capacity();
+    let peak_bytes = text.tabular_template_bytes();
+    assert_eq!(peak_count, 51);
+    assert!(text.tabular.payload_bytes > 0);
+    assert!(text.tabular.map_bytes() > 0);
+    assert_eq!(peak_bytes, text.tabular.payload_bytes + text.tabular.map_bytes());
+    check_gauge(&text);
+
+    // ActiveSoft trim keeps entries warm and gauge balanced.
+    text.trim_unused();
+    assert_eq!(text.tabular_template_count(), peak_count);
+    check_gauge(&text);
+
+    // Idle rest drops unheld verified templates and observed-only entries, retains both
+    // held entries, shrinks sparse map storage, and stays idempotent on repeat calls.
+    let _ = text.rest();
+    assert_eq!(text.tabular_template_count(), 2);
+    let cap_after_rest = text.tabular.entries.capacity();
+    assert!(cap_after_rest < peak_cap, "sparse tabular map must shrink: {cap_after_rest} < {peak_cap}");
+    assert!(text.tabular_template_bytes() < peak_bytes);
+    check_gauge(&text);
+
+    // Held slot still updates in place with zero allocation and zero reshapes.
+    let ptr_before = Rc::as_ptr(held_slot.as_ref().unwrap());
+    let shaped_before = text.shaped;
+    let _ = text.layout_live_tabular_into("H78.90 bar", style, 1.0, &mut held_slot);
+    assert_eq!(Rc::as_ptr(held_slot.as_ref().unwrap()), ptr_before);
+    assert_eq!(text.shaped, shaped_before);
+
+    let _ = text.rest();
+    assert_eq!(text.tabular.entries.capacity(), cap_after_rest, "repeated rest must not churn capacity");
+    check_gauge(&text);
+
+    // Dropping the last external holds lets rest() reclaim the map down to 0 bytes.
+    drop(held_slot);
+    drop(held_layout);
+    let _ = text.rest();
+    assert_eq!(text.tabular_template_count(), 0);
+    assert_eq!(text.tabular.entries.capacity(), 0);
+    assert_eq!(text.tabular_template_bytes(), 0);
+    check_gauge(&text);
+}
+
+#[test]
+fn tabular_follows_script_fallbacks_measurer_and_canonical_zero_styles() {
+    struct ClearScriptFontsGuard;
+    impl Drop for ClearScriptFontsGuard {
+        fn drop(&mut self) {
+            crate::clear_script_fonts();
+        }
+    }
+    crate::clear_script_fonts();
+    let _guard = ClearScriptFontsGuard;
+
+    let mut text = text_with_test_fonts();
+    let style = TextStyle::new(12.0, 400.0).features("'tnum' 1");
+    let mut slot = None;
+    let _ = text.layout_live_tabular_into("00:00", style, 1.0, &mut slot);
+    let _ = text.layout_live_tabular_into("12:34", style, 1.0, &mut slot);
+    assert!(slot.is_some());
+
+    // Thread-local script fallback updates bump the global epoch and must invalidate
+    // the tabular cache instead of serving a stale template hit.
+    crate::set_script_fonts([(b"Hebr", "IBM Plex Mono")]);
+    let _ = text.layout_live_tabular_into("56:78", style, 1.0, &mut slot);
+    assert!(slot.is_none(), "script fallback change must drop stale tabular template");
+    assert_eq!(text.script_fallback(b"Hebr"), ["IBM Plex Mono"]);
+    assert_eq!(text.tabular_template_count(), 1);
+
+    // -0.0 and +0.0 float style fields share one canonical key; non-finite and non-positive
+    // size, optical_size, or scale values bypass the tabular cache.
+    let pos_zero = TextStyle::new(12.0, 400.0).features("'tnum' 1").lh(0.0).tracking(0.0);
+    let neg_zero = TextStyle::new(12.0, 400.0).features("'tnum' 1").lh(-0.0).tracking(-0.0);
+    let _ = text.layout_live_tabular_into("A00.0", pos_zero, 1.0, &mut slot);
+    let _ = text.layout_live_tabular_into("A12.3", pos_zero, 1.0, &mut slot);
+    let pos_tpl = Rc::clone(&slot.as_ref().expect("verified +0.0 style").template);
+    let _ = text.layout_live_tabular_into("A45.6", neg_zero, 1.0, &mut slot);
+    let neg_tpl = Rc::clone(&slot.as_ref().expect("verified -0.0 style").template);
+    assert!(Rc::ptr_eq(&pos_tpl, &neg_tpl), "-0.0 and +0.0 styles must share one template");
+    let w_pos = TabularKey::from_text("12", TextStyle::new(12.0, 0.0), 1.0, 0);
+    let w_neg = TabularKey::from_text("12", TextStyle::new(12.0, -0.0), 1.0, 0);
+    assert!(w_pos.is_some() && w_pos == w_neg);
+    assert!(TabularKey::from_text("12", style.optical_size(12.0), 1.0, 0).is_some());
+
+    let invalid_styles = [
+        TextStyle::new(0.0, 400.0),
+        TextStyle::new(-0.0, 400.0),
+        TextStyle::new(-12.0, 400.0),
+        TextStyle::new(f32::NAN, 400.0),
+        TextStyle::new(f32::INFINITY, 400.0),
+        TextStyle::new(12.0, f32::NAN),
+        TextStyle::new(12.0, f32::NEG_INFINITY),
+        TextStyle::new(12.0, 400.0).lh(f32::NAN),
+        TextStyle::new(12.0, 400.0).lh(f32::INFINITY),
+        TextStyle::new(12.0, 400.0).tracking(f32::NAN),
+        TextStyle::new(12.0, 400.0).tracking(f32::NEG_INFINITY),
+        TextStyle::new(12.0, 400.0).optical_size(0.0),
+        TextStyle::new(12.0, 400.0).optical_size(-4.0),
+        TextStyle::new(12.0, 400.0).optical_size(f32::NAN),
+        TextStyle::new(12.0, 400.0).optical_size(f32::INFINITY),
+    ];
+    for bad in invalid_styles {
+        assert!(TabularKey::from_text("12.34", bad, 1.0, 0).is_none());
+    }
+    for bad_scale in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(TabularKey::from_text("12.34", style, bad_scale, 0).is_none());
+    }
+    let count_before_bad = text.tabular_template_count();
+    let _ = text.layout_live_tabular_into("B78.9", style.optical_size(0.0), 1.0, &mut slot);
+    assert!(slot.is_none());
+    assert_eq!(text.tabular_template_count(), count_before_bad);
+
+    // An attached custom TextMeasurer drops and frees cached tabular storage, clears any
+    // pre-existing slot, and bypasses tabular insertion.
+    struct NullMeasurer;
+    impl crate::TextMeasurer for NullMeasurer {
+        fn layout(&self, _request: &crate::TextMeasureRequest<'_>) -> Option<crate::MeasuredText> {
+            None
+        }
+    }
+    text.set_measurer(Some(Rc::new(NullMeasurer)));
+    assert_eq!(text.tabular_template_count(), 0);
+    assert_eq!(text.tabular.entries.capacity(), 0);
+    slot = Some(Rc::new(pos_tpl.instantiate("A12.3")));
+    let _ = text.layout_live_tabular_into("M00.0", style, 1.0, &mut slot);
+    assert!(slot.is_none());
+    slot = Some(Rc::new(pos_tpl.instantiate("A12.3")));
+    let _ = text.layout_live_tabular_into("M12.3", style, 1.0, &mut slot);
+    assert!(slot.is_none());
+    assert_eq!(text.tabular_template_count(), 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(text.tabular.gauge_bytes(), 0);
+    }
+}
