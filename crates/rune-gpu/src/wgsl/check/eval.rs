@@ -82,16 +82,17 @@ pub(super) fn eval_const_in(
     Ok(apply_hint(val, hint))
 }
 
-struct ConstEnv<'a> {
-    consts: &'a BTreeMap<String, ConstValue>,
-    composite_consts: &'a HashSet<String>,
-    structs: &'a BTreeMap<String, StructLayout>,
-    aliases: &'a HashMap<String, Type>,
-    span: Span,
+pub(super) struct ConstEnv<'a> {
+    pub(super) consts: &'a BTreeMap<String, ConstValue>,
+    pub(super) composite_consts: &'a HashSet<String>,
+    pub(super) overrides: Option<&'a HashSet<&'a str>>,
+    pub(super) structs: &'a BTreeMap<String, StructLayout>,
+    pub(super) aliases: &'a HashMap<String, Type>,
+    pub(super) span: Span,
 }
 
 impl ConstEnv<'_> {
-    fn check(
+    pub(super) fn check(
         &self,
         expr: &Expr,
         hint: Option<&TypeExpr>,
@@ -107,6 +108,11 @@ impl ConstEnv<'_> {
                     Ok(Some(apply_hint(v, hint)))
                 } else if self.composite_consts.contains(name) {
                     Ok(None)
+                } else if self.overrides.is_some_and(|o| o.contains(name.as_str())) {
+                    Err(WgslError::at(
+                        self.span,
+                        format!("override identifier '{name}' cannot be used in const expression"),
+                    ))
                 } else {
                     Err(WgslError::at(
                         self.span,
@@ -207,7 +213,8 @@ pub(super) fn validate_const_expr(
     span: Span,
     depth: u32,
 ) -> Result<Option<ConstValue>, WgslError> {
-    ConstEnv { consts, composite_consts, structs, aliases, span }.check(expr, hint, depth)
+    ConstEnv { consts, composite_consts, overrides: None, structs, aliases, span }
+        .check(expr, hint, depth)
 }
 
 fn is_scalar_ctor(callee: &str) -> bool {

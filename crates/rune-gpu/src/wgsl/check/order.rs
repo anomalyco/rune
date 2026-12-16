@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use super::matrix::{collect_expr_idents, collect_space_structs, collect_type_idents};
 use super::{CheckCtx, Scalar, Type};
@@ -201,6 +201,7 @@ pub(super) fn resolve_module_declarations(
 
     let uniform_names = collect_space_structs(ast, AddressSpace::Uniform);
     let storage_names = collect_space_structs(ast, AddressSpace::Storage);
+    let override_names: HashSet<&str> = ast.overrides.iter().map(|o| o.name.as_str()).collect();
     let mut const_order = Vec::with_capacity(ast.consts.len());
     let mut alias_order = Vec::with_capacity(ast.aliases.len());
     let mut struct_order = Vec::with_capacity(ast.structs.len());
@@ -222,16 +223,15 @@ pub(super) fn resolve_module_declarations(
                     },
                 });
                 let hint = resolved_hint.as_ref().or(c.ty.as_ref());
-                if let Some(val) = super::eval::validate_const_expr(
-                    &ctx.consts,
-                    &ctx.composite_consts,
-                    &ctx.structs,
-                    &ctx.aliases,
-                    &c.init,
-                    hint,
-                    c.span,
-                    0,
-                )? {
+                let env = super::eval::ConstEnv {
+                    consts: &ctx.consts,
+                    composite_consts: &ctx.composite_consts,
+                    overrides: Some(&override_names),
+                    structs: &ctx.structs,
+                    aliases: &ctx.aliases,
+                    span: c.span,
+                };
+                if let Some(val) = env.check(&c.init, hint, 0)? {
                     ctx.consts.insert(c.name.clone(), val);
                 } else {
                     ctx.composite_consts.insert(c.name.clone());
