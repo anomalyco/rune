@@ -693,6 +693,8 @@ impl TextureFormat {
         };
         let wb = u64::from(size.width.div_ceil(bw));
         let hb = u64::from(size.height.div_ceil(bh));
-        wb * hb * u64::from(size.depth_or_array_layers) * u64::from(approx)
+        wb.saturating_mul(hb)
+            .saturating_mul(u64::from(size.depth_or_array_layers))
+            .saturating_mul(u64::from(approx))
     }
 }

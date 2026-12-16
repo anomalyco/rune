@@ -206,7 +206,7 @@ impl DisplayHdrInfo {
         if let Some(h) = self
             .headroom
             .and_then(|h| h.current)
-            .filter(|h| h.is_finite())
+            .filter(|&h| h.is_finite() && h > 0.0)
         {
             return Some(h);
         }
@@ -216,9 +216,12 @@ impl DisplayHdrInfo {
         if let Some((max, sdr)) = self
             .luminance
             .and_then(|l| l.max_nits.zip(l.sdr_white_nits))
-            .filter(|&(max, sdr)| sdr > 0.0 && max.is_finite() && sdr.is_finite())
+            .filter(|&(max, sdr)| max > 0.0 && sdr > 0.0 && max.is_finite() && sdr.is_finite())
         {
-            return Some(max / sdr);
+            let ratio = max / sdr;
+            if ratio.is_finite() && ratio > 0.0 {
+                return Some(ratio);
+            }
         }
         None
     }

@@ -277,6 +277,7 @@ pub enum BufferTextureCopyInfoError {
     ImageStrideOverflow,
     ImageBytesOverflow(bool),
     ArraySizeOverflow(bool),
+    UnknownFormatCopySize,
 }
 
 impl TexelCopyBufferLayout {
@@ -290,7 +291,11 @@ impl TexelCopyBufferLayout {
         let copy_width = u64::from(copy_size.width);
         let copy_height = u64::from(copy_size.height);
         let depth_or_array_layers = u64::from(copy_size.depth_or_array_layers);
-        let block_size_bytes = u64::from(format.block_copy_size(Some(aspect)).unwrap());
+        let block_size_bytes = u64::from(
+            format
+                .block_copy_size(Some(aspect))
+                .ok_or(BufferTextureCopyInfoError::UnknownFormatCopySize)?,
+        );
         let (bw, bh) = format.block_dimensions();
         let (block_width_texels, block_height_texels) = (u64::from(bw), u64::from(bh));
         let width_blocks = copy_width.div_ceil(block_width_texels);

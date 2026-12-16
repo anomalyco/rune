@@ -55,7 +55,7 @@ impl InternalCounter {
     #[inline]
     pub fn sub(&self, _val: isize) {
         #[cfg(feature = "test-gpu-counters")]
-        self.value.fetch_add(-_val, Ordering::Relaxed);
+        self.value.fetch_sub(_val, Ordering::Relaxed);
     }
 
     #[inline]
