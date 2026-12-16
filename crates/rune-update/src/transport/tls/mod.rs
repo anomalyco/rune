@@ -4,7 +4,8 @@
 //! duplicate static root-certificate stores by delegating TLS 1.2+ and system certificate-store
 //! verification to each platform's native TLS stack:
 //! - Windows: `schannel` (TLS 1.2/1.3, Windows root certificate store, SNI + hostname verification).
-//! - macOS: `security-framework` (TLS 1.2+, Keychain root trust evaluation, SNI + hostname check).
+//! - macOS: direct `Security.framework` and `CoreFoundation` FFI (TLS 1.2+, Keychain root trust
+//!   evaluation, SNI + hostname check).
 //! - Linux / BSD: runtime `dlopen` of system `libssl.so.3` / `libssl.so.1.1` / `libssl.so`
 //!   (TLS 1.2/1.3, `SSL_VERIFY_PEER`, default system verify paths, strict hostname/IP + SNI check).
 

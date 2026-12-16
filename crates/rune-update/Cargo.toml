@@ -13,7 +13,7 @@ default = ["runtime", "in-app", "net", "tar-zst", "delta", "ed25519"]
 # host `build.rs` compiles only `winresource`.
 runtime = ["dep:serde", "dep:serde_json", "dep:rune-sha"]
 in-app = ["runtime", "dep:rune-core", "local-tx"]
-net = ["runtime", "dep:rune-http", "dep:libc", "dep:schannel", "dep:security-framework"]
+net = ["runtime", "dep:rune-http", "dep:libc", "dep:schannel"]
 tar-zst = ["runtime", "dep:rune-zstd"]
 delta = ["runtime", "dep:rune-patch", "dep:rune-zstd"]
 diff = ["delta"]
@@ -71,7 +71,6 @@ libc = { workspace = true, optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true, optional = true }
 rune-objc = { workspace = true, features = ["app-kit", "foundation"], optional = true }
-security-framework = { version = "3.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 schannel = { version = "0.1.31", optional = true }
