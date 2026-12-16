@@ -1,14 +1,14 @@
 use crate::machine::Effects;
 use crate::popup::sanitize_scale_factor;
 
-use super::{X11PopupEffect, X11PopupEvent, X11PopupState, X11TeardownPhase};
+use super::{X11CapturedButtons, X11PopupEffect, X11PopupEvent, X11PopupState, X11TeardownPhase};
 
 /// Advances one X11 popup's lifecycle state machine.
 pub(crate) fn step_lifecycle(
     state: &mut X11PopupState,
     event: X11PopupEvent,
 ) -> Effects<X11PopupEffect> {
-    match (*state, event) {
+    match (&mut *state, event) {
         (
             X11PopupState::Closed,
             X11PopupEvent::BeginOpen {
@@ -44,7 +44,17 @@ pub(crate) fn step_lifecycle(
                 passive,
             },
             X11PopupEvent::FramePresented { configure_serial },
-        ) if configure_serial == expected => {
+        ) => {
+            if configure_serial != *expected {
+                return Effects::none();
+            }
+            let (physical_rect, logical_rect, scale_factor, grab_attached, passive) = (
+                *physical_rect,
+                *logical_rect,
+                *scale_factor,
+                *grab_attached,
+                *passive,
+            );
             *state = X11PopupState::Open {
                 physical_rect,
                 logical_rect,
@@ -52,111 +62,66 @@ pub(crate) fn step_lifecycle(
                 configure_serial,
                 grab_attached,
                 passive,
-                captured_buttons: 0,
+                captured_buttons: X11CapturedButtons::EMPTY,
             };
             Effects::one(X11PopupEffect::MapAndRaise)
         }
 
         (
             X11PopupState::Open {
-                grab_attached,
-                passive,
-                captured_buttons,
-                ..
-            },
-            X11PopupEvent::Reposition {
                 physical_rect,
                 logical_rect,
                 scale_factor,
-                token,
                 configure_serial,
+                ..
+            },
+            X11PopupEvent::Reposition {
+                physical_rect: next_phys,
+                logical_rect: next_logical,
+                scale_factor: next_scale,
+                token,
+                configure_serial: next_serial,
             },
         ) => {
-            *state = X11PopupState::Open {
-                physical_rect,
-                logical_rect,
-                scale_factor: sanitize_scale_factor(scale_factor),
-                configure_serial,
-                grab_attached,
-                passive,
-                captured_buttons,
-            };
+            *physical_rect = next_phys;
+            *logical_rect = next_logical;
+            *scale_factor = sanitize_scale_factor(next_scale);
+            *configure_serial = next_serial;
             let mut out = Effects::two(
-                X11PopupEffect::ConfigureGeometry {
-                    rect: physical_rect,
-                },
+                X11PopupEffect::ConfigureGeometry { rect: next_phys },
                 X11PopupEffect::EmitRepositioned { token },
             );
             out.push(X11PopupEffect::EmitConfigured {
-                rect: logical_rect,
-                serial: configure_serial,
+                rect: next_logical,
+                serial: next_serial,
             });
             out
         }
 
         (
             X11PopupState::Opening {
-                logical_rect,
-                configure_serial,
-                grab_attached,
-                passive,
+                physical_rect,
+                scale_factor,
+                ..
+            }
+            | X11PopupState::Open {
+                physical_rect,
+                scale_factor,
                 ..
             },
             X11PopupEvent::ScaleChanged {
-                physical_rect,
-                scale_factor,
+                physical_rect: next_phys,
+                scale_factor: next_scale,
             },
         ) => {
-            *state = X11PopupState::Opening {
-                physical_rect,
-                logical_rect,
-                scale_factor: sanitize_scale_factor(scale_factor),
-                configure_serial,
-                grab_attached,
-                passive,
-            };
-            Effects::one(X11PopupEffect::ConfigureGeometry {
-                rect: physical_rect,
-            })
+            *physical_rect = next_phys;
+            *scale_factor = sanitize_scale_factor(next_scale);
+            Effects::one(X11PopupEffect::ConfigureGeometry { rect: next_phys })
         }
 
         (
-            X11PopupState::Open {
-                logical_rect,
-                configure_serial,
-                grab_attached,
-                passive,
-                captured_buttons,
-                ..
-            },
-            X11PopupEvent::ScaleChanged {
-                physical_rect,
-                scale_factor,
-            },
-        ) => {
-            *state = X11PopupState::Open {
-                physical_rect,
-                logical_rect,
-                scale_factor: sanitize_scale_factor(scale_factor),
-                configure_serial,
-                grab_attached,
-                passive,
-                captured_buttons,
-            };
-            Effects::one(X11PopupEffect::ConfigureGeometry {
-                rect: physical_rect,
-            })
-        }
-
-        (
-            X11PopupState::Opening {
-                mut physical_rect,
-                logical_rect,
-                scale_factor,
-                configure_serial,
-                grab_attached,
-                passive,
-            },
+            X11PopupState::Opening { physical_rect, .. }
+            | X11PopupState::Open { physical_rect, .. },
             X11PopupEvent::SyncPhysicalSize { width, height },
         ) => {
             let w = width.max(1);
@@ -166,49 +131,8 @@ pub(crate) fn step_lifecycle(
             }
             physical_rect.width = w;
             physical_rect.height = h;
-            *state = X11PopupState::Opening {
-                physical_rect,
-                logical_rect,
-                scale_factor,
-                configure_serial,
-                grab_attached,
-                passive,
-            };
             Effects::one(X11PopupEffect::ConfigureGeometry {
-                rect: physical_rect,
-            })
-        }
-
-        (
-            X11PopupState::Open {
-                mut physical_rect,
-                logical_rect,
-                scale_factor,
-                configure_serial,
-                grab_attached,
-                passive,
-                captured_buttons,
-            },
-            X11PopupEvent::SyncPhysicalSize { width, height },
-        ) => {
-            let w = width.max(1);
-            let h = height.max(1);
-            if physical_rect.width == w && physical_rect.height == h {
-                return Effects::none();
-            }
-            physical_rect.width = w;
-            physical_rect.height = h;
-            *state = X11PopupState::Open {
-                physical_rect,
-                logical_rect,
-                scale_factor,
-                configure_serial,
-                grab_attached,
-                passive,
-                captured_buttons,
-            };
-            Effects::one(X11PopupEffect::ConfigureGeometry {
-                rect: physical_rect,
+                rect: *physical_rect,
             })
         }
 
