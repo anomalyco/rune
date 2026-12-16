@@ -25,6 +25,7 @@ impl LinkFx {
         self.0.iter().find(|(a, b, p, _, _)| byte >= *a && byte < *b && p.color.is_some()).and_then(|(_, _, p, _, _)| p.color)
     }
 
+    #[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", test)), allow(dead_code))]
     pub(in crate::runtime) fn has_underline(&self, byte: u32) -> bool {
         self.0.iter().any(|(a, b, p, _, _)| byte >= *a && byte < *b && p.underline.is_some_and(|c| c.a > 0.0))
     }

@@ -19,9 +19,12 @@ pub(in crate::runtime) use elision::{clamp_probe_stats, last_line_width, reset_c
 use elision::{cut_bounds, has_pill_overlap};
 pub(in crate::runtime) use leaf_measure::{
     compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_for_solve,
-    compute_layout_with_trailing_live, compute_layout_with_trailing_masked,
-    compute_layout_with_trailing_mut, compute_subtree_layout_with_trailing,
-    layout_masked_secure_snapshot, layout_secure_placeholder,
+    compute_layout_with_trailing_live, compute_layout_with_trailing_mut,
+    compute_subtree_layout_with_trailing, layout_secure_placeholder,
+};
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
+pub(in crate::runtime) use leaf_measure::{
+    compute_layout_with_trailing_masked, layout_masked_secure_snapshot,
 };
 #[cfg(test)]
 use leaf_measure::placeholder_height;

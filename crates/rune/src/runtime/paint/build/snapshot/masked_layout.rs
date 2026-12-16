@@ -25,7 +25,7 @@ pub(in crate::runtime::paint::build) struct MaskedNodePose {
 /// whose live layout depends on secret plaintext dimensions.
 #[inline]
 pub(super) fn is_unmasked_secure_text(nodes: &[Node], i: usize) -> bool {
-    types::TreeState::node_is_secure_in(nodes, i)
+    crate::runtime::types::TreeState::node_is_secure_in(nodes, i)
         && nodes[i].has_unmasked_text_if_secure()
         && nodes[i]
             .text()
@@ -43,7 +43,7 @@ fn is_masked_snapshot_node(nodes: &[Node], i: usize, drop_path: Option<&str>, me
     let n = &nodes[i];
     let Some(inp) = n.input.as_ref() else { return false };
     inp.single_line
-        && (types::TreeState::node_is_secure_in(nodes, i) || inp.edit.is_secure())
+        && (crate::runtime::types::TreeState::node_is_secure_in(nodes, i) || inp.edit.is_secure())
         && (inp.edit.focused || menu_held == Some(i) || drop_path == Some(n.path.as_str()))
         && n.text()
             .is_some_and(|t| t.positioned().is_none() && !t.display_str(Some(inp)).is_empty())

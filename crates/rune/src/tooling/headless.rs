@@ -49,10 +49,10 @@ mod run_pool;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/shared.rs"]
 mod shared;
-#[cfg(not(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test)))))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/shutter.rs"]
 mod shutter;
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test))))]
+#[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
 mod shutter {
     /// Maximum number of temporal subframes per captured frame for `--shutter` / [`Shutter`].
     pub const MAX_SHUTTER_SAMPLES: u32 = 64;
@@ -130,10 +130,10 @@ mod shutter {
         }
     }
 }
-#[cfg(not(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test)))))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/stepper.rs"]
 mod stepper;
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test))))]
+#[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
 #[path = "headless/stepper"]
 mod stepper {
     mod stub;
