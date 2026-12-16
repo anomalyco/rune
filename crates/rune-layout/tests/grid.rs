@@ -647,3 +647,91 @@ fn grid_auto_min_preferred_width_scroll_container_and_zero_fr_row() {
     approx(st_row.box_layout(c_sc).h, 0.0);
     approx(st_row.box_layout(c_sib).h, 0.0);
 }
+
+#[test]
+fn grid_percent_child_with_min_width_zero_does_not_claim_full_grid_width() {
+    // CSS Grid §11.5: percentage widths resolve as `auto` during intrinsic track sizing,
+    // so a direct `width: 100%; min-width: 0` child gets `231` (not `470`) in a 470 pt 2-col grid.
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let m0 = st.begin_children();
+    let mut s0 = LayoutStyle::rune_base(FlexDirection::Column);
+    s0.set_width(percent(1.0));
+    s0.set_min_width(length(0.0));
+    let (c0, _) = st.sync_node(2, 1, s0, Some(1), false, m0, false);
+    let m1 = st.begin_children();
+    let mut s1 = LayoutStyle::rune_base(FlexDirection::Column);
+    s1.set_min_width(length(0.0));
+    let (c1, _) = st.sync_node(3, 2, s1, Some(1), false, m1, false);
+    let m2 = st.begin_children();
+    let mut s2 = LayoutStyle::rune_base(FlexDirection::Column);
+    s2.set_width(percent(1.0));
+    let (c2, _) = st.sync_node(4, 3, s2, Some(1), false, m2, false);
+    let rm = st.begin_children();
+    st.push_child(c0);
+    st.push_child(c1);
+    st.push_child(c2);
+    let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+    gs.set_width(length(470.0));
+    gs.set_equal_columns(2);
+    gs.set_gap(8.0, 12.0);
+    let (root, _) = st.sync_node(1, 0, gs, None, false, rm, false);
+    st.finish_flatten();
+
+    st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+        compute_leaf_layout(inp, s, |_, _| match ctx {
+            Some(1) => Size::new(427.98, 20.0),
+            Some(2) => Size::new(158.34, 20.0),
+            Some(3) => Size::new(120.0, 20.0),
+            _ => Size::ZERO,
+        })
+    });
+    approx(st.box_layout(c0).w, 231.0);
+    approx(st.box_layout(c1).w, 231.0);
+    approx(st.box_layout(c1).x, 239.0);
+    approx(st.box_layout(c2).w, 231.0);
+    approx(st.box_layout(c2).y, 32.0);
+}
+
+#[test]
+fn grid_mixed_span_commits_non_flex_before_flex_tracks() {
+    // CSS Grid §11.5: non-flex-spanning items commit before flex-spanning items,
+    // so `[auto, auto, 1fr]` at 160 pt with 100 pt items across 1..=2 and 2..=3 gives `[50, 50, 60]`.
+    for reverse in [false, true] {
+        let mut st = LayoutStore::new();
+        st.set_retain_grid_info(true);
+        st.begin_commit();
+        let ma = st.begin_children();
+        let mut sa = LayoutStyle::rune_base(FlexDirection::Row);
+        sa.set_grid_place(0, 2, 0, 1);
+        sa.set_size(Size::new(length(100.0), length(20.0)));
+        let (a, _) = st.sync_node(2, 1, sa, None, false, ma, false);
+        let mb = st.begin_children();
+        let mut sb = LayoutStyle::rune_base(FlexDirection::Row);
+        sb.set_grid_place(1, 2, 1, 1);
+        sb.set_size(Size::new(length(100.0), length(20.0)));
+        let (b, _) = st.sync_node(3, 2, sb, None, false, mb, false);
+        let rm = st.begin_children();
+        if reverse {
+            st.push_child(b);
+            st.push_child(a);
+        } else {
+            st.push_child(a);
+            st.push_child(b);
+        }
+        let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+        gs.set_width(length(160.0));
+        gs.set_grid_column_tracks(&[GridTrack::AUTO, GridTrack::AUTO, GridTrack::fr(1.0)]);
+        let (root, _) = st.sync_node(1, 0, gs, None, false, rm, false);
+        st.finish_flatten();
+
+        st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+        let info = st.detailed_grid_info(root).expect("grid info");
+        assert_eq!(info.columns.positions.len(), 3);
+        approx(info.columns.positions[0].end - info.columns.positions[0].start, 50.0);
+        approx(info.columns.positions[1].end - info.columns.positions[1].start, 50.0);
+        approx(info.columns.positions[2].end - info.columns.positions[2].start, 60.0);
+        approx(st.box_layout(a).x, 0.0);
+        approx(st.box_layout(b).x, 50.0);
+    }
+}
