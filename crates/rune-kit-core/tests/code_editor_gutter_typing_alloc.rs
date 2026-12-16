@@ -141,9 +141,10 @@ fn run_typing_enter_backspace_cycle(label: &str, lines: usize, caret_at: usize, 
         );
     }
 
-    // Warm one edit so WrapRowsScratch reaches steady-state capacity, then measure repeated edits.
+    // Warm one edit and settle so WrapRowsScratch and caret-follow TEXT_FILL finish first.
     rt.ime(Ime::Commit("x".into()));
     rt.frame(1.0 / 60.0);
+    settle(&mut rt);
     let steady_live = heap().live;
 
     for step in 0..5 {
