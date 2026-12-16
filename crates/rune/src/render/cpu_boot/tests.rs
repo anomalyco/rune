@@ -798,5 +798,56 @@ fn damage_hashes_rehash_and_scope_marks_match_across_nested_layers_and_flats() {
     assert_eq!(gout[2 * reused.cols as usize + 1], out1[2 * reused.cols as usize + 1]);
 }
 
+#[test]
+fn check_target_rejects_overflowing_strides_and_oversized_dimensions_without_panicking() {
+    use super::bin::{TILE_H, TILE_W};
+    use super::{NeedsGpu, check_target};
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = |w, h| Scene::new(&[], &atlas, &images, (w, h), [0.0; 4]);
+    let mut empty: [u8; 0] = [];
+    let mut small = [0u8; 64];
+
+    assert_eq!(Target::new(&mut empty, u32::MAX, 1).stride, (u32::MAX as usize).saturating_mul(4));
+
+    for (w, h, stride) in [
+        (1, 2, usize::MAX),
+        (1, 2, usize::MAX - 2),
+        (1, 3, (usize::MAX / 2) + 1),
+        (1, 5, (usize::MAX / 4) + 1),
+        (4, 2, 12),
+    ] {
+        assert_eq!(
+            check_target(&scene(w, h), &Target::with_stride(&mut small, w, h, stride)),
+            Err(NeedsGpu::Target),
+            "size=({w}, {h}) stride={stride}",
+        );
+    }
+    assert_eq!(
+        paint(&scene(1, 3), &mut Target::with_stride(&mut small, 1, 3, (usize::MAX / 2) + 1), 1)
+            .unwrap_err(),
+        NeedsGpu::Target,
+    );
+
+    let over_i32 = (i32::MAX as u32) + 1;
+    let wide_tiles = TILE_W * 65_536;
+    let tall_tiles = TILE_H * 65_536;
+    for (w, h) in [(u32::MAX, 1), (over_i32, 1), (1, over_i32), (0x4000_0001, 1), (wide_tiles, tall_tiles)] {
+        assert_eq!(
+            check_target(&scene(w, h), &Target::new(&mut empty, w, h)),
+            Err(NeedsGpu::Target),
+            "size=({w}, {h})",
+        );
+    }
+
+    assert_eq!(check_target(&scene(0, 0), &Target::new(&mut empty, 0, 0)), Ok(()));
+    assert_eq!(check_target(&scene(4, 0), &Target::new(&mut empty, 4, 0)), Err(NeedsGpu::Target));
+    assert_eq!(check_target(&scene(4, 0), &Target::new(&mut small[..16], 4, 0)), Ok(()));
+    assert_eq!(check_target(&scene(4, 2), &Target::new(&mut small[..31], 4, 2)), Err(NeedsGpu::Target));
+    assert_eq!(check_target(&scene(4, 2), &Target::new(&mut small[..32], 4, 2)), Ok(()));
+    assert_eq!(check_target(&scene(4, 2), &Target::with_stride(&mut small[..39], 4, 2, 24)), Err(NeedsGpu::Target));
+    assert_eq!(check_target(&scene(4, 2), &Target::with_stride(&mut small[..40], 4, 2, 24)), Ok(()));
+}
+
 #[path = "paint_mode_tests.rs"]
 mod paint_mode;
