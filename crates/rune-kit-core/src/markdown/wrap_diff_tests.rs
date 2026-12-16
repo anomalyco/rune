@@ -658,9 +658,10 @@ fn cjk_inline_code_chains_wrap_between_spans_and_keep_find_copy_and_streaming_cl
             distinct_rows.len() >= 3,
             "wrap_anywhere={wrap_anywhere}: expected chips across >= 3 lines, got {chips:?}"
         );
+        let prefix_w = rune::text::measure("主要源码入口：", &[], MarkdownStyle::neutral(true).body_text_style(), None).0;
         assert!(
-            chips[0][1] < 16.0 && chips[0][0] > 70.0,
-            "wrap_anywhere={wrap_anywhere}: first chip should start on line 1 after `主要源码入口：`, got {:?}",
+            chips[0][1] < 16.0 && chips[0][0] >= (prefix_w - 6.0).max(40.0),
+            "wrap_anywhere={wrap_anywhere}: first chip should start on line 1 after `主要源码入口：` (prefix_w={prefix_w:.2}), got {:?}",
             chips[0]
         );
 

@@ -12,9 +12,11 @@ pub(crate) const MAX_TABLE_COLUMNS: usize = 1024;
 /// GFM table, matching `pulldown-cmark`'s `MAX_AUTOCOMPLETED_CELLS`.
 pub(crate) const MAX_AUTOCOMPLETED_CELLS: usize = 1 << 18;
 
-/// Trimmed source slice for one cell in a GFM table row.
+/// Raw (pipe-delimited) and trimmed source slices for one cell in a GFM table row.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TableCellSlice {
+    pub(crate) raw_start: usize,
+    pub(crate) raw_end: usize,
     pub(crate) start: usize,
     pub(crate) end: usize,
     /// True when the cell contains at least one backslash-escaped pipe (`\|`).
@@ -67,7 +69,8 @@ pub(crate) fn split_table_row(src: &str, start: usize, end: usize) -> Vec<TableC
     if s < e && bytes[s] == b'|' {
         s += 1;
     }
-    if e > s && bytes[e - 1] == b'|' && !(e - 1 > s && bytes[e - 2] == b'\\') {
+    let has_trailing_pipe = e > s && bytes[e - 1] == b'|' && !(e - 1 > s && bytes[e - 2] == b'\\');
+    if has_trailing_pipe {
         e -= 1;
     }
     let mut cells = Vec::new();
@@ -81,6 +84,8 @@ pub(crate) fn split_table_row(src: &str, start: usize, end: usize) -> Vec<TableC
             } else {
                 let (cs, ce) = trim_span(bytes, cell_start, i);
                 cells.push(TableCellSlice {
+                    raw_start: cell_start,
+                    raw_end: i,
                     start: cs,
                     end: ce,
                     has_escaped_pipe: has_escaped,
@@ -96,6 +101,8 @@ pub(crate) fn split_table_row(src: &str, start: usize, end: usize) -> Vec<TableC
     }
     let (cs, ce) = trim_span(bytes, cell_start, e);
     cells.push(TableCellSlice {
+        raw_start: cell_start,
+        raw_end: if has_trailing_pipe { e } else { end },
         start: cs,
         end: ce,
         has_escaped_pipe: has_escaped,

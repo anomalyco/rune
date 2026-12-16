@@ -397,16 +397,17 @@ fn streaming_open_diff_fence_builds_only_changed_tail_lines() {
     );
     rt.frame(0.0);
 
-    let mut pending_empties = 0usize;
     for (i, line) in lines.iter().enumerate().skip(1) {
         if line.is_empty() {
+            // Both `pulldown-cmark` 0.13 and `rune-markdown` close unclosed fences with
+            // `Event::End(TagEnd::CodeBlock)`, so `push_code` pops only the final `\n`:
+            // a blank line settles/caches line `i - 1` and emits the new empty tail line `i`.
             reset_diff_line_builds();
             rt.update(|s, _| s.src.push('\n'));
             rt.frame(1.0 / 60.0);
             if i >= 32 {
-                assert_eq!(diff_line_builds(), 1, "trailing blank line {i} stays trimmed at EOF");
+                assert_eq!(diff_line_builds(), 2, "blank line {i} should cache previous tail and build new empty tail");
             }
-            pending_empties += 1;
             continue;
         }
         let mid = line.len() / 2;
@@ -422,11 +423,10 @@ fn streaming_open_diff_fence_builds_only_changed_tail_lines() {
         } else if i > 32 {
             assert_eq!(
                 diff_line_builds(),
-                2 + pending_empties,
-                "line {i} head should build only previous tail, {pending_empties} empty line(s), and new tail",
+                2,
+                "line {i} head should build only previous tail and new tail",
             );
         }
-        pending_empties = 0;
 
         reset_diff_line_builds();
         rt.update(move |s, _| s.src.push_str(&tail_owned));

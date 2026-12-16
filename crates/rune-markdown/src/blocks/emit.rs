@@ -203,9 +203,26 @@ pub(super) fn emit<'a>(
                         out.push((Event::End(TagEnd::CodeBlock), range));
                     }
                     NodeKind::HtmlBlock { lines, .. } => {
+                        let bytes = src.as_bytes();
                         out.push((Event::Start(Tag::HtmlBlock), range.clone()));
                         for line in lines {
-                            if line.start < line.nl_end {
+                            // Normalize CRLF to LF by emitting content and `\n` separately
+                            // (skipping `\r"), matching `pulldown-cmark` 0.13.
+                            if line.nl_end == line.end + 2
+                                && bytes[line.end] == b'\r'
+                                && bytes[line.end + 1] == b'\n'
+                            {
+                                if line.start < line.end {
+                                    out.push((
+                                        Event::Html(replace_nul(&src[line.start..line.end])),
+                                        line.start..line.end,
+                                    ));
+                                }
+                                out.push((
+                                    Event::Html(Cow::Borrowed("\n")),
+                                    line.end + 1..line.nl_end,
+                                ));
+                            } else if line.start < line.nl_end {
                                 out.push((
                                     Event::Html(replace_nul(&src[line.start..line.nl_end])),
                                     line.start..line.nl_end,
@@ -227,7 +244,7 @@ pub(super) fn emit<'a>(
                         out.push((Event::Start(Tag::Table(alignments)), range.clone()));
                         out.push((Event::Start(Tag::TableHead), header_range.clone()));
                         for cell in header.into_iter().take(ncols) {
-                            let cr = cell.start..cell.end;
+                            let cr = cell.raw_start..cell.raw_end;
                             out.push((Event::Start(Tag::TableCell), cr.clone()));
                             inlines::parse_table_cell(src, cell, &mut ctx, &mut out);
                             out.push((Event::End(TagEnd::TableCell), cr));
@@ -239,7 +256,7 @@ pub(super) fn emit<'a>(
                             let mut col = 0usize;
                             for cell in cells.into_iter().take(ncols) {
                                 col += 1;
-                                let cr = cell.start..cell.end;
+                                let cr = cell.raw_start..cell.raw_end;
                                 out.push((Event::Start(Tag::TableCell), cr.clone()));
                                 inlines::parse_table_cell(src, cell, &mut ctx, &mut out);
                                 out.push((Event::End(TagEnd::TableCell), cr));

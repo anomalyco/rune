@@ -312,20 +312,26 @@ pub(super) fn scan_bare_url(
 
 fn trim_url_tail(bytes: &[u8], start: usize, mut end: usize) -> usize {
     let mut paren_counts: Option<(usize, usize)> = None;
+    let mut bracket_counts: Option<(usize, usize)> = None;
     loop {
         if end <= start {
             return end;
         }
         match bytes[end - 1] {
             b'?' | b'!' | b'.' | b',' | b':' | b'*' | b'_' | b'~' => end -= 1,
-            b')' => {
-                let (opens, closes) = paren_counts.get_or_insert_with(|| {
+            ch @ (b')' | b']') => {
+                let (open, counts) = if ch == b')' {
+                    (b'(', &mut paren_counts)
+                } else {
+                    (b'[', &mut bracket_counts)
+                };
+                let (opens, closes) = counts.get_or_insert_with(|| {
                     let mut o = 0usize;
                     let mut c = 0usize;
                     for &b in &bytes[start..end] {
-                        if b == b'(' {
+                        if b == open {
                             o += 1;
-                        } else if b == b')' {
+                        } else if b == ch {
                             c += 1;
                         }
                     }
