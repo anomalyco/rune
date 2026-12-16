@@ -7,17 +7,19 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::ast::*;
-use super::check::{
-    FieldBinding, Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims, round_up,
-};
+use super::check::{Scalar, Type, ValidatedModule, round_up};
 use super::{WgslError, WgslStage};
 
 mod calls;
 mod fn_emit;
+mod image;
 mod layout;
 mod matrix;
 mod texture;
+use image::{PrivConstCtx, reject_runtime_array, validate_storage_runtime_array};
+pub(crate) use image::{emit_io_var, field_binding_is_flat, resolve_ast_type, spv_builtin_id};
 pub(crate) use texture::{is_ast_ms_2d, spv_sampled_scalar};
+use texture::storage_format_info;
 #[cfg(test)]
 pub(crate) use matrix::{
     DEC_COL_MAJOR, DEC_MATRIX_STRIDE, GLSL_DETERMINANT, OP_MATRIX_TIMES_MATRIX,
@@ -58,6 +60,7 @@ pub(crate) const OP_TYPE_FUNCTION: u16 = 33;
 pub(crate) const OP_CONSTANT_TRUE: u16 = 41;
 pub(crate) const OP_CONSTANT_FALSE: u16 = 42;
 pub(crate) const OP_CONSTANT: u16 = 43;
+pub(crate) const OP_CONSTANT_COMPOSITE: u16 = 44;
 pub(crate) const OP_FUNCTION: u16 = 54;
 pub(crate) const OP_FUNCTION_PARAMETER: u16 = 55;
 pub(crate) const OP_FUNCTION_END: u16 = 56;
@@ -75,6 +78,7 @@ pub(crate) const OP_SAMPLED_IMAGE: u16 = 86;
 pub(crate) const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 pub(crate) const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 pub(crate) const OP_IMAGE_FETCH: u16 = 95;
+pub(crate) const OP_IMAGE_READ: u16 = 98;
 pub(crate) const OP_IMAGE_WRITE: u16 = 99;
 pub(crate) const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
 pub(crate) const OP_IMAGE_QUERY_SIZE: u16 = 104;
@@ -153,10 +157,20 @@ pub(crate) const DEC_ARRAY_STRIDE: u32 = 6;
 pub(crate) const DEC_BUILTIN: u32 = 11;
 pub(crate) const DEC_FLAT: u32 = 14;
 pub(crate) const DEC_NON_WRITABLE: u32 = 24;
+pub(crate) const DEC_NON_READABLE: u32 = 25;
 pub(crate) const DEC_LOCATION: u32 = 30;
+pub(crate) const DEC_INDEX: u32 = 32;
 pub(crate) const DEC_BINDING: u32 = 33;
 pub(crate) const DEC_DESCRIPTOR_SET: u32 = 34;
 pub(crate) const DEC_OFFSET: u32 = 35;
+
+// Capabilities
+pub(crate) const CAP_STORAGE_IMAGE_EXTENDED_FORMATS: u32 = 49;
+pub(crate) const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
+pub(crate) const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
+
+const F16_BLOCK_ERR: &str =
+    "SPIR-V: f16 in uniform/storage/immediate blocks requires 16-bit storage capability";
 
 // Builtins
 pub(crate) const BI_POSITION: u32 = 0;
@@ -229,7 +243,7 @@ pub(crate) enum SpvType {
     WrapBlock { elem: Box<SpvType>, non_writable: bool, uniform: bool },
     Image2dSampled(Scalar, bool),
     Image2dArraySampled(Scalar),
-    Image2dStorageRgba8,
+    Image2dStorage(Scalar, u32),
     Sampler,
     SampledImage2d(Scalar),
     SampledImage2dArray(Scalar),
@@ -265,6 +279,9 @@ pub(crate) struct SpvBuilder<'a> {
     next_id: u32,
     pub(crate) glsl_ext_id: u32,
     pub(crate) need_image_query: bool,
+    pub(crate) need_storage_ext_formats: bool,
+    pub(crate) need_storage_read_without_fmt: bool,
+    pub(crate) need_storage_write_without_fmt: bool,
     pub(crate) entry_points: Vec<u32>,
     pub(crate) exec_modes: Vec<u32>,
     pub(crate) decorations: Vec<u32>,
@@ -303,6 +320,9 @@ impl<'a> SpvBuilder<'a> {
             next_id: 2, // id 1 reserved for GLSL.std.450 OpExtInstImport
             glsl_ext_id: 1,
             need_image_query: false,
+            need_storage_ext_formats: false,
+            need_storage_read_without_fmt: false,
+            need_storage_write_without_fmt: false,
             entry_points: Vec::new(),
             exec_modes: Vec::new(),
             decorations: Vec::new(),
@@ -344,6 +364,14 @@ impl<'a> SpvBuilder<'a> {
 
     pub(crate) fn spv_type_with_mode(&self, ty: &Type, mode: StructLayoutMode) -> Result<SpvType, WgslError> {
         let in_block = mode.is_block();
+        if in_block
+            && matches!(
+                ty,
+                Type::Scalar(Scalar::F16) | Type::Vec(_, Scalar::F16) | Type::Mat(_, _, Scalar::F16)
+            )
+        {
+            return Err(WgslError::msg(F16_BLOCK_ERR));
+        }
         let child_mode = mode.child();
         Ok(match ty {
             Type::Void => SpvType::Void,
@@ -354,7 +382,10 @@ impl<'a> SpvBuilder<'a> {
             Type::Vec(n, s) => SpvType::Vec(*n, if *s == Scalar::F16 { Scalar::F32 } else { *s }),
             Type::Mat(c, r, s) => SpvType::Mat(*c, *r, if *s == Scalar::F16 { Scalar::F32 } else { *s }),
             Type::Array { elem, len, stride } if mode.is_uniform() => {
-                if let Type::Mat(c, 2, _) = **elem {
+                if let Type::Mat(c, 2, s) = **elem {
+                    if s == Scalar::F16 {
+                        return Err(WgslError::msg(F16_BLOCK_ERR));
+                    }
                     SpvType::Array {
                         elem: Box::new(SpvType::UniformMatCols(c)),
                         len: *len,
@@ -373,10 +404,21 @@ impl<'a> SpvBuilder<'a> {
                 len: *len,
                 stride: if in_block { Some(*stride) } else { None },
             },
-            Type::Struct(name) => SpvType::Struct { name: name.clone(), mode },
+            Type::Struct(name) => {
+                if mode.is_uniform()
+                    && let Some(sl) = self.module.struct_layout_for(name, true)
+                    && sl.fields.iter().any(|f| matches!(f.ty, Type::Mat(_, 2, Scalar::F16)))
+                {
+                    return Err(WgslError::msg(F16_BLOCK_ERR));
+                }
+                SpvType::Struct { name: name.clone(), mode }
+            }
             Type::Texture2d(s) => SpvType::Image2dSampled(spv_sampled_scalar(*s), false),
             Type::Texture2dArray(s) => SpvType::Image2dArraySampled(spv_sampled_scalar(*s)),
-            Type::TextureStorage2d { .. } => SpvType::Image2dStorageRgba8,
+            Type::TextureStorage2d { format, .. } => {
+                let (scalar, spv_fmt, _) = storage_format_info(format)?;
+                SpvType::Image2dStorage(scalar, spv_fmt)
+            }
             Type::Sampler | Type::SamplerComparison => SpvType::Sampler,
             other => {
                 return Err(WgslError::msg(format!("SPIR-V emitter: unsupported type {other:?}")));
@@ -455,13 +497,7 @@ impl<'a> SpvBuilder<'a> {
             }
             SpvType::Image2dSampled(s, ms) => self.intern_image_2d(*s, false, *ms)?,
             SpvType::Image2dArraySampled(s) => self.intern_image_2d(*s, true, false)?,
-            SpvType::Image2dStorageRgba8 => {
-                let f32_id = self.intern_type(SpvType::F32)?;
-                let id = self.alloc_id();
-                // Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=2(storage), Format=Rgba8(4)
-                push_inst(&mut self.types_consts, OP_TYPE_IMAGE, &[id, f32_id, 1, 0, 0, 0, 2, 4]);
-                id
-            }
+            SpvType::Image2dStorage(s, fmt) => self.intern_storage_image_2d(*s, *fmt)?,
             SpvType::Sampler => {
                 let id = self.alloc_id();
                 push_inst(&mut self.types_consts, OP_TYPE_SAMPLER, &[id]);
@@ -543,10 +579,15 @@ impl<'a> SpvBuilder<'a> {
 
     fn build(&mut self) -> Result<(), WgslError> {
         // 1. Emit global variables (Uniform, StorageBuffer, PushConstant, UniformConstant, Private).
-        let globals = self.module.globals().to_vec();
+        let module = self.module;
+        let globals = module.globals().to_vec();
+        let mut priv_consts = PrivConstCtx::default();
         for g in &globals {
+            let mut decorate_non_writable = false;
+            let mut init_id = None;
             let (sc, block_ty, wrapped) = match g.space {
                 AddressSpace::Uniform => {
+                    reject_runtime_array(module, &g.ty)?;
                     let is_struct = matches!(g.ty, Type::Struct(_));
                     if is_struct {
                         (SC_UNIFORM, self.spv_type_with_mode(&g.ty, StructLayoutMode::TopUniform)?, false)
@@ -560,6 +601,7 @@ impl<'a> SpvBuilder<'a> {
                     }
                 }
                 AddressSpace::Immediate => {
+                    reject_runtime_array(module, &g.ty)?;
                     let is_struct = matches!(g.ty, Type::Struct(_));
                     if is_struct {
                         (SC_PUSH_CONSTANT, self.spv_type_top_block(&g.ty)?, false)
@@ -574,34 +616,78 @@ impl<'a> SpvBuilder<'a> {
                 }
                 AddressSpace::Storage => {
                     let nw = g.access == Some(AccessMode::Read);
-                    let inner = self.spv_type_for(&g.ty, true)?;
-                    (
-                        SC_STORAGE_BUFFER,
-                        SpvType::WrapBlock { elem: Box::new(inner), non_writable: nw, uniform: false },
-                        true,
-                    )
+                    if validate_storage_runtime_array(module, &g.ty)? {
+                        decorate_non_writable = nw;
+                        (SC_STORAGE_BUFFER, self.spv_type_top_block(&g.ty)?, false)
+                    } else {
+                        let inner = self.spv_type_for(&g.ty, true)?;
+                        (
+                            SC_STORAGE_BUFFER,
+                            SpvType::WrapBlock { elem: Box::new(inner), non_writable: nw, uniform: false },
+                            true,
+                        )
+                    }
                 }
                 AddressSpace::Handle => {
+                    if let Type::TextureStorage2d { format, access } = &g.ty {
+                        let (_, spv_fmt, ext) = storage_format_info(format)?;
+                        if ext {
+                            self.need_storage_ext_formats = true;
+                        }
+                        if spv_fmt == 0 {
+                            if *access != AccessMode::Read {
+                                self.need_storage_write_without_fmt = true;
+                            }
+                            if *access != AccessMode::Write {
+                                self.need_storage_read_without_fmt = true;
+                            }
+                        }
+                    }
                     let inner = self.handle_spv_type(&g.ty, self.global_is_ms_2d(&g.name))?;
                     (SC_UNIFORM_CONSTANT, inner, false)
                 }
                 AddressSpace::Private => {
+                    reject_runtime_array(module, &g.ty)?;
                     let inner = self.spv_type_for(&g.ty, false)?;
+                    if let Some(expr) = module
+                        .ast
+                        .globals
+                        .iter()
+                        .find(|decl| decl.name == g.name)
+                        .and_then(|decl| decl.init.as_ref())
+                    {
+                        init_id = Some(self.emit_private_const_init(&g.ty, expr, 0, &mut priv_consts)?);
+                    }
                     (SC_PRIVATE, inner, false)
                 }
                 _ => continue,
             };
             let ptr_ty = self.intern_type(SpvType::Ptr(sc, Box::new(block_ty)))?;
             let var_id = self.alloc_id();
-            push_inst(&mut self.types_consts, OP_VARIABLE, &[ptr_ty, var_id, sc]);
+            if let Some(init) = init_id {
+                push_inst(&mut self.types_consts, OP_VARIABLE, &[ptr_ty, var_id, sc, init]);
+            } else {
+                push_inst(&mut self.types_consts, OP_VARIABLE, &[ptr_ty, var_id, sc]);
+            }
             if let Some(gr) = g.group {
                 push_inst(&mut self.decorations, OP_DECORATE, &[var_id, DEC_DESCRIPTOR_SET, gr]);
             }
             if let Some(bi) = g.binding {
                 push_inst(&mut self.decorations, OP_DECORATE, &[var_id, DEC_BINDING, bi]);
             }
-            if matches!(g.ty, Type::TextureStorage2d { access: AccessMode::Write, .. }) {
-                // Storage texture write-only needs no extra decoration for Vulkan 1.1.
+            if decorate_non_writable {
+                push_inst(&mut self.decorations, OP_DECORATE, &[var_id, DEC_NON_WRITABLE]);
+            }
+            if let Type::TextureStorage2d { access, .. } = &g.ty {
+                match access {
+                    AccessMode::Write => {
+                        push_inst(&mut self.decorations, OP_DECORATE, &[var_id, DEC_NON_READABLE]);
+                    }
+                    AccessMode::Read => {
+                        push_inst(&mut self.decorations, OP_DECORATE, &[var_id, DEC_NON_WRITABLE]);
+                    }
+                    AccessMode::ReadWrite => {}
+                }
             }
             let ms = sc == SC_UNIFORM_CONSTANT && self.global_is_ms_2d(&g.name);
             self.globals.insert(
@@ -640,8 +726,17 @@ impl<'a> SpvBuilder<'a> {
         out.extend_from_slice(&[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, self.next_id, 0]);
         // Capabilities
         push_inst(&mut out, OP_CAPABILITY, &[1]); // Shader
+        if self.need_storage_ext_formats {
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_EXTENDED_FORMATS]);
+        }
         if self.need_image_query {
             push_inst(&mut out, OP_CAPABILITY, &[50]); // ImageQuery
+        }
+        if self.need_storage_read_without_fmt {
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]);
+        }
+        if self.need_storage_write_without_fmt {
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
         }
         // GLSL.std.450 import
         let mut ext_words = vec![self.glsl_ext_id];
@@ -668,122 +763,4 @@ pub(crate) fn entry_stage(attrs: &[Attribute]) -> Option<WgslStage> {
         }
     }
     None
-}
-
-pub(crate) fn spv_builtin_id(name: &str, stage: WgslStage) -> Option<u32> {
-    match name {
-        "position" => Some(if stage == WgslStage::Fragment { BI_FRAG_COORD } else { BI_POSITION }),
-        "vertex_index" => Some(BI_VERTEX_INDEX),
-        "instance_index" => Some(BI_INSTANCE_INDEX),
-        "front_facing" => Some(BI_FRONT_FACING),
-        "global_invocation_id" => Some(BI_GLOBAL_INVOCATION_ID),
-        "local_invocation_id" => Some(BI_LOCAL_INVOCATION_ID),
-        "workgroup_id" => Some(BI_WORKGROUP_ID),
-        "local_invocation_index" => Some(BI_LOCAL_INVOCATION_INDEX),
-        _ => None,
-    }
-}
-
-pub(crate) fn resolve_ast_type(module: &ValidatedModule, expr: &TypeExpr) -> Result<Type, WgslError> {
-    match expr {
-        TypeExpr::Named(n) => {
-            if let Some(a) = module.aliases.get(n) {
-                return Ok(a.clone());
-            }
-            if module.structs().contains_key(n) {
-                return Ok(Type::Struct(n.clone()));
-            }
-            Ok(match n.as_str() {
-                "bool" => Type::Scalar(Scalar::Bool),
-                "i32" => Type::Scalar(Scalar::I32),
-                "u32" => Type::Scalar(Scalar::U32),
-                "f32" | "f16" => Type::Scalar(Scalar::F32),
-                "vec2f" | "vec2h" => Type::Vec(2, Scalar::F32),
-                "vec3f" | "vec3h" => Type::Vec(3, Scalar::F32),
-                "vec4f" | "vec4h" => Type::Vec(4, Scalar::F32),
-                "vec2u" => Type::Vec(2, Scalar::U32),
-                "vec3u" => Type::Vec(3, Scalar::U32),
-                "vec4u" => Type::Vec(4, Scalar::U32),
-                "vec2i" => Type::Vec(2, Scalar::I32),
-                "vec3i" => Type::Vec(3, Scalar::I32),
-                "vec4i" => Type::Vec(4, Scalar::I32),
-                "sampler" => Type::Sampler,
-                "sampler_comparison" => Type::SamplerComparison,
-                other => {
-                    if let Some((c, r, _)) = parse_mat_alias(other) {
-                        Type::Mat(c, r, Scalar::F32)
-                    } else {
-                        return Err(WgslError::msg(format!("SPIR-V: unknown type '{other}'")));
-                    }
-                }
-            })
-        }
-        TypeExpr::Template { name, args } => match name.as_str() {
-            "vec2" | "vec3" | "vec4" => {
-                let n = name.as_bytes()[3] - b'0';
-                let s = match args.first() {
-                    Some(TemplateArg::Type(t)) => match resolve_ast_type(module, t)? {
-                        Type::Scalar(s) => s,
-                        _ => Scalar::F32,
-                    },
-                    _ => Scalar::F32,
-                };
-                Ok(Type::Vec(n, s))
-            }
-            _ if parse_mat_dims(name).is_some() => {
-                let (c, r) = parse_mat_dims(name).unwrap();
-                Ok(Type::Mat(c, r, Scalar::F32))
-            }
-            "array" => {
-                let elem = match args.first() {
-                    Some(TemplateArg::Type(t)) => resolve_ast_type(module, t)?,
-                    _ => Type::Scalar(Scalar::F32),
-                };
-                let len = matrix::resolve_array_len(module, args.get(1))?;
-                Ok(Type::Array { elem: Box::new(elem), len, stride: 0 })
-            }
-            "texture_2d" | "texture_multisampled_2d" | "texture_2d_array" => {
-                let s = match args.first() {
-                    Some(TemplateArg::Type(t)) => match resolve_ast_type(module, t)? {
-                        Type::Scalar(s) => s,
-                        _ => Scalar::F32,
-                    },
-                    _ => Scalar::F32,
-                };
-                Ok(if name == "texture_2d_array" { Type::Texture2dArray(s) } else { Type::Texture2d(s) })
-            }
-            other => Err(WgslError::msg(format!("SPIR-V: unsupported template type '{other}'"))),
-        },
-    }
-}
-
-pub(crate) fn field_binding_is_flat(ty: &Type) -> bool {
-    matches!(ty, Type::Scalar(Scalar::I32 | Scalar::U32) | Type::Vec(_, Scalar::I32 | Scalar::U32))
-}
-
-pub(crate) fn emit_io_var(
-    b: &mut SpvBuilder<'_>,
-    sc: u32,
-    ty: &Type,
-    binding: &FieldBinding,
-    stage: WgslStage,
-) -> Result<u32, WgslError> {
-    let spv_ty = b.spv_type_for(ty, false)?;
-    let ptr_ty = b.intern_type(SpvType::Ptr(sc, Box::new(spv_ty)))?;
-    let var_id = b.alloc_id();
-    push_inst(&mut b.types_consts, OP_VARIABLE, &[ptr_ty, var_id, sc]);
-    match binding {
-        FieldBinding::Builtin(name) => {
-            let bi = spv_builtin_id(name, stage)
-                .ok_or_else(|| WgslError::msg(format!("SPIR-V: unsupported builtin '{name}'")))?;
-            push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_BUILTIN, bi]);
-        }
-        FieldBinding::Location { location, .. } => {
-            push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_LOCATION, *location]);
-            if sc == SC_INPUT && stage == WgslStage::Fragment && field_binding_is_flat(ty) {
-                push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_FLAT]);
-            }
-        }
-    }
-    Ok(var_id)
 }

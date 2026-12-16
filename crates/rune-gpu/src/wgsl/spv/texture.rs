@@ -7,19 +7,19 @@
 
 use super::calls::parse_vec_ctor;
 use super::fn_emit::{FnCtx, LocalSlot};
+use super::image::module_const_only;
 use super::{
-    OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_IMAGE_FETCH, OP_IMAGE_QUERY_SIZE,
-    OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-    OP_IMAGE_WRITE, OP_SAMPLED_IMAGE, OP_TYPE_IMAGE, OP_TYPE_SAMPLED_IMAGE, OP_VECTOR_SHUFFLE,
-    SpvBuilder, SpvType, Val, push_inst,
+    OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT_COMPOSITE, OP_IMAGE_FETCH,
+    OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_READ, OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+    OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMAGE_WRITE, OP_SAMPLED_IMAGE, OP_TYPE_IMAGE,
+    OP_TYPE_SAMPLED_IMAGE, OP_VECTOR_SHUFFLE, SpvBuilder, SpvType, Val, push_inst,
 };
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::{BinOp, Expr, Literal, TypeExpr, UnOp};
+use crate::wgsl::ast::{AccessMode, BinOp, Expr, Literal, TypeExpr, UnOp};
 use crate::wgsl::check::{ConstValue, Scalar, Type, ValidatedModule};
 
 pub(super) const MAX_CONST_DEPTH: usize = 64;
-const OP_CONSTANT_COMPOSITE: u16 = 44;
-const OP_IMAGE_GATHER: u16 = 96;
+pub(super) const OP_IMAGE_GATHER: u16 = 96;
 const IMG_OP_LOD: u32 = 0x02;
 const IMG_OP_CONST_OFFSET: u32 = 0x08;
 const IMG_OP_SAMPLE: u32 = 0x40;
@@ -33,6 +33,7 @@ pub(super) enum LocalConst {
 #[derive(Clone, Copy)]
 enum ConstEvalErr {
     NonConst,
+    Override,
     Depth,
 }
 
@@ -40,6 +41,9 @@ impl ConstEvalErr {
     fn into_wgsl(self) -> WgslError {
         match self {
             Self::NonConst => WgslError::msg("SPIR-V: texture offset must be a constant vec2<i32>"),
+            Self::Override => WgslError::msg(
+                "SPIR-V: texture offset must be a constant vec2<i32>, not an override",
+            ),
             Self::Depth => {
                 WgslError::msg("SPIR-V: constant texture offset exceeded maximum resolution depth")
             }
@@ -62,6 +66,69 @@ pub(crate) fn spv_sampled_scalar(s: Scalar) -> Scalar {
     }
 }
 
+/// Maps a WGSL storage texture texel format to `(sampled_scalar, spv_image_format, is_extended)`.
+///
+/// Covers all 13 core SPIR-V `Shader` formats, all extended `StorageImageExtendedFormats`
+/// formats (`OpCapability 49`), and `bgra8unorm` (`Unknown = 0`, requiring formatless
+/// read/write capabilities based on access mode).
+pub(crate) fn storage_format_info(format: &str) -> Result<(Scalar, u32, bool), WgslError> {
+    let info = match format {
+        // 13 core Shader formats
+        "rgba32float" => (Scalar::F32, 1, false),
+        "rgba16float" => (Scalar::F32, 2, false),
+        "r32float" => (Scalar::F32, 3, false),
+        "rgba8unorm" => (Scalar::F32, 4, false),
+        "rgba8snorm" => (Scalar::F32, 5, false),
+        "rgba32sint" => (Scalar::I32, 21, false),
+        "rgba16sint" => (Scalar::I32, 22, false),
+        "rgba8sint" => (Scalar::I32, 23, false),
+        "r32sint" => (Scalar::I32, 24, false),
+        "rgba32uint" => (Scalar::U32, 30, false),
+        "rgba16uint" => (Scalar::U32, 31, false),
+        "rgba8uint" => (Scalar::U32, 32, false),
+        "r32uint" => (Scalar::U32, 33, false),
+        // Extended formats requiring StorageImageExtendedFormats (49)
+        "rg32float" => (Scalar::F32, 6, true),
+        "rg16float" => (Scalar::F32, 7, true),
+        "rg11b10ufloat" => (Scalar::F32, 8, true),
+        "r16float" => (Scalar::F32, 9, true),
+        "rgba16unorm" => (Scalar::F32, 10, true),
+        "rgb10a2unorm" => (Scalar::F32, 11, true),
+        "rg16unorm" => (Scalar::F32, 12, true),
+        "rg8unorm" => (Scalar::F32, 13, true),
+        "r16unorm" => (Scalar::F32, 14, true),
+        "r8unorm" => (Scalar::F32, 15, true),
+        "rgba16snorm" => (Scalar::F32, 16, true),
+        "rg16snorm" => (Scalar::F32, 17, true),
+        "rg8snorm" => (Scalar::F32, 18, true),
+        "r16snorm" => (Scalar::F32, 19, true),
+        "r8snorm" => (Scalar::F32, 20, true),
+        "rg32sint" => (Scalar::I32, 25, true),
+        "rg16sint" => (Scalar::I32, 26, true),
+        "rg8sint" => (Scalar::I32, 27, true),
+        "r16sint" => (Scalar::I32, 28, true),
+        "r8sint" => (Scalar::I32, 29, true),
+        "rgb10a2uint" => (Scalar::U32, 34, true),
+        "rg32uint" => (Scalar::U32, 35, true),
+        "rg16uint" => (Scalar::U32, 36, true),
+        "rg8uint" => (Scalar::U32, 37, true),
+        "r16uint" => (Scalar::U32, 38, true),
+        "r8uint" => (Scalar::U32, 39, true),
+        // No dedicated SPIR-V ImageFormat enum for bgra8unorm; emit Unknown (0).
+        "bgra8unorm" => (Scalar::F32, 0, false),
+        other => {
+            return Err(WgslError::msg(format!(
+                "SPIR-V: unsupported storage texture format '{other}'"
+            )));
+        }
+    };
+    Ok(info)
+}
+
+const fn is_extended_storage_format(fmt: u32) -> bool {
+    matches!(fmt, 6..=20 | 25..=29 | 34..=39)
+}
+
 pub(crate) fn is_ast_ms_2d<'a>(module: &'a ValidatedModule, mut ty: &'a TypeExpr) -> bool {
     for _ in 0..=module.ast.aliases.len() {
         match ty {
@@ -77,21 +144,21 @@ pub(crate) fn is_ast_ms_2d<'a>(module: &'a ValidatedModule, mut ty: &'a TypeExpr
     false
 }
 
-fn spv_tex_scalar(ty: &Type) -> Scalar {
-    // `spv/mod.rs` emits typed 2D/2D-array sampled images; storage images stay float.
+fn spv_tex_scalar(ty: &Type) -> Result<Scalar, WgslError> {
     match ty {
-        Type::Texture2d(s) | Type::Texture2dArray(s) => spv_sampled_scalar(*s),
-        _ => Scalar::F32,
+        Type::Texture2d(s) | Type::Texture2dArray(s) => Ok(spv_sampled_scalar(*s)),
+        Type::TextureStorage2d { format, .. } => Ok(storage_format_info(format)?.0),
+        _ => Ok(Scalar::F32),
     }
 }
 
-fn sampled_image_spv_type(ty: &Type) -> SpvType {
-    let scalar = spv_tex_scalar(ty);
-    if matches!(ty, Type::Texture2dArray(_)) {
+fn sampled_image_spv_type(ty: &Type) -> Result<SpvType, WgslError> {
+    let scalar = spv_tex_scalar(ty)?;
+    Ok(if matches!(ty, Type::Texture2dArray(_)) {
         SpvType::SampledImage2dArray(scalar)
     } else {
         SpvType::SampledImage2d(scalar)
-    }
+    })
 }
 
 impl<'a> SpvBuilder<'a> {
@@ -114,6 +181,21 @@ impl<'a> SpvBuilder<'a> {
             OP_TYPE_IMAGE,
             &[id, elem, 1, 0, u32::from(arrayed), u32::from(ms), 1, 0],
         );
+        Ok(id)
+    }
+
+    pub(super) fn intern_storage_image_2d(&mut self, s: Scalar, fmt: u32) -> Result<u32, WgslError> {
+        if is_extended_storage_format(fmt) {
+            self.need_storage_ext_formats = true;
+        }
+        let elem = self.intern_type(match s {
+            Scalar::I32 => SpvType::I32,
+            Scalar::U32 => SpvType::U32,
+            _ => SpvType::F32,
+        })?;
+        let id = self.alloc_id();
+        // Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=2(storage), Format=fmt
+        push_inst(&mut self.types_consts, OP_TYPE_IMAGE, &[id, elem, 1, 0, 0, 0, 2, fmt]);
         Ok(id)
     }
 
@@ -152,10 +234,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     fn emit_sampled_image(&mut self, img: &Val, smp: &Val) -> Result<u32, WgslError> {
-        let si_ty = self.b.intern_type(sampled_image_spv_type(&img.ty))?;
+        let si_ty = self.b.intern_type(sampled_image_spv_type(&img.ty)?)?;
         let si = self.b.alloc_id();
         push_inst(&mut self.body, OP_SAMPLED_IMAGE, &[si_ty, si, img.id, smp.id]);
         Ok(si)
+    }
+
+    fn coerce_int_coord_2d(&mut self, coord: Val) -> Result<Val, WgslError> {
+        if matches!(coord.ty, Type::Vec(2, Scalar::I32 | Scalar::U32)) {
+            Ok(coord)
+        } else {
+            self.coerce(coord, &Type::Vec(2, Scalar::I32))
+        }
     }
 
     fn emit_array_coord(&mut self, xy: Val, layer: Val, scalar: Scalar) -> Result<Val, WgslError> {
@@ -182,12 +272,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         match self.resolve_const_vec2_i32(expr) {
             Ok(v) => return Ok(Some(LocalConst::Vec2I32(v))),
             Err(ConstEvalErr::Depth) => return Err(ConstEvalErr::Depth.into_wgsl()),
-            Err(ConstEvalErr::NonConst) => {}
+            Err(ConstEvalErr::NonConst | ConstEvalErr::Override) => {}
         }
         match self.resolve_const_i32(expr, false, 0) {
             Ok(v) => Ok(Some(LocalConst::I32(v))),
             Err(ConstEvalErr::Depth) => Err(ConstEvalErr::Depth.into_wgsl()),
-            Err(ConstEvalErr::NonConst) => Ok(None),
+            Err(ConstEvalErr::NonConst | ConstEvalErr::Override) => Ok(None),
         }
     }
 
@@ -201,6 +291,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             LocalSlot::Const { cval: Some(LocalConst::Vec2I32(v)), .. } => Ok(*v),
                             _ => Err(non_const_offset_err()),
                         };
+                    }
+                    if self.b.module.overrides.contains_key(name.as_str()) {
+                        return Err(ConstEvalErr::Override);
                     }
                     if self.b.module.const_value(name).is_some() {
                         return Err(non_const_offset_err());
@@ -278,17 +371,17 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                 vals.push(i64::from(*v));
                                 continue;
                             }
-                            let v = self
-                                .b
-                                .module
-                                .const_i32(name)
-                                .map(i64::from)
-                                .or_else(|| self.b.module.const_u32(name).map(i64::from))
-                                .or_else(|| match self.b.module.const_value(name)? {
-                                    ConstValue::AbstractInt(v) => Some(v),
-                                    _ => None,
-                                })
-                                .ok_or_else(non_const_offset_err)?;
+                            if self.b.module.overrides.contains_key(name.as_str()) {
+                                return Err(ConstEvalErr::Override);
+                            }
+                            let v = match module_const_only(self.b.module, name)
+                                .ok_or_else(non_const_offset_err)?
+                            {
+                                ConstValue::I32(v) => i64::from(v),
+                                ConstValue::U32(v) => i64::from(v),
+                                ConstValue::AbstractInt(v) => v,
+                                _ => return Err(non_const_offset_err()),
+                            };
                             vals.push(v);
                         }
                         Expr::Unary { op: UnOp::Neg, expr: inner } => {
@@ -297,7 +390,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                     inner.as_ref(),
                                     Expr::Ident(n)
                                         if matches!(
-                                            self.b.module.const_value(n),
+                                            module_const_only(self.b.module, n),
                                             Some(ConstValue::U32(_))
                                         ) && (in_mod || !self.locals.contains_key(n))
                                 )
@@ -447,8 +540,36 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 Ok(Some(Val { id, ty: Type::Vec(4, Scalar::F32) }))
             }
+            "textureLoad" if args.len() == 2 => {
+                let img = self.emit_expr(&args[0], None)?;
+                let Type::TextureStorage2d { format, access } = &img.ty else {
+                    return Err(WgslError::msg(
+                        "SPIR-V: 2-argument textureLoad requires a texture_storage_2d",
+                    ));
+                };
+                if *access == AccessMode::Write {
+                    return Err(WgslError::msg(
+                        "SPIR-V: textureLoad cannot read from a write-only storage texture",
+                    ));
+                }
+                let (scalar, spv_fmt, _) = storage_format_info(format)?;
+                if spv_fmt == 0 {
+                    self.b.need_storage_read_without_fmt = true;
+                }
+                let coord = self.emit_expr(&args[1], Some(&Type::Vec(2, Scalar::I32)))?;
+                let coord = self.coerce_int_coord_2d(coord)?;
+                let (out_id_ty, id) =
+                    (self.b.intern_type(SpvType::Vec(4, scalar))?, self.b.alloc_id());
+                push_inst(&mut self.body, OP_IMAGE_READ, &[out_id_ty, id, img.id, coord.id]);
+                Ok(Some(Val { id, ty: Type::Vec(4, scalar) }))
+            }
             "textureLoad" if args.len() >= 3 => {
                 let img = self.emit_expr(&args[0], None)?;
+                if matches!(img.ty, Type::TextureStorage2d { .. }) {
+                    return Err(WgslError::msg(
+                        "SPIR-V: textureLoad on texture_storage_2d takes 2 arguments",
+                    ));
+                }
                 let is_array = matches!(img.ty, Type::Texture2dArray(_));
                 if is_array && args.len() < 4 {
                     return Err(WgslError::msg(
@@ -466,7 +587,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 };
                 let idx = self.emit_expr(idx_expr, Some(&Type::Scalar(Scalar::I32)))?;
                 let idx = self.coerce(idx, &Type::Scalar(Scalar::I32))?;
-                let scalar = spv_tex_scalar(&img.ty);
+                let scalar = spv_tex_scalar(&img.ty)?;
                 let (out_id_ty, id) =
                     (self.b.intern_type(SpvType::Vec(4, scalar))?, self.b.alloc_id());
                 push_inst(
@@ -476,32 +597,99 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 );
                 Ok(Some(Val { id, ty: Type::Vec(4, scalar) }))
             }
-            "textureGather" if args.len() == 4 => {
-                let comp = self.emit_expr(&args[0], Some(&Type::Scalar(Scalar::I32)))?;
-                let img = self.emit_expr(&args[1], None)?;
-                let Type::Texture2d(s) = img.ty else {
-                    return Err(WgslError::msg("SPIR-V: textureGather only supports texture_2d"));
+            "textureGather" if (4..=6).contains(&args.len()) => {
+                let comp_val = match self.resolve_const_i32(&args[0], false, 0) {
+                    Ok(v) => v,
+                    Err(ConstEvalErr::Depth) => {
+                        return Err(WgslError::msg(
+                            "SPIR-V: textureGather component exceeded maximum resolution depth",
+                        ));
+                    }
+                    Err(ConstEvalErr::Override) => {
+                        return Err(WgslError::msg(
+                            "SPIR-V: textureGather component must be a constant integer in 0..=3, not an override",
+                        ));
+                    }
+                    Err(ConstEvalErr::NonConst) => {
+                        return Err(WgslError::msg(
+                            "SPIR-V: textureGather component must be a constant integer in 0..=3",
+                        ));
+                    }
                 };
-                if self.is_ms_texture_expr(&args[1]) {
+                if !(0..=3).contains(&comp_val) {
+                    return Err(WgslError::msg(format!(
+                        "SPIR-V: textureGather component {comp_val} out of range 0..=3"
+                    )));
+                }
+                let comp_id = self.b.intern_const_i32(comp_val)?;
+                let img = self.emit_expr(&args[1], None)?;
+                let (s, is_array) = match img.ty {
+                    Type::Texture2d(s) => (s, false),
+                    Type::Texture2dArray(s) => (s, true),
+                    _ => {
+                        return Err(WgslError::msg(
+                            "SPIR-V: textureGather only supports texture_2d and texture_2d_array",
+                        ));
+                    }
+                };
+                if !is_array && self.is_ms_texture_expr(&args[1]) {
                     return Err(WgslError::msg(
                         "SPIR-V: textureGather does not support multisampled textures",
                     ));
                 }
                 let smp = self.emit_expr(&args[2], None)?;
                 let uv = self.emit_expr(&args[3], Some(&Type::Vec(2, Scalar::F32)))?;
+                let (coord_id, off_expr) = if is_array {
+                    if args.len() < 5 {
+                        return Err(WgslError::msg(
+                            "SPIR-V: textureGather on texture_2d_array requires array index",
+                        ));
+                    }
+                    let layer = self.emit_expr(&args[4], Some(&Type::Scalar(Scalar::I32)))?;
+                    (self.emit_array_coord(uv, layer, Scalar::F32)?.id, args.get(5))
+                } else {
+                    if args.len() > 5 {
+                        return Err(WgslError::msg(
+                            "SPIR-V: textureGather on texture_2d takes 4 or 5 arguments",
+                        ));
+                    }
+                    (self.coerce(uv, &Type::Vec(2, Scalar::F32))?.id, args.get(4))
+                };
+                let off_id = off_expr.map(|e| self.emit_const_offset_2d(e)).transpose()?;
+                let si = self.emit_sampled_image(&img, &smp)?;
                 let scalar = spv_sampled_scalar(s);
-                let (si_ty, si) =
-                    (self.b.intern_type(SpvType::SampledImage2d(scalar))?, self.b.alloc_id());
-                push_inst(&mut self.body, OP_SAMPLED_IMAGE, &[si_ty, si, img.id, smp.id]);
                 let (out_id_ty, id) =
                     (self.b.intern_type(SpvType::Vec(4, scalar))?, self.b.alloc_id());
-                push_inst(&mut self.body, OP_IMAGE_GATHER, &[out_id_ty, id, si, uv.id, comp.id]);
+                if let Some(off) = off_id {
+                    push_inst(
+                        &mut self.body,
+                        OP_IMAGE_GATHER,
+                        &[out_id_ty, id, si, coord_id, comp_id, IMG_OP_CONST_OFFSET, off],
+                    );
+                } else {
+                    push_inst(&mut self.body, OP_IMAGE_GATHER, &[out_id_ty, id, si, coord_id, comp_id]);
+                }
                 Ok(Some(Val { id, ty: Type::Vec(4, scalar) }))
             }
-            "textureStore" if args.len() >= 3 => {
+            "textureStore" if args.len() == 3 => {
                 let img = self.emit_expr(&args[0], None)?;
+                let Type::TextureStorage2d { format, access } = &img.ty else {
+                    return Err(WgslError::msg("SPIR-V: textureStore requires a texture_storage_2d"));
+                };
+                if *access == AccessMode::Read {
+                    return Err(WgslError::msg(
+                        "SPIR-V: textureStore cannot write to a read-only storage texture",
+                    ));
+                }
+                let (scalar, spv_fmt, _) = storage_format_info(format)?;
+                if spv_fmt == 0 {
+                    self.b.need_storage_write_without_fmt = true;
+                }
                 let coord = self.emit_expr(&args[1], Some(&Type::Vec(2, Scalar::I32)))?;
-                let val = self.emit_expr(&args[2], Some(&Type::Vec(4, Scalar::F32)))?;
+                let coord = self.coerce_int_coord_2d(coord)?;
+                let val_ty = Type::Vec(4, scalar);
+                let val = self.emit_expr(&args[2], Some(&val_ty))?;
+                let val = self.coerce(val, &val_ty)?;
                 push_inst(&mut self.body, OP_IMAGE_WRITE, &[img.id, coord.id, val.id]);
                 Ok(Some(Val { id: 0, ty: Type::Void }))
             }
