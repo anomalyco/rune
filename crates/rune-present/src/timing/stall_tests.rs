@@ -37,10 +37,10 @@ fn pre_pause_queued_drawables_and_66_67ms_gap() {
         start: at_us(base, 100_000),
         nominal_duration: Duration::from_millis(50),
         actual_callback: Duration::from_micros(50_400),
-        start_s: 0.100,
-        end_s: 0.150,
+        start_s: Some(0.100),
+        end_s: Some(0.150),
         evicted_before: 2,
-        evicted_after: 5,
+        evicted_after: Some(5),
     };
 
     let samples = vec![
@@ -90,6 +90,7 @@ fn pre_pause_queued_drawables_and_66_67ms_gap() {
     ]);
 
     let summary = analyze_stall_trial(&window, &samples, &attempts, &feedback);
+    assert!(!summary.unresolved_stage1);
     assert_close(summary.nominal_window_ms, 50.0, 1e-6);
     assert_close(summary.actual_callback_ms, 50.4, 1e-6);
     assert_eq!(summary.worker_samples, 4);
@@ -111,10 +112,10 @@ fn helper_sleep_control_arm_reports_fresh_submissions_and_16_67ms_cadence() {
         start: at_us(base, 200_000),
         nominal_duration: Duration::from_millis(50),
         actual_callback: Duration::from_micros(40),
-        start_s: 0.200,
-        end_s: 0.250,
+        start_s: Some(0.200),
+        end_s: Some(0.250),
         evicted_before: 0,
-        evicted_after: 0,
+        evicted_after: Some(0),
     };
 
     let attempts = vec![
@@ -133,6 +134,7 @@ fn helper_sleep_control_arm_reports_fresh_submissions_and_16_67ms_cadence() {
     ]);
 
     let summary = analyze_stall_trial(&window, &[], &attempts, &feedback);
+    assert!(!summary.unresolved_stage1);
     assert_eq!(summary.drawn, 3);
     assert_eq!(summary.pre_entry_positive_presents, 1);
     assert_eq!(summary.post_entry_positive_presents, 2);
@@ -152,10 +154,10 @@ fn late_sleep_return_clamps_to_exact_50ms_window_and_excludes_boundary_pairs() {
         start: at_us(base, 100_000),
         nominal_duration: Duration::from_millis(50),
         actual_callback: Duration::from_micros(68_500),
-        start_s: 0.100,
-        end_s: 0.150,
+        start_s: Some(0.100),
+        end_s: Some(0.150),
         evicted_before: 1,
-        evicted_after: 1,
+        evicted_after: Some(1),
     };
 
     let attempts = vec![
@@ -176,6 +178,7 @@ fn late_sleep_return_clamps_to_exact_50ms_window_and_excludes_boundary_pairs() {
     ]);
 
     let summary = analyze_stall_trial(&window, &[], &attempts, &feedback);
+    assert!(!summary.unresolved_stage1);
     assert_close(summary.nominal_window_ms, 50.0, 1e-6);
     assert_close(summary.actual_callback_ms, 68.5, 1e-6);
     assert_eq!(summary.drawn, 0);
@@ -192,10 +195,10 @@ fn separates_skipped_reasons_unknown_intermediates_and_unavailable_feedback() {
         start: at_us(base, 50_000),
         nominal_duration: Duration::from_millis(50),
         actual_callback: Duration::from_millis(50),
-        start_s: 0.050,
-        end_s: 0.100,
+        start_s: Some(0.050),
+        end_s: Some(0.100),
         evicted_before: 0,
-        evicted_after: 0,
+        evicted_after: Some(0),
     };
 
     let attempts = vec![
@@ -294,10 +297,10 @@ fn summarize_arm_computes_exact_odd_and_even_medians_ranges_and_clean_gaps() {
             start: base,
             nominal_duration: Duration::from_millis(50),
             actual_callback: Duration::from_millis(cb_ms),
-            start_s: 0.0,
-            end_s: 0.05,
+            start_s: Some(0.0),
+            end_s: Some(0.05),
             evicted_before: 0,
-            evicted_after: 1,
+            evicted_after: Some(1),
         };
         let mut t = analyze_stall_trial(&window, &[], &[], &HashMap::new());
         t.drawn = drawn_n;
@@ -319,6 +322,8 @@ fn summarize_arm_computes_exact_odd_and_even_medians_ranges_and_clean_gaps() {
     ];
     let arm = summarize_arm(&trials);
     assert_eq!(arm.trials, 4);
+    assert_eq!(arm.unresolved_stage1, 0);
+    assert_eq!(arm.resolved_stage1_trials(), 4);
     assert_eq!(arm.total_worker_samples, 16);
     assert_eq!(arm.total_worker_distinct_x, 12);
     assert_eq!(arm.total_worker_evictions, 4);
@@ -337,7 +342,96 @@ fn summarize_arm_computes_exact_odd_and_even_medians_ranges_and_clean_gaps() {
 
     let empty = summarize_arm(&[]);
     assert_eq!(empty.trials, 0);
+    assert_eq!(empty.unresolved_stage1, 0);
+    assert_eq!(empty.resolved_stage1_trials(), 0);
     assert_eq!(empty.drawn_range, None);
     assert_eq!(empty.clean_gap_ms_median, None);
     assert_eq!(empty.feedback_availability, FeedbackAvailability::Unavailable);
+}
+
+#[test]
+fn unresolved_stage1_window_is_tracked_separately_from_verified_zero() {
+    let base = now();
+    let samples = vec![WorkerSample {
+        frame_id: FrameId(1),
+        sample_time_s: 0.120,
+        translation_x_bits: 42.0f32.to_bits(),
+    }];
+
+    // Missing start_s / end_s / evicted_after (e.g., no subsequent drawn frame after sleeping).
+    let missing_clock = StallTrialWindow {
+        start: at_us(base, 100_000),
+        nominal_duration: Duration::from_millis(50),
+        actual_callback: Duration::from_millis(50),
+        start_s: None,
+        end_s: None,
+        evicted_before: 1,
+        evicted_after: None,
+    };
+    let s_missing = analyze_stall_trial(&missing_clock, &samples, &[], &HashMap::new());
+    assert!(s_missing.unresolved_stage1);
+    assert_eq!(s_missing.worker_samples, 0);
+    assert_eq!(s_missing.worker_distinct_x, 0);
+    assert_eq!(s_missing.worker_evictions, 0);
+
+    // Missing post-window eviction readout or degenerate/non-finite bounds also stay unresolved.
+    let missing_after = StallTrialWindow {
+        start_s: Some(0.100),
+        end_s: Some(0.150),
+        evicted_after: None,
+        ..missing_clock
+    };
+    assert!(analyze_stall_trial(&missing_after, &samples, &[], &HashMap::new()).unresolved_stage1);
+    let empty_bounds = StallTrialWindow {
+        start_s: Some(0.150),
+        end_s: Some(0.150),
+        evicted_after: Some(1),
+        ..missing_clock
+    };
+    assert!(analyze_stall_trial(&empty_bounds, &samples, &[], &HashMap::new()).unresolved_stage1);
+    let nan_bounds = StallTrialWindow {
+        start_s: Some(f64::NAN),
+        end_s: Some(0.150),
+        evicted_after: Some(1),
+        ..missing_clock
+    };
+    assert!(analyze_stall_trial(&nan_bounds, &samples, &[], &HashMap::new()).unresolved_stage1);
+
+    // Verified zero: resolved window outside sample timestamps has unresolved_stage1 == false.
+    let verified_zero = StallTrialWindow {
+        start_s: Some(0.200),
+        end_s: Some(0.250),
+        evicted_before: 1,
+        evicted_after: Some(1),
+        ..missing_clock
+    };
+    let s_zero = analyze_stall_trial(&verified_zero, &samples, &[], &HashMap::new());
+    assert!(!s_zero.unresolved_stage1);
+    assert_eq!(s_zero.worker_samples, 0);
+
+    // Resolved non-zero trial paired with unresolved trials in summarize_arm.
+    let resolved_hit = StallTrialWindow {
+        start_s: Some(0.100),
+        end_s: Some(0.150),
+        evicted_before: 1,
+        evicted_after: Some(3),
+        ..missing_clock
+    };
+    let s_hit = analyze_stall_trial(&resolved_hit, &samples, &[], &HashMap::new());
+    assert!(!s_hit.unresolved_stage1);
+    assert_eq!(s_hit.worker_samples, 1);
+    assert_eq!(s_hit.worker_evictions, 2);
+
+    let mixed_arm = summarize_arm(&[s_missing, s_zero, s_hit]);
+    assert_eq!(mixed_arm.trials, 3);
+    assert_eq!(mixed_arm.unresolved_stage1, 1);
+    assert_eq!(mixed_arm.resolved_stage1_trials(), 2);
+    assert_eq!(mixed_arm.total_worker_samples, 1);
+    assert_eq!(mixed_arm.total_worker_distinct_x, 1);
+    assert_eq!(mixed_arm.total_worker_evictions, 2);
+
+    let all_unresolved = summarize_arm(&[s_missing]);
+    assert_eq!(all_unresolved.trials, 1);
+    assert_eq!(all_unresolved.unresolved_stage1, 1);
+    assert_eq!(all_unresolved.resolved_stage1_trials(), 0);
 }

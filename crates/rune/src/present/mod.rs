@@ -8,15 +8,13 @@
 
 mod scroll_chrome;
 
-#[cfg(test)]
-mod blocker_regression_tests;
-#[cfg(test)]
-mod host_wiring_tests;
-#[cfg(test)]
-mod idle_fast_paths_tests;
-#[cfg(test)]
-mod pose_gpu_tests;
+#[cfg(test)] mod blocker_regression_tests;
+#[cfg(test)] mod host_wiring_tests;
+#[cfg(test)] mod idle_fast_paths_tests;
+#[cfg(test)] mod pose_gpu_tests;
+#[cfg(test)] mod stall_check_tests;
 
+pub use rune_present::ArmSummary;
 pub use rune_present::ArmedPoseLayer;
 pub use rune_present::ArmedScrollChrome;
 pub use rune_present::CapturedGesture;
@@ -33,9 +31,11 @@ pub use rune_present::DEFAULT_MAX_IN_FLIGHT_GPU_FRAMES;
 pub use rune_present::DamageReason;
 pub use rune_present::DamageRect;
 pub use rune_present::DeviceGeneration;
+pub use rune_present::EncodedAttempt;
 pub use rune_present::EvaluatedScrollChrome;
 pub use rune_present::FallbackReason;
 pub use rune_present::FallbackRejection;
+pub use rune_present::FeedbackAvailability;
 pub use rune_present::FenceTracker;
 pub use rune_present::FrameId;
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,6 +82,7 @@ pub use rune_present::PrefetchHint;
 pub use rune_present::PresentCadenceStats;
 pub use rune_present::PresentEffect;
 pub use rune_present::PresentEvent;
+pub use rune_present::PresentFeedback;
 pub use rune_present::PresentRect;
 pub use rune_present::PresentState;
 pub use rune_present::PresentedFrame;
@@ -105,6 +106,7 @@ pub use rune_present::ScrollReport;
 pub use rune_present::ScrollThresholdBounds;
 pub use rune_present::SnapPolicy;
 pub use rune_present::SnapshotReason;
+pub use rune_present::StallTrialWindow;
 pub use rune_present::StructuralOp;
 #[cfg(not(target_arch = "wasm32"))]
 pub use rune_present::SubmitError;
@@ -117,27 +119,25 @@ pub use rune_present::ThreadedPacing;
 #[cfg(not(target_arch = "wasm32"))]
 pub use rune_present::ThreadedPresenter;
 pub use rune_present::TimestampKind;
+pub use rune_present::TrialStageSummary;
 pub use rune_present::VerticalNativeChromeSpec;
 pub use rune_present::VirtualWindowCertificate;
+pub use rune_present::WorkerSample;
+pub use rune_present::analyze_stall_trial;
 pub use rune_present::append_sampled_layer_instances;
-pub(crate) use rune_present::bridge::CapturedLayer;
-pub(crate) use rune_present::bridge::FallbackPose;
-pub(crate) use rune_present::bridge::OpenRetainedCapture;
-pub(crate) use rune_present::bridge::PresentBridge;
+pub(crate) use rune_present::bridge::{CapturedLayer, FallbackPose, OpenRetainedCapture, PresentBridge};
 pub(crate) use rune_present::composite::intersect_instance_clip;
 pub use rune_present::composite_isolated_premul;
 pub use rune_present::compute_pose_projection;
 pub use rune_present::compute_pose_projection_from_base;
-pub(crate) use rune_present::content::MAX_OVERLAY_OCCLUDERS;
-pub(crate) use rune_present::content::glyph_pages_mask;
-pub(crate) use rune_present::content::hash_retained_content;
-pub(crate) use rune_present::content::instances_bytes_eq;
+pub(crate) use rune_present::content::{MAX_OVERLAY_OCCLUDERS, glyph_pages_mask, hash_retained_content, instances_bytes_eq};
 pub use rune_present::normalize_outer_clip_checked;
 pub use rune_present::outer_clip_to_integer_scissor;
 pub use rune_present::sample_translation_px;
 pub use rune_present::slice_has_layers_or_effects;
 pub use rune_present::step_pose_fast_path;
 pub use rune_present::step_present;
+pub use rune_present::summarize_arm;
 
 #[doc(hidden)]
 pub use scroll_chrome::ScrollChromeDriver;
@@ -163,16 +163,3 @@ impl crate::El {
         self
     }
 }
-
-#[cfg(test)]
-mod stall_check_tests;
-
-pub use rune_present::ArmSummary;
-pub use rune_present::EncodedAttempt;
-pub use rune_present::FeedbackAvailability;
-pub use rune_present::PresentFeedback;
-pub use rune_present::StallTrialWindow;
-pub use rune_present::TrialStageSummary;
-pub use rune_present::WorkerSample;
-pub use rune_present::analyze_stall_trial;
-pub use rune_present::summarize_arm;

@@ -22,14 +22,17 @@ pub struct StallTrialWindow {
     pub nominal_duration: Duration,
     /// Actual elapsed duration of the second UI callback, reported separately from `nominal_duration`.
     pub actual_callback: Duration,
-    /// Presenter-clock seconds corresponding to `start` (inclusive lower bound for Stage 1).
-    pub start_s: f64,
-    /// Presenter-clock seconds corresponding to `start + nominal_duration` (exclusive upper bound).
-    pub end_s: f64,
-    /// Cumulative worker frames evicted from the bounded history ring before `start`.
+    /// Presenter-clock seconds corresponding to `start` (inclusive lower bound for Stage 1),
+    /// or `None` when no post-window frame resolved the presenter clock for this trial.
+    pub start_s: Option<f64>,
+    /// Presenter-clock seconds corresponding to `start + nominal_duration` (exclusive upper
+    /// bound for Stage 1), or `None` when unresolved.
+    pub end_s: Option<f64>,
+    /// Cumulative unharvested worker frames evicted from the bounded history ring before `start`.
     pub evicted_before: u64,
-    /// Cumulative worker frames evicted from the bounded history ring after the trial window.
-    pub evicted_after: u64,
+    /// Cumulative unharvested worker frames evicted after `end`, or `None` when no post-window
+    /// readout occurred.
+    pub evicted_after: Option<u64>,
 }
 
 impl StallTrialWindow {
@@ -100,11 +103,14 @@ pub struct TrialStageSummary {
     pub nominal_window_ms: f64,
     /// Actual elapsed duration of the second UI callback in milliseconds.
     pub actual_callback_ms: f64,
-    /// Stage 1: worker samples with `start_s <= sample_time_s < end_s`.
+    /// Stage 1: `true` when `[start_s, end_s)` or post-window eviction readout was never resolved
+    /// (or bounds were non-finite/empty), so Stage 1 worker counts are `n/a` rather than `0`.
+    pub unresolved_stage1: bool,
+    /// Stage 1: worker samples with `start_s <= sample_time_s < end_s` (`0` when unresolved).
     pub worker_samples: u64,
-    /// Stage 1: count of distinct `translation_x_bits` among matching worker samples.
+    /// Stage 1: count of distinct `translation_x_bits` among matching worker samples (`0` when unresolved).
     pub worker_distinct_x: u64,
-    /// Stage 1: worker frames evicted from the bounded history ring across this trial.
+    /// Stage 1: unharvested worker frames evicted from the bounded history ring across this trial.
     pub worker_evictions: u64,
     /// Stage 2: host `FrameOutcome::Drawn` attempts with `start <= at < end`.
     pub drawn: u64,
@@ -155,11 +161,13 @@ impl TrialStageSummary {
 pub struct ArmSummary {
     /// Number of trials summarized in this arm.
     pub trials: usize,
-    /// Sum of Stage 1 worker samples across trials.
+    /// Number of trials whose Stage 1 presenter-clock window was unresolved (`n/a`).
+    pub unresolved_stage1: usize,
+    /// Sum of Stage 1 worker samples across resolved trials.
     pub total_worker_samples: u64,
-    /// Sum of per-trial distinct `translation_x_bits` counts across trials.
+    /// Sum of per-trial distinct `translation_x_bits` counts across resolved trials.
     pub total_worker_distinct_x: u64,
-    /// Sum of Stage 1 ring-eviction deltas across trials.
+    /// Sum of Stage 1 ring-eviction deltas across resolved trials.
     pub total_worker_evictions: u64,
     /// Sum of Stage 2 `Drawn` attempts in `[start, end)` across trials.
     pub total_drawn: u64,
@@ -208,6 +216,12 @@ pub struct ArmSummary {
 }
 
 impl ArmSummary {
+    /// Number of trials with resolved Stage 1 measurements (`trials - unresolved_stage1`).
+    #[inline]
+    pub const fn resolved_stage1_trials(&self) -> usize {
+        self.trials.saturating_sub(self.unresolved_stage1)
+    }
+
     /// Total Stage 2 `Skipped` attempts across all skip reasons and trials.
     #[inline]
     pub const fn total_skipped(&self) -> u64 {
@@ -229,20 +243,31 @@ pub fn analyze_stall_trial(
     let start = window.start;
     let end = window.end();
 
+    let resolved_stage1 = match (window.start_s, window.end_s, window.evicted_after) {
+        (Some(start_s), Some(end_s), Some(evicted_after))
+            if start_s.is_finite() && end_s.is_finite() && end_s > start_s =>
+        {
+            Some((start_s, end_s, evicted_after))
+        }
+        _ => None,
+    };
+    let unresolved_stage1 = resolved_stage1.is_none();
+
     let mut worker_count = 0u64;
     let mut xs: Vec<u32> = Vec::new();
-    if window.start_s.is_finite() && window.end_s.is_finite() && window.end_s > window.start_s {
+    let mut worker_evictions = 0u64;
+    if let Some((start_s, end_s, evicted_after)) = resolved_stage1 {
         for sample in worker_samples {
-            if sample.sample_time_s >= window.start_s && sample.sample_time_s < window.end_s {
+            if sample.sample_time_s >= start_s && sample.sample_time_s < end_s {
                 worker_count = worker_count.saturating_add(1);
                 xs.push(sample.translation_x_bits);
             }
         }
+        worker_evictions = evicted_after.saturating_sub(window.evicted_before);
     }
     xs.sort_unstable();
     xs.dedup();
     let worker_distinct_x = xs.len() as u64;
-    let worker_evictions = window.evicted_after.saturating_sub(window.evicted_before);
 
     let mut drawn = 0u64;
     let mut unchanged = 0u64;
@@ -356,6 +381,7 @@ pub fn analyze_stall_trial(
     TrialStageSummary {
         nominal_window_ms: window.nominal_duration.as_secs_f64() * 1000.0,
         actual_callback_ms: window.actual_callback_ms(),
+        unresolved_stage1,
         worker_samples: worker_count,
         worker_distinct_x,
         worker_evictions,
@@ -394,6 +420,7 @@ fn median_and_range(mut values: Vec<f64>) -> (Option<f64>, Option<(f64, f64)>, u
 /// Aggregates a slice of per-trial summaries into exact sorted medians (`f64::total_cmp`),
 /// `[min, max]` ranges, totals, and a clean-trial gap median excluding unknown intermediates.
 pub fn summarize_arm(trials: &[TrialStageSummary]) -> ArmSummary {
+    let mut unresolved_stage1 = 0usize;
     let mut total_worker_samples = 0u64;
     let mut total_worker_distinct_x = 0u64;
     let mut total_worker_evictions = 0u64;
@@ -417,9 +444,13 @@ pub fn summarize_arm(trials: &[TrialStageSummary]) -> ArmSummary {
     let mut fresh = Vec::with_capacity(trials.len());
 
     for t in trials {
-        total_worker_samples = total_worker_samples.saturating_add(t.worker_samples);
-        total_worker_distinct_x = total_worker_distinct_x.saturating_add(t.worker_distinct_x);
-        total_worker_evictions = total_worker_evictions.saturating_add(t.worker_evictions);
+        if t.unresolved_stage1 {
+            unresolved_stage1 += 1;
+        } else {
+            total_worker_samples = total_worker_samples.saturating_add(t.worker_samples);
+            total_worker_distinct_x = total_worker_distinct_x.saturating_add(t.worker_distinct_x);
+            total_worker_evictions = total_worker_evictions.saturating_add(t.worker_evictions);
+        }
         total_drawn = total_drawn.saturating_add(t.drawn);
         drawn_range = Some(match drawn_range {
             Some((lo, hi)) => (lo.min(t.drawn), hi.max(t.drawn)),
@@ -461,6 +492,7 @@ pub fn summarize_arm(trials: &[TrialStageSummary]) -> ArmSummary {
 
     ArmSummary {
         trials: trials.len(),
+        unresolved_stage1,
         total_worker_samples,
         total_worker_distinct_x,
         total_worker_evictions,

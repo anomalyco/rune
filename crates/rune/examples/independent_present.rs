@@ -469,6 +469,7 @@ fn app_spec() -> AppSpec<DemoState> {
 #[cfg(not(target_arch = "wasm32"))]
 mod stall_check {
     use std::collections::{HashMap, HashSet};
+    use std::process::ExitCode;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
     use std::time::Duration;
@@ -484,6 +485,8 @@ mod stall_check {
 
     const ABBA_BLOCK: [bool; 4] = [false, true, true, false];
     const ABBA_BLOCKS: usize = 3;
+    const EXPECTED_TRIALS: usize = ABBA_BLOCKS * ABBA_BLOCK.len();
+    const EXPECTED_PER_ARM: usize = EXPECTED_TRIALS / 2;
     const TRACKED_LAYER: RetainedLayerId = RetainedLayerId(1);
     fn ms(n: u64) -> Duration { Duration::from_millis(n) }
 
@@ -506,6 +509,7 @@ mod stall_check {
         drawn_total: u64,
         pending: HashSet<u64>,
         last_fid: u64,
+        last_submitted: u64,
         evictions: u64,
         samples: Vec<WorkerSample>,
         attempts: Vec<EncodedAttempt>,
@@ -524,27 +528,53 @@ mod stall_check {
                 self.back_x = Some(rect[0]);
                 if let Some(x0) = self.flip_x && (rect[0] - x0).abs() > 0.01 { self.moved = true; }
             }
-            if let Some(latest) = rt.present_latest_frame() && latest.frame_id.0 > self.last_fid {
-                let top = latest.frame_id.0;
-                for raw in (self.last_fid + 1)..=top {
-                    let frame = if raw == top { Some(Arc::clone(&latest)) } else { rt.present_frame(FrameId(raw)) };
-                    if let Some(f) = frame {
-                        if let Some(l) = f.layer(TRACKED_LAYER) {
-                            let x = if l.translation.x == 0.0 { 0.0 } else { l.translation.x };
-                            self.samples.push(WorkerSample { frame_id: f.frame_id, sample_time_s: f.timing.sample_time_s, translation_x_bits: x.to_bits() });
-                        }
-                    } else {
-                        self.evictions = self.evictions.saturating_add(1);
-                    }
-                }
-                self.last_fid = top;
+            let stats_submitted = rt.present_stats().map(|st| st.submitted_frames);
+            let latest = rt.present_latest_frame();
+            if let Some(sub) = stats_submitted && sub < self.last_submitted {
+                self.last_submitted = 0;
+                self.last_fid = 0;
             }
+            let (mut harvested, mut missing_ids) = (0u64, 0u64);
+            let has_latest = latest.is_some();
+            if let Some(latest) = latest {
+                let top = latest.frame_id.0;
+                if top < self.last_fid {
+                    self.last_fid = 0;
+                    self.last_submitted = 0;
+                }
+                if top > self.last_fid {
+                    for raw in (self.last_fid + 1)..=top {
+                        let frame = if raw == top { Some(Arc::clone(&latest)) } else { rt.present_frame(FrameId(raw)) };
+                        if let Some(f) = frame {
+                            harvested = harvested.saturating_add(1);
+                            if let Some(l) = f.layer(TRACKED_LAYER) {
+                                let x = if l.translation.x == 0.0 { 0.0 } else { l.translation.x };
+                                self.samples.push(WorkerSample { frame_id: f.frame_id, sample_time_s: f.timing.sample_time_s, translation_x_bits: x.to_bits() });
+                            }
+                        } else {
+                            missing_ids = missing_ids.saturating_add(1);
+                        }
+                    }
+                    self.last_fid = top;
+                }
+            }
+            let submitted_delta = stats_submitted.map_or(0, |sub| sub.saturating_sub(self.last_submitted));
+            let evicted_now = missing_ids.max(submitted_delta.saturating_sub(harvested));
+            self.evictions = self.evictions.saturating_add(evicted_now);
+            if !has_latest && evicted_now > 0 {
+                self.last_fid = self.last_fid.saturating_add(evicted_now);
+            }
+            let advanced = self.last_submitted.saturating_add(harvested).saturating_add(evicted_now);
+            self.last_submitted = stats_submitted.map_or(advanced, |sub| advanced.max(sub));
+
             let now = rune::time::now();
             for t in &mut self.trials {
-                if t.window_s.is_none() && let (Some(a), Some(b)) = (rt.present_secs_for_instant(t.start), rt.present_secs_for_instant(t.end)) {
-                    t.window_s = Some((a, b));
+                if now >= t.end {
+                    if t.window_s.is_none() && let (Some(a), Some(b)) = (rt.present_secs_for_instant(t.start), rt.present_secs_for_instant(t.end)) {
+                        t.window_s = Some((a, b));
+                    }
+                    if t.ev_after.is_none() && t.window_s.is_some() { t.ev_after = Some(self.evictions); }
                 }
-                if t.ev_after.is_none() && now >= t.end { t.ev_after = Some(self.evictions); }
             }
         }
     }
@@ -587,7 +617,7 @@ mod stall_check {
             return;
         }
         std::thread::sleep(ms(1_800));
-        for block_ui in ABBA_BLOCK.into_iter().cycle().take(ABBA_BLOCKS * ABBA_BLOCK.len()) {
+        for block_ui in ABBA_BLOCK.into_iter().cycle().take(EXPECTED_TRIALS) {
             let (tx, rx) = mpsc::channel();
             let rf = Arc::clone(&rec);
             h.update(move |s, _| {
@@ -626,9 +656,7 @@ mod stall_check {
                 let g = lock(&rec);
                 g.any_fb && g.pending.is_empty()
             };
-            if done {
-                break;
-            }
+            if done { break; }
             std::thread::sleep(ms(10));
             h.wake();
         }
@@ -640,10 +668,17 @@ mod stall_check {
 
     fn print_arm(label: &str, a: &ArmSummary, moved: usize) {
         let dr = a.drawn_range.map_or_else(|| "n/a".to_owned(), |(lo, hi)| format!("[{lo}..{hi}]"));
+        let resolved_s1 = a.resolved_stage1_trials();
+        let s1 = if resolved_s1 == 0 {
+            format!("n/a (unresolved={}/{})", a.unresolved_stage1, a.trials)
+        } else if a.unresolved_stage1 > 0 {
+            format!("w={} x={} ev={} ({}/{} resolved, {} unresolved)", a.total_worker_samples, a.total_worker_distinct_x, a.total_worker_evictions, resolved_s1, a.trials, a.unresolved_stage1)
+        } else {
+            format!("w={} x={} ev={}", a.total_worker_samples, a.total_worker_distinct_x, a.total_worker_evictions)
+        };
         println!(
-            "{label}: trials={} moved={moved}/{} cb={} {} | s1 w={} x={} ev={} | s2 d={} {dr}/trial u={} sk={}(t={},c={},s={},o={})",
+            "{label}: trials={} moved={moved}/{} cb={} {} | s1 {s1} | s2 d={} {dr}/trial u={} sk={}(t={},c={},s={},o={})",
             a.trials, a.trials, fmt_ms(a.actual_callback_ms_median), fmt_rng(a.actual_callback_ms_range),
-            a.total_worker_samples, a.total_worker_distinct_x, a.total_worker_evictions,
             a.total_drawn, a.total_unchanged, a.total_skipped(),
             a.total_skipped_timeout, a.total_skipped_covered, a.total_skipped_surface, a.total_skipped_other,
         );
@@ -662,7 +697,7 @@ mod stall_check {
         }
     }
 
-    pub fn run() {
+    pub fn run() -> ExitCode {
         rune::orderly_exit();
         let rec = Arc::new(Mutex::new(Recorder::default()));
         let cv = Arc::new(Condvar::new());
@@ -675,14 +710,10 @@ mod stall_check {
             })
             .on_frame_encoded(move |f| {
                 let mut g = lock(&r1);
-                if g.refresh_hz.is_none() {
-                    g.refresh_hz = f.refresh_hz();
-                }
+                if g.refresh_hz.is_none() { g.refresh_hz = f.refresh_hz(); }
                 if f.outcome() == FrameOutcome::Drawn {
                     g.drawn_total = g.drawn_total.saturating_add(1);
-                    if !g.feedback.contains_key(&f.seq()) {
-                        g.pending.insert(f.seq());
-                    }
+                    if !g.feedback.contains_key(&f.seq()) { g.pending.insert(f.seq()); }
                 }
                 g.attempts.push(EncodedAttempt { seq: f.seq(), at: f.at(), outcome: f.outcome(), skipped: f.skipped() });
             })
@@ -700,47 +731,65 @@ mod stall_check {
         app.run();
         exited.store(true, Ordering::Release);
         cv.notify_all();
-        if let Err(err) = helper.join() {
-            eprintln!("stall-check: helper thread panicked: {err:?}");
-        }
+        let helper_panicked = match helper.join() {
+            Ok(()) => false,
+            Err(err) => {
+                eprintln!("stall-check: helper thread panicked: {err:?}");
+                true
+            }
+        };
         if let Some(err) = handle.window_error() {
             eprintln!("stall-check: window error: {err}");
-            return;
+            return ExitCode::FAILURE;
         }
         let g = lock(&rec);
-        if !g.ready || g.trials.is_empty() {
-            eprintln!("stall-check: incomplete run (ready={}, trials={})", g.ready, g.trials.len());
-            return;
-        }
         let hz = g.refresh_hz.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.2}Hz"));
         let fb_tag = if g.any_fb { "available" } else { "n/a" };
-        println!("stall-check (50ms): trials={} ({}xABBA) threaded={} refresh={hz} drawn={} fb={fb_tag}", g.trials.len(), ABBA_BLOCKS, g.threaded, g.drawn_total);
+        let helper_n = g.trials.iter().filter(|t| !t.block_ui).count();
+        let ui_n = g.trials.len().saturating_sub(helper_n);
+        let complete = g.ready && !helper_panicked && g.trials.len() == EXPECTED_TRIALS && helper_n == EXPECTED_PER_ARM && ui_n == EXPECTED_PER_ARM;
+        if complete {
+            println!("stall-check (50ms): trials={} ({}xABBA) threaded={} refresh={hz} drawn={} fb={fb_tag}", g.trials.len(), ABBA_BLOCKS, g.threaded, g.drawn_total);
+        } else {
+            eprintln!("stall-check: INCOMPLETE RUN ({}/{} trials; helper={}/{}, ui={}/{}, ready={}) threaded={} refresh={hz} drawn={} fb={fb_tag}", g.trials.len(), EXPECTED_TRIALS, helper_n, EXPECTED_PER_ARM, ui_n, EXPECTED_PER_ARM, g.ready, g.threaded, g.drawn_total);
+        }
         let (mut ctrl, mut stall, mut cm, mut sm) = (Vec::new(), Vec::new(), 0, 0);
         for (i, t) in g.trials.iter().enumerate() {
-            let (start_s, end_s) = t.window_s.unwrap_or((0.0, 0.0));
+            let (start_s, end_s) = match t.window_s { Some((a, b)) => (Some(a), Some(b)), None => (None, None) };
             let win = StallTrialWindow {
                 start: t.start, nominal_duration: STALL_DURATION, actual_callback: t.actual_cb,
-                start_s, end_s, evicted_before: t.ev_before, evicted_after: t.ev_after.unwrap_or(g.evictions),
+                start_s, end_s, evicted_before: t.ev_before, evicted_after: t.ev_after,
             };
             let s = analyze_stall_trial(&win, &g.samples, &g.attempts, &g.feedback);
             let tag = if t.block_ui { "ui-sleep" } else { "helper  " };
+            let s1 = if s.unresolved_stage1 { "n/a".to_owned() } else { format!("w={} x={} ev={}", s.worker_samples, s.worker_distinct_x, s.worker_evictions) };
             let unk = if s.has_unknown_between_positives { "*" } else { "" };
             let s3 = if s.feedback_availability == FeedbackAvailability::Unavailable {
                 "n/a".to_owned()
             } else {
                 format!("pre={} post={} none={} unrep={} gap={}{unk} fresh={}", s.pre_entry_positive_presents, s.post_entry_positive_presents, s.drawn_none_reported, s.drawn_unreported, fmt_ms(s.largest_positive_gap_ms), fmt_ms(s.first_fresh_present_ms))
             };
-            println!("  #{:02} [{tag}] moved={} cb={:.2}ms | s1 w={} x={} ev={} | s2 d={} u={} sk={} | s3 {s3}", i + 1, t.moved, s.actual_callback_ms, s.worker_samples, s.worker_distinct_x, s.worker_evictions, s.drawn, s.unchanged, s.skipped_total());
+            println!("  #{:02} [{tag}] moved={} cb={:.2}ms | s1 {s1} | s2 d={} u={} sk={} | s3 {s3}", i + 1, t.moved, s.actual_callback_ms, s.drawn, s.unchanged, s.skipped_total());
             if t.block_ui { sm += usize::from(t.moved); stall.push(s); } else { cm += usize::from(t.moved); ctrl.push(s); }
+        }
+        if !complete {
+            return ExitCode::FAILURE;
         }
         print_arm("helper-sleep", &summarize_arm(&ctrl), cm);
         print_arm("ui-sleep    ", &summarize_arm(&stall), sm);
+        ExitCode::SUCCESS
     }
 }
 
-fn main() {
-    if std::env::args().any(|a| a == "--summary") { return run_summary(); }
+fn main() -> std::process::ExitCode {
+    if std::env::args().any(|a| a == "--summary") {
+        run_summary();
+        return std::process::ExitCode::SUCCESS;
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    if std::env::args().any(|a| a == "--stall-check") { return stall_check::run(); }
+    if std::env::args().any(|a| a == "--stall-check") {
+        return stall_check::run();
+    }
     App::new(app_spec()).run();
+    std::process::ExitCode::SUCCESS
 }
