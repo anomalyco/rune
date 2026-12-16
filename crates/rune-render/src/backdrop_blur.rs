@@ -390,11 +390,7 @@ impl BackdropBlur {
 
     /// Estimated retained Rust-heap capacity of CPU-side vectors on this `BackdropBlur`.
     pub fn cpu_heap_bytes(&self) -> usize {
-        let filter_bytes = self.filter.as_ref().map_or(0, |f| {
-            f.composites.capacity()
-                * std::mem::size_of::<(rune_gpu::TextureFormat, filter::FilterPipelines)>()
-                + f.scratch.capacity()
-        });
+        let filter_bytes = self.filter.as_ref().map_or(0, filter::BackdropFilterGpu::cpu_heap_bytes);
         self.warmed.composites.capacity()
             * std::mem::size_of::<(rune_gpu::TextureFormat, crate::pipelines::cache::BackdropCompositePipelines)>()
             + self.first.capacity() * std::mem::size_of::<(rune_gpu::TextureFormat, rune_gpu::BindGroup)>()

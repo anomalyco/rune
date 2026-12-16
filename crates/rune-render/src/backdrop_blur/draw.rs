@@ -111,6 +111,9 @@ impl Renderer {
             });
         if !any {
             if let Some(blur) = &mut self.backdrop_blur {
+                if unsubmitted_flush || blur_pyramid_in_flight(blur) {
+                    blur.white_uploaded = false;
+                }
                 if blur.pyramid.is_some()
                     && blur.pyramid_retention.step(pass::BackdropRetentionEvent::Unused)
                         == pass::BackdropRetentionEffect::Release
@@ -152,7 +155,8 @@ impl Renderer {
         }
         let staging = self.uploads.staging(device, queue);
         let layer_fmt = self.layer_format();
-        if self.backdrop_blur.is_none() {
+        let created_blur = self.backdrop_blur.is_none();
+        if created_blur {
             let mut blur = match self.harvest_warmed_backdrop_blur() {
                 Some(warmed) if warmed.format == layer_fmt => BackdropBlur::from_warmed(device, warmed),
                 _ => BackdropBlur::new(device, &self.bind_layout, self.uber_key, layer_fmt),
@@ -185,7 +189,9 @@ impl Renderer {
         let Some(blur) = &mut self.backdrop_blur else { return };
         blur.prev_unsubmitted_flush = unsubmitted_flush;
         blur.prepared_prefix_sig = None;
-        if !blur.white_uploaded {
+        let prev_pyramid_size = blur.pyramid.as_ref().map(|p| p.size);
+        let rotate_in_flight = !created_blur && (unsubmitted_flush || blur_pyramid_in_flight(blur));
+        if !blur.white_uploaded || rotate_in_flight {
             staging.write_texture_rect(&blur.white, 0, 0, 1, 1, &[255, 255, 255, 255]);
             blur.white_uploaded = true;
         }
@@ -194,7 +200,11 @@ impl Renderer {
         // `layers` is a shared borrow for the whole pass, so one scan serves both composite sets.
         let any_layer_target = layers.targets.iter().any(Option::is_some);
         if any_layer_target { blur.ensure_composite(device, layer_fmt); }
-        let slots = blur.ensure_capacity(device, inputs.len(), &self.backdrops);
+        let slots = if rotate_in_flight {
+            recreate_uniforms_cold(blur, device, inputs.len(), &self.backdrops)
+        } else {
+            blur.ensure_capacity(device, inputs.len(), &self.backdrops)
+        };
         inputs.truncate(slots);
         if inputs.is_empty() {
             blur.inputs = inputs;
@@ -218,8 +228,8 @@ impl Renderer {
         }
         let cap = plan::pyramid_cap(need, max_dim);
         let _retention = blur.pyramid_retention.step(pass::BackdropRetentionEvent::Used);
-        if blur.pyramid.as_ref().is_some_and(|p| p.encode_sync.has_unsubmitted_readers()) {
-            let size = plan::pyramid_target_size(blur.pyramid.as_ref().map(|p| p.size), need, cap);
+        if rotate_in_flight {
+            let size = plan::pyramid_target_size(prev_pyramid_size, need, cap);
             blur.rebuild_pyramid_cold(device, size);
         } else {
             blur.ensure_pyramid(device, need, cap);
@@ -251,7 +261,11 @@ impl Renderer {
         blur.levels.clear();
         blur.levels.resize(inputs.len() * SLOTS * SLOT as usize, 0);
         let pending_filters = &layers.pending_backdrop_filters;
-        let mut filtered: Vec<(usize, BackdropCompositeUniform)> = Vec::new();
+        let mut filtered = blur
+            .filter
+            .as_mut()
+            .map_or_else(Vec::new, |f| std::mem::take(&mut f.pending_records));
+        filtered.clear();
         for (batch_idx, group) in groups.iter().enumerate() {
             let batched = group.members.len() > 1;
             for (&input_idx, &tile) in group.members.iter().zip(&group.tiles) {
@@ -288,11 +302,13 @@ impl Renderer {
             }
             blur.batches.push(Batch { end: blur.batch_members.len() as u32 });
         }
+        let filter_existed = blur.filter.is_some();
         if !filtered.is_empty() {
             let filter_gpu = blur.filter.get_or_insert_with(|| {
                 filter::BackdropFilterGpu::new(device, bind_layout, blur.warmed.uber_key)
             });
-            let cap = filter_gpu.ensure_capacity(device, filtered.len());
+            let force_recreate = (rotate_in_flight && filter_existed) || filter_gpu.rotate_pending;
+            let cap = filter_gpu.ensure_capacity_or_recreate(device, filtered.len(), force_recreate);
             filtered.truncate(cap);
             filter_gpu.ensure_composite(device, main_format);
             for (format, _) in extra { filter_gpu.ensure_composite(device, *format); }
@@ -302,7 +318,7 @@ impl Renderer {
             }
             filter_gpu.scratch.clear();
             filter_gpu.scratch.resize(filtered.len() * SLOT as usize, 0);
-            for (slot_idx, (rec_idx, uniform)) in filtered.into_iter().enumerate() {
+            for (slot_idx, (rec_idx, uniform)) in filtered.drain(..).enumerate() {
                 let rec = &mut blur.records[rec_idx];
                 rec.filter_slot = Some(slot_idx);
                 rec.filter_preserves_alpha = uniform.preserves_alpha();
@@ -311,6 +327,13 @@ impl Renderer {
                     .copy_from_slice(bytemuck::bytes_of(&uniform));
             }
             staging.write_buffer(&filter_gpu.uniforms, 0, &filter_gpu.scratch);
+        } else if rotate_in_flight
+            && let Some(filter_gpu) = &mut blur.filter
+        {
+            filter_gpu.rotate_pending = true;
+        }
+        if let Some(filter_gpu) = &mut blur.filter {
+            filter_gpu.pending_records = filtered;
         }
         blur.inputs = inputs;
         blur.surface_positions = surface_positions;
@@ -397,19 +420,20 @@ impl Renderer {
             return;
         };
         let (origin, size) = self.target_frame(target);
-        let (r, c) = (instance.rect, instance.clip);
-        let (rx0, ry0) = (r[0].max(c[0]), r[1].max(c[1]));
-        let (rx1, ry1) = ((r[0] + r[2]).min(c[2]), (r[1] + r[3]).min(c[3]));
-        if !(rx1 > rx0 && ry1 > ry0) { return; }
-        let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
-        let (mut x0, mut y0) = (edge(rx0.floor(), origin[0], size[0]), edge(ry0.floor(), origin[1], size[1]));
-        let (mut x1, mut y1) = (edge(rx1.ceil(), origin[0], size[0]), edge(ry1.ceil(), origin[1], size[1]));
-        if x1 <= x0 || y1 <= y0 { return; }
-        let scope = pass.scissor();
-        for [sx, sy, sw, sh] in [scope, pass.bound()].into_iter().flatten() {
-            (x0, y0, x1, y1) = (x0.max(sx), y0.max(sy), x1.min(sx + sw), y1.min(sy + sh));
+        let pass_size = active_pass_size(pass, size);
+        if pass_size[0] == 0 || pass_size[1] == 0 {
+            return;
         }
-        if x1 <= x0 || y1 <= y0 { return; }
+        let Some(([sx, sy, sw, sh], restore_scope)) = clamp_blur_scissor(
+            instance.rect,
+            instance.clip,
+            origin,
+            pass_size,
+            pass.scissor(),
+            pass.bound(),
+        ) else {
+            return;
+        };
         let mut reuse_cached = false;
         if let Some(epoch) = pass.cached_blur_epoch() {
             let residency = if pass.is_owned() {
@@ -440,6 +464,11 @@ impl Renderer {
                 None
             };
             let ctx = self.live_descriptor_ctx();
+            // `split_raw` re-opens with `owned.scissor` before our clamped restore runs;
+            // clamp the stored scope first so the re-opened pass stays inside `pass_size`.
+            if let ActivePass::Owned(owned) = &mut *pass {
+                owned.scissor = restore_scope;
+            }
             let mut encoded = false;
             if pass
                 .split_raw(
@@ -503,7 +532,7 @@ impl Renderer {
             None => &self.bind_group,
         };
         let offset = [((record.slot * SLOTS) as u64 * SLOT) as u32];
-        pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+        pass.set_scissor_rect(sx, sy, sw, sh);
         pass.set_bind_group(0, bind, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
         if let Some(fslot) = record.filter_slot {
@@ -511,21 +540,21 @@ impl Renderer {
                 if crate::gpu_log_enabled() {
                     log_draw_filter_fallback("missing filter gpu state", at, format, target.is_some(), fslot);
                 }
-                pass.set_scissor(scope, size);
+                pass.set_scissor(restore_scope, pass_size);
                 return;
             };
             let Some((_, fcomp)) = filter_gpu.composites.iter().find(|(f, _)| *f == format) else {
                 if crate::gpu_log_enabled() {
                     log_draw_filter_fallback("missing filter composite pipeline", at, format, target.is_some(), fslot);
                 }
-                pass.set_scissor(scope, size);
+                pass.set_scissor(restore_scope, pass_size);
                 return;
             };
             let Some(fresult) = &filter_gpu.result else {
                 if crate::gpu_log_enabled() {
                     log_draw_filter_fallback("missing filter result bind", at, format, target.is_some(), fslot);
                 }
-                pass.set_scissor(scope, size);
+                pass.set_scissor(restore_scope, pass_size);
                 return;
             };
             let foffset = [(fslot as u64 * SLOT) as u32];
@@ -557,8 +586,99 @@ impl Renderer {
             pass.set_bind_group(1, &pyramid.result, &offset);
             pass.draw(0..4, at..at + 1);
         }
-        pass.set_scissor(scope, size);
+        pass.set_scissor(restore_scope, pass_size);
     }
+}
+
+#[inline]
+fn blur_pyramid_in_flight(blur: &BackdropBlur) -> bool {
+    blur.pyramid.as_ref().is_some_and(|p| {
+        p.encode_sync.has_unsubmitted() || p.encode_sync.has_unsubmitted_readers()
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn recreate_uniforms_cold(
+    blur: &mut BackdropBlur,
+    device: &rune_gpu::Device,
+    count: usize,
+    backdrops: &[pass::Backdrop],
+) -> usize {
+    let target = plan::target_capacity(blur.capacity, count, device.limits().max_buffer_size);
+    if target == 0 {
+        blur.pyramid = None;
+        return 0;
+    }
+    let stride = SLOTS as u64 * SLOT;
+    blur.uniforms = device
+        .create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("backdrop blur levels"),
+            size: target as u64 * stride,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .into();
+    blur.capacity = target;
+    blur.pyramid = None;
+    if let Some(f) = &mut blur.filter {
+        f.result = None;
+        f.result_pyramid_gen = 0;
+    }
+    blur.first.clear();
+    for bd in backdrops {
+        blur.bind_backdrop(device, bd.format, &bd.view);
+    }
+    blur.capacity
+}
+
+#[inline]
+pub(super) fn active_pass_size(pass: &ActivePass<'_, '_>, size: [u32; 2]) -> [u32; 2] {
+    match pass {
+        ActivePass::Owned(owned) => {
+            let t = owned.view.texture();
+            [size[0].min(t.width()), size[1].min(t.height())]
+        }
+        ActivePass::Borrowed { .. } | ActivePass::Parked => size,
+    }
+}
+
+#[inline]
+pub(super) fn clamp_blur_scissor(
+    rect: [f32; 4],
+    clip: [f32; 4],
+    origin: [f32; 2],
+    pass_size: [u32; 2],
+    scope: Option<[u32; 4]>,
+    bound: Option<[u32; 4]>,
+) -> Option<([u32; 4], Option<[u32; 4]>)> {
+    if pass_size[0] == 0 || pass_size[1] == 0 {
+        return None;
+    }
+    let (rx0, ry0) = (rect[0].max(clip[0]), rect[1].max(clip[1]));
+    let (rx1, ry1) = ((rect[0] + rect[2]).min(clip[2]), (rect[1] + rect[3]).min(clip[3]));
+    if !(rx1 > rx0 && ry1 > ry0) {
+        return None;
+    }
+    let edge = |v: f32, o: f32, max: u32| ((v - o).clamp(0.0, max as f32) as u32).min(max);
+    let (mut x0, mut y0) = (edge(rx0.floor(), origin[0], pass_size[0]), edge(ry0.floor(), origin[1], pass_size[1]));
+    let (mut x1, mut y1) = (edge(rx1.ceil(), origin[0], pass_size[0]), edge(ry1.ceil(), origin[1], pass_size[1]));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    for [sx, sy, sw, sh] in [scope, bound].into_iter().flatten() {
+        (x0, y0, x1, y1) = (
+            x0.max(sx),
+            y0.max(sy),
+            x1.min(sx.saturating_add(sw)),
+            y1.min(sy.saturating_add(sh)),
+        );
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let restore_scope = scope.map(|s| pass::clamp_scissor(s, Some([0, 0, pass_size[0], pass_size[1]])));
+    Some(([x0, y0, x1 - x0, y1 - y0], restore_scope))
 }
 
 #[cold]
