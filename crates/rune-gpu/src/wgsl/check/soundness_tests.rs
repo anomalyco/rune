@@ -1,0 +1,323 @@
+//! Deterministic soundness and recursion-depth tests for the WGSL semantic validator.
+
+#![forbid(unsafe_code)]
+
+use std::fmt::Write as _;
+
+use super::validate_module;
+use crate::wgsl::ast::{BinOp, ConstDecl, Expr, FnDecl, Literal, Module, Stmt};
+use crate::wgsl::lexer::Span;
+use crate::wgsl::{WgslCapabilities, parse_and_validate};
+
+fn assert_invalid(label: &str, src: &str) {
+    assert!(parse_and_validate(src).is_err(), "{label}: expected validation error for:\n{src}");
+}
+
+#[test]
+fn deep_call_graph_validates_iteratively_without_stack_overflow() {
+    let mut src = String::from("fn f0() {}\n");
+    for i in 1..4000 {
+        writeln!(src, "fn f{i}() {{ f{}(); }}", i - 1).ok();
+    }
+    src.push_str("@compute @workgroup_size(1) fn main() { f3999(); }\n");
+    parse_and_validate(&src).expect("4,000-deep acyclic call chain must validate iteratively");
+
+    let mutual = "fn a() { b(); } fn b() { c(); } fn c() { a(); } @compute @workgroup_size(1) fn main() {}";
+    let err = parse_and_validate(mutual).expect_err("mutual recursion must be rejected");
+    assert!(err.message.contains("recursive function call involving"), "unexpected error: {err}");
+
+    let call_ep = "@compute @workgroup_size(1) fn ep() {} fn helper() { ep(); }";
+    let err = parse_and_validate(call_ep).expect_err("calling entry point must be rejected");
+    assert!(err.message.contains("entry point"), "unexpected error: {err}");
+}
+
+#[test]
+fn const_rejects_overflow_div_zero_globals_overrides_user_fns_and_locals() {
+    let div_zero = parse_and_validate("const C = 1i / 0i; @compute @workgroup_size(1) fn f() {}")
+        .expect_err("const division by zero must fail");
+    assert!(div_zero.span.is_some(), "const error should preserve source span: {div_zero}");
+
+    let bad_modules = [
+        ("mod zero", "const C = 1i % 0i;"),
+        ("i32 overflow", "const C = 2147483647i + 1i;"),
+        ("u32 underflow", "const C = 0u - 1u;"),
+        ("shift oob", "const C = 1u << 32u;"),
+        ("composite div zero", "const C = vec2<i32>(1i / 0i, 2i);"),
+        ("composite overflow", "const C = vec2<u32>(4294967295u + 1u, 0u);"),
+        ("const refs global", "var<private> g: i32 = 1i; const C = g;"),
+        ("const refs override", "override O: i32 = 1i; const C = O;"),
+        ("const calls user fn", "fn h() -> i32 { return 1i; } const C = h();"),
+        ("const calls derivative", "const C = dpdx(1.0);"),
+        ("local const refs let", "fn g() { let x = 1i; const C = x; }"),
+        ("local const refs var", "fn g() { var x = 1i; const C = x; }"),
+        ("local const refs param", "fn g(p: i32) { const C = p; }"),
+        ("local const shadowed by let", "const X = 1i; fn g() { let X = 2i; const C = X; }"),
+        ("local const refs override", "override O: i32 = 1i; fn g() { const C = O; }"),
+        ("local const calls user fn", "fn h() -> i32 { return 1i; } fn g() { const C = h(); }"),
+        ("local const div zero", "fn g() { const C = 1i / 0i; }"),
+        ("local const composite div zero", "fn g() { const C = vec2<i32>(1i / 0i, 2i); }"),
+        ("override refs global", "var<private> g: i32 = 1i; override O: i32 = g;"),
+        ("override calls user fn", "fn h() -> i32 { return 1i; } override O: i32 = h();"),
+        ("override div zero", "override O: i32 = 1i / 0i;"),
+        ("override type mismatch", "override O: u32 = 1.0;"),
+        ("private init refs global", "var<private> a: i32 = 1i; var<private> b: i32 = a;"),
+        ("private init calls user fn", "fn h() -> i32 { return 1i; } var<private> b: i32 = h();"),
+        ("private init type mismatch", "var<private> b: u32 = 1.0;"),
+        ("uniform init", "@group(0) @binding(0) var<uniform> u: u32 = 1u;"),
+        ("storage init", "@group(0) @binding(0) var<storage, read_write> s: u32 = 1u;"),
+        ("workgroup init", "var<workgroup> w: u32 = 1u;"),
+    ];
+    for (label, decls) in bad_modules {
+        assert_invalid(label, &format!("{decls}\n@compute @workgroup_size(1) fn main() {{}}"));
+    }
+
+    let ok = r#"
+const BASE: u32 = 4u;
+const HALF = sin(0.5);
+const V = vec2<f32>(cos(0.0), sqrt(4.0));
+const S = select(1i, 2i, true);
+override O1: u32 = BASE + 1u;
+override O2: u32 = O1 * 2u;
+var<private> p1: u32 = BASE;
+var<private> p2: u32 = O2;
+@compute @workgroup_size(1)
+fn main() {
+    const L = BASE + 2u;
+    const LV = vec2<u32>(L, 1u);
+    let _u = LV.x + p1 + p2 + u32(S);
+    let _f = HALF + V.x;
+}
+"#;
+    parse_and_validate(ok).expect("valid const, override, and private initializers must pass");
+}
+
+#[test]
+fn symmetric_abstract_literals_pass_while_ill_typed_ops_and_ctors_fail() {
+    let header = r#"
+const BASE = 2;
+struct Pair { a: f32, b: u32, }
+@group(0) @binding(0) var<storage, read> buf: array<u32>;
+@group(0) @binding(1) var<storage, read> fixed: array<u32, 4>;
+var<private> priv_arr: array<u32, 4>;
+"#;
+    let ok = format!(
+        r#"{header}
+@compute @workgroup_size(1)
+fn main() {{
+    let x: u32 = 3u;
+    let a: u32 = 1 + x;
+    let b: u32 = x + 1;
+    let c: u32 = BASE + x;
+    let d: u32 = x + BASE;
+    let f: f32 = 1 + 2.5;
+    let g: f32 = 2.5 + 1;
+    var q = vec3f(1.0);
+    q += 1;
+    let conv = vec2<f32>(vec2<u32>(1u, 2u));
+    let pack = vec4<f32>(vec2<f32>(1.0, 2.0), 3.0, 4.0);
+    let splat = vec3<f32>(1.0);
+    let zero_v = vec4<u32>();
+    let sh1: i32 = 1i << 2u;
+    let sh2: u32 = 1u << 2;
+    let sh3: u32 = x >> 1;
+    let b_and = (true & false) | (true == false);
+    let v_and = vec2<bool>(true, false) & vec2<bool>(false, true);
+    let arr1 = array<f32, 2>(1, 2.0);
+    let arr2 = array(1, 2.0);
+    let n = arrayLength(&buf);
+    let p = Pair(1, 2);
+    let pz = Pair();
+    let _keep = a + b + c + d + sh2 + sh3 + n + p.b + pz.b + zero_v.x + u32(sh1) + u32(b_and) + u32(any(v_and));
+    let _keep_f = f + g + q.x + conv.x + pack.w + splat.z + arr1[0u] + arr2[1u] + p.a;
+}}
+"#
+    );
+    parse_and_validate(&ok).expect("symmetric abstract literals and valid ops/ctors must pass");
+
+    let bad_stmts = [
+        ("neg u32", "let _x = -1u;"),
+        ("neg bool", "let _x = -true;"),
+        ("not i32", "let _x = !1i;"),
+        ("bitnot f32", "let _x = ~1.0;"),
+        ("bitnot bool", "let _x = ~true;"),
+        ("i32 + u32", "let _x = 1i + 1u;"),
+        ("i32 + float", "let _x = 1i + 1.0;"),
+        ("float + i32", "let _x = 1.0 + 1i;"),
+        ("u32 + float", "let _x = 1u + 1.0;"),
+        ("int && int", "let _x = 1 && 0;"),
+        ("bool && int", "let _x = true && 1;"),
+        ("bool < bool", "let _x = true < false;"),
+        ("i32 == u32", "let _x = 1i == 1u;"),
+        ("int == bool", "let _x = 1 == true;"),
+        ("vec2 + vec3", "let _x = vec2f(1.0) + vec3f(1.0);"),
+        ("vec2 == vec3", "let _x = vec2f(1.0) == vec3f(1.0);"),
+        ("vec2 < scalar", "let _x = vec2f(1.0) < 1.0;"),
+        ("neg shift left", "let _x = 1u << -1;"),
+        ("neg shift right", "let _x = 1u >> -2;"),
+        ("signed shift rhs", "let _x = 1u << 1i;"),
+        ("float shift lhs", "let _x = 1.0 << 1u;"),
+        ("float bitand", "let _x = 1.0 & 1.0;"),
+        ("bool bitxor", "let _x = true ^ false;"),
+        ("vec splat i32->f32", "let _x = vec2<f32>(1i);"),
+        ("vec splat bool->f32", "let _x = vec2<f32>(true);"),
+        ("vec conv width mismatch", "let _x = vec2<f32>(vec3<f32>(1.0));"),
+        ("vec too few comps", "let _x = vec3<f32>(1.0, 2.0);"),
+        ("vec too many comps", "let _x = vec2<f32>(1.0, 2.0, 3.0);"),
+        ("vec mixed concrete", "let _x = vec2<f32>(1i, 2i);"),
+        ("untyped vec mixed", "let _x = vec2(1i, 2u);"),
+        ("array elem mismatch", "let _x = array<f32, 2>(1i, 2i);"),
+        ("untyped array mixed", "let _x = array(1i, 2u);"),
+        ("struct field mismatch 1", "let _x = Pair(1i, 2u);"),
+        ("struct field mismatch 2", "let _x = Pair(1.0, 2.0);"),
+        ("struct field arity", "let _x = Pair(1.0);"),
+        ("arrayLength 0 args", "let _x = arrayLength();"),
+        ("arrayLength non-ptr", "let _x = arrayLength(buf);"),
+        ("arrayLength fixed storage", "let _x = arrayLength(&fixed);"),
+        ("arrayLength private", "let _x = arrayLength(&priv_arr);"),
+        ("shadowed abstract const", "let BASE = 2i; let x: u32 = 1u; let _y = BASE + x;"),
+    ];
+    for (label, stmt) in bad_stmts {
+        let src = format!("{header}\n@compute @workgroup_size(1) fn main() {{ {stmt} }}");
+        assert_invalid(label, &src);
+    }
+}
+
+#[test]
+fn layout_attrs_zero_arrays_loop_continuing_switch_and_missing_returns_are_enforced() {
+    let bad_modules = [
+        ("align 0", "struct S { @align(0) a: f32, }"),
+        ("align non-pow2", "struct S { @align(3) a: f32, }"),
+        ("align < base f32", "struct S { @align(2) a: f32, }"),
+        ("align < base vec4", "struct S { @align(8) a: vec4<f32>, }"),
+        ("size < base", "struct S { @size(2) a: f32, }"),
+        ("size on rta", "struct S { @size(16) a: array<f32>, }"),
+        ("rta not last", "struct S { a: array<f32>, b: f32, }"),
+        ("zero array literal", "struct S { a: array<f32, 0>, }"),
+        ("zero array const", "const Z: u32 = 0u; struct S { a: array<f32, Z>, }"),
+        ("rta struct in uniform", "struct R { a: array<f32>, } @group(0) @binding(0) var<uniform> u: R;"),
+        ("rta in private", "var<private> p: array<f32>;"),
+        ("rta in workgroup", "var<workgroup> w: array<f32>;"),
+        ("rta local var", "fn g() { var a: array<f32>; }"),
+        ("rta local let", "@group(0) @binding(0) var<storage, read> b: array<f32>; fn g() { let a = b; }"),
+        ("continue in continuing", "fn g() { loop { continuing { continue; } } }"),
+        ("continue in continuing if", "fn g() { loop { continuing { if (true) { continue; } break if true; } } }"),
+        ("continue in continuing switch", "fn g() { loop { continuing { switch (0u) { default: { continue; } } break if true; } } }"),
+        ("continue after nested loop in continuing", "fn g() { loop { continuing { loop { break; } continue; } } }"),
+        ("switch float", "fn g() { switch (1.0) { default: {} } }"),
+        ("switch bool", "fn g() { switch (true) { default: {} } }"),
+        ("switch missing default", "fn g(x: i32) { switch (x) { case 1i: {} } }"),
+        ("switch dup default", "fn g(x: i32) { switch (x) { default: {} default: {} } }"),
+        ("switch dup combined default", "fn g(x: i32) { switch (x) { case 1i, default: {} default: {} } }"),
+        ("switch dup case", "fn g(x: i32) { switch (x) { case 1i: {} case 1i: {} default: {} } }"),
+        ("switch dup multi case", "fn g(x: i32) { switch (x) { case 1i, 1i: {} default: {} } }"),
+        ("switch signed mismatch", "fn g(x: i32) { switch (x) { case 1u: {} default: {} } }"),
+        ("switch neg abstract on u32", "fn g(u: u32) { switch (u) { case -1: {} default: {} } }"),
+        ("switch non-const case", "fn g(x: i32) { let y = 1i; switch (x) { case y: {} default: {} } }"),
+        ("missing return empty", "fn g() -> i32 {}"),
+        ("missing return if no else", "fn g(c: bool) -> i32 { if (c) { return 1i; } }"),
+        ("missing return switch break", "fn g(x: i32) -> i32 { switch (x) { case 0i: { return 1i; } default: { break; } } }"),
+        ("missing return loop break", "fn g() -> i32 { loop { break; } }"),
+        ("missing return loop break if", "fn g() -> i32 { loop { continuing { break if true; } } }"),
+        ("discard not return", "@fragment fn fs() -> @location(0) vec4<f32> { discard; }"),
+    ];
+    for (label, decls) in bad_modules {
+        assert_invalid(label, &format!("{decls}\n@compute @workgroup_size(1) fn main() {{}}"));
+    }
+
+    let ok = r#"
+struct StorageOk { @align(16) @size(32) a: vec2<f32>, tail: array<u32>, }
+@group(0) @binding(0) var<storage, read> s: StorageOk;
+fn ret_if(c: bool) -> i32 { if (c) { return 1i; } else { return 2i; } }
+fn ret_sw(x: i32) -> i32 { switch (x) { case 1i, 2i: { return 1i; } default: { return 0i; } } }
+fn ret_loop() -> i32 { loop { for (var i = 0; i < 2; i++) { break; } return 1i; } }
+@fragment fn fs() -> @location(0) vec4<f32> { if (true) { discard; } return vec4<f32>(0.0); }
+@compute @workgroup_size(1)
+fn main() {
+    var i = 0u;
+    loop {
+        let step = 1u;
+        i += step;
+        continuing {
+            for (var j = 0; j < 2; j++) { continue; }
+            break if step == 1u;
+        }
+    }
+    switch (0) { case 0u, 1u: {} default: {} }
+    let _k = ret_if(true) + ret_sw(1i) + ret_loop() + i32(s.tail[0u] + i);
+}
+"#;
+    parse_and_validate(ok).expect("valid layout attrs, loop continuing, switch, and returns must pass");
+}
+
+fn nested_add_expr(depth: usize) -> Expr {
+    let mut expr = Expr::Lit(Literal::Int(1, Some('i')));
+    for _ in 0..depth {
+        expr = Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(expr),
+            right: Box::new(Expr::Lit(Literal::Int(1, Some('i')))),
+        };
+    }
+    expr
+}
+
+fn empty_fn(name: &str, body: Vec<Stmt>) -> FnDecl {
+    FnDecl {
+        attrs: Vec::new(),
+        name: name.to_owned(),
+        params: Vec::new(),
+        return_attrs: Vec::new(),
+        return_ty: None,
+        body,
+        span: Span::default(),
+    }
+}
+
+#[test]
+fn direct_validate_module_rejects_excessive_ast_depth() {
+    let deep_expr_mod = Module {
+        functions: vec![empty_fn("f", vec![Stmt::Expr(nested_add_expr(300))])],
+        ..Module::default()
+    };
+    let err = validate_module(deep_expr_mod, WgslCapabilities::empty())
+        .expect_err("300-deep Expr::Binary in fn body must fail validation");
+    assert!(err.message.contains("depth"), "unexpected error: {err}");
+
+    let deep_const_mod = Module {
+        consts: vec![ConstDecl {
+            name: "DEEP".to_owned(),
+            ty: None,
+            init: nested_add_expr(300),
+            span: Span::default(),
+        }],
+        ..Module::default()
+    };
+    let err = validate_module(deep_const_mod, WgslCapabilities::empty())
+        .expect_err("300-deep Expr::Binary in const must fail validation");
+    assert!(err.message.contains("depth"), "unexpected error: {err}");
+
+    let mut stmt = Stmt::Block(Vec::new());
+    for _ in 0..300 {
+        stmt = Stmt::Block(vec![stmt]);
+    }
+    let deep_stmt_mod = Module {
+        functions: vec![empty_fn("f", vec![stmt])],
+        ..Module::default()
+    };
+    let err = validate_module(deep_stmt_mod, WgslCapabilities::empty())
+        .expect_err("300-deep Stmt::Block must fail validation");
+    assert!(err.message.contains("depth"), "unexpected error: {err}");
+
+    let ok_mod = Module {
+        consts: vec![ConstDecl {
+            name: "OK".to_owned(),
+            ty: None,
+            init: nested_add_expr(64),
+            span: Span::default(),
+        }],
+        functions: vec![empty_fn("f", vec![Stmt::Expr(nested_add_expr(64))])],
+        ..Module::default()
+    };
+    validate_module(ok_mod, WgslCapabilities::empty())
+        .expect("64-deep synthetic AST within MAX_CHECK_DEPTH must pass");
+}

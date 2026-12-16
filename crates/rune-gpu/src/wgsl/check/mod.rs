@@ -10,9 +10,12 @@ mod body;
 mod eval;
 mod io;
 mod matrix;
+mod ops;
 mod order;
 #[cfg(test)]
 mod order_tests;
+#[cfg(test)]
+mod soundness_tests;
 
 pub use io::{EntryPointIo, InterpolationSampling, InterpolationType};
 pub(crate) use io::is_integer_io_type;
@@ -226,7 +229,7 @@ impl ValidatedModule {
     }
 
     pub(crate) fn eval_const_u32(&self, expr: &Expr) -> Option<u32> {
-        eval::eval_const_in(&self.consts, expr, None).ok()?.as_u32()
+        eval::eval_const_in(&self.consts, expr, None, Span::default(), 0).ok()?.as_u32()
     }
 
     pub fn const_i32(&self, name: &str) -> Option<i32> {
@@ -303,6 +306,7 @@ pub fn validate_module(
         structs: BTreeMap::new(),
         uniform_structs: BTreeMap::new(),
         consts: BTreeMap::new(),
+        composite_consts: HashSet::new(),
         overrides: BTreeMap::new(),
         dual_enabled,
     };
@@ -311,22 +315,24 @@ pub fn validate_module(
     // in topological dependency order (rewriting `ast` so downstream emitters see dependencies first).
     order::resolve_module_declarations(&mut ast, &mut ctx)?;
 
-    // 3. Evaluate overrides.
+    // 3. Evaluate overrides against module consts and previously resolved overrides only.
+    let mut override_consts = ctx.consts.clone();
+    let mut override_names = ctx.composite_consts.clone();
     for o in &ast.overrides {
         let ty = match &o.ty {
             Some(t) => ctx.resolve_type(t, o.span)?,
-            None => o
-                .init
-                .as_ref()
-                .map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
+            None => o.init.as_ref().map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
         };
+        let hint = eval::scalar_type_hint(&ty);
         let default = match &o.init {
-            Some(expr) => Some(ctx.eval_const(expr, o.ty.as_ref())?),
+            Some(expr) => eval::validate_const_expr(
+                &override_consts, &override_names, &ctx.structs, &ctx.aliases,
+                expr, hint.as_ref().or(o.ty.as_ref()), o.span, 0,
+            )?,
             None => None,
         };
-        if let Some(v) = default {
-            ctx.consts.entry(o.name.clone()).or_insert(v);
-        }
+        if let Some(v) = default { override_consts.entry(o.name.clone()).or_insert(v); }
+        else { override_names.insert(o.name.clone()); }
         ctx.overrides.insert(o.name.clone(), (ty, default));
     }
 
@@ -334,16 +340,25 @@ pub fn validate_module(
     let mut globals = Vec::with_capacity(ast.globals.len());
     let mut seen_bindings = HashSet::new();
     for g in &ast.globals {
+        if let Some(init) = &g.init {
+            if g.space != AddressSpace::Private {
+                return Err(WgslError::at(g.span, format!("global '{}' cannot have an initializer in {:?} address space", g.name, g.space)));
+            }
+            let _ = eval::validate_const_expr(
+                &override_consts, &override_names, &ctx.structs, &ctx.aliases,
+                init, g.ty.as_ref(), g.span, 0,
+            )?;
+        }
         let ty = match &g.ty {
             Some(t) => ctx.resolve_type_with_uniform(t, g.span, g.space == AddressSpace::Uniform)?,
-            None => {
-                if let Some(init) = &g.init {
-                    ctx.infer_const_type(init)
-                } else {
-                    return Err(WgslError::at(g.span, format!("global '{}' requires type annotation", g.name)));
-                }
-            }
+            None => match &g.init {
+                Some(init) => ctx.infer_const_type(init),
+                None => return Err(WgslError::at(g.span, format!("global '{}' requires type annotation", g.name))),
+            },
         };
+        if g.space != AddressSpace::Storage && matrix::contains_runtime_sized_array(&ctx.structs, &ty) {
+            return Err(WgslError::at(g.span, format!("runtime-sized array in global '{}' is only valid in storage address space", g.name)));
+        }
         let group = ctx.attr_u32(&g.attrs, "group")?;
         let binding = ctx.attr_u32(&g.attrs, "binding")?;
         if let (Some(gr), Some(bi)) = (group, binding)
@@ -388,8 +403,7 @@ pub fn validate_module(
                 "workgroup_size" => {
                     for (idx, arg) in attr.args.iter().enumerate().take(3) {
                         if let AttrArg::Expr(e) = arg {
-                            let val = ctx
-                                .eval_const(e, None)?
+                            let val = eval::eval_const_in(&override_consts, e, None, attr.span, 0)?
                                 .as_u32()
                                 .ok_or_else(|| {
                                     WgslError::at(attr.span, "workgroup_size must be positive integer")
@@ -419,6 +433,9 @@ pub fn validate_module(
 
     // 6. Validate function bodies (undefined identifiers, immutability, return types, arity).
     body::validate_all_bodies(&ast, &ctx, &globals)?;
+    for (name, (_, default)) in &ctx.overrides {
+        if let Some(v) = default { ctx.consts.entry(name.clone()).or_insert(*v); }
+    }
 
     Ok(ValidatedModule {
         ast,
@@ -440,6 +457,7 @@ pub(super) struct CheckCtx {
     pub(super) structs: BTreeMap<String, StructLayout>,
     pub(super) uniform_structs: BTreeMap<String, StructLayout>,
     pub(super) consts: BTreeMap<String, ConstValue>,
+    pub(super) composite_consts: HashSet<String>,
     pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(super) dual_enabled: bool,
 }
@@ -477,16 +495,19 @@ impl CheckCtx {
         let mut offset = 0u32;
         let mut max_align = 1u32;
 
-        for f in &decl.fields {
+        for (idx, f) in decl.fields.iter().enumerate() {
             let ty = self.resolve_type_with_uniform(&f.ty, f.span, in_uniform)?;
+            let has_rta = matrix::contains_runtime_sized_array(&self.structs, &ty);
+            if has_rta && idx + 1 != decl.fields.len() {
+                return Err(WgslError::at(f.span, format!("runtime-sized array field '{}' must be the last field of struct '{}'", f.name, decl.name)));
+            }
             let (base_size, mut base_align) = self.size_and_align_for(&ty, in_uniform)?;
             if in_uniform && matches!(ty, Type::Array { .. }) {
                 base_align = checked_round_up(base_align, 16)?;
             }
             let explicit_align = self.attr_u32(&f.attrs, "align")?;
             let explicit_size = self.attr_u32(&f.attrs, "size")?;
-            let align = explicit_align.unwrap_or(base_align).max(base_align);
-            let size = explicit_size.unwrap_or(base_size).max(base_size);
+            let (size, align) = matrix::resolve_field_align_size(base_size, base_align, explicit_align, explicit_size, has_rta, f.span)?;
             offset = checked_round_up(offset, align)?;
             max_align = max_align.max(align);
 
@@ -653,7 +674,7 @@ impl CheckCtx {
                     let stride = if in_uniform { checked_round_up(raw_stride, 16)? } else { raw_stride };
                     let len = match args.get(1) {
                         Some(TemplateArg::Expr(e)) => Some(
-                            self.eval_const(e, None)?.as_u32().ok_or_else(|| {
+                            self.eval_const(e, None)?.as_u32().filter(|&n| n > 0).ok_or_else(|| {
                                 WgslError::at(span, "array length must be a positive integer")
                             })?,
                         ),
@@ -661,8 +682,9 @@ impl CheckCtx {
                             self.consts
                                 .get(c)
                                 .and_then(|v| v.as_u32())
+                                .filter(|&n| n > 0)
                                 .ok_or_else(|| {
-                                    WgslError::at(span, format!("unknown array length const '{c}'"))
+                                    WgslError::at(span, format!("array length const '{c}' must be a positive integer"))
                                 })?,
                         ),
                         _ => None,

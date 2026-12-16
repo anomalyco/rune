@@ -210,17 +210,31 @@ pub(super) fn resolve_module_declarations(
             DeclNode::Const(i) => {
                 let c = &ast.consts[i];
                 let resolved_hint = c.ty.as_ref().and_then(|t| match t {
-                    TypeExpr::Named(n) if matches!(n.as_str(), "u32" | "i32" | "f32") => None,
+                    TypeExpr::Named(n) if matches!(n.as_str(), "u32" | "i32" | "f32" | "f16") => {
+                        None
+                    }
                     _ => match ctx.resolve_type(t, c.span).ok()? {
                         Type::Scalar(Scalar::U32) => Some(TypeExpr::Named("u32".to_owned())),
                         Type::Scalar(Scalar::I32) => Some(TypeExpr::Named("i32".to_owned())),
                         Type::Scalar(Scalar::F32) => Some(TypeExpr::Named("f32".to_owned())),
+                        Type::Scalar(Scalar::F16) => Some(TypeExpr::Named("f16".to_owned())),
                         _ => None,
                     },
                 });
                 let hint = resolved_hint.as_ref().or(c.ty.as_ref());
-                if let Ok(val) = ctx.eval_const(&c.init, hint) {
+                if let Some(val) = super::eval::validate_const_expr(
+                    &ctx.consts,
+                    &ctx.composite_consts,
+                    &ctx.structs,
+                    &ctx.aliases,
+                    &c.init,
+                    hint,
+                    c.span,
+                    0,
+                )? {
                     ctx.consts.insert(c.name.clone(), val);
+                } else {
+                    ctx.composite_consts.insert(c.name.clone());
                 }
                 const_order.push(i);
             }
