@@ -449,6 +449,47 @@ pub struct VulkanAdapterInfo {
     pub device: u32,
     pub device_type: DeviceType,
     pub backend: Backend,
+    pub device_pci_bus_id: String,
+}
+
+/// Formats `VK_EXT_pci_bus_info` as lowercase `dddd:bb:dd.f`, returning empty only when both
+/// bus and device are zero (preserving Intel iGPUs at `0000:00:02.0`).
+#[must_use]
+pub(crate) fn format_pci_bus_id(pci: &vk::PhysicalDevicePCIBusInfoPropertiesEXT<'_>) -> String {
+    if pci.pci_bus == 0 && pci.pci_device == 0 {
+        return String::new();
+    }
+    format!("{:04x}:{:02x}:{:02x}.{:x}", pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function)
+}
+
+#[inline]
+pub(crate) fn props2_query<F: FnOnce(&mut vk::PhysicalDeviceProperties2<'_>)>(f: F) -> F { f }
+
+/// Queries `VK_EXT_pci_bus_info` via core 1.1 iff `device_api_version >= 1.1`, else `query_khr`.
+#[must_use]
+pub(crate) fn query_pci_bus_id_with<F11, FKhr>(
+    has_pci_bus_info: bool,
+    device_api_version: u32,
+    query_core11: F11,
+    query_khr: Option<FKhr>,
+) -> String
+where
+    F11: FnOnce(&mut vk::PhysicalDeviceProperties2<'_>),
+    FKhr: FnOnce(&mut vk::PhysicalDeviceProperties2<'_>),
+{
+    if !has_pci_bus_info { return String::new(); }
+    let mut pci_info = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+    {
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pci_info);
+        if device_api_version >= vk::API_VERSION_1_1 {
+            query_core11(&mut props2);
+        } else if let Some(query_khr) = query_khr {
+            query_khr(&mut props2);
+        } else {
+            return String::new();
+        }
+    }
+    format_pci_bus_id(&pci_info)
 }
 
 /// Concrete Vulkan physical device adapter.
@@ -525,6 +566,22 @@ impl VulkanAdapter {
             return Ok(None);
         }
 
+        let has_pci_bus_info = supported_extensions.iter().any(|e| e.as_c_str() == ext::pci_bus_info::NAME);
+        let device_pci_bus_id = query_pci_bus_id_with(
+            has_pci_bus_info,
+            device_api_version,
+            |props2| {
+                // SAFETY: `device_api_version >= 1.1` guarantees core 1.1 `vkGetPhysicalDeviceProperties2`.
+                unsafe { instance.raw.get_physical_device_properties2(physical_device, props2) };
+            },
+            instance.get_props2_loader.as_ref().map(|loader| {
+                props2_query(move |props2| {
+                    // SAFETY: `VK_KHR_get_physical_device_properties2` loader is live on `instance`.
+                    unsafe { loader.get_physical_device_properties2(physical_device, props2) };
+                })
+            }),
+        );
+
         let physical_properties = VulkanPhysicalProperties {
             api_version: props.api_version,
             driver_version: props.driver_version,
@@ -591,6 +648,7 @@ impl VulkanAdapter {
                 device: props.device_id,
                 device_type,
                 backend: Backend::Vulkan,
+                device_pci_bus_id,
             },
             physical_properties,
             limits,
@@ -612,6 +670,7 @@ impl VulkanAdapter {
         info.name = self.info.name.clone();
         info.vendor = self.info.vendor;
         info.device = self.info.device;
+        info.device_pci_bus_id = self.info.device_pci_bus_id.clone();
         info.driver = "Vulkan".to_owned();
         info
     }
@@ -682,29 +741,9 @@ impl VulkanAdapter {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod direct_driver_tests {
-    use super::*;
-
-    #[test]
-    fn direct_drivers_scope_restores_on_return_and_unwind() {
-        assert_eq!(direct_drivers::active_paths(), None);
-        let outer = vec![PathBuf::from("/usr/lib64/libvulkan_intel.so")];
-        let inner = vec![PathBuf::from("/usr/lib64/libvulkan_radeon.so")];
-        with_direct_drivers(outer.clone(), || {
-            assert_eq!(direct_drivers::active_paths(), Some(outer.clone()));
-            let panicked = std::panic::catch_unwind(|| {
-                with_direct_drivers(inner.clone(), || {
-                    assert_eq!(direct_drivers::active_paths(), Some(inner.clone()));
-                    panic!("unwind check");
-                });
-            });
-            assert!(panicked.is_err());
-            assert_eq!(direct_drivers::active_paths(), Some(outer.clone()));
-        });
-        assert_eq!(direct_drivers::active_paths(), None);
-    }
-}
+#[cfg(test)]
+#[path = "instance_tests.rs"]
+mod tests;
 /// Collects optional device extensions while enforcing Vulkan extension dependency chains (P1-9).
 pub(crate) fn collect_device_extensions(adapter: &VulkanAdapter) -> Vec<&'static CStr> {
     let mut exts = Vec::new();

@@ -1,0 +1,199 @@
+use super::*;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_drivers_scope_restores_on_return_and_unwind() {
+    assert_eq!(direct_drivers::active_paths(), None);
+    let outer = vec![PathBuf::from("/usr/lib64/libvulkan_intel.so")];
+    let inner = vec![PathBuf::from("/usr/lib64/libvulkan_radeon.so")];
+    with_direct_drivers(outer.clone(), || {
+        assert_eq!(direct_drivers::active_paths(), Some(outer.clone()));
+        let panicked = std::panic::catch_unwind(|| {
+            with_direct_drivers(inner.clone(), || {
+                assert_eq!(direct_drivers::active_paths(), Some(inner.clone()));
+                panic!("unwind check");
+            });
+        });
+        assert!(panicked.is_err());
+        assert_eq!(direct_drivers::active_paths(), Some(outer.clone()));
+    });
+    assert_eq!(direct_drivers::active_paths(), None);
+}
+
+/// Simulates a Vulkan driver walking `PhysicalDeviceProperties2::p_next` and populating
+/// `VkPhysicalDevicePCIBusInfoPropertiesEXT`.
+fn write_pci_bus_info(
+    props2: &mut vk::PhysicalDeviceProperties2<'_>,
+    domain: u32,
+    bus: u32,
+    device: u32,
+    function: u32,
+) {
+    assert_eq!(props2.s_type, vk::StructureType::PHYSICAL_DEVICE_PROPERTIES_2);
+    let mut next = props2.p_next.cast::<vk::BaseOutStructure<'_>>();
+    let mut found = false;
+    while !next.is_null() {
+        // SAFETY: `props2.p_next` chains valid `#[repr(C)]` Vulkan output structs whose first
+        // two fields match `vk::BaseOutStructure` (`s_type`, `p_next`).
+        let s_type = unsafe { (*next).s_type };
+        if s_type == vk::StructureType::PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT {
+            // SAFETY: `s_type` identifies this chained node as `PhysicalDevicePCIBusInfoPropertiesEXT`,
+            // which was mutably borrowed via `push_next` for the duration of this callback.
+            let pci = unsafe { &mut *next.cast::<vk::PhysicalDevicePCIBusInfoPropertiesEXT<'_>>() };
+            pci.pci_domain = domain;
+            pci.pci_bus = bus;
+            pci.pci_device = device;
+            pci.pci_function = function;
+            found = true;
+            break;
+        }
+        // SAFETY: `next` is a valid non-null Vulkan output structure header.
+        next = unsafe { (*next).p_next };
+    }
+    assert!(found, "PhysicalDevicePCIBusInfoPropertiesEXT missing from p_next chain");
+}
+
+#[test]
+fn format_pci_bus_id_matches_sysfs_and_preserves_intel_igpu() {
+    let make = |domain, bus, device, function| vk::PhysicalDevicePCIBusInfoPropertiesEXT {
+        pci_domain: domain,
+        pci_bus: bus,
+        pci_device: device,
+        pci_function: function,
+        ..Default::default()
+    };
+    assert_eq!(format_pci_bus_id(&make(0, 1, 0, 0)), "0000:01:00.0");
+    assert_eq!(format_pci_bus_id(&make(0, 0x0f, 0x1f, 7)), "0000:0f:1f.7");
+    assert_eq!(format_pci_bus_id(&make(0, 0, 2, 0)), "0000:00:02.0");
+    assert_eq!(format_pci_bus_id(&make(0, 0, 0, 0)), "");
+    assert_eq!(format_pci_bus_id(&make(1, 0, 0, 3)), "");
+}
+
+#[test]
+fn query_pci_bus_id_uses_core11_pnext_walk_when_device_is_1_1_or_newer() {
+    let cases = [
+        ((0, 1, 0, 0), "0000:01:00.0"),
+        ((0, 0x0f, 0x1f, 7), "0000:0f:1f.7"),
+        ((0, 0, 2, 0), "0000:00:02.0"),
+        ((0, 0, 0, 0), ""),
+        ((1, 0, 0, 3), ""),
+    ];
+    for ((domain, bus, device, function), expected) in cases {
+        let mut core_called = false;
+        let id = query_pci_bus_id_with(
+            true,
+            vk::API_VERSION_1_1,
+            |props2| {
+                core_called = true;
+                write_pci_bus_info(props2, domain, bus, device, function);
+            },
+            Some(props2_query(|_| {
+                panic!("KHR fallback must not run when device_api_version >= 1.1");
+            })),
+        );
+        assert!(core_called);
+        assert_eq!(id, expected);
+    }
+}
+
+#[test]
+fn query_pci_bus_id_uses_khr_loader_pre_1_1_and_handles_missing_loader_or_extension() {
+    let mut khr_called = false;
+    let id = query_pci_bus_id_with(
+        true,
+        vk::API_VERSION_1_0,
+        |_| panic!("core 1.1 path must not run when device_api_version < 1.1"),
+        Some(props2_query(|props2| {
+            khr_called = true;
+            write_pci_bus_info(props2, 0, 1, 0, 0);
+        })),
+    );
+    assert!(khr_called);
+    assert_eq!(id, "0000:01:00.0");
+
+    // Pre-1.1 device without KHR loader (e.g. Vulkan 1.0 physical device on a 1.1+ instance).
+    let no_loader = query_pci_bus_id_with(
+        true,
+        vk::API_VERSION_1_0,
+        |_| panic!("core 1.1 path must not run when device_api_version < 1.1"),
+        None::<fn(&mut vk::PhysicalDeviceProperties2<'_>)>,
+    );
+    assert_eq!(no_loader, "");
+
+    // Missing `VK_EXT_pci_bus_info` skips both query paths.
+    let no_ext = query_pci_bus_id_with(
+        false,
+        vk::API_VERSION_1_3,
+        |_| panic!("core 1.1 path must not run without VK_EXT_pci_bus_info"),
+        Some(props2_query(|_| {
+            panic!("KHR path must not run without VK_EXT_pci_bus_info");
+        })),
+    );
+    assert_eq!(no_ext, "");
+}
+
+#[test]
+fn pick_selects_compositor_nvidia_dgpu_over_amd_igpu_using_queried_pci_bus_id() {
+    let nvidia_pci = query_pci_bus_id_with(
+        true,
+        vk::API_VERSION_1_3,
+        |props2| write_pci_bus_info(props2, 0, 1, 0, 0),
+        None::<fn(&mut vk::PhysicalDeviceProperties2<'_>)>,
+    );
+    let amd_pci = query_pci_bus_id_with(
+        true,
+        vk::API_VERSION_1_3,
+        |props2| write_pci_bus_info(props2, 0, 0x0f, 0, 0),
+        None::<fn(&mut vk::PhysicalDeviceProperties2<'_>)>,
+    );
+    assert_eq!(nvidia_pci, "0000:01:00.0");
+    assert_eq!(amd_pci, "0000:0f:00.0");
+
+    let make_pair = |nvidia_id: &str, amd_id: &str| {
+        let mut amd = crate::AdapterInfo::new(crate::DeviceType::IntegratedGpu, crate::Backend::Vulkan);
+        amd.name = "AMD Radeon Graphics".into();
+        amd.vendor = 0x1002;
+        amd.device = 0x13c0;
+        amd.device_pci_bus_id = amd_id.to_owned();
+
+        let mut nvidia = crate::AdapterInfo::new(crate::DeviceType::DiscreteGpu, crate::Backend::Vulkan);
+        nvidia.name = "NVIDIA GeForce RTX".into();
+        nvidia.vendor = 0x10de;
+        nvidia.device = 0x2c05;
+        nvidia.device_pci_bus_id = nvidia_id.to_owned();
+
+        (vec!["amd", "nvidia"], vec![(amd, true), (nvidia, true)])
+    };
+
+    let (picked, reason, count) = crate::pick::pick_with(
+        None,
+        None,
+        None,
+        Some("0000:01:00.0"),
+        Vec::new,
+        true,
+        true,
+        || make_pair(&nvidia_pci, &amd_pci),
+        |_| Ok("amd"),
+    )
+    .expect("compositor pick succeeds");
+    assert_eq!((picked, reason, count), ("nvidia", crate::pick::Reason::Compositor, Some(2)));
+
+    // Without populated PCI bus IDs, pick misses the compositor GPU and falls back to LowPower iGPU.
+    let (fallback, fallback_reason, fallback_count) = crate::pick::pick_with(
+        None,
+        None,
+        None,
+        Some("0000:01:00.0"),
+        Vec::new,
+        true,
+        true,
+        || make_pair("", ""),
+        |_| Ok("amd"),
+    )
+    .expect("fallback pick succeeds");
+    assert_eq!(
+        (fallback, fallback_reason, fallback_count),
+        ("amd", crate::pick::Reason::LowPower, Some(2)),
+    );
+}

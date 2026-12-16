@@ -20,6 +20,40 @@ fn vulkan_exports_facade_copy_clear_query_and_deferred_destroy() {
     };
     let info = adapter.get_info();
     assert_eq!(info.backend, crate::types::Backend::Vulkan);
+    assert_eq!(
+        info.device_pci_bus_id,
+        adapter.0.info().device_pci_bus_id,
+        "exports::Adapter::get_info must forward VulkanAdapterInfo::device_pci_bus_id",
+    );
+    if !info.device_pci_bus_id.is_empty() {
+        let mut parts = info.device_pci_bus_id.split(':');
+        let (Some(domain), Some(bus), Some(dev_fn), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            panic!("invalid PCI bus ID format: {:?}", info.device_pci_bus_id);
+        };
+        let Some((dev, func)) = dev_fn.split_once('.') else {
+            panic!("invalid PCI device.function format: {:?}", info.device_pci_bus_id);
+        };
+        let is_lower_hex = |s: &str, len: usize| {
+            s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        assert!(
+            is_lower_hex(domain, 4)
+                && is_lower_hex(bus, 2)
+                && is_lower_hex(dev, 2)
+                && is_lower_hex(func, 1),
+            "unexpected PCI bus ID format: {:?}",
+            info.device_pci_bus_id,
+        );
+        assert_ne!((bus, dev), ("00", "00"), "unpopulated PCI bus/device must be omitted");
+    }
+    if !adapter.0.supports_extension(ash::ext::pci_bus_info::NAME) {
+        assert!(
+            info.device_pci_bus_id.is_empty(),
+            "device_pci_bus_id must stay empty without VK_EXT_pci_bus_info",
+        );
+    }
     let _props = adapter.pipeline_cache_props();
 
     let (device, queue) =
