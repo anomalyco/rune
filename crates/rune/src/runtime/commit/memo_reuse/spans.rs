@@ -37,10 +37,27 @@ const WEB_SPAN_RING_CAP: usize = 8;
 
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
+struct WebSpanSlot {
+    /// Earliest generation aliasing into `from_gen` via `on_identity_gen` (equals `from_gen` when
+    /// none), so readers cached before a mid-commit focus-swap or retry still match after
+    /// `on_identity_gen` or eviction of the preceding slot.
+    from_base: u64,
+    from_gen: u64,
+    to_gen: u64,
+    /// Latest generation reached from `to_gen` via `on_identity_gen` (equals `to_gen` initially).
+    to_alias: u64,
+    spans: Vec<A11yReusedSpan>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
 struct WebSpanRing {
-    slots: [(u64, u64, Vec<A11yReusedSpan>); WEB_SPAN_RING_CAP],
+    slots: [WebSpanSlot; WEB_SPAN_RING_CAP],
     head: usize,
     len: usize,
+    /// Pending `(base, tip)` identity-generation chain awaiting the next `push`, including when
+    /// the ring is empty after `rest()`/`clear()`.
+    pending_id: Option<(u64, u64)>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -48,18 +65,21 @@ impl WebSpanRing {
     fn clear(&mut self) {
         self.head = 0;
         self.len = 0;
+        self.pending_id = None;
         for slot in &mut self.slots {
-            slot.0 = 0;
-            slot.1 = 0;
-            slot.2.clear();
+            slot.from_base = 0;
+            slot.from_gen = 0;
+            slot.to_gen = 0;
+            slot.to_alias = 0;
+            slot.spans.clear();
         }
     }
 
     fn rest(&mut self) {
         self.clear();
         for slot in &mut self.slots {
-            if slot.2.capacity() > 32 {
-                slot.2.shrink_to(0);
+            if slot.spans.capacity() > 32 {
+                slot.spans.shrink_to(0);
             }
         }
     }
@@ -67,22 +87,28 @@ impl WebSpanRing {
     fn heap_bytes(&self) -> usize {
         self.slots
             .iter()
-            .fold(0usize, |acc, s| acc.saturating_add(s.2.capacity()))
+            .fold(0usize, |acc, s| acc.saturating_add(s.spans.capacity()))
             .saturating_mul(std::mem::size_of::<A11yReusedSpan>())
     }
 
     fn push(&mut self, from_gen: u64, to_gen: u64, step: &[A11yReusedSpan]) {
+        let from_base = match self.pending_id.take() {
+            Some((base, tip)) if tip == from_gen => base,
+            _ => from_gen,
+        };
         if self.len > 0 {
             let latest = (self.head + WEB_SPAN_RING_CAP - 1) % WEB_SPAN_RING_CAP;
-            if self.slots[latest].1 != from_gen {
+            if self.slots[latest].to_alias != from_gen {
                 self.clear();
             }
         }
         let slot = &mut self.slots[self.head];
-        slot.0 = from_gen;
-        slot.1 = to_gen;
-        slot.2.clear();
-        slot.2.extend_from_slice(step);
+        slot.from_base = from_base;
+        slot.from_gen = from_gen;
+        slot.to_gen = to_gen;
+        slot.to_alias = to_gen;
+        slot.spans.clear();
+        slot.spans.extend_from_slice(step);
         self.head = (self.head + 1) % WEB_SPAN_RING_CAP;
         if self.len < WEB_SPAN_RING_CAP {
             self.len += 1;
@@ -91,12 +117,19 @@ impl WebSpanRing {
 
     #[inline]
     fn on_identity_gen(&mut self, from_gen: u64, to_gen: u64) {
+        if from_gen == to_gen {
+            return;
+        }
         if self.len > 0 {
             let latest = (self.head + WEB_SPAN_RING_CAP - 1) % WEB_SPAN_RING_CAP;
-            if self.slots[latest].1 == from_gen {
-                self.slots[latest].1 = to_gen;
+            if self.slots[latest].to_alias == from_gen {
+                self.slots[latest].to_alias = to_gen;
             }
         }
+        self.pending_id = match self.pending_id {
+            Some((base, tip)) if tip == from_gen => Some((base, to_gen)),
+            _ => Some((from_gen, to_gen)),
+        };
     }
 
     fn compose_into(&self, from_gen: u64, to_gen: u64, out: &mut Vec<A11yReusedSpan>) -> bool {
@@ -105,28 +138,31 @@ impl WebSpanRing {
             return false;
         }
         let oldest = (self.head + WEB_SPAN_RING_CAP - self.len) % WEB_SPAN_RING_CAP;
-        let Some(mut off) = (0..self.len).find(|&o| self.slots[(oldest + o) % WEB_SPAN_RING_CAP].0 == from_gen) else {
+        let Some(mut off) = (0..self.len).find(|&o| {
+            let s = &self.slots[(oldest + o) % WEB_SPAN_RING_CAP];
+            s.from_base == from_gen || s.from_gen == from_gen
+        }) else {
             return false;
         };
         let first = &self.slots[(oldest + off) % WEB_SPAN_RING_CAP];
-        out.extend_from_slice(&first.2);
-        let mut cur_gen = first.1;
+        out.extend_from_slice(&first.spans);
+        let mut cur_alias = first.to_alias;
         off += 1;
-        if cur_gen == to_gen {
+        if first.to_gen == to_gen || cur_alias == to_gen {
             return true;
         }
         let mut tmp = Vec::with_capacity(out.len());
         while off < self.len {
             let slot = &self.slots[(oldest + off) % WEB_SPAN_RING_CAP];
-            if slot.0 != cur_gen {
+            if slot.from_gen != cur_alias {
                 out.clear();
                 return false;
             }
             tmp.clear();
-            compose_spans(out, &slot.2, &mut tmp);
+            compose_spans(out, &slot.spans, &mut tmp);
             std::mem::swap(out, &mut tmp);
-            cur_gen = slot.1;
-            if cur_gen == to_gen {
+            cur_alias = slot.to_alias;
+            if slot.to_gen == to_gen || cur_alias == to_gen {
                 return true;
             }
             off += 1;

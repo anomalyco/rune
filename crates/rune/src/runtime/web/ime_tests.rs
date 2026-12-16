@@ -350,6 +350,7 @@ struct TwoFieldsState {
     show_a: bool,
     read_only_a: bool,
     clear_a_on_change: bool,
+    no_focus_rescue: bool,
 }
 
 impl Default for TwoFieldsState {
@@ -360,11 +361,15 @@ impl Default for TwoFieldsState {
             show_a: true,
             read_only_a: false,
             clear_a_on_change: false,
+            no_focus_rescue: false,
         }
     }
 }
 
-fn two_fields_view(s: &TwoFieldsState, _: &mut Cx<TwoFieldsState>) -> El {
+fn two_fields_view(s: &TwoFieldsState, cx: &mut Cx<TwoFieldsState>) -> El {
+    if s.no_focus_rescue {
+        cx.no_focus_rescue();
+    }
     let mut items = Vec::new();
     if s.show_a {
         let mut a = crate::text_input(&s.a, crate::TextStyle::new(14.0, 400.0))
@@ -799,7 +804,8 @@ fn focus_switch_blur_unmount_and_programmatic_edit_never_leak_or_stick_composing
     bridge.dom = "otherま".into();
     rt.web_edit(&preedit_ev(&a, "other", 5, 5, "ま"), &mut bridge.mirror);
     rt.frame(0.0);
-    rt.update(|s, _| s.show_a = false);
+    // Opt out of focus rescue; otherwise `focus_fallback` moves focus to mounted sibling `b`.
+    rt.update(|s, _| { s.no_focus_rescue = true; s.show_a = false; });
     rt.frame(0.0);
     bridge.sync_input(&mut rt, false, false);
     assert!(!bridge.composing && bridge.key.is_empty());
