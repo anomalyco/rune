@@ -9,7 +9,128 @@ use crate::dx12::{Dx12Error, map_texture_format, map_texture_format_srv};
 use crate::types;
 use crate::win_com::d3d12::*;
 
-use super::Dx12CommandEncoder;
+use super::{Dx12CommandEncoder, PendingBarrier};
+
+/// Texture read-only states that D3D12 allows OR-combining on a single subresource.
+pub(crate) const TEXTURE_COMBINABLE_READ_STATES: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_DEPTH_READ.0
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_COPY_SOURCE.0,
+);
+
+/// Returns `true` when `state` is non-zero and consists solely of combinable texture read states.
+#[inline]
+pub(crate) const fn is_combinable_texture_read_state(state: D3D12_RESOURCE_STATES) -> bool {
+    state.0 != 0 && (state.0 & !TEXTURE_COMBINABLE_READ_STATES.0) == 0
+}
+
+/// Bit-ORs `prev` and `target` when both are combinable texture read states; otherwise returns `target`.
+#[inline]
+pub(crate) const fn combine_texture_state(
+    prev: D3D12_RESOURCE_STATES,
+    target: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_STATES {
+    if is_combinable_texture_read_state(prev) && is_combinable_texture_read_state(target) {
+        D3D12_RESOURCE_STATES(prev.0 | target.0)
+    } else {
+        target
+    }
+}
+
+/// Plans `D3D12_DSV_FLAGS` and per-plane target states (`[plane 0, plane 1]`) for a render-pass
+/// depth-stencil attachment.
+///
+/// Two-plane formats (`d3d12_plane_count == 2`) mark each plane without write operations (or
+/// excluded by `aspect`) read-only with `DEPTH_READ`. Single-plane depth-only formats only ever
+/// set `READ_ONLY_DEPTH` (never `READ_ONLY_STENCIL`) and leave plane `1` as `None`.
+#[inline]
+pub(crate) fn plan_dsv_attachment(
+    view_format: types::TextureFormat,
+    aspect: types::TextureAspect,
+    has_depth_ops: bool,
+    has_stencil_ops: bool,
+) -> (D3D12_DSV_FLAGS, [Option<D3D12_RESOURCE_STATES>; 2]) {
+    if d3d12_plane_count(view_format) == 2 {
+        let depth_write = view_format.has_depth_aspect()
+            && aspect != types::TextureAspect::StencilOnly
+            && has_depth_ops;
+        let stencil_write = view_format.has_stencil_aspect()
+            && aspect != types::TextureAspect::DepthOnly
+            && has_stencil_ops;
+        let mut flags = D3D12_DSV_FLAG_NONE;
+        let p0 = if depth_write {
+            D3D12_RESOURCE_STATE_DEPTH_WRITE
+        } else {
+            flags |= D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+            D3D12_RESOURCE_STATE_DEPTH_READ
+        };
+        let p1 = if stencil_write {
+            D3D12_RESOURCE_STATE_DEPTH_WRITE
+        } else {
+            flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+            D3D12_RESOURCE_STATE_DEPTH_READ
+        };
+        (flags, [Some(p0), Some(p1)])
+    } else if has_depth_ops && aspect != types::TextureAspect::StencilOnly {
+        (D3D12_DSV_FLAG_NONE, [Some(D3D12_RESOURCE_STATE_DEPTH_WRITE), None])
+    } else {
+        (D3D12_DSV_FLAG_READ_ONLY_DEPTH, [Some(D3D12_RESOURCE_STATE_DEPTH_READ), None])
+    }
+}
+
+/// Inserts or coalesces a non-UAV transition `(resource, subresource, before -> after)` across
+/// the un-flushed `barriers` batch, returning `true` only when a new entry was pushed.
+///
+/// Scanning in reverse merges non-adjacent transitions for the same `(resource, subresource)` so
+/// a single `ResourceBarrier` call never contains duplicate subresource transitions, and drops
+/// entries whose combined `before == after`. Because pending barriers flush before every draw,
+/// dispatch, copy, clear, or resolve, transitioning away from `UNORDERED_ACCESS` also drops any
+/// redundant un-flushed UAV barrier for the matching `(resource, subresource)`.
+pub(super) fn coalesce_transition_entry<R: PartialEq + Clone>(
+    barriers: &mut Vec<PendingBarrier<R>>,
+    resource: &R,
+    subresource: u32,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> bool {
+    if before == after {
+        return false;
+    }
+    if after != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+        barriers.retain(|b| !(b.is_uav && b.resource == *resource && b.subresource == subresource));
+    }
+    for idx in (0..barriers.len()).rev() {
+        let entry = &mut barriers[idx];
+        if entry.is_uav || entry.resource != *resource {
+            continue;
+        }
+        if entry.subresource != subresource {
+            if entry.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                || subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+            {
+                break;
+            }
+            continue;
+        }
+        if entry.after == before {
+            entry.after = after;
+            if entry.before == entry.after {
+                barriers.remove(idx);
+            }
+            return false;
+        }
+        break;
+    }
+    barriers.push(PendingBarrier {
+        resource: resource.clone(),
+        subresource,
+        before,
+        after,
+        is_uav: false,
+    });
+    true
+}
 /// Number of D3D12 subresource planes for `format` (`2` for `Stencil8`, combined
 /// depth-stencil, `NV12`, and `P010`; `1` otherwise).
 #[inline]
@@ -336,7 +457,7 @@ pub(crate) fn build_uav_desc(
     uav_desc
 }
 
-/// Builds a `D3D12_DEPTH_STENCIL_VIEW_DESC` targeting the exact mip and array slice.
+/// Builds a `D3D12_DEPTH_STENCIL_VIEW_DESC` targeting the exact mip and array slice with `flags`.
 pub(crate) fn build_dsv_desc(
     texture: &Dx12Texture,
     format: types::TextureFormat,
@@ -344,10 +465,11 @@ pub(crate) fn build_dsv_desc(
     base_mip: u32,
     base_layer: u32,
     layer_count: u32,
+    flags: D3D12_DSV_FLAGS,
 ) -> D3D12_DEPTH_STENCIL_VIEW_DESC {
     let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
         Format: map_texture_format(format),
-        Flags: D3D12_DSV_FLAG_NONE,
+        Flags: flags,
         ..Default::default()
     };
     let is_array = is_array_view(texture, view_dim, base_layer);
@@ -376,6 +498,29 @@ pub(crate) fn build_dsv_desc(
 }
 
 impl Dx12CommandEncoder {
+    /// Queues per-plane transitions planned by [`plan_dsv_attachment`] across `view`'s mip/layer range.
+    pub(super) fn queue_dsv_attachment_planes(
+        &mut self,
+        view: &Dx12TextureView,
+        planes: [Option<D3D12_RESOURCE_STATES>; 2],
+    ) {
+        let tex = &view.texture;
+        let mips = view_mip_range(view);
+        for layer in view_layer_range(view) {
+            for mip in mips.clone() {
+                for (plane, target) in planes.into_iter().enumerate() {
+                    if let Some(state) = target {
+                        self.queue_texture_subresource(
+                            tex,
+                            tex.calc_subresource_plane(mip, layer, plane as u32),
+                            state,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Zero-fills a subrange of `buffer` via the device upload ring.
     pub fn clear_buffer(
         &mut self,

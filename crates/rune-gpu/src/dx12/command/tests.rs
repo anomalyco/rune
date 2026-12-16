@@ -249,3 +249,152 @@ fn inferred_view_dimension_and_srv_uav_array_slice_descriptors() {
         assert_eq!((arr.MipSlice, arr.FirstArraySlice, arr.ArraySize, arr.PlaneSlice), (1, 1, 1, 0));
     }
 }
+
+#[test]
+fn combine_texture_state_merges_depth_read_srv_and_copy_source_only() {
+    use super::clear::{
+        TEXTURE_COMBINABLE_READ_STATES, combine_texture_state, is_combinable_texture_read_state,
+    };
+
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let present = D3D12_RESOURCE_STATE_PRESENT;
+    let dr = D3D12_RESOURCE_STATE_DEPTH_READ;
+    let cs = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    let dw = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let copy_dst = D3D12_RESOURCE_STATE_COPY_DEST;
+
+    assert_eq!(TEXTURE_COMBINABLE_READ_STATES, dr | cs | ps | copy_src);
+    for st in [dr, cs, ps, copy_src, dr | ps, cs | ps, dr | cs | ps, dr | cs | ps | copy_src] {
+        assert!(is_combinable_texture_read_state(st), "expected {st:?} to be combinable");
+    }
+    for st in [
+        common,
+        present,
+        dw,
+        rt,
+        uav,
+        copy_dst,
+        D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+        D3D12_RESOURCE_STATE_RESOLVE_DEST,
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        dr | dw,
+        ps | copy_dst,
+    ] {
+        assert!(!is_combinable_texture_read_state(st), "expected {st:?} NOT to be combinable");
+        assert_eq!(combine_texture_state(dr | ps, st), st);
+        assert_eq!(combine_texture_state(st, dr), dr);
+    }
+
+    let dr_ps = combine_texture_state(dr, ps);
+    assert_eq!(dr_ps, dr | ps);
+    assert_eq!(combine_texture_state(dr_ps, dr), dr_ps);
+    assert_eq!(combine_texture_state(dr_ps, ps), dr_ps);
+    let dr_srv = combine_texture_state(dr_ps, cs);
+    assert_eq!(dr_srv, dr | ps | cs);
+    let all = combine_texture_state(dr_srv, copy_src);
+    assert_eq!(all, TEXTURE_COMBINABLE_READ_STATES);
+    assert_eq!(combine_texture_state(all, copy_src), all);
+    assert_eq!(combine_texture_state(uav, uav), uav);
+}
+
+#[test]
+fn plan_dsv_attachment_assigns_exact_read_only_flags_and_per_plane_states() {
+    use super::clear::plan_dsv_attachment;
+    use crate::types::{TextureAspect as Ta, TextureFormat as Tf};
+
+    let none = D3D12_DSV_FLAG_NONE;
+    let ro_d = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+    let ro_s = D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+    let dw = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    let dr = D3D12_RESOURCE_STATE_DEPTH_READ;
+
+    for fmt in [Tf::Depth24PlusStencil8, Tf::Depth32FloatStencil8] {
+        assert_eq!(plan_dsv_attachment(fmt, Ta::All, true, true), (none, [Some(dw), Some(dw)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::All, false, true), (ro_d, [Some(dr), Some(dw)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::All, true, false), (ro_s, [Some(dw), Some(dr)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::All, false, false), (ro_d | ro_s, [Some(dr), Some(dr)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::DepthOnly, true, true), (ro_s, [Some(dw), Some(dr)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::StencilOnly, true, true), (ro_d, [Some(dr), Some(dw)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::DepthOnly, false, true), (ro_d | ro_s, [Some(dr), Some(dr)]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::StencilOnly, true, false), (ro_d | ro_s, [Some(dr), Some(dr)]));
+    }
+
+    assert_eq!(plan_dsv_attachment(Tf::Stencil8, Ta::All, false, true), (ro_d, [Some(dr), Some(dw)]));
+    assert_eq!(plan_dsv_attachment(Tf::Stencil8, Ta::All, true, true), (ro_d, [Some(dr), Some(dw)]));
+    assert_eq!(plan_dsv_attachment(Tf::Stencil8, Ta::All, false, false), (ro_d | ro_s, [Some(dr), Some(dr)]));
+
+    for fmt in [Tf::Depth16Unorm, Tf::Depth24Plus, Tf::Depth32Float] {
+        for has_stencil in [false, true] {
+            let (wf, wp) = plan_dsv_attachment(fmt, Ta::All, true, has_stencil);
+            assert_eq!((wf, wp), (none, [Some(dw), None]));
+            assert!(!wf.contains(ro_s));
+
+            let (rf, rp) = plan_dsv_attachment(fmt, Ta::All, false, has_stencil);
+            assert_eq!((rf, rp), (ro_d, [Some(dr), None]));
+            assert!(!rf.contains(ro_s));
+        }
+        assert_eq!(plan_dsv_attachment(fmt, Ta::DepthOnly, false, false), (ro_d, [Some(dr), None]));
+        assert_eq!(plan_dsv_attachment(fmt, Ta::DepthOnly, true, false), (none, [Some(dw), None]));
+    }
+}
+
+#[test]
+fn non_adjacent_pending_barrier_coalescing_eliminates_duplicate_subresource_transitions() {
+    use super::PendingBarrier;
+    use super::clear::coalesce_transition_entry;
+
+    let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    let dw = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    let dr = D3D12_RESOURCE_STATE_DEPTH_READ;
+    let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    let ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    let copy_dst = D3D12_RESOURCE_STATE_COPY_DEST;
+    let tb = |resource, subresource, before, after| PendingBarrier {
+        resource, subresource, before, after, is_uav: false,
+    };
+    let ub = |resource, subresource| PendingBarrier {
+        resource, subresource, before: uav, after: uav, is_uav: true,
+    };
+
+    // Non-adjacent texture subresource merge and round-trip cancellation across another resource.
+    let mut b: Vec<PendingBarrier<u32>> = Vec::new();
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, dw, dw));
+    assert!(b.is_empty());
+    assert!(coalesce_transition_entry(&mut b, &1, 0, dw, dr));
+    assert!(coalesce_transition_entry(&mut b, &2, 0, rt, ps));
+    assert!(coalesce_transition_entry(&mut b, &1, 1, dw, ps));
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, dr, dr | ps));
+    assert_eq!(b, [tb(1, 0, dw, dr | ps), tb(2, 0, rt, ps), tb(1, 1, dw, ps)]);
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, dr | ps, dw));
+    assert_eq!(b, [tb(2, 0, rt, ps), tb(1, 1, dw, ps)]);
+
+    // Non-adjacent buffer transitions (`ALL_SUBRESOURCES`) coalesce and cancel cleanly.
+    b.clear();
+    assert!(coalesce_transition_entry(&mut b, &10, all, copy_dst, copy_src));
+    assert!(coalesce_transition_entry(&mut b, &11, all, copy_dst, uav));
+    assert!(!coalesce_transition_entry(&mut b, &10, all, copy_src, copy_src | ps));
+    assert_eq!(b, [tb(10, all, copy_dst, copy_src | ps), tb(11, all, copy_dst, uav)]);
+    assert!(!coalesce_transition_entry(&mut b, &10, all, copy_src | ps, copy_dst));
+    assert_eq!(b, [tb(11, all, copy_dst, uav)]);
+
+    // Transitioning away from UAV drops redundant un-flushed UAV barriers for the same subresource only.
+    b = vec![tb(1, 0, rt, uav), ub(1, 0), ub(1, 1), ub(2, 0)];
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, uav, ps));
+    assert_eq!(b, [tb(1, 0, rt, ps), ub(1, 1), ub(2, 0)]);
+
+    b = vec![ub(1, 0), tb(1, 0, rt, uav)];
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, uav, rt));
+    assert!(b.is_empty());
+
+    // Never coalesce across a mismatched `ALL_SUBRESOURCES` boundary for the same resource.
+    b = vec![tb(3, 0, dw, dr), tb(3, all, dr, ps)];
+    assert!(coalesce_transition_entry(&mut b, &3, 0, ps, copy_src));
+    assert_eq!(b, [tb(3, 0, dw, dr), tb(3, all, dr, ps), tb(3, 0, ps, copy_src)]);
+}
