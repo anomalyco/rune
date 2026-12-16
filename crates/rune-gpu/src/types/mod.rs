@@ -243,8 +243,8 @@ impl Extent3d {
     pub fn physical_size(&self, format: TextureFormat) -> Self {
         let (bw, bh) = format.block_dimensions();
         Self {
-            width: self.width.div_ceil(bw) * bw,
-            height: self.height.div_ceil(bh) * bh,
+            width: self.width.div_ceil(bw).saturating_mul(bw),
+            height: self.height.div_ceil(bh).saturating_mul(bh),
             depth_or_array_layers: self.depth_or_array_layers,
         }
     }
@@ -266,15 +266,17 @@ impl Extent3d {
     #[must_use]
     pub fn mip_level_size(&self, level: u32, dim: TextureDimension) -> Self {
         Self {
-            width: u32::max(1, self.width >> level),
+            width: u32::max(1, self.width.checked_shr(level).unwrap_or(0)),
             height: match dim {
                 TextureDimension::D1 => 1,
-                _ => u32::max(1, self.height >> level),
+                _ => u32::max(1, self.height.checked_shr(level).unwrap_or(0)),
             },
             depth_or_array_layers: match dim {
                 TextureDimension::D1 => 1,
                 TextureDimension::D2 => self.depth_or_array_layers,
-                TextureDimension::D3 => u32::max(1, self.depth_or_array_layers >> level),
+                TextureDimension::D3 => {
+                    u32::max(1, self.depth_or_array_layers.checked_shr(level).unwrap_or(0))
+                }
             },
         }
     }
@@ -571,3 +573,6 @@ impl<'a, T> WriteOnly<'a, [T]> {
         (WriteOnly(chunks), WriteOnly(rem))
     }
 }
+
+#[cfg(test)]
+mod tests;
