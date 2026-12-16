@@ -45,7 +45,7 @@ fn merge_uncopied(content: &str, uncopied: &[(u32, u32)]) -> Vec<(usize, usize)>
             (a < b).then_some((a, b))
         })
         .collect();
-    ranges.sort_unstable_by_key(|r| r.0);
+    rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| a.0 < b.0);
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (a, b) in ranges {
         if let Some(last) = merged.last_mut().filter(|last| a <= last.1) {
@@ -76,7 +76,9 @@ fn normalize_replacements<'a>(
             (a < b).then_some((a, b, label.as_str()))
         })
         .collect();
-    ranges.sort_by_key(|&(a, b, _)| (a, b));
+    // Stable two-pass LSD sort keeps exact `(a, b)` tie order without truncating `usize`.
+    rune_core::sort::sort_by_u64_key_stable(&mut ranges, |&(_, b, _)| b as u64);
+    rune_core::sort::sort_by_u64_key_stable(&mut ranges, |&(a, _, _)| a as u64);
     let mut out: Vec<(usize, usize, &'a str)> = Vec::with_capacity(ranges.len());
     for (a, b, label) in ranges {
         if let Some(prev) = out.last_mut() {

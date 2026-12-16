@@ -51,7 +51,7 @@ pub(crate) fn field_display_misspelled(
 
 fn merge_ranges(out: &mut Vec<(usize, usize)>) {
     if out.len() > 1 {
-        out.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(out, |a, b| a < b);
         out.dedup_by(|next, prev| {
             if next.0 <= prev.1 {
                 prev.1 = prev.1.max(next.1);

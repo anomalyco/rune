@@ -235,7 +235,7 @@ pub(crate) fn build_lines_box_impl(view: SemanticView<'_>, i: usize, w: &Walk) -
                 }
             }
             if bands.len() > 1 {
-                bands.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut bands, |a, b| a < b);
                 bands.dedup_by(|next, prev| {
                     if next.0 <= prev.1.saturating_add(256) {
                         prev.1 = prev.1.max(next.1);
@@ -260,7 +260,7 @@ pub(crate) fn build_lines_box_impl(view: SemanticView<'_>, i: usize, w: &Walk) -
                     }
                 }
                 if elided_misspelled.len() > 1 {
-                    elided_misspelled.sort_unstable();
+                    rune_core::sort::small_sort_unstable_by(&mut elided_misspelled, |a, b| a < b);
                     elided_misspelled.dedup_by(|next, prev| {
                         if next.0 <= prev.1 {
                             prev.1 = prev.1.max(next.1);

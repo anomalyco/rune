@@ -275,12 +275,14 @@ impl IosWalker<'_> {
             return;
         }
 
-        groups.sort_by(|a, b| {
+        // Each group's index (`a.0`) is unique, so both comparators are strict total orders.
+        rune_core::sort::small_sort_unstable_by(&mut groups, |a, b| {
             let ay = a.2.y + 0.5 * a.2.height;
             let by = b.2.y + 0.5 * b.2.height;
             ay.total_cmp(&by)
                 .then_with(|| a.2.x.total_cmp(&b.2.x))
                 .then_with(|| a.0.cmp(&b.0))
+                .is_lt()
         });
 
         let mut band_start = 0usize;
@@ -290,8 +292,9 @@ impl IosWalker<'_> {
             while band_end < groups.len() && same_line_band(anchor, groups[band_end].2) {
                 band_end += 1;
             }
-            groups[band_start..band_end]
-                .sort_by(|a, b| a.2.x.total_cmp(&b.2.x).then_with(|| a.0.cmp(&b.0)));
+            rune_core::sort::small_sort_unstable_by(&mut groups[band_start..band_end], |a, b| {
+                a.2.x.total_cmp(&b.2.x).then_with(|| a.0.cmp(&b.0)).is_lt()
+            });
             band_start = band_end;
         }
 
