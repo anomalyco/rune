@@ -821,7 +821,7 @@ fn windows_thin_bundle_missing_companion_dll_fails_closed_and_legacy_exe_passes(
     }
 
     let (bytes, sha) = tar_zst_fixtures::pack_and_hash(&src_tree, &root.join("v2.tar.zst"));
-    let mut cfg = UpdaterConfig::new("Acme", "1.0.0")
+    let mut cfg = UpdaterConfig::new("Acme", "1.0.0").with_channels(BuildChannel::Dev, "dev")
         .with_companion_dll("acme.dll")
         .with_updates_dir(&updates);
     cfg.trust.signature_mode = crate::trust::SignatureMode::Disabled;
