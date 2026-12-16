@@ -403,32 +403,40 @@ fn kit_combobox_tall_render_chip_custom_render_chip_with_german_labels_and_backs
     press(&mut rt, Key::Backspace, Mods::default());
     assert_eq!(rt.state.selected, ["alpha", "beta"]);
     assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-beta"));
-    assert!(polite_announcements(&rt).iter().any(|m| m == "Gamma entfernt"));
+    let announced = |rt: &Runtime<KitChipApp>, want: &str| {
+        polite_announcements(rt).iter().any(|m| m.trim_end_matches('\u{200B}') == want)
+    };
+    assert!(announced(&rt, "Gamma entfernt"));
 
-    // Switch to render_chip_with and click the custom remove button bound via ComboboxChipRemove::bind.
+    // Close the blocking popover scrim, switch to render_chip_with, and click the custom remove
+    // button bound via ComboboxChipRemove::bind.
     rt.update(|s, _| {
+        s.combo.close();
         s.mode = KitChipMode::CustomRenderChipWith;
         s.backspace_focuses_chip = false;
     });
+    rt.settle_all();
     rt.frame(0.0);
+    assert!(!rt.state.combo.is_open());
     let tree = rt.accessibility_json();
     let rm_alpha = find_a11y(&tree, "tags-chip-remove-alpha").expect("custom remove alpha");
     assert_eq!(rm_alpha["role"], "button");
     assert_eq!(rm_alpha["name"], "Alpha entfernen");
     click_el(&mut rt, "tags-chip-remove-alpha");
+    assert!(!rt.state.combo.is_open(), "chip remove must not reopen popover");
     assert_eq!(rt.state.selected, ["beta"]);
-    assert!(polite_announcements(&rt).iter().any(|m| m == "Alpha entfernt"));
+    assert!(announced(&rt, "Alpha entfernt"));
 
-    // Return to search and verify default backspace_focuses_chip(false) removes immediately.
-    rt.update(|s, _| {
-        s.combo.set_focused_chip(None);
-        s.combo.search_mut().focused = true;
-    });
+    // Reopen popover and verify default backspace_focuses_chip(false) removes immediately.
+    click_el(&mut rt, "chevron");
+    rt.settle_all();
     rt.frame(0.0);
+    assert!(rt.state.combo.is_open());
+    assert!(rt.state.combo.search().focused);
     press(&mut rt, Key::Backspace, Mods::default());
     assert!(rt.state.selected.is_empty());
     assert!(rt.state.combo.search().focused);
-    assert!(polite_announcements(&rt).iter().any(|m| m == "Beta entfernt"));
+    assert!(announced(&rt, "Beta entfernt"));
 }
 
 #[test]
