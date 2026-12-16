@@ -181,20 +181,26 @@ impl<'a> AnimDecoder<'a> {
     /// Decodes and composites the next frame into caller-supplied `dst` (`width * height * 4`
     /// bytes) using `alpha_mode`, returning `Ok(Some(duration_ms))` or `Ok(None)` when exhausted.
     ///
-    /// An `InvalidBufferLength` mismatch leaves decoder state untouched; any subsequent decode or
-    /// allocation error transitions the decoder to its terminal state so later calls return
+    /// An `InvalidBufferLength` mismatch leaves decoder state untouched; any decode, canvas-limit,
+    /// or allocation error transitions the decoder to its terminal state so later calls return
     /// `Ok(None)` rather than skipping a frame or compositing onto stale canvas pixels.
     pub fn read_frame_into(
         &mut self,
         dst: &mut [u8],
         alpha_mode: AlphaMode,
     ) -> Result<Option<u32>, WebpError> {
-        let canvas_len = self.limits.check_image_bytes(self.info.width, self.info.height, 4)?;
-        if dst.len() != canvas_len {
-            return Err(WebpError::InvalidBufferLength { expected: canvas_len, actual: dst.len() });
-        }
         if matches!(self.state, DecoderState::Done) {
             return Ok(None);
+        }
+        let canvas_len = match self.limits.check_image_bytes(self.info.width, self.info.height, 4) {
+            Ok(n) => n,
+            Err(e) => {
+                self.state = DecoderState::Done;
+                return Err(e);
+            }
+        };
+        if dst.len() != canvas_len {
+            return Err(WebpError::InvalidBufferLength { expected: canvas_len, actual: dst.len() });
         }
         match self.composite_next_frame(canvas_len) {
             Ok(Some(duration_ms)) => {

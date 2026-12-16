@@ -6,8 +6,8 @@ use rune_webp::{
 };
 
 use super::{
-    BitWriter, encode_vp8l_solid_payload, make_anmf, make_vp8l_chunk, make_vp8x, unhex,
-    vectors::VEC_VP8_SOLID, wrap_riff, write_subimage_single,
+    BitWriter, encode_vp8l_flat_rgba, encode_vp8l_solid_payload, make_anmf, make_vp8l_chunk,
+    make_vp8x, unhex, vectors::VEC_VP8_SOLID, wrap_riff, write_subimage_single,
 };
 
 /// P1-3: `SubtractGreen` on `0xFFFF_FFFF` must wrap per channel without debug-mode `u32` overflow.
@@ -279,6 +279,26 @@ fn truncated_large_headers_and_meta_groups_fail_before_large_allocations() {
         Err(WebpError::MemoryLimitExceeded { .. })
     ));
 
+    // 16x16 multi-color direct VP8L RGB8 decode under a tight 8 KiB budget (allocating and into).
+    let mut rgba16 = Vec::with_capacity(16 * 16 * 4);
+    let mut expected_rgb16 = Vec::with_capacity(16 * 16 * 3);
+    for i in 0u32..(16 * 16) {
+        let r = (i * 17) as u8;
+        let g = (i * 43 + 11) as u8;
+        let b = (i * 97 + 200) as u8;
+        let a = (i * 13) as u8;
+        rgba16.extend_from_slice(&[r, g, b, a]);
+        expected_rgb16.extend_from_slice(&[r, g, b]);
+    }
+    let vp8l_16 = encode_vp8l_flat_rgba(16, 16, &rgba16);
+    let lim_rgb16 = DecodeLimits::new(16, 16, 256, 8 * 1024);
+    let dec_rgb16 = decode_rgb8(&vp8l_16, lim_rgb16).unwrap();
+    assert_eq!(dec_rgb16.info.dimensions(), (16, 16));
+    assert_eq!(dec_rgb16.pixels, expected_rgb16);
+    let mut rgb16_dst = [0u8; 16 * 16 * 3];
+    decode_rgb8_into(&vp8l_16, &mut rgb16_dst, lim_rgb16).unwrap();
+    assert_eq!(rgb16_dst.as_slice(), expected_rgb16.as_slice());
+
     let f0 = make_anmf(
         0,
         0,
@@ -309,7 +329,22 @@ fn truncated_large_headers_and_meta_groups_fail_before_large_allocations() {
     assert_eq!(&rgb_anim.pixels[0..6], &[255, 0, 0, 255, 0, 0]);
     assert_eq!(&rgb_anim.pixels[6..12], &[0, 0, 0, 0, 0, 0]);
     let mut dec_grow = AnimDecoder::new(&anim_grow, def).unwrap();
+    assert_eq!(
+        dec_grow.read_frame_into(&mut [0u8; 8], AlphaMode::Straight),
+        Err(WebpError::InvalidBufferLength { expected: 64, actual: 8 })
+    );
     assert_eq!(&dec_grow.next_composited(AlphaMode::Straight).unwrap().unwrap().pixels[0..4], &[255, 0, 0, 255]);
     assert_eq!(dec_grow.next_composited(AlphaMode::Straight).unwrap().unwrap().pixels, [0, 0, 255, 255].repeat(16));
     assert!(dec_grow.next_composited(AlphaMode::Straight).is_none());
+
+    // Canvas byte-limit failure in read_frame_into transitions to terminal Done state.
+    let mut dec_lim = AnimDecoder::new(&anim_grow, DecodeLimits::new(4, 4, 16, 63)).unwrap();
+    let mut dst_lim = [0u8; 64];
+    assert_eq!(
+        dec_lim.read_frame_into(&mut dst_lim, AlphaMode::Straight),
+        Err(WebpError::MemoryLimitExceeded { needed: Some(64), max: 63 })
+    );
+    assert_eq!(dec_lim.read_frame_into(&mut dst_lim, AlphaMode::Straight), Ok(None));
+    assert_eq!(dec_lim.next_composited(AlphaMode::Straight), None);
+    assert_eq!(dec_lim.next_frame(), None);
 }
