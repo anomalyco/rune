@@ -32,6 +32,18 @@ pub(super) fn for_each_cursor_move_step(
     }
 }
 
+/// Whether `Host::dispatch_mouse_button` still needs to push the OS cursor after running
+/// `dispatch_immediate_pointer`: `run_immediate_dispatch` already calls `sync_platform_core` when
+/// it runs on a shown window, whereas batched dispatch, off-plane events, no-op immediate turns,
+/// and hidden windows still need an immediate `apply_cursor_core`.
+#[inline]
+pub(super) const fn should_sync_cursor_after_mouse_button(
+    immediate_dispatched: bool,
+    was_shown: bool,
+) -> bool {
+    !(immediate_dispatched && was_shown)
+}
+
 #[inline]
 fn drain_wayland_serial(wayland: bool, window: &Window) {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -143,8 +155,10 @@ impl Host {
         let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         // Deferred mouse drags on Linux cross the drag threshold during motion while the
         // original press serial is still current on Wayland.
-        if let Some(action) = app.rt_mut().take_titlebar_action() {
-            l.run_titlebar_action(app.rt_mut(), action);
+        if let Some(action) = app.rt_mut().take_titlebar_action()
+            && l.run_titlebar_action(app.rt_mut(), action)
+        {
+            finish_host_titlebar_action(app, action);
         }
         // AppKit needs the drag session started inside this mouse-dragged event.
         if let Some(start) = drag_out {
@@ -226,11 +240,21 @@ impl Host {
                 | winit::event::TouchPhase::Cancelled
         );
         app.touch(&touch);
-        if let Some(action) = app.rt_mut().take_titlebar_action() {
-            l.run_titlebar_action(app.rt_mut(), action);
+        let mut os_grab = false;
+        if let Some(action) = app.rt_mut().take_titlebar_action()
+            && l.run_titlebar_action(app.rt_mut(), action)
+        {
+            os_grab = finish_host_titlebar_action(app, action);
         }
-        if let Some(edge) = app.rt_mut().take_resize_action() {
-            let _ = l.drag_resize_window(edge);
+        if let Some(edge) = app.rt_mut().take_resize_action()
+            && l.drag_resize_window(edge)
+        {
+            cancel_os_grab_pointer(app);
+            os_grab = true;
+        }
+        if os_grab {
+            let focused = l.window.has_focus();
+            l.apply_cursor_core(app.rt(), focused);
         }
         if let Some(start) = app.rt_mut().take_drag_out() {
             begin_host_drag_out(self.gpu.as_ref(), l, app.rt(), &self.native_handle, scale, start);
@@ -314,11 +338,15 @@ impl Host {
                                 crate::marks::input_handled(false);
                                 app.rt_mut().physical_input(crate::PhysicalInput::Modifiers(map_mods(self.mods)));
                                 // AppKit needs the drag started inside this mouse-down.
-                                if let Some(action) = app.rt_mut().take_titlebar_action() {
-                                    l.run_titlebar_action(app.rt_mut(), action);
+                                if let Some(action) = app.rt_mut().take_titlebar_action()
+                                    && l.run_titlebar_action(app.rt_mut(), action)
+                                {
+                                    finish_host_titlebar_action(app, action);
                                 }
-                                if let Some(edge) = app.rt_mut().take_resize_action() {
-                                    let _ = l.drag_resize_window(edge);
+                                if let Some(edge) = app.rt_mut().take_resize_action()
+                                    && l.drag_resize_window(edge)
+                                {
+                                    cancel_os_grab_pointer(app);
                                 }
                             }
                             (ElementState::Released, false) => app.pointer_up(x, y),
@@ -334,6 +362,7 @@ impl Host {
                         let rt = app.rt_mut();
                         if let Some(menu) = rt.take_window_menu() {
                             chrome::window_menu(&l.window, menu, Some((x * rt.zoom(), y * rt.zoom())));
+                            rt.cancel_pointer();
                         }
                     }
                     _ => match state {
@@ -363,7 +392,15 @@ impl Host {
         if button == MouseButton::Left && !pressed {
             self.control_click = false;
         }
-        if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
+        let was_shown = self.life.shown();
+        let immediate = dispatched && self.dispatch_immediate_pointer(event_loop);
+        if should_sync_cursor_after_mouse_button(immediate, was_shown)
+            && let Some(l) = self.win.as_mut()
+        {
+            let focused = l.window.has_focus();
+            l.apply_cursor_core(self.app.rt(), focused);
+        }
+        if !immediate {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }
         }

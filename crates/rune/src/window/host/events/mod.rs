@@ -118,14 +118,15 @@ impl Host {
         // cannot take quiet-timer, loop-only, macOS satisfied-paint, or stale handover skips.
         self.idle = false;
         if let Some(l) = self.win.as_mut() {
-            let rt = self.app.rt_mut();
-            if let Some(action) = rt.take_titlebar_action() {
-                l.run_titlebar_action(rt, action);
+            if let Some(action) = self.app.rt_mut().take_titlebar_action()
+                && l.run_titlebar_action(self.app.rt_mut(), action)
+            {
+                finish_host_titlebar_action(&mut *self.app, action);
             }
-            if let Some(edge) = rt.take_window_resize_drag()
+            if let Some(edge) = self.app.rt_mut().take_window_resize_drag()
                 && l.drag_resize_window(edge)
             {
-                rt.cancel_pointer();
+                cancel_os_grab_pointer(&mut *self.app);
             }
             crate::window::Presented::invalidate(&mut l.presented);
             l.timer_frame.no_longer_quiet();
@@ -181,6 +182,46 @@ impl Host {
 pub(in crate::window) fn startup_updates<S: 'static>(shared: &Shared<S>, shortcuts: &crate::shortcuts::Guard, run: impl FnMut(crate::app::Update<S>)) {
     let _receiving = shortcuts.receiving();
     shared.take_updates().into_iter().for_each(run);
+}
+
+/// Cancels all active touchscreen contacts before cancelling pointer capture when an OS-level grab
+/// (window drag, resize, or system window menu) takes over, so `RuntimeCore::touching()` cannot
+/// stay stuck `true` and suppress subsequent mouse input.
+pub(in crate::window) fn cancel_os_grab_pointer(app: &mut dyn WindowApp) {
+    if app.rt().touching() {
+        app.driver(|rt, driver| rt.cancel_touch(driver));
+    }
+    app.rt_mut().cancel_pointer();
+}
+
+/// Cancels active touch and pointer state for an OS-level grab and immediately pushes the updated
+/// OS cursor onto `win`.
+pub(in crate::window) fn finish_os_grab(app: &mut dyn WindowApp, win: &mut Win) {
+    cancel_os_grab_pointer(app);
+    let focused = win.window.has_focus();
+    win.apply_cursor_core(app.rt(), focused);
+}
+
+/// Releases host-side pointer and touch state after an OS window drag starts so a swallowed
+/// button-up or touch-end cannot leave contacts, buttons, or captures stuck. Cancels touch and
+/// pointer outright when any touch contact or element pointer interaction is active; on a bare
+/// mouse titlebar drag, releases via `release_off_plane(Primary)` so `buttons_down` and hover
+/// clear while keeping `TitlebarPress::Armed(Pair)` intact for double-click zoom. Leaves
+/// `TitlebarAction::DoubleClick` untouched. Returns `true` when `action` was
+/// `TitlebarAction::Drag`.
+pub(in crate::window) fn finish_host_titlebar_action(
+    app: &mut dyn WindowApp,
+    action: crate::runtime::TitlebarAction,
+) -> bool {
+    if action != crate::runtime::TitlebarAction::Drag {
+        return false;
+    }
+    if app.rt().touching() || app.rt().has_active_pointer_interaction() {
+        cancel_os_grab_pointer(app);
+    } else if app.rt().any_button_down() {
+        let _ = app.release_off_plane(crate::PointerButton::Primary);
+    }
+    true
 }
 
 /// Logical-point deadzone for pure-hover subpixel jitter while a viewport is actively scrolling

@@ -501,17 +501,19 @@ impl Host {
         if (outcome.sync_host || is_left)
             && let Some(l) = self.win.as_mut()
         {
-            let rt = self.app.rt_mut();
-            if let Some(action) = rt.take_titlebar_action() {
-                l.run_titlebar_action(rt, action);
+            if let Some(action) = self.app.rt_mut().take_titlebar_action()
+                && l.run_titlebar_action(self.app.rt_mut(), action)
+            {
+                finish_host_titlebar_action(&mut *self.app, action);
             }
-            if let Some(edge) = rt.take_window_resize_drag()
+            if let Some(edge) = self.app.rt_mut().take_window_resize_drag()
                 && l.drag_resize_window(edge)
             {
-                rt.cancel_pointer();
+                cancel_os_grab_pointer(&mut *self.app);
             }
             if can_sync_cursor {
                 let focused = l.window.has_focus();
+                let rt = self.app.rt_mut();
                 l.apply_pointer_lock_core(rt, focused);
                 l.apply_cursor_core(rt, focused);
             }
