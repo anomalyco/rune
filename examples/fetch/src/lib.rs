@@ -42,8 +42,8 @@ fn format_json(raw: &str) -> Result<String, String> {
 
 #[cfg(target_arch = "wasm32")]
 async fn fetch_json(url: &str) -> Result<String, String> {
+    use js_sys::futures::JsFuture;
     use wasm_bindgen::JsCast;
-    use wasm_bindgen_futures::JsFuture;
 
     let window = web_sys::window().ok_or_else(|| "No browser window".to_string())?;
     let headers = web_sys::Headers::new().map_err(|e| request_error(format_args!("{e:?}")))?;
@@ -70,7 +70,7 @@ fn fetch_target(state: &mut State, initial: bool) {
     state.seq = state.seq.wrapping_add(1);
     let (id, handle) = (state.seq, state.handle.clone());
     state.status = Status::Loading;
-    wasm_bindgen_futures::spawn_local(async move {
+    js_sys::futures::spawn_local(async move {
         let res = fetch_json(&url).await;
         handle.update_if(move |s, tx| {
             if s.seq != id { return false; }

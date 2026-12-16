@@ -210,7 +210,7 @@ fn run_effect(effect: Option<ModuleEffect>) {
     match effect {
         None => {}
         Some(ModuleEffect::StartFetch { attempt, url }) => {
-            wasm_bindgen_futures::spawn_local(async move {
+            js_sys::futures::spawn_local(async move {
                 let outcome = fetch_and_compile(url).await;
                 let event = match outcome {
                     Some(module) => ModuleEvent::Loaded { attempt, module },

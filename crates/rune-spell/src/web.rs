@@ -591,9 +591,9 @@ mod wasm {
     fn load(tag: String, store_gen: u64) {
         let aff = fetch_bytes(&["spell/", tag.as_str(), ".aff"].concat(), f64::from(MAX_DICT_FILE_BYTES), FETCH_TIMEOUT_MS);
         let dic = fetch_bytes(&["spell/", tag.as_str(), ".dic"].concat(), f64::from(MAX_DICT_FILE_BYTES), FETCH_TIMEOUT_MS);
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             let bytes = |v: Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>| v.ok().map(|b| js_sys::Uint8Array::new(&b).to_vec());
-            let (aff, dic) = (bytes(wasm_bindgen_futures::JsFuture::from(aff).await), bytes(wasm_bindgen_futures::JsFuture::from(dic).await));
+            let (aff, dic) = (bytes(rune_core::web_promise::JsFuture::from(aff).await), bytes(rune_core::web_promise::JsFuture::from(dic).await));
             if STATE.with_borrow(|s| s.store_gen != store_gen) { return; }
             let decoded = match (aff, dic) {
                 (Some(aff), Some(dic)) => crate::hunspell::decode_pair(&aff, &dic)

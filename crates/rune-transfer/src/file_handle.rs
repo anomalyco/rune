@@ -711,7 +711,7 @@ fn web_write_blocking(id: u32, bytes: &[u8]) -> io::Result<()> {
 #[cfg(target_arch = "wasm32")]
 async fn web_read_async(id: u32) -> io::Result<Vec<u8>> {
     let promise = (web_ops_or_err()?.read_picked_file)(id);
-    let val = wasm_bindgen_futures::JsFuture::from(promise).await.map_err(js_error_io)?;
+    let val = rune_core::web_promise::JsFuture::from(promise).await.map_err(js_error_io)?;
     bytes_from_js(val)
 }
 
@@ -719,7 +719,7 @@ async fn web_read_async(id: u32) -> io::Result<Vec<u8>> {
 async fn web_read_range_async(id: u32, offset: u64, len: usize) -> io::Result<Vec<u8>> {
     let (start, end) = web_slice_bounds(offset, len)?;
     let promise = (web_ops_or_err()?.read_picked_file_range)(id, start, end);
-    let val = wasm_bindgen_futures::JsFuture::from(promise).await.map_err(js_error_io)?;
+    let val = rune_core::web_promise::JsFuture::from(promise).await.map_err(js_error_io)?;
     bytes_from_js(val)
 }
 
@@ -727,7 +727,7 @@ async fn web_read_range_async(id: u32, offset: u64, len: usize) -> io::Result<Ve
 async fn web_write_async(id: u32, bytes: &[u8]) -> io::Result<()> {
     let arr = js_sys::Uint8Array::from(bytes);
     let promise = (web_ops_or_err()?.write_picked_file)(id, &arr);
-    wasm_bindgen_futures::JsFuture::from(promise).await.map_err(js_error_io)?;
+    rune_core::web_promise::JsFuture::from(promise).await.map_err(js_error_io)?;
     Ok(())
 }
 
