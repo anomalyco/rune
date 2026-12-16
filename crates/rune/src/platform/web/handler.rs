@@ -203,7 +203,7 @@ impl ApplicationHandler<Wake> for Browser {
         if let Some(fonts) = fonts {
             let (slot, proxy, shared) = (self.fonts.clone(), self.proxy.clone(), self.shared.clone());
             let share = !self.document;
-            wasm_bindgen_futures::spawn_local(async move {
+            rune_core::web_promise::spawn_local(async move {
                 let Some(loaded) = super::page_fonts::load_eager_fonts(fonts, share, eager_gen, &shared.quitting, font_key.as_deref()).await else {
                     return;
                 };

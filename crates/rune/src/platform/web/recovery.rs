@@ -331,7 +331,7 @@ impl Browser {
             self.proxy.clone(),
             self.shared.clone(),
         );
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             let result = gpu::try_webgpu(&canvas, features, reject_software, probe_target).await;
             if shared.quitting.load(Ordering::Acquire) {
                 if let Ok((gpu, _)) = result { gpu.device.destroy(); }

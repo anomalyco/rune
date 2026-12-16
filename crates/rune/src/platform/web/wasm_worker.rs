@@ -86,7 +86,7 @@ struct PendingJob {
 /// invocation; cancelling the JS handle immediately and deferring only the `Closure` drop
 /// prevents further callbacks without freeing the active frame.
 fn defer_drop<T: 'static>(value: T) {
-    wasm_bindgen_futures::spawn_local(async move {
+    rune_core::web_promise::spawn_local(async move {
         drop(value);
     });
 }

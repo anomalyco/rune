@@ -104,7 +104,7 @@ pub(super) fn vacate() {
     URL_SYNC.with_borrow_mut(crate::platform::web_history::UrlSyncHub::clear);
     crate::platform::web_history::clear_live_page_url();
     if let Some((_, start)) = next {
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             if let Err(e) = start() { super::error(&e, None, false, false); }
         });
     }

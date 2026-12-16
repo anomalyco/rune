@@ -29,8 +29,8 @@ pub(crate) fn show(shown: Shown) {
         Ok(promise) => promise,
         Err(error) => return reply.send(Err(ShareError::Failed(describe(&error)))),
     };
-    wasm_bindgen_futures::spawn_local(async move {
-        let result = match wasm_bindgen_futures::JsFuture::from(promise).await {
+    rune_core::web_promise::spawn_local(async move {
+        let result = match rune_core::web_promise::JsFuture::from(promise).await {
             Ok(_) => Ok(Some("navigator.share".into())),
             Err(error) if name(&error).as_deref() == Some("AbortError") => Ok(None),
             Err(error) => Err(ShareError::Failed(describe(&error))),

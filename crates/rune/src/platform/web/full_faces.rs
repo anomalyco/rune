@@ -86,8 +86,8 @@ fn load_on_demand(
         }
     });
     let bytes = super::platform::fetch_bytes(&url);
-    wasm_bindgen_futures::spawn_local(async move {
-        let decoded = match wasm_bindgen_futures::JsFuture::from(bytes).await {
+    rune_core::web_promise::spawn_local(async move {
+        let decoded = match rune_core::web_promise::JsFuture::from(bytes).await {
             Ok(bytes) => super::page_fonts::decode_fetched_font_keep_wire(
                 &url,
                 js_sys::Uint8Array::new(&bytes).to_vec(),
@@ -197,12 +197,12 @@ fn load(
         let bytes = super::platform::fetch_bytes(&url);
         (url, bytes)
     }).collect();
-    wasm_bindgen_futures::spawn_local(async move {
+    rune_core::web_promise::spawn_local(async move {
         if all_or_none {
             // Await all compressed responses first so a missing face aborts before any register.
             let mut raw_files = Vec::with_capacity(files.len());
             for (url, bytes) in files {
-                match wasm_bindgen_futures::JsFuture::from(bytes).await {
+                match rune_core::web_promise::JsFuture::from(bytes).await {
                     Ok(bytes) => raw_files.push((url, js_sys::Uint8Array::new(&bytes).to_vec())),
                     Err(e) => {
                         let note = format!("rune: {url} did not load, so text outside Latin, Greek and Cyrillic draws in fallback fonts:");
@@ -240,7 +240,7 @@ fn load(
         // Late / on-demand batch: decode, share compact WOFF2, and register each font one at a
         // time so every temporary uncompressed buffer drops before the next WOFF2 decodes.
         for (url, bytes) in files {
-            match wasm_bindgen_futures::JsFuture::from(bytes).await {
+            match rune_core::web_promise::JsFuture::from(bytes).await {
                 Ok(bytes) => {
                     let Some(decoded) = super::page_fonts::decode_fetched_font_keep_wire(
                         &url,

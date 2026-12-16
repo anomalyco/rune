@@ -68,8 +68,8 @@ mod runtime {
     use super::{BadgeOp, apply_badge_op};
     use crate::taskbar::{AppBadge, AppBadgeError};
     use js_sys::{Function, Promise, Reflect};
+    use rune_core::web_promise::{JsFuture, spawn_local};
     use wasm_bindgen::{JsCast, JsValue};
-    use wasm_bindgen_futures::{JsFuture, spawn_local};
 
     fn lookup_method(navigator: &JsValue, name: &str) -> Option<Function> {
         Reflect::get(navigator, &JsValue::from_str(name))

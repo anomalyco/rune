@@ -463,7 +463,7 @@ fn dispatch_effects_with_stale(
     }
 
     for (chunk, attempt, expected_build) in to_fetch {
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             let outcome = invoke_js_load(&chunk, expected_build.as_deref()).await;
             let (timeout_effects, follow_up, saw_stale) = with_runtime(|rt| {
                 // Enforce the deadline against elapsed time BEFORE checking whether this attempt
@@ -563,7 +563,7 @@ async fn invoke_js_load(
     expected_build_id: Option<&str>,
 ) -> Result<Box<str>, SplitError> {
     let promise = start_js_load(logical_name)?;
-    match wasm_bindgen_futures::JsFuture::from(promise).await {
+    match rune_core::web_promise::JsFuture::from(promise).await {
         Ok(val) => extract_build_id(&val, expected_build_id),
         Err(err) => Err(classify_js_error(&err)),
     }

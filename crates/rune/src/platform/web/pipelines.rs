@@ -163,14 +163,14 @@ pub(super) async fn warm(
         }
     };
     drop(discovered);
-    let pipelines = match wasm_bindgen_futures::JsFuture::from(settled).await {
+    let pipelines = match rune_core::web_promise::JsFuture::from(settled).await {
         Ok(p) => p,
         Err(_) => {
             end_replay(&diverted);
             return None;
         }
     };
-    let scopes = wasm_bindgen_futures::JsFuture::from(settled_scopes).await.unwrap_or(JsValue::UNDEFINED);
+    let scopes = rune_core::web_promise::JsFuture::from(settled_scopes).await.unwrap_or(JsValue::UNDEFINED);
     if shared.quitting.load(Ordering::Acquire) {
         end_replay(&diverted);
         return None;
@@ -213,7 +213,7 @@ pub(super) async fn warm(
         let ctx = renderer.core.web_effect_warm_context();
         let bg_device = device.clone();
         let bg_shared = std::sync::Arc::clone(shared);
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             warm_effects_after_core(bg_device, ctx, effects, bg_shared);
         });
     }
@@ -339,7 +339,7 @@ pub(super) fn warm_effects_after_core(
         let weak_cache = weak_cache.clone();
         let shared = std::sync::Arc::clone(&shared);
         let remaining = std::rc::Rc::clone(&remaining);
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             struct CleanupGuard {
                 diverted: std::rc::Rc<JsValue>,
                 remaining: std::rc::Rc<std::cell::Cell<usize>>,
@@ -357,7 +357,7 @@ pub(super) fn warm_effects_after_core(
                 diverted: std::rc::Rc::clone(&diverted),
                 remaining,
             };
-            let Ok(pipelines) = wasm_bindgen_futures::JsFuture::from(settled).await else {
+            let Ok(pipelines) = rune_core::web_promise::JsFuture::from(settled).await else {
                 return;
             };
             if pipelines.is_null() || pipelines.is_undefined() {
