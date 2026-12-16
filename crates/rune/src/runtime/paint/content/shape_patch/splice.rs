@@ -134,7 +134,7 @@ impl RuntimeCore {
             self.instances.len()
         };
         let (_paint_time, _blend) = (
-            crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint),
+            crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Paint),
             crate::theme::scope(self.paint.srgb_blend),
         );
         let s = self.env.scale;
