@@ -35,6 +35,10 @@ fn drain_isolated(pl: &Rc<ParagraphLayout>) -> Rc<ParagraphLayout> {
         return pl.clone();
     }
     let mut verify_ts = local_text_system();
+    // Align `verify_ts` with `pl`'s epoch after additive fallbacks without mutating `pl`.
+    let epoch = pl.shaped_epoch.get();
+    verify_ts.shaped_epoch = epoch;
+    verify_ts.fallback_chain = (epoch, epoch);
     let mut cloned = pl.clone();
     let _ = verify_ts.fill_paragraphs_in_place(&mut cloned, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
     assert!(!cloned.waiting(), "isolated drain must finish all waiting paragraphs");

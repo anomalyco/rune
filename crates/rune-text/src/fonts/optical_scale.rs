@@ -64,6 +64,19 @@ pub(crate) fn sanitize_scale(scale: f32) -> Option<f32> {
     }
 }
 
+/// Returns the effective optical fallback scale for `family_name`, substituting `1.5` when
+/// DirectWrite reports its exact `1.0` unit sentinel for `Microsoft Himalaya`.
+#[cfg(any(windows, test))]
+pub(crate) fn effective_fallback_scale(family_name: &str, reported_scale: f32) -> Option<f32> {
+    if let Some(scale) = sanitize_scale(reported_scale) {
+        Some(scale)
+    } else if reported_scale == 1.0 && family_name.trim().eq_ignore_ascii_case("Microsoft Himalaya") {
+        Some(1.5)
+    } else {
+        None
+    }
+}
+
 /// Records the optical fallback `scale` factor reported for `family_name` (case-insensitive).
 #[cfg(any(windows, test))]
 pub(crate) fn record_family_scale(family_name: &str, scale: f32) {

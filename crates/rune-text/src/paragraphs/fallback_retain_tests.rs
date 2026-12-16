@@ -909,3 +909,64 @@ fn slnt_variable_italic_paragraph_stays_base_clean_across_fontique_sign_bridge()
     assert_eq!(ts.shaped, shaped_before, "base-clean slnt italic layout must promote with 0 shapes");
     assert_eq!(layout_ptrs(pl1), ptrs0);
 }
+
+#[test]
+fn fill_paragraphs_refreshes_stale_waiting_layout_after_additive_fallback() {
+    let mut ts = isolated_inter_ts(false);
+    let style = TextStyle::new(14.0, 400.0);
+    let doc: String = (0..120)
+        .map(|i| if i == 0 { "ime line 000 漢字".to_owned() } else { format!("ascii line {i:03} payload") })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tl0 = ts.layout_text_owned(&editor_input(&doc, &[], style), true, 1.0, Some(420.0), Alignment::Start, None);
+    let mut pl = as_paragraphs(&tl0).clone();
+    let snap = pl.clone();
+    assert!(pl.waiting() && count_notdef(&pl.paragraphs[0].layout) > 0);
+    register_synthetic_cjk(&mut ts);
+
+    let (filled_ref, _) = ts.fill_paragraphs(&snap, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).expect("stale fill_paragraphs");
+    assert!(!filled_ref.waiting() && count_notdef(&filled_ref.paragraphs[0].layout) == 0);
+    assert!(snap.waiting() && count_notdef(&snap.paragraphs[0].layout) > 0, "snapshot must stay immutable");
+
+    assert!(ts.fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).is_some());
+    assert!(!pl.waiting() && pl.shaped_epoch.get() == ts.text_epoch() && count_notdef(&pl.paragraphs[0].layout) == 0);
+
+    // Hard reset must still reject stale fills.
+    let mut ts_hard = isolated_inter_ts(false);
+    let mut pl_hard = as_paragraphs(&ts_hard.layout_text_owned(&editor_input(&doc, &[], style), true, 1.0, Some(420.0), Alignment::Start, None)).clone();
+    ts_hard.drop_shaped();
+    assert!(ts_hard.fill_paragraphs(&pl_hard, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).is_none());
+    assert!(ts_hard.fill_paragraphs_in_place(&mut pl_hard, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).is_none());
+}
+
+#[test]
+fn edit_after_fallback_retains_boot_ascii_bold_span_and_skips_double_shape() {
+    let mut ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER, INTER_SEMI]).families("Inter", "Inter").system_fonts(false));
+    let style = TextStyle::new(14.0, 400.0);
+    let mut doc: String = (0..120)
+        .map(|i| match i {
+            0 => "line 000 café 漢字".to_owned(),
+            27 => "spanned target line 027".to_owned(),
+            _ => format!("ascii line {i:03} payload"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let l27_s = doc.find("spanned target line 027").expect("l27 start");
+    let l27_e = l27_s + "spanned target line 027".len();
+    let spans = vec![Span::new(l27_s, l27_s + 7).bold()];
+    let mut pl = as_paragraphs(&ts.layout_text_owned(&editor_input(&doc, &spans, style), true, 1.0, Some(420.0), Alignment::Start, None)).clone();
+    let lh = pl.waiting_ascii().expect("ascii").height;
+    assert!(ts.fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (25.5 * lh, 30.5 * lh), 0.0).is_some());
+    let line27_rc = pl.resolved_paragraphs().find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped()).expect("l27").layout.clone();
+
+    register_synthetic_cjk(&mut ts);
+    let e_at = doc.find('é').expect("e acute");
+    doc.replace_range(e_at..e_at + 'é'.len_utf8(), "ê");
+    let shaped_before = ts.shaped;
+    let tl1 = ts.layout_text_owned(&editor_input(&doc, &spans, style), true, 1.0, Some(420.0), Alignment::Start, Some(TextLayout::Paragraphs(pl)));
+    assert_eq!(ts.shaped - shaped_before, 1, "edit after fallback must shape only the edited line");
+    let pl1 = as_paragraphs(&tl1);
+    assert!(pl1.waiting() && count_notdef(&pl1.paragraphs[0].layout) == 0);
+    let l27_after = pl1.resolved_paragraphs().find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped()).expect("l27 after");
+    assert!(Rc::ptr_eq(&l27_after.layout, &line27_rc), "boot-ASCII bold span must keep identical Rc<BrokenParagraph>");
+}

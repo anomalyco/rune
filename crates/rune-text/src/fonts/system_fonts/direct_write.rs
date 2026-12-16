@@ -489,10 +489,10 @@ fn mapped_files_for_locale(
             .and_then(|f| f.query_interface::<IDWriteFontFamily1>().ok());
         // Preserve DirectWrite's `scale` out-parameter for undersized system fallback fonts
         // (e.g. `Microsoft Himalaya` for Tibetan) so shaping renders them at full optical size.
-        if let Some(effective_scale) = crate::fonts::optical_scale::sanitize_scale(scale)
-            && let Some(ref fam) = family
+        if let Some(ref fam) = family
             // SAFETY: `fam` is a valid `IDWriteFontFamily1` returned by DirectWrite.
             && let Some(name) = unsafe { localized_family_name(fam) }
+            && let Some(effective_scale) = crate::fonts::optical_scale::effective_fallback_scale(&name, scale)
         {
             crate::fonts::optical_scale::record_family_scale(&name, effective_scale);
         }
