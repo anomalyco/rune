@@ -434,9 +434,9 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
             }
             "--chunk-tag" => {
                 let raw = value_or_next(args, &mut i, "--chunk-tag", inline)?;
-                crate::split::manifest::validate_chunk_tag(&raw)
+                crate::split::manifest::validate_chunk_tag(raw)
                     .map_err(|err| CliError::usage(err.message))?;
-                chunk_tag = Some(raw);
+                chunk_tag = Some(raw.to_owned());
             }
             "--finalize-manifest" => {
                 finalize_dir = Some(PathBuf::from(value_or_next(

@@ -354,12 +354,14 @@ export function createSplitLoader(options = {}) {
     let mainBuildIdVerified = false;
     let mainWasmFetchPromise = null;
     let publishedBuildId = null;
+    let destroyed = false;
     let resolveMainReady;
     const mainReady = new Promise((resolve) => {
         resolveMainReady = resolve;
     });
 
     function publishBuildId(buildId) {
+        if (destroyed) return;
         publishedBuildId = buildId;
         if (target) {
             try {
@@ -371,6 +373,7 @@ export function createSplitLoader(options = {}) {
     }
 
     function maybePublishVerifiedBuildId() {
+        if (destroyed) return;
         if (
             typeof mainBuildIdKnown === 'string'
             && /^[0-9a-f]{16}$/.test(mainBuildIdKnown)
@@ -738,6 +741,7 @@ export function createSplitLoader(options = {}) {
     }
 
     function destroy() {
+        destroyed = true;
         reset();
         if (target) {
             try {

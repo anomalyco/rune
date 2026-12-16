@@ -940,3 +940,86 @@ test('bootRune composes with chunk-loader.js for split WebGPU and WebGL2, expose
         assert.equal('__runeSplitLoad' in stGlobal, false);
     }
 });
+
+test('delayed getManifest() resolution after destroy() never republishes stale __runeBuildId', async () => {
+    const chunkLoaderMod = await import('./web-chunk-loader.mjs');
+    const encodeU32 = (n) => {
+        const out = [];
+        let v = n >>> 0;
+        do {
+            let b = v & 0x7f;
+            v >>>= 7;
+            if (v) b |= 0x80;
+            out.push(b);
+        } while (v);
+        return out;
+    };
+    const encodeStr = (s) => {
+        const bytes = [...new TextEncoder().encode(s)];
+        return [...encodeU32(bytes.length), ...bytes];
+    };
+    const encodeSec = (id, payload) => [id, ...encodeU32(payload.length), ...payload];
+    const encodeCustom = (name, text) =>
+        encodeSec(0, [...encodeStr(name), ...new TextEncoder().encode(text)]);
+    const buildId = 'abcdef0123456789';
+    const mainBytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(5, [1, 0x00, 1]),
+        ...encodeSec(7, [1, ...encodeStr('memory'), 0x02, 0]),
+        ...encodeCustom('rune_build_id', buildId),
+    ]);
+    const manifest = {
+        build_id: buildId,
+        main: { file: 'app_bg.wasm', raw_bytes: mainBytes.length },
+        shared: null,
+        chunks: [{ name: 'settings', file: 'settings.aaaaaaaaaaaa.wasm', raw_bytes: 8, imports: ['main'], split_points: [] }],
+    };
+
+    let releaseManifest;
+    const delayedManifest = new Promise((resolve) => {
+        releaseManifest = () => resolve({ ok: true, status: 200, json: async () => manifest });
+    });
+
+    const raceGlobal = {};
+    let reloads = 0;
+    const res = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        location: { reload() { reloads += 1; } },
+        global: raceGlobal,
+        versions: {
+            chunkLoader: 'cl1234',
+            webgpu: { js: 'gjs', wasm: 'gwasm', manifest: 'gman' },
+            webgl: { js: 'ljs', wasm: 'lwasm', manifest: 'lman' },
+        },
+        fetch: async (url) => {
+            const clean = String(url).split('?')[0];
+            if (clean.endsWith('/app_bg.wasm')) {
+                return { ok: true, status: 200, arrayBuffer: async () => mainBytes.buffer.slice(0) };
+            }
+            if (clean.endsWith('/split-manifest.json')) {
+                return await delayedManifest;
+            }
+            return { ok: false, status: 404 };
+        },
+        importModule: async (specifier) => {
+            if (specifier.includes('chunk-loader.js')) return chunkLoaderMod;
+            // Let compileMain resolve first, then fail the parallel app.js import while getManifest is still pending!
+            await new Promise((r) => setTimeout(r, 15));
+            throw new Error('app.js import failed before manifest settled');
+        },
+    });
+    assert.equal(res.reloaded, true);
+    assert.equal(reloads, 1);
+    assert.equal('__runeSplitLoad' in raceGlobal, false);
+    assert.equal('__runeBuildId' in raceGlobal, false);
+
+    // Now settle the delayed getManifest() promise after destroy() has already run.
+    releaseManifest();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal('__runeBuildId' in raceGlobal, false, 'delayed getManifest after destroy must never republish __runeBuildId');
+    assert.equal('__runeSplitLoad' in raceGlobal, false);
+});

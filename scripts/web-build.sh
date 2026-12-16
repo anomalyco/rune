@@ -1823,27 +1823,28 @@ for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
         sha = hashlib.sha256(data).hexdigest()
         logical = None
         kind = "asset"
-        for rx, log_name, rx_kind in SIDE_PATTERNS:
-            if rx.fullmatch(rel):
-                logical = log_name
-                kind = rx_kind
-                side_assets[log_name] = rel
-                break
-        if logical is None:
-            if rel in ("app.js", "app_bg.wasm", "app-webgl.js", "app-webgl_bg.wasm"):
-                kind = "entry"
-            elif rel in ("loader.js", "chunk-loader.js"):
-                kind = "loader"
-            elif rel in ("split-manifest.json", "split-manifest-webgl.json"):
-                kind = "manifest"
-            elif rel in split_chunk_files:
-                kind = "chunk"
-            elif rel.startswith("snippets/"):
-                kind = "snippet"
-            elif rel.startswith("math/"):
-                kind = "math"
-            elif rel.endswith(".ttf") or rel.endswith(".woff2"):
-                kind = "font"
+        if rel in split_chunk_files:
+            kind = "chunk"
+        else:
+            for rx, log_name, rx_kind in SIDE_PATTERNS:
+                if rx.fullmatch(rel):
+                    logical = log_name
+                    kind = rx_kind
+                    side_assets[log_name] = rel
+                    break
+            if logical is None:
+                if rel in ("app.js", "app_bg.wasm", "app-webgl.js", "app-webgl_bg.wasm"):
+                    kind = "entry"
+                elif rel in ("loader.js", "chunk-loader.js"):
+                    kind = "loader"
+                elif rel in ("split-manifest.json", "split-manifest-webgl.json"):
+                    kind = "manifest"
+                elif rel.startswith("snippets/"):
+                    kind = "snippet"
+                elif rel.startswith("math/"):
+                    kind = "math"
+                elif rel.endswith(".ttf") or rel.endswith(".woff2"):
+                    kind = "font"
         entry = {"path": rel, "kind": kind, "bytes": len(data), "sha256": sha}
         if logical is not None:
             entry["logical"] = logical

@@ -2878,3 +2878,63 @@ test('hashes side assets, prepends plain-object __runeAssetUrls only when side a
         rmSync(ws.dir, { recursive: true, force: true });
     }
 });
+
+test('assets.json classifies split chunks named spell/mermaid/highlights as chunk rather than side_module (#8010)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const fakeRune = join(ws.dir, 'bin', 'rune');
+        writeFileSync(
+            fakeRune,
+            `#!/usr/bin/env bash
+set -euo pipefail
+shift
+finalize_dir=
+out_dir=
+while (($#)); do
+    case "$1" in
+        --finalize-manifest) finalize_dir=$2; shift 2 ;;
+        --out-dir|-o) out_dir=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [[ -n $finalize_dir ]]; then exit 0; fi
+mkdir -p "$out_dir"
+python3 - "$out_dir" <<'PY'
+import json, pathlib, sys
+out = pathlib.Path(sys.argv[1])
+wasm = b"\\x00asm\\x01\\x00\\x00\\x00"
+(out / "main.wasm").write_bytes(wasm)
+(out / "mermaid.1234567890ab.wasm").write_bytes(wasm)
+(out / "spell.abcdef123456.wasm").write_bytes(wasm)
+(out / "highlights.fedcba654321.wasm").write_bytes(wasm)
+man = {
+    "build_id": "0123456789abcdef",
+    "main": {"file": "main.wasm", "hash": "0"*64, "raw_bytes": len(wasm), "brotli_bytes": None},
+    "shared": None,
+    "chunks": [
+        {"name": "highlights", "file": "highlights.fedcba654321.wasm", "hash": "1"*64, "raw_bytes": len(wasm), "brotli_bytes": None, "imports": ["main"], "split_points": []},
+        {"name": "mermaid", "file": "mermaid.1234567890ab.wasm", "hash": "2"*64, "raw_bytes": len(wasm), "brotli_bytes": None, "imports": ["main"], "split_points": []},
+        {"name": "spell", "file": "spell.abcdef123456.wasm", "hash": "3"*64, "raw_bytes": len(wasm), "brotli_bytes": None, "imports": ["main"], "split_points": []},
+    ],
+}
+(out / "split-manifest.json").write_text(json.dumps(man, indent=2) + "\\n", encoding="utf-8")
+PY
+`,
+        );
+        chmodSync(fakeRune, 0o755);
+        const env = { ...ws.env, RUNE_CLI: toPosix(fakeRune) };
+
+        execFileSync('bash', [SCRIPT, 'demo', '--split', '--no-html', '--out', ws.out], { cwd: ws.dir, env });
+        const assetsDoc = JSON.parse(readFileSync(join(ws.out, 'assets.json'), 'utf8'));
+        assert.equal(assetsDoc.schema, 'rune-web-assets-v1');
+        assert.deepEqual(assetsDoc.side_assets, {}, 'split chunks named highlights/mermaid/spell must not populate side_assets');
+        for (const chunkFile of ['highlights.fedcba654321.wasm', 'mermaid.1234567890ab.wasm', 'spell.abcdef123456.wasm']) {
+            const entry = assetsDoc.files.find((f) => f.path === chunkFile);
+            assert.ok(entry, `missing assets.json entry for ${chunkFile}`);
+            assert.equal(entry.kind, 'chunk', `${chunkFile} must be classified as kind="chunk"`);
+            assert.equal('logical' in entry, false, `${chunkFile} must not carry a side-module logical mapping`);
+        }
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
