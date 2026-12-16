@@ -11,13 +11,17 @@ pub(crate) mod use_shaper;
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
-use crate::be::{F2Dot14, Tag, tags, tail_at, try_reserve, try_resize_fill, u16_at, u32_at};
+use crate::be::{F2Dot14, Tag, tags, try_reserve, try_resize_fill, u16_at, u32_at};
 use crate::cmap::Cmap;
 use crate::error::FontError;
-use crate::ot::context::BufEdit;
+use crate::ot::context::{BufEdit, OuterContext};
+use crate::ot::features::{MASK_FRAC_ALL, RangedPlan, TAG_RVRN};
 use crate::ot::gdef::Gdef;
 use crate::ot::gsub::Gsub;
-use crate::ot::layout::{GlyphInfo, LayoutTable, LookupEntry};
+use crate::ot::layout::{
+    GlyphInfo, LayoutTable, LookupEntry, build_feature_subst_index, lookup_indexed_feature_subst,
+    merge_feat_mask,
+};
 use crate::ot::shape::FeatureSetting;
 
 pub use arabic::{JOINING_TABLE_BYTES, JoiningType, compute_joining_masks, joining_type};
@@ -30,7 +34,6 @@ pub use use_shaper::{USE_TABLE_BYTES, UseCategory, categorize as use_category};
 
 pub(crate) const INSERTION_SORT_LIMIT: usize = 32;
 const MAX_STAGED_LINKS: usize = 262_144;
-const MAX_FEATURE_SUBSTS: usize = 65_536;
 const STAGED_MIN_CAP: usize = 64;
 const STAGED_RESERVE_CHUNK: usize = 1024;
 const STAGED_DEDUP_THRESHOLD: usize = 4096;
@@ -40,6 +43,7 @@ pub(crate) fn preprocess(
     shaper: ComplexShaper,
     script: Tag,
     cmap: &Cmap<'_>,
+    outer_chars: (&[char], &[char]),
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
     has_rphf: bool,
@@ -49,7 +53,7 @@ pub(crate) fn preprocess(
     match shaper {
         ComplexShaper::Default | ComplexShaper::Myanmar { is_v2: false } => Ok(()),
         ComplexShaper::Arabic { syriac } => {
-            arabic::apply_masks(glyphs, syriac);
+            arabic::apply_masks_with_context(glyphs, outer_chars.0, outer_chars.1, syriac);
             Ok(())
         }
         ComplexShaper::Hebrew => hebrew::reorder_marks(glyphs, scratch),
@@ -63,7 +67,9 @@ pub(crate) fn preprocess(
         ComplexShaper::Khmer => khmer::preprocess(cmap, glyphs, scratch, max_len),
         ComplexShaper::Myanmar { is_v2: true } => myanmar::preprocess(glyphs, scratch),
         ComplexShaper::Tibetan => tibetan::preprocess(cmap, glyphs, scratch, max_len),
-        ComplexShaper::Use => use_shaper::preprocess(script, cmap, glyphs, scratch, max_len),
+        ComplexShaper::Use => {
+            use_shaper::preprocess(script, cmap, outer_chars, glyphs, scratch, max_len)
+        }
     }
 }
 
@@ -75,6 +81,8 @@ pub(crate) fn run_gsub(
     gsub: Option<Gsub<'_>>,
     lookups: &[LookupEntry],
     gdef: Option<&Gdef<'_>>,
+    outer: OuterContext<'_>,
+    has_fraction: bool,
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
     next_lig_id: &mut u16,
@@ -89,20 +97,25 @@ pub(crate) fn run_gsub(
                 return Ok(());
             };
             for &e in lookups {
-                if stages.contains(&e.stage) {
-                    gsub.apply_lookup(
-                        e.index,
-                        e.value,
-                        e.only_rtlm,
-                        e.mask,
-                        gdef,
-                        glyphs,
-                        next_lig_id,
-                        edits,
-                        max_len,
-                        budget,
-                    )?;
+                if !stages.contains(&e.stage)
+                    || (!has_fraction && e.feat_mask != 0 && (e.feat_mask & !MASK_FRAC_ALL) == 0)
+                {
+                    continue;
                 }
+                gsub.apply_lookup(
+                    e.index,
+                    e.value,
+                    e.only_rtlm,
+                    e.mask,
+                    e.feat_mask,
+                    gdef,
+                    outer,
+                    glyphs,
+                    next_lig_id,
+                    edits,
+                    max_len,
+                    budget,
+                )?;
             }
             Ok(())
         };
@@ -510,14 +523,16 @@ pub(crate) fn collect_staged_lookups(
     shaper: ComplexShaper,
     is_gpos: bool,
     script: Tag,
-    language: Option<Tag>,
+    languages: &[Tag],
     is_rtl: bool,
     features: &[FeatureSetting],
+    ranged: &RangedPlan,
+    var_index: Option<Option<u32>>,
     coords: &[F2Dot14],
     out: &mut Vec<LookupEntry>,
 ) -> Result<bool, FontError> {
     out.clear();
-    let Some(lang_sys) = layout.find_lang_sys(script, language) else {
+    let Some(lang_sys) = layout.find_lang_sys_any(script, languages) else {
         return Ok(false);
     };
     let feature_count = u16_at(layout.feature_list, 0).unwrap_or(0) as usize;
@@ -547,8 +562,11 @@ pub(crate) fn collect_staged_lookups(
         true
     };
 
-    let subst_table = layout.matching_feature_subst(coords);
-    let subst_index = index_feature_subst(subst_table)?;
+    let subst_table = layout.resolve_feature_subst(var_index, coords);
+    let subst_index = match subst_table {
+        Some(st) => build_feature_subst_index(st)?,
+        None => Vec::new(),
+    };
     let mut remaining_links = MAX_STAGED_LINKS;
     let mut dedup_at = STAGED_DEDUP_THRESHOLD;
     let mut has_kern = false;
@@ -563,6 +581,7 @@ pub(crate) fn collect_staged_lookups(
             true,
             is_rtl,
             features,
+            ranged,
             subst_table,
             &subst_index,
             &mut remaining_links,
@@ -587,6 +606,7 @@ pub(crate) fn collect_staged_lookups(
                 false,
                 is_rtl,
                 features,
+                ranged,
                 subst_table,
                 &subst_index,
                 &mut remaining_links,
@@ -604,17 +624,23 @@ fn dedup_staged_lookups(out: &mut Vec<LookupEntry>) {
     if out.len() < 2 {
         return;
     }
-    out.sort_unstable_by_key(|e| (e.stage, e.index));
+    out.sort_unstable_by_key(|e| (e.stage, e.index, e.value, e.feat_mask));
     let mut write = 0usize;
     for read in 0..out.len() {
         let entry = out[read];
-        if write > 0 && out[write - 1].stage == entry.stage && out[write - 1].index == entry.index {
+        if write > 0
+            && out[write - 1].stage == entry.stage
+            && out[write - 1].index == entry.index
+            && (out[write - 1].value == entry.value
+                || (out[write - 1].feat_mask == 0 && entry.feat_mask == 0))
+        {
             out[write - 1].only_rtlm &= entry.only_rtlm;
             out[write - 1].mask = if out[write - 1].mask == 0 || entry.mask == 0 {
                 0
             } else {
                 out[write - 1].mask | entry.mask
             };
+            out[write - 1].feat_mask = merge_feat_mask(out[write - 1].feat_mask, entry.feat_mask);
             if out[write - 1].value == 0 {
                 out[write - 1].value = entry.value;
             }
@@ -626,41 +652,6 @@ fn dedup_staged_lookups(out: &mut Vec<LookupEntry>) {
     out.truncate(write);
 }
 
-fn index_feature_subst(subst_table: Option<&[u8]>) -> Result<Vec<(u16, u32, u32)>, FontError> {
-    let Some(subst) = subst_table else {
-        return Ok(Vec::new());
-    };
-    if u16_at(subst, 0) != Some(1) {
-        return Ok(Vec::new());
-    }
-    let count = u16_at(subst, 4).unwrap_or(0) as usize;
-    let avail = count
-        .min(subst.len().saturating_sub(6) / 6)
-        .min(MAX_FEATURE_SUBSTS);
-    if avail == 0 {
-        return Ok(Vec::new());
-    }
-    let mut index = Vec::new();
-    try_reserve(&mut index, avail)?;
-    let mut sorted = true;
-    for i in 0..avail {
-        let base = 6 + i * 6;
-        if let (Some(fi), Some(off)) = (u16_at(subst, base), u32_at(subst, base + 2)) {
-            if let Some(&(prev, _, _)) = index.last()
-                && fi < prev
-            {
-                sorted = false;
-            }
-            index.push((fi, i as u32, off));
-        }
-    }
-    if !sorted {
-        index.sort_unstable_by_key(|&(fi, ord, _)| (fi, ord));
-    }
-    index.dedup_by_key(|entry| entry.0);
-    Ok(index)
-}
-
 fn add_staged_feature<'a>(
     layout: &LayoutTable<'a>,
     shaper: ComplexShaper,
@@ -669,8 +660,9 @@ fn add_staged_feature<'a>(
     required: bool,
     is_rtl: bool,
     features: &[FeatureSetting],
+    ranged: &RangedPlan,
     subst_table: Option<&'a [u8]>,
-    subst_index: &[(u16, u32, u32)],
+    subst_index: &[(u16, u16, u32)],
     remaining_links: &mut usize,
     dedup_at: &mut usize,
     out: &mut Vec<LookupEntry>,
@@ -678,91 +670,96 @@ fn add_staged_feature<'a>(
     let Some(count) = u16_at(layout.feature_list, 0) else {
         return Ok(false);
     };
-    if feature_idx >= count {
+    if feature_idx >= count || *remaining_links == 0 {
         return Ok(false);
     }
-    let base = 2 + feature_idx as usize * 6;
-    let Some(raw_tag) = u32_at(layout.feature_list, base) else {
+    let Some(raw_tag) = u32_at(layout.feature_list, 2 + feature_idx as usize * 6) else {
         return Ok(false);
     };
     let tag = Tag::from_u32(raw_tag);
-    let user_val = features
-        .iter()
-        .rev()
-        .find(|s| s.tag == tag)
-        .map(|s| s.value);
-    if user_val == Some(0) {
+    let user_val = features.iter().rev().find(|s| s.tag == tag).map(|s| s.value);
+    if !ranged.is_ranged_tag(tag) && user_val == Some(0) {
         return Ok(false);
     }
     let spec = if is_gpos {
         shaper.gpos_stage(tag)
+    } else if tag == TAG_RVRN {
+        Some((0, 0))
     } else {
         shaper.gsub_stage(tag, is_rtl)
     };
-    let (stage, mask, value) = match (spec, user_val, required) {
-        (Some((st, mk)), Some(v), _) => (st, mk, v),
-        (Some((st, mk)), None, _) => (st, mk, 1),
-        (None, Some(v), _) => (if is_gpos { 1 } else { 20 }, 0, v),
-        (None, None, true) => (0, 0, 1),
-        (None, None, false) => return Ok(false),
+    let fallback_stage = if is_gpos { 1 } else { 20 };
+    let (stage, mask) = match (spec, user_val, required, ranged.is_ranged_tag(tag)) {
+        (Some((st, mk)), _, _, _) => (st, mk),
+        (None, Some(_), _, _) | (None, _, _, true) => (fallback_stage, 0),
+        (None, None, true, false) => (0, 0),
+        (None, None, false, false) => return Ok(false),
     };
     let Some(feat) = subst_table
-        .and_then(|st| {
-            let pos = subst_index
-                .binary_search_by_key(&feature_idx, |&(i, _, _)| i)
-                .ok()?;
-            tail_at(st, subst_index[pos].2 as usize)
-        })
+        .and_then(|st| lookup_indexed_feature_subst(st, subst_index, feature_idx))
         .or_else(|| layout.feature_table(feature_idx, None))
     else {
         return Ok(false);
     };
-    let lc = u16_at(feat, 2).unwrap_or(0) as usize;
-    let take = lc
-        .min(feat.len().saturating_sub(4) / 2)
-        .min(*remaining_links);
-    *remaining_links -= take;
-    if take == 0 {
-        return Ok(false);
-    }
-    let mut offset = 0usize;
+    let lc = (u16_at(feat, 2).unwrap_or(0) as usize).min(feat.len().saturating_sub(4) / 2);
     let mut added_any = false;
-    while offset < take {
-        let end = (offset + STAGED_RESERVE_CHUNK).min(take);
-        for i in offset..end {
-            if let Some(li) = u16_at(feat, 4 + i * 2)
-                && li < layout.lookup_count
-            {
-                if out.len() == out.capacity() {
-                    let needed = end - i;
-                    let required_len = out.len().saturating_add(needed);
-                    let max_cap = out
-                        .len()
-                        .saturating_add(*remaining_links)
-                        .saturating_add(take - i)
-                        .min(MAX_STAGED_LINKS)
-                        .max(required_len);
-                    let grow_to = required_len
-                        .max(out.capacity().saturating_mul(2))
-                        .max(STAGED_MIN_CAP)
-                        .min(max_cap);
-                    try_reserve(out, grow_to - out.len())?;
+    let push_mode = |value: u32,
+                     feat_mask: u64,
+                     rem: &mut usize,
+                     dedup_at: &mut usize,
+                     out: &mut Vec<LookupEntry>,
+                     added: &mut bool|
+     -> Result<(), FontError> {
+        let take = lc.min(*rem);
+        *rem -= take;
+        let mut offset = 0usize;
+        while offset < take {
+            let end = (offset + STAGED_RESERVE_CHUNK).min(take);
+            for i in offset..end {
+                if let Some(li) = u16_at(feat, 4 + i * 2)
+                    && li < layout.lookup_count
+                {
+                    if out.len() == out.capacity() {
+                        let required_len = out.len().saturating_add(end - i);
+                        let max_cap = out
+                            .len()
+                            .saturating_add(*rem)
+                            .saturating_add(take - i)
+                            .min(MAX_STAGED_LINKS)
+                            .max(required_len);
+                        let grow_to = required_len
+                            .max(out.capacity().saturating_mul(2))
+                            .max(STAGED_MIN_CAP)
+                            .min(max_cap);
+                        try_reserve(out, grow_to - out.len())?;
+                    }
+                    out.push(LookupEntry {
+                        index: li,
+                        value,
+                        only_rtlm: tag == tags::RTLM,
+                        mask,
+                        feat_mask,
+                        stage,
+                    });
+                    *added = true;
                 }
-                out.push(LookupEntry {
-                    index: li,
-                    value,
-                    only_rtlm: tag == tags::RTLM,
-                    mask,
-                    stage,
-                });
-                added_any = true;
+            }
+            if out.len() >= *dedup_at {
+                dedup_staged_lookups(out);
+                *dedup_at = out.len().saturating_mul(2).max(STAGED_DEDUP_THRESHOLD);
+            }
+            offset = end;
+        }
+        Ok(())
+    };
+    if ranged.is_ranged_tag(tag) {
+        for slot in &ranged.slots {
+            if slot.tag == tag {
+                push_mode(slot.value, slot.bit, remaining_links, dedup_at, out, &mut added_any)?;
             }
         }
-        if out.len() >= *dedup_at {
-            dedup_staged_lookups(out);
-            *dedup_at = out.len().saturating_mul(2).max(STAGED_DEDUP_THRESHOLD);
-        }
-        offset = end;
+    } else {
+        push_mode(user_val.unwrap_or(1), 0, remaining_links, dedup_at, out, &mut added_any)?;
     }
     Ok(tag == tags::KERN && added_any)
 }

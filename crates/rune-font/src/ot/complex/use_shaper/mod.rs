@@ -155,6 +155,7 @@ fn decompose_split_marks(
 pub(crate) fn preprocess(
     script: Tag,
     cmap: &Cmap<'_>,
+    outer_chars: (&[char], &[char]),
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
     max_len: usize,
@@ -163,7 +164,7 @@ pub(crate) fn preprocess(
     decompose_split_marks(cmap, glyphs, scratch, max_len)?;
     sort_marks_by_class(glyphs, scratch, rune_unicode::canonical_combining_class)?;
     if has_arabic_joining(script) {
-        arabic::apply_masks(glyphs, false);
+        arabic::apply_masks_with_context(glyphs, outer_chars.0, outer_chars.1, false);
         if script == tags::MONG {
             reorder::copy_mongolian_vs_masks(glyphs);
         }

@@ -1,0 +1,464 @@
+//! Reusable [`UnicodeBuffer`] / [`GlyphBuffer`] pair with caller-assigned clusters, pre/post
+//! shaping context, and `i32`-quantized glyph positions.
+
+use alloc::vec::Vec;
+
+use crate::be::{GlyphId, Tag, try_reserve};
+use crate::cmap::{Cmap, VariationGlyph};
+use crate::error::FontError;
+use crate::ot::complex::merge_cluster_range;
+use crate::ot::fallback::is_unicode_mark;
+use crate::ot::lang::Language;
+use crate::ot::layout::GlyphInfo as Slot;
+use crate::ot::shape::{Direction, ShapeBuffer};
+
+/// Maximum number of pre- or post-context codepoints retained on a [`UnicodeBuffer`].
+pub const MAX_CONTEXT_CODEPOINTS: usize = 5;
+
+/// Policy governing how caller-assigned cluster values merge during shaping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BufferClusterLevel {
+    /// Merge combining marks with their preceding base before shaping, and keep clusters monotone
+    /// across ligatures, decompositions, and reorderings.
+    #[default]
+    MonotoneGraphemes,
+    /// Keep each input character's cluster distinct initially, and merge only across ligatures,
+    /// decompositions, and reorderings so logical-order clusters stay monotone.
+    MonotoneCharacters,
+    /// Leave clusters unmerged except when combining ligatures/decompositions directly.
+    Characters,
+}
+
+impl BufferClusterLevel {
+    /// Returns `true` when this cluster level enforces monotone logical-order clusters.
+    #[inline]
+    pub const fn is_monotone(self) -> bool {
+        matches!(self, Self::MonotoneGraphemes | Self::MonotoneCharacters)
+    }
+}
+
+/// Shaped glyph identifier and caller-assigned cluster emitted by [`GlyphBuffer::glyph_infos`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GlyphInfo {
+    /// Font-local glyph identifier (`u32` for direct parity with `harfrust::GlyphInfo`).
+    pub glyph_id: u32,
+    /// Caller-assigned cluster value (merged according to [`BufferClusterLevel`]).
+    pub cluster: u32,
+}
+
+/// Quantized glyph advance and offset in unscaled font design units (`i32`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GlyphPosition {
+    pub x_advance: i32,
+    pub y_advance: i32,
+    pub x_offset: i32,
+    pub y_offset: i32,
+}
+
+/// User-space OpenType variation axis setting passed to [`super::ShaperInstance::from_variations`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Variation {
+    pub tag: Tag,
+    pub value: f32,
+}
+
+/// Input buffer holding `(char, cluster)` entries, segment properties, and up to
+/// [`MAX_CONTEXT_CODEPOINTS`] pre/post context codepoints.
+///
+/// Retains all internal scratch and output allocations across [`super::Shaper::shape`] and
+/// [`GlyphBuffer::clear`] for zero-allocation warm shaping loops.
+#[derive(Clone, Debug, Default)]
+pub struct UnicodeBuffer {
+    pub(crate) chars: Vec<(char, u32)>,
+    pub(crate) pre_context: [u32; MAX_CONTEXT_CODEPOINTS],
+    pub(crate) pre_len: u8,
+    pub(crate) post_context: [u32; MAX_CONTEXT_CODEPOINTS],
+    pub(crate) post_len: u8,
+    pub(crate) direction: Direction,
+    pub(crate) script: Option<Tag>,
+    pub(crate) language: Option<Language>,
+    pub(crate) cluster_level: BufferClusterLevel,
+    pub(crate) scratch: ShapeBuffer,
+    pub(crate) infos: Vec<GlyphInfo>,
+    pub(crate) positions: Vec<GlyphPosition>,
+}
+
+impl UnicodeBuffer {
+    /// Creates an empty buffer with zero initial heap allocations.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            chars: Vec::new(),
+            pre_context: [0; MAX_CONTEXT_CODEPOINTS],
+            pre_len: 0,
+            post_context: [0; MAX_CONTEXT_CODEPOINTS],
+            post_len: 0,
+            direction: Direction::Ltr,
+            script: None,
+            language: None,
+            cluster_level: BufferClusterLevel::MonotoneGraphemes,
+            scratch: ShapeBuffer::new(),
+            infos: Vec::new(),
+            positions: Vec::new(),
+        }
+    }
+
+    /// Clears queued input characters, context, and segment properties while keeping heap capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.chars.clear();
+        self.pre_len = 0;
+        self.post_len = 0;
+        self.direction = Direction::Ltr;
+        self.script = None;
+        self.language = None;
+        self.cluster_level = BufferClusterLevel::MonotoneGraphemes;
+        self.scratch.clear();
+        self.infos.clear();
+        self.positions.clear();
+    }
+
+    /// Ensures internal input and output buffers can hold at least `capacity` elements without
+    /// reallocating.
+    #[inline]
+    pub fn reserve(&mut self, capacity: usize) {
+        if self.chars.capacity() < capacity {
+            self.chars.reserve(capacity - self.chars.len());
+        }
+        if self.infos.capacity() < capacity {
+            self.infos.reserve(capacity - self.infos.len());
+        }
+        if self.positions.capacity() < capacity {
+            self.positions.reserve(capacity - self.positions.len());
+        }
+        self.scratch.reserve_internal(capacity);
+    }
+
+    /// Appends `ch` with caller-assigned `cluster`, clearing any previously set post-context
+    /// (matching HarfBuzz `hb_buffer_add`).
+    #[inline]
+    pub fn add(&mut self, ch: char, cluster: u32) {
+        self.chars.push((ch, cluster));
+        self.post_len = 0;
+    }
+
+    /// Appends every Unicode scalar value in `text` using its UTF-8 byte offset as its cluster.
+    #[inline]
+    pub fn push_str(&mut self, text: &str) {
+        for (byte_idx, ch) in text.char_indices() {
+            self.chars.push((ch, byte_idx as u32));
+        }
+        self.post_len = 0;
+    }
+
+    /// Returns the number of queued input characters.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.chars.len()
+    }
+
+    /// Returns `true` when no input characters are queued.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    /// Returns the retained input character capacity.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.chars.capacity()
+    }
+
+    /// Sets the cluster-merging level used during shaping.
+    #[inline]
+    pub fn set_cluster_level(&mut self, level: BufferClusterLevel) {
+        self.cluster_level = level;
+    }
+
+    /// Returns the active cluster-merging level.
+    #[inline]
+    pub const fn cluster_level(&self) -> BufferClusterLevel {
+        self.cluster_level
+    }
+
+    /// Sets pre-context from the trailing up to [`MAX_CONTEXT_CODEPOINTS`] characters of `text`.
+    ///
+    /// Context glyphs are visible to `GSUB`/`GPOS` backtrack matching and Arabic joining without
+    /// emitting output glyphs.
+    pub fn set_pre_context(&mut self, text: &str) {
+        let mut len = 0u8;
+        for ch in text.chars().rev().take(MAX_CONTEXT_CODEPOINTS) {
+            self.pre_context[len as usize] = u32::from(ch);
+            len += 1;
+        }
+        self.pre_len = len;
+    }
+
+    /// Sets pre-context from raw Unicode scalar values ordered nearest-first (`codepoints[0]` is
+    /// immediately before the first character in the buffer, matching HarfRust).
+    pub fn set_pre_context_codepoints(&mut self, codepoints: &[u32]) {
+        let len = codepoints.len().min(MAX_CONTEXT_CODEPOINTS);
+        self.pre_context[..len].copy_from_slice(&codepoints[..len]);
+        self.pre_len = len as u8;
+    }
+
+    /// Sets post-context from the leading up to [`MAX_CONTEXT_CODEPOINTS`] characters of `text`.
+    ///
+    /// Context glyphs are visible to `GSUB`/`GPOS` lookahead matching and Arabic joining without
+    /// emitting output glyphs.
+    pub fn set_post_context(&mut self, text: &str) {
+        let mut len = 0u8;
+        for ch in text.chars().take(MAX_CONTEXT_CODEPOINTS) {
+            self.post_context[len as usize] = u32::from(ch);
+            len += 1;
+        }
+        self.post_len = len;
+    }
+
+    /// Sets post-context from raw Unicode scalar values ordered nearest-first (`codepoints[0]` is
+    /// immediately after the last character in the buffer, matching HarfRust).
+    pub fn set_post_context_codepoints(&mut self, codepoints: &[u32]) {
+        let len = codepoints.len().min(MAX_CONTEXT_CODEPOINTS);
+        self.post_context[..len].copy_from_slice(&codepoints[..len]);
+        self.post_len = len as u8;
+    }
+
+    /// Sets the run direction (`Direction::LeftToRight` or `Direction::RightToLeft`).
+    #[inline]
+    pub fn set_direction(&mut self, direction: Direction) {
+        self.direction = direction;
+    }
+
+    /// Returns the configured run direction.
+    #[inline]
+    pub const fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// Sets the OpenType four-byte script tag (e.g. `Tag::new(*b"latn")`).
+    #[inline]
+    pub fn set_script(&mut self, script: Tag) {
+        self.script = Some(script);
+    }
+
+    /// Returns the configured script tag, if any.
+    #[inline]
+    pub const fn script(&self) -> Option<Tag> {
+        self.script
+    }
+
+    /// Sets the BCP-47 shaping language used for OpenType `LangSys` selection.
+    #[inline]
+    pub fn set_language(&mut self, language: Language) {
+        self.language = Some(language);
+    }
+
+    /// Returns the configured shaping language, if any.
+    #[inline]
+    pub const fn language(&self) -> Option<&Language> {
+        self.language.as_ref()
+    }
+}
+
+/// Shaped output buffer holding parallel [`GlyphInfo`] and [`GlyphPosition`] slices.
+#[derive(Clone, Debug, Default)]
+pub struct GlyphBuffer {
+    pub(crate) inner: UnicodeBuffer,
+}
+
+impl GlyphBuffer {
+    /// Returns the shaped glyph identifiers and clusters in visual order.
+    #[inline]
+    pub fn glyph_infos(&self) -> &[GlyphInfo] {
+        &self.inner.infos
+    }
+
+    /// Returns the shaped glyph advances and offsets in unscaled `i32` design units.
+    #[inline]
+    pub fn glyph_positions(&self) -> &[GlyphPosition] {
+        &self.inner.positions
+    }
+
+    /// Returns the number of shaped output glyphs.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.inner.infos.len()
+    }
+
+    /// Returns `true` when zero glyphs were emitted.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.infos.is_empty()
+    }
+
+    /// Returns the direction with which this buffer was shaped.
+    #[inline]
+    pub const fn direction(&self) -> Direction {
+        self.inner.direction
+    }
+
+    /// Returns the retained capacity of [`Self::glyph_infos`].
+    #[inline]
+    pub fn info_capacity(&self) -> usize {
+        self.inner.infos.capacity()
+    }
+
+    /// Returns the retained capacity of [`Self::glyph_positions`].
+    #[inline]
+    pub fn position_capacity(&self) -> usize {
+        self.inner.positions.capacity()
+    }
+
+    /// Clears output data while retaining all heap allocations and converts back into a reusable
+    /// [`UnicodeBuffer`].
+    #[inline]
+    pub fn clear(mut self) -> UnicodeBuffer {
+        self.inner.clear();
+        self.inner
+    }
+}
+
+/// Merges Unicode combining marks (`Mn`/`Me`/`Mc`) into their preceding base cluster for
+/// [`BufferClusterLevel::MonotoneGraphemes`].
+pub(crate) fn merge_grapheme_clusters(glyphs: &mut [Slot]) {
+    let mut base: Option<usize> = None;
+    for i in 0..glyphs.len() {
+        if is_unicode_mark(glyphs[i].codepoint) {
+            if let Some(b) = base {
+                merge_cluster_range(glyphs, b, i + 1);
+            }
+        } else {
+            base = Some(i);
+        }
+    }
+}
+
+/// Enforces non-decreasing logical-order clusters after substitutions and reorderings when input
+/// clusters started non-decreasing.
+pub(crate) fn enforce_monotone_clusters(glyphs: &mut [Slot]) {
+    if glyphs.len() < 2 {
+        return;
+    }
+    let mut suffix_min = glyphs[glyphs.len() - 1].cluster;
+    for i in (0..glyphs.len() - 1).rev() {
+        if glyphs[i].cluster > suffix_min {
+            glyphs[i].cluster = suffix_min;
+        } else {
+            suffix_min = glyphs[i].cluster;
+        }
+    }
+}
+
+/// Returns `true` when `glyphs` currently has non-decreasing logical-order clusters.
+#[inline]
+pub(crate) fn is_non_decreasing_clusters(glyphs: &[Slot]) -> bool {
+    glyphs.windows(2).all(|w| w[0].cluster <= w[1].cluster)
+}
+
+/// Decodes raw pre-context (nearest-first) and post-context (nearest-first) codepoints into
+/// logical-order `char` and `GlyphId` arrays for backtrack/lookahead and Arabic joining.
+pub(crate) struct DecodedContext {
+    pub pre_chars: [char; MAX_CONTEXT_CODEPOINTS],
+    pub pre_gids: [GlyphId; MAX_CONTEXT_CODEPOINTS],
+    pub pre_len: usize,
+    pub post_chars: [char; MAX_CONTEXT_CODEPOINTS],
+    pub post_gids: [GlyphId; MAX_CONTEXT_CODEPOINTS],
+    pub post_len: usize,
+}
+
+impl DecodedContext {
+    pub fn decode(pre_rev: &[u32], post_fwd: &[u32], cmap: &Cmap<'_>, is_rtl: bool) -> Self {
+        let mut out = Self {
+            pre_chars: ['\0'; MAX_CONTEXT_CODEPOINTS],
+            pre_gids: [GlyphId::NOTDEF; MAX_CONTEXT_CODEPOINTS],
+            pre_len: pre_rev.len().min(MAX_CONTEXT_CODEPOINTS),
+            post_chars: ['\0'; MAX_CONTEXT_CODEPOINTS],
+            post_gids: [GlyphId::NOTDEF; MAX_CONTEXT_CODEPOINTS],
+            post_len: post_fwd.len().min(MAX_CONTEXT_CODEPOINTS),
+        };
+        for (dst_idx, &cp) in pre_rev.iter().take(out.pre_len).rev().enumerate() {
+            let (ch, gid) = map_ctx_cp(cp, cmap, is_rtl);
+            out.pre_chars[dst_idx] = ch;
+            out.pre_gids[dst_idx] = gid;
+        }
+        for (dst_idx, &cp) in post_fwd.iter().take(out.post_len).enumerate() {
+            let (ch, gid) = map_ctx_cp(cp, cmap, is_rtl);
+            out.post_chars[dst_idx] = ch;
+            out.post_gids[dst_idx] = gid;
+        }
+        out
+    }
+}
+
+#[inline]
+fn map_ctx_cp(cp: u32, cmap: &Cmap<'_>, is_rtl: bool) -> (char, GlyphId) {
+    let Some(ch) = char::from_u32(cp) else {
+        return (
+            '\u{FFFD}',
+            cmap.map_codepoint(cp).unwrap_or(GlyphId::NOTDEF),
+        );
+    };
+    let mapped = if is_rtl {
+        rune_unicode::bidi_mirroring_glyph(ch)
+            .mirroring_glyph
+            .filter(|&m| cmap.map(m).is_some())
+            .unwrap_or(ch)
+    } else {
+        ch
+    };
+    (ch, cmap.map(mapped).unwrap_or(GlyphId::NOTDEF))
+}
+/// Maps an iterator of `(cluster, char)` into internal shaping slots with RTL mirroring and
+/// variation-selector (`cmap` format 14) folding.
+pub(crate) fn populate_glyphs(
+    chars: impl Iterator<Item = (u32, char)>,
+    cmap: &Cmap<'_>,
+    is_rtl: bool,
+    keep_mongolian_vs: bool,
+    out: &mut Vec<Slot>,
+) -> Result<(), FontError> {
+    let mut iter = chars.peekable();
+    while let Some((cluster, ch)) = iter.next() {
+        if is_variation_selector(ch, keep_mongolian_vs) {
+            continue;
+        }
+        // Match HarfBuzz `rotate_chars`: skip `rtlm` on glyphs already mirrored via cmap.
+        let (mapped_ch, allow_rtlm) = if is_rtl {
+            match rune_unicode::bidi_mirroring_glyph(ch)
+                .mirroring_glyph
+                .filter(|&m| cmap.map(m).is_some())
+            {
+                Some(m) => (m, false),
+                None => (ch, true),
+            }
+        } else {
+            (ch, false)
+        };
+        let mut gid = cmap.map(mapped_ch).unwrap_or(GlyphId::NOTDEF);
+        if let Some(&(_, next_ch)) = iter.peek()
+            && is_variation_selector(next_ch, keep_mongolian_vs)
+        {
+            if let Some(VariationGlyph::Found(vg)) = cmap.map_variant(mapped_ch, next_ch) {
+                gid = vg;
+            }
+            let _ = iter.next();
+        }
+        try_reserve(out, 1)?;
+        out.push(Slot {
+            gid,
+            cluster,
+            codepoint: mapped_ch,
+            allow_rtlm,
+            ..Slot::default()
+        });
+    }
+    Ok(())
+}
+
+#[inline]
+const fn is_variation_selector(ch: char, keep_mongolian: bool) -> bool {
+    let cp = ch as u32;
+    (cp >= 0xFE00 && cp <= 0xFE0F)
+        || (cp >= 0xE0100 && cp <= 0xE01EF)
+        || (!keep_mongolian && ((cp >= 0x180B && cp <= 0x180D) || cp == 0x180F))
+}

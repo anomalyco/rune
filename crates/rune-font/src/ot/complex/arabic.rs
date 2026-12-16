@@ -208,21 +208,47 @@ pub fn compute_joining_masks(chars: &[char], syriac: bool, out: &mut [u32]) {
     );
 }
 
-/// Assigns Arabic/Syriac joining-form masks onto `glyphs` in logical order.
-pub(crate) fn apply_masks(glyphs: &mut [GlyphInfo], syriac: bool) {
+/// Assigns Arabic/Syriac joining-form masks onto `glyphs` in logical order, taking read-only
+/// `pre` and `post` logical-order context characters into account without emitting glyphs.
+pub(crate) fn apply_masks_with_context(
+    glyphs: &mut [GlyphInfo],
+    pre: &[char],
+    post: &[char],
+    syriac: bool,
+) {
     let mut prev: Option<usize> = None;
     let mut state = 0u8;
+    for &ch in pre {
+        let _ = step_joining(usize::MAX, ch, syriac, &mut prev, &mut state);
+    }
     for i in 0..glyphs.len() {
         let ch = glyphs[i].codepoint;
-        let Some((prev_idx, prev_mask, cur_mask)) = step_joining(i, ch, syriac, &mut prev, &mut state)
+        let Some((prev_idx, prev_mask, cur_mask)) =
+            step_joining(i, ch, syriac, &mut prev, &mut state)
         else {
             continue;
         };
-        if let Some(p) = prev_idx && glyphs[p].codepoint != '\u{200D}' {
+        if let Some(p) = prev_idx
+            && p < glyphs.len()
+            && glyphs[p].codepoint != '\u{200D}'
+        {
             glyphs[p].mask = (glyphs[p].mask & !ARABIC_FORM_MASK) | prev_mask;
         }
         if ch != '\u{200D}' {
             glyphs[i].mask = (glyphs[i].mask & !ARABIC_FORM_MASK) | cur_mask;
+        }
+    }
+    for &ch in post {
+        let Some((prev_idx, prev_mask, _)) =
+            step_joining(usize::MAX, ch, syriac, &mut prev, &mut state)
+        else {
+            continue;
+        };
+        if let Some(p) = prev_idx
+            && p < glyphs.len()
+            && glyphs[p].codepoint != '\u{200D}'
+        {
+            glyphs[p].mask = (glyphs[p].mask & !ARABIC_FORM_MASK) | prev_mask;
         }
     }
 }
