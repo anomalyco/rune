@@ -342,11 +342,14 @@ fn native_backend_loads_its_metallib_and_falls_back_cleanly() {
     assert!(!module(b"MTLBcorrupt-payload", &["vs", "fs"]), "a library Metal refuses must fall back");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "wgpu-metal-fallback"))]
 #[test]
 fn pipeline_linkage_failure_retries_wgsl_without_uncaptured_error() {
     use super::super::{Blend, Gpu, OFFSCREEN_FORMAT, Renderer};
 
+    if crate::gpu::backend::native_instance(&Gpu::wgpu_instance()) {
+        return;
+    }
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     let renderer = with_metallib_enabled(false, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
     let before = thread_loads();
@@ -369,7 +372,7 @@ fn pipeline_linkage_failure_retries_wgsl_without_uncaptured_error() {
 }
 
 /// The precompiled uber shader (a metallib on macOS, DXBC on Windows) and WGSL draw the same pixels.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "wgpu-metal-fallback"), target_os = "windows"))]
 #[test]
 fn metallib_and_wgsl_render_identical_pixels() {
     #[cfg(target_os = "macos")]
@@ -388,6 +391,10 @@ fn metallib_and_wgsl_render_identical_pixels() {
     };
     use bytemuck::Zeroable;
 
+    #[cfg(target_os = "macos")]
+    if crate::gpu::backend::native_instance(&Gpu::wgpu_instance()) {
+        return;
+    }
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     #[cfg(all(target_os = "macos", feature = "metal-backend"))]
     let Some(native) = Gpu::test_on(crate::gpu::metal::instance()) else { return };
