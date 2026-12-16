@@ -160,36 +160,13 @@ impl ApplicationHandler<Wake> for Browser {
             canvas.set_attribute("tabindex", "0").ok();
         }
         if self.document {
-            // The browser scrolls the page over a canvas that is part of the document, not fixed
-            // to the screen: the compositor moves the pixels Rune drew at the display's own rate,
-            // and a frame is only drawn when the window nears the band's edge. Rune puts it in a
-            // clipper as tall as the page (the bridge) and translates it to `page.top`.
-            canvas.set_attribute("tabindex", "-1").ok();
-            canvas.style().set_css_text("position:absolute;left:0;top:0;width:100%;display:block;transform:translate3d(0,0,0);will-change:transform;pointer-events:auto;touch-action:pan-y pinch-zoom;outline:none;user-select:none;-webkit-user-select:none");
-            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-                self.borrowed.viewport(&document);
-                document.set_title(app.title);
-                if let Some(body) = document.body() { body.style().set_property("margin", "0").ok(); }
-            }
+            self.borrowed.style_document_canvas(&canvas, app.title);
         } else if self.embedded {
             platform::style_inline_canvas(&canvas, app.size.1, app.fit_height);
         } else if self.click_through_empty {
-            // Full-viewport click-through overlay: sit fixed over the host page without locking
-            // document.body scrolling or overwriting document.title.
-            canvas.style().set_css_text("position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none;pointer-events:none");
+            page::style_overlay_canvas(&canvas);
         } else {
-            // No border/padding: winit's physical input and resize coordinates must match pixels.
-            canvas.style().set_css_text("position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none");
-            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-                self.borrowed.viewport(&document);
-                document.set_title(app.title);
-                if let Some(body) = document.body() {
-                    let style = body.style();
-                    for (name, value) in [("margin", "0"), ("overflow", "hidden"), ("overscroll-behavior-y", "none")] {
-                        style.set_property(name, value).ok();
-                    }
-                }
-            }
+            self.borrowed.style_fullscreen_canvas(&canvas, app.title);
         }
         // A full-window app starts on the CPU, under the GPU's canvas, which stays see-through
         // (and takes the input) until the GPU's first frame is done; one with a compositor too:

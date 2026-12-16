@@ -302,7 +302,9 @@ impl WebWindow {
 
     pub(crate) fn web_set_prevent_default(&self, prevent_default: bool) {
         if let Some(i) = self.inner() {
-            i.canvas.borrow().prevent_default.set(prevent_default);
+            let canvas = &mut *i.canvas.borrow_mut();
+            canvas.prevent_default.set(prevent_default);
+            canvas.listeners.sync_prevent_default(&canvas.raw, prevent_default);
         }
     }
 }

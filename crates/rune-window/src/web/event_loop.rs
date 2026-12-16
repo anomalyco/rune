@@ -134,6 +134,8 @@ pub(crate) struct RunnerCore {
     device_events: Cell<DeviceEvents>,
     state: RefCell<RunnerState>,
     events: RefCell<VecDeque<QueuedEvent>>,
+    batch_depth: Cell<u32>,
+    batch_dirty: Cell<bool>,
     user_wake_scheduled: Cell<bool>,
     all_canvases: RefCell<Vec<(WindowId, Weak<RefCell<CanvasState>>)>>,
     redraw_pending: RefCell<Vec<WindowId>>,
@@ -141,6 +143,21 @@ pub(crate) struct RunnerCore {
     global_listeners: RefCell<Vec<Box<dyn Any>>>,
     _pin_detach: RefCell<Option<DetachGuard>>,
     wake_cb: RefCell<Option<Rc<dyn Fn()>>>,
+}
+
+/// Unwind-safe RAII guard deferring [`RunnerCore::wake`] until the outermost batch exits.
+pub(crate) struct EventBatchGuard {
+    core: Rc<RunnerCore>,
+}
+
+impl Drop for EventBatchGuard {
+    fn drop(&mut self) {
+        let depth = self.core.batch_depth.get().saturating_sub(1);
+        self.core.batch_depth.set(depth);
+        if depth == 0 && self.core.batch_dirty.replace(false) && !std::thread::panicking() {
+            self.core.wake();
+        }
+    }
 }
 
 pub(crate) struct RunnerInner<T: 'static> {
@@ -296,6 +313,8 @@ impl<T: 'static> WebEventLoop<T> {
             device_events: Cell::new(DeviceEvents::default()),
             state: RefCell::new(RunnerState::Pending),
             events: RefCell::new(VecDeque::new()),
+            batch_depth: Cell::new(0),
+            batch_dirty: Cell::new(false),
             user_wake_scheduled: Cell::new(false),
             all_canvases: RefCell::new(Vec::new()),
             redraw_pending: RefCell::new(Vec::new()),
@@ -408,10 +427,19 @@ impl RunnerCore {
         self.wake();
     }
 
+    pub(crate) fn begin_batch(self: &Rc<Self>) -> EventBatchGuard {
+        self.batch_depth.set(self.batch_depth.get().saturating_add(1));
+        EventBatchGuard { core: Rc::clone(self) }
+    }
+
     fn push_event(&self, event: QueuedEvent) {
         if self.is_closed() { return; }
         self.events.borrow_mut().push_back(event);
-        self.wake();
+        if self.batch_depth.get() > 0 {
+            self.batch_dirty.set(true);
+        } else {
+            self.wake();
+        }
     }
 
     fn attach_canvas(self: &Rc<Self>, window_id: WindowId, canvas: &Rc<RefCell<CanvasState>>) {
@@ -428,7 +456,7 @@ impl RunnerCore {
         let raw = c.raw.clone();
         let has_focus = Rc::clone(&c.has_focus);
         let prevent_default = Rc::clone(&c.prevent_default);
-        c.listeners.attach(self.window.clone(), raw, has_focus, prevent_default, emit);
+        c.listeners.attach(self.window.clone(), raw, has_focus, prevent_default, weak_core.clone(), emit);
 
         let weak_canvas = Rc::downgrade(canvas);
         c.resize_scale = ResizeScaleObserver::new(
@@ -551,6 +579,7 @@ impl RunnerCore {
         input::attach_global_device_listeners(
             &self.window,
             &mut list,
+            weak_core.clone(),
             Rc::new({
                 let core = weak_core.clone();
                 move || core.upgrade().is_some_and(|c| c.device_events_active())

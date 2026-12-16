@@ -190,7 +190,8 @@ impl Running {
             WindowEvent::Touch(touch) => {
                 let was_touch_pan = matches!(touch.phase, TouchPhase::Moved)
                     && self.app.rt().touch_pan_active_for(touch.id);
-                let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, touch.phase, self.app.rt().zoom());
+                let lookup_id = web_math::pointer_telemetry::encode_web_touch_lookup_id(touch.id);
+                let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, lookup_id, touch.phase, self.app.rt().zoom());
                 let is_finger = telemetry.as_ref().is_none_or(|t| t.kind == crate::PointerKind::Touch);
                 let (rt_now, perf_now_ms) = match crate::input::time::current()
                     .and_then(|at| crate::time::instant_page_ms(at).map(|ms| (self.app.rt().input_clock(), ms)))

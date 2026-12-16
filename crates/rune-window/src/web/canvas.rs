@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use js_sys::Function;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::prelude::wasm_bindgen;
 use web_sys::{CssStyleDeclaration, Document, EventTarget, HtmlCanvasElement, Window};
 
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
@@ -30,15 +31,43 @@ pub(crate) struct EventListenerHandle<T: ?Sized> {
     closure: Closure<T>,
 }
 
+#[wasm_bindgen(
+    inline_js = "const PASSIVE = { passive: true }; export function add_passive_listener(t, e, f) { try { t.addEventListener(e, f, PASSIVE); } catch {} }"
+)]
+extern "C" {
+    fn add_passive_listener(target: &EventTarget, event_type: &str, listener: &Function);
+}
+
 impl<T: ?Sized> EventListenerHandle<T> {
     pub(crate) fn new<U: Into<EventTarget>>(
         target: U,
         event_type: &'static str,
         closure: Closure<T>,
     ) -> Self {
+        Self::register(target, event_type, closure, false)
+    }
+
+    pub(crate) fn new_passive<U: Into<EventTarget>>(
+        target: U,
+        event_type: &'static str,
+        closure: Closure<T>,
+    ) -> Self {
+        Self::register(target, event_type, closure, true)
+    }
+
+    fn register<U: Into<EventTarget>>(
+        target: U,
+        event_type: &'static str,
+        closure: Closure<T>,
+        passive: bool,
+    ) -> Self {
         let target = target.into();
         let listener_fn: &Function = closure.as_ref().unchecked_ref();
-        target.add_event_listener_with_callback(event_type, listener_fn).ok();
+        if passive {
+            add_passive_listener(&target, event_type, listener_fn);
+        } else {
+            target.add_event_listener_with_callback(event_type, listener_fn).ok();
+        }
         let detach_target = target.clone();
         let detach_fn = listener_fn.clone();
         let _detach = DetachGuard::new(move || {

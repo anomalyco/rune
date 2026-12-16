@@ -471,49 +471,56 @@ fn web_html_templates_and_handler_allow_pinch_zoom_and_expose_wcag_landmarks() {
     assert!(components.contains("<main id=\"status\" aria-live=\"polite\">"));
 
     let handler = include_str!("../web/handler.rs");
-    let doc_start = handler
-        .find("if self.document {")
-        .expect("handler.rs must branch on self.document");
-    let embedded_start = doc_start
-        + handler[doc_start..]
-            .find("} else if self.embedded {")
-            .expect("handler.rs must branch on self.embedded");
-    let click_through_start = embedded_start
-        + handler[embedded_start..]
-            .find("} else if self.click_through_empty {")
-            .expect("handler.rs must branch on self.click_through_empty");
-    let fullscreen_start = click_through_start
-        + handler[click_through_start..]
-            .find("} else {")
-            .expect("handler.rs must have non-document full-viewport branch");
-    let fullscreen_end = fullscreen_start
-        + handler[fullscreen_start..]
-            .find("let asked = cpu_first_asked();")
-            .expect("end of canvas style branches in handler.rs");
+    assert!(handler.contains("self.borrowed.style_document_canvas(&canvas, app.title);"));
+    assert!(handler.contains("page::style_overlay_canvas(&canvas);"));
+    assert!(handler.contains("self.borrowed.style_fullscreen_canvas(&canvas, app.title);"));
 
-    let doc_branch = &handler[doc_start..embedded_start];
-    let click_through_branch = &handler[click_through_start..fullscreen_start];
-    let fullscreen_branch = &handler[fullscreen_start..fullscreen_end];
+    let page = include_str!("../web/page.rs");
+    let extract_const = |name: &str| {
+        let pat = format!("const {name}: &str = \"");
+        let start = page.find(&pat).unwrap_or_else(|| panic!("page.rs missing {name}")) + pat.len();
+        let end = start + page[start..].find("\";").unwrap_or_else(|| panic!("page.rs unterminated {name}"));
+        &page[start..end]
+    };
+    let doc_css = extract_const("DOCUMENT_CANVAS_CSS");
+    let overlay_css = extract_const("OVERLAY_CANVAS_CSS");
+    let fullscreen_css = extract_const("FULLSCREEN_CANVAS_CSS");
 
     assert!(
-        doc_branch.contains("touch-action:pan-y pinch-zoom")
-            && !doc_branch.contains("touch-action:none"),
+        doc_css.contains("touch-action:pan-y pinch-zoom") && !doc_css.contains("touch-action:none"),
         "document canvas branch must allow pan-y pinch-zoom and never set touch-action:none",
     );
     assert!(
-        click_through_branch.contains("touch-action:none")
-            && !click_through_branch.contains("touch-action:pan-y pinch-zoom"),
+        overlay_css.contains("touch-action:none") && !overlay_css.contains("touch-action:pan-y pinch-zoom"),
         "click-through canvas branch must set touch-action:none",
     );
     assert!(
-        fullscreen_branch.contains("touch-action:none")
-            && !fullscreen_branch.contains("touch-action:pan-y pinch-zoom"),
+        fullscreen_css.contains("touch-action:none")
+            && !fullscreen_css.contains("touch-action:pan-y pinch-zoom"),
         "non-document full-viewport canvas branch must set touch-action:none",
     );
+    for (label, css) in [("document", doc_css), ("overlay", overlay_css), ("fullscreen", fullscreen_css)] {
+        assert!(css.contains("-webkit-touch-callout:none"), "{label} canvas must disable iOS touch callout");
+        assert!(
+            css.contains("-webkit-tap-highlight-color:transparent"),
+            "{label} canvas must hide iOS tap highlight",
+        );
+    }
+    let lock_start = page.find("const ROOT_LOCK_PROPS").expect("page.rs missing ROOT_LOCK_PROPS");
+    let lock_end = lock_start
+        + page[lock_start..]
+            .find("pub(super) fn style_overlay_canvas")
+            .expect("page.rs missing style_overlay_canvas");
+    let lock_block = &page[lock_start..lock_end];
     assert!(
-        fullscreen_branch.contains("(\"overscroll-behavior-y\", \"none\")")
-            && !fullscreen_branch.contains("(\"overscroll-behavior\", \"none\")"),
-        "full-viewport body must lock only overscroll-behavior-y so horizontal Back/Forward swipes work",
+        lock_block.contains("(\"overflow\", \"hidden\")")
+            && lock_block.contains("(\"overscroll-behavior-y\", \"none\")")
+            && !lock_block.contains("(\"overscroll-behavior\", \"none\")"),
+        "full-viewport root/body must lock overflow and only overscroll-behavior-y so horizontal Back/Forward swipes work",
+    );
+    assert!(
+        !page.contains("root.style().set_css_text"),
+        "page.rs must not overwrite document.documentElement cssText so :root custom properties stay intact",
     );
 }
 
