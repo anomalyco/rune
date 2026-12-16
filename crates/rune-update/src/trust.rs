@@ -447,7 +447,7 @@ pub fn patch_signing_message(meta: PatchSigningMeta<'_>) -> Result<Vec<u8>, Upda
 }
 
 /// Verifies a standard-base64 Ed25519 signature over `message` against any key in `public_keys`
-/// using strict canonical signature verification (`VerifyingKey::verify_strict`).
+/// using strict canonical RFC 8032 signature verification.
 pub fn verify_signature_strict(
     public_keys: &[[u8; 32]],
     message: &[u8],
@@ -460,7 +460,6 @@ pub fn verify_signature_strict(
     {
         use base64::Engine as _;
         use base64::engine::general_purpose::STANDARD;
-        use ed25519_dalek::{Signature, VerifyingKey};
 
         if public_keys.is_empty() {
             return Err(UpdateError::verification(
@@ -476,12 +475,8 @@ pub fn verify_signature_strict(
                 v.len()
             ))
         })?;
-        let sig = Signature::from_bytes(&sig_arr);
         for key_bytes in public_keys {
-            let Ok(vk) = VerifyingKey::from_bytes(key_bytes) else {
-                continue;
-            };
-            if vk.verify_strict(message, &sig).is_ok() {
+            if crate::ed25519::verify_strict(key_bytes, message, &sig_arr) {
                 return Ok(());
             }
         }
@@ -586,9 +581,7 @@ impl TrustPolicy {
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 pub fn public_key_from_secret(secret_key: &[u8; 32]) -> [u8; 32] {
-    ed25519_dalek::SigningKey::from_bytes(secret_key)
-        .verifying_key()
-        .to_bytes()
+    crate::ed25519::public_key_from_secret(secret_key)
 }
 
 /// Signs raw bytes with a 32-byte Ed25519 secret key seed and returns standard base64.
@@ -599,11 +592,8 @@ pub fn public_key_from_secret(secret_key: &[u8; 32]) -> [u8; 32] {
 pub fn sign_message(secret_key: &[u8; 32], message: &[u8]) -> String {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
-    use ed25519_dalek::Signer as _;
 
-    let signing = ed25519_dalek::SigningKey::from_bytes(secret_key);
-    let sig = signing.sign(message);
-    STANDARD.encode(sig.to_bytes())
+    STANDARD.encode(crate::ed25519::sign_message(secret_key, message))
 }
 
 /// Signs a canonical 10-field target tuple and returns its standard-base64 Ed25519 signature.

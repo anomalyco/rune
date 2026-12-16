@@ -1,0 +1,131 @@
+//! Deterministic loopback runtime tests for [`super::NativeTlsConnector`] via [`UreqTransport`].
+
+#![forbid(unsafe_code)]
+
+#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
+use std::io::{Read as _, Write as _};
+#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
+use std::net::TcpListener;
+#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
+use std::sync::mpsc;
+#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
+use std::thread;
+#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
+use std::time::Duration;
+
+#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
+use crate::transport::{HttpRequest, Transport as _, TransportError, UreqTransport};
+
+#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
+#[test]
+fn https_rejects_plain_http_peer_as_tls_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            let mut record_header = [0u8; 5];
+            stream.read_exact(&mut record_header).ok();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nnot-tls",
+                )
+                .ok();
+        }
+    });
+
+    let transport = UreqTransport::new().with_timeout(Duration::from_secs(3));
+    let err = transport
+        .get(&HttpRequest {
+            url: format!("https://127.0.0.1:{port}/plain"),
+            headers: Vec::new(),
+            timeout: Some(Duration::from_secs(3)),
+        })
+        .err()
+        .expect("plain HTTP response on https:// must fail");
+    assert!(
+        matches!(err, TransportError::Tls(_)),
+        "expected TransportError::Tls for plain HTTP on https://, got {err:?}"
+    );
+    server.join().ok();
+}
+
+#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
+#[test]
+fn https_stalled_handshake_returns_network_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stall listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        if let Ok((_stream, _)) = listener.accept() {
+            let _waited = release_rx.recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let transport = UreqTransport::new();
+    let err = transport
+        .get(&HttpRequest {
+            url: format!("https://127.0.0.1:{port}/stall"),
+            headers: Vec::new(),
+            timeout: Some(Duration::from_millis(200)),
+        })
+        .err()
+        .expect("stalled TLS handshake must time out");
+    assert!(
+        matches!(err, TransportError::Network(ref msg) if msg.to_ascii_lowercase().contains("timeout")),
+        "expected TransportError::Network timeout, got {err:?}"
+    );
+    let _sent = release_tx.send(());
+    server.join().ok();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_map_io_or_tls_preserves_raw_network_errors() {
+    use std::io::{self, ErrorKind};
+
+    use super::{is_tls_error, map_io_or_tls};
+
+    let network_kinds = [
+        ErrorKind::ConnectionRefused,
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::NotConnected,
+        ErrorKind::BrokenPipe,
+        ErrorKind::TimedOut,
+        ErrorKind::UnexpectedEof,
+        ErrorKind::Interrupted,
+        ErrorKind::WouldBlock,
+        ErrorKind::AddrInUse,
+        ErrorKind::AddrNotAvailable,
+        ErrorKind::NetworkUnreachable,
+        ErrorKind::HostUnreachable,
+        ErrorKind::NetworkDown,
+    ];
+    for kind in network_kinds {
+        let mapped = map_io_or_tls(io::Error::new(kind, "drop"), "TLS handshake failed");
+        assert!(
+            !is_tls_error(&mapped),
+            "raw socket {kind:?} must stay a network error, got {mapped:?}"
+        );
+    }
+
+    let wrapped_timeout = ureq::Error::Timeout(ureq::Timeout::Global).into_io();
+    let mapped_timeout = map_io_or_tls(wrapped_timeout, "TLS handshake failed");
+    assert!(matches!(mapped_timeout, ureq::Error::Timeout(_)));
+    assert!(!is_tls_error(&mapped_timeout));
+
+    // SEC_E_INVALID_TOKEN (0x80090308), CERT_E_UNTRUSTEDROOT (0x800B0109), and generic TLS errors.
+    for raw_code in [-2_146_893_048i32, -2_146_762_487i32] {
+        let mapped = map_io_or_tls(
+            io::Error::from_raw_os_error(raw_code),
+            "TLS handshake failed",
+        );
+        assert!(
+            is_tls_error(&mapped),
+            "Schannel HRESULT {raw_code:#x} must map to TLS error, got {mapped:?}"
+        );
+    }
+    let other = map_io_or_tls(io::Error::other("bad cert"), "TLS handshake failed");
+    assert!(is_tls_error(&other));
+}

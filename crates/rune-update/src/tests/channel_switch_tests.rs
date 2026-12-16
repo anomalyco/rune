@@ -48,6 +48,7 @@ impl MapTransport {
         self.routes.lock().unwrap().insert(url.into(), body.into());
     }
 
+    #[cfg(feature = "electron-yaml")]
     fn seen_urls(&self) -> Vec<String> {
         self.seen_urls.lock().unwrap().clone()
     }
