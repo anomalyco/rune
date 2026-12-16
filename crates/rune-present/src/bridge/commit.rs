@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use rune_motion::Vec2;
 use rune_core::fx::FxHashMap;
 
+use super::latch::used;
 use super::{CapturedLayer, CommittedLayerMeta, Executor, FallbackPose, PresentBridge};
 use crate::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
 use crate::feedback::{MAX_FEEDBACK_QUEUE, PresenterFeedback, push_feedback_bounded};
@@ -36,6 +37,15 @@ impl PresentBridge {
     /// Looks up a previously captured `RetainedLayerContent` for zero-copy `Arc<Vec<Instance>>` reuse.
     #[inline]
     pub fn prev_content(&self, id: RetainedLayerId) -> Option<&RetainedLayerContent> {
+        if !used() {
+            return None;
+        }
+        self.prev_content_cold(id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prev_content_cold(&self, id: RetainedLayerId) -> Option<&RetainedLayerContent> {
         self.contents
             .iter()
             .find(|c| c.layer_id == id)
@@ -46,6 +56,15 @@ impl PresentBridge {
     /// in-place `loop_step` icon-slot mirror updates `content.glyph_pages_mask`.
     #[inline]
     pub fn refresh_glyph_pages(&mut self) {
+        if !used() {
+            return;
+        }
+        self.refresh_glyph_pages_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_glyph_pages_cold(&mut self) {
         let mut mask = 0u32;
         for content in &self.contents {
             mask |= content.glyph_pages_mask;
@@ -57,13 +76,26 @@ impl PresentBridge {
     /// Allocates a fresh monotonic non-zero [`LayerContentKey`].
     #[inline]
     pub fn alloc_content_key(&mut self) -> LayerContentKey {
+        if !used() {
+            return LayerContentKey(0);
+        }
         let key = self.next_content_key;
         self.next_content_key = key.next();
         key
     }
 
     /// Ensures `id` has a live generation counter; returns it without bumping while live.
+    #[inline]
     pub fn target_generation_for(&mut self, id: TargetId) -> TargetGeneration {
+        if !used() {
+            return TargetGeneration(0);
+        }
+        self.target_generation_for_cold(id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn target_generation_for_cold(&mut self, id: TargetId) -> TargetGeneration {
         let floor = self.target_gen_floor;
         *self.target_gens.entry(id).or_insert(floor)
     }
@@ -95,7 +127,22 @@ impl PresentBridge {
 
     /// Commits the current paint pass's captured eligible & fallback layers into the presenter via
     /// either an authoritative [`SceneSnapshot`] or a minimal incremental [`ScenePatch`].
+    #[inline]
     pub fn commit_captures(
+        &mut self,
+        viewport: PresentRect,
+        dpi_scale: f32,
+        now_s: f64,
+    ) -> Option<Arc<PresentedFrame>> {
+        if !used() {
+            return None;
+        }
+        self.commit_captures_cold(viewport, dpi_scale, now_s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn commit_captures_cold(
         &mut self,
         viewport: PresentRect,
         dpi_scale: f32,
@@ -506,7 +553,21 @@ impl PresentBridge {
     }
 
     /// Submits an imperative [`PropertyUpdate`] directly to the live presenter.
+    #[inline]
     pub fn send_property(
+        &mut self,
+        update: PropertyUpdate,
+        now_s: f64,
+    ) -> Option<Arc<PresentedFrame>> {
+        if !used() {
+            return None;
+        }
+        self.send_property_cold(update, now_s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn send_property_cold(
         &mut self,
         update: PropertyUpdate,
         now_s: f64,
@@ -519,7 +580,21 @@ impl PresentBridge {
     }
 
     /// Submits a caller-authored [`ScenePatch`] directly to the live presenter.
+    #[inline]
     pub fn apply_external_patch(
+        &mut self,
+        patch: ScenePatch,
+        now_s: f64,
+    ) -> Result<Option<Arc<PresentedFrame>>, PatchApplyError> {
+        if !used() {
+            return Err(PatchApplyError::Stopped);
+        }
+        self.apply_external_patch_cold(patch, now_s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_external_patch_cold(
         &mut self,
         patch: ScenePatch,
         now_s: f64,
@@ -557,7 +632,17 @@ impl PresentBridge {
 
     /// Advances `InlinePresenter` if a tick is due at `now_s`, or reads the latest frame emitted by
     /// native `ThreadedPresenter` (clearing the coalesced wake latch).
+    #[inline]
     pub fn sample_or_latest(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
+        if !used() {
+            return None;
+        }
+        self.sample_or_latest_cold(now_s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sample_or_latest_cold(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
         #[cfg(not(target_arch = "wasm32"))]
         self.wake_pending.store(false, Ordering::Release);
         match &mut self.executor {
