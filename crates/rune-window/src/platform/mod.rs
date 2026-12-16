@@ -109,7 +109,7 @@ pub mod startup_notify {
                     target_os = "android",
                     target_os = "redox",
                 )),
-                any(feature = "wayland", feature = "x11"),
+                any(feature = "wayland", feature = "wayland-core", feature = "x11"),
             ))]
             {
                 self.inner.read_activation_token_from_env()
@@ -122,7 +122,7 @@ pub mod startup_notify {
                     target_os = "android",
                     target_os = "redox",
                 )),
-                any(feature = "wayland", feature = "x11"),
+                any(feature = "wayland", feature = "wayland-core", feature = "x11"),
             )))]
             {
                 None
@@ -147,7 +147,7 @@ pub mod startup_notify {
                     target_os = "android",
                     target_os = "redox",
                 )),
-                feature = "wayland",
+                any(feature = "wayland", feature = "wayland-core"),
             ))]
             if let Some(w) = self.inner.as_wayland() {
                 return w.request_activation_token();

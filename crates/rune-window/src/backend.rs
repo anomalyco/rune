@@ -175,7 +175,7 @@ pub(crate) use crate::web::{
         target_os = "android",
         target_os = "redox",
     )),
-    any(feature = "wayland", feature = "x11"),
+    any(feature = "wayland", feature = "wayland-core", feature = "x11"),
 ))]
 pub(crate) use crate::unix::{
     UnixActiveLoop as ActiveLoopInner, UnixDisplayHandle as DisplayHandleInner,
@@ -194,7 +194,7 @@ pub(crate) use crate::unix::{
             target_os = "android",
             target_os = "redox",
         )),
-        any(feature = "wayland", feature = "x11"),
+        any(feature = "wayland", feature = "wayland-core", feature = "x11"),
     ),
 )))]
 mod stub {
@@ -321,7 +321,7 @@ mod stub {
             target_os = "android",
             target_os = "redox",
         )),
-        any(feature = "wayland", feature = "x11"),
+        any(feature = "wayland", feature = "wayland-core", feature = "x11"),
     ),
 )))]
 pub(crate) use stub::{

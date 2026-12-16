@@ -38,6 +38,7 @@ fn event_loop_builder_stub_and_platform_event_loop_contract() {
         feature = "windows",
         feature = "web",
         feature = "wayland",
+        feature = "wayland-core",
         feature = "x11",
     )))]
     {

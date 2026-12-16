@@ -158,6 +158,7 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             conn: self.conn.clone(),
             qh: self.qh.clone(),
             compositor,
+            #[cfg(feature = "wayland-full")]
             shm: state.shm.clone(),
             wl_surface: wl_surface.clone(),
             xdg_surface,
@@ -165,10 +166,14 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             decoration,
             fractional_scale,
             viewport,
+            #[cfg(feature = "wayland-full")]
             pointer_constraints: state.pointer_constraints.clone(),
+            #[cfg(feature = "wayland-full")]
             pointer_warp: state.pointer_warp.clone(),
             xdg_activation: state.xdg_activation.clone(),
+            #[cfg(feature = "wayland-full")]
             icon_manager: state.toplevel_icon_manager.clone(),
+            #[cfg(feature = "wayland-full")]
             toplevel_icon: None,
             size: initial_size,
             floating_size: initial_size,
@@ -196,19 +201,29 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             cursor: attrs.cursor,
             cursor_visible: true,
             cursor_dirty: false,
+            #[cfg(feature = "wayland-full")]
             cursor_grab_mode: Default::default(),
+            #[cfg(feature = "wayland-full")]
             locked_pointer: None,
+            #[cfg(feature = "wayland-full")]
             confined_pointer: None,
+            #[cfg(feature = "wayland-full")]
             ime_allowed: false,
+            #[cfg(feature = "wayland-full")]
             ime_purpose: Default::default(),
+            #[cfg(feature = "wayland-full")]
             ime_cursor_area: None,
+            #[cfg(feature = "wayland-full")]
             ime_config_dirty: false,
+            #[cfg(feature = "wayland-full")]
             ime_reset_pending: false,
+            #[cfg(feature = "wayland-full")]
             ime_cursor_dirty: false,
         };
 
         win_state.apply_size_constraints();
         win_state.reload_opaque_region();
+        #[cfg(feature = "wayland-full")]
         if let Some(icon) = attrs.window_icon {
             win_state.set_window_icon(Some(icon));
         }
@@ -253,7 +268,12 @@ impl ActiveLoopBackend for WaylandActiveLoop {
     }
 
     fn listen_device_events(&self, allowed: DeviceEvents) {
-        self.state.borrow_mut().device_events = allowed;
+        #[cfg(feature = "wayland-full")]
+        {
+            self.state.borrow_mut().device_events = allowed;
+        }
+        #[cfg(not(feature = "wayland-full"))]
+        let _ = allowed;
     }
 
     fn system_theme(&self) -> Option<Theme> {
@@ -453,7 +473,12 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
     }
 
     fn listen_device_events(&self, allowed: DeviceEvents) {
-        self.state.borrow_mut().device_events = allowed;
+        #[cfg(feature = "wayland-full")]
+        {
+            self.state.borrow_mut().device_events = allowed;
+        }
+        #[cfg(not(feature = "wayland-full"))]
+        let _ = allowed;
     }
 
     fn set_control_flow(&self, control_flow: ControlFlow) {
@@ -546,6 +571,7 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
                     QueuedEvent::Window { window_id, event } => {
                         app.window_event(&active, window_id, event);
                     }
+                    #[cfg(any(feature = "wayland-full", feature = "x11"))]
                     QueuedEvent::Device { device_id, event } => {
                         app.device_event(&active, device_id, event);
                     }

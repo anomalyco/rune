@@ -5,28 +5,36 @@ use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
 use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
 use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use rune_core::linux_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::{
     self, ZwpConfinedPointerV1,
 };
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::{
     self, ZwpLockedPointerV1,
 };
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
     self, ZwpPointerConstraintsV1,
 };
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::{
     self, WpPointerWarpV1,
 };
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::{
     self, ZwpRelativePointerManagerV1,
 };
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
     self, ZwpRelativePointerV1,
 };
 use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
 
 use crate::dpi::LogicalPosition;
-use crate::event::{DeviceEvent, DeviceEvents, ElementState, MouseButton, TouchPhase, WindowEvent};
+#[cfg(feature = "wayland-full")]
+use crate::event::{DeviceEvent, DeviceEvents};
+use crate::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use crate::window::WindowId;
 
 use super::super::cursor::apply_pointer_cursor;
@@ -49,6 +57,7 @@ pub(crate) struct PointerState {
     pub(crate) cursor_surface: Option<WlSurface>,
     pub(crate) cursor_viewport: Option<WpViewport>,
     pub(crate) cursor_buffer: Option<ShmBuffer>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) relative_pointer: Option<ZwpRelativePointerV1>,
     pub(crate) surface: Option<WindowId>,
     pub(crate) position: LogicalPosition<f64>,
@@ -65,7 +74,7 @@ impl PointerState {
         shape_device: Option<WpCursorShapeDeviceV1>,
         cursor_surface: Option<WlSurface>,
         cursor_viewport: Option<WpViewport>,
-        relative_pointer: Option<ZwpRelativePointerV1>,
+        #[cfg(feature = "wayland-full")] relative_pointer: Option<ZwpRelativePointerV1>,
     ) -> Self {
         Self {
             pointer,
@@ -73,6 +82,7 @@ impl PointerState {
             cursor_surface,
             cursor_viewport,
             cursor_buffer: None,
+            #[cfg(feature = "wayland-full")]
             relative_pointer,
             surface: None,
             position: LogicalPosition::new(0.0, 0.0),
@@ -94,6 +104,7 @@ impl PointerState {
     }
 
     pub(crate) fn destroy(mut self) {
+        #[cfg(feature = "wayland-full")]
         if let Some(rel) = self.relative_pointer.take() {
             rel.destroy();
         }
@@ -199,6 +210,7 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                     st.pointer_entered(WindowPointerRef {
                         pointer: proxy.clone(),
                         seat: data.seat.clone(),
+                        #[cfg(feature = "wayland-full")]
                         latest_enter_serial: Some(serial),
                         latest_button_serial,
                     });
@@ -387,6 +399,7 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
     }
 }
 
+#[cfg(feature = "wayland-full")]
 impl Dispatch<ZwpRelativePointerManagerV1, ()> for WaylandState {
     fn event(
         _state: &mut Self,
@@ -399,6 +412,7 @@ impl Dispatch<ZwpRelativePointerManagerV1, ()> for WaylandState {
     }
 }
 
+#[cfg(feature = "wayland-full")]
 impl Dispatch<ZwpRelativePointerV1, ()> for WaylandState {
     fn event(
         state: &mut Self,
@@ -437,6 +451,7 @@ impl Dispatch<ZwpRelativePointerV1, ()> for WaylandState {
     }
 }
 
+#[cfg(feature = "wayland-full")]
 impl Dispatch<ZwpPointerConstraintsV1, ()> for WaylandState {
     fn event(
         _state: &mut Self,
@@ -449,6 +464,7 @@ impl Dispatch<ZwpPointerConstraintsV1, ()> for WaylandState {
     }
 }
 
+#[cfg(feature = "wayland-full")]
 impl Dispatch<ZwpLockedPointerV1, ()> for WaylandState {
     fn event(
         _state: &mut Self,
@@ -461,6 +477,7 @@ impl Dispatch<ZwpLockedPointerV1, ()> for WaylandState {
     }
 }
 
+#[cfg(feature = "wayland-full")]
 impl Dispatch<ZwpConfinedPointerV1, ()> for WaylandState {
     fn event(
         _state: &mut Self,
@@ -473,6 +490,7 @@ impl Dispatch<ZwpConfinedPointerV1, ()> for WaylandState {
     }
 }
 
+#[cfg(feature = "wayland-full")]
 impl Dispatch<WpPointerWarpV1, ()> for WaylandState {
     fn event(
         _state: &mut Self,

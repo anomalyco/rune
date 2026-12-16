@@ -12,7 +12,7 @@ mod tests;
 
 use std::ffi::{CStr, c_char, c_int};
 use std::ops::Deref;
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
 use std::os::fd::OwnedFd;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
@@ -272,12 +272,12 @@ impl KeyboardContext {
         self.state.as_mut()
     }
 
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     pub(crate) fn keymap_mut(&mut self) -> Option<&mut XkbKeymap> {
         self.keymap.as_mut()
     }
 
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     pub(crate) fn set_keymap_from_fd(&mut self, fd: OwnedFd, size: usize) {
         let keymap = XkbKeymap::from_fd(&self.context, fd, size);
         let state = keymap.as_ref().and_then(XkbState::new_wayland);

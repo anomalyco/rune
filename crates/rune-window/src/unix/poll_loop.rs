@@ -4,15 +4,15 @@
 
 #![allow(unsafe_code)]
 
-#[cfg(any(feature = "wayland", test))]
+#[cfg(any(feature = "wayland", feature = "wayland-core", test))]
 use std::cmp::{Ordering, Reverse};
-#[cfg(any(feature = "wayland", test))]
+#[cfg(any(feature = "wayland", feature = "wayland-core", test))]
 use std::collections::{BinaryHeap, HashSet};
 use std::io;
 use std::os::fd::RawFd;
 use std::time::Duration;
 
-#[cfg(any(feature = "wayland", test))]
+#[cfg(any(feature = "wayland", feature = "wayland-core", test))]
 use rune_core::time::Instant;
 
 /// Non-blocking, close-on-exec self-pipe used to wake `libc::poll` from another thread.
@@ -198,26 +198,26 @@ pub(crate) fn poll_fds(
 }
 
 /// Unique identifier for a scheduled timer in [`TimerQueue`].
-#[cfg(any(feature = "wayland", test))]
+#[cfg(any(feature = "wayland", feature = "wayland-core", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct TimerId(pub(crate) u64);
 
 /// Entry stored in [`TimerQueue`] ordered by earliest deadline.
-#[cfg(any(feature = "wayland", test))]
+#[cfg(any(feature = "wayland", feature = "wayland-core", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScheduledTimer {
     pub(crate) deadline: Instant,
     pub(crate) id: TimerId,
 }
 
-#[cfg(any(feature = "wayland", test))]
+#[cfg(any(feature = "wayland", feature = "wayland-core", test))]
 impl Ord for ScheduledTimer {
     fn cmp(&self, other: &Self) -> Ordering {
         self.deadline.cmp(&other.deadline).then_with(|| self.id.cmp(&other.id))
     }
 }
 
-#[cfg(any(feature = "wayland", test))]
+#[cfg(any(feature = "wayland", feature = "wayland-core", test))]
 impl PartialOrd for ScheduledTimer {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -225,7 +225,7 @@ impl PartialOrd for ScheduledTimer {
 }
 
 /// Min-heap timer queue with lazy cancellation (used for Wayland key repeat).
-#[cfg(any(feature = "wayland", test))]
+#[cfg(any(feature = "wayland", feature = "wayland-core", test))]
 #[derive(Debug, Default)]
 pub(crate) struct TimerQueue {
     next_id: u64,
@@ -233,7 +233,7 @@ pub(crate) struct TimerQueue {
     cancelled: HashSet<TimerId>,
 }
 
-#[cfg(any(feature = "wayland", test))]
+#[cfg(any(feature = "wayland", feature = "wayland-core", test))]
 impl TimerQueue {
     /// Schedules a one-shot timer firing at `deadline` and returns its [`TimerId`].
     pub(crate) fn insert(&mut self, deadline: Instant) -> TimerId {

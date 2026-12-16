@@ -616,6 +616,7 @@ impl<S: PartialEq> ActiveTouches<S> {
 }
 
 /// Returns whether a surface-local logical coordinate lies inside `[0, width) x [0, height)`.
+#[cfg_attr(not(feature = "wayland-full"), allow(dead_code))]
 #[inline]
 pub(crate) fn position_within_surface(
     position: LogicalPosition<f64>,

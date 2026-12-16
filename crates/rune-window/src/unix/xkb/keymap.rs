@@ -4,7 +4,7 @@
 
 use std::ffi::{CStr, CString};
 use std::ops::Deref;
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
 use std::os::fd::OwnedFd;
 use std::ptr::{self, NonNull};
 
@@ -19,7 +19,7 @@ use crate::keyboard::{Key, KeyLocation, NamedKey, NativeKey};
 use super::xkbxh;
 use super::{Keycode, Keysym, MOD_INVALID, XkbContext, xkbh};
 
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
 const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
 
 /// Owned `xkb_keymap` handle (`!Send + !Sync`: libxkbcommon refcounts are non-atomic).
@@ -54,7 +54,7 @@ impl XkbKeymap {
 
     /// Reads a Wayland `wl_keyboard.keymap` fd from offset `0` via `FileExt::read_exact_at`
     /// without advancing the shared open file description offset (required for Hyprland/niri).
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     pub fn from_fd(context: &XkbContext, fd: OwnedFd, size: usize) -> Option<Self> {
         use std::os::unix::fs::FileExt;
         if size == 0 || size > MAX_KEYMAP_BYTES {

@@ -9,7 +9,17 @@ description = "First-party windowing foundation for Rune: DPI geometry, cursors,
 default = []
 macos = []
 windows = ["dep:rune-win32"]
-wayland = ["rune-core/wayland"]
+# Full Wayland backend: 8 core desktop protocols plus 6 extended protocols
+# (`xdg-toplevel-icon-v1`, `text-input-unstable-v3`, `pointer-warp-v1`,
+# `pointer-constraints-unstable-v1`, `pointer-gestures-unstable-v1`, and
+# `relative-pointer-unstable-v1`). Implies `wayland-core` and `wayland-full`.
+wayland = ["wayland-core", "wayland-full"]
+# Minimal Wayland backend backed by `rune-core/wayland-core` (8 core desktop protocols / 38
+# interfaces); omits the 6 extended protocols gated behind `wayland-full`.
+wayland-core = ["rune-core/wayland-core"]
+# Additive extended Wayland protocol support (implies `rune-core/wayland`). Enabled by `wayland`;
+# omit by selecting `wayland-core` alone for minimal Linux builds.
+wayland-full = ["rune-core/wayland"]
 wayland-dlopen = ["wayland"]
 x11 = ["rune-core/x11", "dep:rune-unix", "rune-xkb/x11"]
 web = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
