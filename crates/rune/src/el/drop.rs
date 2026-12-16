@@ -764,7 +764,7 @@ impl Tx {
 #[cfg(target_os = "macos")]
 impl Default for DropSpec {
     fn default() -> Self {
-        crate::clipboard::register_tiff_to_png();
+        crate::el::used::mark_tiff_to_png();
         Self {
             on_drop: None,
             on_drop_handles: None,

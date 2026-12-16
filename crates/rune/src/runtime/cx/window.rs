@@ -66,7 +66,7 @@ impl CxCore {
     }
 
     #[inline]
-    pub(crate) fn gpu_adapter_info(&self) -> Option<&rune_gpu::AdapterInfo> {
+    pub(crate) fn gpu_adapter_info(&self) -> Option<&rune_core::AdapterInfo> {
         self.gpu_adapter_info.as_deref()
     }
 }
@@ -672,7 +672,7 @@ impl<S> Cx<S> {
     /// rt.frame(0.0);
     /// ```
     #[inline(always)]
-    pub fn gpu_adapter_info(&self) -> Option<&rune_gpu::AdapterInfo> { self.core.gpu_adapter_info() }
+    pub fn gpu_adapter_info(&self) -> Option<&rune_core::AdapterInfo> { self.core.gpu_adapter_info() }
     /// The colour of the own-frame caption buttons' symbols (Electron's `titleBarOverlay`
     /// `symbolColor`), for a titlebar whose colours differ from the window's resolved
     /// [`ColorScheme`](crate::ColorScheme): by default black in light mode, white in dark

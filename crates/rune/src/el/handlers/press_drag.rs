@@ -256,7 +256,7 @@ impl El {
 
     #[inline(never)]
     fn drag_out_inner(mut self, handler: DragOutFn) -> Self {
-        crate::drag_out::register_drag_out();
+        crate::el::used::mark_drag_out();
         rune_render::layers::register_layer_effects();
         self.handlers.drag_out = Some(handler);
         self

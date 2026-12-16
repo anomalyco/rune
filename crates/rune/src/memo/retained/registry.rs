@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use crate::runtime::{HashMap, Node, ScopeNode, ViewportMetrics};
+use crate::runtime::{HashMap, ScopeNode, ViewportMetrics};
 
 use super::hub::{IngressQueue, RegionHub};
 use super::{RetainedBuilderFn, RetainedFallbackReason, RetainedStats};
@@ -16,6 +16,13 @@ fn shrink_map<K: Eq + std::hash::Hash, V>(m: &mut HashMap<K, V>, floor: usize) {
     if m.capacity() > crate::runtime::hash_usable_cap(cap) {
         m.shrink_to(cap);
     }
+}
+
+/// Global tree-level flags cached by [`RetainedRegistry`] while any region is mounted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RetainedNodeFlags {
+    pub(crate) has_non_reusable_global: bool,
+    pub(crate) has_redacted: bool,
 }
 
 /// Snapshot of window environment values that must hold across an isolated splice.
@@ -401,27 +408,22 @@ impl RetainedRegistry {
     /// Refreshes cached global node flags after a `CommitKind::Remount` that adds or removes
     /// virtual rows while keeping mounted retained regions intact.
     #[inline]
-    pub(crate) fn refresh_global_node_flags(&mut self, present_nodes: &[Node]) {
-        self.cache_global_node_flags(present_nodes);
+    pub(crate) fn refresh_global_node_flags(
+        &mut self,
+        node_flags: impl FnOnce() -> RetainedNodeFlags,
+    ) {
+        self.cache_global_node_flags(node_flags);
     }
 
-    fn cache_global_node_flags(&mut self, present_nodes: &[Node]) {
+    fn cache_global_node_flags(&mut self, node_flags: impl FnOnce() -> RetainedNodeFlags) {
         if self.mounted.is_empty() {
             self.has_non_reusable_global = false;
             self.has_redacted = false;
             return;
         }
-        let mut non_reusable = false;
-        let mut redacted = false;
-        for n in present_nodes {
-            non_reusable |= n.has_aspect_or_above_fit();
-            redacted |= n.text().is_some_and(|t| t.redacted);
-            if non_reusable && redacted {
-                break;
-            }
-        }
-        self.has_non_reusable_global = non_reusable;
-        self.has_redacted = redacted;
+        let flags = node_flags();
+        self.has_non_reusable_global = flags.has_non_reusable_global;
+        self.has_redacted = flags.has_redacted;
     }
 
     /// Commits regions staged during a full `Rebuild`, immediately disconnecting any logically
@@ -431,7 +433,7 @@ impl RetainedRegistry {
     /// concurrent worker invalidations that arrived mid-build remain queued for the next frame.
     pub(crate) fn commit_staged(
         &mut self,
-        present_nodes: &[Node],
+        node_flags: impl FnOnce() -> RetainedNodeFlags,
         wake: &Arc<crate::live::Wake>,
         env_stamp: EnvStamp,
     ) {
@@ -493,7 +495,7 @@ impl RetainedRegistry {
 
         self.recompute_region_reads();
         self.env_stamp = Some(env_stamp);
-        self.cache_global_node_flags(present_nodes);
+        self.cache_global_node_flags(node_flags);
         self.sync_gauge();
     }
 
@@ -501,7 +503,7 @@ impl RetainedRegistry {
     /// altering any mounted region's generation or subscriptions.
     pub(crate) fn commit_splice(
         &mut self,
-        present_nodes: &[Node],
+        node_flags: impl FnOnce() -> RetainedNodeFlags,
         env_stamp: EnvStamp,
         updated_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
         #[cfg(debug_assertions)] updated_snapshots: Vec<(u64, Vec<String>)>,
@@ -519,7 +521,7 @@ impl RetainedRegistry {
         }
         self.recompute_region_reads();
         self.env_stamp = Some(env_stamp);
-        self.cache_global_node_flags(present_nodes);
+        self.cache_global_node_flags(node_flags);
         self.sync_gauge();
     }
 

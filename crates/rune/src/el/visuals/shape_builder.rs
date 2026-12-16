@@ -284,7 +284,7 @@ impl ShapeBuilder {
     }
 
     fn from_source(source: ShapeSource) -> Self {
-        crate::runtime::hooks::register_vector();
+        crate::el::used::mark_vector();
         Self {
             source,
             last_painted_rev: Cell::new(None),

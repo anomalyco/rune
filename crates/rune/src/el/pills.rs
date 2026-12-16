@@ -44,7 +44,7 @@ impl El {
                 continue;
             }
             if st.icon.is_some() {
-                crate::runtime::hooks::register_icon();
+                crate::el::used::mark_icon();
             }
             let at = t.cold.pills.partition_point(|p| p.start < start);
             t.cold.pills.insert(at, PillChip {
@@ -156,7 +156,7 @@ impl El {
         let at = t.cold.pills.partition_point(|p| p.start < start);
         let InlineIcon { icon, anim_rate, playback, image, size, gap, radius, color, label, help } = icon;
         if icon.is_some() {
-            crate::runtime::hooks::register_icon();
+            crate::el::used::mark_icon();
         }
         let bare = Some(Box::new(BareIcon { size, gap, radius, image, replace: None, label, help }));
         t.cold.pills.insert(at, PillChip { start, end, icon, icon_anim_rate: anim_rate, icon_playback: playback, image: None, bg: None, fg: color, ring: None, radius: None, pad_x: None, margin_x: None, bare });
@@ -564,7 +564,7 @@ pub struct InlineIcon {
 impl InlineIcon {
     /// `icon`, drawn in [`Self::color`] or the element's text colour.
     pub fn glyph(icon: &'static crate::Icon) -> Self {
-        crate::runtime::hooks::register_icon();
+        crate::el::used::mark_icon();
         Self { icon: Some(icon), anim_rate: None, playback: None, image: None, size: 14.0, gap: 4.0, radius: 0.0, color: None, label: None, help: None }
     }
     /// An image (decoded pixels, such as a site's favicon), scaled to fit the square.

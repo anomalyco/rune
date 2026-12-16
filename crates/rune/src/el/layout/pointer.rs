@@ -95,7 +95,7 @@ impl El {
     /// the caret you draw, only while the editor has the keyboard. A focused field's caret wins,
     /// and a focused secure field keeps the input method off.
     pub fn ime_cursor(mut self) -> Self {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         self.flags.set(ElFlags::IME_CURSOR, true);
         self
     }

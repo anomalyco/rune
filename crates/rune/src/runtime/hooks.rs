@@ -56,7 +56,7 @@ pub(in crate::runtime) use edit::{
 #[cfg(test)]
 pub(crate) use grid::grid;
 #[cfg_attr(not(any(feature = "a11y-tree", test)), allow(unused_imports))]
-pub(crate) use grid::{a11y_grid_rows, a11y_grid_sub_print, a11y_hash_grid_node, register_grid};
+pub(crate) use grid::{a11y_grid_rows, a11y_grid_sub_print, a11y_hash_grid_node};
 pub(in crate::runtime) use grid::paint_grid;
 pub(crate) use icon::register_icon;
 #[cfg(test)]
@@ -102,7 +102,6 @@ pub(crate) use shell::{
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use shell::user_presence_registered;
 pub(crate) use shell::{register_share, register_user_presence, share_registered};
-pub(crate) use virtuals::register_virtual;
 #[cfg(test)]
 pub(in crate::runtime) use virtuals::virtuals;
 pub(in crate::runtime) use virtuals::virtual_frame_begins;
@@ -178,15 +177,6 @@ pub(in crate::runtime) struct VectorHooks {
 
 static VECTOR_HOOK: HookSlot<VectorHooks> = HookSlot::new();
 
-/// Registers the vector/shape/Lottie subsystem hooks on first element construction.
-#[inline]
-pub(crate) fn register_vector() {
-    if VECTOR_HOOK.get().is_some() {
-        return;
-    }
-    register_vector_cold();
-}
-
 #[cold]
 #[inline(never)]
 fn register_vector_cold() {
@@ -211,7 +201,14 @@ fn register_vector_cold() {
 /// constructed in this process.
 #[inline(always)]
 pub(in crate::runtime) fn vector() -> Option<&'static VectorHooks> {
-    VECTOR_HOOK.get()
+    if let Some(h) = VECTOR_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_VECTOR.load(std::sync::atomic::Ordering::Relaxed) {
+        register_vector_cold();
+        return VECTOR_HOOK.get();
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -492,7 +489,14 @@ fn register_video_cold() {
 #[cfg(feature = "media")]
 #[inline(always)]
 pub(crate) fn video() -> Option<&'static VideoHooks> {
-    VIDEO_HOOK.get()
+    if let Some(h) = VIDEO_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_VIDEO.load(std::sync::atomic::Ordering::Relaxed) {
+        register_video_cold();
+        return VIDEO_HOOK.get();
+    }
+    None
 }
 
 /// Enables live `crate::video` playback for a windowed shell (`window/host/init.rs` or

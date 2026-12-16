@@ -98,7 +98,14 @@ fn register_icon_cold() {
 /// process.
 #[inline(always)]
 pub(in crate::runtime) fn icon() -> Option<&'static IconHooks> {
-    ICON_HOOK.get()
+    if let Some(h) = ICON_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_ICON.load(std::sync::atomic::Ordering::Relaxed) {
+        register_icon_cold();
+        return ICON_HOOK.get();
+    }
+    None
 }
 
 #[inline]

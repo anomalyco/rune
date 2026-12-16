@@ -186,7 +186,7 @@ impl Tx {
     }
 
     fn prewarm_shader_inner(&mut self, spec: crate::ShaderSpec) {
-        crate::runtime::hooks::register_shader();
+        crate::el::used::mark_shader();
         self.cold_mut().prewarm_shaders.push(spec);
     }
 
@@ -194,7 +194,7 @@ impl Tx {
     /// compilation on this window's or overlay's GPU renderer, like [`Self::prewarm_shader`].
     /// Ignored on `wasm32`.
     pub fn prewarm_shaders(&mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) {
-        crate::runtime::hooks::register_shader();
+        crate::el::used::mark_shader();
         self.cold_mut().prewarm_shaders.extend(specs);
     }
 
@@ -234,7 +234,7 @@ impl Tx {
         opts: crate::StaticHtmlOptions,
         f: crate::runtime::web_export::StaticHtmlReadFn,
     ) {
-        crate::runtime::web_export::register_static_html_snapshot();
+        crate::el::used::mark_static_html_snapshot();
         self.cold_mut()
             .pick_reads
             .push(PickRead::StaticHtml { opts, f: Rc::new(Cell::new(Some(f))) });

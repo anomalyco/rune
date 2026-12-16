@@ -12,9 +12,7 @@ pub(crate) mod export {
     pub use snapshot::{
         DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
     };
-    pub(crate) use snapshot::{
-        StaticHtmlReadFn, dispatch_static_html_snapshot, register_static_html_snapshot,
-    };
+    pub(crate) use snapshot::{StaticHtmlReadFn, dispatch_static_html_snapshot};
 
     #[allow(dead_code)]
     pub(crate) struct ExportNode;

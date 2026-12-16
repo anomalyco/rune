@@ -308,7 +308,7 @@ pub struct ElementShader {
 impl ElementShader {
     /// Creates an element shader from a [`ShaderSpec`] or WGSL fragment source string.
     pub fn new(spec: impl Into<ShaderSpec>) -> Self {
-        crate::runtime::hooks::register_shader(); rune_render::element_shader::register_element_shader_render(); rune_render::layers::register_layer_effects();
+        crate::el::used::mark_shader(); rune_render::element_shader::register_element_shader_render(); rune_render::layers::register_layer_effects();
         Self {
             spec: spec.into(),
             uniforms: ShaderUniforms::new(),
@@ -523,7 +523,7 @@ impl El {
     /// # let _ = card;
     /// ```
     pub fn shader(mut self, shader: ElementShader) -> Self {
-        crate::runtime::hooks::register_shader(); rune_render::element_shader::register_element_shader_render(); rune_render::layers::register_layer_effects();
+        crate::el::used::mark_shader(); rune_render::element_shader::register_element_shader_render(); rune_render::layers::register_layer_effects();
         self.vis.cold_mut().shader = Some(Rc::new(shader));
         self
     }

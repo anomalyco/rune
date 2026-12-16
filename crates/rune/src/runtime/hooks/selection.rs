@@ -134,6 +134,10 @@ fn perform_selection_edit_action_impl(
 /// Registers the text-selection and image/link context-menu subsystem hooks on first use.
 #[inline]
 pub(crate) fn register_selection() {
+    // Mirror direct registrations into the latch so `el::set_selectable_if_hooked` sees them
+    // without depending on `runtime::hooks`. Kept outside `register_selection_cold` so Thin LTO
+    // sees no store cycle when selection is unused.
+    crate::el::used::USED_SELECTION.store(true, std::sync::atomic::Ordering::Relaxed);
     if SELECTION_HOOK.get().is_some() {
         return;
     }
@@ -182,14 +186,21 @@ fn register_selection_cold() {
 /// Returns `true` if the selection subsystem hook has already been registered in this process.
 #[inline(always)]
 pub(crate) fn selection_registered() -> bool {
-    SELECTION_HOOK.get().is_some()
+    SELECTION_HOOK.get().is_some() || crate::el::used::selection_used()
 }
 
 /// Returns the registered selection subsystem hooks, or `None` if no selectable text, input, link,
 /// or image-menu API has been used in this process.
 #[inline(always)]
 pub(in crate::runtime) fn selection() -> Option<&'static SelectionHooks> {
-    SELECTION_HOOK.get()
+    if let Some(h) = SELECTION_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::selection_used() {
+        register_selection_cold();
+        return SELECTION_HOOK.get();
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

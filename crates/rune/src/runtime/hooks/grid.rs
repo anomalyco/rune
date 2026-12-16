@@ -43,15 +43,6 @@ pub(crate) struct GridHooks {
 
 static GRID_HOOK: HookSlot<GridHooks> = HookSlot::new();
 
-/// Registers the terminal grid subsystem hooks on first `grid()` or `GridRow` construction.
-#[inline]
-pub(crate) fn register_grid() {
-    if GRID_HOOK.get().is_some() {
-        return;
-    }
-    register_grid_cold();
-}
-
 #[cold]
 #[inline(never)]
 fn register_grid_cold() {
@@ -67,7 +58,14 @@ fn register_grid_cold() {
 /// this process.
 #[inline(always)]
 pub(crate) fn grid() -> Option<&'static GridHooks> {
-    GRID_HOOK.get()
+    if let Some(h) = GRID_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_GRID.load(std::sync::atomic::Ordering::Relaxed) {
+        register_grid_cold();
+        return GRID_HOOK.get();
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

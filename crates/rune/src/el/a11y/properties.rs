@@ -272,7 +272,7 @@ impl El {
     /// page export (`--html`) writes it as one too. Its label is its text unless [`El::label`]
     /// sets one.
     pub fn href(mut self, url: impl Into<String>) -> Self {
-        crate::runtime::hooks::register_selection();
+        crate::el::used::mark_selection();
         let url = url.into();
         self.cold_mut().a11y.more().href = Some(url.clone());
         self.set_role_name("link");

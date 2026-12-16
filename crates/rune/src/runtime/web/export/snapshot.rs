@@ -36,21 +36,6 @@ type StaticHtmlSnapshotFn =
 static STATIC_HTML_SNAPSHOT_HOOK: std::sync::OnceLock<StaticHtmlSnapshotFn> =
     std::sync::OnceLock::new();
 
-/// Registers the static-HTML snapshot builder on first [`Tx::snapshot_static_html`] /
-/// [`Tx::snapshot_static_html_erased`] use so `RuntimeCore::run_pick_reads` does not root
-/// `runtime::web::export` (and transitively `runtime::web::a11y`) into native apps that never
-/// capture static HTML snapshots.
-#[inline]
-pub(crate) fn register_static_html_snapshot() {
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
-    {
-        if STATIC_HTML_SNAPSHOT_HOOK.get().is_some() {
-            return;
-        }
-        register_static_html_snapshot_cold();
-    }
-}
-
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
 #[cold]
 #[inline(never)]
@@ -69,6 +54,11 @@ pub(crate) fn dispatch_static_html_snapshot(
 ) -> Result<StaticHtmlSnapshot, StaticHtmlError> {
     #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
     {
+        if STATIC_HTML_SNAPSHOT_HOOK.get().is_none()
+            && crate::el::used::USED_STATIC_HTML_SNAPSHOT.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            register_static_html_snapshot_cold();
+        }
         let Some(run) = STATIC_HTML_SNAPSHOT_HOOK.get().copied() else {
             debug_assert!(
                 false,
@@ -88,6 +78,7 @@ pub(crate) fn dispatch_static_html_snapshot(
 #[cfg(test)]
 pub(crate) fn static_html_snapshot_hook_registered() -> bool {
     STATIC_HTML_SNAPSHOT_HOOK.get().is_some()
+        || crate::el::used::USED_STATIC_HTML_SNAPSHOT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Configuration for capturing a static `[data-rune-static]` first-frame snapshot at runtime.
