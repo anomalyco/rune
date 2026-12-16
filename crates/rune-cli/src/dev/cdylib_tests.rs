@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -831,4 +831,60 @@ shared-dylib = false
             PathBuf::from("/sysroot/lib"),
         ]
     );
+}
+
+#[test]
+fn cdylib_control_disconnects_oversized_unterminated_client_and_keeps_serving() {
+    let control = CdylibControl::new(None).unwrap();
+    let addr = control.control_addr();
+    let mut oversized = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    oversized
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    for _ in 0..400 {
+        if !control.inner.state.lock().unwrap().clients.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(control.inner.state.lock().unwrap().clients.len(), 1);
+
+    let limit = crate::dev::state::MAX_CONTROL_LINE_BYTES;
+    let mut payload = Vec::with_capacity(limit + 84);
+    payload.extend_from_slice(b"RESTART_REQUIRED 42 ");
+    payload.resize(limit + 84, b' ');
+    oversized.write_all(&payload).ok();
+    oversized.flush().ok();
+
+    for _ in 0..400 {
+        if control.inner.state.lock().unwrap().clients.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(control.inner.state.lock().unwrap().clients.is_empty());
+    let mut reader = BufReader::new(oversized);
+    match reader.fill_buf() {
+        Ok(&[]) => {}
+        Err(err)
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!("expected disconnect after oversized line, got {other:?}"),
+    }
+    assert_eq!(control.take_restart_required(), None);
+
+    let mut healthy = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    healthy.write_all(b"RESTART_REQUIRED 7\n").unwrap();
+    healthy.flush().unwrap();
+    let mut received = None;
+    for _ in 0..400 {
+        if let Some(generation) = control.take_restart_required() {
+            received = Some(generation);
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(received, Some(7));
 }

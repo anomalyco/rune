@@ -64,15 +64,139 @@ pub(crate) fn is_exact_punct_pair(tokens: &[Token], idx: usize, a: char, b: char
         && (idx == 0 || !matches!(tokens[idx - 1], Token::Punct(_, true)))
 }
 
+pub(crate) fn canonical_ident(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
 pub(crate) fn collect_idents(tokens: &[Token], out: &mut HashSet<String>) {
     for tok in tokens {
         match tok {
             Token::Ident(name) => {
-                out.insert(name.clone());
+                out.insert(canonical_ident(name).to_owned());
             }
+            Token::Lit {
+                kind: LitKind::Str,
+                raw,
+            } => collect_format_str_idents(raw, out),
             Token::Group(_, inner) => collect_idents(inner, out),
             Token::Lifetime(_) | Token::Lit { .. } | Token::Punct(_, _) => {}
         }
+    }
+}
+
+fn str_lit_body(raw: &str) -> (bool, &str) {
+    if let Some(after_r) = raw.strip_prefix('r') {
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        let start = 2 + hashes;
+        let end = raw.len().saturating_sub(1 + hashes);
+        (true, raw.get(start..end).unwrap_or(""))
+    } else {
+        (
+            false,
+            raw.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(raw),
+        )
+    }
+}
+
+fn take_fmt_param<'a>(s: &'a str, out: &mut HashSet<String>) -> &'a str {
+    let (ident_start, had_raw) = if s.starts_with("r#") { (2, true) } else { (0, false) };
+    let end = scan_ident_end(s, ident_start);
+    if end > ident_start
+        && let Some(rest) = s[end..].strip_prefix('$')
+    {
+        out.insert(s[ident_start..end].to_owned());
+        return rest;
+    }
+    if !had_raw {
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            return s[digits..].strip_prefix('$').unwrap_or(&s[digits..]);
+        }
+    }
+    s
+}
+
+fn collect_format_str_idents(raw: &str, out: &mut HashSet<String>) {
+    let (is_raw, body) = str_lit_body(raw);
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_raw && bytes[i] == b'\\' {
+            i += 1;
+            if bytes.get(i) == Some(&b'u') && bytes.get(i + 1) == Some(&b'{') {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'}' {
+                    i += 1;
+                }
+                i += usize::from(i < bytes.len());
+            } else if i < bytes.len() {
+                i += body[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+        if bytes[i] == b'}' {
+            i += 1 + usize::from(bytes.get(i + 1) == Some(&b'}'));
+            continue;
+        }
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'{') {
+            i += 2;
+            continue;
+        }
+        let start = i + 1;
+        let mut j = start;
+        while j < bytes.len() && bytes[j] != b'}' && bytes[j] != b'{' {
+            if !is_raw && bytes[j] == b'\\' {
+                j += 1;
+                if j < bytes.len() {
+                    j += body[j..].chars().next().map_or(1, char::len_utf8);
+                }
+            } else {
+                j += 1;
+            }
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        if bytes[j] == b'{' {
+            i = j;
+            continue;
+        }
+        let placeholder = &body[start..j];
+        let (arg, fmt_spec) = placeholder
+            .split_once(':')
+            .map_or((placeholder, None), |(a, s)| (a, Some(s)));
+        let ident = canonical_ident(arg);
+        if !ident.is_empty() && scan_ident_end(ident, 0) == ident.len() {
+            out.insert(ident.to_owned());
+        }
+        if let Some(spec) = fmt_spec {
+            let fill_end = if !is_raw && spec.starts_with('\\') && spec.len() >= 2 {
+                1 + spec[1..].chars().next().map_or(0, char::len_utf8)
+            } else {
+                spec.chars().next().map_or(0, char::len_utf8)
+            };
+            let mut s = if let Some(rest) = spec[fill_end..].strip_prefix(['<', '^', '>']) {
+                rest
+            } else {
+                spec.strip_prefix(['<', '^', '>']).unwrap_or(spec)
+            };
+            s = s.strip_prefix(['+', '-']).unwrap_or(s);
+            s = s.strip_prefix('#').unwrap_or(s);
+            s = s.strip_prefix('0').unwrap_or(s);
+            s = take_fmt_param(s, out);
+            if let Some(after_dot) = s.strip_prefix('.')
+                && !after_dot.starts_with('*')
+            {
+                take_fmt_param(after_dot, out);
+            }
+        }
+        i = j + 1;
     }
 }
 
