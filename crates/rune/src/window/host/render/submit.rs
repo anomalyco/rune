@@ -553,7 +553,7 @@ fn covered_rect_area(rects: &[[i32; 4]], sum_area: u64) -> u64 {
             xs.push(r);
         }
     }
-    xs.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut xs, |a, b| a < b);
     xs.dedup();
     let mut ys: Vec<(i32, i32)> = Vec::with_capacity(rects.len());
     let mut covered = 0u64;
@@ -571,7 +571,7 @@ fn covered_rect_area(rects: &[[i32; 4]], sum_area: u64) -> u64 {
         if ys.is_empty() {
             continue;
         }
-        ys.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut ys, |a, b| a < b);
         let mut strip_h = 0u64;
         let (mut cur_t, mut cur_b) = ys[0];
         for &(t, b) in &ys[1..] {

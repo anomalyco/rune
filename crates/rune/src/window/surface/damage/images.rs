@@ -310,7 +310,7 @@ pub(super) fn merge_image_rects(
     let rects = if combined.len() > 256 {
         cluster_many(&combined, size, most_pct)
     } else {
-        combined.sort_unstable_by_key(|r| (r[1], r[0]));
+        rune_core::sort::small_sort_unstable_by(&mut combined, |a, b| (a[1], a[0]) < (b[1], b[0]));
         // `add` keeps at most `RECTS` rects (and never more than it was given), so one
         // allocation covers every call.
         let mut out = Vec::with_capacity(combined.len().min(RECTS));

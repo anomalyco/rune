@@ -146,11 +146,11 @@ fn match_gap_sorted(
         return;
     }
     if s.by_key.len() > 1 {
-        s.by_key.sort_unstable();
-        s.by_exact.sort_unstable();
+        rune_core::sort::sort_u64_u32_pairs(&mut s.by_key);
+        rune_core::sort::sort_u64_u32_pairs(&mut s.by_exact);
     }
     if s.by_flat.len() > 1 {
-        s.by_flat.sort_unstable();
+        rune_core::sort::sort_u64_u32_pairs(&mut s.by_flat);
     }
     for (j, inst) in new.iter().enumerate().take(new_range.end).skip(new_range.start) {
         if inst.kind() == Some(Kind::LayerEnd) {

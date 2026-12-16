@@ -221,10 +221,8 @@ pub(in crate::window::surface::damage) fn extract_many_sym_pairs(
     if m_len == 0 {
         return 0;
     }
-    matched[..m_len].sort_unstable_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| a.0.old_idx.cmp(&b.0.old_idx))
-            .then_with(|| a.0.new_idx.cmp(&b.0.new_idx))
+    rune_core::sort::small_sort_unstable_by(&mut matched[..m_len], |a, b| {
+        (b.1, a.0.old_idx, a.0.new_idx) < (a.1, b.0.old_idx, b.0.new_idx)
     });
     let mut chosen = [empty.0; MAX_SYM_HOLES];
     let mut k = 0usize;
@@ -241,7 +239,7 @@ pub(in crate::window::surface::damage) fn extract_many_sym_pairs(
             k += 1;
         }
     }
-    chosen[..k].sort_unstable_by_key(|p| p.old_idx);
+    rune_core::sort::small_sort_unstable_by(&mut chosen[..k], |a, b| a.old_idx < b.old_idx);
     for (dst, &src) in out[..k].iter_mut().zip(&chosen[..k]) {
         *dst = Some(src);
     }

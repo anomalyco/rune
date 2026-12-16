@@ -66,8 +66,8 @@ pub(super) struct Scratch {
     counts: Counts,
     pub(super) each: Vec<[u32; 4]>,
     diffs: Vec<usize>,
-    fast_old: Vec<(u64, usize)>,
-    fast_new: Vec<(u64, usize)>,
+    fast_old: Vec<(u64, u32)>,
+    fast_new: Vec<(u64, u32)>,
     old_layers: Vec<u64>,
     new_layers: Vec<u64>,
     pub(super) clip_stack: Vec<[u32; 4]>,
@@ -209,6 +209,10 @@ pub(super) fn changed_general_with_most(
     (area, raw_unchanged)
 }
 
+fn rect_yx_lt(a: &[u32; 4], b: &[u32; 4]) -> bool {
+    (a[1], a[0], a[3], a[2]) < (b[1], b[0], b[3], b[2])
+}
+
 pub(super) fn finalize_each_inline(each: &mut Vec<[u32; 4]>, size: (u32, u32)) -> InlineArea {
     finalize_each_inline_with_most(each, size, MOST_PCT)
 }
@@ -220,7 +224,7 @@ pub(super) fn finalize_each_inline_with_most(each: &mut Vec<[u32; 4]>, size: (u3
     if each.len() > 256 {
         return cluster_many_inline(each, size, most_pct);
     }
-    each.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
+    rune_core::sort::small_sort_unstable_by(each, rect_yx_lt);
     let mut rects = RectList::new();
     for r in each.iter().copied() { add_inline(&mut rects, r); }
     InlineArea::Rects(rects)
