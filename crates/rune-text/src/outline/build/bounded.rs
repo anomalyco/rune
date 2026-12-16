@@ -97,8 +97,8 @@ pub(crate) fn build_bounded_closed(
     texels.resize(1 + r, [0; 4]);
     for (b, bucket) in buckets.iter_mut().enumerate() {
         if bucket.len() > SORT_MIN {
-            bucket.sort_unstable_by(|&a, &c| {
-                elements[c].x_max().total_cmp(&elements[a].x_max()).then_with(|| a.cmp(&c))
+            rune_core::sort::small_sort_unstable_by(bucket, |&a, &c| {
+                elements[c].x_max().total_cmp(&elements[a].x_max()).then_with(|| a.cmp(&c)).is_lt()
             });
         }
         texels[1 + b] = [texels.len() as u32, bucket.len() as u32, 0, 0];
@@ -348,7 +348,7 @@ fn has_self_intersection(contours: &[Vec<Quad>]) -> bool {
         contour_lens.push(count);
     }
 
-    segs.sort_unstable_by(|x, y| x.bbox[0].total_cmp(&y.bbox[0]));
+    rune_core::sort::small_sort_unstable_by(&mut segs, |x, y| x.bbox[0].total_cmp(&y.bbox[0]).is_lt());
 
     let n = segs.len();
     for i in 0..n {

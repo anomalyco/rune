@@ -630,8 +630,7 @@ impl TextSystem {
                     ts.register_symbol_family_ids(added);
                     let (mut win_text, rest): (Vec<_>, Vec<_>) = ts.symbol_families.drain(..).partition(|f| WINDOWS_TEXT_SYMBOLS.contains(f));
                     // Stable and keyed once per family, not once per comparison.
-                    win_text
-                        .sort_by_cached_key(|f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f));
+                    rune_core::sort::sort_by_u64_key_stable(&mut win_text, |f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f).map_or(0, |i| i as u64 + 1));
                     ts.symbol_families = win_text.into_iter().chain(rest).collect();
                 }
                 #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]

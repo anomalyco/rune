@@ -349,7 +349,7 @@ impl SlabStage {
         let aux_cap = order.capacity().saturating_mul(size_of::<u32>())
             .saturating_add(old_words.capacity().saturating_mul(size_of::<WordEntry>())).saturating_add(rem.capacity());
         note_merge_peak(fixed_live.saturating_add(self.allocated_bytes()).saturating_add(aux_cap).saturating_add(old_words_heap));
-        order.sort_unstable_by_key(|&i| (self.row_at(i as usize).raw_start, i));
+        rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| (self.row_at(a as usize).raw_start, a) < (self.row_at(b as usize).raw_start, b));
         let mut w = 0usize;
         for r in 0..order.len() {
             let row = self.row_at(order[r] as usize);

@@ -466,7 +466,7 @@ pub(crate) fn build_pua_stacks<'a>(
             push_sub(range.clone());
             continue;
         }
-        splits.sort_unstable();
+        rune_core::sort::sort_usize(&mut splits);
         splits.dedup();
         let mut pos = range.start;
         for &cut in &splits {

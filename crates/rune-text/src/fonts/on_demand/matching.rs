@@ -161,7 +161,7 @@ pub(super) fn collect_matching_urls(
                 }
             }
         }
-        cuts.sort_unstable();
+        rune_core::sort::sort_usize(&mut cuts);
         cuts.dedup();
 
         for win in cuts.windows(2) {

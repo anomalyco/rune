@@ -184,7 +184,7 @@ impl SpanBoxLine {
                                 cx += adv;
                             }
                             if !cl_sorted {
-                                clusters.sort_unstable_by_key(|c| c.start);
+                                rune_core::sort::small_sort_unstable_by(&mut clusters, |a, b| a.start < b.start);
                             }
                             let mut max_end = 0usize;
                             for c in &mut clusters {

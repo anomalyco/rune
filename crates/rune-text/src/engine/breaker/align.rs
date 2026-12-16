@@ -132,7 +132,7 @@ impl<'a> NoWrapRanges<'a> {
         }
         let mut merged: Vec<(usize, usize)> =
             ranges.iter().copied().filter(|&(s, e)| s + 1 < e).collect();
-        merged.sort_unstable_by_key(|&(s, e)| (s, e));
+        rune_core::sort::small_sort_unstable_by(&mut merged, |a, b| a < b);
         let mut write = 0_usize;
         for i in 0..merged.len() {
             let (s, e) = merged[i];
@@ -586,7 +586,7 @@ pub(super) fn align_line_range(
         }
     }
     if appended_unsorted {
-        line_extras[extra_sort_start..].sort_unstable_by_key(|e| e.line_index);
+        rune_core::sort::small_sort_unstable_by(&mut line_extras[extra_sort_start..], |a, b| a.line_index < b.line_index);
         for (pos, ex) in line_extras[extra_sort_start..].iter().enumerate() {
             lines[ex.line_index as usize].set_extra_index(extra_sort_start + pos);
         }

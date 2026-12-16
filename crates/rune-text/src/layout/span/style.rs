@@ -501,10 +501,10 @@ pub(crate) fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
     if order.is_empty() {
         return Vec::new();
     }
-    bounds.sort_unstable();
+    rune_core::sort::sort_u32(&mut bounds);
     bounds.dedup();
     // `order` holds unique indices, so `(start, i)` is the stable order with no merge scratch.
-    order.sort_unstable_by_key(|&i| (styles[i].start, i));
+    rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| (styles[a].start, a) < (styles[b].start, b));
     let mut active: Vec<usize> = Vec::new();
     let mut next = 0usize;
     let mut out: Vec<SpanStyle> = Vec::with_capacity(bounds.len());

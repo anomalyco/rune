@@ -93,7 +93,7 @@ impl FillSet {
             let start = rune_core::time::now();
             let mut groups = outline::share_rows(&self.fills);
             let size = |g: &Vec<u32>| g.iter().map(|&i| self.fills[i as usize].rect[2] * self.fills[i as usize].rect[3]).sum::<u32>();
-            groups.sort_unstable_by_key(|g| std::cmp::Reverse(size(g)));
+            rune_core::sort::small_sort_unstable_by(&mut groups, |a, b| size(a) > size(b));
             let order = order.get_or_init(|| groups);
             go.store(true, Ordering::Release);
             work(order);

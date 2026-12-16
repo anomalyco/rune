@@ -67,7 +67,7 @@ fn merge_os_sea_line_breaks(
         }
     }
     if breaks.len() > before {
-        breaks.sort_unstable();
+        rune_core::sort::sort_usize(breaks);
         breaks.dedup();
     }
 }

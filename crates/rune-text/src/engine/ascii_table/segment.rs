@@ -169,7 +169,7 @@ fn coalesce_dirty_spans(spans: &mut Vec<(u32, u32)>, n: usize) -> Option<usize> 
         return None;
     }
     for k in &mut heap { *k &= u64::from(u32::MAX); }
-    heap.sort_unstable();
+    rune_core::sort::sort_u64(&mut heap);
     let (mut w, mut cur_start) = (0_usize, spans[0].0);
     for k in heap {
         let split_after = k as usize;

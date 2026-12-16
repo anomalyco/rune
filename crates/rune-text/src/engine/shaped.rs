@@ -606,7 +606,7 @@ impl ShapedParagraphBuilder {
                     b
                 })
                 .collect();
-            v.sort_by_key(|b| b.index);
+            rune_core::sort::sort_by_u64_key_stable(&mut v, |b| b.index as u64);
             self.finish_ordered(v.into_iter())
         }
     }
@@ -639,7 +639,7 @@ impl ShapedParagraphBuilder {
         let mut indexed: Vec<(usize, InlineBox)> =
             inline_boxes.iter().copied().enumerate().collect();
         if !sorted {
-            indexed.sort_unstable_by_key(|&(_, b)| b.index);
+            rune_core::sort::small_sort_unstable_by(&mut indexed, |&(_, a), &(_, b)| a.index < b.index);
         }
         snap_sorted_offsets(
             text,
@@ -653,7 +653,7 @@ impl ShapedParagraphBuilder {
             },
         );
         if !sorted {
-            indexed.sort_unstable_by_key(|&(orig, b)| (b.index, orig));
+            rune_core::sort::small_sort_unstable_by(&mut indexed, |&(oa, a), &(ob, b)| (a.index, oa) < (b.index, ob));
         }
         self.finish_ordered(indexed.into_iter().map(|(_, b)| b))
     }

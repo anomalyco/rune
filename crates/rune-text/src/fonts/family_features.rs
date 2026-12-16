@@ -676,7 +676,7 @@ impl TextSystem {
                 }
                 cuts.push(range.end);
                 if cuts.len() > 2 {
-                    cuts.sort_unstable();
+                    rune_core::sort::sort_usize(&mut cuts);
                     cuts.dedup();
                 }
                 for w in cuts.windows(2) {

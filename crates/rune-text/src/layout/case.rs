@@ -131,7 +131,7 @@ impl Source {
         if out.len() <= 1 {
             return out;
         }
-        out.sort_unstable();
+        rune_core::sort::sort_u32_pairs(&mut out);
         let mut merged: Vec<(u32, u32)> = Vec::with_capacity(out.len());
         for (s, e) in out {
             if let Some(last) = merged.last_mut()
@@ -174,7 +174,7 @@ impl Source {
         // Stable on purpose: equal ranges keep input order so the first one wins. Already-sorted
         // input skips the sort and its merge scratch.
         if !reps.is_sorted_by_key(|(s, e, _)| (*s, *e)) {
-            reps.sort_by_key(|(s, e, _)| (*s, *e));
+            rune_core::sort::sort_by_u64_key_stable(reps, |&(s, e, _)| (u64::from(s) << 32) | u64::from(e));
         }
         let mut prev_end = 0u32;
         let mut first = true;

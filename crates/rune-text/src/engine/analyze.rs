@@ -397,7 +397,7 @@ impl Analyzer {
             }
         }
         if self.line_bounds.len() > before_dict {
-            self.line_bounds.sort_unstable();
+            rune_core::sort::sort_usize(&mut self.line_bounds);
             self.line_bounds.dedup();
         }
 

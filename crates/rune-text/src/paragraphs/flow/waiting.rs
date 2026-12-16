@@ -648,7 +648,7 @@ fn rtl_merged_intervals(clusters: &[RtlCluster], rel_a: usize, rel_b: usize) -> 
         .filter(|c| c.byte >= rel_a && c.byte < rel_b && c.x1 > c.x0)
         .map(|c| (c.x0, c.x1))
         .collect();
-    intervals.sort_unstable_by(|l, r| l.0.total_cmp(&r.0));
+    rune_core::sort::small_sort_unstable_by(&mut intervals, |l, r| l.0.total_cmp(&r.0).is_lt());
     intervals.dedup_by(|&mut (x0, x1), last| {
         if x0 <= last.1 + 0.5 {
             last.1 = last.1.max(x1);

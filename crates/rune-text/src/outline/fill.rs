@@ -81,7 +81,9 @@ impl RowGroupsScratch {
     /// Reorders stored groups by `key` without reallocating or changing within-group order.
     pub fn sort_by_key<K: Ord>(&mut self, mut key: impl FnMut(&[u32]) -> K) {
         let indices = &self.indices;
-        self.ranges.sort_unstable_by_key(|&(start, end)| key(&indices[start as usize..end as usize]));
+        rune_core::sort::small_sort_unstable_by(&mut self.ranges, |&(sa, ea), &(sb, eb)| {
+            key(&indices[sa as usize..ea as usize]) < key(&indices[sb as usize..eb as usize])
+        });
     }
 
     /// Clears groups and shrinks oversized capacities to `peak_*` when exceeding `2×` peak.
@@ -149,7 +151,7 @@ pub fn share_rows_into(fills: &[QueuedFill], scratch: &mut RowGroupsScratch) {
     }
     scratch.ranges.push((start, scratch.indices.len() as u32));
     let indices = &scratch.indices;
-    scratch.ranges.sort_unstable_by_key(|&(s, _)| indices[s as usize]);
+    rune_core::sort::small_sort_unstable_by(&mut scratch.ranges, |&(a, _), &(b, _)| indices[a as usize] < indices[b as usize]);
 }
 
 /// Groups of `fills` whose masks share their rows, as indices, in first-seen order: one outline
@@ -394,7 +396,7 @@ fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u
         let (a, b) = (s.starts[row] as usize, s.starts[row + 1] as usize);
         let rows = &s.rows[a..b];
         s.by_min.extend(0..rows.len() as u32);
-        s.by_min[a..b].sort_by(|&i, &j| rows[i as usize].x[0].total_cmp(&rows[j as usize].x[0]));
+        rune_core::sort::sort_by_u64_key_stable(&mut s.by_min[a..b], |&i| u64::from(rune_core::sort::f32_sort_key(rows[i as usize].x[0])));
         let base = s.tail.len();
         s.tail.resize(base + rows.len() + 1, 0.0);
         for k in (0..rows.len()).rev() { s.tail[base + k] = s.tail[base + k + 1] + rows[s.by_min[a + k] as usize].right; }

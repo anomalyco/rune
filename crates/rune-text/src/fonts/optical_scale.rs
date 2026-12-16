@@ -263,7 +263,7 @@ impl crate::TextSystem {
                 }
                 cuts.push(range.end);
                 if cuts.len() > 2 {
-                    cuts.sort_unstable();
+                    rune_core::sort::sort_usize(&mut cuts);
                     cuts.dedup();
                 }
                 let scaled_pt = (font_px / layout_scale) * factor;

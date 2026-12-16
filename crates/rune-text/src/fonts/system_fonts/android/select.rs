@@ -136,7 +136,7 @@ impl FontConfig {
             .map(|(i, fam)| (fam.variant, i))
             .collect();
         // Family index `i` is unique, so the key is total: unstable is exact.
-        matches.sort_unstable_by_key(|&(variant, i)| (variant, i));
+        rune_core::sort::small_sort_unstable_by(&mut matches, |a, b| a < b);
         for (_, idx) in matches {
             push_sans_fallback_fonts(&self.families[idx], out);
         }
@@ -174,7 +174,7 @@ impl FontConfig {
             }
         }
         // Family index `i` is unique, so the key is total: unstable is exact.
-        ranked.sort_unstable_by_key(|&(tier, variant, i)| (tier, variant, i));
+        rune_core::sort::small_sort_unstable_by(&mut ranked, |a, b| a < b);
         let has_primary = ranked.iter().any(|&(tier, _, _)| tier <= 1);
         for (tier, _, idx) in ranked {
             if has_primary && tier > 1 {

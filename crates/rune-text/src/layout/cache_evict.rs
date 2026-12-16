@@ -245,7 +245,7 @@ fn compute_cutoff(items: &mut [(u32, usize)], budget: usize) -> (Cutoff, usize, 
             items.is_empty().then_some(0),
         );
     }
-    items.sort_unstable_by_key(|a| a.0);
+    rune_core::sort::small_sort_unstable_by(items, |a, b| a.0 < b.0);
     let (mut younger, mut kept, mut cutoff) = (0usize, 0usize, u32::MAX);
     for (i, &(age, cost)) in items.iter().enumerate() {
         if i > 0 && items[i - 1].0 != age {

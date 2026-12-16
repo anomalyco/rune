@@ -331,9 +331,10 @@ impl SparsePage {
             }
             if self.entries.len() > 1 && !self.entries.is_sorted_by_key(|e| (e.y, e.x)) {
                 let mut order: Vec<u32> = (0..self.entries.len() as u32).collect();
-                order.sort_unstable_by_key(|&i| {
-                    let e = self.entries[i as usize];
-                    (e.y, e.x)
+                let entries = &self.entries;
+                rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| {
+                    let (ea, eb) = (entries[a as usize], entries[b as usize]);
+                    (ea.y, ea.x) < (eb.y, eb.x)
                 });
                 flush_coalesced_indices(&order, &self.entries, &self.slab, scratch, &mut upload);
             } else {
@@ -351,9 +352,8 @@ impl SparsePage {
         }
         if pending.len() > 1 {
             let entries = &self.entries;
-            pending.sort_unstable_by_key(|&i| {
-                entries.get(i as usize).map_or((u16::MAX, u16::MAX), |e| (e.y, e.x))
-            });
+            let key = |i: u32| entries.get(i as usize).map_or((u16::MAX, u16::MAX), |e| (e.y, e.x));
+            rune_core::sort::small_sort_unstable_by(&mut pending, |&a, &b| key(a) < key(b));
         }
         flush_coalesced_indices(&pending, &self.entries, &self.slab, scratch, &mut upload);
         (false, had_in_place)

@@ -370,10 +370,10 @@ pub fn flatten_spans(spans: &[Span]) -> Vec<Span> {
             order.push(i);
         }
     }
-    bounds.sort_unstable();
+    rune_core::sort::sort_u32(&mut bounds);
     bounds.dedup();
     // `order` holds unique indices, so `(start, i)` is the stable order with no merge scratch.
-    order.sort_unstable_by_key(|&i| (spans[i].start, i));
+    rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| (spans[a].start, a) < (spans[b].start, b));
     // Sweep the elementary intervals, keeping the spans that cover the current one in input
     // order so later spans still win, without rescanning every span per interval.
     let mut active: Vec<usize> = Vec::new();

@@ -1,0 +1,1 @@
+- Replace 66 non-test `core::slice` sort call sites (9 `driftsort`, 40 closure `ipnsort`, and 17 primitive integer/pair `sort_unstable`) across `rune-text` (including `lite_api` used when `text-full` is disabled) with shared `rune_core::sort` helpers to shrink binary size without changing ordering semantics, stability, or dependencies.
