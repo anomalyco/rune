@@ -1,7 +1,7 @@
 //! Fail-closed static face audit for arbitrary HarfRust windowed shaping (`#8115`).
 //!
 //! A face is safe for arbitrary HarfRust sub-window shaping only when it parses cleanly, contains
-//! no AAT state-machine tables (`morx`, `mort`, or state-machine/cross-stream `kern`), and has no
+//! no AAT state-machine tables (`morx`, `mort`, `kerx`, or state-machine/cross-stream `kern`), and has no
 //! contextual or cursive `GSUB`/`GPOS` lookup that could reach across an arbitrarily long span of
 //! unchanged glyphs without tripping the 4-cluster guard collar.
 
@@ -31,6 +31,7 @@ pub(crate) fn face_is_window_safe(blob_data: &[u8], face_index: u32) -> bool {
     };
     if font.table_data(Tag::new(b"morx")).is_some()
         || font.table_data(Tag::new(b"mort")).is_some()
+        || font.table_data(Tag::new(b"kerx")).is_some()
     {
         return false;
     }

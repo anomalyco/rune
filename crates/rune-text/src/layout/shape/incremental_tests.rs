@@ -167,6 +167,31 @@ fn assert_layout_0ulp(label: &str, a: &BrokenParagraph, b: &BrokenParagraph, tex
     for (ri, (ra, rb)) in a.shaped.runs.iter().zip(b.shaped.runs.iter()).enumerate() {
         assert_eq!(ra.advance.to_bits(), rb.advance.to_bits(), "{label}: shaped.runs[{ri}].advance");
     }
+    assert_eq!(a.shaped.clusters.len(), b.shaped.clusters.len(), "{label}: shaped.clusters.len");
+    for (ci, (ca, cb)) in a.shaped.clusters.iter().zip(b.shaped.clusters.iter()).enumerate() {
+        assert_eq!(
+            (ca.byte_start, a.shaped.cluster_byte_len(ci), ca.flags, ca.advance.to_bits()),
+            (cb.byte_start, b.shaped.cluster_byte_len(ci), cb.flags, cb.advance.to_bits()),
+            "{label}: shaped.clusters[{ci}]",
+        );
+        if ca.is_inline_glyph() {
+            assert_eq!(ca.glyph_data, cb.glyph_data, "{label}: shaped.clusters[{ci}] inline glyph_id");
+        } else {
+            let (gla, glb) = (a.shaped.cluster_glyph_len(ci), b.shaped.cluster_glyph_len(ci));
+            assert_eq!(gla, glb, "{label}: shaped.clusters[{ci}] glyph_len");
+            for k in 0..gla {
+                let (ga, gb) = (
+                    a.shaped.glyphs[ca.glyph_data as usize + k],
+                    b.shaped.glyphs[cb.glyph_data as usize + k],
+                );
+                assert_eq!(
+                    (ga.id, ga.x.to_bits(), ga.y.to_bits(), ga.advance.to_bits()),
+                    (gb.id, gb.x.to_bits(), gb.y.to_bits(), gb.advance.to_bits()),
+                    "{label}: shaped.clusters[{ci}] glyph[{k}]",
+                );
+            }
+        }
+    }
     for (li, (la, lb)) in a.lines().zip(b.lines()).enumerate() {
         let (ma, mb) = (la.metrics(), lb.metrics());
         assert_eq!(ma.baseline.to_bits(), mb.baseline.to_bits(), "{label}: line {li} baseline");
@@ -727,8 +752,10 @@ fn make_calt_long_lookahead_system() -> TextSystem {
     let gsub = build_calt_long_lookahead_gsub(gid(b'A'), gid(b'Z'), gid(b'b'), gid(b'd'));
     let bytes = rebuild_sfnt(&base, &[*b"GPOS", *b"GDEF"], &[(*b"GSUB", gsub)]);
     let fr = FontRef::from_index(&bytes, 0).expect("valid synthetic calt SFNT");
-    assert!(skrifa::raw::TableProvider::table_data(&fr, skrifa::Tag::new(b"GSUB")).is_some());
+    assert!(fr.table_data(skrifa::Tag::new(b"GSUB")).is_some());
     assert!(!crate::engine::incremental::face_is_window_safe(&bytes, 0), "calt ChainContext font must fail window-safe audit");
+    let kerx_bytes = rebuild_sfnt(&base, &[*b"GSUB", *b"GPOS", *b"GDEF"], &[(*b"kerx", vec![0u8; 8])]);
+    assert!(!crate::engine::incremental::face_is_window_safe(&kerx_bytes, 0), "AAT kerx font must fail window-safe audit");
     TextSystem::with_config(
         FontConfig::new()
             .with_font(bytes)

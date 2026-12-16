@@ -207,7 +207,7 @@ pub(crate) fn try_shape_incremental(
     }
 
     // Fail-closed contextual-font gate: if any default face has AAT state-machine tables
-    // (`morx`/`mort`/state-machine `kern`) or contextual/cursive `GSUB`/`GPOS` lookups, only allow
+    // (`morx`/`mort`/`kerx`/state-machine `kern`) or contextual/cursive `GSUB`/`GPOS` lookups, only allow
     // windowed shaping when `AsciiShapeTable` certifies BOTH the full old text and full new text
     // as 100% clean plain ASCII (so zero contextual rule can reach across the window boundary).
     let mut any_contextual_face = false;
