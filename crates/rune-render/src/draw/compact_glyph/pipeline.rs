@@ -141,9 +141,29 @@ pub(super) fn build_or_fallback_shaders(
     try_dxbc: impl FnOnce() -> Option<(crate::dxbc::Shaders, rune_gpu::RenderPipeline)>,
     make: impl Fn(&crate::dxbc::Shaders) -> rune_gpu::RenderPipeline,
 ) -> Option<(rune_gpu::RenderPipeline, Option<(crate::dxbc::Shaders, bool)>)> {
+    build_or_fallback_shaders_inner::<false>(
+        device, label, wgsl, cached, cached_precompiled, is_cancelled, try_dxbc, make,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_or_fallback_shaders_inner<const FLAT: bool>(
+    device: &rune_gpu::Device,
+    label: &'static str,
+    wgsl: &str,
+    cached: Option<&crate::dxbc::Shaders>,
+    cached_precompiled: bool,
+    is_cancelled: &dyn Fn() -> bool,
+    try_dxbc: impl FnOnce() -> Option<(crate::dxbc::Shaders, rune_gpu::RenderPipeline)>,
+    make: impl Fn(&crate::dxbc::Shaders) -> rune_gpu::RenderPipeline,
+) -> Option<(rune_gpu::RenderPipeline, Option<(crate::dxbc::Shaders, bool)>)> {
     let compile_wgsl = || {
         shader_check::checked_sync(device, || {
-            let shaders = crate::dxbc::Shaders::from_wgsl(device, Some(label), wgsl);
+            let shaders = if FLAT {
+                crate::dxbc::Shaders::from_flat_wgsl(device, Some(label), wgsl)
+            } else {
+                crate::dxbc::Shaders::from_wgsl(device, Some(label), wgsl)
+            };
             let pipeline = make(&shaders);
             (shaders, pipeline)
         })
@@ -276,7 +296,7 @@ pub(super) fn get_or_build_unfaded_pipeline_cancellable(
     let make = |shaders: &crate::dxbc::Shaders| {
         build_unfaded_pipeline(device, &base.pipeline_layout, shaders, format)
     };
-    let (built, created) = build_or_fallback_shaders(
+    let (built, created) = build_or_fallback_shaders_inner::<true>(
         device,
         "compact glyph unfaded",
         uber_wgsl::glyph_compact_unfaded(),
@@ -458,7 +478,7 @@ pub(crate) fn compile_unfaded_wgsl_now(
         immediate_size: 0,
     });
     shader_check::checked_sync(device, || {
-        let sh = crate::dxbc::Shaders::from_wgsl(
+        let sh = crate::dxbc::Shaders::from_flat_wgsl(
             device,
             Some("compact glyph unfaded"),
             uber_wgsl::glyph_compact_unfaded(),

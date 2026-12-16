@@ -682,7 +682,7 @@ fn bind_group(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "wgsl-compiler"))]
 mod abi_tests {
     use super::Uniforms;
 

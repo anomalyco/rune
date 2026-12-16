@@ -68,17 +68,18 @@ pub mod vulkan;
 pub use crate::vulkan::vk_ffi as vk;
 #[cfg(any(direct_webgpu, test))]
 pub mod webgpu;
+#[cfg(feature = "wgsl-compiler")]
 pub mod wgsl;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
 pub use builtin_dxbc::{
     BuiltinDxbcEntry, lookup_builtin_dxbc, lookup_builtin_dxbc_with_constants,
-    register_builtin_dxbc_library, register_effects_dxbc_library,
+    register_builtin_dxbc_library, register_effects_dxbc_library, register_uber_dxbc_library,
 };
 pub use builtin_spv::{
     AlignedSpv, BuiltinSpvEntry, lookup_builtin_spv, lookup_builtin_spv_with_constants,
-    register_builtin_spv_library, register_effects_spv_library,
+    register_builtin_spv_library, register_effects_spv_library, register_uber_spv_library,
 };
 pub use compact_wide_color::{
     CompactWideColorFormat, set_surface_compact_wide_color, surface_compact_wide_color,
@@ -142,6 +143,22 @@ pub fn register_builtin_metal_library(
     let _ = (metallib, sources, functions);
 }
 
+/// Lazily registers Rune's precompiled full uber and secondary-primitive shader archive
+/// (`uber_dx12.dxbc` on Windows, `uber_vulkan.spv` on Linux/Android) alongside the tiny
+/// always-linked flat-core archive (`builtin_flat_{dx12,vulkan}`).
+///
+/// Called automatically by `rune-render` before compiling uber or non-flat built-in pipelines.
+/// Lean flat-only binaries that never reference this call allow ThinLTO/FatLTO to dead-strip
+/// the full uber archive and its lookup table completely. Idempotent; no-op on Apple targets
+/// (where macOS already keeps `uber*_native.metallib` separate from `builtin_native.metallib`).
+#[inline]
+pub fn register_uber_shader_library() {
+    #[cfg(target_os = "windows")]
+    builtin_dxbc::register_uber_dxbc_library();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    builtin_spv::register_uber_spv_library();
+}
+
 /// Lazily registers Rune's precompiled offscreen layer-effects, backdrop-blur, and mipmap native
 /// Metal shader library (`effects_native*.metallib`) with Rune's native Metal backend.
 ///
@@ -172,16 +189,18 @@ pub fn register_effects_metallib() {
 pub fn register_metal_wgsl_compiler() {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     metal::register_wgsl_compiler();
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(all(not(target_vendor = "apple"), feature = "wgsl-compiler"))]
     let _ = wgsl::register_runtime_hooks();
 }
 
 /// Registers the lazy runtime WGSL compiler hook across all native backends
 /// (Metal on Apple, `rune_gpu::wgsl` on DX12/Vulkan). Lean apps using only precompiled
-/// built-in shaders never call this so Thin LTO strips the runtime translator.
+/// built-in shaders never call this so Thin LTO strips the runtime translator. No-op when
+/// `wgsl-compiler` is disabled.
 #[inline]
 pub fn register_wgsl_compiler() {
     register_metal_wgsl_compiler();
+    #[cfg(feature = "wgsl-compiler")]
     let _ = wgsl::register_runtime_hooks();
 }
 

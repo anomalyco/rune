@@ -788,8 +788,11 @@ fn vulkan_extra_core_shaders() -> Vec<(&'static str, String)> {
 /// and all 5 `layer_blur` pipeline-override variants).
 #[test]
 fn every_builtin_shader_has_precompiled_spv() {
-    static CORE_SPV: &rune_gpu::AlignedSpv<[u8]> = &rune_gpu::AlignedSpv(*include_bytes!(
-        "../../rune-gpu/src/shaders/builtin_vulkan.spv"
+    static FLAT_SPV: &rune_gpu::AlignedSpv<[u8]> = &rune_gpu::AlignedSpv(*include_bytes!(
+        "../../rune-gpu/src/shaders/builtin_flat_vulkan.spv"
+    ));
+    static UBER_SPV: &rune_gpu::AlignedSpv<[u8]> = &rune_gpu::AlignedSpv(*include_bytes!(
+        "../../rune-gpu/src/shaders/uber_vulkan.spv"
     ));
     static EFFECTS_SPV: &rune_gpu::AlignedSpv<[u8]> = &rune_gpu::AlignedSpv(*include_bytes!(
         "../../rune-gpu/src/shaders/effects_vulkan.spv"
@@ -813,8 +816,9 @@ fn every_builtin_shader_has_precompiled_spv() {
         let (val, _) = rest.split_once('"').expect("unterminated archive hash");
         val.to_owned()
     };
-    let archives: [(&str, &'static rune_gpu::AlignedSpv<[u8]>, String, Vec<rune_gpu::BuiltinSpvEntry>); 5] = [
-        ("builtin_vulkan.spv", CORE_SPV, extract_hash(gpu_table, "CORE_ARCHIVE_BLAKE3"), parse_spv_entries(gpu_table, "const CORE_ENTRIES:")),
+    let archives: [(&str, &'static rune_gpu::AlignedSpv<[u8]>, String, Vec<rune_gpu::BuiltinSpvEntry>); 6] = [
+        ("builtin_flat_vulkan.spv", FLAT_SPV, extract_hash(gpu_table, "FLAT_ARCHIVE_BLAKE3"), parse_spv_entries(gpu_table, "const FLAT_ENTRIES:")),
+        ("uber_vulkan.spv", UBER_SPV, extract_hash(gpu_table, "UBER_ARCHIVE_BLAKE3"), parse_spv_entries(gpu_table, "const UBER_ENTRIES:")),
         ("effects_vulkan.spv", EFFECTS_SPV, extract_hash(gpu_table, "EFFECTS_ARCHIVE_BLAKE3"), parse_spv_entries(gpu_table, "const EFFECTS_ENTRIES:")),
         ("fx_vulkan.spv", FX_SPV, extract_hash(fx_table, "ARCHIVE_BLAKE3"), parse_spv_entries(fx_table, "const ENTRIES:")),
         ("light_vulkan.spv", LIGHT_SPV, extract_hash(light_table, "ARCHIVE_BLAKE3"), parse_spv_entries(light_table, "const ENTRIES:")),
@@ -1005,7 +1009,8 @@ fn parse_dxbc_entries(src: &str, marker: &str) -> Vec<rune_gpu::BuiltinDxbcEntry
 /// payload BLAKE3 hashes, sorted stage keys, and lookup resolution across all 67 built-in shaders.
 #[test]
 fn every_builtin_shader_has_precompiled_dxbc() {
-    static CORE_DXBC: &[u8] = include_bytes!("../../rune-gpu/src/shaders/builtin_dx12.dxbc");
+    static FLAT_DXBC: &[u8] = include_bytes!("../../rune-gpu/src/shaders/builtin_flat_dx12.dxbc");
+    static UBER_DXBC: &[u8] = include_bytes!("../../rune-gpu/src/shaders/uber_dx12.dxbc");
     static EFFECTS_DXBC: &[u8] = include_bytes!("../../rune-gpu/src/shaders/effects_dx12.dxbc");
     static FX_DXBC: &[u8] = include_bytes!("../../rune-fx/src/shaders/fx_dx12.dxbc");
     static LIGHT_DXBC: &[u8] = include_bytes!("../src/shaders/light_dx12.dxbc");
@@ -1024,7 +1029,8 @@ fn every_builtin_shader_has_precompiled_dxbc() {
     };
 
     let archives = [
-        ("builtin_dx12.dxbc", CORE_DXBC, extract_hash(gpu_table, "CORE_ARCHIVE_BLAKE3"), parse_dxbc_entries(gpu_table, "const CORE_ENTRIES:")),
+        ("builtin_flat_dx12.dxbc", FLAT_DXBC, extract_hash(gpu_table, "FLAT_ARCHIVE_BLAKE3"), parse_dxbc_entries(gpu_table, "const FLAT_ENTRIES:")),
+        ("uber_dx12.dxbc", UBER_DXBC, extract_hash(gpu_table, "UBER_ARCHIVE_BLAKE3"), parse_dxbc_entries(gpu_table, "const UBER_ENTRIES:")),
         ("effects_dx12.dxbc", EFFECTS_DXBC, extract_hash(gpu_table, "EFFECTS_ARCHIVE_BLAKE3"), parse_dxbc_entries(gpu_table, "const EFFECTS_ENTRIES:")),
         ("fx_dx12.dxbc", FX_DXBC, extract_hash(fx_table, "ARCHIVE_BLAKE3"), parse_dxbc_entries(fx_table, "const ENTRIES:")),
         ("light_dx12.dxbc", LIGHT_DXBC, extract_hash(light_table, "ARCHIVE_BLAKE3"), parse_dxbc_entries(light_table, "const ENTRIES:")),
@@ -1052,5 +1058,5 @@ fn every_builtin_shader_has_precompiled_dxbc() {
     all_keys.sort();
     all_keys.dedup();
     assert_eq!(all_keys.len(), total, "split DXBC tables must not overlap");
-    assert_eq!(all_keys.len(), 159, "expected all 159 precompiled DXBC SM 5.1 stage entries across 67 built-in shaders");
+    assert_eq!(all_keys.len(), 161, "expected all 161 precompiled DXBC SM 5.1 stage entries across 68 built-in shaders");
 }

@@ -4,8 +4,11 @@
 //! `rune` tooling are precompiled offline on Windows by `tools/shader-precompile --dxbc`
 //! (`scripts/precompile-dxbc-shaders.ps1`) into deduplicated `.dxbc` archives with sorted lookup
 //! tables:
-//! - Core (`builtin_dx12.dxbc`): flat-frame, uber, fast-path, dual-source LCD, and pinned
-//!   shaders, embedded directly in `rune-gpu` on Windows.
+//! - Flat core (`builtin_flat_dx12.dxbc`): minimal always-linked flat shaders (`rect_fast` and
+//!   `glyph_compact_unfaded`), embedded directly in `rune-gpu` on Windows.
+//! - Uber (`uber_dx12.dxbc`): full uber (classic, Windfoil, dual-source), pinned per-kind,
+//!   compact/LCD glyph, fast-image, and blit/clear shaders, registered lazily via
+//!   [`register_uber_dxbc_library`] so flat-only binaries dead-strip them under ThinLTO/FatLTO.
 //! - Effects (`effects_dx12.dxbc`): offscreen layer-effects, backdrop-blur, `layer_blur`
 //!   override specializations, mipmap, and headless/virtual-desktop tooling shaders, registered
 //!   lazily via [`register_effects_dxbc_library`] so flat-frame binaries dead-strip them under
@@ -61,7 +64,7 @@ impl BuiltinDxbcEntry {
 }
 
 #[cfg(any(target_os = "windows", test))]
-static CORE_ARCHIVE: &[u8] = include_bytes!("../shaders/builtin_dx12.dxbc");
+static FLAT_CORE_ARCHIVE: &[u8] = include_bytes!("../shaders/builtin_flat_dx12.dxbc");
 
 #[derive(Clone, Copy)]
 struct RegisteredDxbcLibrary {
@@ -113,6 +116,24 @@ pub fn register_builtin_dxbc_library(
     EXTRA_COUNT.store(libs.len(), Ordering::Release);
 }
 
+/// Lazily registers Rune's precompiled uber, pinned, LCD glyph, and blit/clear DXBC SM 5.1
+/// archive (`uber_dx12.dxbc`).
+///
+/// Flat-only binaries that never reference this call allow ThinLTO/FatLTO to dead-strip
+/// `uber_dx12.dxbc` and `UBER_ENTRIES` completely. Idempotent; no-op on non-Windows targets
+/// outside tests.
+#[inline]
+pub fn register_uber_dxbc_library() {
+    #[cfg(any(target_os = "windows", test))]
+    {
+        static UBER_ARCHIVE: &[u8] = include_bytes!("../shaders/uber_dx12.dxbc");
+        static REGISTERED: OnceLock<()> = OnceLock::new();
+        REGISTERED.get_or_init(|| {
+            register_builtin_dxbc_library(UBER_ARCHIVE, table::UBER_ENTRIES);
+        });
+    }
+}
+
 /// Lazily registers Rune's precompiled offscreen layer-effects, backdrop-blur, mipmap, and
 /// tooling DXBC SM 5.1 archive (`effects_dx12.dxbc`).
 ///
@@ -146,7 +167,7 @@ pub fn lookup_builtin_dxbc_key(key: &str) -> Option<&'static [u8]> {
         return None;
     }
     #[cfg(any(target_os = "windows", test))]
-    if let Some(blob) = find_in_table(CORE_ARCHIVE, table::CORE_ENTRIES, key) {
+    if let Some(blob) = find_in_table(FLAT_CORE_ARCHIVE, table::FLAT_ENTRIES, key) {
         return Some(blob);
     }
     if EXTRA_COUNT.load(Ordering::Acquire) == 0 {
@@ -219,8 +240,8 @@ pub fn archive_blake3_hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-pub(crate) fn core_archive() -> &'static [u8] {
-    CORE_ARCHIVE
+pub(crate) fn flat_archive() -> &'static [u8] {
+    FLAT_CORE_ARCHIVE
 }
 
 #[cfg(test)]

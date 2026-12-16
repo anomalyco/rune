@@ -1,5 +1,5 @@
-//! Build-time freshness checker verifying ALL 159 source-derived DXBC stage keys across
-//! `rune-gpu` (`builtin_dx12.dxbc` + `effects_dx12.dxbc`), `rune-fx` (`fx_dx12.dxbc`),
+//! Build-time freshness checker verifying ALL 161 source-derived DXBC stage keys across
+//! `rune-gpu` (`builtin_flat_dx12.dxbc` + `uber_dx12.dxbc` + `effects_dx12.dxbc`), `rune-fx` (`fx_dx12.dxbc`),
 //! `rune-light` (`light_dx12.dxbc`), and `rune-media` (`media_dx12.dxbc`).
 
 use std::collections::BTreeSet;
@@ -101,16 +101,18 @@ pub(crate) fn check_all_dxbc_keys(
 
     if root.join("../rune-gpu").is_dir() {
         let tbl = read_lf_rel(root, "../rune-gpu/src/builtin_dxbc/table.rs", on_path);
-        let core_k = parse_spv_table_keys(&tbl, "const CORE_ENTRIES:");
+        let flat_k = parse_spv_table_keys(&tbl, "const FLAT_ENTRIES:");
+        let uber_k = parse_spv_table_keys(&tbl, "const UBER_ENTRIES:");
         let eff_k = parse_spv_table_keys(&tbl, "const EFFECTS_ENTRIES:");
         let gc = format!("{}\n{}", wgsl.clip, wgsl.glyph_compact);
         let gcl = format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_compact_lcd);
         let gclu = format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded);
         let gla = format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_lcd_atlas);
-        let (p0, p1, pw2, p2, p7, p8) = (
+        let (p0, p1, pw2, pw6, p2, p7, p8) = (
             pin(&uber.classic, 0),
             pin(&uber.classic, 1),
             pin(&uber.windfoil, 2),
+            pin(&uber.windfoil, 6),
             pin(&uber.classic, 2),
             pin(&uber.classic, 7),
             pin(&uber.classic, 8),
@@ -124,23 +126,31 @@ pub(crate) fn check_all_dxbc_keys(
             .and_then(|(_, r)| r.split_once("\"#"))
             .map_or("", |(b, _)| b);
         checked += check_source_entries(
-            "core",
-            &core_k,
+            "flat",
+            &flat_k,
+            &[
+                ("glyph_compact_unfaded", &wgsl.glyph_compact_unfaded, &[]),
+                ("rect_fast", &wgsl.rect_fast, &[]),
+            ],
+            report,
+        );
+        checked += check_source_entries(
+            "uber",
+            &uber_k,
             &[
                 ("uber (classic)", &uber.classic, &[]),
                 ("uber (windfoil)", &uber.windfoil, &[]),
                 ("uber (dual)", dual_wgsl, &[]),
                 ("glyph_compact", &gc, &[]),
-                ("glyph_compact_unfaded", &wgsl.glyph_compact_unfaded, &[]),
                 ("glyph_compact_lcd", &gcl, &[]),
                 ("glyph_compact_lcd_unfaded", &gclu, &[]),
                 ("glyph_lcd_atlas", &gla, &[]),
                 ("image_fast", &wgsl.image_fast, &[]),
                 ("rect_opaque", &wgsl.rect_opaque, &[]),
-                ("rect_fast", &wgsl.rect_fast, &[]),
                 ("pin_c0", &p0, &[]),
                 ("pin_c1", &p1, &[]),
                 ("pin_w2", &pw2, &[]),
+                ("pin_w6", &pw6, &[]),
                 ("pin_c2", &p2, &[]),
                 ("pin_c7", &p7, &[]),
                 ("pin_c8", &p8, &[]),
@@ -286,10 +296,10 @@ pub(crate) fn check_all_dxbc_keys(
         && root.join("../rune-fx").is_dir()
         && root.join("../rune-light").is_dir()
         && root.join("../rune-media").is_dir()
-        && checked != 159
+        && checked != 161
     {
         report.messages.push(format!(
-            "DXBC freshness check verified {checked} stage entries, expected all 159"
+            "DXBC freshness check verified {checked} stage entries, expected all 161"
         ));
     }
 }

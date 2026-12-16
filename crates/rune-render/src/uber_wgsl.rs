@@ -73,6 +73,7 @@ include!(concat!(env!("OUT_DIR"), "/uber_wgsl.rs"));
 /// `clip.wgsl` followed by `shader.wgsl`, assembled once on first shader compile (or its
 /// pre-hashed `"b3:<hex>"` sentinel on WGSL-compiler-free direct native builds).
 pub fn classic() -> &'static str {
+    rune_gpu::register_uber_shader_library();
     lean_native_select!(
         lean => CLASSIC_B3,
         full => {
@@ -85,6 +86,7 @@ pub fn classic() -> &'static str {
 /// Classic with `outline.wgsl`'s glyph branch spliced in, followed by `outline.wgsl` (or its
 /// pre-hashed `"b3:<hex>"` sentinel on WGSL-compiler-free direct native builds).
 pub fn windfoil() -> &'static str {
+    rune_gpu::register_uber_shader_library();
     lean_native_select!(
         lean => WINDFOIL_B3,
         full => {
@@ -109,6 +111,7 @@ pub fn windfoil() -> &'static str {
 /// native builds, or `None` when raw WGSL assembly is active.
 #[inline]
 pub fn dual_sentinel() -> Option<&'static str> {
+    rune_gpu::register_uber_shader_library();
     lean_native_select!(
         lean => Some(DUAL_B3),
         full => None,
@@ -119,6 +122,7 @@ pub fn dual_sentinel() -> Option<&'static str> {
 /// or `None` when raw WGSL assembly is active (or `kind` has no pinned variant).
 #[inline]
 pub fn pinned_classic_sentinel(kind: u32) -> Option<&'static str> {
+    rune_gpu::register_uber_shader_library();
     lean_native_select!(
         lean => pinned_classic_b3(kind),
         full => {
@@ -132,6 +136,7 @@ pub fn pinned_classic_sentinel(kind: u32) -> Option<&'static str> {
 /// or `None` when raw WGSL assembly is active (or `kind` has no pinned variant).
 #[inline]
 pub fn pinned_windfoil_sentinel(kind: u32) -> Option<&'static str> {
+    rune_gpu::register_uber_shader_library();
     lean_native_select!(
         lean => pinned_windfoil_b3(kind),
         full => {
@@ -143,6 +148,7 @@ pub fn pinned_windfoil_sentinel(kind: u32) -> Option<&'static str> {
 
 /// Specialized 24 B compact gray-glyph WGSL (`clip.wgsl` + `glyph_compact.wgsl`).
 pub fn glyph_compact() -> &'static str {
+    rune_gpu::register_uber_shader_library();
     lean_native_select!(
         lean => GLYPH_COMPACT,
         full => {
@@ -160,6 +166,7 @@ pub fn glyph_compact_unfaded() -> &'static str {
 /// Specialized 24 B compact dual-source LCD-glyph WGSL (`enable dual_source_blending;` +
 /// `clip.wgsl` + `glyph_compact_lcd.wgsl`).
 pub fn glyph_compact_lcd() -> &'static str {
+    rune_gpu::register_uber_shader_library();
     lean_native_select!(
         lean => GLYPH_COMPACT_LCD,
         full => {
@@ -174,6 +181,7 @@ pub fn glyph_compact_lcd() -> &'static str {
 /// Standalone SIMD32 unfaded 24 B compact dual-source LCD-glyph WGSL (`enable dual_source_blending;`
 /// + `glyph_compact_lcd_unfaded.wgsl`, no `clip.wgsl`).
 pub fn glyph_compact_lcd_unfaded() -> &'static str {
+    rune_gpu::register_uber_shader_library();
     lean_native_select!(
         lean => GLYPH_COMPACT_LCD_UNFADED,
         full => {
@@ -188,6 +196,7 @@ pub fn glyph_compact_lcd_unfaded() -> &'static str {
 /// Specialized outline-free dual-source LCD atlas glyph WGSL (`enable dual_source_blending;` +
 /// `clip.wgsl` + `glyph_lcd_atlas.wgsl`).
 pub fn glyph_lcd_atlas() -> &'static str {
+    rune_gpu::register_uber_shader_library();
     lean_native_select!(
         lean => GLYPH_LCD_ATLAS,
         full => {

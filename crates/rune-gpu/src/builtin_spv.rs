@@ -3,8 +3,11 @@
 //! Built-in shaders across `rune-render`, `rune-gpu`, `rune-fx`, `rune-light`, and `rune-media`
 //! are precompiled offline by `tools/shader-precompile` (`scripts/precompile-spv-shaders.sh`)
 //! into word-aligned `.spv` archives with sorted lookup tables:
-//! - Core (`builtin_vulkan.spv`): flat-frame, uber, fast-path, dual-source LCD, and Vulkan pinned
-//!   shaders, embedded directly in `rune-gpu` on Linux and Android.
+//! - Flat core (`builtin_flat_vulkan.spv`): minimal always-linked flat shaders (`rect_fast` and
+//!   `glyph_compact_unfaded`), embedded directly in `rune-gpu` on Linux and Android.
+//! - Uber (`uber_vulkan.spv`): full uber (classic, Windfoil, dual-source), Vulkan pinned,
+//!   compact/LCD glyph, fast-image, and blit/clear shaders, registered lazily via
+//!   [`register_uber_spv_library`] so flat-only binaries dead-strip them under ThinLTO/FatLTO.
 //! - Effects (`effects_vulkan.spv`): offscreen layer-effects, backdrop-blur, `layer_blur`
 //!   override specializations, and mipmap shaders, registered lazily via
 //!   [`register_effects_spv_library`] so flat-frame binaries dead-strip them under Thin LTO.
@@ -94,8 +97,8 @@ pub struct BuiltinSpvEntry {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-static CORE_ARCHIVE: &AlignedSpv<[u8]> =
-    &AlignedSpv(*include_bytes!("shaders/builtin_vulkan.spv"));
+static FLAT_CORE_ARCHIVE: &AlignedSpv<[u8]> =
+    &AlignedSpv(*include_bytes!("shaders/builtin_flat_vulkan.spv"));
 
 #[derive(Clone, Copy)]
 struct RegisteredSpvLibrary {
@@ -216,6 +219,25 @@ pub fn register_builtin_spv_library(
     EXTRA_COUNT.store(libs.len(), Ordering::Release);
 }
 
+/// Lazily registers Rune's precompiled uber, Vulkan pinned, LCD glyph, and blit/clear SPIR-V 1.3
+/// archive (`uber_vulkan.spv`).
+///
+/// Flat-only binaries that never reference this call allow ThinLTO/FatLTO to dead-strip
+/// `uber_vulkan.spv` and `UBER_ENTRIES` completely. Idempotent; no-op on non-Vulkan targets
+/// outside tests.
+#[inline]
+pub fn register_uber_spv_library() {
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    {
+        static UBER_ARCHIVE: &AlignedSpv<[u8]> =
+            &AlignedSpv(*include_bytes!("shaders/uber_vulkan.spv"));
+        static REGISTERED: OnceLock<()> = OnceLock::new();
+        REGISTERED.get_or_init(|| {
+            register_builtin_spv_library(UBER_ARCHIVE, spv_table::UBER_ENTRIES);
+        });
+    }
+}
+
 /// Lazily registers Rune's precompiled offscreen layer-effects, backdrop-blur, and mipmap
 /// SPIR-V 1.3 archive (`effects_vulkan.spv`).
 ///
@@ -250,7 +272,7 @@ pub fn lookup_builtin_spv_key(key: &str) -> Option<&'static [u32]> {
         return None;
     }
     #[cfg(any(target_os = "linux", target_os = "android", test))]
-    if let Some(words) = find_in_table(CORE_ARCHIVE, spv_table::CORE_ENTRIES, key) {
+    if let Some(words) = find_in_table(FLAT_CORE_ARCHIVE, spv_table::FLAT_ENTRIES, key) {
         return Some(words);
     }
     if EXTRA_COUNT.load(Ordering::Acquire) == 0 {
@@ -314,8 +336,8 @@ pub fn spv_misses() -> usize {
 }
 
 #[cfg(test)]
-pub(crate) fn core_archive() -> &'static AlignedSpv<[u8]> {
-    CORE_ARCHIVE
+pub(crate) fn flat_archive() -> &'static AlignedSpv<[u8]> {
+    FLAT_CORE_ARCHIVE
 }
 
 #[cfg(test)]

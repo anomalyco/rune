@@ -25,22 +25,45 @@ include!("uber/dxbc_hash.rs");
 include!("uber/dxbc_pinned_hash.rs");
 
 #[cfg(target_os = "windows")]
-pub const VERTEX: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[0];
+#[inline]
+fn lookup_uber_dxbc(key: &str) -> Option<&'static [u8]> {
+    rune_gpu::register_uber_shader_library();
+    rune_gpu::builtin_dxbc::lookup_builtin_dxbc_key(key)
+}
+
+/// Precompiled Windfoil uber vertex stage, resolved from `rune-gpu`'s lazy `uber_dx12.dxbc`.
 #[cfg(target_os = "windows")]
-pub const FRAGMENT: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[1];
-/// The subpixel variant's stages (render/variant.rs `dual_wgsl`), whose fragment blends by a
-/// second output. FXC takes about a minute for it, so a window drawing subpixel text froze that
-/// long compiling it.
+pub fn vertex() -> Option<&'static [u8]> {
+    lookup_uber_dxbc(super::uber_wgsl::UBER_DXBC_VS_KEY)
+}
+
+/// Precompiled Windfoil uber fragment stage, resolved from `rune-gpu`'s lazy `uber_dx12.dxbc`.
 #[cfg(target_os = "windows")]
-pub const VERTEX_DUAL: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[2];
+pub fn fragment() -> Option<&'static [u8]> {
+    lookup_uber_dxbc(super::uber_wgsl::UBER_DXBC_FS_KEY)
+}
+
+/// The subpixel variant's vertex stage (`dual_wgsl`), resolved from `rune-gpu`'s `uber_dx12.dxbc`.
 #[cfg(target_os = "windows")]
-pub const FRAGMENT_DUAL: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[3];
-/// The fragment stage pinned to one kind each (render/variant.rs `DXBC_PINNED`), beside the shared
-/// vertex stage: rects, shadows, Windfoil glyphs, triangles, outline-free atlas glyphs, images,
-/// and isolated layer composites.
+pub fn vertex_dual() -> Option<&'static [u8]> {
+    lookup_uber_dxbc(super::uber_wgsl::UBER_DUAL_DXBC_VS_KEY)
+}
+
+/// The subpixel variant's dual-source fragment stage (`dual_wgsl`), resolved from `uber_dx12.dxbc`.
 #[cfg(target_os = "windows")]
-pub const FRAGMENT_PINNED: [&[u8]; super::variant::DXBC_PINNED.len()] = super::uber_wgsl::PINNED_FS_BYTES;
-// `FRAGMENT_PINNED` is in `DXBC_PINNED`'s order and its files are named by tag: the two must agree.
+pub fn fragment_dual() -> Option<&'static [u8]> {
+    lookup_uber_dxbc(super::uber_wgsl::UBER_DUAL_DXBC_FS_KEY)
+}
+
+/// The pinned fragment stage at `DXBC_PINNED[at]`, resolved from `rune-gpu`'s `uber_dx12.dxbc`:
+/// rects, shadows, Windfoil glyphs, triangles, outline-free atlas glyphs, images, and layers.
+#[cfg(target_os = "windows")]
+pub fn fragment_pinned(at: usize) -> Option<&'static [u8]> {
+    let key = *super::uber_wgsl::PINNED_DXBC_FS_KEYS.get(at)?;
+    lookup_uber_dxbc(key)
+}
+
+// `PINNED_DXBC_FS_KEYS` is in `DXBC_PINNED`'s order and its files are named by tag: the two must agree.
 #[cfg(target_os = "windows")]
 const _: () = assert!(
     super::variant::DXBC_PINNED[0].kind == 0
@@ -127,8 +150,9 @@ pub(crate) fn create_render_pipeline_with_shader(
     create_render_pipeline_pair(device, shader, shader, precompiled, spec)
 }
 
-/// Creates a WGSL shader module on `device`.
-pub(crate) fn shader_from_wgsl(
+/// Creates a flat-core WGSL shader module on `device` without registering `uber_*` archives,
+/// letting ThinLTO/FatLTO dead-strip the full uber archive in flat-only binaries.
+pub(crate) fn shader_from_flat_wgsl(
     device: &rune_gpu::Device,
     label: Option<&str>,
     wgsl: &str,
@@ -137,6 +161,17 @@ pub(crate) fn shader_from_wgsl(
         label,
         source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
     })
+}
+
+/// Creates a WGSL shader module on `device`, ensuring `rune-gpu`'s lazy uber archive is
+/// registered first so all built-in shaders resolve from precompiled bytecode.
+pub(crate) fn shader_from_wgsl(
+    device: &rune_gpu::Device,
+    label: Option<&str>,
+    wgsl: &str,
+) -> rune_gpu::ShaderModule {
+    rune_gpu::register_uber_shader_library();
+    shader_from_flat_wgsl(device, label, wgsl)
 }
 
 /// The uber shader's modules: one WGSL (or metallib) module for both stages, or one
@@ -153,9 +188,16 @@ impl Shaders {
         Self { vertex: module.clone(), fragment: module, precompiled: true }
     }
 
-    /// Creates a single WGSL `ShaderModule` for both stages.
+    /// Creates a single WGSL `ShaderModule` for both stages, registering `uber_*` archives.
     pub fn from_wgsl(device: &rune_gpu::Device, label: Option<&str>, wgsl: &str) -> Self {
         let module = shader_from_wgsl(device, label, wgsl);
+        Self { vertex: module.clone(), fragment: module, precompiled: false }
+    }
+
+    /// Creates a single flat-core WGSL `ShaderModule` for both stages without registering
+    /// `uber_*` archives, so flat-only callers let ThinLTO/FatLTO dead-strip `UBER_ARCHIVE`.
+    pub fn from_flat_wgsl(device: &rune_gpu::Device, label: Option<&str>, wgsl: &str) -> Self {
+        let module = shader_from_flat_wgsl(device, label, wgsl);
         Self { vertex: module.clone(), fragment: module, precompiled: false }
     }
 
@@ -213,13 +255,19 @@ impl Layout<false> {
 /// matches Windfoil's WGSL and layout and the driver takes it.
 #[cfg(target_os = "windows")]
 pub fn uber<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
-    load(device, (VERTEX, FRAGMENT), "uber", uber_fresh, WGSL, make_pipeline)
+    if !enabled() {
+        return None;
+    }
+    load(device, (vertex()?, fragment()?), "uber", uber_fresh, WGSL, make_pipeline)
 }
 
 /// [`uber`] for the subpixel variant.
 #[cfg(target_os = "windows")]
 pub fn uber_dual<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
-    load(device, (VERTEX_DUAL, FRAGMENT_DUAL), "subpixel uber", uber_fresh, WGSL, make_pipeline)
+    if !enabled() {
+        return None;
+    }
+    load(device, (vertex_dual()?, fragment_dual()?), "subpixel uber", uber_fresh, WGSL, make_pipeline)
 }
 
 /// Maps a runtime pinned pipeline slot (`variant::PINNED_SLOT_*`) to its index in `DXBC_PINNED`,
@@ -239,12 +287,16 @@ pub fn uber_pinned_slot<T>(
     slot: usize,
     make_pipeline: impl FnOnce(&Shaders) -> T,
 ) -> Option<(Shaders, T)> {
+    if !enabled() {
+        return None;
+    }
     let at = pinned_spec_index(slot)?;
     let spec = super::variant::DXBC_PINNED[at];
-    let fragment = Some(FRAGMENT_PINNED[at]).filter(|f| !f.is_empty())?;
+    let vs = vertex()?;
+    let fragment = fragment_pinned(at).filter(|f| !f.is_empty())?;
     load(
         device,
-        (VERTEX, fragment),
+        (vs, fragment),
         "pinned uber",
         || uber_fresh() && pinned_fresh(at, spec),
         "the general shader draws that kind",
@@ -283,14 +335,9 @@ pub const PINNED_FRESH: [bool; super::variant::DXBC_PINNED.len()] = {
     let mut fresh = [false; super::variant::DXBC_PINNED.len()];
     let mut at = 0;
     while at < fresh.len() {
-        fresh[at] = pinned_fresh_at(
-            at,
-            &super::uber_wgsl::PINNED_WGSL_BLAKE3,
-            &super::uber_wgsl::PINNED_FS_BLAKE3,
-            super::uber_wgsl::PINNED_VS_BLAKE3,
-            &UBER_DXBC_PINNED_WGSL_BLAKE3,
-            &UBER_DXBC_PINNED_FS_BLAKE3,
-            UBER_DXBC_PINNED_VS_BLAKE3,
+        fresh[at] = super::uber_wgsl::same(
+            super::uber_wgsl::PINNED_WGSL_BLAKE3[at],
+            UBER_DXBC_PINNED_WGSL_BLAKE3[at],
         );
         at += 1;
     }

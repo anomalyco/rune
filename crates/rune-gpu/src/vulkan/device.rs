@@ -589,13 +589,20 @@ impl VulkanDevice {
         if let Some(words) = crate::builtin_spv::lookup_builtin_spv_with_constants(wgsl, constants) {
             return Ok(VulkanShaderModule::from_spv(&self.shared, words)?);
         }
-        match crate::wgsl::compile_wgsl_to_spirv(wgsl, constants) {
-            Some(Ok(words)) => Ok(VulkanShaderModule::from_spv(&self.shared, &words)?),
-            Some(Err(err)) => Err(VulkanError::Shader(ShaderError::WgslCompile(err))),
-            None => Err(VulkanError::Unsupported(
-                "WGSL source not found in precompiled builtin_spv archive",
-            )),
+        #[cfg(feature = "wgsl-compiler")]
+        {
+            match crate::wgsl::compile_wgsl_to_spirv(wgsl, constants) {
+                Some(Ok(words)) => Ok(VulkanShaderModule::from_spv(&self.shared, &words)?),
+                Some(Err(err)) => Err(VulkanError::Shader(ShaderError::WgslCompile(err))),
+                None => Err(VulkanError::Unsupported(
+                    "WGSL source not found in precompiled builtin_spv archive",
+                )),
+            }
         }
+        #[cfg(not(feature = "wgsl-compiler"))]
+        Err(VulkanError::Unsupported(
+            "WGSL source not found in precompiled builtin_spv archive (enable `rune-gpu/wgsl-compiler` for runtime compilation)",
+        ))
     }
 
     pub fn create_query_set(

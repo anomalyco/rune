@@ -151,11 +151,17 @@ const _: () = {
 
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
-pub fn image_fast_wgsl() -> &'static str { super::uber_wgsl::IMAGE_FAST }
+pub fn image_fast_wgsl() -> &'static str {
+    rune_gpu::register_uber_shader_library();
+    super::uber_wgsl::IMAGE_FAST
+}
 
 /// Write-only flat opaque `Kind::Rect` WGSL (`src/shaders/rect_opaque.wgsl`).
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
-pub fn rect_opaque_wgsl() -> &'static str { super::uber_wgsl::RECT_OPAQUE }
+pub fn rect_opaque_wgsl() -> &'static str {
+    rune_gpu::register_uber_shader_library();
+    super::uber_wgsl::RECT_OPAQUE
+}
 
 /// Fast solid and circular-rounded `Kind::Rect` WGSL (`src/shaders/rect_fast.wgsl`).
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]

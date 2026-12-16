@@ -1,43 +1,79 @@
 use super::{
-    BuiltinDxbcEntry, DXBC_MAGIC, DXBC_MIN_LEN, archive_blake3_hex, core_archive,
+    BuiltinDxbcEntry, DXBC_MAGIC, DXBC_MIN_LEN, archive_blake3_hex, flat_archive,
     lookup_builtin_dxbc, lookup_builtin_dxbc_by_hash, lookup_builtin_dxbc_key,
     lookup_builtin_dxbc_with_constants, register_builtin_dxbc_library,
-    register_effects_dxbc_library, registered_occurrences, stage_key, table,
+    register_effects_dxbc_library, register_uber_dxbc_library, registered_occurrences, stage_key,
+    table,
 };
 use crate::builtin_spv::source_hash;
 
 #[test]
-fn core_and_effects_dxbc_archives_are_sorted_and_valid() {
-    let core = core_archive();
-    assert!(core.len() >= DXBC_MIN_LEN);
-    assert_eq!(&core[..4], DXBC_MAGIC);
-    assert_eq!(
-        archive_blake3_hex(core).as_str(),
-        table::CORE_ARCHIVE_BLAKE3,
-        "builtin_dx12.dxbc payload hash must match CORE_ARCHIVE_BLAKE3"
+fn flat_uber_and_effects_dxbc_archives_are_sorted_and_valid() {
+    let flat = flat_archive();
+    assert!(flat.len() >= DXBC_MIN_LEN);
+    assert_eq!(&flat[..4], DXBC_MAGIC);
+    assert!(
+        flat.len() <= 20 * 1024,
+        "builtin_flat_dx12.dxbc must stay lean (actual: {} bytes)",
+        flat.len()
     );
-    assert!(!table::CORE_ENTRIES.is_empty());
+    assert_eq!(
+        archive_blake3_hex(flat).as_str(),
+        table::FLAT_ARCHIVE_BLAKE3,
+        "builtin_flat_dx12.dxbc payload hash must match FLAT_ARCHIVE_BLAKE3"
+    );
+    assert_eq!(table::FLAT_ENTRIES.len(), 4, "expected rect_fast + glyph_compact_unfaded vs/fs");
 
-    for pair in table::CORE_ENTRIES.windows(2) {
+    for pair in table::FLAT_ENTRIES.windows(2) {
         assert!(
             pair[0].key < pair[1].key,
-            "CORE_ENTRIES must be strictly sorted: {:?} >= {:?}",
+            "FLAT_ENTRIES must be strictly sorted: {:?} >= {:?}",
             pair[0].key,
             pair[1].key
         );
     }
-    for entry in table::CORE_ENTRIES {
+    for entry in table::FLAT_ENTRIES {
         let blob = entry
-            .slice_from(core)
-            .unwrap_or_else(|| panic!("invalid core DXBC entry {:?}", entry.key));
+            .slice_from(flat)
+            .unwrap_or_else(|| panic!("invalid flat DXBC entry {:?}", entry.key));
         assert!(blob.len() >= DXBC_MIN_LEN);
         assert_eq!(&blob[..4], DXBC_MAGIC);
         assert_eq!(
             lookup_builtin_dxbc_key(entry.key),
             Some(blob),
-            "core entry {:?} must resolve via lookup_builtin_dxbc_key",
+            "flat entry {:?} must resolve via lookup_builtin_dxbc_key without registering uber",
             entry.key
         );
+    }
+
+    let uber = include_bytes!("../shaders/uber_dx12.dxbc").as_slice();
+    assert_eq!(
+        archive_blake3_hex(uber).as_str(),
+        table::UBER_ARCHIVE_BLAKE3,
+        "uber_dx12.dxbc payload hash must match UBER_ARCHIVE_BLAKE3"
+    );
+    assert!(!table::UBER_ENTRIES.is_empty());
+    for pair in table::UBER_ENTRIES.windows(2) {
+        assert!(
+            pair[0].key < pair[1].key,
+            "UBER_ENTRIES must be strictly sorted: {:?} >= {:?}",
+            pair[0].key,
+            pair[1].key
+        );
+    }
+    for entry in table::UBER_ENTRIES {
+        assert!(
+            table::FLAT_ENTRIES.binary_search_by(|e| e.key.cmp(entry.key)).is_err(),
+            "uber entry {:?} must not duplicate FLAT_ENTRIES",
+            entry.key
+        );
+    }
+    register_uber_dxbc_library();
+    register_uber_dxbc_library();
+    for entry in table::UBER_ENTRIES {
+        let blob = lookup_builtin_dxbc_key(entry.key)
+            .unwrap_or_else(|| panic!("uber entry {:?} must resolve after registration", entry.key));
+        assert_eq!(&blob[..4], DXBC_MAGIC);
     }
 
     let effects = include_bytes!("../shaders/effects_dx12.dxbc").as_slice();
