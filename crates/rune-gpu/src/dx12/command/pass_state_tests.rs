@@ -436,7 +436,7 @@ fn dynamic_cbv_and_storage_offsets_enforce_alignment_and_buffer_bounds() {
         view_table: Some(0xC000),
         dynamic_buffers: vec![dyn_storage(0, 64, 128)],
     };
-    let mut cstate = ComputePassState::new();
+    let mut cstate = ComputePassState::<MockPipeline, MockGroup>::new();
     assert!(cstate.set_bind_group(0, &storage_group, &[2]).is_err(), "unaligned storage offset");
     assert!(cstate.set_bind_group(0, &storage_group, &[68]).is_err(), "68 + 64 > 128 out of bounds");
     assert!(cstate.set_bind_group(0, &storage_group, &[64]).is_ok(), "64 + 64 == 128 in bounds");
