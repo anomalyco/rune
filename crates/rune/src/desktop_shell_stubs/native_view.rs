@@ -257,6 +257,8 @@ pub(crate) mod linux {
 pub(crate) mod ios {
     use std::rc::Rc;
 
+    // TODO(rune-objc): switch to `rune_objc::AnyObject` once `native_view::ios` and
+    // `platform::ios::view::step` callers migrate off `objc2`.
     use objc2::runtime::AnyObject;
 
     use crate::native_view::NativeViewDraw;

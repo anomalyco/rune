@@ -193,27 +193,14 @@ fn sync_resize_guard_preserves_transactions_needed_by_other_owners() {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 #[test]
 fn macos_metal_layer_presents_with_transaction_toggles_and_restores_across_sync_resize() {
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::msg_send;
+    use rune_objc::quartz_core::CAMetalLayer;
 
-    // SAFETY: `CAMetalLayer` is a standard QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe {
-        msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new]
-    };
-    let read_tx = |layer: &AnyObject| -> bool {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `presentsWithTransaction` returns `BOOL`.
-        unsafe {
-            let b: Bool = msg_send![layer, presentsWithTransaction];
-            b.as_bool()
-        }
-    };
+    let layer = CAMetalLayer::new();
 
     struct MetalLayerHost<'a> {
-        layer: &'a AnyObject,
+        layer: &'a CAMetalLayer,
         busy: bool,
         flag: PresentFlag,
     }
@@ -222,19 +209,24 @@ fn macos_metal_layer_presents_with_transaction_toggles_and_restores_across_sync_
         fn set_sync_resize_busy(&mut self, busy: bool) { self.busy = busy; }
         fn set_sync_resize_transaction(&mut self, on: bool) {
             if let Some(write) = self.flag.sync_resize(on) {
-                // SAFETY: `self.layer` is a live `CAMetalLayer` owned by this test.
-                unsafe { let _: () = msg_send![self.layer, setPresentsWithTransaction: Bool::new(write)]; }
+                self.layer.set_presents_with_transaction(write);
             }
         }
     }
 
     let mut host = MetalLayerHost { layer: &layer, busy: false, flag: PresentFlag::default() };
-    assert!(!read_tx(&layer));
+    assert!(!layer.presents_with_transaction());
     {
         let guard = SyncResizeGuard::enter(&mut host).expect("enter");
-        assert!(read_tx(guard.host.layer), "CAMetalLayer.presentsWithTransaction must be YES during zoom draw");
+        assert!(
+            guard.host.layer.presents_with_transaction(),
+            "CAMetalLayer.presentsWithTransaction must be YES during zoom draw",
+        );
     }
-    assert!(!read_tx(&layer), "CAMetalLayer.presentsWithTransaction must return to NO after zoom draw");
+    assert!(
+        !layer.presents_with_transaction(),
+        "CAMetalLayer.presentsWithTransaction must return to NO after zoom draw",
+    );
 }
 
 #[test]

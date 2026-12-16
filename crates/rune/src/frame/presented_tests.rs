@@ -459,20 +459,24 @@ fn metal_log_separates_trace_callbacks_and_shadow_watches_and_bounds_buffer() {
 #[test]
 #[allow(unsafe_code)]
 fn metal_layer_hook_attaches_to_offscreen_metal_surface_and_tracks_acquired_drawables() {
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2::msg_send;
+    use std::ffi::CStr;
+
+    use rune_objc::quartz_core::CAMetalLayer;
+    use rune_objc::runtime::{Class, class_getName, object_getClass};
     use crate::frame::present_time::metal;
 
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let layer_cls = AnyClass::get(c"CAMetalLayer").expect("CAMetalLayer class");
-    // SAFETY: allocates a standalone off-screen CAMetalLayer (no NSWindow, nothing visible).
-    let layer: Retained<AnyObject> = unsafe { msg_send![layer_cls, new] };
-    let original_cls = layer.class();
+    let layer = CAMetalLayer::new();
+    let isa_of = |layer: &CAMetalLayer| -> *const Class {
+        // SAFETY: `layer` is a live `CAMetalLayer`; `object_getClass` reads its real `isa`
+        // pointer without going through `-[NSObject class]` overrides.
+        unsafe { object_getClass(layer.as_objc_ptr()) }
+    };
+    let original_cls = isa_of(&layer);
 
     // SAFETY: layer is a live CAMetalLayer retained for the surface's lifetime.
     let surface = unsafe {
-        crate::gpu::create_metal_surface_from_layer(&gpu.instance, Retained::as_ptr(&layer).cast_mut().cast())
+        crate::gpu::create_metal_surface_from_layer(&gpu.instance, layer.as_ptr().cast())
     }
     .expect("create off-screen CAMetalLayer surface");
 
@@ -493,8 +497,10 @@ fn metal_layer_hook_attaches_to_offscreen_metal_surface_and_tracks_acquired_draw
     let log = Arc::new(metal::Log::new(false, true));
     let hook = metal::LayerHook::attach(&surface, log.clone())
         .expect("LayerHook must attach to off-screen Metal surface");
+    // SAFETY: `isa_of` returns a non-null registered Objective-C class pointer.
+    let hooked_name = unsafe { CStr::from_ptr(class_getName(isa_of(&layer))) };
     assert!(
-        layer.class().name().to_bytes().starts_with(b"RunePresentTimed_"),
+        hooked_name.to_bytes().starts_with(b"RunePresentTimed_"),
         "LayerHook swaps CAMetalLayer isa to RunePresentTimed subclass"
     );
 
@@ -510,7 +516,7 @@ fn metal_layer_hook_attaches_to_offscreen_metal_surface_and_tracks_acquired_draw
 
     drop(hook);
     assert!(
-        std::ptr::eq(layer.class(), original_cls),
+        std::ptr::eq(isa_of(&layer), original_cls),
         "dropping LayerHook must restore the original CAMetalLayer class"
     );
     drop(surface);

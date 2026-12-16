@@ -170,8 +170,11 @@ fn macos_resize_cursors_resolve_distinct_nscursors() {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_resize_cursors_resolve_distinct_nscursors_on_main(mtm: objc2::MainThreadMarker) {
-    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+#[allow(unsafe_code)]
+// TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!` migrates.
+fn macos_resize_cursors_resolve_distinct_nscursors_on_main(_mtm: objc2::MainThreadMarker) {
+    // SAFETY: `crate::testing::on_main` invokes this body on the AppKit main thread.
+    let _app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
     let kinds = [
         Cursor::ResizeEw, Cursor::ResizeNs, Cursor::ResizeNwse, Cursor::ResizeNesw,
         Cursor::ResizeN, Cursor::ResizeE, Cursor::ResizeS, Cursor::ResizeW,
@@ -226,10 +229,13 @@ fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors() {
 /// `+[NSCursor arrowCursor]` returns `nil` on macOS until `NSApplication.sharedApplication` is
 /// initialized on the main thread; `on_main` runs this body there.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+// TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!` migrates.
 fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
-    mtm: objc2::MainThreadMarker,
+    _mtm: objc2::MainThreadMarker,
 ) {
-    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    // SAFETY: `crate::testing::on_main` invokes this body on the AppKit main thread.
+    let _app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
     let kinds = [Cursor::Default, Cursor::ResizeColumn, Cursor::ResizeRow];
     let resolved: Vec<_> = kinds
         .iter()
@@ -252,8 +258,11 @@ fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_wait_and_all_scroll_cursors_resolve_nscursors_on_main(mtm: objc2::MainThreadMarker) {
-    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+#[allow(unsafe_code)]
+// TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!` migrates.
+fn macos_wait_and_all_scroll_cursors_resolve_nscursors_on_main(_mtm: objc2::MainThreadMarker) {
+    // SAFETY: `crate::testing::on_main` invokes this body on the AppKit main thread.
+    let _app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
     for cursor in [Cursor::Wait, Cursor::AllScroll] {
         assert!(
             crate::platform::macos::cursor::resolve_ns_cursor(cursor).is_some(),

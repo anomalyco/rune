@@ -67,26 +67,19 @@ pub(super) fn is_nested_run_loop_mode(mode: Option<&str>) -> bool {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub(super) fn nested_run_loop_mode() -> Option<String> {
-    use std::ffi::c_void;
-    use objc2_foundation::NSString;
+    use rune_objc::cf::{CFRunLoopGetMain, CFRunLoopRef, CFStringRef};
+    use rune_objc::{CFString, CfRef};
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        fn CFRunLoopGetMain() -> *mut c_void;
-        fn CFRunLoopCopyCurrentMode(rl: *mut c_void) -> *const c_void;
-        fn CFRelease(cf: *const c_void);
+        fn CFRunLoopCopyCurrentMode(rl: CFRunLoopRef) -> CFStringRef;
     }
 
     // SAFETY: called on the AppKit main thread inside a caught panic; `CFRunLoopCopyCurrentMode`
-    // returns null or a retained `CFStringRef` (toll-free bridged to `NSString`) released once.
+    // follows the CoreFoundation Copy Rule, returning null or a `+1` retained `CFStringRef`.
     let mode = unsafe {
         let raw = CFRunLoopCopyCurrentMode(CFRunLoopGetMain());
-        if raw.is_null() {
-            return None;
-        }
-        let name = (&*(raw as *const NSString)).to_string();
-        CFRelease(raw);
-        name
+        CfRef::<CFString>::from_create_rule(raw)?.to_string_utf8()
     };
     is_nested_run_loop_mode(Some(&mode)).then_some(mode)
 }

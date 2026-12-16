@@ -204,12 +204,26 @@ fn primary_scale_from(list: &[Display]) -> Option<f32> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 fn platform_primary_display_scale() -> Option<f32> {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::NSScreen;
-    let mtm = MainThreadMarker::new()?;
-    let screen = NSScreen::mainScreen(mtm).or_else(|| NSScreen::screens(mtm).iter().next())?;
-    Some(screen.backingScaleFactor() as f32)
+    use rune_objc::app_kit::NSScreen;
+    use rune_objc::autoreleasepool;
+    use rune_objc::foundation::NSThread;
+
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    autoreleasepool(|| {
+        // SAFETY: `NSThread::is_main_thread()` verified we are on the AppKit main thread.
+        let screen = unsafe { NSScreen::main_screen() }.or_else(|| {
+            // SAFETY: on the AppKit main thread; `+[NSScreen screens]` returns `NSArray<NSScreen>`.
+            let screens = unsafe { NSScreen::screens() };
+            let first = screens.object_at_index(0)?;
+            // SAFETY: every element of `+[NSScreen screens]` is an `NSScreen` instance.
+            Some(unsafe { first.cast::<NSScreen>() })
+        })?;
+        Some(screen.backing_scale_factor() as f32)
+    })
 }
 
 #[cfg(target_os = "windows")]

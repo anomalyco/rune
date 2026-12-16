@@ -535,7 +535,7 @@ fn acquire_checked_inner(
     // without touching wgpu-core's texture ID table, so a pre-check superlayer walk is redundant.
     let native_metal = crate::gpu::native(&gpu.queue);
     #[cfg(test)]
-    let force_precheck = objc2::MainThreadMarker::new().is_none();
+    let force_precheck = !rune_objc::foundation::NSThread::is_main_thread();
     #[cfg(not(test))]
     let force_precheck = false;
     let occluded = check_occlusion && (!native_metal || force_precheck) && crate::platform::macos::surface_occluded(surface);
