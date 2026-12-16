@@ -185,6 +185,8 @@ pub(super) fn sort_decoder_factory_indices(
         return None;
     }
     let mut indices: Vec<usize> = (0..factory_names.len()).collect();
-    indices.sort_by(|&a, &b| scores[b].cmp(&scores[a]));
+    // Break equal-score ties by original index to preserve GStreamer's rank order stably without
+    // instantiating `driftsort`.
+    rune_core::sort::small_sort_unstable_by(&mut indices, |&a, &b| (scores[b], a) < (scores[a], b));
     Some(indices)
 }

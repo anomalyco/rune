@@ -421,7 +421,7 @@ impl SurfaceDamageTracker {
         }
 
         self.force_whole = any_punched || mode_changed || scope_forces_whole;
-        self.changed_befores.sort_unstable();
+        rune_core::sort::sort_u32(&mut self.changed_befores);
         self.changed_befores.dedup();
 
         !mode_changed && !scope_forces_whole && self.changed_befores.is_empty()

@@ -262,7 +262,7 @@ pub fn coalesce_spans(
         return Vec::new();
     }
 
-    normalized.sort_unstable_by_key(|&(start, end)| (start, end));
+    rune_core::sort::small_sort_unstable_by(&mut normalized, |a, b| a < b);
 
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(normalized.len());
     for (start, end) in normalized {

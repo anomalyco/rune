@@ -487,7 +487,7 @@ pub(crate) fn compose_custom_wgsl(custom: &CustomPass) -> Result<String, GradeEr
     validate_custom_defines(&custom.defines)?;
     let mut sorted: Vec<(&str, &str)> =
         custom.defines.iter().map(|(k, v)| (k.as_str(), v.trim())).collect();
-    sorted.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| a < b);
 
     let mut out = String::with_capacity(custom.wgsl.len() + 768);
     for (name, value) in sorted {

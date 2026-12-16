@@ -396,7 +396,7 @@ impl FrameRingCache {
             .chain(inner.in_flight.values().map(|r| r.key.stream_id))
             .filter(|sid| !warm_set.contains(sid))
             .collect();
-        cold.sort_unstable();
+        rune_core::sort::sort_u64(&mut cold);
         cold.dedup();
         plan.cold_streams = cold;
         plan
