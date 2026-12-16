@@ -32,6 +32,8 @@ pub mod macos;
 #[doc(hidden)]
 pub mod promise;
 #[cfg(target_os = "windows")]
+mod ole_com;
+#[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub mod windows;
 #[cfg(target_os = "windows")]

@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::{
     BHID_DataObject, FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW, IShellItem, SHCreateDataObject,
     SHCreateItemFromParsingName,
 };
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND as SysHwnd, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -31,7 +31,20 @@ use super::super::imp::{
     Target, install_hwnd, mute, set_feedback_hwnd, take_hwnd, uninstall_hwnd,
 };
 use super::*;
-use crate::drag_out::{DragItem, DragOperation, PromisedFile, populate_data_object};
+use crate::drag_out::{DragItem, DragOperation, PromisedFile};
+
+/// Bridges `rune_transfer`'s `rune_core::com::ComPtr<IDataObject>` to `windows`'s `IDataObject`
+/// until `drop_target` migrates off the `windows` crate.
+///
+/// # Safety
+/// The caller must have initialized COM/OLE on the current thread.
+unsafe fn populate_data_object(item: &DragItem) -> Option<IDataObject> {
+    // SAFETY: Caller guarantees COM/OLE is initialized on the current thread.
+    let raw = unsafe { crate::drag_out::populate_data_object(item) }?;
+    // SAFETY: `raw.into_raw()` transfers one owned `IDataObject` COM reference matching
+    // `windows::Win32::System::Com::IDataObject`'s ABI.
+    Some(unsafe { <IDataObject as Interface>::from_raw(raw.into_raw()) })
+}
 use crate::el::DropFeedback;
 use crate::window::FileStep;
 
