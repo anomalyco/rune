@@ -642,7 +642,7 @@ impl AccessibilityLink {
         allow(dead_code)
     )]
     #[doc(hidden)]
-    #[allow(private_interfaces)]
+    #[allow(private_interfaces, private_bounds)]
     pub fn sync_paced_in_place(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,

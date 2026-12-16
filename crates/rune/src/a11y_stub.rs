@@ -444,6 +444,9 @@ pub mod tree {
         #[inline(always)] pub(crate) fn rest(&mut self) {}
     }
 
+    #[doc(hidden)]
+    pub trait TreeCommitTarget {}
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     #[doc(hidden)]
     pub struct Changes { pub structure: bool, pub moved: bool }
