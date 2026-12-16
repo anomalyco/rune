@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::fn_emit::{FnCtx, OutputSink};
+use super::texture::MAX_CONST_DEPTH;
 use super::*;
 use crate::wgsl::check::{ConstValue, StructLayout, parse_mat_alias, parse_mat_dims};
 
@@ -398,6 +399,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let Some(c) = self.b.module.ast.consts.iter().find(|c| c.name == name).cloned() else {
             return Ok(None);
         };
+        if self.const_visiting.len() >= MAX_CONST_DEPTH {
+            return Err(WgslError::msg(format!(
+                "SPIR-V: constant '{name}' exceeded maximum resolution depth"
+            )));
+        }
         if !self.const_visiting.insert(name.to_owned()) {
             return Err(WgslError::msg(format!("SPIR-V: cyclic constant '{name}'")));
         }

@@ -157,3 +157,36 @@ fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert!(err.to_string().contains("depth"), "unexpected error: {err}");
     }
 }
+
+#[test]
+fn deep_module_const_chain_in_non_offset_expr_fails_with_depth_error() {
+    let mut f32_decls = String::from("const C0 = vec2<f32>(1.0, 0.0);\n");
+    let mut i32_decls = String::from("const C0 = vec2<i32>(1, 0);\n");
+    for i in 1..=64 {
+        f32_decls.push_str(&format!("const C{i} = C{};\n", i - 1));
+        i32_decls.push_str(&format!("const C{i} = C{};\n", i - 1));
+    }
+    for (label, decls, body) in [
+        ("f32_member", &f32_decls, "const L = C64.x; return vec4<f32>(L, 0.0, 0.0, 1.0);"),
+        ("f32_index", &f32_decls, "const L = C64[0u]; return vec4<f32>(L, 0.0, 0.0, 1.0);"),
+        (
+            "f32_binary",
+            &f32_decls,
+            "const L = C64 + vec2<f32>(1.0, 0.0); return vec4<f32>(L.x, 0.0, 0.0, 1.0);",
+        ),
+        ("f32_let", &f32_decls, "let L = C64.x; return vec4<f32>(L, 0.0, 0.0, 1.0);"),
+        ("i32_member", &i32_decls, "const L = C64.x; return vec4<f32>(f32(L), 0.0, 0.0, 1.0);"),
+    ] {
+        let src = format!("{decls}@fragment fn fs() -> @location(0) vec4<f32> {{ {body} }}\n");
+        let Err(err) = compile_to_spv(&src, &SpvOptions::default()) else {
+            panic!("{label}: const chain exceeding depth 64 must fail");
+        };
+        assert!(err.to_string().contains("depth"), "{label}: unexpected error: {err}");
+    }
+    let at_limit = format!(
+        "{f32_decls}@fragment fn fs() -> @location(0) vec4<f32> {{ \
+         const L = C63.x; return vec4<f32>(L, C63.y, 0.0, 1.0); }}\n"
+    );
+    compile_to_spv(&at_limit, &SpvOptions::default())
+        .expect("const chain at depth 64 must succeed and unwind depth between uses");
+}

@@ -17,7 +17,7 @@ use crate::wgsl::WgslError;
 use crate::wgsl::ast::{BinOp, Expr, Literal, TypeExpr, UnOp};
 use crate::wgsl::check::{ConstValue, Scalar, Type, ValidatedModule};
 
-const MAX_CONST_DEPTH: usize = 64;
+pub(super) const MAX_CONST_DEPTH: usize = 64;
 const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_IMAGE_GATHER: u16 = 96;
 const IMG_OP_LOD: u32 = 0x02;
