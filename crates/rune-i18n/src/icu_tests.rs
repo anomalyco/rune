@@ -206,3 +206,36 @@ fn decimal_offset_adjusts_non_integral_value_for_category_and_hash() {
     let de = LocaleFormats::new("de");
     assert_eq!(de.format_icu(tpl, &[("n", Arg::Decimal(&d25))]), "1,5 more");
 }
+
+#[test]
+fn high_precision_decimal_offset_avoids_i128_overflow() {
+    let en = LocaleFormats::new("en");
+    let tpl = "{n, plural, offset:1 one {# more} other {# more}}";
+
+    let hp_pos: crate::Decimal = "2.1234567890123456789012345678901234567890"
+        .parse()
+        .expect("parse 40-digit decimal");
+    assert_eq!(
+        en.format_icu(tpl, &[("n", Arg::Decimal(&hp_pos))]),
+        "1.1234567890123456789012345678901234567890 more"
+    );
+
+    let hp_cross: crate::Decimal = "0.1234567890123456789012345678901234567890"
+        .parse()
+        .expect("parse 40-digit decimal < 1");
+    assert_eq!(
+        en.format_icu(
+            "{n, plural, offset:2 one {# more} other {# more}}",
+            &[("n", Arg::Decimal(&hp_cross))],
+        ),
+        "-1.8765432109876543210987654321098765432110 more"
+    );
+
+    let hp_neg: crate::Decimal = "-2.1234567890123456789012345678901234567890"
+        .parse()
+        .expect("parse negative 40-digit decimal");
+    assert_eq!(
+        en.format_icu(tpl, &[("n", Arg::Decimal(&hp_neg))]),
+        "-3.1234567890123456789012345678901234567890 more"
+    );
+}

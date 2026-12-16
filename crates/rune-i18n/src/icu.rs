@@ -15,7 +15,12 @@
 use std::collections::HashSet;
 
 #[cfg(feature = "runtime")]
+mod decimal_offset;
+
+#[cfg(feature = "runtime")]
 use crate::Decimal;
+#[cfg(feature = "runtime")]
+use decimal_offset::subtract_decimal_offset;
 #[cfg(feature = "runtime")]
 use crate::format::{Formats, PluralCategory};
 
@@ -497,56 +502,6 @@ fn find_exact_i64<'a>(branches: &[(&str, &'a str)], n: i64) -> Option<&'a str> {
         let num = sel.strip_prefix('=')?;
         (num.parse::<i64>().ok()? == n).then_some(*body)
     })
-}
-
-#[cfg(feature = "runtime")]
-fn subtract_decimal_offset(text: &str, offset: u64) -> Option<Decimal> {
-    let trimmed = text.trim();
-    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, trimmed)
-    };
-    if rest.is_empty() || rest.contains(['e', 'E']) {
-        return None;
-    }
-    let (int_str, frac_str) = rest.split_once('.').unwrap_or((rest, ""));
-    if int_str.is_empty()
-        || !int_str.bytes().all(|b| b.is_ascii_digit())
-        || !frac_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let scale = u32::try_from(frac_str.len()).ok()?;
-    let pow10 = 10_i128.checked_pow(scale)?;
-    let int_val = int_str.parse::<i128>().ok()?;
-    let frac_val = if frac_str.is_empty() {
-        0i128
-    } else {
-        frac_str.parse::<i128>().ok()?
-    };
-    let mag = int_val.checked_mul(pow10)?.checked_add(frac_val)?;
-    let signed = if neg { mag.checked_neg()? } else { mag };
-    let off_scaled = i128::from(offset).checked_mul(pow10)?;
-    let diff = signed.checked_sub(off_scaled)?;
-
-    let out_neg = diff < 0;
-    let out_abs = diff.unsigned_abs();
-    let pow10_u = pow10 as u128;
-    let out_int = out_abs / pow10_u;
-    let out_frac = out_abs % pow10_u;
-    let sign_prefix = if out_neg { "-" } else { "" };
-    let rendered = if scale == 0 {
-        format!("{sign_prefix}{out_int}")
-    } else {
-        format!(
-            "{sign_prefix}{out_int}.{out_frac:0width$}",
-            width = frac_str.len()
-        )
-    };
-    rendered.parse::<Decimal>().ok()
 }
 
 #[cfg(feature = "runtime")]

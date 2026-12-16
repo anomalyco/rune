@@ -3,7 +3,7 @@
 //! [`LocaleLoader`] ensures every missing locale in the target's BCP 47 fallback chain is fetched
 //! and validated into the [`Catalog`] before flipping [`I18n::set_locale`], so the UI never
 //! flashes a half-switched language. On browser `wasm32-unknown-unknown`, blobs are fetched via
-//! `globalThis.fetch` and chained `js_sys::Promise::then2` callbacks (zero extra crates); native
+//! `globalThis.fetch` and `Closure::once_into_js` callbacks (zero extra crates); native
 //! apps and tests can plug in a custom [`LocaleFetcher`].
 
 #![forbid(unsafe_code)]
@@ -516,35 +516,31 @@ mod web_fetch {
             .map_err(|_| format!("Response.{method_name}({url}) did not return a Promise"))
     }
 
-    /// Attaches one-shot resolve/reject callbacks to `promise` without leaking closures:
-    /// whichever handler fires first drops both closures.
+    /// Attaches one-shot resolve/reject callbacks to `promise` via `Closure::once_into_js` and
+    /// `Promise.prototype.then`, avoiding self-referential `Rc` cycles so JS GC frees both
+    /// callbacks naturally once settled.
     fn settle_promise(
         promise: &Promise,
         on_ok: impl FnOnce(JsValue) + 'static,
         on_err: impl FnOnce(JsValue) + 'static,
     ) {
-        type Pair = (Closure<dyn FnMut(JsValue)>, Closure<dyn FnMut(JsValue)>);
-        let slot: Rc<RefCell<Option<Pair>>> = Rc::new(RefCell::new(None));
-        let slot_ok = Rc::clone(&slot);
-        let mut on_ok = Some(on_ok);
-        let resolve = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-            let held = slot_ok.borrow_mut().take();
-            if let Some(f) = on_ok.take() {
-                f(val);
-            }
-            drop(held);
+        use std::panic::AssertUnwindSafe;
+
+        let ok = AssertUnwindSafe(on_ok);
+        let ok_cb = Closure::<dyn FnMut(JsValue)>::once_into_js(move |val: JsValue| {
+            let AssertUnwindSafe(f) = ok;
+            f(val);
         });
-        let slot_err = Rc::clone(&slot);
-        let mut on_err = Some(on_err);
-        let reject = Closure::<dyn FnMut(JsValue)>::new(move |err: JsValue| {
-            let held = slot_err.borrow_mut().take();
-            if let Some(f) = on_err.take() {
-                f(err);
-            }
-            drop(held);
+        let err = AssertUnwindSafe(on_err);
+        let err_cb = Closure::<dyn FnMut(JsValue)>::once_into_js(move |val: JsValue| {
+            let AssertUnwindSafe(f) = err;
+            f(val);
         });
-        drop(promise.then2(&resolve, &reject));
-        *slot.borrow_mut() = Some((resolve, reject));
+        if let Ok(then_val) = Reflect::get(promise.as_ref(), &JsValue::from_str("then"))
+            && let Ok(then_fn) = then_val.dyn_into::<Function>()
+        {
+            drop(then_fn.call2(promise.as_ref(), &ok_cb, &err_cb));
+        }
     }
 }
 
