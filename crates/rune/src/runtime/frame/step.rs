@@ -656,6 +656,7 @@ impl RuntimeCore {
         if live_size.needs_virtual_commit {
             self.commit_virtual_scroll(app, &Tx::default());
         }
+        if live_size.relaid_out { self.restore_reflow_caret(app, None); }
         if let Some(trace) = tx.take_cold(|cold| &mut cold.trace) {
             for event in trace.events {
                 self.trace_event(event);

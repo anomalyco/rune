@@ -177,6 +177,7 @@ impl RuntimeCore {
         if res.needs_virtual_commit {
             self.commit_virtual_scroll(app, &Tx::default());
         }
+        if res.relaid_out { self.restore_reflow_caret(app, None); }
         if res.layout_reads_moved {
             *animating = true;
             *sources |= AnimSource::LIVE;
@@ -207,6 +208,7 @@ impl RuntimeCore {
         if scroll_size.needs_virtual_commit {
             self.commit_virtual_scroll(app, &Tx::default());
         }
+        if scroll_size.relaid_out { self.restore_reflow_caret(app, None); }
         if scroll_size.relaid_out || scroll_size.layout_reads_moved {
             *sources |= AnimSource::LIVE;
         }
@@ -703,6 +705,7 @@ impl RuntimeCore {
             aspect_snaps = tx.commit.snaps();
             self.commit_for(app, &tx, CommitWhy::RELAYOUT);
             self.apply_keeps(app);
+            self.restore_reflow_caret(app, None);
         }
         let live_pending = live_woke || self.live_pending();
         let live_animating = self.latch_live(live_pending);
@@ -710,6 +713,7 @@ impl RuntimeCore {
         if live_size.needs_virtual_commit {
             self.commit_virtual_scroll(app, &Tx::default());
         }
+        if live_size.relaid_out { self.restore_reflow_caret(app, None); }
         self.paint.fast.invalidate_idle();
         if self.paint.fast.can_reuse_keep_same_frame() {
             self.paint.advance_keep_frame();
