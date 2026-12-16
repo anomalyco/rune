@@ -178,7 +178,7 @@ fn kvo_observed_layer_hook_in_both_orders() {
 
     use rune_objc::foundation::{NSKeyValueObservingOptions, NSObject};
     use rune_objc::runtime::{Class, class_getName, object_getClass};
-    use rune_objc::{NSString, Retained, autoreleasepool};
+    use rune_objc::{AnyObject, NSString, Retained, autoreleasepool};
 
     let isa_of = |obj: &NSObject| -> *const Class {
         // SAFETY: `obj` is a live `NSObject`; `object_getClass` reads the real `isa` pointer
