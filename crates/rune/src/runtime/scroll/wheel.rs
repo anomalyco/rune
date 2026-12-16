@@ -75,6 +75,21 @@ fn sanitize_spring(s: Spring) -> Spring {
     }
 }
 
+#[inline]
+fn clamp_max(max: f64) -> f64 {
+    if max.is_finite() && max > 0.0 { max } else { 0.0 }
+}
+
+#[inline]
+fn clean_pos(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[inline]
+fn clean_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
 /// Active curve mechanics for one [`WheelEase`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CurveKind {
@@ -135,18 +150,27 @@ pub(crate) struct WheelEase {
 impl WheelEase {
     /// An ease from `from` to `to`, `scale` device pixels to a point, following `curve`.
     pub(crate) fn new(from: f64, to: f64, scale: f64, curve: WheelCurve) -> Self {
+        let from = clean_pos(from, 0.0);
+        if !to.is_finite() {
+            return Self::still(from, curve);
+        }
+        let delta = to - from;
+        if !delta.is_finite() {
+            return Self::still(to, curve);
+        }
+        let scale = clean_scale(scale);
         let kind = match curve {
             WheelCurve::Chromium => CurveKind::Bezier {
                 base: CHROMIUM_BEZIER,
                 ease: CHROMIUM_BEZIER,
-                duration: duration(to - from, scale),
+                duration: duration(delta, scale),
             },
             WheelCurve::CubicBezier(x1, y1, x2, y2) => {
                 let base = sanitize_bezier(x1, y1, x2, y2);
                 CurveKind::Bezier {
                     base,
                     ease: base,
-                    duration: duration(to - from, scale),
+                    duration: duration(delta, scale),
                 }
             }
             WheelCurve::FastStart => CurveKind::Spring {
@@ -175,6 +199,7 @@ impl WheelEase {
     /// No ease, at rest at `at`: where a notch's ease starts from when none is running. It is
     /// finished, so a notch that sends it nowhere new moves nothing and changes no mode.
     pub(crate) fn still(at: f64, curve: WheelCurve) -> Self {
+        let at = clean_pos(at, 0.0);
         let kind = match curve {
             WheelCurve::Chromium => CurveKind::Bezier {
                 base: CHROMIUM_BEZIER,
@@ -216,17 +241,37 @@ impl WheelEase {
     /// last did (rows above measured, an anchor holding what's on screen) moves the whole ease
     /// with it, so the content under the reader doesn't jump back (Chromium's `ApplyAdjustment`).
     pub(crate) fn follow(&mut self, offset: f64) {
-        let moved = offset - self.applied;
+        if !offset.is_finite() {
+            return;
+        }
+        let applied = clean_pos(self.applied, offset);
+        let moved = offset - applied;
+        if !moved.is_finite() {
+            self.land_at(offset);
+            self.applied = offset;
+            return;
+        }
         if moved != 0.0 {
-            self.from += moved;
-            self.to += moved;
+            let from = self.from + moved;
+            let to = self.to + moved;
+            if !from.is_finite() || !to.is_finite() {
+                self.land_at(offset);
+                self.applied = offset;
+                return;
+            }
+            self.from = from;
+            self.to = to;
+            self.applied = offset;
+        } else if !self.applied.is_finite() {
             self.applied = offset;
         }
     }
 
     /// The ease put the viewport at `offset`.
     pub(crate) fn applied(&mut self, offset: f64) {
-        self.applied = offset;
+        if offset.is_finite() {
+            self.applied = offset;
+        }
     }
 
     /// Where it heads.
@@ -325,16 +370,16 @@ impl WheelEase {
     /// motion already running, which a notch that came since then doesn't take.
     pub(crate) fn advance(&mut self, dt: f64, catch_up: bool) {
         // Landing at once (reduced motion, or an app that turned the glide off) lands whatever.
-        if dt.is_infinite() {
+        if dt == f64::INFINITY {
             self.fresh = false;
             match &mut self.kind {
-                CurveKind::Bezier { duration, .. } => self.t = duration.max(0.0),
+                CurveKind::Bezier { duration, .. } => self.t = clamp_max(*duration),
                 CurveKind::Spring { landed, .. } => *landed = true,
             }
             return;
         }
-        // A step of nothing (a commit's `step_scroll(0.0)`) isn't the first frame.
-        if dt == 0.0 {
+        // A step of nothing (a commit's `step_scroll(0.0)`), negative, or non-finite dt is ignored.
+        if !dt.is_finite() || dt <= 0.0 {
             return;
         }
         // A Bézier ease from rest starts at its first frame, as Chromium's does (the animation's
@@ -352,16 +397,19 @@ impl WheelEase {
         }
         match &mut self.kind {
             CurveKind::Bezier { duration, .. } => {
-                self.t = (self.t + dt).min(duration.max(0.0));
+                self.t = (clean_pos(self.t, 0.0) + dt).min(clamp_max(*duration));
             }
             CurveKind::Spring { spring, v0, landed } => {
                 if *landed {
                     return;
                 }
-                self.t += dt;
+                self.t = clean_pos(self.t, 0.0) + dt;
                 let (d, v) =
                     spring.sample((self.from - self.to) as f32, *v0 as f32, 0.0, self.t as f32);
-                if (d.abs() < SPRING_LAND && v.abs() < 40.0 * SPRING_LAND) || self.t >= SPRING_MAX_T
+                if !d.is_finite()
+                    || !v.is_finite()
+                    || (d.abs() < SPRING_LAND && v.abs() < 40.0 * SPRING_LAND)
+                    || self.t >= SPRING_MAX_T
                 {
                     *landed = true;
                 }
@@ -396,13 +444,15 @@ impl WheelEase {
     ///   Bézier segment's duration to its remaining time so repeated collapse frames never stretch
     ///   ease duration, and preserving only velocity already moving toward the target.
     pub(in crate::runtime) fn clamp_bounds(&mut self, lo: f64, hi: f64, scale: f64) {
-        let hi = hi.max(lo);
-        let to = self.to.clamp(lo, hi);
-        let cur = self.value();
-        if cur > hi || cur < lo {
+        let lo = clean_pos(lo, 0.0);
+        let hi = clean_pos(hi, lo).max(lo);
+        let scale = clean_scale(scale);
+        let to = clean_pos(self.to, lo).clamp(lo, hi);
+        let cur = clean_pos(self.value(), to);
+        if cur > hi || cur < lo || !self.from.is_finite() || !self.to.is_finite() {
             let edge = cur.clamp(lo, hi);
             let delta = to - edge;
-            if self.done() || (delta * scale).abs() < THERE {
+            if self.done() || !delta.is_finite() || (delta * scale).abs() < THERE {
                 self.land_at(edge);
                 self.applied = edge;
                 return;
@@ -410,19 +460,19 @@ impl WheelEase {
             let v = if self.fresh && self.t == 0.0 {
                 0.0
             } else {
-                let v = self.velocity();
+                let v = clean_pos(self.velocity(), 0.0);
                 if v * delta > 0.0 { v } else { 0.0 }
             };
             match self.kind {
                 CurveKind::Bezier { base, duration: prev_dur, .. } => {
-                    let remaining = (prev_dur - self.t).max(0.0);
+                    let remaining = (clamp_max(prev_dur) - clean_pos(self.t, 0.0)).max(0.0);
                     let bound = if (v * scale).abs() < THERE {
                         f64::INFINITY
                     } else {
                         delta / v * 2.5
                     };
                     let dur = remaining.min(duration(delta, scale)).min(bound);
-                    if dur < THERE {
+                    if !dur.is_finite() || dur < THERE {
                         self.land_at(to);
                         self.applied = to;
                         return;
@@ -430,7 +480,7 @@ impl WheelEase {
                     let ease = if self.fresh && self.t == 0.0 {
                         base
                     } else {
-                        let slope = (v * dur / delta).clamp(0.0, 1000.0) as f32;
+                        let slope = clean_pos(v * dur / delta, 0.0).clamp(0.0, 1000.0) as f32;
                         let rx1 = if base.x1 > 1e-3 { base.x1 } else { 0.1 };
                         let y2 = base.y2.clamp(0.0, 1.0);
                         let y1 = (rx1 * slope).clamp(0.0, y2);
@@ -443,7 +493,10 @@ impl WheelEase {
                     self.kind = CurveKind::Bezier { base, ease, duration: dur };
                 }
                 CurveKind::Spring { spring, .. } => {
-                    let v0 = f64::from(super::offset::retarget_v(spring, edge, v as f32, to));
+                    let v0 = clean_pos(
+                        f64::from(super::offset::retarget_v(spring, edge, v as f32, to)),
+                        0.0,
+                    );
                     self.from = edge;
                     self.to = to;
                     self.t = 0.0;
@@ -453,8 +506,8 @@ impl WheelEase {
             }
         } else if to != self.to {
             self.retarget(to, scale);
-            self.to = self.to.clamp(lo, hi);
-            self.applied = self.applied.clamp(lo, hi);
+            self.to = clean_pos(self.to, to).clamp(lo, hi);
+            self.applied = clean_pos(self.applied, cur).clamp(lo, hi);
         }
     }
 
@@ -473,19 +526,23 @@ impl WheelEase {
     }
 
     fn send_to(&mut self, to: f64, scale: f64, curve: WheelCurve) -> bool {
-        if ((self.to - to) * scale).abs() < THERE {
+        if !to.is_finite() {
+            return !self.done();
+        }
+        let scale = clean_scale(scale);
+        if self.to.is_finite() && ((self.to - to) * scale).abs() < THERE {
             self.to = to;
             return !self.done();
         }
-        let at = self.value();
+        let at = clean_pos(self.value(), to);
         let delta = to - at;
-        if (delta * scale).abs() < THERE {
+        if !delta.is_finite() || (delta * scale).abs() < THERE {
             self.land_at(to);
             return false;
         }
         if self.done() {
             *self = WheelEase::new(at, to, scale, curve);
-            return true;
+            return !self.done();
         }
         match curve {
             WheelCurve::Chromium | WheelCurve::CubicBezier(..) => {
@@ -495,6 +552,10 @@ impl WheelEase {
                 };
                 if self.fresh && self.t == 0.0 {
                     let dur = duration(delta, scale);
+                    if !dur.is_finite() || dur < THERE {
+                        self.land_at(to);
+                        return false;
+                    }
                     self.from = at;
                     self.to = to;
                     self.t = 0.0;
@@ -505,24 +566,24 @@ impl WheelEase {
                     };
                     return true;
                 }
-                let v = self.velocity();
+                let v = clean_pos(self.velocity(), 0.0);
                 // At this speed it would get there in this long, with room to ease out: a long
                 // segment after a fast one would make it rubber-band (`VelocityBasedDurationBound`).
                 // Heading the other way, there's no bound.
                 let bound = delta / v * 2.5;
-                let bound = if (v * scale).abs() < THERE || bound < 0.0 {
+                let bound = if (v * scale).abs() < THERE || !bound.is_finite() || bound < 0.0 {
                     f64::INFINITY
                 } else {
                     bound
                 };
                 let dur = duration(delta, scale).min(bound);
-                if dur < THERE {
+                if !dur.is_finite() || dur < THERE {
                     self.land_at(to);
                     return false;
                 }
                 // The new segment starts at the old one's speed (`EaseInOutWithInitialSlope`). It
                 // keeps whether its first frame has come.
-                let slope = (v * dur / delta).clamp(-1000.0, 1000.0) as f32;
+                let slope = clean_pos(v * dur / delta, 0.0).clamp(-1000.0, 1000.0) as f32;
                 let rx1 = if base.x1 > 1e-3 { base.x1 } else { 0.1 };
                 let ease =
                     CubicBezier::new(rx1, (rx1 * slope).clamp(-1000.0, 1000.0), base.x2, base.y2);
@@ -544,9 +605,12 @@ impl WheelEase {
                 let v = if self.fresh && self.t == 0.0 {
                     0.0
                 } else {
-                    self.velocity()
+                    clean_pos(self.velocity(), 0.0)
                 };
-                let v0 = f64::from(super::offset::retarget_v(spring, at, v as f32, to));
+                let v0 = clean_pos(
+                    f64::from(super::offset::retarget_v(spring, at, v as f32, to)),
+                    0.0,
+                );
                 self.from = at;
                 self.to = to;
                 self.t = 0.0;
@@ -565,25 +629,38 @@ impl WheelEase {
 /// there the end wins, so a viewport the ease takes to its end reads as at its end (the room
 /// test hands the next run on, and a stick-to-bottom viewport pins) rather than a fraction short.
 pub(crate) fn on_grid_or_end(offset: f64, max: f64, scale: f64) -> f64 {
+    let hi = clamp_max(max);
     let v = device_pixel(offset, scale);
-    if (max - v) * scale < 1.0 {
-        max
+    if scale.is_finite() && scale > 0.0 && (hi - v) * scale < 1.0 {
+        hi
     } else {
-        v.clamp(0.0, max)
+        v.clamp(0.0, hi)
     }
 }
 
 /// `offset` points on the nearest whole device pixel, `scale` of them to a point.
 pub(crate) fn device_pixel(offset: f64, scale: f64) -> f64 {
-    if scale > 0.0 {
-        (offset * scale).round() / scale
-    } else {
-        offset
+    if !offset.is_finite() {
+        return 0.0;
     }
+    if scale.is_finite() && scale > 0.0 {
+        let scaled = offset * scale;
+        if scaled.is_finite() {
+            let snapped = scaled.round() / scale;
+            if snapped.is_finite() {
+                return snapped;
+            }
+        }
+    }
+    offset
 }
 
 /// How long a Bézier wheel ease over `delta` points lasts, in seconds.
 fn duration(delta: f64, scale: f64) -> f64 {
+    if !delta.is_finite() {
+        return 0.0;
+    }
+    let scale = clean_scale(scale);
     let slope = (SHORTEST - LONGEST) / (RAMP_END - RAMP_START);
     let frames =
         (LONGEST - RAMP_START * slope + (delta * scale).abs() * slope).clamp(SHORTEST, LONGEST);

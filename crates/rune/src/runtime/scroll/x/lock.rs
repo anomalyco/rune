@@ -45,6 +45,10 @@ pub(in crate::runtime) struct WheelLock {
     vertical: Option<VerticalRun>,
     /// Whether the current run of deltas is a notched wheel's.
     kind: DeltaKind,
+    /// Remaining `(gesture, count)` runs of `Action::Wheel` / `Action::WheelRepost` still inside
+    /// the detached `pending_actions` deque of an active `run_action_queue_active` pass, in FIFO
+    /// order. Cleared when that pass exits (including early break or unwind).
+    draining_wheels: std::collections::VecDeque<(Attempt, u32)>,
 }
 
 /// What a run of wheel deltas is while its deltas keep coming (within `RUN_IDLE`): a notched
@@ -494,6 +498,11 @@ impl WheelLock {
         pending: Option<Attempt>,
         allow_flip: bool,
     ) -> bool {
+        if !now.is_finite() {
+            return false;
+        }
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
         let phased = self.phase.phased();
         let idle = if phased { PHASED_IDLE } else { WHEEL_IDLE };
         let flipped = allow_flip
@@ -621,17 +630,29 @@ impl WheelLock {
 
     /// The platform ended (or cancelled) the gesture at `now`, keeping the phase it had.
     pub(super) fn ended_at(&mut self, now: f64, cancelled: bool) {
+        if let WheelPhase::Ended { cancelled: prev, .. } = &mut self.phase {
+            *prev |= cancelled;
+            return;
+        }
         let from = match self.phase {
             WheelPhase::Unphased { .. } => GestureKind::Unphased,
             WheelPhase::Phased { .. } => GestureKind::Phased,
             WheelPhase::Momentum { .. } => GestureKind::Momentum,
-            WheelPhase::Ended { from, .. } => from,
+            WheelPhase::Ended { .. } => unreachable!(),
         };
         self.phase = WheelPhase::Ended {
             at: now,
             from,
             cancelled,
         };
+    }
+
+    /// Timestamp and cancellation flag when the gesture is currently ended.
+    pub(in crate::runtime::scroll) fn ended_state(&self) -> Option<(f64, bool)> {
+        match self.phase {
+            WheelPhase::Ended { at, cancelled, .. } => Some((at, cancelled)),
+            _ => None,
+        }
     }
 
     /// Restarts an unphased gesture at `now` with `mods` (e.g. a discrete perpendicular notch
@@ -647,5 +668,57 @@ impl WheelLock {
     pub(super) fn lost(&mut self, pending: Option<Attempt>) {
         self.restart(pending);
         self.vertical = None;
+    }
+
+    /// Records the wheel gestures remaining in a newly detached action-drain batch.
+    pub(super) fn begin_wheel_drain(&mut self, gestures: impl IntoIterator<Item = Attempt>) {
+        self.draining_wheels.clear();
+        for gesture in gestures {
+            if let Some((last, count)) = self.draining_wheels.back_mut()
+                && *last == gesture
+            {
+                *count = count.saturating_add(1);
+            } else {
+                self.draining_wheels.push_back((gesture, 1));
+            }
+        }
+    }
+
+    /// Removes one wheel action of `gesture` when popped from the detached drain batch.
+    pub(super) fn take_draining_wheel(&mut self, gesture: Attempt) {
+        if let Some((front, count)) = self.draining_wheels.front_mut()
+            && *front == gesture
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.draining_wheels.pop_front();
+            }
+        } else if let Some(pos) = self.draining_wheels.iter().position(|(g, _)| *g == gesture) {
+            self.draining_wheels[pos].1 -= 1;
+            if self.draining_wheels[pos].1 == 0 {
+                self.draining_wheels.remove(pos);
+            }
+        }
+    }
+
+    /// Clears detached-batch wheel tracking when the drain pass exits.
+    #[inline]
+    pub(super) fn clear_wheel_drain(&mut self) {
+        self.draining_wheels.clear();
+    }
+
+    /// Oldest wheel gesture still waiting in the detached drain batch, if any.
+    #[inline]
+    pub(super) fn draining_wheel_pending(&self) -> Option<Attempt> {
+        self.draining_wheels.front().map(|&(g, _)| g)
+    }
+
+    /// Whether a wheel action of `of` (or any gesture) still waits in the detached drain batch.
+    #[inline]
+    pub(super) fn draining_wheel_queued(&self, of: Option<Attempt>) -> bool {
+        match of {
+            None => !self.draining_wheels.is_empty(),
+            Some(of) => self.draining_wheels.iter().any(|&(g, _)| g == of),
+        }
     }
 }

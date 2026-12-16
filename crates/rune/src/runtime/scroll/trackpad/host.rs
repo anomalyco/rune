@@ -15,6 +15,17 @@ const DEAD_ZONE: f64 = 10.0;
 const IMPACT_SCALE: f64 = 0.31;
 const MIN_MOMENTUM_DT: f64 = 1e-3;
 
+#[inline]
+fn clamp_max(max: f64) -> f64 {
+    if max.is_finite() && max > 0.0 { max } else { 0.0 }
+}
+
+#[inline]
+fn clamp_0_max(v: f64, max: f64) -> f64 {
+    let hi = clamp_max(max);
+    if v.is_finite() { v.clamp(0.0, hi) } else { 0.0 }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum HostOverscroll {
@@ -127,9 +138,18 @@ fn apply_pan_delta(
     allow_rubber: bool,
     edge_excess: &mut f64,
 ) -> (f64, f64) {
+    let max = clamp_max(max);
+    if !offset.is_finite() || !delta.is_finite() {
+        *edge_excess = 0.0;
+        let clamped = clamp_0_max(offset, max);
+        return (clamped, clamped);
+    }
+    if !edge_excess.is_finite() {
+        *edge_excess = 0.0;
+    }
     if !allow_rubber {
         *edge_excess = 0.0;
-        let clamped = (offset + delta).clamp(0.0, max);
+        let clamped = clamp_0_max(offset + delta, max);
         return (clamped, clamped);
     }
     if offset < 0.0 || offset > max {
@@ -200,11 +220,21 @@ fn advance_pan_state(
     offset_delta: f32,
     now: f64,
 ) -> f64 {
+    if !offset_delta.is_finite() || !now.is_finite() {
+        return match *host {
+            HostOverscroll::Panning { id: cur, horizontal: cur_h, edge_excess, .. }
+                if cur == id && cur_h == horizontal && edge_excess.is_finite() =>
+            {
+                edge_excess
+            }
+            _ => 0.0,
+        };
+    }
     match *host {
         HostOverscroll::Panning { id: cur, horizontal: cur_h, mut travel, mut vel, edge_excess }
             if cur == id && cur_h == horizontal =>
         {
-            travel += offset_delta;
+            travel = add_travel(travel, offset_delta);
             vel.record(now, offset_delta, travel);
             *host = HostOverscroll::Panning { id, horizontal, travel, vel, edge_excess };
             edge_excess
@@ -274,7 +304,7 @@ impl RuntimeCore {
         {
             let s0 = self.scroll.scrolls.get(&id).map_or(0.0, |st| {
                 let (off, max) = if horizontal { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
-                off - off.clamp(0.0, max)
+                if off.is_finite() { off - clamp_0_max(off, max) } else { 0.0 }
             });
             if s0 != 0.0 && !self.reduced_motion && !self.settled && self.allows_rubber_band(id, horizontal) {
                 self.launch_host_rebound(id, horizontal, (-HOST_REBOUND_OMEGA * s0) as f32);
@@ -372,7 +402,7 @@ impl RuntimeCore {
     fn finish_host_finger_phase(&mut self, id: NodeId, horizontal: bool, lift_velocity: f32, cancelled: bool) {
         let s0 = self.scroll.scrolls.get(&id).map_or(0.0, |st| {
             let (off, max) = if horizontal { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
-            off - off.clamp(0.0, max)
+            if off.is_finite() { off - clamp_0_max(off, max) } else { 0.0 }
         });
         if s0 != 0.0 {
             if self.reduced_motion || self.settled || !self.allows_rubber_band(id, horizontal) {
@@ -436,6 +466,9 @@ impl RuntimeCore {
         momentum: bool,
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) -> bool {
+        if !x.is_finite() || !y.is_finite() || !dy.is_finite() {
+            return true;
+        }
         if self.reduced_motion || self.settled {
             self.cancel_host_trackpad_clamped();
             return false;
@@ -445,6 +478,9 @@ impl RuntimeCore {
             return true;
         }
         let (now, input_now) = (self.now_clock(), self.input_clock());
+        if !now.is_finite() || !input_now.is_finite() {
+            return true;
+        }
         let (id, held) = if let Some(id) = (!momentum).then(|| self.latched_host_pan(false)).flatten() {
             (id, true)
         } else {
@@ -525,6 +561,9 @@ impl RuntimeCore {
         momentum: bool,
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) -> bool {
+        if !x.is_finite() || !y.is_finite() || !dx.is_finite() {
+            return true;
+        }
         if self.reduced_motion || self.settled {
             self.cancel_host_trackpad_clamped();
             return false;
@@ -534,6 +573,9 @@ impl RuntimeCore {
             return true;
         }
         let (now, input_now) = (self.now_clock(), self.input_clock());
+        if !now.is_finite() || !input_now.is_finite() {
+            return true;
+        }
         let latched_owner = match self.scroll.wheel_owner_of(gesture) {
             Some(scroll_x::WheelOwner::Horizontal(id))
                 if self.tree.node_index.get(id).is_some_and(|&i| self.is_scroll_viewport(i, true)) =>
@@ -598,6 +640,11 @@ impl RuntimeCore {
         momentum: bool,
         input_now: f64,
     ) -> (f64, bool, bool, f64) {
+        let max = clamp_max(max);
+        if !before.is_finite() || !offset_delta.is_finite() {
+            let edge = clamp_0_max(before, max);
+            return (edge, false, false, edge);
+        }
         if !momentum {
             let mut edge_excess = advance_pan_state(
                 self.scroll.trackpad_mut().host_mut(),
@@ -633,7 +680,7 @@ impl RuntimeCore {
                 HostOverscroll::Momentum { id, horizontal, lift_velocity, last_at: Some(input_now), edge_excess: 0.0 };
             return (candidate, false, false, candidate);
         }
-        let edge = candidate.clamp(0.0, max);
+        let edge = clamp_0_max(candidate, max);
         if !allow_rubber {
             *self.scroll.trackpad_mut().host_mut() =
                 HostOverscroll::Momentum { id, horizontal, lift_velocity, last_at: Some(input_now), edge_excess: 0.0 };

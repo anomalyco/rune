@@ -446,7 +446,7 @@ fn wheel_walk(acts: &[WAct]) {
             WAct::Ended { gap } => {
                 now += gap;
                 lock.ended_at(now, false);
-                dev.ended = Some(now);
+                if dev.ended.is_none() { dev.ended = Some(now); }
             }
             WAct::Lost { queued } => {
                 let pending = (*queued).then_some(running(&lock));
