@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::vk_ffi as vk;
@@ -231,6 +231,7 @@ pub(crate) struct VulkanTextureInner {
     pub(crate) view_components: vk::ComponentMapping,
     pub(crate) subresource_states: Mutex<Vec<ImageAccessState>>,
     pub(crate) last_used_serial: AtomicU64,
+    pub(crate) swapchain_frame: Option<(Arc<super::swapchain::SwapchainGeneration>, Arc<AtomicBool>)>,
     pub(crate) _live: Option<super::query::VkLive>,
 }
 
@@ -252,12 +253,18 @@ impl VulkanTextureInner {
 
     pub(crate) fn mark_used(&self, serial: u64) {
         self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        if let Some((generation, _)) = &self.swapchain_frame {
+            generation.mark_used(serial);
+        }
     }
 }
 
 impl Drop for VulkanTextureInner {
     fn drop(&mut self) {
         let used = self.last_used_serial.load(Ordering::Acquire);
+        if let Some((generation, _)) = &self.swapchain_frame {
+            generation.mark_used(used);
+        }
         match &mut self.memory {
             TextureMemoryKind::Owned(alloc) => {
                 let obj = RetainedObject::Image { raw: self.raw, allocation: alloc.take() };
@@ -323,6 +330,9 @@ impl VulkanTexture {
     }
 
     pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> Result<VulkanTextureView, VulkanError> {
+        if self.inner.swapchain_frame.as_ref().is_some_and(|(_, live)| !live.load(Ordering::Acquire)) {
+            return Err(VulkanError::InvalidArgument("swapchain surface texture is no longer active"));
+        }
         let view_usage = desc.usage.unwrap_or(self.inner.usage);
         if view_usage.is_empty()
             || !TextureUsages::all().contains(view_usage)
