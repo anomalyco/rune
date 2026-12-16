@@ -33,8 +33,8 @@ impl Client {
         let forms = purpose.forms();
         let promise = crate::platform::web::platform::read_clipboard(forms != Forms::Text, forms == Forms::All, MAX_IMAGE_BYTES as u32);
         let (sender, wake) = (self.sender.clone(), self.wake.clone());
-        wasm_bindgen_futures::spawn_local(async move {
-            let content = match wasm_bindgen_futures::JsFuture::from(promise).await {
+        rune_core::web_promise::spawn_local(async move {
+            let content = match rune_core::web_promise::JsFuture::from(promise).await {
                 Ok(value) => {
                     let field = |name: &str| js_sys::Reflect::get(&value, &name.into()).ok().and_then(|v| v.as_string());
                     let html = field("html").filter(|h| !h.is_empty());
@@ -78,8 +78,8 @@ impl Client {
         let Some(png) = png.filter(|_| purpose.forms() == Forms::All) else { return rt.paste_content(content) };
         let promise = png();
         let (sender, wake) = (self.sender.clone(), self.wake.clone());
-        wasm_bindgen_futures::spawn_local(async move {
-            let image = web_png(wasm_bindgen_futures::JsFuture::from(promise).await.ok());
+        rune_core::web_promise::spawn_local(async move {
+            let image = web_png(rune_core::web_promise::JsFuture::from(promise).await.ok());
             let content = match image { Some(image) => content.with_image(image), None => content };
             if let Some(reply) = purpose.reply(Some(content)) && sender.send(reply).is_ok() { wake(); }
         });
@@ -191,8 +191,8 @@ impl Client {
                         check_outcome.as_ref().unchecked_ref(),
                         MAX_IMAGE_BYTES as u32,
                     );
-                    wasm_bindgen_futures::spawn_local(async move {
-                        let outcome = wasm_bindgen_futures::JsFuture::from(promise).await;
+                    rune_core::web_promise::spawn_local(async move {
+                        let outcome = rune_core::web_promise::JsFuture::from(promise).await;
                         drop(extract);
                         drop(check_outcome);
                         match outcome {
@@ -222,8 +222,8 @@ impl Client {
                         content.url().unwrap_or("")
                     };
                     let promise = crate::platform::web::platform::write_clipboard(text, content.html().unwrap_or(""), png);
-                    wasm_bindgen_futures::spawn_local(async move {
-                        match wasm_bindgen_futures::JsFuture::from(promise).await {
+                    rune_core::web_promise::spawn_local(async move {
+                        match rune_core::web_promise::JsFuture::from(promise).await {
                             Ok(_) => if let Some(r) = copy_reply { r.send(Ok(())); },
                             Err(err) => {
                                 copy.fire_lost();

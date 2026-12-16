@@ -720,5 +720,5 @@ async fn sleep_turn(delay: Duration) {
             }
         }
     });
-    wasm_bindgen_futures::JsFuture::from(promise).await.ok();
+    rune_core::web_promise::JsFuture::from(promise).await.ok();
 }
