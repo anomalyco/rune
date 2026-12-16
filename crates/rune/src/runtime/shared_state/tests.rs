@@ -3,6 +3,9 @@
 //! restores the window even when the closure panics.
 
 use super::*;
+use crate::SharedWindowSpec;
+use crate::app::shared_runtime::shared_runtime_for_spec;
+use crate::runtime::Env;
 
 fn view(_: &u32, _: &mut crate::Cx<u32>) -> crate::El {
     crate::el().size(10.0, 10.0)

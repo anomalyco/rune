@@ -6,7 +6,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::runtime::{Env, HostRuntime, Runtime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::app::shared_runtime::shared_runtime_for_spec;
+use crate::runtime::{Env, HostRuntime, Runtime, SharedState, SharedWindowDefaults};
 use crate::{
     Color, Cx, El, Key, KeyEvent, Mods, SharedWindowSpec, TextEdit, TextStyle, Tx, col, el, text,
     text_input,

@@ -134,7 +134,7 @@ impl PageEntry {
         let pending = match shared_state {
             Some(ss) => {
                 ss.install(*state);
-                ss.set_defaults(shared_defaults.clone());
+                ss.set_defaults_any(Box::new(shared_defaults.clone()));
                 ss.set_turn_scope(runtime_config.turn_scope);
                 PendingPage::PrimaryShared {
                     spec: app_spec,
@@ -235,7 +235,7 @@ impl PageEntry {
         let on_ready = spec
             .on_ready
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
-        let defaults = shared_state.defaults();
+        let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
         let present_mode = match (spec.present_mode, spec.vsync) {
             (Some(mode), _) => Some(mode),
             (None, Some(_)) => None,

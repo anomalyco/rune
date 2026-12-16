@@ -2,7 +2,7 @@
 use super::*;
 
 impl RuntimeCore {
-    pub(super) fn new(viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
+    pub(crate) fn new(viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
         Self::new_inner(viewport, env, text, false)
     }
 

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::SharedWindowDefaults;
-use crate::runtime::shared_state::shared_window_parts;
+use super::window_parts::shared_window_parts;
 use crate::runtime::{Env, Runtime, RuntimeCore, RuntimeHooks};
 use crate::{CloseResponse, KeyEvent, SharedWindowSpec, Tx, WindowHandle};
 pub(crate) use secondary::HeadlessSecondaryExt;

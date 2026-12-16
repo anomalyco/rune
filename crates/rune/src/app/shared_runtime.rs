@@ -1,4 +1,4 @@
-//! Host-owned shared-state defaults, [`HostRuntime`], and headless multi-window and lifecycle
+//! Host-owned shared-state defaults, shared window builders, [`HostRuntime`], and headless multi-window and lifecycle
 //! attachments for [`crate::App`] and [`crate::Runtime`].
 //!
 //! Keeps host types (`App`, `SharedWindowSpec`, `AnyWindowSpec`, `WindowHandle`,
@@ -10,8 +10,11 @@ mod defaults;
 pub(crate) mod headless;
 pub(crate) mod headless_lifecycle;
 mod host_runtime;
+mod window_parts;
 
 pub(crate) use defaults::SharedWindowDefaults;
 pub(crate) use headless::HeadlessSharedState;
 pub(crate) use headless_lifecycle::HeadlessLifecycle;
 pub(crate) use host_runtime::HostRuntime;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use window_parts::shared_runtime_for_spec;

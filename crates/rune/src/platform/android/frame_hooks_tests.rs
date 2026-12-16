@@ -181,7 +181,7 @@ fn page_from_shared_spec_retains_and_delivers_all_frame_hooks() {
 
     let shared_state = SharedState::new(77u32);
     let primary_app = App::new(AppSpec::new("Primary", (360.0, 800.0), || 0u32, |_, _| el()));
-    shared_state.set_defaults(SharedWindowDefaults::from_app(&primary_app));
+    shared_state.set_defaults_any(Box::new(SharedWindowDefaults::from_app(&primary_app)));
 
     let spec = SharedWindowSpec::new("inspector", "Inspector", (360.0, 800.0), |_: &u32, _| el())
         .on_frame_encoded(move |f| {

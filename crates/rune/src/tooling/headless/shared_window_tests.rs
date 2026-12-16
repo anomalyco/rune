@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::runtime::{Env, HostRuntime, Runtime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::app::shared_runtime::shared_runtime_for_spec;
+use crate::runtime::{Env, HostRuntime, Runtime, SharedState, SharedWindowDefaults};
 use crate::{
     App, AppSpec, Color, Cx, El, Key, KeyEvent, Mods, SharedWindowSpec, Spring, TextEdit, TextStyle,
     Tx, WindowHandle, WindowOptions, WindowSpec, col, el, text, text_input,

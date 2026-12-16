@@ -2,6 +2,7 @@
 
 use super::{PageShellAction, PendingPage, StackEnv, TypedPage};
 use crate::ColorScheme;
+use crate::app::shared_runtime::shared_runtime_for_spec;
 use crate::app::{WindowRequests, runtime_for_configured};
 use crate::el::Shell;
 #[cfg(target_os = "android")]
@@ -10,7 +11,7 @@ use crate::frame::clock::FrameClock;
 use crate::platform::android::surface::AndroidSurface;
 #[cfg(target_os = "android")]
 use crate::platform::embed::EmbedFrame;
-use crate::runtime::{Env, HostRuntime, Waker, shared_runtime_for_spec};
+use crate::runtime::{Env, HostRuntime, Waker};
 
 #[inline]
 fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
@@ -308,7 +309,11 @@ impl<S: 'static> TypedPage<S> {
                 ) => runtime_config.srgb_blend,
                 Some(PendingPage::SharedSecondary { spec, shared_state }) => spec
                     .srgb_blend
-                    .unwrap_or_else(|| shared_state.defaults().srgb_blend),
+                    .unwrap_or_else(|| {
+                        shared_state
+                            .defaults_clone::<crate::app::shared_runtime::SharedWindowDefaults>()
+                            .srgb_blend
+                    }),
                 None => true,
             },
             |rt| rt.core().srgb_blend(),

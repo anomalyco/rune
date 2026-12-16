@@ -4,7 +4,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::app::Shared;
-use crate::runtime::{Env, HostRuntime, SharedState, shared_runtime_for_spec};
+use crate::app::shared_runtime::{SharedWindowDefaults, shared_runtime_for_spec};
+use crate::runtime::{Env, HostRuntime, SharedState};
 use crate::tooling::Args;
 use crate::{SharedWindowSpec, WindowHandle};
 
@@ -22,7 +23,7 @@ impl Window {
         let size = spec.size;
         let min_size = spec.min_size;
         let dark = args.theme.as_deref() != Some("light");
-        let defaults = shared_state.defaults();
+        let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
         let shared: Arc<Shared<S>> = Arc::default();
         let shortcuts = crate::shortcuts::Guard::attach(&shared, Arc::new(|| {}), true, false);
         let menus = crate::native_menu::MenuGuard::attach(&shared, true);

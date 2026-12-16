@@ -819,7 +819,7 @@ fn android_page_entry_preserves_prewarm_effects_and_prewarm_shaders() {
         .prewarm_effects(PrewarmEffects::BACKDROP_BLUR)
         .prewarm_shaders([shader_a.clone()]);
     let shared_state = SharedState::new(());
-    shared_state.set_defaults(SharedWindowDefaults::from_app(&app));
+    shared_state.set_defaults_any(Box::new(SharedWindowDefaults::from_app(&app)));
 
     let inherited_spec =
         SharedWindowSpec::new("sec-inherit", "Sec", (360.0, 800.0), |_: &(), _| el());
@@ -874,7 +874,7 @@ fn android_present_mode_forwards_builder_and_ignores_env_and_no_vsync() {
 
     let app = App::new(mk_spec()).present_mode(Fifo);
     let shared_state = SharedState::new(());
-    shared_state.set_defaults(SharedWindowDefaults::from_app(&app));
+    shared_state.set_defaults_any(Box::new(SharedWindowDefaults::from_app(&app)));
 
     let inherited = PageEntry::from_shared_spec(
         SharedWindowSpec::new("s1", "S1", (360.0, 800.0), |_: &(), _| el()),

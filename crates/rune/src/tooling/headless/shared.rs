@@ -4,7 +4,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::app::Shared;
-use crate::runtime::{Env, HostRuntime, SharedState, shared_runtime_for_spec};
+use crate::app::shared_runtime::{SharedWindowDefaults, shared_runtime_for_spec};
+use crate::runtime::{Env, HostRuntime, SharedState};
 use crate::tooling::Args;
 use crate::window::{Life, Sight};
 use crate::{SharedWindowSpec, WindowHandle};
@@ -38,7 +39,7 @@ impl HostedWindow {
         };
         let transparent = spec.options.transparent;
         let on_top = spec.options.always_on_top;
-        let defaults = shared_state.defaults();
+        let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
         let shared: Arc<Shared<S>> = Arc::default();
         shared.core.connect(wake.waker());
         let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.waker(), true, false);

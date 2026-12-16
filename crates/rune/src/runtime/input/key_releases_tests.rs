@@ -734,8 +734,8 @@ fn shared_window_on_key_up_capture_observes_release_under_modal() {
             true
         });
     let shared = std::rc::Rc::new(crate::runtime::shared_state::SharedState::new(SharedCap::default()));
-    let mut win = crate::runtime::shared_state::HostRuntime::Shared(
-        crate::runtime::shared_state::shared_runtime_for_spec(
+    let mut win = crate::app::shared_runtime::HostRuntime::Shared(
+        crate::app::shared_runtime::shared_runtime_for_spec(
             &spec,
             std::rc::Rc::clone(&shared),
             (100.0, 100.0),
