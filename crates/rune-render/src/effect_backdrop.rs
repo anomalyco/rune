@@ -240,7 +240,7 @@ fn summarize_effect_gap(
         || surfaces.iter().any(|&before| before > prev_at && before <= next_at)
         || gap_has_backdrop_blur(start, next_at, instances, layer_at)
     {
-        return GapSummary { start, end: next_at, barrier: true, bounds: None };
+        return GapSummary::barrier(start, next_at);
     }
     summarize_gap(start, next_at, instances, surfaces, layer_at)
 }

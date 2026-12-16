@@ -252,27 +252,25 @@ fn padded_tile(plan: &Plan, pad_left: bool, pad_top: bool) -> ([f32; 2], [u32; 2
     (origin, size)
 }
 
-fn shelf_pack(
+fn shelf_measure(
     plans: &[Plan],
     target_w: u32,
     frame_need: [u32; 2],
     max_dim: u32,
     max_area: u64,
-) -> Option<PackedBatch> {
-    let mut tiles = Vec::with_capacity(plans.len());
+) -> Option<[u32; 2]> {
     let (mut cx, mut sy, mut sh, mut used_w) = (0u32, 0u32, 0u32, 0u32);
     for plan in plans {
-        let (mut origin, mut size) = padded_tile(plan, cx > 0, sy > 0);
+        let (_, mut size) = padded_tile(plan, cx > 0, sy > 0);
         if cx > 0 && cx.saturating_add(size[0]) > target_w {
             sy = sy.checked_add(sh)?;
             cx = 0;
             sh = 0;
-            (origin, size) = padded_tile(plan, false, sy > 0);
+            (_, size) = padded_tile(plan, false, sy > 0);
         }
         let nx = cx.checked_add(size[0])?;
         let ny = sy.checked_add(size[1])?;
         if nx > max_dim || ny > max_dim { return None; }
-        tiles.push(PackedTile { origin, tile_origin: [cx, sy], tile_size: size });
         cx = nx;
         used_w = used_w.max(cx);
         sh = sh.max(size[1]);
@@ -283,26 +281,19 @@ fn shelf_pack(
     if total_h > max_dim || u64::from(combined_w).saturating_mul(u64::from(combined_h)) > max_area {
         return None;
     }
-    Some(PackedBatch { tiles, total_size: [used_w, total_h] })
+    Some([used_w, total_h])
 }
 
-/// Packs `plans` into disjoint `STEP`-aligned level-0 pyramid tiles within `(max_dim, max_area)`,
-/// accounting for the shared frame pyramid's existing `frame_need` per-axis envelope so mixed
-/// aspect-ratio batches do not balloon `max_w * max_h`. A singleton batch keeps its exact
-/// unpadded `Plan` geometry with zero guard expansion.
-pub fn pack_batch(
+fn best_shelf_width(
     plans: &[Plan],
     frame_need: [u32; 2],
     max_dim: u32,
     max_area: u64,
-) -> Option<PackedBatch> {
+) -> Option<(u32, [u32; 2])> {
     if plans.is_empty() { return None; }
     if plans.len() == 1 {
-        let p = plans[0];
-        return Some(PackedBatch {
-            tiles: vec![PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }],
-            total_size: p.size,
-        });
+        let size = plans[0].size;
+        return Some((size[0], size));
     }
     let aligned_max = (max_dim / STEP) * STEP;
     if aligned_max < STEP { return None; }
@@ -321,20 +312,61 @@ pub fn pack_batch(
     let sqrt_w = raw_sqrt.next_multiple_of(STEP).clamp(max_w, aligned_max);
     let frame_w = frame_need[0].clamp(max_w, aligned_max);
     let candidates = [max_w, sum_w.min(aligned_max), sqrt_w, frame_w];
-    let mut best: Option<PackedBatch> = None;
+    let mut best: Option<(u32, [u32; 2])> = None;
     for (ci, &tw) in candidates.iter().enumerate() {
         if candidates[..ci].contains(&tw) { continue; }
-        let Some(cand) = shelf_pack(plans, tw, frame_need, aligned_max, max_area) else { continue };
-        if best.as_ref().is_none_or(|b| is_better_pack(&cand, b, frame_need)) {
-            best = Some(cand);
+        let Some(total) = shelf_measure(plans, tw, frame_need, aligned_max, max_area) else { continue };
+        if best.is_none_or(|(_, b)| is_better_pack(total, b, frame_need)) {
+            best = Some((tw, total));
         }
     }
     best
 }
 
-fn is_better_pack(cand: &PackedBatch, best: &PackedBatch, frame_need: [u32; 2]) -> bool {
-    let metrics = |b: &PackedBatch| {
-        let [w, h] = b.total_size;
+fn materialize_shelf_pack(plans: &[Plan], target_w: u32) -> PackedBatch {
+    if plans.len() == 1 {
+        let p = plans[0];
+        return PackedBatch {
+            tiles: vec![PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }],
+            total_size: p.size,
+        };
+    }
+    let mut tiles = Vec::with_capacity(plans.len());
+    let (mut cx, mut sy, mut sh, mut used_w) = (0u32, 0u32, 0u32, 0u32);
+    for plan in plans {
+        let (mut origin, mut size) = padded_tile(plan, cx > 0, sy > 0);
+        if cx > 0 && cx.saturating_add(size[0]) > target_w {
+            sy += sh;
+            cx = 0;
+            sh = 0;
+            (origin, size) = padded_tile(plan, false, sy > 0);
+        }
+        tiles.push(PackedTile { origin, tile_origin: [cx, sy], tile_size: size });
+        cx += size[0];
+        used_w = used_w.max(cx);
+        sh = sh.max(size[1]);
+    }
+    PackedBatch { tiles, total_size: [used_w, sy + sh] }
+}
+
+/// Packs `plans` into disjoint `STEP`-aligned level-0 pyramid tiles within `(max_dim, max_area)`,
+/// accounting for the shared frame pyramid's existing `frame_need` per-axis envelope so mixed
+/// aspect-ratio batches do not balloon `max_w * max_h`. A singleton batch keeps its exact
+/// unpadded `Plan` geometry with zero guard expansion.
+pub fn pack_batch(
+    plans: &[Plan],
+    frame_need: [u32; 2],
+    max_dim: u32,
+    max_area: u64,
+) -> Option<PackedBatch> {
+    let (target_w, total_size) = best_shelf_width(plans, frame_need, max_dim, max_area)?;
+    let packed = materialize_shelf_pack(plans, target_w);
+    debug_assert_eq!(packed.total_size, total_size);
+    Some(packed)
+}
+
+fn is_better_pack(cand: [u32; 2], best: [u32; 2], frame_need: [u32; 2]) -> bool {
+    let metrics = |[w, h]: [u32; 2]| {
         let cw = w.max(frame_need[0]);
         let ch = h.max(frame_need[1]);
         let combined = u64::from(cw).saturating_mul(u64::from(ch));
@@ -353,12 +385,40 @@ fn is_better_pack(cand: &PackedBatch, best: &PackedBatch, frame_need: [u32; 2]) 
     (cc, ca, cm) < (bc, ba, bm)
 }
 
+pub(crate) const GAP_INLINE_CAP: usize = 8;
+pub(crate) const GAP_BUCKETS: usize = 8;
+pub(crate) const EMPTY_GAP_BOX: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+
 #[derive(Clone, Copy)]
 pub struct GapSummary {
     pub start: u32,
     pub end: u32,
     pub barrier: bool,
     pub bounds: Option<[f32; 4]>,
+    pub(crate) inline_rects: [[f32; 4]; GAP_INLINE_CAP],
+    pub(crate) inline_len: u8,
+    pub(crate) inline_exact: bool,
+    pub(crate) buckets: [[f32; 4]; GAP_BUCKETS],
+    /// First top-level instance index inside each bucket that wrote a rect (`u32::MAX` if empty),
+    /// ensuring bucket rescans never enter the middle of a `Skip`/`Composite` layer span.
+    pub(crate) bucket_first: [u32; GAP_BUCKETS],
+}
+
+impl GapSummary {
+    #[inline]
+    pub(crate) const fn barrier(start: u32, end: u32) -> Self {
+        Self {
+            start,
+            end,
+            barrier: true,
+            bounds: None,
+            inline_rects: [[0.0; 4]; GAP_INLINE_CAP],
+            inline_len: 0,
+            inline_exact: true,
+            buckets: [EMPTY_GAP_BOX; GAP_BUCKETS],
+            bucket_first: [u32::MAX; GAP_BUCKETS],
+        }
+    }
 }
 
 /// Exact geometry and batch-tile signature of one record encoded into `Pyramid::up[0]`.
@@ -380,3 +440,7 @@ pub struct CachedRecord {
 pub fn batch_pyramid_passes(max_levels: usize) -> usize {
     max_levels * 2 + 1
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

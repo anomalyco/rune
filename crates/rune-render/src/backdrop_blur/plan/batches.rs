@@ -1,6 +1,6 @@
 use super::{
-    BatchGroup, GapSummary, LayerStep, MAX_BATCH_MEMBERS, PackedBatch, PackedTile, Plan, PreparedInput, STEP,
-    pack_batch,
+    BatchGroup, EMPTY_GAP_BOX, GAP_BUCKETS, GAP_INLINE_CAP, GapSummary, LayerStep, MAX_BATCH_MEMBERS, PackedTile,
+    PreparedInput, STEP, best_shelf_width, materialize_shelf_pack,
 };
 use crate::{Instance, Kind};
 
@@ -61,13 +61,40 @@ pub(crate) fn summarize_gap(
     layer_at: &impl Fn(u32) -> Option<LayerStep>,
 ) -> GapSummary {
     if surfaces.iter().any(|&before| before > start && before <= end) {
-        return GapSummary { start, end, barrier: true, bounds: None };
+        return GapSummary::barrier(start, end);
     }
+    let gap_len = u64::from(end.saturating_sub(start));
     let mut bounds: Option<[f32; 4]> = None;
+    let mut inline_rects = [[0.0; 4]; GAP_INLINE_CAP];
+    let mut inline_len = 0u8;
+    let mut inline_exact = true;
+    let mut buckets = [EMPTY_GAP_BOX; GAP_BUCKETS];
+    let mut bucket_first = [u32::MAX; GAP_BUCKETS];
+    let mut record_write = |write_idx: u32, r: [f32; 4]| {
+        bounds = Some(union_rect(bounds, r));
+        if inline_exact {
+            if (inline_len as usize) < GAP_INLINE_CAP {
+                inline_rects[inline_len as usize] = r;
+                inline_len += 1;
+            } else {
+                inline_exact = false;
+            }
+        }
+        if gap_len > GAP_INLINE_CAP as u64 {
+            let b = ((u64::from(write_idx - start) * GAP_BUCKETS as u64) / gap_len) as usize;
+            let cur = &mut buckets[b];
+            if cur[0] > cur[2] {
+                *cur = r;
+                bucket_first[b] = write_idx;
+            } else {
+                *cur = [cur[0].min(r[0]), cur[1].min(r[1]), cur[2].max(r[2]), cur[3].max(r[3])];
+            }
+        }
+    };
     let mut idx = start;
     while idx < end {
         let Some(inst) = instances.get(idx as usize) else {
-            return GapSummary { start, end, barrier: true, bounds: None };
+            return GapSummary::barrier(start, end);
         };
         if inst.kind() == Some(Kind::Layer) {
             match layer_at(idx) {
@@ -77,22 +104,32 @@ pub(crate) fn summarize_gap(
                 Some(LayerStep::Inline) => idx += 1,
                 Some(LayerStep::Composite { end: layer_end, bounds: lb }) if layer_end >= idx => {
                     if lb[2] > lb[0] && lb[3] > lb[1] {
-                        bounds = Some(union_rect(bounds, lb));
+                        record_write(idx, lb);
                     }
                     idx = layer_end.saturating_add(1);
                 }
-                _ => return GapSummary { start, end, barrier: true, bounds: None },
+                _ => return GapSummary::barrier(start, end),
             }
             continue;
         }
         match instance_write_bounds(inst) {
             WriteBounds::Empty => {}
-            WriteBounds::Rect(r) => bounds = Some(union_rect(bounds, r)),
-            WriteBounds::Barrier => return GapSummary { start, end, barrier: true, bounds: None },
+            WriteBounds::Rect(r) => record_write(idx, r),
+            WriteBounds::Barrier => return GapSummary::barrier(start, end),
         }
         idx += 1;
     }
-    GapSummary { start, end, barrier: false, bounds }
+    GapSummary {
+        start,
+        end,
+        barrier: false,
+        bounds,
+        inline_rects,
+        inline_len,
+        inline_exact,
+        buckets,
+        bucket_first,
+    }
 }
 
 pub(crate) fn gap_touches_region(
@@ -104,33 +141,47 @@ pub(crate) fn gap_touches_region(
     if gap.barrier { return true; }
     let Some(union) = gap.bounds else { return false; };
     if !rects_overlap(union, region_px) { return false; }
-    // Fast-reject box overlapped: check exact individual draws to avoid diagonal false positives.
-    let mut idx = gap.start;
-    while idx < gap.end {
-        let Some(inst) = instances.get(idx as usize) else { return true; };
-        if inst.kind() == Some(Kind::Layer) {
-            match layer_at(idx) {
-                Some(LayerStep::Skip { end: layer_end }) if layer_end >= idx => {
-                    idx = layer_end.saturating_add(1);
-                }
-                Some(LayerStep::Inline) => idx += 1,
-                Some(LayerStep::Composite { end: layer_end, bounds: lb }) if layer_end >= idx => {
-                    if lb[2] > lb[0] && lb[3] > lb[1] && rects_overlap(lb, region_px) {
-                        return true;
-                    }
-                    idx = layer_end.saturating_add(1);
-                }
-                _ => return true,
-            }
+    if gap.inline_exact {
+        return gap.inline_rects[..gap.inline_len as usize]
+            .iter()
+            .any(|&r| rects_overlap(r, region_px));
+    }
+    // Fast-reject box overlapped: prune against index-partitioned bucket union boxes before
+    // scanning exact top-level draws to avoid diagonal false positives.
+    let gap_len = u64::from(gap.end.saturating_sub(gap.start));
+    for b in 0..GAP_BUCKETS {
+        let box_b = gap.buckets[b];
+        if box_b[0] > box_b[2] || box_b[1] > box_b[3] || !rects_overlap(box_b, region_px) {
             continue;
         }
-        match instance_write_bounds(inst) {
-            WriteBounds::Empty => {}
-            WriteBounds::Rect(r) if rects_overlap(r, region_px) => return true,
-            WriteBounds::Rect(_) => {}
-            WriteBounds::Barrier => return true,
+        let b_hi = gap.start + (((b as u64 + 1) * gap_len).div_ceil(GAP_BUCKETS as u64)) as u32;
+        let mut idx = gap.bucket_first[b];
+        while idx < b_hi {
+            let Some(inst) = instances.get(idx as usize) else { return true; };
+            if inst.kind() == Some(Kind::Layer) {
+                match layer_at(idx) {
+                    Some(LayerStep::Skip { end: layer_end }) if layer_end >= idx => {
+                        idx = layer_end.saturating_add(1);
+                    }
+                    Some(LayerStep::Inline) => idx += 1,
+                    Some(LayerStep::Composite { end: layer_end, bounds: lb }) if layer_end >= idx => {
+                        if lb[2] > lb[0] && lb[3] > lb[1] && rects_overlap(lb, region_px) {
+                            return true;
+                        }
+                        idx = layer_end.saturating_add(1);
+                    }
+                    _ => return true,
+                }
+                continue;
+            }
+            match instance_write_bounds(inst) {
+                WriteBounds::Empty => {}
+                WriteBounds::Rect(r) if rects_overlap(r, region_px) => return true,
+                WriteBounds::Rect(_) => {}
+                WriteBounds::Barrier => return true,
+            }
+            idx += 1;
         }
-        idx += 1;
     }
     false
 }
@@ -180,7 +231,7 @@ pub fn plan_batches(
         frame_need[1] = frame_need[1].max(inp.plan.size[1]);
     }
     let mut out = Vec::with_capacity(inputs.len());
-    let mut cand_plans: Vec<Plan> = Vec::with_capacity(inputs.len());
+    let mut cand_plans = [inputs[0].plan; MAX_BATCH_MEMBERS];
     // One gap scratch reused across every target pass instead of a fresh `Vec` per pass.
     let mut gaps: Vec<GapSummary> = Vec::new();
     for (_, mut list) in by_target {
@@ -207,56 +258,57 @@ pub fn plan_batches(
         }));
         let mut batch_start = 0usize;
         let first_plan = inputs[list[0]].plan;
-        let mut cur_pack = PackedBatch {
-            tiles: vec![PackedTile {
-                origin: first_plan.origin,
-                tile_origin: [0, 0],
-                tile_size: first_plan.size,
-            }],
-            total_size: first_plan.size,
-        };
+        cand_plans[0] = first_plan;
+        let mut cand_len = 1usize;
+        let mut cur_width = first_plan.size[0];
+        let mut cur_size = first_plan.size;
         for pos in 1..list.len() {
             let r = inputs[list[pos]].plan.region;
             let region_px = [r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()];
             let independent = inputs[list[batch_start]].batchable
                 && inputs[list[pos]].batchable
-                && (pos - batch_start) < MAX_BATCH_MEMBERS
+                && cand_len < MAX_BATCH_MEMBERS
                 && (batch_start..pos).all(|g| !gap_touches_region(gaps[g], region_px, instances, &layer_at));
             let next_pack = if independent {
-                cand_plans.clear();
-                cand_plans.extend(list[batch_start..=pos].iter().map(|&i| inputs[i].plan));
-                pack_batch(&cand_plans, frame_need, max_dim, max_area)
+                cand_plans[cand_len] = inputs[list[pos]].plan;
+                best_shelf_width(&cand_plans[..=cand_len], frame_need, max_dim, max_area)
             } else {
                 None
             };
-            if let Some(packed) = next_pack {
-                cur_pack = packed;
+            if let Some((width, size)) = next_pack {
+                cand_len += 1;
+                cur_width = width;
+                cur_size = size;
             } else {
-                frame_need[0] = frame_need[0].max(cur_pack.total_size[0]);
-                frame_need[1] = frame_need[1].max(cur_pack.total_size[1]);
+                let packed = materialize_shelf_pack(&cand_plans[..cand_len], cur_width);
+                debug_assert_eq!(packed.total_size, cur_size);
+                frame_need[0] = frame_need[0].max(cur_size[0]);
+                frame_need[1] = frame_need[1].max(cur_size[1]);
                 out.push(BatchGroup {
                     members: list[batch_start..pos].to_vec(),
-                    tiles: cur_pack.tiles,
-                    total_size: cur_pack.total_size,
+                    tiles: packed.tiles,
+                    total_size: cur_size,
                 });
                 batch_start = pos;
                 let p = inputs[list[pos]].plan;
-                cur_pack = PackedBatch {
-                    tiles: vec![PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }],
-                    total_size: p.size,
-                };
+                cand_plans[0] = p;
+                cand_len = 1;
+                cur_width = p.size[0];
+                cur_size = p.size;
             }
         }
-        frame_need[0] = frame_need[0].max(cur_pack.total_size[0]);
-        frame_need[1] = frame_need[1].max(cur_pack.total_size[1]);
+        let packed = materialize_shelf_pack(&cand_plans[..cand_len], cur_width);
+        debug_assert_eq!(packed.total_size, cur_size);
+        frame_need[0] = frame_need[0].max(cur_size[0]);
+        frame_need[1] = frame_need[1].max(cur_size[1]);
         // The final batch takes the pass's own list (its head shifted out in place), not a copy.
         let tail = list.len() - batch_start;
         list.copy_within(batch_start.., 0);
         list.truncate(tail);
         out.push(BatchGroup {
             members: list,
-            tiles: cur_pack.tiles,
-            total_size: cur_pack.total_size,
+            tiles: packed.tiles,
+            total_size: cur_size,
         });
     }
     out.sort_unstable_by_key(|g| inputs[g.members[0]].at);
