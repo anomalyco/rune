@@ -37,7 +37,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/rune-metallib.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 if [ "$builtin_only" -eq 0 ]; then
-if ! cargo test --locked -p rune --features metal-backend --lib render::test_suites::metallib_suite::tests::dump_uber_msl -- --ignored --exact --nocapture >"$tmp/dump.txt" 2>&1; then
+if ! cargo test --locked -p rune --features metal-backend,metal-wgsl-compiler --lib render::test_suites::metallib_suite::tests::dump_uber_msl -- --ignored --exact --nocapture >"$tmp/dump.txt" 2>&1; then
     cat "$tmp/dump.txt" >&2
     exit 1
 fi
@@ -138,7 +138,7 @@ fi
 # RUNE_DISABLE_METALLIB makes the uber shaders compile from WGSL so iOS captures them too.
 cap="$tmp/capture"
 mkdir -p "$cap"
-if ! RUNE_GPU_BACKEND=metal RUNE_DISABLE_METALLIB=1 RUNE_METAL_CAPTURE="$cap" cargo test --locked -p rune-light --features rune/metal-backend --test builtin_shaders >"$tmp/capture.txt" 2>&1; then
+if ! RUNE_GPU_BACKEND=metal RUNE_DISABLE_METALLIB=1 RUNE_METAL_CAPTURE="$cap" cargo test --locked -p rune-light --features rune/metal-backend,rune/metal-wgsl-compiler --test builtin_shaders >"$tmp/capture.txt" 2>&1; then
     cat "$tmp/capture.txt" >&2
     exit 1
 fi
