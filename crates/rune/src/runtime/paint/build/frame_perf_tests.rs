@@ -42,6 +42,14 @@ fn cross_runtime_scalar_measure_reuses_shared_cache_with_zero_shaping_allocs() {
     }
 
     let style = TextStyle::new(13.0, 500.0);
+    // Warm lazy registration of bundled Inter-Medium (500.0) once on the shared default font store
+    // so item 0 of `rt_warm` does not bump `shared.mutation_epoch()` mid-measure and discard its
+    // `MeasureCache` admission (matching `#8309`).
+    let mut probe = crate::text::TextSystem::default();
+    probe.set_respect_user_font_smoothing(false);
+    let _ = crate::text::lend(&mut probe, || crate::text::measure("warmup", &[], style, None));
+    drop(probe);
+
     let mut rt_warm = Runtime::new(
         State { style, measure_allocs: Cell::new(usize::MAX) },
         view,
@@ -114,7 +122,10 @@ fn unbounded_effect_layers_reuse_paint_keep_on_hover_and_drag() {
         assert!(rt.core().paint.has_compositor_markers());
 
         // Step 1: hover preview changes while all 32 unbounded El::effect layers hold still.
-        rt.update(|s, _| s.hover_preview = true);
+        rt.update(|s, tx| {
+            s.hover_preview = true;
+            tx.instant();
+        });
         rt.frame(1.0 / 60.0);
         let hits_hover = rt.core().cache_counts().paint_hits;
         assert!(
@@ -138,7 +149,10 @@ fn unbounded_effect_layers_reuse_paint_keep_on_hover_and_drag() {
         );
 
         // Step 2: consecutive drag update (copies a kept copy) keeps all 32 effect layers & flag.
-        rt.update(|s, _| s.drag_pad = 12.0);
+        rt.update(|s, tx| {
+            s.drag_pad = 12.0;
+            tx.instant();
+        });
         rt.frame(1.0 / 60.0);
         let hits_drag = rt.core().cache_counts().paint_hits;
         assert!(
