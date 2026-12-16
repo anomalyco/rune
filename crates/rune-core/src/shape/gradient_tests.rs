@@ -1,4 +1,4 @@
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use crate::color::Color;
 use crate::shape::{Area, FillRule, Gradient, GradientKind, LineCap, Op, Path, RadialRadius, Shape, rounded_rect_points};
@@ -319,4 +319,108 @@ fn gradient_size_invariants() {
     assert_eq!(std::mem::size_of::<Gradient>(), 72);
     assert_eq!(std::mem::size_of::<Op>(), 48);
     assert_eq!(std::mem::size_of::<Shape>(), 40);
+}
+
+#[test]
+fn gradient_transformed_handles_reflections_rotated_ellipses_shears_and_singular_matrices() {
+    let stops = [(0.0, RED), (1.0, BLUE)];
+    let angle_dir = |g: &Gradient| match g.kind() {
+        GradientKind::LinearAngle { angle } => {
+            let (s, c) = angle.sin_cos();
+            [s, -c]
+        }
+        other => panic!("expected LinearAngle, got {other:?}"),
+    };
+    let shape_tensor = |radius: [f32; 2], rotation: f32| {
+        let (s, c) = f64::from(rotation).sin_cos();
+        let (ux, uy) = (f64::from(radius[0]) * c, f64::from(radius[0]) * s);
+        let (vx, vy) = (-f64::from(radius[1]) * s, f64::from(radius[1]) * c);
+        [ux * ux + vx * vx, ux * uy + vx * vy, uy * uy + vy * vy]
+    };
+
+    // Reflections transform the CSS gradient direction vector instead of adding `atan2(b, a)`.
+    let x_mirror = [-1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let y_mirror = [1.0, 0.0, 0.0, -1.0, 0.0, 0.0];
+    let vert = Gradient::vertical(RED, BLUE);
+    let horiz = Gradient::linear_angle(FRAC_PI_2, stops);
+    for (grad, affine, expected) in [
+        (&vert, x_mirror, [0.0f32, 1.0]),
+        (&vert, y_mirror, [0.0, -1.0]),
+        (&horiz, x_mirror, [-1.0, 0.0]),
+        (&horiz, y_mirror, [1.0, 0.0]),
+    ] {
+        let out = grad.transformed(affine);
+        assert!(!out.is_empty());
+        let dir = angle_dir(&out);
+        assert!(
+            (dir[0] - expected[0]).abs() < 1e-5 && (dir[1] - expected[1]).abs() < 1e-5,
+            "expected direction {expected:?}, got {dir:?} for {affine:?}"
+        );
+    }
+
+    // A 90-degree rotated [10, 4] ellipse stretched 2x horizontally becomes axis-aligned [8, 10].
+    let r90 = Gradient::radial([0.0, 0.0], [10.0, 4.0], stops).rotated(FRAC_PI_2, [0.0, 0.0]);
+    for stretched in [
+        r90.transformed([2.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        Gradient::radial([0.0, 0.0], [10.0, 4.0], stops).transformed([0.0, 1.0, -2.0, 0.0, 0.0, 0.0]),
+    ] {
+        match stretched.kind() {
+            GradientKind::Radial { center, radius, rotation } => {
+                assert_eq!(center, [0.0, 0.0]);
+                assert!((radius[0] - 8.0).abs() < 1e-4 && (radius[1] - 10.0).abs() < 1e-4);
+                assert_eq!(rotation, 0.0);
+            }
+            other => panic!("expected Radial, got {other:?}"),
+        }
+    }
+
+    // A 45-degree rotated ellipse preserves its J * J^T shape tensor under reflections, shears,
+    // and general invertible affines.
+    let c0 = [3.0f32, -2.0];
+    let r0 = [10.0f32, 4.0];
+    let r45 = Gradient::radial(c0, r0, stops).rotated(FRAC_PI_4, c0);
+    for affine in [
+        x_mirror,
+        [1.0, 0.5, 0.25, 1.0, 4.0, -6.0],
+        [1.5, -0.75, 0.5, 2.0, 10.0, -5.0],
+    ] {
+        let out = r45.transformed(affine);
+        assert!(!out.is_empty());
+        let [a, b, c, d, tx, ty] = affine.map(f64::from);
+        let (s, co) = f64::from(FRAC_PI_4).sin_cos();
+        let (u0x, u0y) = (f64::from(r0[0]) * co, f64::from(r0[0]) * s);
+        let (v0x, v0y) = (-f64::from(r0[1]) * s, f64::from(r0[1]) * co);
+        let (ux, uy) = (a * u0x + c * u0y, b * u0x + d * u0y);
+        let (vx, vy) = (a * v0x + c * v0y, b * v0x + d * v0y);
+        let expected_s = [ux * ux + vx * vx, ux * uy + vx * vy, uy * uy + vy * vy];
+        let expected_c = [
+            (a * f64::from(c0[0]) + c * f64::from(c0[1]) + tx) as f32,
+            (b * f64::from(c0[0]) + d * f64::from(c0[1]) + ty) as f32,
+        ];
+        match out.kind() {
+            GradientKind::Radial { center, radius, rotation } => {
+                assert!(
+                    (center[0] - expected_c[0]).abs() < 1e-4 && (center[1] - expected_c[1]).abs() < 1e-4,
+                    "center mismatch: got {center:?}, expected {expected_c:?}"
+                );
+                let got_s = shape_tensor(radius, rotation);
+                for i in 0..3 {
+                    assert!(
+                        (got_s[i] - expected_s[i]).abs() < 1e-3,
+                        "tensor[{i}] mismatch for {affine:?}: got {}, expected {}",
+                        got_s[i],
+                        expected_s[i]
+                    );
+                }
+            }
+            other => panic!("expected Radial, got {other:?}"),
+        }
+    }
+
+    // Singular transforms that collapse a gradient's geometry return empty gradients.
+    assert!(Gradient::linear([0.0, 0.0], [10.0, 0.0], stops).transformed([0.0, 0.0, 0.0, 1.0, 5.0, 2.0]).is_empty());
+    assert!(Gradient::linear_angle(0.0, stops).transformed([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]).is_empty());
+    assert!(vert.transformed([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).is_empty());
+    assert!(Gradient::radial([0.0, 0.0], r0, stops).transformed([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]).is_empty());
+    assert!(r45.transformed([3.0, 5.0, 6.0, 10.0, 0.0, 0.0]).is_empty());
 }

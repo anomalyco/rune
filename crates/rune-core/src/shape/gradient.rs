@@ -335,34 +335,81 @@ impl Gradient {
         {
             return self.clone();
         }
-        let xform = |p: [f32; 2]| [a * p[0] + c * p[1] + tx, b * p[0] + d * p[1] + ty];
-        let rot = b.atan2(a);
+        let [a, b, c, d, tx, ty] = affine.map(f64::from);
+        let empty = || Gradient { kind: self.kind, stops: Stops::Empty };
+        let xform = |p: [f32; 2]| {
+            [
+                (a * f64::from(p[0]) + c * f64::from(p[1]) + tx) as f32,
+                (b * f64::from(p[0]) + d * f64::from(p[1]) + ty) as f32,
+            ]
+        };
         let kind = match self.kind {
             GradientKind::Linear { start, end } => {
                 let s = xform(start);
                 let e = xform(end);
-                if !(s[0].is_finite() && s[1].is_finite() && e[0].is_finite() && e[1].is_finite()) {
-                    return Gradient { kind: self.kind, stops: Stops::Empty };
+                if !(s[0].is_finite() && s[1].is_finite() && e[0].is_finite() && e[1].is_finite())
+                    || s == e
+                {
+                    return empty();
                 }
                 GradientKind::Linear { start: s, end: e }
             }
             GradientKind::LinearAngle { angle } => {
-                GradientKind::LinearAngle { angle: angle + rot }
+                let (sin_a, cos_a) = f64::from(angle).sin_cos();
+                let (dx, dy) = (sin_a, -cos_a);
+                let wx = a * dx + c * dy;
+                let wy = b * dx + d * dy;
+                let len = wx.hypot(wy);
+                if !len.is_finite() || len <= 1e-12 {
+                    return empty();
+                }
+                let next_angle = wx.atan2(-wy) as f32;
+                if !next_angle.is_finite() {
+                    return empty();
+                }
+                GradientKind::LinearAngle { angle: next_angle }
             }
             GradientKind::Radial { center, radius, rotation } => {
                 let ctr = xform(center);
-                let rx = radius[0] * a.hypot(b);
-                let ry = radius[1] * c.hypot(d);
+                let (rx0, ry0) = (f64::from(radius[0]), f64::from(radius[1]));
+                let (sin_r, cos_r) = f64::from(rotation).sin_cos();
+                let (u0x, u0y) = (rx0 * cos_r, rx0 * sin_r);
+                let (v0x, v0y) = (-ry0 * sin_r, ry0 * cos_r);
+                let (ux, uy) = (a * u0x + c * u0y, b * u0x + d * u0y);
+                let (vx, vy) = (a * v0x + c * v0y, b * v0x + d * v0y);
+                // Compute |det(J)| = |det(A) * rx0 * ry0| directly so exact rank-1 matrices stay
+                // zero instead of retaining trig rounding residual from `ux * vy - uy * vx`.
+                let det_j = ((a * d - b * c) * rx0 * ry0).abs();
+                let s_xx = ux * ux + vx * vx;
+                let s_yy = uy * uy + vy * vy;
+                let s_xy = ux * uy + vx * vy;
+                let trace = s_xx + s_yy;
+                if !(det_j.is_finite() && trace.is_finite() && s_xy.is_finite() && det_j > 0.0) {
+                    return empty();
+                }
+                // Match the 1e-6 axis-aligned rotation threshold so f32 quarter-turn rounding
+                // (`cos(FRAC_PI_2) ≈ -4.37e-8`) still lands on the `rotation == 0.0` fast path.
+                let (rx, ry, next_rot) = if s_xy.abs() <= 1e-6 * trace {
+                    (s_xx.sqrt() as f32, s_yy.sqrt() as f32, 0.0)
+                } else {
+                    let diff = s_xx - s_yy;
+                    let disc = diff.hypot(2.0 * s_xy);
+                    let rx_major = (0.5 * (trace + disc)).sqrt();
+                    let ry_minor = if rx_major > 0.0 { det_j / rx_major } else { 0.0 };
+                    let theta = 0.5 * (2.0 * s_xy).atan2(diff);
+                    (rx_major as f32, ry_minor as f32, theta as f32)
+                };
                 if !(ctr[0].is_finite()
                     && ctr[1].is_finite()
                     && rx.is_finite()
                     && ry.is_finite()
+                    && next_rot.is_finite()
                     && rx > 0.0
                     && ry > 0.0)
                 {
-                    return Gradient { kind: self.kind, stops: Stops::Empty };
+                    return empty();
                 }
-                GradientKind::Radial { center: ctr, radius: [rx, ry], rotation: rotation + rot }
+                GradientKind::Radial { center: ctr, radius: [rx, ry], rotation: next_rot }
             }
         };
         Gradient { kind, stops: self.stops.clone() }
