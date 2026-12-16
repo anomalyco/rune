@@ -23,7 +23,9 @@ use super::hit::RingDelta;
 use super::machine::{PresentEffect, PresentEvent, PresentState, step_present};
 use super::patch::SceneSnapshot;
 use super::query::{HitOutcome, HitQuery};
-use super::registry::{FenceTracker, TargetRegistry};
+use super::registry::FenceTracker;
+#[cfg(any(not(target_arch = "wasm32"), feature = "retained-layers", test))]
+use super::registry::TargetRegistry;
 use super::scene::{CommittedScene, PatchSceneResult};
 use super::types::{DeviceGeneration, FrameId, ResourceFence, SurfaceGeneration};
 
@@ -212,6 +214,7 @@ impl PresenterEngine {
         self.history.hit_test(query, self.scene.targets())
     }
 
+    #[cfg(any(feature = "retained-layers", test))]
     pub(crate) fn targets(&self) -> &TargetRegistry {
         self.scene.targets()
     }

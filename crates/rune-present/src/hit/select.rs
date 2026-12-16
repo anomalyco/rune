@@ -1,3 +1,4 @@
+#[cfg(any(feature = "retained-layers", test))]
 use std::sync::Arc;
 
 use rune_motion::Vec2;
@@ -66,6 +67,7 @@ impl PresentedFrameRing {
     /// Resolves `query` against the frame actually shown to the user at `query.event_time_s`.
     /// Selects the exact eligible [`PresentedFrame`] and timestamp trust for `query` using the
     /// same rules as [`Self::hit_test`], without running target iteration.
+    #[cfg(any(feature = "retained-layers", test))]
     pub(crate) fn select_frame_for_query(
         &self,
         query: &HitQuery,

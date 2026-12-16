@@ -8,7 +8,10 @@ use super::{Command, ThreadedPresenter};
 use crate::feedback::{MAX_RELEASED_FENCES, PresenterFeedback};
 use crate::frame::{FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame};
 use crate::machine::PresentState;
-use crate::query::{HitOutcome, HitQuery, HitRejectReason, HitTimestampTrust};
+use crate::query::{HitOutcome, HitQuery};
+#[cfg(any(feature = "retained-layers", test))]
+use crate::query::{HitRejectReason, HitTimestampTrust};
+#[cfg(any(feature = "retained-layers", test))]
 use crate::registry::TargetRegistry;
 use crate::types::{FrameId, ResourceFence};
 
@@ -46,6 +49,7 @@ impl ThreadedPresenter {
         guard.history.hit_test(query, &guard.targets)
     }
 
+    #[cfg(any(feature = "retained-layers", test))]
     pub(crate) fn select_frame_for_query(
         &self,
         query: &HitQuery,

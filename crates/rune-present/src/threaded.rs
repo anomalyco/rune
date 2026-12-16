@@ -199,6 +199,7 @@ impl ThreadedPresenter {
 
     /// Non-latching counterpart to [`Self::spawn_with`] for internal `PresentBridge` callers
     /// already running under an active `RETAINED_LAYER` latch.
+    #[cfg(any(feature = "retained-layers", test))]
     #[inline]
     pub(crate) fn spawn_with_latched(
         config: PresenterConfig,
