@@ -73,6 +73,7 @@ impl Renderer {
         let target_size = self.target_frame(None).1;
         let load = rune_gpu::LoadOp::Clear(clear_color);
         let prefix = self.cleared_range(view, &load, self.format, 0..plan.prefix_end);
+        let mut read_tiled = false;
         {
             let ts = self.claim_active_gpu_timestamp_writes();
             if ts.is_some() {
@@ -115,6 +116,7 @@ impl Renderer {
                             None,
                             &mut |_, _| {},
                         );
+                        read_tiled |= active.read_tiled();
                     } else {
                         self.draw_pose_span(
                             &mut pass,
@@ -167,6 +169,7 @@ impl Renderer {
                             None,
                             &mut |_, _| {},
                         );
+                        read_tiled |= active.read_tiled();
                     } else {
                         self.draw_pose_span(
                             &mut pass,
@@ -178,6 +181,9 @@ impl Renderer {
                     }
                 }
             }
+        }
+        if read_tiled {
+            self.record_tiled_layer_reads(encoder);
         }
         let submit = PoseSubmit::with_chrome_quads(true, chrome_quads_written);
         if let Some(pose) = self.pose.as_deref_mut() {

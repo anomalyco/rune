@@ -36,7 +36,8 @@ impl Renderer {
                     };
                     let want = [tp.rect[2], tp.rect[3]];
                     if self.layers.tiled.retained.iter().any(|rt| {
-                        rt.key == key
+                        rt.is_confirmed()
+                            && rt.key == key
                             && rt.tile_size == cand.grid.tile_size
                             && rt.layer_size == cand.grid.layer_size
                             && rt.target.content_size == want
@@ -133,7 +134,7 @@ impl Renderer {
                         .tiled
                         .retained
                         .iter()
-                        .any(|rt| rt.key.node == node && rt.key.sig == sig)
+                        .any(|rt| rt.is_confirmed() && rt.key.node == node && rt.key.sig == sig)
                 {
                     needs_pass = true;
                     break;
@@ -156,6 +157,7 @@ impl Renderer {
             .tiled
             .retained
             .iter()
+            .filter(|rt| rt.is_confirmed())
             .map(|rt| RetainedTileInfo {
                 key: rt.key,
                 tile_size: rt.tile_size,
