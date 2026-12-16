@@ -49,7 +49,7 @@ pub(crate) fn handler_state<S: 'static>(state: &mut S) -> &mut dyn Any {
 macro_rules! app_call {
     ($f:expr, $($arg:expr),* $(,)?) => {{
         #[cfg(feature = "hot")]
-        let called = crate::hot::patched_or_original!("callback", $f, $($arg),*);
+        let called = crate::runtime::hot::patched_or_original!("callback", $f, $($arg),*);
         #[cfg(not(feature = "hot"))]
         let called = ($f)($($arg),*);
         called
@@ -80,7 +80,7 @@ mod font_families;
 mod frame;
 pub(crate) mod hooks;
 #[cfg(feature = "hot")]
-mod hot_state;
+pub(crate) mod hot;
 mod init;
 mod input;
 pub use input::arena as gesture_arena;

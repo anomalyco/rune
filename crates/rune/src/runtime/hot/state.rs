@@ -1,8 +1,8 @@
 //! What a live-edit reload reports about a running window: its scroll offsets and moving frames.
-use super::*;
+use super::super::*;
 
 impl types::TreeState {
-    pub(super) fn hot_scrolls(&self, scrolls: &HashMap<NodeId, ScrollState>) -> Vec<(String, f64)> {
+    pub(in crate::runtime) fn hot_scrolls(&self, scrolls: &HashMap<NodeId, ScrollState>) -> Vec<(String, f64)> {
         self.nodes.iter().filter_map(|n| scrolls.get(&n.id).map(|s| (n.path.to_string(), s.offset))).collect()
     }
 

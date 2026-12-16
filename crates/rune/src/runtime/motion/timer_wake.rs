@@ -28,7 +28,7 @@ pub(crate) struct FrameState {
     #[cfg(not(target_arch = "wasm32"))]
     trace_channels: Option<HashMap<&'static str, (&'static str, f32)>>,
     #[cfg(feature = "hot")]
-    hot: Option<crate::hot::Session>,
+    hot: Option<crate::runtime::hot::Session>,
     /// The live-only event this frame's commit checks: its handler, and what the view had built.
     #[cfg(debug_assertions)]
     pub(in crate::runtime) live_check: Option<(String, live_check::ViewPrint)>,
@@ -374,26 +374,26 @@ impl FrameState {
 
     #[cfg(feature = "hot")]
     #[inline]
-    pub(crate) fn hot(&self) -> Option<&crate::hot::Session> {
+    pub(crate) fn hot(&self) -> Option<&crate::runtime::hot::Session> {
         self.hot.as_ref()
     }
 
     #[cfg(all(test, feature = "hot"))]
     #[inline]
-    pub(crate) fn hot_mut(&mut self) -> Option<&mut crate::hot::Session> {
+    pub(crate) fn hot_mut(&mut self) -> Option<&mut crate::runtime::hot::Session> {
         self.hot.as_mut()
     }
 
     #[cfg(feature = "hot")]
     #[inline]
-    pub(crate) fn set_hot(&mut self, session: crate::hot::Session) {
+    pub(crate) fn set_hot(&mut self, session: crate::runtime::hot::Session) {
         self.hot = Some(session);
     }
 
     #[inline]
     pub(in crate::runtime) fn hot_pending(&self) -> bool {
         #[cfg(feature = "hot")]
-        return self.hot.as_ref().is_some_and(crate::hot::Session::pending);
+        return self.hot.as_ref().is_some_and(crate::runtime::hot::Session::pending);
         #[cfg(not(feature = "hot"))]
         false
     }
@@ -401,7 +401,7 @@ impl FrameState {
     #[cfg(feature = "hot")]
     #[inline]
     pub(in crate::runtime) fn hot_changed(&mut self) -> bool {
-        self.hot.as_mut().is_some_and(crate::hot::Session::changed)
+        self.hot.as_mut().is_some_and(crate::runtime::hot::Session::changed)
     }
 
     #[cfg(debug_assertions)]

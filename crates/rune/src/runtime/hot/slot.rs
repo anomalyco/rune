@@ -686,7 +686,7 @@ fn notify_restart_required(generation: u64) {
     }
 }
 
-impl<S: 'static> crate::Runtime<S> {
+impl<S: 'static> crate::runtime::Runtime<S> {
     /// Attaches a [`HotViewSlot`] to this runtime so `view`, `poll`, `on_key`, and `setup`
     /// dispatch through the hot-reloaded table and auto-swap in a single frame on `cdylib`
     /// reloads.

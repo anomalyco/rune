@@ -139,184 +139,63 @@ impl fmt::Display for HotLibraryError {
 
 impl std::error::Error for HotLibraryError {}
 
-#[cfg(all(
-    unix,
-    not(target_os = "macos"),
-    not(target_os = "ios"),
-    not(target_os = "android")
-))]
-#[allow(unsafe_code)]
-mod raw {
-    use std::ffi::CString;
-    use std::mem::ManuallyDrop;
-    use std::path::Path;
-
-    use super::HotLibraryError;
-
-    /// Intentionally wraps `rune_unix::Library` in `ManuallyDrop` so loaded hot-reload `cdylib`
-    /// generations stay mapped for the process lifetime and are never `dlclose`d while closures,
-    /// vtables, or `&'static str`s from previous generations may remain live.
-    pub(super) struct RawLibrary(ManuallyDrop<rune_unix::Library>);
-
-    impl RawLibrary {
-        pub(super) unsafe fn open(path: &Path) -> Result<Self, HotLibraryError> {
-            // SAFETY: caller upholds `HotLibrary::load_*` safety contract for `path`; the module
-            // stays pinned in `ManuallyDrop` for the process lifetime.
-            let lib = unsafe { rune_unix::Library::open(path) }.map_err(|err| {
-                HotLibraryError::LoadFailed {
-                    path: path.to_path_buf(),
-                    detail: err.to_string(),
-                }
-            })?;
-            Ok(Self(ManuallyDrop::new(lib)))
-        }
-
-        pub(super) unsafe fn symbol_ptr(&self, name: &str) -> Result<*const (), HotLibraryError> {
-            let c_name = CString::new(name).map_err(|_| HotLibraryError::InvalidSymbol {
-                symbol: name.to_owned(),
-            })?;
-            let ptr = self.0.get_raw(&c_name).map_err(|err| HotLibraryError::SymbolNotFound {
-                symbol: name.to_owned(),
-                detail: err.to_string(),
-            })?;
-            Ok(ptr.as_ptr().cast_const().cast::<()>())
-        }
-    }
+/// Host-supplied native dynamic-library loader callbacks (`dlopen` / `LoadLibraryW` and `dlsym` /
+/// `GetProcAddress`) decoupling `runtime::hot` from OS dynamic-loader crates.
+///
+/// Returned handles must stay mapped for the process lifetime (never `dlclose`d or `FreeLibrary`d)
+/// and be safe to transfer and query concurrently across threads.
+#[derive(Clone, Copy)]
+pub struct HotDlopenHooks {
+    /// Opens a trusted native `cdylib` at `path` and returns an opaque, process-lifetime handle.
+    pub open: unsafe fn(&Path) -> Result<*mut (), HotLibraryError>,
+    /// Resolves an exported symbol `name` inside a handle previously returned by `open`.
+    pub symbol: unsafe fn(*mut (), &str) -> Result<*const (), HotLibraryError>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
-#[allow(unsafe_code)]
-mod raw {
-    use std::ffi::{CStr, CString};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+static DLOPEN_HOOKS: OnceLock<HotDlopenHooks> = OnceLock::new();
 
-    use super::HotLibraryError;
-
-    /// Intentionally has no `Drop` (`dlclose` is never called) so hot-reloaded `cdylib` code,
-    /// vtables, and `&'static` data stay valid for the process lifetime.
-    pub(super) struct RawLibrary(*mut libc::c_void);
-
-    // SAFETY: POSIX `dlopen` handles are process-global, pinned for the process lifetime, and
-    // thread-safe to transfer or query.
-    unsafe impl Send for RawLibrary {}
-    // SAFETY: see `Send` above.
-    unsafe impl Sync for RawLibrary {}
-
-    impl RawLibrary {
-        pub(super) unsafe fn open(path: &Path) -> Result<Self, HotLibraryError> {
-            let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-                HotLibraryError::LoadFailed {
-                    path: path.to_path_buf(),
-                    detail: "library path contains interior NUL byte".to_owned(),
-                }
-            })?;
-            // SAFETY: caller upholds `HotLibrary::load_*` safety contract for `path`; `c_path`
-            // is a valid NUL-terminated path and `RTLD_NOW | RTLD_LOCAL` avoids global namespace
-            // collisions. The returned handle is pinned for the process lifetime.
-            let handle =
-                unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            if handle.is_null() {
-                return Err(HotLibraryError::LoadFailed {
-                    path: path.to_path_buf(),
-                    detail: last_dlerror(),
-                });
-            }
-            Ok(Self(handle))
-        }
-
-        pub(super) unsafe fn symbol_ptr(&self, name: &str) -> Result<*const (), HotLibraryError> {
-            let c_name = CString::new(name).map_err(|_| HotLibraryError::InvalidSymbol {
-                symbol: name.to_owned(),
-            })?;
-            // SAFETY: `self.0` is pinned for the process lifetime and `c_name` is NUL-terminated.
-            let ptr = unsafe { libc::dlsym(self.0, c_name.as_ptr()) };
-            if ptr.is_null() {
-                return Err(HotLibraryError::SymbolNotFound {
-                    symbol: name.to_owned(),
-                    detail: last_dlerror(),
-                });
-            }
-            Ok(ptr.cast_const().cast::<()>())
-        }
-    }
-
-    fn last_dlerror() -> String {
-        // SAFETY: `dlerror` returns NULL or a NUL-terminated error message string.
-        let ptr = unsafe { libc::dlerror() };
-        if ptr.is_null() {
-            "dynamic loader error".to_owned()
-        } else {
-            // SAFETY: `ptr` is non-null and NUL-terminated per POSIX `dlerror`.
-            unsafe { CStr::from_ptr(ptr) }
-                .to_string_lossy()
-                .into_owned()
-        }
-    }
+/// Registers the process-wide OS dynamic-library loader hooks used by [`HotLibrary`]. The first
+/// registration wins.
+pub fn register_dlopen_hooks(hooks: HotDlopenHooks) {
+    DLOPEN_HOOKS.get_or_init(|| hooks);
 }
 
-#[cfg(target_os = "windows")]
+struct RawLibrary {
+    handle: *mut (),
+    symbol: unsafe fn(*mut (), &str) -> Result<*const (), HotLibraryError>,
+}
+
+// SAFETY: `HotDlopenHooks::open` returns a process-lifetime OS module handle that is never
+// unloaded and is safe to transfer or query concurrently across threads.
 #[allow(unsafe_code)]
-mod raw {
-    use std::ffi::CString;
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
+unsafe impl Send for RawLibrary {}
+// SAFETY: see `Send` above.
+#[allow(unsafe_code)]
+unsafe impl Sync for RawLibrary {}
 
-    use rune_win32::Win32::Foundation::{GetLastError, HMODULE};
-    use rune_win32::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+impl RawLibrary {
+    #[allow(unsafe_code)]
+    unsafe fn open(path: &Path) -> Result<Self, HotLibraryError> {
+        let Some(hooks) = DLOPEN_HOOKS.get().copied() else {
+            return Err(HotLibraryError::LoadFailed {
+                path: path.to_path_buf(),
+                detail: "hot-reload dynamic loader hooks are not registered".to_owned(),
+            });
+        };
+        // SAFETY: caller upholds `HotLibrary::load_*` safety contract for `path`; the registered
+        // `open` hook pins the loaded module handle for the process lifetime.
+        let handle = unsafe { (hooks.open)(path)? };
+        Ok(Self {
+            handle,
+            symbol: hooks.symbol,
+        })
+    }
 
-    use super::HotLibraryError;
-
-    /// Intentionally has no `Drop` (`FreeLibrary` is never called) so hot-reloaded DLL code,
-    /// vtables, and `&'static` data stay valid for the process lifetime.
-    pub(super) struct RawLibrary(HMODULE);
-
-    // SAFETY: Win32 `HMODULE` handles are process-global, pinned for the process lifetime, and
-    // safe to transfer or query across threads.
-    unsafe impl Send for RawLibrary {}
-    // SAFETY: see `Send` above.
-    unsafe impl Sync for RawLibrary {}
-
-    impl RawLibrary {
-        pub(super) unsafe fn open(path: &Path) -> Result<Self, HotLibraryError> {
-            let wide: Vec<u16> = path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            // SAFETY: caller upholds `HotLibrary::load_*` safety contract for `path`; `wide` is a
-            // valid NUL-terminated UTF-16 path and the loaded module stays pinned for the process
-            // lifetime.
-            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-            if module.is_null() {
-                // SAFETY: reads this thread's last Win32 error immediately after failure.
-                let code = unsafe { GetLastError() };
-                return Err(HotLibraryError::LoadFailed {
-                    path: path.to_path_buf(),
-                    detail: format!("LoadLibraryW failed (Win32 error {code})"),
-                });
-            }
-            Ok(Self(module))
-        }
-
-        pub(super) unsafe fn symbol_ptr(&self, name: &str) -> Result<*const (), HotLibraryError> {
-            let c_name = CString::new(name).map_err(|_| HotLibraryError::InvalidSymbol {
-                symbol: name.to_owned(),
-            })?;
-            // SAFETY: `self.0` is pinned for the process lifetime and `c_name` is NUL-terminated.
-            let proc = unsafe { GetProcAddress(self.0, c_name.as_ptr().cast::<u8>()) };
-            match proc {
-                Some(func) => Ok(func as *const ()),
-                None => {
-                    // SAFETY: reads this thread's last Win32 error immediately after failure.
-                    let code = unsafe { GetLastError() };
-                    Err(HotLibraryError::SymbolNotFound {
-                        symbol: name.to_owned(),
-                        detail: format!("GetProcAddress failed (Win32 error {code})"),
-                    })
-                }
-            }
-        }
+    #[allow(unsafe_code)]
+    unsafe fn symbol_ptr(&self, name: &str) -> Result<*const (), HotLibraryError> {
+        // SAFETY: `self.handle` was returned by the matching `HotDlopenHooks::open` hook and stays
+        // pinned for the process lifetime; caller upholds `HotLibrary::symbol`.
+        unsafe { (self.symbol)(self.handle, name) }
     }
 }
 
@@ -326,7 +205,7 @@ mod raw {
 /// `FreeLibrary`d) so closures, vtables, and `'static` strings returned by a generation cannot
 /// dangle after subsequent reloads.
 pub struct HotLibrary {
-    raw: raw::RawLibrary,
+    raw: RawLibrary,
     path: PathBuf,
     generation: u64,
 }
@@ -385,7 +264,7 @@ impl HotLibrary {
     #[allow(unsafe_code)]
     pub unsafe fn load_direct(path: &Path, generation: u64) -> Result<Self, HotLibraryError> {
         // SAFETY: forwarded from `load_direct`'s caller contract.
-        let raw = unsafe { raw::RawLibrary::open(path)? };
+        let raw = unsafe { RawLibrary::open(path)? };
         Ok(Self {
             raw,
             path: path.to_path_buf(),
