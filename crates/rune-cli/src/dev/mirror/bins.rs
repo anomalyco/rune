@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use toml_edit::{DocumentMut, Item};
+use rune_toml::Value;
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -56,17 +56,17 @@ pub fn resolve_bin_entry_keys(
     let doc = snapshot
         .get(&manifest_key)
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|text| text.parse::<DocumentMut>().ok());
+        .and_then(|text| rune_toml::parse(text).ok());
 
     let pkg_table = doc
         .as_ref()
         .and_then(|d| d.get("package"))
-        .and_then(Item::as_table_like);
-    let pkg_name = pkg_table.and_then(|p| p.get("name")).and_then(Item::as_str);
-    let default_run = pkg_table.and_then(|p| p.get("default-run")).and_then(Item::as_str);
+        .filter(|v| v.is_table());
+    let pkg_name = pkg_table.and_then(|p| p.get("name")).and_then(Value::as_str);
+    let default_run = pkg_table.and_then(|p| p.get("default-run")).and_then(Value::as_str);
     let autobins = pkg_table
         .and_then(|p| p.get("autobins"))
-        .and_then(Item::as_bool)
+        .and_then(Value::as_bool)
         .unwrap_or(true);
 
     let mut candidates: Vec<(Option<&str>, String)> = Vec::new();
@@ -75,11 +75,11 @@ pub fn resolve_bin_entry_keys(
     if let Some(bins) = doc
         .as_ref()
         .and_then(|d| d.get("bin"))
-        .and_then(Item::as_array_of_tables)
+        .and_then(Value::as_array)
     {
-        for tbl in bins.iter() {
-            let name = tbl.get("name").and_then(Item::as_str);
-            let explicit_path = tbl.get("path").and_then(Item::as_str);
+        for tbl in bins.iter().filter(|v| v.is_table()) {
+            let name = tbl.get("name").and_then(Value::as_str);
+            let explicit_path = tbl.get("path").and_then(Value::as_str);
             let key = if let Some(rel) = explicit_path {
                 let norm = glob::normalize_rel(rel);
                 let full = [prefix, "/", norm.as_str()].concat();
@@ -219,11 +219,9 @@ fn touch_mirror_file(path: &Path) -> Result<bool, CliError> {
 fn manifest_package_name(snapshot: &Snapshot, manifest_key: &str) -> Option<String> {
     let bytes = snapshot.get(manifest_key)?;
     let text = std::str::from_utf8(bytes).ok()?;
-    let doc = text.parse::<DocumentMut>().ok()?;
-    doc.get("package")
-        .and_then(Item::as_table_like)
-        .and_then(|p| p.get("name"))
-        .and_then(Item::as_str)
+    let doc = rune_toml::parse(text).ok()?;
+    doc.get_path(&["package", "name"])
+        .and_then(Value::as_str)
         .map(ToString::to_string)
 }
 

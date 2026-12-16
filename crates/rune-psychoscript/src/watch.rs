@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use notify::{RecursiveMode, Watcher};
+use rune_fs_watch::{RecursiveMode, WatchConfig, Watcher};
 
 use crate::script::{Inner, LogLevel, Reload};
 use crate::sources::{Compiled, Sources};
@@ -65,10 +65,13 @@ impl WatchSlot {
     }
 }
 
+const MAX_PENDING_WATCH_ERRORS: usize = 16;
+
 pub(crate) struct Watch {
     // Dropping `_watcher` drops the channel sender, waking and terminating the debounce worker.
-    _watcher: notify::RecommendedWatcher,
+    _watcher: rune_fs_watch::RecommendedWatcher,
     ready: Ready,
+    errors: Arc<Mutex<Vec<String>>>,
 }
 
 pub(crate) fn is_watched_path(path: &Path) -> bool {
@@ -90,13 +93,16 @@ impl Script {
     /// file changes, debouncing bursts by 40 ms (capped at 500 ms) so multi-file saves trigger
     /// a single reload.
     #[inline]
-    pub fn watch(&self, dir: impl AsRef<Path>) -> notify::Result<()> {
+    pub fn watch(&self, dir: impl AsRef<Path>) -> rune_fs_watch::Result<()> {
         self.watch_inner(dir.as_ref())
     }
 
-    fn watch_inner(&self, dir: &Path) -> notify::Result<()> {
+    fn watch_inner(&self, dir: &Path) -> rune_fs_watch::Result<()> {
         let ready: Ready = Arc::default();
+        let errors: Arc<Mutex<Vec<String>>> = Arc::default();
         let shared = self.inner().shared.clone();
+        let cb_shared = shared.clone();
+        let cb_errors = Arc::clone(&errors);
         let slot = ready.clone();
         // Only the worker thread needs an owned path; the watcher below borrows `dir`.
         let root: PathBuf = dir.to_owned();
@@ -163,23 +169,43 @@ impl Script {
                     shared.wake();
                 }
             })
-            .map_err(notify::Error::io)?;
+            .map_err(rune_fs_watch::Error::io)?;
 
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let Ok(event) = event else { return };
-                if !event.kind.is_modify() && !event.kind.is_create() && !event.kind.is_remove() {
-                    return;
-                }
-                if !event.paths.iter().any(|p| is_watched_path(p)) {
-                    return;
+        let mut watcher = Watcher::with_config(
+            move |event: rune_fs_watch::Result<rune_fs_watch::Event>| {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(err) => {
+                        let msg = format!("file watcher error: {err}");
+                        if let Ok(mut list) = cb_errors.lock()
+                            && list.len() < MAX_PENDING_WATCH_ERRORS
+                            && list.last() != Some(&msg)
+                        {
+                            list.push(msg);
+                        }
+                        cb_shared.mark();
+                        cb_shared.wake();
+                        return;
+                    }
+                };
+                if !event.need_rescan() {
+                    if !event.kind.is_modify() && !event.kind.is_create() && !event.kind.is_remove()
+                    {
+                        return;
+                    }
+                    if !event.paths.is_empty() && !event.paths.iter().any(|p| is_watched_path(p)) {
+                        return;
+                    }
                 }
                 tx.send(()).ok();
-            })?;
+            },
+            WatchConfig::new().follow_symlinks(true),
+        )?;
         watcher.watch(dir, RecursiveMode::Recursive)?;
         *self.inner().watch.borrow_mut() = Some(Watch {
             _watcher: watcher,
             ready,
+            errors,
         });
         Ok(())
     }
@@ -203,12 +229,28 @@ pub(crate) fn has_pending_reload(inner: &Inner) -> bool {
 }
 
 pub(crate) fn apply(inner: &Inner) -> bool {
-    let effect = inner
+    let (pending_errors, effect) = inner
         .watch
         .borrow()
         .as_ref()
-        .and_then(|w| w.ready.lock().ok().map(|mut s| s.step(WatchEvent::Poll).0))
-        .unwrap_or(WatchEffect::None);
+        .map(|w| {
+            let errs = w
+                .errors
+                .lock()
+                .map(|mut list| std::mem::take(&mut *list))
+                .unwrap_or_default();
+            let effect = w
+                .ready
+                .lock()
+                .ok()
+                .map(|mut s| s.step(WatchEvent::Poll).0)
+                .unwrap_or(WatchEffect::None);
+            (errs, effect)
+        })
+        .unwrap_or((Vec::new(), WatchEffect::None));
+    for err in pending_errors {
+        inner.log(LogLevel::Error, &err);
+    }
     match effect {
         WatchEffect::None => false,
         WatchEffect::Prewarm => {

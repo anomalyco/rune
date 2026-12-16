@@ -89,7 +89,7 @@ pub(crate) struct LinuxWatcher {
 }
 
 impl LinuxWatcher {
-    pub(crate) fn new(callback: EventCallback) -> Result<Self> {
+    pub(crate) fn new(callback: EventCallback, follow_symlinks: bool) -> Result<Self> {
         // SAFETY: `inotify_init1` takes only flags and returns a new descriptor or `-1`.
         let raw_inotify = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if raw_inotify < 0 {
@@ -116,7 +116,15 @@ impl LinuxWatcher {
         let worker_commands = Arc::clone(&commands);
         let thread = thread::Builder::new()
             .name("rune-fs-watch".into())
-            .spawn(move || watch_loop(inotify_fd, worker_wake, worker_commands, callback))
+            .spawn(move || {
+                watch_loop(
+                    inotify_fd,
+                    worker_wake,
+                    worker_commands,
+                    follow_symlinks,
+                    callback,
+                )
+            })
             .map_err(Error::io)?;
 
         Ok(Self { wake_fd, commands, thread: Some(thread) })
@@ -174,10 +182,11 @@ fn watch_loop(
     inotify_fd: OwnedFd,
     wake_fd: Arc<OwnedFd>,
     commands: Arc<Mutex<CommandQueue>>,
+    follow_symlinks: bool,
     mut callback: EventCallback,
 ) {
     let _close_guard = QueueCloseGuard { commands: Arc::clone(&commands) };
-    let mut table = WatchTable::new();
+    let mut table = WatchTable::new(follow_symlinks);
     let mut raw_buf = vec![0u64; READ_BUF_BYTES / std::mem::size_of::<u64>()];
     let mut pending_moves: HashMap<u32, PendingMove> = HashMap::new();
     let mut events = Vec::new();
@@ -364,11 +373,18 @@ fn parse_inotify_bytes(
         }
 
         let is_dir = (raw.mask & libc::IN_ISDIR) != 0;
+        let follow = table.follow_symlinks();
         if raw.cookie != 0 && (raw.mask & libc::IN_MOVED_FROM) != 0 {
             let paths: Vec<PathBuf> = targets.into_iter().map(|(p, _)| p).collect();
+            let watched_subtree = is_dir || (follow && paths.iter().any(|p| table.has_watch_path(p)));
             let generation = table.generation();
             let deadline = monotonic_now() + PENDING_MOVE_TTL;
-            let entry = PendingMove { paths, is_dir, generation, deadline };
+            let entry = PendingMove {
+                paths,
+                is_dir: watched_subtree,
+                generation,
+                deadline,
+            };
             if pending_moves.len() >= MAX_PENDING_MOVES {
                 retire_oldest_move(inotify_fd, table, pending_moves, events);
             }
@@ -381,12 +397,13 @@ fn parse_inotify_bytes(
         if raw.cookie != 0 && (raw.mask & libc::IN_MOVED_TO) != 0 {
             if let Some(prev) = pending_moves.remove(&raw.cookie) {
                 for (to_path, is_recursive) in targets {
+                    let target_is_dir = prev.is_dir || is_watchable_dir(&to_path, is_dir, follow);
                     for from_path in &prev.paths {
                         events.push(WatchEvent::new(
                             EventKind::Rename,
                             vec![from_path.clone(), to_path.clone()],
                         ));
-                        if is_dir {
+                        if target_is_dir {
                             if is_recursive {
                                 if !table.rename_subtree(from_path, &to_path)
                                     && table.register_recursive_tree(inotify_fd, &to_path, events)
@@ -403,7 +420,10 @@ fn parse_inotify_bytes(
             } else {
                 for (to_path, is_recursive) in targets {
                     events.push(WatchEvent::new(EventKind::Rename, vec![to_path.clone()]));
-                    if is_dir && is_recursive && table.register_recursive_tree(inotify_fd, &to_path, events) {
+                    if is_recursive
+                        && is_watchable_dir(&to_path, is_dir, follow)
+                        && table.register_recursive_tree(inotify_fd, &to_path, events)
+                    {
                         *needs_repair = true;
                         events.push(WatchEvent::rescan());
                     }
@@ -415,15 +435,19 @@ fn parse_inotify_bytes(
         let Some(kind) = classify_mask(raw.mask) else {
             continue;
         };
-        let is_created_dir = is_dir && (raw.mask & libc::IN_CREATE) != 0;
+        let is_created = (raw.mask & libc::IN_CREATE) != 0;
+        let is_deleted = (raw.mask & libc::IN_DELETE) != 0;
         for (full_path, is_recursive) in targets {
             events.push(WatchEvent::new(kind, vec![full_path.clone()]));
-            if is_created_dir
+            if is_created
                 && is_recursive
+                && is_watchable_dir(&full_path, is_dir, follow)
                 && table.register_recursive_tree(inotify_fd, &full_path, events)
             {
                 *needs_repair = true;
                 events.push(WatchEvent::rescan());
+            } else if is_deleted && follow && !is_dir && table.has_watch_path(&full_path) {
+                table.retire_subtree(inotify_fd, &full_path, table.generation());
             }
         }
     }
@@ -476,6 +500,10 @@ fn retire_pending_move(
         }
         events.push(WatchEvent::new(EventKind::Rename, vec![path]));
     }
+}
+
+fn is_watchable_dir(path: &Path, is_dir: bool, follow_symlinks: bool) -> bool {
+    is_dir || (follow_symlinks && std::fs::metadata(path).is_ok_and(|m| m.is_dir()))
 }
 
 fn classify_mask(mask: u32) -> Option<EventKind> {

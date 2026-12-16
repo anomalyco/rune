@@ -22,8 +22,8 @@ compiler = [
     "dep:oxc_span",
     "dep:oxc_syntax",
 ]
-# `Script::watch`: reload a script folder when a file in it is saved (notify; native only).
-watch = ["runtime", "compiler", "dep:notify"]
+# `Script::watch`: reload a script folder when a file in it is saved (rune-fs-watch; native only).
+watch = ["runtime", "compiler", "dep:rune-fs-watch"]
 # Decoding script values into host records via serde_json (`Data::decode`, `Data::to_json`, `Data::from_json`).
 serde = ["runtime", "dep:serde", "dep:serde_json", "rune?/json"]
 
@@ -41,7 +41,7 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-notify = { version = "8.2", optional = true }
+rune-fs-watch = { workspace = true, optional = true }
 
 [lints]
 workspace = true

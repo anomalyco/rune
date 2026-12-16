@@ -64,6 +64,41 @@ enum Backend {
     Poll(PollWatcher),
 }
 
+/// Configuration options for [`Watcher`] and [`PollWatcher`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WatchConfig {
+    follow_symlinks: bool,
+}
+
+impl WatchConfig {
+    /// Creates a default configuration (`follow_symlinks = false`).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            follow_symlinks: false,
+        }
+    }
+
+    /// Controls whether recursive watches descend into symlinked directories with cycle detection.
+    ///
+    /// Applies to Linux `inotify` and [`PollWatcher`] backends; Windows `ReadDirectoryChangesW`
+    /// does not traverse directory symlinks. Defaults to `false`.
+    #[inline]
+    #[must_use]
+    pub const fn follow_symlinks(mut self, yes: bool) -> Self {
+        self.follow_symlinks = yes;
+        self
+    }
+
+    /// Returns `true` when recursive watches follow symlinked directories.
+    #[inline]
+    #[must_use]
+    pub const fn follows_symlinks(self) -> bool {
+        self.follow_symlinks
+    }
+}
+
 /// Cross-platform filesystem watcher using the native OS backend when available and falling back
 /// to [`PollWatcher`] elsewhere.
 ///
@@ -92,7 +127,15 @@ impl Watcher {
     where
         F: FnMut(Result<WatchEvent>) + Send + 'static,
     {
-        Self::new_inner(Box::new(handler))
+        Self::with_config(handler, WatchConfig::default())
+    }
+
+    /// Creates a watcher backed by the platform's preferred backend with explicit [`WatchConfig`].
+    pub fn with_config<F>(handler: F, config: WatchConfig) -> Result<Self>
+    where
+        F: FnMut(Result<WatchEvent>) + Send + 'static,
+    {
+        Self::new_inner(Box::new(handler), config)
     }
 
     /// Creates a watcher backed explicitly by [`PollWatcher`] scanning every `interval` (clamped
@@ -101,31 +144,50 @@ impl Watcher {
     where
         F: FnMut(Result<WatchEvent>) + Send + 'static,
     {
-        Self::new_polling_inner(Box::new(handler), interval)
+        Self::new_polling_inner(Box::new(handler), interval, false)
     }
 
-    fn new_inner(handler: EventCallback) -> Result<Self> {
+    /// Returns `true` when backed by a native OS event watcher (`inotify` on Linux or
+    /// `ReadDirectoryChangesW` on Windows) rather than [`PollWatcher`].
+    #[inline]
+    #[must_use]
+    pub fn is_event_driven(&self) -> bool {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::Linux(_) => true,
+            #[cfg(target_os = "windows")]
+            Backend::Win32(_) => true,
+            Backend::Poll(_) => false,
+        }
+    }
+
+    fn new_inner(handler: EventCallback, config: WatchConfig) -> Result<Self> {
         #[cfg(target_os = "linux")]
         {
             Ok(Self {
-                backend: Backend::Linux(linux::LinuxWatcher::new(handler)?),
+                backend: Backend::Linux(linux::LinuxWatcher::new(handler, config.follow_symlinks)?),
             })
         }
         #[cfg(target_os = "windows")]
         {
+            let _ = config;
             Ok(Self {
                 backend: Backend::Win32(win32::Win32Watcher::new(handler)),
             })
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
-            Self::new_polling_inner(handler, DEFAULT_POLL_INTERVAL)
+            Self::new_polling_inner(handler, DEFAULT_POLL_INTERVAL, config.follow_symlinks)
         }
     }
 
-    fn new_polling_inner(handler: EventCallback, interval: Duration) -> Result<Self> {
+    fn new_polling_inner(
+        handler: EventCallback,
+        interval: Duration,
+        follow_symlinks: bool,
+    ) -> Result<Self> {
         Ok(Self {
-            backend: Backend::Poll(PollWatcher::new_inner(handler, interval)?),
+            backend: Backend::Poll(PollWatcher::new_inner(handler, interval, follow_symlinks)?),
         })
     }
 

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use toml_edit::{DocumentMut, Item};
+use rune_toml::Value;
 
 /// Host target platform category used to select fast-linker flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,31 +165,27 @@ pub fn select_linux_linker_flag(
 /// Returns `true` if a Cargo config TOML document explicitly sets a linker or linker-selecting
 /// rustflag in `[build]` or in a `[target.*]` table matching `active_triple`.
 pub fn has_explicit_linker_in_cargo_config(toml_text: &str, active_triple: &str) -> bool {
-    let Ok(doc) = toml_text.parse::<DocumentMut>() else {
+    let Ok(doc) = rune_toml::parse(toml_text) else {
         return false;
     };
-    if let Some(build) = doc.get("build").and_then(Item::as_table_like)
-        && let Some(flags) = build.get("rustflags")
+    if let Some(flags) = doc.get_path(&["build", "rustflags"])
         && rustflags_item_configures_linker(flags)
     {
         return true;
     }
-    if let Some(targets) = doc.get("target").and_then(Item::as_table_like) {
-        for (spec, item) in targets.iter() {
-            if !cargo_target_spec_matches(spec, active_triple) {
+    if let Some(targets) = doc.get("target").and_then(Value::as_table) {
+        for (spec, item) in targets {
+            if !cargo_target_spec_matches(spec, active_triple) || !item.is_table() {
                 continue;
             }
-            let Some(tbl) = item.as_table_like() else {
-                continue;
-            };
-            if tbl
+            if item
                 .get("linker")
-                .and_then(Item::as_str)
+                .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty())
             {
                 return true;
             }
-            if let Some(flags) = tbl.get("rustflags")
+            if let Some(flags) = item.get("rustflags")
                 && rustflags_item_configures_linker(flags)
             {
                 return true;
@@ -339,14 +335,14 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     parts
 }
 
-fn rustflags_item_configures_linker(item: &Item) -> bool {
+fn rustflags_item_configures_linker(item: &Value) -> bool {
     if let Some(s) = item.as_str() {
         return rustflags_configure_linker(s);
     }
     if let Some(arr) = item.as_array() {
         return arr
             .iter()
-            .filter_map(|v| v.as_str())
+            .filter_map(Value::as_str)
             .any(rustflags_configure_linker);
     }
     false

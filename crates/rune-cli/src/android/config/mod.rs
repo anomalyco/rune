@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{Item, TableLike};
+use rune_toml::Value;
 
 use crate::CliError;
 use crate::android::{AndroidAbi, AndroidBuildArgs, StripMode};
@@ -352,14 +352,8 @@ fn load_cargo_android_metadata(
     })?;
     let doc = parse_toml(&text, manifest_path)?;
     let Some(table) = doc
-        .get("package")
-        .and_then(Item::as_table_like)
-        .and_then(|p| p.get("metadata"))
-        .and_then(Item::as_table_like)
-        .and_then(|m| m.get("rune"))
-        .and_then(Item::as_table_like)
-        .and_then(|r| r.get("android"))
-        .and_then(Item::as_table_like)
+        .get(&["package", "metadata", "rune", "android"])
+        .filter(|v| v.is_table())
     else {
         return Ok(FileAndroidConfig::default());
     };
@@ -384,14 +378,14 @@ pub(super) fn load_rune_toml_android(
     };
 
     let doc = parse_toml(&text, &path)?;
-    let Some(table) = doc.get("android").and_then(Item::as_table_like) else {
+    let Some(table) = doc.get_key("android").filter(|v| v.is_table()) else {
         return Ok(None);
     };
     parse_android_table(table, &path, base_dir).map(Some)
 }
 
 fn parse_android_table(
-    table: &dyn TableLike,
+    table: &Value,
     path: &Path,
     base_dir: &Path,
 ) -> Result<FileAndroidConfig, CliError> {
@@ -602,18 +596,18 @@ fn invalid_field(path: &Path, key: &str, rule: &str) -> CliError {
     error_fmt(format_args!("{}: `{key}` {rule}", path.display()))
 }
 
-fn expect_string(item: &Item, key: &str, path: &Path) -> Result<String, CliError> {
+fn expect_string(item: &Value, key: &str, path: &Path) -> Result<String, CliError> {
     item.as_str()
         .map(ToString::to_string)
         .ok_or_else(|| invalid_field(path, key, "must be a string"))
 }
 
-fn expect_bool(item: &Item, key: &str, path: &Path) -> Result<bool, CliError> {
+fn expect_bool(item: &Value, key: &str, path: &Path) -> Result<bool, CliError> {
     item.as_bool()
         .ok_or_else(|| invalid_field(path, key, "must be a boolean"))
 }
 
-fn expect_positive_u32(item: &Item, key: &str, path: &Path) -> Result<u32, CliError> {
+fn expect_positive_u32(item: &Value, key: &str, path: &Path) -> Result<u32, CliError> {
     let n = item
         .as_integer()
         .ok_or_else(|| invalid_field(path, key, "must be a positive integer"))?;
@@ -623,7 +617,7 @@ fn expect_positive_u32(item: &Item, key: &str, path: &Path) -> Result<u32, CliEr
         .ok_or_else(|| invalid_field(path, key, "must be a positive integer"))
 }
 
-pub(super) fn expect_string_array(item: &Item, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
+pub(super) fn expect_string_array(item: &Value, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
     let arr = item
         .as_array()
         .ok_or_else(|| invalid_field(path, key, "must be an array of strings"))?;

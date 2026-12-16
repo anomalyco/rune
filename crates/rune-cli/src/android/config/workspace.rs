@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use toml_edit::Item;
+use rune_toml::{DocumentMut, Value};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -28,12 +28,7 @@ pub(super) fn resolve_target_manifest(
         .parent()
         .ok_or_else(|| CliError::new("manifest path has no parent directory"))?;
 
-    if let Some(pkg_name) = doc
-        .get("package")
-        .and_then(Item::as_table_like)
-        .and_then(|p| p.get("name"))
-        .and_then(Item::as_str)
-    {
+    if let Some(pkg_name) = doc.get(&["package", "name"]).and_then(Value::as_str) {
         let Some(requested) = cli_package else {
             return Ok(manifest_path.to_path_buf());
         };
@@ -50,7 +45,7 @@ pub(super) fn resolve_target_manifest(
                 ))
             })?;
             let ws_doc = parse_toml(&ws_text, &ws_manifest)?;
-            if ws_doc.get("workspace").is_some() {
+            if ws_doc.get_key("workspace").is_some() {
                 if let Some(found) = find_workspace_member_by_name(&ws_root, &ws_doc, requested)? {
                     return Ok(found);
                 }
@@ -59,7 +54,7 @@ pub(super) fn resolve_target_manifest(
         return Ok(manifest_path.to_path_buf());
     }
 
-    if doc.get("workspace").is_none() {
+    if doc.get_key("workspace").is_none() {
         return Ok(manifest_path.to_path_buf());
     }
 
@@ -104,7 +99,7 @@ pub(super) fn resolve_target_manifest(
 
 fn find_workspace_member_by_name(
     ws_root: &Path,
-    ws_doc: &toml_edit::DocumentMut,
+    ws_doc: &DocumentMut,
     target_pkg: &str,
 ) -> Result<Option<PathBuf>, CliError> {
     let members = collect_workspace_member_packages(ws_root, ws_doc)?;
@@ -116,9 +111,9 @@ fn find_workspace_member_by_name(
 
 fn collect_workspace_member_packages(
     ws_root: &Path,
-    ws_doc: &toml_edit::DocumentMut,
+    ws_doc: &DocumentMut,
 ) -> Result<Vec<(String, PathBuf)>, CliError> {
-    let Some(ws) = ws_doc.get("workspace").and_then(Item::as_table_like) else {
+    let Some(ws) = ws_doc.get_key("workspace").filter(|v| v.is_table()) else {
         return Ok(Vec::new());
     };
     let member_patterns = match ws.get("members") {
@@ -161,15 +156,8 @@ fn collect_workspace_member_packages(
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
-            continue;
-        };
-        if let Some(name) = doc
-            .get("package")
-            .and_then(Item::as_table_like)
-            .and_then(|p| p.get("name"))
-            .and_then(Item::as_str)
-        {
+        let doc = parse_toml(&text, &path)?;
+        if let Some(name) = doc.get(&["package", "name"]).and_then(Value::as_str) {
             out.push((name.to_string(), path));
         }
     }

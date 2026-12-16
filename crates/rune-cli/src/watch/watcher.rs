@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use notify::{RecursiveMode, Watcher};
+use rune_fs_watch::RecursiveMode;
 
 use super::{is_ignored_file, is_skip_dir_name};
 
@@ -167,7 +167,7 @@ pub(super) enum WatchSignal {
 }
 
 struct NotifyState {
-    watcher: Option<notify::RecommendedWatcher>,
+    watcher: Option<rune_fs_watch::RecommendedWatcher>,
     watched_recursive: Vec<PathBuf>,
     watched_non_recursive: Vec<PathBuf>,
     /// Original arguments passed to [`FileWatcher::from_roots`] so `reconcile_watches` can
@@ -224,7 +224,7 @@ impl FileWatcher {
 
         let (tx, rx) = mpsc::channel::<WatchSignal>();
         let watcher_res =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            rune_fs_watch::recommended_watcher(move |event: rune_fs_watch::Result<rune_fs_watch::Event>| {
                 let Ok(event) = event else {
                     tx.send(WatchSignal::FallbackToPoll).ok();
                     return;
@@ -343,18 +343,26 @@ impl FileWatcher {
         self.enter_polling_fallback();
     }
 
-    /// Returns `true` when backed by a healthy OS event watcher rather than the polling fallback.
+    /// Returns `true` when backed by a healthy native OS event watcher (`inotify` on Linux or
+    /// `ReadDirectoryChangesW` on Windows) rather than polling (including macOS, where
+    /// `rune-fs-watch` currently uses its 200 ms poll watcher).
     pub fn is_event_driven(&self) -> bool {
-        let has_backend = match &self.backend {
-            WatchBackend::Notify { .. } => true,
+        if self.fallback_polling.load(Ordering::Acquire) {
+            return false;
+        }
+        match &self.backend {
+            WatchBackend::Notify { state, .. } => state.lock().ok().is_some_and(|g| {
+                g.watcher
+                    .as_ref()
+                    .is_some_and(rune_fs_watch::Watcher::is_event_driven)
+            }),
             #[cfg(test)]
             WatchBackend::TestChannel { .. } => true,
             WatchBackend::Polling => false,
-        };
-        has_backend && !self.fallback_polling.load(Ordering::Acquire)
+        }
     }
 
-    /// Permanently transitions to polling fallback and drops the live `notify` backend handle so
+    /// Permanently transitions to polling fallback and drops the live `rune-fs-watch` backend handle so
     /// its background thread stops pushing events into the channel.
     fn enter_polling_fallback(&self) {
         self.fallback_polling.store(true, Ordering::Release);

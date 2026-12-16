@@ -22,7 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use toml_edit::{DocumentMut, Item};
+use rune_toml::Value;
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -112,22 +112,20 @@ pub fn built_cdylib_path(
 /// Inspects a `Cargo.toml` string and returns the normalized library name if `[lib]` declares
 /// `"cdylib"` in `crate-type`.
 pub fn detect_cdylib_in_manifest_str(toml_text: &str) -> Option<String> {
-    let doc = toml_text.parse::<DocumentMut>().ok()?;
-    let lib = doc.get("lib").and_then(Item::as_table_like)?;
+    let doc = rune_toml::parse(toml_text).ok()?;
+    let lib = doc.get("lib").filter(|v| v.is_table())?;
     let crate_types = lib
         .get("crate-type")
         .or_else(|| lib.get("crate_type"))
-        .and_then(Item::as_array)?;
+        .and_then(Value::as_array)?;
     let has_cdylib = crate_types.iter().any(|val| val.as_str() == Some("cdylib"));
     if !has_cdylib {
         return None;
     }
-    let raw_name = lib.get("name").and_then(Item::as_str).or_else(|| {
-        doc.get("package")
-            .and_then(Item::as_table_like)
-            .and_then(|pkg| pkg.get("name"))
-            .and_then(Item::as_str)
-    })?;
+    let raw_name = lib
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| doc.get_path(&["package", "name"]).and_then(Value::as_str))?;
     let normalized = raw_name.replace('-', "_");
     (!normalized.is_empty()).then_some(normalized)
 }
@@ -135,50 +133,36 @@ pub fn detect_cdylib_in_manifest_str(toml_text: &str) -> Option<String> {
 /// Returns `true` when a `Cargo.toml` string explicitly opts into `cdylib` hot reload via
 /// `[package.metadata.rune] hot = "cdylib"`.
 pub fn has_cdylib_opt_in_in_manifest_str(toml_text: &str) -> bool {
-    let Ok(doc) = toml_text.parse::<DocumentMut>() else {
+    let Ok(doc) = rune_toml::parse(toml_text) else {
         return false;
     };
-    doc.get("package")
-        .and_then(Item::as_table_like)
-        .and_then(|pkg| pkg.get("metadata"))
-        .and_then(Item::as_table_like)
-        .and_then(|meta| meta.get("rune"))
-        .and_then(Item::as_table_like)
-        .and_then(|rune| rune.get("hot"))
-        .and_then(Item::as_str)
+    doc.get_path(&["package", "metadata", "rune", "hot"])
+        .and_then(Value::as_str)
         == Some("cdylib")
 }
 
 /// Returns `true` when a `Cargo.toml` string opts into shared `rune-dylib` linking via
 /// `[package.metadata.rune] shared-dylib = true` (or `shared_dylib = true`).
 pub fn has_shared_dylib_opt_in_in_manifest_str(toml_text: &str) -> bool {
-    let Ok(doc) = toml_text.parse::<DocumentMut>() else {
+    let Ok(doc) = rune_toml::parse(toml_text) else {
         return false;
     };
     let Some(rune) = doc
-        .get("package")
-        .and_then(Item::as_table_like)
-        .and_then(|pkg| pkg.get("metadata"))
-        .and_then(Item::as_table_like)
-        .and_then(|meta| meta.get("rune"))
-        .and_then(Item::as_table_like)
+        .get_path(&["package", "metadata", "rune"])
+        .filter(|v| v.is_table())
     else {
         return false;
     };
     rune.get("shared-dylib")
         .or_else(|| rune.get("shared_dylib"))
-        .and_then(Item::as_bool)
+        .and_then(Value::as_bool)
         == Some(true)
 }
 
 fn read_package_manifest_text(manifest_path: &Path, package: &str) -> Option<String> {
     let text = fs::read_to_string(manifest_path).ok()?;
-    let doc = text.parse::<DocumentMut>().ok()?;
-    let pkg_name = doc
-        .get("package")
-        .and_then(Item::as_table_like)
-        .and_then(|p| p.get("name"))
-        .and_then(Item::as_str);
+    let doc = rune_toml::parse(&text).ok()?;
+    let pkg_name = doc.get_path(&["package", "name"]).and_then(Value::as_str);
     if pkg_name == Some(package) {
         return Some(text);
     }
@@ -187,24 +171,20 @@ fn read_package_manifest_text(manifest_path: &Path, package: &str) -> Option<Str
     let crate_dir = manifest_path.parent()?;
     let ws_root = crate::config::find_workspace_root(crate_dir).ok()?;
     let ws_text = fs::read_to_string(ws_root.join("Cargo.toml")).ok()?;
-    let ws_doc = ws_text.parse::<DocumentMut>().ok()?;
+    let ws_doc = rune_toml::parse(&ws_text).ok()?;
     let members = ws_doc
-        .get("workspace")
-        .and_then(Item::as_table_like)
-        .and_then(|w| w.get("members"))
-        .and_then(Item::as_array)?;
-    for member in members.iter().filter_map(|v| v.as_str()) {
+        .get_path(&["workspace", "members"])
+        .and_then(Value::as_array)?;
+    for member in members.iter().filter_map(Value::as_str) {
         if member.contains('*') {
             continue;
         }
         let candidate = ws_root.join(member).join("Cargo.toml");
         if let Ok(member_text) = fs::read_to_string(&candidate)
-            && let Ok(member_doc) = member_text.parse::<DocumentMut>()
+            && let Ok(member_doc) = rune_toml::parse(&member_text)
             && member_doc
-                .get("package")
-                .and_then(Item::as_table_like)
-                .and_then(|p| p.get("name"))
-                .and_then(Item::as_str)
+                .get_path(&["package", "name"])
+                .and_then(Value::as_str)
                 == Some(package)
         {
             return Some(member_text);

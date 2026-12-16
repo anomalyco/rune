@@ -450,8 +450,50 @@ fn poll_watcher_create_modify_delete_and_shutdown() {
         ev.kind == EventKind::Remove && has_file_name(ev, "item.txt")
     });
 
+    assert!(!watcher.is_event_driven());
+
     let drop_start = monotonic_now();
     drop(watcher);
     assert!(drop_start.elapsed() < Duration::from_secs(2));
     assert_disconnected(&rx, Duration::from_millis(500));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_follow_symlinks_watches_linked_dir_and_skips_cycles() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("linux-follow-symlinks");
+    let root = tmp.path().join("root");
+    let shared = tmp.path().join("shared");
+    let added = tmp.path().join("added");
+    fs::create_dir_all(&root).expect("mkdir root");
+    fs::create_dir_all(&shared).expect("mkdir shared");
+    fs::create_dir_all(&added).expect("mkdir added");
+    symlink(&shared, root.join("shared")).expect("symlink shared");
+    symlink(&root, shared.join("cycle")).expect("symlink cycle");
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::with_config(
+        move |event| {
+            tx.send(event).ok();
+        },
+        rune_fs_watch::WatchConfig::new().follow_symlinks(true),
+    )
+    .expect("create watcher");
+    assert!(watcher.is_event_driven());
+    watcher
+        .watch(&root, RecursiveMode::Recursive)
+        .expect("watch root with symlink cycle");
+
+    fs::write(shared.join("hello.ts"), "export const x = 1;\n").expect("write hello.ts");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        has_file_name(ev, "hello.ts")
+    });
+
+    symlink(&added, root.join("added")).expect("symlink added");
+    fs::write(added.join("later.ts"), "export const y = 2;\n").expect("write later.ts");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        has_file_name(ev, "later.ts")
+    });
 }
