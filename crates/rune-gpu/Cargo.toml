@@ -10,11 +10,10 @@ default = ["metal-backend", "metal-wgsl-compiler", "wgsl-compiler"]
 # macOS and iOS: Rune's direct native Metal backend.
 metal-backend = [
     "dep:libc",
-    "dep:objc2-core-foundation",
-    "dep:objc2-core-graphics",
-    "dep:objc2-foundation",
-    "dep:objc2-metal",
-    "dep:objc2-quartz-core",
+    "rune-objc/core-graphics",
+    "rune-objc/foundation",
+    "rune-objc/metal",
+    "rune-objc/quartz-core",
 ]
 # macOS and iOS: enable runtime WGSL->MSL translation via `rune_gpu::wgsl` for custom shaders.
 # Off (with `metal-backend` on), Apple builds serve built-in shaders solely from precompiled `.metallib` archives.
@@ -64,12 +63,7 @@ web-sys = { workspace = true, features = [
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 libc = { workspace = true, optional = true }
-objc2 = { workspace = true }
-objc2-core-foundation = { workspace = true, optional = true, features = ["std", "CFCGTypes", "CFString", "objc2"] }
-objc2-core-graphics = { workspace = true, optional = true, features = ["std", "CGColorSpace"] }
-objc2-foundation = { workspace = true, optional = true, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSKeyValueObserving", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSString", "NSThread", "NSURL", "NSValue", "objc2-core-foundation"] }
-objc2-metal = { workspace = true, optional = true, features = ["std", "MTLArgument", "MTLBinaryArchive", "MTLBlitCommandEncoder", "MTLBlitPass", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLCounters", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLEvent", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor"] }
-objc2-quartz-core = { version = "0.3.2", optional = true, default-features = false, features = ["std", "bitflags", "CAEDRMetadata", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
+rune-objc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rune-win32 = { workspace = true }
@@ -82,10 +76,6 @@ libc = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rune-staging = { workspace = true }
-
-# `CFString`'s `Display`, which a surface test reads a color space's name with.
-[target.'cfg(target_vendor = "apple")'.dev-dependencies]
-objc2-core-foundation = { workspace = true, features = ["std", "CFString"] }
 
 [lints]
 workspace = true

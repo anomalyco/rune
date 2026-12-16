@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use super::submit::TextureUses;
 
-use objc2_metal::{MTLSamplerState, MTLTexture};
+use rune_objc::metal::{MTLSamplerState, MTLTexture};
 
 use super::shader::{
     BindExternalTextureTarget, BindSamplerTarget, BindTarget, EntryPointResources, ResourceBinding,
@@ -97,7 +97,7 @@ pub(crate) struct GroupRaw {
     /// Samplers referenced via `gpuResourceID()` inside Tier 2 argument buffers (not `MTLResource`,
     /// so not passed to `useResource:`, but retained until GPU execution completes).
     #[allow(dead_code, reason = "held to keep samplers referenced via gpuResourceID alive")]
-    pub(super) retained_samplers: Vec<Obj<dyn MTLSamplerState>>,
+    pub(super) retained_samplers: Vec<Obj<MTLSamplerState>>,
     /// In-flight usage counters of shared textures bound by this group.
     pub(super) texture_uses: Vec<Arc<TextureUses>>,
     /// Lazy-initialized texture views (Private render targets and uninitialized Shared textures)
@@ -113,8 +113,8 @@ pub(crate) struct GroupRaw {
 #[derive(Debug, Default)]
 pub(super) struct StageBinds {
     pub(super) buffers: Vec<BufferBind>,
-    pub(super) textures: Vec<(u8, Obj<dyn MTLTexture>)>,
-    pub(super) samplers: Vec<(u8, Obj<dyn MTLSamplerState>)>,
+    pub(super) textures: Vec<(u8, Obj<MTLTexture>)>,
+    pub(super) samplers: Vec<(u8, Obj<MTLSamplerState>)>,
 }
 
 #[derive(Debug)]

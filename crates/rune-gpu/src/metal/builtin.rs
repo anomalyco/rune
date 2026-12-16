@@ -26,8 +26,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use objc2::rc::autoreleasepool;
-use objc2_metal::MTLLibrary;
+use rune_objc::autoreleasepool;
+use rune_objc::metal::MTLLibrary;
 use rune_core::sync::RwLock;
 
 use crate::BuiltinMetalFunction;
@@ -323,7 +323,7 @@ fn lookup_entry(key: &str) -> Option<(usize, &'static [u8], BuiltinMetalFunction
 /// while this thread was loading, so lean Metal-only builds do not fall back to an absent WGSL
 /// compiler on a transient rest/park race. Returns `None` immediately on permanent `Failed` or
 /// `disable_all()`.
-fn load_or_get(shared: &Shared, slot: usize, bytes: &'static [u8]) -> Option<Obj<dyn MTLLibrary>> {
+fn load_or_get(shared: &Shared, slot: usize, bytes: &'static [u8]) -> Option<Obj<MTLLibrary>> {
     const MAX_GENERATION_RETRIES: usize = 4;
     for _ in 0..MAX_GENERATION_RETRIES {
         let load_gen = {
@@ -356,7 +356,7 @@ fn load_or_get(shared: &Shared, slot: usize, bytes: &'static [u8]) -> Option<Obj
             (outcome, retry_cold)
         };
         if let Some(extra) = outcome.drop_outside_lock {
-            autoreleasepool(|_| drop(extra));
+            autoreleasepool(|| drop(extra));
         }
         if outcome.library.is_some() || !retry_cold {
             return outcome.library;
@@ -376,7 +376,7 @@ pub(super) fn drop_library(shared: &Shared) -> bool {
     };
     let released = !dropped.is_empty();
     if released {
-        autoreleasepool(|_| drop(dropped));
+        autoreleasepool(|| drop(dropped));
     }
     released
 }
@@ -389,7 +389,7 @@ pub(super) fn disable_library(shared: &Shared) {
         state.disable_all()
     };
     if !dropped.is_empty() {
-        autoreleasepool(|_| drop(dropped));
+        autoreleasepool(|| drop(dropped));
     }
 }
 

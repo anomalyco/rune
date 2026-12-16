@@ -217,7 +217,7 @@ impl NativeViewsInner {
                 return false;
             };
             self.view = Some(view);
-            self.metal = crate::gpu::with_layer(surface, objc2::Message::retain);
+            self.metal = crate::platform::macos::with_objc_layer(surface, objc2::Message::retain);
             self.active = true;
             self.static_frames = 0;
             if let Some(on) = self.update_flag(|f| f.native_views(true)) {

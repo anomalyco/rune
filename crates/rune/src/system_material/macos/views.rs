@@ -141,5 +141,5 @@ pub(super) fn retain_content_view(window: &winit::window::Window) -> Option<Reta
 
 /// The surface's CAMetalLayer, when it is one on Metal.
 pub(super) fn metal_layer(surface: &rune_gpu::Surface<'_>) -> Option<Retained<AnyObject>> {
-    crate::gpu::with_layer(surface, objc2::Message::retain)
+    crate::platform::macos::with_objc_layer(surface, objc2::Message::retain)
 }

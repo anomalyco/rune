@@ -629,7 +629,7 @@ pub(crate) mod metal {
             // SAFETY: the layer is only retained and has its class swapped for a subclass of its
             // class without state; wgpu keeps using it as a CAMetalLayer.
             // Under wgpu's lock until the class is swapped, so wgpu doesn't use the layer in between.
-            crate::gpu::with_layer(surface, |layer| Self::hook(layer.retain(), log))?
+            crate::platform::macos::with_objc_layer(surface, |layer| Self::hook(layer.retain(), log))?
         }
 
         fn hook(layer: Retained<AnyObject>, log: Arc<Log>) -> Option<Self> {

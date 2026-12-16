@@ -4,16 +4,13 @@
 #![allow(unsafe_code)]
 
 use std::ops::Range;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
 #[cfg(debug_assertions)]
-use objc2_foundation::NSString;
-use objc2::runtime::ProtocolObject;
-use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBlitOption, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
-    MTLLoadAction, MTLOrigin, MTLRegion, MTLRenderPassDescriptor, MTLSize, MTLStoreAction, MTLTexture,
-    MTLTextureUsage,
+use rune_objc::NSString;
+use rune_objc::metal::{
+    MTLBlitOption, MTLClearColor, MTLCommandBuffer, MTLLoadAction, MTLOrigin, MTLRegion,
+    MTLRenderPassDescriptor, MTLSize, MTLStoreAction, MTLTextureUsage,
 };
 use rune_core::sync::Mutex;
 
@@ -32,7 +29,7 @@ use super::resource::{MetalTexture, TextureRaw};
 /// Returns `false` when Metal returned `nil` for the render command encoder.
 pub(super) fn clear_subresource_aspect(
     shared: &Shared,
-    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    cb: &MTLCommandBuffer,
     texture: &TextureRaw,
     mip: u32,
     layer: u32,
@@ -42,44 +39,44 @@ pub(super) fn clear_subresource_aspect(
     let d = MTLRenderPassDescriptor::new();
     if texture.format.is_depth_stencil_format() {
         if aspect.includes_depth() && texture.format.has_depth_aspect() {
-            let depth = d.depthAttachment();
-            depth.setTexture(Some(raw));
-            depth.setLevel(mip as usize);
-            depth.setSlice(layer as usize);
-            depth.setLoadAction(MTLLoadAction::Clear);
-            depth.setClearDepth(0.0);
-            depth.setStoreAction(MTLStoreAction::Store);
+            let depth = d.depth_attachment();
+            depth.set_texture(Some(raw));
+            depth.set_level(mip as usize);
+            depth.set_slice(layer as usize);
+            depth.set_load_action(MTLLoadAction::Clear);
+            depth.set_clear_depth(0.0);
+            depth.set_store_action(MTLStoreAction::Store);
         }
         if aspect.includes_stencil() && texture.format.has_stencil_aspect() {
-            let stencil = d.stencilAttachment();
-            stencil.setTexture(Some(raw));
-            stencil.setLevel(mip as usize);
-            stencil.setSlice(layer as usize);
-            stencil.setLoadAction(MTLLoadAction::Clear);
-            stencil.setClearStencil(0);
-            stencil.setStoreAction(MTLStoreAction::Store);
+            let stencil = d.stencil_attachment();
+            stencil.set_texture(Some(raw));
+            stencil.set_level(mip as usize);
+            stencil.set_slice(layer as usize);
+            stencil.set_load_action(MTLLoadAction::Clear);
+            stencil.set_clear_stencil(0);
+            stencil.set_store_action(MTLStoreAction::Store);
         }
     } else {
         // SAFETY: color attachment 0 always exists on a newly created render pass descriptor.
-        let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
-        color.setTexture(Some(raw));
-        color.setLevel(mip as usize);
-        color.setSlice(layer as usize);
-        color.setLoadAction(MTLLoadAction::Clear);
-        color.setClearColor(MTLClearColor {
+        let color = unsafe { d.color_attachments().object_at_indexed_subscript(0) };
+        color.set_texture(Some(raw));
+        color.set_level(mip as usize);
+        color.set_slice(layer as usize);
+        color.set_load_action(MTLLoadAction::Clear);
+        color.set_clear_color(MTLClearColor {
             red: 0.0,
             green: 0.0,
             blue: 0.0,
             alpha: 0.0,
         });
-        color.setStoreAction(MTLStoreAction::Store);
+        color.set_store_action(MTLStoreAction::Store);
     }
     let Some(pass) = shared.clear_encoder(cb, &d) else {
         return false;
     };
     #[cfg(debug_assertions)]
-    pass.setLabel(Some(&NSString::from_str("rune metal clear")));
-    pass.endEncoding();
+    pass.set_label(Some(&NSString::from_str("rune metal clear")));
+    pass.end_encoding();
     true
 }
 
@@ -428,7 +425,7 @@ pub(super) fn encode_clear_texture_direct(
                                 // `buffer_copy_layout` guarantees each strip reads at most `ZEROS`
                                 // bytes from `zeros.0`.
                                 unsafe {
-                                    blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                                    blit.copy_from_buffer_to_texture_with_options(
                                         &zeros.0,
                                         0,
                                         layout.bytes_per_row,
@@ -535,7 +532,7 @@ pub(super) fn encode_generate_mipmaps(
             return;
         }
         let Some(blit) = rec.blit("generate_mipmaps") else { return };
-        blit.generateMipmapsForTexture(raw);
+        blit.generate_mipmaps_for_texture(raw);
         mark_range_initialized(rec, &tex, &(1..tex.mips), &(0..tex.layers));
         rec.drawable |= tex.drawable;
         if let Some(uses) = &tex.uses {
@@ -551,8 +548,8 @@ pub(super) fn encode_generate_mipmaps(
 /// tail rows `rows..dst.height` without `COPY_SRC` or an `MTLBlitCommandEncoder` (#3806, #6107).
 pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows: u32) -> bool {
     let (Some(src_raw), Some(dst_raw)) = (&src.raw, &dst.raw) else { return false };
-    let src_mtl = src_raw.pixelFormat();
-    let dst_mtl = dst_raw.pixelFormat();
+    let src_mtl = src_raw.pixel_format();
+    let dst_mtl = dst_raw.pixel_format();
     if !src.is_shared()
         || !dst.is_shared()
         || src.dimension != crate::types::TextureDimension::D2
@@ -593,11 +590,7 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
         .as_ref()
         .is_some_and(|l| !l.uninit_in(SubresourceRange::single(0, 0)).is_empty());
     let copy_and_zero_tail = || {
-        let zero_ptr = || {
-            NonNull::new(zero_page().as_ptr().cast_mut())
-                .expect("zero page pointer is non-null")
-                .cast::<core::ffi::c_void>()
-        };
+        let zero_ptr = || zero_page().as_ptr().cast::<core::ffi::c_void>();
         let zero_strip = ZEROS / row_bytes;
         debug_assert!(zero_strip >= 1 && zero_strip * row_bytes <= ZEROS);
         if src_uninit {
@@ -610,7 +603,7 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
                 };
                 // SAFETY: `region` is within mip 0 and `h * row_bytes <= zero_strip * row_bytes <= ZEROS`.
                 unsafe {
-                    dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    dst_raw.replace_region(
                         region, 0, 0, zero_ptr, row_bytes, 0,
                     );
                 }
@@ -619,9 +612,8 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
         }
         let strip_rows = (ZEROS / row_bytes).clamp(1, 64).min(copy_h);
         let mut scratch = vec![0u8; row_bytes * strip_rows];
-        let buf_ptr = NonNull::new(scratch.as_mut_ptr())
-            .expect("non-empty Vec pointer is non-null")
-            .cast::<core::ffi::c_void>();
+        let buf_mut = scratch.as_mut_ptr().cast::<core::ffi::c_void>();
+        let buf_const = buf_mut.cast_const();
         for y in (0..copy_h).step_by(strip_rows) {
             let h = strip_rows.min(copy_h - y);
             let region = MTLRegion {
@@ -631,12 +623,8 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
             // SAFETY: both `src_raw` and `dst_raw` are idle `Shared` 2D textures matching
             // `row_bytes * h <= scratch.len()`, and `region` is bounded by both extents.
             unsafe {
-                src_raw.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
-                    buf_ptr, row_bytes, 0, region, 0, 0,
-                );
-                dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                    region, 0, 0, buf_ptr, row_bytes, 0,
-                );
+                src_raw.get_bytes(buf_mut, row_bytes, 0, region, 0, 0);
+                dst_raw.replace_region(region, 0, 0, buf_const, row_bytes, 0);
             }
         }
         if copy_h < dst_h {
@@ -649,7 +637,7 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
                 };
                 // SAFETY: `region` is within mip 0 tail rows and `h * row_bytes <= zero_strip * row_bytes <= ZEROS`.
                 unsafe {
-                    dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    dst_raw.replace_region(
                         region, 0, 0, zero_ptr, row_bytes, 0,
                     );
                 }
@@ -705,9 +693,8 @@ pub(super) fn copy_shared_texture_rect(
     if row_bytes == 0 || row_bytes > ZEROS { return false; }
     let strip_rows = (ZEROS / row_bytes).clamp(1, 64).min(uh);
     let mut scratch = vec![0u8; row_bytes * strip_rows];
-    let buf_ptr = NonNull::new(scratch.as_mut_ptr())
-        .expect("non-empty Vec pointer is non-null")
-        .cast::<core::ffi::c_void>();
+    let buf_mut = scratch.as_mut_ptr().cast::<core::ffi::c_void>();
+    let buf_const = buf_mut.cast_const();
     for dy in (0..uh).step_by(strip_rows) {
         let h = strip_rows.min(uh - dy);
         let region = MTLRegion {
@@ -717,12 +704,8 @@ pub(super) fn copy_shared_texture_rect(
         // SAFETY: `src_raw` is GPU-read-only Shared memory, `dst_raw` is idle Shared memory,
         // `region` is in bounds of both mip-0 extents, and `h * row_bytes <= scratch.len()`.
         unsafe {
-            src_raw.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
-                buf_ptr, row_bytes, 0, region, 0, 0,
-            );
-            dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                region, 0, 0, buf_ptr, row_bytes, 0,
-            );
+            src_raw.get_bytes(buf_mut, row_bytes, 0, region, 0, 0);
+            dst_raw.replace_region(region, 0, 0, buf_const, row_bytes, 0);
         }
     }
     true

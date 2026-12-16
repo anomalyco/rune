@@ -7,10 +7,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use objc2::rc::Retained;
-use objc2_metal::{
-    MTLCommandEncoder, MTLCullMode, MTLDepthClipMode, MTLIndexType, MTLRenderCommandEncoder,
-    MTLTriangleFillMode, MTLWinding,
+use rune_objc::Retained;
+use rune_objc::metal::{
+    MTLCullMode, MTLDepthClipMode, MTLIndexType, MTLRenderCommandEncoder, MTLTriangleFillMode,
+    MTLWinding,
 };
 use rune_core::sync::Mutex;
 
@@ -146,7 +146,7 @@ impl PassBindState {
 pub(crate) struct MetalPass {
     rec: Arc<Mutex<Rec>>,
     /// `None` when any attachment/query set was invalid or Metal returned `nil` for the encoder.
-    pub(super) raw: Option<Obj<dyn MTLRenderCommandEncoder>>,
+    pub(super) raw: Option<Obj<MTLRenderCommandEncoder>>,
     context: PassContext,
     compact_xr: CompactColorTargets,
     keep: Keep,
@@ -183,7 +183,7 @@ impl MetalPass {
 
     fn new(
         rec: Arc<Mutex<Rec>>,
-        raw: Option<Obj<dyn MTLRenderCommandEncoder>>,
+        raw: Option<Obj<MTLRenderCommandEncoder>>,
         context: PassContext,
         compact_xr: CompactColorTargets,
         keep: Keep,
@@ -209,7 +209,7 @@ impl MetalPass {
                 true
             } else {
                 if self.raster.depth_clip != MTLDepthClipMode::Clip {
-                    enc.setDepthClipMode(MTLDepthClipMode::Clip);
+                    enc.set_depth_clip_mode(MTLDepthClipMode::Clip);
                     #[cfg(test)]
                     note_raster_set();
                     self.raster.depth_clip = MTLDepthClipMode::Clip;
@@ -241,7 +241,7 @@ impl MetalPass {
     fn invalidate(&mut self) {
         if let Some(raw) = self.raw.take() {
             let _active = query::disable_active_occlusion(&raw, self.occlusion.as_deref_mut());
-            raw.endEncoding();
+            raw.end_encoding();
         }
         self.pipeline = None;
     }
@@ -260,7 +260,7 @@ impl MetalPass {
             if Arc::ptr_eq(&bound.raw, &raw) && (self.bind_state.vertex_clobbered & bit) == 0 { continue }
             let metal_slot = vertex_slot(slot as u32);
             // SAFETY: as in `set_vertex_buffer`.
-            unsafe { enc.setVertexBuffer_offset_atIndex(Some(&raw.raw), bound.offset as usize, metal_slot) };
+            unsafe { enc.set_vertex_buffer(Some(&raw.raw), bound.offset as usize, metal_slot) };
             #[cfg(test)]
             note_vertex_bind();
             self.bind_state.slots[0].invalidate_buffer(metal_slot);
@@ -303,17 +303,17 @@ impl MetalPass {
     }
 }
 
-fn try_reset_depth_stencil(rec: &Mutex<Rec>, enc: &Obj<dyn MTLRenderCommandEncoder>) -> bool {
+fn try_reset_depth_stencil(rec: &Mutex<Rec>, enc: &Obj<MTLRenderCommandEncoder>) -> bool {
     let shared = rec.lock().shared_arc();
     let Some(ds) = shared.default_depth_stencil() else { return false };
-    enc.setDepthStencilState(Some(ds));
-    enc.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
+    enc.set_depth_stencil_state(Some(ds));
+    enc.set_depth_bias(0.0, 0.0, 0.0);
     true
 }
 
 fn apply(
     rec: &Mutex<Rec>,
-    raw: &Obj<dyn MTLRenderCommandEncoder>,
+    raw: &Obj<MTLRenderCommandEncoder>,
     bound: &mut BoundGroup,
     store_cache: &mut StoreCache,
     bases: &[Counts; 3],
@@ -351,9 +351,9 @@ fn apply(
                 let addr = Retained::as_ptr(texture).cast::<()>().addr();
                 if stage_slots.bind_texture(at, addr) {
                     if s == 0 {
-                        raw.setVertexTexture_atIndex(Some(texture), at);
+                        raw.set_vertex_texture(Some(texture), at);
                     } else {
-                        raw.setFragmentTexture_atIndex(Some(texture), at);
+                        raw.set_fragment_texture(Some(texture), at);
                     }
                     #[cfg(test)]
                     note_slot_bind();
@@ -364,9 +364,9 @@ fn apply(
                 let addr = Retained::as_ptr(sampler).cast::<()>().addr();
                 if stage_slots.bind_sampler(at, addr) {
                     if s == 0 {
-                        raw.setVertexSamplerState_atIndex(Some(sampler), at);
+                        raw.set_vertex_sampler_state(Some(sampler), at);
                     } else {
-                        raw.setFragmentSamplerState_atIndex(Some(sampler), at);
+                        raw.set_fragment_sampler_state(Some(sampler), at);
                     }
                     #[cfg(test)]
                     note_slot_bind();
@@ -384,7 +384,7 @@ impl Drop for MetalPass {
         let had_raw = self.raw.is_some();
         let unclosed = self.raw.as_deref().and_then(|raw| {
             let active = query::disable_active_occlusion(raw, self.occlusion.as_deref_mut());
-            raw.endEncoding();
+            raw.end_encoding();
             active
         });
         let shared = {
@@ -428,10 +428,10 @@ impl MetalPass {
         }
         let Some(enc) = self.raw.as_ref() else { return };
         if let Some((ds, bias)) = &next.depth_stencil {
-            enc.setDepthStencilState(Some(ds));
-            enc.setDepthBias_slopeScale_clamp(bias.constant as f32, bias.slope_scale, bias.clamp);
+            enc.set_depth_stencil_state(Some(ds));
+            enc.set_depth_bias(bias.constant as f32, bias.slope_scale, bias.clamp);
         }
-        enc.setRenderPipelineState(&state);
+        enc.set_render_pipeline_state(&state);
         let diff = self.raster.transition(RasterState {
             cull: next.cull,
             winding: next.winding,
@@ -439,22 +439,22 @@ impl MetalPass {
             depth_clip: next.depth_clip,
         });
         if let Some(cull) = diff.cull {
-            enc.setCullMode(cull);
+            enc.set_cull_mode(cull);
             #[cfg(test)]
             note_raster_set();
         }
         if let Some(winding) = diff.winding {
-            enc.setFrontFacingWinding(winding);
+            enc.set_front_facing_winding(winding);
             #[cfg(test)]
             note_raster_set();
         }
         if let Some(fill) = diff.fill {
-            enc.setTriangleFillMode(fill);
+            enc.set_triangle_fill_mode(fill);
             #[cfg(test)]
             note_raster_set();
         }
         if let Some(depth_clip) = diff.depth_clip {
-            enc.setDepthClipMode(depth_clip);
+            enc.set_depth_clip_mode(depth_clip);
             #[cfg(test)]
             note_raster_set();
         }
@@ -493,7 +493,7 @@ impl MetalPass {
             self.vertex_invalid &= !bit;
             if self.vertex[slot_idx].is_none() && (self.bind_state.vertex_clobbered & bit) == 0 { return }
             // SAFETY: the slot is one the pipeline's vertex descriptor reads.
-            unsafe { enc.setVertexBuffer_offset_atIndex(None, offset as usize, metal_slot) };
+            unsafe { enc.set_vertex_buffer(None, offset as usize, metal_slot) };
             #[cfg(test)]
             note_vertex_bind();
             self.bind_state.slots[0].invalidate_buffer(metal_slot);
@@ -519,7 +519,7 @@ impl MetalPass {
             && Arc::ptr_eq(&bound.raw, &raw) && bound.offset == offset
         { return }
         // SAFETY: the slot is one the pipeline's vertex descriptor reads; the buffer stays alive in keep.
-        unsafe { enc.setVertexBuffer_offset_atIndex(Some(&raw.raw), offset as usize, metal_slot) };
+        unsafe { enc.set_vertex_buffer(Some(&raw.raw), offset as usize, metal_slot) };
         #[cfg(test)]
         note_vertex_bind();
         self.bind_state.slots[0].invalidate_buffer(metal_slot);
@@ -538,7 +538,7 @@ impl MetalPass {
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return };
         // SAFETY: wgpu validated the draw against the bound pipeline and buffers.
         unsafe {
-            enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+            enc.draw_primitives(
                 pipeline.primitive, vertices.start as usize, vertices.len(), instances.len(), instances.start as usize,
             )
         }
@@ -549,7 +549,7 @@ impl MetalPass {
         let (Some(enc), Some(pipeline), Some((_, buffer, offset, kind, stride))) = (&self.raw, &self.pipeline, &self.index) else { return };
         // SAFETY: wgpu validated the draw against the bound pipeline and buffers.
         unsafe {
-            enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+            enc.draw_indexed_primitives(
                 pipeline.primitive, indices.len(), *kind, &buffer.raw, (offset + u64::from(indices.start) * stride) as usize,
                 instances.len(), base_vertex as isize, instances.start as usize,
             )

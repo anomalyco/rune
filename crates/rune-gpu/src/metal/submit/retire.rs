@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use objc2_metal::{MTLCommandBuffer, MTLSharedEvent};
 use super::BufferMapCallback;
+use rune_objc::metal::MTLCommandBuffer;
 
 use super::super::{Obj, Shared};
 use super::{Callback, Keep, Pending, SPARE_KEEPS, State, TextureUses, completed, failed};
@@ -166,7 +166,7 @@ impl Shared {
         let signaled = if check_unsignaled {
             u64::MAX
         } else {
-            self.event.signaledValue()
+            self.event.signaled_value()
         };
         let mut emptied: Option<Keep> = None;
         let done = loop {
@@ -309,8 +309,8 @@ impl Shared {
                 });
             }
             let ms = u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1);
-            if self.event.signaledValue() < target
-                && !self.event.waitUntilSignaledValue_timeoutMS(target, ms)
+            if self.event.signaled_value() < target
+                && !self.event.wait_until_signaled_value(target, ms)
             {
                 return Err(crate::types::PollError::Timeout);
             }
@@ -346,7 +346,7 @@ impl Shared {
             let Some(cb) = cb else {
                 break;
             };
-            cb.waitUntilCompleted();
+            cb.wait_until_completed();
         }
     }
 
@@ -359,7 +359,7 @@ impl Shared {
     }
 
     /// Pending command buffers waiting for completion, for tests.
-    pub(in super::super) fn pending_cbs(&self) -> Vec<(u64, Obj<dyn MTLCommandBuffer>)> {
+    pub(in super::super) fn pending_cbs(&self) -> Vec<(u64, Obj<MTLCommandBuffer>)> {
         self.lock()
             .retire
             .iter()

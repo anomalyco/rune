@@ -19,13 +19,10 @@ use std::ffi::{c_int, c_ulong, c_void};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_foundation::{NSError, NSString};
 #[cfg(feature = "metal-wgsl-compiler")]
-use objc2_metal::{MTLCompileOptions, MTLDevice};
-use objc2_metal::{MTLFunction, MTLLibrary};
+use rune_objc::metal::MTLCompileOptions;
+use rune_objc::metal::{MTLFunction, MTLLibrary};
+use rune_objc::{AnyObject, NSString};
 
 use super::layout::LayoutRaw;
 use super::{Obj, Shared, builtin, send_sync};
@@ -173,7 +170,7 @@ pub(super) fn missing_wgsl_compiler_error(label: &str) -> String {
 pub(crate) enum ShaderModule {
     Naga(Box<Ir>),
     /// A precompiled library, or why Metal refused it, and its entry points' workgroup sizes.
-    Library { library: Result<Obj<dyn MTLLibrary>, String>, entries: Vec<(String, [u32; 3])> },
+    Library { library: Result<Obj<MTLLibrary>, String>, entries: Vec<(String, [u32; 3])> },
 }
 send_sync!(ShaderModule);
 
@@ -223,7 +220,7 @@ const _: () = {
 /// An entry point compiled for one pipeline, and the `(binding, array_index)` storage entries
 /// whose byte sizes it reads from the sizes buffer, in the order it reads them.
 pub(super) struct Compiled {
-    pub(super) function: Obj<dyn MTLFunction>,
+    pub(super) function: Obj<MTLFunction>,
     pub(super) sized: Vec<(ResourceBinding, u32)>,
     /// Threads per workgroup, for a compute entry point.
     pub(super) workgroup: [u32; 3],
@@ -433,8 +430,15 @@ impl ShaderModule {
         match self {
             ShaderModule::Naga(ir) => ir.ready(),
             ShaderModule::Library { library: Ok(library), entries } => {
-                let names = library.functionNames();
-                entries.iter().all(|(name, _)| names.iter().any(|n| n.to_string() == *name))
+                let names = library.function_names();
+                entries.iter().all(|(name, _)| {
+                    (0..names.len()).any(|i| {
+                        let Some(ptr) = names.get_raw(i) else { return false };
+                        if ptr.is_null() { return false }
+                        // SAFETY: `MTLLibrary.functionNames` contains toll-free bridged `NSString *`.
+                        unsafe { NSString::read_ptr(ptr.cast()) == *name }
+                    })
+                })
             }
             ShaderModule::Library { library: Err(_), .. } => false,
         }
@@ -505,7 +509,7 @@ unsafe fn library_with_destructor(
     shared: &Shared,
     bytes: &[u8],
     destructor: *const c_void,
-) -> Result<Obj<dyn MTLLibrary>, String> {
+) -> Result<Obj<MTLLibrary>, String> {
     // A slice's pointer is never null, even when it is empty, so emptiness is checked by length.
     if bytes.is_empty() { return Err("an empty metallib".into()) }
     // SAFETY: caller upholds `bytes` and `destructor` lifetime invariants; `dispatch_release`
@@ -513,28 +517,27 @@ unsafe fn library_with_destructor(
     unsafe {
         let data = dispatch_data_create(NonNull::from(bytes).cast(), bytes.len(), std::ptr::null_mut(), destructor);
         assert!(!data.is_null(), "dispatch data for a metallib");
-        let library: Result<Retained<ProtocolObject<dyn MTLLibrary>>, Retained<NSError>> =
-            msg_send![&*shared.device, newLibraryWithData: data, error: _];
+        let library = shared.device.new_library_with_data(data.cast_const());
         dispatch_release(data);
-        library.map_err(|e| e.localizedDescription().to_string())
+        library.map_err(super::error_string)
     }
 }
 
 /// The library a `.metallib`'s bytes hold, or why Metal refused it.
-pub(super) fn library(shared: &Shared, bytes: &[u8]) -> Result<Obj<dyn MTLLibrary>, String> {
+pub(super) fn library(shared: &Shared, bytes: &[u8]) -> Result<Obj<MTLLibrary>, String> {
     // SAFETY: `DISPATCH_DATA_DESTRUCTOR_DEFAULT` (`null`) makes libdispatch copy `bytes`.
     unsafe { library_with_destructor(shared, bytes, std::ptr::null()) }
 }
 
 /// The library a `'static` `.metallib` holds, referencing `bytes` in place without copying.
-pub(super) fn library_static(shared: &Shared, bytes: &'static [u8]) -> Result<Obj<dyn MTLLibrary>, String> {
+pub(super) fn library_static(shared: &Shared, bytes: &'static [u8]) -> Result<Obj<MTLLibrary>, String> {
     // SAFETY: `bytes` is `'static` and `NOOP_DISPATCH_DESTRUCTOR` is an immutable global
     // Objective-C `dispatch_block_t` (`BLOCK_IS_GLOBAL`) that leaves `bytes` unfreed.
     unsafe { library_with_destructor(shared, bytes, (&raw const NOOP_DISPATCH_DESTRUCTOR).cast()) }
 }
 
-pub(super) fn function(library: &ProtocolObject<dyn MTLLibrary>, name: &str) -> Result<Obj<dyn MTLFunction>, String> {
-    library.newFunctionWithName(&NSString::from_str(name)).ok_or_else(|| format!("no function {name}"))
+pub(super) fn function(library: &MTLLibrary, name: &str) -> Result<Obj<MTLFunction>, String> {
+    library.new_function_with_name(&NSString::from_str(name)).ok_or_else(|| format!("no function {name}"))
 }
 
 /// Translates `point` to MSL `lang`, binding `resources` (without storage binding-array lengths).
@@ -677,13 +680,13 @@ fn compile_stage_builtin(
         let msl = translate_raw_builtin(parsed, &ir.checks, point, resources, points, lang)
             .map_err(crate::msl_version::AttemptError::translate)?;
         let compile = MTLCompileOptions::new();
-        compile.setLanguageVersion(super::device::metal_language_version(lang));
-        compile.setPreserveInvariance(true);
+        compile.set_language_version(super::device::metal_language_version(lang));
+        compile.set_preserve_invariance(true);
         let library = shared
             .device
-            .newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&compile))
+            .new_library_with_source(&NSString::from_str(&msl.source), Some(&compile))
             .map_err(|e| {
-                let raw = e.localizedDescription().to_string();
+                let raw = super::error_string(e);
                 let formatted = format!("{}: Metal: {raw}", msl.function);
                 crate::msl_version::AttemptError::compile(raw, formatted)
             })?;

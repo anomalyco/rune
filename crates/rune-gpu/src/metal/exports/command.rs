@@ -10,9 +10,8 @@ use core::ops::{Range, RangeBounds};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSRange;
-use objc2_metal::{MTLBlitCommandEncoder, MTLEvent, MTLRenderCommandEncoder, MTLScissorRect, MTLViewport};
+use rune_objc::NSRange;
+use rune_objc::metal::{MTLEvent, MTLScissorRect, MTLViewport};
 
 use crate::types::{
     BindGroupLayoutEntry, BufferAddress, BufferAsyncError, BufferSize, BufferTransition, Color,
@@ -256,13 +255,13 @@ impl CommandEncoder {
     }
 
     /// Encodes an `MTLSharedEvent` acquire wait before subsequent passes on this encoder.
-    pub fn wait_for_metal_event(&mut self, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+    pub fn wait_for_metal_event(&mut self, event: &MTLEvent, value: u64) {
         if !self.ensure_unlocked("wait_for_metal_event") { return; }
         self.raw.wait_for_event(event, value);
     }
 
     /// Encodes an `MTLSharedEvent` release signal when this encoder's command buffer finishes.
-    pub fn signal_metal_event_on_finish(&mut self, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+    pub fn signal_metal_event_on_finish(&mut self, event: &MTLEvent, value: u64) {
         if !self.ensure_unlocked("signal_metal_event_on_finish") { return; }
         self.raw.signal_on_finish(event, value);
     }
@@ -296,7 +295,7 @@ impl CommandEncoder {
             };
             // SAFETY: caller bounds validated against Metal buffer sizes.
             unsafe {
-                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                blit.copy_from_buffer_to_buffer(
                     &src.raw,
                     source_offset as usize,
                     &dst.raw,
@@ -380,7 +379,7 @@ impl CommandEncoder {
             let Some(blit) = rec.blit("clear_buffer") else {
                 return;
             };
-            blit.fillBuffer_range_value(&raw.raw, NSRange::new(offset as usize, len as usize), 0);
+            blit.fill_buffer(&raw.raw, NSRange::new(offset as usize, len as usize), 0);
             rec.keep([raw as _]);
         });
     }
@@ -651,21 +650,21 @@ impl RenderPass<'_> {
     pub fn set_blend_constant(&mut self, c: Color) {
         if let Some(p) = &mut self.raw {
             if let Some(enc) = &p.raw {
-                enc.setBlendColorRed_green_blue_alpha(c.r as f32, c.g as f32, c.b as f32, c.a as f32);
+                enc.set_blend_color(c.r as f32, c.g as f32, c.b as f32, c.a as f32);
             }
         }
     }
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
         if let Some(p) = &mut self.raw {
             if let Some(enc) = &p.raw {
-                enc.setScissorRect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize });
+                enc.set_scissor_rect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize });
             }
         }
     }
     pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) {
         if let Some(p) = &mut self.raw {
             if let Some(enc) = &p.raw {
-                enc.setViewport(MTLViewport {
+                enc.set_viewport(MTLViewport {
                     originX: x.into(), originY: y.into(), width: width.into(), height: height.into(),
                     znear: min_depth.into(), zfar: max_depth.into(),
                 });
@@ -674,7 +673,7 @@ impl RenderPass<'_> {
     }
     pub fn set_stencil_reference(&mut self, reference: u32) {
         if let Some(p) = &mut self.raw {
-            if let Some(enc) = &p.raw { enc.setStencilReferenceValue(reference); }
+            if let Some(enc) = &p.raw { enc.set_stencil_reference_value(reference); }
         }
     }
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {

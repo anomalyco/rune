@@ -27,9 +27,8 @@ use core::sync::atomic::Ordering;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTexture};
+use rune_objc::Retained;
+use rune_objc::metal::{MTLDevice, MTLPixelFormat, MTLTexture};
 
 pub use raw_window_handle as rwh;
 
@@ -304,14 +303,14 @@ impl Device {
     /// Direct typed borrow of the underlying Apple `id<MTLDevice>`.
     #[inline]
     #[must_use]
-    pub fn raw_metal_device(&self) -> &ProtocolObject<dyn MTLDevice> {
+    pub fn raw_metal_device(&self) -> &MTLDevice {
         &self.0.shared.device
     }
 
     /// Fallible borrow of the underlying Apple `id<MTLDevice>` (uniform across `direct_metal` and `direct_noop`).
     #[inline]
     #[must_use]
-    pub fn try_raw_metal_device(&self) -> Option<&ProtocolObject<dyn MTLDevice>> {
+    pub fn try_raw_metal_device(&self) -> Option<&MTLDevice> {
         Some(&self.0.shared.device)
     }
 
@@ -320,7 +319,7 @@ impl Device {
     #[must_use]
     pub fn texture_from_metal(
         &self,
-        raw: Retained<ProtocolObject<dyn MTLTexture>>,
+        raw: Retained<MTLTexture>,
         desc: &TextureDescriptor<'_>,
         owner: Owner,
     ) -> Texture {
@@ -622,13 +621,13 @@ mod tests;
 /// Zero-copy `IOSurfaceRef` -> `MTLTexture` import via
 /// `-[MTLDevice newTextureWithDescriptor:iosurface:plane:]` without `CVMetalTextureCache`.
 unsafe fn new_texture_from_iosurface(
-    device: &ProtocolObject<dyn MTLDevice>,
+    device: &MTLDevice,
     io_surface: *mut c_void,
     plane: usize,
     metal_format: MTLPixelFormat,
     desc: &TextureDescriptor<'_>,
-) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
-    use objc2_metal::{MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
+) -> Result<Retained<MTLTexture>, String> {
+    use rune_objc::metal::{MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
     if io_surface.is_null() {
         return Err("texture_from_iosurface: null IOSurfaceRef".to_owned());
     }
@@ -669,15 +668,15 @@ unsafe fn new_texture_from_iosurface(
         }
     }
     let mtl_desc = MTLTextureDescriptor::new();
-    mtl_desc.setTextureType(MTLTextureType::Type2D);
-    mtl_desc.setPixelFormat(metal_format);
+    mtl_desc.set_texture_type(MTLTextureType::Type2D);
+    mtl_desc.set_pixel_format(metal_format);
     // SAFETY: validated non-zero width/height for a single-mip 2D IOSurface plane.
     unsafe {
-        mtl_desc.setWidth(desc.size.width as usize);
-        mtl_desc.setHeight(desc.size.height as usize);
-        mtl_desc.setDepth(1);
-        mtl_desc.setArrayLength(1);
-        mtl_desc.setMipmapLevelCount(1);
+        mtl_desc.set_width(desc.size.width as usize);
+        mtl_desc.set_height(desc.size.height as usize);
+        mtl_desc.set_depth(1);
+        mtl_desc.set_array_length(1);
+        mtl_desc.set_mipmap_level_count(1);
     }
     let mut usage = MTLTextureUsage::Unknown;
     if desc.usage.intersects(crate::types::TextureUsages::TEXTURE_BINDING | crate::types::TextureUsages::STORAGE_BINDING) {
@@ -692,11 +691,9 @@ unsafe fn new_texture_from_iosurface(
     if desc.view_formats.iter().any(|&vf| vf != desc.format) {
         usage |= MTLTextureUsage::PixelFormatView;
     }
-    mtl_desc.setUsage(usage);
-    mtl_desc.setStorageMode(MTLStorageMode::Shared);
+    mtl_desc.set_usage(usage);
+    mtl_desc.set_storage_mode(MTLStorageMode::Shared);
     // SAFETY: caller guarantees `io_surface` is a valid `IOSurfaceRef` compatible with `mtl_desc` and `plane`.
-    let tex: Option<Retained<ProtocolObject<dyn MTLTexture>>> = unsafe {
-        objc2::msg_send![device, newTextureWithDescriptor: &*mtl_desc, iosurface: io_surface, plane: plane]
-    };
+    let tex = unsafe { device.new_texture_with_iosurface_raw(&mtl_desc, io_surface, plane) };
     tex.ok_or_else(|| format!("-[MTLDevice newTextureWithDescriptor:iosurface:plane:{plane}] returned nil ({}x{}, format={metal_format:?})", desc.size.width, desc.size.height))
 }

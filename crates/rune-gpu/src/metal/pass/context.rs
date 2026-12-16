@@ -3,11 +3,9 @@
 #![allow(unsafe_code)]
 
 use std::num::NonZeroU32;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
-use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBuffer, MTLComputeCommandEncoder, MTLRenderCommandEncoder};
+use rune_objc::metal::{MTLBuffer, MTLComputeCommandEncoder, MTLRenderCommandEncoder};
 use rune_core::sync::Mutex;
 
 use crate::types::{ErrorFilter, TextureFormat};
@@ -80,9 +78,9 @@ fn note_vertex_slot_clobber(at: usize, vertex_clobbered: &mut u8) {
 }
 
 pub(in crate::metal) fn set_render_buffer(
-    enc: &Obj<dyn MTLRenderCommandEncoder>,
+    enc: &Obj<MTLRenderCommandEncoder>,
     stage: usize,
-    buf: &ProtocolObject<dyn MTLBuffer>,
+    buf: &MTLBuffer,
     offset: usize,
     at: usize,
     vertex_clobbered: &mut u8,
@@ -90,45 +88,45 @@ pub(in crate::metal) fn set_render_buffer(
     // SAFETY: `at` matches the pipeline layout slot and callers retain `buf` in `keep`.
     unsafe {
         if stage == 0 {
-            enc.setVertexBuffer_offset_atIndex(Some(buf), offset, at);
+            enc.set_vertex_buffer(Some(buf), offset, at);
             note_vertex_slot_clobber(at, vertex_clobbered);
         } else {
-            enc.setFragmentBuffer_offset_atIndex(Some(buf), offset, at);
+            enc.set_fragment_buffer(Some(buf), offset, at);
         }
     }
 }
 
 pub(in crate::metal) fn set_render_bytes(
-    enc: &Obj<dyn MTLRenderCommandEncoder>,
+    enc: &Obj<MTLRenderCommandEncoder>,
     stage: usize,
     data: &[u8],
     at: usize,
     vertex_clobbered: &mut u8,
 ) {
-    let ptr = NonNull::from(data).cast();
+    let ptr = data.as_ptr().cast();
     // SAFETY: Metal copies `data.len()` bytes before returning (`data.len() <= 4096`).
     unsafe {
         if stage == 0 {
-            enc.setVertexBytes_length_atIndex(ptr, data.len(), at);
+            enc.set_vertex_bytes(ptr, data.len(), at);
             note_vertex_slot_clobber(at, vertex_clobbered);
         } else {
-            enc.setFragmentBytes_length_atIndex(ptr, data.len(), at);
+            enc.set_fragment_bytes(ptr, data.len(), at);
         }
     }
 }
 
 pub(in crate::metal) fn set_compute_bytes(
-    enc: &Obj<dyn MTLComputeCommandEncoder>,
+    enc: &Obj<MTLComputeCommandEncoder>,
     data: &[u8],
     at: usize,
 ) {
     // SAFETY: Metal copies `data.len()` bytes before returning (`data.len() <= 4096`).
-    unsafe { enc.setBytes_length_atIndex(NonNull::from(data).cast(), data.len(), at) };
+    unsafe { enc.set_bytes(data.as_ptr().cast(), data.len(), at) };
 }
 
 enum SizesPayload<'a> {
     Inline(&'a [u32]),
-    Buffer(&'a ProtocolObject<dyn MTLBuffer>),
+    Buffer(&'a MTLBuffer),
 }
 
 fn upload_sizes(
@@ -178,7 +176,7 @@ fn upload_sizes(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::metal) fn upload_render_sizes(
     rec: &Mutex<Rec>,
-    enc: &Obj<dyn MTLRenderCommandEncoder>,
+    enc: &Obj<MTLRenderCommandEncoder>,
     stage: usize,
     slot: u8,
     groups: &[BoundGroup],
@@ -199,7 +197,7 @@ pub(in crate::metal) fn upload_render_sizes(
 
 pub(in crate::metal) fn upload_compute_sizes(
     rec: &Mutex<Rec>,
-    enc: &Obj<dyn MTLComputeCommandEncoder>,
+    enc: &Obj<MTLComputeCommandEncoder>,
     slot: u8,
     groups: &[BoundGroup],
     sized: &[(ResourceBinding, u32)],
@@ -210,7 +208,7 @@ pub(in crate::metal) fn upload_compute_sizes(
         SizesPayload::Inline(data) => set_compute_bytes(enc, bytemuck::cast_slice(data), at),
         SizesPayload::Buffer(buf) => {
             // SAFETY: `at` matches the compiled sizes buffer slot and `buf` stays alive in `keep`.
-            unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, at) };
+            unsafe { enc.set_buffer(Some(buf), 0, at) };
         }
     })
 }

@@ -29,14 +29,79 @@ mod submit;
 pub(crate) mod surface;
 mod write_check;
 
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCopyAllDevices, MTLDevice};
+use rune_objc::foundation::{NSError, NSProcessInfo};
+use rune_objc::metal::{MTLDevice, MTLGPUFamily, copy_all_devices};
+use rune_objc::{AnyObject, BOOL, Class, Retained, Sel, from_objc_bool, msg_send};
 
 pub use crate::surface_hdr::EdrMetadata;
 pub(crate) use device::{MetalDevice, Shared};
 
-pub type Obj<P> = Retained<ProtocolObject<P>>;
+pub type Obj<T> = Retained<T>;
+
+#[allow(unsafe_code)]
+pub(crate) fn error_string(err: Option<Retained<AnyObject>>) -> String {
+    match err {
+        Some(e) => {
+            // SAFETY: Metal error out-pointers are valid `NSError` instances when non-null.
+            let ns_err = unsafe { e.cast::<NSError>() };
+            ns_err.localized_description().to_string_utf8()
+        }
+        None => "unknown Metal error".into(),
+    }
+}
+
+#[allow(unsafe_code)]
+pub(super) fn error_code_and_message(err: Option<Retained<AnyObject>>) -> (isize, String) {
+    match err {
+        Some(e) => {
+            // SAFETY: Metal error out-pointers are valid `NSError` instances when non-null.
+            let ns_err = unsafe { e.cast::<NSError>() };
+            (ns_err.code(), ns_err.localized_description().to_string_utf8())
+        }
+        None => (-1, "unknown Metal error".into()),
+    }
+}
+
+pub(super) fn os_at_least(
+    macos: (isize, isize, isize),
+    ios: (isize, isize, isize),
+    tvos: (isize, isize, isize),
+    visionos: (isize, isize, isize),
+) -> bool {
+    static VER: std::sync::OnceLock<(isize, isize, isize)> = std::sync::OnceLock::new();
+    let min = if cfg!(target_os = "macos") {
+        macos
+    } else if cfg!(target_os = "ios") {
+        ios
+    } else if cfg!(target_os = "tvos") {
+        tvos
+    } else if cfg!(target_os = "visionos") {
+        visionos
+    } else {
+        return false;
+    };
+    let cur = *VER.get_or_init(|| {
+        let v = NSProcessInfo::process_info().operating_system_version();
+        (v.majorVersion, v.minorVersion, v.patchVersion)
+    });
+    cur >= min
+}
+
+#[allow(unsafe_code)]
+#[inline]
+pub(super) fn responds_to(obj: &AnyObject, sel: Sel) -> bool {
+    // SAFETY: `obj` is a live Objective-C object; `-respondsToSelector:` returns `BOOL`.
+    let ok: BOOL = unsafe { msg_send![obj, respondsToSelector: sel] };
+    from_objc_bool(ok)
+}
+
+#[allow(unsafe_code)]
+#[inline]
+pub(super) fn is_kind_of_class(obj: &AnyObject, cls: &Class) -> bool {
+    // SAFETY: `obj` is a live Objective-C object and `cls` is a registered `Class`.
+    let ok: BOOL = unsafe { msg_send![obj, isKindOfClass: std::ptr::from_ref(cls)] };
+    from_objc_bool(ok)
+}
 
 /// Keeps memory a texture made outside this backend reads valid until GPU work completes.
 pub type Owner = std::sync::Arc<dyn std::any::Any + Send + Sync>;
@@ -79,13 +144,13 @@ pub(crate) use unsupported_call;
 
 #[derive(Debug)]
 struct MetalAdapter {
-    device: Obj<dyn MTLDevice>,
+    device: Obj<MTLDevice>,
     caps: crate::features::MetalCapabilities,
     features: crate::types::Features,
 }
 
 impl MetalAdapter {
-    fn new(device: Obj<dyn MTLDevice>) -> Self {
+    fn new(device: Obj<MTLDevice>) -> Self {
         let caps = device::capabilities(&device);
         let features = crate::features::metal_features(caps);
         Self { device, caps, features }
@@ -93,8 +158,18 @@ impl MetalAdapter {
 }
 send_sync!(MetalAdapter);
 
-fn devices() -> Vec<Obj<dyn MTLDevice>> {
-    MTLCopyAllDevices().to_vec()
+#[allow(unsafe_code)]
+fn devices() -> Vec<Obj<MTLDevice>> {
+    let arr = copy_all_devices();
+    let mut out = Vec::with_capacity(arr.len());
+    for i in 0..arr.len() {
+        let Some(ptr) = arr.get_raw(i) else { continue };
+        // SAFETY: `copy_all_devices` yields a `CFArray` of live `id<MTLDevice>` objects.
+        if let Some(dev) = unsafe { Retained::retain_raw(ptr.cast_mut().cast::<MTLDevice>()) } {
+            out.push(dev);
+        }
+    }
+    out
 }
 
 /// Candidate Metal devices in Rune's evaluation order (`MTLCopyAllDevices`).
@@ -103,16 +178,16 @@ pub fn adapter_infos() -> Vec<crate::AdapterInfo> {
 }
 
 fn preferred(
-    devices: Vec<Obj<dyn MTLDevice>>,
+    devices: Vec<Obj<MTLDevice>>,
     power: crate::types::PowerPreference,
-) -> Option<Obj<dyn MTLDevice>> {
+) -> Option<Obj<MTLDevice>> {
     let integrated = power != crate::types::PowerPreference::HighPerformance;
-    let at = devices.iter().position(|d| d.hasUnifiedMemory() == integrated).unwrap_or(0);
+    let at = devices.iter().position(|d| d.has_unified_memory() == integrated).unwrap_or(0);
     devices.into_iter().nth(at)
 }
 
-fn info(device: &ProtocolObject<dyn MTLDevice>) -> crate::types::AdapterInfo {
-    let kind = if device.hasUnifiedMemory() {
+fn info(device: &MTLDevice) -> crate::types::AdapterInfo {
+    let kind = if device.has_unified_memory() {
         crate::types::DeviceType::IntegratedGpu
     } else {
         crate::types::DeviceType::DiscreteGpu
@@ -124,13 +199,13 @@ fn info(device: &ProtocolObject<dyn MTLDevice>) -> crate::types::AdapterInfo {
 }
 
 fn limits(
-    device: &ProtocolObject<dyn MTLDevice>,
+    device: &MTLDevice,
     caps: crate::features::MetalCapabilities,
 ) -> crate::types::Limits {
-    let buffer = (device.maxBufferLength() as u64).min(u64::from(u32::MAX));
+    let buffer = (device.max_buffer_length() as u64).min(u64::from(u32::MAX));
     let storage = buffer & !(u64::from(crate::types::STORAGE_BINDING_SIZE_ALIGNMENT) - 1);
-    let threads = device.maxThreadsPerThreadgroup();
-    let apple4 = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple4);
+    let threads = device.max_threads_per_threadgroup();
+    let apple4 = device.supports_family(MTLGPUFamily::Apple4);
     crate::types::Limits {
         max_texture_dimension_1d: 16384,
         max_texture_dimension_2d: 16384,
@@ -141,7 +216,7 @@ fn limits(
         max_buffer_size: buffer,
         max_storage_buffer_binding_size: storage,
         max_uniform_buffer_binding_size: buffer,
-        max_compute_workgroup_storage_size: device.maxThreadgroupMemoryLength() as u32,
+        max_compute_workgroup_storage_size: device.max_threadgroup_memory_length() as u32,
         max_compute_invocations_per_workgroup: threads.width as u32,
         max_compute_workgroup_size_x: threads.width as u32,
         max_compute_workgroup_size_y: threads.height as u32,

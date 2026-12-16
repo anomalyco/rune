@@ -29,17 +29,17 @@ impl PurgeableState {
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    pub(crate) const fn to_mtl(self) -> objc2_metal::MTLPurgeableState {
+    pub(crate) const fn to_mtl(self) -> rune_objc::metal::MTLPurgeableState {
         match self {
-            Self::KeepCurrent => objc2_metal::MTLPurgeableState::KeepCurrent,
-            Self::NonVolatile => objc2_metal::MTLPurgeableState::NonVolatile,
-            Self::Volatile => objc2_metal::MTLPurgeableState::Volatile,
-            Self::Empty => objc2_metal::MTLPurgeableState::Empty,
+            Self::KeepCurrent => rune_objc::metal::MTLPurgeableState::KeepCurrent,
+            Self::NonVolatile => rune_objc::metal::MTLPurgeableState::NonVolatile,
+            Self::Volatile => rune_objc::metal::MTLPurgeableState::Volatile,
+            Self::Empty => rune_objc::metal::MTLPurgeableState::Empty,
         }
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    pub(crate) const fn from_mtl(raw: objc2_metal::MTLPurgeableState) -> Self {
+    pub(crate) const fn from_mtl(raw: rune_objc::metal::MTLPurgeableState) -> Self {
         Self::from_mtl_raw(raw.0)
     }
 }

@@ -7,10 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(debug_assertions)]
-use objc2_foundation::NSString;
-#[cfg(debug_assertions)]
-use objc2_metal::{MTLCommandQueue, MTLEvent};
-use objc2_metal::{MTLDevice, MTLGPUFamily};
+use rune_objc::NSString;
+use rune_objc::metal::{MTLDevice, MTLGPUFamily};
 use rune_core::sync::Mutex;
 
 use super::super::Obj;
@@ -19,7 +17,7 @@ use super::super::submit::State;
 use super::{ErrorScopes, Lost, MetalDevice, Shared};
 
 pub(in crate::metal) fn new(
-    device: Obj<dyn MTLDevice>,
+    device: Obj<MTLDevice>,
     caps: crate::features::MetalCapabilities,
     supported_features: crate::types::Features,
     desc: &crate::types::DeviceDescriptor<crate::types::Label<'_>>,
@@ -37,16 +35,16 @@ pub(in crate::metal) fn new(
             "Metal device does not support required features: {unsupported:?}",
         )));
     }
-    let queue = device.newCommandQueue().ok_or_else(|| {
+    let queue = device.new_command_queue().ok_or_else(|| {
         crate::types::RequestDeviceError::from_message("Metal device could not create a command queue")
     })?;
-    let event = device.newSharedEvent().ok_or_else(|| {
+    let event = device.new_shared_event().ok_or_else(|| {
         crate::types::RequestDeviceError::from_message("Metal device does not support MTLSharedEvent")
     })?;
     #[cfg(debug_assertions)]
     {
-        queue.setLabel(Some(&NSString::from_str("rune metal queue")));
-        event.setLabel(Some(&NSString::from_str("rune metal event")));
+        queue.set_label(Some(&NSString::from_str("rune metal queue")));
+        event.set_label(Some(&NSString::from_str("rune metal event")));
     }
     let device_name = device.name().to_string();
     let timestamp_period = crate::query_check::timestamp_period_for_device(&device_name);
@@ -63,19 +61,19 @@ pub(in crate::metal) fn new(
     };
     let hw_max_color = crate::features::max_color_attachments(caps);
     let max_color_attachments = desc.required_limits.max_color_attachments.min(hw_max_color);
-    let apple4 = device.supportsFamily(MTLGPUFamily::Apple4);
+    let apple4 = device.supports_family(MTLGPUFamily::Apple4);
     let hw_max_bytes = crate::features::max_color_attachment_bytes_per_sample(apple4, caps);
     let max_color_attachment_bytes_per_sample = desc
         .required_limits
         .max_color_attachment_bytes_per_sample
         .min(hw_max_bytes);
     let sample_counts = crate::features::SampleCounts {
-        x2: device.supportsTextureSampleCount(2),
-        x4: device.supportsTextureSampleCount(4),
-        x8: device.supportsTextureSampleCount(8),
+        x2: device.supports_texture_sample_count(2),
+        x4: device.supports_texture_sample_count(4),
+        x8: device.supports_texture_sample_count(8),
     };
     let supports_indirect = crate::features::supports_indirect_first_instance(caps);
-    let supports_bgr10_xr = caps.apple3 && objc2::available!(macos = 11.0, ios = 10.0, tvos = 10.0, visionos = 1.0);
+    let supports_bgr10_xr = caps.apple3 && super::super::os_at_least((11, 0, 0), (10, 0, 0), (10, 0, 0), (1, 0, 0));
     let msl = AtomicU16::new(crate::msl_version::encode_msl_version(caps.msl_version));
     let shared = Arc::new(Shared {
         key: crate::types::DeviceKey::next(),

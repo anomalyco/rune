@@ -375,16 +375,16 @@ pub(super) fn verify_msl_with_xcrun(label: &str, msl_src: &str) {
         // through macOS Metal.framework's live runtime compiler.
         #[cfg(feature = "metal-backend")]
         {
-            use objc2_foundation::NSString;
-            use objc2_metal::{MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice as _};
-            if let Some(device) = MTLCreateSystemDefaultDevice() {
+            use rune_objc::NSString;
+            use rune_objc::metal::{MTLCompileOptions, create_system_default_device};
+            if let Some(device) = create_system_default_device() {
                 let opts = MTLCompileOptions::new();
                 device
-                    .newLibraryWithSource_options_error(&NSString::from_str(msl_src), Some(&opts))
+                    .new_library_with_source(&NSString::from_str(msl_src), Some(&opts))
                     .unwrap_or_else(|e| {
                         panic!(
                             "{label}: Metal runtime compiler rejected MSL:\n{}\n--- MSL ---\n{msl_src}",
-                            e.localizedDescription()
+                            crate::metal::error_string(e)
                         )
                     });
             }

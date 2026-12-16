@@ -557,6 +557,12 @@ impl Importer {
             let Some(metal) = device.try_raw_metal_device() else {
                 return Err("NativeSurface needs a Metal device".into());
             };
+            // SAFETY: `rune_objc::metal::MTLDevice` and `objc2`'s `ProtocolObject<dyn MTLDevice>`
+            // are both align-1 zero-sized opaque `id<MTLDevice>` wrappers over the same pointer.
+            let metal = unsafe {
+                &*std::ptr::from_ref(metal)
+                    .cast::<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>>()
+            };
             check(
                 // SAFETY: `metal` is a live `MTLDevice` and `raw` is a valid out-pointer.
                 unsafe { CVMetalTextureCache::create(None, None, metal, None, NonNull::from(&mut raw)) },
@@ -649,6 +655,12 @@ impl Importer {
             let desc = pipeline::descriptor(width, height, format);
             #[cfg(feature = "metal-backend")]
             {
+                // SAFETY: `objc2::rc::Retained` and `rune_gpu::metal::Obj` both own a `+1` retain
+                // count on the same `id<MTLTexture>`; `into_raw` transfers ownership without release.
+                let texture = unsafe {
+                    rune_gpu::metal::Obj::from_retained(objc2::rc::Retained::into_raw(texture).cast())
+                        .expect("non-null MTLTexture")
+                };
                 Ok(self.device.texture_from_metal(texture, &desc, std::sync::Arc::new(owner)))
             }
             #[cfg(not(feature = "metal-backend"))]

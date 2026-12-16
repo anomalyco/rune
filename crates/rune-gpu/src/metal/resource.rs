@@ -7,13 +7,14 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
-use objc2_foundation::NSRange;
+use rune_objc::NSRange;
 #[cfg(debug_assertions)]
-use objc2_foundation::NSString;
-use objc2_metal::{
-    MTLBuffer, MTLCompareFunction, MTLDevice, MTLPixelFormat, MTLPurgeableState, MTLResource, MTLResourceOptions, MTLSamplerAddressMode,
-    MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLStorageMode, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+use rune_objc::NSString;
+use rune_objc::metal::{
+    MTLBuffer, MTLCompareFunction, MTLPixelFormat, MTLPurgeableState, MTLResourceOptions,
+    MTLSamplerAddressMode, MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
+    MTLSamplerMipFilter, MTLSamplerState, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLTextureType, MTLTextureUsage,
 };
 
 use crate::lazy_init::{LazyInit, SubresourceRange};
@@ -26,7 +27,7 @@ use super::{Obj, Owner, Shared, send_sync};
 /// A buffer's storage, which its CPU pointer stays valid with.
 #[derive(Debug)]
 pub(crate) struct BufferRaw {
-    pub(super) raw: Obj<dyn MTLBuffer>,
+    pub(super) raw: Obj<MTLBuffer>,
     contents: NonNull<u8>,
     pub(super) size: u64,
     live: Arc<AtomicIsize>,
@@ -54,7 +55,7 @@ pub(crate) enum MappedRange {
 #[derive(Debug)]
 pub(crate) struct TextureRaw {
     /// `None` when `newTextureWithDescriptor` returned `nil` inside an error scope.
-    pub(super) raw: Option<Obj<dyn MTLTexture>>,
+    pub(super) raw: Option<Obj<MTLTexture>>,
     /// Mip-0 extent (`depth_or_array_layers` is depth for 3D textures, else array layers).
     pub(super) size: crate::types::Extent3d,
     pub(super) format: crate::types::TextureFormat,
@@ -93,7 +94,7 @@ impl Drop for MetalTexture { fn drop(&mut self) { super::pool::drop_drawable_tex
 #[derive(Debug)]
 pub(crate) struct ViewRaw {
     /// `None` when the parent texture failed to allocate or `newTextureView` returned `nil`.
-    pub(super) raw: Option<Obj<dyn MTLTexture>>,
+    pub(super) raw: Option<Obj<MTLTexture>>,
     pub(super) format: crate::types::TextureFormat,
     pub(super) mtl_format: MTLPixelFormat,
     pub(super) aspect: crate::types::TextureAspect,
@@ -121,7 +122,7 @@ impl Drop for MetalView { fn drop(&mut self) { super::pool::drop_view(&mut self.
 
 #[derive(Debug)]
 pub(crate) struct SamplerRaw {
-    pub(super) raw: Option<Obj<dyn MTLSamplerState>>,
+    pub(super) raw: Option<Obj<MTLSamplerState>>,
     pub(super) device_id: usize,
     pub(super) supports_argument_buffers: bool,
 }
@@ -132,11 +133,11 @@ pub(crate) struct MetalSampler {
 
 /// Marks an owned Metal texture `MTLPurgeableState::Empty` before final `objc_release` once all
 /// `TextureRaw`/`ViewRaw`/`GroupRaw`/retired-`Keep` owners drop and `uses` confirms zero GPU work.
-struct OwnedTexturePurgeGuard { raw: Obj<dyn MTLTexture>, uses: Option<Arc<TextureUses>> }
+struct OwnedTexturePurgeGuard { raw: Obj<MTLTexture>, uses: Option<Arc<TextureUses>> }
 impl Drop for OwnedTexturePurgeGuard {
     fn drop(&mut self) {
         if self.uses.as_ref().is_none_or(|u| u.active() == 0) {
-            let _ = MTLResource::setPurgeableState(&*self.raw, MTLPurgeableState::Empty);
+            let _ = self.raw.set_purgeable_state(MTLPurgeableState::Empty);
         }
     }
 }
@@ -161,15 +162,15 @@ impl Drop for Live {
 
 impl Drop for BufferRaw {
     fn drop(&mut self) {
-        let _ = MTLResource::setPurgeableState(&*self.raw, MTLPurgeableState::Empty);
+        let _ = self.raw.set_purgeable_state(MTLPurgeableState::Empty);
         self.live.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 impl BufferRaw {
-    fn from(shared: &Shared, raw: Obj<dyn MTLBuffer>, size: u64) -> Self {
+    fn from(shared: &Shared, raw: Obj<MTLBuffer>, size: u64) -> Self {
         shared.buffers.fetch_add(1, Ordering::Relaxed);
-        let contents = raw.contents().cast();
+        let contents = NonNull::new(raw.contents().cast()).expect("MTLBuffer.contents returned NULL");
         BufferRaw { raw, contents, size, live: shared.buffers.clone() }
     }
 
@@ -180,9 +181,9 @@ impl BufferRaw {
             return None;
         }
         let len = usize::try_from(size.max(4)).ok()?;
-        let raw = shared.device.newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)?;
+        let raw = shared.device.new_buffer_with_length(len, MTLResourceOptions::StorageModeShared)?;
         #[cfg(debug_assertions)]
-        if let Some(label) = label { raw.setLabel(Some(&NSString::from_str(label))); }
+        if let Some(label) = label { raw.set_label(Some(&NSString::from_str(label))); }
         #[cfg(not(debug_assertions))]
         let _ = label;
         Some(Self::from(shared, raw, size))
@@ -196,10 +197,10 @@ impl BufferRaw {
         }
         // SAFETY: `data` is valid for its length, which is nonzero.
         let raw = unsafe {
-            shared.device.newBufferWithBytes_length_options(NonNull::from(data).cast(), data.len(), MTLResourceOptions::StorageModeShared)
+            shared.device.new_buffer_with_bytes(data.as_ptr().cast(), data.len(), MTLResourceOptions::StorageModeShared)
         }?;
         #[cfg(debug_assertions)]
-        if let Some(label) = label { raw.setLabel(Some(&NSString::from_str(label))); }
+        if let Some(label) = label { raw.set_label(Some(&NSString::from_str(label))); }
         #[cfg(not(debug_assertions))]
         let _ = label;
         Some(Self::from(shared, raw, data.len() as u64))
@@ -279,13 +280,13 @@ pub(super) fn copy_view_formats(formats: &[crate::types::TextureFormat]) -> Opti
 
 /// Actual `(mipmap_level_count, slice_count)` of a Metal texture; `TypeCube*` reports whole cubes
 /// in `arrayLength`, whereas `newTextureViewWithPixelFormat` slices index individual faces.
-fn mtl_texture_bounds(raw: &Obj<dyn MTLTexture>) -> (usize, usize) {
-    let slices = match raw.textureType() {
-        MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray => raw.arrayLength().saturating_mul(6),
+fn mtl_texture_bounds(raw: &Obj<MTLTexture>) -> (usize, usize) {
+    let slices = match raw.texture_type() {
+        MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray => raw.array_length().saturating_mul(6),
         MTLTextureType::Type3D => 1,
-        _ => raw.arrayLength(),
+        _ => raw.array_length(),
     };
-    (raw.mipmapLevelCount(), slices)
+    (raw.mipmap_level_count(), slices)
 }
 
 fn try_texture_type(dimension: crate::types::TextureViewDimension, sample_count: u32) -> Option<MTLTextureType> {
@@ -332,7 +333,7 @@ fn descriptor_texture_type(dimension: crate::types::TextureDimension, layers: u3
     }
 }
 
-fn texture_extent(raw: &Obj<dyn MTLTexture>, dimension: crate::types::TextureDimension, layers: u32) -> crate::types::Extent3d {
+fn texture_extent(raw: &Obj<MTLTexture>, dimension: crate::types::TextureDimension, layers: u32) -> crate::types::Extent3d {
     let clamp = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     crate::types::Extent3d {
         width: clamp(raw.width()),
@@ -343,9 +344,9 @@ fn texture_extent(raw: &Obj<dyn MTLTexture>, dimension: crate::types::TextureDim
 
 impl TextureRaw {
     /// A drawable's texture, which a surface hands out for one frame.
-    pub(super) fn drawable(raw: Obj<dyn MTLTexture>, format: crate::types::TextureFormat, usage: crate::types::TextureUsages, view_formats: Option<Arc<[crate::types::TextureFormat]>>) -> Self {
+    pub(super) fn drawable(raw: Obj<MTLTexture>, format: crate::types::TextureFormat, usage: crate::types::TextureUsages, view_formats: Option<Arc<[crate::types::TextureFormat]>>) -> Self {
         let size = texture_extent(&raw, crate::types::TextureDimension::D2, 1);
-        let mtl_format = raw.pixelFormat();
+        let mtl_format = raw.pixel_format();
         TextureRaw { raw: Some(raw), size, format, mtl_format, view_formats, dimension: crate::types::TextureDimension::D2, raw_type: MTLTextureType::Type2D, sample_count: 1,
             layers: 1, mips: 1, usage, drawable: true, shared_storage: false, uses: None, lazy_init: None,
             zero_count: AtomicU64::new(0),
@@ -422,7 +423,7 @@ impl MetalTexture {
             if desc.dimension != crate::types::TextureDimension::D2 {
                 super::unsupported!("multisampled {:?} textures", desc.dimension);
             }
-            if !shared.device.supportsTextureSampleCount(sample_count as usize) {
+            if !shared.device.supports_texture_sample_count(sample_count as usize) {
                 super::unsupported!("sample count {sample_count}");
             }
         }
@@ -441,7 +442,7 @@ impl MetalTexture {
 
     #[allow(clippy::too_many_arguments)]
     fn owned(
-        shared: &Arc<Shared>, mtl: Obj<dyn MTLTexture>, is_shared: bool, desc: &crate::TextureDescriptor<'_>,
+        shared: &Arc<Shared>, mtl: Obj<MTLTexture>, is_shared: bool, desc: &crate::TextureDescriptor<'_>,
         mtl_format: MTLPixelFormat, layers: u32, raw_type: MTLTextureType, sample_count: u32,
     ) -> Self {
         let size = texture_extent(&mtl, desc.dimension, layers);
@@ -492,16 +493,16 @@ impl MetalTexture {
     }
 
     /// Over `raw`, a texture made elsewhere that matches `desc`, kept valid by `owner`.
-    pub(crate) fn from_raw(raw: Obj<dyn MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner, shared: Option<Arc<Shared>>) -> Self {
+    pub(crate) fn from_raw(raw: Obj<MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner, shared: Option<Arc<Shared>>) -> Self {
         let sample_count = desc.sample_count.max(1);
         let (raw_mips, raw_slices) = mtl_texture_bounds(&raw);
         let max_mips = u32::try_from(raw_mips).unwrap_or(u32::MAX);
         let max_slices = u32::try_from(raw_slices).unwrap_or(u32::MAX);
         let layers = if desc.dimension == crate::types::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers.max(1).min(max_slices) };
         let mips = desc.mip_level_count.max(1).min(max_mips);
-        let raw_type = raw.textureType();
+        let raw_type = raw.texture_type();
         let size = texture_extent(&raw, desc.dimension, layers);
-        let mtl_format = raw.pixelFormat();
+        let mtl_format = raw.pixel_format();
         let raw = TextureRaw { raw: Some(raw), size, format: desc.format, mtl_format, view_formats: copy_view_formats(desc.view_formats),
             dimension: desc.dimension, raw_type, sample_count, layers, mips, usage: desc.usage,
             drawable: false, shared_storage: false, uses: None, lazy_init: None, zero_count: AtomicU64::new(0), owner: Some(owner), live: None };
@@ -638,15 +639,15 @@ impl MetalTexture {
                 // SAFETY: `in_bounds` and `mtl_texture_bounds(tex)` verified `levels` and `slices`
                 // lie within `tex`, and `PixelFormatView` is verified whenever `view_mtl_format != t.mtl_format`.
                 let view = (!injected)
-                    .then(|| unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices(view_mtl_format, raw_type, levels, slices) })
+                    .then(|| unsafe { tex.new_texture_view(view_mtl_format, raw_type, levels, slices) })
                     .flatten();
                 match view {
                     Some(view) => {
                         #[cfg(debug_assertions)]
                         if let Some(label) = desc.label {
-                            view.setLabel(Some(&NSString::from_str(label)));
+                            view.set_label(Some(&NSString::from_str(label)));
                         } else if let Some(label) = tex.label() {
-                            view.setLabel(Some(&label));
+                            view.set_label(Some(&label));
                         }
                         Some(view)
                     }
@@ -679,24 +680,24 @@ fn device_texture(
     layers: u32,
     kind: MTLTextureType,
     sample_count: u32,
-) -> Option<(Obj<dyn MTLTexture>, bool)> {
+) -> Option<(Obj<MTLTexture>, bool)> {
     use crate::types::TextureUsages as U;
     #[cfg(test)]
     if shared.take_fault(super::device::fault::TEXTURE) {
         return None;
     }
     let d = MTLTextureDescriptor::new();
-    d.setTextureType(kind);
-    d.setPixelFormat(mtl_format);
+    d.set_texture_type(kind);
+    d.set_pixel_format(mtl_format);
     // SAFETY: nonzero sizes and validated sample count, within the device's limits.
     unsafe {
-        d.setWidth(usize::try_from(desc.size.width.max(1)).ok()?);
-        d.setHeight(usize::try_from(desc.size.height.max(1)).ok()?);
-        d.setDepth(if kind == MTLTextureType::Type3D { usize::try_from(desc.size.depth_or_array_layers.max(1)).ok()? } else { 1 });
-        d.setArrayLength(usize::try_from(layers.max(1)).ok()?);
-        d.setMipmapLevelCount(usize::try_from(desc.mip_level_count.max(1)).ok()?);
+        d.set_width(usize::try_from(desc.size.width.max(1)).ok()?);
+        d.set_height(usize::try_from(desc.size.height.max(1)).ok()?);
+        d.set_depth(if kind == MTLTextureType::Type3D { usize::try_from(desc.size.depth_or_array_layers.max(1)).ok()? } else { 1 });
+        d.set_array_length(usize::try_from(layers.max(1)).ok()?);
+        d.set_mipmap_level_count(usize::try_from(desc.mip_level_count.max(1)).ok()?);
         if sample_count > 1 {
-            d.setSampleCount(usize::try_from(sample_count).ok()?);
+            d.set_sample_count(usize::try_from(sample_count).ok()?);
         }
     }
     let mut usage = MTLTextureUsage::Unknown;
@@ -706,12 +707,12 @@ fn device_texture(
     if desc.view_formats.iter().any(|f| *f != desc.format) || desc.format.is_combined_depth_stencil_format() {
         usage |= MTLTextureUsage::PixelFormatView;
     }
-    d.setUsage(usage);
+    d.set_usage(usage);
     let is_shared = crate::shared_texture::use_shared_texture(shared.shared_textures(), desc);
-    d.setStorageMode(if is_shared { MTLStorageMode::Shared } else { MTLStorageMode::Private });
-    let raw = shared.device.newTextureWithDescriptor(&d)?;
+    d.set_storage_mode(if is_shared { MTLStorageMode::Shared } else { MTLStorageMode::Private });
+    let raw = shared.device.new_texture_with_descriptor(&d)?;
     #[cfg(debug_assertions)]
-    if let Some(label) = desc.label { raw.setLabel(Some(&NSString::from_str(label))); }
+    if let Some(label) = desc.label { raw.set_label(Some(&NSString::from_str(label))); }
     Some((raw, is_shared))
 }
 
@@ -749,35 +750,35 @@ pub(super) fn compare(function: crate::types::CompareFunction) -> MTLCompareFunc
 impl MetalSampler {
     pub(crate) fn new(shared: &Shared, desc: &crate::types::SamplerDescriptor<crate::types::Label<'_>>) -> Self {
         let d = MTLSamplerDescriptor::new();
-        d.setSAddressMode(address(desc.address_mode_u));
-        d.setTAddressMode(address(desc.address_mode_v));
-        d.setRAddressMode(address(desc.address_mode_w));
-        d.setMinFilter(min_mag(desc.min_filter));
-        d.setMagFilter(min_mag(desc.mag_filter));
-        d.setMipFilter(match desc.mipmap_filter {
+        d.set_s_address_mode(address(desc.address_mode_u));
+        d.set_t_address_mode(address(desc.address_mode_v));
+        d.set_r_address_mode(address(desc.address_mode_w));
+        d.set_min_filter(min_mag(desc.min_filter));
+        d.set_mag_filter(min_mag(desc.mag_filter));
+        d.set_mip_filter(match desc.mipmap_filter {
             crate::types::MipmapFilterMode::Nearest => MTLSamplerMipFilter::Nearest,
             crate::types::MipmapFilterMode::Linear => MTLSamplerMipFilter::Linear,
         });
-        d.setLodMinClamp(desc.lod_min_clamp);
-        d.setLodMaxClamp(desc.lod_max_clamp);
-        d.setMaxAnisotropy(usize::from(desc.anisotropy_clamp.max(1)));
-        if let Some(function) = desc.compare { d.setCompareFunction(compare(function)); }
-        d.setBorderColor(match desc.border_color {
+        d.set_lod_min_clamp(desc.lod_min_clamp);
+        d.set_lod_max_clamp(desc.lod_max_clamp);
+        d.set_max_anisotropy(usize::from(desc.anisotropy_clamp.max(1)));
+        if let Some(function) = desc.compare { d.set_compare_function(compare(function)); }
+        d.set_border_color(match desc.border_color {
             Some(crate::types::SamplerBorderColor::OpaqueBlack) => MTLSamplerBorderColor::OpaqueBlack,
             Some(crate::types::SamplerBorderColor::OpaqueWhite) => MTLSamplerBorderColor::OpaqueWhite,
             _ => MTLSamplerBorderColor::TransparentBlack,
         });
         let supports_argument_buffers = false;
         if supports_argument_buffers {
-            d.setSupportArgumentBuffers(true);
+            d.set_support_argument_buffers(true);
         }
         #[cfg(debug_assertions)]
-        if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
+        if let Some(label) = desc.label { d.set_label(Some(&NSString::from_str(label))); }
         #[cfg(test)]
         let injected = shared.take_fault(super::device::fault::SAMPLER);
         #[cfg(not(test))]
         let injected = false;
-        let raw = (!injected).then(|| shared.device.newSamplerStateWithDescriptor(&d)).flatten();
+        let raw = (!injected).then(|| shared.device.new_sampler_state(&d)).flatten();
         if raw.is_none() {
             let name = desc.label.unwrap_or("sampler");
             shared.report(crate::types::ErrorFilter::OutOfMemory, format!("{name}: Metal could not create sampler state"));

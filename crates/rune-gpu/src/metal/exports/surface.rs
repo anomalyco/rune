@@ -6,7 +6,7 @@
 use core::fmt;
 use std::sync::Arc;
 
-use objc2::runtime::AnyObject;
+use rune_objc::AnyObject;
 
 use crate::types::{
     BufferAddress, BufferAsyncError, BufferSize, DisplayHdrInfo, ErrorFilter, Extent3d,
@@ -301,7 +301,7 @@ impl Surface<'_> {
     #[inline]
     #[must_use]
     pub fn layer(&self) -> &AnyObject {
-        self.raw.layer()
+        self.raw.layer().as_any_object()
     }
 
     #[must_use]

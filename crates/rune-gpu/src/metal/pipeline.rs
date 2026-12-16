@@ -5,15 +5,14 @@
 
 use std::sync::{Arc, OnceLock, Weak};
 
-use objc2::rc::Retained;
 use rune_core::sync::Mutex;
-use objc2::runtime::ProtocolObject;
-
-use objc2_metal::{
-    MTLBinaryArchive, MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor,
-    MTLDepthStencilState, MTLDevice, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLStencilDescriptor, MTLStencilOperation, MTLTriangleFillMode, MTLVertexDescriptor,
-    MTLVertexStepFunction, MTLWinding,
+use rune_objc::Retained;
+use rune_objc::metal::{
+    MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLCullMode, MTLDepthClipMode,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLFunction, MTLPipelineOption,
+    MTLPixelFormat, MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLStencilDescriptor, MTLStencilOperation, MTLTriangleFillMode,
+    MTLVertexDescriptor, MTLVertexStepFunction, MTLWinding,
 };
 
 
@@ -40,12 +39,12 @@ pub(super) type CompactColorTargets =
 /// Borrowed or retained handle to a compiled `MTLRenderPipelineState`, avoiding retain/release
 /// traffic on the common non-XR and single-slot-0 XR paths while supporting arbitrary MRT caching.
 pub(super) enum PipelineStateRef<'a> {
-    Borrowed(&'a ProtocolObject<dyn MTLRenderPipelineState>),
-    Owned(Obj<dyn MTLRenderPipelineState>),
+    Borrowed(&'a MTLRenderPipelineState),
+    Owned(Obj<MTLRenderPipelineState>),
 }
 
 impl std::ops::Deref for PipelineStateRef<'_> {
-    type Target = ProtocolObject<dyn MTLRenderPipelineState>;
+    type Target = MTLRenderPipelineState;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -68,7 +67,7 @@ enum XrFunctions {
 
 /// Outcome of compiling a lazy `BGR10_XR` / `BGR10_XR_sRGB` specialization.
 enum XrCompileResult {
-    Ready(Obj<dyn MTLRenderPipelineState>),
+    Ready(Obj<MTLRenderPipelineState>),
     /// Transient built-in library reload raced `drop_builtin_shader_library()`; leave slot empty to retry.
     RetryBuiltin,
     /// Permanent compile failure (e.g. Metal rejected the descriptor or builtins were disabled).
@@ -77,7 +76,7 @@ enum XrCompileResult {
 
 /// Resolves a precompiled built-in function, retrying once immediately if a concurrent
 /// `drop_builtin_shader_library()` invalidated an in-flight load generation (`builtin_lib.rs`).
-fn resolve_builtin_fn(shared: &Shared, key: &str) -> Result<Obj<dyn objc2_metal::MTLFunction>, bool> {
+fn resolve_builtin_fn(shared: &Shared, key: &str) -> Result<Obj<MTLFunction>, bool> {
     for _ in 0..2 {
         if let Some(found) = super::builtin::find(shared, key) {
             return Ok(found.function);
@@ -101,11 +100,11 @@ pub(super) struct XrSpecializer {
     /// Bit `i` is set when color attachment `i` targeted `crate::types::TextureFormat::Rgba16Float`.
     rgba16f_mask: u8,
     /// Fast lock-free cache for `[Some(Bgr10Xr), None, ...]` (populated only on `Ready`).
-    slot0_bgr10_xr: OnceLock<Obj<dyn MTLRenderPipelineState>>,
+    slot0_bgr10_xr: OnceLock<Obj<MTLRenderPipelineState>>,
     /// Fast lock-free cache for `[Some(Bgr10XrSrgb), None, ...]` (populated only on `Ready`).
-    slot0_bgr10_xr_srgb: OnceLock<Obj<dyn MTLRenderPipelineState>>,
+    slot0_bgr10_xr_srgb: OnceLock<Obj<MTLRenderPipelineState>>,
     /// Cache for arbitrary per-slot MRT combinations (e.g. slot 1 XR or multiple XR slots).
-    other: Mutex<Vec<(CompactColorTargets, Option<Obj<dyn MTLRenderPipelineState>>)>>,
+    other: Mutex<Vec<(CompactColorTargets, Option<Obj<MTLRenderPipelineState>>)>>,
 }
 
 impl XrSpecializer {
@@ -140,42 +139,46 @@ impl XrSpecializer {
                 },
                 None => None,
             };
-            desc.setVertexFunction(Some(&vs_fn));
-            desc.setFragmentFunction(fs_fn.as_deref());
+            desc.set_vertex_function(Some(&vs_fn));
+            desc.set_fragment_function(fs_fn.as_deref());
         }
         for (i, slot_xr) in key.iter().enumerate() {
             if (self.rgba16f_mask & (1u8 << i)) != 0 {
                 // SAFETY: `i` was validated `< fragment.targets.len() <= max_targets <= 8` at creation.
-                let attachment = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+                let attachment = unsafe { desc.color_attachments().object_at_indexed_subscript(i) };
                 let mtl_fmt = match slot_xr {
                     Some(compact) => compact_pixel_format(*compact),
                     None => MTLPixelFormat::RGBA16Float,
                 };
-                attachment.setPixelFormat(mtl_fmt);
+                attachment.set_pixel_format(mtl_fmt);
             }
         }
         let make = |options| {
             shared
                 .device
-                .newRenderPipelineStateWithDescriptor_options_reflection_error(&desc, options, None)
+                .new_render_pipeline_state(&desc, options, None)
         };
         let compiled = match self.cache.as_ref().and_then(Weak::upgrade) {
             Some(archive) => archive
                 .make(
-                    |archives| desc.setBinaryArchives(Some(archives)),
-                    |a| a.addRenderPipelineFunctionsWithDescriptor_error(&desc).is_ok(),
+                    |archives| {
+                        // SAFETY: `archives` holds a live `MTLBinaryArchive` element.
+                        unsafe { desc.set_binary_archives(Some(archives)) };
+                    },
+                    |a| a.add_render_pipeline_functions(&desc).is_ok(),
                     make,
                 )
                 .ok()
                 .map(|(state, _)| state),
             None => make(MTLPipelineOption::empty()).ok(),
         };
-        if objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0) {
-            desc.setBinaryArchives(None);
+        if super::os_at_least((11, 0, 0), (14, 0, 0), (14, 0, 0), (1, 0, 0)) {
+            // SAFETY: clearing `binaryArchives` to `nil` is always valid.
+            unsafe { desc.set_binary_archives(None) };
         }
         if matches!(self.functions, XrFunctions::Builtin { .. }) {
-            desc.setVertexFunction(None);
-            desc.setFragmentFunction(None);
+            desc.set_vertex_function(None);
+            desc.set_fragment_function(None);
         }
         match compiled {
             Some(state) => XrCompileResult::Ready(state),
@@ -188,10 +191,10 @@ impl XrSpecializer {
 #[derive(Debug)]
 pub(crate) struct PipelineRaw {
     /// `None` when pipeline creation failed inside an active wgpu error scope.
-    pub(super) state: Option<Obj<dyn MTLRenderPipelineState>>,
+    pub(super) state: Option<Obj<MTLRenderPipelineState>>,
     /// Present only for valid pipelines targeting `Rgba16Float` on `Apple3+` devices.
     pub(super) xr: Option<Box<XrSpecializer>>,
-    pub(super) depth_stencil: Option<(Obj<dyn MTLDepthStencilState>, crate::types::DepthBiasState)>,
+    pub(super) depth_stencil: Option<(Obj<MTLDepthStencilState>, crate::types::DepthBiasState)>,
     pub(super) layout: Arc<LayoutRaw>,
     pub(super) primitive: MTLPrimitiveType,
     pub(super) cull: MTLCullMode,
@@ -315,10 +318,10 @@ fn blend_operation(operation: crate::types::BlendOperation) -> MTLBlendOperation
 
 fn write_mask(writes: crate::types::ColorWrites) -> MTLColorWriteMask {
     let mut mask = MTLColorWriteMask::None;
-    mask.set(MTLColorWriteMask::Red, writes.contains(crate::types::ColorWrites::RED));
-    mask.set(MTLColorWriteMask::Green, writes.contains(crate::types::ColorWrites::GREEN));
-    mask.set(MTLColorWriteMask::Blue, writes.contains(crate::types::ColorWrites::BLUE));
-    mask.set(MTLColorWriteMask::Alpha, writes.contains(crate::types::ColorWrites::ALPHA));
+    if writes.contains(crate::types::ColorWrites::RED) { mask |= MTLColorWriteMask::Red; }
+    if writes.contains(crate::types::ColorWrites::GREEN) { mask |= MTLColorWriteMask::Green; }
+    if writes.contains(crate::types::ColorWrites::BLUE) { mask |= MTLColorWriteMask::Blue; }
+    if writes.contains(crate::types::ColorWrites::ALPHA) { mask |= MTLColorWriteMask::Alpha; }
     mask
 }
 
@@ -335,7 +338,7 @@ fn topology(topology: crate::types::PrimitiveTopology) -> (MTLPrimitiveTopologyC
 
 fn vertex_descriptor(
     buffers: &[Option<crate::types::VertexBufferLayout<'_>>],
-) -> Result<Option<objc2::rc::Retained<MTLVertexDescriptor>>, String> {
+) -> Result<Option<Retained<MTLVertexDescriptor>>, String> {
     if buffers.len() > MAX_BUFFERS {
         return Err(super::unsupported_message(format_args!("more than {MAX_BUFFERS} vertex buffers")));
     }
@@ -356,25 +359,25 @@ fn vertex_descriptor(
         let slot = vertex_slot(i as u32);
         // SAFETY: `buffers.len() <= MAX_BUFFERS` and every `a.shader_location < MAX_BUFFERS`, checked above.
         unsafe {
-            let layout = d.layouts().objectAtIndexedSubscript(slot);
+            let layout = d.layouts().object_at_indexed_subscript(slot);
             if vb.array_stride == 0 {
                 let stride = vb.attributes.iter().map(|a| a.offset + a.format.size()).max().unwrap_or(0);
-                layout.setStride(stride.next_multiple_of(4) as usize);
-                layout.setStepFunction(MTLVertexStepFunction::Constant);
-                layout.setStepRate(0);
+                layout.set_stride(stride.next_multiple_of(4) as usize);
+                layout.set_step_function(MTLVertexStepFunction::Constant);
+                layout.set_step_rate(0);
             } else {
-                layout.setStride(vb.array_stride as usize);
-                layout.setStepFunction(match vb.step_mode {
+                layout.set_stride(vb.array_stride as usize);
+                layout.set_step_function(match vb.step_mode {
                     crate::types::VertexStepMode::Vertex => MTLVertexStepFunction::PerVertex,
                     crate::types::VertexStepMode::Instance => MTLVertexStepFunction::PerInstance,
                 });
             }
             for a in vb.attributes {
                 let Some(fmt) = try_vertex_format(a.format) else { continue };
-                let attribute = d.attributes().objectAtIndexedSubscript(a.shader_location as usize);
-                attribute.setFormat(fmt);
-                attribute.setBufferIndex(slot);
-                attribute.setOffset(a.offset as usize);
+                let attribute = d.attributes().object_at_indexed_subscript(a.shader_location as usize);
+                attribute.set_format(fmt);
+                attribute.set_buffer_index(slot);
+                attribute.set_offset(a.offset as usize);
             }
         }
     }
@@ -398,25 +401,25 @@ fn stencil_op(op: crate::types::StencilOperation) -> MTLStencilOperation {
 
 fn stencil_descriptor(face: &crate::types::StencilFaceState, read_mask: u32, write_mask: u32) -> Retained<MTLStencilDescriptor> {
     let d = MTLStencilDescriptor::new();
-    d.setStencilCompareFunction(compare(face.compare));
-    d.setReadMask(read_mask);
-    d.setWriteMask(write_mask);
-    d.setStencilFailureOperation(stencil_op(face.fail_op));
-    d.setDepthFailureOperation(stencil_op(face.depth_fail_op));
-    d.setDepthStencilPassOperation(stencil_op(face.pass_op));
+    d.set_stencil_compare_function(compare(face.compare));
+    d.set_read_mask(read_mask);
+    d.set_write_mask(write_mask);
+    d.set_stencil_failure_operation(stencil_op(face.fail_op));
+    d.set_depth_failure_operation(stencil_op(face.depth_fail_op));
+    d.set_depth_stencil_pass_operation(stencil_op(face.pass_op));
     d
 }
 
 fn depth_stencil_descriptor(state: &crate::types::DepthStencilState) -> Retained<MTLDepthStencilDescriptor> {
     let d = MTLDepthStencilDescriptor::new();
-    d.setDepthCompareFunction(compare(state.depth_compare.unwrap_or(crate::types::CompareFunction::Always)));
-    d.setDepthWriteEnabled(state.depth_write_enabled.unwrap_or(false));
+    d.set_depth_compare_function(compare(state.depth_compare.unwrap_or(crate::types::CompareFunction::Always)));
+    d.set_depth_write_enabled(state.depth_write_enabled.unwrap_or(false));
     let s = &state.stencil;
     if s.is_enabled() {
         let front = stencil_descriptor(&s.front, s.read_mask, s.write_mask);
         let back = stencil_descriptor(&s.back, s.read_mask, s.write_mask);
-        d.setFrontFaceStencil(Some(&front));
-        d.setBackFaceStencil(Some(&back));
+        d.set_front_face_stencil(Some(&front));
+        d.set_back_face_stencil(Some(&back));
     }
     d
 }

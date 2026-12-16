@@ -13,11 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(debug_assertions)]
-use objc2_foundation::NSString;
-#[cfg(debug_assertions)]
-use objc2_metal::MTLResource;
-use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLEvent, MTLOrigin, MTLResourceOptions, MTLSize, MTLTexture};
-use objc2::runtime::ProtocolObject;
+use rune_objc::NSString;
+use rune_objc::Retained;
+use rune_objc::metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLEvent, MTLOrigin, MTLResourceOptions, MTLSize, MTLTexture};
 use rune_core::sync::Mutex;
 
 use crate::lazy_init::{Event, Subresource, SubresourceRange};
@@ -47,7 +45,7 @@ pub(super) struct Rec {
     /// Whether this encoder encoded an external `MTLEvent` wait (`encodeWaitForEvent`).
     pub(super) has_external_wait: bool,
     /// Events set once the buffer's work finished (`super::signal_event_on_finish`).
-    signals: Vec<(Obj<dyn MTLEvent>, u64)>,
+    signals: Vec<(Obj<MTLEvent>, u64)>,
     /// Deduplicated BLAS allocations referenced indirectly by TLAS builds/passes on macOS 15+.
     /// Deferred `WriteFull` lazy-init transitions committed on `Queue::submit` (dropped if unsubmitted).
     pub(super) pending_inits: Vec<(Arc<TextureRaw>, SubresourceRange)>,
@@ -63,7 +61,7 @@ pub(super) struct Rec {
 
 /// An event a command buffer waits for or signals, kept until the buffer completes (it doesn't
 /// retain what it uses).
-struct KeptEvent(#[allow(dead_code)] Obj<dyn MTLEvent>);
+struct KeptEvent(#[allow(dead_code)] Obj<MTLEvent>);
 send_sync!(KeptEvent);
 
 /// The command buffer as recorded so far.
@@ -72,21 +70,21 @@ enum Open {
     /// Nothing recorded yet.
     #[default]
     Empty,
-    Buffer(Obj<dyn MTLCommandBuffer>),
+    Buffer(Obj<MTLCommandBuffer>),
     /// A blit encoder is open for copies, until a pass or `finish` ends it.
-    Blit(Obj<dyn MTLCommandBuffer>, Obj<dyn MTLBlitCommandEncoder>),
+    Blit(Obj<MTLCommandBuffer>, Obj<MTLBlitCommandEncoder>),
     /// Command-buffer or encoder creation returned `nil`; `recording` is already balanced.
     Poisoned,
 }
 
 impl Open {
     /// The buffer, ending an open blit encoder.
-    fn close(self) -> Option<Obj<dyn MTLCommandBuffer>> {
+    fn close(self) -> Option<Obj<MTLCommandBuffer>> {
         match self {
             Open::Empty | Open::Poisoned => None,
             Open::Buffer(cb) => Some(cb),
             Open::Blit(cb, blit) => {
-                blit.endEncoding();
+                blit.end_encoding();
                 Some(cb)
             }
         }
@@ -104,7 +102,7 @@ super::shader::debug_stub!(MetalEncoder, MetalCommandBuffer);
 
 #[derive(Debug)]
 pub(super) struct Recorded {
-    pub(super) cb: Obj<dyn MTLCommandBuffer>,
+    pub(super) cb: Obj<MTLCommandBuffer>,
     pub(super) keep: Keep,
     pub(super) drawable: bool,
     pub(super) has_external_wait: bool,
@@ -176,7 +174,7 @@ impl Rec {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        self.signals.capacity() * std::mem::size_of::<(Obj<dyn MTLEvent>, u64)>()
+        self.signals.capacity() * std::mem::size_of::<(Obj<MTLEvent>, u64)>()
             + self.pending_inits.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
             + self.pending_cpu_zeroes.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
             + self.pending_discards.capacity() * std::mem::size_of::<(Arc<TextureRaw>, Subresource)>()
@@ -215,7 +213,7 @@ impl Rec {
 
     /// The buffer, made on the first command: from then until it is submitted or dropped, the
     /// encoder counts in `Shared::recording`, so read buffer storage only after this.
-    pub(super) fn cb(&mut self) -> Option<&ProtocolObject<dyn MTLCommandBuffer>> {
+    pub(super) fn cb(&mut self) -> Option<&MTLCommandBuffer> {
         if let Open::Empty = self.open {
             let Some(cb) = self.shared().command_buffer() else {
                 self.poison("Metal could not create a command buffer");
@@ -225,7 +223,7 @@ impl Rec {
             #[cfg(debug_assertions)]
             {
                 let label = self.label.as_deref().unwrap_or("rune metal encoder");
-                cb.setLabel(Some(&NSString::from_str(label)));
+                cb.set_label(Some(&NSString::from_str(label)));
             }
             self.open = Open::Buffer(cb);
         }
@@ -237,7 +235,7 @@ impl Rec {
 
     /// The buffer for a render or compute pass: an open blit encoder ends first, as Metal
     /// allows one encoder at a time.
-    pub(super) fn pass_buffer(&mut self) -> Option<&ProtocolObject<dyn MTLCommandBuffer>> {
+    pub(super) fn pass_buffer(&mut self) -> Option<&MTLCommandBuffer> {
         if let Open::Blit(..) = self.open
             && let Some(cb) = std::mem::take(&mut self.open).close()
         {
@@ -246,7 +244,7 @@ impl Rec {
         self.cb()
     }
 
-    pub(super) fn blit(&mut self, reason: &'static str) -> Option<&ProtocolObject<dyn MTLBlitCommandEncoder>> {
+    pub(super) fn blit(&mut self, reason: &'static str) -> Option<&MTLBlitCommandEncoder> {
         if !matches!(self.open, Open::Blit(..)) {
             self.cb()?;
             let Open::Buffer(cb) = &self.open else { return None };
@@ -255,7 +253,7 @@ impl Rec {
                 return None;
             };
             #[cfg(debug_assertions)]
-            blit.setLabel(Some(&NSString::from_str("rune metal blit")));
+            blit.set_label(Some(&NSString::from_str("rune metal blit")));
             let Open::Buffer(cb) = std::mem::take(&mut self.open) else { unreachable!("checked above") };
             self.open = Open::Blit(cb, blit);
         }
@@ -329,18 +327,18 @@ impl MetalEncoder {
     }
 
     /// Before what this encoder records next, the GPU waits until `event` reaches `value`.
-    pub(super) fn wait_for_event(&self, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+    pub(super) fn wait_for_event(&self, event: &MTLEvent, value: u64) {
         let event = retain(event);
         self.with_rec(|rec| {
             let Some(cb) = rec.pass_buffer() else { return };
-            cb.encodeWaitForEvent_value(&event, value);
+            cb.encode_wait_for_event(&event, value);
             rec.has_external_wait = true;
             rec.keep([Arc::new(KeptEvent(event)) as _]);
         });
     }
 
     /// Once all this encoder's work finished, the GPU sets `event` to `value`.
-    pub(super) fn signal_on_finish(&self, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+    pub(super) fn signal_on_finish(&self, event: &MTLEvent, value: u64) {
         self.rec().lock().signals.push((retain(event), value));
     }
 
@@ -352,7 +350,7 @@ impl MetalEncoder {
             std::mem::take(&mut rec.open).close().map(|cb| {
                 let shared = rec.shared_arc();
                 for (event, value) in rec.signals.drain(..) {
-                    cb.encodeSignalEvent_value(&event, value);
+                    cb.encode_signal_event(&event, value);
                     rec.keep.push(Arc::new(KeptEvent(event)) as _);
                 }
                 let pending_inits = if rec.pending_inits.is_empty() {
@@ -410,8 +408,9 @@ impl Drop for MetalEncoder {
     }
 }
 
-fn retain(event: &ProtocolObject<dyn MTLEvent>) -> Obj<dyn MTLEvent> {
-    objc2::Message::retain(event)
+fn retain(event: &MTLEvent) -> Obj<MTLEvent> {
+    // SAFETY: `event` is a valid live `MTLEvent`.
+    unsafe { Retained::retain_raw(event.as_ptr()) }.expect("MTLEvent retain returned NULL")
 }
 
 impl MetalCommandBuffer {
@@ -450,7 +449,7 @@ impl Recorded {
     }
 
     /// No longer recording: submitted, or dropped unsubmitted.
-    pub(super) fn close(self) -> (Obj<dyn MTLCommandBuffer>, Keep) {
+    pub(super) fn close(self) -> (Obj<MTLCommandBuffer>, Keep) {
         self.shared.recording.fetch_sub(1, Ordering::AcqRel);
         self.shared.pool.recycle_pending_inits(self.pending_inits);
         self.shared.pool.recycle_pending_cpu_zeroes(self.pending_cpu_zeroes);
@@ -506,16 +505,16 @@ pub(super) fn zero_page() -> &'static [u8] {
 
 /// A buffer of `ZEROS` zeroed bytes, outside the live buffer count.
 #[derive(Debug)]
-pub(super) struct Zeros(pub(super) Obj<dyn MTLBuffer>);
+pub(super) struct Zeros(pub(super) Obj<MTLBuffer>);
 send_sync!(Zeros);
 
 impl Zeros {
     pub(super) fn new(shared: &Shared) -> Option<Self> {
         #[cfg(test)]
         if shared.take_fault(super::device::fault::ZEROS) { return None }
-        let raw = shared.device.newBufferWithLength_options(ZEROS, MTLResourceOptions::StorageModeShared)?;
+        let raw = shared.device.new_buffer_with_length(ZEROS, MTLResourceOptions::StorageModeShared)?;
         #[cfg(debug_assertions)]
-        raw.setLabel(Some(&NSString::from_str("rune metal zeros")));
+        raw.set_label(Some(&NSString::from_str("rune metal zeros")));
         Some(Zeros(raw))
     }
 }
@@ -530,7 +529,7 @@ pub(super) fn texture_block_copy_size(texture: &TextureRaw) -> Option<u32> {
 
 /// Clears one `(mip, layer)` of a Private render-attachment texture to zero via a clear-only render
 /// pass, opening no blit encoder. Returns `false` when Metal returned `nil` for the render encoder.
-pub(super) fn clear_subresource(shared: &Shared, cb: &ProtocolObject<dyn MTLCommandBuffer>, texture: &TextureRaw, mip: u32, layer: u32) -> bool {
+pub(super) fn clear_subresource(shared: &Shared, cb: &MTLCommandBuffer, texture: &TextureRaw, mip: u32, layer: u32) -> bool {
     super::clear::clear_subresource_aspect(shared, cb, texture, mip, layer, crate::texture_clear::ClearAspect::for_format_all(texture.format))
 }
 
@@ -544,7 +543,7 @@ pub(super) struct TextureCopy<'a> {
 
 fn for_each_texel_slice(
     copy: &TextureCopy<'_>, span: Span, size: crate::types::Extent3d,
-    mut f: impl FnMut(&ProtocolObject<dyn MTLTexture>, usize, MTLOrigin, MTLSize, usize, usize, usize, MTLBlitOption),
+    mut f: impl FnMut(&MTLTexture, usize, MTLOrigin, MTLSize, usize, usize, usize, MTLBlitOption),
 ) {
     let Some(raw) = &copy.texture.raw else { return };
     let (row, image) = (span.row(), span.image());
@@ -558,20 +557,20 @@ fn for_each_texel_slice(
 
 /// Copies `size` of `buffer` at `span`'s offset and strides into `dst`. `span` is what
 /// `check_write` or `check_texel_copy` returned for this copy, rebased if the bytes moved.
-pub(super) fn buffer_to_texture(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, buffer: &ProtocolObject<dyn MTLBuffer>, span: Span, dst: TextureCopy<'_>, size: crate::types::Extent3d) {
+pub(super) fn buffer_to_texture(blit: &MTLBlitCommandEncoder, buffer: &MTLBuffer, span: Span, dst: TextureCopy<'_>, size: crate::types::Extent3d) {
     for_each_texel_slice(&dst, span, size, |dst_raw, slice, at, ext, offset, row, per_image, options| {
         // SAFETY: the check that made `span` bounded the region by `dst` and the bytes it reads
         // at these strides by `buffer`; `ext` clamps tail compressed blocks to the mip's virtual edge.
-        unsafe { blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(buffer, offset, row, per_image, ext, dst_raw, slice, dst.mip as usize, at, options) }
+        unsafe { blit.copy_from_buffer_to_texture_with_options(buffer, offset, row, per_image, ext, dst_raw, slice, dst.mip as usize, at, options) }
     });
 }
 
 /// Copies `size` of `src` into `buffer` at `span`'s offset and strides, from `check_texel_copy`.
-fn texture_to_buffer(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, src: TextureCopy<'_>, buffer: &ProtocolObject<dyn MTLBuffer>, span: Span, size: crate::types::Extent3d) {
+fn texture_to_buffer(blit: &MTLBlitCommandEncoder, src: TextureCopy<'_>, buffer: &MTLBuffer, span: Span, size: crate::types::Extent3d) {
     for_each_texel_slice(&src, span, size, |src_raw, slice, at, ext, offset, row, per_image, options| {
         // SAFETY: `check_texel_copy` bounded the region by `src` and the bytes it writes at
         // these strides by `buffer`; `ext` clamps tail compressed blocks to the mip's virtual edge.
-        unsafe { blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(src_raw, slice, src.mip as usize, at, ext, buffer, offset, row, per_image, options) }
+        unsafe { blit.copy_from_texture_to_buffer(src_raw, slice, src.mip as usize, at, ext, buffer, offset, row, per_image, options) }
     });
 }
 

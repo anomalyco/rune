@@ -6,7 +6,7 @@ use core::fmt;
 use core::ops::{Bound, Deref, DerefMut, Range, RangeBounds};
 use std::sync::{Arc, Mutex};
 
-use objc2_metal::{MTLPurgeableState, MTLResource};
+use rune_objc::metal::MTLPurgeableState;
 
 use crate::types::{
     BufferAddress, BufferAsyncError, BufferSize, BufferUsages, CompilationInfo,
@@ -462,7 +462,7 @@ impl Texture {
             crate::PurgeableState::Volatile => MTLPurgeableState::Volatile,
             crate::PurgeableState::Empty => MTLPurgeableState::Empty,
         };
-        let prev = MTLResource::setPurgeableState(&**mtl, target);
+        let prev = mtl.set_purgeable_state(target);
         !matches!(
             (state, prev),
             (crate::PurgeableState::NonVolatile, MTLPurgeableState::Empty)
