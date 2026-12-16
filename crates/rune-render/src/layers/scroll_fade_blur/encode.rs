@@ -27,14 +27,23 @@ impl Renderer {
         let Some(active) = self.layers.scroll_fade_blur.get(layer_index) else { return };
         let Some(pipelines) = self.layers.scroll_fade_blur.pipelines.as_ref() else { return };
         let layer_fmt = self.layer_format();
-        let Some(pass1_pipeline) = pipelines.get_pass1(layer_fmt) else { return };
+        let pass1_pipeline = pipelines.get_pass1(layer_fmt);
         let l = self.layers.plan[layer_index];
         let mut recorded: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
         for (edge, slot) in active.strips.iter().enumerate() {
             let Some(st) = slot else { continue };
             if st.skip_render {
+                // Register the read dependency while `encoder` has no active render pass (Metal
+                // rejects `on_submitted_work_done` while a pass is open) so later prepares allocate
+                // a fresh strip instead of overwriting this strip's textures, uniforms, or quad.
+                if st.tmp.width() > 0 && st.tmp.height() > 0 {
+                    self.layers
+                        .encode_tracker
+                        .record_reader(encoder, Arc::clone(&st.src.encode_sync));
+                }
                 continue;
             }
+            let Some(pass1_pipeline) = pass1_pipeline else { continue };
             let src_size = [st.src.texture.width(), st.src.texture.height()];
             let tmp_tex_size = [st.tmp.width(), st.tmp.height()];
             let Some(cap_size) = validated_strip_extent(st.geom.cap_rect, src_size) else { continue };
@@ -402,9 +411,22 @@ impl Renderer {
             && let Some(pipeline) = pipelines.get_pass2(format, blend_mode)
         {
             for st in active.strips.iter().flatten() {
-                if st.tmp.width() == 0 || st.tmp.height() == 0 {
+                if st.tmp.width() == 0
+                    || st.tmp.height() == 0
+                    || scissor_for_rect_bounded(
+                        st.geom.vis_rect,
+                        origin,
+                        size,
+                        restore_outer,
+                        clamped_bound,
+                    )
+                    .is_none()
+                {
                     continue;
                 }
+                // Reader tracking for `st.skip_render` runs in `encode_scroll_fade_blur_layer`
+                // before the pass opens (`Borrowed` has no encoder, and Metal locks `encoder` while
+                // `Owned`'s render pass is active).
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &st.composite, &[]);
                 pass.set_bind_group(1, &st.pass2_bind, &[]);

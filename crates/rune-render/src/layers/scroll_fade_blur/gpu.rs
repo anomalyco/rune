@@ -20,6 +20,7 @@ struct StripRenderSig {
     cap_rect: [u32; 4],
     tmp_rect: [u32; 4],
     edge_dir: [u32; 4],
+    valid_bounds: [u32; 4],
     curve: [u32; 2],
     format: rune_gpu::TextureFormat,
     srgb_blend: bool,
@@ -423,6 +424,7 @@ impl Renderer {
         &self,
         layer_index: usize,
         geom: &StripGeometry,
+        valid_bounds: [f32; 4],
         exempt: &[ScrollFadeExemptRange],
         instances: &[Instance],
     ) -> Option<StripRenderSig> {
@@ -487,6 +489,7 @@ impl Renderer {
             cap_rect: crate::damaged::f32x4_bits(geom.cap_rect),
             tmp_rect: crate::damaged::f32x4_bits(geom.tmp_rect),
             edge_dir: crate::damaged::f32x4_bits(geom.edge_dir),
+            valid_bounds: crate::damaged::f32x4_bits(valid_bounds),
             curve: [
                 crate::damaged::f32_bits(geom.strip_width_px),
                 crate::damaged::f32_bits(geom.sigma_edge_px),
@@ -566,7 +569,8 @@ impl Renderer {
             for edge in 0..4 {
                 let Some(geom) = layout.strips[edge] else { continue };
                 let Some((cap_bucket, cap_ext, tmp_bucket)) = buckets[edge] else { continue };
-                let sig = self.compute_strip_render_sig(index, &geom, &draw.exempt_ranges, instances);
+                let p1 = geom.pass1_uniforms(draw.clip_rect);
+                let sig = self.compute_strip_render_sig(index, &geom, p1.valid_bounds, &draw.exempt_ranges, instances);
                 let fits = |st: &StripTarget| {
                     !st.src.encode_sync.has_unsubmitted()
                         && !st.src.encode_sync.has_unsubmitted_readers()
@@ -605,7 +609,6 @@ impl Renderer {
                     st.src.encode_sync.invalidate();
                     let proj = [geom.cap_rect[0], geom.cap_rect[1], cap_ext[0] as f32, cap_ext[1] as f32];
                     self.layers.slabs.write_projection_cached(st.src.slab_slot.index(), proj, ctx, &mut self.layers.descriptor_commit);
-                    let p1 = geom.pass1_uniforms(draw.clip_rect);
                     self.layers.descriptor_commit.write_pod(&mut st.pass1_cache, staging, &st.pass1_uniform, &p1, ctx);
                 }
                 let p2 = geom.pass2_uniforms(draw.clip_rect);

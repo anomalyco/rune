@@ -464,7 +464,10 @@ pub(crate) fn clamp_scissor_rect(rect: [u32; 4], size: [u32; 2]) -> Option<[u32;
     }
     let x1 = x.saturating_add(w).min(size[0]);
     let y1 = y.saturating_add(h).min(size[1]);
-    (x1 > x && y1 > y).then_some([x, y, x1 - x, y1 - y])
+    if x1 <= x || y1 <= y {
+        return None;
+    }
+    Some([x, y, x1 - x, y1 - y])
 }
 
 /// Intersects two `[x, y, width, height]` scissor rects using saturating integer math, returning
@@ -475,7 +478,10 @@ pub(crate) fn intersect_scissor_rects(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 
     let y0 = a[1].max(b[1]);
     let x1 = a[0].saturating_add(a[2]).min(b[0].saturating_add(b[2]));
     let y1 = a[1].saturating_add(a[3]).min(b[1].saturating_add(b[3]));
-    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some([x0, y0, x1 - x0, y1 - y0])
 }
 
 /// Converts window-space `[x0, y0, x1, y1]` into a clamped, non-empty scissor `[x, y, w, h]`

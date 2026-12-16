@@ -129,6 +129,12 @@ fn scissor_clamp_and_saturation_rejects_invalid_and_overflow_bounds() {
         Some([25, 15, u32::MAX - 25, 15]),
     );
     assert_eq!(intersect_scissor_rects([0, 0, 10, 10], [10, 10, 5, 5]), None);
+    // Strictly disjoint rects must not underflow `x1 - x0` / `y1 - y0` in debug builds.
+    assert_eq!(intersect_scissor_rects([0, 0, 10, 10], [20, 0, 10, 10]), None);
+    assert_eq!(intersect_scissor_rects([0, 0, 10, 10], [0, 25, 10, 10]), None);
+    assert_eq!(intersect_scissor_rects([30, 30, 10, 10], [0, 0, 5, 5]), None);
+    assert_eq!(intersect_scissor_rects([0, 0, 10, 10], [u32::MAX, u32::MAX, 1, 1]), None);
+    assert_eq!(clamp_scissor_rect([100, 100, 10, 10], [64, 48]), None);
 }
 
 #[test]
@@ -234,6 +240,11 @@ fn make_top_sfb(clip: [f32; 4], strip_width_px: f32) -> (LayerScrollFadeBlurDraw
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn top_strip(r: &crate::Renderer) -> &gpu::StripTarget {
+    r.layers.scroll_fade_blur.get(0).expect("active sfb").strips[1].as_ref().expect("top strip")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn strip_reuse_requires_confirmed_target_encode_sync() {
     let Some((device, queue)) = test_device_and_queue() else { return };
@@ -248,10 +259,6 @@ fn strip_reuse_requires_confirmed_target_encode_sync() {
         make_rect([4.0, 4.0, 120.0, 120.0], [1.0, 0.0, 0.0, 1.0]),
         crate::Instance::end_layer(),
     ];
-    let top_strip = |r: &crate::Renderer| {
-        r.layers.scroll_fade_blur.get(0).expect("active sfb").strips[1].as_ref().expect("top strip")
-    };
-
     renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&draw));
     renderer.next_instances(1, None, &instances);
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
@@ -362,9 +369,6 @@ fn child_bind_group_cache_hits_and_invalidates_on_resource_change() {
             crate::Instance::end_layer(),
             crate::Instance::end_layer(),
         ]
-    };
-    let top_strip = |r: &crate::Renderer| {
-        r.layers.scroll_fade_blur.get(0).expect("active sfb").strips[1].as_ref().expect("top strip")
     };
     let make_globals_buf = || {
         rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
@@ -539,4 +543,127 @@ fn draw_scroll_fade_blur_clamps_overflowing_outer_scissor_to_owned_attachment() 
     assert_eq!(active.scissor(), Some([10, 10, 38, 22]));
     drop(active);
     drop(enc);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cached_strip_read_tracks_reader_and_blocks_reuse_until_submit() {
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    crate::layers::register_layer_effects();
+    let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let mut atlas = rune_text::Atlas::new();
+    let vp = (128u32, 128u32);
+    let (draw, begin) = make_top_sfb([0.0, 0.0, 128.0, 128.0], 24.0);
+    let mut instances = vec![
+        begin,
+        make_rect([4.0, 4.0, 120.0, 120.0], [1.0, 0.0, 0.0, 1.0]),
+        crate::Instance::end_layer(),
+    ];
+
+    // Seed and confirm the strip on Frame 1, then promote `skip_render = true` on Frame 2.
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&draw));
+    renderer.next_instances(1, None, &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    let mut enc1 = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc1);
+    renderer.submit(&queue, enc1);
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
+
+    renderer.next_instances(2, None, &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert!(top_strip(&renderer).skip_render);
+    let cached_id = top_strip(&renderer).src.identity;
+    let cached_sync = std::sync::Arc::clone(&top_strip(&renderer).src.encode_sync);
+    let cached_tmp = top_strip(&renderer).tmp.clone_handle();
+    let cached_quad = top_strip(&renderer).quad.clone_handle();
+    assert!(!cached_sync.has_unsubmitted_readers());
+
+    // Frame 2 hits the cached strip and records a reader on the unsubmitted encoder.
+    let mut reader_enc = device.create_command_encoder(&Default::default());
+    let mut first = true;
+    renderer.encode_scroll_fade_blur_layer(&mut reader_enc, 0, &mut first, None);
+    assert!(cached_sync.has_unsubmitted_readers());
+
+    // While `reader_enc` is held, a re-prepare allocates a fresh strip instead of overwriting
+    // the in-flight strip's textures, uniforms, or quad buffer.
+    instances[1].fill = [0.0, 1.0, 0.0, 1.0];
+    renderer.next_instances(3, None, &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert!(!top_strip(&renderer).skip_render);
+    assert_ne!(top_strip(&renderer).src.identity, cached_id);
+    assert_ne!(top_strip(&renderer).tmp.as_ref(), &cached_tmp);
+    assert_ne!(top_strip(&renderer).quad.as_ref(), &cached_quad);
+
+    // Dropping `reader_enc` unsubmitted clears `has_unsubmitted_readers()` cleanly.
+    drop(reader_enc);
+    assert!(!cached_sync.has_unsubmitted_readers());
+
+    // Once a reader submits via `Renderer::submit`, an unchanged cached strip is reused in place.
+    let mut enc3 = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc3);
+    renderer.submit(&queue, enc3);
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
+    renderer.next_instances(4, None, &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert!(top_strip(&renderer).skip_render);
+    let steady_id = top_strip(&renderer).src.identity;
+    let mut reader_enc2 = device.create_command_encoder(&Default::default());
+    let mut first = true;
+    renderer.encode_scroll_fade_blur_layer(&mut reader_enc2, 0, &mut first, None);
+    assert!(top_strip(&renderer).src.encode_sync.has_unsubmitted_readers());
+    renderer.submit(&queue, reader_enc2);
+    assert!(!top_strip(&renderer).src.encode_sync.has_unsubmitted_readers());
+    renderer.prepare_layers(&device, &queue, &instances, vp);
+    assert_eq!(top_strip(&renderer).src.identity, steady_id);
+    assert!(top_strip(&renderer).skip_render);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fractional_clip_edge_shift_changes_valid_bounds_and_misses_strip_cache() {
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    crate::layers::register_layer_effects();
+    let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let mut atlas = rune_text::Atlas::new();
+    let vp = (128u32, 128u32);
+
+    // Both clip widths ceil to 128 and share the same `cap_rect`, `tmp_rect`, and top `edge_dir`,
+    // while differing in Pass 1 `valid_bounds[2]` (`hi_x`).
+    let (draw_a, begin_a) = make_top_sfb([0.0, 0.0, 127.8, 128.0], 24.0);
+    let (draw_b, begin_b) = make_top_sfb([0.0, 0.0, 127.2, 128.0], 24.0);
+    let geom_a = draw_a.strip_layout().strips[1].expect("strip a");
+    let geom_b = draw_b.strip_layout().strips[1].expect("strip b");
+    assert_eq!(geom_a.cap_rect, geom_b.cap_rect);
+    assert_eq!(geom_a.tmp_rect, geom_b.tmp_rect);
+    assert_eq!(geom_a.edge_dir, geom_b.edge_dir);
+    assert_ne!(
+        geom_a.pass1_uniforms(draw_a.clip_rect).valid_bounds,
+        geom_b.pass1_uniforms(draw_b.clip_rect).valid_bounds,
+    );
+
+    let rect = make_rect([4.0, 4.0, 120.0, 120.0], [1.0, 0.0, 0.0, 1.0]);
+    let instances_a = [begin_a, rect, crate::Instance::end_layer()];
+    let instances_b = [begin_b, rect, crate::Instance::end_layer()];
+
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&draw_a));
+    renderer.next_instances(1, None, &instances_a);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances_a, vp);
+    let mut enc1 = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc1);
+    renderer.submit(&queue, enc1);
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
+
+    renderer.next_instances(2, None, &instances_a);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances_a, vp);
+    assert!(top_strip(&renderer).skip_render);
+
+    // Shifting only the fractional right clip edge must invalidate the cached strip.
+    let staging = renderer.uploads.staging.as_ref().expect("staging").clone();
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&draw_b));
+    assert!(!renderer.can_keep_unchanged_layers(instances_b.len(), vp, &staging));
+    renderer.next_instances(3, None, &instances_b);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances_b, vp);
+    assert!(!top_strip(&renderer).skip_render);
 }
