@@ -138,7 +138,7 @@ fn offset_pitch_and_shift_getters_track_active_drag() {
 fn edges_empty_single_zero_height_negative_cancel_and_huge_dy() {
     let mut empty = Reorder::new().gap(2.0);
     empty.follow(0, 0, 0.0, 30.0, 24.0);
-    assert_eq!((empty.dragging(), empty.target(), empty.end(false)), (Some(0), None, None));
+    assert_eq!((empty.dragging(), empty.target(), empty.end(false)), (None, None, None));
 
     let mut single = Reorder::new().gap(2.0);
     single.follow(0, 1, 0.0, 30.0, 24.0);
@@ -247,4 +247,100 @@ fn sidebar_row_at_exact_drag_threshold_selects_without_arming_reorder() {
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.selected, 1, "past threshold drag must not fire on_select");
+}
+
+#[test]
+fn mid_drag_list_shrink_past_dragged_index_clears_target_and_never_emits_oob_drop() {
+    let mut r = Reorder::new().gap(2.0);
+    r.follow(4, 5, 0.0, -52.0, 24.0);
+    assert_eq!((r.dragging(), r.target()), (Some(4), Some(2)));
+    assert_eq!((r.shift(2), r.shift(3)), (26.0, 26.0));
+
+    // List shrinks past the dragged index (4 >= 2): target clears, neighbours reset, release cancels.
+    r.follow(1, 2, 0.0, -52.0, 24.0);
+    assert_eq!((r.dragging(), r.target()), (Some(4), None));
+    assert_eq!((r.shift(0), r.shift(1), r.shift(2), r.shift(3)), (0.0, 0.0, 0.0, 0.0));
+    assert_eq!(r.end(false), None);
+    assert_eq!((r.held(), r.dragging(), r.target(), r.shift(4)), (false, None, None, 0.0));
+
+    // Exact boundary (from == count) also clears target and cancels release.
+    r.follow(3, 4, 0.0, -52.0, 24.0);
+    assert_eq!(r.target(), Some(1));
+    r.follow(3, 3, 0.0, -52.0, 24.0);
+    assert_eq!((r.target(), r.end(false)), (None, None));
+
+    // Pressed row shrinks out of bounds before entering Dragging (both inside and past slop).
+    let mut pressed_in_slop = Reorder::new().gap(2.0);
+    pressed_in_slop.press(4, [0.0, 100.0]);
+    pressed_in_slop.drag(1, 2, [0.0, 102.0], 0.0, 2.0, 24.0);
+    assert_eq!((pressed_in_slop.held(), pressed_in_slop.dragging(), pressed_in_slop.target()), (false, None, None));
+
+    let mut pressed = Reorder::new().gap(2.0);
+    pressed.press(4, [0.0, 100.0]);
+    pressed.drag(1, 2, [0.0, 60.0], 0.0, -40.0, 24.0);
+    assert_eq!((pressed.held(), pressed.dragging(), pressed.target(), pressed.end(false)), (false, None, None, None));
+
+    // Idle follow with index >= count never enters Dragging.
+    let mut idle = Reorder::new().gap(2.0);
+    idle.follow(2, 2, 0.0, -40.0, 24.0);
+    assert_eq!((idle.held(), idle.dragging(), idle.target(), idle.end(false)), (false, None, None, None));
+
+    // Partial shrink that keeps from < count clamps target to the new last index.
+    let mut partial = Reorder::new().gap(2.0);
+    partial.follow(1, 5, 0.0, 78.0, 24.0);
+    assert_eq!(partial.target(), Some(4));
+    partial.follow(1, 3, 0.0, 78.0, 24.0);
+    assert_eq!(partial.target(), Some(2));
+    assert_eq!(partial.end(false), Some((1, 2)));
+}
+
+#[test]
+fn non_finite_move_after_shrink_validates_bounds_without_poisoning_offset() {
+    for bad_dy in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        // Active drag shrunk past `from` (4 >= 2): clears target and neighbours, preserves offset.
+        let mut r = Reorder::new().gap(2.0);
+        r.follow(4, 5, 0.0, -52.0, 24.0);
+        assert_eq!((r.dragging(), r.target(), r.last_count()), (Some(4), Some(2), Some(5)));
+        r.follow(1, 2, 0.0, bad_dy, 24.0);
+        assert_eq!((r.dragging(), r.target(), r.offset(), r.last_count()), (Some(4), None, Some(-52.0), Some(2)));
+        assert_eq!((r.shift(0), r.shift(1), r.shift(2)), (0.0, 0.0, 0.0));
+        assert_eq!(r.end(false), None);
+        assert_eq!((r.held(), r.dragging(), r.target(), r.last_count()), (false, None, None, None));
+
+        // Exact boundary (`from == count`) and empty list (`count == 0`).
+        r.follow(3, 4, 0.0, -52.0, 24.0);
+        r.follow(3, 3, 0.0, bad_dy, 24.0);
+        assert_eq!((r.dragging(), r.target(), r.offset(), r.end(false)), (Some(3), None, Some(-52.0), None));
+
+        r.follow(0, 3, 0.0, 52.0, 24.0);
+        r.follow(0, 0, 0.0, bad_dy, 24.0);
+        assert_eq!((r.dragging(), r.target(), r.offset(), r.end(false)), (Some(0), None, Some(52.0), None));
+
+        // Partial shrink (`from < count`, `to >= count`): clamps target to `count - 1`.
+        let mut partial = Reorder::new().gap(2.0);
+        partial.follow(1, 5, 0.0, 78.0, 24.0);
+        assert_eq!(partial.target(), Some(4));
+        partial.follow(1, 3, 0.0, bad_dy, 24.0);
+        assert_eq!(
+            (partial.dragging(), partial.target(), partial.offset(), partial.last_count()),
+            (Some(1), Some(2), Some(78.0), Some(3)),
+        );
+        assert_eq!(partial.end(false), Some((1, 2)));
+
+        // Pressed row shrunk out of bounds releases; in-bounds stays pressed.
+        let mut pressed = Reorder::new().gap(2.0);
+        pressed.press(4, [0.0, 100.0]);
+        pressed.follow(1, 2, 0.0, bad_dy, 24.0);
+        assert_eq!((pressed.held(), pressed.dragging(), pressed.target(), pressed.end(false)), (false, None, None, None));
+
+        let mut pressed_ok = Reorder::new().gap(2.0);
+        pressed_ok.press(1, [0.0, 100.0]);
+        pressed_ok.follow(1, 2, 0.0, bad_dy, 24.0);
+        assert_eq!((pressed_ok.held(), pressed_ok.dragging(), pressed_ok.target()), (true, None, None));
+
+        // Idle out-of-bounds follow stays released.
+        let mut idle = Reorder::new().gap(2.0);
+        idle.follow(2, 2, 0.0, bad_dy, 24.0);
+        assert_eq!((idle.held(), idle.dragging(), idle.target(), idle.end(false)), (false, None, None, None));
+    }
 }
