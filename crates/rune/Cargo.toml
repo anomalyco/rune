@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "spellcheck", "svg", "svg-raster", "text-edit", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -26,7 +26,7 @@ json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "run
 cpu-boot = []
 # Full deterministic cross-platform text stack (`harfrust`, `skrifa`, `rune-unicode`, Windfoil
 # GPU outlines, rich spans, SVG icons, and system-font discovery), forwarded to
-# `rune-text/text-full`. Enabled by `default` (via `rune-text/default`).
+# `rune-text/text-full`. Enabled by `default` (alongside `rune-text/default`).
 text-full = ["rune-text/text-full"]
 # Opt-in lean OS-native text shaper and `R8Unorm` glyph mask rasterizer (`SystemTextEngine`),
 # forwarded to `rune-text/text-system` (DirectWrite on Windows, CoreText/CoreGraphics on Apple,
@@ -36,13 +36,13 @@ text-system = ["rune-text/text-system"]
 # to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
 # `AppSpec::fonts` supplies the app's own fonts, or opt into only `embedded-sans` / `embedded-mono`
 # with `default-features = false`.
-embedded-fonts = ["embedded-sans", "embedded-mono", "rune-text/embedded-fonts"]
+embedded-fonts = ["text-full", "embedded-sans", "embedded-mono", "rune-text/embedded-fonts"]
 # Bundle Inter (Regular, Medium, SemiBold) without bundling IBM Plex Mono on web.
-embedded-sans = ["rune-text/embedded-sans"]
+embedded-sans = ["text-full", "rune-text/embedded-sans"]
 # Alias for `embedded-sans`.
 embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular on browser `wasm32` without bundling Inter.
-embedded-mono = ["rune-text/embedded-mono"]
+embedded-mono = ["text-full", "rune-text/embedded-mono"]
 # Web (`wasm32`): enable JS Promise Integration (JSPI) task fibers (`rune::task::start_runners`,
 # `rune::task::wait`, `rune::task::sleep`). Automatically compiled out when building with
 # `target_feature = "atomics"`, where `js-sys` omits `jspi_block_on_promise`. Off (for example with
@@ -159,13 +159,13 @@ ogg-audio = ["macos-media", "rune-media?/ogg-audio"]
 # `AppSpec::fonts`, `FontConfig`, and `rune::text::{add_font, decode_woff2}`. Off by default on
 # native targets so minimal windows omit `rune-brotli` (and its 122 KB static dictionary);
 # browser `wasm32` always enables WOFF2 decoding for fetched web fonts.
-woff2 = ["rune-text/woff2"]
+woff2 = ["text-full", "rune-text/woff2"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings in `rune-image` (`from_url.js`) and
 # `rune-text` (`platform_text.js`, `fonts/collate/web.js`, `raster/browser_platform.js`,
 # `segmenter/web.js`, and Canvas 2D color SVG icons). Off (for example with
 # `default-features = false`), those companion crates emit no `wasm-bindgen` JS snippets. No
 # effect on native or WASI targets.
-web-browser = ["rune-image/web-browser", "rune-text/web-browser"]
+web-browser = ["text-full", "rune-image/web-browser", "rune-text/web-browser"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
@@ -178,7 +178,7 @@ web-video = ["media", "rune-media?/web-video"]
 # naming `png` on any target, `ClipboardImage::from_rgba`, `DragImage::from_rgba`, and 8-bit
 # `write_png` keep working via the dependency-free stored-block PNG writer, browser `wasm32`
 # decodes PNG/ICNS through `createImageBitmap`, and native PNG decode paths return unsupported.
-png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs"]
+png = ["text-full", "rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs"]
 # Native JPEG decoding (`zune-jpeg`). Off on native targets, JPEG bytes resolve
 # to `Image::error` naming `jpeg`. No effect on web, where the browser decodes JPEG.
 jpeg = ["rune-image/jpeg"]
@@ -210,7 +210,7 @@ icc = ["rune-image/icc"]
 pdf-preview = ["rune-image/pdf-preview"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
 # scalable Linux app icons, rasterized by pure-Rust `rune-svg`. Off, those images resolve to `Image::error`.
-svg = ["rune-image/svg", "rune-text/svg"]
+svg = ["text-full", "rune-image/svg", "rune-text/svg"]
 # Include embedded bitmap images when rasterizing SVGs. Plain `svg` stays vector-only.
 svg-raster = ["svg", "rune-image/svg-raster"]
 # Opt-in SVG `<text>` rasterization using app-supplied font bytes (`SvgRasterOptions`,

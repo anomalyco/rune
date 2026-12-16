@@ -10,6 +10,7 @@ use rune_core::tok::TextStyle;
 use super::block::Block;
 use super::engine::{Alignment, BaseDirection, BrokenParagraph};
 use super::fonts::FamilyFeatureMap;
+use super::locales::Language;
 use super::span::{CertifiedSpans, PillChip, Span};
 use super::styles::{InlineBoxRun, LineHeightMode, LineWidgetRun, SpanBoxRun, SpanStyle};
 
@@ -82,6 +83,15 @@ pub fn mix_family_features(key: u64, features: &FamilyFeatureMap) -> u64 { mix(k
 pub fn mix_mono_tab_columns(key: u64, tab_columns: NonZeroU8) -> u64 { mix(key, tab_columns) }
 #[doc(hidden)]
 pub fn mix_line_height_mode(key: u64, mode: LineHeightMode) -> u64 { mix(key, mode) }
+#[doc(hidden)]
+pub fn mix_language(key: u64, language: Option<Language>) -> u64 {
+    let Some(lang) = language else {
+        return key;
+    };
+    let mut h = rune_core::FxHasher::default();
+    (key, 0x6c61_6e67_7561_6765u64, lang).hash(&mut h);
+    h.finish()
+}
 #[doc(hidden)]
 pub fn mix_no_wrap_ranges(key: u64, no_wrap_ranges: &[(u32, u32)]) -> u64 { mix(key, no_wrap_ranges) }
 #[doc(hidden)]

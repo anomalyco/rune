@@ -229,7 +229,7 @@ rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }
 rune-staging = { path = "crates/rune-staging" }
 rune-svg = { path = "crates/rune-svg", default-features = false }
-rune-text = { path = "crates/rune-text", default-features = false, features = ["text-full"] }
+rune-text = { path = "crates/rune-text", default-features = false }
 rune-time = { path = "crates/rune-time" }
 rune-toml = { path = "crates/rune-toml" }
 rune-transfer = { path = "crates/rune-transfer", default-features = false }
