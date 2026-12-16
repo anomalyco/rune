@@ -16,7 +16,8 @@
 //! - **OpenType layout & complex-script shaping** (`GDEF` v1.0–1.3, `GSUB` types 1–8 with
 //!   expansion-bomb caps, `GPOS` types 1–9, per-glyph feature masks on [`ShapeBuffer`], automatic
 //!   Arabic/Syriac joining, Hebrew mark ordering, Hangul Jamo composition/decomposition, Indic,
-//!   Thai/Lao, Khmer, Myanmar, and Tibetan shaping via [`ComplexShaper`], plus [`ShapePlan`] and
+//!   Thai/Lao, Khmer, Myanmar, Tibetan, and Universal Shaping Engine (USE) shaping via
+//!   [`ComplexShaper`], plus [`ShapePlan`] and
 //!   RTL mirroring).
 //! - **Color, bitmap & `SVG ` glyphs** (`CPAL` v0/v1, `COLR` v0/v1 paint graphs, `sbix` strikes
 //!   with bounded `'dupe'` resolution, `CBLC`/`CBDT` and `EBLC`/`EBDT` index formats 1–5 and image
@@ -76,9 +77,10 @@ pub use ot::{
     ComplexShaper, DEFAULT_FEATURES, Direction, FeatureSetting, Gdef, GlyphClass, Gpos, Gsub,
     IndicCategory, IndicScript, JOINING_TABLE_BYTES, JoiningType, MAX_GSUB_EXPANSION_BASE,
     MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS, MAX_NESTING_DEPTH, MAX_SYLLABLE_LEN, ShapeBuffer,
-    ShapePlan, compose_syllable, compute_joining_masks, decompose_syllable, glyph_mask,
-    guess_script_direction, hebrew_combining_class, indic_category, is_default_ignorable,
-    is_hangul_syllable, joining_type, lookup_flag, thai_combining_class, tibetan_combining_class,
+    ShapePlan, USE_TABLE_BYTES, UseCategory, compose_syllable, compute_joining_masks,
+    decompose_syllable, glyph_mask, guess_script_direction, hebrew_combining_class, indic_category,
+    is_default_ignorable, is_hangul_syllable, joining_type, lookup_flag, thai_combining_class,
+    tibetan_combining_class, use_category,
 };
 pub use outline::{GlyphMetrics, OutlineSink, Rect, outline_glyph, outline_glyph_scaled};
 pub use sfnt::{
