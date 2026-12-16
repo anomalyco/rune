@@ -184,6 +184,12 @@ impl<'a> HlslWriter<'a> {
                  uint _rune_array_len_rw(RWByteAddressBuffer _b, uint _off, uint _stride) { uint _s; _b.GetDimensions(_s); return (_s > _off) ? ((_s - _off) / _stride) : 0u; }\n",
             );
         }
+        if module_calls_builtin(ast, "atomicCompareExchangeWeak") {
+            self.out.push_str(
+                "struct _rune_atomic_cmp_exch_u32 { uint old_value; bool exchanged; };\n\
+                 struct _rune_atomic_cmp_exch_i32 { int old_value; bool exchanged; };\n",
+            );
+        }
         if self.has_rw_storage() {
             self.write_rw_atomic_helpers();
         }
@@ -292,6 +298,12 @@ impl<'a> HlslWriter<'a> {
                 writeln!(self.out, "int _rune_rw_atomic_{tag}_i(RWByteAddressBuffer _b, uint _o, int _v) {{ uint _c = _b.Load(_o); [allow_uav_condition] while (true) {{ uint _p; _b.InterlockedCompareExchange(_o, _c, asuint({cmp}(asint(_c), _v)), _p); if (_p == _c) return asint(_p); _c = _p; }} return 0; }}").ok();
             }
         }
+        if module_calls_builtin(ast, "atomicCompareExchangeWeak") {
+            self.out.push_str(
+                "_rune_atomic_cmp_exch_u32 _rune_rw_atomic_cmpxchg_u32(RWByteAddressBuffer _b, uint _o, uint _c, uint _v) { uint _p; _b.InterlockedCompareExchange(_o, _c, _v, _p); _rune_atomic_cmp_exch_u32 _r; _r.old_value = _p; _r.exchanged = (_p == _c); return _r; }\n\
+                 _rune_atomic_cmp_exch_i32 _rune_rw_atomic_cmpxchg_i32(RWByteAddressBuffer _b, uint _o, int _c, int _v) { uint _p; _b.InterlockedCompareExchange(_o, asuint(_c), asuint(_v), _p); _rune_atomic_cmp_exch_i32 _r; _r.old_value = asint(_p); _r.exchanged = (_r.old_value == _c); return _r; }\n",
+            );
+        }
     }
 
     fn write_int_div_mod_helpers(&mut self, has_div: bool, has_mod: bool) {
@@ -344,6 +356,7 @@ impl<'a> HlslWriter<'a> {
             "atomicLoad" => 1,
             "atomicStore" | "atomicAdd" | "atomicSub" | "atomicMin" | "atomicMax"
             | "atomicAnd" | "atomicOr" | "atomicXor" | "atomicExchange" => 2,
+            "atomicCompareExchangeWeak" => 3,
             _ => return None,
         };
         if args.len() != expected {
@@ -357,6 +370,14 @@ impl<'a> HlslWriter<'a> {
             let (sfx, ty) = if signed { ("i", "int") } else { ("u", "uint") };
             if callee == "atomicLoad" {
                 return Some(format!("_rune_rw_atomic_load_{sfx}({buf}, {off})"));
+            }
+            if callee == "atomicCompareExchangeWeak" {
+                let c = self.emit_expr(&args[1]);
+                let v = self.emit_expr(&args[2]);
+                let tag = if signed { "i32" } else { "u32" };
+                return Some(format!(
+                    "_rune_rw_atomic_cmpxchg_{tag}({buf}, {off}, ({ty})({c}), ({ty})({v}))"
+                ));
             }
             let tag = match callee {
                 "atomicStore" => "store",
@@ -380,6 +401,17 @@ impl<'a> HlslWriter<'a> {
             let zero = if signed { "0" } else { "0u" };
             self.hoisted_stmts.borrow_mut().push(format!("{ty} {tmp}; InterlockedOr({place}, {zero}, {tmp});"));
             return Some(tmp);
+        }
+        if callee == "atomicCompareExchangeWeak" {
+            let cmp = self.emit_expr(&args[1]);
+            let val = self.emit_expr(&args[2]);
+            let st = if signed { "_rune_atomic_cmp_exch_i32" } else { "_rune_atomic_cmp_exch_u32" };
+            let cmp_tmp = self.alloc_temp("_rune_ac");
+            let res_tmp = self.alloc_temp("_rune_ar");
+            self.hoisted_stmts.borrow_mut().push(format!(
+                "{ty} {cmp_tmp} = ({ty})({cmp}); {ty} {tmp}; InterlockedCompareExchange({place}, {cmp_tmp}, ({ty})({val}), {tmp}); {st} {res_tmp}; {res_tmp}.old_value = {tmp}; {res_tmp}.exchanged = ({tmp} == {cmp_tmp});"
+            ));
+            return Some(res_tmp);
         }
         let v = self.emit_expr(&args[1]);
         if callee == "atomicStore" {

@@ -43,15 +43,11 @@ pub(super) fn collect_hlsl_buffer_structs(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum HlslLoopFrame {
     Plain,
-    Continuing(usize),
-    SwitchInContinuing(usize),
-}
-
-pub(super) fn continuing_flag_name(depth: usize) -> String {
-    if depth == 0 { "_rune_cont".to_owned() } else { format!("_rune_cont_{depth}") }
+    Continuing(String),
+    SwitchInContinuing(String),
 }
 
 /// Actual emitted HLSL byte size of `ty` (independent of any WGSL `@size(N)` attribute).
@@ -171,9 +167,9 @@ pub(super) fn format_hlsl_f32(v: f64) -> String {
         return if v.is_nan() {
             "0.0".to_owned()
         } else if v.is_sign_positive() {
-            "1.#INF".to_owned()
+            "asfloat(0x7f800000u)".to_owned()
         } else {
-            "-1.#INF".to_owned()
+            "asfloat(0xff800000u)".to_owned()
         };
     }
     let s = format!("{v}");
@@ -268,18 +264,97 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
-    fn const_array_spec(&self, name: &str) -> Option<(String, u32)> {
-        let c = *self.const_map.get(name)?;
-        let entered = self.const_visiting.borrow_mut().insert(name.to_owned());
-        if !entered {
-            return None;
+    fn is_trivial_index(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Lit(_) => true,
+            Expr::Ident(name) => {
+                self.locals.contains_key(name)
+                    || self.local_array_elems.contains_key(name)
+                    || !self.raw_storage.contains_key(name)
+            }
+            _ => false,
         }
-        let spec = self.resolve_hlsl_array_spec(c.ty.as_ref(), Some(&c.init));
-        self.const_visiting.borrow_mut().remove(name);
-        spec
     }
 
-    pub(super) fn resolve_hlsl_array_spec(
+    /// Emits an index expression, materializing non-trivial expressions into a fresh temporary
+    /// inside function bodies so compound assignments evaluate each index operand only once.
+    pub(super) fn emit_index_cached(&self, index: &Expr) -> String {
+        let emitted = self.emit_expr(index);
+        if !self.in_function_body || self.is_trivial_index(index) {
+            return emitted;
+        }
+        let ty = if self.infer_hlsl_expr_type(index) == "int" { "int" } else { "uint" };
+        let tmp = self.alloc_temp("_rune_idx");
+        self.hoisted_stmts.borrow_mut().push(format!("{ty} {tmp} = ({ty})({emitted});"));
+        tmp
+    }
+
+    /// Emits a non-storage assignment target with any non-trivial subscript hoisted once.
+    pub(super) fn emit_lhs_cached(&self, expr: &Expr) -> String {
+        match expr {
+            Expr::Index { base, index } => {
+                let b = self.emit_lhs_cached(base);
+                let i = self.emit_index_cached(index);
+                format!("{b}[{i}]")
+            }
+            Expr::Member { base, field } => {
+                format!("{}.{}", self.emit_lhs_cached(base), hlsl_ident(field))
+            }
+            Expr::Unary { op: UnOp::AddrOf | UnOp::Deref, expr: inner } => {
+                format!("({})", self.emit_lhs_cached(inner))
+            }
+            _ => self.emit_expr(expr),
+        }
+    }
+
+    pub(super) fn const_array_spec(&self, start: &str) -> Option<(String, u32)> {
+        let mut chain: Vec<&'a str> = Vec::new();
+        let mut seen: HashSet<&'a str> = HashSet::new();
+        let mut hit_active = false;
+        let mut cur = start;
+        let resolved = loop {
+            let cached = self.const_array_cache.borrow().get(cur).cloned();
+            if let Some(spec) = cached {
+                break spec;
+            }
+            let Some(&c) = self.const_map.get(cur) else {
+                break None;
+            };
+            let key = c.name.as_str();
+            if !seen.insert(key) {
+                break None;
+            }
+            let entered = self.const_visiting.borrow_mut().insert(key.to_owned());
+            if !entered {
+                hit_active = true;
+                break None;
+            }
+            chain.push(key);
+            if let Some(spec) = self.resolve_direct_array_spec(c.ty.as_ref(), Some(&c.init)) {
+                break Some(spec);
+            }
+            match &c.init {
+                Expr::Ident(next) => cur = next.as_str(),
+                _ => break None,
+            }
+        };
+        if !chain.is_empty() {
+            let mut visiting = self.const_visiting.borrow_mut();
+            for &key in &chain {
+                visiting.remove(key);
+            }
+            drop(visiting);
+            if !hit_active {
+                let mut cache = self.const_array_cache.borrow_mut();
+                for key in chain {
+                    cache.insert(key, resolved.clone());
+                }
+            }
+        }
+        resolved
+    }
+
+    fn resolve_direct_array_spec(
         &self,
         ty: Option<&TypeExpr>,
         init: Option<&Expr>,
@@ -322,6 +397,17 @@ impl<'a> HlslWriter<'a> {
                 self.eval_array_len_arg(targs.get(1))?
             };
             return Some((elem_ty, len));
+        }
+        None
+    }
+
+    pub(super) fn resolve_hlsl_array_spec(
+        &self,
+        ty: Option<&TypeExpr>,
+        init: Option<&Expr>,
+    ) -> Option<(String, u32)> {
+        if let Some(spec) = self.resolve_direct_array_spec(ty, init) {
+            return Some(spec);
         }
         if let Some(Expr::Ident(n)) = init
             && !self.locals.contains_key(n)
@@ -567,6 +653,14 @@ impl<'a> HlslWriter<'a> {
             }
             Expr::Member { base, field } => {
                 let base_ty = self.infer_hlsl_expr_type(base);
+                match (base_ty.as_str(), field.as_str()) {
+                    ("_rune_atomic_cmp_exch_u32", "old_value") => return "uint".to_owned(),
+                    ("_rune_atomic_cmp_exch_i32", "old_value") => return "int".to_owned(),
+                    ("_rune_atomic_cmp_exch_u32" | "_rune_atomic_cmp_exch_i32", "exchanged") => {
+                        return "bool".to_owned();
+                    }
+                    _ => {}
+                }
                 if let Some(sl) = self.module.struct_layout(&base_ty)
                     && let Some(fl) = sl.fields.iter().find(|f| f.name == *field)
                 {

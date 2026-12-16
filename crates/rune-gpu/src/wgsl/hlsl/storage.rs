@@ -208,6 +208,14 @@ impl<'a> HlslWriter<'a> {
     }
 
     fn resolve_raw_storage_place(&self, expr: &Expr) -> Option<(String, bool, String, Type)> {
+        self.resolve_raw_storage_place_inner(expr, false)
+    }
+
+    fn resolve_raw_storage_place_inner(
+        &self,
+        expr: &Expr,
+        cache_indices: bool,
+    ) -> Option<(String, bool, String, Type)> {
         match expr {
             Expr::Ident(name)
                 if !self.locals.contains_key(name) && !self.local_array_elems.contains_key(name) =>
@@ -216,7 +224,8 @@ impl<'a> HlslWriter<'a> {
                 Some((hlsl_ident(name), self.is_rw_storage(name), "0u".to_owned(), ty.clone()))
             }
             Expr::Member { base, field } => {
-                let (buf, is_rw, base_off, base_ty) = self.resolve_raw_storage_place(base)?;
+                let (buf, is_rw, base_off, base_ty) =
+                    self.resolve_raw_storage_place_inner(base, cache_indices)?;
                 let Type::Struct(sn) = base_ty else { return None };
                 let sl = self.module.struct_layout_for(&sn, false)?;
                 let fl = sl.fields.iter().find(|f| f.name == *field)?;
@@ -228,7 +237,8 @@ impl<'a> HlslWriter<'a> {
                 Some((buf, is_rw, off, fl.ty.clone()))
             }
             Expr::Index { base, index } => {
-                let (buf, is_rw, base_off, base_ty) = self.resolve_raw_storage_place(base)?;
+                let (buf, is_rw, base_off, base_ty) =
+                    self.resolve_raw_storage_place_inner(base, cache_indices)?;
                 let (step_stride, elem_ty) = match base_ty {
                     Type::Array { elem, stride, .. } => (stride.max(4), *elem),
                     Type::Mat(_, r, Scalar::F32) => {
@@ -236,7 +246,11 @@ impl<'a> HlslWriter<'a> {
                     }
                     _ => return None,
                 };
-                let idx = self.emit_expr(index);
+                let idx = if cache_indices {
+                    self.emit_index_cached(index)
+                } else {
+                    self.emit_expr(index)
+                };
                 let step = format!("((uint)({idx}) * {step_stride}u)");
                 let off = if base_off == "0u" { step } else { format!("({base_off} + {step})") };
                 Some((buf, is_rw, off, elem_ty))
@@ -292,8 +306,15 @@ impl<'a> HlslWriter<'a> {
         op: AssignOp,
         rhs: &Expr,
     ) -> Option<String> {
-        let (buf, _, off, elem_ty) = self.resolve_raw_storage_place(lhs)?;
+        let saved_hoisted = self.hoisted_stmts.borrow().len();
+        let Some((buf, _, off, elem_ty)) =
+            self.resolve_raw_storage_place_inner(lhs, op != AssignOp::Assign)
+        else {
+            self.hoisted_stmts.borrow_mut().truncate(saved_hoisted);
+            return None;
+        };
         if matches!(elem_ty, Type::Array { .. }) {
+            self.hoisted_stmts.borrow_mut().truncate(saved_hoisted);
             return None;
         }
         let rhs_s = self.emit_expr(rhs);

@@ -504,6 +504,20 @@ pub(super) fn resolve_std_builtin_return(
         | "textureNumLevels" | "textureNumLayers" | "textureNumSamples" | "atomicLoad"
         | "atomicAdd" | "atomicSub" | "atomicMax" | "atomicMin" | "atomicAnd" | "atomicOr"
         | "atomicXor" | "atomicExchange" => Type::Scalar(Scalar::U32),
+        "atomicCompareExchangeWeak" if arg_tys.len() == 3 => {
+            let signed = matches!(
+                arg_tys.first(),
+                Some(Type::Ptr { inner, .. }) if matches!(inner.as_ref(), Type::Atomic(Scalar::I32))
+            );
+            Type::Struct(
+                if signed {
+                    "__atomic_compare_exchange_result<i32>"
+                } else {
+                    "__atomic_compare_exchange_result<u32>"
+                }
+                .to_owned(),
+            )
+        }
         "unpack2x16float" | "unpack2x16snorm" | "unpack2x16unorm" => Type::Vec(2, Scalar::F32),
         "unpack4x8snorm" | "unpack4x8unorm" => Type::Vec(4, Scalar::F32),
         "textureDimensions" if matches!(arg_tys.len(), 1 | 2) => match arg_tys.first() {

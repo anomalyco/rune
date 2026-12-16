@@ -86,6 +86,7 @@ pub(super) struct HlslWriter<'a> {
     local_rename_counter: u64,
     pub(super) const_map: HashMap<&'a str, &'a ConstDecl>,
     pub(super) const_types_cache: RefCell<HashMap<String, String>>,
+    pub(super) const_array_cache: RefCell<HashMap<&'a str, Option<(String, u32)>>>,
     pub(super) const_visiting: RefCell<HashSet<String>>,
     continuing_stack: Vec<HlslLoopFrame>,
     pub(super) in_function_body: bool,
@@ -101,7 +102,7 @@ pub(super) enum IoKind {
 }
 
 impl<'a> HlslWriter<'a> {
-    fn new(module: &'a ValidatedModule, opts: &'a HlslOptions) -> Self {
+    pub(super) fn new(module: &'a ValidatedModule, opts: &'a HlslOptions) -> Self {
         let struct_names = module.structs().keys().cloned().collect();
         let mut io_struct_kinds = HashMap::new();
         for f in &module.ast.functions {
@@ -156,6 +157,7 @@ impl<'a> HlslWriter<'a> {
             local_rename_counter: 0,
             const_map,
             const_types_cache: RefCell::new(HashMap::new()),
+            const_array_cache: RefCell::new(HashMap::new()),
             const_visiting: RefCell::new(HashSet::new()),
             continuing_stack: Vec::new(),
             in_function_body: false,
@@ -190,13 +192,25 @@ impl<'a> HlslWriter<'a> {
         self.write_hoisted(&stmts, pad);
     }
 
-    fn continuing_depth(&self) -> usize {
-        self.continuing_stack.iter().filter(|f| matches!(f, HlslLoopFrame::Continuing(_))).count()
+    fn alloc_continuing_flag(&mut self) -> String {
+        if self.reserved_names.insert("_rune_cont".to_owned()) {
+            return "_rune_cont".to_owned();
+        }
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("_rune_cont_{n}");
+            if self.reserved_names.insert(candidate.clone()) {
+                return candidate;
+            }
+            n += 1;
+        }
     }
 
-    fn active_continuing_depth(&self) -> Option<usize> {
+    fn active_continuing_flag(&self) -> Option<String> {
         match self.continuing_stack.last() {
-            Some(&HlslLoopFrame::Continuing(d) | &HlslLoopFrame::SwitchInContinuing(d)) => Some(d),
+            Some(HlslLoopFrame::Continuing(flag) | HlslLoopFrame::SwitchInContinuing(flag)) => {
+                Some(flag.clone())
+            }
             _ => None,
         }
     }
@@ -390,7 +404,17 @@ impl<'a> HlslWriter<'a> {
                 let r = self.emit_expr(rhs);
                 self.flush_hoisted(&pad);
                 if !r.is_empty() {
-                    writeln!(self.out, "{pad}(void)({r});").ok();
+                    let ty = self.infer_hlsl_expr_type(rhs);
+                    let is_struct = self.struct_names.contains(&ty)
+                        || matches!(
+                            ty.as_str(),
+                            "_rune_atomic_cmp_exch_u32" | "_rune_atomic_cmp_exch_i32"
+                        );
+                    if is_struct {
+                        writeln!(self.out, "{pad}{r};").ok();
+                    } else {
+                        writeln!(self.out, "{pad}(void)({r});").ok();
+                    }
                 }
             }
             Stmt::IncrDecr { lhs, incr, .. } => {
@@ -457,9 +481,9 @@ impl<'a> HlslWriter<'a> {
                 writeln!(self.out, "{pad}}}").ok();
             }
             Stmt::Switch { selector, cases, .. } => {
-                let cont_depth = self.active_continuing_depth();
-                if let Some(d) = cont_depth {
-                    self.continuing_stack.push(HlslLoopFrame::SwitchInContinuing(d));
+                let cont_flag = self.active_continuing_flag();
+                if let Some(flag) = &cont_flag {
+                    self.continuing_stack.push(HlslLoopFrame::SwitchInContinuing(flag.clone()));
                 }
                 let sel = self.emit_expr(selector);
                 self.flush_hoisted(&pad);
@@ -487,17 +511,17 @@ impl<'a> HlslWriter<'a> {
                     }
                 }
                 writeln!(self.out, "{pad}}}").ok();
-                if let Some(d) = cont_depth {
+                if let Some(flag) = cont_flag {
                     self.continuing_stack.pop();
-                    writeln!(self.out, "{pad}if ({}) {{ break; }}", continuing_flag_name(d)).ok();
+                    writeln!(self.out, "{pad}if ({flag}) {{ break; }}").ok();
                 }
             }
             Stmt::Break(_) => {
                 writeln!(self.out, "{pad}break;").ok();
             }
             Stmt::Continue(_) => {
-                if let Some(d) = self.active_continuing_depth() {
-                    writeln!(self.out, "{pad}{} = true; break;", continuing_flag_name(d)).ok();
+                if let Some(flag) = self.active_continuing_flag() {
+                    writeln!(self.out, "{pad}{flag} = true; break;").ok();
                 } else {
                     writeln!(self.out, "{pad}continue;").ok();
                 }
@@ -559,10 +583,9 @@ impl<'a> HlslWriter<'a> {
                 self.write_scoped_stmts(body, indent + 1)?;
                 self.continuing_stack.pop();
             } else {
-                let depth = self.continuing_depth();
-                let flag = continuing_flag_name(depth);
+                let flag = self.alloc_continuing_flag();
                 writeln!(self.out, "{inner_pad}bool {flag} = false;\n{inner_pad}do {{").ok();
-                self.continuing_stack.push(HlslLoopFrame::Continuing(depth));
+                self.continuing_stack.push(HlslLoopFrame::Continuing(flag.clone()));
                 self.write_scoped_stmts(body, indent + 2)?;
                 self.continuing_stack.pop();
                 writeln!(
@@ -589,8 +612,7 @@ impl<'a> HlslWriter<'a> {
         cont: &[Stmt],
         indent: usize,
     ) -> Result<(), WgslError> {
-        let depth = self.continuing_depth();
-        let flag = continuing_flag_name(depth);
+        let flag = self.alloc_continuing_flag();
         let pre_pad = "    ".repeat(indent + 1);
         let body_pad = "    ".repeat(indent + 2);
         let saved_locals = self.locals.clone();
@@ -598,7 +620,7 @@ impl<'a> HlslWriter<'a> {
         let saved_renames = self.local_renames.clone();
         let saved_out = std::mem::take(&mut self.out);
         let mut pre_decls = Vec::new();
-        self.continuing_stack.push(HlslLoopFrame::Continuing(depth));
+        self.continuing_stack.push(HlslLoopFrame::Continuing(flag.clone()));
         let mut body_res = Ok(());
         for s in body {
             let r = match s {
@@ -749,5 +771,4 @@ impl<'a> HlslWriter<'a> {
             _ => Ok(String::new()),
         }
     }
-
 }

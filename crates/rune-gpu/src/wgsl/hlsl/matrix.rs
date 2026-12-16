@@ -508,7 +508,11 @@ impl<'a> HlslWriter<'a> {
     }
 
     pub(super) fn emit_assign_expr(&self, lhs: &Expr, op: AssignOp, rhs: &Expr) -> String {
-        let l = self.emit_expr(lhs);
+        let l = if op == AssignOp::Assign {
+            self.emit_expr(lhs)
+        } else {
+            self.emit_lhs_cached(lhs)
+        };
         let r = self.emit_expr(rhs);
         if op == AssignOp::Assign {
             return format!("{l} = {r}");
@@ -561,7 +565,7 @@ impl<'a> HlslWriter<'a> {
         let sl = self.module.struct_layout(&base_ty)?;
         let fl = sl.fields.iter().find(|f| f.name == *field)?;
         let Type::Mat(c, 2, sc) = fl.ty else { return None };
-        let b = self.emit_expr(base);
+        let b = self.emit_lhs_cached(base);
         let fid = hlsl_ident(field);
         let r = self.emit_expr(rhs);
         let mat_ty = format!("{}{c}x2", hlsl_scalar(sc));
@@ -664,6 +668,14 @@ impl<'a> HlslWriter<'a> {
             "atomicLoad" | "atomicAdd" | "atomicSub" | "atomicMax" | "atomicMin" | "atomicAnd"
             | "atomicOr" | "atomicXor" | "atomicExchange" => Some(
                 if self.atomic_arg_is_signed(args.first()) { "int" } else { "uint" }.to_owned(),
+            ),
+            "atomicCompareExchangeWeak" => Some(
+                if self.atomic_arg_is_signed(args.first()) {
+                    "_rune_atomic_cmp_exch_i32"
+                } else {
+                    "_rune_atomic_cmp_exch_u32"
+                }
+                .to_owned(),
             ),
             "atomicStore" => Some("void".to_owned()),
             "length"

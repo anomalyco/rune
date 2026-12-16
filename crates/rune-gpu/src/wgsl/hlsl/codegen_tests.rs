@@ -3,15 +3,15 @@
 //! constructors, operators, pack/bit/texture builtins, keyword escaping, short-circuiting,
 //! `loop`/`continuing` scoping, and exhaustive `switch` returns.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::bindings::{collect_reachability, topo_sorted_reachable_helpers};
 use super::helpers::{format_hlsl_f32, hlsl_ident};
 use super::matrix::topo_sorted_consts;
-use super::{HlslOptions, emit_hlsl};
-use crate::wgsl::ast::{ConstDecl, Expr, FnDecl, Literal, Stmt};
+use super::{HlslOptions, HlslWriter, emit_hlsl};
+use crate::wgsl::ast::{ConstDecl, Expr, FnDecl, Literal, Stmt, TemplateArg, TypeExpr};
 use crate::wgsl::lexer::Span;
-use crate::wgsl::parser::parse_module;
 use crate::wgsl::tests::verify_hlsl_with_fxc;
 use crate::wgsl::{compile_to_hlsl, parse_and_validate};
 
@@ -50,8 +50,8 @@ fn untyped_const_dag_and_deep_chain_compile_in_linear_time_without_overflow() {
             < rev_hlsl.source.find("static const float c47 =").expect("rev c47")
     );
 
-    assert_eq!(format_hlsl_f32(f64::INFINITY), "1.#INF");
-    assert_eq!(format_hlsl_f32(f64::NEG_INFINITY), "-1.#INF");
+    assert_eq!(format_hlsl_f32(f64::INFINITY), "asfloat(0x7f800000u)");
+    assert_eq!(format_hlsl_f32(f64::NEG_INFINITY), "asfloat(0xff800000u)");
     assert_eq!(format_hlsl_f32(f64::NAN), "0.0");
 
     let mut chain_src = String::new();
@@ -469,11 +469,6 @@ fn _r_keep_sum(a: f32, b: f32) -> f32 {
     verify_hlsl_with_fxc("builtins_keywords_control_flow", &hlsl.source, &hlsl.entry_points);
 
     // Verify `continuing` visibility of `body`-declared bindings and reachability shadowing.
-    let base_src = "\
-        @group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;\n\
-        @group(0) @binding(1) var<uniform> shadow_g: u32;\n\
-        @compute @workgroup_size(1)\n\
-        fn cs_cont() { out_buf[0u] = shadow_g; }\n";
     let cont_src = "\
         @group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;\n\
         @group(0) @binding(1) var<uniform> shadow_g: u32;\n\
@@ -492,13 +487,220 @@ fn _r_keep_sum(a: f32, b: f32) -> f32 {
             }\n\
             out_buf[0u] = acc;\n\
         }\n";
-    let mut validated = parse_and_validate(base_src).expect("validate base");
-    validated.ast = parse_module(cont_src).expect("parse continuing scope");
     let opts = HlslOptions { entry_point: Some("cs_cont".to_owned()), ..Default::default() };
-    let cont_hlsl = emit_hlsl(&validated, &opts).expect("emit continuing scope");
+    let cont_hlsl = compile_to_hlsl(cont_src, &opts).expect("compile continuing scope");
     assert!(cont_hlsl.source.contains("uint shadow_g = (uint)0;"), "HLSL:\n{}", cont_hlsl.source);
     assert!(cont_hlsl.source.contains("shadow_g = 1u;"), "HLSL:\n{}", cont_hlsl.source);
     assert!(cont_hlsl.source.contains("i += shadow_g;"), "HLSL:\n{}", cont_hlsl.source);
     assert!(!cont_hlsl.source.contains("_U_shadow_g"), "shadowed global must be pruned:\n{}", cont_hlsl.source);
     verify_hlsl_with_fxc("continuing_body_scope", &cont_hlsl.source, &cont_hlsl.entry_points);
+}
+
+#[test]
+fn atomic_compare_exchange_weak_inf_overrides_and_continuing_collisions_compile_fxc() {
+    let src = r#"
+override pinf: f32 = 0.0;
+override ninf: f32 = 0.0;
+struct Buf {
+    head: atomic<u32>,
+    shead: atomic<i32>,
+    tail: array<u32>,
+}
+var<workgroup> wg_cnt: atomic<u32>;
+var<workgroup> wg_signed: atomic<i32>;
+@group(0) @binding(0) var<storage, read_write> buf: Buf;
+
+fn pick_cmp(x: u32) -> u32 {
+    return x & 1u;
+}
+
+fn cont_collision_outer() -> u32 {
+    let _rune_cont: u32 = 10u;
+    var i: u32 = 0u;
+    var acc: u32 = 0u;
+    loop {
+        if (i == 1u) { continue; }
+        acc += _rune_cont + i;
+        continuing {
+            i += 1u;
+            break if i >= 3u;
+        }
+    }
+    return acc;
+}
+
+fn cont_collision_inner() -> u32 {
+    var i: u32 = 0u;
+    var acc: u32 = 0u;
+    loop {
+        let _rune_cont: u32 = 1u;
+        let _rune_cont_1: u32 = 2u;
+        if (i == 1u) { continue; }
+        acc += _rune_cont + _rune_cont_1;
+        continuing {
+            i += _rune_cont;
+            break if i >= 3u;
+        }
+    }
+    return acc;
+}
+
+@compute @workgroup_size(1)
+fn cs_main(@builtin(local_invocation_index) li: u32) {
+    let r_u = atomicCompareExchangeWeak(&wg_cnt, pick_cmp(li), 1u);
+    let r_i = atomicCompareExchangeWeak(&wg_signed, 0i, -1i);
+    let s_u = atomicCompareExchangeWeak(&buf.head, 1u, 2u);
+    let s_i = atomicCompareExchangeWeak(&buf.shead, -2i, 3i);
+    _ = atomicCompareExchangeWeak(&wg_cnt, 1u, 2u);
+    let old_u = r_u.old_value;
+    let old_i = r_i.old_value;
+    let ok_u = r_u.exchanged;
+    let ok_si = s_i.exchanged;
+    buf.tail[0u] = old_u + u32(old_i) + s_u.old_value
+        + select(0u, 1u, ok_u)
+        + select(0u, 2u, r_i.exchanged)
+        + select(0u, 4u, s_u.exchanged)
+        + select(0u, 8u, ok_si)
+        + select(0u, 16u, pinf != ninf)
+        + cont_collision_outer()
+        + cont_collision_inner();
+}
+"#;
+    let opts = HlslOptions {
+        overrides: BTreeMap::from([
+            ("pinf".to_owned(), f64::INFINITY),
+            ("ninf".to_owned(), f64::NEG_INFINITY),
+        ]),
+        ..Default::default()
+    };
+    let hlsl = compile_to_hlsl(src, &opts).expect("compile cmpxchg/inf/continuing collisions");
+    let u32_struct = "struct _rune_atomic_cmp_exch_u32 { uint old_value; bool exchanged; };";
+    let i32_struct = "struct _rune_atomic_cmp_exch_i32 { int old_value; bool exchanged; };";
+    assert_eq!(hlsl.source.matches(u32_struct).count(), 1, "HLSL:\n{}", hlsl.source);
+    assert_eq!(hlsl.source.matches(i32_struct).count(), 1, "HLSL:\n{}", hlsl.source);
+    for snippet in [
+        "_rune_rw_atomic_cmpxchg_u32(buf, 0u,",
+        "_rune_rw_atomic_cmpxchg_i32(buf, 4u,",
+        "InterlockedCompareExchange(wg_cnt,",
+        "InterlockedCompareExchange(wg_signed,",
+        "const _rune_atomic_cmp_exch_u32 r_u =",
+        "const _rune_atomic_cmp_exch_i32 r_i =",
+        "const uint old_u = r_u.old_value;",
+        "const int old_i = r_i.old_value;",
+        "const bool ok_u = r_u.exchanged;",
+        "const bool ok_si = s_i.exchanged;",
+        "static const float pinf = asfloat(0x7f800000u);",
+        "static const float ninf = asfloat(0xff800000u);",
+        "bool _rune_cont_1 = false;",
+        "bool _rune_cont_2 = false;",
+    ] {
+        assert!(hlsl.source.contains(snippet), "missing `{snippet}` in:\n{}", hlsl.source);
+    }
+    assert!(!hlsl.source.contains("bool _rune_cont ="), "must avoid colliding with user _rune_cont:\n{}", hlsl.source);
+    assert!(!hlsl.source.contains("1.#INF"), "non-portable INF in:\n{}", hlsl.source);
+    let cs_body = &hlsl.source[hlsl.source.find("void cs_main").expect("cs_main")..];
+    assert_eq!(cs_body.matches("pick_cmp(").count(), 1, "compare arg must evaluate once:\n{cs_body}");
+    verify_hlsl_with_fxc("atomic_cmpxchg_inf_cont_collision", &hlsl.source, &hlsl.entry_points);
+
+    let wg_only = "\
+        var<workgroup> g: atomic<u32>;\n\
+        @compute @workgroup_size(1)\n\
+        fn cs_wg() {\n\
+            let r = atomicCompareExchangeWeak(&g, 0u, 1u);\n\
+            _ = r;\n\
+        }\n";
+    let wg_hlsl = compile_to_hlsl(wg_only, &HlslOptions::default()).expect("compile wg-only cmpxchg");
+    assert_eq!(wg_hlsl.source.matches(u32_struct).count(), 1, "HLSL:\n{}", wg_hlsl.source);
+    assert!(!wg_hlsl.source.contains("_rune_rw_atomic_cmpxchg_u32"), "HLSL:\n{}", wg_hlsl.source);
+    verify_hlsl_with_fxc("atomic_cmpxchg_wg_only", &wg_hlsl.source, &wg_hlsl.entry_points);
+}
+
+#[test]
+fn compound_assignment_caches_indices_and_const_array_spec_is_iterative() {
+    let src = r#"
+struct Buf {
+    head: atomic<u32>,
+    pad: u32,
+    tail: array<u32>,
+}
+var<workgroup> wg_cnt: atomic<u32>;
+@group(0) @binding(0) var<storage, read_write> buf: Buf;
+
+fn next_idx_a(x: u32) -> u32 { return x & 3u; }
+fn next_idx_b(x: u32) -> u32 { return (x + 1u) & 3u; }
+fn next_idx_i(x: i32) -> i32 { return x & 3i; }
+fn next_idx_c(x: u32) -> u32 { return x & 3u; }
+fn next_idx_d(x: u32) -> u32 { return x & 3u; }
+
+@compute @workgroup_size(1)
+fn cs_main(@builtin(local_invocation_index) li: u32) {
+    let _rune_idx_0: u32 = 0u;
+    var local_u: array<u32, 4> = array<u32, 4>(10u, 20u, 30u, 40u);
+    var local_f: array<f32, 4> = array<f32, 4>(1.5, 2.5, 3.5, 4.5);
+    local_u[next_idx_a(li)] += 1u;
+    local_u[next_idx_b(li)] /= 2u;
+    local_u[next_idx_i(i32(li))] %= 3u;
+    local_f[next_idx_d(li)] %= 0.5;
+    local_u[li] += 1u + _rune_idx_0;
+    buf.tail[next_idx_c(li)] += 5u;
+    buf.tail[atomicAdd(&wg_cnt, 1u)] += 1u;
+    buf.tail[0u] = local_u[0u] + local_u[1u] + u32(local_f[0u]);
+}
+"#;
+    let hlsl = compile_to_hlsl(src, &HlslOptions::default()).expect("compile compound index cache");
+    let cs_body = &hlsl.source[hlsl.source.find("void cs_main").expect("cs_main")..];
+    for callee in ["next_idx_a(", "next_idx_b(", "next_idx_i(", "next_idx_d(", "next_idx_c(", "InterlockedAdd(wg_cnt,"] {
+        assert_eq!(cs_body.matches(callee).count(), 1, "`{callee}` evaluated more than once:\n{cs_body}");
+    }
+    assert!(!cs_body.contains("uint _rune_idx_0 = (uint)("), "must skip reserved _rune_idx_0:\n{cs_body}");
+    assert!(cs_body.contains("int _rune_idx_"), "signed index temp should use int:\n{cs_body}");
+    assert!(cs_body.contains("local_u[li] += (1u + _rune_idx_0);"), "trivial ident index stays inline:\n{cs_body}");
+    verify_hlsl_with_fxc("compound_assign_index_cache", &hlsl.source, &hlsl.entry_points);
+
+    let mut len_src = String::new();
+    for i in (1..1024).rev() {
+        writeln!(len_src, "const n{i} = n{};", i - 1).unwrap();
+    }
+    len_src.push_str(
+        "const n0 = 4u;\n\
+         var<private> sized: array<f32, n1023>;\n\
+         @compute @workgroup_size(1)\n\
+         fn main() { _ = sized[0u]; }\n",
+    );
+    let len_hlsl = compile_to_hlsl(&len_src, &HlslOptions::default()).expect("compile const len chain");
+    assert!(len_hlsl.source.contains("static float sized[4] = (float[4])0;"), "HLSL:\n{}", len_hlsl.source);
+
+    let mut validated = parse_and_validate("@compute @workgroup_size(1) fn main() {}").expect("validate empty");
+    const DEEP: usize = 12_000;
+    validated.ast.consts = (0..DEEP)
+        .rev()
+        .map(|i| ConstDecl {
+            name: format!("a{i}"),
+            ty: if i == 0 {
+                Some(TypeExpr::Template {
+                    name: "array".to_owned(),
+                    args: vec![
+                        TemplateArg::Type(TypeExpr::Named("f32".to_owned())),
+                        TemplateArg::Expr(Expr::Lit(Literal::Int(4, None))),
+                    ],
+                })
+            } else {
+                None
+            },
+            init: if i == 0 {
+                Expr::Call { callee: "array".to_owned(), template_args: Vec::new(), args: Vec::new() }
+            } else {
+                Expr::Ident(format!("a{}", i - 1))
+            },
+            span: Span::default(),
+        })
+        .collect();
+    validated.ast.consts.push(ConstDecl { name: "cyc0".to_owned(), ty: None, init: Expr::Ident("cyc1".to_owned()), span: Span::default() });
+    validated.ast.consts.push(ConstDecl { name: "cyc1".to_owned(), ty: None, init: Expr::Ident("cyc0".to_owned()), span: Span::default() });
+    let writer = HlslWriter::new(&validated, &HlslOptions::default());
+    assert_eq!(writer.const_array_spec(&format!("a{}", DEEP - 1)), Some(("float".to_owned(), 4)));
+    assert_eq!(writer.const_array_cache.borrow().len(), DEEP);
+    assert_eq!(writer.const_array_spec("a1"), Some(("float".to_owned(), 4)));
+    assert_eq!(writer.const_array_spec("cyc0"), None);
+    assert!(writer.const_visiting.borrow().is_empty());
 }
