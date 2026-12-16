@@ -162,9 +162,11 @@ impl Adapter {
                 context,
                 activated_at,
             } => {
+                let update = update_factory();
+                update.tree.as_ref()?;
                 let activated_at = *activated_at;
                 let is_window_focused = context.read_tree().is_host_focused();
-                let tree = A11yTree::new(update_factory(), is_window_focused);
+                let tree = A11yTree::new(update, is_window_focused);
                 *context.write_tree() = tree;
                 context.clear_pending_scroll_offsets();
                 context.is_placeholder.store(false, Ordering::SeqCst);
@@ -283,10 +285,15 @@ impl Adapter {
                 *is_window_focused = is_focused;
                 None
             }
-            State::Placeholder { context, .. } | State::Active { context, .. } => {
+            State::Placeholder { context, .. } => {
+                context.write_tree().set_host_focused(is_focused);
+                None
+            }
+            State::Active { context, .. } => {
                 let mut handler = AdapterChangeHandler::new(context);
                 let mut tree = context.write_tree();
                 tree.update_host_focus(is_focused, &mut handler);
+                handler.finish(&tree);
                 Some(QueuedEvents(handler.queue))
             }
         }

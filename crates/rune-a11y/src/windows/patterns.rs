@@ -20,8 +20,8 @@ use super::table_scroll::{
     table_headers,
 };
 use super::util::{
-    QueuedEvent, StringBuffer, element_not_available, invalid_operation, not_implemented,
-    not_supported, safe_array_from_com_slice,
+    QueuedEvent, StringBuffer, element_not_available, element_not_enabled, invalid_operation,
+    not_implemented, not_supported, safe_array_from_com_slice,
 };
 use super::wrapper::{NodeWrapper, enqueue_property_change, long_value_unchanged};
 
@@ -117,6 +117,48 @@ impl PlatformNode {
                 UIA_WindowPatternId => wrapper.is_window_pattern_supported(),
                 _ => false,
             })
+        })
+    }
+
+    pub(super) fn set_value(&self, text: String) -> ComResult<()> {
+        self.do_complex_action(move |node, target_node, target_tree| {
+            if node.is_disabled() || node.is_read_only() {
+                return Err(element_not_enabled());
+            }
+            Ok(Some(ActionRequest {
+                action: Action::SetValue,
+                target_tree,
+                target_node,
+                data: Some(ActionData::Value(text.into())),
+            }))
+        })
+    }
+
+    pub(super) fn set_range_value(&self, value: f64) -> ComResult<()> {
+        if !value.is_finite() {
+            return Err(HResult::E_INVALIDARG);
+        }
+        self.do_complex_action(|node, target_node, target_tree| {
+            if node.is_disabled() || node.is_read_only() {
+                return Err(element_not_enabled());
+            }
+            let min = node.min_numeric_value().filter(|v| v.is_finite());
+            let max = node.max_numeric_value().filter(|v| v.is_finite());
+            let out_of_range = match (min, max) {
+                (Some(lo), Some(hi)) => lo <= hi && (value < lo || value > hi),
+                (Some(lo), None) => value < lo,
+                (None, Some(hi)) => value > hi,
+                (None, None) => false,
+            };
+            if out_of_range {
+                return Err(HResult::E_INVALIDARG);
+            }
+            Ok(Some(ActionRequest {
+                action: Action::SetValue,
+                target_tree,
+                target_node,
+                data: Some(ActionData::NumericValue(value)),
+            }))
         })
     }
 }
@@ -240,7 +282,7 @@ unsafe extern "system" fn value_set_value(this: *mut c_void, value: PCWSTR) -> H
             .map_err(|_| HResult::E_INVALIDARG)?;
         // SAFETY: `this` is non-null slot 5 of a live `PlatformNodeCom`.
         unsafe { node_at_slot::<5>(&this) }
-            .do_action(move || (Action::SetValue, Some(ActionData::Value(text.into()))))
+            .set_value(text)
     })
 }
 
@@ -280,7 +322,7 @@ unsafe extern "system" fn range_set_value(this: *mut c_void, value: f64) -> HRes
     ffi_guard_or(element_not_available(), || {
         // SAFETY: `this` is non-null slot 6 of a live `PlatformNodeCom`.
         unsafe { node_at_slot::<6>(&this) }
-            .do_action(|| (Action::SetValue, Some(ActionData::NumericValue(value))))
+            .set_range_value(value)
     })
 }
 prop_getter!(range_value, 6, UIA_RangeValuePatternId, numeric_value, f64);
