@@ -201,9 +201,75 @@ fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
     assert!(any_host.contains("w.flush_deferred_cursor_core(event_loop, self.app.rt());"));
 
     let os_cursor = read("src/input/cursor/os.rs");
-    assert!(os_cursor.contains("crate::platform::macos::in_live_resize(&window)"));
+    assert!(
+        !os_cursor.contains("PENDING")
+            && !os_cursor.contains("make_pending")
+            && os_cursor.contains("Cursor::Hidden => clear::set(window),")
+            && os_cursor.contains("CustomCursor::from_source(source)"),
+        "OsCursor must apply hidden cursors directly on demand with no deferred queue bypassing platform_sync",
+    );
+
+    let sync_start = platform_sync
+        .find("pub(in crate::window) fn sync_platform_core(")
+        .expect("find sync_platform_core");
+    let sync_end = platform_sync[sync_start..]
+        .find("pub(super) const fn should_skip_macos_cursor_sync(")
+        .expect("find end of sync_platform_core");
+    let sync_body = &platform_sync[sync_start..sync_start + sync_end];
+    assert!(
+        sync_body.contains("let in_live_resize = crate::platform::macos::in_live_resize(&l.window);")
+            && sync_body.contains("l.apply_cursor_core_for_live_resize(rt, focused, in_live_resize);"),
+        "sync_platform_core must guard macOS cursor sync on in_live_resize",
+    );
+
+    let flush_start = platform_sync
+        .find("pub(in crate::window) fn flush_deferred_cursor_core(")
+        .expect("find Win::flush_deferred_cursor_core");
+    let gated_body = &platform_sync[apply_end..flush_start];
+    assert!(
+        gated_body.contains("self.native.cursor_sync.on_sync(in_live_resize) == CursorSyncAction::Defer")
+            && gated_body.contains("return;"),
+        "Win::apply_cursor_core_for_live_resize must return early when on_sync defers",
+    );
+    let flush_end = platform_sync[flush_start..]
+        .find("pub(in crate::window) fn reassert_cursor_core(")
+        .expect("find end of Win::flush_deferred_cursor_core");
+    let flush_body = &platform_sync[flush_start..flush_start + flush_end];
+    assert!(
+        flush_body.contains("crate::platform::macos::in_live_resize(&self.window)")
+            && flush_body.contains("self.native.cursor_sync.on_post_resize_poll(in_live_resize)"),
+        "Win::flush_deferred_cursor_core must re-check in_live_resize before flushing",
+    );
+
+    let reassert_start = flush_start + flush_end;
+    let reassert_end = platform_sync[reassert_start..]
+        .find("pub(in crate::window) fn reset_cursor_core(")
+        .expect("find end of Win::reassert_cursor_core");
+    let reassert_body = &platform_sync[reassert_start..reassert_start + reassert_end];
+    assert!(
+        reassert_body.contains("crate::platform::macos::in_live_resize(&self.window)")
+            && reassert_body.contains("self.native.cursor_sync.on_reassert(in_live_resize)"),
+        "Win::reassert_cursor_core must defer image-cursor reasserts while in_live_resize",
+    );
+    assert_eq!(
+        platform_sync.matches("self.cursor.apply(").count(),
+        1,
+        "platform_sync.rs must funnel OsCursor::apply exclusively through apply_cursor_core_unchecked",
+    );
 
     let macos_cursor = read("src/platform/macos/cursor.rs");
-    assert!(macos_cursor.contains("sel!(columnResizeCursor)"));
-    assert!(macos_cursor.contains("sel!(rowResizeCursor)"));
+    assert!(
+        macos_cursor.contains(
+            "winit::platform::macos::ns_cursor_for_icon(crate::cursor::os::icon(other), mtm)"
+        ),
+        "platform::macos::cursor must delegate standard icons to rune-window's ns_cursor_for_icon",
+    );
+    let rw_macos_platform = read("../rune-window/src/platform/macos.rs");
+    assert!(
+        rw_macos_platform.contains("crate::macos::cursor::cursor_from_icon(icon, mtm)"),
+        "rune-window ns_cursor_for_icon must forward to cursor_from_icon",
+    );
+    let rw_macos_cursor = read("../rune-window/src/macos/cursor.rs");
+    assert!(rw_macos_cursor.contains("sel!(columnResizeCursor)"));
+    assert!(rw_macos_cursor.contains("sel!(rowResizeCursor)"));
 }
