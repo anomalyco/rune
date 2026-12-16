@@ -315,20 +315,40 @@ fn query_attr<T>(ctx: &mut SecurityContext, attr: u32, mut out: T) -> io::Result
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Handshake {
-    validated: bool,
-    needs_step: bool,
-    needs_read: usize,
-    retried_anon: bool,
+/// Explicit TLS handshake phase (tuple payload is minimum ciphertext bytes to read before SSPI).
+#[derive(Clone, Copy)]
+enum HandshakePhase {
+    AwaitingServer(usize),
+    RetriedAnon(usize),
+    CertVerified(usize),
+    CertVerifiedAnon(usize),
+    AwaitingCertCheck,
+    Complete,
 }
 
 #[derive(Clone, Copy)]
 enum State {
-    Handshaking(Handshake),
-    /// `(stream_sizes, min_bytes_to_read, peer_sent_eof)`.
-    Streaming(StreamSizes, usize, bool),
+    Handshaking(HandshakePhase),
+    /// Active TLS stream: `(stream_sizes, min_bytes_to_read)`.
+    Streaming(StreamSizes, usize),
+    /// Peer sent `close_notify` (or clean EOF between records); reads return `Ok(0)`.
+    PeerEof(StreamSizes),
     Closed,
+}
+
+fn step_phase(phase: HandshakePhase, rc: i32, need: usize) -> Result<HandshakePhase, i32> {
+    use HandshakePhase as P;
+    match (phase, rc) {
+        (P::AwaitingServer(_) | P::RetriedAnon(_), SEC_E_OK) => Ok(P::AwaitingCertCheck),
+        (P::CertVerified(_) | P::CertVerifiedAnon(_), SEC_E_OK) => Ok(P::Complete),
+        (P::AwaitingServer(_), SEC_I_CONTINUE | SEC_E_INCOMP) => Ok(P::AwaitingServer(need)),
+        (P::RetriedAnon(_), SEC_I_CONTINUE | SEC_E_INCOMP) => Ok(P::RetriedAnon(need)),
+        (P::CertVerified(_), SEC_I_CONTINUE | SEC_E_INCOMP) => Ok(P::CertVerified(need)),
+        (P::CertVerifiedAnon(_), SEC_I_CONTINUE | SEC_E_INCOMP) => Ok(P::CertVerifiedAnon(need)),
+        (P::AwaitingServer(_), SEC_I_INCOMP_CREDS) => Ok(P::RetriedAnon(0)),
+        (P::CertVerified(_), SEC_I_INCOMP_CREDS) => Ok(P::CertVerifiedAnon(0)),
+        (_, err) => Err(err),
+    }
 }
 
 /// Blocking Windows Schannel TLS stream implementing [`IoStream`].
@@ -345,7 +365,6 @@ pub(super) struct NativeStream {
     enc_in: Vec<u8>,
     dec_in: Vec<u8>,
     out_buf: Vec<u8>,
-    pending_plain_len: usize,
 }
 
 pub(super) fn handshake(host: &str, sock: Box<dyn IoStream>) -> rune_http::Result<NativeStream> {
@@ -370,22 +389,17 @@ pub(super) fn handshake(host: &str, sock: Box<dyn IoStream>) -> rune_http::Resul
     }
     let out_buf = hello.as_bytes().to_vec();
     drop(hello);
-    let (enc_in, dec_in, pending_plain_len) = (Vec::new(), Vec::new(), 0);
+    let (enc_in, dec_in) = (Vec::new(), Vec::new());
     let mut stream = NativeStream {
         context: SecurityContext(raw_ctx),
         cred,
         stream: sock,
         domain,
         use_sni,
-        state: State::Handshaking(Handshake {
-            needs_step: true,
-            needs_read: 1,
-            ..Default::default()
-        }),
+        state: State::Handshaking(HandshakePhase::AwaitingServer(1)),
         enc_in,
         dec_in,
         out_buf,
-        pending_plain_len,
     };
     match stream.drive_handshake() {
         Ok(_) => Ok(stream),
@@ -438,26 +452,42 @@ impl NativeStream {
 
     fn drive_handshake(&mut self) -> io::Result<StreamSizes> {
         loop {
-            let mut hs = match self.state {
-                State::Streaming(sizes, _, _) => return Ok(sizes),
+            let phase = match self.state {
+                State::Streaming(sizes, _) | State::PeerEof(sizes) => return Ok(sizes),
                 State::Closed => return Err(os_err(SEC_E_EXPIRED)),
-                State::Handshaking(hs) => hs,
+                State::Handshaking(phase) => phase,
             };
-            if !hs.validated && self.verify_peer_cert(!hs.needs_step)? {
-                hs.validated = true;
-                self.state = State::Handshaking(hs);
-            }
+            let need_read = match phase {
+                HandshakePhase::AwaitingCertCheck => {
+                    self.verify_peer_cert(true)?;
+                    self.state = State::Handshaking(HandshakePhase::Complete);
+                    continue;
+                }
+                HandshakePhase::AwaitingServer(n) if self.verify_peer_cert(false)? => {
+                    self.state = State::Handshaking(HandshakePhase::CertVerified(n));
+                    continue;
+                }
+                HandshakePhase::RetriedAnon(n) if self.verify_peer_cert(false)? => {
+                    self.state = State::Handshaking(HandshakePhase::CertVerifiedAnon(n));
+                    continue;
+                }
+                HandshakePhase::Complete => None,
+                HandshakePhase::AwaitingServer(n)
+                | HandshakePhase::RetriedAnon(n)
+                | HandshakePhase::CertVerified(n)
+                | HandshakePhase::CertVerifiedAnon(n) => Some(n),
+            };
             if !self.out_buf.is_empty() {
                 self.flush_out()?;
                 self.stream.flush()?;
             }
-            if !hs.needs_step {
+            let Some(need_read) = need_read else {
                 // SECPKG_ATTR_STREAM_SIZES = 4.
                 let sizes = query_attr(&mut self.context, 4, StreamSizes::default())?;
-                self.state = State::Streaming(sizes, usize::from(self.enc_in.is_empty()), false);
+                self.state = State::Streaming(sizes, usize::from(self.enc_in.is_empty()));
                 return Ok(sizes);
-            }
-            if hs.needs_read > 0 && self.read_encrypted(hs.needs_read)? == 0 {
+            };
+            if need_read > 0 && self.read_encrypted(need_read)? == 0 {
                 return Err(io_err(ErrorKind::UnexpectedEof, "EOF during TLS handshake"));
             }
             let in_len = self.enc_in.len();
@@ -475,26 +505,15 @@ impl NativeStream {
                 &raw mut in_d,
                 ptr::null_mut(),
             );
-            if rc == SEC_E_INCOMP {
-                hs.needs_read = missing_len(&in_b);
+            let next = if rc == SEC_E_INCOMP {
+                step_phase(phase, rc, missing_len(&in_b)).map_err(os_err)?
             } else {
-                let zero_read = match rc {
-                    SEC_E_OK => {
-                        hs.needs_step = false;
-                        true
-                    }
-                    SEC_I_CONTINUE => false,
-                    SEC_I_INCOMP_CREDS if !hs.retried_anon => {
-                        hs.retried_anon = true;
-                        true
-                    }
-                    err => return Err(os_err(err)),
-                };
+                let _valid = step_phase(phase, rc, 0).map_err(os_err)?;
                 self.enc_in.drain(..consumed_len(in_len, &in_b)?);
                 self.out_buf.extend_from_slice(tok.as_bytes());
-                hs.needs_read = usize::from(!zero_read && self.enc_in.is_empty());
-            }
-            self.state = State::Handshaking(hs);
+                step_phase(phase, rc, usize::from(self.enc_in.is_empty())).map_err(os_err)?
+            };
+            self.state = State::Handshaking(next);
         }
     }
 
@@ -604,8 +623,8 @@ impl NativeStream {
                     let _s = self.drive_handshake()?;
                     continue;
                 }
-                State::Streaming(_, _, true) | State::Closed => return Ok(0),
-                State::Streaming(sizes, needs_read, false) => (sizes, needs_read),
+                State::PeerEof(_) | State::Closed => return Ok(0),
+                State::Streaming(sizes, needs_read) => (sizes, needs_read),
             };
             if (needs_read > 0 || self.enc_in.is_empty())
                 && self.read_encrypted(needs_read.max(1))? == 0
@@ -613,7 +632,7 @@ impl NativeStream {
                 if !self.enc_in.is_empty() {
                     return Err(io_err(ErrorKind::UnexpectedEof, "EOF inside TLS record"));
                 }
-                self.state = State::Streaming(sizes, 0, true);
+                self.state = State::PeerEof(sizes);
                 return Ok(0);
             }
             let in_len = self.enc_in.len();
@@ -629,11 +648,12 @@ impl NativeStream {
                 unsafe { DecryptMessage(&raw mut self.context.0, &raw mut d, 0, ptr::null_mut()) };
             match rc {
                 SEC_E_OK => {
-                    let base = self.enc_in.as_ptr() as usize;
+                    let base = self.enc_in.as_ptr().addr();
                     if let Some(b) = bufs.iter().find(|b| b.kind == SECBUFFER_DATA && b.cb > 0) {
-                        let s = (b.pv as usize)
-                            .checked_sub(base)
-                            .ok_or_else(|| other("bad ptr"))?;
+                        let s =
+                            b.pv.addr()
+                                .checked_sub(base)
+                                .ok_or_else(|| other("bad ptr"))?;
                         let e = s
                             .checked_add(b.cb as usize)
                             .filter(|&e| e <= in_len)
@@ -645,15 +665,14 @@ impl NativeStream {
                         return Err(other("SSPI DecryptMessage made no progress"));
                     }
                     self.enc_in.drain(..consumed);
-                    self.state =
-                        State::Streaming(sizes, usize::from(self.enc_in.is_empty()), false);
+                    self.state = State::Streaming(sizes, usize::from(self.enc_in.is_empty()));
                 }
                 SEC_E_INCOMP => {
-                    self.state = State::Streaming(sizes, missing_len(&bufs), false);
+                    self.state = State::Streaming(sizes, missing_len(&bufs));
                 }
                 SEC_I_EXPIRED => {
                     self.enc_in.clear();
-                    self.state = State::Streaming(sizes, 0, true);
+                    self.state = State::PeerEof(sizes);
                     return Ok(0);
                 }
                 SEC_I_RENEGOTIATE => {
@@ -665,10 +684,7 @@ impl NativeStream {
                         return Err(other("too many TLS renegotiations"));
                     }
                     self.enc_in.drain(..consumed_len(in_len, &bufs)?);
-                    self.state = State::Handshaking(Handshake {
-                        needs_step: true,
-                        ..Default::default()
-                    });
+                    self.state = State::Handshaking(HandshakePhase::AwaitingServer(0));
                 }
                 err => return Err(os_err(err)),
             }
@@ -685,28 +701,27 @@ impl NativeStream {
         }
         let sizes = match self.state {
             State::Handshaking(_) => self.drive_handshake()?,
-            State::Streaming(sizes, _, _) => sizes,
+            State::Streaming(sizes, _) | State::PeerEof(sizes) => sizes,
             State::Closed => return Err(os_err(SEC_E_EXPIRED)),
         };
         if !self.out_buf.is_empty() {
             self.flush_out()?;
-            return Ok(mem::take(&mut self.pending_plain_len).min(buf.len()));
         }
         if sizes.max_msg == 0 {
             return Err(other("SSPI reported zero max TLS message size"));
         }
         let len = buf.len().min(sizes.max_msg as usize);
         self.encrypt_chunk(&buf[..len], &sizes)?;
-        self.pending_plain_len = len;
         self.flush_out()?;
-        self.pending_plain_len = 0;
         Ok(len)
     }
 }
 
 impl Drop for NativeStream {
     fn drop(&mut self) {
-        if !matches!(self.state, State::Streaming(..)) || !self.out_buf.is_empty() {
+        if !matches!(self.state, State::Streaming(..) | State::PeerEof(_))
+            || !self.out_buf.is_empty()
+        {
             return;
         }
         self.state = State::Closed;
@@ -757,7 +772,6 @@ impl Write for NativeStream {
     fn flush(&mut self) -> io::Result<()> {
         self.flush_out()
             .map_err(|e| map_stream_io_err(e, "TLS flush failed"))?;
-        self.pending_plain_len = 0;
         self.stream
             .flush()
             .map_err(|e| map_stream_io_err(e, "TLS flush failed"))
