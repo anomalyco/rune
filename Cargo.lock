@@ -2165,9 +2165,9 @@ name = "rune-i18n"
 version = "0.1.0"
 dependencies = [
  "js-sys",
- "objc2-foundation",
  "rune-core",
  "rune-json",
+ "rune-objc",
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
@@ -2180,8 +2180,6 @@ dependencies = [
  "js-sys",
  "jxl-oxide",
  "libc",
- "objc2",
- "objc2-foundation",
  "procwatch",
  "rav1d",
  "rune-avif-parse",
@@ -2190,6 +2188,7 @@ dependencies = [
  "rune-deflate",
  "rune-exr",
  "rune-jpeg",
+ "rune-objc",
  "rune-svg",
  "rune-webp",
  "rune-win32",
@@ -2283,8 +2282,8 @@ version = "0.1.0"
 name = "rune-mac"
 version = "0.0.1"
 dependencies = [
- "objc2",
  "rune-notify",
+ "rune-objc",
 ]
 
 [[package]]
@@ -2343,11 +2342,10 @@ dependencies = [
 name = "rune-notify"
 version = "0.0.1"
 dependencies = [
- "block2",
  "js-sys",
- "objc2",
  "rune-core",
  "rune-dbus",
+ "rune-objc",
  "rune-win32",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -2459,13 +2457,13 @@ version = "0.0.1"
 dependencies = [
  "bytemuck",
  "libc",
- "objc2",
  "procwatch",
  "rune-core",
  "rune-gpu",
  "rune-image",
  "rune-media",
  "rune-motion",
+ "rune-objc",
  "rune-paint",
  "rune-present",
  "rune-staging",
@@ -2483,9 +2481,8 @@ name = "rune-speech"
 version = "0.0.1"
 dependencies = [
  "js-sys",
- "objc2",
- "objc2-foundation",
  "rune-core",
+ "rune-objc",
  "rune-win32",
  "wasm-bindgen",
 ]

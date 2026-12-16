@@ -10,12 +10,10 @@ rune-core = { workspace = true }
 
 
 [target.'cfg(target_os = "ios")'.dependencies]
-objc2 = { workspace = true }
-block2 = { workspace = true }
+rune-objc = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { workspace = true }
-block2 = { workspace = true }
+rune-objc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rune-win32 = { workspace = true }

@@ -1,12 +1,15 @@
 //! `UNUserNotificationCenterDelegate` registration and notification-response parsing.
 
 use std::ffi::CStr;
+use std::mem;
 use std::ptr;
 use std::sync::{Once, OnceLock};
 
-use block2::Block;
-use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, ClassBuilder, Sel};
-use objc2::{class, msg_send, sel};
+use rune_objc::runtime::objc_getProtocol;
+use rune_objc::{
+    AnyObject, BOOL, Block, Class, ClassBuilder, Imp, Sel, autoreleasepool, class, from_objc_bool,
+    lookup_class, msg_send, sel,
+};
 
 use crate::Click;
 use crate::ios_format;
@@ -33,8 +36,8 @@ unsafe fn click_and_key(response: *mut AnyObject) -> Option<(Click, Option<Strin
         }
         let id = string(msg_send![request, identifier]).unwrap_or_default();
         let date_secs: Option<f64> = {
-            let has_date: bool = msg_send![notification, respondsToSelector: sel!(date)];
-            if has_date {
+            let has_date: BOOL = msg_send![notification, respondsToSelector: sel!(date)];
+            if from_objc_bool(has_date) {
                 let date: *mut AnyObject = msg_send![notification, date];
                 if date.is_null() {
                     None
@@ -60,16 +63,16 @@ unsafe fn click_and_key(response: *mut AnyObject) -> Option<(Click, Option<Strin
                     if key.is_null() {
                         continue;
                     }
-                    let key_is_str: bool = msg_send![key, isKindOfClass: str_cls];
-                    if !key_is_str {
+                    let key_is_str: BOOL = msg_send![key, isKindOfClass: ptr::from_ref(str_cls)];
+                    if !from_objc_bool(key_is_str) {
                         continue;
                     }
                     let value: *mut AnyObject = msg_send![info, objectForKey: key];
                     if value.is_null() {
                         continue;
                     }
-                    let val_is_str: bool = msg_send![value, isKindOfClass: str_cls];
-                    if val_is_str {
+                    let val_is_str: BOOL = msg_send![value, isKindOfClass: ptr::from_ref(str_cls)];
+                    if from_objc_bool(val_is_str) {
                         pairs.push((
                             string(key).unwrap_or_default(),
                             string(value).unwrap_or_default(),
@@ -80,9 +83,9 @@ unsafe fn click_and_key(response: *mut AnyObject) -> Option<(Click, Option<Strin
         }
         let action = string(msg_send![response, actionIdentifier]);
         let user_text = if action.as_deref().is_some_and(ios_format::is_custom_action) {
-            AnyClass::get(c"UNTextInputNotificationResponse").and_then(|text_cls| {
-                let typed: bool = msg_send![response, isKindOfClass: text_cls];
-                if typed { string(msg_send![response, userText]) } else { None }
+            lookup_class(c"UNTextInputNotificationResponse").and_then(|text_cls| {
+                let typed: BOOL = msg_send![response, isKindOfClass: ptr::from_ref(text_cls)];
+                if from_objc_bool(typed) { string(msg_send![response, userText]) } else { None }
             })
         } else {
             None
@@ -93,7 +96,7 @@ unsafe fn click_and_key(response: *mut AnyObject) -> Option<(Click, Option<Strin
     }
 }
 
-extern "C" fn did_receive(
+unsafe extern "C-unwind" fn did_receive(
     _this: *mut AnyObject,
     _cmd: Sel,
     _center: *mut AnyObject,
@@ -105,7 +108,7 @@ extern "C" fn did_receive(
     crate::caught("a notification callback", (), || {
         // SAFETY: `UNUserNotificationCenter` passes a live `UNNotificationResponse` (or null in
         // synthetic calls); `click_and_key` checks null and runs inside this autorelease pool.
-        let parsed = objc2::rc::autoreleasepool(|_| unsafe { click_and_key(response) });
+        let parsed = autoreleasepool(|| unsafe { click_and_key(response) });
         if let Some((click, dedup_key)) = parsed {
             crate::deliver_or_buffer(click, dedup_key);
         }
@@ -113,7 +116,7 @@ extern "C" fn did_receive(
     done.call(());
 }
 
-extern "C" fn will_present(
+unsafe extern "C-unwind" fn will_present(
     _this: *mut AnyObject,
     _cmd: Sel,
     _center: *mut AnyObject,
@@ -144,29 +147,49 @@ extern "C" fn will_present(
     done.call((ios_format::presentation_options(has_sound, has_badge),));
 }
 
-fn delegate_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+fn delegate_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
     CLASS.get_or_init(|| {
         const NAME: &CStr = c"RuneIosNotificationDelegate";
-        if let Some(c) = AnyClass::get(NAME) {
+        if let Some(c) = lookup_class(NAME) {
             return c;
         }
-        let Some(mut b) = ClassBuilder::new(NAME, class!(NSObject)) else {
-            return AnyClass::get(NAME).unwrap_or_else(|| class!(NSObject));
+        let Some(mut b) = ClassBuilder::new(class!(NSObject), NAME) else {
+            return lookup_class(NAME).unwrap_or_else(|| class!(NSObject));
         };
-        if let Some(p) = AnyProtocol::get(c"UNUserNotificationCenterDelegate") {
+        // SAFETY: `objc_getProtocol` accepts a NUL-terminated ASCII name and returns either null
+        // or a process-global `Protocol` descriptor valid for `'static`.
+        if let Some(p) =
+            unsafe { objc_getProtocol(c"UNUserNotificationCenterDelegate".as_ptr()).as_ref() }
+        {
             b.add_protocol(p);
         }
+        type DidReceiveImp = unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            &Block<dyn Fn()>,
+        );
+        type WillPresentImp = unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            &Block<dyn Fn(usize)>,
+        );
         // SAFETY: both `did_receive` and `will_present` match the Objective-C ABI and parameter
         // types of `UNUserNotificationCenterDelegate`'s optional selectors.
         unsafe {
             b.add_method(
                 sel!(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:),
-                did_receive as extern "C" fn(_, _, _, _, _),
+                mem::transmute::<DidReceiveImp, Imp>(did_receive),
+                c"v@:@@@?",
             );
             b.add_method(
                 sel!(userNotificationCenter:willPresentNotification:withCompletionHandler:),
-                will_present as extern "C" fn(_, _, _, _, _),
+                mem::transmute::<WillPresentImp, Imp>(will_present),
+                c"v@:@@@?",
             );
         }
         b.register()

@@ -4,7 +4,7 @@
 //! (as guaranteed-valid UTF-8 byte ranges suitable for `TextHighlight`), FIFO utterance
 //! queueing, voice discovery, and a deterministic [`FakeSpeech`] backend for headless tests:
 //!
-//! - **macOS & iOS**: `AVSpeechSynthesizer` / `AVSpeechSynthesisVoice` via `objc2`.
+//! - **macOS & iOS**: `AVSpeechSynthesizer` / `AVSpeechSynthesisVoice` via `rune-objc`.
 //! - **Windows**: SAPI 5 (`ISpVoice`) on a dedicated lazy STA worker thread, enumerating both
 //!   classic SAPI and OneCore voices.
 //! - **Linux**: pure-Rust SSIP (`speech-dispatcher`) client with SSML word checkpoints.

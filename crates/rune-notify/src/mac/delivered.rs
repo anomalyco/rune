@@ -5,9 +5,7 @@
 
 use std::sync::Mutex;
 
-use block2::{Block, RcBlock};
-use objc2::runtime::AnyObject;
-use objc2::{msg_send, sel};
+use rune_objc::{AnyObject, BOOL, Block, RcBlock, autoreleasepool, from_objc_bool, msg_send, sel};
 
 use super::{center, string};
 use crate::DeliveredNotification;
@@ -19,7 +17,8 @@ unsafe fn get_delivered_notifications(
     // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in)
     // and `done` matches `getDeliveredNotificationsWithCompletionHandler:`.
     unsafe {
-        let _: () = msg_send![center, getDeliveredNotificationsWithCompletionHandler: done];
+        let _: () =
+            msg_send![center, getDeliveredNotificationsWithCompletionHandler: done.as_ptr()];
     }
 }
 
@@ -30,7 +29,8 @@ unsafe fn get_pending_notification_requests(
     // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in)
     // and `done` matches `getPendingNotificationRequestsWithCompletionHandler:`.
     unsafe {
-        let _: () = msg_send![center, getPendingNotificationRequestsWithCompletionHandler: done];
+        let _: () =
+            msg_send![center, getPendingNotificationRequestsWithCompletionHandler: done.as_ptr()];
     }
 }
 
@@ -112,12 +112,13 @@ pub(in crate::mac) unsafe fn delivered_on(
         crate::caught("a delivered-notifications callback", (), || cb(Vec::new()));
         return;
     }
-    let cb = Mutex::new(Some(cb));
+    // Box so over-aligned captures stay within `rune-objc`'s 16-byte block alignment limit.
+    let cb = Mutex::new(Some(Box::new(cb)));
     let done = RcBlock::new(move |notifications: *mut AnyObject| {
         crate::caught("a delivered-notifications callback", (), || {
             // SAFETY: `UNUserNotificationCenter` passes an `NSArray<UNNotification *>` (or null)
             // for this completion handler; `extract_delivered` runs inside an autorelease pool.
-            let list = objc2::rc::autoreleasepool(|_| unsafe { extract_delivered(notifications) });
+            let list = autoreleasepool(|| unsafe { extract_delivered(notifications) });
             let taken = cb.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(cb) = taken {
                 cb(list);
@@ -151,16 +152,16 @@ pub(in crate::mac) unsafe fn remove_group_on(
     // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
     // `respondsToSelector:` guards optional selectors on test stand-ins.
     let (has_delivered, has_pending) = unsafe {
-        let d: bool = msg_send![center, respondsToSelector: sel!(getDeliveredNotificationsWithCompletionHandler:)];
-        let p: bool = msg_send![center, respondsToSelector: sel!(getPendingNotificationRequestsWithCompletionHandler:)];
-        (d, p)
+        let d: BOOL = msg_send![center, respondsToSelector: sel!(getDeliveredNotificationsWithCompletionHandler:)];
+        let p: BOOL = msg_send![center, respondsToSelector: sel!(getPendingNotificationRequestsWithCompletionHandler:)];
+        (from_objc_bool(d), from_objc_bool(p))
     };
     if has_delivered {
         let target = group.to_owned();
         let done = RcBlock::new(move |notifications: *mut AnyObject| {
             crate::caught("a notification group removal callback", (), || {
                 // SAFETY: `UNUserNotificationCenter` passes an `NSArray<UNNotification *>` (or null).
-                let list = objc2::rc::autoreleasepool(|_| unsafe { extract_delivered(notifications) });
+                let list = autoreleasepool(|| unsafe { extract_delivered(notifications) });
                 let ids: Vec<&str> = list
                     .iter()
                     .filter(|n| n.group.as_deref() == Some(target.as_str()) && !n.id.is_empty())
@@ -182,7 +183,7 @@ pub(in crate::mac) unsafe fn remove_group_on(
         let done = RcBlock::new(move |requests: *mut AnyObject| {
             crate::caught("a notification group removal callback", (), || {
                 // SAFETY: `UNUserNotificationCenter` passes an `NSArray<UNNotificationRequest *>` (or null).
-                let ids = objc2::rc::autoreleasepool(|_| unsafe {
+                let ids = autoreleasepool(|| unsafe {
                     extract_pending_group_ids(requests, &target)
                 });
                 let refs: Vec<&str> = ids.iter().map(String::as_str).collect();

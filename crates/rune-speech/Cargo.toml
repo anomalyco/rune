@@ -9,8 +9,7 @@ description = "Platform text-to-speech synthesis for Rune: Apple AVSpeechSynthes
 rune-core = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-objc2 = { workspace = true }
-objc2-foundation = { workspace = true, features = ["std", "NSObject", "NSRange", "NSString"] }
+rune-objc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rune-win32 = { workspace = true }

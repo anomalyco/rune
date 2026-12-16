@@ -436,7 +436,7 @@ impl Renderer {
                 .name("rune-subpixel-shader".into())
                 .spawn(move || {
                     #[cfg(target_vendor = "apple")]
-                    objc2::rc::autoreleasepool(|_| run_lcd_worker(job));
+                    rune_objc::autoreleasepool(|| run_lcd_worker(job));
                     #[cfg(not(target_vendor = "apple"))]
                     run_lcd_worker(job);
                 })

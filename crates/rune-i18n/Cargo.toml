@@ -16,7 +16,7 @@ runtime = [
     "dep:rune-json",
     "dep:rune-core",
     "dep:rune-win32",
-    "dep:objc2-foundation",
+    "dep:rune-objc",
     "dep:js-sys",
     "dep:wasm-bindgen",
     "dep:web-sys",
@@ -34,7 +34,7 @@ rune-core = { workspace = true, optional = true }
 rune-win32 = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSEnumerator", "NSLocale", "NSString"], optional = true }
+rune-objc = { workspace = true, features = ["foundation"], optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }

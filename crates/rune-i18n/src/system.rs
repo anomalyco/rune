@@ -69,8 +69,18 @@ fn platform() -> Vec<String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
 fn platform() -> Vec<String> {
-    normalize(objc2_foundation::NSLocale::preferredLanguages().iter().map(|tag| tag.to_string()))
+    rune_objc::autoreleasepool(|| {
+        let languages = rune_objc::foundation::NSLocale::preferred_languages();
+        let tags = (0..languages.count()).filter_map(|index| {
+            let tag = languages.object_at_index(index)?;
+            // SAFETY: `+[NSLocale preferredLanguages]` returns an `NSArray<NSString *>`, and
+            // `tag` is a non-null retained element kept alive across `NSString::read_ptr`.
+            Some(unsafe { rune_objc::NSString::read_ptr(tag.as_ptr().cast_const()) })
+        });
+        normalize(tags)
+    })
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

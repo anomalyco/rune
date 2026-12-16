@@ -202,17 +202,16 @@ fn linux_icon(
 
 #[cfg(target_os = "macos")]
 fn macos_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), ImageError> {
-    use objc2::runtime::{AnyObject, Bool};
-    use objc2::msg_send;
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use rune_objc::{AnyObject, BOOL, NO, NSPoint, NSRect, NSSize, NSString, autoreleasepool, msg_send};
     let path = path.to_str().ok_or_else(|| ImageError("app icon path is not UTF-8".into()))?;
     let workspace = macos_class(c"NSWorkspace")?;
     // SAFETY: AppKit `NSWorkspace`, `NSImage`, and offscreen bitmap drawing run inside this
     // autorelease pool (`macos_bitmap`'s precondition); `small` is a `px`×`px` RGBA8 bitmap whose
     // `bitmapData` is non-null with `stride >= side * 4`, so every row slice is in bounds.
-    objc2::rc::autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let workspace: *mut AnyObject = msg_send![workspace, sharedWorkspace];
-        let icon: *mut AnyObject = msg_send![workspace, iconForFile: &*NSString::from_str(path)];
+        let path_ns = NSString::from_str(path);
+        let icon: *mut AnyObject = msg_send![workspace, iconForFile: path_ns.as_objc_ptr()];
         if icon.is_null() { return Err(ImageError("NSWorkspace returned no icon".into())); }
         let zero = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
         // IconServices picks its rendition by the size asked for, and on macOS 26 and later a
@@ -226,7 +225,7 @@ fn macos_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), Im
                 // NSImageInterpolationHigh.
                 let _: () = msg_send![ctx, setImageInterpolation: 3usize];
                 let none: *mut AnyObject = std::ptr::null_mut();
-                let _: Bool = msg_send![large, drawInRect: rect, fromRect: zero, operation: 1usize, fraction: 1.0f64, respectFlipped: Bool::NO, hints: none];
+                let _: BOOL = msg_send![large, drawInRect: rect, fromRect: zero, operation: 1usize, fraction: 1.0f64, respectFlipped: NO, hints: none];
             })?
         };
         let side = px as isize;
@@ -247,8 +246,8 @@ fn macos_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), Im
 }
 
 #[cfg(target_os = "macos")]
-fn macos_class(name: &std::ffi::CStr) -> Result<&'static objc2::runtime::AnyClass, ImageError> {
-    objc2::runtime::AnyClass::get(name).ok_or_else(|| ImageError(format!("{} is unavailable", name.to_string_lossy())))
+fn macos_class(name: &std::ffi::CStr) -> Result<&'static rune_objc::Class, ImageError> {
+    rune_objc::lookup_class(name).ok_or_else(|| ImageError(format!("{} is unavailable", name.to_string_lossy())))
 }
 
 /// A `side`×`side` sRGB bitmap with `draw(context, rect)` run into it as the current context.
@@ -256,29 +255,28 @@ fn macos_class(name: &std::ffi::CStr) -> Result<&'static objc2::runtime::AnyClas
 #[cfg(target_os = "macos")]
 unsafe fn macos_bitmap(
     side: u32,
-    draw: impl FnOnce(*mut objc2::runtime::AnyObject, objc2_foundation::NSRect),
-) -> Result<*mut objc2::runtime::AnyObject, ImageError> {
-    use objc2::runtime::{AnyObject, Bool};
-    use objc2::rc::{Allocated, Retained};
-    use objc2::msg_send;
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    draw: impl FnOnce(*mut rune_objc::AnyObject, rune_objc::NSRect),
+) -> Result<*mut rune_objc::AnyObject, ImageError> {
+    use rune_objc::{AnyObject, NO, NSPoint, NSRect, NSSize, NSString, Retained, YES, msg_send};
     let (bitmap, context, color_space) = (macos_class(c"NSBitmapImageRep")?, macos_class(c"NSGraphicsContext")?, macos_class(c"NSColorSpace")?);
     let n = side as isize;
     // SAFETY: AppKit bitmap and context calls on objects this function retains or that live in
     // the caller's autorelease pool.
     unsafe {
-        let rep: Allocated<AnyObject> = msg_send![bitmap, alloc];
+        let rep: *mut AnyObject = msg_send![bitmap, alloc];
         let null: *mut *mut u8 = std::ptr::null_mut();
+        let color_space_name = NSString::from_str("NSDeviceRGBColorSpace");
         // Default bitmapFormat is premultiplied alpha-last RGBA, the only layout AppKit draws into.
-        let rep: Option<Retained<AnyObject>> = msg_send![rep,
+        let rep: *mut AnyObject = msg_send![rep,
             initWithBitmapDataPlanes: null, pixelsWide: n, pixelsHigh: n, bitsPerSample: 8isize,
-            samplesPerPixel: 4isize, hasAlpha: Bool::YES, isPlanar: Bool::NO,
-            colorSpaceName: &*NSString::from_str("NSDeviceRGBColorSpace"), bitmapFormat: 0usize,
+            samplesPerPixel: 4isize, hasAlpha: YES, isPlanar: NO,
+            colorSpaceName: color_space_name.as_objc_ptr(), bitmapFormat: 0usize,
             bytesPerRow: n * 4, bitsPerPixel: 32isize];
-        let rep = rep.ok_or_else(|| ImageError("could not allocate an icon bitmap".into()))?;
+        let rep = Retained::from_retained(rep)
+            .ok_or_else(|| ImageError("could not allocate an icon bitmap".into()))?;
         let srgb: *mut AnyObject = msg_send![color_space, sRGBColorSpace];
-        let tagged: *mut AnyObject = msg_send![&*rep, bitmapImageRepByRetaggingWithColorSpace: srgb];
-        let tagged = if tagged.is_null() { Retained::autorelease_return(rep) } else { tagged };
+        let tagged: *mut AnyObject = msg_send![&rep, bitmapImageRepByRetaggingWithColorSpace: srgb];
+        let tagged = if tagged.is_null() { rep.autorelease() } else { tagged };
         let ctx: *mut AnyObject = msg_send![context, graphicsContextWithBitmapImageRep: tagged];
         if ctx.is_null() { return Err(ImageError("could not create an icon context".into())); }
         let _: () = msg_send![context, saveGraphicsState];

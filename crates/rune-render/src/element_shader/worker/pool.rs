@@ -431,7 +431,7 @@ fn run_worker_jobs<J, P, F>(
         }
 
         #[cfg(target_vendor = "apple")]
-        let outcome = objc2::rc::autoreleasepool(|_| compile(job.key, &job.payload, &shared.cancel));
+        let outcome = rune_objc::autoreleasepool(|| compile(job.key, &job.payload, &shared.cancel));
         #[cfg(not(target_vendor = "apple"))]
         let outcome = compile(job.key, &job.payload, &shared.cancel);
 

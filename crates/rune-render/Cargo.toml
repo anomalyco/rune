@@ -60,7 +60,7 @@ rune-staging = { workspace = true }
 web-sys = { workspace = true, features = ["console"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-objc2 = { workspace = true }
+rune-objc = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
