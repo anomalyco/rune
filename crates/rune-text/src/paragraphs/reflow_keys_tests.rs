@@ -498,8 +498,8 @@ fn waiting_runs_partial_fill_and_overflow_split_compose_with_streamed_head_and_t
     let wide_p = pl3
         .resolved_paragraphs()
         .find(|p| p.start_byte() == ranges0[700].0 && p.end_byte() == ranges0[700].1)
-        .expect("line 700 must be split into its own shaped paragraph");
-    assert!(wide_p.is_shaped() && wide_p.layout.len() >= 2, "line 700 must wrap at 220 px");
+        .expect("line 700 must split into its own waiting record");
+    assert!(!wide_p.is_shaped() && wide_p.is_fixed_wrap() && wide_p.lines >= 2, "line 700 must defer as wrapped at 220 px");
     let cold220 = cold_drained(&spec0, true, scale, Some(220.0), Alignment::Start);
     assert_eq!(pl3.height.to_bits(), cold220.height.to_bits(), "overflow-220 pre-fill height");
     assert_eq!(pl3.total_visual_lines(), cold220.total_visual_lines(), "overflow-220 pre-fill visual lines");
@@ -516,7 +516,7 @@ fn waiting_runs_partial_fill_and_overflow_split_compose_with_streamed_head_and_t
     let (staged_len, staged_cap) = layout::take_staged_found_stats();
     assert_eq!(staged_len, 1, "tail-edit-200 must stage only edited line 0");
     assert!(staged_cap <= 8, "tail-edit-200 staged cap ({staged_cap}) must stay <= 8");
-    assert_eq!(layout::take_rebreak_run_rescans(), 0, "tail-edit-200 must skip all fitting runs in streamed tail");
+    assert_eq!(layout::take_rebreak_run_rescans(), 1, "tail-edit-200 must rescan only the 1 wrapped run and skip all fitting single-line runs");
     let cold200 = cold_drained(&spec1, true, scale, Some(200.0), Alignment::Start);
     assert_full_parity(&drain_isolated(&pl4), &cold200, &samples1, "tail-edit-200");
 }

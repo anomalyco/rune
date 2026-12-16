@@ -4,7 +4,13 @@
 use std::rc::Rc;
 
 use super::super::types::{ShiftTable, Top2Width};
-use super::super::{Flow, ParagraphLayout, Span};
+use super::super::{Alignment, Flow, ParagraphLayout, Span};
+use super::ReuseBounds;
+
+/// Hard byte cap on wide `!can_shape` single-line paragraphs spared during bounded eviction.
+pub(in crate::paragraphs) const RESIZE_PROTECT_MAX_BYTES: usize = 64 * 1024;
+/// Hard paragraph cap on wide `!can_shape` single-line paragraphs spared during bounded eviction.
+pub(in crate::paragraphs) const RESIZE_PROTECT_MAX_PARAS: usize = 1_024;
 
 /// Fast 64-bit FxHash matching `rune_edit::secure::fx_hash_bytes` to verify document identity
 /// across `LastEdit` and IME preedit splice hints without retaining a duplicate `Rc<str>` copy.
@@ -251,7 +257,10 @@ pub(crate) struct Keyed {
     pub(crate) tracked_bytes: std::cell::Cell<u32>,
     pub(in crate::paragraphs) cache_key: u64,
     pub(in crate::paragraphs) lazy_meta: Option<Rc<LazyMeta>>,
-    pub(in crate::paragraphs) evict_state: std::cell::Cell<Option<((u64, u32, u32, u64, u32), usize)>>,
+    pub(in crate::paragraphs) evict_state: std::cell::Cell<Option<((u64, u32, u32, u64, u32), usize, u32, u16)>>,
+    /// Narrowest finite positive `max_width` observed across consecutive pure width-change
+    /// rebreaks; cleared on edits or unbounded (`Duration::MAX`) eviction (`trim_unused`/`rest`).
+    pub(in crate::paragraphs) recent_narrow_width: std::cell::Cell<Option<f32>>,
 }
 
 /// Immutable style and wrap configuration retained on `Keyed` for deferrable inputs so
@@ -337,6 +346,7 @@ impl Keyed {
             cache_key: 0,
             lazy_meta: None,
             evict_state: std::cell::Cell::new(None),
+            recent_narrow_width: std::cell::Cell::new(None),
         }
     }
 
@@ -431,6 +441,45 @@ impl Keyed {
     pub(in crate::paragraphs) fn set_fallback_summary(&mut self, primary_face: Option<super::super::fallback_retain::PrimaryFace>, unclean_shaped: u32) {
         self.primary_face = primary_face;
         self.unclean_shaped = unclean_shaped;
+    }
+
+    /// Updates [`Self::recent_narrow_width`] across a pure width-change rebreak to
+    /// `min(prev_narrow, prev_max_width, max_width)` over finite positive widths.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(in crate::paragraphs) fn inherit_narrow_width(
+        &self,
+        prev: &ParagraphLayout,
+        bounds: ReuseBounds,
+        old_len: usize,
+        whole: u64,
+        shaped_epoch: u64,
+        rebreak: bool,
+        rebreak_first: bool,
+        max_width: Option<f32>,
+        align: Alignment,
+        hanging_indent: crate::HangingIndent,
+    ) {
+        if !rebreak
+            || rebreak_first
+            || prev.max_width == max_width
+            || prev.align != align
+            || prev.hanging_indent != hanging_indent
+            || prev.whole != whole
+            || prev.shaped_epoch.get() != shaped_epoch
+            || bounds.byte_delta != 0
+            || bounds.tail_start != old_len
+            || bounds.head_len.saturating_add(1) < old_len
+        {
+            return;
+        }
+        let mut narrow = prev.keyed.as_ref().and_then(|pk| pk.recent_narrow_width.get());
+        for w in [prev.max_width, max_width].into_iter().flatten() {
+            if w.is_finite() && w > 0.0 {
+                narrow = Some(narrow.map_or(w, |cur| cur.min(w)));
+            }
+        }
+        self.recent_narrow_width.set(narrow);
     }
 
     /// Refreshes the tracked `TextEdit` revision watermark when a cache hit serves an unchanged

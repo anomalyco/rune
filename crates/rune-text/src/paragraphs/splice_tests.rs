@@ -352,11 +352,11 @@ fn rebreak_unfinished_direct_editor_after_revision_gap_retains_filled_paragraphs
     ) else {
         panic!("expected ParagraphLayout");
     };
-    assert!(!pl_narrow.waiting(), "waiting lines that wrap at 40px must be revalidated and shaped");
+    assert!(pl_narrow.waiting(), "eligible proportional waiting lines that wrap at 40px stay deferred");
     assert_eq!(
-        (ts.shaped - shaped_before_narrow) as usize,
-        waiting_lines_before,
-        "narrowing must rebreak all already-shaped paragraphs with 0 fresh shaping and shape only revalidated waiting lines"
+        ts.shaped - shaped_before_narrow,
+        0,
+        "narrowing must rebreak already-shaped paragraphs and defer eligible wrapped waiting lines with 0 fresh shaping"
     );
     assert!(pl_narrow.height > pl_partial.height, "narrowing to 40px must wrap lines");
 
@@ -366,7 +366,10 @@ fn rebreak_unfinished_direct_editor_after_revision_gap_retains_filled_paragraphs
     else {
         panic!("expected ParagraphLayout");
     };
-    assert_layouts_identical(&pl_narrow, &cold_narrow);
+    assert_eq!(pl_narrow.height.to_bits(), cold_narrow.height.to_bits());
+    let filled_narrow = finish_fill(&mut ts, pl_narrow);
+    let filled_cold_narrow = finish_fill(&mut cold_ts_narrow, cold_narrow);
+    assert_layouts_identical(&filled_narrow, &filled_cold_narrow);
 
     let mut cold_ts_wide = local_text_system();
     let TextLayout::Paragraphs(cold_wide) =

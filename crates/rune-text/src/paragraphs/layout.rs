@@ -737,6 +737,7 @@ impl TextSystem {
         let mut keyed = no_pills_or_blocks.then(|| Keyed::new(Keyed::snapshot_source(self.last_paragraphs.as_deref(), prev, whole), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
         if let Some(k) = keyed.as_mut() {
             if input && can_defer { k.set_evict_meta(prev.and_then(|p| p.keyed.as_ref()).and_then(|pk| pk.lazy_meta.as_ref()), cache_key, spec, forced, allow_fw); }
+            if let (Some(p), Some(b)) = (prev, bounds) { k.inherit_narrow_width(p, b, old_len, whole, self.shaped_epoch, rebreak, rebreak_first, max_width, align, spec.hanging_indent); }
             k.set_fallback_summary(final_primary_face, unclean_shaped);
             if !has_shaped_blank { k.cost_shaped.set(Some((shaped_bytes, shaped_count))); }
             #[cfg(debug_assertions)]

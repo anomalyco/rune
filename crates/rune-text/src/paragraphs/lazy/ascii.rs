@@ -20,14 +20,41 @@ pub(in crate::paragraphs) fn take_pair_table_builds() -> usize {
     PAIR_TABLE_BUILDS.with(|c| c.replace(0))
 }
 
-/// Dense `95 x 95` table of `char_advance(0x20 + s1, Some(0x20 + s2))` values in device pixels,
-/// allocated directly on the heap to avoid a 36 KiB stack temporary on Windows.
-struct AsciiPairTable {
+/// Dense `95 x 95` table of `char_advance(0x20 + s1, Some(0x20 + s2))` values (plus the
+/// `95`-entry tail row for `next == None`) in device pixels, allocated directly on the heap to
+/// avoid a 36 KiB stack temporary on Windows.
+pub(super) struct AsciiPairTable {
     entries: Box<[[f32; 95]; 95]>,
+    tail: [f32; 95],
 }
 
 impl AsciiPairTable {
     fn new(ascii: &AsciiLine) -> Option<Self> {
+        if let Some(p) = ascii.shape_plan.as_ref() {
+            let mut entries: Box<[[f32; 95]; 95]> =
+                vec![[0.0_f32; 95]; 95].into_boxed_slice().try_into().ok()?;
+            let mut tail = [0.0_f32; 95];
+            for (s1, row) in entries.iter_mut().enumerate() {
+                let b1 = 0x20 + s1 as u8;
+                let base = p.table.base_x_advance(b1);
+                let extra = p.extra_for(b1);
+                let t = (base as f32) * p.px_scale + extra;
+                tail[s1] = t;
+                row.fill(t);
+                if p.has_kern {
+                    let (rights, deltas) = p.table.kern_row(s1);
+                    for (&r, &d) in rights.iter().zip(deltas) {
+                        let s2 = r.wrapping_sub(0x20) as usize;
+                        if s2 < 95 {
+                            row[s2] = ((base + d) as f32) * p.px_scale + extra;
+                        }
+                    }
+                }
+            }
+            #[cfg(test)]
+            PAIR_TABLE_BUILDS.with(|c| c.set(c.get().saturating_add(1)));
+            return Some(Self { entries, tail });
+        }
         let k = ascii.kern.as_ref()?;
         let mut entries: Box<[[f32; 95]; 95]> =
             vec![[0.0_f32; 95]; 95].into_boxed_slice().try_into().ok()?;
@@ -45,7 +72,16 @@ impl AsciiPairTable {
         }
         #[cfg(test)]
         PAIR_TABLE_BUILDS.with(|c| c.set(c.get().saturating_add(1)));
-        Some(Self { entries })
+        Some(Self { entries, tail: ascii.advance })
+    }
+
+    #[inline]
+    pub(super) fn advance(&self, b: u8, next: Option<u8>) -> f32 {
+        let s1 = (b - 0x20) as usize;
+        match next {
+            Some(nb) => self.entries[s1][(nb - 0x20) as usize],
+            None => self.tail[s1],
+        }
     }
 }
 
@@ -64,6 +100,17 @@ impl AsciiPairCache {
         self.scanned_bytes.set(self.scanned_bytes.get().saturating_add(len));
     }
 
+    /// Returns the materialized exact `95 x 95` pair-advance table (plus `tail` row) once
+    /// cumulative scanned bytes reach [`PAIR_TABLE_MIN_BYTES`] for a kerned [`AsciiShapePlan`].
+    #[inline]
+    pub(super) fn exact_table(&self, ascii: &AsciiLine) -> Option<&AsciiPairTable> {
+        let plan = ascii.shape_plan.as_ref()?;
+        if !plan.has_kern || self.scanned_bytes.get() < PAIR_TABLE_MIN_BYTES {
+            return None;
+        }
+        self.cell.get_or_init(|| AsciiPairTable::new(ascii)).as_ref()
+    }
+
     #[cfg(test)]
     pub(super) fn cached_pair(&self, b1: u8, b2: u8) -> Option<f32> {
         let table = self.cell.get()?.as_ref()?;
@@ -75,6 +122,87 @@ impl AsciiPairCache {
 pub(crate) struct AsciiKern {
     pub(crate) table: std::sync::Arc<crate::engine::ascii_table::AsciiShapeTable>,
     pub(crate) px_scale: f32,
+}
+
+/// Self-verified `AsciiShapeTable` plan reproducing `emit_clean_ascii_slice` advances to 0 ULP
+/// (`((base_x_advance + pair_delta) as f32) * px_scale + extra`).
+pub(crate) struct AsciiShapePlan {
+    pub(crate) table: std::sync::Arc<crate::engine::ascii_table::AsciiShapeTable>,
+    pub(crate) px_scale: f32,
+    pub(crate) letter_spacing: f32,
+    pub(crate) word_spacing: f32,
+    pub(crate) has_kern: bool,
+}
+
+impl AsciiShapePlan {
+    #[inline]
+    pub(super) fn new(
+        table: std::sync::Arc<crate::engine::ascii_table::AsciiShapeTable>,
+        px_scale: f32,
+        letter_spacing: f32,
+        word_spacing: f32,
+    ) -> Option<Self> {
+        if !(px_scale.is_finite()
+            && px_scale > 0.0
+            && letter_spacing.is_finite()
+            && word_spacing.is_finite())
+        {
+            return None;
+        }
+        let has_kern = table.has_any_kerning();
+        Some(Self { table, px_scale, letter_spacing, word_spacing, has_kern })
+    }
+
+    #[inline]
+    pub(crate) fn extra_for(&self, b: u8) -> f32 {
+        let mut extra = 0.0_f32;
+        if self.letter_spacing != 0.0 {
+            extra += self.letter_spacing;
+        }
+        if self.word_spacing != 0.0 && b == b' ' {
+            extra += self.word_spacing;
+        }
+        extra
+    }
+
+    #[inline]
+    pub(crate) fn char_advance(&self, b: u8, next: Option<u8>) -> f32 {
+        let mut x_adv = self.table.base_x_advance(b);
+        if self.has_kern
+            && let Some(nb) = next
+            && (0x20..0x7f).contains(&nb)
+        {
+            x_adv += self.table.pair_delta(b, nb);
+        }
+        (x_adv as f32) * self.px_scale + self.extra_for(b)
+    }
+
+    /// Verifies that all `95` tail advances (`next == None`) and all `95 x 95` pair advances
+    /// remain finite and strictly positive without `i32` overflow (guarding negative tracking).
+    pub(super) fn all_advances_positive(&self) -> bool {
+        for s1 in 0..95usize {
+            let b1 = 0x20 + s1 as u8;
+            let base = self.table.base_x_advance(b1);
+            let extra = self.extra_for(b1);
+            let tail = (base as f32) * self.px_scale + extra;
+            if !(tail.is_finite() && tail > 0.0) {
+                return false;
+            }
+            if self.has_kern {
+                let (rights, deltas) = self.table.kern_row(s1);
+                for (&r, &d) in rights.iter().zip(deltas) {
+                    if (0x20..0x7f).contains(&r) {
+                        let Some(sum) = base.checked_add(d) else { return false };
+                        let adv = (sum as f32) * self.px_scale + extra;
+                        if !(adv.is_finite() && adv > 0.0) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Advances vertical cursor `y` across `lines` waiting lines of height `line_h`, matching
@@ -110,6 +238,8 @@ pub struct AsciiLine {
     pub(crate) caret_bounds: [f32; 2],
     /// Exact GPOS/kern lookup for ASCII pairs when the face defines kerning.
     pub(crate) kern: Option<AsciiKern>,
+    /// Self-verified 0-ULP `AsciiShapeTable` plan for proportional (and kerned) faces.
+    pub(crate) shape_plan: Option<AsciiShapePlan>,
     /// True when every printable ASCII character has the same advance (a fixed-pitch face).
     pub fixed_pitch: bool,
     pub(in crate::paragraphs) empty: Rc<BrokenParagraph>,
@@ -149,11 +279,22 @@ pub(in crate::paragraphs) fn tab_advance(cell: f32, scale: f32, fill: u32) -> f3
 }
 
 impl AsciiLine {
+    /// Exact device-px advance of printable ASCII byte `b` followed by `next` in LTR order,
+    /// matching `emit_clean_ascii_slice` bit-for-bit when a verified `AsciiShapePlan` is present.
+    #[doc(hidden)]
+    #[inline]
+    pub fn exact_char_advance(&self, b: u8, next: Option<u8>) -> f32 {
+        self.char_advance(b, next)
+    }
+
     /// Device-px advance of printable ASCII byte `b` followed by `next` in LTR order.
     #[inline]
     pub(crate) fn char_advance(&self, b: u8, next: Option<u8>) -> f32 {
         if !(0x20..0x7f).contains(&b) {
             return 0.0;
+        }
+        if let Some(p) = self.shape_plan.as_ref() {
+            return p.char_advance(b, next);
         }
         let base = self.advance[(b - 0x20) as usize];
         if let Some(next) = next
@@ -164,6 +305,26 @@ impl AsciiLine {
         } else {
             base
         }
+    }
+
+    #[inline]
+    fn resolve_pair_table<'a>(
+        &self,
+        pairs: Option<&'a AsciiPairCache>,
+        bytes: &[u8],
+        printable_known: bool,
+    ) -> Option<Option<&'a AsciiPairTable>> {
+        let Some(cache) = pairs else { return Some(None) };
+        if cache.scanned_bytes.get() < PAIR_TABLE_MIN_BYTES {
+            return Some(None);
+        }
+        if let Some(entry) = cache.cell.get() {
+            return Some(entry.as_ref());
+        }
+        if !printable_known && !printable(bytes) {
+            return None;
+        }
+        Some(cache.cell.get_or_init(|| AsciiPairTable::new(self)).as_ref())
     }
 
     /// Whether an ASCII line of summed or bounded advance `width` still fits on one line at
@@ -214,24 +375,12 @@ impl AsciiLine {
             return None;
         }
         let mut w = 0.0f32;
-        if !rest.is_empty()
-            && let Some(k) = self.kern.as_ref()
+        if let Some(p) = self.shape_plan.as_ref()
+            && p.has_kern
         {
-            let table = if let Some(cache) = pairs
-                && cache.scanned_bytes.get() >= PAIR_TABLE_MIN_BYTES
-            {
-                if let Some(entry) = cache.cell.get() {
-                    entry.as_ref()
-                } else {
-                    if !printable_known && !printable(bytes) {
-                        return None;
-                    }
-                    cache.cell.get_or_init(|| AsciiPairTable::new(self)).as_ref()
-                }
-            } else {
-                None
-            };
-            if let Some(t) = table {
+            if rest.is_empty() {
+                w = p.char_advance(first, None);
+            } else if let Some(t) = self.resolve_pair_table(pairs, bytes, printable_known)? {
                 for &b in rest {
                     let right = b.wrapping_sub(0x20) as usize;
                     if right >= 95 {
@@ -240,6 +389,31 @@ impl AsciiLine {
                     w += t.entries[left][right];
                     left = right;
                 }
+                w += t.tail[left];
+            } else {
+                let mut prev = first;
+                for &b in rest {
+                    if b.wrapping_sub(0x20) >= 95 {
+                        return None;
+                    }
+                    w += p.char_advance(prev, Some(b));
+                    prev = b;
+                }
+                w += p.char_advance(prev, None);
+            }
+        } else if !rest.is_empty()
+            && let Some(k) = self.kern.as_ref()
+        {
+            if let Some(t) = self.resolve_pair_table(pairs, bytes, printable_known)? {
+                for &b in rest {
+                    let right = b.wrapping_sub(0x20) as usize;
+                    if right >= 95 {
+                        return None;
+                    }
+                    w += t.entries[left][right];
+                    left = right;
+                }
+                w += t.tail[left];
             } else {
                 let mut prev = first;
                 for &b in rest {
@@ -251,8 +425,8 @@ impl AsciiLine {
                     left = right;
                     prev = b;
                 }
+                w += self.advance[left];
             }
-            w += self.advance[left];
         } else {
             w += self.advance[left];
             for &b in rest {

@@ -35,8 +35,8 @@ fn for_each_line_inner<R>(
             raw
         };
         let src_doc_start = run_start + at;
-        let has_tab = line_bytes.contains(&b'\t');
-        cfg.for_each_visual_line(ascii, line_bytes, has_tab, |vl| {
+        let has_tab = !cfg.proportional && line_bytes.contains(&b'\t');
+        cfg.for_each_visual_line(ascii, line_bytes, has_tab, None, |vl| {
             let y = y_f64.round() as f32;
             let mut wl = make_waiting_line(
                 vis_idx,
@@ -145,12 +145,15 @@ pub(super) fn line_x_at(
     let lazy = pl.lazy.as_deref()?;
     let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
     let x0 = line_x_offset(pl, p, cfg, wl);
-    let slice = lazy.content.slice(wl.start..wl.end);
+    let line_len = wl.end.saturating_sub(wl.start);
+    let end_plus = (wl.end + usize::from(wl.soft_wrap_end)).min(lazy.content.len());
+    let slice = lazy.content.slice(wl.start..end_plus);
+    let bytes = slice.as_bytes();
     let rel = at.clamp(wl.start, wl.end) - wl.start;
     let mut cx = x0;
     let mut col = wl.start_col;
-    for &b in &slice.as_bytes()[..rel] {
-        cx += cfg.byte_advance(&lazy.ascii, b, &mut col);
+    for i in 0..rel.min(line_len).min(bytes.len()) {
+        cx += cfg.byte_advance(&lazy.ascii, bytes[i], bytes.get(i + 1).copied(), &mut col);
     }
     Some(cx)
 }
@@ -164,15 +167,18 @@ pub(super) fn hit_on_line(
     let lazy = pl.lazy.as_deref()?;
     let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
     let x0 = line_x_offset(pl, p, cfg, wl);
-    let slice = lazy.content.slice(wl.start..wl.end);
+    let line_len = wl.end.saturating_sub(wl.start);
+    let end_plus = (wl.end + usize::from(wl.soft_wrap_end)).min(lazy.content.len());
+    let slice = lazy.content.slice(wl.start..end_plus);
     let bytes = slice.as_bytes();
-    if bytes.is_empty() || x <= x0 {
+    let n = line_len.min(bytes.len());
+    if n == 0 || x <= x0 {
         return Some((wl.start, Affinity::Downstream, None));
     }
     let mut cx = x0;
     let mut col = wl.start_col;
-    for (i, &b) in bytes.iter().enumerate() {
-        let adv = cfg.byte_advance(&lazy.ascii, b, &mut col);
+    for i in 0..n {
+        let adv = cfg.byte_advance(&lazy.ascii, bytes[i], bytes.get(i + 1).copied(), &mut col);
         if x <= cx + adv {
             return Some(if x - cx <= adv * 0.5 {
                 (wl.start + i, Affinity::Downstream, None)
@@ -211,6 +217,11 @@ pub(super) fn range_x(
     let x0 = line_x_offset(pl, p, cfg, wl);
     let ra = sa.saturating_sub(wl.start).min(line_bytes.len());
     let rb = sb.saturating_sub(wl.start).min(line_bytes.len());
+    let after = if wl.soft_wrap_end && rb > 0 && rb == line_bytes.len() && wl.end < lazy.content.len() {
+        lazy.content.slice(wl.end..wl.end + 1).as_bytes().first().copied()
+    } else {
+        None
+    };
     let mut cx = x0;
     let mut col = wl.start_col;
     let mut xa = x0;
@@ -218,7 +229,8 @@ pub(super) fn range_x(
         if i == ra {
             xa = cx;
         }
-        cx += cfg.byte_advance(&lazy.ascii, b, &mut col);
+        let next = line_bytes.get(i + 1).copied().or(after);
+        cx += cfg.byte_advance(&lazy.ascii, b, next, &mut col);
     }
     if ra == rb {
         xa = cx;

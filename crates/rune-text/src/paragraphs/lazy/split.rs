@@ -124,19 +124,27 @@ fn split_fixed_wrap_run(
     let mut out = Vec::with_capacity(b - a + 2);
     let mut y = base_y;
     let push_subrun = |out: &mut Vec<Paragraph>, slice: &[(usize, usize, [f32; 2], u32, bool, usize)], y: &mut f64, line_offset: &mut u32| {
-        if slice.is_empty() { return; }
-        let (start, end) = (slice[0].0, slice[slice.len() - 1].1);
-        let (mut widths, mut lines, mut wrapped) = ([0.0f32; 2], 0u32, false);
-        for &(_, _, w, vl, fw, _) in slice {
-            widths = [widths[0].max(w[0]), widths[1].max(w[1])];
-            lines = lines.saturating_add(vl);
-            wrapped |= fw;
+        let mut idx = 0usize;
+        while idx < slice.len() {
+            let wrapped = slice[idx].4;
+            let mut end_idx = idx + 1;
+            while end_idx < slice.len() && slice[end_idx].4 == wrapped {
+                end_idx += 1;
+            }
+            let chunk = &slice[idx..end_idx];
+            let (start, end) = (chunk[0].0, chunk[chunk.len() - 1].1);
+            let (mut widths, mut lines) = ([0.0f32; 2], 0u32);
+            for &(_, _, w, vl, _, _) in chunk {
+                widths = [widths[0].max(w[0]), widths[1].max(w[1])];
+                lines = lines.saturating_add(vl);
+            }
+            let key = keying::run_key_words(&run_str[start - r_start..end - r_start], start, end, lazy.style_key, Flow::Ltr, lines, &lazy.spans, lazy.disjoint_spans);
+            let height = advance_waiting_y(0.0, lines, h) as f32;
+            out.push(Paragraph::waiting_record(start, end, *y, height, widths[0], key, None, r.layout.clone(), lines, *line_offset, Flow::Ltr, true).with_waiting_meta(widths[1], wrapped));
+            *line_offset = line_offset.saturating_add(lines);
+            *y = advance_waiting_y(*y, lines, h);
+            idx = end_idx;
         }
-        let key = keying::run_key_words(&run_str[start - r_start..end - r_start], start, end, lazy.style_key, Flow::Ltr, lines, &lazy.spans, lazy.disjoint_spans);
-        let height = advance_waiting_y(0.0, lines, h) as f32;
-        out.push(Paragraph::waiting_record(start, end, *y, height, widths[0], key, None, r.layout.clone(), lines, *line_offset, Flow::Ltr, true).with_waiting_meta(widths[1], wrapped));
-        *line_offset = line_offset.saturating_add(lines);
-        *y = advance_waiting_y(*y, lines, h);
     };
     push_subrun(&mut out, &src[..a], &mut y, &mut line_offset);
     for &(s, e, widths, vlines, wrapped, _) in &src[a..b] {

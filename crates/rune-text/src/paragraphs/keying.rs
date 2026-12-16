@@ -139,7 +139,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
             } else {
                 layout_spans.iter().any(|s| (s.start as usize) < b && a < s.end as usize)
             };
-            let floor = run.map_or(0.0, |r| r.3[0]);
+            let floor = run.filter(|g| !g.7).map_or(0.0, |g| g.3[0]);
             let printable = known.map(|f| f & PRINTABLE != 0);
             let tab_ok = known.map(|f| f & (PRINTABLE | TAB_ASCII) != 0);
             let mut has_letter: Option<bool> = None;
@@ -152,7 +152,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 (printable != Some(false) && spec.hanging_indent.is_none()).then(|| r.ascii.narrowest(words, floor)).flatten().map(|(h, w)| (h, [w, w], 1u32, false))
             } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), if allow_pairs { r.pairs } else { None }) {
                 Some((h, [w, w], 1u32, false))
-            } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && let Some(m) = fw.measure_line(r.ascii, words, tab_ok == Some(true)) {
+            } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false)) && let Some(m) = fw.measure_line_with_pairs(r.ascii, words, tab_ok == Some(true), if allow_pairs { r.pairs } else { None }) {
                 has_tab = m.has_tab;
                 Some((m.height, m.widths, m.lines, true))
             } else {
@@ -165,7 +165,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 rec.flags.push((if plain { PRINTABLE } else if tab { TAB_ASCII } else { 0 }) | if (plain || tab) && letter() { LETTER } else { 0 });
             }
             if let Some((height, w, vlines, wrapped)) = fits {
-                if wrapped && run.is_some_and(|g| g.6 == Flow::Rtl) { close(&mut run, found); }
+                if run.is_some_and(|g| g.7 != wrapped || (wrapped && g.6 == Flow::Rtl) || (g.7 && flow == Flow::Rtl)) { close(&mut run, found); }
                 match &mut run {
                     Some(g) => { g.1 = b; g.2 += height; g.3 = [g.3[0].max(w[0]), g.3[1].max(w[1])]; g.4 = g.4.saturating_add(vlines); g.5 += 1; g.6 = flow; g.7 |= wrapped; }
                     None => run = Some((a, b, height, w, vlines, 1, flow, wrapped)),

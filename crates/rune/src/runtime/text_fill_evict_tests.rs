@@ -451,3 +451,146 @@ fn ime_preedit_with_extra_selection_pins_composition_shifted_secondary_row() {
         assert!(!flow.piece_at(unpinned_disp).shaped, "{phase}: unpinned line 200 must be evicted");
     }
 }
+
+struct PropEditorApp {
+    edit: TextEdit,
+    editor_w: f32,
+}
+
+fn prop_editor_view(s: &PropEditorApp, _: &mut Cx<PropEditorApp>) -> El {
+    let field = text_input(&s.edit, TextStyle::new(14.0, 400.0).lh(20.0))
+        .key("editor")
+        .w(s.editor_w)
+        .wrap_anywhere()
+        .viewport_text_fill(true)
+        .caret_blink(false)
+        .on_edit(|st: &mut PropEditorApp| &mut st.edit);
+    col()
+        .key("scroll")
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(field)
+}
+
+#[test]
+fn mixed_proportional_note_repeat_narrow_eviction_a11y_and_rest_lifecycle() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut doc = String::new();
+    let mut starts = Vec::with_capacity(1_800);
+    for i in 0..1_800 {
+        if i > 0 {
+            doc.push('\n');
+        }
+        starts.push(doc.len());
+        if i < 200 || (800..1_000).contains(&i) || i >= 1_200 {
+            doc.push_str(&format!("row {i:04} ok"));
+        } else if i < 800 {
+            if i % 4 == 0 {
+                doc.push_str(&format!("AVAVAVAVToToToToWaWaWaWaAVAVAVAVToToToToWaWaWaWa{i:04}AVAVAVAV"));
+            } else {
+                doc.push_str(&format!(
+                    "clean {i:04} AV To Wa amber lantern orchard quiet harbor copper meadow signal drift"
+                ));
+            }
+        } else {
+            doc.push_str(&format!(
+                "dirty {i:04} a->b amber lantern orchard quiet harbor copper meadow signal drift"
+            ));
+        }
+    }
+    assert!(doc.len() >= AUTO_VIEWPORT_FILL_MIN_BYTES);
+
+    let mut rt = Runtime::with_text(
+        PropEditorApp { edit: TextEdit::new(&doc), editor_w: 720.0 },
+        prop_editor_view,
+        (760.0, 200.0),
+        Env::new(true, 1.0),
+        embedded_text(),
+    );
+    rt.frame(0.0);
+    step_until_fill_idle(&mut rt, 256);
+
+    // Shape rows covering both clean wide (200..800) and dirty wide (1000..1200) while leaving tail waiting.
+    {
+        let core = rt.core_mut();
+        let idx = core.tree.nodes.iter().position(|n| n.named("editor")).unwrap();
+        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.nodes[idx].take_text_layout() else {
+            panic!("missing layout");
+        };
+        let _ = core.text.fill_paragraphs_in_place(&mut p, Duration::MAX, (0.0, 24_200.0), 0.0);
+        core.tree.nodes[idx].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+    }
+
+    // Narrow 720 -> 350, then widen back 350 -> 720 and run bounded background eviction to idle.
+    rt.update(|s, _| s.editor_w = 350.0);
+    rt.set_viewport((389.0, 200.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    step_until_fill_idle(&mut rt, 256);
+
+    rt.update(|s, _| s.editor_w = 720.0);
+    rt.set_viewport((760.0, 200.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    step_until_fill_idle(&mut rt, 256);
+    assert!(!rt.core().text_fill_due(), "bounded eviction with spared rows must settle text_fill_due");
+    assert!(!rt.frame(1.0 / 60.0), "settled mixed proportional editor must not spin");
+
+    {
+        let pl = editor_layout(&rt, "editor");
+        let flow = TextFlow::Paragraphs(&pl);
+        assert!(pl.waiting(), "off-screen clean proportional rows must remain waiting");
+        assert!(!flow.piece_at(starts[400]).shaped, "wide clean off-screen row must be evicted");
+        assert!(flow.piece_at(starts[1_050]).shaped, "wide !can_shape off-screen row must be spared");
+    }
+
+    // Repeat narrow 720 -> 350: off-screen clean rows stay deferred and spared rows stay shaped (0 reshape).
+    let shaped_before = rt.text.shaped;
+    rt.update(|s, _| s.editor_w = 350.0);
+    rt.set_viewport((389.0, 200.0), 1.0);
+    rt.commit(&Tx::default());
+    let _ = rt.core_mut().scene.frame();
+    assert_eq!(rt.text.shaped, shaped_before, "repeat narrow must rebuild 0 off-screen layouts");
+
+    // Accessibility line parity (including kerning across soft-wrap boundaries on `AVAVAV...`).
+    {
+        let pl = editor_layout(&rt, "editor");
+        assert!(pl.waiting());
+        let mut drained = Rc::clone(&pl);
+        let mut drain_ts = embedded_text();
+        let _ = drain_ts.fill_paragraphs_in_place(&mut drained, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+        assert!(!drained.waiting());
+        let wait_lines = crate::a11y::text::runs::lines(TextFlow::Paragraphs(&pl), &doc, &[], 1.0, [0.0, 0.0]);
+        let drain_lines = crate::a11y::text::runs::lines(TextFlow::Paragraphs(&drained), &doc, &[], 1.0, [0.0, 0.0]);
+        assert_eq!(wait_lines.len(), drain_lines.len(), "a11y visual line count must match drained");
+        let mut checked_soft_wrap = false;
+        for (wl, dl) in wait_lines.iter().zip(&drain_lines) {
+            assert_eq!(wl.range, dl.range, "a11y line byte range mismatch");
+            assert_eq!(wl.lengths, dl.lengths, "a11y line lengths mismatch for {:?}", wl.range);
+            let slice = &doc[wl.range.clone()];
+            if !slice.contains("->") {
+                let wp: Vec<u32> = wl.positions.iter().map(|v| v.to_bits()).collect();
+                let dp: Vec<u32> = dl.positions.iter().map(|v| v.to_bits()).collect();
+                let ww: Vec<u32> = wl.widths.iter().map(|v| v.to_bits()).collect();
+                let dw: Vec<u32> = dl.widths.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(wp, dp, "a11y positions 0-ULP mismatch for {:?}", wl.range);
+                assert_eq!(ww, dw, "a11y widths 0-ULP mismatch for {:?}", wl.range);
+                if slice.contains("AVAV") && !slice.ends_with('\n') && wl.range.end < doc.len() {
+                    checked_soft_wrap = true;
+                }
+            }
+        }
+        assert!(checked_soft_wrap, "expected soft-wrapped AVAV line in a11y parity check");
+    }
+
+    // Widen back and trigger `trim_unused()` / `rest()` (`Duration::MAX`): spared rows evict cleanly.
+    rt.update(|s, _| s.editor_w = 720.0);
+    rt.set_viewport((760.0, 200.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    step_until_fill_idle(&mut rt, 256);
+    assert!(TextFlow::Paragraphs(&editor_layout(&rt, "editor")).piece_at(starts[1_050]).shaped);
+    rt.core_mut().trim_unused();
+    assert!(!TextFlow::Paragraphs(&editor_layout(&rt, "editor")).piece_at(starts[1_050]).shaped, "trim_unused must evict spared row");
+    rt.core_mut().rest();
+    assert!(!TextFlow::Paragraphs(&editor_layout(&rt, "editor")).piece_at(starts[1_050]).shaped, "rest must keep spared row evicted");
+    assert!(!rt.core().text_fill_due(), "text_fill_due must stay false after rest");
+}

@@ -108,8 +108,9 @@ fn push_waiting_ascii_line(
 ) -> bool {
     let n = words.len();
     let (mut lengths, mut positions, mut widths) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
-    let (mut cx, mut max_x) = (0.0f32, 0.0f32);
-    for b in words.bytes() {
+    let (mut cx, mut max_x, wb) = (0.0f32, 0.0f32, words.as_bytes());
+    let after = soft_wrap.then(|| content.as_bytes().get(line_end).copied()).flatten();
+    for (i, &b) in wb.iter().enumerate() {
         let adv = if b == b'\t' {
             let Some((col, tc, ms, ts)) = tab.as_mut() else { return false };
             let fill = if *ms && *tc > 1 { let st = u32::from(*tc); st - (*col % st) } else { 1 };
@@ -118,7 +119,7 @@ fn push_waiting_ascii_line(
             if fill <= 1 || cell <= 0.0 || !ts.is_finite() || *ts <= 0.0 { cell } else { cell + ((fill - 1) as f32 * (cell / *ts)) * *ts }
         } else if (0x20..0x7f).contains(&b) {
             if let Some((col, ..)) = tab.as_mut() { *col = col.saturating_add(1); }
-            ascii.advance[(b - 0x20) as usize]
+            ascii.exact_char_advance(b, wb.get(i + 1).copied().or(after))
         } else { return false };
         let (vis_left, vis_w) = (cx / s, adv / s);
         max_x = max_x.max(vis_left + vis_w.max(0.0));

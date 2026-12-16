@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::Duration;
 
-use super::super::keying::{LazyMeta, count_newlines, next_line_start, run_key};
+use super::super::keying::{LazyMeta, RESIZE_PROTECT_MAX_BYTES, RESIZE_PROTECT_MAX_PARAS, count_newlines, next_line_start, run_key};
 use super::super::types::{ParagraphLayoutId, SAFE_F32_MONO_LIMIT, ShiftDelta, ShiftTable, Top2Width, spans_in};
 use super::super::*;
 use super::{AsciiLine, FixedWrapCfg, Lazy, LazyContent, advance_waiting_y};
@@ -26,6 +26,7 @@ impl OpenRun {
     #[inline]
     fn can_merge(&self, bytes: &[u8], ps: usize, flow: Flow, fixed_wrap: bool, add_src: usize) -> bool {
         self.src_lines + add_src <= RUN_LINES
+            && self.fixed_wrap == fixed_wrap
             && !(self.flow == Flow::Rtl && fixed_wrap)
             && !(self.fixed_wrap && flow == Flow::Rtl)
             && self.b < bytes.len()
@@ -48,6 +49,7 @@ impl OpenRun {
 struct EvictCtx<'a> {
     content: &'a str, ascii: &'a Rc<AsciiLine>, layout_spans: &'a [Span], disjoint_spans: bool,
     style_key: u64, by_line: bool, max_width: Option<f32>, fixed_wrap: Option<FixedWrapCfg>,
+    floor_fw: Option<FixedWrapCfg>, narrow_floor: Option<f32>,
     keep_rows: (f32, f32), pinned: &'a [(usize, usize)], budget: Duration, bounded: bool,
     started: rune_core::time::Instant,
 }
@@ -55,14 +57,15 @@ struct EvictCtx<'a> {
 struct EvictStats {
     inspected: usize, evicted_shaped: usize, evicted_bytes: usize, unclean_removed: u32,
     any_shared_evicted: bool, waiting_removed: usize, waiting_added: usize,
+    protected_bytes: usize, protected_paras: usize,
     base_w: Top2Width, base_fw: Top2Width,
     old_hits_w: u32, old_sec_w: bool, old_hits_fw: u32, old_sec_fw: bool,
     new_w: Top2Width, new_fw: Top2Width, any_fixed_wrap_added: bool, exhausted: bool,
 }
 
 impl EvictStats {
-    fn new(base_w: Top2Width, base_fw: Top2Width) -> Self {
-        Self { inspected: 0, evicted_shaped: 0, evicted_bytes: 0, unclean_removed: 0, any_shared_evicted: false, waiting_removed: 0, waiting_added: 0, base_w, base_fw, old_hits_w: 0, old_sec_w: false, old_hits_fw: 0, old_sec_fw: false, new_w: Top2Width::default(), new_fw: Top2Width::default(), any_fixed_wrap_added: false, exhausted: false }
+    fn new(base_w: Top2Width, base_fw: Top2Width, protected_bytes: usize, protected_paras: usize) -> Self {
+        Self { inspected: 0, evicted_shaped: 0, evicted_bytes: 0, unclean_removed: 0, any_shared_evicted: false, waiting_removed: 0, waiting_added: 0, protected_bytes, protected_paras, base_w, base_fw, old_hits_w: 0, old_sec_w: false, old_hits_fw: 0, old_sec_fw: false, new_w: Top2Width::default(), new_fw: Top2Width::default(), any_fixed_wrap_added: false, exhausted: false }
     }
 
     #[inline]
@@ -135,7 +138,7 @@ fn source_lines_of(p: &Paragraph, content: &str, ps: usize, pe: usize) -> usize 
     if !p.is_run() { 1 } else if !p.is_fixed_wrap() { (p.lines as usize).max(1) } else { content.as_bytes().get(ps..pe).map_or((p.lines as usize).max(1), |b| count_newlines(b) + 1) }
 }
 
-fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize, f32)) -> Option<([f32; 2], u32, bool)> {
+fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize, f32), stats: &mut EvictStats) -> Option<([f32; 2], u32, bool)> {
     if !p.is_shaped() || p.is_blank() || p.extra.is_some() || !is_outside(qy, p.height, ctx.keep_rows) || overlaps_pinned(ps, pe, ctx.pinned) || (ctx.by_line && p.flow() == Flow::Rtl) {
         return None;
     }
@@ -147,6 +150,17 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
         && let Some((wh, ww)) = ctx.ascii.one_line(words, ctx.max_width, 0.0, false)
         && wh == p.height
     {
+        if ctx.bounded
+            && let Some(nw) = ctx.narrow_floor
+            && !AsciiLine::fits_one_line(ww, Some(nw))
+            && !(p.flow() == Flow::Ltr && ctx.floor_fw.is_some_and(|fw| fw.can_defer_printable(ctx.ascii, words.as_bytes())))
+            && stats.protected_paras < RESIZE_PROTECT_MAX_PARAS
+            && stats.protected_bytes.saturating_add(pe - ps) <= RESIZE_PROTECT_MAX_BYTES
+        {
+            stats.protected_paras += 1;
+            stats.protected_bytes += pe - ps;
+            return None;
+        }
         return Some(([ww, ww], 1, false));
     }
     if p.flow() == Flow::Ltr
@@ -239,7 +253,7 @@ fn compact_region(
             continue;
         }
 
-        if let Some((widths, lines, fixed_wrap)) = try_evict_info(ctx, p, (ps, pe, qy)) {
+        if let Some((widths, lines, fixed_wrap)) = try_evict_info(ctx, p, (ps, pe, qy), stats) {
             if first_changed.is_none() {
                 if let Some(pw) = prev_partial.take().filter(|pw| pw.orig_idx + 1 == read && pw.can_merge(bytes, ps, p.flow(), fixed_wrap, 1)) {
                     first_changed = Some(pw.orig_idx);
@@ -306,8 +320,8 @@ impl ParagraphLayout {
         let pinned = normalize_pinned(pinned_bytes);
         let stamp = evict_stamp(laid.id, keep_rows, hash_pinned(&pinned), Rc::strong_count(laid));
         let resume_from = match k.evict_state.get() {
-            Some((s, c)) if s == stamp && c >= laid.paragraphs.len() => return false,
-            Some((s, c)) if s == stamp => c,
+            Some((s, c, _, _)) if s == stamp && c >= laid.paragraphs.len() => return false,
+            Some((s, c, _, _)) if s == stamp => c,
             _ => 0,
         };
         let ranges = if laid.height >= SAFE_F32_MONO_LIMIT || keep_rows.0.abs() >= SAFE_F32_MONO_LIMIT {
@@ -325,7 +339,7 @@ impl ParagraphLayout {
                 if is_outside(qy, q.height, keep_rows) && !overlaps_pinned(ps, pe, &pinned) { return true; }
             }
         }
-        k.evict_state.set(Some((stamp, EVICT_DONE)));
+        k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0)));
         false
     }
 }
@@ -363,32 +377,52 @@ impl TextSystem {
         let sc = Rc::strong_count(laid);
         let stamp = evict_stamp(laid.id, keep_rows, pinned_hash, sc);
         if sc != expected_refs || Rc::weak_count(laid) != 0 {
-            if let Some(k) = laid.keyed.as_ref() { k.evict_state.set(Some((stamp, EVICT_DONE))); }
+            if let Some(k) = laid.keyed.as_ref() { k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0))); }
             return false;
         }
-        let resume_from = match laid.keyed.as_ref().and_then(|k| k.evict_state.get()) {
-            Some((s, c)) if s == stamp && c >= laid.paragraphs.len() => return false,
-            Some((s, c)) if s == stamp => c,
-            _ => 0,
+        let (started, bounded) = (rune_core::time::now(), budget != Duration::MAX);
+        if !bounded
+            && let Some(k) = laid.keyed.as_ref()
+            && k.recent_narrow_width.replace(None).is_some()
+        {
+            k.evict_state.set(None);
+        }
+        let (resume_from, init_pb, init_pp) = match laid.keyed.as_ref().and_then(|k| k.evict_state.get()) {
+            Some((s, c, _, _)) if s == stamp && c >= laid.paragraphs.len() => return false,
+            Some((s, c, pb, pp)) if s == stamp => (c, pb as usize, pp as usize),
+            _ => (0, 0, 0),
         };
         let Some(ascii) = laid.lazy.as_deref().map(|lz| Rc::clone(&lz.ascii)).or_else(|| {
             self.ascii_line_with(meta.style, laid.scale, meta.wrap_anywhere, &meta.element_features).filter(|a| !meta.by_line || a.fixed_pitch)
         }) else {
-            if let Some(k) = laid.keyed.as_ref() { k.evict_state.set(Some((stamp, EVICT_DONE))); }
+            if let Some(k) = laid.keyed.as_ref() { k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0))); }
             return false;
         };
-        let (started, bounded) = (rune_core::time::now(), budget != Duration::MAX);
-        let fixed_wrap = (meta.allow_fixed_wrap && laid.keyed.as_ref().is_some_and(|k| k.spans.is_none()))
+        let (has_no_spans, narrow_floor) = {
+            let k = laid.keyed.as_ref().expect("checked Some");
+            let nf = bounded
+                .then(|| k.recent_narrow_width.get())
+                .flatten()
+                .filter(|&w| w.is_finite() && w > 0.0 && laid.max_width.is_none_or(|mw| w < mw));
+            (k.spans.is_none(), nf)
+        };
+        let fixed_wrap = (meta.allow_fixed_wrap && has_no_spans)
             .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, laid.max_width, meta.mono_tab_columns, meta.wrap_anywhere))
             .flatten();
+        let floor_fw = fixed_wrap.or_else(|| {
+            let nw = narrow_floor?;
+            (meta.allow_fixed_wrap && has_no_spans)
+                .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, Some(nw), meta.mono_tab_columns, meta.wrap_anywhere))
+                .flatten()
+        });
         let mut stats = {
             let k = laid.keyed.as_ref().expect("checked Some");
-            EvictStats::new(k.width_top2, k.full_width_top2)
+            EvictStats::new(k.width_top2, k.full_width_top2, init_pb, init_pp)
         };
         let scan_all = laid.height >= SAFE_F32_MONO_LIMIT || keep_rows.0.abs() >= SAFE_F32_MONO_LIMIT;
         let (first_cand, probe_cursor) = {
             let k = laid.keyed.as_ref().expect("checked Some");
-            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: k.spans.as_deref().unwrap_or(&[]), disjoint_spans: k.disjoint_spans, style_key: k.style_key, by_line: meta.by_line, max_width: laid.max_width, fixed_wrap, keep_rows, pinned: &pinned, budget, bounded, started };
+            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: k.spans.as_deref().unwrap_or(&[]), disjoint_spans: k.disjoint_spans, style_key: k.style_key, by_line: meta.by_line, max_width: laid.max_width, fixed_wrap, floor_fw, narrow_floor, keep_rows, pinned: &pinned, budget, bounded, started };
             let ranges = if scan_all { [(0, laid.paragraphs.len()), (0, 0)] } else { [(0, laid.partition_point_bottom_lt(keep_rows.0)), (laid.partition_point_y_le(keep_rows.1), laid.paragraphs.len())] };
             let (mut found, mut cursor) = (None, resume_from);
             'probe: for (rs, re) in ranges {
@@ -405,7 +439,7 @@ impl TextSystem {
                     stats.inspected += 1;
                     if p.is_shaped() {
                         let (ps, pe, qy, _) = p.resolved_coords(cur.delta_at(idx));
-                        if try_evict_info(&ctx, p, (ps, pe, qy)).is_some() { found = Some(idx); break 'probe; }
+                        if try_evict_info(&ctx, p, (ps, pe, qy), &mut stats).is_some() { found = Some(idx); break 'probe; }
                     }
                     cursor = idx + 1;
                 }
@@ -415,7 +449,7 @@ impl TextSystem {
         let Some(first_cand) = first_cand else {
             if let Some(k) = laid.keyed.as_ref() {
                 let next = if !stats.exhausted || probe_cursor >= laid.paragraphs.len() { EVICT_DONE } else { probe_cursor };
-                k.evict_state.set(Some((stamp, next)));
+                k.evict_state.set(Some((stamp, next, stats.protected_bytes as u32, stats.protected_paras as u16)));
             }
             return false;
         };
@@ -441,22 +475,23 @@ impl TextSystem {
         let mut retired: Vec<Paragraph> = Vec::new();
         (stats.inspected, stats.exhausted) = (0, false);
         let next_cursor = {
-            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: &spans_rc, disjoint_spans, style_key, by_line: meta.by_line, max_width: pl.max_width, fixed_wrap, keep_rows, pinned: &pinned, budget, bounded, started };
+            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: &spans_rc, disjoint_spans, style_key, by_line: meta.by_line, max_width: pl.max_width, fixed_wrap, floor_fw, narrow_floor, keep_rows, pinned: &pinned, budget, bounded, started };
             let paras = Rc::make_mut(&mut pl.paragraphs);
+            let begin = if first_cand > 0 && !paras[first_cand - 1].is_shaped() { first_cand - 1 } else { first_cand };
             if scan_all {
                 let len = paras.len();
-                compact_region(paras, &mut shifts, first_cand.saturating_sub(1), len, &ctx, &mut retired, &mut stats)
+                compact_region(paras, &mut shifts, begin, len, &ctx, &mut retired, &mut stats)
             } else {
                 let above_end = shifts.partition_point(paras, |p, sh| p.y_shifted(sh) + p.height < keep_rows.0);
                 let mut cur = if first_cand < above_end {
-                    compact_region(paras, &mut shifts, first_cand.saturating_sub(1), above_end, &ctx, &mut retired, &mut stats)
+                    compact_region(paras, &mut shifts, begin, above_end, &ctx, &mut retired, &mut stats)
                 } else {
                     above_end
                 };
                 if !stats.exhausted {
                     let below_start = shifts.partition_point(paras, |p, sh| p.y_shifted(sh) <= keep_rows.1);
                     let len = paras.len();
-                    let b_start = if first_cand < above_end { below_start } else { below_start.max(first_cand.saturating_sub(1)) };
+                    let b_start = if first_cand < above_end { below_start } else { below_start.max(begin) };
                     cur = compact_region(paras, &mut shifts, b_start.min(len), len, &ctx, &mut retired, &mut stats);
                 }
                 cur
@@ -468,7 +503,7 @@ impl TextSystem {
             if let Some(k) = pl.keyed.as_mut() {
                 k.set_shifts(shifts);
                 let next = if !stats.exhausted || next_cursor >= len { EVICT_DONE } else { next_cursor.max(resume_from.saturating_add(1)) };
-                k.evict_state.set(Some((stamp, next)));
+                k.evict_state.set(Some((stamp, next, stats.protected_bytes as u32, stats.protected_paras as u16)));
             }
             if in_cache {
                 let whole = pl.whole;
@@ -512,7 +547,7 @@ impl TextSystem {
             k.cost_shaped.set(cost_shaped);
             k.tracked_bytes.set(0);
             let next = if !stats.exhausted || next_cursor >= pl.paragraphs.len() { EVICT_DONE } else { next_cursor };
-            k.evict_state.set(Some((evict_stamp(new_id, keep_rows, pinned_hash, final_sc), next)));
+            k.evict_state.set(Some((evict_stamp(new_id, keep_rows, pinned_hash, final_sc), next, stats.protected_bytes as u32, stats.protected_paras as u16)));
         }
         let cost_stats = cost_shaped.map_or_else(|| (ParagraphLayoutId::next(), 0, 0), |(sb, sc)| (new_id, sb, sc));
         let waiting_stats = if new_waiting > 0 { (new_id, new_waiting) } else { (ParagraphLayoutId::next(), 0) };
