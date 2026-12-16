@@ -679,16 +679,10 @@ fn code_block_tab_and_insert_tab_multi_caret_collapsed_and_selected_undo_redo() 
 }
 
 fn assert_no_mid_crlf(e: &TextEdit) {
-    let bytes = e.text.as_bytes();
-    for c in e.carets() {
-        for pos in [c.anchor, c.focus] {
-            assert!(pos <= bytes.len() && e.text.is_char_boundary(pos), "bad caret {pos}");
-            assert!(
-                !(pos > 0 && bytes.get(pos - 1) == Some(&b'\r') && bytes.get(pos) == Some(&b'\n')),
-                "caret {pos} split CRLF in {:?}",
-                e.text
-            );
-        }
+    let b = e.text.as_bytes();
+    for pos in e.carets().into_iter().flat_map(|c| [c.anchor, c.focus]) {
+        assert!(pos <= b.len() && e.text.is_char_boundary(pos), "bad caret {pos}");
+        assert!(!(pos > 0 && b.get(pos - 1) == Some(&b'\r') && b.get(pos) == Some(&b'\n')), "split CRLF at {pos}");
     }
 }
 
@@ -764,6 +758,21 @@ fn add_caret_above_below_and_multi_ctrl_k_never_split_crlf() {
         assert_eq!(m.carets(), vec![Caret::caret(2), Caret::caret(4)], "cmd={cmd_kind:?}");
         assert_no_mid_crlf(&m);
     }
+
+    // Non-collapsed mid-CRLF selection (`1..2` or `2..3` in "a\r\nb") widens to remove `\r\n` whole.
+    for cmd_kind in [None, Some(EditCmd::DeleteToEndOfLine), Some(EditCmd::DeleteToEndOfParagraph)] {
+        let mut s = TextEdit::new("a\r\nb");
+        s.set_carets(Caret::selection(1, 2), [Caret::caret(4)]);
+        match cmd_kind {
+            None => { s.key_in_on(&ctrl('k'), None, KeyPlatform::Mac); }
+            Some(c) => { s.apply_command(c, None, false, None, 10); }
+        }
+        assert_eq!((s.text.as_str(), s.carets()), ("ab", vec![Caret::caret(1), Caret::caret(2)]));
+    }
+    let mut bs = TextEdit::new("a\r\nb");
+    bs.set_carets(Caret::selection(2, 3), [Caret::caret(0)]);
+    bs.key(&key(Key::Backspace), None);
+    assert_eq!((bs.text.as_str(), bs.carets()), ("ab", vec![Caret::caret(1), Caret::caret(0)]));
 }
 
 fn check_multi_parity(base: TextEdit, ops: Vec<(usize, bool, (usize, usize), String)>, soft: bool, label: &str) {
@@ -815,13 +824,8 @@ fn check_multi_parity(base: TextEdit, ops: Vec<(usize, bool, (usize, usize), Str
     for phase in ["after", "undo", "redo"] {
         if phase == "undo" { actual.undo(); expected.undo(); }
         if phase == "redo" { actual.redo(); expected.redo(); }
-        assert_eq!(actual.text, expected.text, "{label}/{phase}: text");
-        assert_eq!(actual.carets(), expected.carets(), "{label}/{phase}: carets");
-        assert_eq!(actual.marks(), expected.marks(), "{label}/{phase}: marks");
-        assert_eq!(actual.blocks(), expected.blocks(), "{label}/{phase}: blocks");
-        assert_eq!(actual.soft_breaks(), expected.soft_breaks(), "{label}/{phase}: soft_breaks");
-        assert_eq!(actual.concealed(), expected.concealed(), "{label}/{phase}: concealed");
-        assert_eq!(actual.replacements(), expected.replacements(), "{label}/{phase}: replacements");
+        assert_eq!((&actual.text, actual.carets(), actual.marks()), (&expected.text, expected.carets(), expected.marks()), "{label}/{phase}");
+        assert_eq!((actual.blocks(), actual.soft_breaks(), actual.concealed(), actual.replacements()), (expected.blocks(), expected.soft_breaks(), expected.concealed(), expected.replacements()), "{label}/{phase}");
     }
 }
 
@@ -870,8 +874,15 @@ fn large_25k_line_multi_caret_splice_and_wrapped_occurrences_match_reference() {
     // Cascading `takes_line_b` across adjacent newline deletions with soft breaks.
     let mut cas = TextEdit::from_parts("\n\nend", vec![], vec![Block::Paragraph, Block::Heading(2), Block::Code]);
     cas.soft_breaks = SharedSlice::from_vec(vec![1, 2]);
-    let cas_ops = vec![(0, true, (0, 1), String::new()), (1, false, (1, 2), String::new())];
-    check_multi_parity(cas, cas_ops, false, "cascade-takes-line-b");
+    check_multi_parity(cas, vec![(0, true, (0, 1), String::new()), (1, false, (1, 2), String::new())], false, "cascade");
+
+    // Transient Code/Heading merge strips marks during intermediate reverse steps (even same-len).
+    for rep in ["", " "] {
+        let code_mid = TextEdit::from_parts("a\nb\nc", vec![MarkRange::new(4..5, Mark::Bold)], vec![Block::Paragraph, Block::Code, Block::Paragraph]);
+        check_multi_parity(code_mid, vec![(0, true, (1, 2), rep.into()), (1, false, (3, 4), rep.into())], false, "transient-code");
+    }
+    let h_mid = TextEdit::from_parts("a\nb\nc", vec![MarkRange::new(4..5, Mark::Bold), MarkRange::new(4..5, Mark::Italic)], vec![Block::Paragraph, Block::Heading(1), Block::Paragraph]);
+    check_multi_parity(h_mid, vec![(0, true, (1, 2), String::new()), (1, false, (3, 4), String::new())], false, "transient-heading");
 
     // 2. Single mutating span preserves `last_edit`; zero mutating spans skip `content_revision`.
     let mut single = TextEdit::new("foo bar foo");
@@ -921,6 +932,12 @@ fn large_25k_line_multi_caret_splice_and_wrapped_occurrences_match_reference() {
     utf_gap.set_carets(Caret::selection(6, 9), [Caret::caret(0)]);
     assert!(utf_gap.add_next_occurrence());
     assert_eq!(utf_gap.carets(), vec![Caret::selection(6, 9), Caret::caret(0), Caret::selection(2, 5)]);
+    let mut phase = TextEdit::new("aaaaaa");
+    phase.set_carets(Caret::selection(0, 2), [Caret::caret(3)]);
+    assert!(!phase.add_next_occurrence());
+    let mut self_ov = TextEdit::new("ababa xaba");
+    self_ov.set_carets(Caret::selection(7, 10), [Caret::caret(0)]);
+    assert!(!self_ov.add_next_occurrence());
 
     // 5. 25,000-line plain & rich multi-caret splice with 1,000 wrapped occurrences.
     let mut big = String::with_capacity(25_000 * 11);

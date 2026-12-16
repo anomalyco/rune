@@ -569,36 +569,25 @@ impl TextEdit {
         if !primary_inserted {
             covered.push((pa, pb));
         }
-        let find_in_gap = |mut g0: usize, mut g1: usize, left_empty: bool, right_empty: bool| {
-            // Collapsed carets reject abutting matches (`s <= a && a <= e`); non-empty ones allow them.
-            if left_empty {
-                g0 += text[g0..].chars().next()?.len_utf8();
-            }
-            if right_empty {
-                g1 -= text[..g1].chars().next_back()?.len_utf8();
-            }
-            if g0.saturating_add(needle.len()) > g1 {
-                return None;
-            }
-            let off = text[g0..g1].find(needle)?;
-            Some((g0 + off, g0 + off + needle.len()))
-        };
-        let mut found = covered
-            .last()
-            .and_then(|&(a, b)| find_in_gap(b, text.len(), a == b, false));
-        if found.is_none() {
-            let mut cursor = 0usize;
-            let mut prev_empty = false;
-            for &(a, b) in &covered {
-                let empty = a == b;
-                if let Some(hit) = find_in_gap(cursor, a, prev_empty, empty) {
-                    found = Some(hit);
-                    break;
+        // Scan `match_indices` with a single monotonic cursor over `covered` for `O(N + K)` work
+        // while keeping exact `match_indices` stepping and overlap parity with linear filtering.
+        let start_from = covered.last().map_or(pb, |&(_, b)| b);
+        let scan = |base: usize, slice: &str, mut ei: usize| {
+            for (off, _) in slice.match_indices(needle) {
+                let (s, e) = (base + off, base + off + needle.len());
+                while let Some(&(a, b)) = covered.get(ei) && (b < s || (a < b && b == s)) {
+                    ei += 1;
                 }
-                cursor = b;
-                prev_empty = empty;
+                let overlaps = covered.get(ei).is_some_and(|&(a, b)| if a == b { a <= e } else { a < e });
+                if !overlaps {
+                    return Some((s, e));
+                }
             }
-        }
+            None
+        };
+        let tail_ei = covered.len().saturating_sub(1);
+        let found = scan(start_from, &text[start_from..], tail_ei)
+            .or_else(|| scan(0, &text[..start_from], 0));
         let Some((s, e)) = found else {
             return false;
         };

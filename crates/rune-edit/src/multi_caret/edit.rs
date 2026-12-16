@@ -7,6 +7,7 @@ use crate::display_map::TransformShift;
 use crate::input::snap_mid_crlf;
 use crate::replace::fx_hash_splice_pair;
 
+use super::normalize::out_of_pill_in;
 use super::*;
 
 struct AppliedOp<'a> {
@@ -23,6 +24,141 @@ struct NewlineOp {
     removed_lines: usize,
     added_lines: usize,
     takes_line_b: bool,
+    new_a: usize,
+    new_b: usize,
+    first_nl: Option<usize>,
+}
+
+type StripRanges = (Vec<Range<usize>>, Vec<Range<usize>>);
+
+#[inline]
+fn is_strip_block(b: Block) -> bool {
+    matches!(b, Block::Code | Block::Rule | Block::Heading(_))
+}
+
+struct StripTracker<'a> {
+    text: &'a str,
+    nl_scan: usize,
+    nl_end: usize,
+    all: Vec<Range<usize>>,
+    bold: Vec<Range<usize>>,
+}
+
+impl<'a> StripTracker<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, nl_scan: text.len(), nl_end: text.len(), all: Vec::new(), bold: Vec::new() }
+    }
+
+    fn push_block(&mut self, blk: Block, lo: usize, hi: usize) {
+        if lo >= hi || !is_strip_block(blk) { return; }
+        let bytes = self.text.as_bytes();
+        match blk {
+            Block::Code => { self.all.push(lo..hi); self.bold.push(lo..hi); }
+            Block::Heading(_) => self.bold.push(lo..hi),
+            Block::Rule => {
+                let mut s = hi;
+                while s > lo {
+                    let lf = usize::from(bytes[s - 1] == b'\n');
+                    let prev = self.text[lo..s - lf].rfind('\n').map_or(lo, |d| lo + d + 1);
+                    if prev + lf == s { self.all.push(prev..s); self.bold.push(prev..s); }
+                    s = prev;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record(&mut self, op: &NewlineOp, merged: Block, next_blk: Block) {
+        if !is_strip_block(merged) && (op.added_lines == 0 || !is_strip_block(next_blk)) { return; }
+        if op.new_b < self.nl_scan {
+            if let Some(d) = self.text[op.new_b..self.nl_scan].find('\n') { self.nl_end = op.new_b + d + 1; }
+            self.nl_scan = op.new_b;
+        }
+        let tail_end = self.nl_end;
+        if let Some(first_nl) = op.first_nl {
+            let mid = op.new_a + first_nl + 1;
+            self.push_block(next_blk, mid, tail_end);
+            self.push_block(merged, op.new_a, mid);
+        } else {
+            self.push_block(merged, op.new_a, tail_end);
+        }
+    }
+
+    fn finish(mut self) -> StripRanges {
+        for v in [&mut self.all, &mut self.bold] {
+            v.sort_unstable_by_key(|r| (r.start, r.end));
+            let mut merged: Vec<Range<usize>> = Vec::with_capacity(v.len());
+            for r in v.drain(..) {
+                if let Some(last) = merged.last_mut() && r.start <= last.end { last.end = last.end.max(r.end); }
+                else { merged.push(r); }
+            }
+            *v = merged;
+        }
+        (self.all, self.bold)
+    }
+}
+
+fn strip_mark_ranges(marks: Vec<MarkRange>, strip_all: &[Range<usize>], strip_bold: &[Range<usize>]) -> Vec<MarkRange> {
+    let mut out = Vec::with_capacity(marks.len());
+    for m in marks {
+        let excl = if m.mark == Mark::Bold { strip_bold } else { strip_all };
+        let mut cur = m.start;
+        for r in &excl[excl.partition_point(|r| r.end <= cur)..] {
+            if r.start >= m.end { break; }
+            if cur < r.start { out.push(MarkRange::new(cur..r.start, m.mark.clone())); }
+            cur = cur.max(r.end);
+        }
+        if cur < m.end { out.push(MarkRange::new(cur..m.end, m.mark)); }
+    }
+    out
+}
+
+fn splice_blocks_batch(
+    blocks: &mut BlockStore,
+    text: &str,
+    nl_ops: &[NewlineOp],
+    (old_lines, new_lines): (usize, usize),
+    any_added: bool,
+    new_line_block: Option<Block>,
+    track_strips: bool,
+) -> StripRanges {
+    if blocks.is_empty() && (!any_added || new_line_block.is_none_or(|b| b == Block::Paragraph)) {
+        if blocks.has_cache() { blocks.invalidate_cache(); }
+        return (Vec::new(), Vec::new());
+    }
+    let mut tracker = track_strips.then(|| StripTracker::new(text));
+    let sparse_work = nl_ops.len().saturating_mul(blocks.runs().len().saturating_add(nl_ops.len()));
+    if sparse_work <= old_lines.max(new_lines) {
+        for op in nl_ops.iter().rev() {
+            let line_b = op.line_a + op.removed_lines;
+            let merged = blocks.get(if op.takes_line_b { line_b } else { op.line_a });
+            let next_blk = next_line_block_for(merged, new_line_block);
+            if let Some(t) = tracker.as_mut() { t.record(op, merged, next_blk); }
+            blocks.splice_lines(op.line_a, line_b, merged, op.added_lines, next_blk);
+        }
+        return tracker.map_or_else(Default::default, StripTracker::finish);
+    }
+    let runs = blocks.runs();
+    let block_at = |ri: &mut usize, l: usize| -> Block {
+        while *ri > 0 && (runs[*ri - 1].start as usize) > l { *ri -= 1; }
+        if *ri > 0 && (runs[*ri - 1].end as usize) > l { runs[*ri - 1].block } else { Block::Paragraph }
+    };
+    let mut state = (runs.len(), Vec::with_capacity(new_lines));
+    splice_lines_rev::<_, Block>(
+        &mut state, nl_ops, old_lines,
+        |s, lo, hi| for l in (lo..hi).rev() { s.1.push(block_at(&mut s.0, l)); },
+        |s, blk| s.1.push(blk),
+        |s, l| block_at(&mut s.0, l),
+        |s, op, merged| {
+            let next_blk = next_line_block_for(merged, new_line_block);
+            if let Some(t) = tracker.as_mut() { t.record(op, merged, next_blk); }
+            s.1.resize(s.1.len() + op.added_lines, next_blk);
+            merged
+        },
+    );
+    state.1.reverse();
+    blocks.set_dense(&state.1);
+    tracker.map_or_else(Default::default, StripTracker::finish)
 }
 
 #[inline]
@@ -36,24 +172,14 @@ fn next_line_block_for(merged: Block, override_blk: Option<Block>) -> Block {
 }
 
 fn advance_ops(ops: &[AppliedOp<'_>], oi: &mut usize, start: usize) {
-    while *oi < ops.len() && ops[*oi].b <= start {
-        *oi += 1;
-    }
+    while *oi < ops.len() && ops[*oi].b <= start { *oi += 1; }
 }
 
-fn emit_uncovered_slices(
-    start: usize,
-    end: usize,
-    oi: usize,
-    ops: &[AppliedOp<'_>],
-    mut emit: impl FnMut(usize, usize),
-) {
+fn emit_uncovered_slices(start: usize, end: usize, oi: usize, ops: &[AppliedOp<'_>], mut emit: impl FnMut(usize, usize)) {
     let (mut cur, mut j) = (start, oi);
     while j < ops.len() && ops[j].a < end {
         let op = &ops[j];
-        if cur < op.a {
-            emit(op.new_a - (op.a - cur), op.new_a);
-        }
+        if cur < op.a { emit(op.new_a - (op.a - cur), op.new_a); }
         cur = cur.max(op.b);
         j += 1;
     }
@@ -67,97 +193,66 @@ fn marks_all_untouched(marks: &[MarkRange], ops: &[AppliedOp<'_>]) -> bool {
     let mut oi = 0usize;
     for m in marks {
         advance_ops(ops, &mut oi, m.start);
-        if (oi > 0 && ops[oi - 1].new_b != ops[oi - 1].b) || (oi < ops.len() && ops[oi].a < m.end) {
-            return false;
-        }
+        if (oi > 0 && ops[oi - 1].new_b != ops[oi - 1].b) || (oi < ops.len() && ops[oi].a < m.end) { return false; }
     }
     true
 }
 
 fn build_updated_marks(marks: &[MarkRange], ops: &[AppliedOp<'_>], pool: &[Mark]) -> Vec<MarkRange> {
-    let mut out = Vec::with_capacity(marks.len() + pool.len());
-    let mut oi = 0usize;
+    let (mut out, mut oi) = (Vec::with_capacity(marks.len() + pool.len()), 0usize);
     for m in marks {
         advance_ops(ops, &mut oi, m.start);
-        if m.mark.is_pill() && oi < ops.len() && ops[oi].a < m.end {
-            // An edit that cuts into a pill leaves its remains as plain text.
-            continue;
-        }
-        emit_uncovered_slices(m.start, m.end, oi, ops, |ns, ne| {
-            out.push(MarkRange::new(ns..ne, m.mark.clone()));
-        });
+        // An edit that cuts into a pill leaves its remains as plain text.
+        if m.mark.is_pill() && oi < ops.len() && ops[oi].a < m.end { continue; }
+        emit_uncovered_slices(m.start, m.end, oi, ops, |ns, ne| out.push(MarkRange::new(ns..ne, m.mark.clone())));
     }
-    for op in ops {
-        if op.s != "\n" {
-            for im in &pool[op.marks.clone()] {
-                out.push(MarkRange::new(op.new_a..op.new_b, im.clone()));
-            }
-        }
+    for op in ops.iter().filter(|op| op.s != "\n") {
+        for im in &pool[op.marks.clone()] { out.push(MarkRange::new(op.new_a..op.new_b, im.clone())); }
     }
     out
 }
 
 fn collect_newline_marks(marks: &[MarkRange], ops: &[AppliedOp<'_>], pool: &[Mark]) -> Vec<MarkRange> {
-    if marks.is_empty() {
-        return Vec::new();
-    }
+    if marks.is_empty() { return Vec::new(); }
     let mut max_start: HashMap<&Mark, usize> = HashMap::new();
     for m in marks {
         max_start.entry(&m.mark).and_modify(|e| *e = (*e).max(m.start)).or_insert(m.start);
     }
     let mut extra = Vec::new();
-    for op in ops {
-        if op.s == "\n" {
-            for im in &pool[op.marks.clone()] {
-                if max_start.get(im).is_some_and(|&ms| ms >= op.new_b) {
-                    extra.push(MarkRange::new(op.new_a..op.new_b, im.clone()));
-                }
+    for op in ops.iter().filter(|op| op.s == "\n") {
+        for im in &pool[op.marks.clone()] {
+            if max_start.get(im).is_some_and(|&ms| ms >= op.new_b) {
+                extra.push(MarkRange::new(op.new_a..op.new_b, im.clone()));
             }
         }
     }
     extra
 }
 
-fn push_active_marks(
-    active: [Option<usize>; 8],
-    marks: &[MarkRange],
-    pos: usize,
-    inclusive_end: bool,
-    pool: &mut Vec<Mark>,
-) {
-    for idx in active.into_iter().flatten() {
-        let m = &marks[idx];
-        let hits = if inclusive_end { pos <= m.end } else { pos < m.end };
-        if hits && !m.mark.is_pill() {
+fn push_active_marks(active: [Option<usize>; 8], marks: &[MarkRange], pos: usize, inclusive_end: bool, pool: &mut Vec<Mark>) {
+    for m in active.into_iter().flatten().map(|idx| &marks[idx]) {
+        if (if inclusive_end { pos <= m.end } else { pos < m.end }) && !m.mark.is_pill() {
             pool.push(m.mark.clone());
         }
     }
 }
 
 fn rebase_concealed(concealed: &mut Vec<Range<usize>>, ops: &[AppliedOp<'_>]) {
-    let mut next: Vec<Range<usize>> = Vec::with_capacity(concealed.len());
-    let mut oi = 0usize;
+    let (mut next, mut oi) = (Vec::with_capacity(concealed.len()), 0usize);
     for r in concealed.drain(..) {
         advance_ops(ops, &mut oi, r.start);
         emit_uncovered_slices(r.start, r.end, oi, ops, |ns, ne| {
-            if let Some(last) = next.last_mut() && last.end == ns {
-                last.end = ne;
-            } else {
-                next.push(ns..ne);
-            }
+            if let Some(last) = next.last_mut() && last.end == ns { last.end = ne; } else { next.push(ns..ne); }
         });
     }
     *concealed = next;
 }
 
 fn rebase_replacements(replacements: &mut Vec<(Range<usize>, String)>, ops: &[AppliedOp<'_>]) {
-    let mut next: Vec<(Range<usize>, String)> = Vec::with_capacity(replacements.len());
-    let mut oi = 0usize;
+    let (mut next, mut oi) = (Vec::with_capacity(replacements.len()), 0usize);
     for (r, rep) in replacements.drain(..) {
         advance_ops(ops, &mut oi, r.start);
-        if oi < ops.len() && ops[oi].a < r.end {
-            continue;
-        }
+        if oi < ops.len() && ops[oi].a < r.end { continue; }
         let ns = shift_byte(r.start, oi, ops);
         next.push((ns..ns + (r.end - r.start), rep));
     }
@@ -178,33 +273,17 @@ fn splice_lines_rev<S, T: Copy>(
         let line_b = op.line_a + op.removed_lines;
         let mut ov = None;
         if let Some((pl, val)) = pending.take() {
-            if pl > line_b {
-                emit_line(state, val);
-                cursor = pl;
-            } else {
-                debug_assert_eq!(pl, line_b);
-                ov = Some(val);
-                cursor = line_b;
-            }
+            if pl > line_b { emit_line(state, val); cursor = pl; }
+            else { debug_assert_eq!(pl, line_b); ov = Some(val); cursor = line_b; }
         }
-        if cursor > line_b + 1 {
-            emit_gap(state, line_b + 1, cursor);
-        }
+        if cursor > line_b + 1 { emit_gap(state, line_b + 1, cursor); }
         let merged = if op.takes_line_b { line_b } else { op.line_a };
-        let val = if merged == line_b {
-            ov.unwrap_or_else(|| get_old(state, line_b))
-        } else {
-            get_old(state, merged)
-        };
+        let val = if merged == line_b { ov.unwrap_or_else(|| get_old(state, line_b)) } else { get_old(state, merged) };
         pending = Some((op.line_a, on_op(state, op, val)));
         cursor = op.line_a;
     }
-    if let Some((_, val)) = pending.take() {
-        emit_line(state, val);
-    }
-    if cursor > 0 {
-        emit_gap(state, 0, cursor);
-    }
+    if let Some((_, val)) = pending.take() { emit_line(state, val); }
+    if cursor > 0 { emit_gap(state, 0, cursor); }
 }
 
 impl TextEdit {
@@ -228,40 +307,48 @@ impl TextEdit {
     /// `edits` must be sorted by ascending range start; overlapping deletion ranges are merged.
     pub(crate) fn apply_multi_replace(
         &mut self,
-        mut edits: Vec<(usize, bool, (usize, usize), String)>,
+        edits: Vec<(usize, bool, (usize, usize), String)>,
         kind: EditKind,
         new_line_block: Option<Block>,
         soft: bool,
         origin: EditOrigin,
     ) {
-        if edits.is_empty() {
-            return;
-        }
-        self.sync_invariants();
-        // Cover pills and merge any ranges that now overlap (e.g., adjacent carets deleting).
-        // The carets these ranges came from may predate the app replacing `text`, so clamp them
-        // to its boundaries again after syncing.
-        let pills: Vec<(usize, usize)> = if self.marks.iter().any(|m| m.mark.is_pill()) {
-            self.marks.iter().filter(|m| m.mark.is_pill()).map(|m| (m.start, m.end)).collect()
-        } else {
-            Vec::new()
-        };
-        let out_of_pill = |i: usize, forward: bool| -> usize {
-            match pills.get(pills.partition_point(|&(_, e)| e <= i)) {
-                Some(&(s, e)) if s < i && i < e => if forward { e } else { s },
-                _ => i,
+        self.apply_multi_replace_inner(edits, kind, new_line_block, soft, origin, false);
+    }
+
+    fn apply_multi_replace_inner(
+        &mut self,
+        mut edits: Vec<(usize, bool, (usize, usize), String)>,
+        kind: EditKind,
+        new_line_block: Option<Block>,
+        soft: bool,
+        origin: EditOrigin,
+        synced: bool,
+    ) {
+        if edits.is_empty() { return; }
+        let plain_untransformed = !self.secure
+            && self.marks.is_empty() && self.blocks.is_empty() && !self.blocks.has_cache()
+            && self.soft_breaks.is_empty() && self.concealed.is_empty() && self.replacements.is_empty()
+            && self.typing == Typing::Inherited && !soft && new_line_block.is_none_or(|b| b == Block::Paragraph);
+        if !synced {
+            if plain_untransformed {
+                self.plain_map.forget_if_stale(self.text.len());
+                self.composition.forget_display_map_if_stale(self.text.len(), self.range());
+                self.normalize_carets();
+            } else {
+                self.sync_invariants();
             }
-        };
+        }
+        let pills = self.collect_pill_ranges();
         for (_, _, r, _) in &mut edits {
-            let a = Self::clamp_char_boundary(&self.text, r.0.min(r.1));
-            let b = Self::clamp_char_boundary(&self.text, r.1.max(r.0));
+            let (a, b) = (Self::clamp_char_boundary(&self.text, r.0.min(r.1)), Self::clamp_char_boundary(&self.text, r.1.max(r.0)));
             *r = if pills.is_empty() {
                 (a, b)
             } else if a == b {
-                let i = out_of_pill(a, true);
+                let i = out_of_pill_in(&pills, a, true);
                 (i, i)
             } else {
-                (out_of_pill(a, false), out_of_pill(b, true))
+                (out_of_pill_in(&pills, a, false), out_of_pill_in(&pills, b, true))
             };
         }
         edits.sort_unstable_by_key(|&(i, p, (a, b), _)| (a, b, !p, i));
@@ -316,14 +403,14 @@ impl TextEdit {
             }
         }
 
-        let mut shifts = Vec::with_capacity(ops.len());
+        let (mut shifts, mut batch_result) = (Vec::with_capacity(ops.len()), None);
         if ops.len() == 1 {
             let op = &ops[0];
             let ins_marks = if op.s.is_empty() { Vec::new() } else { self.replacement_marks(op.a, op.b) };
             self.apply_text_and_attr_replace((op.a, op.b), op.s, &ins_marks, new_line_block, soft);
             shifts.push(TransformShift { at: op.a, del: op.b - op.a, ins: op.s.len() });
         } else if ops.len() > 1 {
-            self.apply_multi_replace_batch(&mut ops, total_del, total_ins, new_line_block, soft, &mut shifts);
+            batch_result = Some(self.apply_multi_replace_batch(&mut ops, total_del, total_ins, new_line_block, soft, &mut shifts));
         } else if any_applied {
             self.forget_display_maps();
             self.cancel_composition();
@@ -338,11 +425,33 @@ impl TextEdit {
                 self.secondary.push(SecondaryCaret::new(anchor, focus));
             }
         }
-        self.column = Column::Free;
-        self.affinity = Affinity::Downstream;
-        self.sync_invariants();
+        (self.column, self.affinity) = (Column::Free, Affinity::Downstream);
+        if let Some((new_lines, marks_changed)) = batch_result {
+            self.finish_batch_invariants(new_lines, new_line_block, marks_changed);
+        } else {
+            self.normalize_carets();
+        }
         self.mark_edited();
         self.record_change_with_shifts(before, kind, &shifts);
+    }
+
+    fn finish_batch_invariants(&mut self, new_lines: Option<usize>, new_line_block: Option<Block>, marks_changed: bool) {
+        let mut has_rule = !self.blocks.is_empty() && self.blocks.contains(Block::Rule);
+        if has_rule || (!self.blocks.is_empty() && new_line_block.is_some()) {
+            let line_count = new_lines.unwrap_or_else(|| 1 + count_newlines(self.text.as_bytes()));
+            self.blocks.sync(line_count, self.allowed_blocks, &self.text);
+            has_rule = self.blocks.contains(Block::Rule);
+        }
+        if has_rule && !self.soft_breaks.is_empty() {
+            let mut sb = self.soft_breaks.to_vec_cloned();
+            sb.retain(|&idx| {
+                let i = idx as usize;
+                idx > 0 && self.blocks.get(i) != Block::Rule && self.blocks.get(i - 1) != Block::Rule
+            });
+            self.soft_breaks.replace_if_changed(sb);
+        }
+        if marks_changed && !self.marks.is_empty() { self.normalize_marks(); }
+        self.normalize_carets();
     }
 
     fn apply_multi_replace_batch(
@@ -353,15 +462,10 @@ impl TextEdit {
         new_line_block: Option<Block>,
         soft: bool,
         shifts: &mut Vec<TransformShift>,
-    ) {
-        self.column = Column::Free;
-        self.affinity = Affinity::Downstream;
-        let styled = !self.marks.is_empty()
-            || !self.blocks.is_empty()
-            || !self.soft_breaks.is_empty()
-            || soft
-            || new_line_block.is_some_and(|b| b != Block::Paragraph);
-
+    ) -> (Option<usize>, bool) {
+        (self.column, self.affinity) = (Column::Free, Affinity::Downstream);
+        let styled = !self.marks.is_empty() || !self.blocks.is_empty() || !self.soft_breaks.is_empty()
+            || soft || new_line_block.is_some_and(|b| b != Block::Paragraph);
         let (mut pool, mut has_nl_mark, mut nl_ops) = (Vec::new(), false, Vec::new());
         let (mut total_added_lines, mut line_counts) = (0usize, None);
         if styled {
@@ -377,35 +481,23 @@ impl TextEdit {
                 text_cur = b;
                 let added_lines = count_newlines(s.as_bytes());
                 if removed_lines > 0 || added_lines > 0 {
-                    let takes_line_b = removed_lines > 0
-                        && (a == 0 || bytes[a - 1] == b'\n')
-                        && bytes.get(a) == Some(&b'\n')
-                        && b > 0
-                        && bytes[b - 1] == b'\n';
-                    nl_ops.push(NewlineOp { line_a, removed_lines, added_lines, takes_line_b });
+                    let takes_line_b = removed_lines > 0 && (a == 0 || bytes[a - 1] == b'\n')
+                        && bytes.get(a) == Some(&b'\n') && b > 0 && bytes[b - 1] == b'\n';
+                    let first_nl = if added_lines > 0 { s.find('\n') } else { None };
+                    nl_ops.push(NewlineOp { line_a, removed_lines, added_lines, takes_line_b, new_a: op.new_a, new_b: op.new_b, first_nl });
                     total_removed_lines += removed_lines;
                     total_added_lines += added_lines;
                 }
-                if marks.is_empty() {
-                    continue;
-                }
-                while ri < runs.len() && (runs[ri].end as usize) <= line_a {
-                    ri += 1;
-                }
+                if marks.is_empty() { continue; }
+                while ri < runs.len() && (runs[ri].end as usize) <= line_a { ri += 1; }
                 let blk = runs.get(ri).filter(|r| (r.start as usize) <= line_a).map_or(Block::Paragraph, |r| r.block);
                 let code_or_rule = matches!(blk, Block::Code | Block::Rule);
-                while mi < marks.len() && marks[mi].start < a {
-                    active[marks[mi].mark.kind_order() as usize] = Some(mi);
-                    mi += 1;
-                }
+                while mi < marks.len() && marks[mi].start < a { active[marks[mi].mark.kind_order() as usize] = Some(mi); mi += 1; }
                 let ms = pool.len();
                 if a == b && !s.is_empty() && !code_or_rule && a > 0 && bytes[a - 1] != b'\n' {
                     push_active_marks(active, marks, a, true, &mut pool);
                 }
-                while mi < marks.len() && marks[mi].start == a {
-                    active[marks[mi].mark.kind_order() as usize] = Some(mi);
-                    mi += 1;
-                }
+                while mi < marks.len() && marks[mi].start == a { active[marks[mi].mark.kind_order() as usize] = Some(mi); mi += 1; }
                 if a < b && !s.is_empty() && !code_or_rule {
                     push_active_marks(active, marks, a, false, &mut pool);
                 }
@@ -422,25 +514,12 @@ impl TextEdit {
             self.blocks.invalidate_cache();
         }
 
-        let updated_marks = (styled
-            && (!pool.is_empty() || (!self.marks.is_empty() && !marks_all_untouched(&self.marks, ops))))
-            .then(|| build_updated_marks(&self.marks, ops, &pool));
-
-        if let Some((old_lines, new_lines)) = line_counts {
-            self.splice_blocks_batch(&nl_ops, old_lines, new_lines, total_added_lines > 0, new_line_block);
-            if !self.soft_breaks.is_empty() || (soft && total_added_lines > 0) {
-                self.splice_soft_breaks_batch(&nl_ops, old_lines, new_lines, total_added_lines, soft);
-            }
-        }
-
         let (mut first_mut, mut mut_count) = (None, 0usize);
         for (idx, op) in ops.iter().enumerate() {
             if &self.text[op.a..op.b] != op.s {
                 first_mut.get_or_insert(idx);
                 mut_count += 1;
-                if mut_count > 1 {
-                    break;
-                }
+                if mut_count > 1 { break; }
             }
         }
         if mut_count > 0 {
@@ -450,8 +529,7 @@ impl TextEdit {
                 let m = &ops[first_mut.expect("single mutating op")];
                 (m.a, m.b - m.a, m.s.len(), fx_hash_splice_pair(self.text.as_bytes(), m.a, m.b, m.s.as_bytes()))
             });
-            let mut new_text = String::with_capacity(new_len);
-            let mut cursor = 0usize;
+            let (mut new_text, mut cursor) = (String::with_capacity(new_len), 0usize);
             for op in ops.iter() {
                 new_text.push_str(&self.text[cursor..op.a]);
                 new_text.push_str(op.s);
@@ -467,81 +545,55 @@ impl TextEdit {
             }
         }
 
-        if let Some(mut updated_marks) = updated_marks {
-            if has_nl_mark && self.blocks.any(|b| matches!(b, Block::Code | Block::Rule | Block::Heading(_))) {
-                self.marks.replace_if_changed(updated_marks);
+        let track_strips = !nl_ops.is_empty() && (!self.marks.is_empty() || !pool.is_empty())
+            && (self.blocks.any(is_strip_block) || new_line_block.is_some_and(is_strip_block));
+        let (strip_all, strip_bold) = if let Some((old_lines, new_lines)) = line_counts {
+            let strips = splice_blocks_batch(
+                &mut self.blocks, &self.text, &nl_ops, (old_lines, new_lines),
+                total_added_lines > 0, new_line_block, track_strips,
+            );
+            if !self.soft_breaks.is_empty() || (soft && total_added_lines > 0) {
+                self.splice_soft_breaks_batch(&nl_ops, old_lines, new_lines, total_added_lines, soft);
+            }
+            strips
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let has_strips = !strip_all.is_empty() || !strip_bold.is_empty();
+        let mut marks_changed = false;
+        if styled && (has_strips || !pool.is_empty() || (!self.marks.is_empty() && !marks_all_untouched(&self.marks, ops))) {
+            let mut updated = build_updated_marks(&self.marks, ops, &pool);
+            if has_strips { updated = strip_mark_ranges(updated, &strip_all, &strip_bold); }
+            if has_nl_mark && self.blocks.any(is_strip_block) {
+                self.marks.replace_if_changed(updated);
                 if let Some((_, new_lines)) = line_counts && self.blocks.contains(Block::Rule) {
                     self.blocks.sync(new_lines, self.allowed_blocks, &self.text);
                 }
                 self.normalize_marks();
                 let extra = collect_newline_marks(&self.marks, ops, &pool);
+                marks_changed = !extra.is_empty();
                 self.marks.extend_from_iter(extra);
             } else {
                 if has_nl_mark {
-                    let extra = collect_newline_marks(&updated_marks, ops, &pool);
-                    updated_marks.extend(extra);
+                    let extra = collect_newline_marks(&updated, ops, &pool);
+                    updated.extend(extra);
                 }
-                self.marks.replace_if_changed(updated_marks);
+                self.marks.replace_if_changed(updated);
+                marks_changed = true;
             }
         }
 
         self.forget_display_maps();
-        if !self.concealed.is_empty() {
-            rebase_concealed(&mut self.concealed, ops);
-        }
-        if !self.replacements.is_empty() {
-            rebase_replacements(&mut self.replacements, ops);
-        }
+        if !self.concealed.is_empty() { rebase_concealed(&mut self.concealed, ops); }
+        if !self.replacements.is_empty() { rebase_replacements(&mut self.replacements, ops); }
         for op in ops.iter() {
             let shift = TransformShift { at: op.new_a, del: op.b - op.a, ins: op.s.len() };
             self.record_group_shift(shift.at, shift.del, shift.ins);
             shifts.push(shift);
         }
         self.cancel_composition();
-    }
-
-    fn splice_blocks_batch(
-        &mut self,
-        nl_ops: &[NewlineOp],
-        old_lines: usize,
-        new_lines: usize,
-        any_added: bool,
-        new_line_block: Option<Block>,
-    ) {
-        if self.blocks.is_empty() && (!any_added || new_line_block.is_none_or(|b| b == Block::Paragraph)) {
-            if self.blocks.has_cache() {
-                self.blocks.invalidate_cache();
-            }
-            return;
-        }
-        let sparse_work = nl_ops.len().saturating_mul(self.blocks.runs().len().saturating_add(nl_ops.len()));
-        if sparse_work <= old_lines.max(new_lines) {
-            for op in nl_ops.iter().rev() {
-                let line_b = op.line_a + op.removed_lines;
-                let merged = self.blocks.get(if op.takes_line_b { line_b } else { op.line_a });
-                let next_blk = next_line_block_for(merged, new_line_block);
-                self.blocks.splice_lines(op.line_a, line_b, merged, op.added_lines, next_blk);
-            }
-            return;
-        }
-        let runs = self.blocks.runs();
-        let block_at = |ri: &mut usize, l: usize| -> Block {
-            while *ri > 0 && (runs[*ri - 1].start as usize) > l { *ri -= 1; }
-            if *ri > 0 && (runs[*ri - 1].end as usize) > l { runs[*ri - 1].block } else { Block::Paragraph }
-        };
-        let mut state = (runs.len(), Vec::with_capacity(new_lines));
-        splice_lines_rev::<_, Block>(
-            &mut state, nl_ops, old_lines,
-            |s, lo, hi| for l in (lo..hi).rev() { s.1.push(block_at(&mut s.0, l)); },
-            |s, blk| s.1.push(blk),
-            |s, l| block_at(&mut s.0, l),
-            |s, op, merged| {
-                s.1.resize(s.1.len() + op.added_lines, next_line_block_for(merged, new_line_block));
-                merged
-            },
-        );
-        state.1.reverse();
-        self.blocks.set_dense(&state.1);
+        (line_counts.map(|(_, n)| n), marks_changed)
     }
 
     fn splice_soft_breaks_batch(
@@ -675,17 +727,20 @@ impl TextEdit {
         let carets = self.sorted_caret_ranges();
         let mut edits = Vec::with_capacity(carets.len());
         let mut any_delete = false;
+        let bytes = self.text.as_bytes();
         for (i, (p, (a, b))) in carets.into_iter().enumerate() {
-            let range = if a != b { (a, b) } else { collapsed(self, a) };
-            if range.0 < range.1 {
-                any_delete = true;
-            }
+            let range = if a != b {
+                let start = snap_mid_crlf(bytes, a);
+                let end = if snap_mid_crlf(bytes, b) < b { b + 1 } else { b };
+                (start, end)
+            } else {
+                collapsed(self, a)
+            };
+            if range.0 < range.1 { any_delete = true; }
             edits.push((i, p, range, String::new()));
         }
-        if !any_delete {
-            return;
-        }
-        self.apply_multi_replace(edits, kind, None, false, EditOrigin::User);
+        if !any_delete { return; }
+        self.apply_multi_replace_inner(edits, kind, None, false, EditOrigin::User, true);
     }
 
     /// Runs a navigation key (`Left`, `Right`, `Up`, `Down`, `Home`, `End`) independently on
