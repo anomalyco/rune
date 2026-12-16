@@ -34,7 +34,18 @@ if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
 fi
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/rune-metallib.XXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
+rollback_failed=0
+cleanup() {
+    if [ -e "$tmp/capture/rollback_failed" ]; then
+        rollback_failed=1
+    fi
+    if [ "$rollback_failed" -eq 1 ]; then
+        echo "warning: rollback failed; preserving backups in $tmp/capture/backup" >&2
+    else
+        rm -rf "$tmp"
+    fi
+}
+trap cleanup EXIT
 
 if [ "$builtin_only" -eq 0 ]; then
 if ! cargo test --locked -p rune --features metal-backend,metal-wgsl-compiler --lib render::test_suites::metallib_suite::tests::dump_uber_msl -- --ignored --exact --nocapture >"$tmp/dump.txt" 2>&1; then
@@ -424,11 +435,6 @@ staged_outputs.append((
     f"{len(buckets['core_ios']['rows'])} pipelines)",
 ))
 
-staged_rs = [str(staged) for staged, _, _ in staged_outputs if staged.suffix == ".rs"]
-rustfmt = shutil.which("rustfmt")
-if rustfmt and staged_rs:
-    subprocess.run([rustfmt, "--edition", "2024", *staged_rs], check=True)
-
 if sys.argv[3] == "0":
     tmp = cap.parent
     staged_outputs.extend([
@@ -437,6 +443,11 @@ if sys.argv[3] == "0":
         (tmp / "uber_windfoil_native.metallib", pathlib.Path("crates/rune-render/src/shaders/uber_windfoil_native.metallib"), ""),
         (tmp / "windfoil_hash.rs", pathlib.Path("crates/rune-render/src/uber/windfoil_hash.rs"), "wrote crates/rune-render/src/shaders/uber_windfoil.metallib and uber_windfoil_native.metallib"),
     ])
+
+staged_rs = [str(staged) for staged, _, _ in staged_outputs if staged.suffix == ".rs"]
+rustfmt = shutil.which("rustfmt")
+if rustfmt and staged_rs:
+    subprocess.run([rustfmt, "--edition", "2024", *staged_rs], check=True)
 
 backup = cap / "backup"
 backups = []
@@ -455,6 +466,7 @@ try:
         moved.append((dest, bak))
         shutil.move(str(staged), str(dest))
 except BaseException:
+    rollback_failed = 0
     for dest, bak in reversed(moved):
         try:
             if bak is not None:
@@ -462,7 +474,13 @@ except BaseException:
             elif dest.exists() or dest.is_symlink():
                 dest.unlink()
         except OSError as err:
+            rollback_failed = 1
             print(f"warning: failed to restore {dest}: {err}", file=sys.stderr)
+    if rollback_failed:
+        try:
+            (cap / "rollback_failed").touch()
+        except OSError as err:
+            print(f"warning: failed to mark rollback failure: {err}", file=sys.stderr)
     raise
 shutil.rmtree(backup, ignore_errors=True)
 for _, _, message, _ in backups:
