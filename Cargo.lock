@@ -2645,6 +2645,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-font"
+version = "0.1.0"
+dependencies = [
+ "rune-deflate",
+]
+
+[[package]]
 name = "rune-fx"
 version = "0.0.1"
 dependencies = [
