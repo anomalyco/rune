@@ -363,25 +363,25 @@ fn paint_shape_clipped(
     if alpha <= 0.0 || !ctm_is_safe(ctm) {
         return;
     }
-    match area::op(shape, ctm, pen) {
+    let dirty = match area::op(shape, ctm, pen) {
         area::Op::Hairline(width) => {
             let placed = Transform { x: ctm.x + origin.x, y: ctm.y + origin.y, ..ctm };
-            convex::hairline(&area::elements(shape), placed, width, [origin.x, origin.y], px, buf);
+            area::render_hairline(shape, placed, width, [origin.x, origin.y], px, buf)
         }
-        area::Op::Path => area::render_aaa(shape, pen, fill, ctm, origin, px, buf),
-        area::Op::ConvexStroke => {
-            let placed = Transform { x: ctm.x + origin.x, y: ctm.y + origin.y, ..ctm };
-            match pen.and_then(|p| convex::stroke(&area::elements(shape), placed, p.width, p.join, p.miter_limit)) {
-                Some(mesh) => convex::fill_triangles(&mesh, [origin.x, origin.y], px, buf),
-                None => area::render_aaa(shape, pen, fill, ctm, origin, px, buf),
-            }
-        }
+        area::Op::Path => area::render_aaa_dirty(shape, pen, fill, ctm, origin, px, buf),
+        area::Op::ConvexStroke => match pen {
+            Some(p) => area::render_convex_stroke(shape, p, fill, ctm, origin, px, buf),
+            None => area::render_aaa_dirty(shape, pen, fill, ctm, origin, px, buf),
+        },
         op => op.render(px, buf),
-    }
+    };
+    let Some(rect) = dirty else {
+        return;
+    };
     if let Some(mask) = clip_mask {
-        clip::mul_mask(buf, mask);
+        clip::mul_mask_rect(buf, mask, px as usize, rect);
     }
-    union(into, buf, alpha);
+    union_rect(into, buf, px as usize, rect, alpha);
 }
 
 /// An isolated group layer for group `opacity` and/or `clip-path`.
@@ -574,6 +574,23 @@ pub(super) fn union(acc: &mut [u8], top: &[u8], alpha: f32) {
     for (a, &b) in acc.iter_mut().zip(top) {
         let (fa, fb) = (*a as u32, (b as f32 * alpha).round() as u32);
         *a = (fa + fb - fa * fb / 255).min(255) as u8;
+    }
+}
+
+/// Coverage `top` at `alpha` over `acc` over the half-open rectangle `[x0, y0, x1, y1]`
+/// within a row-major buffer of width `stride`, skipping transparent source pixels.
+pub(super) fn union_rect(acc: &mut [u8], top: &[u8], stride: usize, rect: [u32; 4], alpha: f32) {
+    let [x0, y0, x1, y1] = rect.map(|v| v as usize);
+    for y in y0..y1 {
+        let start = y * stride + x0;
+        let end = y * stride + x1;
+        for (a, &b) in acc[start..end].iter_mut().zip(&top[start..end]) {
+            if b == 0 {
+                continue;
+            }
+            let (fa, fb) = (*a as u32, (b as f32 * alpha).round() as u32);
+            *a = (fa + fb - fa * fb / 255).min(255) as u8;
+        }
     }
 }
 

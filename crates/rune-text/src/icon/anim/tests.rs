@@ -717,3 +717,84 @@ fn controlled_playback_play_pause_reverse_loops_seek_reduced_motion_and_rate_com
         .expect("auto lockstep");
     assert_ne!(q_auto.quad.uv, q_end.quad.uv, "AUTO lockstep must not alias controlled instance on same scope_id");
 }
+const ALL_OPS_ANIM_SVG: &str = r#"<svg viewBox="0 0 24 24">
+  <g>
+    <animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="1s" repeatCount="indefinite"/>
+    <ellipse cx="12" cy="12" rx="6" ry="3" fill="currentColor"/>
+    <ellipse cx="12" cy="12" rx="7" ry="5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"/>
+    <path d="M3 12 L7 11 Q12 3 17 11 C19 15 10 20 5 16 A6 4 0 0 1 18 9" fill="none" stroke="currentColor" stroke-width="0.5"/>
+    <path d="M5 5 L12 5 L12 9 L9 9 L9 12 L5 12 Z" fill="currentColor"/>
+  </g>
+</svg>"#;
+
+#[test]
+fn steady_state_animation_reuses_scratch_and_shrinks_to_zero_on_idle() {
+    use super::super::area;
+
+    area::shrink_idle_scratch();
+    assert_eq!(area::scratch_retained_bytes(), 0, "TLS scratch must start at 0 B after idle shrink");
+
+    let plan = compile_anim(ALL_OPS_ANIM_SVG, 24.0);
+    let px = 32u32;
+    let len = (px * px) as usize;
+    let mut acc = vec![0u8; len];
+    let mut buf = vec![0xA5u8; len];
+    let mut pool = LayerPool::default();
+    let mut overrides = Vec::new();
+    let mut scopes = Vec::with_capacity(parse::MAX_DEPTH);
+
+    // Warm up across a full 32-frame cycle so every per-angle buffer reaches steady-state capacity.
+    for i in 0..32 {
+        let t = i as f64 / 32.0;
+        plan.render_into(px, px as f32, Point::new(0.0, 0.0), 1.0, t, t, &mut acc, &mut buf, &mut pool, &mut overrides, &mut scopes);
+    }
+    let warm_bytes = area::scratch_retained_bytes();
+    assert!(warm_bytes > 0, "expected nonzero retained TLS scratch after warmup");
+    let warm_snap = area::scratch_snapshot();
+    assert!(
+        warm_snap.iter().filter(|&&(_, cap)| cap > 0).count() >= 18,
+        "expected pooled scratch vectors to be populated, got {warm_snap:?}"
+    );
+    let buf_snap = (buf.as_ptr(), buf.capacity());
+    let acc_snap = (acc.as_ptr(), acc.capacity());
+
+    // Steady-state 32 frames: every pooled TLS pointer/capacity and frame scratch stays unchanged,
+    // and reused poisoned `buf` never leaks stale bytes outside dirty rects.
+    for i in 0..32 {
+        let t = i as f64 / 32.0;
+        buf.fill(0xA5);
+        plan.render_into(px, px as f32, Point::new(0.0, 0.0), 1.0, t, t, &mut acc, &mut buf, &mut pool, &mut overrides, &mut scopes);
+        assert_eq!(area::scratch_snapshot(), warm_snap, "TLS scratch reallocated on frame {i}");
+        assert_eq!((buf.as_ptr(), buf.capacity()), buf_snap, "scratch buf reallocated on frame {i}");
+        assert_eq!((acc.as_ptr(), acc.capacity()), acc_snap, "acc buf reallocated on frame {i}");
+        let (fresh, _) = plan.render_test(px, t);
+        assert_eq!(acc, fresh, "stale scratch byte leaked on frame {i}");
+    }
+
+    // AnimatedIcons driver also keeps `scratch_cov` and `scratch_buf` stable across 32 frames.
+    let mut anim = AnimatedIcons::default();
+    let key = IconCacheKey::Static(0xBEEFusize);
+    assert!(anim.insert_plan(key, plan));
+    let mut atlas = Atlas::new();
+    for i in 0..32 {
+        atlas.upload_gen = (i + 1) as u64;
+        let t = i as f64 / 32.0;
+        anim.frame_quad(&mut atlas, key, (px, px as f32), [0.0, 0.0], Facing::Upright, 1.0, AnimRate::DISPLAY_RATE, t, 0.0, 1)
+            .expect("warmup quad");
+    }
+    let anim_cov_snap = (anim.scratch_cov.as_ptr(), anim.scratch_cov.capacity());
+    let anim_buf_snap = (anim.scratch_buf.as_ptr(), anim.scratch_buf.capacity());
+    for i in 0..32 {
+        atlas.upload_gen = (33 + i) as u64;
+        let t = 1.0 + i as f64 / 32.0;
+        anim.frame_quad(&mut atlas, key, (px, px as f32), [0.0, 0.0], Facing::Upright, 1.0, AnimRate::DISPLAY_RATE, t, 0.0, 1)
+            .expect("steady quad");
+        assert_eq!((anim.scratch_cov.as_ptr(), anim.scratch_cov.capacity()), anim_cov_snap, "scratch_cov moved on frame {i}");
+        assert_eq!((anim.scratch_buf.as_ptr(), anim.scratch_buf.capacity()), anim_buf_snap, "scratch_buf moved on frame {i}");
+    }
+
+    // Idle rest drops all retained TLS scratch back to 0 B.
+    area::shrink_idle_scratch();
+    assert_eq!(area::scratch_retained_bytes(), 0, "TLS scratch must drop to 0 B after shrink_idle_scratch");
+    assert!(area::scratch_snapshot().iter().all(|&(_, cap)| cap == 0), "all TLS capacities must be 0 after shrink_idle_scratch");
+}

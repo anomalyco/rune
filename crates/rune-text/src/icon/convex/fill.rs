@@ -15,6 +15,7 @@ pub(in super::super) struct EdgeVert {
     pub(in super::super) edge: [f32; 4],
 }
 
+#[derive(Default)]
 pub(in super::super) struct EdgeMesh {
     pub(in super::super) verts: Vec<EdgeVert>,
     pub(in super::super) indices: Vec<usize>,
@@ -24,7 +25,7 @@ const CLOSE: f32 = 1.0 / 16.0;
 const CLOSE_SQD: f32 = CLOSE * CLOSE;
 
 #[derive(Clone, Copy, Default)]
-struct Segment {
+pub(super) struct Segment {
     quad: bool,
     pts: [V; 2],
     norms: [V; 2],
@@ -45,12 +46,31 @@ impl Segment {
     }
 }
 
-/// Ganesh's mesh for filling `path` (user units, convex, winding `dir`: 1 clockwise, -1
-/// counter) under `ctm`, or None where it draws nothing (a path with no area).
+#[cfg(test)]
 pub(in super::super) fn fill(path: &[El], ctm: Transform, dir: i32) -> Option<EdgeMesh> {
+    let mut segs = Vec::new();
+    let mut quad_scratch = Vec::new();
+    let mut mesh = EdgeMesh::default();
+    fill_into(path, ctm, dir, &mut segs, &mut quad_scratch, &mut mesh).then_some(mesh)
+}
+
+/// Ganesh's mesh for filling `path` (user units, convex, winding `dir`: 1 clockwise, -1
+/// counter) under `ctm` into `out`, reusing `segs` and `quad_scratch`. Returns `false` where it
+/// draws nothing (a path with no area).
+pub(super) fn fill_into(
+    path: &[El],
+    ctm: Transform,
+    dir: i32,
+    segs: &mut Vec<Segment>,
+    quad_scratch: &mut Vec<V>,
+    out: &mut EdgeMesh,
+) -> bool {
     let dir = if ctm.xx * ctm.yy - ctm.yx * ctm.xy < 0.0 { -dir } else { dir };
     let map = |p: V| super::map(ctm, p);
-    let mut segs: Vec<Segment> = Vec::with_capacity(path.len());
+    segs.clear();
+    segs.reserve(path.len());
+    out.verts.clear();
+    out.indices.clear();
     let mut degenerate = Degenerate::default();
     let (mut start, mut cur) = (None, None);
     let line = |segs: &mut Vec<Segment>, p: V| segs.push(Segment { pts: [p, V::default()], ..Segment::default() });
@@ -64,7 +84,7 @@ pub(in super::super) fn fill(path: &[El], ctm: Transform, dir: i32) -> Option<Ed
                 if cur != Some(p) {
                     let d = map(p);
                     degenerate.add(d);
-                    line(&mut segs, d);
+                    line(segs, d);
                 }
                 cur = Some(p);
             }
@@ -74,19 +94,20 @@ pub(in super::super) fn fill(path: &[El], ctm: Transform, dir: i32) -> Option<Ed
                     let q = [map(from), map(c), map(p)];
                     degenerate.add(q[1]);
                     degenerate.add(q[2]);
-                    add_quad(q, &mut segs);
+                    add_quad(q, segs);
                 }
                 cur = Some(p);
             }
             El::Conic(c, p, w) => {
                 let Some(from) = cur else { continue };
                 if !(from == c && c == p) {
-                    let (q0, q) = (map(from), super::conic_quads([map(from), map(c), map(p)], w));
+                    let q0 = map(from);
+                    super::conic_quads_into([q0, map(c), map(p)], w, quad_scratch);
                     let mut last = q0;
-                    for pair in q.as_chunks::<2>().0 {
+                    for pair in quad_scratch.as_chunks::<2>().0 {
                         degenerate.add(pair[0]);
                         degenerate.add(pair[1]);
-                        add_quad([last, pair[0], pair[1]], &mut segs);
+                        add_quad([last, pair[0], pair[1]], segs);
                         last = pair[1];
                     }
                 }
@@ -99,10 +120,10 @@ pub(in super::super) fn fill(path: &[El], ctm: Transform, dir: i32) -> Option<Ed
                     degenerate.add(q[1]);
                     degenerate.add(q[2]);
                     degenerate.add(q[3]);
-                    let mut quads = Vec::new();
-                    cubic_to_quads(q, dir, &mut quads);
-                    for t in quads.as_chunks::<3>().0 {
-                        add_quad([t[0], t[1], t[2]], &mut segs);
+                    quad_scratch.clear();
+                    cubic_to_quads(q, dir, quad_scratch);
+                    for t in quad_scratch.as_chunks::<3>().0 {
+                        add_quad([t[0], t[1], t[2]], segs);
                     }
                 }
                 cur = Some(p);
@@ -114,17 +135,20 @@ pub(in super::super) fn fill(path: &[El], ctm: Transform, dir: i32) -> Option<Ed
                 {
                     let d = map(s);
                     degenerate.add(d);
-                    line(&mut segs, d);
+                    line(segs, d);
                 }
                 cur = start;
             }
         }
     }
     if degenerate.stage != Stage::NonDegenerate {
-        return None;
+        return false;
     }
-    let fan = compute_vectors(&mut segs, dir)?;
-    Some(create_vertices(&segs, fan))
+    let Some(fan) = compute_vectors(segs, dir) else {
+        return false;
+    };
+    create_vertices_into(segs, fan, out);
+    true
 }
 
 #[derive(Default, PartialEq, Clone, Copy)]
@@ -234,12 +258,16 @@ fn compute_vectors(segs: &mut [Segment], dir: i32) -> Option<V> {
     Some(fan)
 }
 
-fn create_vertices(segs: &[Segment], fan: V) -> EdgeMesh {
+fn create_vertices_into(segs: &[Segment], fan: V, out: &mut EdgeMesh) {
     let n = segs.len();
     let quads = segs.iter().filter(|s| s.quad).count();
     let fan_idx = if n >= 3 { 3 } else { 0 };
-    let mut verts: Vec<EdgeVert> = Vec::with_capacity(n * 9 + quads);
-    let mut idx: Vec<usize> = Vec::with_capacity(n * (12 + fan_idx) + quads * 3);
+    let verts = &mut out.verts;
+    let idx = &mut out.indices;
+    verts.clear();
+    idx.clear();
+    verts.reserve(n * 9 + quads);
+    idx.reserve(n * (12 + fan_idx) + quads * 3);
     let vert = |p: V, uv: [f32; 2], d: [f32; 2]| EdgeVert { pos: [p.x, p.y], edge: [uv[0], uv[1], d[0], d[1]] };
     let neg = [-1.0, -1.0];
     for a in 0..n {
@@ -287,7 +315,6 @@ fn create_vertices(segs: &[Segment], fan: V) -> EdgeMesh {
             }
         }
     }
-    EdgeMesh { verts, indices: idx }
 }
 
 /// `SkPointPriv::DistanceToLineBetween`.
@@ -334,7 +361,8 @@ fn cubic_to_quads(p: [V; 4], dir: i32, quads: &mut Vec<V>) {
     if p.iter().any(|q| !q.x.is_finite() || !q.y.is_finite()) {
         return;
     }
-    for c in chop_at_inflections(p) {
+    let (chops, count) = chop_at_inflections(p);
+    for &c in &chops[..count] {
         noninflect_to_quads(c, 1.0, dir, quads, 0);
     }
 }
@@ -430,22 +458,23 @@ fn chop_at(p: [V; 4], t: f32) -> [V; 7] {
 }
 
 /// `SkChopCubicAtInflections`: the cubic cut where it inflects, as Skia cuts it.
-pub(super) fn chop_at_inflections(p: [V; 4]) -> Vec<[V; 4]> {
+pub(super) fn chop_at_inflections(p: [V; 4]) -> ([[V; 4]; 3], usize) {
     let a = p[1] - p[0];
     let b = V::new(p[2].x - 2.0 * p[1].x + p[0].x, p[2].y - 2.0 * p[1].y + p[0].y);
     let c = V::new(p[3].x + 3.0 * (p[1].x - p[2].x) - p[0].x, p[3].y + 3.0 * (p[1].y - p[2].y) - p[0].y);
-    let ts = unit_quad_roots(b.x * c.y - b.y * c.x, a.x * c.y - a.y * c.x, a.x * b.y - a.y * b.x);
-    match ts.as_slice() {
-        [] => vec![p],
+    let (ts, n) = unit_quad_roots(b.x * c.y - b.y * c.x, a.x * c.y - a.y * c.x, a.x * b.y - a.y * b.x);
+    let empty = [V::default(); 4];
+    match &ts[..n] {
+        [] => ([p, empty, empty], 1),
         [t] => {
             let d = chop_at(p, *t);
-            vec![[d[0], d[1], d[2], d[3]], [d[3], d[4], d[5], d[6]]]
+            ([[d[0], d[1], d[2], d[3]], [d[3], d[4], d[5], d[6]], empty], 2)
         }
         [t0, t1, ..] => {
             let (t0, t1) = (*t0, *t1);
             if t1 == 1.0 {
                 let d = chop_at(p, t0);
-                return vec![[d[0], d[1], d[2], d[3]], [d[3], d[4], d[5], d[6]], [p[3], p[3], p[3], p[3]]];
+                return ([[d[0], d[1], d[2], d[3]], [d[3], d[4], d[5], d[6]], [p[3], p[3], p[3], p[3]]], 3);
             }
             // Both chops on the whole cubic, as Skia's two-lane chop does them.
             let (ab0, bc0, cd0) = (mix(p[0], p[1], t0), mix(p[1], p[2], t0), mix(p[2], p[3], t0));
@@ -454,13 +483,13 @@ pub(super) fn chop_at_inflections(p: [V; 4]) -> Vec<[V; 4]> {
             let (abc1, bcd1) = (mix(ab1, bc1, t1), mix(bc1, cd1, t1));
             let (abcd0, abcd1) = (mix(abc0, bcd0, t0), mix(abc1, bcd1, t1));
             let (m0, m1) = (mix(abc0, bcd0, t1), mix(abc1, bcd1, t0));
-            vec![[p[0], ab0, abc0, abcd0], [abcd0, m0, m1, abcd1], [abcd1, bcd1, cd1, p[3]]]
+            ([[p[0], ab0, abc0, abcd0], [abcd0, m0, m1, abcd1], [abcd1, bcd1, cd1, p[3]]], 3)
         }
     }
 }
 
 /// `SkFindUnitQuadRoots`.
-fn unit_quad_roots(a: f32, b: f32, c: f32) -> Vec<f32> {
+fn unit_quad_roots(a: f32, b: f32, c: f32) -> ([f32; 2], usize) {
     let unit_divide = |mut numer: f32, mut denom: f32| {
         if numer < 0.0 {
             numer = -numer;
@@ -472,25 +501,34 @@ fn unit_quad_roots(a: f32, b: f32, c: f32) -> Vec<f32> {
         let r = numer / denom;
         (!r.is_nan() && r != 0.0).then_some(r)
     };
+    let mut roots = [0.0f32; 2];
+    let mut len = 0usize;
     if a == 0.0 {
-        return unit_divide(-c, b).into_iter().collect();
+        if let Some(r) = unit_divide(-c, b) {
+            roots[0] = r;
+            len = 1;
+        }
+        return (roots, len);
     }
     let dr = b as f64 * b as f64 - 4.0 * a as f64 * c as f64;
     if dr < 0.0 {
-        return vec![];
+        return (roots, 0);
     }
     let r = dr.sqrt() as f32;
     if !r.is_finite() {
-        return vec![];
+        return (roots, 0);
     }
     let q = if b < 0.0 { -(b - r) / 2.0 } else { -(b + r) / 2.0 };
-    let mut roots: Vec<f32> = [unit_divide(q, a), unit_divide(c, q)].into_iter().flatten().collect();
-    if roots.len() == 2 {
+    for cand in [unit_divide(q, a), unit_divide(c, q)].into_iter().flatten() {
+        roots[len] = cand;
+        len += 1;
+    }
+    if len == 2 {
         if roots[0] > roots[1] {
             roots.swap(0, 1);
         } else if roots[0] == roots[1] {
-            roots.pop();
+            len = 1;
         }
     }
-    roots
+    (roots, len)
 }

@@ -7,7 +7,7 @@
 //! side of the stroke. `super::raster` covers the triangles as the GPU rasterizes them.
 
 use super::geom::{self, V};
-use super::{El, conic_quads, map};
+use super::{El, conic_quads_into, map};
 use rune_svg::{Join, Transform};
 
 mod ring;
@@ -42,10 +42,57 @@ struct RingPt {
 struct Ring(Vec<RingPt>);
 
 /// The triangles of a convex stroke, in device pixels: points, their coverage, and indices.
+#[derive(Default)]
 pub(in super::super) struct Mesh {
     pub(in super::super) pts: Vec<V>,
     pub(in super::super) coverage: Vec<f32>,
     pub(in super::super) indices: Vec<usize>,
+}
+
+/// Reusable intermediate buffers for [`stroke_into`].
+#[derive(Default)]
+pub(super) struct TessScratch {
+    movable: Vec<bool>,
+    curve: Vec<Curve>,
+    norms: Vec<V>,
+    bisectors: Vec<V>,
+    flat: Vec<V>,
+    outer: Ring,
+    outer_aa: Ring,
+}
+
+impl TessScratch {
+    pub(super) fn clear_and_shrink(&mut self, max_cap: usize) {
+        super::shrink_vec(&mut self.movable, max_cap);
+        super::shrink_vec(&mut self.curve, max_cap);
+        super::shrink_vec(&mut self.norms, max_cap);
+        super::shrink_vec(&mut self.bisectors, max_cap);
+        super::shrink_vec(&mut self.flat, max_cap);
+        super::shrink_vec(&mut self.outer.0, max_cap);
+        super::shrink_vec(&mut self.outer_aa.0, max_cap);
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_bytes(&self) -> usize {
+        super::cap_bytes(&self.movable)
+            + super::cap_bytes(&self.curve)
+            + super::cap_bytes(&self.norms)
+            + super::cap_bytes(&self.bisectors)
+            + super::cap_bytes(&self.flat)
+            + super::cap_bytes(&self.outer.0)
+            + super::cap_bytes(&self.outer_aa.0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_snapshot(&self, out: &mut Vec<(usize, usize)>) {
+        super::push_vec_snap(&self.movable, out);
+        super::push_vec_snap(&self.curve, out);
+        super::push_vec_snap(&self.norms, out);
+        super::push_vec_snap(&self.bisectors, out);
+        super::push_vec_snap(&self.flat, out);
+        super::push_vec_snap(&self.outer.0, out);
+        super::push_vec_snap(&self.outer_aa.0, out);
+    }
 }
 
 struct Tess {
@@ -65,39 +112,77 @@ struct Tess {
     flat: Vec<V>,
 }
 
-/// Ganesh's mesh for `path` (user units, one closed convex contour) under `ctm` (a similarity)
-/// stroked `width` user units with `join`, or None where Ganesh would decline it.
+#[cfg(test)]
 pub(in super::super) fn stroke(path: &[El], ctm: Transform, width: f32, join: Join, miter_limit: f32) -> Option<Mesh> {
+    let mut work = TessScratch::default();
+    let mut conic_buf = Vec::new();
+    let mut mesh = Mesh::default();
+    stroke_into(path, ctm, width, join, miter_limit, &mut work, &mut conic_buf, &mut mesh).then_some(mesh)
+}
+
+/// Ganesh's mesh for `path` (user units, one closed convex contour) under `ctm` (a similarity)
+/// stroked `width` user units with `join`, written into `out` while reusing `work` and
+/// `conic_buf`. Returns `false` where Ganesh would decline it.
+pub(super) fn stroke_into(
+    path: &[El],
+    ctm: Transform,
+    width: f32,
+    join: Join,
+    miter_limit: f32,
+    work: &mut TessScratch,
+    conic_buf: &mut Vec<V>,
+    out: &mut Mesh,
+) -> bool {
     let scale = (ctm.xx * ctm.xx + ctm.xy * ctm.xy).sqrt().max((ctm.yx * ctm.yx + ctm.yy * ctm.yy).sqrt());
+    out.pts.clear();
+    out.coverage.clear();
+    out.indices.clear();
+    work.movable.clear();
+    work.curve.clear();
+    work.norms.clear();
+    work.bisectors.clear();
+    work.flat.clear();
+    work.outer.0.clear();
+    work.outer_aa.0.clear();
     let mut t = Tess {
-        pts: Vec::new(),
-        coverage: Vec::new(),
-        movable: Vec::new(),
-        curve: Vec::new(),
-        norms: Vec::new(),
-        bisectors: Vec::new(),
+        pts: std::mem::take(&mut out.pts),
+        coverage: std::mem::take(&mut out.coverage),
+        movable: std::mem::take(&mut work.movable),
+        curve: std::mem::take(&mut work.curve),
+        norms: std::mem::take(&mut work.norms),
+        bisectors: std::mem::take(&mut work.bisectors),
         side: 0,
-        indices: Vec::new(),
+        indices: std::mem::take(&mut out.indices),
         join,
         miter_limit,
         accum_error: 0.0,
-        flat: Vec::new(),
+        flat: std::mem::take(&mut work.flat),
     };
-    let initial = t.extract(path, ctm)?;
-    let w = scale * width;
-    let mut outer = Ring::default();
-    t.outer_ring(&initial, w / 2.0 - AA_RADIUS, 1.0, &mut outer);
-    t.init_ring(&mut outer);
-    let mut outer_aa = Ring::default();
-    t.outer_ring(&outer, AA_RADIUS * 2.0, 0.0, &mut outer_aa);
-    t.bisectors.clear();
-    if initial.0.len() > 2 {
-        let depth = w / 2.0 - AA_RADIUS;
-        if let Some(inset) = t.inset_rings(initial, 0.0, 1.0, depth, 1.0) {
-            t.inset_rings(inset, depth, 1.0, depth + AA_RADIUS * 2.0, 0.0);
+    let ok = if let Some(initial) = t.extract(path, ctm, conic_buf) {
+        let w = scale * width;
+        t.outer_ring(&initial, w / 2.0 - AA_RADIUS, 1.0, &mut work.outer);
+        t.init_ring(&mut work.outer);
+        t.outer_ring(&work.outer, AA_RADIUS * 2.0, 0.0, &mut work.outer_aa);
+        t.bisectors.clear();
+        if initial.0.len() > 2 {
+            let depth = w / 2.0 - AA_RADIUS;
+            if let Some(inset) = t.inset_rings(initial, 0.0, 1.0, depth, 1.0) {
+                t.inset_rings(inset, depth, 1.0, depth + AA_RADIUS * 2.0, 0.0);
+            }
         }
-    }
-    Some(Mesh { pts: t.pts, coverage: t.coverage, indices: t.indices })
+        true
+    } else {
+        false
+    };
+    out.pts = t.pts;
+    out.coverage = t.coverage;
+    out.indices = t.indices;
+    work.movable = t.movable;
+    work.curve = t.curve;
+    work.norms = t.norms;
+    work.bisectors = t.bisectors;
+    work.flat = t.flat;
+    ok
 }
 
 fn duplicate(a: V, b: V) -> bool {
@@ -192,7 +277,7 @@ impl Tess {
     }
 
     /// `extractFromPath`: the polygon, its normals and bisectors, and the initial ring.
-    fn extract(&mut self, path: &[El], ctm: Transform) -> Option<Ring> {
+    fn extract(&mut self, path: &[El], ctm: Transform, conic_buf: &mut Vec<V>) -> Option<Ring> {
         let map = |p: V| map(ctm, p);
         let (mut start, mut cur) = (V::new(0.0, 0.0), V::new(0.0, 0.0));
         let mut open = false;
@@ -231,10 +316,11 @@ impl Tess {
                     let (c, q) = (map(c), map(p));
                     if !(c == cur && q == cur) {
                         // `conicTo`: quads a quarter pixel from the conic, each flattened.
-                        let quads = conic_quads([cur, c, q], w);
+                        conic_quads_into([cur, c, q], w, conic_buf);
                         let mut last = cur;
-                        for (i, pair) in quads.as_chunks::<2>().0.iter().enumerate() {
-                            let end = if i == quads.len() / 2 - 1 { q } else { pair[1] };
+                        let pair_count = conic_buf.len() / 2;
+                        for (i, pair) in conic_buf.as_chunks::<2>().0.iter().enumerate() {
+                            let end = if i == pair_count - 1 { q } else { pair[1] };
                             self.quad_to([last, pair[0], end]);
                             last = end;
                         }
@@ -282,8 +368,10 @@ impl Tess {
                 self.side = -1;
                 let mut n0 = (self.pts[1] - self.pts[0]).orthog(self.side);
                 n0.normalize();
-                self.norms = vec![n0, -n0];
-                self.bisectors = vec![V::new(0.0, 0.0); 2];
+                self.norms.clear();
+                self.norms.extend([n0, -n0]);
+                self.bisectors.clear();
+                self.bisectors.resize(2, V::new(0.0, 0.0));
             }
             _ => return None,
         }
@@ -302,18 +390,19 @@ impl Tess {
             o.normalize();
             o
         };
-        self.norms = (0..n)
-            .map(|i| match i {
-                0 => norm(first),
-                _ if i == n - 1 => norm(last),
-                _ => norm(self.pts[i + 1] - self.pts[i]),
-            })
-            .collect();
+        let pts = &self.pts;
+        self.norms.clear();
+        self.norms.extend((0..n).map(|i| match i {
+            0 => norm(first),
+            _ if i == n - 1 => norm(last),
+            _ => norm(pts[i + 1] - pts[i]),
+        }));
     }
 
     fn compute_bisectors(&mut self) {
         let n = self.norms.len();
-        self.bisectors = vec![V::new(0.0, 0.0); n];
+        self.bisectors.clear();
+        self.bisectors.resize(n, V::new(0.0, 0.0));
         let mut prev = n - 1;
         for cur in 0..n {
             let mut b = self.norms[cur] + self.norms[prev];
