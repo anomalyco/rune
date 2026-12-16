@@ -293,6 +293,7 @@ impl ErasedCombobox {
                             option,
                             focused,
                             disabled: self.disabled,
+                            read_only,
                         };
                         let remove_tx = remove_handler.as_ref().map(|h| {
                             let handler = Rc::clone(h);

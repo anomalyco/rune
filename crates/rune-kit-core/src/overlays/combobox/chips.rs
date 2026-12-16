@@ -90,6 +90,7 @@ pub(super) fn build_multi_trigger(
                 option,
                 focused,
                 disabled: spec.disabled,
+                read_only,
             };
             let remove_handle = ComboboxChipRemove::new(
                 spec.key,

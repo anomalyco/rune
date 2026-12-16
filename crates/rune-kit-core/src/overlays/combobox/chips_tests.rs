@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use rune::render::{Instance, KIND_DASHED, KIND_RECT};
 use rune::{Color, Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col, el, row, text};
 use serde_json::Value;
@@ -718,4 +721,100 @@ fn multi_combobox_read_only_hides_remove_buttons_stays_undimmed_and_allows_rovin
     assert_eq!(focused_key(&dis_custom_rt).as_deref(), Some("before"));
     press(&mut dis_custom_rt, Key::Tab, Mods::default());
     assert_eq!(focused_key(&dis_custom_rt).as_deref(), Some("after"));
+}
+
+#[test]
+fn kit_custom_chip_renderers_receive_effective_read_only_and_remove_is_disabled() {
+    struct ProbeApp {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        selected: Vec<String>,
+        disabled: bool,
+        read_only: bool,
+        use_inner: bool,
+        inner_seen: Rc<RefCell<Vec<(bool, bool)>>>,
+        with_seen: Rc<RefCell<Vec<(bool, bool, bool)>>>,
+    }
+
+    fn view(s: &ProbeApp, _cx: &mut Cx<ProbeApp>) -> El {
+        s.inner_seen.borrow_mut().clear();
+        s.with_seen.borrow_mut().clear();
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut cb = Combobox::new("tags", &s.combo, &s.options, |s: &mut ProbeApp| &mut s.combo)
+            .label("Tags")
+            .width(260.0)
+            .multiple(true)
+            .disabled(s.disabled)
+            .read_only(s.read_only)
+            .selected(&s.selected);
+        if s.use_inner {
+            let seen = Rc::clone(&s.inner_seen);
+            cb = cb.render_chip(move |st: ComboboxChipState<'_>| {
+                seen.borrow_mut().push((st.disabled, st.read_only));
+                text(st.label)
+            });
+        } else {
+            let seen = Rc::clone(&s.with_seen);
+            cb = cb.render_chip_with(
+                move |st: ComboboxChipState<'_>, remove: ComboboxChipRemove| {
+                    seen.borrow_mut().push((st.disabled, st.read_only, remove.is_disabled()));
+                    let mut chip =
+                        row().h(24.0).center_y().gap(4.0).child(text(st.label).a11y_hidden());
+                    if !st.read_only {
+                        chip = chip.child(
+                            remove.bind(el().size(16.0, 16.0).child(text("×").a11y_hidden())),
+                        );
+                    }
+                    chip
+                },
+            );
+        }
+        root(cb.build(&k, &mut layer), layer)
+    }
+
+    let cases = [
+        ((false, false), (false, false, false)),
+        ((false, true), (false, true, true)),
+        ((true, false), (true, false, true)),
+        ((true, true), (true, false, true)),
+    ];
+
+    for ((disabled, read_only), expected) in cases {
+        let (want_disabled, want_read_only, want_remove_disabled) = expected;
+        let inner_seen = Rc::new(RefCell::new(Vec::new()));
+        let with_seen = Rc::new(RefCell::new(Vec::new()));
+        let app = ProbeApp {
+            combo: ComboboxState::default(),
+            options: vec![ComboboxOption::new("alpha", "Alpha")],
+            selected: vec!["alpha".into()],
+            disabled,
+            read_only,
+            use_inner: false,
+            inner_seen: Rc::clone(&inner_seen),
+            with_seen: Rc::clone(&with_seen),
+        };
+        let mut rt = Runtime::new(app, view, (480.0, 360.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert_eq!(
+            *with_seen.borrow(),
+            [expected],
+            "render_chip_with mismatch for disabled={disabled}, read_only={read_only}"
+        );
+        assert!(has_el(&rt, "tags-chip-alpha"));
+        if want_read_only {
+            assert!(!has_el(&rt, "tags-chip-remove-alpha"));
+        } else {
+            assert_eq!(find_el(&rt, "tags-chip-remove-alpha").disabled, want_remove_disabled);
+        }
+
+        rt.update(|s, _| s.use_inner = true);
+        rt.frame(0.0);
+        assert_eq!(
+            *inner_seen.borrow(),
+            [(want_disabled, want_read_only)],
+            "render_chip mismatch for disabled={disabled}, read_only={read_only}"
+        );
+    }
 }
