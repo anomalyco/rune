@@ -107,15 +107,16 @@ impl Clock {
     }
 
     /// Slow motion (< 1) or fast-forward (> 1), clamped to [0.02, 4]. Re-anchors at `host`.
+    /// Non-finite `scale` or `host` values are ignored so animation time cannot jump.
     pub fn set_scale(&mut self, scale: f64, host: f64) {
-        let scale = if scale.is_nan() { self.scale } else { scale.clamp(0.02, 4.0) };
-        if host.is_finite()
-            && let Source::Host { anchor: Some(_) } = self.source
-        {
+        if !scale.is_finite() || !host.is_finite() {
+            return;
+        }
+        if let Source::Host { anchor: Some(_) } = self.source {
             self.base = self.time_at(host);
             self.source = Source::Host { anchor: Some(host) };
         }
-        self.scale = scale;
+        self.scale = scale.clamp(0.02, 4.0);
     }
 
     pub fn pause(&mut self, host: f64) {
@@ -214,11 +215,13 @@ impl ManualClock {
         self.now = t;
     }
 
-    /// Slow motion (< 1) or fast-forward (> 1), clamped to [0.02, 4].
+    /// Slow motion (< 1) or fast-forward (> 1), clamped to [0.02, 4]. Non-finite values are
+    /// ignored.
     pub fn set_scale(&mut self, scale: f64) {
-        if !scale.is_nan() {
-            self.scale = scale.clamp(0.02, 4.0);
+        if !scale.is_finite() {
+            return;
         }
+        self.scale = scale.clamp(0.02, 4.0);
     }
 
     pub fn pause(&mut self) {

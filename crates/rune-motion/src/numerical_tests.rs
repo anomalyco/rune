@@ -3,7 +3,7 @@
 use crate::layer::{Eps, Kind, Layer, proportional_tween};
 use crate::math::sin_cos;
 use crate::prelude::*;
-use crate::{CubicBezier, Cycle, Keyframe, StepPosition};
+use crate::{Choreography, CubicBezier, Cycle, Keyframe, PropClass, REDUCED_FADE, StepPosition};
 
 const _: () = {
     let b = CubicBezier::new(f32::NAN, 0.0, f32::INFINITY, 1.0);
@@ -210,14 +210,66 @@ fn cycle_normalizes_non_finite_fps_and_samples_safely_on_degenerate_periods() {
 }
 
 #[test]
+fn non_finite_curve_durations_are_instant_and_unblock_cue_arrived() {
+    for bad in [0.0_f32, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for curve in [
+            Curve::linear(bad),
+            Curve::Hermite { duration: bad, end_velocity: 0.0 },
+            Curve::Spring(Spring { duration: bad, bounce: 0.0 }),
+        ] {
+            assert!(curve.is_instant(), "{curve:?} should be instant");
+            let d = curve.logical_duration();
+            assert!(d.is_finite() && d == 0.0, "{curve:?} logical_duration={d}");
+        }
+    }
+    assert!(!Curve::linear(0.25).is_instant());
+    assert_eq!(Curve::linear(0.25).logical_duration(), 0.25);
+    assert!(!Curve::Spring(Spring::new(0.3, 0.0)).is_instant());
+    assert_eq!(Curve::Spring(Spring::new(0.3, 0.0)).logical_duration(), 0.3);
+
+    // Reduced-motion fade contract still caps +Inf tween/Hermite durations instead of snapping.
+    assert_eq!(PropClass::Opacity.reduce(Curve::tween(f32::INFINITY, Easing::Linear)), REDUCED_FADE);
+    assert_eq!(
+        PropClass::Opacity.reduce_preserving_easing(Curve::tween(f32::INFINITY, Easing::Linear)),
+        Curve::tween(0.18, Easing::Linear),
+    );
+    assert_eq!(PropClass::Opacity.reduce(Curve::tween(f32::NAN, Easing::Linear)), Curve::Instant);
+    assert_eq!(PropClass::Opacity.reduce(Curve::tween(f32::NEG_INFINITY, Easing::Linear)), Curve::Instant);
+
+    for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let mut store = AnimationStore::new();
+        let (a, b) = (NodeId(1), NodeId(2));
+        store.set(a, prop::OPACITY, 0.0);
+        store.set(b, prop::OPACITY, 0.0);
+        let mut ch = Choreography::new();
+        let s1 = ch.step(Cue::now(), |s| {
+            s.animate(a, prop::OPACITY, 1.0, Curve::linear(bad));
+        });
+        let s2 = ch.step(Cue::arrived(s1), |s| {
+            s.animate(b, prop::OPACITY, 1.0, Curve::Instant);
+        });
+        store.set_time(0.0);
+        ch.tick(&mut store);
+        store.tick();
+        assert_eq!(ch.start_time(s2), Some(0.0), "bad={bad:?} blocked Cue::arrived");
+        assert!(ch.is_done(&store), "bad={bad:?} left choreography unfinished");
+        assert_eq!(store.get(a, prop::OPACITY), Some(1.0));
+        assert_eq!(store.get(b, prop::OPACITY), Some(1.0));
+    }
+}
+
+#[test]
 fn sin_cos_wide_angles_and_clocks_stay_bounded_and_finite() {
     assert_eq!(sin_cos(f32::NAN), (0.0, 1.0));
     assert_eq!(sin_cos(f32::INFINITY), (0.0, 1.0));
     assert_eq!(sin_cos(f32::NEG_INFINITY), (0.0, 1.0));
 
+    let just_over_1e5 = f32::from_bits(1e5_f32.to_bits() + 1);
+    let pow2_25 = 33_554_432.0_f32;
+    let pow2_89 = f32::from_bits(0x6c00_0000);
     let angles = [
-        1e5_f32, -1e5, 2e5, -2e5, 1e6, -1e6, 1e7, -1e7, 1e9, -1e9, 1e12, -1e12, 1e13, -1e13, 1e20, -1e20, f32::MAX,
-        f32::MIN,
+        1e5_f32, -1e5, just_over_1e5, -just_over_1e5, 2e5, -2e5, 1e6, -1e6, 1e7, -1e7, pow2_25, -pow2_25, 1e9, -1e9,
+        1e12, -1e12, 1e13, -1e13, 1e20, -1e20, pow2_89, -pow2_89, 1e30, -1e30, f32::MAX, f32::MIN,
     ];
     for x in angles {
         let (s, c) = sin_cos(x);
@@ -225,12 +277,23 @@ fn sin_cos_wide_angles_and_clocks_stay_bounded_and_finite() {
         assert!(s.abs() <= 1.0 + 1e-6 && c.abs() <= 1.0 + 1e-6, "x={x}: ({s}, {c})");
         let norm = s * s + c * c;
         assert!((norm - 1.0).abs() < 1e-5, "x={x}: norm={norm}");
-    }
-    for x in [2e5_f32, -2e5, 1e6, -1e6, 1e7, -1e7, 1e9, -1e9] {
-        let (s, c) = sin_cos(x);
         let (es, ec) = f64::from(x).sin_cos();
         assert!((f64::from(s) - es).abs() < 1e-6, "sin({x}): {s} vs {es}");
         assert!((f64::from(c) - ec).abs() < 1e-6, "cos({x}): {c} vs {ec}");
+    }
+    for (x, ref_s, ref_c) in [
+        (1e20_f32, 0.656_576_68_f32, 0.754_259_28_f32),
+        (-1e20_f32, -0.656_576_68_f32, 0.754_259_28_f32),
+        (1e30_f32, -0.791_163_44_f32, -0.611_604_79_f32),
+        (-1e30_f32, 0.791_163_44_f32, -0.611_604_79_f32),
+        (f32::MAX, -0.521_876_52_f32, 0.853_021_04_f32),
+        (f32::MIN, 0.521_876_52_f32, 0.853_021_04_f32),
+        (pow2_25, -0.976_517_29_f32, -0.215_439_04_f32),
+        (pow2_89, -0.535_434_68_f32, 0.844_576_64_f32),
+    ] {
+        let (s, c) = sin_cos(x);
+        assert!((s - ref_s).abs() < 1e-5, "sin({x}): {s} vs {ref_s}");
+        assert!((c - ref_c).abs() < 1e-5, "cos({x}): {c} vs {ref_c}");
     }
 
     let mut c = Clock::display();
@@ -239,35 +302,51 @@ fn sin_cos_wide_angles_and_clocks_stay_bounded_and_finite() {
     }
     assert_eq!(c.frame_count(), 0);
     assert_eq!(c.frame(100.0), 0.0);
-    assert!((c.frame(101.0) - 1.0).abs() < 1e-12);
+    assert!((c.frame(110.0) - 10.0).abs() < 1e-12);
     assert_eq!(c.frame_count(), 2);
-    assert!((c.time_at(f64::NAN) - 1.0).abs() < 1e-12);
-    assert!((c.time_at(f64::INFINITY) - 1.0).abs() < 1e-12);
-    assert!((c.frame(f64::NAN) - 1.0).abs() < 1e-12);
+    assert!((c.time_at(f64::NAN) - 10.0).abs() < 1e-12);
+    assert!((c.time_at(f64::INFINITY) - 10.0).abs() < 1e-12);
+    assert!((c.frame(f64::NAN) - 10.0).abs() < 1e-12);
     assert_eq!(c.frame_count(), 2);
     c.seek(f64::NAN);
     c.seek(f64::INFINITY);
     c.seek(f64::NEG_INFINITY);
-    assert!((c.now() - 1.0).abs() < 1e-12);
+    assert!((c.now() - 10.0).abs() < 1e-12);
 
-    c.set_scale(f64::NAN, 101.0);
-    assert_eq!(c.scale(), 1.0);
-    c.set_scale(0.5, f64::NAN);
+    // Non-finite scale or host is a no-op so time never jumps backward from 10 to 6.
+    for (scale, host) in [
+        (f64::NAN, 110.0),
+        (f64::INFINITY, 110.0),
+        (f64::NEG_INFINITY, 110.0),
+        (0.5, f64::NAN),
+        (0.5, f64::INFINITY),
+        (0.5, f64::NEG_INFINITY),
+    ] {
+        c.set_scale(scale, host);
+        assert_eq!(c.scale(), 1.0);
+    }
+    assert!((c.frame(112.0) - 12.0).abs() < 1e-12);
+
+    c.set_scale(0.5, 112.0);
     assert_eq!(c.scale(), 0.5);
-    assert!((c.frame(103.0) - 2.0).abs() < 1e-12);
+    assert!((c.frame(114.0) - 13.0).abs() < 1e-12);
 
     c.pause(f64::NAN);
     assert!(c.is_paused());
-    assert!((c.frame(110.0) - 2.0).abs() < 1e-12);
+    assert!((c.frame(120.0) - 13.0).abs() < 1e-12);
     c.resume(f64::NAN);
     assert!(c.is_paused());
-    assert!((c.frame(120.0) - 2.0).abs() < 1e-12);
-    c.resume(120.0);
+    assert!((c.frame(122.0) - 13.0).abs() < 1e-12);
+    c.resume(122.0);
     assert!(!c.is_paused());
-    assert!((c.frame(122.0) - 3.0).abs() < 1e-12);
-    c.set_scale(f64::INFINITY, 122.0);
+    assert!((c.frame(124.0) - 14.0).abs() < 1e-12);
+    c.set_scale(f64::INFINITY, 124.0);
+    assert_eq!(c.scale(), 0.5);
+    c.set_scale(f64::NEG_INFINITY, 124.0);
+    assert_eq!(c.scale(), 0.5);
+    c.set_scale(10.0, 124.0);
     assert_eq!(c.scale(), 4.0);
-    c.set_scale(f64::NEG_INFINITY, 122.0);
+    c.set_scale(0.001, 124.0);
     assert_eq!(c.scale(), 0.02);
 
     let mut m = ManualClock::new(60.0);
@@ -277,11 +356,13 @@ fn sin_cos_wide_angles_and_clocks_stay_bounded_and_finite() {
     m.seek(f64::NEG_INFINITY);
     assert_eq!(m.now(), 1.5);
     m.set_scale(2.0);
-    m.set_scale(f64::NAN);
-    assert_eq!(m.scale(), 2.0);
-    m.set_scale(f64::INFINITY);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        m.set_scale(bad);
+        assert_eq!(m.scale(), 2.0);
+    }
+    m.set_scale(10.0);
     assert_eq!(m.scale(), 4.0);
-    m.set_scale(f64::NEG_INFINITY);
+    m.set_scale(0.001);
     assert_eq!(m.scale(), 0.02);
-    assert!(m.step().is_finite());
+    assert!((m.step() - (1.5 + 0.02 / 60.0)).abs() < 1e-12);
 }

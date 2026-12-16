@@ -50,22 +50,26 @@ impl Curve {
 
     /// When the animation "logically" completes (SwiftUI `.logicallyComplete`): a spring's
     /// perceptual duration, a tween's duration. Choreography cues on this, not on physical rest.
+    /// Non-finite or non-positive durations return `0.0`.
     pub fn logical_duration(&self) -> f32 {
-        match *self {
+        let duration = match *self {
             Curve::Spring(s) => s.duration,
             Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } => duration,
             Curve::Decay(d) => 1.0 / d.k(),
             Curve::Instant => 0.0,
-        }
+        };
+        if duration.is_finite() && duration > 0.0 { duration } else { 0.0 }
     }
 
     /// Whether this curve lands immediately with no motion (`Instant`, `Spring::NONE`, or a
-    /// non-positive tween/Hermite duration).
+    /// non-positive or non-finite duration).
     pub(crate) fn is_instant(self) -> bool {
         match self {
             Curve::Instant => true,
-            Curve::Spring(s) => s == Spring::NONE,
-            Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } => duration <= 0.0 || duration.is_nan(),
+            Curve::Spring(s) => s == Spring::NONE || !s.duration.is_finite() || s.duration <= 0.0,
+            Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } => {
+                !duration.is_finite() || duration <= 0.0
+            }
             Curve::Decay(_) => false,
         }
     }
