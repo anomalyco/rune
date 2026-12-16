@@ -244,7 +244,7 @@ fn rtl_visual_clusters(
             }
         } else {
             for i in run.start..run.end {
-                let next = (i + 1 < run.end).then_some(bytes[i + 1]);
+                let next = (i + 1 < run.end).then(|| bytes[i + 1]);
                 let adv = ascii.char_advance(bytes[i], next);
                 raw.push((i, adv, false));
                 line_adv += adv;
@@ -325,21 +325,65 @@ fn rtl_hit(
         };
         return (idx, aff, before);
     }
-    let mut stops: Vec<(usize, f32)> = (0..=len).map(|b| (b, rtl_caret_x(clusters, x0, b))).collect();
-    stops.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
-    let chosen = if x <= stops[0].1 {
-        stops[0].0
-    } else if x >= stops.last().unwrap().1 {
-        stops.last().unwrap().0
+    let (first_x0, last_x1) = (clusters[0].x0, clusters[clusters.len() - 1].x1);
+    // Single O(n) pass over visual clusters: map each logical byte to its visual slot and track the
+    // cluster directly under `x`.
+    let mut vis_of = vec![usize::MAX; len];
+    let mut hit_before = None;
+    for (vi, c) in clusters.iter().enumerate() {
+        vis_of[c.byte] = vi;
+        if hit_before.is_none() && x >= c.x0 && x <= c.x1 {
+            hit_before = Some(wl.start + c.byte);
+        }
+    }
+    let cmp_stop = |a: (usize, f32), b: (usize, f32)| {
+        a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0))
+    };
+    let mut min_stop: Option<(usize, f32)> = None;
+    let mut max_stop: Option<(usize, f32)> = None;
+    let mut left_stop: Option<(usize, f32)> = None;
+    let mut right_stop: Option<(usize, f32)> = None;
+    for b in 0..=len {
+        let prev = b.checked_sub(1).and_then(|i| {
+            let vi = vis_of[i];
+            let c = clusters.get(vi)?;
+            Some((vi, if c.rtl { c.x0 } else { c.x1 }, c.rtl))
+        });
+        let next = vis_of.get(b).and_then(|&vi| {
+            let c = clusters.get(vi)?;
+            Some((vi, if c.rtl { c.x1 } else { c.x0 }, c.rtl))
+        });
+        let sx = match (prev, next) {
+            (Some((pi, p_trail, p_rtl)), Some((ni, n_lead, n_rtl))) => {
+                if p_rtl == n_rtl || p_rtl == (pi > ni) { p_trail } else { n_lead }
+            }
+            (Some((_, p_trail, p_rtl)), None) => if p_rtl { p_trail } else { first_x0 },
+            (None, Some((_, n_lead, n_rtl))) => if n_rtl { n_lead } else { last_x1 },
+            (None, None) => x0,
+        };
+        let s = (b, sx);
+        if min_stop.is_none_or(|m| cmp_stop(s, m).is_lt()) {
+            min_stop = Some(s);
+        }
+        if max_stop.is_none_or(|m| cmp_stop(s, m).is_gt()) {
+            max_stop = Some(s);
+        }
+        if sx < x && left_stop.is_none_or(|l| cmp_stop(s, l).is_gt()) {
+            left_stop = Some(s);
+        }
+        if sx >= x && right_stop.is_none_or(|r| cmp_stop(s, r).is_lt()) {
+            right_stop = Some(s);
+        }
+    }
+    let (min_s, max_s) = (min_stop.expect("0..=len non-empty"), max_stop.expect("0..=len non-empty"));
+    let chosen = if x <= min_s.1 {
+        min_s.0
+    } else if x >= max_s.1 {
+        max_s.0
+    } else if let (Some((lb, lx)), Some((rb, rx))) = (left_stop, right_stop) {
+        if x - lx <= (rx - lx) * 0.5 { lb } else { rb }
     } else {
-        stops
-            .windows(2)
-            .find_map(|w| {
-                (x <= w[1].1).then(|| {
-                    if x - w[0].1 <= (w[1].1 - w[0].1) * 0.5 { w[0].0 } else { w[1].0 }
-                })
-            })
-            .unwrap_or_else(|| stops.last().unwrap().0)
+        max_s.0
     };
     let aff = if chosen > 0 && chosen >= len {
         crate::Affinity::Upstream
@@ -347,17 +391,13 @@ fn rtl_hit(
         crate::Affinity::Downstream
     };
     let idx = wl.start + chosen;
-    let before = clusters
-        .iter()
-        .find(|c| x >= c.x0 && x <= c.x1)
-        .map(|c| wl.start + c.byte)
-        .or_else(|| {
-            if aff == crate::Affinity::Upstream && idx > wl.start {
-                Some(idx - 1)
-            } else {
-                None
-            }
-        });
+    let before = hit_before.or_else(|| {
+        if aff == crate::Affinity::Upstream && idx > wl.start {
+            Some(idx - 1)
+        } else {
+            None
+        }
+    });
     (idx, aff, before)
 }
 
