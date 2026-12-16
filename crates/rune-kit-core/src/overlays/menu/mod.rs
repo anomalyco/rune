@@ -567,7 +567,8 @@ impl Menu {
             }
         }
         let leading_check = check_leading && has_checked_item;
-        let aim = (has_controlled_sub || parent_menu_key.is_some()).then(aim::aim_store);
+        let (aim, aim_hold) =
+            (has_controlled_sub || parent_menu_key.is_some()).then(aim::aim_store).unzip();
         if let Some(aim) = &aim
             && has_controlled_sub
         {
@@ -630,6 +631,7 @@ impl Menu {
             let parent_key = parent_menu_key.map(str::to_owned);
             frame = frame
                 .on_layout_any(move |rect, tx| {
+                    let _keep = &aim_hold;
                     layout_aim.borrow_mut().record_layout(&layout_key, rect);
                     tx.live_only();
                 })

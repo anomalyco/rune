@@ -370,7 +370,7 @@ fn aim_store_rest_clears_stale_state_and_isolates_sibling_runtimes() {
     }
 
     fn probe_view(s: &ProbeState, _: &mut Cx<ProbeState>) -> El {
-        s.slot.get_or_init(super::aim::aim_store);
+        s.slot.get_or_init(|| super::aim::aim_store().0);
         let k = Kit::neutral(true);
         let mut layer = Vec::new();
         if s.open {
@@ -405,32 +405,107 @@ fn aim_store_rest_clears_stale_state_and_isolates_sibling_runtimes() {
         (rt, slot)
     };
 
+    let settle = |rt: &mut Runtime<ProbeState>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    };
+
     let (mut rt_a, slot_a) = make();
     let (mut rt_b, slot_b) = make();
     assert!(!Rc::ptr_eq(&slot_a, &slot_b));
-    let gen_a = slot_a.borrow().last_commit();
-    let gen_b = slot_b.borrow().last_commit();
-    assert!(gen_a > 0 && gen_b > 0);
+    let live_a = slot_a.borrow().live_holders();
+    let live_b = slot_b.borrow().live_holders();
+    assert!(live_a > 0 && live_b > 0);
     assert!(slot_a.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_some());
     assert!(slot_b.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_some());
 
     rt_a.rest();
-    assert_eq!(slot_a.borrow().last_commit(), gen_a, "active menu aim state survives rest");
+    assert_eq!(slot_a.borrow().live_holders(), live_a, "active menu aim state survives rest");
     assert!(slot_a.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_some());
 
     rt_a.update(|s, _| s.open = false);
-    rt_a.frame(0.0);
+    settle(&mut rt_a);
     rt_a.rest();
-    assert_eq!(slot_a.borrow().last_commit(), 0, "unmounted menu aim store resets on rest");
+    assert_eq!(slot_a.borrow().live_holders(), 0, "unmounted menu aim store resets on rest");
     assert!(slot_a.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_none());
-    assert_eq!(slot_b.borrow().last_commit(), gen_b, "resting rt_a must not wipe sibling rt_b");
+    assert_eq!(slot_b.borrow().live_holders(), live_b, "resting rt_a must not wipe sibling rt_b");
     assert!(slot_b.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_some());
 
     rt_b.rest();
-    assert_eq!(slot_b.borrow().last_commit(), gen_b);
+    assert_eq!(slot_b.borrow().live_holders(), live_b);
     rt_b.update(|s, _| s.open = false);
-    rt_b.frame(0.0);
+    settle(&mut rt_b);
     rt_b.rest();
-    assert_eq!(slot_b.borrow().last_commit(), 0);
+    assert_eq!(slot_b.borrow().live_holders(), 0);
     assert!(slot_b.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_none());
+}
+
+#[test]
+fn aim_store_rest_preserves_memoized_open_menu_across_outer_commit() {
+    use std::cell::{Cell, OnceCell, RefCell};
+    use std::rc::Rc;
+
+    struct MemoProbe {
+        open: bool,
+        tick: usize,
+        builds: Rc<Cell<usize>>,
+        slot: OnceCell<Rc<RefCell<super::aim::MenuAimStore>>>,
+    }
+
+    fn view(s: &MemoProbe, _: &mut Cx<MemoProbe>) -> El {
+        s.slot.get_or_init(|| super::aim::aim_store().0);
+        let k = Kit::neutral(true);
+        let open = s.open;
+        let builds = s.builds.clone();
+        let overlay = rune::memo("aim-memo-menu", open, move || {
+            builds.set(builds.get() + 1);
+            let mut layer = Vec::new();
+            if open {
+                let sub = vec![MenuEntry::item(MenuItem::new("PDF").key("m-pdf"))];
+                drop(
+                    Menu::new("file")
+                        .open(true)
+                        .item(MenuItem::new("Export").key("export").submenu(sub, true).on_submenu(|_: &mut MemoProbe, _| {}))
+                        .build(&k, &mut layer),
+                );
+            }
+            col().children(layer)
+        });
+        root(col().w_full().h_full().child(el().w(s.tick as f32)), vec![overlay])
+    }
+
+    let builds = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        MemoProbe { open: true, tick: 0, builds: builds.clone(), slot: OnceCell::new() },
+        view,
+        (480.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(builds.get(), 1);
+    let slot = rt.state.slot.get().expect("aim slot").clone();
+    {
+        let mut g = slot.borrow_mut();
+        g.record_layout("file", [0.0, 0.0, 160.0, 200.0]);
+        g.record_layout("export-sub", [160.0, 40.0, 160.0, 160.0]);
+        g.sync_open_sub("file", Some("export-sub"));
+        g.record_pointer_move("file", None, [40.0, 100.0], 1.0);
+        g.record_pointer_move("file", None, [80.0, 100.0], 1.02);
+    }
+
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(0.0);
+    assert_eq!(builds.get(), 1, "unrelated outer commit must reuse memoized menu");
+    rt.rest();
+    assert!(slot.borrow().live_holders() > 0, "memoized open menu holder survives rest");
+    assert!(slot.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_some());
+
+    rt.update(|s, _| s.open = false);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    rt.rest();
+    assert_eq!(slot.borrow().live_holders(), 0, "unmounted memoized menu drops holder on rest");
+    assert!(slot.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_none());
 }

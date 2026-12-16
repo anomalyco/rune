@@ -735,7 +735,11 @@ fn desktop_popover_forwards_focus_return_and_omits_close_when_non_dismissible() 
     });
     step(&mut rt);
     assert!(!has_key(&rt, "close"), "non-dismissible popover must omit close button");
-    assert!(has_key(&rt, "header") && has_key(&rt, "title"));
+    assert!(has_key(&rt, "header") && has_key(&rt, "title") && has_key(&rt, "description"));
+    assert!(
+        elem(&rt, "title").rect[1] < elem(&rt, "description").rect[1],
+        "non-dismissible popover must render title above description",
+    );
     assert_eq!(find_a11y(&rt.accessibility_json(), "pop-content").unwrap()["name"], "Details");
 
     rt.update(|s, _| {
@@ -744,7 +748,11 @@ fn desktop_popover_forwards_focus_return_and_omits_close_when_non_dismissible() 
     });
     step(&mut rt);
     assert!(!has_key(&rt, "close"), "close_button(false) popover must omit close button");
-    assert!(has_key(&rt, "title"));
+    assert!(has_key(&rt, "title") && has_key(&rt, "description"));
+    assert!(
+        elem(&rt, "title").rect[1] < elem(&rt, "description").rect[1],
+        "close_button(false) popover must render title above description",
+    );
 }
 
 #[test]

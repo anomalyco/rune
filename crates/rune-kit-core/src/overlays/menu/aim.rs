@@ -5,35 +5,62 @@
 //! live in `rune_headless::menu_aim`.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use rune_headless::MenuAimTracker;
 
+/// Minimum tracked-holder count before sweeping dead tokens on acquisition.
+const MAX_TRACKED_HOLDERS: usize = 64;
+
 /// Per-runtime menu geometry and safe-triangle aim-cone state.
-#[derive(Default)]
+///
+/// Tracks mounted menus via weak tokens rather than commit generations so memoized or
+/// relayout-only commits keep active submenu geometry intact until every menu unmounts.
 pub(super) struct MenuAimStore {
     tracker: MenuAimTracker,
-    last_commit: u64,
+    live: Vec<Weak<()>>,
+    prune_at: usize,
 }
 
-fn rest_aim_store(store: &mut MenuAimStore, commit_gen: u64) {
-    if commit_gen == 0 || store.last_commit != commit_gen {
-        store.tracker = MenuAimTracker::new();
-        store.last_commit = 0;
+impl Default for MenuAimStore {
+    fn default() -> Self {
+        Self { tracker: MenuAimTracker::default(), live: Vec::new(), prune_at: MAX_TRACKED_HOLDERS }
     }
 }
 
-pub(super) fn aim_store() -> Rc<RefCell<MenuAimStore>> {
+fn rest_aim_store(store: &mut MenuAimStore, _commit_gen: u64) {
+    store.live.retain(|w| w.strong_count() > 0);
+    store.prune_at = store.live.len().saturating_mul(2).max(MAX_TRACKED_HOLDERS);
+    if store.live.is_empty() {
+        store.tracker = MenuAimTracker::new();
+        store.live.shrink_to_fit();
+    } else {
+        let cap = store.live.len().saturating_mul(2).max(8);
+        if store.live.capacity() > cap {
+            store.live.shrink_to(cap);
+        }
+    }
+}
+
+pub(super) fn aim_store() -> (Rc<RefCell<MenuAimStore>>, Rc<()>) {
     let slot = rune::runtime_slot(MenuAimStore::default, Some(rest_aim_store));
-    slot.borrow_mut().last_commit = rune::runtime_commit_generation();
-    slot
+    let token = Rc::new(());
+    {
+        let mut store = slot.borrow_mut();
+        if store.live.len() >= store.prune_at {
+            store.live.retain(|w| w.strong_count() > 0);
+            store.prune_at = store.live.len().saturating_mul(2).max(MAX_TRACKED_HOLDERS);
+        }
+        store.live.push(Rc::downgrade(&token));
+    }
+    (slot, token)
 }
 
 impl MenuAimStore {
     #[cfg(test)]
-    pub(super) fn last_commit(&self) -> u64 {
-        self.last_commit
+    pub(super) fn live_holders(&self) -> usize {
+        self.live.iter().filter(|w| w.strong_count() > 0).count()
     }
 
     pub(super) fn record_layout(&mut self, menu_key: &str, rect: [f32; 4]) {

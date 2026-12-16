@@ -938,3 +938,36 @@ fn memoized_triggers_without_open_dep_toggle_close_reopen_and_rest_cleanly() {
     assert!(store.borrow().bars.is_empty());
     assert_eq!(store.borrow().bars.capacity(), 0);
 }
+
+#[test]
+fn non_blocking_same_frame_hover_enter_and_press_keeps_sibling_open() {
+    let mut rt = Runtime::new(
+        SplitApp { non_blocking: true, ..Default::default() },
+        clipped_titlebar_view,
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_full_keyboard_access(true);
+    settle(&mut rt);
+
+    click_key(&mut rt, "file-trigger");
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+
+    let (ex, ey) = rt.find("edit-trigger").unwrap();
+    rt.pointer_move(ex, ey);
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.open.as_deref(),
+        Some("edit"),
+        "same-frame hover-enter then press on a non-blocking sibling must keep it open",
+    );
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+
+    // A later-frame click on the hover-opened sibling still toggles it closed.
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    settle(&mut rt);
+    assert_eq!(rt.state.open, None, "next-frame click on hover-opened sibling must close it");
+}

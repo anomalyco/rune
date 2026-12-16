@@ -45,6 +45,7 @@ pub(super) type OpenChangeFn = Rc<dyn Fn(StateAccess<'_>, Option<&str>, &mut Tx)
 #[derive(Default)]
 pub(super) struct MenubarShared {
     pub(super) live_open: Cell<Option<usize>>,
+    pub(super) last_hover_opened: Cell<Option<(usize, u64)>>,
     active_closers: RefCell<Option<Closers>>,
     active_return_to: RefCell<Option<String>>,
     overlay_commit: Cell<Option<u64>>,
@@ -59,6 +60,7 @@ impl MenubarShared {
         commit: u64,
     ) {
         self.live_open.set(active_idx);
+        self.last_hover_opened.set(None);
         *self.active_closers.borrow_mut() = (!closers.is_empty()).then(|| closers.clone());
         *self.active_return_to.borrow_mut() = return_to;
         self.overlay_commit.set(Some(commit));
@@ -74,6 +76,7 @@ impl MenubarShared {
         if self.overlay_commit.get() == Some(commit) {
             return;
         }
+        self.last_hover_opened.set(None);
         let switched = self.live_open.replace(active_idx) != active_idx;
         if active_idx.is_none() || switched || !closers.is_empty() {
             *self.active_closers.borrow_mut() = (!closers.is_empty()).then(|| closers.clone());
@@ -85,6 +88,7 @@ impl MenubarShared {
 
     pub(super) fn clear_overlay(&self, commit: u64) {
         self.live_open.set(None);
+        self.last_hover_opened.set(None);
         *self.active_closers.borrow_mut() = None;
         *self.active_return_to.borrow_mut() = None;
         self.overlay_commit.set(Some(commit));

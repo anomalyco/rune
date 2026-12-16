@@ -744,24 +744,28 @@ impl<'a> Sheet<'a> {
         if let Some(t) = self.trigger { pop = pop.trigger(t); }
         if let Some(ret) = self.focus_return { pop = pop.focus_return_key(ret); }
         let can_close = cfg.dismissible && (self.any_lens.is_some() || self.any_close.is_some());
-        let mut plain_title = None;
+        let (mut desc, mut plain_header) = (self.description, None);
         if let Some(title) = self.title {
             if can_close && self.close_button.unwrap_or(true) {
                 pop = pop.title(title);
             } else {
                 pop = pop.label(title.clone());
-                plain_title = Some(title);
+                plain_header = Some((title, desc.take()));
             }
         } else if let Some(label) = self.label {
             pop = pop.label(label);
         }
-        if let Some(desc) = self.description { pop = pop.description(desc); }
+        if let Some(d) = desc { pop = pop.description(d); }
         if let Some(w) = self.popover_width { pop = pop.width(w); }
-        if let Some(title) = plain_title {
+        if let Some((title, d)) = plain_header {
+            let pb = if d.is_some() { 2.0 } else { 4.0 };
             pop = pop.child(
-                row().key("header").pb(4.0).center_y()
+                row().key("header").pb(pb).center_y()
                     .child(text(title).key("title").font(k.ty.body_medium).color(k.c.text_strong).truncate()),
             );
+            if let Some(d) = d {
+                pop = pop.child(row().key("description").pb(4.0).child(text(d).font(k.ty.text_small).color(k.c.std_text).wrap().shrink()));
+            }
         }
         for c in self.body { pop = pop.child(c); }
         if let Some(footer) = self.footer {
