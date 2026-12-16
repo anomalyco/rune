@@ -11,11 +11,10 @@ use rune::{
     ValueHandler, row, text,
 };
 
-const MAX_LIVE_PASTE_ENTRIES: usize = 16;
-
 struct PasteEntry {
     prefix: Rc<str>,
     mount_gen: u64,
+    live: Weak<()>,
     wiring: Rc<dyn Any>,
 }
 
@@ -27,10 +26,13 @@ struct LivePasteSlot {
 
 /// Per-field-instance live paste anchor owned by each segmented field state.
 ///
-/// Tracks the latest wired, writable `WiringInner<B>` per key prefix in a bounded table without
-/// any global map. Unwired builds leave the slot untouched, `read_only`/`disabled` builds clear
-/// only their own prefix, and `on_unmount_any` removes an entry only when both `prefix` and
-/// `mount_gen` match, while async clipboard callbacks hold only a `Weak` reference.
+/// Tracks the latest wired, writable `WiringInner<B>` per key prefix without any global map.
+/// Each entry holds a `Weak<()>` whose `Rc<()>` token lives inside the mounted `seg_row`'s
+/// `on_unmount_any` closure: unwired builds leave the slot untouched, dropping or replacing a
+/// wired element (including transitioning to unwired under the same key, which disarms its
+/// `on_unmount` handler on commit) immediately invalidates `live` so stale entries are pruned
+/// instead of evicting active mounts, and `on_unmount_any` removes an entry only when both
+/// `prefix` and `mount_gen` match.
 #[derive(Clone, Default)]
 pub(crate) struct PasteSlot(Rc<RefCell<LivePasteSlot>>);
 
@@ -41,39 +43,46 @@ impl core::fmt::Debug for PasteSlot {
 }
 
 impl PasteSlot {
-    fn register_live(&self, prefix: &Rc<str>, wiring: Rc<dyn Any>) -> u64 {
+    fn register_live(&self, prefix: &Rc<str>, wiring: Rc<dyn Any>, live: Weak<()>) -> u64 {
         let mut guard = self.0.borrow_mut();
+        guard.entries.retain(|e| e.live.strong_count() > 0);
         if let Some(entry) = guard
             .entries
             .iter_mut()
             .find(|e| e.prefix.as_ref() == prefix.as_ref())
         {
+            entry.live = live;
             entry.wiring = wiring;
             return entry.mount_gen;
         }
-        if guard.entries.len() >= MAX_LIVE_PASTE_ENTRIES {
-            guard.entries.remove(0);
-        }
         guard.next_gen = guard.next_gen.wrapping_add(1);
         let mount_gen = guard.next_gen;
-        guard.entries.push(PasteEntry { prefix: Rc::clone(prefix), mount_gen, wiring });
+        guard.entries.push(PasteEntry { prefix: Rc::clone(prefix), mount_gen, live, wiring });
         mount_gen
     }
 
     fn clear_prefix(&self, prefix: &str) {
-        self.0.borrow_mut().entries.retain(|e| e.prefix.as_ref() != prefix);
+        self.0
+            .borrow_mut()
+            .entries
+            .retain(|e| e.live.strong_count() > 0 && e.prefix.as_ref() != prefix);
     }
 
     fn downgrade(&self) -> Weak<RefCell<LivePasteSlot>> {
         Rc::downgrade(&self.0)
     }
+
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.0.borrow().entries.len()
+    }
 }
 
 fn unmount_paste_slot(slot: &Weak<RefCell<LivePasteSlot>>, prefix: &str, mount_gen: u64) {
     if let Some(rc) = slot.upgrade() {
-        rc.borrow_mut()
-            .entries
-            .retain(|e| e.prefix.as_ref() != prefix || e.mount_gen != mount_gen);
+        rc.borrow_mut().entries.retain(|e| {
+            e.live.strong_count() > 0 && (e.prefix.as_ref() != prefix || e.mount_gen != mount_gen)
+        });
     }
 }
 
@@ -85,13 +94,25 @@ fn latest_live_wiring<B: FieldBackend>(
     let rc = slot.upgrade()?;
     let any = {
         let guard = rc.borrow();
-        let entry = guard
-            .entries
-            .iter()
-            .find(|e| e.prefix.as_ref() == prefix && e.mount_gen == captured_gen)?;
+        let entry = guard.entries.iter().find(|e| {
+            e.prefix.as_ref() == prefix
+                && e.mount_gen == captured_gen
+                && e.live.strong_count() > 0
+        })?;
         Rc::clone(&entry.wiring)
     };
     Rc::downcast::<WiringInner<B>>(any).ok()
+}
+
+fn is_prefix_segment_focused<B: FieldBackend>(backend: &B, prefix: &str, tx: &Tx) -> bool {
+    let Some(suffix) = tx
+        .focused()
+        .and_then(|key| key.strip_prefix(prefix))
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    backend.segments().into_iter().any(|seg| seg.key_suffix() == suffix)
 }
 
 use super::bind::{ValueFn, notify, notify_change};
@@ -226,10 +247,16 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
                 && !self.read_only
                 && let Some(w) = wire
             {
-                let this_gen = slot.register_live(&w.0.prefix, Rc::clone(&w.0) as Rc<dyn Any>);
+                let mount_token = Rc::new(());
+                let this_gen = slot.register_live(
+                    &w.0.prefix,
+                    Rc::clone(&w.0) as Rc<dyn Any>,
+                    Rc::downgrade(&mount_token),
+                );
                 let slot_unmount = slot.downgrade();
                 let unmount_prefix = Rc::clone(&w.0.prefix);
                 seg_row = seg_row.on_unmount_any(move |tx| {
+                    let _keep_alive = &mount_token;
                     tx.live_only();
                     unmount_paste_slot(&slot_unmount, &unmount_prefix, this_gen);
                 });
@@ -541,21 +568,26 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
                         rc.borrow()
                             .entries
                             .iter()
-                            .find(|e| e.prefix.as_ref() == prefix.as_ref())
+                            .find(|e| {
+                                e.prefix.as_ref() == prefix.as_ref() && e.live.strong_count() > 0
+                            })
                             .map(|e| e.mount_gen)
                     });
                     let orig_id = B::state_id((w.lens)(s.reborrow()));
                     if let Some(captured_gen) = captured_gen {
                         tx.read_clipboard_erased(move |mut s, content, tx| {
-                            // Upgrade Weak + verify prefix, mount_gen & live writable wiring
-                            // BEFORE resolving any lens so unmounting, disabling, replacing, or
-                            // cross-window rendering can never leak or apply a stale paste.
+                            // Upgrade Weak + verify prefix, mount_gen, live token & focused
+                            // prefix BEFORE resolving any lens so unmounting, disabling,
+                            // unwiring, cross-mirror focus moves, or cross-window rendering can
+                            // never leak or apply a stale paste.
                             let Some(latest) =
                                 latest_live_wiring::<B>(&slot_weak, &prefix, captured_gen)
                             else {
                                 return;
                             };
-                            if latest.read_only {
+                            if latest.read_only
+                                || !is_prefix_segment_focused(&latest.backend, &prefix, tx)
+                            {
                                 return;
                             }
                             let state = (latest.lens)(s.reborrow());

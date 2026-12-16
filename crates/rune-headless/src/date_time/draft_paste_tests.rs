@@ -337,3 +337,183 @@ fn writable_to_read_only_and_back_mid_flight_still_drops_stale_paste() {
     deliver_paste(&mut rt, "2026-09-21");
     assert_eq!(rt.state.date.value(), DateValue::new(2026, 9, 21));
 }
+
+#[test]
+fn many_concurrent_mounted_prefixes_never_evict_earlier_active_mount() {
+    struct App {
+        date: DateFieldState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let mut body = col().padding(8.0).gap(2.0);
+        for i in 0..18 {
+            body = body.child(
+                DateField::new(&s.date)
+                    .key(format!("df-{i}"))
+                    .render_segment(seg_box)
+                    .on_edit(|s: &mut App| &mut s.date)
+                    .build(&mut layer),
+            );
+        }
+        root(body, layer)
+    }
+
+    let mut rt = Runtime::new(
+        App { date: DateFieldState::empty() },
+        view,
+        (360.0, 520.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Dropped wired dry renders under distinct keys are pruned on the next rebuild instead of
+    // accumulating or evicting any of the 18 live mounted prefixes.
+    let mut scratch = Vec::new();
+    for i in 0..20 {
+        let _ = DateField::new(&rt.state.date)
+            .key(format!("dry-{i}"))
+            .on_edit(|s: &mut App| &mut s.date)
+            .build(&mut scratch);
+    }
+    rt.update(|_, _| {});
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.date.paste.entry_count(), 18);
+
+    click_key(&mut rt, "df-0-year");
+    send_key(&mut rt, Key::Command('v'));
+    deliver_paste(&mut rt, "2026-05-12");
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 5, 12));
+
+    click_key(&mut rt, "df-17-year");
+    send_key(&mut rt, Key::Command('v'));
+    deliver_paste(&mut rt, "2026-06-13");
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 6, 13));
+}
+
+#[test]
+fn cross_mirror_focus_move_mid_flight_drops_originating_mirrors_paste() {
+    struct App {
+        date: DateFieldState,
+        rejected: Vec<String>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let a = DateField::new(&s.date)
+            .key("a")
+            .max(DateValue::new(2026, 12, 31).unwrap())
+            .render_segment(seg_box)
+            .on_edit(|s: &mut App| &mut s.date)
+            .on_paste_rejected(|s: &mut App, raw, _| s.rejected.push(format!("a:{raw}")))
+            .build(&mut layer);
+        let b = DateField::new(&s.date)
+            .key("b")
+            .max(DateValue::new(2026, 3, 5).unwrap())
+            .render_segment(seg_box)
+            .on_edit(|s: &mut App| &mut s.date)
+            .on_paste_rejected(|s: &mut App, raw, _| s.rejected.push(format!("b:{raw}")))
+            .build(&mut layer);
+        let a_extra = DateField::new(&s.date)
+            .key("a-extra")
+            .render_segment(seg_box)
+            .on_edit(|s: &mut App| &mut s.date)
+            .build(&mut layer);
+        root(col().padding(8.0).gap(8.0).child(a).child(b).child(a_extra), layer)
+    }
+
+    let mut rt = Runtime::new(
+        App { date: DateFieldState::empty(), rejected: Vec::new() },
+        view,
+        (360.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Keeping focus on mirror `a` commits cleanly.
+    click_key(&mut rt, "a-year");
+    send_key(&mut rt, Key::Command('v'));
+    deliver_paste(&mut rt, "2026-10-01");
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 10, 1));
+
+    // Moving focus to sibling mirror `b` mid-flight drops `a`'s pending paste even though the
+    // shared DateFieldState remains focused.
+    send_key(&mut rt, Key::Command('v'));
+    click_key(&mut rt, "b-year");
+    assert!(rt.state.date.is_focused());
+    deliver_paste(&mut rt, "2026-11-02");
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 10, 1));
+    assert!(rt.state.rejected.is_empty());
+
+    // A mirror whose prefix shares the `a-` leading substring (`a-extra`) also drops `a`'s paste.
+    click_key(&mut rt, "a-year");
+    send_key(&mut rt, Key::Command('v'));
+    click_key(&mut rt, "a-extra-year");
+    deliver_paste(&mut rt, "2026-11-03");
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 10, 1));
+    assert!(rt.state.rejected.is_empty());
+
+    // Moving between segments inside the same mirror `a` still commits.
+    click_key(&mut rt, "a-year");
+    send_key(&mut rt, Key::Command('v'));
+    send_key(&mut rt, Key::Right);
+    deliver_paste(&mut rt, "2026-11-04");
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 11, 4));
+}
+
+#[test]
+fn mounted_wired_to_unwired_under_same_key_drops_pending_paste() {
+    struct App {
+        date: DateFieldState,
+        wired: bool,
+        rejected: Vec<String>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let mut df = DateField::new(&s.date)
+            .key("df")
+            .render_segment(seg_box)
+            .on_paste_rejected(|s: &mut App, raw, _| s.rejected.push(raw.to_owned()));
+        if s.wired {
+            df = df.on_edit(|s: &mut App| &mut s.date);
+        }
+        root(col().padding(8.0).child(df.build(&mut layer)), layer)
+    }
+
+    let initial = DateValue::new(2026, 1, 1);
+    let mut rt = Runtime::new(
+        App { date: DateFieldState::new(initial), wired: true, rejected: Vec::new() },
+        view,
+        (360.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Dropping `on_edit` under the same key disarms `on_unmount_any` on commit, invalidating the
+    // live token so the pending paste is dropped.
+    click_key(&mut rt, "df-year");
+    send_key(&mut rt, Key::Command('v'));
+    rt.update(|s, _| s.wired = false);
+    rt.frame(1.0 / 60.0);
+    deliver_paste(&mut rt, "2026-06-20");
+    assert_eq!(rt.state.date.value(), initial);
+    assert!(rt.state.rejected.is_empty());
+
+    // Round-tripping wired -> unwired -> wired mid-flight prunes the dead entry and bumps
+    // `mount_gen`, so the stale paste is still dropped even after re-focusing.
+    rt.update(|s, _| s.wired = true);
+    rt.frame(1.0 / 60.0);
+    click_key(&mut rt, "df-year");
+    send_key(&mut rt, Key::Command('v'));
+    rt.update(|s, _| s.wired = false);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.wired = true);
+    rt.frame(1.0 / 60.0);
+    click_key(&mut rt, "df-year");
+    deliver_paste(&mut rt, "2026-06-21");
+    assert_eq!(rt.state.date.value(), initial);
+    assert!(rt.state.rejected.is_empty());
+
+    // A fresh paste after returning to wired succeeds.
+    send_key(&mut rt, Key::Command('v'));
+    deliver_paste(&mut rt, "2026-07-22");
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 7, 22));
+}
