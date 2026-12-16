@@ -17,7 +17,7 @@ use super::pipeline::{
 };
 use super::readback::{UploadRef, UploadSlab, VulkanBuffer};
 use super::swapchain::VulkanSurfaceTexture;
-use crate::types::{Color, Extent3d, IndexFormat, LoadOp, Operations, Origin3d, TextureAspect};
+use crate::types::{Color, Extent3d, IndexFormat, LoadOp, Operations, Origin3d, TextureAspect, TextureUsages};
 
 const MAX_IDLE_COMMAND_POOLS: usize = 4;
 
@@ -494,7 +494,7 @@ impl VulkanCommandEncoder {
         };
 
         for att in desc.color_attachments {
-            check_same_device(&self.shared, &att.view.inner.shared)?;
+            check_attachment_view(&self.shared, att.view)?;
             check_extent(att.view.extent())?;
             if let Some(tex) = att.view.texture() {
                 let (bm, mc, bl, lc) = (att.view.inner.base_mip_level, att.view.inner.mip_level_count, att.view.inner.base_array_layer, att.view.inner.array_layer_count);
@@ -513,7 +513,7 @@ impl VulkanCommandEncoder {
             let c = match att.ops.load { LoadOp::Clear(color) => color, _ => Color::TRANSPARENT };
             clears.push(vk::ClearValue { color: vk::ClearColorValue { float32: [c.r as f32, c.g as f32, c.b as f32, c.a as f32] } });
             if let Some(res) = att.resolve_target {
-                check_same_device(&self.shared, &res.inner.shared)?;
+                check_attachment_view(&self.shared, res)?;
                 check_extent(res.extent())?;
                 if let Some(tex) = res.texture() {
                     let (bm, mc, bl, lc) = (res.inner.base_mip_level, res.inner.mip_level_count, res.inner.base_array_layer, res.inner.array_layer_count);
@@ -527,7 +527,7 @@ impl VulkanCommandEncoder {
         }
 
         let ds_key = if let Some(ref ds) = desc.depth_stencil_attachment {
-            check_same_device(&self.shared, &ds.view.inner.shared)?;
+            check_attachment_view(&self.shared, ds.view)?;
             check_extent(ds.view.extent())?;
             if let Some(tex) = ds.view.texture() {
                 let (bm, mc, bl, lc) = (ds.view.inner.base_mip_level, ds.view.inner.mip_level_count, ds.view.inner.base_array_layer, ds.view.inner.array_layer_count);
@@ -765,4 +765,12 @@ impl VulkanComputePass<'_> {
         self.encoder.emit_compute_write_barrier();
         self.encoder.record_cmd(2);
     }
+}
+
+fn check_attachment_view(shared: &Arc<VulkanDeviceShared>, view: &VulkanTextureView) -> Result<(), VulkanError> {
+    check_same_device(shared, &view.inner.shared)?;
+    if !view.usage().contains(TextureUsages::RENDER_ATTACHMENT) {
+        return Err(VulkanError::InvalidArgument("render pass attachment view lacks RENDER_ATTACHMENT usage"));
+    }
+    Ok(())
 }

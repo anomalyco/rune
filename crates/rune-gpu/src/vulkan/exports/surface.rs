@@ -12,7 +12,7 @@ use crate::error_hub::ErrorHub;
 use crate::types::{
     BufferAddress, BufferSize, DisplayHdrInfo, Extent3d, SubmissionIndex, SurfaceCapabilities,
     SurfaceConfiguration, SurfaceStatus, SurfaceTarget, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, TextureDimension, TextureUsages,
+    TexelCopyTextureInfo, TextureDimension, TextureFormat, TextureUsages,
 };
 
 use super::super::device::{
@@ -120,7 +120,13 @@ impl Queue {
                         }
                     }
                 }
-                return match self.0.submit_for_surfaces(cbs, &mut targets) {
+                let (res, callbacks) = self.0.submit_for_surfaces_deferred(cbs, &mut targets);
+                drop(targets);
+                drop(guards);
+                for callback in callbacks {
+                    callback();
+                }
+                return match res {
                     Ok(serial) => SubmissionIndex::new(serial),
                     Err(err) => {
                         resources::report_vk_error(&self.0.shared.error_hub, &err);
@@ -163,7 +169,7 @@ pub(crate) struct SurfaceInner {
     pub(crate) raw: Mutex<Option<VulkanSurface>>,
     pub(crate) swapchain_gen: AtomicU64,
     pub(crate) live_frame: Mutex<Option<SharedFrameSlot>>,
-    pub(crate) bound_device: Mutex<Option<(VulkanDevice, TextureUsages)>>,
+    pub(crate) bound_device: Mutex<Option<(VulkanDevice, TextureUsages, Arc<[TextureFormat]>)>>,
 }
 
 impl SurfaceInner {
@@ -175,7 +181,7 @@ impl SurfaceInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|(d, _)| d.clone());
+            .map(|(d, _, _)| d.clone());
         if let (Some(dev), Some(slot)) = (bound_dev, live.as_ref()) {
             let mut active = dev.shared.active_surfaces.lock().unwrap_or_else(|e| e.into_inner());
             active.retain(|_, cur| !Arc::ptr_eq(cur, slot));
@@ -332,7 +338,7 @@ impl Drop for Surface<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some((dev, _)) = bound {
+        if let Some((dev, _, _)) = bound {
             if !dev.shared.is_hardware_lost() {
                 let last = dev.shared.sync.last_submitted_serial();
                 if last > 0 {
@@ -419,7 +425,7 @@ impl<'window> Surface<'window> {
         match res {
             Some(Ok(())) => {
                 *self.inner.bound_device.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((device.0.clone(), config.usage));
+                    Some((device.0.clone(), config.usage, Arc::from(config.view_formats.as_slice())));
             }
             Some(Err(err)) => resources::report_vk_error(&device.0.shared.error_hub, &err),
             None => {}
@@ -456,7 +462,7 @@ impl<'window> Surface<'window> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let Some((device, usage)) = bound else {
+        let Some((device, usage, view_formats)) = bound else {
             return CurrentSurfaceTexture::Validation;
         };
         let generation = self.inner.swapchain_gen.load(Ordering::Acquire);
@@ -483,6 +489,7 @@ impl<'window> Surface<'window> {
                         sample_count: 1,
                         dimension: TextureDimension::D2,
                         usage,
+                        view_formats,
                         view_components: vk::ComponentMapping::default(),
                         subresource_states: Mutex::new(vec![super::super::state_for_layout(
                             init_layout,
@@ -552,6 +559,9 @@ pub mod util {
                 usage: descriptor.usage,
                 mapped_at_creation: true,
             });
+            if buffer.raw.is_none() {
+                return buffer;
+            }
             if padded > 0 {
                 if let Ok(mut view) = buffer.slice(..padded).get_mapped_range_mut() {
                     view[..descriptor.contents.len()].copy_from_slice(descriptor.contents);

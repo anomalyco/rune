@@ -110,6 +110,7 @@ pub enum VulkanError {
     Shader(ShaderError),
     Surface(String),
     Unsupported(&'static str),
+    WrongSubmissionIndex { requested: u64, last: u64 },
 }
 
 impl VulkanError {
@@ -137,6 +138,9 @@ impl fmt::Display for VulkanError {
             Self::Shader(err) => write!(f, "Vulkan shader error: {err}"),
             Self::Surface(msg) => write!(f, "Vulkan surface error: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported Vulkan feature: {msg}"),
+            Self::WrongSubmissionIndex { requested, last } => {
+                write!(f, "wrong submission index {requested} (last submitted: {last})")
+            }
         }
     }
 }

@@ -14,7 +14,7 @@ use super::{VulkanError, lock_unpoison};
 use super::allocator::{AllocationKind, MemoryClass, VulkanAllocation, VulkanAllocator, align_up};
 use super::device::VulkanDeviceShared;
 use super::sync::RetainedObject;
-use crate::types::{BufferDescriptor, BufferUsages, Label, MapMode};
+use crate::types::{BufferAsyncError, BufferDescriptor, BufferUsages, COPY_BUFFER_ALIGNMENT, Label, MapMode};
 
 const UPLOAD_SLAB_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_IDLE_UPLOAD_SLABS: usize = 3;
@@ -492,7 +492,23 @@ pub struct VulkanBuffer {
 
 impl VulkanBuffer {
     pub(crate) fn new(shared: &Arc<VulkanDeviceShared>, desc: &BufferDescriptor<Label<'_>>) -> Result<Self, VulkanError> {
-        let size = desc.size.max(4);
+        if desc.usage.is_empty() {
+            return Err(VulkanError::InvalidArgument("buffer usage must not be empty"));
+        }
+        if !BufferUsages::all().contains(desc.usage) {
+            return Err(VulkanError::InvalidArgument("buffer usage contains unknown bits"));
+        }
+        if desc.usage.contains(BufferUsages::MAP_READ | BufferUsages::MAP_WRITE) {
+            return Err(VulkanError::InvalidArgument("buffer cannot combine MAP_READ and MAP_WRITE"));
+        }
+        if desc.size > shared.limits.max_buffer_size {
+            return Err(VulkanError::InvalidArgument("buffer size exceeds max_buffer_size"));
+        }
+        if desc.mapped_at_creation && !desc.size.is_multiple_of(COPY_BUFFER_ALIGNMENT) {
+            return Err(VulkanError::InvalidArgument("mapped_at_creation buffer size must be 4-byte aligned"));
+        }
+        let size = desc.size;
+        let vk_size = size.max(4);
         let class = if desc.usage.contains(BufferUsages::MAP_READ) {
             MemoryClass::HostReadback
         } else if desc.usage.contains(BufferUsages::MAP_WRITE) || desc.mapped_at_creation {
@@ -501,7 +517,7 @@ impl VulkanBuffer {
             MemoryClass::GpuOnly
         };
         let info = vk::BufferCreateInfo {
-            size,
+            size: vk_size,
             usage: super::buffer_usage_to_vk(desc.usage),
             sharing_mode: vk::SharingMode::EXCLUSIVE,
             ..Default::default()
@@ -554,17 +570,25 @@ impl VulkanBuffer {
         self.inner.allocation.as_ref().is_some_and(VulkanAllocation::is_dedicated)
     }
 
-    pub fn begin_map(&self, mode: MapMode, range: Range<u64>) -> Result<MapGeneration, VulkanError> {
+    fn begin_map_at_locked(&self, mode: MapMode, range: Range<u64>, wait_serial: u64) -> Result<MapGeneration, VulkanError> {
+        let required = match mode { MapMode::Read => BufferUsages::MAP_READ, MapMode::Write => BufferUsages::MAP_WRITE };
+        if !self.inner.usage.contains(required) {
+            return Err(VulkanError::InvalidArgument("buffer lacks required MAP_READ/MAP_WRITE usage"));
+        }
         let Some(ref alloc) = self.inner.allocation else {
             return Err(VulkanError::InvalidArgument("buffer has no allocation"));
         };
         if alloc.mapped_ptr().is_none() {
             return Err(VulkanError::InvalidArgument("buffer is not host-visible"));
         }
+        lock_unpoison(&self.inner.map_state).begin_map(mode, range, self.inner.size, wait_serial)
+    }
+
+    pub fn begin_map(&self, mode: MapMode, range: Range<u64>) -> Result<MapGeneration, VulkanError> {
         // Synchronize with `submit_lock` (P0-2) so `wait_serial` cannot miss an in-progress submit.
         let _submit = lock_unpoison(&self.inner.shared.submit_lock);
         let wait_serial = self.inner.shared.sync.last_submitted_serial();
-        lock_unpoison(&self.inner.map_state).begin_map(mode, range, self.inner.size, wait_serial)
+        self.begin_map_at_locked(mode, range, wait_serial)
     }
 
     pub fn map_sync(&self, mode: MapMode, range: Range<u64>, timeout: Option<Duration>) -> Result<MapGeneration, VulkanError> {
@@ -627,55 +651,71 @@ impl VulkanBuffer {
         lock_unpoison(&self.inner.map_state).unmap().ok();
     }
 
+    /// Schedules a map targeting exact `serial` while the caller already holds `submit_lock`.
+    pub(crate) fn schedule_map_at_locked(
+        &self,
+        serial: u64,
+        mode: MapMode,
+        range: Range<u64>,
+        callback: Box<dyn FnOnce(Result<(), BufferAsyncError>) + Send + Sync + 'static>,
+    ) -> Result<RetainedObject, Box<dyn FnOnce()>> {
+        let map_gen = match self.begin_map_at_locked(mode, range, serial) {
+            Ok(g) => g,
+            Err(_) => return Err(Box::new(move || callback(Err(BufferAsyncError)))),
+        };
+        let inner = Arc::clone(&self.inner);
+        Ok(RetainedObject::Callback(Box::new(move || {
+            let completed = inner.shared.sync.last_completed_serial();
+            let res = {
+                let mut state = lock_unpoison(&inner.map_state);
+                if completed >= serial {
+                    let invalid_ok = match (&*state, inner.allocation.as_ref()) {
+                        (BufferMapState::Pending { generation, mode: MapMode::Read, range, wait_serial }, Some(alloc))
+                            if *generation == map_gen.0 && completed >= *wait_serial =>
+                        {
+                            // SAFETY: `inner.shared.raw` owns the mapped allocation `alloc`.
+                            unsafe {
+                                inner.shared.allocator.invalidate_range(
+                                    &inner.shared.raw, alloc, range.start, range.end - range.start,
+                                )
+                            }.is_ok()
+                        }
+                        _ => true,
+                    };
+                    if !invalid_ok { state.unmap().ok(); }
+                    if invalid_ok && state.try_complete(map_gen, completed).ok().flatten().is_some() {
+                        Ok(())
+                    } else {
+                        Err(BufferAsyncError)
+                    }
+                } else {
+                    if matches!(*state, BufferMapState::Pending { generation, .. } if generation == map_gen.0) {
+                        state.unmap().ok();
+                    }
+                    Err(BufferAsyncError)
+                }
+            };
+            callback(res);
+        })))
+    }
+
     /// Starts an asynchronous map on `range`, invoking `callback` when `VulkanSync::poll_completed`
     /// retires the submission serial that last touched the queue.
     pub fn map_async_range(
         &self,
         mode: MapMode,
         range: Range<u64>,
-        callback: Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + Sync + 'static>,
+        callback: Box<dyn FnOnce(Result<(), BufferAsyncError>) + Send + Sync + 'static>,
     ) {
-        let map_gen = match self.begin_map(mode, range) {
-            Ok(g) => g,
-            Err(_) => {
-                callback(Err(crate::types::BufferAsyncError));
-                return;
-            }
+        let (wait_serial, scheduled) = {
+            let _submit = lock_unpoison(&self.inner.shared.submit_lock);
+            let serial = self.inner.shared.sync.last_submitted_serial();
+            (serial, self.schedule_map_at_locked(serial, mode, range, callback))
         };
-        let wait_serial = {
-            let state = lock_unpoison(&self.inner.map_state);
-            match *state {
-                BufferMapState::Pending { wait_serial, .. } => wait_serial,
-                _ => 0,
-            }
-        };
-        let inner = Arc::clone(&self.inner);
-        self.inner.shared.sync.retire_at(
-            &self.inner.shared,
-            wait_serial,
-            RetainedObject::Callback(Box::new(move || {
-                let completed = inner.shared.sync.last_completed_serial().max(wait_serial);
-                let res = match lock_unpoison(&inner.map_state).try_complete(map_gen, completed) {
-                    Ok(Some((MapMode::Read, mapped_range))) => {
-                        if let Some(ref alloc) = inner.allocation {
-                            // SAFETY: `inner.shared.raw` owns the mapped allocation `alloc`.
-                            unsafe {
-                                inner.shared.allocator.invalidate_range(
-                                    &inner.shared.raw,
-                                    alloc,
-                                    mapped_range.start,
-                                    mapped_range.end - mapped_range.start,
-                                )
-                            }.ok();
-                        }
-                        Ok(())
-                    }
-                    Ok(Some(_)) => Ok(()),
-                    _ => Err(crate::types::BufferAsyncError),
-                };
-                callback(res);
-            })),
-        );
+        match scheduled {
+            Ok(obj) => self.inner.shared.sync.retire_at(&self.inner.shared, wait_serial, obj),
+            Err(fail) => fail(),
+        }
     }
 }
 

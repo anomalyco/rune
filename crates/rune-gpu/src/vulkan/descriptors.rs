@@ -16,7 +16,7 @@ use super::readback::VulkanBuffer;
 use super::sync::RetainedObject;
 use crate::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, Extent3d, Label, SamplerDescriptor,
-    TextureFormat,
+    TextureFormat, TextureUsages,
 };
 
 const MAX_SETS_PER_CHUNK: u32 = 256;
@@ -417,11 +417,14 @@ impl VulkanBindGroup {
                         return Err(VulkanError::InvalidArgument("expected TextureViewArray for binding array"));
                     }
                     let start = img_infos.len();
-                    let image_layout = if desc_type == vk::DescriptorType::STORAGE_IMAGE {
-                        vk::ImageLayout::GENERAL
+                    let (req_usage, image_layout) = if desc_type == vk::DescriptorType::STORAGE_IMAGE {
+                        (TextureUsages::STORAGE_BINDING, vk::ImageLayout::GENERAL)
                     } else {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        (TextureUsages::TEXTURE_BINDING, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                     };
+                    if !view.usage().contains(req_usage) {
+                        return Err(VulkanError::InvalidArgument("texture view lacks required binding usage"));
+                    }
                     img_infos.push(vk::DescriptorImageInfo {
                         sampler: vk::Sampler::null(),
                         image_view: view.raw(),
@@ -445,13 +448,16 @@ impl VulkanBindGroup {
                         return Err(VulkanError::InvalidArgument("texture view array length mismatch"));
                     }
                     let start = img_infos.len();
-                    let image_layout = if desc_type == vk::DescriptorType::STORAGE_IMAGE {
-                        vk::ImageLayout::GENERAL
+                    let (req_usage, image_layout) = if desc_type == vk::DescriptorType::STORAGE_IMAGE {
+                        (TextureUsages::STORAGE_BINDING, vk::ImageLayout::GENERAL)
                     } else {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        (TextureUsages::TEXTURE_BINDING, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                     };
                     for view in *views {
                         check_same_device(shared, &view.inner.shared)?;
+                        if !view.usage().contains(req_usage) {
+                            return Err(VulkanError::InvalidArgument("texture view lacks required binding usage"));
+                        }
                         img_infos.push(vk::DescriptorImageInfo {
                             sampler: vk::Sampler::null(),
                             image_view: view.raw(),
@@ -466,6 +472,9 @@ impl VulkanBindGroup {
                     check_same_device(shared, &ext.shared)?;
                     let img_start = img_infos.len();
                     for plane in ext.planes() {
+                        if !plane.usage().contains(TextureUsages::TEXTURE_BINDING) {
+                            return Err(VulkanError::InvalidArgument("external texture plane lacks TEXTURE_BINDING usage"));
+                        }
                         img_infos.push(vk::DescriptorImageInfo {
                             sampler: vk::Sampler::null(),
                             image_view: plane.raw(),
@@ -736,6 +745,7 @@ pub(crate) struct VulkanTextureViewInner {
     pub(crate) raw: vk::ImageView,
     pub(crate) texture: Option<Arc<VulkanTextureInner>>,
     pub(crate) format: TextureFormat,
+    pub(crate) usage: TextureUsages,
     pub(crate) extent: Extent3d,
     pub(crate) sample_count: u32,
     pub(crate) base_mip_level: u32,
@@ -770,6 +780,7 @@ pub struct VulkanTextureView {
 impl VulkanTextureView {
     #[must_use] pub fn raw(&self) -> vk::ImageView { self.inner.raw }
     #[must_use] pub fn format(&self) -> TextureFormat { self.inner.format }
+    #[must_use] pub(crate) fn usage(&self) -> TextureUsages { self.inner.usage }
     #[must_use] pub fn extent(&self) -> Extent3d { self.inner.extent }
     #[must_use] pub fn sample_count(&self) -> u32 { self.inner.sample_count }
     #[must_use] pub fn texture(&self) -> Option<VulkanTexture> {

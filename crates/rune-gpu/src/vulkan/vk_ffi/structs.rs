@@ -319,6 +319,9 @@ vk_in_struct!(ImageCreateInfo, IMAGE_CREATE_INFO, {
     sharing_mode: SharingMode, queue_family_index_count: u32, p_queue_family_indices: *const u32,
     initial_layout: ImageLayout,
 });
+vk_in_struct!(ImageFormatListCreateInfo, IMAGE_FORMAT_LIST_CREATE_INFO, {
+    view_format_count: u32, p_view_formats: *const Format,
+});
 vk_in_struct!(ExternalMemoryImageCreateInfo, EXTERNAL_MEMORY_IMAGE_CREATE_INFO, {
     handle_types: ExternalMemoryHandleTypeFlags,
 });
@@ -344,6 +347,9 @@ vk_val_struct!(ImageSubresourceLayers, {
 vk_in_struct!(ImageViewCreateInfo, IMAGE_VIEW_CREATE_INFO, {
     flags: Flags, image: Image, view_type: ImageViewType, format: Format, components: ComponentMapping,
     subresource_range: ImageSubresourceRange,
+});
+vk_in_struct!(ImageViewUsageCreateInfo, IMAGE_VIEW_USAGE_CREATE_INFO, {
+    usage: ImageUsageFlags,
 });
 vk_out_struct!(ExternalFormatANDROID, EXTERNAL_FORMAT_ANDROID, { external_format: u64, });
 vk_in_struct!(ImportAndroidHardwareBufferInfoANDROID, IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, {
@@ -593,7 +599,7 @@ vk_plain_struct!(SurfaceCapabilitiesKHR, {
 });
 vk_val_struct!(SurfaceFormatKHR, { format: Format, color_space: ColorSpaceKHR, });
 vk_in_struct!(SwapchainCreateInfoKHR, SWAPCHAIN_CREATE_INFO_KHR, {
-    flags: Flags, surface: SurfaceKHR, min_image_count: u32, image_format: Format,
+    flags: SwapchainCreateFlagsKHR, surface: SurfaceKHR, min_image_count: u32, image_format: Format,
     image_color_space: ColorSpaceKHR, image_extent: Extent2D, image_array_layers: u32,
     image_usage: ImageUsageFlags, image_sharing_mode: SharingMode, queue_family_index_count: u32,
     p_queue_family_indices: *const u32, pre_transform: SurfaceTransformFlagsKHR,

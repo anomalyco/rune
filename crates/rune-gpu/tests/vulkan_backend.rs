@@ -482,13 +482,13 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         view_formats: &[],
     }).expect("rt");
-    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
     {
         let mut abandoned = device.create_command_encoder().expect("abandoned");
         abandoned.transition_texture(&tex, vk::ImageLayout::TRANSFER_SRC_OPTIMAL).expect("trans");
         drop(abandoned);
     }
-    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
 
     // P2-2: mismatched render-pass attachment extents must be rejected.
     let small_tex = device.create_texture(&TextureDescriptor {
@@ -600,14 +600,24 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
 fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
     let Some((_inst, _adapter, device, queue)) = try_open_device() else { return };
     let extent = Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
-    let tex = device.create_texture(&TextureDescriptor {
+    let desc: TextureDescriptor<_, &[TextureFormat]> = TextureDescriptor {
         label: Some("reordered_undef"),
         size: extent,
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
         format: TextureFormat::Rgba8Unorm,
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
         view_formats: &[],
-    }).expect("tex");
+    };
+    let backing = device.create_texture(&desc).expect("backing");
+    queue.submit(vec![]).expect("flush init");
+    device.poll(PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(5)) }).expect("poll init");
+    // SAFETY: `backing` stays alive for this test and is idle after the poll above.
+    #[allow(unsafe_code)]
+    let tex = unsafe {
+        device.texture_from_raw_with_layout(
+            backing.raw(), &desc, None, vk::ComponentMapping::default(), vk::ImageLayout::UNDEFINED,
+        )
+    };
     let view = tex.create_view(&TextureViewDescriptor::default()).expect("view");
     let readback = device.create_buffer(&BufferDescriptor {
         label: Some("reordered_rb"), size: 16 * 16 * 4,

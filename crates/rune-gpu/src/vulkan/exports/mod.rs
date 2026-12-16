@@ -351,6 +351,9 @@ impl Device {
         match self.0.poll(mapped) {
             Ok(status) => Ok(status),
             Err(VulkanError::Vulkan { code: vk::Result::TIMEOUT, .. }) => Err(PollError::Timeout),
+            Err(VulkanError::WrongSubmissionIndex { requested, last }) => {
+                Err(PollError::WrongSubmissionIndex(requested, last))
+            }
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
                 Ok(PollStatus::Poll)
@@ -747,5 +750,7 @@ impl Device {
 }
 
 
+#[cfg(test)]
+mod parity_tests;
 #[cfg(test)]
 mod tests;
