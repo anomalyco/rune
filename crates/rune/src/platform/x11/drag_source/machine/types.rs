@@ -9,8 +9,12 @@ use super::session_data_mut;
 use crate::Mods;
 use crate::drag_out::{DragOperations, DragOutcome};
 
-/// How long to wait for a pending first `XdndStatus` after mouse release before cancelling.
-pub(crate) const STATUS_BEFORE_DROP_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long to wait for `XdndStatus` after sending `XdndPosition` while dragging before clearing
+/// `waiting_status` and flushing any queued move.
+pub(crate) const STATUS_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long to wait for a pending `XdndStatus` after mouse release before cancelling.
+pub(crate) const STATUS_BEFORE_DROP_TIMEOUT: Duration = STATUS_TIMEOUT;
 
 /// How long to wait in `Dropped` for `XdndFinished` on a concrete action (`Copy`/`Move`/`Link`).
 pub(crate) const DROP_FINISH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,10 +57,10 @@ pub(crate) struct PendingMove {
 pub(crate) struct TargetHover {
     pub target: TargetInfo,
     pub waiting_status: bool,
-    pub received_status: bool,
     pub accepted: bool,
     pub accepted_action: XdndAction,
     pub last_sent_action: XdndAction,
+    pub last_sent_pos: (i16, i16),
     pub suppress_rect: Option<[i32; 4]>,
     pub pending_move: Option<PendingMove>,
 }
@@ -100,13 +104,15 @@ pub(crate) struct DraggingSession {
     pub hover: Option<TargetHover>,
 }
 
-/// Post-release state waiting briefly for the target's first `XdndStatus` before sending
-/// `XdndDrop` or cancelling.
+/// Post-release state waiting briefly for an in-flight `XdndStatus` (and, if needed, one final
+/// queued release position) before sending `XdndDrop` or cancelling.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WaitingDropSession {
     pub data: SessionData,
     pub target: TargetInfo,
     pub drop_timestamp: u32,
+    pub last_sent_action: XdndAction,
+    pub pending_move: Option<PendingMove>,
 }
 
 /// Post-`XdndDrop` state serving `SelectionRequest` / `INCR` chunks until `XdndFinished`.

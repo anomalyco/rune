@@ -15,7 +15,7 @@ use super::protocol::{XDND_VERSION, XdndAction, XdndAtoms, decode_status, pack_p
 use super::x11_ops::{
     Disconnected, DragDriver, DrainOutcome, PollWait, StepControl, TargetLookupOps,
     TranslatedPoint, WindowAttrs, WindowGeom, acquire_timestamp_with, classify_poll,
-    drain_pending_events, find_xdnd_target_with, run_drag_loop,
+    drain_pending_events, find_xdnd_target_with, mods_from_mask, run_drag_loop,
 };
 use crate::Mods;
 use crate::drag_out::{DragOperations, DragOutcome};
@@ -207,11 +207,15 @@ fn drain_flushes_latest_motion_before_button_release_and_drops_on_escape_or_sele
     d.queue.push_back(Ok(Some(motion_ev(30, 40, 11, KeyButMask::default()))));
     d.queue.push_back(Ok(Some(XEvent::ButtonRelease(ButtonReleaseEvent {
         detail: 1,
+        root_x: 35,
+        root_y: 45,
         time: 12,
+        state: KeyButMask::CONTROL,
         ..ButtonReleaseEvent::default()
     }))));
     assert_eq!(drain_pending_events(&mut d), DrainOutcome::Done);
-    assert_eq!(d.log, vec!["motion(30,40,11)", "release(12)"]);
+    assert_eq!(d.log, vec!["motion(35,45,12)", "release(12)"]);
+    assert_eq!(d.motions, vec![(35, 45, 12, KeyButMask::CONTROL)]);
 
     let mut esc = FakeDriver::active();
     esc.queue.push_back(Ok(Some(motion_ev(10, 20, 1, KeyButMask::default()))));
@@ -241,13 +245,15 @@ fn loop_redrains_events_queued_during_motion_roundtrip_before_waiting() {
     d.queue.push_back(Ok(Some(motion_ev(20, 20, 2, KeyButMask::default()))));
     d.inject_on_motion.push_back(XEvent::ButtonRelease(ButtonReleaseEvent {
         detail: 1,
+        root_x: 20,
+        root_y: 20,
         time: 3,
         ..ButtonReleaseEvent::default()
     }));
     run_drag_loop(&mut d);
     assert_eq!(d.wait_calls, 0);
     assert_eq!(d.flush_calls, 1);
-    assert_eq!(d.log, vec!["motion(20,20,2)", "release(3)"]);
+    assert_eq!(d.log, vec!["motion(20,20,2)", "motion(20,20,3)", "release(3)"]);
 }
 
 #[test]
@@ -644,4 +650,160 @@ fn dead_socket_in_drag_loop_cancels_once_without_spinning() {
     assert_eq!(on_flush.wait_calls, 0);
     assert_eq!(on_flush.display_lost_calls, 1);
     assert_eq!(on_flush.outcomes, vec![DragOutcome::Cancelled]);
+}
+
+#[test]
+fn button_release_over_new_target_switches_before_drop_and_same_coords_drop_immediately() {
+    struct ReleaseDriver {
+        atoms: XdndAtoms,
+        state: State,
+        queue: VecDeque<Result<Option<XEvent>, Disconnected>>,
+        effects: Vec<Effect>,
+    }
+    impl DragDriver for ReleaseDriver {
+        fn is_finished(&self) -> bool { self.state.is_idle() }
+        fn is_dragging(&self) -> bool { matches!(self.state, State::Dragging(_)) }
+        fn poll_event(&mut self) -> Result<Option<XEvent>, Disconnected> {
+            self.queue.pop_front().unwrap_or(Ok(None))
+        }
+        fn is_immediate_cancel(&self, _: &XEvent) -> bool { false }
+        fn on_motion(&mut self, m: MotionNotifyEvent) -> StepControl {
+            let win = if m.root_x >= 300 { 600 } else { 500 };
+            let target = Some(TargetInfo { window: win, proxy: win, version: XDND_VERSION });
+            let fx = step(
+                &mut self.state,
+                &self.atoms,
+                Event::PointerMotion {
+                    root_x: m.root_x,
+                    root_y: m.root_y,
+                    timestamp: m.time,
+                    mods: mods_from_mask(m.state),
+                    target,
+                    is_own_window: false,
+                },
+            );
+            self.effects.extend(fx);
+            StepControl::Continue
+        }
+        fn on_event(&mut self, ev: XEvent) -> StepControl {
+            match ev {
+                XEvent::ButtonRelease(b) if b.detail == 1 => {
+                    self.effects.extend(step(
+                        &mut self.state,
+                        &self.atoms,
+                        Event::ButtonReleased { timestamp: b.time },
+                    ));
+                }
+                XEvent::ClientMessage(cm) => {
+                    let msg = decode_status(cm.data.as_data32(), &self.atoms);
+                    self.effects.extend(step(
+                        &mut self.state,
+                        &self.atoms,
+                        Event::XdndStatus {
+                            target: msg.target,
+                            accepted: msg.accepted,
+                            want_position: msg.want_position,
+                            suppress_rect: msg.suppress_rect,
+                            action: msg.action,
+                        },
+                    ));
+                }
+                _ => {}
+            }
+            if self.state.is_idle() { StepControl::Done } else { StepControl::Continue }
+        }
+        fn check_cancel_and_timeout(&mut self) -> StepControl { StepControl::Continue }
+        fn flush_if_needed(&mut self) -> bool { true }
+        fn wait(&mut self) -> PollWait { PollWait::Stop }
+        fn on_stop(&mut self) { self.state = State::Idle; }
+        fn on_display_lost(&mut self) { self.state = State::Idle; }
+    }
+
+    let make_accepted = || {
+        let atoms = test_atoms();
+        let mut state = State::Idle;
+        let t500 = TargetInfo { window: 500, proxy: 500, version: XDND_VERSION };
+        drop(step(
+            &mut state,
+            &atoms,
+            Event::Start {
+                drag_id: 1,
+                origin_window: 10,
+                source_window: 20,
+                timestamp: 1,
+                offered_ops: DragOperations::COPY | DragOperations::MOVE,
+                within_app: false,
+                offers: vec![(400, Arc::from(b"x".as_slice()))],
+                max_direct_bytes: 4096,
+            },
+        ));
+        drop(step(
+            &mut state,
+            &atoms,
+            Event::PointerMotion {
+                root_x: 10,
+                root_y: 10,
+                timestamp: 2,
+                mods: Mods::default(),
+                target: Some(t500),
+                is_own_window: false,
+            },
+        ));
+        drop(step(
+            &mut state,
+            &atoms,
+            Event::XdndStatus {
+                target: 500,
+                accepted: true,
+                want_position: true,
+                suppress_rect: None,
+                action: XdndAction::Copy,
+            },
+        ));
+        ReleaseDriver { atoms, state, queue: VecDeque::new(), effects: Vec::new() }
+    };
+
+    // Release directly over target 600 without a prior MotionNotify updates target & waits.
+    let mut moved = make_accepted();
+    moved.queue.push_back(Ok(Some(XEvent::ButtonRelease(ButtonReleaseEvent {
+        detail: 1,
+        root_x: 500,
+        root_y: 400,
+        time: 50,
+        state: KeyButMask::SHIFT,
+        ..ButtonReleaseEvent::default()
+    }))));
+    assert_eq!(drain_pending_events(&mut moved), DrainOutcome::Empty);
+    assert!(moved.effects.iter().any(|e| matches!(e, Effect::SendLeave { target, .. } if target.window == 500)));
+    assert!(moved.effects.iter().any(|e| matches!(e, Effect::SendEnter { target, .. } if target.window == 600)));
+    assert!(moved.effects.iter().any(|e| matches!(
+        e,
+        Effect::SendPosition { target, root_x: 500, root_y: 400, action: XdndAction::Move, .. }
+            if target.window == 600
+    )));
+    assert!(!moved.effects.iter().any(|e| matches!(e, Effect::SendDrop { .. })));
+
+    let ok600 = XEvent::ClientMessage(ClientMessageEvent::new(
+        32,
+        20,
+        STATUS_ATOM,
+        [600, 0b01, pack_position_coords(0, 0), 0, moved.atoms.action_move],
+    ));
+    moved.queue.push_back(Ok(Some(ok600)));
+    assert_eq!(drain_pending_events(&mut moved), DrainOutcome::Empty);
+    assert!(moved.effects.iter().any(|e| matches!(e, Effect::SendDrop { target, .. } if target.window == 600)));
+
+    // Release at the already-accepted (10, 10) coords drops immediately with no extra XdndPosition.
+    let mut same = make_accepted();
+    same.queue.push_back(Ok(Some(XEvent::ButtonRelease(ButtonReleaseEvent {
+        detail: 1,
+        root_x: 10,
+        root_y: 10,
+        time: 60,
+        state: KeyButMask::default(),
+        ..ButtonReleaseEvent::default()
+    }))));
+    assert_eq!(drain_pending_events(&mut same), DrainOutcome::Empty);
+    assert!(!same.effects.iter().any(|e| matches!(e, Effect::SendPosition { .. })));
+    assert!(same.effects.iter().any(|e| matches!(e, Effect::SendDrop { target, .. } if target.window == 500)));
 }

@@ -177,9 +177,17 @@ pub(super) fn drain_pending_events(driver: &mut impl DragDriver) -> DrainOutcome
             }
             Ok(Some(ev)) if !is_relevant_event(&ev) => {}
             Ok(Some(ev)) => {
-                if driver.is_immediate_cancel(&ev) {
+                let motion = if driver.is_immediate_cancel(&ev) {
                     pending_motion = None;
-                } else if let Some(m) = pending_motion.take() {
+                    None
+                } else if let XEvent::ButtonRelease(b) = &ev {
+                    // Supersede buffered motion with the release's exact `(root_x, root_y, time, state)`.
+                    pending_motion = None;
+                    driver.is_dragging().then_some(*b)
+                } else {
+                    pending_motion.take()
+                };
+                if let Some(m) = motion {
                     match driver.on_motion(m) {
                         StepControl::Continue => {}
                         StepControl::Done => return DrainOutcome::Done,

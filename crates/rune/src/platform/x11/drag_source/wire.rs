@@ -320,6 +320,12 @@ impl Worker {
             &mut self.outcome,
             &mut self.needs_flush,
         );
+        if matches!(
+            &self.state,
+            machine::State::Dragging(s) if s.hover.as_ref().is_none_or(|h| !h.waiting_status)
+        ) {
+            self.deadline = None;
+        }
         if !alive {
             self.display_lost = true;
             StepControl::Disconnected
@@ -577,6 +583,7 @@ fn handle_xevent(
 ) -> Result<Vec<Effect>, Disconnected> {
     match ev {
         XEvent::ButtonRelease(b) if b.detail == 1 => {
+            // `drain_pending_events` already forwarded `(b.root_x, b.root_y, b.time, b.state)`.
             Ok(machine::step(state, &setup.atoms, Event::ButtonReleased { timestamp: b.time }))
         }
         XEvent::KeyPress(k) if setup.escape_keycode == Some(k.detail) => {

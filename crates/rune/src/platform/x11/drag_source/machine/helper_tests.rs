@@ -22,10 +22,10 @@ fn hover() -> TargetHover {
     TargetHover {
         target: target(7),
         waiting_status: false,
-        received_status: true,
         accepted: false,
         accepted_action: XdndAction::None,
         last_sent_action: XdndAction::Move,
+        last_sent_pos: (0, 0),
         suppress_rect: None,
         pending_move: None,
     }
@@ -66,6 +66,7 @@ fn try_send_position_drops_only_a_repeat_inside_the_suppression_rect() {
                 timestamp: 31,
                 action: XdndAction::Move,
             },
+            Effect::ScheduleTimeout(STATUS_TIMEOUT),
             Effect::Flush,
         ]
     );
@@ -74,7 +75,7 @@ fn try_send_position_drops_only_a_repeat_inside_the_suppression_rect() {
     out.clear();
     hover.waiting_status = false;
     try_send_position(&mut hover, 2, 50, 50, 32, XdndAction::Copy, &mut out);
-    assert_eq!(out.len(), 2, "a changed action is sent even inside the rect");
+    assert_eq!(out.len(), 3, "a changed action is sent even inside the rect");
     assert_eq!(hover.last_sent_action, XdndAction::Copy);
 }
 

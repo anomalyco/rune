@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use super::icon::icon_window_origin;
-use super::machine::{Effect, Event, State, TargetInfo, step};
+use super::machine::{
+    Effect, Event, STATUS_BEFORE_DROP_TIMEOUT, STATUS_TIMEOUT, State, TargetInfo, step,
+};
 use super::protocol::{
-    XDND_VERSION, XdndAtoms, decode_position_coords, decode_status, encode_position,
+    XDND_VERSION, XdndAction, XdndAtoms, decode_position_coords, decode_status, encode_position,
     pack_position_coords, point_in_rect,
 };
 use crate::Mods;
-use crate::drag_out::DragOperations;
+use crate::drag_out::{DragOperations, DragOutcome};
 
 fn atoms() -> XdndAtoms {
     XdndAtoms {
@@ -179,4 +181,160 @@ fn status_throttles_thousand_hz_burst_and_honors_negative_suppress_rect() {
         e,
         Effect::SendPosition { root_x: -350, root_y: -120, timestamp: 2000, .. }
     )));
+}
+
+fn start_event(drag_id: u64) -> Event {
+    Event::Start {
+        drag_id,
+        origin_window: 10,
+        source_window: 20,
+        timestamp: 1,
+        offered_ops: DragOperations::COPY,
+        within_app: false,
+        offers: vec![(400, Arc::from(b"hi".as_slice()))],
+        max_direct_bytes: 4096,
+    }
+}
+
+fn move_event(root_x: i16, root_y: i16, timestamp: u32, target: TargetInfo) -> Event {
+    Event::PointerMotion {
+        root_x,
+        root_y,
+        timestamp,
+        mods: Mods::default(),
+        target: Some(target),
+        is_own_window: false,
+    }
+}
+
+#[test]
+fn status_timeout_flushes_pending_motion_clears_stale_acceptance_and_allows_target_switch() {
+    let a = atoms();
+    let t1 = TargetInfo { window: 500, proxy: 500, version: XDND_VERSION };
+    let t2 = TargetInfo { window: 600, proxy: 600, version: XDND_VERSION };
+    let mut state = State::Idle;
+    drop(step(&mut state, &a, start_event(1)));
+    drop(step(&mut state, &a, move_event(10, 10, 2, t1)));
+    drop(step(
+        &mut state,
+        &a,
+        Event::XdndStatus {
+            target: 500,
+            accepted: true,
+            want_position: true,
+            suppress_rect: None,
+            action: XdndAction::Copy,
+        },
+    ));
+    let moved = step(&mut state, &a, move_event(20, 20, 3, t1));
+    assert!(moved.contains(&Effect::ScheduleTimeout(STATUS_TIMEOUT)));
+    assert!(!step(&mut state, &a, move_event(30, 30, 4, t1))
+        .iter()
+        .any(|e| matches!(e, Effect::SendPosition { .. })));
+
+    // Timeout while dragging flushes the queued move and re-arms the status deadline.
+    let flushed = step(&mut state, &a, Event::Timeout);
+    assert!(flushed.iter().any(|e| matches!(e, Effect::SendPosition { root_x: 30, root_y: 30, .. })));
+    assert!(flushed.contains(&Effect::ScheduleTimeout(STATUS_TIMEOUT)));
+
+    // A second timeout with no pending move clears waiting_status and stale acceptance.
+    assert!(step(&mut state, &a, Event::Timeout).is_empty());
+    let rel = step(&mut state, &a, Event::ButtonReleased { timestamp: 5 });
+    assert!(!rel.iter().any(|e| matches!(e, Effect::SendDrop { .. })));
+    assert!(rel.contains(&Effect::SendLeave { target: t1, source_window: 20 }));
+    assert!(rel.contains(&Effect::Complete { drag_id: 1, outcome: DragOutcome::NotAccepted }));
+
+    // Moving to a different target switches immediately even while the old target is stuck waiting.
+    drop(step(&mut state, &a, start_event(2)));
+    drop(step(&mut state, &a, move_event(10, 10, 10, t1)));
+    let switched = step(&mut state, &a, move_event(50, 50, 11, t2));
+    assert!(switched.contains(&Effect::SendLeave { target: t1, source_window: 20 }));
+    assert!(switched.iter().any(|e| matches!(e, Effect::SendEnter { target, .. } if *target == t2)));
+    assert!(switched.contains(&Effect::ScheduleTimeout(STATUS_TIMEOUT)));
+}
+
+#[test]
+fn release_while_awaiting_status_never_drops_with_stale_acceptance() {
+    let a = atoms();
+    let t = TargetInfo { window: 500, proxy: 500, version: XDND_VERSION };
+    let mut state = State::Idle;
+    drop(step(&mut state, &a, start_event(1)));
+    drop(step(&mut state, &a, move_event(10, 10, 2, t)));
+    drop(step(
+        &mut state,
+        &a,
+        Event::XdndStatus {
+            target: 500,
+            accepted: true,
+            want_position: true,
+            suppress_rect: None,
+            action: XdndAction::Copy,
+        },
+    ));
+    drop(step(&mut state, &a, move_event(20, 20, 3, t)));
+    drop(step(&mut state, &a, move_event(30, 30, 4, t)));
+
+    // Release while (20, 20) is in-flight and (30, 30) is queued must NOT drop on stale acceptance.
+    let rel = step(&mut state, &a, Event::ButtonReleased { timestamp: 5 });
+    assert!(!rel.iter().any(|e| matches!(e, Effect::SendDrop { .. })));
+    assert!(rel.contains(&Effect::UngrabAndHideIcon));
+    assert!(rel.contains(&Effect::ScheduleTimeout(STATUS_BEFORE_DROP_TIMEOUT)));
+
+    // Status for (20, 20) flushes the queued release position (30, 30) instead of dropping.
+    let mid = step(
+        &mut state,
+        &a,
+        Event::XdndStatus {
+            target: 500,
+            accepted: true,
+            want_position: true,
+            suppress_rect: None,
+            action: XdndAction::Copy,
+        },
+    );
+    assert!(!mid.iter().any(|e| matches!(e, Effect::SendDrop { .. })));
+    assert!(mid.iter().any(|e| matches!(e, Effect::SendPosition { root_x: 30, root_y: 30, .. })));
+    assert!(mid.contains(&Effect::ScheduleTimeout(STATUS_BEFORE_DROP_TIMEOUT)));
+
+    // Final status rejecting (30, 30) cancels without dropping.
+    let end = step(
+        &mut state,
+        &a,
+        Event::XdndStatus {
+            target: 500,
+            accepted: false,
+            want_position: false,
+            suppress_rect: None,
+            action: XdndAction::None,
+        },
+    );
+    assert!(!end.iter().any(|e| matches!(e, Effect::SendDrop { .. })));
+    assert!(end.contains(&Effect::SendLeave { target: t, source_window: 20 }));
+    assert!(end.contains(&Effect::Complete { drag_id: 1, outcome: DragOutcome::NotAccepted }));
+
+    // Fresh suppress_rect covering the queued release position drops immediately on first status.
+    drop(step(&mut state, &a, start_event(2)));
+    drop(step(&mut state, &a, move_event(20, 20, 10, t)));
+    drop(step(&mut state, &a, move_event(30, 30, 11, t)));
+    drop(step(&mut state, &a, Event::ButtonReleased { timestamp: 12 }));
+    let suppressed_drop = step(
+        &mut state,
+        &a,
+        Event::XdndStatus {
+            target: 500,
+            accepted: true,
+            want_position: false,
+            suppress_rect: Some([0, 0, 100, 100]),
+            action: XdndAction::Copy,
+        },
+    );
+    assert!(suppressed_drop.iter().any(|e| matches!(e, Effect::SendDrop { target, .. } if *target == t)));
+
+    // Timeout while awaiting post-release status cancels cleanly.
+    drop(step(&mut state, &a, start_event(3)));
+    drop(step(&mut state, &a, move_event(20, 20, 20, t)));
+    drop(step(&mut state, &a, Event::ButtonReleased { timestamp: 21 }));
+    let to = step(&mut state, &a, Event::Timeout);
+    assert!(to.contains(&Effect::SendLeave { target: t, source_window: 20 }));
+    assert!(to.contains(&Effect::Complete { drag_id: 3, outcome: DragOutcome::Cancelled }));
 }

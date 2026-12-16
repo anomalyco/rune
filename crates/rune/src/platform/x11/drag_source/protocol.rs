@@ -265,8 +265,8 @@ pub(crate) const fn decode_status(data: [u32; 5], atoms: &XdndAtoms) -> XdndStat
     let accepted = (data[1] & 1) != 0;
     let want_position = (data[1] & 2) != 0;
     let (rx, ry) = decode_position_coords(data[2]);
-    let rx = i32::from(rx);
-    let ry = i32::from(ry);
+    let rx = rx as i32;
+    let ry = ry as i32;
     let rw = ((data[3] >> 16) & 0xFFFF) as i32;
     let rh = (data[3] & 0xFFFF) as i32;
     let suppress_rect = if !want_position && rw > 0 && rh > 0 {
