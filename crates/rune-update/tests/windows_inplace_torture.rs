@@ -511,3 +511,61 @@ fn windows_ready_sweep_rejects_dll_only_winner_and_caps_unpinned_with_pinned_rec
 
     std::fs::remove_dir_all(&sandbox).ok();
 }
+
+#[test]
+fn windows_ready_sweep_total_order_retires_incomparable_cross_channel_prereleases() {
+    let sandbox = support::unique_sandbox("win-ready-xchan");
+    let root = sandbox.join("XChanApp");
+    let updates = sandbox.join("updates");
+    std::fs::create_dir_all(&updates).unwrap();
+    let (exe_name, dll_name) = ("xchan-app.exe", "xchan-app.dll");
+    create_thin_bundle(&root, exe_name, dll_name, "0.0.0-dev-500");
+
+    let mut exited = spawn_quiet(probe_bin(), &["--version"]);
+    let dead_pid = exited.id();
+    assert!(exited.wait().expect("reap exited probe").success());
+    assert!(bundle::process_gone(dead_pid));
+
+    // Incomparable cross-channel prerelease tags (`0.0.0-dev-610` older mtime vs `0.0.0-canary-99`
+    // newer mtime) plus an older same-track `0.0.0-dev-600`: total order must keep ONLY ONE
+    // surviving bundle (newest mtime across incomparable tracks) and retire all others.
+    let r_dev_old = beside(&root, &format!("ready-{}-{dead_pid}-1", "7".repeat(64)));
+    let r_dev_new = beside(&root, &format!("ready-{}-{dead_pid}-2", "8".repeat(64)));
+    let r_canary = beside(&root, &format!("ready-{}-{dead_pid}-3", "9".repeat(64)));
+    create_thin_bundle(&r_dev_old, exe_name, dll_name, "0.0.0-dev-600");
+    create_thin_bundle(&r_dev_new, exe_name, dll_name, "0.0.0-dev-610");
+    std::thread::sleep(Duration::from_millis(30));
+    create_thin_bundle(&r_canary, exe_name, dll_name, "0.0.0-canary-99");
+
+    let store = MemoryUpdateStore::default();
+    sweep::sweep(
+        &root,
+        &updates,
+        "0.0.0-dev-500",
+        exe_name,
+        Some(dll_name),
+        &[],
+        Some(&store),
+        None,
+    );
+
+    #[cfg(feature = "win-install")]
+    {
+        let survivors: Vec<_> = [&r_dev_old, &r_dev_new, &r_canary]
+            .into_iter()
+            .filter(|p| p.is_dir())
+            .collect();
+        assert_eq!(
+            survivors.len(),
+            1,
+            "cross-channel incomparable prereleases must cap to 1 survivor, got: {survivors:?}"
+        );
+        assert!(
+            r_canary.is_dir(),
+            "newest mtime cross-channel candidate (0.0.0-canary-99) must win tie-break"
+        );
+        assert!(!r_dev_old.exists() && !r_dev_new.exists());
+    }
+
+    std::fs::remove_dir_all(&sandbox).ok();
+}

@@ -37,6 +37,10 @@ use super::{RESTORE_TRIES, check, is_transient_restore_err, retry_transient, wid
 /// `FaultSite::Custom` key injecting a failure or hard crash mid-`populate_dir` before placing the
 /// final executable (`exe_name`).
 pub const FAULT_WIN_INPLACE_MID_POPULATE: &str = "win_inplace_mid_populate";
+/// Marker file written inside `old_dir` immediately after Phase 1 (`evacuate_dir`) completes and
+/// removed before rollback begins mutating `old_dir`, allowing crash recovery to distinguish a
+/// complete Phase-2 backup from a partial Phase-1 evacuation or interrupted rollback.
+pub const EVACUATION_COMPLETE_MARKER: &str = ".rune-evacuation-complete";
 
 static INPLACE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -161,6 +165,7 @@ fn collect_ordered_entries(
     second: Option<&str>,
     second_last: Option<&str>,
     last: Option<&str>,
+    skip_evac_marker: bool,
 ) -> Result<Vec<(OsString, PathBuf, bool)>, PublishError> {
     let mut head1 = Vec::new();
     let mut head2 = Vec::new();
@@ -172,6 +177,13 @@ fn collect_ordered_entries(
     for entry in iter {
         let entry = entry.map_err(|e| PublishError::new(phase, dir, e))?;
         let name = entry.file_name();
+        if skip_evac_marker
+            && name
+                .to_string_lossy()
+                .eq_ignore_ascii_case(EVACUATION_COMPLETE_MARKER)
+        {
+            continue;
+        }
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|e| PublishError::new(phase, &path, e))?;
         if is_reparse(&meta) {
@@ -224,7 +236,15 @@ fn evacuate_dir(
     companion_dll: Option<&str>,
     evac: &mut Vec<EvacEntry>,
 ) -> Result<(), PublishError> {
-    let entries = collect_ordered_entries(src_dir, "evacuate", exe_name, companion_dll, None, None)?;
+    let entries = collect_ordered_entries(
+        src_dir,
+        "evacuate",
+        exe_name,
+        companion_dll,
+        None,
+        None,
+        false,
+    )?;
     for (name, src_path, is_dir) in entries {
         let dst_path = dst_dir.join(&name);
         match fs::rename(&src_path, &dst_path) {
@@ -317,8 +337,16 @@ fn populate_dir(
     is_root_level: bool,
     journal: &mut Vec<JournalEntry>,
 ) -> Result<(), PopulateAbort> {
-    let entries = collect_ordered_entries(src_dir, "populate", None, None, companion_dll, exe_name)
-        .map_err(PopulateAbort::Rollback)?;
+    let entries = collect_ordered_entries(
+        src_dir,
+        "populate",
+        None,
+        None,
+        companion_dll,
+        exe_name,
+        is_root_level,
+    )
+    .map_err(PopulateAbort::Rollback)?;
     let total = entries.len();
     for (idx, (name, src_path, is_dir)) in entries.into_iter().enumerate() {
         let dst_path = dst_dir.join(&name);
@@ -614,6 +642,23 @@ pub fn publish_inplace(
         };
     }
 
+    // Mark Phase 1 (`evacuate_dir`) complete inside `old_dir` BEFORE Phase 2 (`populate_dir`)
+    // begins, so crash recovery knows `old_dir` holds a 100% complete backup of the prior bundle.
+    let evac_marker = old_dir.join(EVACUATION_COMPLETE_MARKER);
+    if let Err(e) = File::create(&evac_marker) {
+        let err = PublishError::new("evacuate", &evac_marker, e);
+        if copied_receipt {
+            fs::remove_file(staged.join("install.json")).ok();
+        }
+        return match unwind_evac(evac, root, old_dir, exe_name, false) {
+            Ok(()) => Err((err, PublishFailure::Restored)),
+            Err(rb) => Err((
+                append_rollback_detail(err, &rb, old_dir),
+                PublishFailure::Unrestored,
+            )),
+        };
+    }
+
     // Step 2: populate `root` from `staged` (`companion_dll` second-to-last, `exe_name` LAST).
     let mut journal = Vec::new();
     match populate_dir(staged, root, exe_name, companion_dll, true, &mut journal) {
@@ -629,6 +674,9 @@ pub fn publish_inplace(
             if copied_receipt {
                 fs::remove_file(staged.join("install.json")).ok();
             }
+            // Clear the marker before mutating `old_dir` so an interrupted rollback is repaired via
+            // non-destructive merge rather than discarding already-restored v1 siblings in `root`.
+            fs::remove_file(&evac_marker).ok();
             let evac_rb = unwind_evac(evac, root, old_dir, exe_name, pop_rb.is_err());
             match (pop_rb, evac_rb) {
                 (Ok(()), Ok(())) => Err((err, PublishFailure::Restored)),

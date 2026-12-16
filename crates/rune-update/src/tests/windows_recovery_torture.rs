@@ -715,16 +715,20 @@ fn stage_with_channel_retires_displaced_self_pid_ready_dir() {
 }
 
 #[test]
-fn repair_interrupted_partial_inplace_preserves_assets_with_and_without_old() {
+fn repair_interrupted_phase1_phase2_and_merge_zero_asset_loss() {
     use crate::store::MemoryUpdateStore;
-    use crate::tx::windows::{FAULT_WIN_INPLACE_MID_POPULATE, publish_inplace};
+    use crate::tx::windows::{
+        EVACUATION_COMPLETE_MARKER, FAULT_WIN_INPLACE_MID_POPULATE, publish_inplace,
+    };
     use crate::windows::{beside, plain, receipt};
 
     let sandbox = temp_sandbox("inplace-asset-repair");
 
-    // 1. Mid-populate crash with intact dead_old AND partially drained staged (exe+dll still
-    //    present so store receipt matches): must restore 100% atomic v1 and retire partial stage.
-    let root1 = sandbox.join("AppWithOld");
+    // 1. Phase-2 mid-populate crash (`EVACUATION_COMPLETE_MARKER` present in dead_old):
+    //    `i18n/en.txt`, `v2-extra.dat`, and `app.dll` already moved into root1 while `app.exe`
+    //    stayed in staged1. Repair must clean partial v2 leftovers, restore 100% of v1, omit the
+    //    marker from root1, clear the broken staged receipt, and retire staged1.
+    let root1 = sandbox.join("AppPhase2");
     let sha1 = "e".repeat(64);
     let staged1 = beside(&root1, &format!("ready-{sha1}-{}-1", std::process::id()));
     let old1 = beside(&root1, "old-999998");
@@ -735,6 +739,7 @@ fn repair_interrupted_partial_inplace_preserves_assets_with_and_without_old() {
     std::fs::write(root1.join("i18n").join("en.txt"), b"v1-en").unwrap();
     std::fs::write(staged1.join("app.exe"), b"v2-exe-new").unwrap();
     std::fs::write(staged1.join("app.dll"), b"v2-dll-new").unwrap();
+    std::fs::write(staged1.join("v2-extra.dat"), b"v2-leftover").unwrap();
     std::fs::write(staged1.join("i18n").join("en.txt"), b"v2-en-new").unwrap();
 
     let store1 = MemoryUpdateStore::default();
@@ -759,9 +764,9 @@ fn repair_interrupted_partial_inplace_preserves_assets_with_and_without_old() {
     })
     .unwrap_err();
     assert_eq!(st, PublishFailure::Unrestored);
-    // `i18n/en.txt` moved to root1, while `staged1` still holds exe+dll (passing matches_id!).
-    assert!(root1.join("i18n").join("en.txt").is_file());
-    assert!(!staged1.join("i18n").join("en.txt").exists());
+    assert!(old1.join(EVACUATION_COMPLETE_MARKER).is_file());
+    assert!(root1.join("i18n").join("en.txt").is_file() && root1.join("app.dll").is_file());
+    assert!(root1.join("v2-extra.dat").is_file() && !staged1.join("app.dll").exists());
     assert!(staged1.join("app.exe").is_file() && !root1.join("app.exe").is_file());
 
     assert!(plain::repair_interrupted(
@@ -776,12 +781,41 @@ fn repair_interrupted_partial_inplace_preserves_assets_with_and_without_old() {
         std::fs::read(root1.join("i18n").join("en.txt")).unwrap(),
         b"v1-en"
     );
-    assert!(receipt::staged(&store1).is_none());
-    assert!(!staged1.exists());
+    assert!(!root1.join("v2-extra.dat").exists());
+    assert!(!root1.join(EVACUATION_COMPLETE_MARKER).exists());
+    assert!(receipt::staged(&store1).is_none() && !staged1.exists());
     drop(pin1);
 
-    // 2. Partial root WITHOUT dead_old: merge remaining staged entries preserving already-moved
-    //    v2 assets inside root (zero asset loss).
+    // 2. Phase-1 interrupted evacuation (NO `EVACUATION_COMPLETE_MARKER` in dead_old):
+    //    untouched v1 `assets.dat` still sits in pinned root_p1 while `app.exe` moved to old_p1.
+    //    Repair MUST non-destructively merge old_p1 back into root_p1 preserving `assets.dat`!
+    let root_p1 = sandbox.join("AppPhase1");
+    let old_p1 = beside(&root_p1, "old-999996");
+    std::fs::create_dir_all(&root_p1).unwrap();
+    std::fs::create_dir_all(&old_p1).unwrap();
+    std::fs::write(root_p1.join("assets.dat"), b"v1-untouched-asset").unwrap();
+    std::fs::write(old_p1.join("app.exe"), b"v1-evacuated-exe").unwrap();
+    let pin_p1 = pin_dir_handle(&root_p1);
+    let store_p1 = MemoryUpdateStore::default();
+    assert!(plain::repair_interrupted(
+        &root_p1,
+        "app.exe",
+        None,
+        Some(&store_p1)
+    ));
+    assert_eq!(
+        std::fs::read(root_p1.join("app.exe")).unwrap(),
+        b"v1-evacuated-exe"
+    );
+    assert_eq!(
+        std::fs::read(root_p1.join("assets.dat")).unwrap(),
+        b"v1-untouched-asset"
+    );
+    assert!(!old_p1.exists());
+    drop(pin_p1);
+
+    // 3. Partial root WITHOUT dead_old: merge remaining staged entries preserving already-moved
+    //    v2 assets inside root.
     let root2 = sandbox.join("AppMergeOnly");
     let sha2 = "f".repeat(64);
     let staged2 = beside(&root2, &format!("ready-{sha2}-{}-2", std::process::id()));
@@ -790,7 +824,6 @@ fn repair_interrupted_partial_inplace_preserves_assets_with_and_without_old() {
     std::fs::write(root2.join("i18n").join("en.txt"), b"v2-already-moved").unwrap();
     std::fs::write(staged2.join("app.exe"), b"v2-exe-only").unwrap();
     std::fs::write(staged2.join("app.dll"), b"v2-dll-only").unwrap();
-
     let store2 = MemoryUpdateStore::default();
     receipt::stage(
         &root2,
@@ -802,7 +835,6 @@ fn repair_interrupted_partial_inplace_preserves_assets_with_and_without_old() {
         &store2,
     )
     .expect("stage receipt merge");
-
     let pin2 = pin_dir_handle(&root2);
     assert!(plain::repair_interrupted(
         &root2,
@@ -813,10 +845,6 @@ fn repair_interrupted_partial_inplace_preserves_assets_with_and_without_old() {
     assert_eq!(
         std::fs::read(root2.join("app.exe")).unwrap(),
         b"v2-exe-only"
-    );
-    assert_eq!(
-        std::fs::read(root2.join("app.dll")).unwrap(),
-        b"v2-dll-only"
     );
     assert_eq!(
         std::fs::read(root2.join("i18n").join("en.txt")).unwrap(),

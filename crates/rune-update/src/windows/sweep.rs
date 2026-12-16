@@ -228,18 +228,24 @@ pub fn sweep(
             .and_then(parse_pid_prefix)
             .is_some_and(|pid| pid != self_pid && bundle::process_gone(pid));
         #[cfg(feature = "win-install")]
-        let is_pinned = pinned_ready
+        let is_kept = pinned_ready
             .as_ref()
-            .is_some_and(|(n, _)| n.eq_ignore_ascii_case(entry_name));
+            .is_some_and(|(n, _)| n.eq_ignore_ascii_case(entry_name))
+            || best_unpinned
+                .as_ref()
+                .is_some_and(|(n, _)| n.eq_ignore_ascii_case(entry_name));
         #[cfg(feature = "win-install")]
         let retire_ready = root_intact
             && !swap_in_progress
             && !helper_running
-            && !is_pinned
+            && !is_kept
             && ((entry_name.eq_ignore_ascii_case(&legacy_staged)
                 && crate::win_install::should_retire_legacy_staged(entry_name, path, &ctx))
                 || strip_prefix_ci(entry_name, &ready_prefix).is_some_and(|rest| {
                     crate::win_install::should_retire_ready(entry_name, path, rest, &ctx)
+                        || crate::win_install::is_retirable_dead_pid_ready(
+                            path, rest, exe_name, self_pid,
+                        )
                 }));
         #[cfg(not(feature = "win-install"))]
         let retire_ready = false;
@@ -326,13 +332,20 @@ pub fn sweep_post_apply(
     let mut swept = 0usize;
     for (entry_name, path) in &entries {
         #[cfg(feature = "win-install")]
-        let is_pinned = pinned_ready
+        let is_kept = pinned_ready
             .as_ref()
-            .is_some_and(|(n, _)| n.eq_ignore_ascii_case(entry_name));
+            .is_some_and(|(n, _)| n.eq_ignore_ascii_case(entry_name))
+            || best_unpinned
+                .as_ref()
+                .is_some_and(|(n, _)| n.eq_ignore_ascii_case(entry_name));
         let retire_it = if let Some(rest) = strip_prefix_ci(entry_name, &ready_prefix) {
             #[cfg(feature = "win-install")]
             {
-                !is_pinned && crate::win_install::should_retire_ready(entry_name, path, rest, &ctx)
+                !is_kept
+                    && (crate::win_install::should_retire_ready(entry_name, path, rest, &ctx)
+                        || crate::win_install::is_retirable_dead_pid_ready(
+                            path, rest, exe_name, self_pid,
+                        ))
             }
             #[cfg(not(feature = "win-install"))]
             {
@@ -354,7 +367,7 @@ pub fn sweep_post_apply(
         } else if entry_name.eq_ignore_ascii_case(&legacy_staged) {
             #[cfg(feature = "win-install")]
             {
-                !is_pinned && crate::win_install::should_retire_legacy_staged(entry_name, path, &ctx)
+                !is_kept && crate::win_install::should_retire_legacy_staged(entry_name, path, &ctx)
             }
             #[cfg(not(feature = "win-install"))]
             {

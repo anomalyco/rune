@@ -426,13 +426,38 @@ pub fn should_retire_ready(
     version_superseded_in_ctx(&cand_ver, ctx)
 }
 
-/// Selects the single highest comparable `bundle_version` dead-PID (or `self_pid`) `.ready-*`
-/// candidate with a regular non-reparse `exe` file that is strictly newer than `running_version`
-/// (and newer than `pinned` when supplied), tie-breaking by newest mtime then lexicographically
-/// greatest directory name.
-///
-/// Used by sweep to bound unpinned dead-PID `.ready-*` retention to at most one valid candidate
-/// both when no receipt is pinned and when an older receipt is pinned.
+/// Returns `true` when a non-pinned, non-winning `.<folder>.ready-<rest>` directory is owned by
+/// `self_pid` or an exited PID, is a regular non-reparse directory whose `.lock` is free, and has
+/// no reparse point at `<exe>`, so sweep can unconditionally retire all surplus dead-PID `.ready-*`
+/// bundles (including cross-channel incomparable prerelease builds).
+pub fn is_retirable_dead_pid_ready(path: &Path, rest: &str, exe: &str, self_pid: u32) -> bool {
+    let ReadyOwner::Pid { pid } = parse_ready_owner(rest) else {
+        return false;
+    };
+    if pid != self_pid && !process_gone(pid) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() || !dir_lock_free(path) {
+        return false;
+    }
+    match std::fs::symlink_metadata(path.join(exe)) {
+        Ok(m) if is_reparse_or_symlink(&m) => false,
+        Ok(_) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Selects the single winning unpinned dead-PID (or `self_pid`) `.ready-*` candidate with a
+/// regular non-reparse `exe` file that is not superseded by `running_version` (or `pinned` when
+/// supplied) under a strict, order-independent total ordering:
+/// 1. Within each `(core, prerelease_tag)` track, pick the highest `(pre_num, mtime, name)`.
+/// 2. Across tracks (including incomparable cross-channel prerelease tags), pick the highest
+///    `(has_semver, core, is_stable, mtime, name)` so cross-channel ties break deterministically by
+///    newest mtime then directory name.
 #[allow(clippy::too_many_arguments)]
 pub fn pick_highest_ready_candidate(
     entries: &[(String, PathBuf)],
@@ -443,9 +468,14 @@ pub fn pick_highest_ready_candidate(
     self_pid: u32,
     pinned: Option<(&str, &str)>,
 ) -> Option<(String, String)> {
-    type CandidateRank = ([u32; 3], bool, String, u64, std::time::SystemTime, String);
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    let mut best: Option<(CandidateRank, String, String)> = None;
+    type TrackKey = (bool, [u32; 3], Option<String>);
+    type TrackVal = (u64, SystemTime, String, String);
+    type CrossKey = (bool, [u32; 3], bool, SystemTime, String);
+
+    let mut by_track: BTreeMap<TrackKey, TrackVal> = BTreeMap::new();
     for (entry_name, path) in entries {
         if pinned.is_some_and(|(pin_name, _)| pin_name.eq_ignore_ascii_case(entry_name)) {
             continue;
@@ -481,17 +511,32 @@ pub fn pick_highest_ready_candidate(
         {
             continue;
         }
-        let Some((core, pre)) = parse_comparable_version(&ver) else {
-            continue;
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        let (track, pre_num): (TrackKey, u64) = match parse_comparable_version(&ver) {
+            Some((core, None)) => ((true, core, None), 0),
+            Some((core, Some((tag, num)))) => ((true, core, Some(tag.to_ascii_lowercase())), num),
+            None => ((false, [0, 0, 0], None), 0),
         };
-        let (is_stable, pre_tag, pre_num) = match pre {
-            None => (true, String::new(), 0),
-            Some((tag, num)) => (false, tag.to_ascii_lowercase(), num),
-        };
-        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        let rank: CandidateRank = (core, is_stable, pre_tag, pre_num, mtime, entry_name.clone());
+        let cand: TrackVal = (pre_num, mtime, entry_name.clone(), ver);
+        match by_track.entry(track) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                let cur = occ.get_mut();
+                if (cand.0, cand.1, &cand.2) > (cur.0, cur.1, &cur.2) {
+                    *cur = cand;
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(cand);
+            }
+        }
+    }
+
+    let mut best: Option<(CrossKey, String, String)> = None;
+    for ((has_semver, core, pre_tag), (_, mtime, name, ver)) in by_track {
+        let is_stable = has_semver && pre_tag.is_none();
+        let rank: CrossKey = (has_semver, core, is_stable, mtime, name.clone());
         if best.as_ref().is_none_or(|(b_rank, _, _)| rank > *b_rank) {
-            best = Some((rank, entry_name.clone(), ver));
+            best = Some((rank, name, ver));
         }
     }
     best.map(|(_, name, ver)| (name, ver))

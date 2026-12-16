@@ -234,6 +234,7 @@ pub(super) fn rollback_published(
         };
         match res {
             Ok(()) => {
+                std::fs::remove_file(root.join(plain::EVACUATION_COMPLETE_MARKER)).ok();
                 if discard.exists() {
                     match plain::retire_retrying(&discard, Some(exe_name)) {
                         Ok(_) => log.line("retired crashed replacement bundle"),

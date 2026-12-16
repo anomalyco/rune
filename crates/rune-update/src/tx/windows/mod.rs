@@ -48,8 +48,8 @@ use crate::model::UpdateError;
 
 pub use diag::{format_publish_error, win32_error_symbol};
 pub use inplace::{
-    FAULT_WIN_INPLACE_MID_POPULATE, PublishError, is_dir_hold_error, merge_into_dir,
-    publish_inplace,
+    EVACUATION_COMPLETE_MARKER, FAULT_WIN_INPLACE_MID_POPULATE, PublishError, is_dir_hold_error,
+    merge_into_dir, publish_inplace,
 };
 pub use unlink::{
     clear_readonly, handle_attrs, mark_delete, open_node, open_plain, remove_file_safe, unlink_node,

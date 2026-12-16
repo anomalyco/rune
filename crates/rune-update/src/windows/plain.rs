@@ -12,8 +12,8 @@ use std::sync::atomic::Ordering;
 use crate::handoff::windows::{PublishFailure, RepairAction, repair_plan};
 use crate::store::UpdateStore;
 pub use crate::tx::windows::{
-    FAULT_SWAP_THREE_STEP_PLACE_NEW, FAULT_WIN_INPLACE_MID_POPULATE, PublishError,
-    is_dir_hold_error, merge_into_dir, os_has_txf_driver, publish_inplace,
+    EVACUATION_COMPLETE_MARKER, FAULT_SWAP_THREE_STEP_PLACE_NEW, FAULT_WIN_INPLACE_MID_POPULATE,
+    PublishError, is_dir_hold_error, merge_into_dir, os_has_txf_driver, publish_inplace,
     publish_plain_with_status as publish_plain, retire_dir_retrying, unlink_node,
 };
 
@@ -125,6 +125,43 @@ pub fn retire_retrying(old: &Path, guard_exe: Option<&str>) -> io::Result<Mode> 
     retire_dir_retrying(old, guard_exe)
 }
 
+fn retire_interrupted_stage(
+    root: &Path,
+    restored_old: &Path,
+    exe_name: &str,
+    store: Option<&dyn UpdateStore>,
+) {
+    let staged_dir = store
+        .and_then(receipt::staged)
+        .map(|st| st.staged_path(root))
+        .or_else(|| {
+            #[cfg(feature = "win-install")]
+            {
+                let disk = crate::win_install::read_stage_receipt(root)?;
+                Some(root.parent()?.join(disk.dir))
+            }
+            #[cfg(not(feature = "win-install"))]
+            {
+                None
+            }
+        });
+    let Some(dir) = staged_dir else {
+        return;
+    };
+    if dir == restored_old || dir == root {
+        return;
+    }
+    if let Some(stage_name) = dir.file_name().and_then(|n| n.to_str()) {
+        if let Some(store) = store {
+            receipt::clear_stage_if_dir(root, store, stage_name);
+        } else {
+            #[cfg(feature = "win-install")]
+            crate::win_install::clear_stage_receipt(root, Some(stage_name));
+        }
+    }
+    retire_retrying(&dir, Some(exe_name)).ok();
+}
+
 fn place_bundle_into_root(
     src: &Path,
     root: &Path,
@@ -207,34 +244,35 @@ pub fn repair_interrupted(
     });
 
     // When `root` still exists as a directory without `exe_name`, an `InPlace` swap was
-    // interrupted mid-flight: a partially drained `staged` dir still contains `exe`+`dll` (placed
-    // last) so evacuating `root` to promote `staged` would discard already-moved v2 assets!
-    // Always restore an intact `dead_old` first (100% atomic v1), clearing/retiring the partially
-    // drained stage so it can never be promoted later. Only promote `staged` via in-place merge
-    // (preserving any already-moved v2 files in `root`) when no intact `dead_old` is present.
+    // interrupted mid-flight:
+    // - If `dead_old` contains `EVACUATION_COMPLETE_MARKER` (Phase 2 crash), `dead_old` is a 100%
+    //   complete backup of v1 while `root` holds only partial v2 leftovers -> clean partial v2
+    //   entries and restore `dead_old` (`exe_name` last), then clear/retire any broken stage.
+    // - If `dead_old` lacks `EVACUATION_COMPLETE_MARKER` (Phase 1 evacuation or rollback crash),
+    //   untouched v1 siblings still sit in `root` -> non-destructively merge `dead_old` back into
+    //   `root` (`exe_name` last) preserving every non-colliding v1 file already in `root`.
+    // - Only if no intact `dead_old` exists, merge remaining `verified_stage` entries into `root`.
     if root.is_dir() {
-        if let Some(old) = dead_old
-            && place_bundle_into_root(&old, root, exe_name, companion_dll)
-        {
-            if let Some((staged_dir, _)) = verified_stage
-                && staged_dir != old
-            {
-                if let Some(stage_name) = staged_dir.file_name().and_then(|n| n.to_str()) {
-                    if let Some(store) = store {
-                        receipt::clear_stage_if_dir(root, store, stage_name);
-                    } else {
-                        #[cfg(feature = "win-install")]
-                        crate::win_install::clear_stage_receipt(root, Some(stage_name));
-                    }
+        if let Some(old) = dead_old {
+            let evac_complete = old.join(EVACUATION_COMPLETE_MARKER).is_file();
+            let restored = if evac_complete {
+                place_bundle_into_root(&old, root, exe_name, companion_dll)
+            } else {
+                merge_into_dir(&old, root, Some(exe_name), companion_dll).is_ok()
+                    && root.join(exe_name).is_file()
+            };
+            if restored {
+                std::fs::remove_file(root.join(EVACUATION_COMPLETE_MARKER)).ok();
+                if evac_complete {
+                    retire_interrupted_stage(root, &old, exe_name, store);
                 }
-                retire_retrying(&staged_dir, Some(exe_name)).ok();
+                super::log(&format!(
+                    "updater: restored {} from {}",
+                    root.display(),
+                    old.display()
+                ));
+                return true;
             }
-            super::log(&format!(
-                "updater: restored {} from {}",
-                root.display(),
-                old.display()
-            ));
-            return true;
         }
         if let Some((staged_dir, version)) = verified_stage
             && merge_into_dir(&staged_dir, root, Some(exe_name), companion_dll).is_ok()
