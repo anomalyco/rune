@@ -616,7 +616,8 @@ impl<T: PartialEq> Track<T> {
                 return TrackActivity::Static;
             };
             let t_hi = k_hi.time as f64;
-            if (t - t_hi).abs() <= f32_time_eps(t_hi) {
+            let eps = f32_time_eps(t_hi);
+            if t_hi <= t + eps && t <= t_hi + eps {
                 if t_hi <= 0.0 || t <= 0.0 {
                     return TrackActivity::Static;
                 }

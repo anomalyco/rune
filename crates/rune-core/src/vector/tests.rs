@@ -458,6 +458,28 @@ fn reverse_activity_handles_same_timestamp_step_pairs_and_group_time_ranges() {
     assert_eq!(hold_dup.activity_at(0.5, false), TrackActivity::Changing);
     assert_eq!(hold_dup.activity_at(0.25, false), TrackActivity::Static);
 
+    // Trailing Hold and step jumps at `0.5` stay Changing at `0.499_999_9`, where
+    // `t + 1e-7 >= 0.5` selects the final key while `(t - 0.5).abs()` exceeds `1e-7`.
+    let edge = 0.499_999_9_f64;
+    let trailing_hold = Track::try_from_keys([
+        TrackKey::with_easing(0.0, 0.0_f32, TrackEasing::Hold),
+        TrackKey::new(0.5, 1.0),
+    ])
+    .expect("valid trailing hold keys");
+    assert!(approx(trailing_hold.sample(edge), 1.0, 1e-6));
+    assert_eq!(trailing_hold.activity_at(edge, false), TrackActivity::Changing);
+    assert_eq!(trailing_hold.activity_at(edge.next_down(), false), TrackActivity::Static);
+
+    let trailing_step = Track::try_from_keys([
+        TrackKey::new(0.0, 0.0_f32),
+        TrackKey::new(0.5, 0.0),
+        TrackKey::new(0.5, 1.0),
+    ])
+    .expect("valid trailing step keys");
+    assert!(approx(trailing_step.sample(edge), 1.0, 1e-6));
+    assert_eq!(trailing_step.activity_at(edge, false), TrackActivity::Changing);
+    assert_eq!(hold_dup.activity_at(edge, false), TrackActivity::Changing);
+
     let step_scene = VectorScene::new(20.0, 20.0).shape(
         VectorShape::rect([0.0, 0.0, 10.0, 10.0])
             .fill_color(Color::WHITE)
