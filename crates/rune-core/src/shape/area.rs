@@ -99,9 +99,31 @@ impl Area {
         }
         let clean_radii = radii.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
         let pts = rounded_rect_points(rect, clean_radii);
-        if pts.len() < 3 {
+        Self::from_rounded_rect_points(rect, clean_radii, pts, rule)
+    }
+
+    /// Builds a pre-triangulated rounded rectangle from pre-flattened `pts` (produced by
+    /// `rounded_rect_points(rect, radii)`), skipping duplicate flattening and compound
+    /// intersection checks while preserving the exact rectangle for axis-aligned positive SDF fast
+    /// paths.
+    #[cfg(any(feature = "json", test))]
+    pub(crate) fn from_rounded_rect_points(
+        rect: [f32; 4],
+        radii: [f32; 4],
+        pts: Vec<[f32; 2]>,
+        rule: FillRule,
+    ) -> Area {
+        let [x, y, w, h] = rect;
+        if !(w > 0.0
+            && h > 0.0
+            && rect.iter().all(|v| v.is_finite())
+            && (x + w).is_finite()
+            && (y + h).is_finite())
+            || pts.len() < 3
+        {
             return Self::empty(rule);
         }
+        let clean_radii = radii.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
         let tris = triangulate(&pts);
         if tris.is_empty() {
             return Self::empty(rule);

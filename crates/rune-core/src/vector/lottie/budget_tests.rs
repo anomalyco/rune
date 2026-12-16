@@ -399,3 +399,106 @@ fn static_ellipse_and_repeater_enforce_vertex_budget_and_dedup_estimated_bytes()
     );
     assert!(repeated.estimated_bytes() < many_distinct.estimated_bytes());
 }
+
+#[test]
+fn guards_animated_polystars_reversed_ellipse_trims_and_bowtie_vertex_budget() {
+    let wrap = |it: &str| {
+        format!(
+            r#"{{"w":120,"h":120,"fr":30,"ip":0,"op":30,"layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[{{"ty":"gr","it":[{it}]}}]}}]}}"#
+        )
+    };
+    let fl = r#"{"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}"#;
+
+    // 1. Only polystars with all geometry tracks constant cache to `Area`.
+    let static_sr = wrap(&format!(
+        r#"{{"ty":"sr","sy":1,"pt":{{"a":0,"k":5}},"p":{{"a":0,"k":[0,0]}},"r":{{"a":0,"k":0}},"or":{{"a":0,"k":20}},"ir":{{"a":0,"k":10}},"os":{{"a":0,"k":0}},"is":{{"a":0,"k":0}}}},{fl}"#
+    ));
+    let static_anim = LottieAnimation::from_json_str(&static_sr).expect("static polystar parses");
+    let mut shapes = Vec::new();
+    collect_shapes(static_anim.scene().nodes(), &mut shapes);
+    assert!(matches!(shapes.as_slice(), [s] if matches!(s.geometry, VectorGeometry::Area(_))));
+
+    let anim_scalar = r#"{"a":1,"k":[{"t":0,"s":[5]},{"t":30,"s":[15]}]}"#;
+    let anim_vec2 = r#"{"a":1,"k":[{"t":0,"s":[0,0]},{"t":30,"s":[20,10]}]}"#;
+    for (field, val) in [
+        ("pt", anim_scalar),
+        ("or", anim_scalar),
+        ("ir", anim_scalar),
+        ("os", anim_scalar),
+        ("is", anim_scalar),
+        ("r", anim_scalar),
+        ("p", anim_vec2),
+    ] {
+        let pt = if field == "pt" { val } else { r#"{"a":0,"k":5}"# };
+        let or = if field == "or" { val } else { r#"{"a":0,"k":20}"# };
+        let ir = if field == "ir" { val } else { r#"{"a":0,"k":10}"# };
+        let os = if field == "os" { val } else { r#"{"a":0,"k":0}"# };
+        let is = if field == "is" { val } else { r#"{"a":0,"k":0}"# };
+        let r = if field == "r" { val } else { r#"{"a":0,"k":0}"# };
+        let p = if field == "p" { val } else { r#"{"a":0,"k":[0,0]}"# };
+        let json = wrap(&format!(
+            r#"{{"ty":"sr","sy":1,"pt":{pt},"p":{p},"r":{r},"or":{or},"ir":{ir},"os":{os},"is":{is}}},{fl}"#
+        ));
+        let anim = LottieAnimation::from_json_str(&json).expect("animated polystar parses");
+        let mut out = Vec::new();
+        collect_shapes(anim.scene().nodes(), &mut out);
+        assert!(
+            matches!(out.as_slice(), [s] if matches!(s.geometry, VectorGeometry::Path(_))),
+            "polystar with animated `{field}` must stay VectorGeometry::Path"
+        );
+    }
+
+    // 2. Static ellipse with `d: 3` reverses winding so trim 0..25% sweeps CCW (left half).
+    let stroke_xs = |dir: i32| -> (f32, f32) {
+        let json = wrap(&format!(
+            r#"{{"ty":"el","d":{dir},"p":{{"a":0,"k":[50,50]}},"s":{{"a":0,"k":[40,40]}}}},{{"ty":"st","c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}},"w":{{"a":0,"k":2}}}},{{"ty":"tm","s":{{"a":0,"k":0}},"e":{{"a":0,"k":25}},"o":{{"a":0,"k":0}}}}"#
+        ));
+        let sampled = LottieAnimation::from_json_str(&json)
+            .expect("trimmed ellipse parses")
+            .sample_shape(0.0);
+        let pts: Vec<[f32; 2]> = sampled
+            .ops
+            .into_iter()
+            .flat_map(|op| match op {
+                Op::Stroke { points, .. } => points,
+                Op::StrokeStyled(s) => s.points,
+                _ => Vec::new(),
+            })
+            .collect();
+        assert!(pts.len() >= 2, "expected trimmed ellipse stroke for d={dir}");
+        (
+            pts.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min),
+            pts.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max),
+        )
+    };
+    let (cw_min, cw_max) = stroke_xs(1);
+    let (ccw_min, ccw_max) = stroke_xs(3);
+    assert!(cw_min >= 49.5 && cw_max > 65.0, "expected CW trim on right, got ({cw_min}, {cw_max})");
+    assert!(
+        ccw_min < 35.0 && ccw_max <= 50.5,
+        "expected CCW trim on left, got ({ccw_min}, {ccw_max})"
+    );
+
+    // 3. Self-intersecting 4-vertex bowtie charges its extra 5th mesh vertex against the budget.
+    let limit_4 = LottieLimits { max_total_vertices: 4, ..LottieLimits::default() };
+    let limit_5 = LottieLimits { max_total_vertices: 5, ..LottieLimits::default() };
+    let open_quad = wrap(&format!(
+        r#"{{"ty":"sh","ks":{{"a":0,"k":{{"c":false,"v":[[0,0],[10,0],[10,10],[0,10]],"i":[],"o":[]}}}}}},{fl}"#
+    ));
+    assert!(LottieAnimation::from_json_str_with_limits(&open_quad, &limit_4).is_ok());
+
+    for closed in [false, true] {
+        let bowtie = wrap(&format!(
+            r#"{{"ty":"sh","ks":{{"a":0,"k":{{"c":{closed},"v":[[0,0],[10,10],[10,0],[0,10]],"i":[],"o":[]}}}}}},{fl}"#
+        ));
+        let parsed = LottieAnimation::from_json_str_with_limits(&bowtie, &limit_5)
+            .expect("bowtie fits in 5-vertex budget");
+        let area = first_area(&parsed);
+        assert_eq!(area.triangles().0.len(), 5);
+        assert_eq!(area.vertex_count(), 5);
+        assert!(matches!(
+            LottieAnimation::from_json_str_with_limits(&bowtie, &limit_4),
+            Err(LottieError::VertexLimitExceeded { max: 4 })
+        ));
+    }
+}
