@@ -1,7 +1,7 @@
 use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col};
 
 use super::{FindBar, FindBarAppearance};
-use crate::{ButtonSkin, ButtonVariant, IconButton, IconButtonVariant, Kit};
+use crate::{ButtonSkin, ButtonVariant, ControlSize, FindBarStatusPlacement, IconButton, IconButtonVariant, Kit};
 
 fn find_key<'a>(els: &'a [rune::runtime::ElementInfo], key: &str) -> &'a rune::runtime::ElementInfo {
     els.iter()
@@ -13,6 +13,32 @@ fn find_path<'a>(els: &'a [rune::runtime::ElementInfo], suffix: &str) -> &'a run
     els.iter()
         .find(|e| e.path == suffix || e.path.ends_with(&format!("/{suffix}")))
         .unwrap_or_else(|| panic!("missing element at path ending with {suffix:?}"))
+}
+
+fn has_path(els: &[rune::runtime::ElementInfo], suffix: &str) -> bool {
+    els.iter().any(|e| e.path == suffix || e.path.ends_with(&format!("/{suffix}")))
+}
+
+fn rect_inside(inner: [f32; 4], outer: [f32; 4]) -> bool {
+    inner[2] > 0.0
+        && inner[3] > 0.0
+        && inner[0] >= outer[0] - 0.5
+        && inner[1] >= outer[1] - 0.5
+        && inner[0] + inner[2] <= outer[0] + outer[2] + 0.5
+        && inner[1] + inner[3] <= outer[1] + outer[3] + 0.5
+}
+
+fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v.get("key").and_then(|k| k.as_str()) == Some(key) {
+        return Some(v);
+    }
+    v.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+fn has_state(node: &serde_json::Value, state: &str) -> bool {
+    node.get("states")
+        .and_then(|s| s.as_array())
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(state)))
 }
 
 fn click_path<S: 'static>(rt: &mut Runtime<S>, suffix: &str) {
@@ -244,4 +270,240 @@ fn close_variant_skin_and_skin_with_override_only_close_button() {
     // `close_skin_with` after `close_skin` takes precedence.
     assert_eq!(find_path(&els, "skin-with-bar/close").fill, ALT_FILL);
     assert_eq!(find_path(&els, "skin-with-bar/close/icon").text_color, Some(ALT_ICON));
+}
+
+#[test]
+fn status_placement_inside_input_plain_boxed_a11y_and_colors() {
+    assert_eq!(FindBarStatusPlacement::default(), FindBarStatusPlacement::Beside);
+
+    struct App {
+        query: TextEdit,
+        active: Option<usize>,
+        total: usize,
+        forced: Option<Color>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut k = Kit::neutral(true);
+        k.forced = s.forced;
+        col()
+            .padding(8.0)
+            .gap(8.0)
+            .child(FindBar::new(&s.query).key("beside").matches(s.active, s.total).build(&k))
+            .child(
+                FindBar::new(&s.query)
+                    .key("plain")
+                    .status_placement(FindBarStatusPlacement::InsideInput)
+                    .matches(s.active, s.total)
+                    .on_edit(|s: &mut App| &mut s.query)
+                    .build(&k),
+            )
+            .child(
+                FindBar::new(&s.query)
+                    .key("boxed")
+                    .boxed_input(true)
+                    .status_placement(FindBarStatusPlacement::InsideInput)
+                    .matches(s.active, s.total)
+                    .on_edit(|s: &mut App| &mut s.query)
+                    .build(&k),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App { query: TextEdit::new("rust"), active: Some(2), total: 12, forced: None },
+        view,
+        (480.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let k = Kit::neutral(true);
+    let els = rt.elements();
+    let tree = rt.accessibility_json();
+    assert!(has_path(&els, "beside/status"));
+    assert!(!has_path(&els, "beside/query/trailing/status"));
+
+    for id in ["plain", "boxed"] {
+        assert!(!has_path(&els, &format!("{id}/status")), "{id} must omit sibling status");
+        let query = find_path(&els, &format!("{id}/query"));
+        let status = find_path(&els, &format!("{id}/query/trailing/status"));
+        let label = find_path(&els, &format!("{id}/query/trailing/status/label"));
+        assert!(rect_inside(status.rect, query.rect), "{id} status sits inside query rect");
+        assert_eq!(status.role, "status");
+        assert_eq!(label.text_color, Some(k.c.text_muted));
+        let bar_a11y = find_a11y(&tree, id).expect("find bar a11y");
+        let status_a11y = find_a11y(bar_a11y, "status").expect("inside status a11y");
+        assert_eq!(status_a11y["role"], "status");
+        assert_eq!(status_a11y["name"], "3 of 12");
+        assert!(has_state(status_a11y, "live-polite"));
+    }
+
+    // Zero matches uses danger.fg; forced colors overrides to text_base.
+    rt.update(|s, _| {
+        s.active = None;
+        s.total = 0;
+    });
+    rt.frame(0.0);
+    let els = rt.elements();
+    let tree = rt.accessibility_json();
+    for id in ["plain", "boxed"] {
+        assert_eq!(
+            find_path(&els, &format!("{id}/query/trailing/status/label")).text_color,
+            Some(k.c.danger.fg),
+        );
+        let status_a11y = find_a11y(find_a11y(&tree, id).unwrap(), "status").unwrap();
+        assert_eq!(status_a11y["name"], "No matches");
+    }
+
+    rt.update(|s, _| s.forced = Some(Color { r: 1.0, g: 1.0, b: 0.0, a: 1.0 }));
+    rt.frame(0.0);
+    let els = rt.elements();
+    for id in ["plain", "boxed"] {
+        assert_eq!(
+            find_path(&els, &format!("{id}/query/trailing/status/label")).text_color,
+            Some(k.c.text_base),
+        );
+    }
+}
+
+#[test]
+fn status_placement_inside_input_order_path_stability_and_click_focus() {
+    struct App {
+        query: TextEdit,
+        active: Option<usize>,
+        total: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let case_btn = IconButton::new(k.glyph.check)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .label("Match case")
+            .build(&k)
+            .key("case");
+        let clear_btn = IconButton::new(k.glyph.clear)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .label("Clear search")
+            .build(&k)
+            .key("clear");
+        col().padding(8.0).child(
+            FindBar::new(&s.query)
+                .key("find")
+                .width(Some(500.0))
+                .status_placement(FindBarStatusPlacement::InsideInput)
+                .status_key("count")
+                .matches(s.active, s.total)
+                .option(case_btn)
+                .input_trailing(clear_btn)
+                .on_edit(|s: &mut App| &mut s.query)
+                .on_change(|s: &mut App, _| {
+                    s.total = usize::from(!s.query.text.is_empty());
+                    s.active = (s.total > 0).then_some(0);
+                })
+                .build(&k),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        App { query: TextEdit::new("rust"), active: Some(1), total: 4 },
+        view,
+        (540.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let els = rt.elements();
+    assert!(!has_path(&els, "find/count"));
+    let query = find_path(&els, "find/query").rect;
+    let input = find_path(&els, "find/query/value/input").rect;
+    let count = find_path(&els, "find/query/trailing/count").rect;
+    let clear_el = find_path(&els, "find/query/trailing/clear");
+    let clear = clear_el.rect;
+    let options = find_path(&els, "find/options").rect;
+    let divider = find_path(&els, "find/divider").rect;
+    let prev = find_path(&els, "find/prev").rect;
+    let next = find_path(&els, "find/next").rect;
+    let close = find_path(&els, "find/close").rect;
+
+    assert!(rect_inside(count, query));
+    assert!(rect_inside(clear, query));
+    assert!(input[0] + input[2] < count[0], "input sits left of count");
+    assert!(count[0] + count[2] < clear[0], "count sits left of clear");
+    assert!(clear[0] + clear[2] < options[0], "clear sits left of options");
+    assert!(options[0] + options[2] < divider[0], "options sits left of divider");
+    assert!(divider[0] + divider[2] < prev[0], "divider sits left of prev");
+    assert!(prev[0] + prev[2] < next[0], "prev sits left of next");
+    assert!(next[0] + next[2] < close[0], "next sits left of close");
+
+    let clear_path = clear_el.path.clone();
+    assert!(!clear_path.contains("/#"), "no unkeyed wrapper churn in {clear_path}");
+
+    // Clicking the status readout inside the textbox focuses the inner query editor.
+    assert!(!find_path(&els, "find/query/value/input").focused);
+    click_path(&mut rt, "find/query/trailing/count");
+    assert!(find_path(&rt.elements(), "find/query/value/input").focused);
+
+    // Clearing the query (status -> None) and retyping (status -> Some) keeps clear's exact path.
+    rt.update(|s, _| {
+        s.query.replace_text("");
+        s.active = None;
+        s.total = 0;
+    });
+    rt.frame(0.0);
+    let empty_els = rt.elements();
+    assert!(!has_path(&empty_els, "find/query/trailing/count"));
+    assert_eq!(find_path(&empty_els, "find/query/trailing/clear").path, clear_path);
+
+    rt.key(KeyEvent { key: Key::Text("a".into()), mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.query.text, "a");
+    let retyped_els = rt.elements();
+    assert!(has_path(&retyped_els, "find/query/trailing/count"));
+    assert_eq!(find_path(&retyped_els, "find/query/trailing/clear").path, clear_path);
+}
+
+#[test]
+fn status_placement_inside_input_disabled_matches_beside_opacity() {
+    fn view(q: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .padding(8.0)
+            .gap(8.0)
+            .child(FindBar::new(q).key("beside").matches(Some(0), 2).disabled(true).build(&k))
+            .child(
+                FindBar::new(q)
+                    .key("inside-plain")
+                    .status_placement(FindBarStatusPlacement::InsideInput)
+                    .matches(Some(0), 2)
+                    .disabled(true)
+                    .build(&k),
+            )
+            .child(
+                FindBar::new(q)
+                    .key("inside-boxed")
+                    .boxed_input(true)
+                    .status_placement(FindBarStatusPlacement::InsideInput)
+                    .matches(Some(0), 2)
+                    .disabled(true)
+                    .build(&k),
+            )
+    }
+
+    let mut rt = Runtime::new(TextEdit::new("q"), view, (420.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+
+    let beside = find_path(&els, "beside/status");
+    let beside_label = find_path(&els, "beside/status/label");
+    assert!((beside.layer_opacity - 0.5).abs() < 1e-4);
+
+    for id in ["inside-plain", "inside-boxed"] {
+        let status = find_path(&els, &format!("{id}/query/trailing/status"));
+        let label = find_path(&els, &format!("{id}/query/trailing/status/label"));
+        assert!((status.layer_opacity - beside.layer_opacity).abs() < 1e-4, "{id} must not double-dim status");
+        assert!((status.opacity - beside.opacity).abs() < 1e-4);
+        assert!((label.layer_opacity - beside_label.layer_opacity).abs() < 1e-4);
+    }
 }

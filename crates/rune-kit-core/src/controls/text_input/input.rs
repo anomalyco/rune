@@ -28,6 +28,7 @@ pub struct TextInput {
     leading: Option<Leading>,
     leading_size: Option<f32>,
     plain: bool,
+    trailing_prefix: Option<El>,
     trailing: Option<El>,
     copy: bool,
     clear: bool,
@@ -58,6 +59,7 @@ impl TextInput {
             leading: None,
             leading_size: None,
             plain: false,
+            trailing_prefix: None,
             trailing: None,
             copy: false,
             clear: false,
@@ -112,6 +114,13 @@ impl TextInput {
         f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
         self.key_preview = Some(Box::new(move |e: El| e.on_key_preview(f)));
+        self
+    }
+
+    /// Internal prefix placed before [`Self::trailing`] directly inside the `"trailing"` row so
+    /// caller-supplied trailing accessories keep stable key paths as the prefix appears or hides.
+    pub(crate) fn trailing_prefix(mut self, e: El) -> Self {
+        self.trailing_prefix = Some(e);
         self
     }
 
@@ -253,8 +262,13 @@ impl TextInput {
             Some(w) => e.w(w),
             None => e.w_full(),
         };
-        if let Some(t) = self.trailing {
-            e = e.child(trailing_slot(t));
+        match (self.trailing_prefix, self.trailing) {
+            (Some(p), Some(t)) => {
+                e = e.child(row().key("trailing").self_center().center_y().gap(2.0).child(p).child(t));
+            }
+            (Some(p), None) => e = e.child(trailing_slot(p)),
+            (None, Some(t)) => e = e.child(trailing_slot(t)),
+            (None, None) => {}
         }
         if (self.copy && !(self.secure || edit_secure)) || self.clear {
             let (label, help, glyph, side, radius) = if self.clear {
