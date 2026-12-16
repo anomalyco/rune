@@ -595,7 +595,7 @@ fn parse_bcp47(tag: &str) -> Option<(LocaleId, Box<[Box<str>]>)> {
         return None;
     }
 
-    variants.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut variants, |a, b| a < b);
     let variants = if variants.is_empty() { Box::default() } else { variants.into_boxed_slice() };
     Some((LocaleId { language, script, region, numsys }, variants))
 }

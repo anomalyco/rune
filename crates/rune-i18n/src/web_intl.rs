@@ -278,7 +278,7 @@ fn extract_variants_from_tag(tag: &str) -> Box<[Box<str>]> {
     if variants.is_empty() {
         return Box::default();
     }
-    variants.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut variants, |a, b| a < b);
     variants.dedup();
     variants.into_boxed_slice()
 }
@@ -374,7 +374,7 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
     if expecting_ext_subtag {
         return None;
     }
-    variants.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut variants, |a, b| a < b);
     let variants = if variants.is_empty() {
         Box::default()
     } else {
