@@ -676,7 +676,7 @@ fn tier3_custom_action_container_preserves_order_on_sibling_insert_and_remove() 
     let card_key = model
         .nodes
         .iter()
-        .find_map(|(k, v)| v["p"].as_str().is_some_and(|p| p.ends_with("/card")).then(|| k.clone()))
+        .find_map(|(k, v)| (v["k"] == "group" && v["p"].as_str().is_some_and(|p| p.ends_with("/card"))).then(|| k.clone()))
         .expect("card container present");
     let card_path = model.nodes[&card_key]["p"].as_str().unwrap().to_owned();
     let pin_key = format!("button:{card_path}\x1fpin");
