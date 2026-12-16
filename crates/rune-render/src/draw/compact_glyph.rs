@@ -24,8 +24,6 @@ mod tests;
 
 use std::ops::Range;
 
-use bytemuck::{Pod, Zeroable};
-
 use super::classify::{
     COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES, GlyphStyleKey,
 };
@@ -58,7 +56,7 @@ const KIND_LAYER_END_BITS: u32 = KIND_LAYER_END.to_bits();
 
 /// Packed `24 B` per-glyph vertex record for `glyph_compact.wgsl`'s `vs_glyph_compact`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CompactGlyphInstance {
     /// Device-pixel quad `[x, y, w, h]`, bit-exact with [`Instance::rect`].
     pub rect: [f32; 4],
@@ -70,7 +68,7 @@ pub struct CompactGlyphInstance {
 
 /// Deduplicated `64 B` per-style uniform entry in `CompactStyleBlock::styles`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CompactGlyphStyle {
     /// Premultiplied RGBA fill colour (`Instance::fill`).
     pub fill: [f32; 4],

@@ -28,8 +28,6 @@ use std::sync::Arc;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytemuck::{Pod, Zeroable};
-
 use super::*;
 pub use pack::{
     BlurAtlasPlan, BlurCohortSlot, CohortSlotPlacement, PackInput, PackedPage, PackedTile,
@@ -128,7 +126,7 @@ pub fn axis_aligned_positive_scale(turn: Option<LayerTransform>) -> Option<[f32;
 
 /// Per-tile instanced vertex record for blur-atlas H/V and prefilter passes (80 B).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlurAtlasQuad {
     pub dst_rect: [f32; 4],
     pub src_rect: [f32; 4],
@@ -139,7 +137,7 @@ pub struct BlurAtlasQuad {
 
 /// Uniform buffer for one blur-atlas pass (16 bytes).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlurPassUniform {
     /// `[target_w, target_h, mode (0=H, 1=V, 2=Prefilter), 0.0]`.
     pub config: [f32; 4],
@@ -154,6 +152,10 @@ const _: () = {
     assert!(offset_of!(BlurAtlasQuad, taps2) == 64);
     assert!(size_of::<BlurPassUniform>() == 16);
 };
+crate::pod::impl_pod_zeroable!(BlurAtlasQuad {
+    dst_rect: [f32; 4], src_rect: [f32; 4], taps0: [f32; 4], taps1: [f32; 4], taps2: [f32; 4],
+});
+crate::pod::impl_pod_zeroable!(BlurPassUniform { config: [f32; 4] });
 
 /// Shared per-page projection slab lease (`[0, 0, page_w, page_h]`) and image/glyph page bind
 /// groups for Pass 0 capture (O(pages) bind groups, never O(N)).

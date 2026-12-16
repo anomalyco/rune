@@ -5,7 +5,6 @@
 //! painter order. Each record composites at its own place inside its rounded rect and clip. The
 //! pyramid covers only the active packed batch, grows to fit, shrinks past 4× area hysteresis,
 //! and releases after idle frames. Built on the first record; frames without one never touch it.
-use bytemuck::{Pod, Zeroable};
 
 use super::*;
 
@@ -81,7 +80,7 @@ pub const BLUR_WGSL: &str = super::uber_wgsl::BACKDROP_BLUR;
 pub fn composite_wgsl() -> String { [CLIP_WGSL, "\n", super::uber_wgsl::BACKDROP_COMPOSITE].concat() }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 pub struct Level {
     /// x: share of the coarser level in an up pass.
     pub w: [f32; 4],
@@ -101,6 +100,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Level, map) == 32);
     assert!(std::mem::offset_of!(Level, place) == 48);
 };
+crate::pod::impl_pod_zeroable!(Level { w: [f32; 4], region: [f32; 4], map: [f32; 4], place: [f32; 4] });
 
 static NEXT_PYRAMID_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_PYRAMID_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Crate-local WGSL shader loader and workspace parity checker for `rune-paint`.
 
 use std::path::Path;

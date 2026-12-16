@@ -15,7 +15,10 @@
 //!
 //! Zero lights and no emitters: [`LightRenderer::render`] records nothing and returns `false`; draw the UI as usual.
 
-#![forbid(unsafe_code)]
+// Deny `unsafe_code` at the crate root; every other module retains `#![forbid(unsafe_code)]`.
+// The sole `#[allow(unsafe_code)]` in this crate is the field-sum-verified `Pod`/`Zeroable`
+// implementation on public GPU ABI structs (`Prim`, `Light`, `Glass`, `GlassLight`) in `pod.rs`.
+#![deny(unsafe_code)]
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod abi_tests;
@@ -25,6 +28,7 @@ mod gpu;
 mod metal;
 #[cfg(test)]
 mod metal_tests;
+mod pod;
 mod prim;
 mod render;
 mod resolve;
@@ -52,7 +56,6 @@ pub use resolve::ResolveMode;
 use gpu::{BindCache, bgl, bind, compute, gi_module, layout, module, texture, tv};
 use targets::Targets;
 
-use bytemuck::{Pod, Zeroable};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_LIGHTS: usize = 8;
@@ -171,7 +174,7 @@ pub struct Timings {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 struct FrameU {
     sf: [f32; 4],
     gs: [f32; 4],
@@ -185,7 +188,7 @@ struct FrameU {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 struct Cascade {
     n: u32,
     count: u32,
@@ -210,6 +213,30 @@ const _: () = {
     assert!(std::mem::offset_of!(Cascade, merge) == 8);
     assert!(std::mem::offset_of!(Cascade, pad1) == 12);
 };
+
+impl FrameU {
+    #[inline]
+    const fn to_words(&self) -> [u32; 36] {
+        [
+            self.sf[0].to_bits(), self.sf[1].to_bits(), self.sf[2].to_bits(), self.sf[3].to_bits(),
+            self.gs[0].to_bits(), self.gs[1].to_bits(), self.gs[2].to_bits(), self.gs[3].to_bits(),
+            self.ambient[0].to_bits(), self.ambient[1].to_bits(), self.ambient[2].to_bits(), self.ambient[3].to_bits(),
+            self.counts[0], self.counts[1], self.counts[2], self.counts[3],
+            self.misc[0].to_bits(), self.misc[1].to_bits(), self.misc[2].to_bits(), self.misc[3].to_bits(),
+            self.text[0].to_bits(), self.text[1].to_bits(), self.text[2].to_bits(), self.text[3].to_bits(),
+            self.gi[0].to_bits(), self.gi[1].to_bits(), self.gi[2].to_bits(), self.gi[3].to_bits(),
+            self.bg[0].to_bits(), self.bg[1].to_bits(), self.bg[2].to_bits(), self.bg[3].to_bits(),
+            self.ext[0].to_bits(), self.ext[1].to_bits(), self.ext[2].to_bits(), self.ext[3].to_bits(),
+        ]
+    }
+}
+
+impl Cascade {
+    #[inline]
+    const fn to_words(&self) -> [u32; 4] {
+        [self.n, self.count, self.merge, self.pad1]
+    }
+}
 
 pub const CASCADES: u32 = 5;
 const QUERIES: u32 = 12 + 2 * CASCADES;
@@ -335,7 +362,7 @@ impl LightRenderer {
                 mapped_at_creation: false,
             });
             let c = Cascade { n, count: CASCADES, merge, pad1: 0 };
-            queue.write_buffer(&b, 0, bytemuck::bytes_of(&c));
+            queue.write_buffer(&b, 0, bytemuck::bytes_of(&c.to_words()));
             b
         };
         let cascade_u: Vec<rune_gpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 1)).collect();

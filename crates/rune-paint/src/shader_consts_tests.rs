@@ -1,37 +1,27 @@
-//! Extracts canonical shader constants and ABI parameters from Rune's WGSL sources into
-//! `$OUT_DIR/shader_consts.rs`.
+//! WGSL freshness verifier for checked-in `src/shader_consts.rs`.
 //!
-//! `rune-paint` owns crate-local copies of the six WGSL files under `shaders/*.wgsl` so vendored
-//! (including versioned vendor folders such as Flatpak builds) and packaged builds never reach
-//! outside the crate root. Inside the Rune workspace, `build/sources.rs` also verifies byte parity
-//! against `crates/rune-render/src/shaders/*.wgsl`. Each file's `\r\n` is read as `\n` so Windows
-//! CRLF checkouts match LF checkouts.
+//! Retired from `build.rs` so clean builds compile zero WGSL parser code while `cargo test -p
+//! rune-paint --lib` still enforces 100% parity against `shaders/*.wgsl` (and sibling
+//! `crates/rune-render/src/shaders/*.wgsl` inside the workspace).
+
+#![forbid(unsafe_code)]
 
 use std::path::Path;
 
-#[path = "build/consts.rs"]
-mod consts;
-#[path = "build/sources.rs"]
-mod sources;
+mod parse_tests;
+pub(crate) mod sources_tests;
 
-use consts::{WgslSources, parse_shader_consts};
+use parse_tests::{WgslSources, parse_shader_consts};
 
 const FS_ENTRY: &str = "@fragment\nfn fs(i: Out) -> @location(0) vec4<f32> {";
 
-fn main() {
-    println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rerun-if-changed=build/consts.rs");
-    println!("cargo::rerun-if-changed=build/sources.rs");
+#[test]
+fn checked_in_shader_consts_match_wgsl() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let loaded = sources_tests::load_shaders(manifest_dir)
+        .unwrap_or_else(|e| panic!("failed to load WGSL shaders: {e}"));
 
-    let manifest_dir =
-        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-    let loaded = sources::load_shaders(Path::new(&manifest_dir))
-        .unwrap_or_else(|e| panic!("{e}"));
-    for path in &loaded.rerun_paths {
-        println!("cargo::rerun-if-changed={path}");
-    }
-
-    let generated = parse_shader_consts(&WgslSources {
+    let expected = parse_shader_consts(&WgslSources {
         dir: "shaders",
         clip: &loaded.clip,
         shader: &loaded.shader,
@@ -41,9 +31,15 @@ fn main() {
         backdrop_composite: &loaded.backdrop_composite,
     });
 
-    let out = Path::new(&std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).to_owned();
-    std::fs::write(out.join("shader_consts.rs"), generated)
-        .unwrap_or_else(|e| panic!("shader_consts.rs: {e}"));
+    let checked_in_path = manifest_dir.join("src/shader_consts.rs");
+    let checked_in = std::fs::read_to_string(&checked_in_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", checked_in_path.display()))
+        .replace("\r\n", "\n");
+
+    assert_eq!(
+        checked_in, expected,
+        "crates/rune-paint/src/shader_consts.rs drifted from crates/rune-paint/shaders/*.wgsl; update src/shader_consts.rs to match the parsed WGSL constants"
+    );
 }
 
 struct WgslDecl {

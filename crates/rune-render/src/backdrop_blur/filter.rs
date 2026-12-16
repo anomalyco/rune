@@ -10,8 +10,6 @@
 use std::hash::{Hash, Hasher};
 use std::mem::{align_of, offset_of, size_of};
 
-use bytemuck::{Pod, Zeroable};
-
 use super::*;
 
 /// Sentinel placed in `Instance::params[2]` on a `Kind::BackdropBlur` record carrying a
@@ -46,7 +44,7 @@ impl BackdropFilterDraw {
 /// pyramid placement plus the 5×4 sRGB [`ColorMatrix`](rune_core::ColorMatrix) packed as six
 /// 16-byte std140/WGSL `vec4<f32>` fields (96 bytes total, fits inside one 256-byte [`SLOT`]).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackdropCompositeUniform {
     /// Where the pyramid sits, in window device pixels: origin `xy`, extent `zw`.
     pub place: [f32; 4],
@@ -73,6 +71,9 @@ const _: () = {
     assert!(offset_of!(BackdropCompositeUniform, a_row) == 64);
     assert!(offset_of!(BackdropCompositeUniform, bias) == 80);
 };
+crate::pod::impl_pod_zeroable!(BackdropCompositeUniform {
+    place: [f32; 4], r_row: [f32; 4], g_row: [f32; 4], b_row: [f32; 4], a_row: [f32; 4], bias: [f32; 4],
+});
 
 impl BackdropCompositeUniform {
     /// Packs `place` and a 5×4 row-major [`ColorMatrix`](rune_core::ColorMatrix) into the

@@ -14,7 +14,7 @@ pub(super) const DOWN: u32 = 4;
 pub(super) const MAX_BACKDROP: u32 = 16384;
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy)]
 pub(super) struct Uniform {
     /// Window top-left and size, in output pixels.
     pub(super) origin: [f32; 2],
@@ -378,7 +378,13 @@ impl Slot {
     pub(super) fn texture(&self) -> &rune_gpu::Texture { &self.texture }
 
     pub(super) fn write(&self, queue: &rune_gpu::Queue, uniform: Uniform) {
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
+        let words = [
+            uniform.origin[0], uniform.origin[1], uniform.size[0], uniform.size[1],
+            uniform.out_size[0], uniform.out_size[1], uniform.shadow_offset[0], uniform.shadow_offset[1],
+            uniform.mask_size[0], uniform.mask_size[1], uniform.radius, uniform.pad,
+            uniform.sigma, uniform.opacity, uniform.window_opacity, uniform._unused,
+        ];
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&words));
     }
 }
 

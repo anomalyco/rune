@@ -1,6 +1,8 @@
 //! Unit tests for `rune-light`'s crate-local precompiled DXBC SM 5.1 shader archive
 //! (`light_dx12.dxbc`).
 
+#![forbid(unsafe_code)]
+
 use super::dxbc;
 
 #[test]

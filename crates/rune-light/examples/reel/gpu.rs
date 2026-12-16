@@ -31,20 +31,34 @@ pub(super) struct Layer {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy)]
 pub(super) struct GU {
     pub(super) size: [f32; 4],
     pub(super) gi: [f32; 4],
     pub(super) hp: [[f32; 4]; 2],
 }
 
+impl GU {
+    #[inline]
+    pub(super) const fn to_rows(&self) -> [[f32; 4]; 4] {
+        [self.size, self.gi, self.hp[0], self.hp[1]]
+    }
+}
+
 #[repr(C)]
-#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct VP {
     pub(super) a: [f32; 4],
     pub(super) b: [f32; 4],
     pub(super) c: [f32; 4],
     pub(super) q: [[f32; 4]; 4],
+}
+
+impl VP {
+    #[inline]
+    pub(super) const fn to_rows(&self) -> [[f32; 4]; 7] {
+        [self.a, self.b, self.c, self.q[0], self.q[1], self.q[2], self.q[3]]
+    }
 }
 
 pub(super) const MAX_VP: usize = 64;

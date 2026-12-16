@@ -277,7 +277,7 @@ impl GradeRunner {
             }).into());
         }
         let buf = &self.uniform_buffers[slot];
-        queue.write_buffer(buf, 0, bytemuck::bytes_of(uniforms));
+        queue.write_buffer(buf, 0, bytemuck::bytes_of(&uniforms.to_words()));
         buf.clone_handle()
     }
 

@@ -148,7 +148,7 @@ pub struct FxRenderer {
     /// The blur pyramid's first pass per backdrop.
     blur_binds: BindSet<rune_gpu::TextureView>,
     prepared: Vec<Option<Prepared>>,
-    scratch: Vec<InstRaw>,
+    scratch: Vec<[u32; 64]>,
     scratch_xf: Vec<[f32; 4]>,
     /// The mask pyramid's downsampler, built by the first `build_mips`.
     mip: Passes<1>,
@@ -179,7 +179,7 @@ pub struct FxRenderer {
 const INST_SIZE: usize = std::mem::size_of::<InstRaw>();
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Globals {
     pub viewport: [f32; 2],
     pub dither: f32,
@@ -192,6 +192,13 @@ const _: () = {
     assert!(std::mem::offset_of!(Globals, dither) == 8);
     assert!(std::mem::offset_of!(Globals, srgb) == 12);
 };
+
+impl Globals {
+    #[inline]
+    pub(crate) const fn to_floats(&self) -> [f32; 4] {
+        [self.viewport[0], self.viewport[1], self.dither, self.srgb]
+    }
+}
 
 /// Panics for a device with fewer than `FRAGMENT_STORAGE_BUFFERS` storage buffers per stage: the
 /// cold, outlined tail of [`FxRenderer::with_pipeline_cache`].

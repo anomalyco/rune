@@ -10,7 +10,6 @@
 
 use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
-use bytemuck::{Pod, Zeroable};
 
 use super::*;
 
@@ -398,7 +397,7 @@ pub fn compute_strip_layout(clip_rect: [f32; 4], edges: [ScrollFadeBlurEdge; 4])
 
 /// GPU uniform block shared by Pass 1 (`BLUR_PASS_WGSL`) and Pass 2 (`COMPOSITE_WGSL`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct ScrollFadeBlurUniforms {
     /// `[edge_origin_x, edge_origin_y, inward_dir_x, inward_dir_y]`.
     pub edge_dir: [f32; 4],
@@ -417,3 +416,6 @@ const _: () = {
     assert!(offset_of!(ScrollFadeBlurUniforms, valid_bounds) == 32);
     assert!(offset_of!(ScrollFadeBlurUniforms, pass_axis) == 48);
 };
+crate::pod::impl_pod_zeroable!(ScrollFadeBlurUniforms {
+    edge_dir: [f32; 4], curve_origin: [f32; 4], valid_bounds: [f32; 4], pass_axis: [f32; 4],
+});

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::{
     Glass, GlassCapacityError, GlassLight, INITIAL_GLASS, INITIAL_GLIGHTS, MAX_SHADER_COUNT, max_storage_items,
     next_storage_capacity, plan_capacities, pyramid_mip_dims,

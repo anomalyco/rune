@@ -508,7 +508,7 @@ fn motion_blur_in_place_sample_update_packs_identically() {
 
     assert_eq!(k_reused, k_fresh);
     assert_eq!(b_reused, b_fresh);
-    assert_eq!(bytemuck::bytes_of(&i_reused), bytemuck::bytes_of(&i_fresh));
+    assert_eq!(i_reused.to_words(), i_fresh.to_words());
     assert_eq!(xf_reused, xf_fresh);
 }
 

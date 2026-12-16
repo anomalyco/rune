@@ -1,5 +1,7 @@
 //! The renderer's size-dependent textures and the bind groups that read them.
 
+#![forbid(unsafe_code)]
+
 use super::*;
 
 pub(crate) struct Targets {

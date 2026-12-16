@@ -416,14 +416,40 @@ pub enum ExternalTextureFormat {
     Yu12,
 }
 
+macro_rules! impl_pod_zeroable {
+    ($name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+        const _: () = {
+            const fn assert_pod<T: bytemuck::Pod>() {}
+            $(assert_pod::<$ty>();)+
+            const fn _check_fields(v: &$name) {
+                let $name { $($field),+ } = v;
+                $(let _: &$ty = $field;)+
+            }
+            let _ = _check_fields;
+            assert!(
+                core::mem::size_of::<$name>() == 0 $(+ core::mem::size_of::<$ty>())+
+            );
+        };
+        // SAFETY: `#[repr(C)]` struct whose fields are exhaustively matched with exact types above,
+        // every field implements `bytemuck::Pod` (hence `Zeroable`), and `size_of` equals the sum
+        // of field sizes so there are zero implicit padding bytes.
+        #[allow(unsafe_code)]
+        unsafe impl bytemuck::Zeroable for $name {}
+        // SAFETY: Every bit pattern is valid for every `Pod` field and zero padding bytes exist.
+        #[allow(unsafe_code)]
+        unsafe impl bytemuck::Pod for $name {}
+    };
+}
+
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Zeroable, bytemuck::Pod)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExternalTextureTransferFunction {
     pub a: f32,
     pub b: f32,
     pub g: f32,
     pub k: f32,
 }
+impl_pod_zeroable!(ExternalTextureTransferFunction { a: f32, b: f32, g: f32, k: f32 });
 
 impl Default for ExternalTextureTransferFunction {
     fn default() -> Self {
@@ -588,7 +614,7 @@ pub const EXTERNAL_TEXTURE_PARAMS_BYTES: usize = 208;
 /// - `200..204`: `num_planes` (`u32`, 1 = RGBA, 2 = NV12, 3 = YU12)
 /// - `204..208`: trailing padding to 16-byte struct span (`208`)
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Zeroable, bytemuck::Pod)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExternalTextureParams {
     pub yuv_conversion_matrix: [f32; 16],
     pub gamut_conversion_matrix: [f32; 12],
@@ -613,6 +639,11 @@ const _: () = {
     assert!(core::mem::offset_of!(ExternalTextureParams, num_planes) == 200);
     assert!(core::mem::offset_of!(ExternalTextureParams, _padding) == 204);
 };
+impl_pod_zeroable!(ExternalTextureParams {
+    yuv_conversion_matrix: [f32; 16], gamut_conversion_matrix: [f32; 12],
+    src_transfer_function: ExternalTextureTransferFunction, dst_transfer_function: ExternalTextureTransferFunction,
+    sample_transform: [f32; 6], load_transform: [f32; 6], size: [u32; 2], num_planes: u32, _padding: [u8; 4],
+});
 
 impl ExternalTextureParams {
     /// Packs `desc` into the 208-byte GPU uniform layout, padding each column of the 3x3

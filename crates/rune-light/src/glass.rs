@@ -18,13 +18,13 @@
 //! # }
 //! ```
 
-use bytemuck::{Pod, Zeroable};
+#![forbid(unsafe_code)]
 
 use crate::{FLAG_EMISSIVE, Prim};
 
 /// One glass slab, in device px.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glass {
     pub a: [f32; 4],
     pub b: [f32; 4],
@@ -127,7 +127,7 @@ impl Glass {
 
 /// A glowing UI element as a sphere light for the glass's highlights.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassLight {
     /// x, y, z, radius
     pub pos: [f32; 4],
@@ -173,7 +173,7 @@ impl Default for GlassSettings {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 pub(crate) struct GlassU {
     pub(crate) size: [f32; 4],
     pub(crate) misc: [f32; 4],
@@ -186,6 +186,13 @@ const _: () = {
     assert!(std::mem::offset_of!(GlassU, misc) == 16);
     assert!(std::mem::offset_of!(GlassU, shadow) == 32);
 };
+
+impl GlassU {
+    #[inline]
+    const fn to_rows(&self) -> [[f32; 4]; 3] {
+        [self.size, self.misc, self.shadow]
+    }
+}
 
 /// Initial storage capacity for glass slabs before growing on demand.
 const INITIAL_GLASS: usize = 8;
@@ -499,7 +506,7 @@ impl GlassRenderer {
             misc: [self.mips as f32, settings.env, settings.shadow, settings.caustic],
             shadow: [settings.shadow_offset[0], settings.shadow_offset[1], settings.shadow_blur, 0.0],
         };
-        staging.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
+        staging.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u.to_rows()));
         staging.flush(encoder);
         if ng > 0 {
             let first = self.first_bg.get(backdrop.clone(), || {

@@ -3,12 +3,11 @@ use super::super::*;
 use super::TimingPool;
 use super::damage::TrackedSurfaceDraw;
 use super::{Prepared, SurfaceRenderer};
-use bytemuck::{Pod, Zeroable};
 use rune_core::Blend;
 use rune_gpu::util::DeviceExt;
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 struct Uniforms {
     viewport: [f32; 4],
     node: [f32; 4],
@@ -29,6 +28,25 @@ struct Uniforms {
     hdr: [f32; 4],
     // Clean-aperture crop rectangle [x, y, width, height] in coded buffer pixels.
     crop: [f32; 4],
+}
+
+impl Uniforms {
+    #[inline]
+    const fn to_words(&self) -> [u32; 44] {
+        [
+            self.viewport[0].to_bits(), self.viewport[1].to_bits(), self.viewport[2].to_bits(), self.viewport[3].to_bits(),
+            self.node[0].to_bits(), self.node[1].to_bits(), self.node[2].to_bits(), self.node[3].to_bits(),
+            self.image[0].to_bits(), self.image[1].to_bits(), self.image[2].to_bits(), self.image[3].to_bits(),
+            self.radii[0].to_bits(), self.radii[1].to_bits(), self.radii[2].to_bits(), self.radii[3].to_bits(),
+            self.clip[0].to_bits(), self.clip[1].to_bits(), self.clip[2].to_bits(), self.clip[3].to_bits(),
+            self.fade[0], self.fade[1], self.fade[2], self.fade[3],
+            self.color[0].to_bits(), self.color[1].to_bits(), self.color[2].to_bits(), self.color[3].to_bits(),
+            self.sampling[0].to_bits(), self.sampling[1].to_bits(), self.sampling[2].to_bits(), self.sampling[3].to_bits(),
+            self.orient[0].to_bits(), self.orient[1].to_bits(), self.orient[2].to_bits(), self.orient[3].to_bits(),
+            self.hdr[0].to_bits(), self.hdr[1].to_bits(), self.hdr[2].to_bits(), self.hdr[3].to_bits(),
+            self.crop[0].to_bits(), self.crop[1].to_bits(), self.crop[2].to_bits(), self.crop[3].to_bits(),
+        ]
+    }
 }
 
 const _: () = {
@@ -280,7 +298,7 @@ impl SurfaceRenderer {
                 ),
                 crop: display.crop_pixel_rect(),
             };
-            let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u);
+            let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u.to_words());
             // The same draw with a new picture keeps its uniform buffer, and its bind group too
             // when the picture is in textures it bound before with the same filter.
             if let Some(p) = self.draws.get_mut(count).filter(|p| {

@@ -109,7 +109,7 @@ impl FxRenderer {
             stats.pixels += ((x1 - x0) * (y1 - y0)) as u64;
             self.prepared.push(Some(Prepared { kind, instance: self.scratch.len() as u32, bind, bounds: [x0, y0, x1, y1], blur_px, needs_backdrop: needs_bd,
                 backdrop_srgb: slot.backdrop_srgb.unwrap_or(frame.backdrop.is_none() && self.srgb.unwrap_or(false)), blend: slot.blend }));
-            self.scratch.push(inst);
+            self.scratch.push(inst.to_words());
         }
         let mut regrow = self.bg0.is_none();
         regrow |= self.insts.ensure(device, self.scratch.len());
@@ -136,7 +136,7 @@ impl FxRenderer {
         let written = &mut self.staging.as_mut().unwrap().1;
         if *written != g {
             *written = g;
-            staging.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+            staging.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g.to_floats()));
         }
         if self.uploaded_fade_stops != self.fade_stops {
             let stops = self.fade_stops;

@@ -44,7 +44,7 @@ const _: () = {
 };
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy)]
 pub(crate) struct SimUniform {
     pub(crate) dims: [f32; 4],
     pub(crate) origin: [f32; 4],
@@ -63,6 +63,13 @@ const _: () = {
     assert!(std::mem::offset_of!(SimUniform, fire) == 64);
     assert!(std::mem::offset_of!(SimUniform, fire2) == 80);
 };
+
+impl SimUniform {
+    #[inline]
+    pub(crate) const fn to_rows(&self) -> [[f32; 4]; 6] {
+        [self.dims, self.origin, self.shape, self.shape2, self.fire, self.fire2]
+    }
+}
 
 fn make_uniform(
     layer: &FxLayer,

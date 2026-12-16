@@ -8,8 +8,6 @@ use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
 
-use bytemuck::{Pod, Zeroable};
-
 use super::plan::Planned;
 use super::*;
 
@@ -154,7 +152,7 @@ impl LayerMaskDraw {
 
 /// GPU uniform block matching `MaskUniforms` in [`WGSL`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct MaskUniforms {
     /// `[center_x, center_y, dx / span, dy / span]` in device pixels.
     pub box_center_axis: [f32; 4],
@@ -170,6 +168,9 @@ const _: () = {
     assert!(offset_of!(MaskUniforms, mask_meta) == 16);
     assert!(offset_of!(MaskUniforms, stops) == 32);
 };
+crate::pod::impl_pod_zeroable!(MaskUniforms {
+    box_center_axis: [f32; 4], mask_meta: [u32; 4], stops: [[f32; 4]; MAX_MASK_STOPS / 2],
+});
 
 /// Vertex + fragment shader body appended to `clip.wgsl` (`uber_wgsl::CLIP`).
 ///
