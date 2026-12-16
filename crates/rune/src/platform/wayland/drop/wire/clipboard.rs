@@ -288,15 +288,19 @@ pub(crate) fn owns_clipboard() -> bool {
 }
 
 /// Marks the controller for `display_ptr` dead so teardown skips all `libwayland-client` calls
-/// after a fatal display error or once winit closes `wl_display`.
+/// after a fatal display error or once winit closes `wl_display`, unlinking and draining the
+/// clipboard before notifying callers outside `CONTROLLERS`.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
-    CONTROLLERS.try_with(|map| {
-        if let Ok(mut map) = map.try_borrow_mut()
-            && let Some(controller) = map.get_mut(&display_ptr)
-        {
-            controller.dead = true;
-        }
-    }).ok();
+    let abandoned = CONTROLLERS
+        .try_with(|map| {
+            let mut map = map.try_borrow_mut().ok()?;
+            Some(map.get_mut(&display_ptr)?.detach_dead_clipboard(true))
+        })
+        .ok()
+        .flatten();
+    if let Some(abandoned) = abandoned {
+        abandoned.notify();
+    }
 }
 
 #[cfg(test)]
@@ -534,13 +538,35 @@ impl Dispatch<WlDataSource, ClipboardSource> for QueueState {
     }
 }
 
+/// Detached owned offer and queued commands notified after releasing `CONTROLLERS` and `CLIPBOARD`.
+struct AbandonedClipboard {
+    owned_offer: Option<ClipboardOffer>,
+    queued: Vec<ClipboardCmd>,
+}
+
+impl AbandonedClipboard {
+    fn notify(self) {
+        if let Some(offer) = self.owned_offer {
+            offer.fire_lost();
+        }
+        for cmd in self.queued {
+            if let ClipboardCmd::Write { offer, cancelled, reply, .. } = cmd
+                && !cancelled.swap(true, Ordering::AcqRel)
+            {
+                offer.fire_lost();
+                reply.send(Err("Wayland display connection lost".into())).ok();
+            }
+        }
+    }
+}
+
 impl Controller {
-    fn hold_clipboard(&mut self, wake: Waker) -> WindowToken {
+    pub(super) fn hold_clipboard(&mut self, wake: Waker) -> WindowToken {
         self.clipboard_token += 1;
         let token = self.clipboard_token;
         self.state.wakers.add(token, wake);
         self.clipboard_holds.push(token);
-        if self.clipboard_rx.is_none() {
+        if !self.is_dead() && self.clipboard_rx.is_none() {
             let (tx, rx) = mpsc::channel();
             self.clipboard_rx = Some(rx);
             *clipboard_link() = Some((self.display_ptr, tx, self.state.wakers.clone()));
@@ -548,8 +574,17 @@ impl Controller {
         token
     }
 
+    #[cfg(test)]
+    pub(super) fn set_test_clipboard(&mut self, offer: ClipboardOffer) {
+        let mgr = self.state.manager.as_ref().expect("manager");
+        let source = mgr.create_data_source(&self.queue.handle(), ClipboardSource);
+        self.state.clipboard = Some(OwnedClipboard { offer, secret: false, source, newest: true });
+    }
+
     pub(super) fn is_dead(&self) -> bool {
-        self.dead || foreign_connection_is_dead(&self.conn)
+        self.dead
+            || !self.liveness.load(Ordering::Acquire)
+            || foreign_connection_is_dead(&self.conn)
     }
 
     pub(super) fn needs_wayland_wake(&self) -> bool {
@@ -584,27 +619,25 @@ impl Controller {
         }
     }
 
-    /// Marks this controller dead and drops any owned clipboard state without touching
-    /// `libwayland-client` (`wl_data_source.destroy`).
-    pub(super) fn mark_dead_and_abandon_clipboard(&mut self, fire_lost: bool) {
+    /// Marks this controller dead, unlinks `CLIPBOARD`, and detaches owned/queued clipboard state
+    /// without touching `libwayland-client` or invoking callbacks while locks/borrows are held.
+    fn detach_dead_clipboard(&mut self, fire_lost: bool) -> AbandonedClipboard {
         self.dead = true;
         self.state.needs_flush = false;
-        if let Some(owned) = self.state.clipboard.take() {
+        let owned_offer = self.state.clipboard.take().and_then(|owned| {
             std::mem::forget(owned.source);
-            if fire_lost {
-                owned.offer.fire_lost();
-            }
-        }
-        if let Some(rx) = &self.clipboard_rx {
-            for cmd in rx.try_iter() {
-                if let ClipboardCmd::Write { offer, cancelled, reply, .. } = cmd
-                    && !cancelled.swap(true, Ordering::AcqRel)
-                {
-                    offer.fire_lost();
-                    reply.send(Err("Wayland display connection lost".into())).ok();
-                }
-            }
-        }
+            fire_lost.then_some(owned.offer)
+        });
+        let rx = self.clipboard_rx.take();
+        self.unlink_clipboard();
+        let queued = rx.map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        AbandonedClipboard { owned_offer, queued }
+    }
+
+    /// Marks this controller dead and abandons any owned or queued clipboard state without
+    /// touching `libwayland-client` (`wl_data_source.destroy`).
+    pub(super) fn mark_dead_and_abandon_clipboard(&mut self, fire_lost: bool) {
+        self.detach_dead_clipboard(fire_lost).notify();
     }
 
     /// Forgets every remaining foreign-display proxy and retains the dead backend handle so
@@ -643,14 +676,10 @@ impl Controller {
         if needs_read {
             read_socket_nonblocking(&self.queue);
             if !drain_queue(&mut self.queue, &mut self.state) || foreign_connection_is_dead(&self.conn) {
-                for cmd in cmds {
-                    if let ClipboardCmd::Write { offer, cancelled, reply, .. } = cmd
-                        && !cancelled.swap(true, Ordering::AcqRel)
-                    {
-                        offer.fire_lost();
-                        reply.send(Err("Wayland display connection lost".into())).ok();
-                    }
-                }
+                let mut abandoned = self.detach_dead_clipboard(true);
+                let tail = std::mem::replace(&mut abandoned.queued, cmds);
+                abandoned.queued.extend(tail);
+                abandoned.notify();
                 return true;
             }
         }
@@ -664,11 +693,11 @@ impl Controller {
         self.state.wakers.remove(token);
         self.clipboard_holds.retain(|t| *t != token);
         if self.clipboard_holds.is_empty() {
-            self.unlink_clipboard();
             if self.is_dead() {
                 self.mark_dead_and_abandon_clipboard(true);
                 return;
             }
+            self.unlink_clipboard();
             if !self.display_clipboard {
                 self.state.drop_clipboard(true);
                 let _ = self.flush_queue();
@@ -677,11 +706,12 @@ impl Controller {
     }
 
     pub(super) fn unlink_clipboard(&mut self) {
-        self.clipboard_rx = None;
-        let mut link = clipboard_link();
-        if link.as_ref().is_some_and(|(display, _, _)| *display == self.display_ptr) {
-            *link = None;
-        }
+        let rx = self.clipboard_rx.take();
+        let removed = {
+            let mut link = clipboard_link();
+            link.take_if(|(display, _, _)| *display == self.display_ptr)
+        };
+        drop((removed, rx));
     }
 
     fn install_clipboard_source(&mut self, offer: ClipboardOffer, secret: bool, input: CapturedSerial) -> bool {

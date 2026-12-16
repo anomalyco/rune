@@ -263,16 +263,16 @@ impl DragSourceWire {
         }
     }
 
-    pub(in crate::platform::wayland) fn on_display_lost(&mut self, wakers: &WakePool, needs_flush: &mut bool) {
-        let effects = machine::step(&mut self.state, Event::DisplayLost);
-        for effect in effects {
-            self.apply_effect(effect, wakers, needs_flush);
-        }
+    /// Abandons any active drag source after the display connection fails without emitting wire
+    /// `.destroy()` requests against a dead `libwayland-client` display.
+    pub(in crate::platform::wayland) fn on_display_lost(&mut self) {
+        self.abandon_dead_display();
     }
 
-    /// Stops writer threads and forgets every Wayland proxy without touching `libwayland-client`,
-    /// used when the foreign display connection has already failed or closed.
+    /// Resets state to idle, stops writer threads, and forgets every Wayland proxy without touching
+    /// `libwayland-client`, used when the foreign display connection has already failed or closed.
     pub(in crate::platform::wayland) fn abandon_dead_display(&mut self) {
+        self.state = machine::State::Idle;
         self.pending_fds.clear();
         for (_, mut live) in self.sources.drain() {
             ActiveWriter::cancel_and_join_all(&mut live.writers);
