@@ -43,7 +43,7 @@ fn byte_at_paragraph(text: &str, target: usize) -> usize {
     text.len()
 }
 
-fn scroll_state<S: 'static>(rt: &Runtime<S>, key: &str) -> &crate::runtime::ScrollState {
+fn scroll_state<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::ScrollState {
     let id = rt
         .tree
         .nodes
@@ -155,7 +155,7 @@ fn center_caret_in_viewport(rt: &mut Runtime<NoteState>) {
     let (vp, caret) = caret_and_vp(rt, "viewport", "field");
     let cur = scroll_state(rt, "viewport").offset;
     let max = scroll_state(rt, "viewport").max;
-    let want = (cur + (caret[1] - vp[1]) - vp[3] * 0.4).clamp(0.0, max);
+    let want = (cur + f64::from(caret[1] - vp[1]) - f64::from(vp[3]) * 0.4).clamp(0.0, max);
     rt.update(move |_, tx| tx.scroll_to_instant("viewport", 0.0, want as f32));
     rt.frame(1.0 / 60.0);
     assert_caret_visible_y(rt, "viewport", "field", "center setup");
@@ -320,7 +320,7 @@ fn live_width_splitter_preserves_caret_with_zero_commits() {
     let (vp, caret) = caret_and_vp(&rt, "viewport", "field");
     let cur = scroll_state(&rt, "viewport").offset;
     let max = scroll_state(&rt, "viewport").max;
-    let want = (cur + (caret[1] - vp[1]) - vp[3] * 0.4).clamp(0.0, max);
+    let want = (cur + f64::from(caret[1] - vp[1]) - f64::from(vp[3]) * 0.4).clamp(0.0, max);
     rt.update(move |_, tx| tx.scroll_to_instant("viewport", 0.0, want as f32));
     rt.frame(1.0 / 60.0);
     assert_caret_visible_y(&rt, "viewport", "field", "splitter start");
@@ -341,7 +341,7 @@ fn diagonal_shrink_reveals_caret_while_height_only_resize_leaves_scroll_untouche
     let (vp, caret) = caret_and_vp(&rt, "viewport", "field");
     let cur = scroll_state(&rt, "viewport").offset;
     let max = scroll_state(&rt, "viewport").max;
-    let want = (cur + (caret[1] - vp[1]) - 300.0).clamp(0.0, max);
+    let want = (cur + f64::from(caret[1] - vp[1]) - 300.0).clamp(0.0, max);
     rt.update(move |_, tx| tx.scroll_to_instant("viewport", 0.0, want as f32));
     rt.frame(1.0 / 60.0);
     assert_caret_visible_y(&rt, "viewport", "field", "before height-only");
@@ -538,4 +538,194 @@ fn virtualized_text_input_rows_remount_and_keep_caret_visible_on_narrow() {
     assert_caret_visible_y(&rt, "viewport", "b80", "virtual row narrowed first frame");
     rt.frame(1.0 / 60.0);
     assert_caret_visible_y(&rt, "viewport", "b80", "virtual row narrowed idle");
+}
+
+#[test]
+fn horizontal_explicit_scroll_into_view_and_scroll_to_win_on_narrow() {
+    fn horiz_view(s: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        col().w_full().h_full().child(
+            col().key("viewport").w_full().h_full().scroll_xy().child(
+                row()
+                    .w(780.0)
+                    .h(60.0)
+                    .child(
+                        text_input(s, body_style())
+                            .key("field")
+                            .w(240.0)
+                            .on_edit(|s: &mut TextEdit| s),
+                    )
+                    .child(el().w(420.0).h(40.0))
+                    .child(el().key("far_right").w(120.0).h(40.0)),
+            ),
+        )
+    }
+
+    let make_rt = || {
+        let mut edit = TextEdit::new("left side caret");
+        edit.focused = true;
+        edit.anchor = 0;
+        edit.focus = 0;
+        let mut rt = Runtime::with_text(
+            edit,
+            horiz_view,
+            (760.0, 160.0),
+            Env::new(true, 1.0),
+            embedded_text(),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_caret_visible_x(&rt, "viewport", "field", "horiz initial");
+        rt
+    };
+
+    // 1. Same-frame explicit `Tx::scroll_into_view("far_right")` wins over reflow caret X restore.
+    let mut rt_reveal = make_rt();
+    rt_reveal.set_viewport((260.0, 160.0), 1.0);
+    rt_reveal.update(|_, tx| tx.scroll_into_view("far_right"));
+    rt_reveal.frame(1.0 / 60.0);
+    assert!(
+        scroll_state(&rt_reveal, "viewport").x.offset > 400.0,
+        "explicit horizontal scroll_into_view must not be undone by reflow caret restore"
+    );
+
+    // 2. Same-frame explicit `Tx::scroll_to_instant("viewport", 320.0, 0.0)` wins on X.
+    let mut rt_to = make_rt();
+    rt_to.set_viewport((260.0, 160.0), 1.0);
+    rt_to.update(|_, tx| tx.scroll_to_instant("viewport", 320.0, 0.0));
+    rt_to.frame(1.0 / 60.0);
+    assert!(
+        (scroll_state(&rt_to, "viewport").x.offset - 320.0).abs() < 0.5,
+        "explicit horizontal scroll_to_instant must not be undone by reflow caret restore"
+    );
+}
+
+#[test]
+fn virtualized_height_only_resize_never_remounts_or_moves_scroll() {
+    fn rows_view(s: &Vec<TextEdit>, _: &mut Cx<Vec<TextEdit>>) -> El {
+        let children = s.iter().enumerate().map(|(i, edit)| {
+            text_input(edit, body_style())
+                .key(format!("b{i}"))
+                .w_full()
+                .wrap()
+                .on_edit(move |s: &mut Vec<TextEdit>| &mut s[i])
+        });
+        col().w_full().h_full().child(
+            col()
+                .key("viewport")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .gap(8.0)
+                        .children(children)
+                        .virtualize(40.0),
+                ),
+        )
+    }
+
+    let mut rows: Vec<TextEdit> = (0..120)
+        .map(|i| TextEdit::new(format!("Row {i:03}: short virtualized line.")))
+        .collect();
+    rows[80].focused = true;
+
+    let mut rt = Runtime::with_text(
+        rows,
+        rows_view,
+        (760.0, 480.0),
+        Env::new(true, 1.0),
+        embedded_text(),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_into_view("b80"));
+    rt.frame(1.0 / 60.0);
+    // Place row 80 near the bottom of the 480 pt viewport so shrinking height to 80 pt drops it
+    // below the viewport (and outside overscan) without changing width.
+    let (vp, caret) = caret_and_vp(&rt, "viewport", "b80");
+    let cur = scroll_state(&rt, "viewport").offset;
+    let max = scroll_state(&rt, "viewport").max;
+    let want = (cur + f64::from(caret[1] - vp[1]) - 420.0).clamp(0.0, max);
+    rt.update(move |_, tx| tx.scroll_to_instant("viewport", 0.0, want as f32));
+    rt.frame(1.0 / 60.0);
+    assert_caret_visible_y(&rt, "viewport", "b80", "virtual row near bottom");
+
+    let before_y = scroll_state(&rt, "viewport").offset;
+    rt.set_viewport((760.0, 80.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    let after_y = scroll_state(&rt, "viewport").offset;
+    assert!(
+        (after_y - before_y).abs() < 1e-6,
+        "height-only resize on virtualized list must not remount or move scroll: {before_y} -> {after_y}"
+    );
+}
+
+#[test]
+fn disjoint_nested_scrollers_clip_caret_out_and_never_hijack_scroll() {
+    fn nested_view(s: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        // Outer viewport is y=[0, 200]; spacer pushes inner viewport to y=[200, 400], so the
+        // accumulated clip intersection of outer and inner is empty (`[200, 200]`).
+        let inner = col()
+            .key("inner")
+            .w_full()
+            .h(200.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                text_input(s, body_style())
+                    .key("field")
+                    .w_full()
+                    .wrap()
+                    .on_edit(|s: &mut TextEdit| s),
+            );
+        col().w_full().h_full().child(
+            col()
+                .key("outer")
+                .w_full()
+                .h(200.0)
+                .scroll(ScrollSpec::default())
+                .child(el().w_full().h(200.0))
+                .child(inner),
+        )
+    }
+
+    let text = make_prose(80);
+    let pos = byte_at_paragraph(&text, 40);
+    let mut edit = TextEdit::new(text);
+    edit.focused = true;
+    edit.anchor = pos;
+    edit.focus = pos;
+
+    let mut rt = Runtime::with_text(
+        edit,
+        nested_view,
+        (760.0, 400.0),
+        Env::new(true, 1.0),
+        embedded_text(),
+    );
+    rt.frame(0.0);
+    // Position the 20 pt caret to straddle y=[190, 210]: it overlaps `outer` ([0, 200]) by 10 pt
+    // AND overlaps `inner` ([200, 400]) by 10 pt, yet the intersection of outer & inner is empty.
+    let (inner_vp, caret) = caret_and_vp(&rt, "inner", "field");
+    let cur = scroll_state(&rt, "inner").offset;
+    let max = scroll_state(&rt, "inner").max;
+    let want = (cur + f64::from(caret[1] - inner_vp[1]) + 10.0).clamp(0.0, max);
+    rt.update(move |_, tx| tx.scroll_to_instant("inner", 0.0, want as f32));
+    rt.frame(1.0 / 60.0);
+
+    let outer_before = scroll_state(&rt, "outer").offset;
+    let inner_before = scroll_state(&rt, "inner").offset;
+    assert_eq!(outer_before, 0.0);
+    assert!(inner_before > 10.0);
+
+    rt.set_viewport((360.0, 400.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        (scroll_state(&rt, "outer").offset - outer_before).abs() < 1e-6,
+        "disjoint nested scrollers must not hijack outer scroll"
+    );
+    assert!(
+        (scroll_state(&rt, "inner").offset - inner_before).abs() < 1e-6,
+        "disjoint nested scrollers must not hijack inner scroll"
+    );
 }

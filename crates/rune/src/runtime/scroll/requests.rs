@@ -665,7 +665,9 @@ impl RuntimeCore {
         } else if follow {
             self.drop_caret_scroll_holds();
         }
-        for r in cold.scroll_to.drain(..) { self.reveal_row(app, &r, snaps, &released); }
+        let reveals = std::mem::take(&mut cold.scroll_to);
+        if !reveals.is_empty() && self.edit.reflow_caret.is_some() { self.note_reflow_scroll_reveals(&reveals); }
+        for r in reveals { self.reveal_row(app, &r, snaps, &released); }
         if !destination && !follow && self.edit.reflow_caret.is_none() { return; }
         self.finish_caret_scroll(app, follow, Some(&*tx));
         let cold = tx.cold.as_deref_mut().expect("scrolls checked");

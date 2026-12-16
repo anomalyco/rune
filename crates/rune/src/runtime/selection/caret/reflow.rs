@@ -31,6 +31,9 @@ pub(in crate::runtime) struct PreReflowCaret {
     check: CaretFollowCheck,
     old_field_content_w: f32,
     viewports: Vec<PreReflowViewport>,
+    /// Enclosing viewports targeted by a same-frame `Tx::scroll_into_view` / `Tx::scroll_center`
+    /// request captured before `finish_scroll_requests` drains `scroll_to`.
+    blocked_reveals: Vec<NodeId>,
 }
 
 #[inline]
@@ -74,6 +77,8 @@ impl RuntimeCore {
         let mut viewports = Vec::new();
         let mut cur = Some(i);
         let mut inner_y: Option<usize> = None;
+        let (mut clip_x0, mut clip_y0, mut clip_x1, mut clip_y1) =
+            (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
         while let Some(v) = cur.and_then(|p| {
             self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())
         }) {
@@ -82,17 +87,24 @@ impl RuntimeCore {
             if vn.scroll.is_none() { continue; }
             let Some(st) = self.scroll.scrolls.get(&vn.id) else { continue };
             let [vx0, vy0, vx1, vy1] = self.viewport_visible_rect_f64(v);
+            clip_x0 = clip_x0.max(vx0);
+            clip_y0 = clip_y0.max(vy0);
+            clip_x1 = clip_x1.min(vx1);
+            clip_y1 = clip_y1.min(vy1);
+            if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+                return;
+            }
             let x_vis = if caret[2] > 0.0 {
-                ((caret[0] + caret[2]).min(vx1) - caret[0].max(vx0))
+                ((caret[0] + caret[2]).min(clip_x1) - caret[0].max(clip_x0))
                     > (caret[2] * 0.25).min(VISIBLE_MIN_OVERLAP)
             } else {
-                caret[0] >= vx0 && caret[0] <= vx1
+                caret[0] >= clip_x0 && caret[0] <= clip_x1
             };
             let y_vis = if caret[3] > 0.0 {
-                ((caret[1] + caret[3]).min(vy1) - caret[1].max(vy0))
+                ((caret[1] + caret[3]).min(clip_y1) - caret[1].max(clip_y0))
                     > (caret[3] * 0.25).min(VISIBLE_MIN_OVERLAP)
             } else {
-                caret[1] >= vy0 && caret[1] <= vy1
+                caret[1] >= clip_y0 && caret[1] <= clip_y1
             };
             if !x_vis || !y_vis {
                 return;
@@ -117,7 +129,24 @@ impl RuntimeCore {
         if viewports.is_empty() { return; }
         let check = CaretFollowCheck::new(n.path.to_string(), &inp.edit);
         let old_field_content_w = self.node_content_width(i);
-        self.edit.reflow_caret = Some(PreReflowCaret { check, old_field_content_w, viewports });
+        self.edit.reflow_caret = Some(PreReflowCaret { check, old_field_content_w, viewports, blocked_reveals: Vec::new() });
+    }
+
+    /// Records any captured reflow viewports targeted by same-frame `Tx::scroll_into_view` /
+    /// `Tx::scroll_center` reveals before `finish_scroll_requests` drains them into `reveal_row`.
+    pub(in crate::runtime) fn note_reflow_scroll_reveals(&mut self, reveals: &[ScrollReveal]) {
+        let Some(snap) = self.edit.reflow_caret.as_ref() else { return };
+        let mut blocked = Vec::new();
+        for vp in &snap.viewports {
+            let Some(&v) = self.tree.node_index.get(&vp.id) else { continue };
+            let vp_path = self.tree.nodes[v].path.as_str();
+            if reveals.iter().any(|r| self.reveal_targets_viewport(v, vp_path, r.scope.as_deref(), &r.key)) {
+                blocked.push(vp.id);
+            }
+        }
+        if !blocked.is_empty() && let Some(snap) = self.edit.reflow_caret.as_mut() {
+            snap.blocked_reveals.extend(blocked);
+        }
     }
 
     /// Completes edit-driven `follow_caret` or width-reflow caret restoration inside
@@ -151,13 +180,20 @@ impl RuntimeCore {
             && let Some(vi) = self.commit.virtual_inputs.get(snap.check.path.as_str())
         {
             if snap.check.changed(snap.check.path.as_str(), &vi.edit) { return; }
-            let blocked_virtual = snap.viewports.iter().any(|vp| {
+            let any_vp_w_changed = snap.viewports.iter().any(|vp| {
                 self.tree.node_index.get(&vp.id).is_some_and(|&v| {
-                    let vp_path = &self.tree.nodes[v].path;
-                    self.viewport_has_blocking_request(vp.id, vp_path)
-                        || self.tx_targets_viewport_axis(tx, v, false)
-                        || self.axis_owned_by_motion(vp.id, false)
+                    (self.node_content_width(v) - vp.old_content_w).abs() > WIDTH_EPS
                 })
+            });
+            if !any_vp_w_changed { return; }
+            let blocked_virtual = snap.viewports.iter().any(|vp| {
+                snap.blocked_reveals.contains(&vp.id)
+                    || self.tree.node_index.get(&vp.id).is_some_and(|&v| {
+                        let vp_path = &self.tree.nodes[v].path;
+                        self.viewport_has_blocking_request(vp.id, vp_path)
+                            || self.tx_targets_viewport_axis(tx, v, false)
+                            || self.axis_owned_by_motion(vp.id, false)
+                    })
             });
             if blocked_virtual { return; }
             self.reveal_row(app, &ScrollReveal::into_view(None, snap.check.path.clone()), true, &[]);
@@ -199,7 +235,8 @@ impl RuntimeCore {
             let vp_w_changed = (self.node_content_width(v) - vp.old_content_w).abs() > WIDTH_EPS;
             if !field_w_changed && !vp_w_changed { continue; }
             let vp_path = self.tree.nodes[v].path.clone();
-            if self.viewport_has_blocking_request(vp.id, &vp_path)
+            if snap.blocked_reveals.contains(&vp.id)
+                || self.viewport_has_blocking_request(vp.id, &vp_path)
                 || self.tx_targets_viewport_axis(tx, v, false)
                 || self.axis_owned_by_motion(vp.id, false)
             {
@@ -279,7 +316,12 @@ impl RuntimeCore {
             if !self.tree.nodes[v].scroll_axes.x() { continue; }
             let vp_w_changed = (self.node_content_width(v) - vp.old_content_w).abs() > WIDTH_EPS;
             if !field_w_changed && !vp_w_changed { continue; }
-            if self.tx_targets_viewport_axis(tx, v, true) || self.axis_owned_by_motion(vp.id, true) {
+            let vp_path = self.tree.nodes[v].path.clone();
+            if snap.blocked_reveals.contains(&vp.id)
+                || self.viewport_has_blocking_request(vp.id, &vp_path)
+                || self.tx_targets_viewport_axis(tx, v, true)
+                || self.axis_owned_by_motion(vp.id, true)
+            {
                 continue;
             }
             if caret_dirty {
@@ -419,6 +461,35 @@ impl RuntimeCore {
                 || st.glide().is_some()
                 || st.mode.wheel().is_some_and(|c| !c.done())
         }
+    }
+
+    fn reveal_targets_viewport(&self, v: usize, vp_path: &str, scope: Option<&str>, key: &str) -> bool {
+        if scope.is_some_and(|sc| path_matches_selector(vp_path, sc)) {
+            return true;
+        }
+        if path_matches_selector(vp_path, key) || self.scroll_viewport(key) == Some(v) {
+            return true;
+        }
+        let in_v = |idx: usize| {
+            std::iter::successors(Some(idx), |&p| self.tree.nodes[p].parent()).any(|p| p == v)
+        };
+        if self.live_named(scope, key).is_some_and(in_v) {
+            return true;
+        }
+        if key.rmatch_indices('/').any(|(at, _)| {
+            self.live_named(Some(&key[..at]), &key[at + 1..]).is_some_and(in_v)
+                || self.live_named(scope, &key[..at]).is_some_and(in_v)
+        }) {
+            return true;
+        }
+        self.commit.virtuals.iter().any(|(list_path, vl)| {
+            vl.scroll_path == vp_path
+                && element_path::in_scope(list_path, scope)
+                && (vl.index_of(key).is_some()
+                    || key.rmatch_indices('/').any(|(at, _)| {
+                        vl.index_of(&key[..at]).is_some() || vl.index_of(&key[at + 1..]).is_some()
+                    }))
+        })
     }
 
     fn key_targets_viewport(&self, v: usize, vp_path: &str, key: &str, horizontal: bool) -> bool {
