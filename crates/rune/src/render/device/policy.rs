@@ -18,10 +18,10 @@ use super::super::prewarm;
 /// presents to any window; elsewhere the window's surface decides the adapter, and this does
 /// nothing.
 ///
-/// It starts on the backend the app draws with when nothing chose one: Rune's native Metal
-/// backend with the `metal-backend` feature (on by default), wgpu without it. An app that opts
-/// out with `GpuBackend::Wgpu` should call `prewarm_gpu_on(GpuBackend::Wgpu)` instead, so the
-/// thread starts on wgpu rather than on the native backend and starting over.
+/// It starts on the default Apple backend: Rune's direct native `Metal` backend when
+/// `metal-backend` is on (`default` enables it; `default-features = false` leaves it off so
+/// Apple GPU apps must enable `metal-backend`, and `wgpu-metal-fallback` is only a deprecated
+/// no-op alias after retiring `wgpu`). Call `prewarm_gpu_on` to pick a backend up front.
 pub fn prewarm_gpu() {
     prewarm::start();
 }
@@ -33,9 +33,9 @@ pub(crate) fn prewarm_gpu_for(mode: crate::CpuFirst) {
 
 /// Chooses `backend` (as `App::gpu_backend` does), then starts `prewarm_gpu`'s thread on it, so an
 /// app that picks a backend other than the default never prewarms on the default and restarts.
-/// `App::gpu_backend` with the same backend afterwards changes nothing. On iOS it only chooses: call
-/// it before the first `embed::LayerHost` (and `embed::prewarm`). Elsewhere, or without
-/// `metal-backend`, it is `prewarm_gpu`.
+/// `App::gpu_backend` with the same backend afterwards changes nothing. On iOS it only chooses
+/// (`Metal` is the default when `metal-backend` is on without the deprecated
+/// `wgpu-metal-fallback` alias): call before `embed::LayerHost`. Elsewhere, it is `prewarm_gpu`.
 pub fn prewarm_gpu_on(backend: crate::GpuBackend) {
     choose_then_start(backend, choose_gpu_backend, prewarm::start);
 }
