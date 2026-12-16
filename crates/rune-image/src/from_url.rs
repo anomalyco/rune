@@ -141,7 +141,7 @@ impl ImageCache {
     pub fn url_set(&self, sources: &[(&str, u32)], size_pt: f32, scale: f32) -> Image {
         let need = (size_pt * scale).ceil();
         let mut sorted = sources.to_vec();
-        sorted.sort_by_key(|s| s.1);
+        rune_core::sort::sort_by_u64_key_stable(&mut sorted, |s| u64::from(s.1));
         let Some(&(url, width)) = sorted.iter().find(|s| s.1 as f32 >= need).or(sorted.last()) else {
             return self.url("", size_pt, scale);
         };
