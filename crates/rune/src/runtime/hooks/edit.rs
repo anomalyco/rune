@@ -188,14 +188,14 @@ pub(crate) struct EditHooks {
         &mut SemanticHost<'_>,
         &mut dyn AppDriver,
         String,
-        zeroize::Zeroizing<String>,
+        rune_core::zeroize::Zeroizing<String>,
         &mut Tx,
     ) -> bool,
     pub(crate) a11y_edit_replace: fn(
         &mut SemanticHost<'_>,
         &mut dyn AppDriver,
         String,
-        zeroize::Zeroizing<String>,
+        rune_core::zeroize::Zeroizing<String>,
         &mut Tx,
     ) -> bool,
     pub(crate) a11y_edit_select:
@@ -476,7 +476,7 @@ pub(crate) fn a11y_edit_set_value(
     host: &mut SemanticHost<'_>,
     app: &mut dyn AppDriver,
     path: String,
-    value: zeroize::Zeroizing<String>,
+    value: rune_core::zeroize::Zeroizing<String>,
     tx: &mut Tx,
 ) -> bool {
     let Some(h) = edit() else {
@@ -490,7 +490,7 @@ pub(crate) fn a11y_edit_replace(
     host: &mut SemanticHost<'_>,
     app: &mut dyn AppDriver,
     path: String,
-    value: zeroize::Zeroizing<String>,
+    value: rune_core::zeroize::Zeroizing<String>,
     tx: &mut Tx,
 ) -> bool {
     let Some(h) = edit() else {

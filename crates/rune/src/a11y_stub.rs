@@ -321,7 +321,7 @@ pub(crate) mod actions {
     pub(crate) enum A11yAct {
         Focus(Option<usize>),
         Step(i32),
-        SetValue(zeroize::Zeroizing<String>),
+        SetValue(rune_core::zeroize::Zeroizing<String>),
         Delegate(Box<DelegateAct>),
         CustomAction(String),
     }
@@ -349,8 +349,8 @@ pub(crate) mod actions {
     #[inline(always)] pub(crate) fn queue_delegate(_host: &mut SemanticHost<'_>, _i: usize, _action: Ak) -> bool { false }
     #[inline(always)] pub(crate) fn accessibility_action(_host: &mut SemanticHost<'_>, _key: &str, _ak: Ak, _data: Option<ActionData>) -> bool { false }
     #[inline(always)] pub(crate) fn run(_host: &mut SemanticHost<'_>, _app: &mut dyn AppDriver, _path: String, _act: A11yAct, _tx: &mut Tx) -> bool { false }
-    #[inline(always)] pub(crate) fn edit_set_value(_host: &mut SemanticHost<'_>, _app: &mut dyn AppDriver, _path: String, _value: zeroize::Zeroizing<String>, _tx: &mut Tx) -> bool { false }
-    #[inline(always)] pub(crate) fn edit_replace(_host: &mut SemanticHost<'_>, _app: &mut dyn AppDriver, _path: String, _value: zeroize::Zeroizing<String>, _tx: &mut Tx) -> bool { false }
+    #[inline(always)] pub(crate) fn edit_set_value(_host: &mut SemanticHost<'_>, _app: &mut dyn AppDriver, _path: String, _value: rune_core::zeroize::Zeroizing<String>, _tx: &mut Tx) -> bool { false }
+    #[inline(always)] pub(crate) fn edit_replace(_host: &mut SemanticHost<'_>, _app: &mut dyn AppDriver, _path: String, _value: rune_core::zeroize::Zeroizing<String>, _tx: &mut Tx) -> bool { false }
     #[inline(always)] pub(crate) fn edit_select(_host: &mut SemanticHost<'_>, _app: &mut dyn AppDriver, _path: String, _a: usize, _b: usize, _tx: &mut Tx) -> bool { false }
     #[inline(always)] pub(crate) fn field_select_bytes_impl(_input: &crate::el::InputSpec, _anchor: usize, _focus: usize) -> (usize, usize) { (0, 0) }
 }

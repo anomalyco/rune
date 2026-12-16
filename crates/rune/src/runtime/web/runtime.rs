@@ -632,7 +632,7 @@ impl RuntimeCore {
     /// manager fill). Keeps the incoming value in a `Zeroizing` buffer and writes nothing to
     /// event logs, traces or DOM mirrors.
     pub(crate) fn web_secure_replace(&mut self, app: &mut dyn AppDriver, key: &str, text: String) {
-        let text = zeroize::Zeroizing::new(text);
+        let text = rune_core::zeroize::Zeroizing::new(text);
         if self.kbd.focus.path() != Some(key) || !self.has_secure_focus() || self.focused_input_read_only() { return; }
         let mut tx = self.transaction(app);
         let changed = self.with_focused(app, crate::InputCause::Replace, |edit| {
@@ -649,7 +649,7 @@ impl RuntimeCore {
     /// active focused field's current credential peer, wipes incoming text via `Zeroizing`, and
     /// writes nothing to event logs or traces.
     pub(crate) fn web_autofill(&mut self, app: &mut dyn AppDriver, key: &str, text: String, secure: bool) {
-        let text = zeroize::Zeroizing::new(text);
+        let text = rune_core::zeroize::Zeroizing::new(text);
         if key.is_empty() || self.focused_input_read_only() || self.focused_input_disabled() { return; }
         let Some(focused_idx) = self.focused_index() else { return };
         let Some(peer) = self.web_credential_peer(focused_idx) else { return };
@@ -675,7 +675,7 @@ impl RuntimeCore {
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(lhe) = line_home_end_override { edit.set_line_home_end(lhe); }
-            let before = zeroize::Zeroizing::new(edit.text.clone());
+            let before = rune_core::zeroize::Zeroizing::new(edit.text.clone());
             let before_sel = (edit.anchor, edit.focus);
             let prev_budget = input_budget.map(|b| {
                 let prev = edit.input_budget();

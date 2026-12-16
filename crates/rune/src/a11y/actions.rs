@@ -43,8 +43,8 @@ pub(crate) enum A11yAct {
     Focus(Option<usize>),
     Step(i32),
     SetNumericValue(f64),
-    SetValue(zeroize::Zeroizing<String>),
-    Replace(zeroize::Zeroizing<String>),
+    SetValue(rune_core::zeroize::Zeroizing<String>),
+    Replace(rune_core::zeroize::Zeroizing<String>),
     /// Anchor and focus, in the field's display bytes.
     Select(usize, usize),
     /// Caret-browsing selection across one or two mounted selectable texts.
@@ -303,7 +303,7 @@ pub(crate) fn action_fenced(
             let Some(ActionData::Value(v)) = &request.data else {
                 return Err(SemanticActionRejection::Unsupported);
             };
-            host.queue_a11y(path.to_string(), A11yAct::SetValue(zeroize::Zeroizing::new(v.to_string())), queued_fence);
+            host.queue_a11y(path.to_string(), A11yAct::SetValue(rune_core::zeroize::Zeroizing::new(v.to_string())), queued_fence);
         }
         // A range control with `on_set_value` takes the target value directly, clamped to its range.
         (Ak::SetValue, None) if sets_value => {
@@ -342,7 +342,7 @@ pub(crate) fn action_fenced(
             host.queue_a11y(path.to_string(), A11yAct::Step(delta), queued_fence);
         }
         (Ak::ReplaceSelectedText, None) if editable => match &request.data {
-            Some(ActionData::Value(v)) => host.queue_a11y(path.to_string(), A11yAct::Replace(zeroize::Zeroizing::new(v.to_string())), queued_fence),
+            Some(ActionData::Value(v)) => host.queue_a11y(path.to_string(), A11yAct::Replace(rune_core::zeroize::Zeroizing::new(v.to_string())), queued_fence),
             _ => return Err(SemanticActionRejection::Unsupported),
         },
         (Ak::SetValue | Ak::ReplaceSelectedText, None) if has_access && read_only => {
@@ -722,7 +722,7 @@ pub(crate) fn edit_set_value(
     host: &mut SemanticHost<'_>,
     app: &mut dyn AppDriver,
     path: String,
-    value: zeroize::Zeroizing<String>,
+    value: rune_core::zeroize::Zeroizing<String>,
     tx: &mut Tx,
 ) -> bool {
     if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) { return false; }
@@ -737,7 +737,7 @@ pub(crate) fn edit_replace(
     host: &mut SemanticHost<'_>,
     app: &mut dyn AppDriver,
     path: String,
-    value: zeroize::Zeroizing<String>,
+    value: rune_core::zeroize::Zeroizing<String>,
     tx: &mut Tx,
 ) -> bool {
     if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) { return false; }
