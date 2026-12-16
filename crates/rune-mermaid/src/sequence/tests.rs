@@ -147,3 +147,89 @@ fn long_messages_widen_their_gap() {
     let wide = crate::scene("sequenceDiagram\nA->>B: a much longer message that needs room", &paint, None).unwrap();
     assert!(wide.size[0] > narrow.size[0] + 100.0, "{:?} vs {:?}", wide.size, narrow.size);
 }
+
+#[test]
+fn self_messages_advance_autonumber_and_duplicate_create_or_many_boxes_stay_safe() {
+    let paint = DiagramStyle::neutral(false);
+    let head_x = |scene: &crate::canvas::Scene, key: &str| {
+        scene.pieces.iter().find(|p| p.key == key).expect(key).at[0]
+    };
+
+    let numbered = crate::scene(
+        "sequenceDiagram\n  autonumber\n  A->>B: first\n  B->>B: self\n  B->>A: last",
+        &paint,
+        None,
+    )
+    .expect("draws");
+    let texts: Vec<&str> = numbered.labels.iter().map(|l| l.text.as_str()).collect();
+    assert!(texts.contains(&"1") && texts.contains(&"2") && texts.contains(&"3"), "labels={texts:?}");
+
+    let plain_self = crate::scene(
+        "sequenceDiagram\n  participant A\n  participant B\n  A->>A: check local session cache hit now",
+        &paint,
+        None,
+    )
+    .expect("draws");
+    let auto_self = crate::scene(
+        "sequenceDiagram\n  autonumber\n  participant A\n  participant B\n  A->>A: check local session cache hit now",
+        &paint,
+        None,
+    )
+    .expect("draws");
+    let gap_plain = head_x(&plain_self, "n:p1") - head_x(&plain_self, "n:p0");
+    let gap_auto = head_x(&auto_self, "n:p1") - head_x(&auto_self, "n:p0");
+    assert!(gap_auto > gap_plain + 15.0, "{gap_auto} vs {gap_plain}");
+
+    let dup = seq(
+        "sequenceDiagram\n  create participant A\n  create participant A\n  A->>B: hi\n  create actor B",
+    );
+    let creates: Vec<usize> = dup
+        .events
+        .iter()
+        .filter_map(|e| if let Event::Create(i) = *e { Some(i) } else { None })
+        .collect();
+    assert_eq!(creates, vec![0], "only the first declaration emits Event::Create");
+    assert!(draw(&dup, &paint).is_some());
+
+    let nested = seq("sequenceDiagram\n  box Outer\n  box Inner\n  participant A\n  end\n  A->>B: hi");
+    assert_eq!(nested.boxes.len(), 1);
+    assert_eq!(nested.participants[0].group, Some(0));
+    assert_eq!(nested.participants[1].group, None);
+
+    let many_boxes = format!("sequenceDiagram\n{}  A->>B: hi\n", "  box\n  end\n".repeat(4));
+    assert!(matches!(
+        crate::try_parse_with(&many_boxes, 4),
+        Err(crate::MermaidError::ItemLimitExceeded { limit: 4, kind: "items", .. })
+    ));
+    assert!(crate::try_parse_with(&many_boxes, 5).is_ok());
+
+    let narrow_note = crate::scene("sequenceDiagram\n  A->>B: x\n  B->>C: y\n  Note over B: ok", &paint, None)
+        .expect("draws");
+    let wide_note = crate::scene(
+        "sequenceDiagram\n  A->>B: x\n  B->>C: y\n  Note over B: a wide note with many short words in it so it sits wide",
+        &paint,
+        None,
+    )
+    .expect("draws");
+    assert!(
+        head_x(&wide_note, "n:p1") - head_x(&wide_note, "n:p0")
+            > head_x(&narrow_note, "n:p1") - head_x(&narrow_note, "n:p0") + 20.0
+    );
+    assert!(
+        head_x(&wide_note, "n:p2") - head_x(&wide_note, "n:p1")
+            > head_x(&narrow_note, "n:p2") - head_x(&narrow_note, "n:p1") + 20.0
+    );
+
+    let narrow_span = crate::scene("sequenceDiagram\n  A->>B: x\n  Note over A, B: ok", &paint, None)
+        .expect("draws");
+    let wide_span = crate::scene(
+        "sequenceDiagram\n  A->>B: x\n  Note over B, A: a wide note with many short words in it so it spans wide",
+        &paint,
+        None,
+    )
+    .expect("draws");
+    assert!(
+        head_x(&wide_span, "n:p1") - head_x(&wide_span, "n:p0")
+            > head_x(&narrow_span, "n:p1") - head_x(&narrow_span, "n:p0") + 20.0
+    );
+}

@@ -224,12 +224,20 @@ pub(crate) fn parse_color_spec(s: &str) -> Option<Color> {
         None
     };
     if let Some(inner) = rgb_inner {
-        let mut nums = inner.split(',').filter_map(|p| p.trim().parse::<f32>().ok());
-        if let (Some(r), Some(g), Some(b)) = (nums.next(), nums.next(), nums.next()) {
-            let [r, g, b] = [r, g, b].map(|v| rune::color::srgb_decode((v / 255.0).clamp(0.0, 1.0)));
-            let a = nums.next().unwrap_or(1.0).clamp(0.0, 1.0);
-            return Some(Color { r, g, b, a });
+        let mut parts = inner.split(',');
+        let parse_ch = |raw: &str| raw.trim().parse::<f32>().ok().filter(|v| v.is_finite());
+        let r = parse_ch(parts.next()?)?;
+        let g = parse_ch(parts.next()?)?;
+        let b = parse_ch(parts.next()?)?;
+        let a = match parts.next() {
+            Some(raw) => parse_ch(raw)?,
+            None => 1.0,
+        };
+        if parts.next().is_some() {
+            return None;
         }
+        let [r, g, b] = [r, g, b].map(|v| rune::color::srgb_decode((v / 255.0).clamp(0.0, 1.0)));
+        return Some(Color { r, g, b, a: a.clamp(0.0, 1.0) });
     }
     let bytes = s.as_bytes();
     if !s.is_ascii() || bytes.len() > 16 {
