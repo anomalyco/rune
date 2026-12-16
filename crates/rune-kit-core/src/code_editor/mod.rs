@@ -39,6 +39,8 @@ mod highlight;
 mod highlight_large_tests;
 #[cfg(test)]
 mod hover_offset_tests;
+#[cfg(test)]
+mod multi_caret_tests;
 mod source;
 #[cfg(test)]
 mod parity_and_layout_tests;

@@ -472,7 +472,7 @@ impl Caret {
 
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
-pub enum CaretStamp { Single(usize, usize, Affinity), Multi(Vec<Caret>, Affinity) }
+pub enum CaretStamp { Single(usize, usize, Affinity), Multi(Vec<Caret>, Affinity, u64) }
 
 impl CaretStamp {
     pub fn same_carets(&self, other: &Self) -> bool { self == other }
