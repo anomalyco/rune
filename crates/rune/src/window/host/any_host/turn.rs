@@ -139,20 +139,23 @@ impl Host {
         let active = self.poll_pace_active();
         let rt = self.app.rt();
         let Some(w) = self.win.as_mut() else { return };
-        let window = &w.window;
-        w.native.poll_pace.sync_with(rt, now, active, |previous, polled| {
+        let mut poll_pace = w.native.poll_pace;
+        poll_pace.sync_with(rt, now, active, |previous, polled| {
             #[cfg(target_os = "windows")]
             {
                 let _ = polled;
-                let mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+                let mhz = w
+                    .cached_display_hz()
+                    .and_then(crate::window::host::draw::settle_pace::hz_to_millihertz);
                 crate::platform::win32::vsync_grid(now, mhz, previous)
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let mhz = crate::window::poll_pace::window_refresh_mhz(window);
+                let mhz = crate::window::poll_pace::window_refresh_mhz(&w.window);
                 crate::window::poll_pace::monitor_grid(mhz, previous, polled)
             }
         });
+        w.native.poll_pace = poll_pace;
     }
 
     /// The runtime's next timer as the loop waits for it and checks it on wake. On Windows and
