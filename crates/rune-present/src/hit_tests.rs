@@ -591,7 +591,8 @@ fn presented_frame_ring_and_presenter_count_evictions_on_capacity_overflow() {
         spring: Some(Spring::new(0.4, 0.0)),
     });
     let f2 = presenter.apply_patch(patch, 0.010).unwrap().unwrap();
-    let f3 = presenter.sample_at(0.020).unwrap();
+    let t3 = presenter.next_wake_time().unwrap();
+    let f3 = presenter.sample_at(t3).unwrap();
     assert!(ring.push(std::sync::Arc::clone(&f2)).is_none());
     assert!(ring.push(std::sync::Arc::clone(&f3)).is_none());
     assert_eq!(ring.len(), cap);
@@ -600,7 +601,8 @@ fn presented_frame_ring_and_presenter_count_evictions_on_capacity_overflow() {
     assert_eq!(presenter.stats().history_evictions, 0);
 
     // Pushing capacity + 1 increments evictions by 1 even though every frame was harvested.
-    let f4 = presenter.sample_at(0.030).unwrap();
+    let t4 = presenter.next_wake_time().unwrap();
+    let f4 = presenter.sample_at(t4).unwrap();
     let evicted = ring.push(std::sync::Arc::clone(&f4));
     assert_eq!(evicted.map(|f| f.frame_id), Some(f1.frame_id));
     assert_eq!(ring.evictions(), 1);
@@ -608,7 +610,8 @@ fn presented_frame_ring_and_presenter_count_evictions_on_capacity_overflow() {
     assert_eq!(presenter.history_evictions(), 1);
     assert_eq!(presenter.stats().history_evictions, 1);
 
-    let f5 = presenter.sample_at(0.040).unwrap();
+    let t5 = presenter.next_wake_time().unwrap();
+    let f5 = presenter.sample_at(t5).unwrap();
     assert_eq!(
         ring.push(std::sync::Arc::clone(&f5)).map(|f| f.frame_id),
         Some(f2.frame_id)
