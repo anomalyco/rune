@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use rune::{Color, El, Shape, TextStyle, canvas, col, el, row, text};
 
@@ -43,11 +43,23 @@ pub(crate) fn hover<S: 'static>(f: impl Fn(&mut S, Option<usize>) + 'static) -> 
     })
 }
 
-/// A round step near `raw`: 1, 2 or 5 times a power of ten.
-pub(crate) fn nice(raw: f32) -> f32 {
-    let p = 10f32.powf(raw.max(1e-9).log10().floor());
+fn nice_f64(raw: f64) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 1.0;
+    }
+    let raw = raw.max(f64::MIN_POSITIVE);
+    let p = 10f64.powi(raw.log10().floor() as i32);
+    if p == 0.0 || !p.is_finite() {
+        return raw;
+    }
     let m = raw / p;
     p * [1.0, 2.0, 5.0].into_iter().find(|&s| m <= s).unwrap_or(10.0)
+}
+
+/// A round step near `raw`: 1, 2 or 5 times a power of ten.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn nice(raw: f32) -> f32 {
+    nice_f64(f64::from(raw)) as f32
 }
 
 /// A value axis: its ends, rounded out to whole steps and taking in zero, and the ticks between.
@@ -61,33 +73,48 @@ pub(crate) struct Scale {
 impl Scale {
     /// The scale over the finite `values` (zero and one when there are none), or over `range`.
     pub fn new(values: impl IntoIterator<Item = f32>, range: Option<[f32; 2]>) -> Scale {
+        let (fmin, fmax) = (f64::from(f32::MIN), f64::from(f32::MAX));
         let (lo, hi, step) = match range {
             Some([a, b]) if a.is_finite() && b.is_finite() && a != b => {
+                let (a, b) = (f64::from(a), f64::from(b));
                 let (lo, hi) = (a.min(b), a.max(b));
-                (lo, hi, nice((hi - lo) / 4.0))
+                (lo, hi, nice_f64((hi - lo) / 4.0))
             }
             _ => {
-                let (lo, hi) = values
-                    .into_iter()
-                    .filter(|v| v.is_finite())
-                    .fold((0.0f32, 0.0f32), |(a, b), v| (a.min(v), b.max(v)));
-                let hi = if hi - lo < 1e-9 { lo + 1.0 } else { hi };
-                let step = nice((hi - lo) / 4.0);
-                ((lo / step).floor() * step, (hi / step).ceil() * step, step)
+                let (lo, hi) = values.into_iter().filter(|v| v.is_finite()).fold((0.0f64, 0.0f64), |(a, b), v| {
+                    let v = f64::from(v);
+                    (a.min(v), b.max(v))
+                });
+                let hi = if hi <= lo { lo + 1.0 } else { hi };
+                let step = nice_f64((hi - lo) / 4.0);
+                (((lo / step).floor() * step).clamp(fmin, fmax), ((hi / step).ceil() * step).clamp(fmin, fmax), step)
             }
         };
         let first = (lo / step - 1e-3).ceil();
-        let ticks = (0..12)
-            .map(|k| (first + k as f32) * step)
+        let mut ticks: Vec<f32> = (0_i32..12)
+            .map(|k| (first + f64::from(k)) * step)
             .take_while(|t| *t <= hi + step * 1e-3)
-            .map(|t| if t.abs() < step * 1e-3 { 0.0 } else { t })
+            .map(|t| (if t.abs() < step * 1e-3 { 0.0 } else { t }) as f32)
+            .filter(|t| t.is_finite())
             .collect();
-        Scale { lo, hi, ticks }
+        ticks.dedup();
+        Scale { lo: lo as f32, hi: hi as f32, ticks }
     }
 
     /// Where `v` falls between the ends, 0 at `lo` and 1 at `hi` (clamped).
     pub fn frac(&self, v: f32) -> f32 {
-        ((v - self.lo) / (self.hi - self.lo)).clamp(0.0, 1.0)
+        if v.is_nan() {
+            return 0.0;
+        }
+        if v.is_infinite() {
+            return if v.is_sign_positive() { 1.0 } else { 0.0 };
+        }
+        let lo = f64::from(self.lo);
+        let span = f64::from(self.hi) - lo;
+        if !span.is_finite() || span <= 0.0 {
+            return 0.0;
+        }
+        ((f64::from(v) - lo) / span).clamp(0.0, 1.0) as f32
     }
 }
 
@@ -137,7 +164,24 @@ const PLOT_WIDTH_EPS: f32 = 0.5;
 const MAX_STRIDE_PROBES: usize = 64;
 
 #[derive(Default)]
-pub(crate) struct PlotWidths(HashMap<Box<str>, Rc<Cell<Option<f32>>>>);
+pub(crate) struct PlotWidths(HashMap<Box<str>, Rc<Cell<Option<f32>>>>, u64, HashMap<Box<str>, Vec<Weak<()>>>);
+
+fn alloc_ordinal(pins: &mut Vec<Weak<()>>, weak: Weak<()>) -> Option<usize> {
+    let ordinal = if let Some(pos) = pins.iter().position(|w| w.strong_count() == 0) {
+        pins[pos] = weak;
+        pos
+    } else if pins.len() >= MAX_PLOT_WIDTHS {
+        return None;
+    } else {
+        let pos = pins.len();
+        pins.push(weak);
+        pos
+    };
+    while pins.last().is_some_and(|w| w.strong_count() == 0) {
+        pins.pop();
+    }
+    Some(ordinal)
+}
 
 fn update_plot_width(cell: &Cell<Option<f32>>, width: f32) -> bool {
     if !width.is_finite() || width <= 0.0 || cell.get().is_some_and(|prev| (prev - width).abs() <= PLOT_WIDTH_EPS) {
@@ -158,6 +202,38 @@ impl PlotWidths {
                 self.0.shrink_to(cap);
             }
         }
+        self.1 = 0;
+        self.2 = HashMap::new();
+    }
+
+    /// Claims a plot-width cell for `key` within the current runtime commit, disambiguating live
+    /// sibling charts that share `key` via `pass` tokens while reusing discarded-pass slots.
+    pub(crate) fn claim_cell(&mut self, key: &str, pass: &Rc<()>) -> Rc<Cell<Option<f32>>> {
+        let commit_gen = rune::runtime_commit_generation();
+        if commit_gen == 0 {
+            return self.cell(key);
+        }
+        if commit_gen != self.1 {
+            self.1 = commit_gen;
+            self.2.clear();
+        }
+        let weak = Rc::downgrade(pass);
+        let ordinal = if let Some(pins) = self.2.get_mut(key) {
+            let Some(ordinal) = alloc_ordinal(pins, weak) else {
+                return Rc::new(Cell::new(None));
+            };
+            ordinal
+        } else {
+            if self.2.len() >= MAX_PLOT_WIDTHS {
+                self.2.retain(|_, pins| pins.iter().any(|w| w.strong_count() > 0));
+                if self.2.len() >= MAX_PLOT_WIDTHS {
+                    return Rc::new(Cell::new(None));
+                }
+            }
+            self.2.insert(key.into(), vec![weak]);
+            0
+        };
+        if ordinal == 0 { self.cell(key) } else { self.cell(&format!("{key}#{ordinal}")) }
     }
 
     pub(crate) fn cell(&mut self, key: &str) -> Rc<Cell<Option<f32>>> {
@@ -439,14 +515,18 @@ impl Frame<'_> {
         if self.auto_fit_x {
             let hide_strip = self.max_x_labels == Some(0);
             let widths = if hide_strip { Rc::from([]) } else { measure_x_labels(self.labels, self.bands, font) };
-            let width_cell = (self.bands > 1 && !hide_strip && widths.iter().any(Option::is_some))
-                .then(|| plot_widths_slot().borrow_mut().cell(self.key));
-            let plot_width = width_cell.as_ref().and_then(|c| c.get());
+            let width_claim = (self.bands > 1 && !hide_strip && widths.iter().any(Option::is_some)).then(|| {
+                let pass = Rc::new(());
+                let cell = plot_widths_slot().borrow_mut().claim_cell(self.key, &pass);
+                (cell, pass)
+            });
+            let plot_width = width_claim.as_ref().and_then(|(c, _)| c.get());
             let placed = plan_x_labels(self.bands, &widths, plot_width, self.max_x_labels, X_LABEL_MIN_GAP);
-            if let Some(width_cell) = width_cell {
+            if let Some((width_cell, pass)) = width_claim {
                 let rendered = placed.clone();
                 let (bands, max_x) = (self.bands, self.max_x_labels);
                 plot = plot.on_layout_any(move |rect, tx| {
+                    let _keep_alive = &pass;
                     // Only a width change that moves the labels needs a rebuild.
                     if !update_plot_width(&width_cell, rect[2])
                         || plan_x_labels(bands, &widths, Some(rect[2]), max_x, X_LABEL_MIN_GAP) == rendered
