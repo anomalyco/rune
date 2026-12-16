@@ -33,7 +33,7 @@ pub(crate) use decode::{
 use decode::{decode_region_to_straight_linear, decode_region_to_straight_rgba};
 
 pub use rune_el::frame::capture::{CaptureError, FramePixels, LinearFramePixels};
-pub(crate) use rune_el::frame::capture::{CaptureFn, CaptureKind, CaptureRequest, CapturedData};
+pub(crate) use rune_el::frame::capture::{CaptureKind, CapturedData};
 
 
 pub(crate) use rune_el::runtime_pods::frame::{CaptureQueue, PendingCapture};
