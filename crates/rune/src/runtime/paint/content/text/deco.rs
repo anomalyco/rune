@@ -445,12 +445,16 @@ impl RuntimeCore {
         }
         let spec = self.tree.nodes[i].text()?;
         if opening {
-            self.paint.deco_scratch.sort_by_key(|d| (d.line_index, Self::deco_sort_key(d)));
+            rune_core::sort::sort_by_u64_key_stable(&mut self.paint.deco_scratch, |d| {
+                (u64::from(d.line_index) << 8) | u64::from(Self::deco_sort_key(d))
+            });
         } else if Self::deco_needs_sort(spec) {
             // Adjacent backgrounds overlap by bg_pad. Paint ringed chips after
             // plain fills so a neighboring fill cannot erase an inset edge;
             // keep underlines/strikes/overlines above both. No sorting on the ringless path.
-            self.paint.deco_scratch.sort_by_key(Self::deco_sort_key);
+            rune_core::sort::sort_by_u64_key_stable(&mut self.paint.deco_scratch, |d| {
+                u64::from(Self::deco_sort_key(d))
+            });
         }
         if base_d_origin != base_rest || tk != 1.0 {
             for d in &mut self.paint.deco_scratch {

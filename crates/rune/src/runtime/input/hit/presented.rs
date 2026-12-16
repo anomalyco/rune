@@ -59,7 +59,7 @@ fn collect_layer_slots(
         );
         slots.push((raw_slot.min(base_len), ci, clip, origin));
     }
-    slots.sort_by_key(|s| std::cmp::Reverse(s.0));
+    rune_core::sort::sort_by_u64_key_stable(&mut slots, |s| !(s.0 as u64));
     slots
 }
 

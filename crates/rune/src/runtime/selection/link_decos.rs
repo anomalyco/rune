@@ -247,7 +247,7 @@ impl RuntimeCore {
             }
         }
         if had_regular && !pill_spans.is_empty() {
-            out.sort_by_key(|&(k, _)| k);
+            rune_core::sort::sort_by_u64_key_stable(&mut out, |&(k, _)| k as u64);
         }
         out
     }
