@@ -1,5 +1,5 @@
 use super::lanes::{self, scalar};
-use super::{Src, q};
+use super::{Src, lerp_rgba, lerp_row_const_cov, opaque, q, steps, write_opaque_row};
 use crate::render::cpu_boot::raster::{LCD_MEAN_ENTRIES, lcd_mean_exact};
 
 fn pattern_bytes(len: usize, seed: u32) -> Vec<u8> {
@@ -459,6 +459,108 @@ fn over_mask_layer_row_matches_scalar_oracle_across_modes_gammas_and_widths() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn opaque_matches_lerp_rgba_exhaustively_when_steps_cov_is_255() {
+    // Exhaustive over all 256 source and 256 destination byte levels at cov == 1.0, including
+    // transparent col[3] < 1.0 (gated on steps(cov) == 255.0, never col[3] == 1.0).
+    assert_eq!(steps(1.0), 255.0);
+    for s in 0u8..=255 {
+        let cf = s as f32 / 255.0;
+        let col = [
+            cf,
+            (255 - s) as f32 / 255.0,
+            s.wrapping_mul(37) as f32 / 255.0,
+            s.wrapping_mul(13) as f32 / 255.0,
+        ];
+        let want = opaque(col);
+        for d in 0u8..=255 {
+            let mut got = [d, d.wrapping_add(73), d.wrapping_add(149), d.wrapping_add(211)];
+            lerp_rgba(&mut got, col, 1.0);
+            assert_eq!(got, want, "cov=1.0 mismatch at s={s} d={d}");
+        }
+    }
+
+    // Smallest f32 cov where steps(cov) == 255.0 plus nearby rounding/clamping values.
+    let mut min_255 = 254.5f32 / 255.0;
+    while steps(min_255) < 255.0 {
+        min_255 = f32::from_bits(min_255.to_bits() + 1);
+    }
+    assert_eq!(steps(f32::from_bits(min_255.to_bits() - 1)), 254.0);
+    let below_one = f32::from_bits(1.0f32.to_bits() - 1);
+    let covs = [min_255, 254.6 / 255.0, 254.9 / 255.0, below_one, 1.0, 1.25];
+    let arbitrary_cols: &[[f32; 4]] = &[
+        [0.0, 0.0, 0.0, 0.0],
+        [0.5, 0.5, 0.5, 0.0],
+        [200.51 / 255.0, 127.5 / 255.0, 1.49 / 255.0, 0.35],
+        [-0.25, 1.75, 0.999, 0.5],
+        [1.0, 0.25, 0.75, 1.0],
+    ];
+    for &cov in &covs {
+        assert_eq!(steps(cov), 255.0, "expected steps({cov}) == 255.0");
+        for &col in arbitrary_cols {
+            let scaled = if cov == 1.0 { col } else { col.map(|v| v * cov) };
+            let want = opaque(scaled);
+            for d in [0u8, 1, 127, 128, 254, 255] {
+                let mut got = [d, 255 - d, d ^ 0x55, d ^ 0xaa];
+                lerp_rgba(&mut got, col, cov);
+                assert_eq!(got, want, "steps(cov)==255 mismatch at cov={cov} col={col:?} d={d}");
+            }
+        }
+        if cov <= 1.0 {
+            // On exact u8/255 grid channels, opaque(col) itself matches lerp_rgba(dst, col, cov).
+            for s in 0u8..=255 {
+                let col = [s as f32 / 255.0; 4];
+                let mut got = [17, 128, 241, 255];
+                lerp_rgba(&mut got, col, cov);
+                assert_eq!(got, opaque(col), "u8 grid mismatch at cov={cov} s={s}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lerp_row_const_cov_and_steps_zero_match_lerp_rgba() {
+    // Verify steps(cov) == 0.0 aligns identically with Painter::put_lerp's cov * 255.0 <= 0.5 skip.
+    let mut min_nonzero = 0.5f32 / 255.0;
+    while steps(min_nonzero) == 0.0 {
+        assert!(min_nonzero * 255.0 <= 0.5);
+        min_nonzero = f32::from_bits(min_nonzero.to_bits() + 1);
+    }
+    assert!(min_nonzero * 255.0 > 0.5);
+
+    let covs = [min_nonzero, 1.0 / 255.0, 0.13, 127.0 / 255.0, 0.5, 254.0 / 255.0, 254.5 / 255.0];
+    let widths = [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 17, 33];
+    for &cov in &covs {
+        let sc = steps(cov);
+        assert!(sc > 0.0 && sc < 255.0, "cov={cov} sc={sc}");
+        let keep = 1.0 - sc / 255.0;
+        for &w in &widths {
+            let seed = pattern_bytes(w * 4, 0xC0DE + w as u32);
+            let cols: Vec<[f32; 4]> = (0..w)
+                .map(|i| {
+                    let t = (i * 19 + 3) as f32 / 100.0;
+                    [(t * 0.7).fract(), (t * 0.3).fract(), 0.5, (i % 5) as f32 * 0.25]
+                })
+                .collect();
+            let mut got = seed.clone();
+            lerp_row_const_cov(&mut got, cov, keep, |idx| cols[idx]);
+            let mut want = seed.clone();
+            for (idx, p) in want.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                lerp_rgba(p, cols[idx], cov);
+            }
+            assert_eq!(got, want, "lerp_row_const_cov mismatch at cov={cov} w={w}");
+
+            let mut got_opaque = seed;
+            write_opaque_row(&mut got_opaque, |idx| cols[idx]);
+            let mut want_opaque = vec![0u8; w * 4];
+            for (idx, p) in want_opaque.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                lerp_rgba(p, cols[idx], 1.0);
+            }
+            assert_eq!(got_opaque, want_opaque, "write_opaque_row mismatch at w={w}");
         }
     }
 }

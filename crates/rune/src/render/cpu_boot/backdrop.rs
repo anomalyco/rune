@@ -7,12 +7,28 @@
 
 use std::sync::Mutex;
 
+mod composite;
+
+#[cfg(test)]
+pub(super) use composite::composite;
+pub(super) use composite::{BlurredRow, ClipGuard, interior};
+
 use super::raster::{Exec, f16_bits_to_f32x4, f32x4_to_f16_bits};
-use super::shade::{Clip, sd_rounded};
 use crate::render::Instance;
 use crate::render::backdrop_blur::level_scissor;
 pub(super) use crate::render::backdrop_blur::{Plan as Record, plan_region as plan};
 use crate::render::instance::shader_consts;
+
+/// Exact 0-ULP lookup table mapping an 8-bit channel (`0..=255`) to `b as f32 / 255.0`.
+pub(super) const BYTE_TO_UNORM: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        lut[b] = b as f32 / 255.0;
+        b += 1;
+    }
+    lut
+};
 
 /// The composite's pixels: the rect inside its clip, by whole pixels (the GPU's scissor).
 pub(super) fn bounds(i: &Instance, viewport: (u32, u32)) -> [i32; 4] {
@@ -95,6 +111,7 @@ impl Level {
     }
 
     /// A linear-filtered sample at `uv`, clamped to the edge, as the pyramid's sampler takes it.
+    #[cfg(test)]
     fn sample(&self, uv: [f32; 2]) -> [f32; 4] {
         bilinear(uv, self.w, self.h, |x, y| self.texel(x, y))
     }
@@ -123,6 +140,7 @@ fn tap(x: &Axis, y: &Axis, texel: impl Fn(u32, u32) -> [f32; 4]) -> [f32; 4] {
     mix(mix(texel(x.i0, y.i0), texel(x.i1, y.i0), x.f), mix(texel(x.i0, y.i1), texel(x.i1, y.i1), x.f), y.f)
 }
 
+#[cfg(test)]
 fn bilinear(uv: [f32; 2], w: u32, h: u32, texel: impl Fn(u32, u32) -> [f32; 4]) -> [f32; 4] {
     let (x, y) = (uv[0] * w as f32 - 0.5, uv[1] * h as f32 - 0.5);
     let (fx0, fy0) = (x.floor(), y.floor());
@@ -654,27 +672,6 @@ fn down13(s: impl Fn([f32; 2]) -> [f32; 4]) -> [f32; 4] {
         s([-1.0, 1.0]), s([1.0, 1.0]),
         s([-2.0, 2.0]), s([0.0, 2.0]), s([2.0, 2.0]),
     ])
-}
-
-/// The composite at pixel centre `p`: the blurred (and optionally colour-matrix filtered)
-/// premultiplied sample and the rounded-rect, clip, and opacity coverage in `0..=1`.
-pub(super) fn composite(
-    b: &Blurred,
-    i: &Instance,
-    clip: &Clip,
-    p: [f32; 2],
-    filter: Option<crate::color_matrix::ColorMatrix>,
-    srgb_blend: bool,
-) -> ([f32; 4], f32) {
-    let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
-    let d = sd_rounded([p[0] - i.rect[0] - half[0], p[1] - i.rect[1] - half[1]], half, i.radii);
-    let cov = (0.5 - d).clamp(0.0, 1.0) * clip.alpha(p) * i.fill[3];
-    if cov <= 0.0 { return ([0.0; 4], 0.0); }
-    let mut col = b.up.sample([(p[0] - b.place[0]) / b.place[2], (p[1] - b.place[1]) / b.place[3]]);
-    if let Some(matrix) = filter {
-        col = matrix.apply_premul(col, srgb_blend);
-    }
-    (col, cov)
 }
 
 #[cfg(test)]
