@@ -443,6 +443,65 @@ pub(super) fn justify_shift_before_pos(broken: &BrokenParagraph, line_index: usi
     shift
 }
 
+pub(super) fn justify_shift_at_byte(broken: &BrokenParagraph, line_index: usize, byte: usize) -> f32 {
+    let Some(extra) = broken.line(line_index).and_then(LineView::extra) else { return 0.0 };
+    if extra.justify_per_gap == 0.0 { return 0.0; }
+    let range = broken.line_item_range(line_index);
+    let shaped = &broken.shaped;
+    let total_clusters = shaped.clusters.len();
+    let mut shift = 0.0_f32;
+    let mut found_shift: Option<f32> = None;
+    let mut best_after: Option<(usize, f32)> = None;
+    for &it in &broken.items[range] {
+        if it.is_inline_box() { continue; }
+        let sl = broken.glyph_slices[it.index as usize];
+        let sl_start = sl.cluster_start as usize;
+        let sl_end = sl.cluster_end as usize;
+        if sl_start >= sl_end { continue; }
+        let rtl = it.bidi_level().is_rtl();
+        let mut item_total = 0.0_f32;
+        let mut before_in_item = 0.0_f32;
+        let mut hit_in_item = false;
+        let mut ci = sl_start;
+        while ci < sl_end {
+            if shaped.clusters[ci].is_ligature_cont() {
+                ci += 1;
+                continue;
+            }
+            let mut atom_end = ci + 1;
+            while atom_end < total_clusters && shaped.clusters[atom_end].is_ligature_cont() {
+                atom_end += 1;
+            }
+            let atom_start_b = shaped.cluster_byte_range(ci).start;
+            let atom_end_b = shaped.cluster_byte_range(atom_end.min(sl_end) - 1).end;
+            let is_gap = shaped.clusters[ci].is_space_or_nbsp() && (atom_end as u32) <= extra.justify_end_cluster;
+            if byte >= atom_start_b && byte < atom_end_b {
+                hit_in_item = true;
+                if !rtl {
+                    before_in_item = item_total;
+                }
+            }
+            if is_gap {
+                item_total += extra.justify_per_gap;
+                if rtl && atom_start_b >= byte {
+                    before_in_item += extra.justify_per_gap;
+                }
+            }
+            ci = atom_end.min(sl_end);
+        }
+        if hit_in_item {
+            found_shift = Some(shift + before_in_item);
+            break;
+        }
+        let last_end = shaped.cluster_byte_range(sl_end - 1).end;
+        if last_end <= byte && best_after.is_none_or(|(pe, _)| last_end >= pe) {
+            best_after = Some((last_end, if rtl { shift } else { shift + item_total }));
+        }
+        shift += item_total;
+    }
+    found_shift.or_else(|| best_after.map(|(_, s)| s)).unwrap_or(0.0)
+}
+
 /// Zero-allocation iterator over a single [`ClusterView`]'s glyphs.
 #[derive(Clone, Copy)]
 pub struct ClusterGlyphs<'a> {

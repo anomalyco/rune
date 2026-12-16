@@ -516,27 +516,27 @@ fn keep_with_next_width_sweep_glues_box_to_following_word() {
         ("wrap_anywhere", Alignment::Start, true, false, false),
     ];
 
-    // Both attached ("prev [2]In...") and space-separated ("prev [2] In...").
-    for (case_label, body, box_at, next_byte) in [
-        ("attached", "prev In the beginning there was light", 5usize, 5usize),
-        ("spaced", "prev  In the beginning there was light", 5usize, 6usize),
+    // Attached, ASCII-space, tab, and ideographic-space separated ("prev [2]<ws>In...").
+    for (case_label, body, box_at, next_byte, check_plain_orphan) in [
+        ("attached", "prev In the beginning there was light", 5usize, 5usize, true),
+        ("spaced", "prev  In the beginning there was light", 5usize, 6usize, true),
+        ("tabbed", "prev \tIn the beginning there was light", 5usize, 6usize, false),
+        ("ideographic", "prev \u{3000}In the beginning there was light", 5usize, 5 + '\u{3000}'.len_utf8(), false),
     ] {
         let keep_run = [InlineBoxRun { at: box_at as u32, slot: slot_keep, child: 0 }];
-        let plain_run = [InlineBoxRun { at: box_at as u32, slot: slot_plain, child: 0 }];
-
-        // Without keep_with_next, some width in 1..=240 strands the box before "In".
-        let mut saw_orphan_without_flag = false;
-        for w in (1..=240).rev() {
-            let l = lay_spec(&mut ts, body, &plain_run, style, Some(w as f32), Alignment::Start, false, false, false, crate::TextDir::Auto);
-            let box_line = positioned_boxes(&l)[0].0;
-            if box_line != line_of_byte(&l, next_byte) {
-                saw_orphan_without_flag = true;
-                break;
+        if check_plain_orphan {
+            let plain_run = [InlineBoxRun { at: box_at as u32, slot: slot_plain, child: 0 }];
+            let mut saw_orphan_without_flag = false;
+            for w in (1..=240).rev() {
+                let l = lay_spec(&mut ts, body, &plain_run, style, Some(w as f32), Alignment::Start, false, false, false, crate::TextDir::Auto);
+                if positioned_boxes(&l)[0].0 != line_of_byte(&l, next_byte) {
+                    saw_orphan_without_flag = true;
+                    break;
+                }
             }
+            assert!(saw_orphan_without_flag, "{case_label}: expected plain box to orphan at some width");
         }
-        assert!(saw_orphan_without_flag, "{case_label}: expected plain box to orphan at some width");
 
-        // With keep_with_next(true), box stays on the same line as 'I' across every width and mode.
         for (mode, align, wrap_any, pretty, total_fit) in modes {
             let mut widths: Vec<f32> = (1..=240).rev().step_by(3).map(|w| w as f32).collect();
             widths.push(1.0);
@@ -568,61 +568,68 @@ fn keep_with_prev_width_sweep_glues_box_to_preceding_word() {
     let style = TextStyle::new(14.0, 400.0);
     let slot_keep = InlineBox::new(18.0, 14.0).keep_with_prev(true);
     let slot_plain = InlineBox::new(18.0, 14.0);
-
-    // Attached ("see word[1] next") across all modes including wrap_anywhere.
-    let body_att = "see word next paragraph tail";
-    let att_keep = [InlineBoxRun { at: 8, slot: slot_keep, child: 0 }];
-    let att_plain = [InlineBoxRun { at: 8, slot: slot_plain, child: 0 }];
-    let mut saw_break_without_flag = false;
-    for w in (1..=240).rev() {
-        let l = lay_spec(&mut ts, body_att, &att_plain, style, Some(w as f32), Alignment::Start, false, false, false, crate::TextDir::Auto);
-        if positioned_boxes(&l)[0].0 != line_of_byte(&l, 7) {
-            saw_break_without_flag = true;
-            break;
-        }
-    }
-    assert!(saw_break_without_flag, "plain trailing box should wrap away from 'word' at some width");
-
-    for (mode, align, wrap_any, pretty, total_fit) in [
+    let modes = [
         ("greedy", Alignment::Start, false, false, false),
         ("pretty", Alignment::Start, false, true, false),
         ("justify", Alignment::Justify, false, false, true),
         ("wrap_anywhere", Alignment::Start, true, false, false),
+    ];
+
+    // Attached, ASCII-space, tab, and ideographic-space separated across ALL 4 modes (incl. wrap_anywhere).
+    for (case_label, body, box_at, check_plain_break) in [
+        ("attached", "see word next paragraph tail", 8usize, true),
+        ("spaced", "see word  next paragraph tail", 9usize, false),
+        ("tabbed", "see word\t next paragraph tail", 9usize, false),
+        ("ideographic", "see word\u{3000} next paragraph tail", 8 + '\u{3000}'.len_utf8(), false),
     ] {
-        let mut widths: Vec<f32> = (1..=240).rev().step_by(3).map(|w| w as f32).collect();
-        widths.push(1.0);
-        widths.push(0.0);
-        for w in widths {
-            let l = lay_spec(&mut ts, body_att, &att_keep, style, Some(w), align, wrap_any, pretty, total_fit, crate::TextDir::Auto);
-            let placed = positioned_boxes(&l);
-            assert_eq!(placed.len(), 1, "attached/{mode} w={w}");
-            assert_eq!(
-                placed[0].0,
-                line_of_byte(&l, 7),
-                "attached/{mode} w={w}: keep_with_prev box separated from preceding word",
-            );
+        let keep_run = [InlineBoxRun { at: box_at as u32, slot: slot_keep, child: 0 }];
+        if check_plain_break {
+            let plain_run = [InlineBoxRun { at: box_at as u32, slot: slot_plain, child: 0 }];
+            let mut saw_break_without_flag = false;
+            for w in (1..=240).rev() {
+                let l = lay_spec(&mut ts, body, &plain_run, style, Some(w as f32), Alignment::Start, false, false, false, crate::TextDir::Auto);
+                if positioned_boxes(&l)[0].0 != line_of_byte(&l, 7) {
+                    saw_break_without_flag = true;
+                    break;
+                }
+            }
+            assert!(saw_break_without_flag, "{case_label}: plain trailing box should wrap away from 'word'");
+        }
+
+        for (mode, align, wrap_any, pretty, total_fit) in modes {
+            let mut widths: Vec<f32> = (1..=240).rev().step_by(3).map(|w| w as f32).collect();
+            widths.push(1.0);
+            widths.push(0.0);
+            for w in widths {
+                let l = lay_spec(&mut ts, body, &keep_run, style, Some(w), align, wrap_any, pretty, total_fit, crate::TextDir::Auto);
+                let placed = positioned_boxes(&l);
+                assert_eq!(placed.len(), 1, "{case_label}/{mode} w={w}");
+                assert_eq!(
+                    placed[0].0,
+                    line_of_byte(&l, 7),
+                    "{case_label}/{mode} w={w}: keep_with_prev box separated from preceding word",
+                );
+            }
         }
     }
 
-    // Space-separated ("see word [1] next") across greedy, pretty, justify, and min-content.
-    let body_sp = "see word  next paragraph tail";
-    let sp_keep = [InlineBoxRun { at: 9, slot: slot_keep, child: 0 }];
-    for (mode, align, pretty, total_fit) in [
-        ("greedy", Alignment::Start, false, false),
-        ("pretty", Alignment::Start, true, false),
-        ("justify", Alignment::Justify, false, true),
-    ] {
+    // Adjacent boxes "[a][1]": keep_with_prev box never splits away from preceding positive-width box.
+    let pair_body = "see  next paragraph tail";
+    let pair_runs = [
+        InlineBoxRun { at: 4, slot: InlineBox::new(22.0, 14.0), child: 0 },
+        InlineBoxRun { at: 4, slot: slot_keep, child: 1 },
+    ];
+    for (mode, align, wrap_any, pretty, total_fit) in modes {
         let mut widths: Vec<f32> = (1..=240).rev().step_by(3).map(|w| w as f32).collect();
         widths.push(1.0);
         widths.push(0.0);
         for w in widths {
-            let l = lay_spec(&mut ts, body_sp, &sp_keep, style, Some(w), align, false, pretty, total_fit, crate::TextDir::Auto);
+            let l = lay_spec(&mut ts, pair_body, &pair_runs, style, Some(w), align, wrap_any, pretty, total_fit, crate::TextDir::Auto);
             let placed = positioned_boxes(&l);
-            assert_eq!(placed.len(), 1, "spaced/{mode} w={w}");
+            assert_eq!(placed.len(), 2, "pair/{mode} w={w}");
             assert_eq!(
-                placed[0].0,
-                line_of_byte(&l, 7),
-                "spaced/{mode} w={w}: keep_with_prev box separated across space",
+                placed[0].0, placed[1].0,
+                "pair/{mode} w={w}: keep_with_prev box [1] orphaned from preceding box [a]",
             );
         }
     }
@@ -631,28 +638,30 @@ fn keep_with_prev_width_sweep_glues_box_to_preceding_word() {
 #[test]
 fn zero_width_inline_box_is_break_transparent_at_every_boundary() {
     let mut ts = TextSystem::default();
-    let mono = TextStyle::new(14.0, 400.0).mono();
-    let body = "alpha beta supercalifragilistic gamma delta";
+    // Use the embedded proportional font (Inter) so pretty_wrap and total_fit are both active.
+    let style = TextStyle::new(14.0, 400.0);
+    let body = "alpha beta supercalifragilistic gamma delta epsilon zeta end";
     let zero = InlineBox::new(0.0, 0.0);
 
     let cases = [
         ("greedy_narrow", Some(95.0), Alignment::Start, false, false, false),
         ("min_content", Some(0.0), Alignment::Start, false, false, false),
-        ("total_fit", Some(130.0), Alignment::Justify, false, false, true),
-        ("pretty", Some(140.0), Alignment::Start, false, true, false),
+        ("total_fit", Some(150.0), Alignment::Justify, false, false, true),
+        ("pretty", Some(150.0), Alignment::Start, false, true, false),
         ("wrap_anywhere", Some(60.0), Alignment::Start, true, false, false),
     ];
 
     for (label, max_w, align, wrap_any, pretty, total_fit) in cases {
-        let base = lay_spec(&mut ts, body, &[], mono, max_w, align, wrap_any, pretty, total_fit, crate::TextDir::Auto);
+        let base = lay_spec(&mut ts, body, &[], style, max_w, align, wrap_any, pretty, total_fit, crate::TextDir::Auto);
         let base_ranges: Vec<_> = base.lines().map(|l| l.text_range()).collect();
         for at in body.char_indices().map(|(i, _)| i).chain(std::iter::once(body.len())) {
             let runs = [InlineBoxRun { at: at as u32, slot: zero, child: 0 }];
-            let laid = lay_spec(&mut ts, body, &runs, mono, max_w, align, wrap_any, pretty, total_fit, crate::TextDir::Auto);
+            let laid = lay_spec(&mut ts, body, &runs, style, max_w, align, wrap_any, pretty, total_fit, crate::TextDir::Auto);
             let ranges: Vec<_> = laid.lines().map(|l| l.text_range()).collect();
             assert_eq!(ranges, base_ranges, "{label} at={at}: line ranges diverged from plain text");
-            assert!(
-                (laid.width() - base.width()).abs() < 0.01,
+            assert_eq!(
+                laid.width().to_bits(),
+                base.width().to_bits(),
                 "{label} at={at}: width {} vs base {}",
                 laid.width(),
                 base.width(),
@@ -661,28 +670,67 @@ fn zero_width_inline_box_is_break_transparent_at_every_boundary() {
         }
     }
 
+    // Kerning ("AV"), ligature ("fi"), and CRLF ("\r\n") remain completely unsplit.
+    let caret_slot = InlineBox::new(0.0, 14.0);
+    for pair in ["AV", "fi"] {
+        let plain = lay_spec(&mut ts, pair, &[], style, None, Alignment::Start, false, false, false, crate::TextDir::Auto);
+        let with_zero = lay_spec(
+            &mut ts,
+            pair,
+            &[InlineBoxRun { at: 1, slot: caret_slot, child: 0 }],
+            style,
+            None,
+            Alignment::Start,
+            false,
+            false,
+            false,
+            crate::TextDir::Auto,
+        );
+        assert_eq!(with_zero.width().to_bits(), plain.width().to_bits(), "{pair}: kerning/ligature width must stay bit-identical");
+        assert_eq!(with_zero.full_width().to_bits(), plain.full_width().to_bits(), "{pair}: full_width must stay bit-identical");
+        let b = positioned_boxes(&with_zero)[0];
+        assert!(b.1.x > 0.0 && b.1.x < plain.width(), "{pair}: zero-width box must sit strictly inside run: x={} w={}", b.1.x, plain.width());
+    }
+    let crlf_plain = lay_spec(&mut ts, "alpha\r\nbeta", &[], style, Some(200.0), Alignment::Start, false, false, false, crate::TextDir::Auto);
+    let crlf_mid = lay_spec(
+        &mut ts,
+        "alpha\r\nbeta",
+        &[InlineBoxRun { at: 6, slot: caret_slot, child: 0 }],
+        style,
+        Some(200.0),
+        Alignment::Start,
+        false,
+        false,
+        false,
+        crate::TextDir::Auto,
+    );
+    assert_eq!(crlf_plain.len(), 2);
+    assert_eq!(crlf_mid.len(), 2, "zero-width box between \\r and \\n must produce 1 explicit break, not 2");
+    assert_eq!(
+        crlf_mid.lines().map(|l| l.text_range()).collect::<Vec<_>>(),
+        crlf_plain.lines().map(|l| l.text_range()).collect::<Vec<_>>(),
+    );
+    assert_eq!(positioned_boxes(&crlf_mid)[0].0, 0);
+
     // RTL parity sweep at every UTF-8 char boundary.
     let rtl_body = "שלום עולם טוב";
-    let rtl_style = TextStyle::new(14.0, 400.0);
     let rtl_dir = crate::TextDir::Fixed(crate::Flow::Rtl);
-    let rtl_base = lay_spec(&mut ts, rtl_body, &[], rtl_style, Some(55.0), Alignment::Start, false, false, false, rtl_dir);
+    let rtl_base = lay_spec(&mut ts, rtl_body, &[], style, Some(55.0), Alignment::Start, false, false, false, rtl_dir);
     let rtl_ranges: Vec<_> = rtl_base.lines().map(|l| l.text_range()).collect();
     assert!(rtl_ranges.len() >= 2, "RTL test string should wrap");
     for at in rtl_body.char_indices().map(|(i, _)| i).chain(std::iter::once(rtl_body.len())) {
         let runs = [InlineBoxRun { at: at as u32, slot: zero, child: 0 }];
-        let laid = lay_spec(&mut ts, rtl_body, &runs, rtl_style, Some(55.0), Alignment::Start, false, false, false, rtl_dir);
+        let laid = lay_spec(&mut ts, rtl_body, &runs, style, Some(55.0), Alignment::Start, false, false, false, rtl_dir);
         let ranges: Vec<_> = laid.lines().map(|l| l.text_range()).collect();
         assert_eq!(ranges, rtl_ranges, "RTL at={at}: line ranges diverged from plain RTL");
         assert_eq!(positioned_boxes(&laid).len(), 1, "RTL at={at}: zero-width box missing");
     }
 
     // Caret affinity at soft wrap: "alpha| beta" stays on line 0; "alpha |beta" moves to line 1.
-    let style = TextStyle::new(14.0, 400.0);
     let pair = "alpha beta";
     let w_alpha = measure("alpha", &[], style, None).0;
     let w_both = measure(pair, &[], style, None).0;
     let wrap_w = (w_alpha + w_both) * 0.5;
-    let caret_slot = InlineBox::new(0.0, 14.0);
 
     let before_sp = lay_spec(
         &mut ts,

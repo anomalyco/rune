@@ -9,6 +9,7 @@ use rune_core::fx::FxHashMap;
 use super::super::shaped::{L1Class, LogicalItem, ShapedParagraph};
 use super::super::unicode::Whitespace;
 use super::super::{Alignment, AlignmentOptions, BidiLevel, BreakReason, InlineBoxKind};
+use super::step::{KeepPrevCursor, is_horizontal_ws};
 use super::{LineExtra, LineRecord, PendingItem};
 
 /// Configuration for `rune-justify` total-fit paragraph justification.
@@ -52,14 +53,13 @@ pub fn plan_total_fit(
     let mut para = FitBuilder::new(cfg.base_narrowing, cfg.options);
     let mut para_idx = 0_usize;
     let mut glue_next = false;
+    let mut keep_prev = KeepPrevCursor::new(shaped);
 
     for (item_pos, &item) in shaped.logical_items.iter().enumerate() {
         match item {
             LogicalItem::InlineBox(bi) => {
                 let ib = shaped.inline_boxes[bi as usize].inline_box;
-                if ib.kind == InlineBoxKind::OutOfFlow
-                    || (ib.transparent_break && ib.width == 0.0 && !ib.keep_with_prev && !ib.keep_with_next)
-                {
+                if ib.kind == InlineBoxKind::OutOfFlow || ib.is_transparent_overlay() {
                     continue;
                 }
                 para.ink(ib.width);
@@ -87,8 +87,10 @@ pub fn plan_total_fit(
                         let breaks = !glue_next
                             && text.as_bytes().get(at) == Some(&b' ')
                             && !cfg.no_wrap_ranges.iter().any(|&(s, e)| s <= at && at + 1 < e)
-                            && !followed_by_keep_with_prev(shaped, item_pos, atom_end);
+                            && !keep_prev.at(shaped, item_pos as u32, atom_end as u32);
                         para.space(adv, breaks);
+                    } else if is_horizontal_ws(c.whitespace()) {
+                        para.ink(adv);
                     } else {
                         para.ink(adv);
                         glue_next = false;
@@ -100,45 +102,6 @@ pub fn plan_total_fit(
     }
     para.finish(para_idx, &room_for, &mut out);
     out
-}
-
-/// Whether the next non-space in-flow item after `(item_pos, next_ci)` is an `InlineBox` with
-/// `keep_with_prev`, meaning intervening spaces stay glued to it.
-fn followed_by_keep_with_prev(shaped: &ShapedParagraph, item_pos: usize, next_ci: usize) -> bool {
-    if let LogicalItem::TextRun(ri) = shaped.logical_items[item_pos] {
-        let end = shaped.runs[ri as usize].cluster_end as usize;
-        let mut ci = next_ci;
-        while ci < end {
-            let mut atom_end = ci + 1;
-            while atom_end < end && shaped.clusters[atom_end].is_ligature_cont() { atom_end += 1; }
-            let c = shaped.clusters[ci];
-            if c.is_hard_line_break() || !c.is_space_or_nbsp() { return false; }
-            ci = atom_end;
-        }
-    }
-    for &item in &shaped.logical_items[item_pos + 1..] {
-        match item {
-            LogicalItem::InlineBox(bi) => {
-                let ib = shaped.inline_boxes[bi as usize].inline_box;
-                if ib.kind == InlineBoxKind::OutOfFlow { continue; }
-                if ib.keep_with_prev { return true; }
-                if ib.transparent_break && ib.width == 0.0 { continue; }
-                return false;
-            }
-            LogicalItem::TextRun(ri) => {
-                let run = &shaped.runs[ri as usize];
-                let (mut ci, end) = (run.cluster_start as usize, run.cluster_end as usize);
-                while ci < end {
-                    let mut atom_end = ci + 1;
-                    while atom_end < end && shaped.clusters[atom_end].is_ligature_cont() { atom_end += 1; }
-                    let c = shaped.clusters[ci];
-                    if c.is_hard_line_break() || !c.is_space_or_nbsp() { return false; }
-                    ci = atom_end;
-                }
-            }
-        }
-    }
-    false
 }
 
 struct FitBuilder {

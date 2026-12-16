@@ -573,13 +573,16 @@ impl ShapedParagraphBuilder {
         let mut shaped_boxes = Vec::with_capacity(ordered_boxes.len());
         let mut logical_items = Vec::with_capacity(self.runs.len() + ordered_boxes.len());
 
+        let has_runs = !self.runs.is_empty();
         let mut box_iter = ordered_boxes.iter().enumerate().peekable();
         for (run_idx, run) in self.runs.iter().enumerate() {
             let prev_lvl = if run_idx > 0 { self.runs[run_idx - 1].bidi_level } else { self.base_level };
             while let Some(&(bi, ib)) = box_iter.peek() {
                 if ib.index <= run.byte_start as usize {
                     shaped_boxes.push(place_inline_box(*ib, prev_lvl, 0, &self.span_metrics, self.quantize));
-                    logical_items.push(LogicalItem::InlineBox(bi as u32));
+                    if !has_runs || !ib.is_transparent_overlay() {
+                        logical_items.push(LogicalItem::InlineBox(bi as u32));
+                    }
                     box_iter.next();
                 } else {
                     break;
@@ -590,7 +593,9 @@ impl ShapedParagraphBuilder {
         let last_lvl = self.runs.last().map_or(self.base_level, |r| r.bidi_level);
         for (bi, ib) in box_iter {
             shaped_boxes.push(place_inline_box(*ib, last_lvl, 0, &self.span_metrics, self.quantize));
-            logical_items.push(LogicalItem::InlineBox(bi as u32));
+            if !has_runs || !ib.is_transparent_overlay() {
+                logical_items.push(LogicalItem::InlineBox(bi as u32));
+            }
         }
 
         let cluster_style_indices = if self.has_multi_span_cluster {

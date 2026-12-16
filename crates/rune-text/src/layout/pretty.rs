@@ -282,15 +282,34 @@ fn paragraph(lines: &[LineView<'_>], boxes: &FxHashMap<u64, BoxInfo>, text: &str
     let last_words = trimmed(text, last.text_range());
     let mut breaks = line_breaks(text, span.clone(), no_wrap_ranges);
     if !boxes.is_empty() && !breaks.is_empty() {
+        let is_hws = |ch: char| {
+            matches!(
+                ch,
+                ' ' | '\t' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
+                    | '\u{202F}' | '\u{205F}' | '\u{3000}'
+            )
+        };
         breaks.retain(|&b| {
             !boxes.values().any(|info| {
                 let idx = info.index;
-                let forbid_prev = info.keep_with_prev && b == idx;
+                let forbid_prev = info.keep_with_prev && b <= idx && {
+                    let mut prev_ws = idx;
+                    if prev_ws <= text.len() && text.is_char_boundary(prev_ws) {
+                        for ch in text[..prev_ws].chars().rev() {
+                            if is_hws(ch) {
+                                prev_ws -= ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    b >= prev_ws
+                };
                 let forbid_next = info.keep_with_next && b > idx && {
                     let mut after_ws = idx;
                     if after_ws <= text.len() && text.is_char_boundary(after_ws) {
                         for ch in text[after_ws..].chars() {
-                            if ch == ' ' || ch == '\u{00A0}' {
+                            if is_hws(ch) {
                                 after_ws += ch.len_utf8();
                             } else {
                                 break;

@@ -783,7 +783,10 @@ fn zero_width_inline_caret_tracks_ime_cursor_and_anchored_popup_in_one_frame() {
     assert!((p0[0] - c0[0]).abs() < 1.0 && (p0[1] - (c0[1] + c0[3] + 4.0)).abs() < 1.0, "p0={p0:?} vs c0={c0:?}");
 
     // Move caret to byte 5 ("alpha| beta"): advances right on line 0 in 1 frame.
-    rt.update(|s, _| s.caret_at = 5);
+    rt.update(|s, tx| {
+        s.caret_at = 5;
+        tx.instant();
+    });
     rt.frame(1.0 / 60.0);
     let c1 = find_rect(&rt, "caret").expect("caret at byte 5");
     let p1 = find_rect(&rt, "popup").expect("popup at byte 5");
@@ -794,7 +797,10 @@ fn zero_width_inline_caret_tracks_ime_cursor_and_anchored_popup_in_one_frame() {
     assert!((p1[0] - c1[0]).abs() < 1.0 && (p1[1] - (c1[1] + c1[3] + 4.0)).abs() < 1.0, "popup tracked in 1 frame");
 
     // Move caret to byte 6 ("alpha |beta"): wraps to start of line 1 in 1 frame.
-    rt.update(|s, _| s.caret_at = 6);
+    rt.update(|s, tx| {
+        s.caret_at = 6;
+        tx.instant();
+    });
     rt.frame(2.0 / 60.0);
     let c2 = find_rect(&rt, "caret").expect("caret at byte 6");
     let p2 = find_rect(&rt, "popup").expect("popup at byte 6");

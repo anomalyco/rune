@@ -10,6 +10,95 @@ use super::{
     LineExtra, LineRecord, LineSink, VisualItem, align,
 };
 
+/// True for horizontal / non-newline whitespace (spaces, NBSP, tabs, ideographic spaces, and
+/// Unicode space separators) that must not clear keep-with-next glue or split keep-with-prev.
+#[inline]
+pub(super) const fn is_horizontal_ws(ws: Whitespace) -> bool {
+    matches!(
+        ws,
+        Whitespace::Space
+            | Whitespace::NoBreakSpace
+            | Whitespace::IdeographicSpace
+            | Whitespace::OtherSpaceSeparator
+            | Whitespace::Tab
+    )
+}
+
+/// Amortized `O(1)` (strictly `O(N)` total) lookahead cursor reporting whether the next
+/// non-horizontal-whitespace, non-out-of-flow, non-transparent item starting at
+/// `(item_idx, cluster_idx)` is a `keep_with_prev` inline box.
+pub(super) struct KeepPrevCursor {
+    enabled: bool,
+    start: (u32, u32),
+    end: (u32, u32),
+    result: bool,
+}
+
+impl KeepPrevCursor {
+    #[inline]
+    pub(super) fn new(shaped: &ShapedParagraph) -> Self {
+        let enabled = shaped.inline_boxes.iter().any(|b| {
+            b.inline_box.kind != InlineBoxKind::OutOfFlow && b.inline_box.keep_with_prev
+        });
+        Self { enabled, start: (u32::MAX, u32::MAX), end: (0, 0), result: false }
+    }
+
+    #[inline]
+    pub(super) fn at(&mut self, shaped: &ShapedParagraph, item_idx: u32, cluster_idx: u32) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let pos = (item_idx, cluster_idx);
+        if pos >= self.start && pos < self.end {
+            return self.result;
+        }
+        self.scan(shaped, item_idx, cluster_idx)
+    }
+
+    fn scan(&mut self, shaped: &ShapedParagraph, item_idx: u32, cluster_idx: u32) -> bool {
+        self.start = (item_idx, cluster_idx);
+        let mut ii = item_idx as usize;
+        while ii < shaped.logical_items.len() {
+            match shaped.logical_items[ii] {
+                LogicalItem::InlineBox(bi) => {
+                    let ib = shaped.inline_boxes[bi as usize].inline_box;
+                    if ib.kind == InlineBoxKind::OutOfFlow
+                        || (ib.transparent_break && ib.width == 0.0 && !ib.keep_with_prev)
+                    {
+                        ii += 1;
+                        continue;
+                    }
+                    self.end = (ii as u32, 1);
+                    self.result = ib.keep_with_prev;
+                    return self.result;
+                }
+                LogicalItem::TextRun(ri) => {
+                    let run = &shaped.runs[ri as usize];
+                    let mut ci = if ii == item_idx as usize {
+                        (cluster_idx as usize).max(run.cluster_start as usize)
+                    } else {
+                        run.cluster_start as usize
+                    };
+                    let end = run.cluster_end as usize;
+                    while ci < end {
+                        let ws = shaped.clusters[ci].whitespace();
+                        if !is_horizontal_ws(ws) {
+                            self.end = (ii as u32, ci as u32);
+                            self.result = false;
+                            return false;
+                        }
+                        ci += 1;
+                    }
+                    ii += 1;
+                }
+            }
+        }
+        self.end = (shaped.logical_items.len() as u32, 0);
+        self.result = false;
+        false
+    }
+}
+
 /// Scans past any `OutOfFlow` or zero-width `transparent_break` boxes at `box_byte` to inspect
 /// the first text cluster starting at `box_byte`.
 /// Returns `(natural_break_at_index, overflow_wrap_at_index, next_hangs_ws)`.
@@ -106,6 +195,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
         gap_cursor: 0,
         line_gaps: params.line_gaps,
         isolate_cursor: align::IsolateCursor::default(),
+        overlay_cursor: 0,
     };
     let mut cur = BreakerCursor::default();
     cur.reset_for_line(shaped);
@@ -114,6 +204,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
     let item_count = shaped.logical_items.len() as u32;
     let is_empty_layout = shaped.text_len == 0 && shaped.inline_boxes.is_empty();
     let (mut soft_break, mut emerg_break) = (None::<BreakerCursor>, None::<BreakerCursor>);
+    let mut keep_prev = KeepPrevCursor::new(shaped);
 
     let mut constraints = |p_idx: usize, l_in_p: usize| -> LineConstraint {
         if let Some(cb) = constraint_for.as_mut() {
@@ -216,7 +307,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
                         }
                     } else {
                         cur.set_no_break_after(false);
-                        if cur.text_wrap() {
+                        if cur.text_wrap() && !keep_prev.at(shaped, cur.item_idx, 0) {
                             soft_break = Some(cur);
                         }
                     }
@@ -278,7 +369,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
                         }
                     } else {
                         cur.set_no_break_after(false);
-                        if cur.text_wrap() {
+                        if cur.text_wrap() && !keep_prev.at(shaped, cur.item_idx, 0) {
                             soft_break = Some(cur);
                         }
                     }
@@ -322,7 +413,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
                         cur.flags |= BC_HAS_CONTENT;
                         if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
                         if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
-                        else { cur.set_no_break_after(false); }
+                        if !is_horizontal_ws(ws) { cur.set_no_break_after(false); }
                         cur.cluster_idx = atom_end as u32;
                         line_chars += atom_clusters;
                         if line_chars >= cap {
@@ -339,7 +430,9 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
                         }
                         continue;
                     }
-                    if !cur.no_break_after() && prev_wrap && cur.x != 0.0 {
+                    let suppress_before_ws =
+                        is_horizontal_ws(ws) && keep_prev.at(shaped, cur.item_idx, ci as u32);
+                    if !cur.no_break_after() && !suppress_before_ws && prev_wrap && cur.x != 0.0 {
                         if c.is_soft_wrap_before() { soft_break = Some(cur); }
                         else if overflow_wrap { emerg_break = Some(cur); }
                     }
@@ -350,7 +443,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
                         cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
                         if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
                         if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
-                        else { cur.set_no_break_after(false); }
+                        if !is_horizontal_ws(ws) { cur.set_no_break_after(false); }
                         cur.cluster_idx = atom_end as u32;
                     } else if let Some(prev) = soft_break.take() {
                         cur = prev; emerg_break = None;
@@ -378,7 +471,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
                         cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
                         if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
                         if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
-                        else { cur.set_no_break_after(false); }
+                        if !is_horizontal_ws(ws) { cur.set_no_break_after(false); }
                         cur.cluster_idx = atom_end as u32;
                     }
                 }

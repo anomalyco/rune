@@ -362,6 +362,17 @@ impl InlineBox {
             transparent_break: false,
         }
     }
+
+    /// True when this box is a zero-width, break-transparent in-flow anchor with no keep-with
+    /// constraints, so it must not split shaping segments or alter line breaking.
+    #[inline]
+    pub(crate) const fn is_transparent_overlay(self) -> bool {
+        matches!(self.kind, InlineBoxKind::InFlow)
+            && self.transparent_break
+            && self.width == 0.0
+            && !self.keep_with_prev
+            && !self.keep_with_next
+    }
 }
 
 /// Stack-inline resolved family stack (up to 8 [`FamilyId`]s inline with zero heap allocation).
