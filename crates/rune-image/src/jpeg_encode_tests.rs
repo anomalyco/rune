@@ -61,6 +61,7 @@ fn make_gradient(w: u32, h: u32) -> Vec<u8> {
 #[cfg(feature = "jpeg-encode")]
 #[test]
 fn encode_jpeg_rgb8_writes_valid_jfif_soi_sof0_444_and_eoi_markers() {
+    #[cfg(feature = "runtime")]
     use crate::{ImageLimits, RasterFormat, probe_raster_with_format};
 
     let rgb = make_gradient(17, 9);
@@ -98,11 +99,14 @@ fn encode_jpeg_rgb8_writes_valid_jfif_soi_sof0_444_and_eoi_markers() {
     }
     assert!(saw_sof0, "expected SOF0 baseline frame header");
 
-    let (info, format) =
-        probe_raster_with_format(&jpg, ImageLimits::new()).expect("probe encoded JPEG");
-    assert_eq!(format, RasterFormat::Jpeg);
-    assert_eq!(info.encoded_size, [17, 9]);
-    assert_eq!(info.upright_size, Some([17, 9]));
+    #[cfg(feature = "runtime")]
+    {
+        let (info, format) =
+            probe_raster_with_format(&jpg, ImageLimits::new()).expect("probe encoded JPEG");
+        assert_eq!(format, RasterFormat::Jpeg);
+        assert_eq!(info.encoded_size, [17, 9]);
+        assert_eq!(info.upright_size, Some([17, 9]));
+    }
 }
 
 #[cfg(feature = "jpeg-encode")]

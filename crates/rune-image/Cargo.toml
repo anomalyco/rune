@@ -6,7 +6,13 @@ license.workspace = true
 description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL/EXR/HEIF codecs, and OS app icon rasterization for Rune."
 
 [features]
-default = ["bmp", "gif", "icc", "ico", "jpeg", "json", "pdf-preview", "png", "svg", "svg-raster", "web-browser", "webp"]
+default = ["bmp", "gif", "icc", "ico", "jpeg", "json", "pdf-preview", "png", "runtime", "svg", "svg-raster", "web-browser", "webp"]
+# Full image runtime: async decode queue, cache, shelf pixel atlas, linear-light mip generation
+# (including sRGB LUTs), GPU residency budgeting, pixel readback, KTX2, Lottie cache, and OS icon
+# rasterization. On by default and implied by every codec feature and `test-hooks`; disable with
+# `default-features = false` (and no codec features) so image-free builds compile down to lean
+# API-identical type and handle stubs.
+runtime = []
 # Bodymovin / dotLottie JSON parsing via `rune-core/json`. On by default so `LottieCache`
 # decodes Lottie animations out of the box; disable with `default-features = false` to omit
 # `serde` and `serde_json` completely.
@@ -17,22 +23,22 @@ json = ["rune-core/json"]
 # `rune-image` emits no `wasm-bindgen` JS snippets, runs in-memory decodes synchronously on
 # `wasm32-unknown-unknown`, and reports that `web-browser` is required for URL fetches. No effect
 # on native or WASI targets.
-web-browser = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
+web-browser = ["runtime", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 # macOS: bounded off-UI-thread PDF page rasterization (`PdfPreview`) backed by system CoreGraphics
 # (`CGPDFDocument` / `CGBitmapContext`), linking no extra Rust crates and requiring no main thread.
 # Off (for example with `default-features = false`) or on non-macOS targets, `PdfPreview` stays
 # available and returns `PdfPreviewError::Unsupported`.
-pdf-preview = []
+pdf-preview = ["runtime"]
 # PNG, APNG, and ICNS PNG decoding and straight-alpha RGBA8 PNG encoding (`encode_png_rgba8`)
 # directly via first-party `rune-codecs` (zero external PNG/DEFLATE deps). On native targets,
 # disabling `png` omits the Rust PNG decoder and returns an `ImageError` naming `png`; off on any
 # target, `encode_png_rgba8` returns an `ImageError` naming `png`. On browser `wasm32`, disabling
 # `png` hands PNG and ICNS bytes to the browser's `createImageBitmap` decoder instead.
-png = ["dep:rune-codecs"]
+png = ["runtime", "dep:rune-codecs"]
 # Native JPEG decoding directly via first-party `rune-jpeg` (zero external JPEG deps).
 # Off on native targets, JPEG bytes resolve to an `ImageError` naming `jpeg`. No effect on browser
 # `wasm32`, where the browser decodes JPEG.
-jpeg = ["dep:rune-jpeg"]
+jpeg = ["runtime", "dep:rune-jpeg"]
 # Opt-in pure-Rust baseline JFIF/JPEG (`SOF0`, 4:4:4) encoding of in-memory RGB8 pixels
 # (`encode_jpeg_rgb8`) with zero external codec dependencies across native and `wasm32`. Off by
 # default (and not implied by `jpeg` decode) so decoder-only builds omit the encoder tables and
@@ -41,21 +47,21 @@ jpeg-encode = []
 # Native GIF (still and animated) decoding directly via first-party `rune-codecs` (zero external
 # GIF/LZW deps). Off on native targets, GIF bytes resolve to an `ImageError` naming `gif`. No
 # effect on browser `wasm32`, where the browser decodes GIF.
-gif = ["dep:rune-codecs"]
+gif = ["runtime", "dep:rune-codecs"]
 # WebP (still and animated) decoding directly via first-party `rune-webp` and pure-Rust lossless
 # VP8L encoding (`encode_webp_lossless`) with zero external WebP deps. Off on native targets, WebP
 # decoding resolves to an `ImageError` naming `webp`; off on any target, `encode_webp_lossless`
 # returns an `ImageError` naming `webp`. On browser `wasm32`, the browser decodes WebP regardless
 # of this feature.
-webp = ["dep:rune-webp"]
+webp = ["runtime", "dep:rune-webp"]
 # Native BMP decoding (pure Rust, zero external codec dependencies). Off on native targets, BMP
 # bytes resolve to an `ImageError` naming `bmp`. No effect on browser `wasm32`, where the browser
 # decodes BMP.
-bmp = []
+bmp = ["runtime"]
 # Native ICO/CUR decoding (pure Rust BMP-in-ICO plus PNG-in-ICO via `png`, zero `image` crate
 # dependency). Off on native targets, ICO/CUR bytes resolve to an `ImageError` naming `ico`. No
 # effect on browser `wasm32`, where the browser decodes ICO/CUR.
-ico = ["png"]
+ico = ["runtime", "png"]
 # Embedded RGB/Gray ICC v2/v4 colour-profile classification and conversion to sRGB via Rune's
 # first-party pure-Rust ICC engine (zero external CMS dependencies). Pure-Rust PNG3 `cICP` and
 # HEIF `nclx` gamut tagging stay enabled even when `icc` is off; disabling `icc` skips
@@ -65,7 +71,7 @@ icc = []
 # and scalable Linux app icons, rasterized by pure-Rust `rune-svg`. Off, native targets resolve
 # SVG images to `Image::error`, while browser `wasm32` rasterizes `ImageCache` SVG/SVGZ loads
 # natively via isolated `<img>` + Canvas 2D.
-svg = ["dep:rune-svg", "rune-svg/svg"]
+svg = ["runtime", "dep:rune-svg", "rune-svg/svg"]
 # Embedded raster `<image>` / `<feImage>` decoding inside SVGs (PNG, JPEG, GIF, WebP).
 # Keep plain `svg` usable without extra raster decoders in stripped builds.
 svg-raster = ["svg", "png", "jpeg", "gif", "webp"]
@@ -83,26 +89,26 @@ native-svg-text = ["svg-text"]
 # `armv7-linux-androideabi`), `rav1d` is omitted and AVIF decodes resolve gracefully to
 # `Image::error` while container probing stays active. No effect on web, where the browser decodes
 # AVIF stills and the first frame of AVIF sequences.
-avif = ["dep:libc", "dep:rav1d", "dep:rune-avif-parse", "dep:yuv"]
+avif = ["runtime", "dep:libc", "dep:rav1d", "dep:rune-avif-parse", "dep:yuv"]
 # JPEG XL images (`ImageCache::load` on bare codestream or ISO-BMFF container JXL bytes), decoded
 # natively by `jxl-oxide` (pure Rust) with orientation, ICC/colour-space conversion to sRGB, and
 # per-load pixel budgets handled inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL
 # bytes resolve to `Image::error`. No effect on web, where the browser decodes JPEG XL.
-jxl = ["icc", "dep:jxl-oxide"]
+jxl = ["runtime", "icc", "dep:jxl-oxide"]
 # OpenEXR stills (`ImageCache::load`, `file`, and `file_scaled_with_limits` on `.exr` bytes),
 # decoded natively via first-party `rune-exr` (pure Rust, single-threaded, zero external deps),
 # clamping linear float samples to `[0, 1]` with sRGB encoding and enforcing per-load `ImageLimits`
 # budgets before source allocation. Off, EXR bytes resolve to `Image::error` and no `rune-exr`
 # crate is linked. No effect on web, where browsers do not decode OpenEXR.
-exr = ["dep:rune-exr"]
+exr = ["runtime", "dep:rune-exr"]
 # HEIF/HEIC stills (`ImageCache::load` on HEIF/HEIC bytes), decoded natively via runtime-loaded
 # system `libheif` (`libheif.so.1` / `libheif.1.dylib` / `heif.dll`) with no compile-time C
 # headers or static linkage required. Enforces per-load dimension and decoded-buffer byte caps
 # before pixel decoding, decodes on the caller's thread, and applies embedded ICC / nclx colour
 # metadata. Off, HEIF/HEIC bytes resolve to `Image::error` and nothing extra is linked.
-heif = ["dep:libc"]
+heif = ["runtime", "dep:libc"]
 # Exposes internal per-thread mip-build counters to `rune`'s unit test suite (`[dev-dependencies]` only).
-test-hooks = []
+test-hooks = ["runtime"]
 
 [dependencies]
 # Direct optional raster codecs; opt-out via default-features = false (zero `image`/`moxcms` deps).

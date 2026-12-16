@@ -1,11 +1,14 @@
 //! Unit tests for granular opt-out raster codec features (`png`, `jpeg`, `gif`, `webp`, `bmp`,
 //! `ico`, `icc`) and pure-Rust `cICP` gamut tagging + AVIF D4 orientation transforms.
 
+#[cfg(feature = "runtime")]
 use crate::ColorGamut;
+#[cfg(feature = "runtime")]
 use crate::icc::{self, RgbColorAction, RgbaColorAction};
 
 /// Builds a minimal valid-framing PNG datastream containing `IHDR`, optional extra chunks,
 /// empty `IDAT`, and `IEND` using pure Rust (zero external codec dependencies).
+#[cfg(feature = "runtime")]
 fn build_minimal_png(extra_pre_idat: &[(&[u8; 4], &[u8])], extra_post_idat: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -31,6 +34,7 @@ fn build_minimal_png(extra_pre_idat: &[(&[u8; 4], &[u8])], extra_post_idat: &[(&
     out
 }
 
+#[cfg(feature = "runtime")]
 #[test]
 fn pure_rust_cicp_gamut_tagging_works_independent_of_icc_feature() {
     assert_eq!(icc::cicp_gamut(12, 13, 0, true), Some(ColorGamut::DisplayP3));
@@ -71,7 +75,7 @@ fn pure_rust_cicp_gamut_tagging_works_independent_of_icc_feature() {
     assert_eq!(rgb, [200, 40, 20]);
 }
 
-#[cfg(not(feature = "icc"))]
+#[cfg(all(feature = "runtime", not(feature = "icc")))]
 #[test]
 fn icc_disabled_skips_embedded_profiles_while_preserving_cicp() {
     let fake_icc = [0xAAu8; 64];
@@ -89,6 +93,7 @@ fn icc_disabled_skips_embedded_profiles_while_preserving_cicp() {
     assert_eq!(rgba, [100, 150, 200, 255]);
 }
 
+#[cfg(feature = "runtime")]
 #[test]
 fn avif_orientation_pure_rust_apply_rgba_handles_all_d4_transforms() {
     use crate::avif::orientation::AvifOrientation;
@@ -146,7 +151,7 @@ fn avif_orientation_pure_rust_apply_rgba_handles_all_d4_transforms() {
     assert_eq!((w, h, tags(&out)), (2, 3, vec![5, 6, 3, 4, 1, 2]));
 }
 
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "png")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "png")))]
 #[test]
 fn disabled_png_codec_reports_feature_name() {
     let png = build_minimal_png(&[], &[]);
@@ -160,7 +165,7 @@ fn disabled_png_codec_reports_feature_name() {
     assert!(contain_err.0.contains("`png`"), "expected `png` in contain error: {contain_err}");
 }
 
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "jpeg")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "jpeg")))]
 #[test]
 fn disabled_jpeg_codec_reports_feature_name() {
     let jpeg = [0xffu8, 0xd8, 0xff, 0xe0, 0x00, 0x10];
@@ -174,7 +179,7 @@ fn disabled_jpeg_codec_reports_feature_name() {
     assert!(contain_err.0.contains("`jpeg`"), "expected `jpeg` in contain error: {contain_err}");
 }
 
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "gif")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "gif")))]
 #[test]
 fn disabled_gif_codec_reports_feature_name() {
     let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
@@ -188,7 +193,7 @@ fn disabled_gif_codec_reports_feature_name() {
     assert!(contain_err.0.contains("`gif`"), "expected `gif` in contain error: {contain_err}");
 }
 
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "webp")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "webp")))]
 #[test]
 fn disabled_webp_codec_reports_feature_name() {
     let webp = b"RIFF\x10\x00\x00\x00WEBPVP8 ";
@@ -202,7 +207,7 @@ fn disabled_webp_codec_reports_feature_name() {
     assert!(contain_err.0.contains("`webp`"), "expected `webp` in contain error: {contain_err}");
 }
 
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "bmp")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "bmp")))]
 #[test]
 fn disabled_bmp_codec_reports_feature_name() {
     let bmp = b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00";
@@ -216,7 +221,7 @@ fn disabled_bmp_codec_reports_feature_name() {
     assert!(contain_err.0.contains("`bmp`"), "expected `bmp` in contain error: {contain_err}");
 }
 
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "ico")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "ico")))]
 #[test]
 fn disabled_ico_codec_reports_feature_name() {
     let ico = [0x00u8, 0x00, 0x01, 0x00, 0x01, 0x00];
@@ -327,6 +332,39 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
         !jpeg_line.contains("jpeg-encode"),
         "feature `jpeg` decode must not imply `jpeg-encode`: {jpeg_line}"
     );
+    assert!(
+        default_line.contains(r#""runtime""#),
+        "feature `runtime` must remain enabled in rune-image default: {default_line}"
+    );
+    assert!(
+        manifest.lines().any(|l| l.trim_start().starts_with("runtime = []")),
+        "feature `runtime = []` must be declared in crates/rune-image/Cargo.toml"
+    );
+    for feat in [
+        "avif",
+        "bmp",
+        "exr",
+        "gif",
+        "heif",
+        "ico",
+        "jpeg",
+        "jxl",
+        "pdf-preview",
+        "png",
+        "svg",
+        "test-hooks",
+        "web-browser",
+        "webp",
+    ] {
+        let line = manifest
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{feat} = [")))
+            .unwrap_or_else(|| panic!("missing feature `{feat}`"));
+        assert!(
+            line.contains(r#""runtime""#),
+            "feature `{feat}` must imply `runtime`: {line}"
+        );
+    }
 }
 
 #[cfg(feature = "png")]
@@ -425,7 +463,7 @@ fn web_browser_feature_gates_manifest_deps_and_js_snippets() {
     assert!(
         manifest.lines().any(|l| {
             l.trim_start()
-                .starts_with(r#"web-browser = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]"#)
+                .starts_with(r#"web-browser = ["runtime", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]"#)
         }),
         "feature `web-browser` must gate optional browser wasm deps in crates/rune-image/Cargo.toml"
     );
@@ -491,11 +529,32 @@ fn web_browser_feature_gates_manifest_deps_and_js_snippets() {
     assert_eq!(module_sites, vec!["from_url.rs", "svg/header.rs"]);
 }
 
-#[cfg(not(feature = "web-browser"))]
+#[cfg(all(feature = "runtime", not(feature = "web-browser")))]
 #[test]
 fn browser_decodes_is_false_without_web_browser_feature() {
     assert!(!crate::browser_decodes(&[0xff, 0xd8, 0xff, 0xe0]));
     assert!(!crate::browser_decodes(b"\x89PNG\r\n\x1a\n"));
     assert!(!crate::browser_decodes(b"RIFF\x00\x00\x00\x00WEBP"));
     assert!(!crate::browser_decodes(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"));
+}
+
+#[cfg(not(feature = "runtime"))]
+#[test]
+fn runtime_disabled_stubs_return_empty_handles_and_errors() {
+    let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
+    let img = cache.load(b"png".as_slice());
+    assert!(img.is_ready());
+    assert!(img.error().is_some());
+    assert!(img.wait().is_err());
+    assert_eq!(img.pixels().size(), (0, 0));
+    assert_eq!(crate::Pixels::new().size(), (0, 0));
+    assert!(!crate::gpu_budget_active());
+    assert!(!crate::heif_available());
+    assert!(crate::downsample_rgba(1, 1, &[0; 4], 1, 1).is_err());
+    assert!(crate::probe_raster(b"", crate::ImageLimits::new()).is_err());
+    let mut atlas = crate::pixels::ImageAtlas::default();
+    assert!(atlas.pages.is_empty());
+    assert!(atlas.all_shown_current());
+    assert!(atlas.dirty_images().is_none());
+    assert!(!atlas.clear());
 }
