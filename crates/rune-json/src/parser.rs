@@ -24,6 +24,14 @@ pub struct ParseOptions {
     /// A depth of `0` allows only scalar root values; a depth of `128` accepts
     /// 128 nested containers and rejects the 129th.
     pub max_depth: usize,
+    /// Maximum allowed total number of parsed JSON values, including the root
+    /// value and every array, object, and scalar (default: `usize::MAX`,
+    /// effectively unlimited).
+    ///
+    /// Object member keys are not counted separately from their values. A
+    /// limit of `0` rejects every JSON value with
+    /// [`JsonErrorKind::MaxValuesExceeded`].
+    pub max_values: usize,
     /// When `true`, reject objects with duplicate decoded keys (matching
     /// `serde_derive` struct deserialization, including escaped equivalents
     /// such as `"a"` and `"\u0061"`).
@@ -31,11 +39,13 @@ pub struct ParseOptions {
 }
 
 impl ParseOptions {
-    /// Creates default parse options (`max_depth = 128`, `reject_duplicate_keys = false`).
+    /// Creates default parse options (`max_depth = 128`,
+    /// `max_values = usize::MAX`, `reject_duplicate_keys = false`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
             max_depth: DEFAULT_MAX_DEPTH,
+            max_values: usize::MAX,
             reject_duplicate_keys: false,
         }
     }
@@ -44,6 +54,16 @@ impl ParseOptions {
     #[must_use]
     pub const fn max_depth(mut self, max_depth: usize) -> Self {
         self.max_depth = max_depth;
+        self
+    }
+
+    /// Sets the maximum allowed total number of parsed JSON values.
+    ///
+    /// Counts the root value and every nested container and scalar; object
+    /// member keys are not counted separately.
+    #[must_use]
+    pub const fn max_values(mut self, max_values: usize) -> Self {
+        self.max_values = max_values;
         self
     }
 
@@ -111,6 +131,7 @@ fn run_parser(tape: &mut Tape, input: &str, options: ParseOptions) -> Result<(),
         input,
         bytes: input.as_bytes(),
         pos: 0,
+        values: 0,
         tape,
         options,
         state: Expect::Value,
@@ -136,6 +157,7 @@ struct Parser<'a, 't> {
     input: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    values: usize,
     tape: &'t mut Tape,
     options: ParseOptions,
     state: Expect,
@@ -213,6 +235,7 @@ impl Parser<'_, '_> {
         };
         match b {
             b'[' => {
+                self.count_value()?;
                 if self.tape.frames.len() >= self.options.max_depth {
                     return Err(self.err(JsonErrorKind::MaxDepthExceeded, self.pos));
                 }
@@ -223,6 +246,7 @@ impl Parser<'_, '_> {
                 self.state = Expect::ArrayFirst;
             }
             b'{' => {
+                self.count_value()?;
                 if self.tape.frames.len() >= self.options.max_depth {
                     return Err(self.err(JsonErrorKind::MaxDepthExceeded, self.pos));
                 }
@@ -238,29 +262,34 @@ impl Parser<'_, '_> {
                 self.state = Expect::ObjectFirst;
             }
             b'"' => {
+                self.count_value()?;
                 self.bump_parent_count();
                 parse_string(self.input, self.bytes, &mut self.pos, self.tape)?;
                 self.state = self.after_value();
             }
             b't' => {
+                self.count_value()?;
                 parse_literal(self.input, self.bytes, &mut self.pos, b"true")?;
                 self.bump_parent_count();
                 self.tape.push_bool(true);
                 self.state = self.after_value();
             }
             b'f' => {
+                self.count_value()?;
                 parse_literal(self.input, self.bytes, &mut self.pos, b"false")?;
                 self.bump_parent_count();
                 self.tape.push_bool(false);
                 self.state = self.after_value();
             }
             b'n' => {
+                self.count_value()?;
                 parse_literal(self.input, self.bytes, &mut self.pos, b"null")?;
                 self.bump_parent_count();
                 self.tape.push_null();
                 self.state = self.after_value();
             }
             b'-' | b'0'..=b'9' => {
+                self.count_value()?;
                 self.bump_parent_count();
                 parse_number(self.input, self.bytes, &mut self.pos, self.tape)?;
                 self.state = self.after_value();
@@ -353,6 +382,15 @@ impl Parser<'_, '_> {
             }
         }
         self.tape.close_object(open_idx, count);
+        Ok(())
+    }
+
+    #[inline]
+    fn count_value(&mut self) -> Result<(), JsonError> {
+        if self.values >= self.options.max_values {
+            return Err(self.err(JsonErrorKind::MaxValuesExceeded, self.pos));
+        }
+        self.values += 1;
         Ok(())
     }
 
