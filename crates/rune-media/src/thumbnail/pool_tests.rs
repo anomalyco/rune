@@ -899,3 +899,74 @@ fn dropping_last_pool_handle_shuts_down_workers_and_releases_decoders() {
     assert!(running.stats().cancelled);
     assert_eq!(sessions_dropped.load(Ordering::Acquire), 2);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wait_waits_for_callbacks_and_drops_worker_batch_state() {
+    let released = Arc::new(AtomicUsize::new(0));
+    let pool = build_mock_pool(
+        ThumbnailPoolConfig::new().with_max_workers(1).with_progressive_keyframes(false),
+        GopIndex::uniform(RationalTime::from_secs(2), RationalTime::from_secs(4)),
+        DisplayGeometry::from_coded([160, 90]).unwrap(),
+        MockMetrics::new(),
+        Some(Arc::clone(&released)),
+    );
+
+    let sentinel = Arc::new(());
+    let sentinel_cb = Arc::clone(&sentinel);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let finished_done = Arc::new(AtomicBool::new(false));
+    let finished_cb = Arc::clone(&finished_done);
+    let finished_waker = Arc::clone(&finished_done);
+    let woke_after_finish = Arc::new(AtomicBool::new(false));
+    let woke_cb = Arc::clone(&woke_after_finish);
+
+    let handle = pool.samples_at_timestamps(
+        ThumbnailStripRequest::new(ThumbnailAssetId::new(1))
+            .at_secs(0.5)
+            .max_size(160)
+            .on_sample(Arc::new(move |ev| {
+                assert!(Arc::strong_count(&sentinel_cb) >= 1);
+                if let StripSampleEvent::BatchFinished { .. } = ev {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        tx.send(()).ok();
+                    }
+                    release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).ok();
+                    finished_cb.store(true, Ordering::SeqCst);
+                }
+            }))
+            .waker(Arc::new(move || {
+                if finished_waker.load(Ordering::SeqCst) {
+                    woke_cb.store(true, Ordering::SeqCst);
+                }
+            })),
+    );
+
+    let waiter = handle.clone();
+    let (wait_tx, wait_rx) = mpsc::channel();
+    let wait_thread = std::thread::spawn(move || {
+        waiter.wait();
+        drop(waiter);
+        wait_tx.send(()).ok();
+    });
+
+    assert!(entered_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+    assert!(
+        wait_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "wait() returned before BatchFinished callback finished"
+    );
+    release_tx.send(()).unwrap();
+    assert!(wait_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+    wait_thread.join().unwrap();
+
+    assert!(handle.is_done());
+    assert!(finished_done.load(Ordering::SeqCst));
+    assert!(woke_after_finish.load(Ordering::SeqCst));
+    drop(handle);
+    assert_eq!(Arc::strong_count(&sentinel), 1, "worker held BatchState past wait()");
+    let _ = pool.cache().clear();
+    assert_eq!(released.load(Ordering::Acquire), 1);
+}

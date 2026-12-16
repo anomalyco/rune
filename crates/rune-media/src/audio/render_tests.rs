@@ -40,6 +40,8 @@ struct MockState {
     default_accept_zero: bool,
     block_write: bool,
     in_write: bool,
+    block_flush: bool,
+    in_flush: bool,
     dropped: bool,
 }
 
@@ -61,6 +63,8 @@ impl MockHandle {
                 default_accept_zero: false,
                 block_write: false,
                 in_write: false,
+                block_flush: false,
+                in_flush: false,
                 dropped: false,
             }),
             Condvar::new(),
@@ -95,6 +99,12 @@ impl MockHandle {
     fn set_block_write(&self, block: bool) {
         let mut s = self.0.0.lock().unwrap();
         s.block_write = block;
+        self.0.1.notify_all();
+    }
+
+    fn set_block_flush(&self, block: bool) {
+        let mut s = self.0.0.lock().unwrap();
+        s.block_flush = block;
         self.0.1.notify_all();
     }
 
@@ -190,6 +200,15 @@ impl SinkDevice for MockSink {
 
     fn flush(&mut self) -> Result<(), SinkError> {
         let mut s = self.0.0.lock().unwrap();
+        if s.block_flush {
+            s.in_flush = true;
+            self.0.1.notify_all();
+            while s.block_flush {
+                let (guard, _) = self.0.1.wait_timeout(s, Duration::from_millis(20)).unwrap();
+                s = guard;
+            }
+            s.in_flush = false;
+        }
         s.flushes += 1;
         s.latency = 0;
         self.0.1.notify_all();
@@ -783,4 +802,52 @@ fn zero_render_after_concurrent_pause_or_flush_skips_flush_pending() {
             if do_flush { "flush" } else { "pause" }
         );
     }
+}
+
+#[test]
+fn pull_mode_flush_during_pause_rewind_keeps_cursor_clean() {
+    let clock = TestClock::new();
+    let first_info: Arc<Mutex<Option<AudioRenderInfo>>> = Arc::new(Mutex::new(None));
+    let info_cb = first_info.clone();
+
+    let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1)
+        .on_render(move |out, info| {
+            let mut slot = info_cb.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(info);
+            }
+            drop(slot);
+            out.fill(0.5);
+            out.len()
+        })
+        .validate()
+        .unwrap();
+    let (mock, dev) = MockHandle::new(spec.frame_bytes);
+    mock.set_default_accept_zero(true);
+    mock.push_script(ScriptedWrite::Accept(240));
+    mock.set_latency(180);
+
+    let audio = AudioOutput::from_device(spec, dev, clock.clock_fn()).unwrap();
+    audio.play();
+    mock.wait_for("first write accepted", |s| s.writes >= 1);
+    wait_until("first write committed", || audio.accepted_frames() == 240);
+
+    // Hold the worker inside PauseRewind's device flush while flush() resets the stream.
+    mock.set_block_flush(true);
+    audio.pause();
+    mock.wait_for("worker entered PauseRewind flush", |s| s.in_flush);
+    audio.flush();
+    mock.set_block_flush(false);
+
+    mock.wait_for("pause and explicit flushes completed", |s| s.flushes >= 2);
+    assert_eq!(audio.accepted_frames(), 0);
+    assert_eq!(audio.heard_frames(), 0);
+
+    *first_info.lock().unwrap() = None;
+    audio.play();
+    wait_until("post-flush render observed", || first_info.lock().unwrap().is_some());
+    let fresh = first_info.lock().unwrap().unwrap();
+    assert_eq!(fresh.frame_index(), 0);
+    assert_eq!(fresh.last_accepted_frames(), 0);
+    assert!(!fresh.discontinuity());
 }

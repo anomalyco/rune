@@ -135,13 +135,13 @@ impl BatchState {
     fn finish_done(&self) {
         self.phase.store(PHASE_DONE, Ordering::Release);
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.tell_caught(generation);
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut done = lock(&self.done_lock);
             *done = true;
             self.done_cv.notify_all();
         }
-        self.tell_caught(generation);
     }
 }
 

@@ -264,8 +264,10 @@ impl DriverState {
                     (Err(SinkError::Underrun), _) => 0,
                 };
                 finish_step(shared, |g| {
+                    let had_pause_rewind =
+                        matches!(g.phase.pending_device(), Some(PendingDevice::PauseRewind { .. }));
                     let outcome = apply_event(g, sample_rate, Event::PauseFlushed { latency });
-                    if pull_mode {
+                    if pull_mode && had_pause_rewind {
                         g.render.rollback_to(g.phase.heard_floor());
                     }
                     outcome

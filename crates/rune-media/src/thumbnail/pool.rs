@@ -492,9 +492,7 @@ impl ThumbnailStripPool {
             waker: WakerSlot::default(),
             pool_cancelled_counter: Arc::clone(&inner.total_batches_cancelled),
             #[cfg(not(target_arch = "wasm32"))]
-            done_lock: Mutex::new(!needs_decode),
-            #[cfg(not(target_arch = "wasm32"))]
-            done_cv: Condvar::new(),
+            done: Arc::new((Mutex::new(!needs_decode), Condvar::new())),
         });
 
         if let Some(waker) = request.waker {
@@ -679,6 +677,6 @@ fn worker_loop(pool: Arc<PoolInner>) {
                 }
             }
         };
-        next.run(&pool);
+        BatchState::run_on_worker(next, &pool);
     }
 }
