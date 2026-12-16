@@ -110,7 +110,7 @@ impl Measurement<'_> {
             self.caret.clone(),
             self.layout_seen.clone(),
         );
-        let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
+        let view_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::View);
         let base_a11y_active = self.a11y_active;
         let base_zoom = self.zoom;
         let base_reduced_motion = self.reduced_motion;
