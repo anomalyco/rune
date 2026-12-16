@@ -545,7 +545,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
         let is_block = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT);
         if is_block && let Type::Struct(sn) = ty {
-            let sl = self.b.module.struct_layout(sn).cloned()
+            let sl = self.b.module.struct_layout_for(sn, sc == SC_UNIFORM).cloned()
                 .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
             let mut field_vals = Vec::with_capacity(sl.fields.len());
             let mut spv_idx = 0u32;
@@ -663,7 +663,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let (base_ptr, base_ty) = self.emit_lvalue(base)?;
                 let sc = self.lvalue_storage_class(base);
                 if let Type::Struct(sn) = &base_ty {
-                    let sl = self.b.module.struct_layout(sn).cloned()
+                    let sl = self.b.module.struct_layout_for(sn, sc == SC_UNIFORM).cloned()
                         .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
                     let (idx, fl) = sl.fields.iter().enumerate()
                         .find(|(_, f)| f.name == *field)

@@ -81,7 +81,7 @@ impl<'a> SpvBuilder<'a> {
     ) -> Result<u32, WgslError> {
         let sl = self
             .module
-            .struct_layout(name)
+            .struct_layout_for(name, mode.is_uniform())
             .ok_or_else(|| WgslError::msg(format!("unknown struct '{name}'")))?
             .clone();
         let child_mode = mode.child();
@@ -375,7 +375,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let Ok((base_ptr, Type::Struct(sn))) = self.emit_lvalue(base) else {
             return Ok(None);
         };
-        let Some(sl) = self.b.module.struct_layout(&sn).cloned() else {
+        let Some(sl) = self.b.module.struct_layout_for(&sn, true).cloned() else {
             return Ok(None);
         };
         let Some((idx, fl)) = sl.fields.iter().enumerate().find(|(_, f)| f.name == field) else {

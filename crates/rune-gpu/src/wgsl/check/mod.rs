@@ -160,6 +160,7 @@ pub struct GlobalBindingInfo {
 pub struct ValidatedModule {
     pub(crate) ast: Module,
     pub(crate) structs: BTreeMap<String, StructLayout>,
+    pub(crate) uniform_structs: BTreeMap<String, StructLayout>,
     pub(crate) consts: BTreeMap<String, ConstValue>,
     pub(crate) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(crate) entry_points: Vec<EntryPointInfo>,
@@ -178,6 +179,14 @@ impl ValidatedModule {
 
     pub fn struct_layout(&self, name: &str) -> Option<&StructLayout> {
         self.structs.get(name)
+    }
+
+    pub(crate) fn struct_layout_for(&self, name: &str, is_uniform: bool) -> Option<&StructLayout> {
+        if is_uniform {
+            self.uniform_structs.get(name).or_else(|| self.structs.get(name))
+        } else {
+            self.structs.get(name)
+        }
     }
 
     pub fn structs(&self) -> &BTreeMap<String, StructLayout> {
@@ -271,6 +280,7 @@ pub fn validate_module(
     let mut ctx = CheckCtx {
         aliases: HashMap::new(),
         structs: BTreeMap::new(),
+        uniform_structs: BTreeMap::new(),
         consts: BTreeMap::new(),
         overrides: BTreeMap::new(),
         dual_enabled,
@@ -297,13 +307,24 @@ pub fn validate_module(
         ctx.aliases.insert(a.name.clone(), ty);
     }
 
-    let uniform_structs = matrix::collect_uniform_structs(&ast, &ctx.aliases);
+    let uniform_names = matrix::collect_space_structs(&ast, &ctx.aliases, AddressSpace::Uniform);
+    let storage_names = matrix::collect_space_structs(&ast, &ctx.aliases, AddressSpace::Storage);
     let mut seen_structs = HashSet::new();
     for s in &ast.structs {
         if !seen_structs.insert(s.name.clone()) {
             return Err(WgslError::at(s.span, format!("duplicate struct '{}'", s.name)));
         }
-        let layout = ctx.layout_struct(s, uniform_structs.contains(&s.name))?;
+        let in_u = uniform_names.contains(&s.name);
+        let in_s = storage_names.contains(&s.name);
+        if in_u {
+            let u_layout = ctx.layout_struct(s, true)?;
+            ctx.uniform_structs.insert(s.name.clone(), u_layout.clone());
+            if !in_s {
+                ctx.structs.insert(s.name.clone(), u_layout);
+                continue;
+            }
+        }
+        let layout = ctx.layout_struct(s, false)?;
         ctx.structs.insert(s.name.clone(), layout);
     }
 
@@ -449,6 +470,7 @@ pub fn validate_module(
     Ok(ValidatedModule {
         ast,
         structs: ctx.structs,
+        uniform_structs: ctx.uniform_structs,
         consts: ctx.consts,
         overrides: ctx.overrides,
         entry_points,
@@ -460,6 +482,7 @@ pub fn validate_module(
 pub(super) struct CheckCtx {
     pub(super) aliases: HashMap<String, Type>,
     pub(super) structs: BTreeMap<String, StructLayout>,
+    uniform_structs: BTreeMap<String, StructLayout>,
     pub(super) consts: BTreeMap<String, ConstValue>,
     pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     dual_enabled: bool,
@@ -500,7 +523,7 @@ impl CheckCtx {
 
         for f in &decl.fields {
             let ty = self.resolve_type_with_uniform(&f.ty, f.span, in_uniform)?;
-            let (base_size, mut base_align) = self.size_and_align(&ty)?;
+            let (base_size, mut base_align) = self.size_and_align_for(&ty, in_uniform)?;
             if in_uniform && matches!(ty, Type::Array { .. }) {
                 base_align = checked_round_up(base_align, 16)?;
             }
@@ -542,7 +565,7 @@ impl CheckCtx {
         })
     }
 
-    pub(crate) fn size_and_align(&self, ty: &Type) -> Result<(u32, u32), WgslError> {
+    pub(crate) fn size_and_align_for(&self, ty: &Type, in_uniform: bool) -> Result<(u32, u32), WgslError> {
         Ok(match ty {
             Type::Scalar(s) | Type::Atomic(s) => (s.size(), s.size()),
             Type::Vec(n, s) => {
@@ -551,7 +574,7 @@ impl CheckCtx {
                 (ss * u32::from(*n), align)
             }
             Type::Mat(cols, rows, s) => {
-                let (_, col_align) = self.size_and_align(&Type::Vec(*rows, *s))?;
+                let (_, col_align) = self.size_and_align_for(&Type::Vec(*rows, *s), in_uniform)?;
                 let col_stride = checked_round_up(s.size() * u32::from(*rows), col_align)?;
                 let total = col_stride
                     .checked_mul(u32::from(*cols))
@@ -559,7 +582,7 @@ impl CheckCtx {
                 (total, col_align)
             }
             Type::Array { elem, len, stride } => {
-                let (_, align) = self.size_and_align(elem)?;
+                let (_, align) = self.size_and_align_for(elem, in_uniform)?;
                 let size = match len {
                     Some(n) => stride
                         .checked_mul(*n)
@@ -568,10 +591,10 @@ impl CheckCtx {
                 };
                 (size, align)
             }
-            Type::Struct(name) => self
-                .structs
-                .get(name)
-                .map_or((0, 1), |s| (s.size, s.align)),
+            Type::Struct(name) => {
+                let map = if in_uniform { &self.uniform_structs } else { &self.structs };
+                map.get(name).or_else(|| self.structs.get(name)).map_or((0, 1), |s| (s.size, s.align))
+            }
             _ => (0, 1),
         })
     }
@@ -649,7 +672,7 @@ impl CheckCtx {
                         return Err(WgslError::at(span, "array<> requires element type"));
                     };
                     let elem = self.resolve_type_with_uniform(elem_expr, span, in_uniform)?;
-                    let (esize, ealign) = self.size_and_align(&elem)?;
+                    let (esize, ealign) = self.size_and_align_for(&elem, in_uniform)?;
                     let raw_stride = checked_round_up(esize, ealign)?;
                     let stride = if in_uniform { checked_round_up(raw_stride, 16)? } else { raw_stride };
                     let len = match args.get(1) {

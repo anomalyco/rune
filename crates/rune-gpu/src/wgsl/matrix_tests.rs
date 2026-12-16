@@ -383,7 +383,8 @@ fn cs_main() {
     let p4u = u.m44 * unpack4x8unorm(u.bits);
     let p4s = u.m44 * unpack4x8snorm(u.bits);
     let tg = u.m44 * textureSampleGrad(tex, smp, u.uv, u.dx, u.dy);
-    results[0u] = p2f.x + p2u.y + p2s.x + p4u.y + p4s.z + tg.w;
+    let tg_off = u.m44 * textureSampleGrad(tex, smp, u.uv, u.dx, u.dy, vec2i(1, -1));
+    results[0u] = p2f.x + p2u.y + p2s.x + p4u.y + p4s.z + tg.w + tg_off.x;
 }
 "#;
     let extra = compile_to_hlsl(extra_src, &HlslOptions::default()).expect("compile unpack/grad HLSL");
@@ -393,6 +394,7 @@ fn cs_main() {
     assert!(extra.source.contains("const float4 p4u = mul(_rune_unpack4x8unorm(u.bits), u.m44);"), "HLSL:\n{}", extra.source);
     assert!(extra.source.contains("const float4 p4s = mul(_rune_unpack4x8snorm(u.bits), u.m44);"), "HLSL:\n{}", extra.source);
     assert!(extra.source.contains("const float4 tg = mul(tex.SampleGrad(smp, u.uv, u.dx, u.dy), u.m44);"), "HLSL:\n{}", extra.source);
+    assert!(extra.source.contains("const float4 tg_off = mul(tex.SampleGrad(smp, u.uv, u.dx, u.dy, int2(1, (-1))), u.m44);"), "HLSL:\n{}", extra.source);
     verify_hlsl_with_fxc("matrix_unpack_and_sample_grad", &extra.source, &extra.entry_points);
 }
 
@@ -475,6 +477,67 @@ fn cs_main() {
 }
 
 #[test]
+fn shared_uniform_and_storage_struct_layouts_and_msl_stride() {
+    let src = r#"
+struct Shared { mats: array<mat3x2f, 2>, tail: f32 }
+@group(0) @binding(0) var<uniform> u: Shared;
+@group(0) @binding(1) var<storage, read> s: Shared;
+@group(0) @binding(2) var<uniform> u_bare_arr: array<mat3x2<f32>, 2>;
+@group(0) @binding(3) var<storage, read_write> results: array<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    let um = u.mats[1u] * vec3f(1.0, 2.0, 3.0);
+    let sm = s.mats[1u] * vec3f(1.0, 2.0, 3.0);
+    let bm = u_bare_arr[0u] * vec3f(1.0, 0.0, 0.0);
+    results[0u] = um.x + sm.y + bm.x + u.tail + s.tail;
+}
+"#;
+    let validated = parse_and_validate(src).expect("validate shared uniform/storage struct");
+    let u_layout = validated.struct_layout_for("Shared", true).expect("uniform layout");
+    let s_layout = validated.struct_layout_for("Shared", false).expect("storage layout");
+    assert_eq!(u_layout.fields[1].offset, 64, "uniform tail after array<mat3x2f, 2> must be at 64");
+    assert_eq!(s_layout.fields[1].offset, 48, "storage tail after array<mat3x2f, 2> must be at 48");
+    assert_eq!(
+        u_layout.fields[0].ty,
+        super::Type::Array {
+            elem: Box::new(super::Type::Mat(3, 2, super::Scalar::F32)),
+            len: Some(2),
+            stride: 32,
+        }
+    );
+    assert_eq!(
+        s_layout.fields[0].ty,
+        super::Type::Array {
+            elem: Box::new(super::Type::Mat(3, 2, super::Scalar::F32)),
+            len: Some(2),
+            stride: 24,
+        }
+    );
+
+    let msl = compile_to_msl(src, &MslOptions::default()).expect("compile shared struct MSL");
+    assert!(msl.source.contains("struct alignas(16) _rune_uarr_mat3x2f { float3x2 v; };"), "MSL:\n{}", msl.source);
+    assert!(msl.source.contains("metal::array<float3x2, 2> mats;"), "storage keeps 24B stride:\n{}", msl.source);
+    assert!(msl.source.contains("struct _rune_u_Shared"), "shared struct gets uniform variant:\n{}", msl.source);
+    assert!(msl.source.contains("metal::array<_rune_uarr_mat3x2f, 2> mats;"), "uniform uses 32B stride:\n{}", msl.source);
+    assert!(msl.source.contains("constant _rune_u_Shared& u "), "MSL:\n{}", msl.source);
+    assert!(msl.source.contains("const device Shared& s "), "MSL:\n{}", msl.source);
+    assert!(msl.source.contains("u.mats[1u].v"), "MSL:\n{}", msl.source);
+    assert!(msl.source.contains("u_bare_arr[0u].v"), "MSL:\n{}", msl.source);
+    assert!(!msl.source.contains("s.mats[1u].v"), "storage index must not append .v:\n{}", msl.source);
+    verify_msl_with_xcrun("matrix_shared_uniform_storage", &msl.source);
+
+    let hlsl = compile_to_hlsl(src, &HlslOptions::default()).expect("compile shared struct HLSL");
+    assert!(hlsl.source.contains("s.Load(48u)"), "storage tail read at 48:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("((uint)(1u) * 24u)"), "storage array stride 24:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("_rune_mat_elem_3x2_load(u.mats[1u])"), "HLSL:\n{}", hlsl.source);
+    verify_hlsl_with_fxc("matrix_shared_uniform_storage", &hlsl.source, &hlsl.entry_points);
+
+    let spv = compile_to_spv(src, &SpvOptions::default()).expect("compile shared struct SPIR-V");
+    verify_spirv_with_spirv_val("matrix_shared_uniform_storage", &spv);
+}
+
+#[test]
 fn const_fixed_point_chain_and_cycle_rejection() {
     let rev_chain = r#"
 const D = C * 0.5;
@@ -514,6 +577,19 @@ fn cs_main() {
         let src = format!("{decls} @compute @workgroup_size(1) fn f() {{}}");
         assert!(parse_and_validate(&src).is_err(), "expected error for const `{label}`");
     }
+
+    assert!(
+        parse_and_validate("enable f16; const K = 2.0h; @compute @workgroup_size(1) fn f() { let x = mat4x4f() * K; }").is_err(),
+        "const K = 2.0h must stay f16 and reject mat4x4f() * K"
+    );
+    assert!(
+        parse_and_validate("enable f16; const K = 2.0h; const K2 = 3.0 * K; @compute @workgroup_size(1) fn f() { let x = mat4x4f() * K2; }").is_err(),
+        "const K2 = 3.0 * K must stay f16 and reject mat4x4f() * K2"
+    );
+    assert!(
+        parse_and_validate("enable f16; const K = 2.0h; @compute @workgroup_size(1) fn f() { let x = mat4x4h() * K; }").is_ok(),
+        "mat4x4h() * const f16 must validate"
+    );
 }
 
 #[cfg(target_os = "windows")]

@@ -62,16 +62,19 @@ pub(super) struct GlobalSlot {
     pub(super) slot: MslBindTarget,
 }
 
-struct MslWriter<'a> {
-    module: &'a ValidatedModule,
+pub(super) struct MslWriter<'a> {
+    pub(super) module: &'a ValidatedModule,
     opts: &'a MslOptions,
-    out: String,
-    globals: Vec<GlobalSlot>,
+    pub(super) out: String,
+    pub(super) globals: Vec<GlobalSlot>,
     workgroup_globals: Vec<(String, Type)>,
     helper_names: HashSet<String>,
     struct_names: HashSet<String>,
-    io_structs: HashMap<String, WgslStage>,
-    buffer_structs: HashSet<String>,
+    pub(super) io_structs: HashMap<String, WgslStage>,
+    pub(super) buffer_structs: HashSet<String>,
+    pub(super) uniform_only_structs: HashSet<String>,
+    pub(super) shared_uniform_structs: HashSet<String>,
+    pub(super) locals: HashSet<String>,
     /// Stack tracking loop/switch nesting for WGSL `continuing` block propagation on `continue`.
     continuing_stack: Vec<LoopFrame>,
 }
@@ -160,10 +163,31 @@ impl<'a> MslWriter<'a> {
             }
         }
 
+        let mut uniform_structs = HashSet::new();
+        let mut storage_structs = HashSet::new();
         let mut buffer_structs = HashSet::new();
         for g in module.globals() {
-            if matches!(g.space, AddressSpace::Uniform | AddressSpace::Storage | AddressSpace::Immediate) {
-                collect_buffer_structs(&g.ty, module, &mut buffer_structs);
+            match g.space {
+                AddressSpace::Uniform => {
+                    collect_buffer_structs_for(&g.ty, module, true, &mut uniform_structs);
+                    collect_buffer_structs_for(&g.ty, module, true, &mut buffer_structs);
+                }
+                AddressSpace::Storage | AddressSpace::Immediate => {
+                    collect_buffer_structs_for(&g.ty, module, false, &mut storage_structs);
+                    collect_buffer_structs_for(&g.ty, module, false, &mut buffer_structs);
+                }
+                _ => {}
+            }
+        }
+        let mut uniform_only_structs = HashSet::new();
+        let mut shared_uniform_structs = HashSet::new();
+        for sn in &uniform_structs {
+            if msl_struct_needs_uniform_variant(sn, module, &mut HashSet::new()) {
+                if storage_structs.contains(sn) || io_structs.contains_key(sn) {
+                    shared_uniform_structs.insert(sn.clone());
+                } else {
+                    uniform_only_structs.insert(sn.clone());
+                }
             }
         }
         Self {
@@ -176,6 +200,9 @@ impl<'a> MslWriter<'a> {
             struct_names,
             io_structs,
             buffer_structs,
+            uniform_only_structs,
+            shared_uniform_structs,
+            locals: HashSet::new(),
             continuing_stack: Vec::new(),
         }
     }
@@ -221,39 +248,10 @@ impl<'a> MslWriter<'a> {
             self.out.push('\n');
         }
 
+        self.write_msl_uniform_array_helpers();
         // Struct declarations (P1.7: exact WGSL byte offsets via packed_vec3 + explicit padding)
         for s in &self.module.ast.structs {
-            let layout = self.module.struct_layout(&s.name);
-            let is_vs_in = self.io_structs.get(&s.name) == Some(&WgslStage::Vertex);
-            let is_buf = self.buffer_structs.contains(&s.name);
-            writeln!(self.out, "struct {} {{", s.name).ok();
-            let mut cursor = 0u32;
-            let mut pad_idx = 0u32;
-            for (idx, f) in s.fields.iter().enumerate() {
-                let fl = layout.and_then(|sl| sl.fields.get(idx));
-                if is_buf && let Some(fl) = fl {
-                    if fl.offset > cursor {
-                        let gap = fl.offset - cursor;
-                        writeln!(self.out, "    uint8_t _pad_{pad_idx}[{gap}];").ok();
-                        pad_idx += 1;
-                    }
-                    let (ty, emitted_size) = msl_buffer_field_type(&fl.ty, &self.msl_type_expr(&f.ty), self.module);
-                    writeln!(self.out, "    {ty} {};", msl_ident(&f.name)).ok();
-                    cursor = fl.offset + emitted_size;
-                } else {
-                    let ty = self.msl_type_expr(&f.ty);
-                    let attr = fl
-                        .and_then(|fl| fl.binding.as_ref())
-                        .map(|b| msl_field_attr(b, is_vs_in))
-                        .unwrap_or_default();
-                    writeln!(self.out, "    {ty} {}{attr};", msl_ident(&f.name)).ok();
-                }
-            }
-            if is_buf && let Some(sl) = layout && sl.size > cursor {
-                let tail = sl.size - cursor;
-                writeln!(self.out, "    uint8_t _pad_{pad_idx}[{tail}];").ok();
-            }
-            self.out.push_str("};\n\n");
+            self.write_msl_struct(s);
         }
 
         // Functions (helpers first, then entry points)
@@ -274,6 +272,7 @@ impl<'a> MslWriter<'a> {
     }
 
     fn write_function(&mut self, f: &FnDecl, stage: Option<WgslStage>) -> Result<(), WgslError> {
+        self.locals.clear();
         self.continuing_stack.clear();
         let ret_ty = match &f.return_ty {
             Some(rt) => self.msl_type_expr(rt),
@@ -304,6 +303,7 @@ impl<'a> MslWriter<'a> {
                 self.out.push_str(", ");
             }
             first = false;
+            self.locals.insert(p.name.clone());
             let ty = self.msl_type_expr(&p.ty);
             let attr = if stage.is_some() {
                 msl_param_attr(&p.attrs, &p.ty, &self.struct_names)
@@ -318,7 +318,7 @@ impl<'a> MslWriter<'a> {
                 self.out.push_str(", ");
             }
             first = false;
-            let decl = msl_global_param(g, stage.is_some());
+            let decl = msl_global_param(g, stage.is_some(), &self.shared_uniform_structs);
             self.out.push_str(&decl);
         }
         self.out.push_str(") {\n");
@@ -351,6 +351,7 @@ impl<'a> MslWriter<'a> {
                     .map(|t| self.msl_type_expr(t))
                     .unwrap_or_else(|| "auto".to_owned());
                 let rhs = self.emit_expr(init);
+                self.locals.insert(name.clone());
                 writeln!(self.out, "{pad}const {ty_str} {} = {rhs};", msl_ident(name)).ok();
             }
             Stmt::Var { name, ty, init, .. } => {
@@ -360,8 +361,10 @@ impl<'a> MslWriter<'a> {
                     .unwrap_or_else(|| "auto".to_owned());
                 if let Some(init) = init {
                     let rhs = self.emit_expr(init);
+                    self.locals.insert(name.clone());
                     writeln!(self.out, "{pad}{ty_str} {} = {rhs};", msl_ident(name)).ok();
                 } else {
+                    self.locals.insert(name.clone());
                     writeln!(self.out, "{pad}{ty_str} {} = {{}};", msl_ident(name)).ok();
                 }
             }
@@ -509,9 +512,10 @@ impl<'a> MslWriter<'a> {
         }
     }
 
-    fn inline_simple_stmt(&self, stmt: &Stmt) -> String {
+    fn inline_simple_stmt(&mut self, stmt: &Stmt) -> String {
         match stmt {
             Stmt::Var { name, ty, init, .. } => {
+                self.locals.insert(name.clone());
                 let ty_str = ty
                     .as_ref()
                     .map(|t| self.msl_type_expr(t))
@@ -555,7 +559,8 @@ impl<'a> MslWriter<'a> {
             }
             Expr::Member { base, field } => format!("{}.{}", self.emit_expr(base), msl_ident(field)),
             Expr::Index { base, index } => {
-                format!("{}[{}]", self.emit_expr(base), self.emit_expr(index))
+                let suffix = if self.is_wrapped_msl_uniform_array(base) { ".v" } else { "" };
+                format!("{}[{}]{suffix}", self.emit_expr(base), self.emit_expr(index))
             }
             Expr::Call { callee, template_args, args } => {
                 self.emit_call(callee, template_args, args)
@@ -681,7 +686,7 @@ impl<'a> MslWriter<'a> {
         }
     }
 
-    fn msl_type_expr(&self, ty: &TypeExpr) -> String {
+    pub(super) fn msl_type_expr(&self, ty: &TypeExpr) -> String {
         match ty {
             TypeExpr::Named(n) => {
                 if let Some(aliased) = self.module.aliases.get(n) {

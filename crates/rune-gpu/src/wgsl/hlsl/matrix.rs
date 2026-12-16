@@ -257,7 +257,10 @@ pub(super) fn emit_hlsl_builtin_call(callee: &str, a: &[String]) -> Option<Strin
         "textureSampleLevel" if a.len() >= 4 => {
             format!("{}.SampleLevel({}, {}, {})", a[0], a[1], a[2], a[3])
         }
-        "textureSampleGrad" if a.len() >= 5 => {
+        "textureSampleGrad" if a.len() >= 6 => {
+            format!("{}.SampleGrad({}, {}, {}, {}, {})", a[0], a[1], a[2], a[3], a[4], a[5])
+        }
+        "textureSampleGrad" if a.len() == 5 => {
             format!("{}.SampleGrad({}, {}, {}, {})", a[0], a[1], a[2], a[3], a[4])
         }
         "textureSampleCompare" if a.len() >= 4 => {
@@ -380,9 +383,9 @@ impl<'a> HlslWriter<'a> {
     }
 
     pub(super) fn write_struct(&mut self, s: &StructDecl) {
-        let layout = self.module.struct_layout(&s.name);
         let io_kind = self.io_struct_kinds.get(&s.name).copied();
         let is_buf = self.buffer_structs.contains(&s.name);
+        let layout = self.module.struct_layout_for(&s.name, is_buf);
         let mut has_array_field = false;
         let mut split_mats: Vec<(String, u8, Scalar)> = Vec::new();
         writeln!(self.out, "struct {} {{", s.name).ok();

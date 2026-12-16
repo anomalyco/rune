@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::body::{Binding, BodyChecker, FnSig, is_abstract_int_expr, types_compatible_with_expr};
-use super::{CheckCtx, ConstValue, Scalar, Type, checked_round_up};
+use super::{CheckCtx, Scalar, Type, checked_round_up};
 use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::lexer::Span;
@@ -44,11 +44,15 @@ fn mark_type_expr_structs(te: &TypeExpr, structs: &HashMap<&str, &StructDecl>, a
     }
 }
 
-pub(super) fn collect_uniform_structs(ast: &Module, aliases: &HashMap<String, Type>) -> HashSet<String> {
+pub(super) fn collect_space_structs(
+    ast: &Module,
+    aliases: &HashMap<String, Type>,
+    space: AddressSpace,
+) -> HashSet<String> {
     let structs: HashMap<&str, &StructDecl> = ast.structs.iter().map(|s| (s.name.as_str(), s)).collect();
     let mut out = HashSet::new();
     for g in &ast.globals {
-        if g.space == AddressSpace::Uniform && let Some(te) = &g.ty {
+        if g.space == space && let Some(te) = &g.ty {
             mark_type_expr_structs(te, &structs, aliases, &mut out);
         }
     }
@@ -63,15 +67,6 @@ pub(super) fn apply_uniform_array_stride(ty: Type) -> Result<Type, WgslError> {
             stride: checked_round_up(stride, 16)?,
         }),
         other => Ok(other),
-    }
-}
-
-pub(super) fn const_val_type(cv: &ConstValue) -> Type {
-    match cv {
-        ConstValue::Bool(_) => Type::Scalar(Scalar::Bool),
-        ConstValue::U32(_) => Type::Scalar(Scalar::U32),
-        ConstValue::I32(_) | ConstValue::AbstractInt(_) => Type::Scalar(Scalar::I32),
-        ConstValue::F32(_) | ConstValue::AbstractFloat(_) => Type::Scalar(Scalar::F32),
     }
 }
 
@@ -158,24 +153,17 @@ pub(super) fn resolve_const_types<'a>(
     detect_const_cycles(&ast.consts)?;
     let mut const_types: HashMap<&'a str, Type> = HashMap::new();
     for o in &ast.overrides {
-        let ty = if o.ty.is_some() {
-            ctx.overrides.get(&o.name).map(|(t, _)| t.clone())
-        } else {
-            ctx.consts
-                .get(&o.name)
-                .map(const_val_type)
-                .or_else(|| ctx.overrides.get(&o.name).map(|(t, _)| t.clone()))
-        };
-        const_types.insert(&o.name, ty.unwrap_or(Type::Scalar(Scalar::F32)));
+        if o.ty.is_some() || o.init.is_none() {
+            let ty = ctx.overrides.get(&o.name).map(|(t, _)| t.clone());
+            const_types.insert(&o.name, ty.unwrap_or(Type::Scalar(Scalar::F32)));
+        }
     }
     for c in &ast.consts {
         if let Some(t) = &c.ty {
             const_types.insert(&c.name, ctx.resolve_type(t, c.span)?);
-        } else if let Some(cv) = ctx.consts.get(&c.name) {
-            const_types.insert(&c.name, const_val_type(cv));
         }
     }
-    for _ in 0..=ast.consts.len() {
+    for _ in 0..=(ast.consts.len() + ast.overrides.len()) {
         let mut resolved = Vec::new();
         let probe = BodyChecker::new_probe(ctx, fn_sigs, globals, &const_types);
         for c in &ast.consts {
@@ -185,11 +173,25 @@ pub(super) fn resolve_const_types<'a>(
                 resolved.push((c.name.as_str(), ty));
             }
         }
+        for o in &ast.overrides {
+            if !const_types.contains_key(o.name.as_str())
+                && let Some(init) = &o.init
+                && let Ok(ty) = probe.check_expr(init, o.span)
+            {
+                resolved.push((o.name.as_str(), ty));
+            }
+        }
         if resolved.is_empty() {
             break;
         }
         for (k, v) in resolved {
             const_types.insert(k, v);
+        }
+    }
+    for o in &ast.overrides {
+        if !const_types.contains_key(o.name.as_str()) {
+            let ty = ctx.overrides.get(&o.name).map(|(t, _)| t.clone());
+            const_types.insert(&o.name, ty.unwrap_or(Type::Scalar(Scalar::F32)));
         }
     }
     let probe = BodyChecker::new_probe(ctx, fn_sigs, globals, &const_types);
@@ -315,6 +317,9 @@ pub(super) fn check_binary_type(
                 ));
             }
             Ok(Type::Mat(*c, *r, *s2))
+        }
+        (Type::Scalar(Scalar::F32), Type::Scalar(Scalar::F16)) if is_abstract_float_expr(left) => {
+            Ok(Type::Scalar(Scalar::F16))
         }
         (Type::Vec(..), _) => Ok(lt.clone()),
         (_, Type::Vec(..)) => Ok(rt.clone()),

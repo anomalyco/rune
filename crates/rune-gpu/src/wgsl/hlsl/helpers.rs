@@ -67,7 +67,7 @@ pub(super) fn hlsl_emitted_type_size(ty: &Type, module: &ValidatedModule) -> u32
                 stride.saturating_mul(*n)
             }
         }
-        Type::Struct(name) => module.struct_layout(name).map_or(0, |s| s.size),
+        Type::Struct(name) => module.struct_layout_for(name, true).map_or(0, |s| s.size),
         _ => 0,
     }
 }
@@ -415,7 +415,7 @@ impl<'a> HlslWriter<'a> {
             if !needed.contains(&s.name) {
                 continue;
             }
-            let Some(sl) = self.module.struct_layout(&s.name) else { continue };
+            let Some(sl) = self.module.struct_layout_for(&s.name, false) else { continue };
             let is_buf = self.buffer_structs.contains(&s.name);
             for (tag, buf_ty, is_rw) in [("ro", "ByteAddressBuffer", false), ("rw", "RWByteAddressBuffer", true)] {
                 writeln!(self.out, "{} _rune_load_{tag}_{}({buf_ty} _b, uint _off) {{", s.name, s.name).ok();
@@ -428,9 +428,18 @@ impl<'a> HlslWriter<'a> {
                         }
                     } else if let Type::Array { elem, len, stride } = &fl.ty {
                         if let Some(n) = len {
-                            let eoff = format!("(_off + {}u + _i * {}u)", fl.offset, (*stride).max(4));
-                            let load = raw_load_expr("_b", &eoff, elem, is_rw);
-                            writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{ _r.{fid}[_i] = {load}; }}").ok();
+                            let st = (*stride).max(4);
+                            if is_buf && let Type::Mat(c, 2, Scalar::F32) = **elem {
+                                writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{").ok();
+                                for k in 0..c {
+                                    writeln!(self.out, "        _r.{fid}[_i].col{k} = asfloat(_b.Load2(_off + {}u + _i * {st}u + {}u));", fl.offset, u32::from(k) * 8).ok();
+                                }
+                                self.out.push_str("    }\n");
+                            } else {
+                                let eoff = format!("(_off + {}u + _i * {st}u)", fl.offset);
+                                let load = raw_load_expr("_b", &eoff, elem, is_rw);
+                                writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{ _r.{fid}[_i] = {load}; }}").ok();
+                            }
                         }
                     } else {
                         let foff = format!("(_off + {}u)", fl.offset);
@@ -449,9 +458,18 @@ impl<'a> HlslWriter<'a> {
                     }
                 } else if let Type::Array { elem, len, stride } = &fl.ty {
                     if let Some(n) = len {
-                        let eoff = format!("(_off + {}u + _i * {}u)", fl.offset, (*stride).max(4));
-                        let st = raw_store_stmt("_b", &eoff, elem, &format!("_v.{fid}[_i]"));
-                        writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{ {st}; }}").ok();
+                        let step = (*stride).max(4);
+                        if is_buf && let Type::Mat(c, 2, Scalar::F32) = **elem {
+                            writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{").ok();
+                            for k in 0..c {
+                                writeln!(self.out, "        _b.Store2(_off + {}u + _i * {step}u + {}u, asuint(_v.{fid}[_i].col{k}));", fl.offset, u32::from(k) * 8).ok();
+                            }
+                            self.out.push_str("    }\n");
+                        } else {
+                            let eoff = format!("(_off + {}u + _i * {step}u)", fl.offset);
+                            let st = raw_store_stmt("_b", &eoff, elem, &format!("_v.{fid}[_i]"));
+                            writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{ {st}; }}").ok();
+                        }
                     }
                 } else {
                     let foff = format!("(_off + {}u)", fl.offset);
@@ -483,7 +501,7 @@ impl<'a> HlslWriter<'a> {
             Expr::Member { base, field } => {
                 let (buf, is_rw, base_off, base_ty) = self.resolve_raw_storage_place(base)?;
                 let Type::Struct(sn) = base_ty else { return None };
-                let sl = self.module.struct_layout(&sn)?;
+                let sl = self.module.struct_layout_for(&sn, false)?;
                 let fl = sl.fields.iter().find(|f| f.name == *field)?;
                 let off = if base_off == "0u" {
                     format!("{}u", fl.offset)
