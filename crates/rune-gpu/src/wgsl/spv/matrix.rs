@@ -2,7 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::fn_emit::{FnCtx, OutputSink};
+use std::collections::{HashMap, HashSet};
+
+use super::fn_emit::{FnCtx, LocalInt, LocalSlot, OutputSink};
+use super::layout::check_composite_depth;
 use super::texture::MAX_CONST_DEPTH;
 use super::*;
 use crate::wgsl::check::{ConstValue, StructLayout, parse_mat_alias, parse_mat_dims};
@@ -81,6 +84,7 @@ impl<'a> SpvBuilder<'a> {
         name: &str,
         mode: StructLayoutMode,
     ) -> Result<u32, WgslError> {
+        check_composite_depth(self.module, &Type::Struct(name.to_owned()))?;
         let sl = self
             .module
             .struct_layout_for(name, mode.is_uniform())
@@ -374,13 +378,20 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         base: &Expr,
         field: &str,
     ) -> Result<Option<Val>, WgslError> {
+        if !self.is_addressable_uniform_field(base, field) {
+            return Ok(None);
+        }
+        let snap = self.snapshot_body();
         let Ok((base_ptr, Type::Struct(sn))) = self.emit_lvalue(base) else {
+            self.restore_body(snap);
             return Ok(None);
         };
         let Some(sl) = self.b.module.struct_layout_for(&sn, true).cloned() else {
+            self.restore_body(snap);
             return Ok(None);
         };
         let Some((idx, fl)) = sl.fields.iter().enumerate().find(|(_, f)| f.name == field) else {
+            self.restore_body(snap);
             return Ok(None);
         };
         let spv_idx = spv_struct_member_index(&sl, idx, true);
@@ -396,6 +407,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     pub(super) fn try_emit_const_ident(&mut self, name: &str) -> Result<Option<Val>, WgslError> {
+        if let Some(val) = self.const_memo.get(name).cloned() {
+            return Ok(Some(val));
+        }
         let Some(c) = self.b.module.ast.consts.iter().find(|c| c.name == name).cloned() else {
             return Ok(None);
         };
@@ -407,14 +421,23 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if !self.const_visiting.insert(name.to_owned()) {
             return Err(WgslError::msg(format!("SPIR-V: cyclic constant '{name}'")));
         }
+        // Suspend function-local bindings while resolving a module-level const initializer so
+        // shadowing locals cannot leak into its value or poison `const_memo`.
+        let saved_locals =
+            (self.const_visiting.len() == 1).then(|| std::mem::take(&mut self.locals));
         let res = c
             .ty
             .as_ref()
             .map(|t| resolve_ast_type(self.b.module, t))
             .transpose()
             .and_then(|h| self.emit_expr(&c.init, h.as_ref()));
+        if let Some(locals) = saved_locals {
+            self.locals = locals;
+        }
         self.const_visiting.remove(name);
-        res.map(Some)
+        let val = res?;
+        self.const_memo.insert(name.to_owned(), val.clone());
+        Ok(Some(val))
     }
 }
 
@@ -434,75 +457,180 @@ pub(super) fn resolve_array_len(
     }
 }
 
-fn eval_const_int_i64(module: &ValidatedModule, expr: &Expr) -> Option<i64> {
-    match expr {
-        Expr::Lit(Literal::Int(v, Some('u'))) => u32::try_from(*v).ok().map(i64::from),
-        Expr::Lit(Literal::Int(v, Some('i'))) => i32::try_from(*v).ok().map(i64::from),
-        Expr::Lit(Literal::Int(v, None)) => Some(*v),
-        Expr::Ident(name) => module
-            .const_i32(name)
-            .map(i64::from)
-            .or_else(|| module.const_u32(name).map(i64::from))
-            .or_else(|| match module.const_value(name)? {
-                ConstValue::AbstractInt(v) => Some(v),
-                _ => None,
-            }),
-        Expr::Unary { op: UnOp::Neg, expr } => {
-            if matches!(expr.as_ref(), Expr::Lit(Literal::Int(_, Some('u'))))
-                || matches!(
-                    expr.as_ref(),
-                    Expr::Ident(n) if matches!(module.const_value(n), Some(ConstValue::U32(_)))
-                )
-            {
-                return None;
-            }
-            eval_const_int_i64(module, expr)?.checked_neg()
-        }
-        Expr::Unary { op: UnOp::BitNot, expr } => Some(!eval_const_int_i64(module, expr)?),
-        Expr::Binary { op, left, right } => {
-            let l = eval_const_int_i64(module, left)?;
-            let r = eval_const_int_i64(module, right)?;
-            match op {
-                BinOp::Add => l.checked_add(r),
-                BinOp::Sub => l.checked_sub(r),
-                BinOp::Mul => l.checked_mul(r),
-                BinOp::Div => l.checked_div(r),
-                BinOp::Mod => l.checked_rem(r),
-                BinOp::BitAnd => Some(l & r),
-                BinOp::BitOr => Some(l | r),
-                BinOp::BitXor => Some(l ^ r),
-                BinOp::Shl => {
-                    u32::try_from(r).ok().filter(|&s| s < 32).and_then(|s| l.checked_shl(s))
-                }
-                BinOp::Shr => {
-                    u32::try_from(r).ok().filter(|&s| s < 32).and_then(|s| l.checked_shr(s))
-                }
-                _ => None,
-            }
-        }
-        Expr::Call { callee, args, .. } if args.len() == 1 && callee == "i32" => {
-            eval_const_int_i64(module, &args[0]).and_then(|v| i32::try_from(v).ok()).map(i64::from)
-        }
-        _ => None,
+/// Iteratively evaluates an integer constant expression against `locals` (honoring shadowing)
+/// and module constants (excluding pipeline-overridable `override` defaults), capping expression
+/// depth at [`MAX_CONST_DEPTH`].
+pub(super) fn eval_const_int(
+    module: &ValidatedModule,
+    locals: &HashMap<String, LocalSlot>,
+    root: &Expr,
+) -> Result<Option<LocalInt>, WgslError> {
+    enum Task<'t> {
+        Eval(&'t Expr, usize),
+        Neg,
+        BitNot,
+        CastI32,
+        CastU32,
+        Bin(BinOp),
     }
+    let mut tasks = vec![Task::Eval(root, 0)];
+    let mut vals: Vec<LocalInt> = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Eval(expr, depth) => {
+                if depth >= MAX_CONST_DEPTH {
+                    return Err(WgslError::msg(
+                        "SPIR-V: constant integer expression exceeded maximum resolution depth",
+                    ));
+                }
+                match expr {
+                    Expr::Lit(Literal::Int(v, Some('u'))) => {
+                        let Ok(n) = u32::try_from(*v) else { return Ok(None) };
+                        vals.push(LocalInt { val: i64::from(n), unsigned: true });
+                    }
+                    Expr::Lit(Literal::Int(v, Some('i'))) => {
+                        let Ok(n) = i32::try_from(*v) else { return Ok(None) };
+                        vals.push(LocalInt { val: i64::from(n), unsigned: false });
+                    }
+                    Expr::Lit(Literal::Int(v, None)) => {
+                        vals.push(LocalInt { val: *v, unsigned: false });
+                    }
+                    Expr::Ident(name) => {
+                        if let Some(slot) = locals.get(name) {
+                            let LocalSlot::Const { ival: Some(iv), .. } = slot else {
+                                return Ok(None);
+                            };
+                            vals.push(*iv);
+                            continue;
+                        }
+                        if module.overrides.contains_key(name) {
+                            return Ok(None);
+                        }
+                        let iv = match module.const_value(name) {
+                            Some(ConstValue::U32(v)) => {
+                                LocalInt { val: i64::from(v), unsigned: true }
+                            }
+                            Some(ConstValue::I32(v)) => {
+                                LocalInt { val: i64::from(v), unsigned: false }
+                            }
+                            Some(ConstValue::AbstractInt(v)) => {
+                                LocalInt { val: v, unsigned: false }
+                            }
+                            _ => return Ok(None),
+                        };
+                        vals.push(iv);
+                    }
+                    Expr::Unary { op: UnOp::Neg, expr: inner } => {
+                        tasks.push(Task::Neg);
+                        tasks.push(Task::Eval(inner, depth + 1));
+                    }
+                    Expr::Unary { op: UnOp::BitNot, expr: inner } => {
+                        tasks.push(Task::BitNot);
+                        tasks.push(Task::Eval(inner, depth + 1));
+                    }
+                    Expr::Binary { op, left, right } => {
+                        tasks.push(Task::Bin(*op));
+                        tasks.push(Task::Eval(right, depth + 1));
+                        tasks.push(Task::Eval(left, depth + 1));
+                    }
+                    Expr::Call { callee, args, .. } if args.is_empty() && callee == "u32" => {
+                        vals.push(LocalInt { val: 0, unsigned: true });
+                    }
+                    Expr::Call { callee, args, .. } if args.is_empty() && callee == "i32" => {
+                        vals.push(LocalInt { val: 0, unsigned: false });
+                    }
+                    Expr::Call { callee, args, .. } if args.len() == 1 && callee == "i32" => {
+                        tasks.push(Task::CastI32);
+                        tasks.push(Task::Eval(&args[0], depth + 1));
+                    }
+                    Expr::Call { callee, args, .. } if args.len() == 1 && callee == "u32" => {
+                        tasks.push(Task::CastU32);
+                        tasks.push(Task::Eval(&args[0], depth + 1));
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Task::Neg => {
+                let Some(v) = vals.pop() else { return Ok(None) };
+                if v.unsigned {
+                    return Ok(None);
+                }
+                let Some(neg) = v.val.checked_neg() else { return Ok(None) };
+                vals.push(LocalInt { val: neg, unsigned: false });
+            }
+            Task::BitNot => {
+                let Some(v) = vals.pop() else { return Ok(None) };
+                let val = if v.unsigned { i64::from(!(v.val as u32)) } else { !v.val };
+                vals.push(LocalInt { val, unsigned: v.unsigned });
+            }
+            Task::CastI32 => {
+                let Some(v) = vals.pop() else { return Ok(None) };
+                let Ok(n) = i32::try_from(v.val) else { return Ok(None) };
+                vals.push(LocalInt { val: i64::from(n), unsigned: false });
+            }
+            Task::CastU32 => {
+                let Some(v) = vals.pop() else { return Ok(None) };
+                let Ok(n) = u32::try_from(v.val) else { return Ok(None) };
+                vals.push(LocalInt { val: i64::from(n), unsigned: true });
+            }
+            Task::Bin(op) => {
+                let (Some(r), Some(l)) = (vals.pop(), vals.pop()) else { return Ok(None) };
+                let is_shift = matches!(op, BinOp::Shl | BinOp::Shr);
+                let unsigned = l.unsigned || (!is_shift && r.unsigned);
+                let out = match op {
+                    BinOp::Add => l.val.checked_add(r.val),
+                    BinOp::Sub => l.val.checked_sub(r.val),
+                    BinOp::Mul => l.val.checked_mul(r.val),
+                    BinOp::Div => l.val.checked_div(r.val),
+                    BinOp::Mod => l.val.checked_rem(r.val),
+                    BinOp::BitAnd => Some(l.val & r.val),
+                    BinOp::BitOr => Some(l.val | r.val),
+                    BinOp::BitXor => Some(l.val ^ r.val),
+                    BinOp::Shl => u32::try_from(r.val)
+                        .ok()
+                        .filter(|&s| s < 32)
+                        .and_then(|s| l.val.checked_shl(s)),
+                    BinOp::Shr => u32::try_from(r.val)
+                        .ok()
+                        .filter(|&s| s < 32)
+                        .and_then(|s| l.val.checked_shr(s)),
+                    _ => None,
+                };
+                let Some(out) = out else { return Ok(None) };
+                let val = if unsigned {
+                    let Ok(n) = u32::try_from(out) else { return Ok(None) };
+                    i64::from(n)
+                } else {
+                    out
+                };
+                vals.push(LocalInt { val, unsigned });
+            }
+        }
+    }
+    Ok(vals.pop().filter(|_| vals.is_empty()))
 }
 
 pub(super) fn eval_switch_selector(
     module: &ValidatedModule,
+    locals: &HashMap<String, LocalSlot>,
     expr: &Expr,
     signed: bool,
 ) -> Result<u32, WgslError> {
+    let Some(iv) = eval_const_int(module, locals, expr)? else {
+        return Err(WgslError::msg(if signed {
+            "SPIR-V: signed switch case selector must be an i32 constant"
+        } else {
+            "SPIR-V: unsigned switch case selector must be a u32 constant"
+        }));
+    };
     if !signed {
-        return module.eval_const_u32(expr).ok_or_else(|| {
+        return u32::try_from(iv.val).map_err(|_| {
             WgslError::msg("SPIR-V: unsigned switch case selector must be a u32 constant")
         });
     }
-    eval_const_int_i64(module, expr)
-        .and_then(|v| i32::try_from(v).ok())
-        .map(|v| v as u32)
-        .ok_or_else(|| {
-            WgslError::msg("SPIR-V: signed switch case selector must be an i32 constant")
-        })
+    i32::try_from(iv.val).map(|v| v as u32).map_err(|_| {
+        WgslError::msg("SPIR-V: signed switch case selector must be an i32 constant")
+    })
 }
 
 pub(super) fn body_branches_to(words: &[u32], target: u32) -> bool {
@@ -526,14 +654,33 @@ pub(super) fn body_branches_to(words: &[u32], target: u32) -> bool {
 }
 
 fn can_zero_init(module: &ValidatedModule, ty: &Type) -> bool {
-    match ty {
-        Type::Scalar(_) | Type::Vec(..) | Type::Mat(..) => true,
-        Type::Array { elem, len: Some(n), .. } => *n > 0 && can_zero_init(module, elem),
-        Type::Struct(sn) => module
-            .struct_layout(sn)
-            .is_some_and(|sl| !sl.fields.is_empty() && sl.fields.iter().all(|f| can_zero_init(module, &f.ty))),
-        _ => false,
+    if check_composite_depth(module, ty).is_err() {
+        return false;
     }
+    let mut seen_structs: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&Type> = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Type::Scalar(_) | Type::Vec(..) | Type::Mat(..) => {}
+            Type::Array { elem, len: Some(n), .. } if *n > 0 => stack.push(elem),
+            Type::Struct(sn) => {
+                if !seen_structs.insert(sn.as_str()) {
+                    continue;
+                }
+                let Some(sl) = module.struct_layout(sn) else {
+                    return false;
+                };
+                if sl.fields.is_empty() {
+                    return false;
+                }
+                for f in &sl.fields {
+                    stack.push(&f.ty);
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
@@ -550,6 +697,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     pub(super) fn zero_composite_null(&mut self, ty: &Type) -> Result<Val, WgslError> {
+        check_composite_depth(self.b.module, ty)?;
         if !can_zero_init(self.b.module, ty) {
             return Err(WgslError::msg(format!("SPIR-V: cannot zero-init {ty:?}")));
         }
