@@ -25,14 +25,16 @@ pub(super) fn definite_value(raw: CompactLength, parent: Option<f32>) -> Option<
     raw.resolve_to_option(parent)
 }
 
+/// Maps expansion space so indefinite axes size to content, not definite parent space (§11.7–§11.8).
+#[inline(always)]
+fn expansion_available_space(axis: AbstractAxis, inner: Option<f32>, avail: AvailableSpace) -> AvailableSpace {
+    inner.map_or(if axis == AbstractAxis::Inline && avail == AvailableSpace::MinContent {
+        AvailableSpace::MinContent
+    } else { AvailableSpace::MaxContent }, AvailableSpace::Definite)
+}
 
 fn split_tracks(
-    sc: &mut crate::scratch::SolverScratch,
-    axis: AbstractAxis,
-    cb: usize,
-    ce: usize,
-    rb: usize,
-    re: usize,
+    sc: &mut crate::scratch::SolverScratch, axis: AbstractAxis, cb: usize, ce: usize, rb: usize, re: usize,
 ) -> (&mut [GridTrackState], &[GridTrackState]) {
     match axis {
         AbstractAxis::Inline => (&mut sc.grid_cols[cb..ce], &sc.grid_rows[rb..re]),
@@ -60,6 +62,7 @@ pub(super) fn step_size_tracks(
 ) -> Result<(), MeasureRequest> {
     let axis_inner = inner_size.get(axis);
     let axis_avail = avail_space.get(axis);
+    let expand_avail = expansion_available_space(axis, axis_inner, axis_avail);
     let other_inner = inner_size.get(axis.other());
     let (cb, ce) = col_range;
     let (rb, re) = row_range;
@@ -208,7 +211,7 @@ pub(super) fn step_size_tracks(
                 }
             }
             TrackStage::MeasureFlex { cursor } => {
-                let need_flex = axis_avail == AvailableSpace::MaxContent && {
+                let need_flex = expand_avail == AvailableSpace::MaxContent && {
                     let (tracks, _) = split_tracks(&mut solver.store.scratch, axis, cb, ce, rb, re);
                     tracks.iter().any(|t| !t.is_gutter && !t.is_collapsed && t.is_flexible())
                 };
@@ -261,8 +264,8 @@ pub(super) fn step_size_tracks(
                     }
                 }
                 maximize_tracks(tracks, axis_avail, frozen);
-                expand_flexible_tracks(tracks, items, axis, axis_avail, axis_min_size, axis_max_size, frozen);
-                stretch_auto_tracks(tracks, axis_inner, content_align);
+                expand_flexible_tracks(tracks, items, axis, expand_avail, axis_min_size, axis_max_size, frozen);
+                stretch_auto_tracks(tracks, axis_min_size, expand_avail, content_align);
                 return Ok(());
             }
         }
@@ -496,20 +499,17 @@ fn find_fr_size(tracks: &[GridTrackState], space: f32, frozen: &mut Vec<u8>) -> 
     }
 }
 
-fn stretch_auto_tracks(tracks: &mut [GridTrackState], axis_inner: Option<f32>, align: AlignContent) {
-    if !matches!(align.keyword(), AlignContentKeyword::Normal | AlignContentKeyword::Stretch) {
-        return;
-    }
-    let Some(inner) = axis_inner else { return };
+fn stretch_auto_tracks(tracks: &mut [GridTrackState], axis_min_size: Option<f32>, expand_avail: AvailableSpace, align: AlignContent) {
+    if !matches!(align.keyword(), AlignContentKeyword::Normal | AlignContentKeyword::Stretch) { return; }
     let used: f32 = tracks.iter().map(|t| t.base_size).sum();
-    let free = inner - used;
-    if free <= 0.0 {
-        return;
-    }
+    let free = if expand_avail.is_definite() {
+        expand_avail.compute_free_space(used)
+    } else {
+        axis_min_size.map_or(0.0, |min_s| min_s - used)
+    };
+    if free <= 0.0 { return; }
     let count = tracks.iter().filter(|t| !t.is_gutter && !t.is_collapsed && t.max.is_auto()).count();
-    if count == 0 {
-        return;
-    }
+    if count == 0 { return; }
     let add = free / count as f32;
     for t in tracks.iter_mut() {
         if !t.is_gutter && !t.is_collapsed && t.max.is_auto() {
