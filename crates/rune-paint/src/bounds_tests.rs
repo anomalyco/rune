@@ -237,7 +237,7 @@ fn pixel_bounds_guards_non_positive_and_f32_rounding_overflow() {
     };
 
     let odd_lo = (1 << 24) + 1; // 16_777_217: rounds down to 16_777_216.0 in f32
-    assert!((odd_lo as f32) as i32 < odd_lo);
+    assert!(((odd_lo as f32) as i32) < odd_lo);
     assert_eq!(huge.pixel_bounds(odd_lo, odd_lo), [0, 0, odd_lo, odd_lo]);
 
     // Upright glyph (zero pad) sitting on the final column/row must not be dropped by `w as f32`.
@@ -266,7 +266,7 @@ fn pixel_bounds_guards_non_positive_and_f32_rounding_overflow() {
     assert_eq!(past_lo.pixel_bounds(odd_lo, odd_lo), [0; 4]);
 
     let odd_hi = (1 << 24) + 3; // 16_777_219: rounds up to 16_777_220.0 in f32
-    assert!((odd_hi as f32) as i32 > odd_hi);
+    assert!(((odd_hi as f32) as i32) > odd_hi);
     assert_eq!(huge.pixel_bounds(odd_hi, odd_hi), [0, 0, odd_hi, odd_hi]);
 
     let past_hi = Instance {
