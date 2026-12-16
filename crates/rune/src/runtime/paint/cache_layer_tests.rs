@@ -742,6 +742,14 @@ fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves
                 ),
             )
             .child(
+                // Unfiltered trailing blur occupies the folded blur's pre-fold index (`3`), ahead
+                // of the filtered trailing blur (`4`), keeping the leading filtered sibling (`1`).
+                crate::el()
+                    .absolute(120.0, 70.0)
+                    .size(40.0, 40.0)
+                    .backdrop_blur(crate::BackdropBlur::new(5.0)),
+            )
+            .child(
                 crate::el()
                     .absolute(120.0, 0.0)
                     .size(60.0, 40.0)
@@ -750,17 +758,28 @@ fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves
     }
     let mut rt = Runtime::new((), view, (200.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert_eq!(rt.instances.len(), 4, "bg + 3 backdrop blurs with no leftover folded layer markers");
+    assert_eq!(
+        rt.instances.len(),
+        5,
+        "bg + 3 filtered + 1 unfiltered backdrop blurs with no leftover folded layer markers",
+    );
     assert!(
         !rt.instances.iter().any(|i| i.params[1] == KIND_LAYER || i.params[1] == KIND_LAYER_END),
         "opaque single-child clip_fade layer must fold",
     );
     assert_ne!(rt.instances[2].fade, [0; 4], "folded backdrop blur must inherit the clip_fade ramp");
+    let unfiltered = rt.instances[3];
+    assert_eq!(unfiltered.params[1], KIND_BACKDROP_BLUR, "unfiltered trailing blur must emit Kind::BackdropBlur");
+    assert_eq!(unfiltered.params[2], 0.0, "unfiltered trailing blur must not carry filter tag");
+    assert_eq!(unfiltered.uv, [0.0; 4], "unfiltered trailing blur must not carry a filter hash");
+    assert_eq!(unfiltered.rect, [120.0, 70.0, 40.0, 40.0]);
     let filters = rt.backdrop_filters();
     assert_eq!(filters.len(), 3);
-    assert_eq!([filters[0].instance, filters[1].instance, filters[2].instance], [1, 2, 3]);
+    assert_eq!([filters[0].instance, filters[1].instance, filters[2].instance], [1, 2, 4]);
+    assert!(!filters.iter().any(|d| d.instance == 3), "unfiltered blur must have no entry in backdrop_filters");
     assert_ne!(filters[0].state_hash, filters[1].state_hash);
     assert_ne!(filters[1].state_hash, filters[2].state_hash);
+    assert_ne!(filters[0].state_hash, filters[2].state_hash);
     for (idx, draw) in filters.iter().enumerate() {
         let inst = rt.instances[draw.instance as usize];
         assert_eq!(inst.params[1], KIND_BACKDROP_BLUR, "filter {idx} must point at Kind::BackdropBlur");
@@ -769,7 +788,7 @@ fn folded_opaque_clip_fade_layer_shifts_backdrop_filter_draw_index_and_preserves
     }
     assert_eq!(rt.instances[1].rect, [0.0, 70.0, 40.0, 40.0]);
     assert_eq!(rt.instances[2].rect, [0.0, 0.0, 60.0, 40.0]);
-    assert_eq!(rt.instances[3].rect, [120.0, 0.0, 60.0, 40.0]);
+    assert_eq!(rt.instances[4].rect, [120.0, 0.0, 60.0, 40.0]);
 }
 
 #[test]

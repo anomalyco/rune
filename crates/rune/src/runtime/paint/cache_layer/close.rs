@@ -132,17 +132,34 @@ impl state::PaintState {
     }
 
     /// Drops effect side-table entries targeting instance indices `>= from` when a cached layer
-    /// drops its empty marker or truncates its body back to a resident raster.
+    /// drops its empty marker or truncates its body back to a resident raster. All seven tables
+    /// are appended in ascending instance order during live paint (and layer folds preserve that
+    /// order), so popping from the tail is `O(1)` when nothing is pruned and `O(k)` for `k`
+    /// trailing entries removed.
     #[inline]
     fn truncate_effect_draws_from(&mut self, from: usize) {
         let Ok(cut) = u32::try_from(from) else { return };
-        self.element_shaders.retain(|d| d.layer_instance < cut);
-        self.layer_masks.retain(|d| d.layer_instance < cut);
-        self.layer_motion_blurs.retain(|d| d.layer_instance < cut);
-        self.layer_scroll_fade_blurs.retain(|d| d.layer_instance < cut);
-        self.layer_drop_shadows.retain(|d| d.layer_instance < cut);
-        self.backdrop_filters.retain(|d| d.instance < cut);
-        self.effect_backdrops.retain(|d| d.at < cut);
+        while self.element_shaders.last().is_some_and(|d| d.layer_instance >= cut) {
+            self.element_shaders.pop();
+        }
+        while self.layer_masks.last().is_some_and(|d| d.layer_instance >= cut) {
+            self.layer_masks.pop();
+        }
+        while self.layer_motion_blurs.last().is_some_and(|d| d.layer_instance >= cut) {
+            self.layer_motion_blurs.pop();
+        }
+        while self.layer_scroll_fade_blurs.last().is_some_and(|d| d.layer_instance >= cut) {
+            self.layer_scroll_fade_blurs.pop();
+        }
+        while self.layer_drop_shadows.last().is_some_and(|d| d.layer_instance >= cut) {
+            self.layer_drop_shadows.pop();
+        }
+        while self.backdrop_filters.last().is_some_and(|d| d.instance >= cut) {
+            self.backdrop_filters.pop();
+        }
+        while self.effect_backdrops.last().is_some_and(|d| d.at >= cut) {
+            self.effect_backdrops.pop();
+        }
     }
 
     /// Finishes a cached layer's marker at `rect`, naming its cache entry and signature, and
