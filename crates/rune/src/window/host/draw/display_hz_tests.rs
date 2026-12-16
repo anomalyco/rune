@@ -214,4 +214,22 @@ fn display_hz_matches_monitor_checks_handle_and_scale_without_ttl_expiry() {
     assert!(entry.matches_monitor(0x1001, scale));
     let _ = entry.step(DisplayHzEvent::Invalidate);
     assert!(!entry.matches_monitor(0x1001, scale));
+
+    // TTL expiry stays lazy: `matches_monitor` does not clear the entry until `Query` observes it.
+    let _ = entry.step(DisplayHzEvent::Sampled {
+        hz: Some(144.0),
+        scale_bits: scale,
+        monitor_id: Some(0x1001),
+        now: t0,
+    });
+    assert!(entry.matches_monitor(0x1001, scale));
+    assert_eq!(
+        entry.step(DisplayHzEvent::Query {
+            now: t0 + DISPLAY_HZ_TTL,
+            scale_bits: scale,
+            monitor_check: Some(Some(0x1001)),
+        }),
+        DisplayHzOutcome::Sample,
+    );
+    assert!(!entry.matches_monitor(0x1001, scale));
 }

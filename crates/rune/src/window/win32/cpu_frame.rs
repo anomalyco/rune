@@ -606,8 +606,11 @@ impl Host {
                     handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
                 }))
             };
-            let compositor_pace =
-                super::compositor_pace::CompositorPace::with_wake(self.frame_wake.clone());
+            let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&window);
+            let compositor_pace = super::compositor_pace::CompositorPace::with_wake(
+                self.frame_wake.clone(),
+                monitor,
+            );
             Native {
                 cloak,
                 frame,

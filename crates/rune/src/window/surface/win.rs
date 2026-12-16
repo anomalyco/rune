@@ -196,7 +196,7 @@ pub(in crate::window) struct Win {
     pub(in crate::window) covered_draw: CoveredDraw,
     /// Its next frame (`redraw`).
     pub(in crate::window) redraw: std::cell::Cell<Redraw>,
-    /// `1 s` TTL-cached monitor refresh rate, invalidated on move, resize, scale, or display change.
+    /// `1 s` TTL-cached monitor refresh rate, invalidated on monitor/scale/display change (or any move/resize outside Windows).
     pub(in crate::window) display_hz: std::cell::Cell<DisplayHzEntry>,
 }
 
@@ -293,7 +293,8 @@ impl Win {
     }
 
     /// Clears this window's cached monitor refresh rate so the next `display_hz` query re-samples
-    /// the OS (called on move, resize, scale-factor change, and `WM_DISPLAYCHANGE`).
+    /// the OS (called on `ScaleFactorChanged`, `WM_DISPLAYCHANGE`, cross-monitor move/resize on
+    /// Windows, and any move/resize on other platforms).
     pub(in crate::window) fn invalidate_display_hz(&mut self) {
         #[cfg(target_os = "windows")]
         if self.reset_cpu_pacing() {
@@ -311,8 +312,8 @@ impl Win {
     }
 
     /// Returns this window's monitor refresh rate in Hz using a `1 s` (`DISPLAY_HZ_TTL`) cache
-    /// invalidated on move, resize, scale-factor change, or display change, avoiding per-frame
-    /// `GetMonitorInfoW` + `EnumDisplaySettingsExW` queries.
+    /// invalidated on monitor/scale/display change (or any move/resize outside Windows), avoiding
+    /// per-frame `GetMonitorInfoW` + `EnumDisplaySettingsExW` queries.
     pub(in crate::window) fn cached_display_hz(&self) -> Option<f64> {
         let now = crate::time::now();
         let scale_bits = self.window.scale_factor().to_bits();

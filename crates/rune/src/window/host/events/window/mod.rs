@@ -120,6 +120,10 @@ impl Host {
             | WindowEvent::CursorEntered { .. }
             | WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. } => self.sighted(),
+            // Preserve the 250 ms occlusion throttle during interactive drags/resizes instead of
+            // walking the desktop z-order on every frame while the modal loop captures the pointer.
+            WindowEvent::Moved(_) | WindowEvent::Resized(_)
+                if self.win.as_ref().is_some_and(|w| crate::platform::win32::in_size_move(&w.window)) => {}
             WindowEvent::Focused(true)
             | WindowEvent::Moved(_)
             | WindowEvent::Resized(_)
@@ -144,6 +148,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         let display_changed = if let Some(w) = &mut self.win {
             match event {
+                WindowEvent::Resized(s) if s.width == 0 || s.height == 0 => false,
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     w.invalidate_display_hz_if_monitor_changed()
                 }
@@ -179,10 +184,11 @@ impl Host {
             )
         ))]
         if display_changed
-            && matches!(
-                event,
-                WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
-            )
+            && (cfg!(target_os = "windows")
+                || matches!(
+                    event,
+                    WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+                ))
             && let Some(w) = &mut self.win
         {
             w.on_settle_pace_display_changed();
@@ -392,7 +398,7 @@ impl Host {
         }
         match event {
             WindowEvent::Moved(_) => self.on_moved(event_loop, display_changed),
-            WindowEvent::Resized(size) => self.on_resized(event_loop, size),
+            WindowEvent::Resized(size) => self.on_resized(event_loop, size, display_changed),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.on_scale_factor_changed(event_loop, scale_factor)
             }
