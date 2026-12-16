@@ -5,6 +5,7 @@
 
 use core::cmp::Ordering;
 
+use crate::filter::FilterResult;
 use crate::model::NodeId;
 use crate::roles::{Role, TextPosition as RawPosition};
 use crate::tree::{NodeRef, PASSWORD_MASKING_CHARACTER, TreeView};
@@ -12,7 +13,7 @@ use crate::tree::{NodeRef, PASSWORD_MASKING_CHARACTER, TreeView};
 pub use crate::roles::TextPosition as WeakPosition;
 
 #[inline]
-fn tree_node_cap(tree: TreeView<'_>) -> usize {
+pub(super) fn tree_node_cap(tree: TreeView<'_>) -> usize {
     match tree {
         TreeView::Live(tree) => tree.node_count(),
         TreeView::Delta { live, overrides, .. } => live.node_count().saturating_add(overrides.len()),
@@ -30,6 +31,9 @@ pub(super) fn is_text_run_in_root(node: &NodeRef<'_>, root_id: NodeId) -> bool {
         };
         if parent.id() == root_id {
             return true;
+        }
+        if range::text_node_filter(root_id, &parent) != FilterResult::ExcludeNode {
+            return false;
         }
         cur = parent;
     }

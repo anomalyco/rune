@@ -661,3 +661,202 @@ fn cyclic_line_links_long_runs_over_255_chars_and_foreign_selections_are_guarded
         assert!(t.node_by_id(NodeId(1)).unwrap().document_range().bounding_boxes().is_empty());
     }
 }
+
+#[test]
+fn nested_editable_roots_cyclic_line_index_and_reversed_degenerate_ranges() {
+    // 1. Nested editable controls are isolated from enclosing text roots, while non-editable
+    //    structural wrappers (Heading in MultilineTextInput, Label in Document) remain transparent.
+    for (outer_role, wrapper_role) in [
+        (Role::MultilineTextInput, Role::Heading),
+        (Role::Document, Role::Label),
+    ] {
+        let mut root = Node::new(Role::Window);
+        root.set_children([NodeId(1)]);
+
+        let mut outer = Node::new(outer_role);
+        outer.set_text_direction(TextDirection::LeftToRight);
+        outer.set_children([NodeId(2), NodeId(3), NodeId(10)]);
+        outer.set_text_selection(TextSelection {
+            anchor: RawPos { node: NodeId(2), character_index: 0 },
+            focus: RawPos { node: NodeId(11), character_index: 0 },
+        });
+
+        let mut outer_run = text_run("out");
+        outer_run.set_next_on_line(NodeId(11));
+
+        let mut wrapper = Node::new(wrapper_role);
+        wrapper.set_children([NodeId(4)]);
+
+        let mut inner = Node::new(Role::TextInput);
+        inner.set_text_direction(TextDirection::LeftToRight);
+        inner.set_children([NodeId(11)]);
+        inner.set_text_selection(TextSelection {
+            anchor: RawPos { node: NodeId(11), character_index: 0 },
+            focus: RawPos { node: NodeId(11), character_index: 2 },
+        });
+
+        let mut inner_run = text_run("in");
+        inner_run.set_previous_on_line(NodeId(2));
+
+        let tree = A11yTree::new(
+            TreeUpdate {
+                nodes: vec![
+                    (NodeId(0), root),
+                    (NodeId(1), outer),
+                    (NodeId(2), outer_run),
+                    (NodeId(3), wrapper),
+                    (NodeId(4), text_run("hdr")),
+                    (NodeId(10), inner),
+                    (NodeId(11), inner_run),
+                ],
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(1),
+                kind: UpdateKind::Full,
+            },
+            true,
+        );
+
+        let outer_ref = tree.node_by_id(NodeId(1)).unwrap();
+        let inner_ref = tree.node_by_id(NodeId(10)).unwrap();
+        assert!(super::is_text_run_in_root(&tree.node_by_id(NodeId(2)).unwrap(), NodeId(1)));
+        assert!(super::is_text_run_in_root(&tree.node_by_id(NodeId(4)).unwrap(), NodeId(1)));
+        assert!(!super::is_text_run_in_root(&tree.node_by_id(NodeId(11)).unwrap(), NodeId(1)));
+        assert!(super::is_text_run_in_root(&tree.node_by_id(NodeId(11)).unwrap(), NodeId(10)));
+        assert_eq!(outer_ref.document_range().text(), "outhdr");
+        assert!(outer_ref.text_selection().is_none());
+        assert!(outer_ref.text_selection_focus().is_none());
+        assert_eq!(inner_ref.text_selection().unwrap().text(), "in");
+        assert_eq!(
+            outer_ref.document_start().forward_to_line_end().inner_node().id(),
+            NodeId(2)
+        );
+        assert_eq!(
+            inner_ref.document_start().backward_to_line_start().inner_node().id(),
+            NodeId(11)
+        );
+
+        let weak_outer = outer_ref.document_start().to_degenerate_range().downgrade();
+        let mut m_root = Node::new(Role::Window);
+        m_root.set_children([NodeId(1)]);
+        let mut m_outer = Node::new(outer_role);
+        m_outer.set_children([NodeId(4), NodeId(10)]);
+        let mut m_inner = Node::new(Role::TextInput);
+        m_inner.set_children([NodeId(2)]);
+        let moved = A11yTree::new(
+            TreeUpdate {
+                nodes: vec![
+                    (NodeId(0), m_root),
+                    (NodeId(1), m_outer),
+                    (NodeId(4), text_run("hdr")),
+                    (NodeId(10), m_inner),
+                    (NodeId(2), text_run("out")),
+                ],
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(1),
+                kind: UpdateKind::Full,
+            },
+            true,
+        );
+        assert!(weak_outer.upgrade(&moved).is_none());
+    }
+
+    // 2. Cyclic line links terminate and return None for line_range_from_index.
+    let mut c1 = text_run("a");
+    c1.set_previous_on_line(NodeId(4));
+    let mut c2 = text_run("b");
+    c2.set_previous_on_line(NodeId(5));
+    let mut c3 = text_run("c");
+    c3.set_next_on_line(NodeId(2));
+    let cyc = multi_run_tree(vec![
+        (NodeId(2), c1),
+        (NodeId(3), c2),
+        (NodeId(4), c3),
+        (NodeId(5), text_run("d")),
+    ]);
+    let cyc_input = cyc.node_by_id(NodeId(1)).unwrap();
+    assert_eq!(cyc_input.line_range_from_index(0).unwrap().text(), "a");
+    assert_eq!(cyc_input.line_range_from_index(1).unwrap().text(), "b");
+    assert!(cyc_input.line_range_from_index(3).is_none());
+    assert!(cyc_input.line_range_from_index(10_000).is_none());
+    assert!(cyc_input.line_range_from_index(usize::MAX).is_none());
+
+    // 3. Reversed equivalent endpoints across an empty run stay degenerate without leaking run2.
+    let mut r0 = text_run("a");
+    r0.set_bounds(Rect::new(0.0, 0.0, 10.0, 20.0));
+    r0.set_character_positions([0.0]);
+    r0.set_character_widths([10.0]);
+    let r1 = empty_run();
+    let mut r2 = text_run("xyz");
+    r2.set_bounds(Rect::new(10.0, 0.0, 40.0, 20.0));
+    r2.set_character_positions([0.0, 10.0, 20.0]);
+    r2.set_character_widths([10.0, 10.0, 10.0]);
+
+    let make_sel_tree = |anchor: RawPos, focus: RawPos| {
+        let mut root = Node::new(Role::Window);
+        root.set_children([NodeId(1)]);
+        let mut input = Node::new(Role::MultilineTextInput);
+        input.set_text_direction(TextDirection::LeftToRight);
+        input.set_children([NodeId(2), NodeId(3), NodeId(4)]);
+        input.set_text_selection(TextSelection { anchor, focus });
+        A11yTree::new(
+            TreeUpdate {
+                nodes: vec![
+                    (NodeId(0), root),
+                    (NodeId(1), input),
+                    (NodeId(2), r0.clone()),
+                    (NodeId(3), r1.clone()),
+                    (NodeId(4), r2.clone()),
+                ],
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(1),
+                kind: UpdateKind::Full,
+            },
+            true,
+        )
+    };
+
+    for (anchor, focus) in [
+        (RawPos { node: NodeId(4), character_index: 0 }, RawPos { node: NodeId(2), character_index: 1 }),
+        (RawPos { node: NodeId(2), character_index: 1 }, RawPos { node: NodeId(4), character_index: 0 }),
+        (RawPos { node: NodeId(3), character_index: 0 }, RawPos { node: NodeId(2), character_index: 1 }),
+    ] {
+        let t = make_sel_tree(anchor, focus);
+        let input = t.node_by_id(NodeId(1)).unwrap();
+        let sel = input.text_selection().unwrap();
+        assert!(sel.is_degenerate());
+        assert_eq!(sel.text(), "");
+        let boxes = sel.bounding_boxes();
+        assert_eq!(boxes, sel.start().to_degenerate_range().bounding_boxes());
+        assert!(boxes.iter().all(|r| r.is_empty()));
+    }
+
+    let raw_t = make_sel_tree(
+        RawPos { node: NodeId(4), character_index: 0 },
+        RawPos { node: NodeId(2), character_index: 1 },
+    );
+    let raw_range = super::TextRange {
+        node: raw_t.node_by_id(NodeId(1)).unwrap(),
+        start: super::InnerPosition {
+            node: raw_t.node_by_id(NodeId(4)).unwrap(),
+            character_index: 0,
+        },
+        end: super::InnerPosition {
+            node: raw_t.node_by_id(NodeId(2)).unwrap(),
+            character_index: 1,
+        },
+    };
+    assert!(raw_range.is_degenerate());
+    assert_eq!(raw_range.text(), "");
+    assert_eq!(raw_range.bounding_boxes(), vec![Rect::new(10.0, 0.0, 10.0, 20.0)]);
+
+    let rev_t = make_sel_tree(
+        RawPos { node: NodeId(4), character_index: 1 },
+        RawPos { node: NodeId(2), character_index: 0 },
+    );
+    let rev_sel = rev_t.node_by_id(NodeId(1)).unwrap().text_selection().unwrap();
+    assert!(!rev_sel.is_degenerate());
+    assert_eq!(rev_sel.text(), "ax");
+}

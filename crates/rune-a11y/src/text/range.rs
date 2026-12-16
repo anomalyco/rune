@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use core::cmp::Ordering;
 use core::fmt;
 
 use crate::geometry::{Point, Rect};
@@ -39,8 +40,10 @@ pub struct TextRange<'a> {
 
 impl<'a> TextRange<'a> {
     pub(super) fn new(node: NodeRef<'a>, mut start: InnerPosition<'a>, mut end: InnerPosition<'a>) -> Self {
-        if start.comparable(&node) > end.comparable(&node) {
-            core::mem::swap(&mut start, &mut end);
+        match start.comparable(&node).cmp(&end.comparable(&node)) {
+            Ordering::Greater => core::mem::swap(&mut start, &mut end),
+            Ordering::Equal => end = start,
+            Ordering::Less => {}
         }
         Self { node, start, end }
     }
@@ -104,6 +107,7 @@ impl<'a> TextRange<'a> {
     where
         F: FnMut(&NodeRef<'a>, &str) -> Option<T>,
     {
+        let end_pos = if self.is_degenerate() { self.start } else { self.end };
         let is_masked = self.node.text_runs_need_masking();
         let mut masked = String::new();
         self.walk(|node| {
@@ -113,8 +117,8 @@ impl<'a> TextRange<'a> {
             } else {
                 0
             };
-            let end_idx = if node.id() == self.end.node.id() {
-                self.end.character_index
+            let end_idx = if node.id() == end_pos.node.id() {
+                end_pos.character_index
             } else {
                 lengths.len()
             };
@@ -159,6 +163,7 @@ impl<'a> TextRange<'a> {
     }
 
     pub fn bounding_boxes(&self) -> Vec<Rect> {
+        let end_pos = if self.is_degenerate() { self.start } else { self.end };
         let mut result = Vec::new();
         self.walk(|node| {
             let mut rect = match node.data().bounds() {
@@ -179,8 +184,8 @@ impl<'a> TextRange<'a> {
             } else {
                 0
             };
-            let end_idx = if node.id() == self.end.node.id() {
-                self.end.character_index.min(lengths.len())
+            let end_idx = if node.id() == end_pos.node.id() {
+                end_pos.character_index.min(lengths.len())
             } else {
                 lengths.len()
             }
@@ -342,13 +347,15 @@ impl WeakRange {
         let node = self.upgrade_node(tree)?;
         let start = InnerPosition::upgrade(TreeView::Live(tree), node.id(), self.start)?;
         let end = InnerPosition::upgrade(TreeView::Live(tree), node.id(), self.end)?;
-        Some(TextRange { node, start, end })
+        Some(TextRange::new(node, start, end))
     }
 }
 
 pub(super) fn text_node_filter(root_id: NodeId, node: &NodeRef<'_>) -> FilterResult {
     if node.id() == root_id || node.role() == Role::TextRun {
         FilterResult::Include
+    } else if node.is_text_input() || matches!(node.role(), Role::Document | Role::Terminal) {
+        FilterResult::ExcludeSubtree
     } else {
         FilterResult::ExcludeNode
     }

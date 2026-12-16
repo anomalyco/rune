@@ -8,7 +8,7 @@ use crate::roles::{Role, TextDirection};
 use crate::tree::{NodeRef, PASSWORD_MASKING_CHARACTER, has_distinct_items};
 
 use super::range::{TextRange, TextRangePropertyValue, character_index_at_point, text_node_filter};
-use super::{InnerPosition, TextPosition};
+use super::{InnerPosition, TextPosition, tree_node_cap};
 
 macro_rules! inherited_text_properties {
     ($(($getter:ident, $ty:ty)),* $(,)?) => {
@@ -231,6 +231,9 @@ impl<'a> NodeRef<'a> {
     }
 
     pub fn line_range_from_index(&self, line_index: usize) -> Option<TextRange<'a>> {
+        if line_index > tree_node_cap(self.tree) {
+            return None;
+        }
         let mut pos = self.document_start();
         for step in 0..line_index {
             if pos.is_document_end() {
@@ -243,7 +246,11 @@ impl<'a> NodeRef<'a> {
                 }
                 return None;
             }
-            pos = line_end.biased_to_start();
+            let next = line_end.biased_to_start();
+            if next.partial_cmp(&pos) != Some(core::cmp::Ordering::Greater) {
+                return None;
+            }
+            pos = next;
         }
         let end = if pos.is_document_end() {
             pos
