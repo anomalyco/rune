@@ -721,7 +721,11 @@ impl VulkanDevice {
                     None => last,
                 };
                 if self.shared.sync.wait_for_serial(&self.shared, target, timeout)? {
-                    Ok(PollStatus::WaitSucceeded)
+                    if self.shared.sync.last_completed_serial() >= self.shared.sync.last_submitted_serial() {
+                        Ok(PollStatus::QueueEmpty)
+                    } else {
+                        Ok(PollStatus::WaitSucceeded)
+                    }
                 } else {
                     Err(VulkanError::Vulkan { op: "poll(Wait)", code: vk::Result::TIMEOUT })
                 }

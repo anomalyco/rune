@@ -5,7 +5,9 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
+use std::time::Instant;
 
 use super::vk_ffi as vk;
 use super::{VulkanError, lock_unpoison};
@@ -113,6 +115,8 @@ impl RetainedResources {
         max_serial
     }
 
+    #[must_use] pub fn min_serial(&self) -> Option<u64> { self.entries.front().map(|&(s, _)| s) }
+
     #[must_use] pub fn pending_batches(&self) -> usize { self.entries.len() }
 }
 
@@ -150,6 +154,23 @@ enum SyncBackend {
 struct SyncState {
     backend: SyncBackend,
     retained: RetainedResources,
+    next_retire_id: u64,
+    active_retires: Vec<(u64, u64, ThreadId)>,
+}
+
+struct ActiveRetireGuard<'a> {
+    sync: &'a VulkanSync,
+    id: u64,
+}
+
+impl Drop for ActiveRetireGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = lock_unpoison(&self.sync.state);
+        if let Some(pos) = state.active_retires.iter().position(|&(id, _, _)| id == self.id) {
+            state.active_retires.swap_remove(pos);
+            self.sync.retire_cv.notify_all();
+        }
+    }
 }
 
 pub(crate) enum SubmitSignal {
@@ -162,6 +183,7 @@ pub struct VulkanSync {
     last_submitted: AtomicU64,
     last_completed: AtomicU64,
     state: Mutex<SyncState>,
+    retire_cv: Condvar,
 }
 
 impl VulkanSync {
@@ -169,7 +191,7 @@ impl VulkanSync {
     #[must_use]
     pub fn new_fence_ring() -> Self {
         let backend = SyncBackend::FenceRing { free_fences: Vec::new(), in_flight: VecDeque::new() };
-        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), state: Mutex::new(SyncState { backend, retained: RetainedResources::default() }) }
+        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), state: Mutex::new(SyncState { backend, retained: RetainedResources::default(), next_retire_id: 0, active_retires: Vec::new() }), retire_cv: Condvar::new() }
     }
 
     /// # Safety
@@ -182,7 +204,34 @@ impl VulkanSync {
         // SAFETY: both structs have Vulkan headers; timeline semaphores are verified enabled on `raw`.
         let semaphore = unsafe { vk::push_next(&mut info, &mut type_info); raw.create_semaphore(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateSemaphore(timeline)", e))?;
-        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retained: RetainedResources::default() }) })
+        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retained: RetainedResources::default(), next_retire_id: 0, active_retires: Vec::new() }), retire_cv: Condvar::new() })
+    }
+
+    fn begin_active_retire_locked(&self, state: &mut SyncState, min_serial: u64) -> ActiveRetireGuard<'_> {
+        let id = state.next_retire_id;
+        state.next_retire_id = state.next_retire_id.wrapping_add(1);
+        state.active_retires.push((id, min_serial, std::thread::current().id()));
+        ActiveRetireGuard { sync: self, id }
+    }
+
+    fn wait_active_retires(&self, target_serial: u64, deadline: Option<Instant>) -> bool {
+        let me = std::thread::current().id();
+        let mut state = lock_unpoison(&self.state);
+        while state.active_retires.iter().any(|&(_, min_serial, tid)| min_serial <= target_serial && tid != me) {
+            match deadline {
+                None => state = self.retire_cv.wait(state).unwrap_or_else(|e| e.into_inner()),
+                Some(end) => {
+                    let Some(rem) = end.checked_duration_since(Instant::now()) else { return false; };
+                    if rem.is_zero() { return false; }
+                    let (next, wait_res) = self.retire_cv.wait_timeout(state, rem).unwrap_or_else(|e| e.into_inner());
+                    state = next;
+                    if wait_res.timed_out() {
+                        return !state.active_retires.iter().any(|&(_, min_serial, tid)| min_serial <= target_serial && tid != me);
+                    }
+                }
+            }
+        }
+        true
     }
 
     #[must_use] pub fn uses_timeline_semaphore(&self) -> bool {
@@ -256,13 +305,15 @@ impl VulkanSync {
         let immediate = {
             let mut state = lock_unpoison(&self.state);
             if self.last_completed.load(Ordering::Acquire) >= serial || shared.is_hardware_lost() {
-                Some(obj)
+                let guard = matches!(obj, RetainedObject::Callback(_))
+                    .then(|| self.begin_active_retire_locked(&mut state, serial));
+                Some((obj, guard))
             } else {
                 state.retained.push(serial, vec![obj]);
                 None
             }
         };
-        if let Some(item) = immediate {
+        if let Some((item, _guard)) = immediate {
             release_retained(shared, vec![item]);
         }
     }
@@ -278,7 +329,7 @@ impl VulkanSync {
             return Err(VulkanError::DeviceLost);
         }
 
-        let poll_res: Result<(u64, Vec<RetainedObject>), (VulkanError, Vec<RetainedObject>)> = {
+        let poll_res: Result<(u64, Vec<RetainedObject>, Option<ActiveRetireGuard<'_>>), (VulkanError, Vec<RetainedObject>)> = {
             let mut state = lock_unpoison(&self.state);
             let completed_res: Result<u64, VulkanError> = match &mut state.backend {
                 SyncBackend::Timeline { semaphore } => {
@@ -318,8 +369,13 @@ impl VulkanSync {
                 Ok(completed) => {
                     let capped = completed.min(max_serial);
                     self.advance_completed(capped);
+                    let min_serial = state.retained.min_serial().unwrap_or(capped);
                     let batch = state.retained.take_completed(capped);
-                    Ok((capped, batch))
+                    let guard = batch
+                        .iter()
+                        .any(|obj| matches!(obj, RetainedObject::Callback(_)))
+                        .then(|| self.begin_active_retire_locked(&mut state, min_serial));
+                    Ok((capped, batch, guard))
                 }
                 Err(err) => {
                     let drained = if matches!(err, VulkanError::DeviceLost) {
@@ -332,8 +388,8 @@ impl VulkanSync {
                 }
             }
         };
-        let (completed, to_release) = match poll_res {
-            Ok(pair) => pair,
+        let (completed, to_release, _retire_guard) = match poll_res {
+            Ok(triple) => triple,
             Err((err, drained)) => {
                 if !drained.is_empty() {
                     release_retained(shared, drained);
@@ -355,9 +411,10 @@ impl VulkanSync {
             if shared.is_hardware_lost() { self.drain_hardware_lost(shared); }
             return Err(VulkanError::DeviceLost);
         }
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         if target_serial == 0 || self.last_completed.load(Ordering::Acquire) >= target_serial {
             let _ = self.poll_completed_up_to(shared, target_serial)?;
-            return Ok(true);
+            return Ok(target_serial == 0 || self.wait_active_retires(target_serial, deadline));
         }
         let timeout_ns = timeout
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
@@ -390,7 +447,10 @@ impl VulkanSync {
                 // SAFETY: `semaphore` is a live timeline semaphore on `shared.raw`.
                 let res = unsafe { shared.raw.wait_semaphores(&info, timeout_ns) };
                 match res {
-                    Ok(()) => { let _ = self.poll_completed_up_to(shared, target_serial)?; Ok(true) }
+                    Ok(()) => {
+                        let _ = self.poll_completed_up_to(shared, target_serial)?;
+                        Ok(self.wait_active_retires(target_serial, deadline))
+                    }
                     Err(vk::Result::TIMEOUT) => Ok(false),
                     Err(err) => {
                         let mapped = VulkanError::from_vk("vkWaitSemaphores", err);
@@ -416,7 +476,7 @@ impl VulkanSync {
                     }
                 }
                 let _ = self.poll_completed_up_to(shared, target_serial)?;
-                Ok(true)
+                Ok(self.wait_active_retires(target_serial, deadline))
             }
         }
     }

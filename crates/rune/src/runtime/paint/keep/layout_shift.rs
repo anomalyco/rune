@@ -440,6 +440,8 @@ fn plan_layout_shift(
                         out_sp = eval_node_snap_xy_rigid(rt, n, &p, cur_r_x, drawn_to_rx(old_drawn, s), cur_r_y, drawn_to_ry(old_drawn, s), out_sp, ent_sp, steps, k.prev_shift[old_j].flags, ddx_px, ddy_px)?;
                     }
                 }
+            } else if rt.paint.pixel_snap.node_gliding(n.id) || out_sp.is_some() {
+                return None;
             }
             if j + 1 < end && rt.tree.nodes[j + 1].parent() == Some(j) {
                 if depth >= MAX_STACK_DEPTH { return None; }

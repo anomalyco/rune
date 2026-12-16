@@ -232,7 +232,7 @@ fn pose_lease_encoder_matches_renderer_draw_pose_only_pixels_across_translations
 
         let mut enc = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor::default());
         assert!(renderer.draw_pose_only(&device, &queue, &mut enc, &ref_view, clear, plan));
-        let _ = queue.submit([enc.finish()]);
+        let _ = renderer.submit(&queue, enc);
 
         // Exercise worker-thread invocation directly via std::thread::scope.
         let ok = std::thread::scope(|s| {
