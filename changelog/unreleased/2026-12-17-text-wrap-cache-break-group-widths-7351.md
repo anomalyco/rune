@@ -1,0 +1,1 @@
+- Retain compact, 0-ULP break-group widths inside `FixedWrapCache` (`rune-text`) for eligible printable-ASCII LTR rows (`>= 48` bytes) across dyadic-rational proportional scales and uniform fixed-cell faces, avoiding full byte rescans when resizing wrapped or previously single-line waiting runs across break boundaries (`Part of #7351`).

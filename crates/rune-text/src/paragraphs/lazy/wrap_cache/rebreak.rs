@@ -7,44 +7,92 @@ use std::cell::Cell;
 
 use super::super::super::{Flow, Found, RUN_LINES, keying};
 use super::super::{AsciiLine, AsciiPairCache, FixedWrapCfg, advance_waiting_y};
+use super::groups::{BreakGroupPlan, MonoCellSums, measure_break_groups};
 use super::{FixedWrapCache, WrapCacheCursor, WrapCacheStamp, WrapStage};
 
 #[cfg(test)]
 thread_local! {
     static WRAP_CACHE_ROW_HITS: Cell<usize> = const { Cell::new(0) };
     static WRAP_CACHE_ROW_MISSES: Cell<usize> = const { Cell::new(0) };
+    static WRAP_CACHE_GROUP_HITS: Cell<usize> = const { Cell::new(0) };
     static WRAP_CACHE_RUN_DIGEST_HITS: Cell<usize> = const { Cell::new(0) };
     static WRAP_CACHE_RUN_REHASHES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
-pub(in crate::paragraphs) fn take_wrap_cache_row_hits() -> usize {
-    WRAP_CACHE_ROW_HITS.with(|c| c.replace(0))
-}
-
+pub(in crate::paragraphs) fn take_wrap_cache_row_hits() -> usize { WRAP_CACHE_ROW_HITS.with(|c| c.replace(0)) }
 #[cfg(test)]
-pub(in crate::paragraphs) fn take_wrap_cache_row_misses() -> usize {
-    WRAP_CACHE_ROW_MISSES.with(|c| c.replace(0))
-}
-
+pub(in crate::paragraphs) fn take_wrap_cache_row_misses() -> usize { WRAP_CACHE_ROW_MISSES.with(|c| c.replace(0)) }
 #[cfg(test)]
-pub(in crate::paragraphs) fn take_wrap_cache_run_digest_hits() -> usize {
-    WRAP_CACHE_RUN_DIGEST_HITS.with(|c| c.replace(0))
-}
-
+pub(in crate::paragraphs) fn take_wrap_cache_group_hits() -> usize { WRAP_CACHE_GROUP_HITS.with(|c| c.replace(0)) }
 #[cfg(test)]
-pub(in crate::paragraphs) fn take_wrap_cache_run_rehashes() -> usize {
-    WRAP_CACHE_RUN_REHASHES.with(|c| c.replace(0))
+pub(in crate::paragraphs) fn take_wrap_cache_run_digest_hits() -> usize { WRAP_CACHE_RUN_DIGEST_HITS.with(|c| c.replace(0)) }
+#[cfg(test)]
+pub(in crate::paragraphs) fn take_wrap_cache_run_rehashes() -> usize { WRAP_CACHE_RUN_REHASHES.with(|c| c.replace(0)) }
+
+#[inline]
+fn record_group_hit() {
+    #[cfg(test)]
+    WRAP_CACHE_GROUP_HITS.with(|c| c.set(c.get().saturating_add(1)));
 }
 
 #[inline]
-fn record_rebreak_counters(_hits: usize, _misses: usize, _digest_hits: usize, _rehashes: usize) {
+fn record_rebreak_counters(_hits: usize, _misses: usize, _group_hits: usize, _digest_hits: usize, _rehashes: usize) {
     #[cfg(test)]
     {
         if _hits != 0 { WRAP_CACHE_ROW_HITS.with(|c| c.set(c.get().saturating_add(_hits))); }
         if _misses != 0 { WRAP_CACHE_ROW_MISSES.with(|c| c.set(c.get().saturating_add(_misses))); }
+        if _group_hits != 0 { WRAP_CACHE_GROUP_HITS.with(|c| c.set(c.get().saturating_add(_group_hits))); }
         if _digest_hits != 0 { WRAP_CACHE_RUN_DIGEST_HITS.with(|c| c.set(c.get().saturating_add(_digest_hits))); }
         if _rehashes != 0 { WRAP_CACHE_RUN_REHASHES.with(|c| c.set(c.get().saturating_add(_rehashes))); }
+    }
+}
+
+/// Borrowed monotonic row and break-group lookup into a stamp-verified prior [`FixedWrapCache`]
+/// used by `key_paragraphs` when re-keying a partially cached waiting run.
+pub(in crate::paragraphs) struct WrapCacheLookup<'a> {
+    cache: &'a FixedWrapCache,
+    cursor: &'a mut WrapCacheCursor,
+    base_old: usize,
+    base_new: usize,
+}
+
+impl<'a> WrapCacheLookup<'a> {
+    #[inline]
+    pub(in crate::paragraphs) fn new(cache: &'a FixedWrapCache, cursor: &'a mut WrapCacheCursor, base_old: usize, base_new: usize) -> Self {
+        Self { cache, cursor, base_old, base_new }
+    }
+
+    /// Resolves a single tab-free row at new-document bytes `new_start..new_start + byte_len`
+    /// without reading source bytes, staging the refreshed `[w_lo, w_hi)` interval (keeping
+    /// existing break-groups) on a break-group hit.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::paragraphs) fn lookup_row(
+        &mut self,
+        new_start: usize,
+        byte_len: usize,
+        mw: f32,
+        line_h: f32,
+        plan: Option<BreakGroupPlan>,
+        mono_sums: &mut MonoCellSums,
+        stage: Option<&mut WrapStage>,
+    ) -> Option<(u32, [f32; 2], bool)> {
+        let old_start = self.base_old.checked_add(new_start.checked_sub(self.base_new)?)?;
+        self.cursor.seek_row(self.cache, old_start);
+        let (r_start, row) = self.cursor.current_row(self.cache)?;
+        if r_start != old_start || row.byte_len() != byte_len || row.has_tab() {
+            return None;
+        }
+        if row.hits(mw) {
+            return Some((row.lines(), [row.width, row.full_width], row.has_letter()));
+        }
+        let words = self.cache.rows.row_groups(self.cursor.row_idx);
+        let m = measure_break_groups(plan?, words, mw, line_h, mono_sums)?;
+        record_group_hit();
+        if let Some(ws) = stage {
+            ws.push_row_keep_groups(new_start, byte_len, m, row.has_letter(), row.crlf());
+        }
+        Some((m.lines, m.widths, row.has_letter()))
     }
 }
 
@@ -142,16 +190,17 @@ pub(in crate::paragraphs) fn try_rebreak_fixed_wrap_run(
     if new_run_end > content.len() {
         return false;
     }
-    let (out_mark, row_mark, run_mark, saved_cursor) = (out.len(), stage.rows.len(), stage.runs.len(), *cursor);
+    let (out_mark, stage_mark, saved_cursor) = (out.len(), stage.mark(), *cursor);
     let rollback = |out: &mut Vec<Found>, stage: &mut WrapStage, cursor: &mut WrapCacheCursor| -> bool {
         out.truncate(out_mark);
-        stage.rows.truncate(row_mark);
-        stage.runs.truncate(run_mark);
+        stage.rollback(stage_mark);
         *cursor = saved_cursor;
         false
     };
     let mw = fw.max_width;
-    let (mut hits, mut misses, mut digest_hits, mut rehashes) = (0usize, 0usize, 0usize, 0usize);
+    let group_plan = BreakGroupPlan::from_ascii_cfg(ascii, fw);
+    let mut mono_sums = MonoCellSums::default();
+    let (mut hits, mut misses, mut group_hits, mut digest_hits, mut rehashes) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut cur_run: Option<SubRun> = None;
     let mut last_flow = start_flow;
     let mut expect = old_start;
@@ -172,14 +221,27 @@ pub(in crate::paragraphs) fn try_rebreak_fixed_wrap_run(
             (row.lines(), [row.width, row.full_width])
         } else {
             misses += 1;
-            if row.has_tab() && !fw.proportional && fw.mono_style && fw.tab_columns > 1 && ascii.has_letter_spacing {
-                return rollback(out, stage, cursor);
+            let gw = if row.has_tab() { &[] } else { cache.rows.row_groups(cursor.row_idx) };
+            if let Some(plan) = group_plan
+                && let Some(m) = measure_break_groups(plan, gw, mw, ascii.height, &mut mono_sums)
+            {
+                group_hits += 1;
+                stage.push_row_keep_groups(new_a, byte_len, m, row.has_letter(), row.crlf());
+                (m.lines, m.widths)
+            } else {
+                if row.has_tab() && !fw.proportional && fw.mono_style && fw.tab_columns > 1 && ascii.has_letter_spacing {
+                    return rollback(out, stage, cursor);
+                }
+                let Some(words) = content.get(new_a..new_b) else { return rollback(out, stage, cursor); };
+                if let Some(p) = pairs { p.add_scan_bytes(byte_len); }
+                let m = fw.measure_validated_bytes(ascii, words.as_bytes(), row.has_tab(), pairs);
+                if gw.is_empty() {
+                    stage.push_row(new_a, byte_len, m, row.has_letter(), row.crlf());
+                } else {
+                    stage.push_row_keep_groups(new_a, byte_len, m, row.has_letter(), row.crlf());
+                }
+                (m.lines, m.widths)
             }
-            let Some(words) = content.get(new_a..new_b) else { return rollback(out, stage, cursor); };
-            if let Some(p) = pairs { p.add_scan_bytes(byte_len); }
-            let m = fw.measure_validated_bytes(ascii, words.as_bytes(), row.has_tab(), pairs);
-            stage.push_row(new_a, byte_len, m, row.has_letter(), row.crlf());
-            (m.lines, m.widths)
         };
         let floor = cur_run.filter(|g| !g.fixed_wrap).map_or(0.0_f32, |g| g.widths[0]);
         let (row_w, wrapped) = if vlines == 1 && !row.has_tab() {
@@ -233,6 +295,6 @@ pub(in crate::paragraphs) fn try_rebreak_fixed_wrap_run(
     {
         return rollback(out, stage, cursor);
     }
-    record_rebreak_counters(hits, misses, digest_hits, rehashes);
+    record_rebreak_counters(hits, misses, group_hits, digest_hits, rehashes);
     true
 }

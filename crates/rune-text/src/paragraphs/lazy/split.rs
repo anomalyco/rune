@@ -1,7 +1,7 @@
 //! Splitting packed waiting ASCII runs around the visible row band during lazy fill.
 
 use super::super::*;
-use super::{FixedWrapCfg, WrapCacheStamp, WrapStage, advance_waiting_y};
+use super::{BreakGroupPlan, FixedWrapCfg, WrapCacheStamp, WrapStage, advance_waiting_y};
 
 /// How many lines a fill takes out of a run at once, at least: those it shapes next and the rows
 /// around them. The rest stay runs, so the frames after a long paste hold a few records, not one
@@ -100,11 +100,12 @@ fn split_fixed_wrap_run(
     let base_y = f64::from(r_y) + f64::from(r.y_frac);
     let run_slice = lazy.content.slice(r_start..r_end);
     let run_str: &str = &run_slice;
-    let stamp = WrapCacheStamp::from_cfg(lazy.content.len(), lazy.style_key, shaped_epoch, family_features_hash, cfg);
+    let stamp = WrapCacheStamp::from_ascii_cfg(lazy.content.len(), lazy.style_key, shaped_epoch, family_features_hash, &lazy.ascii, cfg);
+    let group_plan = BreakGroupPlan::from_ascii_cfg(&lazy.ascii, cfg);
     // `(start, end, widths, vlines, wrapped, vis_start)` for each source line (`<= RUN_LINES`).
     let mut src: Vec<(usize, usize, [f32; 2], u32, bool, usize)> = Vec::new();
     let used_cache = lazy.wrap_cache.as_ref().is_some_and(|wc| {
-        wc.try_borrow().is_ok_and(|c| c.matches_stamp(&stamp) && c.collect_run_rows(r_start, r_end, cfg.max_width, &mut src))
+        wc.try_borrow().is_ok_and(|c| c.matches_stamp(&stamp) && c.collect_run_rows(r_start, r_end, cfg.max_width, group_plan, &mut src))
     });
     if !used_cache {
         src.clear();

@@ -27,13 +27,14 @@ pub(crate) use fixed_wrap::FixedWrapCfg;
 pub(super) use fixed_wrap::PROP_WRAP_MAX_BYTES;
 pub(super) use fixed_wrap::FixedWrapMetrics;
 pub(in crate::paragraphs) use wrap_cache::{
-    FixedWrapCache, WrapCacheCursor, WrapCacheStamp, WrapStage, finish_layout_wrap_cache,
-    finish_spliced_wrap_cache, try_rebreak_fixed_wrap_run,
+    BreakGroupPlan, FixedWrapCache, GROUP_MIN_BYTES, MonoCellSums, WrapCacheCursor,
+    WrapCacheLookup, WrapCacheStamp, WrapStage, encode_break_groups, finish_layout_wrap_cache,
+    finish_spliced_wrap_cache, measure_break_groups, try_rebreak_fixed_wrap_run,
 };
 #[cfg(test)]
 pub(in crate::paragraphs) use wrap_cache::{
-    take_wrap_cache_row_hits, take_wrap_cache_row_misses, take_wrap_cache_run_digest_hits,
-    take_wrap_cache_run_rehashes,
+    take_wrap_cache_group_hits, take_wrap_cache_row_hits, take_wrap_cache_row_misses,
+    take_wrap_cache_run_digest_hits, take_wrap_cache_run_rehashes,
 };
 
 /// What shapes the paragraphs a long paste left waiting ([`TextSystem::fill_paragraphs`]). A

@@ -511,10 +511,10 @@ pub(super) fn finish_layout_lazy(
         .flatten();
     let (stamps, edit) = match fw {
         Some(fw) => {
-            let new_s = lazy::WrapCacheStamp::from_cfg(content.len(), ctx.style_key, ctx.stamped_epoch, ctx.family_features_hash, fw);
+            let new_s = lazy::WrapCacheStamp::from_ascii_cfg(content.len(), ctx.style_key, ctx.stamped_epoch, ctx.family_features_hash, &ascii, fw);
             match prev_info {
                 Some((old_doc_len, ed)) => (
-                    Some((lazy::WrapCacheStamp::from_cfg(old_doc_len, ctx.style_key, ctx.epoch_start, ctx.family_features_hash, fw), new_s)),
+                    Some((lazy::WrapCacheStamp::from_ascii_cfg(old_doc_len, ctx.style_key, ctx.epoch_start, ctx.family_features_hash, &ascii, fw), new_s)),
                     Some(ed),
                 ),
                 None => (Some((new_s, new_s)), None),
