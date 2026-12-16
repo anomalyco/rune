@@ -63,6 +63,38 @@ impl StripBuffers {
     }
 }
 
+/// Validates the rolling strip-pool byte budget for `frame` and `filter` against `limits`.
+pub(crate) fn check_strip_pool_bytes(
+    frame: &FrameHeader,
+    filter: UpsampleFilter,
+    limits: DecodeLimits,
+) -> Result<(), JpegError> {
+    let oom = || JpegError::MemoryLimitExceeded { needed: None, max: limits.max_bytes };
+    let strip_bytes = StripBuffers::total_bytes(frame).ok_or_else(oom)?;
+    let need_neighbor = filter == UpsampleFilter::Triangle && frame.max_v > 1;
+    let prev_bytes = if need_neighbor {
+        StripBuffers::total_stride_bytes(frame).ok_or_else(oom)?
+    } else {
+        0
+    };
+    let mut scratch_count = 0u64;
+    for i in 0..frame.num_components {
+        let c = frame.components[i];
+        if usize::from(c.h_samp) < frame.max_h || usize::from(c.v_samp) < frame.max_v {
+            scratch_count += 1;
+        }
+    }
+    let scratch_bytes = u64::from(frame.width).checked_mul(scratch_count).ok_or_else(oom)?;
+    let strips_needed = if need_neighbor && frame.mcus_y > 1 { 2u64 } else { 1u64 };
+    let pool_bytes = strip_bytes
+        .checked_mul(strips_needed)
+        .and_then(|v| v.checked_add(prev_bytes))
+        .and_then(|v| v.checked_add(scratch_bytes))
+        .ok_or_else(oom)?;
+    limits.check_bytes(pool_bytes)?;
+    Ok(())
+}
+
 /// Drives MCU-row rendering through a 1-strip or rolling 2-strip pool (preserving the previous
 /// strip's final row and peeking at the next strip's first row so triangle upsampling has zero
 /// seams across MCU-row boundaries).
@@ -79,29 +111,8 @@ where
     F: FnMut(usize, &mut StripBuffers) -> Result<(), JpegError>,
 {
     let w = frame.width as usize;
-    let oom = || JpegError::MemoryLimitExceeded { needed: None, max: limits.max_bytes };
-    let strip_bytes = StripBuffers::total_bytes(frame).ok_or_else(oom)?;
     let need_neighbor = filter == UpsampleFilter::Triangle && frame.max_v > 1;
-    let prev_bytes = if need_neighbor {
-        StripBuffers::total_stride_bytes(frame).ok_or_else(oom)?
-    } else {
-        0
-    };
-    let mut scratch_count = 0u64;
-    for i in 0..frame.num_components {
-        let c = frame.components[i];
-        if usize::from(c.h_samp) < frame.max_h || usize::from(c.v_samp) < frame.max_v {
-            scratch_count += 1;
-        }
-    }
-    let scratch_bytes = (w as u64).checked_mul(scratch_count).ok_or_else(oom)?;
-    let strips_needed = if need_neighbor && frame.mcus_y > 1 { 2u64 } else { 1u64 };
-    let pool_bytes = strip_bytes
-        .checked_mul(strips_needed)
-        .and_then(|v| v.checked_add(prev_bytes))
-        .and_then(|v| v.checked_add(scratch_bytes))
-        .ok_or_else(oom)?;
-    limits.check_bytes(pool_bytes)?;
+    check_strip_pool_bytes(frame, filter, limits)?;
 
     let mut cur = StripBuffers::alloc(frame, limits.max_bytes)?;
     let mut next = if need_neighbor && frame.mcus_y > 1 {

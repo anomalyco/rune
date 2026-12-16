@@ -612,6 +612,16 @@ fn truncated_or_invalid_large_jpegs_fail_before_output_allocation() {
     multi.extend_from_slice(&[0x00, 0xFF, 0xD9]); // 16 DC blocks require >= 2 bytes before EOI.
     assert_eq!(decode_raw(&multi, DecodeLimits::default()), Err(JpegError::UnexpectedEof));
 
+    // Strip-pool budget precedes `UnexpectedEof` on truncated sequential subsampled scans
+    // (8x8 4:2:0 RGBA = 256 B; triangle strip pool = 384 + 32 + 16 = 432 B).
+    assert_eq!(
+        decode_rgba8(
+            &build(0xC0, 8, 8, ycbcr420, ycbcr_scan, 0, 63, true, &[0x00]),
+            DecodeLimits::new(8, 8, 64, 256),
+        ),
+        Err(JpegError::MemoryLimitExceeded { needed: Some(432), max: 256 })
+    );
+
     // Max-dimension 65,535 x 65,535 (16 GiB RGBA) also fails preflight without allocating on 64-bit.
     #[cfg(target_pointer_width = "64")]
     {

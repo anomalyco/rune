@@ -12,7 +12,8 @@ use crate::idct::{idct_8x8, idct_dc_only};
 use crate::info::{Encoding, FrameHeader, JpegInfo, MAX_COMPONENTS, ScanHeader};
 use crate::markers::{DecoderState, NextSection, consume_soi, parse_until_scan};
 use crate::render::{
-    StripBuffers, idct_mcu_row_from_coeffs, render_coeffs_general, run_rolling_strips,
+    StripBuffers, check_strip_pool_bytes, idct_mcu_row_from_coeffs, render_coeffs_general,
+    run_rolling_strips,
 };
 use crate::scan::{RestartState, decode_block_sequential, decode_scan_into_coeffs};
 
@@ -282,6 +283,7 @@ fn decode_body(
 
     if single_scan_seq && frame.has_uniform_divisors() {
         let quants = collect_quants(&frame, &state.quant)?;
+        check_strip_pool_bytes(&frame, options.upsample, options.limits)?;
         check_min_scan_bytes(bytes, data_start, &frame, &first_scan)?;
         let dst = target.into_slice()?;
         let mut br = BitReader::new(bytes, data_start);
