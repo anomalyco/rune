@@ -94,6 +94,11 @@ impl ThreadedPresenter {
         guard.history.materialize_all()
     }
 
+    pub fn history_evictions(&self) -> u64 {
+        let guard = lock_unpoisoned(&self.published.state);
+        guard.history.evictions()
+    }
+
     pub fn stats(&self) -> PresentCadenceStats {
         let guard = lock_unpoisoned(&self.published.state);
         guard.stats.clone()

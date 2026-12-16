@@ -149,6 +149,7 @@ pub struct PresentedFrameRing {
     slots: VecDeque<RingSlot>,
     capacity: usize,
     evicted_any: bool,
+    evictions: u64,
     current_surface_gen: SurfaceGeneration,
     current_device_gen: DeviceGeneration,
     max_extrapolation_s: f64,
@@ -181,6 +182,7 @@ impl PresentedFrameRing {
             slots: VecDeque::with_capacity(cap),
             capacity: cap,
             evicted_any: false,
+            evictions: 0,
             current_surface_gen: SurfaceGeneration(0),
             current_device_gen: DeviceGeneration(0),
             max_extrapolation_s: max_extrap,
@@ -203,6 +205,12 @@ impl PresentedFrameRing {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Total number of occupied slots evicted when pushing a new frame at capacity.
+    #[inline]
+    pub fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     #[inline]
@@ -251,7 +259,11 @@ impl PresentedFrameRing {
         self.current_device_gen = self.current_device_gen.max(frame.device_gen);
         let evicted = if self.slots.len() >= self.capacity {
             self.evicted_any = true;
-            self.slots.pop_front().map(|s| s.frame)
+            let popped = self.slots.pop_front().map(|s| s.frame);
+            if popped.is_some() {
+                self.evictions = self.evictions.saturating_add(1);
+            }
+            popped
         } else {
             None
         };

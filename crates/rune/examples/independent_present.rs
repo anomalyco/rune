@@ -498,6 +498,8 @@ mod stall_check {
         window_s: Option<(f64, f64)>,
         ev_before: u64,
         ev_after: Option<u64>,
+        missed_before: u64,
+        missed_after: Option<u64>,
         moved: bool,
     }
 
@@ -510,7 +512,9 @@ mod stall_check {
         pending: HashSet<u64>,
         last_fid: u64,
         last_submitted: u64,
-        evictions: u64,
+        last_raw_evictions: u64,
+        ring_evictions: u64,
+        missed_worker_samples: u64,
         samples: Vec<WorkerSample>,
         attempts: Vec<EncodedAttempt>,
         feedback: HashMap<u64, PresentFeedback>,
@@ -528,7 +532,13 @@ mod stall_check {
                 self.back_x = Some(rect[0]);
                 if let Some(x0) = self.flip_x && (rect[0] - x0).abs() > 0.01 { self.moved = true; }
             }
-            let stats_submitted = rt.present_stats().map(|st| st.submitted_frames);
+            let stats = rt.present_stats();
+            let stats_submitted = stats.as_ref().map(|st| st.submitted_frames);
+            if let Some(raw_ev) = stats.as_ref().map(|st| st.history_evictions) {
+                let delta = if raw_ev >= self.last_raw_evictions { raw_ev - self.last_raw_evictions } else { raw_ev };
+                self.ring_evictions = self.ring_evictions.saturating_add(delta);
+                self.last_raw_evictions = raw_ev;
+            }
             let latest = rt.present_latest_frame();
             if let Some(sub) = stats_submitted && sub < self.last_submitted {
                 self.last_submitted = 0;
@@ -538,10 +548,7 @@ mod stall_check {
             let has_latest = latest.is_some();
             if let Some(latest) = latest {
                 let top = latest.frame_id.0;
-                if top < self.last_fid {
-                    self.last_fid = 0;
-                    self.last_submitted = 0;
-                }
+                if top < self.last_fid { self.last_fid = 0; self.last_submitted = 0; }
                 if top > self.last_fid {
                     for raw in (self.last_fid + 1)..=top {
                         let frame = if raw == top { Some(Arc::clone(&latest)) } else { rt.present_frame(FrameId(raw)) };
@@ -559,12 +566,10 @@ mod stall_check {
                 }
             }
             let submitted_delta = stats_submitted.map_or(0, |sub| sub.saturating_sub(self.last_submitted));
-            let evicted_now = missing_ids.max(submitted_delta.saturating_sub(harvested));
-            self.evictions = self.evictions.saturating_add(evicted_now);
-            if !has_latest && evicted_now > 0 {
-                self.last_fid = self.last_fid.saturating_add(evicted_now);
-            }
-            let advanced = self.last_submitted.saturating_add(harvested).saturating_add(evicted_now);
+            let missed_now = missing_ids.max(submitted_delta.saturating_sub(harvested));
+            self.missed_worker_samples = self.missed_worker_samples.saturating_add(missed_now);
+            if !has_latest && missed_now > 0 { self.last_fid = self.last_fid.saturating_add(missed_now); }
+            let advanced = self.last_submitted.saturating_add(harvested).saturating_add(missed_now);
             self.last_submitted = stats_submitted.map_or(advanced, |sub| advanced.max(sub));
 
             let now = rune::time::now();
@@ -573,7 +578,10 @@ mod stall_check {
                     if t.window_s.is_none() && let (Some(a), Some(b)) = (rt.present_secs_for_instant(t.start), rt.present_secs_for_instant(t.end)) {
                         t.window_s = Some((a, b));
                     }
-                    if t.ev_after.is_none() && t.window_s.is_some() { t.ev_after = Some(self.evictions); }
+                    if t.ev_after.is_none() && t.window_s.is_some() {
+                        t.ev_after = Some(self.ring_evictions);
+                        t.missed_after = Some(self.missed_worker_samples);
+                    }
                 }
             }
         }
@@ -635,17 +643,17 @@ mod stall_check {
             let rt = Arc::clone(&rec);
             h.update_if(move |_, _| {
                 let start = rune::time::now();
-                let (ev_before, moved) = { let g = lock(&rt); (g.evictions, g.moved) };
+                let (ev_before, missed_before, moved) = { let g = lock(&rt); (g.ring_evictions, g.missed_worker_samples, g.moved) };
                 if block_ui { std::thread::sleep(STALL_DURATION); }
                 let cb = rune::time::now().saturating_duration_since(start);
-                tx.send((start, cb, ev_before, moved)).ok();
+                tx.send((start, cb, ev_before, missed_before, moved)).ok();
                 false
             });
-            let Some((start, actual_cb, ev_before, moved)) = recv_wait(&rx, &exited) else { h.quit(); return; };
+            let Some((start, actual_cb, ev_before, missed_before, moved)) = recv_wait(&rx, &exited) else { h.quit(); return; };
             if !block_ui { std::thread::sleep(STALL_DURATION); }
             lock(&rec).trials.push(Trial {
                 block_ui, start, end: start + STALL_DURATION, actual_cb,
-                window_s: None, ev_before, ev_after: None, moved,
+                window_s: None, ev_before, ev_after: None, missed_before, missed_after: None, moved,
             });
             std::thread::sleep(ms(850));
         }
@@ -666,15 +674,15 @@ mod stall_check {
     fn fmt_ms(v: Option<f64>) -> String { v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:.2}ms")) }
     fn fmt_rng(v: Option<(f64, f64)>) -> String { v.map_or_else(|| "n/a".to_owned(), |(a, b)| format!("[{a:.2}..{b:.2}]ms")) }
 
-    fn print_arm(label: &str, a: &ArmSummary, moved: usize) {
+    fn print_arm(label: &str, a: &ArmSummary, moved: usize, missed: u64) {
         let dr = a.drawn_range.map_or_else(|| "n/a".to_owned(), |(lo, hi)| format!("[{lo}..{hi}]"));
         let resolved_s1 = a.resolved_stage1_trials();
         let s1 = if resolved_s1 == 0 {
             format!("n/a (unresolved={}/{})", a.unresolved_stage1, a.trials)
         } else if a.unresolved_stage1 > 0 {
-            format!("w={} x={} ev={} ({}/{} resolved, {} unresolved)", a.total_worker_samples, a.total_worker_distinct_x, a.total_worker_evictions, resolved_s1, a.trials, a.unresolved_stage1)
+            format!("w={} x={} ev={} missed_worker_samples={missed} ({}/{} resolved, {} unresolved)", a.total_worker_samples, a.total_worker_distinct_x, a.total_worker_evictions, resolved_s1, a.trials, a.unresolved_stage1)
         } else {
-            format!("w={} x={} ev={}", a.total_worker_samples, a.total_worker_distinct_x, a.total_worker_evictions)
+            format!("w={} x={} ev={} missed_worker_samples={missed}", a.total_worker_samples, a.total_worker_distinct_x, a.total_worker_evictions)
         };
         println!(
             "{label}: trials={} moved={moved}/{} cb={} {} | s1 {s1} | s2 d={} {dr}/trial u={} sk={}(t={},c={},s={},o={})",
@@ -753,7 +761,7 @@ mod stall_check {
         } else {
             eprintln!("stall-check: INCOMPLETE RUN ({}/{} trials; helper={}/{}, ui={}/{}, ready={}) threaded={} refresh={hz} drawn={} fb={fb_tag}", g.trials.len(), EXPECTED_TRIALS, helper_n, EXPECTED_PER_ARM, ui_n, EXPECTED_PER_ARM, g.ready, g.threaded, g.drawn_total);
         }
-        let (mut ctrl, mut stall, mut cm, mut sm) = (Vec::new(), Vec::new(), 0, 0);
+        let (mut ctrl, mut stall, mut cm, mut sm, mut c_miss, mut s_miss) = (Vec::new(), Vec::new(), 0, 0, 0u64, 0u64);
         for (i, t) in g.trials.iter().enumerate() {
             let (start_s, end_s) = match t.window_s { Some((a, b)) => (Some(a), Some(b)), None => (None, None) };
             let win = StallTrialWindow {
@@ -761,8 +769,9 @@ mod stall_check {
                 start_s, end_s, evicted_before: t.ev_before, evicted_after: t.ev_after,
             };
             let s = analyze_stall_trial(&win, &g.samples, &g.attempts, &g.feedback);
+            let missed = t.missed_after.map_or(0, |a| a.saturating_sub(t.missed_before));
             let tag = if t.block_ui { "ui-sleep" } else { "helper  " };
-            let s1 = if s.unresolved_stage1 { "n/a".to_owned() } else { format!("w={} x={} ev={}", s.worker_samples, s.worker_distinct_x, s.worker_evictions) };
+            let s1 = if s.unresolved_stage1 { "n/a".to_owned() } else { format!("w={} x={} ev={} missed={missed}", s.worker_samples, s.worker_distinct_x, s.worker_evictions) };
             let unk = if s.has_unknown_between_positives { "*" } else { "" };
             let s3 = if s.feedback_availability == FeedbackAvailability::Unavailable {
                 "n/a".to_owned()
@@ -770,26 +779,20 @@ mod stall_check {
                 format!("pre={} post={} none={} unrep={} gap={}{unk} fresh={}", s.pre_entry_positive_presents, s.post_entry_positive_presents, s.drawn_none_reported, s.drawn_unreported, fmt_ms(s.largest_positive_gap_ms), fmt_ms(s.first_fresh_present_ms))
             };
             println!("  #{:02} [{tag}] moved={} cb={:.2}ms | s1 {s1} | s2 d={} u={} sk={} | s3 {s3}", i + 1, t.moved, s.actual_callback_ms, s.drawn, s.unchanged, s.skipped_total());
-            if t.block_ui { sm += usize::from(t.moved); stall.push(s); } else { cm += usize::from(t.moved); ctrl.push(s); }
+            if t.block_ui { sm += usize::from(t.moved); if !s.unresolved_stage1 { s_miss = s_miss.saturating_add(missed); } stall.push(s); }
+            else { cm += usize::from(t.moved); if !s.unresolved_stage1 { c_miss = c_miss.saturating_add(missed); } ctrl.push(s); }
         }
-        if !complete {
-            return ExitCode::FAILURE;
-        }
-        print_arm("helper-sleep", &summarize_arm(&ctrl), cm);
-        print_arm("ui-sleep    ", &summarize_arm(&stall), sm);
+        if !complete { return ExitCode::FAILURE; }
+        print_arm("helper-sleep", &summarize_arm(&ctrl), cm, c_miss);
+        print_arm("ui-sleep    ", &summarize_arm(&stall), sm, s_miss);
         ExitCode::SUCCESS
     }
 }
 
 fn main() -> std::process::ExitCode {
-    if std::env::args().any(|a| a == "--summary") {
-        run_summary();
-        return std::process::ExitCode::SUCCESS;
-    }
+    if std::env::args().any(|a| a == "--summary") { run_summary(); return std::process::ExitCode::SUCCESS; }
     #[cfg(not(target_arch = "wasm32"))]
-    if std::env::args().any(|a| a == "--stall-check") {
-        return stall_check::run();
-    }
+    if std::env::args().any(|a| a == "--stall-check") { return stall_check::run(); }
     App::new(app_spec()).run();
     std::process::ExitCode::SUCCESS
 }

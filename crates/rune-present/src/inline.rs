@@ -227,6 +227,11 @@ impl InlinePresenter {
         self.engine.history().len()
     }
 
+    #[inline]
+    pub fn history_evictions(&self) -> u64 {
+        self.engine.history().evictions()
+    }
+
     forward! {
         #[inline]
         fn active_fence_count(&self) -> usize => active_fence_count;

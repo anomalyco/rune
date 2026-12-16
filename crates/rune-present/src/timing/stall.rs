@@ -28,10 +28,10 @@ pub struct StallTrialWindow {
     /// Presenter-clock seconds corresponding to `start + nominal_duration` (exclusive upper
     /// bound for Stage 1), or `None` when unresolved.
     pub end_s: Option<f64>,
-    /// Cumulative unharvested worker frames evicted from the bounded history ring before `start`.
+    /// Cumulative worker frames evicted from the bounded history ring before `start`.
     pub evicted_before: u64,
-    /// Cumulative unharvested worker frames evicted after `end`, or `None` when no post-window
-    /// readout occurred.
+    /// Cumulative worker frames evicted from the bounded history ring after `end`, or `None`
+    /// when no post-window readout occurred.
     pub evicted_after: Option<u64>,
 }
 
@@ -110,7 +110,7 @@ pub struct TrialStageSummary {
     pub worker_samples: u64,
     /// Stage 1: count of distinct `translation_x_bits` among matching worker samples (`0` when unresolved).
     pub worker_distinct_x: u64,
-    /// Stage 1: unharvested worker frames evicted from the bounded history ring across this trial.
+    /// Stage 1: worker frames evicted from the bounded history ring across this trial.
     pub worker_evictions: u64,
     /// Stage 2: host `FrameOutcome::Drawn` attempts with `start <= at < end`.
     pub drawn: u64,

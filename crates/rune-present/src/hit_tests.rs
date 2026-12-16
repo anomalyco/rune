@@ -549,3 +549,71 @@ fn rejects_stale_removed_recycled_targets_and_generations_and_evicted_history() 
         })
     );
 }
+
+#[test]
+fn presented_frame_ring_and_presenter_count_evictions_on_capacity_overflow() {
+    let vp = PresentRect::new(0.0, 0.0, 300.0, 200.0);
+    let cap = 3usize;
+    let mut presenter = InlinePresenter::new(
+        PresenterConfig::default()
+            .with_refresh_hz(60.0)
+            .with_history_capacity(cap),
+        vp,
+        1.0,
+    );
+    let snap = SceneSnapshot::new(
+        SceneGeneration(1),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+        1,
+        vp,
+        1.0,
+        vec![card(1, 1, 10, 1, 0.0, 80.0, vp)],
+    );
+
+    // Harvest every emitted frame and mirror them into a standalone PresentedFrameRing.
+    let mut ring = PresentedFrameRing::new(cap, 0.0, 0.25, true);
+    let f1 = presenter.apply_snapshot(snap, 0.0).unwrap();
+    assert!(ring.push(std::sync::Arc::clone(&f1)).is_none());
+    assert_eq!(ring.evictions(), 0);
+    assert_eq!(presenter.history_evictions(), 0);
+    assert_eq!(presenter.stats().history_evictions, 0);
+
+    let patch = ScenePatch::new(
+        1,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetTranslation {
+        id: RetainedLayerId(1),
+        target: Vec2::new(150.0, 0.0),
+        spring: Some(Spring::new(0.4, 0.0)),
+    });
+    let f2 = presenter.apply_patch(patch, 0.010).unwrap().unwrap();
+    let f3 = presenter.sample_at(0.020).unwrap();
+    assert!(ring.push(std::sync::Arc::clone(&f2)).is_none());
+    assert!(ring.push(std::sync::Arc::clone(&f3)).is_none());
+    assert_eq!(ring.len(), cap);
+    assert_eq!(ring.evictions(), 0);
+    assert_eq!(presenter.history_evictions(), 0);
+    assert_eq!(presenter.stats().history_evictions, 0);
+
+    // Pushing capacity + 1 increments evictions by 1 even though every frame was harvested.
+    let f4 = presenter.sample_at(0.030).unwrap();
+    let evicted = ring.push(std::sync::Arc::clone(&f4));
+    assert_eq!(evicted.map(|f| f.frame_id), Some(f1.frame_id));
+    assert_eq!(ring.evictions(), 1);
+    assert_eq!(presenter.history_len(), cap);
+    assert_eq!(presenter.history_evictions(), 1);
+    assert_eq!(presenter.stats().history_evictions, 1);
+
+    let f5 = presenter.sample_at(0.040).unwrap();
+    assert_eq!(
+        ring.push(std::sync::Arc::clone(&f5)).map(|f| f.frame_id),
+        Some(f2.frame_id)
+    );
+    assert_eq!(ring.evictions(), 2);
+    assert_eq!(presenter.history_evictions(), 2);
+    assert_eq!(presenter.stats().history_evictions, 2);
+}

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use rune_motion::{Spring, Vec2};
 
-use super::{FrameId, PropertyUpdate, RetainedLayerId, RetainedLayerSpec};
+use super::{DEFAULT_HISTORY_CAPACITY, FrameId, PropertyUpdate, RetainedLayerId, RetainedLayerSpec};
 use crate::{App, AppSpec, Color, Cx, El, Env, IntoPressHandler, Runtime, Tx, WakeKey, el};
 
 const BG: Color = Color {
@@ -84,6 +84,22 @@ fn present_frame_and_present_secs_for_instant_roundtrip() {
     if let Some(before) = epoch.checked_sub(Duration::from_millis(10)) {
         assert_eq!(inline.present_secs_for_instant(before), Some(0.0));
     }
+
+    // Pushing to DEFAULT_HISTORY_CAPACITY + 1 increments history_evictions by 1 even when every
+    // frame is harvested immediately.
+    let initial_submitted = inline.present_stats().unwrap().submitted_frames as usize;
+    assert_eq!(inline.present_stats().unwrap().history_evictions, 0);
+    for step in initial_submitted..=DEFAULT_HISTORY_CAPACITY {
+        let f = inline
+            .present_send_property(PropertyUpdate::SetTranslation {
+                id: RetainedLayerId(1),
+                target: Vec2::new(step as f32, 0.0),
+                spring: None,
+            })
+            .unwrap();
+        assert!(inline.present_frame(f.frame_id).is_some());
+    }
+    assert_eq!(inline.present_stats().unwrap().history_evictions, 1);
 
     #[cfg(not(target_arch = "wasm32"))]
     {

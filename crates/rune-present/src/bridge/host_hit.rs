@@ -431,6 +431,11 @@ impl PresentBridge {
         dispatch_exec!(&self.executor, p => p.frame_timing(frame_id))
     }
 
+    #[inline]
+    pub fn history_evictions(&self) -> u64 {
+        dispatch_exec!(&self.executor, p => p.history_evictions())
+    }
+
     pub fn stats(&self) -> PresentCadenceStats {
         dispatch_exec!(&self.executor, p => p.stats().clone(), t => t.stats())
     }
