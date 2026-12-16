@@ -716,7 +716,8 @@ pub use headless_run::{
     HeadlessRun, PointerAction, ScriptEvent, ScriptPoint, TimedEvent, WindowFrame, headless_run,
 };
 pub(crate) mod shell_hooks;
-pub(crate) use shell_hooks::{OnPower, OnSpotlightOpen, PowerEvent};
+pub use shell_hooks::PowerEvent;
+pub(crate) use shell_hooks::{OnPower, OnSpotlightOpen};
 
 #[cfg(test)]
 mod memory_tests;

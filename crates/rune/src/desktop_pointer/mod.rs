@@ -123,7 +123,7 @@ pub fn observe_desktop_pointer(
     if !desktop_pointer_supported() {
         return Err(DesktopPointerError::Unsupported);
     }
-    observe_desktop_pointer_boxed(Box::new(on_event))
+    subscribe_desktop_pointer_boxed(Box::new(on_event))
 }
 
 pub(crate) fn observe_desktop_pointer_boxed(
@@ -132,6 +132,12 @@ pub(crate) fn observe_desktop_pointer_boxed(
     if !desktop_pointer_supported() {
         return Err(DesktopPointerError::Unsupported);
     }
+    subscribe_desktop_pointer_boxed(on_event)
+}
+
+fn subscribe_desktop_pointer_boxed(
+    on_event: Box<dyn FnMut(DesktopPointerEvent) + Send + 'static>,
+) -> Result<DesktopPointerSubscription, DesktopPointerError> {
     #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11)))]
     {
         global_hub().subscribe(on_event)

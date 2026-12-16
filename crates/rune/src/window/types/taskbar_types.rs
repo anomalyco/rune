@@ -20,6 +20,7 @@ pub enum TaskbarProgress {
 }
 
 /// What a badge on a window's taskbar button or the app's Dock/launcher icon displays.
+#[cfg_attr(not(feature = "desktop-shell"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppBadge {
     /// A numeric unread or attention count (`0` clears the badge).

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
-pub use crate::window::taskbar_types::{AppBadge, Taskbar, TaskbarProgress};
+pub use crate::window::taskbar_types::{Taskbar, TaskbarProgress};
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[inline(always)]
