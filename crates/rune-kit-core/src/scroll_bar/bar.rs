@@ -60,6 +60,8 @@ impl HitGate {
 /// share a local key keep independent bars.
 pub(super) struct Bar {
     pub(super) pos: Cell<ScrollPos>,
+    /// During a return the visible slot can differ from the proportional thumb.
+    pub(super) returning: Cell<bool>,
     pub(super) state: Cell<BarState>,
     /// A press on the thumb, the track or an arrow button, until its release.
     pub(super) press: Cell<Grip<BarPress>>,
@@ -132,6 +134,7 @@ pub(super) fn kept(area_path: &str) -> Rc<Bar> {
     }
     let created = Rc::new(Bar {
         pos: Cell::new(ScrollPos::default()),
+        returning: Cell::new(false),
         state: Cell::new(BarState::Uninit),
         press: Cell::new(Grip::Idle),
         reach: Cell::new(Reach::Away),
@@ -716,12 +719,16 @@ impl Bar {
     pub(super) fn project_slot(&self, mut at: ScrollPos) {
         at.viewport = at.drawn;
         self.pos.set(at);
+        // Keeping a row in place changes the offset without any scroll travel.
+        // Follow from that offset next frame, preserving both visible edges.
+        if self.returning.get() && at.offset[1] < at.max[1] { return; }
+        self.returning.set(false);
         let (len, shows) = self.track_len(at);
         let (top, h) = self.pill_at(at, len, shows);
         self.place_slot(top, h, false, false);
     }
 
-    fn pill_at(&self, at: ScrollPos, len: f32, shows: bool) -> (f32, f32) {
+    pub(super) fn pill_at(&self, at: ScrollPos, len: f32, shows: bool) -> (f32, f32) {
         let t = self.style().track;
         let track_len = len.max(0.0);
         let (top, h) = t.pill(thumb_along(at, track_len, t.min_thumb_for(track_len), t.along(), t.pixels));
@@ -730,7 +737,7 @@ impl Bar {
 
     /// Follows the viewport to `at`, from its `on_scroll_offset`, at the size it's drawn at, so
     /// the track keeps to it every frame a layout spring resizes it.
-    pub(super) fn follow_with_corner(&self, mut at: ScrollPos, overlay: bool, corner: f32) {
+    pub(super) fn follow_with_corner(&self, mut at: ScrollPos, overlay: bool, corner: f32, returning: Option<[f32; 2]>) {
         at.viewport = at.drawn;
         let prev_at = self.pos.replace(at);
         let prev_corner = self.corner.replace(corner);
@@ -767,10 +774,17 @@ impl Bar {
             hold: t.effective_hold(),
             fade_tail: t.fade_tail(),
         }));
-        self.place_slot(top, h, glides, cut);
+        let carried = returning.and_then(|from| self.returning_pill(prev_at, at, len, from))
+            .or_else(|| self.held_pill(prev_at, at, len));
+        self.returning.set(shows && carried.is_some());
+        if shows && let Some((start, size)) = carried {
+            self.place_slot(start, size, false, cut);
+        } else {
+            self.place_slot(top, h, glides, cut);
+        }
     }
 
-    fn place_slot(&self, top: f32, h: f32, glides: bool, cut: bool) {
+    pub(super) fn place_slot(&self, top: f32, h: f32, glides: bool, cut: bool) {
         let slot = self.slot_rect(top, h);
         let to = |live: &Live<[f32; 4]>, rect| if glides { live.set(rect) } else { live.snap(rect) };
         to(&self.slot, slot);

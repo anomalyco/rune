@@ -571,3 +571,144 @@ fn native_xy_thumb_uses_the_vertical_styles_clear_border_minimum_and_scale() {
     let findings = run.finish();
     assert!(!findings.iter().any(|f| f.kind == "thumb-phase"), "{findings:?}");
 }
+
+#[test]
+fn growing_during_a_return_does_not_kick_the_thumb_backwards() {
+    fn view(content: &f32, _: &mut rune::Cx<f32>) -> El {
+        let style = ScrollBarStyle::scroll_view(&Kit::neutral(true)).track_offset(48.0, 0.0);
+        col().size(468.0, 531.0).child(
+            col().key("feed").size(468.0, 531.0)
+                .scroll(rune::ScrollSpec { stick_bottom: true })
+                .child(el().h(*content).w_full())
+                .scroll_bar_styled(style),
+        )
+    }
+    let mut rt = rune::Runtime::new(951.0f32, view, (468.0, 531.0), rune::Env::new(true, 2.0));
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    frames(&mut rt, 30);
+    rt.update(|_, tx| {
+        tx.animated();
+        tx.release_stick_bottom("feed");
+        tx.scroll_to_with_hand("feed", 0.0, 300.0, rune::Spring::new(0.46, 0.0));
+    });
+    // The hand glide has stopped but its 800 ms visibility hold is still in effect.
+    for _ in 0..162 { rt.frame(1.0 / 120.0); }
+    let mut last = rect(&rt, "thumb");
+    assert!(opacity(&rt, "thumb") > 0.9, "the scroll indicator should still be visible");
+    rt.update(|content, tx| {
+        *content += 41.0;
+        tx.animated();
+        tx.motion(rune::Spring::new(0.36, 0.0));
+        tx.scroll_to_glide("feed", 0.0, f32::MAX, rune::ScrollGlide::new()
+            .spring(rune::Spring::new(0.225, 0.0)).pre_jump(false));
+    });
+    for k in 0..125 {
+        if k == 18 {
+            // A second new row while the viewport still has momentum.
+            rt.update(|content, tx| {
+                *content += 41.0;
+                tx.animated();
+                tx.scroll_to_glide("feed", 0.0, f32::MAX, rune::ScrollGlide::new()
+                    .spring(rune::Spring::new(0.225, 0.0)).pre_jump(false));
+            });
+        }
+        if k == 6 {
+            // A later measurement revises the estimate downwards.
+            rt.update(|content, tx| { *content -= 5.0; tx.animated(); });
+        }
+        let before = rt.scroll_offset_f64("feed").unwrap().1;
+        rt.frame(1.0 / 120.0);
+        let thumb = rect(&rt, "thumb");
+        let after = rt.scroll_offset_f64("feed").unwrap().1;
+        let end = rt.scroll_max_f64("feed").unwrap().1;
+        if end - before > 0.1 {
+            let t = ((after - before) / (end - before)).clamp(0.0, 1.0) as f32;
+            let expected = last[1] + last[3] + (523.0 - last[1] - last[3]) * t;
+            assert!((thumb[1] + thumb[3] - expected).abs() < 0.55, "frame {k}: {thumb:?} vs {expected}");
+        }
+        assert!(thumb[1] >= last[1] - 0.01, "frame {k}: {last:?} -> {thumb:?}");
+        last = thumb;
+    }
+    assert!((last[1] + last[3] - 523.0).abs() < 0.5, "didn't reach end: {last:?}");
+}
+
+fn interrupt_length_glide() -> rune::Runtime<usize> {
+    let mut rt = rune::Runtime::new(10usize, view, (200.0, 100.0), rune::Env::new(true, 1.0));
+    rt.set_system_scroll_bars(ScrollBars::Always);
+    frames(&mut rt, 30);
+    rt.update(|_, tx| { tx.instant(); tx.scroll_to("scroll", 0.0, 60.0); });
+    frames(&mut rt, 40);
+    rt.update(|rows, _| *rows = 20);
+    frames(&mut rt, 2);
+    let before = rect(&rt, "thumb");
+    assert!(before[3] > 30.0 && before[3] < 48.0, "{before:?}");
+    rt.update(|_, tx| {
+        tx.animated();
+        tx.scroll_to_glide("scroll", 0.0, f32::MAX, rune::ScrollGlide::new().pre_jump(false));
+    });
+    rt.frame(1.0 / 120.0);
+    let after = rect(&rt, "thumb");
+    assert!(after[1] >= before[1] - 0.1 && after[3] >= before[3] - 2.0, "{before:?} -> {after:?}");
+    rt
+}
+
+#[test]
+fn a_return_takes_over_a_length_glide_from_the_drawn_thumb() {
+    let mut rt = interrupt_length_glide();
+    frames(&mut rt, 120);
+    let end = rect(&rt, "thumb");
+    assert_eq!(end[3], 24.0);
+    assert!((end[1] + end[3] - 98.0).abs() < 0.1, "{end:?}");
+}
+
+#[test]
+fn pressing_the_moving_end_of_a_returning_thumb_does_not_page() {
+    let mut rt = interrupt_length_glide();
+    let [x, y, w, h] = rect(&rt, "thumb");
+    let before = rt.scroll_offset_f64("scroll").unwrap().1;
+    let bottom = y + h;
+    let (x, y) = (x + w * 0.5, bottom - 3.0);
+    // The last part of the visible thumb still reaches past the proportional
+    // thumb for the longer document. Press there and drag a single point.
+    assert!(y > 55.0, "expected an extended thumb, got {y}");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    frames(&mut rt, 3);
+    let down = rt.scroll_offset_f64("scroll").unwrap().1;
+    assert!((down - before).abs() < 0.1, "thumb press paged: {before} -> {down}");
+    rt.pointer_move(x, y + 1.0);
+    rt.frame(1.0 / 120.0);
+    let moved = rt.scroll_offset_f64("scroll").unwrap().1;
+    assert!((2.0..7.0).contains(&(moved - down)), "thumb drag lost its grip: {down} -> {moved}");
+    let held = rect(&rt, "thumb");
+    assert!((held[1] + held[3] - bottom - 1.0).abs() < 0.1, "lost the edge at {bottom}: {held:?}");
+    rt.pointer_up(x, y + 1.0);
+    frames(&mut rt, 60);
+    let end = rect(&rt, "thumb");
+    assert_eq!(end[3], 24.0);
+    let max = rt.scroll_max_f64("scroll").unwrap().1;
+    assert!((rt.scroll_offset_f64("scroll").unwrap().1 - moved).abs() < 0.1);
+    let expected = 2.0 + (96.0 - end[3]) * (moved / max) as f32;
+    assert!((end[1] - expected).abs() < 0.1, "didn't settle: {end:?} vs {expected}");
+}
+
+#[test]
+fn a_return_takes_over_a_slow_length_glide_after_half_a_second() {
+    let mut rt = rune::Runtime::new(10usize, |rows, cx| {
+        cx.time_scale(0.0625);
+        view(rows, cx)
+    }, (200.0, 100.0), rune::Env::new(true, 1.0));
+    rt.set_system_scroll_bars(ScrollBars::Always);
+    frames(&mut rt, 3);
+    rt.update(|rows, _| *rows = 20);
+    frames(&mut rt, 36);
+    let before = rect(&rt, "thumb");
+    assert!((30.0..48.0).contains(&before[3]), "{before:?}");
+    rt.update(|_, tx| {
+        tx.animated();
+        tx.scroll_to_glide("scroll", 0.0, f32::MAX, rune::ScrollGlide::new().pre_jump(false));
+    });
+    rt.frame(1.0 / 120.0);
+    let after = rect(&rt, "thumb");
+    assert!((after[3] - before[3]).abs() < 1.0, "{before:?} -> {after:?}");
+}
