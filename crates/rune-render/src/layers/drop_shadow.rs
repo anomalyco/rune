@@ -109,6 +109,18 @@ pub(super) fn checked_viewport(used: [f32; 2], target_size: [u32; 2]) -> Option<
 }
 
 #[inline]
+pub(super) fn checked_accum_extent(rect: [f32; 4], reach_px: [f32; 4], max_dim: u32) -> Option<([f32; 2], [f32; 2])> {
+    if max_dim == 0 || !rect.iter().all(|v| v.is_finite()) || !reach_px.iter().all(|v| v.is_finite()) { return None; }
+    let acc_lo = [(rect[0] - reach_px[0] - 1.0).floor(), (rect[1] - reach_px[1] - 1.0).floor()];
+    let acc_hi = [(rect[0] + rect[2] + reach_px[2] + 1.0).ceil(), (rect[1] + rect[3] + reach_px[3] + 1.0).ceil()];
+    if !(acc_lo[0].is_finite() && acc_lo[1].is_finite() && acc_hi[0].is_finite() && acc_hi[1].is_finite()) { return None; }
+    let acc_span = [(acc_hi[0] - acc_lo[0]).max(1.0), (acc_hi[1] - acc_lo[1]).max(1.0)];
+    let want = checked_bucket_r8(acc_span, max_dim)?;
+    checked_viewport(acc_span, want)?;
+    Some((acc_lo, acc_span))
+}
+
+#[inline]
 pub(super) fn should_retain_work_r8(bytes: u64, last_used: u64, stamp: u64, in_flight: bool) -> bool {
     !in_flight && bytes <= MAX_WORK_R8_RETAIN_BYTES && stamp.saturating_sub(last_used) < WORK_R8_IDLE_FRAMES
 }
@@ -590,18 +602,8 @@ pub(super) fn build_composite_plan(
         }
         return Some((u_comp, std::array::from_fn(|s| all_cache_indices[s]), None));
     }
-    if max_dim == 0 || !rect.iter().all(|v| v.is_finite()) || !draw.reach_px.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let acc_lo = [(rect[0] - draw.reach_px[0] - 1.0).floor(), (rect[1] - draw.reach_px[1] - 1.0).floor()];
-    let acc_hi = [(rect[0] + rect[2] + draw.reach_px[2] + 1.0).ceil(), (rect[1] + rect[3] + draw.reach_px[3] + 1.0).ceil()];
-    if !(acc_lo[0].is_finite() && acc_lo[1].is_finite() && acc_hi[0].is_finite() && acc_hi[1].is_finite()) { return None; }
-    let acc_span = [(acc_hi[0] - acc_lo[0]).max(1.0), (acc_hi[1] - acc_lo[1]).max(1.0)];
-    if !(acc_span[0].is_finite() && acc_span[1].is_finite()) { return None; }
-    let acc_used = acc_span;
-    checked_bucket_r8(acc_used, max_dim)?;
-    let acc_scale = [acc_span[0] / acc_used[0], acc_span[1] / acc_used[1]];
-    if !(acc_scale[0].is_finite() && acc_scale[1].is_finite() && acc_scale[0] > 0.0 && acc_scale[1] > 0.0) { return None; }
+    let (acc_lo, acc_used) = checked_accum_extent(rect, draw.reach_px, max_dim)?;
+    let acc_scale = [1.0f32, 1.0f32];
     let batch_start = accum_batches.len();
     let entries = draw.entries();
     let mut idx = 0usize;

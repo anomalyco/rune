@@ -12,8 +12,9 @@ use super::{
     BLUR_CACHE_GRACE_FRAMES, ChildScopeBounds, DropShadowScratch, LAYER_DROP_SHADOW_PARAM,
     LayerDropShadowDraw, MAX_DROP_SHADOW_BLUR_SLOTS, MAX_DROP_SHADOWS, MAX_SPARE_R8,
     MAX_SPARE_R8_BYTES, R8SparePool, SPARE_R8_IDLE_FRAMES, StagedActive, StagedBlurPass,
-    blur_dimensions, build_composite_plan, canon_bits, checked_bucket_r8, compute_content_bounds,
-    push_blur_pass_uniforms, r8_dims_fit, should_retain_work_r8, take_pooled_blur_jobs,
+    blur_dimensions, build_composite_plan, canon_bits, checked_accum_extent, checked_bucket_r8,
+    checked_viewport, compute_content_bounds, push_blur_pass_uniforms, r8_dims_fit,
+    should_retain_work_r8, take_pooled_blur_jobs,
 };
 use crate::layers::encode::TargetEncodeSync;
 use crate::layers::{Disposition, Planned};
@@ -419,6 +420,9 @@ fn analyze_drop_shadow_content(
     (content_origin, content_size, Some(h.finish()), image_mask)
 }
 
+#[derive(Clone, Copy, Default)]
+struct ValidBlurSlot { sigma: f32, pad: f32, padded: [f32; 2], reduced: [f32; 2], scale: [f32; 2], want: [u32; 2] }
+
 #[inline]
 fn merge_work(acc: Option<[u32; 2]>, want: [u32; 2]) -> Option<[u32; 2]> {
     Some(match acc { Some(p) => [p[0].max(want[0]), p[1].max(want[1])], None => want })
@@ -566,24 +570,36 @@ impl Renderer {
             let image_gen = self.layers.page_bindings.image_content_hash(image_mask, image_content_gen);
             let additive = l.blend == Blend::PlusLighter;
             let (sigmas, distinct_count, shadow_map) = draw.resolve_sigma_slots();
+            if distinct_count > MAX_DROP_SHADOW_BLUR_SLOTS && checked_accum_extent(rect, draw.reach_px, max_dim).is_none() {
+                continue;
+            }
             let (mut all_blur_map, mut all_blur_size, mut all_cache_indices) = ([[0.0f32; 4]; MAX_DROP_SHADOWS], [[0.0f32; 4]; MAX_DROP_SHADOWS], [None; MAX_DROP_SHADOWS]);
-            let (pass_start, blur_u_start, cache_start) = (scratch.blur_passes.len(), scratch.blur_uniforms.len(), self.layers.drop_shadow.cache.len());
-            let (mut layer_valid, mut layer_work) = (true, None);
-
+            let mut valid_slots = [ValidBlurSlot::default(); MAX_DROP_SHADOWS];
+            let mut layer_valid = true;
             for slot in 0..distinct_count {
                 let sigma = sigmas[slot];
-                let (pad, padded, raw_reduced) = blur_dimensions(content_size, sigma);
-                if !(pad.is_finite() && padded[0].is_finite() && padded[1].is_finite() && padded[0] > 0.0 && padded[1] > 0.0
-                    && raw_reduced[0].is_finite() && raw_reduced[1].is_finite() && raw_reduced[0] > 0.0 && raw_reduced[1] > 0.0)
-                { layer_valid = false; break; }
-                let Some(want) = checked_bucket_r8(raw_reduced, max_dim) else { layer_valid = false; break; };
-                let reduced = raw_reduced;
+                if !sigma.is_finite() || sigma <= 0.0 { layer_valid = false; break; }
+                let (pad, padded, reduced) = blur_dimensions(content_size, sigma);
+                if !(pad.is_finite() && padded[0].is_finite() && padded[1].is_finite() && padded[0] > 0.0 && padded[1] > 0.0) {
+                    layer_valid = false; break;
+                }
+                let Some(want) = checked_bucket_r8(reduced, max_dim) else { layer_valid = false; break; };
+                if checked_viewport(reduced, want).is_none() { layer_valid = false; break; }
                 let scale = [padded[0] / reduced[0], padded[1] / reduced[1]];
-                if !(scale[0].is_finite() && scale[1].is_finite() && scale[0] > 0.0 && scale[1] > 0.0) { layer_valid = false; break; }
+                if !(scale[0].is_finite() && scale[1].is_finite() && scale[0] > 0.0 && scale[1] > 0.0) {
+                    layer_valid = false; break;
+                }
                 all_blur_map[slot] = [pad, 1.0 / scale[0], 1.0 / scale[1], 0.0];
                 all_blur_size[slot] = [reduced[0], reduced[1], 0.0, 0.0];
+                valid_slots[slot] = ValidBlurSlot { sigma, pad, padded, reduced, scale, want };
+            }
+            if !layer_valid { continue; }
+            let pass_start = scratch.blur_passes.len();
+            let (blur_u_start, cache_start) = (scratch.blur_uniforms.len(), self.layers.drop_shadow.cache.len());
+            let mut layer_work = None;
+            for (slot, vs) in valid_slots[..distinct_count].iter().copied().enumerate() {
                 let key = content_hash_opt.map(|content_hash| DropShadowBlurKey {
-                    content_hash, content_size, sigma_bits: canon_bits(sigma),
+                    content_hash, content_size, sigma_bits: canon_bits(vs.sigma),
                     atlas_gen, image_gen, bindings, fade_stops, srgb_blend, additive,
                 });
                 let ds = &mut self.layers.drop_shadow;
@@ -596,7 +612,7 @@ impl Renderer {
                     continue;
                 }
                 #[cfg(any(test, feature = "test-hooks"))] { ds.cache_misses += 1; }
-                let (texture, view) = ds.alloc_r8(device, want, allow_spare);
+                let (texture, view) = ds.alloc_r8(device, vs.want, allow_spare);
                 let cache_idx = ds.cache.len();
                 ds.cache.push(CachedAlphaBlur {
                     texture, view, key, encode_sync: Arc::new(TargetEncodeSync::default()),
@@ -604,18 +620,12 @@ impl Renderer {
                     borrowed_read: AtomicBool::new(false),
                 });
                 all_cache_indices[slot] = Some(cache_idx);
-                layer_work = merge_work(layer_work, want);
+                layer_work = merge_work(layer_work, vs.want);
                 let src_info = [content_origin[0] - rect[0], content_origin[1] - rect[1], rect[2], rect[3]];
                 let (direct, uniform_indices) = push_blur_pass_uniforms(
-                    &mut scratch.blur_uniforms, sigma, pad, padded, reduced, scale, src_info, additive,
+                    &mut scratch.blur_uniforms, vs.sigma, vs.pad, vs.padded, vs.reduced, vs.scale, src_info, additive,
                 );
-                scratch.blur_passes.push(StagedBlurPass { cache_idx, layer_index, direct, used: reduced, uniform_indices });
-            }
-            if !layer_valid {
-                scratch.blur_passes.truncate(pass_start);
-                scratch.blur_uniforms.truncate(blur_u_start);
-                self.layers.drop_shadow.cache.truncate(cache_start);
-                continue;
+                scratch.blur_passes.push(StagedBlurPass { cache_idx, layer_index, direct, used: vs.reduced, uniform_indices });
             }
             let Some((u_comp, blur_cache_indices, accum)) = build_composite_plan(
                 &draw, rect, content_origin, max_dim, distinct_count, &shadow_map,

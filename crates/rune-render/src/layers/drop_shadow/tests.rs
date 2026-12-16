@@ -529,15 +529,28 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     assert!(renderer.layers.drop_shadow.spare_r8.is_empty());
     drop((enc1, enc2));
 
-    // Submit one frame so the blur entry is confirmed, then exercise the real production
-    // `encode_drop_shadow_blurs` reader-recording path on a cache hit without `flush_uploads`.
+    // Submit one normal non-backdrop `Renderer::draw` -> `submit` frame: must confirm the blur
+    // entry AND reuse the exact same uniform buffers on the next frame (no spurious rotation).
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
+    let (bg_s, cg_s, bb_s, cb_s) = {
+        let p = renderer.layers.drop_shadow.pipelines.as_ref().unwrap();
+        (p.blur_slab_gen, p.comp_slab_gen, p.blur_uniforms.clone_handle(), p.comp_uniforms.clone_handle())
+    };
     let mut enc_sub = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc_sub, &view, [0.0, 0.0, 0.0, 1.0]);
+    assert!(!renderer.layers.drop_shadow.borrowed_read_pending.load(Ordering::Acquire));
     let _ = renderer.submit(&queue, enc_sub);
     let _ = rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely());
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
     let ci = renderer.layers.drop_shadow.cache.iter().position(|e| e.encode_sync.is_confirmed()).expect("confirmed blur");
+    assert!(!renderer.layers.drop_shadow.cache[ci].borrowed_read.load(Ordering::Acquire));
+    {
+        let p = renderer.layers.drop_shadow.pipelines.as_ref().unwrap();
+        assert!(p.blur_slab_gen == bg_s && p.comp_slab_gen == cg_s);
+        assert!(p.blur_uniforms.clone_handle() == bb_s && p.comp_uniforms.clone_handle() == cb_s);
+        assert!(!p.blur_rotate_pending && !p.comp_rotate_pending);
+    }
+    drop((bb_s, cb_s));
     assert!(renderer.layers.drop_shadow.active[0].blur_jobs.is_empty(), "expected cache hit");
     assert_eq!(renderer.uploads.outstanding_encoders.load(Ordering::Acquire), 0);
     assert!(!renderer.uploads.unsubmitted_flush.load(Ordering::Acquire));
@@ -612,7 +625,7 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     assert!(bg_re > prev_max_gen && cg_re > prev_max_gen);
     assert_eq!(renderer.layers.drop_shadow.cache[ci].single_composite_bind.as_ref().map(|(g, _)| *g), Some(cg_re));
 
-    // Zero and oversized dimensions fail closed inside `prepare_drop_shadows` without allocating.
+    // Zero and oversized dimensions fail closed in preflight before allocating or popping `spare_r8`.
     let orig_dim = renderer.max_texture_dim;
     for cap in [0u32, 16u32] {
         renderer.layers.drop_shadow.release_targets();
@@ -621,6 +634,28 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
         renderer.prepare_drop_shadows(&device, &staging_cap, &instances);
         assert!(renderer.layers.drop_shadow.active.is_empty() && !renderer.layers.drop_shadow.has_targets());
     }
+    // Valid shadow (sigma 24 -> 26x24 <= 32) followed by oversized shadow (sigma 1 -> 70x54 > 32),
+    // plus 5 valid blurs whose >4-sigma accum extent (> 200) exceeds cap=128: zero allocations or pops.
+    for (mixed, cap) in [
+        (sample_draw(&[24.0, 1.0]), 32u32),
+        (sample_draw(&[24.0, 21.0, 18.0, 15.0, 12.0]), 128u32),
+    ] {
+        renderer.layers.drop_shadow.release_targets();
+        let cur_stamp = renderer.layers.drop_shadow.advance_clock(renderer.layers.frame_stamp, false);
+        let spare = super::pipelines::make_r8_texture(&device, "preflight spare", [32, 32]);
+        assert!(renderer.layers.drop_shadow.spare_r8.park([32, 32], 1024, cur_stamp, MAX_SPARE_R8, MAX_SPARE_R8_BYTES, spare));
+        let misses_before = renderer.layers.drop_shadow.cache_misses;
+        renderer.set_layer_drop_shadows(&[mixed]);
+        renderer.max_texture_dim = cap;
+        let staging_cap = renderer.uploads.staging(&device, &queue);
+        renderer.prepare_drop_shadows(&device, &staging_cap, &instances);
+        let ds = &renderer.layers.drop_shadow;
+        assert_eq!(ds.cache_misses, misses_before);
+        assert_eq!(ds.spare_r8.len(), 1);
+        assert!(ds.cache.is_empty() && ds.work_r8.is_none() && ds.active.is_empty());
+    }
+    renderer.layers.drop_shadow.release_targets();
+    renderer.set_layer_drop_shadows(&[sample_draw(&[8.0])]);
     renderer.max_texture_dim = orig_dim;
 
     // Idle reclaim triggers via `Renderer::prepare` even when an unchanged non-shadow layer plan
