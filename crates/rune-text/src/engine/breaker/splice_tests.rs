@@ -19,9 +19,46 @@ use crate::fonts::locale::{FontStyle, FontWeight, GenericFamily};
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 
+fn strip_gsub(base: &[u8]) -> Vec<u8> {
+    let num = u16::from_be_bytes([base[4], base[5]]) as usize;
+    let mut tables: Vec<([u8; 4], &[u8])> = Vec::with_capacity(num);
+    for rec in base[12..12 + num * 16].as_chunks::<16>().0 {
+        let tag: [u8; 4] = rec[0..4].try_into().unwrap();
+        if tag == *b"GSUB" { continue; }
+        let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
+        tables.push((tag, &base[off..off + len]));
+    }
+    tables.sort_by_key(|(tag, _)| *tag);
+    let count = tables.len() as u16;
+    let mut entry_sel = 0u16;
+    while (1u16 << (entry_sel + 1)) <= count { entry_sel += 1; }
+    let search_range = (1u16 << entry_sel) * 16;
+    let range_shift = count * 16 - search_range;
+    let mut out = Vec::new();
+    out.extend_from_slice(&base[0..4]);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_sel.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) { out.push(0); }
+    }
+    out
+}
+
 fn make_collection() -> (FontCollection, FamilyStack) {
     let mut fonts = FontCollection::new();
-    fonts.register_fonts(FontBlob::from_static(INTER), None);
+    fonts.register_fonts(FontBlob::from_vec(strip_gsub(INTER)), None);
     let mut sans = FamilyStack::new();
     if let Some(id) = fonts.family_id("Inter") {
         fonts.set_generic_families(GenericFamily::SansSerif, [id]);

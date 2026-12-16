@@ -27,6 +27,7 @@ use crate::{
 };
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+const CLEAN_GAP: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift     under a steady coastal breeze. Pebble willow ember tide along the breakwater ";
 
 struct XorShift64(u64);
 impl XorShift64 {
@@ -47,6 +48,17 @@ fn isolated_inter() -> TextSystem {
     TextSystem::with_config(
         FontConfig::new()
             .fonts(&[INTER])
+            .bundled_fonts(false)
+            .families("Inter", "Inter")
+            .system_fonts(false),
+    )
+}
+
+fn isolated_inter_no_gsub() -> TextSystem {
+    let bytes = rebuild_sfnt(INTER, &[*b"GSUB"], &[]);
+    TextSystem::with_config(
+        FontConfig::new()
+            .with_font(bytes)
             .bundled_fonts(false)
             .families("Inter", "Inter")
             .system_fonts(false),
@@ -84,16 +96,15 @@ fn system_like_trak_table() -> Vec<u8> {
     t
 }
 
-fn inject_sfnt_tables(base: &[u8], extra: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+fn rebuild_sfnt(base: &[u8], drop_tags: &[[u8; 4]], extra: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let num = u16::from_be_bytes([base[4], base[5]]) as usize;
     let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num + extra.len());
     for rec in base[12..12 + num * 16].as_chunks::<16>().0 {
         let tag: [u8; 4] = rec[0..4].try_into().unwrap();
+        if drop_tags.contains(&tag) || extra.iter().any(|(t, _)| *t == tag) { continue; }
         let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
         let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
-        if !extra.iter().any(|(t, _)| *t == tag) {
-            tables.push((tag, base[off..off + len].to_vec()));
-        }
+        tables.push((tag, base[off..off + len].to_vec()));
     }
     for (tag, data) in extra { tables.push((*tag, data.clone())); }
     tables.sort_by_key(|(tag, _)| *tag);
@@ -129,8 +140,10 @@ fn inject_sfnt_tables(base: &[u8], extra: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
 fn make_trak_font_system() -> TextSystem {
     let cps: Vec<char> = (0x20u32..=0x7Eu32).filter_map(char::from_u32).collect();
     let base = make_test_font("TrakSans", &cps, false);
-    let bytes = inject_sfnt_tables(
+    // Strip IBM Plex Mono's contextual GSUB so the synthetic STAT+trak face is window-safe.
+    let bytes = rebuild_sfnt(
         &base,
+        &[*b"GSUB"],
         &[(*b"STAT", minimal_stat_table()), (*b"trak", system_like_trak_table())],
     );
     let fr = FontRef::from_index(&bytes, 0).expect("valid synthetic trak SFNT");
@@ -165,8 +178,8 @@ fn assert_layout_0ulp(label: &str, a: &BrokenParagraph, b: &BrokenParagraph, tex
     assert_eq!(a.broken_glyphs.len(), b.broken_glyphs.len(), "{label}: broken_glyphs.len");
     for (i, (ga, gb)) in a.broken_glyphs.iter().zip(b.broken_glyphs.iter()).enumerate() {
         assert_eq!(
-            (ga.pen_x.to_bits(), ga.y.to_bits(), ga.byte, ga.id, ga.run_meta),
-            (gb.pen_x.to_bits(), gb.y.to_bits(), gb.byte, gb.id, gb.run_meta),
+            (ga.pen_x.to_bits(), ga.y.to_bits(), ga.byte, ga.id, a.inline_glyph_id(i), ga.run_meta),
+            (gb.pen_x.to_bits(), gb.y.to_bits(), gb.byte, gb.id, b.inline_glyph_id(i), gb.run_meta),
             "{label}: broken_glyph {i}",
         );
     }
@@ -214,29 +227,70 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
     let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0];
     let style = TextStyle::new(14.0, 400.0);
 
-    // 1. 300 edits on OpenType Inter ASCII across fractional scales 1.0..=2.0.
+    // 1a. 200 edits on non-contextual Inter (full GPOS kerning, GSUB stripped) across scales 1.0..=2.0.
     let mut total_edits = 0usize;
     let mut total_hits = 0usize;
     for &scale in &scales {
-        let mut inc = isolated_inter();
+        let mut inc = isolated_inter_no_gsub();
         let mut text = "AV To WA fi ffi office workflow wraps across columns cleanly. ".repeat(14);
         let max_w = Some(280.0 * scale);
         let _ = take_incremental_hits();
         let _ = inc.layout_rich(&text, &[], style, scale, max_w);
         inc.end_commit();
-        for step in 0..60 {
+        for step in 0..40 {
             let pos = char_boundary_at(&text, rng.range(text.len() + 1));
             let del_end = char_boundary_at(&text, (pos + rng.range(7)).min(text.len()));
             let ins = ascii_ops[rng.range(ascii_ops.len())];
             text.replace_range(pos..del_end, ins);
             let l_inc = inc.layout_rich(&text, &[], style, scale, max_w);
             inc.end_commit();
-            let mut cold = isolated_inter();
+            let mut cold = isolated_inter_no_gsub();
             let l_cold = cold.layout_rich(&text, &[], style, scale, max_w);
-            assert_layout_0ulp(&format!("inter scale={scale} step={step}"), &l_inc, &l_cold, &text, style.size * scale);
+            assert_layout_0ulp(&format!("inter_gpos scale={scale} step={step}"), &l_inc, &l_cold, &text, style.size * scale);
             total_edits += 1;
         }
         total_hits += take_incremental_hits().0;
+    }
+
+    // 1b. 100 edits on bundled contextual Inter: clean ASCII prose (certified via AsciiShapeTable)
+    //     plus contextual AV/To/WA/fi/ffi parity edits (fail-closed when contextual pairs appear).
+    {
+        let clean_ops = ["a", "m", " ", "harbor ", "breeze ", ""];
+        let mut inc = isolated_inter();
+        let mut text = CLEAN_GAP.repeat(6);
+        let max_w = Some(280.0);
+        let _ = inc.layout_rich(&text, &[], style, 1.0, max_w);
+        inc.end_commit();
+        let _ = take_incremental_hits();
+        for step in 0..50 {
+            let pos = char_boundary_at(&text, rng.range(text.len() + 1));
+            let del_end = char_boundary_at(&text, (pos + rng.range(5)).min(text.len()));
+            text.replace_range(pos..del_end, clean_ops[rng.range(clean_ops.len())]);
+            let l_inc = inc.layout_rich(&text, &[], style, 1.0, max_w);
+            inc.end_commit();
+            let mut cold = isolated_inter();
+            let l_cold = cold.layout_rich(&text, &[], style, 1.0, max_w);
+            assert_layout_0ulp(&format!("inter_clean step={step}"), &l_inc, &l_cold, &text, style.size);
+            total_edits += 1;
+        }
+        let (clean_hits, _) = take_incremental_hits();
+        assert!(clean_hits >= 30, "clean ASCII on contextual Inter must stay incremental via AsciiShapeTable (got {clean_hits}/50)");
+        total_hits += clean_hits;
+
+        let mut lig_text = "AV To WA fi ffi office workflow a->b wraps cleanly. ".repeat(14);
+        let _ = inc.layout_rich(&lig_text, &[], style, 1.0, max_w);
+        inc.end_commit();
+        for step in 0..50 {
+            let pos = char_boundary_at(&lig_text, rng.range(lig_text.len() + 1));
+            let del_end = char_boundary_at(&lig_text, (pos + rng.range(5)).min(lig_text.len()));
+            lig_text.replace_range(pos..del_end, ascii_ops[rng.range(ascii_ops.len())]);
+            let l_inc = inc.layout_rich(&lig_text, &[], style, 1.0, max_w);
+            inc.end_commit();
+            let mut cold = isolated_inter();
+            let l_cold = cold.layout_rich(&lig_text, &[], style, 1.0, max_w);
+            assert_layout_0ulp(&format!("inter_ctx step={step}"), &l_inc, &l_cold, &lig_text, style.size);
+            total_edits += 1;
+        }
     }
 
     // 2. 120 edits on forced-HarfRust + synthetic `STAT`+`trak` font at 1x and 2x scale.
@@ -268,7 +322,7 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
 
     // 3a. 90 edits on Unicode / CJK / emoji / ZWJ / RI / bidi asserting active incremental hits.
     {
-        let mut inc = isolated_inter();
+        let mut inc = isolated_inter_no_gsub();
         let mut text = concat!(
             "Hello café naïve 👨‍👩‍👧‍👦 🇺🇸 日本語テスト。 ",
             "مرحبا بالعالم mixed bidi text wraps across lines. ",
@@ -287,7 +341,7 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
             text.replace_range(pos..del_end, ins);
             let l_inc = inc.layout_rich(&text, &[], style, 1.0, max_w);
             inc.end_commit();
-            let mut cold = isolated_inter();
+            let mut cold = isolated_inter_no_gsub();
             let l_cold = cold.layout_rich(&text, &[], style, 1.0, max_w);
             assert_layout_0ulp(&format!("unicode step={step}"), &l_inc, &l_cold, &text, style.size);
             total_edits += 1;
@@ -303,7 +357,7 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
             bracket_text.insert_str(pos, if step == 0 { "()" } else { "x" });
             let l_inc = inc.layout_rich(&bracket_text, &[], style, 1.0, max_w);
             inc.end_commit();
-            let mut cold = isolated_inter();
+            let mut cold = isolated_inter_no_gsub();
             let l_cold = cold.layout_rich(&bracket_text, &[], style, 1.0, max_w);
             assert_layout_0ulp(&format!("bidi_bracket step={step}"), &l_inc, &l_cold, &bracket_text, style.size);
             total_edits += 1;
@@ -321,7 +375,7 @@ fn scaling_2k_vs_32k_bounded_work_and_warm_mask_preservation() {
     let style = TextStyle::new(14.0, 400.0);
     let seed = "The quick brown fox jumps over the lazy dog with AV To WA fi ffi kerning. ";
     for target_len in [2_048_usize, 32_768_usize] {
-        let mut ts = isolated_inter();
+        let mut ts = isolated_inter_no_gsub();
         ts.engine_scratch.shaper.ascii_fast_path = false;
         let mut text = seed.repeat(target_len / seed.len() + 1);
         text.truncate(target_len);
@@ -366,7 +420,7 @@ fn scaling_2k_vs_32k_bounded_work_and_warm_mask_preservation() {
             assert!(l1.glyph_masks[suf_start..].iter().all(|m| m.get().state() == MASK_PLACED));
         }
 
-        let mut cold = isolated_inter();
+        let mut cold = isolated_inter_no_gsub();
         cold.engine_scratch.shaper.ascii_fast_path = false;
         let l_cold = cold.layout_rich(&next, &[], style, 1.0, max_w);
         assert_layout_0ulp(&format!("scale_32k len={target_len}"), &l1, &l_cold, &next, style.size);
@@ -376,7 +430,7 @@ fn scaling_2k_vs_32k_bounded_work_and_warm_mask_preservation() {
 #[test]
 fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention() {
     let style = TextStyle::new(14.0, 400.0);
-    let base = "Incremental editing keeps Weak count zero, recycles buffers, and handles two-pass Taffy. ".repeat(12);
+    let base = CLEAN_GAP.repeat(8);
 
     // 1. Keep::Secret and spec.redacted retain exact 0 B in IncrementalEditCache.
     {
@@ -393,35 +447,51 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
         assert_eq!(ts.incremental_edit.gauge_bytes(), 0);
     }
 
-    // 2. Zero Weak count, BrokenParagraphPool ping-pong, and two-pass MinContent -> Definite(w).
+    // 2. Zero extra Weak count (isolating L1's 1 Weak), BrokenParagraphPool recycling, and
+    //    two-pass MinContent -> Definite(w).
     {
         let mut ts = isolated_inter();
         let l0 = ts.layout_rich(&base, &[], style, 1.0, Some(300.0));
-        assert_eq!(Rc::weak_count(&l0), 0, "IncrementalEditCache must NEVER hold Weak<BrokenParagraph>");
+        let sk0 = ts.layouts.values().next().expect("cached layout").shape();
+        let mut ref_ts = isolated_inter();
+        let mut ref_in = TextInput::plain(&base, &[], style);
+        ref_in.redacted = true; // bypasses IncrementalEditCache while populating the same L1 cache
+        let l_ref = ref_ts.layout_input(&ref_in, 1.0, Some(300.0), Alignment::Start, Keep::Cached);
+        assert_eq!(ref_ts.incremental_edit.slot_count(), 0);
+        assert_eq!(
+            Rc::weak_count(&l0),
+            Rc::weak_count(&l_ref),
+            "IncrementalEditCache must add 0 Weak<BrokenParagraph> handles beyond L1's single Weak",
+        );
         assert!(ts.incremental_edit.gauge_bytes() > 0);
         drop(l0);
         ts.end_commit();
 
         let _ = take_incremental_hits();
         let mut edited = base.clone();
-        edited.insert_str(edited.len() / 2, "Z");
+        edited.insert_str(edited.len() / 2, "m");
+        ts.supersede(sk0);
         // Pass 1: Taffy MinContent probe (Some(0.0)).
-        let _min_l = ts.layout_rich(&edited, &[], style, 1.0, Some(0.0));
+        let min_l = ts.layout_rich(&edited, &[], style, 1.0, Some(0.0));
         // Pass 2: Taffy Definite(w) layout in the SAME commit hits same_commit_diff!
         let def_l = ts.layout_rich(&edited, &[], style, 1.0, Some(300.0));
         let (inc_hits, same_commit_hits) = take_incremental_hits();
         assert_eq!(inc_hits, 1, "Pass 1 must hit Stage-1 incremental");
         assert_eq!(same_commit_hits, 1, "Pass 2 MinContent->Definite must hit Stage-2 incremental");
-        assert_eq!(Rc::weak_count(&def_l), 0);
+        assert_eq!(Rc::weak_count(&def_l), Rc::weak_count(&l_ref));
 
         let mut cold = isolated_inter();
         let cold_l = cold.layout_rich(&edited, &[], style, 1.0, Some(300.0));
         assert_layout_0ulp("mincontent_to_definite", &def_l, &cold_l, &edited, style.size);
 
-        // Release via rest_held_only, release_hidden, and Drop.
-        drop(_min_l);
+        // Supersede + end_commit evicts L1's Weak and recycles the superseded BrokenParagraph into BrokenParagraphPool.
+        drop(min_l);
         drop(def_l);
         ts.end_commit();
+        assert!(
+            ts.layouts.recycled_count() > 0,
+            "superseded BrokenParagraph must recycle into BrokenParagraphPool",
+        );
         ts.rest_held_only();
         assert_eq!(ts.incremental_edit.gauge_bytes(), 0);
         assert_eq!(ts.cached_layout_count(), 0);
@@ -442,7 +512,7 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
     {
         let mut ts = isolated_inter();
         let p0 = "First short paragraph.";
-        let p1 = "Second long wrapped paragraph that edits in the middle via ParagraphLayout splice. ".repeat(14);
+        let p1 = CLEAN_GAP.repeat(8);
         let p2 = "Third trailing paragraph.";
         let doc0 = format!("{p0}\n{p1}\n{p2}");
         let model = 0x8115_8116_0001u64;
@@ -463,7 +533,7 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
 
         let _ = take_incremental_hits();
         let mut p1_edit = p1.clone();
-        p1_edit.insert_str(p1_edit.len() / 2, "!");
+        p1_edit.insert_str(p1_edit.len() / 2, "m");
         let doc1 = format!("{p0}\n{p1_edit}\n{p2}");
         let h1 = fx_hash_bytes(doc1.as_bytes());
         let edit_at = p0.len() + 1 + p1.len() / 2;
@@ -498,7 +568,7 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
 #[test]
 fn changing_text_or_hanging_indent_alongside_edit_never_reuses_stale_positions() {
     let style = TextStyle::new(14.0, 400.0);
-    let base = "Indented wrapped paragraphs must recompute line x-offsets whenever indentation changes alongside an edit. ".repeat(10);
+    let base = CLEAN_GAP.repeat(8);
     let mut ts = isolated_inter();
     let in0 = TextInput {
         text_indent: 18.0,
@@ -510,7 +580,7 @@ fn changing_text_or_hanging_indent_alongside_edit_never_reuses_stale_positions()
 
     // Edit text AND change text_indent + hanging_indent in the same step.
     let mut edited = base.clone();
-    edited.insert_str(edited.len() / 2, "UPDATED ");
+    edited.insert_str(edited.len() / 2, "harbor ");
     let in1 = TextInput {
         text_indent: 4.0,
         hanging_indent: HangingIndent::Points(24.0),
@@ -528,7 +598,7 @@ fn changing_text_or_hanging_indent_alongside_edit_never_reuses_stale_positions()
     // Subsequent edit at the new indentation hits incremental with 0-ULP parity.
     ts.end_commit();
     let mut edited2 = edited.clone();
-    edited2.insert_str(edited2.len() / 2, "!");
+    edited2.insert_str(edited2.len() / 2, "m");
     let in2 = TextInput {
         text_indent: 4.0,
         hanging_indent: HangingIndent::Points(24.0),
@@ -564,4 +634,144 @@ fn run_advance_0ulp_parity_2048_n_to_h_14px_kern_disabled() {
     let mut cold = isolated_inter();
     let l_cold = cold.layout_input(&in1, 1.0, Some(320.0), Alignment::Start, Keep::Cached);
     assert_layout_0ulp("layout_2048_n_to_h_no_kern", &l_inc, &l_cold, &new_text, style.size);
+}
+
+/// Builds a minimal OpenType `GSUB` v1.0 table with default `calt` rule `sub A' b*40 d by Z;`
+/// using Lookup 0 (`SingleSubst` Format 2) and Lookup 1 (`ChainedSequenceContext` Format 3).
+fn build_calt_long_lookahead_gsub(gid_a: u16, gid_z: u16, gid_b: u16, gid_d: u16) -> Vec<u8> {
+    let mut g = Vec::new();
+    let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_be_bytes());
+    let cov1 = |gid: u16| -> [u8; 6] {
+        let mut b = [0u8; 6];
+        b[0..2].copy_from_slice(&1u16.to_be_bytes());
+        b[2..4].copy_from_slice(&1u16.to_be_bytes());
+        b[4..6].copy_from_slice(&gid.to_be_bytes());
+        b
+    };
+
+    // GSUB header (10 bytes): version 1.0, ScriptList=10, FeatureList=36, LookupList=50.
+    push_u16(&mut g, 1);
+    push_u16(&mut g, 0);
+    push_u16(&mut g, 10);
+    push_u16(&mut g, 36);
+    push_u16(&mut g, 50);
+
+    // ScriptList at 10 (26 bytes): DFLT + latn -> Script(14) -> LangSys(18) -> feature [0].
+    push_u16(&mut g, 2);
+    g.extend_from_slice(b"DFLT");
+    push_u16(&mut g, 14);
+    g.extend_from_slice(b"latn");
+    push_u16(&mut g, 14);
+    push_u16(&mut g, 4); // defaultLangSysOffset from Script(14) -> 18
+    push_u16(&mut g, 0); // langSysCount
+    push_u16(&mut g, 0); // lookupOrderOffset
+    push_u16(&mut g, 0xFFFF); // requiredFeatureIndex
+    push_u16(&mut g, 1); // featureIndexCount
+    push_u16(&mut g, 0); // featureIndices[0]
+
+    // FeatureList at 36 (14 bytes): calt -> Feature(8) -> lookup [1].
+    push_u16(&mut g, 1);
+    g.extend_from_slice(b"calt");
+    push_u16(&mut g, 8);
+    push_u16(&mut g, 0); // featureParamsOffset
+    push_u16(&mut g, 1); // lookupIndexCount
+    push_u16(&mut g, 1); // lookupListIndices[0] = ChainContext Lookup 1
+
+    // LookupList at 50: count=2, offsets [6, 28].
+    push_u16(&mut g, 2);
+    push_u16(&mut g, 6);  // Lookup 0 offset (22 bytes)
+    push_u16(&mut g, 28); // Lookup 1 offset
+
+    // Lookup 0: SingleSubst Format 2 (A -> Z), 22 bytes total (8B header + 8B subtable + 6B cov).
+    push_u16(&mut g, 1); // lookupType = SingleSubst
+    push_u16(&mut g, 0); // lookupFlag
+    push_u16(&mut g, 1); // subTableCount
+    push_u16(&mut g, 8); // subtableOffset
+    push_u16(&mut g, 2); // substFormat = 2
+    push_u16(&mut g, 8); // coverageOffset
+    push_u16(&mut g, 1); // glyphCount
+    push_u16(&mut g, gid_z);
+    g.extend_from_slice(&cov1(gid_a));
+
+    // Lookup 1: ChainedSequenceContext Format 3 (`sub A' b*40 d by Z;`).
+    push_u16(&mut g, 6); // lookupType = ChainContext
+    push_u16(&mut g, 0); // lookupFlag
+    push_u16(&mut g, 1); // subTableCount
+    push_u16(&mut g, 8); // subtableOffset
+    let cov_a_off = 98u16; // 2*5 + 1*2 + 41*2 + 4 = 98
+    let cov_b_off = cov_a_off + 6;
+    let cov_d_off = cov_b_off + 6;
+    push_u16(&mut g, 3);  // substFormat = 3
+    push_u16(&mut g, 0);  // backtrackGlyphCount
+    push_u16(&mut g, 1);  // inputGlyphCount
+    push_u16(&mut g, cov_a_off);
+    push_u16(&mut g, 41); // lookaheadGlyphCount (40 'b' + 1 'd')
+    for _ in 0..40 {
+        push_u16(&mut g, cov_b_off);
+    }
+    push_u16(&mut g, cov_d_off);
+    push_u16(&mut g, 1); // seqLookupCount
+    push_u16(&mut g, 0); // sequenceIndex = 0 ('A')
+    push_u16(&mut g, 0); // lookupListIndex = 0 (A -> Z)
+    g.extend_from_slice(&cov1(gid_a));
+    g.extend_from_slice(&cov1(gid_b));
+    g.extend_from_slice(&cov1(gid_d));
+    g
+}
+
+fn make_calt_long_lookahead_system() -> TextSystem {
+    // Sorted unique codepoints -> gids 1..=95 in IBM Plex Mono (all 'A'..'q' have equal advance 600).
+    let cps: Vec<char> = (0x20u32..=0x7Eu32).filter_map(char::from_u32).collect();
+    let base = make_test_font("CaltLongSans", &cps, false);
+    let gid = |b: u8| (b - 0x20 + 1) as u16;
+    let gsub = build_calt_long_lookahead_gsub(gid(b'A'), gid(b'Z'), gid(b'b'), gid(b'd'));
+    let bytes = rebuild_sfnt(&base, &[*b"GPOS", *b"GDEF"], &[(*b"GSUB", gsub)]);
+    let fr = FontRef::from_index(&bytes, 0).expect("valid synthetic calt SFNT");
+    assert!(skrifa::raw::TableProvider::table_data(&fr, skrifa::Tag::new(b"GSUB")).is_some());
+    assert!(!crate::engine::incremental::face_is_window_safe(&bytes, 0), "calt ChainContext font must fail window-safe audit");
+    TextSystem::with_config(
+        FontConfig::new()
+            .with_font(bytes)
+            .bundled_fonts(false)
+            .families("CaltLongSans", "CaltLongSans")
+            .system_fonts(false),
+    )
+}
+
+#[test]
+fn contextual_calt_long_lookahead_never_leaves_stale_glyph_at_index_512() {
+    let style = TextStyle::new(14.0, 400.0);
+    let mut old_text = "q".repeat(512);
+    old_text.push('A');
+    old_text.push_str(&"b".repeat(40));
+    old_text.push('c');
+
+    let mut new_text = old_text.clone();
+    new_text.pop();
+    new_text.push('d');
+
+    let mut ts = make_calt_long_lookahead_system();
+    let l0 = ts.layout_rich(&old_text, &[], style, 1.0, Some(600.0));
+    let before_gid = l0.broken_glyphs[512].id;
+    drop(l0);
+    ts.end_commit();
+
+    let _ = take_incremental_hits();
+    let l1 = ts.layout_rich(&new_text, &[], style, 1.0, Some(600.0));
+    let (hits, _) = take_incremental_hits();
+    assert_eq!(hits, 0, "contextual calt rule touching 'A'+'b' must fail closed to full-run shaping");
+
+    let mut fresh_ts = make_calt_long_lookahead_system();
+    let fresh = fresh_ts.layout_rich(&new_text, &[], style, 1.0, Some(600.0));
+    assert_ne!(
+        fresh.broken_glyphs[512].id,
+        before_gid,
+        "sanity: calt rule sub A' b*40 d by Z must substitute 'A' -> 'Z' when 'c' becomes 'd'",
+    );
+    assert_eq!(
+        l1.broken_glyphs[512].id,
+        fresh.broken_glyphs[512].id,
+        "broken_glyphs[512].id must not remain stale after distant c->d edit",
+    );
+    assert_layout_0ulp("calt_long_lookahead", &l1, &fresh, &new_text, style.size);
 }

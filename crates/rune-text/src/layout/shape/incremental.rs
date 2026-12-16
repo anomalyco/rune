@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::engine::breaker::splice::{
     IncrementalBreakDiff, rebreak_incremental_from, scan_broken_top2,
 };
-use crate::engine::incremental::{IncrementalShapeParams, scan_text_flags};
+use crate::engine::incremental::{IncrementalShapeParams, VerifiedFace, face_is_window_safe, scan_text_flags};
 use crate::engine::{
     Alignment, AnalysisMode, BaseDirection, BreakParams as EngineBreakParams, BrokenParagraph,
     FamilyStack, Feature, LineHeight, SpanInput, Variation, VerticalAlign,
@@ -218,7 +218,7 @@ struct SameCommitDiff {
 struct IncrementalSlot {
     config: IncrementalConfigKey,
     default_span: OwnedDefaultSpan,
-    verified_default_faces: Vec<(u64, u32)>,
+    verified_default_faces: Vec<VerifiedFace>,
     shape_key: u64,
     last_key: u64,
     layout_id: LayoutId,
@@ -238,7 +238,7 @@ impl IncrementalSlot {
             + self.text.capacity()
             + self.config.heap_bytes()
             + self.default_span.heap_bytes()
-            + self.verified_default_faces.capacity() * std::mem::size_of::<(u64, u32)>()
+            + self.verified_default_faces.capacity() * std::mem::size_of::<VerifiedFace>()
     }
 }
 
@@ -270,16 +270,17 @@ impl IncrementalEditCache {
     pub(crate) fn slot_count(&self) -> usize { self.slots.iter().flatten().count() }
 }
 
-fn collect_verified_default_faces(bp: &BrokenParagraph, default_style_idx: u32) -> Vec<(u64, u32)> {
-    let mut faces = Vec::new();
+fn collect_verified_default_faces(bp: &BrokenParagraph, default_style_idx: u32) -> Vec<VerifiedFace> {
+    let mut faces: Vec<VerifiedFace> = Vec::new();
     for (ri, run) in bp.shaped.runs.iter().enumerate() {
         if bp.shaped.run_style_indices.get(ri).copied().unwrap_or(0) != default_style_idx {
             continue;
         }
         let f = &bp.shaped.faces[run.face_id as usize];
-        let key = (f.blob.id(), f.index);
-        if !faces.contains(&key) {
-            faces.push(key);
+        let (blob_id, face_index) = (f.blob.id(), f.index);
+        if !faces.iter().any(|vf| vf.blob_id == blob_id && vf.face_index == face_index) {
+            let window_safe = face_is_window_safe(f.blob.data(), face_index);
+            faces.push(VerifiedFace { blob_id, face_index, window_safe });
         }
     }
     faces
@@ -421,7 +422,7 @@ impl TextSystem {
         let verified_default_faces = collect_verified_default_faces(layout, default_span.default_style_index);
         if verified_default_faces.is_empty() { return; }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-        if verified_default_faces.iter().any(|&(id, _)| crate::fonts::platform_face::is_blob(id)) { return; }
+        if verified_default_faces.iter().any(|vf| crate::fonts::platform_face::is_blob(vf.blob_id)) { return; }
 
         let config = IncrementalConfigKey::build(
             self.shaped_epoch, self.family_features_hash, spec, scale, base,

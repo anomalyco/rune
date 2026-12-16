@@ -11,6 +11,47 @@ use crate::fonts::locale::{FontStyle, FontWeight, GenericFamily};
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 
+/// Clean ASCII prose containing zero contextual/ligature pairs under bundled `Inter-Regular`.
+const CLEAN_GAP: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift \
+    under a steady coastal breeze. Pebble willow ember tide along the breakwater ";
+
+fn strip_sfnt_tables(base: &[u8], drop_tags: &[[u8; 4]]) -> Vec<u8> {
+    let num = u16::from_be_bytes([base[4], base[5]]) as usize;
+    let mut tables: Vec<([u8; 4], &[u8])> = Vec::with_capacity(num);
+    for rec in base[12..12 + num * 16].as_chunks::<16>().0 {
+        let tag: [u8; 4] = rec[0..4].try_into().unwrap();
+        if drop_tags.contains(&tag) { continue; }
+        let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
+        tables.push((tag, &base[off..off + len]));
+    }
+    tables.sort_by_key(|(tag, _)| *tag);
+    let count = tables.len() as u16;
+    let mut entry_sel = 0u16;
+    while (1u16 << (entry_sel + 1)) <= count { entry_sel += 1; }
+    let search_range = (1u16 << entry_sel) * 16;
+    let range_shift = count * 16 - search_range;
+    let mut out = Vec::new();
+    out.extend_from_slice(&base[0..4]);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_sel.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) { out.push(0); }
+    }
+    out
+}
+
 struct XorShift64(u64);
 impl XorShift64 {
     fn next(&mut self) -> u64 {
@@ -26,7 +67,20 @@ impl XorShift64 {
     }
 }
 
+/// Non-contextual font collection (`Inter` with `GSUB` stripped, preserving full `GPOS` kerning
+/// and multi-script coverage) for testing arbitrary HarfRust windowed shaping.
 fn make_collection() -> (FontCollection, FamilyStack) {
+    let mut fonts = FontCollection::new();
+    fonts.register_fonts(FontBlob::from_vec(strip_sfnt_tables(INTER, &[*b"GSUB"])), None);
+    let mut sans = FamilyStack::new();
+    if let Some(id) = fonts.family_id("Inter") {
+        fonts.set_generic_families(GenericFamily::SansSerif, [id]);
+        sans.push(id);
+    }
+    (fonts, sans)
+}
+
+fn make_contextual_inter() -> (FontCollection, FamilyStack) {
     let mut fonts = FontCollection::new();
     fonts.register_fonts(FontBlob::from_static(INTER), None);
     let mut sans = FamilyStack::new();
@@ -257,7 +311,7 @@ fn stage1_fail_closed_on_brackets_newlines_controls_and_unseen_face() {
         whole_text_is_plain_ascii: true,
         has_bidi: false,
         has_brackets_or_explicit: false,
-        verified_faces: Some(&[(0xDEAD_BEEF, 99)]),
+        verified_faces: Some(&[VerifiedFace { blob_id: 0xDEAD_BEEF, face_index: 99, window_safe: true }]),
     };
     assert!(scratch.try_shape_incremental(&fonts, &params).is_none(), "unseen face must abort");
 }
@@ -380,4 +434,54 @@ fn stage1_run_advance_0ulp_parity_on_2048_n_to_h_no_kern_14px() {
         );
         assert_shaped_eq_0ulp(&format!("2048_n_to_h ascii_fast={ascii_fast}"), &out.shaped, &cold);
     }
+}
+
+#[test]
+fn stage1_contextual_face_audit_certifies_clean_ascii_and_rejects_harfrust_window() {
+    assert!(!face_is_window_safe(INTER, 0), "bundled Inter carries contextual GSUB lookups");
+    let stripped = strip_sfnt_tables(INTER, &[*b"GSUB"]);
+    assert!(face_is_window_safe(&stripped, 0), "GSUB-stripped Inter with GPOS PairPos only is window-safe");
+    assert!(!face_is_window_safe(&[], 0), "unparseable font must fail closed");
+
+    let (fonts, sans) = make_contextual_inter();
+    let span = default_span(&sans, 14.0);
+    let old_text = CLEAN_GAP.repeat(12);
+    let mid = old_text.len() / 2;
+    let mut new_text = old_text.clone();
+    new_text.insert_str(mid, "m");
+
+    // With AsciiShapeTable enabled, clean ASCII prose under contextual Inter is certified & hits.
+    let mut fast_sc = EngineScratch::new();
+    let old_fast = fast_sc.shape_paragraph(
+        &old_text, &span, &[], &[], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &fonts,
+    );
+    let params = IncrementalShapeParams {
+        old_shaped: &old_fast,
+        old_text: &old_text,
+        new_text: &new_text,
+        edit_start: mid,
+        old_edit_end: mid,
+        new_edit_end: mid + 1,
+        default_span: &span,
+        default_style_idx: 0,
+        base_direction: BaseDirection::Ltr,
+        mode: AnalysisMode::default(),
+        line_break: LineBreakConfig::default(),
+        whole_text_is_plain_ascii: true,
+        has_bidi: false,
+        has_brackets_or_explicit: false,
+        verified_faces: None,
+    };
+    let out = fast_sc.try_shape_incremental(&fonts, &params).expect("clean ASCII on Inter must hit via AsciiShapeTable");
+    let cold = shape_cold(&fonts, &span, &new_text, BaseDirection::Ltr, false);
+    assert_shaped_eq_0ulp("contextual_inter_clean_ascii", &out.shaped, &cold);
+
+    // With AsciiShapeTable disabled (forced HarfRust), contextual Inter MUST fail closed!
+    let mut harf_sc = EngineScratch::new();
+    harf_sc.shaper.ascii_fast_path = false;
+    assert!(
+        harf_sc.try_shape_incremental(&fonts, &params).is_none(),
+        "contextual face without AsciiShapeTable certification must fail closed to full-run shaping",
+    );
 }

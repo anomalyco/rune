@@ -19,9 +19,12 @@ use super::unicode::{
 };
 use super::{AnalysisMode, BaseDirection, BidiLevel};
 
+mod audit;
 mod splice;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use audit::{VerifiedFace, face_is_window_safe};
 
 const CORE_PAD: usize = 32;
 const OUTER_PADS: [usize; 2] = [96, 384];
@@ -61,7 +64,7 @@ pub(crate) struct IncrementalShapeParams<'a> {
     pub(crate) whole_text_is_plain_ascii: bool,
     pub(crate) has_bidi: bool,
     pub(crate) has_brackets_or_explicit: bool,
-    pub(crate) verified_faces: Option<&'a [(u64, u32)]>,
+    pub(crate) verified_faces: Option<&'a [VerifiedFace]>,
 }
 
 /// Returns whether `ch` is an explicit UAX #9 directional embedding/override/isolate control.
@@ -203,6 +206,49 @@ pub(crate) fn try_shape_incremental(
         return None;
     }
 
+    // Fail-closed contextual-font gate: if any default face has AAT state-machine tables
+    // (`morx`/`mort`/state-machine `kern`) or contextual/cursive `GSUB`/`GPOS` lookups, only allow
+    // windowed shaping when `AsciiShapeTable` certifies BOTH the full old text and full new text
+    // as 100% clean plain ASCII (so zero contextual rule can reach across the window boundary).
+    let mut any_contextual_face = false;
+    for (ri, run) in old.runs.iter().enumerate() {
+        if old.run_style_indices.get(ri).copied().unwrap_or(0) != p.default_style_idx {
+            continue;
+        }
+        let face = &old.faces[run.face_id as usize];
+        let safe = match p.verified_faces {
+            Some(vf) => vf
+                .iter()
+                .find(|f| f.blob_id == face.blob.id() && f.face_index == face.index)
+                .is_some_and(|f| f.window_safe),
+            None => face_is_window_safe(face.blob.data(), face.index),
+        };
+        if !safe {
+            any_contextual_face = true;
+            break;
+        }
+    }
+    let require_ascii_table = if any_contextual_face {
+        if !p.whole_text_is_plain_ascii || p.has_bidi || old.base_level.is_rtl() || old.faces.len() != 1 || old.runs.len() != 1 {
+            return None;
+        }
+        let face = &old.faces[0];
+        if !shaper.ascii_table_certifies_texts(
+            face.blob.id(),
+            face.blob.data(),
+            face.index,
+            &face.synthesis,
+            p.default_span,
+            p.old_text,
+            p.new_text,
+        ) {
+            return None;
+        }
+        true
+    } else {
+        false
+    };
+
     let data = UnicodeData::new();
     let byte_delta = p.new_text.len() as isize - p.old_text.len() as isize;
     let effective_base = resolve_effective_base_direction(p, &data)?;
@@ -262,6 +308,7 @@ pub(crate) fn try_shape_incremental(
             p.default_span,
             collection,
             p.verified_faces,
+            require_ascii_table,
             &mut win_builder,
         ) {
             return None;
