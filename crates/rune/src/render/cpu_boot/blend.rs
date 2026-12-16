@@ -22,12 +22,14 @@ const MAGIC: f32 = 12_582_912.0;
 /// A float in 0..=255 to the byte the GPU stores.
 #[inline]
 pub(super) fn q(v: f32) -> u8 {
+    if v.is_nan() { return 0; }
     (v.clamp(0.0, 255.0) + MAGIC).to_bits() as u8
 }
 
 /// `v` (0..=1) in the target's 8-bit steps, as a float in 0..=255.
 #[inline]
 pub(super) fn steps(v: f32) -> f32 {
+    if v.is_nan() { return 0.0; }
     ((v * 255.0).clamp(0.0, 255.0) + MAGIC) - MAGIC
 }
 

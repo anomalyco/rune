@@ -5,7 +5,7 @@ use super::super::blend;
 use super::super::cache;
 use super::super::shade::Clip;
 use super::segments::{centres, row_segments};
-use super::{Painter, Scratch, TILE_PX, f16x4, hole_alpha};
+use super::{Painter, Scratch, TILE_PX, f16x4, hole_alpha, sanitize_layer_rgba, unit_opacity};
 use crate::render::Instance;
 
 impl Painter<'_, '_> {
@@ -33,7 +33,8 @@ impl Painter<'_, '_> {
         let mode = l.blend_mode;
         let begin = &self.scene.instances[l.begin as usize];
         let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
-        let opacity = begin.fill[3];
+        let opacity = unit_opacity(begin.fill[3]);
+        if opacity <= 0.0 && mode.preserves_transparent_source() { return; }
         let segs = self.segments(r, None, &clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
@@ -74,12 +75,12 @@ impl Painter<'_, '_> {
                 let skip_zero = eff_mode.preserves_transparent_source();
                 for (d, s) in parent.px[at..at + n].iter_mut().zip(&inner[0].px[at..at + n]) {
                     if skip_zero && *s == [0.0; 4] { continue; }
-                    let c = if row_opacity == 1.0 { *s } else { s.map(|v| v * row_opacity) };
+                    let c = sanitize_layer_rgba(if row_opacity == 1.0 { *s } else { s.map(|v| v * row_opacity) });
                     // Opaque over anything is itself (a texel is already in half precision).
                     if eff_mode.is_normal() && c[3] == 1.0 && row_opacity == 1.0 { *d = c; continue; }
                     if skip_zero && c == [0.0; 4] { continue; }
                     let c = f16x4(c);
-                    *d = f16x4(eff_mode.blend_premul_f32(c, *d));
+                    *d = f16x4(sanitize_layer_rgba(eff_mode.blend_premul_f32(c, *d)));
                 }
             }
             let skip_zero_px = mode.preserves_transparent_source();
@@ -115,7 +116,7 @@ impl Painter<'_, '_> {
         let [rx0, ry0, rw, rh] = begin.rect;
         if rw <= 0.0 || rh <= 0.0 || entry.width == 0 || entry.height == 0 { return; }
         let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
-        let opacity = begin.fill[3].clamp(0.0, 1.0);
+        let opacity = unit_opacity(begin.fill[3]);
         if opacity <= 0.0 { return; }
         let src_w = entry.width as usize;
         let src_h = entry.height as usize;
@@ -221,7 +222,7 @@ impl Painter<'_, '_> {
         let l = self.bins.layers[plan];
         let begin = &self.scene.instances[l.begin as usize];
         let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
-        let opacity = begin.fill[3].clamp(0.0, 1.0);
+        let opacity = unit_opacity(begin.fill[3]);
         if opacity <= 0.0 { return; }
         let mode = l.blend_mode;
         let skip_zero = mode.preserves_transparent_source();

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::render::variant::LCD_MEAN_EPSILON;
 
-use super::super::raster::{LCD_MEAN_ENTRIES, f16x4};
+use super::super::raster::{LCD_MEAN_ENTRIES, f16x4, sanitize_layer_rgba};
 use super::{Src, opaque, q, steps};
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
@@ -104,7 +104,8 @@ pub(super) fn gather_lcd<const N: usize>(
         }
         drawn += 1;
         let mean = lcd_mean[sum];
-        if mean < LCD_MEAN_EPSILON {
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+        if !(mean >= LCD_MEAN_EPSILON) {
             continue;
         }
         active = true;
@@ -119,7 +120,7 @@ pub(super) fn gather_lcd<const N: usize>(
 /// Bit-exact scalar reference implementations used as tails, fallbacks on non-SIMD targets, and
 /// the pixel-for-pixel oracle verified by `lanes_tests`.
 pub(super) mod scalar {
-    use super::{LCD_MEAN_ENTRIES, LCD_MEAN_EPSILON, Src, f16x4, opaque, q, steps};
+    use super::{LCD_MEAN_ENTRIES, LCD_MEAN_EPSILON, Src, f16x4, opaque, q, sanitize_layer_rgba, steps};
 
     #[inline]
     pub(in super::super) fn over_px(p: &mut [u8], s: &Src) {
@@ -244,15 +245,19 @@ pub(super) mod scalar {
         additive: bool,
     ) -> u64 {
         let mut drawn = 0u64;
+        let fill_finite = fill.iter().all(|v| v.is_finite());
         for (d, &v) in dst.iter_mut().zip(mask) {
             if v == 0 {
                 continue;
             }
             drawn += 1;
             let cov = lut[v as usize];
-            let c = f16x4([fill[0] * cov, fill[1] * cov, fill[2] * cov, fill[3] * cov]);
+            if !fill_finite || !cov.is_finite() {
+                continue;
+            }
+            let c = f16x4(sanitize_layer_rgba([fill[0] * cov, fill[1] * cov, fill[2] * cov, fill[3] * cov]));
             let k = if additive { 1.0 } else { 1.0 - c[3] };
-            *d = f16x4([c[0] + d[0] * k, c[1] + d[1] * k, c[2] + d[2] * k, c[3] + d[3] * k]);
+            *d = f16x4(sanitize_layer_rgba([c[0] + d[0] * k, c[1] + d[1] * k, c[2] + d[2] * k, c[3] + d[3] * k]));
         }
         drawn
     }
@@ -272,7 +277,8 @@ pub(super) mod scalar {
             }
             drawn += 1;
             let mean = lcd_mean[c3[0] as usize + c3[1] as usize + c3[2] as usize];
-            if mean < LCD_MEAN_EPSILON {
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            if !(mean >= LCD_MEAN_EPSILON) {
                 continue;
             }
             let kc = [channel[c3[0] as usize], channel[c3[1] as usize], channel[c3[2] as usize]];
@@ -498,7 +504,11 @@ pub(super) fn over_mask_layer_row(
 ) -> u64 {
     let n = dst.len().min(mask.len());
     #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
-    if n >= 2 && has_avx2_f16c() {
+    if n >= 2
+        && has_avx2_f16c()
+        && fill.iter().all(|v| v.is_finite() && v.abs() <= super::super::raster::F16_MAX)
+        && lut[1..].iter().all(|v| v.is_finite() && v.abs() <= 1.0)
+    {
         // SAFETY: AVX2 + F16C are verified by `has_avx2_f16c()` and both slices cover `n` pixels.
         #[allow(unsafe_code)]
         return unsafe {
