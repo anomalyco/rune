@@ -262,4 +262,28 @@ fn win32_shadow_insets_clamp_uniformly_across_both_axes_near_max_texture_dim() {
         resolve_popup_geometry_with_shadow(&full_width, (100, 100), work, 1.0, 512, 16.0);
     assert_eq!(zero_bleed, 0.0);
     assert_eq!(zeroed.physical_rect, base_full.physical_rect);
+
+    // At 1.5x fractional DPI, an unclamped 1.0 pt bleed rounds to 2 physical px per side;
+    // effective_bleed MUST report the exact physical-matched logical inset (2.0 / 1.5 pt).
+    let frac_card = PopupPlacement::below(anchor, (200.0, 100.0), 6.0);
+    let frac_base = resolve_popup_geometry(&frac_card, (100, 100), work, 1.5, 8192);
+    let (frac_res, frac_bleed) =
+        resolve_popup_geometry_with_shadow(&frac_card, (100, 100), work, 1.5, 8192, 1.0);
+    assert_eq!(frac_bleed, 2.0 / 1.5);
+    assert_eq!(
+        frac_res.physical_rect,
+        PhysicalRect::new(
+            frac_base.physical_rect.x - 2,
+            frac_base.physical_rect.y - 2,
+            frac_base.physical_rect.width + 4,
+            frac_base.physical_rect.height + 4,
+        )
+    );
+    assert_eq!(
+        (
+            ((frac_res.logical_rect.width() + frac_bleed * 2.0) * 1.5).round() as u32,
+            ((frac_res.logical_rect.height() + frac_bleed * 2.0) * 1.5).round() as u32,
+        ),
+        (frac_res.physical_rect.width, frac_res.physical_rect.height)
+    );
 }

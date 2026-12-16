@@ -130,9 +130,10 @@ pub(crate) fn effective_shadow_insets(requested: f32, translucent: bool) -> f32 
 
 /// Converts logical `effective_bleed` into physical shadow-margin pixels at `scale_factor`.
 pub(crate) fn shadow_bleed_px(effective_bleed: f32, scale_factor: f32) -> u32 {
-    if effective_bleed > 0.0 {
+    let bleed = sanitize_shadow_insets(effective_bleed);
+    if bleed > 0.0 {
         let scale = sanitize_scale_factor(scale_factor);
-        (effective_bleed * scale).round().max(0.0) as u32
+        (bleed * scale).round().max(0.0) as u32
     } else {
         0
     }
@@ -163,8 +164,6 @@ pub(crate) fn uniform_shadow_bleed(
     let pad_px = requested_px.min(max_pad_x).min(max_pad_y);
     if pad_px == 0 {
         (0, 0.0)
-    } else if pad_px == requested_px {
-        (pad_px, sanitize_shadow_insets(requested_bleed))
     } else {
         (pad_px, pad_px as f32 / scale)
     }
