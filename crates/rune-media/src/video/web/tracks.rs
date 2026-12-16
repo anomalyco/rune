@@ -224,8 +224,8 @@ pub(super) fn exit_pip_if_active(video: &web_sys::HtmlVideoElement) {
 /// trigger unhandled promise rejection warnings.
 fn swallow_promise(val: JsValue) {
     let Ok(promise) = val.dyn_into::<js_sys::Promise>() else { return };
-    wasm_bindgen_futures::spawn_local(async move {
-        match wasm_bindgen_futures::JsFuture::from(promise).await {
+    rune_core::web_promise::spawn_local(async move {
+        match rune_core::web_promise::JsFuture::from(promise).await {
             Ok(_) | Err(_) => {}
         }
     });

@@ -271,8 +271,8 @@ impl WebElement {
         let Ok(promise) = self.media.play() else { return };
         let weak = Arc::downgrade(shared);
         let current_gen = Rc::clone(&self.play_gen);
-        wasm_bindgen_futures::spawn_local(async move {
-            let Err(err) = wasm_bindgen_futures::JsFuture::from(promise).await else { return };
+        rune_core::web_promise::spawn_local(async move {
+            let Err(err) = rune_core::web_promise::JsFuture::from(promise).await else { return };
             if current_gen.get() != play_id {
                 return;
             }
