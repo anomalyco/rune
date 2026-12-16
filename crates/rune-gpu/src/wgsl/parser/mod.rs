@@ -152,10 +152,27 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Semi, "';'")?;
                 continue;
             }
-            if self.eat_kw("requires") || self.eat_kw("diagnostic") {
-                while !self.at(TokenKind::Semi) && !self.at(TokenKind::Eof) {
-                    self.bump();
+            if self.eat_kw("requires") {
+                self.expect_ident()?;
+                while self.eat(TokenKind::Comma) {
+                    if self.at(TokenKind::Semi) {
+                        break;
+                    }
+                    self.expect_ident()?;
                 }
+                self.expect(TokenKind::Semi, "';'")?;
+                continue;
+            }
+            if self.eat_kw("diagnostic") {
+                self.expect(TokenKind::LParen, "'('")?;
+                self.expect_ident()?;
+                self.expect(TokenKind::Comma, "','")?;
+                self.expect_ident()?;
+                if self.eat(TokenKind::Dot) {
+                    self.expect_ident()?;
+                }
+                self.eat(TokenKind::Comma);
+                self.expect(TokenKind::RParen, "')'")?;
                 self.expect(TokenKind::Semi, "';'")?;
                 continue;
             }
@@ -374,7 +391,6 @@ impl<'a> Parser<'a> {
                     && self.peek(1).text == "if";
                 stmts.push(self.parse_stmt()?);
                 if is_break_if {
-                    while self.eat(TokenKind::Semi) {}
                     if !self.at(TokenKind::RBrace) {
                         return Err(WgslError::at(
                             self.cur().span,

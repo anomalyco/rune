@@ -49,12 +49,49 @@ fn deep_left_binary_member_and_index_chains_fail_cleanly_without_stack_overflow(
     let err = parse_module(&deep_index).expect_err("5,000-deep index chain must fail cleanly");
     assert!(err.message.contains("nesting depth"), "unexpected error: {err}");
 
+    let mut mixed_member_add = String::from("fn f() { let x = v");
+    for _ in 0..100 {
+        mixed_member_add.push_str(".x");
+    }
+    for _ in 0..100 {
+        mixed_member_add.push_str(" + 1");
+    }
+    mixed_member_add.push_str("; }");
+    let err = parse_module(&mixed_member_add)
+        .expect_err("mixed 100-member + 100-binary chain must fail cleanly");
+    assert!(err.message.contains("nesting depth"), "unexpected error: {err}");
+
+    let mut mixed_paren_call = String::from("fn f() { let x = (g(v");
+    for _ in 0..100 {
+        mixed_paren_call.push_str(".x");
+    }
+    mixed_paren_call.push_str("))");
+    for _ in 0..100 {
+        mixed_paren_call.push_str(" + 1");
+    }
+    mixed_paren_call.push_str("; }");
+    let err = parse_module(&mixed_paren_call)
+        .expect_err("parenthesized call subtree height must compose with outer binary chain");
+    assert!(err.message.contains("nesting depth"), "unexpected error: {err}");
+
     let mut moderate_sum = String::from("fn f() { let x = 1");
     for _ in 1..64 {
         moderate_sum.push_str(" + 1");
     }
     moderate_sum.push_str("; }");
     parse_module(&moderate_sum).expect("64-term sum must stay within MAX_PARSE_DEPTH");
+
+    let mut wide_sum = String::from("fn f() { let x = (1");
+    for _ in 1..100 {
+        wide_sum.push_str(" + 1");
+    }
+    wide_sum.push_str(") + (1");
+    for _ in 1..100 {
+        wide_sum.push_str(" + 1");
+    }
+    wide_sum.push_str("); }");
+    parse_module(&wide_sum)
+        .expect("two independent 100-term sums have height 101 and must stay within MAX_PARSE_DEPTH");
 }
 
 #[test]
@@ -239,11 +276,11 @@ fn integer_and_float_literal_overflows_are_rejected_at_parse_time() {
 fn break_if_local_var_address_space_and_const_assert_enforce_wgsl_grammar() {
     for valid in [
         "fn f() { var i = 0u; loop { continuing { i++; break if i >= 4u; } } }",
-        "fn f() { loop { continuing { break if true; ; } } }",
+        "fn f() { loop { continuing { ; break if true; } } }",
         "fn f() { loop { continuing { loop { break; continuing { break if true; } } break if true; } } }",
         "fn f() { loop { continuing { if (true) { break; } break if true; } } }",
         "fn f() { var x: i32; var<function> y: i32 = 1; var<function> z = 2u; }",
-        "requires readonly_and_readwrite_storage_textures; diagnostic(off, derivative_uniformity); const_assert 1 < 2; const_assert(true);",
+        "requires readonly_and_readwrite_storage_textures; requires a, b,; diagnostic(off, derivative_uniformity); diagnostic(warning, chromium.unreachable_code,); const_assert 1 < 2; const_assert(true);",
         "fn f() { const_assert 1 + 1 == 2; }",
     ] {
         parse_module(valid).unwrap_or_else(|e| panic!("valid WGSL rejected: `{valid}`: {e}"));
@@ -254,6 +291,8 @@ fn break_if_local_var_address_space_and_const_assert_enforce_wgsl_grammar() {
         "fn f() { loop { break if true; } }",
         "fn f() { for (var i = 0; i < 4; i++) { break if true; } }",
         "fn f() { while (true) { break if true; } }",
+        "fn f() { loop { continuing { break if true;; } } }",
+        "fn f() { loop { continuing { break if true; ; } } }",
         "fn f() { loop { continuing { break if true; var x = 1; } } }",
         "fn f() { loop { continuing { break if true; break if false; } } }",
         "fn f() { loop { continuing { if (true) { break if false; } } } }",
@@ -277,8 +316,19 @@ fn break_if_local_var_address_space_and_const_assert_enforce_wgsl_grammar() {
         "const_assert ;",
         "const_assert 1 + ;",
         "const_assert 1 2;",
+        "requires;",
+        "requires a b;",
         "requires readonly_and_readwrite_storage_textures",
+        "requires foo fn f() {}",
+        "requires foo const X = 1;",
+        "diagnostic();",
+        "diagnostic(off);",
+        "diagnostic(off,);",
+        "diagnostic(off, a.);",
+        "diagnostic(off, a.b.c);",
         "diagnostic(off, derivative_uniformity)",
+        "diagnostic(off, derivative_uniformity) fn f() {}",
+        "diagnostic(off, derivative_uniformity) const X = 1;",
         "fn f() { const_assert true }",
         "fn f() { const_assert ; }",
         "fn f() { const_assert 1 + ; }",

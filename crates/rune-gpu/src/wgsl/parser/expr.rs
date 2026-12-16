@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::Parser;
+use super::{MAX_PARSE_DEPTH, Parser};
 use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::check::parse_mat_dims;
@@ -38,36 +38,41 @@ fn bin_op_prec(kind: TokenKind, pending_gt: u8) -> Option<(BinOp, u8)> {
 }
 
 impl<'a> Parser<'a> {
+    fn check_expr_height(&self, height: u32) -> Result<(), WgslError> {
+        if self.depth.saturating_add(height) > MAX_PARSE_DEPTH {
+            return Err(WgslError::at(
+                self.cur().span,
+                format!("maximum WGSL nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn parse_expr(&mut self) -> Result<Expr, WgslError> {
-        self.parse_prec(1)
+        Ok(self.parse_prec(1)?.0)
     }
 
     pub(super) fn parse_additive(&mut self) -> Result<Expr, WgslError> {
-        self.parse_prec(9)
+        Ok(self.parse_prec(9)?.0)
     }
 
-    fn parse_prec(&mut self, min_prec: u8) -> Result<Expr, WgslError> {
-        let mut entered = 0u32;
-        let res = (|| {
-            let mut lhs = self.parse_unary()?;
-            while let Some((op, prec)) = bin_op_prec(self.cur().kind, self.pending_gt) {
-                if prec < min_prec {
-                    break;
-                }
-                self.enter_depth()?;
-                entered += 1;
-                self.bump();
-                let rhs = self.parse_prec(prec + 1)?;
-                lhs = Expr::Binary { op, left: Box::new(lhs), right: Box::new(rhs) };
+    fn parse_prec(&mut self, min_prec: u8) -> Result<(Expr, u32), WgslError> {
+        let (mut lhs, mut lhs_h) = self.parse_unary()?;
+        while let Some((op, prec)) = bin_op_prec(self.cur().kind, self.pending_gt) {
+            if prec < min_prec {
+                break;
             }
-            Ok(lhs)
-        })();
-        for _ in 0..entered {
-            self.exit_depth();
+            self.check_expr_height(lhs_h.saturating_add(1))?;
+            self.bump();
+            let (rhs, rhs_h) = self.parse_prec(prec + 1)?;
+            lhs_h = lhs_h.max(rhs_h).saturating_add(1);
+            self.check_expr_height(lhs_h)?;
+            lhs = Expr::Binary { op, left: Box::new(lhs), right: Box::new(rhs) };
         }
-        res
+        Ok((lhs, lhs_h))
     }
-    fn parse_unary(&mut self) -> Result<Expr, WgslError> {
+
+    fn parse_unary(&mut self) -> Result<(Expr, u32), WgslError> {
         let op = match self.cur().kind {
             TokenKind::Minus => Some(UnOp::Neg),
             TokenKind::Bang => Some(UnOp::Not),
@@ -81,7 +86,10 @@ impl<'a> Parser<'a> {
             self.bump();
             let res = self.parse_unary();
             self.exit_depth();
-            return Ok(Expr::Unary { op, expr: Box::new(res?) });
+            let (expr, height) = res?;
+            let height = height.saturating_add(1);
+            self.check_expr_height(height)?;
+            return Ok((Expr::Unary { op, expr: Box::new(expr) }, height));
         }
         self.parse_postfix()
     }
@@ -151,39 +159,39 @@ impl<'a> Parser<'a> {
         false
     }
 
-    fn parse_postfix(&mut self) -> Result<Expr, WgslError> {
-        let mut entered = 0u32;
-        let res = (|| {
-            let mut expr = self.parse_primary()?;
-            loop {
-                if self.eat(TokenKind::Dot) {
-                    self.enter_depth()?;
-                    entered += 1;
-                    let (field, _) = self.expect_ident()?;
-                    expr = Expr::Member { base: Box::new(expr), field };
-                } else if self.eat(TokenKind::LBracket) {
-                    self.enter_depth()?;
-                    entered += 1;
-                    let index = self.parse_expr()?;
+    fn parse_postfix(&mut self) -> Result<(Expr, u32), WgslError> {
+        let (mut expr, mut height) = self.parse_primary()?;
+        loop {
+            if self.eat(TokenKind::Dot) {
+                height = height.saturating_add(1);
+                self.check_expr_height(height)?;
+                let (field, _) = self.expect_ident()?;
+                expr = Expr::Member { base: Box::new(expr), field };
+            } else if self.eat(TokenKind::LBracket) {
+                self.check_expr_height(height.saturating_add(1))?;
+                self.enter_depth()?;
+                let idx_res = (|| {
+                    let index = self.parse_prec(1)?;
                     self.expect(TokenKind::RBracket, "']'")?;
-                    expr = Expr::Index { base: Box::new(expr), index: Box::new(index) };
-                } else {
-                    break;
-                }
+                    Ok(index)
+                })();
+                self.exit_depth();
+                let (index, idx_h) = idx_res?;
+                height = height.max(idx_h).saturating_add(1);
+                self.check_expr_height(height)?;
+                expr = Expr::Index { base: Box::new(expr), index: Box::new(index) };
+            } else {
+                break;
             }
-            Ok(expr)
-        })();
-        for _ in 0..entered {
-            self.exit_depth();
         }
-        res
+        Ok((expr, height))
     }
 
-    fn parse_primary(&mut self) -> Result<Expr, WgslError> {
+    fn parse_primary(&mut self) -> Result<(Expr, u32), WgslError> {
         if self.eat(TokenKind::LParen) {
             self.enter_depth()?;
             let res = (|| {
-                let inner = self.parse_expr()?;
+                let inner = self.parse_prec(1)?;
                 self.expect(TokenKind::RParen, "')'")?;
                 Ok(inner)
             })();
@@ -194,20 +202,20 @@ impl<'a> Parser<'a> {
         match tok.kind {
             TokenKind::IntLit => {
                 self.bump();
-                Ok(Expr::Lit(parse_int_lit(tok.text, tok.span)?))
+                Ok((Expr::Lit(parse_int_lit(tok.text, tok.span)?), 1))
             }
             TokenKind::FloatLit => {
                 self.bump();
-                Ok(Expr::Lit(parse_float_lit(tok.text, tok.span)?))
+                Ok((Expr::Lit(parse_float_lit(tok.text, tok.span)?), 1))
             }
             TokenKind::Ident => {
                 if tok.text == "true" {
                     self.bump();
-                    return Ok(Expr::Lit(Literal::Bool(true)));
+                    return Ok((Expr::Lit(Literal::Bool(true)), 1));
                 }
                 if tok.text == "false" {
                     self.bump();
-                    return Ok(Expr::Lit(Literal::Bool(false)));
+                    return Ok((Expr::Lit(Literal::Bool(false)), 1));
                 }
                 self.bump();
                 let name = tok.text.to_owned();
@@ -224,19 +232,25 @@ impl<'a> Parser<'a> {
                     self.enter_depth()?;
                     let res = (|| {
                         let mut args = Vec::new();
+                        let mut max_arg_h = 0u32;
                         while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
-                            args.push(self.parse_expr()?);
+                            let (arg, arg_h) = self.parse_prec(1)?;
+                            max_arg_h = max_arg_h.max(arg_h);
+                            args.push(arg);
                             if !self.eat(TokenKind::Comma) {
                                 break;
                             }
                         }
                         self.expect(TokenKind::RParen, "')'")?;
-                        Ok(Expr::Call { callee: name, template_args, args })
+                        Ok((Expr::Call { callee: name, template_args, args }, max_arg_h))
                     })();
                     self.exit_depth();
-                    res
+                    let (call, max_arg_h) = res?;
+                    let height = max_arg_h.saturating_add(1);
+                    self.check_expr_height(height)?;
+                    Ok((call, height))
                 } else {
-                    Ok(Expr::Ident(name))
+                    Ok((Expr::Ident(name), 1))
                 }
             }
             _ => Err(WgslError::at(tok.span, format!("unexpected expression token {:?}", tok.text))),
