@@ -261,8 +261,7 @@ fn anomaly_feed_with_channel_release_v1_and_unified_and_version_policy() {
 #[cfg(feature = "electron-yaml")]
 #[test]
 fn electron_yaml_feed_with_channel_maps_stable_and_enforces_version_policy() {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
+    use rune_base64::STANDARD;
 
     use crate::feed::ElectronYamlFeed;
 
