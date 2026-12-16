@@ -468,6 +468,7 @@ impl TextSystem {
         };
         let g = self.generation;
         if cache && let Some(l) = self.layouts.get_hit_rc(key, g) {
+            self.layouts.remove_culled_shape(shape_key);
             if self.shape_index.evict_debt() > 0 {
                 self.shape_index.entry(shape_key).or_insert(key);
             }
@@ -541,6 +542,7 @@ impl TextSystem {
     ) -> Option<Rc<BrokenParagraph>> {
         enum Source {
             Intrinsic,
+            Culled(usize),
             Moved(u32, bool, usize, usize, bool),
             Pooled(bool, usize, usize),
         }
@@ -558,6 +560,7 @@ impl TextSystem {
                 if was_used != g {
                     self.layouts.note_used_touch(g, cost, was_promoted);
                 }
+                self.layouts.remove_culled_shape(shape_key);
                 return Some(hit);
             }
             let shaped = Arc::clone(&entry.value.shaped);
@@ -573,6 +576,7 @@ impl TextSystem {
                     }
             });
             let promoted_prev = entry.is_promoted() || entry.used != g;
+            self.layouts.remove_culled_shape(shape_key);
             let source_key = if can_move {
                 Some(prev)
             } else if max_width.is_some() {
@@ -595,6 +599,9 @@ impl TextSystem {
                 let (recycled, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
                 (shaped, recycled, Source::Pooled(promoted_prev, cap, 0))
             }
+        } else if let Some(shaped) = self.layouts.take_culled_shape(shape_key) {
+            let (recycled, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
+            (shaped, recycled, Source::Culled(cap))
         } else {
             let probe_key = hash::break_key(shape_key, None, align, None, 0.0, crate::HangingIndent::None);
             let probe = self.layouts.take_intrinsic(probe_key)?;
@@ -606,8 +613,10 @@ impl TextSystem {
         let _break_time = crate::profile::TextScope::enter();
         let mut source = source;
         if Rc::get_mut(&mut l).is_none() {
+            let is_culled = matches!(source, Source::Culled(_));
             let (promoted, owned_s1) = match source {
                 Source::Moved(_, p, _, s1, _) | Source::Pooled(p, _, s1) => (p, s1),
+                Source::Culled(_) => (true, 0),
                 Source::Intrinsic => (false, 0),
             };
             let (mut fresh, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
@@ -615,7 +624,11 @@ impl TextSystem {
                 fresh = Rc::new(BrokenParagraph::default());
             }
             l = fresh;
-            source = Source::Pooled(promoted, cap, owned_s1);
+            source = if is_culled {
+                Source::Culled(cap)
+            } else {
+                Source::Pooled(promoted, cap, owned_s1)
+            };
         }
         let target = Rc::get_mut(&mut l).expect("exclusive BrokenParagraph");
         let same_commit_rebreak = if !fit
@@ -665,6 +678,9 @@ impl TextSystem {
             Source::Intrinsic => Entry::new(l.clone(), g, spec.content.len(), shape_key)
                 .with_single_line_adv(adv)
                 .with_unconstrained(max_width.is_none()),
+            Source::Culled(cap) => Entry::rebroken(
+                l.clone(), g, spec.content.len(), shape_key, adv, max_width, 0, true, cap, false,
+            ),
             Source::Moved(pass, promoted, stage2_floor, owned_s1, repeat_probe) => Entry::rebroken(
                 l.clone(), g, spec.content.len(), shape_key, adv, max_width, pass, promoted, stage2_floor, repeat_probe,
             )

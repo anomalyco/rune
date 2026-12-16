@@ -1,0 +1,288 @@
+//! Deterministic tests for `CulledShapeCache` scroll round-trips, `RELEASE_VIEWPORTS` hysteresis,
+//! and progressive outward overscan budgeting in [`super::materialize`].
+
+use std::time::Duration;
+
+use super::super::NodeId;
+use super::super::eager_scroll_cull_tests::{
+    DT, ListState, ROW_H, assert_instances_bit_identical, node_by_key, paired_runtimes,
+};
+use super::{MANDATORY_OVERSCAN_VIEWPORTS, OVERSCAN_VIEWPORTS};
+use crate::{Runtime, TextEdit};
+
+fn make_list_state(count: usize) -> ListState {
+    ListState {
+        count,
+        tick: 0,
+        direct_scroll: false,
+        auto_row: None,
+        input_row: None,
+        edit: TextEdit::new(""),
+    }
+}
+
+fn viewport_id(rt: &Runtime<ListState>) -> NodeId {
+    rt.core().commit.eager_scroll_cull.viewports()[0].vp_id
+}
+
+fn expected_band(count: usize, y0: f32, y1: f32) -> (usize, usize) {
+    let mut s = 0usize;
+    while s < count && ((s as f32) * ROW_H + ROW_H) < y0 {
+        s += 1;
+    }
+    let mut e = s;
+    while e < count && ((e as f32) * ROW_H) <= y1 {
+        e += 1;
+    }
+    (s, e)
+}
+
+#[test]
+fn four_pass_1000_row_scroll_roundtrip_zero_reshapes_and_bit_exact_paint() {
+    let count = 1_000usize;
+    let vp = (960.0_f32, 600.0_f32);
+    let (mut culled, mut reference) = paired_runtimes(make_list_state(count), vp);
+    assert!(!culled.core().commit.eager_scroll_cull.is_empty());
+
+    let max_y = (count as f32) * ROW_H - vp.1;
+    let step = 480.0_f32; // 0.8 * vp_h: every row crosses the visible viewport.
+    let mut offsets = Vec::new();
+    let mut y = 0.0_f32;
+    while y < max_y {
+        offsets.push(y);
+        y += step;
+    }
+    offsets.push(max_y);
+
+    #[cfg(feature = "text-full")]
+    let mut shaped_after_pass1 = 0u32;
+    for pass in 0..4usize {
+        let len = offsets.len();
+        for i in 0..len {
+            let target_y = if pass % 2 == 0 {
+                offsets[i]
+            } else {
+                offsets[len - 1 - i]
+            };
+            culled.update_if(|_, tx| {
+                tx.scroll_to_y("vp", target_y);
+                false
+            });
+            reference.update_if(|_, tx| {
+                tx.scroll_to_y("vp", target_y);
+                false
+            });
+            culled.frame(DT);
+            reference.frame(DT);
+            if i % 8 == 0 || i + 1 == len {
+                assert_instances_bit_identical(
+                    culled.instances(),
+                    reference.instances(),
+                    &format!("pass {pass} step {i} y={target_y}"),
+                );
+            }
+        }
+        if pass == 0 {
+            #[cfg(feature = "text-full")]
+            {
+                shaped_after_pass1 = culled.core().text.shaped;
+                assert!(
+                shaped_after_pass1 >= count as u32,
+                    "first pass must shape all {count} rows, got {shaped_after_pass1}",
+                );
+            }
+            assert!(
+                node_by_key(&culled, "title-10").text_layout().is_none(),
+                "far-above row 10 must release NodeText::layout at bottom of list",
+            );
+        } else {
+            #[cfg(feature = "text-full")]
+            assert_eq!(
+                culled.core().text.shaped,
+                shaped_after_pass1,
+                "pass {pass} must perform 0 reshapes (pass1={shaped_after_pass1}, now={})",
+                culled.core().text.shaped,
+            );
+            if pass == 1 {
+                assert!(node_by_key(&culled, "title-10").text_layout().is_some());
+                assert!(node_by_key(&culled, "title-950").text_layout().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn hysteresis_retains_within_2_5_viewports_and_releases_past_threshold() {
+    let count = 200usize;
+    let vp_h = 340.0_f32; // exactly 10 rows of 34 pt
+    let (mut culled, _reference) = paired_runtimes(make_list_state(count), (960.0, vp_h));
+    let vp_id = viewport_id(&culled);
+    let unlimited = Duration::from_secs(60);
+
+    // Row 10 (y = 340..374) starts materialized inside the initial 1.0x overscan window.
+    assert!(node_by_key(&culled, "title-10").text_layout().is_some());
+    assert!(!node_by_key(&culled, "title-10").deferred_offscreen());
+
+    // Step smoothly down so the retained band stays contiguous with the mandatory band.
+    for &scroll_y in &[408.0_f64, 816.0_f64, 1_122.0_f64] {
+        culled
+            .core_mut()
+            .scroll
+            .scrolls
+            .entry(vp_id)
+            .or_default()
+            .offset = scroll_y;
+        culled
+            .core_mut()
+            .materialize_eager_scroll_culls_within(unlimited, usize::MAX);
+    }
+
+    // At scroll_y = 1122:
+    // - Row 10 bottom is 374 -> 748 pt (2.2 vp) above viewport: past 1.0 vp, inside 2.5 vp -> KEPT.
+    // - Row 5 bottom is 204 -> 918 pt (2.7 vp) above viewport: past 2.5 vp -> RELEASED.
+    // - Row 1 bottom is 68 -> 1054 pt (3.1 vp) above viewport: past 2.5 vp -> RELEASED.
+    // - Row 0 is pinned -> KEPT.
+    assert!(
+        node_by_key(&culled, "title-10").text_layout().is_some()
+            && !node_by_key(&culled, "title-10").deferred_offscreen(),
+        "row 10 at 2.2 vp above viewport must be retained by 2.5 vp hysteresis",
+    );
+    for &k in &[1usize, 5usize] {
+        let n = node_by_key(&culled, &format!("title-{k}"));
+        assert!(
+            n.text_layout().is_none() && n.deferred_offscreen(),
+            "row {k} past 2.5 vp above viewport must be released",
+        );
+    }
+    assert!(
+        node_by_key(&culled, "title-0").text_layout().is_some(),
+        "pinned row 0 must remain materialized",
+    );
+
+    // Scroll further to 1530: row 10 is now 1156 pt (3.4 vp) above viewport -> RELEASED.
+    culled
+        .core_mut()
+        .scroll
+        .scrolls
+        .entry(vp_id)
+        .or_default()
+        .offset = 1_530.0;
+    culled
+        .core_mut()
+        .materialize_eager_scroll_culls_within(unlimited, usize::MAX);
+    let row10 = node_by_key(&culled, "title-10");
+    assert!(
+        row10.text_layout().is_none() && row10.deferred_offscreen(),
+        "row 10 at 3.4 vp above viewport must be released once past 2.5 vp",
+    );
+    assert!(node_by_key(&culled, "title-0").text_layout().is_some());
+}
+
+#[test]
+fn progressive_outward_budget_keeps_contiguous_band_and_zero_blank_visible_rows() {
+    let count = 300usize;
+    let vp_h = 340.0_f32;
+    let (mut culled, _reference) = paired_runtimes(make_list_state(count), (960.0, vp_h));
+    let vp_id = viewport_id(&culled);
+    let unlimited = Duration::from_secs(60);
+
+    // Jump to row 150 (y = 5100) with a deterministic cap of 4 extra overscan rows.
+    let jump1 = 5_100.0_f32;
+    let mand1 = expected_band(
+        count,
+        (jump1 - vp_h * MANDATORY_OVERSCAN_VIEWPORTS).max(0.0),
+        (jump1 + vp_h + vp_h * MANDATORY_OVERSCAN_VIEWPORTS).max(0.0),
+    );
+    let mat1 = expected_band(
+        count,
+        (jump1 - vp_h * OVERSCAN_VIEWPORTS).max(0.0),
+        (jump1 + vp_h + vp_h * OVERSCAN_VIEWPORTS).max(0.0),
+    );
+    assert!(
+        (mand1.1 - mand1.0) + 4 < (mat1.1 - mat1.0),
+        "test viewport must have > 4 overscan rows beyond mandatory band",
+    );
+
+    culled
+        .core_mut()
+        .scroll
+        .scrolls
+        .entry(vp_id)
+        .or_default()
+        .offset = f64::from(jump1);
+    assert!(
+        culled
+            .core_mut()
+            .materialize_eager_scroll_culls_within(unlimited, 4)
+    );
+
+    let (a_start, a_end, mat_y0, mat_y1, has_deferred, needs_more) = {
+        let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+        (
+            e.active_start as usize,
+            e.active_end as usize,
+            e.mat_y0,
+            e.mat_y1,
+            e.has_deferred,
+            e.needs_materialize(jump1, vp_h),
+        )
+    };
+    assert_eq!(a_end - a_start, (mand1.1 - mand1.0) + 4);
+    assert!(
+        a_start < mand1.0 && a_end > mand1.1,
+        "outward overscan must expand both edges around [{}, {}), got [{a_start}, {a_end})",
+        mand1.0,
+        mand1.1,
+    );
+    assert!(a_start >= mat1.0 && a_end <= mat1.1);
+    assert!(has_deferred);
+    assert!(!needs_more, "0.30 vp mandatory band must satisfy 0.25 vp trigger margin");
+    assert_eq!(mat_y0.to_bits(), ((a_start as f32) * ROW_H).to_bits());
+    assert_eq!(mat_y1.to_bits(), ((a_end as f32) * ROW_H).to_bits());
+
+    for k in 0..count {
+        let title = node_by_key(&culled, &format!("title-{k}"));
+        if k == 0 || (k >= a_start && k < a_end) {
+            assert!(
+                !title.deferred_offscreen() && title.text_layout().is_some(),
+                "row {k} inside active band [{a_start}, {a_end}) (or pinned) must be live",
+            );
+        } else {
+            assert!(
+                title.deferred_offscreen() && title.text_layout().is_none(),
+                "unpinned row {k} outside active band [{a_start}, {a_end}) must be deferred",
+            );
+        }
+    }
+
+    // Jump to row 200 (y = 6800) with 0 extra overscan rows: only mandatory band materializes,
+    // all visible rows (200..210) stay live, and `needs_materialize` stays false at rest.
+    let jump2 = 6_800.0_f32;
+    let mand2 = expected_band(
+        count,
+        (jump2 - vp_h * MANDATORY_OVERSCAN_VIEWPORTS).max(0.0),
+        (jump2 + vp_h + vp_h * MANDATORY_OVERSCAN_VIEWPORTS).max(0.0),
+    );
+    culled
+        .core_mut()
+        .scroll
+        .scrolls
+        .entry(vp_id)
+        .or_default()
+        .offset = f64::from(jump2);
+    assert!(
+        culled
+            .core_mut()
+            .materialize_eager_scroll_culls_within(unlimited, 0)
+    );
+    let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+    assert_eq!((e.active_start as usize, e.active_end as usize), mand2);
+    assert!(!e.needs_materialize(jump2, vp_h));
+    for k in 200..210 {
+        let title = node_by_key(&culled, &format!("title-{k}"));
+        assert!(
+            !title.deferred_offscreen() && title.text_layout().is_some(),
+            "visible row {k} must never be blank even with 0 extra overscan budget",
+        );
+    }
+}

@@ -14,6 +14,8 @@
 mod cache;
 mod eligibility;
 mod materialize;
+#[cfg(test)]
+mod materialize_tests;
 
 use std::rc::Rc;
 
@@ -35,6 +37,10 @@ use materialize::solve_single_row_subtree;
 const OVERSCAN_VIEWPORTS: f32 = 1.0;
 /// Proactive trigger margin (fraction of viewport height) before reaching the materialized edge.
 const TRIGGER_MARGIN_VIEWPORTS: f32 = 0.25;
+/// Mandatory overscan materialized unconditionally around the visible scrollport.
+const MANDATORY_OVERSCAN_VIEWPORTS: f32 = 0.30;
+/// Hysteresis retention margin (viewport heights) before releasing materialized rows.
+const RELEASE_VIEWPORTS: f32 = 2.5;
 
 /// Committed offscreen-cull metadata for one active vertical scroll list.
 #[derive(Clone, Debug)]
@@ -66,6 +72,18 @@ impl EagerCullViewport {
         self.cache.list_idx
     }
 
+    /// Whether `self.cache.rows` still matches `nodes[..present_len]` rooted at `list_idx`.
+    #[inline]
+    pub(super) fn has_fresh_rows(&self, nodes: &[Node], present_len: usize, list_idx: usize) -> bool {
+        self.cache.indices_fresh
+            && self.cache.nodes_len == present_len
+            && self.cache.list_idx == list_idx
+            && self.cache.list_end <= present_len
+            && nodes
+                .get(list_idx)
+                .is_some_and(|n| n.id == self.list_id && n.parent() == self.cache.list_parent)
+    }
+
     /// Returns the contiguous unpinned offscreen deferred node range `(start, end)` starting at
     /// `node_idx` (which must be the root of an unpinned offscreen row), or `None` if `node_idx`
     /// is active, pinned, stale after a splice, or outside this viewport's rows.
@@ -76,14 +94,9 @@ impl EagerCullViewport {
         node_idx: usize,
     ) -> Option<(usize, usize)> {
         if !self.has_deferred
-            || !self.cache.indices_fresh
-            || self.cache.nodes_len != nodes.len()
-            || self.cache.list_end > nodes.len()
+            || !self.has_fresh_rows(nodes, nodes.len(), self.cache.list_idx)
             || node_idx < self.cache.list_idx + 1
             || node_idx >= self.cache.list_end
-            || !nodes
-                .get(self.cache.list_idx)
-                .is_some_and(|n| n.id == self.list_id && n.parent() == self.cache.list_parent)
             || !nodes
                 .get(node_idx)
                 .is_some_and(|n| n.parent() == Some(self.cache.list_idx))
@@ -553,7 +566,7 @@ fn row_already_deferred_fast(
 }
 
 #[inline(always)]
-fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], start: usize, end: usize) {
+fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], text: &mut TextSystem, start: usize, end: usize) {
     let already_deferred = !taffy.has_cached_layout(nodes[start].taffy)
         && nodes[(start + 1)..end].iter().all(|n| {
             n.deferred_offscreen()
@@ -569,7 +582,9 @@ fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], start: usiz
     for n in &mut nodes[(start + 1)..end] {
         n.set_deferred_offscreen(true);
         if n.text_layout().is_some() {
-            n.set_text_layout(None);
+            if let Some(laid) = n.take_text_layout() {
+                text.park_culled_layout(laid);
+            }
             n.set_elided(None);
         }
     }
@@ -633,7 +648,7 @@ pub(super) fn mark_deferred_rows(
                     }
                     ensure_row_text_shapes(nodes, start, end, scale);
                 } else if !row_already_deferred_fast(taffy, nodes, start, end) {
-                    defer_offscreen_row(taffy, nodes, start, end);
+                    defer_offscreen_row(taffy, nodes, text, start, end);
                 }
             }
             out.push(EagerCullViewport {
@@ -742,7 +757,7 @@ pub(super) fn mark_deferred_rows(
             } else {
                 any_deferred = true;
                 if !row_already_deferred_fast(taffy, nodes, start, end) {
-                    defer_offscreen_row(taffy, nodes, start, end);
+                    defer_offscreen_row(taffy, nodes, text, start, end);
                 }
             }
         }

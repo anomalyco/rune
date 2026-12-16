@@ -448,6 +448,8 @@ impl TextSystem {
     pub fn retired_slice_counts(&self) -> (u32, u32) { (0, 0) }
     pub fn recycled_layout_bytes(&self) -> usize { 0 }
     pub fn retire_text_layout(&mut self, _layout: TextLayout) {}
+    #[doc(hidden)]
+    pub fn park_culled_layout(&mut self, _layout: TextLayout) {}
     pub fn step_retired_paragraphs(&mut self, _budget: Duration) -> bool { false }
     pub fn flush_retired_paragraphs(&mut self) {}
 

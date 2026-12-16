@@ -251,6 +251,7 @@ impl BrokenParagraph {
             large_broken_glyph_ids: Vec::new(),
             mask_stamp: Cell::new(MaskEpochStamp::default()),
             layout_id: Cell::new(0),
+            cache_shape_key: Cell::new(0),
             width: 0.0,
             full_width: 0.0,
             height: 0.0,
@@ -275,6 +276,7 @@ impl BrokenParagraph {
         self.large_broken_glyph_ids.clear();
         self.mask_stamp.set(MaskEpochStamp::default());
         self.layout_id.set(0);
+        self.cache_shape_key.set(0);
         self.width = 0.0;
         self.full_width = 0.0;
         self.height = 0.0;

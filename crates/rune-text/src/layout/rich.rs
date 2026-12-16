@@ -393,6 +393,7 @@ impl TextSystem {
                 )
             };
             if let Some(l) = self.layouts.get_hit_rc(key, self.generation) {
+                self.layouts.remove_culled_shape(shape_key);
                 if self.shape_index.evict_debt() > 0 {
                     self.shape_index.entry(shape_key).or_insert(key);
                 }

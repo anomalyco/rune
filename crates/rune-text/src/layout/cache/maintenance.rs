@@ -10,6 +10,7 @@ use super::evict::{
     COLD_TRIM_ELISION_BYTES, COLD_TRIM_RUN_BYTES, COLD_TRIM_STALE_BYTES, TRIM_MAX_AGE_COMMITS,
     evict_stale_to,
 };
+use super::culled::CULLED_SHAPE_ACTIVE_SOFT_BYTES;
 use super::{
     Cache, CachedElision, Entry, PREPARED_MASK,
     SHAPES_RETAIN_DEBT, STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES, evict_shared_slru,
@@ -154,6 +155,7 @@ impl TextSystem {
                     |_, e| e.used == g || !gone.contains(&e.shape),
                 );
             }
+            self.layouts.remove_superseded_culled_shapes(gone);
             self.superseded.clear();
         }
         if self.shape_index.has_pending_kept_touch()
@@ -384,10 +386,17 @@ impl TextSystem {
         }
         match mode {
             TrimMode::IdleRest | TrimMode::IdleRestHeldOnly | TrimMode::LocalMeasurer => {
-                self.grid_layouts.trim_idle()
+                self.grid_layouts.trim_idle();
+                self.layouts.clear_culled_shapes();
             }
-            TrimMode::ColdTrim => self.grid_layouts.trim_cold(),
-            TrimMode::ActiveSoft => self.grid_layouts.trim_active_soft(),
+            TrimMode::ColdTrim => {
+                self.grid_layouts.trim_cold();
+                self.layouts.clear_culled_shapes();
+            }
+            TrimMode::ActiveSoft => {
+                self.grid_layouts.trim_active_soft();
+                self.layouts.trim_culled_shapes(CULLED_SHAPE_ACTIVE_SOFT_BYTES);
+            }
         }
         fn shrink_cache<T>(c: &mut Cache<T>, floor: usize) {
             let cap = c.len().saturating_add(c.len() >> 2).max(floor);
@@ -592,6 +601,7 @@ impl TextSystem {
         let prev_shape = self.shape_index.get(&key).copied();
         let layout = self.layout_rich(text, &[], style, scale, None);
         if !cached {
+            layout.cache_shape_key.set(0);
             self.layouts.remove(&key);
             match prev_shape {
                 Some(prev) if self.layouts.contains_key(&prev) => {

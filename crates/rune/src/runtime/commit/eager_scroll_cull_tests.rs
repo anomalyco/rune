@@ -5,9 +5,9 @@ use crate::{
     Color, Cx, El, Env, Runtime, ScrollSpec, TextEdit, TextStyle, col, row, text, text_input,
 };
 
-const ROW_H: f32 = 34.0;
+pub(super) const ROW_H: f32 = 34.0;
 const ROW_COUNT: usize = 2_000;
-const DT: f64 = 1.0 / 120.0;
+pub(super) const DT: f64 = 1.0 / 120.0;
 
 const BG: Color = Color {
     r: 0.02,
@@ -41,7 +41,7 @@ fn instance_bits(i: &Instance) -> [[u32; 4]; 8] {
     ]
 }
 
-fn assert_instances_bit_identical(culled: &[Instance], reference: &[Instance], label: &str) {
+pub(super) fn assert_instances_bit_identical(culled: &[Instance], reference: &[Instance], label: &str) {
     assert_eq!(
         culled.len(),
         reference.len(),
@@ -125,7 +125,7 @@ fn assert_scroll_and_hits_parity<S: 'static>(
     }
 }
 
-fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::types::Node {
+pub(super) fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::types::Node {
     rt.core()
         .tree
         .nodes
@@ -135,13 +135,13 @@ fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runt
 }
 
 #[derive(Clone)]
-struct ListState {
-    count: usize,
-    tick: u64,
-    direct_scroll: bool,
-    auto_row: Option<usize>,
-    input_row: Option<usize>,
-    edit: TextEdit,
+pub(super) struct ListState {
+    pub(super) count: usize,
+    pub(super) tick: u64,
+    pub(super) direct_scroll: bool,
+    pub(super) auto_row: Option<usize>,
+    pub(super) input_row: Option<usize>,
+    pub(super) edit: TextEdit,
 }
 
 fn list_view(s: &ListState, _: &mut Cx<ListState>) -> El {
@@ -222,7 +222,7 @@ fn list_view(s: &ListState, _: &mut Cx<ListState>) -> El {
     col().w_full().h_full().fill(BG).child(vp)
 }
 
-fn paired_runtimes(
+pub(super) fn paired_runtimes(
     state: ListState,
     viewport: (f32, f32),
 ) -> (Runtime<ListState>, Runtime<ListState>) {

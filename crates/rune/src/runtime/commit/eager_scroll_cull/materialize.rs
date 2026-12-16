@@ -1,8 +1,71 @@
 //! In-place row materialization & offscreen text release for culled definite-height scroll lists.
 
+use std::rc::Rc;
+use std::time::Duration;
+
 use super::super::*;
-use super::{OVERSCAN_VIEWPORTS, subtree_end};
+use super::cache::RowSpan;
+use super::{
+    MANDATORY_OVERSCAN_VIEWPORTS, OVERSCAN_VIEWPORTS, RELEASE_VIEWPORTS, subtree_end,
+};
 use crate::el::{Flow, Pin};
+
+/// Time budget for progressive outward overscan materialization per scroll-cull update.
+const OVERSCAN_BUDGET: Duration = Duration::from_millis(2);
+/// Minimum extra overscan rows materialized beyond the mandatory band before yielding on time.
+const MIN_EXTRA_OVERSCAN_ROWS: usize = 2;
+
+#[inline]
+fn row_range(rows: &[RowSpan], nodes: &[Node], y0: f32, y1: f32) -> (usize, usize) {
+    let start = rows.partition_point(|r| {
+        let n = &nodes[r.start as usize];
+        n.local.y + n.local.h < y0
+    });
+    let end = start + rows[start..].partition_point(|r| nodes[r.start as usize].local.y <= y1);
+    (start, end)
+}
+
+#[inline]
+fn has_unpinned_outside(
+    row_count: usize,
+    band_start: usize,
+    band_end: usize,
+    pinned_children: &[u32],
+) -> bool {
+    if band_start > 1 {
+        let need_lo = band_start - 1;
+        let lo_pins = pinned_children.partition_point(|&p| (p as usize) < band_start)
+            - pinned_children.partition_point(|&p| p == 0);
+        if lo_pins < need_lo {
+            return true;
+        }
+    }
+    let hi_start = band_end.max(1);
+    if hi_start < row_count {
+        let need_hi = row_count - hi_start;
+        let hi_pins = pinned_children.partition_point(|&p| (p as usize) < row_count)
+            - pinned_children.partition_point(|&p| (p as usize) < hi_start);
+        if hi_pins < need_hi {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_list_rows(nodes: &[Node], present_len: usize, list_idx: usize) -> (usize, Vec<RowSpan>) {
+    let list_end = subtree_end(&nodes[..present_len], list_idx);
+    let mut rebuilt = Vec::new();
+    let mut cur = list_idx + 1;
+    while cur < list_end && nodes[cur].parent() == Some(list_idx) {
+        let row_end = subtree_end(&nodes[..present_len], cur);
+        rebuilt.push(RowSpan {
+            start: cur as u32,
+            end: row_end as u32,
+        });
+        cur = row_end;
+    }
+    (list_end, rebuilt)
+}
 
 /// Runs isolated `compute_subtree_layout` on one definite-size row whose interior was deferred,
 /// clearing all descendant Taffy caches first so stale font-epoch measurements never survive,
@@ -226,6 +289,45 @@ impl RuntimeCore {
         }
     }
 
+    #[inline]
+    fn ensure_row_materialized(&mut self, row_start: usize, row_end: usize) -> bool {
+        if self.tree.nodes[(row_start + 1)..row_end]
+            .iter()
+            .any(Node::deferred_offscreen)
+        {
+            self.materialize_row_in_place(row_start, row_end);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_row_in_place(&mut self, row_start: usize, row_end: usize, park: bool) -> bool {
+        let has_live_desc = self.tree.nodes[(row_start + 1)..row_end]
+            .iter()
+            .any(|n| !n.deferred_offscreen() || n.text_layout().is_some());
+        if !has_live_desc {
+            return false;
+        }
+        for n in &self.tree.nodes[row_start..row_end] {
+            self.commit.layout.clear_slot_cache(n.taffy);
+        }
+        let mut released = false;
+        for n in &mut self.tree.nodes[(row_start + 1)..row_end] {
+            n.set_deferred_offscreen(true);
+            if n.text_layout().is_some() {
+                if let Some(laid) = n.take_text_layout()
+                    && park
+                {
+                    self.text.park_culled_layout(laid);
+                }
+                n.set_elided(None);
+                released = true;
+            }
+        }
+        released
+    }
+
     /// Materializes any deferred row containing `key` or `highlight` so `Tx::scroll_into_view`,
     /// `Tx::scroll_key_to`, and highlight reveals always measure exact target & highlight geometry.
     pub(in crate::runtime) fn materialize_deferred_for_reveal(
@@ -255,29 +357,48 @@ impl RuntimeCore {
             else {
                 continue;
             };
-            let list_end = subtree_end(&self.tree.nodes[..present_len], list_idx);
-            let mut cur = list_idx + 1;
-            while cur < list_end {
-                if self.tree.nodes[cur].parent() != Some(list_idx) {
-                    break;
+            if entry.has_fresh_rows(&self.tree.nodes, present_len, list_idx) {
+                let rows = Rc::clone(&entry.cache.rows);
+                for r in rows.iter() {
+                    let (cur, row_end) = (r.start as usize, r.end as usize);
+                    if self.tree.nodes[(cur + 1)..row_end]
+                        .iter()
+                        .any(Node::deferred_offscreen)
+                        && row_matches_reveal(
+                            &self.tree.nodes[..present_len],
+                            cur,
+                            row_end,
+                            scope,
+                            key,
+                            highlight,
+                        )
+                    {
+                        self.materialize_row_in_place(cur, row_end);
+                        any_materialized = true;
+                    }
                 }
-                let row_end = subtree_end(&self.tree.nodes[..present_len], cur);
-                if self.tree.nodes[(cur + 1)..row_end]
-                    .iter()
-                    .any(Node::deferred_offscreen)
-                    && row_matches_reveal(
-                        &self.tree.nodes[..present_len],
-                        cur,
-                        row_end,
-                        scope,
-                        key,
-                        highlight,
-                    )
-                {
-                    self.materialize_row_in_place(cur, row_end);
-                    any_materialized = true;
+            } else {
+                let list_end = subtree_end(&self.tree.nodes[..present_len], list_idx);
+                let mut cur = list_idx + 1;
+                while cur < list_end && self.tree.nodes[cur].parent() == Some(list_idx) {
+                    let row_end = subtree_end(&self.tree.nodes[..present_len], cur);
+                    if self.tree.nodes[(cur + 1)..row_end]
+                        .iter()
+                        .any(Node::deferred_offscreen)
+                        && row_matches_reveal(
+                            &self.tree.nodes[..present_len],
+                            cur,
+                            row_end,
+                            scope,
+                            key,
+                            highlight,
+                        )
+                    {
+                        self.materialize_row_in_place(cur, row_end);
+                        any_materialized = true;
+                    }
+                    cur = row_end;
                 }
-                cur = row_end;
             }
         }
 
@@ -296,7 +417,7 @@ impl RuntimeCore {
     /// Checks all active culled eager scroll viewports against their current scroll offset and
     /// viewport height. Whenever scroll moved near or past the materialized window edge, lays out
     /// and shapes newly-entering rows in place BEFORE paint (zero blank frames!) and releases
-    /// `NodeText::layout`s on rows that scrolled far outside the active window.
+    /// `NodeText::layout`s on rows past [`RELEASE_VIEWPORTS`] while parking their Stage-1 shapes.
     #[inline]
     pub(in crate::runtime) fn materialize_eager_scroll_culls(&mut self) -> bool {
         if self.commit.eager_scroll_cull.is_empty() || !self.commit.layout.supports_subtree_layout()
@@ -309,11 +430,29 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn materialize_eager_scroll_culls_cold(&mut self) -> bool {
+        self.materialize_eager_scroll_culls_within(OVERSCAN_BUDGET, usize::MAX)
+    }
+
+    /// Updates active culled eager scroll viewports using `O(log R)` binary-search windowing,
+    /// `RELEASE_VIEWPORTS` hysteresis, unconditional mandatory-band materialization, and
+    /// progressive outward overscan capped by `budget` (after `>= 2` extra rows) or
+    /// `max_extra_overscan_rows`.
+    pub(in crate::runtime) fn materialize_eager_scroll_culls_within(
+        &mut self,
+        budget: Duration,
+        max_extra_overscan_rows: usize,
+    ) -> bool {
+        if self.commit.eager_scroll_cull.is_empty() || !self.commit.layout.supports_subtree_layout()
+        {
+            return false;
+        }
+        let started = rune_core::time::now();
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut entries = std::mem::take(&mut self.commit.eager_scroll_cull.viewports);
         let mut any_materialized = false;
         let mut any_released = false;
         let epoch_before = self.text.text_epoch();
+        let can_park_epoch = self.commit.text_epoch == epoch_before;
 
         for entry in &mut entries {
             let Some(&vp_idx) = self
@@ -345,67 +484,157 @@ impl RuntimeCore {
                 continue;
             }
 
-            let overscan = cur_vp_h * OVERSCAN_VIEWPORTS;
-            let new_y0 = (cur_scroll_y - overscan - entry.list_top).max(0.0);
-            let new_y1 = (cur_scroll_y + cur_vp_h + overscan - entry.list_top).max(0.0);
-            let list_end = subtree_end(&self.tree.nodes[..present_len], list_idx);
-
-            let mut cur = list_idx + 1;
-            let mut row_ord = 0u32;
-            let mut any_deferred = false;
-            let mut active_start = u32::MAX;
-            let mut active_end = 0u32;
-            while cur < list_end {
-                if self.tree.nodes[cur].parent() != Some(list_idx) {
-                    break;
-                }
-                let row_end = subtree_end(&self.tree.nodes[..present_len], cur);
-                let row_y = self.tree.nodes[cur].local.y;
-                let row_h = self.tree.nodes[cur].local.h;
-                let in_window = (row_y + row_h) >= new_y0 && row_y <= new_y1;
-                if in_window {
-                    active_start = active_start.min(row_ord);
-                    active_end = active_end.max(row_ord + 1);
-                }
-                let active = in_window || entry.is_pinned(row_ord);
-                if active {
-                    if self.tree.nodes[(cur + 1)..row_end]
-                        .iter()
-                        .any(Node::deferred_offscreen)
-                    {
-                        self.materialize_row_in_place(cur, row_end);
-                        any_materialized = true;
-                    }
+            let rows: Rc<[RowSpan]> =
+                if entry.has_fresh_rows(&self.tree.nodes, present_len, list_idx) {
+                    Rc::clone(&entry.cache.rows)
                 } else {
-                    any_deferred = true;
-                    let has_live_desc = self.tree.nodes[(cur + 1)..row_end]
-                        .iter()
-                        .any(|n| !n.deferred_offscreen() || n.text_layout().is_some());
-                    if has_live_desc {
-                        for n in &self.tree.nodes[cur..row_end] {
-                            self.commit.layout.clear_slot_cache(n.taffy);
-                        }
-                        for n in &mut self.tree.nodes[(cur + 1)..row_end] {
-                            n.set_deferred_offscreen(true);
-                            if n.text_layout().is_some() {
-                                n.set_text_layout(None);
-                                n.set_elided(None);
-                                any_released = true;
-                            }
-                        }
+                    let (list_end, rebuilt) =
+                        collect_list_rows(&self.tree.nodes, present_len, list_idx);
+                    let rc: Rc<[RowSpan]> = Rc::from(rebuilt);
+                    if rc.len() == entry.cache.rows.len() && !entry.cache.has_nested_virtual {
+                        entry.cache.nodes_len = present_len;
+                        entry.cache.vp_idx = vp_idx;
+                        entry.cache.list_idx = list_idx;
+                        entry.cache.list_end = list_end;
+                        entry.cache.list_parent = self.tree.nodes[list_idx].parent();
+                        entry.cache.rows = Rc::clone(&rc);
+                        entry.cache.indices_fresh = true;
+                    }
+                    rc
+                };
+
+            let row_count = rows.len();
+            let raw_y0 = cur_scroll_y - entry.list_top;
+            let raw_y1 = raw_y0 + cur_vp_h;
+            let vis_y0 = raw_y0.max(0.0);
+            let vis_y1 = raw_y1.max(vis_y0);
+            let mand_pad = cur_vp_h * MANDATORY_OVERSCAN_VIEWPORTS;
+            let mat_pad = cur_vp_h * OVERSCAN_VIEWPORTS;
+            let ret_pad = cur_vp_h * RELEASE_VIEWPORTS;
+            let mat_y0_target = (raw_y0 - mat_pad).max(0.0);
+            let mat_y1_target = (raw_y1 + mat_pad).max(0.0);
+
+            let (mand_start, mand_end) = row_range(
+                &rows,
+                &self.tree.nodes,
+                (raw_y0 - mand_pad).max(0.0),
+                (raw_y1 + mand_pad).max(0.0),
+            );
+            let (mat_start, mat_end) =
+                row_range(&rows, &self.tree.nodes, mat_y0_target, mat_y1_target);
+            let (ret_start, ret_end) = row_range(
+                &rows,
+                &self.tree.nodes,
+                (raw_y0 - ret_pad).max(0.0),
+                (raw_y1 + ret_pad).max(0.0),
+            );
+
+            // Clamp the previous active band to `entry.mat_y0..entry.mat_y1` so any overscan rows
+            // previously trimmed at idle rest outside the contiguous band are never treated as live.
+            let old_start = (entry.active_start as usize).min(row_count);
+            let old_end = (entry.active_end as usize).min(row_count).max(old_start);
+            let (prev_mat_start, prev_mat_end) =
+                row_range(&rows, &self.tree.nodes, entry.mat_y0, entry.mat_y1);
+            let valid_start = old_start.max(prev_mat_start);
+            let valid_end = old_end.min(prev_mat_end).max(valid_start);
+
+            let kept_start = valid_start.max(ret_start);
+            let kept_end = valid_end.min(ret_end);
+            let can_keep =
+                kept_start < kept_end && kept_start <= mand_end && mand_start <= kept_end;
+            let park = can_park_epoch && self.text.text_epoch() == epoch_before;
+
+            let (mut band_start, mut band_end) = if can_keep {
+                for (k, r) in rows.iter().enumerate().take(kept_start).skip(old_start) {
+                    if !entry.is_pinned(k as u32) {
+                        any_released |=
+                            self.release_row_in_place(r.start as usize, r.end as usize, park);
                     }
                 }
-                cur = row_end;
-                row_ord += 1;
+                for (k, r) in rows.iter().enumerate().take(old_end).skip(kept_end) {
+                    if !entry.is_pinned(k as u32) {
+                        any_released |=
+                            self.release_row_in_place(r.start as usize, r.end as usize, park);
+                    }
+                }
+                (kept_start.min(mand_start), kept_end.max(mand_end))
+            } else {
+                for (k, r) in rows.iter().enumerate().take(old_end).skip(old_start) {
+                    if !entry.is_pinned(k as u32) && !(k >= mand_start && k < mand_end) {
+                        any_released |=
+                            self.release_row_in_place(r.start as usize, r.end as usize, park);
+                    }
+                }
+                (mand_start, mand_end)
+            };
+
+            // Materialize the mandatory band unconditionally so zero blank visible rows appear.
+            for r in &rows[mand_start..mand_end] {
+                any_materialized |= self.ensure_row_materialized(r.start as usize, r.end as usize);
             }
+
+            // Expand outward toward `mat_start..mat_end` while budget allows, always picking the
+            // unmaterialized edge closest to `[vis_y0, vis_y1]`.
+            let target_start = band_start.min(mat_start);
+            let target_end = band_end.max(mat_end);
+            let mut extra_rows = 0usize;
+            while (band_start > target_start || band_end < target_end)
+                && extra_rows < max_extra_overscan_rows
+            {
+                let pick_top = match (band_start > target_start, band_end < target_end) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    (true, true) => {
+                        let top_node = &self.tree.nodes[rows[band_start - 1].start as usize];
+                        let bot_node = &self.tree.nodes[rows[band_end].start as usize];
+                        let top_dist = (vis_y0 - (top_node.local.y + top_node.local.h)).max(0.0);
+                        let bot_dist = (bot_node.local.y - vis_y1).max(0.0);
+                        top_dist <= bot_dist
+                    }
+                    (false, false) => break,
+                };
+                let r = if pick_top {
+                    band_start -= 1;
+                    rows[band_start]
+                } else {
+                    let r = rows[band_end];
+                    band_end += 1;
+                    r
+                };
+                if self.ensure_row_materialized(r.start as usize, r.end as usize) {
+                    any_materialized = true;
+                    extra_rows += 1;
+                    if extra_rows >= MIN_EXTRA_OVERSCAN_ROWS && started.elapsed() >= budget {
+                        break;
+                    }
+                }
+            }
+
+            let (new_y0, new_y1) = if band_start < band_end {
+                let y0 = if band_start == 0 {
+                    0.0
+                } else {
+                    self.tree.nodes[rows[band_start].start as usize].local.y
+                };
+                let y1 = if band_end >= row_count {
+                    entry.content_h
+                } else {
+                    let last = &self.tree.nodes[rows[band_end - 1].start as usize];
+                    last.local.y + last.local.h
+                };
+                (y0, y1)
+            } else {
+                (mat_y0_target, mat_y1_target)
+            };
 
             entry.viewport_h = cur_vp_h;
             entry.scroll_y = cur_scroll_y;
             entry.mat_y0 = new_y0;
             entry.mat_y1 = new_y1;
-            entry.active_start = active_start.min(row_ord);
-            entry.active_end = active_end;
-            entry.has_deferred = any_deferred;
+            entry.active_start = band_start as u32;
+            entry.active_end = band_end as u32;
+            entry.has_deferred =
+                has_unpinned_outside(row_count, band_start, band_end, &entry.pinned_children);
         }
 
         self.commit.eager_scroll_cull.viewports = entries;
@@ -444,21 +673,19 @@ impl RuntimeCore {
             else {
                 continue;
             };
-            let list_end = subtree_end(&self.tree.nodes[..present_len], list_idx);
-            let mut cur = list_idx + 1;
-            while cur < list_end {
-                if self.tree.nodes[cur].parent() != Some(list_idx) {
-                    break;
+            if entry.has_fresh_rows(&self.tree.nodes, present_len, list_idx) {
+                for r in entry.cache.rows.iter() {
+                    any_materialized |=
+                        self.ensure_row_materialized(r.start as usize, r.end as usize);
                 }
-                let row_end = subtree_end(&self.tree.nodes[..present_len], cur);
-                if self.tree.nodes[(cur + 1)..row_end]
-                    .iter()
-                    .any(Node::deferred_offscreen)
-                {
-                    self.materialize_row_in_place(cur, row_end);
-                    any_materialized = true;
+            } else {
+                let list_end = subtree_end(&self.tree.nodes[..present_len], list_idx);
+                let mut cur = list_idx + 1;
+                while cur < list_end && self.tree.nodes[cur].parent() == Some(list_idx) {
+                    let row_end = subtree_end(&self.tree.nodes[..present_len], cur);
+                    any_materialized |= self.ensure_row_materialized(cur, row_end);
+                    cur = row_end;
                 }
-                cur = row_end;
             }
         }
 
