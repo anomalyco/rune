@@ -1,0 +1,1 @@
+- **Clear hovered range target on programmatic selection (`rune-headless`, `Part of #8826`):** Clear `self.hovered` alongside `self.anchor` and `self.preview_focus` in `CalendarRangeState::set_selected` so programmatic updates via `set_selected` or `DatePickerState::set_selected_range` do not leave a stale hover preview.
