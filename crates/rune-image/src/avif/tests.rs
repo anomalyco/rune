@@ -440,13 +440,29 @@ fn preflight_enforces_caller_supplied_image_limits() {
 }
 
 #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+fn try_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    match super::rgba(bytes) {
+        Ok(decoded) => Some(decoded),
+        Err(err) if super::is_codec_unavailable(&err) => None,
+        Err(err) => panic!("unexpected AVIF decode error: {err}"),
+    }
+}
+
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
-fn rav1d_enforces_frame_size_limit_and_conversion_budget_directly() {
+fn avif_enforces_frame_size_limit_and_conversion_budget() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(check_limits(&bytes), Ok(()));
 
-    let (w, h, pixels) = super::rgba(&bytes).unwrap();
+    // Zero pixel budgets are always rejected before invoking any OS or runtime decoder.
+    assert_eq!(super::codec::decode_avif(&bytes, ImageLimits::new().with_max_pixels(0), false), Err(too_large()));
+    assert_eq!(super::codec::decode_avif(&bytes, ImageLimits::new().with_max_side(0), false), Err(too_large()));
+    assert_eq!(super::codec::decode_avif(&bytes, ImageLimits::new().with_max_alloc(3), false), Err(too_large()));
+
+    let Some((w, h, pixels)) = try_rgba(&bytes) else {
+        return;
+    };
     assert!(w > 0 && h > 0);
     let total_px = u64::from(w) * u64::from(h);
     let expected_bytes = w as usize * h as usize * 4;
@@ -454,35 +470,28 @@ fn rav1d_enforces_frame_size_limit_and_conversion_budget_directly() {
     assert_eq!(pixels.capacity(), expected_bytes, "RGBA conversion buffer should pre-allocate exact capacity");
     assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255), "opaque AVIF must decode with alpha = 255");
 
-    // Extract the raw AV1 primary bitstream and invoke rav1d directly (bypassing ISO-BMFF/AV1
-    // preflight) to prove `Dav1dSettings::frame_size_limit` rejects oversized frames inside rav1d.
-    let parsed = rune_avif_parse::read_avif(&bytes).unwrap();
-    let av1 = &parsed.primary_item;
-
-    // Exact pixel budget succeeds through rav1d.
     let exact_px = ImageLimits::new().with_max_pixels(total_px);
-    let (dw, dh, dpixels) = super::codec::decode_av1_frame_with_limit(av1, exact_px).unwrap();
-    assert_eq!((dw, dh), (w, h));
-    assert_eq!(dpixels, pixels);
-    assert_eq!(dpixels.capacity(), expected_bytes);
+    #[cfg(all(any(unix, windows), not(target_vendor = "apple")))]
+    if super::codec::dav1d_available() {
+        // Extract the raw AV1 primary bitstream and invoke libdav1d directly (bypassing ISO-BMFF/AV1
+        // preflight) to prove `Dav1dSettings::frame_size_limit` rejects oversized frames in-decoder.
+        let parsed = rune_avif_parse::read_avif(&bytes).unwrap();
+        let av1 = &parsed.primary_item;
+        let (dw, dh, dpixels) = super::codec::decode_av1_frame_with_limit(av1, exact_px).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(dpixels, pixels);
+        assert_eq!(dpixels.capacity(), expected_bytes);
 
-    // One pixel tighter is rejected by rav1d itself with ERANGE -> too_large().
-    let too_tight_px = ImageLimits::new().with_max_pixels(total_px - 1);
-    assert_eq!(super::codec::decode_av1_frame_with_limit(av1, too_tight_px), Err(too_large()));
+        assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_pixels(total_px - 1)), Err(too_large()));
+        assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_pixels(0)), Err(too_large()));
+        assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_side(0)), Err(too_large()));
+        assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_alloc(3)), Err(too_large()));
+        assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_alloc(expected_bytes as u64 - 1)), Err(too_large()));
+    }
 
-    // Zero pixel budget is rejected before opening rav1d (never passing 0 to frame_size_limit).
-    assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_pixels(0)), Err(too_large()));
-    assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_side(0)), Err(too_large()));
-    assert_eq!(super::codec::decode_av1_frame_with_limit(av1, ImageLimits::new().with_max_alloc(3)), Err(too_large()));
-
-    // Tight byte budget (implied pixel budget = total_px - 1) is rejected inside rav1d as well.
-    let too_tight_alloc = ImageLimits::new().with_max_alloc(expected_bytes as u64 - 1);
-    assert_eq!(super::codec::decode_av1_frame_with_limit(av1, too_tight_alloc), Err(too_large()));
-
-    // When total pixels fit `frame_size_limit` (w*h <= max_side^2 if non-square, or side cap on
-    // the long edge) the post-decode check still rejects before allocating the RGBA buffer.
+    // Tighter side cap rejects even when bypassing preflight via `decode_avif`.
     let tighter_side = ImageLimits::new().with_max_side(w.max(h) - 1);
-    assert_eq!(super::codec::decode_avif(&bytes, tighter_side), Err(too_large()));
+    assert_eq!(super::codec::decode_avif(&bytes, tighter_side, false), Err(too_large()));
 
     // End-to-end through ImageCache::load_with_limits and load_scaled_with_limits, including
     // cache-key isolation between tighter preview limits and full-budget loads.
@@ -681,7 +690,21 @@ fn inject_colr_into_hello_avif(orig: &[u8], fourcc: &[u8; 4], icc: &[u8]) -> Vec
 fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_corrupt() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
     let untagged = std::fs::read(&path).unwrap();
-    let (w, h, base_pixels) = super::rgba(&untagged).unwrap();
+    let Some((w, h, base_pixels)) = try_rgba(&untagged) else {
+        return;
+    };
+
+    let tol: u8 = if cfg!(target_vendor = "apple") { 1 } else { 0 };
+    let assert_close = |got: &[u8], want: &[u8], label: &str| {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        if tol == 0 {
+            assert_eq!(got, want, "{label}");
+        } else {
+            for (i, (&g, &e)) in got.iter().zip(want).enumerate() {
+                assert!(g.abs_diff(e) <= tol, "{label}: byte {i} got {g}, expected {e} (tol {tol})");
+            }
+        }
+    };
 
     let p3_icc = crate::test_fixtures::icc_display_p3();
     let mut expected = base_pixels.clone();
@@ -693,17 +716,17 @@ fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_co
         assert_eq!(inspect(&tagged), Ok(Some(p3_icc.as_slice())));
         let (tw, th, tpixels) = super::rgba(&tagged).unwrap();
         assert_eq!((tw, th), (w, h));
-        assert_eq!(tpixels, expected, "AVIF colr {:?} must convert to sRGB", std::str::from_utf8(fourcc));
+        assert_close(&tpixels, &expected, std::str::from_utf8(fourcc).unwrap());
     }
 
-    // sRGB-tagged AVIF stays byte-identical to untagged.
+    // sRGB-tagged AVIF stays byte-identical (or within <= 1 LSB under Apple ColorSync) to untagged.
     let srgb_icc = crate::test_fixtures::icc_srgb();
     let srgb_avif = inject_colr_into_hello_avif(&untagged, b"rICC", &srgb_icc);
-    assert_eq!(super::rgba(&srgb_avif).unwrap().2, base_pixels);
+    assert_close(&super::rgba(&srgb_avif).unwrap().2, &base_pixels, "sRGB rICC");
 
     // Corrupt ICC profile in colr does not fail decode and leaves pixels unchanged.
     let corrupt_avif = inject_colr_into_hello_avif(&untagged, b"prof", b"corrupt-icc-data");
-    assert_eq!(super::rgba(&corrupt_avif).unwrap().2, base_pixels);
+    assert_close(&super::rgba(&corrupt_avif).unwrap().2, &base_pixels, "corrupt prof");
 }
 
 #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
@@ -711,7 +734,9 @@ fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_co
 fn avif_rgba_decodes_real_alpha_plane_and_enforces_budget_on_alpha_too() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
     let orig = std::fs::read(&path).unwrap();
-    let (w, h, base_pixels) = super::rgba(&orig).unwrap();
+    let Some((w, h, base_pixels)) = try_rgba(&orig) else {
+        return;
+    };
 
     // Reuse hello-320.avif's real AV1 bitstream as both primary and auxiliary alpha items.
     let parsed = rune_avif_parse::read_avif(&orig).unwrap();
@@ -724,12 +749,31 @@ fn avif_rgba_decodes_real_alpha_plane_and_enforces_budget_on_alpha_too() {
     // RGB channels match the opaque decode; alpha channel now carries the decoded luma plane.
     assert!(alpha_pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 255), "alpha plane must populate pixel alpha");
     for (orig_px, alpha_px) in base_pixels.as_chunks::<4>().0.iter().zip(alpha_pixels.as_chunks::<4>().0) {
+        #[cfg(target_vendor = "apple")]
+        {
+            let a = u16::from(alpha_px[3]);
+            if a == 0 {
+                assert_eq!(&alpha_px[..3], &[0, 0, 0]);
+            } else if a == 255 {
+                for c in 0..3 {
+                    assert!(alpha_px[c].abs_diff(orig_px[c]) <= 1, "c={c}");
+                }
+            } else {
+                // CGBitmapContext renders premultiplied RGBA8 before unpremultiplying.
+                for c in 0..3 {
+                    let got_p = ((u16::from(alpha_px[c]) * a + 127) / 255) as u8;
+                    let want_p = ((u16::from(orig_px[c]) * a + 127) / 255) as u8;
+                    assert!(got_p.abs_diff(want_p) <= 1, "c={c}, a={a}");
+                }
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
         assert_eq!(&orig_px[..3], &alpha_px[..3]);
     }
 
-    // Tighter pixel budget rejects the alpha AVIF inside rav1d too.
+    // Tighter pixel budget rejects the alpha AVIF inside the native decoder too.
     let too_tight = ImageLimits::new().with_max_pixels(u64::from(w) * u64::from(h) - 1);
-    assert_eq!(super::codec::decode_avif(&with_alpha, too_tight), Err(too_large()));
+    assert_eq!(super::codec::decode_avif(&with_alpha, too_tight, false), Err(too_large()));
 }
 
 #[test]
@@ -757,16 +801,21 @@ fn avif_brand_sniffing_includes_compatible_brands() {
     beyond[0..4].copy_from_slice(&(8u32 + 8 + 32 * 4).to_be_bytes());
     assert!(!is_avif(&beyond), "the ftyp's declared size bounds its brands");
 
-    // `avis` wins over `avif`: an image sequence is not a still.
+    // `avis` wins over `avif`: an image sequence is not a still, even with `avif` major brand.
     let sequence = bmff_box(b"ftyp", b"mif1\0\0\0\0avifavis");
     assert!(is_avif(&sequence));
     assert!(check_limits(&sequence).is_err(), "an image sequence stays refused");
+    let mut avif_with_compat_avis = avif.clone();
+    avif_with_compat_avis[16..20].copy_from_slice(b"avis");
+    assert_eq!(check_limits(&avif_with_compat_avis).err().map(|e| e.0.contains("animated")), Some(true));
+    #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+    assert_eq!(super::rgba(&avif_with_compat_avis).err().map(|e| e.0.contains("animated")), Some(true));
 }
 
 #[test]
 fn rejects_high_bit_depth_alpha_budgeted_by_the_planes_it_allocates() {
     // An alpha item is coded monochrome, but a malformed one can declare 4:2:0/4:2:2/4:4:4:
-    // rav1d then allocates three 16-bit planes (6 B/px), not the 2 B/px its samples suggest.
+    // the AV1 decoder then allocates three 16-bit planes (6 B/px), not the 2 B/px its samples suggest.
     // 8192x8192 passes at the RGBA budget (4 B/px) and at 2 B/px, but not at 6 B/px.
     let primary = seq_hdr_reduced(8192, 8192, false, false);
     let alpha_444 = seq_hdr_reduced(8192, 8192, true, false);
@@ -787,7 +836,7 @@ fn rejects_high_bit_depth_alpha_budgeted_by_the_planes_it_allocates() {
 }
 
 #[test]
-fn avif_container_probing_works_without_rav1d() {
+fn avif_container_probing_works_without_decoder() {
     let seq = seq_hdr_reduced(64, 32, false, false);
     let avif = build_avif(Some((64, 32)), &seq, None);
     assert!(is_avif(&avif));
@@ -861,7 +910,9 @@ fn prem_avif_container_unpremultiplies_and_zeros_transparent_rgb_end_to_end() {
     let img_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img");
     let color_orig = std::fs::read(img_dir.join("opencode-home-560.avif")).unwrap();
     let alpha_orig = std::fs::read(img_dir.join("opencode-streaming-560.avif")).unwrap();
-    let (w, h, _) = super::rgba(&color_orig).unwrap();
+    let Some((w, h, opaque)) = try_rgba(&color_orig) else {
+        return;
+    };
     let parsed_color = rune_avif_parse::read_avif(&color_orig).unwrap();
     let parsed_alpha = rune_avif_parse::read_avif(&alpha_orig).unwrap();
     let alpha = Some((Some((w, h)), parsed_alpha.primary_item.as_slice()));
@@ -878,26 +929,42 @@ fn prem_avif_container_unpremultiplies_and_zeros_transparent_rgb_end_to_end() {
 
     let mut saw_zero_alpha_nonzero_rgb = false;
     let mut saw_translucent_rounding_diff = false;
-    for (s, p) in straight.as_chunks::<4>().0.iter().zip(prem.as_chunks::<4>().0) {
-        assert_eq!(p[3], s[3]);
+    let reference = if cfg!(target_vendor = "apple") { &opaque } else { &straight };
+    for ((s, r), p) in straight.as_chunks::<4>().0.iter().zip(reference.as_chunks::<4>().0).zip(prem.as_chunks::<4>().0) {
         let a = s[3];
+        if cfg!(target_vendor = "apple") {
+            assert!(p[3].abs_diff(a) <= 1);
+        } else {
+            assert_eq!(p[3], a);
+        }
         if a == 0 {
-            if s[0] != 0 || s[1] != 0 || s[2] != 0 {
+            if r[0] != 0 || r[1] != 0 || r[2] != 0 {
                 saw_zero_alpha_nonzero_rgb = true;
             }
-            assert_eq!(&p[..3], &[0, 0, 0], "prem decode must zero RGB when alpha is 0");
+            if p[3] == 0 {
+                assert_eq!(&p[..3], &[0, 0, 0], "prem decode must zero RGB when alpha is 0");
+            }
         } else if a < 255 {
             let a32 = u32::from(a);
             for c in 0..3 {
-                let trunc = (u32::from(s[c]) * 255 / a32).min(255) as u8;
-                let round = ((u32::from(s[c]) * 255 + a32 / 2) / a32).min(255) as u8;
+                let trunc = (u32::from(r[c]) * 255 / a32).min(255) as u8;
+                let round = ((u32::from(r[c]) * 255 + a32 / 2) / a32).min(255) as u8;
                 if trunc != round {
                     saw_translucent_rounding_diff = true;
                 }
-                assert_eq!(p[c], round, "c={c}, s={}, a={a}", s[c]);
+                if cfg!(target_vendor = "apple") {
+                    let got_p = ((u32::from(p[c]) * a32 + 127) / 255) as u8;
+                    assert!(got_p.abs_diff(r[c].min(a)) <= 1, "c={c}, r={}, a={a}", r[c]);
+                } else {
+                    assert_eq!(p[c], round, "c={c}, s={}, a={a}", r[c]);
+                }
+            }
+        } else if cfg!(target_vendor = "apple") {
+            for c in 0..3 {
+                assert!(p[c].abs_diff(r[c]) <= 1, "c={c}");
             }
         } else {
-            assert_eq!(&p[..3], &s[..3]);
+            assert_eq!(&p[..3], &r[..3]);
         }
     }
     assert!(saw_zero_alpha_nonzero_rgb, "fixture must exercise transparent pixels with nonzero RGB");

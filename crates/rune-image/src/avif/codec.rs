@@ -1,224 +1,155 @@
-//! Direct native AVIF decoder built on `rune-avif-parse` and `rav1d`, with safe-Rust YUV conversion.
+//! Native AVIF still decoder dispatch over OS-native and runtime-loaded backends:
+//! - Apple (`target_vendor = "apple"`): `ImageIO` (`CGImageSource`) + `CoreGraphics`.
+//! - Unix non-Apple: runtime-loaded `libdav1d.so.7` (API 7.x, verified via `dav1d_version_api`)
+//!   with safe-Rust YUV conversion, falling back to `libheif.so.1` (`HEIF_COMPRESSION_AV1 = 4`).
+//! - Windows: runtime-loaded `dav1d.dll` (API 7.x) -> `heif.dll` -> Windows Imaging Component
+//!   (`CLSID_WICImagingFactory2` to `GUID_WICPixelFormat32bppRGBA`).
 //!
-//! Enforces the caller's [`ImageLimits`] in three layers:
-//! 1. Before opening `rav1d`: rejects zero-pixel budgets (since `0` disables `frame_size_limit`).
-//! 2. Inside `rav1d`: sets `Dav1dSettings::frame_size_limit` so oversized primary or alpha frames
-//!    fail with `ERANGE` before `rav1d` allocates frame planes.
-//! 3. After decoding each frame: validates dimensions and checked RGBA8 byte size before calling
-//!    `Vec::try_reserve_exact`, converting straight into the final RGBA8 buffer with no intermediate
-//!    full-frame RGB/RGBA16 allocation.
-#![allow(unsafe_code)]
-
-use std::ffi::c_int;
-use std::mem::MaybeUninit;
-use std::ptr::{self, NonNull};
-
-use rav1d::Dav1dResult;
-use rav1d::include::dav1d::data::Dav1dData;
-use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dLogger, Dav1dSettings};
-use rav1d::include::dav1d::picture::Dav1dPicture;
-use rav1d::src::lib::{
-    dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings, dav1d_get_picture,
-    dav1d_open, dav1d_picture_unref, dav1d_send_data,
-};
+//! Callers run `avif::limits::inspect_with` before entering this module so animated `avis`
+//! sequences and over-budget headers/OBUs fail pre-decode. Every backend also rejects zero-pixel
+//! budgets up front and validates dimensions and checked RGBA8 byte sizes before allocating pixel
+//! buffers.
+#![deny(unsafe_code)]
 
 use super::limits::too_large;
 use crate::{ImageError, ImageLimits};
 
+#[cfg(target_vendor = "apple")]
+mod apple;
+#[cfg(all(any(unix, windows), not(target_vendor = "apple")))]
 mod convert;
+#[cfg(all(any(unix, windows), not(target_vendor = "apple")))]
+mod dav1d;
+#[cfg(all(any(unix, windows), not(target_vendor = "apple")))]
+mod dynlib;
+#[cfg(all(any(unix, windows), not(target_vendor = "apple")))]
+mod libheif;
+#[cfg(all(any(unix, windows), not(target_vendor = "apple")))]
 mod picture;
+#[cfg(target_os = "windows")]
+mod wic;
 
-use convert::{apply_alpha, picture_to_rgba};
-use picture::seq_hdr;
+/// Prefix shared by all graceful codec-unavailable errors returned when no OS/runtime AVIF
+/// decoder is present (mirrors `HeifError::CodecUnavailable`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const CODEC_UNAVAILABLE_PREFIX: &str = "AVIF codec unavailable: ";
+
+/// Decoded straight-alpha RGBA8 AVIF frame plus flags indicating whether the backend already
+/// applied embedded ICC colour conversion or container `irot`/`imir` orientation.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DecodedAvif {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) pixels: Vec<u8>,
+    pub(super) icc_applied: bool,
+    pub(super) orientation_applied: bool,
+}
+
+#[cfg(all(any(unix, windows), not(target_vendor = "apple")))]
+enum BackendError {
+    Unavailable(String),
+    Fatal(ImageError),
+}
 
 #[cold]
 #[inline(never)]
-fn invalid(msg: &str) -> ImageError { ImageError(format!("AVIF: {msg}")) }
+#[cfg_attr(not(any(target_vendor = "apple", unix, windows)), allow(dead_code))]
+fn invalid(msg: &str) -> ImageError {
+    ImageError(format!("AVIF: {msg}"))
+}
 
-/// Wraps a parser, decoder or YUV conversion failure; outlined so the decode paths keep no formatting code.
 #[cold]
 #[inline(never)]
-fn avif_err(e: &dyn std::fmt::Display) -> ImageError { ImageError(format!("AVIF: {e}")) }
+#[cfg_attr(
+    not(all(any(unix, windows), not(target_vendor = "apple"))),
+    allow(dead_code)
+)]
+fn avif_err(e: &dyn std::fmt::Display) -> ImageError {
+    ImageError(format!("AVIF: {e}"))
+}
+
+#[cold]
+#[inline(never)]
+fn codec_unavailable(msg: &str) -> ImageError {
+    ImageError(format!("{CODEC_UNAVAILABLE_PREFIX}{msg}"))
+}
 
 /// Decodes an AVIF still to straight-alpha RGBA8 under `limits`.
-pub(super) fn decode_avif(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
-    let frame_size_limit = limits.rav1d_frame_size_limit().ok_or_else(too_large)?;
-    let parse_limits = rune_avif_parse::ParseLimits::new().with_ignore_oversized_icc(true);
-    let mut avif = rune_avif_parse::read_avif_with_limits(bytes, parse_limits).map_err(|e| avif_err(&e))?;
-    if avif.file_type.major_brand == rune_avif_parse::FourCc::AVIS {
-        return Err(invalid("animated AVIF is not supported"));
-    }
-    if avif.file_type.major_brand != rune_avif_parse::FourCc::AVIF {
-        return Err(invalid("ftyp major brand must be avif"));
-    }
-    if avif.grid.is_some() || avif.alpha_grid.is_some() {
-        return Err(invalid("grid-based AVIF collage is not supported"));
-    }
-    if avif.primary_item_type != Some(rune_avif_parse::FourCc::AV01) {
-        return Err(invalid("primary_item_id missing or type is not av01 in iinf box"));
+pub(super) fn decode_avif(
+    bytes: &[u8],
+    limits: ImageLimits,
+    has_icc: bool,
+) -> Result<DecodedAvif, ImageError> {
+    let frame_size_limit = limits.avif_frame_size_limit().ok_or_else(too_large)?;
+
+    #[cfg(target_vendor = "apple")]
+    {
+        let _ = frame_size_limit;
+        apple::decode_avif(bytes, limits, has_icc)
     }
 
-    let mut decoder = Rav1dDecoder::open(frame_size_limit)?;
-    let primary_av1 = std::mem::take(&mut avif.primary_item);
-    let primary = decoder.decode_still(&primary_av1)?;
-    let color_mc = seq_hdr(primary).map(|h| h.mtrx);
-    let (w, h, mut pixels) = picture_to_rgba(primary, limits)?;
-    drop(primary_av1);
-
-    if let Some(alpha_av1) = avif.alpha_item.take() {
-        let alpha = decoder.decode_still(&alpha_av1)?;
-        apply_alpha(alpha, w, h, &mut pixels, color_mc, avif.premultiplied_alpha)?;
-    }
-    Ok((w, h, pixels))
-}
-
-#[cfg(test)]
-pub(super) fn decode_av1_frame_with_limit(av1_bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
-    let frame_size_limit = limits.rav1d_frame_size_limit().ok_or_else(too_large)?;
-    let mut decoder = Rav1dDecoder::open(frame_size_limit)?;
-    let pic = decoder.decode_still(av1_bytes)?;
-    picture_to_rgba(pic, limits)
-}
-
-struct Rav1dDecoder {
-    ctx: Option<Dav1dContext>,
-    picture: Option<Dav1dPicture>,
-}
-
-impl Rav1dDecoder {
-    fn open(frame_size_limit: u32) -> Result<Self, ImageError> {
-        if frame_size_limit == 0 {
-            return Err(too_large());
-        }
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
-        let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
-        // SAFETY: `settings` points to valid uninitialized storage for `Dav1dSettings`, which
-        // `dav1d_default_settings` completely initializes.
-        let settings = unsafe {
-            dav1d_default_settings(NonNull::from(&mut settings).cast());
-            settings.assume_init_mut()
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    {
+        let _ = has_icc;
+        let dav1d_err = match dav1d::decode_avif(bytes, limits, frame_size_limit) {
+            Ok(decoded) => return Ok(decoded),
+            Err(BackendError::Fatal(err)) => return Err(err),
+            Err(BackendError::Unavailable(msg)) => msg,
         };
-        settings.n_threads = threads.min(256) as c_int;
-        settings.max_frame_delay = 1;
-        settings.apply_grain = 1;
-        settings.frame_size_limit = frame_size_limit;
-        // SAFETY: A `None` callback disables logging without calling any callback function.
-        settings.logger = unsafe { Dav1dLogger::new(None, None) };
-
-        let mut ctx = None;
-        // SAFETY: Both pointers are valid, non-null, and live for the duration of `dav1d_open`.
-        let res = unsafe { dav1d_open(Some(NonNull::from(&mut ctx)), Some(NonNull::from(settings))) };
-        check_rav1d(res)?;
-        if ctx.is_none() {
-            return Err(invalid("rav1d failed to initialize decoder context"));
+        match libheif::decode_avif(bytes, limits) {
+            Ok(decoded) => Ok(decoded),
+            Err(BackendError::Fatal(err)) => Err(err),
+            Err(BackendError::Unavailable(heif_err)) => {
+                Err(codec_unavailable(&format!("{dav1d_err}; {heif_err}")))
+            }
         }
-        Ok(Self { ctx, picture: None })
     }
 
-    /// Decodes a single AVIF item (one AV1 temporal unit) and keeps its final picture alive until
-    /// the next decode call or drop.
-    fn decode_still(&mut self, av1_data: &[u8]) -> Result<&Dav1dPicture, ImageError> {
-        if av1_data.is_empty() {
-            return Err(invalid("empty AV1 bitstream"));
-        }
-        if let Some(old) = &mut self.picture {
-            // SAFETY: `old` was returned by `dav1d_get_picture` and has not yet been unref'd.
-            unsafe { dav1d_picture_unref(Some(NonNull::from(old))) };
-            self.picture = None;
-        }
-        let ctx = self.ctx.ok_or_else(|| invalid("decoder closed"))?;
-        let pic = decode_temporal_unit(ctx, av1_data)?;
-        Ok(self.picture.insert(pic))
-    }
-}
-
-impl Drop for Rav1dDecoder {
-    fn drop(&mut self) {
-        if let Some(pic) = &mut self.picture {
-            // SAFETY: `pic` was produced by `dav1d_get_picture` and is unref'd once here.
-            unsafe { dav1d_picture_unref(Some(NonNull::from(pic))) };
-        }
-        // SAFETY: `self.ctx` came from `dav1d_open` (or is `None`) and is closed once here.
-        unsafe { dav1d_close(Some(NonNull::from(&mut self.ctx))) };
-    }
-}
-
-/// Feeds one AV1 temporal unit to `ctx` and returns the final decoded layer picture.
-fn decode_temporal_unit(ctx: Dav1dContext, av1_data: &[u8]) -> Result<Dav1dPicture, ImageError> {
-    let mut data = Dav1dData::default();
-    let mut last_pic: Option<Dav1dPicture> = None;
-
-    let send_res = (|| -> Result<(), ImageError> {
-        // SAFETY: `data` is a valid default-initialized `Dav1dData`; `dav1d_data_create`
-        // allocates `av1_data.len()` writable bytes and returns null on failure.
-        let buf = unsafe { dav1d_data_create(Some(NonNull::from(&mut data)), av1_data.len()) };
-        let Some(buf) = NonNull::new(buf) else {
-            return Err(too_large());
+    #[cfg(target_os = "windows")]
+    {
+        let _ = has_icc;
+        let dav1d_err = match dav1d::decode_avif(bytes, limits, frame_size_limit) {
+            Ok(decoded) => return Ok(decoded),
+            Err(BackendError::Fatal(err)) => return Err(err),
+            Err(BackendError::Unavailable(msg)) => msg,
         };
-        // SAFETY: `buf` points to a newly allocated, non-overlapping buffer of `av1_data.len()`
-        // bytes owned by `data`.
-        unsafe { ptr::copy_nonoverlapping(av1_data.as_ptr(), buf.as_ptr(), av1_data.len()) };
-
-        loop {
-            // SAFETY: `ctx` is an open `Dav1dContext` and `data` is valid.
-            let res = unsafe { dav1d_send_data(Some(ctx), Some(NonNull::from(&mut data))) };
-            if res.0 == 0 {
-                return Ok(());
-            }
-            let mut pending = Dav1dPicture::default();
-            // SAFETY: `ctx` is open and `pending` is valid default-initialized storage.
-            let drain = unsafe { dav1d_get_picture(Some(ctx), Some(NonNull::from(&mut pending))) };
-            if drain.0 != 0 {
-                // SAFETY: `pending` is valid to unref even after a non-zero `dav1d_get_picture`.
-                unsafe { dav1d_picture_unref(Some(NonNull::from(&mut pending))) };
-                return check_rav1d(res);
-            }
-            if let Some(mut prev) = last_pic.replace(pending) {
-                // SAFETY: `prev` was returned by `dav1d_get_picture` and is being discarded.
-                unsafe { dav1d_picture_unref(Some(NonNull::from(&mut prev))) };
-            }
+        let heif_err = match libheif::decode_avif(bytes, limits) {
+            Ok(decoded) => return Ok(decoded),
+            Err(BackendError::Fatal(err)) => return Err(err),
+            Err(BackendError::Unavailable(msg)) => msg,
+        };
+        match wic::decode_avif(bytes, limits) {
+            Ok(decoded) => Ok(decoded),
+            Err(BackendError::Fatal(err)) => Err(err),
+            Err(BackendError::Unavailable(wic_err)) => Err(codec_unavailable(&format!(
+                "{dav1d_err}; {heif_err}; {wic_err}"
+            ))),
         }
-    })();
-
-    // SAFETY: `dav1d_data_unref` safely releases any buffer still owned by `data`.
-    unsafe { dav1d_data_unref(Some(NonNull::from(&mut data))) };
-    if let Err(err) = send_res {
-        if let Some(mut prev) = last_pic {
-            // SAFETY: `prev` was returned by `dav1d_get_picture` and must be freed on error.
-            unsafe { dav1d_picture_unref(Some(NonNull::from(&mut prev))) };
-        }
-        return Err(err);
     }
 
-    loop {
-        let mut pic = Dav1dPicture::default();
-        // SAFETY: `ctx` is open and `pic` is valid default-initialized storage.
-        let res = unsafe { dav1d_get_picture(Some(ctx), Some(NonNull::from(&mut pic))) };
-        if res.0 != 0 {
-            // SAFETY: `pic` is valid to unref after a non-zero `dav1d_get_picture`.
-            unsafe { dav1d_picture_unref(Some(NonNull::from(&mut pic))) };
-            if let Some(pic) = last_pic {
-                return Ok(pic);
-            }
-            if res.0 == -(libc::EAGAIN as c_int) {
-                return Err(invalid("no frame decoded"));
-            }
-            check_rav1d(res)?;
-            return Err(invalid("no frame decoded"));
-        }
-        if let Some(mut prev) = last_pic.replace(pic) {
-            // SAFETY: `prev` was returned by `dav1d_get_picture` and is superseded by `pic`.
-            unsafe { dav1d_picture_unref(Some(NonNull::from(&mut prev))) };
-        }
+    #[cfg(not(any(target_vendor = "apple", unix, windows)))]
+    {
+        let _ = (bytes, has_icc, frame_size_limit);
+        Err(codec_unavailable(
+            "no native AVIF decoder backend on this target",
+        ))
     }
 }
 
-fn check_rav1d(res: Dav1dResult) -> Result<(), ImageError> {
-    if res.0 == 0 {
-        Ok(())
-    } else if res.0 == -(libc::ERANGE as c_int) {
-        Err(too_large())
-    } else {
-        Err(avif_err(&format_args!("rav1d error ({})", res.0.unsigned_abs())))
+#[cfg(all(test, any(unix, windows), not(target_vendor = "apple")))]
+pub(super) fn dav1d_available() -> bool {
+    dav1d::is_available()
+}
+
+#[cfg(all(test, any(unix, windows), not(target_vendor = "apple")))]
+pub(super) fn decode_av1_frame_with_limit(
+    av1_bytes: &[u8],
+    limits: ImageLimits,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    let frame_size_limit = limits.avif_frame_size_limit().ok_or_else(too_large)?;
+    match dav1d::decode_av1_frame_with_limit(av1_bytes, limits, frame_size_limit) {
+        Ok(decoded) => Ok(decoded),
+        Err(BackendError::Fatal(err)) => Err(err),
+        Err(BackendError::Unavailable(msg)) => Err(codec_unavailable(&msg)),
     }
 }

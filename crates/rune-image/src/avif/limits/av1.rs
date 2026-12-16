@@ -58,7 +58,7 @@ pub(super) fn check_bitstream(mut data: &[u8], is_alpha: bool, has_alpha: bool, 
             1 => {
                 let hdr = parse_seq_hdr(payload)?;
                 let sample_bytes = if hdr.high_bit_depth { 2u64 } else { 1 };
-                // Budget the planes `rav1d` actually allocates: an alpha item is mono by spec but
+                // Budget the planes the AV1 decoder actually allocates: an alpha item is mono by spec but
                 // may declare 4:2:0/4:2:2/4:4:4, which costs three samples a pixel at its bit
                 // depth, and the primary carries one more plane when an alpha item exists.
                 let plane_channels = if hdr.monochrome { 1u64 } else { 3 };
@@ -194,7 +194,7 @@ fn parse_seq_hdr(payload: &[u8]) -> Result<SeqHdr, ImageError> {
     })
 }
 
-/// Checks an AV1 frame header's `frame_size_override` dimensions: rav1d reads `width_bits` /
+/// Checks an AV1 frame header's `frame_size_override` dimensions: `dav1d` reads `width_bits` /
 /// `height_bits` without clamping against the sequence header's `max_width` / `max_height`.
 fn check_frame_hdr(payload: &[u8], seq: &SeqHdr, temporal_id: u8, spatial_id: u8, bpp: u64, limits: ImageLimits) -> Result<(), ImageError> {
     if seq.reduced { return Ok(()); }

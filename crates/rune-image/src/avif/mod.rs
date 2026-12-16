@@ -1,4 +1,4 @@
-//! AVIF stills (`avif` feature), decoded natively by `rav1d` (a pure-Rust port of `dav1d`) as
+//! AVIF stills (`avif` feature), decoded via OS-native or runtime-loaded decoders as
 //! straight-alpha sRGB RGBA8. Animated AVIF (`avis`) is rejected natively; on the web the browser
 //! decodes its first frame.
 use crate::{ImageError, ImageLimits};
@@ -55,15 +55,21 @@ pub(super) fn is_avif(bytes: &[u8]) -> bool {
 }
 
 /// Decodes an AVIF still to straight-alpha sRGB RGBA8 under `limits`, enforcing the budget in
-/// preflight, inside `rav1d` (`Dav1dSettings::frame_size_limit`), and again before allocating the
-/// RGBA8 conversion buffer.
+/// preflight, inside the native decoder (`Dav1dSettings::frame_size_limit` / header bounds), and
+/// again before allocating the RGBA8 conversion buffer.
 #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 pub(super) fn rgba_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
     let icc = limits::inspect_with(bytes, limits)?;
     let orientation = orientation::parse_orientation(bytes).unwrap_or_default();
-    let (w, h, mut pixels) = codec::decode_avif(bytes, limits)?;
-    super::icc::convert_rgba_to_srgb(icc, &mut pixels);
-    orientation.apply_rgba(w, h, pixels)
+    let mut decoded = codec::decode_avif(bytes, limits, icc.is_some())?;
+    if !decoded.icc_applied {
+        super::icc::convert_rgba_to_srgb(icc, &mut decoded.pixels);
+    }
+    if decoded.orientation_applied {
+        Ok((decoded.width, decoded.height, decoded.pixels))
+    } else {
+        orientation.apply_rgba(decoded.width, decoded.height, decoded.pixels)
+    }
 }
 
 #[cfg(all(feature = "avif", target_arch = "arm"))]
@@ -80,6 +86,11 @@ pub(super) fn rgba_with_limits(_: &[u8], _: ImageLimits) -> Result<(u32, u32, Ve
 #[cfg_attr(not(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))), allow(dead_code))]
 pub(super) fn rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ImageError> {
     rgba_with_limits(bytes, ImageLimits::new())
+}
+
+#[cfg(all(test, feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+pub(crate) fn is_codec_unavailable(err: &ImageError) -> bool {
+    err.0.starts_with(codec::CODEC_UNAVAILABLE_PREFIX)
 }
 
 /// Validates decoded dimensions and checked RGBA8 byte size against [`ImageLimits`] before

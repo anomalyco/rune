@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::{ImageCache, ImageLimits, MAX_ALLOC, MAX_PIXELS, MAX_SIDE};
 
 #[test]
-fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
+fn image_limits_clamps_above_global_caps_and_computes_avif_limit() {
     let def = ImageLimits::default();
     assert_eq!(def, ImageLimits::new());
     assert_eq!(def.max_side(), MAX_SIDE);
@@ -47,7 +47,7 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
     assert_eq!(stream_zero.stream_animations_over(), Some(0));
     assert!(!stream_zero.is_default());
     assert_eq!(ImageLimits::new().with_stream_animations_over(u64::MAX).stream_animations_over(), Some(MAX_ALLOC));
-    assert_eq!(def.rav1d_frame_size_limit(), Some(MAX_SIDE * MAX_SIDE));
+    assert_eq!(def.avif_frame_size_limit(), Some(MAX_SIDE * MAX_SIDE));
 
     // Values above global caps clamp down.
     let clamped = ImageLimits::new()
@@ -58,15 +58,15 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
     assert_eq!(clamped, def);
 
     // Effective pixel budget takes the minimum of max_pixels, max_side^2, and max_alloc / 4.
-    assert_eq!(ImageLimits::new().with_max_side(100).rav1d_frame_size_limit(), Some(10_000));
-    assert_eq!(ImageLimits::new().with_max_pixels(500).rav1d_frame_size_limit(), Some(500));
-    assert_eq!(ImageLimits::new().with_max_alloc(1_000).rav1d_frame_size_limit(), Some(250));
+    assert_eq!(ImageLimits::new().with_max_side(100).avif_frame_size_limit(), Some(10_000));
+    assert_eq!(ImageLimits::new().with_max_pixels(500).avif_frame_size_limit(), Some(500));
+    assert_eq!(ImageLimits::new().with_max_alloc(1_000).avif_frame_size_limit(), Some(250));
 
-    // Zero effective pixel budget returns None so 0 is never passed to rav1d (where 0 = unlimited).
-    assert_eq!(ImageLimits::new().with_max_side(0).rav1d_frame_size_limit(), None);
-    assert_eq!(ImageLimits::new().with_max_pixels(0).rav1d_frame_size_limit(), None);
-    assert_eq!(ImageLimits::new().with_max_alloc(3).rav1d_frame_size_limit(), None);
-    assert_eq!(ImageLimits::new().with_max_alloc(4).rav1d_frame_size_limit(), Some(1));
+    // Zero effective pixel budget returns None so 0 is never passed to libdav1d (where 0 = unlimited).
+    assert_eq!(ImageLimits::new().with_max_side(0).avif_frame_size_limit(), None);
+    assert_eq!(ImageLimits::new().with_max_pixels(0).avif_frame_size_limit(), None);
+    assert_eq!(ImageLimits::new().with_max_alloc(3).avif_frame_size_limit(), None);
+    assert_eq!(ImageLimits::new().with_max_alloc(4).avif_frame_size_limit(), Some(1));
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -141,13 +141,13 @@ fn image_limits_source_limits_opt_in_commutativity_and_cache_keys() {
     assert!(!huge.source_fits_alloc(16_000, 10_000, 4));
     assert!(huge.with_max_source_alloc(700 * 1024 * 1024).source_fits_alloc(16_000, 10_000, 4));
 
-    // rav1d_frame_size_limit saturates at u32::MAX instead of wrapping/truncating to 0.
+    // avif_frame_size_limit saturates at u32::MAX instead of wrapping/truncating to 0.
     let huge_src = ImageLimits::new()
         .with_max_source_side(100_000)
         .with_max_source_pixels(10_000_000_000)
         .with_max_source_alloc(u64::MAX)
         .for_source_decode();
-    assert_eq!(huge_src.rav1d_frame_size_limit(), Some(u32::MAX));
+    assert_eq!(huge_src.avif_frame_size_limit(), Some(u32::MAX));
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]

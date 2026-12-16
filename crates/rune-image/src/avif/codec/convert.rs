@@ -2,14 +2,14 @@
 
 use std::ffi::c_int;
 
-use rav1d::include::dav1d::headers::{DAV1D_MC_IDENTITY, DAV1D_MC_UNKNOWN, Dav1dMatrixCoefficients};
-use rav1d::include::dav1d::picture::Dav1dPicture;
+use super::dav1d::{DAV1D_MC_IDENTITY, DAV1D_MC_UNKNOWN, Dav1dMatrixCoefficients, Dav1dPicture};
 
 use super::super::checked_rgba_bytes_with;
 use super::super::limits::too_large;
 use super::invalid;
 use super::picture::{
-    Chroma, Matrix, picture_chroma, picture_matrix, picture_range, plane_u8, plane_u16, seq_hdr,
+    Chroma, Matrix, Plane, picture_chroma, picture_matrix, picture_range, plane_u8, plane_u16,
+    seq_hdr,
 };
 use crate::{ImageError, ImageLimits};
 
@@ -84,34 +84,6 @@ impl Sample for u16 {
     const MAX_BPC: u32 = 16;
     #[inline]
     fn to_i32(self) -> i32 { i32::from(self) }
-}
-
-#[derive(Clone, Copy)]
-struct Plane<'a, T> {
-    data: &'a [T],
-    stride: usize,
-}
-
-impl<'a, T> Plane<'a, T> {
-    #[inline]
-    fn new(data: &'a [T], stride: usize) -> Self { Self { data, stride } }
-
-    fn validate(self, w: usize, h: usize) -> Result<(), ImageError> {
-        if w == 0 || h == 0 || self.stride < w {
-            return Err(invalid("invalid plane dimensions"));
-        }
-        let needed = (h - 1).checked_mul(self.stride).and_then(|n| n.checked_add(w)).ok_or_else(too_large)?;
-        if self.data.len() < needed {
-            return Err(invalid("plane buffer is smaller than image dimensions"));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn row(self, y: usize, w: usize) -> &'a [T] {
-        let start = y * self.stride;
-        &self.data[start..start + w]
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -221,27 +193,28 @@ pub(super) fn picture_to_rgba(pic: &Dav1dPicture, limits: ImageLimits) -> Result
 
     match (chroma, bpc) {
         (Chroma::Mono, 8) => {
-            let (y, ys) = plane_u8(pic, 0, w, h, chroma)?;
-            convert_mono(Plane::new(y, ys), w, h, 8, range, &mut pixels)?;
+            let y = plane_u8(pic, 0, w, h, chroma)?;
+            convert_mono(y, w, h, 8, range, &mut pixels)?;
         }
         (Chroma::Mono, _) => {
-            let (y, ys) = plane_u16(pic, 0, w, h, chroma)?;
-            convert_mono(Plane::new(&y, ys), w, h, bpc, range, &mut pixels)?;
+            let y = plane_u16(pic, 0, w, h, chroma)?;
+            convert_mono(y.as_plane(), w, h, bpc, range, &mut pixels)?;
         }
         (_, 8) => {
             let matrix = ColorMatrix::from_picture(picture_matrix(pic)?);
-            let (y, ys) = plane_u8(pic, 0, w, h, chroma)?;
-            let (u, us) = plane_u8(pic, 1, w, h, chroma)?;
-            let (v, vs) = plane_u8(pic, 2, w, h, chroma)?;
-            let planes = YuvPlanes { y: Plane::new(y, ys), u: Plane::new(u, us), v: Plane::new(v, vs) };
+            let planes = YuvPlanes {
+                y: plane_u8(pic, 0, w, h, chroma)?,
+                u: plane_u8(pic, 1, w, h, chroma)?,
+                v: plane_u8(pic, 2, w, h, chroma)?,
+            };
             convert_color(planes, w, h, 8, chroma, matrix, range, &mut pixels)?;
         }
         (_, _) => {
             let matrix = ColorMatrix::from_picture(picture_matrix(pic)?);
-            let (y, ys) = plane_u16(pic, 0, w, h, chroma)?;
-            let (u, us) = plane_u16(pic, 1, w, h, chroma)?;
-            let (v, vs) = plane_u16(pic, 2, w, h, chroma)?;
-            let planes = YuvPlanes { y: Plane::new(&y, ys), u: Plane::new(&u, us), v: Plane::new(&v, vs) };
+            let y = plane_u16(pic, 0, w, h, chroma)?;
+            let u = plane_u16(pic, 1, w, h, chroma)?;
+            let v = plane_u16(pic, 2, w, h, chroma)?;
+            let planes = YuvPlanes { y: y.as_plane(), u: u.as_plane(), v: v.as_plane() };
             convert_color(planes, w, h, bpc, chroma, matrix, range, &mut pixels)?;
         }
     }
@@ -433,11 +406,11 @@ pub(super) fn apply_alpha(
     let (w_usize, h_usize) = (w as usize, h as usize);
     validate_dst(w_usize, h_usize, pixels)?;
     if bpc == 8 {
-        let (y, stride) = plane_u8(alpha, 0, w_usize, h_usize, chroma)?;
-        write_alpha_plane(Plane::new(y, stride), w_usize, h_usize, 8, range, pixels, premultiplied)
+        let y = plane_u8(alpha, 0, w_usize, h_usize, chroma)?;
+        write_alpha_plane(y, w_usize, h_usize, 8, range, pixels, premultiplied)
     } else {
-        let (y, stride) = plane_u16(alpha, 0, w_usize, h_usize, chroma)?;
-        write_alpha_plane(Plane::new(&y, stride), w_usize, h_usize, bpc, range, pixels, premultiplied)
+        let y = plane_u16(alpha, 0, w_usize, h_usize, chroma)?;
+        write_alpha_plane(y.as_plane(), w_usize, h_usize, bpc, range, pixels, premultiplied)
     }
 }
 

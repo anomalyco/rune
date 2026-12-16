@@ -1,5 +1,5 @@
 //! Pre-decode ISO-BMFF and AV1 header validation so oversized or malformed AVIF inputs fail
-//! before `rav1d` or the browser allocates raster buffers.
+//! before the native decoder or the browser allocates raster buffers.
 
 mod av1;
 
@@ -46,7 +46,11 @@ fn inspect_with_dims(bytes: &[u8], limits: ImageLimits) -> Result<(Option<&[u8]>
     let first = top.next_box()?.ok_or_else(|| invalid("empty file"))?;
     if first.kind != *b"ftyp" { return Err(invalid("ftyp box must occur first")); }
     let brand = first.data.get(..4).ok_or_else(|| invalid("truncated ftyp"))?;
-    if brand == b"avis" { return Err(invalid("animated AVIF is not supported")); }
+    let has_compat_avis = first
+        .data
+        .get(8..)
+        .is_some_and(|c| c.as_chunks::<4>().0.iter().any(|b| b == b"avis"));
+    if brand == b"avis" || has_compat_avis { return Err(invalid("animated AVIF is not supported")); }
     if brand != b"avif" { return Err(invalid("ftyp major brand must be avif")); }
 
     let mut meta = None;

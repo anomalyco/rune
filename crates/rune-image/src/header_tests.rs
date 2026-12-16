@@ -617,6 +617,21 @@ fn avis_header_bounds_tracks_frames_duration_and_scan_limit() {
     assert_eq!(check(&build_avis(b"avis", b"avismsf1", Some((32, 32)), (1000, 1000), std::slice::from_ref(&ok_track))), Ok(()));
     assert_eq!(check(&build_avis(b"avis", b"avismsf1", None, (1000, 1000), std::slice::from_ref(&ok_track))), Ok(()), "moov-only avis");
     assert_eq!(check(&build_avis(b"msf1", b"avismsf1", None, (1000, 1000), std::slice::from_ref(&ok_track))), Ok(()), "compat brand avis");
+    let mixed_avif_avis = build_avis(b"avif", b"avismsf1", Some((32, 32)), (1000, 1000), std::slice::from_ref(&ok_track));
+    assert_eq!(check(&mixed_avif_avis), Ok(()), "avif major with compat avis must route through check_avis");
+    assert_eq!(
+        crate::avif::dimensions_with_limits(&mixed_avif_avis, crate::ImageLimits::new())
+            .err()
+            .map(|e| e.0.contains("animated")),
+        Some(true),
+        "still-only AVIF preflight must reject avif major with compat avis"
+    );
+    #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+    assert_eq!(
+        crate::avif::rgba(&mixed_avif_avis).err().map(|e| e.0.contains("animated")),
+        Some(true),
+        "native still AVIF decode must reject avif major with compat avis before decoder dispatch"
+    );
     assert_eq!(check(&build_avis(b"avis", b"avis", Some((32, 32)), (1000, 1000), &[ok_track.clone(), ok_track.clone()])), Ok(()), "color + alpha tracks");
 
     // Large mdat after moov does not trip the header scan limit.

@@ -10,12 +10,19 @@ use std::fmt;
 
 use crate::{ColorGamut, ImageError, ImageLimits};
 
-#[cfg(all(feature = "heif", any(unix, windows)))]
-mod abi;
+#[cfg(any(
+    all(feature = "heif", any(unix, windows)),
+    all(
+        feature = "avif",
+        any(unix, windows),
+        not(any(target_vendor = "apple", target_arch = "arm"))
+    )
+))]
+pub(crate) mod abi;
 #[cfg(all(feature = "heif", any(unix, windows)))]
 mod codec;
 #[cfg_attr(not(any(test, all(feature = "heif", any(unix, windows)))), allow(dead_code))]
-mod guard;
+pub(crate) mod guard;
 mod header;
 #[cfg(test)]
 #[path = "tests.rs"]
