@@ -243,7 +243,7 @@ impl El {
         }
         if let Some(t) = &mut self.text {
             if let Some(path) = path {
-                rune_core::render_used::mark_layer_effects();
+                rune_core::render_used::mark_layer_isolation();
                 t.selectable = false;
                 t.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false);
                 let next = Some(Box::new(path));

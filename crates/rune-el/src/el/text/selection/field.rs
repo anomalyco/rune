@@ -186,7 +186,7 @@ impl El {
     /// or code block), while plain Return in a paragraph calls `on_submit` — or presses the
     /// [`El::default_button`] when the field has none.
     pub fn on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects(); if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+        rune_core::render_used::mark_layer_isolation(); if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.submit = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
         }
         self

@@ -562,9 +562,9 @@ pub fn canvas_vector_fit(scene: std::sync::Arc<crate::VectorScene>, time_secs: f
 }
 
 macro_rules! live_binding_setters {
-    (@reg) => {}; (@reg layer) => { rune_core::render_used::mark_layer_effects(); };
+    (@reg) => {}; (@reg layer) => { rune_core::render_used::mark_layer_isolation(); }; (@reg layer_iso_warm) => { rune_core::render_used::mark_layer_isolation(); rune_core::render_used::mark_effect_warm(); };
     (@reg layer_warm) => { rune_core::render_used::mark_layer_effects(); rune_core::render_used::mark_effect_warm(); };
-    (@reg layer_warm_vector) => { rune_core::render_used::mark_layer_effects(); rune_core::render_used::mark_effect_warm(); crate::el::used::mark_vector(); };
+    (@reg layer_warm_vector) => { rune_core::render_used::mark_layer_isolation(); rune_core::render_used::mark_effect_warm(); crate::el::used::mark_vector(); };
     ($($(#[$meta:meta])* $name:ident ($ty:ty => $prop:ident $(, $hook:ident)?);)*) => {$(
         $(#[$meta])*
         pub fn $name(mut self, value: impl Into<crate::live::Binding<$ty>>) -> Self {
@@ -578,7 +578,7 @@ macro_rules! live_binding_setters {
 impl El {
     live_binding_setters! {
         /// Bind opacity directly to a latest-wins value, without rebuilding or laying out the view.
-        live_opacity(f32 => Opacity, layer_warm);
+        live_opacity(f32 => Opacity, layer_iso_warm);
         /// Bind a subtree's Gaussian blur (sigma in points), optionally smoothed with `Live::smooth`.
         live_blur(f32 => Blur, layer_warm);
         /// Bind an additive parent-space offset in points. Descendants and hit tests follow it.

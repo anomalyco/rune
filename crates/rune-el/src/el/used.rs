@@ -66,7 +66,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(feature = "text-edit")]
     {
         USED_EDIT.store(true, Ordering::Relaxed);
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
     }
 }
 
@@ -87,7 +87,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[inline(always)]
 #[doc(hidden)] pub fn mark_selection() {
     USED_SELECTION.store(true, Ordering::Relaxed);
-    rune_core::render_used::mark_layer_effects();
+    rune_core::render_used::mark_layer_isolation();
 }
 
 /// Marks the custom element-shader subsystem and the lazy runtime WGSL compiler latch used
@@ -116,7 +116,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[inline(always)]
 #[doc(hidden)] pub fn mark_virtual() {
     USED_VIRTUAL.store(true, Ordering::Relaxed);
-    rune_core::render_used::mark_layer_effects();
+    rune_core::render_used::mark_layer_isolation();
 }
 
 /// Marks the clipboard subsystem used.
@@ -159,7 +159,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {
         USED_POPUP_MENU.store(true, Ordering::Relaxed);
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
     }
 }
 

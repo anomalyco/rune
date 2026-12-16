@@ -166,7 +166,7 @@ impl El {
 
     fn native_view_inner(mut self, view: HostedNativeView) -> Self {
         crate::el::used::mark_native_view();
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.cold_mut().native_view = Some(view);
         self
     }
