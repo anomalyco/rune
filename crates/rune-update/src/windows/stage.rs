@@ -228,7 +228,8 @@ impl WindowsPlatform {
     }
 
     pub(super) fn verify_dir(&self, app: &Path) -> Result<(), String> {
-        if !app.join(&self.exe_name).is_file() {
+        let files = bundle::validate_and_collect_binaries(app)?;
+        if !bundle::has_regular_file(&app.join(&self.exe_name))? {
             return Err(format!("the update has no {}", self.exe_name));
         }
         verify_publisher_policy_supported(&self.config.trust.windows_publisher)
@@ -238,13 +239,13 @@ impl WindowsPlatform {
             self.config.trust.windows_publisher,
             crate::trust::WindowsPublisherPolicy::Disabled
         ) {
-            let mut files = Vec::new();
-            bundle::binaries(app, &mut files);
             for file in &files {
                 crate::authenticode::verify_file(file, &self.config.trust.windows_publisher)
                     .map_err(|e| e.to_string())?;
             }
         }
+        #[cfg(not(feature = "authenticode"))]
+        let _ = files;
         Ok(())
     }
 
@@ -378,6 +379,54 @@ pub(super) fn default_windows_targets() -> Vec<String> {
         _ => &["windows-x64-zst", "windows-x86_64", "windows-x64"],
     };
     keys.iter().map(|s| (*s).to_owned()).collect()
+}
+
+const MAX_BUNDLE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+pub(super) fn validate_and_collect_binaries(root: &Path) -> Result<Vec<PathBuf>, String> {
+    bundle::ensure_real_dir(root, "bundle directory")?;
+    let mut stack = vec![root.to_path_buf()];
+    let mut binaries = Vec::new();
+    let mut entries_seen = 0usize;
+    let mut total_bytes = 0u64;
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("could not read bundle dir {}: {e}", dir.display()))?;
+        for entry in entries {
+            let path = entry
+                .map_err(|e| format!("could not read bundle entry in {}: {e}", dir.display()))?
+                .path();
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+            if bundle::is_reparse_or_symlink(&meta) {
+                return Err(bundle::reparse_err(&path));
+            }
+            entries_seen += 1;
+            if entries_seen > bundle::MAX_BUNDLE_ENTRIES {
+                return Err(format!(
+                    "bundle exceeds {} entries",
+                    bundle::MAX_BUNDLE_ENTRIES
+                ));
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total_bytes = total_bytes
+                    .checked_add(meta.len())
+                    .filter(|&n| n <= MAX_BUNDLE_BYTES)
+                    .ok_or_else(|| format!("bundle exceeds {MAX_BUNDLE_BYTES} bytes"))?;
+                if bundle::has_binary_ext(&path) {
+                    binaries.push(path);
+                }
+            } else {
+                return Err(format!(
+                    "refusing unsupported bundle entry: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(binaries)
 }
 
 #[cfg(all(test, feature = "ed25519-sign"))]
