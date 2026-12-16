@@ -801,10 +801,13 @@ fn avif_brand_sniffing_includes_compatible_brands() {
     beyond[0..4].copy_from_slice(&(8u32 + 8 + 32 * 4).to_be_bytes());
     assert!(!is_avif(&beyond), "the ftyp's declared size bounds its brands");
 
-    // `avis` wins over `avif`: an image sequence is not a still.
+    // `avis` wins over `avif`: an image sequence is not a still, even with `avif` major brand.
     let sequence = bmff_box(b"ftyp", b"mif1\0\0\0\0avifavis");
     assert!(is_avif(&sequence));
     assert!(check_limits(&sequence).is_err(), "an image sequence stays refused");
+    let mut avif_with_compat_avis = avif.clone();
+    avif_with_compat_avis[16..20].copy_from_slice(b"avis");
+    assert_eq!(check_limits(&avif_with_compat_avis).err().map(|e| e.0.contains("animated")), Some(true));
 }
 
 #[test]

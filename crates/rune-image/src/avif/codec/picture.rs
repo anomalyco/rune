@@ -1,7 +1,8 @@
 #![allow(unsafe_code)]
 
-use std::borrow::Cow;
+use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
+use std::ptr::NonNull;
 
 use super::dav1d::{
     DAV1D_MC_BT470BG, DAV1D_MC_BT601, DAV1D_MC_BT709, DAV1D_MC_BT2020_CL, DAV1D_MC_BT2020_NCL,
@@ -61,7 +62,9 @@ pub(super) fn picture_matrix(pic: &Dav1dPicture) -> Result<Matrix, ImageError> {
         DAV1D_MC_SMPTE_YCGCO => Ok(Matrix::YCgCo),
         DAV1D_MC_BT709 => Ok(Matrix::Standard(StandardMatrix::Bt709)),
         DAV1D_MC_FCC => Ok(Matrix::Standard(StandardMatrix::Fcc)),
-        DAV1D_MC_BT470BG | DAV1D_MC_BT601 | DAV1D_MC_UNKNOWN => Ok(Matrix::Standard(StandardMatrix::Bt601)),
+        DAV1D_MC_BT470BG | DAV1D_MC_BT601 | DAV1D_MC_UNKNOWN => {
+            Ok(Matrix::Standard(StandardMatrix::Bt601))
+        }
         DAV1D_MC_SMPTE240 => Ok(Matrix::Standard(StandardMatrix::Smpte240)),
         DAV1D_MC_BT2020_NCL | DAV1D_MC_BT2020_CL => Ok(Matrix::Standard(StandardMatrix::Bt2020)),
         _ => Err(invalid("unsupported matrix coefficients")),
@@ -78,51 +81,219 @@ pub(super) fn plane_dims(w: usize, h: usize, plane: usize, chroma: Chroma) -> (u
     ((w + sx) >> sx, (h + sy) >> sy)
 }
 
-pub(super) fn plane_u8(pic: &Dav1dPicture, plane: usize, w: usize, h: usize, chroma: Chroma) -> Result<(&[u8], usize), ImageError> {
-    let ptr = pic.data[plane].ok_or_else(|| invalid("missing picture plane"))?;
-    let (pw, ph) = plane_dims(w, h, plane, chroma);
-    let stride_bytes = pic.stride[usize::from(plane != 0)];
-    if stride_bytes <= 0 {
-        return Err(invalid("invalid plane stride"));
-    }
-    let stride = stride_bytes as usize;
-    if stride < pw || pw == 0 || ph == 0 {
-        return Err(invalid("invalid plane dimensions"));
-    }
-    let len = stride.checked_mul(ph).ok_or_else(too_large)?;
-    // SAFETY: `libdav1d` guarantees each allocated plane holds at least `stride * ph` readable bytes
-    // for the lifetime of `pic`.
-    let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), len) };
-    Ok((slice, stride))
+/// Borrowed view over a `libdav1d` strided plane that forms slices strictly over initialized
+/// active row pixels (`0..width`), never over trailing row padding.
+pub(super) struct StridedPlane<'a, T> {
+    ptr: NonNull<u8>,
+    width: usize,
+    height: usize,
+    stride_bytes: usize,
+    _marker: PhantomData<&'a [T]>,
 }
 
-pub(super) fn plane_u16(pic: &Dav1dPicture, plane: usize, w: usize, h: usize, chroma: Chroma) -> Result<(Cow<'_, [u16]>, usize), ImageError> {
-    let ptr = pic.data[plane].ok_or_else(|| invalid("missing picture plane"))?;
+impl<T> Clone for StridedPlane<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for StridedPlane<'_, T> {}
+
+impl<'a, T> StridedPlane<'a, T> {
+    #[inline]
+    fn row(self, y: usize, w: usize) -> &'a [T] {
+        assert!(
+            y < self.height && w <= self.width,
+            "plane row access out of bounds"
+        );
+        // SAFETY: Constructed only after `validate_plane_layout` verified `y < height`,
+        // `w <= width`, `width * size_of::<T>() <= stride_bytes`,
+        // `height * stride_bytes <= isize::MAX`, alignment of `ptr` and `stride_bytes` to
+        // `align_of::<T>()`, and non-wrapping address bounds. `libdav1d` keeps the plane alive for
+        // `'a` and initializes all active `0..width` samples on every row `0..height`.
+        unsafe {
+            let row_ptr = self
+                .ptr
+                .as_ptr()
+                .cast_const()
+                .add(y * self.stride_bytes)
+                .cast::<T>();
+            std::slice::from_raw_parts(row_ptr, w)
+        }
+    }
+}
+
+/// Read-only 2D sample plane backed either by a contiguous Rust slice or a validated row-strided
+/// `libdav1d` plane.
+pub(super) enum Plane<'a, T> {
+    Slice { data: &'a [T], stride: usize },
+    Strided(StridedPlane<'a, T>),
+}
+
+impl<T> Clone for Plane<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Plane<'_, T> {}
+
+impl<'a, T> Plane<'a, T> {
+    #[inline]
+    pub(super) fn new(data: &'a [T], stride: usize) -> Self {
+        Self::Slice { data, stride }
+    }
+
+    pub(super) fn validate(self, w: usize, h: usize) -> Result<(), ImageError> {
+        if w == 0 || h == 0 {
+            return Err(invalid("invalid plane dimensions"));
+        }
+        match self {
+            Self::Slice { data, stride } => {
+                if stride < w {
+                    return Err(invalid("invalid plane dimensions"));
+                }
+                let needed = (h - 1)
+                    .checked_mul(stride)
+                    .and_then(|n| n.checked_add(w))
+                    .ok_or_else(too_large)?;
+                if data.len() < needed {
+                    return Err(invalid("plane buffer is smaller than image dimensions"));
+                }
+                Ok(())
+            }
+            Self::Strided(s) => {
+                if s.width < w || s.height < h {
+                    return Err(invalid("invalid plane dimensions"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn row(self, y: usize, w: usize) -> &'a [T] {
+        match self {
+            Self::Slice { data, stride } => {
+                let start = y * stride;
+                &data[start..start + w]
+            }
+            Self::Strided(s) => s.row(y, w),
+        }
+    }
+}
+
+/// Borrowed aligned 16-bit plane or tightly packed owned copy when `libdav1d`'s pointer is odd.
+pub(super) enum PlaneBuf<'a, T> {
+    Strided(StridedPlane<'a, T>),
+    Packed { data: Vec<T>, stride: usize },
+}
+
+impl<T> PlaneBuf<'_, T> {
+    #[inline]
+    pub(super) fn as_plane(&self) -> Plane<'_, T> {
+        match self {
+            Self::Strided(s) => Plane::Strided(*s),
+            Self::Packed { data, stride } => Plane::new(data, *stride),
+        }
+    }
+}
+
+fn validate_plane_layout(
+    pic: &Dav1dPicture,
+    plane: usize,
+    w: usize,
+    h: usize,
+    chroma: Chroma,
+    elem_size: usize,
+) -> Result<(NonNull<u8>, usize, usize, usize, usize), ImageError> {
+    let ptr = pic.data[plane]
+        .ok_or_else(|| invalid("missing picture plane"))?
+        .cast::<u8>();
     let (pw, ph) = plane_dims(w, h, plane, chroma);
     let stride_bytes = pic.stride[usize::from(plane != 0)];
-    if stride_bytes <= 0 || !(stride_bytes as usize).is_multiple_of(size_of::<u16>()) {
+    if stride_bytes <= 0 || !(stride_bytes as usize).is_multiple_of(elem_size) {
         return Err(invalid("invalid plane stride"));
     }
-    let stride = stride_bytes as usize / size_of::<u16>();
-    if stride < pw || pw == 0 || ph == 0 {
+    let stride_bytes = stride_bytes as usize;
+    let row_bytes = pw.checked_mul(elem_size).ok_or_else(too_large)?;
+    if stride_bytes < row_bytes || pw == 0 || ph == 0 {
         return Err(invalid("invalid plane dimensions"));
     }
-    let samples = stride.checked_mul(ph).ok_or_else(too_large)?;
-    let byte_len = samples.checked_mul(size_of::<u16>()).ok_or_else(too_large)?;
-    let raw_ptr = ptr.as_ptr().cast::<u8>();
+    let total_bytes = stride_bytes
+        .checked_mul(ph)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(too_large)?;
+    let active_span = (ph - 1) * stride_bytes + row_bytes;
+    if active_span > total_bytes
+        || ptr
+            .as_ptr()
+            .cast_const()
+            .addr()
+            .checked_add(active_span)
+            .is_none()
+    {
+        return Err(too_large());
+    }
+    Ok((ptr, pw, ph, stride_bytes, row_bytes))
+}
+
+pub(super) fn plane_u8(
+    pic: &Dav1dPicture,
+    plane: usize,
+    w: usize,
+    h: usize,
+    chroma: Chroma,
+) -> Result<Plane<'_, u8>, ImageError> {
+    let (ptr, pw, ph, stride_bytes, _) =
+        validate_plane_layout(pic, plane, w, h, chroma, size_of::<u8>())?;
+    Ok(Plane::Strided(StridedPlane {
+        ptr,
+        width: pw,
+        height: ph,
+        stride_bytes,
+        _marker: PhantomData,
+    }))
+}
+
+pub(super) fn plane_u16(
+    pic: &Dav1dPicture,
+    plane: usize,
+    w: usize,
+    h: usize,
+    chroma: Chroma,
+) -> Result<PlaneBuf<'_, u16>, ImageError> {
+    let (ptr, pw, ph, stride_bytes, row_bytes) =
+        validate_plane_layout(pic, plane, w, h, chroma, size_of::<u16>())?;
+    let raw_ptr = ptr.as_ptr().cast_const();
     if raw_ptr.addr().is_multiple_of(align_of::<u16>()) {
-        // SAFETY: `raw_ptr` is 2-byte aligned and `libdav1d` allocates at least `stride_bytes * ph`
-        // readable bytes for the lifetime of `pic`.
-        let slice = unsafe { std::slice::from_raw_parts(raw_ptr.cast::<u16>(), samples) };
-        Ok((Cow::Borrowed(slice), stride))
+        // `stride_bytes` is also a multiple of `size_of::<u16>()`, so every row start is aligned.
+        Ok(PlaneBuf::Strided(StridedPlane {
+            ptr,
+            width: pw,
+            height: ph,
+            stride_bytes,
+            _marker: PhantomData,
+        }))
     } else {
-        // SAFETY: `libdav1d` allocates at least `byte_len` readable bytes for the lifetime of `pic`.
-        let bytes = unsafe { std::slice::from_raw_parts(raw_ptr, byte_len) };
+        let samples = pw.checked_mul(ph).ok_or_else(too_large)?;
         let mut owned = Vec::new();
         owned.try_reserve_exact(samples).map_err(|_| too_large())?;
-        for pair in bytes.as_chunks::<2>().0 {
-            owned.push(u16::from_ne_bytes(*pair));
+        for y in 0..ph {
+            // SAFETY: `validate_plane_layout` checked `y * stride_bytes + row_bytes <= isize::MAX`
+            // and non-wrapping address bounds; `libdav1d` initializes the active `0..row_bytes`
+            // bytes of every row `0..ph` for the lifetime of `pic` (padding is never sliced).
+            let row =
+                unsafe { std::slice::from_raw_parts(raw_ptr.add(y * stride_bytes), row_bytes) };
+            for pair in row.as_chunks::<2>().0 {
+                owned.push(u16::from_ne_bytes(*pair));
+            }
         }
-        Ok((Cow::Owned(owned), stride))
+        Ok(PlaneBuf::Packed {
+            data: owned,
+            stride: pw,
+        })
     }
 }

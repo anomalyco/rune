@@ -23,6 +23,16 @@ use crate::{ImageError, ImageLimits};
 const EXPECTED_API_MAJOR: c_uint = 7;
 
 #[cfg(unix)]
+const DAV1D_EAGAIN: c_int = -(libc::EAGAIN as c_int);
+#[cfg(windows)]
+const DAV1D_EAGAIN: c_int = -11; // MSVC UCRT `EAGAIN` (`<errno.h>`).
+
+#[cfg(unix)]
+const DAV1D_ERANGE: c_int = -(libc::ERANGE as c_int);
+#[cfg(windows)]
+const DAV1D_ERANGE: c_int = -34; // MSVC UCRT `ERANGE` (`<errno.h>`).
+
+#[cfg(unix)]
 const CANDIDATES: &[&CStr] = &[c"libdav1d.so.7"];
 
 #[cfg(windows)]
@@ -511,13 +521,16 @@ fn decode_temporal_unit(
             if res == 0 {
                 return Ok(());
             }
+            if res != DAV1D_EAGAIN {
+                return check_dav1d(res);
+            }
             let mut pending = Dav1dPicture::default();
             // SAFETY: `ctx` is open and `pending` is valid zero-initialized storage.
             let drain = unsafe { (lib.get_picture)(ctx, &raw mut pending) };
             if drain != 0 {
                 // SAFETY: `pending` is valid to unref even after a non-zero `dav1d_get_picture`.
                 unsafe { (lib.picture_unref)(&raw mut pending) };
-                return check_dav1d(res);
+                return check_dav1d(drain);
             }
             if let Some(mut prev) = last_pic.replace(pending) {
                 // SAFETY: `prev` was returned by `dav1d_get_picture` and is being discarded.
@@ -543,11 +556,12 @@ fn decode_temporal_unit(
         if res != 0 {
             // SAFETY: `pic` is valid to unref after a non-zero `dav1d_get_picture`.
             unsafe { (lib.picture_unref)(&raw mut pic) };
-            if let Some(pic) = last_pic {
-                return Ok(pic);
+            if res == DAV1D_EAGAIN {
+                return last_pic.ok_or_else(|| invalid("no frame decoded"));
             }
-            if res == -(libc::EAGAIN as c_int) {
-                return Err(invalid("no frame decoded"));
+            if let Some(mut prev) = last_pic {
+                // SAFETY: `prev` was returned by `dav1d_get_picture` and must be freed on error.
+                unsafe { (lib.picture_unref)(&raw mut prev) };
             }
             check_dav1d(res)?;
             return Err(invalid("no frame decoded"));
@@ -562,7 +576,7 @@ fn decode_temporal_unit(
 fn check_dav1d(res: c_int) -> Result<(), ImageError> {
     if res == 0 {
         Ok(())
-    } else if res == -(libc::ERANGE as c_int) {
+    } else if res == DAV1D_ERANGE {
         Err(too_large())
     } else {
         Err(avif_err(&format_args!(

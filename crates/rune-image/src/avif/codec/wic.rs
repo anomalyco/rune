@@ -282,12 +282,14 @@ pub(super) fn decode_avif(bytes: &[u8], limits: ImageLimits) -> Result<DecodedAv
     let conv = unsafe { ComPtr::<WicFormatConverter>::from_raw(conv_raw) }
         .ok_or_else(|| BackendError::Fatal(invalid("WIC returned null format converter")))?;
 
-    // SAFETY: `conv` and `frame` (`IWICBitmapFrameDecode` inherits `IWICBitmapSource`) are live.
+    let dst_format = GUID_WIC_PIXEL_FORMAT_32BPP_RGBA;
+    // SAFETY: `conv` and `frame` (`IWICBitmapFrameDecode` inherits `IWICBitmapSource`) are live,
+    // and `dst_format` is a live local `Guid`.
     let hr = unsafe {
         (conv.vtbl().initialize)(
             conv.as_raw(),
             frame.as_raw(),
-            &raw const GUID_WIC_PIXEL_FORMAT_32BPP_RGBA,
+            &raw const dst_format,
             WIC_BITMAP_DITHER_TYPE_NONE,
             ptr::null_mut(),
             0.0,

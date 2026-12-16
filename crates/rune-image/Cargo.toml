@@ -83,13 +83,15 @@ svg-text = ["svg", "rune-svg/text"]
 # Backwards-compatible aliases (default `svg` / `svg-text` already run on `rune-svg`).
 native-svg = ["svg"]
 native-svg-text = ["svg-text"]
-# AVIF stills (`ImageCache::load` on AVIF bytes), parsed by first-party `rune-avif-parse` and
-# decoded natively by rav1d (a pure-Rust port of dav1d) with per-load pixel budgets enforced in
-# rav1d (`frame_size_limit`), in preflight, and before RGBA conversion; animated AVIF (`avis`) is
-# rejected natively. Off, AVIF bytes resolve to `Image::error`. On 32-bit `arm` targets (such as
-# `armv7-linux-androideabi`), `rav1d` is omitted and AVIF decodes resolve gracefully to
-# `Image::error` while container probing stays active. No effect on web, where the browser decodes
-# AVIF stills and the first frame of AVIF sequences.
+# AVIF stills (`ImageCache::load` on AVIF bytes), validated by pure-Rust ISO-BMFF/AV1 preflight
+# and decoded via OS-native or runtime-loaded decoders: `ImageIO` / `CoreGraphics` on Apple,
+# runtime-loaded `libdav1d.so.7` (API 7.x, with `rune-avif-parse` and safe-Rust YUV conversion) or
+# shared `libheif` fallback on non-Apple Unix, and `dav1d.dll` -> `heif.dll` -> WIC on Windows.
+# Per-load pixel budgets are enforced pre-decode, in-decoder, and before RGBA allocation; animated
+# AVIF (`avis`, major or compatible brand) is rejected natively, and missing runtime codecs or
+# 32-bit `arm` targets resolve gracefully to `Image::error` while container probing stays active.
+# Off, AVIF bytes resolve to `Image::error`. No effect on web, where the browser decodes AVIF
+# stills and the first frame of AVIF sequences.
 avif = ["runtime", "dep:libc", "dep:rav1d", "dep:rune-avif-parse", "dep:yuv"]
 # JPEG XL images (`ImageCache::load` on bare codestream or ISO-BMFF container JXL bytes), decoded
 # natively by `jxl-oxide` (pure Rust) with orientation, ICC/colour-space conversion to sRGB, and

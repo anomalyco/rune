@@ -89,7 +89,7 @@ pub(super) fn rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ImageError> {
 }
 
 #[cfg(all(test, feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
-pub(super) fn is_codec_unavailable(err: &ImageError) -> bool {
+pub(crate) fn is_codec_unavailable(err: &ImageError) -> bool {
     err.0.starts_with(codec::CODEC_UNAVAILABLE_PREFIX)
 }
 

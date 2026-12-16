@@ -3,14 +3,14 @@
 #![forbid(unsafe_code)]
 
 /// Owns a handle `T` and runs its `release` callback exactly once when dropped.
-pub(super) struct ScopedHandle<T, F: FnOnce(T)> {
+pub(crate) struct ScopedHandle<T, F: FnOnce(T)> {
     value: Option<T>,
     release: Option<F>,
 }
 
 impl<T, F: FnOnce(T)> ScopedHandle<T, F> {
     /// Wraps `value` so `release(value)` runs automatically when the guard leaves scope.
-    pub(super) fn new(value: T, release: F) -> Self {
+    pub(crate) fn new(value: T, release: F) -> Self {
         Self {
             value: Some(value),
             release: Some(release),
@@ -18,7 +18,7 @@ impl<T, F: FnOnce(T)> ScopedHandle<T, F> {
     }
 
     /// Borrows the wrapped handle while the guard is live.
-    pub(super) fn get(&self) -> &T {
+    pub(crate) fn get(&self) -> &T {
         self.value.as_ref().expect("ScopedHandle value is live until Drop")
     }
 }

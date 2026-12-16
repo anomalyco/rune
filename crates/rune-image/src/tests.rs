@@ -977,8 +977,13 @@ fn to_rgba_roundtrips_every_supported_format() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
         let bytes = std::fs::read(&path).unwrap();
         let avif = cache.load(bytes);
-        let [aw, ah] = avif.wait().unwrap();
-        let (rw, rh, argba) = avif.to_rgba().unwrap();
-        assert_eq!((rw, rh, argba.len()), (aw, ah, aw as usize * ah as usize * 4));
+        match avif.wait() {
+            Ok([aw, ah]) => {
+                let (rw, rh, argba) = avif.to_rgba().unwrap();
+                assert_eq!((rw, rh, argba.len()), (aw, ah, aw as usize * ah as usize * 4));
+            }
+            Err(err) if crate::avif::is_codec_unavailable(err) => {}
+            Err(err) => panic!("unexpected AVIF decode error: {err}"),
+        }
     }
 }

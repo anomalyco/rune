@@ -3,6 +3,7 @@
 //! No `libheif-dev` headers or static import libraries are required at compile time. When the
 //! system library is absent at runtime, [`load`] returns [`HeifError::CodecUnavailable`].
 #![allow(unsafe_code)]
+#![cfg_attr(not(feature = "heif"), allow(dead_code))]
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::marker::{PhantomData, PhantomPinned};
@@ -14,7 +15,7 @@ use std::sync::{Mutex, RwLock, RwLockReadGuard, TryLockError};
 use super::HeifError;
 
 /// `heif_error_Ok`.
-pub(super) const HEIF_ERROR_OK: c_int = 0;
+pub(crate) const HEIF_ERROR_OK: c_int = 0;
 /// `heif_error_Invalid_input`.
 pub(super) const HEIF_ERROR_INVALID_INPUT: c_int = 2;
 /// `heif_error_Unsupported_filetype`.
@@ -26,15 +27,18 @@ pub(super) const HEIF_SUBERROR_SECURITY_LIMIT_EXCEEDED: c_int = 1000;
 
 /// `heif_compression_HEVC`.
 pub(super) const HEIF_COMPRESSION_HEVC: c_int = 1;
+/// `heif_compression_AV1`.
+#[cfg_attr(not(all(feature = "avif", not(any(target_vendor = "apple", target_arch = "arm")))), allow(dead_code))]
+pub(crate) const HEIF_COMPRESSION_AV1: c_int = 4;
 
 /// `heif_colorspace_RGB`.
-pub(super) const HEIF_COLORSPACE_RGB: c_int = 1;
+pub(crate) const HEIF_COLORSPACE_RGB: c_int = 1;
 /// `heif_chroma_interleaved_RGB`.
-pub(super) const HEIF_CHROMA_INTERLEAVED_RGB: c_int = 10;
+pub(crate) const HEIF_CHROMA_INTERLEAVED_RGB: c_int = 10;
 /// `heif_chroma_interleaved_RGBA`.
-pub(super) const HEIF_CHROMA_INTERLEAVED_RGBA: c_int = 11;
+pub(crate) const HEIF_CHROMA_INTERLEAVED_RGBA: c_int = 11;
 /// `heif_channel_interleaved`.
-pub(super) const HEIF_CHANNEL_INTERLEAVED: c_int = 10;
+pub(crate) const HEIF_CHANNEL_INTERLEAVED: c_int = 10;
 
 /// `heif_color_profile_type_nclx` (`'nclx'`).
 pub(super) const HEIF_COLOR_PROFILE_TYPE_NCLX: u32 = u32::from_be_bytes(*b"nclx");
@@ -45,32 +49,41 @@ pub(super) const HEIF_COLOR_PROFILE_TYPE_PROF: u32 = u32::from_be_bytes(*b"prof"
 
 /// Opaque C `struct heif_context`.
 #[repr(C)]
-pub(super) struct HeifContext {
+pub(crate) struct HeifContext {
     _private: [u8; 0],
     _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 
 /// Opaque C `struct heif_image_handle`.
 #[repr(C)]
-pub(super) struct HeifImageHandle {
+pub(crate) struct HeifImageHandle {
     _private: [u8; 0],
     _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 
 /// Opaque C `struct heif_image`.
 #[repr(C)]
-pub(super) struct HeifImage {
+pub(crate) struct HeifImage {
     _private: [u8; 0],
     _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
+/// Prefix of C `struct heif_decoding_options` (`libheif/heif.h` 1.x; always allocated via
+/// `heif_decoding_options_alloc`).
+#[repr(C)]
+#[allow(dead_code)]
+pub(crate) struct HeifDecodingOptions {
+    pub(crate) version: u8,
+    pub(crate) ignore_transformations: u8,
 }
 
 /// C `struct heif_error` returned by value from `libheif` APIs.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct RawHeifError {
-    pub(super) code: c_int,
-    pub(super) subcode: c_int,
-    pub(super) message: *const c_char,
+pub(crate) struct RawHeifError {
+    pub(crate) code: c_int,
+    pub(crate) subcode: c_int,
+    pub(crate) message: *const c_char,
 }
 
 /// C `struct heif_color_profile_nclx` layout (libheif >= 1.4).
@@ -115,6 +128,8 @@ type ImageHandleRawColorProfileFn =
 type ImageHandleNclxColorProfileFn =
     unsafe extern "C" fn(*const HeifImageHandle, *mut *mut HeifColorProfileNclx) -> RawHeifError;
 type NclxColorProfileFreeFn = unsafe extern "C" fn(*mut HeifColorProfileNclx);
+type DecodingOptionsAllocFn = unsafe extern "C" fn() -> *mut HeifDecodingOptions;
+type DecodingOptionsFreeFn = unsafe extern "C" fn(*mut HeifDecodingOptions);
 type DecodeImageFn = unsafe extern "C" fn(
     *const HeifImageHandle,
     *mut *mut HeifImage,
@@ -128,35 +143,39 @@ type ImageGetPlaneReadonlyFn =
     unsafe extern "C" fn(*const HeifImage, c_int, *mut c_int) -> *const u8;
 
 /// Resolved `libheif` 1.x function table backed by a releasable dynamic library handle.
-pub(super) struct LibHeif {
+pub(crate) struct LibHeif {
     handle: *mut c_void,
     initialized: bool,
     deinit: Option<HeifDeinitFn>,
-    pub(super) have_decoder_for_format: HaveDecoderForFormatFn,
-    pub(super) context_alloc: ContextAllocFn,
-    pub(super) context_free: ContextFreeFn,
-    pub(super) context_read_without_copy: Option<ContextReadFromMemoryFn>,
-    pub(super) context_read_copy: Option<ContextReadFromMemoryFn>,
-    pub(super) context_set_max_decoding_threads: Option<ContextSetMaxDecodingThreadsFn>,
-    pub(super) context_set_max_image_size_limit: Option<ContextSetMaxImageSizeLimitFn>,
-    pub(super) context_get_primary_image_handle: ContextGetPrimaryImageHandleFn,
-    pub(super) image_handle_release: ImageHandleReleaseFn,
-    pub(super) image_handle_get_width: ImageHandleIntFn,
-    pub(super) image_handle_get_height: ImageHandleIntFn,
-    pub(super) image_handle_get_ispe_width: Option<ImageHandleIntFn>,
-    pub(super) image_handle_get_ispe_height: Option<ImageHandleIntFn>,
-    pub(super) image_handle_has_alpha_channel: ImageHandleIntFn,
-    pub(super) image_handle_is_premultiplied_alpha: Option<ImageHandleIntFn>,
+    pub(crate) have_decoder_for_format: HaveDecoderForFormatFn,
+    pub(crate) context_alloc: ContextAllocFn,
+    pub(crate) context_free: ContextFreeFn,
+    pub(crate) context_read_without_copy: Option<ContextReadFromMemoryFn>,
+    pub(crate) context_read_copy: Option<ContextReadFromMemoryFn>,
+    pub(crate) context_set_max_decoding_threads: Option<ContextSetMaxDecodingThreadsFn>,
+    pub(crate) context_set_max_image_size_limit: Option<ContextSetMaxImageSizeLimitFn>,
+    pub(crate) context_get_primary_image_handle: ContextGetPrimaryImageHandleFn,
+    pub(crate) image_handle_release: ImageHandleReleaseFn,
+    pub(crate) image_handle_get_width: ImageHandleIntFn,
+    pub(crate) image_handle_get_height: ImageHandleIntFn,
+    pub(crate) image_handle_get_ispe_width: Option<ImageHandleIntFn>,
+    pub(crate) image_handle_get_ispe_height: Option<ImageHandleIntFn>,
+    pub(crate) image_handle_has_alpha_channel: ImageHandleIntFn,
+    pub(crate) image_handle_is_premultiplied_alpha: Option<ImageHandleIntFn>,
     pub(super) image_handle_get_color_profile_type: Option<ImageHandleColorProfileTypeFn>,
     pub(super) image_handle_get_raw_color_profile_size: Option<ImageHandleRawColorProfileSizeFn>,
     pub(super) image_handle_get_raw_color_profile: Option<ImageHandleRawColorProfileFn>,
     pub(super) image_handle_get_nclx_color_profile: Option<ImageHandleNclxColorProfileFn>,
     pub(super) nclx_color_profile_free: Option<NclxColorProfileFreeFn>,
-    pub(super) decode_image: DecodeImageFn,
-    pub(super) image_release: ImageReleaseFn,
-    pub(super) image_get_width: ImageChannelIntFn,
-    pub(super) image_get_height: ImageChannelIntFn,
-    pub(super) image_get_plane_readonly: ImageGetPlaneReadonlyFn,
+    #[cfg_attr(not(all(feature = "avif", not(any(target_vendor = "apple", target_arch = "arm")))), allow(dead_code))]
+    pub(crate) decoding_options_alloc: Option<DecodingOptionsAllocFn>,
+    #[cfg_attr(not(all(feature = "avif", not(any(target_vendor = "apple", target_arch = "arm")))), allow(dead_code))]
+    pub(crate) decoding_options_free: Option<DecodingOptionsFreeFn>,
+    pub(crate) decode_image: DecodeImageFn,
+    pub(crate) image_release: ImageReleaseFn,
+    pub(crate) image_get_width: ImageChannelIntFn,
+    pub(crate) image_get_height: ImageChannelIntFn,
+    pub(crate) image_get_plane_readonly: ImageGetPlaneReadonlyFn,
 }
 
 impl LibHeif {
@@ -207,7 +226,7 @@ static LIBHEIF: RwLock<LibState> = RwLock::new(LibState::Unloaded);
 
 /// Read-locked guard pinning the loaded `libheif` function table for the duration of a decode or
 /// capability check so [`release`] cannot unload the dynamic library while symbols are in use.
-pub(super) struct LibGuard(RwLockReadGuard<'static, LibState>);
+pub(crate) struct LibGuard(RwLockReadGuard<'static, LibState>);
 
 impl Deref for LibGuard {
     type Target = LibHeif;
@@ -237,7 +256,7 @@ pub(super) fn error_message(err: RawHeifError) -> String {
 }
 
 /// Converts a non-zero `RawHeifError` into the appropriate [`HeifError`] variant.
-pub(super) fn map_error(err: RawHeifError) -> HeifError {
+pub(crate) fn map_error(err: RawHeifError) -> HeifError {
     if err.code == HEIF_ERROR_MEMORY_ALLOCATION_ERROR
         && err.subcode == HEIF_SUBERROR_SECURITY_LIMIT_EXCEEDED
     {
@@ -252,7 +271,7 @@ pub(super) fn map_error(err: RawHeifError) -> HeifError {
 
 /// Loads `libheif` on demand (reusing the resident handle when already loaded) and returns a read
 /// guard keeping the library pinned until dropped.
-pub(super) fn load() -> Result<LibGuard, HeifError> {
+pub(crate) fn load() -> Result<LibGuard, HeifError> {
     loop {
         {
             let guard = LIBHEIF.read().unwrap_or_else(|e| e.into_inner());
@@ -424,6 +443,8 @@ unsafe fn resolve_table(handle: *mut c_void) -> Result<LibHeif, String> {
                 c"heif_image_handle_get_nclx_color_profile",
             ),
             nclx_color_profile_free: sym_opt(handle, c"heif_nclx_color_profile_free"),
+            decoding_options_alloc: sym_opt(handle, c"heif_decoding_options_alloc"),
+            decoding_options_free: sym_opt(handle, c"heif_decoding_options_free"),
             decode_image: sym_req(handle, c"heif_decode_image")?,
             image_release: sym_req(handle, c"heif_image_release")?,
             image_get_width: sym_req(handle, c"heif_image_get_width")?,
