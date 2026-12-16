@@ -360,7 +360,9 @@ impl ImageAtlas {
                 (!s.exposure.is_touched()).then_some((k, s.last_frame))
             })
             .collect();
-        evictable.sort_unstable_by_key(|&(k, last)| (last, k));
+        rune_core::sort::small_sort_unstable_by(&mut evictable, |&(ka, la), &(kb, lb)| {
+            (la, ka) < (lb, kb)
+        });
         let deferred = self.deferred_pages();
         for (key, _) in evictable {
             if !over(slots, bytes, active) {

@@ -64,7 +64,9 @@ impl Gradient {
             return Self { angle: 0.0, stops: Vec::new() };
         }
         // Keep stable sort: CSS hard stops sharing an equal position must preserve input order.
-        normalized.sort_by(|a, b| a.0.total_cmp(&b.0));
+        crate::sort::sort_by_u64_key_stable(&mut normalized, |s| {
+            u64::from(crate::sort::f32_sort_key(s.0))
+        });
         normalized.truncate(MAX_GRADIENT_STOPS);
         if normalized.len() == 1 {
             let c = normalized[0].1;

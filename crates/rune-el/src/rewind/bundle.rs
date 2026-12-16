@@ -106,16 +106,16 @@ impl Clip {
         if need > 0 {
             let mut rest: Vec<usize> = range.clone().filter(|&k| !self.has_jump(k) && self.activity(k) > 0.0).collect();
             if rest.len() > need {
-                let (top, _, _) = rest.select_nth_unstable_by(need, |a, b| {
-                    self.activity(*b).total_cmp(&self.activity(*a)).then_with(|| a.cmp(b))
+                rune_core::sort::small_sort_unstable_by(&mut rest, |a, b| {
+                    self.activity(*b).total_cmp(&self.activity(*a)).then_with(|| a.cmp(b)).is_lt()
                 });
-                picked.extend_from_slice(top);
+                picked.extend_from_slice(&rest[..need]);
             } else {
                 picked.extend(rest);
             }
         }
         if picked.is_empty() { picked.push(range.end.saturating_sub(1)); }
-        picked.sort_unstable();
+        rune_core::sort::sort_usize(&mut picked);
         picked
     }
 
@@ -184,15 +184,9 @@ impl Clip {
         for (i, m) in most.iter_mut().enumerate() {
             m.0 = i as u32;
         }
-        let cmp = |a: &(u32, usize, f32, usize, String), b: &(u32, usize, f32, usize, String)| {
-            b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0))
-        };
-        if most.len() > 12 {
-            let (top, _, _) = most.select_nth_unstable_by(12, cmp);
-            top.sort_unstable_by(cmp);
-        } else {
-            most.sort_unstable_by(cmp);
-        }
+        rune_core::sort::small_sort_unstable_by(&mut most, |a, b| {
+            b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)).is_lt()
+        });
         if !most.is_empty() {
             writeln!(s, "## Moved most\n").ok();
             for (_, n, _, k, label) in most.iter().take(12) {

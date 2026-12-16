@@ -6,17 +6,23 @@ use super::{cross2, dist2};
 
 /// Splices every hole into `ring` via mutually-visible Eberly bridge edges, sorted rightmost first.
 pub(super) fn stitch_holes(verts: &[[f64; 2]], ring: &mut Vec<usize>, holes: Vec<Vec<usize>>, eps: f64) {
-    let mut keyed: Vec<(f64, f64, usize, Vec<usize>)> = holes
+    let mut keyed: Vec<(f64, f64, usize, usize, Vec<usize>)> = holes
         .into_iter()
-        .map(|h| {
+        .enumerate()
+        .map(|(orig_idx, h)| {
             let (mi, mp) = rightmost_vertex(verts, &h);
-            (mp[0], mp[1], mi, h)
+            (mp[0], mp[1], orig_idx, mi, h)
         })
         .collect();
-    // Rightmost hole first (largest x; tie-break smallest y).
-    keyed.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+    // Rightmost hole first (largest x; tie-break smallest y, then original hole order).
+    crate::sort::small_sort_unstable_by(&mut keyed, |a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .is_lt()
+    });
 
-    for (_, _, m_idx, hole) in keyed {
+    for (_, _, _, m_idx, hole) in keyed {
         let m_vert = hole[m_idx];
         let h_len = hole.len();
         let h_next = verts[hole[(m_idx + 1) % h_len]];

@@ -4,6 +4,14 @@
 use super::super::{ColdEvictItem, Entry, EntryKey, MemoCache, hash_of};
 use super::entry_cold_bytes;
 
+pub(super) fn cold_evict_lt(a: &ColdEvictItem, b: &ColdEvictItem) -> bool {
+    (a.cold_since, a.pass, a.depth, a.sort_len) < (b.cold_since, b.pass, b.depth, b.sort_len)
+}
+
+fn prot_evict_lt(a: &(ColdEvictItem, u64), b: &(ColdEvictItem, u64)) -> bool {
+    cold_evict_lt(&a.0, &b.0)
+}
+
 impl MemoCache {
     /// True when a surviving enclosing parent or external placeholder still holds `e.built` or
     /// `e.built.children` (`Rc<Shared>` for direct wrappers), so evicting `e` now would subtract
@@ -69,7 +77,7 @@ impl MemoCache {
             (max_cold.saturating_mul(4) / 5, max_cold_bytes.saturating_mul(4) / 5);
         let (mut prot_count, mut prot_sorted) = (prot.len(), false);
         if prot_count > prot_max_entries || prot_bytes > prot_max_bytes {
-            prot.sort_unstable_by_key(|(i, _)| (i.cold_since, i.pass, i.depth, i.sort_len));
+            rune_core::sort::small_sort_unstable_by(&mut prot, prot_evict_lt);
             prot_sorted = true;
             let mut demote = 0usize;
             while demote < prot.len()
@@ -86,7 +94,7 @@ impl MemoCache {
                 prob.push(item);
             }
         }
-        prob.sort_unstable_by_key(|i| (i.cold_since, i.pass, i.depth, i.sort_len));
+        rune_core::sort::small_sort_unstable_by(&mut prob, cold_evict_lt);
         let mut prot_items: Option<Vec<ColdEvictItem>> = None;
         while *cold_count > max_cold || *cold_bytes > max_cold_bytes {
             let mut next_prob = Vec::new();
@@ -108,7 +116,7 @@ impl MemoCache {
             }
             let prot_vec = prot_items.get_or_insert_with(|| {
                 if !prot_sorted {
-                    prot.sort_unstable_by_key(|(i, _)| (i.cold_since, i.pass, i.depth, i.sort_len));
+                    rune_core::sort::small_sort_unstable_by(&mut prot, prot_evict_lt);
                 }
                 prot.drain(..).map(|(item, _)| item).collect()
             });

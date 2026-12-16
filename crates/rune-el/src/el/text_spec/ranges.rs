@@ -76,7 +76,7 @@ fn wipe_text_helps(helps: &mut Vec<crate::el::TextHelp>) {
 /// overlap so every covered byte remains hidden without leaking, drops empty ranges, and merges
 /// touching exclusions (`label.is_empty()`) while keeping touching non-empty labels distinct.
 #[doc(hidden)] pub fn sort_dedup_a11y_replacements(list: &mut Vec<(u32, u32, String)>) {
-    list.sort_by_key(|&(s, e, _)| (s, e));
+    rune_core::sort::sort_by_u64_key_stable(list, |&(s, e, _)| (u64::from(s) << 32) | u64::from(e));
     let mut write = 0usize;
     for read in 0..list.len() {
         let (s, e) = (list[read].0, list[read].1);
@@ -330,7 +330,7 @@ impl TextSpec {
             if cuts.is_empty() {
                 return src.text.get(sa as usize..sb as usize).map(std::borrow::Cow::Borrowed);
             }
-            cuts.sort_by_key(|c| c.0);
+            rune_core::sort::sort_by_u64_key_stable(&mut cuts, |c| u64::from(c.0));
             let mut out = String::with_capacity(sb.saturating_sub(sa) as usize);
             let mut at = sa;
             for (a, b, label) in cuts {
@@ -382,7 +382,7 @@ impl TextSpec {
         if cuts.is_empty() {
             return slice(start, end).map(std::borrow::Cow::Borrowed);
         }
-        cuts.sort_by_key(|c| c.0);
+        rune_core::sort::sort_by_u64_key_stable(&mut cuts, |c| u64::from(c.0));
         let mut out = String::with_capacity(end.saturating_sub(start) as usize);
         let mut at = start;
         for (a, b, label) in cuts {
@@ -613,7 +613,7 @@ impl TextSpec {
                 for &(a, b, _, _) in &self.cold.rings {
                     bounds.extend([a, b].into_iter().filter(|&p| span.start < p && p < span.end));
                 }
-                bounds.sort_unstable();
+                rune_core::sort::sort_u32(&mut bounds);
                 bounds.dedup();
                 spans.extend(bounds.windows(2).map(|w| Span { start: w[0], end: w[1], ..span.clone() }));
             }

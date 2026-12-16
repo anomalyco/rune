@@ -75,7 +75,9 @@ fn normalize_gradient_stops(geometry: GradientGeometry, raw: &[(f32, Color)]) ->
     if stops.is_empty() {
         return None;
     }
-    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rune_core::sort::sort_by_u64_key_stable(&mut stops, |s| {
+        u64::from(rune_core::sort::f32_sort_key(s.0))
+    });
     stops.truncate(MAX_GRADIENT_STOPS);
     if stops.len() == 1 {
         let c = stops[0].1;
@@ -127,7 +129,9 @@ fn normalize_alpha_mask_stops(angle: f32, raw: &[(f32, f32)]) -> Option<LinearMa
     if stops.is_empty() {
         return None;
     }
-    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rune_core::sort::sort_by_u64_key_stable(&mut stops, |s| {
+        u64::from(rune_core::sort::f32_sort_key(s.0))
+    });
     stops.truncate(MAX_GRADIENT_STOPS);
     if stops.iter().all(|&(_, a)| a >= 1.0) {
         return None;

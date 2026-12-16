@@ -138,7 +138,9 @@ impl ImageAtlas {
                 .filter(|(_, s)| pinned[s.page].saturating_add(need_area) <= max_area)
                 .map(|(&k, s)| (k, s.live.strong_count() > 0, s.last_frame))
                 .collect();
-            evictable.sort_unstable_by_key(|&(k, alive, last)| (alive, last, k));
+            rune_core::sort::small_sort_unstable_by(&mut evictable, |&(ka, aa, la), &(kb, ab, lb)| {
+                (aa, la, ka) < (ab, lb, kb)
+            });
             let mut reloads = Vec::new();
             for (key, _, _) in evictable {
                 if let Some(s) = self.remove_indexed_slot(&key) {
@@ -352,7 +354,9 @@ impl ImageAtlas {
             .filter(|(_, s)| !s.exposure.is_shown())
             .map(|(&k, s)| (k, s.last_frame, s.page))
             .collect();
-        evictable.sort_unstable_by_key(|&(k, last, _)| (last, k));
+        rune_core::sort::small_sort_unstable_by(&mut evictable, |&(ka, la, _), &(kb, lb, _)| {
+            (la, ka) < (lb, kb)
+        });
         for (key, _, page_idx) in evictable {
             let slot_count = self.slots.len();
             if !over(slot_count, bytes, active_non_standalone, active_standalone) {
