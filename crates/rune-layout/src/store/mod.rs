@@ -287,6 +287,48 @@ impl LayoutStore {
         }
     }
 
+    /// Marks `Overflow` only on cached uniform grids intersecting `subroot`'s subtree (proper
+    /// descendants and strict ancestors), keeping `subroot` itself and unrelated sibling grids
+    /// on their incremental fast paths.
+    fn overflow_uniform_grids_for_subtree(&mut self, subroot: SlotId) {
+        if self.uniform_grids.is_empty() {
+            return;
+        }
+        let sub = subroot.0;
+        let sub_key = sub as u64;
+        let Self { meta, curr_children, uniform_grids, scratch, .. } = self;
+        let stack = &mut scratch.hidden_stack;
+        if meta[sub as usize].child_len() != 0 {
+            stack.clear();
+            let mut cur = sub;
+            loop {
+                let m = meta[cur as usize];
+                let start = m.child_start as usize;
+                let end = start + m.child_len() as usize;
+                for &child in &curr_children[start..end] {
+                    if let Some(ug) = uniform_grids.get_mut(&(child as u64)) {
+                        ug.dirty.step(UniformDirtyEvent::Overflow);
+                    }
+                    if meta[child as usize].child_len() != 0 {
+                        stack.push(child);
+                    }
+                }
+                let Some(next) = stack.pop() else {
+                    break;
+                };
+                cur = next;
+            }
+        }
+        for (&k, ug) in uniform_grids.iter_mut() {
+            if k == sub_key || ug.dirty.dirty_slice().is_none() {
+                continue;
+            }
+            if subtree_contains(meta, curr_children, stack, k as u32, sub) {
+                ug.dirty.step(UniformDirtyEvent::Overflow);
+            }
+        }
+    }
+
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn last_computed_nodes(&self) -> usize {
         self.last_computed
@@ -333,7 +375,7 @@ impl LayoutStore {
         measure: MeasureFn<'_>,
         leaf_parent_independent: bool,
     ) {
-        self.overflow_uniform_grids(Some(subroot.0 as u64));
+        self.overflow_uniform_grids_for_subtree(subroot);
         let orig = self.boxes[subroot.0 as usize];
         let computed = crate::solver::solve_root(
             self,
@@ -405,5 +447,37 @@ impl LayoutStore {
         F: FnMut(LayoutInput, Option<usize>, &LayoutStyle) -> LayoutOutput,
     {
         self.compute_subtree_layout_dyn(subroot, available_space, &mut measure_leaf, true);
+    }
+}
+
+fn subtree_contains(
+    meta: &[SlotMeta],
+    curr_children: &[u32],
+    stack: &mut Vec<u32>,
+    root: u32,
+    target: u32,
+) -> bool {
+    if meta[root as usize].child_len() == 0 {
+        return false;
+    }
+    stack.clear();
+    let mut cur = root;
+    loop {
+        let m = meta[cur as usize];
+        let start = m.child_start as usize;
+        let end = start + m.child_len() as usize;
+        for &child in &curr_children[start..end] {
+            if child == target {
+                stack.clear();
+                return true;
+            }
+            if meta[child as usize].child_len() != 0 {
+                stack.push(child);
+            }
+        }
+        let Some(next) = stack.pop() else {
+            return false;
+        };
+        cur = next;
     }
 }

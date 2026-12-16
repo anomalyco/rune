@@ -157,7 +157,8 @@ fn compact_cache_disambiguates_known_vs_negative_avail_non_finite_and_signed_par
     );
 
     // 3. `parent_size` disambiguates `None`, `±Inf`, `NaN`, `±0.0`, positive finite, and bypasses
-    //    negative finite values without colliding or evicting positive entries.
+    //    negative finite values without colliding; `PerformLayout` bypass drops stale final
+    //    entries (including across modes) while preserving `ComputeSize` entries.
     let parent_states = [
         None,
         Some(f32::INFINITY),
@@ -202,7 +203,16 @@ fn compact_cache_disambiguates_known_vs_negative_avail_non_finite_and_signed_par
         let _ = cache.clear(&mut ov, &mut pool);
         let p_pos = LayoutInput { parent_size: Size::new(Some(10.0), Some(10.0)), ..base_input(run_mode) };
         let p_pos_sz = Size::new(10.0, 5.0);
-        cache.store(&mut ov, &mut pool, &p_pos, LayoutOutput::from_outer_size(p_pos_sz));
+        let p_pos_out = if run_mode == RunMode::PerformLayout {
+            LayoutOutput::from_sizes_and_baselines(
+                p_pos_sz,
+                Rect { left: -2.0, top: 0.0, right: 10.0, bottom: 5.0 },
+                Baselines::from_first(Some(4.0)),
+            )
+        } else {
+            LayoutOutput::from_outer_size(p_pos_sz)
+        };
+        cache.store(&mut ov, &mut pool, &p_pos, p_pos_out);
 
         let p_neg_10 = LayoutInput { parent_size: Size::new(Some(-10.0), Some(10.0)), ..p_pos };
         let p_neg_20 = LayoutInput { parent_size: Size::new(Some(-20.0), Some(10.0)), ..p_pos };
@@ -214,34 +224,142 @@ fn compact_cache_disambiguates_known_vs_negative_avail_non_finite_and_signed_par
         cache.store(&mut ov, &mut pool, &p_neg_20, LayoutOutput::from_outer_size(Size::new(88.0, 1.0)));
         assert!(cache.get(ov, &pool, &p_neg_10).is_none());
         assert!(cache.get(ov, &pool, &p_neg_20).is_none());
-        assert_eq!(cache.get(ov, &pool, &p_pos).expect("positive entry preserved").size, p_pos_sz);
+        if run_mode == RunMode::PerformLayout {
+            assert!(cache.get(ov, &pool, &p_pos).is_none(), "negative PerformLayout must drop stale final entry");
+            assert!(cache.is_empty());
+            assert_eq!(pool.live_count(), 0);
+        } else {
+            assert_eq!(cache.get(ov, &pool, &p_pos).expect("positive ComputeSize preserved").size, p_pos_sz);
+        }
     }
 
-    // 4. `Some(NaN)` first baseline bypasses PerformLayout caching for cold-vs-warm parity.
+    // Negative `ComputeSize` preserves a cached `PerformLayout` entry; cross-mode negative
+    // `PerformLayout` still drops it while preserving the cached `ComputeSize` entry in `m0`.
+    let _ = cache.clear(&mut ov, &mut pool);
+    let p_pos_fin = LayoutInput { parent_size: Size::new(Some(10.0), Some(10.0)), ..base_input(RunMode::PerformLayout) };
+    let p_pos_meas = LayoutInput { parent_size: Size::new(Some(10.0), Some(10.0)), ..base_input(RunMode::ComputeSize) };
+    cache.store(&mut ov, &mut pool, &p_pos_fin, LayoutOutput::from_outer_size(Size::new(10.0, 5.0)));
+    cache.store(&mut ov, &mut pool, &p_pos_meas, LayoutOutput::from_outer_size(Size::new(10.0, 5.0)));
+    let p_neg_meas = LayoutInput { parent_size: Size::new(Some(-10.0), Some(10.0)), ..p_pos_meas };
+    cache.store(&mut ov, &mut pool, &p_neg_meas, LayoutOutput::from_outer_size(Size::new(77.0, 1.0)));
+    assert_eq!(cache.get(ov, &pool, &p_pos_fin).expect("final kept after negative measure").size, Size::new(10.0, 5.0));
+    let p_neg_other_mode = LayoutInput {
+        sizing_mode: SizingMode::InherentSize,
+        parent_size: Size::new(Some(-10.0), Some(10.0)),
+        ..p_pos_fin
+    };
+    cache.store(&mut ov, &mut pool, &p_neg_other_mode, LayoutOutput::from_outer_size(Size::new(66.0, 1.0)));
+    assert!(cache.get(ov, &pool, &p_pos_fin).is_none(), "cross-mode negative PerformLayout must drop final");
+    assert_eq!(cache.get(ov, &pool, &p_pos_meas).expect("measure kept after negative PerformLayout").size, Size::new(10.0, 5.0));
+
+    // 4. `Some(NaN)` first baseline stores normally with canonical `None` sentinel so overflow
+    //    metadata is preserved while `get` / `final_first_baseline` return `None`.
     let _ = cache.clear(&mut ov, &mut pool);
     let fin = base_input(RunMode::PerformLayout);
-    let cold_ok = LayoutOutput::from_sizes_and_baselines(
+    let cold_rect = Rect { left: -2.0, top: 0.0, right: 80.0, bottom: 40.0 };
+    let nan_cold_out = LayoutOutput::from_sizes_and_baselines(
         Size::new(30.0, 15.0),
-        Rect { left: -2.0, top: 0.0, right: 30.0, bottom: 15.0 },
-        Baselines::from_first(Some(12.0)),
-    );
-    cache.store(&mut ov, &mut pool, &fin, cold_ok);
-    assert_eq!(pool.live_count(), 1);
-
-    let nan_out = LayoutOutput::from_sizes_and_baselines(
-        Size::new(30.0, 15.0),
-        Rect::ZERO,
+        cold_rect,
         Baselines::from_first(Some(f32::from_bits(0xFFC0_0007))),
     );
-    let other_mode = LayoutInput { sizing_mode: SizingMode::InherentSize, ..fin };
-    cache.store(&mut ov, &mut pool, &other_mode, nan_out.clone());
-    assert!(cache.get(ov, &pool, &other_mode).is_none());
-    assert_eq!(cache.get(ov, &pool, &fin).expect("other mode kept").baselines.first, Some(12.0));
+    cache.store(&mut ov, &mut pool, &fin, nan_cold_out);
+    assert!(!cache.is_empty());
+    assert_eq!(pool.live_count(), 1);
+    assert_eq!(cache.final_first_baseline(), None);
+    let hit = cache.get(ov, &pool, &fin).expect("Some(NaN) baseline entry must remain cached");
+    assert_eq!(hit.size, Size::new(30.0, 15.0));
+    assert_eq!(hit.scrollable_overflow_rect, cold_rect);
+    assert_eq!(hit.baselines.first, None);
 
-    cache.store(&mut ov, &mut pool, &fin, nan_out);
-    assert!(cache.get(ov, &pool, &fin).is_none());
-    assert!(cache.is_empty());
+    let nan_inline_out = LayoutOutput::from_sizes_and_baselines(
+        Size::new(30.0, 15.0),
+        Rect::ZERO,
+        Baselines::from_first(Some(f32::NAN)),
+    );
+    cache.store(&mut ov, &mut pool, &fin, nan_inline_out);
+    assert!(!cache.is_empty());
     assert_eq!(pool.live_count(), 0);
+    let hit_inline = cache.get(ov, &pool, &fin).expect("inline Some(NaN) hit");
+    assert_eq!(hit_inline.baselines.first, None);
+    assert_eq!(hit_inline.scrollable_overflow_rect, Rect::ZERO);
+}
+
+#[test]
+fn negative_parent_size_recomputes_child_boxes_and_nan_baseline_keeps_content_size() {
+    use AvailableSpace::Definite;
+
+    // `positive -> negative -> positive` `parent_size` must never leave stale child boxes from
+    // the negative pass behind a cached final entry from the first positive pass.
+    let mut st = LayoutStore::new();
+    let mut root_s = LayoutStyle::rune_base(FlexDirection::Row);
+    root_s.set_size(Size::new(percent(1.0), length(40.0)));
+    let mut child_s = LayoutStyle::rune_base(FlexDirection::Row);
+    child_s.set_size(Size::new(percent(0.5), length(20.0)));
+
+    st.begin_commit();
+    let cm = st.begin_children();
+    let (child, cd) = st.sync_node(2, 1, child_s, None, false, cm, false);
+    let rm = st.begin_children();
+    st.push_child(child);
+    let (mut root, _) = st.sync_node(1, 0, root_s, None, false, rm, cd);
+    st.end_commit(&mut root, |_, _| {});
+
+    st.compute_layout(root, Size::new(Definite(100.0), Definite(40.0)), def_leaf);
+    assert_eq!(st.box_layout(child).w, 50.0);
+    assert!(st.has_cached_layout(root));
+
+    st.compute_layout(root, Size::new(Definite(-100.0), Definite(40.0)), def_leaf);
+    assert_eq!(st.box_layout(child).w, 0.0);
+    assert!(!st.has_cached_layout(root));
+
+    st.compute_layout(root, Size::new(Definite(100.0), Definite(40.0)), def_leaf);
+    assert_eq!(st.box_layout(child).w, 50.0);
+
+    // `Some(NaN)` first baseline from a leaf preserves `content_size()` overflow metadata and
+    // yields `None` on both cold and warm passes so the parent's `first_baseline` matches.
+    let mut bst = LayoutStore::new();
+    let parent_s = LayoutStyle::rune_base(FlexDirection::Column);
+    let mut item_s = LayoutStyle::rune_base(FlexDirection::Row);
+    item_s.set_size(Size::new(length(20.0), length(10.0)));
+
+    bst.begin_commit();
+    let m1 = bst.begin_children();
+    let (leaf, d1) = bst.sync_node(11, 1, item_s.clone(), Some(1), false, m1, false);
+    let m2 = bst.begin_children();
+    let (sib, d2) = bst.sync_node(12, 2, item_s, None, false, m2, false);
+    let pm = bst.begin_children();
+    bst.push_child(leaf);
+    bst.push_child(sib);
+    let (mut parent, _) = bst.sync_node(10, 0, parent_s, None, false, pm, d1 || d2);
+    bst.end_commit(&mut parent, |_, _| {});
+
+    let run_parent = |store: &mut LayoutStore| {
+        let mut calls = 0usize;
+        store.compute_layout(parent, Size::MAX_CONTENT, |inp, ctx, s| {
+            if ctx == Some(1) {
+                calls += 1;
+                LayoutOutput::from_sizes_and_baselines(
+                    Size::new(20.0, 10.0),
+                    Rect { left: 0.0, top: 0.0, right: 85.0, bottom: 42.0 },
+                    Baselines::from_first(Some(f32::from_bits(0xFFC0_0007))),
+                )
+            } else {
+                def_leaf(inp, ctx, s)
+            }
+        });
+        calls
+    };
+    assert!(run_parent(&mut bst) >= 1);
+    assert!(bst.has_cached_layout(leaf));
+    assert_eq!(bst.content_size(leaf), Size::new(85.0, 42.0));
+    assert_eq!(bst.first_baseline(leaf), None);
+    let cold_parent_bl = bst.first_baseline(parent);
+    assert_eq!(cold_parent_bl, Some(10.0));
+
+    bst.mark_dirty_and_ancestors(sib, [parent]);
+    assert_eq!(run_parent(&mut bst), 0, "leaf must hit cache on warm pass");
+    assert_eq!(bst.first_baseline(parent), cold_parent_bl, "cold vs warm baseline parity");
+    assert_eq!(bst.content_size(leaf), Size::new(85.0, 42.0));
 }
 
 #[test]
@@ -272,12 +390,12 @@ fn pre_mutated_slot_without_ancestors_propagates_dirty_on_next_commit_in_flex_an
 
     st.begin_commit();
     let lm = st.begin_children();
-    let (leaf2, leaf_dirty) = st.sync_node(1, 1, wider, None, false, lm, false);
+    let (leaf2, leaf_dirty) = st.sync_node(1, 1, wider.clone(), None, false, lm, false);
     assert_eq!(leaf2, leaf);
     assert!(leaf_dirty);
     let rm = st.begin_children();
     st.push_child(leaf2);
-    let (mut root2, root_dirty) = st.sync_node(2, 0, root_s, None, false, rm, leaf_dirty);
+    let (mut root2, root_dirty) = st.sync_node(2, 0, root_s.clone(), None, false, rm, leaf_dirty);
     assert_eq!(root2, root);
     assert!(root_dirty);
     st.end_commit(&mut root2, |_, _| {});
@@ -286,8 +404,46 @@ fn pre_mutated_slot_without_ancestors_propagates_dirty_on_next_commit_in_flex_an
     assert_eq!(st.box_layout(leaf2).w, 95.0);
     assert_eq!(st.box_layout(root2).w, 95.0);
 
+    // Repopulating `leaf`'s cache via a subtree solve between `set_style_and_mark_ancestors(..., [])`
+    // and `sync_node` must still propagate dirty to `root`, then clear on reconciliation.
+    let mut wider2 = wider;
+    wider2.set_width(length(130.0));
+    st.set_style_and_mark_ancestors(leaf2, wider2.clone(), []);
+    st.compute_subtree_layout(leaf2, Size::MAX_CONTENT, def_leaf);
+    assert!(st.has_cached_layout(leaf2), "subtree solve repopulated leaf cache");
+    assert!(st.has_cached_layout(root2));
+    assert_eq!(st.box_layout(root2).w, 95.0);
+
+    st.begin_commit();
+    let lm = st.begin_children();
+    let (leaf3, leaf_dirty3) = st.sync_node(1, 1, wider2.clone(), None, false, lm, false);
+    assert_eq!(leaf3, leaf2);
+    assert!(leaf_dirty3);
+    let rm = st.begin_children();
+    st.push_child(leaf3);
+    let (root3, root_dirty3) = st.sync_node(2, 0, root_s.clone(), None, false, rm, leaf_dirty3);
+    assert_eq!(root3, root2);
+    assert!(root_dirty3);
+    st.finish_flatten();
+
+    st.compute_layout(root3, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.box_layout(leaf3).w, 130.0);
+    assert_eq!(st.box_layout(root3).w, 130.0);
+
+    st.begin_commit();
+    let lm = st.begin_children();
+    let (_, leaf_dirty4) = st.sync_node(1, 1, wider2, None, false, lm, false);
+    let rm = st.begin_children();
+    st.push_child(leaf3);
+    let (mut root4, root_dirty4) = st.sync_node(2, 0, root_s, None, false, rm, leaf_dirty4);
+    assert!(!leaf_dirty4 && !root_dirty4, "stale-ancestor flag must clear after reconciliation");
+    st.end_commit(&mut root4, |_, _| {});
+    st.compute_layout(root4, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.last_computed_nodes(), 0);
+
     // Uniform grid: pre-mutating cell 2 without ancestors marks only cell 2 dirty on next commit,
-    // while cell 1 (empty cache due to `Some(NaN)` first baseline, `was_mutated == false`) stays clean.
+    // while unmutated empty-cache cell 1 stays clean (both directly and after a subtree solve
+    // repopulates cell 2's cache).
     let mut gst = LayoutStore::new();
     let mut base_cell = grid_cell_style();
     base_cell.set_size(Size::new(length(20.0), length(10.0)));
@@ -316,14 +472,9 @@ fn pre_mutated_slot_without_ancestors_propagates_dirty_on_next_commit_in_flex_an
     };
 
     let (grid, kids, _, _) = sync_grid(&mut gst, &base_cell);
-    gst.compute_layout(grid, Size::MAX_CONTENT, |inp, ctx, s| {
-        let mut out = compute_leaf_layout(inp, s, |_, _| Size::new(20.0, 10.0));
-        if ctx == Some(2) {
-            out.baselines = Baselines::from_first(Some(f32::NAN));
-        }
-        out
-    });
+    gst.compute_layout(grid, Size::MAX_CONTENT, def_leaf);
     assert_eq!(gst.box_layout(kids[2]).w, 20.0);
+    gst.mark_dirty_and_ancestors(kids[1], []);
     assert!(!gst.has_cached_layout(kids[1]));
 
     let mut grown = grid_cell_style();
@@ -337,18 +488,39 @@ fn pre_mutated_slot_without_ancestors_propagates_dirty_on_next_commit_in_flex_an
 
     let mut measured = Vec::new();
     gst.compute_layout(grid2, Size::MAX_CONTENT, |inp, ctx, s| {
-        let mut out = compute_leaf_layout(inp, s, |_, _| Size::new(20.0, 10.0));
         if let Some(c) = ctx {
             measured.push(c - 1);
-            if c == 2 {
-                out.baselines = Baselines::from_first(Some(f32::NAN));
-            }
         }
-        out
+        compute_leaf_layout(inp, s, |_, _| Size::new(20.0, 10.0))
     });
     assert_eq!(measured, vec![2]);
     assert_eq!(gst.box_layout(kids2[2]).w, 70.0);
     assert_eq!(gst.box_layout(kids2[2]).h, 30.0);
+
+    // Repopulating cell 2's cache via a subtree solve still marks only cell 2 dirty on sync;
+    // `compute_subtree_layout` also overflows ancestor `grid2` so uncached cell 1 and dirty
+    // cell 2 are measured while warm cells 0 and 3 remain cached.
+    let mut grown2 = grid_cell_style();
+    grown2.set_size(Size::new(length(85.0), length(35.0)));
+    gst.set_style_and_mark_ancestors(kids2[2], grown2.clone(), []);
+    gst.compute_subtree_layout(kids2[2], Size::MAX_CONTENT, def_leaf);
+    assert!(gst.has_cached_layout(kids2[2]), "subtree solve repopulated cell cache");
+
+    let (grid3, kids3, dirties3, grid_dirty3) = sync_grid(&mut gst, &grown2);
+    assert_eq!(grid3, grid2);
+    assert_eq!(dirties3, [false, false, true, false]);
+    assert!(grid_dirty3);
+
+    measured.clear();
+    gst.compute_layout(grid3, Size::MAX_CONTENT, |inp, ctx, s| {
+        if let Some(c) = ctx {
+            measured.push(c - 1);
+        }
+        compute_leaf_layout(inp, s, |_, _| Size::new(20.0, 10.0))
+    });
+    assert_eq!(measured, vec![1, 2]);
+    assert_eq!(gst.box_layout(kids3[2]).w, 85.0);
+    assert_eq!(gst.box_layout(kids3[2]).h, 35.0);
 
     // Unmutated `Display::None` descendant with an empty cache does not spuriously re-dirty.
     let mut hst = LayoutStore::new();
@@ -374,27 +546,44 @@ fn pre_mutated_slot_without_ancestors_propagates_dirty_on_next_commit_in_flex_an
     assert_eq!(hst.last_computed_nodes(), 0);
 }
 
+fn uniform_grid_256_style() -> LayoutStyle {
+    let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+    gs.set_size(Size::new(length(160.0), length(160.0)));
+    gs.set_grid_columns(&[(10.0, 0.0); 16]);
+    gs.set_grid_rows(&[(10.0, 0.0); 16]);
+    gs
+}
+
 #[test]
-fn unrelated_hidden_subtree_and_subtree_style_restore_preserve_sibling_uniform_grid_incremental_fast_path() {
+fn unrelated_hidden_subtree_and_subtree_layout_preserve_sibling_uniform_grid_incremental_fast_path() {
     let mut st = LayoutStore::new();
-    let gs = uniform_grid_style();
+    let gs_big = uniform_grid_256_style();
+    let gs_small = uniform_grid_style();
     let cell_s = grid_cell_style();
     let mut root_s = LayoutStyle::rune_base(FlexDirection::Row);
-    root_s.set_size(Size::new(length(800.0), length(200.0)));
+    root_s.set_size(Size::new(length(800.0), length(400.0)));
     root_s.set_align_items(AlignItems::FLEX_START);
+    let mut pane_s = LayoutStyle::rune_base(FlexDirection::Row);
+    pane_s.set_size(Size::new(length(200.0), length(100.0)));
 
-    let sync_scene = |store: &mut LayoutStore, c2_hash: u64, panel_hidden: bool| {
+    let sync_scene = |store: &mut LayoutStore, c2_hash: u64, o0_hash: u64, panel_hidden: bool| {
         store.begin_commit();
 
-        let build_grid = |store: &mut LayoutStore, base_key: u64, base_ctx: u32, grid_key: u64, hash_2: u64| {
-            let mut kids = Vec::with_capacity(4);
+        let build_grid = |store: &mut LayoutStore,
+                          base_key: u64,
+                          grid_key: u64,
+                          count: usize,
+                          gs: &LayoutStyle,
+                          dirty_idx: usize,
+                          dirty_hash: u64| {
+            let mut kids = Vec::with_capacity(count);
             let mut any_dirty = false;
-            for i in 0..4usize {
+            for i in 0..count {
                 let m = store.begin_children();
-                let h = if i == 2 { hash_2 } else { 1 };
+                let h = if i == dirty_idx { dirty_hash } else { 1 };
                 let (id, d) = store.sync_node(
                     base_key + i as u64,
-                    base_ctx + i as u32,
+                    (base_key as u32) + i as u32,
                     cell_s.clone(),
                     Some(h),
                     false,
@@ -412,81 +601,160 @@ fn unrelated_hidden_subtree_and_subtree_style_restore_preserve_sibling_uniform_g
             (grid, kids, gd)
         };
 
-        let (grid, g_kids, gd) = build_grid(store, 10, 10, 100, c2_hash);
-        let (other_grid, o_kids, od) = build_grid(store, 20, 20, 200, 1);
-        let (hidden_grid, _h_kids, hd) = build_grid(store, 30, 30, 300, 1);
+        let (grid, g_kids, gd) = build_grid(store, 10, 300, 256, &gs_big, 2, c2_hash);
+        let (other_grid, o_kids, od) = build_grid(store, 310, 320, 4, &gs_small, 0, o0_hash);
+        let (hidden_grid, _h_kids, hd) = build_grid(store, 330, 340, 4, &gs_small, 0, 1);
+
+        let om = store.begin_children();
+        store.push_child(other_grid);
+        let (other_pane, opd) = store.sync_node(321, 321, pane_s.clone(), None, false, om, od);
 
         let pm = store.begin_children();
         store.push_child(hidden_grid);
-        let mut panel_s = LayoutStyle::rune_base(FlexDirection::Row);
-        panel_s.set_size(Size::new(length(200.0), length(100.0)));
+        let mut hidden_pane_s = pane_s.clone();
         if panel_hidden {
-            panel_s.set_hidden(true);
+            hidden_pane_s.set_hidden(true);
         }
-        let (panel, pd) = store.sync_node(400, 400, panel_s, None, false, pm, hd);
+        let (panel, pd) = store.sync_node(341, 341, hidden_pane_s, None, false, pm, hd);
 
         let rm = store.begin_children();
         store.push_child(grid);
-        store.push_child(other_grid);
+        store.push_child(other_pane);
         store.push_child(panel);
-        let (mut root, _) = store.sync_node(1, 0, root_s.clone(), None, false, rm, gd || od || pd);
+        let (mut root, _) = store.sync_node(1, 0, root_s.clone(), None, false, rm, gd || opd || pd);
         store.end_commit(&mut root, |_, _| {});
-        (root, grid, g_kids, other_grid, o_kids, hidden_grid)
+        (root, g_kids, other_pane, other_grid, o_kids, hidden_grid)
     };
 
     let run = |store: &mut LayoutStore, root: SlotId, c2_size: Size<f32>| {
         let mut measured_grid = Vec::new();
         let mut measured_other = Vec::new();
         store.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
-            let intrinsic = if ctx == Some(12) { c2_size } else { Size::new(20.0, 10.0) };
-            let mut out = compute_leaf_layout(inp, s, |_, _| intrinsic);
+            let intrinsic = if ctx == Some(12) {
+                c2_size
+            } else if ctx.is_some_and(|c| (10..266).contains(&c)) {
+                Size::new(4.0, 4.0)
+            } else {
+                Size::new(20.0, 10.0)
+            };
             if let Some(c) = ctx {
-                // Cell 1 of each grid uses a `Some(NaN)` first baseline so its `CompactCache` stays
-                // empty: a full uniform scan re-measures cell 1, while the incremental path skips it.
-                if (10..14).contains(&c) {
+                if (10..266).contains(&c) {
                     measured_grid.push(c - 10);
-                    if c == 11 {
-                        out.baselines = Baselines::from_first(Some(f32::NAN));
-                    }
-                } else if (20..24).contains(&c) {
-                    measured_other.push(c - 20);
-                    if c == 21 {
-                        out.baselines = Baselines::from_first(Some(f32::NAN));
-                    }
+                } else if (310..314).contains(&c) {
+                    measured_other.push(c - 310);
                 }
             }
-            out
+            compute_leaf_layout(inp, s, |_, _| intrinsic)
         });
         (measured_grid, measured_other)
     };
 
-    let (root, _, g_kids, other_grid, _, hidden_grid) = sync_scene(&mut st, 1, false);
-    let (mg, mo) = run(&mut st, root, Size::new(20.0, 10.0));
-    assert_eq!(mg, vec![0, 1, 2, 3]);
+    let (root, g_kids, other_pane, other_grid, o_kids, hidden_grid) = sync_scene(&mut st, 1, 1, false);
+    let (mg, mo) = run(&mut st, root, Size::new(4.0, 4.0));
+    assert_eq!(mg.len(), 256);
     assert_eq!(mo, vec![0, 1, 2, 3]);
 
-    // Hiding an unrelated sibling subtree (containing its own uniform grid) must clear only that
-    // subtree and leave `grid`'s uniform-grid cache intact.
-    let (root, _, _, _, _, _) = sync_scene(&mut st, 1, true);
-    let (mg, mo) = run(&mut st, root, Size::new(20.0, 10.0));
+    // Clear the 255 clean cells' own caches without touching `grid` so any fallback to a full
+    // uniform-grid scan surfaces immediately in `measured_grid` and `last_computed_nodes()`.
+    for (i, &cell) in g_kids.iter().enumerate() {
+        if i != 2 {
+            st.mark_dirty_and_ancestors(cell, []);
+        }
+    }
+
+    // 1. Hiding an unrelated sibling subtree (containing its own uniform grid) leaves `grid` intact.
+    let (root, _, _, _, _, _) = sync_scene(&mut st, 1, 1, true);
+    let (mg, mo) = run(&mut st, root, Size::new(4.0, 4.0));
     assert!(mg.is_empty());
     assert!(mo.is_empty());
     assert_eq!(st.box_layout(hidden_grid), BoxLayout::ZERO);
 
-    let (root, _, _, _, _, _) = sync_scene(&mut st, 2, true);
-    let (mg, mo) = run(&mut st, root, Size::new(30.0, 12.0));
+    let (root, _, _, _, _, _) = sync_scene(&mut st, 2, 1, true);
+    let (mg, mo) = run(&mut st, root, Size::new(6.0, 5.0));
     assert_eq!(mg, vec![2], "sibling uniform grid must stay incremental after unrelated hide");
     assert!(mo.is_empty());
-    assert_eq!(st.box_layout(g_kids[2]).w, 30.0);
-    assert_eq!(st.box_layout(g_kids[2]).h, 12.0);
+    assert!(st.last_computed_nodes() <= 3, "expected <= 3 computed nodes, got {}", st.last_computed_nodes());
+    assert_eq!(st.box_layout(g_kids[2]).w, 6.0);
+    assert_eq!(st.box_layout(g_kids[2]).h, 5.0);
 
-    // Restoring style after a subtree layout on `other_grid` must drop `other_grid`'s uniform-grid
-    // cache entry (re-measuring its uncached cell 1) without evicting sibling `grid`.
-    st.restore_style_after_subtree(other_grid, gs.clone());
-    let (root, _, _, _, _, _) = sync_scene(&mut st, 3, true);
-    let (mg, mo) = run(&mut st, root, Size::new(40.0, 14.0));
-    assert_eq!(mg, vec![2], "sibling uniform grid must stay incremental after restore_style_after_subtree");
+    // 2. Real `compute_subtree_layout` on sibling `other_pane` overflows `other_grid` inside it
+    //    without overflowing the unrelated 256-cell sibling `grid`.
+    st.mark_dirty_and_ancestors(o_kids[1], []);
+    st.compute_subtree_layout(other_pane, Size::MAX_CONTENT, def_leaf);
+
+    let (root, _, _, _, _, _) = sync_scene(&mut st, 2, 2, true);
+    let (mg, mo) = run(&mut st, root, Size::new(6.0, 5.0));
+    assert!(mg.is_empty());
+    assert_eq!(mo, vec![0, 1], "descendant uniform grid inside subroot must overflow to full scan");
+
+    let (root, _, _, _, _, _) = sync_scene(&mut st, 3, 2, true);
+    let (mg, mo) = run(&mut st, root, Size::new(7.0, 6.0));
+    assert_eq!(mg, vec![2], "sibling 256-cell grid must stay incremental after compute_subtree_layout");
+    assert!(mo.is_empty());
+    assert!(st.last_computed_nodes() <= 3, "expected <= 3 computed nodes, got {}", st.last_computed_nodes());
+    assert_eq!(st.box_layout(g_kids[2]).w, 7.0);
+    assert_eq!(st.box_layout(g_kids[2]).h, 6.0);
+
+    // 3. Pin -> `compute_subtree_layout` -> `restore_style_after_subtree` on `other_grid` drops
+    //    `other_grid`'s own uniform-grid cache entry without overflowing sibling `grid`.
+    st.set_style_and_mark_ancestors(other_grid, gs_small.clone(), []);
+    st.compute_subtree_layout(other_grid, Size::MAX_CONTENT, def_leaf);
+    st.restore_style_after_subtree(other_grid, gs_small.clone());
+    st.mark_dirty_and_ancestors(o_kids[1], []);
+
+    let (root, _, _, _, _, _) = sync_scene(&mut st, 3, 2, true);
+    let (mg, mo) = run(&mut st, root, Size::new(7.0, 6.0));
+    assert!(mg.is_empty());
     assert_eq!(mo, vec![1], "restored uniform grid must drop its own uniform-grid cache entry");
-    assert_eq!(st.box_layout(g_kids[2]).w, 40.0);
-    assert_eq!(st.box_layout(g_kids[2]).h, 14.0);
+
+    let (root, _, _, _, _, _) = sync_scene(&mut st, 4, 2, true);
+    let (mg, mo) = run(&mut st, root, Size::new(8.0, 7.0));
+    assert_eq!(mg, vec![2], "sibling 256-cell grid must stay incremental after pin/solve/restore");
+    assert!(mo.is_empty());
+    assert!(st.last_computed_nodes() <= 3, "expected <= 3 computed nodes, got {}", st.last_computed_nodes());
+    assert_eq!(st.box_layout(g_kids[2]).w, 8.0);
+    assert_eq!(st.box_layout(g_kids[2]).h, 7.0);
+
+    // 4. `compute_subtree_layout` on a descendant inside an ancestor uniform grid still overflows
+    //    that ancestor grid so it cannot retain stale overflow/baseline summaries.
+    let mut ast = LayoutStore::new();
+    let mut sub_pane_s = grid_cell_style();
+    sub_pane_s.set_size(Size::new(length(40.0), length(20.0)));
+    let mut sub_leaf_s = LayoutStyle::rune_base(FlexDirection::Row);
+    sub_leaf_s.set_size(Size::new(length(10.0), length(10.0)));
+    let sync_anc = |store: &mut LayoutStore, a2_hash: u64| {
+        store.begin_commit();
+        let lm = store.begin_children();
+        let (sl, sld) = store.sync_node(50, 50, sub_leaf_s.clone(), None, false, lm, false);
+        let pm = store.begin_children();
+        store.push_child(sl);
+        let (sp, spd) = store.sync_node(51, 51, sub_pane_s.clone(), None, false, pm, sld);
+        let m1 = store.begin_children();
+        let (a1, d1) = store.sync_node(52, 1, cell_s.clone(), Some(1), false, m1, false);
+        let m2 = store.begin_children();
+        let (a2, d2) = store.sync_node(53, 2, cell_s.clone(), Some(a2_hash), false, m2, false);
+        let m3 = store.begin_children();
+        let (a3, d3) = store.sync_node(54, 3, cell_s.clone(), Some(1), false, m3, false);
+        let gm = store.begin_children();
+        for c in [sp, a1, a2, a3] {
+            store.push_child(c);
+        }
+        let (mut ag, _) = store.sync_node(55, 0, gs_small.clone(), None, false, gm, spd || d1 || d2 || d3);
+        store.end_commit(&mut ag, |_, _| {});
+        (ag, sp, a1)
+    };
+    let (ag, sp, a1) = sync_anc(&mut ast, 1);
+    ast.compute_layout(ag, Size::MAX_CONTENT, def_leaf);
+    ast.mark_dirty_and_ancestors(a1, []);
+    ast.compute_subtree_layout(sp, Size::MAX_CONTENT, def_leaf);
+
+    let (ag, _, _) = sync_anc(&mut ast, 2);
+    let mut anc_measured = Vec::new();
+    ast.compute_layout(ag, Size::MAX_CONTENT, |inp, ctx, s| {
+        if let Some(c) = ctx {
+            anc_measured.push(c);
+        }
+        def_leaf(inp, ctx, s)
+    });
+    assert_eq!(anc_measured, vec![1, 2], "ancestor uniform grid must overflow after inner subtree solve");
 }

@@ -6,7 +6,9 @@ use crate::cache::{CompactCache, NO_OVERFLOW};
 use crate::style::LayoutStyle;
 use crate::types::DetailedLayoutInfo;
 
-use super::slot::{BoxLayout, MUTATED_BIT, SlotId, SlotMeta, reserve_quarter_octave};
+use super::slot::{
+    ANCESTORS_STALE_BIT, BoxLayout, MUTATED_BIT, SlotId, SlotMeta, reserve_quarter_octave,
+};
 use super::tables::{
     KeyMap, PtrSet, detailed_grid_info_bytes, hash_set_bytes, key_map_bytes, key_map_usable_cap,
     remap_key_map, shrink_key_map,
@@ -33,7 +35,7 @@ impl LayoutStore {
     fn drain_mutated_slots(&mut self) {
         for idx in self.mutated_slots.drain(..) {
             if let Some(m) = self.meta.get_mut(idx as usize) {
-                m.len_and_flags &= !MUTATED_BIT;
+                m.len_and_flags &= !(MUTATED_BIT | ANCESTORS_STALE_BIT);
             }
         }
         self.committed_free_len = self.free.len();

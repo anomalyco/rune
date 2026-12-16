@@ -247,19 +247,14 @@ impl CompactCache {
             return;
         }
         let Some(key) = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h) else {
-            return;
-        };
-        let mode = cache_mode(input);
-        if input.run_mode == RunMode::PerformLayout
-            && layout_output.baselines.first.is_some_and(f32::is_nan)
-        {
-            // `baseline_first` uses `NaN` as the sentinel for `None`, so bypass caching `Some(NaN)`
-            // to preserve cold-vs-warm parity and drop any stale same-mode final entry.
-            if self.mode() == mode {
+            if input.run_mode == RunMode::PerformLayout {
+                // Drop any prior final entry across modes so `positive -> negative -> positive`
+                // layout cannot reuse a stale hit after child boxes were overwritten.
                 self.clear_final(overflow, pool);
             }
             return;
-        }
+        };
+        let mode = cache_mode(input);
         if self.mode() != mode {
             self.clear(overflow, pool);
             self.set_mode(mode);
@@ -282,7 +277,7 @@ impl CompactCache {
                     kd_available_space: key.kd_available_space,
                     parent_size: key.parent_size,
                     size: layout_output.size,
-                    baseline_first: layout_output.baselines.first.unwrap_or(f32::NAN),
+                    baseline_first: layout_output.baselines.first.filter(|b| !b.is_nan()).unwrap_or(f32::NAN),
                     meta,
                 };
                 let needs_cold = r.left.to_bits() != 0

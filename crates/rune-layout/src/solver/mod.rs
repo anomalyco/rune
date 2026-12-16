@@ -278,7 +278,8 @@ impl LayoutSolver<'_, '_> {
         if self.store.meta[idx].child_len() == 0 {
             self.computed_nodes += 1;
             let ctx = self.store.meta[idx].has_context().then(|| self.store.node_idx[idx] as usize);
-            let out = (self.measure)(input, ctx, &self.store.styles[idx]);
+            let mut out = (self.measure)(input, ctx, &self.store.styles[idx]);
+            out.baselines.first = out.baselines.first.filter(|b| !b.is_nan());
             self.cache_store(slot, &input, &out);
             return Some(apply_whole_rows_round(out, &input, round_for_parent));
         }
@@ -288,6 +289,8 @@ impl LayoutSolver<'_, '_> {
     fn finish_frame_output(&mut self, frame: &mut SolveFrame, mut out: LayoutOutput) -> Option<StepOutcome> {
         if frame.suppress_baseline {
             out.baselines = Baselines::NONE;
+        } else {
+            out.baselines.first = out.baselines.first.filter(|b| !b.is_nan());
         }
         if frame.cache_result
             && frame.input.run_mode == RunMode::PerformLayout
