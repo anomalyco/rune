@@ -156,10 +156,11 @@ impl HeldKeys {
         if mods != Mods::default() {
             self.had_mods = true;
         }
-        if !mods.alt {
+        if mods.alt {
+            self.alt.0 |= HeldAlt::bit_for_hid(hid_usage);
+        } else {
             self.alt = HeldAlt(0);
         }
-        self.alt.0 |= HeldAlt::bit_for_hid(hid_usage);
         if hid_usage != 0 && !self.usages.contains(&hid_usage) && self.usages.len() < MAX_HELD_KEYS {
             self.usages.push(hid_usage);
         }

@@ -59,6 +59,7 @@ fn cancel_hardware_keys(state: &mut State, effects: &mut Effects<Effect>) {
     let had_mods = state.last_mods != Mods::default() || !state.last_mod_state.is_empty();
     state.last_mods = Mods::default();
     state.last_mod_state = KeyModifierState::default();
+    state.last_modifier_flags = 0;
     if had_keys || had_mods {
         effects.push(Effect::KeysLost);
     }

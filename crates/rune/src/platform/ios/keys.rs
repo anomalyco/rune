@@ -388,7 +388,7 @@ pub(crate) fn map_ui_key_with_option_as_alt(
             })
             .or_else(|| {
                 us_fallback.map(|c| {
-                    if mods.shift && c.is_ascii_alphabetic() {
+                    if (mods.shift || modifier_state.caps_lock()) && c.is_ascii_alphabetic() {
                         c.to_ascii_uppercase().to_string()
                     } else {
                         c.to_string()

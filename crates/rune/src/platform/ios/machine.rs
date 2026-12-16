@@ -175,6 +175,7 @@ pub(crate) struct State {
     pub(crate) held_keys: HeldKeys,
     pub(crate) last_mods: Mods,
     pub(crate) last_mod_state: KeyModifierState,
+    pub(crate) last_modifier_flags: isize,
     pub(crate) option_as_alt: crate::OptionAsAlt,
     pub(crate) terminated: bool,
     pub(crate) destroyed: bool,
@@ -210,6 +211,7 @@ impl Default for State {
             held_keys: HeldKeys::default(),
             last_mods: Mods::default(),
             last_mod_state: KeyModifierState::default(),
+            last_modifier_flags: 0,
             option_as_alt: crate::OptionAsAlt::None,
             terminated: false,
             destroyed: false,
@@ -243,7 +245,7 @@ impl State {
         super::keys::option_as_alt_applies(
             self.option_as_alt,
             self.last_mods,
-            0,
+            self.last_modifier_flags,
             self.held_keys.held_alt(),
         )
     }

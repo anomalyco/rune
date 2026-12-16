@@ -844,6 +844,72 @@ fn machine_option_as_alt_left_right_isolation_exclusions_and_held_state() {
     assert!(!s.is_option_as_alt_held());
 }
 
+#[test]
+fn option_as_alt_fallback_flags_press_without_alt_and_caps_us_fallback() {
+    // `HeldKeys::press` with `!mods.alt` clears any stale side bits without setting the HID side.
+    let none = Mods::default();
+    let alt = Mods { alt: true, ..none };
+    let mut held = HeldKeys::default();
+    held.press(HID_KEYBOARD_LEFT_ALT, none);
+    held.press(HID_KEYBOARD_RIGHT_ALT, none);
+    assert_eq!(held.held_alt(), HeldAlt::default());
+    held.press(HID_KEYBOARD_LEFT_ALT, alt);
+    held.press(HID_KEYBOARD_RIGHT_ALT, none);
+    assert_eq!(held.held_alt(), HeldAlt::default());
+
+    // `is_option_as_alt_held` persists `0x20`/`0x40` side bits across `KeyDown`, `KeyChanged`, and
+    // `KeyUp` even without standalone Option HID events, and clears when `!mods.alt` or detached.
+    let mut s = attached_state();
+    assert_eq!(s.last_modifier_flags, 0);
+    s.option_as_alt = OptionAsAlt::Left;
+    let left_flags = UI_KEY_MODIFIER_ALTERNATE | NX_DEVICELALTKEYMASK;
+    let right_flags = UI_KEY_MODIFIER_ALTERNATE | NX_DEVICERALTKEYMASK;
+
+    let _ = collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_A, left_flags, "å", "a")));
+    assert_eq!(s.held_keys.held_alt(), HeldAlt::default());
+    assert_eq!(s.last_modifier_flags, left_flags);
+    assert!(s.is_option_as_alt_held());
+    s.option_as_alt = OptionAsAlt::Right;
+    assert!(!s.is_option_as_alt_held());
+
+    // Switching side bit on `KeyChanged` while `mods.alt` stays set updates `last_modifier_flags`.
+    let _ = collect(&mut s, Event::KeyChanged(raw(HID_KEYBOARD_A, right_flags, "", "")));
+    assert_eq!(s.last_modifier_flags, right_flags);
+    assert!(s.is_option_as_alt_held());
+    s.option_as_alt = OptionAsAlt::Left;
+    assert!(!s.is_option_as_alt_held());
+
+    // `KeyUp` updates `last_modifier_flags` while Alt stays set, and clears it when Alt drops.
+    let _ = collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_A, left_flags, "å", "a")));
+    assert_eq!(s.last_modifier_flags, left_flags);
+    assert!(s.is_option_as_alt_held());
+    let _ = collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_A, NX_DEVICELALTKEYMASK, "a", "a")));
+    assert_eq!(s.last_modifier_flags, 0);
+    assert!(!s.is_option_as_alt_held());
+
+    // `KeyChanged` without Alt and `Backgrounded` (`KeysLost`) clear `last_modifier_flags`.
+    let _ = collect(&mut s, Event::KeyChanged(raw(HID_KEYBOARD_A, left_flags, "", "")));
+    assert!(s.is_option_as_alt_held());
+    let _ = collect(&mut s, Event::KeyChanged(raw(HID_KEYBOARD_A, NX_DEVICELALTKEYMASK, "", "")));
+    assert_eq!(s.last_modifier_flags, 0);
+    assert!(!s.is_option_as_alt_held());
+
+    let _ = collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_A, left_flags, "å", "a")));
+    assert!(s.is_option_as_alt_held());
+    let bg = collect(&mut s, Event::Backgrounded);
+    assert!(bg.contains(&Effect::KeysLost));
+    assert_eq!(s.last_modifier_flags, 0);
+    assert!(!s.is_option_as_alt_held());
+
+    // `us_fallback` uppercases ASCII letters when Caps Lock is active (not only Shift).
+    let caps_alt = UI_KEY_MODIFIER_ALTERNATE | UI_KEY_MODIFIER_ALPHA_SHIFT;
+    let fb_caps_a = map_ui_key_with_option_as_alt(&raw(HID_KEYBOARD_A, caps_alt, "å", ""), true, true).unwrap();
+    assert_eq!(fb_caps_a.logical, Some(KeyEvent { key: Key::Text("A".into()), mods: alt }));
+    assert_eq!(fb_caps_a.text.as_deref(), Some("A"));
+    let fb_caps_1 = map_ui_key_with_option_as_alt(&raw(HID_KEYBOARD_1, caps_alt, "⁄", ""), true, true).unwrap();
+    assert_eq!(fb_caps_1.logical, Some(KeyEvent { key: Key::Text("1".into()), mods: alt }));
+}
+
 #[cfg(not(target_os = "android"))]
 #[test]
 fn frame_summary_forwards_ime_option_as_alt_only_when_ime_active() {
