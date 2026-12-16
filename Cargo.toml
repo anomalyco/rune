@@ -266,8 +266,11 @@ zeroize = "1.8"
 
 # Full debug info for the workspace crates made a single `rune` test build use 18-23 GB of RAM;
 # line tables keep backtraces and file:line in panics at a fraction of that.
+# `split-debuginfo = "unpacked"` avoids macOS `dsymutil` `.dSYM` packing (and emits split `.dwo`
+# files on ELF targets); Cargo ignores it on targets that do not support it (MSVC, wasm32).
 [profile.dev]
 debug = "line-tables-only"
+split-debuginfo = "unpacked"
 codegen-units = 32
 
 [profile.dev.package."*"]
@@ -276,6 +279,13 @@ codegen-units = 16
 
 [profile.dev.build-override]
 opt-level = 0
+debug = 0
+
+# Cold clean-build verification profile: inherits `dev` without incremental-cache overhead or
+# debuginfo so clean checks stay fast without changing default `dev` backtraces.
+[profile.dev-cold]
+inherits = "dev"
+incremental = false
 debug = 0
 
 # Tests keep debug assertions and overflow checks from dev, compile optimised (dependencies
@@ -354,6 +364,7 @@ strip = "symbols"
 # burns ~44 CPU-s on release builds without improving target binary codegen.
 [profile.release.build-override]
 opt-level = 0
+debug = 0
 
 # Parallelize LLVM backend codegen on critical-path workspace and dependency crates while keeping
 # `opt-level = "s"` and `lto = "thin"` so ThinLTO's cross-module summary preserves dead-code
@@ -382,6 +393,8 @@ codegen-units = 8
 [profile.release.package.rune-window]
 codegen-units = 8
 
+[profile.release.package.rune-media]
+codegen-units = 8
 
 [profile.release.package.rune-present]
 codegen-units = 4
@@ -450,6 +463,8 @@ codegen-units = 1
 [profile.release-lean.package.rune-gpu]
 codegen-units = 1
 [profile.release-lean.package.rune-window]
+codegen-units = 1
+[profile.release-lean.package.rune-media]
 codegen-units = 1
 [profile.release-lean.package.rune-present]
 codegen-units = 1
