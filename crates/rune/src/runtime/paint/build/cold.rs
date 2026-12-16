@@ -203,7 +203,7 @@ pub(super) fn update_sticky_frame(
         sticky_frame.set_from_parent_band(i, n.parent());
         return;
     }
-    let up = n.parent().map_or(sticky::UNBOUNDED, |pr| sticky_frame[pr]);
+    let up = n.parent().map_or(crate::runtime::scroll::sticky::UNBOUNDED, |pr| sticky_frame[pr]);
     // Content scrolls without end on a viewport's scrolling axes; non-scrolling axes
     // bound sticky children to this node's content box (needed only on sticky ancestors).
     let v = if sc_y {

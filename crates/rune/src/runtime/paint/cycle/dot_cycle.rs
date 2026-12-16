@@ -692,12 +692,12 @@ impl RuntimeCore {
             *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
         }
         if self.paint.ca_dot_candidates.is_empty() { return; }
-        self.resolve_ca_dot_cycles_cold();
+        self.resolve_ca_dot_cycles_cold(ambient);
     }
 
     #[cold]
     #[inline(never)]
-    fn resolve_ca_dot_cycles_cold(&mut self) {
+    fn resolve_ca_dot_cycles_cold(&mut self, ambient: &mut Option<f64>) {
         let candidates = std::mem::take(&mut self.paint.ca_dot_candidates);
         let retained_active = self.paint.has_active_retained_layers();
         let retained_busy = self.paint.has_busy_retained_layers();

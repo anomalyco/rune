@@ -215,74 +215,97 @@ fn kitchen_sink_view(s: &KitchenSinkState, _: &mut Cx<KitchenSinkState>) -> El {
 #[test]
 fn outlined_paint_and_motion_preserve_bit_exact_instances_and_first_frame_observers() {
     for scale in [1.0f32, 1.25, 1.5, 2.0] {
-        let mut rt = Runtime::new(
-            KitchenSinkState::default(),
-            kitchen_sink_view,
-            (400.0, 220.0),
-            Env::new(true, scale),
-        );
-        rt.set_paint_keep_strict(true);
-        rt.set_paint_keep_copies(true);
+        let make_rt = || {
+            Runtime::new(
+                KitchenSinkState::default(),
+                kitchen_sink_view,
+                (400.0, 220.0),
+                Env::new(true, scale),
+            )
+        };
+        // Run three separate Runtimes with identical frame histories:
+        // (a) strict self-verification (set_paint_keep_strict without copies),
+        // (b) active PaintKeep copy replay (set_paint_keep_copies),
+        // (c) forced-fresh rebuild every frame (paint.keep.off_once = true).
+        let mut rt_strict = make_rt();
+        rt_strict.set_paint_keep_strict(true);
+        let mut rt_copy = make_rt();
+        rt_copy.set_paint_keep_copies(true);
+        let mut rt_fresh = make_rt();
 
-        // Frame 1: cold paths + first-frame observer queuing.
-        rt.frame(0.0);
-        // Frame 2: deliver queued first-frame observers and exercise PaintKeep replay.
-        rt.frame(1.0 / 60.0);
-        assert!(
-            rt.state.layout_calls >= 1,
-            "scale={scale}: first-frame on_layout must fire",
-        );
-        assert!(
-            rt.state.drawn_calls >= 1,
-            "scale={scale}: first-frame on_drawn_layout must fire",
-        );
-        assert!(
-            rt.state.visible_calls >= 1,
-            "scale={scale}: first-frame on_visible must fire",
-        );
-        assert!(
-            rt.state.at_bottom_calls >= 1,
-            "scale={scale}: first-frame on_at_bottom must fire",
-        );
-        assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: steady keep mismatches");
+        let step_all = |strict: &mut Runtime<KitchenSinkState>,
+                        copy: &mut Runtime<KitchenSinkState>,
+                        fresh: &mut Runtime<KitchenSinkState>,
+                        dt: f64,
+                        label: &str| {
+            fresh.core_mut().paint.keep.off_once = true;
+            strict.frame(dt);
+            copy.frame(dt);
+            fresh.frame(dt);
+            assert_eq!(
+                strict.paint_keep_mismatches(),
+                0,
+                "scale={scale} ({label}): strict PaintKeep self-verification mismatches",
+            );
+            let fresh_bytes = bytemuck::cast_slice::<Instance, u8>(fresh.instances());
+            assert_eq!(
+                bytemuck::cast_slice::<Instance, u8>(strict.instances()),
+                fresh_bytes,
+                "scale={scale} ({label}): strict Runtime must match forced-fresh byte-for-byte",
+            );
+            assert_eq!(
+                bytemuck::cast_slice::<Instance, u8>(copy.instances()),
+                fresh_bytes,
+                "scale={scale} ({label}): PaintKeep copy Runtime must match forced-fresh byte-for-byte",
+            );
+        };
 
-        // Toggle state + add growth row + scroll, then compare against a fresh Runtime.
-        rt.update(|s, tx| {
-            s.toggle = true;
-            s.extra_rows = 2;
-            tx.scroll_to("scroll_panel", 0.0, 28.0);
-        });
-        for _ in 0..4 {
-            rt.frame(1.0 / 60.0);
+        // Frame 1 (cold paths + observer queuing) and Frame 2 (observer delivery + PaintKeep replay).
+        step_all(&mut rt_strict, &mut rt_copy, &mut rt_fresh, 0.0, "frame1");
+        step_all(&mut rt_strict, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "frame2");
+        for (mode, rt) in [("strict", &rt_strict), ("copy", &rt_copy), ("fresh", &rt_fresh)] {
+            assert!(
+                rt.state.layout_calls >= 1,
+                "scale={scale} ({mode}): first-frame on_layout must fire",
+            );
+            assert!(
+                rt.state.drawn_calls >= 1,
+                "scale={scale} ({mode}): first-frame on_drawn_layout must fire",
+            );
+            assert!(
+                rt.state.visible_calls >= 1,
+                "scale={scale} ({mode}): first-frame on_visible must fire",
+            );
+            assert!(
+                rt.state.at_bottom_calls >= 1,
+                "scale={scale} ({mode}): first-frame on_at_bottom must fire",
+            );
         }
-        assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: post-scroll keep mismatches");
 
-        let mut fresh = Runtime::new(
-            KitchenSinkState {
-                toggle: true,
-                extra_rows: 2,
-                ..KitchenSinkState::default()
-            },
-            kitchen_sink_view,
-            (400.0, 220.0),
-            Env::new(true, scale),
-        );
-        fresh.update(|_, tx| tx.scroll_to("scroll_panel", 0.0, 28.0));
-        for _ in 0..4 {
-            fresh.frame(1.0 / 60.0);
+        // Toggle state + add growth rows + scroll across identical histories on all three Runtimes.
+        for rt in [&mut rt_strict, &mut rt_copy, &mut rt_fresh] {
+            rt.update(|s, tx| {
+                s.toggle = true;
+                s.extra_rows = 2;
+                tx.scroll_to("scroll_panel", 0.0, 28.0);
+            });
         }
-        assert_eq!(
-            bytemuck::cast_slice::<Instance, u8>(rt.instances()),
-            bytemuck::cast_slice::<Instance, u8>(fresh.instances()),
-            "scale={scale}: outlined PaintKeep frame must match fresh Runtime byte-for-byte",
-        );
+        for step in 0..4 {
+            step_all(
+                &mut rt_strict,
+                &mut rt_copy,
+                &mut rt_fresh,
+                1.0 / 60.0,
+                &format!("scroll_step_{step}"),
+            );
+        }
 
         // Exercise outlined cold snapshot and headless paths too.
-        let snap = rt.frame_snapshot(0.0);
+        let snap = rt_copy.frame_snapshot(0.0);
         assert!(
             !snap.snapshot.commands.is_empty(),
             "scale={scale}: frame_snapshot must emit commands through outlined snapshot paths",
         );
-        let _ = rt.step_headless(1.0 / 60.0);
+        let _ = rt_copy.step_headless(1.0 / 60.0);
     }
 }

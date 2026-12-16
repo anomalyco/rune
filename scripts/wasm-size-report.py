@@ -712,7 +712,27 @@ def main(argv: list[str]) -> int:
         crates = sorted(((k, v[0], v[1]) for k, v in cmap.items()), key=lambda x: (-x[1], x[0]))
         sorted_funcs = sorted(funcs, key=lambda x: (-x[3], x[0]))
         topf = sorted_funcs[:15]
-        max_fn = sorted_funcs[0][3] if sorted_funcs else 0
+        named_indices_match = (
+            len(named["bodies"]) == len(shipped["bodies"])
+            and named["imported"] == shipped["imported"]
+        )
+        if max_fn_bytes is not None and named is not shipped and not named_indices_match:
+            raise ValueError(
+                f"--named function table mismatch for {v_wasm}: "
+                f"shipped has {len(shipped['bodies'])} defined + {shipped['imported']} imported, "
+                f"--named has {len(named['bodies'])} defined + {named['imported']} imported"
+            )
+        shipped_funcs = []
+        for local_i, sz in shipped["bodies"]:
+            idx = shipped["imported"] + local_i
+            raw = shipped["func_names"].get(idx)
+            if raw is None and named_indices_match:
+                raw = named["func_names"].get(idx)
+            nm = demangle(raw) if raw else f"<unnamed#{idx}>"
+            cr = crate_of(raw) if raw else "<unnamed>"
+            shipped_funcs.append((idx, nm, cr, sz))
+        shipped_sorted = sorted(shipped_funcs, key=lambda x: (-x[3], x[0]))
+        max_fn = shipped_sorted[0][3] if shipped_sorted else 0
         rep = {
             "file": v_wasm,
             "sizes": {"raw": len(sb), "gzip": gz, "brotli": br},
@@ -730,7 +750,7 @@ def main(argv: list[str]) -> int:
         if max_fn_bytes is not None:
             oversized = [
                 {"index": idx, "name": nm, "crate": cr, "bytes": b}
-                for idx, nm, cr, b in sorted_funcs
+                for idx, nm, cr, b in shipped_sorted
                 if b > max_fn_bytes
             ]
             rep["max_fn_bytes_limit"] = max_fn_bytes

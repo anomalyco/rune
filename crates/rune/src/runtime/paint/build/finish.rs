@@ -205,7 +205,6 @@ impl RuntimeCore {
             } else {
                 None
             };
-            let n = &self.tree.nodes[i];
             let (mut cover_offset, mut outer, pc_fade, pc_fade_origin) = {
                 let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
                 (pc.cover, pc.outer, pc.fade, pc.fade_origin)
@@ -218,12 +217,13 @@ impl RuntimeCore {
                     &mut dx, &mut dy, &mut cover_offset, &mut outer,
                 );
             }
-            if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, n.key.as_deref(), pre_child_clip, clip, child_round, own_child_fade, skip_paint, effective_opacity, s); }
+            if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, self.tree.nodes[i].key.as_deref(), pre_child_clip, clip, child_round, own_child_fade, skip_paint, effective_opacity, s); }
             let full_clip = intersect(hit_clip, clip);
             inherit_fade(&mut hit_fade, &mut hit_origin, full_clip, fade_origin, fade);
             if node_turn.is_some() {
                 self.store_unturned_drawn_cold(i, n_nodes, r, s, direct_shape_turn.is_some(), full_clip);
             }
+            let n = &self.tree.nodes[i];
             let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
             let pc_group_rect = pcold.group_rect;
             let pc_snap_parent_left_moving = pcold.snap_parent.is_some_and(|sp| sp.left_moving());
