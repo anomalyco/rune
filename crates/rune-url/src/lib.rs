@@ -416,15 +416,15 @@ impl Url {
         Some(path.split('/').next().unwrap_or(""))
     }
 
-    /// Returns an iterator over `/`-delimited path segments, or `None` for cannot-be-a-base URLs.
+    /// Returns an iterator over `/`-delimited path segments, or `None` for cannot-be-a-base URLs
+    /// and empty paths.
     #[inline]
     #[must_use]
     pub fn path_segments(&self) -> Option<str::Split<'_, char>> {
         if self.has_opaque_path {
             return None;
         }
-        let path = self.path();
-        Some(path.strip_prefix('/').unwrap_or(path).split('/'))
+        self.path().strip_prefix('/').map(|p| p.split('/'))
     }
 
     /// Returns a mutable handle for editing path segments, or `Err(())` for cannot-be-a-base URLs.
