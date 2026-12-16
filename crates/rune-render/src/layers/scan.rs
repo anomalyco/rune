@@ -7,6 +7,21 @@ use super::*;
 mod keep;
 mod reuse;
 
+/// Whether `i` is a `Kind::Layer` record requiring `LAYER_SHADER_EFFECTS_HOOK` (blur, mask,
+/// motion blur, scroll-fade blur, drop shadow, circular cutout, affine, or perspective).
+#[inline]
+pub(super) fn instance_needs_layer_shaders(i: &Instance) -> bool {
+    i.kind() == Some(Kind::Layer)
+        && (layer_blur::sigma(i.params[2]) > 0.0
+            || i.params[3] == LAYER_MASK_PARAM
+            || i.params[3] == LAYER_MOTION_BLUR_PARAM
+            || i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
+            || i.params[3] == LAYER_DROP_SHADOW_PARAM
+            || (i.params[3] != 1.0 && i.radii != [0.0; 4])
+            || i.is_affine_layer()
+            || i.is_perspective_layer())
+}
+
 /// Content fingerprint of an uncached isolated layer's encoded offscreen target.
 ///
 /// When a live slot target already encoded this exact fingerprint and no backing glyph,
@@ -355,6 +370,8 @@ impl Renderer {
         }
     }
 
+    /// Scans one instance into `self.layers.plan`, registering `LAYER_EFFECTS_HOOK` (or
+    /// `LAYER_SHADER_EFFECTS_HOOK` for shader-backed layers) when a `Kind::Layer` is pushed.
     pub fn scan_layer_instance(
         &mut self,
         index: usize,
@@ -362,7 +379,36 @@ impl Renderer {
         viewport: (u32, u32),
         record_top_scopes: bool,
     ) {
+        self.scan_layer_instance_impl::<true>(index, i, viewport, record_top_scopes);
+    }
+
+    /// Internal non-registering form called from `prepare_layers_inner_impl` (already behind
+    /// `LAYER_EFFECTS_HOOK`) so isolation-only paths never root `register_layer_effects()`.
+    pub(crate) fn scan_layer_instance_inner(
+        &mut self,
+        index: usize,
+        i: &Instance,
+        viewport: (u32, u32),
+        record_top_scopes: bool,
+    ) {
+        self.scan_layer_instance_impl::<false>(index, i, viewport, record_top_scopes);
+    }
+
+    fn scan_layer_instance_impl<const REGISTER: bool>(
+        &mut self,
+        index: usize,
+        i: &Instance,
+        viewport: (u32, u32),
+        record_top_scopes: bool,
+    ) {
         if i.kind() == Some(Kind::Layer) {
+            if REGISTER {
+                if instance_needs_layer_shaders(i) {
+                    super::hooks::register_layer_effects();
+                } else {
+                    super::hooks::register_layer_isolation();
+                }
+            }
             let parent = self.layers.stack.last().copied();
             let parent_cached_hit = parent.is_some_and(|p| self.layers.plan[p].cached_hit);
             let opacity = i.fill[3].clamp(0.0, 1.0);

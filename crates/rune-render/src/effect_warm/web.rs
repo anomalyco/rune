@@ -171,8 +171,8 @@ impl WebEffectWarmContext {
     /// Populates `DevicePipelineCache` with Gaussian layer-blur pipelines (`PrewarmEffects::LAYER_BLUR`),
     /// skipping if an earlier frame already cached them.
     pub fn prewarm_layer_blur(&self, device: &rune_gpu::Device) {
-        layers::register_layer_effects();
-        if let Some(h) = layers::hooks::get() {
+        layers::register_layer_shader_effects();
+        if let Some(h) = layers::hooks::shader_effects() {
             (h.prewarm_layer_blur_for_cache)(self, device);
         }
     }
@@ -184,8 +184,8 @@ impl WebEffectWarmContext {
     /// Populates `DevicePipelineCache` with `BlurAtlasPipelines` keyed by `(layer_format, format)`,
     /// dropping shader modules before caching and skipping if an earlier frame already cached them.
     pub fn prewarm_blur_atlas(&self, device: &rune_gpu::Device) {
-        layers::register_layer_effects();
-        if let Some(h) = layers::hooks::get() {
+        layers::register_layer_shader_effects();
+        if let Some(h) = layers::hooks::shader_effects() {
             (h.prewarm_blur_atlas_for_cache)(self, device);
         }
     }

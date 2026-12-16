@@ -744,3 +744,15 @@ fn compile(device: &rune_gpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dx
     })
     .map_err(Into::into)
 }
+
+/// Like [`compile`], without registering `uber_*` archives (for `FLAT_CORE_ARCHIVE` shaders
+/// such as `rect_fast.wgsl`).
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+fn compile_flat(device: &rune_gpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dxbc::Shaders) -> rune_gpu::RenderPipeline) -> Result<(dxbc::Shaders, rune_gpu::RenderPipeline), String> {
+    super::shader_check::checked_sync(device, || {
+        let shader = dxbc::Shaders::from_flat_wgsl(device, Some("rect fast"), wgsl);
+        let pipeline = make_pipeline(&shader);
+        (shader, pipeline)
+    })
+    .map_err(Into::into)
+}

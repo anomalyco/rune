@@ -200,7 +200,7 @@ pub(crate) fn build_layer_blur_impl(
     if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_layer_blur(target_format, precompiled)) {
         return Ok(cached);
     }
-    let built = checked_build(device, || layer_blur::Pipeline::new_uncached(device, target_format))?;
+    let built = checked_build(device, || layer_blur::Pipeline::new_uncached_inner(device, target_format))?;
     if let Some(c) = &device_cache {
         c.put_layer_blur(target_format, precompiled, built.clone());
     }
@@ -366,7 +366,7 @@ pub(crate) fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
         } else if effect == PrewarmEffects::LAYER_BLUR {
             // Release cloned uber ShaderModule refcount before compiling standalone passes.
             shader = None;
-            let Some(lh) = layers::hooks::get() else { continue; };
+            let Some(lh) = layers::hooks::shader_effects() else { continue; };
             let primary = (lh.build_layer_blur)(
                 &device, layer_format,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
@@ -393,17 +393,17 @@ pub(crate) fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
             });
         } else if effect == PrewarmEffects::AFFINE {
             shader = None;
-            part.affine = layers::hooks::get().and_then(|lh| {
+            part.affine = layers::hooks::shader_effects().and_then(|lh| {
                 (lh.build_affine)(&device, &bind_layout, uber_key, format, layer_format, &cancelled)
             });
         } else if effect == PrewarmEffects::MASK {
             shader = None;
-            part.mask = layers::hooks::get().and_then(|lh| {
+            part.mask = layers::hooks::shader_effects().and_then(|lh| {
                 (lh.build_mask)(&device, &bind_layout, uber_key, format, layer_format, &cancelled)
             });
         } else {
             shader = None;
-            part.scroll_fade_blur = layers::hooks::get().and_then(|lh| {
+            part.scroll_fade_blur = layers::hooks::shader_effects().and_then(|lh| {
                 (lh.build_scroll_fade_blur)(&device, &bind_layout, uber_key, format, layer_format, &cancelled)
             });
         }

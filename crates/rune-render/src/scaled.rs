@@ -283,6 +283,7 @@ impl Renderer {
         self.set_layer_drop_shadows(&scaled.layer_drop_shadows);
         self.set_backdrop_filters(&scaled.backdrop_filters);
         self.set_effect_backdrops(&scaled.effect_backdrops);
+        self.register_direct_prepare_hooks(&scaled.instances);
         self.prepare_inner_impl(
             device,
             queue,
@@ -467,6 +468,7 @@ impl Renderer {
                 format,
                 rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
+        self.register_direct_prepare_hooks(&scaled.instances);
         self.prepare_inner_impl(
             device,
             queue,
@@ -627,7 +629,7 @@ impl Renderer {
         let mut encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
             label: Some("subtree capture"),
         });
-        self.encode_layers(&mut encoder);
+        let _ = self.encode_layers_timed_inner(&mut encoder, None, &mut |_, _| {});
         self.draw_target_range_with(
             &mut encoder,
             &view,

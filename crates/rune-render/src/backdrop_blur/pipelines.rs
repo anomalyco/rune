@@ -30,7 +30,7 @@ pub(super) const ADD_BLEND: rune_gpu::BlendState = rune_gpu::BlendState {
 };
 
 fn composite_from_wgsl(device: &rune_gpu::Device, wgsl: &str) -> crate::dxbc::Shaders {
-    crate::dxbc::Shaders::from_wgsl(device, Some("backdrop blur composite"), wgsl)
+    crate::dxbc::Shaders::from_effect_wgsl(device, Some("backdrop blur composite"), wgsl)
 }
 
 fn make_composite_shaders(device: &rune_gpu::Device) -> (crate::dxbc::Shaders, bool) {

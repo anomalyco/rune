@@ -100,7 +100,7 @@ pub(crate) fn compile_pass1_wgsl_now(device: &rune_gpu::Device, format: rune_gpu
         immediate_size: 0,
     });
     let wgsl = pass1_source();
-    let shaders = crate::dxbc::Shaders::from_wgsl(device, Some("scroll fade blur pass1"), &wgsl);
+    let shaders = crate::dxbc::Shaders::from_effect_wgsl(device, Some("scroll fade blur pass1"), &wgsl);
     let _ = shaders.create_render_pipeline(
         device,
         &crate::dxbc::RenderPipelineSpec {
@@ -137,7 +137,7 @@ pub(crate) fn compile_composite_wgsl_now(
         immediate_size: 0,
     });
     let wgsl = composite_source();
-    let shaders = crate::dxbc::Shaders::from_wgsl(device, Some("scroll fade blur composite"), &wgsl);
+    let shaders = crate::dxbc::Shaders::from_effect_wgsl(device, Some("scroll fade blur composite"), &wgsl);
     let _ = shaders.create_render_pipeline(
         device,
         &crate::dxbc::RenderPipelineSpec {
@@ -270,7 +270,7 @@ impl ScrollFadeBlurPipelines {
             reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
         )]
         let shaders = precompiled.unwrap_or_else(|| {
-            crate::dxbc::Shaders::from_wgsl(device, Some("scroll fade blur pass1"), &wgsl)
+            crate::dxbc::Shaders::from_effect_wgsl(device, Some("scroll fade blur pass1"), &wgsl)
         });
         self.pass1_shader = Some(shaders);
     }
@@ -319,7 +319,7 @@ impl ScrollFadeBlurPipelines {
                 return;
             }
             let wgsl = pass1_source();
-            self.pass1_shader = Some(crate::dxbc::Shaders::from_wgsl(
+            self.pass1_shader = Some(crate::dxbc::Shaders::from_effect_wgsl(
                 device,
                 Some("scroll fade blur pass1"),
                 &wgsl,
@@ -359,7 +359,7 @@ impl ScrollFadeBlurPipelines {
             reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
         )]
         let shaders = precompiled.unwrap_or_else(|| {
-            crate::dxbc::Shaders::from_wgsl(device, Some("scroll fade blur composite"), &wgsl)
+            crate::dxbc::Shaders::from_effect_wgsl(device, Some("scroll fade blur composite"), &wgsl)
         });
         self.pass2_shader = Some(shaders);
     }
@@ -408,7 +408,7 @@ impl ScrollFadeBlurPipelines {
                 return;
             }
             let wgsl = composite_source();
-            self.pass2_shader = Some(crate::dxbc::Shaders::from_wgsl(
+            self.pass2_shader = Some(crate::dxbc::Shaders::from_effect_wgsl(
                 device,
                 Some("scroll fade blur composite"),
                 &wgsl,

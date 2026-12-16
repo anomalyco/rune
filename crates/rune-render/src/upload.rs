@@ -302,10 +302,10 @@ impl Renderer {
     /// recorded into the encoder it draws into, which must then be submitted, or submitted ahead
     /// of a `draw_range` and of `submit`.
     /// Registers lazy render hooks on demand for direct `rune-render` callers (`prepare`,
-    /// `prepare_lists`, `prepare_with_precision`) when `instances` or pending shader slices
-    /// actually contain those effects. Never called on the `prepare_ui` path used by plain Rune apps.
-    fn register_direct_prepare_hooks(&self, instances: &[Instance]) {
-        let need_layers = layers::hooks::get().is_none();
+    /// `prepare_lists`, `prepare_with_precision`, `prepare_scaled`, `draw_scaled_target_range_with`)
+    /// when `instances` or pending shader slices contain those effects. Never called on `prepare_ui`.
+    pub(crate) fn register_direct_prepare_hooks(&self, instances: &[Instance]) {
+        let need_layers = layers::hooks::shader_effects().is_none();
         let need_bb = backdrop_blur::hooks::get().is_none();
         if need_layers || need_bb {
             let mut has_layer = false;
@@ -355,7 +355,8 @@ impl Renderer {
     }
 
     /// The default UI pass draws the root into one known target. Its float intermediate layers
-    /// have their own projection and keep their source precision in the shader.
+    /// have their own projection and keep their source precision in the shader; direct callers
+    /// passing shader-backed layers must call `layers::register_layer_effects` first (or `prepare`).
     pub fn prepare_ui(
         &mut self,
         device: &rune_gpu::Device,

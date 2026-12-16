@@ -306,7 +306,7 @@ pub const fn backdrop_filter_composite_abi_hash() -> u64 {
 }
 
 fn filter_from_wgsl(device: &rune_gpu::Device, wgsl: &str) -> crate::dxbc::Shaders {
-    crate::dxbc::Shaders::from_wgsl(device, Some("backdrop blur filter composite"), wgsl)
+    crate::dxbc::Shaders::from_effect_wgsl(device, Some("backdrop blur filter composite"), wgsl)
 }
 
 fn make_filter_shaders(
