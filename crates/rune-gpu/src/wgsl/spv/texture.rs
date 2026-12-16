@@ -25,7 +25,7 @@ pub(crate) fn spv_sampled_scalar(s: Scalar) -> Scalar {
     }
 }
 
-pub(crate) fn is_ast_ms_2d(module: &ValidatedModule, mut ty: &TypeExpr) -> bool {
+pub(crate) fn is_ast_ms_2d<'a>(module: &'a ValidatedModule, mut ty: &'a TypeExpr) -> bool {
     for _ in 0..=module.ast.aliases.len() {
         match ty {
             TypeExpr::Template { name, .. } => return name == "texture_multisampled_2d",
