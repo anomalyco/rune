@@ -10,6 +10,8 @@ const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<super::Gpu>();
     assert_send::<WarmRenderer>();
+    #[cfg(not(all(feature = "media", target_vendor = "apple")))]
+    assert_send::<Renderer>();
 };
 
 impl Renderer {
@@ -21,6 +23,22 @@ impl Renderer {
             core: rune_render::RendererCore::from_warm(warm),
             gpu_host: None,
         }
+    }
+
+    /// Attaches a boxed `WarmRenderer` inside its own uninlined frame so Apple builds with
+    /// `media`—where `Renderer` is `!Send` because `SurfaceImporter` holds
+    /// `CfRef<CVMetalTextureCache>`—keep `WarmRenderer` and `Renderer` temporaries out of the
+    /// caller's stack frame after transferring `Box<WarmRenderer>` from a scoped init thread.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "media", target_vendor = "apple"))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(dead_code))]
+    #[allow(clippy::boxed_local)]
+    #[inline(never)]
+    pub(crate) fn from_warm_boxed(warm: Box<WarmRenderer>) -> Box<Renderer> {
+        super::ensure_host_services();
+        Box::new(Renderer {
+            core: rune_render::RendererCore::from_warm(*warm),
+            gpu_host: None,
+        })
     }
 
     /// Drops surface-specific textures and scratch buffers before parking this renderer.

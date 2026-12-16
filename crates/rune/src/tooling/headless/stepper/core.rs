@@ -142,15 +142,34 @@ pub(super) fn create_headless_gpu_and_renderer(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let render_format = plan.render_format;
-        let (gpu, warm) = run_on_stepper_init_stack(move || {
-            Gpu::for_headless_setup(features, |gpu| {
-                Renderer::try_new_warm(&gpu.device, render_format)
-                    .map(Box::new)
-                    .map_err(crate::render::SurfaceSetupError::from_shader)
+        // `Renderer` is `Send` on all native targets except Apple builds with `media` (where
+        // `SurfaceImporter` holds `!Send` `CfRef<CVMetalTextureCache>`). Build and box the full
+        // `Renderer` inside the 4 MiB scoped thread so only `Box<Renderer>` (8 B on 64-bit)
+        // crosses back to the caller's stack; Apple+`media` transfers `Box<WarmRenderer>` and
+        // attaches inside the uninlined `Renderer::from_warm_boxed` helper.
+        #[cfg(not(all(feature = "media", target_vendor = "apple")))]
+        {
+            run_on_stepper_init_stack(move || {
+                Gpu::for_headless_setup(features, |gpu| {
+                    Renderer::try_new_classified(&gpu.device, render_format)
+                        .map(Box::new)
+                        .map_err(crate::render::SurfaceSetupError::from_shader)
+                })
             })
-        })
-        .map_err(|e| e.message)?;
-        Ok((gpu, Box::new(Renderer::from_warm(*warm))))
+            .map_err(|e| e.message)
+        }
+        #[cfg(all(feature = "media", target_vendor = "apple"))]
+        {
+            let (gpu, warm) = run_on_stepper_init_stack(move || {
+                Gpu::for_headless_setup(features, |gpu| {
+                    Renderer::try_new_warm(&gpu.device, render_format)
+                        .map(Box::new)
+                        .map_err(crate::render::SurfaceSetupError::from_shader)
+                })
+            })
+            .map_err(|e| e.message)?;
+            Ok((gpu, Renderer::from_warm_boxed(warm)))
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -241,11 +260,21 @@ pub(super) fn init_gpu_stepper_core(
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let device = &gpu.device;
-                let warm = run_on_stepper_init_stack(move || {
-                    Renderer::try_new_warm(device, target_format).map(Box::new)
-                })
-                .map_err(|e| e.message)?;
-                Box::new(Renderer::from_warm(*warm))
+                #[cfg(not(all(feature = "media", target_vendor = "apple")))]
+                {
+                    run_on_stepper_init_stack(move || {
+                        Renderer::try_new_classified(device, target_format).map(Box::new)
+                    })
+                    .map_err(|e| e.message)?
+                }
+                #[cfg(all(feature = "media", target_vendor = "apple"))]
+                {
+                    let warm = run_on_stepper_init_stack(move || {
+                        Renderer::try_new_warm(device, target_format).map(Box::new)
+                    })
+                    .map_err(|e| e.message)?;
+                    Renderer::from_warm_boxed(warm)
+                }
             }
             #[cfg(target_arch = "wasm32")]
             {
