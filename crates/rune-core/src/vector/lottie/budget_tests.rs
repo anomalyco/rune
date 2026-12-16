@@ -401,57 +401,63 @@ fn static_ellipse_and_repeater_enforce_vertex_budget_and_dedup_estimated_bytes()
 }
 
 #[test]
-fn guards_animated_polystars_reversed_ellipse_trims_and_bowtie_vertex_budget() {
+fn polystar_caching_ellipse_direction_parity_and_bowtie_vertex_budget() {
     let wrap = |it: &str| {
         format!(
             r#"{{"w":120,"h":120,"fr":30,"ip":0,"op":30,"layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[{{"ty":"gr","it":[{it}]}}]}}]}}"#
         )
     };
     let fl = r#"{"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}"#;
+    let first_fill_area = |anim: &LottieAnimation, t: f64| {
+        let shape = anim.sample_shape(t);
+        let [Op::FillArea { area, .. }] = shape.ops.as_slice() else {
+            panic!("expected single FillArea at t={t}, got {:?}", shape.ops);
+        };
+        area.clone()
+    };
 
-    // 1. Only polystars with all geometry tracks constant cache to `Area`.
+    // 1. Polystars always sample `pt`/`or`/`ir` at `t = 0.0` (matching pre-existing lowering, as
+    // `VectorGeometry` has no animated polystar variant) and cache fills to `Area`, while animated
+    // `r` and `p` remain animated via `VectorShape.transform` and reuse `Arc<[Triangle]>`.
     let static_sr = wrap(&format!(
         r#"{{"ty":"sr","sy":1,"pt":{{"a":0,"k":5}},"p":{{"a":0,"k":[0,0]}},"r":{{"a":0,"k":0}},"or":{{"a":0,"k":20}},"ir":{{"a":0,"k":10}},"os":{{"a":0,"k":0}},"is":{{"a":0,"k":0}}}},{fl}"#
     ));
     let static_anim = LottieAnimation::from_json_str(&static_sr).expect("static polystar parses");
+    let static_area = first_fill_area(&static_anim, 0.0);
     let mut shapes = Vec::new();
     collect_shapes(static_anim.scene().nodes(), &mut shapes);
     assert!(matches!(shapes.as_slice(), [s] if matches!(s.geometry, VectorGeometry::Area(_))));
 
-    let anim_scalar = r#"{"a":1,"k":[{"t":0,"s":[5]},{"t":30,"s":[15]}]}"#;
-    let anim_vec2 = r#"{"a":1,"k":[{"t":0,"s":[0,0]},{"t":30,"s":[20,10]}]}"#;
-    for (field, val) in [
-        ("pt", anim_scalar),
-        ("or", anim_scalar),
-        ("ir", anim_scalar),
-        ("os", anim_scalar),
-        ("is", anim_scalar),
-        ("r", anim_scalar),
-        ("p", anim_vec2),
-    ] {
-        let pt = if field == "pt" { val } else { r#"{"a":0,"k":5}"# };
-        let or = if field == "or" { val } else { r#"{"a":0,"k":20}"# };
-        let ir = if field == "ir" { val } else { r#"{"a":0,"k":10}"# };
-        let os = if field == "os" { val } else { r#"{"a":0,"k":0}"# };
-        let is = if field == "is" { val } else { r#"{"a":0,"k":0}"# };
-        let r = if field == "r" { val } else { r#"{"a":0,"k":0}"# };
-        let p = if field == "p" { val } else { r#"{"a":0,"k":[0,0]}"# };
-        let json = wrap(&format!(
-            r#"{{"ty":"sr","sy":1,"pt":{pt},"p":{p},"r":{r},"or":{or},"ir":{ir},"os":{os},"is":{is}}},{fl}"#
-        ));
-        let anim = LottieAnimation::from_json_str(&json).expect("animated polystar parses");
-        let mut out = Vec::new();
-        collect_shapes(anim.scene().nodes(), &mut out);
-        assert!(
-            matches!(out.as_slice(), [s] if matches!(s.geometry, VectorGeometry::Path(_))),
-            "polystar with animated `{field}` must stay VectorGeometry::Path"
-        );
-    }
+    let rotating_sr = wrap(&format!(
+        r#"{{"ty":"sr","sy":1,"pt":{{"a":0,"k":5}},"p":{{"a":0,"k":[10,20]}},"r":{{"a":1,"k":[{{"t":0,"s":[0]}},{{"t":30,"s":[90]}}]}},"or":{{"a":0,"k":20}},"ir":{{"a":0,"k":10}}}},{fl}"#
+    ));
+    let rot_anim = LottieAnimation::from_json_str(&rotating_sr).expect("rotating polystar parses");
+    let mut rot_shapes = Vec::new();
+    collect_shapes(rot_anim.scene().nodes(), &mut rot_shapes);
+    assert!(matches!(
+        rot_shapes.as_slice(),
+        [s] if matches!(s.geometry, VectorGeometry::Area(_)) && s.transform.as_constant().is_none()
+    ));
+    let r0 = first_fill_area(&rot_anim, 0.0);
+    let r1 = first_fill_area(&rot_anim, 0.5);
+    assert_eq!(r0.triangles().1.as_ptr(), r1.triangles().1.as_ptr());
+    assert!(!r0.shares(&r1));
+    assert_ne!(r0.triangles().0, r1.triangles().0);
 
-    // 2. Static ellipse with `d: 3` reverses winding so trim 0..25% sweeps CCW (left half).
-    let stroke_xs = |dir: i32| -> (f32, f32) {
+    let anim_geom_sr = wrap(&format!(
+        r#"{{"ty":"sr","sy":1,"pt":{{"a":1,"k":[{{"t":0,"s":[5]}},{{"t":30,"s":[8]}}]}},"p":{{"a":0,"k":[0,0]}},"r":{{"a":0,"k":0}},"or":{{"a":1,"k":[{{"t":0,"s":[20]}},{{"t":30,"s":[40]}}]}},"ir":{{"a":1,"k":[{{"t":0,"s":[10]}},{{"t":30,"s":[15]}}]}},"os":{{"a":1,"k":[{{"t":0,"s":[0]}},{{"t":30,"s":[50]}}]}},"is":{{"a":1,"k":[{{"t":0,"s":[0]}},{{"t":30,"s":[50]}}]}}}},{fl}"#
+    ));
+    let anim_geom = LottieAnimation::from_json_str(&anim_geom_sr).expect("keyed polystar parses");
+    let mut ag_shapes = Vec::new();
+    collect_shapes(anim_geom.scene().nodes(), &mut ag_shapes);
+    assert!(matches!(ag_shapes.as_slice(), [s] if matches!(s.geometry, VectorGeometry::Area(_))));
+    assert_eq!(first_fill_area(&anim_geom, 0.0).triangles().0, static_area.triangles().0);
+    assert_eq!(first_fill_area(&anim_geom, 0.5).triangles().0, static_area.triangles().0);
+
+    // 2. Static ellipses ignore `d: 3` just like animated ellipses (preserving trim winding).
+    let stroke_pts = |dir: i32, size_prop: &str| -> Vec<[f32; 2]> {
         let json = wrap(&format!(
-            r#"{{"ty":"el","d":{dir},"p":{{"a":0,"k":[50,50]}},"s":{{"a":0,"k":[40,40]}}}},{{"ty":"st","c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}},"w":{{"a":0,"k":2}}}},{{"ty":"tm","s":{{"a":0,"k":0}},"e":{{"a":0,"k":25}},"o":{{"a":0,"k":0}}}}"#
+            r#"{{"ty":"el","d":{dir},"p":{{"a":0,"k":[50,50]}},"s":{size_prop}}},{{"ty":"st","c":{{"a":0,"k":[1,1,1,1]}},"o":{{"a":0,"k":100}},"w":{{"a":0,"k":2}}}},{{"ty":"tm","s":{{"a":0,"k":0}},"e":{{"a":0,"k":25}},"o":{{"a":0,"k":0}}}}"#
         ));
         let sampled = LottieAnimation::from_json_str(&json)
             .expect("trimmed ellipse parses")
@@ -466,18 +472,18 @@ fn guards_animated_polystars_reversed_ellipse_trims_and_bowtie_vertex_budget() {
             })
             .collect();
         assert!(pts.len() >= 2, "expected trimmed ellipse stroke for d={dir}");
-        (
-            pts.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min),
-            pts.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max),
-        )
+        pts
     };
-    let (cw_min, cw_max) = stroke_xs(1);
-    let (ccw_min, ccw_max) = stroke_xs(3);
-    assert!(cw_min >= 49.5 && cw_max > 65.0, "expected CW trim on right, got ({cw_min}, {cw_max})");
-    assert!(
-        ccw_min < 35.0 && ccw_max <= 50.5,
-        "expected CCW trim on left, got ({ccw_min}, {ccw_max})"
-    );
+    let static_size = r#"{"a":0,"k":[40,40]}"#;
+    let anim_size = r#"{"a":1,"k":[{"t":0,"s":[40,40]},{"t":30,"s":[60,60]}]}"#;
+    let d1_pts = stroke_pts(1, static_size);
+    let d3_pts = stroke_pts(3, static_size);
+    let anim_d3_pts = stroke_pts(3, anim_size);
+    assert_eq!(d1_pts, d3_pts);
+    assert_eq!(d3_pts, anim_d3_pts);
+    let min_x = d3_pts.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+    let max_x = d3_pts.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+    assert!(min_x >= 49.5 && max_x > 65.0, "expected CW trim on right, got ({min_x}, {max_x})");
 
     // 3. Self-intersecting 4-vertex bowtie charges its extra 5th mesh vertex against the budget.
     let limit_4 = LottieLimits { max_total_vertices: 4, ..LottieLimits::default() };

@@ -11,8 +11,8 @@ use crate::shape::{
 };
 
 use super::anim::{
-    LowerCtx, TimeMap, is_animated_prop, parse_color_track, parse_path_track, parse_scalar_track,
-    parse_vec2_track, path_track_vertex_count, path_vertex_count,
+    LowerCtx, TimeMap, parse_color_track, parse_path_track, parse_scalar_track, parse_vec2_track,
+    path_track_vertex_count, path_vertex_count,
 };
 use super::compose::{gradient_heap_stop_units, parse_gradient_track};
 use super::limits::{LottieError, LottieWarningKind};
@@ -79,22 +79,6 @@ impl AreaCache {
     }
 }
 
-fn has_animated_prop(item: &Map<String, Value>, key: &str) -> bool {
-    item.get(key).and_then(Value::as_object).is_some_and(is_animated_prop)
-}
-
-fn reverse_path(path: &mut Path) {
-    for sub in &mut path.subpaths {
-        if sub.points.len() > 1 {
-            if sub.closed && sub.points.first() != sub.points.last() {
-                sub.points[1..].reverse();
-            } else {
-                sub.points.reverse();
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 enum ShapeGeom {
     Path {
@@ -127,7 +111,7 @@ enum ShapeGeom {
         path: Path,
         center: Track<[f32; 2]>,
         rotate: Track<f32>,
-        areas: Option<AreaCache>,
+        areas: AreaCache,
         vertices: usize,
     },
 }
@@ -228,16 +212,13 @@ pub(super) fn lower_shape_items(
             }
             "el" => {
                 ctx.count_shape()?;
-                let rev = field_i64(item, "d").unwrap_or(1) == 3;
                 let center = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
                 let radius = parse_vec2_track(item.get("s"), [0.0, 0.0], 0.5, time, ctx)?;
                 // Bake constant center directly into the flattened path so gradient coordinates
                 // remain group-local on the emitted `VectorShape` (identity local transform).
+                // Like `ShapeGeom::Ellipse`, `d` is ignored so static and animated ellipses match.
                 let geom = if center.is_constant() && radius.is_constant() {
-                    let mut path = ellipse_path(center.sample(0.0), radius.sample(0.0));
-                    if rev {
-                        reverse_path(&mut path);
-                    }
+                    let path = ellipse_path(center.sample(0.0), radius.sample(0.0));
                     let vertices = path_vertex_count(&path);
                     ctx.count_vertices(vertices)?;
                     ShapeGeom::StaticEllipse { path, areas: AreaCache::default(), vertices }
@@ -254,6 +235,8 @@ pub(super) fn lower_shape_items(
                 let ir_t = parse_scalar_track(item.get("ir"), 10.0, 1.0, time, ctx)?;
                 let center = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
                 let rotate = parse_scalar_track(item.get("r"), 0.0, PI / 180.0, time, ctx)?;
+                // `VectorGeometry` has no animated polystar variant: `pt`/`or`/`ir` are sampled
+                // at `t = 0.0` (and `os`/`is` ignored), while `p` and `r` animate via transform.
                 let count = (pts_t.sample(0.0).round() as isize).clamp(3, 256) as usize;
                 let outer = or_t.sample(0.0).max(0.0);
                 let inner = ir_t.sample(0.0).max(0.0);
@@ -264,20 +247,13 @@ pub(super) fn lower_shape_items(
                 };
                 let vertices = path_vertex_count(&path);
                 ctx.count_vertices(vertices)?;
-                let is_static = pts_t.is_constant()
-                    && or_t.is_constant()
-                    && ir_t.is_constant()
-                    && center.is_constant()
-                    && rotate.is_constant()
-                    && !has_animated_prop(item, "os")
-                    && !has_animated_prop(item, "is");
                 geoms.push((
                     idx,
                     ShapeGeom::PolyStar {
                         path,
                         center,
                         rotate,
-                        areas: is_static.then(AreaCache::default),
+                        areas: AreaCache::default(),
                         vertices,
                     },
                     false,
@@ -700,10 +676,10 @@ fn emit_painted_geoms(
                     Track::try_from_keys(keys)
                         .unwrap_or_else(|| Track::constant(Transform2D::IDENTITY))
                 };
-                let base = if let (Some(rule), Some(cache)) = (fill_rule, areas.as_mut()) {
-                    VectorShape::area(cache.get_or_insert(rule, vertices, ctx, || {
-                        Area::new(path, rule)
-                    })?)
+                let base = if let Some(rule) = fill_rule {
+                    VectorShape::area(
+                        areas.get_or_insert(rule, vertices, ctx, || Area::new(path, rule))?,
+                    )
                 } else {
                     VectorShape::path(path.clone())
                 };
