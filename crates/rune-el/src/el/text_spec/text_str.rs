@@ -11,7 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::rc::Rc;
 
-use zeroize::Zeroize;
+use rune_core::wipe::wipe_bytes;
 
 #[cfg(target_pointer_width = "64")]
 #[doc(hidden)] pub const INLINE_CAP: usize = 22;
@@ -45,7 +45,7 @@ impl InlineTextStr {
 
     #[inline]
     fn wipe(&mut self) {
-        self.buf.zeroize();
+        wipe_bytes(&mut self.buf);
         self.len = 0;
     }
 }
