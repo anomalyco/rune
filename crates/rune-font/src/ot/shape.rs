@@ -326,7 +326,7 @@ impl ShapePlan {
         match self.complex {
             ComplexShaper::Default => {}
             ComplexShaper::Arabic { syriac } => complex::arabic::apply_masks(&mut buf.glyphs, syriac),
-            ComplexShaper::Hebrew => complex::hebrew::reorder_marks(&mut buf.glyphs),
+            ComplexShaper::Hebrew => complex::hebrew::reorder_marks(&mut buf.glyphs, &mut buf.complex_scratch)?,
             ComplexShaper::Hangul => complex::hangul::preprocess(
                 &cmap, &mut buf.glyphs, &mut buf.complex_scratch, max_len,
             )?,
@@ -367,6 +367,11 @@ impl ShapePlan {
             }
         }
 
+        // Hide unmapped ZWJ/ZWNJ (.notdef) after GSUB so shaping saw them without rendering boxes.
+        buf.glyphs.retain(|g| {
+            !(is_default_ignorable_joiner(g.codepoint) && g.gid == GlyphId::NOTDEF)
+        });
+
         for g in &mut buf.glyphs {
             let base = hmtx.advance(g.gid).unwrap_or(0) as f32;
             let delta = hvar.map_or(0.0, |h| h.advance_delta(g.gid, coords));
@@ -379,6 +384,15 @@ impl ShapePlan {
             && font.table_record(tags::LOCA).is_some()
         {
             apply_gvar_glyph_advances(font, &mut buf.glyphs, coords, &mut buf.glyf_scratch)?;
+        }
+        for g in &mut buf.glyphs {
+            if is_default_ignorable_joiner(g.codepoint)
+                && g.lig_id == 0
+                && cmap.map(g.codepoint) == Some(g.gid)
+            {
+                g.x_advance = 0.0;
+                g.y_advance = 0.0;
+            }
         }
 
         let mut gpos_budget = buf.glyphs.len().saturating_mul(64).saturating_add(65_536);
@@ -432,6 +446,11 @@ impl ShapePlan {
         }
         Ok(())
     }
+}
+
+#[inline]
+const fn is_default_ignorable_joiner(ch: char) -> bool {
+    matches!(ch, '\u{200C}' | '\u{200D}')
 }
 
 #[inline]

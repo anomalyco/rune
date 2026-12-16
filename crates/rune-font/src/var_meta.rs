@@ -295,7 +295,18 @@ impl<'a> Stat<'a> {
         }
         let target_idx = (0..self.design_axis_count)
             .find(|&i| self.design_axis(i).is_some_and(|a| a.tag == axis_tag))?;
-        let eps = 1.0 / 65536.0;
+        let scaled = if value == 0.0 { 0.0 } else { (value as f64) * 65536.0 };
+        let target = if scaled >= i32::MIN as f64 && scaled <= i32::MAX as f64 {
+            let raw = scaled as i32;
+            (scaled.total_cmp(&(raw as f64)) == Ordering::Equal).then_some(Fixed(raw))
+        } else {
+            None
+        };
+        let is_near = |v: Fixed| -> bool {
+            let d = v.0 as f64 - scaled;
+            d >= -1.0 && d <= 1.0
+        };
+        let mut near_hit = None;
         let mut range_hit = None;
         for i in 0..self.axis_value_count {
             let Ok(Some(av)) = self.axis_value(i) else {
@@ -304,9 +315,14 @@ impl<'a> Stat<'a> {
             match av {
                 AxisValue::Format1 { axis_index, value: v, .. }
                 | AxisValue::Format3 { axis_index, value: v, .. }
-                    if axis_index == target_idx && (v.to_f32() - value).abs() <= eps =>
+                    if axis_index == target_idx =>
                 {
-                    return Some(av);
+                    if target == Some(v) {
+                        return Some(av);
+                    }
+                    if near_hit.is_none() && is_near(v) {
+                        near_hit = Some(av);
+                    }
                 }
                 AxisValue::Format2 {
                     axis_index,
@@ -315,19 +331,22 @@ impl<'a> Stat<'a> {
                     range_max_value,
                     ..
                 } if axis_index == target_idx => {
-                    if (nominal_value.to_f32() - value).abs() <= eps {
+                    if target == Some(nominal_value) {
                         return Some(av);
                     }
-                    let lo = range_min_value.to_f32();
-                    let hi = range_max_value.to_f32();
-                    if range_hit.is_none() && lo <= value && value <= hi {
+                    if near_hit.is_none() && is_near(nominal_value) {
+                        near_hit = Some(av);
+                    }
+                    let lo = range_min_value.0 as f64;
+                    let hi = range_max_value.0 as f64;
+                    if range_hit.is_none() && lo <= scaled && scaled <= hi {
                         range_hit = Some(av);
                     }
                 }
                 _ => {}
             }
         }
-        range_hit
+        near_hit.or(range_hit)
     }
 }
 

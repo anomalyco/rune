@@ -2,6 +2,23 @@ use crate::be::{slice_at, tail_at, u16_at};
 use crate::ot::gdef::Gdef;
 use crate::ot::layout::{GlyphInfo, LookupHeader, class_def, coverage_index, next_glyph, prev_glyph};
 
+/// Per-glyph filter applied to the matched input sequence of contextual lookups.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ContextFilter {
+    pub mask: u32,
+    pub syllable: u8,
+}
+
+impl ContextFilter {
+    pub const NONE: Self = Self { mask: 0, syllable: 0 };
+
+    #[inline]
+    pub const fn matches(self, g: GlyphInfo) -> bool {
+        (self.mask == 0 || (g.mask & self.mask) != 0)
+            && (self.syllable == 0 || g.syllable == self.syllable)
+    }
+}
+
 /// Matched contextual or chaining-contextual rule payload.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ContextMatch<'a> {
@@ -18,9 +35,13 @@ pub(crate) fn match_context<'a>(
     glyphs: &[GlyphInfo],
     pos: usize,
     limit: usize,
+    filter: ContextFilter,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<ContextMatch<'a>> {
+    if !filter.matches(glyphs[pos]) {
+        return None;
+    }
     let format = u16_at(sub, 0)?;
     match format {
         1 => {
@@ -35,7 +56,7 @@ pub(crate) fn match_context<'a>(
                 return None;
             }
             let set = tail_at(sub, set_off)?;
-            match_seq_rule_set(set, None, glyphs, pos, limit, gdef, header)
+            match_seq_rule_set(set, None, glyphs, pos, limit, filter, gdef, header)
         }
         2 => {
             let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
@@ -51,7 +72,7 @@ pub(crate) fn match_context<'a>(
                 return None;
             }
             let set = tail_at(sub, set_off)?;
-            match_seq_rule_set(set, Some(cd), glyphs, pos, limit, gdef, header)
+            match_seq_rule_set(set, Some(cd), glyphs, pos, limit, filter, gdef, header)
         }
         3 => {
             let glyph_count = u16_at(sub, 2)? as usize;
@@ -60,7 +81,7 @@ pub(crate) fn match_context<'a>(
                 return None;
             }
             let cov_offs = slice_at(sub, 6, glyph_count.checked_mul(2)?)?;
-            let last = match_cov_forward(sub, cov_offs, glyph_count, true, glyphs, pos, limit, gdef, header)?;
+            let last = match_cov_forward(sub, cov_offs, glyph_count, true, glyphs, pos, limit, filter, gdef, header)?;
             let recs_off = 6 + glyph_count * 2;
             let records = slice_at(sub, recs_off, rec_count.checked_mul(4)?)?;
             Some(ContextMatch {
@@ -79,9 +100,13 @@ pub(crate) fn match_chain_context<'a>(
     glyphs: &[GlyphInfo],
     pos: usize,
     limit: usize,
+    filter: ContextFilter,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<ContextMatch<'a>> {
+    if !filter.matches(glyphs[pos]) {
+        return None;
+    }
     let format = u16_at(sub, 0)?;
     match format {
         1 => {
@@ -96,7 +121,7 @@ pub(crate) fn match_chain_context<'a>(
                 return None;
             }
             let set = tail_at(sub, set_off)?;
-            match_chain_rule_set(set, None, glyphs, pos, limit, gdef, header)
+            match_chain_rule_set(set, None, glyphs, pos, limit, filter, gdef, header)
         }
         2 => {
             let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
@@ -120,6 +145,7 @@ pub(crate) fn match_chain_context<'a>(
                 glyphs,
                 pos,
                 limit,
+                filter,
                 gdef,
                 header,
             )
@@ -140,11 +166,11 @@ pub(crate) fn match_chain_context<'a>(
             let rec_count = u16_at(sub, rec_pos)? as usize;
             let records = slice_at(sub, rec_pos + 2, rec_count.checked_mul(4)?)?;
 
-            let last = match_cov_forward(sub, in_offs, in_count, true, glyphs, pos, limit, gdef, header)?;
+            let last = match_cov_forward(sub, in_offs, in_count, true, glyphs, pos, limit, filter, gdef, header)?;
             if !match_cov_backward(sub, back_offs, back_count, glyphs, pos, gdef, header) {
                 return None;
             }
-            match_cov_forward(sub, look_offs, look_count, false, glyphs, last, glyphs.len(), gdef, header)?;
+            match_cov_forward(sub, look_offs, look_count, false, glyphs, last, glyphs.len(), ContextFilter::NONE, gdef, header)?;
             Some(ContextMatch {
                 records,
                 count: rec_count,
@@ -161,6 +187,7 @@ fn match_seq_rule_set<'a>(
     glyphs: &[GlyphInfo],
     pos: usize,
     limit: usize,
+    filter: ContextFilter,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<ContextMatch<'a>> {
@@ -183,7 +210,7 @@ fn match_seq_rule_set<'a>(
         let Some(seq) = tail_count.checked_mul(2).and_then(|n| slice_at(rule, 4, n)) else {
             continue;
         };
-        let Some(last) = match_vals_forward(seq, tail_count, cd, glyphs, pos, limit, gdef, header) else {
+        let Some(last) = match_vals_forward(seq, tail_count, cd, glyphs, pos, limit, filter, gdef, header) else {
             continue;
         };
         let Some(records) = rec_count
@@ -207,6 +234,7 @@ fn match_chain_rule_set<'a>(
     glyphs: &[GlyphInfo],
     pos: usize,
     limit: usize,
+    filter: ContextFilter,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<ContextMatch<'a>> {
@@ -254,13 +282,13 @@ fn match_chain_rule_set<'a>(
         let Some(records) = rec_count.checked_mul(4).and_then(|n| slice_at(rule, rec_pos + 2, n)) else {
             continue;
         };
-        let Some(last) = match_vals_forward(in_seq, in_tail, in_cd, glyphs, pos, limit, gdef, header) else {
+        let Some(last) = match_vals_forward(in_seq, in_tail, in_cd, glyphs, pos, limit, filter, gdef, header) else {
             continue;
         };
         if !match_vals_backward(back_seq, back_count, back_cd, glyphs, pos, gdef, header) {
             continue;
         }
-        if match_vals_forward(look_seq, look_count, look_cd, glyphs, last, glyphs.len(), gdef, header).is_none() {
+        if match_vals_forward(look_seq, look_count, look_cd, glyphs, last, glyphs.len(), ContextFilter::NONE, gdef, header).is_none() {
             continue;
         }
         return Some(ContextMatch {
@@ -287,13 +315,14 @@ fn match_vals_forward(
     glyphs: &[GlyphInfo],
     mut cur: usize,
     limit: usize,
+    filter: ContextFilter,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<usize> {
     for i in 0..count {
         cur = next_glyph(glyphs, cur, limit, gdef, header)?;
         let expected = u16_at(seq, i * 2)?;
-        if !val_matches(glyphs[cur].gid, expected, cd) {
+        if !filter.matches(glyphs[cur]) || !val_matches(glyphs[cur].gid, expected, cd) {
             return None;
         }
     }
@@ -332,6 +361,7 @@ pub(crate) fn match_cov_forward(
     glyphs: &[GlyphInfo],
     start: usize,
     limit: usize,
+    filter: ContextFilter,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<usize> {
@@ -339,6 +369,9 @@ pub(crate) fn match_cov_forward(
     for i in 0..count {
         if i > 0 || !include_first {
             cur = next_glyph(glyphs, cur, limit, gdef, header)?;
+        }
+        if !filter.matches(glyphs[cur]) {
+            return None;
         }
         let off = u16_at(cov_offs, i * 2)? as usize;
         let cov = tail_at(parent, off)?;

@@ -179,13 +179,20 @@ pub(crate) fn preprocess(
         syl_id = syl_id.wrapping_add(1).max(1);
         for g in &mut glyphs[i..end] {
             g.syllable = id;
-            g.indic_cat = categorize(g.codepoint, script) as u8;
+            if g.indic_cat == 0 {
+                g.indic_cat = categorize(g.codepoint, script) as u8;
+            }
             g.indic_pos = POS_BASE_C;
         }
         initial_reorder_syllable(&mut glyphs[i..end], script, is_v2, has_rphf);
         i = end;
     }
     Ok(())
+}
+
+#[inline]
+const fn effective_cat(g: GlyphInfo, script: IndicScript) -> IndicCategory {
+    if g.indic_cat != 0 { cat_of(g) } else { categorize(g.codepoint, script) }
 }
 
 fn split_two_part_matras(
@@ -202,13 +209,32 @@ fn split_two_part_matras(
     for &g in glyphs.iter() {
         if is_matra(categorize(g.codepoint, script)) {
             if let Decomposed::Expansion(a, b) = rune_unicode::decompose_canonical_one(g.codepoint) {
+                // Keep split-matra trailing al-lakuna/virama (e.g. Sinhala U+0DDA -> U+0DD9 + U+0DCA,
+                // U+0DDD -> U+0DD9 + U+0DCF + U+0DCA) inside the syllable as a post-base matra.
+                let b_cat = if categorize(b, script) == IndicCategory::Halant {
+                    IndicCategory::MatraPost as u8
+                } else {
+                    0
+                };
+                if let Decomposed::Expansion(a1, a2) = rune_unicode::decompose_canonical_one(a) {
+                    if let (Some(g1), Some(g2), Some(gb)) = (cmap.map(a1), cmap.map(a2), cmap.map(b)) {
+                        if scratch.len().saturating_add(3) > max_len {
+                            return Err(FontError::ExpansionLimitExceeded);
+                        }
+                        try_reserve(scratch, 3)?;
+                        scratch.push(GlyphInfo { gid: g1, codepoint: a1, ..g });
+                        scratch.push(GlyphInfo { gid: g2, codepoint: a2, ..g });
+                        scratch.push(GlyphInfo { gid: gb, codepoint: b, indic_cat: b_cat, ..g });
+                        continue;
+                    }
+                }
                 if let (Some(ga), Some(gb)) = (cmap.map(a), cmap.map(b)) {
                     if scratch.len().saturating_add(2) > max_len {
                         return Err(FontError::ExpansionLimitExceeded);
                     }
                     try_reserve(scratch, 2)?;
                     scratch.push(GlyphInfo { gid: ga, codepoint: a, ..g });
-                    scratch.push(GlyphInfo { gid: gb, codepoint: b, ..g });
+                    scratch.push(GlyphInfo { gid: gb, codepoint: b, indic_cat: b_cat, ..g });
                     continue;
                 }
             }
@@ -227,20 +253,20 @@ fn split_two_part_matras(
 fn scan_syllable(glyphs: &[GlyphInfo], start: usize, script: IndicScript) -> usize {
     let limit = glyphs.len().min(start.saturating_add(MAX_SYLLABLE_LEN));
     let mut i = start;
-    let first = categorize(glyphs[i].codepoint, script);
+    let first = effective_cat(glyphs[i], script);
     if is_cons(first) {
         i += 1;
-        if i < limit && categorize(glyphs[i].codepoint, script) == IndicCategory::Nukta {
+        if i < limit && effective_cat(glyphs[i], script) == IndicCategory::Nukta {
             i += 1;
         }
-        while i < limit && categorize(glyphs[i].codepoint, script) == IndicCategory::Halant {
+        while i < limit && effective_cat(glyphs[i], script) == IndicCategory::Halant {
             i += 1;
-            if i < limit && is_joiner(categorize(glyphs[i].codepoint, script)) {
+            if i < limit && is_joiner(effective_cat(glyphs[i], script)) {
                 i += 1;
             }
-            if i < limit && is_cons(categorize(glyphs[i].codepoint, script)) {
+            if i < limit && is_cons(effective_cat(glyphs[i], script)) {
                 i += 1;
-                if i < limit && categorize(glyphs[i].codepoint, script) == IndicCategory::Nukta {
+                if i < limit && effective_cat(glyphs[i], script) == IndicCategory::Nukta {
                     i += 1;
                 }
             } else {
@@ -249,17 +275,17 @@ fn scan_syllable(glyphs: &[GlyphInfo], start: usize, script: IndicScript) -> usi
         }
     } else if matches!(first, IndicCategory::Vowel | IndicCategory::DottedCircle) {
         i += 1;
-        if i < limit && categorize(glyphs[i].codepoint, script) == IndicCategory::Nukta {
+        if i < limit && effective_cat(glyphs[i], script) == IndicCategory::Nukta {
             i += 1;
         }
     } else {
         return start + 1;
     }
     while i < limit {
-        let c = categorize(glyphs[i].codepoint, script);
+        let c = effective_cat(glyphs[i], script);
         if is_matra(c) || c == IndicCategory::Nukta { i += 1; } else { break; }
     }
-    while i < limit && categorize(glyphs[i].codepoint, script) == IndicCategory::SyllableModifier {
+    while i < limit && effective_cat(glyphs[i], script) == IndicCategory::SyllableModifier {
         i += 1;
     }
     i.max(start + 1)
@@ -367,6 +393,39 @@ fn initial_reorder_syllable(syl: &mut [GlyphInfo], script: IndicScript, is_v2: b
     }
 }
 
+fn subjoined_pos(syl: &[GlyphInfo], i: usize, script: IndicScript) -> u8 {
+    if i == 0 || cat_of(syl[i - 1]) != IndicCategory::Halant {
+        return 0;
+    }
+    let cp = syl[i].codepoint as u32;
+    match script {
+        IndicScript::Telugu | IndicScript::Kannada => POS_BELOW_C,
+        IndicScript::Tamil => 0,
+        IndicScript::Bengali => match cp {
+            0x09AF => POS_POST_C,
+            0x09AC | 0x09B0 | 0x09F0 => POS_BELOW_C,
+            _ => 0,
+        },
+        IndicScript::Gurmukhi => match cp {
+            0x0A2F => POS_POST_C,
+            0x0A30 | 0x0A35 | 0x0A39 => POS_BELOW_C,
+            _ => 0,
+        },
+        IndicScript::Oriya => match cp {
+            0x0B2F => POS_POST_C,
+            0x0B28 | 0x0B2C | 0x0B2E | 0x0B30 | 0x0B32 | 0x0B35 => POS_BELOW_C,
+            _ => 0,
+        },
+        IndicScript::Malayalam => match cp {
+            0x0D2F | 0x0D35 => POS_POST_C,
+            0x0D30 => POS_BELOW_C,
+            _ => 0,
+        },
+        _ if cat_of(syl[i]) == IndicCategory::Ra => POS_BELOW_C,
+        _ => 0,
+    }
+}
+
 fn find_base(syl: &[GlyphInfo], start: usize, base_pos: BasePos, script: IndicScript) -> Option<usize> {
     if start >= syl.len() {
         return None;
@@ -374,23 +433,24 @@ fn find_base(syl: &[GlyphInfo], start: usize, base_pos: BasePos, script: IndicSc
     if base_pos == BasePos::First {
         return (start..syl.len()).find(|&i| is_cons(cat_of(syl[i])));
     }
-    let (mut last_c, mut prev_c) = (None, None);
-    for i in start..syl.len() {
-        if is_cons(cat_of(syl[i])) {
-            prev_c = last_c;
-            last_c = Some(i);
+    let mut base = None;
+    let mut seen_below = false;
+    for i in (start..syl.len()).rev() {
+        let c = cat_of(syl[i]);
+        if is_cons(c) {
+            let sub = if i > start { subjoined_pos(syl, i, script) } else { 0 };
+            if sub != POS_BELOW_C && (sub != POS_POST_C || seen_below) {
+                return Some(i);
+            }
+            if sub == POS_BELOW_C {
+                seen_below = true;
+            }
+            base = Some(i);
+        } else if c == IndicCategory::Zwj && base.is_some() && i > start && cat_of(syl[i - 1]) == IndicCategory::Halant {
+            break;
         }
     }
-    if let (Some(lc), Some(pc)) = (last_c, prev_c) {
-        if cat_of(syl[lc]) == IndicCategory::Ra
-            && lc > pc
-            && cat_of(syl[lc - 1]) == IndicCategory::Halant
-            && !matches!(script, IndicScript::Tamil)
-        {
-            return Some(pc);
-        }
-    }
-    last_c
+    base
 }
 
 /// Performs post-basic-GSUB Indic reordering (pre-base matra placement around explicit halants

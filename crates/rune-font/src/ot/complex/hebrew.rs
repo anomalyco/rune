@@ -1,8 +1,12 @@
 //! OpenType Hebrew shaping: modified canonical combining-mark ordering and `ccmp`/`mark`/`mkmk`.
 
-use crate::be::{Tag, tags};
+use alloc::vec::Vec;
+
+use crate::be::{Tag, tags, try_reserve};
+use crate::error::FontError;
 use crate::ot::layout::GlyphInfo;
 
+const INSERTION_SORT_LIMIT: usize = 32;
 const MCC_PATAH: u8 = 20;
 const MCC_QAMATS: u8 = 21;
 const MCC_SHEVA: u8 = 22;
@@ -39,7 +43,10 @@ pub fn modified_combining_class(ch: char) -> u8 {
 
 /// Reorders contiguous runs of combining marks in `glyphs` using [`modified_combining_class`]
 /// plus the OpenType Hebrew `(patah|qamats, sheva|hiriq, meteg|below)` swap adjustment.
-pub(crate) fn reorder_marks(glyphs: &mut [GlyphInfo]) {
+pub(crate) fn reorder_marks(
+    glyphs: &mut [GlyphInfo],
+    scratch: &mut Vec<GlyphInfo>,
+) -> Result<(), FontError> {
     let n = glyphs.len();
     let mut i = 0usize;
     while i < n {
@@ -52,21 +59,53 @@ pub(crate) fn reorder_marks(glyphs: &mut [GlyphInfo]) {
             i += 1;
         }
         let end = i;
-        if end - start < 2 {
+        let run_len = end - start;
+        if run_len < 2 {
             continue;
         }
-        // Stable insertion sort by modified combining class.
         let mut changed = false;
-        for a in (start + 1)..end {
-            let key = glyphs[a];
-            let key_mcc = modified_combining_class(key.codepoint);
-            let mut b = a;
-            while b > start && modified_combining_class(glyphs[b - 1].codepoint) > key_mcc {
-                glyphs[b] = glyphs[b - 1];
-                b -= 1;
+        if run_len <= INSERTION_SORT_LIMIT {
+            for a in (start + 1)..end {
+                let key = glyphs[a];
+                let key_mcc = modified_combining_class(key.codepoint);
+                let mut b = a;
+                while b > start && modified_combining_class(glyphs[b - 1].codepoint) > key_mcc {
+                    glyphs[b] = glyphs[b - 1];
+                    b -= 1;
+                    changed = true;
+                }
+                glyphs[b] = key;
+            }
+        } else {
+            let mut counts = [0usize; 256];
+            let mut prev_mcc = 0u8;
+            let mut sorted = true;
+            for g in &glyphs[start..end] {
+                let mcc = modified_combining_class(g.codepoint);
+                if mcc < prev_mcc {
+                    sorted = false;
+                }
+                prev_mcc = mcc;
+                counts[mcc as usize] += 1;
+            }
+            if !sorted {
+                let mut total = 0usize;
+                for c in &mut counts {
+                    let count = *c;
+                    *c = total;
+                    total += count;
+                }
+                scratch.clear();
+                try_reserve(scratch, run_len)?;
+                scratch.extend_from_slice(&glyphs[start..end]);
+                for &g in scratch.iter() {
+                    let mcc = modified_combining_class(g.codepoint) as usize;
+                    glyphs[start + counts[mcc]] = g;
+                    counts[mcc] += 1;
+                }
+                scratch.clear();
                 changed = true;
             }
-            glyphs[b] = key;
         }
         // OpenType Hebrew shaper adjustment: move meteg/below before sheva/hiriq after patah/qamats.
         if end - start >= 3 {
@@ -98,6 +137,7 @@ pub(crate) fn reorder_marks(glyphs: &mut [GlyphInfo]) {
             }
         }
     }
+    Ok(())
 }
 
 /// Returns `Some((stage, mask))` for a default-enabled Hebrew `GSUB` feature tag.

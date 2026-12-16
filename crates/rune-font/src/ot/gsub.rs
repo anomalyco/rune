@@ -3,8 +3,8 @@ use alloc::vec::Vec;
 use crate::be::{GlyphId, i16_at, slice_at, tags, tail_at, try_reserve, u16_at};
 use crate::error::FontError;
 use crate::ot::context::{
-    ContextMatch, match_chain_context, match_context, match_cov_backward, match_cov_forward,
-    nth_non_ignored,
+    ContextFilter, ContextMatch, match_chain_context, match_context, match_cov_backward,
+    match_cov_forward, nth_non_ignored,
 };
 use crate::ot::gdef::Gdef;
 use crate::ot::layout::{GlyphInfo, LayoutTable, LookupHeader, coverage_index, next_glyph};
@@ -76,8 +76,9 @@ impl<'a> Gsub<'a> {
                 {
                     continue;
                 }
+                let syl = glyphs[pos].syllable;
                 let _ = self.apply_at(
-                    &header, alt_value, lookup_mask, pos, glyphs.len(),
+                    &header, alt_value, lookup_mask, syl, pos, glyphs.len(),
                     gdef, glyphs, next_lig_id, max_len, budget, 0,
                 )?;
             }
@@ -94,8 +95,9 @@ impl<'a> Gsub<'a> {
                 continue;
             }
             let limit = glyphs.len();
+            let syl = glyphs[pos].syllable;
             if let Some(step) = self.apply_at(
-                &header, alt_value, lookup_mask, pos, limit,
+                &header, alt_value, lookup_mask, syl, pos, limit,
                 gdef, glyphs, next_lig_id, max_len, budget, 0,
             )? {
                 pos = step.next_pos;
@@ -111,6 +113,7 @@ impl<'a> Gsub<'a> {
         header: &LookupHeader<'a>,
         alt_value: u32,
         lookup_mask: u32,
+        syllable: u8,
         pos: usize,
         limit: usize,
         gdef: Option<&Gdef<'_>>,
@@ -120,10 +123,12 @@ impl<'a> Gsub<'a> {
         budget: &mut usize,
         depth: usize,
     ) -> Result<Option<SubStep>, FontError> {
-        if depth >= MAX_NESTING_DEPTH || pos >= glyphs.len() || pos >= limit {
+        if depth >= MAX_NESTING_DEPTH || pos >= glyphs.len() || pos >= limit || *budget == 0 {
             return Ok(None);
         }
-        if *budget == 0 {
+        let active_syl = if syllable != 0 { syllable } else { glyphs[pos].syllable };
+        let filter = ContextFilter { mask: lookup_mask, syllable: active_syl };
+        if !filter.matches(glyphs[pos]) {
             return Ok(None);
         }
         for s in 0..header.subtable_count as usize {
@@ -134,43 +139,19 @@ impl<'a> Gsub<'a> {
                 GSUB_SINGLE => apply_single(sub, glyphs, pos),
                 GSUB_MULTIPLE => apply_multiple(sub, glyphs, pos, max_len)?,
                 GSUB_ALTERNATE => apply_alternate(sub, glyphs, pos, alt_value),
-                GSUB_LIGATURE => apply_ligature(sub, glyphs, pos, limit, lookup_mask, gdef, header, next_lig_id),
-                GSUB_CONTEXT => {
-                    if let Some(m) = match_context(sub, glyphs, pos, limit, gdef, header) {
-                        Some(self.apply_context_records(
-                            m,
-                            pos,
-                            alt_value,
-                            header,
-                            gdef,
-                            glyphs,
-                            next_lig_id,
-                            max_len,
-                            budget,
-                            depth,
-                        )?)
-                    } else {
-                        None
-                    }
-                }
-                GSUB_CHAIN_CONTEXT => {
-                    if let Some(m) = match_chain_context(sub, glyphs, pos, limit, gdef, header) {
-                        Some(self.apply_context_records(
-                            m,
-                            pos,
-                            alt_value,
-                            header,
-                            gdef,
-                            glyphs,
-                            next_lig_id,
-                            max_len,
-                            budget,
-                            depth,
-                        )?)
-                    } else {
-                        None
-                    }
-                }
+                GSUB_LIGATURE => apply_ligature(sub, glyphs, pos, limit, filter, gdef, header, next_lig_id),
+                GSUB_CONTEXT => match match_context(sub, glyphs, pos, limit, filter, gdef, header) {
+                    Some(m) => Some(self.apply_context_records(
+                        m, pos, alt_value, filter, header, gdef, glyphs, next_lig_id, max_len, budget, depth,
+                    )?),
+                    None => None,
+                },
+                GSUB_CHAIN_CONTEXT => match match_chain_context(sub, glyphs, pos, limit, filter, gdef, header) {
+                    Some(m) => Some(self.apply_context_records(
+                        m, pos, alt_value, filter, header, gdef, glyphs, next_lig_id, max_len, budget, depth,
+                    )?),
+                    None => None,
+                },
                 GSUB_REVERSE_CHAIN => apply_reverse_chain(sub, glyphs, pos, gdef, header),
                 _ => None,
             };
@@ -187,6 +168,7 @@ impl<'a> Gsub<'a> {
         matched: ContextMatch<'a>,
         pos: usize,
         alt_value: u32,
+        filter: ContextFilter,
         outer: &LookupHeader<'a>,
         gdef: Option<&Gdef<'_>>,
         glyphs: &mut Vec<GlyphInfo>,
@@ -210,22 +192,16 @@ impl<'a> Gsub<'a> {
             let Some(inner) = self.layout.lookup(lookup_idx) else {
                 continue;
             };
-            if target >= glyphs.len() || inner.should_skip(gdef, glyphs[target].gid) {
+            if target >= glyphs.len()
+                || !filter.matches(glyphs[target])
+                || inner.should_skip(gdef, glyphs[target].gid)
+            {
                 continue;
             }
             let before = glyphs.len() as isize;
             let _ = self.apply_at(
-                &inner,
-                alt_value,
-                0,
-                target,
-                span_end,
-                gdef,
-                glyphs,
-                next_lig_id,
-                max_len,
-                budget,
-                depth + 1,
+                &inner, alt_value, filter.mask, filter.syllable, target, span_end,
+                gdef, glyphs, next_lig_id, max_len, budget, depth + 1,
             )?;
             let delta = glyphs.len() as isize - before;
             span_end = (span_end as isize + delta)
@@ -355,7 +331,7 @@ fn apply_ligature(
     glyphs: &mut Vec<GlyphInfo>,
     pos: usize,
     limit: usize,
-    lookup_mask: u32,
+    filter: ContextFilter,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
     next_lig_id: &mut u16,
@@ -395,8 +371,7 @@ fn apply_ligature(
                 break;
             };
             if u16_at(comps, (c - 1) * 2) != Some(glyphs[next].gid.0)
-                || (lookup_mask != 0 && (glyphs[next].mask & lookup_mask) == 0)
-                || (glyphs[pos].syllable != 0 && glyphs[next].syllable != glyphs[pos].syllable)
+                || !filter.matches(glyphs[next])
             {
                 ok = false;
                 break;
@@ -504,7 +479,7 @@ fn apply_reverse_chain(
     if !match_cov_backward(sub, back_offs, back_count, glyphs, pos, gdef, header) {
         return None;
     }
-    match_cov_forward(sub, look_offs, look_count, false, glyphs, pos, glyphs.len(), gdef, header)?;
+    match_cov_forward(sub, look_offs, look_count, false, glyphs, pos, glyphs.len(), ContextFilter::NONE, gdef, header)?;
     glyphs[pos].gid = replacement;
     Some(SubStep { next_pos: pos, _delta: 0 })
 }

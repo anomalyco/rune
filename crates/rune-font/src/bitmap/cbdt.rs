@@ -292,6 +292,20 @@ fn read_big_metrics(data: &[u8], off: usize) -> Option<(BitmapMetrics, BitmapMet
     Some((hori, vert))
 }
 
+fn min_bitmap_bytes(metrics: BitmapMetrics, bit_depth: u8, format: BitmapDataFormat) -> Option<usize> {
+    if bit_depth == 0 {
+        return None;
+    }
+    let h = metrics.height as usize;
+    let w = metrics.width as usize;
+    let d = bit_depth as usize;
+    match format {
+        BitmapDataFormat::ByteAligned => h.checked_mul(w.checked_mul(d)?.div_ceil(8)),
+        BitmapDataFormat::BitAligned => Some(h.checked_mul(w)?.checked_mul(d)?.div_ceil(8)),
+        BitmapDataFormat::Png => Some(0),
+    }
+}
+
 fn decode_image<'a>(
     raw: &'a [u8],
     image_format: u16,
@@ -344,6 +358,12 @@ fn decode_image<'a>(
         }
         _ => return Err(FontError::UnsupportedFormat),
     };
+    if format != BitmapDataFormat::Png {
+        let required = min_bitmap_bytes(metrics, bit_depth, format).ok_or(err)?;
+        if data.len() < required {
+            return Err(err);
+        }
+    }
     Ok(BitmapGlyph {
         metrics,
         vert_metrics,
@@ -432,6 +452,9 @@ impl<'a> EmbeddedBitmaps<'a> {
         let subtable_count = u32_at(self.loc, base + 8).ok_or(loc_err)?;
         let start_glyph_id = GlyphId(u16_at(self.loc, base + 40).ok_or(loc_err)?);
         let end_glyph_id = GlyphId(u16_at(self.loc, base + 42).ok_or(loc_err)?);
+        if start_glyph_id > end_glyph_id {
+            return Err(loc_err);
+        }
         let ppem_x = u8_at(self.loc, base + 44).ok_or(loc_err)?;
         let ppem_y = u8_at(self.loc, base + 45).ok_or(loc_err)?;
         let bit_depth = u8_at(self.loc, base + 46).ok_or(loc_err)?;

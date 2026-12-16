@@ -547,7 +547,7 @@ fn cblc_cbdt_and_eblc_ebdt_all_formats() {
     let o1 = ebdt.len() as u32; push_small(&mut ebdt, 2, 2, 0, 2, 3); ebdt.extend_from_slice(&[0xAA, 0xBB]);
     let o2 = ebdt.len() as u32; push_small(&mut ebdt, 2, 2, 0, 2, 3); ebdt.push(0xCC);
     let o5 = ebdt.len() as u32; ebdt.push(0xDD);
-    let o6 = ebdt.len() as u32; push_big(&mut ebdt, 2, 2, 0, 2, 3, -1, 0, 4); ebdt.push(0xEE);
+    let o6 = ebdt.len() as u32; push_big(&mut ebdt, 2, 2, 0, 2, 3, -1, 0, 4); ebdt.extend_from_slice(&[0xEE, 0xE1]);
     let o7 = ebdt.len() as u32; push_big(&mut ebdt, 2, 2, 0, 2, 3, -1, 0, 4); ebdt.push(0xFF);
     let mk_s1 = |fmt: u16, a: u32, b: u32| {
         let mut s = Vec::new();
@@ -567,7 +567,7 @@ fn cblc_cbdt_and_eblc_ebdt_all_formats() {
     assert_eq!(es.glyph(GlyphId(1)).unwrap().unwrap().format, BitmapDataFormat::ByteAligned);
     assert_eq!(es.glyph(GlyphId(2)).unwrap().unwrap().format, BitmapDataFormat::BitAligned);
     assert_eq!(es.glyph(GlyphId(3)).unwrap().unwrap().data, &[0xDD]);
-    assert_eq!(es.glyph(GlyphId(4)).unwrap().unwrap().data, &[0xEE]);
+    assert_eq!(es.glyph(GlyphId(4)).unwrap().unwrap().data, &[0xEE, 0xE1]);
     assert_eq!(es.glyph(GlyphId(5)).unwrap().unwrap().data, &[0xFF]);
 
     let bad_eblc = build_cblc(2, 12, 1, 1, 1, &[(1, 1, mk_s1(5, o5, o6))]);
