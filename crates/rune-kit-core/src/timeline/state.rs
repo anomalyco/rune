@@ -46,6 +46,7 @@ pub struct TimelineState {
     pub(super) ripple_mode: bool,
     pub(super) trim_handle_px: f32,
     pub(super) phase: TimelinePhase,
+    pub(super) preview_validated_by_custom: bool,
     pub(super) next_tx_id: u64,
     pub(super) ruler_shape: LiveShape,
     pub(super) lanes_shape: LiveShape,
@@ -101,6 +102,7 @@ impl TimelineState {
             ripple_mode: false,
             trim_handle_px: DEFAULT_TRIM_HANDLE_PX,
             phase: TimelinePhase::Idle,
+            preview_validated_by_custom: false,
             next_tx_id: 1,
             ruler_shape: LiveShape::new(Shape::new()),
             lanes_shape: LiveShape::new(Shape::new()),
@@ -304,6 +306,7 @@ impl TimelineState {
         );
         if stale {
             self.phase = TimelinePhase::Idle;
+            self.preview_validated_by_custom = false;
             self.readout_text.set("");
         }
     }

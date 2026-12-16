@@ -248,6 +248,7 @@ impl TimelineState {
             preview: None,
             moved: true,
         };
+        self.preview_validated_by_custom = false;
         Ok(TimelineDragTransaction::Begin { id: tx_id, kind, anchor_frame, snapshot })
     }
 
@@ -287,6 +288,7 @@ impl TimelineState {
             Err(reason) => return self.reject_drag(reason),
         };
         self.readout_text.set(preview.delta_readout());
+        self.preview_validated_by_custom = validator.is_some() && preview.is_valid();
         if let TimelinePhase::DraggingClip { kind: phase_kind, preview: slot, moved, .. } =
             &mut self.phase
         {
@@ -317,6 +319,7 @@ impl TimelineState {
             self.phase = prev;
             return None;
         };
+        self.preview_validated_by_custom = false;
         self.readout_text.set("");
         self.sync_lanes_shape();
         self.sync_overlay_shape();
@@ -337,6 +340,7 @@ impl TimelineState {
         validator: Option<DragValidator<'_>>,
     ) -> TimelineDragTransaction {
         self.readout_text.set("");
+        let preview_validated_by_custom = std::mem::take(&mut self.preview_validated_by_custom);
         let Some(p) = preview else {
             self.sync_lanes_shape();
             self.sync_overlay_shape();
@@ -386,11 +390,19 @@ impl TimelineState {
             ripple_diffs,
             rejection: None,
         };
-        if rejection.is_none()
-            && let Some(validate) = validator
-            && let Err(msg) = validate(&validated)
-        {
-            rejection = Some(TimelineRejectReason::Custom(msg));
+        if rejection.is_none() {
+            if let Some(validate) = validator {
+                if let Err(msg) = validate(&validated) {
+                    rejection = Some(TimelineRejectReason::Custom(msg));
+                }
+            } else if preview_validated_by_custom
+                && (validated.primary_diff != p.primary_diff
+                    || validated.ripple_diffs != p.ripple_diffs)
+            {
+                rejection = Some(TimelineRejectReason::Custom(
+                    "drag preview changed after custom validation".to_owned(),
+                ));
+            }
         }
         if let Some(reason) = rejection {
             self.sync_lanes_shape();
@@ -455,6 +467,7 @@ impl TimelineState {
                     tx.instant();
                 }
                 TimelineEffect::DragBegin { tx_id, kind, anchor_frame, snapshot } => {
+                    self.preview_validated_by_custom = false;
                     self.readout_text.set("Δ 0f");
                     self.sync_lanes_shape();
                     self.sync_overlay_shape();
@@ -497,6 +510,8 @@ impl TimelineState {
                     match compute_drag_preview(&input, validator) {
                         Ok(preview) => {
                             self.readout_text.set(preview.delta_readout());
+                            self.preview_validated_by_custom =
+                                validator.is_some() && preview.is_valid();
                             if let TimelinePhase::DraggingClip {
                                 kind: phase_kind,
                                 preview: slot,
@@ -525,6 +540,7 @@ impl TimelineState {
                     emitted.push(result);
                 }
                 TimelineEffect::DragReject { tx_id, kind, reason, snapshot } => {
+                    self.preview_validated_by_custom = false;
                     self.readout_text.set("");
                     self.sync_lanes_shape();
                     self.sync_overlay_shape();
@@ -537,6 +553,9 @@ impl TimelineState {
                     });
                 }
             }
+        }
+        if !self.phase.is_dragging_clip() {
+            self.preview_validated_by_custom = false;
         }
         emitted
     }

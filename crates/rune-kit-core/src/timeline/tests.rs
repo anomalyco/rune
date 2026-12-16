@@ -652,6 +652,13 @@ fn extreme_fps_and_viewport_math_never_overflow_or_cull_visible_clips() {
     assert_eq!(x_to_frame_f64(40.0, f64::NEG_INFINITY, 8.0), 0.0);
     assert_eq!(x_to_frame_f64(f32::NAN, 25.0, 8.0), 25.0);
     assert_eq!(x_to_frame_f64(f32::NAN, -5.0, 8.0), 0.0);
+    assert_eq!(x_to_frame_f64(f32::NAN, f64::MAX, 8.0), i64::MAX as f64);
+    let overflow = x_to_frame_f64(100.0, 0.0, 1e-308);
+    assert!(overflow.is_finite());
+    assert_eq!(overflow, i64::MAX as f64);
+    assert_eq!(quantize_frame(overflow), i64::MAX);
+    assert_eq!(quantize_frame(f64::INFINITY), i64::MAX);
+    assert_eq!(x_to_frame_f64(-100.0, 0.0, 1e-308), 0.0);
 
     // Computing `w + pad` in f64 avoids f32 saturation to infinity and keeps visible clips unculled.
     assert_eq!(visible_frame_range(10.0, 1.0, f32::MAX, f32::MAX), (0, i64::MAX));
@@ -864,6 +871,21 @@ fn mid_drag_mutations_revalidate_on_commit_clean_stuck_phase_and_escape_scrub_em
             if msg.as_str() == "locked externally"
     ));
     assert_eq!(state.clip(&"c1".into()).unwrap().start, 10);
+
+    // Post-preview diff drift after a custom-validated preview rejects `commit_drag()`.
+    let allow_all = |_: &TimelineDragPreview| -> Result<(), String> { Ok(()) };
+    state.begin_drag(mv("v1"), 15).unwrap();
+    let ok_prev = state.preview_drag(5.0, None, false, Some(&allow_all));
+    assert!(matches!(ok_prev, Some(TimelineDragTransaction::Preview { ref preview, .. }) if preview.is_valid()));
+    state.clip_mut(&"c1".into()).unwrap().start = 25;
+    assert!(matches!(state.commit_drag(), Some(TimelineDragTransaction::Reject { .. })));
+    assert_eq!(state.clip(&"c1".into()).unwrap().start, 25);
+
+    // Unchanged diffs after a custom-validated preview still commit via `commit_drag()`.
+    state.begin_drag(mv("v1"), 25).unwrap();
+    assert!(state.preview_drag(5.0, None, false, Some(&allow_all)).is_some());
+    assert!(matches!(state.commit_drag(), Some(TimelineDragTransaction::Commit { delta: 5, .. })));
+    assert_eq!(state.clip(&"c1".into()).unwrap().start, 30);
 
     // Direct removal of the primary clip before commit rejects with ClipMissing.
     state.begin_drag(mv("v1"), 15).unwrap();

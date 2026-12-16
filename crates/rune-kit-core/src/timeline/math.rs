@@ -15,7 +15,7 @@ const MAX_RULER_TICKS: usize = 512;
 /// Quantizes a continuous fractional timeline coordinate to a whole non-negative [`Frame`].
 #[inline]
 pub fn quantize_frame(frame: f64) -> Frame {
-    if !frame.is_finite() || frame <= 0.0 {
+    if frame.is_nan() || frame <= 0.0 {
         return 0;
     }
     let rounded = frame.round();
@@ -54,10 +54,16 @@ pub fn frame_to_x(frame: f64, scroll_frame: f64, px_per_frame: f64) -> f32 {
 /// Converts a lane-local horizontal position in logical points to a continuous frame coordinate.
 #[inline]
 pub fn x_to_frame_f64(x: f32, scroll_frame: f64, px_per_frame: f64) -> f64 {
-    if !x.is_finite() || !scroll_frame.is_finite() || !px_per_frame.is_finite() || px_per_frame <= 0.0 {
-        return if scroll_frame.is_finite() { scroll_frame.max(0.0) } else { 0.0 };
+    const MAX_FRAME: f64 = i64::MAX as f64;
+    if !x.is_finite()
+        || !scroll_frame.is_finite()
+        || !px_per_frame.is_finite()
+        || px_per_frame <= 0.0
+    {
+        return if scroll_frame.is_finite() { scroll_frame.clamp(0.0, MAX_FRAME) } else { 0.0 };
     }
-    scroll_frame + f64::from(x) / px_per_frame
+    let frame = scroll_frame + f64::from(x) / px_per_frame;
+    if frame.is_nan() || frame <= 0.0 { 0.0 } else { frame.min(MAX_FRAME) }
 }
 
 /// Converts a lane-local horizontal position in logical points to a quantized whole [`Frame`].
