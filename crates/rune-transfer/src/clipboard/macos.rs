@@ -230,9 +230,10 @@ pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(),
         if let Some(image) = content.image() {
             match png_to_tiff(image.png()) {
                 Some(tiff) => {
-                    if first.setData_forType(&NSData::with_bytes(image.png()), NSPasteboardTypePNG)
-                        && first.setData_forType(&tiff, NSPasteboardTypeTIFF)
-                    {
+                    let png_ok = first
+                        .setData_forType(&NSData::with_bytes(image.png()), NSPasteboardTypePNG);
+                    let tiff_ok = first.setData_forType(&tiff, NSPasteboardTypeTIFF);
+                    if png_ok || tiff_ok {
                         wrote_any = true;
                     } else {
                         record_err("the pasteboard refused the image".into());
@@ -353,14 +354,14 @@ pub(super) fn write_offer_secret(
                     Err(err) => record_err(err),
                 }
             } else if base.eq_ignore_ascii_case(MIME_PNG) {
-                match set_pb_data(first, &bytes, NSPasteboardTypePNG, "PNG") {
-                    Ok(()) => {
-                        if let Some(tiff) = png_to_tiff(&bytes) {
-                            first.setData_forType(&tiff, NSPasteboardTypeTIFF);
-                        }
-                        wrote_any = true;
-                    }
-                    Err(err) => record_err(err),
+                let png_ok =
+                    first.setData_forType(&NSData::with_bytes(&bytes), NSPasteboardTypePNG);
+                let tiff_ok = png_to_tiff(&bytes)
+                    .is_some_and(|tiff| first.setData_forType(&tiff, NSPasteboardTypeTIFF));
+                if png_ok || tiff_ok {
+                    wrote_any = true;
+                } else {
+                    record_err("the pasteboard refused PNG".into());
                 }
             } else if base.eq_ignore_ascii_case(MIME_URI_LIST) {
                 if !file_paths.is_empty() {
