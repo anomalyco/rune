@@ -585,7 +585,7 @@ impl<'a> TabStripCore<'a> {
         let mut run: Option<(usize, f32)> = None;
         let space = |tabs: &mut Vec<El>, run: &mut Option<(usize, f32)>, end: usize| {
             let Some((from, len)) = run.take() else { return };
-            let el = el().key(format!("{}-unbuilt-{from}", st.list_key)).a11y_hidden();
+            let el = el().key(format!("{}-unbuilt-{from}", st.list_key)).transition(Transition::none()).a11y_hidden();
             tabs.push(if vertical {
                 // A row reaches half the gap past each neighbour, but the first and last don't.
                 let ends = (if from == 0 { gap / 2.0 } else { 0.0 }) + (if end == count { gap / 2.0 } else { 0.0 });
@@ -718,6 +718,7 @@ impl<'a> TabStripCore<'a> {
                 active: quiet(i),
                 separator: !vertical && prev_was_tab && !quiet(i) && prev_visible_tab.is_some_and(|p| !quiet(p)),
                 reach,
+                virtual_band: shown.is_some(),
             };
             let (tab, ghost) = tab::build(item, at, prev_visible_tab.map(|p| slots[p].id.as_ref()), &st, bind, k);
             if let Some(ghost) = ghost {
