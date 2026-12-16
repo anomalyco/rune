@@ -93,14 +93,18 @@ pub(crate) fn parse_top_dict(data: &[u8], is_cff2: bool) -> Result<TopDict, Font
                 }
                 24 if is_cff2 && sp >= 1 => out.vstore_offset = stack[0].as_usize(),
                 0x0C07 if sp >= 6 => {
-                    out.font_matrix = Some([
+                    let m = [
                         stack[0].as_f32(),
                         stack[1].as_f32(),
                         stack[2].as_f32(),
                         stack[3].as_f32(),
                         stack[4].as_f32(),
                         stack[5].as_f32(),
-                    ]);
+                    ];
+                    if !m.iter().all(|v| v.is_finite()) {
+                        return Err(err);
+                    }
+                    out.font_matrix = Some(m);
                 }
                 0x0C1E => out.is_cid = true,
                 0x0C24 if sp >= 1 => out.fd_array_offset = stack[0].as_usize(),
@@ -172,6 +176,9 @@ pub(crate) fn parse_private_dict(
                         for j in 0..region_count {
                             let s = scalars.get(j).copied().unwrap_or(0.0) as f64;
                             acc += stack[deltas + i * region_count + j].as_f64() * s;
+                        }
+                        if !acc.is_finite() {
+                            return Err(err);
                         }
                         stack[base + i] = Operand::Real(acc);
                     }
@@ -264,6 +271,9 @@ fn read_bcd_real(cur: &mut Cursor<'_>, err: FontError) -> Result<f64, FontError>
                 0xF => {
                     let signed_exp = if exp_neg { -exp } else { exp };
                     let val = apply_pow10(mantissa, signed_exp);
+                    if !val.is_finite() {
+                        return Err(err);
+                    }
                     return Ok(if neg { -val } else { val });
                 }
                 _ => return Err(err),
