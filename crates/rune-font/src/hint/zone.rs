@@ -89,23 +89,30 @@ pub enum DefTable<'a> {
 impl DefTable<'_> {
     /// Looks up an active definition matching `key` (O(1) direct index when `key` fits).
     pub fn get(&self, key: i32) -> Result<FuncDef, HintError> {
+        self.get_counted(key).0
+    }
+
+    pub(crate) fn get_counted(&self, key: i32) -> (Result<FuncDef, HintError>, usize) {
         let defs = match self {
             Self::Ref(s) => *s,
             Self::Mut(s) => &**s,
         };
+        let mut steps = 0usize;
         if key >= 0 {
             if let Some(&def) = defs.get(key as usize) {
+                steps = 1;
                 if def.active && def.key == key {
-                    return Ok(def);
+                    return (Ok(def), 1);
                 }
             }
         }
         for &def in defs.iter().rev() {
+            steps += 1;
             if def.active && def.key == key {
-                return Ok(def);
+                return (Ok(def), steps);
             }
         }
-        Err(HintError::InvalidDefinition(key))
+        (Err(HintError::InvalidDefinition(key)), steps)
     }
 
     /// Allocates or reuses a slot for `key`, returning its slice index.

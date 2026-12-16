@@ -178,7 +178,7 @@ impl GraphicsState {
         } else if fv.y == ONE_14 {
             pv.y
         } else {
-            ((pv.x as i64 * fv.x as i64 + pv.y as i64 * fv.y as i64) >> 14) as i32
+            (((pv.x as i64 * fv.x as i64).wrapping_add(pv.y as i64 * fv.y as i64)) >> 14) as i32
         };
         self.proj_axis = axis_of(pv);
         self.dual_proj_axis = axis_of(dv);
@@ -412,6 +412,15 @@ impl<'a> Vm<'a> {
     #[inline]
     pub(crate) fn charge_instruction(&mut self) -> Result<(), HintError> {
         self.executed = self.executed.saturating_add(1);
+        if self.executed > self.max_instructions {
+            return Err(HintError::InstructionBudgetExceeded);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn charge_items(&mut self, items: usize) -> Result<(), HintError> {
+        self.executed = self.executed.saturating_add(items.saturating_sub(1));
         if self.executed > self.max_instructions {
             return Err(HintError::InstructionBudgetExceeded);
         }
