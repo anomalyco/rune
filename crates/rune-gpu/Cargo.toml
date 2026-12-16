@@ -6,7 +6,7 @@ license.workspace = true
 description = "Direct GPU backends (Metal, DX12, Vulkan, WebGPU, Noop), adapter selection, and zero-dependency WGSL compiler for Rune."
 
 [features]
-default = ["metal-backend", "metal-wgsl-compiler", "uber-shaders", "wgsl-compiler"]
+default = ["effects-shaders", "metal-backend", "metal-wgsl-compiler", "uber-shaders", "wgsl-compiler"]
 # macOS and iOS: Rune's direct native Metal backend (implies `uber-shaders` until `rect_fast.wgsl`
 # is precompiled into `builtin_native*.metallib`). Enabled by `default`; `default-features = false`
 # leaves it off so library crates stay backend-neutral, so Apple GPU apps must enable `metal-backend`
@@ -23,6 +23,12 @@ metal-backend = [
 # macOS and iOS: enable runtime WGSL->MSL translation via `rune_gpu::wgsl` for custom shaders.
 # Off (with `metal-backend` on), Apple builds serve built-in shaders solely from precompiled `.metallib` archives.
 metal-wgsl-compiler = ["wgsl-compiler"]
+# Precompiled offscreen layer-effects, backdrop-blur, and mipmap shader archives
+# (`effects_vulkan.spv` on Linux/Android, `effects_dx12.dxbc` on Windows,
+# `effects_native*.metallib` on Apple). On by default (and in unit-test builds); disable
+# (`default-features = false`) so lean builds omit `EFFECTS_ARCHIVE` / `EFFECTS_LIBRARY` and
+# `register_effects_*` compile to no-ops.
+effects-shaders = []
 # Precompiled full uber, pinned per-kind, LCD glyph, and blit/clear shader archives
 # (`uber_vulkan.spv` on Linux/Android, `uber_dx12.dxbc` on Windows). On by default (and in
 # unit-test builds); disable (`default-features = false`) so lean builds ship only the tiny

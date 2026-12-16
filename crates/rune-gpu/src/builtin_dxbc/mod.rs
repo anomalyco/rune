@@ -142,10 +142,13 @@ pub fn register_uber_dxbc_library() {
 ///
 /// Flat-frame binaries that never touch offscreen layers, backdrop blur, or mipmaps never call
 /// this, letting Thin LTO dead-strip `effects_dx12.dxbc` and `EFFECTS_ENTRIES`. Idempotent;
-/// no-op on non-Windows targets outside tests.
+/// no-op on non-Windows targets or when the `effects-shaders` feature is disabled outside tests.
 #[inline]
 pub fn register_effects_dxbc_library() {
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(all(
+        any(target_os = "windows", test),
+        any(feature = "effects-shaders", test),
+    ))]
     {
         static EFFECTS_ARCHIVE: &[u8] = include_bytes!("../shaders/effects_dx12.dxbc");
         static REGISTERED: OnceLock<()> = OnceLock::new();

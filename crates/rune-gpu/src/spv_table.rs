@@ -41,6 +41,7 @@ pub(crate) const UBER_ENTRIES: &[BuiltinSpvEntry] = &[
     BuiltinSpvEntry { key: "f7a0aa1e99089f11f0fcd0a634ecbbf0", word_offset: 251982, word_len: 227 },
 ];
 
+#[cfg(any(feature = "effects-shaders", test))]
 #[rustfmt::skip]
 pub(crate) const EFFECTS_ENTRIES: &[BuiltinSpvEntry] = &[
     BuiltinSpvEntry { key: "01cdc66592d6430dbc4ec44d19f07afc", word_offset: 0, word_len: 7455 },

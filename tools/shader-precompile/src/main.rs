@@ -792,6 +792,7 @@ fn render_gpu_table(flat: &PackedBucket, uber: &PackedBucket, effects: &PackedBu
     out.push_str("#[cfg(any(feature = \"uber-shaders\", test))]\n");
     out.push_str(&format_entries_array("UBER_ENTRIES", &uber.rows, "BuiltinSpvEntry"));
     out.push('\n');
+    out.push_str("#[cfg(any(feature = \"effects-shaders\", test))]\n");
     out.push_str(&format_entries_array("EFFECTS_ENTRIES", &effects.rows, "BuiltinSpvEntry"));
     out
 }

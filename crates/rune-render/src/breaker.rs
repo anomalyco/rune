@@ -211,6 +211,7 @@ impl Renderer {
 
     /// Internal non-registering form used by `layers/prepare.rs` (already behind
     /// `LAYER_EFFECTS_HOOK`) so isolation-only paths never root `register_layer_effects()`.
+    #[cfg(any(feature = "layer-effects", test))]
     pub(crate) fn check_features_inner(
         &mut self,
         device: &rune_gpu::Device,
@@ -307,6 +308,7 @@ impl Renderer {
         }
     }
 
+    #[cfg(any(feature = "layer-effects", test))]
     pub(crate) fn build_blur_atlas_pipelines_impl(&mut self, device: &rune_gpu::Device) {
         #[cfg(any(test, feature = "test-hooks"))]
         let refused = self.breakers.refuse_blur_atlas;
@@ -346,6 +348,7 @@ impl Renderer {
 
     /// Validates an extra surface/target format for already-working `BlurAtlasPipelines` inside
     /// error scopes; on refusal, drops `BlurAtlasPipelines` and falls back to own-target blur.
+    #[cfg(any(feature = "layer-effects", test))]
     pub(crate) fn ensure_blur_atlas_format_checked(
         &mut self,
         device: &rune_gpu::Device,

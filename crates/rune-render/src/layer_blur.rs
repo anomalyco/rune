@@ -1,14 +1,18 @@
 //! Separable premultiplied Gaussian. Wider kernels use continuously scaled intermediate
 //! resolution; the final reconstruction returns to the layer so composite bindings stay stable.
+#[cfg(any(feature = "layer-effects", test))]
 use bytemuck::Zeroable;
 
+#[cfg(any(feature = "layer-effects", test))]
 use super::instance::shader_consts;
 
 pub const MAX_SIGMA: f32 = rune_paint::MAX_LAYER_BLUR_SIGMA;
 #[inline]
 pub fn sigma(value: f32) -> f32 { rune_paint::layer_blur_sigma(value) }
+#[cfg(any(feature = "layer-effects", test))]
 const TAPS: usize = shader_consts::LAYER_BLUR_TAPS; // centre + ceil(3 * MAX_SIGMA / 2) pairs; padded for Pod arrays
 
+#[cfg(any(feature = "layer-effects", test))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Uniforms {
@@ -17,14 +21,17 @@ pub struct Uniforms {
     pub taps: [[f32; 4]; TAPS], // offset, weight; vec4 stride matches WGSL uniform arrays
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 const _: () = {
     assert!(std::mem::size_of::<Uniforms>() == 2080);
     assert!(std::mem::offset_of!(Uniforms, meta) == 0);
     assert!(std::mem::offset_of!(Uniforms, mapping) == 16);
     assert!(std::mem::offset_of!(Uniforms, taps) == 32);
 };
+#[cfg(any(feature = "layer-effects", test))]
 crate::pod::impl_pod_zeroable!(Uniforms { meta: [f32; 4], mapping: [f32; 4], taps: [[f32; 4]; TAPS] });
 
+#[cfg(any(feature = "layer-effects", test))]
 #[derive(Clone)]
 pub struct Pipeline {
     pub format: rune_gpu::TextureFormat,
@@ -33,9 +40,11 @@ pub struct Pipeline {
     pub sampler: rune_gpu::Sampler,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Bucket granularity for layer-blur intermediate textures (matches `layers::plan::BUCKET`).
 const WORK_BUCKET: u32 = 64;
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Computes bucketed dimensions (in `WORK_BUCKET` steps, clamped to `cap`) for a layer-blur
 /// intermediate texture covering `target`. On initial allocation or when `have` exceeds four times
 /// `need`'s area, chooses the tight bucket so static wide blurs use minimal VRAM. When an existing
@@ -73,11 +82,13 @@ pub fn work_target_size(have: Option<[u32; 2]>, target: [f32; 2], cap: [u32; 2])
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 pub(crate) fn reduced_extent(size: [f32; 2], sigma: f32) -> [f32; 2] {
     let reduction = (sigma.clamp(0.001, MAX_SIGMA) / 3.0).clamp(1.0, 8.0);
     size.map(|v| (v / reduction).ceil())
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 #[inline]
 fn bump_gen(generation: &mut u64) {
     *generation = generation.wrapping_add(1);
@@ -86,6 +97,7 @@ fn bump_gen(generation: &mut u64) {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Shared intermediate scratch textures reused sequentially across all blurred layers encoded in
 /// a frame. Each blurred layer finishes by writing back into its own target before the next layer
 /// runs, so at most one primary scratch (and one reduced work target when any active blur in the
@@ -98,6 +110,7 @@ pub struct ScratchPool {
     work_gen: u64,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 impl ScratchPool {
     pub fn bytes(&self) -> u64 {
         self.primary
@@ -242,6 +255,7 @@ impl ScratchPool {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 pub struct Scratch {
     pub uniforms: [rune_staging::OwnedBuffer; 4],
     /// Pass-0 input bind group reading the owning layer `source`.
@@ -263,6 +277,7 @@ pub struct Scratch {
     pub uniform_writes: usize,
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// How a blur runs, and the inputs its uniforms were written for.
 #[derive(Clone, Copy)]
 pub enum Mode {
@@ -274,6 +289,7 @@ pub enum Mode {
     Reduced { size: [f32; 2], reduced: [f32; 2], sigma: f32 },
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 impl Mode {
     /// Whether `prepare` can leave the uniforms this mode wrote alone.
     #[inline]
@@ -287,9 +303,11 @@ impl Mode {
     pub fn passes(&self) -> usize { if matches!(self, Mode::Reduced { .. }) { 4 } else { 2 } }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 /// The pass's shader (`layer_blur.wgsl`).
 pub const WGSL: &str = super::uber_wgsl::LAYER_BLUR;
 
+#[cfg(any(feature = "layer-effects", test))]
 /// Each pipeline's `MODE` and `ADDITIVE` overrides, in `Pipeline::pipelines`' order.
 pub const MODES: [(f64, f64); 5] = [
     (shader_consts::LAYER_BLUR_MODE_BLUR as f64, 0.0),
@@ -299,6 +317,7 @@ pub const MODES: [(f64, f64); 5] = [
     (shader_consts::LAYER_BLUR_MODE_RECONSTRUCT as f64, 0.0),
 ];
 
+#[cfg(any(feature = "layer-effects", test))]
 impl Pipeline {
     /// The pipelines for layers of `format` (`Renderer::layer_format`), reusing the per-device cache
     /// when available.
@@ -479,6 +498,7 @@ impl Pipeline {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 impl Scratch {
     pub fn uniform_bytes(&self) -> u64 {
         self.uniforms.iter().fold(0u64, |acc, b| acc.saturating_add(b.size()))
@@ -625,6 +645,7 @@ impl Scratch {
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 fn kernel(sigma: f32) -> Uniforms {
     let radius = (3.0 * sigma).ceil() as usize;
     let weight = |x: usize| {
@@ -647,3 +668,7 @@ fn kernel(sigma: f32) -> Uniforms {
     u.meta[3] = count as f32;
     u
 }
+
+#[cfg(not(any(feature = "layer-effects", test)))]
+#[derive(Clone, Debug, Default)]
+pub struct Pipeline;

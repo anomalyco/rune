@@ -40,6 +40,7 @@ use super::{Obj, Shared};
 
 include!("builtin_table.rs");
 
+#[cfg(any(feature = "effects-shaders", test))]
 #[path = "effects_table.rs"]
 mod effects_table;
 
@@ -52,13 +53,13 @@ static LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native_ios_sim.metall
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 static LIBRARY: &[u8] = &[];
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(feature = "effects-shaders", test)))]
 static EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native.metallib");
-#[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+#[cfg(all(target_os = "ios", not(target_abi = "sim"), any(feature = "effects-shaders", test)))]
 static EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native_ios.metallib");
-#[cfg(all(target_os = "ios", target_abi = "sim"))]
+#[cfg(all(target_os = "ios", target_abi = "sim", any(feature = "effects-shaders", test)))]
 static EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native_ios_sim.metallib");
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(all(not(any(target_os = "macos", target_os = "ios")), any(feature = "effects-shaders", test)))]
 static EFFECTS_LIBRARY: &[u8] = &[];
 
 #[derive(Clone, Copy)]
@@ -107,16 +108,21 @@ pub fn register_builtin_library(
 ///
 /// Kept behind a dedicated `OnceLock` so flat-frame binaries that never touch offscreen layers,
 /// backdrop blur, or mipmaps never reference `effects_native*.metallib` or `effects_table` and
-/// Thin LTO dead-strips both completely from `__TEXT,__const`. Idempotent.
+/// Thin LTO dead-strips both completely from `__TEXT,__const`. Idempotent; no-op when the
+/// `effects-shaders` feature is disabled outside tests.
+#[inline]
 pub fn register_effects_metallib() {
-    static REGISTERED: OnceLock<()> = OnceLock::new();
-    REGISTERED.get_or_init(|| {
-        register_builtin_library(
-            EFFECTS_LIBRARY,
-            effects_table::SOURCES,
-            effects_table::FUNCTIONS,
-        );
-    });
+    #[cfg(any(feature = "effects-shaders", test))]
+    {
+        static REGISTERED: OnceLock<()> = OnceLock::new();
+        REGISTERED.get_or_init(|| {
+            register_builtin_library(
+                EFFECTS_LIBRARY,
+                effects_table::SOURCES,
+                effects_table::FUNCTIONS,
+            );
+        });
+    }
 }
 
 /// How many pipelines compiled at runtime because the precompiled library lacked them.

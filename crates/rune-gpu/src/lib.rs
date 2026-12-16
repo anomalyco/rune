@@ -168,7 +168,7 @@ pub fn register_uber_shader_library() {
 /// [`MipmapGenerator`]. Plain flat-frame binaries that never touch those subsystems never call
 /// this, letting Thin LTO dead-strip `effects_native*.metallib` and its lookup table from
 /// `__TEXT,__const` and skipping `MTLLibrary` mapping at launch. Idempotent; no-op on non-Apple
-/// targets or when `metal-backend` is disabled.
+/// targets or when `effects-shaders` (or `metal-backend` on Apple) is disabled outside tests.
 #[inline]
 pub fn register_effects_metallib() {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]

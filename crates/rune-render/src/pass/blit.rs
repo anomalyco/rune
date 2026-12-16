@@ -423,13 +423,13 @@ impl BackdropBlit {
 
 /// Uncached [`BackdropBlit`] pipelines built inside an effect-warm error scope, published into
 /// `DevicePipelineCache` only after GPU error scopes confirm zero errors.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "layer-effects", test)))]
 pub(crate) struct WarmedBackdropBlit {
     base: Option<super::super::pipelines::cache::BackdropBlitBase>,
     pipelines: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "layer-effects", test)))]
 impl WarmedBackdropBlit {
     /// Builds missing `BackdropBlit` pipelines for `format` (and `layer_format` when distinct)
     /// without mutating `DevicePipelineCache`, dropping the temporary WGSL shader module.
