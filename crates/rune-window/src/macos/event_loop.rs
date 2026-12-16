@@ -444,8 +444,7 @@ impl EventHandler {
 
 // --- Display handle, Proxy, ActiveEventLoop, EventLoop ---
 
-#[derive(Clone, Debug)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MacOsDisplayHandle;
 
 impl DisplayBackend for MacOsDisplayHandle {
