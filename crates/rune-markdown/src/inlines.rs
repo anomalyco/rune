@@ -58,7 +58,7 @@ impl<'a> InlineCtx<'a, '_> {
     }
 }
 
-pub(super) enum Tok<'a> {
+enum Tok<'a> {
     Text(Range<usize>),
     TextOwned(Cow<'a, str>, Range<usize>),
     Code(Cow<'a, str>, Range<usize>),

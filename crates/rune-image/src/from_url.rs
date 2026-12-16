@@ -10,7 +10,9 @@ mod path;
 pub(crate) use path::file_path;
 pub(crate) use path::is_unc_or_device_path;
 
-use super::{Image, ImageCache, ImageError, Input, icon_pixels};
+use super::{Image, ImageCache, Input, icon_pixels};
+#[cfg(any(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
+use super::ImageError;
 #[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 use super::Decoded;
 #[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
