@@ -11,17 +11,12 @@ use std::sync::Arc;
 
 use super::vk_ffi as vk;
 
-use crate::types::{
-    Extent3d, Origin3d, TextureAspect, TextureDimension, TextureFormat, TextureSelector,
-    TextureUsages, TextureUses,
-};
+use crate::types::{TextureSelector, TextureUsages, TextureUses};
 
 use super::command::VulkanCommandEncoder;
 use super::descriptors::{VulkanBindGroup, VulkanPipelineLayout, VulkanTextureView};
-use super::device::{VulkanDeviceShared, VulkanTexture};
-use super::{
-    VulkanError, check_same_device, state_for_layout, texture_aspect_flags, validate_buffer_span,
-};
+use super::device::{TextureMemoryKind, VulkanDeviceShared, VulkanTexture};
+use super::{VulkanError, check_same_device, state_for_layout};
 
 type SeenViewLayout = (usize, u32, u32, u32, u32, vk::ImageLayout);
 
@@ -507,174 +502,6 @@ pub(crate) fn flush_compute(encoder: &mut VulkanCommandEncoder) -> Result<(), Vu
     res
 }
 
-/// Validates a buffer-image copy against Vulkan single-sample (`VUID-00179`), single-aspect
-/// (`VUID-00212`), non-zero-extent (`VUID-06659`), and bounds (`VUID-01700`) rules.
-///
-/// Returns `Ok(None)` when any extent dimension is zero after validating metadata, bounds,
-/// `buffer_offset`, and non-zero `bytes_per_row` block alignment.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_buf_img_copy_checked(
-    buf_size: u64,
-    buffer_offset: u64,
-    bytes_per_row: u32,
-    rows_per_image: u32,
-    tex: &VulkanTexture,
-    mip_level: u32,
-    origin: Origin3d,
-    extent: Extent3d,
-    aspect: TextureAspect,
-) -> Result<Option<vk::BufferImageCopy>, VulkanError> {
-    if tex.sample_count() != 1 {
-        return Err(VulkanError::InvalidArgument(
-            "cannot copy between a buffer and a multisampled texture",
-        ));
-    }
-    let format = tex.format();
-    match aspect {
-        TextureAspect::All => {
-            if format.is_combined_depth_stencil_format() || format.is_multi_planar_format() {
-                return Err(VulkanError::InvalidArgument(
-                    "buffer-image copy requires a single aspect for combined depth-stencil or multi-planar formats",
-                ));
-            }
-        }
-        TextureAspect::DepthOnly if !format.has_depth_aspect() => {
-            return Err(VulkanError::InvalidArgument(
-                "DepthOnly copy requires a texture format with a depth aspect",
-            ));
-        }
-        TextureAspect::StencilOnly if !format.has_stencil_aspect() => {
-            return Err(VulkanError::InvalidArgument(
-                "StencilOnly copy requires a texture format with a stencil aspect",
-            ));
-        }
-        TextureAspect::Plane0 | TextureAspect::Plane1 | TextureAspect::Plane2
-            if format.aspect_specific_format(aspect).is_none() =>
-        {
-            return Err(VulkanError::InvalidArgument(
-                "planar copy aspect is not valid for texture format",
-            ));
-        }
-        _ => {}
-    }
-    let aspect_key = if matches!(aspect, TextureAspect::All)
-        && matches!(
-            format,
-            TextureFormat::Depth16Unorm | TextureFormat::Depth32Float | TextureFormat::Stencil8
-        ) {
-        None
-    } else {
-        Some(aspect)
-    };
-    let Some(block_bytes) = format.block_copy_size(aspect_key).filter(|&b| b > 0) else {
-        return Err(VulkanError::InvalidArgument(
-            "texture format and aspect cannot be copied to or from a buffer",
-        ));
-    };
-    if mip_level >= tex.mip_level_count() {
-        return Err(VulkanError::InvalidArgument("copy mip_level out of bounds"));
-    }
-    let is_3d = tex.inner.dimension == TextureDimension::D3;
-    let mip_ext = tex.extent().mip_level_size(mip_level, tex.inner.dimension);
-    let z_limit = if is_3d { mip_ext.depth_or_array_layers } else { tex.array_layer_count() };
-    if origin.x.checked_add(extent.width).is_none_or(|e| e > mip_ext.width)
-        || origin.y.checked_add(extent.height).is_none_or(|e| e > mip_ext.height)
-        || origin.z.checked_add(extent.depth_or_array_layers).is_none_or(|e| e > z_limit)
-    {
-        return Err(VulkanError::InvalidArgument("copy texture extent out of bounds"));
-    }
-    let (bw, bh) = format.block_dimensions();
-    if !origin.x.is_multiple_of(bw)
-        || !origin.y.is_multiple_of(bh)
-        || !extent.width.is_multiple_of(bw)
-        || !extent.height.is_multiple_of(bh)
-    {
-        return Err(VulkanError::InvalidArgument(
-            "copy origin or extent is not aligned to texture block dimensions",
-        ));
-    }
-    if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers == 0 {
-        if buffer_offset > buf_size {
-            return Err(VulkanError::InvalidArgument("buffer copy range out of bounds"));
-        }
-        if bytes_per_row != 0 && !bytes_per_row.is_multiple_of(block_bytes) {
-            return Err(VulkanError::InvalidArgument("invalid bytes_per_row for texture format"));
-        }
-        return Ok(None);
-    }
-    let row_blocks = u64::from(extent.width / bw);
-    let min_row_bytes = row_blocks
-        .checked_mul(u64::from(block_bytes))
-        .ok_or(VulkanError::InvalidArgument("copy row byte size overflowed"))?;
-    let row_stride = if bytes_per_row == 0 {
-        min_row_bytes
-    } else if u64::from(bytes_per_row) < min_row_bytes || !bytes_per_row.is_multiple_of(block_bytes)
-    {
-        return Err(VulkanError::InvalidArgument("invalid bytes_per_row for texture format"));
-    } else {
-        u64::from(bytes_per_row)
-    };
-    let rows_in_blocks = u64::from(extent.height / bh);
-    let (img_rows_blocks, buffer_image_height) = if rows_per_image == 0 {
-        (rows_in_blocks, 0u32)
-    } else if u64::from(rows_per_image) < rows_in_blocks {
-        return Err(VulkanError::InvalidArgument(
-            "rows_per_image is smaller than copy height in blocks",
-        ));
-    } else {
-        let height_texels = rows_per_image
-            .checked_mul(bh)
-            .ok_or(VulkanError::InvalidArgument("rows_per_image overflowed"))?;
-        (u64::from(rows_per_image), height_texels)
-    };
-    let slices = u64::from(extent.depth_or_array_layers);
-    let last_slice_bytes = (rows_in_blocks - 1)
-        .checked_mul(row_stride)
-        .and_then(|v| v.checked_add(min_row_bytes))
-        .ok_or(VulkanError::InvalidArgument("buffer copy range overflowed"))?;
-    let total_bytes = if slices == 1 {
-        last_slice_bytes
-    } else {
-        (slices - 1)
-            .checked_mul(img_rows_blocks)
-            .and_then(|v| v.checked_mul(row_stride))
-            .and_then(|v| v.checked_add(last_slice_bytes))
-            .ok_or(VulkanError::InvalidArgument("buffer copy range overflowed"))?
-    };
-    validate_buffer_span(buf_size, buffer_offset, total_bytes)?;
-    let buffer_row_length = if bytes_per_row > 0 {
-        (bytes_per_row / block_bytes)
-            .checked_mul(bw)
-            .ok_or(VulkanError::InvalidArgument("bytes_per_row overflowed buffer_row_length"))?
-    } else {
-        0
-    };
-    let offset_i32 = |v: u32| {
-        i32::try_from(v).map_err(|_| VulkanError::InvalidArgument("copy origin out of range"))
-    };
-    Ok(Some(vk::BufferImageCopy {
-        buffer_offset,
-        buffer_row_length,
-        buffer_image_height,
-        image_subresource: vk::ImageSubresourceLayers {
-            aspect_mask: texture_aspect_flags(format, aspect),
-            mip_level,
-            base_array_layer: if is_3d { 0 } else { origin.z },
-            layer_count: if is_3d { 1 } else { extent.depth_or_array_layers },
-        },
-        image_offset: vk::Offset3D {
-            x: offset_i32(origin.x)?,
-            y: offset_i32(origin.y)?,
-            z: if is_3d { offset_i32(origin.z)? } else { 0 },
-        },
-        image_extent: vk::Extent3D {
-            width: extent.width,
-            height: extent.height,
-            depth: if is_3d { extent.depth_or_array_layers } else { 1 },
-        },
-    }))
-}
-
 #[must_use]
 pub(crate) fn texture_uses_to_vk_layout(
     state: TextureUses,
@@ -710,6 +537,75 @@ pub(crate) fn texture_uses_to_vk_layout(
     Some(vk::ImageLayout::GENERAL)
 }
 
+/// Validates that `state` is permitted by `usage`, format kind, and swapchain backing, returning
+/// the target `vk::ImageLayout` (`Ok(None)` when only ignored flags are present).
+pub(crate) fn validate_texture_transition(
+    state: TextureUses,
+    usage: TextureUsages,
+    is_depth_stencil: bool,
+    is_swapchain: bool,
+) -> Result<Option<vk::ImageLayout>, VulkanError> {
+    if !TextureUses::all().contains(state) {
+        return Err(VulkanError::InvalidArgument(
+            "transition_resources texture state contains unknown bits",
+        ));
+    }
+    let ignored = TextureUses::UNINITIALIZED
+        | TextureUses::TRANSIENT
+        | TextureUses::COMPLEX
+        | TextureUses::UNKNOWN;
+    let active = state - ignored;
+    if active.is_empty() {
+        return Ok(None);
+    }
+    if active.contains(TextureUses::PRESENT) && !is_swapchain {
+        return Err(VulkanError::InvalidArgument(
+            "transition_resources PRESENT requires a swapchain texture",
+        ));
+    }
+    let mut required = TextureUsages::empty();
+    if active.contains(TextureUses::COPY_SRC) {
+        required |= TextureUsages::COPY_SRC;
+    }
+    if active.contains(TextureUses::COPY_DST) {
+        required |= TextureUsages::COPY_DST;
+    }
+    if active.contains(TextureUses::RESOURCE) {
+        required |= TextureUsages::TEXTURE_BINDING;
+    }
+    let ds_bits = TextureUses::DEPTH_STENCIL_READ | TextureUses::DEPTH_STENCIL_WRITE;
+    if active.contains(TextureUses::COLOR_TARGET) || active.intersects(ds_bits) {
+        required |= TextureUsages::RENDER_ATTACHMENT;
+    }
+    if active.intersects(
+        TextureUses::STORAGE_READ_ONLY
+            | TextureUses::STORAGE_WRITE_ONLY
+            | TextureUses::STORAGE_READ_WRITE,
+    ) {
+        required |= TextureUsages::STORAGE_BINDING;
+    }
+    if active.contains(TextureUses::STORAGE_ATOMIC) {
+        required |= TextureUsages::STORAGE_BINDING | TextureUsages::STORAGE_ATOMIC;
+    }
+    if !usage.contains(required) {
+        return Err(VulkanError::InvalidArgument(
+            "transition_resources requested TextureUses not permitted by texture usage",
+        ));
+    }
+    if (active.contains(TextureUses::COLOR_TARGET) && is_depth_stencil)
+        || (active.intersects(ds_bits) && !is_depth_stencil)
+    {
+        return Err(VulkanError::InvalidArgument(
+            "transition_resources requested TextureUses incompatible with texture format",
+        ));
+    }
+    texture_uses_to_vk_layout(state, is_depth_stencil).map(Some).ok_or(
+        VulkanError::InvalidArgument(
+            "transition_resources requested invalid TextureUses combination",
+        ),
+    )
+}
+
 pub(crate) fn transition_texture_selector(
     enc: &mut VulkanCommandEncoder,
     tex: &VulkanTexture,
@@ -717,7 +613,12 @@ pub(crate) fn transition_texture_selector(
     state: TextureUses,
 ) -> Result<(), VulkanError> {
     check_same_device(&enc.shared, &tex.inner.shared)?;
-    let Some(layout) = texture_uses_to_vk_layout(state, tex.format().is_depth_stencil_format())
+    let Some(layout) = validate_texture_transition(
+        state,
+        tex.usage(),
+        tex.format().is_depth_stencil_format(),
+        matches!(tex.inner.memory, TextureMemoryKind::Swapchain),
+    )?
     else {
         return Ok(());
     };

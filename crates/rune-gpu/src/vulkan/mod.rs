@@ -11,6 +11,7 @@
 
 pub mod allocator;
 pub mod command;
+pub(crate) mod copy_check;
 pub mod descriptors;
 pub mod device;
 pub mod instance;
@@ -605,12 +606,12 @@ pub(crate) fn build_buf_img_copy(
     origin: Origin3d,
     extent: Extent3d,
 ) -> Result<vk::BufferImageCopy, VulkanError> {
-    pass_state::build_buf_img_copy_checked(
+    copy_check::build_buf_img_copy_checked(
         buf_size,
         buffer_offset,
         bytes_per_row,
         rows_per_image,
-        tex,
+        copy_check::CopyTextureMeta::from_texture(tex),
         mip_level,
         origin,
         extent,

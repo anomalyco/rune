@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::vk_ffi as vk;
-use super::{VulkanError, check_same_device, lock_unpoison, pass_state::build_buf_img_copy_checked, state_for_layout, validate_buffer_span};
+use super::{VulkanError, check_same_device, copy_check::{CopyTextureMeta, build_buf_img_copy_checked}, lock_unpoison, state_for_layout, validate_buffer_span};
 use super::descriptors::{VulkanBindGroup, VulkanTextureView};
 use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture};
 use super::pipeline::{
@@ -341,7 +341,7 @@ impl VulkanCommandEncoder {
         check_same_device(&self.shared, &dst.inner.shared)?;
         if !src.usage().contains(BufferUsages::COPY_SRC) { return Err(VulkanError::InvalidArgument("copy_buffer_to_texture source lacks COPY_SRC")); }
         if !dst.usage().contains(TextureUsages::COPY_DST) { return Err(VulkanError::InvalidArgument("copy_buffer_to_texture destination lacks COPY_DST")); }
-        let Some(region) = build_buf_img_copy_checked(src.size(), src_offset, bytes_per_row, rows_per_image, dst, mip_level, origin, extent, aspect)? else { return Ok(()); };
+        let Some(region) = build_buf_img_copy_checked(src.size(), src_offset, bytes_per_row, rows_per_image, CopyTextureMeta::from_texture(dst), mip_level, origin, extent, aspect)? else { return Ok(()); };
         self.record_buf_to_tex(src.raw(), dst, mip_level, region);
         self.uses.buffers.push(src.clone());
         Ok(())
@@ -351,7 +351,7 @@ impl VulkanCommandEncoder {
         check_same_device(&self.shared, &dst.inner.shared)?;
         if !dst.usage().contains(TextureUsages::COPY_DST) { return Err(VulkanError::InvalidArgument("copy_upload_to_texture destination lacks COPY_DST")); }
         let end = src.offset.checked_add(src.size).ok_or(VulkanError::InvalidArgument("upload copy range overflowed"))?;
-        let Some(region) = build_buf_img_copy_checked(end, src.offset, bytes_per_row, rows_per_image, dst, mip_level, origin, extent, TextureAspect::All)? else { return Ok(()); };
+        let Some(region) = build_buf_img_copy_checked(end, src.offset, bytes_per_row, rows_per_image, CopyTextureMeta::from_texture(dst), mip_level, origin, extent, TextureAspect::All)? else { return Ok(()); };
         self.record_buf_to_tex(src.buffer, dst, mip_level, region);
         self.uses.upload_slabs.push(Arc::clone(&src.slab));
         Ok(())
@@ -376,7 +376,7 @@ impl VulkanCommandEncoder {
         check_same_device(&self.shared, &dst.inner.shared)?;
         if !src.usage().contains(TextureUsages::COPY_SRC) { return Err(VulkanError::InvalidArgument("copy_texture_to_buffer source lacks COPY_SRC")); }
         if !dst.usage().contains(BufferUsages::COPY_DST) { return Err(VulkanError::InvalidArgument("copy_texture_to_buffer destination lacks COPY_DST")); }
-        let Some(region) = build_buf_img_copy_checked(dst.size(), dst_offset, bytes_per_row, rows_per_image, src, mip_level, origin, extent, aspect)? else { return Ok(()); };
+        let Some(region) = build_buf_img_copy_checked(dst.size(), dst_offset, bytes_per_row, rows_per_image, CopyTextureMeta::from_texture(src), mip_level, origin, extent, aspect)? else { return Ok(()); };
         self.transition_subresources(src, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL));
         // SAFETY: `src` transitioned to `TRANSFER_SRC_OPTIMAL`; both retained.
         unsafe { self.shared.raw.cmd_copy_image_to_buffer(self.active, src.raw(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.raw(), &[region]) };
