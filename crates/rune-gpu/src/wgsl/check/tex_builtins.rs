@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::{Expr, Module};
+use crate::wgsl::ast::{Expr, Module, TypeExpr};
 use crate::wgsl::check::ops::{operand_abstractness_with_vecs, vec_abstractness};
 use crate::wgsl::check::{CheckCtx, ConstValue, Scalar, Type};
 use crate::wgsl::lexer::Span;
@@ -73,11 +73,51 @@ fn storage_format_scalar(format: &str) -> Scalar {
     }
 }
 
-pub(super) fn resolve_texture_builtin_return(callee: &str, arg_tys: &[Type]) -> Option<Type> {
+pub(super) fn is_ast_multisampled_tex<'a>(ast: &'a Module, mut ty: &'a TypeExpr) -> bool {
+    for _ in 0..=ast.aliases.len() {
+        match ty {
+            TypeExpr::Template { name, .. } => return name == "texture_multisampled_2d",
+            TypeExpr::Named(n) if n == "texture_depth_multisampled_2d" => return true,
+            TypeExpr::Named(n) => {
+                let Some(a) = ast.aliases.iter().find(|a| a.name == *n) else {
+                    return false;
+                };
+                ty = &a.ty;
+            }
+        }
+    }
+    false
+}
+
+fn reject_ms_tex(callee: &str, is_ms: bool, span: Span) -> Result<(), WgslError> {
+    if is_ms {
+        return Err(WgslError::at(
+            span,
+            format!("{callee}() does not support multisampled textures"),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_texture_builtin_return(
+    callee: &str,
+    args: &[Expr],
+    arg_tys: &[Type],
+    is_ms: &dyn Fn(&Expr) -> bool,
+    span: Span,
+) -> Result<Option<Type>, WgslError> {
+    let tex_is_ms = |idx: usize| args.get(idx).is_some_and(is_ms);
     let ty = match callee {
-        "textureSampleCompare" | "textureSampleCompareLevel" => Type::Scalar(Scalar::F32),
-        "textureGatherCompare" | "textureSampleBaseClampToEdge" => Type::Vec(4, Scalar::F32),
+        "textureSampleCompare" | "textureSampleCompareLevel" => {
+            reject_ms_tex(callee, tex_is_ms(0), span)?;
+            Type::Scalar(Scalar::F32)
+        }
+        "textureGatherCompare" | "textureSampleBaseClampToEdge" => {
+            reject_ms_tex(callee, tex_is_ms(0), span)?;
+            Type::Vec(4, Scalar::F32)
+        }
         "textureSample" | "textureSampleBias" | "textureSampleLevel" | "textureSampleGrad" => {
+            reject_ms_tex(callee, tex_is_ms(0), span)?;
             match arg_tys.first() {
                 Some(Type::TextureDepth2d) => Type::Scalar(Scalar::F32),
                 Some(t) => Type::Vec(4, sampled_scalar(t).unwrap_or(Scalar::F32)),
@@ -93,15 +133,43 @@ pub(super) fn resolve_texture_builtin_return(callee: &str, arg_tys: &[Type]) -> 
             None => Type::Vec(4, Scalar::F32),
         },
         "textureGather" => {
+            reject_ms_tex(callee, tex_is_ms(0) || tex_is_ms(1), span)?;
             let scalar = match arg_tys.get(1) {
                 Some(Type::Texture2d(s) | Type::Texture2dArray(s) | Type::TextureCube(s)) => *s,
                 _ => Scalar::F32,
             };
             Type::Vec(4, scalar)
         }
-        _ => return None,
+        "textureDimensions" => {
+            if arg_tys.len() == 2 && tex_is_ms(0) {
+                return Err(WgslError::at(
+                    span,
+                    "textureDimensions() does not accept a level argument for multisampled textures",
+                ));
+            }
+            return Ok(None);
+        }
+        "textureNumSamples" => {
+            if args.len() != 1 || arg_tys.len() != 1 {
+                return Err(WgslError::at(
+                    span,
+                    format!("textureNumSamples() expects 1 argument, got {}", arg_tys.len()),
+                ));
+            }
+            if !tex_is_ms(0) {
+                return Err(WgslError::at(
+                    span,
+                    format!(
+                        "textureNumSamples() requires a multisampled texture, got {:?}",
+                        arg_tys[0]
+                    ),
+                ));
+            }
+            Type::Scalar(Scalar::U32)
+        }
+        _ => return Ok(None),
     };
-    Some(ty)
+    Ok(Some(ty))
 }
 
 pub(super) fn is_derivative_builtin(callee: &str) -> bool {

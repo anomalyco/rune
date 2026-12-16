@@ -41,7 +41,7 @@ pub(super) enum LocalSlot {
     /// Mutable `OpVariable ... Function` pointer.
     Var { ptr_id: u32, ty: Type },
     /// `OpTypePointer UniformConstant` handle parameter (texture or sampler passed to helper fn).
-    HandlePtr { ptr_id: u32, ty: Type, ms: bool },
+    HandlePtr { ptr_id: u32, ty: Type, arrayed: bool, ms: bool },
 }
 
 pub(super) enum OutputSink {
@@ -73,18 +73,18 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     };
     let mut param_tys = Vec::with_capacity(f.params.len());
     let mut spv_param_tys = Vec::with_capacity(f.params.len());
-    let mut param_ms = Vec::with_capacity(f.params.len());
+    let mut param_flags = Vec::with_capacity(f.params.len());
     for p in &f.params {
         let pt = resolve_ast_type(b.module, &p.ty)?;
-        let ms = is_ast_ms_2d(b.module, &p.ty);
+        let (arrayed, ms) = (is_ast_depth_array_2d(b.module, &p.ty), is_ast_ms_2d(b.module, &p.ty));
         let spt = if is_handle_type(&pt) {
-            SpvType::Ptr(SC_UNIFORM_CONSTANT, Box::new(b.handle_spv_type(&pt, ms)?))
+            SpvType::Ptr(SC_UNIFORM_CONSTANT, Box::new(b.handle_spv_type(&pt, arrayed, ms)?))
         } else {
             b.spv_type_for(&pt, false)?
         };
         spv_param_tys.push(spt);
         param_tys.push(pt);
-        param_ms.push(ms);
+        param_flags.push((arrayed, ms));
     }
     let spv_ret = b.spv_type_for(&ret_ty, false)?;
     let ret_ty_id = b.intern_type(spv_ret.clone())?;
@@ -95,12 +95,12 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     let mut header = Vec::new();
     push_inst(&mut header, OP_FUNCTION, &[ret_ty_id, fn_id, 0, fn_ty_id]);
     let mut locals = HashMap::new();
-    for ((p, ms), (pt, spt)) in f.params.iter().zip(param_ms).zip(param_tys.into_iter().zip(spv_param_tys)) {
+    for ((p, (arrayed, ms)), (pt, spt)) in f.params.iter().zip(param_flags).zip(param_tys.into_iter().zip(spv_param_tys)) {
         let pt_id = b.intern_type(spt)?;
         let pid = b.alloc_id();
         push_inst(&mut header, OP_FUNCTION_PARAMETER, &[pt_id, pid]);
         if is_handle_type(&pt) {
-            locals.insert(p.name.clone(), LocalSlot::HandlePtr { ptr_id: pid, ty: pt, ms });
+            locals.insert(p.name.clone(), LocalSlot::HandlePtr { ptr_id: pid, ty: pt, arrayed, ms });
         } else {
             locals.insert(p.name.clone(), LocalSlot::Value(Val { id: pid, ty: pt }));
         }
@@ -222,6 +222,7 @@ pub(crate) fn emit_entry_point(
         Some(t) => resolve_ast_type(b.module, t)?,
         None => Type::Void,
     };
+    let mut writes_frag_depth = false;
     let output_sink = match &ret_ty {
         Type::Void => OutputSink::None,
         Type::Struct(sn) => {
@@ -235,19 +236,10 @@ pub(crate) fn emit_entry_point(
                 let binding = fl.binding.as_ref().ok_or_else(|| {
                     WgslError::msg(format!("output struct '{sn}.{}' missing @location/@builtin", fl.name))
                 })?;
+                if matches!(binding, FieldBinding::Builtin(n) if n == "frag_depth") { writes_frag_depth = true; }
                 let vid = emit_io_var(b, SC_OUTPUT, &fl.ty, binding, stage)?;
-                flow::decorate_io_attrs(
-                    b,
-                    vid,
-                    SC_OUTPUT,
-                    stage,
-                    &fl.ty,
-                    flow::IoDecor {
-                        interpolation: fl.interpolation,
-                        sampling: fl.sampling,
-                        invariant: fl.invariant,
-                    },
-                );
+                let decor = flow::IoDecor { interpolation: fl.interpolation, sampling: fl.sampling, invariant: fl.invariant };
+                flow::decorate_io_attrs(b, vid, SC_OUTPUT, stage, &fl.ty, decor);
                 interface_vars.push(vid);
                 fields.push(IoField { var_id: vid, ty: fl.ty.clone() });
             }
@@ -261,19 +253,10 @@ pub(crate) fn emit_entry_point(
                 .ok_or_else(|| {
                     WgslError::msg(format!("entry '{}' return missing @location/@builtin", f.name))
                 })?;
+            if matches!(&binding, FieldBinding::Builtin(n) if n == "frag_depth") { writes_frag_depth = true; }
             let vid = emit_io_var(b, SC_OUTPUT, other, &binding, stage)?;
-            flow::decorate_io_attrs(
-                b,
-                vid,
-                SC_OUTPUT,
-                stage,
-                other,
-                flow::IoDecor {
-                    interpolation: io.and_then(|i| i.interpolation),
-                    sampling: io.and_then(|i| i.sampling),
-                    invariant: io.is_some_and(|i| i.invariant),
-                },
-            );
+            let decor = flow::IoDecor { interpolation: io.and_then(|i| i.interpolation), sampling: io.and_then(|i| i.sampling), invariant: io.is_some_and(|i| i.invariant) };
+            flow::decorate_io_attrs(b, vid, SC_OUTPUT, stage, other, decor);
             interface_vars.push(vid);
             OutputSink::Single(IoField { var_id: vid, ty: other.clone() })
         }
@@ -292,6 +275,9 @@ pub(crate) fn emit_entry_point(
     match stage {
         WgslStage::Fragment => {
             push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_id, 7]); // OriginUpperLeft
+            if writes_frag_depth {
+                push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_id, 12]); // DepthReplacing
+            }
         }
         WgslStage::Compute => {
             let wg = ep_info.as_ref().map_or([1, 1, 1], |e| e.workgroup_size);
@@ -360,6 +346,17 @@ fn coerce_local_int(iv: LocalInt, hint: Option<&Type>) -> Option<LocalInt> {
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
+    pub(super) fn handle_slot_for(&self, expr: &Expr) -> Option<LocalSlot> {
+        let Expr::Ident(name) = expr else { return None };
+        if let Some(slot) = self.locals.get(name) {
+            return matches!(slot, LocalSlot::HandlePtr { .. }).then(|| slot.clone());
+        }
+        let g = self.b.globals.get(name)?;
+        (g.storage_class == SC_UNIFORM_CONSTANT && is_handle_type(&g.ty)).then(|| {
+            LocalSlot::HandlePtr { ptr_id: g.var_id, ty: g.ty.clone(), arrayed: g.arrayed, ms: g.ms }
+        })
+    }
+
     fn emit_block(&mut self, stmts: &[Stmt]) -> Result<(), WgslError> {
         for stmt in stmts {
             if self.terminated {
@@ -402,11 +399,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 } else {
                     None
                 };
-                let v = self.emit_expr(init, hint.as_ref())?;
-                let slot = if is_const {
-                    LocalSlot::Const { val: v, cval, ival }
+                let slot = if !is_const && let Some(h) = self.handle_slot_for(init) {
+                    h
                 } else {
-                    LocalSlot::Value(v)
+                    let v = self.emit_expr(init, hint.as_ref())?;
+                    if is_const { LocalSlot::Const { val: v, cval, ival } } else { LocalSlot::Value(v) }
                 };
                 self.locals.insert(name.clone(), slot);
                 Ok(())
@@ -579,8 +576,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return match slot {
                         LocalSlot::Value(v) | LocalSlot::Const { val: v, .. } => Ok(v),
                         LocalSlot::Var { ptr_id, ty } => self.load_from_ptr(ptr_id, &ty, SC_FUNCTION),
-                        LocalSlot::HandlePtr { ptr_id, ty, ms } => {
-                            let spv_ty = self.b.intern_type(self.b.handle_spv_type(&ty, ms)?)?;
+                        LocalSlot::HandlePtr { ptr_id, ty, arrayed, ms } => {
+                            let spv_ty = self.b.intern_type(self.b.handle_spv_type(&ty, arrayed, ms)?)?;
                             let id = self.b.alloc_id();
                             push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, ptr_id]);
                             Ok(Val { id, ty })
@@ -588,8 +585,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     };
                 }
                 if let Some(g) = self.b.globals.get(name).cloned() {
-                    if g.ms {
-                        let spv_ty = self.b.intern_type(self.b.handle_spv_type(&g.ty, true)?)?;
+                    if g.ms || g.arrayed {
+                        let spv_ty = self.b.intern_type(self.b.handle_spv_type(&g.ty, g.arrayed, g.ms)?)?;
                         let id = self.b.alloc_id();
                         push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, g.var_id]);
                         return Ok(Val { id, ty: g.ty });

@@ -545,14 +545,11 @@ impl<'a> HlslWriter<'a> {
         match ty {
             TypeExpr::Named(n) => {
                 if let Some(aliased) = self.module.aliases.get(n) {
-                    if matches!(
-                        aliased,
-                        Type::Texture2d(_) | Type::TextureDepth2d | Type::TextureCube(_)
-                    ) && let Some(a) = self.module.ast.aliases.iter().find(|a| a.name == *n)
+                    if matches!(aliased, Type::Texture2d(_) | Type::TextureDepth2d | Type::TextureCube(_))
+                        && let Some(a) = self.module.ast.aliases.iter().find(|a| a.name == *n)
                     {
                         let r = self.resolve_ast_type_expr(&a.ty);
-                        if !matches!(r, TypeExpr::Named(rn) if self.module.aliases.contains_key(rn))
-                        {
+                        if !matches!(r, TypeExpr::Named(rn) if self.module.aliases.contains_key(rn)) {
                             return self.hlsl_type_expr(r);
                         }
                     }
@@ -582,6 +579,7 @@ impl<'a> HlslWriter<'a> {
                     "texture_depth_2d_array" => "Texture2DArray<float>".to_owned(),
                     "texture_depth_cube" => "TextureCube<float>".to_owned(),
                     "texture_depth_cube_array" => "TextureCubeArray<float>".to_owned(),
+                    "texture_depth_multisampled_2d" => "Texture2DMS<float>".to_owned(),
                     other => parse_mat_alias(other).map_or_else(
                         || other.to_owned(),
                         |(c, r, s)| format!("{}{c}x{r}", hlsl_scalar(s)),
