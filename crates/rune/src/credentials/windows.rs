@@ -173,13 +173,13 @@ pub(super) fn delete_account_with<O: CredOps>(
 
 #[cfg(target_os = "windows")]
 mod native {
+    use rune_core::wipe::wipe_bytes;
     use rune_win32::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, GetLastError};
     use rune_win32::Win32::Security::Credentials::{
         CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_MAX_GENERIC_TARGET_NAME_LENGTH, CRED_MAX_USERNAME_LENGTH,
         CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
         CredWriteW,
     };
-    use zeroize::Zeroize;
 
     use super::{
         CredOps, MAX_CREDENTIAL_BLOB_SIZE, MAX_GENERIC_TARGET_NAME_LENGTH, MAX_USERNAME_LENGTH,
@@ -226,13 +226,15 @@ mod native {
                 return;
             }
             // SAFETY: `self.ptr` is a valid, exclusively owned `CREDENTIALW` block until `free`
-            // runs. `Zeroize::zeroize` performs volatile writes with a compiler fence so the wipe
-            // cannot be eliminated as dead before `CredFree`.
+            // runs. `rune_core::wipe::wipe_bytes` performs volatile writes with a compiler fence
+            // so the wipe cannot be eliminated as dead before `CredFree`.
             unsafe {
                 let c = &*self.ptr;
                 if !c.CredentialBlob.is_null() && c.CredentialBlobSize > 0 {
-                    std::slice::from_raw_parts_mut(c.CredentialBlob, c.CredentialBlobSize as usize)
-                        .zeroize();
+                    wipe_bytes(std::slice::from_raw_parts_mut(
+                        c.CredentialBlob,
+                        c.CredentialBlobSize as usize,
+                    ));
                 }
                 (self.free)(self.ptr);
             }
