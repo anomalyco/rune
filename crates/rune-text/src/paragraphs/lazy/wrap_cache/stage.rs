@@ -41,7 +41,7 @@ impl GroupTag {
     #[inline] pub(super) const fn raw(self) -> u64 { self.0 }
 
     #[inline]
-    pub(super) fn slice<'a>(self, words: &'a [u16]) -> &'a [u16] {
+    pub(super) fn slice(self, words: &[u16]) -> &[u16] {
         if self.0 == 0 || self.0 == u64::MAX { &[] } else { &words[self.0 as u32 as usize..(self.0 as u32 as usize) + (self.0 >> 32) as usize] }
     }
 }
@@ -195,7 +195,7 @@ impl SlabStage {
     }
 
     fn release_before(&mut self, row_idx: usize) {
-        let end = (row_idx / CHUNK_ROWS).min(self.slabs.len());
+        let end = if row_idx >= self.len { self.slabs.len() } else { (row_idx / CHUNK_ROWS).min(self.slabs.len()) };
         while self.released_up_to < end { let ci = self.released_up_to; self.drop_slab(ci); self.released_up_to += 1; }
     }
 
@@ -261,9 +261,52 @@ impl SlabStage {
         self.len = ms * CHUNK_ROWS + mt;
     }
 
-    fn normalize(&mut self) {
+    #[inline] fn row_at(&self, idx: usize) -> FixedWrapRow { self.slab_at(idx / CHUNK_ROWS).rows[idx % CHUNK_ROWS] }
+
+    #[inline] fn get_row_keep(&self, idx: usize) -> (FixedWrapRow, bool) { let (s, ri) = (self.slab_at(idx / CHUNK_ROWS), idx % CHUNK_ROWS); (s.rows[ri], s.is_keep(ri)) }
+    #[inline] fn set_row_keep(&mut self, idx: usize, (row, keep): (FixedWrapRow, bool)) {
+        let (s, ri) = (self.slabs[idx / CHUNK_ROWS].as_deref_mut().expect("staged slab live"), idx % CHUNK_ROWS);
+        s.rows[ri] = row;
+        if keep { s.keep_mask |= 1u16 << ri; } else { s.keep_mask &= !(1u16 << ri); }
+    }
+
+    pub(super) fn strip_words_to_fit(&mut self, limit: usize) {
         self.flush_tail();
-        if self.len <= 1 { return; }
+        if self.allocated_bytes() > limit && self.slabs.capacity() > self.slabs.len() { self.slabs.shrink_to_fit(); }
+        for ci in (0..self.slabs.len()).rev() { if self.allocated_bytes() <= limit { break; } self.strip_slab_words(ci); }
+        if self.has_groups && !self.slabs.iter().flatten().any(|s| !s.words.is_empty()) { self.has_groups = false; }
+    }
+
+    pub(super) fn trim_to_bytes(&mut self, limit: usize) {
+        self.strip_words_to_fit(limit);
+        while self.allocated_bytes() > limit && let Some(slab) = self.slabs.pop() {
+            if let Some(s) = slab {
+                let wl = s.words.len();
+                self.live_slabs = self.live_slabs.saturating_sub(slab_heap_bytes(wl));
+                self.charged_slabs = self.charged_slabs.saturating_sub(slab_charge_bytes(wl));
+                self.len = self.len.saturating_sub(s.len as usize);
+            }
+        }
+        if self.allocated_bytes() > limit && self.slabs.capacity() > self.slabs.len() { self.slabs.shrink_to_fit(); }
+    }
+
+    fn sort_and_dedup_in_place(&mut self) {
+        let len = self.len;
+        merge_sort_in_place(self, 0, len);
+        let mut w = 0usize;
+        for r in 0..len {
+            let (row, keep) = self.get_row_keep(r);
+            if r + 1 < len && row.raw_start == self.row_at(r + 1).raw_start { continue; }
+            while w > 0 && self.row_at(w - 1).end_u32() > row.raw_start { w -= 1; }
+            if w != r { self.set_row_keep(w, (row, keep)); }
+            w += 1;
+        }
+        self.truncate(w);
+    }
+
+    fn normalize(&mut self, budget: usize, fixed_live: usize) -> bool {
+        self.flush_tail();
+        if self.len <= 1 { return false; }
         let (mut prev_end, mut clean) = (0u32, true);
         'chk: for s in self.slabs.iter().flatten() {
             for &r in &s.rows[..s.len as usize] {
@@ -271,40 +314,115 @@ impl SlabStage {
                 prev_end = r.end_u32();
             }
         }
-        if clean { return; }
-        let (mut flat_rows, mut groups) = (Vec::with_capacity(self.len), GroupStage::new());
-        groups.tags.reserve_exact(self.len);
-        for ci in 0..self.slabs.len() {
-            let s = self.take_slab(ci);
-            for ri in 0..s.len as usize {
-                flat_rows.push(s.rows[ri]);
-                let t = if s.is_keep(ri) { GroupTag::KEEP } else {
-                    let w = s.row_words(ri);
-                    if w.is_empty() { GroupTag::NONE } else {
-                        let st = groups.words.len();
-                        groups.words.extend_from_slice(w);
-                        GroupTag::from_range(st, w.len()).unwrap_or(GroupTag::NONE)
-                    }
-                };
-                groups.tags.push(t);
+        if clean { return false; }
+        let m = self.slabs.len();
+        let mut any_words = self.has_groups && self.slabs.iter().flatten().any(|s| !s.words.is_empty());
+        type WordEntry = ([u16; CHUNK_ROWS + 1], Box<[u16]>);
+        let aux_bytes = self.len.saturating_mul(size_of::<u32>()).saturating_add(m.saturating_mul(size_of::<WordEntry>() + 1));
+        if any_words && self.allocated_bytes().saturating_add(aux_bytes) > budget && self.slabs.capacity() > m {
+            self.slabs.shrink_to_fit();
+        }
+        while any_words && self.allocated_bytes().saturating_add(aux_bytes) > budget {
+            if !(0..m).rev().any(|ci| self.strip_slab_words(ci)) { any_words = false; }
+        }
+        if !any_words || self.len > (u32::MAX >> 1) as usize || self.allocated_bytes().saturating_add(aux_bytes) > budget {
+            if any_words { for ci in 0..m { self.strip_slab_words(ci); } }
+            self.has_groups = false;
+            self.sort_and_dedup_in_place();
+            return true;
+        }
+        let (mut order, mut old_words, mut rem) = (Vec::<u32>::new(), Vec::<WordEntry>::new(), Vec::<u8>::new());
+        order.reserve_exact(self.len); order.extend(0..self.len as u32);
+        old_words.reserve_exact(m); rem.reserve_exact(m);
+        let mut old_words_heap = 0usize;
+        for ci in 0..m {
+            let s = self.slabs[ci].as_deref_mut().expect("staged slab live");
+            let (wl, words, offs) = (s.words.len(), std::mem::take(&mut s.words), std::mem::replace(&mut s.offs, [0u16; CHUNK_ROWS + 1]));
+            if wl > 0 {
+                self.live_slabs = self.live_slabs.saturating_sub(slab_heap_bytes(wl) - slab_heap_bytes(0));
+                self.charged_slabs = self.charged_slabs.saturating_sub(slab_charge_bytes(wl) - slab_charge_bytes(0));
+                old_words_heap = old_words_heap.saturating_add(wl.saturating_mul(size_of::<u16>()));
+            }
+            old_words.push((offs, words)); rem.push(0u8);
+        }
+        let aux_cap = order.capacity().saturating_mul(size_of::<u32>())
+            .saturating_add(old_words.capacity().saturating_mul(size_of::<WordEntry>())).saturating_add(rem.capacity());
+        note_merge_peak(fixed_live.saturating_add(self.allocated_bytes()).saturating_add(aux_cap).saturating_add(old_words_heap));
+        order.sort_unstable_by_key(|&i| (self.row_at(i as usize).raw_start, i));
+        let mut w = 0usize;
+        for r in 0..order.len() {
+            let row = self.row_at(order[r] as usize);
+            if r + 1 < order.len() && row.raw_start == self.row_at(order[r + 1] as usize).raw_start { continue; }
+            while w > 0 && self.row_at(order[w - 1] as usize).end_u32() > row.raw_start { w -= 1; }
+            order.swap(w, r); w += 1;
+        }
+        const VISITED: u32 = 1 << 31;
+        for start in 0..order.len() {
+            if order[start] & VISITED != 0 { continue; }
+            let (mut cur, mut src) = (start, order[start] as usize);
+            if src == cur { order[cur] |= VISITED; continue; }
+            let saved = self.get_row_keep(cur);
+            loop {
+                order[cur] |= VISITED;
+                if src == start { self.set_row_keep(cur, saved); break; }
+                let v = self.get_row_keep(src); self.set_row_keep(cur, v);
+                cur = src; src = (order[cur] & !VISITED) as usize;
             }
         }
-        normalize_rows_with_tags(&mut flat_rows, &mut groups.tags);
-        (self.len, self.released_up_to, self.has_groups) = (0, 0, false);
-        self.slabs.clear();
-        for (i, r) in flat_rows.into_iter().enumerate() {
-            let t = groups.tag(i);
-            let ws = if t.is_keep() || t.is_none() { None } else { Some(t.slice(&groups.words)) };
-            self.push(r, ws, t.is_keep(), usize::MAX);
+        let clear_entry = |e: &mut WordEntry, heap: &mut usize| if !e.1.is_empty() {
+            *heap = heap.saturating_sub(e.1.len().saturating_mul(size_of::<u16>()));
+            *e = ([0u16; CHUNK_ROWS + 1], Box::default());
+        };
+        self.truncate(w);
+        for &enc in &order[..w] { rem[((enc & !VISITED) as usize) / CHUNK_ROWS] += 1; }
+        for (ci, &cnt) in rem.iter().enumerate() { if cnt == 0 { clear_entry(&mut old_words[ci], &mut old_words_heap); } }
+        self.has_groups = false;
+        let mut tail_k = w;
+        for dst_ci in 0..self.slabs.len() {
+            let (base, fixed) = (dst_ci * CHUNK_ROWS, self.allocated_bytes().saturating_add(aux_cap));
+            let (n, mut new_offs, mut new_words) = ((w - base).min(CHUNK_ROWS), [0u16; CHUNK_ROWS + 1], Vec::<u16>::new());
+            for ri in 0..n {
+                let (k, src) = (base + ri, (order[base + ri] & !VISITED) as usize);
+                let (src_ci, src_ri) = (src / CHUNK_ROWS, src % CHUNK_ROWS);
+                let (s_lo, s_hi) = (usize::from(old_words[src_ci].0[src_ri]), usize::from(old_words[src_ci].0[src_ri + 1]));
+                if s_hi > s_lo {
+                    let need = new_words.len().saturating_add(s_hi - s_lo);
+                    while tail_k > k + 1 && fixed.saturating_add(old_words_heap).saturating_add(need.max(new_words.capacity()).saturating_mul(size_of::<u16>())) > budget {
+                        tail_k -= 1;
+                        let t_ci = ((order[tail_k] & !VISITED) as usize) / CHUNK_ROWS;
+                        if t_ci != src_ci { clear_entry(&mut old_words[t_ci], &mut old_words_heap); }
+                    }
+                    let avail = budget.saturating_sub(fixed).saturating_sub(old_words_heap);
+                    if let Some(cap) = grow_cap_bounded(new_words.capacity(), need, 16, size_of::<u16>(), avail) {
+                        reserve_to(&mut new_words, cap);
+                        new_words.extend_from_slice(&old_words[src_ci].1[s_lo..s_hi]);
+                        note_merge_peak(fixed_live.saturating_add(fixed).saturating_add(old_words_heap).saturating_add(new_words.capacity().saturating_mul(size_of::<u16>())));
+                    }
+                }
+                new_offs[ri + 1] = new_words.len() as u16;
+                rem[src_ci] -= 1;
+                if rem[src_ci] == 0 { clear_entry(&mut old_words[src_ci], &mut old_words_heap); }
+            }
+            if !new_words.is_empty() {
+                let end = new_words.len() as u16;
+                for slot in &mut new_offs[n + 1..] { *slot = end; }
+                let boxed = new_words.into_boxed_slice();
+                let wl = boxed.len();
+                let s = self.slabs[dst_ci].as_deref_mut().expect("staged slab live");
+                (s.offs, s.words) = (new_offs, boxed);
+                self.live_slabs = self.live_slabs.saturating_add(slab_heap_bytes(wl) - slab_heap_bytes(0));
+                self.charged_slabs = self.charged_slabs.saturating_add(slab_charge_bytes(wl) - slab_charge_bytes(0));
+                self.has_groups = true;
+            }
         }
-        self.flush_tail();
+        true
     }
 }
 
 /// Drains a flushed [`SlabStage`] into `(Vec<FixedWrapRow>, FlatGroups)` while keeping transient
 /// `staging + built <= row_budget` (stripping tail slab words before allocating `flat` if needed).
-pub(super) fn from_slabs_to_flat(mut sb: Box<SlabStage>, max_rows: usize, row_budget: usize, rc_box: usize) -> (Vec<FixedWrapRow>, FlatGroups) {
-    let keep = sb.len.min(max_rows);
+pub(super) fn from_slabs_to_flat(mut sb: SlabStage, max_rows: usize, row_budget: usize, rc_box: usize) -> (Vec<FixedWrapRow>, FlatGroups) {
+    let mut keep = sb.len.min(max_rows);
     if keep == 0 { return (Vec::new(), FlatGroups::empty()); }
     sb.truncate(keep);
     let flat_bytes = keep.saturating_mul(size_of::<FixedWrapRow>());
@@ -313,6 +431,12 @@ pub(super) fn from_slabs_to_flat(mut sb: Box<SlabStage>, max_rows: usize, row_bu
         sb.strip_slab_words(ci);
     }
     if flat_bytes.saturating_add(sb.allocated_bytes()) > row_budget && sb.slabs.capacity() > sb.slabs.len() { sb.slabs.shrink_to_fit(); }
+    while keep > 0 && keep.saturating_mul(size_of::<FixedWrapRow>()).saturating_add(sb.allocated_bytes()) > row_budget {
+        keep = keep.saturating_sub(CHUNK_ROWS);
+        sb.truncate(keep);
+        if sb.slabs.capacity() > sb.slabs.len() { sb.slabs.shrink_to_fit(); }
+    }
+    if keep == 0 { return (Vec::new(), FlatGroups::empty()); }
     let mut flat = Vec::new();
     flat.reserve_exact(keep);
     let rb = flat.capacity().saturating_mul(size_of::<FixedWrapRow>());
@@ -421,21 +545,57 @@ impl StagedRows {
         }
     }
 
-    pub(super) fn normalize(&mut self) {
+    pub(super) fn strip_words_to_fit(&mut self, limit: usize) {
+        if self.allocated_bytes() <= limit { return; }
         match self {
-            Self::Flat(rows, groups) => if rows.len() > 1 {
-                if !groups.tags.is_empty() { normalize_rows_with_tags(rows, &mut groups.tags); return; }
-                if !rows.is_sorted_by_key(|r| r.raw_start) { rows.sort_by_key(|r| r.raw_start); }
-                let mut w = 0usize;
-                for r in 0..rows.len() {
-                    if r + 1 < rows.len() && rows[r].raw_start == rows[r + 1].raw_start { continue; }
-                    while w > 0 && rows[w - 1].end_u32() > rows[r].raw_start { w -= 1; }
-                    rows[w] = rows[r];
-                    w += 1;
+            Self::Flat(r, g) => {
+                if g.words.capacity() > 0 { g.words = Vec::new(); }
+                for t in &mut g.tags { if !t.is_keep() { *t = GroupTag::NONE; } }
+                if g.tags.iter().all(|t| t.is_none()) { g.tags = Vec::new(); }
+                if r.capacity() > r.len() && r.capacity().saturating_mul(size_of::<FixedWrapRow>()).saturating_add(g.allocated_bytes()) > limit { r.shrink_to_fit(); }
+                if g.tags.capacity() > g.tags.len() && r.capacity().saturating_mul(size_of::<FixedWrapRow>()).saturating_add(g.allocated_bytes()) > limit { g.tags.shrink_to_fit(); }
+            }
+            Self::Slabs(s) => s.strip_words_to_fit(limit),
+        }
+    }
+
+    pub(super) fn trim_to_bytes(&mut self, limit: usize) {
+        self.strip_words_to_fit(limit);
+        if self.allocated_bytes() <= limit { return; }
+        let drop_slabs = match self {
+            Self::Flat(r, g) => {
+                let keep_tags = !g.tags.is_empty();
+                let stride = size_of::<FixedWrapRow>() + if keep_tags { size_of::<GroupTag>() } else { 0 };
+                let max_n = limit / stride;
+                if max_n == 0 {
+                    *r = Vec::new();
+                    *g = GroupStage::new();
+                } else {
+                    if r.len() > max_n {
+                        r.truncate(max_n);
+                        if keep_tags { g.tags.truncate(max_n); }
+                    }
+                    if r.capacity() > r.len() { r.shrink_to_fit(); }
+                    if g.tags.capacity() > g.tags.len() { g.tags.shrink_to_fit(); }
                 }
-                rows.truncate(w);
-            },
-            Self::Slabs(s) => s.normalize(),
+                false
+            }
+            Self::Slabs(s) => {
+                s.trim_to_bytes(limit);
+                s.len == 0 || s.allocated_bytes() > limit
+            }
+        };
+        if drop_slabs { *self = Self::empty(); }
+    }
+
+    pub(super) fn normalize(&mut self, budget: usize, fixed_live: usize) {
+        let dirty = match self {
+            Self::Flat(rows, groups) => normalize_flat_in_place(rows, &mut groups.tags),
+            Self::Slabs(s) => s.normalize(budget, fixed_live),
+        };
+        if dirty {
+            if self.allocated_bytes() > budget { self.trim_to_bytes(budget); }
+            note_merge_peak(fixed_live.saturating_add(self.allocated_bytes()));
         }
     }
 
@@ -519,24 +679,93 @@ fn push_staged_row(
     }
 }
 
-/// Stable-sorts and overlap-deduplicates `(rows, tags)` in lockstep when `tags` is active.
-fn normalize_rows_with_tags(rows: &mut Vec<FixedWrapRow>, tags: &mut Vec<GroupTag>) {
-    if rows.len() <= 1 { return; }
+trait SortableRows {
+    fn key(&self, i: usize) -> u32;
+    fn swap_at(&mut self, i: usize, j: usize);
+}
+
+fn reverse_range<S: SortableRows + ?Sized>(s: &mut S, mut lo: usize, mut hi: usize) {
+    while lo + 1 < hi { hi -= 1; s.swap_at(lo, hi); lo += 1; }
+}
+
+fn merge_in_place<S: SortableRows + ?Sized>(s: &mut S, lo: usize, mid: usize, hi: usize) {
+    if lo >= mid || mid >= hi || s.key(mid - 1) <= s.key(mid) { return; }
+    if mid - lo == 1 && hi - mid == 1 { s.swap_at(lo, mid); return; }
+    let (fc, sc) = if mid - lo >= hi - mid {
+        let (fc, mut l, mut r) = (lo + (mid - lo) / 2, mid, hi);
+        let key = s.key(fc);
+        while l < r { let m = l + (r - l) / 2; if s.key(m) < key { l = m + 1; } else { r = m; } }
+        (fc, l)
+    } else {
+        let (sc, mut l, mut r) = (mid + (hi - mid) / 2, lo, mid);
+        let key = s.key(sc);
+        while l < r { let m = l + (r - l) / 2; if s.key(m) <= key { l = m + 1; } else { r = m; } }
+        (l, sc)
+    };
+    let new_mid = fc + (sc - mid);
+    if fc < mid && mid < sc {
+        reverse_range(s, fc, mid);
+        reverse_range(s, mid, sc);
+        reverse_range(s, fc, sc);
+    }
+    merge_in_place(s, lo, fc, new_mid);
+    merge_in_place(s, new_mid, sc, hi);
+}
+
+fn merge_sort_in_place<S: SortableRows + ?Sized>(s: &mut S, lo: usize, hi: usize) {
+    if hi - lo <= 1 { return; }
+    let mid = lo + (hi - lo) / 2;
+    merge_sort_in_place(s, lo, mid);
+    merge_sort_in_place(s, mid, hi);
+    merge_in_place(s, lo, mid, hi);
+}
+
+impl SortableRows for SlabStage {
+    #[inline] fn key(&self, i: usize) -> u32 { self.row_at(i).raw_start }
+    #[inline]
+    fn swap_at(&mut self, i: usize, j: usize) {
+        if i == j { return; }
+        let (a, b) = (self.get_row_keep(i), self.get_row_keep(j));
+        self.set_row_keep(i, b);
+        self.set_row_keep(j, a);
+    }
+}
+
+struct RowsWithTags<'a>(&'a mut [FixedWrapRow], &'a mut [GroupTag]);
+impl SortableRows for RowsWithTags<'_> {
+    #[inline] fn key(&self, i: usize) -> u32 { self.0[i].raw_start }
+    #[inline]
+    fn swap_at(&mut self, i: usize, j: usize) {
+        self.0.swap(i, j);
+        if !self.1.is_empty() { self.1.swap(i, j); }
+    }
+}
+
+/// Stable-sorts and overlap-deduplicates `rows` (and parallel `tags` if non-empty) in place with
+/// zero heap allocation, returning `true` when reordering or deduplication ran.
+fn normalize_flat_in_place(rows: &mut Vec<FixedWrapRow>, tags: &mut Vec<GroupTag>) -> bool {
+    if rows.len() <= 1 { return false; }
+    let (mut prev_end, mut clean) = (0u32, true);
+    for &r in rows.iter() {
+        if r.raw_start < prev_end { clean = false; break; }
+        prev_end = r.end_u32();
+    }
+    if clean { return false; }
+    let has_tags = !tags.is_empty();
     if !rows.is_sorted_by_key(|r| r.raw_start) {
-        let mut order: Vec<usize> = (0..rows.len()).collect();
-        order.sort_by_key(|&i| rows[i].raw_start);
-        let (mut nr, mut nt) = (Vec::with_capacity(order.len()), Vec::with_capacity(order.len()));
-        for i in order { nr.push(rows[i]); nt.push(tags[i]); }
-        (*rows, *tags) = (nr, nt);
+        let n = rows.len();
+        let mut pair = RowsWithTags(rows.as_mut_slice(), tags.as_mut_slice());
+        merge_sort_in_place(&mut pair, 0, n);
     }
     let mut w = 0usize;
     for r in 0..rows.len() {
         if r + 1 < rows.len() && rows[r].raw_start == rows[r + 1].raw_start { continue; }
         while w > 0 && rows[w - 1].end_u32() > rows[r].raw_start { w -= 1; }
         rows[w] = rows[r];
-        tags[w] = tags[r];
+        if has_tags { tags[w] = tags[r]; }
         w += 1;
     }
     rows.truncate(w);
-    tags.truncate(w);
+    if has_tags { tags.truncate(w); }
+    true
 }

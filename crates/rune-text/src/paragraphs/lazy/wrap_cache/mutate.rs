@@ -201,7 +201,7 @@ impl FixedWrapCache {
         if staged.is_empty() {
             return;
         }
-        staged.normalize();
+        staged.normalize(max_bytes, self.heap_bytes());
         let (staged_rows, mut staged_runs) = staged.into_parts();
         let budget = payload_budget(max_bytes);
         if !staged_runs.is_empty() {
@@ -467,7 +467,7 @@ fn update_cache_in_place(
     let cap = staged.max_bytes.min(FIXED_WRAP_CACHE_MAX_BYTES);
     if let Some((at, t_old, t_new)) = edit {
         if !staged.is_empty() {
-            staged.normalize();
+            staged.normalize(cap, cache.heap_bytes());
         }
         if !staged.is_empty() && staged.all_inside(at, t_new) {
             let (rows, runs) = staged.into_parts();

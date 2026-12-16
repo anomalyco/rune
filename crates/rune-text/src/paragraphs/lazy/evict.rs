@@ -336,7 +336,7 @@ fn compact_region(
         }
     }
 
-    if let Some(g) = open.take() { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut().map(|e| &mut *e.stage)); }
+    if let Some(g) = open.take() { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.map(|e| &mut *e.stage)); }
     let Some(fc) = first_changed else { return scan_end };
     let (old_len, added) = (paragraphs.len(), staged.len());
     debug_assert_eq!(evicted_flags.len(), scan_end - fc);

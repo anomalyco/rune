@@ -11,6 +11,7 @@ use crate::layout::cache::CacheLease;
 use super::super::{Lazy, ParagraphLayout};
 use super::{AsciiLine, FixedWrapCfg, FixedWrapMetrics};
 
+mod builder;
 mod groups;
 #[cfg(test)]
 mod groups_tests;
@@ -30,7 +31,7 @@ pub(in crate::paragraphs) use rebreak::{
     take_wrap_cache_run_digest_hits, take_wrap_cache_run_rehashes,
 };
 #[cfg(test)]
-pub(super) use stage::take_wrap_cache_merge_peak_bytes;
+use stage::take_wrap_cache_merge_peak_bytes;
 
 /// Maximum source-line byte length stored in a packed [`FixedWrapRow`] (`14` bits).
 pub(in crate::paragraphs) const FIXED_WRAP_ROW_MAX_BYTES: usize = (1 << 14) - 1;
@@ -269,8 +270,9 @@ impl WrapStage {
         self.staged.allocated_bytes().saturating_add(self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>()))
     }
 
-    fn normalize(&mut self) {
-        self.staged.normalize();
+    fn normalize(&mut self, max_bytes: usize, cache_live: usize) {
+        let fixed_live = cache_live.saturating_add(self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>()));
+        self.staged.normalize(max_bytes.saturating_sub(fixed_live), fixed_live);
         if self.runs.len() > 1 {
             if !self.runs.is_sorted_by_key(|d| d.raw_start) { self.runs.sort_by_key(|d| d.raw_start); }
             let mut w = 0usize;

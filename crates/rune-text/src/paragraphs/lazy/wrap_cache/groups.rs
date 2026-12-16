@@ -13,7 +13,7 @@ use super::super::fixed_wrap::{PROP_WRAP_MAX_BYTES, is_soft_wrap_before};
 use super::super::{AsciiLine, FixedWrapCfg, FixedWrapMetrics, advance_waiting_y};
 use super::rows::CHUNK_ROWS;
 use super::stage::{GroupStage, GroupTag};
-use super::{FIXED_WRAP_ROW_MAX_BYTES, FixedWrapRow};
+use super::FIXED_WRAP_ROW_MAX_BYTES;
 
 /// Minimum source-row byte length eligible for compact break-group width caching.
 pub(crate) const GROUP_MIN_BYTES: usize = 48;
