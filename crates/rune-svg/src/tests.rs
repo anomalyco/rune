@@ -945,14 +945,14 @@ fn gradient_stops_share_arc_across_shapes_and_deduplicate_estimated_bytes() {
     let one = compile_svg(one_svg.as_bytes(), &SvgOptions::default()).expect("single gradient rect compiles");
     let many = compile_svg(many_svg.as_bytes(), &SvgOptions::default()).expect("shared gradient rects compile");
 
-    let stops_of = |cmd: &DrawCmd| -> &Arc<[GradientStop]> {
+    fn stops_of(cmd: &DrawCmd) -> &Arc<[GradientStop]> {
         let DrawCmd::DrawPath { fill: Some(f), .. } = cmd else { panic!("expected filled DrawPath") };
         match &f.paint {
             Paint::Gradient(GradientDef::Linear(g)) => &g.stops,
             Paint::Gradient(GradientDef::Radial(g)) => &g.stops,
             _ => panic!("expected gradient paint"),
         }
-    };
+    }
     let first_stops = stops_of(&many.cmds[0]);
     assert_eq!(first_stops.len(), STOP_COUNT);
     for cmd in &many.cmds[1..16] {
@@ -973,4 +973,23 @@ fn gradient_stops_share_arc_across_shapes_and_deduplicate_estimated_bytes() {
         extra_bytes < stops_bytes * 4,
         "shared stops must be deduplicated in estimated_bytes (extra={extra_bytes}, stops_bytes={stops_bytes})",
     );
+}
+
+#[test]
+fn to_canvas_ops_caps_cumulative_expanded_gradient_stops() {
+    fn plan(body: &str) -> crate::IconPlan {
+        compile_icon_plan(body, [0.0, 0.0, 16.0, 16.0], 16, [0, 0, 0, 255], 1.0).expect("compile icon")
+    }
+    const STOPS: usize = 256;
+    const PAIRS: usize = crate::compile::canvas::MAX_EXPORT_GRADIENT_STOPS / (STOPS * 2);
+    assert_eq!(PAIRS * STOPS * 2, crate::compile::canvas::MAX_EXPORT_GRADIENT_STOPS);
+    let stops = r##"<stop offset="0" stop-color="#112233"/>"##.repeat(STOPS);
+    let header = format!(r##"<defs><linearGradient id="l">{stops}</linearGradient><radialGradient id="r" href="#l"/></defs>"##);
+    let pair = r##"<rect width="4" height="4" fill="url(#l)" stroke="url(#r)" stroke-width="1"/>"##;
+    let at_cap = format!("{header}{}", pair.repeat(PAIRS));
+    assert_eq!(plan(&at_cap).to_canvas_ops().expect("exact cap exports").ops.len(), PAIRS);
+    let over_fill = format!(r##"{at_cap}<rect width="4" height="4" fill="url(#l)"/>"##);
+    let over_stroke = format!(r##"{at_cap}<rect width="4" height="4" fill="none" stroke="url(#r)" stroke-width="1"/>"##);
+    assert!(plan(&over_fill).to_canvas_ops().is_none(), "fill overflow must return None");
+    assert!(plan(&over_stroke).to_canvas_ops().is_none(), "stroke overflow must return None");
 }

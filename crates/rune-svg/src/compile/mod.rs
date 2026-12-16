@@ -669,6 +669,9 @@ impl IconPlan {
     }
 
     /// Exports this icon plan as flat Canvas 2D draw operations for browser `Path2D` rendering.
+    ///
+    /// Returns `None` when the icon produces no visible draw ops, uses an unsupported feature, or
+    /// exceeds the cumulative expanded gradient-stop export cap.
     pub fn to_canvas_ops(&self) -> Option<canvas::CanvasIconPlan> {
         canvas::build_canvas_icon_plan(self)
     }
