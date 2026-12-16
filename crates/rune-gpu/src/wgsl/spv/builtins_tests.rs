@@ -5,15 +5,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::calls::{GLSL_ATAN2, GLSL_F_SIGN, GLSL_S_SIGN};
+use super::calls::{GLSL_ATAN2, GLSL_F_SIGN, GLSL_ROUND_EVEN, GLSL_S_SIGN, GLSL_SMOOTH_STEP};
 use super::matrix::OP_CONSTANT_NULL;
 use super::{
-    DEC_ARRAY_STRIDE, DEC_OFFSET, OP_ACCESS_CHAIN, OP_COMPOSITE_CONSTRUCT, OP_CONSTANT,
-    OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_DECORATE, OP_EXT_INST, OP_F_UNORD_NOT_EQUAL,
-    OP_FUNCTION, OP_FUNCTION_END, OP_I_NOT_EQUAL, OP_LOAD, OP_MEMBER_DECORATE, OP_RETURN,
-    OP_RETURN_VALUE, OP_SELECT, OP_STORE, OP_SWITCH, OP_TYPE_FLOAT, OP_TYPE_INT, OP_TYPE_POINTER,
-    OP_TYPE_RUNTIME_ARRAY, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, SC_FUNCTION,
-    SC_STORAGE_BUFFER, SPIRV_MAGIC, SPIRV_VERSION_1_3, SpvOptions,
+    DEC_ARRAY_STRIDE, DEC_OFFSET, OP_ACCESS_CHAIN, OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT,
+    OP_COMPOSITE_EXTRACT, OP_CONSTANT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_DECORATE,
+    OP_EXT_INST, OP_F_UNORD_NOT_EQUAL, OP_FUNCTION, OP_FUNCTION_END, OP_IMAGE_FETCH,
+    OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+    OP_I_NOT_EQUAL, OP_LOAD, OP_MEMBER_DECORATE, OP_RETURN, OP_RETURN_VALUE, OP_SELECT, OP_STORE,
+    OP_SWITCH, OP_TYPE_FLOAT, OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_RUNTIME_ARRAY,
+    OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, OP_VECTOR_SHUFFLE, SC_FUNCTION, SC_STORAGE_BUFFER,
+    SPIRV_MAGIC, SPIRV_VERSION_1_3, SpvOptions,
 };
 use crate::wgsl::tests::{verify_hlsl_with_fxc, verify_msl_with_xcrun, verify_spirv_with_spirv_val};
 use crate::wgsl::{
@@ -43,6 +45,7 @@ struct SpvInspection {
     loaded_member_index: HashMap<u32, u32>,
     /// All SPIR-V opcodes emitted in the module.
     opcodes: Vec<u16>,
+    types: HashMap<u32, DecodedType>,
 }
 
 fn inspect_spv(words: &[u32]) -> SpvInspection {
@@ -112,7 +115,7 @@ fn inspect_spv(words: &[u32]) -> SpvInspection {
         idx += wc;
     }
 
-    SpvInspection { ext_insts, loaded_member_index, opcodes }
+    SpvInspection { ext_insts, loaded_member_index, opcodes, types }
 }
 
 const ATAN2_SHADER: &str = r#"
@@ -886,4 +889,84 @@ fn cs_main() {
             "{label}: mismatched switch selector signedness must fail SPIR-V emission"
         );
     }
+}
+#[test]
+fn round_and_smoothstep_emit_round_even_and_smooth_step() {
+    assert_eq!(GLSL_ROUND_EVEN, 2);
+    assert_eq!(GLSL_SMOOTH_STEP, 49);
+    let src = r#"
+struct MathIn {
+    x: f32, lo: f32, hi: f32, _p0: f32,
+    v3: vec3<f32>, _p1: f32, v3a: vec3<f32>, _p2: f32, v3b: vec3<f32>, _p3: f32,
+    v4: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: MathIn;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@compute @workgroup_size(1)
+fn cs_main() {
+    let rs: f32 = round(u.x);
+    let rv: vec4<f32> = round(u.v4);
+    let ss: f32 = smoothstep(u.lo, u.hi, u.x);
+    let sv: vec3<f32> = smoothstep(u.v3a, u.v3b, u.v3);
+    let sm: vec3<f32> = smoothstep(0.0, 1.0, u.v3);
+    out[0u] = rs + rv.w + ss + sv.z + sm.x;
+}"#;
+    let spv = compile_to_spv(src, &SpvOptions::default()).expect("round/smoothstep compile");
+    let info = inspect_spv(&spv);
+    assert!(!info.ext_insts.iter().any(|e| e.ext_set == 1 && e.opcode == 1), "must not emit Round (1)");
+    let rounds: Vec<_> = info.ext_insts.iter().filter(|e| e.ext_set == 1 && e.opcode == GLSL_ROUND_EVEN).map(|e| e.result_ty).collect();
+    let smooths: Vec<_> = info.ext_insts.iter().filter(|e| e.ext_set == 1 && e.opcode == GLSL_SMOOTH_STEP).map(|e| e.result_ty).collect();
+    assert_eq!(rounds, vec![Some(DecodedType::F32), Some(DecodedType::VecF32(4))]);
+    assert_eq!(smooths, vec![Some(DecodedType::F32), Some(DecodedType::VecF32(3)), Some(DecodedType::VecF32(3))]);
+    verify_spirv_with_spirv_val("round_and_smoothstep", &spv);
+}
+
+#[test]
+fn texture_2d_array_sample_load_dims_and_layers_pass_spirv_val() {
+    let src = r#"
+@group(0) @binding(0) var ta_f: texture_2d_array<f32>;
+@group(0) @binding(1) var ta_u: texture_2d_array<u32>;
+@group(0) @binding(2) var ta_i: texture_2d_array<i32>;
+@group(0) @binding(3) var smp: sampler;
+fn helper_layers(t: texture_2d_array<u32>) -> u32 { return textureNumLayers(t); }
+@fragment
+fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let c = vec2<i32>(1, 2);
+    let s0: vec4<f32> = textureSample(ta_f, smp, uv, 1);
+    let s1: vec4<f32> = textureSample(ta_f, smp, uv, 1u, vec2<i32>(1, -1));
+    let l0: vec4<f32> = textureSampleLevel(ta_f, smp, uv, 0, 1.0);
+    let l1: vec4<f32> = textureSampleLevel(ta_f, smp, uv, 2, 0.5, vec2<i32>(-1, 0));
+    let lf: vec4<f32> = textureLoad(ta_f, c, 0, 0);
+    let lu: vec4<u32> = textureLoad(ta_u, c, 1u, 0);
+    let li: vec4<i32> = textureLoad(ta_i, c, 2, 0);
+    let d0: vec2<u32> = textureDimensions(ta_f);
+    let d1: vec2<u32> = textureDimensions(ta_i, 1);
+    let n: u32 = textureNumLayers(ta_f) + helper_layers(ta_u);
+    return s0 + s1 + l0 + l1 + lf + vec4<f32>(f32(lu.x), f32(li.x), f32(d0.x + d1.y), f32(n));
+}"#;
+    let spv = compile_to_spv(src, &SpvOptions::default()).expect("texture_2d_array compile");
+    let info = inspect_spv(&spv);
+    let (mut has_iq, mut arr_elems, mut imp, mut exp, mut fetches) = (false, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut size_ids, mut shuffles, mut extracts) = (HashSet::new(), 0usize, 0usize);
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_CAPABILITY if inst.get(1) == Some(&50) => has_iq = true,
+        OP_TYPE_IMAGE if matches!(inst.get(3..9), Some([1, 0, 1, 0, 1, 0])) => arr_elems.push(info.types.get(&inst[2]).copied()),
+        OP_IMAGE_SAMPLE_IMPLICIT_LOD => imp.push(inst.get(5).copied()),
+        OP_IMAGE_SAMPLE_EXPLICIT_LOD => exp.push(inst.get(5).copied()),
+        OP_IMAGE_FETCH if inst.len() >= 2 => fetches.push(info.types.get(&inst[1]).copied()),
+        OP_IMAGE_QUERY_SIZE_LOD if inst.len() >= 5 => {
+            assert_eq!(info.types.get(&inst[1]), Some(&DecodedType::VecU32(3)));
+            size_ids.insert(inst[2]);
+        }
+        OP_VECTOR_SHUFFLE if inst.len() >= 7 && info.types.get(&inst[1]) == Some(&DecodedType::VecU32(2)) && size_ids.contains(&inst[3]) && matches!(inst.get(5..), Some([0, 1])) => shuffles += 1,
+        OP_COMPOSITE_EXTRACT if inst.len() >= 5 && info.types.get(&inst[1]) == Some(&DecodedType::U32) && size_ids.contains(&inst[3]) && matches!(inst.get(4..), Some([2])) => extracts += 1,
+        _ => {}
+    });
+    assert!(has_iq, "expected Capability ImageQuery (50)");
+    assert_eq!(arr_elems, vec![Some(DecodedType::F32), Some(DecodedType::U32), Some(DecodedType::I32)]);
+    assert_eq!(imp, vec![None, Some(0x08)]);
+    assert_eq!(exp, vec![Some(0x02), Some(0x0A)]);
+    assert_eq!(fetches, vec![Some(DecodedType::VecF32(4)), Some(DecodedType::VecU32(4)), Some(DecodedType::VecI32(4))]);
+    assert_eq!((size_ids.len(), shuffles, extracts), (4, 2, 2));
+    verify_spirv_with_spirv_val("texture_2d_array_builtins", &spv);
 }

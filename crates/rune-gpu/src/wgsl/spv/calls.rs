@@ -8,6 +8,7 @@ use crate::wgsl::check::{Scalar, Type};
 use crate::wgsl::WgslError;
 
 // GLSL.std.450 instruction numbers
+pub(super) const GLSL_ROUND_EVEN: u32 = 2;
 const GLSL_F_ABS: u32 = 4;
 const GLSL_S_ABS: u32 = 5;
 pub(super) const GLSL_F_SIGN: u32 = 6;
@@ -33,6 +34,7 @@ const GLSL_F_CLAMP: u32 = 43;
 const GLSL_U_CLAMP: u32 = 44;
 const GLSL_S_CLAMP: u32 = 45;
 const GLSL_F_MIX: u32 = 46;
+pub(super) const GLSL_SMOOTH_STEP: u32 = 49;
 const GLSL_LENGTH: u32 = 66;
 const GLSL_NORMALIZE: u32 = 69;
 
@@ -244,8 +246,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 push_inst(&mut self.body, OP_EXT_INST, &[f32_ty, id, self.b.glsl_ext_id, GLSL_LENGTH, a.id]);
                 return Ok(Val { id, ty: Type::Scalar(Scalar::F32) });
             }
-            "abs" | "sign" | "floor" | "ceil" | "fract" | "sin" | "cos" | "exp" | "log" | "sqrt"
-            | "inverseSqrt" | "normalize" if args.len() == 1 => {
+            "abs" | "sign" | "floor" | "ceil" | "round" | "fract" | "sin" | "cos" | "exp" | "log"
+            | "sqrt" | "inverseSqrt" | "normalize" if args.len() == 1 => {
                 let a = self.emit_expr(&args[0], None)?;
                 let inst = match callee {
                     "abs" => if is_float(&a.ty) { GLSL_F_ABS } else { GLSL_S_ABS },
@@ -260,6 +262,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     },
                     "floor" => GLSL_FLOOR,
                     "ceil" => GLSL_CEIL,
+                    "round" => GLSL_ROUND_EVEN,
                     "fract" => GLSL_FRACT,
                     "sin" => GLSL_SIN,
                     "cos" => GLSL_COS,
@@ -327,6 +330,25 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
                 let id = self.b.alloc_id();
                 push_inst(&mut self.body, OP_EXT_INST, &[tid, id, self.b.glsl_ext_id, inst, a.id, b.id, c.id]);
+                return Ok(Val { id, ty: target_ty });
+            }
+            "smoothstep" if args.len() == 3 => {
+                let f32_ty = Type::Scalar(Scalar::F32);
+                let a = self.emit_expr(&args[0], Some(&f32_ty))?;
+                let b = self.emit_expr(&args[1], Some(&f32_ty))?;
+                let c = self.emit_expr(&args[2], Some(&f32_ty))?;
+                let target_ty = match (&a.ty, &b.ty, &c.ty) {
+                    (Type::Vec(n, _), _, _) | (_, Type::Vec(n, _), _) | (_, _, Type::Vec(n, _)) => {
+                        Type::Vec(*n, Scalar::F32)
+                    }
+                    _ => f32_ty,
+                };
+                let a = self.splat_or_coerce(a, &target_ty)?;
+                let b = self.splat_or_coerce(b, &target_ty)?;
+                let c = self.splat_or_coerce(c, &target_ty)?;
+                let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
+                let id = self.b.alloc_id();
+                push_inst(&mut self.body, OP_EXT_INST, &[tid, id, self.b.glsl_ext_id, GLSL_SMOOTH_STEP, a.id, b.id, c.id]);
                 return Ok(Val { id, ty: target_ty });
             }
             _ => {}
