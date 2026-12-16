@@ -621,7 +621,15 @@ fn custom_format_uti_mapping_handles_mime_params_apple_utis_and_invalid_names() 
     assert_eq!(uti::uti_to_mime("public.jpeg"), MIME_PNG);
     assert_eq!(uti::uti_to_mime("public.url"), MIME_URI_LIST);
 
+    assert!(uti::custom_format_to_uti("text/plain").is_some());
+    assert!(uti::custom_format_to_uti("text/plain;charset=utf-8").is_some());
+    assert!(uti::custom_format_to_uti("text/plain; format=flowed").is_some());
+
     for bad in [
+        "text/plain;charset=iso-8859-1",
+        "text/plain;charset=utf-16",
+        r#"text/plain; charset="ISO-8859-1""#,
+        "TEXT/PLAIN; CHARSET=latin1",
         "",
         "   ",
         "bad:format:no-slash",
@@ -772,5 +780,80 @@ fn custom_mime_partial_skip_and_total_refusal_preserve_valid_formats() {
     assert_eq!(
         read_format(&pb, "com.example.rune-offered-only").as_deref(),
         Some(b"raw-uti".as_slice())
+    );
+}
+
+#[test]
+fn non_utf8_text_plain_read_fallback_and_malformed_image_partial_write() {
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+
+    // Catch 1: non-UTF-8 text/plain never aliases onto UTF-8 public.plain-text on write or read.
+    let latin1_with_text = ClipboardOffer::new()
+        .text("kept-utf8")
+        .mime("text/plain;charset=iso-8859-1", b"caf\xe9".to_vec());
+    write_offer(&pb, &latin1_with_text).expect("non-UTF-8 text/plain is skipped without failing UTF-8 text");
+    assert_eq!(read(&pb, false).unwrap().text(), "kept-utf8");
+    assert_eq!(
+        read_format(&pb, "text/plain;charset=iso-8859-1"),
+        None,
+        "non-UTF-8 text/plain query must not read UTF-8 plain text"
+    );
+    assert_eq!(
+        read_format(&pb, "text/plain;charset=utf-16"),
+        None,
+        "UTF-16 text/plain query must not read UTF-8 plain text"
+    );
+
+    let latin1_only = ClipboardOffer::new().mime("text/plain;charset=iso-8859-1", b"caf\xe9".to_vec());
+    let err = write_offer(&pb, &latin1_only).expect_err("non-UTF-8 text/plain alone must refuse");
+    assert!(err.contains("text/plain;charset=iso-8859-1"), "unexpected error: {err}");
+
+    // Catch 2: standard MIME branches fall through to custom UTI + pb.types() scan when native
+    // AppKit types are absent, while never returning raw bytes for aliased corrupt/unsafe types.
+    let dyn_uri_uti = uti::mime_to_uti_conforming_to(MIME_URI_LIST, Some("public.content"))
+        .expect("public.content dyn UTI for text/uri-list");
+    set_pb_data(&pb, &dyn_uri_uti.to_string(), b"https://example.com/dyn-uri\r\n");
+    assert_eq!(
+        read_format(&pb, MIME_URI_LIST).as_deref(),
+        Some(b"https://example.com/dyn-uri\r\n".as_slice()),
+        "standard MIME read should fall through to dyn.* UTI when native types are absent"
+    );
+    set_pb_data(&pb, "public.url", b"javascript:alert(1)");
+    assert_eq!(
+        read_format(&pb, MIME_URI_LIST),
+        None,
+        "rejected public.url must not leak raw bytes through fallback scan"
+    );
+    set_pb_data(&pb, "public.jpeg", b"not-a-jpeg");
+    assert_eq!(
+        read_format(&pb, MIME_PNG),
+        None,
+        "corrupt public.jpeg must not leak raw JPEG bytes through image/png fallback scan"
+    );
+
+    // Catch 3: valid text paired with a malformed PNG accepted by ClipboardImage::from_png still
+    // writes the text instead of aborting the whole copy; malformed PNG alone still fails.
+    let mut truncated_png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
+    truncated_png.extend_from_slice(&2u32.to_be_bytes());
+    truncated_png.extend_from_slice(&2u32.to_be_bytes());
+    let malformed = ClipboardImage::from_png(truncated_png)
+        .expect("24-byte PNG header is accepted by ClipboardImage::from_png");
+    assert!(png_to_tiff(malformed.png()).is_none(), "truncated PNG fails TIFF conversion");
+
+    let text_and_bad_png = ClipboardContent::new("kept").with_image(malformed.clone());
+    write(&pb, &text_and_bad_png).expect("malformed PNG must not abort sibling text copy");
+    let back = read(&pb, true).expect("kept text survives malformed PNG");
+    assert_eq!(back.text(), "kept");
+    assert!(back.image().is_none());
+
+    let bad_png_only = ClipboardContent::default().with_image(malformed);
+    let img_err = write(&pb, &bad_png_only).expect_err("malformed PNG alone must error");
+    assert!(img_err.contains("TIFF"), "error should mention TIFF conversion failure: {img_err}");
+    assert_eq!(
+        read(&pb, false).unwrap().text(),
+        "kept",
+        "total failure must leave prior pasteboard contents intact"
     );
 }

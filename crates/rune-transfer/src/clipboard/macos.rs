@@ -192,6 +192,12 @@ pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(),
             .collect();
         let first = &items[0];
         let mut wrote_any = false;
+        let mut first_err: Option<String> = None;
+        let mut record_err = |err: String| {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        };
         let text = content.text();
         let plain_fallback = if !text.is_empty() {
             Some(text)
@@ -199,64 +205,75 @@ pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(),
             content.url()
         };
         if let Some(plain) = plain_fallback {
-            set_pb_str(first, plain, NSPasteboardTypeString, "the text")?;
-            wrote_any = true;
+            match set_pb_str(first, plain, NSPasteboardTypeString, "the text") {
+                Ok(()) => wrote_any = true,
+                Err(err) => record_err(err),
+            }
         } else if !content.is_rich() {
-            set_pb_str(first, "", NSPasteboardTypeString, "the text")?;
-            wrote_any = true;
+            match set_pb_str(first, "", NSPasteboardTypeString, "the text") {
+                Ok(()) => wrote_any = true,
+                Err(err) => record_err(err),
+            }
         }
         if let Some(html) = content.html() {
-            set_pb_str(first, &declare_utf8(html), NSPasteboardTypeHTML, "the HTML")?;
-            wrote_any = true;
+            match set_pb_str(first, &declare_utf8(html), NSPasteboardTypeHTML, "the HTML") {
+                Ok(()) => wrote_any = true,
+                Err(err) => record_err(err),
+            }
         }
         if let Some(rtf) = content.rtf() {
-            set_pb_data(first, rtf.as_bytes(), NSPasteboardTypeRTF, "the RTF")?;
-            wrote_any = true;
+            match set_pb_data(first, rtf.as_bytes(), NSPasteboardTypeRTF, "the RTF") {
+                Ok(()) => wrote_any = true,
+                Err(err) => record_err(err),
+            }
         }
         if let Some(image) = content.image() {
-            let tiff = png_to_tiff(image.png())
-                .ok_or_else(|| "the image didn't convert to TIFF".to_string())?;
-            if !first.setData_forType(&NSData::with_bytes(image.png()), NSPasteboardTypePNG)
-                || !first.setData_forType(&tiff, NSPasteboardTypeTIFF)
-            {
-                return Err("the pasteboard refused the image".into());
+            match png_to_tiff(image.png()) {
+                Some(tiff) => {
+                    if first.setData_forType(&NSData::with_bytes(image.png()), NSPasteboardTypePNG)
+                        && first.setData_forType(&tiff, NSPasteboardTypeTIFF)
+                    {
+                        wrote_any = true;
+                    } else {
+                        record_err("the pasteboard refused the image".into());
+                    }
+                }
+                None => record_err("the image didn't convert to TIFF".into()),
             }
-            wrote_any = true;
         }
         for (item, path) in items.iter().zip(content.files()) {
-            if !file_url_string(path)
+            if file_url_string(path)
                 .is_some_and(|url| item.setString_forType(&url, NSPasteboardTypeFileURL))
             {
-                return Err("the pasteboard refused the file".into());
+                wrote_any = true;
+            } else {
+                record_err("the pasteboard refused the file".into());
             }
-            wrote_any = true;
         }
         if content.files().is_empty()
             && let Some(url) = content.url()
             && let Some(ns_url) = validated_web_url_string(url)
         {
-            if !first.setString_forType(&ns_url, NSPasteboardTypeURL) {
-                return Err("the pasteboard refused the URL".into());
+            if first.setString_forType(&ns_url, NSPasteboardTypeURL) {
+                wrote_any = true;
+                if let Some(title) = content.url_title() {
+                    let url_name = NSString::from_str(UTI_URL_NAME);
+                    first.setString_forType(&NSString::from_str(title), &url_name);
+                }
+            } else {
+                record_err("the pasteboard refused the URL".into());
             }
-            if let Some(title) = content.url_title() {
-                let url_name = NSString::from_str(UTI_URL_NAME);
-                set_pb_str(first, title, &url_name, "the URL title")?;
-            }
-            wrote_any = true;
         }
-        let mut refused_custom: Option<&str> = None;
         for (mime, bytes) in content.custom_types() {
             if write_custom_format(first, mime, bytes) {
                 wrote_any = true;
-            } else if refused_custom.is_none() {
-                refused_custom = Some(mime);
+            } else {
+                record_err(format!("the pasteboard refused {mime}"));
             }
         }
         if !wrote_any {
-            return Err(match refused_custom {
-                Some(mime) => format!("the pasteboard refused {mime}"),
-                None => "clipboard content contained no writable formats".into(),
-            });
+            return Err(first_err
+                .unwrap_or_else(|| "clipboard content contained no writable formats".into()));
         }
         commit_items(pb, items, "the content")
     })
@@ -291,7 +308,12 @@ pub(super) fn write_offer_secret(
         let first = &items[0];
         let mut wrote_text = false;
         let mut wrote_any = false;
-        let mut refused_custom: Option<&str> = None;
+        let mut first_err: Option<String> = None;
+        let mut record_err = |err: String| {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        };
         let mut fallback_url: Option<String> = None;
         for mime in offer.formats() {
             let Some(bytes) = offer.resolve(mime) else {
@@ -301,27 +323,45 @@ pub(super) fn write_offer_secret(
             let utf8_plain = base.eq_ignore_ascii_case(MIME_TEXT_PLAIN)
                 && charset(mime).is_none_or(|cs| cs.eq_ignore_ascii_case("utf-8"));
             if utf8_plain {
-                if !wrote_text && let Ok(text) = std::str::from_utf8(&bytes) {
-                    set_pb_str(first, text, NSPasteboardTypeString, "text")?;
-                    wrote_text = true;
-                    wrote_any = true;
+                if !wrote_text {
+                    match std::str::from_utf8(&bytes) {
+                        Ok(text) => match set_pb_str(first, text, NSPasteboardTypeString, "text") {
+                            Ok(()) => {
+                                wrote_text = true;
+                                wrote_any = true;
+                            }
+                            Err(err) => record_err(err),
+                        },
+                        Err(_) => record_err("the text was not valid UTF-8".into()),
+                    }
                 }
             } else if base.eq_ignore_ascii_case(MIME_HTML) {
-                if let Ok(html) = std::str::from_utf8(&bytes) {
-                    set_pb_str(first, &declare_utf8(html), NSPasteboardTypeHTML, "HTML")?;
-                    wrote_any = true;
+                match std::str::from_utf8(&bytes) {
+                    Ok(html) => {
+                        match set_pb_str(first, &declare_utf8(html), NSPasteboardTypeHTML, "HTML") {
+                            Ok(()) => wrote_any = true,
+                            Err(err) => record_err(err),
+                        }
+                    }
+                    Err(_) => record_err("the HTML was not valid UTF-8".into()),
                 }
             } else if base.eq_ignore_ascii_case(MIME_RTF)
                 || base.eq_ignore_ascii_case("application/rtf")
             {
-                set_pb_data(first, &bytes, NSPasteboardTypeRTF, "RTF")?;
-                wrote_any = true;
-            } else if base.eq_ignore_ascii_case(MIME_PNG) {
-                set_pb_data(first, &bytes, NSPasteboardTypePNG, "PNG")?;
-                if let Some(tiff) = png_to_tiff(&bytes) {
-                    first.setData_forType(&tiff, NSPasteboardTypeTIFF);
+                match set_pb_data(first, &bytes, NSPasteboardTypeRTF, "RTF") {
+                    Ok(()) => wrote_any = true,
+                    Err(err) => record_err(err),
                 }
-                wrote_any = true;
+            } else if base.eq_ignore_ascii_case(MIME_PNG) {
+                match set_pb_data(first, &bytes, NSPasteboardTypePNG, "PNG") {
+                    Ok(()) => {
+                        if let Some(tiff) = png_to_tiff(&bytes) {
+                            first.setData_forType(&tiff, NSPasteboardTypeTIFF);
+                        }
+                        wrote_any = true;
+                    }
+                    Err(err) => record_err(err),
+                }
             } else if base.eq_ignore_ascii_case(MIME_URI_LIST) {
                 if !file_paths.is_empty() {
                     for (item, path) in items.iter().zip(&file_paths) {
@@ -329,33 +369,39 @@ pub(super) fn write_offer_secret(
                             item.setString_forType(&url, NSPasteboardTypeFileURL)
                         }) {
                             wrote_any = true;
+                        } else {
+                            record_err("the pasteboard refused the file".into());
                         }
                     }
                 } else if let Some(url) = uri_list::parse_first_url(&bytes)
                     && let Some(ns_url) = validated_web_url_string(&url)
-                    && first.setString_forType(&ns_url, NSPasteboardTypeURL)
                 {
-                    wrote_any = true;
-                    if let Some(title) = offer.url_title() {
-                        let url_name = NSString::from_str(UTI_URL_NAME);
-                        first.setString_forType(&NSString::from_str(title), &url_name);
+                    if first.setString_forType(&ns_url, NSPasteboardTypeURL) {
+                        wrote_any = true;
+                        if let Some(title) = offer.url_title() {
+                            let url_name = NSString::from_str(UTI_URL_NAME);
+                            first.setString_forType(&NSString::from_str(title), &url_name);
+                        }
+                        fallback_url = Some(url);
+                    } else {
+                        record_err("the pasteboard refused the URL".into());
                     }
-                    fallback_url = Some(url);
                 }
             } else if write_custom_format(first, mime, &bytes) {
                 wrote_any = true;
-            } else if refused_custom.is_none() {
-                refused_custom = Some(mime);
+            } else {
+                record_err(format!("the pasteboard refused {mime}"));
             }
         }
-        if !wrote_text && let Some(url) = &fallback_url {
-            set_pb_str(first, url, NSPasteboardTypeString, "text")?;
+        if !wrote_text
+            && let Some(url) = &fallback_url
+            && let Err(err) = set_pb_str(first, url, NSPasteboardTypeString, "text")
+        {
+            record_err(err);
         }
         if !wrote_any {
-            return Err(match refused_custom {
-                Some(mime) => format!("the pasteboard refused {mime}"),
-                None => "clipboard offer contained no writable formats".into(),
-            });
+            return Err(first_err
+                .unwrap_or_else(|| "clipboard offer contained no writable formats".into()));
         }
         if secret && let Err(err) = attach_concealed_markers(first) {
             pb.clearContents();
@@ -392,32 +438,37 @@ pub(super) fn read_format(pb: &NSPasteboard, mime: &str) -> Option<Vec<u8>> {
             return Some(data.to_vec());
         }
         if mime.eq_ignore_ascii_case(MIME_TEXT_UTF8) || mime.eq_ignore_ascii_case(MIME_TEXT_PLAIN) {
-            return pb
-                .stringForType(NSPasteboardTypeString)
-                .map(|s| s.to_string().into_bytes());
-        }
-        if mime.eq_ignore_ascii_case(MIME_HTML) {
-            return pb
-                .stringForType(NSPasteboardTypeHTML)
-                .map(|s| s.to_string().into_bytes());
-        }
-        if mime.eq_ignore_ascii_case(MIME_RTF) || mime.eq_ignore_ascii_case("application/rtf") {
-            return pb
+            if let Some(s) = pb.stringForType(NSPasteboardTypeString) {
+                return Some(s.to_string().into_bytes());
+            }
+        } else if mime.eq_ignore_ascii_case(MIME_HTML) {
+            if let Some(s) = pb.stringForType(NSPasteboardTypeHTML) {
+                return Some(s.to_string().into_bytes());
+            }
+        } else if mime.eq_ignore_ascii_case(MIME_RTF) || mime.eq_ignore_ascii_case("application/rtf")
+        {
+            if let Some(d) = pb
                 .dataForType(NSPasteboardTypeRTF)
                 .filter(|d| d.len() <= MAX_FORMAT_BYTES)
-                .map(|d| d.to_vec());
-        }
-        if mime.eq_ignore_ascii_case(MIME_PNG) {
-            return read_image(pb).map(|img| img.png().to_vec());
-        }
-        if mime.eq_ignore_ascii_case(MIME_URI_LIST) {
+            {
+                return Some(d.to_vec());
+            }
+        } else if mime.eq_ignore_ascii_case(MIME_PNG) {
+            if let Some(img) = read_image(pb) {
+                return Some(img.png().to_vec());
+            }
+        } else if mime.eq_ignore_ascii_case(MIME_URI_LIST) {
             let paths = read_files(pb);
             if !paths.is_empty() {
                 return Some(uri_list_from_paths(&paths));
             }
-            if let (Some(url), _) = read_url(pb) {
-                return uri_list::encode_url(&url);
+            if let (Some(url), _) = read_url(pb)
+                && let Some(encoded) = uri_list::encode_url(&url)
+            {
+                return Some(encoded);
             }
+        }
+        if uti::is_non_utf8_text_plain(mime) {
             return None;
         }
         if let Some(uti_type) = uti::custom_format_to_uti(mime)
@@ -433,10 +484,12 @@ pub(super) fn read_format(pb: &NSPasteboard, mime: &str) -> Option<Vec<u8>> {
             let target = media_type(mime);
             if !target.is_empty() {
                 for ty in types.iter() {
-                    if uti::uti_to_mime(&ty.to_string()).eq_ignore_ascii_case(target)
-                        && let Some(data) = pb
-                            .dataForType(&ty)
-                            .filter(|d| d.len() <= MAX_FORMAT_BYTES)
+                    if uti::uti_preferred_mime(&ty.to_string()).is_some_and(|m| {
+                        !uti::is_non_utf8_text_plain(&m)
+                            && media_type(&m).eq_ignore_ascii_case(target)
+                    }) && let Some(data) = pb
+                        .dataForType(&ty)
+                        .filter(|d| d.len() <= MAX_FORMAT_BYTES)
                     {
                         return Some(data.to_vec());
                     }

@@ -14,7 +14,7 @@ use objc2_app_kit::NSPasteboardType;
 use objc2_core_foundation::{CFRetained, CFString};
 use objc2_foundation::NSString;
 
-use super::super::mime::{apple_uti_to_mime, media_type};
+use super::super::mime::{MIME_TEXT_PLAIN, apple_uti_to_mime, charset, media_type};
 
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
@@ -69,16 +69,27 @@ fn is_valid_mime_media_type(s: &str) -> bool {
     is_rfc6838_name(ty) && is_rfc6838_name(subtype)
 }
 
+/// Returns whether `format` is a `text/plain` MIME type advertising a non-UTF-8 charset (for
+/// example `text/plain;charset=iso-8859-1` or `text/plain;charset=utf-16`).
+///
+/// Matches `mime::is_plain_text`: non-UTF-8 `text/plain` bytes are not interchangeable with
+/// UTF-8 `public.plain-text` / `public.utf8-plain-text` and must not collapse onto them.
+pub(super) fn is_non_utf8_text_plain(format: &str) -> bool {
+    media_type(format).eq_ignore_ascii_case(MIME_TEXT_PLAIN)
+        && charset(format).is_some_and(|cs| !cs.eq_ignore_ascii_case("utf-8"))
+}
+
 /// Maps a custom clipboard format name to an AppKit `NSPasteboardType` (Apple UTI).
 ///
 /// - Trims ASCII whitespace.
 /// - Passes syntactically valid reverse-DNS Apple UTIs without `/` (such as
 ///   `com.example.rune-offered-only` or `org.nspasteboard.*`) through verbatim.
 /// - Strips RFC 2045 `;...` parameters via `media_type`, validates RFC 6838 `type/subtype`
-///   syntax, and resolves the lowercased media type through `UniformTypeIdentifiers` `UTType`
-///   conforming to `public.data` (falling back to CoreServices
+///   syntax, rejects non-UTF-8 `text/plain` charsets so they do not alias onto UTF-8
+///   `public.plain-text`, and resolves the lowercased media type through `UniformTypeIdentifiers`
+///   `UTType` conforming to `public.data` (falling back to CoreServices
 ///   `UTTypeCreatePreferredIdentifierForTag`).
-/// - Returns `None` for names that are neither a valid Apple UTI nor a valid MIME type.
+/// - Returns `None` for names that are neither a valid Apple UTI nor a mappable MIME type.
 pub(super) fn custom_format_to_uti(format: &str) -> Option<Retained<NSPasteboardType>> {
     let trimmed = format.trim_ascii();
     if trimmed.is_empty() {
@@ -88,11 +99,21 @@ pub(super) fn custom_format_to_uti(format: &str) -> Option<Retained<NSPasteboard
         return is_valid_apple_uti(trimmed).then(|| NSString::from_str(trimmed));
     }
     let base = media_type(trimmed);
-    if !is_valid_mime_media_type(base) {
+    if !is_valid_mime_media_type(base) || is_non_utf8_text_plain(trimmed) {
         return None;
     }
     let lower = base.to_ascii_lowercase();
     mime_to_uti_uttype(&lower).or_else(|| mime_to_uti_core_services(&lower))
+}
+
+/// Returns the lowercased MIME tag attached to `uti` via `UTType.preferredMIMEType` (falling
+/// back to CoreServices `UTTypeCopyPreferredTagWithClass`), without applying Rune's synthetic
+/// `apple_uti_to_mime` aliases.
+pub(super) fn uti_preferred_mime(uti: &str) -> Option<String> {
+    if uti.is_empty() {
+        return None;
+    }
+    uti_to_mime_uttype(uti).or_else(|| uti_to_mime_core_services(uti))
 }
 
 /// Maps a macOS pasteboard UTI to its Rune clipboard format name.
@@ -111,9 +132,7 @@ pub(super) fn uti_to_mime(uti: &str) -> String {
     if mapped != uti {
         return mapped;
     }
-    uti_to_mime_uttype(uti)
-        .or_else(|| uti_to_mime_core_services(uti))
-        .unwrap_or(mapped)
+    uti_preferred_mime(uti).unwrap_or(mapped)
 }
 
 fn mime_to_uti_uttype(mime: &str) -> Option<Retained<NSPasteboardType>> {
