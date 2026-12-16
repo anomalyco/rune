@@ -184,8 +184,8 @@ fn manifest_gates_skrifa_autohint_shaping_behind_opt_in_feature() {
         .and_then(|s| s.split("\n[").next())
         .expect("rune-text [features] table");
     assert!(
-        features_section.contains(r#"autohint-shaping = ["skrifa/autohint_shaping"]"#),
-        "rune-text must expose opt-in autohint-shaping feature forwarding skrifa/autohint_shaping"
+        features_section.contains(r#"autohint-shaping = ["text-full", "skrifa/autohint_shaping"]"#),
+        "rune-text must expose opt-in autohint-shaping feature forwarding text-full and skrifa/autohint_shaping"
     );
     let default_line = features_section
         .lines()

@@ -32,7 +32,7 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
     assert!(
         text_manifest.lines().any(|l| {
             l.trim_start().starts_with(
-                r#"web-browser = ["rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]"#,
+                r#"web-browser = ["text-full", "rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]"#,
             )
         }),
         "feature `web-browser` must gate optional browser deps in crates/rune-text/Cargo.toml"
