@@ -274,17 +274,30 @@ pub(super) fn sort_in<T>(items: &mut [(String, T)], locale: &str) -> bool {
         return false;
     }
     let collator = Collator { at: collator, icu };
+    if items.len() < 2 {
+        return true;
+    }
     let mut a_buf = Vec::new();
     let mut b_buf = Vec::new();
-    items.sort_by(|(a, _), (b, _)| {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| {
         a_buf.clear();
-        a_buf.extend(a.encode_utf16());
+        a_buf.extend(items[a].0.encode_utf16());
         b_buf.clear();
-        b_buf.extend(b.encode_utf16());
+        b_buf.extend(items[b].0.encode_utf16());
         // SAFETY: the collator is live, and the strings outlive the call.
-        unsafe { (icu.collate)(collator.at, a_buf.as_ptr(), a_buf.len() as i32, b_buf.as_ptr(), b_buf.len() as i32) }
-            .cmp(&0)
+        let ord = unsafe {
+            (icu.collate)(
+                collator.at,
+                a_buf.as_ptr(),
+                a_buf.len() as i32,
+                b_buf.as_ptr(),
+                b_buf.len() as i32,
+            )
+        };
+        ord < 0 || (ord == 0 && a < b)
     });
+    super::sort::apply_permutation(items, &mut order);
     true
 }
 
