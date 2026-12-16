@@ -152,8 +152,8 @@ impl CommandEncoder {
         let (Some(src), Some(dst)) = (&source.buffer.raw, &destination.texture.raw) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
-            if let Err(err) = enc.copy_buffer_to_texture(
-                src, source.layout, dst, destination.mip_level, destination.origin, copy_size,
+            if let Err(err) = enc.copy_buffer_to_texture_aspect(
+                src, source.layout, dst, destination.mip_level, destination.origin, destination.aspect, copy_size,
             ) {
                 report_dx12_error(hub, &err);
             }
@@ -169,8 +169,8 @@ impl CommandEncoder {
         let (Some(src), Some(dst)) = (&source.texture.raw, &destination.buffer.raw) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
-            if let Err(err) = enc.copy_texture_to_buffer(
-                src, source.mip_level, source.origin, dst, destination.layout, copy_size,
+            if let Err(err) = enc.copy_texture_to_buffer_aspect(
+                src, source.mip_level, source.origin, source.aspect, dst, destination.layout, copy_size,
             ) {
                 report_dx12_error(hub, &err);
             }
@@ -186,8 +186,9 @@ impl CommandEncoder {
         let (Some(src), Some(dst)) = (&source.texture.raw, &destination.texture.raw) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
-            if let Err(err) = enc.copy_texture_to_texture(
-                src, source.mip_level, source.origin, dst, destination.mip_level, destination.origin, copy_size,
+            if let Err(err) = enc.copy_texture_to_texture_aspect(
+                src, source.mip_level, source.origin, source.aspect,
+                dst, destination.mip_level, destination.origin, destination.aspect, copy_size,
             ) {
                 report_dx12_error(hub, &err);
             }

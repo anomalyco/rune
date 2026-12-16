@@ -18,9 +18,11 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::types;
 use crate::win_com::d3d12::*;
+use crate::win_com::dxgi::*;
 
-use super::Dx12Error;
+use super::{Dx12Error, map_texture_format};
 
 /// 4 MiB block size for placed `DEFAULT` VRAM heaps and persistently mapped upload slabs.
 pub const DEFAULT_HEAP_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
@@ -317,4 +319,356 @@ impl Dx12MemoryAllocator {
             committed_allocations: self.committed_count.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Resolved D3D12 subresource plane and placed-footprint geometry for a texture copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedTextureCopyPlane {
+    pub plane: u32,
+    pub footprint_format: DXGI_FORMAT,
+    pub bytes_per_block: u32,
+    pub block_dim: (u32, u32),
+    pub subsampling: (u32, u32),
+    pub requires_full_subresource: bool,
+}
+
+/// Validates and scales a mip-level extent for `format` and `subsampling`.
+///
+/// Multi-planar 4:2:0 formats (`NV12`/`P010`) require even underlying mip dimensions regardless
+/// of the selected plane (`Plane0`, `Plane1`, or `All`), and `subsampling` must divide the extent
+/// evenly instead of silently flooring.
+#[inline]
+pub(crate) fn subsampled_mip_extent(
+    format: types::TextureFormat,
+    mut ext: types::Extent3d,
+    subsampling: (u32, u32),
+    label: &str,
+) -> Result<types::Extent3d, Dx12Error> {
+    if format.is_multi_planar_format() && ((ext.width | ext.height) & 1) != 0 {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "{label} multi-planar {format:?} mip extent ({}x{}) must be divisible by 2x2",
+            ext.width, ext.height
+        )));
+    }
+    if ext.width % subsampling.0 != 0 || ext.height % subsampling.1 != 0 {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "{label} subsampled plane mip extent ({}x{}) must be divisible by {}x{}",
+            ext.width, ext.height, subsampling.0, subsampling.1
+        )));
+    }
+    ext.width /= subsampling.0;
+    ext.height /= subsampling.1;
+    Ok(ext)
+}
+
+/// Computes `(slice_stride, total_bytes)` for staging a texture upload into an [`UploadRing`].
+///
+/// Multi-layer 1D/2D array uploads issue one `CopyTextureRegion` per layer, so `slice_stride` is
+/// rounded up to `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT` (512 bytes) while single-layer and `D3`
+/// uploads keep the packed row-pitched stride `row_pitch * height_blocks`.
+pub(crate) fn staged_texture_upload_layout(
+    dim: types::TextureDimension,
+    row_pitch: u32,
+    height_blocks: u32,
+    depth_or_array_layers: u32,
+) -> Result<(u64, u64), Dx12Error> {
+    let packed_slice = u64::from(row_pitch)
+        .checked_mul(u64::from(height_blocks))
+        .ok_or_else(|| Dx12Error::InvalidArgument("write_texture slice bytes overflow".into()))?;
+    let align = u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    let slice_stride = if dim != types::TextureDimension::D3 && depth_or_array_layers > 1 {
+        packed_slice
+            .checked_add(align - 1)
+            .ok_or_else(|| Dx12Error::InvalidArgument("write_texture slice align overflow".into()))?
+            & !(align - 1)
+    } else {
+        packed_slice
+    };
+    let total_bytes = if depth_or_array_layers == 0 {
+        0
+    } else {
+        slice_stride
+            .checked_mul(u64::from(depth_or_array_layers - 1))
+            .and_then(|v| v.checked_add(packed_slice))
+            .ok_or_else(|| Dx12Error::InvalidArgument("write_texture total bytes overflow".into()))?
+    };
+    Ok((slice_stride, total_bytes))
+}
+
+/// Execution plan for a validated 3D (`TextureDimension::D3`) buffer/texture copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VolumeCopyPlan {
+    /// Single `CopyTextureRegion` at `layout.offset` with `Footprint.Height = footprint_height`
+    /// and `Footprint.Depth = size.depth_or_array_layers`. When `padded` is `true`, `pSrcBox`
+    /// must remain explicit (clamped to `size.height`) so trailing padding rows are not copied.
+    Single { footprint_height: u32, padded: bool },
+    /// One `CopyTextureRegion` per Z slice at `layout.offset + z * slice_bytes` (512-byte
+    /// aligned) with `Footprint.Height = size.height` and `Footprint.Depth = 1`.
+    PerSlice,
+}
+
+/// Validated placed-footprint pitch, slice stride, and 3D copy plan for a buffer/texture copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BufferTextureCopyPlan {
+    pub row_pitch: u32,
+    pub slice_bytes: u64,
+    pub volume: VolumeCopyPlan,
+}
+
+/// Validates D3D12 pitch/placement alignment, buffer bounds, and 3D `rows_per_image` strategy
+/// for a direct buffer/texture copy.
+pub(crate) fn plan_buffer_texture_copy(
+    dim: types::TextureDimension,
+    size: types::Extent3d,
+    block_dim: (u32, u32),
+    bytes_per_block: u32,
+    requires_full_subresource: bool,
+    buf_size: u64,
+    layout: types::TexelCopyBufferLayout,
+) -> Result<BufferTextureCopyPlan, Dx12Error> {
+    const D3D12_MAX_TEXTURE3D_DIM: u32 = 2048;
+    let (bw, bh) = block_dim;
+    let width_blocks = size.width / bw;
+    let height_blocks = size.height / bh;
+    let dense_row = width_blocks
+        .checked_mul(bytes_per_block)
+        .ok_or_else(|| Dx12Error::InvalidArgument("texture copy row size overflow".into()))?;
+    let row_pitch = layout.bytes_per_row.unwrap_or(dense_row);
+    if row_pitch < dense_row {
+        return Err(Dx12Error::InvalidArgument("bytes_per_row smaller than dense row".into()));
+    }
+    if row_pitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0 {
+        return Err(Dx12Error::InvalidArgument(
+            "D3D12 texture copy bytes_per_row must be a multiple of 256".into(),
+        ));
+    }
+    let placement_align = u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    if layout.offset % placement_align != 0 {
+        return Err(Dx12Error::InvalidArgument(
+            "D3D12 texture copy buffer offset must be a multiple of 512".into(),
+        ));
+    }
+    let rows_per_image = layout.rows_per_image.unwrap_or(height_blocks);
+    if rows_per_image < height_blocks {
+        return Err(Dx12Error::InvalidArgument("rows_per_image smaller than height blocks".into()));
+    }
+    let slice_bytes = u64::from(row_pitch)
+        .checked_mul(u64::from(rows_per_image))
+        .ok_or_else(|| Dx12Error::InvalidArgument("texture copy slice stride overflow".into()))?;
+    let last_slice_bytes = if height_blocks == 0 {
+        0
+    } else {
+        u64::from(row_pitch)
+            .checked_mul(u64::from(height_blocks - 1))
+            .and_then(|v| v.checked_add(u64::from(dense_row)))
+            .ok_or_else(|| Dx12Error::InvalidArgument("texture copy tail bytes overflow".into()))?
+    };
+    let total = if size.depth_or_array_layers == 0 {
+        0
+    } else {
+        slice_bytes
+            .checked_mul(u64::from(size.depth_or_array_layers - 1))
+            .and_then(|v| v.checked_add(last_slice_bytes))
+            .ok_or_else(|| Dx12Error::InvalidArgument("texture copy total bytes overflow".into()))?
+    };
+    let buf_end = layout
+        .offset
+        .checked_add(total)
+        .ok_or_else(|| Dx12Error::InvalidArgument("texture copy buffer end overflow".into()))?;
+    if buf_end > buf_size {
+        return Err(Dx12Error::InvalidArgument("texture copy exceeds buffer size".into()));
+    }
+    let is_3d = dim == types::TextureDimension::D3;
+    if !is_3d && size.depth_or_array_layers > 1 && slice_bytes % placement_align != 0 {
+        return Err(Dx12Error::InvalidArgument(
+            "D3D12 multi-layer texture copy slice stride must be a multiple of 512 (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)".into(),
+        ));
+    }
+    let volume = if !is_3d
+        || size.width == 0
+        || size.height == 0
+        || size.depth_or_array_layers <= 1
+        || rows_per_image == height_blocks
+    {
+        VolumeCopyPlan::Single { footprint_height: size.height, padded: false }
+    } else if requires_full_subresource {
+        return Err(Dx12Error::InvalidArgument(
+            "D3D12 depth-stencil 3D texture copy does not support padded rows_per_image".into(),
+        ));
+    } else {
+        let padded_height =
+            rows_per_image.checked_mul(bh).filter(|&h| h <= D3D12_MAX_TEXTURE3D_DIM);
+        let full_end = u64::from(size.depth_or_array_layers)
+            .checked_mul(u64::from(rows_per_image))
+            .and_then(|rows| rows.checked_sub(1))
+            .and_then(|rows| rows.checked_mul(u64::from(row_pitch)))
+            .and_then(|v| v.checked_add(u64::from(dense_row)))
+            .and_then(|v| layout.offset.checked_add(v));
+        if let Some(footprint_height) =
+            padded_height.filter(|_| full_end.is_some_and(|end| end <= buf_size))
+        {
+            VolumeCopyPlan::Single { footprint_height, padded: true }
+        } else if slice_bytes % placement_align == 0 {
+            VolumeCopyPlan::PerSlice
+        } else {
+            return Err(Dx12Error::InvalidArgument(
+                "D3D12 3D texture copy with padded rows_per_image requires a 512-byte-aligned slice stride or buffer space for the full padded footprint (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)".into(),
+            ));
+        }
+    };
+    Ok(BufferTextureCopyPlan { row_pitch, slice_bytes, volume })
+}
+
+impl ResolvedTextureCopyPlane {
+    /// Returns the mip-level extent of `tex` scaled by this plane's subsampling factors,
+    /// rejecting dimensions that are not evenly divisible.
+    #[inline]
+    pub(crate) fn mip_extent(
+        self,
+        tex: &Dx12Texture,
+        mip_level: u32,
+    ) -> Result<types::Extent3d, Dx12Error> {
+        subsampled_mip_extent(
+            tex.format,
+            tex.size.mip_level_size(mip_level, tex.dimension),
+            self.subsampling,
+            "texture copy",
+        )
+    }
+}
+
+/// Returns `true` when `(origin, size)` covers the full subresource extent (`mip_ext`) for each
+/// `CopyTextureRegion` slice (entire 3D volume for `D3`, full `(width, height)` for `D1`/`D2`).
+#[inline]
+pub(crate) fn is_full_subresource_slice(
+    dim: types::TextureDimension,
+    mip_ext: types::Extent3d,
+    origin: types::Origin3d,
+    size: types::Extent3d,
+) -> bool {
+    if dim == types::TextureDimension::D3 {
+        origin == types::Origin3d::ZERO && size == mip_ext
+    } else {
+        origin.x == 0 && origin.y == 0 && size.width == mip_ext.width && size.height == mip_ext.height
+    }
+}
+
+/// Returns `true` when `format` is a typeless DXGI resource `DXGI_FORMAT` (excluding
+/// partially typed depth-stencil view-only formats) that cannot be passed directly as a
+/// `D3D12_SUBRESOURCE_FOOTPRINT::Format`.
+#[inline]
+pub(crate) const fn is_typeless_dxgi_format(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS
+            | DXGI_FORMAT_R32G32B32_TYPELESS
+            | DXGI_FORMAT_R16G16B16A16_TYPELESS
+            | DXGI_FORMAT_R32G32_TYPELESS
+            | DXGI_FORMAT_R32G8X24_TYPELESS
+            | DXGI_FORMAT_R10G10B10A2_TYPELESS
+            | DXGI_FORMAT_R8G8B8A8_TYPELESS
+            | DXGI_FORMAT_R16G16_TYPELESS
+            | DXGI_FORMAT_R32_TYPELESS
+            | DXGI_FORMAT_R24G8_TYPELESS
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R16_TYPELESS
+            | DXGI_FORMAT_R8_TYPELESS
+            | DXGI_FORMAT_BC1_TYPELESS
+            | DXGI_FORMAT_BC2_TYPELESS
+            | DXGI_FORMAT_BC3_TYPELESS
+            | DXGI_FORMAT_BC4_TYPELESS
+            | DXGI_FORMAT_BC5_TYPELESS
+            | DXGI_FORMAT_B8G8R8A8_TYPELESS
+            | DXGI_FORMAT_B8G8R8X8_TYPELESS
+            | DXGI_FORMAT_BC6H_TYPELESS
+            | DXGI_FORMAT_BC7_TYPELESS
+    )
+}
+
+/// Resolves the D3D12 plane slice, footprint `DXGI_FORMAT`, block layout, and full-subresource
+/// constraint for a buffer/texture copy of `tex_format` and `aspect`.
+pub(crate) fn resolve_texture_copy_plane(
+    tex_format: types::TextureFormat,
+    raw_res_format: DXGI_FORMAT,
+    default_plane: u32,
+    aspect: types::TextureAspect,
+) -> Result<ResolvedTextureCopyPlane, Dx12Error> {
+    use types::{TextureAspect as Ta, TextureFormat as Tf};
+    let planar = |plane, footprint_format, bytes_per_block, subsampling, requires_full_subresource| {
+        Ok(ResolvedTextureCopyPlane {
+            plane,
+            footprint_format,
+            bytes_per_block,
+            block_dim: (1, 1),
+            subsampling,
+            requires_full_subresource,
+        })
+    };
+    match (tex_format, aspect) {
+        (Tf::Stencil8, Ta::All | Ta::StencilOnly)
+        | (Tf::Depth24PlusStencil8 | Tf::Depth32FloatStencil8, Ta::StencilOnly) => {
+            planar(1, DXGI_FORMAT_R8_UINT, 1, (1, 1), true)
+        }
+        (Tf::Depth16Unorm, Ta::All | Ta::DepthOnly) => {
+            planar(0, DXGI_FORMAT_R16_UNORM, 2, (1, 1), true)
+        }
+        (Tf::Depth32Float, Ta::All | Ta::DepthOnly)
+        | (Tf::Depth32FloatStencil8, Ta::DepthOnly) => {
+            planar(0, DXGI_FORMAT_R32_FLOAT, 4, (1, 1), true)
+        }
+        (Tf::NV12, Ta::Plane0) => planar(0, DXGI_FORMAT_R8_UNORM, 1, (1, 1), false),
+        (Tf::NV12, Ta::Plane1) => planar(1, DXGI_FORMAT_R8G8_UNORM, 2, (2, 2), false),
+        (Tf::P010, Ta::Plane0) => planar(0, DXGI_FORMAT_R16_UNORM, 2, (1, 1), false),
+        (Tf::P010, Ta::Plane1) => planar(1, DXGI_FORMAT_R16G16_UNORM, 4, (2, 2), false),
+        (
+            Tf::Stencil8
+            | Tf::Depth16Unorm
+            | Tf::Depth24Plus
+            | Tf::Depth24PlusStencil8
+            | Tf::Depth32Float
+            | Tf::Depth32FloatStencil8
+            | Tf::NV12
+            | Tf::P010,
+            _,
+        ) => Err(Dx12Error::InvalidArgument(format!(
+            "unsupported texture copy format/aspect ({tex_format:?}, {aspect:?})"
+        ))),
+        (_, Ta::All) => {
+            let bytes_per_block = tex_format.block_copy_size(None).ok_or_else(|| {
+                Dx12Error::InvalidArgument("unsupported texture copy format".into())
+            })?;
+            let footprint_format = if raw_res_format.0 != 0
+                && !is_typeless_dxgi_format(raw_res_format)
+                && !matches!(raw_res_format, DXGI_FORMAT_NV12 | DXGI_FORMAT_P010)
+            {
+                raw_res_format
+            } else {
+                map_texture_format(tex_format)
+            };
+            if footprint_format == DXGI_FORMAT_UNKNOWN {
+                return Err(Dx12Error::InvalidArgument("unsupported texture copy format".into()));
+            }
+            Ok(ResolvedTextureCopyPlane {
+                plane: default_plane,
+                footprint_format,
+                bytes_per_block,
+                block_dim: tex_format.block_dimensions(),
+                subsampling: (1, 1),
+                requires_full_subresource: false,
+            })
+        }
+        _ => Err(Dx12Error::InvalidArgument(format!(
+            "invalid aspect {aspect:?} for single-plane texture format {tex_format:?}"
+        ))),
+    }
+}
+
+/// Resolves the D3D12 copy plane and footprint format from `tex`'s live `ID3D12Resource` desc.
+pub(crate) fn resolve_dx12_texture_copy(
+    tex: &Dx12Texture,
+    aspect: types::TextureAspect,
+) -> Result<ResolvedTextureCopyPlane, Dx12Error> {
+    // SAFETY: `tex.resource` is a live `ID3D12Resource` whose descriptor is immutable.
+    let raw_res_format = unsafe { tex.resource.GetDesc() }.Format;
+    resolve_texture_copy_plane(tex.format, raw_res_format, tex.plane_slice, aspect)
 }
