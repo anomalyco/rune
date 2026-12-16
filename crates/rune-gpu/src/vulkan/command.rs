@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::vk_ffi as vk;
-use super::{VulkanError, build_buf_img_copy, check_same_device, lock_unpoison, state_for_layout, validate_buffer_span};
+use super::{VulkanError, check_same_device, copy_check::{CopyTextureMeta, build_buf_img_copy_checked}, lock_unpoison, state_for_layout, validate_buffer_span};
 use super::descriptors::{VulkanBindGroup, VulkanTextureView};
 use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture};
 use super::pipeline::{
@@ -17,7 +17,7 @@ use super::pipeline::{
 };
 use super::readback::{UploadRef, UploadSlab, VulkanBuffer};
 use super::swapchain::VulkanSurfaceTexture;
-use crate::types::{Color, Extent3d, IndexFormat, LoadOp, Operations, Origin3d, TextureAspect, TextureUsages};
+use crate::types::{BufferUsages, Color, Extent3d, IndexFormat, LoadOp, Operations, Origin3d, TextureAspect, TextureUsages};
 
 const MAX_IDLE_COMMAND_POOLS: usize = 4;
 
@@ -332,49 +332,51 @@ impl VulkanCommandEncoder {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn copy_buffer_to_texture(
-        &mut self, src: &VulkanBuffer, src_offset: u64, bytes_per_row: u32, rows_per_image: u32,
-        dst: &VulkanTexture, mip_level: u32, origin: Origin3d, extent: Extent3d,
-    ) -> Result<(), VulkanError> {
+    pub fn copy_buffer_to_texture(&mut self, src: &VulkanBuffer, src_offset: u64, bytes_per_row: u32, rows_per_image: u32, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, extent: Extent3d) -> Result<(), VulkanError> {
+        self.copy_buffer_to_texture_aspect(src, src_offset, bytes_per_row, rows_per_image, dst, mip_level, origin, extent, TextureAspect::All)
+    }
+
+    pub fn copy_buffer_to_texture_aspect(&mut self, src: &VulkanBuffer, src_offset: u64, bytes_per_row: u32, rows_per_image: u32, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, extent: Extent3d, aspect: TextureAspect) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &src.inner.shared)?;
         check_same_device(&self.shared, &dst.inner.shared)?;
-        let region = build_buf_img_copy(src.size(), src_offset, bytes_per_row, rows_per_image, dst, mip_level, origin, extent)?;
-        self.transition_subresources(dst, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL));
-        // SAFETY: `dst` subresources transitioned to `TRANSFER_DST_OPTIMAL`; both retained.
-        unsafe { self.shared.raw.cmd_copy_buffer_to_image(self.active, src.raw(), dst.raw(), vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
-        if let Some(layout) = dst.post_write_shader_layout() { self.transition_subresources(dst, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(layout)); }
+        if !src.usage().contains(BufferUsages::COPY_SRC) { return Err(VulkanError::InvalidArgument("copy_buffer_to_texture source lacks COPY_SRC")); }
+        if !dst.usage().contains(TextureUsages::COPY_DST) { return Err(VulkanError::InvalidArgument("copy_buffer_to_texture destination lacks COPY_DST")); }
+        let Some(region) = build_buf_img_copy_checked(src.size(), src_offset, bytes_per_row, rows_per_image, CopyTextureMeta::from_texture(dst), mip_level, origin, extent, aspect)? else { return Ok(()); };
+        self.record_buf_to_tex(src.raw(), dst, mip_level, region);
         self.uses.buffers.push(src.clone());
-        self.uses.textures.push(dst.clone());
-        self.record_cmd(1);
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn copy_upload_to_texture(
-        &mut self, src: &UploadRef, bytes_per_row: u32, rows_per_image: u32,
-        dst: &VulkanTexture, mip_level: u32, origin: Origin3d, extent: Extent3d,
-    ) -> Result<(), VulkanError> {
+    pub fn copy_upload_to_texture(&mut self, src: &UploadRef, bytes_per_row: u32, rows_per_image: u32, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, extent: Extent3d) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &dst.inner.shared)?;
-        let region = build_buf_img_copy(src.offset + src.size, src.offset, bytes_per_row, rows_per_image, dst, mip_level, origin, extent)?;
-        self.transition_subresources(dst, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL));
-        // SAFETY: `src.slab` is retained and pinned until submit completion; `dst` transitioned.
-        unsafe { self.shared.raw.cmd_copy_buffer_to_image(self.active, src.buffer, dst.raw(), vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
-        if let Some(layout) = dst.post_write_shader_layout() { self.transition_subresources(dst, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(layout)); }
+        if !dst.usage().contains(TextureUsages::COPY_DST) { return Err(VulkanError::InvalidArgument("copy_upload_to_texture destination lacks COPY_DST")); }
+        let end = src.offset.checked_add(src.size).ok_or(VulkanError::InvalidArgument("upload copy range overflowed"))?;
+        let Some(region) = build_buf_img_copy_checked(end, src.offset, bytes_per_row, rows_per_image, CopyTextureMeta::from_texture(dst), mip_level, origin, extent, TextureAspect::All)? else { return Ok(()); };
+        self.record_buf_to_tex(src.buffer, dst, mip_level, region);
         self.uses.upload_slabs.push(Arc::clone(&src.slab));
-        self.uses.textures.push(dst.clone());
-        self.record_cmd(1);
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn copy_texture_to_buffer(
-        &mut self, src: &VulkanTexture, mip_level: u32, origin: Origin3d, dst: &VulkanBuffer,
-        dst_offset: u64, bytes_per_row: u32, rows_per_image: u32, extent: Extent3d,
-    ) -> Result<(), VulkanError> {
+    fn record_buf_to_tex(&mut self, src: vk::Buffer, dst: &VulkanTexture, mip_level: u32, region: vk::BufferImageCopy) {
+        let (bl, lc) = (region.image_subresource.base_array_layer, region.image_subresource.layer_count);
+        self.transition_subresources(dst, mip_level, 1, bl, lc, state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL));
+        // SAFETY: `dst` subresources transitioned to `TRANSFER_DST_OPTIMAL`; caller retains `src` until submit completion.
+        unsafe { self.shared.raw.cmd_copy_buffer_to_image(self.active, src, dst.raw(), vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
+        if let Some(layout) = dst.post_write_shader_layout() { self.transition_subresources(dst, mip_level, 1, bl, lc, state_for_layout(layout)); }
+        self.uses.textures.push(dst.clone());
+        self.record_cmd(1);
+    }
+
+    pub fn copy_texture_to_buffer(&mut self, src: &VulkanTexture, mip_level: u32, origin: Origin3d, dst: &VulkanBuffer, dst_offset: u64, bytes_per_row: u32, rows_per_image: u32, extent: Extent3d) -> Result<(), VulkanError> {
+        self.copy_texture_to_buffer_aspect(src, mip_level, origin, dst, dst_offset, bytes_per_row, rows_per_image, extent, TextureAspect::All)
+    }
+
+    pub fn copy_texture_to_buffer_aspect(&mut self, src: &VulkanTexture, mip_level: u32, origin: Origin3d, dst: &VulkanBuffer, dst_offset: u64, bytes_per_row: u32, rows_per_image: u32, extent: Extent3d, aspect: TextureAspect) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &src.inner.shared)?;
         check_same_device(&self.shared, &dst.inner.shared)?;
-        let region = build_buf_img_copy(dst.size(), dst_offset, bytes_per_row, rows_per_image, src, mip_level, origin, extent)?;
+        if !src.usage().contains(TextureUsages::COPY_SRC) { return Err(VulkanError::InvalidArgument("copy_texture_to_buffer source lacks COPY_SRC")); }
+        if !dst.usage().contains(BufferUsages::COPY_DST) { return Err(VulkanError::InvalidArgument("copy_texture_to_buffer destination lacks COPY_DST")); }
+        let Some(region) = build_buf_img_copy_checked(dst.size(), dst_offset, bytes_per_row, rows_per_image, CopyTextureMeta::from_texture(src), mip_level, origin, extent, aspect)? else { return Ok(()); };
         self.transition_subresources(src, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL));
         // SAFETY: `src` transitioned to `TRANSFER_SRC_OPTIMAL`; both retained.
         unsafe { self.shared.raw.cmd_copy_image_to_buffer(self.active, src.raw(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.raw(), &[region]) };
@@ -712,6 +714,11 @@ impl VulkanRenderPass<'_> {
 
 impl Drop for VulkanRenderPass<'_> {
     fn drop(&mut self) {
+        if let (Some(qs), Some(index)) = (self.occlusion_query_set.as_ref(), self.active_occlusion_query.take()) {
+            // SAFETY: closes an unclosed occlusion query before ending the render pass (VUID-07004).
+            unsafe { self.encoder.shared.raw.cmd_end_query(self.encoder.active, qs.raw(), index) };
+            self.encoder.record_cmd(1);
+        }
         // SAFETY: closes the render pass begun by `begin_render_pass`.
         unsafe { self.encoder.shared.raw.cmd_end_render_pass(self.encoder.active) };
         self.encoder.record_cmd(1);

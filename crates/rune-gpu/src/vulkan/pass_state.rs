@@ -11,10 +11,14 @@ use std::sync::Arc;
 
 use super::vk_ffi as vk;
 
+use crate::types::{TextureSelector, TextureUsages, TextureUses};
+
 use super::command::VulkanCommandEncoder;
-use super::descriptors::{VulkanBindGroup, VulkanPipelineLayout};
-use super::device::VulkanDeviceShared;
+use super::descriptors::{VulkanBindGroup, VulkanPipelineLayout, VulkanTextureView};
+use super::device::{TextureMemoryKind, VulkanDeviceShared, VulkanTexture};
 use super::{VulkanError, check_same_device, state_for_layout};
+
+type SeenViewLayout = (usize, u32, u32, u32, u32, vk::ImageLayout);
 
 pub(crate) const MAX_BIND_GROUPS: usize = 8;
 
@@ -337,25 +341,88 @@ impl VkPassBindState {
     }
 }
 
+#[inline]
+fn view_subresource_range(view: &VulkanTextureView) -> (u32, u32, u32, u32) {
+    (
+        view.inner.base_mip_level,
+        view.inner.mip_level_count,
+        view.inner.base_array_layer,
+        view.inner.array_layer_count,
+    )
+}
+
+fn check_view_layout_conflicts(
+    group: &VulkanBindGroup,
+    seen: &mut Vec<SeenViewLayout>,
+) -> Result<(), VulkanError> {
+    for (view, req_layout) in &group.inner.bound_view_layouts {
+        let Some(tex) = view.texture() else { continue };
+        let key = Arc::as_ptr(&tex.inner).addr();
+        let (bm, mc, bl, lc) = view_subresource_range(view);
+        let (me, le) = (bm.saturating_add(mc), bl.saturating_add(lc));
+        if bm == me || bl == le {
+            continue;
+        }
+        if seen.iter().any(|&(k, sbm, sme, sbl, sle, layout)| {
+            k == key && bm < sme && sbm < me && bl < sle && sbl < le && layout != *req_layout
+        }) {
+            return Err(VulkanError::InvalidArgument(
+                "conflicting image layouts required for overlapping bound texture subresources",
+            ));
+        }
+        seen.push((key, bm, me, bl, le, *req_layout));
+    }
+    Ok(())
+}
+
+fn for_each_active_view(
+    binds: &VkPassBindState,
+    mut f: impl FnMut(&VulkanTextureView, vk::ImageLayout),
+) {
+    let Some(layout) = binds.active_layout.as_ref() else { return };
+    let set_count = layout.set_count().min(MAX_BIND_GROUPS);
+    for slot in &binds.staged[..set_count] {
+        if let SlotState::Bound { group, .. } = slot {
+            for (view, req_layout) in &group.inner.bound_view_layouts {
+                f(view, *req_layout);
+            }
+        }
+    }
+}
+
+fn queue_general_post_pass_transition(
+    encoder: &mut VulkanCommandEncoder,
+    tex: VulkanTexture,
+    bm: u32,
+    mc: u32,
+    bl: u32,
+    lc: u32,
+    req_layout: vk::ImageLayout,
+) {
+    if req_layout == vk::ImageLayout::GENERAL
+        && tex.usage().contains(TextureUsages::TEXTURE_BINDING)
+    {
+        encoder.pending_post_pass_transitions.push((tex, bm, mc, bl, lc));
+    }
+}
+
 pub(crate) fn flush_graphics(encoder: &mut VulkanCommandEncoder) -> Result<(), VulkanError> {
     let mut binds = core::mem::take(&mut encoder.pass_binds);
+    let mut seen = Vec::new();
     let res = binds
         .validate_active_with(|group| {
+            check_view_layout_conflicts(group, &mut seen)?;
             for (view, req_layout) in &group.inner.bound_view_layouts {
-                if let Some(tex) = view.texture() {
-                    let key = Arc::as_ptr(&tex.inner).addr();
-                    for mip in view.inner.base_mip_level
-                        ..view.inner.base_mip_level.saturating_add(view.inner.mip_level_count)
-                    {
-                        for layer in view.inner.base_array_layer
-                            ..view.inner.base_array_layer.saturating_add(view.inner.array_layer_count)
-                        {
-                            if let Some((_, _, current)) = encoder.local_images.get(&(key, mip, layer)) {
-                                if current.layout != *req_layout {
-                                    return Err(VulkanError::InvalidArgument(
-                                        "bound texture subresource is in an incompatible layout for render pass",
-                                    ));
-                                }
+                let Some(tex) = view.texture() else { continue };
+                let key = Arc::as_ptr(&tex.inner).addr();
+                let (bm, mc, bl, lc) = view_subresource_range(view);
+                for mip in bm..bm.saturating_add(mc) {
+                    for layer in bl..bl.saturating_add(lc) {
+                        if let Some((_, _, current)) = encoder.local_images.get(&(key, mip, layer)) {
+                            if current.layout != *req_layout {
+                                return Err(VulkanError::InvalidArgument(
+                                    "bound texture subresource is in an incompatible layout for render pass",
+                                ));
                             }
                         }
                     }
@@ -377,22 +444,55 @@ pub(crate) fn flush_graphics(encoder: &mut VulkanCommandEncoder) -> Result<(), V
                         offsets,
                     );
                 }
-                for (view, req_layout) in &group.inner.bound_view_layouts {
-                    if let Some(tex) = view.texture() {
-                        let (key, req) = (Arc::as_ptr(&tex.inner).addr(), state_for_layout(*req_layout));
-                        for mip in view.inner.base_mip_level
-                            ..view.inner.base_mip_level.saturating_add(view.inner.mip_level_count)
-                        {
-                            for layer in view.inner.base_array_layer
-                                ..view.inner.base_array_layer.saturating_add(view.inner.array_layer_count)
-                            {
-                                encoder
-                                    .local_images
-                                    .entry((key, mip, layer))
-                                    .or_insert_with(|| (tex.clone(), req, req));
-                            }
-                        }
+                encoder.uses.bind_groups.push(group.clone());
+                encoder.record_cmd(1);
+            })?;
+            for_each_active_view(&binds, |view, req_layout| {
+                let Some(tex) = view.texture() else { return };
+                let (key, req) = (Arc::as_ptr(&tex.inner).addr(), state_for_layout(req_layout));
+                let (bm, mc, bl, lc) = view_subresource_range(view);
+                for mip in bm..bm.saturating_add(mc) {
+                    for layer in bl..bl.saturating_add(lc) {
+                        let entry = encoder
+                            .local_images
+                            .entry((key, mip, layer))
+                            .or_insert_with(|| (tex.clone(), req, req));
+                        entry.2.stage |= req.stage;
+                        entry.2.access |= req.access;
                     }
+                }
+                queue_general_post_pass_transition(encoder, tex, bm, mc, bl, lc, req_layout);
+            });
+            Ok(())
+        });
+    encoder.pass_binds = binds;
+    res
+}
+
+pub(crate) fn flush_compute(encoder: &mut VulkanCommandEncoder) -> Result<(), VulkanError> {
+    let mut binds = core::mem::take(&mut encoder.pass_binds);
+    let mut seen = Vec::new();
+    let res = binds
+        .validate_active_with(|group| check_view_layout_conflicts(group, &mut seen))
+        .and_then(|()| {
+            for_each_active_view(&binds, |view, req_layout| {
+                let Some(tex) = view.texture() else { return };
+                let (bm, mc, bl, lc) = view_subresource_range(view);
+                encoder.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(req_layout));
+                queue_general_post_pass_transition(encoder, tex, bm, mc, bl, lc, req_layout);
+            });
+            binds.flush_with(|layout, slot, group, offsets| {
+                // SAFETY: `encoder.active` is recording outside a render pass; `layout` and `group`
+                // belong to `encoder.shared` and are retained in `encoder.uses`.
+                unsafe {
+                    encoder.shared.raw.cmd_bind_descriptor_sets(
+                        encoder.active,
+                        vk::PipelineBindPoint::COMPUTE,
+                        layout.raw(),
+                        slot,
+                        &[group.raw()],
+                        offsets,
+                    );
                 }
                 encoder.uses.bind_groups.push(group.clone());
                 encoder.record_cmd(1);
@@ -402,42 +502,150 @@ pub(crate) fn flush_graphics(encoder: &mut VulkanCommandEncoder) -> Result<(), V
     res
 }
 
-pub(crate) fn flush_compute(encoder: &mut VulkanCommandEncoder) -> Result<(), VulkanError> {
-    let mut binds = core::mem::take(&mut encoder.pass_binds);
-    let res = binds.flush_with(|layout, slot, group, offsets| {
-        for (view, req_layout) in &group.inner.bound_view_layouts {
-            if let Some(tex) = view.texture() {
-                let (bm, mc, bl, lc) = (
-                    view.inner.base_mip_level,
-                    view.inner.mip_level_count,
-                    view.inner.base_array_layer,
-                    view.inner.array_layer_count,
-                );
-                encoder.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(*req_layout));
-                if *req_layout == vk::ImageLayout::GENERAL
-                    && tex.usage().contains(crate::types::TextureUsages::TEXTURE_BINDING)
-                {
-                    encoder.pending_post_pass_transitions.push((tex, bm, mc, bl, lc));
-                }
+#[must_use]
+pub(crate) fn texture_uses_to_vk_layout(
+    state: TextureUses,
+    is_depth_stencil: bool,
+) -> Option<vk::ImageLayout> {
+    let ignored = TextureUses::UNINITIALIZED
+        | TextureUses::TRANSIENT
+        | TextureUses::COMPLEX
+        | TextureUses::UNKNOWN;
+    let active = state - ignored;
+    if active.is_empty() {
+        return None;
+    }
+    if active.contains(TextureUses::PRESENT) {
+        return (active == TextureUses::PRESENT).then_some(vk::ImageLayout::PRESENT_SRC_KHR);
+    }
+    if active == TextureUses::COPY_DST {
+        return Some(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+    }
+    if active == TextureUses::COPY_SRC {
+        return Some(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+    }
+    if active == TextureUses::COLOR_TARGET {
+        return (!is_depth_stencil).then_some(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    }
+    let ds_bits = TextureUses::DEPTH_STENCIL_WRITE | TextureUses::DEPTH_STENCIL_READ;
+    if active.intersects(ds_bits) && (active - ds_bits).is_empty() {
+        return is_depth_stencil.then_some(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    }
+    if active == TextureUses::RESOURCE {
+        return Some(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
+    Some(vk::ImageLayout::GENERAL)
+}
+
+/// Validates that `state` is permitted by `usage`, format kind, and swapchain backing, returning
+/// the target `vk::ImageLayout` (`Ok(None)` when only ignored flags are present).
+pub(crate) fn validate_texture_transition(
+    state: TextureUses,
+    usage: TextureUsages,
+    is_depth_stencil: bool,
+    is_swapchain: bool,
+) -> Result<Option<vk::ImageLayout>, VulkanError> {
+    if !TextureUses::all().contains(state) {
+        return Err(VulkanError::InvalidArgument(
+            "transition_resources texture state contains unknown bits",
+        ));
+    }
+    let ignored = TextureUses::UNINITIALIZED
+        | TextureUses::TRANSIENT
+        | TextureUses::COMPLEX
+        | TextureUses::UNKNOWN;
+    let active = state - ignored;
+    if active.is_empty() {
+        return Ok(None);
+    }
+    if active.contains(TextureUses::PRESENT) && !is_swapchain {
+        return Err(VulkanError::InvalidArgument(
+            "transition_resources PRESENT requires a swapchain texture",
+        ));
+    }
+    let mut required = TextureUsages::empty();
+    if active.contains(TextureUses::COPY_SRC) {
+        required |= TextureUsages::COPY_SRC;
+    }
+    if active.contains(TextureUses::COPY_DST) {
+        required |= TextureUsages::COPY_DST;
+    }
+    if active.contains(TextureUses::RESOURCE) {
+        required |= TextureUsages::TEXTURE_BINDING;
+    }
+    let ds_bits = TextureUses::DEPTH_STENCIL_READ | TextureUses::DEPTH_STENCIL_WRITE;
+    if active.contains(TextureUses::COLOR_TARGET) || active.intersects(ds_bits) {
+        required |= TextureUsages::RENDER_ATTACHMENT;
+    }
+    if active.intersects(
+        TextureUses::STORAGE_READ_ONLY
+            | TextureUses::STORAGE_WRITE_ONLY
+            | TextureUses::STORAGE_READ_WRITE,
+    ) {
+        required |= TextureUsages::STORAGE_BINDING;
+    }
+    if active.contains(TextureUses::STORAGE_ATOMIC) {
+        required |= TextureUsages::STORAGE_BINDING | TextureUsages::STORAGE_ATOMIC;
+    }
+    if !usage.contains(required) {
+        return Err(VulkanError::InvalidArgument(
+            "transition_resources requested TextureUses not permitted by texture usage",
+        ));
+    }
+    if (active.contains(TextureUses::COLOR_TARGET) && is_depth_stencil)
+        || (active.intersects(ds_bits) && !is_depth_stencil)
+    {
+        return Err(VulkanError::InvalidArgument(
+            "transition_resources requested TextureUses incompatible with texture format",
+        ));
+    }
+    texture_uses_to_vk_layout(state, is_depth_stencil).map(Some).ok_or(
+        VulkanError::InvalidArgument(
+            "transition_resources requested invalid TextureUses combination",
+        ),
+    )
+}
+
+pub(crate) fn transition_texture_selector(
+    enc: &mut VulkanCommandEncoder,
+    tex: &VulkanTexture,
+    selector: Option<TextureSelector>,
+    state: TextureUses,
+) -> Result<(), VulkanError> {
+    check_same_device(&enc.shared, &tex.inner.shared)?;
+    let Some(layout) = validate_texture_transition(
+        state,
+        tex.usage(),
+        tex.format().is_depth_stencil_format(),
+        matches!(tex.inner.memory, TextureMemoryKind::Swapchain),
+    )?
+    else {
+        return Ok(());
+    };
+    let (bm, mc, bl, lc) = match selector {
+        Some(sel) => {
+            if sel.mips.start > sel.mips.end
+                || sel.mips.end > tex.mip_level_count()
+                || sel.layers.start > sel.layers.end
+                || sel.layers.end > tex.array_layer_count()
+            {
+                return Err(VulkanError::InvalidArgument(
+                    "transition_resources texture selector out of bounds",
+                ));
             }
+            (
+                sel.mips.start,
+                sel.mips.end - sel.mips.start,
+                sel.layers.start,
+                sel.layers.end - sel.layers.start,
+            )
         }
-        // SAFETY: `encoder.active` is recording outside a render pass; `layout` and `group`
-        // belong to `encoder.shared` and are retained in `encoder.uses`.
-        unsafe {
-            encoder.shared.raw.cmd_bind_descriptor_sets(
-                encoder.active,
-                vk::PipelineBindPoint::COMPUTE,
-                layout.raw(),
-                slot,
-                &[group.raw()],
-                offsets,
-            );
-        }
-        encoder.uses.bind_groups.push(group.clone());
-        encoder.record_cmd(1);
-    });
-    encoder.pass_binds = binds;
-    res
+        None => (0, tex.mip_level_count(), 0, tex.array_layer_count()),
+    };
+    if mc > 0 && lc > 0 {
+        enc.transition_subresources(tex, bm, mc, bl, lc, state_for_layout(layout));
+    }
+    Ok(())
 }
 
 /// Converts a WebGPU top-left-origin viewport into a Vulkan Y-flipped viewport

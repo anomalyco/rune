@@ -135,7 +135,7 @@ impl CommandEncoder {
         let (Some(src), Some(dst)) = (&source.buffer.raw, &destination.texture.raw) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
-            if let Err(err) = enc.copy_buffer_to_texture(
+            if let Err(err) = enc.copy_buffer_to_texture_aspect(
                 src,
                 source.layout.offset,
                 source.layout.bytes_per_row.unwrap_or(0),
@@ -144,6 +144,7 @@ impl CommandEncoder {
                 destination.mip_level,
                 destination.origin,
                 copy_size,
+                destination.aspect,
             ) {
                 report_vk_error(hub, &err);
             }
@@ -159,7 +160,7 @@ impl CommandEncoder {
         let (Some(src), Some(dst)) = (&source.texture.raw, &destination.buffer.raw) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
-            if let Err(err) = enc.copy_texture_to_buffer(
+            if let Err(err) = enc.copy_texture_to_buffer_aspect(
                 src,
                 source.mip_level,
                 source.origin,
@@ -168,6 +169,7 @@ impl CommandEncoder {
                 destination.layout.bytes_per_row.unwrap_or(0),
                 destination.layout.rows_per_image.unwrap_or(0),
                 copy_size,
+                source.aspect,
             ) {
                 report_vk_error(hub, &err);
             }
@@ -283,8 +285,18 @@ impl CommandEncoder {
     pub fn transition_resources<'a>(
         &mut self,
         _buffer_transitions: impl Iterator<Item = BufferTransition<&'a Buffer>>,
-        _texture_transitions: impl Iterator<Item = TextureTransition<&'a Texture>>,
+        texture_transitions: impl Iterator<Item = TextureTransition<&'a Texture>>,
     ) {
+        let texs: Vec<_> = texture_transitions.collect();
+        let hub = &self.hub;
+        self.with_enc(|enc| {
+            for tt in texs {
+                let Some(raw) = &tt.texture.raw else { continue };
+                if let Err(err) = super::super::pass_state::transition_texture_selector(enc, raw, tt.selector, tt.state) {
+                    report_vk_error(hub, &err);
+                }
+            }
+        });
     }
 
     pub fn push_debug_group(&mut self, _label: &str) {}
@@ -649,6 +661,12 @@ impl Drop for RenderPass<'_> {
         self.active = false;
         let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(enc) = guard.as_mut() else { return };
+        if let (Some(qs), Some(index)) = (self.occlusion_query_set.as_ref(), self.active_occlusion_query.take()) {
+            // SAFETY: closes an unclosed occlusion query before ending the render pass (VUID-07004).
+            unsafe { enc.shared.raw.cmd_end_query(enc.active, qs.raw(), index) };
+            enc.record_cmd(1);
+            self.hub.report_validation("RenderPass ended with an active occlusion query (missing end_occlusion_query)");
+        }
         // SAFETY: closes the render pass opened by `CommandEncoder::begin_render_pass`.
         unsafe { enc.shared.raw.cmd_end_render_pass(enc.active) };
         enc.record_cmd(1);
