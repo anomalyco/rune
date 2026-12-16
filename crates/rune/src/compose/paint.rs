@@ -11,6 +11,39 @@ use crate::render::pose::{PoseArmInput, StagedPoseOp};
 use crate::render::{Instance, LAYER_SCROLL_FADE_BLUR_PARAM, Renderer};
 use crate::runtime::{PreparedUiConsume, RuntimeCore};
 
+/// Glyph-atlas and cached-layer residency counters captured before an upload call so a mid-prepare
+/// eviction invalidates retained text/paint caches before the next frame.
+#[derive(Clone, Copy)]
+pub(super) struct AtlasPrepareBefore {
+    clock: u64,
+    outlines: u64,
+    resets: u64,
+    caches: usize,
+}
+
+impl AtlasPrepareBefore {
+    #[inline]
+    pub(super) fn capture(rt: &RuntimeCore) -> Self {
+        Self {
+            clock: rt.text.atlas.clock(),
+            outlines: rt.text.atlas.outlines.generation(),
+            resets: rt.text.atlas.resets(),
+            caches: rt.text.atlas.resident_caches.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_if_evicted(self, rt: &mut RuntimeCore) {
+        if rt.text.atlas.clock() != self.clock
+            || rt.text.atlas.outlines.generation() != self.outlines
+            || rt.text.atlas.resets() != self.resets
+            || rt.text.atlas.resident_caches.len() < self.caches
+        {
+            rt.invalidate_rendered_text();
+        }
+    }
+}
+
 /// Pre-checks `[prefix, retained, suffix]` before staging `StagedPoseOp::ArmAndDraw` (shared by
 /// native and web hosts) so frames carrying pose-incompatible effects, backdrop blurs, scroll-fade
 /// blurs, or layers overlapping/enclosing the retained range stay on normal partial damage instead
@@ -121,21 +154,10 @@ pub(crate) fn draw_default_ui(
         let _upload = StageGuard::enter(FrameStage::Upload);
         renderer.set_fade_stops(rt.fade_stops());
         crate::frame::host_step::sync_effect_slices(renderer, rt);
-        let (clock_before, outlines_before, resets_before, caches_before) = (
-            rt.text.atlas.clock(),
-            rt.text.atlas.outlines.generation(),
-            rt.text.atlas.resets(),
-            rt.text.atlas.resident_caches.len(),
-        );
+        let before = AtlasPrepareBefore::capture(rt);
         let paint = rt.paint_buffers_mut();
         renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
-        if rt.text.atlas.clock() != clock_before
-            || rt.text.atlas.outlines.generation() != outlines_before
-            || rt.text.atlas.resets() != resets_before
-            || rt.text.atlas.resident_caches.len() < caches_before
-        {
-            rt.invalidate_rendered_text();
-        }
+        before.invalidate_if_evicted(rt);
     }
     renderer.draw(encoder, target, clear);
 }
@@ -174,11 +196,7 @@ fn try_consume_staged_pose_ui(
             base_stream_rev,
         } => {
             let fade_stops = rt.fade_stops();
-            let (clock_before, outlines_before, resets_before) = (
-                rt.text.atlas.clock(),
-                rt.text.atlas.outlines.generation(),
-                rt.text.atlas.resets(),
-            );
+            let before = AtlasPrepareBefore::capture(rt);
             let armed_draw = {
                 let (paint, atlas) = (&rt.paint, &mut rt.text.atlas);
                 if let Some(bridge) = paint.present.as_deref()
@@ -212,12 +230,7 @@ fn try_consume_staged_pose_ui(
                     None
                 }
             };
-            if rt.text.atlas.clock() != clock_before
-                || rt.text.atlas.outlines.generation() != outlines_before
-                || rt.text.atlas.resets() != resets_before
-            {
-                rt.invalidate_rendered_text();
-            }
+            before.invalidate_if_evicted(rt);
             let Some(armed_draw) = armed_draw else {
                 if let Some(bridge) = rt.paint.present.as_deref_mut() {
                     bridge.record_pose_rejection(
@@ -267,11 +280,7 @@ impl<S: 'static> Frame<'_, S> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
         self.ui.set_effect_backdrops(self.rt.effect_backdrops());
-        let (clock_before, outlines_before, resets_before) = (
-            self.rt.core().text.atlas.clock(),
-            self.rt.core().text.atlas.outlines.generation(),
-            self.rt.core().text.atlas.resets(),
-        );
+        let before = AtlasPrepareBefore::capture(self.rt.core());
         let paint = self.rt.paint_buffers_mut();
         self.ui.prepare(
             self.device,
@@ -280,12 +289,7 @@ impl<S: 'static> Frame<'_, S> {
             paint.instances,
             self.size,
         );
-        if self.rt.core().text.atlas.clock() != clock_before
-            || self.rt.core().text.atlas.outlines.generation() != outlines_before
-            || self.rt.core().text.atlas.resets() != resets_before
-        {
-            self.rt.core_mut().invalidate_rendered_text();
-        }
+        before.invalidate_if_evicted(self.rt.core_mut());
     }
 
     /// Uploads custom instance `lists` back to back into [`Self::ui`] via
@@ -298,21 +302,12 @@ impl<S: 'static> Frame<'_, S> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
         self.ui.set_effect_backdrops(&[]);
-        let (clock_before, outlines_before, resets_before) = (
-            self.rt.core().text.atlas.clock(),
-            self.rt.core().text.atlas.outlines.generation(),
-            self.rt.core().text.atlas.resets(),
-        );
+        let before = AtlasPrepareBefore::capture(self.rt.core());
         let paint = self.rt.paint_buffers_mut();
         let out = self
             .ui
             .prepare_lists(self.device, self.queue, paint.atlas, lists, self.size);
-        if self.rt.core().text.atlas.clock() != clock_before
-            || self.rt.core().text.atlas.outlines.generation() != outlines_before
-            || self.rt.core().text.atlas.resets() != resets_before
-        {
-            self.rt.core_mut().invalidate_rendered_text();
-        }
+        before.invalidate_if_evicted(self.rt.core_mut());
         out
     }
 

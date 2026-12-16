@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use super::paint::draw_default_ui;
+use super::paint::{AtlasPrepareBefore, draw_default_ui};
 use super::{
     Compositor, CpuEffectSite, CpuFrame, CpuPaintFrame, DeviceKey, EffectSlot, Frame, GpuHandle,
     PaintBuffers, ScaledPaint, effect_slots_in,
@@ -205,18 +205,11 @@ impl PaintFrame<'_> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
         self.ui.set_effect_backdrops(self.core.effect_backdrops());
-        let (clock_before, outlines_before) = (
-            self.core.text.atlas.clock(),
-            self.core.text.atlas.outlines.generation(),
-        );
+        let before = AtlasPrepareBefore::capture(self.core);
         let paint = self.core.paint_buffers_mut();
         self.ui
             .prepare(self.device, self.queue, paint.atlas, paint.instances, self.size);
-        if self.core.text.atlas.clock() != clock_before
-            || self.core.text.atlas.outlines.generation() != outlines_before
-        {
-            self.core.invalidate();
-        }
+        before.invalidate_if_evicted(self.core);
     }
 
     /// Uploads custom instance `lists` back to back into [`Self::ui`] via
@@ -227,19 +220,12 @@ impl PaintFrame<'_> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
         self.ui.set_effect_backdrops(&[]);
-        let (clock_before, outlines_before) = (
-            self.core.text.atlas.clock(),
-            self.core.text.atlas.outlines.generation(),
-        );
+        let before = AtlasPrepareBefore::capture(self.core);
         let paint = self.core.paint_buffers_mut();
         let out = self
             .ui
             .prepare_lists(self.device, self.queue, paint.atlas, lists, self.size);
-        if self.core.text.atlas.clock() != clock_before
-            || self.core.text.atlas.outlines.generation() != outlines_before
-        {
-            self.core.invalidate();
-        }
+        before.invalidate_if_evicted(self.core);
         out
     }
 
