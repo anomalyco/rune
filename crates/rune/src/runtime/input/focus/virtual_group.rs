@@ -58,6 +58,7 @@ impl RuntimeCore {
         focused: usize,
         g: usize,
         items: &[usize],
+        physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
     ) -> Option<bool> {
         let (vl, list_path) = self.group_virtual_list(g, items)?;
@@ -95,6 +96,7 @@ impl RuntimeCore {
                     cur_row,
                     &labels,
                     t,
+                    physical_key,
                     tx,
                 );
                 return Some(matched);
@@ -134,6 +136,7 @@ impl RuntimeCore {
                             &list_path,
                             prev_focus.as_deref(),
                             items[paged],
+                            physical_key,
                             tx,
                         );
                         return Some(true);
@@ -160,6 +163,7 @@ impl RuntimeCore {
                         &list_path,
                         prev_focus.as_deref(),
                         focused,
+                        physical_key,
                         tx,
                     );
                     return Some(true);
@@ -180,6 +184,7 @@ impl RuntimeCore {
                         &list_path,
                         prev_focus.as_deref(),
                         sibling,
+                        physical_key,
                         tx,
                     );
                     return Some(true);
@@ -193,6 +198,7 @@ impl RuntimeCore {
                                 &list_path,
                                 prev_focus.as_deref(),
                                 focused,
+                                physical_key,
                                 tx,
                             );
                             return Some(true);
@@ -209,6 +215,7 @@ impl RuntimeCore {
                             &list_path,
                             prev_focus.as_deref(),
                             focused,
+                            physical_key,
                             tx,
                         );
                         return Some(true);
@@ -229,6 +236,7 @@ impl RuntimeCore {
             prefer_last,
             scan_dir,
             clamp_scan,
+            physical_key,
             tx,
         ) {
             tx.local_only = true;
@@ -460,6 +468,7 @@ impl RuntimeCore {
         list_path: &str,
         prev_focus: Option<&str>,
         target: usize,
+        physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
     ) {
         let moved = self
@@ -471,7 +480,7 @@ impl RuntimeCore {
             .flatten();
         self.focus_and_reveal(app, target, tx);
         if let Some(g) = self.live(group_path) {
-            self.run_focus_group_callbacks(app, g, target, moved, move_info, tx);
+            self.run_focus_group_callbacks(app, g, target, moved, move_info, physical_key, tx);
         } else {
             tx.local_only = true;
         }
@@ -488,6 +497,7 @@ impl RuntimeCore {
         list_path: &str,
         row_path: &str,
         prev_focus: Option<&str>,
+        physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
     ) {
         if let Some(target) = self.focused_index()
@@ -506,7 +516,7 @@ impl RuntimeCore {
                 let move_info = moved
                     .then(|| self.virtual_focus_group_move(list_path, target))
                     .flatten();
-                self.run_focus_group_callbacks(app, g, target, moved, move_info, tx);
+                self.run_focus_group_callbacks(app, g, target, moved, move_info, physical_key, tx);
                 return;
             }
         }
@@ -527,6 +537,7 @@ impl RuntimeCore {
         mut prefer_last: bool,
         scan_dir: isize,
         clamped: bool,
+        physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
     ) -> bool {
         let mut cur = start_row;
@@ -542,7 +553,7 @@ impl RuntimeCore {
                     self.mounted_row_group_items(group_path, list_path, &row_key)
                 {
                     let target = if prefer_last { last } else { first };
-                    self.focus_group_item(app, group_path, list_path, prev_focus, target, tx);
+                    self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx);
                     return true;
                 }
                 let Some(next) = next_row_in_dir(cur, len, scan_dir, clamped, start_row) else {
@@ -581,6 +592,7 @@ impl RuntimeCore {
                     list_path,
                     &row_path,
                     prev_focus,
+                    physical_key,
                     tx,
                 );
                 return true;
@@ -590,7 +602,7 @@ impl RuntimeCore {
             {
                 self.kbd.pending_virtual_focus = None;
                 let target = if prefer_last { last } else { first };
-                self.focus_group_item(app, group_path, list_path, prev_focus, target, tx);
+                self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx);
                 return true;
             }
             if self.live(&row_path).is_some() {
@@ -620,6 +632,7 @@ impl RuntimeCore {
         cur_row: Option<usize>,
         labels: &crate::el::virtual_rows::RowLabels,
         typed: &str,
+        physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
     ) -> bool {
         let now = self.now_clock();
@@ -679,6 +692,7 @@ impl RuntimeCore {
                 false,
                 0,
                 true,
+                physical_key,
                 tx,
             ) {
                 return true;

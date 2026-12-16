@@ -164,7 +164,7 @@ impl RuntimeCore {
     /// Transitions `armed_space` to `Idle` and delivers `on_pressing_change(false)` using `tx`.
     pub(in crate::runtime) fn disarm_space_in_tx(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> (bool, bool) {
         let Some((f, node_local)) = self.take_armed_space_cb() else { return (false, true) };
-        f(app.states(), false, tx);
+        tx.with_physical_key(None, |tx| f(app.states(), false, tx));
         (true, node_local)
     }
 

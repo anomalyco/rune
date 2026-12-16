@@ -663,7 +663,7 @@ impl RuntimeCore {
             })
             .flatten();
         let saved = pressing_cb.map(|(f, node_local)| {
-            f(app.states(), false, tx);
+            tx.with_physical_key(None, |tx| f(app.states(), false, tx));
             if node_local {
                 tx.local_only = true;
             }

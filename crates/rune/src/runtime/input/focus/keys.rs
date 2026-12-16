@@ -403,7 +403,7 @@ impl RuntimeCore {
     }
 
     /// `shown`: the focus highlight was visible before this key arrived.
-    pub(in crate::runtime) fn focus_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, shown: bool, layer_scope: Option<usize>, tx: &mut Tx) -> FocusKeyOutcome {
+    pub(in crate::runtime) fn focus_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, shown: bool, layer_scope: Option<usize>, physical_key: Option<crate::PhysicalKeyCode>, tx: &mut Tx) -> FocusKeyOutcome {
         use FocusKeyOutcome::{Handled, Ignored, Local};
         if tx.key_modifier_state.hyper() || tx.key_modifier_state.xkb_meta() {
             return Ignored;
@@ -417,7 +417,7 @@ impl RuntimeCore {
                 if !self.node_press_disabled(i)
                     && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
                 {
-                    f(app.states(), tx);
+                    tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
                     if self.is_node_local_only(i) { tx.local_only = true; }
                     return Handled;
                 }
@@ -427,7 +427,7 @@ impl RuntimeCore {
             return Ignored;
         }
         // Windows/Linux-style menu bar activation: plain F10 or pure Alt+<char> access keys.
-        if self.focus_menu_bar_key(app, ev, tx) {
+        if tx.with_physical_key(physical_key, |tx| self.focus_menu_bar_key(app, ev, tx)) {
             return Handled;
         }
         // With `Cx::option_tab`, Option-Tab (Shift-Option-Tab back) on macOS moves focus as Tab
@@ -507,7 +507,7 @@ impl RuntimeCore {
                 .filter(|&g| layer_scope.is_none_or(|l| self.node_inside_layer(g, l)))
         {
             let items: Vec<_> = (0..self.tree.nodes.len()).filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
-            if let Some(handled) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, tx) {
+            if let Some(handled) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, physical_key, tx) {
                 if handled { return Handled; }
             } else if !items.is_empty() {
                 let (backward, forward) = focus_group_arrow_dir(&self.tree.nodes[g], &ev.key);
@@ -550,7 +550,7 @@ impl RuntimeCore {
                             })
                     });
                     self.focus_and_reveal(app, target, tx);
-                    if self.run_focus_group_callbacks(app, g, target, moved, move_info, tx) {
+                    if self.run_focus_group_callbacks(app, g, target, moved, move_info, physical_key, tx) {
                         return Handled;
                     }
                     return Local;
@@ -562,7 +562,7 @@ impl RuntimeCore {
             if !self.node_press_disabled(i)
                 && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
             {
-                f(app.states(), tx);
+                tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
             }
@@ -587,14 +587,14 @@ impl RuntimeCore {
             if space && self.space_activates_on_release(i) {
                 return self.arm_space(app, i, tx);
             }
-            if self.link_key(app, i, tx) {
+            if tx.with_physical_key(physical_key, |tx| self.link_key(app, i, tx)) {
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
             }
             if !self.node_press_disabled(i)
                 && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
             {
-                f(app.states(), tx);
+                tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
             }
@@ -633,6 +633,7 @@ impl RuntimeCore {
         target: usize,
         moved: bool,
         move_info: Option<crate::FocusGroupMove>,
+        physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
     ) -> bool {
         let action = (self.roving_follows(g, target) && !self.node_press_disabled(target))
@@ -645,7 +646,7 @@ impl RuntimeCore {
         };
         let mut ran_any = false;
         if let Some(f) = action {
-            f(app.states(), tx);
+            tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
             if self.is_node_local_only(target) {
                 tx.local_only = true;
             }
