@@ -616,7 +616,7 @@ impl RuntimeCore {
         if !self.paint.is_snapshot() {
             self.finish_idle_frame_debug_cold();
         }
-        if crate::tooling::interaction::on() {
+        if crate::runtime::tooling_hooks::interaction_on() {
             let _commit = stage_if(self.commit.commits != commits0, FrameStage::Commit);
             self.interaction_built();
         }

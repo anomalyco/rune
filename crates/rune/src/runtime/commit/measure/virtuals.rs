@@ -453,7 +453,7 @@ impl Measurement<'_> {
                 }
             }
             #[cfg(debug_assertions)]
-            crate::tooling::perf_warn::overbuilt(path, el.cold.virtual_source, el.children.len(), v.range.len());
+            crate::runtime::tooling_hooks::overbuilt(path, el.cold.virtual_source, el.children.len(), v.range.len());
             let pinned = unmounted_pinned_indices(v);
             for (i, child) in el.children.iter().enumerate() {
                 if let Some(undo) = self.splice_undo.as_mut() {

@@ -709,11 +709,11 @@ impl RuntimeCore {
             return Some(false);
         }
         if !self.panic_recovery_enabled() {
-            let changed = crate::tooling::perf_warn::timed("poll", || app.poll(clock, one));
+            let changed = crate::runtime::tooling_hooks::timed("poll", || app.poll(clock, one));
             return Some(self.frame.record_poll(changed));
         }
         let _loc = LocationScopeGuard::enter(self.panic_location_capture_enabled());
-        match catch_unwind(AssertUnwindSafe(|| crate::tooling::perf_warn::timed("poll", || app.poll(clock, one)))) {
+        match catch_unwind(AssertUnwindSafe(|| crate::runtime::tooling_hooks::timed("poll", || app.poll(clock, one)))) {
             Ok(changed) => Some(self.frame.record_poll(changed)),
             Err(payload) => {
                 self.handle_caught_panic(app, PanicPhase::Poll, payload);

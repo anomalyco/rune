@@ -183,7 +183,7 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) memo_reuse: memo_reuse::MemoReuseCache,
     pub(in crate::runtime) a11y_reused: memo_reuse::A11yReusedTracker,
     apply_scratch: apply_scratch::ApplyScratch,
-    pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
+    pub(in crate::runtime) watch: crate::runtime::tooling_hooks::CommitWatch,
     /// Per-runtime sibling key diagnostics (duplicate keys, opt-in `--tree` warnings, strict mode).
     pub(in crate::runtime) key_diagnostics: crate::input::key_diagnostics::KeyDiagnostics,
     /// Bounded missing/duplicate/cyclic `OverlayTarget` diagnostics from the last commit.
@@ -630,8 +630,8 @@ use fired::Fired;
 impl RuntimeCore {
     pub(super) fn commit(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
         let _commit_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Commit);
-        let _first_view = crate::tooling::perf_warn::launch::FirstView::start(self.commit.commits == 0);
-        let budget = crate::tooling::perf_warn::budget::Commit::start();
+        let _first_view = crate::runtime::tooling_hooks::FirstView::start(self.commit.commits == 0);
+        let budget = crate::runtime::tooling_hooks::BudgetCommit::start();
         self.apply_playground(app);
         let _history = crate::memo::snapshot::enter();
         let global_commit = COMMITS.get() + 1;

@@ -443,7 +443,7 @@ impl TreeState {
         // A scrolling stage holds the root in a margin.
         let margin = |k: Option<&str>| k == Some("playground-margin");
         let wraps =
-            |k: &str| k == "playground-closed" || margin(Some(k)) || crate::playground::is_stage(k);
+            |k: &str| k == "playground-closed" || margin(Some(k)) || crate::runtime::tooling_hooks::is_playground_stage(k);
         let nodes = &self.nodes;
         self.app_root = nodes
             .iter()

@@ -137,6 +137,7 @@ pub(crate) use shared_state::{HostRuntime, shared_runtime_for_spec};
 pub(crate) mod subtree_capture;
 mod system_settings;
 mod text_fill;
+pub(crate) mod tooling_hooks;
 mod turn;
 mod types;
 mod virtual_items;

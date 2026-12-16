@@ -51,10 +51,10 @@ pub(in crate::runtime) struct Titlebar {
     set_changed: bool,
     /// What a run without a window draws for `App::titlebar` (`headless_chrome`), so a new
     /// `Cx::set_titlebar` or `Cx::titlebar_height` draws again.
-    headless: Option<(crate::Chrome, crate::Titlebar)>,
+    headless: Option<(crate::app::Chrome, crate::Titlebar)>,
     /// The resolved macOS chrome last computed by `headless_chrome`, kept current when
     /// `set_titlebar` runs so headless `--chrome` overlays and overlap checks follow it.
-    headless_chrome: crate::Chrome,
+    headless_chrome: crate::app::Chrome,
 }
 
 /// One entry in the committed bare `.window_drag()` / `.window_drag_only()` hit-test region, in

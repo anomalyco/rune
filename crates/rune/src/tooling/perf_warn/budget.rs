@@ -73,6 +73,18 @@ impl Commit {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+pub(crate) fn start_raw() -> Option<(Instant, bool)> {
+    Commit::start().0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+pub(crate) fn end_raw(state: (Instant, bool), why: u16) {
+    Commit(Some(state)).end(why);
+}
+
 /// The line for a commit that took `total` ms against `budget`, its phases timed in `times`.
 pub(crate) fn report(total: f64, budget: f64, times: [f64; PHASES], why: u16, left_out: u32) -> String {
     let [view, _, layout, text, _, apply] = times;

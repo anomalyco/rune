@@ -7,7 +7,7 @@ impl CommitState {
     pub(super) fn begin_watch(&mut self, why: u16) {
         self.commit_why |= why;
         self.a11y_commit_why |= why;
-        if crate::tooling::interaction::on() { self.watch.interaction.committed(why); }
+        if crate::runtime::tooling_hooks::interaction_on() { self.watch.interaction.committed(why); }
         self.watch.cause = why;
     }
 

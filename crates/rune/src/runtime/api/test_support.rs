@@ -76,7 +76,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn interaction_tracker(&mut self) -> &mut crate::tooling::interaction::Tracker { self.core_mut().interaction_tracker() }
+    pub(crate) fn interaction_tracker(&mut self) -> &mut dyn std::any::Any { self.core_mut().interaction_tracker() }
 
     #[cfg(test)]
     #[inline(always)]

@@ -596,8 +596,8 @@ impl Measurement<'_> {
                         let memo = self.enter_memo(emptied, &cx);
                         let build_orig = |this: &mut Self, cx: cx::CxCore| {
                             let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                            let (root, mut cx) = crate::hot::original_only(|| this.root_view(cx));
-                            let root = crate::hot::original_only(|| this.build_tree(root, &mut cx, tx, force_all, keep_windows, marks));
+                            let (root, mut cx) = crate::runtime::tooling_hooks::hot_original_only(|| this.root_view(cx));
+                            let root = crate::runtime::tooling_hooks::hot_original_only(|| this.build_tree(root, &mut cx, tx, force_all, keep_windows, marks));
                             (root, cx)
                         };
                         if recover {

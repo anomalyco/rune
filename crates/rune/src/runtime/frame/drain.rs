@@ -103,7 +103,7 @@ pub(in crate::runtime) fn drain_turn<C>(
                 run_round(ctx, round);
             }
             Some(DrainEffect::Capped) => {
-                crate::tooling::perf_warn::poll_round_cap(MAX_POLL_ROUNDS);
+                crate::runtime::tooling_hooks::poll_round_cap(MAX_POLL_ROUNDS);
                 return DrainOutcome {
                     rounds,
                     capped: true,

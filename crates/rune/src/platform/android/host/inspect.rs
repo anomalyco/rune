@@ -35,8 +35,7 @@ mod active {
     use crate::platform::android::bridge;
     use crate::platform::android::machine::Effect;
     use crate::platform::android::stack::inspect::{AndroidIntentEndpointSlot, PageStackInspect};
-    use crate::tooling::inspect_socket::mobile::MobileInspectBridge;
-    use crate::tooling::inspect_socket::transport::loopback::resolve_mobile_inspect_endpoint;
+    use crate::runtime::tooling_hooks::mobile_inspect;
 
     use super::super::emit::apply_view_schedule;
     use super::super::{HOST, Host};
@@ -86,24 +85,18 @@ mod active {
         }
         let explicit = EXPLICIT_ENDPOINT.with(|slot| slot.borrow().clone());
         let env_var = crate::env::var("RUNE_INSPECT_SOCKET");
-        let resolved = resolve_mobile_inspect_endpoint(
-            crate::tooling::dev_tooling_enabled(),
+        let resolved = mobile_inspect::resolve_endpoint(
             explicit.as_deref(),
             host.inspect_intent.as_deref(),
             env_var.as_deref(),
         );
         match resolved {
             Ok(Some(endpoint)) => {
-                match MobileInspectBridge::bind(
-                    &endpoint,
-                    crate::tooling::dev_tooling_enabled(),
-                    host.waker.clone(),
-                    None,
-                ) {
+                match mobile_inspect::bind(&endpoint, host.waker.clone(), None) {
                     Ok(bridge) => {
                         let label = bridge
                             .bound_tcp_addr()
-                            .map_or_else(|| endpoint.display_label(), |a| format!("tcp://{a}"));
+                            .map_or_else(|| endpoint.clone(), |a| format!("tcp://{a}"));
                         eprintln!("rune: android inspect socket listening on {label}");
                         host.inspect = Some(bridge);
                     }
