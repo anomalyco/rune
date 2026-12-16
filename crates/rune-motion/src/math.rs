@@ -68,6 +68,12 @@ pub fn sin_cos(x: f32) -> (f32, f32) {
 #[inline(always)]
 #[allow(clippy::approx_constant)]
 fn reduce_pio2(x: f32) -> (u32, f32) {
+    if !x.is_finite() {
+        return (0, 0.0);
+    }
+    if x.abs() > 1e5 {
+        return reduce_pio2_wide(x);
+    }
     if FUSED {
         // Two-part Cody–Waite in f32; exact enough with fused steps for |q| < 2^20.
         const HI: f32 = 1.570_796_4; // f32 nearest π/2
@@ -76,14 +82,61 @@ fn reduce_pio2(x: f32) -> (u32, f32) {
         let r = fma(-q, LO, fma(-q, HI, x));
         (q as i32 as u32, r)
     } else {
-        // No FMA: reduce in f64, where the products are exact enough.
+        // No FMA: reduce in f64, where the products are exact enough for |x| ≤ 1e5.
         const PIO2_HI: f64 = 1.570_796_326_734_125_6;
         const PIO2_LO: f64 = 6.077_100_506_506_192e-11;
-        let xd = x as f64;
+        let xd = f64::from(x);
         let q = (xd * core::f64::consts::FRAC_2_PI).round();
         let r = ((xd - q * PIO2_HI) - q * PIO2_LO) as f32;
         (q as i64 as u32, r)
     }
+}
+
+/// Exact Payne–Hanek reduction for finite `|x| > 1e5`, keeping `sin_cos` deterministic and
+/// phase-accurate through `f32::MAX`.
+#[cold]
+#[inline(never)]
+fn reduce_pio2_wide(x: f32) -> (u32, f32) {
+    // First 256 fractional bits of 2/π (big-endian).
+    const INV_PIO2: [u64; 4] = [
+        0xa2f9_836e_4e44_1529,
+        0xfc27_57d1_f534_ddc0,
+        0xdb62_9599_3c43_9041,
+        0xfe51_63ab_debb_c561,
+    ];
+    // (π/2) · 2^-126, converting the signed 126-bit fractional remainder to radians.
+    const FRAC_PI_2_SCALE: f64 = core::f64::consts::FRAC_PI_2 * f64::from_bits((1023_u64 - 126) << 52);
+
+    let bits = x.to_bits();
+    let neg = (bits >> 31) != 0;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    debug_assert!(16 <= exp && exp <= 127);
+    let mant = u128::from((bits & 0x007f_ffff) | 0x0080_0000);
+    // |x| = mant · 2^scale; for |x| > 1e5, exp is in [16, 127] so scale is in [-7, 104].
+    let scale = exp - 23;
+
+    let mut prod = [0_u64; 6];
+    let mut carry = 0_u128;
+    for i in (0..4).rev() {
+        let acc = mant * u128::from(INV_PIO2[i]) + carry;
+        prod[i + 2] = acc as u64;
+        carry = acc >> 64;
+    }
+    prod[1] = carry as u64;
+
+    // Extract bits [rshift .. rshift + 128) so bits 127..=126 hold floor(|x| · 2/π) mod 4 and
+    // bits 125..=0 hold 126 fractional bits. rshift = 130 - scale is in [26, 137].
+    let rshift = (130 - scale) as u32;
+    let idx = 5 - (rshift / 64) as usize;
+    let bit_shift = rshift % 64;
+    let low = (u128::from(prod[idx - 1]) << 64) | u128::from(prod[idx]);
+    let hi = (u128::from(prod[idx - 3]) << 64) | u128::from(prod[idx - 2]);
+    let window = if bit_shift == 0 { low } else { (low >> bit_shift) | (hi << (128 - bit_shift)) };
+
+    let q_abs = (window.wrapping_add(1_u128 << 125) >> 126) as u32;
+    let rem = ((window << 2) as i128) >> 2;
+    let r_abs = ((rem as f64) * FRAC_PI_2_SCALE) as f32;
+    if neg { (q_abs.wrapping_neg() & 3, -r_abs) } else { (q_abs & 3, r_abs) }
 }
 
 #[cfg(test)]

@@ -64,7 +64,7 @@ impl PropClass {
     /// colour and presence take a short fade (capped at `REDUCED_FADE`, never lengthened); the
     /// user's own gestures are untouched.
     pub fn reduce(self, curve: Curve) -> Curve {
-        if curve.is_instant() {
+        if is_reduced_instant(curve) {
             return Curve::Instant;
         }
         if matches!(curve, Curve::Decay(_)) {
@@ -96,7 +96,7 @@ impl PropClass {
     /// to [`Self::reduce`] (spatial, scale, rotation, shape, and blur still snap to
     /// [`Curve::Instant`]).
     pub fn reduce_preserving_easing(self, curve: Curve) -> Curve {
-        if curve.is_instant() {
+        if is_reduced_instant(curve) {
             return Curve::Instant;
         }
         match (self, curve) {
@@ -107,6 +107,16 @@ impl PropClass {
             }
             _ => self.reduce(curve),
         }
+    }
+}
+
+/// Whether `curve` stays instant under Reduce Motion. Positive-infinity tween and Hermite
+/// durations stay non-instant here so [`PropClass::reduce`] caps them at [`REDUCED_FADE`].
+#[inline]
+fn is_reduced_instant(curve: Curve) -> bool {
+    match curve {
+        Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } if duration == f32::INFINITY => false,
+        _ => curve.is_instant(),
     }
 }
 
