@@ -79,8 +79,8 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
     assert!(
         rune_manifest
             .lines()
-            .any(|l| l.trim_start().starts_with(r#"web-browser = ["rune-image/web-browser", "rune-text/web-browser"]"#)),
-        "feature `web-browser` must forward to rune-image and rune-text in crates/rune/Cargo.toml"
+            .any(|l| l.trim_start().starts_with(r#"web-browser = ["text-full", "rune-image/web-browser", "rune-text/web-browser"]"#)),
+        "feature `web-browser` must forward to text-full, rune-image, and rune-text in crates/rune/Cargo.toml"
     );
 }
 

@@ -112,7 +112,7 @@ pub use fonts::{
 pub use hash::{
     HangingIndent, LineLayout, Source as CaseSource, TextCase, byte_ordered, directed, elide_key,
     last_line_fill, layout_height, layout_height_with_mode, mix_element_features,
-    mix_family_features, mix_inline_boxes, mix_line_height_mode, mix_line_layouts,
+    mix_family_features, mix_inline_boxes, mix_language, mix_line_height_mode, mix_line_layouts,
     mix_line_widgets, mix_mono_tab_columns, mix_no_wrap_ranges, mix_span_boxes, mix_span_styles,
     pretty_wrap, set_pretty_wrap, shape_key, shape_key_certified, spec_height,
     spec_height_with_mode, stream_height_lag, text_hash, text_hash_certified, text_width,

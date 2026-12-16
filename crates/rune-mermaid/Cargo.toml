@@ -7,7 +7,7 @@ description = "Native Mermaid diagrams for Rune (17 diagram types), drawn with R
 
 [dependencies]
 procwatch = { workspace = true }
-rune = { workspace = true }
+rune = { workspace = true, features = ["text-full"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }

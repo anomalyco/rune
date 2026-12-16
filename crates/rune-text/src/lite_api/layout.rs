@@ -12,6 +12,7 @@ use super::block::{Block, CodeBlockLayout};
 use super::dir::{Direction, Flow, TextDir};
 use super::engine::{Alignment, BrokenParagraph};
 use super::hash::{HangingIndent, LineLayout};
+use super::locales::Language;
 use super::span::{PillChip, Span};
 use super::styles::{InlineBoxRun, LineHeightMode, LineWidgetRun, SpanBoxRun, SpanStyle};
 
@@ -65,6 +66,7 @@ pub struct TextInput<'a> {
     pub by_line: bool,
     pub by_paragraph: bool,
     pub dir: TextDir,
+    pub language: Option<Language>,
 }
 
 impl<'a> TextInput<'a> {
@@ -97,6 +99,7 @@ impl<'a> TextInput<'a> {
             by_line: false,
             by_paragraph: false,
             dir: TextDir::Auto,
+            language: None,
         }
     }
 }
@@ -110,6 +113,7 @@ pub struct RichLayoutOptions {
     byte_order: bool,
     mono_tab_columns: NonZeroU8,
     line_height_mode: LineHeightMode,
+    language: Option<Language>,
 }
 
 impl Default for RichLayoutOptions {
@@ -126,6 +130,7 @@ impl RichLayoutOptions {
             byte_order: false,
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: LineHeightMode::Relative,
+            language: None,
         }
     }
     pub fn align(mut self, align: Alignment) -> Self { self.align = align; self }
@@ -135,6 +140,20 @@ impl RichLayoutOptions {
     pub fn byte_order(mut self, enabled: bool) -> Self { self.byte_order = enabled; self }
     pub fn mono_tab_columns(mut self, columns: NonZeroU8) -> Self { self.mono_tab_columns = columns; self }
     pub fn line_height_mode(mut self, mode: LineHeightMode) -> Self { self.line_height_mode = mode; self }
+    pub fn language(mut self, tag: impl AsRef<str>) -> Self {
+        let t = tag.as_ref().trim();
+        if t.is_empty() {
+            self.language = None;
+        } else if let Ok(l) = Language::parse(t) {
+            self.language = Some(l);
+        }
+        self
+    }
+    #[doc(hidden)]
+    pub const fn with_language(mut self, language: Option<Language>) -> Self {
+        self.language = language;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]

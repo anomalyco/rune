@@ -7,6 +7,7 @@ use rune_core::color::Color;
 use rune_core::tok::Family;
 
 use super::deco::SPAN_RADIUS;
+use super::locales::Language;
 
 #[doc(hidden)]
 pub const INLINE_BOX: u64 = 1 << 60;
@@ -120,6 +121,7 @@ pub struct SpanStyle {
     expand_line_height: Option<bool>,
     line_height_mode: Option<LineHeightMode>,
     letter_spacing: Option<FinitePt>,
+    lang: Option<Language>,
 }
 
 impl SpanStyle {
@@ -143,6 +145,15 @@ impl SpanStyle {
     pub fn expand_line_height(mut self, expand: bool) -> Self { self.expand_line_height = Some(expand); self }
     pub fn line_height_mode(mut self, mode: LineHeightMode) -> Self { self.line_height_mode = Some(mode); self }
     pub fn letter_spacing(mut self, points: f32) -> Self { self.letter_spacing = FinitePt::new(points); self }
+    pub fn lang(mut self, tag: impl AsRef<str>) -> Self {
+        let trimmed = tag.as_ref().trim();
+        if !trimmed.is_empty()
+            && let Ok(lang) = Language::parse(trimmed)
+        {
+            self.lang = Some(lang);
+        }
+        self
+    }
     pub const fn start(&self) -> u32 { self.start }
     pub const fn end(&self) -> u32 { self.end }
     pub const fn range(&self) -> Range<usize> { self.start as usize..self.end as usize }
@@ -153,6 +164,7 @@ impl SpanStyle {
     pub const fn span_expand_line_height(&self) -> Option<bool> { self.expand_line_height }
     pub const fn span_line_height_mode(&self) -> Option<LineHeightMode> { self.line_height_mode }
     pub fn span_letter_spacing(&self) -> Option<f32> { self.letter_spacing.map(FinitePt::get) }
+    pub const fn span_lang(&self) -> Option<Language> { self.lang }
     pub fn has_effect(&self) -> bool {
         self.family.is_some()
             || !self.features.is_empty()
@@ -160,6 +172,7 @@ impl SpanStyle {
             || self.expand_line_height.is_some()
             || self.line_height_mode.is_some()
             || self.letter_spacing.is_some()
+            || self.lang.is_some()
     }
     pub fn with_range(&self, start: u32, end: u32) -> Self {
         let mut copy = self.clone();
