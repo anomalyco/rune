@@ -248,27 +248,47 @@ impl<T, const N: usize> SmallBuf<T, N> {
     }
 
     /// Drops all elements while keeping current inline or heap capacity.
+    ///
+    /// If an element's `Drop` implementation panics, an unwind guard drops all
+    /// remaining trailing elements and leaves `len == 0` so no `Some` element
+    /// is stranded outside `0..len`.
+    #[inline]
     pub fn clear(&mut self) {
-        match &mut self.0 {
-            SmallBufRepr::Inline { buf, len } => {
-                let old_len = core::mem::replace(len, 0);
-                for slot in &mut buf[..old_len] {
-                    *slot = None;
-                }
-            }
-            SmallBufRepr::Heap(vec) => vec.clear(),
-        }
+        self.truncate(0);
     }
 
     /// Shortens the buffer, keeping the first `new_len` elements and dropping
     /// the rest.
+    ///
+    /// If an element's `Drop` implementation panics, an unwind guard drops all
+    /// remaining trailing elements in `new_len..old_len` and leaves
+    /// `len == new_len` so no `Some` element is stranded outside `0..len`.
     pub fn truncate(&mut self, new_len: usize) {
+        struct TruncateGuard<'a, T> {
+            slots: &'a mut [Option<T>],
+            next: usize,
+        }
+        impl<T> Drop for TruncateGuard<'_, T> {
+            fn drop(&mut self) {
+                while self.next < self.slots.len() {
+                    let idx = self.next;
+                    self.next += 1;
+                    drop(self.slots[idx].take());
+                }
+            }
+        }
         match &mut self.0 {
             SmallBufRepr::Inline { buf, len } => {
                 if new_len < *len {
                     let old_len = core::mem::replace(len, new_len);
-                    for slot in &mut buf[new_len..old_len] {
-                        *slot = None;
+                    let mut guard = TruncateGuard {
+                        slots: &mut buf[new_len..old_len],
+                        next: 0,
+                    };
+                    while guard.next < guard.slots.len() {
+                        let idx = guard.next;
+                        guard.next += 1;
+                        drop(guard.slots[idx].take());
                     }
                 }
             }

@@ -883,3 +883,68 @@ fn bitflags_from_name_iter_and_numeric_fmt() {
     assert_eq!(format!("{:X}", Mode::from_bits_retain(0x2a)), "2A");
     assert_eq!(format!("{:#04x}", Mode::A), "0x01");
 }
+
+#[test]
+fn small_buf_clear_and_truncate_drop_remaining_elements_on_drop_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct PanicDrop {
+        id: u32,
+        should_panic: bool,
+        drops: Rc<Cell<usize>>,
+    }
+
+    impl PanicDrop {
+        fn new(id: u32, should_panic: bool, drops: &Rc<Cell<usize>>) -> Self {
+            Self {
+                id,
+                should_panic,
+                drops: Rc::clone(drops),
+            }
+        }
+    }
+
+    impl Drop for PanicDrop {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+            if self.should_panic && !std::thread::panicking() {
+                panic!("drop panic");
+            }
+        }
+    }
+
+    // Inline clear() must drop remaining trailing elements when a Drop panics.
+    let clear_drops = Rc::new(Cell::new(0));
+    let mut buf: SmallBuf<PanicDrop, 5> = SmallBuf::new();
+    for id in 0..5 {
+        buf.push(PanicDrop::new(id, id == 1, &clear_drops));
+    }
+    assert!(!buf.spilled());
+    assert!(catch_unwind(AssertUnwindSafe(|| buf.clear())).is_err());
+    assert_eq!(clear_drops.get(), 5);
+    assert_eq!(buf.len(), 0);
+    assert!(!buf.spilled());
+    buf.push(PanicDrop::new(99, false, &clear_drops));
+    assert_eq!(buf.len(), 1);
+    assert_eq!(buf[0].id, 99);
+    assert!(!buf.spilled());
+    assert_eq!(clear_drops.get(), 5);
+    drop(buf);
+    assert_eq!(clear_drops.get(), 6);
+
+    // Inline truncate(2) must drop remaining trailing elements and keep 0..2.
+    let trunc_drops = Rc::new(Cell::new(0));
+    let mut trunc_buf: SmallBuf<PanicDrop, 5> = SmallBuf::new();
+    for id in 0..5 {
+        trunc_buf.push(PanicDrop::new(id, id == 2, &trunc_drops));
+    }
+    assert!(!trunc_buf.spilled());
+    assert!(catch_unwind(AssertUnwindSafe(|| trunc_buf.truncate(2))).is_err());
+    assert_eq!(trunc_drops.get(), 3);
+    assert_eq!(trunc_buf.len(), 2);
+    assert!(!trunc_buf.spilled());
+    let kept: Vec<u32> = trunc_buf.iter().map(|item| item.id).collect();
+    assert_eq!(kept, vec![0, 1]);
+    drop(trunc_buf);
+    assert_eq!(trunc_drops.get(), 5);
+}
