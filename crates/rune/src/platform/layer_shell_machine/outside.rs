@@ -94,7 +94,7 @@ pub(crate) fn target_outputs(
         return overlay_output.into_iter().collect();
     }
     let mut out = connected_outputs.to_vec();
-    out.sort_unstable();
+    rune_core::sort::sort_u32(&mut out);
     out.dedup();
     out
 }
@@ -266,7 +266,7 @@ fn coalesce_pieces(pieces: &mut Vec<[i32; 4]>) {
             break;
         }
     }
-    pieces.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(pieces, |a, b| a < b);
 }
 
 /// True when `(x, y)` lies inside `[0, bounds.0) x [0, bounds.1)` and outside every grown hole

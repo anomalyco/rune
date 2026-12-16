@@ -1,0 +1,1 @@
+- Replace all 13 non-test `core::slice` sort call sites under `rune::platform` with shared `rune_core::sort` helpers (`sort_u32`, `sort_u32_pairs`, `small_sort_unstable_by`, and `sort_by_u64_key_stable`) using fully qualified paths so LLVM drops duplicate `ipnsort`/`driftsort` instantiations without changing ordering, stability, imports, or crate dependencies.

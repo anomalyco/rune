@@ -368,11 +368,11 @@ impl InCanvasManager {
 
     pub(super) fn resort_z_order(&mut self) {
         let slots = &self.slots;
-        self.z_order.sort_by_key(|&idx| {
+        rune_core::sort::sort_by_u64_key_stable(&mut self.z_order, |&idx| {
             slots
                 .get(idx)
                 .and_then(Option::as_ref)
-                .map_or(ZBand::NormalWindow, Slot::z_band)
+                .map_or(ZBand::NormalWindow, Slot::z_band) as u64
         });
         self.dirty_composite = true;
     }

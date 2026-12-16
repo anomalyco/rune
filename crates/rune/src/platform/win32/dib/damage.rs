@@ -226,6 +226,8 @@ pub(crate) fn plan_damage(rects: &[[u32; 4]], size: (u32, u32)) -> BlitPlan {
         return BlitPlan::Bounds(bounds);
     }
 
-    disjoint[..len].sort_unstable_by_key(|r| (r.y0, r.x0, r.y1, r.x1));
+    rune_core::sort::small_sort_unstable_by(&mut disjoint[..len], |a, b| {
+        (a.y0, a.x0, a.y1, a.x1) < (b.y0, b.x0, b.y1, b.x1)
+    });
     BlitPlan::Clipped { bounds, rects: disjoint, len }
 }

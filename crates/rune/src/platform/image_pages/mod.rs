@@ -622,7 +622,7 @@ fn away(image: &Image, runs: &[(u32, u32)], samples: u32, enough: u32) -> (bool,
 /// coalesced (`join(runs, 0)`).
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 fn strip_isolated_samples(runs: &mut Runs, sampled: &mut Vec<u32>) {
-    sampled.sort_unstable();
+    rune_core::sort::sort_u32(sampled);
     sampled.dedup();
     runs.retain(|&(first, len)| len > 1 || sampled.binary_search(&first).is_err());
 }
@@ -636,18 +636,22 @@ fn cap_runs(mut runs: Runs, max_pages: u32) -> Runs {
     if total <= u64::from(max_pages) {
         return runs;
     }
-    runs.sort_unstable_by_key(|&(first, len)| (std::cmp::Reverse(len), first));
+    // Pack `(!len, first)` in place to sort descending by `len`, ascending by `first`.
+    for run in &mut runs {
+        *run = (!run.1, run.0);
+    }
+    rune_core::sort::sort_u32_pairs(&mut runs);
     let mut kept = Runs::new();
     let mut rem = max_pages;
-    for (first, len) in runs {
+    for (inv_len, first) in runs {
         if rem == 0 {
             break;
         }
-        let take = len.min(rem);
+        let take = (!inv_len).min(rem);
         kept.push((first, take));
         rem -= take;
     }
-    kept.sort_unstable();
+    rune_core::sort::sort_u32_pairs(&mut kept);
     kept
 }
 
@@ -685,7 +689,7 @@ fn push_page(runs: &mut Runs, page: u32) {
 /// `runs` sorted, with neighbours and near neighbours (at most `gap` pages apart) merged.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 fn join(mut runs: Runs, gap: u32) -> Runs {
-    runs.sort_unstable();
+    rune_core::sort::sort_u32_pairs(&mut runs);
     let mut out = Runs::with_capacity(runs.len());
     for (first, pages) in runs {
         match out.last_mut() {

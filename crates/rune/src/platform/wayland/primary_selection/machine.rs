@@ -629,7 +629,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
                 effects.push(Effect::CancelRead { attempt: active.attempt });
             }
             let mut seat_ids: Vec<SeatId> = state.seats.keys().copied().collect();
-            seat_ids.sort_unstable();
+            rune_core::sort::sort_u32(&mut seat_ids);
             for seat in seat_ids {
                 if let Some(mut info) = state.seats.remove(&seat) {
                     while let Some(offer) = info.pending_offers.pop_front() {

@@ -430,7 +430,7 @@ impl SharedGlobals {
                 })
             })
             .unwrap_or_default();
-        ids.sort_unstable();
+        rune_core::sort::sort_u32(&mut ids);
         ids.dedup();
         ids
     }
