@@ -10,8 +10,8 @@ use crate::dict::{MAX_TRANSFORMED_WORD_LEN, MAX_WORD_LEN, MIN_WORD_LEN, decode_w
 use crate::error::{BrotliError, try_vec_with_capacity};
 use crate::huffman::{HuffmanTable, HuffmanTreeGroup};
 use crate::tables::{
-    BLOCK_LEN_PREFIX, CMD_LUT, INITIAL_DIST_RB, MAX_ALLOWED_DISTANCE, MAX_META_BLOCK_LEN,
-    NUM_BLOCK_LENGTH_CODES, NUM_DISTANCE_SHORT_CODES, NUM_INSERT_AND_COPY_CODES, NUM_LITERAL_CODES,
+    BLOCK_LEN_PREFIX, CMD_LUT, INITIAL_DIST_RB, MAX_ALLOWED_DISTANCE, NUM_BLOCK_LENGTH_CODES,
+    NUM_DISTANCE_SHORT_CODES, NUM_INSERT_AND_COPY_CODES, NUM_LITERAL_CODES,
     SHORT_DIST_INDEX_OFFSET, SHORT_DIST_VALUE_OFFSET, WINDOW_GAP, decode_window_bits,
     distance_alphabet_size,
 };
@@ -25,10 +25,14 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>, BrotliError> {
 }
 
 /// Decompresses an RFC 7932 Brotli stream, returning [`BrotliError::OutputLimitExceeded`] before
-/// allocating or emitting beyond `max_output_bytes`.
+/// allocating or emitting beyond `max_output_bytes` and [`BrotliError::InvalidPadding`] if
+/// trailing bytes follow the final meta-block.
 pub fn decompress_limit(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>, BrotliError> {
     let mut out = Vec::new();
-    decompress_into(input, &mut out, max_output_bytes)?;
+    let consumed = decompress_into(input, &mut out, max_output_bytes)?;
+    if consumed != input.len() {
+        return Err(BrotliError::InvalidPadding);
+    }
     Ok(out)
 }
 
@@ -242,7 +246,7 @@ impl BlockStream {
         if num_types == 1 {
             return Ok(Self {
                 curr_type: 0,
-                remaining: MAX_META_BLOCK_LEN,
+                remaining: 0,
                 switch: BlockSwitch::Single,
             });
         }
@@ -261,11 +265,28 @@ impl BlockStream {
         })
     }
 
+    #[inline]
     fn num_types(&self) -> usize {
         match &self.switch {
             BlockSwitch::Single => 1,
             BlockSwitch::Multi { num_types, .. } => *num_types,
         }
+    }
+
+    #[inline]
+    fn is_multi(&self) -> bool {
+        matches!(self.switch, BlockSwitch::Multi { .. })
+    }
+
+    #[inline]
+    fn next_type(&mut self, bits: &mut BitReader<'_>) -> Result<usize, BrotliError> {
+        if self.is_multi() {
+            if self.remaining == 0 {
+                self.advance_block(bits)?;
+            }
+            self.remaining -= 1;
+        }
+        Ok(self.curr_type)
     }
 
     fn advance_block(&mut self, bits: &mut BitReader<'_>) -> Result<(), BrotliError> {
@@ -363,11 +384,8 @@ fn decode_compressed_metablock(
 
     while meta_remaining > 0 {
         let bit_start = bits.bit_pos();
-        if cmd_block.remaining == 0 {
-            cmd_block.advance_block(bits)?;
-        }
-        let cmd_code = usize::from(cmd_trees.decode(cmd_block.curr_type, bits)?);
-        cmd_block.remaining -= 1;
+        let cmd_type = cmd_block.next_type(bits)?;
+        let cmd_code = usize::from(cmd_trees.decode(cmd_type, bits)?);
 
         let cmd = CMD_LUT[cmd_code];
         let insert_len =
@@ -383,18 +401,19 @@ fn decode_compressed_metablock(
             let emitted = out.len() - out_base;
             let mut p1 = if emitted >= 1 { out[out.len() - 1] } else { 0 };
             let mut p2 = if emitted >= 2 { out[out.len() - 2] } else { 0 };
-            let mut ctx_lut = context_lookup(ctx_modes[lit_block.curr_type]);
-            let mut cmap_off = lit_block.curr_type << LITERAL_CONTEXT_BITS;
+            let mut lit_type = lit_block.curr_type;
+            let mut ctx_lut = context_lookup(ctx_modes[lit_type]);
+            let mut cmap_off = lit_type << LITERAL_CONTEXT_BITS;
             for _ in 0..insert_len {
-                if lit_block.remaining == 0 {
-                    lit_block.advance_block(bits)?;
-                    ctx_lut = context_lookup(ctx_modes[lit_block.curr_type]);
-                    cmap_off = lit_block.curr_type << LITERAL_CONTEXT_BITS;
+                let next_lit_type = lit_block.next_type(bits)?;
+                if next_lit_type != lit_type {
+                    lit_type = next_lit_type;
+                    ctx_lut = context_lookup(ctx_modes[lit_type]);
+                    cmap_off = lit_type << LITERAL_CONTEXT_BITS;
                 }
                 let ctx = usize::from(ctx_lut[usize::from(p1)] | ctx_lut[usize::from(p2) | 256]);
                 let tree_idx = usize::from(lit_cmap[cmap_off + ctx]);
                 let lit = lit_trees.decode(tree_idx, bits)? as u8;
-                lit_block.remaining -= 1;
                 out.push(lit);
                 p2 = p1;
                 p1 = lit;
@@ -408,14 +427,10 @@ fn decode_compressed_metablock(
         let (dist, is_code0) = if cmd.implicit_distance {
             (dist_ring.last(), true)
         } else {
-            if dist_block.remaining == 0 {
-                dist_block.advance_block(bits)?;
-            }
+            let dist_type = dist_block.next_type(bits)?;
             let dctx = usize::from(cmd.dist_context);
-            let dtree_idx =
-                usize::from(dist_cmap[(dist_block.curr_type << DISTANCE_CONTEXT_BITS) + dctx]);
+            let dtree_idx = usize::from(dist_cmap[(dist_type << DISTANCE_CONTEXT_BITS) + dctx]);
             let dcode = usize::from(dist_trees.decode(dtree_idx, bits)?);
-            dist_block.remaining -= 1;
             decode_distance(bits, dcode, npostfix, ndirect, dist_ring)?
         };
 
