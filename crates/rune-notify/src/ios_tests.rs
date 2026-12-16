@@ -7,7 +7,10 @@ use super::ios_format::{
     is_custom_action, permission_from_grant, presentation_options, response_dedup_key,
     select_badge_strategy, strip_interior_nuls,
 };
-use super::{Action, Click, Permission, clear_badge, deliver_or_buffer, on_click, prepare, set_badge};
+use super::{
+    Action, Click, Permission, PermissionOptions, clear_badge, deliver_or_buffer, on_click,
+    prepare, set_badge,
+};
 
 fn reset_dispatch() {
     *super::handler().lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -24,6 +27,19 @@ fn ios_auth_options_match_un_constants_and_gate_sound() {
     assert_eq!(auth_options(false), AUTH_BADGE | AUTH_ALERT);
     assert_eq!(auth_options(false) & AUTH_SOUND, 0);
     assert_eq!(auth_options(true), AUTH_BADGE | AUTH_ALERT | AUTH_SOUND);
+}
+
+#[test]
+fn ios_permission_options_map_to_auth_options() {
+    let silent = PermissionOptions::new();
+    assert_eq!(auth_options(silent.has_sound()), AUTH_BADGE | AUTH_ALERT);
+    assert_eq!(auth_options(silent.has_sound()) & AUTH_SOUND, 0);
+
+    let with_sound = silent.sound(true);
+    assert_eq!(auth_options(with_sound.has_sound()), AUTH_BADGE | AUTH_ALERT | AUTH_SOUND);
+
+    let silenced = with_sound.sound(false);
+    assert_eq!(auth_options(silenced.has_sound()), AUTH_BADGE | AUTH_ALERT);
 }
 
 #[test]

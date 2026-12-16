@@ -79,18 +79,20 @@ fn panicking_completion_callbacks_do_not_unwind_across_objc_blocks() {
         "permission_on completion block unwound across ObjC FFI boundary"
     );
 
-    UNWOUND.store(false, Ordering::SeqCst);
-    // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
-    autoreleasepool(|| unsafe {
-        let center = new_obj(cls);
-        request_permission_on(center.as_ptr(), |_| {
-            panic!("request_permission callback panic");
+    for opts in [PermissionOptions::new(), PermissionOptions::new().sound(true)] {
+        UNWOUND.store(false, Ordering::SeqCst);
+        // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
+        autoreleasepool(|| unsafe {
+            let center = new_obj(cls);
+            request_permission_on(center.as_ptr(), opts, |_| {
+                panic!("request_permission callback panic");
+            });
         });
-    });
-    assert!(
-        !UNWOUND.load(Ordering::SeqCst),
-        "request_permission_on completion block unwound across ObjC FFI boundary"
-    );
+        assert!(
+            !UNWOUND.load(Ordering::SeqCst),
+            "request_permission_on completion block unwound across ObjC FFI boundary"
+        );
+    }
 
     unsafe fn panic_add(_: &Notification) {
         panic!("post add callback panic");

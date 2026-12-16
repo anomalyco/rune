@@ -1,4 +1,5 @@
-//! The system's notification permission for this app (`permission`, `request_permission`).
+//! The system's notification permission for this app (`permission`, `request_permission`,
+//! `request_permission_with_options`).
 
 use std::sync::Arc;
 
@@ -32,6 +33,35 @@ impl Permission {
     /// Whether notifications can be delivered (`Allowed` or `Provisional`).
     pub const fn is_allowed(self) -> bool {
         matches!(self, Self::Allowed | Self::Provisional)
+    }
+}
+
+/// Options passed to [`request_permission_with_options`].
+///
+/// Defaults match [`request_permission`]: notifications stay silent unless [`Self::sound`] is
+/// opted into (`PermissionOptions::new().sound(true)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PermissionOptions {
+    sound: bool,
+}
+
+impl PermissionOptions {
+    /// Creates default permission options (silent: `sound == false`).
+    pub const fn new() -> Self {
+        Self { sound: false }
+    }
+
+    /// Opts into requesting sound authorization alongside banners and badges on platforms that
+    /// gate notification sound on permission (macOS and iOS `UNAuthorizationOptionSound`).
+    pub const fn sound(mut self, sound: bool) -> Self {
+        self.sound = sound;
+        self
+    }
+
+    /// Whether sound authorization is requested.
+    pub const fn has_sound(self) -> bool {
+        self.sound
     }
 }
 
@@ -92,31 +122,71 @@ pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
 /// Asks the user for notification permission without posting a notification, and passes the
 /// resulting [`Permission`] to `cb`.
 ///
+/// Equivalent to `request_permission_with_options(PermissionOptions::new(), cb)` (silent default;
+/// does not request sound authorization on Apple platforms). Call
+/// [`request_permission_with_options`] with `PermissionOptions::new().sound(true)` if the app
+/// posts audible notifications via [`Notification::sound`](crate::Notification::sound).
+///
 /// `cb` may run synchronously on the calling thread or asynchronously on a background thread
 /// (wake the app's loop from it).
 ///
-/// - **macOS:** calls `UNUserNotificationCenter::requestAuthorizationWithOptions:` (alert and
-///   badge, matching [`post`](crate::post)'s silent default) when `available()`, prompting the user when the
-///   status is `NotDetermined` and reporting `Allowed` or `Denied`. Reports `Unavailable`
-///   outside a `.app` bundle.
+/// - **macOS & iOS:** calls `UNUserNotificationCenter::requestAuthorizationWithOptions:` (alert
+///   and badge, matching [`post`](crate::post)'s silent default) when `available()`, prompting the
+///   user when the status is `NotDetermined` and reporting `Allowed` or `Denied`. Reports
+///   `Unavailable` outside a `.app` bundle.
+/// - **Android:** requests `android.permission.POST_NOTIFICATIONS` on Android 13+ (API 33+) or
+///   reports [`permission`] on older versions.
 /// - **Web (`wasm32-unknown-unknown`):** calls `Notification.requestPermission()` (call from a
 ///   user gesture) and resolves to `Allowed`, `Denied`, `NotDetermined`, or `Unavailable`.
 /// - **Windows & Linux:** there is no system permission prompt; reports the same status as
 ///   [`permission`] without posting anything.
 /// - **Elsewhere:** reports `Unavailable`.
 pub fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    request_permission_with_options(PermissionOptions::new(), cb);
+}
+
+/// Asks the user for notification permission with explicit [`PermissionOptions`] without posting a
+/// notification, and passes the resulting [`Permission`] to `cb`.
+///
+/// `cb` may run synchronously on the calling thread or asynchronously on a background thread
+/// (wake the app's loop from it).
+///
+/// - **macOS & iOS:** calls `UNUserNotificationCenter::requestAuthorizationWithOptions:` with alert
+///   and badge, plus `UNAuthorizationOptionSound` when `options.has_sound()` is `true`, when
+///   `available()`. Reports `Unavailable` outside a `.app` bundle.
+/// - **Android:** ignores `options` (notification channels control sound) and requests
+///   `android.permission.POST_NOTIFICATIONS` on Android 13+ (API 33+).
+/// - **Web (`wasm32-unknown-unknown`):** ignores `options` and calls
+///   `Notification.requestPermission()` (call from a user gesture).
+/// - **Windows & Linux:** ignores `options`; there is no system permission prompt, so this
+///   reports the same status as [`permission`] without posting anything.
+/// - **Elsewhere:** ignores `options` and reports `Unavailable`.
+pub fn request_permission_with_options(
+    options: PermissionOptions,
+    cb: impl FnOnce(Permission) + Send + 'static,
+) {
     #[cfg(target_os = "android")]
-    crate::android::request_permission(cb);
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
-    if crate::available() {
-        crate::apple::request_permission(cb);
-    } else {
-        cb(Permission::Unavailable);
+    {
+        let _ = options;
+        crate::android::request_permission(cb);
     }
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    crate::apple::request_permission(options, cb);
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    crate::web::request_permission(cb);
-    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos", all(target_arch = "wasm32", target_os = "unknown"))))]
-    permission(cb);
+    {
+        let _ = options;
+        crate::web::request_permission(cb);
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        all(target_arch = "wasm32", target_os = "unknown"),
+    )))]
+    {
+        let _ = options;
+        permission(cb);
+    }
 }
 
 /// Calls `f` whenever the system notification [`Permission`] changes while the process runs, from
