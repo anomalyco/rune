@@ -745,17 +745,19 @@ impl WindowFrame<'_> {
 
     /// Skips an untouched idle `DisplayTick` (armed `PoseOnly` or compositor-backed window), keeping pacing active only while a gesture stays eligible.
     pub(super) fn try_skip_idle_gesture_display_tick(&mut self, lg: crate::window::surface::LoopGate, urgent: bool, comp_own: bool, srgb_ok: bool, vclock: bool) -> bool {
-        if !(self.from_display_tick && lg.allowed() && !urgent && !vclock && srgb_ok
-            && self.host.win.as_ref().is_some_and(|w| w.surface_ok && self.may_skip_native_present(w))) { return false; }
+        let Some(w) = self.host.win.as_ref() else { return false; };
+        let ok = self.from_display_tick && lg.allowed() && !urgent && !vclock && srgb_ok
+            && w.surface_ok && self.may_skip_native_present(w)
+            && !self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending())
+            && !self.host.app.has_updates();
+        if !ok { return false; }
+        #[cfg(any(x11, target_os = "windows"))] if w.has_pending_surface_resize() { return false; }
+        #[cfg(all(target_os = "windows", feature = "media"))] if w.native.video_layers.needs_frame() { return false; }
         let (rt, now) = (self.host.app.rt(), crate::time::now());
         let armed_pose = !comp_own && rt.armed_pose_idle_unchanged();
         if !armed_pose {
-            let Some(w) = self.host.win.as_ref() else { return false; };
-            #[cfg(any(x11, target_os = "windows"))] if w.has_pending_surface_resize() { return false; }
-            #[cfg(all(target_os = "windows", feature = "media"))] if w.native.video_layers.needs_frame() { return false; }
             if !((comp_own || rt.paint.has_compositor_markers()) && self.host.idle && w.swap_generation() != 0
-                && !self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending())
-                && !self.host.app.has_updates() && !rt.has_uncomposited_retained_frame() && !rt.has_active_scroll_coast()
+                && !rt.has_uncomposited_retained_frame() && !rt.has_active_scroll_coast()
                 && Presented::runtime_idle(rt, rt.animating || rt.retained_present_animating(), w.next_tick(now))) { return false; }
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
