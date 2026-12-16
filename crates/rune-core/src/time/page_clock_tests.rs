@@ -234,3 +234,18 @@ fn wait_until_refresh_avoids_delaying_expired_deadline_after_long_turn() {
         },
     );
 }
+
+#[test]
+fn normalize_worker_ms_aligns_origins_and_clamps_non_finite() {
+    let base = 1_700_000_000_000.0;
+    assert_eq!(normalize_worker_ms(base, base, 42.5), 42.5);
+    assert_eq!(normalize_worker_ms(base + 500.0, base, 10.0), 510.0);
+    assert_eq!(normalize_worker_ms(base, base + 500.0, 512.0), 12.0);
+    assert_eq!(normalize_worker_ms(base, base + 500.0, 100.0), 0.0);
+    assert_eq!(normalize_worker_ms(base, base, -5.0), 0.0);
+    assert!(normalize_worker_ms(base, base, f64::NAN).is_nan());
+    assert_eq!(normalize_worker_ms(base, base, f64::INFINITY), f64::INFINITY);
+    assert_eq!(normalize_worker_ms(f64::NAN, base, 7.0), 7.0);
+    assert_eq!(normalize_worker_ms(f64::MAX, -f64::MAX, 1.0), f64::MAX);
+    assert_eq!(normalize_worker_ms(-f64::MAX, f64::MAX, 1.0), 0.0);
+}

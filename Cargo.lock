@@ -2232,13 +2232,13 @@ dependencies = [
  "libc",
  "rune-deflate",
  "rune-motion",
+ "rune-time",
  "rune-win32",
  "serde",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "web-time",
 ]
 
 [[package]]

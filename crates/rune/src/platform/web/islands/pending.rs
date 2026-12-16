@@ -285,6 +285,8 @@ pub fn mount_island<S: 'static>(
     mut app: App<S>,
 ) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
     super::super::panic_hook::install();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::time::install_browser_clock();
     super::super::segmenter::install();
     let canvas_id = canvas_id.into();
     IslandRegistry::validate_canvas_id(&canvas_id)?;

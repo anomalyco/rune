@@ -246,6 +246,8 @@ fn cpu_first_asked() -> Option<String> {
 
 pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
     panic_hook::install();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::time::install_browser_clock();
     if app.web_inline() && !app.web_document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
         let canvas_id = app.canvas_id.clone().expect("inline canvas_id");
         let window_key = app.window_key.clone().unwrap_or_else(|| canvas_id.clone());
@@ -263,6 +265,8 @@ pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
 /// `web::mount_island` is called before any `App::run`.
 pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), String> {
     panic_hook::install();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::time::install_browser_clock();
     #[cfg(feature = "web-video")]
     crate::runtime::hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;

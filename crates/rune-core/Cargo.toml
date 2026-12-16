@@ -41,10 +41,10 @@ rune-win32 = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
+rune-time = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = ["Storage", "Window"] }
-web-time = "1"
 
 [[test]]
 name = "handoff_scrub"
