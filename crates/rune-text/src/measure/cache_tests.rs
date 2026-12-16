@@ -23,6 +23,12 @@ fn scalar_cache_matches_cold_measurements_bit_for_bit() {
     let mut ts_a = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
     let mut ts_b = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
 
+    // Warm lazy font registration (non-400 bundled Inter weights and `ui-monospace`) once so the
+    // first measured case does not bump `shared.mutation_epoch()` mid-measure and discard insertion.
+    let _ = lend(&mut ts_a, || measure("warmup", &[], style, None));
+    let _ = lend(&mut ts_a, || measure("warmup", &[], mono, None));
+    clear_cache();
+
     let opts_cases = [
         RichLayoutOptions::default(),
         RichLayoutOptions::new().wrap_anywhere(),
@@ -221,4 +227,99 @@ fn rest_reclaims_cache_and_bounds_stay_enforced() {
     rest();
     assert_eq!(cache_len_for_test(), 0, "measure::rest must drop cached entries");
     assert_eq!(cache_gauge_bytes_for_test(), 0, "measure::rest must release CACHES_GAUGE lease");
+}
+
+#[test]
+fn tombstone_churn_and_oversized_table_compact_without_draining_to_zero() {
+    let style = TextStyle::new(14.0, 400.0);
+    let mut cache = MeasureCache::default();
+    let meta = MeasureKey {
+        kind: MeasureKind::Measure,
+        max_width_bits: None,
+        options_bits: encode_options(RichLayoutOptions::default()),
+        style,
+    };
+    let max_cap = max_map_cap();
+    assert!(max_cap > 0);
+    assert_eq!(cache.evict_oldest(0), None, "evict_oldest terminates cleanly on empty cache");
+
+    // Repeated insert + eviction churn around `max_cap` builds tombstones; `entries` must compact
+    // instead of growing past `MAX_MAP_BYTES` and draining every live entry to zero.
+    for i in 0..max_cap.saturating_mul(2) {
+        let s = format!("k-{i}");
+        let h = MeasureCache::hash_key(&s, meta);
+        cache.insert(h, &s, meta, (i as f32, 16.0));
+        if i % 7 == 6 {
+            assert!(cache.evict_oldest(h).is_some());
+        }
+        assert!(cache.entries.len() > 0, "cache drained to zero at step {i}");
+        assert!(
+            hashbrown_map_bytes(cache.entries.capacity(), SLOT_BYTES) <= MAX_MAP_BYTES,
+            "map_bytes exceeded MAX_MAP_BYTES at step {i}",
+        );
+        assert!(cache.heap_bytes() <= MAX_BYTES, "heap_bytes exceeded MAX_BYTES at step {i}");
+    }
+
+    // Even if the backing table was already grown past `MAX_MAP_BYTES` while `len < max_cap`,
+    // `enforce_budget` shrinks it back while keeping the newest entries live.
+    if cache.entries.len() >= max_cap {
+        assert!(cache.evict_oldest(0).is_some());
+    }
+    let sentinel = "sentinel-newest";
+    let sentinel_h = MeasureCache::hash_key(sentinel, meta);
+    cache.entries.reserve(max_cap.saturating_mul(2));
+    cache.insert(sentinel_h, sentinel, meta, (7.0, 16.0));
+    assert!(cache.entries.len() > 0);
+    assert!(hashbrown_map_bytes(cache.entries.capacity(), SLOT_BYTES) <= MAX_MAP_BYTES);
+    assert!(cache.heap_bytes() <= MAX_BYTES);
+    assert_eq!(cache.get(sentinel_h, sentinel, meta), Some((7.0, 16.0)));
+
+    // An oversized empty table drops its backing allocation cleanly.
+    let mut empty = MeasureCache::default();
+    empty.entries.reserve(max_cap.saturating_mul(2));
+    empty.enforce_budget(0);
+    assert_eq!(empty.entries.capacity(), 0);
+    assert_eq!(empty.heap_bytes(), 0);
+}
+
+#[test]
+fn admissible_large_entry_after_short_churn_stays_cached() {
+    let style = TextStyle::new(14.0, 400.0);
+    let mut cache = MeasureCache::default();
+    let meta = MeasureKey {
+        kind: MeasureKind::Measure,
+        max_width_bits: None,
+        options_bits: encode_options(RichLayoutOptions::default()),
+        style,
+    };
+    for i in 0..400 {
+        let s = format!("s-{i}");
+        let h = MeasureCache::hash_key(&s, meta);
+        cache.insert(h, &s, meta, (i as f32, 16.0));
+    }
+
+    let big = "a".repeat(64_000);
+    assert!(
+        big.len() + SLOT_BYTES + size_of::<u64>() <= MAX_BYTES / 2,
+        "64,000-byte entry must remain admissible",
+    );
+    let big_h = MeasureCache::hash_key(&big, meta);
+    cache.insert(big_h, &big, meta, (640.0, 16.0));
+    assert!(cache.entries.contains_key(&big_h), "admissible 64,000-byte entry must remain cached");
+    assert!(cache.heap_bytes() <= MAX_BYTES, "heap_bytes {} exceeded MAX_BYTES", cache.heap_bytes());
+    assert_eq!(cache.lease.bytes(), cache.heap_bytes());
+    assert_eq!(cache.get(big_h, &big, meta), Some((640.0, 16.0)));
+    assert!(cache.heap_bytes() <= MAX_BYTES);
+
+    // Even a maximal admissible entry (and `last` growth overshoot) stays cached without
+    // exceeding `MAX_BYTES`.
+    let max_len = (MAX_BYTES / 2).saturating_sub(SLOT_BYTES).saturating_sub(size_of::<u64>());
+    let max_text = "b".repeat(max_len);
+    let max_h = MeasureCache::hash_key(&max_text, meta);
+    cache.insert(max_h, &max_text, meta, (655.0, 16.0));
+    assert!(cache.entries.contains_key(&max_h), "maximal admissible entry must remain cached");
+    assert!(cache.heap_bytes() <= MAX_BYTES, "heap_bytes {} exceeded MAX_BYTES", cache.heap_bytes());
+    assert_eq!(cache.get(max_h, &max_text, meta), Some((655.0, 16.0)));
+    assert!(cache.entries.contains_key(&max_h));
+    assert!(cache.heap_bytes() <= MAX_BYTES);
 }

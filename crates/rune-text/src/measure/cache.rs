@@ -19,7 +19,25 @@ use crate::{RichLayoutOptions, TextSystem};
 
 const MAX_ENTRIES: usize = 1024;
 const MAX_BYTES: usize = 128 << 10;
+const MAX_MAP_BYTES: usize = (MAX_BYTES * 5) / 8;
 const SLOT_BYTES: usize = size_of::<(u64, MeasureEntry)>();
+
+/// Largest logical `hashbrown` capacity whose bucket and control-byte overhead fits within
+/// `MAX_MAP_BYTES`, leaving the remaining budget for `Box<str>` text payloads and `order`.
+#[inline]
+fn max_map_cap() -> usize {
+    let mut cap = 0usize;
+    let mut buckets = 16usize;
+    while buckets <= MAX_ENTRIES.saturating_mul(2) {
+        let usable = (buckets / 8) * 7;
+        if hashbrown_map_bytes(usable, SLOT_BYTES) > MAX_MAP_BYTES {
+            break;
+        }
+        cap = usable;
+        buckets = buckets.saturating_mul(2);
+    }
+    cap
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum MeasureKind {
@@ -225,13 +243,85 @@ impl MeasureCache {
         }
     }
 
-    fn enforce_budget(&mut self, keep_hash: u64) -> bool {
+    fn rehash_entries(&mut self, target_cap: usize) {
+        if target_cap == 0 || self.entries.is_empty() {
+            self.entries = FxHashMap::default();
+            return;
+        }
+        let mut fresh = FxHashMap::with_capacity_and_hasher(target_cap, *self.entries.hasher());
+        fresh.extend(self.entries.drain());
+        self.entries = fresh;
+    }
+
+    /// Evicts oldest entries down to `3/4` of `max_cap` and rebuilds the table at `max_cap` to
+    /// clear `hashbrown` tombstones and leave headroom before the next compaction.
+    fn compact_to_map_budget(&mut self, keep_hash: u64, max_cap: usize) -> bool {
         let mut evicted_self = false;
-        while self.entries.len() > MAX_ENTRIES || self.heap_bytes() > MAX_BYTES {
+        let retain = (max_cap * 3) / 4;
+        while self.entries.len() > retain {
             let Some(was_self) = self.evict_oldest(keep_hash) else {
                 break;
             };
             evicted_self |= was_self;
+        }
+        self.rehash_entries(max_cap);
+        evicted_self
+    }
+
+    fn enforce_budget(&mut self, keep_hash: u64) -> bool {
+        let mut evicted_self = false;
+        let max_cap = max_map_cap();
+        // Prior removals leave `hashbrown` tombstones that can exhaust `growth_left` and double
+        // the table even while `len < capacity`. Compact back inside `MAX_MAP_BYTES` before
+        // checking `heap_bytes() > MAX_BYTES` so bucket overhead cannot drain `entries` to zero.
+        if hashbrown_map_bytes(self.entries.capacity(), SLOT_BYTES) > MAX_MAP_BYTES {
+            evicted_self |= self.compact_to_map_budget(keep_hash, max_cap);
+        }
+        let mut compacted_final = false;
+        while self.entries.len() > MAX_ENTRIES || self.heap_bytes() > MAX_BYTES {
+            let over_bytes = self.heap_bytes() > MAX_BYTES;
+            if over_bytes && self.entries.len() < self.entries.capacity() / 2 {
+                let prev_cap = self.entries.capacity();
+                let target = self.entries.len();
+                if prev_cap > crate::hash_usable_cap(target) {
+                    self.entries.shrink_to(target);
+                    if self.entries.capacity() < prev_cap {
+                        continue;
+                    }
+                }
+            }
+            if over_bytes && self.order.capacity() > self.order.len().saturating_mul(2).max(16) {
+                let prev_cap = self.order.capacity();
+                self.order.shrink_to(self.order.len().max(16));
+                if self.order.capacity() < prev_cap {
+                    continue;
+                }
+            }
+            // Before evicting the sole surviving entry, release any remaining slack in `entries`,
+            // `order`, and (only if still over budget) the duplicate `last` buffer so an
+            // admissible large entry after a burst of short keys is not drained away.
+            if over_bytes && self.entries.len() == 1 && !compacted_final {
+                compacted_final = true;
+                let before = self.heap_bytes();
+                self.entries.shrink_to_fit();
+                self.order.shrink_to_fit();
+                if self.heap_bytes() > MAX_BYTES {
+                    self.last = None;
+                }
+                if self.heap_bytes() < before {
+                    continue;
+                }
+            }
+            let Some(was_self) = self.evict_oldest(keep_hash) else {
+                break;
+            };
+            evicted_self |= was_self;
+        }
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries = FxHashMap::default();
+        }
+        if self.order.is_empty() && self.order.capacity() > 0 {
+            self.order = VecDeque::new();
         }
         if self.heap_bytes() > MAX_BYTES {
             self.last = None;
@@ -261,16 +351,16 @@ impl MeasureCache {
         if text.len().saturating_add(SLOT_BYTES).saturating_add(size_of::<u64>()) > MAX_BYTES / 2 {
             return;
         }
-        // Keep `entries` bucket + control-byte overhead bounded inside `5/8 * MAX_BYTES` by
-        // evicting before a growth that would crowd out text payloads inside the 128 KiB budget.
+        // Keep `entries` bucket + control-byte overhead bounded inside `5/8 * MAX_BYTES`. Evicting
+        // one entry leaves a `hashbrown` tombstone without restoring `growth_left`, so once the
+        // table reaches `max_cap` compact back to `3/4` instead of letting `insert` double it.
+        let max_cap = max_map_cap();
         if !self.entries.contains_key(&hash)
-            && self.entries.capacity() > 0
-            && self.entries.len() >= self.entries.capacity()
+            && max_cap > 0
+            && self.entries.capacity() >= max_cap
+            && self.entries.len() >= max_cap
         {
-            let next_map_bytes = hashbrown_map_bytes(self.entries.capacity().saturating_mul(2), SLOT_BYTES);
-            if next_map_bytes > (MAX_BYTES * 5) / 8 {
-                self.evict_oldest(hash);
-            }
+            self.compact_to_map_budget(hash, max_cap);
         }
         let entry = MeasureEntry { text: text.into(), meta, out };
         self.text_bytes += entry.text.len();
