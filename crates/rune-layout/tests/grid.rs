@@ -486,3 +486,344 @@ fn grid_auto_tracks_stretch_to_min_size_and_block_fr_uses_max_content() {
     approx(st3.box_layout(cols[0]).w, 15.0);
     approx(st3.box_layout(cols[1]).w, 25.0);
 }
+
+fn assert_box_finite(b: BoxLayout) {
+    assert!(
+        b.x.is_finite() && b.y.is_finite() && b.w.is_finite() && b.h.is_finite(),
+        "expected finite BoxLayout, got ({}, {}, {}, {})",
+        b.x,
+        b.y,
+        b.w,
+        b.h,
+    );
+}
+
+#[test]
+fn extreme_grid_lines_and_u16_max_spans_do_not_panic_or_oom() {
+    const MAX_TRACKS: usize = 4096;
+    const MAX_AUX_BYTES: usize = 4 * 1024 * 1024;
+
+    // Extreme signed lines (i16::MIN..=i16::MAX) and u16::MAX spans stay clamped to 4096 tracks.
+    let mut st = LayoutStore::new();
+    st.set_retain_grid_info(true);
+    st.begin_commit();
+    let placements = [
+        (Line::new(line(i16::MAX), line(i16::MAX)), Line::new(line(i16::MAX), span(u16::MAX))),
+        (Line::new(line(i16::MIN), line(i16::MIN)), Line::new(line(i16::MIN), line(i16::MIN))),
+        (Line::new(line(1), span(u16::MAX)), Line::new(line(2), line(3))),
+        (Line::new(line(2), line(3)), Line::new(span(u16::MAX), line(1))),
+        (Line::new(line(i16::MAX), GridPlacement::Auto), Line::new(GridPlacement::Auto, line(i16::MIN))),
+        (Line::new(GridPlacement::Auto, span(u16::MAX)), Line::new(GridPlacement::Auto, GridPlacement::Auto)),
+    ];
+    let mut kids = Vec::new();
+    for (i, (col, row)) in placements.into_iter().enumerate() {
+        let m = st.begin_children();
+        let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+        s.set_grid_column(col);
+        s.set_grid_row(row);
+        kids.push(st.sync_node(i as u64 + 2, i as u32 + 1, s, None, false, m, false).0);
+    }
+    let rm = st.begin_children();
+    for &c in &kids { st.push_child(c); }
+    let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+    gs.set_grid_columns(&[(10.0, 0.0), (0.0, 1.0)]);
+    gs.set_grid_auto_columns(&[GridTrack::fixed(10.0)]);
+    gs.set_grid_auto_rows(&[GridTrack::fixed(10.0), GridTrack::fixed(12.0)]);
+    let (root, _) = st.sync_node(1, 0, gs, None, false, rm, false);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    let info = st.detailed_grid_info(root).expect("detailed grid info");
+    assert!(info.columns.positions.len() <= MAX_TRACKS);
+    assert!(info.rows.positions.len() <= MAX_TRACKS);
+    assert_eq!(info.items.len(), kids.len());
+    for it in &info.items {
+        assert!(it.column_start >= 1 && it.column_start < it.column_end && it.column_end <= 4097);
+        assert!(it.row_start >= 1 && it.row_start < it.row_end && it.row_end <= 4097);
+    }
+    assert!(st.storage_stats().cold_aux_bytes <= MAX_AUX_BYTES);
+
+    // Oversized explicit track list is clamped to MAX_TRACKS.
+    let mut st_exp = LayoutStore::new();
+    st_exp.set_retain_grid_info(true);
+    st_exp.begin_commit();
+    let m = st_exp.begin_children();
+    let (only, _) = st_exp.sync_node(2, 1, LayoutStyle::rune_base(FlexDirection::Row), None, false, m, false);
+    let rm = st_exp.begin_children();
+    st_exp.push_child(only);
+    let mut tracks = vec![GridTrack::fixed(1.0); 4200];
+    tracks[0] = GridTrack::fixed(2.0);
+    let mut gs_exp = LayoutStyle::rune_base(FlexDirection::Row);
+    gs_exp.set_grid_column_tracks(&tracks);
+    let (root_exp, _) = st_exp.sync_node(1, 0, gs_exp, None, false, rm, false);
+    st_exp.finish_flatten();
+    st_exp.compute_layout(root_exp, Size::MAX_CONTENT, def_leaf);
+    let info_exp = st_exp.detailed_grid_info(root_exp).expect("detailed grid info");
+    assert_eq!(info_exp.columns.explicit_tracks, 4096);
+    assert_eq!(info_exp.columns.positions.len(), MAX_TRACKS);
+
+    // 4,200-item non-uniform grids terminate at the 4,096-track boundary in both row and column flow.
+    for (flow, is_row) in [(GridAutoFlow::Row, true), (GridAutoFlow::Column, false)] {
+        let mut st_many = LayoutStore::new();
+        st_many.set_retain_grid_info(true);
+        st_many.begin_commit();
+        let mut many = Vec::with_capacity(4200);
+        for i in 0..4200u64 {
+            let m = st_many.begin_children();
+            let s = LayoutStyle::rune_base(FlexDirection::Row);
+            many.push(st_many.sync_node(i + 2, i as u32 + 1, s, None, false, m, false).0);
+        }
+        let rm = st_many.begin_children();
+        for &c in &many { st_many.push_child(c); }
+        let mut g = LayoutStyle::rune_base(FlexDirection::Row);
+        g.set_grid_auto_flow(flow);
+        if is_row {
+            g.set_width(length(100.0));
+            g.set_grid_columns(&[(0.0, 1.0)]);
+            g.set_grid_auto_rows(&[GridTrack::fixed(10.0), GridTrack::fixed(12.0)]);
+        } else {
+            g.set_height(length(100.0));
+            g.set_grid_rows(&[(0.0, 1.0)]);
+            g.set_grid_auto_columns(&[GridTrack::fixed(10.0), GridTrack::fixed(12.0)]);
+        }
+        let (r, _) = st_many.sync_node(1, 0, g, None, false, rm, false);
+        st_many.finish_flatten();
+        st_many.compute_layout(r, Size::MAX_CONTENT, def_leaf);
+        let inf = st_many.detailed_grid_info(r).expect("detailed grid info");
+        assert_eq!(inf.items.len(), 4200);
+        if is_row {
+            assert_eq!(inf.rows.positions.len(), MAX_TRACKS);
+        } else {
+            assert_eq!(inf.columns.positions.len(), MAX_TRACKS);
+        }
+        assert!(st_many.storage_stats().cold_aux_bytes <= MAX_AUX_BYTES);
+        assert_box_finite(st_many.box_layout(many[0]));
+        assert_box_finite(st_many.box_layout(many[4199]));
+    }
+
+    // Dense, secondary-locked, and primary-locked loops terminate immediately when a 4,096-track line is full.
+    let auto_line = Line::new(GridPlacement::Auto, GridPlacement::Auto);
+    let one = Line::new(line(1), line(2));
+    let full = Line::new(line(1), span(u16::MAX));
+    for (flow, is_row, specs) in [
+        (GridAutoFlow::RowDense, true, [(one, full), (one, auto_line), (auto_line, auto_line)]),
+        (GridAutoFlow::ColumnDense, false, [(full, one), (auto_line, one), (auto_line, auto_line)]),
+        (GridAutoFlow::Row, true, [(full, one), (auto_line, one), (auto_line, one)]),
+        (GridAutoFlow::Column, false, [(one, full), (one, auto_line), (one, auto_line)]),
+    ] {
+        let mut st_blk = LayoutStore::new();
+        st_blk.set_retain_grid_info(true);
+        st_blk.begin_commit();
+        let mut blk_kids = Vec::new();
+        for (i, (col, row)) in specs.into_iter().enumerate() {
+            let m = st_blk.begin_children();
+            let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+            s.set_grid_column(col);
+            s.set_grid_row(row);
+            blk_kids.push(st_blk.sync_node(i as u64 + 2, i as u32 + 1, s, None, false, m, false).0);
+        }
+        let rm = st_blk.begin_children();
+        for &c in &blk_kids { st_blk.push_child(c); }
+        let mut g = LayoutStyle::rune_base(FlexDirection::Row);
+        g.set_grid_auto_flow(flow);
+        g.set_grid_auto_columns(&[GridTrack::fixed(10.0)]);
+        g.set_grid_auto_rows(&[GridTrack::fixed(10.0)]);
+        if is_row {
+            g.set_grid_columns(&[(0.0, 1.0)]);
+        } else {
+            g.set_grid_rows(&[(0.0, 1.0)]);
+        }
+        let (r, _) = st_blk.sync_node(1, 0, g, None, false, rm, false);
+        st_blk.finish_flatten();
+        st_blk.compute_layout(r, Size::MAX_CONTENT, def_leaf);
+        let inf = st_blk.detailed_grid_info(r).expect("detailed grid info");
+        assert!(inf.columns.positions.len() <= MAX_TRACKS);
+        assert!(inf.rows.positions.len() <= MAX_TRACKS);
+        assert_eq!(inf.items.len(), 3);
+    }
+}
+
+fn sync_uniform_in_column(
+    st: &mut LayoutStore,
+    mut configure: impl FnMut(usize, &mut LayoutStyle),
+) -> (SlotId, SlotId, SlotId) {
+    st.begin_commit();
+    let mut kids = Vec::new();
+    let mut grid_dirty = false;
+    for i in 0..4usize {
+        let m = st.begin_children();
+        let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+        configure(i, &mut s);
+        let (id, d) = st.sync_node(10 + i as u64, 3 + i as u32, s, None, false, m, false);
+        grid_dirty |= d;
+        kids.push(id);
+    }
+    let gm = st.begin_children();
+    for &c in &kids { st.push_child(c); }
+    let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+    gs.set_width(length(200.0));
+    gs.set_grid_columns(&[(100.0, 0.0), (100.0, 0.0)]);
+    gs.set_grid_auto_rows(&[GridTrack::fixed(40.0)]);
+    let (grid, gd) = st.sync_node(2, 1, gs, None, false, gm, grid_dirty);
+
+    let sm = st.begin_children();
+    let mut ss = LayoutStyle::rune_base(FlexDirection::Row);
+    ss.set_height(length(10.0));
+    let (sib, sd) = st.sync_node(3, 2, ss, None, false, sm, false);
+
+    let rm = st.begin_children();
+    st.push_child(grid);
+    st.push_child(sib);
+    let mut rs = LayoutStyle::rune_base(FlexDirection::Column);
+    rs.set_width(length(200.0));
+    let (root, _) = st.sync_node(1, 0, rs, None, false, rm, gd || sd);
+    st.finish_flatten();
+    (root, grid, sib)
+}
+
+#[test]
+fn uniform_grid_compute_size_bails_out_on_spanning_and_hidden_children() {
+    // (a) Full-column-spanning header + 3 cells -> 3 rows of 40 = 120.
+    let mut st_span = LayoutStore::new();
+    let (root, grid, sib) = sync_uniform_in_column(&mut st_span, |i, s| {
+        if i == 0 { s.set_grid_column_full(); }
+    });
+    st_span.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    approx(st_span.box_layout(grid).h, 120.0);
+    approx(st_span.box_layout(sib).y, 120.0);
+
+    // (b) 4 cells with 2 hidden -> 1 row of 40 = 40.
+    let mut st_hid = LayoutStore::new();
+    let (root, grid, sib) = sync_uniform_in_column(&mut st_hid, |i, s| {
+        if i == 0 || i == 2 { s.set_hidden(true); }
+    });
+    st_hid.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    approx(st_hid.box_layout(grid).h, 40.0);
+    approx(st_hid.box_layout(sib).y, 40.0);
+
+    // (c) Explicit grid_row: line(4) -> 4 rows of 40 = 160.
+    let mut st_row = LayoutStore::new();
+    let (root, grid, sib) = sync_uniform_in_column(&mut st_row, |i, s| {
+        if i == 3 { s.set_grid_row(Line::new(line(4), GridPlacement::Auto)); }
+    });
+    st_row.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    approx(st_row.box_layout(grid).h, 160.0);
+    approx(st_row.box_layout(sib).y, 160.0);
+
+    // Warm UniformGrid cache invalidates during ComputeSize when a child flips to spanning or hidden.
+    let mut st_warm = LayoutStore::new();
+    let (root, grid, sib) = sync_uniform_in_column(&mut st_warm, |_, _| {});
+    st_warm.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    approx(st_warm.box_layout(grid).h, 80.0);
+    approx(st_warm.box_layout(sib).y, 80.0);
+
+    let (root, grid, sib) = sync_uniform_in_column(&mut st_warm, |i, s| {
+        if i == 0 { s.set_grid_column_full(); }
+    });
+    st_warm.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    approx(st_warm.box_layout(grid).h, 120.0);
+    approx(st_warm.box_layout(sib).y, 120.0);
+
+    let (root, grid, sib) = sync_uniform_in_column(&mut st_warm, |_, _| {});
+    st_warm.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    approx(st_warm.box_layout(grid).h, 80.0);
+    approx(st_warm.box_layout(sib).y, 80.0);
+
+    let (root, grid, sib) = sync_uniform_in_column(&mut st_warm, |i, s| {
+        if i == 1 || i == 2 { s.set_hidden(true); }
+    });
+    st_warm.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    approx(st_warm.box_layout(grid).h, 40.0);
+    approx(st_warm.box_layout(sib).y, 40.0);
+}
+
+#[test]
+fn grid_fr_tracks_handle_non_finite_constraints_and_min_gt_max() {
+    // min_width (300) wins over max_width (180).
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let m0 = st.begin_children();
+    let mut s0 = LayoutStyle::rune_base(FlexDirection::Row);
+    s0.set_height(length(20.0));
+    let (c0, _) = st.sync_node(2, 1, s0, None, false, m0, false);
+    let m1 = st.begin_children();
+    let mut s1 = LayoutStyle::rune_base(FlexDirection::Row);
+    s1.set_height(length(20.0));
+    let (c1, _) = st.sync_node(3, 2, s1, None, false, m1, false);
+    let rm = st.begin_children();
+    st.push_child(c0);
+    st.push_child(c1);
+    let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+    gs.set_min_width(length(300.0));
+    gs.set_max_width(length(180.0));
+    gs.set_grid_column_tracks(&[GridTrack::fr(1.0), GridTrack::fr(1.0)]);
+    let (root, _) = st.sync_node(1, 0, gs, None, false, rm, false);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    approx(st.box_layout(root).w, 300.0);
+    approx(st.box_layout(c0).w, 150.0);
+    approx(st.box_layout(c1).w, 150.0);
+
+    // Non-finite available space and non-finite min_width/max_width leave all child boxes finite.
+    for (avail_w, min_w, max_w) in [
+        (AvailableSpace::Definite(f32::INFINITY), None, None),
+        (AvailableSpace::Definite(f32::NEG_INFINITY), None, None),
+        (AvailableSpace::Definite(f32::NAN), None, None),
+        (AvailableSpace::MaxContent, Some(f32::INFINITY), None),
+        (AvailableSpace::MaxContent, Some(f32::NAN), Some(180.0)),
+        (AvailableSpace::MaxContent, Some(300.0), Some(f32::NAN)),
+    ] {
+        let mut st_nf = LayoutStore::new();
+        st_nf.begin_commit();
+        let m0 = st_nf.begin_children();
+        let mut k0 = LayoutStyle::rune_base(FlexDirection::Row);
+        k0.set_height(length(20.0));
+        let (a, _) = st_nf.sync_node(2, 1, k0, None, false, m0, false);
+        let m1 = st_nf.begin_children();
+        let mut k1 = LayoutStyle::rune_base(FlexDirection::Row);
+        k1.set_width(length(40.0));
+        k1.set_height(length(20.0));
+        let (b, _) = st_nf.sync_node(3, 2, k1, None, false, m1, false);
+        let rm = st_nf.begin_children();
+        st_nf.push_child(a);
+        st_nf.push_child(b);
+        let mut g = LayoutStyle::rune_base(FlexDirection::Row);
+        if let Some(mn) = min_w { g.set_min_width(length(mn)); }
+        if let Some(mx) = max_w { g.set_max_width(length(mx)); }
+        g.set_justify_content(JustifyContent::CENTER);
+        g.set_grid_column_tracks(&[GridTrack::fr(1.0), GridTrack::fr(2.0)]);
+        let (r, _) = st_nf.sync_node(1, 0, g, None, false, rm, false);
+        st_nf.finish_flatten();
+        st_nf.compute_layout(r, Size::new(avail_w, AvailableSpace::MaxContent), def_leaf);
+        assert_box_finite(st_nf.box_layout(a));
+        assert_box_finite(st_nf.box_layout(b));
+        if min_w == Some(300.0) && max_w.is_some_and(f32::is_nan) {
+            approx(st_nf.box_layout(r).w, 300.0);
+        }
+    }
+
+    // Non-finite flex factors do not poison track or child layout.
+    let mut st_ff = LayoutStore::new();
+    st_ff.begin_commit();
+    let mut kids = Vec::new();
+    for i in 0..3u64 {
+        let m = st_ff.begin_children();
+        let mut k = LayoutStyle::rune_base(FlexDirection::Row);
+        k.set_height(length(20.0));
+        kids.push(st_ff.sync_node(i + 2, i as u32 + 1, k, None, false, m, false).0);
+    }
+    let rm = st_ff.begin_children();
+    for &c in &kids { st_ff.push_child(c); }
+    let mut g = LayoutStyle::rune_base(FlexDirection::Row);
+    g.set_width(length(200.0));
+    g.set_grid_column_tracks(&[
+        GridTrack::fr(f32::INFINITY),
+        GridTrack::fr(f32::NAN),
+        GridTrack::fr(1.0),
+    ]);
+    let (r, _) = st_ff.sync_node(1, 0, g, None, false, rm, false);
+    st_ff.finish_flatten();
+    st_ff.compute_layout(r, Size::MAX_CONTENT, def_leaf);
+    for &c in &kids {
+        assert_box_finite(st_ff.box_layout(c));
+    }
+}

@@ -221,7 +221,7 @@ pub(super) fn build_detailed_grid_info(
         DetailedGridTracksInfo {
             negative_implicit_tracks: neg,
             explicit_tracks: exp,
-            positive_implicit_tracks: total.saturating_sub(neg + exp),
+            positive_implicit_tracks: total.saturating_sub(neg.saturating_add(exp)),
             positions,
             collapsed_tracks: collapsed,
         }
@@ -229,10 +229,10 @@ pub(super) fn build_detailed_grid_info(
     let packed_items = items
         .iter()
         .map(|it| DetailedGridItemsInfo {
-            row_start: it.row_start + 1,
-            row_end: it.row_end + 1,
-            column_start: it.col_start + 1,
-            column_end: it.col_end + 1,
+            row_start: it.row_start.saturating_add(1),
+            row_end: it.row_end.saturating_add(1),
+            column_start: it.col_start.saturating_add(1),
+            column_end: it.col_end.saturating_add(1),
         })
         .collect();
     DetailedGridInfo {

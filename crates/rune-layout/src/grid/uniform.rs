@@ -12,6 +12,7 @@ use crate::store::uniform::{
     inspect_uniform_auto, inspect_uniform_axis, is_uniform_grid_child, is_uniform_grid_container,
     rect_bits,
 };
+use crate::style::LayoutStyle;
 use crate::types::{
     AlignContent, AlignContentKeyword, AlignItemsKeyword, AlignSelf, Baselines,
     BoxSizing, Layout, LayoutInput, LayoutOutput, OofCandidates, OofPositioningArea, Overflow,
@@ -45,6 +46,12 @@ pub(crate) struct UniformResumeState {
     pub(super) contrib_base: u32,
     pub(super) first_baseline: Option<f32>,
     pub(super) oof_candidates: OofCandidates,
+}
+
+#[inline(always)]
+fn is_valid_uniform_child(cs: &LayoutStyle) -> bool {
+    is_uniform_grid_child(cs)
+        && !cs.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
 }
 
 pub(super) fn try_enter_uniform_grid(
@@ -110,7 +117,43 @@ pub(super) fn try_enter_uniform_grid(
     let max_sz = st.max_size().maybe_resolve(inputs.parent_size);
     let outer_w = known.width.unwrap_or(tracks_w + inset_sum.width).maybe_clamp(min_sz.width, max_sz.width).max(inset_sum.width);
     let outer_h = known.height.unwrap_or(tracks_h + inset_sum.height).maybe_clamp(min_sz.height, max_sz.height).max(inset_sum.height);
+    let node_key = node.0 as u64;
     if inputs.run_mode == RunMode::ComputeSize {
+        let mut validated = false;
+        let mut invalid = false;
+        if let Some(ug) = solver.store.uniform_grids.get(&node_key)
+            && ug.sig.child_count == count
+            && let Some(dirty_slice) = ug.dirty.dirty_slice()
+        {
+            let mut in_bounds = true;
+            for &ord in dirty_slice {
+                if (ord as usize) >= count {
+                    in_bounds = false;
+                    break;
+                }
+                let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + ord as usize] as usize];
+                if !is_valid_uniform_child(cs) {
+                    invalid = true;
+                    break;
+                }
+            }
+            validated = in_bounds;
+        }
+        if !invalid && !validated {
+            for k in 0..count {
+                let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
+                if !is_valid_uniform_child(cs) {
+                    invalid = true;
+                    break;
+                }
+            }
+        }
+        if invalid {
+            if !solver.store.uniform_grids.is_empty() {
+                solver.store.uniform_grids.remove(&node_key);
+            }
+            return None;
+        }
         return Some((None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h }))));
     }
 
@@ -156,7 +199,6 @@ pub(super) fn try_enter_uniform_grid(
         return None;
     }
 
-    let node_key = node.0 as u64;
     if let Some(ug) = solver.store.uniform_grids.get(&node_key)
         && ug.sig == sig
         && ug.overflow.finite
@@ -169,7 +211,7 @@ pub(super) fn try_enter_uniform_grid(
                 break;
             }
             let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + ord as usize] as usize];
-            if !is_uniform_grid_child(cs) || cs.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline) {
+            if !is_valid_uniform_child(cs) {
                 ok = false;
                 break;
             }
@@ -213,7 +255,7 @@ pub(super) fn try_enter_uniform_grid(
     // Validate all children for full uniform pass.
     for k in 0..count {
         let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
-        if !is_uniform_grid_child(cs) || cs.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline) {
+        if !is_valid_uniform_child(cs) {
             solver.store.uniform_grids.remove(&node_key);
             return None;
         }
