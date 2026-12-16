@@ -486,7 +486,7 @@ impl ImageCache {
         {
             let weak = target.downgrade();
             let wake = self.waker.clone();
-            wasm_bindgen_futures::spawn_local(async move {
+            rune_core::web_promise::spawn_local(async move {
                 match from_url::mip_chain_in_slices(width, height, &bytes, || weak.is_current(ticket)).await {
                     Some(Ok(decoded)) => {
                         if weak.store_mips_if_current(ticket, Arc::new(decoded)) {
@@ -714,7 +714,7 @@ impl ImageCache {
             // finishes or wakes.
             let weak = Arc::downgrade(image.state());
             let wake = self.waker.clone();
-            wasm_bindgen_futures::spawn_local(async move {
+            rune_core::web_promise::spawn_local(async move {
                 let alive = || wanted(&weak);
                 if !alive() { return; }
                 let Some(decoded) = decode_input_web(input, &weak, &alive).await else { return };

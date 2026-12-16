@@ -397,7 +397,7 @@ impl GpuOnlyImage {
 pub(crate) fn run_reload_wasm(handle: Arc<GpuOnlyImage>, input: Input) {
     #[cfg(feature = "web-browser")]
     {
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             let guard = ReloadGuard::new(Arc::clone(&handle));
             let weak = handle.state.clone();
             let alive = || crate::decode::wanted(&weak);

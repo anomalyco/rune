@@ -435,7 +435,7 @@ pub(super) fn spawn_load(
     #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     {
         let _unused = handle;
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             let alive = || weak.strong_count() > 0;
             if !alive() {
                 return;

@@ -230,7 +230,7 @@ async fn build_mips_in_slices(
         Err(e) => return Some(Err(named(e))),
     };
     while !steps.step(SLICE) {
-        wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
+        rune_core::web_promise::JsFuture::from(next_task()).await.ok();
         if !keep_going() {
             return None;
         }
@@ -317,7 +317,7 @@ pub(super) async fn mip_chain_in_slices(
         Err(e) => return Some(Err(e)),
     };
     while !steps.step(SLICE) {
-        wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
+        rune_core::web_promise::JsFuture::from(next_task()).await.ok();
         if !keep_going() {
             return None;
         }
@@ -430,11 +430,11 @@ async fn fetch_and_land_in_slices_with_limits(
     let mime = reply.get(1).as_string().unwrap_or_default();
     let bytes = reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec();
     if crate::ktx2::is_ktx2(&bytes) {
-        wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
+        rune_core::web_promise::JsFuture::from(next_task()).await.ok();
         return decode_fetched_ktx2(url, &bytes, max_raster_px, limits, keep_going);
     }
     if is_svg {
-        wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
+        rune_core::web_promise::JsFuture::from(next_task()).await.ok();
         return land_in_slices(url, Fetched::Svg(bytes), svg_px, None, limits, keep_going).await;
     }
     decode_and_land_in_browser(url, &bytes, &mime, limits, max_raster_px, allow_animation, keep_going).await
@@ -614,7 +614,7 @@ async fn decode_animated_in_browser(
     if !keep_going() {
         return AnimatedBrowserOutcome::Cancelled;
     }
-    let opened = match wasm_bindgen_futures::JsFuture::from(open_animated_decoder(bytes, mime)).await {
+    let opened = match rune_core::web_promise::JsFuture::from(open_animated_decoder(bytes, mime)).await {
         Ok(val) if !val.is_null() && !val.is_undefined() => val,
         _ => return AnimatedBrowserOutcome::FallbackToStill,
     };
@@ -695,7 +695,7 @@ async fn decode_one_animated_frame(
     max_side: u32,
 ) -> Result<(u32, u32, f64, Vec<u8>), FrameDecodeError> {
     use wasm_bindgen::JsCast;
-    let value = wasm_bindgen_futures::JsFuture::from(decode_animated_frame(session, frame_index, max_side))
+    let value = rune_core::web_promise::JsFuture::from(decode_animated_frame(session, frame_index, max_side))
         .await
         .map_err(|e| {
             let is_limit = js_sys::Reflect::get(&e, &wasm_bindgen::JsValue::from_str("runeLimit"))
@@ -722,7 +722,7 @@ async fn decode_one_animated_frame(
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(crate) async fn js_await(url: &str, promise: js_sys::Promise) -> Result<wasm_bindgen::JsValue, ImageError> {
     use wasm_bindgen::JsCast;
-    wasm_bindgen_futures::JsFuture::from(promise).await.map_err(|e| {
+    rune_core::web_promise::JsFuture::from(promise).await.map_err(|e| {
         let why = e.dyn_ref::<js_sys::Error>().map_or_else(|| format!("{e:?}"), |e| String::from(e.message()));
         ImageError(format!("{url}: {why}"))
     })
