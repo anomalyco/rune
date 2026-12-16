@@ -18,7 +18,7 @@ use super::RepRule;
 use super::SpecialFlags;
 use super::parse_ignore_chars;
 use super::push_default_breaks;
-use super::strip_affix_adds;
+use super::strip_affix_ignores;
 use crate::condition::ConditionPool;
 use crate::error::HunspellError;
 use crate::error::MAX_AFFIX_RULES;
@@ -147,8 +147,8 @@ impl AffBuilder {
             push_default_breaks(&mut self.breaks);
         }
         if !self.ignore_chars.is_empty() {
-            strip_affix_adds(&mut self.prefixes, &mut self.strings, &self.ignore_chars)?;
-            strip_affix_adds(&mut self.suffixes, &mut self.strings, &self.ignore_chars)?;
+            strip_affix_ignores(&mut self.prefixes, &mut self.strings, &self.ignore_chars)?;
+            strip_affix_ignores(&mut self.suffixes, &mut self.strings, &self.ignore_chars)?;
         }
         self.conditions.shrink_to_fit();
         let prefixes = AffixTable::build(self.prefixes, &self.strings, true);
@@ -261,6 +261,13 @@ fn try_consume_block(
             if entry_flag != flag {
                 return Ok(None);
             }
+            let mut peek = parts.clone();
+            if matches!(peek.next(), Some("Y" | "y" | "N" | "n"))
+                && peek.next().is_some_and(is_ascii_usize)
+                && peek.next().is_none_or(|tok| tok.starts_with('#'))
+            {
+                return Ok(None);
+            }
             parse_affix_entry(is_prefix, flag, cross, &mut parts, line, b, pool, flag_index)?;
             Ok(Some(step_remaining(remaining, |r| BlockState::Affix {
                 is_prefix,
@@ -272,6 +279,14 @@ fn try_consume_block(
         BlockState::Table { kind, remaining } => {
             if kw != kind.keyword() {
                 return Ok(None);
+            }
+            if matches!(kind, TableKind::Iconv | TableKind::Oconv | TableKind::Rep) {
+                let mut peek = parts.clone();
+                if peek.next().is_some_and(is_ascii_usize)
+                    && peek.next().is_none_or(|tok| tok.starts_with('#'))
+                {
+                    return Ok(None);
+                }
             }
             match kind {
                 TableKind::Af => {
@@ -455,6 +470,11 @@ fn step_remaining(remaining: usize, make: impl FnOnce(usize) -> BlockState) -> B
     } else {
         make(remaining - 1)
     }
+}
+
+#[inline]
+fn is_ascii_usize(tok: &str) -> bool {
+    !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) && tok.parse::<usize>().is_ok()
 }
 
 fn parse_usize(token: Option<&str>, line: usize) -> Result<usize, HunspellError> {

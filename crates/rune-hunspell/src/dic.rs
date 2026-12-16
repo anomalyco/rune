@@ -70,7 +70,9 @@ impl WordList {
         for (zero_idx, raw_line) in lines.enumerate() {
             let line_no = zero_idx + 2;
             let trimmed_end = raw_line.trim_end_matches(['\r', ' ', '\t']);
-            if trimmed_end.is_empty() {
+            if trimmed_end.is_empty()
+                || trimmed_end.trim_start_matches([' ', '\t']).starts_with('#')
+            {
                 continue;
             }
             let alias_idx = parse_dic_line(
@@ -157,6 +159,13 @@ impl WordList {
         if self.scan_slice(&self.arena, &self.entries, word, &mut visit) {
             return;
         }
+        self.for_each_added_flags(word, visit);
+    }
+
+    /// Calls `visit` for every runtime-added homonym entry matching `word`, stopping early if
+    /// `visit` returns `true`.
+    #[inline]
+    pub(crate) fn for_each_added_flags(&self, word: &str, mut visit: impl FnMut(&[Flag]) -> bool) {
         if !self.added_entries.is_empty() {
             let _ = self.scan_slice(&self.added_arena, &self.added_entries, word, &mut visit);
         }
@@ -352,6 +361,9 @@ fn parse_dic_line(
     }
     if !ignore_chars.is_empty() {
         stem_buf.retain(|ch| !ignore_chars.contains(&ch));
+    }
+    if stem_buf.is_empty() {
+        return Ok(None);
     }
     if let Some(pos) = slash_pos {
         let after = &head[pos + 1..];
