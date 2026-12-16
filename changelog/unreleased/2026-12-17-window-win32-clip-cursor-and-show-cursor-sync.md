@@ -1,0 +1,1 @@
+- Fixed stuck global `ClipCursor` confines, leaked thread-wide `ShowCursor` hides, and lost cursor grabs on Windows by tracking per-window applied OS clip/hide state and resynchronizing outside the `WindowState` mutex across focus, move/resize, hide/show, minimize/restore, and destroy transitions without clobbering another focused window's newer clip.

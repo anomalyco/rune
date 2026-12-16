@@ -21,7 +21,7 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_USERDATA,
     GetMenu, HTCAPTION, MNC_CLOSE, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE,
     SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_HIDEWINDOW, SWP_NOMOVE,
-    SWP_SHOWWINDOW, WINDOWPOS, WM_CHAR,
+    SWP_NOSIZE, SWP_SHOWWINDOW, WINDOWPOS, WM_CHAR,
     WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY,
@@ -53,7 +53,7 @@ use super::keyboard::KeyEventBuilder;
 use super::keyboard::layout::LayoutCache;
 use super::pointer::handle_pointer_message;
 use super::raw_input;
-use super::state::{ImeState, WindowAtomics, WindowFlags, WindowState};
+use super::state::{ImeState, MouseProperties, WindowAtomics, WindowFlags, WindowState};
 use super::window::InitData;
 use super::{
     DEVICE_ID, get_window_long, hiword, hwnd_to_window_id, loword, set_window_long,
@@ -222,6 +222,7 @@ pub(crate) unsafe extern "system" fn public_window_callback(
         unsafe { set_window_long(window, GWL_USERDATA, 0) };
         userdata.userdata_removed.set(true);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            MouseProperties::release_os_cursor_for_destroy(&userdata.window_state);
             userdata.hooks.on_ncdestroy(window);
             ImeContext::remove_window_state(window);
             0
@@ -343,6 +344,7 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::Value(0);
             }
             WM_DESTROY => {
+                MouseProperties::release_os_cursor_for_destroy(&userdata.window_state);
                 userdata.send_window_event(window_id, WindowEvent::Destroyed);
                 result = ProcResult::Value(0);
             }
@@ -383,16 +385,34 @@ pub(crate) unsafe fn public_window_callback_inner(
             }
             WM_SHOWWINDOW => {
                 userdata.atomics.visible.store(wparam != 0, Ordering::Relaxed);
+                MouseProperties::sync_os_cursor_for_window(
+                    &userdata.window_state,
+                    window,
+                    wparam == 0,
+                );
                 result = ProcResult::DefWindowProc(wparam);
             }
             WM_WINDOWPOSCHANGED => {
                 let wp_ptr = std::ptr::with_exposed_provenance::<WINDOWPOS>(lparam as usize);
                 // SAFETY: `lparam` addresses a live `WINDOWPOS` during `WM_WINDOWPOSCHANGED`.
                 let wp = unsafe { wp_ptr.read() };
-                if (wp.flags & SWP_SHOWWINDOW) != 0 {
+                let sync_clear = if (wp.flags & SWP_SHOWWINDOW) != 0 {
                     userdata.atomics.visible.store(true, Ordering::Relaxed);
+                    Some(false)
                 } else if (wp.flags & SWP_HIDEWINDOW) != 0 {
                     userdata.atomics.visible.store(false, Ordering::Relaxed);
+                    Some(true)
+                } else if (wp.flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE) {
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(clear_in_window) = sync_clear {
+                    MouseProperties::sync_os_cursor_for_window(
+                        &userdata.window_state,
+                        window,
+                        clear_in_window,
+                    );
                 }
                 if (wp.flags & SWP_NOMOVE) == 0 {
                     userdata.send_window_event(
@@ -427,6 +447,11 @@ pub(crate) unsafe fn public_window_callback_inner(
                         }
                     }
                 }
+                MouseProperties::sync_os_cursor_for_window(
+                    &userdata.window_state,
+                    window,
+                    wparam as u32 == SIZE_MINIMIZED,
+                );
                 userdata.send_window_event(window_id, WindowEvent::Resized(size));
                 result = ProcResult::Value(0);
             }
@@ -543,7 +568,7 @@ pub(crate) unsafe fn public_window_callback_inner(
                     if is_active {
                         gain_active_focus(window, window_id, userdata);
                     } else {
-                        lose_active_focus(window_id, userdata);
+                        lose_active_focus(window, window_id, userdata);
                     }
                     flags = userdata.window_state_lock().window_flags;
                 }
@@ -566,7 +591,7 @@ pub(crate) unsafe fn public_window_callback_inner(
                 userdata.hooks.clear_mouse_activate();
                 let changed = userdata.window_state_lock().set_focused(false);
                 if changed {
-                    lose_active_focus(window_id, userdata);
+                    lose_active_focus(window, window_id, userdata);
                 }
                 result = ProcResult::Value(0);
             }
@@ -646,11 +671,13 @@ pub(crate) unsafe fn public_window_callback_inner(
 
 fn gain_active_focus(window: HWND, window_id: WindowId, userdata: &WindowData) {
     update_modifiers(window, userdata);
+    MouseProperties::sync_os_cursor_for_window(&userdata.window_state, window, false);
     userdata.send_window_event(window_id, WindowEvent::Focused(true));
 }
 
-fn lose_active_focus(window_id: WindowId, userdata: &WindowData) {
+fn lose_active_focus(window: HWND, window_id: WindowId, userdata: &WindowData) {
     userdata.window_state_lock().modifiers_state = ModifiersState::empty();
+    MouseProperties::sync_os_cursor_for_window(&userdata.window_state, window, false);
     userdata.send_window_event(
         window_id,
         WindowEvent::ModifiersChanged(ModifiersState::empty().into()),

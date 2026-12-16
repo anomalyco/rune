@@ -36,8 +36,7 @@ use super::show_plan::{
     execute_maximize_action, plan_apply_diff_show, show_window_maximized_no_activate,
 };
 use super::{
-    WindowArea, get_cursor_clip, get_cursor_position, get_desktop_rect, is_focused,
-    set_cursor_clip, set_cursor_hidden,
+    WindowArea, get_cursor_clip, get_cursor_position, set_cursor_clip, set_cursor_hidden,
 };
 
 /// Saved pre-fullscreen window geometry for atomic restoration.
@@ -72,6 +71,17 @@ bitflags! {
     }
 }
 
+/// Screen-space `(left, top, right, bottom)` rectangle tuple for Win32 cursor clip tracking.
+pub(crate) type RectTuple = (i32, i32, i32, i32);
+
+/// Pure OS cursor synchronization plan derived from window state and an OS snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OsCursorSyncPlan {
+    pub(crate) next_clip: Option<RectTuple>,
+    pub(crate) release_prior_clip: Option<RectTuple>,
+    pub(crate) set_hidden: Option<bool>,
+}
+
 /// Per-window pointer cursor, grab, and capture-count state.
 #[derive(Clone)]
 pub(crate) struct MouseProperties {
@@ -79,6 +89,8 @@ pub(crate) struct MouseProperties {
     pub(crate) capture_count: u32,
     pub(crate) pressed_buttons: u8,
     cursor_flags: CursorFlags,
+    pub(crate) os_clip_rect: Option<RectTuple>,
+    pub(crate) os_hidden_applied: bool,
     pub(crate) last_position: Option<PhysicalPosition<f64>>,
 }
 
@@ -102,13 +114,20 @@ impl MouseProperties {
     where
         F: FnOnce(&mut CursorFlags),
     {
-        let (old, new) = {
+        let (old, new, snap) = {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let old = guard.mouse.cursor_flags;
             f(&mut guard.mouse.cursor_flags);
-            (old, guard.mouse.cursor_flags)
+            let new = guard.mouse.cursor_flags;
+            let snap = (
+                guard.can_own_cursor_clip(),
+                guard.can_hide_cursor(),
+                guard.mouse.os_clip_rect,
+                guard.mouse.os_hidden_applied,
+            );
+            (old, new, snap)
         };
-        if let Err(err) = new.refresh_os_cursor(window) {
+        if let Err(err) = apply_os_cursor_sync(state, window, new, snap.0, snap.1, snap.2, snap.3) {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.mouse.cursor_flags == new {
                 guard.mouse.cursor_flags = old;
@@ -116,6 +135,61 @@ impl MouseProperties {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// Re-synchronizes Win32 cursor clip and visibility after a window lifecycle transition
+    /// without holding the `WindowState` mutex across Win32 calls.
+    pub(crate) fn sync_os_cursor_for_window(
+        state: &Mutex<WindowState>,
+        window: HWND,
+        clear_in_window: bool,
+    ) {
+        let (flags, can_own_clip, can_hide, prior_clip, prior_hidden) = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if clear_in_window {
+                guard.mouse.cursor_flags.remove(CursorFlags::IN_WINDOW);
+            }
+            let flags = guard.mouse.cursor_flags;
+            let prior_clip = guard.mouse.os_clip_rect;
+            let prior_hidden = guard.mouse.os_hidden_applied;
+            if !flags.intersects(CursorFlags::GRABBED | CursorFlags::HIDDEN)
+                && prior_clip.is_none()
+                && !prior_hidden
+            {
+                return;
+            }
+            (flags, guard.can_own_cursor_clip(), guard.can_hide_cursor(), prior_clip, prior_hidden)
+        };
+        crate::win32::ignore(apply_os_cursor_sync(
+            state,
+            window,
+            flags,
+            can_own_clip,
+            can_hide,
+            prior_clip,
+            prior_hidden,
+        ));
+    }
+
+    /// Releases any OS cursor clip or `ShowCursor` hide applied by this window during teardown
+    /// without querying its `HWND`.
+    pub(crate) fn release_os_cursor_for_destroy(state: &Mutex<WindowState>) {
+        let (prior_clip, prior_hidden) = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.mouse.cursor_flags = CursorFlags::empty();
+            (
+                guard.mouse.os_clip_rect.take(),
+                mem::replace(&mut guard.mouse.os_hidden_applied, false),
+            )
+        };
+        if let Some(prev) = prior_clip
+            && get_cursor_clip().ok().map(rect_to_tuple) == Some(prev)
+        {
+            crate::win32::ignore(set_cursor_clip(None));
+        }
+        if prior_hidden {
+            set_cursor_hidden(false);
+        }
     }
 }
 
@@ -242,6 +316,8 @@ impl WindowState {
                 capture_count: 0,
                 pressed_buttons: 0,
                 cursor_flags: CursorFlags::empty(),
+                os_clip_rect: None,
+                os_hidden_applied: false,
                 last_position: None,
             },
             min_size: attributes.min_inner_size,
@@ -325,6 +401,16 @@ impl WindowState {
     #[inline]
     pub(crate) fn has_active_focus(&self) -> bool {
         self.is_active && self.is_focused
+    }
+
+    #[inline]
+    pub(crate) fn can_own_cursor_clip(&self) -> bool {
+        self.has_active_focus() && self.can_hide_cursor()
+    }
+
+    #[inline]
+    pub(crate) fn can_hide_cursor(&self) -> bool {
+        self.atomics.visible() && !self.window_flags.contains(WindowFlags::MINIMIZED)
     }
 
     pub(crate) fn set_active(&mut self, is_active: bool) -> bool {
@@ -602,41 +688,94 @@ impl WindowFlags {
     }
 }
 
-impl CursorFlags {
-    fn refresh_os_cursor(self, window: HWND) -> io::Result<()> {
-        let client_rect = WindowArea::Inner.get_rect(window)?;
-        if is_focused(window) {
-            let cursor_clip = if self.contains(Self::GRABBED) {
-                if self.contains(Self::LOCKED) {
-                    if let Ok(pos) = get_cursor_position() {
-                        Some(RECT { left: pos.x, right: pos.x + 1, top: pos.y, bottom: pos.y + 1 })
-                    } else {
-                        let (cx, cy) = (
-                            (client_rect.left + client_rect.right) / 2,
-                            (client_rect.top + client_rect.bottom) / 2,
-                        );
-                        Some(RECT { left: cx, right: cx + 1, top: cy, bottom: cy + 1 })
-                    }
-                } else if self.contains(Self::HIDDEN) {
-                    let (cx, cy) = (
-                        (client_rect.left + client_rect.right) / 2,
-                        (client_rect.top + client_rect.bottom) / 2,
-                    );
-                    Some(RECT { left: cx, right: cx + 1, top: cy, bottom: cy + 1 })
-                } else {
-                    Some(client_rect)
-                }
-            } else {
-                None
-            };
-            let to_tuple = |r: RECT| (r.left, r.top, r.right, r.bottom);
-            let active = to_tuple(get_cursor_clip()?);
-            let desktop = to_tuple(get_desktop_rect());
-            if (active != desktop).then_some(active) != cursor_clip.map(to_tuple) {
-                set_cursor_clip(cursor_clip)?;
-            }
+#[inline]
+fn rect_to_tuple(rect: RECT) -> RectTuple {
+    (rect.left, rect.top, rect.right, rect.bottom)
+}
+
+#[inline]
+fn tuple_to_rect((left, top, right, bottom): RectTuple) -> RECT {
+    RECT { left, top, right, bottom }
+}
+
+/// Computes the next Win32 `ClipCursor` and `ShowCursor` transition without calling OS APIs.
+pub(crate) fn plan_os_cursor_sync(
+    flags: CursorFlags,
+    can_own_clip: bool,
+    can_hide_cursor: bool,
+    prior_clip: Option<RectTuple>,
+    prior_hidden: bool,
+    client_rect: Option<RectTuple>,
+    cursor_pos: Option<(i32, i32)>,
+) -> OsCursorSyncPlan {
+    let want_clip = can_own_clip && flags.contains(CursorFlags::GRABBED);
+    let next_clip = want_clip.then_some(client_rect).flatten().and_then(|(l, t, r, b)| {
+        if r <= l || b <= t {
+            return None;
         }
-        set_cursor_hidden(self.contains(Self::IN_WINDOW) && self.contains(Self::HIDDEN));
-        Ok(())
+        let center = (l.midpoint(r), t.midpoint(b));
+        if flags.contains(CursorFlags::LOCKED) {
+            let (raw_x, raw_y) = cursor_pos.unwrap_or(center);
+            let px = raw_x.clamp(l, r - 1);
+            let py = raw_y.clamp(t, b - 1);
+            Some((px, py, px + 1, py + 1))
+        } else if flags.contains(CursorFlags::HIDDEN) {
+            Some((center.0, center.1, center.0 + 1, center.1 + 1))
+        } else {
+            Some((l, t, r, b))
+        }
+    });
+    let release_prior_clip = if next_clip.is_none() { prior_clip } else { None };
+    let want_hidden =
+        can_hide_cursor && flags.contains(CursorFlags::IN_WINDOW | CursorFlags::HIDDEN);
+    let set_hidden = (want_hidden != prior_hidden).then_some(want_hidden);
+    OsCursorSyncPlan { next_clip, release_prior_clip, set_hidden }
+}
+
+fn apply_os_cursor_sync(
+    state: &Mutex<WindowState>,
+    window: HWND,
+    flags: CursorFlags,
+    can_own_clip: bool,
+    can_hide: bool,
+    prior_clip: Option<RectTuple>,
+    prior_hidden: bool,
+) -> io::Result<()> {
+    let want_clip = can_own_clip && flags.contains(CursorFlags::GRABBED);
+    let client_rect =
+        if want_clip { Some(rect_to_tuple(WindowArea::Inner.get_rect(window)?)) } else { None };
+    let cursor_pos = if want_clip && flags.contains(CursorFlags::LOCKED) {
+        get_cursor_position().ok().map(|p| (p.x, p.y))
+    } else {
+        None
+    };
+    let plan = plan_os_cursor_sync(
+        flags,
+        can_own_clip,
+        can_hide,
+        prior_clip,
+        prior_hidden,
+        client_rect,
+        cursor_pos,
+    );
+    if let Some(next) = plan.next_clip {
+        if prior_clip != Some(next) || get_cursor_clip().ok().map(rect_to_tuple) != Some(next) {
+            set_cursor_clip(Some(tuple_to_rect(next)))?;
+        }
+    } else if let Some(prev) = plan.release_prior_clip
+        && get_cursor_clip().ok().map(rect_to_tuple) == Some(prev)
+    {
+        set_cursor_clip(None)?;
     }
+    if let Some(hidden) = plan.set_hidden {
+        set_cursor_hidden(hidden);
+    }
+    if plan.next_clip != prior_clip || plan.set_hidden.is_some() {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.mouse.os_clip_rect = plan.next_clip;
+        if let Some(hidden) = plan.set_hidden {
+            guard.mouse.os_hidden_applied = hidden;
+        }
+    }
+    Ok(())
 }

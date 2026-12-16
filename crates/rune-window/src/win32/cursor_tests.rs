@@ -21,7 +21,9 @@ use super::pointer::{
     drain_capture_lost_buttons, drain_released_move_buttons, pressed_button_bit,
     should_release_capture,
 };
-use super::state::WindowState;
+use super::state::{
+    CursorFlags, MouseProperties, OsCursorSyncPlan, WindowFlags, WindowState, plan_os_cursor_sync,
+};
 use super::wndproc::ProcResult;
 
 #[test]
@@ -177,4 +179,197 @@ fn win32_capture_loss_emits_capture_lost_and_guards_release_capture() {
     let vis_end = vis_start
         + cursor_src[vis_start..].find("fn reapply_window_cursor(").expect("find reapply_window_cursor");
     assert!(cursor_src[vis_start..vis_end].contains("reapply_window_cursor("));
+}
+
+#[test]
+fn os_cursor_sync_plan_releases_and_restores_clip_across_focus_move_hide_and_multi_window() {
+    let rect_a = (100, 200, 500, 600);
+    let rect_a_moved = (-1920, -1080, -1120, -480);
+    let rect_b = (600, 100, 1200, 700);
+    let none = OsCursorSyncPlan { next_clip: None, release_prior_clip: None, set_hidden: None };
+
+    // Idle state and grabbed-while-unfocused do not claim an OS clip or touch ShowCursor.
+    assert_eq!(plan_os_cursor_sync(CursorFlags::empty(), false, false, None, false, None, None), none);
+    assert_eq!(
+        plan_os_cursor_sync(CursorFlags::GRABBED, false, true, None, false, Some(rect_a), None),
+        none,
+    );
+
+    // Gaining focus acquires the confined client rect; moving replaces it without unclipping first.
+    assert_eq!(
+        plan_os_cursor_sync(CursorFlags::GRABBED, true, true, None, false, Some(rect_a), None),
+        OsCursorSyncPlan { next_clip: Some(rect_a), release_prior_clip: None, set_hidden: None },
+    );
+    assert_eq!(
+        plan_os_cursor_sync(
+            CursorFlags::GRABBED,
+            true,
+            true,
+            Some(rect_a),
+            false,
+            Some(rect_a_moved),
+            None,
+        ),
+        OsCursorSyncPlan {
+            next_clip: Some(rect_a_moved),
+            release_prior_clip: None,
+            set_hidden: None,
+        },
+    );
+
+    // Locked mode clamps cursor_pos into [left, right - 1] x [top, bottom - 1] and defaults to center.
+    let locked = CursorFlags::GRABBED | CursorFlags::LOCKED;
+    assert_eq!(
+        plan_os_cursor_sync(locked, true, true, None, false, Some(rect_a), Some((250, 350))),
+        OsCursorSyncPlan {
+            next_clip: Some((250, 350, 251, 351)),
+            release_prior_clip: None,
+            set_hidden: None,
+        },
+    );
+    assert_eq!(
+        plan_os_cursor_sync(locked, true, true, None, false, Some(rect_a), Some((10, 999))),
+        OsCursorSyncPlan {
+            next_clip: Some((100, 599, 101, 600)),
+            release_prior_clip: None,
+            set_hidden: None,
+        },
+    );
+    assert_eq!(
+        plan_os_cursor_sync(locked, true, true, None, false, Some(rect_a), None),
+        OsCursorSyncPlan {
+            next_clip: Some((300, 400, 301, 401)),
+            release_prior_clip: None,
+            set_hidden: None,
+        },
+    );
+    assert_eq!(
+        plan_os_cursor_sync(locked, true, true, None, false, Some((-3, -2, -2, -1)), None),
+        OsCursorSyncPlan {
+            next_clip: Some((-3, -2, -2, -1)),
+            release_prior_clip: None,
+            set_hidden: None,
+        },
+    );
+
+    // Confined + hidden locks to center (ignoring cursor_pos) and toggles ShowCursor only on change.
+    let grabbed_hidden_in = CursorFlags::GRABBED | CursorFlags::HIDDEN | CursorFlags::IN_WINDOW;
+    assert_eq!(
+        plan_os_cursor_sync(grabbed_hidden_in, true, true, None, false, Some(rect_a), Some((111, 222))),
+        OsCursorSyncPlan {
+            next_clip: Some((300, 400, 301, 401)),
+            release_prior_clip: None,
+            set_hidden: Some(true),
+        },
+    );
+    assert_eq!(
+        plan_os_cursor_sync(
+            grabbed_hidden_in,
+            true,
+            true,
+            Some((300, 400, 301, 401)),
+            true,
+            Some(rect_a),
+            None,
+        ),
+        OsCursorSyncPlan {
+            next_clip: Some((300, 400, 301, 401)),
+            release_prior_clip: None,
+            set_hidden: None,
+        },
+    );
+    // Leaving the window or hiding/minimizing releases ShowCursor and any active clip.
+    assert_eq!(
+        plan_os_cursor_sync(
+            CursorFlags::GRABBED | CursorFlags::HIDDEN,
+            true,
+            true,
+            Some((300, 400, 301, 401)),
+            true,
+            Some(rect_a),
+            None,
+        ),
+        OsCursorSyncPlan {
+            next_clip: Some((300, 400, 301, 401)),
+            release_prior_clip: None,
+            set_hidden: Some(false),
+        },
+    );
+    assert_eq!(
+        plan_os_cursor_sync(grabbed_hidden_in, false, false, Some(rect_a), true, Some(rect_a), None),
+        OsCursorSyncPlan {
+            next_clip: None,
+            release_prior_clip: Some(rect_a),
+            set_hidden: Some(false),
+        },
+    );
+
+    // Empty, inverted, or missing client rects release any prior clip instead of clamping.
+    for empty in [None, Some((10, 20, 10, 50)), Some((10, 20, 50, 20)), Some((50, 20, 10, 50))] {
+        assert_eq!(
+            plan_os_cursor_sync(locked, true, true, Some(rect_a), false, empty, None),
+            OsCursorSyncPlan {
+                next_clip: None,
+                release_prior_clip: Some(rect_a),
+                set_hidden: None,
+            },
+        );
+    }
+
+    // Multi-window handoff: window B taking ClipCursor before A's blur prevents A from clobbering B.
+    let mut os_clip: Option<(i32, i32, i32, i32)> = Some(rect_a);
+    let plan_b =
+        plan_os_cursor_sync(CursorFlags::GRABBED, true, true, None, false, Some(rect_b), None);
+    assert_eq!(plan_b.next_clip, Some(rect_b));
+    if let Some(next) = plan_b.next_clip {
+        os_clip = Some(next);
+    }
+    let plan_a_blur =
+        plan_os_cursor_sync(CursorFlags::GRABBED, false, true, Some(rect_a), false, Some(rect_a), None);
+    assert_eq!(plan_a_blur.release_prior_clip, Some(rect_a));
+    if plan_a_blur.release_prior_clip == os_clip {
+        os_clip = None;
+    }
+    assert_eq!(os_clip, Some(rect_b));
+    let plan_b_blur =
+        plan_os_cursor_sync(CursorFlags::GRABBED, false, true, Some(rect_b), false, Some(rect_b), None);
+    if plan_b_blur.release_prior_clip == os_clip {
+        os_clip = None;
+    }
+    assert_eq!(os_clip, None);
+    // Refocusing restores the clip cleanly from None; ungrabbing releases it.
+    let plan_a_refocus =
+        plan_os_cursor_sync(CursorFlags::GRABBED, true, true, None, false, Some(rect_a), None);
+    assert_eq!(plan_a_refocus.next_clip, Some(rect_a));
+    assert_eq!(
+        plan_os_cursor_sync(CursorFlags::empty(), true, true, Some(rect_a), false, Some(rect_a), None),
+        OsCursorSyncPlan { next_clip: None, release_prior_clip: Some(rect_a), set_hidden: None },
+    );
+
+    // WindowState predicates gate clip/hide ownership on focus, visibility, and minimize state.
+    let state = Mutex::new(WindowState::new(&WindowAttributes::default(), 1.0, Theme::Light, None));
+    {
+        let mut ws = state.lock().unwrap();
+        assert_eq!(ws.mouse.os_clip_rect, None);
+        assert!(!ws.mouse.os_hidden_applied);
+        assert!(!ws.can_own_cursor_clip() && !ws.can_hide_cursor());
+        ws.set_window_flags_in_place(|f| f.insert(WindowFlags::VISIBLE));
+        assert!(!ws.can_own_cursor_clip() && ws.can_hide_cursor());
+        ws.set_active(true);
+        assert!(!ws.can_own_cursor_clip());
+        ws.set_focused(true);
+        assert!(ws.can_own_cursor_clip() && ws.can_hide_cursor());
+        ws.set_window_flags_in_place(|f| f.insert(WindowFlags::MINIMIZED));
+        assert!(!ws.can_own_cursor_clip() && !ws.can_hide_cursor());
+        ws.set_window_flags_in_place(|f| f.remove(WindowFlags::MINIMIZED));
+        assert!(ws.can_own_cursor_clip() && ws.can_hide_cursor());
+    }
+    // Zero-syscall fast paths do not touch a null HWND when no grab/hide or OS state is active.
+    MouseProperties::set_cursor_flags_unlocked(&state, ptr::null_mut(), |f| {
+        f.insert(CursorFlags::IN_WINDOW);
+    })
+    .unwrap();
+    MouseProperties::sync_os_cursor_for_window(&state, ptr::null_mut(), true);
+    assert!(state.lock().unwrap().mouse.cursor_flags().is_empty());
+    MouseProperties::release_os_cursor_for_destroy(&state);
 }
