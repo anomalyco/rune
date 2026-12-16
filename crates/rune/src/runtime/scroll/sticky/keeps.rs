@@ -80,15 +80,26 @@ enum ResolvedKeep {
     Missing,
 }
 
-/// Keeps an active vertical touch pan's origin aligned with a `Keep` scroll shift so the next
-/// pointer move does not snap the viewport back to its pre-shift offset.
+/// Keeps an active vertical touch pan's raw origin aligned with a `Keep` scroll shift by inverting
+/// the active stretch curve across `[0.0, max]`, so the next pointer move stays at `after`.
 #[inline]
-fn sync_touch_keep_shift(touch: &mut Option<scroll_touch::TouchScroll>, id: NodeId, delta: f64) {
-    if delta != 0.0
-        && delta.is_finite()
-        && matches!(scroll_touch::TouchScroll::hold_for(*touch, id, false), scroll_touch::TouchHold::Active(_))
-    {
-        let _ = scroll_touch::step(touch, scroll_touch::TouchEvent::AnchorShift { id, horizontal: false, delta });
+fn sync_touch_keep_shift(
+    touch: &mut Option<scroll_touch::TouchScroll>,
+    id: NodeId,
+    before: f64,
+    after: f64,
+    max: f64,
+) {
+    let scroll_touch::TouchHold::Active(curve) = scroll_touch::TouchScroll::hold_for(*touch, id, false) else {
+        return;
+    };
+    if !before.is_finite() || !after.is_finite() || !max.is_finite() {
+        return;
+    }
+    let max = max.max(0.0);
+    let raw_delta = curve.inv_stretch(after, max) - curve.inv_stretch(before, max);
+    if raw_delta != 0.0 && raw_delta.is_finite() {
+        let _ = scroll_touch::step(touch, scroll_touch::TouchEvent::AnchorShift { id, horizontal: false, delta: raw_delta });
     }
 }
 
@@ -251,7 +262,7 @@ impl RuntimeCore {
                 if actual.abs() > 1e-6 {
                     st.note_anchor_shift(actual);
                     st.note_source(crate::ScrollSource::Programmatic);
-                    sync_touch_keep_shift(self.pointer.touch_scroll_mut(), id, actual);
+                    sync_touch_keep_shift(self.pointer.touch_scroll_mut(), id, before, to, max);
                 }
                 st.keep_land(stick && (!growing || end_clamped));
                 moved = true;
@@ -317,7 +328,8 @@ impl RuntimeCore {
             let id = self.tree.nodes[s].id;
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let max = super::super::snap::clamp_max(st.max);
-            let want = st.offset + f64::from(delta);
+            let before = st.offset;
+            let want = before + f64::from(delta);
             let to = scroll_offset::clamp_axis_offset(want, max);
             let end_clamped = stick && want > max + 0.5;
             // When `give_way` lowers `k.was` on a fold that exhausts all space below its kept
@@ -325,7 +337,7 @@ impl RuntimeCore {
             // `delta` is negative and `step_scroll` may clamp `offset` into `let_down` early;
             // re-arm `stick_bottom` once the explicit keep lands at `st.max`.
             let give_end = stick && k.explicit && giving && !growing && to >= max - 0.5;
-            let actual = to - st.offset;
+            let actual = to - before;
             if actual.abs() < 1e-5 {
                 if end_clamped || give_end { st.keep_land(true); }
                 continue;
@@ -339,7 +351,7 @@ impl RuntimeCore {
             st.keep_land(stick && (!growing || end_clamped) && (delta >= 0.0 || (k.explicit && giving)));
             st.keep_moved();
             st.note_source(crate::ScrollSource::Programmatic);
-            sync_touch_keep_shift(self.pointer.touch_scroll_mut(), id, actual);
+            sync_touch_keep_shift(self.pointer.touch_scroll_mut(), id, before, to, max);
             moved = true;
         }
         // Clear one-shot final give_way marker once this pass has consumed it so subsequent

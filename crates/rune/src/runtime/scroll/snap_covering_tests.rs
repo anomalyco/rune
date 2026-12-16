@@ -797,3 +797,48 @@ fn keep_on_screen_shifts_active_touch_pan_origin_without_backward_snap() {
     rt.touch_scroll_move(id, -45.0);
     assert!((off_y(&rt) - 325.0).abs() < 1.0, "next drag move snapped backward: {}", off_y(&rt));
 }
+
+#[test]
+fn keep_on_screen_shifts_overscrolled_touch_pan_origin_in_raw_space() {
+    use crate::runtime::scroll::touch::rubber_band;
+    let state = State {
+        kind: LayoutKind::Vertical,
+        vp_w: 300.0,
+        vp_h: 200.0,
+        snap_type: ScrollSnapType::None,
+        items: (0..15)
+            .map(|k| ItemCfg::new(&format!("r{k}"), 300.0, 60.0, ScrollSnapAlign::None))
+            .collect(),
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let id = rt.touch_scroll_start(100.0, 100.0).expect("vp");
+    assert_eq!(rt.touch_scroll_pan(100.0, 100.0, false, Some(id)), (Some(id), false));
+    rt.touch_scroll_move(id, 100.0);
+    rt.frame(1.0 / 60.0);
+    let expected_pulled = rubber_band(-100.0, 700.0);
+    assert!((off_y(&rt) - expected_pulled).abs() < 0.5, "initial overscroll offset: {}", off_y(&rt));
+
+    rt.update(|s, tx| {
+        s.items[0].h = 160.0;
+        tx.keep_on_screen("r1");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let expected_after = expected_pulled + 100.0;
+    assert!((off_y(&rt) - expected_after).abs() < 1.0, "keep_on_screen offset: {}", off_y(&rt));
+    match rt.pointer.touch_scroll() {
+        Some(TouchScroll::Dragging { id: tid, origin, horizontal: false, .. }) => {
+            assert_eq!(tid, id);
+            let expected_origin = expected_after + 100.0;
+            assert!((origin - expected_origin).abs() < 1.0, "expected raw-rebased origin ~{expected_origin}, got {origin}");
+        }
+        other => panic!("expected active vertical touch drag, got {other:?}"),
+    }
+
+    rt.touch_scroll_move(id, 100.0);
+    assert!((off_y(&rt) - expected_after).abs() < 1.0, "unchanged drag move snapped back: {}", off_y(&rt));
+}
