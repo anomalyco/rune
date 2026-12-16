@@ -402,7 +402,7 @@ impl Host {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn launch_external_links(
         &mut self,
-        links: Vec<(crate::open_url::Link, Option<String>)>,
+        links: Vec<(rune_el::open_url::Link, Option<String>)>,
         event_loop: Option<&ActiveEventLoop>,
     ) {
         if links.is_empty() {
@@ -411,7 +411,7 @@ impl Host {
         let mut queued_callbacks = false;
         for (link, token) in links {
             let result = self.app.rt_mut().host.open_link_with_token(&link, token.as_deref());
-            if let Some(f) = link.opened.as_ref().and_then(crate::open_url::Opened::take) {
+            if let Some(f) = link.opened.as_ref().and_then(rune_el::open_url::Opened::take) {
                 self.app.rt_mut().url_opened(f, result);
                 queued_callbacks = true;
             }

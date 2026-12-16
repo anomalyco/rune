@@ -391,8 +391,8 @@ mod live {
         fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut PreparedFrame) -> bool {
             let Some(plan) = prepared.as_ref() else { return false };
             let rt = host.app.rt();
-            let (mat_draws, mat_scale) = crate::system_material::present_draws(rt);
-            let (nv_draws, nv_scale) = crate::native_view::present_draws(rt);
+            let (mat_draws, mat_scale) = crate::window::shell_hooks::system_material_present_draws(rt);
+            let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(rt);
             let Some(l) = host.win.as_mut() else { return false };
             let size = (l.config.width, l.config.height);
             let win_ref = &l.window;

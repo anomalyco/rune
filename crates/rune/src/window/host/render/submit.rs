@@ -139,8 +139,8 @@ pub(in crate::window::host) fn submit_and_present_window(
     #[cfg(target_os = "macos")]
     {
         let rt = host.app.rt();
-        let (draws, scale) = crate::system_material::present_draws(rt);
-        let (nv_draws, _) = crate::native_view::present_draws(rt);
+        let (draws, scale) = crate::window::shell_hooks::system_material_present_draws(rt);
+        let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
         let (dc_draws, rt_clock) = (rt.paint.host_dot_cycles(), rt.clock);
         let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
             color_space: host.macos_window.color_space,
@@ -254,7 +254,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         not(target_os = "android")
     ))]
     {
-        let (nv_draws, nv_scale) = crate::native_view::present_draws(host.app.rt());
+        let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(host.app.rt());
         let nv_key = (l.window.id(), l.swap_generation());
         let nv_empty = nv_draws.is_empty();
         if native_views_need_sync(nv_key, nv_empty) {
@@ -266,7 +266,7 @@ pub(in crate::window::host) fn submit_and_present_window(
     let mut under_dcomp_dirty = false;
     #[cfg(target_os = "windows")]
     {
-        let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
+        let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(host.app.rt());
         let nv_key = (l.window.id(), l.swap_generation());
         let nv_empty = nv_draws.is_empty() && !l.native.native_views.has_active_under_visuals();
         if native_views_need_sync(nv_key, nv_empty)
@@ -287,7 +287,7 @@ pub(in crate::window::host) fn submit_and_present_window(
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     let materials_ok = {
         let rt = host.app.rt();
-        let draws = crate::system_material::windows_present_draws(rt);
+        let draws = crate::window::shell_hooks::system_material_windows_present_draws(rt);
         let dark = rt.env.system_dark;
         let native = &mut l.native;
         native
