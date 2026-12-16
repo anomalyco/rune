@@ -140,23 +140,23 @@ mod macos {
     use std::{
         cell::{Cell, RefCell},
         collections::HashMap,
-        ffi::CString,
+        ffi::{CStr, CString},
+        mem,
         path::PathBuf,
         ptr,
+        sync::OnceLock,
     };
 
-    use objc2::{
-        MainThreadMarker, Message, define_class, msg_send,
-        rc::{Retained, autoreleasepool},
-        runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
+    use rune_objc::app_kit::{
+        NSAutoresizingMaskOptions, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSView,
+    };
+    use rune_objc::foundation::{NSArray, NSURL};
+    use rune_objc::runtime::{class_getName, object_getClass};
+    use rune_objc::{
+        AnyObject, BOOL, CGPoint, Class, ClassBuilder, Imp, NO, NSString, Retained, Sel,
+        autoreleasepool, class, from_objc_bool, lookup_class, msg_send, objc_bool, register_once,
         sel,
     };
-    use objc2_app_kit::{
-        NSAutoresizingMaskOptions, NSPasteboard, NSPasteboardType, NSPasteboardTypeFileURL,
-        NSResponder, NSView,
-    };
-    use objc2_core_foundation::CGPoint;
-    use objc2_foundation::{NSArray, NSObject, NSString, NSURL};
 
     use super::super::Handler;
     use super::{
@@ -164,10 +164,26 @@ mod macos {
     };
     use crate::platform::macos::{has_subclass, kvo_observed};
 
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn object_setClass(obj: *mut AnyObject, cls: *const Class) -> *const Class;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    const BOOL_METHOD_0: &CStr = c"B@:";
+    #[cfg(not(target_arch = "aarch64"))]
+    const BOOL_METHOD_0: &CStr = c"c@:";
+
+    #[cfg(target_arch = "aarch64")]
+    const BOOL_METHOD_1: &CStr = c"B@:@";
+    #[cfg(not(target_arch = "aarch64"))]
+    const BOOL_METHOD_1: &CStr = c"c@:@";
+
     const DROP_CLASS_PREFIX: &[u8] = b"RuneTrayDrop_";
-    const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions =
-        NSAutoresizingMaskOptions::ViewWidthSizable
-            .union(NSAutoresizingMaskOptions::ViewHeightSizable);
+    const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions = NSAutoresizingMaskOptions(
+        NSAutoresizingMaskOptions::ViewWidthSizable.0
+            | NSAutoresizingMaskOptions::ViewHeightSizable.0,
+    );
 
     struct DropEntry {
         token: u64,
@@ -214,10 +230,9 @@ mod macos {
             .flatten()
     }
 
-    fn file_url_drag_types() -> Retained<NSArray<NSPasteboardType>> {
-        // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit static constant.
-        let file_url_type = unsafe { NSPasteboardTypeFileURL };
-        NSArray::from_slice(&[file_url_type])
+    fn file_url_drag_types() -> Retained<NSArray> {
+        // SAFETY: `NSPasteboardTypeFileURL` is an immutable, non-null AppKit `NSString *` constant.
+        unsafe { NSArray::from_ptrs(&[NSPasteboardTypeFileURL]) }
     }
 
     /// Resolves a single `NSPasteboardTypeFileURL` string via `NSURL`, rejecting remote schemes
@@ -228,8 +243,8 @@ mod macos {
         if raw_str.is_empty() || raw_str.bytes().any(|b| b == 0) {
             return None;
         }
-        let url = NSURL::URLWithString(raw)?;
-        if !url.isFileURL() {
+        let url = NSURL::with_string(raw)?;
+        if !url.is_file_url() {
             return None;
         }
         let host = url.host().map(|h| h.to_string());
@@ -237,9 +252,9 @@ mod macos {
             return None;
         }
         let resolved;
-        let url = if url.isFileReferenceURL() {
-            resolved = url.filePathURL()?;
-            if !resolved.isFileURL() {
+        let url = if url.is_file_reference_url() {
+            resolved = url.file_path_url()?;
+            if !resolved.is_file_url() {
                 return None;
             }
             let resolved_host = resolved.host().map(|h| h.to_string());
@@ -250,19 +265,33 @@ mod macos {
         } else {
             &*url
         };
-        url.absoluteString().map(|s| s.to_string())
+        url.absolute_string().map(|s| s.to_string())
     }
 
     /// Extracts unique, strictly local file paths from `pb` (`NSPasteboardTypeFileURL` only).
     pub(super) fn extract_local_file_paths(pb: &NSPasteboard) -> Vec<PathBuf> {
-        autoreleasepool(|_| {
-            // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit static constant.
-            let file_url_type = unsafe { NSPasteboardTypeFileURL };
+        autoreleasepool(|| {
+            // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit `NSString *` constant.
+            let Some(file_url_type) = (unsafe { NSString::retain_ptr(NSPasteboardTypeFileURL) })
+            else {
+                return Vec::new();
+            };
             let mut resolved = Vec::new();
-            if let Some(items) = pb.pasteboardItems() {
-                resolved.reserve(items.len().min(1024));
-                for item in items.iter() {
-                    if let Some(raw) = item.stringForType(file_url_type)
+            if let Some(items) = pb.pasteboard_items() {
+                let count = items.count();
+                resolved.reserve(count.min(1024));
+                for i in 0..count {
+                    let Some(obj) = items.object_at_index(i) else { continue };
+                    // SAFETY: verify element class before casting to `NSPasteboardItem`.
+                    let is_item: BOOL = unsafe {
+                        msg_send![&obj, isKindOfClass: ptr::from_ref(class!(NSPasteboardItem))]
+                    };
+                    if !from_objc_bool(is_item) {
+                        continue;
+                    }
+                    // SAFETY: verified `NSPasteboardItem` via `isKindOfClass:`.
+                    let item: Retained<NSPasteboardItem> = unsafe { obj.cast() };
+                    if let Some(raw) = item.string_for_type(&file_url_type)
                         && let Some(url) = ns_resolve_local_file_url(&raw)
                     {
                         resolved.push(url);
@@ -270,7 +299,7 @@ mod macos {
                 }
             }
             if resolved.is_empty()
-                && let Some(raw) = pb.stringForType(file_url_type)
+                && let Some(raw) = pb.string_for_type(&file_url_type)
                 && let Some(url) = ns_resolve_local_file_url(&raw)
             {
                 resolved.push(url);
@@ -286,20 +315,22 @@ mod macos {
         })
     }
 
-    unsafe fn dragging_source_mask(info: &AnyObject) -> usize {
+    unsafe fn dragging_source_mask(info: *mut AnyObject) -> usize {
         // SAFETY: caller guarantees `info` is a live `NSDraggingInfo` on the main thread;
         // `-draggingSourceOperationMask` returns `NSDragOperation` (`usize`).
         unsafe { msg_send![info, draggingSourceOperationMask] }
     }
 
-    unsafe fn dragging_pasteboard(info: &AnyObject) -> Option<Retained<NSPasteboard>> {
+    unsafe fn dragging_pasteboard(info: *mut AnyObject) -> Option<Retained<NSPasteboard>> {
         // SAFETY: caller guarantees `info` is a live `NSDraggingInfo` on the main thread;
-        // `-draggingPasteboard` returns an `NSPasteboard` or nil.
-        unsafe { msg_send![info, draggingPasteboard] }
+        // `-draggingPasteboard` returns a nullable `+0` `NSPasteboard *`.
+        let raw: *mut NSPasteboard = unsafe { msg_send![info, draggingPasteboard] };
+        // SAFETY: `raw` is null or a live `NSPasteboard *`.
+        unsafe { Retained::retain_raw(raw) }
     }
 
-    unsafe fn handle_drag_hover(key: usize, info: &AnyObject) -> usize {
-        autoreleasepool(|_| {
+    unsafe fn handle_drag_hover(key: usize, info: *mut AnyObject) -> usize {
+        autoreleasepool(|| {
             if registered_handler(key).is_none() {
                 return 0;
             }
@@ -316,18 +347,18 @@ mod macos {
         })
     }
 
-    unsafe fn handle_prepare(key: usize, info: &AnyObject) -> Bool {
+    unsafe fn handle_prepare(key: usize, info: *mut AnyObject) -> BOOL {
         // SAFETY: caller guarantees `info` is a live `NSDraggingInfo` on the main thread.
-        Bool::new(unsafe { handle_drag_hover(key, info) } != 0)
+        objc_bool(unsafe { handle_drag_hover(key, info) } != 0)
     }
 
-    unsafe fn handle_perform(key: usize, info: &AnyObject) -> Bool {
+    unsafe fn handle_perform(key: usize, info: *mut AnyObject) -> BOOL {
         // Clone the handler and release the `DROP_TARGETS` borrow before invoking user code so
         // dropping `Tray` inside `TrayEvent::FilesDropped` cannot collide with a live borrow.
         let Some(on_event) = registered_handler(key) else {
-            return Bool::NO;
+            return NO;
         };
-        let paths = autoreleasepool(|_| {
+        let paths = autoreleasepool(|| {
             // SAFETY: caller guarantees `info` is a live `NSDraggingInfo` on the main thread.
             if drag_operation_for_mask(unsafe { dragging_source_mask(info) }) == 0 {
                 return Vec::new();
@@ -339,149 +370,174 @@ mod macos {
             extract_local_file_paths(&pb)
         });
         if paths.is_empty() {
-            return Bool::NO;
+            return NO;
         }
         dispatch_file_drop(&*on_event, paths);
-        Bool::YES
+        objc_bool(true)
     }
 
-    fn obj_key(obj: &AnyObject) -> usize {
-        obj as *const AnyObject as usize
-    }
-
-    unsafe extern "C" fn entered(this: &AnyObject, _: Sel, info: &AnyObject) -> usize {
+    unsafe extern "C-unwind" fn entered(
+        this: *mut AnyObject,
+        _: Sel,
+        info: *mut AnyObject,
+    ) -> usize {
+        if this.is_null() || info.is_null() {
+            return 0;
+        }
         // SAFETY: AppKit invokes `-draggingEntered:` on the main thread with a live `NSDraggingInfo`.
-        contained(0, || unsafe { handle_drag_hover(obj_key(this), info) })
+        contained(0, || unsafe { handle_drag_hover(this.addr(), info) })
     }
 
-    unsafe extern "C" fn updated(this: &AnyObject, _: Sel, info: &AnyObject) -> usize {
+    unsafe extern "C-unwind" fn updated(
+        this: *mut AnyObject,
+        _: Sel,
+        info: *mut AnyObject,
+    ) -> usize {
+        if this.is_null() || info.is_null() {
+            return 0;
+        }
         // SAFETY: AppKit invokes `-draggingUpdated:` on the main thread with a live `NSDraggingInfo`.
-        contained(0, || unsafe { handle_drag_hover(obj_key(this), info) })
+        contained(0, || unsafe { handle_drag_hover(this.addr(), info) })
     }
 
-    unsafe extern "C" fn prepare(this: &AnyObject, _: Sel, info: &AnyObject) -> Bool {
+    unsafe extern "C-unwind" fn prepare(
+        this: *mut AnyObject,
+        _: Sel,
+        info: *mut AnyObject,
+    ) -> BOOL {
+        if this.is_null() || info.is_null() {
+            return NO;
+        }
         // SAFETY: AppKit invokes `-prepareForDragOperation:` on the main thread with a live `NSDraggingInfo`.
-        contained(Bool::NO, || unsafe { handle_prepare(obj_key(this), info) })
+        contained(NO, || unsafe { handle_prepare(this.addr(), info) })
     }
 
-    unsafe extern "C" fn perform(this: &AnyObject, _: Sel, info: &AnyObject) -> Bool {
+    unsafe extern "C-unwind" fn perform(
+        this: *mut AnyObject,
+        _: Sel,
+        info: *mut AnyObject,
+    ) -> BOOL {
+        if this.is_null() || info.is_null() {
+            return NO;
+        }
         // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with a live `NSDraggingInfo`.
-        contained(Bool::NO, || unsafe { handle_perform(obj_key(this), info) })
+        contained(NO, || unsafe { handle_perform(this.addr(), info) })
     }
 
-    unsafe extern "C" fn wants_periodic(_: &AnyObject, _: Sel) -> Bool {
-        Bool::NO
+    unsafe extern "C-unwind" fn wants_periodic(_: *mut AnyObject, _: Sel) -> BOOL {
+        NO
+    }
+
+    unsafe extern "C-unwind" fn hit_test(
+        _: *mut AnyObject,
+        _: Sel,
+        _point: CGPoint,
+    ) -> *mut AnyObject {
+        ptr::null_mut()
+    }
+
+    unsafe extern "C-unwind" fn is_accessibility_element(_: *mut AnyObject, _: Sel) -> BOOL {
+        NO
+    }
+
+    unsafe fn add_drag_methods(b: &mut ClassBuilder) {
+        // SAFETY: each signature matches AppKit's `NSDraggingDestination` ABI on `NSView`.
+        unsafe {
+            let entered_imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
+                Imp,
+            >(entered);
+            let updated_imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
+                Imp,
+            >(updated);
+            let prepare_imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> BOOL,
+                Imp,
+            >(prepare);
+            let perform_imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> BOOL,
+                Imp,
+            >(perform);
+            let periodic_imp =
+                mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL, Imp>(
+                    wants_periodic,
+                );
+            let _ = b.add_method(sel!(draggingEntered:), entered_imp, c"Q@:@");
+            let _ = b.add_method(sel!(draggingUpdated:), updated_imp, c"Q@:@");
+            let _ = b.add_method(sel!(prepareForDragOperation:), prepare_imp, BOOL_METHOD_1);
+            let _ = b.add_method(sel!(performDragOperation:), perform_imp, BOOL_METHOD_1);
+            let _ = b.add_method(sel!(wantsPeriodicDraggingUpdates), periodic_imp, BOOL_METHOD_0);
+        }
     }
 
     /// Installs a per-class `RuneTrayDrop_<Base>` subclass directly on `view` so AppKit routes
     /// `NSDraggingDestination` callbacks to the status bar button without adding subviews or
     /// altering click/menu handling. Returns `false` if `view` is already KVO-observed.
     unsafe fn subclass_button_view(view: &AnyObject) -> bool {
-        if has_subclass(view, DROP_CLASS_PREFIX) {
+        // TODO(rune-objc): remove bridge once platform::macos migrates
+        // SAFETY: `view` is a live ObjC instance borrowed for this call (`+0`).
+        let objc_view = unsafe { &*ptr::from_ref(view).cast::<objc2::runtime::AnyObject>() };
+        if has_subclass(objc_view, DROP_CLASS_PREFIX) {
             return true;
         }
         // SAFETY: caller guarantees `view` is a live ObjC view on the main thread.
-        if unsafe { kvo_observed(view) } {
+        if unsafe { kvo_observed(objc_view) } {
             return false;
         }
-        let base = view.class();
-        let base_name = base.name().to_bytes();
+        // SAFETY: `view` is a live non-null Objective-C instance.
+        let base_ptr = unsafe { object_getClass(ptr::from_ref(view)) };
+        // SAFETY: `object_getClass` returns null or a registered process-global `Class`.
+        let Some(base) = (unsafe { base_ptr.as_ref() }) else {
+            return false;
+        };
+        // SAFETY: `base_ptr` is a valid registered `Class`; `class_getName` returns a NUL-terminated string.
+        let base_name = unsafe { CStr::from_ptr(class_getName(base_ptr)) }.to_bytes();
         let mut bytes = Vec::with_capacity(DROP_CLASS_PREFIX.len() + base_name.len() + 1);
         bytes.extend_from_slice(DROP_CLASS_PREFIX);
         bytes.extend_from_slice(base_name);
         let Ok(name) = CString::new(bytes) else {
             return false;
         };
-        let class = match ClassBuilder::new(&name, base) {
+        let class = match ClassBuilder::new(base, &name) {
             Some(mut b) => {
-                // SAFETY: each signature matches AppKit's `NSDraggingDestination` ABI on `NSView`.
-                unsafe {
-                    b.add_method(
-                        sel!(draggingEntered:),
-                        entered as unsafe extern "C" fn(_, _, _) -> _,
-                    );
-                    b.add_method(
-                        sel!(draggingUpdated:),
-                        updated as unsafe extern "C" fn(_, _, _) -> _,
-                    );
-                    b.add_method(
-                        sel!(prepareForDragOperation:),
-                        prepare as unsafe extern "C" fn(_, _, _) -> _,
-                    );
-                    b.add_method(
-                        sel!(performDragOperation:),
-                        perform as unsafe extern "C" fn(_, _, _) -> _,
-                    );
-                    b.add_method(
-                        sel!(wantsPeriodicDraggingUpdates),
-                        wants_periodic as unsafe extern "C" fn(_, _) -> _,
-                    );
-                }
+                // SAFETY: `b` is a freshly allocated unregistered `NSView` subclass.
+                unsafe { add_drag_methods(&mut b) };
                 b.register()
             }
-            None => match AnyClass::get(&name) {
+            None => match lookup_class(&name) {
                 Some(c) => c,
                 None => return false,
             },
         };
         // SAFETY: only this instance's class changes, to a subclass without ivars.
-        unsafe { AnyObject::set_class(view, class) };
+        unsafe {
+            let _ = object_setClass(ptr::from_ref(view).cast_mut(), ptr::from_ref(class));
+        }
         true
     }
 
-    define_class!(
-        /// Hit-test- and accessibility-transparent fallback drop destination subview used only
-        /// when AppKit already KVO-observes `NSStatusBarButton`.
-        #[unsafe(super(NSView, NSResponder, NSObject))]
-        #[name = "RuneTrayDropView"]
-        #[ivars = ()]
-        struct TrayDropOverlayView;
-
-        impl TrayDropOverlayView {
-            #[unsafe(method(hitTest:))]
-            fn hit_test(&self, _point: CGPoint) -> *mut AnyObject {
-                ptr::null_mut()
+    /// Hit-test- and accessibility-transparent fallback drop destination subview class used only
+    /// when AppKit already KVO-observes `NSStatusBarButton`.
+    fn overlay_view_class() -> &'static Class {
+        static CLS: OnceLock<&'static Class> = OnceLock::new();
+        register_once(&CLS, class!(NSView), c"RuneTrayDropView", |b| {
+            // SAFETY: function pointer signatures match `NSView` / `NSDraggingDestination` ABIs.
+            unsafe {
+                let hit_imp = mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint) -> *mut AnyObject,
+                    Imp,
+                >(hit_test);
+                let a11y_imp = mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL,
+                    Imp,
+                >(is_accessibility_element);
+                assert!(b.add_method(sel!(hitTest:), hit_imp, c"@@:{CGPoint=dd}"));
+                assert!(b.add_method(sel!(isAccessibilityElement), a11y_imp, BOOL_METHOD_0));
+                add_drag_methods(b);
             }
-
-            #[unsafe(method(isAccessibilityElement))]
-            fn is_accessibility_element(&self) -> bool {
-                false
-            }
-
-            #[unsafe(method(draggingEntered:))]
-            fn dragging_entered(&self, info: &AnyObject) -> usize {
-                let key = (self as *const Self).cast::<AnyObject>() as usize;
-                // SAFETY: AppKit invokes `-draggingEntered:` on the main thread with a live `NSDraggingInfo`.
-                contained(0, || unsafe { handle_drag_hover(key, info) })
-            }
-
-            #[unsafe(method(draggingUpdated:))]
-            fn dragging_updated(&self, info: &AnyObject) -> usize {
-                let key = (self as *const Self).cast::<AnyObject>() as usize;
-                // SAFETY: AppKit invokes `-draggingUpdated:` on the main thread with a live `NSDraggingInfo`.
-                contained(0, || unsafe { handle_drag_hover(key, info) })
-            }
-
-            #[unsafe(method(prepareForDragOperation:))]
-            fn prepare_for_drag_operation(&self, info: &AnyObject) -> Bool {
-                let key = (self as *const Self).cast::<AnyObject>() as usize;
-                // SAFETY: AppKit invokes `-prepareForDragOperation:` on the main thread with a live `NSDraggingInfo`.
-                contained(Bool::NO, || unsafe { handle_prepare(key, info) })
-            }
-
-            #[unsafe(method(performDragOperation:))]
-            fn perform_drag_operation(&self, info: &AnyObject) -> Bool {
-                let key = (self as *const Self).cast::<AnyObject>() as usize;
-                // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with a live `NSDraggingInfo`.
-                contained(Bool::NO, || unsafe { handle_perform(key, info) })
-            }
-
-            #[unsafe(method(wantsPeriodicDraggingUpdates))]
-            fn wants_periodic_dragging_updates(&self) -> Bool {
-                Bool::NO
-            }
-        }
-    );
+        })
+    }
 
     /// Owns native `NSPasteboardTypeFileURL` drag registration for one macOS status item button.
     /// Dropping it unregisters dragged types, prunes the thread-local target table, and removes
@@ -494,34 +550,34 @@ mod macos {
     }
 
     impl TrayDropRegistration {
-        pub(in crate::tray) fn install(
-            mtm: MainThreadMarker,
-            button_view: &NSView,
-            on_event: Handler,
-        ) -> Self {
-            // SAFETY: `mtm` proves main-thread execution on a live `NSView`.
-            if unsafe { subclass_button_view(button_view) } {
-                let target_view = button_view.retain();
-                let key = Retained::as_ptr(&target_view) as usize;
+        pub(in crate::tray) fn install(button_view: &NSView, on_event: Handler) -> Self {
+            // SAFETY: caller guarantees main-thread execution on a live `NSView`.
+            if unsafe { subclass_button_view(button_view.as_any_object()) } {
+                // SAFETY: `button_view` is a live `NSView`.
+                let target_view =
+                    unsafe { Retained::retain_raw(button_view.as_ptr()) }.expect("retain NSView");
+                let key = target_view.as_ptr().addr();
                 let token = register_target(key, on_event);
-                target_view.registerForDraggedTypes(&file_url_drag_types());
+                // SAFETY: `file_url_drag_types` contains only valid `NSPasteboardType` strings.
+                unsafe { target_view.register_for_dragged_types(&file_url_drag_types()) };
                 return Self { target_view, key, token, is_overlay_subview: false };
             }
             let bounds = button_view.bounds();
-            // SAFETY: `mtm` proves main-thread execution; `initWithFrame:` is `NSView`'s
-            // designated initializer immediately following `set_ivars(())`.
+            let cls = overlay_view_class();
+            // SAFETY: main-thread execution; `alloc` + `initWithFrame:` on `RuneTrayDropView`
+            // (subclass of `NSView`, no ivars) returns a `+1` owned `NSView` instance.
             let overlay: Retained<NSView> = unsafe {
-                let view: Retained<TrayDropOverlayView> = msg_send![
-                    super(mtm.alloc::<TrayDropOverlayView>().set_ivars(())),
-                    initWithFrame: bounds
-                ];
-                view.into_super()
-            };
-            overlay.setAutoresizingMask(AUTORESIZE_WIDTH_HEIGHT);
-            button_view.addSubview(&overlay);
-            let key = Retained::as_ptr(&overlay) as usize;
+                let alloc: *mut AnyObject = msg_send![cls, alloc];
+                let raw: *mut NSView = msg_send![alloc, initWithFrame: bounds];
+                Retained::from_retained(raw)
+            }
+            .expect("RuneTrayDropView initWithFrame: returned NULL");
+            overlay.set_autoresizing_mask(AUTORESIZE_WIDTH_HEIGHT);
+            button_view.add_subview(&overlay);
+            let key = overlay.as_ptr().addr();
             let token = register_target(key, on_event);
-            overlay.registerForDraggedTypes(&file_url_drag_types());
+            // SAFETY: `file_url_drag_types` contains only valid `NSPasteboardType` strings.
+            unsafe { overlay.register_for_dragged_types(&file_url_drag_types()) };
             Self { target_view: overlay, key, token, is_overlay_subview: true }
         }
 
@@ -539,9 +595,9 @@ mod macos {
     impl Drop for TrayDropRegistration {
         fn drop(&mut self) {
             unregister_target(self.key, self.token);
-            self.target_view.unregisterDraggedTypes();
+            self.target_view.unregister_dragged_types();
             if self.is_overlay_subview {
-                self.target_view.removeFromSuperview();
+                self.target_view.remove_from_superview();
             }
         }
     }

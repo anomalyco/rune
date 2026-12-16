@@ -63,7 +63,7 @@ struct NativeMenuVtable {
     #[cfg(target_os = "macos")]
     list_window: fn(&winit::window::Window),
     #[cfg(target_os = "macos")]
-    promote_default_menu: fn(&objc2_app_kit::NSApplication),
+    promote_default_menu: fn(&rune_objc::app_kit::NSApplication),
     #[cfg(target_os = "macos")]
     install_standard_menus: fn(bool),
     #[cfg(target_os = "macos")]
@@ -299,12 +299,17 @@ pub(crate) fn list_window(window: &winit::window::Window) {
     }
 }
 
+// TODO(rune-objc): remove bridge once platform::macos migrates
 /// Promotes an accessory app's menu bar to winit's default app menu when its Dock icon becomes
 /// visible. No-op when `NATIVE_MENU_HOOK` is unregistered.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 #[inline]
 pub(crate) fn promote_default_menu(app: &objc2_app_kit::NSApplication) {
     if let Some(h) = NATIVE_MENU_HOOK.get() {
+        // SAFETY: `app` is a live `NSApplication` borrowed for this call on the main thread
+        // (`+0`); `rune_objc::app_kit::NSApplication` is an align-1 zero-sized opaque wrapper.
+        let app = unsafe { &*std::ptr::from_ref(app).cast::<rune_objc::app_kit::NSApplication>() };
         (h.promote_default_menu)(app);
     }
 }

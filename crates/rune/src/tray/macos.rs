@@ -13,23 +13,27 @@
 
 #![allow(unsafe_code)]
 
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-    sync::{Arc, Mutex, atomic::AtomicU64},
-};
+use std::cell::UnsafeCell;
+use std::ffi::c_void;
+use std::marker::{PhantomData, PhantomPinned};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
+use std::{
+    cell::{Cell, RefCell},
+    mem, ptr,
+    rc::Rc,
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
+};
 
-use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
-    rc::Retained,
-    runtime::{AnyObject, NSObjectProtocol},
+use rune_objc::app_kit::{
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSMenu,
 };
-use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuDelegate,
+use rune_objc::foundation::NSThread;
+use rune_objc::runtime::objc_getProtocol;
+use rune_objc::{
+    AnyObject, Class, Imp, ObjcObject, RefType, Retained, Sel, class, ivar_ptr_mut, msg_send,
+    msg_send_super, register_once, sel,
 };
-use objc2_foundation::NSObject;
 
 #[path = "macos_menu.rs"]
 mod menu;
@@ -43,9 +47,9 @@ mod status_item;
 use menu::make_image;
 use menu::{MenuTarget, build_menu, clear_menu_targets, populate_menu};
 pub(super) use native_handle::Native;
-pub(super) use registry::remove_all;
 #[cfg(test)]
 use registry::{remove_all_on_main, remove_item};
+pub(super) use registry::remove_all;
 use registry::{ITEMS, LiveItem, apply_menu, live_entry, reapply_highlight, refresh_rect};
 pub(super) use status_item::StatusItemHost;
 
@@ -98,40 +102,154 @@ struct ButtonIvars {
     attached_menu: RefCell<Option<(Retained<NSMenu>, Option<Retained<MenuTarget>>)>>,
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RuneTrayButtonTarget"]
-    #[ivars = ButtonIvars]
-    struct ButtonTarget;
+#[repr(C)]
+struct ButtonTarget {
+    _priv: [u8; 0],
+    _opaque: UnsafeCell<PhantomData<(*const UnsafeCell<()>, PhantomPinned)>>,
+}
 
-    // SAFETY: `ButtonTarget` inherits from `NSObject`, which implements `NSObjectProtocol`.
-    unsafe impl NSObjectProtocol for ButtonTarget {}
+// SAFETY: `ButtonTarget` is a `#[repr(C)]` align-1 zero-sized opaque Objective-C wrapper.
+unsafe impl RefType for ButtonTarget {}
+// SAFETY: `ButtonTarget` represents a live instance of `RuneTrayButtonTarget`.
+unsafe impl ObjcObject for ButtonTarget {}
 
-    // SAFETY: `ButtonTarget` is `MainThreadOnly` and each method matches AppKit's
-    // `NSMenuDelegate` selector ABI.
-    unsafe impl NSMenuDelegate for ButtonTarget {
-        #[unsafe(method(menuNeedsUpdate:))]
-        fn menu_needs_update(&self, menu: &NSMenu) {
-            let Some(mtm) = MainThreadMarker::new() else { return };
-            self.refill_attached_menu(mtm, menu);
+impl ButtonTarget {
+    fn class() -> &'static Class {
+        static CLS: OnceLock<&'static Class> = OnceLock::new();
+        register_once(&CLS, class!(NSObject), c"RuneTrayButtonTarget", |builder| {
+            // SAFETY: `_state` holds a `Box<ButtonIvars>` raw pointer (`^v`), zero-initialized by
+            // `alloc` and reclaimed once in `dealloc`.
+            assert!(unsafe { builder.add_ivar::<*mut c_void>(c"_state", c"^v") });
+            // SAFETY: `objc_getProtocol` takes a NUL-terminated protocol name and returns null or
+            // a process-global immutable `Protocol` descriptor.
+            let proto = unsafe { objc_getProtocol(c"NSMenuDelegate".as_ptr()) };
+            // SAFETY: `proto` is null or a valid process-global `Protocol`.
+            if let Some(proto) = unsafe { proto.as_ref() } {
+                let _ = builder.add_protocol(proto);
+            }
+            // SAFETY: function pointer signatures match their Objective-C selector encodings.
+            unsafe {
+                let needs_update = mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                    Imp,
+                >(button_menu_needs_update);
+                let did_close = mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                    Imp,
+                >(button_menu_did_close);
+                let click = mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                    Imp,
+                >(button_click);
+                let dealloc = mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel), Imp>(
+                    button_dealloc,
+                );
+                assert!(builder.add_method(sel!(menuNeedsUpdate:), needs_update, c"v@:@"));
+                assert!(builder.add_method(sel!(menuDidClose:), did_close, c"v@:@"));
+                assert!(builder.add_method(sel!(runeTrayClick:), click, c"v@:@"));
+                assert!(builder.add_method(sel!(dealloc), dealloc, c"v@:"));
+            }
+        })
+    }
+
+    fn new(ivars: ButtonIvars) -> Retained<Self> {
+        let cls = Self::class();
+        // SAFETY: `cls` is a registered `NSObject` subclass; `alloc`/`init` returns `+1` or null.
+        let raw: *mut AnyObject = unsafe {
+            let alloc: *mut AnyObject = msg_send![cls, alloc];
+            msg_send![alloc, init]
+        };
+        // SAFETY: `raw` is `+1` retained per the `init` method family.
+        let target: Retained<Self> = unsafe { Retained::from_retained(raw.cast::<Self>()) }
+            .expect("RuneTrayButtonTarget alloc/init returned NULL");
+        let boxed = Box::into_raw(Box::new(ivars)).cast::<c_void>();
+        // SAFETY: `_state` is a registered `*mut c_void` ivar, initially null; `dealloc` frees it once.
+        unsafe {
+            let slot = ivar_ptr_mut::<*mut c_void>(target.as_ptr().cast::<AnyObject>(), c"_state")
+                .expect("missing _state ivar");
+            ptr::write(slot, boxed);
         }
+        target
+    }
 
-        #[unsafe(method(menuDidClose:))]
-        fn menu_did_close(&self, _menu: &NSMenu) {
-            self.handle_menu_did_close();
+    fn retain(&self) -> Retained<Self> {
+        // SAFETY: `self` is a valid live `RuneTrayButtonTarget` instance.
+        unsafe { Retained::retain_raw(ptr::from_ref(self).cast_mut()) }
+            .expect("objc_retain returned NULL for live ButtonTarget")
+    }
+
+    fn ivars(&self) -> &ButtonIvars {
+        // SAFETY: `_state` is written once in `new` before `self` is exposed and remains immutable
+        // until `dealloc` runs after the final release.
+        unsafe {
+            let slot = ivar_ptr_mut::<*mut c_void>(ptr::from_ref(self).cast_mut().cast(), c"_state")
+                .expect("missing _state ivar");
+            let raw = ptr::read(slot);
+            assert!(!raw.is_null(), "RuneTrayButtonTarget _state was null");
+            &*raw.cast::<ButtonIvars>()
         }
     }
 
-    impl ButtonTarget {
-        #[unsafe(method(runeTrayClick:))]
-        fn click(&self, _sender: Option<&AnyObject>) {
-            let Some(mtm) = MainThreadMarker::new() else { return };
-            let event = NSApplication::sharedApplication(mtm).currentEvent();
-            self.handle_click(mtm, event_action(event.as_deref()));
-        }
+    fn as_any_object(&self) -> &AnyObject {
+        // SAFETY: `Self` and `AnyObject` are both align-1 zero-sized opaque Objective-C wrappers.
+        unsafe { &*ptr::from_ref(self).cast::<AnyObject>() }
     }
-);
+}
+
+unsafe extern "C-unwind" fn button_menu_needs_update(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    menu: *mut AnyObject,
+) {
+    if this.is_null() || menu.is_null() || !NSThread::is_main_thread() {
+        return;
+    }
+    // SAFETY: AppKit invokes `menuNeedsUpdate:` on a live `RuneTrayButtonTarget` and `NSMenu` on main.
+    let (target, menu) = unsafe { (&*this.cast::<ButtonTarget>(), &*menu.cast::<NSMenu>()) };
+    target.refill_attached_menu(menu);
+}
+
+unsafe extern "C-unwind" fn button_menu_did_close(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _menu: *mut AnyObject,
+) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: AppKit invokes `menuDidClose:` on a live `RuneTrayButtonTarget` on main.
+    let target = unsafe { &*this.cast::<ButtonTarget>() };
+    target.handle_menu_did_close();
+}
+
+unsafe extern "C-unwind" fn button_click(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _sender: *mut AnyObject,
+) {
+    if this.is_null() || !NSThread::is_main_thread() {
+        return;
+    }
+    // SAFETY: AppKit invokes `runeTrayClick:` on a live `RuneTrayButtonTarget` on main.
+    let target = unsafe { &*this.cast::<ButtonTarget>() };
+    // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
+    let event = unsafe { NSApplication::shared_application() }.current_event();
+    target.handle_click(event_action(event.as_deref()));
+}
+
+unsafe extern "C-unwind" fn button_dealloc(this: *mut AnyObject, _cmd: Sel) {
+    // SAFETY: `dealloc` runs once on a `RuneTrayButtonTarget` whose retain count reached zero;
+    // null the ivar before dropping `ButtonIvars`, then forward to `-[NSObject dealloc]`.
+    unsafe {
+        if let Some(slot) = ivar_ptr_mut::<*mut c_void>(this, c"_state") {
+            let raw = ptr::replace(slot, ptr::null_mut());
+            if !raw.is_null() {
+                drop(Box::from_raw(raw.cast::<ButtonIvars>()));
+            }
+        }
+        let (): () = msg_send_super![this, class!(NSObject), dealloc];
+    }
+}
 
 struct ShowingMenuGuard<'a>(&'a Cell<bool>);
 impl Drop for ShowingMenuGuard<'_> {
@@ -141,7 +259,7 @@ impl Drop for ShowingMenuGuard<'_> {
 }
 
 impl ButtonTarget {
-    fn handle_click(&self, mtm: MainThreadMarker, action: MacClickAction) {
+    fn handle_click(&self, action: MacClickAction) {
         // The button's target doesn't retain this; `ITEMS` does, and a callback that drops the
         // tray removes it there, so keep it alive until the click returns.
         let _keep = self.retain();
@@ -152,11 +270,11 @@ impl ButtonTarget {
         let (id, model, on_event) = (ivars.id, ivars.model.clone(), ivars.on_event.clone());
         match action {
             MacClickAction::Activate => {
-                let _ = refresh_rect(id, mtm);
+                let _ = refresh_rect(id);
                 dispatch_event(&on_event, TrayEvent::Activate { token: None });
             }
             MacClickAction::ShowMenu => {
-                let _ = refresh_rect(id, mtm);
+                let _ = refresh_rect(id);
                 ivars.showing_menu.set(true);
                 let _guard = ShowingMenuGuard(&ivars.showing_menu);
                 dispatch_event(&on_event, TrayEvent::MenuOpened);
@@ -164,8 +282,9 @@ impl ButtonTarget {
                 if !items.is_empty()
                     && let Some((host, _)) = live_entry(id)
                 {
-                    let (menu, menu_target) = build_menu(mtm, &items, on_event.clone());
-                    let previous = ivars.last_menu.borrow_mut().replace((menu.clone(), menu_target));
+                    let (menu, menu_target) = build_menu(&items, on_event.clone());
+                    let previous =
+                        ivars.last_menu.borrow_mut().replace((menu.clone(), menu_target));
                     if let Some((old_menu, _)) = previous {
                         clear_menu_targets(&old_menu);
                     }
@@ -189,7 +308,7 @@ impl ButtonTarget {
         }
     }
 
-    fn refill_attached_menu(&self, mtm: MainThreadMarker, menu: &NSMenu) {
+    fn refill_attached_menu(&self, menu: &NSMenu) {
         let _keep = self.retain();
         let ivars = self.ivars();
         if ivars.showing_menu.get() {
@@ -200,18 +319,18 @@ impl ButtonTarget {
                 .attached_menu
                 .borrow()
                 .as_ref()
-                .is_some_and(|(attached, _)| std::ptr::eq(&**attached, menu))
+                .is_some_and(|(attached, _)| ptr::eq(attached.as_ptr(), menu.as_ptr()))
         };
         if !is_attached() {
             return;
         }
-        let _ = refresh_rect(ivars.id, mtm);
+        let _ = refresh_rect(ivars.id);
         ivars.showing_menu.set(true);
         let _guard = ShowingMenuGuard(&ivars.showing_menu);
         let on_event = ivars.on_event.clone();
         dispatch_event(&on_event, TrayEvent::MenuOpened);
         clear_menu_targets(menu);
-        menu.removeAllItems();
+        menu.remove_all_items();
         if !is_attached() {
             return;
         }
@@ -219,7 +338,7 @@ impl ButtonTarget {
         if items.is_empty() {
             return;
         }
-        let mut menu_target = Some(populate_menu(mtm, menu, &items, on_event));
+        let mut menu_target = Some(populate_menu(menu, &items, on_event));
         {
             let mut slot = ivars.attached_menu.borrow_mut();
             if let Some((_, target_slot)) = slot.as_mut() {
@@ -248,8 +367,8 @@ fn dispatch_event(on_event: &Handler, event: TrayEvent) {
 
 fn event_action(event: Option<&NSEvent>) -> MacClickAction {
     let Some(event) = event else { return MacClickAction::Activate };
-    let is_right = matches!(event.r#type(), NSEventType::RightMouseUp | NSEventType::RightMouseDown);
-    let control = event.modifierFlags().contains(NSEventModifierFlags::Control);
+    let is_right = matches!(event.event_type(), NSEventType::RightMouseUp | NSEventType::RightMouseDown);
+    let control = event.modifier_flags().contains(NSEventModifierFlags::Control);
     classify_mac_click(is_right, control)
 }
 
@@ -266,25 +385,21 @@ fn non_empty(text: &str) -> Option<&str> {
 }
 
 fn alloc_button_target(
-    mtm: MainThreadMarker,
     id: u64,
     model: Arc<Mutex<Model>>,
     on_event: Handler,
 ) -> Retained<ButtonTarget> {
-    let ivars = ButtonIvars {
+    ButtonTarget::new(ButtonIvars {
         id,
         model,
         on_event,
         showing_menu: Cell::new(false),
         last_menu: RefCell::new(None),
         attached_menu: RefCell::new(None),
-    };
-    // SAFETY: main-thread NSObject initialization immediately following set_ivars.
-    unsafe { msg_send![super(mtm.alloc().set_ivars(ivars)), init] }
+    })
 }
 
 fn install_native(
-    mtm: MainThreadMarker,
     id: u64,
     model: Arc<Mutex<Model>>,
     target: Retained<ButtonTarget>,
@@ -299,19 +414,18 @@ fn install_native(
     host.set_accessibility(non_empty(&spec_id), non_empty(&initial_label));
     host.set_tooltip(non_empty(&initial_tip));
     if accept_file_drops {
-        host.set_accept_file_drops(mtm, Some(target.ivars().on_event.clone()));
+        host.set_accept_file_drops(Some(target.ivars().on_event.clone()));
     }
-    model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect(mtm);
+    model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect();
     ITEMS.with(|map| {
         map.borrow_mut().insert(id, LiveItem { host, target, model: model.clone() });
     });
-    apply_menu(id, mtm);
+    apply_menu(id);
     Native { id, model }
 }
 
 #[cfg(test)]
 pub(super) fn install_with_host_for_test(
-    mtm: MainThreadMarker,
     spec: TraySpec,
     on_event: Handler,
     host: Rc<dyn StatusItemHost>,
@@ -320,10 +434,10 @@ pub(super) fn install_with_host_for_test(
     let image = make_image(&spec.icon, DEFAULT_BAR_THICKNESS, &label)?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let model = Arc::new(Mutex::new(Model::from_spec(spec, DEFAULT_BAR_THICKNESS, label)));
-    let target = alloc_button_target(mtm, id, model.clone(), on_event);
+    let target = alloc_button_target(id, model.clone(), on_event);
     let click_target = target.clone();
-    let native = install_native(mtm, id, model, target, host, &image);
-    Ok((native, Box::new(move |action| click_target.handle_click(mtm, action))))
+    let native = install_native(id, model, target, host, &image);
+    Ok((native, Box::new(move |action| click_target.handle_click(action))))
 }
 
 #[cfg(test)]
