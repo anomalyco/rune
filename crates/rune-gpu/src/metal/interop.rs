@@ -424,6 +424,10 @@ pub(crate) fn owns(queue: &crate::Queue) -> bool {
 
 /// Staging's in-place writer: a Metal buffer the GPU only reads takes writes into its storage.
 fn write_in_place(buffer: &crate::Buffer, offset: u64, data: &[u8]) -> bool {
+    #[cfg(direct_metal)]
+    if buffer.is_mapped_or_pending() {
+        return false;
+    }
     let Some(b) = as_metal_buffer(buffer) else { return false };
     if !b.store.is_valid() { return true }
     if offset.checked_add(data.len() as u64).is_none_or(|end| end > b.store.size()) { return false }
