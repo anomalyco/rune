@@ -6,8 +6,16 @@
 fn main() {}
 
 #[cfg(target_os = "macos")]
+#[path = "support/libtest_list.rs"]
+mod libtest_list;
+
+#[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn main() {
+    if libtest_list::answered_list("step_after_seek_macos") {
+        return;
+    }
+
     use rune_media::video::{Clock, enable_playback};
     use rune_media::{Player, PlayerState};
     use std::ffi::c_void;

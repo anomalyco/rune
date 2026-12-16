@@ -27,6 +27,7 @@ use crate::android::zip::{
 };
 use crate::android::{AndroidBuildArgs, AndroidCommand, HostOs};
 use crate::args::{Command, parse};
+use crate::config::canonical_or_self;
 
 static COMPACT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -41,7 +42,9 @@ impl TempDir {
         ));
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        // Config resolution canonicalizes the manifest directory, so compare against the same
+        // form (macOS's temp dir sits behind the `/var` -> `/private/var` symlink).
+        Self(canonical_or_self(&dir).expect("canonicalize temp dir"))
     }
 
     fn path(&self) -> &Path {

@@ -5,8 +5,16 @@
 fn main() {}
 
 #[cfg(target_os = "macos")]
+#[path = "support/libtest_list.rs"]
+mod libtest_list;
+
+#[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn main() {
+    if libtest_list::answered_list("media_stream_macos") {
+        return;
+    }
+
     use rune_media::video::enable_playback;
     use rune_media::{MediaSource, MediaStream, Player, PlayerState, probe_media};
     use std::ffi::c_void;

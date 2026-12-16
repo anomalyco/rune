@@ -1,0 +1,1 @@
+- Fix `rune android build --minify` never finding Rune's shipped `android/proguard-rules.pro` next to `rune_kotlin_dir` (it looked one directory too shallow, in `android/src/`) and always staging the built-in fallback rules instead.
