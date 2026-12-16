@@ -354,10 +354,19 @@ pub(crate) fn load() -> Result<LibGuard, HeifError> {
             LibState::Loaded(_) => {}
             LibState::Failed(err) => return Err(err.clone()),
             LibState::Unloaded => {
-                let required = if hevc_cached_available() { format_bit(HEIF_COMPRESSION_HEVC) } else { 0 };
+                let keep_hevc = hevc_cached_available();
+                let required = if keep_hevc { format_bit(HEIF_COMPRESSION_HEVC) } else { 0 };
                 match try_load_from_names_for_format(DEFAULT_CANDIDATES, required) {
-                    Ok(lib) => *guard = LibState::Loaded(lib),
+                    Ok(lib) => {
+                        if keep_hevc && !has_decoder(&lib, HEIF_COMPRESSION_HEVC) {
+                            HEVC_CACHE.store(HEVC_UNAVAILABLE, Ordering::Release);
+                        }
+                        *guard = LibState::Loaded(lib);
+                    }
                     Err(err) => {
+                        if keep_hevc {
+                            HEVC_CACHE.store(HEVC_UNAVAILABLE, Ordering::Release);
+                        }
                         *guard = LibState::Failed(err.clone());
                         return Err(err);
                     }
@@ -617,7 +626,7 @@ unsafe fn close_library(handle: *mut c_void) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(super) fn try_load_from_names(candidates: &[&CStr]) -> Result<LibHeif, HeifError> {
     try_load_from_names_for_format(candidates, 0)
 }
@@ -713,7 +722,7 @@ unsafe fn close_library(handle: *mut c_void) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 pub(super) fn try_load_from_names(candidates: &[&str]) -> Result<LibHeif, HeifError> {
     try_load_from_names_for_format(candidates, 0)
 }
