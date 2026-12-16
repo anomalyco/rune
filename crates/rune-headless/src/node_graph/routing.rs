@@ -325,9 +325,14 @@ fn bypass_stubs(
         return (s1, s2);
     }
     let extra = (min_span - span) * 0.5;
-    let shrunk = stub - extra;
-    if forward && shrunk >= 4.0 {
-        (a + na * shrunk, b + nb * shrunk)
+    if forward {
+        let shrunk = stub - extra;
+        if shrunk >= 4.0 {
+            (a + na * shrunk, b + nb * shrunk)
+        } else {
+            let crossed = stub + (span + min_span) * 0.5;
+            (a + na * crossed, b + nb * crossed)
+        }
     } else {
         (a + na * (stub + extra), b + nb * (stub + extra))
     }
@@ -360,7 +365,7 @@ fn parallel_step_path(
             let outer = if n1[0] > 0.0 { s1[0].max(s2[0]) } else { s1[0].min(s2[0]) };
             let lane_x = outer + n1[0] * (dist + max_dist);
             polyline_path(&[from, [lane_x, from[1]], [lane_x, to[1]], to])
-        } else if forward && !collinear && max_dist * 2.0 <= (s2[0] - s1[0]).abs() {
+        } else if forward && !collinear && max_dist * 2.0 + 1.0 <= (s2[0] - s1[0]).abs() {
             let mid_x = (s1[0] + s2[0]) * 0.5 + shift_x;
             polyline_path(&[from, [mid_x, from[1]], [mid_x, to[1]], to])
         } else {
@@ -383,7 +388,7 @@ fn parallel_step_path(
             let outer = if n1[1] > 0.0 { s1[1].max(s2[1]) } else { s1[1].min(s2[1]) };
             let lane_y = outer + n1[1] * (dist + max_dist);
             polyline_path(&[from, [from[0], lane_y], [to[0], lane_y], to])
-        } else if forward && !collinear && max_dist * 2.0 <= (s2[1] - s1[1]).abs() {
+        } else if forward && !collinear && max_dist * 2.0 + 1.0 <= (s2[1] - s1[1]).abs() {
             let mid_y = (s1[1] + s2[1]) * 0.5 + shift_y;
             polyline_path(&[from, [from[0], mid_y], [to[0], mid_y], to])
         } else {

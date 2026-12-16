@@ -863,6 +863,22 @@ fn narrow_step_lanes_coincident_step_loop_builder_inset_and_bend_trim() {
     assert!((vp1[3][1] - vp1[2][1]).abs() >= DEFAULT_PARALLEL_EDGE_SPACING - 0.1);
     assert!((vp1[2][0] - vp2[2][0]).abs() >= DEFAULT_PARALLEL_EDGE_SPACING - 0.1);
 
+    // Wide spacing (80) on (100, 30) -> (180, 150) crosses stubs cleanly instead of meeting at 140.
+    let mut wg = NodeGraphState::new()
+        .with_edge_routing(EdgeRouting::multigraph().with_parallel_spacing(80.0));
+    wg.add_node(GraphNode::new("a", "A", [0.0, 0.0]).size(100.0, 60.0)
+        .port(PortSpec::output("out", "Out").side(PortSide::Right).offset(0.5)));
+    wg.add_node(GraphNode::new("b", "B", [180.0, 120.0]).size(100.0, 60.0)
+        .port(PortSpec::input("in", "In").side(PortSide::Left).offset(0.5)));
+    let w1 = GraphEdge::new("w1", PortEndpoint::new("a", "out"), PortEndpoint::new("b", "in")).style(EdgeStyle::Step);
+    let w2 = GraphEdge::new("w2", PortEndpoint::new("a", "out"), PortEndpoint::new("b", "in")).style(EdgeStyle::Step);
+    wg.add_edge(w1.clone());
+    wg.add_edge(w2.clone());
+    let (wp1, wp2) = (open_polyline_points(&wg.resolve_edge_path(&w1).unwrap()), open_polyline_points(&wg.resolve_edge_path(&w2).unwrap()));
+    assert!((wp1[3][0] - wp1[2][0]).abs() >= 79.9 && (wp1[2][1] - wp2[2][1]).abs() >= 79.9);
+    let (wm1, wm2) = (wg.resolve_edge_midpoint(&w1).unwrap(), wg.resolve_edge_midpoint(&w2).unwrap());
+    assert!((wm1[0] - wm2[0]).hypot(wm1[1] - wm2[1]) > 40.0);
+
     // 2. Coincident same-side Step self-loops spread tangentially into non-degenerate exterior loops.
     let rect = [0.0, 0.0, 160.0, 80.0];
     let mut lg = NodeGraphState::new().with_edge_routing(EdgeRouting::multigraph());
@@ -907,15 +923,9 @@ fn narrow_step_lanes_coincident_step_loop_builder_inset_and_bend_trim() {
             .style(EdgeStyle::Straight),
     );
     let tip_x = |g: &NodeGraphState| -> f32 {
-        g.edges_shape()
-            .get()
-            .ops
-            .iter()
-            .find_map(|op| match op {
-                Op::Fill { points, .. } => Some(points[1][0]),
-                _ => None,
-            })
-            .expect("marker fill")
+        g.edges_shape().get().ops.iter().find_map(|op| match op {
+            Op::Fill { points, .. } => Some(points[1][0]), _ => None,
+        }).expect("marker fill")
     };
     drop(
         NodeGraph::new(|a: &mut App| &mut a.graph)
@@ -957,22 +967,13 @@ fn narrow_step_lanes_coincident_step_loop_builder_inset_and_bend_trim() {
         bg.set_edge_router(move |_, _, _, _, _| Some(bend.clone()));
         let shape = bg.edges_shape().get();
         assert_all_ops_finite(&shape);
-        let fill = shape
-            .ops
-            .iter()
-            .find_map(|op| match op {
-                Op::Fill { points, .. } => Some(points.clone()),
-                _ => None,
-            })
-            .expect("triangle fill");
-        let stroke = shape
-            .ops
-            .iter()
-            .find_map(|op| match op {
-                Op::Stroke { points, closed: false, .. } => Some(points.clone()),
-                _ => None,
-            })
-            .expect("trimmed stroke");
+        let fill = shape.ops.iter().find_map(|op| match op {
+            Op::Fill { points, .. } => Some(points.clone()), _ => None,
+        }).expect("triangle fill");
+        let (stroke, cap) = shape.ops.iter().find_map(|op| match op {
+            Op::Stroke { points, closed: false, cap, .. } => Some((points.clone(), *cap)), _ => None,
+        }).expect("trimmed stroke");
+        assert_eq!(cap, LineCap::Butt);
         let base_mid = [(fill[0][0] + fill[2][0]) * 0.5, (fill[0][1] + fill[2][1]) * 0.5];
         let tip = fill[1];
         let end_pt = stroke[stroke.len() - 1];
@@ -988,4 +989,8 @@ fn narrow_step_lanes_coincident_step_loop_builder_inset_and_bend_trim() {
             assert!(proj <= 0.05, "stroke point {p:?} protruded into triangle (proj={proj})");
         }
     }
+    assert!(bg.select_edge(&"e1".into(), false));
+    assert!(bg.edges_shape().get().ops.iter().all(|op| match op {
+        Op::Stroke { closed: false, cap, .. } => *cap == LineCap::Butt, _ => true,
+    }));
 }

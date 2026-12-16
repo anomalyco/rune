@@ -199,6 +199,14 @@ fn paint_world_edge(
     {
         subpaths[0].0 = trim_open_polyline(&subpaths[0].0, plan.trim_start, plan.trim_end);
     }
+    let stroke_cap = if plan.is_some_and(|p| p.has_filled_triangle()) {
+        LineCap::Butt
+    } else {
+        LineCap::Round
+    };
+    let effective_dash = dash_style.map(|s| {
+        if stroke_cap == LineCap::Round { s.clone() } else { s.clone().with_cap(stroke_cap) }
+    });
     let projected: Vec<(Vec<[f32; 2]>, bool)> = subpaths
         .into_iter()
         .filter(|(pts, _)| pts.len() >= 2)
@@ -206,10 +214,10 @@ fn paint_world_edge(
         .collect();
     if item.selected {
         for (pts, closed) in &projected {
-            buf = if let Some(style) = dash_style {
+            buf = if let Some(style) = &effective_dash {
                 buf.stroke_styled(pts.clone(), *closed, width + 3.0, style.clone(), halo_color)
             } else {
-                buf.stroke_with(pts.clone(), *closed, width + 3.0, LineCap::Round, halo_color)
+                buf.stroke_with(pts.clone(), *closed, width + 3.0, stroke_cap, halo_color)
             };
         }
         if let Some(plan) = plan {
@@ -219,10 +227,10 @@ fn paint_world_edge(
         }
     }
     for (pts, closed) in projected {
-        buf = if let Some(style) = dash_style {
+        buf = if let Some(style) = &effective_dash {
             buf.stroke_styled(pts, closed, width, style.clone(), stroke_color)
         } else {
-            buf.stroke_with(pts, closed, width, LineCap::Round, stroke_color)
+            buf.stroke_with(pts, closed, width, stroke_cap, stroke_color)
         };
     }
     if let Some(plan) = plan {

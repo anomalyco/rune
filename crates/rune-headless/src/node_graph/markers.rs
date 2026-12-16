@@ -187,6 +187,13 @@ pub(super) struct MarkerPlan {
     pub trim_end: f32,
 }
 
+impl MarkerPlan {
+    pub(super) fn has_filled_triangle(&self) -> bool {
+        self.start.is_some_and(|m| m.kind == EdgeMarkerKind::FilledTriangle)
+            || self.end.is_some_and(|m| m.kind == EdgeMarkerKind::FilledTriangle)
+    }
+}
+
 fn is_finite2(p: [f32; 2]) -> bool {
     p[0].is_finite() && p[1].is_finite()
 }
