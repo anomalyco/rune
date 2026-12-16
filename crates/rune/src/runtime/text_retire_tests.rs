@@ -92,7 +92,12 @@ fn switch_view(s: &SwitchState, cx: &mut Cx<SwitchState>) -> El {
             .key("home-pane")
             .size(380.0, 240.0)
             .transition(Transition::none())
-            .child(text("Home").key("home-title").font(TextStyle::new(14.0, 400.0))),
+            .child(
+                text("Home")
+                    .key("home-title")
+                    .font(TextStyle::new(14.0, 400.0))
+                    .transition(Transition::none()),
+            ),
     };
     col().key("root").size(400.0, 260.0).child(body)
 }

@@ -301,7 +301,9 @@ fn extension_threshold_drift_scroll_resize_dpr_zoom_and_style_match_uncached() {
     assert!(elem_single_scroll(&rt, "single") > 10.0);
     assert_seen_parity(&rt, &rt.state.seen.borrow(), "single", "single-line scrolled end");
 
-    rt.update(|s, _| s.single.set_selection(0, 6));
+    // Select 0..6 backwards so `focus == 0`: `single_line_offset` tracks the caret (`focus`),
+    // leaving forward `0..6` scrolled to byte 6's x-offset rather than `0.0`.
+    rt.update(|s, _| s.single.set_selection(6, 0));
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(elem_single_scroll(&rt, "single"), 0.0);
@@ -415,7 +417,10 @@ fn multi_caret_conceal_replace_bidi_preedit_focus_menu_secure_and_custom_measure
     assert_eq!(take_field_selection_range_queries(), 0);
 
     // 2. El::conceal (visible, fully concealed clears cache, then cleared).
-    rt.update(|s, _| {
+    // Land the 3-line -> 1-line height change and later layout updates instantly so default
+    // frame springs do not keep subsequent idle-frame assertions animating.
+    rt.update(|s, tx| {
+        tx.instant();
         s.edit = TextEdit::new("**bold** text");
         s.edit.focused = true;
         s.edit.set_selection(0, 8);
@@ -431,7 +436,8 @@ fn multi_caret_conceal_replace_bidi_preedit_focus_menu_secure_and_custom_measure
     assert_cached_parity(&rt, "conceal cleared");
 
     // 3. El::replace_ranges.
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
+        tx.instant();
         s.edit = TextEdit::new("hi :wave: ok");
         s.edit.focused = true;
         s.edit.set_selection(0, 12);
@@ -444,7 +450,8 @@ fn multi_caret_conceal_replace_bidi_preedit_focus_menu_secure_and_custom_measure
     assert_eq!(take_field_selection_range_queries(), 0);
 
     // 4. RTL/bidi + text_byte_order(true).
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
+        tx.instant();
         s.replacements.clear();
         s.rtl_parent = true;
         s.byte_order = true;
