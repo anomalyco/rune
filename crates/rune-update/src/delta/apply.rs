@@ -1,7 +1,7 @@
 //! Streaming dual-magic (`rnpatch-v1` + `ocpatch-v1`) bundle patch applier.
 //!
 //! Reads unchanged and base files read-only from `base_dir`, streams compressed delta/literal
-//! payloads through Zstd and `bipatch::Reader` in O(1) memory (`PageCache` = 2 MiB), writes the
+//! payloads through Zstd and `rune_patch::Reader` in O(1) memory (`PageCache` = 2 MiB), writes the
 //! reconstructed bundle into `out_dir` in two passes (directories and regular files first via
 //! `create_new` or optional CoW cloning, then symlinks), and verifies every output file's exact
 //! byte length and SHA-256 digest.
@@ -527,7 +527,7 @@ fn patch_entry(
     let old_reader = PagedBaseReader::new(old_file, actual_base_len, cache);
 
     let mut limited = decoder.take(payload_size);
-    let mut patcher = bipatch::Reader::new(&mut limited, old_reader)
+    let mut patcher = rune_patch::Reader::new(&mut limited, old_reader)
         .map_err(|e| format!("{path}: invalid binary patch stream: {e}"))?;
 
     #[cfg(unix)]

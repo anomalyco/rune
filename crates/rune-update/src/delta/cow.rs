@@ -80,7 +80,7 @@ pub(crate) fn read_at_exact_or_eof(file: &File, buf: &mut [u8], offset: u64) -> 
     Ok(filled)
 }
 
-/// Seeking reader backed by [`PageCache`] for `bipatch::Reader`'s random reads over the base file.
+/// Seeking reader backed by [`PageCache`] for `rune_patch::Reader`'s random reads over the base file.
 pub(crate) struct PagedBaseReader<'a> {
     #[cfg(unix)]
     file: &'a File,
