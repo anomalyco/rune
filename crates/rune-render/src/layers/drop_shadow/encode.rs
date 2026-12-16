@@ -1,10 +1,10 @@
 //! Alpha-blur pass encoding and drop-shadow layer compositing.
 
 use std::sync::Arc;
-#[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::Ordering;
 
-use super::gpu::CompositeBindRef;
+use super::gpu::{ActiveDropShadow, CompositeBindRef, sync_busy};
+use super::{MAX_DROP_SHADOWS, checked_viewport};
 use crate::layers::Target;
 use crate::layers::encode::TargetEncodeSync;
 use crate::pass::ActivePass;
@@ -25,89 +25,84 @@ impl Renderer {
         let Some(active) = self.layers.drop_shadow.get(layer_index) else {
             return;
         };
-        if active.blur_jobs.is_empty() && active.accum.is_none() {
-            return;
-        }
         let Some(pipes) = self.layers.drop_shadow.pipelines.as_ref() else {
             return;
         };
+        let blur_gen = pipes.blur_slab_gen;
+        let mut written_cache = [0usize; MAX_DROP_SHADOWS];
+        let mut written_len = 0usize;
         if !active.blur_jobs.is_empty()
             && let (Some(blur_pipeline), Some(work)) = (
                 pipes.blur_pipeline.as_ref(),
                 self.layers.drop_shadow.work_r8.as_ref(),
             )
-            && let Some((_, work_bind)) = work.bind.as_ref()
+            && let Some((_, work_bind)) = work.bind.as_ref().filter(|(g, _)| *g == blur_gen)
         {
+            let work_size = [work.texture.width(), work.texture.height()];
+            let mut wrote_work = false;
             for job in &active.blur_jobs {
-                let entry = &self.layers.drop_shadow.cache[job.cache_idx];
+                let Some(entry) = self.layers.drop_shadow.cache.get(job.cache_idx) else { continue };
+                let Some(work_vp) = checked_viewport(job.used, work_size) else { continue };
+                let entry_tex = entry.view.texture();
+                let Some(entry_vp) = checked_viewport(job.used, [entry_tex.width(), entry_tex.height()]) else {
+                    continue;
+                };
                 if job.direct {
+                    let (Some(off0), Some(off1)) = (
+                        pipes.blur_offset_checked(job.pass_uniforms[0]),
+                        pipes.blur_offset_checked(job.pass_uniforms[1]),
+                    ) else { continue };
                     // Pass 0: sharp RGBA.a -> work_r8 (horizontal)
-                    Self::run_alpha_blur_pass(
-                        encoder,
-                        blur_pipeline,
-                        &work.view,
-                        &job.src_bind,
-                        pipes.blur_offset(job.pass_uniforms[0]),
-                        job.used,
-                    );
+                    Self::run_alpha_blur_pass(encoder, blur_pipeline, &work.view, &job.src_bind, off0, work_vp);
                     // Pass 1: work_r8 -> entry.view (vertical)
-                    Self::run_alpha_blur_pass(
-                        encoder,
-                        blur_pipeline,
-                        &entry.view,
-                        work_bind,
-                        pipes.blur_offset(job.pass_uniforms[1]),
-                        job.used,
-                    );
+                    Self::run_alpha_blur_pass(encoder, blur_pipeline, &entry.view, work_bind, off1, entry_vp);
+                    wrote_work = true;
                     #[cfg(any(test, feature = "test-hooks"))]
                     self.layers.drop_shadow.blur_passes_encoded.fetch_add(2, Ordering::Relaxed);
                 } else {
-                    // Pass 0: sharp RGBA.a -> entry.view (exact area prefilter)
-                    Self::run_alpha_blur_pass(
-                        encoder,
-                        blur_pipeline,
-                        &entry.view,
-                        &job.src_bind,
-                        pipes.blur_offset(job.pass_uniforms[0]),
-                        job.used,
-                    );
-                    // Pass 1: entry.view -> work_r8 (horizontal at reduced resolution)
-                    let Some((_, out_bind)) = entry.out_bind.as_ref() else {
+                    let Some((_, out_bind)) = entry.out_bind.as_ref().filter(|(g, _)| *g == blur_gen) else {
                         continue;
                     };
-                    Self::run_alpha_blur_pass(
-                        encoder,
-                        blur_pipeline,
-                        &work.view,
-                        out_bind,
-                        pipes.blur_offset(job.pass_uniforms[1]),
-                        job.used,
-                    );
+                    let (Some(off0), Some(off1), Some(off2)) = (
+                        pipes.blur_offset_checked(job.pass_uniforms[0]),
+                        pipes.blur_offset_checked(job.pass_uniforms[1]),
+                        pipes.blur_offset_checked(job.pass_uniforms[2]),
+                    ) else { continue };
+                    // Pass 0: sharp RGBA.a -> entry.view (exact area prefilter)
+                    Self::run_alpha_blur_pass(encoder, blur_pipeline, &entry.view, &job.src_bind, off0, entry_vp);
+                    // Pass 1: entry.view -> work_r8 (horizontal at reduced resolution)
+                    Self::run_alpha_blur_pass(encoder, blur_pipeline, &work.view, out_bind, off1, work_vp);
                     // Pass 2: work_r8 -> entry.view (vertical at reduced resolution)
-                    Self::run_alpha_blur_pass(
-                        encoder,
-                        blur_pipeline,
-                        &entry.view,
-                        work_bind,
-                        pipes.blur_offset(job.pass_uniforms[2]),
-                        job.used,
-                    );
+                    Self::run_alpha_blur_pass(encoder, blur_pipeline, &entry.view, work_bind, off2, entry_vp);
+                    wrote_work = true;
                     #[cfg(any(test, feature = "test-hooks"))]
                     self.layers.drop_shadow.blur_passes_encoded.fetch_add(3, Ordering::Relaxed);
                 }
                 let seq = self.layers.encode_tracker.alloc_seq();
                 entry.encode_sync.on_record(seq);
                 recorded_targets.push((Arc::clone(&entry.encode_sync), seq));
+                if written_len < written_cache.len() {
+                    written_cache[written_len] = job.cache_idx;
+                    written_len += 1;
+                }
+            }
+            if wrote_work {
+                let seq = self.layers.encode_tracker.alloc_seq();
+                work.encode_sync.on_record(seq);
+                recorded_targets.push((Arc::clone(&work.encode_sync), seq));
             }
         }
+        let mut wrote_accum = false;
         if let Some(accum) = &active.accum
+            && let Some(acc_vp) = checked_viewport(accum.used, [accum.texture.width(), accum.texture.height()])
             && let (Some(comp_pipeline), Some(quad)) = (
                 pipes.get_composite(self.layer_format(), BlendMode::Normal),
                 self.layers.slabs.quad_slice(target.slab_slot.index()),
             )
         {
-            for (batch_idx, batch) in accum.batches.iter().enumerate() {
-                let load = if batch_idx == 0 {
+            for batch in &accum.batches {
+                let Some(comp_off) = pipes.comp_offset_checked(batch.comp_uniform_idx) else { continue };
+                let load = if !wrote_accum {
                     rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT)
                 } else {
                     rune_gpu::LoadOp::Load
@@ -122,13 +117,85 @@ impl Renderer {
                     })],
                     ..Default::default()
                 });
-                pass.set_viewport(0.0, 0.0, accum.used[0], accum.used[1], 0.0, 1.0);
+                pass.set_viewport(0.0, 0.0, acc_vp[0], acc_vp[1], 0.0, 1.0);
                 pass.set_pipeline(comp_pipeline);
                 pass.set_bind_group(0, &target.composite, &[]);
-                pass.set_bind_group(1, &batch.comp_bind, &[pipes.comp_offset(batch.comp_uniform_idx)]);
+                pass.set_bind_group(1, &batch.comp_bind, &[comp_off]);
                 pass.set_vertex_buffer(0, quad);
                 pass.draw(0..4, 0..1);
+                wrote_accum = true;
             }
+            if wrote_accum {
+                let seq = self.layers.encode_tracker.alloc_seq();
+                accum.encode_sync.on_record(seq);
+                recorded_targets.push((Arc::clone(&accum.encode_sync), seq));
+            }
+        }
+        self.record_drop_shadow_readers(encoder, active, &written_cache[..written_len], wrote_accum);
+    }
+
+    fn record_drop_shadow_readers(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+        active: &ActiveDropShadow,
+        written_cache: &[usize],
+        wrote_accum: bool,
+    ) {
+        let mut seen = [0usize; MAX_DROP_SHADOWS];
+        let mut seen_len = 0usize;
+        let mut register = |ci: usize| {
+            if written_cache.contains(&ci) || seen[..seen_len].contains(&ci) { return; }
+            if let Some(entry) = self.layers.drop_shadow.cache.get(ci) {
+                if seen_len < seen.len() { seen[seen_len] = ci; seen_len += 1; }
+                self.layers.encode_tracker.record_reader(encoder, Arc::clone(&entry.encode_sync));
+            }
+        };
+        match &active.comp_bind {
+            CompositeBindRef::Zero => {}
+            CompositeBindRef::Single(ci) => register(*ci),
+            CompositeBindRef::Multi { cache_indices, .. } => {
+                for &ci in cache_indices.iter().flatten() { register(ci); }
+            }
+        }
+        if wrote_accum && let Some(accum) = &active.accum {
+            for batch in &accum.batches {
+                for &ci in batch.cache_indices.iter().flatten() { register(ci); }
+            }
+        }
+    }
+
+    fn drop_shadow_encoder_tracked(&self, layer_index: usize) -> bool {
+        if self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0 { return true; }
+        let ds = &self.layers.drop_shadow;
+        let Some(active) = ds.get(layer_index) else { return true };
+        match &active.comp_bind {
+            CompositeBindRef::Zero => false,
+            CompositeBindRef::Single(ci) => ds.cache.get(*ci).is_some_and(|e| sync_busy(&e.encode_sync)),
+            CompositeBindRef::Multi { cache_indices, .. } => {
+                cache_indices.iter().flatten().all(|&ci| ds.cache.get(ci).is_some_and(|e| sync_busy(&e.encode_sync)))
+                    && active.accum.as_ref().is_none_or(|a| sync_busy(&a.encode_sync))
+                    && (cache_indices.iter().any(Option::is_some) || active.accum.is_some())
+            }
+        }
+    }
+
+    fn mark_borrowed_drop_shadow_read(&self, layer_index: usize) {
+        let ds = &self.layers.drop_shadow;
+        let Some(active) = ds.get(layer_index) else { return };
+        ds.borrowed_read_pending.store(true, Ordering::Release);
+        match &active.comp_bind {
+            CompositeBindRef::Zero => {}
+            CompositeBindRef::Single(ci) => {
+                if let Some(e) = ds.cache.get(*ci) { e.borrowed_read.store(true, Ordering::Release); }
+            }
+            CompositeBindRef::Multi { cache_indices, .. } => {
+                for &ci in cache_indices.iter().flatten() {
+                    if let Some(e) = ds.cache.get(ci) { e.borrowed_read.store(true, Ordering::Release); }
+                }
+            }
+        }
+        if let Some(acc) = &active.accum {
+            acc.borrowed_read.store(true, Ordering::Release);
         }
     }
 
@@ -168,7 +235,14 @@ impl Renderer {
         target: &Target,
         layer_index: usize,
     ) {
-        self.draw_drop_shadow_pass(pass, format, blend, target, layer_index);
+        let pass_tracked = pass.has_tracked_encoder();
+        let drew = self.draw_drop_shadow_pass_inner(pass, format, blend, target, &target.composite, layer_index);
+        // Internal borrowed passes (non-backdrop `Renderer::draw`, `draw_armed`, pose) opt into
+        // `tracked_encoder = true` after `flush_uploads`. External `draw_range` passes stay
+        // `false` so an unrelated outstanding internal encoder cannot mask a held external pass.
+        if drew && (!pass_tracked || !self.drop_shadow_encoder_tracked(layer_index)) {
+            self.mark_borrowed_drop_shadow_read(layer_index);
+        }
     }
 
     pub(crate) fn draw_drop_shadow_pass(
@@ -179,7 +253,7 @@ impl Renderer {
         target: &Target,
         layer_index: usize,
     ) {
-        self.draw_drop_shadow_pass_with_bind(pass, format, blend, target, &target.composite, layer_index);
+        let _ = self.draw_drop_shadow_pass_inner(pass, format, blend, target, &target.composite, layer_index);
     }
 
     pub(in crate::layers) fn draw_drop_shadow_pass_with_bind(
@@ -191,37 +265,63 @@ impl Renderer {
         group0_bind: &rune_gpu::BindGroup,
         layer_index: usize,
     ) {
+        let _ = self.draw_drop_shadow_pass_inner(pass, format, blend, target, group0_bind, layer_index);
+    }
+
+    fn draw_drop_shadow_pass_inner(
+        &self,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
+        blend: BlendMode,
+        target: &Target,
+        group0_bind: &rune_gpu::BindGroup,
+        layer_index: usize,
+    ) -> bool {
         let Some(pipes) = self.layers.drop_shadow.pipelines.as_ref() else {
             debug_assert!(false, "prepared drop shadow composite cache");
-            return;
+            return false;
         };
         let Some(pipeline) = pipes.get_composite(format, blend) else {
             debug_assert!(false, "prepared drop shadow composite pipeline");
-            return;
+            return false;
         };
         let Some(active) = self.layers.drop_shadow.get(layer_index) else {
-            return;
+            return false;
         };
+        let Some(comp_off) = pipes.comp_offset_checked(active.comp_uniform_idx) else {
+            return false;
+        };
+        let comp_gen = pipes.comp_slab_gen;
         let comp_bind = match &active.comp_bind {
             CompositeBindRef::Zero => {
-                let Some((_, b)) = pipes.zero_blur_composite_bind.as_ref() else { return };
-                b
-            }
-            CompositeBindRef::Single(ci) => {
-                let Some((_, b)) = self.layers.drop_shadow.cache.get(*ci).and_then(|e| e.single_composite_bind.as_ref()) else {
-                    return;
+                let Some((_, b)) = pipes.zero_blur_composite_bind.as_ref().filter(|(g, _)| *g == comp_gen) else {
+                    return false;
                 };
                 b
             }
-            CompositeBindRef::Multi(b) => b,
+            CompositeBindRef::Single(ci) => {
+                let Some((_, b)) = self
+                    .layers
+                    .drop_shadow
+                    .cache
+                    .get(*ci)
+                    .and_then(|e| e.single_composite_bind.as_ref())
+                    .filter(|(g, _)| *g == comp_gen)
+                else {
+                    return false;
+                };
+                b
+            }
+            CompositeBindRef::Multi { bind, .. } => bind,
         };
         let Some(quad) = self.layers.slabs.quad_slice(target.slab_slot.index()) else {
-            return;
+            return false;
         };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group0_bind, &[]);
-        pass.set_bind_group(1, comp_bind, &[pipes.comp_offset(active.comp_uniform_idx)]);
+        pass.set_bind_group(1, comp_bind, &[comp_off]);
         pass.set_vertex_buffer(0, quad);
         pass.draw(0..4, 0..1);
+        true
     }
 }

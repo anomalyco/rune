@@ -5,50 +5,47 @@ use std::hash::Hasher;
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{
-    DropShadowBlurUniforms, DropShadowCompositeUniforms, LAYER_DROP_SHADOW_PARAM,
-    LayerDropShadowDraw, MAX_DROP_SHADOW_BLUR_SLOTS, MAX_DROP_SHADOWS, StagedAccum,
-    blur_dimensions, build_composite_plan, canon_bits, compute_content_bounds,
-    push_blur_pass_uniforms,
-};
 use super::pipelines::{DropShadowPipelines, make_accum_texture, make_r8_texture};
+use super::{
+    BLUR_CACHE_GRACE_FRAMES, ChildScopeBounds, DropShadowScratch, LAYER_DROP_SHADOW_PARAM,
+    LayerDropShadowDraw, MAX_DROP_SHADOW_BLUR_SLOTS, MAX_DROP_SHADOWS, MAX_SPARE_R8,
+    MAX_SPARE_R8_BYTES, R8SparePool, SPARE_R8_IDLE_FRAMES, StagedActive, StagedBlurPass,
+    blur_dimensions, build_composite_plan, canon_bits, checked_accum_extent, checked_bucket_r8,
+    checked_viewport, compute_content_bounds, push_blur_pass_uniforms, r8_dims_fit,
+    should_retain_work_r8, take_pooled_blur_jobs,
+};
 use crate::layers::encode::TargetEncodeSync;
 use crate::layers::{Disposition, Planned};
 use crate::{Blend, BlendMode, Instance, Kind, Renderer};
 
-/// Bucket granularity for `R8Unorm` alpha-blur textures (matches `layer_blur::WORK_BUCKET`).
-const BLUR_BUCKET: u32 = 64;
-/// Maximum cached `R8Unorm` alpha-blur entries retained across frames.
 const MAX_CACHED_BLURS: usize = 128;
-/// Maximum total logical bytes retained in the `R8Unorm` alpha-blur cache (8 MiB).
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CACHED_BLUR_BYTES: u64 = 8 * 1024 * 1024;
-/// Maximum total logical bytes retained in the `R8Unorm` alpha-blur cache on `wasm32` (3 MiB).
 #[cfg(target_arch = "wasm32")]
 const MAX_CACHED_BLUR_BYTES: u64 = 3 * 1024 * 1024;
-/// Maximum spare `R8Unorm` textures parked for reuse.
-const MAX_SPARE_R8: usize = 64;
-/// Frames an unused cached alpha-blur entry stays warm before eviction.
-const BLUR_CACHE_GRACE_FRAMES: u64 = 8;
+const MAX_SPARE_ACCUM: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SPARE_ACCUM_BYTES: u64 = 8 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+const MAX_SPARE_ACCUM_BYTES: u64 = 3 * 1024 * 1024;
 
 #[inline]
-fn bucket_r8(extent: [f32; 2], max_dim: u32) -> [u32; 2] {
-    let cap = max_dim.max(1);
-    [0, 1].map(|k| {
-        let px = (extent[k].ceil().max(1.0) as u32).min(cap);
-        px.checked_next_multiple_of(BLUR_BUCKET)
-            .unwrap_or(cap)
-            .min(cap)
-    })
+pub(super) fn sync_busy(sync: &TargetEncodeSync) -> bool {
+    sync.has_unsubmitted() || sync.has_unsubmitted_readers()
 }
 
 #[inline]
-fn r8_fits(tex: &rune_gpu::Texture, want: [u32; 2]) -> bool {
-    let (w, h) = (tex.width(), tex.height());
-    w >= want[0]
-        && h >= want[1]
-        && u64::from(w) * u64::from(h) <= 2 * u64::from(want[0]) * u64::from(want[1])
+pub(super) fn can_hit_cached_blur(
+    sync: &TargetEncodeSync, entry_lost: u64, entry_err: u64, lost_gen: u64, error_gen: u64, device_lost: bool,
+) -> bool {
+    !device_lost && sync.is_confirmed() && entry_lost == lost_gen && entry_err == error_gen
+}
+
+#[inline]
+pub(super) fn can_park_sync(sync: &TargetEncodeSync, borrowed_read: bool, allow_park: bool) -> bool {
+    allow_park && !borrowed_read && !sync_busy(sync)
 }
 
 /// Content-based key for a cached `R8Unorm` blurred-alpha texture. Translation-invariant whenever
@@ -79,6 +76,8 @@ pub(super) struct CachedAlphaBlur {
     pub(super) out_bind: Option<(u64, rune_gpu::BindGroup)>,
     /// Cached single-blur composite `@group(1)` (`blur0 = self.view`, `blur1..3 = dummy`).
     pub(super) single_composite_bind: Option<(u64, rune_gpu::BindGroup)>,
+    /// Set if sampled from a caller-owned pass without a tracked encoder: drop instead of parking on eviction.
+    pub(super) borrowed_read: AtomicBool,
 }
 
 impl CachedAlphaBlur {
@@ -88,15 +87,15 @@ impl CachedAlphaBlur {
 }
 
 pub(super) struct WorkR8 {
-    texture: rune_staging::OwnedTexture,
+    pub(super) texture: rune_staging::OwnedTexture,
     pub(super) view: rune_gpu::TextureView,
     pub(super) bind: Option<(u64, rune_gpu::BindGroup)>,
+    pub(super) encode_sync: Arc<TargetEncodeSync>,
+    last_used: u64,
 }
 
 impl WorkR8 {
-    fn bytes(&self) -> u64 {
-        crate::residency::texture_logical_bytes(&self.texture)
-    }
+    fn bytes(&self) -> u64 { crate::residency::texture_logical_bytes(&self.texture) }
 }
 
 /// One cache-missed alpha-blur job queued for encoding.
@@ -113,14 +112,15 @@ pub(super) enum CompositeBindRef {
     Zero,
     /// Exactly 1 blurred slot: reuses `cache[cache_idx].single_composite_bind`.
     Single(usize),
-    /// 2..=4 blurred slots: owned bind group for this frame.
-    Multi(rune_gpu::BindGroup),
+    /// 2..=4 blurred slots (or accum final): owned bind group plus sampled blur cache indices.
+    Multi { bind: rune_gpu::BindGroup, cache_indices: [Option<usize>; MAX_DROP_SHADOW_BLUR_SLOTS] },
 }
 
 /// One painter-order accumulation batch (up to 4 distinct sigmas) for layers with >4 distinct sigmas.
 pub(super) struct AccumBatch {
     pub(super) comp_uniform_idx: usize,
     pub(super) comp_bind: rune_gpu::BindGroup,
+    pub(super) cache_indices: [Option<usize>; MAX_DROP_SHADOW_BLUR_SLOTS],
 }
 
 /// Scratch RGBA shadow-accumulation target used only when a layer has >4 distinct non-zero sigmas.
@@ -129,6 +129,8 @@ pub(super) struct DropShadowAccum {
     pub(super) view: rune_gpu::TextureView,
     pub(super) used: [f32; 2],
     pub(super) batches: Vec<AccumBatch>,
+    pub(super) encode_sync: Arc<TargetEncodeSync>,
+    pub(super) borrowed_read: AtomicBool,
 }
 
 pub struct ActiveDropShadow {
@@ -144,10 +146,16 @@ pub struct ActiveDropShadow {
 pub struct DropShadowState {
     pub pipelines: Option<DropShadowPipelines>,
     pub(super) cache: Vec<CachedAlphaBlur>,
-    spare_r8: Vec<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
-    spare_accum: Vec<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
+    pub(super) spare_r8: R8SparePool<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
+    spare_accum: R8SparePool<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
     pub(super) work_r8: Option<WorkR8>,
     pub active: Vec<ActiveDropShadow>,
+    pub(super) scratch: DropShadowScratch,
+    pub(super) borrowed_read_pending: AtomicBool,
+    clock: u64,
+    last_layer_stamp: u64,
+    last_blur_gen: u64,
+    last_comp_gen: u64,
     #[cfg(any(test, feature = "test-hooks"))]
     pub blur_passes_encoded: AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -159,19 +167,40 @@ pub struct DropShadowState {
 impl DropShadowState {
     #[inline]
     pub fn has_targets(&self) -> bool {
-        !self.cache.is_empty()
-            || !self.spare_r8.is_empty()
-            || !self.spare_accum.is_empty()
-            || self.work_r8.is_some()
-            || self.active.iter().any(|a| a.accum.is_some())
+        !self.cache.is_empty() || !self.spare_r8.is_empty() || !self.spare_accum.is_empty()
+            || self.work_r8.is_some() || self.active.iter().any(|a| a.accum.is_some())
+    }
+
+    #[inline]
+    pub(super) fn advance_clock(&mut self, layer_stamp: u64, force_advance: bool) -> u64 {
+        let layer_advanced = layer_stamp > self.last_layer_stamp;
+        self.last_layer_stamp = self.last_layer_stamp.max(layer_stamp);
+        self.clock = if force_advance || layer_advanced {
+            self.clock.saturating_add(1).max(layer_stamp)
+        } else {
+            self.clock.max(layer_stamp)
+        };
+        self.clock
+    }
+
+    #[inline]
+    fn has_unsubmitted_work(&self) -> bool {
+        self.cache.iter().any(|e| sync_busy(&e.encode_sync))
+            || self.work_r8.as_ref().is_some_and(|w| sync_busy(&w.encode_sync))
+            || self.active.iter().any(|a| a.accum.as_ref().is_some_and(|acc| sync_busy(&acc.encode_sync)))
     }
 
     pub fn release_targets(&mut self) {
-        self.active.clear();
+        let borrowed = self.borrowed_read_pending.swap(false, Ordering::AcqRel);
+        if (self.has_unsubmitted_work() || borrowed) && let Some(p) = self.pipelines.as_mut() {
+            p.mark_rotate_pending();
+        }
+        self.active = Vec::new();
         self.cache.clear();
-        self.spare_r8.clear();
-        self.spare_accum.clear();
+        self.spare_r8.clear_and_shrink();
+        self.spare_accum.clear_and_shrink();
         self.work_r8 = None;
+        self.scratch.clear_and_shrink();
     }
 
     pub fn clear_all(&mut self) {
@@ -194,8 +223,8 @@ impl DropShadowState {
             let b = entry.bytes();
             if entry.encode_sync.is_confirmed() { blur_out.add_evictable(b, b, 1); } else { blur_out.add_pinned(b, b, 1); }
         }
-        for (tex, _) in self.spare_r8.iter().chain(&self.spare_accum) {
-            blur_out.add_evictable(crate::residency::texture_logical_bytes(tex), 0, 1);
+        for e in self.spare_r8.iter().chain(self.spare_accum.iter()) {
+            blur_out.add_evictable(e.bytes, 0, 1);
         }
         for a in &self.active {
             if let Some(acc) = &a.accum {
@@ -213,8 +242,8 @@ impl DropShadowState {
     pub fn collect_gpu_resources(&self, out: &mut crate::residency::GpuResourceUsage) {
         use crate::residency::{GpuResourceKind as K, texture_logical_bytes};
         for entry in &self.cache { out.kind_mut(K::LayerBlurScratch).add(entry.bytes(), 1); }
-        for (tex, _) in self.spare_r8.iter().chain(&self.spare_accum) {
-            out.kind_mut(K::LayerBlurScratch).add(texture_logical_bytes(tex), 1);
+        for e in self.spare_r8.iter().chain(self.spare_accum.iter()) {
+            out.kind_mut(K::LayerBlurScratch).add(e.bytes, 1);
         }
         for a in &self.active {
             if let Some(acc) = &a.accum {
@@ -240,62 +269,76 @@ impl DropShadowState {
         }
     }
 
-    fn alloc_r8(&mut self, device: &rune_gpu::Device, want: [u32; 2]) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
-        if let Some(pos) = self.spare_r8.iter().position(|(t, _)| r8_fits(t, want)) {
-            return self.spare_r8.swap_remove(pos);
-        }
+    fn alloc_r8(&mut self, device: &rune_gpu::Device, want: [u32; 2], allow_spare: bool) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
+        if allow_spare && let Some(hit) = self.spare_r8.take_fit(want) { return hit; }
         make_r8_texture(device, "drop shadow alpha blur", want)
     }
 
-    fn park_r8(&mut self, tex: rune_staging::OwnedTexture, view: rune_gpu::TextureView) {
-        if self.spare_r8.len() < MAX_SPARE_R8 { self.spare_r8.push((tex, view)); }
+    fn park_r8(&mut self, tex: rune_staging::OwnedTexture, view: rune_gpu::TextureView, stamp: u64) {
+        let (dims, bytes) = ([tex.width(), tex.height()], crate::residency::texture_logical_bytes(&tex));
+        let _ = self.spare_r8.park(dims, bytes, stamp, MAX_SPARE_R8, MAX_SPARE_R8_BYTES, (tex, view));
     }
 
-    fn alloc_accum(
-        &mut self,
-        device: &rune_gpu::Device,
-        format: rune_gpu::TextureFormat,
-        want: [u32; 2],
-    ) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
-        if let Some(pos) = self.spare_accum.iter().position(|(t, _)| t.format() == format && r8_fits(t, want)) {
-            return self.spare_accum.swap_remove(pos);
-        }
+    fn alloc_accum(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, want: [u32; 2], allow_spare: bool) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
+        if allow_spare && let Some(hit) = self.spare_accum.take_fit_where(want, |(t, _)| t.format() == format) { return hit; }
         make_accum_texture(device, format, want)
     }
 
-    fn park_accum(&mut self, tex: rune_staging::OwnedTexture, view: rune_gpu::TextureView) {
-        if self.spare_accum.len() < 8 { self.spare_accum.push((tex, view)); }
+    fn park_accum(&mut self, tex: rune_staging::OwnedTexture, view: rune_gpu::TextureView, stamp: u64) {
+        let (dims, bytes) = ([tex.width(), tex.height()], crate::residency::texture_logical_bytes(&tex));
+        let _ = self.spare_accum.park(dims, bytes, stamp, MAX_SPARE_ACCUM, MAX_SPARE_ACCUM_BYTES, (tex, view));
     }
 
-    fn trim_cache(&mut self, current_stamp: u64) {
-        // Never evict entries touched this frame (`last_used == current_stamp`).
+    fn trim_cache(&mut self, current_stamp: u64, allow_park: bool) {
         let mut i = 0;
         while i < self.cache.len() {
             let e = &self.cache[i];
-            let dead_unconfirmed = !e.encode_sync.is_confirmed() && !e.encode_sync.has_unsubmitted();
+            let dead_unconfirmed = !e.encode_sync.is_confirmed() && !sync_busy(&e.encode_sync);
             let expired = e.last_used < current_stamp
                 && (dead_unconfirmed || current_stamp.saturating_sub(e.last_used) > BLUR_CACHE_GRACE_FRAMES);
             if expired {
                 let old = self.cache.swap_remove(i);
-                if !old.encode_sync.has_unsubmitted() { self.park_r8(old.texture, old.view); }
+                if can_park_sync(&old.encode_sync, old.borrowed_read.load(Ordering::Acquire), allow_park) {
+                    self.park_r8(old.texture, old.view, current_stamp);
+                }
             } else {
                 i += 1;
             }
         }
         let mut total_bytes: u64 = self.cache.iter().map(CachedAlphaBlur::bytes).sum();
         while self.cache.len() > MAX_CACHED_BLURS || total_bytes > MAX_CACHED_BLUR_BYTES {
-            let Some((victim, _)) = self
-                .cache
-                .iter()
-                .enumerate()
+            let Some((victim, _)) = self.cache.iter().enumerate()
                 .filter(|(_, e)| e.last_used < current_stamp)
                 .min_by_key(|(_, e)| e.last_used)
-            else {
-                break;
-            };
+            else { break; };
             let old = self.cache.swap_remove(victim);
             total_bytes = total_bytes.saturating_sub(old.bytes());
-            if !old.encode_sync.has_unsubmitted() { self.park_r8(old.texture, old.view); }
+            if can_park_sync(&old.encode_sync, old.borrowed_read.load(Ordering::Acquire), allow_park) {
+                self.park_r8(old.texture, old.view, current_stamp);
+            }
+        }
+    }
+
+    fn trim_idle_work(&mut self, stamp: u64, rotate_in_flight: bool) {
+        let drop_work = self.work_r8.as_ref().is_some_and(|w| {
+            !should_retain_work_r8(w.bytes(), w.last_used, stamp, rotate_in_flight || sync_busy(&w.encode_sync))
+        });
+        if drop_work { self.work_r8 = None; }
+    }
+
+    fn drop_stale_binds(&mut self, blur_gen: u64, comp_gen: u64, drop_blur: bool, drop_comp: bool) {
+        if drop_blur {
+            if let Some(w) = self.work_r8.as_mut() && w.bind.as_ref().is_some_and(|(g, _)| *g != blur_gen) {
+                w.bind = None;
+            }
+            for e in &mut self.cache {
+                if e.out_bind.as_ref().is_some_and(|(g, _)| *g != blur_gen) { e.out_bind = None; }
+            }
+        }
+        if drop_comp {
+            for e in &mut self.cache {
+                if e.single_composite_bind.as_ref().is_some_and(|(g, _)| *g != comp_gen) { e.single_composite_bind = None; }
+            }
         }
     }
 }
@@ -303,27 +346,18 @@ impl DropShadowState {
 /// Computes `(content_origin, content_size, cacheable_content_hash, image_mask)` for a
 /// drop-shadow layer's sharp contents (`instances[begin + 1 .. end]`).
 fn analyze_drop_shadow_content(
-    renderer: &Renderer,
-    layer_index: usize,
-    layer_rect: [f32; 4],
-    draw: &LayerDropShadowDraw,
-    instances: &[Instance],
+    renderer: &Renderer, layer_index: usize, layer_rect: [f32; 4],
+    draw: &LayerDropShadowDraw, instances: &[Instance], bounds_stack: &mut Vec<ChildScopeBounds>,
 ) -> ([f32; 2], [u32; 2], Option<u64>, u64) {
     let l = renderer.layers.plan[layer_index];
     let start = (l.begin as usize).saturating_add(1);
     let end = (l.end as usize).min(instances.len());
-    let raw = compute_content_bounds(
-        &renderer.layers.plan,
-        &renderer.layers.pending_drop_shadows,
-        layer_index,
-        draw,
-        instances,
-    );
-    let clipped = layer_rect[0] > raw[0] + 0.5
-        || layer_rect[1] > raw[1] + 0.5
-        || layer_rect[0] + layer_rect[2] < raw[2] - 0.5
-        || layer_rect[1] + layer_rect[3] < raw[3] - 0.5;
-    let (content_origin, content_size) = if !clipped && raw[2] > raw[0] && raw[3] > raw[1] {
+    let raw = compute_content_bounds(&renderer.layers.plan, &renderer.layers.pending_drop_shadows, layer_index, draw, instances, bounds_stack);
+    let raw_ok = raw.iter().all(|v| v.is_finite()) && raw[2] > raw[0] && raw[3] > raw[1];
+    let clipped = !raw_ok
+        || layer_rect[0] > raw[0] + 0.5 || layer_rect[1] > raw[1] + 0.5
+        || layer_rect[0] + layer_rect[2] < raw[2] - 0.5 || layer_rect[1] + layer_rect[3] < raw[3] - 0.5;
+    let (content_origin, content_size) = if !clipped {
         (
             [raw[0], raw[1]],
             [
@@ -386,21 +420,12 @@ fn analyze_drop_shadow_content(
     (content_origin, content_size, Some(h.finish()), image_mask)
 }
 
-struct StagedBlurPass {
-    cache_idx: usize,
-    layer_index: usize,
-    direct: bool,
-    used: [f32; 2],
-    uniform_indices: [usize; 3],
-}
+#[derive(Clone, Copy, Default)]
+struct ValidBlurSlot { sigma: f32, pad: f32, padded: [f32; 2], reduced: [f32; 2], scale: [f32; 2], want: [u32; 2] }
 
-struct StagedActive {
-    layer_index: usize,
-    comp_uniform_idx: usize,
-    distinct_count: usize,
-    blur_cache_indices: [Option<usize>; MAX_DROP_SHADOW_BLUR_SLOTS],
-    blur_passes: Vec<StagedBlurPass>,
-    accum: Option<StagedAccum>,
+#[inline]
+fn merge_work(acc: Option<[u32; 2]>, want: [u32; 2]) -> Option<[u32; 2]> {
+    Some(match acc { Some(p) => [p[0].max(want[0]), p[1].max(want[1])], None => want })
 }
 
 impl Renderer {
@@ -453,297 +478,294 @@ impl Renderer {
         }
     }
 
-    /// Prepares cached/fresh `R8Unorm` blur targets and uploads dynamic uniform blocks for all
-    /// visible `LAYER_DROP_SHADOW_PARAM` layers in the current frame.
-    pub fn prepare_drop_shadows(
-        &mut self,
-        device: &rune_gpu::Device,
-        staging: &rune_staging::Staging,
-        instances: &[Instance],
-    ) {
-        let prev_active = std::mem::take(&mut self.layers.drop_shadow.active);
-        for a in prev_active {
-            if let Some(acc) = a.accum { self.layers.drop_shadow.park_accum(acc.texture, acc.view); }
-        }
-        let has_any = self.layers.plan.iter().enumerate().any(|(i, l)| {
-            l.drop_shadow.is_some()
-                && matches!(
-                    self.layers.planner.dispositions.get(i),
-                    Some(Disposition::Render { .. } | Disposition::Cached { .. })
-                )
-        });
-        let stamp = self.layers.frame_stamp;
-        self.layers.drop_shadow.trim_cache(stamp);
-        if !has_any {
-            self.layers.drop_shadow.spare_accum.clear();
+    /// Advances idle reclamation on kept non-shadow frames that bypass `prepare_drop_shadows`.
+    #[inline]
+    pub(in crate::layers) fn tick_drop_shadow_idle(&mut self) {
+        if !self.layers.drop_shadow.has_targets()
+            || !self.layers.drop_shadow.active.is_empty()
+            || !self.layers.pending_drop_shadows.is_empty()
+        {
             return;
         }
-        let lost_gen = staging.lost();
-        let error_gen = self.host_hooks.as_ref().map_or(0, |h| h.error_gen());
-        let max_dim = self.max_texture_dim.max(1);
-        let srgb_blend = self.srgb_blend;
-        let fade_stops = [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()];
-        let bindings = self.layers.bindings;
-        let atlas_gen = self.layers.atlas_content_gen;
-        let image_content_gen = self.layers.image_content_gen;
+        self.tick_drop_shadow_idle_cold();
+    }
 
-        let mut comp_uniforms: Vec<DropShadowCompositeUniforms> = Vec::new();
-        let mut blur_uniforms: Vec<DropShadowBlurUniforms> = Vec::new();
-        let mut staged: Vec<StagedActive> = Vec::new();
+    #[cold]
+    #[inline(never)]
+    fn tick_drop_shadow_idle_cold(&mut self) {
+        self.layers.encode_tracker.prune_finished();
+        let rotate_in_flight = self.take_drop_shadow_in_flight();
+        let layer_stamp = self.layers.frame_stamp;
+        let ds = &mut self.layers.drop_shadow;
+        let stamp = ds.advance_clock(layer_stamp, true);
+        ds.trim_cache(stamp, false);
+        let _ = ds.spare_r8.expire_idle(stamp, SPARE_R8_IDLE_FRAMES);
+        ds.spare_accum.clear();
+        ds.trim_idle_work(stamp, rotate_in_flight);
+        if rotate_in_flight && let Some(p) = ds.pipelines.as_mut() { p.mark_rotate_pending(); }
+        if !ds.has_targets() { ds.scratch.clear_and_shrink(); }
+    }
+
+    #[inline]
+    fn take_drop_shadow_in_flight(&self) -> bool {
+        self.layers.drop_shadow.borrowed_read_pending.swap(false, Ordering::AcqRel)
+            || self.uploads.unsubmitted_flush.load(Ordering::Acquire)
+            || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0
+            || self.layers.drop_shadow.has_unsubmitted_work()
+    }
+
+    /// Prepares cached/fresh `R8Unorm` blur targets and uploads dynamic uniform blocks for all
+    /// visible `LAYER_DROP_SHADOW_PARAM` layers in the current frame.
+    pub fn prepare_drop_shadows(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging, instances: &[Instance]) {
+        self.layers.encode_tracker.prune_finished();
+        let rotate_in_flight = self.take_drop_shadow_in_flight();
+        let stamp = self.layers.drop_shadow.advance_clock(self.layers.frame_stamp, false);
+        let allow_spare = !rotate_in_flight;
+        let mut active = std::mem::take(&mut self.layers.drop_shadow.active);
+        for mut a in active.drain(..) {
+            if let Some(acc) = a.accum.take()
+                && can_park_sync(&acc.encode_sync, acc.borrowed_read.load(Ordering::Acquire), allow_spare)
+            {
+                self.layers.drop_shadow.park_accum(acc.texture, acc.view, stamp);
+            }
+            self.layers.drop_shadow.scratch.recycle_blur_jobs(a.blur_jobs);
+        }
+        self.layers.drop_shadow.active = active;
+        let has_any = self.layers.plan.iter().enumerate().any(|(i, l)| {
+            l.drop_shadow.is_some()
+                && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. } | Disposition::Cached { .. }))
+        });
+        self.layers.drop_shadow.trim_cache(stamp, allow_spare && has_any);
+        let _ = self.layers.drop_shadow.spare_r8.expire_idle(stamp, SPARE_R8_IDLE_FRAMES);
+        if !has_any || self.max_texture_dim == 0 || self.layers.drop_shadow.pipelines.is_none() {
+            let ds = &mut self.layers.drop_shadow;
+            ds.spare_accum.clear();
+            ds.trim_idle_work(stamp, rotate_in_flight);
+            if rotate_in_flight && let Some(p) = ds.pipelines.as_mut() { p.mark_rotate_pending(); }
+            if !has_any && !ds.has_targets() { ds.scratch.clear_and_shrink(); }
+            return;
+        }
+        let (lost_gen, error_gen, device_lost) = (
+            staging.lost(),
+            self.host_hooks.as_ref().map_or(0, |h| h.error_gen()),
+            self.host_hooks.as_ref().is_some_and(|h| h.is_lost()),
+        );
+        let (max_dim, srgb_blend) = (self.max_texture_dim, self.srgb_blend);
+        let fade_stops = [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()];
+        let (bindings, atlas_gen, image_content_gen) = (self.layers.bindings, self.layers.atlas_content_gen, self.layers.image_content_gen);
+        let mut scratch = std::mem::take(&mut self.layers.drop_shadow.scratch);
+        scratch.begin_frame();
         let mut max_work: Option<[u32; 2]> = None;
 
         for layer_index in 0..self.layers.plan.len() {
             let l = self.layers.plan[layer_index];
             let Some(ds_idx) = l.drop_shadow else { continue };
-            let disp = self.layers.planner.dispositions.get(layer_index).copied();
-            let Some(Disposition::Render { rect, .. } | Disposition::Cached { rect, .. }) = disp else {
-                continue;
-            };
-            if self.layers.targets[layer_index].is_none() {
-                continue;
-            }
-            let Some(draw) = self.layers.pending_drop_shadows.get(ds_idx).cloned() else {
-                continue;
-            };
+            let Some(Disposition::Render { rect, .. } | Disposition::Cached { rect, .. }) = self.layers.planner.dispositions.get(layer_index).copied() else { continue };
+            if self.layers.targets.get(layer_index).and_then(Option::as_ref).is_none() || !rect.iter().all(|v| v.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 { continue; }
+            let Some(draw) = self.layers.pending_drop_shadows.get(ds_idx).cloned() else { continue };
+            if !draw.reach_px.iter().all(|v| v.is_finite()) { continue; }
             let (content_origin, content_size, content_hash_opt, image_mask) =
-                analyze_drop_shadow_content(self, layer_index, rect, &draw, instances);
-            let image_gen = self
-                .layers
-                .page_bindings
-                .image_content_hash(image_mask, image_content_gen);
+                analyze_drop_shadow_content(self, layer_index, rect, &draw, instances, &mut scratch.bounds_stack);
+            if !content_origin.iter().all(|v| v.is_finite()) || content_size[0] == 0 || content_size[1] == 0 { continue; }
+            let image_gen = self.layers.page_bindings.image_content_hash(image_mask, image_content_gen);
             let additive = l.blend == Blend::PlusLighter;
             let (sigmas, distinct_count, shadow_map) = draw.resolve_sigma_slots();
-            let mut all_blur_map = [[0.0f32; 4]; MAX_DROP_SHADOWS];
-            let mut all_blur_size = [[0.0f32; 4]; MAX_DROP_SHADOWS];
-            let mut all_cache_indices = [None; MAX_DROP_SHADOWS];
-            let mut blur_passes = Vec::new();
-
+            if distinct_count > MAX_DROP_SHADOW_BLUR_SLOTS && checked_accum_extent(rect, draw.reach_px, max_dim).is_none() {
+                continue;
+            }
+            let (mut all_blur_map, mut all_blur_size, mut all_cache_indices) = ([[0.0f32; 4]; MAX_DROP_SHADOWS], [[0.0f32; 4]; MAX_DROP_SHADOWS], [None; MAX_DROP_SHADOWS]);
+            let mut valid_slots = [ValidBlurSlot::default(); MAX_DROP_SHADOWS];
+            let mut layer_valid = true;
             for slot in 0..distinct_count {
                 let sigma = sigmas[slot];
-                let (pad, padded, raw_reduced) = blur_dimensions(content_size, sigma);
-                let reduced = [raw_reduced[0].min(max_dim as f32), raw_reduced[1].min(max_dim as f32)];
+                if !sigma.is_finite() || sigma <= 0.0 { layer_valid = false; break; }
+                let (pad, padded, reduced) = blur_dimensions(content_size, sigma);
+                if !(pad.is_finite() && padded[0].is_finite() && padded[1].is_finite() && padded[0] > 0.0 && padded[1] > 0.0) {
+                    layer_valid = false; break;
+                }
+                let Some(want) = checked_bucket_r8(reduced, max_dim) else { layer_valid = false; break; };
+                if checked_viewport(reduced, want).is_none() { layer_valid = false; break; }
                 let scale = [padded[0] / reduced[0], padded[1] / reduced[1]];
+                if !(scale[0].is_finite() && scale[1].is_finite() && scale[0] > 0.0 && scale[1] > 0.0) {
+                    layer_valid = false; break;
+                }
                 all_blur_map[slot] = [pad, 1.0 / scale[0], 1.0 / scale[1], 0.0];
                 all_blur_size[slot] = [reduced[0], reduced[1], 0.0, 0.0];
-
+                valid_slots[slot] = ValidBlurSlot { sigma, pad, padded, reduced, scale, want };
+            }
+            if !layer_valid { continue; }
+            let pass_start = scratch.blur_passes.len();
+            let (blur_u_start, cache_start) = (scratch.blur_uniforms.len(), self.layers.drop_shadow.cache.len());
+            let mut layer_work = None;
+            for (slot, vs) in valid_slots[..distinct_count].iter().copied().enumerate() {
                 let key = content_hash_opt.map(|content_hash| DropShadowBlurKey {
-                    content_hash, content_size, sigma_bits: canon_bits(sigma),
+                    content_hash, content_size, sigma_bits: canon_bits(vs.sigma),
                     atlas_gen, image_gen, bindings, fade_stops, srgb_blend, additive,
                 });
-
                 let ds = &mut self.layers.drop_shadow;
-                let hit = key.and_then(|k| {
-                    ds.cache.iter().position(|e| {
-                        e.key == Some(k)
-                            && e.encode_sync.is_confirmed()
-                            && e.lost_gen == lost_gen
-                            && e.error_gen == error_gen
-                    })
-                });
-                if let Some(cache_idx) = hit {
+                if let Some(cache_idx) = key.and_then(|k| ds.cache.iter().position(|e| {
+                    e.key == Some(k) && can_hit_cached_blur(&e.encode_sync, e.lost_gen, e.error_gen, lost_gen, error_gen, device_lost)
+                })) {
                     ds.cache[cache_idx].last_used = stamp;
                     all_cache_indices[slot] = Some(cache_idx);
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    { ds.cache_hits += 1; }
+                    #[cfg(any(test, feature = "test-hooks"))] { ds.cache_hits += 1; }
                     continue;
                 }
-                #[cfg(any(test, feature = "test-hooks"))]
-                { ds.cache_misses += 1; }
-                let want = bucket_r8(reduced, max_dim);
-                let (texture, view) = ds.alloc_r8(device, want);
+                #[cfg(any(test, feature = "test-hooks"))] { ds.cache_misses += 1; }
+                let (texture, view) = ds.alloc_r8(device, vs.want, allow_spare);
                 let cache_idx = ds.cache.len();
                 ds.cache.push(CachedAlphaBlur {
-                    texture,
-                    view,
-                    key,
-                    encode_sync: Arc::new(TargetEncodeSync::default()),
-                    last_used: stamp,
-                    lost_gen,
-                    error_gen,
-                    out_bind: None,
-                    single_composite_bind: None,
+                    texture, view, key, encode_sync: Arc::new(TargetEncodeSync::default()),
+                    last_used: stamp, lost_gen, error_gen, out_bind: None, single_composite_bind: None,
+                    borrowed_read: AtomicBool::new(false),
                 });
                 all_cache_indices[slot] = Some(cache_idx);
-                max_work = Some(match max_work {
-                    Some(prev) => [prev[0].max(want[0]), prev[1].max(want[1])],
-                    None => want,
-                });
-
+                layer_work = merge_work(layer_work, vs.want);
                 let src_info = [content_origin[0] - rect[0], content_origin[1] - rect[1], rect[2], rect[3]];
                 let (direct, uniform_indices) = push_blur_pass_uniforms(
-                    &mut blur_uniforms, sigma, pad, padded, reduced, scale, src_info, additive,
+                    &mut scratch.blur_uniforms, vs.sigma, vs.pad, vs.padded, vs.reduced, vs.scale, src_info, additive,
                 );
-                blur_passes.push(StagedBlurPass {
-                    cache_idx,
-                    layer_index,
-                    direct,
-                    used: reduced,
-                    uniform_indices,
-                });
+                scratch.blur_passes.push(StagedBlurPass { cache_idx, layer_index, direct, used: vs.reduced, uniform_indices });
             }
-
-            let (u_comp, blur_cache_indices, accum) = build_composite_plan(
-                &draw,
-                rect,
-                content_origin,
-                max_dim,
-                distinct_count,
-                &shadow_map,
-                &all_blur_map,
-                &all_blur_size,
-                &all_cache_indices,
-                &mut comp_uniforms,
-            );
-
-            let comp_uniform_idx = comp_uniforms.len();
-            comp_uniforms.push(u_comp);
-            staged.push(StagedActive {
-                layer_index,
-                comp_uniform_idx,
-                distinct_count,
-                blur_cache_indices,
-                blur_passes,
-                accum,
+            let Some((u_comp, blur_cache_indices, accum)) = build_composite_plan(
+                &draw, rect, content_origin, max_dim, distinct_count, &shadow_map,
+                &all_blur_map, &all_blur_size, &all_cache_indices,
+                &mut scratch.comp_uniforms, &mut scratch.accum_batches,
+            ) else {
+                scratch.blur_passes.truncate(pass_start);
+                scratch.blur_uniforms.truncate(blur_u_start);
+                self.layers.drop_shadow.cache.truncate(cache_start);
+                continue;
+            };
+            if let Some(w) = layer_work { max_work = merge_work(max_work, w); }
+            let comp_uniform_idx = scratch.comp_uniforms.len();
+            scratch.comp_uniforms.push(u_comp);
+            scratch.staged.push(StagedActive {
+                layer_index, comp_uniform_idx, distinct_count, blur_cache_indices,
+                blur_passes: pass_start..scratch.blur_passes.len(), accum,
             });
         }
 
-        // Phase 2: grow slabs and shared `work_r8` once BEFORE uploading and binding.
+        // Phase 2: grow/rotate slabs once, batch-upload uniforms, and prepare/reclaim `work_r8`.
         let ds = &mut self.layers.drop_shadow;
-        let Some(pipes) = ds.pipelines.as_mut() else {
-            return;
-        };
-        pipes.ensure_blur_capacity(device, blur_uniforms.len());
-        pipes.ensure_comp_capacity(device, comp_uniforms.len());
-        let blur_gen = pipes.blur_slab_gen;
-        let comp_gen = pipes.comp_slab_gen;
-
-        for (idx, u) in blur_uniforms.iter().enumerate() {
-            let off = u64::from(pipes.blur_stride) * (idx as u64);
-            staging.write_buffer(&pipes.blur_uniforms, off, bytemuck::bytes_of(u));
-        }
-        for (idx, u) in comp_uniforms.iter().enumerate() {
-            let off = u64::from(pipes.comp_stride) * (idx as u64);
-            staging.write_buffer(&pipes.comp_uniforms, off, bytemuck::bytes_of(u));
-        }
-
-        if let Some(want_work) = max_work {
-            let need_new = ds
-                .work_r8
-                .as_ref()
-                .is_none_or(|w| !r8_fits(&w.texture, want_work));
-            if need_new {
-                if let Some(old) = ds.work_r8.take() {
-                    ds.park_r8(old.texture, old.view);
-                }
-                let (texture, view) = ds.alloc_r8(device, want_work);
-                ds.work_r8 = Some(WorkR8 { texture, view, bind: None });
+        let pipes = ds.pipelines.as_mut().expect("drop shadow pipelines checked above");
+        let (blur_cap, blur_replaced) = pipes.ensure_blur_capacity_or_recreate(device, scratch.blur_uniforms.len(), rotate_in_flight);
+        let (comp_cap, comp_replaced) = pipes.ensure_comp_capacity_or_recreate(device, scratch.comp_uniforms.len(), rotate_in_flight);
+        let (blur_gen, comp_gen) = (pipes.blur_slab_gen, pipes.comp_slab_gen);
+        let (blur_write_len, comp_write_len) = (scratch.blur_uniforms.len().min(blur_cap), scratch.comp_uniforms.len().min(comp_cap));
+        if blur_write_len > 0 || comp_write_len > 0 {
+            let mut batch = staging.write_batch();
+            for (idx, u) in scratch.blur_uniforms[..blur_write_len].iter().enumerate() {
+                batch.write_buffer(&pipes.blur_uniforms, u64::from(pipes.blur_stride) * (idx as u64), bytemuck::bytes_of(u));
             }
-            if let Some(w) = ds.work_r8.as_mut()
-                && w.bind.as_ref().is_none_or(|(g, _)| *g != blur_gen)
-            {
+            for (idx, u) in scratch.comp_uniforms[..comp_write_len].iter().enumerate() {
+                batch.write_buffer(&pipes.comp_uniforms, u64::from(pipes.comp_stride) * (idx as u64), bytemuck::bytes_of(u));
+            }
+        }
+        let (blur_changed, comp_changed) = (blur_replaced || ds.last_blur_gen != blur_gen, comp_replaced || ds.last_comp_gen != comp_gen);
+        ds.last_blur_gen = blur_gen; ds.last_comp_gen = comp_gen;
+        if blur_changed || comp_changed { ds.drop_stale_binds(blur_gen, comp_gen, blur_changed, comp_changed); }
+
+        if let Some(want_work) = max_work.filter(|_| blur_write_len > 0) {
+            let force_new = rotate_in_flight || ds.work_r8.as_ref().is_some_and(|w| sync_busy(&w.encode_sync));
+            let fits = ds.work_r8.as_ref().is_some_and(|w| r8_dims_fit([w.texture.width(), w.texture.height()], want_work));
+            if force_new || !fits {
+                if let Some(old) = ds.work_r8.take() && can_park_sync(&old.encode_sync, false, allow_spare) {
+                    ds.park_r8(old.texture, old.view, stamp);
+                }
+                let (texture, view) = ds.alloc_r8(device, want_work, allow_spare);
+                ds.work_r8 = Some(WorkR8 { texture, view, bind: None, encode_sync: Arc::new(TargetEncodeSync::default()), last_used: stamp });
+            } else if let Some(w) = ds.work_r8.as_mut() {
+                w.last_used = stamp;
+            }
+            if let Some(w) = ds.work_r8.as_mut() && w.bind.as_ref().is_none_or(|(g, _)| *g != blur_gen) {
                 let pipes = ds.pipelines.as_ref().unwrap();
                 w.bind = Some((blur_gen, pipes.make_blur_bind(device, "drop shadow work bind", &w.view)));
             }
+        } else {
+            ds.trim_idle_work(stamp, rotate_in_flight);
         }
 
-        // Phase 3: materialize bind groups against final slabs.
+        // Phase 3: materialize bind groups against final rotated slabs.
         let layer_fmt = self.layer_format();
         let mut any_accum = false;
-        for item in staged {
+        let (staged, blur_passes, accum_batches, jobs_pool) = (
+            &mut scratch.staged, &scratch.blur_passes, &scratch.accum_batches, &mut scratch.blur_jobs_pool,
+        );
+        for item in staged.drain(..) {
+            if item.comp_uniform_idx >= comp_cap { continue; }
+            let passes_slice = &blur_passes[item.blur_passes];
+            let passes_ok = passes_slice.iter().all(|bp| {
+                let n = if bp.direct { 2 } else { 3 };
+                self.layers.targets.get(bp.layer_index).and_then(Option::as_ref).is_some()
+                    && bp.uniform_indices[..n].iter().all(|&u| u < blur_cap)
+            });
+            if !passes_ok { continue; }
             let (comp_bind, accum) = if let Some(acc_spec) = item.accum {
+                let Some(want) = checked_bucket_r8(acc_spec.used, max_dim) else { continue };
+                let batch_slice = &accum_batches[acc_spec.batches];
+                if batch_slice.iter().any(|b| b.comp_uniform_idx >= comp_cap) { continue; }
                 any_accum = true;
-                let want = bucket_r8(acc_spec.used, max_dim);
-                let (texture, view) = self.layers.drop_shadow.alloc_accum(device, layer_fmt, want);
+                let (texture, view) = self.layers.drop_shadow.alloc_accum(device, layer_fmt, want, allow_spare);
                 let pipes = self.layers.drop_shadow.pipelines.as_ref().unwrap();
                 let cache = &self.layers.drop_shadow.cache;
-                let batches = acc_spec
-                    .batches
-                    .into_iter()
-                    .map(|b| {
-                        let views = std::array::from_fn(|slot| {
-                            b.cache_indices[slot].map_or(&pipes.dummy_view, |ci| &cache[ci].view)
-                        });
-                        AccumBatch {
-                            comp_uniform_idx: b.comp_uniform_idx,
-                            comp_bind: pipes.make_composite_bind(device, views),
-                        }
-                    })
-                    .collect();
-                let comp_bind = CompositeBindRef::Multi(pipes.make_composite_bind(
-                    device,
-                    [&view, &pipes.dummy_view, &pipes.dummy_view, &pipes.dummy_view],
-                ));
-                (comp_bind, Some(DropShadowAccum { texture, view, used: acc_spec.used, batches }))
+                let batches = batch_slice.iter().map(|b| {
+                    let views = std::array::from_fn(|slot| b.cache_indices[slot].map_or(&pipes.dummy_view, |ci| &cache[ci].view));
+                    AccumBatch { comp_uniform_idx: b.comp_uniform_idx, comp_bind: pipes.make_composite_bind(device, views), cache_indices: b.cache_indices }
+                }).collect();
+                let comp_bind = CompositeBindRef::Multi {
+                    bind: pipes.make_composite_bind(device, [&view, &pipes.dummy_view, &pipes.dummy_view, &pipes.dummy_view]),
+                    cache_indices: [None; MAX_DROP_SHADOW_BLUR_SLOTS],
+                };
+                (comp_bind, Some(DropShadowAccum { texture, view, used: acc_spec.used, batches, encode_sync: Arc::new(TargetEncodeSync::default()), borrowed_read: AtomicBool::new(false) }))
             } else {
                 let comp_bind = match item.distinct_count {
                     0 => {
                         let pipes = self.layers.drop_shadow.pipelines.as_mut().unwrap();
                         if pipes.zero_blur_composite_bind.as_ref().is_none_or(|(g, _)| *g != comp_gen) {
                             let views = [&pipes.dummy_view; MAX_DROP_SHADOW_BLUR_SLOTS];
-                            pipes.zero_blur_composite_bind =
-                                Some((comp_gen, pipes.make_composite_bind(device, views)));
+                            pipes.zero_blur_composite_bind = Some((comp_gen, pipes.make_composite_bind(device, views)));
                         }
                         CompositeBindRef::Zero
                     }
                     1 => {
-                        let c_idx = item.blur_cache_indices[0].unwrap();
+                        let Some(c_idx) = item.blur_cache_indices[0] else { continue };
                         let entry = &mut self.layers.drop_shadow.cache[c_idx];
                         if entry.single_composite_bind.as_ref().is_none_or(|(g, _)| *g != comp_gen) {
                             let pipes = self.layers.drop_shadow.pipelines.as_ref().unwrap();
                             let views = [&entry.view, &pipes.dummy_view, &pipes.dummy_view, &pipes.dummy_view];
-                            entry.single_composite_bind =
-                                Some((comp_gen, pipes.make_composite_bind(device, views)));
+                            entry.single_composite_bind = Some((comp_gen, pipes.make_composite_bind(device, views)));
                         }
                         CompositeBindRef::Single(c_idx)
                     }
                     _ => {
                         let pipes = self.layers.drop_shadow.pipelines.as_ref().unwrap();
                         let cache = &self.layers.drop_shadow.cache;
-                        let views = std::array::from_fn(|slot| {
-                            item.blur_cache_indices[slot]
-                                .map_or(&pipes.dummy_view, |ci| &cache[ci].view)
-                        });
-                        CompositeBindRef::Multi(pipes.make_composite_bind(device, views))
+                        let views = std::array::from_fn(|slot| item.blur_cache_indices[slot].map_or(&pipes.dummy_view, |ci| &cache[ci].view));
+                        CompositeBindRef::Multi { bind: pipes.make_composite_bind(device, views), cache_indices: item.blur_cache_indices }
                     }
                 };
                 (comp_bind, None)
             };
-
-            let mut blur_jobs = Vec::with_capacity(item.blur_passes.len());
-            for bp in item.blur_passes {
+            let mut blur_jobs = take_pooled_blur_jobs(jobs_pool, passes_slice.len());
+            for bp in passes_slice {
                 let target_view = &self.layers.targets[bp.layer_index].as_ref().unwrap().view;
                 let pipes = self.layers.drop_shadow.pipelines.as_ref().unwrap();
                 let src_bind = pipes.make_blur_bind(device, "drop shadow src bind", target_view);
                 if !bp.direct {
                     let entry = &mut self.layers.drop_shadow.cache[bp.cache_idx];
                     if entry.out_bind.as_ref().is_none_or(|(g, _)| *g != blur_gen) {
-                        entry.out_bind = Some((
-                            blur_gen,
-                            pipes.make_blur_bind(device, "drop shadow out bind", &entry.view),
-                        ));
+                        entry.out_bind = Some((blur_gen, pipes.make_blur_bind(device, "drop shadow out bind", &entry.view)));
                     }
                 }
-                blur_jobs.push(PendingBlurJob {
-                    cache_idx: bp.cache_idx,
-                    direct: bp.direct,
-                    used: bp.used,
-                    pass_uniforms: bp.uniform_indices,
-                    src_bind,
-                });
+                blur_jobs.push(PendingBlurJob { cache_idx: bp.cache_idx, direct: bp.direct, used: bp.used, pass_uniforms: bp.uniform_indices, src_bind });
             }
-
             self.layers.drop_shadow.active.push(ActiveDropShadow {
-                layer_index: item.layer_index,
-                comp_uniform_idx: item.comp_uniform_idx,
-                comp_bind,
-                blur_jobs,
-                accum,
+                layer_index: item.layer_index, comp_uniform_idx: item.comp_uniform_idx, comp_bind, blur_jobs, accum,
             });
         }
-        if !any_accum {
-            self.layers.drop_shadow.spare_accum.clear();
-        }
-
+        if !any_accum { self.layers.drop_shadow.spare_accum.clear(); }
+        self.layers.drop_shadow.scratch = scratch;
     }
 
 }

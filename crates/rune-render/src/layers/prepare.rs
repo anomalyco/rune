@@ -90,6 +90,7 @@ impl Renderer {
             );
         } else {
             self.tick_retained_age_and_expire_spares(device);
+            self.tick_drop_shadow_idle();
             if atlas_changed || self.layers.binding_generation() != bindings_before {
                 self.refresh_layer_bindings_impl(device);
             }
