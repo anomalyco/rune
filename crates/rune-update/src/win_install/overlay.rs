@@ -1,5 +1,5 @@
 //! Authenticode-safe `RNWINSETUP_V1` PE overlay format, reader/writer, PE certificate-table
-//! stripper, and strict archive extractor (`.zip` via `miniz_oxide`, plus `.tar.zst` when
+//! stripper, and strict archive extractor (`.zip` via `rune_deflate`, plus `.tar.zst` when
 //! `feature = "tar-zst"` is enabled).
 //!
 //! Compiles cross-OS on all desktop targets so bundlers (`rune bundle --format win-setup`) and

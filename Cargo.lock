@@ -2580,9 +2580,9 @@ name = "rune-cli"
 version = "0.0.1"
 dependencies = [
  "libc",
- "miniz_oxide",
  "notify",
  "rune-core",
+ "rune-deflate",
  "rune-preview",
  "rune-update",
  "serde_json",
@@ -2603,6 +2603,7 @@ version = "0.0.1"
 dependencies = [
  "js-sys",
  "libc",
+ "rune-deflate",
  "rune-motion",
  "serde",
  "serde_json",
@@ -3135,12 +3136,12 @@ dependencies = [
  "block2",
  "getrandom",
  "libc",
- "miniz_oxide",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
  "objc2-foundation",
  "rune-core",
+ "rune-deflate",
  "rustix",
  "schannel",
  "security-framework",

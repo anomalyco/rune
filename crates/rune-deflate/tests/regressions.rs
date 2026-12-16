@@ -74,6 +74,18 @@ fn deflate_allows_many_non_consecutive_empty_blocks_and_many_stored_blocks() {
     synced.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]); // final empty block
     assert_eq!(decompress_raw(&synced).unwrap(), expected);
 
+    // Opt-in `max_total_empty_blocks` rejects the same 81 non-consecutive empty blocks.
+    let mut out = Vec::new();
+    let mut scratch = InflateScratch::new();
+    let capped_empty = InflateLimits {
+        max_total_empty_blocks: Some(64),
+        ..InflateLimits::new(expected.len())
+    };
+    assert_eq!(
+        inflate_raw_stream_with_limits(&synced, 0, &mut out, capped_empty, &mut scratch),
+        Err(DeflateError::TooManyBlocks)
+    );
+
     // 2. 4,200 one-byte stored blocks decode cleanly with default `max_blocks: None`.
     let count = 4_200usize;
     let mut many = Vec::with_capacity(count * 6);

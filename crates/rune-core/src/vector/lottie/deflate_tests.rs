@@ -86,6 +86,25 @@ fn security_empty_deflate_block_flood_and_total_image_bytes_rejected() {
         Err(DeflateError::Malformed)
     );
 
+    // 3b. Non-consecutive empty stored blocks are capped at 64 cumulative (64 ok, 65 rejected).
+    let pack_interleaved = |empties: usize| -> Vec<u8> {
+        let mut s = Vec::with_capacity(empties * 11 + 6);
+        for _ in 0..empties {
+            s.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+            s.extend_from_slice(&[0x00, 0x01, 0x00, 0xfe, 0xff, b'x']);
+        }
+        s.extend_from_slice(&[0x01, 0x01, 0x00, 0xfe, 0xff, b'y']);
+        s
+    };
+    inflated.clear();
+    assert!(inflate_raw_stream(&pack_interleaved(64), 0, &mut inflated, 1024).is_ok());
+    assert_eq!(inflated.len(), 65);
+    inflated.clear();
+    assert_eq!(
+        inflate_raw_stream(&pack_interleaved(65), 0, &mut inflated, 1024),
+        Err(DeflateError::Malformed)
+    );
+
     // 4. Empty fixed-block flood inside a .lottie ZIP archive entry (declared size 0, CRC 0)
     //    must be rejected by DotLottieArchive::open.
     let manifest = r#"{"version":"2","animations":[{"id":"a"}]}"#;

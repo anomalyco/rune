@@ -29,19 +29,24 @@ pub struct InflateLimits {
     /// Optional cap on consecutive zero-output DEFLATE blocks (default `Some(64)`).
     /// Resets to `0` whenever a block emits at least one output byte.
     pub max_consecutive_empty_blocks: Option<usize>,
+    /// Optional cap on cumulative zero-output DEFLATE blocks across the whole stream
+    /// (default `None` so sync-flushed streams with periodic empty blocks decode normally).
+    pub max_total_empty_blocks: Option<usize>,
     /// Maximum LZ77 back-reference window in bytes (default `32_768`).
     pub max_window_bytes: usize,
 }
 
 impl InflateLimits {
     /// Creates default limits capped at `max_output_bytes` with no total-block cap,
-    /// `Some(64)` consecutive empty blocks, and a `32_768`-byte sliding window.
+    /// `Some(64)` consecutive empty blocks, no cumulative empty-block cap, and a
+    /// `32_768`-byte sliding window.
     #[inline]
     pub const fn new(max_output_bytes: usize) -> Self {
         Self {
             max_output_bytes,
             max_blocks: None,
             max_consecutive_empty_blocks: Some(DEFAULT_MAX_CONSECUTIVE_EMPTY_BLOCKS),
+            max_total_empty_blocks: None,
             max_window_bytes: DEFAULT_MAX_WINDOW_BYTES,
         }
     }
@@ -102,6 +107,7 @@ pub fn inflate_raw_stream_with_limits(
     let mut bits = BitReader::new(src, start_pos);
     let mut blocks = 0usize;
     let mut empty_blocks = 0usize;
+    let mut total_empty_blocks = 0usize;
 
     loop {
         let header = bits.read_bits(3)?;
@@ -131,6 +137,12 @@ pub fn inflate_raw_stream_with_limits(
             empty_blocks = empty_blocks.saturating_add(1);
             if let Some(limit) = limits.max_consecutive_empty_blocks
                 && empty_blocks > limit
+            {
+                return Err(DeflateError::TooManyBlocks);
+            }
+            total_empty_blocks = total_empty_blocks.saturating_add(1);
+            if let Some(limit) = limits.max_total_empty_blocks
+                && total_empty_blocks > limit
             {
                 return Err(DeflateError::TooManyBlocks);
             }
