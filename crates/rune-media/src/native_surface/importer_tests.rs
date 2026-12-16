@@ -17,6 +17,9 @@ fn bgra_frame(width: u32, height: u32, bgra: [u8; 4]) -> ByteFrame {
 
 /// Samples a single `Bgra8Unorm` texture in a custom pipeline and reads back the center pixel.
 fn sample_bgra(gpu: &Gpu, texture: &rune_gpu::Texture, format: rune_gpu::TextureFormat) -> [u8; 4] {
+    // Vulkan and DX12 keep runtime WGSL compilation behind a lazy OnceLock hook; nextest runs each
+    // test in its own process, so register it before compiling inline test shaders.
+    rune_gpu::register_wgsl_compiler();
     let shader = gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("sample-bgra-test"),
         source: rune_gpu::ShaderSource::Wgsl(
@@ -377,6 +380,7 @@ pub(super) fn sample_rgba16f(gpu: &Gpu, texture: &rune_gpu::Texture) -> [f32; 4]
 
 /// Device/queue variant of [`sample_rgba16f`] for tests requesting optional `rune_gpu::Features`.
 pub(super) fn sample_rgba16f_on(device: &rune_gpu::Device, queue: &rune_gpu::Queue, texture: &rune_gpu::Texture) -> [f32; 4] {
+    rune_gpu::register_wgsl_compiler();
     let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("sample-rgba16f-test"),
         source: rune_gpu::ShaderSource::Wgsl(
