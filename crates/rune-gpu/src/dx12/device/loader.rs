@@ -330,7 +330,16 @@ pub struct CommandSignatures {
     pub dispatch: ID3D12CommandSignature,
 }
 
+const _: () = assert!(size_of::<types::DrawIndirectArgs>() == 16);
+const _: () = assert!(size_of::<types::DrawIndexedIndirectArgs>() == 20);
+const _: () = assert!(size_of::<types::DispatchIndirectArgs>() == 12);
+
 impl CommandSignatures {
+    pub(crate) const DRAW_STRIDE: u32 = size_of::<types::DrawIndirectArgs>() as u32;
+    pub(crate) const DRAW_INDEXED_STRIDE: u32 =
+        size_of::<types::DrawIndexedIndirectArgs>() as u32;
+    pub(crate) const DISPATCH_STRIDE: u32 = size_of::<types::DispatchIndirectArgs>() as u32;
+
     pub(crate) fn create(device: &ID3D12Device) -> Result<Self, Dx12Error> {
         let make = |arg_ty: D3D12_INDIRECT_ARGUMENT_TYPE, stride: u32| -> Result<ID3D12CommandSignature, Dx12Error> {
             let arg = D3D12_INDIRECT_ARGUMENT_DESC {
@@ -350,62 +359,9 @@ impl CommandSignatures {
             out.ok_or_else(|| Dx12Error::OutOfMemory("CreateCommandSignature returned null".into()))
         };
         Ok(Self {
-            draw: make(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, size_of::<types::DrawIndirectArgs>() as u32)?,
-            draw_indexed: make(
-                D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
-                size_of::<types::DrawIndexedIndirectArgs>() as u32,
-            )?,
-            dispatch: make(
-                D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
-                size_of::<types::DispatchIndirectArgs>() as u32,
-            )?,
-        })
-    }
-
-    /// Builds indirect command signatures that also write 3-dword `SpecialConstants` at
-    /// `special_constants_root` before executing draw/dispatch.
-    pub(crate) fn create_with_special_constants(
-        device: &ID3D12Device,
-        root_sig: &ID3D12RootSignature,
-        special_constants_root: u32,
-    ) -> Result<Self, Dx12Error> {
-        let const_arg = D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
-            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
-                    RootParameterIndex: special_constants_root,
-                    DestOffsetIn32BitValues: 0,
-                    Num32BitValuesToSet: 3,
-                },
-            },
-        };
-        let make = |arg_ty: D3D12_INDIRECT_ARGUMENT_TYPE, args_size: usize| -> Result<ID3D12CommandSignature, Dx12Error> {
-            let args = [
-                const_arg,
-                D3D12_INDIRECT_ARGUMENT_DESC { Type: arg_ty, ..Default::default() },
-            ];
-            let desc = D3D12_COMMAND_SIGNATURE_DESC {
-                ByteStride: (12 + args_size) as u32,
-                NumArgumentDescs: args.len() as u32,
-                pArgumentDescs: args.as_ptr(),
-                NodeMask: 0,
-            };
-            let mut out: Option<ID3D12CommandSignature> = None;
-            // SAFETY: valid indirect command signature with root constants bound to `root_sig`.
-            unsafe { device.CreateCommandSignature(&desc, root_sig, &mut out) }
-                .map_err(|e| Dx12Error::from_win("CreateCommandSignature(special)", &e))?;
-            out.ok_or_else(|| Dx12Error::OutOfMemory("CreateCommandSignature returned null".into()))
-        };
-        Ok(Self {
-            draw: make(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, size_of::<types::DrawIndirectArgs>())?,
-            draw_indexed: make(
-                D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
-                size_of::<types::DrawIndexedIndirectArgs>(),
-            )?,
-            dispatch: make(
-                D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
-                size_of::<types::DispatchIndirectArgs>(),
-            )?,
+            draw: make(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, Self::DRAW_STRIDE)?,
+            draw_indexed: make(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, Self::DRAW_INDEXED_STRIDE)?,
+            dispatch: make(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, Self::DISPATCH_STRIDE)?,
         })
     }
 }
