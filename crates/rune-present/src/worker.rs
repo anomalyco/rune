@@ -65,14 +65,12 @@ pub(super) fn run_worker(
                 match (pacing, engine.next_wake()) {
                     (ThreadedPacing::DisplayClock { epoch }, Some((attempt, due_s))) => {
                         let cur_s = now().saturating_duration_since(epoch).as_secs_f64();
-                        if cur_s + 1e-6 >= due_s {
+                        if !due_s.is_finite() || cur_s + 1e-6 >= due_s {
                             break (false, Some((attempt, cur_s)));
                         }
-                        let wait_s = (due_s - cur_s).clamp(0.0, 1.0);
-                        let (next_guard, _) = match inbox
-                            .wake
-                            .wait_timeout(guard, Duration::from_secs_f64(wait_s))
-                        {
+                        let wait = Duration::try_from_secs_f64((due_s - cur_s).clamp(0.0, 1.0))
+                            .unwrap_or(Duration::ZERO);
+                        let (next_guard, _) = match inbox.wake.wait_timeout(guard, wait) {
                             Ok(pair) => pair,
                             Err(poisoned) => poisoned.into_inner(),
                         };
@@ -177,7 +175,7 @@ pub(super) fn run_worker(
             // Check due ticks after draining burst commands so steady message streams never starve
             // display-paced presentation.
             let cur_s = now().saturating_duration_since(epoch).as_secs_f64();
-            if cur_s + 1e-6 >= due_s
+            if (!due_s.is_finite() || cur_s + 1e-6 >= due_s)
                 && let Some(frame) = engine.tick(attempt, cur_s)
             {
                 emitted_frames.push(frame);

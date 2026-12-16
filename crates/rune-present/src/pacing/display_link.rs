@@ -69,6 +69,11 @@ pub struct DisplayLinkCore {
 
 impl DisplayLinkCore {
     pub fn new(period: Duration) -> Self {
+        let period = if period.is_zero() {
+            LOW_POWER_FRAME
+        } else {
+            period
+        };
         Self {
             state: LinkState::Stopped,
             last_present: None,
@@ -209,7 +214,7 @@ impl DisplayLinkCore {
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub fn note_precise_scroll(&mut self, at: Instant, active: bool) {
         self.precise_scroll_until = if active {
-            Some(at + PRECISE_SCROLL_WINDOW)
+            at.checked_add(PRECISE_SCROLL_WINDOW)
         } else {
             None
         };
@@ -498,7 +503,7 @@ impl DisplayLinkCore {
     }
 
     pub fn tick_after(&self, now: Instant) -> Instant {
-        now + self.frame_period_at(now)
+        now.checked_add(self.frame_period_at(now)).unwrap_or(now)
     }
 
     pub fn presented(&mut self, at: Instant) {

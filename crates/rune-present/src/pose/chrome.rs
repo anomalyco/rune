@@ -306,11 +306,48 @@ impl ArmedScrollChrome {
     /// offset (`ScrollPos.offset[1]`), preserving exact sub-quantum arm offsets when unmoved.
     #[inline]
     pub fn logical_scroll_y_for_sample(&self, sample_scroll_y: f32) -> f32 {
-        if (sample_scroll_y - self.arm_base_scroll_y).abs() <= 1e-4 {
+        if self.arm_base_scroll_y.is_finite()
+            && self.arm_logical_scroll_y.is_finite()
+            && (sample_scroll_y - self.arm_base_scroll_y).abs() <= 1e-4
+        {
             self.arm_logical_scroll_y
         } else {
             sample_scroll_y
         }
+    }
+
+    #[inline]
+    fn spec_is_finite(&self) -> bool {
+        let sp = &self.spec;
+        sp.viewport_size[0].is_finite()
+            && sp.viewport_size[0] >= 0.0
+            && sp.viewport_size[1].is_finite()
+            && sp.viewport_size[1] >= 0.0
+            && sp.device_pixels.is_finite()
+            && sp.device_pixels >= 0.0
+            && [
+                sp.max_scroll[0],
+                sp.max_scroll[1],
+                sp.strip_width,
+                sp.thumb_width,
+                sp.widest_width,
+                sp.edge_gap,
+                sp.top_offset,
+                sp.end_offset,
+                sp.inset,
+                sp.min_thumb,
+                sp.clear_border,
+                self.pinh_dxy[0],
+                self.pinh_dxy[1],
+                self.pinh_rigid[0],
+                self.pinh_rigid[1],
+                self.hit_clip_pt[0],
+                self.hit_clip_pt[1],
+                self.hit_clip_pt[2],
+                self.hit_clip_pt[3],
+            ]
+            .into_iter()
+            .all(f32::is_finite)
     }
 
     /// Maps [`Self::base_thumb_slot`] (in `PresentBridge::base_instances`) into the concatenated
@@ -334,6 +371,7 @@ impl ArmedScrollChrome {
             || self.dpi_scale <= 0.0
             || !self.outer_origin[0].is_finite()
             || !self.outer_origin[1].is_finite()
+            || !self.spec_is_finite()
         {
             return None;
         }
@@ -413,6 +451,7 @@ impl ArmedScrollChrome {
         let thumb_instance = if let Some(mut inst) = self.thumb_template {
             if inst.kind() != Some(Kind::Rect)
                 || inst.fade != [0; 4]
+                || !thumb_inst_rect_px.into_iter().all(f32::is_finite)
                 || !(thumb_inst_rect_px[2] > 0.0 && thumb_inst_rect_px[3] > 0.0)
             {
                 return None;
@@ -422,6 +461,22 @@ impl ArmedScrollChrome {
         } else {
             None
         };
+
+        if [
+            track_local_rect,
+            slot_local_rect,
+            thumb_local_rect,
+            slot_drawn_xywh_pt,
+            thumb_drawn_xywh_pt,
+            press_drawn_xywh_pt,
+            press_hit_rect_pt,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_finite())
+        {
+            return None;
+        }
 
         Some(EvaluatedScrollChrome {
             logical_scroll_y: clamped_y,

@@ -215,12 +215,25 @@ impl VirtualWindowCertificate {
                 && clamped + self.list_viewport_pt > self.mounted_end_start_pt)
     }
 
+    #[inline]
+    fn has_valid_offsets(&self) -> bool {
+        self.scroll_max_y_pt.is_finite()
+            && self.scroll_max_y_pt >= 0.0
+            && self.max_list_offset_pt.is_finite()
+            && self.max_list_offset_pt >= 0.0
+            && self.list_viewport_pt.is_finite()
+            && self.list_viewport_pt > 0.0
+    }
+
     /// `O(1)` check that `VirtualList::visible_range(list_offset, false)` stays identical to the
     /// range last reported to `El::on_visible_rows` when `has_visible_rows_observer` is true.
     #[inline]
     pub fn preserves_visible_range_at(&self, list_offset: f64) -> bool {
         if !self.has_visible_rows_observer {
             return true;
+        }
+        if !list_offset.is_finite() || !self.has_valid_offsets() {
+            return false;
         }
         let clamped = list_offset.clamp(0.0, self.max_list_offset_pt);
         let bottom = clamped + self.list_viewport_pt;
@@ -312,12 +325,9 @@ impl VirtualWindowCertificate {
             || self.mounted_start >= self.mounted_end
             || self.mounted_end > self.total_rows
             || self.mounted_row_bounds.len() != mounted_len
-            || !self.list_viewport_pt.is_finite()
-            || self.list_viewport_pt <= 0.0
+            || !self.has_valid_offsets()
             || !self.list_top_pt.is_finite()
             || self.list_top_pt < 0.0
-            || !self.scroll_max_y_pt.is_finite()
-            || self.scroll_max_y_pt < 0.0
             || offset_pt < -SCROLL_STOP_EPS_PT
             || offset_pt > self.scroll_max_y_pt + SCROLL_STOP_EPS_PT
             || offset_pt >= POSE_VIRTUAL_REBASE_LIMIT_PT
@@ -354,7 +364,10 @@ impl VirtualWindowCertificate {
     /// rebuilding the retained layer.
     #[inline]
     pub fn can_slide_visible_range_at(&self, offset_pt: f64) -> bool {
-        if !self.has_visible_rows_observer || !offset_pt.is_finite() {
+        if !self.has_visible_rows_observer
+            || !offset_pt.is_finite()
+            || !self.has_valid_offsets()
+        {
             return false;
         }
         let sy = offset_pt.clamp(0.0, self.scroll_max_y_pt);
@@ -399,6 +412,7 @@ impl VirtualWindowCertificate {
     ) -> bool {
         let mounted_len = self.mounted_end.saturating_sub(self.mounted_start);
         if !self.has_visible_rows_observer
+            || !self.has_valid_offsets()
             || self.mounted_row_bounds.len() != mounted_len
             || first_vis < self.mounted_start
             || end_vis < first_vis
@@ -502,12 +516,9 @@ impl VirtualWindowCertificate {
             || self.total_rows == 0
             || self.mounted_start >= self.mounted_end
             || self.mounted_end > self.total_rows
-            || !self.list_viewport_pt.is_finite()
-            || self.list_viewport_pt <= 0.0
+            || !self.has_valid_offsets()
             || !self.list_top_pt.is_finite()
             || self.list_top_pt < 0.0
-            || !self.scroll_max_y_pt.is_finite()
-            || self.scroll_max_y_pt < 0.0
         {
             return false;
         }
