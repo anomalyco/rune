@@ -110,6 +110,7 @@ impl RuntimeCore {
     /// glyphs pack cleanly onto page 0 without allocating flat CPU page shadows.
     fn purge_stale_scale_masks(&mut self) {
         self.paint.fast.invalidate_idle();
+        self.paint.text_rows.clear();
         self.paint.text_quads.clear();
         self.paint.gradient_glyphs.clear();
         if self.text.has_masks() {

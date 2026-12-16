@@ -1,0 +1,254 @@
+//! Affinity-aware visual-line, caret, hit-test, and range-box queries for fixed-pitch
+//! wrapped/tab waiting records (`!p.shaped && p.is_fixed_wrap()`).
+
+#![forbid(unsafe_code)]
+
+use std::ops::ControlFlow;
+
+use super::super::lazy::{FixedWrapCfg, Lazy};
+use super::super::{Affinity, Alignment, Paragraph, ParagraphLayout, Piece};
+use super::waiting::{WaitingLine, make_waiting_line, waiting_base_y};
+
+fn for_each_line_inner<R>(
+    pl: &ParagraphLayout,
+    p: &Piece<'_>,
+    lazy: &Lazy,
+    cfg: FixedWrapCfg,
+    mut f: impl FnMut(WaitingLine, &[u8]) -> ControlFlow<R>,
+) -> ControlFlow<R> {
+    let len = lazy.content.len();
+    let run_start = p.start.min(len);
+    let run_end = p.end.min(len).max(run_start);
+    let slice = lazy.content.slice(run_start..run_end);
+    let bytes = slice.as_bytes();
+    let ascii = &lazy.ascii;
+    let h = ascii.height;
+    let mut y_f64 = waiting_base_y(pl, p);
+    let h_f64 = f64::from(h);
+    let mut at = 0usize;
+    let mut vis_idx = 0usize;
+    for raw in bytes.split(|&c| c == b'\n') {
+        let raw_len = raw.len();
+        let line_bytes = if at + raw_len < bytes.len() {
+            raw.strip_suffix(b"\r").unwrap_or(raw)
+        } else {
+            raw
+        };
+        let src_doc_start = run_start + at;
+        let has_tab = line_bytes.contains(&b'\t');
+        cfg.for_each_visual_line(ascii, line_bytes, has_tab, |vl| {
+            let y = y_f64.round() as f32;
+            let mut wl = make_waiting_line(
+                vis_idx,
+                src_doc_start + vl.start,
+                src_doc_start + vl.end,
+                y,
+                h,
+                ascii,
+                true,
+            );
+            wl.soft_wrap_end = vl.soft_wrap_end;
+            wl.start_col = vl.start_col;
+            wl.line_adv = vl.advance;
+            wl.hanging = vl.hanging;
+            vis_idx += 1;
+            y_f64 += h_f64;
+            f(wl, &line_bytes[vl.start..vl.end])
+        })?;
+        at += raw_len + 1;
+    }
+    ControlFlow::Continue(())
+}
+
+#[inline]
+fn line_x_offset(pl: &ParagraphLayout, p: &Piece<'_>, cfg: FixedWrapCfg, wl: WaitingLine) -> f32 {
+    let line_width = (cfg.max_width - p.pad[0] - p.pad[1]).max(0.0);
+    let free_space = line_width - wl.line_adv + wl.hanging;
+    let offset = if free_space <= 0.0 {
+        0.0
+    } else {
+        match pl.align {
+            Alignment::Left | Alignment::Start | Alignment::Justify => 0.0,
+            Alignment::Right | Alignment::End => free_space,
+            Alignment::Center => free_space * 0.5,
+        }
+    };
+    p.x + p.pad[0] + offset
+}
+
+pub(super) fn line_at(
+    pl: &ParagraphLayout,
+    p: &Piece<'_>,
+    at: usize,
+    side: Affinity,
+) -> Option<WaitingLine> {
+    let lazy = pl.lazy.as_deref()?;
+    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
+    let total = (pl.paragraphs[p.index].lines as usize).max(1);
+    let len = lazy.content.len();
+    let run_start = p.start.min(len);
+    let run_end = p.end.min(len).max(run_start);
+    let mut target = at.clamp(run_start, run_end);
+    if target > run_start && target < run_end {
+        let pair = lazy.content.slice(target - 1..target + 1);
+        if pair.as_bytes() == b"\r\n" {
+            target += 1;
+        }
+    }
+    let mut last: Option<WaitingLine> = None;
+    match for_each_line_inner(pl, p, lazy, cfg, |wl, _| {
+        last = Some(wl);
+        if target < wl.end {
+            return ControlFlow::Break(wl);
+        }
+        if target == wl.end
+            && (wl.line + 1 >= total || !wl.soft_wrap_end || side == Affinity::Upstream)
+        {
+            return ControlFlow::Break(wl);
+        }
+        ControlFlow::Continue(())
+    }) {
+        ControlFlow::Break(wl) => Some(wl),
+        ControlFlow::Continue(()) => last,
+    }
+}
+
+pub(super) fn line_nth(
+    pl: &ParagraphLayout,
+    p: &Piece<'_>,
+    target: usize,
+) -> Option<WaitingLine> {
+    let lazy = pl.lazy.as_deref()?;
+    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
+    let max_line = (pl.paragraphs[p.index].lines as usize).saturating_sub(1);
+    let want = target.min(max_line);
+    let mut last: Option<WaitingLine> = None;
+    match for_each_line_inner(pl, p, lazy, cfg, |wl, _| {
+        last = Some(wl);
+        if wl.line == want {
+            ControlFlow::Break(wl)
+        } else {
+            ControlFlow::Continue(())
+        }
+    }) {
+        ControlFlow::Break(wl) => Some(wl),
+        ControlFlow::Continue(()) => last,
+    }
+}
+
+pub(super) fn line_x_at(
+    pl: &ParagraphLayout,
+    p: &Piece<'_>,
+    wl: WaitingLine,
+    at: usize,
+) -> Option<f32> {
+    let lazy = pl.lazy.as_deref()?;
+    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
+    let x0 = line_x_offset(pl, p, cfg, wl);
+    let slice = lazy.content.slice(wl.start..wl.end);
+    let rel = at.clamp(wl.start, wl.end) - wl.start;
+    let mut cx = x0;
+    let mut col = wl.start_col;
+    for &b in &slice.as_bytes()[..rel] {
+        cx += cfg.byte_advance(&lazy.ascii, b, &mut col);
+    }
+    Some(cx)
+}
+
+pub(super) fn hit_on_line(
+    pl: &ParagraphLayout,
+    p: &Piece<'_>,
+    wl: WaitingLine,
+    x: f32,
+) -> Option<(usize, Affinity, Option<usize>)> {
+    let lazy = pl.lazy.as_deref()?;
+    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
+    let x0 = line_x_offset(pl, p, cfg, wl);
+    let slice = lazy.content.slice(wl.start..wl.end);
+    let bytes = slice.as_bytes();
+    if bytes.is_empty() || x <= x0 {
+        return Some((wl.start, Affinity::Downstream, None));
+    }
+    let mut cx = x0;
+    let mut col = wl.start_col;
+    for (i, &b) in bytes.iter().enumerate() {
+        let adv = cfg.byte_advance(&lazy.ascii, b, &mut col);
+        if x <= cx + adv {
+            return Some(if x - cx <= adv * 0.5 {
+                (wl.start + i, Affinity::Downstream, None)
+            } else {
+                (wl.start + i + 1, Affinity::Upstream, Some(wl.start + i))
+            });
+        }
+        cx += adv;
+    }
+    Some((wl.end, Affinity::Upstream, wl.end.checked_sub(1)))
+}
+
+pub(super) fn for_each_line(
+    pl: &ParagraphLayout,
+    p: &Piece<'_>,
+    mut f: impl FnMut(WaitingLine, &[u8]),
+) {
+    let Some(lazy) = pl.lazy.as_deref() else { return };
+    let Some(cfg) = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align) else { return };
+    if let ControlFlow::Break(()) = for_each_line_inner(pl, p, lazy, cfg, |wl, bytes| {
+        f(wl, bytes);
+        ControlFlow::Continue(())
+    }) {}
+}
+
+pub(super) fn range_x(
+    pl: &ParagraphLayout,
+    p: &Piece<'_>,
+    wl: WaitingLine,
+    sa: usize,
+    sb: usize,
+    line_bytes: &[u8],
+) -> Option<(f32, f32, f32)> {
+    let lazy = pl.lazy.as_deref()?;
+    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
+    let x0 = line_x_offset(pl, p, cfg, wl);
+    let ra = sa.saturating_sub(wl.start).min(line_bytes.len());
+    let rb = sb.saturating_sub(wl.start).min(line_bytes.len());
+    let mut cx = x0;
+    let mut col = wl.start_col;
+    let mut xa = x0;
+    for (i, &b) in line_bytes[..rb].iter().enumerate() {
+        if i == ra {
+            xa = cx;
+        }
+        cx += cfg.byte_advance(&lazy.ascii, b, &mut col);
+    }
+    if ra == rb {
+        xa = cx;
+    }
+    Some((x0, xa, cx))
+}
+
+impl ParagraphLayout {
+    /// Streams visual lines of a fixed-pitch wrapped/tab waiting piece for accessibility,
+    /// returning `true` when `p` was a fixed-wrap waiting piece.
+    ///
+    /// Callback receives `(start, end, y, soft_wrap_end, start_col, tab_columns, mono_style, scale)`.
+    #[doc(hidden)]
+    pub fn for_each_waiting_a11y_line(
+        &self,
+        p: &Piece<'_>,
+        mut f: impl FnMut(usize, usize, f32, bool, u32, u8, bool, f32) -> bool,
+    ) -> bool {
+        if p.shaped || !self.paragraphs.get(p.index).is_some_and(Paragraph::is_fixed_wrap) {
+            return false;
+        }
+        let Some(lazy) = self.lazy.as_deref() else { return false };
+        let Some(cfg) = FixedWrapCfg::from_lazy(lazy, self.max_width, self.align) else { return false };
+        if let ControlFlow::Break(()) = for_each_line_inner(self, p, lazy, cfg, |wl, _| {
+            if f(wl.start, wl.end, wl.y, wl.soft_wrap_end, wl.start_col, cfg.tab_columns, cfg.mono_style, cfg.scale) {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }) {}
+        true
+    }
+}

@@ -358,6 +358,7 @@ impl RuntimeCore {
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
         self.tree.rest(drop_spare, Some(&self.commit.memo));
+        self.evict_offscreen_text(text_fill::TRIM_EVICT_VIEWPORTS, std::time::Duration::MAX);
         self.text.trim_unused();
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
@@ -476,6 +477,7 @@ impl RuntimeCore {
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         self.defer_idle_eager_scroll_overscan();
+        self.evict_offscreen_text(text_fill::REST_EVICT_VIEWPORTS, std::time::Duration::MAX);
         if self.text.rest_held_only() {
             self.paint.keep.cycles.bump_paint();
             self.paint.keep.invalidate();

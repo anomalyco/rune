@@ -12,7 +12,7 @@ pub(in crate::paragraphs) const MAX_SHIFT_SPANS: usize = 64;
 /// Coordinate ceiling (`2^22`) below which `f32` ULP is at most `0.25`, keeping `q.y + q.height`
 /// monotonic across paragraphs with `height >= 1.0` so `partition_point` cannot skip a waiting
 /// record.
-const SAFE_F32_MONO_LIMIT: f32 = 4_194_304.0;
+pub(in crate::paragraphs) const SAFE_F32_MONO_LIMIT: f32 = 4_194_304.0;
 
 /// Additive coordinate shift applied to a paragraph's raw byte offsets, `y`, and `line_offset`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

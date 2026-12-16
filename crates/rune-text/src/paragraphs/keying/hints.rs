@@ -249,6 +249,23 @@ pub(crate) struct Keyed {
     /// Exact `(shaped_bytes, shaped_count)` for O(1) settled/lazy `cache_cost` transitions.
     pub(in crate::paragraphs) cost_shaped: std::cell::Cell<Option<(usize, usize)>>,
     pub(crate) tracked_bytes: std::cell::Cell<u32>,
+    pub(in crate::paragraphs) cache_key: u64,
+    pub(in crate::paragraphs) lazy_meta: Option<Rc<LazyMeta>>,
+    pub(in crate::paragraphs) evict_state: std::cell::Cell<Option<((u64, u32, u32, u64, u32), usize)>>,
+}
+
+/// Immutable style and wrap configuration retained on `Keyed` for deferrable inputs so
+/// off-screen eviction can re-attach `Rc<Lazy>` after a layout has been fully settled.
+#[derive(Clone)]
+pub(in crate::paragraphs) struct LazyMeta {
+    pub(in crate::paragraphs) style: crate::TextStyle,
+    pub(in crate::paragraphs) forced: Option<Flow>,
+    pub(in crate::paragraphs) element_features: Box<[([u8; 4], u16)]>,
+    pub(in crate::paragraphs) mono_tab_columns: std::num::NonZeroU8,
+    pub(in crate::paragraphs) wrap_anywhere: bool,
+    pub(in crate::paragraphs) byte_order: bool,
+    pub(in crate::paragraphs) by_line: bool,
+    pub(in crate::paragraphs) allow_fixed_wrap: bool,
 }
 
 impl Keyed {
@@ -317,7 +334,47 @@ impl Keyed {
             cost_units: std::cell::Cell::new(0),
             cost_shaped: std::cell::Cell::new(None),
             tracked_bytes: std::cell::Cell::new(0),
+            cache_key: 0,
+            lazy_meta: None,
+            evict_state: std::cell::Cell::new(None),
         }
+    }
+
+    /// Attaches cache key and reusable immutable style metadata so off-screen eviction can
+    /// re-attach `Rc<Lazy>` even after all paragraphs have been shaped.
+    pub(in crate::paragraphs) fn set_evict_meta(
+        &mut self,
+        prev_meta: Option<&Rc<LazyMeta>>,
+        cache_key: u64,
+        spec: &crate::TextInput<'_>,
+        forced: Option<Flow>,
+        allow_fixed_wrap: bool,
+    ) {
+        self.cache_key = cache_key;
+        self.lazy_meta = prev_meta
+            .filter(|m| {
+                m.style == spec.style
+                    && m.forced == forced
+                    && m.by_line == spec.by_line
+                    && m.allow_fixed_wrap == allow_fixed_wrap
+                    && m.wrap_anywhere == spec.wrap_anywhere
+                    && m.mono_tab_columns == spec.mono_tab_columns
+                    && m.byte_order == spec.is_byte_order()
+                    && &*m.element_features == spec.element_features
+            })
+            .cloned()
+            .or_else(|| {
+                Some(Rc::new(LazyMeta {
+                    style: spec.style,
+                    forced,
+                    element_features: Box::from(spec.element_features),
+                    mono_tab_columns: spec.mono_tab_columns,
+                    wrap_anywhere: spec.wrap_anywhere,
+                    byte_order: spec.is_byte_order(),
+                    by_line: spec.by_line,
+                    allow_fixed_wrap,
+                }))
+            });
     }
 
     /// Selects the best unchanged layout snapshot matching `whole` for sharing `Rc<str>` /

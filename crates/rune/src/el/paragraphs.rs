@@ -25,6 +25,24 @@ impl El {
         self
     }
 
+    /// Overrides viewport-bounded background shaping and off-screen paragraph eviction for a
+    /// clipped multi-line [`text_input`].
+    ///
+    /// Defaults to `None`, which automatically enables viewport-bounded shaping (one viewport
+    /// margin) and continuous off-screen eviction once the displayed text reaches 64 KiB, keeping
+    /// the caret, all selections, active IME composition, and text highlights pinned. Pass `true`
+    /// to enable it on smaller inputs, or `false` to drain and retain the entire document.
+    pub fn viewport_text_fill(mut self, enabled: impl Into<Option<bool>>) -> El {
+        if let Some(inp) = self
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.input.as_deref_mut())
+        {
+            inp.viewport_text_fill = enabled.into();
+        }
+        self
+    }
+
     /// Lays each paragraph of this text (a line a newline ends) out in the direction of its own
     /// first strong character, as CSS's `unicode-bidi: plaintext` does: right to left when that's
     /// Arabic or Hebrew, else left to right, left to right too when it has none, whatever

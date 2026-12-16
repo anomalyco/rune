@@ -29,6 +29,8 @@ mod fallback_retain;
 mod fallback_retain_tests;
 #[cfg(test)]
 mod fill_reuse_tests;
+#[cfg(test)]
+mod fixed_wrap_evict_tests;
 mod flow;
 pub(crate) mod keying;
 mod layout;

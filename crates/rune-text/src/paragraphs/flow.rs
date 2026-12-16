@@ -4,6 +4,7 @@ use super::*;
 
 mod geometry;
 pub(super) mod waiting;
+mod waiting_wrap;
 
 impl<'a> TextFlow<'a> {
     /// Whether this flow lays text out across multiple side-by-side columns.
@@ -210,7 +211,7 @@ impl<'a> TextFlow<'a> {
             return BoundingBox::new(x as f32, p.y, x as f32 + size, p.y + p.height);
         }
         if let TextFlow::Paragraphs(pl) = self && !p.shaped
-            && let Some(bb) = waiting::caret(pl, &p, at, size)
+            && let Some(bb) = waiting::caret(pl, &p, at, side, size)
         {
             return bb;
         }
@@ -241,7 +242,7 @@ impl<'a> TextFlow<'a> {
             return (p.y, p.y + p.height);
         }
         if let TextFlow::Paragraphs(pl) = self && !p.shaped
-            && let Some(wl) = waiting::line_at(pl, &p, at)
+            && let Some(wl) = waiting::line_at(pl, &p, at, side)
         {
             return (wl.box_top, wl.box_bottom);
         }
@@ -299,7 +300,7 @@ impl<'a> TextFlow<'a> {
         let p = self.piece_at(at);
         if p.is_blank() { return p.start; }
         if let TextFlow::Paragraphs(pl) = self && !p.shaped
-            && let Some(wl) = waiting::line_at(pl, &p, at)
+            && let Some(wl) = waiting::line_at(pl, &p, at, crate::Affinity::Downstream)
         {
             return if end { wl.end } else { wl.start };
         }
@@ -313,9 +314,10 @@ impl<'a> TextFlow<'a> {
         let p = self.piece_at(at);
         if p.is_blank() { return (p.start, crate::Affinity::Downstream); }
         if let TextFlow::Paragraphs(pl) = self && !p.shaped
-            && let Some(wl) = waiting::line_at(pl, &p, at)
+            && let Some(wl) = waiting::line_at(pl, &p, at, side)
         {
-            return (if end { wl.end } else { wl.start }, crate::Affinity::Downstream);
+            let aff = if end && wl.soft_wrap_end { crate::Affinity::Upstream } else { crate::Affinity::Downstream };
+            return (if end { wl.end } else { wl.start }, aff);
         }
         let (byte, aff) = cursor::line_edge_with_affinity(p.layout, p.shaped(at), side, end);
         (p.content(byte), aff)
@@ -387,7 +389,7 @@ impl<'a> TextFlow<'a> {
         let (x, line) = if p.is_blank() {
             (self.blank_start(&p, 0.0), 0)
         } else if !p.shaped {
-            waiting::line_and_x(pl, &p, at).map_or((self.blank_start(&p, 0.0), 0), |(li, x)| (x, li))
+            waiting::line_and_x(pl, &p, at, side).map_or((self.blank_start(&p, 0.0), 0), |(li, x)| (x, li))
         } else if p.layout.is_empty() {
             (self.blank_start(&p, 0.0), 0)
         } else {
@@ -531,7 +533,7 @@ fn para_local_line(
         return 0;
     }
     if !p.shaped {
-        return waiting::line_at(pl, p, at).map_or(0, |wl| wl.line);
+        return waiting::line_at(pl, p, at, side).map_or(0, |wl| wl.line);
     }
     if p.layout.is_empty() {
         return 0;

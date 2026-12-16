@@ -164,6 +164,7 @@ pub(super) fn diff_input(
         || ia.concealed_override != ib.concealed_override
         || ia.replacements_override != ib.replacements_override
         || ia.byte_order_override != ib.byte_order_override
+        || ia.viewport_text_fill != ib.viewport_text_fill
         || ia.decorations != ib.decorations
         || ia.decoration_strikes != ib.decoration_strikes
         || ia.decoration_double_strikes != ib.decoration_double_strikes
