@@ -6,7 +6,7 @@ use crate::runtime::paint::build::pose;
 use crate::runtime::paint::retained::keep::prev_paint_slices;
 use crate::runtime::rect::intersect;
 
-mod offscreen;
+pub(super) mod offscreen;
 mod outline;
 mod slack_text;
 #[cfg(test)]

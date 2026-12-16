@@ -3,7 +3,9 @@
 
 use std::borrow::Cow;
 
+use super::layout_shift::offscreen::take_deferred_cull_skip_ranges;
 use super::layout_shift_tests::{assert_triple_parity, make_triple, rgb, step_triple};
+use crate::present::{RetainedLayerId, RetainedLayerSpec};
 use crate::render::KIND_RECT;
 use crate::{Color, Cx, El, GrowthSpec, ScrollSpec, Spring, TextStyle, col, el, row, text};
 
@@ -183,6 +185,40 @@ fn first_deferred_run<S: 'static>(rt: &crate::Runtime<S>) -> (usize, usize, usiz
     panic!("expected an unpinned deferred offscreen run");
 }
 
+/// Static sibling retained layer that sets `TreeState::has_retained_layer`, keeping
+/// `keep_copy_siblings` and `copy_shifted_or_siblings` from absorbing the deferred offscreen run
+/// before `try_skip_deferred_cull_run` executes.
+fn retained_coalesce_barrier(id: u64) -> El {
+    el().key("ret-barrier")
+        .absolute(0.0, 230.0)
+        .size(1.0, 1.0)
+        .fill(rgb(0.04, 0.05, 0.07))
+        .retained_layer(RetainedLayerSpec::new(RetainedLayerId(id)))
+}
+
+fn step_triple_with_skips<S: 'static>(
+    rts: &mut [crate::Runtime<S>; 3],
+    dt: f64,
+) -> Vec<(usize, usize)> {
+    rts[0].frame(dt);
+    let _ = take_deferred_cull_skip_ranges();
+    rts[1].frame(dt);
+    let skips = take_deferred_cull_skip_ranges();
+    rts[2].paint.keep.off_once = true;
+    rts[2].frame(dt);
+    skips
+}
+
+fn assert_no_debug_skips(skips: &[(usize, usize)], label: &str) {
+    #[cfg(debug_assertions)]
+    assert!(
+        skips.is_empty(),
+        "{label}: verify pass must not bulk-skip via deferred cull, got {skips:?}",
+    );
+    #[cfg(not(debug_assertions))]
+    let _ = (skips, label);
+}
+
 fn assert_deferred_inh_parity<S: 'static>(
     copied: &crate::Runtime<S>,
     fresh: &crate::Runtime<S>,
@@ -270,19 +306,28 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
                 _ => base.child(el().key(format!("child-{i}")).size(40.0, 12.0).fill(Color::WHITE)),
             }
         });
-        col().w_full().h_full().fill(rgb(0.04, 0.05, 0.07)).child(
-            col()
-                .key("vp")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .children(rows),
-        )
+        row()
+            .w_full()
+            .h_full()
+            .fill(rgb(0.04, 0.05, 0.07))
+            .child(el().grow(1.0).min_w(16.0).h_full())
+            .child(
+                col()
+                    .key("vp")
+                    .w(640.0)
+                    .h_full()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children(rows),
+            )
+            .child(retained_coalesce_barrier(8523))
     }
 
-    let mut rts = make_triple((), view, (640.0, 240.0), 1.0, false);
+    let mut rts = make_triple((), view, (656.0, 240.0), 1.0, false);
+    assert!(rts[1].tree.has_retained_layer, "barrier sibling must disable sibling coalescing");
+    rts[1].set_paint_keep_strict(true);
     let (list_idx, run_start, run_end) = first_deferred_run(&rts[1]);
+    assert_eq!(rts[1].paint.drawn[list_idx][0].to_bits(), 16.0_f32.to_bits(), "vp should start at x=16");
     let r71 = node_by_key(&rts[1], "row-71");
     let c71 = node_by_key(&rts[1], "child-71");
     let c72 = node_by_key(&rts[1], "child-72");
@@ -297,33 +342,136 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
         );
     }
 
-    let mut max_unshifted = 0usize;
-    for (step, pos) in [(1, (20.0, 17.0)), (2, (20.0, 17.0)), (3, (500.0, 17.0)), (4, (500.0, 17.0))] {
-        for r in &mut rts {
-            r.pointer_move(pos.0, pos.1);
-        }
-        step_triple(&mut rts, 1.0 / 60.0);
-        let label = format!("deferred-inh-preserve step={step}");
-        assert_triple_parity(&rts, &label);
-        assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), &label);
-        let parent_clip = rts[1].paint.inh_clips_of(&rts[1].paint.inh_scratch[list_idx]);
-        let clip71 = rts[1].paint.inh_clips_of(&rts[1].paint.inh_scratch[c71]);
+    let assert_row_inhs = |rt: &crate::Runtime<()>, label: &str| {
+        let parent_clip = rt.paint.inh_clips_of(&rt.paint.inh_scratch[list_idx]);
+        let clip71 = rt.paint.inh_clips_of(&rt.paint.inh_scratch[c71]);
         assert!(clip71.0[2] < parent_clip.0[2], "{label}: clipped row child lost inner clip");
-        assert_eq!(rts[1].paint.inh_scratch[c72].opacity.to_bits(), 0.5_f32.to_bits(), "{label}: dimmed leaf lost opacity");
-        assert!(rts[1].paint.inh_cold_of(&rts[1].paint.inh_scratch[c73]).group_hidden, "{label}: hover-group child lost group_hidden");
-        assert_eq!(rts[1].paint.inh_scratch[c74].opacity.to_bits(), 0.0_f32.to_bits(), "{label}: zero-opacity child lost opacity");
-        max_unshifted = max_unshifted.max(rts[1].paint.keep.unshifted_kept);
+        assert_eq!(rt.paint.inh_scratch[c72].opacity.to_bits(), 0.5_f32.to_bits(), "{label}: dimmed leaf lost opacity");
+        assert!(rt.paint.inh_cold_of(&rt.paint.inh_scratch[c73]).group_hidden, "{label}: hover-group child lost group_hidden");
+        assert_eq!(rt.paint.inh_scratch[c74].opacity.to_bits(), 0.0_f32.to_bits(), "{label}: zero-opacity child lost opacity");
+    };
+
+    // Frame 1 (copy): run try_skip_deferred_cull_run over the full deferred offscreen run.
+    rts[1].set_paint_keep_copies(true);
+    for r in &mut rts {
+        r.pointer_move(36.0, 17.0);
     }
-    assert!(
-        max_unshifted >= run_end - run_start,
-        "expected deferred cull run ({} nodes) to be bulk-skipped, max unshifted_kept={max_unshifted}",
-        run_end - run_start,
+    let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
+    assert_eq!(
+        skips,
+        [(run_start, run_end)],
+        "deferred-inh-preserve copy-1: expected exact deferred cull skip range",
     );
+    assert!(
+        rts[1].paint.keep.unshifted_kept >= run_end - run_start,
+        "deferred-inh-preserve copy-1: expected unshifted_kept >= {}, got {}",
+        run_end - run_start,
+        rts[1].paint.keep.unshifted_kept,
+    );
+    assert_triple_parity(&rts, "deferred-inh-preserve copy-1");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve copy-1");
+    assert_row_inhs(&rts[1], "deferred-inh-preserve copy-1");
+
+    // Frame 2 (verify unshifted): flip copied runtime to strict self-check on the very next frame
+    // so it directly verifies the records written by try_skip_deferred_cull_run.
+    rts[1].set_paint_keep_copies(false);
+    for r in &mut rts {
+        r.pointer_move(500.0, 17.0);
+    }
+    let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
+    assert!(rts[1].paint.keep.frame_paint_passes > 0, "deferred-inh-preserve verify-unshifted: expected paint pass");
+    assert_no_debug_skips(&skips, "deferred-inh-preserve verify-unshifted");
+    #[cfg(debug_assertions)]
+    assert!(
+        rts[1].paint.keep.verify[run_start..run_end].iter().any(|&o| o != super::NONE),
+        "deferred-inh-preserve verify-unshifted: copied runtime must self-verify skipped rows",
+    );
+    assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve verify-unshifted: copied runtime mismatch");
+    assert_triple_parity(&rts, "deferred-inh-preserve verify-unshifted");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve verify-unshifted");
+    assert_row_inhs(&rts[1], "deferred-inh-preserve verify-unshifted");
+
+    // Frame 3 (copy) -> Frame 4 (verify outer shift): translate vp right by +40pt immediately
+    // after a deferred bulk-skip frame and self-verify strictly against the skipped records.
+    rts[1].set_paint_keep_copies(true);
+    for r in &mut rts {
+        r.pointer_move(36.0, 17.0);
+    }
+    let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
+    assert_eq!(
+        skips,
+        [(run_start, run_end)],
+        "deferred-inh-preserve copy-2: expected exact deferred cull skip range",
+    );
+    assert_triple_parity(&rts, "deferred-inh-preserve copy-2");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve copy-2");
+    assert_row_inhs(&rts[1], "deferred-inh-preserve copy-2");
+
+    rts[1].set_paint_keep_copies(false);
+    for r in &mut rts {
+        r.pointer_move(600.0, 17.0);
+        r.set_viewport((696.0, 240.0), 1.0);
+    }
+    let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
+    assert_eq!(
+        rts[1].paint.drawn[list_idx][0].to_bits(),
+        56.0_f32.to_bits(),
+        "deferred-inh-preserve verify-outer-shift: vp should shift right by 40pt",
+    );
+    assert!(rts[1].paint.keep.frame_paint_passes > 0, "deferred-inh-preserve verify-outer-shift: expected paint pass");
+    assert_no_debug_skips(&skips, "deferred-inh-preserve verify-outer-shift");
+    assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve verify-outer-shift: copied runtime mismatch");
+    assert_triple_parity(&rts, "deferred-inh-preserve verify-outer-shift");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve verify-outer-shift");
+    assert_row_inhs(&rts[1], "deferred-inh-preserve verify-outer-shift");
+
+    // Frame 5 (copy) -> Frame 6 (verify scroll): scroll vp while rows 71..=74 stay offscreen so
+    // the copied runtime self-verifies shifted reuse directly against deferred-skip records.
+    let (_, run_start, run_end) = first_deferred_run(&rts[1]);
+    rts[1].set_paint_keep_copies(true);
+    for r in &mut rts {
+        r.pointer_move(76.0, 17.0);
+    }
+    let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
+    assert_eq!(
+        skips,
+        [(run_start, run_end)],
+        "deferred-inh-preserve copy-3: expected exact deferred cull skip range",
+    );
+    assert_triple_parity(&rts, "deferred-inh-preserve copy-3");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve copy-3");
+    assert_row_inhs(&rts[1], "deferred-inh-preserve copy-3");
+
+    rts[1].set_paint_keep_copies(false);
+    for r in &mut rts {
+        let _ = r.update_if(|_, tx| {
+            tx.scroll_to_y("vp", 16.0);
+            false
+        });
+    }
+    let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
+    assert!(rts[1].paint.keep.frame_paint_passes > 0, "deferred-inh-preserve verify-scroll: expected paint pass");
+    assert_no_debug_skips(&skips, "deferred-inh-preserve verify-scroll");
+    #[cfg(debug_assertions)]
+    assert!(
+        rts[1].paint.keep.verify[run_start..run_end].iter().any(|&o| o != super::NONE),
+        "deferred-inh-preserve verify-scroll: copied runtime must self-verify shifted skipped rows",
+    );
+    assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve verify-scroll: copied runtime mismatch");
+    assert_triple_parity(&rts, "deferred-inh-preserve verify-scroll");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve verify-scroll");
+    assert_row_inhs(&rts[1], "deferred-inh-preserve verify-scroll");
 
     for r in &mut rts {
-        r.update(|_, tx| tx.scroll_to_y("vp", 70.0 * 34.0));
+        let _ = r.update_if(|_, tx| {
+            tx.scroll_to_y("vp", 70.0 * 34.0);
+            false
+        });
     }
-    step_triple(&mut rts, 1.0 / 60.0);
+    let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
+    assert!(rts[1].paint.keep.frame_paint_passes > 0, "deferred-inh-preserve post-scroll: expected paint pass");
+    assert_no_debug_skips(&skips, "deferred-inh-preserve post-scroll");
+    assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve post-scroll: copied runtime mismatch");
     assert_triple_parity(&rts, "deferred-inh-preserve post-scroll");
     assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve post-scroll");
 }
@@ -359,18 +507,25 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
                 _ => base.child(el().key(format!("plain-{i}")).size(40.0, 12.0).fill(Color::WHITE)),
             }
         });
-        col().w_full().h_full().fill(rgb(0.04, 0.05, 0.07)).child(
-            col()
-                .key("vp")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .children(rows),
-        )
+        col()
+            .w_full()
+            .h_full()
+            .fill(rgb(0.04, 0.05, 0.07))
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children(rows),
+            )
+            .child(retained_coalesce_barrier(8524))
     }
 
     let mut rts = make_triple((), view, (640.0, 240.0), 1.0, false);
+    assert!(rts[1].tree.has_retained_layer, "barrier sibling must disable sibling coalescing");
+    rts[1].set_paint_keep_strict(true);
     let (list_idx, run_start, run_end) = first_deferred_run(&rts[1]);
     let r70 = node_by_key(&rts[1], "row-70");
     let m70 = node_by_key(&rts[1], "mod-70");
@@ -378,7 +533,11 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
     let m71 = node_by_key(&rts[1], "mod-71-leaf");
     let m72 = node_by_key(&rts[1], "mod-72-leaf");
     let m73 = node_by_key(&rts[1], "mod-73-leaf");
-    assert!(run_start < r70 && m73 < run_end, "expected plain prefix before row-70 and modifying rows inside deferred run");
+    let r74 = node_by_key(&rts[1], "row-74");
+    assert!(
+        run_start < r70 && m73 < r74 && r74 < run_end,
+        "expected plain prefix before row-70 and modifying rows inside deferred run",
+    );
     assert_ne!(
         rts[1].paint.keep.shift[m70].flags & super::shift::SHIFT_OFF,
         0,
@@ -389,8 +548,17 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
         for r in &mut rts {
             r.set_viewport((w, 240.0), 1.0);
         }
-        step_triple(&mut rts, 1.0 / 60.0);
+        let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
         let label = format!("deferred-inh-resize w={w}");
+        assert_eq!(
+            skips.first().copied(),
+            Some((run_start, r70)),
+            "{label}: expected deferred cull skip to stop strictly at row-70 ({run_start}..{r70}), got {skips:?}",
+        );
+        assert!(
+            skips.iter().all(|&(s, e)| e > s && (e <= r70 || s >= r74)),
+            "{label}: deferred cull skip must not cover Inh-modifying rows 70..=73 ({r70}..{r74}), got {skips:?}",
+        );
         assert_triple_parity(&rts, &label);
         assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), &label);
         assert!(
@@ -416,4 +584,15 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
         assert!(rts[1].paint.inh_cold_of(&rts[1].paint.inh_scratch[m72]).group_hidden, "{label}: mod-72-leaf lost group_hidden");
         assert_eq!(rts[1].paint.inh_scratch[m73].opacity.to_bits(), 0.0_f32.to_bits(), "{label}: mod-73-leaf lost opacity");
     }
+
+    rts[1].set_paint_keep_copies(false);
+    for r in &mut rts {
+        r.set_viewport((520.0, 240.0), 1.0);
+    }
+    let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
+    assert!(rts[1].paint.keep.frame_paint_passes > 0, "deferred-inh-resize verify: expected paint pass");
+    assert_no_debug_skips(&skips, "deferred-inh-resize verify");
+    assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-resize verify: copied runtime mismatch");
+    assert_triple_parity(&rts, "deferred-inh-resize verify");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-resize verify");
 }

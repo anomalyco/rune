@@ -645,6 +645,24 @@ impl RuntimeCore {
         k.kept += len;
         k.unshifted_kept += len;
         k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add(len as u64);
+        #[cfg(test)]
+        note_deferred_cull_skip_range(run_start, valid_end);
         Some(len)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DEFERRED_CULL_SKIP_RANGES: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn note_deferred_cull_skip_range(start: usize, end: usize) {
+    DEFERRED_CULL_SKIP_RANGES.with(|r| r.borrow_mut().push((start, end)));
+}
+
+#[cfg(test)]
+pub(in crate::runtime::paint::keep) fn take_deferred_cull_skip_ranges() -> Vec<(usize, usize)> {
+    DEFERRED_CULL_SKIP_RANGES.with(std::cell::RefCell::take)
 }
