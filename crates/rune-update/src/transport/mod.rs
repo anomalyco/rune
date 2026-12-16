@@ -1,13 +1,17 @@
 //! HTTP transport abstraction, exact-size streaming [`VerifiedBodyReader`], and optional
-//! `ureq`/`rustls` backend (`feature = "net"` on desktop).
-
-#![forbid(unsafe_code)]
+//! `ureq` + OS-native TLS backend (`feature = "net"` on desktop).
 
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use crate::model::{Checksum, UpdateError};
+
+#[cfg(all(
+    feature = "net",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod tls;
 
 #[cfg(all(
     feature = "net",
@@ -94,7 +98,7 @@ impl From<TransportError> for UpdateError {
 }
 
 /// Pluggable HTTP GET transport. Apps with an existing TLS stack (such as `net-trust`) disable
-/// `feature = "net"` and inject their own [`Transport`] with zero duplicate `rustls` roots.
+/// `feature = "net"` and inject their own [`Transport`] with zero duplicate TLS roots.
 pub trait Transport: Send + Sync {
     fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError>;
 }

@@ -13,12 +13,12 @@ default = ["runtime", "in-app", "net", "tar-zst", "delta", "ed25519"]
 # host `build.rs` compiles only `winresource`.
 runtime = ["dep:serde", "dep:serde_json", "dep:sha2"]
 in-app = ["runtime", "dep:rune-core", "dep:miniz_oxide", "local-tx"]
-net = ["runtime", "dep:ureq", "dep:rustls", "dep:rustls-native-certs", "dep:webpki-root-certs"]
+net = ["runtime", "dep:ureq", "dep:libc", "dep:schannel", "dep:security-framework"]
 tar-zst = ["runtime", "dep:zstd"]
 delta = ["runtime", "dep:bipatch", "dep:zstd"]
 diff = ["delta", "dep:bidiff", "zstd?/zstdmt"]
-ed25519 = ["runtime", "dep:ed25519-dalek", "dep:base64"]
-ed25519-sign = ["ed25519"]
+ed25519 = ["runtime", "dep:base64"]
+ed25519-sign = ["ed25519", "dep:zeroize"]
 manifest-sign = ["ed25519-sign", "dep:getrandom", "dep:zeroize"]
 local-tx = [
     "runtime",
@@ -63,20 +63,18 @@ serde_json = { workspace = true, optional = true }
 base64 = { version = "0.23", optional = true }
 bidiff = { version = "1.0.0", optional = true }
 bipatch = { version = "1.0.0", optional = true }
-ed25519-dalek = { version = "2", default-features = false, features = ["std"], optional = true }
 getrandom = { version = "0.4", optional = true }
 miniz_oxide = { workspace = true, optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
-rustls-native-certs = { version = "0.8", optional = true }
 sha2 = { version = "0.10", optional = true }
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider"], optional = true }
-webpki-root-certs = { version = "1", optional = true }
+ureq = { version = "3", default-features = false, optional = true }
 winresource = { version = "0.1", default-features = false, optional = true }
 zeroize = { workspace = true, optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "ios"))))'.dependencies]
 libc = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs", "process"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -86,8 +84,10 @@ objc2 = { workspace = true, optional = true }
 objc2-app-kit = { workspace = true, features = ["std", "block2", "NSRunningApplication", "NSWorkspace"], optional = true }
 objc2-core-foundation = { workspace = true, features = ["std", "CFBase", "CFString", "CFURL"], optional = true }
 objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSEnumerator", "NSError", "NSObject", "NSString", "NSURL"], optional = true }
+security-framework = { version = "3.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+schannel = { version = "0.1.31", optional = true }
 windows = { workspace = true, optional = true, features = ["Foundation", "UI_Notifications", "Win32_Foundation", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 windows-registry = { version = "0.6", optional = true }
 windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
