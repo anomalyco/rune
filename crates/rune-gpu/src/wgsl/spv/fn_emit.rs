@@ -277,7 +277,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
                 let hint = ty.as_ref().map(|t| resolve_ast_type(self.b.module, t)).transpose()?;
                 let is_const = matches!(stmt, Stmt::Const { .. });
-                let cval = (is_const && matches!(hint, None | Some(Type::Scalar(Scalar::I32) | Type::Vec(2, Scalar::I32)))).then(|| self.eval_local_const(init)).flatten();
+                let cval = (is_const && matches!(hint, None | Some(Type::Scalar(Scalar::I32) | Type::Vec(2, Scalar::I32)))).then(|| self.eval_local_const(init)).transpose()?.flatten();
                 let v = self.emit_expr(init, hint.as_ref())?;
                 let slot = if is_const { LocalSlot::Const { val: v, cval } } else { LocalSlot::Value(v) };
                 self.locals.insert(name.clone(), slot);

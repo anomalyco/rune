@@ -30,12 +30,29 @@ pub(super) enum LocalConst {
     Vec2I32([i32; 2]),
 }
 
-fn non_const_offset_err() -> WgslError {
-    WgslError::msg("SPIR-V: texture offset must be a constant vec2<i32>")
+#[derive(Clone, Copy)]
+enum ConstEvalErr {
+    NonConst,
+    Depth,
 }
 
-fn const_depth_err() -> WgslError {
-    WgslError::msg("SPIR-V: constant texture offset exceeded maximum resolution depth")
+impl ConstEvalErr {
+    fn into_wgsl(self) -> WgslError {
+        match self {
+            Self::NonConst => WgslError::msg("SPIR-V: texture offset must be a constant vec2<i32>"),
+            Self::Depth => {
+                WgslError::msg("SPIR-V: constant texture offset exceeded maximum resolution depth")
+            }
+        }
+    }
+}
+
+const fn non_const_offset_err() -> ConstEvalErr {
+    ConstEvalErr::NonConst
+}
+
+const fn const_depth_err() -> ConstEvalErr {
+    ConstEvalErr::Depth
 }
 
 pub(crate) fn spv_sampled_scalar(s: Scalar) -> Scalar {
@@ -161,17 +178,20 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
     }
 
-    pub(super) fn eval_local_const(&self, expr: &Expr) -> Option<LocalConst> {
-        if let Ok(v) = self.resolve_const_vec2_i32(expr) {
-            Some(LocalConst::Vec2I32(v))
-        } else if let Ok(v) = self.resolve_const_i32(expr, false, 0) {
-            Some(LocalConst::I32(v))
-        } else {
-            None
+    pub(super) fn eval_local_const(&self, expr: &Expr) -> Result<Option<LocalConst>, WgslError> {
+        match self.resolve_const_vec2_i32(expr) {
+            Ok(v) => return Ok(Some(LocalConst::Vec2I32(v))),
+            Err(ConstEvalErr::Depth) => return Err(ConstEvalErr::Depth.into_wgsl()),
+            Err(ConstEvalErr::NonConst) => {}
+        }
+        match self.resolve_const_i32(expr, false, 0) {
+            Ok(v) => Ok(Some(LocalConst::I32(v))),
+            Err(ConstEvalErr::Depth) => Err(ConstEvalErr::Depth.into_wgsl()),
+            Err(ConstEvalErr::NonConst) => Ok(None),
         }
     }
 
-    fn resolve_const_vec2_i32<'e>(&'e self, mut expr: &'e Expr) -> Result<[i32; 2], WgslError> {
+    fn resolve_const_vec2_i32<'e>(&'e self, mut expr: &'e Expr) -> Result<[i32; 2], ConstEvalErr> {
         let mut from_module = false;
         for depth in 0..MAX_CONST_DEPTH {
             match expr {
@@ -181,6 +201,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             LocalSlot::Const { cval: Some(LocalConst::Vec2I32(v)), .. } => Ok(*v),
                             _ => Err(non_const_offset_err()),
                         };
+                    }
+                    if self.b.module.const_value(name).is_some() {
+                        return Err(non_const_offset_err());
                     }
                     let Some(decl) = self.b.module.ast.consts.iter().find(|c| c.name == *name)
                     else {
@@ -222,7 +245,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         root: &Expr,
         from_module: bool,
         base_depth: usize,
-    ) -> Result<i32, WgslError> {
+    ) -> Result<i32, ConstEvalErr> {
         enum Task<'t> {
             Eval(&'t Expr, bool, usize),
             Neg,
@@ -342,7 +365,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     fn emit_const_offset_2d(&mut self, expr: &Expr) -> Result<u32, WgslError> {
-        let [x, y] = self.resolve_const_vec2_i32(expr)?;
+        let [x, y] = self.resolve_const_vec2_i32(expr).map_err(ConstEvalErr::into_wgsl)?;
         let vec_ty = self.b.intern_type(SpvType::Vec(2, Scalar::I32))?;
         let cx = self.b.intern_const_i32(x)?;
         let cy = self.b.intern_const_i32(y)?;

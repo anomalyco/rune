@@ -139,18 +139,21 @@ fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         );
     }
 
-    let mut deep = String::from("const C0 = vec2<i32>(1, 0);\n");
+    let mut deep_decls = String::from("const C0 = vec2<i32>(1, 0);\n");
     for i in 1..=64 {
-        deep.push_str(&format!("const C{i} = C{};\n", i - 1));
+        deep_decls.push_str(&format!("const C{i} = C{};\n", i - 1));
     }
-    deep.push_str(
-        "@group(0) @binding(0) var ta: texture_2d_array<f32>;\n\
-         @group(0) @binding(1) var smp: sampler;\n\
-         @fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
-             return textureSample(ta, smp, uv, 0, C64);\n\
-         }\n",
-    );
-    let err = compile_to_spv(&deep, &SpvOptions::default())
-        .expect_err("const offset chain exceeding depth 64 must fail");
-    assert!(err.to_string().contains("depth"), "unexpected error: {err}");
+    for body in [
+        "return textureSample(ta, smp, uv, 0, C64);",
+        "const L = C64; return textureSample(ta, smp, uv, 0, L);",
+    ] {
+        let deep = format!(
+            "{deep_decls}@group(0) @binding(0) var ta: texture_2d_array<f32>;\n\
+             @group(0) @binding(1) var smp: sampler;\n\
+             @fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{ {body} }}\n"
+        );
+        let err = compile_to_spv(&deep, &SpvOptions::default())
+            .expect_err("const offset chain exceeding depth 64 must fail");
+        assert!(err.to_string().contains("depth"), "unexpected error: {err}");
+    }
 }
