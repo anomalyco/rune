@@ -152,8 +152,94 @@ pub(crate) fn slice_offset_table<'a>(
     Ok((offset_table, data_start))
 }
 
-/// Validates compression support, `chunkCount`, per-chunk byte budget, and offset-table bounds
-/// before any pixel output buffer is allocated.
+/// Reads `chunk_idx`'s offset-table entry, checks that its header (including the optional
+/// multipart index) starts at or after `data_start` and fits inside `bytes`, verifies
+/// `part_index`, and returns `(fields_after_part, hdr_end)`.
+pub(crate) fn read_chunk_header<'a>(
+    bytes: &'a [u8],
+    offset_table: &[u8],
+    data_start: usize,
+    part_index: Option<i32>,
+    chunk_idx: usize,
+    fields_size: usize,
+) -> Result<(&'a [u8], usize), ExrError> {
+    let hdr_size = if part_index.is_some() { fields_size + 4 } else { fields_size };
+    let entry = &offset_table[chunk_idx * 8..chunk_idx * 8 + 8];
+    let off_u64 = u64::from_le_bytes([
+        entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
+    ]);
+    let off = usize::try_from(off_u64).map_err(|_| ExrError::InvalidData)?;
+    if off < data_start {
+        return Err(ExrError::InvalidData);
+    }
+    let hdr_end = off.checked_add(hdr_size).ok_or(ExrError::UnexpectedEof)?;
+    let chdr = bytes.get(off..hdr_end).ok_or(ExrError::UnexpectedEof)?;
+    let fields = if let Some(expected_part) = part_index {
+        let part_num = i32::from_le_bytes([chdr[0], chdr[1], chdr[2], chdr[3]]);
+        if part_num != expected_part {
+            return Err(ExrError::InvalidData);
+        }
+        &chdr[4..]
+    } else {
+        chdr
+    };
+    Ok((fields, hdr_end))
+}
+
+/// Validates a non-empty chunk's packed payload length against its uncompressed byte count.
+pub(crate) fn validate_packed_len(
+    compression: Compression,
+    packed_len: usize,
+    chunk_raw_bytes: usize,
+) -> Result<(), ExrError> {
+    if packed_len == 0 {
+        return Err(match compression {
+            Compression::None | Compression::Rle => ExrError::InvalidData,
+            _ => ExrError::UnexpectedEof,
+        });
+    }
+    if packed_len > chunk_raw_bytes
+        || (matches!(compression, Compression::None) && packed_len != chunk_raw_bytes)
+    {
+        return Err(ExrError::InvalidData);
+    }
+    Ok(())
+}
+
+fn read_scanline_chunk<'a>(
+    bytes: &'a [u8],
+    info: &ExrInfo,
+    data_h: usize,
+    plan: &ScanlinePlan<'_>,
+    chunk_idx: usize,
+) -> Result<(usize, usize, usize, &'a [u8]), ExrError> {
+    let (chdr, hdr_end) = read_chunk_header(
+        bytes,
+        plan.offset_table,
+        plan.data_start,
+        plan.part_index,
+        chunk_idx,
+        8,
+    )?;
+    let chunk_y = i32::from_le_bytes([chdr[0], chdr[1], chdr[2], chdr[3]]);
+    let packed_len = usize::try_from(i32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]))
+        .map_err(|_| ExrError::InvalidData)?;
+
+    let first_row = chunk_idx * plan.lines_per_block;
+    let expected_y = i64::from(info.data_window.y_min) + (first_row as i64);
+    if i64::from(chunk_y) != expected_y {
+        return Err(ExrError::InvalidData);
+    }
+    let lines_in_chunk = plan.lines_per_block.min(data_h - first_row);
+    let chunk_raw_bytes = plan.row_raw_bytes * lines_in_chunk;
+    validate_packed_len(info.compression, packed_len, chunk_raw_bytes)?;
+    let payload_end = hdr_end.checked_add(packed_len).ok_or(ExrError::UnexpectedEof)?;
+    let packed = bytes.get(hdr_end..payload_end).ok_or(ExrError::UnexpectedEof)?;
+    Ok((first_row, lines_in_chunk, chunk_raw_bytes, packed))
+}
+
+/// Validates compression support, `chunkCount`, per-chunk byte budget, and every selected
+/// offset-table entry and chunk header before any pixel output buffer is allocated.
 fn prepare_scanlines<'a>(
     bytes: &'a [u8],
     parsed: &ParsedHeader,
@@ -170,6 +256,9 @@ fn prepare_scanlines<'a>(
     }
     let lines_per_block = compression.scanlines_per_block();
     let num_chunks = data_h.div_ceil(lines_per_block);
+    if num_chunks != parsed.chunk_count {
+        return Err(ExrError::InvalidHeader);
+    }
 
     let max_lines = lines_per_block.min(data_h);
     let max_chunk_bytes = (row_raw_bytes as u64)
@@ -181,14 +270,18 @@ fn prepare_scanlines<'a>(
     let _ = limits.check_bytes(max_chunk_bytes)?;
 
     let (offset_table, data_start) = slice_offset_table(bytes, parsed)?;
-    Ok(ScanlinePlan {
+    let plan = ScanlinePlan {
         lines_per_block,
         num_chunks,
         part_index: parsed.part_index,
         row_raw_bytes,
         data_start,
         offset_table,
-    })
+    };
+    for chunk_idx in 0..plan.num_chunks {
+        let _ = read_scanline_chunk(bytes, &parsed.info, data_h, &plan, chunk_idx)?;
+    }
+    Ok(plan)
 }
 
 fn prepare_part<'a>(
@@ -258,46 +351,9 @@ fn decode_scanlines(
     scratch: &mut DecodeScratch,
     mut on_row: impl FnMut(usize, &[u8]),
 ) -> Result<(), ExrError> {
-    let hdr_size = if plan.part_index.is_some() { 12usize } else { 8usize };
     for chunk_idx in 0..plan.num_chunks {
-        let entry = &plan.offset_table[chunk_idx * 8..chunk_idx * 8 + 8];
-        let off_u64 = u64::from_le_bytes([
-            entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
-        ]);
-        let off = usize::try_from(off_u64).map_err(|_| ExrError::InvalidData)?;
-        if off < plan.data_start {
-            return Err(ExrError::InvalidData);
-        }
-        let hdr_end = off.checked_add(hdr_size).ok_or(ExrError::UnexpectedEof)?;
-        let chdr = bytes.get(off..hdr_end).ok_or(ExrError::UnexpectedEof)?;
-        let base = if let Some(expected_part) = plan.part_index {
-            let part_num = i32::from_le_bytes([chdr[0], chdr[1], chdr[2], chdr[3]]);
-            if part_num != expected_part {
-                return Err(ExrError::InvalidData);
-            }
-            4usize
-        } else {
-            0usize
-        };
-        let chunk_y =
-            i32::from_le_bytes([chdr[base], chdr[base + 1], chdr[base + 2], chdr[base + 3]]);
-        let packed_len = usize::try_from(i32::from_le_bytes([
-            chdr[base + 4],
-            chdr[base + 5],
-            chdr[base + 6],
-            chdr[base + 7],
-        ]))
-        .map_err(|_| ExrError::InvalidData)?;
-
-        let first_row = chunk_idx * plan.lines_per_block;
-        let expected_y = i64::from(info.data_window.y_min) + (first_row as i64);
-        if i64::from(chunk_y) != expected_y {
-            return Err(ExrError::InvalidData);
-        }
-        let lines_in_chunk = plan.lines_per_block.min(data_h - first_row);
-        let chunk_raw_bytes = plan.row_raw_bytes * lines_in_chunk;
-        let payload_end = hdr_end.checked_add(packed_len).ok_or(ExrError::UnexpectedEof)?;
-        let packed = bytes.get(hdr_end..payload_end).ok_or(ExrError::UnexpectedEof)?;
+        let (first_row, lines_in_chunk, chunk_raw_bytes, packed) =
+            read_scanline_chunk(bytes, info, data_h, plan, chunk_idx)?;
 
         decompress_chunk(
             info.compression,

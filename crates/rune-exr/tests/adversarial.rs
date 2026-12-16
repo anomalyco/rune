@@ -1,10 +1,10 @@
 use std::mem::size_of;
 
 use rune_exr::{
-    Box2i, Channel, Chromaticities, Compression, EXR_MAGIC, EncodeOptions, ExrError, ExrLimits,
-    LineOrder,
-    decode_display_f32, decode_info, decode_rgba_f16, decode_rgba_f32, encode_rgba_f16,
-    encode_rgba_f32, encode_rgba_f32_with_options, is_exr,
+    Box2i, Channel, Chromaticities, Compression, DecodeScratch, EXR_MAGIC, EncodeOptions, ExrError,
+    ExrLimits, LineOrder, PIZ_TABLE_BYTES, decode_display_f32, decode_info, decode_rgba_f16,
+    decode_rgba_f16_with_scratch, decode_rgba_f32, encode_rgba_f16, encode_rgba_f32,
+    encode_rgba_f32_with_options, is_exr,
 };
 
 fn push_attr(out: &mut Vec<u8>, name: &str, kind: &str, value: &[u8]) {
@@ -606,4 +606,205 @@ fn tiled_one_level_and_multipart_flat_exr_roundtrip_and_rejections() {
     let mut bad_mp = mp.clone();
     bad_mp[data_start..data_start + 4].copy_from_slice(&0i32.to_le_bytes());
     assert_eq!(decode_display_f32(&bad_mp, lim), Err(ExrError::InvalidData));
+}
+
+#[test]
+fn malformed_offset_tables_and_piz_headers_fail_before_buffer_allocations() {
+    let ch = chlist_bytes(&[("Y", 1, 1, 1)]);
+    let lim = ExrLimits::default();
+    let unlimited = ExrLimits::unlimited();
+
+    // Scanline `decode_display_f32` with a 1x1 `dataWindow` and a large `displayWindow` must
+    // reject malformed offset-table entries and chunk headers before allocating the output buffer.
+    let wide_max: i32 = if cfg!(target_pointer_width = "64") { 1_048_575 } else { 4_095 };
+    let scan_hdr = |comp: u8| {
+        minimal_header(2, (0, 0, 0, 0), (0, 0, wide_max, wide_max), comp, 0, &ch, &[])
+    };
+
+    let mut bad_off = scan_hdr(0);
+    bad_off.extend_from_slice(&0u64.to_le_bytes());
+    assert_eq!(decode_display_f32(&bad_off, unlimited), Err(ExrError::InvalidData));
+
+    let mut oob_hdr = scan_hdr(0);
+    let data_start = (oob_hdr.len() + 8) as u64;
+    oob_hdr.extend_from_slice(&data_start.to_le_bytes());
+    oob_hdr.extend_from_slice(&[0u8; 4]); // truncated 8-byte chunk header
+    assert_eq!(decode_display_f32(&oob_hdr, unlimited), Err(ExrError::UnexpectedEof));
+
+    assert_eq!(
+        decode_display_f32(&with_single_chunk(scan_hdr(0), 1, &[0, 0]), unlimited),
+        Err(ExrError::InvalidData)
+    );
+    assert_eq!(
+        decode_display_f32(&with_single_chunk(scan_hdr(0), 0, &[]), unlimited),
+        Err(ExrError::InvalidData)
+    );
+    assert_eq!(
+        decode_display_f32(&with_single_chunk(scan_hdr(1), 0, &[]), unlimited),
+        Err(ExrError::InvalidData)
+    );
+    assert_eq!(
+        decode_display_f32(&with_single_chunk(scan_hdr(2), 0, &[]), unlimited),
+        Err(ExrError::UnexpectedEof)
+    );
+    assert_eq!(
+        decode_display_f32(&with_single_chunk(scan_hdr(0), 0, &[0]), unlimited),
+        Err(ExrError::InvalidData)
+    );
+    assert_eq!(
+        decode_display_f32(&with_single_chunk(scan_hdr(0), 0, &[0, 0, 0]), unlimited),
+        Err(ExrError::InvalidData)
+    );
+    let mut trunc_payload = with_single_chunk(scan_hdr(0), 0, &[0, 0]);
+    trunc_payload.pop();
+    assert_eq!(decode_display_f32(&trunc_payload, unlimited), Err(ExrError::UnexpectedEof));
+
+    // A malformed second chunk is also rejected before allocation.
+    let mut two_chunk =
+        minimal_header(2, (0, 0, 0, 1), (0, 0, wide_max, wide_max), 0, 0, &ch, &[]);
+    let c0_off = (two_chunk.len() + 16) as u64;
+    let c1_off = c0_off + 10;
+    two_chunk.extend_from_slice(&c0_off.to_le_bytes());
+    two_chunk.extend_from_slice(&c1_off.to_le_bytes());
+    two_chunk.extend_from_slice(&0i32.to_le_bytes());
+    two_chunk.extend_from_slice(&2i32.to_le_bytes());
+    two_chunk.extend_from_slice(&[0u8; 2]);
+    two_chunk.extend_from_slice(&1i32.to_le_bytes());
+    two_chunk.extend_from_slice(&2i32.to_le_bytes()); // missing 2-byte payload
+    assert_eq!(decode_display_f32(&two_chunk, unlimited), Err(ExrError::UnexpectedEof));
+
+    // Single-tile `decode_rgba_f32` staying within the `i32::MAX` raw-chunk bound rejects
+    // malformed offset-table and tile-chunk headers before allocating pixels.
+    let (tile_w, tile_h): (u32, u32) = if cfg!(target_pointer_width = "64") {
+        (32_768, 32_767)
+    } else {
+        (4_096, 4_096)
+    };
+    let mut td = [0u8; 9];
+    td[0..4].copy_from_slice(&tile_w.to_le_bytes());
+    td[4..8].copy_from_slice(&tile_h.to_le_bytes());
+    let tile_hdr = |comp: u8| {
+        minimal_header(
+            2 | 0x0200,
+            (0, 0, (tile_w - 1) as i32, (tile_h - 1) as i32),
+            (0, 0, (tile_w - 1) as i32, (tile_h - 1) as i32),
+            comp,
+            0,
+            &ch,
+            &[("tiles", "tiledesc", &td)],
+        )
+    };
+    let with_tile = |comp: u8, tx: i32, ty: i32, lx: i32, ly: i32, packed_len: i32| {
+        let mut out = tile_hdr(comp);
+        let off = (out.len() + 8) as u64;
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&tx.to_le_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(&lx.to_le_bytes());
+        out.extend_from_slice(&ly.to_le_bytes());
+        out.extend_from_slice(&packed_len.to_le_bytes());
+        out
+    };
+
+    let mut bad_tile_off = tile_hdr(2);
+    bad_tile_off.extend_from_slice(&0u64.to_le_bytes());
+    assert_eq!(decode_rgba_f32(&bad_tile_off, unlimited), Err(ExrError::InvalidData));
+    let mut short_tile_hdr = tile_hdr(2);
+    let toff = (short_tile_hdr.len() + 8) as u64;
+    short_tile_hdr.extend_from_slice(&toff.to_le_bytes());
+    short_tile_hdr.extend_from_slice(&[0u8; 16]); // truncated 20-byte tile header
+    assert_eq!(decode_rgba_f32(&short_tile_hdr, unlimited), Err(ExrError::UnexpectedEof));
+    assert_eq!(decode_rgba_f32(&with_tile(2, 0, 0, 1, 0, 4), unlimited), Err(ExrError::InvalidData));
+    assert_eq!(decode_rgba_f32(&with_tile(2, 1, 0, 0, 0, 4), unlimited), Err(ExrError::InvalidData));
+    assert_eq!(decode_rgba_f32(&with_tile(0, 0, 0, 0, 0, 0), unlimited), Err(ExrError::InvalidData));
+    assert_eq!(decode_rgba_f32(&with_tile(2, 0, 0, 0, 0, 0), unlimited), Err(ExrError::UnexpectedEof));
+    assert_eq!(decode_rgba_f32(&with_tile(0, 0, 0, 0, 0, 4), unlimited), Err(ExrError::InvalidData));
+    assert_eq!(decode_rgba_f32(&with_tile(2, 0, 0, 0, 0, 4), unlimited), Err(ExrError::UnexpectedEof));
+
+    // Duplicate tile coordinates are rejected during tile planning before allocating output.
+    let mut td_small = [0u8; 9];
+    td_small[0..4].copy_from_slice(&1u32.to_le_bytes());
+    td_small[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let mut dup_tile = minimal_header(
+        2 | 0x0200,
+        (0, 0, 1, 0),
+        (0, 0, wide_max, wide_max),
+        0,
+        0,
+        &ch,
+        &[("tiles", "tiledesc", &td_small)],
+    );
+    let dt_off = (dup_tile.len() + 16) as u64;
+    dup_tile.extend_from_slice(&dt_off.to_le_bytes());
+    dup_tile.extend_from_slice(&dt_off.to_le_bytes());
+    for v in [0i32, 0, 0, 0, 2] {
+        dup_tile.extend_from_slice(&v.to_le_bytes());
+    }
+    dup_tile.extend_from_slice(&[0u8; 2]);
+    assert_eq!(decode_display_f32(&dup_tile, unlimited), Err(ExrError::InvalidData));
+
+    // `decode_rgba_f16_with_scratch` keeps the `base_bytes` budget check first and validates PIZ
+    // framing (`im > i_m` and `n_bits` byte-length mismatches) before initializing PIZ tables or
+    // reserving `samples` inside `DecodeScratch`.
+    let piz_hdr = minimal_header(2, (0, 0, 31, 0), (0, 0, 31, 0), 4, 0, &ch, &[]);
+    let mut bad_im = Vec::new();
+    bad_im.extend_from_slice(&8192u16.to_le_bytes());
+    bad_im.extend_from_slice(&0u16.to_le_bytes());
+    bad_im.extend_from_slice(&20u32.to_le_bytes());
+    bad_im.extend_from_slice(&10u32.to_le_bytes()); // im
+    bad_im.extend_from_slice(&5u32.to_le_bytes()); // i_m (< im)
+    bad_im.extend_from_slice(&0u32.to_le_bytes());
+    bad_im.extend_from_slice(&0u32.to_le_bytes());
+    bad_im.extend_from_slice(&0u32.to_le_bytes());
+    let bad_im_exr = with_single_chunk(piz_hdr.clone(), 0, &bad_im);
+
+    let mut scratch = DecodeScratch::new();
+    let tight = ExrLimits { max_bytes: PIZ_TABLE_BYTES + 63, ..lim };
+    assert!(matches!(
+        decode_rgba_f16_with_scratch(&bad_im_exr, tight, &mut scratch),
+        Err(ExrError::MemoryLimitExceeded { .. })
+    ));
+    assert_eq!(
+        decode_rgba_f16_with_scratch(&bad_im_exr, lim, &mut scratch),
+        Err(ExrError::InvalidData)
+    );
+
+    let mut short_bits = Vec::new();
+    short_bits.extend_from_slice(&8192u16.to_le_bytes());
+    short_bits.extend_from_slice(&0u16.to_le_bytes());
+    short_bits.extend_from_slice(&20u32.to_le_bytes());
+    short_bits.extend_from_slice(&0u32.to_le_bytes());
+    short_bits.extend_from_slice(&1u32.to_le_bytes());
+    short_bits.extend_from_slice(&0u32.to_le_bytes());
+    short_bits.extend_from_slice(&1u32.to_le_bytes()); // needs 1 byte, 0 present
+    short_bits.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        decode_rgba_f16_with_scratch(
+            &with_single_chunk(piz_hdr.clone(), 0, &short_bits),
+            lim,
+            &mut scratch
+        ),
+        Err(ExrError::UnexpectedEof)
+    );
+
+    let mut extra_bits = Vec::new();
+    extra_bits.extend_from_slice(&8192u16.to_le_bytes());
+    extra_bits.extend_from_slice(&0u16.to_le_bytes());
+    extra_bits.extend_from_slice(&21u32.to_le_bytes());
+    extra_bits.extend_from_slice(&0u32.to_le_bytes());
+    extra_bits.extend_from_slice(&1u32.to_le_bytes());
+    extra_bits.extend_from_slice(&0u32.to_le_bytes());
+    extra_bits.extend_from_slice(&0u32.to_le_bytes()); // needs 0 bytes, 1 present
+    extra_bits.extend_from_slice(&0u32.to_le_bytes());
+    extra_bits.push(0);
+    assert_eq!(
+        decode_rgba_f16_with_scratch(&with_single_chunk(piz_hdr, 0, &extra_bits), lim, &mut scratch),
+        Err(ExrError::TrailingData)
+    );
+
+    let dbg = format!("{scratch:?}");
+    assert!(
+        dbg.contains("piz: PizScratch { tables: None, long_syms: [], samples: [] }"),
+        "PIZ tables or samples were allocated on rejected header: {dbg}"
+    );
 }
