@@ -713,6 +713,36 @@ fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_o
 }
 
 #[test]
+fn inline_box_snaps_to_analysis_graphemes_across_bidi_split_and_empty_fonts() {
+    use crate::engine::InlineBox;
+
+    let mut h = Harness::new();
+    let default = SpanInput::plain(h.sans.clone(), 16.0);
+
+    // U+0600 (`Prepend`, UAX #29 GB9b) joins with `'b'` into one grapheme (`1..4`) even when
+    // bidi splits it from `'b'` into separate shaped runs/clusters.
+    let bidi_shaped = h.scratch.shape_paragraph(
+        "a\u{0600}b", &default, &[], &[InlineBox::new(1, 3, 8.0, 12.0)], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &h.fonts,
+    );
+    assert!(!h.scratch.analysis.char_info()[2].is_grapheme_start());
+    assert_eq!(bidi_shaped.inline_boxes.len(), 1);
+    assert_eq!(bidi_shaped.inline_boxes[0].inline_box.index, 1);
+
+    // Empty `FontCollection` produces zero clusters, yet a mid-UTF-8 box (`4` inside `'é'`
+    // at `3..5`) still snaps to byte `3`.
+    let empty_fonts = FontCollection::new();
+    let empty_default = SpanInput::plain(FamilyStack::new(), 16.0);
+    let empty_shaped = h.scratch.shape_paragraph(
+        "café", &empty_default, &[], &[InlineBox::new(2, 4, 8.0, 12.0)], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &empty_fonts,
+    );
+    assert!(empty_shaped.clusters.is_empty());
+    assert_eq!(empty_shaped.inline_boxes.len(), 1);
+    assert_eq!(empty_shaped.inline_boxes[0].inline_box.index, 3);
+}
+
+#[test]
 fn span_boundary_inside_crlf_or_combining_grapheme_never_doubles_newline_or_tears_cluster() {
     use crate::engine::InlineBox;
 
@@ -840,7 +870,10 @@ fn variation_span_metrics_reuse_run_metrics_0ulp_and_clear_caches_shrinks_span_s
     let mut dead_oob = default.clone();
     dead_oob.range = 10..20;
     let mut dead_inv = default.clone();
-    dead_inv.range = 4..2;
+    #[allow(clippy::reversed_empty_ranges)]
+    {
+        dead_inv.range = 4..2;
+    }
     let mut dead_mid = default.clone();
     dead_mid.range = 3..4;
     let mut dead_scratch = SpanScratch::default();

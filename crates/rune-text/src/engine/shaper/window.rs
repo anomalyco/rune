@@ -11,7 +11,7 @@ use crate::fonts::locale::{Language, Script, Synthesis};
 use super::super::analyze::Analysis;
 use super::super::ascii_table::scan_plain_ascii;
 use super::super::incremental::VerifiedFace;
-use super::super::shaped::ShapedParagraphBuilder;
+use super::super::shaped::{ShapedParagraphBuilder, snap_sorted_offsets};
 use super::super::spans::{FlattenedSpans, FlattenedStyles, SpanInput};
 use super::super::unicode::{
     is_cjk_common_char, is_cjk_script, is_neutral_script, script_to_harfrust, script_to_iso15924,
@@ -229,26 +229,17 @@ pub(super) fn itemize_segments_into(
     if !box_splits.is_empty() {
         box_splits.sort_unstable();
         box_splits.dedup();
-        let slice = &text[byte_range.clone()];
-        let mut split_i = 0_usize;
-        let mut cur_g_byte = byte_range.start;
-        for (ci, (rel_bi, _)) in slice.char_indices().enumerate() {
-            let bi = byte_range.start + rel_bi;
-            while split_i < box_splits.len() && box_splits[split_i] < bi {
-                box_splits[split_i] = cur_g_byte;
-                split_i += 1;
-            }
-            if ci == 0 || infos[ci].is_grapheme_start() {
-                cur_g_byte = bi;
-            }
-            while split_i < box_splits.len() && box_splits[split_i] == bi {
-                box_splits[split_i] = cur_g_byte;
-                split_i += 1;
-            }
-        }
-        for slot in &mut box_splits[split_i..] {
-            *slot = cur_g_byte;
-        }
+        snap_sorted_offsets(
+            &text[byte_range.clone()],
+            byte_range.start,
+            infos,
+            box_splits.iter_mut(),
+            |slot| **slot,
+            |slot, snapped| {
+                *slot = snapped;
+                true
+            },
+        );
         box_splits.retain(|&b| b > byte_range.start && b < byte_range.end);
         box_splits.dedup();
     }
