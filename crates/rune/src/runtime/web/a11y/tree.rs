@@ -13,6 +13,7 @@ use crate::runtime::{RuntimeCore, text_height, text_y};
 #[cfg(any(target_arch = "wasm32", test))]
 pub(super) mod cache;
 mod mirror;
+mod pose;
 
 #[cfg(any(target_arch = "wasm32", test))]
 pub(super) use cache::MirrorTreeCache;
@@ -125,31 +126,6 @@ impl RuntimeCore {
         for done in open.drain(..) { ends[done] = self.tree.nodes.len(); }
     }
 
-    fn node_scroll_shift(&self, i: usize, is_scroll_x: bool) -> [f64; 2] {
-        let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[i].id) else {
-            return [0.0, 0.0];
-        };
-        if is_scroll_x {
-            [st.x.shift(), 0.0]
-        } else {
-            self.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()])
-        }
-    }
-
-    /// Node `i`'s drawn box in the mirror's coordinates (CSS pixels): the band's, plus where the
-    /// band starts in the document, and `dx` points right for content inside a horizontal scroller
-    /// the browser scrolls itself, scaled by UI zoom (`Cx::zoom`). Both are added and scaled in
-    /// `f64` and rounded once, so a fractional device-pixel scroll offset can't round the same
-    /// document position two ways between frames.
-    fn mirror_rect(&self, i: usize, shift: [f64; 2]) -> [f32; 4] {
-        let b = self.drawn_box(i);
-        let z = f64::from(self.zoom());
-        let (dx, dy) = (shift[0], shift[1] + f64::from(self.page_offset()));
-        let (left, right) = ((f64::from(b[0]) + dx) * z, (f64::from(b[2]) + dx) * z);
-        let (top, bottom) = ((f64::from(b[1]) + dy) * z, (f64::from(b[3]) + dy) * z);
-        [round1(left as f32), round1(top as f32), round1((right - left).max(0.0) as f32), round1((bottom - top).max(0.0) as f32)]
-    }
-
     /// Resolved flow of the scene root (`Flow::Ltr` when empty).
     pub(crate) fn web_a11y_root_flow(&self) -> crate::el::Flow {
         self.tree.nodes.first().map_or(crate::el::Flow::Ltr, |n| n.flow())
@@ -167,7 +143,7 @@ impl RuntimeCore {
 
     /// Emits mirror item(s) for node `i` into `sink` and returns the next node index to visit.
     /// Callers must pop closed scopes from `state.open` and `state.scrollers` before calling.
-    fn emit_web_a11y_node(&self, i: usize, state: &mut WalkState<'_>, sink: &mut impl MirrorSink) -> usize {
+    fn emit_web_a11y_node(&self, i: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut impl MirrorSink) -> usize {
         let zoom = state.zoom;
         let parent = state.open.last().map(|&(_, item)| item);
         let n = &self.tree.nodes[i];
@@ -210,7 +186,6 @@ impl RuntimeCore {
         let item_dir = (node_flow != parent_flow).then(|| flow_name(node_flow));
         let last_item_flow = sink.last_flow();
         if self.host.page.is_some() && n.scroll_axes == ScrollAxes::X {
-            let rect = self.mirror_rect(i, [0.0, 0.0]);
             let shift = self.node_scroll_shift(i, true);
             let mut item = A11yItem::new("scroll_x", &n.path, rect);
             item.tag = Some("div");
@@ -224,9 +199,6 @@ impl RuntimeCore {
             sink.note_flow_write();
             return i + 1;
         }
-        let shift = state.scrollers.iter().fold([0.0f64; 2], |acc, &(_, off)| [acc[0] + off[0], acc[1] + off[1]]);
-        let rect = self.mirror_rect(i, shift);
-
         let in_control = i < state.control_end;
         if let Some(inp) = n.input.as_deref() {
             let secure = n.is_secure();
@@ -308,9 +280,7 @@ impl RuntimeCore {
             .then(|| if ordered_list { Some("ol") } else { roles::container_tag(n.role()) })
             .flatten()
             .or((labelled_group || live_group).then_some("div"));
-        let app_scroll = (!presentational || keep_pres_group || keep_pres_live_box)
-            && self.host.page.is_none()
-            && n.scroll.is_some();
+        let app_scroll = self.is_mirrored_scroller(i, self.host.page.is_some(), in_control, state.modal_mask);
         if !in_control && (container_tag.is_some() || app_scroll) {
             let mut item = A11yItem::new("group", &n.path, rect);
             item.tag = Some(container_tag.unwrap_or("div"));
@@ -578,10 +548,13 @@ impl RuntimeCore {
         self.fill_subtree_ends(&mut ends, &mut open_tmp);
         let selects = self.page_text_selects();
         let modal_mask = self.a11y_modal_mask();
+        let is_page = self.host.page.is_some();
+        let root_pose = self.root_mirror_pose(is_page);
+        let mut poses = vec![root_pose; self.tree.nodes.len()];
         // Open containers: (end of their node subtree, their item index).
         let mut open: Vec<(usize, usize)> = Vec::new();
-        // Open scrollers and their drawn scroll shift [sx, sy] in view points: added back so
-        // content mirrors in scroll-content coordinates while the container carries the offset.
+        // Open scrollers and their drawn scroll shift [sx, sy] in view points: kept for the
+        // `mirror_rect_drawn` fallback on rotated, flying, anchored, and non-contiguous subtrees.
         let mut scrollers: Vec<(usize, [f64; 2])> = Vec::new();
         let mut sink = VecSink { out: Vec::new(), flows: Vec::new() };
         let mut state = WalkState {
@@ -600,7 +573,16 @@ impl RuntimeCore {
         while i < self.tree.nodes.len() {
             while state.open.last().is_some_and(|&(end, _)| i >= end) { state.open.pop(); }
             while state.scrollers.last().is_some_and(|&(end, _)| i >= end) { state.scrollers.pop(); }
-            i = self.emit_web_a11y_node(i, &mut state, &mut sink);
+            let n = &self.tree.nodes[i];
+            let parent = n.parent();
+            let contiguous = parent.is_none_or(|p| i < ends[p]);
+            let up = if contiguous { parent.map_or(root_pose, |p| poses[p]) } else { root_pose };
+            let shift = state.scrollers.iter().fold([0.0f64; 2], |acc, &(_, off)| [acc[0] + off[0], acc[1] + off[1]]);
+            let is_scroll_x = is_page && n.scroll_axes == ScrollAxes::X;
+            let pushed = self.is_mirrored_scroller(i, is_page, i < state.control_end, state.modal_mask);
+            let (rect, child_pose) = self.step_mirror_pose(i, up, contiguous, shift, pushed, state.zoom, is_scroll_x);
+            poses[i] = child_pose;
+            i = self.emit_web_a11y_node(i, rect, &mut state, &mut sink);
         }
         sink.out
     }

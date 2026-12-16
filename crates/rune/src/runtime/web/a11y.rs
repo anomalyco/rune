@@ -440,3 +440,6 @@ mod focus_tests;
 #[cfg(test)]
 #[path = "a11y/field_labels_tests.rs"]
 mod field_labels_tests;
+#[cfg(test)]
+#[path = "a11y/dpr_scroll_tests.rs"]
+mod dpr_scroll_tests;
