@@ -206,6 +206,11 @@ impl ImageAtlas {
         if self.unmanaged_slots.is_empty() {
             return;
         }
+        let cutoff = if self.unmanaged_pages.len() < IMAGE_ATLAS_MAX_PAGES {
+            self.pages.len()
+        } else {
+            self.non_standalone_page_cutoff()
+        };
         let mut to_remove: Vec<crate::slots::SlotKey> = Vec::new();
         let Self { pages, slots, unmanaged_slots, .. } = self;
         for &key in unmanaged_slots.iter() {
@@ -220,9 +225,9 @@ impl ImageAtlas {
             }
             let keep = s.exposure.is_touched()
                 || (s.live.strong_count() > 0
-                    && if s.page < IMAGE_ATLAS_MAX_PAGES {
+                    && if s.page < cutoff {
                         frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
-                            || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
+                            || s.keep_unshown_gpu_only_reloadable(page, cutoff)
                     } else {
                         page.touched
                     });
@@ -247,6 +252,7 @@ impl ImageAtlas {
     /// Rare one-shot fallback when the 16,384-entry residency event ring wrapped while this window
     /// was asleep.
     fn resync_all_budgeted_slots(&mut self, scope: u64, frame: u64) {
+        let cutoff = self.non_standalone_page_cutoff();
         let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |&(source_id, _), s, pages| {
@@ -260,9 +266,9 @@ impl ImageAtlas {
             } else {
                 s.exposure.is_touched()
                     || (s.live.strong_count() > 0
-                        && if s.page < IMAGE_ATLAS_MAX_PAGES {
+                        && if s.page < cutoff {
                             frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
-                                || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
+                                || s.keep_unshown_gpu_only_reloadable(page, cutoff)
                         } else {
                             page.touched
                         })
@@ -295,11 +301,12 @@ impl ImageAtlas {
             .rposition(|(i, page)| page.live_slots > 0 || held(i))
             .map_or(0, |i| i + 1);
         self.pages.truncate(keep);
-        if self.pages.len() > IMAGE_ATLAS_MAX_PAGES
-            && self.pages[..IMAGE_ATLAS_MAX_PAGES].iter().any(ImagePage::has_free_space)
+        let relocate_cutoff = self.non_standalone_slot_cutoff();
+        if self.pages.len() > relocate_cutoff
+            && self.pages[..relocate_cutoff].iter().any(ImagePage::has_free_space)
         {
             for slot in self.slots.values_mut() {
-                if slot.page >= IMAGE_ATLAS_MAX_PAGES
+                if slot.page >= relocate_cutoff
                     && !self.pages[slot.page].is_standalone_image()
                     && !self.pages[slot.page].is_tail_page()
                 {
@@ -393,18 +400,20 @@ impl ImageAtlas {
                 }
             }
         }
-        if self.unmanaged_pages.len() > IMAGE_ATLAS_MAX_PAGES
-            && self
+        if self.unmanaged_pages.len() > IMAGE_ATLAS_MAX_PAGES {
+            let cutoff = self.non_standalone_slot_cutoff();
+            if self
                 .unmanaged_pages
                 .iter()
-                .filter(|&&i| i < IMAGE_ATLAS_MAX_PAGES)
+                .filter(|&&i| i < cutoff)
                 .any(|&i| self.pages.get(i).is_some_and(ImagePage::has_free_space))
-        {
-            for &key in &self.unmanaged_slots {
-                if let Some(slot) = self.slots.get_mut(&key)
-                    && slot.page >= IMAGE_ATLAS_MAX_PAGES
-                {
-                    slot.relocate = true;
+            {
+                for &key in &self.unmanaged_slots {
+                    if let Some(slot) = self.slots.get_mut(&key)
+                        && slot.page >= cutoff
+                    {
+                        slot.relocate = true;
+                    }
                 }
             }
         }
@@ -415,6 +424,7 @@ impl ImageAtlas {
     /// unmanaged `Pixels` slots and shrinking sparse tables.
     pub(in crate::atlas) fn trim_unused_budgeted(&mut self) {
         let scope = self.budget_scope();
+        let cutoff = self.non_standalone_page_cutoff();
         let mut no_shrink: Vec<bool> = Vec::new();
         let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
@@ -428,7 +438,7 @@ impl ImageAtlas {
                 s.exposure.is_active() || s.live.strong_count() > 0
             } else {
                 s.exposure.is_active()
-                    || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
+                    || s.keep_unshown_gpu_only_reloadable(page, cutoff)
             };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
