@@ -172,6 +172,14 @@ impl Client {
         }
 
         let proxy = resolve_proxy(&self.config.proxy, &url)?;
+        if let Some(ep) = &proxy
+            && ep.scheme == Scheme::Https
+            && self.tls.is_none()
+        {
+            return Err(Error::Tls(
+                "HTTPS proxy requires a configured TlsConnector".to_owned(),
+            ));
+        }
         let http_proxy = if url.scheme() == Scheme::Http {
             proxy.as_ref()
         } else {
@@ -210,6 +218,23 @@ impl Client {
         let shared = SharedDeadline::new(connect_deadline);
         let mut stream: Box<dyn IoStream> = Box::new(DeadlineStream::new(tcp, shared.clone()));
         let mut seed = Vec::new();
+
+        if let Some(ep) = &proxy
+            && ep.scheme == Scheme::Https
+        {
+            let Some(tls) = &self.tls else {
+                return Err(Error::Tls(
+                    "HTTPS proxy requires a configured TlsConnector".to_owned(),
+                ));
+            };
+            stream = match tls.connect(&ep.host, stream) {
+                Ok(upgraded) => upgraded,
+                Err(Error::Io(err)) => return Err(Error::from(err)),
+                Err(err) => return Err(err),
+            };
+            check_deadline(connect_deadline, "connect timeout")?;
+            check_deadline(global_deadline, "request timeout")?;
+        }
 
         if let Some(ep) = &proxy
             && url.scheme() == Scheme::Https

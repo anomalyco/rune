@@ -13,7 +13,7 @@ default = ["runtime", "in-app", "net", "tar-zst", "delta", "ed25519"]
 # host `build.rs` compiles only `winresource`.
 runtime = ["dep:serde", "dep:serde_json", "dep:rune-sha"]
 in-app = ["runtime", "dep:rune-core", "local-tx"]
-net = ["runtime", "dep:ureq", "dep:libc", "dep:schannel", "dep:security-framework"]
+net = ["runtime", "dep:rune-http", "dep:libc", "dep:schannel", "dep:security-framework"]
 tar-zst = ["runtime", "dep:rune-zstd"]
 delta = ["runtime", "dep:rune-patch", "dep:rune-zstd"]
 diff = ["delta"]
@@ -62,11 +62,11 @@ serde_json = { workspace = true, optional = true }
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
 rune-base64 = { workspace = true, optional = true }
 rune-deflate = { workspace = true, default-features = false, optional = true }
+rune-http = { workspace = true, optional = true }
 rune-patch = { workspace = true, optional = true }
 rune-rand = { workspace = true, default-features = false, optional = true }
 rune-sha = { workspace = true, default-features = false, optional = true }
 rune-zstd = { workspace = true, optional = true }
-ureq = { version = "3", default-features = false, optional = true }
 winresource = { version = "0.1", default-features = false, optional = true }
 zeroize = { workspace = true, optional = true }
 

@@ -8,16 +8,17 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read, Write};
 use std::mem::transmute_copy;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
 use std::sync::OnceLock;
+use std::time::Duration;
 
-use ureq::unversioned::transport::{NextTimeout, TransportAdapter};
+use rune_http::IoStream;
 
-use super::{is_ip_literal, tls_error};
+use super::{TlsError, io_to_http_error, is_ip_literal, tls_error};
 
 const SSL_VERIFY_PEER: c_int = 1;
 const SSL_CTRL_MODE: c_int = 33;
@@ -275,7 +276,7 @@ fn try_init_pair(ssl_name: &CStr, crypto_name: &CStr) -> Result<OpenSslClient, S
     })
 }
 
-fn client() -> Result<&'static OpenSslClient, ureq::Error> {
+fn client() -> rune_http::Result<&'static OpenSslClient> {
     let entry = CLIENT.get_or_init(|| {
         const PAIRS: &[(&CStr, &CStr)] = &[
             (c"libssl.so.3", c"libcrypto.so.3"),
@@ -298,7 +299,7 @@ fn client() -> Result<&'static OpenSslClient, ureq::Error> {
 }
 
 struct BioState {
-    sock: TransportAdapter,
+    sock: Box<dyn IoStream>,
     last_err: Option<io::Error>,
 }
 
@@ -469,7 +470,7 @@ pub(super) struct NativeStream {
     state: *mut BioState,
 }
 
-// SAFETY: `SSL*` has no thread affinity when not accessed concurrently, `TransportAdapter` is
+// SAFETY: `SSL*` has no thread affinity when not accessed concurrently, `Box<dyn IoStream>` is
 // `Send`, and `NativeStream` only touches `ssl`/`state` through `&mut self`.
 unsafe impl Send for NativeStream {}
 // SAFETY: `NativeStream` exposes no interior mutability or `&self` access to `ssl` or `state`;
@@ -485,7 +486,7 @@ impl Drop for NativeStream {
     }
 }
 
-pub(super) fn handshake(host: &str, sock: TransportAdapter) -> Result<NativeStream, ureq::Error> {
+pub(super) fn handshake(host: &str, sock: Box<dyn IoStream>) -> rune_http::Result<NativeStream> {
     let client = client()?;
     let api = &client.api;
     let c_host = CString::new(host).map_err(|_| tls_error("TLS host contains NUL byte"))?;
@@ -575,54 +576,34 @@ pub(super) fn handshake(host: &str, sock: TransportAdapter) -> Result<NativeStre
         }
         return Ok(stream);
     }
-    Err(stream.finish_error(rc, "TLS handshake failed"))
+    Err(io_to_http_error(stream.finish_io_error(rc, "TLS handshake failed")))
 }
 
 impl NativeStream {
-    fn finish_error(&mut self, rc: c_int, context: &str) -> ureq::Error {
+    fn finish_io_error(&mut self, rc: c_int, context: &str) -> io::Error {
         // SAFETY: No `SSL_*` call is active while `&mut self` is held.
         let captured = unsafe { (&mut *self.state).last_err.take() };
         // SAFETY: `self.ssl` is valid.
         let code = unsafe { (self.api.ssl_get_error)(self.ssl, rc) };
         let detail = drain_openssl_errors(self.api);
         if let Some(io_err) = captured {
-            return io_err.into();
+            return io_err;
         }
         if code == SSL_ERROR_WANT_READ || code == SSL_ERROR_WANT_WRITE {
-            return io::Error::new(io::ErrorKind::WouldBlock, format!("{context}: would block"))
-                .into();
+            return io::Error::new(io::ErrorKind::WouldBlock, format!("{context}: would block"));
         }
         if code == SSL_ERROR_SYSCALL && rc == 0 {
             return io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("{context}: unexpected EOF"),
-            )
-            .into();
+            );
         }
-        tls_error(format!("{context} (ssl_err={code}): {detail}"))
+        io::Error::other(TlsError(format!("{context} (ssl_err={code}): {detail}")))
     }
+}
 
-    pub(super) fn set_timeout(&mut self, timeout: NextTimeout) {
-        // SAFETY: No `SSL_*` call is active while `&mut self` is held.
-        unsafe { (&mut *self.state).sock.set_timeout(timeout) };
-    }
-
-    pub(super) fn write_all(&mut self, mut buf: &[u8]) -> Result<(), ureq::Error> {
-        while !buf.is_empty() {
-            clear_openssl_errors(self.api);
-            let len = buf.len().min(c_int::MAX as usize) as c_int;
-            // SAFETY: `self.ssl` is valid and `buf` is readable for `len` bytes.
-            let rc = unsafe { (self.api.ssl_write)(self.ssl, buf.as_ptr().cast::<c_void>(), len) };
-            if rc > 0 {
-                buf = &buf[rc as usize..];
-            } else {
-                return Err(self.finish_error(rc, "TLS write failed"));
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn read(&mut self, buf: &mut [u8]) -> Result<usize, ureq::Error> {
+impl Read for NativeStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -639,11 +620,40 @@ impl NativeStream {
             clear_openssl_errors(self.api);
             return Ok(0);
         }
-        Err(self.finish_error(rc, "TLS read failed"))
+        Err(self.finish_io_error(rc, "TLS read failed"))
+    }
+}
+
+impl Write for NativeStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        clear_openssl_errors(self.api);
+        let len = buf.len().min(c_int::MAX as usize) as c_int;
+        // SAFETY: `self.ssl` is valid and `buf` is readable for `len` bytes.
+        let rc = unsafe { (self.api.ssl_write)(self.ssl, buf.as_ptr().cast::<c_void>(), len) };
+        if rc > 0 {
+            Ok(rc as usize)
+        } else {
+            Err(self.finish_io_error(rc, "TLS write failed"))
+        }
     }
 
-    pub(super) fn is_open(&mut self) -> bool {
+    fn flush(&mut self) -> io::Result<()> {
         // SAFETY: No `SSL_*` call is active while `&mut self` is held.
-        unsafe { (&mut *self.state).sock.get_mut().is_open() }
+        unsafe { (&mut *self.state).sock.flush() }
+    }
+}
+
+impl IoStream for NativeStream {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        // SAFETY: No `SSL_*` call is active while `&mut self` is held.
+        unsafe { (&mut *self.state).sock.set_read_timeout(timeout) }
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        // SAFETY: No `SSL_*` call is active while `&mut self` is held.
+        unsafe { (&mut *self.state).sock.set_write_timeout(timeout) }
     }
 }

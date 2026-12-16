@@ -9,15 +9,12 @@
 //!   (TLS 1.2/1.3, `SSL_VERIFY_PEER`, default system verify paths, strict hostname/IP + SNI check).
 
 use std::fmt;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
 use std::io;
 #[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
 use std::net::IpAddr;
 
-use ureq::unversioned::transport::{
-    Buffers as _, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport,
-    TransportAdapter,
-};
+use rune_http::{IoStream, TlsConnector};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -33,9 +30,9 @@ use unix::{NativeStream, handshake};
 #[cfg(windows)]
 use windows::{NativeStream, handshake};
 
-/// Error marker stored inside `ureq::Error::Other` for TLS-layer failures.
+/// Error marker stored inside `io::Error` for post-handshake TLS-layer failures.
 #[derive(Debug)]
-pub(crate) struct TlsError(String);
+pub(crate) struct TlsError(pub(super) String);
 
 impl fmt::Display for TlsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -46,35 +43,50 @@ impl fmt::Display for TlsError {
 impl std::error::Error for TlsError {}
 
 #[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
-pub(super) fn tls_error(msg: impl Into<String>) -> ureq::Error {
-    ureq::Error::Other(Box::new(TlsError(msg.into())))
+pub(super) fn tls_error(msg: impl Into<String>) -> rune_http::Error {
+    rune_http::Error::Tls(msg.into())
 }
 
 /// Returns `true` when `err` originated from the TLS layer rather than raw TCP I/O or a timeout.
-pub(crate) fn is_tls_error(err: &ureq::Error) -> bool {
+pub(crate) fn is_tls_error(err: &rune_http::Error) -> bool {
     match err {
-        ureq::Error::Tls(_) | ureq::Error::TlsRequired => true,
-        ureq::Error::Other(inner) => inner.is::<TlsError>(),
-        ureq::Error::Io(io_err) => io_err.get_ref().is_some_and(|e| e.is::<TlsError>()),
+        rune_http::Error::Tls(_) => true,
+        rune_http::Error::Io(io_err) => io_err.get_ref().is_some_and(|e| e.is::<TlsError>()),
         _ => false,
     }
 }
 
-/// Converts a transport-level `io::Error` from Schannel without swallowing a wrapped
-/// `ureq::Error` (such as a connect or header timeout from [`TransportAdapter`]) or
+/// Converts a handshake `io::Error` into `rune_http::Error`, promoting [`TlsError`] markers to
+/// `rune_http::Error::Tls` while preserving timeouts and raw socket errors.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+pub(super) fn io_to_http_error(err: io::Error) -> rune_http::Error {
+    if err.get_ref().is_some_and(|e| e.is::<TlsError>()) {
+        return rune_http::Error::Tls(err.to_string());
+    }
+    rune_http::Error::from(err)
+}
+
+/// Converts a transport-level `io::Error` from Schannel without swallowing timeouts or
 /// misclassifying raw socket I/O failures as TLS errors.
 #[cfg(windows)]
-pub(super) fn map_io_or_tls(err: io::Error, context: &str) -> ureq::Error {
-    if err.get_ref().is_some_and(|e| e.is::<ureq::Error>()) {
-        return err.into();
-    }
+pub(super) fn map_io_or_tls(err: io::Error, context: &str) -> rune_http::Error {
     if is_raw_network_io_kind(err.kind()) {
-        return ureq::Error::Io(err);
+        return rune_http::Error::from(err);
     }
     tls_error(format!("{context}: {err}"))
 }
 
-#[cfg(windows)]
+/// Tags non-network post-handshake stream errors with [`TlsError`] while preserving raw socket I/O
+/// and timeout errors unchanged.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn map_stream_io_err(err: io::Error, context: &str) -> io::Error {
+    if is_raw_network_io_kind(err.kind()) {
+        return err;
+    }
+    io::Error::other(TlsError(format!("{context}: {err}")))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn is_raw_network_io_kind(kind: io::ErrorKind) -> bool {
     matches!(
         kind,
@@ -100,114 +112,35 @@ pub(super) fn is_ip_literal(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok()
 }
 
-/// `ureq` connector wrapping HTTPS connections with the host OS's native TLS stack.
+/// `rune-http` TLS connector wrapping HTTPS connections with the host OS's native TLS stack.
 #[derive(Debug, Default)]
 pub(crate) struct NativeTlsConnector;
 
 #[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
-impl<In: Transport> Connector<In> for NativeTlsConnector {
-    type Out = Either<In, NativeTlsTransport>;
-
-    fn connect(
-        &self,
-        details: &ConnectionDetails,
-        chained: Option<In>,
-    ) -> Result<Option<Self::Out>, ureq::Error> {
-        let Some(transport) = chained else {
-            return Err(ureq::Error::Tls(
-                "NativeTlsConnector requires a chained transport",
-            ));
-        };
-        if !details.needs_tls() || transport.is_tls() {
-            return Ok(Some(Either::A(transport)));
-        }
-        let authority = details
-            .uri
-            .authority()
-            .ok_or(ureq::Error::Tls("Missing URI authority for TLS"))?;
-        let host = authority.host();
+impl TlsConnector for NativeTlsConnector {
+    fn connect(&self, host: &str, stream: Box<dyn IoStream>) -> rune_http::Result<Box<dyn IoStream>> {
         let bare = host
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(host);
         if bare.is_empty() {
-            return Err(ureq::Error::Tls("Empty host for TLS"));
+            return Err(rune_http::Error::Tls("Empty host for TLS".to_owned()));
         }
-        let mut sock = TransportAdapter::new(
-            Box::new(transport) as Box<dyn Transport>,
-            details.current_time.clone(),
-        );
-        sock.set_timeout(details.timeout);
-        let stream = handshake(bare, sock)?;
-        let buffers = LazyBuffers::new(
-            details.config.input_buffer_size(),
-            details.config.output_buffer_size(),
-        );
-        Ok(Some(Either::B(NativeTlsTransport { buffers, stream })))
+        let upgraded: NativeStream = handshake(bare, stream)?;
+        Ok(Box::new(upgraded))
     }
 }
 
 #[cfg(not(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple")))))]
-impl<In: Transport> Connector<In> for NativeTlsConnector {
-    type Out = In;
-
+impl TlsConnector for NativeTlsConnector {
     fn connect(
         &self,
-        details: &ConnectionDetails,
-        chained: Option<In>,
-    ) -> Result<Option<Self::Out>, ureq::Error> {
-        let Some(transport) = chained else {
-            return Err(ureq::Error::Tls(
-                "NativeTlsConnector requires a chained transport",
-            ));
-        };
-        if !details.needs_tls() || transport.is_tls() {
-            return Ok(Some(transport));
-        }
-        Err(ureq::Error::Tls(
-            "no native TLS backend is available on this target",
+        _host: &str,
+        _stream: Box<dyn IoStream>,
+    ) -> rune_http::Result<Box<dyn IoStream>> {
+        Err(rune_http::Error::Tls(
+            "no native TLS backend is available on this target".to_owned(),
         ))
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
-pub(crate) struct NativeTlsTransport {
-    buffers: LazyBuffers,
-    stream: NativeStream,
-}
-
-#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
-impl fmt::Debug for NativeTlsTransport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NativeTlsTransport").finish()
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
-impl Transport for NativeTlsTransport {
-    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
-        &mut self.buffers
-    }
-
-    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.stream.set_timeout(timeout);
-        self.stream.write_all(&self.buffers.output()[..amount])
-    }
-
-    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        self.stream.set_timeout(timeout);
-        let input = self.buffers.input_append_buf();
-        let amount = self.stream.read(input)?;
-        self.buffers.input_appended(amount);
-        Ok(amount > 0)
-    }
-
-    fn is_open(&mut self) -> bool {
-        self.stream.is_open()
-    }
-
-    fn is_tls(&self) -> bool {
-        true
     }
 }
 

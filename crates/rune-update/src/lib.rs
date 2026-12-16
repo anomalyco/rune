@@ -9,7 +9,7 @@
 //! - [`handoff`]: pure cross-OS `--apply-update` supervisor state machines parameterized over linear resources.
 //! - [`feed`]: built-in update feed adapters (`StaticJsonFeed`, `GitHubReleasesFeed`, `ElectronYamlFeed`, `AnomalyFeed`).
 //! - [`trust`]: canonical domain-separated Ed25519 signature verification, key rotation, and monotonic `sequence` checks.
-//! - [`transport`]: HTTP transport abstraction, streaming [`transport::VerifiedBodyReader`], and optional `ureq` + OS-native TLS backend.
+//! - [`transport`]: HTTP transport abstraction, streaming [`transport::VerifiedBodyReader`], and optional `rune-http` + OS-native TLS backend.
 //! - [`store`], [`hooks`], [`config`], [`service`]: persistence, host hooks, configuration, and off-UI service runner.
 //! - [`fault`]: zero-cost deterministic fault-injection plan/ledger under `test-hooks`.
 //! - [`tx`]: persistent install locking and transactional bundle swap skeleton.

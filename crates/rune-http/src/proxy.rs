@@ -13,14 +13,14 @@ const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvw
 /// Controls how [`crate::Client`] routes requests through an HTTP proxy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ProxyConfig {
-    /// Reads `http_proxy`/`HTTP_PROXY`, `https_proxy`/`HTTPS_PROXY`, and `no_proxy`/`NO_PROXY`
-    /// from the process environment (lowercase takes precedence when non-empty).
+    /// Reads `ALL_PROXY`/`all_proxy`, `HTTPS_PROXY`/`https_proxy`, `HTTP_PROXY`/`http_proxy`,
+    /// and `NO_PROXY`/`no_proxy` from the process environment.
     #[default]
     FromEnv,
     /// Connects directly to every origin host, ignoring proxy environment variables.
     None,
-    /// Routes requests through an explicit `http://[user:pass@]host[:port]` proxy URL, optionally
-    /// bypassing hosts matched by a comma-separated `no_proxy` list.
+    /// Routes requests through an explicit `http://` or `https://[user:pass@]host[:port]` proxy
+    /// URL, optionally bypassing hosts matched by a comma-separated `no_proxy` list.
     Url {
         url: String,
         no_proxy: Option<String>,
@@ -47,6 +47,7 @@ impl ProxyConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProxyEndpoint {
+    pub scheme: Scheme,
     pub host: String,
     pub port: u16,
     pub auth_header: Option<String>,
@@ -170,16 +171,38 @@ fn parse_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
 }
 
 pub(crate) fn resolve_proxy(config: &ProxyConfig, target: &Url) -> Result<Option<ProxyEndpoint>> {
+    resolve_proxy_with(config, target, read_env_var)
+}
+
+pub(crate) fn resolve_proxy_with(
+    config: &ProxyConfig,
+    target: &Url,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<ProxyEndpoint>> {
+    // Matches `ureq` 3.6.0 (`Proxy::try_from_env` / `NoProxy::try_from_env`) precedence:
+    // `ALL_PROXY` -> `all_proxy` -> `HTTPS_PROXY` -> `https_proxy` -> `HTTP_PROXY` ->
+    // `http_proxy`, with `NO_PROXY` -> `no_proxy` bypass (plain HTTP omits `HTTPS_PROXY`).
+    const NO_PROXY_ENV: &[&str] = &["NO_PROXY", "no_proxy"];
+    const HTTPS_PROXY_ENV: &[&str] = &[
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ];
+    const HTTP_PROXY_ENV: &[&str] = &["ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"];
+
     let (raw_url, no_proxy) = match config {
         ProxyConfig::None => return Ok(None),
         ProxyConfig::Url { url, no_proxy } => (Some(url.clone()), no_proxy.clone()),
         ProxyConfig::FromEnv => {
-            let no_proxy = first_non_empty_env("no_proxy", "NO_PROXY");
-            let proxy = match target.scheme() {
-                Scheme::Http => first_non_empty_env("http_proxy", "HTTP_PROXY"),
-                Scheme::Https => first_non_empty_env("https_proxy", "HTTPS_PROXY"),
+            let no_proxy = first_non_empty_env(NO_PROXY_ENV, &lookup);
+            let vars = match target.scheme() {
+                Scheme::Http => HTTP_PROXY_ENV,
+                Scheme::Https => HTTPS_PROXY_ENV,
             };
-            (proxy, no_proxy)
+            (first_non_empty_env(vars, &lookup), no_proxy)
         }
     };
 
@@ -194,7 +217,7 @@ pub(crate) fn resolve_proxy(config: &ProxyConfig, target: &Url) -> Result<Option
     parse_proxy_url(&raw).map(Some)
 }
 
-fn parse_proxy_url(raw: &str) -> Result<ProxyEndpoint> {
+pub(crate) fn parse_proxy_url(raw: &str) -> Result<ProxyEndpoint> {
     let trimmed = raw.trim_ascii();
     if trimmed.is_empty() {
         return Err(Error::ProxyFailed("proxy URL must not be empty".to_owned()));
@@ -204,14 +227,18 @@ fn parse_proxy_url(raw: &str) -> Result<ProxyEndpoint> {
             "proxy URL contains disallowed whitespace, control, or non-ASCII byte".to_owned(),
         ));
     }
-    let (scheme_raw, rest) = trimmed
-        .split_once("://")
-        .ok_or_else(|| Error::ProxyFailed("proxy URL must start with http://".to_owned()))?;
-    if !scheme_raw.eq_ignore_ascii_case("http") {
+    let (scheme_raw, rest) = trimmed.split_once("://").ok_or_else(|| {
+        Error::ProxyFailed("proxy URL must start with http:// or https://".to_owned())
+    })?;
+    let scheme = if scheme_raw.eq_ignore_ascii_case("http") {
+        Scheme::Http
+    } else if scheme_raw.eq_ignore_ascii_case("https") {
+        Scheme::Https
+    } else {
         return Err(Error::ProxyFailed(format!(
-            "unsupported proxy scheme '{scheme_raw}' (only http:// is supported)"
+            "unsupported proxy scheme '{scheme_raw}' (only http:// and https:// are supported)"
         )));
-    }
+    };
     let authority = rest.strip_suffix('/').unwrap_or(rest);
     if authority.contains(['/', '?', '#', '\\']) {
         return Err(Error::ProxyFailed(
@@ -232,9 +259,10 @@ fn parse_proxy_url(raw: &str) -> Result<ProxyEndpoint> {
         (None, authority)
     };
 
-    let (host, port, _) = parse_host_port(hostport, Scheme::Http.default_port())
+    let (host, port, _) = parse_host_port(hostport, scheme.default_port())
         .map_err(|e| Error::ProxyFailed(e.to_string()))?;
     Ok(ProxyEndpoint {
+        scheme,
         host,
         port,
         auth_header,
@@ -292,9 +320,9 @@ pub(crate) fn establish_connect_tunnel(
     Ok(seed)
 }
 
-fn first_non_empty_env(primary: &str, fallback: &str) -> Option<String> {
-    for key in [primary, fallback] {
-        if let Some(val) = read_env_var(key)
+fn first_non_empty_env(keys: &[&str], lookup: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    for key in keys {
+        if let Some(val) = lookup(key)
             && !val.trim_ascii().is_empty()
         {
             return Some(val);

@@ -2,17 +2,18 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::time::Duration;
 
+use rune_http::IoStream;
 use schannel::schannel_cred::{Direction, Protocol, SchannelCred};
 use schannel::tls_stream::{self, HandshakeError, TlsStream};
-use ureq::unversioned::transport::{NextTimeout, TransportAdapter};
 
-use super::{is_ip_literal, map_io_or_tls, tls_error};
+use super::{is_ip_literal, map_io_or_tls, map_stream_io_err, tls_error};
 
-pub(super) struct NativeStream(TlsStream<TransportAdapter>);
+pub(super) struct NativeStream(TlsStream<Box<dyn IoStream>>);
 
-pub(super) fn handshake(host: &str, sock: TransportAdapter) -> Result<NativeStream, ureq::Error> {
+pub(super) fn handshake(host: &str, sock: Box<dyn IoStream>) -> rune_http::Result<NativeStream> {
     let cred = SchannelCred::builder()
         .enabled_protocols(&[Protocol::Tls12, Protocol::Tls13])
         .acquire(Direction::Outbound)
@@ -32,20 +33,34 @@ pub(super) fn handshake(host: &str, sock: TransportAdapter) -> Result<NativeStre
     }
 }
 
-impl NativeStream {
-    pub(super) fn set_timeout(&mut self, timeout: NextTimeout) {
-        self.0.get_mut().set_timeout(timeout);
+impl Read for NativeStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0
+            .read(buf)
+            .map_err(|err| map_stream_io_err(err, "TLS read failed"))
+    }
+}
+
+impl Write for NativeStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .write(buf)
+            .map_err(|err| map_stream_io_err(err, "TLS write failed"))
     }
 
-    pub(super) fn write_all(&mut self, buf: &[u8]) -> Result<(), ureq::Error> {
-        self.0.write_all(buf).map_err(Into::into)
+    fn flush(&mut self) -> io::Result<()> {
+        self.0
+            .flush()
+            .map_err(|err| map_stream_io_err(err, "TLS flush failed"))
+    }
+}
+
+impl IoStream for NativeStream {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.0.get_mut().set_read_timeout(timeout)
     }
 
-    pub(super) fn read(&mut self, buf: &mut [u8]) -> Result<usize, ureq::Error> {
-        self.0.read(buf).map_err(Into::into)
-    }
-
-    pub(super) fn is_open(&mut self) -> bool {
-        self.0.get_mut().get_mut().is_open()
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.0.get_mut().set_write_timeout(timeout)
     }
 }
