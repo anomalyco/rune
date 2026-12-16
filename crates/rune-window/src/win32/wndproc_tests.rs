@@ -4,24 +4,25 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem;
+use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, SC_SCREENSAVE};
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::Pointer::{
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, SC_SCREENSAVE};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Input::Pointer::{
     POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP,
     POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, SC_MAXIMIZE,
     SC_MINIMIZE, SC_RESTORE, SIZE_MAXHIDE, SIZE_MAXIMIZED, SIZE_MAXSHOW, SIZE_MINIMIZED,
     SIZE_RESTORED, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow, TranslateMessage,
     WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERUPDATE, WM_SIZE, WM_SYSCOMMAND,
 };
-use windows::core::BOOL;
+use windows_sys::core::BOOL;
 
 use crate::backend::WindowBackend;
 use crate::dpi::{LogicalSize, PhysicalPosition};
@@ -70,7 +71,7 @@ impl WndProcTestLoop {
         let mut msg = MSG::default();
         // SAFETY: drains all currently queued messages on this test thread without blocking.
         unsafe {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                 super::ignore(TranslateMessage(&msg));
                 DispatchMessageW(&msg);
             }
@@ -98,12 +99,12 @@ impl Drop for HandlerGuard<'_> {
 }
 
 fn cloak_window(hwnd: HWND) {
-    let cloak = BOOL(1);
+    let cloak: BOOL = 1;
     // SAFETY: cloaks `hwnd` so test windows stay hidden even when `WS_VISIBLE` is set.
     super::ignore(unsafe {
         DwmSetWindowAttribute(
             hwnd,
-            DWMWA_CLOAK,
+            DWMWA_CLOAK as u32,
             (&raw const cloak).cast::<c_void>(),
             mem::size_of::<BOOL>() as u32,
         )
@@ -113,7 +114,7 @@ fn cloak_window(hwnd: HWND) {
 fn has_pending_paint(hwnd: HWND) -> bool {
     let mut msg = MSG::default();
     // SAFETY: peeks without removing to check whether `WM_PAINT` is pending for `hwnd`.
-    unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_PAINT, WM_PAINT, PM_NOREMOVE) }.as_bool()
+    unsafe { PeekMessageW(&mut msg, hwnd, WM_PAINT, WM_PAINT, PM_NOREMOVE) != 0 }
 }
 
 #[test]
@@ -141,11 +142,11 @@ fn wm_paint_while_buffering_validates_without_rearming_until_handler_exits() {
             InternalEvent::UserEvent => {
                 assert!(lp.active.runner_shared.should_buffer());
                 // SAFETY: dirties `hwnd` and dispatches synchronous `WM_PAINT` while buffering.
-                super::ignore(InvalidateRect(Some(hwnd), None, false));
-                assert!(GetUpdateRect(hwnd, None, false).as_bool());
-                super::ignore(SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))));
+                super::ignore(InvalidateRect(hwnd, ptr::null(), 0));
+                assert!((GetUpdateRect(hwnd, ptr::null_mut(), 0) != 0));
+                super::ignore(SendMessageW(hwnd, WM_PAINT, 0, 0));
                 assert!(
-                    !GetUpdateRect(hwnd, None, false).as_bool(),
+                    !(GetUpdateRect(hwnd, ptr::null_mut(), 0) != 0),
                     "buffered WM_PAINT must validate the update region via DefWindowProcW"
                 );
                 assert!(
@@ -156,7 +157,7 @@ fn wm_paint_while_buffering_validates_without_rearming_until_handler_exits() {
                 assert_eq!(redraws.get(), 0);
                 // Second `WM_PAINT` while still buffering deduplicates cleanly without re-arming.
                 // SAFETY: dispatches second synchronous `WM_PAINT` while still inside handler.
-                super::ignore(SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))));
+                super::ignore(SendMessageW(hwnd, WM_PAINT, 0, 0));
                 assert!(!has_pending_paint(hwnd));
                 saw_buffered_paint.set(true);
             }
@@ -205,32 +206,32 @@ fn wm_syscommand_masks_low_bits_and_wm_size_syncs_minimized_preserving_maximized
         super::ignore(SendMessageW(
             hwnd,
             WM_SYSCOMMAND,
-            Some(WPARAM((SC_MINIMIZE | 0x0002) as usize)),
-            Some(LPARAM(0)),
+            (SC_MINIMIZE | 0x0002) as usize,
+            0,
         ));
         assert!(win.window_state_lock().window_flags().contains(WindowFlags::MINIMIZED));
 
         super::ignore(SendMessageW(
             hwnd,
             WM_SYSCOMMAND,
-            Some(WPARAM((SC_RESTORE | 0x0002) as usize)),
-            Some(LPARAM(0)),
+            (SC_RESTORE | 0x0002) as usize,
+            0,
         ));
         assert!(!win.window_state_lock().window_flags().contains(WindowFlags::MINIMIZED));
 
         super::ignore(SendMessageW(
             hwnd,
             WM_SYSCOMMAND,
-            Some(WPARAM((SC_MINIMIZE | 0x0004) as usize)),
-            Some(LPARAM(0)),
+            (SC_MINIMIZE | 0x0004) as usize,
+            0,
         ));
         assert!(win.window_state_lock().window_flags().contains(WindowFlags::MINIMIZED));
 
         super::ignore(SendMessageW(
             hwnd,
             WM_SYSCOMMAND,
-            Some(WPARAM((SC_MAXIMIZE | 0x0002) as usize)),
-            Some(LPARAM(0)),
+            (SC_MAXIMIZE | 0x0002) as usize,
+            0,
         ));
         assert!(!win.window_state_lock().window_flags().contains(WindowFlags::MINIMIZED));
 
@@ -238,10 +239,10 @@ fn wm_syscommand_masks_low_bits_and_wm_size_syncs_minimized_preserving_maximized
         let ss = SendMessageW(
             hwnd,
             WM_SYSCOMMAND,
-            Some(WPARAM((SC_SCREENSAVE | 0x0002) as usize)),
-            Some(LPARAM(0)),
+            (SC_SCREENSAVE | 0x0002) as usize,
+            0,
         );
-        assert_eq!(ss, LRESULT(0));
+        assert_eq!(ss, 0);
         win.window_state_lock().fullscreen = None;
         super::ignore(ShowWindow(hwnd, SW_HIDE));
     }
@@ -251,9 +252,9 @@ fn wm_syscommand_masks_low_bits_and_wm_size_syncs_minimized_preserving_maximized
     });
 
     let send_size = |kind: u32| {
-        let lp_dims = LPARAM(((240usize << 16) | 320usize) as isize);
+        let lp_dims = ((240usize << 16) | 320usize) as isize;
         // SAFETY: sends synthetic `WM_SIZE` to verify `WindowFlags` sync on the live HWND.
-        super::ignore(unsafe { SendMessageW(hwnd, WM_SIZE, Some(WPARAM(kind as usize)), Some(lp_dims)) });
+        super::ignore(unsafe { SendMessageW(hwnd, WM_SIZE, kind as usize, lp_dims) });
         win.window_state_lock().window_flags()
     };
 
@@ -326,7 +327,7 @@ fn pointer_phase_classification_and_capture_changed_emit_cancelled() {
     );
     // Hovering update (without `INCONTACT`) must return `None` to promote via `DefWindowProcW`.
     assert_eq!(classify_pointer_phase(POINTER_FLAG_UPDATE), None);
-    assert_eq!(classify_pointer_phase(POINTER_FLAGS(0)), None);
+    assert_eq!(classify_pointer_phase(0), None);
 
     let mut lp = WndProcTestLoop::new();
     let win = lp.create_window(WindowAttributes::default());
@@ -344,21 +345,21 @@ fn pointer_phase_classification_and_capture_changed_emit_cancelled() {
     win.window_state_lock().mouse.last_position = Some(PhysicalPosition::new(42.5, 84.25));
     // SAFETY: dispatches synthetic `WM_POINTERCAPTURECHANGED` to the live test HWND.
     let res1 = unsafe {
-        SendMessageW(win.hwnd(), WM_POINTERCAPTURECHANGED, Some(WPARAM(77)), Some(LPARAM(0)))
+        SendMessageW(win.hwnd(), WM_POINTERCAPTURECHANGED, 77, 0)
     };
-    assert_eq!(res1, LRESULT(0));
+    assert_eq!(res1, 0);
 
     win.window_state_lock().mouse.last_position = None;
     // SAFETY: dispatches second `WM_POINTERCAPTURECHANGED` with no cached cursor position.
     let res2 = unsafe {
-        SendMessageW(win.hwnd(), WM_POINTERCAPTURECHANGED, Some(WPARAM(88)), Some(LPARAM(0)))
+        SendMessageW(win.hwnd(), WM_POINTERCAPTURECHANGED, 88, 0)
     };
-    assert_eq!(res2, LRESULT(0));
+    assert_eq!(res2, 0);
 
     // Unhandled/hovering `WM_POINTERUPDATE` forwards through `DefWindowProcW` without touch events.
     // SAFETY: dispatches synthetic `WM_POINTERUPDATE` with no active pointer history.
     super::ignore(unsafe {
-        SendMessageW(win.hwnd(), WM_POINTERUPDATE, Some(WPARAM(99)), Some(LPARAM(0)))
+        SendMessageW(win.hwnd(), WM_POINTERUPDATE, 99, 0)
     });
 
     let recorded = touches.borrow();

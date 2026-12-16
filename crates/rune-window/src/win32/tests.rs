@@ -4,17 +4,17 @@ use std::time::Duration;
 
 use rune_core::time::now;
 
-use windows::Win32::Foundation::{POINTS, RECT, WPARAM};
-use windows::Win32::UI::Input::Ime::{
+use windows_sys::Win32::Foundation::{HWND, POINTS, RECT};
+use windows_sys::Win32::UI::Input::Ime::{
     ATTR_CONVERTED, ATTR_INPUT, ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CFS_EXCLUDE,
     CFS_POINT, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR,
     IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, IMN_SETCANDIDATEPOS,
     IMN_SETOPENSTATUS,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_2, VK_A, VK_F4, VK_F10, VK_MENU, VK_PACKET, VK_SPACE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WS_CAPTION, WS_EX_CLIENTEDGE,
     WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_SIZEBOX,
 };
@@ -183,7 +183,7 @@ fn maximized_outer_rect_expands_work_area_and_clamps_negative_overhang() {
     );
 
     let clamped = maximized_outer_rect(left_mon, -4, -6);
-    assert_eq!(clamped, left_mon);
+    assert_eq!((clamped.left, clamped.top, clamped.right, clamped.bottom), (left_mon.left, left_mon.top, left_mon.right, left_mon.bottom));
 }
 
 #[test]
@@ -228,14 +228,14 @@ fn utf16_offset_to_utf8_byte_handles_cjk_surrogates_and_resolution() {
         (Some(11), Some(16))
     );
 
-    assert!(!has_preedit_update_flags(GCS_RESULTSTR.0 as isize));
+    assert!(!has_preedit_update_flags(GCS_RESULTSTR as isize));
     for f in [GCS_COMPSTR, GCS_CURSORPOS, GCS_COMPATTR, GCS_COMPCLAUSE] {
-        assert!(has_preedit_update_flags(f.0 as isize));
-        assert!(should_emit_preedit(f.0 as isize, false, false));
+        assert!(has_preedit_update_flags(f as isize));
+        assert!(should_emit_preedit(f as isize, false, false));
     }
-    assert!(should_emit_preedit(GCS_COMPSTR.0 as isize, false, true));
-    assert!(!should_emit_preedit(GCS_COMPSTR.0 as isize, true, true));
-    assert!(!should_emit_preedit(GCS_CURSORPOS.0 as isize, false, true));
+    assert!(should_emit_preedit(GCS_COMPSTR as isize, false, true));
+    assert!(!should_emit_preedit(GCS_COMPSTR as isize, true, true));
+    assert!(!should_emit_preedit(GCS_CURSORPOS as isize, false, true));
 }
 
 #[test]
@@ -288,10 +288,10 @@ fn candidate_window_state_tracks_all_four_indices_and_anchors_bottom_left() {
 
 #[test]
 fn syskeydown_alt_f4_fullscreen_styles_pack_points_and_dpi_refit_guards() {
-    assert!(!should_def_window_proc_syskeydown(WPARAM(usize::from(VK_F4.0))));
-    assert!(should_def_window_proc_syskeydown(WPARAM(usize::from(VK_SPACE.0))));
-    assert!(should_def_window_proc_syskeydown(WPARAM(usize::from(VK_F10.0))));
-    assert!(should_def_window_proc_syskeydown(WPARAM(usize::from(VK_MENU.0))));
+    assert!(!should_def_window_proc_syskeydown(usize::from(VK_F4)));
+    assert!(should_def_window_proc_syskeydown(usize::from(VK_SPACE)));
+    assert!(should_def_window_proc_syskeydown(usize::from(VK_F10)));
+    assert!(should_def_window_proc_syskeydown(usize::from(VK_MENU)));
 
     let maximized = WindowFlags::VISIBLE | WindowFlags::MAXIMIZED;
     assert!(should_refit_maximized_on_dpi_change(maximized, false, true, false));
@@ -314,22 +314,22 @@ fn syskeydown_alt_f4_fullscreen_styles_pack_points_and_dpi_refit_guards() {
     assert_eq!(win_s & WS_SIZEBOX, WS_SIZEBOX);
     assert_eq!(win_ex & WS_EX_WINDOWEDGE, WS_EX_WINDOWEDGE);
     let (fs_s, fs_ex) = (base | WindowFlags::MARKER_BORDERLESS_FULLSCREEN).to_window_styles();
-    assert_eq!((fs_s & WS_OVERLAPPEDWINDOW).0, 0);
+    assert_eq!(fs_s & WS_OVERLAPPEDWINDOW, 0);
     assert_eq!(
-        (fs_ex & (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE)).0,
+        fs_ex & (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE),
         0
     );
 
     let valid = RECT { left: 100, top: 80, right: 720, bottom: 720 };
-    assert!(can_restore_rect_directly(SW_RESTORE.0 as u32, valid, true));
-    assert!(!can_restore_rect_directly(SW_SHOWMAXIMIZED.0 as u32, valid, true));
-    assert!(!can_restore_rect_directly(SW_SHOWMINIMIZED.0 as u32, valid, true));
-    assert!(!can_restore_rect_directly(SW_RESTORE.0 as u32, valid, false));
+    assert!(can_restore_rect_directly(SW_RESTORE as u32, valid, true));
+    assert!(!can_restore_rect_directly(SW_SHOWMAXIMIZED as u32, valid, true));
+    assert!(!can_restore_rect_directly(SW_SHOWMINIMIZED as u32, valid, true));
+    assert!(!can_restore_rect_directly(SW_RESTORE as u32, valid, false));
 
     for (x, y) in [(0i16, 0i16), (-1920, -100), (-1, -1), (i16::MIN, i16::MAX)] {
         let lp = pack_points(POINTS { x, y });
-        assert_eq!(lp.0 as i16, x);
-        assert_eq!((lp.0 >> 16) as i16, y);
+        assert_eq!(lp as i16, x);
+        assert_eq!((lp >> 16) as i16, y);
     }
     // SAFETY: null HWND is a safe no-op smoke test verifying linkage without `SendInput`.
     unsafe { force_window_active(super::show_plan::dummy_null_hwnd()) };
@@ -368,8 +368,7 @@ fn event_loop_enforces_singleton_recreation_attempt_and_destroyed_window_rejects
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use raw_window_handle::HandleError;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
     use crate::backend::WindowBackend;
     use crate::event_loop::{EventLoop, EventLoopError};
@@ -385,7 +384,7 @@ fn event_loop_enforces_singleton_recreation_attempt_and_destroyed_window_rejects
     // SAFETY: `GetCurrentThreadId` takes no arguments.
     let tid = unsafe { GetCurrentThreadId() };
     let destroyed = Arc::new(AtomicBool::new(false));
-    let dummy_hwnd = HWND(std::ptr::with_exposed_provenance_mut::<c_void>(0x1234));
+    let dummy_hwnd = std::ptr::with_exposed_provenance_mut::<c_void>(0x1234);
     let win = super::window::Win32Window::dummy_for_destroyed_test(
         dummy_hwnd,
         Arc::clone(&destroyed),
@@ -399,14 +398,14 @@ fn event_loop_enforces_singleton_recreation_attempt_and_destroyed_window_rejects
 
 struct TestWin32Loop {
     active: super::event_loop::Win32ActiveLoop,
-    hwnds: Vec<windows::Win32::Foundation::HWND>,
+    hwnds: Vec<HWND>,
 }
 
 impl TestWin32Loop {
     fn new() -> Self {
         use std::rc::Rc;
         use std::sync::Arc;
-        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
         // SAFETY: `GetCurrentThreadId` takes no arguments.
         let thread_id = unsafe { GetCurrentThreadId() };
@@ -438,14 +437,14 @@ impl TestWin32Loop {
     }
 
     fn pump_messages(&self) {
-        use windows::Win32::UI::WindowsAndMessaging::{
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
         };
 
         let mut msg = MSG::default();
         // SAFETY: drains all currently queued messages on this test thread without blocking.
         unsafe {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                 super::ignore(TranslateMessage(&msg));
                 DispatchMessageW(&msg);
             }
@@ -455,7 +454,7 @@ impl TestWin32Loop {
 
 impl Drop for TestWin32Loop {
     fn drop(&mut self) {
-        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
         self.pump_messages();
         super::event_loop::close_exec_queue(&self.active.exec_tasks);
@@ -479,7 +478,7 @@ impl Drop for TestHandlerGuard<'_> {
 #[test]
 fn win32_window_creation_with_logical_size_and_reentrant_set_window_pos_never_deadlocks() {
     use std::cell::RefCell;
-    use windows::Win32::UI::WindowsAndMessaging::{
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
     };
 
@@ -519,7 +518,7 @@ fn win32_window_creation_with_logical_size_and_reentrant_set_window_pos_never_de
     super::ignore(unsafe {
         SetWindowPos(
             win.hwnd(),
-            None,
+            std::ptr::null_mut(),
             64,
             64,
             480,
@@ -536,8 +535,7 @@ fn win32_window_creation_with_logical_size_and_reentrant_set_window_pos_never_de
 #[test]
 fn windowposchanging_and_dpichanged_reenter_without_holding_window_state_lock() {
     use std::cell::Cell;
-    use windows::Win32::Foundation::LPARAM;
-    use windows::Win32::UI::WindowsAndMessaging::{
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
         SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, WINDOWPOS, WM_DPICHANGED,
         WM_WINDOWPOSCHANGING,
     };
@@ -563,10 +561,10 @@ fn windowposchanging_and_dpichanged_reenter_without_holding_window_state_lock() 
         flags: SWP_NOZORDER | SWP_NOACTIVATE,
         ..Default::default()
     };
-    let wp_lparam = LPARAM((&raw mut wp).expose_provenance() as isize);
+    let wp_lparam = (&raw mut wp).expose_provenance() as isize;
     // SAFETY: `wp` remains live on this stack during synchronous `SendMessageW`.
     super::ignore(unsafe {
-        SendMessageW(win.hwnd(), WM_WINDOWPOSCHANGING, Some(WPARAM(0)), Some(wp_lparam))
+        SendMessageW(win.hwnd(), WM_WINDOWPOSCHANGING, 0, wp_lparam)
     });
     win.set_fullscreen(None);
 
@@ -597,24 +595,24 @@ fn windowposchanging_and_dpichanged_reenter_without_holding_window_state_lock() 
                     flags: SWP_NOZORDER | SWP_NOACTIVATE,
                     ..Default::default()
                 };
-                let nested_lp = LPARAM((&raw mut nested).expose_provenance() as isize);
+                let nested_lp = (&raw mut nested).expose_provenance() as isize;
                 // SAFETY: `nested` remains live on this stack during synchronous `SendMessageW`.
                 super::ignore(SendMessageW(
                     win.hwnd(),
                     WM_WINDOWPOSCHANGING,
-                    Some(WPARAM(0)),
-                    Some(nested_lp),
+                    0,
+                    nested_lp,
                 ));
             }
         });
     }
 
     let mut suggested = RECT { left: 50, top: 50, right: 550, bottom: 450 };
-    let dpi_wparam = WPARAM(((new_dpi << 16) | new_dpi) as usize);
-    let dpi_lparam = LPARAM((&raw mut suggested).expose_provenance() as isize);
+    let dpi_wparam = ((new_dpi << 16) | new_dpi) as usize;
+    let dpi_lparam = (&raw mut suggested).expose_provenance() as isize;
     // SAFETY: `suggested` remains live on this stack during synchronous `WM_DPICHANGED`.
     super::ignore(unsafe {
-        SendMessageW(win.hwnd(), WM_DPICHANGED, Some(dpi_wparam), Some(dpi_lparam))
+        SendMessageW(win.hwnd(), WM_DPICHANGED, dpi_wparam, dpi_lparam)
     });
 
     assert!(
@@ -735,9 +733,8 @@ fn event_loop_runner_drains_events_buffered_during_redraw_requested_and_about_to
 fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_win32() {
     use std::cell::RefCell;
     use std::sync::Arc;
-    use windows::Win32::Foundation::LPARAM;
-    use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::WindowsAndMessaging::{
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
         PostMessageW, SendMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
     };
 
@@ -782,24 +779,24 @@ fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_
         });
     }
 
-    let down_lp = LPARAM(0x001E_0001);
-    let up_lp = LPARAM((0xC01E_0001u32 as i32) as isize);
+    let down_lp = 0x001E_0001;
+    let up_lp = (0xC01E_0001u32 as i32) as isize;
     // Queue `WM_CHAR` before synchronous `WM_KEYDOWN` so `KeyEventBuilder` takes the paired
     // `WM_KEYDOWN` -> `WM_CHAR` path, then pump to exercise `LayoutCache::current_layout()` in
     // `WM_CHAR` as well as `WM_KEYUP`.
     // SAFETY: posts/sends keyboard messages to the live test HWND owned by this thread.
     unsafe {
         super::ignore(PostMessageW(
-            Some(win.hwnd()),
+            win.hwnd(),
             WM_CHAR,
-            WPARAM('a' as usize),
+            'a' as usize,
             down_lp,
         ));
         super::ignore(SendMessageW(
             win.hwnd(),
             WM_KEYDOWN,
-            Some(WPARAM(usize::from(VK_A.0))),
-            Some(down_lp),
+            usize::from(VK_A),
+            down_lp,
         ));
     }
     lp.pump_messages();
@@ -808,8 +805,8 @@ fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_
         super::ignore(SendMessageW(
             win.hwnd(),
             WM_KEYUP,
-            Some(WPARAM(usize::from(VK_A.0))),
-            Some(up_lp),
+            usize::from(VK_A),
+            up_lp,
         ));
     }
 
@@ -822,7 +819,7 @@ fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_
 fn cursor_visibility_and_destroyed_window_grab_never_block_background_caller() {
     use std::sync::{Arc, mpsc};
     use std::thread;
-    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
     use crate::backend::WindowBackend;
     use crate::event_loop::ExternalError;

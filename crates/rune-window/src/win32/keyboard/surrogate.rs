@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_PACKET};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_PACKET};
 
 use crate::event::{ElementState, KeyEvent};
 use crate::keyboard::{Key, KeyLocation, NativeKey, NativeKeyCode, PhysicalKey, SmolStr};

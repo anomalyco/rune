@@ -1,7 +1,7 @@
 //! Per-window IMM32 candidate list placement tracking across all 4 Win32 indices (`0..4`).
 
-use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::UI::Input::Ime::{
+use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, IMN_CHANGECANDIDATE,
     IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
 };

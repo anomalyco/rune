@@ -1,17 +1,17 @@
 //! Win32 monitor enumeration, geometry, DPI scale, and display mode queries.
 
 use std::collections::BTreeSet;
-use std::{io, mem};
+use std::{io, mem, ptr};
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Gdi::{
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
     DEVMODEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
-    ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
+    ENUM_CURRENT_SETTINGS,
     EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW, HDC, HMONITOR,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW,
     MonitorFromPoint, MonitorFromWindow,
 };
-use windows::core::{BOOL, PCWSTR};
+use windows_sys::core::BOOL;
 
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeInfo};
@@ -25,10 +25,10 @@ unsafe extern "system" fn monitor_enum_proc(
     _place: *mut RECT,
     data: LPARAM,
 ) -> BOOL {
-    let ptr = std::ptr::with_exposed_provenance_mut::<Vec<HMONITOR>>(data.0 as usize);
+    let ptr = std::ptr::with_exposed_provenance_mut::<Vec<HMONITOR>>(data as usize);
     // SAFETY: `EnumDisplayMonitors` passes the live `&mut Vec<HMONITOR>` synchronously on this thread.
     unsafe { (*ptr).push(hmonitor) };
-    BOOL(1)
+    1
 }
 
 /// Enumerates all attached Win32 display monitors.
@@ -37,7 +37,7 @@ pub(crate) fn available_monitors() -> Vec<MonitorHandle> {
     let raw_ptr = (&raw mut raw).expose_provenance();
     // SAFETY: `monitor_enum_proc` executes synchronously before `EnumDisplayMonitors` returns.
     crate::win32::ignore(unsafe {
-        EnumDisplayMonitors(None, None, Some(monitor_enum_proc), LPARAM(raw_ptr as isize))
+        EnumDisplayMonitors(ptr::null_mut(), ptr::null(), Some(monitor_enum_proc), raw_ptr as isize)
     });
     raw.into_iter().map(monitor_handle_from_hmonitor).collect()
 }
@@ -63,7 +63,7 @@ pub(crate) fn get_monitor_info(hmonitor: HMONITOR) -> io::Result<MONITORINFOEXW>
     let mut info: MONITORINFOEXW = unsafe { mem::zeroed() };
     info.monitorInfo.cbSize = mem::size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: `MONITORINFOEXW` begins with `MONITORINFO` and `cbSize` is initialized.
-    let ok = unsafe { GetMonitorInfoW(hmonitor, (&raw mut info).cast::<MONITORINFO>()).as_bool() };
+    let ok = unsafe { GetMonitorInfoW(hmonitor, (&raw mut info).cast::<MONITORINFO>()) != 0 };
     if ok { Ok(info) } else { Err(io::Error::last_os_error()) }
 }
 
@@ -95,7 +95,7 @@ pub(crate) fn monitor_handle_from_hmonitor(hmonitor: HMONITOR) -> MonitorHandle 
         position,
         scale_factor,
         refresh_rate_millihertz,
-        native_id: MonitorNativeId::Windows { hmonitor: hmonitor.0 as isize, device_name },
+        native_id: MonitorNativeId::Windows { hmonitor: hmonitor as isize, device_name },
         video_modes: Vec::new(),
     };
     MonitorHandle::with_lazy_video_modes(base, load_win32_video_modes)
@@ -119,12 +119,12 @@ fn query_refresh_rate_millihertz(info: &MONITORINFOEXW) -> Option<u32> {
     // SAFETY: `szDevice` is NUL-terminated UTF-16 and `mode.dmSize` is initialized.
     let ok = unsafe {
         EnumDisplaySettingsExW(
-            PCWSTR(info.szDevice.as_ptr()),
+            info.szDevice.as_ptr(),
             ENUM_CURRENT_SETTINGS,
             &mut mode,
-            ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            0,
         )
-        .as_bool()
+         != 0
     };
     (ok && mode.dmDisplayFrequency > 0).then(|| mode.dmDisplayFrequency.saturating_mul(1000))
 }
@@ -140,12 +140,12 @@ fn query_video_modes_for_device(device_wide: &[u16]) -> Vec<VideoModeInfo> {
         // SAFETY: `device_wide` is NUL-terminated UTF-16 from `encode_wide` and `mode.dmSize` is initialized.
         let ok = unsafe {
             EnumDisplaySettingsExW(
-                PCWSTR(device_wide.as_ptr()),
-                ENUM_DISPLAY_SETTINGS_MODE(index),
+                device_wide.as_ptr(),
+                index,
                 &mut mode,
-                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+                0,
             )
-            .as_bool()
+             != 0
         };
         if !ok {
             break;
@@ -176,12 +176,12 @@ pub(crate) fn find_matching_devmode(
         // SAFETY: `szDevice` is NUL-terminated UTF-16 and `mode.dmSize` is initialized.
         let ok = unsafe {
             EnumDisplaySettingsExW(
-                PCWSTR(info.szDevice.as_ptr()),
-                ENUM_DISPLAY_SETTINGS_MODE(index),
+                info.szDevice.as_ptr(),
+                index,
                 &mut mode,
-                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+                0,
             )
-            .as_bool()
+             != 0
         };
         if !ok {
             return None;

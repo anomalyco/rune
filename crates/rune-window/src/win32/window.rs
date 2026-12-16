@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem;
 use std::num::NonZeroIsize;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
@@ -13,36 +13,35 @@ use raw_window_handle::{
     DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, Win32WindowHandle,
     WindowHandle, WindowsDisplayHandle,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, POINTS, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, POINTS, RECT};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWINDOWATTRIBUTE, DwmEnableBlurBehindWindow, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{
+use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, CreateRectRgn, DeleteObject, InvalidateRgn, RDW_INTERNALPAINT, RedrawWindow,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetActiveWindow, MAPVK_VK_TO_VSC, MapVirtualKeyW, ReleaseCapture, ToUnicode,
     VK_SPACE,
 };
-use windows::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
     EnableMenuItem, FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
     FlashWindowEx, GWLP_HINSTANCE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMenu,
-    GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, HMENU, HTBOTTOM, HTBOTTOMLEFT,
+    GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindowVisible,
-    LoadCursorW, MENU_ITEM_FLAGS, MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NID_READY, PostMessageW,
+    LoadCursorW, MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NID_READY, PostMessageW,
     RegisterClassExW, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_DIGITIZER,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetCursorPos,
     SetForegroundWindow, SetMenuDefaultItem, SetWindowDisplayAffinity, SetWindowPos,
     SetWindowTextW, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WNDCLASSEXW,
 };
-use windows::core::{BOOL, PCWSTR};
+use rune_core::com::HResult;
 
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
@@ -114,14 +113,11 @@ impl Win32Window {
         let parent = match attributes.windows.owner {
             Some(owner) => {
                 flags.set(WindowFlags::POPUP, true);
-                Some(HWND(std::ptr::with_exposed_provenance_mut::<c_void>(owner as usize)))
+                ptr::with_exposed_provenance_mut::<c_void>(owner as usize)
             }
-            None => { flags.set(WindowFlags::ON_TASKBAR, true); None }
+            None => { flags.set(WindowFlags::ON_TASKBAR, true); ptr::null_mut() }
         };
-        let menu = attributes
-            .windows
-            .menu
-            .map(|m| HMENU(std::ptr::with_exposed_provenance_mut::<c_void>(m as usize)));
+        let menu = attributes.windows.menu.map_or(ptr::null_mut(), |m| ptr::with_exposed_provenance_mut::<c_void>(m as usize));
         let fullscreen = attributes.fullscreen.clone();
         let maximized = attributes.maximized;
         // Fast launch & multi-DPI accuracy: spawn directly at physical `(x, y, w, h)` when provided.
@@ -136,15 +132,15 @@ impl Win32Window {
         // SAFETY: `initdata` stays live on this stack throughout synchronous `WM_NCCREATE`/`WM_CREATE`.
         let handle = unsafe {
             CreateWindowExW(
-                ex_style, PCWSTR(class_name.as_ptr()), PCWSTR(title.as_ptr()), style,
+                ex_style, class_name.as_ptr(), title.as_ptr(), style,
                 x, y, width, height, parent, menu,
-                Some(get_instance_handle().into()), Some((&raw mut initdata).cast::<c_void>()),
+                get_instance_handle(), (&raw mut initdata).cast::<c_void>(),
             )
         };
         if let Err(panic_err) = event_loop.runner_shared.take_panic_error() {
             std::panic::resume_unwind(panic_err);
         }
-        let _hwnd = handle.map_err(|err| OsError::new(format!("CreateWindowExW failed: {err}")))?;
+        if handle.is_null() { return Err(OsError::new(format!("CreateWindowExW failed: {}", io::Error::last_os_error()))); }
         let win = initdata
             .window
             .ok_or_else(|| OsError::new("CreateWindowExW completed without initializing window"))?;
@@ -178,7 +174,7 @@ impl Win32Window {
     fn set_dwm_attr<T>(&self, attr: DWMWINDOWATTRIBUTE, val: &T) {
         // SAFETY: `val` is a valid aligned DWM attribute payload of size `size_of::<T>()`.
         crate::win32::ignore(unsafe {
-            DwmSetWindowAttribute(self.hwnd(), attr, (val as *const T).cast::<c_void>(), mem::size_of::<T>() as u32)
+            DwmSetWindowAttribute(self.hwnd(), attr as u32, (val as *const T).cast::<c_void>(), mem::size_of::<T>() as u32)
         });
     }
 
@@ -216,7 +212,7 @@ impl Win32Window {
                 crate::win32::ignore(GetCursorPos(&mut pos));
                 crate::win32::ignore(ReleaseCapture());
                 let packed = pack_points(POINTS { x: pos.x as i16, y: pos.y as i16 });
-                crate::win32::ignore(PostMessageW(Some(hwnd), WM_NCLBUTTONDOWN, WPARAM(wparam), packed));
+                crate::win32::ignore(PostMessageW(hwnd, WM_NCLBUTTONDOWN, wparam, packed));
             }
         });
     }
@@ -234,7 +230,7 @@ impl Win32Window {
             destroyed,
             thread_executor: EventLoopThreadExecutor::new(
                 thread_id,
-                HWND::default(),
+                ptr::null_mut(),
                 super::event_loop::closed_exec_queue(),
             ),
         }
@@ -263,7 +259,7 @@ impl Drop for Win32Window {
         self.thread_executor.execute_in_thread(move || {
             guard.restore_now();
             // SAFETY: destroys the HWND on the UI thread that owns it.
-            crate::win32::ignore(unsafe { PostMessageW(Some(window.raw()), DESTROY_MSG_ID.get(), WPARAM(0), LPARAM(0)) });
+            crate::win32::ignore(unsafe { PostMessageW(window.raw(), DESTROY_MSG_ID.get(), 0, 0) });
         });
     }
 }
@@ -273,7 +269,7 @@ impl WindowBackend for Win32Window {
         if self.destroyed.load(Ordering::Acquire) || !self.thread_executor.in_event_loop_thread() {
             return Err(HandleError::Unavailable);
         }
-        let nz_hwnd = NonZeroIsize::new(self.hwnd().0 as isize).ok_or(HandleError::Unavailable)?;
+        let nz_hwnd = NonZeroIsize::new(self.hwnd() as isize).ok_or(HandleError::Unavailable)?;
         let mut handle = Win32WindowHandle::new(nz_hwnd);
         // SAFETY: queries `GWLP_HINSTANCE` of our live `HWND`.
         handle.hinstance = NonZeroIsize::new(unsafe { get_window_long(self.hwnd(), GWLP_HINSTANCE) });
@@ -293,16 +289,16 @@ impl WindowBackend for Win32Window {
     fn request_redraw(&self) {
         self.window_state_lock().redraw_requested = true;
         // SAFETY: marks `hwnd` for an internal `WM_PAINT`.
-        crate::win32::ignore(unsafe { RedrawWindow(Some(self.hwnd()), None, None, RDW_INTERNALPAINT) });
+        crate::win32::ignore(unsafe { RedrawWindow(self.hwnd(), ptr::null(), ptr::null_mut(), RDW_INTERNALPAINT) });
     }
     fn reset_dead_keys(&self) {
         // SAFETY: feeds an empty keyboard state for `VK_SPACE` to clear any pending dead-key state.
         unsafe {
-            let vk = u32::from(VK_SPACE.0);
+            let vk = u32::from(VK_SPACE);
             let sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
             let kbd = [0u8; 256];
             let mut buf = [0u16; 8];
-            let _ = ToUnicode(vk, sc, Some(&kbd), &mut buf, 0);
+            let _ = ToUnicode(vk, sc, kbd.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 0);
         }
     }
     fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
@@ -324,10 +320,10 @@ impl WindowBackend for Win32Window {
             // SAFETY: moves `hwnd` on the UI thread outside any lock without resizing or activating.
             unsafe {
                 crate::win32::ignore(SetWindowPos(
-                    hwnd, None, pos.x, pos.y, 0, 0,
+                    hwnd, ptr::null_mut(), pos.x, pos.y, 0, 0,
                     SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
                 ));
-                crate::win32::ignore(InvalidateRgn(hwnd, None, false));
+                crate::win32::ignore(InvalidateRgn(hwnd, ptr::null_mut(), 0));
             }
         });
     }
@@ -363,7 +359,7 @@ impl WindowBackend for Win32Window {
     fn set_title(&self, title: &str) {
         let wide = encode_wide(title);
         // SAFETY: `wide` is NUL-terminated UTF-16.
-        crate::win32::ignore(unsafe { SetWindowTextW(self.hwnd(), PCWSTR(wide.as_ptr())) });
+        crate::win32::ignore(unsafe { SetWindowTextW(self.hwnd(), wide.as_ptr()) });
     }
     fn title(&self) -> String {
         // SAFETY: queries UTF-16 length and reads window title text.
@@ -373,7 +369,7 @@ impl WindowBackend for Win32Window {
                 return String::new();
             }
             let mut buf = vec![0u16; (len as usize) + 1];
-            let read = GetWindowTextW(self.hwnd(), &mut buf);
+            let read = GetWindowTextW(self.hwnd(), buf.as_mut_ptr(), buf.len() as i32);
             decode_wide(&buf[..read as usize]).to_string_lossy().into_owned()
         }
     }
@@ -381,7 +377,7 @@ impl WindowBackend for Win32Window {
     fn set_visible(&self, visible: bool) { self.update_flags(move |f| f.set(WindowFlags::VISIBLE, visible)); }
     fn is_visible(&self) -> Option<bool> {
         // SAFETY: lock-free Win32 visibility query; stays accurate even after direct `ShowWindow`.
-        Some(unsafe { IsWindowVisible(self.hwnd()) }.as_bool())
+        Some(unsafe { IsWindowVisible(self.hwnd()) } != 0)
     }
     fn set_resizable(&self, resizable: bool) { self.update_flags(move |f| f.set(WindowFlags::RESIZABLE, resizable)); }
     fn is_resizable(&self) -> bool { self.window_state_lock().window_flags.contains(WindowFlags::RESIZABLE) }
@@ -509,9 +505,8 @@ impl WindowBackend for Win32Window {
                 self.thread_executor.execute_in_thread(move || {
                     // SAFETY: loads and applies stock cursor on the UI thread.
                     unsafe {
-                        if let Ok(hc) = LoadCursorW(None, to_windows_cursor(icon)) {
-                            let _ = SetCursor(Some(hc));
-                        }
+                        let hc = LoadCursorW(ptr::null_mut(), to_windows_cursor(icon));
+                        if !hc.is_null() { let _ = SetCursor(hc); }
                     }
                 });
             }
@@ -524,7 +519,7 @@ impl WindowBackend for Win32Window {
                     drop(retired);
                     self.thread_executor.execute_in_thread(move || {
                         // SAFETY: applies owned custom cursor handle on the UI thread.
-                        let _ = unsafe { SetCursor(Some(raii.as_raw_handle())) };
+                        let _ = unsafe { SetCursor(raii.as_raw_handle()) };
                     });
                 }
                 Err(err) => crate::diag_log!(warn, "failed to create Win32 custom cursor: {err}"),
@@ -535,11 +530,11 @@ impl WindowBackend for Win32Window {
         let pos = position.to_physical::<i32>(self.scale_factor());
         let mut pt = POINT { x: pos.x, y: pos.y };
         // SAFETY: converts client coordinates to screen coordinates and warps cursor.
-        if !unsafe { ClientToScreen(self.hwnd(), &mut pt) }.as_bool() {
+        if unsafe { ClientToScreen(self.hwnd(), &mut pt) } == 0 {
             return Err(ExternalError::Os(OsError::new(io::Error::last_os_error().to_string())));
         }
         // SAFETY: sets cursor position in virtual desktop coordinates.
-        unsafe { SetCursorPos(pt.x, pt.y) }.map_err(|e| ExternalError::Os(OsError::new(e.to_string())))
+        if unsafe { SetCursorPos(pt.x, pt.y) } != 0 { Ok(()) } else { Err(ExternalError::Os(OsError::new(io::Error::last_os_error().to_string()))) }
     }
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), ExternalError> {
         if self.destroyed.load(Ordering::Acquire) { return Err(ExternalError::Ignored); }
@@ -595,21 +590,21 @@ impl WindowBackend for Win32Window {
         // SAFETY: pops up the window's system menu at `pt` and posts any chosen `WM_SYSCOMMAND`.
         unsafe {
             crate::win32::ignore(ClientToScreen(self.hwnd(), &mut pt));
-            let hmenu = GetSystemMenu(self.hwnd(), false);
-            if hmenu.0.is_null() {
+            let hmenu = GetSystemMenu(self.hwnd(), 0);
+            if hmenu.is_null() {
                 return;
             }
             let (max, enabled, resizable) = (self.is_maximized(), self.enabled_buttons(), self.is_resizable());
-            let item = |ok: bool| MF_BYCOMMAND | MENU_ITEM_FLAGS(if ok { MFS_ENABLED.0 } else { MFS_DISABLED.0 });
+            let item = |ok: bool| MF_BYCOMMAND | if ok { MFS_ENABLED } else { MFS_DISABLED };
             crate::win32::ignore(EnableMenuItem(hmenu, SC_RESTORE, item(max)));
             crate::win32::ignore(EnableMenuItem(hmenu, SC_MOVE, item(!max)));
             crate::win32::ignore(EnableMenuItem(hmenu, SC_SIZE, item(!max && resizable)));
             crate::win32::ignore(EnableMenuItem(hmenu, SC_MINIMIZE, item(enabled.contains(WindowButtons::MINIMIZE))));
             crate::win32::ignore(EnableMenuItem(hmenu, SC_MAXIMIZE, item(!max && enabled.contains(WindowButtons::MAXIMIZE))));
             crate::win32::ignore(SetMenuDefaultItem(hmenu, u32::MAX, 0));
-            let cmd = TrackPopupMenu(hmenu, TPM_LEFTALIGN | TPM_RETURNCMD, pt.x, pt.y, Some(0), self.hwnd(), None);
-            if cmd.0 != 0 {
-                crate::win32::ignore(PostMessageW(Some(self.hwnd()), WM_SYSCOMMAND, WPARAM(cmd.0 as usize), LPARAM(0)));
+            let cmd = TrackPopupMenu(hmenu, TPM_LEFTALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, self.hwnd(), ptr::null());
+            if cmd != 0 {
+                crate::win32::ignore(PostMessageW(self.hwnd(), WM_SYSCOMMAND, cmd as usize, 0));
             }
         }
     }
@@ -625,7 +620,7 @@ impl WindowBackend for Win32Window {
 impl Win32Window {
     pub(crate) fn windows_set_enable(&self, enabled: bool) {
         // SAFETY: enables or disables user input on `self.hwnd()`.
-        crate::win32::ignore(unsafe { EnableWindow(self.hwnd(), enabled) });
+        crate::win32::ignore(unsafe { EnableWindow(self.hwnd(), i32::from(enabled)) });
     }
     pub(crate) fn windows_set_taskbar_icon(&self, taskbar_icon: Option<Icon>) { self.apply_window_icon(taskbar_icon, IconType::Big); }
     pub(crate) fn windows_set_skip_taskbar(&self, skip: bool) {
@@ -637,11 +632,11 @@ impl Win32Window {
         });
     }
     pub(crate) fn windows_set_undecorated_shadow(&self, shadow: bool) { self.update_flags(move |f| f.set(WindowFlags::MARKER_UNDECORATED_SHADOW, shadow)); }
-    pub(crate) fn windows_set_system_backdrop(&self, backdrop_type: BackdropType) { self.set_dwm_attr(DWMWA_SYSTEMBACKDROP_TYPE, &DWM_SYSTEMBACKDROP_TYPE(backdrop_type as i32)); }
+    pub(crate) fn windows_set_system_backdrop(&self, backdrop_type: BackdropType) { self.set_dwm_attr(DWMWA_SYSTEMBACKDROP_TYPE, &(backdrop_type as i32)); }
     pub(crate) fn windows_set_border_color(&self, color: Option<WinColor>) { self.set_dwm_attr(DWMWA_BORDER_COLOR, &color.unwrap_or(WinColor::NONE).0); }
     pub(crate) fn windows_set_title_background_color(&self, color: Option<WinColor>) { self.set_dwm_attr(DWMWA_CAPTION_COLOR, &color.unwrap_or(WinColor::NONE).0); }
     pub(crate) fn windows_set_title_text_color(&self, color: WinColor) { self.set_dwm_attr(DWMWA_TEXT_COLOR, &color.0); }
-    pub(crate) fn windows_set_corner_preference(&self, preference: CornerPreference) { self.set_dwm_attr(DWMWA_WINDOW_CORNER_PREFERENCE, &DWM_WINDOW_CORNER_PREFERENCE(preference as i32)); }
+    pub(crate) fn windows_set_corner_preference(&self, preference: CornerPreference) { self.set_dwm_attr(DWMWA_WINDOW_CORNER_PREFERENCE, &(preference as i32)); }
 }
 
 /// Stack-allocated creation context threaded through `CreateWindowExW` into `WM_NCCREATE`/`WM_CREATE`.
@@ -718,13 +713,13 @@ impl InitData<'_> {
             unsafe {
                 let region = CreateRectRgn(0, 0, -1, -1);
                 let bb = DWM_BLURBEHIND {
-                    dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: BOOL(1),
-                    hRgnBlur: region, fTransitionOnMaximized: BOOL(0),
+                    dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: 1,
+                    hRgnBlur: region, fTransitionOnMaximized: 0,
                 };
-                if let Err(err) = DwmEnableBlurBehindWindow(win.hwnd(), &bb) {
+                if let Err(err) = HResult(DwmEnableBlurBehindWindow(win.hwnd(), &bb)).ok() {
                     crate::diag_log!(warn, "DwmEnableBlurBehindWindow failed: {err}");
                 }
-                crate::win32::ignore(DeleteObject(region.into()));
+                crate::win32::ignore(DeleteObject(region));
             }
         }
         if self.attributes.windows.skip_taskbar { win.windows_set_skip_taskbar(true); }
@@ -753,8 +748,8 @@ pub(crate) unsafe fn register_window_class(class_name: &[u16]) {
         cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(public_window_callback),
-        hInstance: get_instance_handle().into(),
-        lpszClassName: PCWSTR(class_name.as_ptr()),
+        hInstance: get_instance_handle(),
+        lpszClassName: class_name.as_ptr(),
         ..Default::default()
     };
     // SAFETY: `class_name` is NUL-terminated UTF-16; duplicate registrations are harmless.
@@ -764,13 +759,13 @@ pub(crate) unsafe fn register_window_class(class_name: &[u16]) {
 /// Brings `handle` to foreground via `AllowSetForegroundWindow` + `SetForegroundWindow`.
 pub(crate) unsafe fn force_window_active(handle: HWND) {
     // SAFETY: permits current process to move foreground focus without synthetic Alt keys.
-    if unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) }.is_ok() { crate::win32::ignore(unsafe { SetForegroundWindow(handle) }); }
+    if unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) } != 0 { crate::win32::ignore(unsafe { SetForegroundWindow(handle) }); }
 }
 
 fn client_inner_size(hwnd: HWND) -> PhysicalSize<u32> {
     let mut r = RECT::default();
     // SAFETY: queries client dimensions of `hwnd`.
-    if unsafe { GetClientRect(hwnd, &mut r) }.is_ok() {
+    if unsafe { GetClientRect(hwnd, &mut r) } != 0 {
         PhysicalSize::new((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
     } else { PhysicalSize::new(0, 0) }
 }
@@ -782,5 +777,5 @@ fn apply_cursor_grab(state: &Mutex<WindowState>, hwnd: HWND, mode: CursorGrabMod
 }
 /// Packs signed 16-bit screen `(x, y)` coordinates by value into a Win32 `LPARAM`.
 #[inline] pub(crate) fn pack_points(points: POINTS) -> LPARAM {
-    LPARAM((u32::from(points.x as u16) | (u32::from(points.y as u16) << 16)) as isize)
+    (u32::from(points.x as u16) | (u32::from(points.y as u16) << 16)) as isize
 }

@@ -3,18 +3,17 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HWND_MESSAGE, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE,
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, SendMessageW,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_PASTE, WM_XBUTTONDBLCLK,
     WS_CAPTION, WS_MAXIMIZE, WS_VISIBLE,
 };
-use windows::core::PCWSTR;
 
 use crate::event::WindowEvent;
 use crate::window::{Theme, WindowAttributes};
@@ -70,23 +69,23 @@ pub(crate) fn create_standalone_hwnd(
     // SAFETY: registers the Win32 window class backed by `public_window_callback`.
     unsafe { register_window_class(&class_name) };
     let mut flags = WindowFlags::empty();
-    if (style & WS_CAPTION.0) == WS_CAPTION.0 { flags.insert(WindowFlags::MARKER_DECORATIONS); }
-    if (style & WS_MAXIMIZE.0) != 0 { flags.insert(WindowFlags::MAXIMIZED); }
-    if (style & WS_VISIBLE.0) != 0 { flags.insert(WindowFlags::VISIBLE); }
+    if (style & WS_CAPTION) == WS_CAPTION { flags.insert(WindowFlags::MARKER_DECORATIONS); }
+    if (style & WS_MAXIMIZE) != 0 { flags.insert(WindowFlags::MAXIMIZED); }
+    if (style & WS_VISIBLE) != 0 { flags.insert(WindowFlags::VISIBLE); }
     struct ClearInit;
     impl Drop for ClearInit { fn drop(&mut self) { STANDALONE_INIT_FLAGS.set(None); } }
     STANDALONE_INIT_FLAGS.set(Some(flags));
     let _clear = ClearInit;
-    let parent = message_only.then_some(HWND_MESSAGE);
+    let parent = if message_only { HWND_MESSAGE } else { ptr::null_mut() };
     // SAFETY: creates a hidden `RuneStandaloneWindow` on this thread with `public_window_callback`.
     let hwnd = unsafe {
         CreateWindowExW(
-            WINDOW_EX_STYLE(ex_style), PCWSTR(class_name.as_ptr()), PCWSTR::null(),
-            WINDOW_STYLE(style), rect[0], rect[1], rect[2], rect[3],
-            parent, None, Some(get_instance_handle().into()), None,
+            ex_style, class_name.as_ptr(), ptr::null(),
+            style, rect[0], rect[1], rect[2], rect[3],
+            parent, ptr::null_mut(), get_instance_handle(), ptr::null(),
         )
-    }.ok()?;
-    (!hwnd.0.is_null()).then_some(hwnd.0 as isize)
+    };
+    (!hwnd.is_null()).then_some(hwnd as isize)
 }
 
 /// # Safety
@@ -100,9 +99,9 @@ pub(crate) unsafe fn send_standalone_message(
     if !is_rune_hwnd(hwnd) {
         return 0;
     }
-    let raw = HWND(std::ptr::with_exposed_provenance_mut::<c_void>(hwnd as usize));
+    let raw = ptr::with_exposed_provenance_mut::<c_void>(hwnd as usize);
     // SAFETY: caller upholds Win32's `wparam`/`lparam` contract for `msg` on this live UI-thread HWND.
-    unsafe { SendMessageW(raw, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))) }.0
+    unsafe { SendMessageW(raw, msg, wparam, lparam) }
 }
 
 pub(crate) fn send_standalone_wm_paste(hwnd: isize) -> isize {
@@ -157,7 +156,7 @@ pub(crate) fn destroy_standalone_hwnd(hwnd: isize) {
     if !is_rune_hwnd(hwnd) {
         return;
     }
-    let raw = HWND(std::ptr::with_exposed_provenance_mut::<c_void>(hwnd as usize));
+    let raw = ptr::with_exposed_provenance_mut::<c_void>(hwnd as usize);
     // SAFETY: `hwnd` is verified live on the calling UI thread via `LIVE_WINDOWS`.
     ignore(unsafe { DestroyWindow(raw) });
 }

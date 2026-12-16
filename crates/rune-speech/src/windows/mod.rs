@@ -10,15 +10,16 @@ use std::ptr;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
-use windows::Win32::Globalization::LCIDToLocaleName;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, S_FALSE, S_OK, WAIT_FAILED,
+};
+use windows_sys::Win32::Globalization::LCIDToLocaleName;
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
     TranslateMessage,
 };
-use windows_core::{PCWSTR, PWSTR};
 
 use crate::machine::{SpeechBackend, SpeechSink};
 use crate::model::{
@@ -27,12 +28,11 @@ use crate::model::{
 use crate::utf16::{SapiXml, Utf16Map};
 
 use self::com::{
-    CLSID_SP_OBJECT_TOKEN_CATEGORY, CLSID_SP_VOICE, ComPtr, IEnumSpObjectTokensVtbl,
-    ISpDataKeyVtbl, ISpObjectTokenCategoryVtbl, ISpObjectTokenVtbl, ISpVoiceVtbl,
-    IID_ISP_OBJECT_TOKEN_CATEGORY, IID_ISP_VOICE, SPCAT_ONECORE_VOICES, SPCAT_VOICES,
-    SPEI_END_INPUT_STREAM, SPEI_SENTENCE_BOUNDARY, SPEI_START_INPUT_STREAM, SPEI_WORD_BOUNDARY,
-    SPF_ASYNC, SPF_IS_NOT_XML, SPF_IS_XML, SPF_PURGEBEFORESPEAK, SpEvent, co_create_com, spfei,
-    take_co_pwstr, to_wide,
+    CLSID_SP_OBJECT_TOKEN_CATEGORY, CLSID_SP_VOICE, ComPtr, IEnumSpObjectTokens, ISpDataKey,
+    ISpDataKeyVtbl, ISpObjectToken, ISpObjectTokenCategory, ISpVoice, SPCAT_ONECORE_VOICES,
+    SPCAT_VOICES, SPEI_END_INPUT_STREAM, SPEI_SENTENCE_BOUNDARY, SPEI_START_INPUT_STREAM,
+    SPEI_WORD_BOUNDARY, SPF_ASYNC, SPF_IS_NOT_XML, SPF_IS_XML, SPF_PURGEBEFORESPEAK, SpEvent,
+    co_create_com, spfei, take_co_pwstr, to_wide,
 };
 
 struct WinEvent(HANDLE);
@@ -45,13 +45,14 @@ unsafe impl Sync for WinEvent {}
 impl WinEvent {
     fn new() -> Option<Self> {
         // SAFETY: Auto-reset unnamed Win32 event with default security attributes.
-        unsafe { CreateEventW(None, false, false, None).ok() }.map(Self)
+        let h = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        (!h.is_null()).then(|| Self(h))
     }
 
     fn signal(&self) {
         // SAFETY: `self.0` is a live Win32 event handle owned by this wrapper.
         unsafe {
-            let _ok = SetEvent(self.0).is_ok();
+            let _ok = SetEvent(self.0) != 0;
         }
     }
 }
@@ -60,7 +61,7 @@ impl Drop for WinEvent {
     fn drop(&mut self) {
         // SAFETY: `self.0` was created by `CreateEventW` and is closed once on drop.
         unsafe {
-            let _ok = CloseHandle(self.0).is_ok();
+            let _ok = CloseHandle(self.0) != 0;
         }
     }
 }
@@ -88,6 +89,7 @@ pub(crate) struct WindowsBackend {
 }
 
 impl WindowsBackend {
+    #[allow(clippy::new_ret_no_self)]
     pub(crate) fn new(sink: SpeechSink) -> Arc<dyn SpeechBackend> {
         Arc::new(Self {
             sink,
@@ -251,7 +253,8 @@ fn sta_thread_main(
     init_tx: mpsc::SyncSender<bool>,
 ) {
     // SAFETY: Initializing an STA COM apartment on this dedicated worker thread.
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let hr_init = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let com_ok = hr_init == S_OK || hr_init == S_FALSE;
     let _com_guard = ComInitGuard(com_ok);
     if !com_ok {
         let _ok = init_tx.send(false).is_ok();
@@ -259,8 +262,7 @@ fn sta_thread_main(
     }
 
     // SAFETY: COM is initialized on this STA thread.
-    let Ok(voice) = (unsafe { co_create_com::<ISpVoiceVtbl>(&CLSID_SP_VOICE, &IID_ISP_VOICE) })
-    else {
+    let Ok(voice) = (unsafe { co_create_com::<ISpVoice>(&CLSID_SP_VOICE) }) else {
         let _ok = init_tx.send(false).is_ok();
         return;
     };
@@ -271,8 +273,8 @@ fn sta_thread_main(
         | spfei(SPEI_SENTENCE_BOUNDARY);
     // SAFETY: `voice` is a live `ISpVoice` on this STA thread; interest includes `SPFEI_FLAGCHECK`.
     let setup_ok = unsafe {
-        let hr1 = (voice.vtbl().base.set_interest)(voice.as_ptr(), interest, interest);
-        let hr2 = (voice.vtbl().base.base.set_notify_win32_event)(voice.as_ptr());
+        let hr1 = (voice.vtbl().base.set_interest)(voice.as_raw(), interest, interest);
+        let hr2 = (voice.vtbl().base.base.set_notify_win32_event)(voice.as_raw());
         hr1.is_ok() && hr2.is_ok()
     };
     if !setup_ok {
@@ -280,10 +282,10 @@ fn sta_thread_main(
         return;
     }
     // SAFETY: `SetNotifyWin32Event` succeeded; SAPI owns the returned handle for `voice`'s lifetime.
-    let sapi_event = unsafe { (voice.vtbl().base.base.get_notify_event_handle)(voice.as_ptr()) };
+    let sapi_event = unsafe { (voice.vtbl().base.base.get_notify_event_handle)(voice.as_raw()) };
 
     let default_token = read_default_voice_token(&voice);
-    let mut token_map = HashMap::<String, ComPtr<ISpObjectTokenVtbl>>::new();
+    let mut token_map = HashMap::<String, ComPtr<ISpObjectToken>>::new();
     let mut initial_voices = enumerate_all_voices(&voice, &mut token_map);
     *voices_out.lock().unwrap_or_else(|e| e.into_inner()) = initial_voices.clone();
     let _ok = init_tx.send(true).is_ok();
@@ -292,13 +294,15 @@ fn sta_thread_main(
     let mut paused = false;
 
     loop {
-        let handles = if sapi_event.is_invalid() {
+        let handles = if sapi_event.is_null() || sapi_event == INVALID_HANDLE_VALUE {
             vec![wake.0]
         } else {
             vec![wake.0, sapi_event]
         };
         // SAFETY: Both handles remain live for the duration of the wait; pumps STA messages.
-        let wait = unsafe { MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT) };
+        let wait = unsafe {
+            MsgWaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE, QS_ALLINPUT)
+        };
         if wait == WAIT_FAILED {
             break;
         }
@@ -314,7 +318,7 @@ fn sta_thread_main(
                     if paused {
                         // SAFETY: `voice` is live on this STA thread.
                         unsafe {
-                            let _ok = (voice.vtbl().resume)(voice.as_ptr()).is_ok();
+                            let _ok = (voice.vtbl().resume)(voice.as_raw()).is_ok();
                         }
                         paused = false;
                     }
@@ -329,7 +333,7 @@ fn sta_thread_main(
                 WinCmd::Pause => {
                     if let Some(act) = active.as_ref() {
                         // SAFETY: `voice` is live on this STA thread.
-                        let hr = unsafe { (voice.vtbl().pause)(voice.as_ptr()) };
+                        let hr = unsafe { (voice.vtbl().pause)(voice.as_raw()) };
                         if hr.is_ok() {
                             paused = true;
                             sink.on_paused(act.id);
@@ -339,7 +343,7 @@ fn sta_thread_main(
                 WinCmd::Resume => {
                     if let Some(act) = active.as_ref() {
                         // SAFETY: `voice` is live on this STA thread.
-                        let hr = unsafe { (voice.vtbl().resume)(voice.as_ptr()) };
+                        let hr = unsafe { (voice.vtbl().resume)(voice.as_raw()) };
                         if hr.is_ok() {
                             paused = false;
                             sink.on_resumed(act.id);
@@ -351,7 +355,7 @@ fn sta_thread_main(
                     if paused {
                         // SAFETY: `voice` is live on this STA thread.
                         unsafe {
-                            let _ok = (voice.vtbl().resume)(voice.as_ptr()).is_ok();
+                            let _ok = (voice.vtbl().resume)(voice.as_raw()).is_ok();
                         }
                         paused = false;
                     }
@@ -359,8 +363,8 @@ fn sta_thread_main(
                     // SAFETY: Purges pending speech asynchronously without blocking.
                     unsafe {
                         let _hr = (voice.vtbl().speak)(
-                            voice.as_ptr(),
-                            PCWSTR(empty.as_ptr()),
+                            voice.as_raw(),
+                            empty.as_ptr(),
                             SPF_ASYNC | SPF_PURGEBEFORESPEAK,
                             ptr::null_mut(),
                         );
@@ -377,11 +381,11 @@ fn sta_thread_main(
                     // SAFETY: Purge active speech before releasing `voice`.
                     unsafe {
                         if paused {
-                            let _ok = (voice.vtbl().resume)(voice.as_ptr()).is_ok();
+                            let _ok = (voice.vtbl().resume)(voice.as_raw()).is_ok();
                         }
                         let _hr = (voice.vtbl().speak)(
-                            voice.as_ptr(),
-                            PCWSTR(empty.as_ptr()),
+                            voice.as_raw(),
+                            empty.as_ptr(),
                             SPF_ASYNC | SPF_PURGEBEFORESPEAK,
                             ptr::null_mut(),
                         );
@@ -397,7 +401,7 @@ fn pump_messages() {
     let mut msg = MSG::default();
     // SAFETY: Standard Win32 STA message pump for COM marshaling.
     unsafe {
-        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
             let _t = TranslateMessage(&msg);
             let _d = DispatchMessageW(&msg);
         }
@@ -405,7 +409,7 @@ fn pump_messages() {
 }
 
 fn drain_sapi_events(
-    voice: &ComPtr<ISpVoiceVtbl>,
+    voice: &ComPtr<ISpVoice>,
     active: &mut Option<ActiveWinUtterance>,
     paused: &mut bool,
     sink: &SpeechSink,
@@ -416,7 +420,7 @@ fn drain_sapi_events(
         // SAFETY: `voice` is live on this STA thread; `buf` holds up to 32 `SpEvent` items.
         let hr = unsafe {
             (voice.vtbl().base.get_events)(
-                voice.as_ptr(),
+                voice.as_raw(),
                 buf.len() as u32,
                 buf.as_mut_ptr(),
                 &mut fetched,
@@ -461,10 +465,10 @@ fn drain_sapi_events(
 }
 
 fn start_speak(
-    voice: &ComPtr<ISpVoiceVtbl>,
-    default_token: Option<&ComPtr<ISpObjectTokenVtbl>>,
+    voice: &ComPtr<ISpVoice>,
+    default_token: Option<&ComPtr<ISpObjectToken>>,
     voices: &[SpeechVoice],
-    tokens: &HashMap<String, ComPtr<ISpObjectTokenVtbl>>,
+    tokens: &HashMap<String, ComPtr<ISpObjectToken>>,
     id: UtteranceId,
     text: &str,
     options: &SpeechOptions,
@@ -477,19 +481,19 @@ fn start_speak(
             find_voice_by_language(voices, lang).and_then(|vid| tokens.get(vid))
         })
         .or(default_token);
-    let tok_ptr = chosen_tok.map_or(ptr::null_mut(), ComPtr::as_ptr);
+    let tok_ptr = chosen_tok.map_or(ptr::null_mut(), ComPtr::as_raw);
     // SAFETY: `voice` and any non-null `tok_ptr` belong to this STA apartment; passing null
     // resets SAPI 5 to the system default voice.
     unsafe {
-        let _ok = (voice.vtbl().set_voice)(voice.as_ptr(), tok_ptr).is_ok();
+        let _ok = (voice.vtbl().set_voice)(voice.as_raw(), tok_ptr).is_ok();
     }
 
     let rate = map_rate_sapi(options.rate_value());
     let volume = (options.volume_value() * 100.0).round().clamp(0.0, 100.0) as u16;
     // SAFETY: `voice` is live on this STA thread.
     unsafe {
-        let _ok_rate = (voice.vtbl().set_rate)(voice.as_ptr(), rate).is_ok();
-        let _ok_vol = (voice.vtbl().set_volume)(voice.as_ptr(), volume).is_ok();
+        let _ok_rate = (voice.vtbl().set_rate)(voice.as_raw(), rate).is_ok();
+        let _ok_vol = (voice.vtbl().set_volume)(voice.as_raw(), volume).is_ok();
     }
 
     let pitch = options.pitch_value();
@@ -510,7 +514,7 @@ fn start_speak(
     let mut stream_num = 0u32;
     // SAFETY: `wide` is NUL-terminated UTF-16; SAPI copies the string before returning from `Speak`.
     let hr = unsafe {
-        (voice.vtbl().speak)(voice.as_ptr(), PCWSTR(wide.as_ptr()), flags, &mut stream_num)
+        (voice.vtbl().speak)(voice.as_raw(), wide.as_ptr(), flags, &mut stream_num)
     };
     if hr.is_err() {
         return Err(SpeechError::Backend(format!("ISpVoice::Speak failed: {hr:?}")));
@@ -524,8 +528,8 @@ fn map_rate_sapi(rate: f32) -> i32 {
 }
 
 fn enumerate_all_voices(
-    voice: &ComPtr<ISpVoiceVtbl>,
-    token_map: &mut HashMap<String, ComPtr<ISpObjectTokenVtbl>>,
+    voice: &ComPtr<ISpVoice>,
+    token_map: &mut HashMap<String, ComPtr<ISpObjectToken>>,
 ) -> Arc<[SpeechVoice]> {
     token_map.clear();
     let default_id = read_default_voice_id(voice);
@@ -537,15 +541,15 @@ fn enumerate_all_voices(
     Arc::from(out)
 }
 
-fn read_default_voice_token(voice: &ComPtr<ISpVoiceVtbl>) -> Option<ComPtr<ISpObjectTokenVtbl>> {
+fn read_default_voice_token(voice: &ComPtr<ISpVoice>) -> Option<ComPtr<ISpObjectToken>> {
     let mut raw_tok: *mut c_void = ptr::null_mut();
     // SAFETY: `voice` is live on this STA thread.
-    let hr = unsafe { (voice.vtbl().get_voice)(voice.as_ptr(), &mut raw_tok) };
+    let hr = unsafe { (voice.vtbl().get_voice)(voice.as_raw(), &mut raw_tok) };
     if hr.is_err() {
         return None;
     }
     // SAFETY: `GetVoice` returns an AddRef'd `ISpObjectToken`.
-    unsafe { ComPtr::<ISpObjectTokenVtbl>::from_raw(raw_tok) }
+    unsafe { ComPtr::<ISpObjectToken>::from_raw(raw_tok) }
 }
 
 fn find_voice_by_language<'a>(voices: &'a [SpeechVoice], tag: &str) -> Option<&'a str> {
@@ -564,11 +568,11 @@ fn find_voice_by_language<'a>(voices: &'a [SpeechVoice], tag: &str) -> Option<&'
         .map(|v| v.id.as_str())
 }
 
-fn read_default_voice_id(voice: &ComPtr<ISpVoiceVtbl>) -> Option<String> {
+fn read_default_voice_id(voice: &ComPtr<ISpVoice>) -> Option<String> {
     let tok = read_default_voice_token(voice)?;
-    let mut raw_id = PWSTR::null();
+    let mut raw_id = ptr::null_mut();
     // SAFETY: `tok` is a live `ISpObjectToken`.
-    let hr_id = unsafe { (tok.vtbl().get_id)(tok.as_ptr(), &mut raw_id) };
+    let hr_id = unsafe { (tok.vtbl().get_id)(tok.as_raw(), &mut raw_id) };
     if hr_id.is_err() {
         return None;
     }
@@ -580,34 +584,30 @@ fn enumerate_category(
     category_path: &str,
     default_id: Option<&str>,
     seen: &mut HashSet<String>,
-    token_map: &mut HashMap<String, ComPtr<ISpObjectTokenVtbl>>,
+    token_map: &mut HashMap<String, ComPtr<ISpObjectToken>>,
     out: &mut Vec<SpeechVoice>,
 ) {
     // SAFETY: COM STA initialized on this thread.
-    let Ok(cat) = (unsafe {
-        co_create_com::<ISpObjectTokenCategoryVtbl>(
-            &CLSID_SP_OBJECT_TOKEN_CATEGORY,
-            &IID_ISP_OBJECT_TOKEN_CATEGORY,
-        )
-    }) else {
+    let Ok(cat) = (unsafe { co_create_com::<ISpObjectTokenCategory>(&CLSID_SP_OBJECT_TOKEN_CATEGORY) })
+    else {
         return;
     };
     let wide_cat = to_wide(category_path);
     // SAFETY: `cat` is a live `ISpObjectTokenCategory`; `wide_cat` is NUL-terminated UTF-16.
-    let hr = unsafe { (cat.vtbl().set_id)(cat.as_ptr(), PCWSTR(wide_cat.as_ptr()), 0) };
+    let hr = unsafe { (cat.vtbl().set_id)(cat.as_raw(), wide_cat.as_ptr(), 0) };
     if hr.is_err() {
         return;
     }
     let mut raw_enum: *mut c_void = ptr::null_mut();
     // SAFETY: Null optional filters enumerate all voices in the category.
     let hr_enum = unsafe {
-        (cat.vtbl().enum_tokens)(cat.as_ptr(), PCWSTR::null(), PCWSTR::null(), &mut raw_enum)
+        (cat.vtbl().enum_tokens)(cat.as_raw(), ptr::null(), ptr::null(), &mut raw_enum)
     };
     if hr_enum.is_err() {
         return;
     }
     // SAFETY: `EnumTokens` returns an AddRef'd `IEnumSpObjectTokens`.
-    let Some(enumerator) = (unsafe { ComPtr::<IEnumSpObjectTokensVtbl>::from_raw(raw_enum) })
+    let Some(enumerator) = (unsafe { ComPtr::<IEnumSpObjectTokens>::from_raw(raw_enum) })
     else {
         return;
     };
@@ -617,17 +617,17 @@ fn enumerate_category(
         let mut fetched = 0u32;
         // SAFETY: `enumerator` is a live `IEnumSpObjectTokens`.
         let hr_next =
-            unsafe { (enumerator.vtbl().next)(enumerator.as_ptr(), 1, &mut raw_tok, &mut fetched) };
+            unsafe { (enumerator.vtbl().next)(enumerator.as_raw(), 1, &mut raw_tok, &mut fetched) };
         if hr_next.is_err() || fetched == 0 {
             break;
         }
         // SAFETY: `Next` returns an AddRef'd `ISpObjectToken`.
-        let Some(tok) = (unsafe { ComPtr::<ISpObjectTokenVtbl>::from_raw(raw_tok) }) else {
+        let Some(tok) = (unsafe { ComPtr::<ISpObjectToken>::from_raw(raw_tok) }) else {
             continue;
         };
-        let mut raw_id = PWSTR::null();
+        let mut raw_id = ptr::null_mut();
         // SAFETY: `tok` is a live `ISpObjectToken`.
-        if unsafe { (tok.vtbl().get_id)(tok.as_ptr(), &mut raw_id) }.is_err() {
+        if unsafe { (tok.vtbl().get_id)(tok.as_raw(), &mut raw_id) }.is_err() {
             continue;
         }
         // SAFETY: `raw_id` was allocated by SAPI via `CoTaskMemAlloc`.
@@ -638,28 +638,28 @@ fn enumerate_category(
             continue;
         }
 
-        let mut name = read_data_key_string(&tok.vtbl().base, tok.as_ptr(), None).unwrap_or_default();
+        let mut name = read_data_key_string(&tok.vtbl().base, tok.as_raw(), None).unwrap_or_default();
         let mut language = String::new();
 
         let attr_key_w = to_wide("Attributes");
         let mut raw_attr: *mut c_void = ptr::null_mut();
         // SAFETY: `tok` inherits `ISpDataKey::OpenKey`.
         if unsafe {
-            (tok.vtbl().base.open_key)(tok.as_ptr(), PCWSTR(attr_key_w.as_ptr()), &mut raw_attr)
+            (tok.vtbl().base.open_key)(tok.as_raw(), attr_key_w.as_ptr(), &mut raw_attr)
         }
         .is_ok()
         {
             // SAFETY: `OpenKey` returns an AddRef'd `ISpDataKey`.
-            if let Some(attr) = unsafe { ComPtr::<ISpDataKeyVtbl>::from_raw(raw_attr) } {
+            if let Some(attr) = unsafe { ComPtr::<ISpDataKey>::from_raw(raw_attr) } {
                 if name.is_empty() {
                     if let Some(n) =
-                        read_data_key_string(attr.vtbl(), attr.as_ptr(), Some("Name"))
+                        read_data_key_string(attr.vtbl(), attr.as_raw(), Some("Name"))
                     {
                         name = n;
                     }
                 }
                 if let Some(lang_hex) =
-                    read_data_key_string(attr.vtbl(), attr.as_ptr(), Some("Language"))
+                    read_data_key_string(attr.vtbl(), attr.as_raw(), Some("Language"))
                 {
                     language = lcid_hex_to_bcp47(&lang_hex);
                 }
@@ -686,8 +686,8 @@ fn read_data_key_string(
     name: Option<&str>,
 ) -> Option<String> {
     let wide = name.map(to_wide);
-    let key_ptr = wide.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
-    let mut raw = PWSTR::null();
+    let key_ptr = wide.as_ref().map_or(ptr::null(), |w| w.as_ptr());
+    let mut raw = ptr::null_mut();
     // SAFETY: `this` is a live `ISpDataKey` and `key_ptr` is null or NUL-terminated UTF-16.
     let hr = unsafe { (vtbl.get_string_value)(this, key_ptr, &mut raw) };
     if hr.is_err() {
@@ -706,7 +706,7 @@ fn lcid_hex_to_bcp47(hex_list: &str) -> String {
     };
     let mut buf = [0u16; 85];
     // SAFETY: `buf` is a writable UTF-16 buffer of `LOCALE_NAME_MAX_LENGTH` (85) code units.
-    let len = unsafe { LCIDToLocaleName(lcid, Some(&mut buf), 0) };
+    let len = unsafe { LCIDToLocaleName(lcid, buf.as_mut_ptr(), buf.len() as i32, 0) };
     if len <= 1 {
         return String::new();
     }

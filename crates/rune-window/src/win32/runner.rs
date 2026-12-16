@@ -7,12 +7,13 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem;
 use std::panic;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use rune_core::time::{Instant, now};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Gdi::{RDW_INTERNALPAINT, RedrawWindow};
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Gdi::{RDW_INTERNALPAINT, RedrawWindow};
 
 use crate::dpi::PhysicalSize;
 use crate::event::{DeviceEvent, DeviceId, StartCause, Touch, WindowEvent};
@@ -148,7 +149,7 @@ impl EventLoopRunner {
             return;
         }
         let mut pending = self.pending_redraws.borrow_mut();
-        if let Some(existing) = pending.iter_mut().find(|entry| entry.window.0 == window.0) {
+        if let Some(existing) = pending.iter_mut().find(|entry| entry.window == window) {
             existing.window_state = Arc::downgrade(window_state);
             existing.destroyed = Arc::downgrade(destroyed);
             return;
@@ -286,9 +287,7 @@ impl EventLoopRunner {
                         let flags =
                             window_state.lock().unwrap_or_else(|e| e.into_inner()).window_flags;
                         if !destroyed.load(Ordering::Acquire) {
-                            let hwnd = HWND(std::ptr::with_exposed_provenance_mut::<c_void>(
-                                window_id.0 as usize,
-                            ));
+                            let hwnd = ptr::with_exposed_provenance_mut::<c_void>(window_id.0 as usize);
                             flags.set_size(hwnd, chosen);
                         }
                     }
@@ -319,7 +318,7 @@ impl EventLoopRunner {
                 // SAFETY: `pending.window` is a live HWND owned by this UI thread and no locks or
                 // `RefCell` borrows are held while requesting the deferred internal paint wake.
                 ignore(unsafe {
-                    RedrawWindow(Some(pending.window), None, None, RDW_INTERNALPAINT)
+                    RedrawWindow(pending.window, ptr::null(), ptr::null_mut(), RDW_INTERNALPAINT)
                 });
             }
         }
