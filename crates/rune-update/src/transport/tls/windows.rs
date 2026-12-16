@@ -411,19 +411,24 @@ pub(super) fn handshake(host: &str, sock: Box<dyn IoStream>) -> rune_http::Resul
 }
 
 impl NativeStream {
+    /// Drains `out_buf`; fatal errors (anything except `Interrupted`/`WouldBlock`) clear
+    /// `out_buf` and mark the stream `Closed` so a partial record can never be retried.
     fn flush_out(&mut self) -> io::Result<()> {
         while !self.out_buf.is_empty() {
-            match self.stream.write(&self.out_buf) {
-                Ok(0) => return Err(io_err(ErrorKind::WriteZero, "TLS write zero")),
-                Ok(n) if n > self.out_buf.len() => {
-                    return Err(io_err(ErrorKind::InvalidData, "over-write"));
-                }
+            let err = match self.stream.write(&self.out_buf) {
+                Ok(0) => io_err(ErrorKind::WriteZero, "TLS write zero"),
+                Ok(n) if n > self.out_buf.len() => io_err(ErrorKind::InvalidData, "over-write"),
                 Ok(n) => {
                     self.out_buf.drain(..n);
+                    continue;
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Err(e),
+                Err(e) => e,
+            };
+            self.out_buf.clear();
+            self.state = State::Closed;
+            return Err(err);
         }
         Ok(())
     }
@@ -712,8 +717,11 @@ impl NativeStream {
         }
         let len = buf.len().min(sizes.max_msg as usize);
         self.encrypt_chunk(&buf[..len], &sizes)?;
-        self.flush_out()?;
-        Ok(len)
+        match self.flush_out() {
+            Ok(()) => Ok(len),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(len),
+            Err(e) => Err(e),
+        }
     }
 }
 
