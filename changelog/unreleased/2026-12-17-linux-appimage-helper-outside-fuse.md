@@ -1,0 +1,1 @@
+- Linux AppImage: stage the `--apply-update` supervisor helper binary in a private `0700` executable directory outside `APPDIR` when launching from inside the mounted AppDir (with `ETXTBSY` retries, shared-`flock` self-cleanup on exit, and dead/unlocked helper sweeping) so in-place updates no longer risk `SIGBUS` when the old FUSE mount tears down (`rune-update`).

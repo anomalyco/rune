@@ -5,15 +5,26 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder, File, Permissions};
+use std::io;
+use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::Ordering;
 
+use crate::apply::LinuxApplyArgs;
 use crate::config::UpdaterConfig;
 
-use super::dirfd;
+use super::LinuxUpdateConfig;
+use super::dirfd::{self, VerifiedDir};
+use super::receipt;
+
+/// Environment variable carrying the staged `--apply-update` helper copy path so the supervisor
+/// can hold a shared lock on it and unlink it when exiting.
+pub(super) const HELPER_CLEANUP_ENV: &str = "RUNE_UPDATE_HELPER_CLEANUP";
+const STAGED_HELPER_PREFIX: &str = ".apply-helper-";
 
 /// Environment variables unconditionally stripped before invoking a staged or swapped payload.
 const SCRUB_KEYS: &[&str] = &[
@@ -34,6 +45,7 @@ const SCRUB_KEYS: &[&str] = &[
     "RUNE_UPDATE_PREV_PID",
     "RUNE_UPDATE_WARMED",
     "RUNE_UPDATE_STDERR_PIPE",
+    "RUNE_UPDATE_HELPER_CLEANUP",
     "RUNE_STAGE_WARM",
     "RUNE_UPDATE_LEGACY_PREFIX",
     "RUNE_UPDATE_GUI_EXES",
@@ -97,7 +109,7 @@ fn trim_trailing_slashes(bytes: &[u8]) -> &[u8] {
     &bytes[..end]
 }
 
-fn path_is_inside(candidate: &Path, root: &Path) -> bool {
+pub(super) fn path_is_inside(candidate: &Path, root: &Path) -> bool {
     let cand = trim_trailing_slashes(candidate.as_os_str().as_bytes());
     let base = trim_trailing_slashes(root.as_os_str().as_bytes());
     if base.is_empty() {
@@ -524,4 +536,242 @@ pub(super) fn prepare_stage_root(
         .parent()
         .ok_or_else(|| "install target has no parent directory".to_owned())?;
     super::receipt::choose_stage_root(updates, dest_parent, expected_parent, uid, cfg)
+}
+
+/// Returns `true` when `helper_exe` (or its `readlink` or canonical target, with any trailing
+/// `" (deleted)"` procfs suffix stripped) resides inside `appdir`.
+pub fn exe_is_inside_appdir(helper_exe: &Path, appdir: Option<&Path>) -> bool {
+    let Some(appdir) = appdir.filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    let appdir_canon = appdir.canonicalize().ok();
+    let inside = |p: &Path| {
+        path_is_inside(p, appdir)
+            || appdir_canon
+                .as_deref()
+                .is_some_and(|ac| path_is_inside(p, ac))
+    };
+    if inside(helper_exe) {
+        return true;
+    }
+    if let Ok(link) = fs::read_link(helper_exe) {
+        let raw = link.as_os_str().as_bytes();
+        let trimmed = raw.strip_suffix(b" (deleted)").unwrap_or(raw);
+        if inside(Path::new(OsStr::from_bytes(trimmed))) {
+            return true;
+        }
+    }
+    helper_exe
+        .canonicalize()
+        .is_ok_and(|canon| inside(&canon))
+}
+
+/// Returns `true` when `parent` is `updates` or a recognized target-volume stage root beside
+/// `dest` for `uid` (the only roots accepted for helper staging, cleanup, and startup sweeps).
+fn is_accepted_helper_stage_root(
+    parent: &Path,
+    updates: &Path,
+    dest: &Path,
+    uid: u32,
+    cfg: &LinuxUpdateConfig,
+) -> bool {
+    if parent.as_os_str().is_empty() {
+        return false;
+    }
+    if parent == updates {
+        return true;
+    }
+    let accepted = receipt::accepted_target_volume_root_names(
+        &cfg.stage_root_prefix,
+        &cfg.legacy_stage_root_prefixes,
+        uid,
+    );
+    dest.parent()
+        .filter(|dp| !dp.as_os_str().is_empty())
+        .is_some_and(|dp| accepted.iter().any(|root| dp.join(root) == parent))
+}
+
+/// Copies `helper_exe` into a private `0700` executable staging directory outside `appdir` when
+/// `helper_exe` resides inside `appdir` (such as an AppImage FUSE mount that disappears once the
+/// old process exits). Returns `Ok(None)` when `helper_exe` is already outside `appdir`.
+pub(super) fn stage_helper_outside_appdir(
+    helper_exe: &Path,
+    appdir: Option<&Path>,
+    wait_pid: u32,
+    ready_dir: &Path,
+    updates: &Path,
+    dest: &Path,
+    expected_parent: (u64, u64),
+    cfg: &LinuxUpdateConfig,
+) -> Result<Option<PathBuf>, String> {
+    let Some(ad) = appdir.filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    if !exe_is_inside_appdir(helper_exe, Some(ad)) {
+        return Ok(None);
+    }
+    let uid = dirfd::effective_uid();
+    let is_exec_outside = |p: &Path| !dirfd::path_is_noexec(p) && !exe_is_inside_appdir(p, Some(ad));
+    let stage_root = if let Some(rp) = ready_dir.parent().filter(|p| !p.as_os_str().is_empty())
+        && is_accepted_helper_stage_root(rp, updates, dest, uid, cfg)
+        && receipt::is_private_owned_dir(rp, uid)
+        && is_exec_outside(rp)
+    {
+        rp.to_path_buf()
+    } else if !exe_is_inside_appdir(updates, Some(ad))
+        && receipt::ensure_private_dir(updates, uid).is_ok()
+        && is_exec_outside(updates)
+    {
+        updates.to_path_buf()
+    } else {
+        let dest_parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "install target has no parent directory".to_owned())?;
+        let cand = receipt::choose_stage_root(updates, dest_parent, expected_parent, uid, cfg)?;
+        if !is_exec_outside(&cand) {
+            return Err(format!(
+                "no executable private stage directory outside APPDIR (got {})",
+                cand.display()
+            ));
+        }
+        cand
+    };
+    let dir = VerifiedDir::open_private_0700(&stage_root, uid)?;
+    if dir.is_noexec() {
+        return Err(format!(
+            "helper stage directory {} is mounted noexec",
+            stage_root.display()
+        ));
+    }
+    let mut src = File::open(helper_exe).map_err(|e| {
+        format!(
+            "could not open update helper {} for staging: {e}",
+            helper_exe.display()
+        )
+    })?;
+    let mut created = None;
+    for _ in 0..1024 {
+        let seq = super::STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{STAGED_HELPER_PREFIX}{wait_pid}-{seq}");
+        let cname = dirfd::entry_name_cstring(OsStr::new(&name), "staged helper")?;
+        match dir.create_new_file(&cname, 0o700) {
+            Ok(file) => {
+                created = Some((name, cname, file));
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
+            Err(e) => return Err(format!("could not create staged helper {name}: {e}")),
+        }
+    }
+    let Some((file_name, cname, mut out)) = created else {
+        return Err("could not allocate unique staged helper filename".to_owned());
+    };
+    let write_res = io::copy(&mut src, &mut out)
+        .and_then(|_| crate::tx::sys::fchmod(out.as_fd(), 0o700))
+        .and_then(|()| out.sync_data());
+    drop(out);
+    if let Err(e) = write_res {
+        dir.unlink_entry(&cname).ok();
+        return Err(format!("could not stage update helper {file_name}: {e}"));
+    }
+    Ok(Some(stage_root.join(file_name)))
+}
+
+/// Holds a shared `flock` on the staged `--apply-update` helper copy and unlinks it on exit while
+/// the lock is still held so concurrent stage sweeps cannot remove it early.
+#[derive(Default)]
+pub(super) struct StagedHelperGuard {
+    path: Option<PathBuf>,
+    _lock: Option<File>,
+}
+
+impl Drop for StagedHelperGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            fs::remove_file(path).ok();
+        }
+    }
+}
+
+/// Claims cleanup ownership of `RUNE_UPDATE_HELPER_CLEANUP` when it points to a user-owned
+/// regular `.apply-helper-*` file inside `a.updates` or an accepted `0700` target-volume stage
+/// root beside `a.dest` and a non-blocking shared `flock` succeeds.
+pub(super) fn claim_staged_helper_cleanup(
+    a: &LinuxApplyArgs,
+    cfg: &LinuxUpdateConfig,
+) -> StagedHelperGuard {
+    let Some(raw) = rune_core::env::var_os(HELPER_CLEANUP_ENV).filter(|v| !v.is_empty()) else {
+        return StagedHelperGuard::default();
+    };
+    let path = PathBuf::from(raw);
+    let Some(name_os) = path.file_name() else {
+        return StagedHelperGuard::default();
+    };
+    let Some(name) = name_os.to_str() else {
+        return StagedHelperGuard::default();
+    };
+    if !name.starts_with(STAGED_HELPER_PREFIX)
+        || name.contains(['/', '\\', '\0'])
+        || name.contains("..")
+    {
+        return StagedHelperGuard::default();
+    }
+    let Some(parent) = path.parent() else {
+        return StagedHelperGuard::default();
+    };
+    let uid = dirfd::effective_uid();
+    if !is_accepted_helper_stage_root(parent, &a.updates, &a.dest, uid, cfg) {
+        return StagedHelperGuard::default();
+    }
+    let Ok(dir) = VerifiedDir::open_private_0700(parent, uid) else {
+        return StagedHelperGuard::default();
+    };
+    let Ok(cname) = dirfd::entry_name_cstring(name_os, "staged helper") else {
+        return StagedHelperGuard::default();
+    };
+    let Ok(file) = dir.open_regular_ro(&cname) else {
+        return StagedHelperGuard::default();
+    };
+    let Ok(st) = crate::tx::sys::fstat(file.as_fd()) else {
+        return StagedHelperGuard::default();
+    };
+    if !crate::tx::sys::is_regular(st.st_mode) || st.st_uid != uid {
+        return StagedHelperGuard::default();
+    }
+    if !crate::tx::sys::try_flock(file.as_fd(), false) {
+        return StagedHelperGuard::default();
+    }
+    StagedHelperGuard {
+        path: Some(parent.join(name_os)),
+        _lock: Some(file),
+    }
+}
+
+/// Unlinks `path` when it is a user-owned regular, non-symlink `.apply-helper-<pid>-<seq>` file
+/// whose originating PID has exited and that can be exclusively `flock`-locked. Keeps the
+/// `LOCK_EX | LOCK_NB` descriptor open across `remove_file` so a concurrent supervisor cannot
+/// acquire `LOCK_SH` between the lock probe and unlink.
+pub(super) fn sweep_staged_helper_if_dead(path: &Path, name_str: &str) {
+    let Some(rest) = name_str.strip_prefix(STAGED_HELPER_PREFIX) else {
+        return;
+    };
+    if !receipt::parse_pid_prefix(rest).is_some_and(|pid| !receipt::pid_alive(pid)) {
+        return;
+    }
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let Ok(lock_fd) = crate::tx::sys::open(path, flags, 0) else {
+        return;
+    };
+    let Ok(st) = crate::tx::sys::fstat(lock_fd.as_fd()) else {
+        return;
+    };
+    let uid = dirfd::effective_uid();
+    if crate::tx::sys::is_regular(st.st_mode)
+        && (uid == 0 || st.st_uid == uid)
+        && crate::tx::sys::try_flock(lock_fd.as_fd(), true)
+    {
+        fs::remove_file(path).ok();
+        drop(lock_fd);
+    }
 }
