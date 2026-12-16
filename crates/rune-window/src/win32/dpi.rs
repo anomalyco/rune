@@ -31,7 +31,7 @@ use crate::window::WindowId;
 use super::dll;
 use super::event_loop::InternalEvent;
 use super::monitor::get_monitor_info;
-use super::state::{WindowFlags, WindowState};
+use super::state::{WindowFlags, WindowState, clamp_u32_to_i32};
 use super::wndproc::{ProcResult, WindowData, should_refit_maximized_on_dpi_change};
 use super::{WindowArea, is_maximized, loword};
 
@@ -133,7 +133,7 @@ pub(crate) fn maximized_frame_overhang(dpi: u32) -> (i32, i32) {
         }
     };
     let pad = metric(SM_CXPADDEDBORDER);
-    (metric(SM_CXFRAME) + pad, metric(SM_CYFRAME) + pad)
+    (metric(SM_CXFRAME).saturating_add(pad), metric(SM_CYFRAME).saturating_add(pad))
 }
 
 /// Expands a monitor's work area (`rc_work`) outward by the maximized frame overhang `(frame_x, frame_y)`.
@@ -141,10 +141,10 @@ pub(crate) fn maximized_outer_rect(rc_work: RECT, frame_x: i32, frame_y: i32) ->
     let frame_x = frame_x.max(0);
     let frame_y = frame_y.max(0);
     RECT {
-        left: rc_work.left - frame_x,
-        top: rc_work.top - frame_y,
-        right: rc_work.right + frame_x,
-        bottom: rc_work.bottom + frame_y,
+        left: rc_work.left.saturating_sub(frame_x),
+        top: rc_work.top.saturating_sub(frame_y),
+        right: rc_work.right.saturating_add(frame_x),
+        bottom: rc_work.bottom.saturating_add(frame_y),
     }
 }
 
@@ -157,7 +157,13 @@ pub(crate) unsafe fn handle_dpichanged(
     lparam: LPARAM,
     userdata: &WindowData,
 ) {
+    if lparam == 0 {
+        return;
+    }
     let new_dpi = u32::from(loword(wparam as u32));
+    if new_dpi == 0 {
+        return;
+    }
     let new_scale = dpi_to_scale_factor(new_dpi);
     // SAFETY: queries Win32 maximized state BEFORE acquiring `window_state_lock()`.
     let zoomed_before = unsafe { IsZoomed(window) } != 0;
@@ -175,17 +181,17 @@ pub(crate) unsafe fn handle_dpichanged(
     };
 
     let rect_ptr = std::ptr::with_exposed_provenance::<RECT>(lparam as usize);
-    // SAFETY: `lparam` addresses a valid suggested `RECT` during `WM_DPICHANGED`.
+    // SAFETY: `lparam` is non-null (checked above) and addresses a valid suggested `RECT` during `WM_DPICHANGED`.
     let suggested_rect = unsafe { rect_ptr.read() };
 
     let adjusted = flags.adjust_rect(window, suggested_rect).unwrap_or(suggested_rect);
-    let margin_left = suggested_rect.left - adjusted.left;
-    let margin_top = suggested_rect.top - adjusted.top;
+    let margin_left = suggested_rect.left.saturating_sub(adjusted.left);
+    let margin_top = suggested_rect.top.saturating_sub(adjusted.top);
 
     let Ok(old_inner_rect) = WindowArea::Inner.get_rect(window) else { return };
     let old_inner = PhysicalSize::new(
-        (old_inner_rect.right - old_inner_rect.left).max(0) as u32,
-        (old_inner_rect.bottom - old_inner_rect.top).max(0) as u32,
+        old_inner_rect.right.saturating_sub(old_inner_rect.left).max(0) as u32,
+        old_inner_rect.bottom.saturating_sub(old_inner_rect.top).max(0) as u32,
     );
     let proposed_inner = if allow_resize {
         old_inner.to_logical::<f64>(old_scale).to_physical::<u32>(new_scale)
@@ -246,26 +252,27 @@ pub(crate) unsafe fn handle_dpichanged(
         };
         (rect, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
     } else {
-        let ul_x = suggested_rect.left + margin_left;
-        let ul_y = suggested_rect.top + margin_top;
+        let ul_x = suggested_rect.left.saturating_add(margin_left);
+        let ul_y = suggested_rect.top.saturating_add(margin_top);
         let mut rect = RECT {
             left: ul_x,
             top: ul_y,
-            right: ul_x + chosen_inner.width as i32,
-            bottom: ul_y + chosen_inner.height as i32,
+            right: ul_x.saturating_add(clamp_u32_to_i32(chosen_inner.width)),
+            bottom: ul_y.saturating_add(clamp_u32_to_i32(chosen_inner.height)),
         };
         rect = cur_flags.adjust_rect(window, rect).unwrap_or(rect);
         if dragging_window {
             let mut cursor = POINT::default();
             // SAFETY: queries current cursor screen position to preserve drag grab ratio.
             if unsafe { GetCursorPos(&mut cursor) } != 0 {
-                let sug_w = (suggested_rect.right - suggested_rect.left) as f64;
+                let sug_w = f64::from(suggested_rect.right) - f64::from(suggested_rect.left);
                 if sug_w > 0.0 {
-                    let ratio = f64::from(cursor.x - suggested_rect.left) / sug_w;
-                    let new_left = cursor.x - (f64::from(rect.right - rect.left) * ratio) as i32;
-                    let bias = new_left - rect.left;
-                    rect.left += bias;
-                    rect.right += bias;
+                    let ratio = (f64::from(cursor.x) - f64::from(suggested_rect.left)) / sug_w;
+                    let rect_w = f64::from(rect.right) - f64::from(rect.left);
+                    let new_left = cursor.x.saturating_sub((rect_w * ratio) as i32);
+                    let bias = new_left.saturating_sub(rect.left);
+                    rect.left = rect.left.saturating_add(bias);
+                    rect.right = rect.right.saturating_add(bias);
                 }
             }
         }
@@ -279,11 +286,69 @@ pub(crate) unsafe fn handle_dpichanged(
             ptr::null_mut(),
             outer_rect.left,
             outer_rect.top,
-            outer_rect.right - outer_rect.left,
-            outer_rect.bottom - outer_rect.top,
+            outer_rect.right.saturating_sub(outer_rect.left),
+            outer_rect.bottom.saturating_sub(outer_rect.top),
             swp,
         )
     });
+}
+
+/// Snaps a `WM_SIZING` outer `rect` to `inc` client steps (clamped by `min_size`/`max_size`) in
+/// widened `i64` arithmetic so extreme coordinates or negative client spans never overflow or invert.
+pub(crate) fn snap_sizing_rect(
+    mut rect: RECT,
+    adj: RECT,
+    wmsz: u32,
+    inc: PhysicalSize<i32>,
+    min_size: Option<PhysicalSize<i32>>,
+    max_size: Option<PhysicalSize<i32>>,
+) -> RECT {
+    fn snap_to_step(raw_client: i64, inc: i64) -> i64 {
+        if raw_client <= 0 {
+            inc
+        } else {
+            ((raw_client + inc / 2) / inc).max(1) * inc
+        }
+    }
+
+    if inc.width <= 0 || inc.height <= 0 {
+        return rect;
+    }
+
+    let left = i64::from(rect.left);
+    let top = i64::from(rect.top);
+    let right = i64::from(rect.right);
+    let bottom = i64::from(rect.bottom);
+    let deco_w = (left - i64::from(adj.left) + i64::from(adj.right) - right).max(0);
+    let deco_h = (top - i64::from(adj.top) + i64::from(adj.bottom) - bottom).max(0);
+    let raw_w = right - left - deco_w;
+    let raw_h = bottom - top - deco_h;
+
+    let mut target_w = snap_to_step(raw_w, i64::from(inc.width));
+    let mut target_h = snap_to_step(raw_h, i64::from(inc.height));
+    if let Some(min) = min_size {
+        target_w = target_w.max(i64::from(min.width).max(0));
+        target_h = target_h.max(i64::from(min.height).max(0));
+    }
+    if let Some(max) = max_size {
+        target_w = target_w.min(i64::from(max.width).max(0));
+        target_h = target_h.min(i64::from(max.height).max(0));
+    }
+    let dw = target_w - raw_w;
+    let dh = target_h - raw_h;
+    let clamp_edge = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+
+    match wmsz {
+        WMSZ_LEFT | WMSZ_BOTTOMLEFT | WMSZ_TOPLEFT => rect.left = clamp_edge(left - dw),
+        WMSZ_RIGHT | WMSZ_BOTTOMRIGHT | WMSZ_TOPRIGHT => rect.right = clamp_edge(right + dw),
+        _ => {}
+    }
+    match wmsz {
+        WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT => rect.top = clamp_edge(top - dh),
+        WMSZ_BOTTOM | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => rect.bottom = clamp_edge(bottom + dh),
+        _ => {}
+    }
+    rect
 }
 
 /// Applies `content_aspect_ratio` or `resize_increments` clamping during `WM_SIZING`.
@@ -293,9 +358,8 @@ pub(crate) unsafe fn handle_sizing(
     lparam: LPARAM,
     userdata: &WindowData,
 ) -> ProcResult {
-    fn snap_delta(value: i32, inc: i32) -> i32 {
-        let half_one = inc / 2;
-        half_one - (value - (inc - half_one)) % inc
+    if lparam == 0 {
+        return ProcResult::Value(0);
     }
 
     let (aspect_ratio, inc, flags, min_size, max_size) = {
@@ -319,19 +383,26 @@ pub(crate) unsafe fn handle_sizing(
         && ratio.1.is_finite()
         && ratio.0 > 0.0
         && ratio.1 > 0.0
-        && lparam != 0
         && (WMSZ_LEFT..=WMSZ_BOTTOMRIGHT).contains(&(wparam as u32))
         && !is_maximized(window)
     {
         let (mut wr, mut cr) = (RECT::default(), RECT::default());
         // SAFETY: queries outer and client rects of live `window` on this UI thread.
         if unsafe { GetWindowRect(window, &mut wr) != 0 && GetClientRect(window, &mut cr) != 0 } {
-            let chrome_w = ((wr.right - wr.left) - (cr.right - cr.left)).max(0);
-            let chrome_h = ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0);
+            let chrome_w = wr
+                .right
+                .saturating_sub(wr.left)
+                .saturating_sub(cr.right.saturating_sub(cr.left))
+                .max(0);
+            let chrome_h = wr
+                .bottom
+                .saturating_sub(wr.top)
+                .saturating_sub(cr.bottom.saturating_sub(cr.top))
+                .max(0);
             let min_c = min_size.map(|s| (s.width.max(1), s.height.max(1)));
             let max_c = max_size.map(|s| (s.width.max(1), s.height.max(1)));
             let rect_ptr = std::ptr::with_exposed_provenance_mut::<RECT>(lparam as usize);
-            // SAFETY: `lparam` addresses a live `RECT` during `WM_SIZING`.
+            // SAFETY: `lparam` is non-null (checked above) and addresses a live `RECT` during `WM_SIZING`.
             let old = unsafe { rect_ptr.read() };
             let [left, top, right, bottom] = crate::platform::windows::adjust_win32_aspect_sizing_rect(
                 [old.left, old.top, old.right, old.bottom],
@@ -350,48 +421,20 @@ pub(crate) unsafe fn handle_sizing(
     let Some(inc) = inc else { return ProcResult::Value(0) };
 
     let rect_ptr = std::ptr::with_exposed_provenance_mut::<RECT>(lparam as usize);
-    // SAFETY: `lparam` addresses a live `RECT` during `WM_SIZING`.
-    let mut rect = unsafe { rect_ptr.read() };
+    // SAFETY: `lparam` is non-null (checked above) and addresses a live `RECT` during `WM_SIZING`.
+    let rect = unsafe { rect_ptr.read() };
     let adj = flags.adjust_rect(window, rect).unwrap_or(rect);
-    let deco_w = rect.left - adj.left + adj.right - rect.right;
-    let deco_h = rect.top - adj.top + adj.bottom - rect.bottom;
-    let (width, height) = (rect.right - rect.left - deco_w, rect.bottom - rect.top - deco_h);
-
-    let mut dw = snap_delta(width, inc.width);
-    let mut dh = snap_delta(height, inc.height);
-    if let Some(min) = min_size {
-        if width + dw < min.width {
-            dw += min.width - (width + dw);
-        }
-        if height + dh < min.height {
-            dh += min.height - (height + dh);
-        }
-    }
-    if let Some(max) = max_size {
-        if width + dw > max.width {
-            dw -= (width + dw) - max.width;
-        }
-        if height + dh > max.height {
-            dh -= (height + dh) - max.height;
-        }
-    }
-    match wparam as u32 {
-        WMSZ_LEFT | WMSZ_BOTTOMLEFT | WMSZ_TOPLEFT => rect.left -= dw,
-        WMSZ_RIGHT | WMSZ_BOTTOMRIGHT | WMSZ_TOPRIGHT => rect.right += dw,
-        _ => {}
-    }
-    match wparam as u32 {
-        WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT => rect.top -= dh,
-        WMSZ_BOTTOM | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => rect.bottom += dh,
-        _ => {}
-    }
+    let snapped = snap_sizing_rect(rect, adj, wparam as u32, inc, min_size, max_size);
     // SAFETY: writes updated snapped bounds back to `WM_SIZING` `RECT`.
-    unsafe { rect_ptr.write(rect) };
+    unsafe { rect_ptr.write(snapped) };
     ProcResult::DefWindowProc(wparam)
 }
 
 /// Applies `min_size` and `max_size` outer track bounds during `WM_GETMINMAXINFO`.
 pub(crate) unsafe fn handle_getminmaxinfo(window: HWND, lparam: LPARAM, userdata: &WindowData) {
+    if lparam == 0 {
+        return;
+    }
     let mmi_ptr = std::ptr::with_exposed_provenance_mut::<MINMAXINFO>(lparam as usize);
     let (flags, scale, min_size, max_size) = {
         let state = userdata.window_state_lock();
@@ -399,18 +442,18 @@ pub(crate) unsafe fn handle_getminmaxinfo(window: HWND, lparam: LPARAM, userdata
     };
     if let Some(min_size) = min_size {
         let outer = flags.adjust_size(window, min_size.to_physical::<u32>(scale));
-        // SAFETY: `lparam` addresses a valid `MINMAXINFO`; raw field write avoids `&mut`.
+        let pt = POINT { x: clamp_u32_to_i32(outer.width), y: clamp_u32_to_i32(outer.height) };
+        // SAFETY: `lparam` is non-null (checked above) and addresses a valid `MINMAXINFO`; raw field write avoids `&mut`.
         unsafe {
-            (&raw mut (*mmi_ptr).ptMinTrackSize)
-                .write(POINT { x: outer.width as i32, y: outer.height as i32 });
+            (&raw mut (*mmi_ptr).ptMinTrackSize).write(pt);
         }
     }
     if let Some(max_size) = max_size {
         let outer = flags.adjust_size(window, max_size.to_physical::<u32>(scale));
-        // SAFETY: `lparam` addresses a valid `MINMAXINFO`; raw field write avoids `&mut`.
+        let pt = POINT { x: clamp_u32_to_i32(outer.width), y: clamp_u32_to_i32(outer.height) };
+        // SAFETY: `lparam` is non-null (checked above) and addresses a valid `MINMAXINFO`; raw field write avoids `&mut`.
         unsafe {
-            (&raw mut (*mmi_ptr).ptMaxTrackSize)
-                .write(POINT { x: outer.width as i32, y: outer.height as i32 });
+            (&raw mut (*mmi_ptr).ptMaxTrackSize).write(pt);
         }
     }
 }
