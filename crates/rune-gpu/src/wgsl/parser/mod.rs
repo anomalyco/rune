@@ -570,7 +570,14 @@ impl<'a> Parser<'a> {
             let mut is_default = false;
             if self.eat_kw("case") {
                 loop {
-                    if self.eat_kw("default") {
+                    if self.at_kw("default") {
+                        let dspan = self.bump().span;
+                        if is_default {
+                            return Err(WgslError::at(
+                                dspan,
+                                "switch statement has duplicate `default` clause",
+                            ));
+                        }
                         is_default = true;
                     } else {
                         selectors.push(self.parse_expr()?);
