@@ -69,6 +69,15 @@ impl RuntimeCore {
         &self, nodes: &[Node], i: usize, inp: &crate::el::InputSpec,
         spec: &crate::el::TextSpec, display_caret: usize, affinity: crate::text::Affinity,
     ) -> Option<[f32; 4]> {
+        self.input_caret_rect_with(nodes, i, inp, spec, display_caret, affinity, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn input_caret_rect_with(
+        &self, nodes: &[Node], i: usize, inp: &crate::el::InputSpec,
+        spec: &crate::el::TextSpec, display_caret: usize, affinity: crate::text::Affinity,
+        prefer_drawn: bool,
+    ) -> Option<[f32; 4]> {
         let style = inp.caret_style;
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
         let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
@@ -123,14 +132,18 @@ impl RuntimeCore {
         let bb = self.edit.single_line_caret_box(&self.text, laid, inp, redacted, display_caret, affinity, width_pt * s);
         let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) / s } else { spec.style.line_px() };
         let lx = if half > 0.0 { (bb.x0 / s - half).max(0.0) } else { bb.x0 / s };
-        if let Some(b) = drawn_box && (turn.is_some() || (z - 1.0).abs() > 1e-5) {
+        if let Some(b) = drawn_box && (prefer_drawn || turn.is_some() || (z - 1.0).abs() > 1e-5) {
             let flow = laid.view();
             let ins = self.tree.tables.node_inset(&nodes[i]);
             let [mut ox, oy] = links::origin(ins, spec, flow, b, s, z);
             if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
                 let prev = self.edit.single_line_scroll(&nodes[i].path);
-                let cw = (b[2] - b[0] - (ins[0] + ins[2]) * z).max(0.0);
-                ox -= single_line_offset(prev, inp, spec.display_str(Some(inp)), laid, redacted, &self.text, &self.edit, s, (cw / z) * s) * z / s;
+                if inp.edit.focused {
+                    let cw = (b[2] - b[0] - (ins[0] + ins[2]) * z).max(0.0);
+                    ox -= single_line_offset(prev, inp, spec.display_str(Some(inp)), laid, redacted, &self.text, &self.edit, s, (cw / z) * s) * z / s;
+                } else if self.input_shows_selection(i) {
+                    ox -= prev * z;
+                }
             }
             return transform_caret_rect([ox + lx * z, oy + (bb.y0 / s) * z, width_pt, h * z], turn, s);
         }
@@ -238,7 +251,7 @@ impl RuntimeCore {
         } else {
             crate::el::InputVisualSource::Layout(n.text_layout().cloned()?)
         };
-        let caret_rect = self.input_caret_rect_for(&self.tree.nodes, i, inp, spec, caret, affinity);
+        let caret_rect = self.input_caret_rect_with(&self.tree.nodes, i, inp, spec, caret, affinity, true);
         Some(crate::el::InputVisualSnapshot {
             path: n.path.to_string(),
             key: n.key.as_deref().map(str::to_owned),
@@ -695,3 +708,7 @@ mod deferred_line_tests;
 #[cfg(test)]
 #[path = "input_visual_line_tests.rs"]
 mod input_visual_line_tests;
+
+#[cfg(test)]
+#[path = "input_caret_motion_tests.rs"]
+mod input_caret_motion_tests;
