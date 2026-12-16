@@ -855,13 +855,15 @@ fn p3_non_finite_scale_and_cff_bcd_infinity_rejected() {
     };
 
     // Valid `1e-3` confirms the fixture parses cleanly (no false positive from a bad header).
-    let valid = Cff::parse(&make_cff(&[0x1C, 0x3F])).unwrap();
+    let cff = make_cff(&[0x1C, 0x3F]);
+    let valid = Cff::parse(&cff).unwrap();
     let fm = valid.font_matrix().unwrap();
     assert!((fm[0] - 0.001).abs() < 1e-6);
     assert_eq!(&fm[1..], &[0.0; 5]);
 
     // `1e999` overflows `f64` in `read_bcd_real`; `1e50` and `-1e50` overflow `f32` in `FontMatrix`.
     for bcd in [&[0x1B, 0x99, 0x9F][..], &[0x1B, 0x50, 0xFF][..], &[0xE1, 0xB5, 0x0F][..]] {
-        assert_eq!(Cff::parse(&make_cff(bcd)).unwrap_err(), FontError::InvalidTable(tags::CFF));
+        let cff = make_cff(bcd);
+        assert_eq!(Cff::parse(&cff).unwrap_err(), FontError::InvalidTable(tags::CFF));
     }
 }

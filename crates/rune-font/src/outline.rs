@@ -60,7 +60,7 @@ fn include_bbox(bbox: &mut Option<Rect>, x: f32, y: f32) {
 pub(crate) fn points_x_min(points: &[Point]) -> Option<f32> {
     let mut min_x: Option<f32> = None;
     for pt in points {
-        if !pt.x.is_finite() {
+        if !pt.x.is_finite() || !pt.y.is_finite() {
             continue;
         }
         min_x = Some(match min_x {
