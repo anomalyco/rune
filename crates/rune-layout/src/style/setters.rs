@@ -300,11 +300,7 @@ impl LayoutStyle {
 
     #[inline(always)]
     pub fn set_display(&mut self, display: Display) {
-        match display {
-            Display::Grid => crate::register_css_grid_layout(),
-            Display::Block | Display::FlowRoot => crate::register_block_layout(),
-            Display::Flex | Display::None => {}
-        }
+        crate::solver::mark_display(display);
         let code = match display {
             Display::None => {
                 if self.extra.as_deref().is_some_and(ColdStyle::has_grid_fields)
@@ -471,7 +467,7 @@ impl LayoutStyle {
 
     #[inline(always)]
     fn activate_grid_display(&mut self, preserve_hidden: bool) {
-        crate::register_css_grid_layout();
+        crate::solver::mark_css_grid();
         if self.is_hidden() {
             if preserve_hidden {
                 self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | DISP_NONE_WAS_GRID;
@@ -547,6 +543,9 @@ impl LayoutStyle {
 
     #[inline(always)]
     pub fn set_grid_auto_columns(&mut self, tracks: &[GridTrack]) {
+        if !tracks.is_empty() {
+            crate::solver::mark_css_grid();
+        }
         self.modify_grid(|g| {
             let rows = g.auto_rows().to_vec();
             ColdStyle::set_auto_tracks(g, tracks.to_vec(), rows);
@@ -554,6 +553,9 @@ impl LayoutStyle {
     }
     #[inline(always)]
     pub fn set_grid_auto_rows(&mut self, tracks: &[GridTrack]) {
+        if !tracks.is_empty() {
+            crate::solver::mark_css_grid();
+        }
         self.modify_grid(|g| {
             let cols = g.auto_cols().to_vec();
             ColdStyle::set_auto_tracks(g, cols, tracks.to_vec());

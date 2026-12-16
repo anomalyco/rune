@@ -36,18 +36,9 @@ impl LayoutStyle {
         } else {
             match cur {
                 DISP_NONE_WAS_FLEX => DISP_FLEX,
-                DISP_NONE_WAS_GRID => {
-                    crate::register_css_grid_layout();
-                    DISP_GRID
-                }
-                DISP_NONE_WAS_BLOCK => {
-                    crate::register_block_layout();
-                    DISP_BLOCK
-                }
-                DISP_NONE_WAS_FLOW_ROOT => {
-                    crate::register_block_layout();
-                    DISP_FLOW_ROOT
-                }
+                DISP_NONE_WAS_GRID => DISP_GRID,
+                DISP_NONE_WAS_BLOCK => DISP_BLOCK,
+                DISP_NONE_WAS_FLOW_ROOT => DISP_FLOW_ROOT,
                 already => already,
             }
         };
@@ -213,12 +204,7 @@ impl LayoutStyle {
             ..crate::types::Style::DEFAULT
         };
         if b.display == Display::None {
-            b.display = if was_grid {
-                crate::register_css_grid_layout();
-                Display::Grid
-            } else {
-                Display::Flex
-            };
+            b.display = if was_grid { Display::Grid } else { Display::Flex };
         }
         b.position = Position::Relative;
         b.inset = Rect {
