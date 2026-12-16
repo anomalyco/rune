@@ -436,7 +436,7 @@ impl Scene {
         if slice.len() < 2 || slice.is_sorted_by_key(|&s| births[s as usize]) {
             return;
         }
-        slice.sort_unstable_by_key(|&s| births[s as usize]);
+        super::sparse::sort_slots_by_u64_keys(slice, births);
         for (idx, &s) in slice.iter().enumerate() {
             let n = &mut self.nodes[s as usize];
             n.prev_sibling = if idx == 0 { NONE } else { slice[idx - 1] };

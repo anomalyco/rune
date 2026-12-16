@@ -533,7 +533,16 @@ impl VulkanBindGroup {
             // SAFETY: `raw` is a fresh descriptor set and every slice in `writes` is non-empty and live.
             unsafe { shared.raw.update_descriptor_sets(&writes, &[]) };
         }
-        dynamic_bindings.sort_unstable_by_key(|b| b.binding);
+        if !dynamic_bindings.is_sorted_by_key(|b| b.binding) {
+            let mut order: Vec<(u64, u32)> = dynamic_bindings
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (u64::from(b.binding), i as u32))
+                .collect();
+            rune_core::sort::sort_u64_u32_pairs(&mut order);
+            let prev = core::mem::take(&mut dynamic_bindings);
+            dynamic_bindings = order.into_iter().map(|(_, i)| prev[i as usize]).collect();
+        }
         let (pool_id, raw) = guard.disarm();
 
         Ok(Self {

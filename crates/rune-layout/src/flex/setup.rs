@@ -183,7 +183,15 @@ pub(super) fn generate_anonymous_flex_items(
         });
     }
     if any_order {
-        solver.store.scratch.flex_items[base..].sort_by_key(|it| it.css_order);
+        let items = &mut solver.store.scratch.flex_items[base..];
+        if !items.is_sorted_by_key(|it| it.css_order) {
+            let mut keys: Vec<(u64, u32)> = items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| (u64::from((it.css_order as u32) ^ (1u32 << 31)), i as u32))
+                .collect();
+            super::sort_flex_items_by_keys(items, &mut keys);
+        }
     }
 }
 

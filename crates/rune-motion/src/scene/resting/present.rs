@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 
 use super::*;
+use crate::scene::sparse;
 
 /// Total-order BFS rank within one depth for merging active, promoted, seeded, and resting items.
 /// `branch_birth == 0` marks a pre-active node in `Scene::order`; otherwise it holds the insertion
@@ -118,7 +119,7 @@ impl Scene {
             let p0 = self.resting.nodes[roots[0] as usize].parent;
             if roots.iter().all(|&r| self.resting.nodes[r as usize].parent == p0) {
                 if !self.resting.slots_reordered {
-                    roots.sort_unstable();
+                    sparse::sort_u32(&mut roots);
                     roots.dedup();
                     if queue.capacity() < roots.len() {
                         queue.reserve(roots.len());
@@ -542,7 +543,7 @@ impl Scene {
             }
         }
         if !touched_active.is_empty() && !self.resting.active_children.is_empty() {
-            touched_active.sort_unstable_by_key(|&ap| self.order_pos[ap as usize]);
+            sparse::sort_slots_by_order(&mut touched_active, &self.order_pos, &self.order);
             touched_active.dedup();
             for &ap in &touched_active {
                 if let Some(&(first, _)) = self.resting.active_children.get(&ap) {

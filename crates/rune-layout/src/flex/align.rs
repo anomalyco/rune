@@ -511,7 +511,12 @@ pub(super) fn collect_oof_candidates(
     {
         let items = &mut solver.store.scratch.flex_items[item_base..item_end];
         if !items.is_sorted_by_key(|it| it.order) {
-            items.sort_unstable_by_key(|it| it.order);
+            let mut keys: Vec<(u64, u32)> = items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| (u64::from(it.order), i as u32))
+                .collect();
+            super::sort_flex_items_by_keys(items, &mut keys);
         }
     }
     let mut item_cursor = item_base;
