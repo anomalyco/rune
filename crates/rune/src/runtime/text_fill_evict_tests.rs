@@ -525,22 +525,26 @@ fn mixed_proportional_note_repeat_narrow_eviction_a11y_and_rest_lifecycle() {
     }
 
     // Narrow 720 -> 350, then widen back 350 -> 720 and run bounded background eviction to idle.
-    // Land the layout width updates instantly so default frame springs do not outlive eviction.
-    rt.update(|s, tx| {
-        s.editor_w = 350.0;
-        tx.instant();
-    });
+    rt.update(|s, _| s.editor_w = 350.0);
     rt.set_viewport((389.0, 200.0), 1.0);
     rt.frame(1.0 / 60.0);
     step_until_fill_idle(&mut rt, 256);
 
-    rt.update(|s, tx| {
-        s.editor_w = 720.0;
-        tx.instant();
-    });
+    rt.update(|s, _| s.editor_w = 720.0);
     rt.set_viewport((760.0, 200.0), 1.0);
     rt.frame(1.0 / 60.0);
     step_until_fill_idle(&mut rt, 256);
+    // `rt.update` sets `commit.dirty = true`, so `step.rs` keeps the resize on the default
+    // 0.3 s SETTLE frame spring even after background eviction finishes; wait for it to settle.
+    let mut settled = false;
+    for _ in 0..180 {
+        let animating = rt.frame(1.0 / 60.0);
+        if !animating && !rt.core().text_fill_due() && !rt.core().text.has_retired_paragraphs() {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "mixed proportional editor resize spring must settle within 180 frames");
     assert!(!rt.core().text_fill_due(), "bounded eviction with spared rows must settle text_fill_due");
     assert!(!rt.frame(1.0 / 60.0), "settled mixed proportional editor must not spin");
 
