@@ -161,7 +161,7 @@ impl MarkdownStyle {
     /// The header row's weight (the strong weight by default), for a medium-weight `th` beside
     /// bold `strong` text.
     pub fn table_header_weight(mut self, w: f32) -> Self {
-        self.table_head_weight = Some(w);
+        self.table_head_weight = (w.is_finite() && w > 0.0).then_some(w);
         self
     }
     /// Whether cells set figures at one width (OpenType `tnum`) so numbers line up down a
@@ -200,7 +200,7 @@ impl MarkdownStyle {
     /// text. The outline, when there is one, takes the rule colour.
     pub fn table_like(mut self, t: &crate::TableStyle) -> Self {
         self.table_font = Some(t.font);
-        self.table_pad = [t.cell_pad, ((t.row_height - t.font.line_height) / 2.0).max(0.0)];
+        self.table_pad = [pts(t.cell_pad), pts((t.row_height - t.font.line_height) / 2.0)];
         self.table_rule = t.rule;
         self.table_head_text = t.header_text;
         self.table_outline = self.table_outline.map(|_| t.rule);

@@ -145,3 +145,86 @@ fn markdown_diff_fence_renders_role_tinted_rows() {
     assert!(has_fill(expected_add), "diff fence added line must use roles.added tint");
     assert!(has_fill(expected_del), "diff fence removed line must use roles.removed tint");
 }
+
+#[test]
+fn style_builders_reject_or_clamp_non_finite_and_negative_floats() {
+    let kit = Kit::neutral(true);
+    let rule = hex("#38bdf8").unwrap();
+    let qtext = hex("#e2e8f0").unwrap();
+    let seed = MarkdownStyle::from_kit(&kit)
+        .code_block_padding(14.0, 10.0)
+        .list(28.0, 6.0)
+        .list_nested_indent(18.0, 24.0)
+        .inline_code_font(0.85, 500.0)
+        .inline_code_pad(4.0)
+        .strong_weight(700.0)
+        .diagram_max_width(512.0)
+        .diagram_min_scale(0.5)
+        .quote(rule, 3.0, 16.0, qtext)
+        .diff_text_tint(0.5)
+        .table_header_weight(600.0);
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0] {
+        assert_eq!(seed.clone().code_block_padding(bad, bad).code_block_pad, [0.0, 0.0]);
+        let list = seed.clone().list(bad, bad);
+        assert_eq!([list.list_indent, list.list_gap], [0.0, 0.0]);
+        assert_eq!(seed.clone().list_nested_indent(bad, bad).list_nested, Some([0.0, 0.0]));
+        assert_eq!(seed.clone().inline_code_pad(bad).inline_code_pad, 0.0);
+        let q = seed.clone().quote(rule, bad, bad, qtext).quote;
+        assert_eq!([q.width, q.pad], [0.0, 0.0]);
+
+        let mut ts = crate::TableStyle::from_kit(&kit);
+        ts.cell_pad = bad;
+        ts.row_height = bad;
+        assert_eq!(seed.clone().table_like(&ts).table_pad, [0.0, 0.0]);
+    }
+
+    let mut ts_nan_lh = crate::TableStyle::from_kit(&kit);
+    ts_nan_lh.cell_pad = 12.0;
+    ts_nan_lh.row_height = 30.0;
+    ts_nan_lh.font.line_height = f32::NAN;
+    assert_eq!(seed.clone().table_like(&ts_nan_lh).table_pad, [12.0, 0.0]);
+
+    let mut ts_short = crate::TableStyle::from_kit(&kit);
+    ts_short.cell_pad = 12.0;
+    ts_short.row_height = 10.0;
+    ts_short.font.line_height = 20.0;
+    assert_eq!(seed.clone().table_like(&ts_short).table_pad, [12.0, 0.0]);
+
+    let mut ts_ok = crate::TableStyle::from_kit(&kit);
+    ts_ok.cell_pad = 12.0;
+    ts_ok.row_height = 30.0;
+    ts_ok.font.line_height = 18.0;
+    assert_eq!(seed.clone().table_like(&ts_ok).table_pad, [12.0, 6.0]);
+
+    for bad_pos in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
+        let both_bad = seed.clone().inline_code_font(bad_pos, bad_pos);
+        assert_eq!((both_bad.inline_code_scale, both_bad.inline_code_weight), (0.85, 500.0));
+        let scale_only = seed.clone().inline_code_font(1.0, bad_pos);
+        assert_eq!((scale_only.inline_code_scale, scale_only.inline_code_weight), (1.0, 500.0));
+        let weight_only = seed.clone().inline_code_font(bad_pos, 550.0);
+        assert_eq!((weight_only.inline_code_scale, weight_only.inline_code_weight), (0.85, 550.0));
+        assert_eq!(seed.clone().strong_weight(bad_pos).strong_weight, 700.0);
+        assert_eq!(seed.clone().table_header_weight(bad_pos).table_head_weight, None);
+    }
+
+    for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(seed.clone().diagram_max_width(non_finite).diagram.max_width, 512.0);
+        assert_eq!(seed.clone().diagram_min_scale(non_finite).diagram.min_scale, 0.5);
+        let tinted = seed.clone().diff_text_tint(non_finite);
+        assert_eq!(tinted.diff_add_text, seed.diff_add_text);
+        assert_eq!(tinted.diff_remove_text, seed.diff_remove_text);
+    }
+
+    assert_eq!(seed.clone().diagram_max_width(-10.0).diagram.max_width, 120.0);
+    assert_eq!(seed.clone().diagram_max_width(80.0).diagram.max_width, 120.0);
+    assert_eq!(seed.clone().diagram_min_scale(-0.5).diagram.min_scale, 0.0);
+    assert_eq!(seed.clone().diagram_min_scale(2.5).diagram.min_scale, 1.0);
+    let clamped_lo = seed.clone().diff_text_tint(-0.5);
+    assert_eq!(clamped_lo.diff_add_text, tint(seed.text, seed.diff_hues[0], 0.0));
+    assert_eq!(clamped_lo.diff_remove_text, tint(seed.text, seed.diff_hues[1], 0.0));
+    let clamped_hi = seed.clone().diff_text_tint(2.0);
+    assert_eq!(clamped_hi.diff_add_text, tint(seed.text, seed.diff_hues[0], 1.0));
+    assert_eq!(clamped_hi.diff_remove_text, tint(seed.text, seed.diff_hues[1], 1.0));
+    assert_eq!(seed.table_header_weight(650.0).table_head_weight, Some(650.0));
+}

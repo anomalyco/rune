@@ -338,12 +338,14 @@ impl Renderer<'_> {
         let mut line_start = 0usize;
         let last = src.bytes().filter(|&b| b == b'\n').count();
         let memo_base = (open && all_hl.is_empty() && last >= DIFF_LINE_MEMO_MIN).then(|| self.base_hash());
-        for (n, line) in src.split('\n').enumerate() {
-            let line_hl = if all_hl.is_empty() {
+        for (n, raw_line) in src.split('\n').enumerate() {
+            let raw_len = raw_line.len();
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let line_hl = if all_hl.is_empty() || line.is_empty() {
                 Vec::new()
             } else {
                 let line_end = line_start + line.len();
-                let hl: Vec<TextHighlight> = all_hl
+                all_hl
                     .iter()
                     .filter_map(|h| {
                         let r = h.range();
@@ -351,11 +353,9 @@ impl Renderer<'_> {
                         let b = r.end.min(line_end);
                         (a < b).then(|| h.clone().with_range((a - line_start)..(b - line_start)))
                     })
-                    .collect();
-                line_start = line_end + 1;
-                hl
+                    .collect()
             };
-            let line = line.strip_suffix('\r').unwrap_or(line);
+            line_start += raw_len + 1;
             let build_row = |line_hl: Vec<TextHighlight>| {
                 note_diff_line_build();
                 let header = ["@@", "diff ", "index ", "--- ", "+++ "].iter().any(|p| line.starts_with(p));

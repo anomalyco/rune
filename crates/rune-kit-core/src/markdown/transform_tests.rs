@@ -718,3 +718,53 @@ fn boundary_insertions_and_deletions_never_duplicate_on_append() {
     assert_eq!(map_point_end(&after_ins, 6, raw.len()), 4);
     assert_eq!(map_point_start(&after_ins, 6, raw.len()), 4);
 }
+
+#[test]
+fn equal_byte_length_replacements_map_submatches_to_full_raw_edit_range() {
+    let dialect = Dialect::new();
+
+    // Equal-byte-length ASCII replacement (`abcd` -> `wxyz`, 4 -> 4 bytes): any sub-match inside
+    // the replacement must expand to the full raw edit range rather than slicing `abcd` linearly.
+    let raw = "xform-eqlen: pre abcd post";
+    let pre = raw.find("pre").unwrap();
+    let edit_start = raw.find("abcd").unwrap();
+    let edit_end = edit_start + 4;
+    let post = raw.find("post").unwrap();
+    let t = InputTransform::new(|s| {
+        s.match_indices("abcd").map(|(at, m)| InputEdit::new(at..at + m.len(), "wxyz")).collect()
+    })
+    .key(73u64);
+
+    assert_eq!(find_with_transform(raw, "xy", Case::Sensitive, dialect, &t), vec![vec![edit_start..edit_end]]);
+    assert_eq!(find_with_transform(raw, "wx", Case::Sensitive, dialect, &t), vec![vec![edit_start..edit_end]]);
+    assert_eq!(find_with_transform(raw, "wxyz", Case::Sensitive, dialect, &t), vec![vec![edit_start..edit_end]]);
+    assert_eq!(find_with_transform(raw, "pre", Case::Sensitive, dialect, &t), vec![vec![pre..pre + 3]]);
+    assert_eq!(find_with_transform(raw, "post", Case::Sensitive, dialect, &t), vec![vec![post..post + 4]]);
+    assert_eq!(find_with_transform(raw, "yz po", Case::Sensitive, dialect, &t), vec![vec![edit_start..post + 2]]);
+
+    // `Rendered::source_ranges` agrees and rejects non-UTF-8-boundary offsets.
+    let mb_raw = "xform-eqlen-mb: hi αβ!";
+    let mb_start = mb_raw.find("αβ").unwrap();
+    let mb_end = mb_start + "αβ".len();
+    let mb_t = InputTransform::new(|s| {
+        s.match_indices("αβ").map(|(at, m)| InputEdit::new(at..at + m.len(), "γδ")).collect()
+    })
+    .key(74u64);
+    assert_eq!(find_with_transform(mb_raw, "γ", Case::Sensitive, dialect, &mb_t), vec![vec![mb_start..mb_end]]);
+    let rendered = Rendered::new_with_transform(mb_raw, dialect, &mb_t);
+    let vis = rendered.texts().next().unwrap();
+    let gamma = vis.find('γ').unwrap();
+    let delta = vis.find('δ').unwrap();
+    assert_eq!(rendered.source_ranges(mb_raw, 0, gamma..gamma + 'γ'.len_utf8()), vec![mb_start..mb_end]);
+    assert!(rendered.source_ranges(mb_raw, 0, gamma + 1..delta).is_empty());
+    assert!(rendered.source_ranges(mb_raw, 0, gamma..gamma + 1).is_empty());
+    assert!(rendered.source_ranges(mb_raw, 0, gamma..gamma).is_empty());
+    assert!(rendered.source_ranges(mb_raw, 0, vis.len()..vis.len() + 1).is_empty());
+    assert!(rendered.source_ranges(mb_raw, 1, 0..1).is_empty());
+
+    // Coalesced soft breaks (`\n` -> ` `) stay linear so sub-matches do not expand to the whole line.
+    let soft = "xform-eqlen-soft: first line\nsecond line";
+    let hit = find(soft, "line second", Case::Sensitive);
+    assert_eq!(hit.len(), 1);
+    assert_eq!(&soft[hit[0][0].clone()], "line\nsecond");
+}
