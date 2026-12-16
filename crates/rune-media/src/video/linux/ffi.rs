@@ -259,6 +259,7 @@ impl GstSampleRef {
             && let Some(dmabuf) =
                 dmabuf::try_extract_dmabuf(self.api, buf_ptr, &caps, drm, allowed_formats)
         {
+            plane_pool.on_external_frame();
             let lc = Arc::clone(lifecycle);
             let dmabuf = dmabuf.on_read(move |result| lc.handle_read_result(self, &result));
             return Ok(SampleUnpack::Frame { frame: DecodedFrame::Dmabuf(dmabuf), caps, pts });

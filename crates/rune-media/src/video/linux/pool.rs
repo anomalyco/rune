@@ -10,6 +10,7 @@
 use super::caps::GstPixelFormat;
 use crate::lock::lock;
 use crate::native_surface::{ByteFrame, NativeSurface, PlaneRecycler};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Default maximum number of idle plane buffers retained per live pipeline (four biplanar
@@ -43,6 +44,17 @@ struct PoolInner {
     generation: u64,
     closed: bool,
     recycler: Option<Arc<dyn PlaneRecycler>>,
+}
+
+impl PoolInner {
+    fn reset(&mut self, frame_key: Option<FramePoolKey>, max_plane_bytes: usize) -> Vec<Vec<u8>> {
+        self.generation = self.generation.wrapping_add(1);
+        self.frame_key = frame_key;
+        self.max_plane_bytes = max_plane_bytes;
+        self.pooled_bytes = 0;
+        self.recycler = None;
+        std::mem::take(&mut self.buffers)
+    }
 }
 
 struct WeakPlaneRecycler {
@@ -125,10 +137,15 @@ fn alloc_plane(size: usize) -> Vec<u8> {
 ///
 /// Allocates zero plane memory until [`Self::acquire_frame`] is called (so zero-copy dmabuf
 /// playback pays no plane-buffer overhead). Cleared and closed on pipeline teardown/drop, and
-/// cleared with an incremented generation whenever frame resolution or format changes so stale
-/// in-flight buffers are discarded outside the pool lock when dropped.
+/// cleared with an incremented generation whenever frame resolution or format changes or playback
+/// transitions to zero-copy external frames ([`Self::on_external_frame`]) so stale in-flight
+/// buffers are discarded outside the pool lock when dropped.
 pub(super) struct PlaneBufferPool {
     inner: Arc<Mutex<PoolInner>>,
+    /// Tracks whether the pool has an active CPU-frame generation or retained buffers (updated
+    /// only while holding `inner`), letting steady-state dmabuf playback skip locking in
+    /// [`Self::on_external_frame`].
+    active: AtomicBool,
 }
 
 impl Drop for PlaneBufferPool {
@@ -155,6 +172,7 @@ impl PlaneBufferPool {
                 closed: false,
                 recycler: None,
             })),
+            active: AtomicBool::new(false),
         }
     }
 
@@ -174,12 +192,10 @@ impl PlaneBufferPool {
             let mut inner = lock(&self.inner);
             let drained = if inner.frame_key != Some(key) || inner.max_plane_bytes != max_plane_bytes
             {
-                inner.generation = inner.generation.wrapping_add(1);
-                inner.frame_key = Some(key);
-                inner.max_plane_bytes = max_plane_bytes;
-                inner.pooled_bytes = 0;
-                inner.recycler = None;
-                std::mem::take(&mut inner.buffers)
+                if !inner.closed {
+                    self.active.store(true, Ordering::Release);
+                }
+                inner.reset(Some(key), max_plane_bytes)
             } else {
                 Vec::new()
             };
@@ -204,6 +220,28 @@ impl PlaneBufferPool {
         ([p0, p1], recycler)
     }
 
+    /// Invalidates the active CPU-frame generation and drains all currently idle plane buffers
+    /// outside the pool lock when playback delivers an external zero-copy frame (such as a
+    /// dmabuf), so previously pooled buffers are freed and any in-flight CPU frames are discarded
+    /// on drop instead of repopulating the pool.
+    ///
+    /// Returns immediately via a single atomic load without locking or bumping the generation
+    /// once the pool is already inactive (steady-state dmabuf playback).
+    pub(super) fn on_external_frame(&self) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let drained = {
+            let mut inner = lock(&self.inner);
+            self.active.store(false, Ordering::Release);
+            if inner.closed || (inner.frame_key.is_none() && inner.buffers.is_empty()) {
+                return;
+            }
+            inner.reset(None, 0)
+        };
+        drop(drained);
+    }
+
     /// Drops all currently idle pooled plane buffers outside the pool lock and prevents in-flight
     /// frames from repopulating the pool when they drop (called on pipeline stop, park, and drop).
     pub(super) fn close(&self) {
@@ -211,6 +249,7 @@ impl PlaneBufferPool {
             let mut inner = lock(&self.inner);
             inner.closed = true;
             inner.pooled_bytes = 0;
+            self.active.store(false, Ordering::Release);
             std::mem::take(&mut inner.buffers)
         };
         drop(drained);
@@ -237,8 +276,19 @@ impl PlaneBufferPool {
     }
 
     #[cfg(test)]
+    pub(super) fn generation(&self) -> u64 {
+        lock(&self.inner).generation
+    }
+
+    #[cfg(test)]
     pub(super) fn return_plane(&self, buf: Vec<u8>) {
-        let generation = lock(&self.inner).generation;
+        let generation = {
+            let inner = lock(&self.inner);
+            if !inner.closed && buf.capacity() > 0 {
+                self.active.store(true, Ordering::Release);
+            }
+            inner.generation
+        };
         let evicted = recycle_into(&self.inner, generation, [buf, Vec::new()]);
         drop(evicted);
     }

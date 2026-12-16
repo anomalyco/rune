@@ -372,3 +372,53 @@ fn resolution_shrink_oversize_threshold_clear_close_and_error_isolation() {
     drop(ephemeral);
     drop(survivor);
 }
+
+#[test]
+fn external_frame_transition_bumps_generation_drains_idle_and_discards_stale_frames() {
+    let pool = PlaneBufferPool::new();
+    assert_eq!(pool.generation(), 0);
+    pool.on_external_frame();
+    assert_eq!(pool.generation(), 0);
+    assert_eq!(pool.pooled_planes(), 0);
+
+    let caps = nv12_caps(32, 32);
+    let (raw, layouts, _, _) = make_nv12_buffer(32, 32, 0, 32, 32, 5);
+    let in_flight = unpack_video_frame_pooled(&caps, &raw, &layouts, &pool).unwrap();
+    let idle = unpack_video_frame_pooled(&caps, &raw, &layouts, &pool).unwrap();
+    drop(idle);
+    let gen_cpu = pool.generation();
+    assert_eq!(pool.pooled_planes(), 2);
+    assert!(pool.pooled_bytes() > 0);
+
+    // Switching to dmabuf bumps generation and drains idle buffers immediately.
+    pool.on_external_frame();
+    let gen_ext = pool.generation();
+    assert_eq!(gen_ext, gen_cpu.wrapping_add(1));
+    assert_eq!(pool.pooled_planes(), 0);
+    assert_eq!(pool.pooled_bytes(), 0);
+
+    // Steady-state external frames are a no-op (no further generation bump).
+    pool.on_external_frame();
+    assert_eq!(pool.generation(), gen_ext);
+
+    // Stale in-flight CPU frame from the prior generation is discarded on drop.
+    drop(in_flight);
+    assert_eq!(pool.pooled_planes(), 0);
+    assert_eq!(pool.pooled_bytes(), 0);
+
+    // Returning to CPU playback resumes pooling; even with zero idle buffers, a subsequent
+    // external-frame transition still invalidates an in-flight CPU frame.
+    let resumed = unpack_video_frame_pooled(&caps, &raw, &layouts, &pool).unwrap();
+    let gen_resumed = pool.generation();
+    assert_eq!(gen_resumed, gen_ext.wrapping_add(1));
+    drop(resumed);
+    assert_eq!(pool.pooled_planes(), 2);
+
+    let in_flight_only = unpack_video_frame_pooled(&caps, &raw, &layouts, &pool).unwrap();
+    assert_eq!(pool.pooled_planes(), 0);
+    pool.on_external_frame();
+    assert_eq!(pool.generation(), gen_resumed.wrapping_add(1));
+    drop(in_flight_only);
+    assert_eq!(pool.pooled_planes(), 0);
+    assert_eq!(pool.pooled_bytes(), 0);
+}
