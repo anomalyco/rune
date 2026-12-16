@@ -25,9 +25,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array, WebAssembly};
 use rune_core::fx::FxHashMap;
+use rune_core::web_promise::{JsFuture, spawn_local};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::JsFuture;
 use web_sys::{RequestInit, RequestMode, Response};
 
 use crate::rt::PAGE;
@@ -162,7 +162,7 @@ fn run_effect(effect: Option<ModuleEffect>) {
     match effect {
         None => {}
         Some(ModuleEffect::StartFetch { attempt, url }) => {
-            wasm_bindgen_futures::spawn_local(async move {
+            spawn_local(async move {
                 let event = match fetch_and_compile(url).await {
                     Some(module) => ModuleEvent::Loaded { attempt, module },
                     None => ModuleEvent::LoadFailed { attempt },

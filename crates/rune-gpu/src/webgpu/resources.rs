@@ -10,8 +10,8 @@ use core::slice::SliceIndex;
 use std::rc::Rc;
 
 use js_sys::{Array, ArrayBuffer, Object, Uint8Array};
+use rune_core::web_promise::{JsFuture, spawn_local};
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::types::{
     BufferAddress, BufferAsyncError, BufferDescriptor, BufferSize, BufferUsages,

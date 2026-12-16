@@ -79,7 +79,7 @@ pub(crate) enum WorkerHighlightOutcome {
 /// Defers dropping retired `wasm_bindgen::Closure` objects onto the next microtask so callbacks
 /// that synchronously dispose or replace their owner never free their own active JS->Wasm frame.
 fn defer_drop<T: 'static>(value: T) {
-    wasm_bindgen_futures::spawn_local(async move {
+    rune_core::web_promise::spawn_local(async move {
         drop(value);
     });
 }

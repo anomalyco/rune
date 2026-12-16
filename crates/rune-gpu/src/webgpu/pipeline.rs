@@ -8,9 +8,9 @@ use core::num::NonZeroU32;
 use std::rc::Rc;
 
 use js_sys::{Array, Object};
+use rune_core::web_promise::JsFuture;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::JsFuture;
 
 use crate::types::{
     BindGroupLayoutEntry, BindingType, BlendComponent, BlendState, BufferAddress, BufferSize,
