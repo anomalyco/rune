@@ -290,12 +290,9 @@ impl Drop for Session {
     fn drop(&mut self) { self.hub.wakers.lock().unwrap().retain(|(id, _)| *id != self.id); }
 }
 
-/// Writes `bytes` to `path` through a temporary file, so a reader sees all of it or none.
+/// Writes `bytes` to `path` through a unique sibling temporary file, so a reader sees all of it or none.
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(temp, path)
+    rune_core::fs::write_atomic_nosync(path, bytes)
 }
 
 /// Publishes one snapshot's PNG and the JSON tree beside it, through a temporary PNG so a

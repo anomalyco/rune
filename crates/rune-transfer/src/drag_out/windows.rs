@@ -20,7 +20,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicU8, AtomicUsize, Ordering}};
+use std::sync::{Arc, atomic::{AtomicU8, AtomicUsize, Ordering}};
 
 use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HGLOBAL, S_OK};
 #[cfg(feature = "png")]
@@ -161,49 +161,11 @@ fn session(p: &Pending) -> Option<DragOutcome> {
     }
 }
 
-/// Maximum distinct custom MIME clipboard formats registered per process via
-/// `RegisterClipboardFormatW`. Windows' session USER atom table holds 16,384 entries and
-/// registered clipboard formats cannot be freed until session end, so this cap prevents a
-/// caller from exhausting the table (matching Chromium's bounded registration guard).
-const MAX_CUSTOM_FORMATS: usize = 256;
-
-struct FormatCache {
-    by_name: rune_core::fx::FxHashMap<String, u16>,
-}
-
-impl FormatCache {
-    fn new() -> Self { Self { by_name: rune_core::fx::FxHashMap::default() } }
-
-    fn get_or_register(&mut self, mime: &str, register: impl FnOnce(&str) -> u16) -> Option<u16> {
-        let key: std::borrow::Cow<'_, str> = if mime.bytes().any(|b| b.is_ascii_uppercase()) {
-            std::borrow::Cow::Owned(mime.to_ascii_lowercase())
-        } else {
-            std::borrow::Cow::Borrowed(mime)
-        };
-        if let Some(&id) = self.by_name.get(key.as_ref()) {
-            return Some(id);
-        }
-        if self.by_name.len() >= MAX_CUSTOM_FORMATS {
-            return None;
-        }
-        let id = register(mime);
-        if id == 0 {
-            return None;
-        }
-        self.by_name.insert(key.into_owned(), id);
-        Some(id)
-    }
-}
-
-fn custom_format(mime: &str) -> Option<u16> {
-    static CACHE: OnceLock<Mutex<FormatCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(FormatCache::new()));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.get_or_register(mime, |name| {
-        // SAFETY: `wide(name)` is a NUL-terminated UTF-16 string.
-        unsafe { windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(wide(name).as_ptr()) as u16 }
-    })
-}
+#[cfg(test)]
+use crate::clipboard::windows::formats::{FormatCache, MAX_CUSTOM_FORMATS};
+use crate::clipboard::windows::formats::{
+    custom_format, html_format, png_format, rtf_format, url_a_format, url_w_format,
+};
 
 /// Writes Windows `UniformResourceLocatorW` (UTF-16LE) and, when ASCII, `UniformResourceLocator`
 /// onto `data`, returning `true` if at least one URL format was attached.
@@ -416,55 +378,6 @@ unsafe fn set(data: &IDataObject, format: u16, medium: HGLOBAL) {
     }
 }
 
-fn html_format() -> u16 {
-    static HTML: OnceLock<u16> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *HTML.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            wide(crate::clipboard::windows::WIN_FORMAT_HTML).as_ptr(),
-        ) as u16
-    })
-}
-
-fn rtf_format() -> u16 {
-    static RTF: OnceLock<u16> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *RTF.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            wide(crate::clipboard::windows::WIN_FORMAT_RTF).as_ptr(),
-        ) as u16
-    })
-}
-
-fn png_format() -> u16 {
-    static PNG: OnceLock<u16> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *PNG.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            wide(crate::clipboard::windows::WIN_FORMAT_PNG).as_ptr(),
-        ) as u16
-    })
-}
-
-fn url_w_format() -> u16 {
-    static URL_W: OnceLock<u16> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *URL_W.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            wide(crate::clipboard::windows::WIN_FORMAT_URL_W).as_ptr(),
-        ) as u16
-    })
-}
-
-fn url_a_format() -> u16 {
-    static URL_A: OnceLock<u16> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *URL_A.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            wide(crate::clipboard::windows::WIN_FORMAT_URL_A).as_ptr(),
-        ) as u16
-    })
-}
 
 /// The picture as the drag image manager takes it: a top-down 32-bit DIB of premultiplied BGRA,
 /// with where the pointer sits in it.
@@ -547,7 +460,7 @@ fn outcome(result: HRESULT, effect: DROPEFFECT, end: SourceEnd) -> DragOutcome {
     }
 }
 
-pub(super) fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+pub(super) fn wide(s: &str) -> Vec<u16> { rune_core::text::encode_wide_nul(s) }
 
 /// A path as the shell parses it: backslashes.
 fn native(path: &std::path::Path) -> String { path_text(path).replace('/', "\\") }

@@ -60,34 +60,23 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
     pub(crate) turn_scope: Option<crate::app::TurnScope<S>>,
-    pub(crate) in_window_popup_menus: bool,
-    pub(crate) modifier_keys: bool,
-    pub(crate) media_keys: bool,
-    pub(crate) keymap: Option<crate::Keymap>,
-    pub(crate) tab_visits_controls: bool,
-    pub(crate) srgb_blend: bool,
-    pub(crate) font_smoothing: crate::FontSmoothing,
-    pub(crate) respect_user_font_smoothing: bool,
-    pub(crate) emoji_family: Option<String>,
-    pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
-    pub(crate) family_features: crate::text::FamilyFeatureMap,
-    pub(crate) lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
-    pub(crate) max_native_materials: usize,
     pub(crate) reveal_fps: f32,
-    pub(crate) wheel_glide: bool,
-    pub(crate) wheel_curve: crate::WheelCurve,
-    pub(crate) wheel_line: Option<f32>,
-    pub(crate) trackpad_momentum: Option<bool>,
-    pub(crate) test_id_attribute: Option<String>,
-    pub(crate) dev_stats: Option<fn() -> String>,
-    pub(crate) scene_setup: Option<crate::SceneSetup>,
-    pub(crate) recover_panics: bool,
-    pub(crate) capture_panic_location: bool,
-    pub(crate) strict_keys: Option<bool>,
+    pub(crate) core: CoreConfig,
     #[allow(clippy::type_complexity)]
     pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>>,
     #[allow(clippy::type_complexity)]
     pub(crate) on_panic: Option<std::rc::Rc<dyn Fn(&mut S, &crate::PanicReport, &mut Tx)>>,
+}
+
+impl<S: 'static> std::ops::Deref for RuntimeConfig<S> {
+    type Target = CoreConfig;
+    #[inline]
+    fn deref(&self) -> &CoreConfig { &self.core }
+}
+
+impl<S: 'static> std::ops::DerefMut for RuntimeConfig<S> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut CoreConfig { &mut self.core }
 }
 
 impl<S: 'static> RuntimeConfig<S> {
@@ -102,15 +91,6 @@ impl<S: 'static> RuntimeConfig<S> {
 
 impl<S: 'static> Clone for RuntimeConfig<S> {
     fn clone(&self) -> Self {
-        let heap = clone_heap_config_fields(
-            &self.keymap,
-            &self.emoji_family,
-            &self.script_fallbacks,
-            &self.family_features,
-            &self.lazy_pua_fonts,
-            &self.test_id_attribute,
-            &self.scene_setup,
-        );
         Self {
             map_pointer: self.map_pointer.clone(),
             on_focus: self.on_focus,
@@ -130,30 +110,8 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_field_menu: self.on_field_menu,
             on_popup_menu: self.on_popup_menu,
             turn_scope: self.turn_scope,
-            in_window_popup_menus: self.in_window_popup_menus,
-            modifier_keys: self.modifier_keys,
-            media_keys: self.media_keys,
-            keymap: heap.keymap,
-            tab_visits_controls: self.tab_visits_controls,
-            srgb_blend: self.srgb_blend,
-            font_smoothing: self.font_smoothing,
-            respect_user_font_smoothing: self.respect_user_font_smoothing,
-            emoji_family: heap.emoji_family,
-            script_fallbacks: heap.script_fallbacks,
-            family_features: heap.family_features,
-            lazy_pua_fonts: heap.lazy_pua_fonts,
-            max_native_materials: self.max_native_materials,
             reveal_fps: self.reveal_fps,
-            wheel_glide: self.wheel_glide,
-            wheel_curve: self.wheel_curve,
-            wheel_line: self.wheel_line,
-            trackpad_momentum: self.trackpad_momentum,
-            test_id_attribute: heap.test_id_attribute,
-            dev_stats: self.dev_stats,
-            scene_setup: heap.scene_setup,
-            recover_panics: self.recover_panics,
-            capture_panic_location: self.capture_panic_location,
-            strict_keys: self.strict_keys,
+            core: self.core.clone(),
             panic_fallback: self.panic_fallback.clone(),
             on_panic: self.on_panic.clone(),
         }
@@ -162,7 +120,6 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
 
 impl<S: 'static> Default for RuntimeConfig<S> {
     fn default() -> Self {
-        let core = default_core_config();
         Self {
             map_pointer: None,
             on_focus: None,
@@ -182,36 +139,15 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_field_menu: None,
             on_popup_menu: None,
             turn_scope: None,
-            in_window_popup_menus: core.in_window_popup_menus,
-            modifier_keys: core.modifier_keys,
-            media_keys: core.media_keys,
-            keymap: core.keymap,
-            tab_visits_controls: core.tab_visits_controls,
-            srgb_blend: core.srgb_blend,
-            font_smoothing: core.font_smoothing,
-            respect_user_font_smoothing: core.respect_user_font_smoothing,
-            emoji_family: core.emoji_family,
-            script_fallbacks: core.script_fallbacks,
-            family_features: core.family_features,
-            lazy_pua_fonts: core.lazy_pua_fonts,
-            max_native_materials: core.max_native_materials,
             reveal_fps: 0.0,
-            wheel_glide: core.wheel_glide,
-            wheel_curve: core.wheel_curve,
-            wheel_line: core.wheel_line,
-            trackpad_momentum: core.trackpad_momentum,
-            test_id_attribute: core.test_id_attribute,
-            dev_stats: core.dev_stats,
-            scene_setup: core.scene_setup,
-            recover_panics: core.recover_panics,
-            capture_panic_location: core.capture_panic_location,
-            strict_keys: core.strict_keys,
+            core: default_core_config(),
             panic_fallback: None,
             on_panic: None,
         }
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct CoreConfig {
     pub(crate) in_window_popup_menus: bool,
     pub(crate) modifier_keys: bool,
@@ -260,30 +196,8 @@ impl<S: 'static> Runtime<S> {
             on_field_menu,
             on_popup_menu,
             turn_scope,
-            in_window_popup_menus,
-            modifier_keys,
-            media_keys,
-            keymap,
-            tab_visits_controls,
-            srgb_blend,
-            font_smoothing,
-            respect_user_font_smoothing,
-            emoji_family,
-            script_fallbacks,
-            family_features,
-            lazy_pua_fonts,
-            max_native_materials,
             reveal_fps,
-            wheel_glide,
-            wheel_curve,
-            wheel_line,
-            trackpad_momentum,
-            test_id_attribute,
-            dev_stats,
-            scene_setup,
-            recover_panics,
-            capture_panic_location,
-            strict_keys,
+            core,
             panic_fallback,
             on_panic,
         } = config;
@@ -314,19 +228,6 @@ impl<S: 'static> Runtime<S> {
         self.hooks.turn_scope = turn_scope;
         self.hooks.panic_fallback = panic_fallback;
         self.hooks.on_panic = on_panic;
-        let core = CoreConfig {
-            in_window_popup_menus,
-            modifier_keys,
-            media_keys,
-            keymap,
-            tab_visits_controls,
-            srgb_blend,
-            font_smoothing, respect_user_font_smoothing, emoji_family,
-            script_fallbacks, family_features, lazy_pua_fonts, max_native_materials,
-            wheel_glide, wheel_curve, wheel_line, trackpad_momentum,
-            test_id_attribute, dev_stats, scene_setup,
-            recover_panics, capture_panic_location, strict_keys,
-        };
         apply_runtime_core_config(self.core_mut(), reveal_fps, flags, core);
     }
 }
@@ -695,36 +596,6 @@ fn inherit_overlays_wheel_line(
     }
 }
 
-struct HeapConfigFields {
-    keymap: Option<crate::Keymap>,
-    emoji_family: Option<String>,
-    script_fallbacks: crate::text::ScriptFallbackMap,
-    family_features: crate::text::FamilyFeatureMap,
-    lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
-    test_id_attribute: Option<String>,
-    scene_setup: Option<crate::SceneSetup>,
-}
-
-#[inline(never)]
-fn clone_heap_config_fields(
-    keymap: &Option<crate::Keymap>,
-    emoji_family: &Option<String>,
-    script_fallbacks: &crate::text::ScriptFallbackMap,
-    family_features: &crate::text::FamilyFeatureMap,
-    lazy_pua_fonts: &Vec<&'static [&'static [u8]]>,
-    test_id_attribute: &Option<String>,
-    scene_setup: &Option<crate::SceneSetup>,
-) -> HeapConfigFields {
-    HeapConfigFields {
-        keymap: keymap.clone(),
-        emoji_family: emoji_family.clone(),
-        script_fallbacks: script_fallbacks.clone(),
-        family_features: family_features.clone(),
-        lazy_pua_fonts: lazy_pua_fonts.clone(),
-        test_id_attribute: test_id_attribute.clone(),
-        scene_setup: scene_setup.clone(),
-    }
-}
 
 #[inline(never)]
 fn default_core_config() -> CoreConfig {

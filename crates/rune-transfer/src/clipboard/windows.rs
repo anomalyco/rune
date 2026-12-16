@@ -565,6 +565,8 @@ pub(crate) fn dib_allows_fallback(raw: &[u8]) -> bool {
         || !matches!(read_u32_le(raw, 16), BI_RGB | BI_BITFIELDS | BI_ALPHABITFIELDS)
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) mod formats;
 mod legacy;
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub(crate) use legacy::unpack_legacy_dib;

@@ -15,6 +15,7 @@ pub mod color_matrix;
 pub mod diagnostic;
 pub mod dirs;
 pub mod env;
+pub mod fs;
 pub mod fx;
 pub mod gradient;
 pub mod growth;

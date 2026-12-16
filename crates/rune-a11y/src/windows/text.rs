@@ -20,7 +20,6 @@ use crate::long_text::{
 use crate::text::{TextRange as Range, TextRangePropertyValue, WeakPosition};
 use crate::{
     A11yTree, Action, ActionData, ActionRequest, NodeId, NodeRef, ScrollHint, TextSelection,
-    VerticalOffset,
 };
 
 use super::context::Context;
@@ -30,9 +29,8 @@ use super::text_move::{
     upgrade_range, upgrade_range_node, weak_comparable_position_from_endpoint,
 };
 use super::util::{
-    AnnotationTypes, LocaleName, StrWrapper, StringBuffer, Variant, WideString,
-    element_not_available, invalid_arg, invalid_operation, required_param,
-    safe_array_from_com_slice, safe_array_from_f64_slice,
+    AnnotationTypes, StringBuffer, Variant, WideString, element_not_available, invalid_arg,
+    invalid_operation, required_param, safe_array_from_com_slice, safe_array_from_f64_slice,
 };
 
 #[implement(ITextRangeProvider)]
@@ -439,25 +437,6 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                 }
                 Ok(value.0.into())
             }
-            UIA_CultureAttributeId => Ok(Variant::from(range.language().map(LocaleName)).into()),
-            UIA_FontNameAttributeId => {
-                let mut buffer = StringBuffer::acquire();
-                Ok(Variant::from(range.font_family().map(|s| StrWrapper::new(s, &mut buffer))).into())
-            }
-            UIA_FontSizeAttributeId => Ok(Variant::from(range.font_size().map(f64::from)).into()),
-            UIA_FontWeightAttributeId => Ok(Variant::from(range.font_weight().map(|v| v as i32)).into()),
-            UIA_IsItalicAttributeId => Ok(Variant::from(range.is_italic()).into()),
-            UIA_BackgroundColorAttributeId => Ok(Variant::from(range.background_color()).into()),
-            UIA_ForegroundColorAttributeId => Ok(Variant::from(range.foreground_color()).into()),
-            UIA_OverlineStyleAttributeId => Ok(Variant::from(range.overline().map(|d| d.style)).into()),
-            UIA_OverlineColorAttributeId => Ok(Variant::from(range.overline().map(|d| d.color)).into()),
-            UIA_StrikethroughStyleAttributeId => Ok(Variant::from(range.strikethrough().map(|d| d.style)).into()),
-            UIA_StrikethroughColorAttributeId => Ok(Variant::from(range.strikethrough().map(|d| d.color)).into()),
-            UIA_UnderlineStyleAttributeId => Ok(Variant::from(range.underline().map(|d| d.style)).into()),
-            UIA_UnderlineColorAttributeId => Ok(Variant::from(range.underline().map(|d| d.color)).into()),
-            UIA_HorizontalTextAlignmentAttributeId => Ok(Variant::from(range.text_align()).into()),
-            UIA_IsSubscriptAttributeId => Ok(Variant::from(range.vertical_offset().map(|o| o == VerticalOffset::Subscript)).into()),
-            UIA_IsSuperscriptAttributeId => Ok(Variant::from(range.vertical_offset().map(|o| o == VerticalOffset::Superscript)).into()),
             UIA_AnnotationTypesAttributeId => {
                 let mut found: Option<bool> = None;
                 let mixed = range

@@ -176,10 +176,7 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
         return node.is_dialog();
     }
     if selector == sel!(accessibilityAttributeValue:) {
-        return node.has_braille_label()
-            || node.has_braille_role_description()
-            || node.has_html_id()
-            || aria_current_str(node).is_some();
+        return aria_current_str(node).is_some();
     }
     if selector == sel!(accessibilityURL) {
         return node.supports_url();

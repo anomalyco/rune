@@ -2,14 +2,13 @@
 
 #![allow(unsafe_code)]
 
-use objc2::encode::{Encoding, RefEncode};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{DefinedClass, msg_send};
+use objc2::DefinedClass;
 use objc2_app_kit::*;
 use objc2_foundation::{
     NSAttributedString, NSAttributedStringKey, NSInteger, NSMutableAttributedString,
-    NSMutableDictionary, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString, ns_string,
+    NSMutableDictionary, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
 use crate::long_text::{
@@ -17,10 +16,7 @@ use crate::long_text::{
     spelling_spans,
 };
 use crate::text::{TextPosition as ResolvedPosition, TextRange};
-use crate::{
-    Action, ActionData, ActionRequest, Color, NodeRef, Point, Rect, TextAlign, TextPosition,
-    TextSelection,
-};
+use crate::{Action, ActionData, ActionRequest, NodeRef, Point, Rect, TextPosition, TextSelection};
 
 use super::PlatformNode;
 
@@ -95,88 +91,15 @@ pub(crate) fn to_ns_rect(view: &NSView, rect: Rect) -> NSRect {
     window.convertRectToScreen(rect)
 }
 
-#[repr(C)]
-struct CGColor {
-    _private: [u8; 0],
-}
-
-// SAFETY: `CGColor` is an opaque CoreGraphics pointer type encoded as `^{CGColor=}`.
-unsafe impl RefEncode for CGColor {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColor", &[]));
-}
-
-fn to_color_attribute(color: Color) -> Retained<AnyObject> {
-    let ns_color = NSColor::colorWithSRGBRed_green_blue_alpha(
-        f64::from(color.red) / 255.0,
-        f64::from(color.green) / 255.0,
-        f64::from(color.blue) / 255.0,
-        f64::from(color.alpha) / 255.0,
-    );
-    // SAFETY: `-[NSColor CGColor]` returns a valid `CGColorRef` (toll-free bridged CFType).
-    let cg_color: *const CGColor = unsafe { msg_send![&ns_color, CGColor] };
-    // SAFETY: `CGColorRef` is a retainable CoreFoundation/Objective-C object.
-    unsafe { Retained::retain(cg_color as *mut AnyObject).unwrap() }
-}
-
 fn attributed_text_part(
-    node: &NodeRef<'_>,
+    _node: &NodeRef<'_>,
     text: &str,
     is_spelling_error: bool,
 ) -> Retained<NSAttributedString> {
     let ns_text = NSString::from_str(text);
     let attrs = NSMutableDictionary::<NSAttributedStringKey, AnyObject>::new();
-    // SAFETY: all `NSAccessibility*Attribute` / `Key` extern statics are immutable AppKit strings.
+    // SAFETY: all `NSAccessibility*Attribute` extern statics are immutable AppKit strings.
     unsafe {
-        if let Some(color) = node.background_color() {
-            attrs.insert(
-                NSAccessibilityBackgroundColorTextAttribute,
-                &*to_color_attribute(color),
-            );
-        }
-        if let Some(color) = node.foreground_color() {
-            attrs.insert(
-                NSAccessibilityForegroundColorTextAttribute,
-                &*to_color_attribute(color),
-            );
-        }
-        let font_attrs = NSMutableDictionary::<NSAccessibilityFontAttributeKey, AnyObject>::new();
-        if let Some(family) = node.font_family() {
-            font_attrs.insert(NSAccessibilityFontFamilyKey, &*NSString::from_str(family));
-        }
-        if let Some(size) = node.font_size() {
-            font_attrs.insert(NSAccessibilityFontSizeKey, &*NSNumber::new_f32(size));
-        }
-        if let Some(weight) = node.font_weight()
-            && weight >= 700.0
-        {
-            font_attrs.insert(ns_string!("AXFontBold"), &*NSNumber::new_bool(true));
-        }
-        if node.is_italic() {
-            font_attrs.insert(ns_string!("AXFontItalic"), &*NSNumber::new_bool(true));
-        }
-        if !font_attrs.is_empty() {
-            attrs.insert(NSAccessibilityFontTextAttribute, &*font_attrs);
-        }
-        if let Some(deco) = node.underline() {
-            attrs.insert(
-                NSAccessibilityUnderlineTextAttribute,
-                &*NSNumber::new_bool(true),
-            );
-            attrs.insert(
-                NSAccessibilityUnderlineColorTextAttribute,
-                &*to_color_attribute(deco.color),
-            );
-        }
-        if let Some(deco) = node.strikethrough() {
-            attrs.insert(
-                NSAccessibilityStrikethroughTextAttribute,
-                &*NSNumber::new_bool(true),
-            );
-            attrs.insert(
-                NSAccessibilityStrikethroughColorTextAttribute,
-                &*to_color_attribute(deco.color),
-            );
-        }
         if is_spelling_error {
             attrs.insert(
                 NSAccessibilityMarkedMisspelledTextAttribute,
@@ -185,24 +108,6 @@ fn attributed_text_part(
             attrs.insert(
                 NSAccessibilityMisspelledTextAttribute,
                 &*NSNumber::new_bool(true),
-            );
-        }
-        if let Some(language) = node.language() {
-            attrs.insert(
-                NSAccessibilityLanguageTextAttribute,
-                &*NSString::from_str(language),
-            );
-        }
-        if let Some(align) = node.text_align() {
-            let ns_align = match align {
-                TextAlign::Left => NSTextAlignment::Left,
-                TextAlign::Center => NSTextAlignment::Center,
-                TextAlign::Right => NSTextAlignment::Right,
-                TextAlign::Justify => NSTextAlignment::Justified,
-            };
-            attrs.insert(
-                NSAccessibilityTextAlignmentAttribute,
-                &*NSNumber::new_isize(ns_align.0),
             );
         }
         NSAttributedString::new_with_attributes(&ns_text, &attrs)

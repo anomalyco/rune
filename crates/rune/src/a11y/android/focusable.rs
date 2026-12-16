@@ -124,7 +124,6 @@ pub(crate) fn android_class_name(node: &Node) -> &'static str {
                 "android.widget.Button"
             }
         }
-        Role::PdfActionableHighlight => "android.widget.Button",
         Role::CheckBox => "android.widget.CheckBox",
         Role::RadioButton => "android.widget.RadioButton",
         Role::RadioGroup => "android.widget.RadioGroup",

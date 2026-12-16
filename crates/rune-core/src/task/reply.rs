@@ -1,5 +1,6 @@
 //! Fire-and-forget background jobs with an optional one-shot [`Reply`] handle.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
@@ -166,8 +167,8 @@ fn deliver_slot<T>(inner: &Mutex<Slot<T>>, result: Result<T, ReplyError>, ran: b
 /// is still alive, the terminal result is stored for a single [`Reply::take`] call and `wake`, if
 /// provided, is invoked once. Fails at submission only when [`crate::task::spawn`] cannot schedule
 /// the job.
-pub fn spawn_reply<T: Send + 'static>(
-    name: impl Into<String>,
+pub fn spawn_reply<'a, T: Send + 'static>(
+    name: impl Into<Cow<'a, str>>,
     wake: Option<Waker>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> std::io::Result<Reply<T>> {

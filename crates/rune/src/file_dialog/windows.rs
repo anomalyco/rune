@@ -169,9 +169,7 @@ pub(super) fn format_directory(path: &Path) -> Option<String> {
 /// default label.
 pub(super) fn encode_wide_label(label: Option<&str>) -> Option<Vec<u16>> {
     let text = label.filter(|s| !s.trim().is_empty() && !s.contains('\0'))?;
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    wide.push(0);
-    Some(wide)
+    Some(rune_core::text::encode_wide_nul(text))
 }
 
 /// First Win32 `IFileDialogCustomize` control ID allocated for [`FileDialogOptions::checkboxes`].

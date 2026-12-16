@@ -122,12 +122,12 @@ pub(crate) use announcement::Announcement;
 use announcement::MAX_QUEUED_PER_LANE;
 pub use rune_a11y::{
     A11yTree, Action, ActionData, ActionHandler, ActionMask, ActionRequest, ActivationHandler,
-    Affine, AriaCurrent, AutoComplete, BridgeChangeHandler, ChangeFlags, Color, CustomAction,
+    Affine, AriaCurrent, AutoComplete, BridgeChangeHandler, ChangeFlags, CustomAction,
     DeactivationHandler, FilterResult, HasPopup, Invalid, ListStyle, Live, Node, NodeEntry,
     NodeFlags, NodeId, NodeRef, Orientation, Point, Rect, Role, ScrollHint, ScrollUnit,
-    SharedA11yTree, Size, SortDirection, TextAlign, TextDecoration, TextDecorationStyle,
-    TextDirection, TextPosition, TextSelection, Toggled, Tree, TreeId, TreeInfo, TreeUpdate,
-    UpdateKind, Vec2, VerticalOffset, common_filter, common_filter_with_root_exception,
+    SharedA11yTree, Size, SortDirection, TextDirection, TextPosition, TextSelection, Toggled,
+    Tree, TreeId, TreeInfo, TreeUpdate, UpdateKind, Vec2, common_filter,
+    common_filter_with_root_exception,
 };
 pub use roles::intern_role;
 

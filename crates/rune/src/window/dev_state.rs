@@ -20,7 +20,6 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -109,33 +108,7 @@ pub(crate) fn write_snapshot_file(path: &Path, entries: &[(&str, &[u8])]) -> boo
         std::fs::remove_file(path).ok();
         return false;
     };
-    atomic_write(path, &encoded).is_ok()
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    // Borrowed: the name is only formatted into the temporary file's name below.
-    let name = path.file_name().map_or(std::borrow::Cow::Borrowed("dev-state"), |n| n.to_string_lossy());
-    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        std::fs::remove_file(&temp).ok();
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&temp, path) {
-        std::fs::remove_file(&temp).ok();
-        return Err(err);
-    }
-    Ok(())
+    rune_core::fs::write_atomic_nosync(path, &encoded).is_ok()
 }
 
 /// Runs `App::into_parts` (invoking `init` and any `--scene`), then applies a restored
