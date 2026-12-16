@@ -149,7 +149,7 @@ impl MemoReuseCache {
                     .windows(2)
                     .all(|w| w[0].old_start + w[0].len <= w[1].old_start)
                 {
-                    reused.sort_unstable_by_key(|s| s.old_start);
+                    rune_core::sort::small_sort_unstable_by(&mut reused, |a, b| a.old_start < b.old_start);
                 }
                 debug_assert!(
                     reused

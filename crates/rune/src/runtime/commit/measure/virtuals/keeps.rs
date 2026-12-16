@@ -214,7 +214,7 @@ pub(super) fn collect_nested_for_memo(
         return None;
     }
     if nested.len() > 1 {
-        nested.sort_unstable_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+        rune_core::sort::small_sort_unstable_by(&mut nested, |a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)).is_lt());
     }
     Some(nested)
 }
@@ -243,7 +243,7 @@ pub(super) fn collect_nested_for_list(
         nested.push((k.clone(), 0));
     }
     if nested.len() > 1 {
-        nested.sort_unstable_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+        rune_core::sort::small_sort_unstable_by(&mut nested, |a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)).is_lt());
     }
     Some(nested)
 }

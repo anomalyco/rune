@@ -87,7 +87,7 @@ pub(in crate::runtime) fn any_outside_old_spans(
     }
     spans_scratch.clear();
     spans_scratch.extend(active_ranges);
-    spans_scratch.sort_unstable_by_key(|&(start, _)| start);
+    rune_core::sort::small_sort_unstable_by(spans_scratch, |a, b| a.0 < b.0);
     any_outside_sorted_spans(old_len, spans_scratch.iter().copied(), f)
 }
 

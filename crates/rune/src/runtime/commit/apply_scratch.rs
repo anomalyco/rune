@@ -542,7 +542,7 @@ pub(in crate::runtime) fn clear_old_nodes(
         return old_nodes;
     }
     if !spans_scratch.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0) {
-        spans_scratch.sort_unstable_by_key(|s| s.0);
+        rune_core::sort::small_sort_unstable_by(spans_scratch, |a, b| a.0 < b.0);
     }
     let ptr = old_nodes.as_mut_ptr();
     // SAFETY: `0..len` was initialized; every slot inside a `moved` span holds a `Node::moved_stub`

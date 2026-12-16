@@ -38,7 +38,7 @@ fn plan_exit_slots(
         if parents.last().is_none_or(|&(p, _)| p != old_parent_idx) { parents.push((old_parent_idx, parent_idx)); }
     }
     if parents.is_empty() { return; }
-    parents.sort_unstable_by_key(|&(p, _)| p);
+    rune_core::sort::small_sort_unstable_by(parents, |a, b| a.0 < b.0);
     parents.dedup_by_key(|p| p.0);
     if parents.len() == 1 {
         let (old_parent_idx, parent_idx) = parents[0];

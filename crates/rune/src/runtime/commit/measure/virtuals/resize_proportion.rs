@@ -546,7 +546,7 @@ impl RuntimeCore {
             return;
         }
         if indexed && staged.len() > 1 {
-            staged.sort_unstable_by_key(|(idx, _)| *idx);
+            rune_core::sort::small_sort_unstable_by(&mut staged, |a, b| a.0 < b.0);
         }
         self.commit
             .resize_proportions

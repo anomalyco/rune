@@ -3,8 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::cmp::Reverse;
-
 use super::check::{
     attach_taffy_children, estimate_nodes_backing_bytes, rect_bits_eq, scope_eq,
     under_mounted_virtual_list, validate_flat_slice, virtual_has_offscreen_focus_or_pin,
@@ -527,8 +525,8 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
     for (&id, nf) in &memo_reuse.flattened { push_span(FlatTarget::Memo(id), nf); }
     for (&id, nf) in &memo_reuse.flattened_lists { push_span(FlatTarget::List(id), nf); }
     for (&k, nf) in &memo_reuse.flattened_siblings { push_span(FlatTarget::Sibling(k), nf); }
-    all_spans.sort_unstable_by_key(|s| (s.start, Reverse(s.len)));
-    candidates.sort_unstable_by_key(|&(_, start, len)| (start, Reverse(len)));
+    rune_core::sort::small_sort_unstable_by(&mut all_spans, |a, b| (a.start, b.len) < (b.start, a.len));
+    rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| (a.1, b.2) < (b.1, a.2));
 
     let max_bytes = memo_reuse.parked.byte_budget();
     let mut staged_nodes: usize = memo_reuse.park_staging.iter().map(|e| e.core.nodes.len()).sum();

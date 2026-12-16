@@ -236,7 +236,7 @@ impl Measurement<'_> {
 
         // Builders ran in deterministic ingress order above; now sort plans by tree pre-order for
         // virtual windowing and linear emission into the dense `Vec<Node>` buffer.
-        plans.sort_unstable_by_key(|p| p.old_idx);
+        rune_core::sort::small_sort_unstable_by(&mut plans, |a, b| a.old_idx < b.old_idx);
         let any_plan_has_virtual = plans.iter().any(|p| {
             p.child
                 .as_ref()
