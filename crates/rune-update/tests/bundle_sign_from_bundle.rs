@@ -282,5 +282,17 @@ fn rune_update_sign_from_bundle_linux_appimage_selects_x64_appimage() {
         Some("https://releases.acme.test/stable/acme-2.2.0-linux-amd64.deb")
     );
 
+    let default_ctx = CheckCtx {
+        preferred_targets: &[],
+        ..ctx
+    };
+    let FeedOutcome::Available(default_candidate) = feed
+        .check(&default_ctx)
+        .expect("check feed with empty preferred_targets")
+    else {
+        panic!("expected FeedOutcome::Available for default Linux AppImage lookup");
+    };
+    assert_eq!(default_candidate.target_key, "linux-x64-appimage");
+
     std::fs::remove_dir_all(&sb).ok();
 }

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::model::{
-    BuildChannel, Checksum, DeliveryMode, DeltaPatch, PatchFormat, Payload, UpdateError,
-    UpdateOffer,
+    BuildChannel, Checksum, DeliveryMode, DeltaPatch, InstallKind, LinuxPkgKind, PatchFormat,
+    Payload, TargetArch, TargetOs, UpdateError, UpdateOffer,
 };
 
 use super::{
@@ -156,7 +156,30 @@ impl StaticJsonFeed {
         if !ctx.preferred_targets.is_empty() {
             return ctx.preferred_targets.to_vec();
         }
-        vec![ctx.platform.target_key()]
+        // Prefer canonical and legacy-arch AppImage keys before the legacy bare Linux key when
+        // callers omit `preferred_targets` on AppImage or unspecified Linux layouts, keeping
+        // explicit non-AppImage layouts (`Unpacked`, `Deb`, `Rpm`, `Flatpak`) on `target_key()`.
+        match (ctx.platform.os, ctx.platform.arch, ctx.platform.install) {
+            (
+                TargetOs::Linux,
+                TargetArch::X86_64,
+                InstallKind::Linux(LinuxPkgKind::AppImage | LinuxPkgKind::Unknown),
+            ) => vec![
+                "linux-x64-appimage",
+                "linux-x86_64-appimage",
+                "linux-x86_64",
+            ],
+            (
+                TargetOs::Linux,
+                TargetArch::Aarch64,
+                InstallKind::Linux(LinuxPkgKind::AppImage | LinuxPkgKind::Unknown),
+            ) => vec![
+                "linux-arm64-appimage",
+                "linux-aarch64-appimage",
+                "linux-aarch64",
+            ],
+            _ => vec![ctx.platform.target_key()],
+        }
     }
 
     fn parse_schema_v1(&self, v: &Value, ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {

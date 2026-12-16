@@ -475,6 +475,24 @@ fn linux_bundle_receipts_map_appimage_keys_preserve_overrides_and_resolve_aliase
     };
     assert_eq!(arm64_cand.target_key, "linux-arm64-appimage");
 
+    let x64_default_ctx = linux_ctx(&transport, TargetArch::X86_64, &[], Some(&cache));
+    let FeedOutcome::Available(x64_default) = feed
+        .check(&x64_default_ctx)
+        .expect("check x64 feed with empty preferred_targets")
+    else {
+        panic!("expected FeedOutcome::Available for default x64 Linux lookup");
+    };
+    assert_eq!(x64_default.target_key, "linux-x64-appimage");
+
+    let arm64_default_ctx = linux_ctx(&transport, TargetArch::Aarch64, &[], Some(&cache));
+    let FeedOutcome::Available(arm64_default) = feed
+        .check(&arm64_default_ctx)
+        .expect("check arm64 feed with empty preferred_targets")
+    else {
+        panic!("expected FeedOutcome::Available for default arm64 Linux lookup");
+    };
+    assert_eq!(arm64_default.target_key, "linux-arm64-appimage");
+
     assert_eq!(
         feed.external_artifact_url(&x64_ctx, "linux-x64-appimage")
             .as_deref(),
@@ -618,5 +636,190 @@ fn linux_bundle_receipts_map_appimage_keys_preserve_overrides_and_resolve_aliase
         feed.external_artifact_url_from_body(&override_manifest, "linux-aarch64-deb")
             .as_deref(),
         Some("https://releases.acme.test/stable/short-arm64.deb")
+    );
+}
+
+#[test]
+fn static_json_feed_default_linux_targets_resolve_appimage_before_bare_key() {
+    let sha = sha256_checksum(b"linux-payload").to_hex();
+    let sha_str = sha.as_str();
+    let manifest_url = "https://releases.acme.test/stable/latest.json";
+    let feed = StaticJsonFeed::new(manifest_url);
+
+    let build_v1 = |keys: &[(&str, &str)]| -> String {
+        let mut targets = serde_json::Map::new();
+        for &(key, file) in keys {
+            targets.insert(
+                key.to_owned(),
+                serde_json::json!({
+                    "url": file,
+                    "size": 13,
+                    "sha256": sha_str,
+                }),
+            );
+        }
+        serde_json::json!({
+            "schema": 1,
+            "app": "acme",
+            "artifact": "desktop",
+            "channel": "stable",
+            "sequence": 1,
+            "release": {
+                "version": "2.0.0",
+                "rollout_percent": 100,
+                "targets": targets,
+            }
+        })
+        .to_string()
+    };
+
+    let check_key = |body: &str,
+                     arch: TargetArch,
+                     pkg: LinuxPkgKind,
+                     preferred: &'static [&'static str]|
+     -> Option<String> {
+        let mut routes = HashMap::new();
+        routes.insert(manifest_url.to_owned(), body.to_owned());
+        let transport = MapTransport { routes };
+        let ctx = CheckCtx {
+            transport: &transport,
+            platform: TargetPlatform {
+                os: TargetOs::Linux,
+                arch,
+                install: InstallKind::Linux(pkg),
+            },
+            current_version: "1.0.0",
+            installed_sha256: None,
+            build_channel: BuildChannel::Stable,
+            feed_channel: "stable",
+            rollout_bucket: 0,
+            preferred_targets: preferred,
+            cache: None,
+        };
+        match feed.check(&ctx).expect("check static json feed") {
+            FeedOutcome::Available(cand) => Some(cand.target_key),
+            FeedOutcome::NoTarget => None,
+            other => panic!("unexpected feed outcome: {other:?}"),
+        }
+    };
+
+    // x86_64 AppImage precedence: short suffixed -> legacy suffixed -> bare legacy key.
+    let x64_all = build_v1(&[
+        ("linux-x86_64", "acme-bare.AppImage"),
+        ("linux-x86_64-appimage", "acme-legacy.AppImage"),
+        ("linux-x64-appimage", "acme-short.AppImage"),
+    ]);
+    let x64_legacy = build_v1(&[
+        ("linux-x86_64", "acme-bare.AppImage"),
+        ("linux-x86_64-appimage", "acme-legacy.AppImage"),
+    ]);
+    let x64_bare = build_v1(&[("linux-x86_64", "acme-bare.AppImage")]);
+    let x64_short_only = build_v1(&[("linux-x64-appimage", "acme-short.AppImage")]);
+    let x64_deb_only = build_v1(&[("linux-x86_64-deb", "acme.deb")]);
+
+    assert_eq!(
+        check_key(&x64_all, TargetArch::X86_64, LinuxPkgKind::AppImage, &[]).as_deref(),
+        Some("linux-x64-appimage")
+    );
+    assert_eq!(
+        check_key(&x64_legacy, TargetArch::X86_64, LinuxPkgKind::AppImage, &[]).as_deref(),
+        Some("linux-x86_64-appimage")
+    );
+    assert_eq!(
+        check_key(&x64_bare, TargetArch::X86_64, LinuxPkgKind::AppImage, &[]).as_deref(),
+        Some("linux-x86_64")
+    );
+    assert_eq!(
+        check_key(&x64_deb_only, TargetArch::X86_64, LinuxPkgKind::AppImage, &[]),
+        None
+    );
+
+    // aarch64 AppImage precedence: short suffixed -> legacy suffixed -> bare legacy key.
+    let arm64_all = build_v1(&[
+        ("linux-aarch64", "acme-bare.AppImage"),
+        ("linux-aarch64-appimage", "acme-legacy.AppImage"),
+        ("linux-arm64-appimage", "acme-short.AppImage"),
+    ]);
+    let arm64_legacy = build_v1(&[
+        ("linux-aarch64", "acme-bare.AppImage"),
+        ("linux-aarch64-appimage", "acme-legacy.AppImage"),
+    ]);
+    let arm64_bare = build_v1(&[("linux-aarch64", "acme-bare.AppImage")]);
+    let arm64_short_only = build_v1(&[("linux-arm64-appimage", "acme-short.AppImage")]);
+
+    assert_eq!(
+        check_key(&arm64_all, TargetArch::Aarch64, LinuxPkgKind::AppImage, &[]).as_deref(),
+        Some("linux-arm64-appimage")
+    );
+    assert_eq!(
+        check_key(&arm64_legacy, TargetArch::Aarch64, LinuxPkgKind::AppImage, &[]).as_deref(),
+        Some("linux-aarch64-appimage")
+    );
+    assert_eq!(
+        check_key(&arm64_bare, TargetArch::Aarch64, LinuxPkgKind::AppImage, &[]).as_deref(),
+        Some("linux-aarch64")
+    );
+
+    // Unspecified Linux layouts follow the same fallback; explicit non-AppImage layouts stay on
+    // the bare key so an AppImage never steals an unpacked tarball entry.
+    assert_eq!(
+        check_key(&x64_short_only, TargetArch::X86_64, LinuxPkgKind::Unknown, &[]).as_deref(),
+        Some("linux-x64-appimage")
+    );
+    assert_eq!(
+        check_key(&x64_bare, TargetArch::X86_64, LinuxPkgKind::Unknown, &[]).as_deref(),
+        Some("linux-x86_64")
+    );
+    assert_eq!(
+        check_key(&arm64_short_only, TargetArch::Aarch64, LinuxPkgKind::Unknown, &[]).as_deref(),
+        Some("linux-arm64-appimage")
+    );
+    assert_eq!(
+        check_key(&x64_all, TargetArch::X86_64, LinuxPkgKind::Unpacked, &[]).as_deref(),
+        Some("linux-x86_64")
+    );
+    assert_eq!(
+        check_key(&x64_short_only, TargetArch::X86_64, LinuxPkgKind::Unpacked, &[]),
+        None
+    );
+    assert_eq!(
+        check_key(&x64_short_only, TargetArch::X86_64, LinuxPkgKind::Deb, &[]),
+        None
+    );
+
+    // Explicit `preferred_targets` still wins over the AppImage default order.
+    assert_eq!(
+        check_key(
+            &x64_all,
+            TargetArch::X86_64,
+            LinuxPkgKind::AppImage,
+            &["linux-x86_64"],
+        )
+        .as_deref(),
+        Some("linux-x86_64")
+    );
+
+    // Flat (Tauri-style) JSON manifests share the same empty `preferred_targets` fallback.
+    let flat_short = serde_json::json!({
+        "version": "2.0.0",
+        "platforms": {
+            "linux-x64-appimage": { "url": "acme.AppImage", "size": 13, "sha256": sha_str }
+        }
+    })
+    .to_string();
+    assert_eq!(
+        check_key(&flat_short, TargetArch::X86_64, LinuxPkgKind::AppImage, &[]).as_deref(),
+        Some("linux-x64-appimage")
+    );
+    let flat_bare = serde_json::json!({
+        "version": "2.0.0",
+        "platforms": {
+            "linux-x86_64": { "url": "acme.AppImage", "size": 13, "sha256": sha_str }
+        }
+    })
+    .to_string();
+    assert_eq!(
+        check_key(&flat_bare, TargetArch::X86_64, LinuxPkgKind::AppImage, &[]).as_deref(),
+        Some("linux-x86_64")
     );
 }
