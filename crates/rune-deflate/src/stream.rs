@@ -121,10 +121,17 @@ mod io_adapters {
     use crate::adler32::Adler32;
     use crate::crc32::Crc32;
     use crate::deflate::{compress_raw_sync_flush_with_scratch, compress_raw_with_scratch};
-    use crate::gzip::{decompress_gzip_with_scratch, write_gzip_header};
-    use crate::inflate::{decompress_raw_with_scratch, initial_buffer};
-    use crate::stream::{DeflateScratch, InflateScratch};
-    use crate::zlib::{decompress_zlib_with_scratch, write_zlib_header};
+    use crate::error::DeflateError;
+    use crate::gzip::{
+        DEFAULT_MAX_CONSECUTIVE_EMPTY_MEMBERS, FLG_FCOMMENT, FLG_FEXTRA, FLG_FHCRC, FLG_FNAME,
+        FLG_RESERVED, write_gzip_header,
+    };
+    use crate::inflate_stream::ZlibInflater;
+    use crate::stream::DeflateScratch;
+    use crate::zlib::write_zlib_header;
+
+    const DECODER_IN_BUF_CAP: usize = 8_192;
+    const MAX_GZIP_HEADER_BYTES: usize = 1_048_576;
 
     /// Framing format handled by [`Decoder`] and [`Encoder`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,28 +144,57 @@ mod io_adapters {
         Gzip,
     }
 
-    enum DecoderState<R> {
-        ReadingInput {
-            reader: R,
-            compressed: Vec<u8>,
-            scratch: InflateScratch,
-        },
-        ReadingOutput {
-            out: Vec<u8>,
-            pos: usize,
-        },
+    #[derive(Clone, Copy)]
+    enum DecoderPhase {
+        GzipHeader { buf: [u8; 10], len: u8, first: bool },
+        GzipExtraLen { buf: [u8; 2], len: u8, flg: u8, hcrc: Option<Crc32> },
+        GzipSkipExtra { remaining: u16, flg: u8, hcrc: Option<Crc32> },
+        GzipSkipNul { flg: u8, hcrc: Option<Crc32> },
+        GzipHcrc { buf: [u8; 2], len: u8, hcrc: Crc32 },
+        Inflate { crc: Crc32, member_bytes: u64 },
+        GzipTrailer { buf: [u8; 8], len: u8, crc: Crc32, member_bytes: u64 },
+        CheckTrailingEof,
         Done,
+        Failed(DeflateError),
+        FailedIo(io::ErrorKind),
     }
 
-    /// [`Read`] adapter that decompresses a [`Format`] stream with a configurable output byte cap.
+    fn latched_io(kind: io::ErrorKind) -> io::Error {
+        io::Error::new(kind, "decoder failed after prior I/O error")
+    }
+
+    fn next_gzip_phase(flg: u8, hcrc: Option<Crc32>) -> DecoderPhase {
+        if flg & FLG_FEXTRA != 0 {
+            DecoderPhase::GzipExtraLen { buf: [0; 2], len: 0, flg: flg & !FLG_FEXTRA, hcrc }
+        } else if flg & FLG_FNAME != 0 {
+            DecoderPhase::GzipSkipNul { flg: flg & !FLG_FNAME, hcrc }
+        } else if flg & FLG_FCOMMENT != 0 {
+            DecoderPhase::GzipSkipNul { flg: flg & !FLG_FCOMMENT, hcrc }
+        } else if let Some(crc) = hcrc {
+            DecoderPhase::GzipHcrc { buf: [0; 2], len: 0, hcrc: crc }
+        } else {
+            DecoderPhase::Inflate { crc: Crc32::new(), member_bytes: 0 }
+        }
+    }
+
+    /// Incremental [`Read`] adapter that decompresses a [`Format`] stream with a bounded 8 KiB
+    /// input buffer and a configurable output byte cap.
     ///
-    /// Preserves the inner reader and accumulated compressed bytes across transient I/O errors
-    /// (such as [`io::ErrorKind::WouldBlock`]) so callers can retry [`Read::read`] without losing
-    /// input; [`io::ErrorKind::Interrupted`] is retried automatically.
+    /// Preserves the decoder phase and buffered bytes across transient I/O errors (such as
+    /// [`io::ErrorKind::WouldBlock`]) so callers can retry [`Read::read`] without losing input;
+    /// [`io::ErrorKind::Interrupted`] is retried automatically. Fatal stream and non-transient I/O
+    /// errors are latched and returned on subsequent reads.
     pub struct Decoder<R> {
+        reader: R,
         format: Format,
-        max_output_bytes: usize,
-        state: DecoderState<R>,
+        inflater: ZlibInflater,
+        in_buf: Vec<u8>,
+        in_pos: usize,
+        in_len: usize,
+        eof: bool,
+        empty_members: usize,
+        header_seen: usize,
+        phase: DecoderPhase,
     }
 
     impl<R: Read> Decoder<R> {
@@ -170,91 +206,345 @@ mod io_adapters {
         /// Wraps `reader` using `format`, failing with `InvalidData` if decompressed output would
         /// exceed `max_output_bytes`.
         pub fn with_limit(reader: R, format: Format, max_output_bytes: usize) -> Self {
+            let limit = max_output_bytes as u64;
+            let (inflater, phase) = match format {
+                Format::Raw => (
+                    ZlibInflater::new_raw_with_limit(limit),
+                    DecoderPhase::Inflate { crc: Crc32::new(), member_bytes: 0 },
+                ),
+                Format::Zlib => (
+                    ZlibInflater::new_with_limit(limit),
+                    DecoderPhase::Inflate { crc: Crc32::new(), member_bytes: 0 },
+                ),
+                Format::Gzip => (
+                    ZlibInflater::new_raw_with_limit(limit),
+                    DecoderPhase::GzipHeader { buf: [0; 10], len: 0, first: true },
+                ),
+            };
             Self {
+                reader,
                 format,
-                max_output_bytes,
-                state: DecoderState::ReadingInput {
-                    reader,
-                    compressed: Vec::new(),
-                    scratch: InflateScratch::new(),
-                },
+                inflater,
+                in_buf: Vec::new(),
+                in_pos: 0,
+                in_len: 0,
+                eof: false,
+                empty_members: 0,
+                header_seen: 0,
+                phase,
             }
+        }
+
+        fn fail(&mut self, err: DeflateError) -> io::Error {
+            self.phase = DecoderPhase::Failed(err);
+            err.into()
+        }
+
+        fn fail_io(&mut self, err: io::Error) -> io::Error {
+            self.phase = DecoderPhase::FailedIo(err.kind());
+            err
+        }
+
+        fn count_header(&mut self, n: usize) -> io::Result<()> {
+            self.header_seen = self.header_seen.saturating_add(n);
+            if self.header_seen > MAX_GZIP_HEADER_BYTES {
+                return Err(self.fail(DeflateError::InvalidHeader));
+            }
+            Ok(())
+        }
+
+        fn copy_header_bytes(&mut self, dst: &mut [u8], len: &mut u8) -> io::Result<()> {
+            let start = usize::from(*len);
+            let take = (dst.len() - start).min(self.in_len - self.in_pos);
+            if take > 0 {
+                self.count_header(take)?;
+                dst[start..start + take]
+                    .copy_from_slice(&self.in_buf[self.in_pos..self.in_pos + take]);
+                self.in_pos += take;
+                *len += take as u8;
+            }
+            Ok(())
+        }
+
+        fn fill_input(&mut self) -> io::Result<bool> {
+            if self.in_pos < self.in_len {
+                return Ok(true);
+            }
+            if self.eof {
+                return Ok(false);
+            }
+            if self.in_buf.is_empty() {
+                if self.in_buf.try_reserve_exact(DECODER_IN_BUF_CAP).is_err() {
+                    return Err(self.fail(DeflateError::OutOfMemory));
+                }
+                self.in_buf.resize(DECODER_IN_BUF_CAP, 0);
+            }
+            self.in_pos = 0;
+            self.in_len = 0;
+            let requested = self.in_buf.len();
+            loop {
+                match self.reader.read(&mut self.in_buf) {
+                    Ok(0) => {
+                        self.eof = true;
+                        return Ok(false);
+                    }
+                    Ok(n) if n > requested => {
+                        return Err(self.fail_io(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "underlying reader returned more bytes than requested",
+                        )));
+                    }
+                    Ok(n) => {
+                        self.in_len = n;
+                        return Ok(true);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                    Err(e) => return Err(self.fail_io(e)),
+                }
+            }
+        }
+
+        fn pull_or_eof(&mut self, total_written: usize) -> io::Result<Option<usize>> {
+            if total_written > 0 {
+                return Ok(Some(total_written));
+            }
+            if !self.fill_input()? {
+                return Err(self.fail(DeflateError::UnexpectedEof));
+            }
+            Ok(None)
         }
     }
 
     impl<R: Read> Read for Decoder<R> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if buf.is_empty() {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            match self.phase {
+                DecoderPhase::Failed(err) => return Err(err.into()),
+                DecoderPhase::FailedIo(kind) => return Err(latched_io(kind)),
+                _ => {}
+            }
+            if out.is_empty() {
                 return Ok(0);
             }
+            let mut total_written = 0usize;
             loop {
-                match &mut self.state {
-                    DecoderState::ReadingInput {
-                        reader, compressed, ..
-                    } => {
-                        let mut tmp = [0u8; 8_192];
-                        loop {
-                            match reader.read(&mut tmp) {
-                                Ok(0) => break,
-                                Ok(n) => compressed.extend_from_slice(&tmp[..n]),
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(e) => return Err(e),
+                match self.phase {
+                    DecoderPhase::GzipHeader { mut buf, mut len, first } => {
+                        self.copy_header_bytes(&mut buf, &mut len)?;
+                        if !first
+                            && ((len >= 1 && buf[0] != 0x1f) || (len >= 2 && buf[1] != 0x8b))
+                        {
+                            return Err(self.fail(DeflateError::TrailingData));
+                        }
+                        if usize::from(len) < buf.len() {
+                            self.phase = DecoderPhase::GzipHeader { buf, len, first };
+                            if total_written > 0 {
+                                return Ok(total_written);
+                            }
+                            if !self.fill_input()? {
+                                if !first && len == 0 {
+                                    self.phase = DecoderPhase::Done;
+                                    return Ok(0);
+                                }
+                                let err = if !first && len == 1 {
+                                    DeflateError::TrailingData
+                                } else {
+                                    DeflateError::UnexpectedEof
+                                };
+                                return Err(self.fail(err));
+                            }
+                            continue;
+                        }
+                        if buf[0] != 0x1f
+                            || buf[1] != 0x8b
+                            || buf[2] != 8
+                            || buf[3] & FLG_RESERVED != 0
+                        {
+                            return Err(self.fail(DeflateError::InvalidHeader));
+                        }
+                        if !first {
+                            self.inflater.reset_raw_member();
+                        }
+                        let flg = buf[3];
+                        let hcrc = (flg & FLG_FHCRC != 0).then(|| {
+                            let mut crc = Crc32::new();
+                            crc.update(&buf);
+                            crc
+                        });
+                        self.phase = next_gzip_phase(flg, hcrc);
+                    }
+                    DecoderPhase::GzipExtraLen { mut buf, mut len, flg, mut hcrc } => {
+                        self.copy_header_bytes(&mut buf, &mut len)?;
+                        if usize::from(len) < buf.len() {
+                            self.phase = DecoderPhase::GzipExtraLen { buf, len, flg, hcrc };
+                            if let Some(n) = self.pull_or_eof(total_written)? {
+                                return Ok(n);
+                            }
+                            continue;
+                        }
+                        if let Some(c) = &mut hcrc {
+                            c.update(&buf);
+                        }
+                        let xlen = u16::from_le_bytes(buf);
+                        self.phase = if xlen > 0 {
+                            DecoderPhase::GzipSkipExtra { remaining: xlen, flg, hcrc }
+                        } else {
+                            next_gzip_phase(flg, hcrc)
+                        };
+                    }
+                    DecoderPhase::GzipSkipExtra { mut remaining, flg, mut hcrc } => {
+                        let take = usize::from(remaining).min(self.in_len - self.in_pos);
+                        if take > 0 {
+                            self.count_header(take)?;
+                            if let Some(c) = &mut hcrc {
+                                c.update(&self.in_buf[self.in_pos..self.in_pos + take]);
+                            }
+                            self.in_pos += take;
+                            remaining -= take as u16;
+                        }
+                        if remaining > 0 {
+                            self.phase = DecoderPhase::GzipSkipExtra { remaining, flg, hcrc };
+                            if let Some(n) = self.pull_or_eof(total_written)? {
+                                return Ok(n);
+                            }
+                        } else {
+                            self.phase = next_gzip_phase(flg, hcrc);
+                        }
+                    }
+                    DecoderPhase::GzipSkipNul { flg, mut hcrc } => {
+                        let avail_len = self.in_len - self.in_pos;
+                        let nul =
+                            self.in_buf[self.in_pos..self.in_len].iter().position(|&b| b == 0);
+                        if let Some(rel) = nul {
+                            let take = rel + 1;
+                            self.count_header(take)?;
+                            if let Some(c) = &mut hcrc {
+                                c.update(&self.in_buf[self.in_pos..self.in_pos + take]);
+                            }
+                            self.in_pos += take;
+                            self.phase = next_gzip_phase(flg, hcrc);
+                        } else {
+                            if avail_len > 0 {
+                                self.count_header(avail_len)?;
+                                if let Some(c) = &mut hcrc {
+                                    c.update(&self.in_buf[self.in_pos..self.in_len]);
+                                }
+                                self.in_pos = self.in_len;
+                            }
+                            self.phase = DecoderPhase::GzipSkipNul { flg, hcrc };
+                            if let Some(n) = self.pull_or_eof(total_written)? {
+                                return Ok(n);
                             }
                         }
-                        let DecoderState::ReadingInput {
-                            compressed,
-                            mut scratch,
-                            ..
-                        } = mem::replace(&mut self.state, DecoderState::Done)
-                        else {
-                            unreachable!();
+                    }
+                    DecoderPhase::GzipHcrc { mut buf, mut len, hcrc } => {
+                        self.copy_header_bytes(&mut buf, &mut len)?;
+                        if usize::from(len) < buf.len() {
+                            self.phase = DecoderPhase::GzipHcrc { buf, len, hcrc };
+                            if let Some(n) = self.pull_or_eof(total_written)? {
+                                return Ok(n);
+                            }
+                            continue;
+                        }
+                        if (hcrc.checksum() & 0xffff) as u16 != u16::from_le_bytes(buf) {
+                            return Err(self.fail(DeflateError::InvalidHeader));
+                        }
+                        self.phase = DecoderPhase::Inflate { crc: Crc32::new(), member_bytes: 0 };
+                    }
+                    DecoderPhase::Inflate { mut crc, mut member_bytes } => {
+                        let p = match self.inflater.decompress(
+                            &self.in_buf[self.in_pos..self.in_len],
+                            &mut out[total_written..],
+                        ) {
+                            Ok(p) => p,
+                            Err(err) => return Err(self.fail(err)),
                         };
-                        let mut out = initial_buffer(compressed.len(), self.max_output_bytes);
-                        let res = match self.format {
-                            Format::Raw => decompress_raw_with_scratch(
-                                &compressed,
-                                &mut out,
-                                self.max_output_bytes,
-                                &mut scratch,
-                            )
-                            .map(|_| ()),
-                            Format::Zlib => decompress_zlib_with_scratch(
-                                &compressed,
-                                &mut out,
-                                self.max_output_bytes,
-                                &mut scratch,
-                            )
-                            .and_then(|n| {
-                                if n == compressed.len() {
-                                    Ok(())
-                                } else {
-                                    Err(crate::DeflateError::TrailingData)
-                                }
-                            }),
-                            Format::Gzip => decompress_gzip_with_scratch(
-                                &compressed,
-                                &mut out,
-                                self.max_output_bytes,
-                                &mut scratch,
-                            )
-                            .map(|_| ()),
-                        };
-                        res?;
-                        if out.is_empty() {
+                        self.in_pos += p.consumed;
+                        if p.written > 0 {
+                            if self.format == Format::Gzip {
+                                crc.update(&out[total_written..total_written + p.written]);
+                                member_bytes = member_bytes.wrapping_add(p.written as u64);
+                            }
+                            total_written += p.written;
+                        }
+                        if p.done {
+                            self.phase = match self.format {
+                                Format::Raw | Format::Zlib => DecoderPhase::CheckTrailingEof,
+                                Format::Gzip => DecoderPhase::GzipTrailer {
+                                    buf: [0; 8],
+                                    len: 0,
+                                    crc,
+                                    member_bytes,
+                                },
+                            };
+                        } else if total_written == out.len() {
+                            self.phase = DecoderPhase::Inflate { crc, member_bytes };
+                            return Ok(total_written);
+                        } else if p.consumed == 0 && p.written == 0 {
+                            self.phase = DecoderPhase::Inflate { crc, member_bytes };
+                            if let Some(n) = self.pull_or_eof(total_written)? {
+                                return Ok(n);
+                            }
+                        } else {
+                            self.phase = DecoderPhase::Inflate { crc, member_bytes };
+                        }
+                    }
+                    DecoderPhase::GzipTrailer { mut buf, mut len, crc, member_bytes } => {
+                        while usize::from(len) < buf.len() {
+                            let byte = if let Some(b) = self.inflater.pop_buffered_byte() {
+                                b
+                            } else if self.in_pos < self.in_len {
+                                let b = self.in_buf[self.in_pos];
+                                self.in_pos += 1;
+                                b
+                            } else {
+                                break;
+                            };
+                            buf[usize::from(len)] = byte;
+                            len += 1;
+                        }
+                        if usize::from(len) < buf.len() {
+                            self.phase = DecoderPhase::GzipTrailer { buf, len, crc, member_bytes };
+                            if let Some(n) = self.pull_or_eof(total_written)? {
+                                return Ok(n);
+                            }
+                            continue;
+                        }
+                        let expected_crc = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                        let expected_size = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                        if crc.checksum() != expected_crc {
+                            return Err(self.fail(DeflateError::ChecksumMismatch));
+                        }
+                        if (member_bytes as u32) != expected_size {
+                            return Err(self.fail(DeflateError::LengthMismatch));
+                        }
+                        if member_bytes == 0 {
+                            self.empty_members = self.empty_members.saturating_add(1);
+                            if self.empty_members > DEFAULT_MAX_CONSECUTIVE_EMPTY_MEMBERS {
+                                return Err(self.fail(DeflateError::TooManyBlocks));
+                            }
+                        } else {
+                            self.empty_members = 0;
+                        }
+                        self.header_seen = 0;
+                        self.phase = DecoderPhase::GzipHeader { buf: [0; 10], len: 0, first: false };
+                    }
+                    DecoderPhase::CheckTrailingEof => {
+                        if self.inflater.buffered_input() > 0 || self.in_pos < self.in_len {
+                            return Err(self.fail(DeflateError::TrailingData));
+                        }
+                        if total_written > 0 {
+                            return Ok(total_written);
+                        }
+                        if !self.fill_input()? {
+                            self.phase = DecoderPhase::Done;
                             return Ok(0);
                         }
-                        self.state = DecoderState::ReadingOutput { out, pos: 0 };
+                        return Err(self.fail(DeflateError::TrailingData));
                     }
-                    DecoderState::ReadingOutput { out, pos } => {
-                        let n = buf.len().min(out.len() - *pos);
-                        buf[..n].copy_from_slice(&out[*pos..*pos + n]);
-                        *pos += n;
-                        if *pos == out.len() {
-                            self.state = DecoderState::Done;
-                        }
-                        return Ok(n);
-                    }
-                    DecoderState::Done => return Ok(0),
+                    DecoderPhase::Done => return Ok(total_written),
+                    DecoderPhase::Failed(err) => return Err(err.into()),
+                    DecoderPhase::FailedIo(kind) => return Err(latched_io(kind)),
                 }
             }
         }
