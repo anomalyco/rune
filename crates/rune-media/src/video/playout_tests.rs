@@ -390,3 +390,33 @@ fn drift_smooths_before_nudging_and_learns_start_bias_during_settle_only() {
     assert!(later.is_some_and(|n| n > NUDGE));
     assert_eq!(drift.bias, settled_bias);
 }
+
+#[test]
+fn heard_wait_and_drift_handle_zero_negative_and_nonfinite_rates_and_offsets() {
+    let latency = Duration::from_millis(20);
+    for rate in [0.0, -0.0, -48_000.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let w = heard_wait(
+            latency,
+            128,
+            rate,
+            0.01,
+            512,
+            Some((100, 48_000, 1_000)),
+            Some((1_000, 10_000_000)),
+        );
+        assert!((w - 0.02).abs() < 1e-12, "rate={rate:?} w={w:?}");
+    }
+    for bias in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let w = heard_wait(latency, 0, 1_000.0, bias, 0, None, None);
+        assert!((w - 0.02).abs() < 1e-12, "bias={bias:?} w={w:?}");
+    }
+    assert_eq!(heard_wait(latency, u32::MAX, f64::MIN_POSITIVE, 0.0, 0, None, None), 0.0);
+
+    let mut drift = Drift::default();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        drift.avg = 0.002;
+        assert_eq!(drift.observe(Some(bad), Some(Duration::from_millis(100))), None);
+        assert_eq!(drift.avg, 0.0, "bad={bad:?}");
+        assert_eq!(drift.bias, 0.0, "bad={bad:?}");
+    }
+}

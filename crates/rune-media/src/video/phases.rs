@@ -15,6 +15,18 @@ use std::time::Duration;
 /// A player item that never becomes ready fails after this long.
 pub(super) const LOAD_PATIENCE: Duration = Duration::from_secs(30);
 
+/// Returns `t` when finite and strictly positive, otherwise `0.0`.
+#[inline]
+fn sanitize_non_neg(t: f64) -> f64 {
+    if t.is_finite() && t > 0.0 { t } else { 0.0 }
+}
+
+/// Returns `Some(d)` when `d` is a finite, strictly positive duration, otherwise `None`.
+#[inline]
+fn finite_positive_duration(d: f64) -> Option<f64> {
+    (d.is_finite() && d > 0.0).then_some(d)
+}
+
 /// The one place a clip's phases change.
 pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
     match event {
@@ -46,8 +58,8 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
         }
         Event::Seek { to: seconds, exact } => {
-            let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
-            let seconds = c.duration.map_or(seconds, |d| seconds.min(d));
+            let seconds = sanitize_non_neg(seconds);
+            let seconds = c.duration.filter(|d| d.is_finite() && *d > 0.0).map_or(seconds, |d| seconds.min(d));
             c.pending = Some(Pending::Seek(Seek { at: seconds, exact }));
             c.time = seconds;
             if let Stage::Ready { settle, cursor, .. } = &mut c.stage {
@@ -259,7 +271,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
 /// clip has left even before the next pull asks for the new one. Both times clamp to the clip's
 /// length first: a seek past the end lands on the poster's own time, which is the same picture.
 fn overtaken(c: &Control) -> bool {
-    let clamp = |t: f64| c.duration.map_or(t, |d| t.min(d));
+    let clamp = |t: f64| c.duration.filter(|d| d.is_finite() && *d > 0.0).map_or(t, |d| t.min(d));
     c.poster_at.is_some_and(|asked| match c.pending {
         Some(Pending::Seek(target)) => clamp(target.at) != clamp(asked),
         Some(Pending::Step(frames)) => {
@@ -276,12 +288,17 @@ fn opened(c: &mut Control, mut meta: Meta) {
     if c.video_only {
         meta.sound = false;
     }
+    let duration = finite_positive_duration(meta.duration);
     c.meta = Some(meta);
-    c.duration = Some(meta.duration);
+    c.duration = duration;
     c.size = meta.size;
-    c.time = c.time.min(meta.duration);
+    let time = sanitize_non_neg(c.time);
+    c.time = duration.map_or(time, |d| time.min(d));
     c.pending = match c.pending {
-        Some(Pending::Seek(s)) => Some(Pending::Seek(Seek { at: s.at.min(meta.duration), ..s })),
+        Some(Pending::Seek(s)) => {
+            let at = sanitize_non_neg(s.at);
+            Some(Pending::Seek(Seek { at: duration.map_or(at, |d| at.min(d)), ..s }))
+        }
         Some(Pending::Step(frames)) => {
             meta.step_from(c.presented.unwrap_or(c.time), frames).map(|_| Pending::Step(frames))
         }
@@ -302,10 +319,15 @@ fn failed(c: &mut Control, error: String) {
 /// Headless clock: playback time follows the runtime clock from the first pull after `play`,
 /// `seek` or a rate change.
 fn advance(c: &mut Control, now: f64) {
+    if !now.is_finite() {
+        return;
+    }
     let Some(meta) = c.meta else { return };
+    let duration = c.duration.filter(|d| d.is_finite() && *d > 0.0);
     match c.pending.take() {
         Some(Pending::Seek(seek)) => {
-            c.time = seek.at.min(meta.duration);
+            let at = sanitize_non_neg(seek.at);
+            c.time = duration.map_or(at, |d| at.min(d));
             if let Run::Playing { anchor } = &mut c.run {
                 *anchor = None;
             }
@@ -321,18 +343,21 @@ fn advance(c: &mut Control, now: f64) {
     let Run::Playing { anchor } = &mut c.run else { return };
     // A clock behind the anchor (another runtime on this thread) restarts from here.
     let (start_clock, start_time) = match *anchor {
-        Some((clock, time)) if clock <= now => (clock, time),
-        _ => *anchor.insert((now, c.time)),
+        Some((clock, time)) if clock.is_finite() && clock <= now => (clock, sanitize_non_neg(time)),
+        _ => *anchor.insert((now, sanitize_non_neg(c.time))),
     };
-    let t = start_time + (now - start_clock).max(0.0) * c.rate as f64;
-    if t < meta.duration {
-        c.time = t;
-    } else if c.looping && meta.duration > 0.0 {
-        c.time = t % meta.duration;
-    } else {
-        c.time = meta.duration;
-        c.run = Run::Ended;
-        c.generation += 1;
+    let rate = f64::from(c.rate);
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 0.0 };
+    let t = sanitize_non_neg(start_time + sanitize_non_neg(now - start_clock) * rate);
+    match duration {
+        Some(d) if t < d => c.time = t,
+        Some(d) if c.looping => c.time = t % d,
+        Some(d) => {
+            c.time = d;
+            c.run = Run::Ended;
+            c.generation += 1;
+        }
+        None => c.time = t,
     }
 }
 
@@ -524,15 +549,17 @@ fn reconcile(c: &mut Control, now: Instant) -> Effects<Effect> {
 fn follow(c: &mut Control, current: f64, stopped: bool, frame_time: Option<f64>, now: Instant) -> Effects<Effect> {
     let playing = c.playing();
     let Stage::Ready { settle, .. } = &mut c.stage else { return Effects::none() };
+    let current = sanitize_non_neg(current);
     settle.observe(current, playing, frame_time.is_none());
     // Seeks land asynchronously: until then the player still reports the old position, which
     // may be the end.
     let seeking = settle.pending();
-    let at_end = !seeking && (c.duration.is_some_and(|d| current >= d - 1e-3) || stopped);
+    let at_end = !seeking
+        && (c.duration.filter(|d| d.is_finite() && *d > 0.0).is_some_and(|d| current >= (d - 1e-3).max(0.0)) || stopped);
     let time = if seeking {
         c.time
     } else if playing && !at_end {
-        frame_time.unwrap_or(current).max(0.0)
+        frame_time.map(sanitize_non_neg).unwrap_or(current)
     } else {
         current
     };
@@ -602,8 +629,8 @@ impl Control {
     }
 
     pub(super) fn clamp_time(&self, t: f64) -> f64 {
-        let t = if t.is_finite() { t.max(0.0) } else { 0.0 };
-        self.duration.filter(|d| *d > 0.0).map_or(t, |d| t.min(d))
+        let clean = sanitize_non_neg(t);
+        self.duration.filter(|d| d.is_finite() && *d > 0.0).map_or(clean, |d| clean.min(d))
     }
 
     pub(super) fn is_seeking_stage(&self) -> bool {
@@ -641,7 +668,7 @@ impl Control {
     /// The player reports `time`, at the end or not. Returns true when it should restart from
     /// zero.
     pub(super) fn observe(&mut self, time: f64, at_end: bool) -> bool {
-        self.time = self.duration.map_or(time, |d| time.clamp(0.0, d));
+        self.time = self.clamp_time(time);
         if !(self.playing() && at_end) {
             return false;
         }

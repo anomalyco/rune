@@ -187,7 +187,7 @@ pub(in crate::video) fn live_time(shared: &Shared, _: bool) -> Option<f64> {
         return None;
     }
     let clock = native.clock.get()?;
-    let duration = native.facts.map(|f| f.meta.duration).filter(|d| *d > 0.0)?;
+    let duration = native.facts.map(|f| f.meta.duration).filter(|d| d.is_finite() && *d > 0.0)?;
     Some(clock.position(rune_core::time::now()).rem_euclid(duration))
 }
 

@@ -809,3 +809,110 @@ fn is_seeking_tracks_paused_poster_seek_until_poster_lands() {
     new.run(Pull(Script::LOADING));
     assert!(!new.c.is_seeking(), "poster landed");
 }
+
+#[test]
+fn observe_and_open_sanitize_nonfinite_negative_zero_and_infinite_durations() {
+    let bad_durations = [0.0, -0.0, -1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    for bad in bad_durations {
+        let mut c = Control::default();
+        step(&mut c, Event::Seek { to: 3.0, exact: true });
+        c.open(Ok(Meta { duration: bad, size: Some((64, 36)), frame: Some(0.25), sound: false }));
+        assert_eq!(c.duration, None, "bad={bad:?}");
+        assert_eq!(c.time, 3.0, "bad={bad:?}");
+        assert_eq!(c.pending, Some(Pending::Seek(Seek::exact(3.0))), "bad={bad:?}");
+
+        let mut c_nan = Control::default();
+        c_nan.time = f64::NAN;
+        c_nan.open(Ok(Meta { duration: bad, size: None, frame: None, sound: false }));
+        assert_eq!(c_nan.duration, None, "bad={bad:?}");
+        assert_eq!(c_nan.time.to_bits(), 0.0_f64.to_bits(), "bad={bad:?}");
+    }
+
+    let mut c = Control::default();
+    for dur in [None, Some(0.0), Some(-2.0), Some(f64::NAN), Some(f64::INFINITY), Some(10.0)] {
+        c.duration = dur;
+        for t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -0.0, 0.0, 4.0, 12.0] {
+            let expected = if t.is_finite() && t > 0.0 {
+                if dur == Some(10.0) { t.min(10.0) } else { t }
+            } else {
+                0.0
+            };
+            assert_eq!(c.clamp_time(t).to_bits(), expected.to_bits(), "dur={dur:?} t={t:?}");
+            assert!(!c.observe(t, false));
+            assert_eq!(c.time.to_bits(), expected.to_bits(), "dur={dur:?} t={t:?}");
+        }
+    }
+
+    c.duration = Some(-1.0);
+    step(&mut c, Event::Seek { to: 5.0, exact: true });
+    assert_eq!(c.time, 5.0);
+    step(&mut c, Event::Seek { to: f64::INFINITY, exact: true });
+    assert_eq!(c.time, 0.0);
+    c.poster_at = Some(0.5);
+    c.pending = Some(Pending::Seek(Seek::exact(1.5)));
+    assert!(overtaken(&c));
+
+    let mut live = Control::default();
+    live.open(Ok(Meta { duration: f64::INFINITY, size: None, frame: None, sound: true }));
+    live.looping = true;
+    step(&mut live, Event::Play);
+    live.advance_virtual(0.0);
+    live.advance_virtual(5.0);
+    assert!(live.playing());
+    assert_eq!(live.time, 5.0);
+    for bad_now in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        live.advance_virtual(bad_now);
+        assert_eq!(live.time, 5.0, "now={bad_now:?}");
+    }
+    for bad_rate in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        step(&mut live, Event::Rate(bad_rate));
+        live.advance_virtual(10.0);
+        live.advance_virtual(20.0);
+        assert_eq!(live.time, 5.0, "rate={bad_rate:?}");
+    }
+
+    let now = rune_core::time::now();
+    let mut ready = Control::default();
+    ready.open(Ok(Meta { duration: 0.0, size: Some((16, 16)), frame: Some(0.25), sound: false }));
+    step(&mut ready, Event::Play);
+    step(&mut ready, Event::PlayerMade { created: now });
+    step(&mut ready, Event::Item { item: Item::Ready, now });
+    step(&mut ready, Event::Follow { current: 2.0, stopped: false, frame_time: Some(2.0), now });
+    assert!(ready.playing());
+    assert_eq!(ready.time, 2.0);
+    step(&mut ready, Event::Follow { current: f64::NAN, stopped: false, frame_time: Some(f64::NAN), now });
+    assert!(ready.playing());
+    assert_eq!(ready.time.to_bits(), 0.0_f64.to_bits());
+    ready.duration = Some(0.0005);
+    step(&mut ready, Event::Follow { current: 0.0, stopped: false, frame_time: Some(0.0), now });
+    assert_eq!(ready.state(), PlayerState::Ended);
+}
+
+#[test]
+fn meta_frame_helpers_handle_unknown_and_nonfinite_durations() {
+    for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let m = Meta { duration: bad, size: Some((64, 36)), frame: Some(0.25), sound: false };
+        assert_eq!(m.known_duration(), None, "bad={bad:?}");
+        assert_eq!(m.frames(), i64::MAX, "bad={bad:?}");
+        assert_eq!(m.frame_time(0), 0.125, "bad={bad:?}");
+        assert_eq!(m.frame_time(2), 0.625, "bad={bad:?}");
+        assert_eq!(m.frame_time(-3), 0.125, "bad={bad:?}");
+        assert_eq!(m.frame_index(0.5), 2, "bad={bad:?}");
+        assert_eq!(m.step_from(0.0, 1), Some((1, 1)), "bad={bad:?}");
+        #[cfg(all(target_os = "windows", feature = "windows-media"))]
+        assert_eq!(m.frame_start(2), 0.5, "bad={bad:?}");
+    }
+
+    let known = Meta { duration: 0.6, size: None, frame: Some(0.25), sound: false };
+    assert_eq!(known.known_duration(), Some(0.6));
+    assert_eq!(known.frames(), 2);
+    assert_eq!(known.frame_time(1), 0.375);
+    assert_eq!(known.frame_time(5), 0.6);
+    #[cfg(all(target_os = "windows", feature = "windows-media"))]
+    assert_eq!(known.frame_start(5), 0.6);
+
+    for bad_frame in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let m = Meta { duration: 1.0, size: None, frame: Some(bad_frame), sound: false };
+        assert_eq!(m.frame_step(), DEFAULT_FRAME, "frame={bad_frame:?}");
+    }
+}

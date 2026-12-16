@@ -143,9 +143,10 @@ pub(super) fn drive(shared: &Arc<Shared>) {
                 let inbox = p.lock();
                 (inbox.eos.is_ended(generation), inbox.eos.audio_end(generation))
             });
-            let duration = c.duration.unwrap_or(0.0);
+            let duration = c.duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
             let pos = clock.position(now);
-            let duration_end = (duration > 0.0).then(|| (clock.pos / duration).floor() * duration + duration);
+            let duration_end = (duration.is_finite() && duration > 0.0)
+                .then(|| (clock.pos / duration).floor() * duration + duration);
             let end = match (duration_end, audio_end.filter(|_| native.sounding(&c))) {
                 (Some(d), Some(a)) => Some(d.max(a)),
                 (a, b) => a.or(b),
@@ -243,7 +244,7 @@ impl Native {
             source: shared.source.clone(),
             kind: shared.kind,
             // Picture times count on through loops; the clip starts at its own time.
-            start: c.duration.filter(|d| *d > 0.0).map_or(at, |d| at.rem_euclid(d)),
+            start: c.duration.filter(|d| d.is_finite() && *d > 0.0).map_or(at, |d| at.rem_euclid(d)),
             exact,
             generation: self.seeks.current().0,
             looping: c.looping,
@@ -512,7 +513,11 @@ impl Native {
     fn end_pos(&self, c: &Control, shown: f64, audio_end: Option<f64>) -> f64 {
         let frame = self.facts.map_or(DEFAULT_FRAME, |f| f.meta.frame_step());
         let duration = c.duration.unwrap_or(0.0);
-        let end = if duration > 0.0 { (shown / duration).floor() * duration + duration } else { shown + frame };
+        let end = if duration.is_finite() && duration > 0.0 {
+            (shown / duration).floor() * duration + duration
+        } else {
+            shown + frame
+        };
         let end = end.max(shown + frame);
         match audio_end.filter(|_| self.sounding(c)) {
             Some(a) => end.max(a),
@@ -585,7 +590,10 @@ impl Native {
             }
         }
         let duration = facts.meta.duration;
-        if duration > 0.0 && self.shown.is_some_and(|s| (s / duration).floor() < (frame.pts / duration).floor()) {
+        if duration.is_finite()
+            && duration > 0.0
+            && self.shown.is_some_and(|s| (s / duration).floor() < (frame.pts / duration).floor())
+        {
             // A loop is news for anything showing progress from zero.
             c.generation += 1;
         }
@@ -644,7 +652,7 @@ impl Native {
 
 /// Unwrapped seconds (counting on through loops) as the clip's own time.
 fn clip_time(c: &Control, pts: f64) -> f64 {
-    match c.duration.filter(|d| *d > 0.0) {
+    match c.duration.filter(|d| d.is_finite() && *d > 0.0) {
         Some(duration) => pts.rem_euclid(duration).min(duration),
         None => pts,
     }

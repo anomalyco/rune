@@ -468,7 +468,7 @@ impl Drift {
     /// Returns `Some(nudge)` once the smoothed offset passes `NUDGE`, updating `bias` while
     /// `since_start` is within `SETTLE`.
     pub(super) fn observe(&mut self, off: Option<f64>, since_start: Option<Duration>) -> Option<f64> {
-        let Some(off) = off else {
+        let Some(off) = off.filter(|v| v.is_finite()) else {
             self.avg = 0.0;
             return None;
         };
@@ -498,7 +498,12 @@ pub(super) fn heard_wait(
     reading: Option<(u64, u64, u64)>,
     qpc: Option<(i64, i64)>,
 ) -> f64 {
-    let buffered = (latency.as_secs_f64() + f64::from(padding) / rate + bias).max(0.0);
+    if !rate.is_finite() || rate <= 0.0 {
+        return latency.as_secs_f64().max(0.0);
+    }
+    let bias = if bias.is_finite() { bias } else { 0.0 };
+    let buffered = latency.as_secs_f64() + f64::from(padding) / rate + bias;
+    let buffered = if buffered.is_finite() && buffered > 0.0 { buffered } else { 0.0 };
     let (Some((position, frequency, qpc_100ns)), Some((qpc_now, qpc_freq))) = (reading, qpc) else {
         return buffered;
     };

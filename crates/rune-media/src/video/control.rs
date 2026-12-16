@@ -264,8 +264,15 @@ impl Meta {
     pub(crate) fn frame_step(&self) -> f64 {
         self.frame.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(DEFAULT_FRAME)
     }
+    /// Finite, strictly positive clip duration in seconds, or `None` when unknown.
+    pub(crate) fn known_duration(&self) -> Option<f64> {
+        (self.duration.is_finite() && self.duration > 0.0).then_some(self.duration)
+    }
     pub(crate) fn frames(&self) -> i64 {
-        ((self.duration / self.frame_step()).round() as i64).max(1)
+        let Some(duration) = self.known_duration() else {
+            return i64::MAX;
+        };
+        ((duration / self.frame_step()).round() as i64).max(1)
     }
     pub(crate) fn frame_index(&self, t: f64) -> i64 {
         let t = if t.is_finite() { t.max(0.0) } else { 0.0 };
@@ -273,12 +280,14 @@ impl Meta {
     }
     /// The middle of frame `i`, so decoders never land on a neighbour's boundary.
     pub(crate) fn frame_time(&self, i: i64) -> f64 {
-        ((i as f64 + 0.5) * self.frame_step()).min(self.duration)
+        let t = (i.max(0) as f64 + 0.5) * self.frame_step();
+        self.known_duration().map_or(t, |d| t.min(d))
     }
     /// The start timestamp of frame `i`, centred in Windows `Landing::keeps`'s window.
     #[cfg(all(target_os = "windows", feature = "windows-media"))]
     pub(crate) fn frame_start(&self, i: i64) -> f64 {
-        (i as f64 * self.frame_step()).min(self.duration)
+        let t = i.max(0) as f64 * self.frame_step();
+        self.known_duration().map_or(t, |d| t.min(d))
     }
     /// Target frame index and clamped step delta from `base`, or `None` when `frames == 0` or
     /// already at the clamped clip end.
