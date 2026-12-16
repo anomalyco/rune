@@ -17,6 +17,8 @@ const NUM_LITERAL_CODES: u32 = 256;
 const NUM_LENGTH_CODES: u32 = 24;
 const COLOR_CACHE_HASH_MUL: u32 = 0x1e35_a7bd;
 const MAX_COLOR_CACHE_BITS: u32 = 11;
+/// Minimum encoded size of one 5-tree prefix-code group (five 1-symbol 1-bit simple codes).
+const MIN_HUFFMAN_GROUP_BITS: u64 = 20;
 
 /// RFC 9649 Section 3.4.1 2D backward-reference distance map (`(dx, dy)` offsets).
 const DISTANCE_MAP: [(i8, i8); 120] = [
@@ -65,6 +67,15 @@ pub(crate) fn parse_header(data: &[u8], limits: DecodeLimits) -> Result<Vp8lHead
     Ok(Vp8lHeader { width, height, has_alpha })
 }
 
+struct StreamHeader {
+    cache_bits: u32,
+    cache_size: usize,
+    huffman_bits: usize,
+    meta_w: usize,
+    meta_img: Vec<u32>,
+    groups: Vec<HuffmanGroup>,
+}
+
 /// Decodes a complete `VP8L` chunk (including its 5-byte header) into packed `RGBA8` `dst`.
 pub(crate) fn decode_rgba8(
     data: &[u8],
@@ -77,13 +88,71 @@ pub(crate) fn decode_rgba8(
         return Err(WebpError::InvalidBufferLength { expected, actual: dst.len() });
     }
     let argb = decode_payload(&data[5..], hdr.width, hdr.height, limits)?;
+    unpack_argb_to_rgba8(&argb, dst);
+    Ok(())
+}
+
+/// Decodes a complete `VP8L` chunk (including its 5-byte header) into a newly allocated packed
+/// `RGBA8` buffer, deferring the output allocation until the payload decodes.
+pub(crate) fn decode_rgba8_alloc(
+    data: &[u8],
+    limits: DecodeLimits,
+) -> Result<Vec<u8>, WebpError> {
+    let hdr = parse_header(data, limits)?;
+    let len = limits.check_image_bytes(hdr.width, hdr.height, 4)?;
+    let argb = decode_payload(&data[5..], hdr.width, hdr.height, limits)?;
+    let mut dst = try_alloc_filled(len, 0u8, limits.max_bytes)?;
+    unpack_argb_to_rgba8(&argb, &mut dst);
+    Ok(dst)
+}
+
+/// Decodes a complete `VP8L` chunk (including its 5-byte header) into packed `RGB8` `dst`.
+pub(crate) fn decode_rgb8(
+    data: &[u8],
+    limits: DecodeLimits,
+    dst: &mut [u8],
+) -> Result<(), WebpError> {
+    let hdr = parse_header(data, limits)?;
+    let expected = limits.check_image_bytes(hdr.width, hdr.height, 3)?;
+    if dst.len() != expected {
+        return Err(WebpError::InvalidBufferLength { expected, actual: dst.len() });
+    }
+    let argb = decode_payload(&data[5..], hdr.width, hdr.height, limits)?;
+    unpack_argb_to_rgb8(&argb, dst);
+    Ok(())
+}
+
+/// Decodes a complete `VP8L` chunk (including its 5-byte header) into a newly allocated packed
+/// `RGB8` buffer, deferring the output allocation until the payload decodes.
+pub(crate) fn decode_rgb8_alloc(
+    data: &[u8],
+    limits: DecodeLimits,
+) -> Result<Vec<u8>, WebpError> {
+    let hdr = parse_header(data, limits)?;
+    let len = limits.check_image_bytes(hdr.width, hdr.height, 3)?;
+    let argb = decode_payload(&data[5..], hdr.width, hdr.height, limits)?;
+    let mut dst = try_alloc_filled(len, 0u8, limits.max_bytes)?;
+    unpack_argb_to_rgb8(&argb, &mut dst);
+    Ok(dst)
+}
+
+#[inline]
+fn unpack_argb_to_rgba8(argb: &[u32], dst: &mut [u8]) {
     for (out, &px) in dst.chunks_exact_mut(4).zip(argb.iter()) {
         out[0] = ((px >> 16) & 0xff) as u8;
         out[1] = ((px >> 8) & 0xff) as u8;
         out[2] = (px & 0xff) as u8;
         out[3] = ((px >> 24) & 0xff) as u8;
     }
-    Ok(())
+}
+
+#[inline]
+fn unpack_argb_to_rgb8(argb: &[u32], dst: &mut [u8]) {
+    for (out, &px) in dst.chunks_exact_mut(3).zip(argb.iter()) {
+        out[0] = ((px >> 16) & 0xff) as u8;
+        out[1] = ((px >> 8) & 0xff) as u8;
+        out[2] = (px & 0xff) as u8;
+    }
 }
 
 /// Decodes a headerless `VP8L` payload (transforms + entropy-coded ARGB stream) into packed
@@ -103,9 +172,10 @@ pub(crate) fn decode_payload(
     let mut br = BitReader::new(payload);
     let (transforms, num_transforms, cur_width) =
         read_transforms(&mut br, width, height, limits, &mut budget)?;
+    let header = read_stream_header(&mut br, cur_width, height, true, limits, &mut budget)?;
 
     let mut pixels = try_alloc_filled(w * h, 0u32, limits.max_bytes)?;
-    decode_image_stream(&mut br, cur_width, height, true, &mut pixels[..cur_width as usize * h], limits, &mut budget)?;
+    decode_image_stream(&mut br, cur_width, header, &mut pixels[..cur_width as usize * h], limits)?;
 
     for transform in transforms[..num_transforms].iter().rev().flatten() {
         transform.apply_inverse(&mut pixels, h)?;
@@ -138,10 +208,8 @@ fn read_transforms(
                 let size_bits = br.read_bits(3)? + 2;
                 let bw = subsample_size(cur_width, size_bits);
                 let bh = subsample_size(height, size_bits);
-                let sub_bytes = limits.check_image_bytes(bw, bh, size_of::<u32>())?;
-                budget.charge(sub_bytes)?;
-                let mut data = try_alloc_filled(bw as usize * bh as usize, 0u32, limits.max_bytes)?;
-                decode_image_stream(br, bw, bh, false, &mut data, limits, budget)?;
+                let _ = limits.check_image_bytes(bw, bh, size_of::<u32>())?;
+                let data = decode_subimage_alloc(br, bw, bh, limits, budget)?;
                 if kind == 0 {
                     Transform::Predictor {
                         width: cur_width as usize,
@@ -161,10 +229,7 @@ fn read_transforms(
             2 => Transform::SubtractGreen { width: cur_width as usize },
             3 => {
                 let table_size = br.read_bits(8)? + 1;
-                let pal_bytes = table_size as usize * size_of::<u32>();
-                budget.charge(pal_bytes)?;
-                let mut palette = try_alloc_filled(table_size as usize, 0u32, limits.max_bytes)?;
-                decode_image_stream(br, table_size, 1, false, &mut palette, limits, budget)?;
+                let mut palette = decode_subimage_alloc(br, table_size, 1, limits, budget)?;
                 for i in 1..palette.len() {
                     palette[i] = add_pixels(palette[i], palette[i - 1]);
                 }
@@ -194,15 +259,34 @@ fn read_transforms(
     Ok((transforms, count, cur_width))
 }
 
-fn decode_image_stream(
+fn decode_subimage_alloc(
+    br: &mut BitReader<'_>,
+    width: u32,
+    height: u32,
+    limits: DecodeLimits,
+    budget: &mut ByteBudget,
+) -> Result<Vec<u32>, WebpError> {
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(WebpError::MemoryLimitExceeded { needed: None, max: budget.max() })?;
+    let bytes = count
+        .checked_mul(size_of::<u32>())
+        .ok_or(WebpError::MemoryLimitExceeded { needed: None, max: budget.max() })?;
+    budget.charge(bytes)?;
+    let header = read_stream_header(br, width, height, false, limits, budget)?;
+    let mut pixels = try_alloc_filled(count, 0u32, limits.max_bytes)?;
+    decode_image_stream(br, width, header, &mut pixels, limits)?;
+    Ok(pixels)
+}
+
+fn read_stream_header(
     br: &mut BitReader<'_>,
     width: u32,
     height: u32,
     read_meta: bool,
-    out: &mut [u32],
     limits: DecodeLimits,
     budget: &mut ByteBudget,
-) -> Result<(), WebpError> {
+) -> Result<StreamHeader, WebpError> {
     let cache_bits = if br.read_bit()? {
         let cb = br.read_bits(4)?;
         if cb == 0 || cb > MAX_COLOR_CACHE_BITS {
@@ -214,16 +298,13 @@ fn decode_image_stream(
     };
     let cache_size = if cache_bits > 0 { 1usize << cache_bits } else { 0 };
     budget.charge(cache_size * size_of::<u32>())?;
-    let mut cache = try_alloc_filled(cache_size, 0u32, limits.max_bytes)?;
 
     let (huffman_bits, meta_w, meta_img, num_groups) = if read_meta && br.read_bit()? {
         let hb = br.read_bits(3)? + 2;
         let mw = subsample_size(width, hb);
         let mh = subsample_size(height, hb);
-        let meta_bytes = limits.check_image_bytes(mw, mh, size_of::<u32>())?;
-        budget.charge(meta_bytes)?;
-        let mut meta = try_alloc_filled(mw as usize * mh as usize, 0u32, limits.max_bytes)?;
-        decode_image_stream(br, mw, mh, false, &mut meta, limits, budget)?;
+        let _ = limits.check_image_bytes(mw, mh, size_of::<u32>())?;
+        let meta = decode_subimage_alloc(br, mw, mh, limits, budget)?;
         let mut max_code = 0usize;
         for &px in &meta {
             let code = ((px >> 8) & 0xffff) as usize;
@@ -239,12 +320,29 @@ fn decode_image_stream(
     let groups_bytes = num_groups
         .checked_mul(size_of::<HuffmanGroup>())
         .ok_or(WebpError::MemoryLimitExceeded { needed: None, max: budget.max() })?;
+    // Charge the budget first so MemoryLimitExceeded takes precedence over truncated inputs.
     budget.charge(groups_bytes)?;
+    if (num_groups as u64).saturating_mul(MIN_HUFFMAN_GROUP_BITS) > br.remaining_bits() {
+        return Err(WebpError::UnexpectedEof);
+    }
     let mut groups = try_reserve_typed::<HuffmanGroup>(num_groups, limits.max_bytes)?;
     let green_size = (NUM_LITERAL_CODES + NUM_LENGTH_CODES) as usize + cache_size;
     for _ in 0..num_groups {
         groups.push(HuffmanGroup::read(br, green_size, budget)?);
     }
+
+    Ok(StreamHeader { cache_bits, cache_size, huffman_bits, meta_w, meta_img, groups })
+}
+
+fn decode_image_stream(
+    br: &mut BitReader<'_>,
+    width: u32,
+    header: StreamHeader,
+    out: &mut [u32],
+    limits: DecodeLimits,
+) -> Result<(), WebpError> {
+    let StreamHeader { cache_bits, cache_size, huffman_bits, meta_w, meta_img, groups } = header;
+    let mut cache = try_alloc_filled(cache_size, 0u32, limits.max_bytes)?;
 
     let w = width as usize;
     let num_pixels = out.len();

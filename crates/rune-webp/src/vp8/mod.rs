@@ -106,6 +106,20 @@ pub(crate) fn decode_rgba8(
     Ok(())
 }
 
+/// Decodes a `VP8 ` keyframe into a newly allocated packed opaque `RGBA8` buffer (`alpha = 255`),
+/// deferring the output allocation until the frame planes decode.
+pub(crate) fn decode_rgba8_alloc(
+    data: &[u8],
+    limits: DecodeLimits,
+) -> Result<Vec<u8>, WebpError> {
+    let hdr = parse_header(data, limits)?;
+    let len = limits.check_image_bytes(hdr.width, hdr.height, 4)?;
+    let planes = decode_planes(data, limits)?;
+    let mut dst = try_alloc_filled(len, 0u8, limits.max_bytes)?;
+    yuv420_to_rgb::<4>(planes.width, planes.height, &planes.y_plane, &planes.u_plane, &planes.v_plane, planes.y_stride, planes.uv_stride, &mut dst);
+    Ok(dst)
+}
+
 /// Decodes a `VP8 ` keyframe into packed `RGB8`.
 pub(crate) fn decode_rgb8(
     data: &[u8],
@@ -115,6 +129,20 @@ pub(crate) fn decode_rgb8(
     let planes = decode_planes(data, limits)?;
     yuv420_to_rgb::<3>(planes.width, planes.height, &planes.y_plane, &planes.u_plane, &planes.v_plane, planes.y_stride, planes.uv_stride, dst);
     Ok(())
+}
+
+/// Decodes a `VP8 ` keyframe into a newly allocated packed `RGB8` buffer, deferring the output
+/// allocation until the frame planes decode.
+pub(crate) fn decode_rgb8_alloc(
+    data: &[u8],
+    limits: DecodeLimits,
+) -> Result<Vec<u8>, WebpError> {
+    let hdr = parse_header(data, limits)?;
+    let len = limits.check_image_bytes(hdr.width, hdr.height, 3)?;
+    let planes = decode_planes(data, limits)?;
+    let mut dst = try_alloc_filled(len, 0u8, limits.max_bytes)?;
+    yuv420_to_rgb::<3>(planes.width, planes.height, &planes.y_plane, &planes.u_plane, &planes.v_plane, planes.y_stride, planes.uv_stride, &mut dst);
+    Ok(dst)
 }
 
 fn read_opt_delta_q(bd: &mut BoolDecoder<'_>) -> Result<i32, WebpError> {
