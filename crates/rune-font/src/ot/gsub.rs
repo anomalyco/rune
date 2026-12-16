@@ -2,9 +2,10 @@ use alloc::vec::Vec;
 
 use crate::be::{GlyphId, i16_at, slice_at, tags, tail_at, try_reserve, u16_at};
 use crate::error::FontError;
+use crate::ot::complex::merge_cluster_range;
 use crate::ot::context::{
-    BufEdit, ContextFilter, ContextMatch, MAX_CONTEXT_LENGTH, adjust_span_end,
-    match_chain_context_budgeted, match_context_budgeted, match_cov_backward, match_cov_forward,
+    BufEdit, ContextFilter, ContextMatch, MAX_CONTEXT_LENGTH, OuterContext, adjust_span_end,
+    match_chain_context_budgeted, match_context_budgeted, match_cov_backward, match_cov_lookahead,
 };
 use crate::ot::gdef::Gdef;
 use crate::ot::layout::{GlyphInfo, LayoutTable, LookupHeader, coverage_index, next_glyph};
@@ -53,7 +54,9 @@ impl<'a> Gsub<'a> {
         alt_value: u32,
         only_rtlm: bool,
         lookup_mask: u32,
+        feat_mask: u64,
         gdef: Option<&Gdef<'_>>,
+        outer: OuterContext<'_>,
         glyphs: &mut Vec<GlyphInfo>,
         next_lig_id: &mut u16,
         edits: &mut Vec<BufEdit>,
@@ -73,6 +76,7 @@ impl<'a> Gsub<'a> {
         let mut env = SubEnv {
             alt_value,
             gdef,
+            outer,
             glyphs,
             next_lig_id,
             edits,
@@ -83,11 +87,19 @@ impl<'a> Gsub<'a> {
             let mut pos = env.glyphs.len();
             while pos > 0 && *env.budget > 0 {
                 pos -= 1;
-                if skip_slot(env.glyphs[pos], only_rtlm, lookup_mask, env.gdef, &header) {
+                if skip_slot(
+                    env.glyphs[pos],
+                    only_rtlm,
+                    lookup_mask,
+                    feat_mask,
+                    env.gdef,
+                    &header,
+                ) {
                     continue;
                 }
                 let filter = ContextFilter {
                     mask: lookup_mask,
+                    feat_mask,
                     syllable: env.glyphs[pos].syllable,
                 };
                 let limit = env.glyphs.len();
@@ -98,12 +110,20 @@ impl<'a> Gsub<'a> {
 
         let mut pos = 0usize;
         while pos < env.glyphs.len() && *env.budget > 0 {
-            if skip_slot(env.glyphs[pos], only_rtlm, lookup_mask, env.gdef, &header) {
+            if skip_slot(
+                env.glyphs[pos],
+                only_rtlm,
+                lookup_mask,
+                feat_mask,
+                env.gdef,
+                &header,
+            ) {
                 pos += 1;
                 continue;
             }
             let filter = ContextFilter {
                 mask: lookup_mask,
+                feat_mask,
                 syllable: env.glyphs[pos].syllable,
             };
             let prev_len = env.glyphs.len();
@@ -180,7 +200,8 @@ impl<'a> Gsub<'a> {
                         )
                     } else {
                         match_chain_context_budgeted(
-                            sub, env.glyphs, pos, limit, filter, env.gdef, header, env.budget,
+                            sub, env.glyphs, env.outer, pos, limit, filter, env.gdef, header,
+                            env.budget,
                         )
                     };
                     if let Some(m) = matched {
@@ -191,7 +212,7 @@ impl<'a> Gsub<'a> {
                 }
                 // Reverse chaining lookups cannot be nested per OpenType spec and HarfBuzz.
                 GSUB_REVERSE_CHAIN if depth == 0 => {
-                    apply_reverse_chain(sub, env.glyphs, pos, env.gdef, header)
+                    apply_reverse_chain(sub, env.glyphs, env.outer, pos, env.gdef, header)
                 }
                 _ => None,
             };
@@ -281,6 +302,7 @@ fn resolve_lookup_kind(header: &LookupHeader<'_>) -> Option<u16> {
 struct SubEnv<'a, 'b> {
     alt_value: u32,
     gdef: Option<&'a Gdef<'b>>,
+    outer: OuterContext<'a>,
     glyphs: &'a mut Vec<GlyphInfo>,
     next_lig_id: &'a mut u16,
     edits: &'a mut Vec<BufEdit>,
@@ -328,6 +350,16 @@ fn apply_multiple(
         return Ok(None);
     };
     if count == 0 {
+        let cluster = glyphs[pos].cluster;
+        let survives = (pos > 0 && glyphs[pos - 1].cluster == cluster)
+            || (pos + 1 < glyphs.len() && glyphs[pos + 1].cluster == cluster);
+        if !survives {
+            if pos > 0 {
+                merge_cluster_range(glyphs, pos - 1, pos + 1);
+            } else if pos + 1 < glyphs.len() {
+                merge_cluster_range(glyphs, pos, pos + 2);
+            }
+        }
         if let Some(edits) = edits {
             let idx = u32::try_from(pos).map_err(|_| FontError::Overflow)?;
             edits.try_reserve(1).map_err(|_| FontError::OutOfMemory)?;
@@ -462,10 +494,8 @@ fn apply_ligature(
         let lig_id = *next_lig_id;
         *next_lig_id = next_lig_id.wrapping_add(1).max(1);
         let span_last = matched_indices[comp_count - 1];
-        let mut min_cluster = glyphs[pos].cluster;
-        for g in &glyphs[pos..=span_last] {
-            min_cluster = min_cluster.min(g.cluster);
-        }
+        merge_cluster_range(glyphs, pos, span_last + 1);
+        let min_cluster = glyphs[pos].cluster;
         // Track cumulative leaf-component offsets and any consumed existing ligatures.
         let mut comp_ends = [0usize; 64];
         let mut consumed = [(0u16, 0usize); 64];
@@ -534,6 +564,7 @@ fn apply_ligature(
 fn apply_reverse_chain(
     sub: &[u8],
     glyphs: &mut [GlyphInfo],
+    outer: OuterContext<'_>,
     pos: usize,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
@@ -564,22 +595,12 @@ fn apply_reverse_chain(
         return None;
     }
     let replacement = GlyphId(u16_at(sub, subst_pos + 2 + cov_idx * 2)?);
-    if !match_cov_backward(sub, back_offs, back_count, glyphs, pos, gdef, header) {
+    if !match_cov_backward(sub, back_offs, back_count, glyphs, outer, pos, gdef, header) {
         return None;
     }
-    match_cov_forward(
-        sub,
-        look_offs,
-        look_count,
-        false,
-        glyphs,
-        pos,
-        glyphs.len(),
-        ContextFilter::NONE,
-        gdef,
-        header,
-        None,
-    )?;
+    if !match_cov_lookahead(sub, look_offs, look_count, glyphs, outer, pos, gdef, header) {
+        return None;
+    }
     glyphs[pos].gid = replacement;
     glyphs[pos].substituted = true;
     Some(pos)
@@ -603,11 +624,13 @@ fn skip_slot(
     g: GlyphInfo,
     only_rtlm: bool,
     mask: u32,
+    feat_mask: u64,
     gdef: Option<&Gdef<'_>>,
     h: &LookupHeader<'_>,
 ) -> bool {
     (only_rtlm && !g.allow_rtlm)
         || (mask != 0 && (g.mask & mask) == 0)
+        || (feat_mask != 0 && (g.feat_mask & feat_mask) == 0)
         || h.should_skip(gdef, g.gid)
 }
 

@@ -4,7 +4,9 @@ use core::cmp::Ordering;
 use crate::be::{F2Dot14, slice_at, tags, tail_at, u16_at};
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
-use crate::ot::context::{ContextFilter, ContextMatch, match_chain_context, match_context};
+use crate::ot::context::{
+    ContextFilter, ContextMatch, OuterContext, match_chain_context, match_context,
+};
 use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::gsub::MAX_NESTING_DEPTH;
 use crate::ot::layout::{
@@ -51,8 +53,10 @@ impl<'a> Gpos<'a> {
         &self,
         lookup_idx: u16,
         lookup_mask: u32,
+        feat_mask: u64,
         direction: Direction,
         gdef: Option<&Gdef<'_>>,
+        outer: OuterContext<'_>,
         ivs: Option<ItemVariationStore<'_>>,
         coords: &[F2Dot14],
         prev_non_mark: &[u32],
@@ -69,6 +73,7 @@ impl<'a> Gpos<'a> {
         let mut pos = 0usize;
         while pos < glyphs.len() && *budget > 0 {
             if (lookup_mask != 0 && (glyphs[pos].mask & lookup_mask) == 0)
+                || (feat_mask != 0 && (glyphs[pos].feat_mask & feat_mask) == 0)
                 || header.should_skip(gdef, glyphs[pos].gid)
             {
                 pos += 1;
@@ -77,6 +82,7 @@ impl<'a> Gpos<'a> {
             // Per-syllable matching applies only to GSUB (matches HarfBuzz); allow cross-syllable GPOS.
             let filter = ContextFilter {
                 mask: lookup_mask,
+                feat_mask,
                 syllable: 0,
             };
             if let Some(next) = self.apply_at(
@@ -86,6 +92,7 @@ impl<'a> Gpos<'a> {
                 glyphs.len(),
                 direction,
                 gdef,
+                outer,
                 ivs,
                 coords,
                 prev_non_mark,
@@ -109,6 +116,7 @@ impl<'a> Gpos<'a> {
         limit: usize,
         direction: Direction,
         gdef: Option<&Gdef<'_>>,
+        outer: OuterContext<'_>,
         ivs: Option<ItemVariationStore<'_>>,
         coords: &[F2Dot14],
         prev_non_mark: &[u32],
@@ -134,7 +142,7 @@ impl<'a> Gpos<'a> {
             };
             let next = match kind {
                 GPOS_SINGLE => apply_single(sub, pos, ivs, coords, glyphs),
-                GPOS_PAIR => apply_pair(sub, pos, limit, gdef, header, ivs, coords, glyphs),
+                GPOS_PAIR => apply_pair(sub, pos, limit, filter.feat_mask, gdef, header, ivs, coords, glyphs),
                 GPOS_CURSIVE => apply_cursive(
                     sub,
                     pos,
@@ -164,6 +172,7 @@ impl<'a> Gpos<'a> {
                             filter,
                             direction,
                             gdef,
+                            outer,
                             ivs,
                             coords,
                             prev_non_mark,
@@ -175,21 +184,24 @@ impl<'a> Gpos<'a> {
                     },
                 ),
                 GPOS_CHAIN_CONTEXT => {
-                    match_chain_context(sub, glyphs, pos, limit, filter, gdef, header).map(|m| {
-                        self.apply_context(
-                            m,
-                            filter,
-                            direction,
-                            gdef,
-                            ivs,
-                            coords,
-                            prev_non_mark,
-                            glyphs,
-                            attach_stack,
-                            budget,
-                            depth,
-                        )
-                    })
+                    match_chain_context(sub, glyphs, outer, pos, limit, filter, gdef, header).map(
+                        |m| {
+                            self.apply_context(
+                                m,
+                                filter,
+                                direction,
+                                gdef,
+                                outer,
+                                ivs,
+                                coords,
+                                prev_non_mark,
+                                glyphs,
+                                attach_stack,
+                                budget,
+                                depth,
+                            )
+                        },
+                    )
                 }
                 _ => None,
             };
@@ -206,6 +218,7 @@ impl<'a> Gpos<'a> {
         filter: ContextFilter,
         direction: Direction,
         gdef: Option<&Gdef<'_>>,
+        outer: OuterContext<'_>,
         ivs: Option<ItemVariationStore<'_>>,
         coords: &[F2Dot14],
         prev_non_mark: &[u32],
@@ -247,6 +260,7 @@ impl<'a> Gpos<'a> {
                 matched.match_end,
                 direction,
                 gdef,
+                outer,
                 ivs,
                 coords,
                 prev_non_mark,
@@ -293,6 +307,7 @@ fn apply_pair(
     sub: &[u8],
     pos: usize,
     limit: usize,
+    feat_mask: u64,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
     ivs: Option<ItemVariationStore<'_>>,
@@ -300,6 +315,9 @@ fn apply_pair(
     glyphs: &mut [GlyphInfo],
 ) -> Option<usize> {
     let second = next_glyph(glyphs, pos, limit, gdef, header)?;
+    if feat_mask != 0 && (glyphs[second].feat_mask & feat_mask) == 0 {
+        return None;
+    }
     let format = u16_at(sub, 0)?;
     let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
     let cov_idx = coverage_index(cov, glyphs[pos].gid)?;

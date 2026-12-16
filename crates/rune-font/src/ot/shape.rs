@@ -1,21 +1,37 @@
 use alloc::vec::Vec;
 
-use crate::be::{F2Dot14, GlyphId, Tag, tags, try_reserve};
-use crate::cmap::VariationGlyph;
+use crate::be::{F2Dot14, GlyphId, Tag, round_f32_to_i32, tags, try_reserve};
+use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::glyf::{GlyphScratch, apply_gvar_glyph_advances};
 use crate::latin::ShapedGlyph;
+use crate::ot::aat::feat::has_ranged_aat_feature;
+use crate::ot::aat::{FeatureSelector, TAG_TRAK, collect_aat_selectors, step_budget};
+use crate::ot::buffer::{
+    BufferClusterLevel, DecodedContext, enforce_monotone_clusters, is_non_decreasing_clusters,
+    merge_grapheme_clusters, populate_glyphs,
+};
 use crate::ot::complex::{self, ComplexShaper, collect_staged_lookups, glyph_mask};
-use crate::ot::context::BufEdit;
-use crate::ot::gdef::GlyphClass;
+use crate::ot::context::{BufEdit, OuterContext};
+use crate::ot::fallback::position_marks_fallback;
+use crate::ot::features::{
+    Feature, RangedPlan, TAG_DNOM, TAG_FRAC, TAG_NUMR, TAG_RAND, TAG_RVRN, globals_match,
+    is_kern_enabled_at, is_trak_enabled_at,
+};
+use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS};
+use crate::ot::lang::{LangTags, Language};
 use crate::ot::layout::{GlyphInfo, LookupEntry, resolve_feature_value};
 use crate::ot::normalize::{compose_missing_marks, is_default_ignorable, resolve_script_tag};
+use crate::ot::shaper::{Shaper, ShaperData, ShaperInstance, TableView};
 use crate::ot::value::resolve_attachments;
 use crate::sfnt::FontRef;
 use crate::var::has_non_zero_coords;
 
-/// Default OpenType features enabled automatically during shaping unless overridden.
+/// Default horizontal OpenType features enabled automatically during shaping unless overridden.
+///
+/// Directional features (`ltra`/`ltrm` for LTR, `rtla`/`rtlm` for RTL) and automatic `U+2044`
+/// fraction features (`frac`/`numr`/`dnom`) are enabled alongside these defaults.
 pub const DEFAULT_FEATURES: &[Tag] = &[
     tags::CCMP,
     tags::LOCL,
@@ -27,6 +43,12 @@ pub const DEFAULT_FEATURES: &[Tag] = &[
     tags::MKMK,
     tags::RCLT,
     tags::RLIG,
+    tags::ABVM,
+    tags::BLWM,
+    tags::CURS,
+    tags::DIST,
+    TAG_RAND,
+    TAG_RVRN,
 ];
 
 /// Text run direction for OpenType shaping.
@@ -37,6 +59,21 @@ pub enum Direction {
     Ltr,
     /// Right-to-left visual order (applies Unicode bidi mirroring and reverses visual output).
     Rtl,
+}
+
+impl Direction {
+    /// Alias matching `harfrust::Direction::LeftToRight`.
+    #[allow(non_upper_case_globals)]
+    pub const LeftToRight: Self = Self::Ltr;
+    /// Alias matching `harfrust::Direction::RightToLeft`.
+    #[allow(non_upper_case_globals)]
+    pub const RightToLeft: Self = Self::Rtl;
+
+    /// Returns `true` when this direction is right-to-left.
+    #[inline]
+    pub const fn is_rtl(self) -> bool {
+        matches!(self, Self::Rtl)
+    }
 }
 
 /// Explicit OpenType feature toggle or alternate selector passed to [`ShapePlan::new`].
@@ -161,9 +198,21 @@ impl ShapeBuffer {
     pub fn capacity(&self) -> usize {
         self.output.capacity()
     }
+
+    #[inline]
+    pub(crate) fn reserve_internal(&mut self, capacity: usize) {
+        if self.glyphs.capacity() < capacity {
+            self.glyphs.reserve(capacity - self.glyphs.len());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn raw_slots(&self) -> &[GlyphInfo] {
+        &self.glyphs
+    }
 }
 
-/// Pre-compiled OpenType `GSUB`/`GPOS` lookup plan for a `(font, script, language, direction, features, coords)` tuple.
+/// Pre-compiled OpenType `GSUB`/`GPOS` and AAT `morx`/`kerx`/`trak` shaping plan.
 #[derive(Clone, Debug)]
 pub struct ShapePlan {
     script: Tag,
@@ -173,6 +222,14 @@ pub struct ShapePlan {
     has_thai_ot: bool,
     gsub_lookups: Vec<LookupEntry>,
     gpos_lookups: Vec<LookupEntry>,
+    global_features: Vec<FeatureSetting>,
+    ranged: RangedPlan,
+    aat_selectors: Vec<FeatureSelector>,
+    use_morx: bool,
+    use_kerx: bool,
+    use_trak: bool,
+    trak_default: bool,
+    kern_enabled: bool,
     use_legacy_kern: bool,
 }
 
@@ -187,9 +244,76 @@ impl ShapePlan {
         features: &[FeatureSetting],
         coords: &[F2Dot14],
     ) -> Result<Self, FontError> {
-        let is_rtl = direction == Direction::Rtl;
-        let gsub = font.gsub()?;
-        let gpos = font.gpos()?;
+        Self::compile(
+            font,
+            None,
+            script,
+            language.as_slice(),
+            direction,
+            features,
+            &[],
+            coords,
+            None,
+            None,
+        )
+    }
+
+    /// Compiles a shaping plan for a borrowed [`Shaper`], resolving BCP-47 `language` candidates,
+    /// ranged `features`, and pre-computed `FeatureVariations` indices.
+    // `Shaper`, `Language`, and `Feature` are re-exported from `lib.rs` in PR 5.
+    #[allow(private_interfaces)]
+    pub fn for_shaper(
+        shaper: &Shaper<'_>,
+        direction: Direction,
+        script: Option<Tag>,
+        language: Option<&Language>,
+        features: &[Feature],
+    ) -> Result<Self, FontError> {
+        let mut globals = Vec::new();
+        for f in features {
+            if f.is_global() {
+                try_reserve(&mut globals, 1)?;
+                globals.push(f.to_setting());
+            }
+        }
+        let lang_tags = language.map_or(LangTags::EMPTY, Language::to_opentype_tags);
+        let gsub_var = shaper
+            .instance()
+            .map(ShaperInstance::gsub_feature_variations_index);
+        let gpos_var = shaper
+            .instance()
+            .map(ShaperInstance::gpos_feature_variations_index);
+        Self::compile(
+            shaper.font(),
+            Some(shaper.data()),
+            script.unwrap_or(tags::DFLT),
+            lang_tags.as_slice(),
+            direction,
+            &globals,
+            features,
+            shaper.coords(),
+            gsub_var,
+            gpos_var,
+        )
+    }
+
+    fn compile(
+        font: &FontRef<'_>,
+        tables: Option<&ShaperData>,
+        script: Tag,
+        languages: &[Tag],
+        direction: Direction,
+        globals: &[FeatureSetting],
+        raw_features: &[Feature],
+        coords: &[F2Dot14],
+        gsub_var: Option<Option<u32>>,
+        gpos_var: Option<Option<u32>>,
+    ) -> Result<Self, FontError> {
+        let tv = TableView::new(font, tables);
+        let is_rtl = direction.is_rtl();
+        let gsub = tv.gsub()?;
+        let gpos = tv.gpos()?;
+        let has_gpos_table = tv.has_gpos();
         let script = resolve_script_tag(gsub.as_ref(), gpos.as_ref(), script);
         let mut complex = ComplexShaper::from_script(script);
         // Match HarfBuzz `ot/shaper/mod.rs`: fall back to the default shaper when USE's `GSUB`
@@ -201,28 +325,21 @@ impl ShapePlan {
         {
             complex = ComplexShaper::Default;
         }
+        let enable_auto_frac = !globals
+            .iter()
+            .any(|f| matches!(f.tag, TAG_FRAC | TAG_NUMR | TAG_DNOM));
+        let ranged = RangedPlan::build(raw_features, is_rtl, enable_auto_frac)?;
         let mut gsub_lookups = Vec::new();
         if let Some(gsub) = gsub {
             if complex == ComplexShaper::Default {
                 gsub.layout.collect_lookups(
-                    script,
-                    language,
-                    is_rtl,
-                    features,
-                    coords,
+                    script, languages, is_rtl, globals, &ranged, gsub_var, coords,
                     &mut gsub_lookups,
                 )?;
             } else {
                 collect_staged_lookups(
-                    &gsub.layout,
-                    complex,
-                    false,
-                    script,
-                    language,
-                    is_rtl,
-                    features,
-                    coords,
-                    &mut gsub_lookups,
+                    &gsub.layout, complex, false, script, languages, is_rtl, globals, &ranged,
+                    gsub_var, coords, &mut gsub_lookups,
                 )?;
             }
         }
@@ -230,24 +347,13 @@ impl ShapePlan {
         let has_gpos_kern = if let Some(gpos) = gpos {
             if complex == ComplexShaper::Default {
                 gpos.layout.collect_lookups(
-                    script,
-                    language,
-                    is_rtl,
-                    features,
-                    coords,
+                    script, languages, is_rtl, globals, &ranged, gpos_var, coords,
                     &mut gpos_lookups,
                 )?
             } else {
                 collect_staged_lookups(
-                    &gpos.layout,
-                    complex,
-                    true,
-                    script,
-                    language,
-                    is_rtl,
-                    features,
-                    coords,
-                    &mut gpos_lookups,
+                    &gpos.layout, complex, true, script, languages, is_rtl, globals, &ranged,
+                    gpos_var, coords, &mut gpos_lookups,
                 )?
             }
         } else {
@@ -262,13 +368,40 @@ impl ShapePlan {
                 gsub.as_ref(),
                 gpos.as_ref(),
                 script,
-                language,
-                features,
+                languages.first().copied(),
+                globals,
                 coords,
             );
-        let kern_enabled = resolve_feature_value(tags::KERN, false, is_rtl, features) != 0;
-        let use_legacy_kern =
-            kern_enabled && !has_gpos_kern && font.table_record(tags::KERN).is_some();
+        let kern_enabled = resolve_feature_value(tags::KERN, false, is_rtl, globals) != 0;
+        let use_morx = tv.has_morx() && gsub_lookups.is_empty();
+        let use_kerx = !has_gpos_table && tv.has_kerx();
+        let use_legacy_kern = (kern_enabled || ranged.is_ranged_tag(tags::KERN))
+            && !has_gpos_kern
+            && !use_kerx
+            && tv.has_kern();
+        let trak_default = globals
+            .iter()
+            .rev()
+            .find(|s| s.tag == TAG_TRAK)
+            .is_none_or(|s| s.value != 0);
+        let use_trak = tv.has_trak() && (trak_default || ranged.is_ranged_tag(TAG_TRAK));
+        let mut aat_selectors = Vec::new();
+        if use_morx {
+            let feat = tv.feat();
+            if !raw_features.is_empty() {
+                collect_aat_selectors(raw_features, feat.as_ref(), &mut aat_selectors)?;
+            } else if !globals.is_empty() {
+                let mut conv = Vec::new();
+                try_reserve(&mut conv, globals.len())?;
+                for &g in globals {
+                    conv.push(Feature::from(g));
+                }
+                collect_aat_selectors(&conv, feat.as_ref(), &mut aat_selectors)?;
+            }
+        }
+        let mut global_features = Vec::new();
+        try_reserve(&mut global_features, globals.len())?;
+        global_features.extend_from_slice(globals);
         Ok(Self {
             script,
             direction,
@@ -277,8 +410,39 @@ impl ShapePlan {
             has_thai_ot,
             gsub_lookups,
             gpos_lookups,
+            global_features,
+            ranged,
+            aat_selectors,
+            use_morx,
+            use_kerx,
+            use_trak,
+            trak_default,
+            kern_enabled,
             use_legacy_kern,
         })
+    }
+
+    #[inline]
+    pub(crate) fn matches_features(&self, features: &[Feature]) -> bool {
+        self.ranged.covers_ranged(features) && globals_match(&self.global_features, features)
+    }
+
+    /// Returns `true` when this plan executes an AAT `morx` table.
+    #[inline]
+    pub const fn has_morx(&self) -> bool {
+        self.use_morx
+    }
+
+    /// Returns `true` when this plan executes an AAT `kerx` table.
+    #[inline]
+    pub const fn has_kerx(&self) -> bool {
+        self.use_kerx
+    }
+
+    /// Returns `true` when this plan has an enabled AAT `trak` table.
+    #[inline]
+    pub const fn has_trak(&self) -> bool {
+        self.use_trak
     }
 
     /// Returns the OpenType script tag configured on this plan.
@@ -336,57 +500,95 @@ impl ShapePlan {
             return Ok(());
         }
         let cmap = font.cmap()?;
-        let hmtx = font.hmtx()?;
-        let gdef = font.gdef()?;
-        let varied = has_non_zero_coords(coords);
-        let hvar = if varied { font.hvar()? } else { None };
-        let ivs = if varied {
-            gdef.as_ref().and_then(|g| g.item_var_store())
-        } else {
-            None
-        };
-        let is_rtl = self.direction == Direction::Rtl;
-
-        // Preserve Mongolian FVS (`U+180B..=U+180D`, `U+180F`) for USE so joining masks and
-        // contextual GSUB rules see them (matching HarfBuzz `is_variation_selector`).
-        let keep_mongolian_vs = self.complex == ComplexShaper::Use;
-        let mut iter = text.char_indices().peekable();
-        while let Some((byte_idx, ch)) = iter.next() {
-            if is_variation_selector(ch, keep_mongolian_vs) {
-                continue;
-            }
-            // Match HarfBuzz `rotate_chars`: skip `rtlm` on glyphs already mirrored via cmap.
-            let (mapped_ch, allow_rtlm) = if is_rtl {
-                match rune_unicode::bidi_mirroring_glyph(ch)
-                    .mirroring_glyph
-                    .filter(|&m| cmap.map(m).is_some())
-                {
-                    Some(m) => (m, false),
-                    None => (ch, true),
-                }
-            } else {
-                (ch, false)
-            };
-            let mut gid = cmap.map(mapped_ch).unwrap_or(GlyphId::NOTDEF);
-            if let Some(&(_, next_ch)) = iter.peek()
-                && is_variation_selector(next_ch, keep_mongolian_vs)
-            {
-                if let Some(VariationGlyph::Found(vg)) = cmap.map_variant(mapped_ch, next_ch) {
-                    gid = vg;
-                }
-                let _ = iter.next();
-            }
-            try_reserve(&mut buf.glyphs, 1)?;
-            buf.glyphs.push(GlyphInfo {
-                gid,
-                cluster: byte_idx as u32,
-                codepoint: mapped_ch,
-                allow_rtlm,
-                ..GlyphInfo::default()
+        populate_glyphs(
+            text.char_indices().map(|(i, c)| (i as u32, c)),
+            &cmap,
+            self.direction.is_rtl(),
+            self.complex == ComplexShaper::Use,
+            &mut buf.glyphs,
+        )?;
+        self.shape_slots(
+            TableView::new(font, None), &cmap, coords, BufferClusterLevel::MonotoneCharacters, &[],
+            &[], &[], None, buf,
+        )?;
+        try_reserve(&mut buf.output, buf.glyphs.len())?;
+        try_reserve(&mut buf.masks, buf.glyphs.len())?;
+        for g in &buf.glyphs {
+            buf.output.push(ShapedGlyph {
+                gid: g.gid,
+                cluster: g.cluster,
+                x_advance: g.x_advance * scale,
+                y_advance: g.y_advance * scale,
+                x_offset: g.x_offset * scale,
+                y_offset: g.y_offset * scale,
             });
+            buf.masks.push(g.mask);
         }
+        Ok(())
+    }
 
-        compose_missing_marks(&cmap, &mut buf.glyphs);
+    pub(crate) fn shape_unicode_into(
+        &self,
+        font: &FontRef<'_>,
+        tables: Option<&ShaperData>,
+        coords: &[F2Dot14],
+        chars: &[(char, u32)],
+        cluster_level: BufferClusterLevel,
+        pre_context: &[u32],
+        post_context: &[u32],
+        features: &[Feature],
+        point_size: Option<f32>,
+        buf: &mut ShapeBuffer,
+    ) -> Result<(), FontError> {
+        buf.clear();
+        let tv = TableView::new(font, tables);
+        let cmap = tv.cmap()?;
+        populate_glyphs(
+            chars.iter().map(|&(c, cl)| (cl, c)),
+            &cmap,
+            self.direction.is_rtl(),
+            self.complex == ComplexShaper::Use,
+            &mut buf.glyphs,
+        )?;
+        self.shape_slots(
+            tv, &cmap, coords, cluster_level, pre_context, post_context, features, point_size, buf,
+        )
+    }
+
+    fn shape_slots(
+        &self,
+        tv: TableView<'_>,
+        cmap: &Cmap<'_>,
+        coords: &[F2Dot14],
+        cluster_level: BufferClusterLevel,
+        pre_context: &[u32],
+        post_context: &[u32],
+        features: &[Feature],
+        point_size: Option<f32>,
+        buf: &mut ShapeBuffer,
+    ) -> Result<(), FontError> {
+        let is_rtl = self.direction.is_rtl();
+        let hmtx = tv.hmtx()?;
+        let gdef = tv.gdef()?;
+        let varied = has_non_zero_coords(coords);
+        let hvar = if varied { tv.hvar()? } else { None };
+        let ivs = varied.then(|| gdef.as_ref().and_then(Gdef::item_var_store)).flatten();
+        let input_monotone = cluster_level.is_monotone() && is_non_decreasing_clusters(&buf.glyphs);
+        if cluster_level == BufferClusterLevel::MonotoneGraphemes {
+            merge_grapheme_clusters(&mut buf.glyphs, &mut buf.attach_stack)?;
+        }
+        compose_missing_marks(cmap, &mut buf.glyphs);
+        let has_fraction = self.ranged.apply_masks(&mut buf.glyphs, features, is_rtl);
+
+        let decoded_ctx = DecodedContext::decode(pre_context, post_context, cmap, is_rtl);
+        let outer = OuterContext {
+            pre: &decoded_ctx.pre_gids[..decoded_ctx.pre_len],
+            post: &decoded_ctx.post_gids[..decoded_ctx.post_len],
+        };
+        let outer_chars = (
+            &decoded_ctx.pre_chars[..decoded_ctx.pre_len],
+            &decoded_ctx.post_chars[..decoded_ctx.post_len],
+        );
 
         let input_len = buf.glyphs.len();
         let max_len = input_len
@@ -396,53 +598,42 @@ impl ShapePlan {
             .saturating_mul(1024)
             .saturating_add(MAX_LOOKUP_OPS);
 
-        complex::preprocess(
-            self.complex,
-            self.script,
-            &cmap,
-            &mut buf.glyphs,
-            &mut buf.complex_scratch,
-            self.has_rphf,
-            self.has_thai_ot,
-            max_len,
-        )?;
-        let gsub = if self.gsub_lookups.is_empty() {
-            None
+        if self.use_morx {
+            if let Some(morx) = tv.morx() {
+                let feat = has_ranged_aat_feature(features).then(|| tv.feat()).flatten();
+                let mut aat_budget = step_budget(input_len);
+                morx.apply(
+                    is_rtl, &self.aat_selectors, features, feat.as_ref(), &mut buf.glyphs,
+                    max_len, &mut aat_budget,
+                )?;
+            }
         } else {
-            font.gsub()?
-        };
-        complex::run_gsub(
-            self.complex,
-            self.script,
-            &cmap,
-            gsub,
-            &self.gsub_lookups,
-            gdef.as_ref(),
-            &mut buf.glyphs,
-            &mut buf.complex_scratch,
-            &mut buf.next_lig_id,
-            &mut buf.gsub_edits,
-            self.has_rphf,
-            max_len,
-            &mut budget,
-        )?;
+            complex::preprocess(
+                self.complex, self.script, cmap, outer_chars, &mut buf.glyphs,
+                &mut buf.complex_scratch, self.has_rphf, self.has_thai_ot, max_len,
+            )?;
+            let gsub = if self.gsub_lookups.is_empty() { None } else { tv.gsub()? };
+            complex::run_gsub(
+                self.complex, self.script, cmap, gsub, &self.gsub_lookups, gdef.as_ref(), outer,
+                has_fraction, &mut buf.glyphs, &mut buf.complex_scratch, &mut buf.next_lig_id,
+                &mut buf.gsub_edits, self.has_rphf, max_len, &mut budget,
+            )?;
+        }
 
         // Hide unmapped default-ignorables (.notdef) after GSUB so shaping saw them without boxes.
         buf.glyphs
             .retain(|g| !(is_default_ignorable(g.codepoint) && g.gid == GlyphId::NOTDEF));
+        if input_monotone {
+            enforce_monotone_clusters(&mut buf.glyphs);
+        }
 
         for g in &mut buf.glyphs {
-            let base = hmtx.advance(g.gid).unwrap_or(0) as f32;
-            let delta = hvar.map_or(0.0, |h| h.advance_delta(g.gid, coords));
-            g.x_advance = base + delta;
+            let base = hmtx.advance(g.gid).unwrap_or(0) as i32;
+            let delta = hvar.map_or(0, |h| round_f32_to_i32(h.advance_delta(g.gid, coords)));
+            g.x_advance = base.saturating_add(delta) as f32;
         }
-        if varied
-            && hvar.is_none()
-            && font.table_record(tags::GVAR).is_some()
-            && font.table_record(tags::GLYF).is_some()
-            && font.table_record(tags::LOCA).is_some()
-        {
-            apply_gvar_glyph_advances(font, &mut buf.glyphs, coords, &mut buf.glyf_scratch)?;
+        if varied && hvar.is_none() && tv.has_gvar_outlines() {
+            apply_gvar_glyph_advances(&tv.font, &mut buf.glyphs, coords, &mut buf.glyf_scratch)?;
         }
         for g in &mut buf.glyphs {
             if is_default_ignorable(g.codepoint)
@@ -456,12 +647,12 @@ impl ShapePlan {
             }
         }
 
-        // Match HarfBuzz `ZeroWidthMarks::ByGdefEarly` for USE (`use_.rs`, `shape.rs`): zero
-        // GDEF-classified mark advances (class 3) before GPOS positioning.
+        let has_gpos_table = tv.has_gpos();
+        // Match HarfBuzz `ZeroWidthMarks::ByGdefEarly` for USE (`use_.rs`, `shape.rs`).
         if self.complex == ComplexShaper::Use
             && let Some(gd) = gdef.as_ref()
         {
-            let adjust_offsets = font.table_record(tags::GPOS).is_none() && !is_rtl;
+            let adjust_offsets = !has_gpos_table && !is_rtl;
             for g in &mut buf.glyphs {
                 if gd.is_mark(g.gid) {
                     if adjust_offsets {
@@ -480,7 +671,7 @@ impl ShapePlan {
             .saturating_mul(1024)
             .saturating_add(MAX_LOOKUP_OPS);
         if !self.gpos_lookups.is_empty() {
-            if let Some(gpos) = font.gpos()? {
+            if let Some(gpos) = tv.gpos()? {
                 buf.prev_non_mark.clear();
                 try_reserve(&mut buf.prev_non_mark, buf.glyphs.len())?;
                 let mut last_non_mark = u32::MAX;
@@ -498,28 +689,55 @@ impl ShapePlan {
                         break;
                     }
                     gpos.apply_lookup(
-                        entry.index,
-                        entry.mask,
-                        self.direction,
-                        gdef.as_ref(),
-                        ivs,
-                        coords,
-                        &buf.prev_non_mark,
-                        &mut buf.glyphs,
-                        &mut buf.attach_stack,
-                        &mut gpos_budget,
+                        entry.index, entry.mask, entry.feat_mask, self.direction, gdef.as_ref(),
+                        outer, ivs, coords, &buf.prev_non_mark, &mut buf.glyphs,
+                        &mut buf.attach_stack, &mut gpos_budget,
                     );
                 }
             }
+        } else if self.use_kerx
+            && buf.glyphs.len() >= 2
+            && let Some(kerx) = tv.kerx()
+        {
+            let ankr = tv.ankr();
+            let mut aat_budget = step_budget(buf.glyphs.len());
+            kerx.apply(
+                &tv.font, ankr.as_ref(), coords, is_rtl,
+                |cl| is_kern_enabled_at(self.kern_enabled, features, cl as usize),
+                &mut buf.glyphs, &mut buf.glyf_scratch, &mut aat_budget,
+            );
         }
 
-        if self.use_legacy_kern && buf.glyphs.len() >= 2 {
-            if let Some(kern) = font.kern()? {
-                for i in 0..buf.glyphs.len() - 1 {
-                    let delta = kern.pair_value(buf.glyphs[i].gid, buf.glyphs[i + 1].gid);
-                    buf.glyphs[i].x_advance += delta as f32;
+        if self.use_legacy_kern
+            && buf.glyphs.len() >= 2
+            && let Some(kern) = tv.kern()?
+        {
+            for i in 0..buf.glyphs.len() - 1 {
+                if !is_kern_enabled_at(self.kern_enabled, features, buf.glyphs[i].cluster as usize)
+                    || !is_kern_enabled_at(
+                        self.kern_enabled, features, buf.glyphs[i + 1].cluster as usize,
+                    )
+                {
+                    continue;
                 }
+                let delta = kern.pair_value(buf.glyphs[i].gid, buf.glyphs[i + 1].gid);
+                buf.glyphs[i].x_advance += delta as f32;
             }
+        }
+
+        if gdef.is_none() && !has_gpos_table {
+            position_marks_fallback(
+                &tv.font, coords, is_rtl, &mut buf.glyphs, &mut buf.glyf_scratch,
+            );
+        }
+
+        if let Some(pt) = point_size
+            && self.use_trak
+            && let Some(trak) = tv.trak()
+        {
+            trak.apply_horizontal(
+                pt, |cl| is_trak_enabled_at(self.trak_default, features, cl), &mut buf.glyphs,
+            );
         }
 
         if is_rtl {
@@ -534,29 +752,6 @@ impl ShapePlan {
             is_rtl,
             &mut buf.adv_prefix,
             &mut buf.attach_stack,
-        )?;
-
-        try_reserve(&mut buf.output, buf.glyphs.len())?;
-        try_reserve(&mut buf.masks, buf.glyphs.len())?;
-        for g in &buf.glyphs {
-            buf.output.push(ShapedGlyph {
-                gid: g.gid,
-                cluster: g.cluster,
-                x_advance: g.x_advance * scale,
-                y_advance: g.y_advance * scale,
-                x_offset: g.x_offset * scale,
-                y_offset: g.y_offset * scale,
-            });
-            buf.masks.push(g.mask);
-        }
-        Ok(())
+        )
     }
-}
-
-#[inline]
-const fn is_variation_selector(ch: char, keep_mongolian: bool) -> bool {
-    let cp = ch as u32;
-    (cp >= 0xFE00 && cp <= 0xFE0F)
-        || (cp >= 0xE0100 && cp <= 0xE01EF)
-        || (!keep_mongolian && ((cp >= 0x180B && cp <= 0x180D) || cp == 0x180F))
 }

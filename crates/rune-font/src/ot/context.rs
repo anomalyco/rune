@@ -1,28 +1,34 @@
 use crate::be::{GlyphId, slice_at, tail_at, u16_at};
 use crate::ot::gdef::Gdef;
-use crate::ot::layout::{
-    GlyphInfo, LookupHeader, class_def, coverage_index, next_glyph, prev_glyph,
-};
+use crate::ot::layout::{GlyphInfo, LookupHeader, class_def, coverage_index, next_glyph};
 
 /// Maximum number of matched input glyphs tracked for a single contextual rule (matches HarfBuzz).
 pub(crate) const MAX_CONTEXT_LENGTH: usize = 64;
+
+/// Read-only glyphs immediately before and after the active shaping buffer (in logical order).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OuterContext<'a> {
+    pub pre: &'a [GlyphId],
+    pub post: &'a [GlyphId],
+}
+
+impl OuterContext<'_> {
+    pub const EMPTY: Self = Self { pre: &[], post: &[] };
+}
 
 /// Per-glyph filter applied to the matched input sequence of contextual lookups.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ContextFilter {
     pub mask: u32,
+    pub feat_mask: u64,
     pub syllable: u8,
 }
 
 impl ContextFilter {
-    pub const NONE: Self = Self {
-        mask: 0,
-        syllable: 0,
-    };
-
     #[inline]
     pub const fn matches(self, g: GlyphInfo) -> bool {
         (self.mask == 0 || (g.mask & self.mask) != 0)
+            && (self.feat_mask == 0 || (g.feat_mask & self.feat_mask) != 0)
             && (self.syllable == 0 || g.syllable == self.syllable)
     }
 }
@@ -123,6 +129,7 @@ impl ContextMatch<'_> {
 #[derive(Clone, Copy)]
 struct MatchCtx<'a, 'b> {
     glyphs: &'a [GlyphInfo],
+    outer: OuterContext<'a>,
     limit: usize,
     filter: ContextFilter,
     gdef: Option<&'a Gdef<'b>>,
@@ -204,6 +211,7 @@ pub(crate) fn match_context_budgeted<'a>(
     }
     let ctx = MatchCtx {
         glyphs,
+        outer: OuterContext::EMPTY,
         limit,
         filter,
         gdef,
@@ -239,17 +247,8 @@ pub(crate) fn match_context_budgeted<'a>(
             let records = slice_at(sub, 6 + glyph_count * 2, rec_count.checked_mul(4)?)?;
             let mut positions = [0u32; MAX_CONTEXT_LENGTH];
             let last = match_cov_forward(
-                sub,
-                cov_offs,
-                glyph_count,
-                true,
-                glyphs,
-                pos,
-                limit,
-                filter,
-                gdef,
-                header,
-                Some(&mut positions[..glyph_count]),
+                sub, cov_offs, glyphs, pos, limit, filter, gdef, header,
+                &mut positions[..glyph_count],
             )?;
             Some(ContextMatch {
                 records,
@@ -267,6 +266,7 @@ pub(crate) fn match_context_budgeted<'a>(
 pub(crate) fn match_chain_context<'a>(
     sub: &'a [u8],
     glyphs: &[GlyphInfo],
+    outer: OuterContext<'_>,
     pos: usize,
     limit: usize,
     filter: ContextFilter,
@@ -274,7 +274,7 @@ pub(crate) fn match_chain_context<'a>(
     header: &LookupHeader<'_>,
 ) -> Option<ContextMatch<'a>> {
     let mut local = 4096usize;
-    match_chain_context_budgeted(sub, glyphs, pos, limit, filter, gdef, header, &mut local)
+    match_chain_context_budgeted(sub, glyphs, outer, pos, limit, filter, gdef, header, &mut local)
 }
 
 /// Matches a `ChainedSequenceContext` subtable at `pos`, charging rule evaluations against
@@ -282,6 +282,7 @@ pub(crate) fn match_chain_context<'a>(
 pub(crate) fn match_chain_context_budgeted<'a>(
     sub: &'a [u8],
     glyphs: &[GlyphInfo],
+    outer: OuterContext<'_>,
     pos: usize,
     limit: usize,
     filter: ContextFilter,
@@ -299,6 +300,7 @@ pub(crate) fn match_chain_context_budgeted<'a>(
     }
     let ctx = MatchCtx {
         glyphs,
+        outer,
         limit,
         filter,
         gdef,
@@ -356,34 +358,14 @@ pub(crate) fn match_chain_context_budgeted<'a>(
 
             let mut positions = [0u32; MAX_CONTEXT_LENGTH];
             let last = match_cov_forward(
-                sub,
-                in_offs,
-                in_count,
-                true,
-                glyphs,
-                pos,
-                limit,
-                filter,
-                gdef,
-                header,
-                Some(&mut positions[..in_count]),
+                sub, in_offs, glyphs, pos, limit, filter, gdef, header, &mut positions[..in_count],
             )?;
-            if !match_cov_backward(sub, back_offs, back_count, glyphs, pos, gdef, header) {
+            if !match_cov_backward(sub, back_offs, back_count, glyphs, outer, pos, gdef, header) {
                 return None;
             }
-            match_cov_forward(
-                sub,
-                look_offs,
-                look_count,
-                false,
-                glyphs,
-                last,
-                glyphs.len(),
-                ContextFilter::NONE,
-                gdef,
-                header,
-                None,
-            )?;
+            if !match_cov_lookahead(sub, look_offs, look_count, glyphs, outer, last, gdef, header) {
+                return None;
+            }
             Some(ContextMatch {
                 records,
                 count: rec_count,
@@ -465,11 +447,6 @@ fn match_chain_rule_set<'a>(
     let (back_m, in_m, look_m) = matchers;
     let rule_count = u16_at(set, 0)? as usize;
     let max_rules = set.len().saturating_sub(2) / 2;
-    let look_ctx = MatchCtx {
-        limit: ctx.glyphs.len(),
-        filter: ContextFilter::NONE,
-        ..ctx
-    };
     let mut positions = [0u32; MAX_CONTEXT_LENGTH];
     positions[0] = pos as u32;
     for i in 0..rule_count.min(max_rules) {
@@ -539,7 +516,7 @@ fn match_chain_rule_set<'a>(
         if !match_vals_backward(back_seq, back_count, back_m, ctx, pos) {
             continue;
         }
-        if match_vals_forward(look_seq, look_count, look_m, look_ctx, last, None).is_none() {
+        if !match_vals_lookahead(look_seq, look_count, look_m, ctx, last) {
             continue;
         }
         return Some(ContextMatch {
@@ -579,49 +556,70 @@ fn match_vals_backward(
     count: usize,
     matcher: RuleMatcher<'_>,
     ctx: MatchCtx<'_, '_>,
-    mut cur: usize,
+    pos: usize,
 ) -> bool {
+    let mut cur = BackCursor::Buf(pos);
     for i in 0..count {
-        let Some(prev) = prev_glyph(ctx.glyphs, cur, ctx.gdef, ctx.header) else {
+        let Some((next, gid)) = prev_gid(ctx.glyphs, ctx.outer.pre, cur, ctx.gdef, ctx.header) else {
             return false;
         };
         let Some(expected) = u16_at(seq, i * 2) else {
             return false;
         };
-        if !matcher.matches(ctx.glyphs[prev].gid, expected) {
+        if !matcher.matches(gid, expected) {
             return false;
         }
-        cur = prev;
+        cur = next;
     }
     true
 }
 
-pub(crate) fn match_cov_forward(
+fn match_vals_lookahead(
+    seq: &[u8],
+    count: usize,
+    matcher: RuleMatcher<'_>,
+    ctx: MatchCtx<'_, '_>,
+    last: usize,
+) -> bool {
+    let mut cur = FwdCursor::Buf(last);
+    for i in 0..count {
+        let Some((next, gid)) =
+            next_lookahead_gid(ctx.glyphs, ctx.outer.post, cur, ctx.gdef, ctx.header)
+        else {
+            return false;
+        };
+        let Some(expected) = u16_at(seq, i * 2) else {
+            return false;
+        };
+        if !matcher.matches(gid, expected) {
+            return false;
+        }
+        cur = next;
+    }
+    true
+}
+
+fn match_cov_forward(
     parent: &[u8],
     cov_offs: &[u8],
-    count: usize,
-    include_first: bool,
     glyphs: &[GlyphInfo],
     start: usize,
     limit: usize,
     filter: ContextFilter,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
-    mut out_pos: Option<&mut [u32]>,
+    out_pos: &mut [u32],
 ) -> Option<usize> {
     let mut cur = start;
-    for i in 0..count {
-        if i > 0 || !include_first {
+    for (i, slot) in out_pos.iter_mut().enumerate() {
+        if i > 0 {
             cur = next_glyph(glyphs, cur, limit, gdef, header)?;
         }
         if !filter.matches(glyphs[cur]) {
             return None;
         }
-        let cov = cov_at(parent, cov_offs, i)?;
-        coverage_index(cov, glyphs[cur].gid)?;
-        if let Some(slot) = out_pos.as_deref_mut().and_then(|s| s.get_mut(i)) {
-            *slot = u32::try_from(cur).ok()?;
-        }
+        coverage_index(cov_at(parent, cov_offs, i)?, glyphs[cur].gid)?;
+        *slot = u32::try_from(cur).ok()?;
     }
     Some(cur)
 }
@@ -631,23 +629,121 @@ pub(crate) fn match_cov_backward(
     cov_offs: &[u8],
     count: usize,
     glyphs: &[GlyphInfo],
-    mut cur: usize,
+    outer: OuterContext<'_>,
+    pos: usize,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> bool {
+    let mut cur = BackCursor::Buf(pos);
     for i in 0..count {
-        let Some(prev) = prev_glyph(glyphs, cur, gdef, header) else {
+        let Some((next, gid)) = prev_gid(glyphs, outer.pre, cur, gdef, header) else {
             return false;
         };
         let Some(cov) = cov_at(parent, cov_offs, i) else {
             return false;
         };
-        if coverage_index(cov, glyphs[prev].gid).is_none() {
+        if coverage_index(cov, gid).is_none() {
             return false;
         }
-        cur = prev;
+        cur = next;
     }
     true
+}
+
+pub(crate) fn match_cov_lookahead(
+    parent: &[u8],
+    cov_offs: &[u8],
+    count: usize,
+    glyphs: &[GlyphInfo],
+    outer: OuterContext<'_>,
+    last: usize,
+    gdef: Option<&Gdef<'_>>,
+    header: &LookupHeader<'_>,
+) -> bool {
+    let mut cur = FwdCursor::Buf(last);
+    for i in 0..count {
+        let Some((next, gid)) = next_lookahead_gid(glyphs, outer.post, cur, gdef, header) else {
+            return false;
+        };
+        let Some(cov) = cov_at(parent, cov_offs, i) else {
+            return false;
+        };
+        if coverage_index(cov, gid).is_none() {
+            return false;
+        }
+        cur = next;
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+enum BackCursor {
+    Buf(usize),
+    Pre(usize),
+}
+
+fn prev_gid(
+    glyphs: &[GlyphInfo],
+    pre: &[GlyphId],
+    cursor: BackCursor,
+    gdef: Option<&Gdef<'_>>,
+    header: &LookupHeader<'_>,
+) -> Option<(BackCursor, GlyphId)> {
+    let mut j = match cursor {
+        BackCursor::Buf(mut i) => {
+            while i > 0 {
+                i -= 1;
+                if !header.should_skip(gdef, glyphs[i].gid) {
+                    return Some((BackCursor::Buf(i), glyphs[i].gid));
+                }
+            }
+            pre.len()
+        }
+        BackCursor::Pre(j) => j,
+    };
+    while j > 0 {
+        j -= 1;
+        if !header.should_skip(gdef, pre[j]) {
+            return Some((BackCursor::Pre(j), pre[j]));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum FwdCursor {
+    Buf(usize),
+    Post(usize),
+}
+
+fn next_lookahead_gid(
+    glyphs: &[GlyphInfo],
+    post: &[GlyphId],
+    cursor: FwdCursor,
+    gdef: Option<&Gdef<'_>>,
+    header: &LookupHeader<'_>,
+) -> Option<(FwdCursor, GlyphId)> {
+    let mut j = match cursor {
+        FwdCursor::Buf(mut i) => {
+            i = i.checked_add(1)?;
+            while i < glyphs.len() {
+                if !header.should_skip(gdef, glyphs[i].gid) {
+                    return Some((FwdCursor::Buf(i), glyphs[i].gid));
+                }
+                i += 1;
+            }
+            0
+        }
+        FwdCursor::Post(j) => j,
+    };
+    while j < post.len() {
+        let cur = j;
+        j += 1;
+        if !header.should_skip(gdef, post[cur]) {
+            return Some((FwdCursor::Post(j), post[cur]));
+        }
+    }
+    None
 }
 
 #[inline]

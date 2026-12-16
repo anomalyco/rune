@@ -131,6 +131,10 @@ pub(crate) fn compose_missing_marks(cmap: &Cmap<'_>, glyphs: &mut Vec<GlyphInfo>
         {
             glyphs[si].codepoint = composed;
             glyphs[si].gid = composed_gid;
+            let min_c = glyphs[si].cluster.min(g.cluster);
+            for slot in &mut glyphs[si..write] {
+                slot.cluster = slot.cluster.min(min_c);
+            }
             continue;
         }
         if ccc == 0 {

@@ -6,6 +6,7 @@ use crate::be::{
     u16_at, u32_at,
 };
 use crate::error::FontError;
+use crate::ot::features::{RangedPlan, TAG_LTRA, TAG_LTRM};
 use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::normalize::legacy_script_tag;
 use crate::ot::shape::{DEFAULT_FEATURES, FeatureSetting};
@@ -35,6 +36,7 @@ pub(crate) struct GlyphInfo {
     pub cluster: u32,
     pub codepoint: char,
     pub mask: u32,
+    pub feat_mask: u64,
     pub x_advance: f32,
     pub y_advance: f32,
     pub x_offset: f32,
@@ -58,6 +60,7 @@ pub(crate) struct LookupEntry {
     pub value: u32,
     pub only_rtlm: bool,
     pub mask: u32,
+    pub feat_mask: u64,
     pub stage: u8,
 }
 
@@ -142,29 +145,30 @@ impl<'a> LayoutTable<'a> {
     /// Finds the preferred `LangSys` table for `(script, language)`, trying any legacy Indic/Myanmar
     /// v1 tag before falling back to `DFLT` / default.
     pub fn find_lang_sys(&self, script: Tag, language: Option<Tag>) -> Option<&'a [u8]> {
+        self.find_lang_sys_any(script, language.as_slice())
+    }
+
+    pub fn find_lang_sys_any(&self, script: Tag, languages: &[Tag]) -> Option<&'a [u8]> {
         let script_table = find_tagged_record(self.script_list, script)
             .or_else(|| {
                 legacy_script_tag(script).and_then(|v1| find_tagged_record(self.script_list, v1))
             })
             .or_else(|| find_tagged_record(self.script_list, tags::DFLT))?;
-        if let Some(lang) = language {
-            let lang_count = u16_at(script_table, 2)? as usize;
+        let lang_count = u16_at(script_table, 2)? as usize;
+        for &lang in languages {
             let needle = lang.to_u32();
             for i in 0..lang_count {
                 let base = 4 + i * 6;
-                if u32_at(script_table, base) == Some(needle) {
-                    let off = u16_at(script_table, base + 4)? as usize;
-                    if let Some(ls) = tail_at(script_table, off) {
-                        return Some(ls);
-                    }
+                if u32_at(script_table, base) == Some(needle)
+                    && let Some(off) = u16_at(script_table, base + 4)
+                    && let Some(ls) = tail_at(script_table, off as usize)
+                {
+                    return Some(ls);
                 }
             }
         }
         let dflt_off = u16_at(script_table, 0)? as usize;
-        if dflt_off == 0 {
-            return None;
-        }
-        tail_at(script_table, dflt_off)
+        (dflt_off != 0).then(|| tail_at(script_table, dflt_off)).flatten()
     }
 
     /// Collects sorted, deduplicated active lookups for `(script, language, features, coords)`.
@@ -173,14 +177,16 @@ impl<'a> LayoutTable<'a> {
     pub fn collect_lookups(
         &self,
         script: Tag,
-        language: Option<Tag>,
+        languages: &[Tag],
         is_rtl: bool,
         features: &[FeatureSetting],
+        ranged: &RangedPlan,
+        var_index: Option<Option<u32>>,
         coords: &[F2Dot14],
         out: &mut Vec<LookupEntry>,
     ) -> Result<bool, FontError> {
         out.clear();
-        let Some(lang_sys) = self.find_lang_sys(script, language) else {
+        let Some(lang_sys) = self.find_lang_sys_any(script, languages) else {
             return Ok(false);
         };
         let Some(feature_count) = u16_at(self.feature_list, 0).map(|c| c as usize) else {
@@ -211,7 +217,7 @@ impl<'a> LayoutTable<'a> {
             true
         };
 
-        let subst_table = self.matching_feature_subst(coords);
+        let subst_table = self.resolve_feature_subst(var_index, coords);
         let subst_records = match subst_table {
             Some(st) => build_feature_subst_index(st)?,
             None => Vec::new(),
@@ -228,6 +234,7 @@ impl<'a> LayoutTable<'a> {
                 true,
                 is_rtl,
                 features,
+                ranged,
                 subst,
                 &mut remaining_links,
                 &mut next_dedup,
@@ -248,6 +255,7 @@ impl<'a> LayoutTable<'a> {
                     false,
                     is_rtl,
                     features,
+                    ranged,
                     subst,
                     &mut remaining_links,
                     &mut next_dedup,
@@ -266,64 +274,61 @@ impl<'a> LayoutTable<'a> {
         required: bool,
         is_rtl: bool,
         features: &[FeatureSetting],
+        ranged: &RangedPlan,
         subst: Option<(&'a [u8], &[(u16, u16, u32)])>,
         remaining_links: &mut usize,
         next_dedup: &mut usize,
         out: &mut Vec<LookupEntry>,
     ) -> Result<bool, FontError> {
-        if *remaining_links == 0 {
-            return Ok(false);
-        }
         let Some(count) = u16_at(self.feature_list, 0) else {
             return Ok(false);
         };
-        if feature_idx >= count {
+        if *remaining_links == 0 || feature_idx >= count {
             return Ok(false);
         }
-        let base = 2 + feature_idx as usize * 6;
-        let Some(raw_tag) = u32_at(self.feature_list, base) else {
+        let Some(raw_tag) = u32_at(self.feature_list, 2 + feature_idx as usize * 6) else {
             return Ok(false);
         };
         let tag = Tag::from_u32(raw_tag);
-        let value = resolve_feature_value(tag, required, is_rtl, features);
-        if value == 0 {
-            return Ok(false);
-        }
-        let Some(feat) = subst
-            .and_then(|(st, records)| lookup_indexed_feature_subst(st, records, feature_idx))
-            .or_else(|| self.feature_table(feature_idx, None))
-        else {
-            return Ok(false);
-        };
-        let lc = u16_at(feat, 2).unwrap_or(0) as usize;
-        let take = lc.min(feat.len().saturating_sub(4) / 2);
+        let mut feat_cache: Option<Option<&'a [u8]>> = None;
         let mut added_any = false;
-        let mut i = 0usize;
-        while i < take && *remaining_links > 0 {
-            let chunk = (take - i).min(*remaining_links).min(1024);
-            try_reserve(out, chunk)?;
-            let end = i + chunk;
-            while i < end && *remaining_links > 0 {
-                *remaining_links -= 1;
-                if let Some(li) = u16_at(feat, 4 + i * 2)
-                    && li < self.lookup_count
-                {
-                    out.push(LookupEntry {
-                        index: li,
-                        value,
-                        only_rtlm: tag == tags::RTLM,
-                        mask: 0,
-                        stage: 0,
-                    });
-                    added_any = true;
-                    if out.len() >= *next_dedup {
-                        dedup_lookups(out);
-                        *next_dedup = out.len().saturating_mul(2).max(4096);
+        ranged.for_each_mode(tag, required, is_rtl, features, |value, feat_mask| {
+            let feat = *feat_cache.get_or_insert_with(|| {
+                subst
+                    .and_then(|(st, records)| lookup_indexed_feature_subst(st, records, feature_idx))
+                    .or_else(|| self.feature_table(feature_idx, None))
+            });
+            let Some(feat) = feat else { return Ok(()) };
+            let take = (u16_at(feat, 2).unwrap_or(0) as usize).min(feat.len().saturating_sub(4) / 2);
+            let mut i = 0usize;
+            while i < take && *remaining_links > 0 {
+                let chunk = (take - i).min(*remaining_links).min(1024);
+                try_reserve(out, chunk)?;
+                let end = i + chunk;
+                while i < end && *remaining_links > 0 {
+                    *remaining_links -= 1;
+                    if let Some(li) = u16_at(feat, 4 + i * 2)
+                        && li < self.lookup_count
+                    {
+                        out.push(LookupEntry {
+                            index: li,
+                            value,
+                            only_rtlm: tag == tags::RTLM,
+                            mask: 0,
+                            feat_mask,
+                            stage: 0,
+                        });
+                        added_any = true;
+                        if out.len() >= *next_dedup {
+                            dedup_lookups(out);
+                            *next_dedup = out.len().saturating_mul(2).max(4096);
+                        }
                     }
+                    i += 1;
                 }
-                i += 1;
             }
-        }
+            Ok(())
+        })?;
         Ok(tag == tags::KERN && added_any)
     }
 
@@ -340,41 +345,53 @@ impl<'a> LayoutTable<'a> {
             })
     }
 
+    pub(crate) fn resolve_feature_subst(
+        &self,
+        var_index: Option<Option<u32>>,
+        coords: &[F2Dot14],
+    ) -> Option<&'a [u8]> {
+        let idx = match var_index {
+            Some(cached) => cached?,
+            None => self.matching_feature_variations_index(coords)?,
+        };
+        self.feature_subst_at(idx)
+    }
+
     pub(crate) fn matching_feature_subst(&self, coords: &[F2Dot14]) -> Option<&'a [u8]> {
+        self.feature_subst_at(self.matching_feature_variations_index(coords)?)
+    }
+
+    pub(crate) fn feature_subst_at(&self, index: u32) -> Option<&'a [u8]> {
+        let fv = self.feature_variations?;
+        let subst_off = u32_at(fv, 8 + (index as usize).checked_mul(8)? + 4)? as usize;
+        (subst_off != 0).then(|| tail_at(fv, subst_off)).flatten()
+    }
+
+    pub(crate) fn matching_feature_variations_index(&self, coords: &[F2Dot14]) -> Option<u32> {
         let fv = self.feature_variations?;
         if u16_at(fv, 0) != Some(1) {
             return None;
         }
-        let count = u32_at(fv, 4)? as usize;
-        let max_records = fv.len().saturating_sub(8) / 8;
+        let max_records = (u32_at(fv, 4)? as usize).min(fv.len().saturating_sub(8) / 8);
         let mut ops = MAX_FEATURE_VAR_OPS;
         let mut last_failed_cond_off: Option<usize> = None;
-        for i in 0..count.min(max_records) {
+        for i in 0..max_records {
             if ops == 0 {
                 return None;
             }
             ops -= 1;
-            let base = 8 + i * 8;
-            let cond_off = u32_at(fv, base)? as usize;
-            let subst_off = u32_at(fv, base + 4)? as usize;
-            let matched = if cond_off == 0 {
-                true
-            } else if last_failed_cond_off == Some(cond_off) {
-                false
-            } else {
-                let ok = tail_at(fv, cond_off)
-                    .is_some_and(|cs| condition_set_matches(cs, coords, &mut ops));
-                if !ok {
-                    last_failed_cond_off = Some(cond_off);
-                }
-                ok
-            };
+            let cond_off = u32_at(fv, 8 + i * 8)? as usize;
+            let matched = cond_off == 0
+                || (last_failed_cond_off != Some(cond_off) && {
+                    let ok = tail_at(fv, cond_off)
+                        .is_some_and(|cs| condition_set_matches(cs, coords, &mut ops));
+                    if !ok {
+                        last_failed_cond_off = Some(cond_off);
+                    }
+                    ok
+                });
             if matched {
-                return if subst_off == 0 {
-                    None
-                } else {
-                    tail_at(fv, subst_off)
-                };
+                return u32::try_from(i).ok();
             }
         }
         None
@@ -382,12 +399,17 @@ impl<'a> LayoutTable<'a> {
 }
 
 fn dedup_lookups(out: &mut Vec<LookupEntry>) {
-    out.sort_unstable_by_key(|e| e.index);
+    out.sort_unstable_by_key(|e| (e.index, e.value, e.feat_mask));
     let mut write = 0usize;
     for read in 0..out.len() {
         let entry = out[read];
-        if write > 0 && out[write - 1].index == entry.index {
+        if write > 0
+            && out[write - 1].index == entry.index
+            && (out[write - 1].value == entry.value
+                || (out[write - 1].feat_mask == 0 && entry.feat_mask == 0))
+        {
             out[write - 1].only_rtlm &= entry.only_rtlm;
+            out[write - 1].feat_mask = merge_feat_mask(out[write - 1].feat_mask, entry.feat_mask);
             if out[write - 1].value == 0 {
                 out[write - 1].value = entry.value;
             }
@@ -397,6 +419,11 @@ fn dedup_lookups(out: &mut Vec<LookupEntry>) {
         }
     }
     out.truncate(write);
+}
+
+#[inline]
+pub(crate) const fn merge_feat_mask(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 } else { a | b }
 }
 
 fn condition_set_matches(cs: &[u8], coords: &[F2Dot14], ops: &mut usize) -> bool {
@@ -435,7 +462,7 @@ fn condition_set_matches(cs: &[u8], coords: &[F2Dot14], ops: &mut usize) -> bool
 /// Indexes `FeatureTableSubstitution` records as `(feature_idx, order, offset)`, sorted by
 /// `feature_idx` while preserving the first occurrence for duplicate indices without extra sort
 /// scratch allocation.
-fn build_feature_subst_index(subst: &[u8]) -> Result<Vec<(u16, u16, u32)>, FontError> {
+pub(crate) fn build_feature_subst_index(subst: &[u8]) -> Result<Vec<(u16, u16, u32)>, FontError> {
     if u16_at(subst, 0) != Some(1) {
         return Ok(Vec::new());
     }
@@ -469,7 +496,7 @@ fn build_feature_subst_index(subst: &[u8]) -> Result<Vec<(u16, u16, u32)>, FontE
     Ok(records)
 }
 
-fn lookup_indexed_feature_subst<'a>(
+pub(crate) fn lookup_indexed_feature_subst<'a>(
     subst: &'a [u8],
     records: &[(u16, u16, u32)],
     feature_idx: u16,
@@ -524,6 +551,9 @@ pub(crate) fn resolve_feature_value(
         return 1;
     }
     if is_rtl && (tag == tags::RTLA || tag == tags::RTLM) {
+        return 1;
+    }
+    if !is_rtl && (tag == TAG_LTRA || tag == TAG_LTRM) {
         return 1;
     }
     0
