@@ -23,7 +23,7 @@ fn optional_counters_stay_unavailable_and_invalid_timings_are_rejected() {
     stats.accept(sample(0, None));
     let json = stats.json();
     for name in ["work_ms", "ui_allocated_bytes", "gpu_ms", "input_to_frame_ms", "lifetime_max_ui_allocated_bytes"] {
-        assert!(json[name].is_null(), "{name}");
+        assert!(json.get(name).is_some_and(Value::is_null), "{name}");
     }
     let f = Frame::new(1, 1, Outcome::Drawn).update_ms(f64::NAN).render_ms(-1.0).gpu_ms(f64::INFINITY).sanitize();
     assert!(f.update_ms.is_none() && f.render_ms.is_none() && f.gpu_ms.is_none());
@@ -36,13 +36,13 @@ fn history_is_bounded_and_idle_is_not_work() {
     let mut stats = Stats::default();
     for n in 0..10_000 { stats.accept(sample(n, Some(n as f64))); }
     let j = stats.json();
-    assert_eq!(j["recent_count"], RECENT);
-    assert_eq!(j["work_ms"]["p50"], 9699.0);
-    assert_eq!(j["work_ms"]["p95"], 9969.0);
-    assert_eq!(j["recent_anomalies"].as_array().unwrap().len(), 20);
+    assert_eq!(j.get("recent_count").and_then(Value::as_u64), Some(RECENT as u64));
+    assert_eq!(j.get("work_ms").and_then(|v| v.get("p50")).and_then(Value::as_f64), Some(9699.0));
+    assert_eq!(j.get("work_ms").and_then(|v| v.get("p95")).and_then(Value::as_f64), Some(9969.0));
+    assert_eq!(j.get("recent_anomalies").and_then(Value::as_array).unwrap().len(), 20);
     stats.prune(70_000);
-    assert!(stats.json()["work_ms"].is_null());
-    assert_eq!(stats.json()["lifetime_max_work_ms"], 9999.0);
+    assert!(stats.json().get("work_ms").is_some_and(Value::is_null));
+    assert_eq!(stats.json().get("lifetime_max_work_ms").and_then(Value::as_f64), Some(9999.0));
 }
 
 #[test]
@@ -51,8 +51,8 @@ fn anomalies_rate_limit_logs_but_keep_counts() {
     for _ in 0..10 { assert!(stats.accept(sample(0, Some(20.0)))); }
     assert!(!stats.accept(sample(999, Some(20.0))));
     assert!(stats.accept(sample(1000, Some(20.0))));
-    assert_eq!(stats.json()["anomalies"], 12);
-    assert_eq!(stats.json()["log_suppressed"], 1);
+    assert_eq!(stats.json().get("anomalies").and_then(Value::as_u64), Some(12));
+    assert_eq!(stats.json().get("log_suppressed").and_then(Value::as_u64), Some(1));
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn long_frames_require_repetition_and_do_not_mix_windows() {
 #[test]
 fn incident_cooldown_requires_worsening() {
     let mut d = Detector::default();
-    let mut f = Finding { rule: Rule::Stall, window: 0, source: None, severity: 250.0, evidence: serde_json::Value::Null };
+    let mut f = Finding { rule: Rule::Stall, window: 0, source: None, severity: 250.0, evidence: Value::Null };
     assert!(d.admit(0, &f));
     assert!(!d.admit(60_001, &f));
     f.severity = 400.0;

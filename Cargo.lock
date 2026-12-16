@@ -2586,7 +2586,7 @@ name = "rune-perf"
 version = "0.1.0"
 dependencies = [
  "procwatch",
- "serde_json",
+ "rune-json",
 ]
 
 [[package]]

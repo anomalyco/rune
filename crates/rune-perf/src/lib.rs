@@ -16,6 +16,7 @@ mod store;
 
 pub use recorder::Recorder;
 
+use rune_json::Value;
 use std::{cell::Cell, path::PathBuf, sync::mpsc::SyncSender};
 
 pub(crate) const QUEUE: usize = 256;
@@ -183,14 +184,68 @@ impl Sample {
         self.frame.work_ms().is_some_and(|ms| ms >= SLOW_MS)
             || self.frame.allocated_bytes.is_some_and(|n| n >= LARGE_BYTES)
     }
-    fn json(self) -> serde_json::Value {
+    fn json(self) -> Value {
         let f = self.frame;
-        serde_json::json!({"at_ms": self.at_ms, "window": f.window, "source": f.source,
-            "seq": f.seq, "outcome": f.outcome.name(), "update_ms": f.update_ms,
-            "render_ms": f.render_ms, "work_ms": f.work_ms(),
-            "input_to_frame_ms": f.input_to_frame_ms, "gpu_ms": f.gpu_ms,
-            "ui_allocated_bytes": f.allocated_bytes})
+        obj([
+            kv("at_ms", self.at_ms),
+            kv("window", f.window),
+            kv("source", f.source),
+            kv("seq", f.seq),
+            kv("outcome", f.outcome.name()),
+            kv("update_ms", f.update_ms),
+            kv("render_ms", f.render_ms),
+            kv("work_ms", f.work_ms()),
+            kv("input_to_frame_ms", f.input_to_frame_ms),
+            kv("gpu_ms", f.gpu_ms),
+            kv("ui_allocated_bytes", f.allocated_bytes),
+        ])
     }
+}
+
+pub(crate) trait IntoJson {
+    fn into_json(self) -> Value;
+}
+
+impl IntoJson for Value {
+    fn into_json(self) -> Value { self }
+}
+impl IntoJson for bool {
+    fn into_json(self) -> Value { Value::Bool(self) }
+}
+impl IntoJson for u32 {
+    fn into_json(self) -> Value { Value::from(self) }
+}
+impl IntoJson for u64 {
+    fn into_json(self) -> Value { Value::from(self) }
+}
+impl IntoJson for usize {
+    fn into_json(self) -> Value { Value::from(self as u64) }
+}
+impl IntoJson for f64 {
+    fn into_json(self) -> Value {
+        if self.is_finite() { Value::Float(self) } else { Value::Null }
+    }
+}
+impl IntoJson for &str {
+    fn into_json(self) -> Value { Value::from(self) }
+}
+impl IntoJson for Vec<Value> {
+    fn into_json(self) -> Value { Value::Array(self) }
+}
+impl<T: IntoJson> IntoJson for Option<T> {
+    fn into_json(self) -> Value { self.map_or(Value::Null, IntoJson::into_json) }
+}
+impl<T: IntoJson, const N: usize> IntoJson for [T; N] {
+    fn into_json(self) -> Value { Value::Array(self.into_iter().map(IntoJson::into_json).collect()) }
+}
+
+pub(crate) fn kv(key: &'static str, value: impl IntoJson) -> (&'static str, Value) {
+    (key, value.into_json())
+}
+
+pub(crate) fn obj<const N: usize>(mut entries: [(&'static str, Value); N]) -> Value {
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    Value::Object(entries.into_iter().map(|(k, v)| (String::from(k), v)).collect())
 }
 
 #[cfg(test)]

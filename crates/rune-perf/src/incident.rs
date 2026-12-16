@@ -1,7 +1,7 @@
 //! Warning-only rules. Growth is a suspect leak, never proof of ownership or causation.
-use crate::{SLOW_MS, Sample, stats::Stats};
+use crate::{SLOW_MS, Sample, kv, obj, stats::Stats};
 use procwatch::Usage;
-use serde_json::{Value, json};
+use rune_json::Value;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,8 +86,11 @@ impl Detector {
             window: s.frame.window,
             source: s.frame.source,
             severity: work,
-            evidence: json!({"frame": s.json(), "confidence": "measured work; cause unknown",
-                "next_measurement": "capture update/compositor phases for this window and source"}),
+            evidence: obj([
+                kv("frame", s.json()),
+                kv("confidence", "measured work; cause unknown"),
+                kv("next_measurement", "capture update/compositor phases for this window and source"),
+            ]),
         })
     }
 
@@ -145,9 +148,12 @@ impl Detector {
                 && delta as f64 >= values[0] as f64 * 0.2
             {
                 out.push(Finding { rule, window: 0, source: None, severity: values[4] as f64,
-                    evidence: json!({"minute_floors": values, "growth": delta,
-                        "confidence": "suspected growth, not a proven leak",
-                        "next_measurement": "repeat view open/close cycles; check whether footprint and descriptors plateau"}) });
+                    evidence: obj([
+                        kv("minute_floors", values),
+                        kv("growth", delta),
+                        kv("confidence", "suspected growth, not a proven leak"),
+                        kv("next_measurement", "repeat view open/close cycles; check whether footprint and descriptors plateau"),
+                    ]) });
             }
         }
         out
