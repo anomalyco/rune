@@ -49,16 +49,17 @@ impl AlignedSpv<[u8]> {
         &self.0
     }
 
-    /// Zero-copy view of the 4-byte-aligned SPIR-V archive as little-endian `u32` words
-    /// (returns an empty slice on big-endian targets so non-Vulkan big-endian builds stay clean).
+    /// Zero-copy view of the 4-byte-aligned SPIR-V archive as little-endian `u32` words.
+    ///
+    /// Returns an empty slice when the byte length is not a multiple of 4 or on big-endian
+    /// targets so non-Vulkan big-endian builds stay clean.
     #[inline]
     pub fn as_words(&self) -> &[u32] {
         #[cfg(target_endian = "little")]
         {
-            debug_assert!(
-                self.0.len() % 4 == 0,
-                "SPIR-V archive byte length must be a multiple of 4"
-            );
+            if self.0.len() % 4 != 0 {
+                return &[];
+            }
             bytemuck::cast_slice(&self.0)
         }
         #[cfg(target_endian = "big")]
@@ -143,22 +144,35 @@ pub fn parse_prebuilt_blake3(source: &str) -> Option<rune_core::blake3::Hash> {
     Some(rune_core::blake3::Hash::from_bytes(out))
 }
 
-/// Computes the canonical BLAKE3 digest of `source` with `\r\n` normalized to `\n`.
+/// Computes the canonical BLAKE3 digest of `source` with `\r\n` and standalone `\r` normalized
+/// to `\n`.
 ///
 /// Pre-hashed `"b3:<64-hex>"` sentinels decode directly without hashing.
 pub fn source_hash(source: &str) -> rune_core::blake3::Hash {
     if let Some(prehashed) = parse_prebuilt_blake3(source) {
         return prehashed;
     }
-    if !source.as_bytes().contains(&b'\r') {
-        return rune_core::blake3::hash(source.as_bytes());
+    let bytes = source.as_bytes();
+    if !bytes.contains(&b'\r') {
+        return rune_core::blake3::hash(bytes);
     }
     let mut hasher = rune_core::blake3::Hasher::new();
-    for (i, line) in source.split("\r\n").enumerate() {
-        if i > 0 {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            if start < i {
+                hasher.update(&bytes[start..i]);
+            }
             hasher.update(b"\n");
+            i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' { 2 } else { 1 };
+            start = i;
+        } else {
+            i += 1;
         }
-        hasher.update(line.as_bytes());
+    }
+    if start < bytes.len() {
+        hasher.update(&bytes[start..]);
     }
     hasher.finalize()
 }
@@ -170,23 +184,34 @@ pub fn short_hash(hash: &rune_core::blake3::Hash) -> String {
 }
 
 /// Canonical lookup key for `(hash, constants)`: `short_hash(hash)` when `constants` is empty,
-/// or `"<32-hex>|k1=v1,k2=v2"` with constant names sorted lexicographically and `-0.0` normalized
-/// to `0.0`.
+/// or `"<32-hex>|k1=v1,k2=v2"` with constant names sorted lexicographically, duplicate keys
+/// deduplicated keeping the last value, and `-0.0` normalized to `0.0`.
 pub fn variant_key(hash: &rune_core::blake3::Hash, constants: &[(&str, f64)]) -> String {
     let hex = hash.to_hex();
     let short = &hex[..32];
     if constants.is_empty() {
         return short.to_owned();
     }
-    let mut sorted: Vec<(&str, f64)> = constants
+    let mut sorted: Vec<(usize, &str, f64)> = constants
         .iter()
-        .map(|&(k, v)| (k, if v == 0.0 { 0.0 } else { v }))
+        .enumerate()
+        .map(|(orig_idx, &(k, v))| (orig_idx, k, if v == 0.0 { 0.0 } else { v }))
         .collect();
-    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    sorted.sort_unstable_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(&b.0)));
+    let mut write_idx = 0usize;
+    for read_idx in 0..sorted.len() {
+        if write_idx > 0 && sorted[write_idx - 1].1 == sorted[read_idx].1 {
+            sorted[write_idx - 1] = sorted[read_idx];
+        } else {
+            sorted[write_idx] = sorted[read_idx];
+            write_idx += 1;
+        }
+    }
+    sorted.truncate(write_idx);
     let mut key = String::with_capacity(short.len() + 1 + sorted.len() * 12);
     key.push_str(short);
     key.push('|');
-    for (idx, (name, val)) in sorted.iter().enumerate() {
+    for (idx, &(_, name, val)) in sorted.iter().enumerate() {
         if idx > 0 {
             key.push(',');
         }

@@ -169,3 +169,43 @@ fn register_builtin_spv_library_is_idempotent_and_validates_inputs() {
     assert_eq!(words, &[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, 1, 0]);
     assert!(lookup_builtin_spv("/* nonexistent shader */").is_none());
 }
+
+#[test]
+fn aligned_spv_odd_lengths_bare_cr_hashes_and_duplicate_override_keys_are_safe() {
+    let empty: &AlignedSpv<[u8]> = &AlignedSpv([]);
+    let one: &AlignedSpv<[u8]> = &AlignedSpv([0x01]);
+    let two: &AlignedSpv<[u8]> = &AlignedSpv([0x01, 0x02]);
+    let three: &AlignedSpv<[u8]> = &AlignedSpv([0x01, 0x02, 0x03]);
+    let five: &AlignedSpv<[u8]> = &AlignedSpv([0x03, 0x02, 0x23, 0x07, 0xff]);
+    assert!(empty.as_words().is_empty());
+    assert!(one.as_words().is_empty());
+    assert!(two.as_words().is_empty());
+    assert!(three.as_words().is_empty());
+    assert!(five.as_words().is_empty());
+
+    let one_word: &AlignedSpv<[u8]> = &AlignedSpv([0x03, 0x02, 0x23, 0x07]);
+    #[cfg(target_endian = "little")]
+    assert_eq!(one_word.as_words(), &[SPIRV_MAGIC]);
+    #[cfg(target_endian = "big")]
+    assert!(one_word.as_words().is_empty());
+
+    // Bare CR, CRLF, and mixed line endings must all hash identically to LF.
+    let lf = source_hash("fn a() {}\nfn b() {}\n");
+    assert_eq!(source_hash("fn a() {}\r\nfn b() {}\r\n"), lf);
+    assert_eq!(source_hash("fn a() {}\rfn b() {}\r"), lf);
+    assert_eq!(source_hash("fn a() {}\r\nfn b() {}\r"), lf);
+    assert_eq!(source_hash("\r\r\n\n\r"), source_hash("\n\n\n\n"));
+    assert_eq!(source_hash("\ra\rb"), source_hash("\na\nb"));
+    assert_eq!(source_hash("a\n\rb"), source_hash("a\n\nb"));
+
+    // Duplicate override keys keep the last value (highest index) and normalize -0.0 to 0.0.
+    let dup = variant_key(
+        &lf,
+        &[("MODE", 1.0), ("ADDITIVE", 1.0), ("MODE", 3.0), ("ADDITIVE", -0.0), ("MODE", 2.0)],
+    );
+    let canon = variant_key(&lf, &[("ADDITIVE", 0.0), ("MODE", 2.0)]);
+    assert_eq!(dup, canon);
+    assert!(dup.ends_with("|ADDITIVE=0,MODE=2"), "unexpected duplicate-key variant: {dup}");
+    let neg_zero_last = variant_key(&lf, &[("K", 5.0), ("K", -0.0)]);
+    assert!(neg_zero_last.ends_with("|K=0"), "unexpected -0.0 last variant: {neg_zero_last}");
+}

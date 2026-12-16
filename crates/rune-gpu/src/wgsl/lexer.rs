@@ -95,10 +95,17 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, super::WgslError> {
 
     while i < len {
         let b = bytes[i];
-        // Skip whitespace
-        if b == b' ' || b == b'\t' || b == b'\r' {
+        // Skip horizontal whitespace
+        if b == b' ' || b == b'\t' {
             i += 1;
             col += 1;
+            continue;
+        }
+        // Line breaks: treat `\r\n` as a single newline and bare `\r` as a newline.
+        if b == b'\r' {
+            i += if i + 1 < len && bytes[i + 1] == b'\n' { 2 } else { 1 };
+            line += 1;
+            col = 1;
             continue;
         }
         if b == b'\n' {
@@ -111,9 +118,11 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, super::WgslError> {
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             i += 2;
             col += 2;
-            while i < len && bytes[i] != b'\n' {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                if (bytes[i] & 0xC0) != 0x80 {
+                    col += 1;
+                }
                 i += 1;
-                col += 1;
             }
             continue;
         }
@@ -132,13 +141,19 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, super::WgslError> {
                     depth -= 1;
                     i += 2;
                     col += 2;
+                } else if bytes[i] == b'\r' {
+                    i += if i + 1 < len && bytes[i + 1] == b'\n' { 2 } else { 1 };
+                    line += 1;
+                    col = 1;
                 } else if bytes[i] == b'\n' {
                     i += 1;
                     line += 1;
                     col = 1;
                 } else {
+                    if (bytes[i] & 0xC0) != 0x80 {
+                        col += 1;
+                    }
                     i += 1;
-                    col += 1;
                 }
             }
             if depth > 0 {
