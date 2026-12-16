@@ -464,6 +464,16 @@ fn file_urls_and_paths() {
         assert!(Url::parse("file:///tmp/%00").unwrap().to_unix_file_path().is_err());
         assert!(Url::parse("file:///tmp/%ZZ").unwrap().to_unix_file_path().is_err());
         assert!(Url::parse("https://example.com/a").unwrap().to_unix_file_path().is_err());
+        assert_eq!(Url::parse("file:///").unwrap().to_unix_file_path().unwrap(), "/");
+        assert_eq!(Url::parse("file:///a/").unwrap().to_unix_file_path().unwrap(), "/a/");
+        assert_eq!(Url::parse("file:///a//b").unwrap().to_unix_file_path().unwrap(), "/a//b");
+        assert_eq!(
+            Url::parse("file:///tmp/a%5Cb").unwrap().to_unix_file_path().unwrap(),
+            r"/tmp/a\b"
+        );
+        for raw in ["file:///srv/sandbox/..%2F..%2Fetc%2Fpasswd", "file:///tmp/a%2fb"] {
+            assert_eq!(Url::parse(raw).unwrap().to_unix_file_path(), Err(()), "raw={raw}");
+        }
 
         let win = Url::from_windows_file_path(r"C:\work\my doc #1%2.txt").unwrap();
         assert_eq!(win.as_str(), "file:///C:/work/my%20doc%20%231%252.txt");
@@ -471,19 +481,51 @@ fn file_urls_and_paths() {
         assert_eq!(Url::from_windows_file_path(r"C:\").unwrap().as_str(), "file:///C:/");
         assert_eq!(Url::parse("file:///C:/").unwrap().to_windows_file_path().unwrap(), r"C:\");
         assert_eq!(Url::parse("file:///C:").unwrap().to_windows_file_path().unwrap(), r"C:\");
+        assert_eq!(Url::parse("file:///C|/foo").unwrap().to_windows_file_path().unwrap(), r"C:\foo");
+        assert_eq!(Url::parse("file:///C:/foo/").unwrap().to_windows_file_path().unwrap(), r"C:\foo\");
         assert_eq!(Url::from_windows_file_path(r"\\?\D:\repo\x").unwrap().as_str(), "file:///D:/repo/x");
 
         let unc = Url::from_windows_file_path(r"\\fileserver\share\a b\c.txt").unwrap();
         assert_eq!(unc.as_str(), "file://fileserver/share/a%20b/c.txt");
         assert_eq!(unc.to_windows_file_path().unwrap(), r"\\fileserver\share\a b\c.txt");
         assert_eq!(
+            Url::parse("file://127.0.0.1/share/a%20b")
+                .unwrap()
+                .to_windows_file_path()
+                .unwrap(),
+            r"\\127.0.0.1\share\a b"
+        );
+        assert_eq!(
             Url::from_windows_file_path(r"\\?\UNC\fileserver\share\x").unwrap().as_str(),
             "file://fileserver/share/x"
+        );
+        assert_eq!(
+            Url::from_windows_file_path(r"\\?\UNC\server\share\a").unwrap().as_str(),
+            "file://server/share/a"
         );
         assert!(Url::from_windows_file_path(r"C:relative").is_err());
         assert!(Url::from_windows_file_path(r"\\fileserver").is_err());
         assert!(Url::from_windows_file_path(r"\\.\PhysicalDrive0").is_err());
+        assert_eq!(Url::from_windows_file_path(r"\\?\\\fileserver\share\a"), Err(()));
+        assert_eq!(Url::from_windows_file_path(r"\\?\//fileserver/share/a"), Err(()));
         assert!(Url::parse("file:///tmp/no-drive").unwrap().to_windows_file_path().is_err());
+        for raw in [
+            "file:///C:/a/b%2fc",
+            "file:///C:/a/b%2Fc",
+            "file:///C:/sandbox/..%5C..%5CWindows%5Cwin.ini",
+            "file:///C:/a/b%5cc",
+            "file:///C%3A/foo",
+            "file:///C%3a/foo",
+            "file:///%43:/foo",
+            "file://[2001:db8::1]/share/a",
+            "file://fileserver",
+            "file://fileserver/",
+            "file://fileserver//a",
+            "file://fileserver/share%5Cevil/a",
+            "file://fileserver/share%2Fevil/a",
+        ] {
+            assert_eq!(Url::parse(raw).unwrap().to_windows_file_path(), Err(()), "raw={raw}");
+        }
 
         #[cfg(unix)]
         {

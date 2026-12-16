@@ -84,11 +84,18 @@ pub(crate) fn to_unix_bytes(url: &Url) -> Result<Vec<u8>, ()> {
     if url.scheme() != "file" || url.host != HostInternal::None {
         return Err(());
     }
-    let decoded = percent_decode_str(url.path()).decode_strict().ok_or(())?;
-    if decoded.contains(&0) || decoded.first() != Some(&b'/') {
-        return Err(());
+    let path = url.path();
+    let rest = path.strip_prefix('/').ok_or(())?;
+    let mut out = Vec::with_capacity(path.len());
+    for segment in rest.split('/') {
+        let decoded = percent_decode_str(segment).decode_strict().ok_or(())?;
+        if decoded.iter().any(|&b| matches!(b, b'\0' | b'/')) {
+            return Err(());
+        }
+        out.push(b'/');
+        out.extend_from_slice(&decoded);
     }
-    Ok(decoded.into_owned())
+    Ok(out)
 }
 
 /// Converts a local `file://` [`Url`] into a UTF-8 POSIX path string.
@@ -108,10 +115,14 @@ pub(crate) fn from_windows_str(path: &str) -> Result<Url, ()> {
     {
         return from_windows_unc(unc);
     }
-    let normalized = path.strip_prefix(r"\\?\").unwrap_or(path);
-    if let Some(unc) = normalized
-        .strip_prefix(r"\\")
-        .or_else(|| normalized.strip_prefix("//"))
+    let (normalized, is_verbatim) = match path.strip_prefix(r"\\?\") {
+        Some(rest) => (rest, true),
+        None => (path, false),
+    };
+    if !is_verbatim
+        && let Some(unc) = normalized
+            .strip_prefix(r"\\")
+            .or_else(|| normalized.strip_prefix("//"))
     {
         return from_windows_unc(unc);
     }
@@ -160,44 +171,61 @@ fn from_windows_unc(unc_body: &str) -> Result<Url, ()> {
     Url::parse(&out).map_err(|_| ())
 }
 
+fn push_windows_segment(out: &mut String, segment: &str) -> Result<(), ()> {
+    let decoded = percent_decode_str(segment).decode_strict().ok_or(())?;
+    if decoded.iter().any(|&b| matches!(b, b'\0' | b'/' | b'\\')) {
+        return Err(());
+    }
+    let text = str::from_utf8(&decoded).map_err(|_| ())?;
+    out.push('\\');
+    out.push_str(text);
+    Ok(())
+}
+
 /// Converts a `file://` [`Url`] into a Windows drive-letter (`C:\...`) or UNC (`\\server\share\...`)
 /// path string.
 pub(crate) fn to_windows_string(url: &Url) -> Result<String, ()> {
     if url.scheme() != "file" {
         return Err(());
     }
-    let decoded_bytes = percent_decode_str(url.path()).decode_strict().ok_or(())?;
-    if decoded_bytes.contains(&0) {
-        return Err(());
-    }
-    let decoded = str::from_utf8(&decoded_bytes).map_err(|_| ())?;
-    if let Some(host) = url.host_str() {
-        let mut out = String::with_capacity(2 + host.len() + decoded.len());
-        out.push_str(r"\\");
-        out.push_str(host);
-        for ch in decoded.chars() {
-            out.push(if ch == '/' { '\\' } else { ch });
-        }
-        return Ok(out);
-    }
-    let rest = decoded.strip_prefix('/').ok_or(())?;
-    let b = rest.as_bytes();
-    if b.len() >= 2
-        && b[0].is_ascii_alphabetic()
-        && matches!(b[1], b':' | b'|')
-        && (b.len() == 2 || b[2] == b'/')
-    {
-        let mut out = String::with_capacity(rest.len() + 1);
-        out.push(b[0] as char);
-        out.push(':');
-        if b.len() == 2 {
-            out.push('\\');
-        } else {
-            for ch in rest[2..].chars() {
-                out.push(if ch == '/' { '\\' } else { ch });
+    let path = url.path();
+    let rest = path.strip_prefix('/').ok_or(())?;
+    let mut segs = rest.split('/');
+    match url.host {
+        HostInternal::Domain | HostInternal::Ipv4(_) => {
+            let host = url.host_str().filter(|h| !h.is_empty()).ok_or(())?;
+            let share = segs.next().ok_or(())?;
+            if share.is_empty() {
+                return Err(());
             }
+            let mut out = String::with_capacity(2 + host.len() + path.len());
+            out.push_str(r"\\");
+            out.push_str(host);
+            push_windows_segment(&mut out, share)?;
+            for seg in segs {
+                push_windows_segment(&mut out, seg)?;
+            }
+            Ok(out)
         }
-        return Ok(out);
+        HostInternal::None => {
+            let drive = segs.next().ok_or(())?;
+            let b = drive.as_bytes();
+            if b.len() != 2 || !b[0].is_ascii_alphabetic() || !matches!(b[1], b':' | b'|') {
+                return Err(());
+            }
+            let mut out = String::with_capacity(rest.len() + 1);
+            out.push(b[0] as char);
+            out.push(':');
+            let mut has_tail = false;
+            for seg in segs {
+                has_tail = true;
+                push_windows_segment(&mut out, seg)?;
+            }
+            if !has_tail {
+                out.push('\\');
+            }
+            Ok(out)
+        }
+        HostInternal::Ipv6(_) => Err(()),
     }
-    Err(())
 }
