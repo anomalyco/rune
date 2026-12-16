@@ -99,6 +99,7 @@ fn inline_only_scrollport_reuses_layer_plan_and_updates_moved_inline_scissor_cli
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
+    crate::layers::register_layer_effects();
     let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
         return;
     };
@@ -272,6 +273,7 @@ fn mixed_untouched_isolated_prefix_and_scrolled_inline_tail_reuses_layer_plan() 
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
+    crate::layers::register_layer_effects();
     let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
         return;
     };

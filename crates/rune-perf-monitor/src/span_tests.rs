@@ -6,6 +6,7 @@ use rune::time::Instant;
 use rune::{FrameObservation, FrameOutcome, FrameStage, StageBoundary};
 
 use super::*;
+use crate::export_tests::{Json, JsonParser};
 
 fn t(base: Instant, us: u64) -> Instant { base + Duration::from_micros(us) }
 fn tn(base: Instant, ns: u64) -> Instant { base + Duration::from_nanos(ns) }
@@ -338,7 +339,21 @@ fn invalid_host_spans_token_guards_backward_timestamps_and_non_consuming_mismatc
     mon.observe_encoded_parts(tn(b2, 1_400), 11, FrameOutcome::Drawn, Some(6.0), Some(0.0), None, None);
     let raw = mon.capture_export_at(tn(b2, 1_400), ExportMeta::default(), None, "off").to_json_string();
     assert!(raw.contains("\"uninstrumentedRuntimeMs\": 0.001"), "raw={raw}");
-    assert!(raw.contains(",0,1,null,null]"), "expected rtUninstrUs=1 in frame row: {raw}");
+    let root = JsonParser::parse(&raw).expect("valid export JSON");
+    let frames = root.get("frames");
+    let cols: Vec<&str> = frames.get("cols").as_arr().iter().map(Json::as_str).collect();
+    assert_eq!(
+        cols[12..=15],
+        ["omittedHostUs", "rtUninstrUs", "topSys", "topSysUs"],
+        "unexpected frame columns: {cols:?}"
+    );
+    let rows = frames.get("rows").as_arr();
+    assert_eq!(rows.len(), 1, "expected 1 exported frame row: {raw}");
+    let row = rows[0].as_arr();
+    assert_eq!(row[12].as_f64(), 0.0, "expected omittedHostUs=0 in frame row: {raw}");
+    assert_eq!(row[13].as_f64(), 1.0, "expected rtUninstrUs=1 in frame row: {raw}");
+    assert_eq!(row[14], Json::Null, "expected topSys=null in frame row: {raw}");
+    assert_eq!(row[15], Json::Null, "expected topSysUs=null in frame row: {raw}");
 }
 
 #[test]
