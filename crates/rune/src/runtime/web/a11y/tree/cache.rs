@@ -12,7 +12,9 @@ use std::rc::Rc;
 use rune_a11y::Role;
 use rune_core::fx::FxHasher;
 
+use super::pose::MirrorPose;
 use super::{OWN_APP_SCROLL, OWN_NONE, OWN_PRES_TEST_ID, OWN_SCROLL_X, WalkState, app_scroll_value};
+use crate::a11y::node::A11yModalMask;
 use crate::el::ScrollAxes;
 use crate::runtime::{Node, RuntimeCore};
 
@@ -50,15 +52,18 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn scroll_step(&self, i: usize, n: &Node, is_page: bool, zoom: f32, entering: [f64; 2], push_app: bool) -> ([u32; 2], [f64; 2]) {
+    fn scroll_step(&self, i: usize, n: &Node, is_page: bool, zoom: f32, entering: [f64; 2], pushed: bool) -> ([u32; 2], [f64; 2]) {
         if is_page && n.scroll_axes == ScrollAxes::X {
-            let sh = self.node_scroll_shift(i, true);
-            (NO_SCROLL, [entering[0] + sh[0], entering[1] + sh[1]])
+            let next = if pushed {
+                let sh = self.node_scroll_shift(i, true);
+                [entering[0] + sh[0], entering[1] + sh[1]]
+            } else { entering };
+            (NO_SCROLL, next)
         } else if !is_page && n.scroll.is_some() && n.input.is_none() {
-            let has_st = self.scroll.scrolls.contains_key(&n.id);
+            let has_st = self.scroll.scrolls.contains_key(&n.id) || self.has_retained_scroll_root(n.id);
             let sh = if has_st { self.node_scroll_shift(i, false) } else { [0.0, 0.0] };
             let bits = if has_st { app_scroll_value(sh, zoom).map(f32::to_bits) } else { NO_SCROLL };
-            let next = if push_app { [entering[0] + sh[0], entering[1] + sh[1]] } else { entering };
+            let next = if pushed { [entering[0] + sh[0], entering[1] + sh[1]] } else { entering };
             (bits, next)
         } else { (NO_SCROLL, entering) }
     }
@@ -97,21 +102,26 @@ impl RuntimeCore {
         WebInh { bits, parent_flow: if pushed_container { n.flow() } else { up.parent_flow }, anc_semantic_role: own_role.or(up.anc_semantic_role) }
     }
 
-    fn scan_same_topology(&self, cache: &mut MirrorTreeCache, zoom: f32, is_page: bool, text_changed: bool, layout_changed: bool) {
+    fn scan_same_topology(&self, cache: &mut MirrorTreeCache, zoom: f32, is_page: bool, root_pose: MirrorPose, text_changed: bool, layout_changed: bool) {
         let nodes = &self.tree.nodes;
         for (i, n) in nodes.iter().enumerate() {
             let prev_r = &cache.prev.nodes[i];
-            let entering = n.parent().map_or([0.0, 0.0], |p| cache.child_shift[p]);
+            let parent = n.parent();
+            let entering = parent.map_or([0.0, 0.0], |p| cache.child_shift[p]);
+            let up_pose = parent.map_or(root_pose, |p| cache.child_pose[p]);
             cache.expected_shift.push(entering);
             let mut flags = prev_r.flags & F_PASS1_MASK;
             let gone = (flags & F_SUBTREE_GONE) != 0;
-            let (mut rect_bits, mut scroll_bits, mut c_shift, mut geom) = ([0u32; 4], NO_SCROLL, entering, 0u64);
+            let (mut rect_bits, mut scroll_bits, mut c_shift, mut c_pose, mut geom) = ([0u32; 4], NO_SCROLL, entering, up_pose, 0u64);
             if !gone {
                 let is_scroll_x = is_page && n.scroll_axes == ScrollAxes::X;
-                rect_bits = self.mirror_rect(i, if is_scroll_x { [0.0, 0.0] } else { entering }).map(f32::to_bits);
+                let in_control = prev_r.items_start != NONE && (prev_r.inh.bits & INH_IN_CONTROL) != 0;
+                let pushed = (flags & F_SCROLLER) != 0 && self.is_mirrored_scroller(i, is_page, in_control, None);
+                let (rect, next_pose) = self.step_mirror_pose(i, up_pose, true, entering, pushed, zoom, is_scroll_x);
+                rect_bits = rect.map(f32::to_bits);
+                c_pose = next_pose;
                 if (flags & F_SCROLLER) != 0 {
-                    let push_app = prev_r.own_kind == OWN_APP_SCROLL || (prev_r.items_start == NONE && !matches!(n.role(), "none" | "presentation"));
-                    (scroll_bits, c_shift) = self.scroll_step(i, n, is_page, zoom, entering, push_app);
+                    (scroll_bits, c_shift) = self.scroll_step(i, n, is_page, zoom, entering, pushed);
                 }
                 if (flags & F_CARET_MAYBE) != 0 && n.text().is_some() {
                     if self.caret_browsing_host_of(i).is_some() { flags |= F_CARET_BROWSABLE; } else { flags &= !F_CARET_BROWSABLE; }
@@ -123,6 +133,7 @@ impl RuntimeCore {
                 } else { prev_r.geom_hash };
             }
             cache.child_shift.push(c_shift);
+            cache.child_pose.push(c_pose);
             cache.old[i] = i as u32;
             let clean = prev_r.id == n.id && prev_r.epoch == n.epoch() && (gone
                 || (flags == (prev_r.flags & F_PASS1_MASK) && (flags & F_DYNAMIC) == 0
@@ -134,7 +145,7 @@ impl RuntimeCore {
         }
     }
 
-    fn scan_general(&self, cache: &mut MirrorTreeCache, zoom: f32, is_page: bool, has_portal: bool, has_exiting: bool, can_use_prev: bool, tree_changed: bool, text_changed: bool) -> bool {
+    fn scan_general(&self, cache: &mut MirrorTreeCache, zoom: f32, is_page: bool, root_pose: MirrorPose, modal_mask: Option<&A11yModalMask>, has_portal: bool, has_exiting: bool, can_use_prev: bool, tree_changed: bool, text_changed: bool) -> bool {
         let nodes = &self.tree.nodes;
         self.fill_subtree_ends(&mut cache.ends, &mut cache.open_tmp);
         self.fill_page_text_selects(&mut cache.selects);
@@ -157,6 +168,7 @@ impl RuntimeCore {
                 }
             }
             let entering = if contiguous { parent.map_or([0.0, 0.0], |p| cache.child_shift[p]) } else { [0.0, 0.0] };
+            let up_pose = if contiguous { parent.map_or(root_pose, |p| cache.child_pose[p]) } else { root_pose };
             cache.expected_shift.push(entering);
             let anc_cg = parent.is_some_and(|p| contiguous && cache.caret_group[p]);
             cache.caret_group.push(if n.selection_group() { self.is_caret_browsing_node(n) } else { anc_cg });
@@ -194,12 +206,18 @@ impl RuntimeCore {
                     cache.by_id.get(&n.id).copied().map(|o| { cursor = o as usize + 1; o as usize })
                 }
             } else { None };
-            let (mut rect_bits, mut scroll_bits, mut c_shift, mut geom) = ([0u32; 4], NO_SCROLL, entering, 0u64);
+            let (mut rect_bits, mut scroll_bits, mut c_shift, mut c_pose, mut geom) = ([0u32; 4], NO_SCROLL, entering, up_pose, 0u64);
             if !gone {
-                rect_bits = self.mirror_rect(i, if is_scroll_x { [0.0, 0.0] } else { entering }).map(f32::to_bits);
+                let in_control = matched.is_some_and(|o| {
+                    let pr = &cache.prev.nodes[o];
+                    pr.items_start != NONE && (pr.inh.bits & INH_IN_CONTROL) != 0
+                });
+                let pushed = (flags & F_SCROLLER) != 0 && self.is_mirrored_scroller(i, is_page, in_control, modal_mask);
+                let (rect, next_pose) = self.step_mirror_pose(i, up_pose, contiguous, entering, pushed, zoom, is_scroll_x);
+                rect_bits = rect.map(f32::to_bits);
+                c_pose = next_pose;
                 if (flags & F_SCROLLER) != 0 {
-                    let push_app = !matches!(n.role(), "none" | "presentation") || matched.is_some_and(|o| cache.prev.nodes[o].own_kind == OWN_APP_SCROLL);
-                    (scroll_bits, c_shift) = self.scroll_step(i, n, is_page, zoom, entering, push_app);
+                    (scroll_bits, c_shift) = self.scroll_step(i, n, is_page, zoom, entering, pushed);
                 }
                 if (flags & F_CARET_MAYBE) != 0 && tspec.is_some() && self.caret_browsing_host_of(i).is_some() { flags |= F_CARET_BROWSABLE; }
                 let sel = cache.selects.get(i).copied().unwrap_or(false);
@@ -207,6 +225,7 @@ impl RuntimeCore {
                 geom = self.web_node_geom_hash(i, n, is_page, sel, is_exiting, self.scene.contains(n.id), elided);
             }
             cache.child_shift.push(c_shift);
+            cache.child_pose.push(c_pose);
             if let Some(o) = matched {
                 cache.old[i] = o as u32;
                 let prev_r = &cache.prev.nodes[o];
@@ -265,16 +284,18 @@ impl RuntimeCore {
         cache.old.clear(); cache.old.resize(n_nodes, NONE);
         cache.own_clean.clear(); cache.own_clean.resize(n_nodes, false);
         cache.walk_clean.clear(); cache.walk_clean.resize(n_nodes, false);
+        let root_pose = self.root_mirror_pose(is_page);
         cache.expected_shift.clear(); cache.expected_shift.reserve(n_nodes);
         cache.child_shift.clear(); cache.child_shift.reserve(n_nodes);
+        cache.child_pose.clear(); cache.child_pose.reserve(n_nodes);
         cache.cur.nodes.reserve(n_nodes);
 
-        // Pass 1: match `old[i]`, propagate scroll shifts, and stamp per-node cleanliness.
+        // Pass 1: match `old[i]`, propagate scroll shifts and mirror poses, and stamp cleanliness.
         cache.cur.has_non_contig = if same_topology {
-            self.scan_same_topology(cache, zoom, is_page, text_changed, layout_changed);
+            self.scan_same_topology(cache, zoom, is_page, root_pose, text_changed, layout_changed);
             false
         } else {
-            self.scan_general(cache, zoom, is_page, has_portal, has_exiting, can_use_prev, tree_changed, text_changed)
+            self.scan_general(cache, zoom, is_page, root_pose, modal_mask.as_ref(), has_portal, has_exiting, can_use_prev, tree_changed, text_changed)
         };
 
         // Pass 2: bottom-up subtree isomorphism & cleanliness propagation.
@@ -302,7 +323,7 @@ impl RuntimeCore {
         cache.child_inh.clear(); cache.child_inh.resize(n_nodes, WebInh::default());
         cache.open_stack.clear(); cache.scrollers.clear(); cache.rec_stack.clear();
         let root_inh = WebInh { bits: 0, parent_flow: root_flow, anc_semantic_role: None };
-        let (mut control_end, mut last_flow_parent, mut inline, mut flow_gen, mut inline_gen) = (0usize, None, None, 0u64, 0u64);
+        let (mut control_end, mut pose_dirty_end, mut last_flow_parent, mut inline, mut flow_gen, mut inline_gen) = (0usize, 0usize, None, None, 0u64, 0u64);
         #[cfg(test)]
         let mut stats = MirrorWalkStats { same_topology, ..Default::default() };
 
@@ -319,12 +340,15 @@ impl RuntimeCore {
             }
 
             let (n, end) = (&nodes[i], cache.ends[i]);
+            let parent = n.parent();
+            let cur_in_control = i < control_end;
+            let pose_clean = i >= pose_dirty_end;
             let outer_parent = cache.open_stack.last().map(|&(_, item)| item);
-            let mut entering = n.parent().map_or(root_inh, |p| cache.child_inh[p]);
-            entering.set(INH_IN_CONTROL, i < control_end);
+            let mut entering = parent.map_or(root_inh, |p| cache.child_inh[p]);
+            entering.set(INH_IN_CONTROL, cur_in_control);
             let o = cache.old[i];
 
-            if can_use_prev && o != NONE && (cache.walk_clean[i] || cache.own_clean[i]) {
+            if can_use_prev && o != NONE && pose_clean && (cache.walk_clean[i] || cache.own_clean[i]) {
                 let ou = o as usize;
                 let prev_r = cache.prev.nodes[ou];
                 let shift_ok = same_shift(sum_shifts(&cache.scrollers), cache.expected_shift[i]);
@@ -390,6 +414,30 @@ impl RuntimeCore {
             }
 
             #[cfg(test)] { stats.nodes_visited += 1; }
+            let cur_shift = sum_shifts(&cache.scrollers);
+            let pass1_in_control = can_use_prev && o != NONE && {
+                let pr = &cache.prev.nodes[o as usize];
+                pr.items_start != NONE && (pr.inh.bits & INH_IN_CONTROL) != 0
+            };
+            let node_flags = cache.cur.nodes[i].flags;
+            let need_repose = !pose_clean
+                || !same_shift(cur_shift, cache.expected_shift[i])
+                || ((node_flags & F_SCROLLER) != 0 && cur_in_control != pass1_in_control);
+            let rect = if (node_flags & F_SUBTREE_GONE) != 0 {
+                [0.0; 4]
+            } else if need_repose {
+                let contiguous = parent.is_none_or(|p| i < cache.ends[p]);
+                let up_pose = if contiguous { parent.map_or(root_pose, |p| cache.child_pose[p]) } else { root_pose };
+                let is_scroll_x = is_page && n.scroll_axes == ScrollAxes::X;
+                let pushed = self.is_mirrored_scroller(i, is_page, cur_in_control, modal_mask.as_ref());
+                let (r, c_pose) = self.step_mirror_pose(i, up_pose, contiguous, cur_shift, pushed, zoom, is_scroll_x);
+                cache.child_pose[i] = c_pose;
+                cache.cur.nodes[i].rect_bits = r.map(f32::to_bits);
+                pose_dirty_end = pose_dirty_end.max(end);
+                r
+            } else {
+                cache.cur.nodes[i].rect_bits.map(f32::from_bits)
+            };
             let (items_start, open_before) = (cache.cur.items.len(), cache.open_stack.len());
             let open_rec = OpenRec { end, node: i, entry_inline_gen: inline_gen, entry_flow_gen: flow_gen };
             let (next_i, own_kind, merged, inline_candidate) = {
@@ -406,7 +454,7 @@ impl RuntimeCore {
                     #[cfg(test)] items_rebuilt: &mut stats.items_rebuilt,
                     #[cfg(test)] items_reused: &mut stats.items_reused,
                 };
-                let next_i = self.emit_web_a11y_node(i, &mut state, &mut sink);
+                let next_i = self.emit_web_a11y_node(i, rect, &mut state, &mut sink);
                 (control_end, last_flow_parent, inline) = (state.control_end, state.last_flow_parent, state.inline);
                 (next_i, sink.own_kind, sink.merged, sink.inline_candidate)
             };

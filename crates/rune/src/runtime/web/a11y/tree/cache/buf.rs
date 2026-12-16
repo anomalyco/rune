@@ -9,6 +9,7 @@ use rune_motion::NodeId;
 
 use super::super::super::text::Inline;
 use super::super::super::{A11yItem, patch};
+use super::super::pose::MirrorPose;
 use super::super::{MirrorSink, OWN_NONE};
 use crate::TextCase;
 use crate::el::Flow;
@@ -195,6 +196,7 @@ pub(in super::super::super) struct MirrorTreeCache {
     pub(super) caret_group: Vec<bool>,
     pub(super) expected_shift: Vec<[f64; 2]>,
     pub(super) child_shift: Vec<[f64; 2]>,
+    pub(super) child_pose: Vec<MirrorPose>,
     pub(super) child_inh: Vec<WebInh>,
     pub(super) open_tmp: Vec<usize>,
     pub(super) open_stack: Vec<(usize, usize)>,
@@ -238,6 +240,7 @@ impl MirrorTreeCache {
         clear_if_over(&mut self.caret_group, n_cap);
         clear_if_over(&mut self.expected_shift, n_cap);
         clear_if_over(&mut self.child_shift, n_cap);
+        clear_if_over(&mut self.child_pose, n_cap);
         clear_if_over(&mut self.child_inh, n_cap);
         clear_if_over(&mut self.open_tmp, n_cap);
         clear_if_over(&mut self.open_stack, n_cap);
