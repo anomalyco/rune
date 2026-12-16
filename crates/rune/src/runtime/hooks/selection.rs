@@ -147,7 +147,7 @@ pub(crate) fn register_selection() {
 #[cold]
 #[inline(never)]
 fn register_selection_cold() {
-    rune_render::layers::register_layer_effects();
+    rune_render::layers::register_layer_isolation();
     crate::runtime::host_hooks::register_clipboard();
     crate::runtime::host_hooks::register_popup_menu();
     SELECTION_HOOK.register(SelectionHooks {

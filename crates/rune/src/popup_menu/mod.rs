@@ -117,7 +117,7 @@ pub(crate) fn register_popup_menu() {
 #[cold]
 #[inline(never)]
 fn register_popup_menu_cold() {
-    rune_render::layers::register_layer_effects(); POPUP_MENU_HOOK.register(PopupMenuHooks {
+    rune_render::layers::register_layer_isolation(); POPUP_MENU_HOOK.register(PopupMenuHooks {
         start: host::start, answer: Presenter::answer_core_impl, open: Presenter::open_core_impl,
         cancel: Presenter::cancel_core_impl, stop: Presenter::stop_impl,
         #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
