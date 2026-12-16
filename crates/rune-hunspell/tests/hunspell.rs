@@ -570,3 +570,87 @@ fn malformed_rules_and_bounds_do_not_panic() {
     map_dict.suggest(&at64, &mut out);
     assert!(out.is_empty());
 }
+
+#[test]
+fn af_flag_aliases_apply_to_dic_affix_continuations_and_add() {
+    let aff = "\
+AF 2
+AF S # plural suffix
+AF P
+SFX S Y 1
+SFX S 0 s .
+SFX P Y 1
+SFX P 0 er/1 .
+";
+    let mut dict = Dictionary::new(aff, "2\ncat/1\nwork/2\n").expect("parse AF dict");
+    assert!(dict.check("cat"));
+    assert!(dict.check("cats"));
+    assert!(dict.check("work"));
+    assert!(dict.check("worker"));
+    assert!(dict.check("workers"));
+    assert!(!dict.check("works"));
+
+    // Runtime additions honor both 1-based AF aliases and literal non-numeric flags.
+    dict.add("dog/1").expect("add aliased word");
+    assert!(dict.check("dogs"));
+    dict.add("bird/S").expect("add literal flag word");
+    assert!(dict.check("birds"));
+
+    // AF declared before FLAG still decodes using the finalized FLAG mode.
+    let before_flag = "AF 1\nAF SS\nFLAG long\nSFX SS Y 1\nSFX SS 0 s .\n";
+    let long_dict = Dictionary::new(before_flag, "1\ncat/1\n").expect("AF before FLAG long");
+    assert!(long_dict.check("cat"));
+    assert!(long_dict.check("cats"));
+
+    // AF 0 leaves the alias table empty (literal flags still apply).
+    let empty_af = Dictionary::new("AF 0\nSFX S Y 1\nSFX S 0 s .\n", "1\ncat/S\n")
+        .expect("empty AF");
+    assert!(empty_af.check("cats"));
+
+    // 0 and out-of-range numeric alias IDs are rejected cleanly in .dic and affix continuations.
+    assert!(matches!(
+        Dictionary::new("AF 1\nAF S\n", "1\ncat/0\n"),
+        Err(HunspellError::InvalidFlag { .. })
+    ));
+    assert!(matches!(
+        Dictionary::new("AF 1\nAF S\n", "1\ncat/2\n"),
+        Err(HunspellError::InvalidFlag { .. })
+    ));
+    assert!(matches!(
+        Dictionary::new("AF 1\nAF S\nSFX A Y 1\nSFX A 0 s/0 .\n", "0\n"),
+        Err(HunspellError::InvalidFlag { .. })
+    ));
+    assert!(matches!(
+        Dictionary::new("AF 1\nAF S\nSFX A Y 1\nSFX A 0 s/2 .\n", "0\n"),
+        Err(HunspellError::InvalidFlag { .. })
+    ));
+}
+
+#[test]
+fn ignore_directive_strips_chars_after_iconv_and_on_stems() {
+    let aff = "\
+SET UTF-8
+IGNORE \u{00AD}\u{064E}\u{064F}
+ICONV 1
+ICONV ~ \u{00AD}
+SFX S Y 1
+SFX S 0 s .
+";
+    let dic = "3\ncat/S\nna\u{00AD}ive\n\u{0643}\u{062A}\u{0628}\n";
+    let mut dict = Dictionary::new(aff, dic).expect("parse IGNORE dict");
+
+    assert!(dict.check("cat"));
+    assert!(dict.check("c\u{00AD}at"));
+    assert!(dict.check("c\u{00AD}a\u{00AD}t\u{00AD}s"));
+    assert!(dict.check("c~at"));
+    assert!(dict.check("naive"));
+    assert!(dict.check("na\u{00AD}ive"));
+    assert!(dict.check("\u{0643}\u{064E}\u{062A}\u{064F}\u{0628}"));
+    assert!(!dict.check("\u{00AD}\u{00AD}"));
+    assert!(!dict.check("d\u{00AD}og"));
+
+    dict.add("b\u{00AD}ird").expect("add word with ignored char");
+    assert!(dict.check("bird"));
+    assert!(dict.check("bi\u{00AD}rd"));
+    assert_eq!(dict.add("\u{00AD}\u{00AD}").unwrap_err(), HunspellError::EmptyWord);
+}

@@ -59,7 +59,14 @@ impl Dictionary {
         let mut flags = FlagSetPool::new();
         let mut flag_index: BTreeMap<Box<[Flag]>, u16> = BTreeMap::new();
         let aff_data = parse_aff(aff, &mut flags, &mut flag_index)?;
-        let words = WordList::parse(dic, aff_data.flag_mode, flags, flag_index)?;
+        let words = WordList::parse(
+            dic,
+            aff_data.flag_mode,
+            &aff_data.flag_aliases,
+            &aff_data.ignore_chars,
+            flags,
+            flag_index,
+        )?;
         Ok(Self {
             aff: aff_data,
             words,
@@ -81,7 +88,12 @@ impl Dictionary {
     /// Parses and adds a single `.dic` line (honoring `\/` and `\\` escapes and optional `/flags`)
     /// to the dictionary's runtime word table.
     pub fn add(&mut self, word: &str) -> Result<(), HunspellError> {
-        self.words.add_line(word, self.aff.flag_mode)
+        self.words.add_line(
+            word,
+            self.aff.flag_mode,
+            &self.aff.flag_aliases,
+            &self.aff.ignore_chars,
+        )
     }
 
     /// Returns the total number of stored stem entries, including runtime additions.

@@ -17,7 +17,7 @@ use crate::flags::EMPTY_FLAG_SET;
 use crate::flags::Flag;
 use crate::flags::FlagMode;
 use crate::flags::FlagSetPool;
-use crate::flags::decode_flags;
+use crate::flags::decode_flags_or_alias;
 
 /// Compact 8-byte stem descriptor referencing a contiguous UTF-8 arena and [`FlagSetPool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +42,8 @@ impl WordList {
     pub(crate) fn parse(
         dic: &str,
         flag_mode: FlagMode,
+        flag_aliases: &[u16],
+        ignore_chars: &[char],
         mut flags: FlagSetPool,
         mut flag_index: BTreeMap<Box<[Flag]>, u16>,
     ) -> Result<Self, HunspellError> {
@@ -71,14 +73,24 @@ impl WordList {
             if trimmed_end.is_empty() {
                 continue;
             }
-            parse_dic_line(trimmed_end, flag_mode, line_no, &mut stem_buf, &mut flag_buf)?;
+            let alias_idx = parse_dic_line(
+                trimmed_end,
+                flag_mode,
+                flag_aliases,
+                ignore_chars,
+                line_no,
+                &mut stem_buf,
+                &mut flag_buf,
+            )?;
             if stem_buf.is_empty() {
                 continue;
             }
             if entries.len() >= MAX_DIC_WORDS {
                 return Err(HunspellError::LimitExceeded);
             }
-            let flag_idx = if flag_buf.is_empty() {
+            let flag_idx = if let Some(id) = alias_idx {
+                id
+            } else if flag_buf.is_empty() {
                 EMPTY_FLAG_SET
             } else {
                 flags.intern_indexed(&mut flag_buf, &mut flag_index)?
@@ -152,7 +164,13 @@ impl WordList {
 
     /// Parses a single `.dic` line (supporting `\/` and `\\` escapes and optional `/flags`) and
     /// inserts it into the runtime side arena.
-    pub(crate) fn add_line(&mut self, line: &str, flag_mode: FlagMode) -> Result<(), HunspellError> {
+    pub(crate) fn add_line(
+        &mut self,
+        line: &str,
+        flag_mode: FlagMode,
+        flag_aliases: &[u16],
+        ignore_chars: &[char],
+    ) -> Result<(), HunspellError> {
         if line.contains(['\n', '\r']) {
             return Err(HunspellError::InvalidWord);
         }
@@ -162,14 +180,24 @@ impl WordList {
         }
         let mut stem_buf = String::new();
         let mut flag_buf: Vec<Flag> = Vec::new();
-        parse_dic_line(trimmed, flag_mode, 1, &mut stem_buf, &mut flag_buf)?;
+        let alias_idx = parse_dic_line(
+            trimmed,
+            flag_mode,
+            flag_aliases,
+            ignore_chars,
+            1,
+            &mut stem_buf,
+            &mut flag_buf,
+        )?;
         if stem_buf.is_empty() {
             return Err(HunspellError::EmptyWord);
         }
         if self.added_entries.len() >= MAX_DIC_WORDS {
             return Err(HunspellError::LimitExceeded);
         }
-        let flag_idx = if flag_buf.is_empty() {
+        let flag_idx = if let Some(id) = alias_idx {
+            id
+        } else if flag_buf.is_empty() {
             EMPTY_FLAG_SET
         } else {
             self.flags.intern_linear(&mut flag_buf)?
@@ -280,10 +308,12 @@ fn compact_sorted_arena(raw_arena: &str, entries: &mut [StemEntry]) -> Box<str> 
 fn parse_dic_line(
     line: &str,
     flag_mode: FlagMode,
+    flag_aliases: &[u16],
+    ignore_chars: &[char],
     line_no: usize,
     stem_buf: &mut String,
     flag_buf: &mut Vec<Flag>,
-) -> Result<(), HunspellError> {
+) -> Result<Option<u16>, HunspellError> {
     stem_buf.clear();
     flag_buf.clear();
     let head = line.split_once('\t').map_or(line, |(h, _)| h);
@@ -320,12 +350,16 @@ fn parse_dic_line(
     while stem_buf.ends_with(' ') {
         stem_buf.pop();
     }
+    if !ignore_chars.is_empty() {
+        stem_buf.retain(|ch| !ignore_chars.contains(&ch));
+    }
     if let Some(pos) = slash_pos {
         let after = &head[pos + 1..];
         let flag_tok = after.split_once(' ').map_or(after, |(f, _)| f);
-        decode_flags(flag_mode, flag_tok, line_no, flag_buf)?;
+        decode_flags_or_alias(flag_mode, flag_aliases, flag_tok, line_no, flag_buf)
+    } else {
+        Ok(None)
     }
-    Ok(())
 }
 
 /// Returns `true` if `s` starts with a two-letter lowercase Hunspell morph tag (`po:`, `st:`, ...).

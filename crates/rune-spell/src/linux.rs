@@ -1,4 +1,4 @@
-//! Linux spell checker using installed system Hunspell dictionaries via `spellbook`.
+//! Linux spell checker using installed system Hunspell dictionaries via `rune-hunspell`.
 //!
 //! Dictionary discovery follows the Hunspell / freedesktop Linux lookup order (`DICPATH`,
 //! `$XDG_DATA_HOME/hunspell` or `~/.local/share/hunspell`, `$XDG_DATA_DIRS/*/hunspell`,
@@ -55,7 +55,7 @@ pub(crate) struct DictEntry {
 struct LoadedDict {
     tag: String,
     bytes: usize,
-    dict: Arc<RwLock<spellbook::Dictionary>>,
+    dict: Arc<RwLock<rune_hunspell::Dictionary>>,
 }
 
 struct LoadedState {
@@ -121,20 +121,20 @@ impl LinuxBackend {
 
     /// Returns the loaded dictionaries for `generation` and `active`, reading and parsing any
     /// newly active `.aff`/`.dic` pairs outside the state lock and dropping deselected ones.
-    fn ensure_loaded(&self, generation: u64, active: &[String], current_generation: impl Fn() -> u64) -> Vec<Arc<RwLock<spellbook::Dictionary>>> {
+    fn ensure_loaded(&self, generation: u64, active: &[String], current_generation: impl Fn() -> u64) -> Vec<Arc<RwLock<rune_hunspell::Dictionary>>> {
         let (existing, learned) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.generation == generation {
                 return state.dicts.iter().map(|d| Arc::clone(&d.dict)).collect();
             }
-            let existing: Vec<(String, usize, Arc<RwLock<spellbook::Dictionary>>)> =
+            let existing: Vec<(String, usize, Arc<RwLock<rune_hunspell::Dictionary>>)> =
                 state.dicts.iter().map(|d| (d.tag.clone(), d.bytes, Arc::clone(&d.dict))).collect();
             (existing, state.learned.clone())
         };
 
         let catalog = self.catalog();
         let mut next: Vec<LoadedDict> = Vec::with_capacity(active.len().min(MAX_LOADED_DICTS));
-        let mut newly_created: Vec<Arc<RwLock<spellbook::Dictionary>>> = Vec::new();
+        let mut newly_created: Vec<Arc<RwLock<rune_hunspell::Dictionary>>> = Vec::new();
         let mut total_bytes: usize = 0;
 
         for wanted in active.iter().take(MAX_LOADED_DICTS) {
@@ -179,7 +179,7 @@ impl LinuxBackend {
             if state.generation == generation {
                 (state.dicts.iter().map(|d| Arc::clone(&d.dict)).collect(), Vec::new())
             } else if current_generation() == generation {
-                let handles: Vec<Arc<RwLock<spellbook::Dictionary>>> = next.iter().map(|d| Arc::clone(&d.dict)).collect();
+                let handles: Vec<Arc<RwLock<rune_hunspell::Dictionary>>> = next.iter().map(|d| Arc::clone(&d.dict)).collect();
                 let extra = extra(&state);
                 state.generation = generation;
                 state.dicts = next;
@@ -208,7 +208,7 @@ impl LinuxBackend {
             return Vec::new();
         }
         let guards: Vec<_> = dicts.iter().map(|d| d.read().unwrap_or_else(|e| e.into_inner())).collect();
-        let refs: Vec<&spellbook::Dictionary> = guards.iter().map(|g| &**g).collect();
+        let refs: Vec<&rune_hunspell::Dictionary> = guards.iter().map(|g| &**g).collect();
         hunspell::misspelled(&refs, text)
     }
 
@@ -218,7 +218,7 @@ impl LinuxBackend {
             return Vec::new();
         }
         let guards: Vec<_> = dicts.iter().map(|d| d.read().unwrap_or_else(|e| e.into_inner())).collect();
-        let refs: Vec<&spellbook::Dictionary> = guards.iter().map(|g| &**g).collect();
+        let refs: Vec<&rune_hunspell::Dictionary> = guards.iter().map(|g| &**g).collect();
         hunspell::suggest(&refs, word)
     }
 
@@ -227,7 +227,7 @@ impl LinuxBackend {
         if word.is_empty() || word.len() > MAX_LEARNED_WORD_BYTES {
             return;
         }
-        let dicts: Vec<Arc<RwLock<spellbook::Dictionary>>> = {
+        let dicts: Vec<Arc<RwLock<rune_hunspell::Dictionary>>> = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.learned.len() < MAX_LEARNED_WORDS && !state.learned.iter().any(|w| w == word) {
                 state.learned.push(word.to_owned());

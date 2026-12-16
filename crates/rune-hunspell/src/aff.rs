@@ -10,6 +10,8 @@ use alloc::vec::Vec;
 
 use crate::condition::Condition;
 use crate::condition::ConditionPool;
+use crate::error::HunspellError;
+use crate::error::MAX_ARENA_BYTES;
 use crate::error::MAX_WORD_BYTES;
 use crate::flags::Flag;
 use crate::flags::FlagMode;
@@ -254,10 +256,79 @@ pub(crate) struct SpecialFlags {
     pub(crate) compound_end: Option<Flag>,
 }
 
+/// Strips any character in `ignore` from `word`, borrowing `word` without allocating when
+/// `ignore` is empty or matches no character in `word`.
+#[inline]
+pub(crate) fn strip_ignored<'a>(word: &'a str, ignore: &[char]) -> Cow<'a, str> {
+    if ignore.is_empty() || !word.chars().any(|ch| ignore.contains(&ch)) {
+        return Cow::Borrowed(word);
+    }
+    Cow::Owned(word.chars().filter(|ch| !ignore.contains(ch)).collect())
+}
+
+/// Collects deduplicated Unicode scalars from an `IGNORE` directive token.
+pub(super) fn parse_ignore_chars(raw: &str) -> Box<[char]> {
+    let mut out = Vec::new();
+    for ch in raw.chars() {
+        if !out.contains(&ch) {
+            out.push(ch);
+        }
+    }
+    out.into_boxed_slice()
+}
+
+/// Strips `ignore` characters from every affix rule's `add` string before bucketing, re-appending
+/// only modified strings into `strings`.
+pub(super) fn strip_affix_adds(
+    rules: &mut [AffixRule],
+    strings: &mut String,
+    ignore: &[char],
+) -> Result<(), HunspellError> {
+    for rule in rules.iter_mut() {
+        let start = rule.add_off as usize;
+        let end = start + usize::from(rule.add_len);
+        let add = &strings[start..end];
+        if !add.chars().any(|ch| ignore.contains(&ch)) {
+            continue;
+        }
+        let cleaned: String = add.chars().filter(|ch| !ignore.contains(ch)).collect();
+        if cleaned.is_empty() {
+            rule.add_off = 0;
+            rule.add_len = 0;
+            continue;
+        }
+        let next_len = strings
+            .len()
+            .checked_add(cleaned.len())
+            .ok_or(HunspellError::LimitExceeded)?;
+        if next_len > MAX_ARENA_BYTES {
+            return Err(HunspellError::LimitExceeded);
+        }
+        let off = u32::try_from(strings.len()).map_err(|_| HunspellError::LimitExceeded)?;
+        let len = u16::try_from(cleaned.len()).map_err(|_| HunspellError::WordTooLong)?;
+        strings.push_str(&cleaned);
+        rule.add_off = off;
+        rule.add_len = len;
+    }
+    Ok(())
+}
+
+/// Populates Hunspell's default hyphen `BREAK` rules when no `BREAK` directive was declared.
+pub(super) fn push_default_breaks(breaks: &mut Vec<BreakRule>) {
+    for anchor in [BreakAnchor::Start, BreakAnchor::End, BreakAnchor::Anywhere] {
+        breaks.push(BreakRule {
+            anchor,
+            pattern: Box::from("-"),
+        });
+    }
+}
+
 /// Parsed, immutable Hunspell affix configuration.
 #[derive(Clone, Debug)]
 pub(crate) struct AffixData {
     pub(crate) flag_mode: FlagMode,
+    pub(crate) flag_aliases: Box<[u16]>,
+    pub(crate) ignore_chars: Box<[char]>,
     pub(crate) try_chars: Box<str>,
     pub(crate) key_layout: Box<str>,
     pub(crate) wordchars: Box<str>,

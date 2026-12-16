@@ -16,6 +16,9 @@ use super::ConvTable;
 use super::DEFAULT_COMPOUND_MIN;
 use super::RepRule;
 use super::SpecialFlags;
+use super::parse_ignore_chars;
+use super::push_default_breaks;
+use super::strip_affix_adds;
 use crate::condition::ConditionPool;
 use crate::error::HunspellError;
 use crate::error::MAX_AFFIX_RULES;
@@ -28,8 +31,9 @@ use crate::flags::EMPTY_FLAG_SET;
 use crate::flags::Flag;
 use crate::flags::FlagMode;
 use crate::flags::FlagSetPool;
-use crate::flags::decode_flags;
 use crate::flags::decode_single_flag;
+use crate::flags::push_flag_alias;
+use crate::flags::resolve_flag_set;
 
 /// Explicit parser state for multi-line `.aff` table blocks.
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +45,7 @@ enum BlockState {
 
 #[derive(Clone, Copy, Debug)]
 enum TableKind {
+    Af,
     Break,
     Iconv,
     Oconv,
@@ -51,6 +56,7 @@ enum TableKind {
 impl TableKind {
     const fn keyword(self) -> &'static str {
         match self {
+            Self::Af => "AF",
             Self::Break => "BREAK",
             Self::Iconv => "ICONV",
             Self::Oconv => "OCONV",
@@ -62,6 +68,8 @@ impl TableKind {
 
 struct AffBuilder {
     flag_mode: FlagMode,
+    flag_aliases: Vec<u16>,
+    ignore_chars: Box<[char]>,
     try_chars: String,
     key_layout: Box<str>,
     wordchars: Box<str>,
@@ -87,6 +95,8 @@ impl AffBuilder {
     fn new(flag_mode: FlagMode) -> Self {
         Self {
             flag_mode,
+            flag_aliases: Vec::new(),
+            ignore_chars: Box::new([]),
             try_chars: String::new(),
             key_layout: Box::from(""),
             wordchars: Box::from(""),
@@ -132,26 +142,21 @@ impl AffBuilder {
         decode_single_flag(self.flag_mode, tok, line, &mut self.flag_buf)
     }
 
-    fn finish(mut self) -> AffixData {
+    fn finish(mut self) -> Result<AffixData, HunspellError> {
         if !self.has_break {
-            self.breaks.push(BreakRule {
-                anchor: BreakAnchor::Start,
-                pattern: Box::from("-"),
-            });
-            self.breaks.push(BreakRule {
-                anchor: BreakAnchor::End,
-                pattern: Box::from("-"),
-            });
-            self.breaks.push(BreakRule {
-                anchor: BreakAnchor::Anywhere,
-                pattern: Box::from("-"),
-            });
+            push_default_breaks(&mut self.breaks);
+        }
+        if !self.ignore_chars.is_empty() {
+            strip_affix_adds(&mut self.prefixes, &mut self.strings, &self.ignore_chars)?;
+            strip_affix_adds(&mut self.suffixes, &mut self.strings, &self.ignore_chars)?;
         }
         self.conditions.shrink_to_fit();
         let prefixes = AffixTable::build(self.prefixes, &self.strings, true);
         let suffixes = AffixTable::build(self.suffixes, &self.strings, false);
-        AffixData {
+        Ok(AffixData {
             flag_mode: self.flag_mode,
+            flag_aliases: self.flag_aliases.into_boxed_slice(),
+            ignore_chars: self.ignore_chars,
             try_chars: self.try_chars.into_boxed_str(),
             key_layout: self.key_layout,
             wordchars: self.wordchars,
@@ -169,7 +174,7 @@ impl AffBuilder {
             conditions: self.conditions,
             prefixes,
             suffixes,
-        }
+        })
     }
 }
 
@@ -206,7 +211,7 @@ pub(crate) fn parse_aff(
         state = parse_directive(kw, &mut parts, line, &mut b)?;
     }
 
-    Ok(b.finish())
+    b.finish()
 }
 
 fn scan_flag_mode(aff: &str) -> Result<FlagMode, HunspellError> {
@@ -269,6 +274,10 @@ fn try_consume_block(
                 return Ok(None);
             }
             match kind {
+                TableKind::Af => {
+                    let raw = parts.next().ok_or(HunspellError::InvalidDirective { line })?;
+                    push_flag_alias(&mut b.flag_aliases, b.flag_mode, raw, line, &mut b.flag_buf, pool, flag_index)?;
+                }
                 TableKind::Break => {
                     let pat = parts.next().ok_or(HunspellError::InvalidDirective { line })?;
                     if let Some(rule) = parse_break_rule(pat) {
@@ -321,8 +330,7 @@ fn parse_affix_entry(
     };
     let add = if add_raw == "0" { "" } else { add_raw };
     let cont_flags = if let Some(raw) = cont_raw {
-        decode_flags(b.flag_mode, raw, line, &mut b.flag_buf)?;
-        pool.intern_indexed(&mut b.flag_buf, flag_index)?
+        resolve_flag_set(b.flag_mode, &b.flag_aliases, raw, line, &mut b.flag_buf, pool, flag_index)?
     } else {
         EMPTY_FLAG_SET
     };
@@ -377,6 +385,7 @@ fn parse_directive(
                 }
             }
         }
+        "IGNORE" => b.ignore_chars = parse_ignore_chars(parts.next().unwrap_or("")),
         "KEY" => b.key_layout = Box::from(parts.next().unwrap_or("")),
         "WORDCHARS" => b.wordchars = Box::from(parts.next().unwrap_or("")),
         "NOSUGGEST" => b.special.nosuggest = Some(b.single_flag(parts.next(), line)?),
@@ -393,8 +402,9 @@ fn parse_directive(
         "COMPOUNDEND" => b.special.compound_end = Some(b.single_flag(parts.next(), line)?),
         "COMPOUNDMIN" => b.compound_min = parse_usize(parts.next(), line)?.max(1),
         "FULLSTRIP" => b.fullstrip = true,
-        "BREAK" | "ICONV" | "OCONV" | "REP" | "MAP" => {
+        "AF" | "BREAK" | "ICONV" | "OCONV" | "REP" | "MAP" => {
             let kind = match kw {
+                "AF" => TableKind::Af,
                 "BREAK" => {
                     b.has_break = true;
                     b.breaks.clear();
