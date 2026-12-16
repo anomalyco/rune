@@ -173,13 +173,67 @@ fn scale_opacity_sanitizes_invalid_factors_and_preserves_payloads() {
         assert_eq!(inst.params[2], grad.params[2]);
     }
 
-    // Factor 1.0 is a bit-exact no-op (even for `-0.0` channels).
-    let mut noop = grad;
-    noop.scale_opacity(1.0);
-    assert_eq!(noop.border[0].to_bits(), (-0.0_f32).to_bits());
-    assert_eq!(noop.params[3].to_bits(), 0.75_f32.to_bits());
+    // Factor 1.0 and finite factors > 1.0 clamp to 1.0 (bit-exact no-op; opaque stays 1.0).
+    let opaque_rect = Instance {
+        fill: [0.25, 0.5, 0.75, 1.0],
+        border: [0.1, 0.2, 0.3, 1.0],
+        params: [1.0, KIND_RECT, 0.0, 1.0],
+        ..Instance::zeroed()
+    };
+    let translucent_layer = Instance::begin_layer(
+        [0.0, 0.0, 100.0, 100.0],
+        NO_CLIP,
+        LayerSpec { opacity: 0.75, ..Default::default() },
+    );
+    for factor in [1.0, 1.5, 2.0, f32::MAX] {
+        let mut noop = grad;
+        noop.scale_opacity(factor);
+        assert_eq!(noop.border[0].to_bits(), (-0.0_f32).to_bits(), "factor={factor:?}");
+        assert_eq!(noop.params[3].to_bits(), 0.75_f32.to_bits(), "factor={factor:?}");
 
-    // Perspective and fade-stops layers only zero `fill[3]`, leaving packed payloads intact.
+        let mut rect = opaque_rect;
+        rect.scale_opacity(factor);
+        assert_eq!(rect.fill.map(f32::to_bits), opaque_rect.fill.map(f32::to_bits));
+        assert_eq!(rect.border.map(f32::to_bits), opaque_rect.border.map(f32::to_bits));
+        assert_eq!(rect.params[3].to_bits(), 1.0_f32.to_bits());
+
+        let mut layer = translucent_layer;
+        layer.scale_opacity(factor);
+        assert_eq!(layer.fill[3].to_bits(), 0.75_f32.to_bits());
+    }
+
+    // Affine layers store the hardware-bilinear flag in `fill[0]` and must scale only `fill[3]`.
+    let mut affine_base = Instance::begin_layer(
+        [0.0, 0.0, 100.0, 100.0],
+        NO_CLIP,
+        LayerSpec { opacity: 0.75, ..Default::default() },
+    )
+    .affine([1.25, 0.0, 0.0, 1.25, 4.0, 6.0]);
+    affine_base.fill[0] = 1.0;
+    let mut affine_half = affine_base;
+    affine_half.scale_opacity(0.5);
+    assert_eq!(affine_half.fill[0].to_bits(), 1.0_f32.to_bits());
+    assert_eq!(affine_half.fill[1].to_bits(), 0);
+    assert_eq!(affine_half.fill[2].to_bits(), 0);
+    assert_eq!(affine_half.fill[3].to_bits(), 0.375_f32.to_bits());
+    assert_eq!(affine_half.params[3], LAYER_AFFINE_PARAM);
+    assert_eq!(affine_half.border, affine_base.border);
+    assert_eq!(affine_half.uv, affine_base.uv);
+
+    for factor in bad_factors {
+        let mut inst = affine_base;
+        inst.scale_opacity(factor);
+        assert_eq!(inst.fill[0].to_bits(), 1.0_f32.to_bits(), "factor={factor:?}");
+        assert_eq!(inst.fill[3].to_bits(), 0, "factor={factor:?}");
+        assert_eq!(inst.params[3], LAYER_AFFINE_PARAM);
+    }
+
+    let mut affine_over = affine_base;
+    affine_over.scale_opacity(2.0);
+    assert_eq!(affine_over.fill[0].to_bits(), 1.0_f32.to_bits());
+    assert_eq!(affine_over.fill[3].to_bits(), 0.75_f32.to_bits());
+
+    // Perspective and fade-stops layers only scale `fill[3]`, leaving packed payloads intact.
     let mut persp_base = Instance::begin_layer(
         [0.0, 0.0, 100.0, 100.0],
         NO_CLIP,

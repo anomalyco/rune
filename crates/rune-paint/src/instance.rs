@@ -682,20 +682,24 @@ impl Instance {
         }
     }
 
-    /// Scales only the colour and opacity fields of this instance by `opacity`, leaving
+    /// Scales only the colour and opacity fields of this instance by `opacity` (clamping finite
+    /// positive factors to `1.0` and mapping non-finite or non-positive factors to `0.0`), leaving
     /// non-colour payloads (outline glyph records, wrapped-image placement rects, layer pivots,
-    /// effect marks, wrap modes, etc.) untouched.
+    /// affine/perspective/fade-stops layer payloads, effect marks, wrap modes, etc.) untouched.
     #[doc(hidden)]
     pub fn scale_opacity(&mut self, opacity: f32) {
+        let opacity = if opacity.is_finite() && opacity > 0.0 { opacity.min(1.0) } else { 0.0 };
         if opacity == 1.0 {
             return;
         }
         let Some(kind) = self.kind() else {
             return;
         };
-        let opacity = if opacity.is_finite() && opacity > 0.0 { opacity } else { 0.0 };
         let scale_ch = |v: f32| if opacity == 0.0 { 0.0 } else { v * opacity };
-        if self.is_perspective_layer() || self.layer_fade_stops().is_some() {
+        if self.is_affine_layer()
+            || self.is_perspective_layer()
+            || self.layer_fade_stops().is_some()
+        {
             self.fill[3] = scale_ch(self.fill[3]);
             return;
         }
