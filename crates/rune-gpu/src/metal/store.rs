@@ -113,7 +113,7 @@ impl CopyPlan {
         if self.len <= 1 {
             return;
         }
-        self.spans[..self.len].sort_unstable_by_key(|&(start, _)| start);
+        rune_core::sort::small_sort_unstable_by(&mut self.spans[..self.len], |a, b| a.0 < b.0);
         let mut merged = 0usize;
         for i in 0..self.len {
             let (start, end) = self.spans[i];

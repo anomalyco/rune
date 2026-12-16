@@ -285,7 +285,9 @@ pub(crate) fn peek_matching_active_surfaces(
             }
         }
     }
-    matched.sort_unstable_by_key(|slot| Arc::as_ptr(slot).addr());
+    rune_core::sort::small_sort_unstable_by(&mut matched, |a, b| {
+        Arc::as_ptr(a).addr() < Arc::as_ptr(b).addr()
+    });
     matched
 }
 

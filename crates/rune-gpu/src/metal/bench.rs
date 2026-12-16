@@ -217,7 +217,10 @@ pub fn dispatch_overhead() {
             runs[writes * 2 + 1].push(measure(&direct, writes));
         }
     }
-    let median = |mut v: Vec<f64>| { v.sort_unstable_by(f64::total_cmp); (v[1] + v[2]) / 2.0 };
+    let median = |mut v: Vec<f64>| {
+        rune_core::sort::small_sort_unstable_by(&mut v, |a, b| a.total_cmp(b).is_lt());
+        (v[1] + v[2]) / 2.0
+    };
     for writes in [0, 1] {
         let (w, d) = (median(runs[writes * 2].clone()), median(runs[writes * 2 + 1].clone()));
         println!("writes={writes} kinstr/frame: crate::custom {w:.1}, direct {d:.1}, custom adds {:.1} (rounds {:.1?} vs {:.1?})",

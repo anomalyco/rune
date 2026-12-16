@@ -295,7 +295,9 @@ pub(super) fn cluster_aabbs_into(dash: &mut DashScratch, extra_pad: f64) {
     dash.order.clear();
     dash.order.extend(0..count);
     // Unique indices break equal-`min_x` ties deterministically.
-    dash.order.sort_unstable_by(|&a, &b| boxes[a][0].total_cmp(&boxes[b][0]).then(a.cmp(&b)));
+    crate::sort::small_sort_unstable_by(&mut dash.order, |&a, &b| {
+        boxes[a][0].total_cmp(&boxes[b][0]).then(a.cmp(&b)).is_lt()
+    });
     let pad_of = |b: [f64; 4]| (b[2] - b[0]).max(b[3] - b[1]).max(1.0) * 1e-5 + extra_pad;
     let max_pad = boxes.iter().fold(extra_pad, |acc, &b| acc.max(pad_of(b)));
 

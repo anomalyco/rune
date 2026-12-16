@@ -247,7 +247,15 @@ fn build_track_from_raw<T: VectorLerp>(mut keys: Vec<RawKey<T>>, default: T) -> 
         return Track::constant(keys.pop().map_or(default, |k| k.value));
     }
     // Keep stable sort so equal-timestamp keyframes preserve step-discontinuity order.
-    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    crate::sort::sort_by_u64_key_stable(&mut keys, |k| {
+        let bits = k.time.to_bits();
+        let mask = if bits & (1u64 << 63) != 0 {
+            u64::MAX
+        } else {
+            1u64 << 63
+        };
+        bits ^ mask
+    });
     let mut out: Vec<TrackKey<T>> = Vec::with_capacity(keys.len());
     let mut started = false;
     for idx in 0..keys.len() {

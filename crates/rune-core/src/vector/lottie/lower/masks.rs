@@ -149,7 +149,7 @@ fn sample_rect_to_path(
         .chain(size.iter_keys().map(|k| k.time))
         .chain(radius.iter_keys().map(|k| k.time))
         .collect();
-    times.sort_unstable_by(f32::total_cmp);
+    crate::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
     times.truncate(ctx.limits.max_keyframes);
     let mut keys: Vec<TrackKey<Path>> = Vec::with_capacity(times.len());
@@ -177,7 +177,7 @@ fn sample_ellipse_to_path(
         .map(|k| k.time)
         .chain(radius.iter_keys().map(|k| k.time))
         .collect();
-    times.sort_unstable_by(f32::total_cmp);
+    crate::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
     times.truncate(ctx.limits.max_keyframes);
     let mut keys: Vec<TrackKey<Path>> = Vec::with_capacity(times.len());
@@ -208,7 +208,7 @@ fn transform_path_track(
     if times.is_empty() {
         times.push(0.0);
     }
-    times.sort_unstable_by(f32::total_cmp);
+    crate::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
     times.truncate(ctx.limits.max_keyframes);
     let extra_keys = times.len().saturating_sub(path.key_count() + xform.key_count());

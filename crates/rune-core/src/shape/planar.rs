@@ -154,7 +154,13 @@ pub(super) fn scale_eps(contours: &[Vec<[f64; 2]>]) -> f64 {
 pub(super) fn has_intersections_or_touches(contours: &[Vec<[f64; 2]>], eps: f64) -> bool {
     let segs = build_segs(contours);
     let mut order: Vec<usize> = (0..segs.len()).collect();
-    order.sort_unstable_by(|&i, &j| segs[i].min_x.total_cmp(&segs[j].min_x).then_with(|| i.cmp(&j)));
+    crate::sort::small_sort_unstable_by(&mut order, |&i, &j| {
+        segs[i]
+            .min_x
+            .total_cmp(&segs[j].min_x)
+            .then_with(|| i.cmp(&j))
+            .is_lt()
+    });
 
     for idx_a in 0..order.len() {
         let i = order[idx_a];
@@ -329,7 +335,13 @@ pub(super) fn extract_boundary_loops(
 
     // Step 1: X-sweep AABB intersection and collinear-overlap splitting.
     let mut order: Vec<usize> = (0..segs.len()).collect();
-    order.sort_unstable_by(|&i, &j| segs[i].min_x.total_cmp(&segs[j].min_x).then_with(|| i.cmp(&j)));
+    crate::sort::small_sort_unstable_by(&mut order, |&i, &j| {
+        segs[i]
+            .min_x
+            .total_cmp(&segs[j].min_x)
+            .then_with(|| i.cmp(&j))
+            .is_lt()
+    });
 
     for idx_a in 0..order.len() {
         let i = order[idx_a];
@@ -390,7 +402,9 @@ pub(super) fn extract_boundary_loops(
         }
     }
 
-    splits.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    crate::sort::small_sort_unstable_by(&mut splits, |a, b| {
+        a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).is_lt()
+    });
 
     // Step 2: Subdivide segments, snap vertices, and aggregate net winding multiplicity per edge.
     let mut pool = VertexPool::new(eps, segs.len().saturating_add(splits.len() / 2));
@@ -442,7 +456,7 @@ pub(super) fn extract_boundary_loops(
         .filter(|&(_, m)| m != 0)
         .map(|((u, v), m)| (u, v, m))
         .collect();
-    edges.sort_unstable_by_key(|&(u, v, _)| (u, v));
+    crate::sort::small_sort_unstable_by(&mut edges, |a, b| (a.0, a.1) < (b.0, b.1));
 
     if edges.is_empty() {
         return Loops { vertices: verts, outers: Vec::new(), holes: Vec::new() };
@@ -467,8 +481,8 @@ pub(super) fn extract_boundary_loops(
             });
         }
     }
-    sweep_edges.sort_unstable_by(|a, b| a.y_lo.total_cmp(&b.y_lo));
-    queries.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    crate::sort::small_sort_unstable_by(&mut sweep_edges, |a, b| a.y_lo.total_cmp(&b.y_lo).is_lt());
+    crate::sort::small_sort_unstable_by(&mut queries, |a, b| a.0.total_cmp(&b.0).is_lt());
 
     let mut active: Vec<SweepEdge> = Vec::new();
     let mut next_add = 0usize;
@@ -610,8 +624,11 @@ fn trace_cycles(verts: &[[f64; 2]], dir_edges: &[(usize, usize)]) -> Vec<Vec<usi
         }
         // Sort in descending angle order so the filled wedge on the left of an incoming edge is
         // swept by advancing forward in the sorted ring to the next outgoing edge.
-        list.sort_unstable_by(|a, b| {
-            b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1))
+        crate::sort::small_sort_unstable_by(list, |a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+                .is_lt()
         });
         let m = list.len();
         taken_out.clear();

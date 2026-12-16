@@ -185,11 +185,12 @@ pub fn pair_spans(marks: &[(&'static str, Instant)]) -> Vec<Span> {
             })
         })
         .collect();
-    out.sort_unstable_by(|a, b| {
+    crate::sort::small_sort_unstable_by(&mut out, |a, b| {
         a.begin
             .cmp(&b.begin)
             .then(a.end.cmp(&b.end))
             .then(a.name.cmp(b.name))
+            .is_lt()
     });
     out
 }

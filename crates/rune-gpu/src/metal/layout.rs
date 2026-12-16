@@ -219,7 +219,7 @@ impl BindGroupLayout {
     ) -> Self {
         let label = desc.label.unwrap_or("bind group layout");
         let mut entries = desc.entries.to_vec();
-        entries.sort_unstable_by_key(|e| e.binding);
+        rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| a.binding < b.binding);
         for entry in &entries {
             if let Err(msg) = crate::external_texture::validate_bind_group_layout_entry(device_features, entry, label)
             {
@@ -235,7 +235,7 @@ impl BindGroupLayout {
     #[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
     pub(super) fn from_entries_unchecked(entries: &[crate::types::BindGroupLayoutEntry]) -> Self {
         let mut sorted = entries.to_vec();
-        sorted.sort_unstable_by_key(|e| e.binding);
+        rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| a.binding < b.binding);
         BindGroupLayout { entries: sorted.into(), valid: true }
     }
 }

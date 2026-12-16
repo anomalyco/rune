@@ -107,7 +107,7 @@ fn ear_clip_simple(
     let use_x_index = !x_sorted.is_empty();
     if use_x_index {
         for (i, slot) in x_sorted.iter_mut().enumerate() { *slot = (points[i][0], i as u32); }
-        x_sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        crate::sort::small_sort_unstable_by(x_sorted, |a, b| a.0.total_cmp(&b.0).is_lt());
     }
     let sign = if ccw { 1.0_f64 } else { -1.0_f64 };
     let (mut x_len, mut m, mut head, mut curr, mut misses) = (n, n, 0_usize, 0_usize, 0_usize);
