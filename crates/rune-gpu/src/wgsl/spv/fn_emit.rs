@@ -19,7 +19,7 @@ pub(super) enum LocalSlot {
     HandlePtr { ptr_id: u32, ty: Type },
 }
 
-enum OutputSink {
+pub(super) enum OutputSink {
     None,
     Single(IoField),
     Struct { fields: Vec<IoField> },
@@ -31,9 +31,9 @@ pub(super) struct FnCtx<'a, 'b> {
     pub(super) body: Vec<u32>,
     pub(super) locals: HashMap<String, LocalSlot>,
     pub(super) const_visiting: HashSet<String>,
-    ret_ty: Type,
-    output_sink: OutputSink,
-    terminated: bool,
+    pub(super) ret_ty: Type,
+    pub(super) output_sink: OutputSink,
+    pub(super) terminated: bool,
     loop_stack: Vec<(u32, u32)>, // (merge_label, continue_label)
 }
 
@@ -90,7 +90,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     };
     ctx.emit_block(&f.body)?;
     if !ctx.terminated {
-        push_inst(&mut ctx.body, OP_RETURN, &[]);
+        ctx.emit_unreachable_return()?;
     }
     ctx.b.functions.extend_from_slice(&header);
     ctx.b.functions.extend_from_slice(&ctx.vars);
@@ -297,21 +297,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     _ => dst_ty.clone(),
                 };
                 let mut val = self.emit_expr(rhs, Some(&rhs_hint))?;
+                let sc = self.lvalue_storage_class(lhs);
                 if *op != AssignOp::Assign {
-                    let dst_spv = self.b.intern_type(self.b.spv_type_for(&dst_ty, false)?)?;
-                    let cur_id = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_LOAD, &[dst_spv, cur_id, ptr_id]);
-                    let bin_op = matrix::assign_op_to_bin(*op);
-                    val = self.emit_binary_vals(bin_op, Val { id: cur_id, ty: dst_ty.clone() }, val)?;
+                    let cur = self.load_from_ptr(ptr_id, &dst_ty, sc)?;
+                    val = self.emit_binary_vals(matrix::assign_op_to_bin(*op), cur, val)?;
                 }
                 val = self.coerce(val, &dst_ty)?;
-                let sc = self.lvalue_storage_class(lhs);
-                let is_block = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT);
-                let store_id = if is_block {
-                    self.convert_struct_layout(val.id, &dst_ty, true)?
-                } else {
-                    val.id
-                };
+                let store_id = self.convert_layout_for_sc(val.id, &dst_ty, sc)?;
                 push_inst(&mut self.body, OP_STORE, &[ptr_id, store_id]);
                 Ok(())
             }
@@ -409,14 +401,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
                 push_inst(&mut self.body, OP_LABEL, &[merge_lbl]);
                 if then_term && else_term {
-                    // Both branches returned; emit valid unreachable or return to satisfy CFG.
-                    if self.ret_ty == Type::Void || !matches!(self.output_sink, OutputSink::None) {
-                        push_inst(&mut self.body, OP_RETURN, &[]);
-                    } else {
-                        let zero = self.zero_value(&self.ret_ty.clone())?;
-                        push_inst(&mut self.body, OP_RETURN_VALUE, &[zero.id]);
-                    }
-                    self.terminated = true;
+                    self.emit_unreachable_return()?;
                 } else {
                     self.terminated = false;
                 }
@@ -521,6 +506,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Stmt::Switch { selector, cases, .. } => {
                 let sel = self.emit_expr(selector, None)?;
+                let signed = match &sel.ty {
+                    Type::Scalar(Scalar::I32) => true,
+                    Type::Scalar(Scalar::U32) => false,
+                    other => {
+                        return Err(WgslError::msg(format!(
+                            "SPIR-V: switch selector must be i32 or u32, got {other:?}"
+                        )));
+                    }
+                };
                 let merge_lbl = self.b.alloc_id();
                 let mut case_lbls = Vec::with_capacity(cases.len());
                 let mut default_lbl = merge_lbl;
@@ -534,18 +528,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let mut sw_words = vec![sel.id, default_lbl];
                 for (c, &lbl) in cases.iter().zip(&case_lbls) {
                     for s_expr in &c.selectors {
-                        let lit = match s_expr {
-                            Expr::Lit(Literal::Int(v, _)) => *v as u32,
-                            Expr::Unary { op: UnOp::Neg, expr } => match expr.as_ref() {
-                                Expr::Lit(Literal::Int(v, _)) => (-(*v as i32)) as u32,
-                                _ => 0,
-                            },
-                            _ => {
-                                return Err(WgslError::msg(
-                                    "SPIR-V: switch case selector must be an integer literal",
-                                ));
-                            }
-                        };
+                        let lit = matrix::eval_switch_selector(self.b.module, s_expr, signed)?;
                         sw_words.push(lit);
                         sw_words.push(lbl);
                     }
@@ -554,6 +537,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 push_inst(&mut self.body, OP_SWITCH, &sw_words);
                 let enclosing_cont = self.loop_stack.last().map(|&(_, c)| c);
                 self.loop_stack.push((merge_lbl, enclosing_cont.unwrap_or(merge_lbl)));
+                let cases_start = self.body.len();
                 for (c, &lbl) in cases.iter().zip(&case_lbls) {
                     push_inst(&mut self.body, OP_LABEL, &[lbl]);
                     self.terminated = false;
@@ -566,7 +550,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 self.loop_stack.pop();
                 push_inst(&mut self.body, OP_LABEL, &[merge_lbl]);
-                self.terminated = false;
+                if default_lbl != merge_lbl
+                    && !matrix::body_branches_to(&self.body[cases_start..], merge_lbl)
+                {
+                    self.emit_unreachable_return()?;
+                } else {
+                    self.terminated = false;
+                }
                 Ok(())
             }
             Stmt::Break(_) => {

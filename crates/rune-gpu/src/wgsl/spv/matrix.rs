@@ -2,10 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::fn_emit::FnCtx;
+use super::fn_emit::{FnCtx, OutputSink};
 use super::*;
-use crate::wgsl::check::{StructLayout, parse_mat_alias, parse_mat_dims};
+use crate::wgsl::check::{ConstValue, StructLayout, parse_mat_alias, parse_mat_dims};
 
+pub(super) const OP_CONSTANT_NULL: u16 = 46;
 pub(crate) const OP_TRANSPOSE: u16 = 84;
 pub(crate) const OP_MATRIX_TIMES_SCALAR: u16 = 143;
 pub(crate) const OP_VECTOR_TIMES_MATRIX: u16 = 144;
@@ -408,5 +409,325 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             .and_then(|h| self.emit_expr(&c.init, h.as_ref()));
         self.const_visiting.remove(name);
         res.map(Some)
+    }
+}
+
+pub(super) fn resolve_array_len(
+    module: &ValidatedModule,
+    arg: Option<&TemplateArg>,
+) -> Result<Option<u32>, WgslError> {
+    let Some(arg) = arg else { return Ok(None) };
+    let len = match arg {
+        TemplateArg::Expr(e) => module.eval_const_u32(e),
+        TemplateArg::Type(TypeExpr::Named(c)) => module.const_u32(c),
+        TemplateArg::Type(_) => None,
+    };
+    match len {
+        Some(n) if n > 0 => Ok(Some(n)),
+        _ => Err(WgslError::msg("SPIR-V: array length must be a positive integer constant")),
+    }
+}
+
+fn eval_const_int_i64(module: &ValidatedModule, expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Lit(Literal::Int(v, Some('u'))) => u32::try_from(*v).ok().map(i64::from),
+        Expr::Lit(Literal::Int(v, Some('i'))) => i32::try_from(*v).ok().map(i64::from),
+        Expr::Lit(Literal::Int(v, None)) => Some(*v),
+        Expr::Ident(name) => module
+            .const_i32(name)
+            .map(i64::from)
+            .or_else(|| module.const_u32(name).map(i64::from))
+            .or_else(|| match module.const_value(name)? {
+                ConstValue::AbstractInt(v) => Some(v),
+                _ => None,
+            }),
+        Expr::Unary { op: UnOp::Neg, expr } => {
+            if matches!(expr.as_ref(), Expr::Lit(Literal::Int(_, Some('u'))))
+                || matches!(
+                    expr.as_ref(),
+                    Expr::Ident(n) if matches!(module.const_value(n), Some(ConstValue::U32(_)))
+                )
+            {
+                return None;
+            }
+            eval_const_int_i64(module, expr)?.checked_neg()
+        }
+        Expr::Unary { op: UnOp::BitNot, expr } => Some(!eval_const_int_i64(module, expr)?),
+        Expr::Binary { op, left, right } => {
+            let l = eval_const_int_i64(module, left)?;
+            let r = eval_const_int_i64(module, right)?;
+            match op {
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
+                BinOp::Div => l.checked_div(r),
+                BinOp::Mod => l.checked_rem(r),
+                BinOp::BitAnd => Some(l & r),
+                BinOp::BitOr => Some(l | r),
+                BinOp::BitXor => Some(l ^ r),
+                BinOp::Shl => {
+                    u32::try_from(r).ok().filter(|&s| s < 32).and_then(|s| l.checked_shl(s))
+                }
+                BinOp::Shr => {
+                    u32::try_from(r).ok().filter(|&s| s < 32).and_then(|s| l.checked_shr(s))
+                }
+                _ => None,
+            }
+        }
+        Expr::Call { callee, args, .. } if args.len() == 1 && callee == "i32" => {
+            eval_const_int_i64(module, &args[0]).and_then(|v| i32::try_from(v).ok()).map(i64::from)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn eval_switch_selector(
+    module: &ValidatedModule,
+    expr: &Expr,
+    signed: bool,
+) -> Result<u32, WgslError> {
+    if !signed {
+        return module.eval_const_u32(expr).ok_or_else(|| {
+            WgslError::msg("SPIR-V: unsigned switch case selector must be a u32 constant")
+        });
+    }
+    eval_const_int_i64(module, expr)
+        .and_then(|v| i32::try_from(v).ok())
+        .map(|v| v as u32)
+        .ok_or_else(|| {
+            WgslError::msg("SPIR-V: signed switch case selector must be an i32 constant")
+        })
+}
+
+pub(super) fn body_branches_to(words: &[u32], target: u32) -> bool {
+    let mut i = 0;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        if (op == OP_BRANCH && wc == 2 && words[i + 1] == target)
+            || (op == OP_BRANCH_CONDITIONAL
+                && wc >= 4
+                && (words[i + 2] == target || words[i + 3] == target))
+        {
+            return true;
+        }
+        i += wc;
+    }
+    false
+}
+
+fn can_zero_init(module: &ValidatedModule, ty: &Type) -> bool {
+    match ty {
+        Type::Scalar(_) | Type::Vec(..) | Type::Mat(..) => true,
+        Type::Array { elem, len: Some(n), .. } => *n > 0 && can_zero_init(module, elem),
+        Type::Struct(sn) => module
+            .struct_layout(sn)
+            .is_some_and(|sl| !sl.fields.is_empty() && sl.fields.iter().all(|f| can_zero_init(module, &f.ty))),
+        _ => false,
+    }
+}
+
+impl<'a, 'b> FnCtx<'a, 'b> {
+    pub(super) fn emit_unreachable_return(&mut self) -> Result<(), WgslError> {
+        if self.ret_ty == Type::Void || !matches!(self.output_sink, OutputSink::None) {
+            push_inst(&mut self.body, OP_RETURN, &[]);
+        } else {
+            let ret_ty = self.ret_ty.clone();
+            let zero = self.zero_value(&ret_ty)?;
+            push_inst(&mut self.body, OP_RETURN_VALUE, &[zero.id]);
+        }
+        self.terminated = true;
+        Ok(())
+    }
+
+    pub(super) fn zero_composite_null(&mut self, ty: &Type) -> Result<Val, WgslError> {
+        if !can_zero_init(self.b.module, ty) {
+            return Err(WgslError::msg(format!("SPIR-V: cannot zero-init {ty:?}")));
+        }
+        let spv_ty = self.b.spv_type_for(ty, false)?;
+        let tid = self.b.intern_type(spv_ty)?;
+        let id = self.b.alloc_id();
+        push_inst(&mut self.b.types_consts, OP_CONSTANT_NULL, &[tid, id]);
+        Ok(Val { id, ty: ty.clone() })
+    }
+
+    pub(super) fn convert_bool_value(
+        &mut self,
+        v: Val,
+        target: &Type,
+        from_s: Scalar,
+        to_s: Scalar,
+    ) -> Result<Val, WgslError> {
+        let vec_len = match (&v.ty, target) {
+            (Type::Scalar(_), Type::Scalar(_)) => None,
+            (Type::Vec(a, _), Type::Vec(b, _)) if a == b => Some(*a),
+            _ => {
+                return Err(WgslError::msg(format!(
+                    "SPIR-V: cannot convert {:?} to {:?}",
+                    v.ty, target
+                )));
+            }
+        };
+        let tid = self.b.intern_type(self.b.spv_type_for(target, false)?)?;
+        let id = self.b.alloc_id();
+        let out_ty = vec_len.map_or(Type::Scalar(to_s), |n| Type::Vec(n, to_s));
+        if from_s == Scalar::Bool {
+            let zero = self.zero_value(&out_ty)?;
+            let one_scalar = match to_s {
+                Scalar::F32 => self.b.intern_const_f32(1.0)?,
+                Scalar::U32 => self.b.intern_const_u32(1)?,
+                Scalar::I32 => self.b.intern_const_i32(1)?,
+                _ => unreachable!(),
+            };
+            let one_id = if let Some(n) = vec_len {
+                let oid = self.b.alloc_id();
+                let mut w = Vec::with_capacity(2 + usize::from(n));
+                w.push(tid);
+                w.push(oid);
+                for _ in 0..n {
+                    w.push(one_scalar);
+                }
+                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
+                oid
+            } else {
+                one_scalar
+            };
+            push_inst(&mut self.body, OP_SELECT, &[tid, id, v.id, one_id, zero.id]);
+        } else {
+            let src_ty = vec_len.map_or(Type::Scalar(from_s), |n| Type::Vec(n, from_s));
+            let zero = self.zero_value(&src_ty)?;
+            let cmp_op = if from_s == Scalar::F32 { OP_F_UNORD_NOT_EQUAL } else { OP_I_NOT_EQUAL };
+            push_inst(&mut self.body, cmp_op, &[tid, id, v.id, zero.id]);
+        }
+        Ok(Val { id, ty: out_ty })
+    }
+
+    pub(super) fn load_block_array(
+        &mut self,
+        ptr_id: u32,
+        elem: &Type,
+        len: u32,
+        sc: u32,
+    ) -> Result<Val, WgslError> {
+        if len == 0 {
+            return Err(WgslError::msg("SPIR-V: cannot load zero-length array"));
+        }
+        let elem_spv = if sc == SC_UNIFORM && let Type::Mat(c, 2, _) = *elem {
+            SpvType::UniformMatCols(c)
+        } else {
+            self.b.spv_type_for_sc(elem, sc)?
+        };
+        let elem_ptr_ty = self.b.intern_type(SpvType::Ptr(sc, Box::new(elem_spv)))?;
+        let mut vals = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let idx_id = self.b.intern_const_u32(i)?;
+            let ac = self.b.alloc_id();
+            push_inst(&mut self.body, OP_ACCESS_CHAIN, &[elem_ptr_ty, ac, ptr_id, idx_id]);
+            vals.push(self.load_from_ptr(ac, elem, sc)?.id);
+        }
+        let plain_ty = Type::Array { elem: Box::new(elem.clone()), len: Some(len), stride: 0 };
+        let plain_spv = self.b.intern_type(self.b.spv_type_for(&plain_ty, false)?)?;
+        let id = self.b.alloc_id();
+        let mut words = Vec::with_capacity(2 + vals.len());
+        words.push(plain_spv);
+        words.push(id);
+        words.extend_from_slice(&vals);
+        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
+        Ok(Val { id, ty: plain_ty })
+    }
+
+    fn pack_uniform_mat_cols(&mut self, mat_id: u32, c: u8) -> Result<u32, WgslError> {
+        let vec2_id = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
+        let dst_id = self.b.intern_type(SpvType::UniformMatCols(c))?;
+        let out = self.b.alloc_id();
+        let mut words = Vec::with_capacity(2 + usize::from(c));
+        words.push(dst_id);
+        words.push(out);
+        for i in 0..u32::from(c) {
+            let col = self.b.alloc_id();
+            push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[vec2_id, col, mat_id, i]);
+            words.push(col);
+        }
+        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
+        Ok(out)
+    }
+
+    /// Converts a plain SPIR-V composite value to the decorated block layout required by `sc`.
+    pub(super) fn convert_layout_for_sc(
+        &mut self,
+        src_id: u32,
+        ty: &Type,
+        sc: u32,
+    ) -> Result<u32, WgslError> {
+        if !matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT) {
+            return Ok(src_id);
+        }
+        let is_uniform = sc == SC_UNIFORM;
+        match ty {
+            Type::Struct(sn) => {
+                let sl = self
+                    .b
+                    .module
+                    .struct_layout_for(sn, is_uniform)
+                    .cloned()
+                    .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
+                let mut fields = Vec::with_capacity(sl.fields.len());
+                for (i, fl) in sl.fields.iter().enumerate() {
+                    let src_f_spv = self.b.intern_type(self.b.spv_type_for(&fl.ty, false)?)?;
+                    let ext = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[src_f_spv, ext, src_id, i as u32]);
+                    if is_uniform && let Type::Mat(c, 2, _) = fl.ty {
+                        let vec2_id = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
+                        for col_i in 0..u32::from(c) {
+                            let col = self.b.alloc_id();
+                            push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[vec2_id, col, ext, col_i]);
+                            fields.push(col);
+                        }
+                    } else {
+                        fields.push(self.convert_layout_for_sc(ext, &fl.ty, sc)?);
+                    }
+                }
+                let dst_spv = self.b.intern_type(self.b.spv_type_for_sc(ty, sc)?)?;
+                let out = self.b.alloc_id();
+                let mut words = Vec::with_capacity(2 + fields.len());
+                words.push(dst_spv);
+                words.push(out);
+                words.extend_from_slice(&fields);
+                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
+                Ok(out)
+            }
+            Type::Array { elem, len: Some(n), .. } => {
+                if *n == 0 {
+                    return Err(WgslError::msg("SPIR-V: cannot store zero-length array"));
+                }
+                let src_e_spv = self.b.intern_type(self.b.spv_type_for(elem, false)?)?;
+                let mut elems = Vec::with_capacity(*n as usize);
+                for i in 0..*n {
+                    let ext = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[src_e_spv, ext, src_id, i]);
+                    let converted = if is_uniform && let Type::Mat(c, 2, _) = **elem {
+                        self.pack_uniform_mat_cols(ext, c)?
+                    } else {
+                        self.convert_layout_for_sc(ext, elem, sc)?
+                    };
+                    elems.push(converted);
+                }
+                let dst_spv = self.b.intern_type(self.b.spv_type_for_sc(ty, sc)?)?;
+                let out = self.b.alloc_id();
+                let mut words = Vec::with_capacity(2 + elems.len());
+                words.push(dst_spv);
+                words.push(out);
+                words.extend_from_slice(&elems);
+                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
+                Ok(out)
+            }
+            Type::Array { len: None, .. } => {
+                Err(WgslError::msg("SPIR-V: cannot store runtime-sized array by value"))
+            }
+            _ => Ok(src_id),
+        }
     }
 }

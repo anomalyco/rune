@@ -736,10 +736,7 @@ pub(crate) fn resolve_ast_type(module: &ValidatedModule, expr: &TypeExpr) -> Res
                     Some(TemplateArg::Type(t)) => resolve_ast_type(module, t)?,
                     _ => Type::Scalar(Scalar::F32),
                 };
-                let len = match args.get(1) {
-                    Some(TemplateArg::Expr(Expr::Lit(Literal::Int(v, _)))) => Some(*v as u32),
-                    _ => None,
-                };
+                let len = matrix::resolve_array_len(module, args.get(1))?;
                 Ok(Type::Array { elem: Box::new(elem), len, stride: 0 })
             }
             "texture_2d" => {

@@ -3,12 +3,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::calls::{GLSL_ATAN2, GLSL_F_SIGN, GLSL_S_SIGN};
+use super::matrix::OP_CONSTANT_NULL;
 use super::{
-    OP_ACCESS_CHAIN, OP_CONSTANT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_EXT_INST, OP_LOAD,
-    OP_TYPE_FLOAT, OP_TYPE_INT, OP_TYPE_VECTOR, SPIRV_MAGIC, SPIRV_VERSION_1_3, SpvOptions,
+    DEC_ARRAY_STRIDE, DEC_OFFSET, OP_ACCESS_CHAIN, OP_COMPOSITE_CONSTRUCT, OP_CONSTANT,
+    OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_DECORATE, OP_EXT_INST, OP_F_UNORD_NOT_EQUAL,
+    OP_FUNCTION, OP_FUNCTION_END, OP_I_NOT_EQUAL, OP_LOAD, OP_MEMBER_DECORATE, OP_RETURN,
+    OP_RETURN_VALUE, OP_SELECT, OP_STORE, OP_SWITCH, OP_TYPE_FLOAT, OP_TYPE_INT, OP_TYPE_POINTER,
+    OP_TYPE_RUNTIME_ARRAY, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, SC_FUNCTION,
+    SC_STORAGE_BUFFER, SPIRV_MAGIC, SPIRV_VERSION_1_3, SpvOptions,
 };
 use crate::wgsl::tests::{verify_hlsl_with_fxc, verify_msl_with_xcrun, verify_spirv_with_spirv_val};
 use crate::wgsl::{
@@ -514,4 +519,371 @@ fn fs() -> @location(0) vec4<f32> {
     verify_spirv_with_spirv_val("atan2_mixed_abstract_int", &spv);
     verify_msl_with_xcrun("atan2_mixed_abstract_int", &msl.source);
     verify_hlsl_with_fxc("atan2_mixed_abstract_int", &hlsl.source, &hlsl.entry_points);
+}
+
+fn for_each_spv_inst(words: &[u32], mut f: impl FnMut(u16, &[u32])) {
+    let mut idx = 5usize;
+    while idx < words.len() {
+        let header = words[idx];
+        let op = (header & 0xFFFF) as u16;
+        let wc = (header >> 16) as usize;
+        assert!(wc >= 1 && idx + wc <= words.len(), "malformed SPIR-V instruction at word {idx}");
+        f(op, &words[idx..idx + wc]);
+        idx += wc;
+    }
+}
+
+#[test]
+fn const_expr_local_arrays_and_zero_value_ctors_pass_spirv_val() {
+    let src = r#"
+const LEN: u32 = 2u + 1u;
+
+struct Leaf {
+    a: vec2f,
+    b: array<u32, 2>,
+}
+
+@group(0) @binding(0) var<storage, read_write> out: vec4<f32>;
+@group(0) @binding(1) var<uniform> u: vec4<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    var local_named: array<f32, LEN>;
+    local_named[0u] = 1.0;
+    var local_expr: array<u32, 2 * 2>;
+    local_expr[3u] = 4u;
+
+    let z_f = f32();
+    let z_h = f16();
+    let z_u = u32();
+    let z_i = i32();
+    let z_b = bool();
+    let z_v2 = vec2f();
+    let z_v3 = vec3<u32>();
+    let z_v4 = vec4i();
+    let z_vb = vec2<bool>();
+    let z_s = Leaf();
+    let z_a = array<f32, LEN>();
+    var z_ae = array<Leaf, 1 + 1>();
+
+    let bf = bool(u.x);
+    let bi = bool(i32(u.y));
+    let bu = bool(u32(u.z));
+    let hb = f16(bf);
+    let bh = bool(hb);
+    let vb_f = vec2<f32>(vec2<bool>(bf, bu));
+    let vf_b = vec2<bool>(vb_f);
+
+    let s0 = local_named[0u] + z_f + f32(z_h) + z_v2.x + z_s.a.y + z_a[0u] + z_ae[1u].a.x;
+    let s1 = f32(local_expr[3u] + z_u + z_v3.y + z_s.b[0u] + z_ae[0u].b[1u] + u32(bi));
+    let s2 = f32(z_i + z_v4.w + i32(bu));
+    let s3 = f32(z_b) + f32(any(z_vb)) + f32(bf) + f32(bh) + f32(any(vf_b));
+    out = vec4f(s0, s1, s2, s3);
+}
+"#;
+
+    let spv = compile_to_spv(src, &SpvOptions::default())
+        .expect("const-expr local arrays, zero ctors, and bool casts must compile to SPIR-V");
+    let info = inspect_spv(&spv);
+    assert!(
+        !info.opcodes.contains(&OP_TYPE_RUNTIME_ARRAY),
+        "fixed local arrays must never emit OpTypeRuntimeArray"
+    );
+    assert!(info.opcodes.contains(&OP_CONSTANT_NULL), "expected OpConstantNull for zero composites");
+    assert!(info.opcodes.contains(&OP_SELECT), "expected OpSelect for bool -> numeric cast");
+    assert!(info.opcodes.contains(&OP_I_NOT_EQUAL), "expected OpINotEqual for int -> bool cast");
+    assert!(
+        info.opcodes.contains(&OP_F_UNORD_NOT_EQUAL),
+        "expected OpFUnordNotEqual for float -> bool cast"
+    );
+    for_each_spv_inst(&spv, |op, inst| {
+        if op == OP_COMPOSITE_CONSTRUCT {
+            assert!(inst.len() > 3, "must never emit 0-constituent OpCompositeConstruct");
+        }
+    });
+    verify_spirv_with_spirv_val("const_expr_local_arrays_and_zero_ctors", &spv);
+
+    for (label, bad_stmt) in [
+        ("zero_len_var", "var bad: array<f32, 0>;"),
+        ("zero_expr_ctor", "let bad = array<f32, 1 - 1>();"),
+        ("unsized_ctor", "let bad = array<f32>();"),
+    ] {
+        let bad_src = format!("@compute @workgroup_size(1) fn cs_main() {{ {bad_stmt} }}");
+        assert!(
+            compile_to_spv(&bad_src, &SpvOptions::default()).is_err(),
+            "{label}: invalid array length or unsized zero ctor must fail SPIR-V emission"
+        );
+    }
+}
+
+#[test]
+fn strided_storage_and_uniform_struct_arrays_and_shadowed_globals_pass_spirv_val() {
+    let src = r#"
+struct Inner {
+    mats: array<mat3x2f, 2>,
+    pad: vec4f,
+}
+
+struct Packet {
+    vals: array<vec4f, 2>,
+    mats: array<mat3x2f, 2>,
+    grid: array<array<vec4f, 2>, 2>,
+    inner: Inner,
+    flag: u32,
+}
+
+@group(0) @binding(0) var<uniform> u_pkt: Packet;
+@group(0) @binding(1) var<storage, read_write> pkt: Packet;
+@group(0) @binding(2) var<storage, read_write> raw_arr: array<vec4f, 2>;
+@group(0) @binding(3) var<uniform> raw_mats: array<mat3x2f, 2>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+fn read_shadow(u_pkt: Packet) -> f32 {
+    return u_pkt.vals[0u].x + u_pkt.inner.pad.y;
+}
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    let copy_u = u_pkt;
+    let copy_s = pkt;
+    let u_mats = u_pkt.mats;
+    let s_mats = pkt.mats;
+    let rm = raw_mats;
+    let ra = raw_arr;
+    pkt = copy_u;
+    pkt.mats = u_mats;
+    pkt.vals = copy_s.vals;
+    pkt.grid = copy_u.grid;
+    pkt.flag += 1u;
+    pkt.mats[0u] += s_mats[1u];
+    raw_arr = ra;
+    var sum = read_shadow(copy_u) + rm[1u][0u].x;
+    if (pkt.flag > 0u) {
+        var pkt = Packet();
+        pkt.flag = 7u;
+        pkt.vals[0u] = vec4f(1.0, 2.0, 3.0, 4.0);
+        pkt.mats = s_mats;
+        pkt = copy_u;
+        let u_pkt = Packet();
+        sum += pkt.vals[0u].x + f32(pkt.flag) + u_pkt.vals[0u].y;
+    }
+    out[0u] = sum;
+}
+"#;
+
+    let spv = compile_to_spv(src, &SpvOptions::default())
+        .expect("strided block arrays and shadowed globals must compile to SPIR-V");
+    let _ = inspect_spv(&spv);
+
+    let mut offset_structs = HashSet::new();
+    let mut stride_arrays = HashSet::new();
+    let mut ptr_info: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut val_ty: HashMap<u32, u32> = HashMap::new();
+    let mut saw_block_struct_store = false;
+    let mut saw_strided_array_store = false;
+    let mut saw_fn_plain_store = false;
+
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_MEMBER_DECORATE if inst.len() >= 4 && inst[3] == DEC_OFFSET => {
+            offset_structs.insert(inst[1]);
+        }
+        OP_DECORATE if inst.len() >= 3 && inst[2] == DEC_ARRAY_STRIDE => {
+            stride_arrays.insert(inst[1]);
+        }
+        OP_TYPE_POINTER if inst.len() >= 4 => {
+            ptr_info.insert(inst[1], (inst[2], inst[3]));
+        }
+        OP_VARIABLE | OP_COMPOSITE_CONSTRUCT | OP_CONSTANT_NULL if inst.len() >= 3 => {
+            val_ty.insert(inst[2], inst[1]);
+        }
+        OP_ACCESS_CHAIN if inst.len() >= 4 => {
+            let res_ty = inst[1];
+            if let Some(&base_ty) = val_ty.get(&inst[3])
+                && let (Some(&(base_sc, _)), Some(&(res_sc, _))) =
+                    (ptr_info.get(&base_ty), ptr_info.get(&res_ty))
+            {
+                assert_eq!(base_sc, res_sc, "OpAccessChain storage class mismatch for shadowed local");
+            }
+            val_ty.insert(inst[2], res_ty);
+        }
+        OP_LOAD if inst.len() >= 4 => {
+            if let Some(&pty) = val_ty.get(&inst[3])
+                && let Some(&(_, pointee)) = ptr_info.get(&pty)
+            {
+                assert_eq!(pointee, inst[1], "OpLoad pointee/result type mismatch");
+            }
+            val_ty.insert(inst[2], inst[1]);
+        }
+        OP_STORE if inst.len() >= 3 => {
+            if let Some(&pty) = val_ty.get(&inst[1])
+                && let Some(&(sc, pointee)) = ptr_info.get(&pty)
+                && let Some(&obj_ty) = val_ty.get(&inst[2])
+            {
+                assert_eq!(pointee, obj_ty, "OpStore pointee/object type mismatch");
+                if sc == SC_STORAGE_BUFFER && offset_structs.contains(&obj_ty) {
+                    saw_block_struct_store = true;
+                }
+                if sc == SC_STORAGE_BUFFER && stride_arrays.contains(&obj_ty) {
+                    saw_strided_array_store = true;
+                }
+                if sc == SC_FUNCTION
+                    && !offset_structs.contains(&obj_ty)
+                    && !stride_arrays.contains(&obj_ty)
+                {
+                    saw_fn_plain_store = true;
+                }
+            }
+        }
+        _ => {}
+    });
+
+    assert!(saw_block_struct_store, "expected decorated block struct store to storage buffer");
+    assert!(saw_strided_array_store, "expected strided array store to storage buffer");
+    assert!(saw_fn_plain_store, "expected plain store to shadowing Function local");
+    verify_spirv_with_spirv_val("strided_block_arrays_and_shadowed_globals", &spv);
+}
+
+#[test]
+fn non_void_helper_exhaustive_switch_and_const_case_selectors_pass_spirv_val() {
+    let src = r#"
+const NEG_ONE: i32 = -1i;
+const POS_TWO: i32 = 2i;
+const BASE_U: u32 = 10u;
+
+struct Pick {
+    v: vec2f,
+    tag: i32,
+}
+
+fn classify_i(x: i32) -> Pick {
+    switch (x) {
+        case -3i: {
+            return Pick(vec2f(-3.0, 0.0), -3i);
+        }
+        case NEG_ONE: {
+            return Pick(vec2f(-1.0, 1.0), NEG_ONE);
+        }
+        case -POS_TWO: {
+            return Pick(vec2f(-2.0, 2.0), -2i);
+        }
+        case NEG_ONE - 3i: {
+            return Pick(vec2f(-4.0, 4.0), -4i);
+        }
+        case POS_TWO + 1i: {
+            return Pick(vec2f(3.0, 3.0), 3i);
+        }
+        case 0i, default: {
+            return Pick();
+        }
+    }
+}
+
+fn classify_u(x: u32) -> u32 {
+    switch (x) {
+        case BASE_U: {
+            return 1u;
+        }
+        case BASE_U + 2u * 3u: {
+            return 2u;
+        }
+        default: {
+            return 3u;
+        }
+    }
+}
+
+fn with_break(x: i32) -> i32 {
+    var acc: i32 = 0i;
+    switch (x) {
+        case 0i: {
+            acc = 5i;
+            break;
+        }
+        default: {
+            return 9i;
+        }
+    }
+    return acc;
+}
+
+fn void_exhaustive(x: i32) {
+    switch (x) {
+        case 0i: { return; }
+        default: { return; }
+    }
+}
+
+@group(0) @binding(0) var<uniform> params: vec4<i32>;
+@group(0) @binding(1) var<storage, read_write> out: vec4<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    let p = classify_i(params.x);
+    let u = classify_u(u32(params.y));
+    let b = with_break(params.z);
+    void_exhaustive(params.w);
+    out = vec4f(p.v.x, f32(p.tag), f32(u), f32(b));
+}
+"#;
+
+    let spv = compile_to_spv(src, &SpvOptions::default())
+        .expect("exhaustive non-void switches and const selectors must compile to SPIR-V");
+    let _ = inspect_spv(&spv);
+
+    let mut void_ty = None;
+    let mut in_non_void_fn = false;
+    let mut non_void_fn_returns = 0usize;
+    let mut non_void_loads = 0usize;
+    let mut switch_lits = HashSet::new();
+
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_TYPE_VOID if inst.len() >= 2 => void_ty = Some(inst[1]),
+        OP_FUNCTION if inst.len() >= 5 => {
+            in_non_void_fn = Some(inst[1]) != void_ty;
+            non_void_fn_returns = 0;
+        }
+        OP_FUNCTION_END => {
+            if in_non_void_fn {
+                assert!(non_void_fn_returns > 0, "non-void function must emit OpReturnValue");
+            }
+            in_non_void_fn = false;
+        }
+        OP_RETURN if in_non_void_fn => {
+            panic!("non-void helper emitted bare OpReturn instead of OpReturnValue");
+        }
+        OP_RETURN_VALUE if in_non_void_fn => non_void_fn_returns += 1,
+        OP_LOAD if in_non_void_fn => non_void_loads += 1,
+        OP_SWITCH if inst.len() >= 3 => {
+            for pair in inst[3..].chunks_exact(2) {
+                switch_lits.insert(pair[0]);
+            }
+        }
+        _ => {}
+    });
+
+    for expected in [
+        (-4i32) as u32,
+        (-3i32) as u32,
+        (-2i32) as u32,
+        (-1i32) as u32,
+        0u32,
+        3u32,
+        10u32,
+        16u32,
+    ] {
+        assert!(switch_lits.contains(&expected), "missing OpSwitch literal {expected:#x}");
+    }
+    assert!(non_void_loads > 0, "switch with break must still reach post-switch return load");
+    verify_spirv_with_spirv_val("non_void_exhaustive_switch_const_selectors", &spv);
+
+    for (label, bad_fn) in [
+        ("neg_on_u32", "fn f(x: u32) -> u32 { switch (x) { case -1i: { return 1u; } default: { return 0u; } } }"),
+        ("u32_max_on_i32", "fn f(x: i32) -> i32 { switch (x) { case 0xFFFFFFFFu: { return 1i; } default: { return 0i; } } }"),
+    ] {
+        let bad_src = format!("{bad_fn} @compute @workgroup_size(1) fn cs_main() {{}}");
+        assert!(
+            compile_to_spv(&bad_src, &SpvOptions::default()).is_err(),
+            "{label}: mismatched switch selector signedness must fail SPIR-V emission"
+        );
+    }
 }
