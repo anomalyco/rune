@@ -418,7 +418,7 @@ impl NumberField {
 
         let pr = if self.stepper { 4.0 } else { m.padding_x };
         let mut box_el = row().role("textbox").h(height).pr(pr).gap(6.0).child(value_row);
-        box_el = match self.width {
+        box_el = match crate::controls::sanitize_opt_width(self.width, Some(160.0)) {
             Some(w) => box_el.w(w),
             None => box_el.w_full(),
         };

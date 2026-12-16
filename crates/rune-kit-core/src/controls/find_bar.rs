@@ -680,12 +680,13 @@ impl FindBar {
             }
         };
 
-        let width = self.width.unwrap_or(match self.appearance {
+        let default_w = match self.appearance {
             FindBarAppearance::Floating => Some(DEFAULT_FLOATING_WIDTH),
             FindBarAppearance::Inline => None,
-        });
+        };
+        let width = self.width.map_or(default_w, |w| crate::controls::sanitize_opt_width(w, default_w));
         bar = match width {
-            Some(w) => bar.w(w.max(1.0)),
+            Some(w) => bar.w(w),
             None => bar.w_full(),
         };
         bar = bar.child(field.build(k).key(input_key).grow(1.0).shrink().min_w(0.0));

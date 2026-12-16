@@ -147,7 +147,7 @@ impl TextInput {
         [some] text_style(style: TextStyle) => style;
         /// The box's height in points, in place of 28 (32 with [`Self::large`]) or the fit to
         /// [`Self::text_style`]. Clamped to at least the text style's line height.
-        [val] height(points: f32) => height = Some(points.max(1.0));
+        [val] height(points: f32) => height = crate::controls::finite_pos(points);
         /// Width in points (default 280, or full parent width when [`Kit::fill_fields`] is `true`);
         /// `None` always fills the parent.
         [some] width(w: Option<f32>) => width;
@@ -155,7 +155,7 @@ impl TextInput {
         [val] leading_icon(i: &'static Icon) => leading = Some(Leading::Icon(i));
         /// The leading icon's side in points (default 16 at the kit's [`Kit::text_scale`](crate::Kit::text_scale)).
         /// The icon stays vertically centred in the box and the text's start moves with it. Applies to [`Self::leading_icon`].
-        [val] leading_icon_size(points: f32) => leading_size = Some(points.max(1.0));
+        [val] leading_icon_size(points: f32) => leading_size = crate::controls::finite_pos(points);
         /// Leading accessory element before the editor (e.g. a text prefix such as `"1:"` or a
         /// custom icon), matching [`Self::trailing`]. Replaces any prior [`Self::leading_icon`].
         [val] leading(e: El) => leading = Some(Leading::El(e));
@@ -257,7 +257,8 @@ impl TextInput {
         value = value.child(field);
         // The editor inside carries the name; the box only routes presses to it.
         let mut e = headless::TextField::textbox_container(row()).h(height).pr(m.padding_x).gap(8.0).child(value);
-        let width = self.width.unwrap_or_else(|| (!k.fill_fields()).then_some(280.0));
+        let default_w = (!k.fill_fields()).then_some(280.0);
+        let width = self.width.map_or(default_w, |w| crate::controls::sanitize_opt_width(w, default_w));
         e = match width {
             Some(w) => e.w(w),
             None => e.w_full(),

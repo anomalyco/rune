@@ -79,7 +79,7 @@ impl<S: 'static> ShortcutRecorder<S> {
     }
 
     pub fn width(mut self, width: f32) -> Self {
-        self.width = width;
+        self.width = crate::controls::finite_pos(width).unwrap_or(240.0);
         self
     }
 
