@@ -652,6 +652,9 @@ impl Pixels {
     /// assert_eq!(pixels.to_rgba(), Some((2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128])));
     /// ```
     pub fn to_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        if !rune_core::render_used::image_used() {
+            return None;
+        }
         let (width, height, data) = {
             let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             (frame.width, frame.height, frame.data.clone())

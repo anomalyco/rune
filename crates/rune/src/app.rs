@@ -329,7 +329,7 @@ pub struct App<S: 'static> {
 impl<S: 'static> App<S> {
     pub fn new(spec: AppSpec<S>) -> Self {
         if spec.on_key.is_some() {
-            rune_render::layers::register_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
         }
         let shared: Arc<Shared<S>> = Arc::default();
         shared.shortcuts.named(spec.title);
