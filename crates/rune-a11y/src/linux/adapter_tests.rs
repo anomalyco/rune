@@ -8,6 +8,7 @@ use rune_dbus::{
     Message, MessageFlags, ObjectPath, TryRecv, Value,
 };
 
+use crate::geometry::Rect;
 use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 use crate::roles::{ActionHandler, ActionRequest, Role};
 
@@ -20,8 +21,8 @@ use super::interfaces::{
 use super::node::PlatformRoot;
 use super::wire::{
     AtspiAction, AtspiRect, AtspiRole, CacheEvent, CacheItem, CoordType, DocumentTextSelection,
-    Event, EventBody, Granularity, Interface, InterfaceSet, Layer, ObjectAddress, ObjectId,
-    RelationType, ScrollType, State, StateSet, WindowBounds,
+    Event, EventBody, Granularity, Interface, InterfaceSet, Layer, NodeIdOrRoot, ObjectAddress,
+    ObjectEvent, ObjectId, RelationType, ScrollType, State, StateSet, WindowBounds, WindowEvent,
 };
 
 struct NoOpActionHandler;
@@ -616,3 +617,362 @@ fn pending_adapter_ignores_incremental_update_until_initial_tree() {
     }
     assert!(saw_cache_add, "active adapter must emit cache add for incremental child");
 }
+
+fn bounded(role: Role, y0: f64, y1: f64) -> Node {
+    let mut node = Node::new(role);
+    node.set_bounds(Rect::new(0.0, y0, 100.0, y1));
+    node
+}
+
+fn text_run(value: &str) -> Node {
+    let mut run = Node::new(Role::TextRun);
+    run.set_value(value);
+    run.set_character_lengths(value.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+    run
+}
+
+fn text_changes(log: &Arc<Mutex<Vec<TestSignal>>>) -> Vec<(NodeId, bool, i32, i32, String)> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|sig| match sig {
+            TestSignal::Event(Event::Object {
+                target: NodeIdOrRoot::Node(id),
+                event: ObjectEvent::TextInserted { start_index, length, content },
+            }) => Some((*id, true, *start_index, *length, content.clone())),
+            TestSignal::Event(Event::Object {
+                target: NodeIdOrRoot::Node(id),
+                event: ObjectEvent::TextRemoved { start_index, length, content },
+            }) => Some((*id, false, *start_index, *length, content.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn hiding_and_unhiding_generic_container_retires_and_reregisters_descendant_interfaces() {
+    let mut already_hidden = Node::new(Role::Button);
+    already_hidden.set_hidden();
+    let (mut adapter, log) = build_adapter(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1)])),
+            (NodeId(1), with_children(Role::GenericContainer, &[NodeId(2)])),
+            (NodeId(2), with_children(Role::Group, &[NodeId(3), NodeId(4)])),
+            (NodeId(3), Node::new(Role::Button)),
+            (NodeId(4), already_hidden),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+    log.lock().unwrap().clear();
+
+    let mut hidden_wrap = with_children(Role::GenericContainer, &[NodeId(2)]);
+    hidden_wrap.set_hidden();
+    adapter.update(update(vec![(NodeId(1), hidden_wrap)]));
+    assert_eq!(cache_ops(&log), vec![CacheOp::Removed(NodeId(3)), CacheOp::Removed(NodeId(2))]);
+    {
+        let signals = log.lock().unwrap();
+        let defunct: Vec<NodeId> = signals
+            .iter()
+            .filter_map(|sig| match sig {
+                TestSignal::Event(Event::Object {
+                    target: NodeIdOrRoot::Node(id),
+                    event: ObjectEvent::StateChanged(State::Defunct, true),
+                }) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let unregistered: Vec<NodeId> = signals
+            .iter()
+            .filter_map(|sig| match sig {
+                TestSignal::UnregisterInterfaces { id, interfaces }
+                    if interfaces.contains(Interface::Accessible) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(defunct, vec![NodeId(3), NodeId(2)]);
+        assert_eq!(unregistered, vec![NodeId(3), NodeId(2)]);
+        assert!(!signals.iter().any(|sig| matches!(sig, TestSignal::RegisterInterfaces { .. })));
+    }
+
+    log.lock().unwrap().clear();
+    adapter.update(update(vec![(
+        NodeId(1),
+        with_children(Role::GenericContainer, &[NodeId(2)]),
+    )]));
+    assert_eq!(cache_ops(&log), vec![CacheOp::Added(NodeId(2)), CacheOp::Added(NodeId(3))]);
+    let signals = log.lock().unwrap();
+    let registered: Vec<NodeId> = signals
+        .iter()
+        .filter_map(|sig| match sig {
+            TestSignal::RegisterInterfaces { id, interfaces }
+                if interfaces.contains(Interface::Accessible) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(registered, vec![NodeId(2), NodeId(3)]);
+    assert!(!signals.iter().any(|sig| matches!(sig, TestSignal::UnregisterInterfaces { .. })));
+}
+
+#[test]
+fn scrolling_clips_children_container_registers_unclipped_and_unregisters_clipped_subtrees() {
+    let make_scroll = |y0: f64, y1: f64, children: &[NodeId]| {
+        let mut scroll = bounded(Role::ScrollView, y0, y1);
+        scroll.set_clips_children();
+        scroll.set_children(children.to_vec());
+        scroll
+    };
+    let mut item2 = bounded(Role::Group, 0.0, 20.0);
+    item2.set_children(vec![NodeId(12)]);
+    let mut item5 = bounded(Role::Group, 60.0, 80.0);
+    item5.set_children(vec![NodeId(15)]);
+    let items = [NodeId(2), NodeId(3), NodeId(4), NodeId(5)];
+    let (mut adapter, log) = build_adapter(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1), NodeId(6)])),
+            (NodeId(1), make_scroll(0.0, 20.0, &items)),
+            (NodeId(2), item2),
+            (NodeId(12), Node::new(Role::Button)),
+            (NodeId(3), bounded(Role::Button, 20.0, 40.0)),
+            (NodeId(4), bounded(Role::Button, 40.0, 60.0)),
+            (NodeId(5), item5),
+            (NodeId(15), Node::new(Role::Button)),
+            (NodeId(6), bounded(Role::Button, 0.0, 20.0)),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+    log.lock().unwrap().clear();
+
+    // Scroll from y=0..20 to y=60..80: 4/5/15 enter, 2/12/3 leave (with one-item scroll buffer).
+    adapter.update(update(vec![(NodeId(1), make_scroll(60.0, 80.0, &items))]));
+    assert_eq!(
+        cache_ops(&log),
+        vec![
+            CacheOp::Added(NodeId(4)),
+            CacheOp::Added(NodeId(5)),
+            CacheOp::Added(NodeId(15)),
+            CacheOp::Removed(NodeId(12)),
+            CacheOp::Removed(NodeId(2)),
+            CacheOp::Removed(NodeId(3)),
+        ]
+    );
+    {
+        let signals = log.lock().unwrap();
+        let pos = |pred: &dyn Fn(&TestSignal) -> bool| signals.iter().position(pred).unwrap();
+        let reg = |id| pos(&|s| matches!(s, TestSignal::RegisterInterfaces { id: i, .. } if *i == id));
+        let unreg = |id| pos(&|s| matches!(s, TestSignal::UnregisterInterfaces { id: i, .. } if *i == id));
+        let added = |id| pos(&|s| matches!(s, TestSignal::Event(Event::Cache(CacheEvent::Added(i))) if *i == id));
+        let removed = |id| pos(&|s| matches!(s, TestSignal::Event(Event::Cache(CacheEvent::Removed(i))) if *i == id));
+        let child_add = |id| pos(&|s| matches!(s, TestSignal::Event(Event::Object { target: NodeIdOrRoot::Node(NodeId(1)), event: ObjectEvent::ChildAdded(_, i) }) if *i == id));
+        let child_rem = |id| pos(&|s| matches!(s, TestSignal::Event(Event::Object { target: NodeIdOrRoot::Node(NodeId(1)), event: ObjectEvent::ChildRemoved(i) }) if *i == id));
+        assert!(reg(NodeId(4)) < added(NodeId(4)) && added(NodeId(4)) < child_add(NodeId(4)));
+        assert!(reg(NodeId(5)) < added(NodeId(5)) && added(NodeId(15)) < child_add(NodeId(5)));
+        assert!(child_rem(NodeId(2)) < removed(NodeId(12)) && removed(NodeId(2)) < unreg(NodeId(2)));
+        assert!(child_rem(NodeId(3)) < removed(NodeId(3)) && removed(NodeId(3)) < unreg(NodeId(3)));
+    }
+
+    // Scroll back while also updating items 3 and 4 directly: deduplicates add/remove signals.
+    log.lock().unwrap().clear();
+    let mut btn3 = bounded(Role::Button, 20.0, 40.0);
+    btn3.set_label("Row 3");
+    let mut btn4 = bounded(Role::Button, 40.0, 60.0);
+    btn4.set_label("Row 4");
+    adapter.update(update(vec![
+        (NodeId(1), make_scroll(0.0, 20.0, &items)),
+        (NodeId(3), btn3),
+        (NodeId(4), btn4),
+    ]));
+    let ops = cache_ops(&log);
+    assert_eq!(ops.len(), 6);
+    assert_eq!(ops.iter().filter(|&&op| op == CacheOp::Added(NodeId(3))).count(), 1);
+    assert_eq!(ops.iter().filter(|&&op| op == CacheOp::Removed(NodeId(4))).count(), 1);
+
+    // Reparenting an already-included button into the clipping container must not re-add it.
+    log.lock().unwrap().clear();
+    let with_reparented = [NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6)];
+    adapter.update(update(vec![
+        (NodeId(0), with_children(Role::Window, &[NodeId(1)])),
+        (NodeId(1), make_scroll(0.0, 20.0, &with_reparented)),
+    ]));
+    assert!(!cache_ops(&log).contains(&CacheOp::Added(NodeId(6))));
+    assert!(!log.lock().unwrap().iter().any(|s| matches!(s, TestSignal::RegisterInterfaces { id, .. } if *id == NodeId(6))));
+}
+
+#[test]
+fn text_input_empty_to_non_empty_and_clear_emit_text_inserted_and_removed_safely() {
+    let mut pw_empty = Node::new(Role::PasswordInput);
+    pw_empty.set_value("raw-secret");
+    let (mut adapter, log) = build_adapter(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1), NodeId(2)])),
+            (NodeId(1), Node::new(Role::TextInput)),
+            (NodeId(2), pw_empty),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+    log.lock().unwrap().clear();
+
+    adapter.update(update(vec![
+        (NodeId(1), with_children(Role::TextInput, &[NodeId(10)])),
+        (NodeId(10), text_run("hi")),
+    ]));
+    assert_eq!(text_changes(&log), vec![(NodeId(1), true, 0, 2, "hi".to_string())]);
+
+    log.lock().unwrap().clear();
+    adapter.update(update(vec![(NodeId(1), Node::new(Role::TextInput))]));
+    assert_eq!(text_changes(&log), vec![(NodeId(1), false, 0, 2, "hi".to_string())]);
+
+    // Empty-to-empty input updates without text runs stay silent and never read raw `value()`.
+    log.lock().unwrap().clear();
+    let mut raw_only = Node::new(Role::TextInput);
+    raw_only.set_value("ignored");
+    adapter.update(update(vec![(NodeId(1), raw_only)]));
+    assert!(text_changes(&log).is_empty());
+
+    // PasswordInput masks distinct text-run characters and never leaks raw `value()`.
+    log.lock().unwrap().clear();
+    adapter.update(update(vec![
+        (NodeId(2), with_children(Role::PasswordInput, &[NodeId(20)])),
+        (NodeId(20), text_run("ab")),
+    ]));
+    assert_eq!(text_changes(&log), vec![(NodeId(2), true, 0, 2, "\u{2022}\u{2022}".to_string())]);
+
+    log.lock().unwrap().clear();
+    let mut pw_cleared = Node::new(Role::PasswordInput);
+    pw_cleared.set_value("raw-secret-2");
+    adapter.update(update(vec![(NodeId(2), pw_cleared)]));
+    assert_eq!(text_changes(&log), vec![(NodeId(2), false, 0, 2, "\u{2022}\u{2022}".to_string())]);
+
+    log.lock().unwrap().clear();
+    let mut pw_raw_only = Node::new(Role::PasswordInput);
+    pw_raw_only.set_value("raw-secret-3");
+    adapter.update(update(vec![(NodeId(2), pw_raw_only)]));
+    assert!(text_changes(&log).is_empty());
+}
+
+#[test]
+fn focused_initial_activation_registers_all_descendants_before_window_created_and_activates_window() {
+    let child_ids: Vec<NodeId> = (1..=80).map(NodeId).collect();
+    let mut root = with_children(Role::Window, &child_ids);
+    root.set_label("Main Window");
+    let mut nodes = Vec::with_capacity(81);
+    nodes.push((NodeId(0), root));
+    nodes.extend(child_ids.iter().map(|&id| (id, Node::new(Role::Button))));
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let app_context = AppContext::new(None);
+    let _adapter = TreeAdapter::new(
+        next_adapter_id(),
+        &app_context,
+        EventSink::Test(Arc::clone(&log)),
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(42),
+            kind: UpdateKind::Full,
+        },
+        true,
+        WindowBounds::default(),
+        Arc::new(ActionHandlerMutex::new(NoOpActionHandler)),
+    );
+
+    let signals = log.lock().unwrap();
+    assert_eq!(signals.len(), 86);
+    let registered: Vec<NodeId> = signals[..81]
+        .iter()
+        .map(|sig| match sig {
+            TestSignal::RegisterInterfaces { id, interfaces } => {
+                assert!(interfaces.contains(Interface::Accessible));
+                *id
+            }
+            other => panic!("expected RegisterInterfaces before window creation, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(registered, (0..=80).map(NodeId).collect::<Vec<_>>());
+    assert!(matches!(
+        &signals[81],
+        TestSignal::Event(Event::Object {
+            target: NodeIdOrRoot::Root,
+            event: ObjectEvent::ChildAdded(0, NodeId(0)),
+        })
+    ));
+    assert!(matches!(
+        &signals[82],
+        TestSignal::Event(Event::Window {
+            target: NodeId(0),
+            name,
+            event: WindowEvent::Activated,
+        }) if name == "Main Window"
+    ));
+    assert!(matches!(
+        &signals[83],
+        TestSignal::Event(Event::Object {
+            target: NodeIdOrRoot::Node(NodeId(0)),
+            event: ObjectEvent::StateChanged(State::Active, true),
+        })
+    ));
+    assert!(matches!(
+        &signals[84],
+        TestSignal::Event(Event::Object {
+            target: NodeIdOrRoot::Root,
+            event: ObjectEvent::ActiveDescendantChanged(NodeId(0)),
+        })
+    ));
+    assert!(matches!(
+        &signals[85],
+        TestSignal::Event(Event::Object {
+            target: NodeIdOrRoot::Node(NodeId(42)),
+            event: ObjectEvent::StateChanged(State::Focused, true),
+        })
+    ));
+
+    // Non-window roots register interfaces and focus without emitting window creation/activation.
+    let dialog_log = Arc::new(Mutex::new(Vec::new()));
+    let dialog_app = AppContext::new(None);
+    let _dialog = TreeAdapter::new(
+        next_adapter_id(),
+        &dialog_app,
+        EventSink::Test(Arc::clone(&dialog_log)),
+        TreeUpdate {
+            nodes: vec![
+                (NodeId(0), with_children(Role::Dialog, &[NodeId(1)])),
+                (NodeId(1), Node::new(Role::Button)),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+        WindowBounds::default(),
+        Arc::new(ActionHandlerMutex::new(NoOpActionHandler)),
+    );
+    let dialog_signals = dialog_log.lock().unwrap();
+    assert_eq!(dialog_signals.len(), 3);
+    assert!(matches!(
+        &dialog_signals[2],
+        TestSignal::Event(Event::Object {
+            target: NodeIdOrRoot::Node(NodeId(1)),
+            event: ObjectEvent::StateChanged(State::Focused, true),
+        })
+    ));
+}
+
+#[cfg(test)]
+#[path = "adapter_subtree_tests.rs"]
+mod adapter_subtree_tests;
