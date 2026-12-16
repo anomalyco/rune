@@ -366,11 +366,11 @@ impl RuntimeCore {
         let drawn_byte = n.elided.map_or(clamped_byte, |e| e.range(clamped_byte, clamped_byte).0);
         let aff = affinity.to_affinity();
         let bb = flow.caret(drawn_byte, aff, 0.0);
-        let cx = ox + (bb.x0 as f32 / s) * z;
+        let cx = ox + (bb.x0 / s) * z;
         let (ly0_px, ly1_px) = flow.line_bounds(drawn_byte, aff);
-        let cy0 = oy + (if bb.y1 > bb.y0 { bb.y0 as f32 } else { ly0_px } / s) * z;
+        let cy0 = oy + (if bb.y1 > bb.y0 { bb.y0 } else { ly0_px } / s) * z;
         let cy1 = if bb.y1 > bb.y0 {
-            oy + (bb.y1 as f32 / s) * z
+            oy + (bb.y1 / s) * z
         } else if ly1_px > ly0_px {
             oy + (ly1_px / s) * z
         } else {
@@ -525,10 +525,10 @@ impl RuntimeCore {
             let dir = node_direction(flow, da);
             for (k, (bb, _)) in raw.into_iter().enumerate() {
                 let unclipped = [
-                    ox + (bb.x0 as f32 / s) * z,
-                    oy + (bb.y0 as f32 / s) * z,
-                    ox + (bb.x1 as f32 / s) * z,
-                    oy + (bb.y1 as f32 / s) * z,
+                    ox + (bb.x0 / s) * z,
+                    oy + (bb.y0 / s) * z,
+                    ox + (bb.x1 / s) * z,
+                    oy + (bb.y1 / s) * z,
                 ];
                 if let Some(clipped) = clip_xywh(unclipped, clip, zoom) {
                     rects.push(VirtualSelectionRect {

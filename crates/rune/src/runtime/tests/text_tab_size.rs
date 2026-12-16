@@ -225,7 +225,7 @@ fn live_text_and_text_input_preserve_custom_mono_tab_columns() {
         .unwrap()
         .view()
         .caret(1, crate::text::Affinity::Downstream, 1.0)
-        .x0 as f32;
+        .x0;
     let two_spaces_x = rt
         .text
         .layout_rich("  ", &[], TextStyle::new(14.0, 400.0).family(Family::Mono), 1.0, None)

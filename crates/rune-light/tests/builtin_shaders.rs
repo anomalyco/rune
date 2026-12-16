@@ -698,7 +698,7 @@ fn parse_spv_entries(src: &str, marker: &str) -> Vec<rune_gpu::BuiltinSpvEntry> 
             .expect("invalid BuiltinSpvEntry word_offset");
         let word_len = rest
             .split_once("word_len: ")
-            .and_then(|(_, s)| s.split(|c| c == ',' || c == '}').next())
+            .and_then(|(_, s)| s.split([',', '}']).next())
             .and_then(|s| s.trim().parse::<u32>().ok())
             .expect("invalid BuiltinSpvEntry word_len");
         entries.push(rune_gpu::BuiltinSpvEntry {
@@ -993,7 +993,7 @@ fn parse_dxbc_entries(src: &str, marker: &str) -> Vec<rune_gpu::BuiltinDxbcEntry
             .expect("invalid BuiltinDxbcEntry byte_offset");
         let byte_len = rest
             .split_once("byte_len: ")
-            .and_then(|(_, s)| s.split(|c| c == ',' || c == '}').next())
+            .and_then(|(_, s)| s.split([',', '}']).next())
             .and_then(|s| s.trim().parse::<u32>().ok())
             .expect("invalid BuiltinDxbcEntry byte_len");
         entries.push(rune_gpu::BuiltinDxbcEntry {

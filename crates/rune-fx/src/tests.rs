@@ -633,8 +633,8 @@ fn blue_noise_tile_is_uploaded_once_per_frame_across_multiple_layers() {
     let mut data = Vec::new();
     let mut blue_noise = None;
 
-    let layer_a = Fx::fill(dither.clone()).on(card()).at(0.25);
-    let layer_b = Fx::fill(dither.clone()).on(card()).at(0.75);
+    let layer_a = Fx::fill(dither).on(card()).at(0.25);
+    let layer_b = Fx::fill(dither).on(card()).at(0.75);
     let layer_c = Fx::fill(dither).on(card()).at(1.25);
 
     let (_, mut ia, _) = layer_a.pack().unwrap();

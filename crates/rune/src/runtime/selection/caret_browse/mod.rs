@@ -327,9 +327,9 @@ impl RuntimeCore {
         let oy = text_y(spec, y0, y1, text_height(spec, flow, s) / s);
         let drawn_byte = n.elided.map_or(byte, |e| e.range(byte, byte).0);
         let bb = flow.caret(drawn_byte, affinity, width_pt * s);
-        let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
-        let lx = if half > 0.0 { (bb.x0 as f32 / s - half).max(0.0) } else { bb.x0 as f32 / s };
-        Some([ox + lx, oy + bb.y0 as f32 / s, width_pt, h])
+        let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) / s } else { spec.style.line_px() };
+        let lx = if half > 0.0 { (bb.x0 / s - half).max(0.0) } else { bb.x0 / s };
+        Some([ox + lx, oy + bb.y0 / s, width_pt, h])
     }
 
     /// Unscrolled root-space text origin `[x, y]` in points for node `i`.
@@ -361,9 +361,9 @@ impl RuntimeCore {
         let s = self.env.scale;
         let drawn_byte = n.elided.map_or(byte, |e| e.range(byte, byte).0);
         let bb = laid.view().caret(drawn_byte, affinity, 0.0);
-        let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
-        let mid_y = oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s;
-        Some([ox + bb.x0 as f32 / s, mid_y, h])
+        let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) / s } else { spec.style.line_px() };
+        let mid_y = oy + ((bb.y0 + bb.y1) * 0.5) / s;
+        Some([ox + bb.x0 / s, mid_y, h])
     }
 
     /// Hit-tests unscrolled point `(x, y)` against node `i`'s laid-out text.

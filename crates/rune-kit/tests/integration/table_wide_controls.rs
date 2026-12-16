@@ -398,7 +398,7 @@ fn rect_close(a: [f32; 4], b: [f32; 4]) -> bool {
     (0..4).all(|i| (a[i] - b[i]).abs() < 0.5)
 }
 
-fn glyphs_in<'a, S>(rt: &'a Runtime<S>, bounds: [f32; 4]) -> Vec<&'a Instance> {
+fn glyphs_in<S>(rt: &Runtime<S>, bounds: [f32; 4]) -> Vec<&Instance> {
     rt.instances()
         .iter()
         .filter(|i| {

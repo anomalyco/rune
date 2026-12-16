@@ -240,7 +240,7 @@ fn stage2_32k_preserves_warm_prefix_and_suffix_packed_masks_and_bounds_rebuilt_l
 
     let mid = text.len() / 2;
     let mut next = text.clone();
-    next.insert_str(mid, "a");
+    next.insert(mid, 'a');
     let s1 = scratch
         .try_shape_incremental(
             &fonts,
@@ -377,7 +377,7 @@ fn stage2_rejects_mismatched_first_or_hanging_indent() {
 
     let mid = text.len() / 2;
     let mut next = text.clone();
-    next.insert_str(mid, "Z");
+    next.insert(mid, 'Z');
     let s1 = scratch
         .try_shape_incremental(
             &fonts,

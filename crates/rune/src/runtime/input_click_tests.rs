@@ -631,7 +631,7 @@ fn clicking_centered_end_aligned_rtl_and_multiline_inputs_hits_drawn_glyphs() {
         let rect = rt.drawn_box(i);
         let [ox, oy] = links::origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
         let bb = flow.caret(byte, crate::text::Affinity::Downstream, 1.5 * s);
-        (ox + bb.x0 as f32 / s + 0.25, oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s)
+        (ox + bb.x0 / s + 0.25, oy + ((bb.y0 + bb.y1) * 0.5) / s)
     };
 
     // Centered single-line input: click at byte 4.

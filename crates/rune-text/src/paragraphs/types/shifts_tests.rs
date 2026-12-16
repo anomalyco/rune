@@ -112,7 +112,7 @@ fn settled_4096_wrap_shift_enter_and_backspace_zero_tail_visits_and_bit_exact_pa
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let scale = 1.0;
     let max_w = Some(260.0);
-    let model = 7991_001u64;
+    let model = 7_991_001_u64;
     let (mut doc, ranges) = build_doc(4_096, "\n", |i| format!("row {i:04} steady line"));
     let mut ts = local_text_system();
     let mut hash = keying::fx_hash_bytes(doc.as_bytes());
@@ -216,7 +216,7 @@ fn fractional_scale_same_height_zero_visits_and_line_shift_skips_single_line_lay
     let style = TextStyle::new(13.0, 400.0);
     for (idx_s, scale) in [1.25_f32, 1.333_333_4_f32].into_iter().enumerate() {
         let max_w = Some(300.0 * scale);
-        let model = 7991_100 + idx_s as u64;
+        let model = 7_991_100 + idx_s as u64;
         // All single-line paragraphs so a fractional-scale line-shift fallback reads 0 `p.layout`s.
         let (mut doc, ranges) = build_doc(512, "\n", |i| format!("frac {i:03} short"));
         let mut ts = local_text_system();
@@ -258,7 +258,7 @@ fn fractional_scale_same_height_zero_visits_and_line_shift_skips_single_line_lay
     // Wrapped tail paragraphs at 1.333x rebreak accurately on fractional line-shift fallback.
     let scale = 1.333_333_4_f32;
     let max_w = Some(170.0 * scale);
-    let model = 7991_109u64;
+    let model = 7_991_109_u64;
     let (mut doc, ranges) = build_doc(320, "\n", |i| {
         if i % 32 == 0 {
             format!("wrapped paragraph {i:03} carrying plenty of words to wrap across several visual lines")
@@ -290,12 +290,11 @@ fn multi_site_70_jump_edits_cap_materialization_and_snapshot_immutability() {
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let scale = 1.0;
     let max_w = Some(260.0);
-    let model = 7991_200u64;
+    let model = 7_991_200_u64;
     let (mut doc, _) = build_doc(1_024, "\n", |i| format!("site {i:04} body text"));
     let mut ts = local_text_system();
     let mut hash = keying::fx_hash_bytes(doc.as_bytes());
-    let mut rev = 1u64;
-    ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, rev, hash, None);
+    ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, 1, hash, None);
     let cur_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "jump-init");
     let mut cur = finish_fill(&mut ts, cur_raw);
     let snap0 = Rc::clone(&cur);
@@ -315,8 +314,7 @@ fn multi_site_70_jump_edits_cap_materialization_and_snapshot_immutability() {
         }
         let ins = if step % 3 == 0 { "\n" } else { "+" };
         doc.insert_str(at, ins);
-        hash = note_splice(&doc, model, rev, hash, at, 0, ins.len());
-        rev += 1;
+        hash = note_splice(&doc, model, 1 + step as u64, hash, at, 0, ins.len());
         let _ = (splice::take_tail_records_visited(), splice::take_tail_layout_reads());
         cur = expect_pl(
             ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(cur))),
@@ -351,7 +349,7 @@ fn lazy_waiting_runs_fill_in_place_resize_rebreak_and_fallback_retain_with_activ
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let scale = 1.0;
     let max_w = Some(360.0);
-    let model = 7991_300u64;
+    let model = 7_991_300_u64;
     let (mut doc, ranges) = build_doc(1_200, "\n", |i| format!("lazy {i:04} ascii line"));
     let mut ts = local_text_system();
     let hash0 = keying::fx_hash_bytes(doc.as_bytes());
@@ -400,7 +398,7 @@ fn lazy_waiting_runs_fill_in_place_resize_rebreak_and_fallback_retain_with_activ
     let (mut fb_doc, fb_ranges) = build_doc(320, "\n", |i| {
         if i == 20 { "line 020 with 漢字 CJK".into() } else { format!("plain {i:03} latin row") }
     });
-    let fb_model = 7991_350u64;
+    let fb_model = 7_991_350_u64;
     let mut fb_hash = keying::fx_hash_bytes(fb_doc.as_bytes());
     let mut fb_rev = 1u64;
     ParagraphLayout::note_edit_hint(fb_doc.as_ptr().addr(), fb_doc.len(), fb_model, fb_rev, fb_hash, None);
@@ -494,7 +492,7 @@ fn shift_table_zero_ulp_negative_zero_partition_point_and_2_24_u32_max_fallbacks
     for (case_idx, high_y, high_line_off) in [(0u64, true, false), (1u64, false, true)] {
         let (mut doc, ranges) = build_doc(16, "\n", |i| format!("edge {i:02} row"));
         let mut ts = local_text_system();
-        let model = 7991_400 + case_idx;
+        let model = 7_991_400 + case_idx;
         let hash0 = keying::fx_hash_bytes(doc.as_bytes());
         ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, 1, hash0, None);
         let pl0_raw = expect_pl(ts.layout_text(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "edge-init");
@@ -531,7 +529,7 @@ fn enter_and_backspace_on_shared_blank_between_nonblank_paragraphs_zero_cost_and
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let scale = 1.0;
     let max_w = Some(300.0);
-    let model = 7991_500u64;
+    let model = 7_991_500_u64;
     // Start with `a\n\nb\n\nc` followed by thousands of tail paragraphs containing additional shared blanks,
     // so paragraph 1 is an isolated shared blank with nonblank neighbors (`a` and `b`) and no adjacent blank seed.
     let (mut doc, ranges) = build_doc(4_096, "\n", |i| match i {

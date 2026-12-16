@@ -136,6 +136,6 @@ pub(in crate::runtime) fn push_mark(
 /// A highlight's box from text at `origin` drawn `k` times its size, its edges on the device grid,
 /// as Chromium snaps a selection's rect: hard-edged wherever the text's origin falls.
 pub(in crate::runtime) fn pixel_rect(origin: [f32; 2], bb: crate::text::BoundingBox, k: f32) -> [f32; 4] {
-    let [x0, y0, x1, y1] = [origin[0] + bb.x0 as f32 * k, origin[1] + bb.y0 as f32 * k, origin[0] + bb.x1 as f32 * k, origin[1] + bb.y1 as f32 * k].map(f32::round);
+    let [x0, y0, x1, y1] = [origin[0] + bb.x0 * k, origin[1] + bb.y0 * k, origin[0] + bb.x1 * k, origin[1] + bb.y1 * k].map(f32::round);
     [x0, y0, x1 - x0, y1 - y0]
 }

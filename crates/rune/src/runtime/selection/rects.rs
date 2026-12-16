@@ -178,8 +178,8 @@ impl RuntimeCore {
         let s = self.env.scale;
         let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, [x, y, x + w, y + h], s, 1.0);
         for (bb, _) in flow.range_boxes(a, b, true) {
-            let (x0, y0) = (ox + bb.x0 as f32 / s, oy + bb.y0 as f32 / s);
-            out.push([x0, y0, (bb.x1 - bb.x0) as f32 / s, (bb.y1 - bb.y0) as f32 / s]);
+            let (x0, y0) = (ox + bb.x0 / s, oy + bb.y0 / s);
+            out.push([x0, y0, (bb.x1 - bb.x0) / s, (bb.y1 - bb.y0) / s]);
         }
     }
 
@@ -233,10 +233,10 @@ impl RuntimeCore {
             if da >= db { continue; }
             for (bb, _) in flow.range_boxes(da, db, true) {
                 out.push([
-                    ox + bb.x0 as f32 / s,
-                    oy + bb.y0 as f32 / s,
-                    (bb.x1 - bb.x0) as f32 / s,
-                    (bb.y1 - bb.y0) as f32 / s,
+                    ox + bb.x0 / s,
+                    oy + bb.y0 / s,
+                    (bb.x1 - bb.x0) / s,
+                    (bb.y1 - bb.y0) / s,
                 ]);
             }
         }

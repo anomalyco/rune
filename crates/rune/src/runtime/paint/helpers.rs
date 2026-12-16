@@ -142,7 +142,7 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
     let line_h = if bb.y1 > bb.y0 { bb.y1 - bb.y0 } else { spec.style.line_px() * s };
     let h = line_h * scale;
     let glide_x = gliding.then(|| pixel_snap::text_glide(r[0]));
-    let caret_rect = caret_pixel_rect(x, y, bb.x0 as f32, bb.y0 as f32, line_h, scale, s, glide_x, style);
+    let caret_rect = caret_pixel_rect(x, y, bb.x0, bb.y0, line_h, scale, s, glide_x, style);
     // The candidate window opens under the clause being converted, its left edge at the
     // clause's start, as it does in a native field; else at the caret.
     let area = if let Some((ta, tb)) = e.preedit_target() {
@@ -153,8 +153,8 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
             layout.caret(start.saturating_add(ta).min(len), aff, 0.0),
             layout.caret(start.saturating_add(tb).min(len), aff, 0.0),
         );
-        let (ax, ay) = (x + a.x0 as f32 * scale, y + a.y0 as f32 * scale);
-        let w = if (b.y0 - a.y0).abs() < 0.5 && b.x0 > a.x0 { (b.x0 - a.x0) as f32 * scale } else { 2.0 * scale * s };
+        let (ax, ay) = (x + a.x0 * scale, y + a.y0 * scale);
+        let w = if (b.y0 - a.y0).abs() < 0.5 && b.x0 > a.x0 { (b.x0 - a.x0) * scale } else { 2.0 * scale * s };
         [ax / s, ay / s, w / s, h / s]
     } else {
         [cx / s, cy / s, 2.0 * scale, h / s]

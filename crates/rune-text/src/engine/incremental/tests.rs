@@ -230,7 +230,7 @@ fn stage1_scaling_2k_vs_32k_bounded_work_counters() {
 
         let mid = text.len() / 2;
         let mut next = text.clone();
-        next.insert_str(mid, "X");
+        next.insert(mid, 'X');
         let params = IncrementalShapeParams {
             old_shaped: &old,
             old_text: &text,
@@ -295,7 +295,7 @@ fn stage1_fail_closed_on_brackets_newlines_controls_and_unseen_face() {
 
     // Unseen face outside verified_faces must abort to cold.
     let mut next = base_text.clone();
-    next.insert_str(mid, "Z");
+    next.insert(mid, 'Z');
     let params = IncrementalShapeParams {
         old_shaped: &old,
         old_text: &base_text,
@@ -448,7 +448,7 @@ fn stage1_contextual_face_audit_certifies_clean_ascii_and_rejects_harfrust_windo
     let old_text = CLEAN_GAP.repeat(12);
     let mid = old_text.len() / 2;
     let mut new_text = old_text.clone();
-    new_text.insert_str(mid, "m");
+    new_text.insert(mid, 'm');
 
     // With AsciiShapeTable enabled, clean ASCII prose under contextual Inter is certified & hits.
     let mut fast_sc = EngineScratch::new();

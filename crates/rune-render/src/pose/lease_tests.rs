@@ -92,7 +92,7 @@ fn readback_rgba(
     rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let mapped = slice.get_mapped_range().expect("mapped");
     let padded = rb.padded_row() as usize;
-    let row = rb.row_bytes() as usize;
+    let row = rb.row_bytes();
     let mut out = Vec::with_capacity(row * h as usize);
     for y in 0..h as usize {
         out.extend_from_slice(&mapped[y * padded..y * padded + row]);

@@ -15,7 +15,7 @@ fn drawn_byte_pt<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f
     let rect = rt.drawn_box(i);
     let [ox, oy] = crate::runtime::text_origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
     let bb = flow.caret(byte, crate::text::Affinity::Downstream, 1.5 * s);
-    (ox + bb.x0 as f32 / s + 0.25, oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s)
+    (ox + bb.x0 / s + 0.25, oy + ((bb.y0 + bb.y1) * 0.5) / s)
 }
 
 fn right_click_at<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
@@ -267,7 +267,7 @@ fn without_field_menu_suppresses_menus_across_triggers_while_keeping_caret_selec
         let [ox, oy] = crate::runtime::text_origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
         let pill = &spec.cold.pills[0];
         let (bb, _) = flow.range_boxes(pill.start as usize, pill.end as usize, true)[0];
-        (ox + ((bb.x0 + bb.x1) * 0.5) as f32 / s, oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s)
+        (ox + ((bb.x0 + bb.x1) * 0.5) / s, oy + ((bb.y0 + bb.y1) * 0.5) / s)
     };
     right_click_at(&mut rt, pill_pt.0, pill_pt.1);
     assert_eq!(rt.state.pill_secondary, vec!["tag-1"]);

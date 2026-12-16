@@ -291,12 +291,10 @@ fn pause_50ms_delivers_changed_poses_and_orders_encoded_before_presented() {
 
     // Simulate 3 worker ticks inside [100 ms, 150 ms) while UI thread is paused; Metal completes
     // all 3 BEFORE UI thread wakes up and drains.
-    let mut next_dseq = 11u64;
     for (i, (off_ms, tx)) in [(8u64, 18.0f32), (24, 42.0), (40, 70.0)].into_iter().enumerate() {
         let f = make_frame((i + 2) as u64, (100 + off_ms) as f64 / 1000.0, tx, true);
         let t = pause_start + Duration::from_millis(off_ms);
-        let dseq = next_dseq;
-        next_dseq += 1;
+        let dseq = 11 + i as u64;
         let _ = lease.on_frame(
             &f,
             || t,

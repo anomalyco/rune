@@ -221,7 +221,7 @@ fn encode_webp_lossless_roundtrips_through_rune_reexport() {
             rune::raster_rgba_contain(&rect_webp, 2, 2, rune::ImageLimits::new())
                 .expect("contain downsample non-square lossless WebP");
         assert_eq!((dw, dh), (2, 1));
-        assert_eq!(contain_down.len(), 2 * 1 * 4);
+        assert_eq!(contain_down.len(), 2 * 4);
     }
 }
 

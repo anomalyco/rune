@@ -30,7 +30,7 @@ pub(crate) enum TouchHandleOp {
 
 #[inline]
 fn float_moved(a: f32, b: f32) -> bool {
-    !((a - b).abs() <= TOUCH_HANDLE_EPS)
+    (a - b).abs().partial_cmp(&TOUCH_HANDLE_EPS).is_none_or(std::cmp::Ordering::is_gt)
 }
 
 #[inline]
@@ -226,10 +226,10 @@ impl RuntimeCore {
         let clip = self.node_visible_clip_in(nodes, i, Some(rect));
         let anchor_at = |byte: usize, affinity: crate::text::Affinity| -> HandleAnchor {
             let bb = flow.caret(byte, affinity, 0.0);
-            let x = ox + bb.x0 as f32 / s;
-            let top = oy + bb.y0 as f32 / s;
+            let x = ox + bb.x0 / s;
+            let top = oy + bb.y0 / s;
             let bottom = if bb.y1 > bb.y0 {
-                oy + bb.y1 as f32 / s
+                oy + bb.y1 / s
             } else {
                 top + spec.style.line_px()
             };
@@ -262,10 +262,10 @@ impl RuntimeCore {
         let mut content: Option<[f32; 4]> = None;
         for (bb, _) in flow.range_boxes(da, db, true) {
             let r = [
-                ox + bb.x0 as f32 / s,
-                oy + bb.y0 as f32 / s,
-                ox + bb.x1 as f32 / s,
-                oy + bb.y1 as f32 / s,
+                ox + bb.x0 / s,
+                oy + bb.y0 / s,
+                ox + bb.x1 / s,
+                oy + bb.y1 / s,
             ];
             content = union_rect(content, intersect(r, clip));
         }
@@ -477,10 +477,10 @@ impl RuntimeCore {
         let clamped = byte.min(spec.display_str(n.input.as_deref()).len());
         let drawn_byte = n.elided.map_or(clamped, |e| e.range(clamped, clamped).0);
         let bb = flow.caret(drawn_byte, affinity, 0.0);
-        let x = ox + bb.x0 as f32 / s;
-        let top = oy + bb.y0 as f32 / s;
+        let x = ox + bb.x0 / s;
+        let top = oy + bb.y0 / s;
         let bottom = if bb.y1 > bb.y0 {
-            oy + bb.y1 as f32 / s
+            oy + bb.y1 / s
         } else {
             top + spec.style.line_px()
         };
@@ -524,10 +524,10 @@ impl RuntimeCore {
         let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
         for (bb, _) in flow.range_boxes(a, b, true) {
             f([
-                ox + bb.x0 as f32 / s,
-                oy + bb.y0 as f32 / s,
-                ox + bb.x1 as f32 / s,
-                oy + bb.y1 as f32 / s,
+                ox + bb.x0 / s,
+                oy + bb.y0 / s,
+                ox + bb.x1 / s,
+                oy + bb.y1 / s,
             ]);
         }
     }

@@ -437,7 +437,7 @@ fn sync_in_place_inner(
                 &mut |a11y_tree| {
                     let built = built_nodes.take();
                     a11y_tree.reset_full_with_prints(
-                        info.clone(),
+                        info,
                         TreeId::ROOT,
                         focus,
                         pass,
@@ -447,7 +447,7 @@ fn sync_in_place_inner(
                 &mut |a11y_tree, handler| {
                     let built = built_nodes.take();
                     a11y_tree.apply_full_with_prints(
-                        info.clone(),
+                        info,
                         TreeId::ROOT,
                         focus,
                         pass,

@@ -145,10 +145,10 @@ impl RuntimeCore {
         let zoom = self.host.zoom.k;
         let anchor_at = |byte: usize, affinity: crate::text::Affinity| -> HandleAnchor {
             let bb = flow.caret(byte, affinity, 0.0);
-            let x = ox + (bb.x0 as f32 / s) * z;
-            let top = oy + (bb.y0 as f32 / s) * z;
+            let x = ox + (bb.x0 / s) * z;
+            let top = oy + (bb.y0 / s) * z;
             let bottom = if bb.y1 > bb.y0 {
-                oy + (bb.y1 as f32 / s) * z
+                oy + (bb.y1 / s) * z
             } else {
                 top + spec.style.line_px() * z
             };
@@ -181,10 +181,10 @@ impl RuntimeCore {
         let mut content: Option<[f32; 4]> = None;
         for (bb, _) in flow.range_boxes(da, db, true) {
             let r = [
-                ox + (bb.x0 as f32 / s) * z,
-                oy + (bb.y0 as f32 / s) * z,
-                ox + (bb.x1 as f32 / s) * z,
-                oy + (bb.y1 as f32 / s) * z,
+                ox + (bb.x0 / s) * z,
+                oy + (bb.y0 / s) * z,
+                ox + (bb.x1 / s) * z,
+                oy + (bb.y1 / s) * z,
             ];
             content = union_rect(content, intersect(r, clip));
         }
@@ -283,10 +283,10 @@ impl RuntimeCore {
         let clamped = byte.min(spec.display_str(n.input.as_deref()).len());
         let drawn_byte = n.elided.map_or(clamped, |e| e.range(clamped, clamped).0);
         let bb = flow.caret(drawn_byte, affinity, 0.0);
-        let x = ox + (bb.x0 as f32 / s) * z;
-        let top = oy + (bb.y0 as f32 / s) * z;
+        let x = ox + (bb.x0 / s) * z;
+        let top = oy + (bb.y0 / s) * z;
         let bottom = if bb.y1 > bb.y0 {
-            oy + (bb.y1 as f32 / s) * z
+            oy + (bb.y1 / s) * z
         } else {
             top + spec.style.line_px() * z
         };
@@ -321,10 +321,10 @@ impl RuntimeCore {
         let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
         for (bb, _) in flow.range_boxes(a, b, true) {
             f([
-                ox + (bb.x0 as f32 / s) * z,
-                oy + (bb.y0 as f32 / s) * z,
-                ox + (bb.x1 as f32 / s) * z,
-                oy + (bb.y1 as f32 / s) * z,
+                ox + (bb.x0 / s) * z,
+                oy + (bb.y0 / s) * z,
+                ox + (bb.x1 / s) * z,
+                oy + (bb.y1 / s) * z,
             ]);
         }
     }

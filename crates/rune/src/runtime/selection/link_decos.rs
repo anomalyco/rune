@@ -73,8 +73,8 @@ impl LinkFx {
 
         for (a, b, p, bg_pad, has_rings, bs) in link_boxes {
             for (bi, &(bb, line)) in bs.iter().enumerate() {
-                let (bx0, bx1) = (bb.x0 as f32, bb.x1 as f32);
-                let (x0, w) = (origin[0] + bx0, (bb.x1 - bb.x0) as f32);
+                let (bx0, bx1) = (bb.x0, bb.x1);
+                let (x0, w) = (origin[0] + bx0, bb.x1 - bb.x0);
                 let l = layout.get(line);
                 let byte = l.as_ref().map_or(b, |l| (l.text_range().end as u32).min(b)).saturating_sub(1);
                 let multi_frag = (bi > 0 && bs[bi - 1].1 == line) || (bi + 1 < bs.len() && bs[bi + 1].1 == line);
@@ -90,7 +90,7 @@ impl LinkFx {
                 };
                 let bytes = (byte, fs, fe);
                 if p.bg.is_some() || p.ring.is_some() {
-                    let (mut y0, mut y1) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
+                    let (mut y0, mut y1) = ((origin[1] + bb.y0).round(), (origin[1] + bb.y1).round());
                     if let Some(l) = &l {
                         let span_y = match line_metrics.as_mut() {
                             Some(cache) => cache.metrics(l, line, a, b, (bx0, bx1)),
@@ -147,7 +147,7 @@ impl LinkFx {
                         count_link_line_end_visits(l);
                         crate::text::line_end(l)
                     });
-                    let (x0, x1) = crate::text::underline_edges_with_end(end, origin[0], bb.x0 as f32, bb.x1 as f32);
+                    let (x0, x1) = crate::text::underline_edges_with_end(end, origin[0], bb.x0, bb.x1);
                     let w = x1 - x0;
                     let found = match ul_index.as_ref() {
                         Some(index) => index.find(out, x0, y, w),

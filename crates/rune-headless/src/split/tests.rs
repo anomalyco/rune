@@ -48,6 +48,7 @@ struct ReentrantReleaseWake {
     dropped: Arc<AtomicBool>,
 }
 
+#[allow(clippy::manual_noop_waker)] // Drop triggers re-entrant split::release.
 impl Wake for ReentrantReleaseWake {
     fn wake(self: Arc<Self>) {}
 }

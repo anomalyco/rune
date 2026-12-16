@@ -157,7 +157,7 @@ fn flow_glyph_byte(
     let contains = |a: usize, b: usize| -> bool {
         flow.range_boxes(a, b, true)
             .into_iter()
-            .any(|(bb, _)| px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32)
+            .any(|(bb, _)| px >= bb.x0 && px <= bb.x1 && py >= bb.y0 && py <= bb.y1)
     };
     let rejected = |a: usize, b: usize| -> bool {
         if reject_whitespace {

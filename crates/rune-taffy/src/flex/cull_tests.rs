@@ -313,18 +313,10 @@ fn assert_culled_vs_unculled_parity(
 #[test]
 fn derived_nowrap_row_uniform_fixed_cells_matches_unculled_bit_exact() {
     let n_rows = MIN_SCROLL_CULL_ROWS + 36;
-    let mut next_key = 10u64;
     let mut rows = Vec::with_capacity(n_rows);
-    for _ in 0..n_rows {
-        let rk = next_key;
-        next_key += 1;
-        let cells = (0..10)
-            .map(|_| {
-                let k = next_key;
-                next_key += 1;
-                fixed_cell(k, 64.0, 28.0)
-            })
-            .collect();
+    for r in 0..n_rows {
+        let rk = 10 + r as u64 * 11;
+        let cells = (1..=10).map(|c| fixed_cell(rk + c, 64.0, 28.0)).collect();
         rows.push(NodeSpec::container(rk, nowrap_row_style(), cells));
     }
     assert_culled_vs_unculled_parity("uniform-nowrap-rows", rows, 420.0, true);

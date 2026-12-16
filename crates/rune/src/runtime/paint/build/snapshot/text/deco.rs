@@ -775,9 +775,9 @@ impl RuntimeCore {
                         let (exact, drawn, icon_o) = (*size * s, *size * s * k, (key.ink.a * alpha).clamp(0.0, 1.0));
                         if exact > 1e-4 && drawn > 1e-4 && icon_o > 0.0005 {
                             let pos = at_k([cap[0] + ((cap[2] - exact) * 0.5).round(), cap[1] + ((cap[3] - exact) * 0.5).round()]);
-                            let kind = crate::runtime::hooks::icon_kind(&mut self.text, *icon);
+                            let kind = crate::runtime::hooks::icon_kind(&mut self.text, icon);
                             if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                                emit_snapshot_inline_icon(rec, None, *icon, kind, [pos[0], pos[1], drawn, drawn], Color { a: 1.0, ..key.ink }, icon_o, inv_s);
+                                emit_snapshot_inline_icon(rec, None, icon, kind, [pos[0], pos[1], drawn, drawn], Color { a: 1.0, ..key.ink }, icon_o, inv_s);
                             }
                         }
                     }

@@ -91,7 +91,7 @@ fn flow_box_text_bytes(
             let (a, b) = crate::text::snap_range_to_clusters(l, a, b);
             let Some(line) = l.get(line_idx) else { return a..b };
             if multi_frag
-                && let Some(r) = crate::text::line_fragment_byte_range(l, &line, a, b, bb.x0 as f32, bb.x1 as f32)
+                && let Some(r) = crate::text::line_fragment_byte_range(l, &line, a, b, bb.x0, bb.x1)
             {
                 return r;
             }
@@ -105,7 +105,7 @@ fn flow_box_text_bytes(
             if multi_frag {
                 let col_x = cl.column_for_line(line_idx).map_or(0.0, |c| c.x);
                 if let Some(r) = crate::text::line_fragment_byte_range(
-                    &cl.layout, &line, a, b, bb.x0 as f32 - col_x, bb.x1 as f32 - col_x,
+                    &cl.layout, &line, a, b, bb.x0 - col_x, bb.x1 - col_x,
                 ) {
                     return r;
                 }
@@ -116,7 +116,7 @@ fn flow_box_text_bytes(
         }
         crate::text::TextFlow::Custom(c) => {
             let (a, b) = crate::text::snap_custom_range(c, a, b);
-            crate::text::custom_fragment_byte_range(c, line_idx, a, b, bb.x0 as f32, bb.x1 as f32)
+            crate::text::custom_fragment_byte_range(c, line_idx, a, b, bb.x0, bb.x1)
         }
         crate::text::TextFlow::Paragraphs(pl) => {
             let Some(pi) = pl.partition_point_line_offset_le(line_idx).checked_sub(1) else { return a..b };
@@ -145,7 +145,7 @@ fn flow_box_text_bytes(
             });
             if multi_frag {
                 return match crate::text::line_fragment_byte_range(
-                    &p.layout, &line, sa, sb, bb.x0 as f32 - piece.x, bb.x1 as f32 - piece.x,
+                    &p.layout, &line, sa, sb, bb.x0 - piece.x, bb.x1 - piece.x,
                 ) {
                     Some(r) => {
                         let cs = piece.content(r.start);
@@ -481,7 +481,7 @@ impl RuntimeCore {
                     ),
                     line_index: Some(0),
                     byte_offset: Some(mask_len),
-                    anchor_x: Some((origin[0] + flow.caret(mask_len, crate::text::Affinity::Downstream, 0.0).x0 as f32 * tk) * inv_s),
+                    anchor_x: Some((origin[0] + flow.caret(mask_len, crate::text::Affinity::Downstream, 0.0).x0 * tk) * inv_s),
                 };
                 if e.focused && (a == b || e.is_composing()) && input_caret.is_some() {
                     carets.primary = Some(masked_caret());
@@ -553,7 +553,6 @@ impl RuntimeCore {
                         }
                     } else if e.focused && input_caret.is_some() {
                         let drawn_byte = e.display_index(sf).min(content.len());
-                        let aff = aff;
                         let secondary = if let Some(g) = inp.geometry.as_deref() {
                             geometry_snapshot_caret(g, content, drawn_byte, aff, None, inp.caret_style, r, tk, s, inv_s)
                         } else {
@@ -580,10 +579,10 @@ impl RuntimeCore {
                     let (ca, cb) = (pa + clause.range().start, pa + clause.range().end);
                     let boxes = flow.range_boxes_with_lines(ca, cb, false);
                     for (bi, &(bb, _, line_idx)) in boxes.iter().enumerate() {
-                        let (lx0, lx1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
+                        let (lx0, lx1) = (origin[0] + bb.x0 * tk, origin[0] + bb.x1 * tk);
                         let inset = if !is_custom && lx1 - lx0 > 4.0 * s { s } else { 0.0 };
                         let h = thick * s;
-                        let rect = [lx0 + inset, origin[1] + bb.y1 as f32 * tk - h, (lx1 - lx0 - 2.0 * inset).max(0.0), h];
+                        let rect = [lx0 + inset, origin[1] + bb.y1 * tk - h, (lx1 - lx0 - 2.0 * inset).max(0.0), h];
                         if rect[2] > 0.0 && comp_c.a > 0.0005 && selection::visibility::rect_in_clip(rect, clip) {
                             rec.push(PaintCommand::Fill {
                                 element_index: Some(i),
@@ -637,7 +636,7 @@ impl RuntimeCore {
                         let boxes = flow.range_boxes_with_lines(pa, pb, false);
                         for (bi, &(bb, baseline, line_idx)) in boxes.iter().enumerate() {
                             let top = origin[1] + (baseline + s) * tk;
-                            let (lx0, lx1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
+                            let (lx0, lx1) = (origin[0] + bb.x0 * tk, origin[0] + bb.x1 * tk);
                             let rect = [lx0, top, (lx1 - lx0).max(0.0), (s * tk).max(1.0)];
                             if rect[2] > 0.0 && selection::visibility::rect_in_clip(rect, clip) {
                                 rec.push(PaintCommand::Fill {

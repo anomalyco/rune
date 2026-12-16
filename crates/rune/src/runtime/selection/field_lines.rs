@@ -445,10 +445,10 @@ impl RuntimeCore {
         if content.ends_with('\n') && out.last().is_none_or(|l| !l.range.is_empty()) {
             let end = content.len();
             let bb = flow.caret(end, crate::text::Affinity::Downstream, 0.0);
-            let x = (ox + (bb.x0 as f32 / s) * z) * zoom;
-            let y = (oy + (bb.y0 as f32 / s) * z) * zoom;
+            let x = (ox + (bb.x0 / s) * z) * zoom;
+            let y = (oy + (bb.y0 / s) * z) * zoom;
             let h = if bb.y1 > bb.y0 {
-                ((bb.y1 - bb.y0) as f32 / s) * z * zoom
+                ((bb.y1 - bb.y0) / s) * z * zoom
             } else {
                 spec.style.line_px() * z * zoom
             };

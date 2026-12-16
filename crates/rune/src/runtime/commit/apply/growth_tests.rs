@@ -867,7 +867,7 @@ fn assume_old_present_drew_nothing_and_reenter_unseen_row_work_with_exiting_grow
     });
     rt.frame(1.0 / 60.0);
     assert!(
-        matches!(rt.scene.phase(off_keep_id), Some(PresencePhase::Entering { .. })),
+        matches!(rt.scene.phase(off_keep_id), Some(PresencePhase::Entering)),
         "surviving previously-unseen row must re-enter as Entering on replaced_view(), got {:?}",
         rt.scene.phase(off_keep_id)
     );

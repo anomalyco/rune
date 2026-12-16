@@ -638,14 +638,14 @@ fn text_input_span_family_shapes_single_and_multiline_with_caret_hit_selection_w
 
     // 5. Pointer hit-testing lands accurately inside and right after the monospace span.
     let single_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("single")).unwrap().rect;
-    let mid_x = single_rect[0] + ((single_c5.x0 + single_c11.x0) * 0.5) as f32;
-    let mid_y = single_rect[1] + ((single_c5.y0 + single_c5.y1) * 0.5) as f32;
+    let mid_x = single_rect[0] + ((single_c5.x0 + single_c11.x0) * 0.5);
+    let mid_y = single_rect[1] + ((single_c5.y0 + single_c5.y1) * 0.5);
     let mid_hit = rt.text_offset_at("single", mid_x, mid_y).expect("hit inside monospace range");
     assert!(
         (single_code_start..=single_code_end).contains(&mid_hit),
         "midpoint hit {mid_hit} must land inside {single_code_start}..={single_code_end}",
     );
-    let after_x = single_rect[0] + single_c11.x0 as f32 + 2.0;
+    let after_x = single_rect[0] + single_c11.x0 + 2.0;
     rt.pointer_down(after_x, mid_y);
     rt.pointer_up(after_x, mid_y);
     rt.frame(1.0 / 60.0);
@@ -660,7 +660,7 @@ fn text_input_span_family_shapes_single_and_multiline_with_caret_hit_selection_w
     rt.frame(3.0 / 60.0);
     let rects = rt.state.sel_rects.borrow().clone();
     assert_eq!(rects.len(), 1, "single-line selection should produce 1 rect: {rects:?}");
-    let expected_w = (single_c11.x0 - single_c5.x0) as f32;
+    let expected_w = single_c11.x0 - single_c5.x0;
     assert!(
         (rects[0][2] - expected_w).abs() < 1.5,
         "selection width {} must match monospace span width {expected_w}",
