@@ -321,6 +321,7 @@ impl Vm<'_> {
     pub(crate) fn op_flippt(&mut self) -> Result<(), HintError> {
         let count = self.graphics.loop_counter as usize;
         self.graphics.loop_counter = 1;
+        self.charge_items(count)?;
         if self.graphics.backward_compatibility
             && self.graphics.did_iup_x
             && self.graphics.did_iup_y
@@ -338,17 +339,25 @@ impl Vm<'_> {
     }
 
     pub(crate) fn op_fliprg(&mut self, on: bool) -> Result<(), HintError> {
-        let high = self.pop_usize()?;
-        let low = self.pop_usize()?;
-        let end = high
-            .checked_add(1)
-            .ok_or(HintError::InvalidPointIndex(high))?;
+        let raw_high = self.pop()?;
+        let raw_low = self.pop()?;
         if self.graphics.backward_compatibility
             && self.graphics.did_iup_x
             && self.graphics.did_iup_y
         {
             return Ok(());
         }
+        if raw_low < 0 || raw_high < 0 || raw_low > raw_high {
+            return Err(HintError::InvalidPointIndex(raw_low as usize));
+        }
+        let low = raw_low as usize;
+        let end = (raw_high as usize)
+            .checked_add(1)
+            .ok_or(HintError::InvalidPointIndex(raw_high as usize))?;
+        if end > self.glyph.tags.len() {
+            return Err(HintError::InvalidPointIndex(low));
+        }
+        self.charge_items(end - low)?;
         self.glyph.set_on_curve(low, end, on)
     }
 }

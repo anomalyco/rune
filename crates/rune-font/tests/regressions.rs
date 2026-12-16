@@ -1,8 +1,8 @@
 use core::f32::consts::FRAC_1_SQRT_2;
 
 use rune_font::{
-    Avar, Cmap, F2Dot14, FontError, FontRef, GlyphId, GlyphScratch, GposKern, Name, OutlineSink,
-    Direction, SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Tag, name_id, tags,
+    Avar, Cff, Cmap, Direction, F2Dot14, FontError, FontRef, GlyphId, GlyphScratch, GposKern, Name,
+    OutlineSink, Rect, SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Tag, name_id, tags,
 };
 
 #[derive(Debug, PartialEq)]
@@ -697,4 +697,173 @@ fn p2_validation_and_fallback_regressions() {
     name.extend_from_slice(&bad_win);
     name.extend_from_slice(good_mac);
     assert_eq!(Name::parse(&name).unwrap().family_name().as_deref(), Some("Fallback"));
+}
+
+// P3: `glyf` composite DAG expansion caps accumulated points at 65,536 while allowing a 65,536-point simple leaf.
+#[test]
+fn p3_glyf_composite_dag_point_cap_blocks_multi_gb_oom_while_allowing_65536_simple() {
+    // 65,536 on-curve (0, 0) points via 256 repeated runs of 256 points (526 bytes total).
+    let mut leaf = Vec::with_capacity(526);
+    push_i16(&mut leaf, 1);
+    for _ in 0..4 {
+        push_i16(&mut leaf, 0);
+    }
+    push_u16(&mut leaf, u16::MAX);
+    push_u16(&mut leaf, 0);
+    // ON_CURVE | REPEAT | X_IS_SAME_OR_POSITIVE | Y_IS_SAME_OR_POSITIVE
+    for _ in 0..256 {
+        leaf.push(0x39);
+        leaf.push(255);
+    }
+
+    let mut glyphs = vec![Vec::new(), leaf];
+    for child in 1u16..=11 {
+        let mut comp = Vec::with_capacity(22);
+        push_i16(&mut comp, -1);
+        for _ in 0..4 {
+            push_i16(&mut comp, 0);
+        }
+        // ARGS_ARE_XY_VALUES | MORE_COMPONENTS
+        push_u16(&mut comp, 0x0002 | 0x0020);
+        push_u16(&mut comp, child);
+        comp.extend_from_slice(&[0, 0]);
+        // ARGS_ARE_XY_VALUES
+        push_u16(&mut comp, 0x0002);
+        push_u16(&mut comp, child);
+        comp.extend_from_slice(&[0, 0]);
+        glyphs.push(comp);
+    }
+
+    let num_glyphs = glyphs.len() as u16;
+    let (loca, glyf) = build_loca_glyf(&glyphs);
+    assert!(glyf.len() < 800);
+    let sfnt = build_sfnt(vec![
+        (tags::HEAD, build_head(1000)),
+        (tags::HHEA, build_hhea(num_glyphs)),
+        (tags::MAXP, build_maxp(num_glyphs)),
+        (tags::HMTX, build_hmtx(&[(500, 0); 13])),
+        (tags::LOCA, loca),
+        (tags::GLYF, glyf),
+    ]);
+    let font = FontRef::from_data(&sfnt).unwrap();
+    let mut scratch = GlyphScratch::new();
+    let mut sink = Sink::default();
+
+    let m = font.outline_glyph(GlyphId(1), &[], &mut scratch, &mut sink).unwrap();
+    assert!(approx(m.advance_width, 500.0));
+    assert_eq!(sink.cmds.len(), 65_537);
+
+    // 2^11 leaves would be 134,217,728 points; rejected before emitting any commands.
+    sink.cmds.clear();
+    assert_eq!(
+        font.outline_glyph(GlyphId(12), &[], &mut scratch, &mut sink).unwrap_err(),
+        FontError::Overflow
+    );
+    assert!(sink.cmds.is_empty());
+
+    // Scratch recovers cleanly after an overflow error.
+    let empty = font.outline_glyph(GlyphId(0), &[], &mut scratch, &mut sink).unwrap();
+    assert!(approx(empty.advance_width, 500.0));
+    assert!(sink.cmds.is_empty());
+}
+
+// P3: non-finite / overflowing scales and CFF BCD `FontMatrix` infinities are rejected.
+#[test]
+fn p3_non_finite_scale_and_cff_bcd_infinity_rejected() {
+    let cmd_is_finite = |cmd: &Cmd| match *cmd {
+        Cmd::Move(x, y) | Cmd::Line(x, y) => x.is_finite() && y.is_finite(),
+        Cmd::Quad(cx, cy, x, y) => {
+            cx.is_finite() && cy.is_finite() && x.is_finite() && y.is_finite()
+        }
+        Cmd::Curve(a, b, c, d, x, y) => [a, b, c, d, x, y].into_iter().all(f32::is_finite),
+        Cmd::Close => true,
+    };
+
+    let g_offset = build_simple(&[(10, 20), (110, 20), (110, 220)]);
+    let g_origin = build_simple(&[(0, 0), (100, 0), (100, 100)]);
+    let (loca, glyf) = build_loca_glyf(&[Vec::new(), g_offset, g_origin]);
+    let sfnt = build_sfnt(vec![
+        (tags::HEAD, build_head(1000)),
+        (tags::HHEA, build_hhea(3)),
+        (tags::MAXP, build_maxp(3)),
+        (tags::HMTX, build_hmtx(&[(500, 0), (600, 10), (0, 0)])),
+        (tags::LOCA, loca),
+        (tags::GLYF, glyf),
+    ]);
+    let font = FontRef::from_data(&sfnt).unwrap();
+    let mut scratch = GlyphScratch::new();
+    let mut sink = Sink::default();
+
+    for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        sink.cmds.clear();
+        assert_eq!(
+            font.outline_glyph_scaled(GlyphId(1), &[], scale, &mut scratch, &mut sink).unwrap_err(),
+            FontError::Overflow
+        );
+        assert!(sink.cmds.is_empty());
+    }
+
+    // Zero advance/lsb starting at (0, 0): `ScaledSink` catches `100 * f32::MAX` overflow without emitting Inf/NaN.
+    sink.cmds.clear();
+    assert_eq!(
+        font.outline_glyph_scaled(GlyphId(2), &[], f32::MAX, &mut scratch, &mut sink).unwrap_err(),
+        FontError::Overflow
+    );
+    assert!(sink.cmds.iter().all(cmd_is_finite));
+
+    // Empty glyph with non-zero advance rejects overflowing metric scaling.
+    sink.cmds.clear();
+    assert_eq!(
+        font.outline_glyph_scaled(GlyphId(0), &[], f32::MAX, &mut scratch, &mut sink).unwrap_err(),
+        FontError::Overflow
+    );
+    assert!(sink.cmds.is_empty());
+
+    // Negative scale succeeds with ordered bounding box.
+    sink.cmds.clear();
+    let m = font.outline_glyph_scaled(GlyphId(1), &[], -0.5, &mut scratch, &mut sink).unwrap();
+    assert_eq!(m.advance_width, -300.0);
+    assert_eq!(m.lsb, -5.0);
+    assert_eq!(
+        m.bbox,
+        Some(Rect {
+            x_min: -55.0,
+            y_min: -110.0,
+            x_max: -5.0,
+            y_max: -10.0,
+        })
+    );
+
+    // Minimal valid CFF v1 table carrying a `FontMatrix` whose first entry is a BCD real.
+    let make_cff = |bcd: &[u8]| {
+        let top_len = 14 + bcd.len();
+        let cs_off = 15 + top_len;
+        let mut top = Vec::with_capacity(top_len);
+        top.push(30);
+        top.extend_from_slice(bcd);
+        top.extend_from_slice(&[139; 5]);
+        top.extend_from_slice(&[12, 7]);
+        top.push(29);
+        push_i32(&mut top, cs_off as i32);
+        top.push(17);
+        assert_eq!(top.len(), top_len);
+
+        let mut cff = vec![1, 0, 4, 1, 0, 0, 0, 1, 1, 1, (top_len + 1) as u8];
+        cff.extend_from_slice(&top);
+        cff.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        cff
+    };
+
+    // Valid `1e-3` confirms the fixture parses cleanly (no false positive from a bad header).
+    let cff = make_cff(&[0x1C, 0x3F]);
+    let valid = Cff::parse(&cff).unwrap();
+    let fm = valid.font_matrix().unwrap();
+    assert!((fm[0] - 0.001).abs() < 1e-6);
+    assert_eq!(&fm[1..], &[0.0; 5]);
+
+    // `1e999` overflows `f64` in `read_bcd_real`; `1e50` and `-1e50` overflow `f32` in `FontMatrix`.
+    for bcd in [&[0x1B, 0x99, 0x9F][..], &[0x1B, 0x50, 0xFF][..], &[0xE1, 0xB5, 0x0F][..]] {
+        let cff = make_cff(bcd);
+        assert_eq!(Cff::parse(&cff).unwrap_err(), FontError::InvalidTable(tags::CFF));
+    }
 }

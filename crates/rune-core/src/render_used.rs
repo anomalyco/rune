@@ -10,6 +10,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+static LAYER_ISOLATION: AtomicBool = AtomicBool::new(false);
 static LAYER_EFFECTS: AtomicBool = AtomicBool::new(false);
 static EFFECT_WARM: AtomicBool = AtomicBool::new(false);
 static BACKDROP_BLUR: AtomicBool = AtomicBool::new(false);
@@ -17,7 +18,21 @@ static ELEMENT_SHADER: AtomicBool = AtomicBool::new(false);
 static BLOCK_IMAGE: AtomicBool = AtomicBool::new(false);
 static WGSL_COMPILER: AtomicBool = AtomicBool::new(false);
 
-/// Marks offscreen layer-effect hooks used.
+/// Marks isolation-only offscreen layer hooks used (without shader-backed layer effects or
+/// `effects_*` shader archives).
+#[inline(always)]
+pub fn mark_layer_isolation() {
+    LAYER_ISOLATION.store(true, Ordering::Relaxed);
+}
+
+/// Whether isolation-only offscreen layer hooks have been marked used.
+#[inline(always)]
+#[must_use]
+pub fn layer_isolation_used() -> bool {
+    LAYER_ISOLATION.load(Ordering::Relaxed)
+}
+
+/// Marks offscreen layer-effect hooks used (both isolation and shader-backed layer passes).
 #[inline(always)]
 pub fn mark_layer_effects() {
     LAYER_EFFECTS.store(true, Ordering::Relaxed);

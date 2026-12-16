@@ -9,6 +9,7 @@
 
 pub mod clipboard;
 pub mod drag_out;
+pub mod file_handle;
 #[doc(hidden)]
 pub mod pipe;
 #[doc(hidden)]
@@ -19,3 +20,4 @@ pub use clipboard::{
     CopyError, CopyImageError, SecretCopy, SecretState, WebFile,
 };
 pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
+pub use file_handle::{FileHandle, FileHandleProvider};

@@ -128,7 +128,7 @@ impl RuntimeCore {
                 &self.text,
             );
         }
-        if self.a11y_active() {
+        if cfg!(any(target_arch = "wasm32", test)) || self.a11y_active() {
             self.commit.a11y_reused.record_commit(
                 prev_nodes_gen,
                 self.tree.nodes_gen(),

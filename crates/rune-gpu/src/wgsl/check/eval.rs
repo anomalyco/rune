@@ -1,13 +1,15 @@
-//! WGSL compile-time constant expression evaluator.
+//! WGSL compile-time constant expression evaluator and validator.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{CheckCtx, ConstValue, Scalar, Type};
+use super::{CheckCtx, ConstValue, Scalar, StructLayout, Type, parse_mat_alias, parse_mat_dims};
 use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::lexer::Span;
+
+pub(super) const MAX_CHECK_DEPTH: u32 = 256;
 
 impl CheckCtx {
     pub(super) fn infer_const_type(&self, expr: &Expr) -> Type {
@@ -18,20 +20,12 @@ impl CheckCtx {
             Expr::Lit(Literal::Float(_, Some('h'))) => Type::Scalar(Scalar::F16),
             Expr::Lit(Literal::Float(_, _)) => Type::Scalar(Scalar::F32),
             Expr::Call { callee, template_args, .. } => {
-                if let Ok(t) = self.resolve_type(
-                    &if template_args.is_empty() {
-                        TypeExpr::Named(callee.clone())
-                    } else {
-                        TypeExpr::Template {
-                            name: callee.clone(),
-                            args: template_args.clone(),
-                        }
-                    },
-                    Span::default(),
-                ) {
-                    return t;
-                }
-                Type::Scalar(Scalar::F32)
+                let te = if template_args.is_empty() {
+                    TypeExpr::Named(callee.clone())
+                } else {
+                    TypeExpr::Template { name: callee.clone(), args: template_args.clone() }
+                };
+                self.resolve_type(&te, Span::default()).unwrap_or(Type::Scalar(Scalar::F32))
             }
             _ => Type::Scalar(Scalar::F32),
         }
@@ -42,7 +36,7 @@ impl CheckCtx {
         expr: &Expr,
         hint: Option<&TypeExpr>,
     ) -> Result<ConstValue, WgslError> {
-        eval_const_in(&self.consts, expr, hint)
+        eval_const_in(&self.consts, expr, hint, Span::default(), 0)
     }
 }
 
@@ -50,7 +44,12 @@ pub(super) fn eval_const_in(
     consts: &BTreeMap<String, ConstValue>,
     expr: &Expr,
     hint: Option<&TypeExpr>,
+    span: Span,
+    depth: u32,
 ) -> Result<ConstValue, WgslError> {
+    if depth > MAX_CHECK_DEPTH {
+        return Err(WgslError::at(span, "expression exceeds maximum validation depth"));
+    }
     let val = match expr {
         Expr::Lit(Literal::Bool(b)) => ConstValue::Bool(*b),
         Expr::Lit(Literal::Int(v, Some('u'))) => ConstValue::U32(*v as u32),
@@ -59,84 +58,287 @@ pub(super) fn eval_const_in(
         Expr::Lit(Literal::Float(v, Some('f' | 'h'))) => ConstValue::F32(*v as f32),
         Expr::Lit(Literal::Float(v, _)) => ConstValue::AbstractFloat(*v),
         Expr::Ident(name) => *consts.get(name).ok_or_else(|| {
-            WgslError::msg(format!("non-constant identifier '{name}' in const expression"))
+            WgslError::at(span, format!("non-constant identifier '{name}' in const expression"))
         })?,
         Expr::Unary { op, expr } => {
-            let v = eval_const_in(consts, expr, None)?;
-            match (op, v) {
-                (UnOp::Neg, ConstValue::F32(x)) => ConstValue::F32(-x),
-                (UnOp::Neg, ConstValue::AbstractFloat(x)) => ConstValue::AbstractFloat(-x),
-                (UnOp::Neg, ConstValue::I32(x)) => ConstValue::I32(
-                    x.checked_neg().ok_or_else(|| WgslError::msg("i32 const negation overflow"))?,
-                ),
-                (UnOp::Neg, ConstValue::AbstractInt(x)) => ConstValue::AbstractInt(
-                    x.checked_neg()
-                        .ok_or_else(|| WgslError::msg("integer const negation overflow"))?,
-                ),
-                (UnOp::Not, ConstValue::Bool(b)) => ConstValue::Bool(!b),
-                (UnOp::BitNot, ConstValue::U32(x)) => ConstValue::U32(!x),
-                (UnOp::BitNot, ConstValue::I32(x)) => ConstValue::I32(!x),
-                (UnOp::BitNot, ConstValue::AbstractInt(x)) => ConstValue::AbstractInt(!x),
-                _ => return Err(WgslError::msg("unsupported unary const op")),
-            }
+            eval_unary_const(*op, eval_const_in(consts, expr, None, span, depth + 1)?, span)?
         }
         Expr::Binary { op, left, right } => {
-            let l = eval_const_in(consts, left, None)?;
-            let r = eval_const_in(consts, right, None)?;
-            eval_bin_const(*op, l, r)?
+            let l = eval_const_in(consts, left, None, span, depth + 1)?;
+            let r = eval_const_in(consts, right, None, span, depth + 1)?;
+            eval_bin_const(*op, l, r, span)?
         }
-        Expr::Call { callee, args, .. } if args.is_empty() => match callee.as_str() {
-            "u32" => ConstValue::U32(0),
-            "i32" => ConstValue::I32(0),
-            "f32" | "f16" => ConstValue::F32(0.0),
-            "bool" => ConstValue::Bool(false),
-            _ => return Err(WgslError::msg(format!("non-scalar const call '{callee}'"))),
-        },
-        Expr::Call { callee, args, .. } if args.len() == 1 => {
-            let v = eval_const_in(consts, &args[0], None)?;
-            match callee.as_str() {
-                "u32" => ConstValue::U32(v.as_u32().unwrap_or(0)),
-                "i32" => ConstValue::I32(v.as_i32().unwrap_or(0)),
-                "f32" | "f16" => ConstValue::F32(v.as_f32().unwrap_or(0.0)),
-                "bool" => ConstValue::Bool(match v {
-                    ConstValue::Bool(b) => b,
-                    ConstValue::U32(x) => x != 0,
-                    ConstValue::I32(x) => x != 0,
-                    ConstValue::F32(x) => x != 0.0,
-                    ConstValue::AbstractInt(x) => x != 0,
-                    ConstValue::AbstractFloat(x) => x != 0.0,
-                }),
-                _ => return Err(WgslError::msg(format!("non-scalar const call '{callee}'"))),
+        Expr::Call { callee, args, .. } if is_scalar_ctor(callee) && args.is_empty() => {
+            eval_scalar_zero(callee)
+        }
+        Expr::Call { callee, args, .. } if is_scalar_ctor(callee) && args.len() == 1 => {
+            eval_scalar_cast(callee, eval_const_in(consts, &args[0], None, span, depth + 1)?)
+        }
+        Expr::Call { callee, .. } => {
+            return Err(WgslError::at(span, format!("non-scalar const call '{callee}'")));
+        }
+        _ => return Err(WgslError::at(span, "non-scalar const initializer")),
+    };
+    Ok(apply_hint(val, hint))
+}
+
+struct ConstEnv<'a> {
+    consts: &'a BTreeMap<String, ConstValue>,
+    composite_consts: &'a HashSet<String>,
+    structs: &'a BTreeMap<String, StructLayout>,
+    aliases: &'a HashMap<String, Type>,
+    span: Span,
+}
+
+impl ConstEnv<'_> {
+    fn check(
+        &self,
+        expr: &Expr,
+        hint: Option<&TypeExpr>,
+        depth: u32,
+    ) -> Result<Option<ConstValue>, WgslError> {
+        if depth > MAX_CHECK_DEPTH {
+            return Err(WgslError::at(self.span, "expression exceeds maximum validation depth"));
+        }
+        match expr {
+            Expr::Lit(_) => eval_const_in(self.consts, expr, hint, self.span, depth).map(Some),
+            Expr::Ident(name) => {
+                if let Some(&v) = self.consts.get(name) {
+                    Ok(Some(apply_hint(v, hint)))
+                } else if self.composite_consts.contains(name) {
+                    Ok(None)
+                } else {
+                    Err(WgslError::at(
+                        self.span,
+                        format!("non-constant identifier '{name}' in const expression"),
+                    ))
+                }
+            }
+            Expr::Unary { op, expr } => {
+                if matches!(op, UnOp::AddrOf | UnOp::Deref) {
+                    return Err(WgslError::at(
+                        self.span,
+                        "pointer operation is not allowed in const expression",
+                    ));
+                }
+                match self.check(expr, None, depth + 1)? {
+                    Some(v) => Ok(Some(apply_hint(eval_unary_const(*op, v, self.span)?, hint))),
+                    None => Ok(None),
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                let lv = self.check(left, None, depth + 1)?;
+                let rv = self.check(right, None, depth + 1)?;
+                match (lv, rv) {
+                    (Some(l), Some(r)) => {
+                        Ok(Some(apply_hint(eval_bin_const(*op, l, r, self.span)?, hint)))
+                    }
+                    _ => {
+                        if matches!(op, BinOp::Div | BinOp::Mod)
+                            && matches!(
+                                rv,
+                                Some(
+                                    ConstValue::U32(0)
+                                        | ConstValue::I32(0)
+                                        | ConstValue::AbstractInt(0)
+                                )
+                            )
+                        {
+                            return Err(WgslError::at(
+                                self.span,
+                                "integer const division or remainder by zero",
+                            ));
+                        }
+                        Ok(None)
+                    }
+                }
+            }
+            Expr::Member { base, .. } => {
+                let _ = self.check(base, None, depth + 1)?;
+                Ok(None)
+            }
+            Expr::Index { base, index } => {
+                let _ = self.check(base, None, depth + 1)?;
+                let _ = self.check(index, None, depth + 1)?;
+                Ok(None)
+            }
+            Expr::Call { callee, template_args, args } => {
+                for arg in template_args {
+                    if let TemplateArg::Expr(te) = arg {
+                        let _ = self.check(te, None, depth + 1)?;
+                    }
+                }
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_vals.push(self.check(a, None, depth + 1)?);
+                }
+                if is_scalar_ctor(callee) {
+                    return match args.len() {
+                        0 => Ok(Some(apply_hint(eval_scalar_zero(callee), hint))),
+                        1 => Ok(arg_vals[0].map(|v| apply_hint(eval_scalar_cast(callee, v), hint))),
+                        n => Err(WgslError::at(
+                            self.span,
+                            format!(
+                                "scalar constructor '{callee}' expects 0 or 1 arguments, got {n}"
+                            ),
+                        )),
+                    };
+                }
+                if is_const_callable(callee, self.structs, self.aliases) {
+                    Ok(None)
+                } else {
+                    Err(WgslError::at(
+                        self.span,
+                        format!("call to non-const function '{callee}' in const expression"),
+                    ))
+                }
             }
         }
-        _ => return Err(WgslError::msg("non-scalar const initializer")),
-    };
-    Ok(match hint {
-        Some(TypeExpr::Named(n)) if n == "u32" => {
-            val.as_u32().map_or(val, ConstValue::U32)
-        }
-        Some(TypeExpr::Named(n)) if n == "i32" => {
-            val.as_i32().map_or(val, ConstValue::I32)
-        }
-        Some(TypeExpr::Named(n)) if n == "f32" => {
+    }
+}
+
+pub(super) fn validate_const_expr(
+    consts: &BTreeMap<String, ConstValue>,
+    composite_consts: &HashSet<String>,
+    structs: &BTreeMap<String, StructLayout>,
+    aliases: &HashMap<String, Type>,
+    expr: &Expr,
+    hint: Option<&TypeExpr>,
+    span: Span,
+    depth: u32,
+) -> Result<Option<ConstValue>, WgslError> {
+    ConstEnv { consts, composite_consts, structs, aliases, span }.check(expr, hint, depth)
+}
+
+fn is_scalar_ctor(callee: &str) -> bool {
+    matches!(callee, "bool" | "i32" | "u32" | "f32" | "f16")
+}
+
+fn eval_scalar_zero(callee: &str) -> ConstValue {
+    match callee {
+        "u32" => ConstValue::U32(0),
+        "i32" => ConstValue::I32(0),
+        "f32" | "f16" => ConstValue::F32(0.0),
+        _ => ConstValue::Bool(false),
+    }
+}
+
+fn eval_scalar_cast(callee: &str, v: ConstValue) -> ConstValue {
+    match callee {
+        "u32" => ConstValue::U32(v.as_u32().unwrap_or(0)),
+        "i32" => ConstValue::I32(v.as_i32().unwrap_or(0)),
+        "f32" | "f16" => ConstValue::F32(v.as_f32().unwrap_or(0.0)),
+        _ => ConstValue::Bool(match v {
+            ConstValue::Bool(b) => b,
+            ConstValue::U32(x) => x != 0,
+            ConstValue::I32(x) => x != 0,
+            ConstValue::F32(x) => x != 0.0,
+            ConstValue::AbstractInt(x) => x != 0,
+            ConstValue::AbstractFloat(x) => x != 0.0,
+        }),
+    }
+}
+
+fn apply_hint(val: ConstValue, hint: Option<&TypeExpr>) -> ConstValue {
+    match hint {
+        Some(TypeExpr::Named(n)) if n == "u32" => val.as_u32().map_or(val, ConstValue::U32),
+        Some(TypeExpr::Named(n)) if n == "i32" => val.as_i32().map_or(val, ConstValue::I32),
+        Some(TypeExpr::Named(n)) if matches!(n.as_str(), "f32" | "f16") => {
             val.as_f32().map_or(val, ConstValue::F32)
         }
         _ => val,
-    })
+    }
 }
 
-fn eval_bin_const(op: BinOp, l: ConstValue, r: ConstValue) -> Result<ConstValue, WgslError> {
+fn is_const_callable(
+    callee: &str,
+    structs: &BTreeMap<String, StructLayout>,
+    aliases: &HashMap<String, Type>,
+) -> bool {
+    structs.contains_key(callee)
+        || aliases.contains_key(callee)
+        || parse_mat_dims(callee).is_some()
+        || parse_mat_alias(callee).is_some()
+        || matches!(
+            callee,
+            "array" | "bitcast" | "vec2" | "vec3" | "vec4" | "vec2f" | "vec3f" | "vec4f"
+                | "vec2u" | "vec3u" | "vec4u" | "vec2i" | "vec3i" | "vec4i" | "vec2h" | "vec3h"
+                | "vec4h" | "select" | "any" | "all" | "dot" | "distance" | "length"
+                | "determinant" | "transpose" | "cross" | "reflect" | "refract" | "faceForward"
+                | "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atan2" | "atanh"
+                | "ceil" | "clamp" | "cos" | "cosh" | "degrees" | "exp" | "exp2" | "floor"
+                | "fma" | "fract" | "inverseSqrt" | "ldexp" | "log" | "log2" | "max" | "min"
+                | "mix" | "normalize" | "pow" | "quantizeToF16" | "radians" | "round"
+                | "saturate" | "sign" | "sin" | "sinh" | "smoothstep" | "sqrt" | "step" | "tan"
+                | "tanh" | "trunc" | "countLeadingZeros" | "countOneBits"
+                | "countTrailingZeros" | "extractBits" | "firstLeadingBit" | "firstTrailingBit"
+                | "insertBits" | "reverseBits" | "pack2x16float" | "pack2x16snorm"
+                | "pack2x16unorm" | "pack4x8snorm" | "pack4x8unorm" | "unpack2x16float"
+                | "unpack2x16snorm" | "unpack2x16unorm" | "unpack4x8snorm" | "unpack4x8unorm"
+        )
+}
+
+fn eval_unary_const(op: UnOp, v: ConstValue, span: Span) -> Result<ConstValue, WgslError> {
+    match (op, v) {
+        (UnOp::Neg, ConstValue::F32(x)) => Ok(ConstValue::F32(-x)),
+        (UnOp::Neg, ConstValue::AbstractFloat(x)) => Ok(ConstValue::AbstractFloat(-x)),
+        (UnOp::Neg, ConstValue::I32(x)) => x
+            .checked_neg()
+            .map(ConstValue::I32)
+            .ok_or_else(|| WgslError::at(span, "i32 const negation overflow")),
+        (UnOp::Neg, ConstValue::AbstractInt(x)) => x
+            .checked_neg()
+            .map(ConstValue::AbstractInt)
+            .ok_or_else(|| WgslError::at(span, "integer const negation overflow")),
+        (UnOp::Not, ConstValue::Bool(b)) => Ok(ConstValue::Bool(!b)),
+        (UnOp::BitNot, ConstValue::U32(x)) => Ok(ConstValue::U32(!x)),
+        (UnOp::BitNot, ConstValue::I32(x)) => Ok(ConstValue::I32(!x)),
+        (UnOp::BitNot, ConstValue::AbstractInt(x)) => Ok(ConstValue::AbstractInt(!x)),
+        _ => Err(WgslError::at(span, "unsupported unary const op")),
+    }
+}
+
+fn eval_bin_const(
+    op: BinOp,
+    l: ConstValue,
+    r: ConstValue,
+    span: Span,
+) -> Result<ConstValue, WgslError> {
+    if matches!(l, ConstValue::Bool(_)) || matches!(r, ConstValue::Bool(_)) {
+        let (ConstValue::Bool(a), ConstValue::Bool(b)) = (l, r) else {
+            return Err(WgslError::at(span, "cannot mix bool with non-bool in const expression"));
+        };
+        return match op {
+            BinOp::LogAnd | BinOp::BitAnd => Ok(ConstValue::Bool(a && b)),
+            BinOp::LogOr | BinOp::BitOr => Ok(ConstValue::Bool(a || b)),
+            BinOp::Eq => Ok(ConstValue::Bool(a == b)),
+            BinOp::Ne => Ok(ConstValue::Bool(a != b)),
+            _ => Err(WgslError::at(span, "unsupported bool const binary op")),
+        };
+    }
     if matches!(l, ConstValue::F32(_) | ConstValue::AbstractFloat(_))
         || matches!(r, ConstValue::F32(_) | ConstValue::AbstractFloat(_))
     {
-        let a = l.as_f32().unwrap_or(0.0) as f64;
-        let b = r.as_f32().unwrap_or(0.0) as f64;
+        let to_f64 = |v| match v {
+            ConstValue::F32(x) => Ok(f64::from(x)),
+            ConstValue::AbstractFloat(x) => Ok(x),
+            ConstValue::AbstractInt(x) => Ok(x as f64),
+            _ => Err(WgslError::at(span, "unsupported float const operand")),
+        };
+        let (a, b) = (to_f64(l)?, to_f64(r)?);
         let out = match op {
             BinOp::Add => a + b,
             BinOp::Sub => a - b,
             BinOp::Mul => a * b,
             BinOp::Div => a / b,
-            _ => return Err(WgslError::msg("unsupported float const binary op")),
+            BinOp::Mod => a % b,
+            BinOp::Eq => return Ok(ConstValue::Bool(a == b)),
+            BinOp::Ne => return Ok(ConstValue::Bool(a != b)),
+            BinOp::Lt => return Ok(ConstValue::Bool(a < b)),
+            BinOp::Le => return Ok(ConstValue::Bool(a <= b)),
+            BinOp::Gt => return Ok(ConstValue::Bool(a > b)),
+            BinOp::Ge => return Ok(ConstValue::Bool(a >= b)),
+            _ => return Err(WgslError::at(span, "unsupported float const binary op")),
         };
         return Ok(if matches!(l, ConstValue::F32(_)) || matches!(r, ConstValue::F32(_)) {
             ConstValue::F32(out as f32)
@@ -144,19 +346,37 @@ fn eval_bin_const(op: BinOp, l: ConstValue, r: ConstValue) -> Result<ConstValue,
             ConstValue::AbstractFloat(out)
         });
     }
-    let a = match l {
-        ConstValue::U32(x) => i64::from(x),
-        ConstValue::I32(x) => i64::from(x),
-        ConstValue::AbstractInt(x) => x,
-        _ => return Err(WgslError::msg("unsupported const operand")),
+    let to_i64 = |v| match v {
+        ConstValue::U32(x) => Ok(i64::from(x)),
+        ConstValue::I32(x) => Ok(i64::from(x)),
+        ConstValue::AbstractInt(x) => Ok(x),
+        _ => Err(WgslError::at(span, "unsupported const operand")),
     };
-    let b = match r {
-        ConstValue::U32(x) => i64::from(x),
-        ConstValue::I32(x) => i64::from(x),
-        ConstValue::AbstractInt(x) => x,
-        _ => return Err(WgslError::msg("unsupported const operand")),
-    };
+    let (a, b) = (to_i64(l)?, to_i64(r)?);
     let is_shift = matches!(op, BinOp::Shl | BinOp::Shr);
+    if !is_shift
+        && matches!(
+            (l, r),
+            (ConstValue::U32(_), ConstValue::I32(_)) | (ConstValue::I32(_), ConstValue::U32(_))
+        )
+    {
+        return Err(WgslError::at(span, "cannot mix i32 and u32 in const expression"));
+    }
+    if is_shift && matches!(r, ConstValue::I32(_)) {
+        return Err(WgslError::at(
+            span,
+            "shift count in const expression must be u32 or non-negative abstract integer",
+        ));
+    }
+    match op {
+        BinOp::Eq => return Ok(ConstValue::Bool(a == b)),
+        BinOp::Ne => return Ok(ConstValue::Bool(a != b)),
+        BinOp::Lt => return Ok(ConstValue::Bool(a < b)),
+        BinOp::Le => return Ok(ConstValue::Bool(a <= b)),
+        BinOp::Gt => return Ok(ConstValue::Bool(a > b)),
+        BinOp::Ge => return Ok(ConstValue::Bool(a >= b)),
+        _ => {}
+    }
     let is_u32 = matches!(l, ConstValue::U32(_)) || (!is_shift && matches!(r, ConstValue::U32(_)));
     let is_i32 = !is_u32
         && (matches!(l, ConstValue::I32(_)) || (!is_shift && matches!(r, ConstValue::I32(_))));
@@ -167,11 +387,7 @@ fn eval_bin_const(op: BinOp, l: ConstValue, r: ConstValue) -> Result<ConstValue,
         BinOp::Mul => a.checked_mul(b),
         BinOp::Div => a.checked_div(b),
         BinOp::Mod => {
-            if is_i32 && a == i64::from(i32::MIN) && b == -1 {
-                None
-            } else {
-                a.checked_rem(b)
-            }
+            if is_i32 && a == i64::from(i32::MIN) && b == -1 { None } else { a.checked_rem(b) }
         }
         BinOp::Shl => u32::try_from(b)
             .ok()
@@ -183,18 +399,95 @@ fn eval_bin_const(op: BinOp, l: ConstValue, r: ConstValue) -> Result<ConstValue,
         BinOp::BitAnd => Some(a & b),
         BinOp::BitOr => Some(a | b),
         BinOp::BitXor => Some(a ^ b),
-        _ => return Err(WgslError::msg("unsupported integer const binary op")),
+        _ => return Err(WgslError::at(span, "unsupported integer const binary op")),
     }
-    .ok_or_else(|| WgslError::msg("integer const arithmetic overflow or division by zero"))?;
+    .ok_or_else(|| WgslError::at(span, "integer const arithmetic overflow or division by zero"))?;
     if is_u32 {
         u32::try_from(out)
             .map(ConstValue::U32)
-            .map_err(|_| WgslError::msg("u32 const arithmetic overflow"))
+            .map_err(|_| WgslError::at(span, "u32 const arithmetic overflow"))
     } else if is_i32 {
         i32::try_from(out)
             .map(ConstValue::I32)
-            .map_err(|_| WgslError::msg("i32 const arithmetic overflow"))
+            .map_err(|_| WgslError::at(span, "i32 const arithmetic overflow"))
     } else {
         Ok(ConstValue::AbstractInt(out))
+    }
+}
+
+pub(super) fn scalar_type_hint(ty: &Type) -> Option<TypeExpr> {
+    match ty {
+        Type::Scalar(Scalar::U32) => Some(TypeExpr::Named("u32".to_owned())),
+        Type::Scalar(Scalar::I32) => Some(TypeExpr::Named("i32".to_owned())),
+        Type::Scalar(Scalar::F32) => Some(TypeExpr::Named("f32".to_owned())),
+        Type::Scalar(Scalar::F16) => Some(TypeExpr::Named("f16".to_owned())),
+        _ => None,
+    }
+}
+
+fn insert_unique_case<T: Copy + Eq + std::hash::Hash + std::fmt::Display>(
+    seen: &mut HashSet<T>,
+    val: T,
+    span: Span,
+) -> Result<(), WgslError> {
+    if !seen.insert(val) {
+        return Err(WgslError::at(span, format!("duplicate switch case selector {val}")));
+    }
+    Ok(())
+}
+
+pub(super) fn record_switch_case_value(
+    val: ConstValue,
+    inferred: &mut Option<Scalar>,
+    seen_i32: &mut HashSet<i32>,
+    seen_u32: &mut HashSet<u32>,
+    seen_ai: &mut Vec<i64>,
+    span: Span,
+) -> Result<(), WgslError> {
+    match val {
+        ConstValue::I32(v) => {
+            if *inferred == Some(Scalar::U32) {
+                return Err(WgslError::at(span, "switch case selector type mismatch: expected u32, got i32"));
+            }
+            if inferred.is_none() {
+                *inferred = Some(Scalar::I32);
+                for prev in seen_ai.drain(..) {
+                    let pv = i32::try_from(prev).map_err(|_| WgslError::at(span, format!("switch case selector {prev} out of i32 range")))?;
+                    insert_unique_case(seen_i32, pv, span)?;
+                }
+            }
+            insert_unique_case(seen_i32, v, span)
+        }
+        ConstValue::U32(v) => {
+            if *inferred == Some(Scalar::I32) {
+                return Err(WgslError::at(span, "switch case selector type mismatch: expected i32, got u32"));
+            }
+            if inferred.is_none() {
+                *inferred = Some(Scalar::U32);
+                for prev in seen_ai.drain(..) {
+                    let pv = u32::try_from(prev).map_err(|_| WgslError::at(span, format!("switch case selector {prev} out of u32 range")))?;
+                    insert_unique_case(seen_u32, pv, span)?;
+                }
+            }
+            insert_unique_case(seen_u32, v, span)
+        }
+        ConstValue::AbstractInt(v) => match *inferred {
+            Some(Scalar::I32) => {
+                let iv = i32::try_from(v).map_err(|_| WgslError::at(span, format!("switch case selector {v} out of i32 range")))?;
+                insert_unique_case(seen_i32, iv, span)
+            }
+            Some(Scalar::U32) => {
+                let uv = u32::try_from(v).map_err(|_| WgslError::at(span, format!("switch case selector {v} out of u32 range")))?;
+                insert_unique_case(seen_u32, uv, span)
+            }
+            _ => {
+                if seen_ai.contains(&v) {
+                    return Err(WgslError::at(span, format!("duplicate switch case selector {v}")));
+                }
+                seen_ai.push(v);
+                Ok(())
+            }
+        },
+        _ => Err(WgslError::at(span, "switch case selector must be an integer constant")),
     }
 }

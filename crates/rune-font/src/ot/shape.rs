@@ -181,7 +181,16 @@ impl ShapePlan {
         let gsub = font.gsub()?;
         let gpos = font.gpos()?;
         let script = resolve_script_tag(gsub.as_ref(), gpos.as_ref(), script);
-        let complex = ComplexShaper::from_script(script);
+        let mut complex = ComplexShaper::from_script(script);
+        // Match HarfBuzz `ot/shaper/mod.rs`: fall back to the default shaper when USE's `GSUB`
+        // table resolves only to `DFLT`.
+        if complex == ComplexShaper::Use
+            && let Some(gsub) = gsub.as_ref()
+            && !gsub.layout.has_script(script)
+            && gsub.layout.has_script(tags::DFLT)
+        {
+            complex = ComplexShaper::Default;
+        }
         let mut gsub_lookups = Vec::new();
         if let Some(gsub) = gsub {
             if complex == ComplexShaper::Default {
@@ -234,7 +243,7 @@ impl ShapePlan {
         } else {
             false
         };
-        let has_rphf = matches!(complex, ComplexShaper::Indic { .. })
+        let has_rphf = matches!(complex, ComplexShaper::Indic { .. } | ComplexShaper::Use)
             && gsub_lookups
                 .iter()
                 .any(|e| (e.mask & glyph_mask::RPHF) != 0);
@@ -328,9 +337,12 @@ impl ShapePlan {
         };
         let is_rtl = self.direction == Direction::Rtl;
 
+        // Preserve Mongolian FVS (`U+180B..=U+180D`, `U+180F`) for USE so joining masks and
+        // contextual GSUB rules see them (matching HarfBuzz `is_variation_selector`).
+        let keep_mongolian_vs = self.complex == ComplexShaper::Use;
         let mut iter = text.char_indices().peekable();
         while let Some((byte_idx, ch)) = iter.next() {
-            if is_variation_selector(ch) {
+            if is_variation_selector(ch, keep_mongolian_vs) {
                 continue;
             }
             // Match HarfBuzz `rotate_chars`: skip `rtlm` on glyphs already mirrored via cmap.
@@ -347,7 +359,7 @@ impl ShapePlan {
             };
             let mut gid = cmap.map(mapped_ch).unwrap_or(GlyphId::NOTDEF);
             if let Some(&(_, next_ch)) = iter.peek()
-                && is_variation_selector(next_ch)
+                && is_variation_selector(next_ch, keep_mongolian_vs)
             {
                 if let Some(VariationGlyph::Found(vg)) = cmap.map_variant(mapped_ch, next_ch) {
                     gid = vg;
@@ -376,6 +388,7 @@ impl ShapePlan {
 
         complex::preprocess(
             self.complex,
+            self.script,
             &cmap,
             &mut buf.glyphs,
             &mut buf.complex_scratch,
@@ -390,10 +403,13 @@ impl ShapePlan {
         };
         complex::run_gsub(
             self.complex,
+            self.script,
+            &cmap,
             gsub,
             &self.gsub_lookups,
             gdef.as_ref(),
             &mut buf.glyphs,
+            &mut buf.complex_scratch,
             &mut buf.next_lig_id,
             &mut buf.gsub_edits,
             self.has_rphf,
@@ -427,6 +443,24 @@ impl ShapePlan {
                 g.y_advance = 0.0;
                 g.x_offset = 0.0;
                 g.y_offset = 0.0;
+            }
+        }
+
+        // Match HarfBuzz `ZeroWidthMarks::ByGdefEarly` for USE (`use_.rs`, `shape.rs`): zero
+        // GDEF-classified mark advances (class 3) before GPOS positioning.
+        if self.complex == ComplexShaper::Use
+            && let Some(gd) = gdef.as_ref()
+        {
+            let adjust_offsets = font.table_record(tags::GPOS).is_none() && !is_rtl;
+            for g in &mut buf.glyphs {
+                if gd.is_mark(g.gid) {
+                    if adjust_offsets {
+                        g.x_offset -= g.x_advance;
+                        g.y_offset -= g.y_advance;
+                    }
+                    g.x_advance = 0.0;
+                    g.y_advance = 0.0;
+                }
             }
         }
 
@@ -488,10 +522,9 @@ impl ShapePlan {
 }
 
 #[inline]
-const fn is_variation_selector(ch: char) -> bool {
+const fn is_variation_selector(ch: char, keep_mongolian: bool) -> bool {
     let cp = ch as u32;
     (cp >= 0xFE00 && cp <= 0xFE0F)
         || (cp >= 0xE0100 && cp <= 0xE01EF)
-        || (cp >= 0x180B && cp <= 0x180D)
-        || cp == 0x180F
+        || (!keep_mongolian && ((cp >= 0x180B && cp <= 0x180D) || cp == 0x180F))
 }

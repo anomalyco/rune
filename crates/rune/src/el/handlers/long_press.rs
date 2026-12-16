@@ -24,7 +24,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static,
     ) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.handlers
             .long_press
             .get_or_insert_with(Default::default)
@@ -130,7 +130,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static,
     ) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.handlers
             .long_press
             .get_or_insert_with(Default::default)

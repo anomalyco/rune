@@ -36,6 +36,7 @@ pub use handle::{FileHandle, FileHandleProvider};
 pub use photos::{PhotoFilter, PhotoPickerError, PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation};
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn claim_web_picked_file(id: u32) -> bool {
+    handle::register_web_ops();
     handle::js::claim_picked_file(id)
 }
 

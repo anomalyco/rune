@@ -314,31 +314,59 @@ fn clear_blur_atlas_all_impl(layers: &mut Layers) {
     layers.blur_atlas.clear_all();
 }
 
-/// Returns the registered isolation layer hooks, or `None` if no layer entrypoint has run.
+/// Returns the registered isolation layer hooks, lazily initializing them when
+/// `rune_core::render_used::{layer_isolation_used, layer_effects_used}` is latched, or `None` if
+/// no layer entrypoint has run.
 #[inline(always)]
 pub(crate) fn get() -> Option<&'static LayerEffectsHooks> {
-    LAYER_EFFECTS_HOOK.get()
+    if let Some(h) = LAYER_EFFECTS_HOOK.get() {
+        return Some(h);
+    }
+    if rune_core::render_used::layer_isolation_used()
+        || rune_core::render_used::layer_effects_used()
+    {
+        register_layer_isolation_cold();
+        return LAYER_EFFECTS_HOOK.get();
+    }
+    None
 }
 
-/// Returns the registered shader-backed layer-effect hooks, or `None` if only isolation (or no
+/// Returns the registered shader-backed layer-effect hooks, lazily initializing them when
+/// `rune_core::render_used::layer_effects_used` is latched, or `None` if only isolation (or no
 /// layer) hooks have been registered.
 #[inline(always)]
 pub(crate) fn shader_effects() -> Option<&'static LayerShaderEffectsHooks> {
-    LAYER_SHADER_EFFECTS_HOOK.get()
+    if let Some(h) = LAYER_SHADER_EFFECTS_HOOK.get() {
+        return Some(h);
+    }
+    if rune_core::render_used::layer_effects_used() {
+        register_layer_shader_effects_from_latch_cold();
+        return LAYER_SHADER_EFFECTS_HOOK.get();
+    }
+    None
 }
 
-/// Test-only inspection of whether `LAYER_EFFECTS_HOOK` has been registered.
+#[cold]
+#[inline(never)]
+fn register_layer_shader_effects_from_latch_cold() {
+    register_layer_isolation();
+    register_layer_shader_effects_cold();
+}
+
+/// Test-only inspection of whether `LAYER_EFFECTS_HOOK` has been registered (including via the
+/// `rune_core::render_used` isolation or layer-effect latch).
 #[cfg(any(test, feature = "test-hooks"))]
 #[inline]
 pub fn layer_effects_registered() -> bool {
-    LAYER_EFFECTS_HOOK.get().is_some()
+    get().is_some()
 }
 
-/// Test-only inspection of whether `LAYER_SHADER_EFFECTS_HOOK` has been registered.
+/// Test-only inspection of whether `LAYER_SHADER_EFFECTS_HOOK` has been registered (including via
+/// the `rune_core::render_used::layer_effects_used` latch).
 #[cfg(any(test, feature = "test-hooks"))]
 #[inline]
 pub fn layer_shader_effects_registered() -> bool {
-    LAYER_SHADER_EFFECTS_HOOK.get().is_some()
+    shader_effects().is_some()
 }
 
 #[inline]

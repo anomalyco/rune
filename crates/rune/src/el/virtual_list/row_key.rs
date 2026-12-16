@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
-use crate::runtime::HashSet;
+use rune_core::HashSet;
 
 /// Maximum UTF-8 byte length stored inline inside [`RowKey`] without heap allocation.
 pub(crate) const INLINE_CAP: usize = 22;

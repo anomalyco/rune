@@ -388,7 +388,7 @@ impl RuntimeCore {
         // multi-block section with independent buttons inside, unless it has an explicit
         // control role (such as a closable tab or treeitem with row actions, whose child
         // controls mirror as siblings).
-        let nested_press = (i + 1..end).any(|j| {
+        let nested_press = !presentational && button_like && (i + 1..end).any(|j| {
             let nj = &self.tree.nodes[j];
             !matches!(nj.role(), "none" | "presentation")
                 && (nj.handlers.on_press.is_some() || nj.role() == "button" || roles::web_control_role(nj.role()).is_some())

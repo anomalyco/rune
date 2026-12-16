@@ -51,7 +51,8 @@ pub(crate) use winit::unix::xkb;
 mod xkb_tests;
 pub(crate) use activation::PendingActivationToken;
 pub(crate) use dead::classify_turn_error;
-pub(crate) use dead::display_error;
+#[cfg(test)]
+pub(crate) use crate::platform::wayland::teardown::display_error;
 pub(crate) use globals::{SharedGlobals, SharedGlobalsHandle};
 #[cfg(test)]
 pub(crate) use surface::wayland_input_rect;

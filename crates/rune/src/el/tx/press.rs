@@ -343,7 +343,7 @@ impl Tx {
     /// empty, no in-app drag is owned by this window, or the host does not support OS drags.
     pub fn handoff_drag_out(&mut self, item: crate::DragItem) {
         if !item.is_empty() {
-            rune_render::layers::register_layer_effects(); crate::el::used::mark_drag_out();
+            rune_core::render_used::mark_layer_effects(); crate::el::used::mark_drag_out();
             self.cold_mut().handoff_drag_out = Some(item);
         }
     }

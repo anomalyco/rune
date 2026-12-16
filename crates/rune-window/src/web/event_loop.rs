@@ -32,6 +32,9 @@ use super::detach::{DetachGuard, current_detach_epoch};
 use super::input;
 use super::observers::{IntersectionObserverHandle, ResizeScaleObserver, theme_observer};
 use super::schedule::{AnimationFrameRequest, TimeoutRequest, schedule_microtask};
+use super::turn_queue::{
+    TurnQueue, external_turn_depth, register_external_turn_wake_hook, should_defer_sync_wake,
+};
 use super::window::{WebWindow, web_monitor_handle};
 use super::{is_dark_mode, is_visible};
 
@@ -133,29 +136,33 @@ pub(crate) struct RunnerCore {
     dispatching: Cell<bool>,
     device_events: Cell<DeviceEvents>,
     state: RefCell<RunnerState>,
-    events: RefCell<VecDeque<QueuedEvent>>,
     batch_depth: Cell<u32>,
     batch_dirty: Cell<bool>,
-    user_wake_scheduled: Cell<bool>,
+    drain_scheduled: Cell<bool>,
     all_canvases: RefCell<Vec<(WindowId, Weak<RefCell<CanvasState>>)>>,
     redraw_pending: RefCell<Vec<WindowId>>,
     destroy_pending: RefCell<VecDeque<WindowId>>,
     global_listeners: RefCell<Vec<Box<dyn Any>>>,
     _pin_detach: RefCell<Option<DetachGuard>>,
-    wake_cb: RefCell<Option<Rc<dyn Fn()>>>,
+    ops: RefCell<Option<Rc<dyn RunnerOps>>>,
 }
 
-/// Unwind-safe RAII guard deferring [`RunnerCore::wake`] until the outermost batch exits.
-pub(crate) struct EventBatchGuard {
-    core: Rc<RunnerCore>,
+trait RunnerOps { fn push_event(&self, event: QueuedEvent); fn wake_turn(&self); fn schedule_pending_drain(&self); }
+impl<T: 'static> RunnerOps for Weak<RunnerInner<T>> {
+    fn push_event(&self, event: QueuedEvent) { if let Some(r) = self.upgrade() { r.queue.borrow_mut().push_event(event); } }
+    fn wake_turn(&self) { if let Some(r) = self.upgrade() { r.wake_turn(); } }
+    fn schedule_pending_drain(&self) { if let Some(r) = self.upgrade() { r.schedule_pending_drain(); } }
 }
+
+/// Unwind-safe RAII guard deferring synchronous wakes until the outermost batch exits.
+pub(crate) struct EventBatchGuard { core: Rc<RunnerCore> }
 
 impl Drop for EventBatchGuard {
     fn drop(&mut self) {
         let depth = self.core.batch_depth.get().saturating_sub(1);
         self.core.batch_depth.set(depth);
         if depth == 0 && self.core.batch_dirty.replace(false) && !std::thread::panicking() {
-            self.core.wake();
+            self.core.wake_or_defer();
         }
     }
 }
@@ -163,7 +170,7 @@ impl Drop for EventBatchGuard {
 pub(crate) struct RunnerInner<T: 'static> {
     core: Rc<RunnerCore>,
     app: RefCell<Option<Box<dyn ApplicationHandler<T>>>>,
-    user_events: RefCell<VecDeque<T>>,
+    queue: RefCell<TurnQueue<QueuedEvent, T>>,
 }
 
 /// Thread-safe handle waking a [`WebEventLoop`] with custom user events `T` via `queueMicrotask`.
@@ -186,7 +193,7 @@ impl<T: Send + 'static> ProxyBackend<T> for WebProxy<T> {
         if runner.core.is_closed() {
             return Err(EventLoopClosed(event));
         }
-        runner.user_events.borrow_mut().push_back(event);
+        runner.queue.borrow_mut().stage_user_event(event);
         runner.schedule_pending_drain();
         Ok(())
     }
@@ -312,28 +319,22 @@ impl<T: 'static> WebEventLoop<T> {
             dispatching: Cell::new(false),
             device_events: Cell::new(DeviceEvents::default()),
             state: RefCell::new(RunnerState::Pending),
-            events: RefCell::new(VecDeque::new()),
             batch_depth: Cell::new(0),
             batch_dirty: Cell::new(false),
-            user_wake_scheduled: Cell::new(false),
+            drain_scheduled: Cell::new(false),
             all_canvases: RefCell::new(Vec::new()),
             redraw_pending: RefCell::new(Vec::new()),
             destroy_pending: RefCell::new(VecDeque::new()),
             global_listeners: RefCell::new(Vec::new()),
             _pin_detach: RefCell::new(None),
-            wake_cb: RefCell::new(None),
+            ops: RefCell::new(None),
         });
         let runner = Rc::new(RunnerInner {
             core: Rc::clone(&core),
             app: RefCell::new(None),
-            user_events: RefCell::new(VecDeque::new()),
+            queue: RefCell::new(TurnQueue::new()),
         });
-        let weak_runner = Rc::downgrade(&runner);
-        *core.wake_cb.borrow_mut() = Some(Rc::new(move || {
-            if let Some(runner) = weak_runner.upgrade() {
-                runner.wake_turn();
-            }
-        }));
+        *core.ops.borrow_mut() = Some(Rc::new(Rc::downgrade(&runner)) as Rc<dyn RunnerOps>);
         register_loop(loop_id, Rc::downgrade(&runner));
         Ok(Self { runner, spawned: Cell::new(false) })
     }
@@ -405,10 +406,15 @@ impl RunnerCore {
             )
     }
 
-    fn wake(&self) {
-        let cb = self.wake_cb.borrow().clone();
-        if let Some(cb) = cb {
-            cb();
+    fn ops(&self) -> Option<Rc<dyn RunnerOps>> { self.ops.borrow().clone() }
+
+    fn wake_or_defer(&self) {
+        let (dispatching, batch) = (self.dispatching.get(), self.batch_depth.get());
+        if should_defer_sync_wake(dispatching, batch, external_turn_depth()) {
+            if batch > 0 { self.batch_dirty.set(true); }
+            else if !dispatching && let Some(ops) = self.ops() { ops.schedule_pending_drain(); }
+        } else if let Some(ops) = self.ops() {
+            ops.wake_turn();
         }
     }
 
@@ -424,7 +430,7 @@ impl RunnerCore {
 
     fn notify_destroy_window(&self, id: WindowId) {
         self.destroy_pending.borrow_mut().push_back(id);
-        self.wake();
+        self.wake_or_defer();
     }
 
     pub(crate) fn begin_batch(self: &Rc<Self>) -> EventBatchGuard {
@@ -434,12 +440,9 @@ impl RunnerCore {
 
     fn push_event(&self, event: QueuedEvent) {
         if self.is_closed() { return; }
-        self.events.borrow_mut().push_back(event);
-        if self.batch_depth.get() > 0 {
-            self.batch_dirty.set(true);
-        } else {
-            self.wake();
-        }
+        let Some(ops) = self.ops() else { return };
+        ops.push_event(event);
+        self.wake_or_defer();
     }
 
     fn attach_canvas(self: &Rc<Self>, window_id: WindowId, canvas: &Rc<RefCell<CanvasState>>) {
@@ -522,7 +525,7 @@ impl RunnerCore {
                 let mut pending = core.redraw_pending.borrow_mut();
                 if !pending.contains(&window_id) { pending.push(window_id); }
                 drop(pending);
-                core.wake();
+                core.wake_or_defer();
             }
         }));
     }
@@ -569,7 +572,7 @@ impl RunnerCore {
                             core.push_event(if is_show { QueuedEvent::Resumed } else { QueuedEvent::Suspended });
                         } else if !is_show {
                             core.exit.set(true);
-                            core.wake();
+                            core.wake_or_defer();
                         }
                     }
                 }),
@@ -600,7 +603,7 @@ impl RunnerCore {
         unregister_loop(self.loop_id);
         unpin_active_runner(self.loop_id);
         *self._pin_detach.borrow_mut() = None;
-        *self.wake_cb.borrow_mut() = None;
+        *self.ops.borrow_mut() = None;
         self.global_listeners.borrow_mut().clear();
         let canvases = std::mem::take(&mut *self.all_canvases.borrow_mut());
         *self.state.borrow_mut() = RunnerState::Destroyed;
@@ -619,24 +622,35 @@ impl<T: 'static> RunnerInner<T> {
         ActiveEventLoop::from_inner(WebActiveLoop { core: Rc::clone(&self.core) })
     }
 
-    fn has_pending_work(&self) -> bool {
-        !self.core.events.borrow().is_empty()
-            || !self.user_events.borrow().is_empty()
+    fn has_ready_work(&self) -> bool {
+        self.queue.borrow().has_ready_work()
             || !self.core.destroy_pending.borrow().is_empty()
             || !self.core.redraw_pending.borrow().is_empty()
+            || self.core.exit.get()
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.has_ready_work() || self.queue.borrow().has_staged_user_events()
     }
 
     fn schedule_pending_drain(self: &Rc<Self>) {
-        if self.core.is_closed() || self.core.user_wake_scheduled.replace(true) {
+        if self.core.is_closed() { return; }
+        if external_turn_depth() > 0 {
+            let weak = Rc::downgrade(self);
+            register_external_turn_wake_hook(self.core.loop_id, move || {
+                if let Some(r) = weak.upgrade() { r.schedule_pending_drain(); }
+            });
             return;
         }
+        if self.core.drain_scheduled.replace(true) { return; }
         let weak = Rc::downgrade(self);
         schedule_microtask(&self.core.window, move || {
-            let Some(runner) = weak.upgrade() else { return };
-            runner.core.user_wake_scheduled.set(false);
-            if !runner.core.is_closed() && runner.has_pending_work() {
-                runner.wake_turn();
-            }
+            let Some(r) = weak.upgrade() else { return };
+            r.core.drain_scheduled.set(false);
+            if r.core.is_closed() { return; }
+            if external_turn_depth() > 0 { r.schedule_pending_drain(); return; }
+            r.queue.borrow_mut().promote_staged_user_events();
+            if r.has_ready_work() { r.wake_turn(); }
         });
     }
 
@@ -678,7 +692,7 @@ impl<T: 'static> RunnerInner<T> {
 
     fn drain_queued(&self, app: &mut dyn ApplicationHandler<T>, active: &ActiveEventLoop) {
         loop {
-            let next_ev = self.core.events.borrow_mut().pop_front();
+            let next_ev = self.queue.borrow_mut().pop_event();
             if let Some(ev) = next_ev {
                 match ev {
                     QueuedEvent::Window { window_id, event } => app.window_event(active, window_id, event),
@@ -696,7 +710,7 @@ impl<T: 'static> RunnerInner<T> {
                 }
                 continue;
             }
-            let next_user = self.user_events.borrow_mut().pop_front();
+            let next_user = self.queue.borrow_mut().pop_ready_user_event();
             if let Some(user_ev) = next_user {
                 app.user_event(active, user_ev);
                 continue;
@@ -708,10 +722,10 @@ impl<T: 'static> RunnerInner<T> {
     fn run_turn(self: &Rc<Self>, cause: StartCause, initial: Option<QueuedEvent>) {
         if self.core.is_closed() { return; }
         if self.core.dispatching.replace(true) {
-            if let Some(ev) = initial { self.core.events.borrow_mut().push_back(ev); }
+            if let Some(ev) = initial { self.queue.borrow_mut().push_event(ev); }
             return;
         }
-        if let Some(ev) = initial { self.core.events.borrow_mut().push_front(ev); }
+        if let Some(ev) = initial { self.queue.borrow_mut().push_event_front(ev); }
         let active = self.active_loop();
         let _turn_clock = rune_core::time::enter_turn_clock();
         let taken_app = self.app.borrow_mut().take();

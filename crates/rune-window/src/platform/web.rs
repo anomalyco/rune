@@ -2,6 +2,8 @@
 
 use std::any::Any;
 use std::fmt;
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -331,3 +333,40 @@ pub fn detach_all_web_listeners() {
         f();
     }
 }
+
+/// Unwind-safe, `!Send` RAII guard marking an active external host/DOM callback turn (such as a
+/// bridge input or history listener) so `rune-window`'s Web backend defers synchronous event-loop
+/// wakes into a microtask after the outermost guard exits (no-op off Web).
+///
+/// Bind this guard **before** borrowing shared app state (`RefCell::try_borrow_mut`) so Rust's
+/// reverse drop order always releases the borrow before deferred microtask wake hooks run.
+#[derive(Debug)]
+#[must_use = "keep WebExternalTurnGuard bound until the external callback finishes"]
+pub struct WebExternalTurnGuard {
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    _inner: crate::web::turn_queue::ExternalTurnGuard,
+    #[cfg(all(test, not(all(target_arch = "wasm32", feature = "web"))))]
+    _inner: web_turn_queue::ExternalTurnGuard,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+/// Enters a Web external-turn scope, returning a [`WebExternalTurnGuard`] that defers
+/// synchronous event-loop wakes until the outermost guard drops (no-op off Web).
+#[inline]
+pub fn enter_web_external_turn() -> WebExternalTurnGuard {
+    WebExternalTurnGuard {
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        _inner: crate::web::turn_queue::enter_external_turn(),
+        #[cfg(all(test, not(all(target_arch = "wasm32", feature = "web"))))]
+        _inner: web_turn_queue::enter_external_turn(),
+        _not_send: PhantomData,
+    }
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", feature = "web"))))]
+#[path = "../web/turn_queue.rs"]
+mod web_turn_queue;
+
+#[cfg(all(test, not(all(target_arch = "wasm32", feature = "web"))))]
+#[path = "../web/turn_queue_tests.rs"]
+mod web_turn_queue_tests;

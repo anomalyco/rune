@@ -223,10 +223,9 @@ pub const fn mul_div(a: i32, b: i32, c: i32) -> i32 {
     let au = a.unsigned_abs() as u64;
     let bu = b.unsigned_abs() as u64;
     let cu = c.unsigned_abs() as u64;
-    let q = if cu > 0 {
-        au.wrapping_mul(bu).wrapping_add(cu >> 1) / cu
-    } else {
-        0x7FFF_FFFF
+    let q = match au.wrapping_mul(bu).wrapping_add(cu >> 1).checked_div(cu) {
+        Some(v) => v,
+        None => 0x7FFF_FFFF,
     };
     if neg {
         (q as i32).wrapping_neg()
@@ -244,10 +243,9 @@ pub const fn mul_div_no_round(a: i32, b: i32, c: i32) -> i32 {
     let au = a.unsigned_abs() as u64;
     let bu = b.unsigned_abs() as u64;
     let cu = c.unsigned_abs() as u64;
-    let q = if cu > 0 {
-        au.wrapping_mul(bu) / cu
-    } else {
-        0x7FFF_FFFF
+    let q = match au.wrapping_mul(bu).checked_div(cu) {
+        Some(v) => v,
+        None => 0x7FFF_FFFF,
     };
     if neg {
         (q as i32).wrapping_neg()
@@ -270,10 +268,9 @@ pub const fn div_16dot16(a: i32, b: i32) -> i32 {
     let neg = (a < 0) ^ (b < 0);
     let au = a.unsigned_abs() as u64;
     let bu = b.unsigned_abs() as u64;
-    let q = if bu == 0 {
-        0x7FFF_FFFF
-    } else {
-        ((au << 16).wrapping_add(bu >> 1)) / bu
+    let q = match (au << 16).wrapping_add(bu >> 1).checked_div(bu) {
+        Some(v) => v,
+        None => 0x7FFF_FFFF,
     };
     if neg {
         (q as i32).wrapping_neg()

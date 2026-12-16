@@ -2,12 +2,28 @@
 
 #![allow(unsafe_code)]
 
-use objc2::msg_send;
-use objc2_app_kit::NSWindow;
-use super::ns_window;
+use std::mem;
+use std::ptr;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rune_objc::app_kit::{NSColorSpace, NSWindow};
+use rune_objc::core_graphics::{CGColorSpace, CGColorSpaceRef};
+use rune_objc::foundation::NSDictionary;
+use rune_objc::metal::{copy_all_devices, create_system_default_device};
+use rune_objc::quartz_core::{
+    kCAGravityBottom, kCAGravityBottomLeft, kCAGravityBottomRight, kCAGravityCenter,
+    kCAGravityLeft, kCAGravityRight, kCAGravityTop, kCAGravityTopLeft, kCAGravityTopRight,
+};
+use rune_objc::{
+    AnyObject, BOOL, CGSize, Class, Imp, NSString, Retained, Sel, YES, from_objc_bool,
+    lookup_class, msg_send, objc_bool, register_once, sel,
+};
 
 /// Bridges `rune_gpu::with_layer` (`&rune_objc::AnyObject`) to `&objc2::runtime::AnyObject`
-/// while `crates/rune` still uses `objc2`.
+/// while `platform/macos.rs` still re-exports it.
+// TODO(rune-objc): remove once `platform/macos.rs` drops its `with_objc_layer` re-export.
+#[allow(dead_code)]
 pub(crate) fn with_objc_layer<R>(
     surface: &rune_gpu::Surface<'_>,
     f: impl FnOnce(&objc2::runtime::AnyObject) -> R,
@@ -15,7 +31,7 @@ pub(crate) fn with_objc_layer<R>(
     crate::gpu::with_layer(surface, |layer| {
         // SAFETY: `rune_objc::AnyObject` and `objc2::runtime::AnyObject` are both align-1
         // zero-sized opaque wrappers around `struct objc_object`; the borrow stays within `f`.
-        let objc = unsafe { &*std::ptr::from_ref(layer).cast::<objc2::runtime::AnyObject>() };
+        let objc = unsafe { &*ptr::from_ref(layer).cast::<objc2::runtime::AnyObject>() };
         f(objc)
     })
 }
@@ -24,9 +40,10 @@ pub(crate) fn with_objc_layer<R>(
 /// window frame change and the frame drawn for it reach the screen together. Costs a
 /// wait for the GPU to schedule each frame, so it is on only while a frame moves.
 pub(crate) fn present_with_transaction(surface: &rune_gpu::Surface, on: bool) {
-    use objc2::runtime::Bool;
-    // SAFETY: a live CAMetalLayer, on the main thread, between frames.
-    with_objc_layer(surface, |layer| unsafe { let _: () = msg_send![layer, setPresentsWithTransaction: Bool::new(on)]; });
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: a live CAMetalLayer, on the main thread, between frames.
+        unsafe { let (): () = msg_send![layer, setPresentsWithTransaction: objc_bool(on)]; }
+    });
 }
 
 /// Flushes the current Core Animation transaction immediately after a window's first frame
@@ -39,12 +56,10 @@ pub(crate) fn present_with_transaction(surface: &rune_gpu::Surface, on: bool) {
 /// `NSRunningApplication.isFinishedLaunching` is already `true` and gating on `launching()`
 /// previously skipped the flush).
 pub(crate) fn flush_launch_transaction() {
-    // SAFETY: a class method on the main thread.
-    unsafe {
-        if let Some(transaction) = objc2::runtime::AnyClass::get(c"CATransaction") {
-            let _: () = msg_send![transaction, flush];
-            crate::marks::mark("frame.first.flushed");
-        }
+    if let Some(transaction) = lookup_class(c"CATransaction") {
+        // SAFETY: a class method on the main thread.
+        unsafe { let (): () = msg_send![transaction, flush]; }
+        crate::marks::mark("frame.first.flushed");
     }
 }
 
@@ -52,39 +67,24 @@ pub(crate) fn flush_launch_transaction() {
 /// Until then it reports nothing of a window made in `applicationWillFinishLaunching:`: not
 /// that it is on screen, and no change of that.
 pub(crate) fn launching() -> bool {
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use std::sync::atomic::{AtomicBool, Ordering};
     static LAUNCHED: AtomicBool = AtomicBool::new(false);
     if LAUNCHED.load(Ordering::Relaxed) { return false; }
+    let Some(running) = lookup_class(c"NSRunningApplication") else { return false };
     // SAFETY: a class method and a property read.
     let launched = unsafe {
-        let Some(running) = AnyClass::get(c"NSRunningApplication") else { return false };
         let current: *const AnyObject = msg_send![running, currentApplication];
         if current.is_null() { return false; }
-        let launched: Bool = msg_send![current, isFinishedLaunching];
-        launched.as_bool()
+        let launched: BOOL = msg_send![current, isFinishedLaunching];
+        from_objc_bool(launched)
     };
     if launched { LAUNCHED.store(true, Ordering::Relaxed); }
     !launched
 }
 
-#[link(name = "QuartzCore", kind = "framework")]
-unsafe extern "C" {
-    static kCAGravityTopLeft: &'static objc2::runtime::AnyObject;
-    static kCAGravityTop: &'static objc2::runtime::AnyObject;
-    static kCAGravityTopRight: &'static objc2::runtime::AnyObject;
-    static kCAGravityLeft: &'static objc2::runtime::AnyObject;
-    static kCAGravityCenter: &'static objc2::runtime::AnyObject;
-    static kCAGravityRight: &'static objc2::runtime::AnyObject;
-    static kCAGravityBottomLeft: &'static objc2::runtime::AnyObject;
-    static kCAGravityBottom: &'static objc2::runtime::AnyObject;
-    static kCAGravityBottomRight: &'static objc2::runtime::AnyObject;
-}
-
 /// The gravity that keeps a layer's contents pinned to `anchor` when its bounds change. Core
 /// Animation names its gravities for unflipped contents; under a flipped view (winit's is)
 /// vertical top and bottom swap.
-fn anchor_gravity(anchor: crate::ResizeAnchor, contents_flipped: bool) -> &'static objc2::runtime::AnyObject {
+fn anchor_gravity(anchor: crate::ResizeAnchor, contents_flipped: bool) -> *const AnyObject {
     use crate::ResizeAnchor::*;
     // SAFETY: QuartzCore's constant strings.
     unsafe {
@@ -104,13 +104,21 @@ fn anchor_gravity(anchor: crate::ResizeAnchor, contents_flipped: bool) -> &'stat
 
 /// Small seam over `NSWindow` so unit tests verify `NSWindow.colorSpace` wiring without
 /// opening a native window.
+// TODO(rune-objc): take `Option<&NSColorSpace>` once `surface_tests.rs`, `platform/macos.rs`,
+// and `popup/panel.rs` drop their `objc2_app_kit` bridges.
 pub(super) trait ColorSpaceTarget {
     fn set_color_space(&self, color_space: Option<&objc2_app_kit::NSColorSpace>);
 }
 
-impl ColorSpaceTarget for NSWindow {
+impl ColorSpaceTarget for objc2_app_kit::NSWindow {
     fn set_color_space(&self, color_space: Option<&objc2_app_kit::NSColorSpace>) {
-        self.setColorSpace(color_space);
+        // SAFETY: `objc2_app_kit::NSWindow` and `rune_objc::app_kit::NSWindow` are align-1 opaque ZSTs.
+        let win = unsafe { &*ptr::from_ref(self).cast::<NSWindow>() };
+        let cs = color_space.map(|c| {
+            // SAFETY: `objc2_app_kit::NSColorSpace` and `rune_objc::app_kit::NSColorSpace` are align-1 opaque ZSTs.
+            unsafe { &*ptr::from_ref(c).cast::<NSColorSpace>() }
+        });
+        win.set_color_space(cs);
     }
 }
 
@@ -119,26 +127,28 @@ pub(super) fn apply_window_color_space_to(
     color_space: crate::MacColorSpace,
     wide_color: bool,
 ) {
-    if wide_color {
-        target.set_color_space(Some(&objc2_app_kit::NSColorSpace::extendedSRGBColorSpace()));
-        return;
-    }
-    match color_space {
-        crate::MacColorSpace::Srgb => {
-            target.set_color_space(Some(&objc2_app_kit::NSColorSpace::sRGBColorSpace()));
+    let space = if wide_color {
+        Some(NSColorSpace::extended_srgb())
+    } else {
+        match color_space {
+            crate::MacColorSpace::Srgb => Some(NSColorSpace::srgb()),
+            crate::MacColorSpace::Unmanaged => None,
         }
-        crate::MacColorSpace::Unmanaged => {
-            target.set_color_space(None);
-        }
-    }
+    };
+    let objc_space = space.as_deref().map(|cs| {
+        // SAFETY: both `NSColorSpace` wrappers are align-1 opaque ZSTs; `space` stays alive.
+        unsafe { &*ptr::from_ref(cs).cast::<objc2_app_kit::NSColorSpace>() }
+    });
+    target.set_color_space(objc_space);
 }
 
 /// Applies `color_space` (or `extendedSRGBColorSpace` when `wide_color` is set) to an
 /// `NSWindow` or adopted `NSPanel`: `Srgb` sets `NSColorSpace.sRGBColorSpace` (which
 /// colour-manages an untagged `CAMetalLayer`, covering wgpu-backed windows and overlay panels),
 /// `Unmanaged` clears it to `nil`, and `wide_color` uses `NSColorSpace.extendedSRGBColorSpace`.
+// TODO(rune-objc): take `&NSWindow` once `platform/macos.rs` and `popup/panel.rs` migrate.
 pub(crate) fn apply_window_color_space(
-    window: &NSWindow,
+    window: &objc2_app_kit::NSWindow,
     color_space: crate::MacColorSpace,
     wide_color: bool,
 ) {
@@ -175,39 +185,31 @@ pub(crate) fn apply_wide_color_layer(
     surface: &rune_gpu::Surface,
     color_space: rune_gpu::SurfaceColorSpace,
 ) {
-    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-    with_objc_layer(surface, |layer| unsafe {
-        set_wide_color_layer(layer, color_space);
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
+        unsafe { set_wide_color_layer(layer, color_space); }
     });
 }
 
 /// # Safety
 /// `layer` must be a live `CAMetalLayer` accessed on the AppKit main thread.
-unsafe fn set_wide_color_layer(
-    layer: &objc2::runtime::AnyObject,
-    color_space: rune_gpu::SurfaceColorSpace,
-) {
-    use objc2::runtime::Bool;
-    use objc2_core_graphics::{
-        CGColorSpace, kCGColorSpaceExtendedLinearSRGB, kCGColorSpaceExtendedSRGB,
-    };
-    // SAFETY: caller guarantees `layer` is a live `CAMetalLayer` on the main thread, and the
-    // CoreGraphics color-space symbols are immutable static constants.
+unsafe fn set_wide_color_layer(layer: &AnyObject, color_space: rune_gpu::SurfaceColorSpace) {
+    // Compact 10-bit extended-range formats (`MTLPixelFormatBGR10_XR` = 554 and
+    // `MTLPixelFormatBGR10_XR_sRGB` = 555) always store extended-sRGB gamma-encoded pixels.
+    const MTL_PIXEL_FORMAT_BGR10_XR: usize = 554;
+    const MTL_PIXEL_FORMAT_BGR10_XR_SRGB: usize = 555;
+    // SAFETY: caller guarantees `layer` is a live `CAMetalLayer` on the main thread.
     unsafe {
-        // Compact 10-bit extended-range formats (`MTLPixelFormatBGR10_XR` = 554 and
-        // `MTLPixelFormatBGR10_XR_sRGB` = 555) always store extended-sRGB gamma-encoded pixels.
-        const MTL_PIXEL_FORMAT_BGR10_XR: usize = 554;
-        const MTL_PIXEL_FORMAT_BGR10_XR_SRGB: usize = 555;
         let pixel_format: usize = msg_send![layer, pixelFormat];
         let is_xr = matches!(pixel_format, MTL_PIXEL_FORMAT_BGR10_XR | MTL_PIXEL_FORMAT_BGR10_XR_SRGB);
-        let name = if is_xr || color_space == rune_gpu::SurfaceColorSpace::ExtendedSrgb {
-            kCGColorSpaceExtendedSRGB
+        let ext = if is_xr || color_space == rune_gpu::SurfaceColorSpace::ExtendedSrgb {
+            CGColorSpace::extended_srgb()
         } else {
-            kCGColorSpaceExtendedLinearSRGB
+            CGColorSpace::extended_linear_srgb()
         };
-        let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: Bool::new(true)];
-        if let Some(ext) = CGColorSpace::with_name(Some(name)) {
-            let _: () = msg_send![layer, setColorspace: &*ext];
+        let (): () = msg_send![layer, setWantsExtendedDynamicRangeContent: YES];
+        if let Some(ext) = ext {
+            let (): () = msg_send![layer, setColorspace: ext.as_ptr()];
         }
     }
 }
@@ -218,8 +220,20 @@ unsafe fn set_wide_color_layer(
 /// adapters without paying `MTLCreateSystemDefaultDevice`'s extra window-server query on Macs
 /// with a GPU), then falls back to `MTLCreateSystemDefaultDevice()`.
 pub(crate) fn has_metal_device() -> bool {
-    !objc2_metal::MTLCopyAllDevices().is_empty()
-        || objc2_metal::MTLCreateSystemDefaultDevice().is_some()
+    !copy_all_devices().is_empty() || create_system_default_device().is_some()
+}
+
+/// # Safety
+/// `layer` must be a live `CALayer` accessed on the AppKit main thread.
+unsafe fn set_layer_contents_gravity_rune(layer: &AnyObject, anchor: crate::ResizeAnchor) {
+    // SAFETY: caller guarantees `layer` is a live `CALayer` on the main thread.
+    unsafe {
+        let flipped: BOOL = msg_send![layer, contentsAreFlipped];
+        let gravity = anchor_gravity(anchor, from_objc_bool(flipped));
+        if !gravity.is_null() {
+            let (): () = msg_send![layer, setContentsGravity: gravity];
+        }
+    }
 }
 
 /// Updates `CALayer.contentsGravity` on `layer` to match `anchor`, accounting for flipped
@@ -227,15 +241,34 @@ pub(crate) fn has_metal_device() -> bool {
 ///
 /// # Safety
 /// `layer` must be a live `CALayer` accessed on the AppKit main thread.
+// TODO(rune-objc): take `&AnyObject` directly once `platform/cpu_frames/macos.rs` drops `as_objc2_object`.
 pub(crate) unsafe fn set_layer_contents_gravity(
     layer: &objc2::runtime::AnyObject,
     anchor: crate::ResizeAnchor,
 ) {
-    use objc2::runtime::Bool;
-    // SAFETY: caller guarantees `layer` is a live `CALayer` on the main thread.
+    // SAFETY: both `AnyObject` types are align-1 opaque wrappers around `struct objc_object`.
+    let layer = unsafe { &*ptr::from_ref(layer).cast::<AnyObject>() };
+    // SAFETY: forwarded from caller.
+    unsafe { set_layer_contents_gravity_rune(layer, anchor) };
+}
+
+/// # Safety
+/// `layer` must be a live `CALayer` accessed on the AppKit main thread.
+unsafe fn disable_layer_actions_rune(layer: &AnyObject) {
+    let Some(null_cls) = lookup_class(c"NSNull") else { return };
+    // SAFETY: caller guarantees `layer` is a live `CALayer` on the main thread; `+[NSNull null]`
+    // returns the process-lifetime `NSNull` singleton.
     unsafe {
-        let flipped: Bool = msg_send![layer, contentsAreFlipped];
-        let _: () = msg_send![layer, setContentsGravity: anchor_gravity(anchor, flipped.as_bool())];
+        let null: *const AnyObject = msg_send![null_cls, null];
+        if !null.is_null() {
+            let key_strs = [
+                "contentsScale", "bounds", "position", "contents", "contentsGravity",
+            ]
+            .map(NSString::from_str);
+            let keys = key_strs.each_ref().map(NSString::as_objc_ptr);
+            let actions = NSDictionary::from_pairs(&keys, &[null; 5]);
+            let (): () = msg_send![layer, setActions: actions.as_ptr()];
+        }
     }
 }
 
@@ -244,34 +277,19 @@ pub(crate) unsafe fn set_layer_contents_gravity(
 ///
 /// # Safety
 /// `layer` must be a live `CALayer` accessed on the AppKit main thread.
+// TODO(rune-objc): take `&AnyObject` directly once `platform/cpu_frames/macos.rs` drops `as_objc2_object`.
 pub(crate) unsafe fn disable_layer_actions(layer: &objc2::runtime::AnyObject) {
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_foundation::{NSDictionary, NSString, ns_string};
-    // SAFETY: caller guarantees `layer` is a live `CALayer` on the main thread; `+[NSNull null]`
-    // returns the process-lifetime `NSNull` singleton.
-    unsafe {
-        if let Some(null_cls) = AnyClass::get(c"NSNull") {
-            let null: *const AnyObject = msg_send![null_cls, null];
-            if let Some(null) = null.as_ref() {
-                let keys: [&NSString; 5] = [
-                    ns_string!("contentsScale"),
-                    ns_string!("bounds"),
-                    ns_string!("position"),
-                    ns_string!("contents"),
-                    ns_string!("contentsGravity"),
-                ];
-                let actions = NSDictionary::from_slices(&keys, &[null; 5]);
-                let _: () = msg_send![layer, setActions: &*actions];
-            }
-        }
-    }
+    // SAFETY: both `AnyObject` types are align-1 opaque wrappers around `struct objc_object`.
+    let layer = unsafe { &*ptr::from_ref(layer).cast::<AnyObject>() };
+    // SAFETY: forwarded from caller.
+    unsafe { disable_layer_actions_rune(layer) };
 }
 
 /// Updates `CAMetalLayer.contentsGravity` on a live surface to match `anchor`.
 pub(crate) fn set_contents_gravity(surface: &rune_gpu::Surface, anchor: crate::ResizeAnchor) {
-    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-    with_objc_layer(surface, |layer| unsafe {
-        set_layer_contents_gravity(layer, anchor);
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
+        unsafe { set_layer_contents_gravity_rune(layer, anchor); }
     });
 }
 
@@ -283,25 +301,26 @@ pub(crate) fn pin_contents(
     wide_color_space: Option<rune_gpu::SurfaceColorSpace>,
     anchor: crate::ResizeAnchor,
 ) {
-    use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
-    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-    with_objc_layer(surface, |layer| unsafe {
-        set_layer_contents_gravity(layer, anchor);
-        disable_layer_actions(layer);
-        let _: () = msg_send![layer, setZPosition: crate::system_material::CONTENT_LAYER_Z_POSITION];
-        if let Some(space) = wide_color_space {
-            set_wide_color_layer(layer, space);
-            return;
-        }
-        match color_space {
-            crate::MacColorSpace::Srgb => {
-                if let Some(srgb) = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) {
-                    let _: () = msg_send![layer, setColorspace: &*srgb];
-                }
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
+        unsafe {
+            set_layer_contents_gravity_rune(layer, anchor);
+            disable_layer_actions_rune(layer);
+            let (): () = msg_send![layer, setZPosition: crate::system_material::CONTENT_LAYER_Z_POSITION];
+            if let Some(space) = wide_color_space {
+                set_wide_color_layer(layer, space);
+                return;
             }
-            crate::MacColorSpace::Unmanaged => {
-                let nil: *const CGColorSpace = std::ptr::null();
-                let _: () = msg_send![layer, setColorspace: nil];
+            match color_space {
+                crate::MacColorSpace::Srgb => {
+                    if let Some(srgb) = CGColorSpace::srgb() {
+                        let (): () = msg_send![layer, setColorspace: srgb.as_ptr()];
+                    }
+                }
+                crate::MacColorSpace::Unmanaged => {
+                    let nil: CGColorSpaceRef = ptr::null();
+                    let (): () = msg_send![layer, setColorspace: nil];
+                }
             }
         }
     });
@@ -315,11 +334,10 @@ pub(crate) fn pin_contents(
 /// restoring `(config.width, config.height)` before the next show or draw keeps acquired
 /// drawables aligned with the surface configuration.
 pub(crate) fn set_drawable_size(surface: &rune_gpu::Surface<'_>, width: u32, height: u32) {
-    use objc2_core_foundation::CGSize;
     let size = CGSize::new(f64::from(width.max(1)), f64::from(height.max(1)));
-    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-    with_objc_layer(surface, |layer| unsafe {
-        let _: () = msg_send![layer, setDrawableSize: size];
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
+        unsafe { let (): () = msg_send![layer, setDrawableSize: size]; }
     });
 }
 
@@ -329,11 +347,13 @@ pub(crate) fn set_drawable_size(surface: &rune_gpu::Surface<'_>, width: u32, hei
 pub(crate) fn sync_contents_scale(surface: &rune_gpu::Surface, scale: f32) {
     let scale = f64::from(scale);
     if !(scale.is_finite() && scale > 0.0) { return; }
-    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-    with_objc_layer(surface, |layer| unsafe {
-        let current: f64 = msg_send![layer, contentsScale];
-        if (current - scale).abs() > f64::EPSILON {
-            let _: () = msg_send![layer, setContentsScale: scale];
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
+        unsafe {
+            let current: f64 = msg_send![layer, contentsScale];
+            if (current - scale).abs() > f64::EPSILON {
+                let (): () = msg_send![layer, setContentsScale: scale];
+            }
         }
     });
 }
@@ -342,7 +362,7 @@ pub(crate) fn sync_contents_scale(surface: &rune_gpu::Surface, scale: f32) {
 /// state from the window server's notifications, so reading it costs one message send. wgpu
 /// declines a drawable on the same check.
 pub(crate) fn window_occluded(window: &winit::window::Window) -> bool {
-    ns_window(window).is_some_and(|window| occlusion_hidden(&window))
+    super::geometry::rune_ns_window(window).is_some_and(|window| occlusion_hidden_rune(&window))
 }
 
 /// Whether wgpu will decline this surface a drawable as occluded. It reads the window hosting
@@ -350,28 +370,26 @@ pub(crate) fn window_occluded(window: &winit::window::Window) -> bool {
 /// occlusion state is checked before `nextDrawable`. Asking wgpu anyway costs a texture id that
 /// wgpu-core 30.0.1 never frees, so `acquire` asks this first.
 pub(crate) fn surface_occluded(surface: &rune_gpu::Surface<'_>) -> bool {
-    // SAFETY: only reads the layer wgpu presents into, a CALayer, under wgpu's own lock.
-    with_objc_layer(surface, |layer| unsafe { layer_occluded(layer) }).unwrap_or(false)
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: only reads the layer wgpu presents into, a CALayer, under wgpu's own lock.
+        unsafe { layer_occluded_rune(layer) }
+    })
+    .unwrap_or(false)
 }
 
-/// `surface_occluded` for a layer: the same walk as wgpu-hal's `hosting_window`, except that a
-/// delegate without a `window` (not a view) is passed over rather than sent one, and a window
-/// without an `occlusionState` reads as on screen.
-///
 /// # Safety
 /// `layer` is a CALayer.
-pub(crate) unsafe fn layer_occluded(layer: &objc2::runtime::AnyObject) -> bool {
-    use objc2::runtime::AnyObject;
-    let mut current: *const AnyObject = layer;
+unsafe fn layer_occluded_rune(layer: &AnyObject) -> bool {
+    let mut current: *const AnyObject = ptr::from_ref(layer);
     // SAFETY: CALayer and NSView property reads, each sent only to an object that responds to it;
     // each pointer is live while its layer is.
     unsafe {
         while let Some(layer) = current.as_ref() {
             let delegate: *const AnyObject = msg_send![layer, delegate];
-            if let Some(delegate) = delegate.as_ref() && responds(delegate, objc2::sel!(window)) {
+            if let Some(delegate) = delegate.as_ref() && responds(delegate, sel!(window)) {
                 let window: *const AnyObject = msg_send![delegate, window];
                 let Some(window) = window.as_ref() else { return false };
-                if !responds(window, objc2::sel!(occlusionState)) { return false }
+                if !responds(window, sel!(occlusionState)) { return false }
                 let state: usize = msg_send![window, occlusionState];
                 return state & OCCLUSION_VISIBLE == 0;
             }
@@ -381,40 +399,76 @@ pub(crate) unsafe fn layer_occluded(layer: &objc2::runtime::AnyObject) -> bool {
     false
 }
 
+/// `surface_occluded` for a layer: the same walk as wgpu-hal's `hosting_window`, except that a
+/// delegate without a `window` (not a view) is passed over rather than sent one, and a window
+/// without an `occlusionState` reads as on screen.
+///
+/// # Safety
+/// `layer` is a CALayer.
+// TODO(rune-objc): take `&AnyObject` directly once `surface_tests.rs` and `occluded_surface_tests.rs` drop casts.
+#[cfg(test)]
+pub(crate) unsafe fn layer_occluded(layer: &objc2::runtime::AnyObject) -> bool {
+    // SAFETY: both `AnyObject` types are align-1 opaque wrappers around `struct objc_object`.
+    let layer = unsafe { &*ptr::from_ref(layer).cast::<AnyObject>() };
+    // SAFETY: forwarded from caller.
+    unsafe { layer_occluded_rune(layer) }
+}
+
 /// Whether `object` answers `selector`, so sending it can't raise an unrecognized-selector
 /// exception.
-fn responds(object: &objc2::runtime::AnyObject, selector: objc2::runtime::Sel) -> bool {
+fn responds(object: &AnyObject, selector: Sel) -> bool {
     // SAFETY: every object a layer tree hands out is an NSObject, which answers `respondsToSelector:`.
-    unsafe { msg_send![object, respondsToSelector: selector] }
+    let ok: BOOL = unsafe { msg_send![object, respondsToSelector: selector] };
+    from_objc_bool(ok)
 }
 
 const OCCLUSION_VISIBLE: usize = 1 << 1;
 
-objc2::define_class!(
-    /// The window `PresumeShown` puts in front of a layer: always on screen.
-    #[unsafe(super(objc2::runtime::NSObject))]
-    #[name = "RuneShownWindow"]
-    struct ShownWindow;
-
-    impl ShownWindow {
-        #[unsafe(method(window))]
-        fn window(&self) -> *const Self { self }
-
-        #[unsafe(method(occlusionState))]
-        fn occlusion_state(&self) -> usize { OCCLUSION_VISIBLE }
-
-        #[unsafe(method(actionForLayer:forKey:))]
-        fn action_for_layer(
-            &self,
-            _: *const objc2::runtime::AnyObject,
-            _: *const objc2::runtime::AnyObject,
-        ) -> *const objc2::runtime::AnyObject {
-            let Some(null) = objc2::runtime::AnyClass::get(c"NSNull") else { return std::ptr::null() };
-            // SAFETY: `NSNull` is a Foundation class whose `+null` returns the process-lifetime singleton pointer.
-            unsafe { msg_send![null, null] }
-        }
+/// The window `PresumeShown` puts in front of a layer: always on screen.
+fn shown_window_class() -> Option<&'static Class> {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    let ns_object = lookup_class(c"NSObject")?;
+    unsafe extern "C-unwind" fn window(this: *mut AnyObject, _: Sel) -> *mut AnyObject { this }
+    unsafe extern "C-unwind" fn occlusion_state(_: *mut AnyObject, _: Sel) -> usize {
+        OCCLUSION_VISIBLE
     }
-);
+    unsafe extern "C-unwind" fn action_for_layer(
+        _: *mut AnyObject,
+        _: Sel,
+        _: *const AnyObject,
+        _: *const AnyObject,
+    ) -> *const AnyObject {
+        let Some(null) = lookup_class(c"NSNull") else { return ptr::null() };
+        // SAFETY: `NSNull` is a Foundation class whose `+null` returns the process-lifetime singleton pointer.
+        unsafe { msg_send![null, null] }
+    }
+    Some(register_once(&CLASS, ns_object, c"RuneShownWindow", |builder| {
+        // SAFETY: method signatures match `NSView.window` (`@@:`), `NSWindow.occlusionState`
+        // (`Q@:`), and `CALayerDelegate.actionForLayer:forKey:` (`@@:@@`).
+        unsafe {
+            let win_imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject,
+                Imp,
+            >(window);
+            let occ_imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> usize,
+                Imp,
+            >(occlusion_state);
+            let act_imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(
+                    *mut AnyObject,
+                    Sel,
+                    *const AnyObject,
+                    *const AnyObject,
+                ) -> *const AnyObject,
+                Imp,
+            >(action_for_layer);
+            let _ = builder.add_method(sel!(window), win_imp, c"@@:");
+            let _ = builder.add_method(sel!(occlusionState), occ_imp, c"Q@:");
+            let _ = builder.add_method(sel!(actionForLayer:forKey:), act_imp, c"@@:@@");
+        }
+    }))
+}
 
 /// While alive, a surface's window reads as on screen to wgpu's occlusion check and
 /// `surface_occluded`: the layer's delegate, the first up the tree, is a stand-in that is its own
@@ -422,23 +476,30 @@ objc2::define_class!(
 /// the window server reports it visible. A new layer's drawables are all free, so `nextDrawable`
 /// can't stall the way it does for a covered window with frames still queued.
 pub(crate) struct PresumeShown {
-    layer: objc2::rc::Retained<objc2::runtime::AnyObject>,
-    previous: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
-    _stand_in: objc2::rc::Retained<ShownWindow>,
+    layer: Retained<AnyObject>,
+    previous: Option<Retained<AnyObject>>,
+    _stand_in: Retained<AnyObject>,
 }
 
 impl PresumeShown {
     /// `None` off Metal.
     pub(crate) fn new(surface: &rune_gpu::Surface<'_>) -> Option<PresumeShown> {
-        use objc2::{ClassType, Message, rc::Retained, runtime::AnyObject};
         // The layer is retained here and the lock released, so wgpu can take it to acquire. Only
         // messages every CALayer answers are sent to it.
-        let layer: Retained<AnyObject> = with_objc_layer(surface, |layer| layer.retain())?;
-        // SAFETY: CALayer delegate reads and writes on the main thread (window creation).
+        let layer = crate::gpu::with_layer(surface, |layer| {
+            // SAFETY: `layer` is a live `CAMetalLayer` borrowed for the closure duration.
+            unsafe { Retained::retain_raw(ptr::from_ref(layer).cast_mut()) }
+        })
+        .flatten()?;
+        let cls = shown_window_class()?;
+        // SAFETY: CALayer delegate reads and writes on the main thread (window creation);
+        // `delegate` returns `+0` and `+[RuneShownWindow new]` returns `+1`.
         unsafe {
-            let previous: Option<Retained<AnyObject>> = msg_send![&*layer, delegate];
-            let stand_in: Retained<ShownWindow> = msg_send![ShownWindow::class(), new];
-            let _: () = msg_send![&*layer, setDelegate: &*stand_in];
+            let prev_raw: *mut AnyObject = msg_send![&*layer, delegate];
+            let previous = Retained::retain_raw(prev_raw);
+            let stand_in_raw: *mut AnyObject = msg_send![cls, new];
+            let stand_in = Retained::from_retained(stand_in_raw)?;
+            let (): () = msg_send![&*layer, setDelegate: stand_in.as_ptr()];
             Some(PresumeShown { layer, previous, _stand_in: stand_in })
         }
     }
@@ -446,15 +507,23 @@ impl PresumeShown {
 
 impl Drop for PresumeShown {
     fn drop(&mut self) {
-        // SAFETY: as in `new`; restores the delegate the layer had.
-        unsafe { let _: () = msg_send![&*self.layer, setDelegate: self.previous.as_deref()]; }
+        let prev = self.previous.as_deref().map_or(ptr::null(), ptr::from_ref);
+        // SAFETY: as in `new`; restores the delegate the layer had (or `nil`).
+        unsafe { let (): () = msg_send![&*self.layer, setDelegate: prev]; }
     }
 }
 
-pub(super) fn occlusion_hidden(window: &NSWindow) -> bool {
+fn occlusion_hidden_rune(window: &NSWindow) -> bool {
     // SAFETY: a property read on the main thread.
     let state: usize = unsafe { msg_send![window, occlusionState] };
     state & OCCLUSION_VISIBLE == 0
+}
+
+// TODO(rune-objc): take `&NSWindow` directly once `platform/macos.rs` migrates.
+pub(super) fn occlusion_hidden(window: &objc2_app_kit::NSWindow) -> bool {
+    // SAFETY: both `NSWindow` wrappers are align-1 opaque ZSTs.
+    let window = unsafe { &*ptr::from_ref(window).cast::<NSWindow>() };
+    occlusion_hidden_rune(window)
 }
 
 #[cfg(test)]

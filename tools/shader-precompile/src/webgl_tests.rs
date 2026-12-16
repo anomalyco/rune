@@ -133,7 +133,7 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
     let classic = format!("{clip}\n{shader}");
     let windfoil = windfoil_wgsl(&clip, &shader, &outline);
     let el_prelude = extract_raw_wgsl(
-        &read_lf(&root, "crates/rune-render/src/element_shader/abi.rs"),
+        &read_lf(&root, "crates/rune-paint/src/shader_spec.rs"),
         "pub const ELEMENT_SHADER_PRELUDE_WGSL: &str = r#\"",
     );
 

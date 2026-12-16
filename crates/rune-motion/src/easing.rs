@@ -51,6 +51,15 @@ impl Easing {
     /// `(y, dy/dx)` at `x`. The slope turns into velocity when a tween is retargeted.
     #[inline]
     pub fn eval_with_slope(&self, x: f32) -> (f32, f32) {
+        if !x.is_finite() {
+            return if x.is_nan() {
+                (0.0, 0.0)
+            } else if x.is_sign_positive() {
+                self.eval_with_slope(1.0)
+            } else {
+                self.eval_with_slope(0.0)
+            };
+        }
         match self {
             Easing::Linear => (x, 1.0),
             Easing::CubicBezier(b) => b.eval_with_slope(x),
@@ -99,8 +108,8 @@ pub struct CubicBezier {
 
 impl CubicBezier {
     pub const fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
-        let x1 = if x1 < 0.0 { 0.0 } else if x1 > 1.0 { 1.0 } else { x1 };
-        let x2 = if x2 < 0.0 { 0.0 } else if x2 > 1.0 { 1.0 } else { x2 };
+        let x1 = if x1.is_nan() || x1 < 0.0 { 0.0 } else if x1 > 1.0 { 1.0 } else { x1 };
+        let x2 = if x2.is_nan() || x2 < 0.0 { 0.0 } else if x2 > 1.0 { 1.0 } else { x2 };
         CubicBezier { x1, y1, x2, y2 }
     }
 
@@ -115,16 +124,31 @@ impl CubicBezier {
     /// Solves `x(t) = x` the way WebKit's `UnitBezier` does (Newton, then bisection), then returns
     /// `y(t)` and `dy/dx`.
     pub fn eval_with_slope(&self, x: f32) -> (f32, f32) {
+        if !x.is_finite() {
+            return if x.is_nan() {
+                (0.0, 0.0)
+            } else if x.is_sign_positive() {
+                self.eval_with_slope(1.0)
+            } else {
+                self.eval_with_slope(0.0)
+            };
+        }
+        if !(self.x1.is_finite() && self.y1.is_finite() && self.x2.is_finite() && self.y2.is_finite()) {
+            return (x.clamp(0.0, 1.0), 1.0);
+        }
         if x <= 0.0 {
-            return (0.0, self.slope_at(0.0));
+            let s = self.slope_at(0.0);
+            return (0.0, if s.is_finite() { s } else { 0.0 });
         }
         if x >= 1.0 {
-            return (1.0, self.slope_at(1.0));
+            let s = self.slope_at(1.0);
+            return (1.0, if s.is_finite() { s } else { 0.0 });
         }
         let t = self.solve_t(x);
         let (ay, by, cy) = Self::coefficients(self.y1, self.y2);
         let y = ((ay * t + by) * t + cy) * t;
-        (y, self.slope_at(t))
+        let s = self.slope_at(t);
+        if y.is_finite() && s.is_finite() { (y, s) } else { (x.clamp(0.0, 1.0), 1.0) }
     }
 
     /// Eased progress `y` at `x`, without the slope [`eval_with_slope`](Self::eval_with_slope)
@@ -214,6 +238,9 @@ impl CubicBezier {
 }
 
 fn steps(x: f32, n: u16, pos: StepPosition) -> f32 {
+    if x.is_nan() {
+        return 0.0;
+    }
     if x >= 1.0 {
         return 1.0;
     }
@@ -257,20 +284,39 @@ fn piecewise_is_monotonic_unit(stops: &[[f32; 2]]) -> bool {
 }
 
 fn piecewise(x: f32, stops: &[[f32; 2]]) -> (f32, f32) {
+    if !x.is_finite() {
+        return if x.is_nan() {
+            (0.0, 0.0)
+        } else if x.is_sign_positive() {
+            piecewise(1.0, stops)
+        } else {
+            piecewise(0.0, stops)
+        };
+    }
     match stops {
         [] => (x, 1.0),
-        [only] => (only[1], 0.0),
+        [only] => {
+            if only[1].is_finite() { (only[1], 0.0) } else { (x.clamp(0.0, 1.0), 1.0) }
+        }
         _ => {
+            if stops.iter().any(|&[sx, sy]| !sx.is_finite() || !sy.is_finite())
+                || stops.windows(2).any(|w| w[1][0] < w[0][0])
+            {
+                return (x.clamp(0.0, 1.0), 1.0);
+            }
             let x = x.clamp(stops[0][0], stops[stops.len() - 1][0]);
             let i = stops.partition_point(|s| s[0] <= x).clamp(1, stops.len() - 1);
             let [x0, y0] = stops[i - 1];
             let [x1, y1] = stops[i];
-            let dx = x1 - x0;
+            let dx = f64::from(x1) - f64::from(x0);
             if dx <= 0.0 {
                 return (y1, 0.0);
             }
-            let slope = (y1 - y0) / dx;
-            (y0 + (x - x0) * slope, slope)
+            let slope64 = (f64::from(y1) - f64::from(y0)) / dx;
+            let offset = f64::from(x) - f64::from(x0);
+            let y = if offset == 0.0 { y0 } else { (f64::from(y0) + offset * slope64) as f32 };
+            let slope = slope64 as f32;
+            (if y.is_finite() { y } else { y1 }, if slope.is_finite() { slope } else { 0.0 })
         }
     }
 }

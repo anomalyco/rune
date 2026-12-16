@@ -231,7 +231,7 @@ impl TextSpec {
     /// Retained heap bytes owned by this `TextSpec` (excluding the enclosing `SharedBox` `Rc`
     /// header), deduplicating shared `TextCold`, `TextRare`, and `copy_prefix` `Rc` boxes via
     /// `seen` only when `strong_count() > 1`.
-    pub(crate) fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
+    pub(crate) fn retained_bytes(&self, seen: &mut rune_core::HashSet<usize>) -> usize {
         let rc_hdr = 2 * std::mem::size_of::<usize>();
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_add(self.content.retained_bytes(seen))

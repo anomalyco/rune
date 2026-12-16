@@ -4,20 +4,23 @@
 //! `CAMetalLayer` Core Animation transaction synchronization (`PresentFlag`, launch, window move,
 //! live resize with `NSWindowDidEndLiveResizeNotification` teardown, and synchronous resize).
 
-#![allow(dead_code)]
+#![allow(dead_code, unsafe_code)]
 
 use std::cell::Cell;
+use std::ptr;
 use std::rc::Rc;
 
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use rune_objc::{AnyObject, Retained, msg_send, objc_bool};
 
 use crate::system_material::{MaterialDraw, PresentFlag, live};
 
 #[inline]
 fn metal_layer(surface: &rune_gpu::Surface<'_>) -> Option<Retained<AnyObject>> {
-    crate::platform::macos::with_objc_layer(surface, objc2::Message::retain)
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: `layer` is a live `CAMetalLayer` borrowed for the closure duration.
+        unsafe { Retained::retain_raw(ptr::from_ref(layer).cast_mut()) }
+    })
+    .flatten()
 }
 
 pub(crate) struct Materials {
@@ -102,14 +105,25 @@ impl Materials {
             && let (Some(win), Some(metal)) =
                 (crate::platform::macos::ns_window(window), self.metal.as_ref())
         {
-            self.live_end = live::watch_live_end(&win, metal, self.flag.clone());
+            // TODO(rune-objc): pass `rune_objc` references directly once `platform/macos.rs`
+            // and `system_material/macos/live.rs` drop their `objc2` bridges.
+            let raw = metal.clone().into_raw().cast::<objc2::runtime::AnyObject>();
+            // SAFETY: transfers one owned `+1` retain count on `metal` to `objc2::rc::Retained`.
+            let objc_metal = unsafe { objc2::rc::Retained::from_raw(raw) };
+            if let Some(objc_metal) = objc_metal {
+                self.live_end =
+                    live::watch_live_end(&win, &objc_metal, self.flag.clone()).and_then(|token| {
+                        let raw = objc2::rc::Retained::into_raw(token).cast::<AnyObject>();
+                        // SAFETY: transfers the `+1` retain count of the observer token from `objc2`.
+                        unsafe { Retained::from_retained(raw) }
+                    });
+            }
         }
         if let Some(on) = self.update_flag(|f| f.live(on)) {
             crate::platform::macos::present_with_transaction(surface, on);
         }
     }
 
-    #[allow(unsafe_code)]
     pub(crate) fn set_sync_resize(
         &mut self,
         surface: Option<&rune_gpu::Surface<'_>>,
@@ -124,18 +138,19 @@ impl Materials {
         } else if let Some(metal) = self.metal.as_deref() {
             // SAFETY: a live CAMetalLayer retained on the main thread.
             unsafe {
-                let _: () = msg_send![metal, setPresentsWithTransaction: Bool::new(write)];
+                let (): () = msg_send![metal, setPresentsWithTransaction: objc_bool(write)];
             }
         }
     }
 
+    // TODO(rune-objc): take `&Retained<AnyObject>` once `platform::cpu_frames` migrates.
     #[inline]
     pub(crate) fn update_cpu(
         &mut self,
         _transparent: bool,
         _found: bool,
         _window: &winit::window::Window,
-        _layer: &Retained<AnyObject>,
+        _layer: &objc2::rc::Retained<objc2::runtime::AnyObject>,
     ) -> bool {
         self.metal = None;
         false
@@ -179,8 +194,13 @@ impl Materials {
 
 impl Drop for Materials {
     fn drop(&mut self) {
-        if let Some(token) = &self.live_end {
-            live::unwatch_live_end(token);
+        if let Some(token) = self.live_end.as_deref() {
+            // TODO(rune-objc): pass `token` directly once `system_material/macos/live.rs`
+            // drops its `#[cfg(not(feature = "desktop-shell"))]` `objc2` bridge.
+            // SAFETY: `rune_objc::AnyObject` and `objc2::runtime::AnyObject` are both align-1
+            // zero-sized opaque wrappers around `struct objc_object`.
+            let objc_token = unsafe { &*ptr::from_ref(token).cast::<objc2::runtime::AnyObject>() };
+            live::unwatch_live_end(objc_token);
         }
     }
 }

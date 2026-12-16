@@ -35,6 +35,25 @@ impl DisplaySurfaceState {
     }
 }
 
+static HAS_SURFACES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+fn has_any_surface() -> bool {
+    HAS_SURFACES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn register_teardown() {
+    HAS_SURFACES.store(true, std::sync::atomic::Ordering::Release);
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Serial,
+        mark_display_dead,
+    );
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Serial,
+        shutdown,
+    );
+}
+
 thread_local! {
     /// Per-display surface/focus bookkeeping for `latest_activation_input` and `SerialGuard`
     /// refcounting (zero Wayland sockets or queues).
@@ -100,6 +119,7 @@ pub(crate) fn attach_window(window: &winit::window::Window) -> Option<SerialGuar
     let surface = window.wayland_surface()?;
     let surface_obj_id = surface.id();
     let surface_id = surface_obj_id.protocol_id();
+    register_teardown();
     SURFACES.with(|map| {
         let mut map = map.borrow_mut();
         let entry = match map.entry(display_ptr) {
@@ -124,6 +144,7 @@ pub(crate) fn attach(display_ptr: usize) -> Option<SerialGuard> {
     if display_ptr == 0 {
         return None;
     }
+    register_teardown();
     SURFACES.with(|map| {
         let mut map = map.borrow_mut();
         let entry = map.entry(display_ptr).or_insert_with(DisplaySurfaceState::new);
@@ -160,8 +181,9 @@ pub(crate) fn note_window_focus(window: &winit::window::Window, focused: bool) {
 }
 
 /// Returns `true` when at least one serial guard is active on this thread.
+#[inline]
 pub(crate) fn has_listeners() -> bool {
-    SURFACES.try_with(|map| !map.borrow().is_empty()).unwrap_or(false)
+    has_any_surface() && SURFACES.try_with(|map| !map.borrow().is_empty()).unwrap_or(false)
 }
 
 /// Zero-cost compatibility no-op: serials are recorded synchronously on `rune-window`'s primary
@@ -187,6 +209,7 @@ pub(crate) fn drain_display(_display_ptr: usize) {}
 #[cfg(test)]
 pub(crate) fn test_record_event(display_ptr: usize, event: SerialEvent) {
     use rw_wayland::WaylandSerialEvent as Ev;
+    register_teardown();
     match event {
         SerialEvent::SeatAdded { seat } => {
             rw_wayland::record_test_serial_event(display_ptr, Ev::SeatAdded { seat });
@@ -295,19 +318,24 @@ pub(crate) fn latest_activation_input(
 
 /// Drops per-display surface bookkeeping for `display_ptr` on display teardown.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
-    SURFACES
-        .try_with(|map| {
-            if let Ok(mut map) = map.try_borrow_mut() {
-                map.remove(&display_ptr);
-            }
-        })
-        .ok();
+    if has_any_surface() {
+        SURFACES
+            .try_with(|map| {
+                if let Ok(mut map) = map.try_borrow_mut() {
+                    map.remove(&display_ptr);
+                }
+            })
+            .ok();
+    }
     #[cfg(test)]
     rw_wayland::clear_test_serial_display(display_ptr);
 }
 
 /// Clears all remaining per-display surface bookkeeping on event-loop exit.
 pub(crate) fn shutdown() {
+    if !has_any_surface() {
+        return;
+    }
     #[cfg(test)]
     let keys: Vec<usize> = SURFACES
         .try_with(|map| {

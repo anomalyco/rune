@@ -28,7 +28,20 @@ pub(super) struct MirrorPose {
     scale: f64,
     anchor: [f64; 2],
     anchor_to: [f64; 2],
-    force_drawn: bool,
+    pub(super) force_drawn: bool,
+}
+
+impl Default for MirrorPose {
+    fn default() -> Self {
+        Self {
+            scene_origin: [0.0, 0.0],
+            extra: [0.0, 0.0],
+            scale: 1.0,
+            anchor: [0.0, 0.0],
+            anchor_to: [0.0, 0.0],
+            force_drawn: false,
+        }
+    }
 }
 
 #[inline]
@@ -152,6 +165,12 @@ impl RuntimeCore {
         self.retained_root_sample(id).is_some_and(|(s, _, _)| s.populated_scroll.is_some())
     }
 
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[inline]
+    pub(super) fn has_retained_root_sample(&self, id: NodeId) -> bool {
+        self.retained_root_sample(id).is_some()
+    }
+
     /// Active scroll shift `[sx, sy]` in view points for node `i`, reading the presented retained
     /// scroll layer's `snapped_scroll_offset` when one is rooted at `i` and falling back to
     /// `st.drawn`.
@@ -224,7 +243,14 @@ impl RuntimeCore {
         else {
             return drawn_fallback();
         };
-        let x0_raw = self.scene.exact_x_f64(n.id).unwrap_or_else(|| f64::from(exact.x));
+        let x0_raw = if let Some((pres, [ox, _])) =
+            self.scene.presented_resting_with_parent_origin(n.id, up.scene_origin)
+            && pres.parent == parent_id
+        {
+            ox
+        } else {
+            self.scene.exact_x_f64(n.id).unwrap_or_else(|| f64::from(exact.x))
+        };
         let mut extra = up.extra;
         let row_dy = if !self.paint.row_dy_exact.is_empty() {
             self.paint.row_dy_exact_at(i)

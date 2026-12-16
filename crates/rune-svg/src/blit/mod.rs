@@ -63,6 +63,7 @@ use crate::geom::Transform;
         pub(super) prepared: PreparedPattern,
         pub(super) mask: Vec<u8>,
         pub(super) mask_bytes: u64,
+        pub(super) rect: [u32; 4],
         /// If `Some`, the second pass of `DrawPath` (either stroke after fill, or fill after stroke)
         /// still needs to run once the pattern pass completes.
         pub(super) second_pass: Option<SecondPass<'a>>,
@@ -178,7 +179,7 @@ use crate::geom::Transform;
                         let sampler = PatternSampler::from_tile(pending.prepared, result_pm);
                         let parent = sessions.last_mut().expect("parent session");
                         let layer = parent.stack.last_mut().expect("active layer");
-                        composite_pattern_mask(&mut layer.pixmap, &pending.mask, &sampler);
+                        composite_pattern_mask(&mut layer.pixmap, &pending.mask, pending.rect, &sampler);
                         drop(sampler);
                         budget.release_bytes(result_charge);
                         drop(pending.mask);
@@ -338,6 +339,7 @@ use crate::geom::Transform;
                             rc,
                             concat_tf(frame.layer_tf, rtf),
                             &mut pools.scratch,
+                            &mut pools.mask_buf,
                         );
                     }
                     // Spec order (SVG 1.1 / Filter Effects): Filter -> ClipPath -> Mask -> Composite!
@@ -626,3 +628,6 @@ use crate::geom::Transform;
 
 #[cfg(feature = "svg")]
 pub(crate) use exec::render_compiled;
+
+#[cfg(all(test, feature = "svg"))]
+mod tests;

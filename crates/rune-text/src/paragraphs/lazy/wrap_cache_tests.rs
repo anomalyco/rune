@@ -772,5 +772,206 @@ fn shared_cache_only_wrap_cache_trims_and_empty_rc_box_is_accounted() {
     }
     assert!(ts_e.trim_idle_paragraph_layout(&mut pl_e), "trim must release empty wrap_cache Rc to None");
     assert!(!pl_e.has_wrap_cache());
-    assert_eq!(pl_e.wrap_cache_accounting(), None);
+    pl_e.visit_wrap_cache_allocs(|_, _| panic!("empty layout must not visit wrap_cache allocs"));
+}
+
+#[test]
+fn held_clone_24_run_drag_matches_sole_owner_with_zero_rescans_and_immutable_snapshots() {
+    let isolated = std::env::var_os("NEXTEST_RUN_ID").is_some()
+        || std::env::var_os("RUNE_WRAP_GAUGE_CHILD").is_some();
+    let (runs, deferred) = (24usize, 24 * RUN_LINES);
+    let total_rows = EAGER_START + deferred + EAGER_END;
+    assert_eq!((total_rows, deferred), (12_316, 12_288));
+    let doc = build_doc(total_rows, "\n", |i| {
+        let pad = "a".repeat((i % 19) + 1);
+        let tail = "word ".repeat((i % 5) + 4);
+        format!("{pad} row {i:04} AV To alpha beta gamma delta epsilon zeta eta theta iota {tail}end")
+    });
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let spec = editor_input(&doc, style);
+    let (steps, cap) = (8usize, super::wrap_cache::FIXED_WRAP_CACHE_MAX_BYTES);
+    let wc_of = |pl: &ParagraphLayout| Rc::clone(pl.lazy.as_deref().and_then(|l| l.wrap_cache.as_ref()).expect("wrap_cache"));
+    let take_counts = || {
+        (layout::take_rebreak_run_rescans(), take_wrap_cache_run_rehashes(), take_wrap_cache_row_hits(), take_wrap_cache_row_misses(), take_wrap_cache_run_digest_hits())
+    };
+    let mut cold_ts = local_text_system();
+    let cold_319 = unwrap_pl(cold_ts.layout_text(&spec, true, 1.0, Some(319.0), Alignment::Start, None));
+    let cold_316 = unwrap_pl(cold_ts.layout_text(&spec, true, 1.0, Some(316.0), Alignment::Start, None));
+
+    // Run A: sole owner across widths 319.5 ..= 316.0 (never cloned during the drag).
+    let mut ts_a = local_text_system();
+    let mut pl_a = unwrap_pl(ts_a.layout_text_owned(&spec, true, 1.0, Some(320.0), Alignment::Start, None));
+    assert_eq!(wc_of(&pl_a).borrow().row_count(), deferred);
+    assert_eq!(pl_a.paragraphs.iter().filter(|p| !p.is_shaped() && p.is_run() && p.is_fixed_wrap()).count(), runs);
+    let drained0_ref = drain_clone(&pl_a);
+    let mut ref_counts = Vec::with_capacity(steps);
+    for step in 1..=steps {
+        let w = 320.0 - (step as f32) * 0.5;
+        let _ = take_counts();
+        pl_a = unwrap_pl(ts_a.layout_text_owned(&spec, true, 1.0, Some(w), Alignment::Start, Some(TextLayout::Paragraphs(pl_a))));
+        let (rescans, rehashes, hits, misses, digests) = take_counts();
+        assert_eq!((rescans, rehashes, hits + misses), (0, 0, deferred), "run A step {step}");
+        { let wc = wc_of(&pl_a); let c = wc.borrow(); assert!(c.gauge_bytes() == c.heap_bytes() && c.heap_bytes() <= cap, "run A step {step}"); }
+        if step == 2 { assert_layout_bits_eq(&pl_a, &cold_319, "runA-319"); }
+        if step == steps { assert_layout_bits_eq(&pl_a, &cold_316, "runA-316"); }
+        ref_counts.push((hits, misses, digests));
+    }
+    drop(pl_a); ts_a.last_paragraphs = None; ts_a.paragraphs.clear();
+    assert_eq!(ts_a.paragraphs.wrap_cache_heap_bytes(), 0);
+
+    // Run B: transient held clone across each layout call (previously triggered the 256 KiB cliff).
+    let mut ts_b = local_text_system();
+    let mut pl_b = unwrap_pl(ts_b.layout_text_owned(&spec, true, 1.0, Some(320.0), Alignment::Start, None));
+    for step in 1..=steps {
+        let w = 320.0 - (step as f32) * 0.5;
+        let held = Rc::clone(&pl_b);
+        let _ = take_counts();
+        pl_b = unwrap_pl(ts_b.layout_text_owned(&spec, true, 1.0, Some(w), Alignment::Start, Some(TextLayout::Paragraphs(pl_b))));
+        let (rescans, rehashes, hits, misses, digests) = take_counts();
+        assert_eq!((rescans, rehashes), (0, 0), "run B step {step}");
+        assert_eq!((hits, misses, digests), ref_counts[step - 1], "run B step {step}");
+        { let wc = wc_of(&pl_b); let c = wc.borrow(); assert!(c.gauge_bytes() == c.heap_bytes() && c.heap_bytes() <= cap, "run B step {step}"); }
+        drop(held);
+        if step == 2 { assert_layout_bits_eq(&pl_b, &cold_319, "runB-319"); }
+        if step == steps { assert_layout_bits_eq(&pl_b, &cold_316, "runB-316"); }
+    }
+    drop(pl_b); ts_b.last_paragraphs = None; ts_b.paragraphs.clear();
+    assert_eq!(ts_b.paragraphs.wrap_cache_heap_bytes(), 0);
+
+    // Run C: retain initial + all 8 snapshots, then apply an edit at byte 0 and step to 315.5.
+    let mut ts_c = local_text_system();
+    let mut pl_c = unwrap_pl(ts_c.layout_text_owned(&spec, true, 1.0, Some(320.0), Alignment::Start, None));
+    let capture = |pl: &Rc<ParagraphLayout>| {
+        let wc = wc_of(pl);
+        let c = wc.borrow();
+        assert!(c.gauge_bytes() == c.heap_bytes() && c.heap_bytes() <= cap);
+        (Rc::clone(pl), Rc::as_ptr(&wc), c.heap_bytes(), c.run_count(), c.full_row_snapshot())
+    };
+    let mut snaps = vec![capture(&pl_c)];
+    let mut snap_wcs = vec![wc_of(&pl_c)];
+    for step in 1..=steps {
+        let w = 320.0 - (step as f32) * 0.5;
+        let _ = take_counts();
+        pl_c = unwrap_pl(ts_c.layout_text_owned(&spec, true, 1.0, Some(w), Alignment::Start, Some(TextLayout::Paragraphs(pl_c))));
+        let (rescans, rehashes, hits, misses, digests) = take_counts();
+        assert_eq!((rescans, rehashes), (0, 0), "run C step {step}");
+        assert_eq!((hits, misses, digests), ref_counts[step - 1], "run C step {step}");
+        let wc = wc_of(&pl_c);
+        snaps.push(capture(&pl_c));
+        snap_wcs.push(Rc::clone(&wc));
+        let dedup = FixedWrapCache::dedup_gauge_bytes(&snap_wcs.iter().collect::<Vec<_>>());
+        assert_eq!(ts_c.paragraphs.wrap_cache_heap_bytes(), dedup, "run C step {step} dedup");
+        if step == 1 {
+            let shared = snap_wcs[0].borrow().shared_chunk_count(&wc.borrow());
+            assert!(shared > (768 * 3) / 4, "step 1 shared chunks {shared} <= 576");
+            assert!(dedup <= 430 * 1024, "step 1 dedup bytes {dedup} > 430 KiB");
+        }
+        if step == 2 { assert_layout_bits_eq(&pl_c, &cold_319, "runC-319"); }
+        if step == steps { assert_layout_bits_eq(&pl_c, &cold_316, "runC-316"); }
+    }
+
+    let mut edited = doc.clone();
+    edited.insert_str(0, "XYZ");
+    let edit_spec = editor_input(&edited, style);
+    let _ = take_counts();
+    pl_c = unwrap_pl(ts_c.layout_text_owned(&edit_spec, true, 1.0, Some(316.0), Alignment::Start, Some(TextLayout::Paragraphs(pl_c))));
+    assert_eq!(layout::take_rebreak_run_rescans(), 0, "post-drag edit");
+    {
+        let wc = wc_of(&pl_c);
+        assert_eq!(snap_wcs.last().unwrap().borrow().shared_chunk_count(&wc.borrow()), 768);
+        assert!(wc.borrow().shift_count() >= 1);
+        snaps.push(capture(&pl_c));
+        snap_wcs.push(wc);
+    }
+    let _ = take_counts();
+    pl_c = unwrap_pl(ts_c.layout_text_owned(&edit_spec, true, 1.0, Some(315.5), Alignment::Start, Some(TextLayout::Paragraphs(pl_c))));
+    let (rescans, rehashes, hits, misses, _) = take_counts();
+    assert_eq!((rescans, rehashes, hits + misses), (0, 0, deferred), "post-drag 315.5");
+    {
+        let wc = wc_of(&pl_c);
+        assert!(wc.borrow().gauge_bytes() == wc.borrow().heap_bytes() && wc.borrow().heap_bytes() <= cap);
+        snap_wcs.push(wc);
+    }
+    let cold_315 = unwrap_pl(cold_ts.layout_text(&edit_spec, true, 1.0, Some(315.5), Alignment::Start, None));
+    assert_layout_bits_eq(&pl_c, &cold_315, "post-drag-315.5");
+
+    let final_dedup = FixedWrapCache::dedup_gauge_bytes(&snap_wcs.iter().collect::<Vec<_>>());
+    assert_eq!(ts_c.paragraphs.wrap_cache_heap_bytes(), final_dedup);
+    assert_eq!(snap_wcs[0].borrow().lineage_live_bytes(), Some(final_dedup));
+    let lineage_weak = snap_wcs[0].borrow().lineage_weak().expect("chunked lineage");
+    // Evicting snap 0 while held externally excludes its exclusive bytes from cache accounting only.
+    let key0 = ts_c.paragraphs.iter().find_map(|(&k, e)| Rc::ptr_eq(&e.value, &snaps[0].0).then_some(k)).expect("snap0 key");
+    drop(ts_c.paragraphs.remove(&key0).expect("evict snap0"));
+    let cached_dedup = FixedWrapCache::dedup_gauge_bytes(&snap_wcs[1..].iter().collect::<Vec<_>>());
+    assert!(cached_dedup < final_dedup && ts_c.paragraphs.wrap_cache_heap_bytes() == cached_dedup);
+    assert_eq!(snap_wcs[0].borrow().lineage_live_bytes(), Some(final_dedup));
+
+    for (idx, (pl, ptr, bytes, run_cnt, rows)) in snaps.iter().enumerate() {
+        let wc = wc_of(pl);
+        assert_eq!(Rc::as_ptr(&wc), *ptr, "snap {idx} ptr changed");
+        let c = wc.borrow();
+        assert_eq!((c.heap_bytes(), c.gauge_bytes(), c.run_count()), (*bytes, *bytes, *run_cnt), "snap {idx} meta");
+        assert_eq!(c.full_row_snapshot(), *rows, "snap {idx} rows changed");
+    }
+    let drained0 = drain_clone(&snaps[0].0);
+    assert_layout_bits_eq(&drained0, &drained0_ref, "snap0-drain");
+
+    let g_before = CACHES_GAUGE.get();
+    drop(snap_wcs); drop(snaps); drop(pl_c);
+    ts_c.last_paragraphs = None;
+    let keys: Vec<u64> = ts_c.paragraphs.iter().map(|(&k, _)| k).collect();
+    for k in keys { assert!(ts_c.paragraphs.remove(&k).is_some()); }
+    let g_after = CACHES_GAUGE.get();
+    ts_c.paragraphs.clear();
+    assert_eq!(ts_c.paragraphs.wrap_cache_heap_bytes(), 0);
+    assert!(lineage_weak.upgrade().is_none(), "WrapLineage must drop after teardown");
+    if isolated && procwatch::gauges_enabled() {
+        assert_eq!(g_before - g_after, final_dedup as i64, "CACHES_GAUGE teardown delta");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !isolated && procwatch::gauges_enabled() {
+        let out = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args(["paragraphs::lazy::wrap_cache_tests::held_clone_24_run_drag_matches_sole_owner_with_zero_rescans_and_immutable_snapshots", "--exact"])
+            .env("RUNE_WRAP_GAUGE_CHILD", "1")
+            .output()
+            .expect("spawn gauge child");
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn chunk_threshold_stays_flat_on_512_replacements_and_downgrades_on_shrink() {
+    let mut ts = local_text_system();
+    let mono = TextStyle::new(13.0, 400.0).mono().lh(18.0);
+    let ascii = ts.ascii_line_with(mono, 1.0, false, &[]).expect("mono ascii");
+    let cfg = FixedWrapCfg::from_ascii(&ascii, mono.family, 1.0, Some(160.0), NonZeroU8::new(4).unwrap(), false).unwrap();
+    let stamp = WrapCacheStamp::from_cfg(100_000, 0x1234, 1, 0, cfg);
+    let m = FixedWrapMetrics { height: 18.0, widths: [16.0, 16.0], lines: 1, has_tab: false, w_lo: 16.0, w_hi: f32::INFINITY };
+    let cap = 256 * 1024usize;
+    let make = |range: std::ops::Range<usize>, w_lo: f32| {
+        let mut s = WrapStage::with_max_bytes(cap);
+        let mm = FixedWrapMetrics { w_lo, ..m };
+        for i in range { s.push_row(i * 4, 2, mm, true, false); }
+        s
+    };
+    let mut cache = FixedWrapCache::empty_with_stamp(stamp);
+    cache.merge_staged_with_cap(make(0..512, 16.0), cap);
+    assert!(!cache.is_chunked() && cache.row_count() == 512);
+    cache.merge_staged_with_cap(make(0..65, 20.0), cap);
+    assert!(!cache.is_chunked() && cache.row_count() == 512 && cache.gauge_bytes() == cache.heap_bytes());
+    cache.merge_staged_with_cap(make(512..600, 16.0), cap);
+    assert!(cache.is_chunked() && cache.row_count() == 600);
+    let rc = Rc::new(std::cell::RefCell::new(cache));
+    let shr = super::finish_layout_wrap_cache(Some(rc), Some((stamp, stamp)), Some((500 * 4, 600 * 4, 600 * 4)), WrapStage::with_max_bytes(cap)).unwrap();
+    { let c = shr.borrow(); assert!(!c.is_chunked() && c.row_count() == 500 && c.row_capacity() == 500 && c.gauge_bytes() == c.heap_bytes()); }
+    shr.borrow_mut().merge_staged_with_cap(make(500..600, 16.0), cap);
+    assert!(shr.borrow().is_chunked());
+    let mut collapse = WrapStage::with_max_bytes(cap);
+    collapse.push_row(100, 2400, m, true, false);
+    shr.borrow_mut().merge_staged_with_cap(collapse, cap);
+    assert!(!shr.borrow().is_chunked() && shr.borrow().row_count() == 26 && shr.borrow().gauge_bytes() == shr.borrow().heap_bytes());
+    shr.borrow_mut().merge_staged_with_cap(make(0..600, 16.0), cap);
+    assert!(shr.borrow().is_chunked());
+    shr.borrow_mut().enforce_cap_for_test(4096);
+    assert!(!shr.borrow().is_chunked() && shr.borrow().heap_bytes() <= 4096 && shr.borrow().gauge_bytes() == shr.borrow().heap_bytes());
 }

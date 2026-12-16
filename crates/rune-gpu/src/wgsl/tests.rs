@@ -658,10 +658,10 @@ fn rejects_invalid_bodies_immutability_capabilities_depth_and_layout_overflow() 
 }
 
 fn verbatim_element_shader_prelude() -> &'static str {
-    let src = include_str!("../../../rune-render/src/element_shader/abi.rs");
+    let src = include_str!("../../../rune-paint/src/shader_spec.rs");
     let rest = src
         .split_once("pub const ELEMENT_SHADER_PRELUDE_WGSL: &str = r#\"")
-        .expect("ELEMENT_SHADER_PRELUDE_WGSL marker in abi.rs")
+        .expect("ELEMENT_SHADER_PRELUDE_WGSL marker in shader_spec.rs")
         .1;
     rest.split_once("\"#").expect("unterminated ELEMENT_SHADER_PRELUDE_WGSL").0
 }

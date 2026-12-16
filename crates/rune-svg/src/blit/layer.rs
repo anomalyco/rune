@@ -3,7 +3,7 @@
 use crate::aaa::Scratch;
 use crate::geom::Transform;
 
-use crate::blit::mask::rasterize_path_mask;
+use crate::blit::mask::{clear_mask_rect, ensure_zeroed_mask, rasterize_path_mask_bounded};
 use crate::blit::pixmap::{Pixmap, scale_premul};
 use crate::compile::FilterPlan;
 use crate::compile::shapes::{concat_tf, invert_tf, map_pt, transform_rect_aabb};
@@ -141,7 +141,13 @@ pub(super) fn compute_layer_rect(
     Ok(Some([cl, ct, cr - cl, cb - ct]))
 }
 
-pub(super) fn apply_rect_clip(pm: &mut Pixmap, rect: [f32; 4], tf: Transform, scratch: &mut Scratch) {
+pub(super) fn apply_rect_clip(
+    pm: &mut Pixmap,
+    rect: [f32; 4],
+    tf: Transform,
+    scratch: &mut Scratch,
+    mask_buf: &mut Vec<u8>,
+) {
     let mut pb = PathBuilder::new();
     pb.move_to(rect[0], rect[1]);
     pb.line_to(rect[2], rect[1]);
@@ -154,9 +160,22 @@ pub(super) fn apply_rect_clip(pm: &mut Pixmap, rect: [f32; 4], tf: Transform, sc
     }
     let w = pm.width() as usize;
     let h = pm.height() as usize;
-    let mut cmask = vec![0u8; w * h];
-    rasterize_path_mask(&p, crate::aaa::Rule::NonZero, w, h, false, scratch, &mut cmask);
-    pm.apply_alpha_mask(&cmask);
+    let total = w * h;
+    ensure_zeroed_mask(mask_buf, total);
+    let Some(dirty) = rasterize_path_mask_bounded(
+        &p,
+        crate::aaa::Rule::NonZero,
+        w,
+        h,
+        false,
+        scratch,
+        &mut mask_buf[..total],
+    ) else {
+        pm.clear();
+        return;
+    };
+    pm.apply_alpha_mask(&mask_buf[..total]);
+    clear_mask_rect(&mut mask_buf[..total], w, dirty);
 }
 
 #[allow(clippy::too_many_arguments)]

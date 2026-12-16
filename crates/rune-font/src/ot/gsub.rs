@@ -282,6 +282,7 @@ fn apply_single(sub: &[u8], glyphs: &mut [GlyphInfo], pos: usize) -> Option<usiz
         _ => return None,
     };
     glyphs[pos].gid = replacement;
+    glyphs[pos].substituted = true;
     Some(pos + 1)
 }
 
@@ -334,8 +335,11 @@ fn apply_multiple(
     }
     for i in 0..count {
         if let Some(raw) = u16_at(gids_bytes, i * 2) {
-            glyphs[pos + i].gid = GlyphId(raw);
-            glyphs[pos + i].cluster = template.cluster;
+            let slot = &mut glyphs[pos + i];
+            (slot.gid, slot.cluster, slot.substituted) = (GlyphId(raw), template.cluster, true);
+            if extra > 0 && template.lig_id == 0 {
+                slot.lig_comp = i.min(u8::MAX as usize) as u8;
+            }
         }
     }
     Ok(Some(pos + count))
@@ -363,6 +367,7 @@ fn apply_alternate(
         return None;
     }
     glyphs[pos].gid = GlyphId(u16_at(alt_set, 2 + pick * 2)?);
+    glyphs[pos].substituted = true;
     Some(pos + 1)
 }
 
@@ -477,6 +482,7 @@ fn apply_ligature(
         glyphs[pos].lig_id = lig_id;
         glyphs[pos].lig_comp = 0;
         glyphs[pos].lig_num_comps = total_comps.min(u8::MAX as usize) as u8;
+        glyphs[pos].substituted = true;
 
         if let Some(edits) = edits {
             edits
@@ -539,6 +545,7 @@ fn apply_reverse_chain(
         None,
     )?;
     glyphs[pos].gid = replacement;
+    glyphs[pos].substituted = true;
     Some(pos)
 }
 

@@ -1,9 +1,8 @@
 //! Which errors on a layer surface's Wayland connection mean the display is gone, and the
 //! words a dead connection is reported with.
 
-use rune_core::linux_wayland::backend::{Backend, WaylandError};
+use rune_core::linux_wayland::backend::WaylandError;
 use rune_core::linux_wayland::DispatchError;
-use winit::raw_window_handle::RawDisplayHandle;
 
 use super::connection;
 
@@ -42,16 +41,4 @@ pub(crate) fn classify_turn_error(
         return (Some(wayland_error_kind(&err)), format_wayland_error(&err));
     }
     (None, None)
-}
-
-/// Returns the fatal protocol or socket error on a Wayland display connection, if it has died.
-#[allow(unsafe_code)]
-pub(crate) fn display_error(display: RawDisplayHandle) -> Option<String> {
-    let RawDisplayHandle::Wayland(display) = display else { return None };
-    // SAFETY: winit owns this `wl_display` while `ActiveEventLoop` is alive; a foreign backend
-    // creates only a temporary empty event queue and never closes the display.
-    let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
-    if let Err(err) = backend.dispatch_inner_queue() { return format_wayland_error(&err); }
-    if let Err(err) = backend.flush() { return format_wayland_error(&err); }
-    backend.last_error().and_then(|err| format_wayland_error(&err))
 }

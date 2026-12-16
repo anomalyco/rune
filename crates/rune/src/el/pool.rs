@@ -454,8 +454,8 @@ fn bump_stat(key: &'static std::thread::LocalKey<Cell<u64>>) {
 #[cold]
 #[inline(never)]
 fn register_rest_hooks_cold() {
-    crate::register_thread_rest_hook(clear_pool);
-    crate::register_thread_trim_hook(trim_pool);
+    rune_core::rest_hooks::register_thread_rest_hook(clear_pool);
+    rune_core::rest_hooks::register_thread_trim_hook(trim_pool);
 }
 
 #[inline]

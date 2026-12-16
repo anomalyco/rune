@@ -6,12 +6,12 @@ mod companion;
 mod overscan;
 mod residency;
 pub(in crate::runtime) use companion::CompanionStore;
-use companion::{run_thread_rest_hooks, run_thread_trim_hooks};
 pub use companion::{
-    is_live_commit, register_thread_rest_hook, register_thread_trim_hook,
-    runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
+    is_live_commit, runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
 };
-pub(crate) use overscan::hash_usable_cap;
+pub(crate) use rune_core::rest_hooks::hash_usable_cap;
+use rune_core::rest_hooks::{run_thread_rest_hooks, run_thread_trim_hooks};
+pub use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 
 pub(in crate::runtime) fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
     let cap = (v.len().saturating_mul(2)).max(floor);

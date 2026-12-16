@@ -1,12 +1,48 @@
 use std::time::Duration;
 
-use super::{SYNC_TIMEOUT, SyncOutcome};
+use super::{HookTable, SYNC_TIMEOUT, SyncOutcome};
 
 #[test]
 fn teardown_sync_timeout_is_bounded() {
     assert!(SYNC_TIMEOUT >= Duration::from_millis(50));
     assert!(SYNC_TIMEOUT <= Duration::from_secs(1));
     assert_ne!(SyncOutcome::Answered, SyncOutcome::TimedOut);
+}
+
+#[test]
+fn hook_table_runs_in_slot_order_is_idempotent_and_skips_unregistered_slots() {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LOG: RefCell<Vec<(&'static str, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+    fn first(v: usize) { LOG.with(|l| l.borrow_mut().push(("first", v))); }
+    fn first_dup(v: usize) { LOG.with(|l| l.borrow_mut().push(("first_dup", v))); }
+    fn third(v: usize) { LOG.with(|l| l.borrow_mut().push(("third", v))); }
+
+    let table: HookTable<fn(usize), 4> = HookTable::new();
+    table.for_each(|hook| hook(1));
+    table.call_one(2, |hook| hook(2));
+    table.call_one(99, |hook| hook(99));
+    LOG.with(|l| assert!(l.borrow().is_empty()));
+
+    table.register(2, third);
+    table.register(0, first);
+    table.register(0, first_dup);
+    table.register(99, first_dup);
+
+    table.call_one(1, |hook| hook(7));
+    table.call_one(2, |hook| hook(8));
+    table.for_each(|hook| hook(9));
+    table.for_each(|hook| hook(10));
+
+    LOG.with(|l| {
+        assert_eq!(
+            *l.borrow(),
+            vec![("third", 8), ("first", 9), ("third", 9), ("first", 10), ("third", 10)],
+        );
+        l.borrow_mut().clear();
+    });
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -572,6 +608,46 @@ mod wire_tests {
     #[test]
     fn mark_display_dead_skips_protocol_destroys_for_all_foreign_holders() -> std::io::Result<()> {
         run_all_foreign_holders_teardown(false)
+    }
+
+    #[test]
+    fn ready_display_tracks_live_generation_thread_locally_and_clears_on_dead_or_shutdown() {
+        use super::super::{
+            mark_display_dead, mark_display_live, mark_display_ready, ready_display,
+            shutdown_globals,
+        };
+
+        const PTR: usize = 0xdead_0099;
+        assert_eq!(ready_display(), None);
+        mark_display_ready(0);
+        mark_display_ready(PTR);
+        assert_eq!(ready_display(), None, "unmarked display must not become ready");
+
+        let _gen1 = mark_display_live(PTR);
+        mark_display_ready(PTR);
+        assert_eq!(ready_display(), Some(PTR));
+        // Thread-local: other threads never observe the UI thread's `wl_display*`.
+        assert_eq!(thread::spawn(ready_display).join().unwrap(), None);
+
+        // New generation at the same address retires the prior ready token immediately.
+        let _gen2 = mark_display_live(PTR);
+        assert_eq!(ready_display(), None);
+        mark_display_ready(PTR);
+        assert_eq!(ready_display(), Some(PTR));
+
+        // Cross-thread `mark_display_dead` invalidates the token without waiting for UI-thread clear.
+        thread::spawn(move || mark_display_dead(PTR)).join().unwrap();
+        assert_eq!(ready_display(), None);
+        mark_display_ready(PTR);
+        assert_eq!(ready_display(), None, "dead display must not become ready");
+
+        // `shutdown_globals` clears the calling thread's ready display entry.
+        let _gen3 = mark_display_live(PTR);
+        mark_display_ready(PTR);
+        assert_eq!(ready_display(), Some(PTR));
+        shutdown_globals();
+        assert_eq!(ready_display(), None);
+        mark_display_dead(PTR);
     }
 
     #[test]

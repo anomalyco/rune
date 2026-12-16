@@ -106,12 +106,19 @@ impl Analysis {
     }
 }
 
+/// Maximum element capacity retained in reusable per-call scratch buffers (`dict_scratch`,
+/// `no_wrap_scratch`) after a call returns, bounding post-spike retention while keeping
+/// steady-state calls allocation-free.
+const MAX_RETAINED_SCRATCH_ELEMS: usize = 4_096;
+
 /// Reusable single-pass text analyzer.
 pub struct Analyzer {
     bidi: BidiResolver,
     line_bounds: Vec<usize>,
     dict_bounds: Vec<usize>,
+    dict_scratch: Vec<usize>,
     dict_runs: Vec<(usize, usize, bool)>,
+    no_wrap_scratch: Vec<(usize, usize)>,
     analyze_calls: usize,
     analyzed_bytes: usize,
     edit_headroom_enabled: bool,
@@ -123,7 +130,9 @@ impl Default for Analyzer {
             bidi: BidiResolver::default(),
             line_bounds: Vec::new(),
             dict_bounds: Vec::new(),
+            dict_scratch: Vec::new(),
             dict_runs: Vec::new(),
+            no_wrap_scratch: Vec::new(),
             analyze_calls: 0,
             analyzed_bytes: 0,
             edit_headroom_enabled: true,
@@ -186,9 +195,9 @@ impl Analyzer {
         } else if !(is_plain_ascii
             && line_break.strictness != LineBreakStrictness::Anywhere
             && line_break.word_break == WordBreakMode::Normal
-            && self.try_analyze_ascii_fast(text, base_direction, mode.byte_order_ltr, no_wrap_ranges, out))
+            && self.try_analyze_ascii_fast(text, 0, base_direction, mode.byte_order_ltr, no_wrap_ranges, out))
         {
-            self.analyze_full(text, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
+            self.analyze_full(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
         }
         out.analyzed_text_len = Some(text.len());
     }
@@ -208,6 +217,7 @@ impl Analyzer {
         whole_text_is_plain_ascii: bool,
         out: &mut Analysis,
     ) {
+        let win_offset = win_byte_range.start;
         let win_text = &new_text[win_byte_range];
         self.analyze_calls = self.analyze_calls.saturating_add(1);
         self.analyzed_bytes = self.analyzed_bytes.saturating_add(win_text.len());
@@ -229,6 +239,7 @@ impl Analyzer {
             && line_break.word_break == WordBreakMode::Normal
             && self.try_analyze_ascii_fast(
                 win_text,
+                win_offset,
                 base_direction,
                 mode.byte_order_ltr,
                 no_wrap_ranges,
@@ -237,6 +248,7 @@ impl Analyzer {
         {
             self.analyze_full(
                 win_text,
+                win_offset,
                 base_direction,
                 mode.byte_order_ltr,
                 line_break,
@@ -275,6 +287,7 @@ impl Analyzer {
     fn try_analyze_ascii_fast(
         &mut self,
         text: &str,
+        win_offset: usize,
         base_dir: BaseDirection,
         byte_order_ltr: bool,
         no_wrap_ranges: &[(usize, usize)],
@@ -318,7 +331,7 @@ impl Analyzer {
             prev_cr = b == b'\r';
             prev_mand = cur_mand;
         }
-        apply_no_wrap_ranges(text, no_wrap_ranges, &mut out.info);
+        self.apply_no_wrap_ranges(text, win_offset, true, no_wrap_ranges, &mut out.info);
         if !byte_order_ltr && base_dir == BaseDirection::Rtl {
             self.resolve_bidi(text, base_dir, byte_order_ltr, false, out);
         }
@@ -328,6 +341,7 @@ impl Analyzer {
     fn analyze_full(
         &mut self,
         text: &str,
+        win_offset: usize,
         base_dir: BaseDirection,
         byte_order_ltr: bool,
         line_break: LineBreakConfig,
@@ -336,6 +350,7 @@ impl Analyzer {
     ) {
         self.analyze_full_with(
             text,
+            win_offset,
             base_dir,
             byte_order_ltr,
             line_break,
@@ -348,6 +363,7 @@ impl Analyzer {
     fn analyze_full_with(
         &mut self,
         text: &str,
+        win_offset: usize,
         base_dir: BaseDirection,
         byte_order_ltr: bool,
         line_break: LineBreakConfig,
@@ -365,9 +381,19 @@ impl Analyzer {
         }
         self.collect_dictionary_runs(text, segment_dict);
         let before_dict = self.line_bounds.len();
+        // `dict_runs` are disjoint ascending intervals and each run's `dict_bounds` entries lie
+        // strictly inside `(start, end)`, so a single monotonic cursor covers all SA runs in O(R + B).
+        let mut db_idx = 0_usize;
         for &(start, end, is_sa) in &self.dict_runs {
-            if is_sa {
-                self.line_bounds.extend(self.dict_bounds.iter().copied().filter(|&b| b > start && b < end));
+            if !is_sa {
+                continue;
+            }
+            while db_idx < self.dict_bounds.len() && self.dict_bounds[db_idx] <= start {
+                db_idx += 1;
+            }
+            while db_idx < self.dict_bounds.len() && self.dict_bounds[db_idx] < end {
+                self.line_bounds.push(self.dict_bounds[db_idx]);
+                db_idx += 1;
             }
         }
         if self.line_bounds.len() > before_dict {
@@ -405,8 +431,75 @@ impl Analyzer {
             p_ch = Some(ch);
             prev_mand = cur_mand;
         }
-        apply_no_wrap_ranges(text, no_wrap_ranges, &mut out.info);
+        self.apply_no_wrap_ranges(text, win_offset, text.is_ascii(), no_wrap_ranges, &mut out.info);
         self.resolve_bidi(text, base_dir, byte_order_ltr, needs_bidi, out);
+    }
+
+    fn apply_no_wrap_ranges(
+        &mut self,
+        text: &str,
+        win_offset: usize,
+        is_ascii: bool,
+        no_wrap_ranges: &[(usize, usize)],
+        info: &mut [CharInfo],
+    ) {
+        if text.is_empty() || no_wrap_ranges.is_empty() {
+            return;
+        }
+        let win_end = win_offset.saturating_add(text.len());
+        let scratch = &mut self.no_wrap_scratch;
+        scratch.clear();
+        for &(raw_s, raw_e) in no_wrap_ranges {
+            if raw_e <= win_offset || raw_s >= win_end || raw_s >= raw_e {
+                continue;
+            }
+            let s = raw_s.saturating_sub(win_offset);
+            let e = raw_e.min(win_end) - win_offset;
+            if s + 1 < e {
+                scratch.push((s, e));
+            }
+        }
+        if scratch.is_empty() {
+            return;
+        }
+        scratch.sort_unstable();
+        // Merge only strictly overlapping intervals (`s < prev_end`) so touching ranges
+        // `(a, b)` and `(b, c)` preserve a wrap opportunity at byte `b`.
+        let mut write = 0_usize;
+        for i in 0..scratch.len() {
+            let (s, e) = scratch[i];
+            if write > 0 && s < scratch[write - 1].1 {
+                scratch[write - 1].1 = scratch[write - 1].1.max(e);
+            } else {
+                scratch[write] = (s, e);
+                write += 1;
+            }
+        }
+        scratch.truncate(write);
+
+        let ranges = scratch.as_slice();
+        if is_ascii {
+            debug_assert_eq!(info.len(), text.len());
+            for &(s, e) in ranges {
+                for ci in &mut info[(s + 1)..e] {
+                    ci.set_soft_wrap(false);
+                }
+            }
+        } else {
+            let mut r_idx = 0_usize;
+            for (ci, (byte_pos, _)) in text.char_indices().enumerate() {
+                while r_idx < ranges.len() && ranges[r_idx].1 <= byte_pos {
+                    r_idx += 1;
+                }
+                let Some(&(s, _)) = ranges.get(r_idx) else {
+                    break;
+                };
+                if s < byte_pos {
+                    info[ci].set_soft_wrap(false);
+                }
+            }
+        }
+        reset_scratch(scratch);
     }
 
     fn collect_dictionary_runs(
@@ -417,7 +510,6 @@ impl Analyzer {
         self.dict_runs.clear();
         self.dict_bounds.clear();
         let mut open: Option<(usize, &'static str, bool)> = None;
-        let mut scratch = Vec::new();
         for (at, ch) in text.char_indices() {
             let props = lookup(ch);
             let script = props.script();
@@ -428,13 +520,14 @@ impl Analyzer {
                     || matches!(ch, '\u{200C}' | '\u{200D}' | '\u{30FC}')
                     || dict_language(script).is_some_and(|(l, _)| l == lang);
                 if continues { continue; }
-                push_dict_run(text, start, at, lang, sa, &mut scratch, &mut self.dict_runs, &mut self.dict_bounds, segment_dict);
+                push_dict_run(text, start, at, lang, sa, &mut self.dict_scratch, &mut self.dict_runs, &mut self.dict_bounds, segment_dict);
             }
             open = dict_language(script).map(|(lang, sa)| (at, lang, sa));
         }
         if let Some((start, lang, sa)) = open {
-            push_dict_run(text, start, text.len(), lang, sa, &mut scratch, &mut self.dict_runs, &mut self.dict_bounds, segment_dict);
+            push_dict_run(text, start, text.len(), lang, sa, &mut self.dict_scratch, &mut self.dict_runs, &mut self.dict_bounds, segment_dict);
         }
+        reset_scratch(&mut self.dict_scratch);
     }
 
     fn resolve_bidi(&mut self, text: &str, base_dir: BaseDirection, byte_order_ltr: bool, needs_bidi: bool, out: &mut Analysis) {
@@ -477,6 +570,14 @@ impl Analyzer {
                 }
             }
         }
+    }
+}
+
+#[inline]
+fn reset_scratch<T>(buf: &mut Vec<T>) {
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED_SCRATCH_ELEMS {
+        buf.shrink_to(MAX_RETAINED_SCRATCH_ELEMS);
     }
 }
 
@@ -523,17 +624,6 @@ fn dict_word_at(runs: &[(usize, usize, bool)], bounds: &[usize], run_idx: &mut u
     if at <= run.0 { return None; }
     while bounds.get(*bound_idx).is_some_and(|&b| b < at) { *bound_idx += 1; }
     Some(bounds.get(*bound_idx) == Some(&at))
-}
-
-fn apply_no_wrap_ranges(text: &str, no_wrap_ranges: &[(usize, usize)], info: &mut [CharInfo]) {
-    if no_wrap_ranges.is_empty() { return; }
-    for (ci, (byte_pos, _)) in text.char_indices().enumerate() {
-        if info[ci].is_soft_wrap_before()
-            && no_wrap_ranges.iter().any(|&(s, e)| s < byte_pos && byte_pos < e)
-        {
-            info[ci].set_soft_wrap(false);
-        }
-    }
 }
 
 #[inline]
@@ -687,6 +777,7 @@ mod tests {
         out.clear();
         analyzer.analyze_full_with(
             sample,
+            0,
             BaseDirection::Ltr,
             false,
             LineBreakConfig::default(),
@@ -704,6 +795,7 @@ mod tests {
             out.clear();
             analyzer.analyze_full_with(
                 single,
+                0,
                 BaseDirection::Ltr,
                 false,
                 LineBreakConfig::default(),
@@ -727,6 +819,7 @@ mod tests {
         out.clear();
         analyzer.analyze_full_with(
             mixed,
+            0,
             BaseDirection::Ltr,
             false,
             LineBreakConfig::default(),
@@ -745,6 +838,7 @@ mod tests {
         out.clear();
         analyzer.analyze_full_with(
             sample,
+            0,
             BaseDirection::Ltr,
             false,
             LineBreakConfig::default(),
@@ -766,5 +860,395 @@ mod tests {
             );
             assert_eq!(words_of(sample, &out.info), vec!["xx", " ", "日本語", " ", "yy"]);
         }
+    }
+
+    fn soft_wrap_bytes(text: &str, info: &[CharInfo]) -> Vec<usize> {
+        text.char_indices()
+            .zip(info)
+            .filter_map(|((at, _), ci)| ci.is_soft_wrap_before().then_some(at))
+            .collect()
+    }
+
+    fn word_boundary_bytes(text: &str, info: &[CharInfo]) -> Vec<usize> {
+        text.char_indices()
+            .zip(info)
+            .filter_map(|((at, _), ci)| ci.is_word_boundary().then_some(at))
+            .collect()
+    }
+
+    fn naive_apply_no_wrap(
+        text: &str,
+        win_offset: usize,
+        no_wrap_ranges: &[(usize, usize)],
+        info: &mut [CharInfo],
+    ) {
+        for (ci, (byte_pos, _)) in text.char_indices().enumerate() {
+            if byte_pos == 0 {
+                continue;
+            }
+            let global = win_offset.saturating_add(byte_pos);
+            if no_wrap_ranges.iter().any(|&(s, e)| s < global && global < e) {
+                info[ci].set_soft_wrap(false);
+            }
+        }
+    }
+
+    #[test]
+    fn no_wrap_ranges_unsorted_overlapping_touching_and_oob_match_naive_oracle() {
+        let mut analyzer = Analyzer::new();
+        let mut oracle = Analysis::default();
+        let mut actual = Analysis::default();
+        let default_cfg = LineBreakConfig::default();
+        let anywhere_cfg = LineBreakConfig {
+            strictness: LineBreakStrictness::Anywhere,
+            ..LineBreakConfig::default()
+        };
+
+        let ascii = "aa bb cc dd ee ff gg";
+        let ascii_cases: &[&[(usize, usize)]] = &[
+            &[],
+            &[(5, 5), (9, 2), (3, 4), (0, 1)],
+            &[(15, 20), (0, 4), (6, 10)],
+            &[(2, 7), (5, 10)],
+            &[(1, 13), (4, 8), (1, 13)],
+            &[(0, 6), (6, 12)],
+            &[(6, 12), (0, 6)],
+            &[(0, 7), (6, 12)],
+            &[(100, 200), (14, usize::MAX), (usize::MAX, usize::MAX), (usize::MAX - 1, usize::MAX)],
+            &[(18, 25), (3, 3), (8, 4), (11, 15), (5, 9), (9, 12), (0, 2)],
+        ];
+        for cfg in [default_cfg, anywhere_cfg] {
+            for &ranges in ascii_cases {
+                analyzer.analyze(ascii, BaseDirection::Ltr, AnalysisMode::default(), cfg, &[], &mut oracle);
+                naive_apply_no_wrap(ascii, 0, ranges, &mut oracle.info);
+                analyzer.analyze(ascii, BaseDirection::Ltr, AnalysisMode::default(), cfg, ranges, &mut actual);
+                assert_eq!(
+                    soft_wrap_bytes(ascii, &actual.info),
+                    soft_wrap_bytes(ascii, &oracle.info),
+                    "ascii mismatch for cfg={cfg:?}, ranges={ranges:?}",
+                );
+            }
+        }
+
+        // Touching ranges keep the shared boundary `6` wrappable; strictly overlapping ranges do not.
+        analyzer.analyze("aa bb cc dd", BaseDirection::Ltr, AnalysisMode::default(), default_cfg, &[(0, 6), (6, 11)], &mut actual);
+        assert_eq!(soft_wrap_bytes("aa bb cc dd", &actual.info), [6]);
+        analyzer.analyze("aa bb cc dd", BaseDirection::Ltr, AnalysisMode::default(), default_cfg, &[(0, 7), (6, 11)], &mut actual);
+        assert!(soft_wrap_bytes("aa bb cc dd", &actual.info).is_empty());
+
+        // Empty `no_wrap_ranges` after a non-empty call must not leak stale scratch entries.
+        analyzer.analyze("aa bb cc dd", BaseDirection::Ltr, AnalysisMode::default(), default_cfg, &[], &mut actual);
+        assert_eq!(soft_wrap_bytes("aa bb cc dd", &actual.info), [3, 6, 9]);
+
+        // Multi-byte UTF-8 including mid-codepoint, touching, nested, inverted, and OOB ranges.
+        let uni = "a é b ü c d";
+        let uni_cases: &[&[(usize, usize)]] = &[
+            &[],
+            &[(3, 8)],
+            &[(2, 4), (3, 4)],
+            &[(0, 5), (5, 13)],
+            &[(5, 13), (0, 5)],
+            &[(0, 6), (5, 13)],
+            &[(10, 2), (9, 9), (7, 11), (1, 8), (11, usize::MAX)],
+            &[(50, 80), (usize::MAX - 2, usize::MAX)],
+        ];
+        for cfg in [default_cfg, anywhere_cfg] {
+            for &ranges in uni_cases {
+                analyzer.analyze(uni, BaseDirection::Ltr, AnalysisMode::default(), cfg, &[], &mut oracle);
+                naive_apply_no_wrap(uni, 0, ranges, &mut oracle.info);
+                analyzer.analyze(uni, BaseDirection::Ltr, AnalysisMode::default(), cfg, ranges, &mut actual);
+                assert_eq!(
+                    soft_wrap_bytes(uni, &actual.info),
+                    soft_wrap_bytes(uni, &oracle.info),
+                    "unicode mismatch for cfg={cfg:?}, ranges={ranges:?}",
+                );
+            }
+        }
+        analyzer.analyze(uni, BaseDirection::Ltr, AnalysisMode::default(), default_cfg, &[(0, 5), (5, 13)], &mut actual);
+        assert_eq!(soft_wrap_bytes(uni, &actual.info), [5]);
+    }
+
+    #[test]
+    fn analyze_window_projects_global_no_wrap_ranges_across_left_interior_and_right_seams() {
+        let mut analyzer = Analyzer::new();
+        let mut full_out = Analysis::default();
+        let mut win_out = Analysis::default();
+        let default_cfg = LineBreakConfig::default();
+        let anywhere_cfg = LineBreakConfig {
+            strictness: LineBreakStrictness::Anywhere,
+            ..LineBreakConfig::default()
+        };
+
+        let ascii = "p0 p1 a0 b0 c0 d0 e0 f0 s0 s1";
+        let win = 5..24; // " a0 b0 c0 d0 e0 f0 "
+        let ascii_cases: &[(&[(usize, usize)], &[usize])] = &[
+            (&[(0, 4)], &[6, 9, 12, 15, 18, 21]),
+            (&[(0, 5)], &[6, 9, 12, 15, 18, 21]),
+            (&[(0, 6)], &[6, 9, 12, 15, 18, 21]),
+            (&[(0, 7)], &[9, 12, 15, 18, 21]),
+            (&[(5, 7)], &[9, 12, 15, 18, 21]),
+            (&[(2, 10)], &[12, 15, 18, 21]),
+            (&[(12, 16)], &[6, 9, 12, 18, 21]),
+            (&[(11, 15), (15, 19)], &[6, 9, 15, 21]),
+            (&[(20, 29)], &[6, 9, 12, 15, 18]),
+            (&[(21, 29)], &[6, 9, 12, 15, 18, 21]),
+            (&[(24, 29)], &[6, 9, 12, 15, 18, 21]),
+            (&[(0, 29)], &[]),
+            (&[(0, usize::MAX)], &[]),
+            (&[(20, 29), (0, 7), (11, 15), (15, 19), (25, 28), (1, 3)], &[9, 15]),
+        ];
+        for &(ranges, expected) in ascii_cases {
+            analyzer.analyze(ascii, BaseDirection::Ltr, AnalysisMode::default(), default_cfg, ranges, &mut full_out);
+            analyzer.analyze_window(ascii, win.clone(), BaseDirection::Ltr, AnalysisMode::default(), default_cfg, ranges, true, &mut win_out);
+            assert!(!win_out.info[0].is_soft_wrap_before());
+            let got: Vec<usize> = soft_wrap_bytes(&ascii[win.clone()], &win_out.info)
+                .into_iter()
+                .map(|b| b + win.start)
+                .collect();
+            let full_slice: Vec<usize> = soft_wrap_bytes(ascii, &full_out.info)
+                .into_iter()
+                .filter(|&b| b > win.start && b < win.end)
+                .collect();
+            assert_eq!(got, expected, "ascii window mismatch for ranges={ranges:?}");
+            assert_eq!(got, full_slice, "ascii full/window mismatch for ranges={ranges:?}");
+        }
+
+        // Byte-exact seam checks under `Anywhere` (`analyze_full` with `is_ascii == true`).
+        analyzer.analyze_window(ascii, win.clone(), BaseDirection::Ltr, AnalysisMode::default(), anywhere_cfg, &[(0, 6), (23, 29)], true, &mut win_out);
+        assert!(!win_out.info[0].is_soft_wrap_before());
+        assert!(win_out.info[1].is_soft_wrap_before());
+        assert!(win_out.info[win.len() - 1].is_soft_wrap_before());
+
+        analyzer.analyze_window(ascii, win.clone(), BaseDirection::Ltr, AnalysisMode::default(), anywhere_cfg, &[(0, 7), (22, 29)], true, &mut win_out);
+        assert!(!win_out.info[0].is_soft_wrap_before());
+        assert!(!win_out.info[1].is_soft_wrap_before());
+        assert!(win_out.info[2].is_soft_wrap_before());
+        assert!(win_out.info[win.len() - 2].is_soft_wrap_before());
+        assert!(!win_out.info[win.len() - 1].is_soft_wrap_before());
+
+        // Multi-byte UTF-8 window (`is_ascii == false`) crossing left, interior, and right seams.
+        let uni = "é0 aé b0 cé d0 ü0";
+        let uni_win = 3..18; // " aé b0 cé d0 "
+        let uni_cases: &[(&[(usize, usize)], &[usize])] = &[
+            (&[(0, 4)], &[4, 8, 11, 15]),
+            (&[(1, 5)], &[8, 11, 15]),
+            (&[(6, 12)], &[4, 15]),
+            (&[(6, 11), (11, 16)], &[4, 11]),
+            (&[(14, 21)], &[4, 8, 11]),
+            (&[(15, 21)], &[4, 8, 11, 15]),
+            (&[(17, 21)], &[4, 8, 11, 15]),
+        ];
+        for &(ranges, expected) in uni_cases {
+            analyzer.analyze(uni, BaseDirection::Ltr, AnalysisMode::default(), default_cfg, ranges, &mut full_out);
+            analyzer.analyze_window(uni, uni_win.clone(), BaseDirection::Ltr, AnalysisMode::default(), default_cfg, ranges, false, &mut win_out);
+            assert!(!win_out.info[0].is_soft_wrap_before());
+            let got: Vec<usize> = soft_wrap_bytes(&uni[uni_win.clone()], &win_out.info)
+                .into_iter()
+                .map(|b| b + uni_win.start)
+                .collect();
+            let full_slice: Vec<usize> = soft_wrap_bytes(uni, &full_out.info)
+                .into_iter()
+                .filter(|&b| b > uni_win.start && b < uni_win.end)
+                .collect();
+            assert_eq!(got, expected, "unicode window mismatch for ranges={ranges:?}");
+            assert_eq!(got, full_slice, "unicode full/window mismatch for ranges={ranges:?}");
+        }
+    }
+
+    #[test]
+    fn large_no_wrap_ranges_and_multi_phrase_sa_dictionary_runs_scale_linearly() {
+        const PAIRS: usize = 8_000;
+        let mut ascii = String::with_capacity(PAIRS * 4);
+        let mut ranges = Vec::with_capacity(PAIRS + PAIRS / 4);
+        let mut expected_ascii = Vec::with_capacity(PAIRS - 1);
+        for i in 0..PAIRS {
+            let base = ascii.len();
+            ascii.push_str("a b ");
+            if i > 0 {
+                expected_ascii.push(base);
+            }
+            ranges.push((base, base + 4));
+            if i % 4 == 0 {
+                ranges.push((base + 1, base + 3));
+            }
+        }
+        ranges.reverse();
+
+        let mut analyzer = Analyzer::new();
+        let mut out = Analysis::default();
+        analyzer.analyze(&ascii, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &ranges, &mut out);
+        assert_eq!(soft_wrap_bytes(&ascii, &out.info), expected_ascii);
+        assert!(analyzer.no_wrap_scratch.is_empty());
+        assert!(analyzer.no_wrap_scratch.capacity() <= MAX_RETAINED_SCRATCH_ELEMS);
+
+        // Steady-state calls within `MAX_RETAINED_SCRATCH_ELEMS` reuse `no_wrap_scratch` in place.
+        let warm_ranges = &ranges[..4_000];
+        analyzer.analyze(&ascii, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), warm_ranges, &mut out);
+        let nw_cap = analyzer.no_wrap_scratch.capacity();
+        let nw_ptr = analyzer.no_wrap_scratch.as_ptr();
+        assert!(nw_cap >= warm_ranges.len() && nw_cap <= MAX_RETAINED_SCRATCH_ELEMS);
+        analyzer.analyze(&ascii, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), warm_ranges, &mut out);
+        assert_eq!(analyzer.no_wrap_scratch.capacity(), nw_cap);
+        assert_eq!(analyzer.no_wrap_scratch.as_ptr(), nw_ptr);
+        assert!(analyzer.no_wrap_scratch.is_empty());
+
+        // Large multi-byte Unicode input exercising the single-pass `r_idx` cursor.
+        const UNI_PAIRS: usize = 4_000;
+        let mut uni = String::with_capacity(UNI_PAIRS * 5);
+        let mut uni_ranges = Vec::with_capacity(UNI_PAIRS);
+        let mut expected_uni = Vec::with_capacity(UNI_PAIRS - 1);
+        for i in 0..UNI_PAIRS {
+            let base = uni.len();
+            uni.push_str("é b ");
+            if i > 0 {
+                expected_uni.push(base);
+            }
+            uni_ranges.push((base, base + 5));
+        }
+        uni_ranges.reverse();
+        analyzer.analyze(&uni, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &uni_ranges, &mut out);
+        assert_eq!(soft_wrap_bytes(&uni, &out.info), expected_uni);
+
+        // Multi-phrase SA + non-SA dictionary runs with interleaved empty and unavailable SA runs.
+        const RUNS: usize = 2_000;
+        let mut dict_text = String::new();
+        let mut expected_sa_bounds = Vec::with_capacity(RUNS);
+        let mut th_starts = Vec::with_capacity(RUNS);
+        let mut ja_starts = Vec::with_capacity(RUNS);
+        for i in 0..RUNS {
+            if i > 0 {
+                dict_text.push(' ');
+            }
+            let th_start = dict_text.len();
+            dict_text.push_str("ภาษาไทย");
+            th_starts.push(th_start);
+            expected_sa_bounds.push(th_start + 12);
+            dict_text.push(' ');
+            let ja_start = dict_text.len();
+            dict_text.push_str("日本語");
+            ja_starts.push(ja_start);
+            if i % 5 == 0 {
+                dict_text.push_str(" ไทย");
+            }
+        }
+
+        out.clear();
+        analyzer.analyze_full_with(&dict_text, 0, BaseDirection::Ltr, false, LineBreakConfig::default(), &[], &mut out, &mut |_, _, _| false);
+        let mut expected_line_bounds = analyzer.line_bounds.clone();
+        expected_line_bounds.extend_from_slice(&expected_sa_bounds);
+        expected_line_bounds.sort_unstable();
+        expected_line_bounds.dedup();
+
+        let mut calls = 0_usize;
+        let mut segment = |run: &str, lang: &str, bounds: &mut Vec<usize>| {
+            calls += 1;
+            match (lang, run) {
+                ("th", "ภาษาไทย") => {
+                    bounds.push(12);
+                    true
+                }
+                ("th", "ไทย") => calls % 2 == 0,
+                ("ja", "日本語") => {
+                    bounds.extend_from_slice(&[3, 6]);
+                    true
+                }
+                _ => false,
+            }
+        };
+
+        out.clear();
+        analyzer.analyze_full_with(&dict_text, 0, BaseDirection::Ltr, false, LineBreakConfig::default(), &[], &mut out, &mut segment);
+        assert!(analyzer.dict_runs.windows(2).all(|w| w[0].0 < w[0].1 && w[0].1 <= w[1].0));
+        assert!(analyzer.dict_bounds.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(analyzer.line_bounds, expected_line_bounds);
+
+        let sw = soft_wrap_bytes(&dict_text, &out.info);
+        let wb = word_boundary_bytes(&dict_text, &out.info);
+        for &th_start in &th_starts {
+            assert!(sw.binary_search(&(th_start + 12)).is_ok());
+            assert!(wb.binary_search(&(th_start + 12)).is_ok());
+            for delta in [3, 6, 9, 15, 18] {
+                assert!(sw.binary_search(&(th_start + delta)).is_err());
+            }
+        }
+        for &ja_start in &ja_starts {
+            assert!(wb.binary_search(&(ja_start + 3)).is_ok());
+            assert!(wb.binary_search(&(ja_start + 6)).is_ok());
+        }
+
+        let dict_cap = analyzer.dict_scratch.capacity();
+        let dict_ptr = analyzer.dict_scratch.as_ptr();
+        assert!(dict_cap >= 2);
+
+        out.clear();
+        analyzer.analyze_full_with(&dict_text, 0, BaseDirection::Ltr, false, LineBreakConfig::default(), &[], &mut out, &mut segment);
+        assert_eq!(analyzer.dict_scratch.capacity(), dict_cap);
+        assert_eq!(analyzer.dict_scratch.as_ptr(), dict_ptr);
+        assert_eq!(analyzer.line_bounds, expected_line_bounds);
+        assert_eq!(calls, 2 * (RUNS * 2 + RUNS / 5));
+
+        // Non-SA interior dictionary bounds must never leak into `line_bounds` (combining mark keeps
+        // `"日\u{3099}"` in one `"ja"` run where UAX #14 LB9 forbids breaking before `\u{3099}`).
+        let ja_mark = "日\u{3099}";
+        out.clear();
+        analyzer.analyze_full_with(ja_mark, 0, BaseDirection::Ltr, false, LineBreakConfig::default(), &[], &mut out, &mut |_, _, _| false);
+        let ja_base = analyzer.line_bounds.clone();
+        out.clear();
+        analyzer.analyze_full_with(ja_mark, 0, BaseDirection::Ltr, false, LineBreakConfig::default(), &[], &mut out, &mut |_, lang, bounds| {
+            assert_eq!(lang, "ja");
+            bounds.push(3);
+            true
+        });
+        assert_eq!(analyzer.line_bounds, ja_base);
+    }
+
+    #[test]
+    fn scratch_buffers_shrink_after_spike_above_retained_cap() {
+        const SPIKE: usize = 8_192;
+        let mut text = String::with_capacity(SPIKE * 4);
+        let mut ranges = Vec::with_capacity(SPIKE);
+        let mut expected = Vec::with_capacity(SPIKE - 1);
+        for i in 0..SPIKE {
+            let base = text.len();
+            text.push_str("a b ");
+            if i > 0 {
+                expected.push(base);
+            }
+            ranges.push((base, base + 4));
+        }
+
+        let mut analyzer = Analyzer::new();
+        let mut out = Analysis::default();
+        analyzer.analyze(&text, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &ranges, &mut out);
+        assert_eq!(soft_wrap_bytes(&text, &out.info), expected);
+        assert!(analyzer.no_wrap_scratch.is_empty());
+        assert!(analyzer.no_wrap_scratch.capacity() <= MAX_RETAINED_SCRATCH_ELEMS);
+
+        // A single dictionary run yielding `SPIKE` interior breaks also bounds `dict_scratch`.
+        let dict_run = "日".repeat(SPIKE + 1);
+        let mut observed_cap = 0_usize;
+        out.clear();
+        analyzer.analyze_full_with(
+            &dict_run,
+            0,
+            BaseDirection::Ltr,
+            false,
+            LineBreakConfig::default(),
+            &[],
+            &mut out,
+            &mut |run, lang, bounds| {
+                assert_eq!(lang, "ja");
+                assert_eq!(run.len(), (SPIKE + 1) * 3);
+                for i in 1..=SPIKE {
+                    bounds.push(i * 3);
+                }
+                observed_cap = bounds.capacity();
+                true
+            },
+        );
+        assert!(observed_cap >= SPIKE);
+        assert!(analyzer.dict_scratch.is_empty());
+        assert!(analyzer.dict_scratch.capacity() <= MAX_RETAINED_SCRATCH_ELEMS);
+        assert_eq!(analyzer.dict_bounds.len(), SPIKE);
     }
 }

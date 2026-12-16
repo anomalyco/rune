@@ -26,7 +26,7 @@ fn chain_press_closure(
     slot: &mut Option<PressFn>,
     next: impl Fn(States<'_>, &mut Tx) + 'static,
 ) -> bool {
-    rune_render::layers::register_layer_effects();
+    rune_core::render_used::mark_layer_isolation();
     match slot.take() {
         Some(prev) => {
             *slot = Some(Rc::new(move |mut s, tx| {
@@ -99,7 +99,7 @@ impl<S: 'static, F: Fn(&mut S) + 'static> sealed::Sealed<sealed::StateOnly<S>> f
 impl<S: 'static, F: Fn(&mut S) + 'static> IntoPressHandler<sealed::StateOnly<S>> for F {
     #[inline]
     fn into_tx_handler(self) -> TxHandler {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         TxHandler(Rc::new(move |s, _tx| self(downcast::<S>(s))))
     }
 }

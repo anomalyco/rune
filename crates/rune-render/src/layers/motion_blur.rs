@@ -27,7 +27,7 @@ pub use wgsl::{WGSL, source};
 pub const LAYER_MOTION_BLUR_PARAM: f32 = 6.0;
 
 /// Maximum total smear displacement magnitude in device pixels.
-pub const MAX_MOTION_BLUR_RADIUS: f32 = 128.0;
+pub use rune_paint::MAX_MOTION_BLUR_RADIUS;
 
 /// Smears shorter than a quarter device pixel are treated as stationary and skip layer isolation.
 pub const MIN_MOTION_BLUR_PX: f32 = 0.25;

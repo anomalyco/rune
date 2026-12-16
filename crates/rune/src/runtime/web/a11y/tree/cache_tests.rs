@@ -24,7 +24,9 @@ impl MirrorModel {
         let mut fresh = PatchState::default();
         let mut model = Self { dir: Some(dir.to_owned()), ..Self::default() };
         if let Some(patch) = fresh.diff(items) {
-            model.apply_patch(&patch);
+            let raw = serde_json::to_string(&patch).expect("serialize full patch");
+            let round: Value = serde_json::from_str(&raw).expect("parse full patch");
+            model.apply_patch(&round);
         }
         model
     }
@@ -190,7 +192,10 @@ fn typing_in_1000_row_thread_rebuilds_zero_messages_and_skips_patch_diff() {
         } else {
             assert!(patch.is_none(), "keystroke {k} emits no patch");
             assert_eq!((ws.items_rebuilt, ws.unchanged, ws.items_reused), (0, true, 1_002));
-            assert!(ws.subtrees_reused >= 2 && ws.nodes_visited < 10, "unexpected walk stats: {ws:?}");
+            assert!(
+                ws.subtrees_reused >= 2 && ws.nodes_visited < 10 && ws.pose_steps < 16 && ws.geom_hashes < 16 && ws.items_cloned == 0,
+                "unexpected walk stats: {ws:?}",
+            );
             assert_eq!((ps.tier, ps.sent_compared, ps.orders_rebuilt), (1, 0, 0));
         }
     }
@@ -244,6 +249,7 @@ fn touch_and_wheel_scroll_settle_on_long_thread_rebuilds_only_scroller_and_stick
     let ps = mirror.patch.last_stats();
     assert_eq!(rt.core().commit.commits, c0);
     assert_eq!((ws.same_topology, ws.items_rebuilt, ps.tier, ps.sent_compared, ps.orders_rebuilt), (true, 1, 2, 1, 0));
+    assert!(ws.pose_steps <= 4 && ws.geom_hashes == 0 && ws.items_cloned == 0, "unexpected scroll stats: {ws:?}");
 
     // Touch pan held still before release (no fling) scrolls cleanly and rebuilds only the scroller.
     let c1 = rt.core().commit.commits;
@@ -809,24 +815,8 @@ fn duplicate_keys_bypass_tier1_and_use_full_fallback() {
     assert_eq!(patch.last_stats().tier, 0);
 
     // Even when `last_sync_unchanged()` is true, duplicate keys must bypass Tier 1.
-    let copy_items: Vec<super::CachedItem> = cache
-        .cur
-        .items
-        .iter()
-        .map(|ci| super::CachedItem {
-            item: std::rc::Rc::clone(&ci.item),
-            parent: ci.parent,
-            key: std::rc::Rc::clone(&ci.key),
-            flow: ci.flow,
-            lang: ci.lang,
-            rev: ci.rev,
-            owner: ci.owner,
-            skip_len: ci.skip_len,
-        })
-        .collect();
-    cache.prev.build_id = 2;
-    cache.prev.has_dup_keys = true;
-    cache.prev.items = copy_items;
+    cache.prev_meta = super::PrevMeta { build_id: 2, has_dup_keys: true, items_len: cache.cur.items.len() };
+    cache.prev_gaps.clear();
     cache.cur.build_id = 3;
     cache.unchanged = true;
     cache.update_has_dup_keys(true, true);
