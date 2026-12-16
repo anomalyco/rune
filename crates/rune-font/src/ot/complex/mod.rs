@@ -6,6 +6,7 @@ pub(crate) mod khmer;
 pub(crate) mod myanmar;
 pub(crate) mod thai_lao;
 pub(crate) mod tibetan;
+pub(crate) mod use_shaper;
 
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
@@ -25,12 +26,14 @@ pub use hebrew::modified_combining_class as hebrew_combining_class;
 pub use indic::{IndicCategory, IndicScript, MAX_SYLLABLE_LEN, categorize as indic_category};
 pub use thai_lao::modified_combining_class as thai_combining_class;
 pub use tibetan::modified_combining_class as tibetan_combining_class;
+pub use use_shaper::{USE_TABLE_BYTES, UseCategory, categorize as use_category};
 
 const INSERTION_SORT_LIMIT: usize = 32;
 
 /// Runs script-specific preprocessing (decomposition, syllable segmentation, masks, reordering).
 pub(crate) fn preprocess(
     shaper: ComplexShaper,
+    script: Tag,
     cmap: &Cmap<'_>,
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
@@ -55,16 +58,20 @@ pub(crate) fn preprocess(
         ComplexShaper::Khmer => khmer::preprocess(cmap, glyphs, scratch, max_len),
         ComplexShaper::Myanmar { is_v2: true } => myanmar::preprocess(glyphs, scratch),
         ComplexShaper::Tibetan => tibetan::preprocess(cmap, glyphs, scratch, max_len),
+        ComplexShaper::Use => use_shaper::preprocess(script, cmap, glyphs, scratch, max_len),
     }
 }
 
 /// Runs staged `GSUB` lookups interleaved with any script-specific reorder/syllable-clear pauses.
 pub(crate) fn run_gsub(
     shaper: ComplexShaper,
+    script: Tag,
+    cmap: &Cmap<'_>,
     gsub: Option<Gsub<'_>>,
     lookups: &[LookupEntry],
     gdef: Option<&Gdef<'_>>,
     glyphs: &mut Vec<GlyphInfo>,
+    scratch: &mut Vec<GlyphInfo>,
     next_lig_id: &mut u16,
     edits: &mut Vec<BufEdit>,
     has_rphf: bool,
@@ -112,6 +119,9 @@ pub(crate) fn run_gsub(
             clear_syllables(glyphs);
             step(myanmar::CLEAR_STAGE..=u8::MAX, glyphs)
         }
+        ComplexShaper::Use => use_shaper::run_gsub(
+            script, cmap, lookups, glyphs, scratch, has_rphf, max_len, step,
+        ),
         _ => step(0..=u8::MAX, glyphs),
     }
 }
@@ -296,6 +306,8 @@ pub enum ComplexShaper {
     Myanmar { is_v2: bool },
     /// Tibetan (`tibt`) vowel decomposition, mark ordering, and `abvs`/`blws` shaper.
     Tibetan,
+    /// Universal Shaping Engine (USE) shaper (Balinese, Javanese, Tai Tham, Grantha, etc.).
+    Use,
 }
 
 impl ComplexShaper {
@@ -389,6 +401,7 @@ impl ComplexShaper {
             tags::MYM2 => Self::Myanmar { is_v2: true },
             tags::MYMR => Self::Myanmar { is_v2: false },
             tags::TIBT => Self::Tibetan,
+            s if use_shaper::is_use_script(s) => Self::Use,
             _ => Self::Default,
         }
     }
@@ -404,6 +417,7 @@ impl ComplexShaper {
             Self::Khmer => khmer::gsub_feature_stage(tag),
             Self::Myanmar { is_v2 } => myanmar::gsub_feature_stage(tag, is_v2),
             Self::Tibetan => tibetan::gsub_feature_stage(tag),
+            Self::Use => use_shaper::gsub_feature_stage(tag, is_rtl),
         }
     }
 
@@ -418,6 +432,7 @@ impl ComplexShaper {
             Self::Khmer => khmer::gpos_feature_stage(tag),
             Self::Myanmar { is_v2 } => myanmar::gpos_feature_stage(tag, is_v2),
             Self::Tibetan => tibetan::gpos_feature_stage(tag),
+            Self::Use => use_shaper::gpos_feature_stage(tag),
         }
     }
 }

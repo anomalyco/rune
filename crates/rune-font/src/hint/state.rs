@@ -410,7 +410,6 @@ impl<'a> Vm<'a> {
     }
 
     #[inline]
-    #[inline]
     pub(crate) fn charge_instruction(&mut self) -> Result<(), HintError> {
         self.executed = self.executed.saturating_add(1);
         if self.executed > self.max_instructions {
