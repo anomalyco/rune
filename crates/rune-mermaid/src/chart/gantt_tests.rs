@@ -105,4 +105,9 @@ fn draws_finite_scene_for_infinite_narrow_and_year_9999() {
             s.labels.iter().map(|l| &l.text).collect::<Vec<_>>(),
         );
     }
+    for max_width in [f32::NAN, f32::NEG_INFINITY, 34.0, f32::MAX] {
+        let paint = DiagramStyle { max_width, ..DiagramStyle::neutral(true) }.min_scale(0.0);
+        let s = crate::scene(src, &paint, None).unwrap();
+        super::super::tests::assert_finite_scene(&s, &format!("gantt max_width={max_width}"));
+    }
 }

@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use rune::Align;
 
 use super::pie::number;
-use super::{hue, s_curve, small, solid};
-use crate::canvas::{Canvas, Scene, measure, room};
+use super::{chart_room, hue, s_curve, sanitize_fit_paint, small, solid};
+use crate::canvas::{Canvas, Scene, measure};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::{DiagramStyle, clean};
 
@@ -183,9 +183,14 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
     }
 
     // Columns spread across the room, leaving the labels of the first and last some space.
-    let raw_w = room(paint);
-    let width = if raw_w.is_finite() { raw_w.max(NODE_W + 80.0) } else { 646.0 };
-    let x_of = |c: usize| if cols == 1 { 0.0 } else { c as f32 * (width - NODE_W) / (cols - 1) as f32 };
+    let width = chart_room(paint, NODE_W + 80.0);
+    let x_of = |c: usize| {
+        if cols == 1 {
+            0.0
+        } else {
+            (c as f64 * (f64::from(width) - f64::from(NODE_W)) / (cols - 1) as f64) as f32
+        }
+    };
     let mut c = Canvas::default();
     let mut links: Vec<usize> = (0..s.links.len()).collect();
     links.sort_unstable_by(|&p, &q| y[s.links[p].1].total_cmp(&y[s.links[q].1]).then_with(|| p.cmp(&q)));
@@ -229,7 +234,7 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
             c.label_at(&m, [x + NODE_W + 6.0, mid], note, paint.text, Align::Start);
         }
     }
-    c.finish_fit(paint)
+    c.finish_fit(&sanitize_fit_paint(paint))
 }
 
 #[cfg(test)]

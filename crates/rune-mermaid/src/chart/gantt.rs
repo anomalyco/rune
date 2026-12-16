@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use rune::Align;
 
 use super::date::{self, DAY, Span, Step};
-use super::{axis_x, bold, ink, small, soft, strong};
-use crate::canvas::{Canvas, Measured, Scene, measure, measure_wrap, over_color, room, rounded_rect};
+use super::{axis_x, bold, chart_room, ink, sanitize_fit_paint, small, soft, strong};
+use crate::canvas::{Canvas, Measured, Scene, measure, measure_wrap, over_color, rounded_rect};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::{DiagramStyle, clean, clean_quoted, oklab_mix, statements};
 
@@ -279,8 +279,7 @@ const PITCH: f32 = 28.0;
 pub(crate) fn draw(g: &Gantt, paint: &DiagramStyle) -> Option<Scene> {
     let small = small(paint);
     let bold = bold(small);
-    let raw_w = room(paint);
-    let w = if raw_w.is_finite() { raw_w.max(120.0) } else { 646.0 };
+    let w = chart_room(paint, 120.0);
     // One pass splits vertical markers from bar rows, keeping each side in source order.
     let (marks, rows): (Vec<&Task>, Vec<&Task>) = g.tasks.iter().partition(|t| t.tags.vert);
     let side = (w * 0.28).floor();
@@ -370,7 +369,7 @@ pub(crate) fn draw(g: &Gantt, paint: &DiagramStyle) -> Option<Scene> {
         };
         c.label_at(&m, [at.0, mid - m.size[1] / 2.0], small, at.1, Align::Start);
     }
-    c.finish_fit(paint)
+    c.finish_fit(&sanitize_fit_paint(paint))
 }
 
 #[cfg(test)]

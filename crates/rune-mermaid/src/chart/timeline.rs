@@ -3,8 +3,8 @@
 
 use rune::Align;
 
-use super::{bold, hue, ink, section_bands, small, soft, solid, strong};
-use crate::canvas::{Canvas, Measured, Scene, arrowhead, measure_wrap, room, rounded_rect};
+use super::{bold, chart_room, hue, ink, sanitize_fit_paint, section_bands, small, soft, solid, strong};
+use crate::canvas::{Canvas, Measured, Scene, arrowhead, measure_wrap, rounded_rect};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::{DiagramStyle, clean, word};
 
@@ -81,8 +81,7 @@ fn period_hue(t: &Timeline, i: usize) -> f32 {
 
 pub(crate) fn draw(t: &Timeline, paint: &DiagramStyle) -> Option<Scene> {
     let n = t.periods.len() as f32;
-    let raw_room = room(paint);
-    let plot_room = if raw_room.is_finite() { raw_room } else { 646.0 };
+    let plot_room = chart_room(paint, 0.0);
     if t.down || n * COL + (n - 1.0) * GAP > plot_room / 0.75 {
         return draw_down(t, paint);
     }
@@ -129,7 +128,7 @@ pub(crate) fn draw(t: &Timeline, paint: &DiagramStyle) -> Option<Scene> {
     let right = x_of(t.periods.len() - 1) + COL + 14.0;
     c.stroke(vec![[-6.0, line_y], [right - 8.0, line_y]], false, 2.0, paint.line);
     c.fill(arrowhead([right, line_y], [1.0, 0.0], 10.0, 9.0), paint.line);
-    c.finish_fit(paint)
+    c.finish_fit(&sanitize_fit_paint(paint))
 }
 
 /// Periods down a line on the left, each with its events as chips flowing to its right.
@@ -140,8 +139,7 @@ fn draw_down(t: &Timeline, paint: &DiagramStyle) -> Option<Scene> {
     let tw = times.iter().map(|m| m.size[0]).fold(0.0, f32::max);
     let spine = tw + 18.0;
     let x0 = spine + 18.0;
-    let raw_room = room(paint);
-    let plot_room = if raw_room.is_finite() { raw_room } else { 646.0 };
+    let plot_room = chart_room(paint, 0.0);
     let x1 = plot_room.max(x0 + 160.0);
     let mut c = Canvas::default();
     let mut y = 0.0;

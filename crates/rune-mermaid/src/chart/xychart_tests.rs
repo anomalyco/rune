@@ -83,12 +83,14 @@ fn scales_and_draws_extreme_ranges_and_infinite_width() {
         let s = crate::scene(&src, &paint, None).unwrap();
         assert!(s.size.iter().all(|v| v.is_finite() && *v > 0.0), "horizontal={horizontal}: {:?}", s.size);
         assert!(s.labels.iter().all(|l| l.at[0].is_finite() && l.at[1].is_finite()));
-        for op in &s.ops {
-            match op {
-                crate::canvas::Op::Fill(pts, _) | crate::canvas::Op::Stroke { points: pts, .. } => {
-                    assert!(pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
-                }
-            }
+        super::super::tests::assert_finite_scene(&s, &format!("xychart horizontal={horizontal}"));
+        for max_width in [f32::NAN, f32::NEG_INFINITY, 34.0, f32::MAX] {
+            let paint = DiagramStyle { max_width, ..DiagramStyle::neutral(false) }.min_scale(0.0);
+            let s = crate::scene(&src, &paint, None).unwrap();
+            super::super::tests::assert_finite_scene(
+                &s,
+                &format!("xychart horizontal={horizontal} max_width={max_width}"),
+            );
         }
     }
 }

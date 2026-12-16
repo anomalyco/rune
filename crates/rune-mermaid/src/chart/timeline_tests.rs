@@ -61,10 +61,14 @@ fn caps_trailing_sections_and_handles_infinite_width() {
         crate::try_parse_with("timeline\n2024 : Launch\nsection S0\nsection S1", 3).err(),
         Some(crate::MermaidError::ItemLimitExceeded { diagram: "timeline".into(), limit: 3, kind: "items" }),
     );
-    let inf = DiagramStyle { max_width: f32::INFINITY, ..DiagramStyle::neutral(false) };
+    let base = DiagramStyle::neutral(false);
     for src in ["timeline\n2020 : A\n2021 : B", "timeline TD\nsection S\n2020 : A long event description"] {
-        let s = crate::scene(src, &inf, None).unwrap();
-        assert!(s.size.iter().all(|v| v.is_finite() && *v > 0.0), "{src:?}: {:?}", s.size);
-        assert!(s.labels.iter().all(|l| l.at[0].is_finite() && l.at[1].is_finite()));
+        let inf = DiagramStyle { max_width: f32::INFINITY, ..base };
+        super::super::tests::assert_finite_scene(&crate::scene(src, &inf, None).unwrap(), "timeline inf");
+        for max_width in [f32::NAN, f32::NEG_INFINITY, 34.0, f32::MAX] {
+            let paint = DiagramStyle { max_width, ..base }.min_scale(0.0);
+            let s = crate::scene(src, &paint, None).unwrap();
+            super::super::tests::assert_finite_scene(&s, &format!("timeline max_width={max_width}"));
+        }
     }
 }

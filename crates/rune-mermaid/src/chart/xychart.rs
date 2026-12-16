@@ -4,8 +4,8 @@
 use rune::Align;
 
 use super::pie::number;
-use super::{axis_x, hue, small, solid};
-use crate::canvas::{Canvas, Measured, Scene, ellipse, measure, measure_wrap, room};
+use super::{axis_x, chart_room, hue, sanitize_fit_paint, small, solid};
+use crate::canvas::{Canvas, Measured, Scene, ellipse, measure, measure_wrap};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::{DiagramStyle, clean_quoted, word};
 
@@ -204,8 +204,7 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
     let span = hi_f64 - lo_f64;
     let v01 = |v: f32| if span > 0.0 { ((f64::from(v) - lo_f64) / span).clamp(0.0, 1.0) as f32 } else { 0.0 };
     let base = v01(0.0);
-    let raw_room = room(paint);
-    let plot_room = if raw_room.is_finite() { raw_room.max(120.0) } else { 646.0 };
+    let plot_room = chart_room(paint, 120.0);
 
     // Plot bounds and where a value lands along a band, as `point(u px along the bands, v 0..1)`.
     let (x0, y0, x1, y1);
@@ -292,7 +291,7 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
             c.shape(ellipse(spot(b, v), 3.0, 3.0), color, paint.surface, 1.0);
         }
     }
-    c.finish_fit(paint)
+    c.finish_fit(&sanitize_fit_paint(paint))
 }
 
 #[cfg(test)]
