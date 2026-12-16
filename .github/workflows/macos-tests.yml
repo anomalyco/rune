@@ -70,7 +70,16 @@ jobs:
           -p rune-svg -p rune-motion -p rune-fx -p rune-knobs -p procwatch
           -p rune-perf -p rune-perf-monitor -p rune-layout -p rune-staging -p rune-light
           -p rune-justify -p rune-highlights -p rune-theme-opencode -p rune-register
+          -p rune-alloc -p rune-audio -p rune-avif-parse -p rune-base64 -p rune-brotli
+          -p rune-codecs -p rune-deflate -p rune-exr -p rune-font -p rune-fs-watch
+          -p rune-http -p rune-hunspell -p rune-jpeg -p rune-json -p rune-libm
+          -p rune-log -p rune-markdown -p rune-patch -p rune-rand -p rune-sha
+          -p rune-time -p rune-toml -p rune-unicode -p rune-url -p rune-webp
+          -p rune-zstd -p rune-unix
           --features rune-perf-monitor/ui
+      - name: Run rune-objc tests (all features)
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --profile ci --no-fail-fast -p rune-objc --all-features
 
   macos-rune-core:
     name: macOS — Shard 2 (rune-core-suite)
