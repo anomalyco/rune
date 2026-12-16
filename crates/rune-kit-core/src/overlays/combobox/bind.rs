@@ -32,6 +32,7 @@ pub(super) trait ComboboxBind {
         id: String,
         label: String,
         labels: ComboboxLabels,
+        read_only: bool,
     ) -> El;
     fn bind_popover(&self, popover: Popover) -> Popover;
     fn bind_field(
@@ -98,6 +99,7 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
         id: String,
         label: String,
         labels: ComboboxLabels,
+        read_only: bool,
     ) -> El {
         let focus_access = self.access.clone();
         let focus_id = id;
@@ -107,6 +109,12 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
             focus_access(s).sync_focused_chip(&focus_id, focused);
         })
         .chain_on_key(move |s: &mut S, ev, tx| {
+            if read_only
+                && ev.mods == rune::Mods::default()
+                && matches!(ev.key, rune::Key::Backspace | rune::Key::Delete)
+            {
+                return true;
+            }
             match handle_combobox_chip_key(
                 key_access(s),
                 &key,

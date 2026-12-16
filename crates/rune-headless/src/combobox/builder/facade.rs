@@ -41,7 +41,7 @@ impl<S: 'static> Combobox<S> {
         0 => "ErasedCombobox";
         ((impl Into<String>): label, placeholder, search_label, boundary, scope)
         ((Option<&str>): current, current_label)
-        ((bool): external_filter, disabled, modal_wheel_outside, controls, wire_trigger_role, multiple, close_on_choose, backspace_focuses_chip)
+        ((bool): external_filter, disabled, invalid, read_only, modal_wheel_outside, controls, wire_trigger_role, multiple, close_on_choose, backspace_focuses_chip)
         ((El): trigger, search_input, surface, list_container, empty_content, footer)
         (filter(predicate: impl Fn(&ComboboxOption, &str) -> bool + 'static))
         (filter_with(rank: impl Fn(&[ComboboxOption], &str) -> Vec<usize> + 'static))
