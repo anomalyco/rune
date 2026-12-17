@@ -111,7 +111,7 @@ impl RuntimeCore {
     /// non-clock shaders remain eligible.
     #[inline]
     fn has_dynamic_element_shader(&self) -> bool {
-        self.has_dynamic_or_unowned_element_shader()
+        hooks::paint::has_dynamic_or_unowned_element_shader(self)
     }
 
     /// Universal preconditions shared by zero-patch idle skips, tooltip-fade overlay redraws, and
@@ -128,16 +128,16 @@ impl RuntimeCore {
             || !self.pointer.active_tracks_empty()
             || self.pointer.captured();
         let paint_ready = if allow_slide_moved {
-            self.paint.idle_paint_state_ready_ignoring_moved()
+            hooks::paint::idle_paint_state_ready_ignoring_moved(&self.paint)
         } else {
-            self.paint.idle_paint_state_ready()
+            hooks::paint::idle_paint_state_ready(&self.paint)
         };
         self.tree.built
             && self.tree.built_matches()
             && !self.text.atlas.missed_this_frame()
             && paint_ready
             && !self.tracing()
-            && !raster_check::on()
+            && !hooks::paint::raster_check_on()
             && self.motion.rewind_can_record_unchanged(self.viewport)
             && self.motion.flights().is_empty()
             && self.motion.flying.is_empty()
@@ -148,7 +148,7 @@ impl RuntimeCore {
                 .placeholder_fading(self.t, self.reduced_motion)
             && !self.scene.store().running()
             && self.scene.exiting().is_empty()
-            && !self.text_fill_due()
+            && !self.tree.text_fill_due(&self.paint.text_rows)
             && !self.has_pull_video_surface()
             && !self.paint.fast.had_unkeepable_image
             && !self.paint.fast.image_resume_pending
@@ -224,7 +224,7 @@ impl RuntimeCore {
             && image_wake_ok
             && caret_blink_ok
             && raw_loop_wake_ok
-            && !self.has_running_painted_loop()
+            && !hooks::paint::has_running_painted_loop(self)
             && !self.paint.animated_icons()
             && !self.paint.animated_icons_shown()
             && self.paint.icon_anim_wake().is_none()
@@ -243,7 +243,7 @@ impl RuntimeCore {
             && end == self.instances.len()
             && self.idle_paint_base_eligible(false, false, true)
             && !self.motion.loops_active()
-            && !self.has_running_painted_loop()
+            && !hooks::paint::has_running_painted_loop(self)
             && !self.paint.animated_icons()
             && !self.paint.animated_icons_shown()
             && self.paint.icon_anim_wake().is_none()
@@ -286,15 +286,15 @@ impl RuntimeCore {
             return self.try_skip_quiet_loop_build(prev);
         }
         let all_images_current = if self.paint.fast.headless_geom_only {
-            self.headless_shown_pixels_current()
+            hooks::paint::headless_shown_pixels_current(self)
         } else {
             self.images.all_shown_current()
         };
         let mode = self.paint.passive_shape_mode;
         let dirty_shape = if self.paint.fast.headless_geom_only {
-            self.has_dirty_headless_shape(mode != crate::el::PassiveShapeMode::Live)
+            hooks::paint::has_dirty_headless_shape(self, mode != crate::el::PassiveShapeMode::Live)
         } else {
-            self.has_dirty_shape_for_mode()
+            hooks::paint::has_dirty_shape_for_mode(self)
         };
         let idle_quiet = self.paint.fast.frame_quiet
             && all_images_current
@@ -311,12 +311,12 @@ impl RuntimeCore {
             && mode == crate::el::PassiveShapeMode::Live
             && dirty_shape
             && self.paint.fast.frame_quiet
-            && !self.has_dirty_active_shape();
+            && !hooks::paint::has_dirty_active_shape(self);
         let active_only = !headless
             && dirty_shape
             && self.paint.fast.frame_active_shape_candidate
             && (mode == crate::el::PassiveShapeMode::Hold
-                || (mode == crate::el::PassiveShapeMode::Live && !self.has_dirty_passive_shape()));
+                || (mode == crate::el::PassiveShapeMode::Live && !hooks::paint::has_dirty_passive_shape(self)));
         let shape_only = (active_only || passive_only)
             && all_images_current
             && !self.needs_commit()
@@ -330,7 +330,7 @@ impl RuntimeCore {
             return IdleBuildSkip::Rebuild;
         }
         let cur = self.compute_idle_paint_stamp();
-        if self.has_hard_caret_slot() && cur.caret_blink_stamp != prev.caret_blink_stamp {
+        if hooks::paint::has_hard_caret_slot(self) && cur.caret_blink_stamp != prev.caret_blink_stamp {
             if headless {
                 return IdleBuildSkip::Rebuild;
             }
@@ -381,7 +381,7 @@ impl RuntimeCore {
                 self.schedule_wakes([after]);
             }
             self.paint.fast.upload_prefix.hold_build_frame = None;
-            self.paint.record_idle_skip_hits(self.tree.nodes.len());
+            hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.nodes.len());
             self.motion.set_anim_sources(0);
             self.motion.record_rewind_unchanged(
                 self.clock,
@@ -405,9 +405,10 @@ impl RuntimeCore {
             self.schedule_wakes([after]);
         }
         if !self.paint.fast.headless_geom_only {
-            self.sync_quiet_idle_upload_prefix(&[], (self.paint_count(), self.instances.len()));
+            let pre = (hooks::paint::paint_count(self), self.instances.len());
+            hooks::paint::sync_quiet_idle_upload_prefix(self, &[], pre);
         }
-        self.paint.record_idle_skip_hits(self.tree.nodes.len());
+        hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.nodes.len());
         self.motion.set_anim_sources(0);
         self.motion.record_rewind_unchanged(
             self.clock,
@@ -433,7 +434,7 @@ impl RuntimeCore {
                 self.paint.passive_shape_mode,
                 crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
             )
-            || self.has_dirty_shape_for_mode()
+            || hooks::paint::has_dirty_shape_for_mode(self)
         {
             return IdleBuildSkip::Rebuild;
         }
@@ -467,7 +468,7 @@ impl RuntimeCore {
         }
         self.paint.keep.cycles.bump_paint();
         self.paint.fast.invalidate_upload_prefix();
-        self.paint.record_idle_skip_hits(self.tree.nodes.len());
+        hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.nodes.len());
         self.motion.set_anim_sources(0);
         self.motion.record_rewind_unchanged(
             self.clock,
@@ -488,7 +489,7 @@ impl RuntimeCore {
     }
 
     fn try_skip_quiet_loop_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
-        let has_dirty_shapes = self.has_dirty_shape_for_mode();
+        let has_dirty_shapes = hooks::paint::has_dirty_shape_for_mode(self);
         if !self.paint.fast.frame_quiet
             || !self.images.all_shown_current()
             || !matches!(
@@ -496,8 +497,8 @@ impl RuntimeCore {
                 crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
             )
             || !self.idle_paint_base_eligible(true, true, false)
-            || !self.quiet_scene_and_moved_clean()
-            || !self.quiet_loop_slots_eligible()
+            || !hooks::paint::quiet_scene_and_moved_clean(self)
+            || !hooks::paint::quiet_loop_slots_eligible(self)
         {
             return IdleBuildSkip::Rebuild;
         }
@@ -515,8 +516,8 @@ impl RuntimeCore {
             return IdleBuildSkip::Rebuild;
         }
         let cur = self.compute_idle_paint_stamp();
-        let ignore_active_shapes = has_dirty_shapes && self.has_dirty_active_shape();
-        let ignore_hard_caret = self.has_hard_caret_slot();
+        let ignore_active_shapes = has_dirty_shapes && hooks::paint::has_dirty_active_shape(self);
+        let ignore_hard_caret = hooks::paint::has_hard_caret_slot(self);
         let stamp_ok = if !ignore_active_shapes && !ignore_hard_caret {
             cur == prev
         } else {
@@ -538,7 +539,7 @@ impl RuntimeCore {
             self.text.atlas.rasterized(),
             self.text.atlas.outlines.generation(),
         );
-        let Some(animating) = self.try_patch_quiet_loops(has_dirty_shapes) else {
+        let Some(animating) = hooks::paint::try_patch_quiet_loops(self, has_dirty_shapes) else {
             return IdleBuildSkip::Rebuild;
         };
         let mut next_stamp = cur;
@@ -568,14 +569,14 @@ impl RuntimeCore {
         animating: bool,
         build_anim: bool,
     ) {
-        let is_snap = self.paint.is_snapshot();
+        let is_snap = hooks::paint::is_snapshot(&self.paint);
         let dirty_active_shape = if self.paint.fast.headless_geom_only {
-            self.has_dirty_headless_shape(true)
+            hooks::paint::has_dirty_headless_shape(self, true)
         } else {
-            self.has_dirty_active_shape()
+            hooks::paint::has_dirty_active_shape(self)
         };
         let images_current = if self.paint.fast.headless_geom_only {
-            self.headless_shown_pixels_current()
+            hooks::paint::headless_shown_pixels_current(self)
         } else {
             self.images.all_shown_current()
         };
@@ -599,8 +600,8 @@ impl RuntimeCore {
                 || (!is_snap
                     && only_quiet_anim
                     && self.idle_paint_base_eligible(true, true, false)
-                    && self.quiet_moved_clean()
-                    && self.quiet_loop_slots_eligible()));
+                    && hooks::paint::quiet_moved_clean(self)
+                    && hooks::paint::quiet_loop_slots_eligible(self)));
         self.paint.fast.idle_stamp = eligible.then(|| self.compute_idle_paint_stamp());
     }
 

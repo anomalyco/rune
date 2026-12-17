@@ -357,7 +357,7 @@ impl RuntimeCore {
         let wrapped_text = self.wrap_presented_text();
         self.paint
             .record_moved(self.scene.paint_changed().iter().copied());
-        let filled_text = self.fill_text();
+        let filled_text = hooks::paint::fill_text(self);
         self.project_shape_links();
         let mut non_text_fill = animating;
         if filled_text {
@@ -400,11 +400,11 @@ impl RuntimeCore {
         }
         let scroll_moved = scroll_anim || snap_moved || told_scroll || instant_scroll || observer_snaps || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
         let pre_obs_dirty = scroll_moved
-            && self.sync_scroll_observers_before_build(app, completions_queued, observer_snaps, &mut sources, &mut waits, &mut animating);
+            && hooks::paint::sync_scroll_observers_before_build(self, app, completions_queued, observer_snaps, &mut sources, &mut waits, &mut animating);
         self.paint.begin_frame();
         self.begin_exit_mask();
-        let forced_off = self.paint.keep_off_once();
-        let mut build_anim = self.build();
+        let forced_off = hooks::paint::keep_off_once(&self.paint);
+        let mut build_anim = hooks::paint::build(self);
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
         let mut chrome_projected = false;
         if !self.scroll.requests.is_empty() {
@@ -475,7 +475,8 @@ impl RuntimeCore {
         other_anim |= shader_clocks | caret_pulsing;
         let had_flights = !self.motion.flights().is_empty();
         let before_flights_len = self.instances.len();
-        let flights_active = self.paint.draw_text_flights(
+        let flights_active = hooks::paint::draw_text_flights(
+            &mut self.paint,
             self.motion.flights_mut(),
             &self.tree.nodes,
             &self.tree.tables,
@@ -500,13 +501,13 @@ impl RuntimeCore {
             AnimSource::TEXT_FLIGHT,
         );
         let text_fill_due = source(
-            self.text_fill_due() || self.commit.eager_scroll_cull.has_incomplete_overscan(),
+            self.tree.text_fill_due(&self.paint.text_rows) || self.commit.eager_scroll_cull.has_incomplete_overscan(),
             AnimSource::TEXT_FILL,
         );
         animating |= flights_source | placeholder_fading | text_fill_due;
         other_anim |= flights_source | placeholder_fading | text_fill_due;
-        if !animating && !self.paint.is_snapshot() && raster_check::on() {
-            self.check_resting_raster();
+        if !animating && !hooks::paint::is_snapshot(&self.paint) && hooks::paint::raster_check_on() {
+            hooks::paint::check_resting_raster(self);
         }
         if waits.is_some()
             || (!animating && !self.scroll.scrolls.is_empty())
@@ -533,7 +534,7 @@ impl RuntimeCore {
         self.motion
             .set_non_text_fill_animating(non_text_fill || (sources & !AnimSource::TEXT_FILL) != 0);
         self.record_idle_paint_stamp(other_anim, animating, build_anim);
-        if self.step_retired_text(false) {
+        if hooks::paint::step_retired_text(self, false) {
             sources |= AnimSource::TEXT_FILL;
             animating = true;
             self.motion.set_anim_sources(sources);
@@ -545,7 +546,7 @@ impl RuntimeCore {
     /// glyph atlas overflow (`Atlas::missed_this_frame`), without spinning if consecutive frames
     /// still exceed `MAX_OVERFLOW_PAGES`.
     #[doc(hidden)] pub fn note_atlas_miss_recovery(&mut self) {
-        if self.paint.is_snapshot() {
+        if hooks::paint::is_snapshot(&self.paint) {
             return;
         }
         let missed_now = self.text.atlas.missed_this_frame();
@@ -639,11 +640,11 @@ impl RuntimeCore {
         if live_size.relaid_out { self.restore_reflow_caret(app, None); }
         self.paint.fast.invalidate_idle();
         if self.paint.fast.can_reuse_keep_same_frame() {
-            self.paint.advance_keep_frame();
+            hooks::paint::advance_keep_frame(&mut self.paint);
         }
         let prev_non_text_fill = self.motion.non_text_fill_animating();
         let motion_anim = self.step_motion(app, 0.0, aspect_snaps, self.commit.commits == 0 || aspect_snaps);
-        let retained_anim = self.paint.has_presenter() && self.step_retained_present_after_motion();
+        let retained_anim = hooks::paint::has_presenter(&self.paint) && hooks::paint::step_retained_present_after_motion(self);
         let extra = live_animating || live_size.layout_reads_moved || retained_anim;
         self.motion
             .or_non_text_fill_animating(prev_non_text_fill || extra);

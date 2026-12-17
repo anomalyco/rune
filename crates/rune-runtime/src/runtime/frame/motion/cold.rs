@@ -78,7 +78,7 @@ impl RuntimeCore {
         chrome_hold_wake: Option<f64>,
     ) -> bool {
         self.motion.set_non_text_fill_animating(animating);
-        if self.step_retired_text(true) {
+        if hooks::paint::step_retired_text(self, true) {
             self.motion.add_anim_sources(AnimSource::TEXT_FILL);
             animating = true;
         }
@@ -122,9 +122,9 @@ impl RuntimeCore {
                     .record_moved(self.scene.paint_changed().iter().copied());
             }
             if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
-                self.paint.advance_keep_frame();
+                hooks::paint::advance_keep_frame(&mut self.paint);
             }
-            *build_anim |= self.build();
+            *build_anim |= hooks::paint::build(self);
         }
     }
 
@@ -151,9 +151,9 @@ impl RuntimeCore {
                 .record_moved(self.scene.paint_changed().iter().copied());
         }
         if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
-            self.paint.advance_keep_frame();
+            hooks::paint::advance_keep_frame(&mut self.paint);
         }
-        let repaint_anim = self.build();
+        let repaint_anim = hooks::paint::build(self);
         *build_anim |= repaint_anim;
         *post_anim |= repaint_anim;
     }

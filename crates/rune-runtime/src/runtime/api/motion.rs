@@ -150,7 +150,7 @@ impl<S: 'static> Runtime<S> {
     /// assert_eq!(rt.paint_keep_mismatches(), 0);
     /// ```
     #[inline(always)]
-    pub fn set_paint_keep_copies(&mut self, copies: bool) { self.core_mut().set_paint_keep_copies(copies); }
+    pub fn set_paint_keep_copies(&mut self, copies: bool) { self.core_mut().paint.set_paint_keep_copies(copies); }
 
     /// Debug builds: total `PaintKeep` self-check mismatches observed on this runtime across both
     /// unshifted and scroll-shifted copies. Always `0` in release builds.
@@ -237,17 +237,17 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline(always)]
-    #[doc(hidden)] pub fn cycle_paint(&self) -> (u64, Vec<u32>) { self.core().cycle_paint() }
+    #[doc(hidden)] pub fn cycle_paint(&self) -> (u64, Vec<u32>) { hooks::paint::cycle_paint(self.core()) }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn paint_count(&self) -> u64 { self.core().paint_count() }
+    #[doc(hidden)] pub fn paint_count(&self) -> u64 { hooks::paint::paint_count(self.core()) }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline(always)]
-    #[doc(hidden)] pub fn paint_cycle_tick(&mut self) -> bool { self.core_mut().paint_cycle_tick() }
+    #[doc(hidden)] pub fn paint_cycle_tick(&mut self) -> bool { hooks::paint::paint_cycle_tick(self.core_mut()) }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> { self.core_mut().loop_step(dt) }
+    #[doc(hidden)] pub fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> { hooks::paint::loop_step(self.core_mut(), dt) }
 
     /// Headless tests: one loop-only step on the virtual clock, checked against the ordinary
     /// frame of `dt` seconds that runs in its place (what `RUNE_LOOP_CHECK=1` does each frame).
@@ -257,20 +257,20 @@ impl<S: 'static> Runtime<S> {
     #[doc(hidden)]
     #[inline]
     pub fn loop_step_checked_headless(&mut self, dt: f64) -> Result<(usize, f32), &'static str> {
-        let asked = self.core_mut().loop_step_checked(dt);
+        let asked = hooks::paint::loop_step_checked(self.core_mut(), dt);
         self.frame(dt);
         self.core_mut().finish_loop_step_checked_headless(asked)
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn loop_check_on(&self) -> bool { self.core().loop_check_on() }
+    #[doc(hidden)] pub fn loop_check_on(&self) -> bool { hooks::paint::loop_check_on(self.core()) }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn loop_checked(&mut self) -> Option<(usize, f32)> { self.core_mut().loop_checked() }
+    #[doc(hidden)] pub fn loop_checked(&mut self) -> Option<(usize, f32)> { hooks::paint::loop_checked(self.core_mut()) }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline(always)]
-    #[doc(hidden)] pub fn paints(&self) -> HashMap<(String, bool), rune_el::runtime_pods::motion_gate::Paint> { self.core().paints() }
+    #[doc(hidden)] pub fn paints(&self) -> HashMap<(String, bool), rune_el::runtime_pods::motion_gate::Paint> { hooks::paint::paints(self.core()) }
 
     #[inline(always)]
     #[doc(hidden)] pub fn interaction_presented(&mut self, submitted: crate::time::Instant, presents_at: Option<crate::time::Instant>) {
@@ -428,7 +428,7 @@ impl RuntimeCore {
         &mut self,
         asked: Result<Vec<u32>, &'static str>,
     ) -> Result<(usize, f32), &'static str> {
-        match (self.loop_checked(), asked) {
+        match (hooks::paint::loop_checked(self), asked) {
             (Some(found), _) => Ok(found),
             (None, Err(why)) => Err(why),
             (None, Ok(_)) => Err("the step ran unchecked"),

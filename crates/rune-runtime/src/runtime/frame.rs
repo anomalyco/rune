@@ -166,9 +166,9 @@ impl RuntimeCore {
                 raw_y.clamp(0.0, max_y)
             };
         }
-        if self.verify_armed_virtual_window_live_for_slide(&armed, Some((sx, sim_y))).is_err()
+        if hooks::paint::verify_armed_virtual_window_live_for_slide(self, &armed, Some((sx, sim_y))).is_err()
             || self.commit.eager_scroll_cull.needs_materialize_at(armed.root_node, sim_y as f32)
-            || !self.viewport_allows_pose_only_scroll(armed.root_node)
+            || !hooks::paint::viewport_allows_pose_only_scroll(self, armed.root_node)
             || !armed.painted_coverage.covers_scroll_offset(
                 rune_motion::Vec2::new(sx as f32, sim_y as f32),
                 armed.base_bounds.size(),
@@ -493,7 +493,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn fast_path_pose_snapshot(&self) -> crate::frame::stage::PoseFastPathSnapshot {
         crate::frame::stage::PoseFastPathSnapshot::new(
             self.host.companion.runtime_id(),
-            self.present_pose_telemetry(),
+            hooks::paint::present_pose_telemetry(self),
         )
     }
 

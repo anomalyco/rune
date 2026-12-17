@@ -290,7 +290,7 @@ impl RuntimeCore {
         if self.edit.caret_watch && self.caret_moved(None) {
             self.commit.dirty = true;
         }
-        if self.app_drag_view_dirty() {
+        if hooks::paint::app_drag_view_dirty(self) {
             self.commit.dirty = true;
         }
         let read_moved = self.layout_reads_moved();
@@ -526,7 +526,8 @@ impl RuntimeCore {
         if tx.cold().is_some_and(|c| c.trace.is_some()) {
             self.emit_tx_trace_cold(&mut tx);
         }
-        self.sync_app_drag_preview(app, self.commit.commits != commits0);
+        let committed = self.commit.commits != commits0;
+        hooks::paint::sync_app_drag_preview(self, app, committed);
         let instant_scroll = tx.commit.snaps() || self.settled;
         let frame_no_commit = !ran
             && !handler_ran
@@ -551,9 +552,9 @@ impl RuntimeCore {
         let mut animating = self.step_motion(app, dt, instant_scroll, commits0 == 0 || instant_scroll);
         let mut extra_anim =
             live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
-        if self.paint.has_presenter() {
+        if hooks::paint::has_presenter(&self.paint) {
             let _motion = StageGuard::enter(FrameStage::Motion);
-            extra_anim |= self.step_retained_present_after_motion();
+            extra_anim |= hooks::paint::step_retained_present_after_motion(self);
         }
         animating |= extra_anim;
         let prev_non_text_fill = self.motion.non_text_fill_animating() || extra_anim;
@@ -613,7 +614,7 @@ impl RuntimeCore {
             paint_misses,
         );
         #[cfg(debug_assertions)]
-        if !self.paint.is_snapshot() {
+        if !hooks::paint::is_snapshot(&self.paint) {
             self.finish_idle_frame_debug_cold();
         }
         if crate::runtime::tooling_hooks::interaction_on() {

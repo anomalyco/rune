@@ -45,7 +45,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline(always)]
-    #[doc(hidden)] pub fn build(&mut self) -> bool { self.core_mut().build() }
+    #[doc(hidden)] pub fn build(&mut self) -> bool { hooks::paint::build(self.core_mut()) }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline(always)]
