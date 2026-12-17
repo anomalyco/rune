@@ -189,13 +189,13 @@ pub trait EditFlow {
 #[derive(Clone, Copy)]
 pub struct EditFlowRef<'a>(pub &'a dyn EditFlow);
 
-impl EditFlowRef<'_> {
+impl<'a> EditFlowRef<'a> {
     #[inline]
     pub fn is_custom(self) -> bool {
         self.0.is_custom()
     }
     #[inline]
-    pub fn piece_at(self, at: usize) -> Option<EditPiece<'_>> {
+    pub fn piece_at(self, at: usize) -> Option<EditPiece<'a>> {
         self.0.piece_at(at)
     }
     #[inline]
