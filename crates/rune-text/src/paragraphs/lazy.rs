@@ -599,6 +599,7 @@ impl TextSystem {
         let mut unclean_added = 0u32;
         let can_mark_clean = !meta.has_widgets && meta.text_indent == 0.0 && meta.line_layouts.is_empty() && self.font_state.script_fallbacks.is_empty() && !self.has_measurer();
         let can_share_fill = !meta.has_widgets && meta.hanging_indent.is_none() && !lazy.byte_order;
+        let can_share_wrapped = can_share_fill && prev_exact_int_y && lazy.ascii.height.is_finite() && lazy.ascii.height.fract() == 0.0 && meta.max_width.is_some_and(|w| w.is_finite() && w > 0.0);
         let mut reuse_slots: [Option<FillReuseSlot>; 4] = [const { None }; 4];
         loop {
             if shaped_any && start.elapsed() >= budget { break; }
@@ -656,7 +657,9 @@ impl TextSystem {
             } else {
                 spans_in(&lazy.spans, ps, pe, &[], lazy.disjoint_spans).collect()
             };
-            let row_shareable = can_share_fill && para_indent == 0.0 && para_ll.is_empty() && ps < pe && pe - ps <= 256 && p.lines == 1;
+            let plain_row = can_share_fill && para_indent == 0.0 && para_ll.is_empty() && ps < pe && pe - ps <= 256;
+            let wrapped_shareable = plain_row && can_share_wrapped && p.lines > 1 && p.is_fixed_wrap() && p.flow() == Flow::Ltr && p.y_frac == 0.0 && p.height.is_finite() && p.height.fract() == 0.0;
+            let row_shareable = (plain_row && p.lines == 1) || wrapped_shareable;
             let slot_idx = (p.key as usize) & 3;
             let hit = if row_shareable && spans.is_empty() {
                 reuse_slots[slot_idx]
@@ -666,6 +669,7 @@ impl TextSystem {
                             && (slot.end - slot.start) as usize == pe - ps
                             && slot.flow == p.flow()
                             && lazy.content.slice(slot.start as usize..slot.end as usize) == words
+                            && if wrapped_shareable { slot.layout.len().max(1) == p.lines as usize && slot.height.to_bits() == p.height.to_bits() } else { slot.layout.len() <= 1 }
                     })
                     .map(|slot| (slot.height, slot.widths, slot.base_clean, Rc::clone(&slot.layout)))
             } else {
@@ -688,7 +692,8 @@ impl TextSystem {
                     *sb += pe - ps;
                     *sc += 1;
                 }
-                if row_shareable && spans.is_empty() && single_line {
+                let can_insert = if wrapped_shareable { l.len().max(1) == p.lines as usize && new_height.is_finite() && new_height.fract() == 0.0 && new_height.to_bits() == p.height.to_bits() && l.exact_height().fract() == 0.0 } else { single_line };
+                if row_shareable && spans.is_empty() && can_insert {
                     reuse_slots[slot_idx] = Some(FillReuseSlot {
                         key: p.key,
                         start: ps as u32,
@@ -727,6 +732,7 @@ impl TextSystem {
             }
             shaped_any = true;
         }
+        drop(reuse_slots);
         let left = fwd.is_some() || bwd.is_some();
         #[cfg(debug_assertions)]
         if paragraphs.len() <= 1024 {
@@ -760,6 +766,7 @@ impl TextSystem {
                 let multi = shaped && p.has_multiple_visual_lines();
                 let want_frac = if multi { (y - y.floor()) as f32 } else { 0.0 };
                 if multi && (want_frac - p.y_frac).abs() > 1e-5 {
+                    if Rc::strong_count(&p.layout) > 1 { stats = None; }
                     let old_id = crate::layout::id::of(&p.layout);
                     let para_indent = if k == 0 { meta.text_indent } else { 0.0 };
                     let words = lazy.content.slice(ps..pe);
