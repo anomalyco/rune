@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rune_font::{Cmap, FontRef, GlyphId, Head, Name, Tag, face_count, name_id, tags};
+use rune_font::{Cmap, FontRef, Head, Name, Tag, face_count, name_id, tags};
 
 use super::{AxisInfo, FaceInfo, FontInfoOverride, SourceId};
 use crate::fonts::blob::FontBlob;
@@ -69,13 +69,12 @@ impl Charmap<'_> {
     /// Maps a Unicode codepoint (or `char`) to its nominal glyph ID (`Some(0)` is `.notdef`).
     pub fn map(&self, codepoint: impl Into<u32>) -> Option<u32> {
         let mut c = codepoint.into();
-        if self.is_mac_roman && c > 0x7F {
-            c = unicode_to_mac_roman(c);
+        if self.is_mac_roman {
+            c = u32::from(unicode_to_mac_roman(c)?);
         }
         let result = Cmap::map_subtable(self.subtable, c);
-        if result.is_none_or(|gid| gid == GlyphId::NOTDEF) && self.is_symbol && c <= 0x00FF {
+        if result.is_none() && self.is_symbol && c <= 0x00FF {
             return Cmap::map_subtable(self.subtable, 0xF000 + c)
-                .or(result)
                 .map(|gid| u32::from(gid.to_u16()));
         }
         result.map(|gid| u32::from(gid.to_u16()))
@@ -102,14 +101,15 @@ static UNICODE_TO_MAC_ROMAN: [u16; 128] = [
     0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
 ];
 
-fn unicode_to_mac_roman(c: u32) -> u32 {
-    let Ok(u) = u16::try_from(c) else {
-        return 0;
-    };
+fn unicode_to_mac_roman(c: u32) -> Option<u8> {
+    if c < 0x80 {
+        return Some(c as u8);
+    }
+    let u = u16::try_from(c).ok()?;
     UNICODE_TO_MAC_ROMAN
         .iter()
         .position(|&m| m == u)
-        .map_or(0, |index| (0x80 + index) as u32)
+        .map(|index| (0x80 + index) as u8)
 }
 
 enum NameLookup {
