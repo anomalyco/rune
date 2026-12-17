@@ -1,5 +1,9 @@
+#![forbid(unsafe_code)]
 //! Per-element SVG `stroke-width` scaling (`El::icon_stroke_scale`) shared by monochrome,
-//! animated monochrome, and multi-colour (`rune-svg`) icon paths.
+//! animated monochrome, and multi-colour (`rune-svg`) icon paths, plus `icon/stub.rs`.
+//!
+//! Kept free of sibling `icon` and crate imports so it stays mounted unconditionally when `icon/`
+//! is gated behind `#[cfg(feature = "icons")]`.
 
 /// Fixed-point denominator for icon `stroke-width` scale quantization (1/256th steps).
 pub(crate) const STROKE_SCALE_DENOM: f32 = 256.0;

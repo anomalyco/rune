@@ -19,6 +19,12 @@ mod convex;
 mod dash;
 pub(crate) mod dynamic;
 pub(crate) mod stroke_scale;
+// Compiled alongside the live module so CI typechecks every stub signature ahead of gating `icon/`
+// behind `#[cfg(feature = "icons")]`; `clippy::duplicate_mod` covers `stub` mounting the shared
+// `stroke_scale.rs` leaf via `#[path]`.
+#[cfg(feature = "text-full")]
+#[allow(dead_code, unused_imports, clippy::duplicate_mod)]
+mod stub;
 mod view_box;
 
 pub use dynamic::{
@@ -161,6 +167,18 @@ fn element_shape(el: &str) -> Option<area::Shape<'static>> {
     }
 }
 
+/// Releases all of this thread's icon stroking, dashing, mask, and convex scratch buffers on idle
+/// rest.
+///
+/// Wraps `area::shrink_idle_scratch` at the `icon` module root so callers outside `icon/` (such as
+/// `layout/cache/maintenance.rs`, repointed once `icon/` is extracted and feature-gated) do not
+/// reach into the `icon::area` rasterizer submodule directly.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn shrink_idle_scratch() {
+    area::shrink_idle_scratch();
+}
+
 /// `icon` drawn `size` device pixels across (its viewBox's scale) on a `px` × `px` canvas,
 /// `px` the size rounded up, so an icon at a fractional size keeps its exact scale and its canvas
 /// lands 1:1 on the device grid, as Chromium paints an SVG at its scale from a snapped origin.
@@ -227,14 +245,20 @@ pub fn icon_coverage_owned_scaled(icon: &OwnedIcon, px: u32, stroke_scale: f32) 
     icon_coverage_data(dynamic::IconData::from_owned(icon), px, scale)
 }
 
-/// Extension methods for rasterizing monochrome coverage directly from an [`OwnedIcon`].
-pub trait OwnedIconCoverage {
-    /// Monochrome coverage at `px` × `px` device pixels, matching [`icon_coverage`].
-    fn coverage(&self, px: u32) -> Vec<u8>;
-    /// Monochrome coverage at `px` × `px` device pixels with `stroke_scale`, matching
-    /// [`icon_coverage_scaled`].
-    fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8>;
+/// `rune-svg`-free coverage extension trait kept unconditionally when `icon/` is gated behind
+/// `#[cfg(feature = "icons")]` (mirrored 1:1 in `icon/stub.rs`).
+mod coverage_trait {
+    /// Extension methods for rasterizing monochrome coverage directly from an `OwnedIcon`.
+    pub trait OwnedIconCoverage {
+        /// Monochrome coverage at `px` × `px` device pixels, matching `icon_coverage`.
+        fn coverage(&self, px: u32) -> Vec<u8>;
+        /// Monochrome coverage at `px` × `px` device pixels with `stroke_scale`, matching
+        /// `icon_coverage_scaled`.
+        fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8>;
+    }
 }
+
+pub use coverage_trait::OwnedIconCoverage;
 
 impl OwnedIconCoverage for OwnedIcon {
     fn coverage(&self, px: u32) -> Vec<u8> {

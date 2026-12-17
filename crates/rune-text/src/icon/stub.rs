@@ -1,0 +1,600 @@
+#![forbid(unsafe_code)]
+//! Inert, SVG-free drop-in replacement for `crates/rune-text/src/icon.rs`, matching its
+//! crate-visible and public API 1:1 ahead of `#[cfg(not(feature = "icons"))]`.
+//!
+//! Currently mounted as `mod stub;` inside `icon.rs` under `#[cfg(feature = "text-full")]` so CI
+//! typechecks every signature without altering live behavior. Intentionally omits:
+//! - Items consumed only inside `icon/` (`ctm_is_safe`, `union`, `union_rect`, `then`,
+//!   `anim::RestCoverage`, `anim::parse`, and `AnimatedIcons::{has_plan, insert_plan,
+//!   render_rest_coverage}`).
+//! - `aaa` (its sole caller outside `icon/`, `raster/effects.rs`, moves off `crate::icon::aaa`
+//!   separately) and `area` (`layout/cache/maintenance.rs` moves from
+//!   `crate::icon::area::shrink_idle_scratch` to `crate::icon::shrink_idle_scratch` separately).
+//! - The six `impl TextSystem` methods currently in `icon/color.rs` (`icon_kind*` and
+//!   `color_icon*`), which cannot be duplicated while both modules compile together and move onto
+//!   the extracted raster state before `icons` is gated off (returning `IconKind::Mono` / `None`).
+
+#[path = "stroke_scale.rs"]
+pub(crate) mod stroke_scale;
+
+pub use dynamic::{
+    DynamicIconCache, DynamicIconError, DynamicIconId, DynamicIconLimits, IconCacheKey, IconSource,
+    OwnedIcon,
+};
+pub(crate) use rune_text_types::icon::swapped;
+pub use rune_text_types::icon::{
+    Facing, Icon, SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg,
+    sanitize_svg, set_icon_swap, set_icon_swap_size, swap_id, swap_state, swapped_size,
+};
+
+use crate::atlas::{Atlas, Rasterized};
+
+/// No-op idle scratch release when SVG icon rasterization is compiled out.
+#[inline]
+pub(crate) fn shrink_idle_scratch() {}
+
+/// Inert counterpart of `icon::rasterize_icon` (matches its crate-visible `pub(super)` reach).
+#[inline]
+pub(crate) fn rasterize_icon(
+    _icon: dynamic::IconData<'_>,
+    _sized: (u32, f32),
+    _facing: Facing,
+    _stroke_scale: f32,
+    _atlas: &mut Atlas,
+) -> Rasterized {
+    Rasterized::Empty
+}
+
+/// Returns empty coverage when SVG icon rasterization is compiled out.
+#[inline]
+pub fn icon_coverage(_icon: &Icon, _px: u32) -> Vec<u8> {
+    Vec::new()
+}
+
+/// Returns empty coverage when SVG icon rasterization is compiled out.
+#[inline]
+pub fn icon_coverage_source(_icon: &IconSource, _px: u32) -> Vec<u8> {
+    Vec::new()
+}
+
+/// Returns empty coverage when SVG icon rasterization is compiled out.
+#[inline]
+pub fn icon_coverage_owned(icon: &OwnedIcon, px: u32) -> Vec<u8> {
+    icon_coverage_data(dynamic::IconData::from_owned(icon), px, 1.0)
+}
+
+/// Returns empty coverage when SVG icon rasterization is compiled out.
+#[inline]
+pub fn icon_coverage_owned_scaled(icon: &OwnedIcon, px: u32, stroke_scale: f32) -> Vec<u8> {
+    let (_, scale) = stroke_scale::quantize(stroke_scale);
+    icon_coverage_data(dynamic::IconData::from_owned(icon), px, scale)
+}
+
+/// Extension methods for rasterizing monochrome coverage directly from an [`OwnedIcon`].
+pub trait OwnedIconCoverage {
+    /// Monochrome coverage at `px` × `px` device pixels, matching [`icon_coverage`].
+    fn coverage(&self, px: u32) -> Vec<u8>;
+    /// Monochrome coverage at `px` × `px` device pixels with `stroke_scale`, matching
+    /// [`icon_coverage_scaled`].
+    fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8>;
+}
+
+impl OwnedIconCoverage for OwnedIcon {
+    fn coverage(&self, px: u32) -> Vec<u8> {
+        icon_coverage_owned(self, px)
+    }
+
+    fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8> {
+        icon_coverage_owned_scaled(self, px, stroke_scale)
+    }
+}
+
+#[inline]
+pub(crate) fn icon_coverage_data(
+    _icon: dynamic::IconData<'_>,
+    _px: u32,
+    _stroke_scale: f32,
+) -> Vec<u8> {
+    Vec::new()
+}
+
+/// Returns empty coverage when SVG icon rasterization is compiled out.
+#[inline]
+pub fn icon_coverage_scaled(_icon: &Icon, _px: u32, _stroke_scale: f32) -> Vec<u8> {
+    Vec::new()
+}
+
+/// Returns empty coverage when SVG icon rasterization is compiled out.
+#[doc(hidden)]
+#[inline]
+pub fn icon_coverage_placed(_icon: &Icon, _px: u32, _origin: [f32; 2]) -> Vec<u8> {
+    Vec::new()
+}
+
+pub(crate) mod anim {
+    use rune_motion::{AnimPlayback, AnimRate, PlaybackClock};
+
+    use super::{Facing, IconCacheKey};
+    use crate::atlas::{Atlas, GlyphQuad, InPlaceAtlas};
+
+    /// Motion state of an animated icon at the sampled time.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum AnimState {
+        /// At least one track is actively interpolating right now.
+        Moving,
+        /// Sleep and wake once at the returned runtime timestamp (seconds).
+        WaitingUntil(f64),
+        /// All finite tracks have finished or playback is paused/seeked.
+        Finished,
+    }
+
+    /// Output of [`crate::TextSystem::animated_icon_quad`].
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct AnimatedQuad {
+        pub quad: GlyphQuad,
+        pub state: AnimState,
+        pub changed: bool,
+    }
+
+    /// Playback sampling inputs for controlled animated-icon evaluation.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct PlaybackInput {
+        pub playback: AnimPlayback,
+        pub clock: PlaybackClock,
+        pub reduced_motion: bool,
+    }
+
+    impl PlaybackInput {
+        #[inline]
+        pub const fn auto() -> Self {
+            Self {
+                playback: AnimPlayback::AUTO,
+                clock: PlaybackClock::new(),
+                reduced_motion: false,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct AnimatedIcons;
+
+    impl AnimatedIcons {
+        #[inline]
+        pub(crate) fn estimated_bytes(&self) -> usize {
+            0
+        }
+
+        #[cfg(test)]
+        #[inline]
+        pub(crate) fn gauge_bytes(&self) -> usize {
+            0
+        }
+
+        #[cfg(test)]
+        #[inline]
+        pub(crate) fn slot_count(&self) -> usize {
+            0
+        }
+
+        #[inline]
+        pub(crate) fn has_any(&self) -> bool {
+            false
+        }
+
+        #[inline]
+        pub(crate) fn has_slots(&self) -> bool {
+            false
+        }
+
+        #[inline]
+        pub(crate) fn release_slots(&mut self) {}
+
+        #[inline]
+        pub(crate) fn trim(&mut self, _keep_held: bool) {}
+
+        #[inline]
+        pub(crate) fn evict_dynamic(&mut self, _id: u64) {}
+
+        #[inline]
+        pub(crate) fn begin_frame(&mut self) {}
+
+        #[inline]
+        pub(crate) fn is_finite(&self, _icon_key: IconCacheKey) -> bool {
+            false
+        }
+
+        #[inline]
+        pub(crate) fn clip_info(&self, _icon_key: IconCacheKey) -> Option<(f64, bool)> {
+            None
+        }
+
+        #[inline]
+        pub(crate) fn is_live_at(&self, _icon_key: IconCacheKey, _t: f64, _mount_t: f64) -> bool {
+            false
+        }
+
+        #[inline]
+        pub(crate) fn is_live_controlled(
+            &self,
+            _icon_key: IconCacheKey,
+            _t: f64,
+            _input: PlaybackInput,
+        ) -> bool {
+            false
+        }
+
+        #[inline]
+        pub(crate) fn slots_ready(
+            &self,
+            _atlas: &Atlas,
+            _icon_ptr: IconCacheKey,
+            _sized: (u32, f32),
+            _facing: Facing,
+            _stroke_scale: f32,
+            _rate: AnimRate,
+            _playback: AnimPlayback,
+            _scope_id: u64,
+        ) -> bool {
+            false
+        }
+
+        #[inline]
+        pub(crate) fn frame_quad(
+            &mut self,
+            _atlas: &mut Atlas,
+            _icon_ptr: IconCacheKey,
+            _sized: (u32, f32),
+            _origin: [f32; 2],
+            _facing: Facing,
+            _stroke_scale: f32,
+            _rate: AnimRate,
+            _t: f64,
+            _mount_t: f64,
+            _scope_id: u64,
+        ) -> Option<AnimatedQuad> {
+            None
+        }
+
+        #[inline]
+        pub(crate) fn frame_quad_controlled(
+            &mut self,
+            _atlas: &mut Atlas,
+            _icon_ptr: IconCacheKey,
+            _sized: (u32, f32),
+            _origin: [f32; 2],
+            _facing: Facing,
+            _stroke_scale: f32,
+            _rate: AnimRate,
+            _t: f64,
+            _mount_t: f64,
+            _input: PlaybackInput,
+            _scope_id: u64,
+        ) -> Option<AnimatedQuad> {
+            None
+        }
+
+        #[inline]
+        pub(crate) fn frame_quad_in_place(
+            &mut self,
+            _atlas: InPlaceAtlas<'_>,
+            _icon_ptr: IconCacheKey,
+            _sized: (u32, f32),
+            _origin: [f32; 2],
+            _facing: Facing,
+            _stroke_scale: f32,
+            _rate: AnimRate,
+            _t: f64,
+            _mount_t: f64,
+            _scope_id: u64,
+        ) -> Option<AnimatedQuad> {
+            None
+        }
+
+        #[inline]
+        pub(crate) fn frame_quad_in_place_controlled(
+            &mut self,
+            _atlas: InPlaceAtlas<'_>,
+            _icon_ptr: IconCacheKey,
+            _sized: (u32, f32),
+            _origin: [f32; 2],
+            _facing: Facing,
+            _stroke_scale: f32,
+            _rate: AnimRate,
+            _t: f64,
+            _mount_t: f64,
+            _input: PlaybackInput,
+            _scope_id: u64,
+        ) -> Option<AnimatedQuad> {
+            None
+        }
+    }
+}
+
+pub(crate) mod color {
+    pub use rune_text_types::icon::IconKind;
+
+    #[derive(Default)]
+    pub(crate) struct ColorIcons;
+
+    impl ColorIcons {
+        #[inline]
+        pub(crate) fn estimated_bytes(&self) -> usize {
+            0
+        }
+
+        #[cfg(test)]
+        #[inline]
+        pub(crate) fn gauge_bytes(&self) -> usize {
+            0
+        }
+
+        #[inline]
+        pub(crate) fn evict_dynamic(&mut self, _id: u64) {}
+
+        #[inline]
+        pub(crate) fn trim(&mut self) {}
+
+        #[inline]
+        pub(crate) fn trim_with_mode(&mut self, _keep_held: bool) {}
+
+        #[inline]
+        pub(crate) fn has_images(&self) -> bool {
+            false
+        }
+
+        #[inline]
+        pub(crate) fn release_images(&mut self) {}
+
+        #[inline]
+        pub(crate) fn begin_frame(&mut self) {}
+    }
+}
+
+pub(crate) mod dynamic {
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(crate) use rune_text_types::icon::IconData;
+    use rune_text_types::icon::SvgLimits;
+    pub use rune_text_types::icon::{
+        DynamicIconError, DynamicIconId, DynamicIconLimits, IconCacheKey, IconSource, OwnedIcon,
+    };
+
+    static NEXT_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
+
+    /// Bounded, generation-fenced dynamic icon cache backed by a compact `Vec` (matching
+    /// `icon::dynamic::DynamicIconCache` without the SVG rasterizer or gauge machinery).
+    pub struct DynamicIconCache {
+        limits: DynamicIconLimits,
+        entries: Vec<(DynamicIconId, OwnedIcon)>,
+        bytes: usize,
+        evictions: u64,
+    }
+
+    impl Default for DynamicIconCache {
+        fn default() -> Self {
+            Self::new(DynamicIconLimits::DEFAULT)
+        }
+    }
+
+    impl DynamicIconCache {
+        pub fn new(limits: DynamicIconLimits) -> Self {
+            Self {
+                limits,
+                entries: Vec::new(),
+                bytes: 0,
+                evictions: 0,
+            }
+        }
+
+        #[inline]
+        pub const fn limits(&self) -> DynamicIconLimits {
+            self.limits
+        }
+
+        #[inline]
+        pub const fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        #[inline]
+        pub const fn is_empty(&self) -> bool {
+            self.entries.is_empty()
+        }
+
+        #[inline]
+        pub const fn bytes(&self) -> usize {
+            self.bytes
+        }
+
+        #[inline]
+        pub const fn evictions(&self) -> u64 {
+            self.evictions
+        }
+
+        #[inline]
+        pub fn slot_capacity(&self) -> usize {
+            self.entries.capacity()
+        }
+
+        #[cfg(test)]
+        #[inline]
+        pub(crate) fn gauge_bytes(&self) -> usize {
+            0
+        }
+
+        pub fn register_svg(
+            &mut self,
+            name: impl Into<Arc<str>>,
+            raw_svg: &str,
+        ) -> Result<DynamicIconId, DynamicIconError> {
+            self.register_svg_with_limits(name, raw_svg, &SvgLimits::DEFAULT_ICON)
+        }
+
+        pub fn register_svg_with_limits(
+            &mut self,
+            name: impl Into<Arc<str>>,
+            raw_svg: &str,
+            svg_limits: &SvgLimits,
+        ) -> Result<DynamicIconId, DynamicIconError> {
+            let icon = OwnedIcon::from_restricted_svg_with_limits(name, raw_svg, svg_limits)?;
+            self.register_owned(icon)
+        }
+
+        pub fn register_parts(
+            &mut self,
+            name: impl Into<Arc<str>>,
+            view: f32,
+            body: impl Into<Arc<str>>,
+        ) -> Result<DynamicIconId, DynamicIconError> {
+            self.register_owned(OwnedIcon::from_parts(name, view, body))
+        }
+
+        pub fn register_owned(
+            &mut self,
+            icon: OwnedIcon,
+        ) -> Result<DynamicIconId, DynamicIconError> {
+            self.register_owned_with_evict(icon, &mut |_| {})
+        }
+
+        pub(crate) fn register_owned_with_evict(
+            &mut self,
+            icon: OwnedIcon,
+            on_evict: &mut impl FnMut(u64),
+        ) -> Result<DynamicIconId, DynamicIconError> {
+            if self.limits.max_entries == 0 {
+                return Err(DynamicIconError::ZeroCapacity);
+            }
+            let bytes = icon.approx_bytes();
+            if bytes > self.limits.max_bytes {
+                return Err(DynamicIconError::ExceedsByteBudget {
+                    bytes,
+                    max_bytes: self.limits.max_bytes,
+                });
+            }
+            if let Some(pos) = self
+                .entries
+                .iter()
+                .position(|(_, existing)| existing.same_content(&icon))
+            {
+                let entry = self.entries.remove(pos);
+                let id = entry.0;
+                self.entries.push(entry);
+                return Ok(id);
+            }
+            self.evict_to_fit(
+                self.limits.max_entries - 1,
+                self.limits.max_bytes - bytes,
+                on_evict,
+            );
+            let Ok(slot) = u32::try_from(self.entries.len()) else {
+                return Err(DynamicIconError::ZeroCapacity);
+            };
+            let generation = loop {
+                if let Some(nz) = NonZeroU64::new(NEXT_CACHE_GEN.fetch_add(1, Ordering::Relaxed)) {
+                    break nz;
+                }
+            };
+            let id = DynamicIconId::from_raw(slot, generation);
+            self.bytes = self.bytes.saturating_add(bytes);
+            self.entries.push((id, icon));
+            Ok(id)
+        }
+
+        pub fn get(&mut self, id: DynamicIconId) -> Option<OwnedIcon> {
+            let pos = self.entries.iter().position(|(k, _)| *k == id)?;
+            let entry = self.entries.remove(pos);
+            let icon = entry.1.clone();
+            self.entries.push(entry);
+            Some(icon)
+        }
+
+        #[inline]
+        pub fn peek(&self, id: DynamicIconId) -> Option<&OwnedIcon> {
+            self.entries.iter().find(|(k, _)| *k == id).map(|(_, v)| v)
+        }
+
+        #[inline]
+        pub fn contains(&self, id: DynamicIconId) -> bool {
+            self.peek(id).is_some()
+        }
+
+        pub fn remove(&mut self, id: DynamicIconId) -> Option<OwnedIcon> {
+            let pos = self.entries.iter().position(|(k, _)| *k == id)?;
+            let (_, icon) = self.entries.remove(pos);
+            self.bytes = self.bytes.saturating_sub(icon.approx_bytes());
+            Some(icon)
+        }
+
+        pub fn retain(&mut self, keep: impl FnMut(DynamicIconId, &OwnedIcon) -> bool) {
+            self.retain_with_evict(keep, &mut |_| {});
+        }
+
+        pub(crate) fn retain_with_evict(
+            &mut self,
+            mut keep: impl FnMut(DynamicIconId, &OwnedIcon) -> bool,
+            on_evict: &mut impl FnMut(u64),
+        ) {
+            let mut i = 0;
+            while i < self.entries.len() {
+                if keep(self.entries[i].0, &self.entries[i].1) {
+                    i += 1;
+                } else {
+                    let (_, removed) = self.entries.remove(i);
+                    self.bytes = self.bytes.saturating_sub(removed.approx_bytes());
+                    on_evict(removed.id());
+                }
+            }
+        }
+
+        pub fn set_limits(&mut self, limits: DynamicIconLimits) {
+            self.set_limits_with_evict(limits, &mut |_| {});
+        }
+
+        pub(crate) fn set_limits_with_evict(
+            &mut self,
+            limits: DynamicIconLimits,
+            on_evict: &mut impl FnMut(u64),
+        ) {
+            self.limits = limits;
+            self.evict_to_fit(limits.max_entries, limits.max_bytes, on_evict);
+            self.trim();
+        }
+
+        pub fn clear(&mut self) {
+            self.clear_with_evict(&mut |_| {});
+        }
+
+        pub(crate) fn clear_with_evict(&mut self, on_evict: &mut impl FnMut(u64)) {
+            for (_, icon) in self.entries.drain(..) {
+                on_evict(icon.id());
+            }
+            self.bytes = 0;
+            self.trim();
+        }
+
+        pub fn trim(&mut self) {
+            self.entries.shrink_to(self.limits.shrink_min_capacity);
+        }
+
+        fn evict_to_fit(
+            &mut self,
+            max_entries: usize,
+            max_bytes: usize,
+            on_evict: &mut impl FnMut(u64),
+        ) {
+            while (self.entries.len() > max_entries || self.bytes > max_bytes)
+                && !self.entries.is_empty()
+            {
+                let (_, removed) = self.entries.remove(0);
+                self.bytes = self.bytes.saturating_sub(removed.approx_bytes());
+                self.evictions = self.evictions.saturating_add(1);
+                on_evict(removed.id());
+            }
+        }
+    }
+}
