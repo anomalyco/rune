@@ -407,6 +407,7 @@ fn incremental_paste_reuses_adjacent_repeated_rows_and_matches_oracle() {
                     let mut ts = local_text_system();
                     let prev_tl = ts.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), true, scale, Some(220.0), align, None);
                     let prev_pl = match &prev_tl { TextLayout::Paragraphs(p) => Rc::clone(p), _ => panic!("expected Paragraphs") };
+                    let _ = ts.ascii_line_with(style, scale, false, &[]);
                     let shaped_before = ts.shaped;
                     let pasted = expect_paragraphs(ts.layout_text(&make_spec(&pasted_doc, &[], style, false, dir, false), true, scale, Some(220.0), align, Some(&prev_tl)));
                     assert!(Rc::ptr_eq(&pasted.paragraphs[0].layout, &prev_pl.paragraphs[0].layout), "{label}: head row must be kept");
