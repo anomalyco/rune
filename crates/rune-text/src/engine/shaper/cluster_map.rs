@@ -466,18 +466,18 @@ fn emit_shaped_slice(
 
     let mut cur_id = if is_rtl { glyph_infos[total_glyphs - 1].cluster } else { glyph_infos[0].cluster };
     let mut cur_char_start = 0_usize;
+    // Emit every complete leading all-ignorable grapheme strictly before the grapheme containing
+    // `first_id` (even when `first_id` falls mid-grapheme, e.g. a dropped leading `\u{200C}`).
     let first_id = (cur_id as usize).min(char_len);
-    if first_id > 0 && (first_id == char_len || infos[char_start_abs + first_id].is_grapheme_start()) {
-        let mut lead_end = 0_usize;
-        while lead_end < first_id {
-            let ge = next_grapheme(lead_end, first_id);
-            if !is_ignorable_span(lead_end, ge) { break; }
-            lead_end = ge;
-        }
-        if lead_end > 0 {
-            emit_group(0, lead_end, 0, 0, 0.0);
-            cur_char_start = lead_end;
-        }
+    let mut lead_end = 0_usize;
+    while lead_end < first_id {
+        let ge = next_grapheme(lead_end, char_len);
+        if ge > first_id || !is_ignorable_span(lead_end, ge) { break; }
+        lead_end = ge;
+    }
+    if lead_end > 0 {
+        emit_group(0, lead_end, 0, 0, 0.0);
+        cur_char_start = lead_end;
     }
 
     let mut pending: Option<(usize, usize, usize, usize, f32)> = None;
