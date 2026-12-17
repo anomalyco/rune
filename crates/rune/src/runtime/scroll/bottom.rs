@@ -457,6 +457,11 @@ impl RuntimeCore {
     /// would carry them above it, after which they ride the content's top. The offset goes
     /// negative while fitting rows sit low in a box that has not shrunk yet.
     pub(in crate::runtime) fn stuck_offset(&self, i: usize, bottom: f32) -> Option<f64> {
+        self.stuck_offset_with_lag(i, bottom).map(|(offset, _)| offset)
+    }
+
+    /// A held offset can be negative even at rest. Return the presentation lag separately.
+    pub(in crate::runtime) fn stuck_offset_with_lag(&self, i: usize, bottom: f32) -> Option<(f64, f64)> {
         let n = &self.tree.nodes[i];
         let st = self.scroll.scrolls.get(&n.id).filter(|st| st.pinned())?;
         if !n.scroll.is_some_and(|s| s.stick_bottom) {
@@ -469,7 +474,7 @@ impl RuntimeCore {
         if let Some(range) = st.fold_range
             && let Some(end) = range.sample(self.scroll_overflow(i) + lag, &self.motion.grows)
         {
-            return Some(end);
+            return Some((end, lag));
         }
         // How far the rows end above the bottom in the layout (negative past it), beside the
         // stack's own bottom padding and border.
@@ -495,7 +500,7 @@ impl RuntimeCore {
         let end = st
             .collapse_tail_end(st.laid(), stack_growing)
             .unwrap_or(f64::INFINITY);
-        if st.held && (short <= 0.5 || lag - short >= -0.5) {
+        let offset = if st.held && (short <= 0.5 || lag - short >= -0.5) {
             Some(self.scroll_overflow(i).min(end) + lag)
         } else if st.max > 0.0 {
             Some((st.max.min(end) + lag).max(0.0))
@@ -505,7 +510,8 @@ impl RuntimeCore {
             // from there, not from when the layout overflows, which landed the gap in one frame.
             let at = self.scroll_overflow(i).min(end) + lag;
             (at > 0.0).then_some(at)
-        }
+        }?;
+        Some((offset, lag))
     }
 
     /// The offset that draws viewport `i`'s content bottom on its presented bottom `bottom`.

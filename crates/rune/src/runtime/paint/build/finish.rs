@@ -200,7 +200,7 @@ impl RuntimeCore {
             let needs_cold_setup = origin_contain.is_some() || is_scroll_or_growth || self.tree.has_retained_layer || open_cache;
             let next_cold_opt = if needs_cold_setup {
                 Some(self.setup_node_inh_cold(
-                    i, s, p, pinh, pcold_buf, origin_contain, open_cache, sc, r_exact, rect_pt,
+                    i, s, p, pinh, pcold_buf, origin_contain, open_cache, sc, unscaled && !snap_off, r_exact, rect_pt,
                     &mut dx, &mut dy, &mut next_rigid,
                 ))
             } else {

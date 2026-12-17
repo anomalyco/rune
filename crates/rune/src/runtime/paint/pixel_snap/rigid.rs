@@ -65,6 +65,8 @@ pub(super) struct RigidTrack {
     corr: [f32; 2],
     phase: [RigidPhase; 2],
     pub(super) seen: u32,
+    // A nested scroll can land on its pixel before its parent does.
+    independent_y: bool,
     /// Set per axis by `snap_rigid` / `snap_rigid_x` / `snap_rigid_y` so instant jumps land at
     /// `Rest` when `!moving_hint[a]`, while immediate motion from rest (`delta < RIGID_RELEASE_PX`)
     /// still continues from `round(prev_raw) - raw` without a frame-1 jump across a half-pixel
@@ -104,7 +106,7 @@ impl RigidTrack {
     #[inline]
     fn new(last_raw: [f32; 2], corr: [f32; 2], phase: [RigidPhase; 2], seen: u32) -> Self {
         Self {
-            last_raw, corr, phase, seen, snapped: [false; 2], snapped_y_frame: None,
+            last_raw, corr, phase, seen, independent_y: false, snapped: [false; 2], snapped_y_frame: None,
             fast_snap: [FastSnap::Off; 2], fast_snap_prev: [FastSnap::Off; 2],
             fast_snap_prev_moving: [false; 2], fast_snap_frame: None,
             direct: DirectPanState::IDLE, direct_prev: DirectPanState::IDLE, last_raw_prev: last_raw,
@@ -293,7 +295,8 @@ impl Glides {
                         && target_raw[a]
                             .filter(|v| v.is_finite())
                             .is_some_and(|traw| (traw - raw[a]).abs() < RIGID_EPS);
-                    let u = if arrived || release_px <= RIGID_EPS {
+                    let travel = if arrived { release_px } else { travel };
+                    let u = if release_px <= RIGID_EPS {
                         1.0
                     } else {
                         (travel / release_px).clamp(0.0, 1.0)
@@ -366,7 +369,8 @@ impl Glides {
                     && target_raw[a]
                         .filter(|v| v.is_finite())
                         .is_some_and(|traw| (traw - raw[a]).abs() < RIGID_EPS);
-                let u = if arrived || release_px <= RIGID_EPS {
+                let travel = if arrived { release_px } else { travel };
+                let u = if release_px <= RIGID_EPS {
                     1.0
                 } else {
                     (travel / release_px).clamp(0.0, 1.0)
@@ -453,12 +457,54 @@ impl Glides {
         }
     }
 
+    /// Keep the child's settled pixel until the parent finishes settling.
+    /// Inheriting again one frame earlier would replay the parent's residual.
+    pub(in crate::runtime) fn set_independent_y(&mut self, id: NodeId, independent: bool) {
+        if let Some(tr) = self.rigid_tracks.get_mut(&id) { tr.independent_y = independent; }
+    }
+
+    /// Yield Y to an enclosing glide without announcing a snap or disturbing X.
+    /// The following reflow-only step records the current raw Y and its rest correction.
+    #[inline]
+    pub(in crate::runtime) fn inherit_rigid_y(&mut self, id: NodeId) {
+        if let Some(tr) = self.rigid_tracks.get_mut(&id) {
+            tr.phase[1] = RigidPhase::Rest;
+            tr.clear_direct_pan_axis(1);
+        }
+    }
+
+    /// A child on a different pixel phase needs its own release and settle. Borrow
+    /// the owner's motion and remaining travel, never its pixel correction.
+    pub(in crate::runtime) fn nested_motion_y(
+        &self, id: NodeId, owners: impl Iterator<Item = NodeId>, raw: f32, local_phase: bool,
+    ) -> Option<(bool, bool, Option<f32>)> {
+        // Equal rest phases don't imply equal corrections: a child can be
+        // halfway through its own settle when its parent begins to pan.
+        let child = self.rigid_tracks.get(&id);
+        let active = child.is_some_and(|tr| tr.phase[1] != RigidPhase::Rest || tr.independent_y);
+        if !active && !local_phase { return None; }
+        let owner = owners.filter_map(|id| self.rigid_tracks.get(&id))
+            .find(|tr| tr.seen == self.frame && tr.phase[1] != RigidPhase::Rest)?;
+        let outer = owner.last_raw[1];
+        if !active && round(outer) - outer == round(raw) - raw { return None; }
+        match owner.phase[1] {
+            RigidPhase::Moving { held, target, carry, .. } => {
+                // A wheel has taken over a held fold. Both viewports must
+                // carry their corrections until the hand lets go.
+                Some((true, held && !carry, target.map(|y| y - outer)))
+            }
+            RigidPhase::Settling { .. } => Some((false, false, None)),
+            RigidPhase::Rest => None,
+        }
+    }
+
     /// Immediately lands axis `axis` (`0` = X, `1` = Y) of `id`'s rigid glide at rest with zero
     /// follow-up frames, leaving the orthogonal axis untouched while retaining `last_raw[axis]` so
     /// subsequent motion from rest stays continuous across half-pixel edges.
     #[inline]
     fn snap_rigid_axis(&mut self, id: NodeId, axis: usize) {
         if let Some(tr) = self.rigid_tracks.get_mut(&id) {
+            if axis == 1 { tr.independent_y = false; }
             tr.phase[axis] = RigidPhase::Rest;
             tr.corr[axis] = round(tr.last_raw[axis]) - tr.last_raw[axis];
             tr.snapped[axis] = true;
@@ -507,6 +553,7 @@ impl Glides {
                 tr.last_raw = raw;
                 tr.corr = rest_corr;
                 tr.phase = [RigidPhase::Rest; 2];
+                tr.independent_y = false;
                 tr.seen = frame;
                 tr.snapped = [false; 2];
                 tr.snapped_y_frame = snapped_y.then_some(frame);

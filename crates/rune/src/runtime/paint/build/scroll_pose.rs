@@ -135,6 +135,11 @@ fn apply_row_dy_exact(
 
 impl RuntimeCore {
     #[inline]
+    pub(super) fn snaps_scroll_y(&self, s: f32) -> bool {
+        self.host.renderer_kind.is_cpu() || rigid::should_snap_scroll_to_pixels(s, self.text.draws_outline_glides())
+    }
+
+    #[inline]
     fn enclosing_scroll_row_ctx(&self, i: usize, own_rdy_exact: f64) -> Option<(usize, bool, bool, f64)> {
         let mut anc_had_phase = false;
         let mut anc_had_dy = false;
@@ -257,8 +262,7 @@ impl RuntimeCore {
             pixel_snap::quantize_px(pinh.rigid[0] * s),
             quantize_rigid_y(pinh.rigid[1], pc.scroll_rigid_err, pc.snap_phase, pc.snap_phase_err, s),
         ];
-        let snap_to_px = self.host.renderer_kind.is_cpu()
-            || rigid::should_snap_scroll_to_pixels(s, self.text.draws_outline_glides());
+        let snap_to_px = self.snaps_scroll_y(s);
         let masked = self.paint.is_masked_snapshot_pass();
         if let Some(aim) = aim_y {
             let rem_screen_pt = (exact_now - aim) - cum_row_dy;

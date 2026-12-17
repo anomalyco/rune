@@ -399,6 +399,7 @@ impl RuntimeCore {
         origin_contain: Option<[f32; 2]>,
         open_cache: bool,
         sc: f32,
+        snap_grid: bool,
         r_exact: [f32; 4],
         rect_pt: [f32; 4],
         dx: &mut f32,
@@ -410,24 +411,25 @@ impl RuntimeCore {
         if let Some(o) = origin_contain {
             next_cold.contain_at(next_rigid, o);
         }
-        let mut scroll_drawn_y = None;
+        let mut scroll_y = (None, false);
         let n = &self.tree.nodes[i];
         if n.scroll.is_some()
             && let Some(st) = self.scroll.scrolls.get(&n.id)
         {
-            let offset = self.stuck_offset(i, p.rect.edges()[3]).unwrap_or(st.offset);
+            let (offset, lag) = self.stuck_offset_with_lag(i, p.rect.edges()[3]).unwrap_or((st.offset, 0.0));
             let held = self.bottom_offset(i, p.rect.edges()[3]).is_some_and(|b| (offset - b).abs() < 0.5);
             let exact_f64 = offset + f64::from(st.slack.height());
             let pinned = st.pinned();
             let (drawn, hold) = st.drawn.draw(exact_f64, st.offset, pinned, s);
-            scroll_drawn_y = Some(drawn);
+            // A held, slightly short stack can have a negative offset even at rest.
+            scroll_y = (Some(drawn), lag.abs() * f64::from(s) >= f64::from(pixel_snap::RIGID_EPS));
             let drawn32 = drawn as f32;
             let wide = drawn != f64::from(drawn32)
                 || drawn.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;
             let id = n.id;
             let commit_gen = self.commit.commit_gen();
             let needs = st.snap_phase.needs_sample(commit_gen, pinned, s);
-            let phase_quad = if self.paint.is_masked_snapshot_pass() {
+            let mut phase_quad = if self.paint.is_masked_snapshot_pass() {
                 (0.0, 0.0, 0.0, 0)
             } else {
                 self.step_scroll_snap(i, id, commit_gen, drawn, exact_f64, pinned, held, hold, needs, s)
@@ -443,6 +445,21 @@ impl RuntimeCore {
                 *dy -= drawn32;
                 next_rigid[1] -= drawn32;
                 next_cold.in_scroll = true;
+            }
+            // A fractional scroll settles on the combined offset, even after
+            // an instant jump. Only pixel-locked scrolls round per viewport.
+            if pc_orig.in_scroll && snap_grid && !pc_orig.rigid_gliding[1]
+                && (self.reduced_motion || self.snaps_scroll_y(s))
+            {
+                // Start the child on the pixel its parent painted. Keep the
+                // child's own phase fractional: a pinned fold can cancel
+                // that part of the scroll further down the tree.
+                let parent = (f64::from(pinh.rigid[1]) + pc_orig.scroll_rigid_err) * f64::from(s)
+                    + f64::from(pc_orig.snap_phase) + pc_orig.snap_phase_err;
+                let grid = scroll_pose::quantize_rigid_y(
+                    pinh.rigid[1], pc_orig.scroll_rigid_err, pc_orig.snap_phase, pc_orig.snap_phase_err, s,
+                );
+                phase_quad.1 += f64::from((grid + 0.5).floor()) - parent;
             }
             scroll_pose::combine_phase_quad(&mut next_cold, phase_quad);
         }
@@ -462,7 +479,7 @@ impl RuntimeCore {
         let baked_scroll = self.tree.has_retained_layer
             && self.apply_baked_retained_fallback_scroll(i, s, dx, dy, next_rigid, &mut next_cold);
         if !baked_scroll {
-            self.step_node_rigid_glide(i, &pc_orig, &mut next_cold, *next_rigid, scroll_drawn_y, s);
+            self.step_node_rigid_glide(i, &pc_orig, &mut next_cold, *next_rigid, scroll_y, s);
         }
         if open_cache && sc > 1e-4 {
             *dx += (r_exact[0] / s - rect_pt[0]) / sc;

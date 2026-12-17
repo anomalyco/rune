@@ -1,0 +1,1 @@
+- **Scrolling:** Text and clips in an idle nested scroll view now follow an expanding row smoothly when another animation finishes mid-scroll.

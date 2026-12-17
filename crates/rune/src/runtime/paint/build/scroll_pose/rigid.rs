@@ -165,7 +165,7 @@ impl RuntimeCore {
     /// `give_way` converging to `st.laid()`, where `SnapPhase` holds constant), `RigidGlide`
     /// aligns `corr` to the resting target pixel grid during early motion; pinned viewports keep
     /// `from_corr` locked while `SnapPhase` absorbs the pinned reflow so `rc == from_corr` at rest.
-    fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool, bool, bool) {
+    fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState, stuck_y: bool) -> (bool, bool, bool, bool) {
         let n = &self.tree.nodes[i];
         let id = n.id;
         let hold_spine_moving = n.scroll.is_some()
@@ -202,20 +202,26 @@ impl RuntimeCore {
                 .requests
                 .keeps()
                 .any(|k| k.viewport == n.path.as_str());
-        let growth_tracks_scroll = st.pinned() || hold_target_y || holding_keep_y;
+        // A shrinking stack can catch the reader after a wheel gesture
+        // drops the header hold. Once clamped, the collapsing edge sets
+        // the pace. Counting that travel as wheel speed snaps the glyphs
+        // on every tick, even below a row that cancels the whole scroll.
+        let clamped = !scroll_driven && st.shrink_cut() && st.offset == st.max
+            && st.laid().is_some_and(|end| end <= st.max);
+        let follows_end = st.pinned() || hold_target_y || clamped;
+        let growth_tracks_scroll = follows_end || holding_keep_y;
         let hold_corr_y = n.scroll.is_some()
             && !scroll_driven
-            && !user_hand_y
+            && (!user_hand_y || clamped)
             && stack_moving
             && growth_tracks_scroll;
-        let y_driven = scroll_driven
-            || (n.scroll.is_some() && (st.pinned() || hold_target_y) && stack_moving);
-        let target_y_end = hold_corr_y && (hold_target_y || st.pinned());
+        let y_driven = scroll_driven || stuck_y
+            || (n.scroll.is_some() && follows_end && stack_moving);
+        let target_y_end = hold_corr_y && follows_end;
         let reflow_only_y = !y_driven
             && !hand_y
             && !user_hand_y
-            && !(stack_moving && growth_tracks_scroll)
-            && self.scene.store().active_len() == 0;
+            && !(stack_moving && growth_tracks_scroll);
         (y_driven, reflow_only_y, hold_corr_y, target_y_end)
     }
 
@@ -255,7 +261,7 @@ impl RuntimeCore {
         i: usize,
         st: &ScrollState,
     ) -> (bool, bool, bool, bool) {
-        self.scroll_rigid_motion_y(i, st)
+        self.scroll_rigid_motion_y(i, st, false)
     }
 
     /// Whether any enclosing vertical scroll viewport above node `i` snapped Y to `Rest` on this
@@ -285,7 +291,7 @@ impl RuntimeCore {
         pcold: &InhCold,
         next_cold: &mut InhCold,
         next_rigid: [f32; 2],
-        scroll_drawn_y: Option<f64>,
+        (drawn_y, stuck_y): (Option<f64>, bool),
         s: f32,
     ) {
         let n = &self.tree.nodes[i];
@@ -335,15 +341,58 @@ impl RuntimeCore {
                     }
                 }
             } else {
-                let (y_driven, reflow_only_y, hold_corr_y, target_y_end) =
-                    self.scroll_rigid_motion_y(i, st);
+                let (mut y_driven, mut reflow_only_y, mut hold_corr_y, target_y_end) =
+                    self.scroll_rigid_motion_y(i, st, stuck_y);
+                let mut nested_target = None;
+                let mut independent = false;
+                if reflow_only_y && pcold.rigid_gliding[1] {
+                    // Accumulate only the row movement below the track we borrow.
+                    // A growth stack can own that track without an outer scroll.
+                    let mut dy = 0.0;
+                    let mut child = i;
+                    let owners = std::iter::from_fn(|| {
+                        let node = &self.tree.nodes[child];
+                        if node.above.is_some() { return None; }
+                        let parent = node.parent()?;
+                        dy += if self.paint.row_dy_exact.is_empty() {
+                            f64::from(self.paint.row_dy_at(child))
+                        } else { self.paint.row_dy_exact_at(child) };
+                        child = parent;
+                        Some(self.tree.nodes[parent].id)
+                    });
+                    let local_phase = drawn_y.is_some_and(|d| (d * f64::from(s)).fract() != 0.0)
+                        || next_cold.snap_phase != pcold.snap_phase;
+                    if let Some((moving, held, remaining)) = self.paint.pixel_snap.nested_motion_y(id, owners, raw[1], local_phase) {
+                        // The child may still need to settle when the owner lands exactly,
+                        // or already be at rest while the owner is settling.
+                        y_driven = moving;
+                        hold_corr_y = held;
+                        // The owner's remaining travel is in device pixels. Remove
+                        // transient row offsets before rounding the child's rest.
+                        if held {
+                            let travel = f64::from(remaining.unwrap_or(0.0)) / f64::from(s);
+                            nested_target = Some(quantize_rigid_y(
+                                next_rigid[1], next_cold.scroll_rigid_err + travel - dy,
+                                next_cold.snap_phase, next_cold.snap_phase_err, s,
+                            ));
+                        }
+                        independent = true;
+                        reflow_only_y = !moving;
+                        next_cold.rigid_gliding[1] = false;
+                        next_cold.rigid_corr[1] = 0.0;
+                    } else {
+                        self.paint.pixel_snap.inherit_rigid_y(id);
+                    }
+                } else if reflow_only_y && self.enclosing_scroll_snapped_y(i) {
+                    self.paint.pixel_snap.snap_rigid_y(id);
+                }
                 let direct_y = n.scroll.is_some() && st.user_hand_moving();
                 let rest_held_target_y = !y_driven
                     && !direct_y
                     && !hold_corr_y
                     && self.paint.pixel_snap.has_held_target_rigid_y(id);
                 let target_raw_y = if target_y_end
-                    && let Some(drawn_now) = scroll_drawn_y
+                    && let Some(drawn_now) = drawn_y
                 {
                     let target_offset = self
                         .viewport_fold_hold_target_y(i, st)
@@ -366,7 +415,7 @@ impl RuntimeCore {
                         None
                     }
                 } else {
-                    None
+                    nested_target
                 };
                 if rest_held_target_y {
                     self.paint.pixel_snap.rest_rigid_y(id, raw);
@@ -447,6 +496,7 @@ impl RuntimeCore {
                     [None, target_raw_y],
                     !fingers_held,
                 );
+                self.paint.pixel_snap.set_independent_y(id, independent);
                 scroll_snapped_y = self.paint.pixel_snap.snapped_y_this_frame(id);
                 for a in 0..2 {
                     if gliding[a] {
