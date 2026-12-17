@@ -290,7 +290,7 @@ fn lengths_direct_extension_formats_and_advance_second_match_uncached() {
     let pattern = [1u16, 2, 3, 1, 4, 2, 3, 3, 2, 5, 1, 3];
     for (name, raw) in &tables {
         let gpos = Gpos::parse(raw).unwrap();
-        for len in [PAIR_CACHE_MIN_GLYPHS - 1, PAIR_CACHE_MIN_GLYPHS, PAIR_CACHE_MIN_GLYPHS + 1] {
+        for len in 8..=68 {
             let input: Vec<GlyphInfo> = (0..len).map(|i| glyph(pattern[i % pattern.len()])).collect();
             let (got, _) = assert_parity(&gpos, 0, 0, 0, None, None, &[], &input, 10_000, name);
             if *name == "direct-3-vf2" {
@@ -547,11 +547,21 @@ fn inter_regular_long_latin_runs_match_uncached_across_all_gpos_lookups() {
         pairs.push_str("AV To Wa AV. ");
     }
 
+    let below_threshold = &pairs[..PAIR_CACHE_MIN_GLYPHS - 1];
+    let mid_cached = &pairs[..39];
+    assert_eq!(below_threshold.len(), 15);
+    assert!((PAIR_CACHE_MIN_GLYPHS..64).contains(&mid_cached.len()));
     let mut saw_nonzero_pair_delta = false;
-    for text in [row_precomp.as_str(), row_decomp.as_str(), pairs.as_str()] {
+    for (text, expect_cached) in [
+        (row_precomp.as_str(), true),
+        (row_decomp.as_str(), true),
+        (pairs.as_str(), true),
+        (mid_cached, true),
+        (below_threshold, false),
+    ] {
         let input: Vec<GlyphInfo> =
             text.chars().map(|ch| glyph(cmap.map(ch).unwrap_or(GlyphId(0)).0)).collect();
-        assert!(input.len() >= PAIR_CACHE_MIN_GLYPHS);
+        assert_eq!(input.len() >= PAIR_CACHE_MIN_GLYPHS, expect_cached, "{text:?}");
         for idx in 0..gpos.lookup_count() {
             let Some(header) = gpos.layout.lookup(idx) else {
                 continue;
