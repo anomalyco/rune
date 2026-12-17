@@ -842,3 +842,61 @@ fn keep_on_screen_shifts_overscrolled_touch_pan_origin_in_raw_space() {
     rt.touch_scroll_move(id, 100.0);
     assert!((off_y(&rt) - expected_after).abs() < 1.0, "unchanged drag move snapped back: {}", off_y(&rt));
 }
+
+#[test]
+fn snap_targets_and_fling_projection_sanitize_non_finite_intended_and_direction() {
+    assert_eq!(clean_intended(f64::NAN, 100.0), 0.0);
+    assert_eq!(clean_intended(f64::INFINITY, 100.0), 0.0);
+    assert_eq!(clean_intended(f64::NEG_INFINITY, 100.0), 0.0);
+    assert_eq!(clean_intended(-5.0, 100.0), 0.0);
+    assert_eq!(clean_intended(150.0, 100.0), 100.0);
+    assert_eq!(clean_intended(40.0, 100.0), 40.0);
+
+    let state = State {
+        kind: LayoutKind::Vertical,
+        vp_w: 300.0,
+        vp_h: 200.0,
+        snap_type: ScrollSnapType::y_proximity(),
+        items: vec![
+            ItemCfg::new("s0", 300.0, 200.0, ScrollSnapAlign::None),
+            ItemCfg::new("s1", 300.0, 200.0, ScrollSnapAlign::Start),
+            ItemCfg::new("s2", 300.0, 200.0, ScrollSnapAlign::Start),
+        ],
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let id = vp_id(&rt);
+    let idx = rt.tree.node_index[&id];
+
+    // Non-finite start/dir disables directional filtering so nearest snap (s1 @ 200) still wins.
+    for strategy in [
+        SnapStrategy::EndAndDirection { start: f64::NAN, intended: 200.0, dir: 1.0 },
+        SnapStrategy::EndAndDirection { start: 250.0, intended: 200.0, dir: f64::INFINITY },
+        SnapStrategy::EndAndDirection { start: 250.0, intended: 200.0, dir: f64::NAN },
+    ] {
+        let hit = rt.core().resolve_snap_axis(idx, false, 400.0, strategy, None, None).expect("hit");
+        assert_eq!(hit.offset, 200.0);
+    }
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for max in [400.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(rt.core_mut().snap_offset_target(idx, false, bad, max), 0.0);
+            assert_eq!(rt.core().resolve_snap_reveal_hit(idx, false, bad, (0.0, 400.0), max).0, 0.0);
+            assert_eq!(rt.core_mut().snap_step_target(idx, false, f64::NAN, bad, max, f64::INFINITY, true), 0.0);
+        }
+    }
+
+    for bad_dist in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+        st.max = 400.0;
+        st.offset = 190.0;
+        assert!(rt.core_mut().start_snap_fling_projected(id, false, 0.0, bad_dist, false));
+        assert_eq!((off_y(&rt), rt.scroll.scrolls[&id].target_y()), (190.0, 200.0));
+    }
+    let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+    st.offset = 190.0;
+    assert!(rt.core_mut().start_snap_fling_projected(id, false, f32::NAN, f64::NAN, false));
+    assert!(off_y(&rt).is_finite() && rt.scroll.scrolls[&id].target_y().is_finite());
+}

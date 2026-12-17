@@ -923,3 +923,40 @@ fn intersection_zero_area_sentinels_scroll_clip_and_hidden() {
     assert_eq!(rt.state.anchored_log, [(true, 1.0), (false, 0.0)]);
     assert!(rt.state.clipped_log.is_empty());
 }
+
+#[test]
+fn compute_intersection_and_threshold_bucket_guard_non_finite_and_overflow() {
+    let target = [100.0, 100.0, 50.0, 50.0];
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for slot in 0..4 {
+            let mut root = [0.0, 0.0, 200.0, 200.0];
+            root[slot] = bad;
+            let e = compute_intersection(target, Some(root), [0.0; 4], None, true);
+            assert_eq!((e.is_intersecting, e.intersection_ratio, e.root_rect), (false, 0.0, [0.0; 4]));
+        }
+    }
+
+    let ok = compute_intersection(
+        target,
+        Some([100.0, 100.0, 200.0, 100.0]),
+        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 10.0],
+        None,
+        true,
+    );
+    assert_eq!((ok.is_intersecting, ok.intersection_ratio, ok.root_rect), (true, 1.0, [90.0, 100.0, 210.0, 100.0]));
+
+    for (root, margin) in [
+        ([0.0, 0.0, f32::MAX, 100.0], [0.0, f32::MAX, 0.0, 0.0]),
+        ([-1e38, 0.0, 2e38, 100.0], [0.0, 0.0, 0.0, 2e38]),
+        ([f32::MAX, 0.0, 1e35, 100.0], [0.0; 4]),
+        ([0.0, 0.0, 100.0, f32::MAX], [0.0, 0.0, f32::MAX, 0.0]),
+    ] {
+        let e = compute_intersection(target, Some(root), margin, None, true);
+        assert_eq!((e.is_intersecting, e.root_rect), (false, [0.0; 4]));
+    }
+
+    assert_eq!(threshold_bucket(true, f32::NAN, &[0.0, 0.5]), 0);
+    assert_eq!(threshold_bucket(true, f32::INFINITY, &[0.0, 0.5]), 0);
+    assert_eq!(threshold_bucket(true, f32::NEG_INFINITY, &[0.0, 0.5]), 0);
+    assert_eq!(threshold_bucket(true, 0.5, &[f32::NAN, 0.0, f32::NEG_INFINITY, 0.25, f32::INFINITY, 0.5, 0.75]), 3);
+}

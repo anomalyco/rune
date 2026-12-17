@@ -704,3 +704,59 @@ fn keyboard_horizontal_scroll_in_directional_focus_and_outer_vertical_scroll() {
     assert!(scroll_offset(&rt, "outer") > 100.0);
     assert!((scroll_x_offset(&rt, "wide") - 900.0).abs() < 1e-4);
 }
+
+#[test]
+fn keyboard_page_to_sanitizes_non_finite_page_offset_bounds_and_target() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_xy()
+            .child(el().size(800.0, 800.0).min_w(800.0).min_h(800.0))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::default());
+    rt.frame(0.0);
+    let idx = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+    let id = rt.tree.nodes[idx].id;
+    let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+    st.offset = 50.0;
+    st.x.offset = 40.0;
+
+    for bad_dim in [-20.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        rt.tree.nodes[idx].local.h = bad_dim;
+        assert!(rt.core_mut().page_to(idx, |cur, _, page| { assert_eq!(page, 0.0); cur + page }));
+        assert_eq!(scroll_offset(&rt, "vp"), 50.0);
+        rt.tree.nodes[idx].local.w = bad_dim;
+        assert!(rt.core_mut().page_to_x(idx, true, |cur, _, page| { assert_eq!(page, 0.0); cur + page }));
+        assert_eq!(scroll_x_offset(&rt, "vp"), 40.0);
+    }
+    rt.tree.nodes[idx].local.w = 200.0;
+    rt.tree.nodes[idx].local.h = 200.0;
+
+    for bad_to in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(rt.core_mut().page_to(idx, |_, _, _| bad_to));
+        assert_eq!(scroll_offset(&rt, "vp"), 50.0);
+        assert!(rt.core_mut().page_to_x(idx, true, |_, _, _| bad_to));
+        assert_eq!(scroll_x_offset(&rt, "vp"), 40.0);
+    }
+
+    let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+    st.offset = f64::NAN;
+    st.x.offset = f64::INFINITY;
+    assert!(rt.core_mut().page_to(idx, |cur, _, _| cur + 25.0));
+    assert!(rt.core_mut().page_to_x(idx, true, |cur, _, _| cur + 15.0));
+    assert_eq!((scroll_offset(&rt, "vp"), scroll_x_offset(&rt, "vp")), (25.0, 15.0));
+
+    for bad_max in [-10.0, f64::NAN, f64::INFINITY] {
+        let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+        st.max = bad_max;
+        st.x.max = bad_max;
+        st.offset = f64::NAN;
+        st.x.offset = 30.0;
+        assert!(rt.core_mut().page_to(idx, |cur, _, _| cur + 25.0));
+        assert!(rt.core_mut().page_to_x(idx, true, |cur, _, _| cur + 25.0));
+        assert_eq!((scroll_offset(&rt, "vp"), scroll_x_offset(&rt, "vp")), (0.0, 0.0));
+    }
+}

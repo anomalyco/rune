@@ -453,3 +453,110 @@ fn composes_with_hover_passes_below_and_respects_modal_isolation() {
     assert_eq!(scroll_offset(&rt, "modal-scroll"), (35.0, 0.0));
     assert_eq!(scroll_offset(&rt, "bg-scroll"), (40.0, 0.0));
 }
+
+#[test]
+fn non_finite_wheel_inputs_and_bounds_are_ignored_and_sanitized() {
+    use crate::Mods;
+    use crate::runtime::gesture_dispatch::WheelStart;
+    use crate::runtime::scroll::mode::ScrollMode;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_xy()
+            .child(el().size(800.0, 800.0).min_w(800.0).min_h(800.0))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let idx = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+    let id = rt.tree.nodes[idx].id;
+    assert!(rt.core().wheel_target(50.0, 50.0, -20.0, WheelStart::Unknown).is_some());
+    assert!(rt.core().wheel_x_target(50.0, 50.0, -20.0, 0.0, WheelStart::Unknown).is_some());
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(rt.core().wheel_target(bad, 50.0, -20.0, WheelStart::Unknown), None);
+        assert_eq!(rt.core().wheel_target(50.0, bad, -20.0, WheelStart::Unknown), None);
+        assert_eq!(rt.core().wheel_target(50.0, 50.0, bad, WheelStart::At(Some(idx))), None);
+        assert_eq!(rt.core().wheel_x_target(bad, 50.0, -20.0, 0.0, WheelStart::Unknown), None);
+        assert_eq!(rt.core().wheel_x_target(50.0, bad, -20.0, 0.0, WheelStart::Unknown), None);
+        assert_eq!(rt.core().wheel_x_target(50.0, 50.0, bad, 0.0, WheelStart::Unknown), None);
+        assert_eq!(rt.core().wheel_x_target(50.0, 50.0, -20.0, bad, WheelStart::Unknown), None);
+        rt.wheel(bad, 50.0, -20.0);
+        rt.wheel(50.0, bad, -20.0);
+        rt.wheel(50.0, 50.0, bad);
+        rt.core_mut().wheel_from(50.0, 50.0, bad, Mods::default(), false, false, WheelStart::Unknown);
+        rt.core_mut().wheel_notch(50.0, 50.0, bad, Mods::default(), false, WheelStart::Unknown);
+    }
+    assert_eq!(scroll_offset(&rt, "vp"), (0.0, 0.0));
+
+    // Lock a vertical wheel run, then exercise direct wheel against corrupted offset/max bounds.
+    rt.wheel(50.0, 50.0, -20.0);
+    assert_eq!(scroll_offset(&rt, "vp").0, 20.0);
+    for bad_max in [-5.0, f64::NAN, f64::INFINITY] {
+        for bad_off in [f64::NAN, f64::INFINITY, 20.0] {
+            let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+            st.max = bad_max;
+            st.offset = bad_off;
+            rt.wheel(50.0, 50.0, -10.0);
+            assert_eq!(scroll_offset(&rt, "vp").0, 0.0);
+        }
+    }
+    let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+    st.max = 600.0;
+    st.offset = f64::NAN;
+    rt.wheel(50.0, 50.0, -15.0);
+    assert_eq!(scroll_offset(&rt, "vp").0, 15.0);
+
+    // Lock a gliding wheel_notch run and verify corrupted bounds never panic or leak NaN.
+    let mut rt_n = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_n.frame(0.0);
+    let id_n = rt_n.tree.nodes.iter().find(|n| n.named("vp")).expect("vp").id;
+    assert!(rt_n.core().wheel_glides());
+    rt_n.core_mut().wheel_notch(50.0, 50.0, -20.0, Mods::default(), false, WheelStart::Unknown);
+    for bad_max in [-5.0, f64::NAN, f64::INFINITY] {
+        let st = rt_n.scroll.scrolls.get_mut(&id_n).expect("state");
+        st.max = bad_max;
+        st.offset = f64::NAN;
+        rt_n.core_mut().wheel_notch(50.0, 50.0, -10.0, Mods::default(), false, WheelStart::Unknown);
+        match rt_n.scroll.scrolls[&id_n].mode {
+            ScrollMode::Wheel { curve, .. } => assert_eq!(curve.target(), 0.0),
+            ScrollMode::Rest(_) => {}
+            _ => panic!("unexpected scroll mode after wheel_notch"),
+        }
+    }
+}
+
+#[test]
+fn fling_rejects_non_finite_coords_and_sanitizes_velocity() {
+    use crate::runtime::scroll::mode::ScrollMode;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(el().size(200.0, 800.0).min_h(800.0))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let id = rt.tree.nodes.iter().find(|n| n.named("vp")).expect("vp").id;
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        rt.fling(bad, 50.0, -500.0);
+        assert!(matches!(rt.scroll.scrolls[&id].mode, ScrollMode::Rest(_)));
+        rt.fling(50.0, bad, -500.0);
+        assert!(matches!(rt.scroll.scrolls[&id].mode, ScrollMode::Rest(_)));
+    }
+    for bad_v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        rt.fling(50.0, 50.0, bad_v);
+        assert!(matches!(rt.scroll.scrolls[&id].mode, ScrollMode::Momentum { v, .. } if v == 0.0));
+    }
+    rt.fling(50.0, 50.0, 50_000.0);
+    assert!(matches!(rt.scroll.scrolls[&id].mode, ScrollMode::Momentum { v, .. } if v == -8000.0));
+    rt.fling(50.0, 50.0, -50_000.0);
+    assert!(matches!(rt.scroll.scrolls[&id].mode, ScrollMode::Momentum { v, .. } if v == 8000.0));
+}

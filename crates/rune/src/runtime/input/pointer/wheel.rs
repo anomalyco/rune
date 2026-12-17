@@ -1,6 +1,7 @@
 //! Wheel, notch, glide and fling entry, and the scroll chain they target.
 
 use super::*;
+use crate::runtime::scroll::snap as scroll_snap;
 
 /// The viewport a wheel delta scrolls (`id`) at `now`, whether it continues the run, and whether it sticks to its bottom.
 struct WheelPick {
@@ -212,9 +213,7 @@ impl RuntimeCore {
         dy: f32,
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) -> Option<NodeId> {
-        if dx.abs() <= dy.abs() {
-            return None;
-        }
+        if !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() || dx.abs() <= dy.abs() { return None; }
         let at = match start {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
             crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
@@ -325,6 +324,7 @@ impl RuntimeCore {
         dy: f32,
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) -> Option<NodeId> {
+        if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return None; }
         let at = match start {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
             crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
@@ -339,9 +339,8 @@ impl RuntimeCore {
     /// negative deltaY). Applied 1:1: the platform supplies its own momentum phases. A run of
     /// deltas keeps to the viewport it began on (`WheelLock::vertical_run`), even at its end.
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) {
-        if !self.pointer.is_touch_input() {
-            self.sync_primary_pointer(cx::PrimaryPointer::Hover);
-        }
+        if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return; }
+        if !self.pointer.is_touch_input() { self.sync_primary_pointer(cx::PrimaryPointer::Hover); }
         let (x, y) = self.locked_point(x, y);
         let phased = self.scroll.wheel_phased();
         let momentum = self.scroll.wheel_momentum();
@@ -392,6 +391,7 @@ impl RuntimeCore {
         start: crate::runtime::gesture_dispatch::WheelStart,
         snap_rigid: bool,
     ) {
+        if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return; }
         if phased && !snap_rigid && self.uses_host_trackpad()
             && self.host_trackpad_wheel_y(x, y, dy, mods, momentum, start)
         {
@@ -416,13 +416,13 @@ impl RuntimeCore {
         self.cancel_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
         let track_hand = self.tracks_hand_scroll_hover();
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else {
-            return;
-        };
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return; };
         let before_fold = st.offset;
         st.fold_slack();
-        let before = st.offset;
-        st.offset = (st.offset - f64::from(dy)).clamp(0.0, st.max);
+        let max = scroll_snap::clamp_max(st.max);
+        let before = scroll_snap::clean_intended(st.offset, max);
+        let next = before - f64::from(dy);
+        st.offset = if next.is_finite() { next.clamp(0.0, max) } else { before };
         let moved = st.offset != before || before != before_fold;
         if moved {
             st.moved();
@@ -664,10 +664,8 @@ impl RuntimeCore {
         phased: bool,
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) {
-        if !self.wheel_glides() {
-            self.wheel_from_inner(x, y, dy, mods, phased, false, start, true);
-            return;
-        }
+        if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return; }
+        if !self.wheel_glides() { self.wheel_from_inner(x, y, dy, mods, phased, false, start, true); return; }
         let Some(WheelPick {
             now,
             id,
@@ -701,9 +699,10 @@ impl RuntimeCore {
             .wheel()
             .unwrap_or_else(|| scroll_wheel::WheelEase::still(st.offset, curve_cfg));
         curve.follow(st.offset);
-        let base = curve.target();
-        let raw_to = (base - f64::from(dy)).clamp(0.0, st.max);
-        let max = st.max;
+        let max = scroll_snap::clamp_max(st.max);
+        let base = scroll_snap::clean_intended(curve.target(), max);
+        let next = base - f64::from(dy);
+        let raw_to = if next.is_finite() { next.clamp(0.0, max) } else { base };
         let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
             self.snap_step_target(
                 vi,
@@ -721,7 +720,7 @@ impl RuntimeCore {
             return;
         };
         let moved = curve.retarget_with(to, scale, curve_cfg);
-        curve.aimed_at_end(to >= st.max);
+        curve.aimed_at_end(to >= max);
         if moved {
             st.mode = st.mode.to_wheel(curve);
             st.moved();
@@ -748,10 +747,10 @@ impl RuntimeCore {
     /// Releases a scroll with `velocity` (points per second, positive moves content down);
     /// the runtime decays it (for platforms without OS momentum and headless scripts).
     pub fn fling(&mut self, x: f32, y: f32, velocity: f32) {
+        if !x.is_finite() || !y.is_finite() { return; }
         self.wheel_input_begins();
-        let Some(id) = self.scroll_at(x, y) else {
-            return;
-        };
+        let velocity = scroll_fling::sanitize_fling_velocity(velocity);
+        let Some(id) = self.scroll_at(x, y) else { return; };
         self.cancel_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {

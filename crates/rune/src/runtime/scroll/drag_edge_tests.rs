@@ -780,3 +780,46 @@ fn resting_at_end_resumes_when_viewport_grows() {
     assert!((second_off - second_max).abs() <= 1e-3, "resumed and reached new max: {second_off}/{second_max}");
     assert_eq!(rt.app_drag_hovered().as_deref(), Some("r29"));
 }
+
+#[test]
+fn drag_edge_scroll_by_ignores_zero_or_non_finite_delta_and_clamps_bad_bounds() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_xy()
+            .child(el().size(800.0, 800.0).min_w(800.0).min_h(800.0))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let id = rt.tree.nodes.iter().find(|n| n.named("vp")).expect("vp").id;
+    let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+    st.offset = 50.0;
+    st.x.offset = 30.0;
+
+    for ignored in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        rt.core_mut().drag_edge_scroll_by(id, false, ignored);
+        rt.core_mut().drag_edge_scroll_by(id, true, ignored);
+    }
+    assert_eq!((scroll_y(&rt, "vp").0, scroll_x_of(&rt, "vp").0), (50.0, 30.0));
+
+    let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+    st.offset = f64::NAN;
+    st.x.offset = f64::NEG_INFINITY;
+    rt.core_mut().drag_edge_scroll_by(id, false, 15.0);
+    rt.core_mut().drag_edge_scroll_by(id, true, 12.0);
+    assert_eq!((scroll_y(&rt, "vp").0, scroll_x_of(&rt, "vp").0), (15.0, 12.0));
+
+    for bad_max in [-1.0, f64::NAN, f64::INFINITY] {
+        let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+        st.max = bad_max;
+        st.x.max = bad_max;
+        st.offset = f64::NAN;
+        st.x.offset = f64::INFINITY;
+        rt.core_mut().drag_edge_scroll_by(id, false, 10.0);
+        rt.core_mut().drag_edge_scroll_by(id, true, 10.0);
+        assert_eq!((scroll_y(&rt, "vp").0, scroll_x_of(&rt, "vp").0), (0.0, 0.0));
+    }
+}

@@ -15,6 +15,7 @@ use crate::machine::{Attempt, Effects, Seq};
 use crate::PointerButton;
 
 use super::*;
+use crate::runtime::scroll::snap as scroll_snap;
 
 /// Default compile-time autoscroll enablement: Chromium on Windows and Linux autoscrolls on a
 /// middle click, while macOS, iOS, and Android do not. Web (`wasm32`) builds start disabled at
@@ -27,6 +28,8 @@ const RADIUS: f32 = 15.0;
 /// Speed is `RATE · d^EXPONENT` points a second for a pointer `d` points away on an axis.
 const RATE: f32 = 0.04;
 const EXPONENT: f32 = 2.2;
+/// Upper bound on autoscroll speed (points a second) so extreme distances stay finite.
+const MAX_SPEED: f32 = 100_000.0;
 /// The longest a step covers, so a late frame doesn't jump.
 const MAX_STEP: f64 = 0.05;
 
@@ -82,8 +85,8 @@ enum Effect {
 
 /// Points a second on one axis for a pointer `d` points from the origin.
 fn speed(d: f32) -> f32 {
-    if d.abs() <= RADIUS { return 0.0; }
-    RATE * d.abs().powf(EXPONENT) * d.signum()
+    if !d.is_finite() || d.abs() <= RADIUS { return 0.0; }
+    (RATE * d.abs().powf(EXPONENT)).min(MAX_SPEED) * d.signum()
 }
 
 fn velocity(views: Viewports, origin: (f32, f32), at: (f32, f32)) -> (f32, f32) {
@@ -111,7 +114,8 @@ fn step(seq: &mut Seq, state: &mut State, event: Event) -> (bool, Effects<Effect
         }
         (Event::Due { attempt, now }, State::Active { views, origin, at, held, away, last, attempt: Some(armed) }) if armed == attempt => {
             let (vx, vy) = velocity(views, origin, at);
-            let dt = (now - last).clamp(0.0, MAX_STEP);
+            let raw_dt = now - last;
+            let dt = if raw_dt.is_finite() { raw_dt.clamp(0.0, MAX_STEP) } else { 0.0 };
             *state = State::Active { views, origin, at, held, away, last: now, attempt: Some(seq.next()) };
             let mut effects = Effects::one(Effect::Scroll { views, by: (f64::from(vx) * dt, f64::from(vy) * dt) });
             effects.push(Effect::WakeAt(now));
@@ -298,7 +302,7 @@ impl RuntimeCore {
     /// A middle press at (x, y) that no element took: autoscroll the viewports there, if one can
     /// scroll. True when it started.
     pub(in crate::runtime) fn autoscroll_down(&mut self, x: f32, y: f32) -> bool {
-        if !self.pointer.autoscroll.enabled { return false; }
+        if !self.pointer.autoscroll.enabled || !x.is_finite() || !y.is_finite() { return false; }
         let start = crate::runtime::gesture_dispatch::WheelStart::At(self.raw_chain_start(x, y));
         let views = (self.scroll_at_axis_from(x, y, true, start), self.scroll_at_axis_from(x, y, false, start));
         if views == (None, None) { return false; }
@@ -307,7 +311,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn autoscroll_moved(&mut self, x: f32, y: f32) {
-        if !matches!(self.pointer.autoscroll.state, State::Active { .. }) { return; }
+        if !x.is_finite() || !y.is_finite() || !matches!(self.pointer.autoscroll.state, State::Active { .. }) { return; }
         let now = self.now_clock();
         if let Some(due) = self.pointer.autoscroll_moved((x, y), now) {
             self.wake_at(due);
@@ -396,13 +400,20 @@ impl RuntimeCore {
         let mut moved_x = false;
         if let Some(id) = views.0 {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                let before = st.x.offset;
-                st.x.offset = (st.x.offset + st.x.toward(-by.0)).clamp(0.0, st.x.max);
-                st.x.motion = XMotion::Rest;
-                st.moved();
-                if st.x.offset != before {
-                    st.note_source(crate::ScrollSource::Direct);
-                    moved_x = true;
+                if !by.0.is_finite() {
+                    if !st.x.offset.is_finite() { st.x.offset = 0.0; }
+                } else {
+                    let max = scroll_snap::clamp_max(st.x.max);
+                    let before_raw = st.x.offset;
+                    let before = scroll_snap::clean_intended(before_raw, max);
+                    let next = before + st.x.toward(-by.0);
+                    st.x.offset = if next.is_finite() { next.clamp(0.0, max) } else { before };
+                    st.x.motion = XMotion::Rest;
+                    st.moved();
+                    if st.x.offset != before_raw {
+                        st.note_source(crate::ScrollSource::Direct);
+                        moved_x = true;
+                    }
                 }
             }
             if moved_x {
@@ -414,13 +425,20 @@ impl RuntimeCore {
         if let Some(id) = views.1 {
             let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom);
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                let before = st.offset;
-                st.offset = (st.offset + by.1).clamp(0.0, st.max);
-                st.moved();
-                st.land(stick && by.1 >= 0.0);
-                if st.offset != before {
-                    st.note_source(crate::ScrollSource::Direct);
-                    moved_y = true;
+                if !by.1.is_finite() {
+                    if !st.offset.is_finite() { st.offset = 0.0; }
+                } else {
+                    let max = scroll_snap::clamp_max(st.max);
+                    let before_raw = st.offset;
+                    let before = scroll_snap::clean_intended(before_raw, max);
+                    let next = before + by.1;
+                    st.offset = if next.is_finite() { next.clamp(0.0, max) } else { before };
+                    st.moved();
+                    st.land(stick && by.1 >= 0.0);
+                    if st.offset != before_raw {
+                        st.note_source(crate::ScrollSource::Direct);
+                        moved_y = true;
+                    }
                 }
             }
             if moved_y {
