@@ -586,3 +586,62 @@ fn table_guards_overflow_non_finite_widths_treegrid_bounds_and_tsv_fill_cap() {
         4
     );
 }
+
+#[test]
+fn plan_tsv_paste_in_range_enforces_fill_byte_budget() {
+    const _: () = assert!(tsv::MAX_TSV_FILL_CELLS == 1_024 * 1_024);
+    let max_bytes = tsv::MAX_TSV_FILL_BYTES;
+
+    // 1_048_576 * 1_024 (~1 GiB) fits MAX_TSV_FILL_CELLS but exceeds MAX_TSV_FILL_BYTES.
+    let one_kb = "a".repeat(1_024);
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(1_023, 1_023))),
+            1_024,
+            1_024,
+            &one_kb,
+        )
+        .is_empty()
+    );
+
+    // 1_024 * (MAX / 1_024 + 1) exceeds the byte budget.
+    let over_chunk = "b".repeat(max_bytes / 1_024 + 1);
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(1_023, 0))),
+            1_024,
+            1,
+            &over_chunk,
+        )
+        .is_empty()
+    );
+
+    // Exact boundary: 2 * (MAX / 2) bytes succeeds.
+    let half = "c".repeat(max_bytes / 2);
+    let exact = plan_tsv_paste_in_range(
+        CellCoord::new(0, 0),
+        Some((CellCoord::new(0, 0), CellCoord::new(0, 1))),
+        1,
+        2,
+        &half,
+    );
+    assert_eq!(exact.len(), 2);
+    assert_eq!(exact[0].0, CellCoord::new(0, 0));
+    assert_eq!(exact[1].0, CellCoord::new(0, 1));
+    assert_eq!(exact[0].1.len(), max_bytes / 2);
+    assert_eq!(exact[1].1.len(), max_bytes / 2);
+    drop(exact);
+    drop(half);
+
+    // Single-cell (1x1) paste skips the multi-cell fill guard.
+    let single = plan_tsv_paste_in_range(
+        CellCoord::new(1, 2),
+        Some((CellCoord::new(1, 2), CellCoord::new(1, 2))),
+        4,
+        4,
+        &one_kb,
+    );
+    assert_eq!(single, [(CellCoord::new(1, 2), one_kb)]);
+}

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use rune::machine::Effects;
 use rune::{
-    Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text, text_input,
+    Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, col, row, text, text_input,
 };
 
 use super::*;
@@ -448,4 +448,100 @@ fn grid_edit_state_intersects_copy_cut_clear_and_paste_when_rows_shrink() {
         |_| panic!("deleted paste origin must not invoke cell reader"),
     )
     .is_empty());
+}
+
+#[test]
+fn grid_edit_state_preview_passes_keys_through_during_ime_preedit() {
+    struct App {
+        grid: GridEditState,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let editor_key = s.grid.editor_key();
+        let grid_key = s.grid.grid_key().to_owned();
+        let mut root = col().key(grid_key).size(240.0, 60.0);
+        if s.grid.is_editing() {
+            let editor = text_input(s.grid.editor(), rune::TextStyle::new(13.0, 400.0))
+                .single_line()
+                .key(editor_key)
+                .size(120.0, 24.0)
+                .label("Cell 1,1")
+                .on_edit(|a: &mut App| a.grid.editor_mut());
+            root = root.child(editor);
+        }
+        root
+    }
+
+    let mut grid = GridEditState::new().key("ime-sheet");
+    assert!(grid.begin_edit(CellCoord::new(0, 0), "orig", None, Some("r0"), None));
+    let mut rt = Runtime::new(App { grid }, view, (240.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|a, tx| tx.focus(a.grid.editor_key(), false));
+    rt.frame(0.0);
+    assert!(rt.state.grid.editor().focused);
+
+    // 1. Active IME preedit: invoke handle_editor_key_preview directly because Runtime::key
+    //    consumes composing Enter/Escape before dispatching on_key_preview.
+    rt.ime(Ime::Preedit("nihon".into(), Some((5, 5)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.grid.editor().is_composing());
+
+    for ev in [
+        KeyEvent::from(Key::Enter),
+        KeyEvent { key: Key::Enter, mods: Mods::SHIFT },
+        KeyEvent::from(Key::Escape),
+        KeyEvent::from(Key::Tab),
+        KeyEvent { key: Key::Tab, mods: Mods::SHIFT },
+    ] {
+        rt.update(move |a, tx| {
+            let outcome =
+                a.grid.handle_editor_key_preview(&ev, 3, 2, None, |i| format!("r{i}"), tx);
+            assert_eq!(outcome, GridEditorKeyOutcome::PassToEditor);
+        });
+        assert!(rt.state.grid.is_editing());
+        assert_eq!(rt.state.grid.editing_cell(), Some(CellCoord::new(0, 0)));
+        assert!(rt.state.grid.editor().is_composing());
+    }
+
+    // 2. Clearing composition via Ime::Commit restores Enter commit.
+    rt.ime(Ime::Commit("日本".into()));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.grid.editor().is_composing());
+
+    rt.update(|a, tx| {
+        let ev = KeyEvent::from(Key::Enter);
+        let outcome = a.grid.handle_editor_key_preview(&ev, 3, 2, None, |i| format!("r{i}"), tx);
+        assert!(matches!(
+            outcome,
+            GridEditorKeyOutcome::Committed(out)
+                if out.edit.as_ref().is_some_and(|e| e.value == "日本")
+        ));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.grid.is_editing());
+    assert_eq!(rt.state.grid.active_cell(), Some(CellCoord::new(1, 0)));
+
+    // 3. Clearing composition via empty Ime::Preedit restores Escape cancel.
+    rt.update(|a, _| {
+        assert!(a.grid.begin_edit(CellCoord::new(1, 0), "stay", None, Some("r1"), None));
+    });
+    rt.frame(0.0);
+    rt.update(|a, tx| tx.focus(a.grid.editor_key(), false));
+    rt.frame(0.0);
+    assert!(rt.state.grid.editor().focused);
+
+    rt.ime(Ime::Preedit("ka".into(), Some((2, 2)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.grid.editor().is_composing());
+    rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.grid.editor().is_composing());
+
+    rt.update(|a, tx| {
+        let ev = KeyEvent::from(Key::Escape);
+        let outcome = a.grid.handle_editor_key_preview(&ev, 3, 2, None, |i| format!("r{i}"), tx);
+        assert_eq!(outcome, GridEditorKeyOutcome::Consumed);
+    });
+    assert!(!rt.state.grid.is_editing());
+    assert_eq!(rt.state.grid.active_cell(), Some(CellCoord::new(1, 0)));
 }
