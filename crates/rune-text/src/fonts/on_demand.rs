@@ -23,6 +23,7 @@ use rune_core::tok::TextStyle;
 
 use crate::{Span, TextSystem};
 
+use super::shaped_runs::ShapedLayoutRuns;
 use matching::collect_matching_urls;
 
 /// Callback invoked by the on-demand registry to start fetching a font URL.
@@ -479,7 +480,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn request_on_demand_fonts(
         &mut self,
-        layout: &crate::BrokenParagraph,
+        layout: &impl ShapedLayoutRuns,
         text: &str,
         style: TextStyle,
         spans: &[Span],

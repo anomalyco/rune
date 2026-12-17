@@ -658,7 +658,7 @@ impl TextSystem {
             |ts, plan| match plan {
                 Ok((preferred, entries)) => ts.finish_system_mono_preloaded(preferred, entries),
                 Err(()) => {
-                    let _fallback = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
+                    let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
                     let (preferred, fallback_paths) = collect_system_mono_paths();
                     let mut names = Vec::new();
                     if let Some((family, files)) = preferred {
@@ -683,7 +683,7 @@ impl TextSystem {
             // immediately; `finish_system_mono_preloaded` merges the full stack once it arrives.
             #[cfg(any(target_vendor = "apple", windows))]
             if let Some(primary) = super::platform::primary_mono_file(SYSTEM_MONO_FAMILIES) {
-                let _fb = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
+                let _fb = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
                 let added = self.load_font_files(vec![primary]);
                 let mut names: Vec<String> = SYSTEM_MONO_FAMILIES
                     .iter()
@@ -741,59 +741,5 @@ impl TextSystem {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-
-    #[test]
-    fn failed_async_enqueue_rolls_back_pending_script_and_slot_bits() {
-        let arab_idx = fallback::SCRIPT_FONTS
-            .iter()
-            .position(|f| f.script == b"Arab")
-            .expect("Arab script entry");
-        let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
-        ts.set_async_fallback_waker(Some(Arc::new(|| {})));
-        ts.fallbacks.async_load.fail_enqueue = true;
-
-        let resolved = ts.resolve_three_tier(
-            None,
-            (),
-            Option::<()>::None,
-            |ts, ()| {
-                ts.fallbacks.async_load.mark_script_pending(arab_idx);
-                FallbackJob::Script {
-                    index: arab_idx,
-                    sample: 'گ',
-                    locale: Some("pa-Arab-PK".to_owned()),
-                    also_mono_scripts: ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts),
-                }
-            },
-            |()| unreachable!("async path must not sync-load"),
-            |_, ()| false,
-        );
-        assert!(!resolved);
-        assert!(
-            !ts.fallbacks.async_load.is_script_pending(arab_idx),
-            "failed worker enqueue must roll back the pending script bit"
-        );
-        assert!(
-            !ts.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts),
-            "failed worker enqueue must roll back FallbackSlot::MonoScripts"
-        );
-
-        let math_resolved = ts.resolve_three_tier(
-            Some(FallbackSlot::Math),
-            (),
-            Option::<()>::None,
-            |_, ()| FallbackJob::Math,
-            |()| unreachable!("async path must not sync-load"),
-            |_, ()| false,
-        );
-        assert!(!math_resolved);
-        assert!(
-            !ts.fallbacks.async_load.is_pending(FallbackSlot::Math),
-            "failed worker enqueue must roll back pending slot state"
-        );
-    }
-}
+#[path = "dispatch_tests.rs"]
+mod tests;

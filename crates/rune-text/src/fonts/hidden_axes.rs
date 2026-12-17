@@ -9,7 +9,7 @@ use rune_font::{FontRef, tags};
 /// default, in SF Mono the Light instance's thin horizontal strokes. Instances at another value
 /// of a visible axis (a width or optical size) only count when no instance is at the defaults;
 /// of several at one weight (SF's grades), the one nearest the hidden defaults counts.
-pub(crate) fn hidden_axes(font: &FontRef<'_>, weight: f32) -> Vec<crate::engine::Variation> {
+pub(crate) fn hidden_axes(font: &FontRef<'_>, weight: f32) -> Vec<rune_text_types::engine_types::Variation> {
     let Ok(Some(fvar)) = font.fvar() else { return Vec::new() };
     let axes: Vec<_> = fvar.axes().map(|a| (a.tag, a.default_value.to_f32(), a.is_hidden())).collect();
     let Some(wght) = axes.iter().position(|a| a.0 == tags::WGHT) else { return Vec::new() };
@@ -49,6 +49,6 @@ pub(crate) fn hidden_axes(font: &FontRef<'_>, weight: f32) -> Vec<crate::engine:
         .iter()
         .zip(values)
         .filter(|&(&i, v)| (v - axes[i].1).abs() >= 1e-3)
-        .map(|(&i, v)| crate::engine::Variation::new(axes[i].0.to_bytes(), v))
+        .map(|(&i, v)| rune_text_types::engine_types::Variation::new(axes[i].0.to_bytes(), v))
         .collect()
 }

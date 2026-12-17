@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use crate::segmenter::grapheme_indices;
+use rune_text_types::segmenter::grapheme_indices;
 
 /// Why a byte range is routed ahead of the style's own fonts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

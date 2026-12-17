@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::segmenter::grapheme_indices;
+use rune_text_types::segmenter::grapheme_indices;
 
 use super::{Route, is_emoji, is_keyboard_symbol, is_math_alphanumeric, is_math_operator, is_math_symbol, routes, routes_into};
 

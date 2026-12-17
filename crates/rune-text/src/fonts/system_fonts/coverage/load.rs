@@ -71,7 +71,7 @@ impl TextSystem {
         style: rune_core::tok::TextStyle,
         #[cfg_attr(not(any(windows, all(test, not(target_arch = "wasm32")))), allow(unused_variables))]
         spans: &[crate::Span],
-        mono_spans: &crate::layout::span_map::SpanMap<()>,
+        mono_spans: &rune_text_types::span::map::SpanMap<()>,
         span_styles: &[crate::SpanStyle],
         routes: &[(std::ops::Range<usize>, fallback::Route)],
         language: Option<crate::fonts::locale::Language>,
@@ -408,7 +408,7 @@ impl TextSystem {
         let cjk_done = cjk_done.unwrap_or_else(|| self.fallbacks.cjk.contains(&locale));
         // The first system font a launch loads, for its trace (`marks`).
         rune_core::marks::mark("text.fallback.begin");
-        let _fallback = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
+        let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
         for (i, ch) in scripts {
             self.load_script_fallback_maybe_async(i, ch, locale.as_deref());
         }
@@ -532,7 +532,7 @@ impl TextSystem {
         if overrides.is_empty() || !self.allows_system_fonts() {
             return;
         }
-        let empty_mono = crate::layout::span_map::SpanMap::empty();
+        let empty_mono = rune_text_types::span::map::SpanMap::empty();
         for (range, lang) in overrides {
             let Some(slice) = text.get(range.clone()) else { continue };
             if slice.is_ascii() || !slice.chars().any(is_cjk) {

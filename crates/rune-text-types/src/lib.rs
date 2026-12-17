@@ -17,6 +17,8 @@ pub mod hash;
 pub mod icon;
 pub mod locale;
 pub mod positioned;
+#[doc(hidden)]
+pub mod profile;
 pub mod raster;
 pub mod segmenter;
 pub mod span;

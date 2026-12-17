@@ -1,9 +1,9 @@
 //! Run matching and coverage checks for on-demand font rules against a shaped Parley layout.
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use crate::fonts::css::FontFamilyName;
-use crate::{BrokenParagraph, PositionedItem};
+use crate::fonts::shaped_runs::ShapedLayoutRuns;
 
 use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth};
@@ -93,7 +93,7 @@ pub(super) fn collect_matching_urls(
     state: &mut OnDemandState,
     aliases: &FamilyAliases,
     fonts: &FontCollection,
-    layout: &BrokenParagraph,
+    layout: &impl ShapedLayoutRuns,
     text: &str,
     style: TextStyle,
     spans: &[Span],
@@ -226,54 +226,25 @@ pub(super) fn collect_matching_urls(
     }
 
     if state.has_idle_fallback_rules() {
-        for line in layout.lines() {
-            for item in line.items() {
-                let PositionedItem::GlyphRun(gr) = item else {
-                    continue;
-                };
-                let run = gr.run();
-                if crate::is_hidden_size(run.font_size()) {
-                    continue;
-                }
-                #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-                let is_platform = crate::fonts::platform_face::is_blob(run.font().blob.id());
-                #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
-                let is_platform = false;
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        let is_platform: fn(u64) -> bool = crate::fonts::platform_face::is_blob;
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+        let is_platform: fn(u64) -> bool = |_| false;
 
-                if is_platform {
-                    let r = run.text_range();
-                    let start = r.start.min(text.len());
-                    let end = r.end.min(text.len());
-                    if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
-                        for (rel, ch) in text[start..end].char_indices() {
-                            let (weight, italic) = span_weight_italic(style, spans, start + rel);
-                            match_uncovered(state, &mut urls, ch, weight, italic);
-                            if !state.has_idle_fallback_rules() {
-                                return urls;
-                            }
-                        }
-                    }
-                } else if gr.glyphs().any(|g| g.id == 0) {
-                    for cluster in run.visual_clusters() {
-                        if !cluster.glyphs().any(|g| g.id == 0) {
-                            continue;
-                        }
-                        let cr = cluster.text_range();
-                        let start = cr.start.min(text.len());
-                        let end = cr.end.min(text.len());
-                        if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
-                            for (rel, ch) in text[start..end].char_indices() {
-                                let (weight, italic) = span_weight_italic(style, spans, start + rel);
-                                match_uncovered(state, &mut urls, ch, weight, italic);
-                                if !state.has_idle_fallback_rules() {
-                                    return urls;
-                                }
-                            }
-                        }
+        layout.for_each_uncovered_range(is_platform, |range| {
+            let start = range.start.min(text.len());
+            let end = range.end.min(text.len());
+            if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                for (rel, ch) in text[start..end].char_indices() {
+                    let (weight, italic) = span_weight_italic(style, spans, start + rel);
+                    match_uncovered(state, &mut urls, ch, weight, italic);
+                    if !state.has_idle_fallback_rules() {
+                        return ControlFlow::Break(());
                     }
                 }
             }
-        }
+            ControlFlow::Continue(())
+        });
     }
 
     urls

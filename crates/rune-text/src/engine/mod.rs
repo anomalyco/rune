@@ -116,6 +116,76 @@ impl rune_text_types::EditParagraph for BrokenParagraph {
     }
 }
 
+impl crate::fonts::shaped_runs::ShapedLayoutRuns for BrokenParagraph {
+    fn for_each_visible_run(
+        &self,
+        mut f: impl FnMut(std::ops::Range<usize>, f32, &crate::fonts::blob::FontBlob, u32) -> std::ops::ControlFlow<()>,
+    ) {
+        for line in self.lines() {
+            for run in line.runs() {
+                let font_size = run.font_size();
+                if rune_text_types::is_hidden_size(font_size) {
+                    continue;
+                }
+                let font = run.font();
+                if f(run.text_range(), font_size, &font.blob, font.index).is_break() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn for_each_nonempty_run(
+        &self,
+        mut f: impl FnMut(std::ops::Range<usize>, &crate::fonts::blob::FontBlob, u32) -> std::ops::ControlFlow<()>,
+    ) {
+        for line in self.lines() {
+            for run in line.runs() {
+                let range = run.text_range();
+                if range.is_empty() {
+                    continue;
+                }
+                let font = run.font();
+                if f(range, &font.blob, font.index).is_break() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn for_each_uncovered_range(
+        &self,
+        is_platform_blob: fn(u64) -> bool,
+        mut f: impl FnMut(std::ops::Range<usize>) -> std::ops::ControlFlow<()>,
+    ) {
+        for line in self.lines() {
+            for item in line.items() {
+                let PositionedItem::GlyphRun(gr) = item else {
+                    continue;
+                };
+                let run = gr.run();
+                if rune_text_types::is_hidden_size(run.font_size()) {
+                    continue;
+                }
+                if is_platform_blob(run.font().blob.id()) {
+                    if f(run.text_range()).is_break() {
+                        return;
+                    }
+                } else if gr.glyphs().any(|g| g.id == 0) {
+                    for cluster in run.visual_clusters() {
+                        if !cluster.glyphs().any(|g| g.id == 0) {
+                            continue;
+                        }
+                        if f(cluster.text_range()).is_break() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Stack-inline resolved family stack (up to 8 [`FamilyId`]s inline with zero heap allocation).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FamilyStack {

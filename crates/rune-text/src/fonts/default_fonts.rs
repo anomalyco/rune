@@ -218,15 +218,21 @@ pub(crate) fn embedded_inter_blob(index: usize) -> &'static Blob {
     &blobs[index]
 }
 
-/// Whether `font` is one of the bundled cut-Inter faces (`0..3`), checked in O(1) by comparing its
-/// `Blob` ID against the cached handles without locking or allocating.
+/// Whether `blob_id` matches one of the bundled cut-Inter faces (`0..3`), checked in O(1) against
+/// the cached handles without locking or allocating.
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), test))]
 #[inline]
-pub(crate) fn is_embedded_inter_font(font: &crate::engine::ShapedFace) -> bool {
-    let id = font.blob.id();
+pub(crate) fn is_embedded_inter_blob_id(blob_id: u64) -> bool {
     EMBEDDED_INTER_BLOBS
         .get()
-        .is_some_and(|blobs| blobs.iter().any(|b| b.id() == id))
+        .is_some_and(|blobs| blobs.iter().any(|b| b.id() == blob_id))
+}
+
+/// Thin compatibility wrapper over [`is_embedded_inter_blob_id`] for tests outside `default_fonts`.
+#[cfg(test)]
+#[inline]
+pub(crate) fn is_embedded_inter_font(font: &crate::engine::ShapedFace) -> bool {
+    is_embedded_inter_blob_id(font.blob.id())
 }
 
 /// Pre-inflates the raw DEFLATE payloads for every native bundled Inter face in `mask` into the
