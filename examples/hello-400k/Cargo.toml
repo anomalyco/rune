@@ -5,11 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# Keep `text-system` (which adds `lite-api` alongside `text-system-core`, matching `rune-el`'s
-# unconditional `rune-text/lite-api` edge) so unifying `flat-core` with `full-runtime` without
-# `text-full` retains `SystemTextEngine` rendering; narrow Linux/Windows to `text-system-core`
-# once `rune-el` gates `lite-api` (or `rune-text::lite_api` switches its guards to `text-system-core`).
-rune = { workspace = true, default-features = false, features = ["text-system"] }
+# Request `text-system-core` instead of the `text-system` umbrella (which also enables
+# `rune-text/lite-api`). Because `rune-text::lite_api` gates `SystemTextEngine` delegation on
+# `text-system-core` (#9053), full-runtime builds without `text-full` (Apple, Android, or unified
+# `flat-core` + `full-runtime`) keep `SystemTextEngine` rendering via `rune` / `rune-runtime`'s
+# `rune-text/lite-api` edge, while `flat-core` targets (Linux, Windows) no longer ask for `lite-api`.
+rune = { workspace = true, default-features = false, features = ["text-system-core"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rune = { workspace = true, default-features = false, features = ["direct-vulkan", "flat-core"] }
