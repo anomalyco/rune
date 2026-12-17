@@ -276,7 +276,8 @@ fn cs_main(@builtin(local_invocation_index) vid: u32) {
     *p += 0.25;
 
     let ro = read_uniform(&u_val) + read_storage(&ro_val);
-    out_buf[0u] = v_out.a + v_out.b + g_priv + f32(g_wg) + acc + pair_arr[0u] + arr[0u] + ro;
+    write_storage_sig(&out_buf[0u]);
+    out_buf[1u] = v_out.a + v_out.b + g_priv + f32(g_wg) + acc + pair_arr[0u] + arr[0u] + ro;
 }
 "#;
     let validated = parse_and_validate(src).expect("validate ptr shader");
@@ -319,18 +320,26 @@ fn cs_main(@builtin(local_invocation_index) vid: u32) {
         "fill(v_out, vid);",
         "bump_priv(g_priv);",
         "bump_wg(g_wg);",
-        "uint _rune_idx_0 = (uint)(side_effect());",
-        "arr[_rune_idx_0] += 1.0;",
-        "arr[_rune_idx_0] += 2.0;",
-        "arr[_rune_idx_0] += 0.5;",
+        "const uint _ptr_idx_0 = (uint)(side_effect());",
+        "arr[_ptr_idx_0] += 1.0;",
+        "arr[_ptr_idx_0] += 2.0;",
+        "arr[_ptr_idx_0] += 0.5;",
         "const float _rune_loc_p_0 = 5.0;",
         "shadow_sum += _rune_loc_p_0;",
-        "arr[_rune_idx_0] += shadow_sum;",
+        "arr[_ptr_idx_0] += shadow_sum;",
         "acc += 1.5;",
-        "arr[_rune_idx_0] += 0.25;",
+        "arr[_ptr_idx_0] += 0.25;",
+        "float _inout_1 = asfloat(out_buf.Load(((uint)(0u) * 4u)));",
+        "write_storage_sig(_inout_1);",
+        "out_buf.Store(((uint)(0u) * 4u), asuint(_inout_1));",
     ] {
         assert!(hlsl.source.contains(expected), "missing `{expected}` in:\n{}", hlsl.source);
     }
+    assert!(
+        !hlsl.source.contains("write_storage_sig(asfloat("),
+        "raw storage inout arg must use copy-in/copy-out temp:\n{}",
+        hlsl.source
+    );
     assert!(!hlsl.source.contains("fill((v_out)"), "unexpected parens on inout arg:\n{}", hlsl.source);
     let cs_body = &hlsl.source[hlsl.source.find("void cs_main").expect("cs_main")..];
     assert_eq!(
@@ -574,4 +583,160 @@ fn fs_out() -> FragOut2 {
     assert!(fs_out.source.contains("float4 color : SV_Target0;"), "HLSL:\n{}", fs_out.source);
     assert!(fs_out.source.contains("SharedIo fs_out()"), "HLSL:\n{}", fs_out.source);
     verify_hlsl_with_fxc("aliased_io_fs_out", &fs_out.source, &fs_out.entry_points);
+}
+
+#[test]
+fn storage_ptr_copy_in_out_and_index_value_capture_compile_fxc() {
+    let src = r#"
+struct Holder {
+    a: f32,
+    b: f32,
+};
+
+var<private> g_idx: u32 = 0u;
+@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out_holder: Holder;
+
+fn next_idx() -> u32 {
+    let cur = g_idx;
+    g_idx += 1u;
+    return cur & 3u;
+}
+
+fn set_val(p: ptr<storage, f32, read_write>) {
+    *p = 7.0;
+}
+
+fn bump_and_get(p: ptr<storage, f32, read_write>) -> f32 {
+    *p += 1.0;
+    return *p;
+}
+
+@compute @workgroup_size(1)
+fn cs_main(@builtin(local_invocation_index) vid: u32) {
+    var arr: array<f32, 2> = array<f32, 2>(0.0, 0.0);
+    var i: u32 = 0u;
+    let p = &arr[i];
+    i = 1u;
+    *p = 2.0;
+
+    var si: u32 = 0u;
+    let sp = &out_buf[si];
+    si = 2u;
+    set_val(sp);
+
+    set_val(&out_buf[next_idx()]);
+    set_val(&out_holder.b);
+
+    let got = bump_and_get(&out_buf[1u]);
+    if ((vid == 0u) && (bump_and_get(&out_buf[3u]) > 0.0)) {
+        out_holder.a = got + arr[0u] + arr[1u];
+    }
+}
+"#;
+    let hlsl = compile_to_hlsl(src, &HlslOptions::default()).expect("compile storage ptr shader");
+    for expected in [
+        "const uint _ptr_idx_0 = (uint)(i);",
+        "arr[_ptr_idx_0] = 2.0;",
+        "const uint _ptr_idx_1 = (uint)(si);",
+        "float _inout_2 = asfloat(out_buf.Load(((uint)(_ptr_idx_1) * 4u)));",
+        "set_val(_inout_2);",
+        "out_buf.Store(((uint)(_ptr_idx_1) * 4u), asuint(_inout_2));",
+        "const uint _ptr_idx_3 = (uint)(next_idx());",
+        "float _inout_4 = asfloat(out_buf.Load(((uint)(_ptr_idx_3) * 4u)));",
+        "set_val(_inout_4);",
+        "out_buf.Store(((uint)(_ptr_idx_3) * 4u), asuint(_inout_4));",
+        "float _inout_5 = asfloat(out_holder.Load(4u));",
+        "set_val(_inout_5);",
+        "out_holder.Store(4u, asuint(_inout_5));",
+        "float _inout_6 = asfloat(out_buf.Load(((uint)(1u) * 4u)));",
+        "float _rune_ret_7 = bump_and_get(_inout_6);",
+        "out_buf.Store(((uint)(1u) * 4u), asuint(_inout_6));",
+        "const float got = _rune_ret_7;",
+        "bool _rune_sc_8 = (vid == 0u); if (_rune_sc_8) { float _inout_9 = asfloat(out_buf.Load(((uint)(3u) * 4u))); float _rune_ret_10 = bump_and_get(_inout_9); out_buf.Store(((uint)(3u) * 4u), asuint(_inout_9)); _rune_sc_8 = (_rune_ret_10 > 0.0); }",
+    ] {
+        assert!(hlsl.source.contains(expected), "missing `{expected}` in:\n{}", hlsl.source);
+    }
+    assert!(!hlsl.source.contains("arr[i] = 2.0;"), "HLSL:\n{}", hlsl.source);
+    let cs_body = &hlsl.source[hlsl.source.find("void cs_main").expect("cs_main")..];
+    assert_eq!(cs_body.matches("next_idx(").count(), 1, "HLSL:\n{cs_body}");
+    verify_hlsl_with_fxc("storage_ptr_copy_in_out", &hlsl.source, &hlsl.entry_points);
+
+    let bad_src = r#"
+@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
+fn write_arr(p: ptr<storage, array<f32>, read_write>) { (*p)[0u] = 1.0; }
+@compute @workgroup_size(1) fn cs_main() { write_arr(&out_buf); }
+"#;
+    let err = compile_to_hlsl(bad_src, &HlslOptions::default())
+        .expect_err("reject unsized raw storage array inout");
+    assert!(err.to_string().contains("raw storage place"), "unexpected error: {err}");
+}
+
+#[test]
+fn duplicate_sampler_index_srv_registers_fall_back_without_collision() {
+    let src = r#"
+@group(0) @binding(0) var s0: sampler;
+@group(1) @binding(0) var s1: sampler;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return textureSample(tex, s0, uv) + textureSample(tex, s1, uv);
+}
+"#;
+    let mut opts = HlslOptions::default();
+    opts.sampler_index_buffers.insert(0, (0, 2));
+    opts.sampler_index_buffers.insert(1, (0, 2));
+    opts.resource_map.insert((0, 0), (0, 0));
+    opts.resource_map.insert((1, 0), (0, 0));
+    opts.resource_map.insert((0, 1), (0, 0));
+    let hlsl = compile_to_hlsl(src, &opts).expect("compile duplicate sampler index SRVs");
+    for expected in [
+        "StructuredBuffer<uint> _SamplerIdx_0 : register(t2, space0);",
+        "StructuredBuffer<uint> _SamplerIdx_1 : register(t1, space0);",
+        "Texture2D<float4> tex : register(t0, space0);",
+    ] {
+        assert!(hlsl.source.contains(expected), "missing `{expected}` in:\n{}", hlsl.source);
+    }
+    assert_no_duplicate_registers(&hlsl.source);
+    verify_hlsl_with_fxc("duplicate_sampler_index_srv", &hlsl.source, &hlsl.entry_points);
+}
+
+#[test]
+fn escaped_global_shadow_renames_colliding_param_and_local() {
+    let src = r#"
+@group(0) @binding(0) var sample: sampler;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> Buffer: f32;
+
+fn use_escaped(_r_sample: sampler, _r_Buffer: f32, uv: vec2<f32>) -> vec4<f32> {
+    return textureSample(tex, _r_sample, uv) + vec4<f32>(_r_Buffer + Buffer, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let _r_Buffer: f32 = 1.0;
+    return use_escaped(sample, _r_Buffer, uv);
+}
+"#;
+    let mut opts = HlslOptions { entry_point: Some("fs_main".to_owned()), ..Default::default() };
+    opts.sampler_index_buffers.insert(0, (0, 2));
+    opts.resource_map.insert((0, 0), (0, 0));
+    opts.resource_map.insert((0, 1), (0, 0));
+    let hlsl = compile_to_hlsl(src, &opts).expect("compile escaped shadow");
+    for expected in [
+        "#define _r_sample _SamplerHeap[_SamplerIdx_0[0]]",
+        "cbuffer _U__r_Buffer : register(b0, space0) { float _r_Buffer; };",
+        "float4 use_escaped(SamplerState _rune_loc__r_sample_0, float _rune_loc__r_Buffer_1, float2 uv)",
+        "tex.Sample(_rune_loc__r_sample_0, uv)",
+        "(_rune_loc__r_Buffer_1 + _r_Buffer)",
+        "const float _rune_loc__r_Buffer_0 = 1.0;",
+        "return use_escaped(_r_sample, _rune_loc__r_Buffer_0, uv);",
+    ] {
+        assert!(hlsl.source.contains(expected), "missing `{expected}` in:\n{}", hlsl.source);
+    }
+    assert!(!hlsl.source.contains("SamplerState _r_sample"), "HLSL:\n{}", hlsl.source);
+    assert!(!hlsl.source.contains("float _r_Buffer,"), "HLSL:\n{}", hlsl.source);
+    assert_no_duplicate_registers(&hlsl.source);
+    verify_hlsl_with_fxc("escaped_global_shadow", &hlsl.source, &hlsl.entry_points);
 }

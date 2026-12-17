@@ -8,10 +8,11 @@ use std::fmt::Write as _;
 
 use super::bindings::Reachability;
 use super::helpers::{entry_stage, hlsl_type_from_resolved};
+use super::storage::{IndexCache, RawStoragePlace, raw_load_expr, raw_store_stmt, unwrap_addr_of};
 use super::{HlslOptions, HlslWriter, IoKind};
-use crate::wgsl::WgslStage;
-use crate::wgsl::ast::{AccessMode, AddressSpace, Expr, TemplateArg, TypeExpr, UnOp};
-use crate::wgsl::check::{GlobalBindingInfo, Type, ValidatedModule};
+use crate::wgsl::{WgslError, WgslStage};
+use crate::wgsl::ast::{AccessMode, AddressSpace, Expr, Literal, TemplateArg, TypeExpr, UnOp};
+use crate::wgsl::check::{GlobalBindingInfo, Scalar, Type, ValidatedModule};
 
 const CLASS_CBV: u8 = 1 << 0;
 const CLASS_SRV: u8 = 1 << 1;
@@ -186,11 +187,17 @@ pub(super) fn collect_io_struct_kinds(
     kinds
 }
 
+#[derive(Clone)]
+pub(super) enum PtrTarget {
+    Lvalue(String),
+    RawStorage(RawStoragePlace),
+}
+
 pub(super) struct LocalScope {
     locals: HashMap<String, String>,
     arrays: HashMap<String, String>,
     renames: HashMap<String, String>,
-    ptrs: HashMap<String, String>,
+    ptrs: HashMap<String, PtrTarget>,
 }
 
 fn format_resolved_param_type(ty: &Type) -> (String, String, Option<String>) {
@@ -285,13 +292,153 @@ impl HlslWriter<'_> {
         }
     }
 
+    fn record_emit_error(&self, err: WgslError) {
+        let mut slot = self.emit_error.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
+
+    fn is_raw_storage_value_type(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Scalar(Scalar::U32 | Scalar::I32 | Scalar::F32)
+            | Type::Atomic(Scalar::U32 | Scalar::I32)
+            | Type::Vec(_, Scalar::U32 | Scalar::I32 | Scalar::F32)
+            | Type::Mat(_, _, Scalar::F32) => true,
+            Type::Struct(sn) => self.module.struct_layout_for(sn, false).is_some_and(|sl| {
+                !sl.fields.iter().any(|fl| matches!(fl.ty, Type::Array { len: None, .. }))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Emits a pointer subscript expression, hoisting every non-literal index (including plain
+    /// variables) into a fresh `const` temporary so later mutations cannot redirect the pointer.
+    pub(super) fn emit_ptr_index_captured(&self, index: &Expr) -> String {
+        let emitted = self.emit_expr(index);
+        if !self.in_function_body || matches!(index, Expr::Lit(Literal::Int(..))) {
+            return emitted;
+        }
+        let ty = if self.infer_hlsl_expr_type(index) == "int" { "int" } else { "uint" };
+        let tmp = self.alloc_temp("_ptr_idx");
+        self.hoisted_stmts.borrow_mut().push(format!("const {ty} {tmp} = ({ty})({emitted});"));
+        tmp
+    }
+
+    fn emit_ptr_place_captured(&self, expr: &Expr) -> String {
+        match expr {
+            Expr::Index { base, index } => {
+                let b = self.emit_ptr_place_captured(base);
+                let i = self.emit_ptr_index_captured(index);
+                format!("{b}[{i}]")
+            }
+            Expr::Member { base, field } => {
+                format!("{}.{}", self.emit_ptr_place_captured(base), hlsl_ident(field))
+            }
+            Expr::Unary { op: UnOp::AddrOf | UnOp::Deref, expr: inner } => {
+                self.emit_ptr_place_captured(inner)
+            }
+            _ => self.emit_expr(expr),
+        }
+    }
+
+    /// Lowers user-function calls with `inout` parameters, performing copy-in / copy-out through
+    /// hoisted temporaries whenever an `inout` argument resolves to a raw storage buffer (whose
+    /// `.Load()` result is not a writable lvalue in FXC SM 5.1).
+    pub(super) fn try_emit_user_inout_call(&self, callee: &str, args: &[Expr]) -> Option<String> {
+        if !self.in_function_body {
+            return None;
+        }
+        let decl = self.module.ast.functions.iter().find(|f| f.name == callee)?;
+        if decl.params.len() != args.len()
+            || !decl
+                .params
+                .iter()
+                .any(|p| self.resolve_hlsl_ptr_param(&p.ty).is_some_and(|(q, ..)| q == "inout "))
+        {
+            return None;
+        }
+        let mut emitted_args = Vec::with_capacity(args.len());
+        let mut writebacks: Vec<(RawStoragePlace, String)> = Vec::new();
+        for (arg, param) in args.iter().zip(&decl.params) {
+            let is_inout =
+                self.resolve_hlsl_ptr_param(&param.ty).is_some_and(|(q, ..)| q == "inout ");
+            if is_inout
+                && let Some(place) =
+                    self.resolve_raw_storage_place_with(unwrap_addr_of(arg), IndexCache::NonLiteral)
+            {
+                if !place.is_rw || !self.is_raw_storage_value_type(&place.ty) {
+                    self.record_emit_error(WgslError::msg(format!(
+                        "HLSL: cannot pass raw storage place to mutable pointer parameter '{}' of '{}'",
+                        param.name, callee
+                    )));
+                    emitted_args.push("0".to_owned());
+                    continue;
+                }
+                let tmp = self.alloc_temp("_inout");
+                emitted_args.push(tmp.clone());
+                writebacks.push((place, tmp));
+            } else {
+                emitted_args.push(self.emit_expr(arg));
+            }
+        }
+        let fn_name =
+            if entry_stage(&decl.attrs).is_some() { decl.name.clone() } else { hlsl_ident(callee) };
+        let call = format!("{fn_name}({})", emitted_args.join(", "));
+        if writebacks.is_empty() {
+            return Some(call);
+        }
+        {
+            let mut hoisted = self.hoisted_stmts.borrow_mut();
+            for (place, tmp) in &writebacks {
+                let ty = hlsl_type_from_resolved(&place.ty);
+                let load = raw_load_expr(&place.buf, &place.off, &place.ty, true);
+                hoisted.push(format!("{ty} {tmp} = {load};"));
+            }
+        }
+        let result = match decl.return_ty.as_ref() {
+            Some(ret_ty) => {
+                let ret_str = self.hlsl_type_expr(ret_ty);
+                if ret_str == "void" {
+                    self.hoisted_stmts.borrow_mut().push(format!("{call};"));
+                    String::new()
+                } else {
+                    let ret_tmp = self.alloc_temp("_rune_ret");
+                    let decl_stmt =
+                        if let Some((b, d, _)) = self.resolve_hlsl_type_array_dims(ret_ty) {
+                            format!("{b} {ret_tmp}{d} = {call};")
+                        } else {
+                            format!("{ret_str} {ret_tmp} = {call};")
+                        };
+                    self.hoisted_stmts.borrow_mut().push(decl_stmt);
+                    ret_tmp
+                }
+            }
+            None => {
+                self.hoisted_stmts.borrow_mut().push(format!("{call};"));
+                String::new()
+            }
+        };
+        let mut hoisted = self.hoisted_stmts.borrow_mut();
+        for (place, tmp) in &writebacks {
+            hoisted.push(format!("{};", raw_store_stmt(&place.buf, &place.off, &place.ty, tmp)));
+        }
+        Some(result)
+    }
+
     /// Binds a function-local pointer `let` (`let p = &place;` or `let p = other_ptr;`) to its
-    /// resolved HLSL lvalue in `ptr_lets`, hoisting any dynamic subscript once via
-    /// `emit_lhs_cached`. Returns `true` when the binding was handled as a pointer alias.
+    /// resolved HLSL target in `ptr_lets`, hoisting every non-literal subscript into a `const`
+    /// temporary at binding time. Returns `true` when handled as a pointer alias.
     pub(super) fn try_bind_ptr_let(&mut self, name: &str, init: &Expr) -> bool {
         let (target, arr_elem, scalar_ty) = match init {
             Expr::Unary { op: UnOp::AddrOf, expr: place } => {
-                let target = self.emit_lhs_cached(place);
+                let target = if let Some(raw) =
+                    self.resolve_raw_storage_place_with(place, IndexCache::NonLiteral)
+                {
+                    PtrTarget::RawStorage(raw)
+                } else {
+                    PtrTarget::Lvalue(self.emit_ptr_place_captured(place))
+                };
                 let arr_elem = self.resolve_place_array_elem(place);
                 let scalar_ty =
                     if arr_elem.is_none() { Some(self.infer_hlsl_expr_type(place)) } else { None };

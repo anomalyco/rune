@@ -28,7 +28,7 @@ use bindings::{
 };
 use helpers::*;
 use io::{hlsl_param_io, hlsl_return_io};
-use ptr::collect_io_struct_kinds;
+use ptr::{PtrTarget, collect_io_struct_kinds};
 use super::{WgslError, WgslStage};
 
 /// Options controlling WGSL -> HLSL SM 5.1 translation.
@@ -86,7 +86,7 @@ pub(super) struct HlslWriter<'a> {
     pub(super) global_array_elems: HashMap<String, String>,
     pub(super) locals: HashMap<String, String>,
     pub(super) local_array_elems: HashMap<String, String>,
-    pub(super) ptr_lets: HashMap<String, String>,
+    pub(super) ptr_lets: HashMap<String, PtrTarget>,
     pub(super) local_renames: HashMap<String, String>,
     reserved_names: HashSet<String>,
     local_rename_counter: u64,
@@ -98,6 +98,7 @@ pub(super) struct HlslWriter<'a> {
     pub(super) in_function_body: bool,
     pub(super) hoisted_stmts: RefCell<Vec<String>>,
     temp_counter: Cell<u64>,
+    pub(super) emit_error: RefCell<Option<WgslError>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,6 +150,7 @@ impl<'a> HlslWriter<'a> {
             in_function_body: false,
             hoisted_stmts: RefCell::new(Vec::new()),
             temp_counter: Cell::new(0),
+            emit_error: RefCell::new(None),
         }
     }
 
@@ -226,6 +228,9 @@ impl<'a> HlslWriter<'a> {
                 }
                 self.write_function(f, Some(stage))?;
             }
+        }
+        if let Some(err) = self.emit_error.borrow_mut().take() {
+            return Err(err);
         }
         Ok(())
     }
@@ -309,7 +314,7 @@ impl<'a> HlslWriter<'a> {
                 self.locals.insert(p.name.clone(), base_ty.clone());
             }
             if is_ptr {
-                self.ptr_lets.insert(p.name.clone(), pname.clone());
+                self.ptr_lets.insert(p.name.clone(), PtrTarget::Lvalue(pname.clone()));
             }
             write!(self.out, "{mods}{ptr_mod}{base_ty} {pname}{dims}{sem}").ok();
         }
@@ -330,19 +335,21 @@ impl<'a> HlslWriter<'a> {
     }
 
     fn alloc_local_ident(&mut self, name: &str) -> String {
-        let shadows = self.locals.contains_key(name)
-            || self.local_array_elems.contains_key(name)
-            || self.ptr_lets.contains_key(name)
+        let escaped = hlsl_ident(name);
+        let shadows_ident = |other: &str| hlsl_ident(other) == escaped;
+        let shadows = self.locals.keys().any(|k| shadows_ident(k))
+            || self.local_array_elems.keys().any(|k| shadows_ident(k))
+            || self.ptr_lets.keys().any(|k| shadows_ident(k))
             || self
                 .module
                 .globals()
                 .iter()
-                .any(|g| g.name == name && self.reachable.includes_global(&g.name))
-            || self.const_map.contains_key(name)
-            || self.module.ast.overrides.iter().any(|o| o.name == name);
+                .any(|g| self.reachable.includes_global(&g.name) && shadows_ident(&g.name))
+            || self.const_map.keys().any(|k| shadows_ident(*k))
+            || self.module.ast.overrides.iter().any(|o| shadows_ident(&o.name));
         if !shadows {
             self.local_renames.remove(name);
-            return hlsl_ident(name);
+            return escaped;
         }
         loop {
             let candidate = format!("_rune_loc_{name}_{}", self.local_rename_counter);

@@ -11,8 +11,24 @@ use super::helpers::{
     assign_to_bin_op, collect_hlsl_buffer_structs, hlsl_ident, hlsl_type_from_resolved,
     is_abstract_literal,
 };
+use super::ptr::PtrTarget;
 use crate::wgsl::ast::{AccessMode, AssignOp, Expr, UnOp};
 use crate::wgsl::check::{Scalar, Type};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndexCache {
+    None,
+    NonTrivial,
+    NonLiteral,
+}
+
+#[derive(Clone)]
+pub(super) struct RawStoragePlace {
+    pub(super) buf: String,
+    pub(super) is_rw: bool,
+    pub(super) off: String,
+    pub(super) ty: Type,
+}
 
 /// Strips leading address-of (`&`) operators from a place expression.
 pub(super) fn unwrap_addr_of(mut expr: &Expr) -> &Expr {
@@ -208,53 +224,77 @@ impl<'a> HlslWriter<'a> {
         self.raw_storage.keys().any(|name| self.is_rw_storage(name))
     }
 
-    fn resolve_raw_storage_place(&self, expr: &Expr) -> Option<(String, bool, String, Type)> {
-        self.resolve_raw_storage_place_inner(expr, false)
+    fn resolve_raw_storage_place(&self, expr: &Expr) -> Option<RawStoragePlace> {
+        self.resolve_raw_storage_place_with(expr, IndexCache::None)
+    }
+
+    pub(super) fn resolve_raw_storage_place_with(
+        &self,
+        expr: &Expr,
+        cache: IndexCache,
+    ) -> Option<RawStoragePlace> {
+        let saved = self.hoisted_stmts.borrow().len();
+        let res = self.resolve_raw_storage_place_inner(expr, cache);
+        if res.is_none() {
+            self.hoisted_stmts.borrow_mut().truncate(saved);
+        }
+        res
     }
 
     fn resolve_raw_storage_place_inner(
         &self,
         expr: &Expr,
-        cache_indices: bool,
-    ) -> Option<(String, bool, String, Type)> {
+        cache: IndexCache,
+    ) -> Option<RawStoragePlace> {
         match expr {
-            Expr::Ident(name)
-                if !self.locals.contains_key(name) && !self.local_array_elems.contains_key(name) =>
-            {
+            Expr::Unary { op: UnOp::AddrOf | UnOp::Deref, expr: inner } => {
+                self.resolve_raw_storage_place_inner(inner, cache)
+            }
+            Expr::Ident(name) => {
+                if let Some(PtrTarget::RawStorage(place)) = self.ptr_lets.get(name) {
+                    return Some(place.clone());
+                }
+                if self.locals.contains_key(name) || self.local_array_elems.contains_key(name) {
+                    return None;
+                }
                 let ty = self.raw_storage.get(name)?;
-                Some((hlsl_ident(name), self.is_rw_storage(name), "0u".to_owned(), ty.clone()))
+                Some(RawStoragePlace {
+                    buf: hlsl_ident(name),
+                    is_rw: self.is_rw_storage(name),
+                    off: "0u".to_owned(),
+                    ty: ty.clone(),
+                })
             }
             Expr::Member { base, field } => {
-                let (buf, is_rw, base_off, base_ty) =
-                    self.resolve_raw_storage_place_inner(base, cache_indices)?;
-                let Type::Struct(sn) = base_ty else { return None };
+                let place = self.resolve_raw_storage_place_inner(base, cache)?;
+                let Type::Struct(sn) = place.ty else { return None };
                 let sl = self.module.struct_layout_for(&sn, false)?;
                 let fl = sl.fields.iter().find(|f| f.name == *field)?;
-                let off = if base_off == "0u" {
+                let off = if place.off == "0u" {
                     format!("{}u", fl.offset)
                 } else {
-                    format!("({base_off} + {}u)", fl.offset)
+                    format!("({} + {}u)", place.off, fl.offset)
                 };
-                Some((buf, is_rw, off, fl.ty.clone()))
+                Some(RawStoragePlace { buf: place.buf, is_rw: place.is_rw, off, ty: fl.ty.clone() })
             }
             Expr::Index { base, index } => {
-                let (buf, is_rw, base_off, base_ty) =
-                    self.resolve_raw_storage_place_inner(base, cache_indices)?;
-                let (step_stride, elem_ty) = match base_ty {
+                let place = self.resolve_raw_storage_place_inner(base, cache)?;
+                let (step_stride, elem_ty) = match place.ty {
                     Type::Array { elem, stride, .. } => (stride.max(4), *elem),
                     Type::Mat(_, r, Scalar::F32) => {
                         (if r == 2 { 8 } else { 16 }, Type::Vec(r, Scalar::F32))
                     }
                     _ => return None,
                 };
-                let idx = if cache_indices {
-                    self.emit_index_cached(index)
-                } else {
-                    self.emit_expr(index)
+                let idx = match cache {
+                    IndexCache::None => self.emit_expr(index),
+                    IndexCache::NonTrivial => self.emit_index_cached(index),
+                    IndexCache::NonLiteral => self.emit_ptr_index_captured(index),
                 };
                 let step = format!("((uint)({idx}) * {step_stride}u)");
-                let off = if base_off == "0u" { step } else { format!("({base_off} + {step})") };
-                Some((buf, is_rw, off, elem_ty))
+                let off =
+                    if place.off == "0u" { step } else { format!("({} + {step})", place.off) };
+                Some(RawStoragePlace { buf: place.buf, is_rw: place.is_rw, off, ty: elem_ty })
             }
             _ => None,
         }
@@ -266,9 +306,9 @@ impl<'a> HlslWriter<'a> {
         &self,
         expr: &Expr,
     ) -> Option<(String, bool, String, u32, Option<u32>)> {
-        let (buf, is_rw, off, ty) = self.resolve_raw_storage_place(unwrap_addr_of(expr))?;
-        let Type::Array { len, stride, .. } = ty else { return None };
-        Some((buf, is_rw, off, stride.max(4), len))
+        let place = self.resolve_raw_storage_place(unwrap_addr_of(expr))?;
+        let Type::Array { len, stride, .. } = place.ty else { return None };
+        Some((place.buf, place.is_rw, place.off, stride.max(4), len))
     }
 
     /// Resolves an `atomic*(&place, ...)` operand backed by a raw storage buffer into
@@ -277,9 +317,9 @@ impl<'a> HlslWriter<'a> {
         &self,
         expr: &Expr,
     ) -> Option<(String, bool, String, Scalar)> {
-        let (buf, is_rw, off, ty) = self.resolve_raw_storage_place(unwrap_addr_of(expr))?;
-        let Type::Atomic(scalar) = ty else { return None };
-        Some((buf, is_rw, off, scalar))
+        let place = self.resolve_raw_storage_place(unwrap_addr_of(expr))?;
+        let Type::Atomic(scalar) = place.ty else { return None };
+        Some((place.buf, place.is_rw, place.off, scalar))
     }
 
     pub(super) fn try_emit_raw_storage_ident_load(&self, name: &str) -> Option<String> {
@@ -294,11 +334,13 @@ impl<'a> HlslWriter<'a> {
     }
 
     pub(super) fn try_emit_raw_storage_place_load(&self, expr: &Expr) -> Option<String> {
-        let (buf, is_rw, off, ty) = self.resolve_raw_storage_place(expr)?;
-        if matches!(ty, Type::Array { .. }) {
+        let saved = self.hoisted_stmts.borrow().len();
+        let place = self.resolve_raw_storage_place(expr)?;
+        if matches!(place.ty, Type::Array { .. }) {
+            self.hoisted_stmts.borrow_mut().truncate(saved);
             return None;
         }
-        Some(raw_load_expr(&buf, &off, &ty, is_rw))
+        Some(raw_load_expr(&place.buf, &place.off, &place.ty, place.is_rw))
     }
 
     pub(super) fn try_emit_raw_storage_store(
@@ -308,13 +350,9 @@ impl<'a> HlslWriter<'a> {
         rhs: &Expr,
     ) -> Option<String> {
         let saved_hoisted = self.hoisted_stmts.borrow().len();
-        let Some((buf, _, off, elem_ty)) =
-            self.resolve_raw_storage_place_inner(lhs, op != AssignOp::Assign)
-        else {
-            self.hoisted_stmts.borrow_mut().truncate(saved_hoisted);
-            return None;
-        };
-        if matches!(elem_ty, Type::Array { .. }) {
+        let cache = if op != AssignOp::Assign { IndexCache::NonTrivial } else { IndexCache::None };
+        let place = self.resolve_raw_storage_place_with(lhs, cache)?;
+        if matches!(place.ty, Type::Array { .. }) {
             self.hoisted_stmts.borrow_mut().truncate(saved_hoisted);
             return None;
         }
@@ -322,8 +360,8 @@ impl<'a> HlslWriter<'a> {
         let val = if op == AssignOp::Assign {
             rhs_s
         } else {
-            let cur_load = raw_load_expr(&buf, &off, &elem_ty, true);
-            let lt = hlsl_type_from_resolved(&elem_ty);
+            let cur_load = raw_load_expr(&place.buf, &place.off, &place.ty, true);
+            let lt = hlsl_type_from_resolved(&place.ty);
             let rt = self.infer_hlsl_expr_type(rhs);
             self.format_binary_op(
                 assign_to_bin_op(op),
@@ -335,6 +373,6 @@ impl<'a> HlslWriter<'a> {
                 is_abstract_literal(rhs),
             )
         };
-        Some(raw_store_stmt(&buf, &off, &elem_ty, &val))
+        Some(raw_store_stmt(&place.buf, &place.off, &place.ty, &val))
     }
 }

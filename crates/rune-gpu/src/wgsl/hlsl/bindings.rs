@@ -528,8 +528,9 @@ impl<'a> HlslWriter<'a> {
                     "SamplerComparisonState _SamplerCmpHeap[2048] : register(s2048, space0);\n",
                 );
             }
-            for (&group, &(sp, reg)) in &self.opts.sampler_index_buffers {
-                emitted_srv.insert((sp, reg));
+            for (&group, &sr) in &self.opts.sampler_index_buffers {
+                let (sp, reg) =
+                    claim_reg(Some(sr), &mut emitted_srv, &mut srv, &mut occupied.srv, 't')?;
                 writeln!(
                     self.out,
                     "StructuredBuffer<uint> _SamplerIdx_{group} : register(t{reg}, space{sp});"

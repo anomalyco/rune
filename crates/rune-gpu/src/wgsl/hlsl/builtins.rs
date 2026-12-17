@@ -7,7 +7,8 @@ use std::fmt::Write as _;
 
 use super::HlslWriter;
 use super::helpers::{HLSL_SIGN_HELPERS, format_hlsl_f32, hlsl_ident, is_abstract_literal};
-use super::storage::unwrap_addr_of;
+use super::ptr::PtrTarget;
+use super::storage::{raw_load_expr, unwrap_addr_of};
 use crate::wgsl::ast::{
     AssignOp, BinOp, Expr, Literal, Module, Stmt, TemplateArg, TypeExpr, UnOp, module_calls_builtin,
 };
@@ -526,12 +527,19 @@ impl<'a> HlslWriter<'a> {
             Expr::Lit(Literal::Int(v, Some('u'))) => format!("{}u", *v as u32),
             Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
             Expr::Lit(Literal::Float(v, _)) => format_hlsl_f32(*v),
-            Expr::Ident(name) => self
-                .ptr_lets
-                .get(name)
-                .cloned()
-                .or_else(|| self.try_emit_raw_storage_ident_load(name))
-                .unwrap_or_else(|| self.emit_local_ident(name)),
+            Expr::Ident(name) => match self.ptr_lets.get(name) {
+                Some(PtrTarget::Lvalue(lv)) => lv.clone(),
+                Some(PtrTarget::RawStorage(raw)) => {
+                    if matches!(raw.ty, Type::Array { .. }) {
+                        raw.buf.clone()
+                    } else {
+                        raw_load_expr(&raw.buf, &raw.off, &raw.ty, raw.is_rw)
+                    }
+                }
+                None => self
+                    .try_emit_raw_storage_ident_load(name)
+                    .unwrap_or_else(|| self.emit_local_ident(name)),
+            },
             Expr::Unary { op, expr } => match op {
                 UnOp::AddrOf | UnOp::Deref => self.emit_expr(expr),
                 UnOp::Neg => format!("(-{})", self.emit_expr(expr)),
@@ -618,6 +626,9 @@ impl<'a> HlslWriter<'a> {
     fn emit_call(&self, callee: &str, template_args: &[TemplateArg], args: &[Expr]) -> String {
         if let Some(early) = self.emit_hlsl_place_builtin_call(callee, args) {
             return early;
+        }
+        if let Some(call) = self.try_emit_user_inout_call(callee, args) {
+            return call;
         }
         let a: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
         if let Some(builtin) = self.emit_hlsl_builtin_call(callee, args, &a) {
