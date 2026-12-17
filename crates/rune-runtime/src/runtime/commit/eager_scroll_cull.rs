@@ -22,8 +22,8 @@ use rune_layout::{MIN_SCROLL_CULL_ROWS, ScrollCullTarget};
 use super::*;
 use crate::el::Flow;
 use cache::{
-    CachedRows, RowSpan, collect_external_targets, ensure_row_text_shapes, resolve_list_rows,
-    subtree_end_reused,
+    CachedRows, RowSpan, collect_external_targets, ensure_row_text_shapes,
+    merge_scroll_request_pins, resolve_list_rows, subtree_end_reused,
 };
 use eligibility::{
     PinContext, inset_all_auto, list_style_eligible, margin_non_neg_no_auto,
@@ -363,8 +363,6 @@ fn resolve_node_id(n: &Node, path_ids: &HashMap<types::NodePath, NodeId>) -> Opt
     }
 }
 
-
-
 /// Discovers eligible definite-height vertical scroll lists, repairs Taffy cache coherence for
 /// previously-culled lists that changed window or became ineligible, and installs
 /// [`ScrollCullTarget`]s onto `taffy` before layout solves.
@@ -407,7 +405,6 @@ fn resolve_node_id(n: &Node, path_ids: &HashMap<types::NodePath, NodeId>) -> Opt
                 || vp.retained_layer.is_some()
                 || vp.scroll_snap.is_some()
                 || vp.stick_bottom_stop.is_some()
-                || m.scroll_requests.owns(vp.path.as_str())
             {
                 i += 1;
                 continue;
@@ -487,7 +484,10 @@ fn resolve_node_id(n: &Node, path_ids: &HashMap<types::NodePath, NodeId>) -> Opt
             };
             let rows = resolved.rows;
             let static_pinned = resolved.static_pinned;
-            let pinned_children = resolved.pinned_children;
+            let mut pinned_children = resolved.pinned_children;
+            if m.scroll_requests.owns(vp.path.as_str()) {
+                merge_scroll_request_pins(nodes, list_idx, &rows, vp.path.as_str(), m.scroll_requests, &mut pinned_children);
+            }
 
             let vp_spec = nodes[i].scroll.unwrap_or_default();
             let scroll_st = (vp_id != NodeId(0))
