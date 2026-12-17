@@ -297,9 +297,9 @@ fn fs_plain() -> @location(0) vec4<f32> {
     for expected in [
         "struct _mslBufferSizes {\n    uint size0;\n    uint size1;\n    uint size2;\n};",
         "uint count;\n    uint8_t _pad_0[12];\n    float4 tail[1];\n};",
-        "uint leaf_len(const device uint* items, const device Buf& buf, device uint* out_buf, constant _mslBufferSizes& _buffer_sizes)",
-        "uint mid_len(const device uint* items, const device Buf& buf, device uint* out_buf, constant _mslBufferSizes& _buffer_sizes)",
-        "uint no_len(const device uint* items, const device Buf& buf, device uint* out_buf)",
+        "uint leaf_len(const device uint* items, constant _mslBufferSizes& _buffer_sizes)",
+        "uint mid_len(const device uint* items, const device Buf& buf, constant _mslBufferSizes& _buffer_sizes)",
+        "uint no_len(const device uint* items)",
         "constant _mslBufferSizes& _buffer_sizes [[buffer(10)]]",
         "threadgroup metal::array<uint, 256>* _tg_local_ids [[threadgroup(0)]]",
         "threadgroup atomic_uint* _tg_local_n [[threadgroup(1)]]",
@@ -307,8 +307,8 @@ fn fs_plain() -> @location(0) vec4<f32> {
         "threadgroup atomic_uint& local_n = *_tg_local_n;",
         "uint(_buffer_sizes.size0 / sizeof(uint))",
         "uint((_buffer_sizes.size1 - 16u) / sizeof(float4))",
-        "leaf_len(items, buf, out_buf, _buffer_sizes)",
-        "mid_len(items, buf, out_buf, _buffer_sizes)",
+        "leaf_len(items, _buffer_sizes)",
+        "mid_len(items, buf, _buffer_sizes)",
         "if (li == 0u) {",
         "for (uint _rune_zi_0 = 0u; _rune_zi_0 < 256u; _rune_zi_0++) {",
         "local_ids[_rune_zi_0] = 0u;",
@@ -483,12 +483,12 @@ fn relay(v: texture_external, uv: vec2<f32>) -> vec4<f32> {
 "#;
     let out = compile_to_msl(src, &MslOptions::default()).expect("compile ext tex param MSL");
     for expected in [
-        "float4 leaf(texture2d<float> t_p0_1, texture2d<float> t_p1, texture2d<float> t_p2, constant _RuneExtTexParams& t_params, float t_p0, float2 uv, texture2d<float> ext_p0_1, texture2d<float> ext_p1, texture2d<float> ext_p2, constant _RuneExtTexParams& ext_params, sampler smp, constant float4& ext_p0)",
+        "float4 leaf(texture2d<float> t_p0_1, texture2d<float> t_p1, texture2d<float> t_p2, constant _RuneExtTexParams& t_params, float t_p0, float2 uv, sampler smp)",
         "_rune_ext_sample_clamp_to_edge(t_p0_1, t_p1, t_p2, t_params, smp, uv)",
         "_rune_ext_dims(t_p0_1, t_params)",
-        "leaf(v_p0, v_p1, v_p2, v_params, 1.0f, uv, ext_p0_1, ext_p1, ext_p2, ext_params, smp, ext_p0)",
+        "leaf(v_p0, v_p1, v_p2, v_params, 1.0f, uv, smp)",
         "_rune_ext_load(v_p0, v_p1, v_p2, v_params, int2(0, 0))",
-        "relay(ext_p0_1, ext_p1, ext_p2, ext_params, p.xy, ext_p0_1, ext_p1, ext_p2, ext_params, smp, ext_p0)",
+        "relay(ext_p0_1, ext_p1, ext_p2, ext_params, p.xy, smp)",
     ] {
         assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
     }
