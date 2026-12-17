@@ -112,19 +112,20 @@ fn to_json_sanitizes_non_finite_and_negative_cpu_fields() {
         ..Default::default()
     };
     let json = s.to_json();
-    assert!(!json.contains("NaN") && !json.contains("inf") && !json.contains("-0.000"), "{json}");
     let v = rune_json::parse_owned(&json).unwrap();
-    let zero = Some(0.0_f64.to_bits());
-    assert_eq!(v.get("cpu_s").and_then(rune_json::Value::as_f64).map(f64::to_bits), zero);
-    assert_eq!(v.get("exited_cpu_s").and_then(rune_json::Value::as_f64).map(f64::to_bits), zero);
+    let zero = 0.0_f64.to_bits();
+    let cpu_s = v.get("cpu_s").and_then(rune_json::Value::as_f64).unwrap();
+    let exited_cpu_s = v.get("exited_cpu_s").and_then(rune_json::Value::as_f64).unwrap();
+    assert!(cpu_s.is_finite() && cpu_s >= 0.0 && cpu_s.to_bits() == zero, "got {cpu_s}");
+    assert!(exited_cpu_s.is_finite() && exited_cpu_s >= 0.0 && exited_cpu_s.to_bits() == zero, "got {exited_cpu_s}");
     for idx in 0..5 {
         let got = v
             .get("threads")
             .and_then(|t| t.index(idx))
             .and_then(|t| t.get("cpu_s"))
             .and_then(rune_json::Value::as_f64)
-            .map(f64::to_bits);
-        assert_eq!(got, zero, "thread {idx}");
+            .unwrap();
+        assert!(got.is_finite() && got >= 0.0 && got.to_bits() == zero, "thread {idx}: {got}");
     }
     let ok = v
         .get("threads")
@@ -132,7 +133,7 @@ fn to_json_sanitizes_non_finite_and_negative_cpu_fields() {
         .and_then(|t| t.get("cpu_s"))
         .and_then(rune_json::Value::as_f64)
         .unwrap();
-    assert!((ok - 2.5).abs() < 1e-12, "got {ok}");
+    assert!(ok.is_finite() && (ok - 2.5).abs() < 1e-12, "got {ok}");
     assert_eq!(v.get("unaccounted").and_then(rune_json::Value::as_i64), Some(i64::MAX));
 
     let overflow_json = Snapshot {

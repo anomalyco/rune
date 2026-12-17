@@ -85,14 +85,16 @@ impl Gauge {
     pub fn add(&'static self, bytes: usize) {
         if ON {
             self.register();
-            self.bytes.fetch_add(clamp_i64(bytes), Relaxed);
+            let delta = clamp_i64(bytes);
+            self.bytes.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_add(delta))).ok();
         }
     }
 
     #[inline]
     pub fn sub(&'static self, bytes: usize) {
         if ON {
-            self.bytes.fetch_sub(clamp_i64(bytes), Relaxed);
+            let delta = clamp_i64(bytes);
+            self.bytes.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(delta))).ok();
         }
     }
 
@@ -299,12 +301,24 @@ mod tests {
         }
         OPS.set(usize::MAX);
         assert_eq!(OPS.get(), expected_max);
+        #[cfg(target_pointer_width = "64")]
+        {
+            OPS.add(1);
+            assert_eq!(OPS.get(), i64::MAX);
+        }
         OPS.sub(usize::MAX);
         assert_eq!(OPS.get(), 0);
         OPS.add(usize::MAX);
         assert_eq!(OPS.get(), expected_max);
         OPS.sub(usize::MAX);
         assert_eq!(OPS.get(), 0);
+        #[cfg(target_pointer_width = "64")]
+        {
+            OPS.sub(usize::MAX);
+            OPS.sub(2);
+            assert_eq!(OPS.get(), i64::MIN);
+            OPS.set(0);
+        }
     }
 
     #[test]
