@@ -437,9 +437,12 @@ pub use webp::encode_webp_lossless;
 pub(crate) use decode::icon_pixels;
 #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) use decode::read_regular_file;
+#[cfg(all(test, feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[allow(unused_imports)]
+pub(crate) use decode::DECODERS;
 #[cfg(all(test, feature = "runtime"))]
 #[allow(unused_imports)]
-pub(crate) use decode::{DECODERS, browser_decodes, decode, decode_scaled, wanted};
+pub(crate) use decode::{browser_decodes, decode, decode_scaled, wanted};
 #[cfg(feature = "runtime")]
 pub(crate) use gpu_only::{GpuOnlyImage, ReloadSpec};
 #[cfg(feature = "runtime")]

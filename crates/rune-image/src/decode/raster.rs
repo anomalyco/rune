@@ -4,7 +4,7 @@
 
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "bmp", feature = "ico", feature = "exr")
+    any(feature = "gif", feature = "bmp", feature = "ico")
 ))]
 use crate::mips;
 use crate::mips::ResizeTarget;

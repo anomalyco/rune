@@ -13,8 +13,8 @@
 //!   override specializations, mipmap, and headless/virtual-desktop tooling shaders, registered
 //!   lazily via [`register_effects_dxbc_library`] so flat-frame binaries dead-strip them under
 //!   Thin LTO.
-//! - Companion crates (`fx_dx12.dxbc`, `light_dx12.dxbc`, `media_dx12.dxbc`): registered lazily
-//!   via [`register_builtin_dxbc_library`] when their renderers initialize.
+//! - Companion crates (`fx_dx12.dxbc`, `light_dx12.dxbc`, `surface_dx12.dxbc`, `grade_dx12.dxbc`):
+//!   registered lazily via [`register_builtin_dxbc_library`] when their renderers initialize.
 //!
 //! Lookups accept either raw WGSL (LF or CRLF normalized identically) or pre-hashed
 //! `"b3:<64-hex>"` sentinels emitted by `crates/rune-render/build.rs`, returning zero-copy
