@@ -259,10 +259,10 @@ impl OverlayCore {
                 let live_window = pressed.then(|| core.live_window().cloned()).flatten();
                 let key_commands = live_window
                     .as_ref()
-                    .map(|window| crate::runtime::hooks::ime_take_key_commands(window))
+                    .map(|window| host_events::ime_take_key_commands(window))
                     .unwrap_or_default();
                 let queued = if let Some(window) = live_window
-                    && let Some(text) = crate::runtime::hooks::ime_take_direct_commit(&window)
+                    && let Some(text) = host_events::ime_take_direct_commit(&window)
                 {
                     let has_on_ime = app.has_on_ime();
                     let mut redraw = host_events::ime(app.rt_mut(), has_on_ime, &window, &mut core.ime, winit::event::Ime::Commit(text)).redraw;

@@ -3,8 +3,7 @@
 //! click/drag-select/text-drag-drop, and accessibility edit/spelling actions (`text_input`,
 //! `El::text_input_owned`, `secret_input`, `edit_access*`, `El::on_edit*`, `El::ime_cursor`,
 //! `App::on_ime`, `App::on_field_menu`, `WindowSpec::on_ime`, `WindowSpec::on_field_menu`,
-//! `OverlaySpec::on_field_menu`, `Tx::resolve_field_menu`), plus compatibility re-exports for the
-//! host IME dispatch hooks hosted in `crate::input::host_events::ime_hooks`.
+//! `OverlaySpec::on_field_menu`, `Tx::resolve_field_menu`).
 //!
 //! Registering `EDIT_HOOK` also registers `SELECTION_HOOK` and latches `USED_EDIT` so text inputs
 //! always have selection drag, copy/select-all, edge-scroll, and lazy host IME dispatch support.
@@ -29,12 +28,6 @@ pub(crate) use a11y::{
     a11y_hash_input_text, a11y_input_drawn_len, a11y_input_drawn_text, a11y_input_focus_hash,
     a11y_input_props, a11y_long_field_build_lines_box, a11y_long_field_lines_box_print,
     a11y_uses_long_field,
-};
-
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use crate::input::host_events::ime_hooks::{
-    ime_take_direct_commit, ime_take_key_commands,
 };
 
 use super::{HookSlot, register_selection};
