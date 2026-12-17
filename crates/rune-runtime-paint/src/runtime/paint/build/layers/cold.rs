@@ -267,6 +267,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
             } else if rounded_contains(outer, inner) {
                 *rounded = None;
             } else if self.tree.nodes[i].vis.alpha_cast == 0
+                && self.tree.nodes[i].vis.border_width() == 0.0
                 && !self.motion.has_retreating_shadows(self.tree.nodes[i].id)
             {
                 let mut trimmed_clip = cut;

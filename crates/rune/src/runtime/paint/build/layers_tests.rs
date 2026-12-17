@@ -772,4 +772,12 @@ fn bordered_rounded_card_with_covering_child_clip_corners_skips_layer() {
         )
     });
     assert!(layer_count(&rt_shadow) >= 1, "child with drop_shadow must isolate");
+
+    let rt_bordered_child = run_scaled(1.0, |_, _| {
+        el().size(300.0, 144.0).border(1.0, Color::BLACK).clip_rounded(16.0).child(
+            el().size(300.0, 144.0).border(6.0, Color::BLACK).clip_corners([12.0; 4])
+                .child(el().size(300.0, 144.0).fill(Color::WHITE)),
+        )
+    });
+    assert!(layer_count(&rt_bordered_child) >= 1, "bordered child must stay isolated so grandchild clip uses child's own mask");
 }
