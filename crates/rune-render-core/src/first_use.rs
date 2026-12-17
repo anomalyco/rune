@@ -84,8 +84,7 @@ impl Renderer {
     }
 
     /// Makes and drops the fast solid/circular-rounded `Kind::Rect` pipeline from WGSL against
-    /// this renderer's uber pipeline layout, for `regen_dxbc`.
-    #[cfg(target_os = "windows")]
+    /// this renderer's uber pipeline layout, for `regen_dxbc` and `builtin_shaders`.
     #[doc(hidden)]
     pub fn make_rect_fast(&self, device: &rune_gpu::Device) {
         let shader = super::dxbc::Shaders::from_flat_wgsl(device, Some("rect fast"), super::uber_wgsl::RECT_FAST);
@@ -127,6 +126,7 @@ impl Renderer {
         }
         self.make_compact_glyph(device);
         drop(compact_glyph::compile_unfaded_wgsl_now(device, &self.bind_layout, self.format));
+        self.make_rect_fast(device);
         drop(compact_glyph::compile_lcd_gray_wgsl_now(device, &self.bind_layout, self.format));
         if device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
             self.make_compact_glyph_lcd(device);
@@ -172,6 +172,7 @@ impl Renderer {
         out.push(("compact_glyph", ms(|| {
             self.make_compact_glyph(device);
             drop(compact_glyph::compile_unfaded_wgsl_now(device, &self.bind_layout, self.format));
+            self.make_rect_fast(device);
             drop(compact_glyph::compile_lcd_gray_wgsl_now(device, &self.bind_layout, self.format));
             if device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
                 self.make_compact_glyph_lcd(device);

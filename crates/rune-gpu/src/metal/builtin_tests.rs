@@ -37,7 +37,7 @@ fn core_and_effects_metallibs_are_valid_and_macos_core_stays_lean() {
         core_macos.len(),
         100 * 1024,
     );
-    // iOS keeps uber (classic + windfoil) alongside the 7 flat-frame core shaders, while still
+    // iOS keeps uber (classic + windfoil) alongside the 8 flat-frame core shaders, while still
     // excluding effects, rune-fx, rune-light, and rune-media.
     assert!(
         core_ios.len() < 220 * 1024 && core_ios_sim.len() < 220 * 1024,
@@ -66,13 +66,13 @@ fn core_and_effects_tables_are_sorted_unique_and_strictly_disjoint() {
 
     assert_eq!(
         macos_sources.len(),
-        7,
-        "expected 7 flat-frame core macOS shaders (no effects/fx/light/media/uber)"
+        8,
+        "expected 8 flat-frame core macOS shaders (no effects/fx/light/media/uber)"
     );
     assert_eq!(
         ios_sources.len(),
-        9,
-        "expected 9 core iOS shaders (7 flat-frame core + 2 uber)"
+        10,
+        "expected 10 core iOS shaders (8 flat-frame core + 2 uber)"
     );
     assert_eq!(
         effects_sources.len(),
