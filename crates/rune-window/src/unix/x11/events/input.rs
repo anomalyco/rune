@@ -317,6 +317,23 @@ pub(super) fn push_xkb_key_event_with_state(
     }
 }
 
+/// Emits `ModifiersChanged` for `active_window` matching `xkb`'s current state (or empty if `xkb`
+/// has no active state), keeping the host synchronized after a keymap reload replaces `XkbState`.
+pub(super) fn sync_active_window_modifiers(
+    xkb: &mut KeyboardContext,
+    active_window: Option<u32>,
+    events_sink: &mut EventSink,
+) {
+    let Some(active) = active_window else {
+        return;
+    };
+    let mods = xkb.state_mut().map_or(ModifiersState::empty(), |st| st.modifiers());
+    events_sink.push_window_event(
+        WindowEvent::ModifiersChanged(Modifiers::from(mods)),
+        make_window_id(active),
+    );
+}
+
 /// Outcome of applying an X11 `FocusIn` transition onto `active_window`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FocusHandoff {

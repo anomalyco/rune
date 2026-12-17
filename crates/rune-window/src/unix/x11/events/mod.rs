@@ -378,6 +378,11 @@ impl X11EventProcessor {
             }
             XrbEvent::XkbNewKeyboardNotify(_) | XrbEvent::XkbMapNotify(_) => {
                 self.xkb.set_keymap_from_x11(self.xconn.xcb().get_raw_xcb_connection());
+                input::sync_active_window_modifiers(
+                    &mut self.xkb,
+                    self.active_window,
+                    &mut self.events_sink,
+                );
             }
             XrbEvent::XkbStateNotify(ev) => {
                 if let Some(st) = self.xkb.state_mut() {
