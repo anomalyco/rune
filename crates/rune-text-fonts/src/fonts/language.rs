@@ -299,7 +299,7 @@ pub const KOREAN: Writing = Writing {
     not: &[],
 };
 pub const SIMPLIFIED: Writing = Writing {
-    families: &["PingFang SC", "Microsoft YaHei", "CJK SC", "Noto Sans SC", "Source Han Sans SC", "Hiragino Sans GB"],
+    families: &["PingFang SC", "Microsoft YaHei", "CJK SC", "Noto Sans SC", "Source Han Sans SC", "Hiragino Sans GB", "Heiti SC", "STHeiti"],
     not: &[],
 };
 pub const TRADITIONAL: Writing = Writing {

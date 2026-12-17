@@ -19,6 +19,7 @@ use super::{PLATFORM_FAMILY, clear_vec, into_owned_family};
 pub(crate) struct ResolvedSpanStyles {
     /// Per-`SpanStyle` family overrides `(clamped_range, stack)`.
     pub(crate) families: Vec<(Range<usize>, Vec<FontFamilyName<'static>>)>,
+    pub(crate) family_primary_lens: Vec<usize>,
     /// Per-`SpanStyle` OpenType feature overrides `(clamped_range, features)`.
     pub(crate) features: Vec<(Range<usize>, Vec<FontFeature>)>,
     /// Per-`SpanStyle` non-zero baseline offsets `(clamped_range, offset_pt, expand_line_height)`.
@@ -31,6 +32,7 @@ pub(crate) struct ResolvedSpanStyles {
     /// followed by the app's registered script fallbacks, followed by mono-script, symbol,
     /// math, and platform fallbacks.
     pub(crate) scripts: Vec<(Range<usize>, Vec<FontFamilyName<'static>>)>,
+    pub(crate) script_primary_lens: Vec<usize>,
     /// App-registered `Zmth` (math) fallback families, tried ahead of system `MATH_FAMILIES`
     /// on `Route::Math` ranges.
     pub(crate) math_script: Vec<FontFamilyName<'static>>,
@@ -39,22 +41,26 @@ pub(crate) struct ResolvedSpanStyles {
 impl ResolvedSpanStyles {
     pub(crate) fn clear(&mut self) {
         clear_vec(&mut self.families);
+        clear_vec(&mut self.family_primary_lens);
         clear_vec(&mut self.features);
         clear_vec(&mut self.baselines);
         clear_vec(&mut self.letter_spacings);
         clear_vec(&mut self.locales);
         clear_vec(&mut self.scripts);
+        clear_vec(&mut self.script_primary_lens);
         clear_vec(&mut self.math_script);
     }
 
     #[cfg(test)]
     pub(super) fn total_capacity(&self) -> usize {
         self.families.capacity()
+            + self.family_primary_lens.capacity()
             + self.features.capacity()
             + self.baselines.capacity()
             + self.letter_spacings.capacity()
             + self.locales.capacity()
             + self.scripts.capacity()
+            + self.script_primary_lens.capacity()
             + self.math_script.capacity()
     }
 }
@@ -162,7 +168,7 @@ impl TextSystem {
         mut own: Vec<FontFamilyName<'static>>,
         script_tag: Option<[u8; 4]>,
         is_mono: bool,
-    ) -> Vec<FontFamilyName<'static>> {
+    ) -> (Vec<FontFamilyName<'static>>, usize) {
         if let Some(tag) = script_tag
             && let Some(names) = self.font_state.script_fallbacks.get(&tag).cloned()
         {
@@ -178,29 +184,18 @@ impl TextSystem {
         let lazy_pua = self.active_lazy_pua_families();
         let math = self.font_state.math.as_deref().unwrap_or(&[]);
         let on_demand = self.on_demand_fallback_families();
+        own.extend(extra.iter().map(|&name| FontFamilyName::Named(Cow::Borrowed(name))));
+        own.extend(lazy_pua.iter().map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))));
+        let primary_len = own.len();
         own.extend(
-            extra
+            self.font_state.symbol_families
                 .iter()
+                .chain(math)
                 .map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))
-                .chain(
-                    lazy_pua
-                        .iter()
-                        .map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))),
-                )
-                .chain(
-                    self.font_state.symbol_families
-                        .iter()
-                        .chain(math)
-                        .map(|&name| FontFamilyName::Named(Cow::Borrowed(name))),
-                )
-                .chain(
-                    on_demand
-                        .iter()
-                        .map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))),
-                )
+                .chain(on_demand.iter().map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))))
                 .chain(PLATFORM_FAMILY.iter().map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))),
         );
-        own
+        (own, primary_len)
     }
 
     /// Resolves per-span families, layered OpenType features, and per-script fallback stacks into
@@ -235,8 +230,9 @@ impl TextSystem {
             let range = start..end;
             if let Some(fam) = s.span_family() {
                 let (own, is_mono) = self.own_family_names(SpanFamilyRef::from_span(fam));
-                let stack = self.finish_family_stack(own, None, is_mono);
+                let (stack, primary_len) = self.finish_family_stack(own, None, is_mono);
                 resolved.families.push((range.clone(), stack));
+                resolved.family_primary_lens.push(primary_len);
             }
             let prose_base = ligated_base.unwrap_or(base_features);
             if let Some(fam) = s.span_family() {
@@ -337,8 +333,9 @@ impl TextSystem {
                         SpanFamilyRef::from_tok(style.family)
                     };
                     let (own, is_mono) = self.own_family_names(family_ref);
-                    let stack = self.finish_family_stack(own, Some(*tag), is_mono);
+                    let (stack, primary_len) = self.finish_family_stack(own, Some(*tag), is_mono);
                     resolved.scripts.push((a..b, stack));
+                    resolved.script_primary_lens.push(primary_len);
                 }
             }
         }

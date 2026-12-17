@@ -642,9 +642,10 @@ impl FontCollection {
         out
     }
 
-    fn fill_cluster_families(d: &CollectionData, families: &[FamilyId], is_emoji: bool, script: Script, language: Option<Language>, out: &mut Vec<FamilyId>) {
+    fn fill_cluster_families(d: &CollectionData, families: &[FamilyId], explicit_len: usize, is_emoji: bool, script: Script, language: Option<Language>, out: &mut Vec<FamilyId>) {
+        let split = explicit_len.min(families.len());
         out.clear();
-        out.extend_from_slice(families);
+        out.extend_from_slice(&families[..split]);
         let mut push_unique = |slice: &[FamilyId]| {
             for &id in slice { if !out.contains(&id) { out.push(id); } }
         };
@@ -652,18 +653,19 @@ impl FontCollection {
         let fb_key = FallbackKey::new(script, language.as_ref());
         push_unique(d.fallback_families(fb_key));
         if !fb_key.is_default() { push_unique(d.fallback_families(FallbackKey::new(script, None))); }
+        push_unique(&families[split..]);
     }
 
     /// Visits candidate `(FamilyId, &FaceInfo)` entries for a cluster under a single read lock.
     #[allow(clippy::too_many_arguments)]
     pub fn for_each_cluster_face<B>(
-        &self, families: &[FamilyId], attrs: Attributes, is_emoji: bool, script: Script,
+        &self, families: &[FamilyId], explicit_len: usize, attrs: Attributes, is_emoji: bool, script: Script,
         language: Option<Language>, family_buf: &mut Vec<FamilyId>,
         mut visit: impl FnMut(FamilyId, &FaceInfo) -> ControlFlow<B>,
         mut stop_before_generics: impl FnMut() -> bool,
     ) -> ControlFlow<B> {
         self.with_read(|d| {
-            Self::fill_cluster_families(d, families, is_emoji, script, language, family_buf);
+            Self::fill_cluster_families(d, families, explicit_len, is_emoji, script, language, family_buf);
             let mut visit_family = |fid: FamilyId| -> ControlFlow<B> {
                 let Some(entry) = d.families.get(fid.0 as usize) else { return ControlFlow::Continue(()) };
                 matching::visit_matching_faces(&entry.faces, attrs, true, |face| visit(fid, face))
@@ -683,13 +685,13 @@ impl FontCollection {
     /// `(buckets, faces_out)` for any `(fid, attrs)` not yet cached, under a single read lock.
     #[allow(clippy::too_many_arguments)]
     pub fn populate_cluster_buckets(
-        &self, families: &[FamilyId], attrs: Attributes, is_emoji: bool, script: Script,
+        &self, families: &[FamilyId], explicit_len: usize, attrs: Attributes, is_emoji: bool, script: Script,
         language: Option<Language>, family_buf: &mut Vec<FamilyId>,
         buckets: &mut Vec<(FamilyId, Attributes, u32, u32)>, faces_out: &mut Vec<FaceInfo>,
     ) {
         let attrs = matching::sanitize_attributes(attrs);
         self.with_read(|d| {
-            Self::fill_cluster_families(d, families, is_emoji, script, language, family_buf);
+            Self::fill_cluster_families(d, families, explicit_len, is_emoji, script, language, family_buf);
             for &fid in family_buf.iter() {
                 if buckets.iter().any(|&(f, a, _, _)| f == fid && a == attrs) { continue; }
                 let start = faces_out.len() as u32;

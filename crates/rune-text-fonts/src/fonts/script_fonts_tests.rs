@@ -126,3 +126,45 @@ fn char_script_tag_and_script_runs_preserve_marks_and_extensions() {
         ],
     );
 }
+
+#[test]
+fn script_runs_include_cjk_common_punctuation_and_preserve_neighboring_cjk_script() {
+    let hani_only = build_script_map([(b"Hani", "UserZH")]);
+    fn slice_runs<'a>(s: &'a str, map: &super::ScriptFallbackMap) -> Vec<(&'a str, [u8; 4])> {
+        script_runs(s, map).into_iter().map(|(r, t)| (&s[r], t)).collect()
+    }
+    assert_eq!(slice_runs("hi 测试？，。！：； end", &hani_only), vec![("测试？，。！：；", *b"Hani")]);
+    assert_eq!(slice_runs("hello？world", &hani_only), vec![("？", *b"Hani")]);
+    assert_eq!(slice_runs("？", &hani_only), vec![("？", *b"Hani")]);
+    assert_eq!(char_script_tag('？', &hani_only), Some(*b"Hani"));
+    assert_eq!(char_script_tag('?', &hani_only), None);
+
+    // Adjacent/leading Hiragana, Katakana, and Hangul overrides keep their own script rather than
+    // switching `？` / `、` / `。` / `（）` to `Hani`.
+    let multi = build_script_map([
+        (b"Hani", "UserZH"),
+        (b"Hira", "UserHira"),
+        (b"Kana", "UserKana"),
+        (b"Hang", "UserHang"),
+        (b"Hebr", "UserHebr"),
+    ]);
+    assert_eq!(slice_runs("あ？、。", &multi), vec![("あ？、。", *b"Hira")]);
+    assert_eq!(slice_runs("（あ）", &multi), vec![("（あ）", *b"Hira")]);
+    assert_eq!(slice_runs("テスト！", &multi), vec![("テスト！", *b"Kana")]);
+    assert_eq!(slice_runs("안녕？", &multi), vec![("안녕？", *b"Hang")]);
+    assert_eq!(slice_runs("שָׁלוֹם？", &multi), vec![("שָׁלוֹם", *b"Hebr"), ("？", *b"Hani")]);
+
+    assert_eq!(slice_runs("（（（あ", &multi), vec![("（（（あ", *b"Hira")]);
+    assert_eq!(slice_runs("（（A（（い）", &multi), vec![("（（", *b"Hani"), ("（（い）", *b"Hira")]);
+
+    let many_q = "？".repeat(2_048);
+    assert_eq!(script_runs(&many_q, &hani_only), vec![(0..many_q.len(), *b"Hani")]);
+    let mut many_then_hira = many_q.clone();
+    many_then_hira.push('あ');
+    assert_eq!(script_runs(&many_then_hira, &multi), vec![(0..many_then_hira.len(), *b"Hira")]);
+
+    // Without a `Hani` entry, standalone `？` stays unmapped while `あ？` still inherits `Hira`.
+    let hira_only = build_script_map([(b"Hira", "UserHira")]);
+    assert!(script_runs("？", &hira_only).is_empty());
+    assert_eq!(slice_runs("あ？", &hira_only), vec![("あ？", *b"Hira")]);
+}

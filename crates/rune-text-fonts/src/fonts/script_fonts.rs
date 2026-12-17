@@ -282,8 +282,42 @@ pub const fn script_iso_tag(script: UScript) -> Option<[u8; 4]> {
     Some(script.iso15924_tag())
 }
 
+/// Whether `ch` is a Unicode `Common`-script CJK punctuation, symbol, or fullwidth character.
+///
+/// Explicitly requires `UScript::Common` so `Inherited` combining marks (`U+302A..=U+302D`,
+/// `U+3099..=U+309A`) stay attached to their base script. Shared with `rune-text`'s shaper
+/// itemization so `script_runs` and segment itemization agree on CJK punctuation.
+#[inline]
+pub const fn is_cjk_common_char(ch: char, uscript: UScript) -> bool {
+    matches!(uscript, UScript::Common)
+        && matches!(
+            ch as u32,
+            0x2E80..=0x2FDF
+                | 0x2FF0..=0x303F
+                | 0x30A0
+                | 0x30FB..=0x30FC
+                | 0x3190..=0x319F
+                | 0x31C0..=0x31EF
+                | 0x3200..=0x33FF
+                | 0xFE30..=0xFE4F
+                | 0xFF01..=0xFF65
+                | 0xFFE0..=0xFFEF
+        )
+}
+
+fn next_strong_script(text: &str, from: usize) -> (usize, Option<UScript>) {
+    for (rel, ch) in text[from..].char_indices() {
+        let sc = script(ch);
+        if !sc.is_neutral() {
+            return (from + rel + ch.len_utf8(), Some(sc));
+        }
+    }
+    (text.len(), None)
+}
+
 /// Returns the registered ISO 15924 script tag for `ch` when `registered` contains an entry
-/// covering `ch`'s primary script (or `b"Zmth"` for math alphanumerics).
+/// covering `ch`'s primary script (or `b"Zmth"` for math alphanumerics, or `b"Hani"` for
+/// `Common`-script CJK punctuation/fullwidth forms).
 pub fn char_script_tag(ch: char, registered: &ScriptFallbackMap) -> Option<[u8; 4]> {
     if registered.is_empty() {
         return None;
@@ -293,7 +327,8 @@ pub fn char_script_tag(ch: char, registered: &ScriptFallbackMap) -> Option<[u8; 
     }
     let uscript = script(ch);
     if uscript.is_neutral() {
-        return None;
+        return (registered.contains_key(b"Hani") && is_cjk_common_char(ch, uscript))
+            .then_some(*b"Hani");
     }
     let tag = script_iso_tag(uscript)?;
     registered.contains_key(&tag).then_some(tag)
@@ -317,6 +352,8 @@ pub fn script_runs(text: &str, registered: &ScriptFallbackMap) -> Vec<(Range<usi
 
     let mut out: Vec<(Range<usize>, [u8; 4])> = Vec::new();
     let mut active: Option<(UScript, [u8; 4])> = None;
+    // Cached `(end_byte, script)` of the next non-neutral char so consecutive CJK punctuation is O(N).
+    let mut next_strong: (usize, Option<UScript>) = (0, None);
 
     let mut push = |range: Range<usize>, tag: [u8; 4]| match out.last_mut() {
         Some((last, t)) if *t == tag && last.end == range.start => last.end = range.end,
@@ -344,12 +381,26 @@ pub fn script_runs(text: &str, registered: &ScriptFallbackMap) -> Vec<(Range<usi
                     }
                     continue;
                 }
+                let cjk_common = is_cjk_common_char(ch, UScript::Common);
                 if let Some((act_u, act_tag)) = active
                     && act_u != UScript::Common
-                    && has_script_extension(ch, act_u)
+                    && (has_script_extension(ch, act_u) || (cjk_common && act_u.is_cjk()))
                 {
                     push(i..end, act_tag);
                     continue;
+                }
+                if cjk_common {
+                    if i >= next_strong.0 {
+                        next_strong = next_strong_script(text, end);
+                    }
+                    if let Some(sc) = next_strong.1
+                        && sc.is_cjk()
+                        && let Some(tag) = script_iso_tag(sc).filter(|tag| registered.contains_key(tag))
+                    {
+                        active = None;
+                        push(i..end, tag);
+                        continue;
+                    }
                 }
                 // Check Script_Extensions for script-specific punctuation (such as Arabic comma
                 // or CJK brackets) when it maps to a registered script.
@@ -364,6 +415,9 @@ pub fn script_runs(text: &str, registered: &ScriptFallbackMap) -> Vec<(Range<usi
                 }
                 if let Some((_, tag)) = matched {
                     push(i..end, tag);
+                } else if cjk_common && registered.contains_key(b"Hani") {
+                    active = None;
+                    push(i..end, *b"Hani");
                 } else {
                     active = None;
                 }

@@ -39,6 +39,9 @@ fn hiragino_sans_gb_classifies_as_simplified_chinese_not_japanese() {
     }
     assert!(draws(&JAPANESE, "Hiragino Sans").is_some());
     assert!(draws(&JAPANESE, "hiragino sans").is_some());
+    assert!(draws(&SIMPLIFIED, "Heiti SC").is_some());
+    assert!(draws(&SIMPLIFIED, "STHeiti").is_some());
+    assert_eq!(order(&named(&["Apple Symbols", "Heiti SC", "Hiragino Sans GB"]), &SIMPLIFIED), [2, 1, 0]);
 }
 
 /// Setting the language it already shapes in changes nothing.
