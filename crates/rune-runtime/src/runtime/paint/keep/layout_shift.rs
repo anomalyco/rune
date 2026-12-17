@@ -31,16 +31,7 @@ impl PaintRec {
     #[doc(hidden)] pub fn set_layout_vis(&mut self, ok: bool) { if ok { self.flags |= REC_FLAG_LAYOUT_VIS; } else { self.flags &= !REC_FLAG_LAYOUT_VIS; } }
 }
 
-/// Ensures `now` has room for `was_len` plus refill slack (`1.125×` below `128 KiB`, `1.25×` quarter-octave above).
-#[inline]
-#[doc(hidden)] pub fn reserve_twin_headroom<T>(now: &mut Vec<T>, was_len: usize, floor: usize) {
-    if was_len == 0 { return; }
-    let low = was_len.saturating_add((was_len >> 5).max((floor >> 2).min(16)));
-    if now.capacity() < low {
-        let target = headroom_for::<T>(was_len, floor);
-        if target > now.capacity() { let _res = now.try_reserve_exact(target - now.len()); }
-    }
-}
+#[doc(hidden)] pub use crate::runtime::paint::state::reserve_twin_headroom;
 
 /// Swaps `now` and `was`, optionally clears `now`, and reserves `headroom_for` for `was.len()`.
 #[doc(hidden)] pub fn swap_twin<T>(now: &mut Vec<T>, was: &mut Vec<T>, clear: bool, floor: usize) {

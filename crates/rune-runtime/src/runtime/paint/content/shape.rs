@@ -5,29 +5,6 @@ use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 impl PaintContentShapeCoreExt for RuntimeCore {
-    /// Runs `f` on `host` with its runtime's [`crate::el::PassiveShapeMode`] set to `mode`,
-    /// restoring the previous mode even if `f` unwinds.
-    #[inline]
-    fn with_passive_shape_mode_in<H: ?Sized, R>(
-        host: &mut H,
-        rt_mut: fn(&mut H) -> &mut Self,
-        mode: crate::el::PassiveShapeMode,
-        f: impl FnOnce(&mut H) -> R,
-    ) -> R {
-        struct Guard<'a, H: ?Sized> {
-            host: &'a mut H,
-            rt_mut: fn(&mut H) -> &mut RuntimeCore,
-            prev: crate::el::PassiveShapeMode,
-        }
-        impl<H: ?Sized> Drop for Guard<'_, H> {
-            fn drop(&mut self) {
-                (self.rt_mut)(self.host).paint.passive_shape_mode = self.prev;
-            }
-        }
-        let prev = std::mem::replace(&mut rt_mut(host).paint.passive_shape_mode, mode);
-        let guard = Guard { host, rt_mut, prev };
-        f(guard.host)
-    }
 
     /// Returns the last painted revision recorded for `(node_id, node_epoch)` in this window's
     /// O(1) `painted_revs` table, or `None` when absent or stale. Never falls back to the shared
@@ -619,7 +596,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
             if let Some(shape) = resolved.as_deref() {
-                let flags = crate::runtime::hooks::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
+                let flags = crate::runtime::paint::hooks::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
                 if flags.unquantized_tri {
                     self.paint.keep.or_insert().node_unquantized_tri = true;
                     if self.paint.has_open_retained_capture() {
@@ -771,7 +748,6 @@ impl PaintContentShapeCoreExt for RuntimeCore {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait PaintContentShapeCoreExt {
-    fn with_passive_shape_mode_in<H: ?Sized, R>(host: &mut H, rt_mut: fn(&mut H) -> &mut Self, mode: crate::el::PassiveShapeMode, f: impl FnOnce(&mut H) -> R) -> R;
     fn shape_painted_rev(&self, node_id: NodeId, node_epoch: u32) -> Option<u64>;
     fn has_dirty_versioned_shape(&self) -> bool;
     fn has_dirty_active_shape(&self) -> bool;

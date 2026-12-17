@@ -18,7 +18,6 @@
 //! closes, the closing one fading out under the next.
 use super::*;
 #[cfg(any(test, feature = "test-helpers"))]
-use crate::runtime::paint::PaintSlotExt;
 
 #[doc(hidden)] pub mod cut;
 #[doc(hidden)] pub mod draw;
@@ -430,9 +429,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn clear_help_hits(&mut self) {
         self.hit.clear_help_hits();
-        if let Some(keep) = self.paint.keep.get_mut() {
-            keep.off_once = true;
-        }
+        crate::runtime::hooks::paint::set_keep_off_once(&mut self.paint);
     }
 
     /// A press or key: hide the tooltip, fading out, until the pointer leaves its element.

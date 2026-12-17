@@ -30,7 +30,7 @@ impl Measurement<'_> {
                 let kept = slot.take_text_layout().filter(|l| matches!(l, TextLayout::Paragraphs(_)));
                 let mut copy = slot.clone();
                 copy.set_text_layout(kept);
-                copy.epoch = crate::runtime::paint_keep::next_epoch();
+                copy.epoch = crate::runtime::paint::state::next_epoch();
                 copy.clear_commit_marks();
                 copy.set_elided(None);
                 copy.set_virtual_mount(false);
@@ -45,7 +45,7 @@ impl Measurement<'_> {
                 if matches!(n.text_layout(), Some(TextLayout::Paragraphs(_)))
                     || slot.text().is_some_and(|t| t.by_paragraph(false))
                 {
-                    n.epoch = crate::runtime::paint_keep::next_epoch();
+                    n.epoch = crate::runtime::paint::state::next_epoch();
                 }
                 n.set_virtual_mount(false);
                 nodes.push(n);
@@ -573,7 +573,7 @@ impl Measurement<'_> {
                 if is_live {
                     if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
                         lay_out_text_inner(text, &mut nodes[i], self.tables, w, scale, true);
-                        nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                        nodes[i].epoch = crate::runtime::paint::state::next_epoch();
                         if reused_old.is_some() { bumped_reused_epoch = true; }
                         if has_inline {
                             inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, i, scale, self.departing_glides);
@@ -582,7 +582,7 @@ impl Measurement<'_> {
                         continue;
                     }
                     if reused_old.is_some() {
-                        nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                        nodes[i].epoch = crate::runtime::paint::state::next_epoch();
                         epoch_bumped = true;
                         bumped_reused_epoch = true;
                     }
@@ -594,7 +594,7 @@ impl Measurement<'_> {
                 let para_id_changed = (reused_old.is_some() || prev_para_id.is_some())
                     && matches!(nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if Some(p.id()) != prev_para_id);
                 if !epoch_bumped && (reflow_relaid || had_waiting || para_id_changed || nodes[i].text_epoch() != prev_text_epoch) {
-                    nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                    nodes[i].epoch = crate::runtime::paint::state::next_epoch();
                     if reused_old.is_some() { bumped_reused_epoch = true; }
                 }
                 if has_inline {

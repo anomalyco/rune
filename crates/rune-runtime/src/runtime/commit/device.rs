@@ -3,7 +3,7 @@ use super::*;
 
 #[doc(hidden)] pub fn border(style: &mut CompactStyle, vis: &Visual, scale: f32) {
     let sides = vis.border_sides.unwrap_or([vis.border_width(); 4]);
-    style.set_border(sides.map(|w| crate::runtime::pixel_snap::line_width(w * scale) / scale));
+    style.set_border(sides.map(|w| crate::runtime::paint::state::pixel_snap::line_width(w * scale) / scale));
 }
 
 #[doc(hidden)] pub fn disc(style: &mut CompactStyle, [ascent, descent, line]: [f32; 3], scale: f32) {

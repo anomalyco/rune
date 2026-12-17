@@ -101,7 +101,7 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
         } else {
             relayout::lay_out_text(text, &mut nodes[i], tables, new_w, scale);
         }
-        nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+        nodes[i].epoch = crate::runtime::paint::state::next_epoch();
         if needs_inline {
             place_inline(taffy, text, nodes, tables, released_text);
         }
@@ -130,7 +130,7 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
         && new_elided == old_elided
         && nodes[i].text_epoch() == prev_text_epoch;
     if !unchanged {
-        nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+        nodes[i].epoch = crate::runtime::paint::state::next_epoch();
     }
     if needs_inline {
         place_inline(taffy, text, nodes, tables, released_text);

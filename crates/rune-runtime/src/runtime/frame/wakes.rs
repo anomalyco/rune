@@ -1,6 +1,5 @@
 //! Clocks, timer wake deadlines, viewport updates and native window focus transitions.
 use super::*;
-use crate::runtime::paint::PaintSlotExt;
 
 impl RuntimeCore {
     /// Clock seconds now: the wall clock in a window (input arrives between frames), the
@@ -110,16 +109,9 @@ impl RuntimeCore {
     /// move or [`Cx::zoom`]), preserving GPU sparse backing on live GPU windows so new-scale
     /// glyphs pack cleanly onto page 0 without allocating flat CPU page shadows.
     fn purge_stale_scale_masks(&mut self) {
-        if let Some(fast) = self.paint.fast_mut() {
-            fast.invalidate_idle();
-        }
+        hooks::paint::invalidate_idle(&mut self.paint);
         self.paint.text_rows.clear();
-        if let Some(text_quads) = self.paint.text_quads.get_mut() {
-            text_quads.clear();
-        }
-        if let Some(gradient_glyphs) = self.paint.gradient_glyphs.get_mut() {
-            gradient_glyphs.clear();
-        }
+        hooks::paint::clear_text_and_gradient_quads(&mut self.paint);
         if self.text.has_masks() {
             self.text.release_masks_keeping_backing();
         } else {

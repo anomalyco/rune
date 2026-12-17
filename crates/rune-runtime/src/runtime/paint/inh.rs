@@ -241,7 +241,7 @@ impl Inh {
     /// Nearest scaled snap layer above or here, as an index plus one (0: none).
     #[doc(hidden)] pub snap_layer: u32,
     /// The parent's edges, for centring.
-    #[doc(hidden)] pub snap_parent: Option<pixel_snap::Parent>,
+    #[doc(hidden)] pub snap_parent: Option<state::pixel_snap::Parent>,
     /// Presented bottom edge (device px) of an enclosing streaming growth row, so bordered cards
     /// marked with `El::growth_card` keep their rounded bottom border intact while growing.
     #[doc(hidden)] pub growth_bottom: Option<f32>,
@@ -523,7 +523,7 @@ impl ScaleMotion {
     scale: f32,
 ) -> f32 {
     if err == 0.0 && snap_phase == 0.0 && snap_phase_err == 0.0 {
-        pixel_snap::quantize_px(rigid_y * scale)
+        state::pixel_snap::quantize_px(rigid_y * scale)
     } else {
         quantize_px_f64(
             (f64::from(rigid_y) + err) * f64::from(scale)
@@ -642,7 +642,7 @@ fn clip_pair_bits_eq(a: ([f32; 4], [f32; 4]), b: ([f32; 4], [f32; 4])) -> bool {
         return (start + off) as u32 + 1;
     }
     if mods.is_empty() {
-        keep::reserve_twin_headroom(mods, 1, 32);
+        state::reserve_twin_headroom(mods, 1, 32);
     }
     mods.push(m);
     mods.len() as u32
@@ -653,5 +653,7 @@ mod keys;
 
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub use keys::inh_key;
-#[doc(hidden)] pub use keys::{inh_keys, mix_rigid_glide, rigid_glide_mask};
-#[doc(hidden)] pub use super::build::StickyFrameTable;
+#[doc(hidden)] pub use keys::{
+    inh_key_from_base, inh_keys, mix_growth_bottom, mix_rigid_glide, rigid_glide_mask,
+};
+#[doc(hidden)] pub use super::state::StickyFrameTable;

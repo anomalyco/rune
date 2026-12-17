@@ -591,7 +591,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 (n.vis.surface_place, n.vis.image_filter, snap_u)
             });
         if let Some(shader) = own_shader.as_ref() {
-            crate::runtime::hooks::emit_element_shader_layer(
+            crate::runtime::paint::hooks::emit_element_shader_layer(
                 self,
                 shader,
                 crate::runtime::paint::content::shader::ShaderLayerArgs {

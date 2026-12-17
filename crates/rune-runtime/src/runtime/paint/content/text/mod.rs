@@ -11,50 +11,11 @@ use crate::runtime::paint::paint_ext::*;
 #[doc(hidden)] pub mod path;
 
 #[doc(hidden)] pub use gradient::GradientGlyphCache;
+#[doc(hidden)] pub use super::super::state::TextLeaf;
 
 use super::{icon::IconPaint, *};
 use opening::Opening;
 
-/// Shared per-leaf geometry and paint state across text setup, field overlays, decorations and
-/// glyph emission.
-#[doc(hidden)] pub struct TextLeaf {
-    #[doc(hidden)] pub i: usize,
-    #[doc(hidden)] pub text_start: usize,
-    #[doc(hidden)] pub s: f32,
-    #[doc(hidden)] pub srgb: bool,
-    #[doc(hidden)] pub now: f64,
-    #[doc(hidden)] pub r: [f32; 4],
-    #[doc(hidden)] pub o: f32,
-    #[doc(hidden)] pub color: Color,
-    #[doc(hidden)] pub tk: f32,
-    #[doc(hidden)] pub raster: f32,
-    #[doc(hidden)] pub scale_motion: ScaleMotion,
-    #[doc(hidden)] pub gliding: bool,
-    #[doc(hidden)] pub resting_image: bool,
-    #[doc(hidden)] pub place_masks: bool,
-    #[doc(hidden)] pub direct: bool,
-    #[doc(hidden)] pub ins: [f32; 4],
-    #[doc(hidden)] pub x0: f32,
-    #[doc(hidden)] pub x1: f32,
-    #[doc(hidden)] pub y0: f32,
-    #[doc(hidden)] pub y1: f32,
-    #[doc(hidden)] pub origin: [f32; 2],
-    #[doc(hidden)] pub rest_origin: [f32; 2],
-    #[doc(hidden)] pub still_origin: Option<[f32; 2]>,
-    #[doc(hidden)] pub glide: [f32; 2],
-    #[doc(hidden)] pub off: [f32; 2],
-    #[doc(hidden)] pub clip: [f32; 4],
-    #[doc(hidden)] pub fade: [f32; 4],
-    #[doc(hidden)] pub shown: [f32; 2],
-    #[doc(hidden)] pub shown_x: [f32; 2],
-    #[doc(hidden)] pub text_fades: bool,
-    #[doc(hidden)] pub loop_vis: bool,
-    #[doc(hidden)] pub input_caret: Option<[f32; 4]>,
-    #[doc(hidden)] pub caret: Option<[f32; 4]>,
-    #[doc(hidden)] pub selected_ink: Option<(usize, usize, [f32; 4])>,
-    #[doc(hidden)] pub rows: std::ops::Range<f32>,
-    #[doc(hidden)] pub inline_image_wake: Option<f64>,
-}
 
 impl PaintContentTextCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]

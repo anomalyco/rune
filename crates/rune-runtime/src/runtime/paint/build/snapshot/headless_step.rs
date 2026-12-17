@@ -274,7 +274,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
 
         #[cfg(feature = "media")]
         if self.tree.nodes[i].vis.has_surface() {
-            crate::runtime::hooks::snapshot_surface_leaf(
+            crate::runtime::paint::hooks::snapshot_surface_leaf(
                 self,
                 i,
                 (w, h, now),

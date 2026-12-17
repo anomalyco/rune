@@ -37,7 +37,7 @@ use crate::runtime::capture::SecondaryLink;
 use crate::runtime::input::focus::FocusKeyOutcome;
 use crate::runtime::key_index::KeyIndex;
 use crate::runtime::layout_read::{FieldSelection, SelectedRange};
-use crate::runtime::paint_content::LeafBox;
+use crate::runtime::paint::state::LeafBox;
 use crate::runtime::{
     AppDriver, ElementInfo, Node, PointerEvent, RuntimeCore, ScrollReveal, ViewDriver,
 };

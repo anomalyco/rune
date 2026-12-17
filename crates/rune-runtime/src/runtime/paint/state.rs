@@ -4,17 +4,24 @@ use super::*;
 
 #[doc(hidden)] pub mod bitvec;
 #[doc(hidden)] pub mod layer_order;
+#[doc(hidden)] pub mod pixel_snap;
 #[doc(hidden)] pub mod pods;
 #[doc(hidden)] pub mod scratch;
 #[doc(hidden)] pub mod slot;
+#[doc(hidden)] pub mod sticky_frame;
 
 #[doc(hidden)] pub use bitvec::BitVec;
-#[doc(hidden)] pub use pods::{AnotherFrame, CaDotCandidate, HostDotCycleDraw, NodeImage};
+#[doc(hidden)] pub use pods::{
+    AnotherFrame, AppDragPreviewState, CaDotCandidate, Caster, HostDotCycleDraw, LeafBox,
+    NodeImage, PreparedDragPreview, REST_EVICT_VIEWPORTS, TRIM_EVICT_VIEWPORTS, TextFillScope,
+    TextLeaf, own_paints,
+};
 #[doc(hidden)] pub use scratch::{
     PooledRanges, caret_center_offset_px, caret_pixel_rect, caret_radius_px, caret_vertical_span,
     caret_width_px, current_epoch, expand_text_line_layout_x, highlight_caret_style, next_epoch,
-    shrink_live_vec,
+    reserve_twin_headroom, shrink_live_vec, shrink_tight_clear,
 };
+#[doc(hidden)] pub use sticky_frame::{StickyFrameIter, StickyFrameTable};
 #[doc(hidden)] pub use slot::{
     GradientGlyphsSlot, NodeCachesSlot, PaintEngineSlot, PaintFastSlot, PaintKeepSlot,
     PixelSnapSlot, StaticScalesSlot, TextQuadsSlot,

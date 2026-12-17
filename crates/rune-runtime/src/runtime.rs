@@ -114,7 +114,7 @@ pub use layout_seed::LayoutSeed;
 #[doc(hidden)] pub mod node_lists;
 use node_index::NodeIndex;
 #[doc(hidden)] pub mod paint;
-#[doc(hidden)] pub use paint::build::drag_preview::PreparedDragPreview;
+#[doc(hidden)] pub use paint::state::PreparedDragPreview;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(unused_imports))]
 #[doc(hidden)] pub use paint::HostDotCycleDraw;
 pub use paint::ScaledPaint;
@@ -212,12 +212,9 @@ use motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, Reve
 use motion::tracks::{SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64, virtual_layout_origin_between_in, virtual_omitted_under_in};
 
 #[doc(hidden)] pub use paint::blend::{apron_key, glyph, icon_inst, icon_inst_filtered, premul};
-use paint::{
-    border as border_paint, content as paint_content, exit_mask, keep as paint_keep, pixel_snap,
-    shadow as shadow_paint, slots as paint_slots, state as paint_state, tracks as paint_tracks,
-};
-use paint::cache_layer::{ActiveCache, AnotherFrame, NodeCache, RasterPass, RasterPhase, ScaleSettle};
-use paint::helpers::*;
+use paint::blend::{glyph_or_image, placed_image_flags, rect_inst};
+use paint::{exit_mask, state as paint_state, tracks as paint_tracks};
+use paint::state::AnotherFrame;
 use paint::soft_edges::{in_fade, inherit_fade};
 
 #[doc(hidden)] pub use scroll::offset::{ScrollKeyAnchor, ScrollRequest};

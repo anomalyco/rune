@@ -51,7 +51,7 @@ use crate::runtime::{AppDriver, RuntimeCore, ViewDriver, paint, selectable, type
     #[doc(hidden)] pub fire_edge_scroll: fn(&mut RuntimeCore),
     #[doc(hidden)] pub paint_selectable_text: fn(
         &mut RuntimeCore,
-        &mut paint::content::TextLeaf,
+        &mut paint::state::TextLeaf,
         &[(usize, usize, usize)],
         &[(usize, usize, usize)],
     ),
@@ -460,7 +460,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn paint_selectable_text(
         &mut self,
-        leaf: &mut paint::content::TextLeaf,
+        leaf: &mut paint::state::TextLeaf,
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
     ) {

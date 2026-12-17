@@ -280,7 +280,7 @@ impl RuntimeCore {
                 rigid[1] = self.sticky_pinned_base_y(viewport).0;
             }
             let exact = [0.0, grid(raw_top, s) * s, 0.0, grid(raw_bottom, s) * s];
-            paint::pixel_snap::snap(exact, [0.0; 4], rigid.map(|v| v * s), None, |_, c| c).0[3]
+            paint::state::pixel_snap::snap(exact, [0.0; 4], rigid.map(|v| v * s), None, |_, c| c).0[3]
         } else {
             raw_bottom * s
         };

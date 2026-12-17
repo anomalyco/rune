@@ -18,19 +18,7 @@ use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f
 /// Subtree contains a paint-containment root that cannot shift rigidly bit-for-bit.
 #[doc(hidden)] pub const CONTAIN_UNSHIFTABLE: u8 = 1 << 3;
 
-/// Order-independent XOR mask for `InhCold::growth_bottom` in `inh_keys`'s `inh_base`.
-/// `None` maps to `0`; `Some(gb)` hashes a finiteness tag and `gb.to_bits()` through `Fx`
-/// (clamped non-zero so `Some(_)` never collides with `None`).
-#[inline(always)]
-#[doc(hidden)] pub fn mix_growth_bottom(gb: Option<f32>) -> u64 {
-    use std::hash::Hasher;
-    let Some(gb) = gb else { return 0 };
-    let mut h = rune_motion::Fx::default();
-    h.write_u8(if gb.is_finite() { 1 } else { 2 });
-    h.write_u32(gb.to_bits());
-    let m = h.finish();
-    if m == 0 { 1 } else { m }
-}
+#[doc(hidden)] pub use crate::runtime::paint::inh::mix_growth_bottom;
 
 /// Bit-exact equality for `Option<f32>` (distinguishes `-0.0` / `+0.0` and `NaN` payloads).
 #[inline(always)]

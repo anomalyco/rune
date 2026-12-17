@@ -74,7 +74,7 @@ impl CeilTo for f32 {
     let style = inp.caret_style;
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
     let caret_w = if style.is_some() { (width_pt * s).round().max(1.0) } else { (1.5 * s).round() };
-    let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
+    let half = crate::runtime::paint::state::caret_center_offset_px(style, caret_w);
     let cx = edit.single_line_caret_box(text, laid, inp, redacted, caret_index(&inp.edit, content), Affinity::Downstream, width_pt * s).x0;
     // A right-to-left field runs from its right edge: measure from there and shift rightward.
     let (cx, sign) = match layout.flow() {

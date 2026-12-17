@@ -12,84 +12,10 @@ use crate::runtime::paint::paint_ext::*;
 #[doc(hidden)] pub mod video;
 
 #[doc(hidden)] pub use text::GradientGlyphCache;
-#[doc(hidden)] pub use text::TextLeaf;
+#[doc(hidden)] pub use super::state::{LeafBox, TextLeaf};
 
 use super::*;
 
-#[derive(Clone, Copy)]
-#[doc(hidden)] pub struct LeafBox {
-    pub r: [f32; 4],
-    pub r_exact: [f32; 4],
-    /// Where its exact box rests against where its snapped box rests (device px), its paint
-    /// containment's rounding in: Blink's text lays out from the exact place.
-    pub exact_off: [f32; 2],
-    pub raw_size: [f32; 2],
-    /// Exact window-point top-left of this element (with scroll/transforms applied), for snapping
-    /// `Shape::rect` / `Shape::rounded_rect` edges identically to child boxes.
-    pub origin_pt: [f32; 2],
-    /// Laid-out `[width, height]` in points (with growth-row height), passed to `El::shape_with`.
-    pub shape_size: [f32; 2],
-    /// Direct clockwise rotation `(angle, pivot)` in device px for a pure shape leaf that bypassed
-    /// `open_turned_layer`.
-    pub direct_turn: Option<(f32, [f32; 2])>,
-    /// True when this leaf sits inside a non-axis-aligned turned/affine/perspective layer
-    /// (`El::rotate`, `El::rotate_y`, `El::skew_xy`, `El::transform_matrix`, excluding upright GPU
-    /// presence-scale layers whose `axis_aligned_scale` is `true`).
-    pub rotated: bool,
-    /// Inherited rigid translation in device px (scrolls, sticky shifts, growth rows, containment).
-    pub rigid: [f32; 2],
-    /// Effective rigid shift (device px): `rigid + rigid_corr` while gliding, `round(rigid)` at rest.
-    pub rigid_shift: [f32; 2],
-    /// Per-axis flag: true while an enclosing scroll viewport or growth stack is actively
-    /// rigid-gliding along that axis.
-    pub rigid_gliding: [bool; 2],
-    /// Whether pixel snapping is active for this node.
-    pub snaps: bool,
-    pub radii: [f32; 4],
-    pub sc: f32,
-    /// Scale factor for vector shape stroke widths (`sc` normally, or the target DPI ratio
-    /// `scale_ratio` under `El::non_scaling_strokes` so strokes stay in screen units).
-    pub stroke_sc: f32,
-    pub o: f32,
-    pub draw: f32,
-    pub clip: [f32; 4],
-    pub fade: [f32; 4],
-    pub group: f32,
-    /// The nearest `El::press_color` (here or above) and how far a press on it is held.
-    pub pressed: f32,
-    pub press_to: Option<Color>,
-    pub loop_value: Option<f32>,
-    pub cover: Option<(f32, [f32; 2])>,
-    pub scale_motion: ScaleMotion,
-    /// The scale of the nearest still ancestor, which moving text rasterizes at.
-    pub rest: f32,
-    /// Resting exact box in device px where a `moving_to_one` leaf lands at scale `1.0`,
-    /// shared by text, icons and shapes so resting grid alignment scales continuously to `Still`.
-    pub still_exact: Option<[f32; 4]>,
-    /// Resting text box in device px where a `moving_to_one` text lands at scale `1.0`, so
-    /// moving glyphs rasterize at their resting baseline and subpixel phase and meet the
-    /// `ScaleMotion::Still` frame without a jump.
-    pub still_r: Option<[f32; 4]>,
-    /// True while a `ScaleMotion::Moving` animation settles back to scale `1.0`.
-    pub moving_to_one: bool,
-    pub gliding: bool,
-    /// True while position/size tracks are gliding (excluding pure `!unscaled` scale motion).
-    pub pos_gliding: bool,
-    /// Refused for rotation slot recording because the icon isolates itself or sits in a cached/turned layer.
-    pub rot_in_layer: bool,
-    /// Eligible to record a `LoopKind::Rotation` leaf slot for `Runtime::loop_step`.
-    pub rot_eligible: bool,
-    /// True during live window painting when the node is visible (`false` in `paint_at_scale` and
-    /// `drag_preview` so off-window passes never mutate live `CyclePaint` slots).
-    pub loop_vis: bool,
-    pub caret: Option<[f32; 4]>,
-    /// The rows of the screen, in pixels, where what it draws can show: its clip's, cut to the
-    /// window's unless it draws into a layer turned or cached first. A long text draws its
-    /// lines there and no others.
-    pub shown: [f32; 2],
-    /// The horizontal columns of the screen, in pixels, matching `shown`.
-    pub shown_x: [f32; 2],
-}
 
 /// `v` (device px) on the device grid against rigid translation `c` (paint containment, scroll,
 /// sticky and growth offsets): the rigid origin and the offset from it each round half up,

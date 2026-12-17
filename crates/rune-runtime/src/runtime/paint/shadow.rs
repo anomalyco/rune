@@ -2,24 +2,7 @@
 use super::*;
 use crate::runtime::tracks as motion_tracks;
 
-/// The box casting the shadows and how they paint, in device pixels.
-#[doc(hidden)] pub struct Caster {
-    pub rect: [f32; 4],
-    /// Circular corner radii; shadows keep circular corners.
-    pub radii: [f32; 4],
-    /// The radii the box itself draws with (negative for continuous corners), for `bands`.
-    pub shape: [f32; 4],
-    /// Device pixels per local point (element scale times window scale).
-    pub k_px: f32,
-    pub opacity: f32,
-    pub srgb: bool,
-    pub clip: [f32; 4],
-    pub fade: [f32; 4],
-    /// The radius of a hole the shadows leave over the box (negative for continuous corners).
-    pub hole: Option<f32>,
-    /// The box paints itself solid, hiding the middle of its shadows (bands.rs).
-    pub opaque: bool,
-}
+#[doc(hidden)] pub use super::state::Caster;
 
 /// True when no enclosing ancestor rounded clip or tighter own rounded clip can carve away this
 /// opaque caster's interior past its own painted rounded box (`box_rect`, `box_radii`).

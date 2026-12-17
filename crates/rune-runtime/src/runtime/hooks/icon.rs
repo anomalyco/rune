@@ -18,21 +18,10 @@ use crate::runtime::{RuntimeCore, paint, types};
     #[doc(hidden)] pub paint_leaf_icon: fn(
         &mut RuntimeCore,
         usize,
-        &paint::content::LeafBox,
+        &paint::state::LeafBox,
         &crate::text::IconSource,
         f32,
         Color,
-    ),
-    #[doc(hidden)] pub paint_inline_icon: fn(
-        paint::content::icon::IconPaint<'_>,
-        &'static crate::text::Icon,
-        u32,
-        f32,
-        [f32; 2],
-        Color,
-        crate::AnimRate,
-        crate::AnimPlayback,
-        u64,
     ),
     #[doc(hidden)] pub draw_tip_icon:
         fn(&mut RuntimeCore, &'static crate::Icon, f32, [f32; 2], f32, Color, f32),
@@ -60,7 +49,6 @@ fn register_icon_cold() {
     let ip = super::paint::icon_paint();
     ICON_HOOK.register(IconHooks {
         paint_leaf_icon: ip.paint_leaf_icon,
-        paint_inline_icon: ip.paint_inline_icon,
         draw_tip_icon: RuntimeCore::draw_tip_icon_impl,
         icon_slots_ready: ip.icon_slots_ready,
         predict_icon_slots: ip.predict_icon_slots,
@@ -89,7 +77,7 @@ fn register_icon_cold() {
 #[doc(hidden)] pub fn paint_leaf_icon(
     rt: &mut RuntimeCore,
     i: usize,
-    b: &paint::content::LeafBox,
+    b: &paint::state::LeafBox,
     ic: &crate::text::IconSource,
     group: f32,
     text_color: Color,
@@ -101,25 +89,6 @@ fn register_icon_cold() {
     (h.paint_leaf_icon)(rt, i, b, ic, group, text_color);
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-#[doc(hidden)] pub fn paint_inline_icon(
-    paint: paint::content::icon::IconPaint<'_>,
-    ic: &'static crate::text::Icon,
-    px: u32,
-    drawn: f32,
-    at: [f32; 2],
-    fg: Color,
-    rate: crate::AnimRate,
-    playback: crate::AnimPlayback,
-    scope_id: u64,
-) {
-    let Some(h) = icon() else {
-        debug_assert!(false, "paint_inline_icon dispatched without icon hook registered");
-        return;
-    };
-    (h.paint_inline_icon)(paint, ic, px, drawn, at, fg, rate, playback, scope_id);
-}
 
 #[inline]
 #[doc(hidden)] pub fn draw_tip_icon(

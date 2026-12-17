@@ -279,7 +279,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         let opacity_plan = self.plan_opacity_slots(wall, t, has_live)?;
         let scroll_steps = self.plan_scroll_slots(step_dt)?;
         let caret_plan = self.plan_caret_pulse(wall, has_caret_pulse)?;
-        let shape_plan = if has_dirty_shapes { Some(self.plan_loop_shape_splices()?) } else { None };
+        let shape_plan = if has_dirty_shapes { Some(crate::runtime::paint::hooks::plan_loop_shape_splices(self)?) } else { None };
         if check {
             // What the step would draw, for the ordinary frame that runs instead (`loop_checked`).
             let mut predicted = self.instances.clone();
@@ -304,7 +304,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
                 slot.apply_fill(cp.fill, &mut predicted);
             }
             if let Some(sp) = shape_plan {
-                self.predict_loop_shape_splices(sp, &mut predicted);
+                crate::runtime::paint::hooks::predict_loop_shape_splices(self, sp, &mut predicted);
             }
             self.paint.keep.or_insert().cycles.check = Some(predicted);
             self.paint.keep.or_insert().cycles.check_clock = Some(wall);
@@ -334,7 +334,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         }
         let spliced_shape = shape_plan.is_some();
         if let Some(sp) = shape_plan {
-            self.apply_loop_shape_splices(sp);
+            crate::runtime::paint::hooks::apply_loop_shape_splices(self, sp);
         }
         for range in &self.paint.keep.or_init().cycles.spliced_shape_ranges {
             patched.extend(range.start..range.end);

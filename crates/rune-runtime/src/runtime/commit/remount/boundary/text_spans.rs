@@ -174,7 +174,7 @@ impl Measurement<'_> {
                 .is_some_and(|c| c.live_text_seen.is_some())
             {
                 relayout::lay_out_live_text(text, &mut nodes[i], self.tables, w, scale);
-                nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                nodes[i].epoch = crate::runtime::paint::state::next_epoch();
                 if has_inline {
                     inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, i, scale, self.departing_glides);
                     if reflow_relaid {
@@ -184,7 +184,7 @@ impl Measurement<'_> {
                 return true;
             }
             if reused_old.is_some() {
-                nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                nodes[i].epoch = crate::runtime::paint::state::next_epoch();
                 epoch_bumped = true;
             }
         } else {
@@ -193,7 +193,7 @@ impl Measurement<'_> {
         }
         relayout::lay_out_text(text, &mut nodes[i], self.tables, w, scale);
         if !epoch_bumped && (reflow_relaid || had_waiting || nodes[i].text_epoch() != prev_text_epoch) {
-            nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+            nodes[i].epoch = crate::runtime::paint::state::next_epoch();
         }
         if has_inline {
             inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, i, scale, self.departing_glides);

@@ -428,7 +428,7 @@ fn place_line_widgets(
         if scene.contains(nodes[d].id) {
             scene.land_frame(nodes[d].id, nodes[d].local);
         }
-        nodes[d].epoch = crate::runtime::paint_keep::next_epoch();
+        nodes[d].epoch = crate::runtime::paint::state::next_epoch();
     }
 }
 
@@ -437,7 +437,7 @@ fn place_line_widgets(
 #[doc(hidden)] pub fn bump_inline_descendant_epochs(nodes: &mut [Node], parent_idx: usize) {
     let mut sub_end = parent_idx + 1;
     while sub_end < nodes.len() && nodes[sub_end].parent().is_some_and(|p| p >= parent_idx) {
-        nodes[sub_end].epoch = crate::runtime::paint_keep::next_epoch();
+        nodes[sub_end].epoch = crate::runtime::paint::state::next_epoch();
         sub_end += 1;
     }
 }
