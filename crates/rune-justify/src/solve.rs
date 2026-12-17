@@ -28,6 +28,198 @@ fn overflow_cost(residual: f64, mode: Mode) -> f64 {
     }
 }
 
+#[inline]
+fn clamp_finite(v: f64) -> f64 {
+    v.clamp(-f64::MAX, f64::MAX)
+}
+
+#[inline]
+fn space_flex_budget(gaps: f64, space: f64, flex: f64) -> f64 {
+    if gaps <= 0.0 || space <= 0.0 || flex <= 0.0 {
+        return 0.0;
+    }
+    let total = gaps * (space * flex);
+    if total == 0.0 { gaps * space * flex } else { total }
+}
+
+/// Non-negative real `m * 2^e` with `m == 0.0` (and `e == 0`) or `m` in `[1.0, 2.0)`, keeping
+/// flexibility-budget ratios and spacing shares exact when raw `f64` products or sums overflow.
+#[derive(Clone, Copy)]
+struct Scaled {
+    m: f64,
+    e: i32,
+}
+
+impl Scaled {
+    const ZERO: Self = Self { m: 0.0, e: 0 };
+
+    #[inline]
+    fn from_f64(v: f64) -> Self {
+        debug_assert!(v.is_finite() && v >= 0.0);
+        if v == 0.0 {
+            return Self::ZERO;
+        }
+        let bits = v.to_bits();
+        let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+        if raw_exp == 0 {
+            // Subnormal: multiply by 2^54 (exact power of two) to normalize into normal range.
+            let norm = (v * f64::from_bits(0x4350_0000_0000_0000)).to_bits();
+            let e = ((norm >> 52) & 0x7ff) as i32 - 1023 - 54;
+            let m = f64::from_bits((norm & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+            Self { m, e }
+        } else {
+            let e = raw_exp - 1023;
+            let m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+            Self { m, e }
+        }
+    }
+
+    #[inline]
+    fn norm(mut m: f64, mut e: i32) -> Self {
+        if m == 0.0 {
+            return Self::ZERO;
+        }
+        if m >= 2.0 {
+            m *= 0.5;
+            e += 1;
+        } else if m < 1.0 {
+            m *= 2.0;
+            e -= 1;
+        }
+        Self { m, e }
+    }
+
+    #[inline]
+    fn times(self, rhs: Self) -> Self {
+        if self.m == 0.0 || rhs.m == 0.0 {
+            return Self::ZERO;
+        }
+        Self::norm(self.m * rhs.m, self.e + rhs.e)
+    }
+
+    #[inline]
+    fn plus(self, rhs: Self) -> Self {
+        if self.m == 0.0 {
+            return rhs;
+        }
+        if rhs.m == 0.0 {
+            return self;
+        }
+        let (hi, lo) = if self.e >= rhs.e { (self, rhs) } else { (rhs, self) };
+        let shift = hi.e - lo.e;
+        if shift > 60 {
+            return hi;
+        }
+        let scale = f64::from_bits(((1023 - shift) as u64) << 52);
+        Self::norm(hi.m + lo.m * scale, hi.e)
+    }
+
+    #[inline]
+    fn over(self, rhs: Self) -> Self {
+        debug_assert!(rhs.m > 0.0);
+        if self.m == 0.0 || rhs.m == 0.0 {
+            return Self::ZERO;
+        }
+        Self::norm(self.m / rhs.m, self.e - rhs.e)
+    }
+
+    #[inline]
+    fn at_most(self, rhs: Self) -> bool {
+        if self.m == 0.0 {
+            true
+        } else if rhs.m == 0.0 {
+            false
+        } else {
+            self.e < rhs.e || (self.e == rhs.e && self.m <= rhs.m)
+        }
+    }
+
+    #[inline]
+    fn min(self, rhs: Self) -> Self {
+        if self.at_most(rhs) { self } else { rhs }
+    }
+
+    #[inline]
+    fn max(self, rhs: Self) -> Self {
+        if self.at_most(rhs) { rhs } else { self }
+    }
+
+    #[inline]
+    fn to_f64(self) -> f64 {
+        if self.m == 0.0 || self.e < -1075 {
+            return 0.0;
+        }
+        if self.e > 1023 {
+            return f64::MAX;
+        }
+        if self.e >= -1022 {
+            let bits = (self.m.to_bits() & 0x000f_ffff_ffff_ffff) | (((self.e + 1023) as u64) << 52);
+            f64::from_bits(bits)
+        } else {
+            // Subnormal range `-1075..=-1023`: scale by `2^(e + 54)` (normal) then `2^-54`.
+            let scaled = self.m * f64::from_bits(((self.e + 1023 + 54) as u64) << 52);
+            scaled * f64::from_bits(0x3c90_0000_0000_0000)
+        }
+    }
+}
+
+#[inline]
+fn scaled_capacity(gaps: f64, space: f64, flex: f64, chars: f64, tracking: f64) -> Scaled {
+    let sp = Scaled::from_f64(gaps).times(Scaled::from_f64(space)).times(Scaled::from_f64(flex));
+    let tr = Scaled::from_f64(chars).times(Scaled::from_f64(tracking));
+    sp.plus(tr)
+}
+
+/// Returns the finite value closest to `candidate` between `0.0` and `candidate` (inclusive)
+/// satisfying a downward-monotone predicate `fits`, in at most 63 steps via IEEE-754 `u64`
+/// bit-level binary search. Returns `0.0` immediately when `candidate` is non-finite, `0.0`, or `!fits(0.0)`.
+fn bisect_toward_zero(candidate: f64, fits: impl Fn(f64) -> bool) -> f64 {
+    if !candidate.is_finite() || candidate == 0.0 {
+        return 0.0;
+    }
+    if fits(candidate) {
+        return candidate;
+    }
+    if !fits(0.0) {
+        return 0.0;
+    }
+    let dir = candidate.signum();
+    let mut lo = 0u64;
+    let mut hi = candidate.abs().to_bits();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits(dir * f64::from_bits(mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 { 0.0 } else { dir * f64::from_bits(lo) }
+}
+
+/// Shrinks `val` toward zero until both `val * count` and `base + val * count` are finite.
+fn cap_scaled_term(val: f64, count: f64, base: f64) -> f64 {
+    if count <= 0.0 || val == 0.0 {
+        return val;
+    }
+    bisect_toward_zero(val, |v| {
+        let prod = v * count;
+        prod.is_finite() && (base + prod).is_finite()
+    })
+}
+
+fn span_bounds(s: &[f64]) -> (f64, f64) {
+    let Some((&first, rest)) = s.split_first() else {
+        return (0.0, 0.0);
+    };
+    let (mut lo, mut hi) = (first, first);
+    for &v in rest {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    (lo, hi)
+}
+
 fn validate<'a>(p: &Paragraph, measure: &'a [f64], o: &Options) -> Result<&'a [f64], Invalid> {
     if measure.is_empty() || measure.iter().any(|w| !w.is_finite() || *w <= 0.0) {
         return Err(Invalid::Measure);
@@ -63,6 +255,29 @@ fn validate<'a>(p: &Paragraph, measure: &'a [f64], o: &Options) -> Result<&'a [f
     {
         return Err(Invalid::Measure);
     }
+    let (width_lo, width_hi) = span_bounds(&p.widths);
+    let (gap_lo, gap_hi) = span_bounds(&p.gaps);
+    let width_span = width_hi - width_lo;
+    let gap_span = gap_hi - gap_lo;
+    let opp_lo = p.opportunities.first().copied().unwrap_or(0.0);
+    let opp_hi = p.opportunities.last().copied().unwrap_or(0.0);
+    let inner_lo = p.inner.first().copied().unwrap_or(0.0);
+    let inner_hi = p.inner.last().copied().unwrap_or(0.0);
+    let char_lo = p.characters.first().copied().unwrap_or(0.0);
+    let char_hi = p.characters.last().copied().unwrap_or(0.0);
+    if !width_span.is_finite()
+        || !gap_span.is_finite()
+        || !(width_span + gap_span).is_finite()
+        || !(width_span + gap_hi - gap_lo).is_finite()
+        || !(-width_span + gap_lo - gap_hi).is_finite()
+        || !(opp_hi - opp_lo).is_finite()
+        || !(opp_hi + inner_hi).is_finite()
+        || !(opp_hi - opp_lo + inner_hi - inner_lo).is_finite()
+        || !(char_hi - char_lo + n as f64).is_finite()
+        || !(char_hi + n as f64).is_finite()
+    {
+        return Err(Invalid::Measure);
+    }
     if o.lines == Some(LineCount::Exactly(0)) {
         return Err(Invalid::LineCount);
     }
@@ -87,38 +302,113 @@ fn fit(p: &Paragraph, start: usize, end: usize, width: f64, o: &Options, emergen
         Some(s) => s[start] * o.protrusion,
         None => p.start_hangs[start] * o.opening,
     };
-    let target = width + hanging + opening;
-    let delta = if last && natural <= target { 0.0 } else { target - natural };
-    let space_budget = gaps * p.space * if delta >= 0.0 { o.stretch } else { o.shrink };
+    let target = clamp_finite(width + hanging + opening);
+    let delta = if last && natural <= target { 0.0 } else { clamp_finite(target - natural) };
+    let flex = if delta >= 0.0 { o.stretch } else { o.shrink };
+    let space_budget = space_flex_budget(gaps, p.space, flex);
     let track_budget = chars * o.tracking;
     let capacity = space_budget + track_budget;
-    let ratio = if capacity != 0.0 { (delta.abs() / capacity).min(1.0) } else { 0.0 };
     let s = sign(delta);
-    let word_spacing = if gaps > 0.0 { s * ratio * space_budget / gaps } else { 0.0 };
-    let tracking = s * ratio * o.tracking;
-    let residual = delta - s * ratio * capacity;
+    let (ratio, word_spacing, tracking, residual, unbounded) = if delta == 0.0 {
+        (0.0, 0.0, 0.0, 0.0, 0.0)
+    } else if capacity == 0.0 {
+        (0.0, 0.0, 0.0, delta, s * f64::INFINITY)
+    } else if capacity.is_finite() {
+        let ratio = (delta.abs() / capacity).min(1.0);
+        let word_spacing = if gaps > 0.0 { clamp_finite(s * ratio * space_budget / gaps) } else { 0.0 };
+        let tracking = s * ratio * o.tracking;
+        let residual = delta - s * ratio * capacity;
+        (ratio, word_spacing, tracking, residual, delta / capacity)
+    } else {
+        let abs_delta_s = Scaled::from_f64(delta.abs());
+        let per_gap_s = Scaled::from_f64(p.space).times(Scaled::from_f64(flex));
+        let track_s = Scaled::from_f64(o.tracking);
+        let cap_s = Scaled::from_f64(gaps).times(per_gap_s).plus(Scaled::from_f64(chars).times(track_s));
+        let max_ws = clamp_finite(p.space * flex);
+        if cap_s.m == 0.0 {
+            (0.0, 0.0, 0.0, delta, s * f64::INFINITY)
+        } else if abs_delta_s.at_most(cap_s) {
+            let ratio_s = abs_delta_s.over(cap_s);
+            let ratio = ratio_s.to_f64().min(1.0);
+            let word_spacing = if gaps > 0.0 { (s * ratio_s.times(per_gap_s).to_f64()).clamp(-max_ws, max_ws) } else { 0.0 };
+            let tracking = if chars > 0.0 { (s * ratio_s.times(track_s).to_f64()).clamp(-o.tracking, o.tracking) } else { 0.0 };
+            (ratio, word_spacing, tracking, 0.0, s * ratio)
+        } else {
+            let raw_unbounded = abs_delta_s.over(cap_s);
+            let unbounded = s * if raw_unbounded.e > 1023 { f64::INFINITY } else { raw_unbounded.to_f64() };
+            let word_spacing = if gaps > 0.0 { s * max_ws } else { 0.0 };
+            let tracking = if chars > 0.0 { s * o.tracking } else { 0.0 };
+            let sp_term = if gaps > 0.0 { clamp_finite(word_spacing * gaps) } else { 0.0 };
+            let tr_term = if chars > 0.0 { clamp_finite(tracking * chars) } else { 0.0 };
+            (1.0, word_spacing, tracking, clamp_finite(delta - sp_term - tr_term), unbounded)
+        }
+    };
+    // Keep `Line::set_width(&p)` and every intermediate term strictly finite, spilling any
+    // excess (such as a 1-ULP rounding overflow at `f64::MAX`) into `residual`.
+    let capped_ws = cap_scaled_term(word_spacing, gaps, natural);
+    let capped_tr = cap_scaled_term(tracking, chars, natural + capped_ws * gaps);
+    let (word_spacing, tracking, residual) = if capped_ws != word_spacing || capped_tr != tracking {
+        (capped_ws, capped_tr, clamp_finite(delta - capped_ws * gaps - capped_tr * chars))
+    } else {
+        (word_spacing, tracking, residual)
+    };
     // Price preferred-limit strain, but tell a fillable loose line from a real overflow, and
     // give emergency credit only as far as the line's own spaces can carry it.
     let strain = if emergency && delta > 0.0 {
-        100.0 * cube(delta / p.space.max(capacity + (width * o.emergency_stretch).min(gaps * p.space)))
+        let extra = (width * o.emergency_stretch).min(gaps * p.space);
+        let denom = p.space.max(capacity + extra);
+        let r = if denom.is_finite() {
+            delta / denom
+        } else {
+            let extra_s = Scaled::from_f64(width)
+                .times(Scaled::from_f64(o.emergency_stretch))
+                .min(Scaled::from_f64(gaps).times(Scaled::from_f64(p.space)));
+            let denom_s = scaled_capacity(gaps, p.space, flex, chars, o.tracking).plus(extra_s).max(Scaled::from_f64(p.space));
+            Scaled::from_f64(delta).over(denom_s).to_f64()
+        };
+        100.0 * cube(r)
     } else if o.mode == Mode::Balanced {
-        100.0 * cube(ratio + residual.abs() / capacity.max(gaps * p.space).max(p.space))
+        let denom = capacity.max(gaps * p.space).max(p.space);
+        let extra = if residual == 0.0 {
+            0.0
+        } else if denom.is_finite() {
+            residual.abs() / denom
+        } else {
+            let denom_s = scaled_capacity(gaps, p.space, flex, chars, o.tracking)
+                .max(Scaled::from_f64(gaps).times(Scaled::from_f64(p.space)))
+                .max(Scaled::from_f64(p.space));
+            Scaled::from_f64(residual.abs()).over(denom_s).to_f64()
+        };
+        100.0 * cube(ratio + extra)
     } else {
         cube(ratio) * 100.0
     };
-    let missing = (o.last_line * width - natural).max(0.0);
-    let ending = if last && start > 0 {
+    let missing = clamp_finite(o.last_line * width - natural).max(0.0);
+    let ending = if last && start > 0 && o.widow_penalty > 0.0 && missing > 0.0 {
         match o.ending {
-            Ending::Fit => o.widow_penalty / 300.0 * (100.0 * cube(missing / p.space.max(gaps * p.space * o.stretch + track_budget))).min(10000.0),
+            Ending::Fit => {
+                let stretch_budget = if delta >= 0.0 { space_budget } else { space_flex_budget(gaps, p.space, o.stretch) };
+                let denom = p.space.max(stretch_budget + track_budget);
+                let ratio = if denom.is_finite() {
+                    missing / denom
+                } else {
+                    let denom_s = scaled_capacity(gaps, p.space, o.stretch, chars, o.tracking).max(Scaled::from_f64(p.space));
+                    Scaled::from_f64(missing).over(denom_s).to_f64()
+                };
+                o.widow_penalty / 300.0 * (100.0 * cube(ratio)).min(10000.0)
+            }
             Ending::Soft => {
-                let ratio = missing / width;
-                o.widow_penalty * (ratio * ratio)
+                if width > 0.0 {
+                    let ratio = missing / width;
+                    o.widow_penalty * (ratio * ratio)
+                } else {
+                    0.0
+                }
             }
         }
     } else {
         0.0
     };
-    let unbounded = if capacity != 0.0 { delta / capacity } else if delta == 0.0 { 0.0 } else { s * f64::INFINITY };
     *out = Line {
         start,
         end,
@@ -138,7 +428,12 @@ fn fit(p: &Paragraph, start: usize, end: usize, width: f64, o: &Options, emergen
     let remaining = out.residual;
     let failure = if remaining.abs() > 0.01 { overflow_cost(remaining, if remaining < 0.0 { o.mode } else { Mode::Strict }) } else { 0.0 };
     let max_cost = max_line_cost(p.len());
-    out.cost = (1.0 + strain * if delta < 0.0 { o.compression_penalty } else { 1.0 } + failure + ending).min(max_cost);
+    let weighted_strain = if delta < 0.0 {
+        if o.compression_penalty == 0.0 { 0.0 } else { strain * o.compression_penalty }
+    } else {
+        strain
+    };
+    out.cost = (1.0 + weighted_strain + failure + ending).min(max_cost);
     if o.mode == Mode::Balanced && o.emergency_stretch > 0.0 && !emergency && (delta > capacity * CUBE_ROOT_2 + 0.01 || remaining.abs() > 0.01) {
         out.cost = f64::INFINITY;
     }
@@ -148,13 +443,43 @@ fn fit(p: &Paragraph, start: usize, end: usize, width: f64, o: &Options, emergen
 /// within the shrink limit. Single words and unfit material keep their residual.
 fn finish(line: &mut Line, p: &Paragraph, o: &Options) {
     let gaps = p.opportunities(line.start, line.end);
-    if o.mode == Mode::Strict || gaps == 0.0 || line.residual == 0.0 {
+    if o.mode == Mode::Strict || gaps <= 0.0 || line.residual == 0.0 {
         return;
     }
-    let spacing = (-p.space * o.shrink).max(line.word_spacing + line.residual / gaps);
+    let min_spacing = clamp_finite(-p.space * o.shrink);
+    let step = line.residual / gaps;
+    let spacing = if step.is_finite() {
+        (line.word_spacing + step).clamp(min_spacing, f64::MAX)
+    } else if step > 0.0 {
+        f64::MAX
+    } else {
+        min_spacing
+    };
+    let natural = line.natural;
+    let tr_term = line.tracking * p.characters(line.start, line.end);
+    let set_fits = |v: f64| {
+        let prod = v * gaps;
+        if !prod.is_finite() {
+            return false;
+        }
+        let mid = natural + prod;
+        mid.is_finite() && (mid + tr_term).is_finite()
+    };
+    let spacing = if set_fits(spacing) {
+        spacing
+    } else if set_fits(0.0) {
+        bisect_toward_zero(spacing, set_fits)
+    } else {
+        line.word_spacing
+    };
     let adjustment = spacing - line.word_spacing;
     line.relaxed = adjustment.abs() > 1e-9;
-    line.residual -= adjustment * gaps;
+    let consumed = adjustment * gaps;
+    line.residual = if consumed.is_finite() {
+        clamp_finite(line.residual - consumed)
+    } else {
+        clamp_finite(line.residual - spacing * gaps + line.word_spacing * gaps)
+    };
     if line.residual.abs() < 1e-9 {
         line.residual = 0.0;
     }
@@ -272,7 +597,7 @@ pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Inva
     };
     // A longer candidate must never be narrower at maximum compression; exotic policies
     // (tracking wider than glyphs) search everything.
-    let compressed = |width: f64, spaces: f64, chars: f64| width - spaces * p.space * o.shrink >= chars * o.tracking;
+    let compressed = |width: f64, spaces: f64, chars: f64| width - space_flex_budget(spaces, p.space, o.shrink) >= chars * o.tracking;
     let monotone = (0..n).all(|i| compressed(p.widths[i + 1] - p.widths[i], p.inner[i + 1] - p.inner[i], p.characters[i + 1] - p.characters[i]))
         && (1..n).all(|i| compressed(p.gaps[i] - p.gaps[i - 1], p.opportunities[i] - p.opportunities[i - 1], 1.0));
     let balanced_first = o.mode == Mode::Balanced && o.emergency_stretch > 0.0;
