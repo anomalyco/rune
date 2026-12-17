@@ -128,7 +128,7 @@ pub struct InstalledRelease {
 }
 
 /// Persisted updater key-value state shared across launches.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StoreData {
     pub ready_version: Option<String>,
     pub rollout_bucket: Option<u8>,

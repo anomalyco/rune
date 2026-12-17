@@ -318,15 +318,44 @@ impl JsonDecode for PathBuf {
     }
 }
 
+/// Deduplicates nested object keys to last-wins in place (with sorted keys)
+/// so persisted [`Value`] trees never retain shadowed duplicate keys.
+pub(crate) fn dedup_value_last_wins(root: &mut Value) {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Array(items) => stack.extend(items.iter_mut()),
+            Value::Object(entries) => {
+                let mut deduped = BTreeMap::new();
+                for (k, v) in entries.drain(..) {
+                    deduped.insert(k, v);
+                }
+                entries.extend(deduped);
+                stack.extend(entries.iter_mut().map(|(_, v)| v));
+            }
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Uint(_)
+            | Value::Float(_)
+            | Value::String(_) => {}
+        }
+    }
+}
+
 impl JsonEncode for Value {
     fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
-        w.value(self).map_err(jerr)
+        let mut deduped = self.clone();
+        dedup_value_last_wins(&mut deduped);
+        w.value(&deduped).map_err(jerr)
     }
 }
 
 impl JsonDecode for Value {
     fn decode(node: Node<'_>) -> Result<Self, String> {
-        Ok(node.to_value())
+        let mut val = node.to_value();
+        dedup_value_last_wins(&mut val);
+        Ok(val)
     }
 }
 
@@ -509,6 +538,13 @@ mod tests {
                 .unwrap()
                 .single_entry()
                 .is_err()
+        );
+
+        let val: Value =
+            from_str(r#"{"z":1,"a":{"x":"old","x":"new"},"arr":[{"k":1,"k":2}],"z":3}"#).unwrap();
+        assert_eq!(
+            to_string(&val).unwrap(),
+            r#"{"a":{"x":"new"},"arr":[{"k":2}],"z":3}"#
         );
     }
 }

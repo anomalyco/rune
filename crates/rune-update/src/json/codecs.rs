@@ -12,7 +12,7 @@ mod trust_and_store {
         WindowsPublisherPolicy,
     };
 
-    use super::super::{
+    use crate::json::{
         JsonDecode, JsonEncode, Obj, encode_tagged_newtype, field, field_map, field_opt, jerr,
     };
 
@@ -303,9 +303,7 @@ mod fault_codecs {
 
     use crate::fault::{FaultAction, FaultPlan, FaultRule, FaultSite, LedgerEntry, Timeouts};
 
-    use super::super::{
-        JsonDecode, JsonEncode, Obj, encode_tagged_newtype, field, field_opt, jerr,
-    };
+    use crate::json::{JsonDecode, JsonEncode, Obj, encode_tagged_newtype, field, field_opt, jerr};
 
     impl JsonEncode for FaultSite {
         fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
@@ -494,7 +492,7 @@ mod delta_codecs {
 
     use crate::delta::format::{DEFAULT_FILE_MODE, Entry, PatchManifest};
 
-    use super::super::{JsonDecode, JsonEncode, Obj, field, field_opt, field_slice, jerr};
+    use crate::json::{JsonDecode, JsonEncode, Obj, field, field_opt, field_slice, jerr};
 
     const fn default_mode() -> u32 {
         DEFAULT_FILE_MODE
@@ -631,7 +629,7 @@ mod packaging_codecs {
 
     use crate::packaging::bundle_receipt::{BundleReceiptArtifact, BundleReceiptDoc};
 
-    use super::super::{JsonDecode, Obj};
+    use crate::json::{JsonDecode, Obj};
 
     impl JsonDecode for BundleReceiptDoc {
         fn decode(node: Node<'_>) -> Result<Self, String> {
@@ -672,7 +670,7 @@ mod win_assoc_codec {
 
     use crate::win_install::product::WinFileAssoc;
 
-    use super::super::{JsonDecode, JsonEncode, Obj, field, jerr};
+    use crate::json::{JsonDecode, JsonEncode, Obj, field, jerr};
 
     impl JsonEncode for WinFileAssoc {
         fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
@@ -709,7 +707,7 @@ mod win_overlay_codec {
 
     use crate::win_install::overlay::SetupMeta;
 
-    use super::super::{JsonDecode, JsonEncode, Obj, field, field_opt, jerr};
+    use crate::json::{JsonDecode, JsonEncode, Obj, field, field_opt, jerr};
 
     impl JsonEncode for SetupMeta {
         fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
