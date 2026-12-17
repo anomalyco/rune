@@ -98,13 +98,13 @@ impl Math {
                 _ => false,
             };
             if inline {
-                // Include a leading escape's backslash when a run opens with `\[` so single-line
-                // bracket math at the start of a paragraph, heading, list item, or table cell scans
-                // from its opening delimiter.
+                // Include a leading escape's backslash when a run opens with `\[` or `\\` so
+                // single-line bracket math (and escaped-backslash runs before it) at the start of a
+                // paragraph, heading, list item, or table cell scans with intact escape parity.
                 let run_start = if found.run.is_none()
                     && matches!(ev, Event::Text(_))
                     && r.start > 0
-                    && parse_src.as_bytes().get(r.start) == Some(&b'[')
+                    && matches!(parse_src.as_bytes().get(r.start), Some(b'[' | b'\\'))
                     && escaped(parse_src.as_bytes(), r.start)
                 {
                     r.start - 1
