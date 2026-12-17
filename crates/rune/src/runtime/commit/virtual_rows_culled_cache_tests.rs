@@ -207,11 +207,33 @@ fn stale_text_epoch_virtual_rows_are_not_parked() {
     } else {
         "monospace"
     };
+    #[cfg(feature = "text-full")]
+    let shaped_after_init = rt.core().text.shaped;
+    let vp_id = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("vp"))
+        .unwrap()
+        .id;
     assert!(rt.core_mut().text.set_families(next_sans, &orig_mono));
     let epoch1 = rt.core().text.text_epoch();
     assert_ne!(epoch1, epoch0);
 
-    for page in 1..=3 {
+    // Move the scroll offset and force a full rebuild in one commit so `frame()` does not first
+    // relayout and re-stamp rows 0..10 in `epoch1` before `finish_scroll_requests` culls them.
+    rt.core_mut().scroll.scrolls.entry(vp_id).or_default().offset = f64::from(VP_H);
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick += 1;
+    });
+    rt.frame(DT);
+    let culled_stale = !rt.core().commit.virtual_culled().is_empty();
+    #[cfg(feature = "text-full")]
+    let shaped_after_cull = rt.core().text.shaped;
+
+    for page in 2..=3 {
         scroll_y(&mut rt, (page as f32) * VP_H);
     }
     #[cfg(feature = "text-full")]
@@ -229,12 +251,22 @@ fn stale_text_epoch_virtual_rows_are_not_parked() {
     }
     rt.core_mut().text.set_families(&orig_sans, &orig_mono);
 
+    assert!(culled_stale, "rows 0..10 must be virtual-culled during the epoch-bump rebuild");
+    #[cfg(feature = "text-full")]
+    assert_eq!(
+        shaped_after_cull,
+        shaped_after_init + 10,
+        "only newly mounted rows 10..20 may shape when culling stale rows 0..10",
+    );
     #[cfg(feature = "text-full")]
     assert!(
         shaped_after > shaped_before,
         "stale-epoch virtual rows must reshape (before={shaped_before}, after={shaped_after})",
     );
-    assert!(seen_fresh > 0 && all_fresh, "remounted rows must carry the new text epoch (seen={seen_fresh})");
+    assert!(
+        seen_fresh > 0 && all_fresh,
+        "remounted rows must carry the new text epoch (seen={seen_fresh})",
+    );
 }
 
 #[test]
