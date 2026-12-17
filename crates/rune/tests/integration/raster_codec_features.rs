@@ -68,6 +68,20 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
         rune_manifest.contains(r#"jpeg-encode = ["rune-image/jpeg-encode"]"#),
         "rune `jpeg-encode` feature must forward to `rune-image/jpeg-encode`"
     );
+    assert!(
+        rune_default.contains(r#""animated""#),
+        "rune default must include `animated`: {rune_default}"
+    );
+    assert!(
+        image_default.contains(r#""animated""#),
+        "rune-image default must include `animated`: {image_default}"
+    );
+    assert!(
+        rune_manifest
+            .lines()
+            .any(|line| line.trim() == r#"animated = ["rune-image/animated"]"#),
+        "rune `animated` feature must forward to `rune-image/animated`"
+    );
 
     assert!(
         transfer_manifest.contains(r#"png = ["rune-image/png", "dep:rune-codecs"]"#),
