@@ -20,6 +20,7 @@ use rune_win32::core::BSTR;
 
 use crate::roles::{ListStyle, Role};
 use crate::text::{InnerPosition, TextRange, TextRangePropertyValue};
+use crate::tree::PASSWORD_MASKING_CHARACTER;
 use crate::{NodeId, NodeRef};
 
 use super::text::PlatformRange;
@@ -58,9 +59,13 @@ pub(super) fn style_id_for_node(node: &NodeRef<'_>, root_id: NodeId) -> i32 {
 pub(super) fn style_id_for_range(range: &TextRange<'_>) -> TextRangePropertyValue<i32> {
     let root_id = range.node().id();
     let mut found: Option<i32> = None;
-    let mixed = range
-        .traverse_text(|node, _| {
-            let cur = style_id_for_node(node, root_id);
+    let mixed = !range.is_degenerate()
+        && range
+            .traverse_text(|node, s| {
+                if s.is_empty() {
+                    return None;
+                }
+                let cur = style_id_for_node(node, root_id);
             match found {
                 Some(prev) if prev != cur => Some(()),
                 None => {
@@ -158,9 +163,13 @@ fn fold_with_spans(s: &str) -> (String, Vec<(usize, usize)>) {
         let before = folded.len();
         match ch {
             'ß' | 'ẞ' => folded.push_str("ss"),
+            'İ' => folded.push_str("i\u{0307}"),
+            'ı' => folded.push('ı'),
             _ => {
-                for lc in ch.to_lowercase() {
-                    folded.push(lc);
+                for uc in ch.to_uppercase() {
+                    for lc in uc.to_lowercase() {
+                        folded.push(lc);
+                    }
                 }
             }
         }
@@ -317,8 +326,30 @@ impl PlatformRange {
         if self.is_long() {
             return self.long_read(|text, node, _, start, end| {
                 let slice = text.0.get(start..end).unwrap_or_default();
-                let Some((ms, me)) = find_subslice(slice, &needle, backward, ignore_case) else {
-                    return Ok(ptr::null_mut());
+                let (ms, me) = if node.is_password_input() {
+                    let masked: String =
+                        core::iter::repeat_n(PASSWORD_MASKING_CHARACTER, slice.chars().count())
+                            .collect();
+                    let Some((bm_s, bm_e)) =
+                        find_subslice(&masked, &needle, backward, ignore_case)
+                    else {
+                        return Ok(ptr::null_mut());
+                    };
+                    let b_len = PASSWORD_MASKING_CHARACTER.len_utf8();
+                    let (cs, ce) = (bm_s / b_len, bm_e / b_len);
+                    let mut iter = slice.char_indices().map(|(i, _)| i);
+                    let orig_s = iter.nth(cs).unwrap_or(slice.len());
+                    let orig_e = if ce == cs {
+                        orig_s
+                    } else {
+                        iter.nth(ce - cs - 1).unwrap_or(slice.len())
+                    };
+                    (orig_s, orig_e)
+                } else {
+                    let Some(m) = find_subslice(slice, &needle, backward, ignore_case) else {
+                        return Ok(ptr::null_mut());
+                    };
+                    m
                 };
                 Ok(
                     PlatformRange::new_long(&self.context, node.id(), start + ms, start + me)
@@ -333,7 +364,9 @@ impl PlatformRange {
             }
             let root = *range.node();
             let (r_start, r_end) = (range.start, range.end);
-            let is_masked = root.text_runs_need_masking();
+            // Mask password fields unconditionally (single-char / repeated-char passwords like "a"
+            // or "aaa" return false from `text_runs_need_masking` and must never leak plaintext).
+            let is_masked = root.is_password_input();
             let mut buf = String::new();
             let mut char_map: Vec<(usize, NodeRef<'_>, usize)> = Vec::new();
             let mut end_entry: Option<(NodeRef<'_>, usize)> = None;
@@ -352,14 +385,14 @@ impl PlatformRange {
                 } else {
                     lengths.len()
                 };
-                let mut ci = start_idx;
                 if is_masked {
-                    for (off, _) in s.char_indices() {
-                        char_map.push((buf.len() + off, *run, ci));
-                        ci += 1;
+                    for ci in start_idx..end_idx {
+                        char_map.push((buf.len(), *run, ci));
+                        buf.push(PASSWORD_MASKING_CHARACTER);
                     }
                 } else {
                     let mut byte_in_s = 0usize;
+                    let mut ci = start_idx;
                     for &len in &lengths[start_idx..end_idx] {
                         if byte_in_s >= s.len() {
                             break;
@@ -368,8 +401,8 @@ impl PlatformRange {
                         byte_in_s += usize::from(len);
                         ci += 1;
                     }
+                    buf.push_str(s);
                 }
-                buf.push_str(s);
                 end_entry = Some((*run, end_idx));
                 None::<()>
             });

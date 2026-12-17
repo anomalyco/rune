@@ -327,4 +327,57 @@ fn find_text_runs_long_text_case_and_unicode_boundaries() {
     assert_eq!(find_str(&lfull, "STRASSE", false, true).as_deref(), Some("Straße"));
     assert_eq!(find_str(&lfull, "nope", false, true), None);
     assert_eq!(attr_i32(&lfull, UIA_StyleIdAttributeId), StyleId_Normal);
+
+    // Greek final sigma ('ς' vs 'Σ') case folding matches "ΟΣ" <-> "ος".
+    let gctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), container(Role::Document, "doc", vec![NodeId(2)])),
+        (NodeId(2), text_run("λόγος")),
+    ]);
+    let gfull = doc_range(&gctx, NodeId(1));
+    assert_eq!(find_str(&gfull, "ΟΣ", false, true).as_deref(), Some("ος"));
+    assert_eq!(find_str(&gfull, "ΛΌΓΟΣ", true, true).as_deref(), Some("λόγος"));
+
+    // Unconditional password masking: single-char "a" and repeated "aaa" must not leak plaintext.
+    for secret in ["a", "aaa", "s3cr3t"] {
+        let pctx = make_context(vec![
+            (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
+            (NodeId(1), container(Role::PasswordInput, "pw", vec![NodeId(2)])),
+            (NodeId(2), text_run(secret)),
+        ]);
+        let pfull = doc_range(&pctx, NodeId(1));
+        assert_eq!(find_str(&pfull, secret, false, false), None, "password {secret:?} must not match plaintext");
+        assert_eq!(find_str(&pfull, "a", false, true), None, "password {secret:?} must not match 'a'");
+        assert!(find_str(&pfull, "\u{2022}", false, false).is_some(), "bullet mask still matches");
+    }
+
+    // Empty intermediate run of a different style is skipped by both FindAttribute and GetAttributeValue.
+    let mut h1a = container(Role::Heading, "h1a", vec![NodeId(3)]);
+    h1a.set_level(0);
+    let mut h1b = container(Role::Heading, "h1b", vec![NodeId(7)]);
+    h1b.set_level(0);
+    let ectx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), container(Role::Document, "doc", vec![NodeId(2), NodeId(4), NodeId(6)])),
+        (NodeId(2), h1a),
+        (NodeId(3), text_run("Part1")),
+        (NodeId(4), container(Role::Paragraph, "empty-p", vec![NodeId(5)])),
+        (NodeId(5), text_run("")),
+        (NodeId(6), h1b),
+        (NodeId(7), text_run("Part2")),
+    ]);
+    let efull = doc_range(&ectx, NodeId(1));
+    // SAFETY: in-process COM provider call in unit test.
+    let hit = unsafe {
+        test_client::range_find_attribute(
+            &efull,
+            UIA_StyleIdAttributeId,
+            *Variant::from_i32(StyleId_Heading1).as_raw(),
+            false,
+        )
+    }
+    .unwrap()
+    .expect("expected merged Heading1 span across empty paragraph run");
+    assert_eq!(range_text(&hit), "Part1Part2");
+    assert_eq!(attr_i32(&hit, UIA_StyleIdAttributeId), StyleId_Heading1);
 }
