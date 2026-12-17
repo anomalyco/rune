@@ -431,7 +431,7 @@ fn textless_lines_keep_monotonic_line_byte_ranges_and_range_boxes() {
     let mut span = SpanInput::plain(sans, 14.0);
     span.line_height = LineHeight::Absolute(20.0);
     let mut scratch = EngineScratch::new();
-    let mut break_with = |text: &str, boxes: &[InlineBox], max_w: f32| -> BrokenParagraph {
+    let mut break_with = |text: &str, boxes: &[InlineBox], max_w: f32| {
         let shaped = scratch.shape_paragraph(
             text, &span, &[], boxes, &[], BaseDirection::Ltr,
             AnalysisMode::default(), LineBreakConfig::default(), true, &fonts,
