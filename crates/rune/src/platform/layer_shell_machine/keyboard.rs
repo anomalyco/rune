@@ -87,7 +87,7 @@ pub(crate) fn key_event_from(
     utf32: u32,
     text: String,
     mods: crate::Mods,
-    physical: Option<crate::PhysicalKeyCode>,
+    physical: Option<rune_el::shortcuts::PhysicalKeyCode>,
 ) -> Option<crate::KeyEvent> {
     let key = match named {
         Some(key) => key,
@@ -96,7 +96,7 @@ pub(crate) fn key_event_from(
             if ch == ' ' {
                 crate::Key::Text(" ".to_owned())
             } else if !ch.is_ascii()
-                && let Some(us) = physical.and_then(crate::shortcuts::us_char)
+                && let Some(us) = physical.and_then(rune_el::shortcuts::us_char)
             {
                 crate::Key::Command(us)
             } else {
@@ -180,7 +180,7 @@ pub(crate) fn key_event_with_compose(
     utf32: u32,
     text: String,
     mods: crate::Mods,
-    physical: Option<crate::PhysicalKeyCode>,
+    physical: Option<rune_el::shortcuts::PhysicalKeyCode>,
 ) -> Option<crate::KeyEvent> {
     match compose {
         ComposeOutcome::Nothing => key_event_from(named, utf32, text, mods, physical),

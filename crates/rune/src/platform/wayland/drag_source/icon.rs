@@ -3,7 +3,7 @@
 //! Keeps pixel conversion, integer `buffer_scale` divisibility checks, and `wl_surface` v5+
 //! `offset()` vs v1..v4 `attach(x, y)` placement math pure and cross-platform.
 
-use crate::drag_out::DragImage;
+use rune_transfer::drag_out::DragImage;
 
 /// Hard pixel dimension cap for a Wayland drag icon surface.
 #[cfg(feature = "png")]

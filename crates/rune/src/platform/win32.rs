@@ -30,7 +30,8 @@ pub(crate) mod paint_wake;
 mod placement;
 pub(crate) mod pointer;
 #[cfg(feature = "desktop-shell")]
-pub(crate) mod popup;
+#[allow(unused_imports)]
+pub(crate) use crate::popup::win32 as popup;
 pub(crate) mod press_point;
 pub(crate) use rune_text::segmenter;
 #[cfg(test)]

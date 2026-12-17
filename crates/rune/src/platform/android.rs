@@ -115,3 +115,13 @@ pub use widget::{notify_widget_view_data_changed, request_widget_update};
 pub use host::jni_on_load;
 #[cfg(target_os = "android")]
 pub(crate) use host::{notify_opened, run, run_windows};
+
+/// Publishes the Android callbacks in `platform::target_hooks`.
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+pub(crate) fn ensure_target_host_hooks() {
+    crate::platform::target_hooks::register(crate::platform::target_hooks::TargetHostHooks {
+        android_run_windows: host::run_windows,
+        android_notify_opened: host::notify_opened,
+    });
+}

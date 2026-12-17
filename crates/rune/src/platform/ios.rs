@@ -127,3 +127,12 @@ pub use remote_notification::{
 };
 #[cfg(target_os = "ios")]
 pub use view::{set_display_features, view, view_app};
+
+/// Publishes the iOS callbacks in `platform::target_hooks`.
+#[cfg(target_os = "ios")]
+#[allow(dead_code)]
+pub(crate) fn ensure_target_host_hooks() {
+    crate::platform::target_hooks::register(crate::platform::target_hooks::TargetHostHooks {
+        ios_register_remote_notifications: remote_notification::register_remote_notifications,
+    });
+}

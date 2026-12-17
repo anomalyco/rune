@@ -54,7 +54,7 @@ pub(super) fn read_text(data: &ComPtr<IDataObject>) -> Option<String> {
             return None;
         }
         let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size);
-        let decoded = crate::clipboard::decode_utf16_nul(bytes);
+        let decoded = rune_transfer::clipboard::decode_utf16_nul(bytes);
         GlobalUnlock(h);
         decoded.filter(|s| !s.is_empty())
     }

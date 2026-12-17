@@ -10,7 +10,7 @@ use std::time::Duration;
 use rune_core::fx::FxHashMap;
 
 use super::text::{TextEncoding, TextMime, record_text_mime};
-use crate::drag_out::{DragOperation, DragOperations};
+use rune_transfer::drag_out::{DragOperation, DragOperations};
 use crate::el::DropFeedback;
 use crate::window::FileStep;
 

@@ -161,7 +161,7 @@ fn platform() -> Vec<String> {
 #[cfg(target_arch = "wasm32")]
 fn platform() -> Vec<String> {
     let mut out = Vec::new();
-    for value in crate::platform::web::platform::preferred_languages().iter() {
+    for value in crate::platform::target_hooks::web_preferred_languages().iter() {
         if let Some(tag) = value.as_string() {
             push_tag(&mut out, &tag);
         }

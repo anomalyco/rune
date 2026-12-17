@@ -1,0 +1,325 @@
+//! Lazy `OnceLock` hook table and lowered PODs decoupling shared host `platform` code (and the
+//! future `rune-host` crate) from mobile/web target shells (`platform::{web, web_math, android,
+//! ios}`).
+//!
+//! Callers inside `platform` (`platform/hour_cycle.rs` and `platform/languages.rs`) route through
+//! [`web_system_hour_cycle`] and [`web_preferred_languages`] immediately. Out-of-fence callers in
+//! `app/`, `window/`, `render/`, `input/`, `runtime/host_hooks_bootstrap.rs`, and `lib.rs` keep
+//! compiling against their existing `platform::{web, web_math, android, ios}` re-exports until
+//! they switch onto these wrappers and `register_bootstrap` in the follow-up extraction PR.
+//!
+//! Generic `App<S>` entrypoints (`platform::{web, android, ios}::run`) and target-owned stateful
+//! structs (`web::health::WebRestore`, `web_math::in_canvas::{PendingWebOverlay,
+//! WebOverlayBuilder, WebOverlayDefaults, PendingInCanvasWindow}`, `web::PendingIsland`, and
+//! `android::stack::PageEntry`) remain in their target modules until those out-of-fence call sites
+//! are erased alongside `app/` and `window/spec/erased.rs`.
+//!
+//! # Publication order
+//!
+//! Companion hook tables (such as `rune_render::WebHostServices` on `wasm32`) must be published
+//! before calling [`register`] so no reader can observe [`TargetHostHooks`] while a companion slot
+//! is still empty.
+
+#![forbid(unsafe_code)]
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+use std::sync::OnceLock;
+
+#[cfg(target_arch = "wasm32")]
+use crate::app::IslandMemory;
+#[cfg(target_os = "android")]
+use crate::window::spec::{AnyWindowSpec, Display};
+
+/// Negotiated WebGPU canvas swapchain format/usage profile from the detached-canvas probe.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebGpuCanvasProfile {
+    pub format_override: Option<rune_gpu::TextureFormat>,
+    pub allow_copy_usage: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Default for WebGpuCanvasProfile {
+    fn default() -> Self {
+        Self {
+            format_override: None,
+            allow_copy_usage: true,
+        }
+    }
+}
+
+/// Decoded Safari/WebKit trackpad `GestureEvent` sample ready for host dispatch.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WebGestureEvent {
+    pub phase: crate::GesturePhase,
+    pub scale_delta: f32,
+    pub rotation_deg: f32,
+    pub point: Option<(f32, f32)>,
+    pub cancelled: bool,
+}
+
+/// Non-generic target-shell callbacks supplied by `platform::{web, android, ios}` (or a future
+/// `rune-shell` crate).
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+#[allow(dead_code)]
+pub(crate) struct TargetHostHooks {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_sample_primary_memory: fn(u64) -> Option<IslandMemory>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_sample_island_memory: fn(u64) -> Option<IslandMemory>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_notify_opened: fn(),
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_system_hour_cycle: fn() -> String,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_preferred_languages: fn() -> js_sys::Array,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_object_url: fn(&[u8], &str) -> String,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_revoke_url: fn(&str),
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_set_cursor: fn(&web_sys::HtmlCanvasElement, &str),
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_push_owned_scopes: fn(&rune_gpu::Device) -> Option<rune_render::WebScopes>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_device_summary: fn(&rune_gpu::Device) -> String,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_restore_webgpu: fn(&rune_gpu::Device),
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_current_url: fn() -> Option<String>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_push_url_resolved: fn(&str) -> Result<String, String>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_replace_url_resolved: fn(&str) -> Result<String, String>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_safe_area: fn() -> [f32; 4],
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_hover_none: fn() -> bool,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_touch_controls: fn() -> bool,
+    #[cfg(target_os = "android")]
+    pub(crate) android_run_windows:
+        fn(Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>, Option<String>) -> Result<(), String>,
+    #[cfg(target_os = "android")]
+    pub(crate) android_notify_opened: fn(),
+    #[cfg(target_os = "ios")]
+    pub(crate) ios_register_remote_notifications: fn(),
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+static HOOKS: OnceLock<TargetHostHooks> = OnceLock::new();
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+static BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
+
+/// Registers the lazy target-host hook bootstrap callback. The first registration wins.
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+#[allow(dead_code)]
+pub(crate) fn register_bootstrap(boot: fn()) {
+    BOOTSTRAP.get_or_init(|| boot);
+}
+
+/// Registers the target-host callback table. The first registration wins.
+///
+/// Publish any companion hook tables (such as `rune_render::WebHostServices`) before calling this
+/// function.
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn register(hooks: TargetHostHooks) {
+    HOOKS.get_or_init(|| hooks);
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[inline]
+fn get() -> Option<&'static TargetHostHooks> {
+    if let Some(hooks) = HOOKS.get() {
+        return Some(hooks);
+    }
+    register_default()
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cold]
+#[inline(never)]
+fn register_default() -> Option<&'static TargetHostHooks> {
+    if let Some(boot) = BOOTSTRAP.get() {
+        boot();
+    } else {
+        // Temporary fallback while `runtime/host_hooks_bootstrap.rs` and `lib.rs` stay outside
+        // this prep slice; remove once the facade calls `register_bootstrap`.
+        #[cfg(target_arch = "wasm32")]
+        crate::platform::web::ensure_target_host_hooks();
+        #[cfg(target_os = "android")]
+        crate::platform::android::ensure_target_host_hooks();
+        #[cfg(target_os = "ios")]
+        crate::platform::ios::ensure_target_host_hooks();
+    }
+    HOOKS.get()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn web_system_hour_cycle() -> String {
+    get().map_or_else(String::new, |hooks| (hooks.web_system_hour_cycle)())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn web_preferred_languages() -> js_sys::Array {
+    get().map_or_else(js_sys::Array::new, |hooks| {
+        (hooks.web_preferred_languages)()
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_sample_primary_memory(shared_id: u64) -> Option<IslandMemory> {
+    get().and_then(|hooks| (hooks.web_sample_primary_memory)(shared_id))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_sample_island_memory(island_id: u64) -> Option<IslandMemory> {
+    get().and_then(|hooks| (hooks.web_sample_island_memory)(island_id))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_notify_opened() {
+    if let Some(hooks) = get() {
+        (hooks.web_notify_opened)();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_object_url(bytes: &[u8], kind: &str) -> String {
+    get().map_or_else(String::new, |hooks| (hooks.web_object_url)(bytes, kind))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_revoke_url(url: &str) {
+    if let Some(hooks) = get() {
+        (hooks.web_revoke_url)(url);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_set_cursor(canvas: &web_sys::HtmlCanvasElement, css: &str) {
+    if let Some(hooks) = get() {
+        (hooks.web_set_cursor)(canvas, css);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_push_owned_scopes(device: &rune_gpu::Device) -> Option<rune_render::WebScopes> {
+    get().and_then(|hooks| (hooks.web_push_owned_scopes)(device))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_device_summary(device: &rune_gpu::Device) -> String {
+    get().map_or_else(String::new, |hooks| (hooks.web_device_summary)(device))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_restore_webgpu(device: &rune_gpu::Device) {
+    if let Some(hooks) = get() {
+        (hooks.web_restore_webgpu)(device);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_current_url() -> Option<String> {
+    get().and_then(|hooks| (hooks.web_current_url)())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_push_url_resolved(url: &str) -> Result<String, String> {
+    match get() {
+        Some(hooks) => (hooks.web_push_url_resolved)(url),
+        None => Err("web host is not registered".into()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_replace_url_resolved(url: &str) -> Result<String, String> {
+    match get() {
+        Some(hooks) => (hooks.web_replace_url_resolved)(url),
+        None => Err("web host is not registered".into()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_safe_area() -> [f32; 4] {
+    get().map_or([0.0; 4], |hooks| (hooks.web_safe_area)())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_hover_none() -> bool {
+    get().is_some_and(|hooks| (hooks.web_hover_none)())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn web_touch_controls() -> bool {
+    get().is_some_and(|hooks| (hooks.web_touch_controls)())
+}
+
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn android_run_windows(
+    factory: Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>,
+    inspect_endpoint: Option<String>,
+) -> Result<(), String> {
+    match get() {
+        Some(hooks) => (hooks.android_run_windows)(factory, inspect_endpoint),
+        None => Err("android host is not registered".into()),
+    }
+}
+
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn android_notify_opened() {
+    if let Some(hooks) = get() {
+        (hooks.android_notify_opened)();
+    }
+}
+
+#[cfg(target_os = "ios")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn ios_register_remote_notifications() {
+    if let Some(hooks) = get() {
+        (hooks.ios_register_remote_notifications)();
+    }
+}

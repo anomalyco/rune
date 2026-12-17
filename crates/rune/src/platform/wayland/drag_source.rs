@@ -15,8 +15,8 @@ pub(crate) mod wire;
 /// corrupts the Wayland protocol event loop.
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub(crate) fn report_done(
-    done: Box<dyn FnOnce(crate::drag_out::DragOutcome)>,
-    outcome: crate::drag_out::DragOutcome,
+    done: Box<dyn FnOnce(rune_transfer::drag_out::DragOutcome)>,
+    outcome: rune_transfer::drag_out::DragOutcome,
 ) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| done(outcome))).is_err() {
         eprintln!("rune: drag end callback panicked");

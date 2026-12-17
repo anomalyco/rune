@@ -32,7 +32,7 @@ use rune_objc::{
 use super::background::{self, BackgroundColorSpace};
 use crate::MacColorSpace;
 use crate::runtime::HostDotCycleDraw;
-use crate::system_material::PresentFlag;
+use crate::window::shell_hooks::PresentFlag;
 
 /// Window color-space settings controlling how [`DotCycleLayers`] encodes dot colors for AppKit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

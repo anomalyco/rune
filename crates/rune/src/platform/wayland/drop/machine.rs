@@ -18,7 +18,7 @@ pub(crate) use super::types::{
 pub(crate) use super::types::{
     DROP_READ_TIMEOUT, ENTER_READ_TIMEOUT, MAX_PENDING_OFFERS, wayland_mask_from_drag_operations,
 };
-use crate::drag_out::{DragOperation, DragOperations};
+use rune_transfer::drag_out::{DragOperation, DragOperations};
 use crate::machine::{Attempt, Effects, Seq};
 use crate::window::FileStep;
 

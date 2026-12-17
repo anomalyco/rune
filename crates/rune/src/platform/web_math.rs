@@ -162,18 +162,7 @@ pub(crate) fn select_surface_alpha(
     SurfaceAlpha { mode: default_mode, transparent: false }
 }
 
-/// Negotiated WebGPU canvas swapchain format/usage profile from the detached-canvas probe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WebGpuCanvasProfile {
-    pub format_override: Option<rune_gpu::TextureFormat>,
-    pub allow_copy_usage: bool,
-}
-
-impl Default for WebGpuCanvasProfile {
-    fn default() -> Self {
-        Self { format_override: None, allow_copy_usage: true }
-    }
-}
+pub(crate) use crate::platform::target_hooks::WebGpuCanvasProfile;
 
 /// Resolves the base surface format for `backend`, honoring `profile.format_override` on
 /// `BrowserWebGpu` when supported by the surface capabilities.

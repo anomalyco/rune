@@ -24,7 +24,7 @@ use winit::raw_window_handle::WaylandDisplayHandle;
 use super::layer_shell::{self, SharedGlobals};
 use super::layer_shell_machine::connection;
 use super::session_lock_machine::{self, Effect, Event, State, SurfaceReject};
-use crate::SessionLockEvent;
+use crate::app::shell_hooks::SessionLockEvent;
 
 /// Maximum time an orderly exit waits for an in-flight `unlock_and_destroy` + `wl_display.sync`
 /// roundtrip before giving up on a frozen compositor.

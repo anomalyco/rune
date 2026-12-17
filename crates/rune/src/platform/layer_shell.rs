@@ -337,7 +337,7 @@ impl State {
         let Some(keycode) = keyboard::xkb_keycode(key) else { return };
         let Some(xkb) = &self.xkb else { return };
         let masks = self.xkb_mod_masks;
-        let physical = match crate::PhysicalKeyCode::from_scancode(key) {
+        let physical = match rune_el::shortcuts::PhysicalKeyCode::from_scancode(key) {
             winit::keyboard::PhysicalKey::Code(code) => Some(code),
             _ => None,
         };

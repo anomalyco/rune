@@ -28,8 +28,7 @@ use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use super::super::machine::{ReadOutcome, WindowToken};
 use super::super::watch::{WakePool, destroy_globals, wayland_ids};
 use super::{CONTROLLERS, Controller, QueueState};
-use crate::ClipboardOffer;
-use crate::clipboard::{MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
+use rune_transfer::clipboard::{ClipboardOffer, MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
 use crate::platform::wayland::{drain_queue, foreign_connection_is_dead, forget_foreign_connection};
 use crate::platform::wayland::pipe::unix::{CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe, read_fd_bounded};
 use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
@@ -446,7 +445,7 @@ impl QueueState {
         if self.clipboard.is_none() {
             rune_transfer::clipboard::wayland::notify_external_selection(has_offer);
         }
-        crate::clipboard::watch::notify_wayland_focused_selection(seat_name, has_offer);
+        rune_transfer::clipboard::watch::notify_wayland_focused_selection(seat_name, has_offer);
     }
 
     /// A peer asked for the selection we own in `mime`: resolved and written on a worker thread,
@@ -602,7 +601,7 @@ impl Controller {
                 || self.state.app_drag.is_active()
                 || self.state.clipboard.is_some()
                 || (!self.clipboard_holds.is_empty()
-                    && crate::clipboard::watch::is_wayland_focused_active()))
+                    && rune_transfer::clipboard::watch::is_wayland_focused_active()))
     }
 
     pub(super) fn has_pending_wayland_events(&self) -> bool {

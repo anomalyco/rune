@@ -19,7 +19,7 @@ mod surface;
 mod window;
 
 #[cfg(test)]
-#[path = "popup/win32_tests.rs"]
+#[path = "win32/win32_tests.rs"]
 mod win32_tests;
 
 use std::rc::Rc;

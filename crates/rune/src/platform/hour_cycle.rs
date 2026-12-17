@@ -343,7 +343,7 @@ pub(crate) fn store_web_cached(cycle: HourCycle) {
 
 #[cfg(target_arch = "wasm32")]
 fn platform_current() -> HourCycle {
-    let raw = crate::platform::web::platform::system_hour_cycle();
+    let raw = crate::platform::target_hooks::web_system_hour_cycle();
     let cycle = rune_core::hour_cycle::from_intl_hour_cycle(&raw).unwrap_or(HourCycle::H24);
     WEB_CACHED.store(encode(cycle), Ordering::Release);
     cycle

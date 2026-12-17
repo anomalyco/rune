@@ -7,7 +7,7 @@ use rune_wayland::Connection;
 use rune_wayland::protocol::wl_surface::WlSurface;
 use winit::window::Window;
 
-use crate::open_url::Link;
+use rune_el::open_url::Link;
 use crate::platform::wayland::activation::InputContext;
 use crate::platform::wayland::flash::Latch;
 use crate::time::Instant;

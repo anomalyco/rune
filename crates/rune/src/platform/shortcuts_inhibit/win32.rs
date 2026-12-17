@@ -7,7 +7,9 @@
 
 #![cfg_attr(target_os = "windows", allow(unsafe_code))]
 
-use crate::{Key, Modifier, PhysicalKeyCode};
+use rune_el::shortcuts::PhysicalKeyCode;
+
+use crate::{Key, Modifier};
 
 /// Win32 virtual key constants used by the pure chord classifier.
 pub(crate) const VK_TAB_CODE: u32 = 0x09;

@@ -8,7 +8,9 @@
 
 #![cfg_attr(target_os = "macos", allow(unsafe_code))]
 
-use crate::{Key, Mods, PhysicalKeyCode};
+use rune_el::shortcuts::PhysicalKeyCode;
+
+use crate::{Key, Mods};
 
 /// CoreGraphics `CGEventFlags` bitmasks.
 pub(crate) const CG_FLAG_SHIFT: u64 = 0x0002_0000;

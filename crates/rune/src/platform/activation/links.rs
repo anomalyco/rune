@@ -5,7 +5,7 @@ use rune_wayland::Proxy;
 use rune_wayland::protocol::wl_surface::WlSurface;
 
 use crate::machine::Attempt;
-use crate::open_url::Link;
+use rune_el::open_url::Link;
 use crate::open_url::wayland::{ExternalLinkEffect, ExternalLinkEvent};
 use crate::platform::wayland::activation::{InputContext, begin_token_request};
 use crate::platform::wayland::drain_queue;

@@ -6,4 +6,4 @@
 /// hosts (anything other than empty authority or `localhost`), malformed percent escapes, and
 /// paths containing NUL bytes. Shared with the clipboard and X11 drag sources
 /// (`clipboard::uri_list`).
-pub(crate) use crate::clipboard::uri_list::parse as parse_uri_list;
+pub(crate) use rune_transfer::clipboard::uri_list::parse as parse_uri_list;

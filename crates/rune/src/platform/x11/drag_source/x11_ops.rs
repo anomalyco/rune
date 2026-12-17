@@ -705,7 +705,7 @@ fn query_xdnd_aware(
 pub(super) struct XdsState {
     pub(super) xds_atom: u32,
     pub(super) text_plain_atom: u32,
-    pub(super) promise: crate::drag_out::PromisedFile,
+    pub(super) promise: rune_transfer::drag_out::PromisedFile,
 }
 
 pub(super) struct SessionSetup {

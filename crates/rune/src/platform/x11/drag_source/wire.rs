@@ -30,7 +30,7 @@ use super::x11_ops::{
     cleanup_setup, find_xdnd_target, handle_xds_selection, is_conn_dead, mods_from_mask,
     resolve_lazy_offer, run_drag_loop, send_client_msg, send_selection_notify, setup_session,
 };
-use crate::drag_out::{DragImage, DragOutStart, DragOutcome};
+use rune_transfer::drag_out::{DragImage, DragOutStart, DragOutcome};
 use crate::platform::wayland::pipe::timeout_ms;
 use crate::platform::wayland::pipe::unix::{
     DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded,
@@ -473,7 +473,7 @@ impl DragDriver for Worker {
 fn run_worker(
     drag_id: DragId,
     origin_window: u32,
-    offered_ops: crate::drag_out::DragOperations,
+    offered_ops: rune_transfer::drag_out::DragOperations,
     within_app: bool,
     setup: SessionSetup,
     stop: Arc<StopSignal>,

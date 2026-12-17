@@ -291,7 +291,7 @@ impl LayerSurface {
     }
 
     /// Resolves or cancels a pending Wayland v3 `Ask` drop on this layer surface (`Tx::finish_drop`).
-    pub(crate) fn finish_drop(&mut self, action: Option<crate::DragOperation>) {
+    pub(crate) fn finish_drop(&mut self, action: Option<rune_transfer::drag_out::DragOperation>) {
         let surface = self.surface.id().protocol_id();
         self.state.step_drop(DropEvent::FinishAsk { surface, token: LAYER_SURFACE_TOKEN, action });
         if self.state.dnd.needs_flush { self.state.dnd.needs_flush = false; self.flush_checked(); }

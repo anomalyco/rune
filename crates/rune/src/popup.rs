@@ -59,9 +59,27 @@ mod host;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod mac_keyboard;
 mod machine;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "popup/macos"]
+pub(crate) mod macos {
+    pub(crate) mod geometry;
+    pub(crate) mod lifecycle;
+}
 mod placement;
 mod retry;
 mod types;
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+pub(crate) mod wayland;
+#[cfg(target_os = "windows")]
+pub(crate) mod win32;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "popup/win32"]
+pub(crate) mod win32 {
+    pub(crate) mod geometry;
+    pub(crate) mod machine;
+}
 #[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) mod x11;
 

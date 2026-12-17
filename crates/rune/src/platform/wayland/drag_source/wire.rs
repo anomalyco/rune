@@ -23,7 +23,7 @@ use super::icon::shm::{DragIconSurface, build_icon_surface_with_viewport};
 use super::machine::{self, DragId, Effect, Event, FdId};
 use super::mime::OfferedMime;
 use super::report_done;
-use crate::drag_out::DragOutcome;
+use rune_transfer::drag_out::DragOutcome;
 use crate::platform::wayland::drop::machine::SurfaceId;
 use crate::platform::wayland::drop::watch::WakePool;
 use crate::platform::wayland::pipe_write::unix::ActiveWriter;

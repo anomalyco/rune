@@ -29,13 +29,13 @@ pub(crate) mod surface;
 pub(crate) mod wire;
 
 #[cfg(test)]
-#[path = "popup/positioner_tests.rs"]
+#[path = "wayland/positioner_tests.rs"]
 mod positioner_tests;
 
 #[cfg(test)]
-#[path = "popup_tests.rs"]
+#[path = "wayland_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "popup/surface_tests.rs"]
+#[path = "wayland/surface_tests.rs"]
 mod surface_tests;
