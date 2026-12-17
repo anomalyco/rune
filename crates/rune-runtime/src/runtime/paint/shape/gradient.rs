@@ -70,7 +70,7 @@ impl ClipPoly {
 #[derive(Clone, Copy)]
 enum BandFill { Uncomputed, Transparent, Visible([f32; 4]) }
 
-struct GradientScratch {
+#[doc(hidden)] pub struct GradientScratch {
     #[doc(hidden)] pub pts_px: Vec<[f32; 2]>,
     #[doc(hidden)] pub t_vals: Vec<f32>,
     #[doc(hidden)] pub raw_steps: Vec<usize>,
@@ -109,7 +109,7 @@ fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize) {
 }
 
 thread_local! {
-    static GRADIENT_SCRATCH: RefCell<GradientScratch> = const { RefCell::new(GradientScratch::new()) };
+    #[doc(hidden)] pub static GRADIENT_SCRATCH: RefCell<GradientScratch> = const { RefCell::new(GradientScratch::new()) };
 }
 
 fn with_gradient_scratch<R>(f: impl FnOnce(&mut GradientScratch) -> R) -> R {

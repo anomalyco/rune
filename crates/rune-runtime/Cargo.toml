@@ -32,7 +32,7 @@ default = [
     "web-video",
 ]
 a11y-tree = ["dep:rune-a11y", "rune-el/a11y-tree"]
-accessibility = ["a11y-tree", "rune-el/accessibility"]
+accessibility = ["a11y-tree", "rune-a11y?/android", "rune-el/accessibility"]
 dbus = ["rune-el/dbus"]
 desktop-shell = ["rune-el/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools"]

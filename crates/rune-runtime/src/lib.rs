@@ -51,6 +51,19 @@ pub use runtime::hot;
 
 #[doc(hidden)]
 #[allow(unused_imports)]
+pub mod app_drag {
+    pub use rune_el::app_drag::*;
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub use crate::runtime::hooks::app_drag_global::reset_global_for_test;
+    pub use crate::runtime::hooks::app_drag_global::{
+        active_info_at, alloc_drag_id, alloc_window_id, global_id, has_pending_ends, is_global_id,
+        is_globally_active, peek_global, push_pending_end, take_global, take_global_if_id,
+    };
+}
+
+#[doc(hidden)]
+#[allow(unused_imports)]
 pub mod app {
     pub use rune_core::rest_hooks::window_request_order;
     pub use rune_core::runtime_pods::app::DEFAULT_TEST_ID_ATTRIBUTE;
@@ -191,6 +204,19 @@ pub mod platform {
     pub mod text_scale {
         pub use rune_core::runtime_pods::text_scale::*;
     }
+}
+
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub mod present {
+    pub use rune_el::present::*;
+    pub use rune_present::bridge::{
+        CapturedLayer, FallbackPose, OpenRetainedCapture, PresentBridge,
+    };
+    pub use rune_present::composite::intersect_instance_clip;
+    pub use rune_present::content::{MAX_OVERLAY_OCCLUDERS, instances_bytes_eq};
+    #[cfg(any(feature = "retained-paint", test, feature = "test-helpers"))]
+    pub use rune_present::content::{glyph_pages_mask, hash_retained_content};
 }
 
 #[doc(hidden)]

@@ -365,8 +365,7 @@ pub mod api {
     pub use rune_runtime::runtime::api::selection;
     #[allow(unused_imports)]
     pub use rune_runtime::runtime::api::*;
-    #[path = "api/test_support.rs"]
-    mod test_support;
+
     #[doc(hidden)]
     #[path = "."]
     pub mod paint {

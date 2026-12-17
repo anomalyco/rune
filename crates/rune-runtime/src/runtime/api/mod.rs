@@ -20,4 +20,6 @@ pub use paint::PaintBuffers;
 #[doc(hidden)] pub mod present;
 #[doc(hidden)] pub mod selection;
 #[doc(hidden)] pub mod settings;
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub mod test_support;
 #[doc(hidden)] pub mod update;

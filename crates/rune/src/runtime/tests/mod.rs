@@ -138,11 +138,7 @@ mod walk_support;
 mod animated_image_pause;
 mod window_wake;
 
-thread_local! {
-    /// Runs once inside the next frame, after layout and just before live values latch: a
-    /// publication from another thread landing at the worst moment.
-    pub(super) static MID_FRAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-}
+pub(super) use rune_runtime::runtime::frame::step::MID_FRAME;
 
 fn duplicate_view(_: &(), _: &mut Cx<()>) -> El {
     col().children([el().key("card"), el().key("card")])

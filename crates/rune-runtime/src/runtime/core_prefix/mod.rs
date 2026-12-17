@@ -179,7 +179,7 @@ macro_rules! runtime_core_fields {
         }
 
         #[inline(always)]
-        const fn assert_prefix_layout<S: 'static>() {
+        #[doc(hidden)] pub const fn assert_prefix_layout<S: 'static>() {
             const {
                 assert!(std::mem::size_of::<CoreEnd>() == 0);
                 assert!(std::mem::align_of::<RuntimeCore>() <= 16);

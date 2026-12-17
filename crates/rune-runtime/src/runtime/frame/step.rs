@@ -496,7 +496,7 @@ impl RuntimeCore {
         };
         post_commit_stage.end();
         #[cfg(any(test, feature = "test-helpers"))]
-        if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) {
+        if let Some(publish) = MID_FRAME.with(|hook| hook.borrow_mut().take()) {
             publish();
         }
         // Poll and input can publish after the initial wake read without committing. When no
@@ -627,4 +627,13 @@ impl RuntimeCore {
         self.pointer.hover_hold_frame_ends();
         self.animating
     }
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+thread_local! {
+    /// Runs once inside the next frame, after layout and just before live values latch: a
+    /// publication from another thread landing at the worst moment.
+    #[doc(hidden)]
+    pub static MID_FRAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }

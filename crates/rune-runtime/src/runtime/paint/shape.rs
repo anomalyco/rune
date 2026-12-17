@@ -488,7 +488,7 @@ const ACTIVE_TRIM_SOLID_VERTS: usize = 2048;
 }
 
 thread_local! {
-    static SOLID_VERTS_SCRATCH: std::cell::RefCell<Vec<[f32; 2]>> =
+    #[doc(hidden)] pub static SOLID_VERTS_SCRATCH: std::cell::RefCell<Vec<[f32; 2]>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
