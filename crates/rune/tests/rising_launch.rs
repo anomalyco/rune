@@ -242,32 +242,52 @@ fn a_retarget_before_clearance_still_lifts() {
 fn a_second_rising_launch_clears_the_first_while_its_row_opens() {
     // At 120 Hz these are 75 and 150 ms between send events.
     for gap in [9, 18] {
-        for leading in [889.0, 8428.0, 20428.0] { follow_up(gap, leading, false); }
+        for leading in [889.0, 8428.0, 20428.0] { follow_up(gap, leading, None, 37.0); }
     }
 }
 
 #[test]
-fn wheel_takeover_clips_both_flights_to_the_list() {
-    // The hand catches the first message while the second is still leaving
-    // the field. Its predecessor can keep it from ever clearing on its own.
-    follow_up(9, 630.0, true);
+fn a_tall_launch_stops_at_its_row_without_dropping_back() {
+    follow_up(130, 630.0, None, 1200.0);
 }
 
-fn follow_up(gap: usize, leading: f32, scroll_away: bool) {
+#[test]
+fn wheel_takeover_clips_both_flights_to_the_list() {
+    // Catch the first launch while the second is still in the editor,
+    // or as it clears. A taller destination has farther to go.
+    follow_up(5, 630.0, Some((1, 8.0)), 37.0);
+    follow_up(9, 520.0, Some((1, 8.0)), 37.0);
+    follow_up(5, 630.0, Some((1, -3.0)), 37.0);
+    follow_up(9, 630.0, Some((5, 8.0)), 37.0);
+    follow_up(9, 630.0, Some((2, 18.0)), 37.0);
+    follow_up(9, 630.0, Some((5, 8.0)), 120.0);
+}
+
+// A negative distance adds a matching reverse gesture after the pull.
+fn follow_up(gap: usize, leading: f32, wheel: Option<(usize, f32)>, height: f32) {
     use rune::{Color, Env, GrowthSpec, Runtime, ScrollGlide, ScrollSpec, col, el, text};
-    let mut rt = Runtime::new((0usize, leading), |(n, _), _: &mut rune::Cx<(usize, f32)>| {
+    let mut rt = Runtime::new((0usize, leading, height, wheel.is_some() && gap == 5), |(n, _, height, retained), _: &mut rune::Cx<(usize, f32, f32, bool)>| {
         let rows = col().key("rows").w_full().growth(GrowthSpec::default())
-            .virtual_rows(*n + 2, 41.0,
-                |(n, _): &(usize, f32), j| if j > *n { "tail".into() } else { ["leading", "first", "second"][j].into() },
-                |(n, h): &(usize, f32), j| {
+            .virtual_rows(*n + 2, *height + 4.0,
+                |(n, _, _, _): &(usize, f32, f32, bool), j| if j > *n { "tail".into() } else { ["leading", "first", "second"][j].into() },
+                |(n, h, height, _): &(usize, f32, f32, bool), j| {
                     if j == 0 { return el().h(*h); }
                     if j > *n { return el().h(86.0); }
                     let w = if j == 1 { 122.48 } else { 160.05 };
-                    col().w_full().h(41.0).pt(4.0).child(col().key("bubble").w(w).h(37.0)
+                    col().w_full().h(*height + 4.0).pt(4.0).child(col().key("bubble").w(w).h(*height)
                         .ml(468.0 - w).fill(Color::WHITE).child(text("one")))
                 });
+        let mut list = col().key("list").size(516.0, 555.0).scroll(ScrollSpec { stick_bottom: true }).child(rows);
+        // A retained viewport opens its parent clip for capture. The moving
+        // bubble must still be clipped to the visible list after takeoff.
+        if *retained {
+            use rune::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
+            list = list.retained_layer(RetainedLayerSpec::new(RetainedLayerId(1)).with_scroll(
+                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 25000.0), 0.0),
+            ));
+        }
         col().size(516.0, 680.0)
-            .child(col().key("list").size(516.0, 555.0).scroll(ScrollSpec { stick_bottom: true }).child(rows))
+            .child(list)
             .child(el().h(8.0))
             .child(col().key("editor").ml(40.0).h(37.0).instant_changes()
                 .child(text("one").key("field")))
@@ -288,34 +308,67 @@ fn follow_up(gap: usize, leading: f32, scroll_away: bool) {
             tx.launch_rising("field", target, 106.0);
         });
         let mut last_y = 563.0;
+        let mut left = false;
+        let mut remaining = f32::INFINITY;
         for k in 0..if target == "first/bubble" { gap } else { 130 } {
-            if scroll_away && target == "second/bubble" && (5..11).contains(&k) {
-                rt.wheel(200.0, 200.0, 8.0);
+            if let Some((start, dy)) = wheel && target == "second/bubble" && (start..start + 6).contains(&k) {
+                rt.wheel(200.0, 200.0, dy.abs());
+            }
+            if let Some((start, dy)) = wheel && dy < 0.0 && target == "second/bubble"
+                && (start + 8..start + 14).contains(&k)
+            {
+                rt.wheel(200.0, 200.0, dy);
             }
             rt.frame(tick);
             let b = rt.presented(target).unwrap().0;
-            if k == 0 { assert!(b[0] < 50.0 && b[1] > 550.0, "missing launch {target}: {b:?}"); }
-            if target == "first/bubble" { continue; }
-            if scroll_away {
-                if k >= 5 {
-                    let row = rt.elements().into_iter().find(|e| e.path.ends_with("/second/bubble")).unwrap();
+            if k == 0 {
+                assert!(b[0] < 50.0 && b[1] > 563.0 - height.max(106.0) * 0.125, "missing launch {target}: {b:?}");
+            }
+            if target == "first/bubble" {
+                assert!(b[1] <= last_y + 0.02, "first send dipped at {gap}/{k}: {last_y} -> {b:?}");
+                last_y = b[1];
+                continue;
+            }
+            if let Some((start, dy)) = wheel {
+                let row = rt.elements().into_iter().find(|e| e.path.ends_with("/second/bubble")).unwrap();
+                // All wheel deltas point away. The remaining lift mustn't bring
+                // a hidden row back through the bottom after the hand stops.
+                assert!(dy < 0.0 || !left || row.visible[3] < 0.02, "reappeared at {gap}/{k}: {:?}", row.visible);
+                left |= row.visible[3] < 0.01;
+                if dy < 0.0 && k >= start + 8 {
+                    assert!(b[1] >= last_y - 8.0, "jump on reversing the wheel at {k}: {last_y} -> {b:?}");
+                }
+                let clears = if height > 106.0 { 15 } else { 5 };
+                if k >= clears {
                     let expected = (555.0 - b[1]).clamp(0.0, b[3]);
                     assert!((row.visible[3] - expected).abs() < 0.02,
                         "frame {k}: visible over editor: {:?}", row.visible);
+                }
+                if height == 37.0 && start == 2 && k == 3 {
+                    assert!(row.visible[3] > 1.0 && row.visible[3] < 36.0,
+                        "the clip should already be closing: {:?}", row.visible);
                 }
             } else {
                 assert!(b[1] <= last_y + 0.02, "second send dipped at {gap}/{k}: {last_y} -> {b:?}");
             }
             last_y = b[1];
             let a = rt.presented("first/bubble").unwrap().0;
+            if let Some((start, dy)) = wheel && dy > 0.0 && k >= start + 5 && height == 37.0 {
+                // Once the wheel stops, the first row should only get closer
+                // to its landing, even when the second launch is still rising.
+                let end = leading + 4.0 - rt.scroll_offset_f64("list").unwrap().1 as f32;
+                let distance = (a[1] - end).abs();
+                assert!(distance <= remaining + 0.02, "passed the row at {gap}/{k}: {a:?} vs {end}");
+                remaining = distance;
+            }
             if b[0] + b[2] > a[0] {
                 assert!(b[1] >= a[1] + a[3] + 1.98, "touching at {gap}/{k}: {a:?} {b:?}");
             }
         }
     }
-    if scroll_away { assert_eq!(rt.scroll_at_bottom("list"), Some(false)); return; }
+    if wheel.is_some() { assert_eq!(rt.scroll_at_bottom("list"), Some(false)); return; }
     let last = rt.presented("second/bubble").unwrap().0;
-    assert!((last[1] - 432.0).abs() < 0.1, "missed landing {last:?}");
+    assert!((last[1] + height + 86.0 - 555.0).abs() < 0.1, "missed landing {last:?}");
 }
 
 /// Let the first bubble pass on the right while the viewport catches up.
@@ -350,7 +403,7 @@ fn rising_launch_clears_a_neighbour_on_short_and_long_returns() {
     for (distance, width, resize) in [
         (302.0, 122.48, None), (461.0, 122.48, None), (1600.0, 193.18, None),
         (6760.0, 193.18, None), (144800.0, 193.18, None),
-        (502.0, 122.48, Some(3)), (1600.0, 122.48, Some(6)), (20000.0, 193.18, Some(18)),
+        (502.0, 122.48, Some(3)), (1600.0, 122.48, Some(6)), (20000.0, 193.18, Some(18)), (20000.0, 122.48, Some(3)),
     ] {
         let state = Stack { distance, width, sent: false };
         let mut rt = Runtime::new(state, view, (516.0, 680.0), Env::new(true, 2.0));
@@ -374,11 +427,16 @@ fn rising_launch_clears_a_neighbour_on_short_and_long_returns() {
                     tx.motion(rune_motion::Spring::new(0.36, 0.0));
                 });
             }
-            rt.frame(tick);
+            // A late display tick advances existing springs before re-aiming.
+            let gap = resize == Some(k) && distance >= 1600.0;
+            if gap { rt.frame_after_gap(tick * 2.0); } else { rt.frame(tick); }
             let a = rt.presented("prior/bubble").unwrap().0;
             let b = rt.presented("new/bubble").unwrap().0;
             if k == 0 { assert!(b[1] > 470.0 && b[0] < 50.0, "missing launch {b:?}"); }
             assert!(b[0] >= last[0] - 0.02 && b[1] <= last[1] + 0.02, "reversed at {distance}/{k}: {last:?} -> {b:?}");
+            if gap && k <= 6 {
+                assert!(b[0] < 40.5 && last[1] - b[1] < 26.0, "resize skipped the lift: {last:?} -> {b:?}");
+            }
             if b[0] + b[2] > a[0] && a[1] < 480.0 {
                 assert!(b[1] >= a[1] + a[3], "overlap at {distance}/{k}: {a:?} {b:?}");
             }

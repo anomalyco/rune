@@ -403,7 +403,7 @@ impl crate::runtime::tracks::MotionState {
             // An ancestor paint layer folds `paint_clip` / `paint_fade` into `clip` / `fade` and
             // resets them, so keep hit-test and paint top fades distinct while falling back cleanly.
             let dest_paint_top = pinh_clips.1[1].max(orig_clip_top);
-            let dest_bottom = self.launches().rise_bottom(node_id, node_parent, nodes, paint)
+            let dest_bottom = self.launches().rise_bottom(node_id, node_parent, nodes, paint, env_scale)
                 .unwrap_or_else(|| pinh_clips.1[3].min(dest_clip[3]));
             let orig_hit_top_fade = (pcold.fade[1], pcold.fade_origin[1]);
             let orig_paint_top_fade = if pcold.paint_fade[1] != 0.0
@@ -422,7 +422,7 @@ impl crate::runtime::tracks::MotionState {
             let straight = anchor_to[1] + (presented_y + pinh.dy - anchor[1]) * scale;
             let dest_top_pt = anchor_to[1] + (target_y + raw_dy - anchor[1]) * scale;
             let height = scene.presented(node_id).map_or(0.0, |p| p.rect.h * scale);
-            let ([dx, dy], cleared) = self.launches_mut().rise_offset(
+            let ([dx, dy], spill) = self.launches_mut().rise_offset(
                 scene, node_id, scroll, scale, straight, dest_top_pt, dest_bottom / env_scale - height, live,
             );
             pinh.dx += dx;
@@ -431,9 +431,10 @@ impl crate::runtime::tracks::MotionState {
             let mut clip = self.launches().slot_clip(scene, node_id, cur_top_pt, dest_top_pt, env_scale)
                 .unwrap_or(crate::render::NO_CLIP);
             let mut paint_clip = clip;
-            if cleared {
-                clip[3] = clip[3].min(dest_bottom);
-                paint_clip[3] = paint_clip[3].min(dest_bottom);
+            if let Some(spill) = spill {
+                let edge = dest_bottom + spill * env_scale;
+                clip[3] = clip[3].min(edge);
+                paint_clip[3] = paint_clip[3].min(edge);
             }
             let slot_top = clip[1];
             let upward = self.launches().source_top(node_id).is_some_and(|st| st * env_scale >= dest_paint_top - 1.0);

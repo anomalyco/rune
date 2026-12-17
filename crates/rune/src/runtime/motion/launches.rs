@@ -713,13 +713,11 @@ impl Launches {
     /// the offsets it was last drawn under.
     pub(in crate::runtime) fn restart(&mut self, scene: &Scene, id: NodeId, target_x: f32) -> [rune_motion::Vec2; 2] {
         let Some(l) = self.flight_mut(id) else { return [rune_motion::Vec2::ZERO; 2] };
-        let ([ox, oy], [vx, vy]) = l.blend(scene);
+        let ([mut ox, oy], [mut vx, vy]) = l.blend(scene);
         // The new path takes over the bend as well as its speed. Never lift twice.
         let carried = l.carried(scene);
-        // Retargeting starts at the unrounded position. Using the snapped
-        // rectangle here would add a pixel-grid error to the remaining bend.
-        if let Some(rise) = &mut l.rise && let Some(rect) = scene.exact_rect(id) {
-            rise.retarget(rect.x + ox - target_x);
+        if let Some(rise) = &mut l.rise {
+            rise.retarget(scene, id, target_x, &mut ox, &mut vx);
         }
         l.pass = None;
         if let Some(drawn) = l.drawn {

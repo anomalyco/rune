@@ -4,12 +4,12 @@ use super::*;
 #[derive(Clone, Copy)]
 struct Sample {
     time: f64,
-    progress: f32,
     offset: [f32; 2],
     scroll_y: f64,
     y: f32,
-    drag: f32,
-    cleared: bool,
+    drag: Option<f32>,
+    spill: f32,
+    progress: f32,
 }
 
 /// A correction to the straight path in the destination's coordinate space.
@@ -17,14 +17,14 @@ struct Sample {
 pub(in crate::runtime::motion) struct Rise {
     top: f32,
     across: f32,
+    end_x: f32,
     clearance: f32,
     viewport: Option<NodeId>,
     delay: f32,
     room: f32,
     preceding: Option<NodeId>,
-    // A re-aim takes the bend into the scene. The destination is still
-    // airborne and needs its virtual row and viewport clip until landing.
-    resume: Option<(f32, f32)>,
+    // Progress already traversed when a resize restarts the scene path.
+    resumed_at: f32,
     previous: Option<Sample>,
     last: Option<Sample>,
 }
@@ -61,7 +61,7 @@ impl Rise {
             room = ((nodes[j].target[0] - nodes[i].target[2]) / -across + 1.0).clamp(0.25, 1.0);
         }
         let viewport = viewport.map(|v| nodes[v].id);
-        Some(Self { top, across, clearance, viewport, delay, room, preceding, resume: None, previous: None, last: None })
+        Some(Self { top, across, end_x: nodes[i].target[0], clearance, viewport, delay, room, preceding, resumed_at: 0.0, previous: None, last: None })
     }
 
     fn sample(&self, time: f64, scroll: &crate::runtime::scroll::requests::ScrollTables, u: f32, scale: f32, straight: f32, destination: f32, bottom: f32, after: Option<f32>) -> Sample {
@@ -72,52 +72,81 @@ impl Rise {
         // between commits. Only the user's scroll can drag the launch down.
         let state = self.viewport.and_then(|id| scroll.scrolls.get(&id));
         let scroll_y = state.map_or(0.0, |st| st.offset);
-        let drag = prior.filter(|s| s.cleared).map_or(0.0, |s| {
-            let movement = (s.scroll_y - scroll_y) as f32 * scale;
-            let hand = state.is_some_and(|st| st.user_hand_moving() || st.mode.wheel().is_some());
-            (s.drag + if hand { movement } else { movement.min(0.0) }).max(0.0)
-        });
-        // Lift toward the destination independently of the clip edge.
-        let guard = self.top - self.clearance * scale;
+        let movement = prior.map_or(0.0, |s| (s.scroll_y - scroll_y) as f32 * scale);
+        let hand = state.is_some_and(|st| st.user_hand_moving() || st.mode.wheel().is_some());
+        // Keep ownership even if the user scrolls back to the takeoff offset.
+        // A zero net drag mustn't restart the original lift.
+        let drag = prior.filter(|s| s.spill == 0.0 && (s.drag.is_some() || hand && movement > 0.0))
+            .map(|s| (s.drag.unwrap_or(0.0) + if hand { movement } else { movement.min(0.0) }).max(0.0));
+        let guard = (self.top - self.clearance * scale).min(bottom);
         // A new aim starts a straight path at u = 0. Continue the remaining
         // section of the bend so a resize can't send it across an earlier row.
-        let from = self.resume.map_or(0.0, |(_, progress)| progress);
-        let progress = from + (1.0 - from) * u;
-        let cross = progress.powf(self.delay);
+        let (progress, cross, dx) = self.crossing(u);
         let t = ((cross - 0.82) / 0.18).clamp(0.0, 1.0);
         let release = t * t * (3.0 - 2.0 * t);
-        let lift = 1.0 - (1.0 - u).powf(2.5);
-        let (dx, y) = if let Some((start, _)) = self.resume {
-            // The new spring already carries the bend and velocity. Keep the
-            // lift as a ceiling while it still aims below the viewport.
-            let ceiling = start + (guard - start).min(0.0) * lift;
-            // The viewport can outrun the restarted spring on a long return.
-            // Do not let that difference pull the row above both endpoints.
-            let target = destination - drag;
-            let low = start.min(guard).min(target);
-            let high = ceiling + (target - ceiling).max(0.0) * release;
-            let first = from.powf(self.delay).powf(2.5);
-            let along = if first < 0.999 {
-                (cross.powf(2.5) - first) / (1.0 - first)
-            } else { u };
-            (self.across * (u - along), straight.clamp(low + drag, high + drag))
-        } else {
-            let target = destination - drag;
-            let goal = target.min(guard) + (target - guard).max(0.0) * release;
-            (self.across * (u - cross.powf(2.5)), self.top + (goal - self.top) * lift + drag)
-        };
-        // The hand can drag an earlier flight back down over our takeoff.
-        // Its spacing constraint must not keep the editor clip open.
-        let cleared = prior.is_some_and(|s| s.cleared) || y <= bottom;
+        // A wider destination restarts the straight scene path. Continue
+        // the same vertical arc, including across skipped presentation ticks.
+        let lift = 1.0 - (1.0 - progress).powf(2.5);
+        let target = destination - drag.unwrap_or(0.0);
+        let goal = target.min(guard) + (target - guard).max(0.0) * release;
+        let y = self.top + (goal - self.top) * lift + drag.unwrap_or(0.0);
+        // After the hand pulls the row down, the unfinished lift can bring
+        // it back through the clip before it lands. Follow the scroll, then
+        // spend the remaining spring travel closing the gap to the row.
+        let y = prior.filter(|s| s.drag.is_some()).map_or(y, |s| {
+            let from = s.y + movement;
+            if destination <= from { return y.max(destination); }
+            let step = if s.progress < 1.0 {
+                ((progress - s.progress) / (1.0 - s.progress)).clamp(0.0, 1.0)
+            } else { 1.0 };
+            let toward = (destination - from).min(self.clearance * scale);
+            y.max(from + toward * step)
+        });
+        // Close the editor clip with the free lift, even when a preceding
+        // bubble holds this one down. Changing clips in one tick would make
+        // the whole line disappear if the hand caught the first flight.
+        // Close even a tall source by the last eighth of the lift. Move the
+        // clip edge independently: lifting the row itself farther can carry
+        // a viewport-sized bubble past its destination and back.
+        let edge = self.top + (bottom - self.top) * (lift * 1.125).min(1.0);
+        let spill = (y.min(edge) - bottom).max(0.0).min(prior.map_or(f32::INFINITY, |s| s.spill));
         let y = after.map_or(y, |edge| y.max(edge));
         let offset = [dx, (y - straight) / scale];
-        Sample { time, progress, scroll_y, offset, y, drag, cleared }
+        Sample { time, scroll_y, offset, y, drag, spill, progress }
     }
 
-    pub(super) fn retarget(&mut self, across: f32) {
-        self.across = across;
-        self.resume = self.last.map(|s| (s.y - s.drag, s.progress));
-        // The scene has folded the previous correction into the new path.
+    // Evaluate the curve at the spring's own time. A commit can run after
+    // catch-up but before the next paint, so the last drawn sample can be old.
+    fn crossing(&self, u: f32) -> (f32, f32, f32) {
+        if self.resumed_at == 0.0 {
+            let cross = u.powf(self.delay);
+            return (u, cross, self.across * (u - cross.powf(2.5)));
+        }
+        // At a late resize both endpoints can be close to 1. Rebase
+        // before rounding or the final subpixel step can go backwards.
+        let (from, u, delay) = (f64::from(self.resumed_at), f64::from(u), f64::from(self.delay));
+        let progress = from + (1.0 - from) * u;
+        let cross = progress.powf(delay);
+        let first = from.powf(delay * 2.5);
+        let along = if first < 1.0 {
+            (cross.powf(2.5) - first) / (1.0 - first)
+        } else { u };
+        (progress as f32, cross as f32, self.across * (u - along) as f32)
+    }
+
+    pub(super) fn retarget(&mut self, scene: &Scene, id: NodeId, target_x: f32, dx: &mut f32, vx: &mut f32) {
+        let Some(last) = self.last else { return };
+        let u = scene.store().sample(id, prop::TRAVEL).map_or(1.0, |p| p.x).clamp(0.0, 1.0);
+        let rate = scene.store().sample_velocity(id, prop::TRAVEL).map_or(0.0, |v| v.x);
+        let (progress, _, arc) = self.crossing(u);
+        *dx += arc - last.offset[0];
+        // Restart the spring at the rate of the remaining progress. Carrying
+        // pixel speed instead would apply the slope of the bend twice.
+        let delta = target_x - self.end_x - *dx;
+        *vx = if u < 1.0 { delta * rate / (1.0 - u) } else { 0.0 };
+        self.across = self.across * (1.0 - u) - delta;
+        self.end_x = target_x;
+        self.resumed_at = progress;
         if let Some(last) = &mut self.last { last.offset = [0.0; 2]; }
         self.previous = None;
     }
@@ -136,24 +165,27 @@ impl Launches {
     // viewport. The airborne copy passes over the rows, so the scrollport
     // itself is the edge it leaves through when the hand takes over.
     pub(in crate::runtime) fn rise_bottom(
-        &self, id: NodeId, parent: Option<usize>, nodes: &[Node], paint: &crate::runtime::paint_state::PaintState,
+        &self, id: NodeId, parent: Option<usize>, nodes: &[Node], paint: &crate::runtime::paint_state::PaintState, scale: f32,
     ) -> Option<f32> {
         let viewport = self.flight(id)?.rise.as_ref()?.viewport?;
         let index = std::iter::successors(parent, |&p| nodes[p].parent()).find(|&i| nodes[i].id == viewport)?;
         let h = paint.inh_scratch.get(index)?;
         let (clip, painted) = paint.inh_clips_of(h);
-        Some(clip[3].min(painted[3]))
+        // A retained scrollport opens its inherited clip for capture. Its
+        // own drawn rectangle still gives the visible edge in screen points.
+        let [_, y, _, h] = *paint.drawn.get(index)?;
+        Some(clip[3].min(painted[3]).min((y + h) * scale))
     }
 
     /// Probes, occlusion and the source placeholder use the same edge as paint.
-    pub(in crate::runtime) fn rise_cleared(&self, id: NodeId) -> bool {
-        self.flight(id).and_then(|l| l.rise.as_ref()?.last).is_some_and(|s| s.cleared)
+    pub(in crate::runtime) fn rise_spill(&self, id: NodeId) -> Option<f32> {
+        self.flight(id).and_then(|l| l.rise.as_ref()?.last).map(|s| s.spill)
     }
 
     pub(in crate::runtime) fn rise_offset(
         &mut self, scene: &Scene, id: NodeId, scroll: &crate::runtime::scroll::requests::ScrollTables,
         scale: f32, straight: f32, destination: f32, bottom: f32, live: bool,
-    ) -> ([f32; 2], bool) {
+    ) -> ([f32; 2], Option<f32>) {
         // Two launches can still be on the same vertical leg. Until their
         // paths part, the following row must stay below the first.
         let after = self.flight(id).and_then(|l| {
@@ -162,7 +194,7 @@ impl Launches {
             let y = prior.rise.as_ref()?.last?.y;
             Some(y + (scene.presented(prior.id)?.rect.h + 2.0) * scale)
         });
-        let Some(rise) = self.flight_mut(id).and_then(|l| l.rise.as_mut()) else { return ([0.0; 2], false) };
+        let Some(rise) = self.flight_mut(id).and_then(|l| l.rise.as_mut()) else { return ([0.0; 2], None) };
         let u = scene.get(id, prop::TRAVEL).map_or(1.0, |v| v.x).clamp(0.0, 1.0);
         // On the first paint the viewport knows its new range. Estimate when
         // the destination will pass the lift height: the return loses its
@@ -183,15 +215,13 @@ impl Launches {
             if rise.last.is_some_and(|s| s.time != sample.time) { rise.previous = rise.last; }
             rise.last = Some(sample);
         }
-        // Keep the stored offset exact: a re-aim starts on the original
-        // path, before the scene snaps it for display.
         // On a delayed crossing the horizontal leg can be stationary for
         // several frames. Bend the unrounded path and snap only the result;
         // otherwise two grid roundings can move the launch a step backwards.
         if rise.delay > 1.0 && let (Some(exact), Some(p)) = (scene.exact_rect(id), scene.presented(id)) {
             sample.offset[0] += exact.x - p.rect.x;
         }
-        (sample.offset, sample.cleared)
+        (sample.offset, Some(sample.spill))
     }
 
     fn destinations<'a>(&'a self, path: &'a str, list: &'a crate::el::virtual_list::VirtualList) -> impl Iterator<Item = usize> + 'a {
