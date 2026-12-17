@@ -929,9 +929,23 @@ t = {
     assert_eq!(same_brace.remove(&["t", "b"]).unwrap(), Some(Value::from(2)));
     assert_eq!(same_brace.as_str(), "t = {\n    a = 1, # keep\n}\n");
 
-    let mut lead: DocumentMut = "t = {\n    a = 1 # x, y\n    , b = 2\n}\n".parse().unwrap();
+    let mut lead: DocumentMut = "t = {\n    a = 1 # x, y\n    , b = 2 # drop\n}\n".parse().unwrap();
     assert_eq!(lead.remove(&["t", "b"]).unwrap(), Some(Value::from(2)));
-    assert_eq!(lead.as_str(), "t = {\n    a = 1 # x, y\n    \n}\n");
+    assert_eq!(lead.as_str(), "t = {\n    a = 1 # x, y\n}\n");
+
+    let mut own_comma: DocumentMut = "t = {\n    a = 1,\n    b = 2\n    # mid\n    ,\n}\n".parse().unwrap();
+    assert_eq!(own_comma.remove(&["t", "b"]).unwrap(), Some(Value::from(2)));
+    assert_eq!(own_comma.as_str(), "t = {\n    a = 1,\n    # mid\n}\n");
+
+    let mut sole: DocumentMut = "t = {\n    # keep\n    a = 1 # drop\n    ,\n}\n".parse().unwrap();
+    assert_eq!(sole.remove(&["t", "a"]).unwrap(), Some(Value::from(1)));
+    assert_eq!(sole.as_str(), "t = {\n    # keep\n}\n");
+    assert!(sole.set(&["t", "b"], Value::from(2)).unwrap());
+    assert_eq!(sole.as_str(), "t = {\n    # keep\n    b = 2\n}\n");
+
+    let mut open_c: DocumentMut = "t = { # keep\n}\n".parse().unwrap();
+    assert!(open_c.set(&["t", "a"], Value::from(1)).unwrap());
+    assert_eq!(open_c.as_str(), "t = { # keep\n    a = 1\n}\n");
 
     let mut crlf: DocumentMut = "t = {\r\n\ta = 1, # keep\r\n}\r\n".parse().unwrap();
     assert!(crlf.set(&["t", "b"], Value::from(2)).unwrap());
