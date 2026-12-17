@@ -274,6 +274,17 @@ pub(crate) fn register_bootstraps() {
     use rune_runtime::runtime::host_hooks;
 
     crate::app::tooling_hooks::register_bootstrap(crate::tooling::ensure_registered);
+    #[cfg(all(
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+        any(
+            debug_assertions,
+            feature = "tooling",
+            feature = "hot",
+            feature = "devtools",
+            test,
+        ),
+    ))]
+    crate::window::tooling_hooks::register_bootstrap(crate::tooling::ensure_window_hooks);
     host_hooks::register_platform_bootstrap(ensure_platform);
     host_hooks::register_window_bootstrap(ensure_window);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

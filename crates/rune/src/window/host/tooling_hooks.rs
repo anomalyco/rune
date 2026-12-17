@@ -5,8 +5,10 @@
 //! [`WindowToolingHooks`] instead of calling `tooling`'s trace writer, inspect socket launcher,
 //! window-script runner, launch/stall perf timers, interaction flusher, or standalone headless
 //! window entrypoints directly. While `window` and `tooling` live in the same crate, the first
-//! call lazily invokes `crate::tooling::ensure_window_hooks()`; once `rune-devtools` splits out,
-//! the host crate calls [`register`] directly (or leaves the table unregistered for lean builds).
+//! call invokes the lazy initializer installed via `register_bootstrap` (falling back to
+//! `crate::ensure_el_hooks()` when called before a pre-main constructor); once `rune-devtools`
+//! splits out, the facade crate installs that bootstrap or leaves the table unregistered for lean
+//! builds.
 //!
 //! `spec/erased` also lowers `AnyWindowSpec` into the non-generic [`ErasedHeadlessSpec`]
 //! descriptor types below so `crate::tooling` constructs `HostedWindow` and virtual-desktop
@@ -333,6 +335,15 @@ mod desktop {
     ))]
     static HOOKS: OnceLock<WindowToolingHooks> = OnceLock::new();
 
+    #[cfg(any(
+        debug_assertions,
+        feature = "tooling",
+        feature = "hot",
+        feature = "devtools",
+        test
+    ))]
+    static BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
+
     /// Registers the window tooling callback table. The first registration wins.
     #[cfg(any(
         debug_assertions,
@@ -343,6 +354,19 @@ mod desktop {
     ))]
     pub(crate) fn register(hooks: WindowToolingHooks) {
         HOOKS.get_or_init(|| hooks);
+    }
+
+    /// Registers the lazy initializer invoked once on the first [`WindowToolingHooks`] lookup
+    /// before [`register`] has been called. The first registration wins.
+    #[cfg(any(
+        debug_assertions,
+        feature = "tooling",
+        feature = "hot",
+        feature = "devtools",
+        test
+    ))]
+    pub(crate) fn register_bootstrap(boot: fn()) {
+        BOOTSTRAP.set(boot).ok();
     }
 
     #[cfg(any(
@@ -370,7 +394,12 @@ mod desktop {
     #[cold]
     #[inline(never)]
     fn register_default() -> Option<&'static WindowToolingHooks> {
-        crate::tooling::ensure_window_hooks();
+        if BOOTSTRAP.get().is_none() {
+            crate::ensure_el_hooks();
+        }
+        if let Some(boot) = BOOTSTRAP.get() {
+            boot();
+        }
         HOOKS.get()
     }
 

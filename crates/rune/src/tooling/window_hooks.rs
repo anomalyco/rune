@@ -370,6 +370,7 @@ fn headless_window_spec(
 ) -> Result<(), crate::app::StartError> {
     #[cfg(any(feature = "tooling", feature = "devtools", test))]
     {
+        use super::AnyWindowSpecHeadlessExt as _;
         spec.headless(args, scale)
     }
     #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]

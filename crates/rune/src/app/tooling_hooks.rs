@@ -138,10 +138,6 @@ pub(crate) fn register(hooks: ToolingHooks) {
 
 /// Registers the lazy initializer invoked once on the first [`ToolingHooks`] lookup before
 /// [`register`] has been called. The first registration wins.
-///
-/// Note: `window::host::tooling_hooks::register_default` still retains one direct
-/// `crate::tooling::ensure_window_hooks()` call until its matching `OnceLock<fn()>` bootstrap
-/// slot lands after parallel `window/host/tooling_hooks.rs` prep.
 pub(crate) fn register_bootstrap(boot: fn()) {
     BOOTSTRAP.set(boot).ok();
 }
@@ -372,6 +368,16 @@ pub struct Playground<S: 'static> {
     shortcut: Option<crate::Shortcut>,
     attach: AttachPlayground<S>,
     attach_headless: fn(&mut crate::Runtime<S>, Self, &crate::AppSpec<S>),
+    #[cfg_attr(
+        not(any(
+            feature = "tooling",
+            feature = "hot",
+            all(debug_assertions, feature = "devtools"),
+            test
+        )),
+        allow(dead_code)
+    )]
+    manifest: fn(Self, &crate::AppSpec<S>) -> serde_json::Value,
     _state: std::marker::PhantomData<fn(S) -> S>,
 }
 
@@ -384,6 +390,7 @@ impl<S: 'static> Playground<S> {
         shortcut: Option<crate::Shortcut>,
         attach: AttachPlayground<S>,
         attach_headless: fn(&mut crate::Runtime<S>, Self, &crate::AppSpec<S>),
+        manifest: fn(Self, &crate::AppSpec<S>) -> serde_json::Value,
     ) -> Self {
         Self {
             inner: Box::new(spec),
@@ -391,6 +398,7 @@ impl<S: 'static> Playground<S> {
             shortcut,
             attach,
             attach_headless,
+            manifest,
             _state: std::marker::PhantomData,
         }
     }
@@ -435,6 +443,20 @@ impl<S: 'static> Playground<S> {
     #[inline]
     pub(crate) fn attach_headless(self, rt: &mut crate::Runtime<S>, spec: &crate::AppSpec<S>) {
         (self.attach_headless)(rt, self, spec);
+    }
+
+    #[cfg_attr(
+        not(any(
+            feature = "tooling",
+            feature = "hot",
+            all(debug_assertions, feature = "devtools"),
+            test
+        )),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn into_manifest(self, spec: &crate::AppSpec<S>) -> serde_json::Value {
+        (self.manifest)(self, spec)
     }
 }
 

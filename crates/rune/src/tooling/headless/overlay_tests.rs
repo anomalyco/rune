@@ -9,9 +9,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::desktop::displays::VirtualDesktop;
-use crate::desktop::DesktopOverlay;
+use crate::desktop::{AnyWindowSpecDesktopExt as _, DesktopOverlay};
 use crate::overlay::headless::{HeadlessOverlayPresence, PresenceEffect, PresenceEvent};
-use crate::tooling::{Args, Kind, try_headless, tree_json_core};
+use crate::tooling::{AnyWindowSpecHeadlessExt as _, Args, Kind, try_headless, tree_json_core};
 use crate::{
     Align, App, AppSpec, Availability, Color, Cx, DisplayTarget, El, KeyPolicy, OverlayInput,
     OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, WindowOptions,
