@@ -34,7 +34,7 @@ fn script_events_at_t_zero_see_the_first_layout() {
         .args(["--script", script.to_str().unwrap(), "--tree", tree.to_str().unwrap()].map(String::from))
         .try_run()
         .unwrap();
-    let tree: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     let out = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "out").unwrap();
     assert_eq!(out["text"], "taps a,b typed x");

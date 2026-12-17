@@ -3,14 +3,17 @@
 
 use std::borrow::Cow;
 
+use rune::rune_json::{Value, json};
 use rune::{Align, Cx, El, Env, Runtime, col};
 use rune_kit::*;
-use serde_json::{Value, json};
 
 use crate::support::{App, kit};
 
 fn items_json<S: 'static>(rt: &Runtime<S>) -> Vec<Value> {
-    serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json")
+    rune::rune_json::parse_owned(&rt.a11y_json())
+        .expect("valid a11y_json")
+        .into_array()
+        .expect("a11y_json array")
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! AccessKit / web mirror updates, `PaintKeep` consistency, and zero idle wakeups.
 
 use rune_a11y::{Action as Ak, Role};
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::runtime::ElementInfo;
 use crate::{
@@ -365,7 +365,7 @@ fn accessibility_tree_and_web_mirror_follow_virtual_selection_with_offscreen_anc
     assert!(focus_run_text.contains("row 00999"), "focus TextRun is row 999: {focus_run_text:?}");
 
     // Web mirror focus proxy also updates with ro=true and mounted sel endpoints ending at t999.
-    let focus_json: Value = serde_json::from_str(
+    let focus_json: Value = rune_json::parse_owned(
         rt.core().web_a11y_focus(&mut web_mirror).expect("web focus proxy updated after virtual Shift+DocEnd"),
     ).unwrap();
     assert_eq!(focus_json["ro"], Value::Bool(true));

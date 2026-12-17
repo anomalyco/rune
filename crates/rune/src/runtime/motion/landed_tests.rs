@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use rune_json::Value;
 use rune_motion::Intent;
-use serde_json::Value;
 
 use crate::el::motion::MotionIntent;
 use crate::el::{col, el};
@@ -25,7 +25,7 @@ fn temp_trace(tag: &str) -> TempFile {
 /// Keeps the latest id assigned to each element name ending in `/{key}` or equal to `{key}`.
 fn parse_trace(path: &Path) -> (HashMap<String, Vec<u64>>, Vec<Value>) {
     let text = std::fs::read_to_string(path).unwrap();
-    let frames: Vec<Value> = text.lines().skip(1).map(|l| serde_json::from_str(l).unwrap()).collect();
+    let frames: Vec<Value> = text.lines().skip(1).map(|l| rune_json::parse_owned(l).unwrap()).collect();
     let mut ids: HashMap<String, Vec<u64>> = HashMap::new();
     for frame in &frames {
         if let Some(metas) = frame.get("m").and_then(Value::as_array) {
@@ -39,7 +39,7 @@ fn parse_trace(path: &Path) -> (HashMap<String, Vec<u64>>, Vec<Value>) {
     (ids, frames)
 }
 
-fn row_for(frame: &Value, id: u64) -> Option<&Vec<Value>> {
+fn row_for(frame: &Value, id: u64) -> Option<&[Value]> {
     frame.get("e")?.as_array()?.iter().find_map(|r| {
         let arr = r.as_array()?;
         (arr[0].as_u64()? == id).then_some(arr)

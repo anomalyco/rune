@@ -22,7 +22,7 @@ fn a_launcher_can_wait_for_the_ready_file() {
         text.ends_with('\n') && text.lines().count() == 1,
         "{text:?}"
     );
-    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let json: rune_json::Value = rune_json::parse_owned(&text).unwrap();
     assert_eq!(json["pid"], std::process::id());
     assert_eq!(json["bundle_id"], bundle_id());
     assert_eq!(json["rune"], env!("CARGO_PKG_VERSION"));

@@ -424,8 +424,8 @@ fn auto_sized_revealed_secure_field_in_flex_row_hides_secret_length_from_followi
         surface_fill_rect(&snap_long, "below_box"),
         "following flex-col sibling box y must not leak revealed secret line count"
     );
-    let json_short = serde_json::to_string(&snapshot_to_json(&snap_short)).expect("serialize short");
-    let json_long = serde_json::to_string(&snapshot_to_json(&snap_long)).expect("serialize long");
+    let json_short = rune_json::to_string(&snapshot_to_json(&snap_short)).expect("serialize short");
+    let json_long = rune_json::to_string(&snapshot_to_json(&snap_long)).expect("serialize long");
     assert_eq!(json_short, json_long);
 
     // Live `frame()` followed by `frame_snapshot()` preserves live sibling layout while keeping
@@ -440,8 +440,8 @@ fn auto_sized_revealed_secure_field_in_flex_row_hides_secret_length_from_followi
     assert_eq!(rt_short.core().text.atlas.rasterized(), ras_short);
     assert_eq!(rt_long.core().text.atlas.rasterized(), ras_long);
     assert_eq!(
-        serde_json::to_string(&snapshot_to_json(&snap_short2)).expect("serialize short2"),
-        serde_json::to_string(&snapshot_to_json(&snap_long2)).expect("serialize long2")
+        rune_json::to_string(&snapshot_to_json(&snap_short2)).expect("serialize short2"),
+        rune_json::to_string(&snapshot_to_json(&snap_long2)).expect("serialize long2")
     );
 }
 
@@ -591,8 +591,8 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
         surface_fill_rect(&snap_long, "after_row")
     );
     assert_eq!(
-        serde_json::to_string(&snapshot_to_json(&snap_short)).expect("serialize growth short"),
-        serde_json::to_string(&snapshot_to_json(&snap_long)).expect("serialize growth long")
+        rune_json::to_string(&snapshot_to_json(&snap_short)).expect("serialize growth short"),
+        rune_json::to_string(&snapshot_to_json(&snap_long)).expect("serialize growth long")
     );
 
     // 3. Live `inh_scratch`, `inh_cold`, `row_dy`, and `row_h` must be restored verbatim after
@@ -627,7 +627,7 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
     assert_balanced(&snap_growing);
     assert_zero_leak(&snap_growing, &[], &[MULTI_LONG, "line-one", "line-two", "line-3!"]);
     assert_eq!(
-        serde_json::to_string(&snapshot_to_json(&snap_settled)).expect("serialize settled"),
-        serde_json::to_string(&snapshot_to_json(&snap_growing)).expect("serialize growing")
+        rune_json::to_string(&snapshot_to_json(&snap_settled)).expect("serialize settled"),
+        rune_json::to_string(&snapshot_to_json(&snap_growing)).expect("serialize growing")
     );
 }

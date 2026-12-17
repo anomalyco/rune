@@ -17,12 +17,12 @@ fn settings() -> WindowSpec<Settings> {
 }
 
 /// The text and viewport of the window `run` renders with `--tree`.
-fn rendered(name: &str, run: impl FnOnce(Vec<String>)) -> (String, serde_json::Value) {
+fn rendered(name: &str, run: impl FnOnce(Vec<String>)) -> (String, rune_json::Value) {
     let dir = std::env::temp_dir().join(format!("rune-multi-state-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let tree = dir.join("tree.json");
     run(vec!["--tree".into(), tree.to_str().unwrap().into()]);
-    let tree: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     let out = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "out").unwrap();
     (out["text"].as_str().unwrap().to_owned(), tree["viewport"].clone())
@@ -43,7 +43,7 @@ fn a_factory_mixes_state_types_and_tools_render_the_selected_one() {
             }).unwrap();
         });
         assert_eq!(out, text);
-        assert_eq!(size, serde_json::json!(viewport));
+        assert_eq!(size, rune_json::json!(viewport));
     }
 }
 
@@ -65,7 +65,7 @@ fn app_window_is_selectable_with_its_own_state_and_hidden_until_opened() {
             app.args(args).try_run().unwrap();
         });
         assert_eq!(out, text);
-        assert_eq!(size, serde_json::json!(viewport));
+        assert_eq!(size, rune_json::json!(viewport));
     }
 }
 

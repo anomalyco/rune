@@ -224,7 +224,7 @@ fn static_conceal_suppresses_trailing_newline_height_while_keeping_authored_copy
     assert_eq!(node_by_key(&rt, "all-hidden").text().unwrap().content, "");
     assert_eq!(elem_by_key(&rt, "all-hidden").text.as_deref(), Some("\n"));
     assert_eq!(a11y_value(&mut rt, "all-hidden").as_deref(), Some("\n"));
-    let web_json: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let web_json = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let hidden_item = web_json
         .iter()
         .find(|v| v["p"].as_str().is_some_and(|p| p.ends_with("all-hidden")))
