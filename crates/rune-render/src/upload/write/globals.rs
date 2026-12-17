@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use rune_staging::Staging;
 
 use crate::Globals;
-use crate::layers::slab::PROJ_BYTES;
+use crate::layers_core::slab_bind::PROJ_BYTES;
 
 use super::{Renderer, Uploads};
 

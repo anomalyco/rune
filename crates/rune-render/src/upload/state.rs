@@ -73,7 +73,7 @@ pub struct Uploads {
     pub(crate) globals_fallback_state: AtomicU8,
     /// Submission sync paired with `Layers::encode_tracker` so a fallback-zero copy flushed into
     /// an unsubmitted `CommandEncoder` is not treated as confirmed until `Renderer::before_submit`.
-    pub(crate) globals_fallback_sync: std::sync::Arc<crate::layers::encode::TargetEncodeSync>,
+    pub(crate) globals_fallback_sync: std::sync::Arc<crate::layers_core::encode_tracker::TargetEncodeSync>,
     /// `Staging::lost` as last seen by `prepare` and by `upload_images`.
     pub lost: (u64, u64),
     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
@@ -141,7 +141,8 @@ pub struct Uploads {
     #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
     pub surface_format_compiles: u64,
     /// Per-page mip-level bindings and deduplicated multi-mip GPU textures for block-compressed images.
-    pub(crate) block_images: compressed::BlockImageState,
+    #[doc(hidden)]
+    pub block_images: compressed::BlockImageState,
     /// Budgeted image atlases whose drawn heads stay pinned until `Renderer::submit` completes.
     pub(crate) pinned_budget_atlases: head_control::PinnedBudgetAtlases,
     /// Keeps CPU glyph-page, outline-texel, and image-page shadows and holds `OutlineStore` on
@@ -173,7 +174,7 @@ impl Default for Uploads {
             viewport: AtomicU64::new(u64::MAX),
             srgb: None,
             globals_fallback_state: AtomicU8::new(write::FALLBACK_UNINITIALIZED),
-            globals_fallback_sync: std::sync::Arc::new(crate::layers::encode::TargetEncodeSync::default()),
+            globals_fallback_sync: std::sync::Arc::new(crate::layers_core::encode_tracker::TargetEncodeSync::default()),
             lost: (0, 0),
             atlas_resets: 0,
             atlas_clock: 0,

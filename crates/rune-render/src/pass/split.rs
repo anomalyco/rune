@@ -328,7 +328,8 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     /// Fast path for [`Self::split`] that avoids collecting [`SplitFailure`] diagnostic metadata
     /// unless a caller explicitly requests it (e.g. under `RUNE_GPU_LOG=1`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn split_raw<'r>(
+    #[doc(hidden)]
+    pub fn split_raw<'r>(
         &mut self,
         renderer: &'r Renderer,
         format: rune_gpu::TextureFormat,
@@ -372,7 +373,8 @@ impl<'a, 'p> ActivePass<'a, 'p> {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn diagnose_split_failure(
+    #[doc(hidden)]
+    pub fn diagnose_split_failure(
         &self,
         renderer: &Renderer,
         format: rune_gpu::TextureFormat,

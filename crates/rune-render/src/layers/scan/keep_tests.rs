@@ -5,6 +5,7 @@
 
 use bytemuck::Zeroable;
 
+use super::LayersScanFxExt as _;
 use crate::layers::Disposition;
 use crate::{
     Blend, BlendMode, Instance, KIND_GLYPH, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,

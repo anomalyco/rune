@@ -1,4 +1,9 @@
 use super::*;
+use super::prefix::BackdropBlurPrefixFxExt as _;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::effect_warm::hooks::EffectWarmHooks2FxExt as _;
+#[cfg(target_arch = "wasm32")]
+use crate::effect_warm::worker::EffectWarmWorkerFxExt as _;
 use crate::layers::LayersFxSlotExt as _;
 
 impl BackdropBlurDrawFxExt for crate::Renderer {

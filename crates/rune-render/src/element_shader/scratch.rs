@@ -227,7 +227,7 @@ impl Scratch {
         device: &rune_gpu::Device,
         cache: &Cache,
         images: &[Option<(crate::upload::ImageSlotTexture, rune_gpu::BindGroup)>],
-        page_bindings: &crate::layers::bindings::PageBindings,
+        page_bindings: &crate::layers_core::page_bindings::PageBindings,
     ) -> bool {
         let image_versions = page_bindings.image_versions();
         let mut target_bound = [None; MAX_SHADER_TEXTURES];
@@ -292,7 +292,7 @@ impl Scratch {
         layer_rect: [f32; 4],
         srgb_blend: bool,
         images: &[Option<(crate::upload::ImageSlotTexture, rune_gpu::BindGroup)>],
-        page_bindings: &crate::layers::bindings::PageBindings,
+        page_bindings: &crate::layers_core::page_bindings::PageBindings,
     ) {
         self.pipeline_hash = Some(pipeline_hash);
         self.size = [layer_rect[2], layer_rect[3]];
@@ -316,7 +316,7 @@ impl Scratch {
         staging: Option<&rune_staging::Staging>,
         pending_shaders: &[ElementShaderDraw],
         images: &[Option<(crate::upload::ImageSlotTexture, rune_gpu::BindGroup)>],
-        page_bindings: &crate::layers::bindings::PageBindings,
+        page_bindings: &crate::layers_core::page_bindings::PageBindings,
     ) {
         if !self.active()
             || (self.needed_slots.iter().all(Option::is_none)

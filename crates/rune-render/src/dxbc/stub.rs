@@ -10,7 +10,8 @@
 
 /// Render pipeline descriptor helper for [`Shaders::create_render_pipeline`] and
 /// [`create_render_pipeline_pair`].
-pub(crate) struct RenderPipelineSpec<'a> {
+#[doc(hidden)]
+pub struct RenderPipelineSpec<'a> {
     pub label: Option<&'a str>,
     pub layout: Option<&'a rune_gpu::PipelineLayout>,
     pub vertex_entry: Option<&'a str>,
@@ -23,7 +24,8 @@ pub(crate) struct RenderPipelineSpec<'a> {
 }
 
 /// Builds a render pipeline from a vertex/fragment shader pair.
-pub(crate) fn create_render_pipeline_pair(
+#[doc(hidden)]
+pub fn create_render_pipeline_pair(
     device: &rune_gpu::Device,
     vertex: &rune_gpu::ShaderModule,
     fragment: &rune_gpu::ShaderModule,
@@ -62,7 +64,8 @@ pub(crate) fn create_render_pipeline_pair(
 
 /// Builds a render pipeline using `shader` for both vertex and fragment stages.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn create_render_pipeline_with_shader(
+#[doc(hidden)]
+pub fn create_render_pipeline_with_shader(
     device: &rune_gpu::Device,
     shader: &rune_gpu::ShaderModule,
     precompiled: bool,
@@ -86,7 +89,8 @@ fn shader_from_flat_wgsl(
 
 /// Creates a WGSL shader module on `device`, ensuring `rune-gpu`'s lazy uber archive is
 /// registered first so all built-in shaders resolve from precompiled bytecode.
-pub(crate) fn shader_from_wgsl(
+#[doc(hidden)]
+pub fn shader_from_wgsl(
     device: &rune_gpu::Device,
     label: Option<&str>,
     wgsl: &str,
@@ -139,7 +143,8 @@ impl Shaders {
     /// registering the lazy effects archive without pulling `uber_*` archives into callers.
     #[inline]
     #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
-    pub(crate) fn from_effect_wgsl(
+    #[doc(hidden)]
+    pub fn from_effect_wgsl(
         device: &rune_gpu::Device,
         label: Option<&str>,
         wgsl: &str,
@@ -150,7 +155,8 @@ impl Shaders {
     }
 
     /// Builds a render pipeline using `self.vertex` and `self.fragment`.
-    pub(crate) fn create_render_pipeline(
+    #[doc(hidden)]
+    pub fn create_render_pipeline(
         &self,
         device: &rune_gpu::Device,
         spec: &RenderPipelineSpec<'_>,

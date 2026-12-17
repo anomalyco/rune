@@ -2,6 +2,7 @@
 //! and per-renderer CPU-heap breakdown leases for [`Layers`] and [`rune_staging::Staging`].
 
 use super::LayersRestSuperFxExt as _;
+use super::super::fx_ext::LayersBindingsRebindFxExt as _;
 use super::super::*;
 
 /// Warm spare layer target byte cap during periodic active soft trims (`Renderer::trim_unused`)

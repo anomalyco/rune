@@ -7,6 +7,7 @@ use super::{
     BatchGroup, GapSummary, LayerStep, MAX_BATCH_MEMBERS, PackedBatch, PackedTile, Plan, PreparedInput, STEP,
     gap_touches_region, pack_batch, padded_tile, plan_batches, plan_region, rects_overlap, summarize_gap,
 };
+use crate::layers::fx_ext::BackdropBlurDrawFxExt as _;
 use crate::{Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_LAYER, KIND_LAYER_END, NO_CLIP};
 
 fn rect_inst(rect: [f32; 4]) -> Instance {

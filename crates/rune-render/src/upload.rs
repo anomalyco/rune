@@ -37,6 +37,8 @@ pub use block_hash::{
     Baseline, DiffOutcome, diff_shadow_with, diff_with_hashes, diff_with_shadow,
     diff_with_shadow_from, same, write_patched_slots,
 };
+#[doc(hidden)]
+pub use compressed::{BlockGpuTexture, BlockImageState};
 pub use compressed::ImageSlotTexture;
 #[cfg(any(target_os = "macos", target_os = "android"))]
 pub use head_control::PlainSubmitPinGuard;
@@ -323,8 +325,8 @@ impl Renderer {
     /// `prepare_lists`, `prepare_with_precision`, `prepare_scaled`, `draw_scaled_target_range_with`)
     /// when `instances` or pending shader slices contain those effects. Never called on `prepare_ui`.
     pub(crate) fn register_direct_prepare_hooks(&self, instances: &[Instance]) {
-        let need_layers = layers::hooks::shader_effects().is_none();
-        let need_bb = backdrop_blur::hooks::get().is_none();
+        let need_layers = !layers_core::fx_hooks::layer_shader_effects_active();
+        let need_bb = !layers_core::fx_hooks::backdrop_blur_active();
         if need_layers || need_bb {
             let mut has_layer = false;
             let mut has_bb = false;
@@ -339,10 +341,10 @@ impl Renderer {
                 }
             }
             if need_layers && (has_layer || !self.layers.blur_cohort().is_empty()) {
-                layers::register_layer_effects();
+                layers_core::fx_hooks::register_layer_shader_effects();
             }
             if need_bb && has_bb {
-                backdrop_blur::register_backdrop_blur();
+                layers_core::fx_hooks::register_backdrop_blur();
             }
         }
         if !self.layers.pending_shaders.is_empty() && element_shader::hooks::get().is_none() {
@@ -718,11 +720,9 @@ impl Renderer {
             // before `prepare_backdrops` constructs `BackdropBlit` synchronously.
             if self.backdrop_blur.is_none() && self.has_active_backdrop_blur(viewport, cull_root_blurs) {
                 let layer_fmt = self.layer_format();
-                if let Some(warmed) = self.harvest_warmed_backdrop_blur()
-                    && warmed.format == layer_fmt
-                {
-                    self.backdrop_blur = backdrop_blur::hooks::from_warmed(device, warmed);
-                }
+                (layers_core::fx_hooks::renderer_hooks().try_install_warmed_backdrop_blur)(
+                    self, device, layer_fmt,
+                );
             }
             self.prepare_backdrops(device, viewport, cull_root_blurs);
             // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.

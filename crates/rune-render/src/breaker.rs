@@ -212,7 +212,8 @@ impl Renderer {
     /// Internal non-registering form used by `layers/prepare.rs` (already behind
     /// `LAYER_EFFECTS_HOOK`) so isolation-only paths never root `register_layer_effects()`.
     #[cfg(any(feature = "layer-effects", test))]
-    pub(crate) fn check_features_inner(
+    #[doc(hidden)]
+    pub fn check_features_inner(
         &mut self,
         device: &rune_gpu::Device,
         wanted: impl Fn(Feature) -> bool,
@@ -253,7 +254,8 @@ impl Renderer {
 
     /// Validates `BlurAtlasPipelines` in its own error scope so refusal falls back to own-target
     /// `layer_blur::Pipeline` without poisoning `Feature::LayerBlur`.
-    pub(crate) fn run_blur_atlas_breaker(&mut self, device: &rune_gpu::Device, event: Event) {
+    #[doc(hidden)]
+    pub fn run_blur_atlas_breaker(&mut self, device: &rune_gpu::Device, event: Event) {
         let was_working = self.breakers.blur_atlas.working();
         let mut queue: std::collections::VecDeque<Effect> = self.breakers.step_blur_atlas(event).into_iter().collect();
         while let Some(effect) = queue.pop_front() {
@@ -500,7 +502,8 @@ impl Renderer {
 
 /// Runs `build` inside synchronous error scopes (`wgpu-core`, shared by native and WebGL2),
 /// unconditionally popping all three scopes in reverse order.
-pub(crate) fn checked_sync_scopes(device: &rune_gpu::Device, build: impl FnOnce()) -> Verdict {
+#[doc(hidden)]
+pub fn checked_sync_scopes(device: &rune_gpu::Device, build: impl FnOnce()) -> Verdict {
     let ((), errors) = rune_gpu::health::with_error_scopes(device, build);
     let error = errors.internal.or(errors.memory).or(errors.validation);
     Verdict::Now(error.map(|e| e.to_string()))
@@ -557,7 +560,8 @@ fn report(device: &rune_gpu::Device, feature: Feature, why: &str) {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn report_blur_atlas(device: &rune_gpu::Device, why: &str) {
+#[doc(hidden)]
+pub fn report_blur_atlas(device: &rune_gpu::Device, why: &str) {
     let fallback = "batched blur atlas disabled; falling back to per-layer Gaussian blur";
     #[cfg(target_arch = "wasm32")]
     let msg = {

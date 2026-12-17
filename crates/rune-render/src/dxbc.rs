@@ -88,7 +88,11 @@ mod passes;
 mod stub;
 
 pub use passes::*;
-pub(crate) use stub::{
+// Transitional E2 re-export for `crates/rune/src/render/dxbc_tests.rs` and FX loaders.
+#[doc(hidden)]
+pub use crate::fx_passes::*;
+#[doc(hidden)]
+pub use stub::{
     RenderPipelineSpec, create_render_pipeline_pair, create_render_pipeline_with_shader,
     shader_from_wgsl,
 };
@@ -277,7 +281,8 @@ fn pinned_fresh(at: usize, spec: super::variant::DxbcPinnedSpec) -> bool {
     }
     is_fresh
 }
-pub(super) fn load<T>(
+#[doc(hidden)]
+pub fn load<T>(
     device: &rune_gpu::Device,
     (vertex, fragment): (&'static [u8], &'static [u8]),
     what: &str,
@@ -299,7 +304,8 @@ pub(super) fn load<T>(
 /// Makes a passthrough module from each `(bytecode, entry point)` and hands them to
 /// `make_pipelines`, when this is a DX12 device that takes bytecode and `fresh` says it's this
 /// build's; `None` (so the caller does `otherwise`, which a refusal names) when not, or when the driver refuses it.
-pub(super) fn load_modules<T>(
+#[doc(hidden)]
+pub fn load_modules<T>(
     device: &rune_gpu::Device,
     blobs: &[(&'static [u8], &'static str)],
     what: &str,
