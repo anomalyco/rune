@@ -1,8 +1,10 @@
 //! Minimal no-op partial-damage stubs compiled when `partial-damage` is disabled (outside tests).
 //!
-//! Keeps every public type, constant, shared `hash_bits` helper, and `Renderer` entry point
-//! compiling while omitting `damaged/**` and `pixel_check`. Every arming entry point declines to
-//! arm and `damage_drawn` returns `Err("not armed")` so callers draw whole frames. When
+//! Keeps the `#[doc(hidden)]` types, constants, shared `hash_bits` helpers, and `Renderer`
+//! methods used by production workspace callers compiling while omitting `damaged/**` and
+//! `pixel_check` (rather than mirroring every `pub` internal item in `damaged.rs`). Every arming
+//! entry point declines to arm and `damage_drawn` returns `Err("not armed")` so callers draw
+//! whole frames. When
 //! `layer-effects` is enabled alongside `partial-damage = false`, sustained-unfocus tracking stays
 //! active so `trim_unfocused_resources` still releases spare layer targets after two seconds.
 
@@ -425,8 +427,8 @@ impl RetainedDamagePolicy {
     pub fn for_adapter_info(_: &AdapterInfo) -> Self {
         Self::platform_default()
     }
-    pub fn for_adapter_info_with(_: &AdapterInfo, use_apple_tbdr: bool) -> Self {
-        Self::for_adapter_info_for_target(_info, use_apple_tbdr, false)
+    pub fn for_adapter_info_with(info: &AdapterInfo, use_apple_tbdr: bool) -> Self {
+        Self::for_adapter_info_for_target(info, use_apple_tbdr, false)
     }
     pub fn for_adapter_info_for_target(
         _: &AdapterInfo,
