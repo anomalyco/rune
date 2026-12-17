@@ -421,3 +421,68 @@ fn stage2_rejects_mismatched_first_or_hanging_indent() {
         "mismatched hanging_indent must reject incremental Stage-2",
     );
 }
+
+#[test]
+fn textless_lines_keep_monotonic_line_byte_ranges_and_range_boxes() {
+    use crate::engine::InlineBox;
+    use crate::layout::cursor::range_boxes;
+
+    let (fonts, sans) = make_collection();
+    let mut span = SpanInput::plain(sans, 14.0);
+    span.line_height = LineHeight::Absolute(20.0);
+    let mut scratch = EngineScratch::new();
+    let mut break_with = |text: &str, boxes: &[InlineBox], max_w: f32| {
+        let shaped = scratch.shape_paragraph(
+            text, &span, &[], boxes, &[], BaseDirection::Ltr,
+            AnalysisMode::default(), LineBreakConfig::default(), true, &fonts,
+        );
+        scratch.break_paragraph(shaped, &BreakParams { max_width: Some(max_w), ..BreakParams::default() })
+    };
+    let assert_monotonic = |label: &str, bp: &BrokenParagraph, text_len: usize| {
+        assert!(!bp.line_byte_ranges.is_empty(), "{label}: expected at least one line");
+        for (i, &(s, e)) in bp.line_byte_ranges.iter().enumerate() {
+            assert!(s <= e && e as usize <= text_len, "{label}: invalid line {i} range {s}..{e} for len {text_len}");
+            if i > 0 {
+                let prev_e = bp.line_byte_ranges[i - 1].1;
+                assert!(prev_e <= s, "{label}: non-monotonic ranges: {:?}", bp.line_byte_ranges);
+            }
+        }
+    };
+
+    // 1. Leading inline-only line followed by a wrapped URL (`#9333`).
+    let url = "https://verylongsubdomain.example.com/path/that/wraps";
+    let bp = break_with(url, &[InlineBox::new(1, 0, 160.0, 16.0)], 180.0);
+    assert_monotonic("leading", &bp, url.len());
+    assert_eq!(bp.line_byte_ranges[0], (0, 0), "leading inline-only line must anchor at 0..0: {:?}", bp.line_byte_ranges);
+    assert!(bp.line_byte_ranges.len() >= 2, "expected wrapped text after leading inline box: {:?}", bp.line_byte_ranges);
+    let first_text = bp.line_at_byte(0).expect("line at byte 0");
+    assert_eq!(first_text.index(), 1);
+    assert!(first_text.text_range().start == 0 && !first_text.text_range().is_empty());
+    let boxes = range_boxes(&bp, 0, url.len(), false);
+    assert!(!boxes.is_empty(), "range_boxes must not stop at leading inline-only line");
+    assert!(boxes.iter().all(|(_, li)| *li >= 1));
+
+    // 2. Mid-paragraph inline-only line anchors to the preceding line's end byte.
+    let mid = "hello world";
+    let bp_mid = break_with(mid, &[InlineBox::new(1, 6, 200.0, 16.0)], 180.0);
+    assert_monotonic("mid", &bp_mid, mid.len());
+    assert_eq!(bp_mid.line_byte_ranges, vec![(0, 6), (6, 6), (6, 11)]);
+    assert_eq!(bp_mid.line_at_byte(6).expect("line at byte 6").index(), 2);
+    assert_eq!(range_boxes(&bp_mid, 0, mid.len(), false).len(), 2);
+
+    // 3. Multiple consecutive leading inline-only lines stay anchored at 0..0.
+    let bp_multi = break_with("world", &[InlineBox::new(1, 0, 200.0, 16.0), InlineBox::new(2, 0, 200.0, 16.0)], 180.0);
+    assert_monotonic("multi", &bp_multi, 5);
+    assert_eq!(bp_multi.line_byte_ranges, vec![(0, 0), (0, 0), (0, 5)]);
+    assert_eq!(range_boxes(&bp_multi, 0, 5, false).len(), 1);
+
+    // 4. Inline-only line after explicit newline, trailing empty lines, and empty paragraph.
+    let bp_nl_mid = break_with("ab\ncd", &[InlineBox::new(1, 3, 200.0, 16.0)], 180.0);
+    assert_eq!(bp_nl_mid.line_byte_ranges, vec![(0, 3), (3, 3), (3, 5)]);
+
+    let bp_nl_end = break_with("ab\n", &[], 180.0);
+    assert_eq!(bp_nl_end.line_byte_ranges, vec![(0, 3), (3, 3)]);
+
+    let bp_empty = break_with("", &[], 180.0);
+    assert_eq!(bp_empty.line_byte_ranges, vec![(0, 0)]);
+}

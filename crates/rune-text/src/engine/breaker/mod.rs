@@ -455,7 +455,12 @@ impl<'a> LineSink<'a> {
         }
         let has_text = lo_byte != u32::MAX;
         let is_last_commit = matches!(reason, BreakReason::None);
-        let line_range = if !has_text { (self.shaped.text_len, self.shaped.text_len) } else { (lo_byte, hi_byte) };
+        let line_range = if !has_text {
+            let anchor = self.line_byte_ranges.last().map_or(0, |&(_, e)| e);
+            (anchor, anchor)
+        } else {
+            (lo_byte, hi_byte)
+        };
         let para_level = self.shaped.paragraph_level_at_byte(line_range.0);
 
         // Apply line-local UAX #9 Rule L1 BEFORE hanging whitespace & L2 visual reorder.
