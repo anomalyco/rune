@@ -629,6 +629,8 @@ pub(super) fn class_and_offset() -> (&'static Class, isize) {
                 add_isize_ret!(b, sel!(accessibilityDisclosureLevel), disclosure_level);
                 add_bool_ret!(b, sel!(isAccessibilityDisclosed), is_disclosed);
                 add_bool_arg!(b, sel!(setAccessibilityDisclosed:), set_disclosed);
+                add_opt_retained!(b, sel!(accessibilityDisclosedRows), disclosed_rows);
+                add_opt_retained!(b, sel!(accessibilityDisclosedByRow), disclosed_by_row);
                 add_bool_ret!(b, sel!(isAccessibilityExpanded), is_expanded);
                 add_opt_retained!(b, sel!(accessibilityRows), rows);
                 add_opt_retained!(b, sel!(accessibilityVisibleRows), visible_rows);

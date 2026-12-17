@@ -1,5 +1,6 @@
 //! macOS table, grid, and outline row helpers (`AXRowIndexRange`, `AXColumnIndexRange`,
-//! `AXIndex`, `AXDisclosureLevel`, `AXDisclosing`, `AXVisibleRows`, and header relations).
+//! `AXIndex`, `AXDisclosureLevel`, `AXDisclosing`, `AXDisclosedRows`, `AXDisclosedByRow`,
+//! `AXVisibleRows`, and header relations).
 
 #![forbid(unsafe_code)]
 
@@ -149,6 +150,59 @@ pub(crate) fn supports_disclosing_action(node: &NodeRef<'_>) -> bool {
 
 pub(crate) fn is_expandable_control(node: &NodeRef<'_>) -> bool {
     !is_row_role(node.role()) && node.data().is_expanded().is_some()
+}
+
+pub(crate) fn disclosed_rows<'a>(node: &NodeRef<'a>) -> Option<Vec<NodeRef<'a>>> {
+    if !is_disclosing_row(node) {
+        return None;
+    }
+    if node.data().is_expanded() != Some(true) {
+        return Some(Vec::new());
+    }
+    let (Some(container), Some(lvl)) = (row_container(node), disclosure_level(node)) else {
+        return Some(Vec::new());
+    };
+    let rows = container_rows(&container);
+    let Some(pos) = rows.iter().position(|row| row.id() == node.id()) else {
+        return Some(Vec::new());
+    };
+    let mut disclosed = Vec::new();
+    let mut min_child_level: Option<NSInteger> = None;
+    for row in rows.into_iter().skip(pos + 1) {
+        let Some(r_lvl) = disclosure_level(&row) else {
+            break;
+        };
+        if r_lvl <= lvl {
+            break;
+        }
+        if min_child_level.is_none_or(|min_lvl| r_lvl <= min_lvl) {
+            min_child_level = Some(r_lvl);
+            disclosed.push(row);
+        }
+    }
+    Some(disclosed)
+}
+
+pub(crate) fn disclosed_by_row<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    if !is_row_role(node.role()) {
+        return None;
+    }
+    let lvl = disclosure_level(node)?;
+    if lvl <= 0 {
+        return None;
+    }
+    let container = row_container(node)?;
+    let mut rows = container_rows(&container);
+    let pos = rows.iter().position(|row| row.id() == node.id())?;
+    rows.truncate(pos);
+    for prev in rows.into_iter().rev() {
+        let p_lvl = disclosure_level(&prev)?;
+        if p_lvl < lvl {
+            let expanded = is_disclosing_row(&prev) && prev.data().is_expanded() == Some(true);
+            return expanded.then_some(prev);
+        }
+    }
+    None
 }
 
 pub(crate) fn effective_clip_rect(node: &NodeRef<'_>) -> Option<Rect> {

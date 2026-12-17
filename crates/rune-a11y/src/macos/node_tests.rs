@@ -893,22 +893,25 @@ fn action_selectors_drop_tree_borrow_before_reentrant_action_handler_on_main() {
     );
     assert!(adapter.activate_placeholder());
 
-    let (mut root, mut slider, mut btn, mut tree, mut item, mut scroll) = (
+    let (mut root, mut slider, mut btn, mut tree, mut branch, mut leaf, mut scroll) = (
         Node::new(Role::Window), Node::new(Role::Slider), Node::new(Role::Button),
-        Node::new(Role::Tree), Node::new(Role::TreeItem), Node::new(Role::ScrollView),
+        Node::new(Role::Tree), Node::new(Role::TreeItem), Node::new(Role::TreeItem),
+        Node::new(Role::ScrollView),
     );
     root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
     slider.add_action(Action::Increment); slider.add_action(Action::Decrement);
     btn.add_action(Action::Focus); btn.add_action(Action::Click);
-    tree.set_children(vec![NodeId(6)]);
-    item.set_selected(false); item.set_expanded(false); item.add_action(Action::Click); item.add_action(Action::Expand);
+    tree.set_children(vec![NodeId(6), NodeId(7)]);
+    branch.set_expanded(false); branch.add_action(Action::Expand);
+    leaf.set_selected(false); leaf.add_action(Action::Click);
     scroll.set_scroll_y(0.0); scroll.set_scroll_y_min(0.0); scroll.set_scroll_y_max(400.0);
     scroll.add_action(Action::ScrollIntoView); scroll.add_action(Action::ScrollDown);
 
     let init_ev = adapter.update_if_active(|| TreeUpdate {
         nodes: vec![
             (NodeId(0), root), (NodeId(1), Node::new(Role::TextInput)), (NodeId(2), slider),
-            (NodeId(3), btn), (NodeId(4), tree), (NodeId(5), scroll), (NodeId(6), item),
+            (NodeId(3), btn), (NodeId(4), tree), (NodeId(5), scroll),
+            (NodeId(6), branch), (NodeId(7), leaf),
         ],
         tree: Some(TreeInfo::new(NodeId(0))), tree_id: TreeId::ROOT, focus: NodeId(3), kind: UpdateKind::Full,
     });
@@ -917,9 +920,10 @@ fn action_selectors_drop_tree_borrow_before_reentrant_action_handler_on_main() {
 
     let ctx = adapter.context_for_test().expect("active context");
     *slot.borrow_mut() = Some(adapter);
-    let (text_el, slider_el, btn_el, item_el, scroll_el) = (
+    let (text_el, slider_el, btn_el, branch_el, leaf_el, scroll_el) = (
         platform_node(&ctx, NodeId(1)), platform_node(&ctx, NodeId(2)),
-        platform_node(&ctx, NodeId(3)), platform_node(&ctx, NodeId(6)), platform_node(&ctx, NodeId(5)),
+        platform_node(&ctx, NodeId(3)), platform_node(&ctx, NodeId(6)),
+        platform_node(&ctx, NodeId(7)), platform_node(&ctx, NodeId(5)),
     );
     let (s, num) = (NSString::from_str("hello"), NSNumber::new_f64(7.0));
     let (s_arg, num_arg): (*const AnyObject, *const AnyObject) =
@@ -934,9 +938,9 @@ fn action_selectors_drop_tree_borrow_before_reentrant_action_handler_on_main() {
         let ok: BOOL = msg_send![&*btn_el, accessibilityPerformPress]; assert!(from_objc_bool(ok));
         let ok: BOOL = msg_send![&*slider_el, accessibilityPerformIncrement]; assert!(from_objc_bool(ok));
         let ok: BOOL = msg_send![&*slider_el, accessibilityPerformDecrement]; assert!(from_objc_bool(ok));
-        let () = msg_send![&*item_el, setAccessibilitySelected: objc_bool(true)];
-        let () = msg_send![&*item_el, setAccessibilityDisclosed: objc_bool(true)];
-        let ok: BOOL = msg_send![&*item_el, accessibilityPerformPick]; assert!(from_objc_bool(ok));
+        let () = msg_send![&*leaf_el, setAccessibilitySelected: objc_bool(true)];
+        let () = msg_send![&*branch_el, setAccessibilityDisclosed: objc_bool(true)];
+        let ok: BOOL = msg_send![&*leaf_el, accessibilityPerformPick]; assert!(from_objc_bool(ok));
         let () = msg_send![&*scroll_el, accessibilityPerformAction: ns_string!(SCROLL_TO_VISIBLE_ACTION)];
         let () = msg_send![&*scroll_el, accessibilityPerformAction: ns_string!(SCROLL_DOWN_BY_PAGE_ACTION)];
     }

@@ -323,3 +323,10 @@ impl NodeWrapper<'_> {
         self.0.is_item_like() && self.0.role() != Role::Tab
     }
 }
+
+pub(crate) fn can_be_selected_via_click(node: &NodeRef<'_>) -> bool {
+    node.is_clickable(&filter)
+        && NodeWrapper(node).is_item_like()
+        && node.is_selectable()
+        && node.data().is_expanded().is_none()
+}
