@@ -900,3 +900,23 @@ fn multiline_next_line_refdef_title_with_table_delimiter_lines_preserves_title()
     assert!(id.title.is_none());
     assert!(!invalid_p.any(|e| matches!(e, Event::Start(Tag::Table(_)))));
 }
+
+#[test]
+fn single_line_open_refdef_title_does_not_upgrade_to_table_while_waiting() {
+    let mut p = Parser::new_ext("[a]: /u \"open\n| - |\nclose\"", Options::ENABLE_TABLES);
+    let def = p.reference_definitions().get("a").expect("same-line multi-line refdef");
+    assert_eq!(def.dest.as_ref(), "/u");
+    assert_eq!(def.title.as_deref(), Some("open\n| - |\nclose"));
+    assert!(!p.any(|e| matches!(e, Event::Start(Tag::Table(_)))));
+
+    let mut piped =
+        Parser::new_ext("[b]: /v \"open | x\n| - | - |\nclose\"", Options::ENABLE_TABLES);
+    let b_def = piped.reference_definitions().get("b").expect("piped same-line refdef");
+    assert_eq!(b_def.dest.as_ref(), "/v");
+    assert_eq!(b_def.title.as_deref(), Some("open | x\n| - | - |\nclose"));
+    assert!(!piped.any(|e| matches!(e, Event::Start(Tag::Table(_)))));
+
+    let mut unclosed = Parser::new_ext("[c]: /w \"open\n| - |\n", Options::ENABLE_TABLES);
+    assert!(unclosed.reference_definitions().get("c").is_none());
+    assert!(!unclosed.any(|e| matches!(e, Event::Start(Tag::Table(_)))));
+}

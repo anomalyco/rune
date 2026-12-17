@@ -517,7 +517,12 @@ fn try_upgrade_table<'a>(
             false,
         );
     }
-    if lines.len() == 1 {
+    if lines.len() == 1
+        && !matches!(
+            bp.arena[tip].refdef_state,
+            refdef::RefDefState::WaitByte { .. }
+        )
+    {
         let hdr_line = lines[0];
         let (header, header_cols) = split_table_row_counted(src, hdr_line.start, hdr_line.end);
         if header_cols == alignments.len() {
