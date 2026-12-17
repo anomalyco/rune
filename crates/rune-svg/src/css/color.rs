@@ -104,6 +104,10 @@ pub fn display_p3_to_srgb(r: f64, g: f64, b: f64) -> (u8, u8, u8) {
 }
 
 fn srgb_to_linear(c: f64) -> f64 {
+    if c.is_nan() {
+        return 0.0;
+    }
+    let c = c.clamp(-1e6, 1e6);
     let sign = if c < 0.0 { -1.0 } else { 1.0 };
     let abs = c.abs();
     let lin = if abs <= 0.04045 {
@@ -115,6 +119,9 @@ fn srgb_to_linear(c: f64) -> f64 {
 }
 
 fn encode_srgb_u8(lin: f64) -> u8 {
+    if lin.is_nan() {
+        return 0;
+    }
     let c = lin.clamp(0.0, 1.0);
     let gamma = if c <= 0.0031308 {
         12.92 * c
@@ -251,7 +258,8 @@ fn parse_hue_deg(s: &str) -> Option<f64> {
         (s, 1.0)
     };
     let v: f64 = num.trim().parse().ok()?;
-    v.is_finite().then_some((v * scale).rem_euclid(360.0))
+    let deg = v * scale;
+    deg.is_finite().then_some(deg.rem_euclid(360.0))
 }
 
 fn parse_unit_pct(s: &str) -> Option<f64> {

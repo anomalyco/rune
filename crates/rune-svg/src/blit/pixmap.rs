@@ -319,16 +319,23 @@ impl Pixmap {
 
     /// Samples a premultiplied pixel using bilinear interpolation in pixel-center space.
     pub fn sample_bilinear(&self, x: f32, y: f32) -> [u8; 4] {
-        let sx = x - 0.5;
-        let sy = y - 0.5;
+        if self.width == 0 || self.height == 0 || !x.is_finite() || !y.is_finite() {
+            return [0, 0, 0, 0];
+        }
+        let max_x = self.width.min(i32::MAX as u32 - 1) as f32;
+        let max_y = self.height.min(i32::MAX as u32 - 1) as f32;
+        let sx = (x - 0.5).clamp(-1.0, max_x);
+        let sy = (y - 0.5).clamp(-1.0, max_y);
         let x0 = sx.floor() as i32;
         let y0 = sy.floor() as i32;
-        let fx = sx - x0 as f32;
-        let fy = sy - y0 as f32;
+        let x1 = x0.saturating_add(1);
+        let y1 = y0.saturating_add(1);
+        let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+        let fy = (sy - y0 as f32).clamp(0.0, 1.0);
         let p00 = self.pixel_clamped(x0, y0);
-        let p10 = self.pixel_clamped(x0 + 1, y0);
-        let p01 = self.pixel_clamped(x0, y0 + 1);
-        let p11 = self.pixel_clamped(x0 + 1, y0 + 1);
+        let p10 = self.pixel_clamped(x1, y0);
+        let p01 = self.pixel_clamped(x0, y1);
+        let p11 = self.pixel_clamped(x1, y1);
         let w00 = (1.0 - fx) * (1.0 - fy);
         let w10 = fx * (1.0 - fy);
         let w01 = (1.0 - fx) * fy;
@@ -346,8 +353,10 @@ impl Pixmap {
 
     #[inline]
     fn pixel_clamped(&self, x: i32, y: i32) -> [u8; 4] {
-        let cx = x.clamp(0, self.width as i32 - 1) as usize;
-        let cy = y.clamp(0, self.height as i32 - 1) as usize;
+        let max_x = self.width.min(i32::MAX as u32) as i32 - 1;
+        let max_y = self.height.min(i32::MAX as u32) as i32 - 1;
+        let cx = x.clamp(0, max_x) as usize;
+        let cy = y.clamp(0, max_y) as usize;
         let idx = (cy * self.width as usize + cx) * 4;
         [
             self.data[idx],

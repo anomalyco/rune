@@ -1,6 +1,8 @@
+use crate::aaa::flatten::{BoundsAcc, flatten_commands, flatten_path_buf};
+use crate::aaa::scan::{RenderPlan, ScanScratch, rasterize_segments};
 use crate::aaa::{Mask, Rule, Scratch, Style, fill_bounded};
 use crate::geom::{Cap, Command, Fill, Format, Join, Origin, Placement, Point, Transform, Vector};
-use crate::path_stroke::{PathBuf, PathBuilder, Stroke};
+use crate::path_stroke::{PathBuf, PathBuilder, Stroke, Verb};
 
 fn rect_cmds(x0: f32, y0: f32, x1: f32, y1: f32) -> [Command; 5] {
     [
@@ -427,4 +429,102 @@ fn fill_bounded_rejects_short_slices_and_fixed_point_overflow_coordinates() {
         assert_eq!(fill_bounded(&mutated, Rule::NonZero, 8, 8, &mut buf), None);
         assert!(buf.iter().all(|&b| b == 0x5A));
     }
+}
+
+#[test]
+fn flatten_without_leading_move_to_uses_transformed_origin() {
+    let tf = Some(Transform::translation(10.0, 20.0));
+    let implicit_cmds = [
+        Command::LineTo(Point::new(4.0, 0.0)),
+        Command::LineTo(Point::new(4.0, 4.0)),
+        Command::LineTo(Point::new(0.0, 4.0)),
+        Command::Close,
+    ];
+    let explicit_cmds = [
+        Command::MoveTo(Point::ZERO),
+        Command::LineTo(Point::new(4.0, 0.0)),
+        Command::LineTo(Point::new(4.0, 4.0)),
+        Command::LineTo(Point::new(0.0, 4.0)),
+        Command::Close,
+    ];
+    let (mut imp_segs, mut exp_segs) = (Vec::new(), Vec::new());
+    let (mut imp_bounds, mut exp_bounds) = (BoundsAcc::new(), BoundsAcc::new());
+    assert!(flatten_commands(&implicit_cmds, tf, &mut imp_segs, &mut imp_bounds));
+    assert!(flatten_commands(&explicit_cmds, tf, &mut exp_segs, &mut exp_bounds));
+    assert_eq!(imp_segs, exp_segs);
+    assert_eq!(imp_bounds.finish(), Some((10.0, 20.0, 14.0, 24.0)));
+
+    let mut path = PathBuf::new();
+    path.verbs = vec![Verb::Line, Verb::Line, Verb::Line, Verb::Close];
+    path.points = vec![Point::new(4.0, 0.0), Point::new(4.0, 4.0), Point::new(0.0, 4.0)];
+    let mut pb_segs = Vec::new();
+    let mut pb_bounds = BoundsAcc::new();
+    assert!(flatten_path_buf(&path, tf, &mut pb_segs, &mut pb_bounds));
+    assert_eq!(pb_segs, exp_segs);
+    assert_eq!(pb_bounds.finish(), Some((10.0, 20.0, 14.0, 24.0)));
+}
+
+fn single_row_plan() -> RenderPlan {
+    RenderPlan {
+        placement: Placement {
+            left: 0,
+            top: 0,
+            width: 8,
+            height: 1,
+        },
+        format: Format::Alpha,
+        origin: Origin::TopLeft,
+        fill: Fill::NonZero,
+        shift_x: 0.0,
+        shift_y: 0.0,
+        crisp_edges: false,
+        embolden_aux: false,
+        cell_accumulation: false,
+    }
+}
+
+#[test]
+fn scan_row_crossing_probe_cap_preserves_in_bounds_coverage() {
+    let plan = single_row_plan();
+    let mut scan = ScanScratch::default();
+    let hourglass = [[2.0, 0.0, 4.0, 1.0], [2.0, 1.0, 4.0, 0.0]];
+    let mut base = vec![0u8; 8];
+    rasterize_segments(&hourglass, &plan, &mut scan, &mut base, None);
+    assert!(base[2] > 0 && base[2] == base[3]);
+
+    // Steep canceling pair extrapolates past x = 1000 so subsequent disjoint edges trigger
+    // backward probing until MAX_ROW_CROSSING_PROBES stops the inner scan.
+    let mut segs = hourglass.to_vec();
+    segs.push([10.0, 0.0, 260.0, 0.25]);
+    segs.push([260.0, 0.25, 10.0, 0.0]);
+    for k in 0..250 {
+        let x = 12.0 + k as f32 * 0.5;
+        segs.push([x, 0.5, x, 1.0]);
+        segs.push([x, 1.0, x, 0.5]);
+    }
+    let mut out = vec![0u8; 8];
+    rasterize_segments(&segs, &plan, &mut scan, &mut out, None);
+    assert_eq!(out, base);
+}
+
+#[test]
+fn scan_row_y_event_limit_preserves_in_bounds_coverage() {
+    let plan = single_row_plan();
+    let mut scan = ScanScratch::default();
+    let hourglass = [[2.0, 0.0, 4.0, 1.0], [2.0, 1.0, 4.0, 0.0]];
+    let mut base = vec![0u8; 8];
+    rasterize_segments(&hourglass, &plan, &mut scan, &mut base, None);
+    assert!(base[2] > 0 && base[2] == base[3]);
+
+    // Separate row without probe-heavy edges: 8 canceling pairs intersecting at (32, 0.5) yield
+    // 112 pairwise crossings, hitting MAX_ROW_Y_EVENTS before MAX_ROW_CROSSING_PROBES.
+    let mut segs = hourglass.to_vec();
+    for k in 0..8 {
+        let dx = k as f32;
+        segs.push([16.0 + dx, 0.0, 48.0 - dx, 1.0]);
+        segs.push([48.0 - dx, 1.0, 16.0 + dx, 0.0]);
+    }
+    let mut out = vec![0u8; 8];
+    rasterize_segments(&segs, &plan, &mut scan, &mut out, None);
+    assert_eq!(out, base);
 }

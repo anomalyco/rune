@@ -637,9 +637,8 @@ impl PathBuilder {
         if other.is_empty() {
             return;
         }
-        if self.last_move_to_index != 0 {
-            self.last_move_to_index = self.points.len() + other.last_move_to_index;
-        }
+        self.last_move_to_index = self.points.len() + other.last_move_to_index;
+        self.move_to_required = other.move_to_required;
         self.verbs.extend_from_slice(&other.verbs);
         self.points.extend_from_slice(&other.points);
         self.weights.extend_from_slice(&other.weights);

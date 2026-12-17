@@ -4,11 +4,19 @@
 use crate::aaa::{Mask, Rule, Scratch};
 use crate::blit::layer::apply_rect_clip;
 use crate::blit::mask::{clear_mask_rect, ensure_zeroed_mask, rasterize_path_mask_bounded};
+use crate::blit::pattern::{PatternSampler, PreparedPattern};
 use crate::blit::pixmap::Pixmap;
 use crate::blit::render_compiled;
-use crate::geom::{Fill, Format, Origin, Transform};
+use crate::compile::PatternPlan;
+use crate::compile::marker::{MarkerPlacement, MarkerPos, marker_transform, path_marker_placements};
+use crate::geom::{Fill, Format, Origin, Point, Transform};
 use crate::path_stroke::{PathBuf, PathBuilder};
-use crate::{CompileBudget, SvgOptions, compile_svg, render_svg_rgba};
+use crate::xml::XmlDoc;
+use crate::{
+    CompileBudget, RenderOptions, SvgOptions, compile_svg, display_p3_to_srgb, parse_color,
+    preflight_compiled_svg_dimensions, preflight_svg_dimensions, render_compiled_svg_cover_pixmap,
+    render_compiled_svg_pixmap, render_svg_cover, render_svg_rgba,
+};
 
 fn pixel(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y * w + x) * 4) as usize;
@@ -440,4 +448,176 @@ fn filter_sub_render_charge_failure_releases_paused_filter_bytes() {
     );
     assert_eq!(tight.peak_alloc_bytes, PLANE * 4);
     assert_eq!(tight.live_alloc_bytes, PLANE);
+}
+
+#[test]
+fn sample_bilinear_guards_non_finite_and_extreme_coords() {
+    let pm = Pixmap::from_premul_vec(2, 1, vec![10, 20, 30, 255, 100, 120, 140, 255]).unwrap();
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(pm.sample_bilinear(bad, 0.5), [0, 0, 0, 0]);
+        assert_eq!(pm.sample_bilinear(0.5, bad), [0, 0, 0, 0]);
+    }
+    assert_eq!(pm.sample_bilinear(f32::MIN, f32::MIN), [10, 20, 30, 255]);
+    assert_eq!(pm.sample_bilinear(-1e30, 0.5), [10, 20, 30, 255]);
+    assert_eq!(pm.sample_bilinear(f32::MAX, f32::MAX), [100, 120, 140, 255]);
+    assert_eq!(pm.sample_bilinear(1e30, 0.5), [100, 120, 140, 255]);
+}
+
+#[test]
+fn pattern_prepare_and_sample_guard_overflow_and_non_finite_coords() {
+    let mut budget = CompileBudget::root();
+    let tiny = PatternPlan {
+        tile_rect: [0.0, 0.0, 1e-40, 1.0],
+        pattern_tf: Transform::IDENTITY,
+        cmds: Vec::new(),
+    };
+    assert!(
+        PreparedPattern::prepare(&tiny, Transform::IDENTITY, 1.0, &mut budget)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(budget.alloc_bytes_used, 0);
+    assert_eq!(budget.live_alloc_bytes, 0);
+
+    let overflow = PatternPlan {
+        tile_rect: [0.0, 0.0, 1e-36, 1.0],
+        pattern_tf: Transform::scale(1e38, 1.0),
+        cmds: Vec::new(),
+    };
+    assert!(PreparedPattern::prepare(&overflow, Transform::IDENTITY, 1.0, &mut budget).is_err());
+    assert_eq!(budget.alloc_bytes_used, 0);
+    assert_eq!(budget.live_alloc_bytes, 0);
+
+    let make_sampler = |inv_tf: Transform, scale_x: f32| {
+        let tile = Pixmap::from_premul_vec(1, 1, vec![200, 100, 50, 255]).unwrap();
+        let prep = PreparedPattern {
+            pw: 1,
+            ph: 1,
+            charged_bytes: 0,
+            tile_root_tf: Transform::IDENTITY,
+            inv_tf,
+            tile_x: -2e38,
+            tile_y: 2e38,
+            tile_w: 4.0,
+            tile_h: 4.0,
+            scale_x,
+            scale_y: 0.25,
+            opacity_u8: 255,
+        };
+        PatternSampler::from_tile(prep, tile)
+    };
+    // 2e38 - (-2e38) overflows f32 to +inf, so f64 rem_euclid is required to wrap cleanly.
+    let wrapped = make_sampler(Transform::translation(2e38, -2e38), 0.25);
+    assert_eq!(wrapped.sample(0, 0), [200, 100, 50, 255]);
+    let non_finite_map = make_sampler(Transform::new(f32::MAX, 0.0, 0.0, 1.0, f32::MAX, 0.0), 0.25);
+    assert_eq!(non_finite_map.sample(0, 0), [0, 0, 0, 0]);
+    let nan_map = make_sampler(Transform::translation(f32::NAN, 0.0), 0.25);
+    assert_eq!(nan_map.sample(0, 0), [0, 0, 0, 0]);
+    let inf_scale = make_sampler(Transform::IDENTITY, f32::INFINITY);
+    assert_eq!(inf_scale.sample(0, 0), [0, 0, 0, 0]);
+}
+
+#[test]
+fn svg_dimensions_and_cover_reject_scale_and_translation_overflow() {
+    let opts = SvgOptions::default();
+    let expected = "SVG has invalid or zero dimensions";
+    assert_eq!(
+        preflight_svg_dimensions(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="3e38" height="1.5e38"/>"#,
+            &opts,
+        )
+        .unwrap(),
+        (4096, 2048)
+    );
+
+    let tiny = compile_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="1e-40" height="1e-40"/>"#,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(preflight_compiled_svg_dimensions(&tiny, &opts).unwrap_err().as_str(), expected);
+    assert_eq!(render_compiled_svg_pixmap(&tiny, 0, &opts).unwrap_err().as_str(), expected);
+    assert_eq!(tiny.render(&RenderOptions::default()).unwrap_err().as_str(), expected);
+    assert_eq!(render_compiled_svg_cover_pixmap(&tiny, 8, &opts).unwrap_err().as_str(), expected);
+
+    let tiny_38_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1e-38" height="1e-38"/>"#;
+    assert_eq!(render_svg_rgba(tiny_38_svg, 100, &opts).unwrap_err().as_str(), expected);
+    let tiny_38 = compile_svg(tiny_38_svg, &opts).unwrap();
+    assert_eq!(
+        tiny_38
+            .render(&RenderOptions {
+                target_px: [100, 100],
+                ..RenderOptions::default()
+            })
+            .unwrap_err()
+            .as_str(),
+        expected
+    );
+    assert_eq!(
+        render_svg_cover(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1e38"/>"#,
+            10,
+            &opts,
+        )
+        .unwrap_err()
+        .as_str(),
+        expected
+    );
+}
+
+#[test]
+fn marker_orient_overflow_and_large_coordinate_bisect() {
+    let mut pb = PathBuilder::new();
+    pb.move_to(0.0, 0.0);
+    pb.line_to(1e20, 0.0);
+    pb.line_to(1e20, 1e20);
+    let path = pb.finish().unwrap();
+    let placements = path_marker_placements(&path);
+    assert_eq!(placements.len(), 3);
+    assert_eq!(placements[1].pos, MarkerPos::Mid);
+    assert!((placements[1].angle_rad - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
+
+    let placement = MarkerPlacement {
+        pos: MarkerPos::Mid,
+        point: Point::ZERO,
+        angle_rad: 0.0,
+    };
+    for raw in ["1e38turn", "1e38rad", "1e40deg", "1e40grad", "NaN", "inf", "-inf"] {
+        let mut budget = CompileBudget::root();
+        let xml = format!(r#"<marker orient="{raw}" markerWidth="4" markerHeight="4"/>"#);
+        let doc = XmlDoc::parse(&xml, &mut budget).unwrap();
+        let (tf, _, _) = marker_transform(&doc, doc.root, placement, 1.0, [10.0, 10.0], 12.0).unwrap();
+        assert_eq!(tf, Transform::IDENTITY, "orient={raw}");
+    }
+    let doc_grad = XmlDoc::parse(
+        r#"<marker orient="100grad" markerWidth="4" markerHeight="4"/>"#,
+        &mut CompileBudget::root(),
+    )
+    .unwrap();
+    let (tf_grad, _, _) = marker_transform(&doc_grad, doc_grad.root, placement, 1.0, [10.0, 10.0], 12.0).unwrap();
+    let (sin90, cos90) = std::f32::consts::FRAC_PI_2.sin_cos();
+    assert!((tf_grad.xx - cos90).abs() < 1e-5 && (tf_grad.xy - sin90).abs() < 1e-5);
+    assert!((tf_grad.yx + sin90).abs() < 1e-5 && (tf_grad.yy - cos90).abs() < 1e-5);
+    assert_eq!((tf_grad.x, tf_grad.y), (0.0, 0.0));
+    let mut budget = CompileBudget::root();
+    let doc = XmlDoc::parse(r#"<marker orient="auto" markerWidth="4" markerHeight="4"/>"#, &mut budget).unwrap();
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let bad_place = MarkerPlacement {
+            pos: MarkerPos::Start,
+            point: Point::ZERO,
+            angle_rad: bad,
+        };
+        let (tf, _, _) = marker_transform(&doc, doc.root, bad_place, 1.0, [10.0, 10.0], 12.0).unwrap();
+        assert_eq!(tf, Transform::IDENTITY);
+    }
+}
+
+#[test]
+fn display_p3_and_hue_guard_extreme_and_non_finite_inputs() {
+    assert_eq!(display_p3_to_srgb(1e200, 1e200, 0.0), (255, 255, 0));
+    assert_eq!(display_p3_to_srgb(f64::INFINITY, f64::INFINITY, 0.0), (255, 255, 0));
+    assert_eq!(display_p3_to_srgb(f64::NAN, 1.0, 0.0), (0, 255, 0));
+    assert_eq!(parse_color("hsl(1e308turn, 100%, 50%)", [0; 4]), None);
+    assert_eq!(parse_color("hsl(-1e308turn, 100%, 50%)", [0; 4]), None);
+    assert_eq!(parse_color("hsl(1e308rad, 100%, 50%)", [0; 4]), None);
 }

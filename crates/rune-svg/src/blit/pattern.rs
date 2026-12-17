@@ -71,9 +71,12 @@ impl PreparedPattern {
         let Some(inv_tf) = invert_tf(pat_dev_tf) else {
             return Ok(None);
         };
-        let charged_bytes = budget.charge_pixmap(pw, ph)?;
         let scale_x = pw as f32 / tw_u;
         let scale_y = ph as f32 / th_u;
+        if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
+            return Ok(None);
+        }
+        let charged_bytes = budget.charge_pixmap(pw, ph)?;
         let tile_root_tf = Transform::new(scale_x, 0.0, 0.0, scale_y, 0.0, 0.0);
 
         Ok(Some(Self {
@@ -111,8 +114,16 @@ impl PatternSampler {
     #[inline]
     pub(crate) fn sample(&self, px: u32, py: u32) -> [u8; 4] {
         let (ux, uy) = map_pt(self.inv_tf, px as f32 + 0.5, py as f32 + 0.5);
-        let rx = (ux - self.tile_x).rem_euclid(self.tile_w) * self.scale_x;
-        let ry = (uy - self.tile_y).rem_euclid(self.tile_h) * self.scale_y;
+        if !ux.is_finite() || !uy.is_finite() {
+            return [0, 0, 0, 0];
+        }
+        let rx = ((f64::from(ux) - f64::from(self.tile_x)).rem_euclid(f64::from(self.tile_w))
+            * f64::from(self.scale_x)) as f32;
+        let ry = ((f64::from(uy) - f64::from(self.tile_y)).rem_euclid(f64::from(self.tile_h))
+            * f64::from(self.scale_y)) as f32;
+        if !rx.is_finite() || !ry.is_finite() {
+            return [0, 0, 0, 0];
+        }
         let p = self.tile.sample_bilinear(rx, ry);
         scale_premul(p, self.opacity_u8)
     }
