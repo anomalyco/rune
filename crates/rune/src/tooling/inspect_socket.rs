@@ -67,7 +67,10 @@ pub(crate) const RUNE_BUILD_REV: &str = rune_preview::RUNE_BUILD_REV;
 /// build environment when `devtools` is disabled).
 #[cfg(not(feature = "devtools"))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) const RUNE_BUILD_REV: &str = option_env!("RUNE_BUILD_REV").unwrap_or("");
+pub(crate) const RUNE_BUILD_REV: &str = match option_env!("RUNE_BUILD_REV") {
+    Some(rev) => rev,
+    None => "",
+};
 /// Maximum byte length of a single newline-delimited JSON-RPC request line (1 MiB).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;

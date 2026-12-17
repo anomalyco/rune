@@ -59,6 +59,11 @@ fn rune_build_rev() {
 /// `rune::hot::RUNE_DYLIB_ABI_HASH` so host binaries and hot-reloaded `cdylib` modules verify
 /// exact toolchain and build-flag identity even when `RUNE_DYLIB_RUSTC_TAG` is unset.
 ///
+/// Because this build script runs for `rune-preview`, `OPT_LEVEL` and `DEBUG` reflect
+/// `rune-preview`'s profile settings (mirrored with `rune` in the workspace `Cargo.toml`).
+/// Downstream callers with custom per-package `opt-level` or `debug` overrides on `rune` should
+/// set `RUNE_DYLIB_RUSTC_TAG` or mirror the same override on `rune-preview`.
+///
 /// Skips spawning `rustc -Vv` when `feature = "hot"` is disabled (or on `wasm32`, where
 /// `hot::slot` is not compiled).
 fn rune_dylib_abi_fingerprint() {

@@ -311,6 +311,11 @@ debug = 0
 [profile.test.package.rune]
 opt-level = 0
 
+# Mirror `rune`'s `opt-level` so `rune-preview/build.rs` stamps the same `OPT_LEVEL` into
+# `RUNE_DYLIB_ABI_FINGERPRINT` as `rune` compiles with.
+[profile.test.package.rune-preview]
+opt-level = 0
+
 [profile.test.package.rune-el]
 opt-level = 0
 
@@ -347,6 +352,9 @@ debug = 0
 strip = "debuginfo"
 
 [profile.test-quick.package.rune]
+opt-level = 0
+
+[profile.test-quick.package.rune-preview]
 opt-level = 0
 
 [profile.test-quick.package.rune-el]
