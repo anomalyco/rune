@@ -767,3 +767,97 @@ fn cs() {
         assert!(parse_and_validate_with_caps(&src, all).is_err(), "{label}: must fail");
     }
 }
+#[test]
+fn atomic_signedness_validation_and_f16_length_distance_return_types() {
+    let ok_src = r#"
+enable f16;
+struct S { si: atomic<i32>, su: atomic<u32> }
+@group(0) @binding(0) var<storage, read_write> rw: S;
+@group(0) @binding(1) var<storage, read> ro_i: atomic<i32>;
+@group(0) @binding(2) var<storage, read> ro_u: atomic<u32>;
+var<workgroup> wg_i: atomic<i32>;
+var<workgroup> wg_u: atomic<u32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    let li: i32 = atomicLoad(&rw.si) + atomicLoad(&ro_i) + atomicLoad(&wg_i);
+    let lu: u32 = atomicLoad(&rw.su) + atomicLoad(&ro_u) + atomicLoad(&wg_u);
+    atomicStore(&rw.si, -2147483648);
+    atomicStore(&wg_i, 2147483647);
+    atomicStore(&rw.su, 0);
+    atomicStore(&wg_u, 4294967295);
+    let ri: i32 = atomicAdd(&rw.si, 1i) + atomicSub(&rw.si, 1i) + atomicMin(&rw.si, -5)
+        + atomicMax(&rw.si, 5) + atomicAnd(&rw.si, 3i) + atomicOr(&rw.si, 1i)
+        + atomicXor(&rw.si, 2i) + atomicExchange(&wg_i, li);
+    let ru: u32 = atomicAdd(&rw.su, 1u) + atomicSub(&rw.su, 1u) + atomicMin(&rw.su, 5)
+        + atomicMax(&rw.su, 9) + atomicAnd(&rw.su, 3u) + atomicOr(&rw.su, 1u)
+        + atomicXor(&rw.su, 2u) + atomicExchange(&wg_u, lu);
+    _ = ri;
+    _ = ru;
+
+    let one_f: f32 = 1.0;
+    let lh: f16 = length(vec2h(1.0h, 2.0h)) + 1.0h;
+    let dh: f16 = distance(vec2h(1.0h, 0.0h), vec2h(0.0h, 1.0h)) + lh;
+    let dha: f16 = distance(vec2h(1.0h, 0.0h), vec2(0.0, 1.0)) + dh;
+    let lf: f32 = one_f + length(vec2f(1.0, 2.0));
+    let df: f32 = one_f + distance(vec2(0, 0), vec2(3, 4));
+    let qf: f32 = quantizeToF16(1) + quantizeToF16(1.5) + quantizeToF16(vec2(1, 2)).x;
+    let sf: f32 = saturate(1) + saturate(one_f);
+    let sh: f16 = saturate(1.0h);
+    _ = f32(dha + sh) + lf + df + qf + sf;
+}
+"#;
+    parse_and_validate_with_caps(ok_src, WgslCapabilities::all())
+        .expect("valid signed/unsigned atomics and f16 length/distance must validate");
+
+    let bad_stmts = [
+        ("load i32 into u32", "let _x: u32 = atomicLoad(&rw.si);"),
+        ("load u32 into i32", "let _x: i32 = atomicLoad(&rw.su);"),
+        ("add i32 into u32", "let _x: u32 = atomicAdd(&rw.si, 1i);"),
+        ("add u32 into i32", "let _x: i32 = atomicAdd(&rw.su, 1u);"),
+        ("min i32 into u32", "let _x: u32 = atomicMin(&rw.si, 0i);"),
+        ("max u32 into i32", "let _x: i32 = atomicMax(&rw.su, 0u);"),
+        ("store i32 val to u32", "atomicStore(&rw.su, 1i);"),
+        ("store u32 val to i32", "atomicStore(&rw.si, 1u);"),
+        ("add mismatch", "_ = atomicAdd(&rw.si, 1u);"),
+        ("store u32 neg abs", "atomicStore(&rw.su, -1);"),
+        ("store u32 hi abs", "atomicStore(&rw.su, 4294967296);"),
+        ("store i32 hi abs", "atomicStore(&rw.si, 2147483648);"),
+        ("store i32 lo abs", "atomicStore(&rw.si, -2147483649);"),
+        ("add u32 neg abs", "_ = atomicAdd(&rw.su, -1);"),
+        ("store ro storage", "atomicStore(&ro_u, 1u);"),
+        ("add ro storage", "_ = atomicAdd(&ro_u, 1u);"),
+        ("load non-atomic", "_ = atomicLoad(&rw.plain);"),
+        ("load non-ptr", "_ = atomicLoad(rw.su);"),
+        ("load 0 args", "_ = atomicLoad();"),
+        ("load 2 args", "_ = atomicLoad(&rw.su, 1u);"),
+        ("store 1 arg", "atomicStore(&rw.su);"),
+        ("store into u32", "let _x: u32 = atomicStore(&rw.su, 1u);"),
+        ("add 1 arg", "_ = atomicAdd(&rw.su);"),
+        ("add 3 args", "_ = atomicAdd(&rw.su, 1u, 2u);"),
+        ("store private atomic", "atomicStore(&priv_u, 1u);"),
+        ("length f16 + f32", "let one: f32 = 1.0; _ = one + length(vec2h(1.0h, 2.0h));"),
+        ("distance f16 + f32", "let one: f32 = 1.0; _ = one + distance(vec2h(1.0h, 0.0h), vec2h(0.0h, 1.0h));"),
+        ("quantizeToF16 i32", "_ = quantizeToF16(1i);"),
+        ("quantizeToF16 u32", "_ = quantizeToF16(1u);"),
+        ("quantizeToF16 vec2i", "_ = quantizeToF16(vec2i(1, 2));"),
+        ("quantizeToF16 vec2u", "_ = quantizeToF16(vec2u(1u, 2u));"),
+        ("quantizeToF16 f16", "_ = quantizeToF16(1.0h);"),
+        ("quantizeToF16 0 args", "_ = quantizeToF16();"),
+        ("quantizeToF16 as i32", "let _x: i32 = quantizeToF16(1);"),
+        ("saturate i32", "_ = saturate(1i);"),
+    ];
+    for (label, stmt) in bad_stmts {
+        let src = format!(
+            "enable f16; struct S {{ si: atomic<i32>, su: atomic<u32>, plain: u32 }} \
+             @group(0) @binding(0) var<storage, read_write> rw: S; \
+             @group(0) @binding(1) var<storage, read> ro_u: atomic<u32>; \
+             var<private> priv_u: atomic<u32>; \
+             @compute @workgroup_size(1) fn cs_main() {{ {stmt} }}"
+        );
+        assert!(
+            parse_and_validate_with_caps(&src, WgslCapabilities::all()).is_err(),
+            "{label}: must fail validation"
+        );
+    }
+}

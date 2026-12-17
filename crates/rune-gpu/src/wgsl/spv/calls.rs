@@ -2,12 +2,19 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet};
+
 use super::fn_emit::{FnCtx, LocalSlot};
 use super::*;
 use crate::wgsl::{WgslError, WgslStage};
-use crate::wgsl::ast::{Expr, Literal, TemplateArg, UnOp};
+use crate::wgsl::ast::{Expr, FnDecl, Literal, TemplateArg, UnOp, collect_fn_calls};
 use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
+#[path = "ext_builtins.rs"]
+mod ext_builtins;
+#[cfg(test)]
+#[path = "ext_builtins_tests.rs"]
+mod ext_builtins_tests;
 #[path = "ops.rs"]
 mod ops;
 #[cfg(test)]
@@ -543,9 +550,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             | "dpdyCoarse" | "fwidthCoarse"
                 if args.len() == 1 =>
             {
-                if matches!(entry_stage(&self.cur_fn.attrs), Some(WgslStage::Vertex | WgslStage::Compute)) {
-                    return Err(WgslError::msg(format!("SPIR-V: {callee}() is only valid in fragment shaders")));
-                }
+                self.require_stage(callee, WgslStage::Fragment)?;
                 let a = self.emit_expr(&args[0], accepts_f32_hint(&args[0]).then_some(&f32_ty))?;
                 if self.is_logical_half_expr(&args[0], &a.ty) {
                     return Err(WgslError::msg(format!("SPIR-V: {callee}() does not support f16 operands")));
@@ -596,117 +601,61 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let tid = self.b.intern_type(self.b.spv_type_for(&res_ty, false)?)?;
                 Val { id: self.emit_ext(tid, inst, &[a.id]), ty: res_ty }
             }
-            "pack2x16snorm" | "pack2x16unorm" | "pack4x8snorm" | "pack4x8unorm"
-            | "pack2x16float"
-                if args.len() == 1 =>
-            {
-                let (lanes, inst) = match callee {
-                    "pack2x16snorm" => (2, GLSL_PACK_SNORM_2X16),
-                    "pack2x16unorm" => (2, GLSL_PACK_UNORM_2X16),
-                    "pack4x8snorm" => (4, GLSL_PACK_SNORM_4X8),
-                    "pack4x8unorm" => (4, GLSL_PACK_UNORM_4X8),
-                    _ => (2, GLSL_PACK_HALF_2X16),
-                };
-                let in_ty = Type::Vec(lanes, Scalar::F32);
-                let v = self.emit_expr(&args[0], Some(&in_ty))?;
-                if !matches!(v.ty, Type::Vec(m, _) if m == lanes) {
-                    return Err(WgslError::msg(format!(
-                        "SPIR-V: {callee}() expects vec{lanes}, got {:?}",
-                        v.ty
-                    )));
-                }
-                let v = self.coerce(v, &in_ty)?;
-                let u32_tid = self.b.intern_type(SpvType::U32)?;
-                Val { id: self.emit_ext(u32_tid, inst, &[v.id]), ty: Type::Scalar(Scalar::U32) }
-            }
-            "unpack2x16snorm" | "unpack2x16unorm" | "unpack4x8snorm" | "unpack4x8unorm"
-            | "unpack2x16float"
-                if args.len() == 1 =>
-            {
-                let (lanes, inst) = match callee {
-                    "unpack2x16snorm" => (2, GLSL_UNPACK_SNORM_2X16),
-                    "unpack2x16unorm" => (2, GLSL_UNPACK_UNORM_2X16),
-                    "unpack4x8snorm" => (4, GLSL_UNPACK_SNORM_4X8),
-                    "unpack4x8unorm" => (4, GLSL_UNPACK_UNORM_4X8),
-                    _ => (2, GLSL_UNPACK_HALF_2X16),
-                };
-                let u32_ty = Type::Scalar(Scalar::U32);
-                let v = self.emit_expr(&args[0], Some(&u32_ty))?;
-                if !matches!(v.ty, Type::Scalar(_)) {
-                    return Err(WgslError::msg(format!(
-                        "SPIR-V: {callee}() expects u32 scalar, got {:?}",
-                        v.ty
-                    )));
-                }
-                let v = self.coerce(v, &u32_ty)?;
-                let out_tid = self.b.intern_type(SpvType::Vec(lanes, Scalar::F32))?;
-                Val { id: self.emit_ext(out_tid, inst, &[v.id]), ty: Type::Vec(lanes, Scalar::F32) }
-            }
-            "min" | "max" if args.len() == 2 => {
-                let a = self.emit_expr(&args[0], None)?;
-                let hint = Type::Scalar(spv_scalar(scalar_of(&a.ty)));
-                let b = self.emit_expr(&args[1], Some(&hint))?;
-                let is_half = self.any_logical_half(&[(&args[0], &a.ty), (&args[1], &b.ty)]);
-                let s = common_numeric_scalar(&[&a.ty, &b.ty]);
-                let target_ty = wide_ty(&[&a.ty, &b.ty], s);
-                let (a, b) = (self.splat_or_coerce(a, &target_ty)?, self.splat_or_coerce(b, &target_ty)?);
-                let inst = match (callee, s) {
-                    ("min", Scalar::F32) => GLSL_F_MIN,
-                    ("min", Scalar::U32) => GLSL_U_MIN,
-                    ("min", _) => GLSL_S_MIN,
-                    ("max", Scalar::F32) => GLSL_F_MAX,
-                    ("max", Scalar::U32) => GLSL_U_MAX,
-                    _ => GLSL_S_MAX,
-                };
-                let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
-                Val { id: self.emit_ext(tid, inst, &[a.id, b.id]), ty: maybe_half_ty(target_ty, is_half) }
-            }
-            "pow" | "atan2" if args.len() == 2 => {
-                let a = self.emit_expr(&args[0], Some(&f32_ty))?;
-                let b_hint = wide_ty(&[&a.ty], Scalar::F32);
-                let b = self.emit_expr(&args[1], Some(&b_hint))?;
-                let is_half = self.any_logical_half(&[(&args[0], &a.ty), (&args[1], &b.ty)]);
-                let target = wide_ty(&[&a.ty, &b.ty], Scalar::F32);
-                let (a, b) = (self.splat_or_coerce(a, &target)?, self.splat_or_coerce(b, &target)?);
-                let inst = if callee == "atan2" { GLSL_ATAN2 } else { GLSL_POW };
-                let tid = self.b.intern_type(self.b.spv_type_for(&target, false)?)?;
-                Val { id: self.emit_ext(tid, inst, &[a.id, b.id]), ty: maybe_half_ty(target, is_half) }
-            }
-            "clamp" if args.len() == 3 => {
-                let a = self.emit_expr(&args[0], None)?;
-                let hint = Type::Scalar(spv_scalar(scalar_of(&a.ty)));
-                let b = self.emit_expr(&args[1], Some(&hint))?;
-                let c = self.emit_expr(&args[2], Some(&hint))?;
-                let is_half = self.any_logical_half(&[(&args[0], &a.ty), (&args[1], &b.ty), (&args[2], &c.ty)]);
-                let s = common_numeric_scalar(&[&a.ty, &b.ty, &c.ty]);
-                let target_ty = wide_ty(&[&a.ty, &b.ty, &c.ty], s);
-                let a = self.splat_or_coerce(a, &target_ty)?;
-                let b = self.splat_or_coerce(b, &target_ty)?;
-                let c = self.splat_or_coerce(c, &target_ty)?;
-                let inst = match s {
-                    Scalar::F32 => GLSL_F_CLAMP,
-                    Scalar::U32 => GLSL_U_CLAMP,
-                    _ => GLSL_S_CLAMP,
-                };
-                let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
-                Val { id: self.emit_ext(tid, inst, &[a.id, b.id, c.id]), ty: maybe_half_ty(target_ty, is_half) }
-            }
-            "mix" | "smoothstep" if args.len() == 3 => {
-                let a = self.emit_expr(&args[0], Some(&f32_ty))?;
-                let b = self.emit_expr(&args[1], Some(&f32_ty))?;
-                let c = self.emit_expr(&args[2], Some(&f32_ty))?;
-                let is_half = self.any_logical_half(&[(&args[0], &a.ty), (&args[1], &b.ty), (&args[2], &c.ty)]);
-                let target_ty = wide_ty(&[&a.ty, &b.ty, &c.ty], Scalar::F32);
-                let a = self.splat_or_coerce(a, &target_ty)?;
-                let b = self.splat_or_coerce(b, &target_ty)?;
-                let c = self.splat_or_coerce(c, &target_ty)?;
-                let inst = if callee == "mix" { GLSL_F_MIX } else { GLSL_SMOOTH_STEP };
-                let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
-                Val { id: self.emit_ext(tid, inst, &[a.id, b.id, c.id]), ty: maybe_half_ty(target_ty, is_half) }
-            }
-            _ => return Ok(None),
+            _ => return self.emit_ext_builtin_call(callee, args),
         };
         Ok(Some(val))
+    }
+
+    /// Enforces that `callee` is emitted only for `required`, rejecting both incompatible entry
+    /// points and helpers statically reachable from any incompatible entry point (mirroring
+    /// `check::io::validate_entry_point_derivatives`).
+    pub(super) fn require_stage(&self, callee: &str, required: WgslStage) -> Result<(), WgslError> {
+        let req = stage_label(required);
+        if let Some(stage) = entry_stage(&self.cur_fn.attrs) {
+            return if stage == required {
+                Ok(())
+            } else {
+                Err(WgslError::msg(format!("SPIR-V: {callee}() is only valid in {req} shaders")))
+            };
+        }
+        let target = self.cur_fn.name.as_str();
+        let funcs = &self.b.module.ast.functions;
+        let helpers: HashMap<&str, &FnDecl> = funcs
+            .iter()
+            .filter(|f| entry_stage(&f.attrs).is_none())
+            .map(|f| (f.name.as_str(), f))
+            .collect();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&FnDecl> = Vec::new();
+        let mut calls: Vec<&str> = Vec::new();
+        for ep in funcs {
+            let Some(stage) = entry_stage(&ep.attrs) else { continue };
+            if stage == required {
+                continue;
+            }
+            visited.clear();
+            stack.clear();
+            stack.push(ep);
+            while let Some(cur) = stack.pop() {
+                calls.clear();
+                collect_fn_calls(&cur.body, &mut calls);
+                for &name in &calls {
+                    if name == target {
+                        let caller = stage_label(stage);
+                        return Err(WgslError::msg(format!(
+                            "SPIR-V: {callee}() in helper '{target}' is only valid in {req} shaders (called from @{caller} entry point '{}')",
+                            ep.name
+                        )));
+                    }
+                    if let Some(&dep) = helpers.get(name)
+                        && visited.insert(name)
+                    {
+                        stack.push(dep);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn emit_handle_ptr(&self, expr: &Expr) -> Result<u32, WgslError> {
@@ -721,6 +670,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Err(WgslError::msg(
             "SPIR-V: texture/sampler argument must be a resource variable or parameter",
         ))
+    }
+}
+
+fn stage_label(stage: WgslStage) -> &'static str {
+    match stage {
+        WgslStage::Vertex => "vertex",
+        WgslStage::Fragment => "fragment",
+        WgslStage::Compute => "compute",
     }
 }
 

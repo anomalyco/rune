@@ -5,7 +5,7 @@
 use super::matrix::{check_matrix_binary, contains_runtime_sized_array, validate_mat_ctor_args};
 use super::{CheckCtx, ConstValue, Scalar, StructLayout, Type, parse_mat_alias, parse_mat_dims};
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::{AccessMode, AddressSpace, BinOp, Expr, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
+use crate::wgsl::ast::{AddressSpace, BinOp, Expr, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
 use crate::wgsl::lexer::Span;
 
 fn scalar_of_ty(ty: &Type) -> Scalar {
@@ -123,7 +123,7 @@ fn resolve_scalar_pair(
     None
 }
 
-fn eval_abstract_i64(expr: &Expr, consts: &dyn Fn(&str) -> Option<ConstValue>) -> Option<i64> {
+pub(super) fn eval_abstract_i64(expr: &Expr, consts: &dyn Fn(&str) -> Option<ConstValue>) -> Option<i64> {
     match expr {
         Expr::Lit(Literal::Int(v, None)) => Some(*v),
         Expr::Ident(name) => match consts(name)? { ConstValue::AbstractInt(v) => Some(v), _ => None },
@@ -490,8 +490,22 @@ pub(super) fn resolve_std_builtin_return(
                 ));
             }
         },
-        "distance" if arg_tys.len() == 2 => Type::Scalar(Scalar::F32),
-        "length" if arg_tys.len() == 1 => Type::Scalar(Scalar::F32),
+        "distance" | "length"
+            if args.len() == arg_tys.len()
+                && ((callee == "length" && arg_tys.len() == 1)
+                    || (callee == "distance" && arg_tys.len() == 2)) =>
+        {
+            let (mut has_f16, mut has_other) = (false, false);
+            for (arg, ty) in args.iter().zip(arg_tys) {
+                if !operand_abstractness(ty, arg, consts).1 {
+                    match ty {
+                        Type::Scalar(Scalar::F16) | Type::Vec(_, Scalar::F16) => has_f16 = true,
+                        _ => has_other = true,
+                    }
+                }
+            }
+            Type::Scalar(if has_f16 && !has_other { Scalar::F16 } else { Scalar::F32 })
+        }
         "determinant" if arg_tys.len() == 1 => match first_ty() {
             Type::Mat(c, r, s) if c == r => Type::Scalar(s),
             other => return Err(WgslError::at(span, format!("determinant() requires a square matrix, got {other:?}"))),
@@ -507,9 +521,9 @@ pub(super) fn resolve_std_builtin_return(
         },
         "abs" | "acos" | "acosh" | "asin" | "asinh" | "atanh" | "ceil" | "cos" | "cosh"
         | "degrees" | "exp" | "exp2" | "floor" | "fract" | "inverseSqrt" | "log" | "log2"
-        | "normalize" | "radians" | "round" | "saturate" | "sin" | "sqrt" | "tan" | "tanh"
+        | "normalize" | "radians" | "round" | "sin" | "sqrt" | "tan" | "tanh"
         | "trunc" | "countLeadingZeros" | "countOneBits" | "countTrailingZeros"
-        | "firstLeadingBit" | "firstTrailingBit" | "reverseBits" | "quantizeToF16"
+        | "firstLeadingBit" | "firstTrailingBit" | "reverseBits"
             if arg_tys.len() == 1 => first_ty(),
         "atan2" if arg_tys.len() == 2 => match (&arg_tys[0], &arg_tys[1]) {
             (Type::Vec(n, s), _) | (_, Type::Vec(n, s)) => Type::Vec(*n, if *s == Scalar::F16 { Scalar::F16 } else { Scalar::F32 }),
@@ -526,79 +540,14 @@ pub(super) fn resolve_std_builtin_return(
             Type::Scalar(Scalar::U32)
         }
         "pack2x16float" | "pack2x16snorm" | "pack2x16unorm" | "pack4x8snorm" | "pack4x8unorm"
-        | "textureNumLevels" | "textureNumLayers" | "textureNumSamples" | "atomicLoad"
-        | "atomicAdd" | "atomicSub" | "atomicMax" | "atomicMin" | "atomicAnd" | "atomicOr"
-        | "atomicXor" | "atomicExchange" => Type::Scalar(Scalar::U32),
-        "atomicCompareExchangeWeak" => {
-            if args.len() != 3 || arg_tys.len() != 3 {
-                return Err(WgslError::at(
-                    span,
-                    format!("atomicCompareExchangeWeak() expects 3 arguments, got {}", arg_tys.len()),
-                ));
-            }
-            let bad_ptr = || {
-                WgslError::at(
-                    span,
-                    format!(
-                        "atomicCompareExchangeWeak() requires a writable pointer to atomic<i32> or atomic<u32>, got {:?}",
-                        arg_tys[0]
-                    ),
-                )
-            };
-            let Type::Ptr {
-                space: AddressSpace::Workgroup | AddressSpace::Storage,
-                inner,
-                access: AccessMode::ReadWrite,
-            } = &arg_tys[0]
-            else {
-                return Err(bad_ptr());
-            };
-            let Type::Atomic(scalar @ (Scalar::I32 | Scalar::U32)) = inner.as_ref() else {
-                return Err(bad_ptr());
-            };
-            let expected = Type::Scalar(*scalar);
-            for (label, (expr, got)) in
-                [("compare", (&args[1], &arg_tys[1])), ("value", (&args[2], &arg_tys[2]))]
-            {
-                if !types_compatible_with_expr_in(&expected, got, expr, consts) {
-                    return Err(WgslError::at(
-                        span,
-                        format!(
-                            "atomicCompareExchangeWeak() {label} argument type mismatch: expected {expected:?}, got {got:?}"
-                        ),
-                    ));
-                }
-                if is_abstract_int_expr_in(consts, expr)
-                    && eval_abstract_i64(expr, consts).is_none_or(|v| match *scalar {
-                        Scalar::I32 => i32::try_from(v).is_err(),
-                        Scalar::U32 => u32::try_from(v).is_err(),
-                        _ => true,
-                    })
-                {
-                    return Err(WgslError::at(
-                        span,
-                        format!(
-                            "atomicCompareExchangeWeak() {label} argument out of {scalar:?} range"
-                        ),
-                    ));
-                }
-            }
-            Type::Struct(
-                if *scalar == Scalar::I32 {
-                    "__atomic_compare_exchange_result<i32>"
-                } else {
-                    "__atomic_compare_exchange_result<u32>"
-                }
-                .to_owned(),
-            )
-        }
+        | "textureNumLevels" | "textureNumLayers" | "textureNumSamples" => Type::Scalar(Scalar::U32),
         "unpack2x16float" | "unpack2x16snorm" | "unpack2x16unorm" => Type::Vec(2, Scalar::F32),
         "unpack4x8snorm" | "unpack4x8unorm" => Type::Vec(4, Scalar::F32),
         "textureDimensions" if matches!(arg_tys.len(), 1 | 2) => match arg_tys.first() {
             Some(Type::Texture3d(_)) => Type::Vec(3, Scalar::U32),
             _ => Type::Vec(2, Scalar::U32),
         },
-        "textureStore" | "workgroupBarrier" | "storageBarrier" | "textureBarrier" | "atomicStore" => Type::Void,
+        "textureStore" | "workgroupBarrier" | "storageBarrier" | "textureBarrier" => Type::Void,
         _ => return Ok(None),
     };
     Ok(Some(ty))

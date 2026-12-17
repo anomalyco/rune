@@ -20,9 +20,18 @@ use crate::wgsl::ast::{AccessMode, BinOp, Expr, Literal, TypeExpr, UnOp};
 use crate::wgsl::check::{ConstValue, Scalar, Type, ValidatedModule};
 
 pub(super) const MAX_CONST_DEPTH: usize = 64;
+#[path = "tex_compare.rs"]
+mod tex_compare;
+pub(crate) use self::tex_compare::storage_format_info;
+#[cfg(test)]
+pub(super) use self::tex_compare::{
+    IMG_OP_BIAS, IMG_OP_GRAD, OP_IMAGE_DREF_GATHER, OP_IMAGE_QUERY_LEVELS,
+    OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+};
+
 pub(super) const OP_IMAGE_GATHER: u16 = 96;
-const IMG_OP_LOD: u32 = 0x02;
-const IMG_OP_CONST_OFFSET: u32 = 0x08;
+pub(super) const IMG_OP_LOD: u32 = 0x02;
+pub(super) const IMG_OP_CONST_OFFSET: u32 = 0x08;
 const IMG_OP_SAMPLE: u32 = 0x40;
 
 #[derive(Clone, Copy)]
@@ -67,64 +76,6 @@ pub(crate) fn spv_sampled_scalar(s: Scalar) -> Scalar {
     }
 }
 
-/// Maps a WGSL storage texture texel format to `(sampled_scalar, spv_image_format, is_extended)`.
-///
-/// Covers all 13 core SPIR-V `Shader` formats, all extended `StorageImageExtendedFormats`
-/// formats (`OpCapability 49`), and `bgra8unorm` (`Unknown = 0`, requiring formatless
-/// read/write capabilities based on access mode).
-pub(crate) fn storage_format_info(format: &str) -> Result<(Scalar, u32, bool), WgslError> {
-    let info = match format {
-        // 13 core Shader formats
-        "rgba32float" => (Scalar::F32, 1, false),
-        "rgba16float" => (Scalar::F32, 2, false),
-        "r32float" => (Scalar::F32, 3, false),
-        "rgba8unorm" => (Scalar::F32, 4, false),
-        "rgba8snorm" => (Scalar::F32, 5, false),
-        "rgba32sint" => (Scalar::I32, 21, false),
-        "rgba16sint" => (Scalar::I32, 22, false),
-        "rgba8sint" => (Scalar::I32, 23, false),
-        "r32sint" => (Scalar::I32, 24, false),
-        "rgba32uint" => (Scalar::U32, 30, false),
-        "rgba16uint" => (Scalar::U32, 31, false),
-        "rgba8uint" => (Scalar::U32, 32, false),
-        "r32uint" => (Scalar::U32, 33, false),
-        // Extended formats requiring StorageImageExtendedFormats (49)
-        "rg32float" => (Scalar::F32, 6, true),
-        "rg16float" => (Scalar::F32, 7, true),
-        "rg11b10ufloat" => (Scalar::F32, 8, true),
-        "r16float" => (Scalar::F32, 9, true),
-        "rgba16unorm" => (Scalar::F32, 10, true),
-        "rgb10a2unorm" => (Scalar::F32, 11, true),
-        "rg16unorm" => (Scalar::F32, 12, true),
-        "rg8unorm" => (Scalar::F32, 13, true),
-        "r16unorm" => (Scalar::F32, 14, true),
-        "r8unorm" => (Scalar::F32, 15, true),
-        "rgba16snorm" => (Scalar::F32, 16, true),
-        "rg16snorm" => (Scalar::F32, 17, true),
-        "rg8snorm" => (Scalar::F32, 18, true),
-        "r16snorm" => (Scalar::F32, 19, true),
-        "r8snorm" => (Scalar::F32, 20, true),
-        "rg32sint" => (Scalar::I32, 25, true),
-        "rg16sint" => (Scalar::I32, 26, true),
-        "rg8sint" => (Scalar::I32, 27, true),
-        "r16sint" => (Scalar::I32, 28, true),
-        "r8sint" => (Scalar::I32, 29, true),
-        "rgb10a2uint" => (Scalar::U32, 34, true),
-        "rg32uint" => (Scalar::U32, 35, true),
-        "rg16uint" => (Scalar::U32, 36, true),
-        "rg8uint" => (Scalar::U32, 37, true),
-        "r16uint" => (Scalar::U32, 38, true),
-        "r8uint" => (Scalar::U32, 39, true),
-        // No dedicated SPIR-V ImageFormat enum for bgra8unorm; emit Unknown (0).
-        "bgra8unorm" => (Scalar::F32, 0, false),
-        other => {
-            return Err(WgslError::msg(format!(
-                "SPIR-V: unsupported storage texture format '{other}'"
-            )));
-        }
-    };
-    Ok(info)
-}
 
 const fn is_extended_storage_format(fmt: u32) -> bool {
     matches!(fmt, 6..=20 | 25..=29 | 34..=39)
@@ -786,7 +737,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[u32_ty, id, size3, 2]);
                 Ok(Some(Val { id, ty: Type::Scalar(Scalar::U32) }))
             }
-            _ => Ok(None),
+            _ => self.emit_texture_ext_call(callee, args),
         }
     }
 }
