@@ -433,8 +433,14 @@ mod active {
                 }
             }
             if let Some(scroll) = command.get("scroll") {
+                let as_f32 = |v: &Value| match v {
+                    Value::Int(i) => Some(*i as f32),
+                    Value::Uint(u) => Some(*u as f32),
+                    Value::Float(f) if f.is_finite() => Some(*f as f32),
+                    _ => None,
+                };
                 let parsed = scroll.as_array().and_then(|arr| match arr {
-                    [x, y, dy] => Some([x.as_f64()? as f32, y.as_f64()? as f32, dy.as_f64()? as f32]),
+                    [x, y, dy] => Some([as_f32(x)?, as_f32(y)?, as_f32(dy)?]),
                     _ => None,
                 });
                 match parsed {
