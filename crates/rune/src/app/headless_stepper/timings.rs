@@ -401,7 +401,7 @@ fn write_json_str(buf: &mut Vec<u8>, s: &str) {
 }
 
 #[inline]
-pub(super) fn sanitize_ms(ms: f64) -> f64 {
+pub(crate) fn sanitize_ms(ms: f64) -> f64 {
     if ms.is_finite() && ms >= 0.0 { ms } else { 0.0 }
 }
 
@@ -459,23 +459,23 @@ impl StageSpan {
 /// frame without double-counting nested scopes.
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[derive(Default)]
-pub(super) struct StageAccumulator {
+pub(crate) struct StageAccumulator {
     layout: StageSpan,
     paint: StageSpan,
 }
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 impl StageAccumulator {
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.layout.reset();
         self.paint.reset();
     }
 
-    pub(super) fn observe(&mut self, event: &FrameStageEvent) {
+    pub(crate) fn observe(&mut self, event: &FrameStageEvent) {
         self.record(event.stage(), event.boundary(), event.at());
     }
 
-    pub(super) fn record(&mut self, stage: FrameStage, boundary: StageBoundary, at: Instant) {
+    pub(crate) fn record(&mut self, stage: FrameStage, boundary: StageBoundary, at: Instant) {
         match stage {
             FrameStage::Layout => self.layout.record(boundary, at),
             FrameStage::Paint => self.paint.record(boundary, at),
@@ -484,12 +484,12 @@ impl StageAccumulator {
     }
 
     #[inline]
-    pub(super) fn layout_ms(&self) -> f64 {
+    pub(crate) fn layout_ms(&self) -> f64 {
         self.layout.total_ms
     }
 
     #[inline]
-    pub(super) fn paint_ms(&self) -> f64 {
+    pub(crate) fn paint_ms(&self) -> f64 {
         self.paint.total_ms
     }
 }
@@ -497,7 +497,7 @@ impl StageAccumulator {
 /// Single-frame GPU timestamp query helper backed by `wgpu::Features::TIMESTAMP_QUERY` (and
 /// `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS` when bracketing custom compositors).
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test)))]
-pub(super) struct GpuTimer {
+pub(crate) struct GpuTimer {
     queries: rune_gpu::QuerySet,
     resolve: rune_gpu::Buffer,
     read: rune_gpu::Buffer,
@@ -509,7 +509,7 @@ pub(super) struct GpuTimer {
 impl GpuTimer {
     /// Allocates a 2-slot timestamp query set and staging buffer when `gpu` supports
     /// [`wgpu::Features::TIMESTAMP_QUERY`]; returns `None` otherwise.
-    pub(super) fn new(gpu: &crate::render::Gpu) -> Option<Self> {
+    pub(crate) fn new(gpu: &crate::render::Gpu) -> Option<Self> {
         let features = gpu.device.features();
         if !features.contains(rune_gpu::Features::TIMESTAMP_QUERY) {
             return None;
@@ -532,12 +532,12 @@ impl GpuTimer {
     }
 
     #[cfg(test)]
-    pub(super) fn read_buffer(&self) -> &rune_gpu::Buffer {
+    pub(crate) fn read_buffer(&self) -> &rune_gpu::Buffer {
         &self.read
     }
 
     /// Returns render-pass timestamp writes targeting slots `0` (begin) and `1` (end).
-    pub(super) fn pass_writes(&self) -> rune_gpu::RenderPassTimestampWrites<'_> {
+    pub(crate) fn pass_writes(&self) -> rune_gpu::RenderPassTimestampWrites<'_> {
         rune_gpu::RenderPassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(0),
@@ -547,7 +547,7 @@ impl GpuTimer {
 
     /// Encodes the start timestamp (slot `0`) directly on `encoder` when the device supports
     /// `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS`. Returns `true` if written.
-    pub(super) fn write_begin(&self, encoder: &mut rune_gpu::CommandEncoder) -> bool {
+    pub(crate) fn write_begin(&self, encoder: &mut rune_gpu::CommandEncoder) -> bool {
         if !self.inside_encoders {
             return false;
         }
@@ -557,13 +557,13 @@ impl GpuTimer {
 
     /// Encodes the end timestamp (slot `1`) directly on `encoder`. Must only be called after
     /// [`Self::write_begin`] returned `true`.
-    pub(super) fn write_end(&self, encoder: &mut rune_gpu::CommandEncoder) {
+    pub(crate) fn write_end(&self, encoder: &mut rune_gpu::CommandEncoder) {
         debug_assert!(self.inside_encoders);
         encoder.write_timestamp(&self.queries, 1);
     }
 
     /// Resolves query slots `0..2` and copies the 16-byte result into the mappable staging buffer.
-    pub(super) fn resolve_into(&self, encoder: &mut rune_gpu::CommandEncoder) {
+    pub(crate) fn resolve_into(&self, encoder: &mut rune_gpu::CommandEncoder) {
         encoder.resolve_query_set(&self.queries, 0..2, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 16);
     }
@@ -573,7 +573,7 @@ impl GpuTimer {
     ///
     /// Only unmaps the staging buffer when the mapping callback reported `Ok(())`, and replaces
     /// the staging buffer after any poll or mapping failure so subsequent frames stay clean.
-    pub(super) fn read_ms(&mut self, device: &rune_gpu::Device) -> Option<f64> {
+    pub(crate) fn read_ms(&mut self, device: &rune_gpu::Device) -> Option<f64> {
         let map_status = std::sync::Arc::new(std::sync::Mutex::new(None));
         let map_slot = std::sync::Arc::clone(&map_status);
         let slice = self.read.slice(..);
@@ -615,7 +615,7 @@ fn create_timestamp_read_buffer(device: &rune_gpu::Device) -> rune_gpu::Buffer {
 /// Classifies a timestamp staging-buffer poll + `map_async` outcome into
 /// `(should_read, is_mapped, needs_reset)`.
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test)))]
-pub(super) fn classify_timestamp_map(
+pub(crate) fn classify_timestamp_map(
     poll_ok: bool,
     map_result: Option<Result<(), rune_gpu::BufferAsyncError>>,
 ) -> (bool, bool, bool) {
@@ -628,7 +628,7 @@ pub(super) fn classify_timestamp_map(
 /// Converts a `[begin, end]` GPU timestamp tick pair into milliseconds, returning `None` when
 /// ticks are reversed, zeroed, sentinel (`u64::MAX`), or the timestamp period is invalid.
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test)))]
-pub(super) fn decode_timestamp_ms(begin: u64, end: u64, period_ns: f32) -> Option<f64> {
+pub(crate) fn decode_timestamp_ms(begin: u64, end: u64, period_ns: f32) -> Option<f64> {
     if end >= begin
         && (begin != 0 || end != 0)
         && begin != u64::MAX
@@ -641,10 +641,3 @@ pub(super) fn decode_timestamp_ms(begin: u64, end: u64, period_ns: f32) -> Optio
         None
     }
 }
-
-// Keeps lean-build `crate::tooling::headless::*`, `HeadlessWake`, and `crate::desktop` stub
-// items marked used without touching out-of-fence `lib.rs`, `tooling.rs`, or
-// `tooling/headless.rs`.
-#[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
-const _: (crate::tooling::HeadlessWake, Option<&'static dyn crate::desktop::Member>) =
-    (crate::tooling::HeadlessWake, None);

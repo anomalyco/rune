@@ -178,7 +178,7 @@ use {crate::edit::{Key, Mods}, crate::render::write_png, crate::runtime::Runtime
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] #[path = "tooling/eased_input.rs"] mod eased_input;
 #[cfg(any(feature = "tooling", feature = "devtools", test))] pub(crate) use eased_input::step_resize;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] #[path = "tooling/events.rs"] mod events;
-#[path = "tooling/flags.rs"] mod flags;
+use crate::app::flags;
 #[path = "tooling/headless.rs"] mod headless;
 #[cfg(any(feature = "tooling", feature = "devtools", test))] #[path = "tooling/loop_check.rs"] mod loop_check;
 #[cfg(any(feature = "tooling", feature = "devtools", test))] #[path = "tooling/html.rs"] pub(crate) mod html;
@@ -319,6 +319,12 @@ pub(crate) fn ensure_registered() {
         connect_hot_session,
         #[cfg(any(feature = "devtools", test))]
         playground_offered_by_env: crate::playground::offered_by_env,
+        #[cfg(any(feature = "tooling", feature = "devtools", test))]
+        make_hdr_encoder: headless::make_hdr_encoder,
+        #[cfg(any(feature = "tooling", feature = "devtools", test))]
+        decode_readback_to_srgb_rgba8: record::decode_readback_to_srgb_rgba8,
+        #[cfg(any(feature = "tooling", feature = "devtools", test))]
+        encode_linear_rgb_to_u16: record::encode_linear_rgb_to_u16,
     });
 }
 

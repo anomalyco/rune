@@ -5,7 +5,7 @@ use std::io::Write;
 use crate::render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR};
 
 use super::SETTLE_PASSES;
-use super::shutter::Shutter;
+use crate::app::args::Shutter;
 
 /// Uncompressed raw sRGB RGBA8 pixel buffer read back directly from an offscreen GPU target
 /// without PNG or JPEG compression overhead.
@@ -200,7 +200,7 @@ pub struct HeadlessStepperConfig {
     /// encoder-level timestamps and require both `wgpu::Features::TIMESTAMP_QUERY` and
     /// `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS` (requested automatically by
     /// [`HeadlessStepper::new`](super::HeadlessStepper::new) when supported by the adapter;
-    /// otherwise [`PassTimings::gpu_ms`](super::PassTimings::gpu_ms) degrades cleanly to `None`).
+    /// otherwise [`PassTimings::gpu_ms`](super::timings::PassTimings::gpu_ms) degrades cleanly to `None`).
     pub gpu_timestamps: bool,
     /// Optional temporal supersampling (motion blur) shutter settings (`1..=64` subframes per
     /// captured frame, angle in `(0.0, 360.0]` degrees). `None` or `samples == 1` disables
@@ -332,7 +332,7 @@ fn not_finite_positive_err(field: &str, got: &dyn std::fmt::Display) -> String {
 
 /// Decodes raw offscreen readback bytes from `format` into linear-light `f32` RGBA channels.
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-pub(super) fn decode_raw_to_linear_f32(raw: &[u8], format: rune_gpu::TextureFormat) -> Vec<f32> {
+pub(crate) fn decode_raw_to_linear_f32(raw: &[u8], format: rune_gpu::TextureFormat) -> Vec<f32> {
     match format {
         rune_gpu::TextureFormat::Rgba16Float => {
             let mut out = Vec::with_capacity((raw.len() / 8) * 4);

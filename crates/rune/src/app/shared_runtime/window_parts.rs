@@ -40,8 +40,8 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     }
     core.set_live_waker(p.waker.clone());
     #[cfg(feature = "hot")]
-    if crate::hot::enabled() {
-        core.frame.set_hot(crate::hot::Session::connect(p.waker));
+    if super::super::tooling_hooks::hot_enabled() {
+        super::super::tooling_hooks::connect_hot_session(&mut core, p.waker);
     }
     #[cfg(not(feature = "hot"))]
     let _ = p.waker;

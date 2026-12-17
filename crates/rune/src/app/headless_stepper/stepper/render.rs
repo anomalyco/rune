@@ -8,17 +8,17 @@ use crate::frame::stage::{FrameStage, StageGuard};
 use crate::render::surface_alpha::AlphaSurface;
 use crate::render::{Gpu, Offscreen, Renderer};
 use crate::runtime::RuntimeCore;
-use crate::tooling::FrameSink;
-use crate::tooling::headless::gpu_sink::{AcquiredGpuFrame, GpuSinkDriver};
+use crate::app::FrameSink;
+use crate::app::headless_stepper::gpu_sink::{AcquiredGpuFrame, GpuSinkDriver};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::tooling::headless::rgba::HeadlessStepperConfig;
+use crate::app::headless_stepper::rgba::HeadlessStepperConfig;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::tooling::headless::timings::GpuTimer;
-use crate::tooling::headless::timings::{
+use crate::app::headless_stepper::timings::GpuTimer;
+use crate::app::headless_stepper::timings::{
     PassTimings, RenderPassTiming, StageAccumulator, sanitize_ms,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::tooling::record::decode_readback_to_srgb_rgba8;
+use crate::app::tooling_hooks::decode_readback_to_srgb_rgba8;
 
 use super::core::make_target_core;
 use super::resolve_stepper_capture_plan;
@@ -60,7 +60,7 @@ pub(super) fn sync_blend_mode_core(
     gpu_sink: &mut Option<GpuSinkDriver>,
     has_frame_sink: bool,
     sink_failed: &mut bool,
-    pixel_format: crate::tooling::headless::rgba::HeadlessPixelFormat,
+    pixel_format: crate::app::headless_stepper::rgba::HeadlessPixelFormat,
     shutter_active: bool,
     wp: u32,
     hp: u32,
@@ -124,7 +124,7 @@ pub(super) fn acquire_gpu_sink_frame_core(
     has_pending_captures: bool,
     rt_srgb_blend: bool,
     renderer_srgb_blend: bool,
-    pixel_format: crate::tooling::headless::rgba::HeadlessPixelFormat,
+    pixel_format: crate::app::headless_stepper::rgba::HeadlessPixelFormat,
     scale: f32,
     (wp, hp): (u32, u32),
     sink_index: usize,
@@ -138,14 +138,14 @@ pub(super) fn acquire_gpu_sink_frame_core(
     }
     let encode = gpu_sink
         .as_ref()
-        .map_or(crate::tooling::CaptureEncode::Native, GpuSinkDriver::encode);
+        .map_or(crate::app::CaptureEncode::Native, GpuSinkDriver::encode);
     let hdr_encode = encode.is_hdr();
     let plan = resolve_stepper_capture_plan(gpu_sink.as_ref(), pixel_format, Some(rt_srgb_blend));
     let mut required_usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT;
     if !hdr_encode && (want_cpu_sink || has_pending_captures) {
         required_usage |= rune_gpu::TextureUsages::COPY_SRC;
     }
-    let request = crate::tooling::GpuFrameRequest {
+    let request = crate::app::GpuFrameRequest {
         width: wp,
         height: hp,
         scale,
@@ -406,7 +406,7 @@ pub(super) fn submit_and_deliver_core(
                 alpha.is_none(),
             );
             *cached_raw_readback = Some(raw);
-            let captured = crate::tooling::CapturedFrame {
+            let captured = crate::app::CapturedFrame {
                 width: args.wp,
                 height: args.hp,
                 scale: args.scale,
@@ -548,7 +548,7 @@ pub(super) fn deliver_shuttered_sinks_core(
     target_format: rune_gpu::TextureFormat,
     (wp, hp): (u32, u32),
     config: &HeadlessStepperConfig,
-    shutter_accum: &crate::tooling::headless::shutter::ShutterAccumulator,
+    shutter_accum: &crate::app::headless_stepper::shutter::ShutterAccumulator,
     frame_sink: &mut Option<Box<dyn FrameSink>>,
     frame_sink_used: &mut bool,
     gpu_sink: &mut Option<GpuSinkDriver>,
@@ -562,7 +562,7 @@ pub(super) fn deliver_shuttered_sinks_core(
     }
     let sink_index = *sink_frame_index;
     if frame_sink.is_some() {
-        let captured = crate::tooling::CapturedFrame {
+        let captured = crate::app::CapturedFrame {
             width: wp,
             height: hp,
             scale: config.scale,
@@ -581,7 +581,7 @@ pub(super) fn deliver_shuttered_sinks_core(
     if gpu_sink.is_some() {
         let encode = gpu_sink
             .as_ref()
-            .map_or(crate::tooling::CaptureEncode::Native, GpuSinkDriver::encode);
+            .map_or(crate::app::CaptureEncode::Native, GpuSinkDriver::encode);
         let hdr_encode = encode.is_hdr();
         let plan = resolve_stepper_capture_plan(
             gpu_sink.as_ref(),
@@ -594,7 +594,7 @@ pub(super) fn deliver_shuttered_sinks_core(
         } else {
             rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST
         };
-        let request = crate::tooling::GpuFrameRequest {
+        let request = crate::app::GpuFrameRequest {
             width: wp,
             height: hp,
             scale: config.scale,

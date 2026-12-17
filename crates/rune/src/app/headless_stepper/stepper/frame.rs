@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::frame::stage::{FrameStage, FrameStageScope, StageGuard};
-use crate::tooling::headless::timings::{PassTimings, sanitize_ms};
+use crate::app::headless_stepper::timings::{PassTimings, sanitize_ms};
 
 use super::HeadlessStepper;
 use super::render::{
@@ -83,7 +83,7 @@ impl<S: 'static> HeadlessStepper<S> {
     }
 
     #[inline]
-    pub(in crate::tooling::headless) fn ensure_sinks_healthy(&self) -> Result<(), String> {
+    pub(super) fn ensure_sinks_healthy(&self) -> Result<(), String> {
         ensure_sinks_healthy_core(self.inner.sink_failed)
     }
 
@@ -96,7 +96,7 @@ impl<S: 'static> HeadlessStepper<S> {
         fail_pending_captures_core(core, &mut driver, batch, reason);
     }
 
-    pub(in crate::tooling::headless) fn step_intermediate(
+    pub(super) fn step_intermediate(
         &mut self,
         dt: f64,
         frame_index: u64,
@@ -127,7 +127,7 @@ impl<S: 'static> HeadlessStepper<S> {
     }
 
     #[inline]
-    pub(in crate::tooling::headless) fn execute_rendered_frame(
+    pub(super) fn execute_rendered_frame(
         &mut self,
         dt: f64,
         frame_index: u64,
@@ -138,7 +138,7 @@ impl<S: 'static> HeadlessStepper<S> {
         self.execute_rendered_frame_inner(dt, frame_index, time_s, is_first_frame, true, true)
     }
 
-    pub(in crate::tooling::headless) fn execute_rendered_frame_inner(
+    pub(super) fn execute_rendered_frame_inner(
         &mut self,
         dt: f64,
         frame_index: u64,
@@ -387,7 +387,7 @@ impl<S: 'static> HeadlessStepper<S> {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(in crate::tooling::headless) fn deliver_shuttered_sinks(
+    pub(super) fn deliver_shuttered_sinks(
         &mut self,
         time_s: f64,
     ) -> Result<(), String> {
