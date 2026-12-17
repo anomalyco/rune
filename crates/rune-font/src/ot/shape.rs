@@ -612,7 +612,7 @@ impl ShapePlan {
             cmap, self.complex, self.use_morx, cluster_level, &mut buf.glyphs,
             &mut buf.complex_scratch,
         )?;
-        let has_fraction = self.ranged.apply_masks(&mut buf.glyphs, features, is_rtl);
+        let has_fraction = self.ranged.apply_masks(&mut buf.glyphs, features, target_rtl, is_rtl);
 
         let decoded_ctx = DecodedContext::decode(pre_context, post_context, cmap, target_rtl);
         let outer = OuterContext {

@@ -287,7 +287,7 @@ fn decompose_missing_glyphs(
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
     max_len: usize,
-) -> Result<bool, FontError> {
+) -> Result<(), FontError> {
     let mut pieces = [('\0', GlyphId::NOTDEF); 8];
     let mut any_decomposed = false;
     let mut extra = 0usize;
@@ -306,7 +306,7 @@ fn decompose_missing_glyphs(
         }
     }
     if !any_decomposed {
-        return Ok(false);
+        return Ok(());
     }
     let out_len = glyphs
         .len()
@@ -338,18 +338,18 @@ fn decompose_missing_glyphs(
     }
     core::mem::swap(glyphs, scratch);
     scratch.clear();
-    Ok(true)
+    Ok(())
 }
 
-/// Normalizes missing precomposed glyphs and missing combining marks in-place.
+/// Normalizes missing precomposed glyphs and canonical combining-mark sequences in-place.
 ///
 /// Unmapped (`.notdef`) glyphs expand to their shortest fully mapped UAX #15 canonical
 /// decomposition (keeping every piece on the source cluster), skipping Hangul syllables and Indic
 /// split matras owned by `complex::preprocess` (plus HarfRust's four Indic letter exclusions).
-/// Whenever any glyph decomposes — or unconditionally for Arabic/Syriac runs (which may arrive
-/// already decomposed) — contiguous combining marks are stably reordered by modified combining
-/// class (merging clusters only when `cluster_level.is_monotone()`, plus UTR #53
-/// modifier-combining-mark promotion for Arabic/Syriac) before canonical composition runs.
+/// Contiguous non-zero-CCC combining marks are then stably reordered by modified combining class
+/// (matching HarfRust `normalize.rs:447-475`, merging clusters only when
+/// `cluster_level.is_monotone()`, plus UTR #53 modifier-combining-mark promotion for
+/// Arabic/Syriac) before canonical composition runs.
 pub(crate) fn normalize_missing_glyphs(
     cmap: &Cmap<'_>,
     complex: ComplexShaper,
@@ -362,7 +362,7 @@ pub(crate) fn normalize_missing_glyphs(
         .len()
         .saturating_mul(MAX_GSUB_EXPANSION_FACTOR)
         .saturating_add(MAX_GSUB_EXPANSION_BASE);
-    let decomposed = decompose_missing_glyphs(cmap, complex, use_morx, glyphs, scratch, max_len)?;
+    decompose_missing_glyphs(cmap, complex, use_morx, glyphs, scratch, max_len)?;
     let merge = cluster_level.is_monotone();
     let class_of: fn(char) -> u8 = match complex {
         ComplexShaper::Hebrew => hebrew_combining_class,
@@ -370,12 +370,9 @@ pub(crate) fn normalize_missing_glyphs(
         ComplexShaper::Tibetan => tibetan_combining_class,
         _ => arabic_modified_combining_class,
     };
-    let is_arabic = matches!(complex, ComplexShaper::Arabic { .. });
-    if decomposed || is_arabic {
-        sort_marks_by_class_with_merge(glyphs, scratch, class_of, merge)?;
-        if is_arabic {
-            reorder_arabic_modifier_combining_marks(glyphs, merge);
-        }
+    sort_marks_by_class_with_merge(glyphs, scratch, class_of, merge)?;
+    if matches!(complex, ComplexShaper::Arabic { .. }) {
+        reorder_arabic_modifier_combining_marks(glyphs, merge);
     }
     if should_compose_marks(complex) {
         compose_canonical_marks(cmap, complex, class_of, merge, glyphs);
@@ -549,8 +546,12 @@ fn merge_composed_clusters(
 }
 
 /// Returns the horizontal native shaping direction for an OpenType script tag, matching HarfRust
-/// `Direction::from_script` (`direction.rs:64-152`), or `None` for the neutral/default tags
-/// (`DFLT`, `zyyy`, `zinh`, `zzzz`) and directionless scripts (`hung`, `ital`, `runr`, `tfng`).
+/// `Direction::from_script` (`direction.rs:64-152`) for all RTL, directionless (`hung`, `ital`,
+/// `runr`, `tfng`), and LTR scripts (including `zyyy`, `zinh`, and `zzzz`).
+///
+/// Intentional deviation from HarfRust: `DFLT` returns `None` instead of `Some(Direction::Ltr)` so
+/// callers that invoke `ShapePlan::new(..., tags::DFLT, ..., Direction::Rtl, ...)` keep explicit
+/// unflipped RTL shaping (preserving existing `rune-font` `DFLT` RTL cursive/mark-chain tests).
 pub(crate) const fn script_native_direction(script: Tag) -> Option<Direction> {
     match &script.to_bytes() {
         b"arab" | b"hebr" | b"syrc" | b"thaa" | b"cprt" | b"khar" | b"phnx" | b"nko " | b"lydi"
@@ -558,7 +559,7 @@ pub(crate) const fn script_native_direction(script: Tag) -> Option<Direction> {
         | b"merc" | b"mero" | b"mani" | b"mend" | b"nbat" | b"narb" | b"palm" | b"phlp"
         | b"hatr" | b"adlm" | b"rohg" | b"sogo" | b"sogd" | b"elym" | b"chrs" | b"yezi"
         | b"ougr" | b"gara" | b"sidt" => Some(Direction::Rtl),
-        b"DFLT" | b"zyyy" | b"zinh" | b"zzzz" | b"hung" | b"ital" | b"runr" | b"tfng" => None,
+        b"DFLT" | b"hung" | b"ital" | b"runr" | b"tfng" => None,
         _ => Some(Direction::Ltr),
     }
 }
