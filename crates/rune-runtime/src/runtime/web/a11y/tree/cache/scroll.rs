@@ -8,6 +8,9 @@ use super::super::super::text::Inline;
 use super::super::super::{A11yItem, patch};
 use super::super::pose::MirrorPose;
 use super::super::{MirrorSink, OWN_APP_SCROLL, OWN_SCROLL_X, WalkState, app_scroll_value};
+use super::super::WebA11yTreeHelpers;
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
 #[cfg(any(test, feature = "test-helpers"))]
 use super::buf::MirrorWalkStats;
 use super::buf::{

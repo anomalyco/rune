@@ -10,6 +10,9 @@ use serde_json::Value;
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 use super::*;
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
+#[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 use crate::a11y::roles;
 
 #[doc(hidden)] pub mod helpers;
@@ -421,9 +424,15 @@ fn finite_range(n: &Node) -> Option<[f64; 3]> {
 #[doc(hidden)] pub fn round1(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
 
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-impl RuntimeCore {
+#[allow(dead_code)]
+pub(crate) trait WebA11yCoreExt {
+    fn a11y_json(&self) -> String;
+}
+
+#[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
+impl WebA11yCoreExt for RuntimeCore {
     /// Collect semantic DOM items for the current laid-out scene.
-    pub fn a11y_json(&self) -> String {
+    fn a11y_json(&self) -> String {
         let values: Vec<Value> = self.web_a11y_items().iter().map(A11yItem::to_json).collect();
         serde_json::to_string(&values).unwrap_or_else(|_| "[]".into())
     }

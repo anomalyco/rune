@@ -5,6 +5,9 @@ use crate::runtime::RuntimeCore;
 
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
 use super::{css, page_with_limit};
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
 
 
 pub use rune_el::runtime::web_export::*;
@@ -22,7 +25,7 @@ static STATIC_HTML_SNAPSHOT_HOOK: std::sync::OnceLock<StaticHtmlSnapshotFn> =
 #[inline(never)]
 fn register_static_html_snapshot_cold() {
     STATIC_HTML_SNAPSHOT_HOOK
-        .set(RuntimeCore::snapshot_static_html as StaticHtmlSnapshotFn)
+        .set(<RuntimeCore as WebExportSnapshotCoreExt>::snapshot_static_html as StaticHtmlSnapshotFn)
         .ok();
 }
 
@@ -64,10 +67,19 @@ fn register_static_html_snapshot_cold() {
 
 
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
-impl RuntimeCore {
+#[allow(dead_code)]
+pub(crate) trait WebExportSnapshotCoreExt {
+    fn snapshot_static_html(
+        &self,
+        opts: StaticHtmlOptions,
+    ) -> Result<StaticHtmlSnapshot, StaticHtmlError>;
+}
+
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+impl WebExportSnapshotCoreExt for RuntimeCore {
     /// Captures the current laid-out frame as a static `[data-rune-static]` HTML + CSS snapshot
     /// without mutating layout, viewport, scroll, or animations.
-    #[doc(hidden)] pub fn snapshot_static_html(
+    fn snapshot_static_html(
         &self,
         opts: StaticHtmlOptions,
     ) -> Result<StaticHtmlSnapshot, StaticHtmlError> {
@@ -124,7 +136,15 @@ impl RuntimeCore {
             redacted_secure_count,
         })
     }
+}
 
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+trait WebExportSnapshotHelpers {
+    fn snapshot_scroll_x(&self) -> Vec<(String, f32)>;
+}
+
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+impl WebExportSnapshotHelpers for RuntimeCore {
     fn snapshot_scroll_x(&self) -> Vec<(String, f32)> {
         if self.host.page.is_none() {
             return Vec::new();

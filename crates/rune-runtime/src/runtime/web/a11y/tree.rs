@@ -9,6 +9,8 @@ use super::{
 use crate::a11y::roles;
 use crate::el::{Align, Flow, ScrollAxes};
 use crate::text::Language;
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
 use crate::runtime::{RuntimeCore, text_height, text_y};
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
@@ -121,7 +123,85 @@ fn is_mergeable_text(it: &A11yItem) -> bool {
     it.kind == "text" && it.role.is_none() && it.live.is_none() && !it.busy && it.aria.current.is_none() && it.test_id.is_none()
 }
 
-impl RuntimeCore {
+#[allow(dead_code)]
+pub(crate) trait WebA11yTreeCoreExt {
+    fn web_a11y_root_flow(&self) -> crate::el::Flow;
+    fn web_a11y_root_dir(&self) -> &'static str;
+    fn web_a11y_root_lang(&self) -> Option<crate::text::Language>;
+    fn web_a11y_items(&self) -> Vec<A11yItem>;
+}
+
+impl WebA11yTreeCoreExt for RuntimeCore {
+    /// Resolved flow of the scene root (`Flow::Ltr` when empty).
+    fn web_a11y_root_flow(&self) -> crate::el::Flow {
+        self.tree.nodes.first().map_or(crate::el::Flow::Ltr, |n| n.flow())
+    }
+
+    /// HTML `dir` attribute value for `[data-rune-a11y]` (`"ltr"` or `"rtl"`).
+    fn web_a11y_root_dir(&self) -> &'static str {
+        flow_name(self.web_a11y_root_flow())
+    }
+
+    /// Active BCP 47 language for `[data-rune-a11y]`'s `lang` attribute, when set.
+    fn web_a11y_root_lang(&self) -> Option<crate::text::Language> {
+        self.text.current_language()
+    }
+
+    fn web_a11y_items(&self) -> Vec<A11yItem> {
+        let mut ends = Vec::new();
+        let mut open_tmp = Vec::new();
+        self.fill_subtree_ends(&mut ends, &mut open_tmp);
+        let selects = self.page_text_selects();
+        let modal_mask = self.a11y_modal_mask();
+        let id_counts = IdKeyCounts::from_core(self);
+        let is_page = self.host.page.is_some();
+        let root_pose = self.root_mirror_pose(is_page);
+        let mut poses = vec![root_pose; self.tree.nodes.len()];
+        // Open containers: (end of their node subtree, their item index).
+        let mut open: Vec<(usize, usize)> = Vec::new();
+        // Open scrollers and their drawn scroll shift [sx, sy] in view points: kept for the
+        // `mirror_rect_drawn` fallback on rotated, flying, anchored, and non-contiguous subtrees.
+        let mut scrollers: Vec<(usize, [f64; 2])> = Vec::new();
+        let mut sink = VecSink { out: Vec::new(), flows: Vec::new(), langs: Vec::new() };
+        let mut state = WalkState {
+            ends: &ends,
+            selects: &selects,
+            modal_mask: modal_mask.as_ref(),
+            id_counts: Some(&id_counts),
+            open: &mut open,
+            scrollers: &mut scrollers,
+            control_end: 0,
+            last_flow_parent: None,
+            inline: None,
+            root_flow: self.web_a11y_root_flow(),
+            root_lang: self.web_a11y_root_lang(),
+            zoom: self.zoom(),
+        };
+        let mut i = 0;
+        while i < self.tree.nodes.len() {
+            while state.open.last().is_some_and(|&(end, _)| i >= end) { state.open.pop(); }
+            while state.scrollers.last().is_some_and(|&(end, _)| i >= end) { state.scrollers.pop(); }
+            let n = &self.tree.nodes[i];
+            let parent = n.parent();
+            let contiguous = parent.is_none_or(|p| i < ends[p]);
+            let up = if contiguous { parent.map_or(root_pose, |p| poses[p]) } else { root_pose };
+            let shift = state.scrollers.iter().fold([0.0f64; 2], |acc, &(_, off)| [acc[0] + off[0], acc[1] + off[1]]);
+            let is_scroll_x = is_page && n.scroll_axes == ScrollAxes::X;
+            let pushed = self.is_mirrored_scroller(i, is_page, i < state.control_end, state.modal_mask);
+            let (rect, child_pose) = self.step_mirror_pose(i, up, contiguous, shift, pushed, state.zoom, is_scroll_x);
+            poses[i] = child_pose;
+            i = self.emit_web_a11y_node(i, rect, &mut state, &mut sink);
+        }
+        sink.out
+    }
+}
+
+trait WebA11yTreeHelpers {
+    fn fill_subtree_ends(&self, ends: &mut Vec<usize>, open: &mut Vec<usize>);
+    fn emit_web_a11y_node(&self, i: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut impl MirrorSink) -> usize;
+}
+
+impl WebA11yTreeHelpers for RuntimeCore {
     /// Every live node's contiguous subtree end, in one pass. Exiting nodes sit after the live
     /// tree with `parent` pointing back into it, so they must not stretch a live ancestor's span
     /// past its later live siblings.
@@ -145,21 +225,6 @@ impl RuntimeCore {
             }
         }
         for done in open.drain(..) { ends[done] = self.tree.nodes.len(); }
-    }
-
-    /// Resolved flow of the scene root (`Flow::Ltr` when empty).
-    #[doc(hidden)] pub fn web_a11y_root_flow(&self) -> crate::el::Flow {
-        self.tree.nodes.first().map_or(crate::el::Flow::Ltr, |n| n.flow())
-    }
-
-    /// HTML `dir` attribute value for `[data-rune-a11y]` (`"ltr"` or `"rtl"`).
-    #[doc(hidden)] pub fn web_a11y_root_dir(&self) -> &'static str {
-        flow_name(self.web_a11y_root_flow())
-    }
-
-    /// Active BCP 47 language for `[data-rune-a11y]`'s `lang` attribute, when set.
-    #[doc(hidden)] pub fn web_a11y_root_lang(&self) -> Option<crate::text::Language> {
-        self.text.current_language()
     }
 
     /// Emits mirror item(s) for node `i` into `sink` and returns the next node index to visit.
@@ -559,53 +624,5 @@ impl RuntimeCore {
             sink.note_inline_write();
         }
         i + 1
-    }
-
-    #[doc(hidden)] pub fn web_a11y_items(&self) -> Vec<A11yItem> {
-        let mut ends = Vec::new();
-        let mut open_tmp = Vec::new();
-        self.fill_subtree_ends(&mut ends, &mut open_tmp);
-        let selects = self.page_text_selects();
-        let modal_mask = self.a11y_modal_mask();
-        let id_counts = IdKeyCounts::from_core(self);
-        let is_page = self.host.page.is_some();
-        let root_pose = self.root_mirror_pose(is_page);
-        let mut poses = vec![root_pose; self.tree.nodes.len()];
-        // Open containers: (end of their node subtree, their item index).
-        let mut open: Vec<(usize, usize)> = Vec::new();
-        // Open scrollers and their drawn scroll shift [sx, sy] in view points: kept for the
-        // `mirror_rect_drawn` fallback on rotated, flying, anchored, and non-contiguous subtrees.
-        let mut scrollers: Vec<(usize, [f64; 2])> = Vec::new();
-        let mut sink = VecSink { out: Vec::new(), flows: Vec::new(), langs: Vec::new() };
-        let mut state = WalkState {
-            ends: &ends,
-            selects: &selects,
-            modal_mask: modal_mask.as_ref(),
-            id_counts: Some(&id_counts),
-            open: &mut open,
-            scrollers: &mut scrollers,
-            control_end: 0,
-            last_flow_parent: None,
-            inline: None,
-            root_flow: self.web_a11y_root_flow(),
-            root_lang: self.web_a11y_root_lang(),
-            zoom: self.zoom(),
-        };
-        let mut i = 0;
-        while i < self.tree.nodes.len() {
-            while state.open.last().is_some_and(|&(end, _)| i >= end) { state.open.pop(); }
-            while state.scrollers.last().is_some_and(|&(end, _)| i >= end) { state.scrollers.pop(); }
-            let n = &self.tree.nodes[i];
-            let parent = n.parent();
-            let contiguous = parent.is_none_or(|p| i < ends[p]);
-            let up = if contiguous { parent.map_or(root_pose, |p| poses[p]) } else { root_pose };
-            let shift = state.scrollers.iter().fold([0.0f64; 2], |acc, &(_, off)| [acc[0] + off[0], acc[1] + off[1]]);
-            let is_scroll_x = is_page && n.scroll_axes == ScrollAxes::X;
-            let pushed = self.is_mirrored_scroller(i, is_page, i < state.control_end, state.modal_mask);
-            let (rect, child_pose) = self.step_mirror_pose(i, up, contiguous, shift, pushed, state.zoom, is_scroll_x);
-            poses[i] = child_pose;
-            i = self.emit_web_a11y_node(i, rect, &mut state, &mut sink);
-        }
-        sink.out
     }
 }

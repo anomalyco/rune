@@ -25,6 +25,8 @@ use super::stage::StageBuf;
 use crate::a11y::Role;
 use crate::a11y::node::A11yModalMask;
 use crate::el::ScrollAxes;
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
 use crate::runtime::{Node, RuntimeCore};
 use crate::text::Language;
 
@@ -58,16 +60,51 @@ use crate::text::Language;
     #[doc(hidden)] pub layout_changed: bool,
 }
 
-impl RuntimeCore {
+#[allow(dead_code)]
+pub(crate) trait WebA11yTreeCacheEvalCoreExt {
+    fn node_has_mirror_relation(&self, i: usize, n: &Node, has_portal: bool) -> bool;
+    fn scroll_step(&self, i: usize, n: &Node, is_page: bool, zoom: f32, entering: [f64; 2], pushed: bool) -> ([u32; 2], [f64; 2]);
+    fn step_web_child_inh(&self, n: &Node, up: WebInh, own_role: Option<Role>, pushed_container: bool, root_lang: Option<Language>) -> WebInh;
+    fn eval_web_node(
+        &self,
+        i: usize,
+        contiguous: bool,
+        cur_in_control: bool,
+        entering: WebInh,
+        up_pose: MirrorPose,
+        cur_shift: [f64; 2],
+        parent_is_virtual_list: bool,
+        prev_r: Option<CachedWebNode>,
+        env: &EvalEnv<'_>,
+        #[cfg(any(test, feature = "test-helpers"))] stats: &mut MirrorWalkStats,
+    ) -> NodeEval;
+    fn push_collapsed_placeholders(
+        &self,
+        nodes: &[Node],
+        ends: &[usize],
+        strict_preorder: bool,
+        start: usize,
+        next_i: usize,
+        gone: bool,
+        modal_active: bool,
+        has_portal: bool,
+        id_counts: &IdKeyCounts,
+        child_pose: MirrorPose,
+        staged_idx: u32,
+        stage: &mut StageBuf,
+    );
+}
+
+impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
     #[inline]
-    #[doc(hidden)] pub fn node_has_mirror_relation(&self, i: usize, n: &Node, has_portal: bool) -> bool {
+    fn node_has_mirror_relation(&self, i: usize, n: &Node, has_portal: bool) -> bool {
         n.owns_portal()
             || n.a11y.more.as_deref().is_some_and(|m| m.labelled_by.is_some() || m.described_by.is_some() || m.controls.is_some() || m.owns.is_some())
             || (has_portal && n.key.is_some() && self.enclosing_portal_owner_index(i).is_some())
     }
 
     #[inline]
-    #[doc(hidden)] pub fn scroll_step(&self, i: usize, n: &Node, is_page: bool, zoom: f32, entering: [f64; 2], pushed: bool) -> ([u32; 2], [f64; 2]) {
+    fn scroll_step(&self, i: usize, n: &Node, is_page: bool, zoom: f32, entering: [f64; 2], pushed: bool) -> ([u32; 2], [f64; 2]) {
         if is_page && n.scroll_axes == ScrollAxes::X {
             let next = if pushed {
                 let sh = self.node_scroll_shift(i, true);
@@ -83,26 +120,7 @@ impl RuntimeCore {
         } else { (NO_SCROLL, entering) }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn web_node_geom_hash(&self, i: usize, n: &Node, is_page: bool, selectable: bool, is_exiting: bool, in_scene: bool, elided: bool) -> u64 {
-        let mut h = FxHasher::default();
-        let tl_addr = n.text_layout().map_or(0usize, crate::text::TextLayout::address);
-        let waiting = match n.text_layout() {
-            Some(crate::text::TextLayout::Paragraphs(p)) => u8::from(p.waiting()),
-            _ => 0,
-        };
-        let positioned = n.text_spec().and_then(crate::el::TextSpec::positioned);
-        (tl_addr, waiting, positioned.map_or(0, |p| p.id()), n.text_epoch(), n.elided.map(|e| (e.head, e.tail, e.ellipsis_len))).hash(&mut h);
-        ([n.local.w.to_bits(), n.local.h.to_bits()], n.target.map(f32::to_bits), self.tree.tables.node_inset(n).map(f32::to_bits)).hash(&mut h);
-        if positioned.is_some() { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h); }
-        let text_cut = n.help_cut && n.text_cut(&self.tree.tables, self.env.scale);
-        let bits = u8::from(is_page && selectable) | (u8::from(is_exiting) << 1) | (u8::from(in_scene) << 2)
-            | (u8::from(n.is_moved_stub()) << 3) | (u8::from(elided) << 4) | (u8::from(text_cut) << 5) | (u8::from(self.allowed(i)) << 6);
-        bits.hash(&mut h);
-        h.finish()
-    }
-
-    #[doc(hidden)] pub fn step_web_child_inh(&self, n: &Node, up: WebInh, own_role: Option<Role>, pushed_container: bool, root_lang: Option<Language>) -> WebInh {
+    fn step_web_child_inh(&self, n: &Node, up: WebInh, own_role: Option<Role>, pushed_container: bool, root_lang: Option<Language>) -> WebInh {
         let mut bits = up.bits & !(INH_IN_CONTROL | INH_PARENT_INLINE_WIDGETS | INH_PARENT_UNKEYED);
         if (bits & INH_PAGE_SELECT) != 0 && (n.a11y.unselectable || n.selection_off() || takes_pointer(n)) {
             bits &= !INH_PAGE_SELECT;
@@ -127,7 +145,7 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn eval_web_node(
+    fn eval_web_node(
         &self,
         i: usize,
         contiguous: bool,
@@ -242,7 +260,7 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn push_collapsed_placeholders(
+    fn push_collapsed_placeholders(
         &self,
         nodes: &[Node],
         ends: &[usize],
@@ -289,6 +307,31 @@ impl RuntimeCore {
             );
         }
         if extra_desc != 0 { stage.staged_nodes[staged_idx as usize].flags |= extra_desc; }
+    }
+}
+
+trait WebA11yTreeCacheEvalHelpers {
+    fn web_node_geom_hash(&self, i: usize, n: &Node, is_page: bool, selectable: bool, is_exiting: bool, in_scene: bool, elided: bool) -> u64;
+}
+
+impl WebA11yTreeCacheEvalHelpers for RuntimeCore {
+    #[allow(clippy::too_many_arguments)]
+    fn web_node_geom_hash(&self, i: usize, n: &Node, is_page: bool, selectable: bool, is_exiting: bool, in_scene: bool, elided: bool) -> u64 {
+        let mut h = FxHasher::default();
+        let tl_addr = n.text_layout().map_or(0usize, crate::text::TextLayout::address);
+        let waiting = match n.text_layout() {
+            Some(crate::text::TextLayout::Paragraphs(p)) => u8::from(p.waiting()),
+            _ => 0,
+        };
+        let positioned = n.text_spec().and_then(crate::el::TextSpec::positioned);
+        (tl_addr, waiting, positioned.map_or(0, |p| p.id()), n.text_epoch(), n.elided.map(|e| (e.head, e.tail, e.ellipsis_len))).hash(&mut h);
+        ([n.local.w.to_bits(), n.local.h.to_bits()], n.target.map(f32::to_bits), self.tree.tables.node_inset(n).map(f32::to_bits)).hash(&mut h);
+        if positioned.is_some() { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h); }
+        let text_cut = n.help_cut && n.text_cut(&self.tree.tables, self.env.scale);
+        let bits = u8::from(is_page && selectable) | (u8::from(is_exiting) << 1) | (u8::from(in_scene) << 2)
+            | (u8::from(n.is_moved_stub()) << 3) | (u8::from(elided) << 4) | (u8::from(text_cut) << 5) | (u8::from(self.allowed(i)) << 6);
+        bits.hash(&mut h);
+        h.finish()
     }
 }
 

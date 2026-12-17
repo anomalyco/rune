@@ -14,6 +14,8 @@ use super::text::{clean_slice_for, link_description};
 use super::tree::IdKeyCounts;
 use super::{A11yMirror, CheckedAttr, RuntimeCore, checked_attr, checked_str, clean_slice, finite_range, round1};
 use crate::a11y::roles;
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
 
 #[derive(Clone, Copy)]
 struct FocusContainer {
@@ -99,51 +101,13 @@ fn is_nested_set_container(role: crate::a11y::Role) -> bool {
     )
 }
 
-impl RuntimeCore {
-    /// An app's focus, for the canvas's focus proxy (`focusA11y` in `bridge.js`): the page keeps
-    /// the browser's focus on the canvas (keys go there) or its text field, so without this a
-    /// reader heard nothing as Tab, arrows or a request moved Rune's focus. The focused
-    /// element's ARIA role, name, description and states; empty when nothing has focus. `None`
-    /// when unchanged since the last call.
-    fn web_caret_selection_digest(&self) -> u64 {
-        let Some((h, ai, a, fi, f)) = self.caret_browse_endpoints() else { return 0 };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (
-            self.tree.nodes[h].id.0,
-            self.a11y_caret_active_descendant(h).map(|r| self.tree.nodes[r].id.0),
-            self.tree.nodes[ai].path.as_str(),
-            a,
-            self.tree.nodes[fi].path.as_str(),
-            f,
-        )
-            .hash(&mut hasher);
-        hasher.finish().max(1)
-    }
+#[allow(dead_code)]
+pub(crate) trait WebA11yFocusCoreExt {
+    fn web_a11y_focus<'a>(&self, mirror: &'a mut A11yMirror) -> Option<&'a str>;
+}
 
-    /// Focused target's CSS-pixel border box `[x, y, w, h]` relative to the canvas viewport,
-    /// scaled by UI zoom and quantized to 0.1 px (matching `mirror_rect`).
-    fn web_focus_rect(&self, i: usize, inline_link: Option<usize>) -> [f32; 4] {
-        let b = match inline_link {
-            Some(k) => self
-                .link_boxes_for(i, k, self.drawn_box(i))
-                .into_iter()
-                .map(|(_, r)| r)
-                .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
-                .unwrap_or_else(|| self.drawn_box(i)),
-            None => self.drawn_box(i),
-        };
-        let z = f64::from(self.zoom());
-        let (left, right) = (f64::from(b[0]) * z, f64::from(b[2]) * z);
-        let (top, bottom) = (f64::from(b[1]) * z, f64::from(b[3]) * z);
-        [
-            clean_zero(round1(left as f32)),
-            clean_zero(round1(top as f32)),
-            clean_zero(round1((right - left).max(0.0) as f32)),
-            clean_zero(round1((bottom - top).max(0.0) as f32)),
-        ]
-    }
-
-    #[doc(hidden)] pub fn web_a11y_focus<'a>(&self, mirror: &'a mut A11yMirror) -> Option<&'a str> {
+impl WebA11yFocusCoreExt for RuntimeCore {
+    fn web_a11y_focus<'a>(&self, mirror: &'a mut A11yMirror) -> Option<&'a str> {
         let link_focus = self.link_focus();
         // A field naming a highlighted row (`El::active_descendant`, the palette's): the row is
         // what a reader is told about, as the native trees hand it focus.
@@ -249,6 +213,77 @@ impl RuntimeCore {
         }
         mirror.focus_json = next;
         Some(&mirror.focus_json)
+    }
+}
+
+trait WebA11yFocusHelpers {
+    fn web_caret_selection_digest(&self) -> u64;
+    fn web_focus_rect(&self, i: usize, inline_link: Option<usize>) -> [f32; 4];
+    fn web_attach_field_labels(
+        patch_sent_fl: bool,
+        o: &mut serde_json::Map<String, Value>,
+    ) -> Option<(Cow<'static, str>, Cow<'static, str>)>;
+    fn web_focus_item(&self, i: usize, inline_link: Option<usize>, rect: [f32; 4], id_counts: Option<&IdKeyCounts>) -> Value;
+    fn resolve_focus_container(
+        &self,
+        i: usize,
+        focus_role: &str,
+    ) -> (Option<FocusContainer>, Option<usize>);
+    fn is_semantic_tree_group(&self, p: usize, p_role: Option<crate::a11y::Role>) -> bool;
+    fn is_semantic_tree_branch(&self, p: usize) -> bool;
+    fn focus_node_pruned(&self, j: usize) -> bool;
+    fn non_virtual_set_pos(
+        &self,
+        i: usize,
+        role: crate::a11y::Role,
+        focus_role: &str,
+        container: FocusContainer,
+    ) -> Option<(usize, Option<usize>)>;
+    fn web_attach_caret_selection(&self, host: usize, o: &mut serde_json::Map<String, Value>);
+}
+
+impl WebA11yFocusHelpers for RuntimeCore {
+    /// An app's focus, for the canvas's focus proxy (`focusA11y` in `bridge.js`): the page keeps
+    /// the browser's focus on the canvas (keys go there) or its text field, so without this a
+    /// reader heard nothing as Tab, arrows or a request moved Rune's focus. The focused
+    /// element's ARIA role, name, description and states; empty when nothing has focus. `None`
+    /// when unchanged since the last call.
+    fn web_caret_selection_digest(&self) -> u64 {
+        let Some((h, ai, a, fi, f)) = self.caret_browse_endpoints() else { return 0 };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (
+            self.tree.nodes[h].id.0,
+            self.a11y_caret_active_descendant(h).map(|r| self.tree.nodes[r].id.0),
+            self.tree.nodes[ai].path.as_str(),
+            a,
+            self.tree.nodes[fi].path.as_str(),
+            f,
+        )
+            .hash(&mut hasher);
+        hasher.finish().max(1)
+    }
+
+    /// Focused target's CSS-pixel border box `[x, y, w, h]` relative to the canvas viewport,
+    /// scaled by UI zoom and quantized to 0.1 px (matching `mirror_rect`).
+    fn web_focus_rect(&self, i: usize, inline_link: Option<usize>) -> [f32; 4] {
+        let b = match inline_link {
+            Some(k) => self
+                .link_boxes_for(i, k, self.drawn_box(i))
+                .into_iter()
+                .map(|(_, r)| r)
+                .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+                .unwrap_or_else(|| self.drawn_box(i)),
+            None => self.drawn_box(i),
+        };
+        let z = f64::from(self.zoom());
+        let (left, right) = (f64::from(b[0]) * z, f64::from(b[2]) * z);
+        let (top, bottom) = (f64::from(b[1]) * z, f64::from(b[3]) * z);
+        [
+            clean_zero(round1(left as f32)),
+            clean_zero(round1(top as f32)),
+            clean_zero(round1((right - left).max(0.0) as f32)),
+            clean_zero(round1((bottom - top).max(0.0) as f32)),
+        ]
     }
 
     fn web_attach_field_labels(
