@@ -379,30 +379,41 @@ mod dbus {
         ) {
             Ok(reply) => reply,
             Err(Error::Cancelled) => {
+                drop(owner_guard);
+                drop(sub_guard);
                 close_request(conn, &req_path, close_timeout);
                 return Err(RequestError::Cancelled);
             }
             Err(Error::TimedOut) => {
+                drop(owner_guard);
+                drop(sub_guard);
                 close_request(conn, &req_path, close_timeout);
                 return Err(RequestError::TimedOut);
             }
             Err(err) => return Err(map_rpc_error(err)),
         };
         let handle: ObjectPath = reply.decode_body().map_err(map_rpc_error)?;
-        let active_owner = reply.header.sender;
+        let active_owner = reply.header.sender.clone();
 
         if handle.as_str() != req_path {
             // Portals older than `handle_token` support pick their own request object path.
             req_path = handle.into_inner();
             if cancel.is_some_and(CancelToken::is_cancelled) {
+                drop(owner_guard);
+                drop(sub_guard);
                 close_request(conn, &req_path, close_timeout);
                 return Err(RequestError::Cancelled);
             }
             let fallback_sub = match conn.subscribe(response_rule(&req_path), timeouts.rpc) {
                 Ok(sub) => sub,
                 Err(err) => {
-                    close_request(conn, &req_path, close_timeout);
-                    return Err(map_rpc_error(err));
+                    drop(owner_guard);
+                    drop(sub_guard);
+                    let mapped = map_wait_error(err);
+                    if !matches!(mapped, RequestError::Disconnected) {
+                        close_request(conn, &req_path, close_timeout);
+                    }
+                    return Err(mapped);
                 }
             };
             sub_guard.replace(fallback_sub);
