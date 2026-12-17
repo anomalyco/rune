@@ -35,7 +35,7 @@ oxc_parser = { version = "0.159", default-features = false, optional = true }
 oxc_span = { version = "0.159", optional = true }
 oxc_syntax = { version = "0.159", optional = true }
 psychoscript = { workspace = true }
-rune = { workspace = true, optional = true, features = ["full-runtime"] }
+rune = { workspace = true, optional = true, features = ["full-runtime", "virtual-list"] }
 rune-core = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

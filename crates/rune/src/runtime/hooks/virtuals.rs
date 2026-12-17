@@ -5,7 +5,14 @@
 //! When an application never constructs a virtualized element, Thin LTO folds
 //! `VIRTUAL_HOOK.get()` to `None` and dead-strips `commit/measure/virtuals.rs`,
 //! `runtime/virtual_list/*`, and `runtime/virtual_items/*` from `commit/measure.rs` and
-//! `frame/step.rs` automatically with zero feature-flag friction.
+//! `frame/step.rs` automatically with zero feature-flag friction. When the `virtual-list`
+//! feature is disabled outside unit-test builds, `VIRTUAL_HOOK` is omitted and `virtuals()`
+//! unconditionally returns `None`.
+
+#![cfg_attr(
+    not(any(feature = "virtual-list", test)),
+    allow(dead_code, unused_imports)
+)]
 
 use super::HookSlot;
 use crate::el::{El, ElFlags, Tx};
@@ -69,8 +76,10 @@ pub(in crate::runtime) struct VirtualHooks {
     pub(in crate::runtime) virtual_filling: fn(&mut RuntimeCore) -> bool,
 }
 
+#[cfg(any(feature = "virtual-list", test))]
 static VIRTUAL_HOOK: HookSlot<VirtualHooks> = HookSlot::new();
 
+#[cfg(any(feature = "virtual-list", test))]
 #[allow(clippy::too_many_arguments)]
 fn window_tree_fn(
     m: &mut Measurement<'_>,
@@ -111,6 +120,7 @@ fn window_tree_fn(
     );
 }
 
+#[cfg(any(feature = "virtual-list", test))]
 #[allow(clippy::too_many_arguments)]
 fn window_tree_inner_fn(
     m: &mut Measurement<'_>,
@@ -153,6 +163,7 @@ fn window_tree_inner_fn(
     );
 }
 
+#[cfg(any(feature = "virtual-list", test))]
 fn measure_virtuals_fn(
     m: &mut Measurement<'_>,
     nodes: &[Node],
@@ -162,6 +173,7 @@ fn measure_virtuals_fn(
     m.measure_virtuals_impl(nodes, pin_bottom, tx)
 }
 
+#[cfg(any(feature = "virtual-list", test))]
 fn virtual_frame_begins_impl(
     virtuals: &mut HashMap<String, crate::el::virtual_list::VirtualList>,
 ) {
@@ -170,6 +182,7 @@ fn virtual_frame_begins_impl(
     }
 }
 
+#[cfg(any(feature = "virtual-list", test))]
 #[cold]
 #[inline(never)]
 fn register_virtual_cold() {
@@ -192,12 +205,15 @@ fn register_virtual_cold() {
 /// constructed in this process.
 #[inline(always)]
 pub(in crate::runtime) fn virtuals() -> Option<&'static VirtualHooks> {
-    if let Some(h) = VIRTUAL_HOOK.get() {
-        return Some(h);
-    }
-    if crate::el::used::USED_VIRTUAL.load(std::sync::atomic::Ordering::Relaxed) {
-        register_virtual_cold();
-        return VIRTUAL_HOOK.get();
+    #[cfg(any(feature = "virtual-list", test))]
+    {
+        if let Some(h) = VIRTUAL_HOOK.get() {
+            return Some(h);
+        }
+        if crate::el::used::USED_VIRTUAL.load(std::sync::atomic::Ordering::Relaxed) {
+            register_virtual_cold();
+            return VIRTUAL_HOOK.get();
+        }
     }
     None
 }
@@ -210,6 +226,7 @@ pub(in crate::runtime) fn virtual_frame_begins(
         return;
     }
     let Some(h) = virtuals() else {
+        #[cfg(any(feature = "virtual-list", test))]
         debug_assert!(
             false,
             "virtual_frame_begins dispatched with active virtual lists without virtual hook registered"
@@ -245,6 +262,7 @@ impl Measurement<'_> {
             return;
         }
         let Some(h) = virtuals() else {
+            #[cfg(any(feature = "virtual-list", test))]
             debug_assert!(
                 false,
                 "window_tree dispatched on virtual element without virtual hook registered"
@@ -298,6 +316,7 @@ impl Measurement<'_> {
             return;
         }
         let Some(h) = virtuals() else {
+            #[cfg(any(feature = "virtual-list", test))]
             debug_assert!(
                 false,
                 "window_tree_inner dispatched on virtual element without virtual hook registered"
@@ -334,6 +353,7 @@ impl Measurement<'_> {
         tx: Option<&Tx>,
     ) -> bool {
         let Some(h) = virtuals() else {
+            #[cfg(any(feature = "virtual-list", test))]
             debug_assert!(
                 self.virtuals.is_empty(),
                 "measure_virtuals dispatched with active virtual lists without virtual hook registered"
@@ -348,6 +368,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn report_visible_rows(&mut self) -> bool {
         let Some(h) = virtuals() else {
+            #[cfg(any(feature = "virtual-list", test))]
             debug_assert!(
                 self.commit.virtuals.is_empty(),
                 "report_visible_rows dispatched with active virtual lists without virtual hook registered"
@@ -360,6 +381,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn queue_reveal_selected(&mut self, tx: &mut Tx, pointer_hover: bool) {
         let Some(h) = virtuals() else {
+            #[cfg(any(feature = "virtual-list", test))]
             debug_assert!(
                 self.commit.virtuals.is_empty(),
                 "queue_reveal_selected dispatched with active virtual lists without virtual hook registered"
@@ -372,6 +394,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn virtual_window_changed(&self) -> bool {
         let Some(h) = virtuals() else {
+            #[cfg(any(feature = "virtual-list", test))]
             debug_assert!(
                 self.commit.virtuals.is_empty() && self.commit.virtual_items.is_empty(),
                 "virtual_window_changed dispatched with active virtuals without virtual hook registered"
@@ -384,6 +407,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn commit_virtual_scroll(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
         let Some(h) = virtuals() else {
+            #[cfg(any(feature = "virtual-list", test))]
             debug_assert!(
                 false,
                 "commit_virtual_scroll dispatched without virtual hook registered"
@@ -402,6 +426,7 @@ impl RuntimeCore {
         pointer_hover: bool,
     ) {
         let Some(h) = virtuals() else {
+            #[cfg(any(feature = "virtual-list", test))]
             debug_assert!(
                 self.commit.virtuals.is_empty(),
                 "deliver_visible_rows dispatched with active virtual lists without virtual hook registered"
@@ -414,6 +439,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn virtual_filling(&mut self) -> bool {
         let Some(h) = virtuals() else {
+            #[cfg(any(feature = "virtual-list", test))]
             debug_assert!(
                 self.commit.virtuals.is_empty(),
                 "virtual_filling dispatched with active virtual lists without virtual hook registered"

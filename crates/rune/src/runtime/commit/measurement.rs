@@ -115,6 +115,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     /// the forced full measurement that ends a runaway retry.
     pub(in crate::runtime) pass: measure::Pass,
     /// This commit is a live-only check's: virtual lists keep the rows they mount now.
+    #[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
     pub(in crate::runtime) hold_windows: bool,
     /// Windows picked for lists in a memo that `keeps_windows` then expanded, by list path.
     pub(in crate::runtime) windowed: HashMap<String, measure::Window>,

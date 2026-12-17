@@ -766,6 +766,7 @@ impl RuntimeCore {
 
     /// Remounts virtual windows after a scroll request moved a viewport, without re-running
     /// `view` when nothing the view reads has changed since the last commit.
+    #[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
     pub(in crate::runtime) fn commit_virtual_scroll_impl(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
         self.commit.set_state_unchanged(!self.commit.dirty && !self.commit.relayout && self.commit.commits > 0);
         if self.settled && !tx.commit.lands() {

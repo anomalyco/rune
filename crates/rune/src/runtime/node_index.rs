@@ -125,12 +125,14 @@ impl NodeIndex {
     }
 
     #[inline(always)]
+    #[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
     pub(in crate::runtime) fn clear_same_grid(&mut self) {
         self.same_grid_id = None;
         self.same_grid_multi = false;
     }
 
     #[inline(always)]
+    #[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
     pub(in crate::runtime) fn record_same_grid(&mut self, id: Option<NodeId>) {
         if self.same_grid_multi {
             return;
@@ -145,6 +147,7 @@ impl NodeIndex {
     }
 
     #[inline(always)]
+    #[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
     pub(in crate::runtime) fn is_same_grid(&self, id: NodeId) -> bool {
         !self.same_grid_multi && self.same_grid_id == Some(id)
     }

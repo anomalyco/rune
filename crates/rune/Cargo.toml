@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "uber-shaders", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -301,6 +301,13 @@ spellcheck = ["full-runtime", "dep:rune-spell", "rune-el/spellcheck"]
 # and compile a minimal stub module while keeping `Key`, `KeyEvent`, `Mods`, and `KeyPlatform`
 # from `rune-core`.
 text-edit = ["full-runtime", "dep:rune-edit", "rune-el/text-edit"]
+# Virtualized list, column, grid, and item windowing, overscan fill pacing, and enclosing-growth
+# scroll anchoring (`El::virtualize`, `El::virtual_rows*`, `El::virtual_cols*`,
+# `El::virtual_grid*`, `El::virtual_items`). On by default and enabled in unit-test builds;
+# disable with `default-features = false` so lean builds leave `VIRTUAL_HOOK` unregistered and
+# compile thin no-op stubs while keeping all public `El`/`Tx`/`Runtime` APIs, virtual-row text
+# selection, and non-virtual `El::growth` row-reorder animations intact.
+virtual-list = ["full-runtime"]
 # Linux/Wayland compatibility feature (no-op). Rune now renders its own GPU Linux/Wayland system
 # headerbar directly on compositors without server-side decorations (`zxdg_decoration_manager_v1`
 # absent) without `sctk-adwaita` or `ab_glyph`. Retained in `default` so downstream manifests
@@ -484,7 +491,7 @@ required-features = ["metal-backend"]
 
 [[example]]
 name = "tree_swap"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "virtual-list"]
 
 [[example]]
 name = "cache_pan_zoom"
@@ -505,7 +512,7 @@ required-features = ["frame-profile", "media"]
 
 [[example]]
 name = "streaming_commit_bench"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "virtual-list"]
 
 [[example]]
 name = "regen_dxbc"
@@ -523,9 +530,21 @@ required-features = ["devtools"]
 name = "popup_host"
 required-features = ["desktop-shell"]
 
+[[example]]
+name = "growth_reorder"
+required-features = ["virtual-list"]
+
+[[example]]
+name = "keep_stuck"
+required-features = ["virtual-list"]
+
+[[example]]
+name = "virtual_items_bench"
+required-features = ["virtual-list"]
+
 [[test]]
 name = "integration"
-required-features = ["devtools", "desktop-shell"]
+required-features = ["devtools", "desktop-shell", "virtual-list"]
 
 [[test]]
 name = "pixel_stability"
@@ -533,19 +552,21 @@ required-features = ["devtools"]
 
 [[test]]
 name = "nested_fold_stability"
-required-features = ["devtools"]
+required-features = ["devtools", "virtual-list"]
 
 [[test]]
 name = "stationary_fold_paint_stability"
 
 [[test]]
 name = "pinned_fold_upper_stability"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "transcript_wheel_fold_tests"
 
 [[test]]
 name = "transcript_reading_virtual_tests"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "motion_gate_ci"
@@ -553,15 +574,18 @@ required-features = ["devtools"]
 
 [[test]]
 name = "public_api"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "alloc"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "heap_trim_custom_alloc"
 
 [[test]]
 name = "layer_hook_unregistered"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "macos_harness"

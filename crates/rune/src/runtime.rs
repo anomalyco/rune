@@ -138,7 +138,14 @@ mod text_fill;
 pub(crate) mod tooling_hooks;
 mod turn;
 mod types;
+#[cfg(any(feature = "virtual-list", test))]
 mod virtual_items;
+#[cfg(not(any(feature = "virtual-list", test)))]
+use virtual_list::items_stub as virtual_items;
+#[cfg(any(feature = "virtual-list", test))]
+mod virtual_list;
+#[cfg(not(any(feature = "virtual-list", test)))]
+#[path = "runtime/virtual_list/stub.rs"]
 mod virtual_list;
 mod visible;
 #[cfg(any(target_arch = "wasm32", feature = "headless", test))]
