@@ -329,9 +329,9 @@ fn edit_splice_invalidates_only_touched_row_shifts_surviving_groups_and_serves_r
     assert_eq!(pl_ret.total_visual_lines(), cold_ret.total_visual_lines());
     assert_layout_bits_eq(&drain_clone(&pl_ret), &drain_clone(&cold_ret), "middle-edit-return-760");
 
-    // 2. Edit row 300 after filling only that visible row (fast O(1) edit splice): invalidates only
-    // the touched row (599 cached rows), keeps 18 prefix GroupBlocks shared, and serves all 599
-    // surviving waiting rows from break groups on return resize.
+    // 2. Edit row 300 after filling only that visible row (fast O(1) edit splice): replaces the
+    // touched row in place (all 600 cached rows retained), keeps 18 prefix GroupBlocks shared, and
+    // serves all 599 surviving waiting rows from break groups on return resize.
     let mut ts_f = local_text_system();
     let mut pl_f = unwrap_pl(ts_f.layout_text_owned(&editor_input(&doc0, style), true, 1.0, Some(387.0), Alignment::Start, None));
     assert_eq!(pl_f.total_visual_lines(), total * 2);
@@ -343,7 +343,7 @@ fn edit_splice_invalidates_only_touched_row_shifts_surviving_groups_and_serves_r
     {
         let ed_wc = wc_of(&pl_f_ed);
         let c = ed_wc.borrow();
-        assert_eq!(c.row_count(), deferred - 1, "only touched row should be invalidated on fast splice");
+        assert_eq!(c.row_count(), deferred, "in-place replacement should retain all cached rows on fast splice");
         assert!(snap_f_wc.borrow().shared_group_block_count(&c) >= 18, "untouched prefix GroupBlocks must stay shared");
         assert_eq!(c.gauge_bytes(), c.heap_bytes());
     }
