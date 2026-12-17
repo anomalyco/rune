@@ -476,7 +476,7 @@ impl crate::el::AsHostedNativeView for NativeView {
     #[inline]
     fn to_hosted_native_view(&self, under: bool) -> crate::el::HostedNativeView {
         register_native_view();
-        let slot: Rc<dyn crate::el::HostedNativeViewSlot> = Rc::clone(&self.inner);
+        let slot: Rc<dyn crate::el::HostedNativeViewSlot> = self.inner.clone();
         crate::el::HostedNativeView::from_slot(
             slot,
             self.inner.id.get(),
@@ -494,7 +494,7 @@ impl NativeViewTestExt for crate::El {
     fn native_view_with_placement(mut self, view: &NativeView, placement: NativeViewPlacement) -> Self {
         crate::native_view::register_native_view();
         crate::el::used::mark_native_view();
-        let slot: Rc<dyn crate::el::HostedNativeViewSlot> = Rc::clone(&view.inner);
+        let slot: Rc<dyn crate::el::HostedNativeViewSlot> = view.inner.clone();
         self.cold_mut().native_view = Some(crate::el::HostedNativeView::from_slot(
             slot,
             view.id().get(),
