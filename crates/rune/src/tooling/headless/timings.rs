@@ -4,7 +4,7 @@
 use std::io::Write as _;
 
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::FrameCacheCounts;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
@@ -46,11 +46,11 @@ impl RenderPassTiming {
         }
     }
 
-    /// Serializes this pass entry to a structured [`serde_json::Value`].
+    /// Serializes this pass entry to a structured [`rune_json::Value`].
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub fn to_json_value(&self) -> Value {
         json!({
-            "name": self.name,
+            "name": &self.name,
             "cpu_ms": round_ms(self.cpu_ms),
             "gpu_ms": self.gpu_ms.map(round_ms),
             "pass_count": self.pass_count,
@@ -124,7 +124,7 @@ impl PassTimings {
         sanitize_ms(self.update_ms) + sanitize_ms(self.encode_ms)
     }
 
-    /// Serializes this timing record to a structured [`serde_json::Value`].
+    /// Serializes this timing record to a structured [`rune_json::Value`].
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub fn to_json_value(&self) -> Value {
         let passes: Vec<Value> = self.passes.iter().map(RenderPassTiming::to_json_value).collect();
@@ -170,7 +170,7 @@ impl PassTimings {
         w.finish("{}")
     }
 
-    /// Serializes a sequence of frame timings to a [`serde_json::Value`] JSON array.
+    /// Serializes a sequence of frame timings to a [`rune_json::Value`] JSON array.
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub fn export_series_json_value(frames: &[PassTimings]) -> Value {
         Value::Array(frames.iter().map(PassTimings::to_json_value).collect())

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use serde_json::Value;
+use rune_json::Value;
 
 #[cfg(feature = "cpu-boot")]
 use super::headless_cpu_init_count;
@@ -121,8 +121,8 @@ fn headless_gate_replays_timed_commits_inside_the_drain() {
     #[cfg(feature = "frame-profile")]
     {
         let log = std::fs::read_to_string(dir.join("profile")).unwrap();
-        let row: Value = serde_json::from_str(log.lines().nth(3).unwrap()).unwrap();
-        assert_eq!(row["why"], serde_json::json!(crate::runtime::CommitWhy::names(rec.frame_meta[3].commit_why)));
+        let row: Value = rune_json::parse_owned(log.lines().nth(3).unwrap()).unwrap();
+        assert_eq!(row["why"], rune_json::json!(crate::runtime::CommitWhy::names(rec.frame_meta[3].commit_why)));
     }
     let report = std::fs::read_to_string(dir.join("gate")).unwrap();
     assert!(report.contains("wake-after-drain"), "{report}");
@@ -187,10 +187,10 @@ fn tree_only_headless_run_skips_gpu_initialization_and_drives_script() {
         "tree-only headless run must not initialize GPU/renderer"
     );
 
-    let end_tree: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let end_tree: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert!(tree_keys(&end_tree).contains(&"sheet".to_owned()), "scripted tap opened sheet");
     let first_tree_path = crate::tooling::tree_at_path(&tree, 0);
-    let first_tree: Value = serde_json::from_str(&std::fs::read_to_string(&first_tree_path).unwrap()).unwrap();
+    let first_tree: Value = rune_json::parse_owned(&std::fs::read_to_string(&first_tree_path).unwrap()).unwrap();
     assert!(!tree_keys(&first_tree).contains(&"sheet".to_owned()), "sheet was closed at t=0");
 
     let encoded = encoded.borrow();
@@ -273,7 +273,7 @@ fn headless_script_runs_idle_text_preparation_and_warms_subsequent_open() {
             .unwrap();
 
         assert_eq!(headless_gpu_init_count(), gpu_before, "{name}: tree-only run skips GPU");
-        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+        let parsed: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
         assert!(tree_keys(&parsed).contains(&"sheet".to_owned()), "{name}: sheet must mount");
 
         let events = stages.borrow();
@@ -426,7 +426,7 @@ fn tree_only_run_lazily_initializes_gpu_when_capture_frame_is_requested() {
 
     assert_eq!(headless_gpu_init_count(), gpu_before + 1, "GPU should initialize lazily once");
     assert!(captured.load(Ordering::Acquire));
-    let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let parsed: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert!(tree_keys(&parsed).contains(&"captured-ok".to_owned()));
 
     std::fs::remove_dir_all(&dir).ok();

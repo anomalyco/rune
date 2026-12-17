@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::*;
 use crate::tooling::{Args, headless_run};
@@ -459,7 +459,7 @@ fn headless_script_tx_quit_exits_before_duration_and_flushes_outputs() {
     );
     let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (120, 80));
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "QuitSingle");
     assert!(clip.exists(), "--clip-out sidecar must flush on early quit");
 

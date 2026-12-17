@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{Sender, SyncSender, channel};
 use std::time::{Duration, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::rollup::Roll;
 use super::{PHASE_NAMES, Slow, SlowFrame, Stacks};
@@ -207,8 +207,9 @@ fn span(trace: u128, id: u64, parent: Option<u64>, name: &str, start: Instant, e
 fn kv(key: &str, value: Value) -> Value {
     let value = match value {
         Value::Bool(b) => json!({"boolValue": b}),
-        Value::Number(n) if n.is_i64() || n.is_u64() => json!({"intValue": n.to_string()}),
-        Value::Number(n) => json!({"doubleValue": n.as_f64()}),
+        Value::Int(n) => json!({"intValue": n.to_string()}),
+        Value::Uint(n) => json!({"intValue": n.to_string()}),
+        Value::Float(n) => json!({"doubleValue": n}),
         Value::String(s) => json!({"stringValue": s}),
         other => json!({"stringValue": other.to_string()}),
     };

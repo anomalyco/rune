@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::SETTLE_PASSES;
 use crate::{App, AppSpec, Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScrollSpec, col, el, oklch, text};
@@ -298,7 +298,7 @@ fn headless_snap_and_tree_with_settle_capture_settled_geometry_while_default_sta
         let spec = AppSpec::new("settle-e2e", (64.0, 64.0), State::default, view);
         crate::tooling::headless(App::new(spec), crate::tooling::Args::parse_from(argv));
         let img = crate::tooling::test_png::open(&snap).unwrap();
-        let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+        let json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
         (img, json)
     };
 
@@ -351,7 +351,7 @@ fn headless_tree_with_settle_terminates_cleanly_on_feedback_loop() {
         "--settle".into(),
     ]);
     crate::tooling::headless(App::new(spec), args);
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_file(&tree).unwrap();
 
     assert_eq!(json["t"].as_f64(), Some(0.0));
@@ -401,7 +401,7 @@ fn headless_tree_with_settle_also_settles_at_nonzero_at_time() {
         "--settle".into(),
     ]);
     crate::tooling::headless(App::new(spec), args);
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_file(&tree).unwrap();
 
     assert!((json["t"].as_f64().unwrap() - 0.1).abs() < 1e-6);
@@ -460,7 +460,7 @@ fn settle_ready_waits_for_background_update_and_records_settled_status() {
     worker.join().unwrap();
 
     let img = crate::tooling::test_png::open(&snap).unwrap();
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 
     assert_eq!(json["t"].as_f64(), Some(0.0), "waiting for settle_ready must not advance virtual time");
@@ -530,7 +530,7 @@ fn settle_ready_waits_for_background_work_drained_by_poll() {
     crate::tooling::headless(app, args);
     worker.join().unwrap();
 
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_file(&tree).unwrap();
 
     assert_eq!(json["settle"]["ready"].as_bool(), Some(true));
@@ -558,7 +558,7 @@ fn settle_ready_bounds_wait_and_reports_timeout_in_tree_and_skips_without_flag()
         "--settle".into(),
     ]));
     let elapsed = started.elapsed();
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(&timed_tree).unwrap()).unwrap();
+    let json: Value = rune_json::parse_owned(&std::fs::read_to_string(&timed_tree).unwrap()).unwrap();
     assert_eq!(json["settle"]["ready"].as_bool(), Some(false));
     assert_eq!(json["settle"]["timedOut"].as_bool(), Some(true));
     assert!(json["settle"]["waitMs"].as_f64().unwrap_or(0.0) >= 20.0);
@@ -577,7 +577,7 @@ fn settle_ready_bounds_wait_and_reports_timeout_in_tree_and_skips_without_flag()
         "--tree".into(), raw_tree.to_string_lossy().into_owned(),
         "--scale".into(), "1".into(),
     ]));
-    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&raw_tree).unwrap()).unwrap();
+    let raw: Value = rune_json::parse_owned(&std::fs::read_to_string(&raw_tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(!called.load(std::sync::atomic::Ordering::SeqCst), "settle_ready must not run without --settle");
     assert!(raw.get("settle").is_none(), "tree without --settle must not include settle status");
@@ -726,7 +726,7 @@ fn settle_ready_waits_per_frame_for_out_frames_without_advancing_clock() {
         let imgs = (0..3)
             .map(|i| crate::tooling::test_png::open(out.join(format!("frame_{i:04}.png"))).unwrap())
             .collect();
-        let meta: Value = serde_json::from_str(&std::fs::read_to_string(&clip).unwrap()).unwrap();
+        let meta: Value = rune_json::parse_owned(&std::fs::read_to_string(&clip).unwrap()).unwrap();
         let seen = seen_times.lock().unwrap().clone();
         let ready = ready_at.lock().unwrap().clone();
         (imgs, meta, seen, ready)
@@ -830,7 +830,7 @@ fn settle_ready_bounds_per_frame_timeout_for_frames_and_skips_without_flag() {
     let elapsed = started.elapsed();
     worker.join().unwrap();
 
-    let meta: Value = serde_json::from_str(&std::fs::read_to_string(&clip).unwrap()).unwrap();
+    let meta: Value = rune_json::parse_owned(&std::fs::read_to_string(&clip).unwrap()).unwrap();
     assert_eq!(meta["settle"]["frames"].as_u64(), Some(3));
     assert_eq!(meta["settle"]["timeouts"].as_u64(), Some(1));
     assert!(meta["settle"]["maxWaitMs"].as_f64().unwrap_or(0.0) >= 30.0);
@@ -854,7 +854,7 @@ fn settle_ready_bounds_per_frame_timeout_for_frames_and_skips_without_flag() {
         "--fps".into(), "10".into(),
         "--scale".into(), "1".into(),
     ]));
-    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&raw_clip).unwrap()).unwrap();
+    let raw: Value = rune_json::parse_owned(&std::fs::read_to_string(&raw_clip).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(!called.load(Ordering::SeqCst), "settle_ready must not run without --settle");
     assert!(raw.get("settle").is_none(), "clip sidecar without --settle must not include settle status");
@@ -915,7 +915,7 @@ fn settle_ready_waits_per_frame_for_video_when_ffmpeg_available() {
     ]));
     worker.join().unwrap();
 
-    let meta: Value = serde_json::from_str(&std::fs::read_to_string(&clip).unwrap()).unwrap();
+    let meta: Value = rune_json::parse_owned(&std::fs::read_to_string(&clip).unwrap()).unwrap();
     assert_eq!(meta["framesWritten"].as_u64(), Some(3));
     assert_eq!(meta["settle"]["frames"].as_u64(), Some(3));
     assert_eq!(meta["settle"]["timeouts"].as_u64(), Some(0));
@@ -979,7 +979,7 @@ fn settle_ready_waits_for_landed_untaken_latest_consumed_by_poll() {
     ]);
     crate::tooling::headless(app, args);
 
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_file(&tree).unwrap();
 
     assert_eq!(json["settle"]["ready"].as_bool(), Some(true));

@@ -1,10 +1,10 @@
 //! Zero-DOM canonical JSON writer and early-abort byte counter for `.runecap` v1 payloads.
 //!
 //! Object keys are emitted in strict ASCII lexicographical order so the serialized payload is
-//! byte-for-byte identical to canonical `serde_json::Value` serialization without allocating a DOM
+//! byte-for-byte identical to sorted `rune_json::Value` serialization without allocating a DOM
 //! tree.
 
-use std::io::{self, Write};
+use rune_json::{JsonWriter, write_escaped_str};
 
 use super::format::semantic_flags_bits;
 use super::{
@@ -78,7 +78,7 @@ pub(super) trait JsonSink {
 
     #[inline]
     fn write_f32_json(&mut self, v: f32) -> Result<(), CaptureError> {
-        // Widen to f64 to match `serde_json::json!(f32)` byte-for-byte with zero double rounding.
+        // Widen to f64 to match `rune_json::json!(f32)` byte-for-byte with zero double rounding.
         self.write_f64_json(f64::from(v))
     }
 
@@ -125,16 +125,15 @@ impl ByteCounter {
     }
 }
 
-impl Write for ByteCounter {
+impl rune_json::JsonSink for ByteCounter {
     #[inline]
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.len = self.len.saturating_add(buf.len());
-        Ok(buf.len())
+    fn push_str(&mut self, s: &str) {
+        self.len = self.len.saturating_add(s.len());
     }
 
     #[inline]
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    fn push_char(&mut self, ch: char) {
+        self.len = self.len.saturating_add(ch.len_utf8());
     }
 }
 
@@ -171,14 +170,17 @@ impl JsonSink for ByteCounter {
             self.len = self.len.saturating_add(s.len()).saturating_add(2);
             Ok(())
         } else {
-            serde_json::to_writer(self, s).map_err(|e| CaptureError::InvalidPayload(e.to_string()))
+            write_escaped_str(self, s);
+            Ok(())
         }
     }
 
     #[inline]
     fn write_f64_json(&mut self, v: f64) -> Result<(), CaptureError> {
         if v.is_finite() {
-            serde_json::to_writer(self, &v).map_err(|e| CaptureError::InvalidPayload(e.to_string()))
+            JsonWriter::compact(self)
+                .f64(v)
+                .map_err(|e| CaptureError::InvalidPayload(e.to_string()))
         } else {
             self.len = self.len.saturating_add(4);
             Ok(())
@@ -236,15 +238,16 @@ impl JsonSink for BufSink<'_> {
             self.0.push(b'"');
             Ok(())
         } else {
-            serde_json::to_writer(&mut *self.0, s)
-                .map_err(|e| CaptureError::InvalidPayload(e.to_string()))
+            write_escaped_str(&mut *self.0, s);
+            Ok(())
         }
     }
 
     #[inline]
     fn write_f64_json(&mut self, v: f64) -> Result<(), CaptureError> {
         if v.is_finite() {
-            serde_json::to_writer(&mut *self.0, &v)
+            JsonWriter::compact(&mut *self.0)
+                .f64(v)
                 .map_err(|e| CaptureError::InvalidPayload(e.to_string()))
         } else {
             self.0.extend_from_slice(b"null");
@@ -473,7 +476,7 @@ pub(super) fn write_runecap_json<S: JsonSink>(
     cap: &Runecap,
     skip: SkipMask,
 ) -> Result<(), CaptureError> {
-    // Keys are emitted in strict ASCII lexicographical order to match canonical `serde_json`.
+    // Keys are emitted in strict ASCII lexicographical order for canonical JSON output.
     s.kv_str(b"{\"captureKind\":", &cap.capture_kind)?;
 
     let cov = &cap.coverage;

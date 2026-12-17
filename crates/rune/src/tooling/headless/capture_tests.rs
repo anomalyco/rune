@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::{OutputSink, clamped_dims_px, fit_frame_size, readback_depth_for, shot_needs_decoded_pixels};
 use crate::tooling::{Args, Shot, headless, headless_run, record};
@@ -162,9 +162,9 @@ fn script_resize_updates_snap_dimensions_for_explicit_at_and_until_idle() {
     assert_eq!(img.dimensions(), (160, 120));
     let corner = img.get_pixel(150, 110).0;
     assert!(corner[1] > 170 && corner[2] > 130 && corner[0] < 10 && corner[3] == 255, "expanded pixel should be painted teal: {corner:?}");
-    let clip: Value = serde_json::from_str(&std::fs::read_to_string(&clip_at).unwrap()).unwrap();
-    assert_eq!(clip["sizePt"], serde_json::json!([160.0, 120.0]));
-    assert_eq!(clip["pixelSize"], serde_json::json!([160, 120]));
+    let clip: Value = rune_json::parse_owned(&std::fs::read_to_string(&clip_at).unwrap()).unwrap();
+    assert_eq!(clip["sizePt"], rune_json::json!([160.0, 120.0]));
+    assert_eq!(clip["pixelSize"], rune_json::json!([160, 120]));
 
     // Early stop via --until-idle exercises clip::finish_snapshot against state.target.
     let snap_idle = dir.join("idle.png");

@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use serde_json::{Map, Value, json};
+use rune_json::{Value, json};
 
 use crate::el::{El, Tx};
 use crate::rewind::capture::{
@@ -550,40 +550,56 @@ pub fn run_fixture_replay<F: ReplayFixture>(
 impl ReplayPlan {
     /// Serializes this replay plan to a JSON [`Value`] compatible with `rune replay`.
     pub fn to_json(&self) -> Value {
-        let mut eff = Map::new();
+        let mut eff = Vec::new();
         if let Some(dts) = &self.effects.clock_dt_s {
-            eff.insert("clock_dt_s".into(), json!(dts));
+            eff.push(("clock_dt_s".into(), json!(dts)));
         }
         if let Some(seed) = self.effects.seed {
-            eff.insert("seed".into(), json!(seed));
+            eff.push(("seed".into(), json!(seed)));
         }
         let responses = |rs: &[SyntheticResponse]| -> Value {
-            rs.iter()
-                .map(|r| json!({ "key": r.key, "status": r.status, "body": r.body }))
-                .collect()
+            Value::Array(
+                rs.iter()
+                    .map(|r| json!({ "key": &r.key, "status": r.status, "body": &r.body }))
+                    .collect(),
+            )
         };
         if let Some(net) = &self.effects.network_responses {
-            eff.insert("network_responses".into(), responses(net));
+            eff.push(("network_responses".into(), responses(net)));
         }
         if let Some(ipc) = &self.effects.ipc_responses {
-            eff.insert("ipc_responses".into(), responses(ipc));
+            eff.push(("ipc_responses".into(), responses(ipc)));
         }
         if let Some(assets) = &self.effects.assets {
             let assets = assets
                 .iter()
-                .map(|a| json!({ "id": a.id, "blake3": a.blake3_hex }));
-            eff.insert("assets".into(), assets.collect());
+                .map(|a| json!({ "id": &a.id, "blake3": &a.blake3_hex }));
+            eff.push(("assets".into(), Value::Array(assets.collect())));
         }
+        let steps = Value::Array(
+            self.steps
+                .iter()
+                .map(|s| json!({ "tag": &s.tag, "params": &s.params }))
+                .collect(),
+        );
+        // Transitional round-trip while `rewind/capture/format.rs` migrates to `rune_json::Value`;
+        // compiles in either merge order because both value types implement `Display`.
+        let expected_revisions = Value::Array(
+            self.expected_revisions
+                .iter()
+                .map(|s| {
+                    rune_json::parse_owned(&super::capture::semantic_snapshot_json(s).to_string())
+                        .unwrap_or_default()
+                })
+                .collect(),
+        );
         json!({
             "schemaVersion": self.schema_version,
-            "fixtureId": self.fixture_id,
-            "expectedBuildId": self.expected_build_id,
+            "fixtureId": &self.fixture_id,
+            "expectedBuildId": self.expected_build_id.as_deref(),
             "effects": Value::Object(eff),
-            "steps": self.steps.iter().map(|s| json!({
-                "tag": s.tag,
-                "params": s.params,
-            })).collect::<Vec<_>>(),
-            "expectedRevisions": self.expected_revisions.iter().map(super::capture::semantic_snapshot_json).collect::<Vec<_>>(),
+            "steps": steps,
+            "expectedRevisions": expected_revisions,
         })
     }
 }
