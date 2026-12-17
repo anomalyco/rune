@@ -91,6 +91,7 @@ impl MdctPlan {
 
     /// Computes an unscaled forward complex DFT of length `n` (`n` in `{60, 120, 240, 480}`)
     /// into `dst[..n]` using the Stockham auto-sort mixed-radix (2/3/5) algorithm.
+    #[allow(dead_code)] // Used by #[path] integration tests.
     pub fn fft_forward(&self, re: &[f32], im: &[f32], out_re: &mut [f32], out_im: &mut [f32]) {
         let n = re.len();
         let mut buf_a = [Cpx::default(); MAX_FFT];

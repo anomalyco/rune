@@ -3,7 +3,7 @@
 use crate::error::{AudioError, DecodeLimits};
 use crate::flac::{FlacStreamInfo, parse_stream_info};
 
-use super::{OggPacketReader, parse_page};
+use super::{MAX_OGG_STREAMS, OggPacketReader, OggPageIter, parse_page};
 
 /// Codec identified from an Ogg logical bitstream's beginning-of-stream identification packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -192,12 +192,15 @@ pub(crate) fn parse_ogg_flac_head(packet: &[u8]) -> Result<FlacStreamInfo, Audio
     parse_stream_info(&packet[17..51])
 }
 
-/// Probes the first logical bitstream in an Ogg container using [`DecodeLimits::default`].
+/// Probes the first supported audio logical bitstream (Opus, Vorbis, or FLAC) in BOS-page order
+/// within an Ogg container using [`DecodeLimits::default`], falling back to the first BOS stream
+/// when none carries a recognized audio codec.
 pub fn probe_ogg(bytes: &[u8]) -> Result<OggStreamInfo, AudioError> {
     probe_ogg_with_limits(bytes, &DecodeLimits::default())
 }
 
-/// Probes the first logical bitstream in an Ogg container, enforcing `limits.max_bytes`.
+/// Probes the first supported audio logical bitstream (Opus, Vorbis, or FLAC) in BOS-page order
+/// within an Ogg container, enforcing `limits.max_bytes`.
 pub fn probe_ogg_with_limits(
     bytes: &[u8],
     limits: &DecodeLimits,
@@ -205,50 +208,105 @@ pub fn probe_ogg_with_limits(
     if bytes.is_empty() {
         return Err(AudioError::MissingData);
     }
-    let (first_page, _) = parse_page(bytes)?;
+    let (first_page, first_len) = parse_page(bytes)?;
     if !first_page.is_bos() {
         return Err(AudioError::InvalidChunk);
     }
-    let target_serial = first_page.serial;
+
+    // Collect leading BOS serial numbers in page-appearance order (RFC 3533 §4) so a stream whose
+    // multi-page BOS completes later still wins over a later BOS stream that finishes first.
+    let mut bos_order = [0u32; MAX_OGG_STREAMS];
+    bos_order[0] = first_page.serial;
+    let mut bos_len = 1usize;
+    for page_res in OggPageIter::new(&bytes[first_len..]) {
+        let Ok(page) = page_res else {
+            break;
+        };
+        if !page.is_bos() {
+            break;
+        }
+        if !bos_order[..bos_len].contains(&page.serial) {
+            if bos_len >= MAX_OGG_STREAMS {
+                break;
+            }
+            bos_order[bos_len] = page.serial;
+            bos_len += 1;
+        }
+    }
+
     let mut reader = OggPacketReader::with_limits(bytes, *limits);
-    while let Some(pkt) = reader.next_packet()? {
-        if pkt.serial != target_serial || !pkt.is_bos {
+    let mut seen_mask = 0u64;
+    let mut seen_count = 0usize;
+    let mut best_idx: Option<usize> = None;
+    let mut best_info: Option<OggStreamInfo> = None;
+    let mut first_unknown: Option<OggStreamInfo> = None;
+
+    while seen_count < bos_len
+        && let Some(pkt) = reader.next_packet()?
+    {
+        if !pkt.is_bos {
             continue;
         }
-        let codec = identify_packet(&pkt.data);
-        let mut info = OggStreamInfo {
-            serial: pkt.serial,
-            codec,
-            sample_rate: None,
-            channels: None,
-            bits_per_sample: None,
-            opus: None,
-            vorbis: None,
-            flac: None,
+        let Some(idx) = bos_order[..bos_len].iter().position(|&s| s == pkt.serial) else {
+            continue;
         };
-        match codec {
-            OggCodec::Opus => {
-                let head = parse_opus_head(&pkt.data)?;
-                info.sample_rate = Some(48_000);
-                info.channels = Some(u16::from(head.channels));
-                info.opus = Some(head);
-            }
-            OggCodec::Vorbis => {
-                let head = parse_vorbis_head(&pkt.data)?;
-                info.sample_rate = Some(head.sample_rate);
-                info.channels = Some(u16::from(head.channels));
-                info.vorbis = Some(head);
-            }
-            OggCodec::Flac => {
-                let flac = parse_ogg_flac_head(&pkt.data)?;
-                info.sample_rate = Some(flac.sample_rate);
-                info.channels = Some(flac.channels);
-                info.bits_per_sample = Some(flac.bits_per_sample);
-                info.flac = Some(flac);
-            }
-            OggCodec::Unknown => {}
+        let bit = 1u64 << idx;
+        if (seen_mask & bit) != 0 {
+            continue;
         }
-        return Ok(info);
+        seen_mask |= bit;
+        seen_count += 1;
+
+        let info = parse_bos_info(pkt.serial, &pkt.data)?;
+        if info.codec == OggCodec::Unknown {
+            if idx == 0 {
+                first_unknown = Some(info);
+            }
+        } else if best_idx.is_none_or(|b| idx < b) {
+            best_idx = Some(idx);
+            best_info = Some(info);
+            if idx == 0 {
+                break;
+            }
+        }
     }
-    Err(AudioError::MissingData)
+
+    best_info.or(first_unknown).ok_or(AudioError::MissingData)
+}
+
+fn parse_bos_info(serial: u32, packet: &[u8]) -> Result<OggStreamInfo, AudioError> {
+    let codec = identify_packet(packet);
+    let mut info = OggStreamInfo {
+        serial,
+        codec,
+        sample_rate: None,
+        channels: None,
+        bits_per_sample: None,
+        opus: None,
+        vorbis: None,
+        flac: None,
+    };
+    match codec {
+        OggCodec::Opus => {
+            let head = parse_opus_head(packet)?;
+            info.sample_rate = Some(48_000);
+            info.channels = Some(u16::from(head.channels));
+            info.opus = Some(head);
+        }
+        OggCodec::Vorbis => {
+            let head = parse_vorbis_head(packet)?;
+            info.sample_rate = Some(head.sample_rate);
+            info.channels = Some(u16::from(head.channels));
+            info.vorbis = Some(head);
+        }
+        OggCodec::Flac => {
+            let flac = parse_ogg_flac_head(packet)?;
+            info.sample_rate = Some(flac.sample_rate);
+            info.channels = Some(flac.channels);
+            info.bits_per_sample = Some(flac.bits_per_sample);
+            info.flac = Some(flac);
+        }
+        OggCodec::Unknown => {}
+    }
+    Ok(info)
 }

@@ -704,3 +704,20 @@ pub(super) fn apply_joint_stereo(
         }
     }
 }
+
+/// Skips an `ID_FIL` fill element, rejecting implicit SBR extensions (`EXT_SBR_DATA` `0xD` and
+/// `EXT_SBR_DATA_CRC` `0xE`) with [`AacError::UnsupportedFormat`] (ISO/IEC 14496-3 Table 4.54).
+pub(super) fn skip_fill_element(br: &mut BitReader<'_>) -> Result<(), AacError> {
+    let mut count = br.read_bits(4)? as usize;
+    if count == 15 {
+        count = count + (br.read_bits(8)? as usize) - 1;
+    }
+    if count > 0 {
+        let ext_type = br.read_bits(4)?;
+        if ext_type == 0xD || ext_type == 0xE {
+            return Err(AacError::UnsupportedFormat);
+        }
+        br.skip_bits(count * 8 - 4)?;
+    }
+    Ok(())
+}

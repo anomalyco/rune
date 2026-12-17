@@ -174,7 +174,7 @@ fn decode_aac_adts(
         let add_samples = (expected as usize)
             .checked_mul(ch)
             .ok_or_else(|| overflow_err(limits))?;
-        reserve_audio_samples(out, add_samples, limits, max_samples)?;
+        reserve_audio_samples(out, add_samples, 0, limits, max_samples)?;
         let _n = dec.decode_frame(&bytes[frame.offset..end], out)?;
     }
     if decoded_frames == 0 {
@@ -212,6 +212,9 @@ fn decode_mp4(
             frames: u64::from(probed.sample_count),
             max: limits.max_frames,
         });
+    } else if let Mp4Codec::Opus { dops } = probed.codec {
+        let head = parse_dops(dops)?;
+        limits.check_bytes(OpusDecoder::scratch_bytes(head.channels))?;
     }
 
     let mut reader = Mp4AudioReader::new(bytes).map_err(|e| map_mp4_err(e, limits))?;
@@ -225,13 +228,15 @@ fn decode_mp4(
             let ch = usize::from(ch_u16);
             let max_samples = max_samples_for(limits, ch_u16);
             while let Some(sample) = reader.next_sample().map_err(|e| map_mp4_err(e, limits))? {
-                reserve_audio_samples(out, aac::SAMPLES_PER_FRAME * ch, limits, max_samples)?;
+                reserve_audio_samples(out, aac::SAMPLES_PER_FRAME * ch, 0, limits, max_samples)?;
                 let _n = dec.decode_frame(sample.data, out)?;
             }
             (dec.sample_rate(), ch_u16, None, 0u16)
         }
         Mp4Codec::Opus { dops } => {
-            let mut dec = OpusDecoder::from_dops(dops)?;
+            let head = parse_dops(dops)?;
+            let scratch_bytes = OpusDecoder::scratch_bytes(head.channels);
+            let mut dec = OpusDecoder::from_head(head)?;
             let ch_u16 = u16::from(dec.channels());
             let ch = usize::from(ch_u16);
             let max_samples = max_samples_for(limits, ch_u16);
@@ -242,7 +247,7 @@ fn decode_mp4(
                 let add = pkt_frames
                     .checked_mul(ch)
                     .ok_or_else(|| overflow_err(limits))?;
-                reserve_audio_samples(out, add, limits, max_samples)?;
+                reserve_audio_samples(out, add, scratch_bytes, limits, max_samples)?;
                 let _n = dec.decode_packet(sample.data, out)?;
             }
             (opus::SAMPLE_RATE_HZ, ch_u16, None, dec.pre_skip())
@@ -334,6 +339,7 @@ fn overflow_err(limits: &DecodeLimits) -> AudioError {
 fn reserve_audio_samples(
     out: &mut Vec<f32>,
     additional: usize,
+    overhead_bytes: usize,
     limits: &DecodeLimits,
     max_samples: usize,
 ) -> Result<(), AudioError> {
@@ -343,9 +349,36 @@ fn reserve_audio_samples(
         .ok_or_else(|| overflow_err(limits))?;
     let needed_bytes = needed_len
         .checked_mul(size_of::<f32>())
+        .and_then(|b| b.checked_add(overhead_bytes))
         .ok_or_else(|| overflow_err(limits))?;
     limits.check_bytes(needed_bytes)?;
-    try_reserve_bounded(out, additional, max_samples)
+    let capped =
+        max_samples.min(limits.max_bytes.saturating_sub(overhead_bytes) / size_of::<f32>());
+    try_reserve_bounded(out, additional, capped)
+}
+
+#[inline]
+fn reserve_temp_samples(
+    pkt_buf: &mut Vec<f32>,
+    pkt_samples: usize,
+    out_len: usize,
+    overhead_bytes: usize,
+    limits: &DecodeLimits,
+) -> Result<(), AudioError> {
+    let used_bytes = out_len
+        .checked_mul(size_of::<f32>())
+        .and_then(|b| b.checked_add(overhead_bytes))
+        .ok_or_else(|| overflow_err(limits))?;
+    let pkt_bytes = pkt_samples
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| overflow_err(limits))?;
+    let combined = used_bytes
+        .checked_add(pkt_bytes)
+        .ok_or_else(|| overflow_err(limits))?;
+    limits.check_bytes(combined)?;
+    pkt_buf.clear();
+    let max_temp = limits.max_bytes.saturating_sub(used_bytes) / size_of::<f32>();
+    try_reserve_bounded(pkt_buf, pkt_samples, max_temp)
 }
 
 #[inline]

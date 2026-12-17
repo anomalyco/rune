@@ -80,7 +80,7 @@ impl<'a> RangeDecoder<'a> {
         self.error
     }
 
-    /// Shrinks the active buffer slice from the end (RFC 6716 §4.2.5 hybrid redundancy).
+    /// Shrinks the active buffer slice from the end (RFC 6716 §4.5.1 hybrid redundancy).
     #[inline]
     pub(super) fn shrink_storage(&mut self, bytes: usize) {
         debug_assert_eq!(self.end_offs, 0);

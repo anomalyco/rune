@@ -1,6 +1,7 @@
 //! Ogg container audio decoding (Opus, Vorbis, and FLAC-in-Ogg) with granule-position trimming.
 
 use alloc::vec::Vec;
+use core::mem::size_of;
 
 use crate::AudioInfo;
 use crate::error::{AudioError, DecodeLimits, map_vorbis_err};
@@ -14,6 +15,7 @@ use crate::vorbis::VorbisDecoder;
 
 use super::{
     checked_add_frames, max_samples_for, opus_packet_frames, overflow_err, reserve_audio_samples,
+    reserve_temp_samples,
 };
 
 pub(super) fn decode_ogg(
@@ -22,32 +24,21 @@ pub(super) fn decode_ogg(
     apply_trim: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
-    if bytes.is_empty() {
-        return Err(AudioError::MissingData);
+    let probed = ogg::probe_ogg_with_limits(bytes, limits)?;
+    if probed.codec == OggCodec::Unknown {
+        return Err(AudioError::UnsupportedFormat);
     }
     let mut reader = OggPacketReader::with_limits(bytes, *limits);
-    let mut selected = None;
-    let mut saw_bos = false;
+    let mut bos = None;
     while let Some(pkt) = reader.next_packet()? {
-        if !pkt.is_bos {
-            break;
-        }
-        saw_bos = true;
-        let codec = ogg::identify_packet(&pkt.data);
-        if matches!(codec, OggCodec::Opus | OggCodec::Vorbis | OggCodec::Flac) {
-            selected = Some((codec, pkt));
+        if pkt.is_bos && pkt.serial == probed.serial {
+            bos = Some(pkt);
             break;
         }
     }
-    let Some((codec, bos)) = selected else {
-        return Err(if saw_bos {
-            AudioError::UnsupportedFormat
-        } else {
-            AudioError::MissingData
-        });
-    };
+    let bos = bos.ok_or(AudioError::MissingData)?;
     out.clear();
-    match codec {
+    match probed.codec {
         OggCodec::Opus => decode_ogg_opus(
             &mut reader,
             bos.serial,
@@ -92,6 +83,8 @@ fn decode_ogg_opus(
     let ch_u16 = u16::from(head.channels);
     let ch = usize::from(head.channels);
     limits.validate_stream(opus::SAMPLE_RATE_HZ, ch_u16)?;
+    let scratch_bytes = OpusDecoder::scratch_bytes(head.channels);
+    limits.check_bytes(scratch_bytes)?;
     let mut dec = OpusDecoder::from_head(head)?;
     if bos_is_eos {
         return Err(AudioError::MissingData);
@@ -100,6 +93,7 @@ fn decode_ogg_opus(
     let mut saw_tags = false;
     let mut decoded_frames = 0u64;
     let mut leading_trimmed = 0u64;
+    let mut initial_offset: Option<u64> = None;
     let mut last_granule: Option<u64> = None;
 
     while let Some(pkt) = reader.next_packet()? {
@@ -126,15 +120,19 @@ fn decode_ogg_opus(
         let add_samples = write_frames
             .checked_mul(ch)
             .ok_or_else(|| overflow_err(limits))?;
-        reserve_audio_samples(out, add_samples, limits, max_samples)?;
+        reserve_audio_samples(out, add_samples, scratch_bytes, limits, max_samples)?;
         if apply_trim {
             let (_written, skipped) = dec.decode_packet_with_skip(&pkt.data, out)?;
             leading_trimmed = leading_trimmed.saturating_add(skipped as u64);
         } else {
             let _written = dec.decode_packet(&pkt.data, out)?;
         }
-        if pkt.granule_position.is_some() {
-            last_granule = pkt.granule_position;
+        if let Some(granule) = pkt.granule_position {
+            if initial_offset.is_none() {
+                // RFC 7845 §4.5: account for streams starting at a nonzero granule offset.
+                initial_offset = Some(granule.saturating_sub(decoded_frames));
+            }
+            last_granule = Some(granule);
         }
         if pkt.is_eos {
             break;
@@ -145,9 +143,11 @@ fn decode_ogg_opus(
     }
     let mut trailing_trimmed = 0u64;
     if apply_trim && let Some(end_granule) = last_granule {
-        let keep = end_granule.saturating_sub(u64::from(head.pre_skip));
+        let start_offset = initial_offset.unwrap_or(0);
+        let span = end_granule.saturating_sub(start_offset);
+        let keep = span.saturating_sub(u64::from(head.pre_skip));
         let kept = (out.len() / ch) as u64;
-        if keep > 0 && keep < kept {
+        if keep < kept {
             trailing_trimmed = kept - keep;
             out.truncate((keep as usize) * ch);
         }
@@ -175,6 +175,15 @@ fn decode_ogg_vorbis(
     let ch_u16 = u16::from(head.channels);
     let ch = usize::from(head.channels);
     limits.validate_stream(head.sample_rate, ch_u16)?;
+    let min_pkt_frames = usize::from(head.blocksize_0) / 2;
+    let max_pkt_samples = (usize::from(head.blocksize_1) / 2)
+        .checked_mul(ch)
+        .ok_or_else(|| overflow_err(limits))?;
+    limits.check_bytes(
+        max_pkt_samples
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| overflow_err(limits))?,
+    )?;
     if bos_is_eos {
         return Err(AudioError::MissingData);
     }
@@ -205,6 +214,7 @@ fn decode_ogg_vorbis(
     let max_samples = max_samples_for(limits, ch_u16);
     let mut pkt_buf = Vec::new();
     let mut decoded_frames = 0u64;
+    let mut primed = false;
     let mut last_granule: Option<u64> = None;
 
     if !headers_ended {
@@ -212,13 +222,19 @@ fn decode_ogg_vorbis(
             if pkt.serial != serial {
                 continue;
             }
-            pkt_buf.clear();
+            if primed {
+                let _min = checked_add_frames(decoded_frames, min_pkt_frames as u64, limits)?;
+                reserve_temp_samples(&mut pkt_buf, max_pkt_samples, out.len(), 0, limits)?;
+            } else {
+                pkt_buf.clear();
+            }
             let frames = dec
                 .decode_packet(&pkt.data, &mut pkt_buf)
                 .map_err(|e| map_vorbis_err(e, limits))?;
+            primed = true;
             decoded_frames = checked_add_frames(decoded_frames, frames as u64, limits)?;
             if !pkt_buf.is_empty() {
-                reserve_audio_samples(out, pkt_buf.len(), limits, max_samples)?;
+                reserve_audio_samples(out, pkt_buf.len(), 0, limits, max_samples)?;
                 out.extend_from_slice(&pkt_buf);
             }
             if pkt.granule_position.is_some() {

@@ -210,14 +210,35 @@ pub fn decode_flac_frame(
     out: &mut Vec<f32>,
 ) -> Result<usize, AudioError> {
     limits.validate_stream(info.sample_rate, info.channels)?;
+    let channels = usize::from(info.channels);
+    if !out.len().is_multiple_of(channels) {
+        return Err(AudioError::InvalidData);
+    }
+    let decoded_frames = (out.len() / channels) as u64;
+    decode_flac_frame_with_offset(frame, info, limits, decoded_frames, scratch, out)
+}
+
+/// Decodes a single FLAC frame while checking `raw_frames_decoded + block_size` against
+/// `limits.max_frames` independently of discarded samples removed from `out`.
+pub(crate) fn decode_flac_frame_with_offset(
+    frame: &[u8],
+    info: &FlacStreamInfo,
+    limits: &DecodeLimits,
+    raw_frames_decoded: u64,
+    scratch: &mut Vec<i64>,
+    out: &mut Vec<f32>,
+) -> Result<usize, AudioError> {
+    limits.validate_stream(info.sample_rate, info.channels)?;
+    let channels = usize::from(info.channels);
+    if !out.len().is_multiple_of(channels) {
+        return Err(AudioError::InvalidData);
+    }
     if frame.is_empty() {
         return Err(AudioError::UnexpectedEof);
     }
     let mut reader = BitReader::new(frame, 0);
     let header = parse_frame_header(&mut reader, frame, 0, info)?;
     validate_frame_header(&header, info)?;
-    let channels = usize::from(info.channels);
-    let decoded_frames = (out.len() / channels) as u64;
     decode_frame_body(
         &mut reader,
         frame,
@@ -225,7 +246,7 @@ pub fn decode_flac_frame(
         info,
         &header,
         limits,
-        decoded_frames,
+        raw_frames_decoded,
         out.len(),
         None,
         true,
@@ -292,8 +313,20 @@ fn decode_frame_body(
             needed: None,
             max: limits.max_bytes,
         })?;
-    let next_total_samples = limits.checked_sample_count(next_frames, info.channels)?;
+    if next_frames > limits.max_frames {
+        return Err(AudioError::FramesExceeded {
+            frames: next_frames,
+            max: limits.max_frames,
+        });
+    }
     let frame_samples = header.block_size * channels;
+    let next_total_samples = out
+        .len()
+        .checked_add(frame_samples)
+        .ok_or(AudioError::MemoryLimitExceeded {
+            needed: None,
+            max: limits.max_bytes,
+        })?;
     let scratch_samples = scratch.len().max(frame_samples);
     let scratch_bytes = scratch_samples
         .checked_mul(size_of::<i64>())
@@ -301,7 +334,12 @@ fn decode_frame_body(
             needed: None,
             max: limits.max_bytes,
         })?;
-    let out_bytes = next_total_samples.saturating_mul(size_of::<f32>());
+    let out_bytes = next_total_samples
+        .checked_mul(size_of::<f32>())
+        .ok_or(AudioError::MemoryLimitExceeded {
+            needed: None,
+            max: limits.max_bytes,
+        })?;
     let combined_bytes = out_bytes
         .checked_add(scratch_bytes)
         .ok_or(AudioError::MemoryLimitExceeded {
@@ -372,8 +410,7 @@ fn decode_frame_body(
             .max(next_total_samples);
         try_reserve_exact(out, initial)?;
     }
-    let additional = next_total_samples - out.len();
-    try_reserve_bounded(out, additional, max_out)?;
+    try_reserve_bounded(out, frame_samples, max_out)?;
 
     let scale = 1.0f64 / ((1u64 << (header.bits_per_sample - 1)) as f64);
     for i in 0..header.block_size {

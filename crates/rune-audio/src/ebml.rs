@@ -190,6 +190,7 @@ pub struct EbmlReader<'a> {
     pending: Vec<EbmlPacket<'a>>,
     pending_idx: usize,
     emitted_frames: u64,
+    block_id: u64,
 }
 
 impl<'a> EbmlReader<'a> {
@@ -293,6 +294,7 @@ impl<'a> EbmlReader<'a> {
             pending: Vec::new(),
             pending_idx: 0,
             emitted_frames: 0,
+            block_id: 0,
         })
     }
 
@@ -306,6 +308,12 @@ impl<'a> EbmlReader<'a> {
     #[inline]
     pub fn tracks(&self) -> &[EbmlTrack<'a>] {
         &self.info.tracks
+    }
+
+    /// Returns an identifier for the block that produced the most recently yielded packet.
+    #[inline]
+    pub(crate) const fn current_block_id(&self) -> u64 {
+        self.block_id
     }
 
     /// Returns the next unlaced audio frame from `Cluster` blocks (skipping non-audio tracks), or
@@ -487,15 +495,14 @@ impl<'a> EbmlReader<'a> {
             discard_padding,
         };
         let mut sizes = [0usize; MAX_EBML_LACED_FRAMES - 1];
-        match (flags >> 1) & 0x03 {
+        let pkt = match (flags >> 1) & 0x03 {
             0 => {
                 self.count_frame()?;
-                Ok(Some(make_packet(meta, body, 0, 1, None)))
+                make_packet(meta, body, 0, 1, None)
             }
             1 => {
                 let (count, off) = read_xiph_sizes(body, &mut sizes)?;
-                self.emit_sized_frames(meta, default_duration, &body[off..], &sizes[..count - 1])
-                    .map(Some)
+                self.emit_sized_frames(meta, default_duration, &body[off..], &sizes[..count - 1])?
             }
             2 => {
                 let &n_minus_1 = body.first().ok_or(AudioError::UnexpectedEof)?;
@@ -505,15 +512,15 @@ impl<'a> EbmlReader<'a> {
                     return Err(AudioError::InvalidChunk);
                 }
                 sizes[..count - 1].fill(rest.len() / count);
-                self.emit_sized_frames(meta, default_duration, rest, &sizes[..count - 1])
-                    .map(Some)
+                self.emit_sized_frames(meta, default_duration, rest, &sizes[..count - 1])?
             }
             _ => {
                 let (count, off) = read_ebml_sizes(body, &mut sizes)?;
-                self.emit_sized_frames(meta, default_duration, &body[off..], &sizes[..count - 1])
-                    .map(Some)
+                self.emit_sized_frames(meta, default_duration, &body[off..], &sizes[..count - 1])?
             }
-        }
+        };
+        self.block_id = self.block_id.wrapping_add(1);
+        Ok(Some(pkt))
     }
 
     fn emit_sized_frames(

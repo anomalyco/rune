@@ -9,6 +9,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::f64::consts::LOG2_10;
+use core::mem::size_of;
 
 use crate::error::{AudioError, try_reserve_exact};
 use crate::ogg::{OpusHead, parse_opus_head};
@@ -32,7 +33,7 @@ const DEFAULT_FRAME_48K: usize = F20;
 ///
 /// Supports mono and stereo (channel mapping family `0`), multi-frame packets (TOC codes `0..=3`),
 /// 0/1-byte DTX/PLC frames, mode transitions with 5 ms redundant CELT crossfading (RFC 6716
-/// §4.2.5), RFC 7845 `OpusHead`, and ISO BMFF `dOps` headers.
+/// §4.5.1), RFC 7845 `OpusHead`, and ISO BMFF `dOps` headers.
 #[derive(Clone, Debug)]
 pub struct OpusDecoder {
     channels: u8,
@@ -52,6 +53,12 @@ pub struct OpusDecoder {
 }
 
 impl OpusDecoder {
+    /// Returns the fixed heap scratch buffer size in bytes allocated for `channels` (`1..=2`).
+    #[inline]
+    pub const fn scratch_bytes(channels: u8) -> usize {
+        (MAX_FRAME_48K + F20 + F10 + F5) * (channels as usize) * size_of::<f32>()
+    }
+
     /// Creates a 48 kHz mono or stereo Opus decoder with zero `pre_skip` and unity output gain.
     ///
     /// Returns [`AudioError::UnsupportedFormat`] if `sample_rate != 48_000` or `channels > 2`,
@@ -385,6 +392,10 @@ impl OpusDecoder {
         let mut redundancy_bytes = 0usize;
 
         if mode != OpusMode::Celt {
+            if self.prev_mode == Some(OpusMode::Celt) {
+                // RFC 6716 §4.5.2: reset SILK predictor and resampler state after CELT.
+                self.silk.reset();
+            }
             let bw = silk_bandwidth(toc.bandwidth);
             let frame_ms = (frame_size / 48) as u8;
             let hybrid = mode == OpusMode::Hybrid;
@@ -396,7 +407,7 @@ impl OpusDecoder {
                 hybrid,
                 &mut self.pcm_buf[..total],
             )?;
-            // RFC 6716 §4.2.5: optional 5 ms redundant CELT frame at the tail of the packet.
+            // RFC 6716 §4.5.1: optional 5 ms redundant CELT frame at the tail of the packet.
             let total_bits = (len * 8) as i32;
             let extra = if hybrid { 20 } else { 0 };
             if rd.tell().saturating_add(17 + extra) <= total_bits {

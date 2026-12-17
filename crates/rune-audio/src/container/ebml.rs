@@ -1,5 +1,5 @@
 //! EBML / Matroska / WebM audio decoding (Opus, Vorbis, FLAC, and raw PCM) with `CodecDelay` and
-//! `DiscardPadding` trimming.
+//! `DiscardPadding` trimming across single-frame and multi-lace blocks.
 
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -14,8 +14,8 @@ use crate::probe::AudioFormat;
 use crate::vorbis::VorbisDecoder;
 
 use super::{
-    NS_PER_SEC, checked_add_frames, max_samples_for, opus_packet_frames, reserve_audio_samples,
-    scale_ticks,
+    NS_PER_SEC, checked_add_frames, max_samples_for, opus_packet_frames, overflow_err,
+    reserve_audio_samples, reserve_temp_samples, scale_ticks,
 };
 
 #[inline]
@@ -55,6 +55,9 @@ pub fn decode_pcm_packet(
     }
     let bps = validate_pcm_format(codec, bit_depth)?;
     let ch = usize::from(channels);
+    if !out.len().is_multiple_of(ch) {
+        return Err(AudioError::InvalidData);
+    }
     let bytes_per_frame = ch.checked_mul(bps).ok_or(AudioError::InvalidHeader)?;
     if !data.len().is_multiple_of(bytes_per_frame) {
         return Err(AudioError::InvalidData);
@@ -148,10 +151,12 @@ fn decode_ebml_opus(
     let ch_u16 = u16::from(head.channels);
     let ch = usize::from(head.channels);
     limits.validate_stream(opus::SAMPLE_RATE_HZ, ch_u16)?;
+    let scratch_bytes = OpusDecoder::scratch_bytes(head.channels);
+    limits.check_bytes(scratch_bytes)?;
     let mut dec = OpusDecoder::from_head(head)?;
     out.clear();
 
-    let mut leading_skip = if apply_trim {
+    let leading_skip = if apply_trim {
         let raw = if track.codec_delay > 0 {
             scale_ticks(track.codec_delay, opus::SAMPLE_RATE_HZ, NS_PER_SEC)
         } else {
@@ -163,28 +168,34 @@ fn decode_ebml_opus(
     };
     let max_samples = max_samples_for(limits, ch_u16);
     let mut pkt_buf = Vec::new();
-    let mut decoded_frames = 0u64;
-    let mut leading_trimmed = 0u64;
-    let mut trailing_trimmed = 0u64;
+    let mut raw_frames = 0u64;
+    let mut trim = BlockTrim::new(leading_skip, apply_trim);
 
     while let Some(pkt) = reader.next_packet()? {
         if pkt.track_number != track.track_number {
             continue;
         }
+        let block_id = reader.current_block_id();
         let pkt_frames = opus_packet_frames(pkt.data, dec.last_frame_size())?;
-        decoded_frames = checked_add_frames(decoded_frames, pkt_frames as u64, limits)?;
-        pkt_buf.clear();
+        raw_frames = checked_add_frames(raw_frames, pkt_frames as u64, limits)?;
+        let pkt_samples = pkt_frames
+            .checked_mul(ch)
+            .ok_or_else(|| overflow_err(limits))?;
+        reserve_temp_samples(&mut pkt_buf, pkt_samples, out.len(), scratch_bytes, limits)?;
         let n = dec.decode_packet(pkt.data, &mut pkt_buf)?;
-        append_ebml_trimmed(
+        trim.begin_packet(
+            block_id,
+            out.len(),
+            pkt.discard_padding,
+            opus::SAMPLE_RATE_HZ,
+        );
+        trim.append_buffered(
             &pkt_buf,
             n,
             ch,
             opus::SAMPLE_RATE_HZ,
-            apply_trim,
-            &mut leading_skip,
             pkt.discard_padding,
-            &mut leading_trimmed,
-            &mut trailing_trimmed,
+            scratch_bytes,
             limits,
             max_samples,
             out,
@@ -198,7 +209,7 @@ fn decode_ebml_opus(
         bits_per_sample: None,
         total_frames: Some((out.len() / ch) as u64),
     };
-    Ok((info, leading_trimmed, trailing_trimmed))
+    Ok((info, trim.leading_trimmed, trim.trailing_trimmed))
 }
 
 fn decode_ebml_vorbis(
@@ -216,11 +227,20 @@ fn decode_ebml_vorbis(
     let ch_u16 = u16::from(head.channels);
     let ch = usize::from(head.channels);
     limits.validate_stream(head.sample_rate, ch_u16)?;
+    let min_pkt_frames = usize::from(head.blocksize_0) / 2;
+    let max_pkt_samples = (usize::from(head.blocksize_1) / 2)
+        .checked_mul(ch)
+        .ok_or_else(|| overflow_err(limits))?;
+    limits.check_bytes(
+        max_pkt_samples
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| overflow_err(limits))?,
+    )?;
     let mut dec = VorbisDecoder::from_headers(headers[0], headers[1], headers[2])
         .map_err(|e| map_vorbis_err(e, limits))?;
     out.clear();
 
-    let mut leading_skip = if apply_trim && track.codec_delay > 0 {
+    let leading_skip = if apply_trim && track.codec_delay > 0 {
         usize::try_from(scale_ticks(track.codec_delay, head.sample_rate, NS_PER_SEC))
             .unwrap_or(usize::MAX)
     } else {
@@ -228,29 +248,34 @@ fn decode_ebml_vorbis(
     };
     let max_samples = max_samples_for(limits, ch_u16);
     let mut pkt_buf = Vec::new();
-    let mut decoded_frames = 0u64;
-    let mut leading_trimmed = 0u64;
-    let mut trailing_trimmed = 0u64;
+    let mut raw_frames = 0u64;
+    let mut primed = false;
+    let mut trim = BlockTrim::new(leading_skip, apply_trim);
 
     while let Some(pkt) = reader.next_packet()? {
         if pkt.track_number != track.track_number {
             continue;
         }
-        pkt_buf.clear();
+        let block_id = reader.current_block_id();
+        if primed {
+            let _min = checked_add_frames(raw_frames, min_pkt_frames as u64, limits)?;
+            reserve_temp_samples(&mut pkt_buf, max_pkt_samples, out.len(), 0, limits)?;
+        } else {
+            pkt_buf.clear();
+        }
         let n = dec
             .decode_packet(pkt.data, &mut pkt_buf)
             .map_err(|e| map_vorbis_err(e, limits))?;
-        decoded_frames = checked_add_frames(decoded_frames, n as u64, limits)?;
-        append_ebml_trimmed(
+        primed = true;
+        raw_frames = checked_add_frames(raw_frames, n as u64, limits)?;
+        trim.begin_packet(block_id, out.len(), pkt.discard_padding, head.sample_rate);
+        trim.append_buffered(
             &pkt_buf,
             n,
             ch,
             head.sample_rate,
-            apply_trim,
-            &mut leading_skip,
             pkt.discard_padding,
-            &mut leading_trimmed,
-            &mut trailing_trimmed,
+            0,
             limits,
             max_samples,
             out,
@@ -264,7 +289,7 @@ fn decode_ebml_vorbis(
         bits_per_sample: None,
         total_frames: Some((out.len() / ch) as u64),
     };
-    Ok((info, leading_trimmed, trailing_trimmed))
+    Ok((info, trim.leading_trimmed, trim.trailing_trimmed))
 }
 
 fn decode_ebml_flac(
@@ -279,27 +304,33 @@ fn decode_ebml_flac(
     limits.validate_stream(flac_info.sample_rate, flac_info.channels)?;
     out.clear();
     let mut scratch = Vec::new();
-    let mut leading_trimmed = 0u64;
-    let mut trailing_trimmed = 0u64;
+    let mut raw_frames = 0u64;
+    let mut trim = BlockTrim::new(0, apply_trim);
 
     while let Some(pkt) = reader.next_packet()? {
         if pkt.track_number != track.track_number {
             continue;
         }
+        let block_id = reader.current_block_id();
         let before = out.len();
-        let n = flac::decode_flac_frame(pkt.data, &flac_info, limits, &mut scratch, out)?;
-        if apply_trim && let Some(dp) = pkt.discard_padding {
-            apply_inline_discard(
-                out,
-                before,
-                n,
-                ch,
-                flac_info.sample_rate,
-                dp,
-                &mut leading_trimmed,
-                &mut trailing_trimmed,
-            );
-        }
+        let n = flac::decode_flac_frame_with_offset(
+            pkt.data,
+            &flac_info,
+            limits,
+            raw_frames,
+            &mut scratch,
+            out,
+        )?;
+        raw_frames = checked_add_frames(raw_frames, n as u64, limits)?;
+        trim.begin_packet(block_id, before, pkt.discard_padding, flac_info.sample_rate);
+        trim.apply_inline(
+            out,
+            before,
+            n,
+            ch,
+            flac_info.sample_rate,
+            pkt.discard_padding,
+        );
     }
 
     let info = AudioInfo {
@@ -309,7 +340,7 @@ fn decode_ebml_flac(
         bits_per_sample: Some(flac_info.bits_per_sample),
         total_frames: Some((out.len() / ch) as u64),
     };
-    Ok((info, leading_trimmed, trailing_trimmed))
+    Ok((info, trim.leading_trimmed, trim.trailing_trimmed))
 }
 
 fn decode_ebml_pcm(
@@ -320,16 +351,23 @@ fn decode_ebml_pcm(
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     limits.validate_stream(track.sample_rate, track.channels)?;
-    let _bps = validate_pcm_format(track.codec, track.bit_depth)?;
+    let bps = validate_pcm_format(track.codec, track.bit_depth)?;
     let ch = usize::from(track.channels);
+    let bytes_per_frame = ch.checked_mul(bps).ok_or(AudioError::InvalidHeader)?;
     out.clear();
-    let mut leading_trimmed = 0u64;
-    let mut trailing_trimmed = 0u64;
+    let mut raw_frames = 0u64;
+    let mut trim = BlockTrim::new(0, apply_trim);
 
     while let Some(pkt) = reader.next_packet()? {
         if pkt.track_number != track.track_number {
             continue;
         }
+        if !pkt.data.len().is_multiple_of(bytes_per_frame) {
+            return Err(AudioError::InvalidData);
+        }
+        let pkt_frames = pkt.data.len() / bytes_per_frame;
+        raw_frames = checked_add_frames(raw_frames, pkt_frames as u64, limits)?;
+        let block_id = reader.current_block_id();
         let before = out.len();
         let n = decode_pcm_packet(
             track.codec,
@@ -339,18 +377,8 @@ fn decode_ebml_pcm(
             limits,
             out,
         )?;
-        if apply_trim && let Some(dp) = pkt.discard_padding {
-            apply_inline_discard(
-                out,
-                before,
-                n,
-                ch,
-                track.sample_rate,
-                dp,
-                &mut leading_trimmed,
-                &mut trailing_trimmed,
-            );
-        }
+        trim.begin_packet(block_id, before, pkt.discard_padding, track.sample_rate);
+        trim.apply_inline(out, before, n, ch, track.sample_rate, pkt.discard_padding);
     }
 
     let info = AudioInfo {
@@ -360,75 +388,139 @@ fn decode_ebml_pcm(
         bits_per_sample: track.bit_depth,
         total_frames: Some((out.len() / ch) as u64),
     };
-    Ok((info, leading_trimmed, trailing_trimmed))
+    Ok((info, trim.leading_trimmed, trim.trailing_trimmed))
 }
 
-fn append_ebml_trimmed(
-    pkt_buf: &[f32],
-    frames: usize,
-    ch: usize,
-    sample_rate: u32,
-    apply_trim: bool,
-    leading_skip: &mut usize,
-    discard_padding: Option<i64>,
-    leading_trimmed: &mut u64,
-    trailing_trimmed: &mut u64,
-    limits: &DecodeLimits,
-    max_samples: usize,
-    out: &mut Vec<f32>,
-) -> Result<(), AudioError> {
-    let (mut start, mut end) = (0usize, frames);
-    if apply_trim {
-        let skip = (*leading_skip).min(end - start);
-        start += skip;
-        *leading_skip -= skip;
-        *leading_trimmed = leading_trimmed.saturating_add(skip as u64);
-        if let Some(dp) = discard_padding {
-            let count = usize::try_from(scale_ticks(dp.unsigned_abs(), sample_rate, NS_PER_SEC))
-                .unwrap_or(usize::MAX)
-                .min(end - start);
-            if dp > 0 {
-                end -= count;
-                *trailing_trimmed = trailing_trimmed.saturating_add(count as u64);
-            } else if dp < 0 {
-                start += count;
-                *leading_trimmed = leading_trimmed.saturating_add(count as u64);
-            }
+/// Tracks stream-level `CodecDelay` and per-block `DiscardPadding` across multi-lace EBML blocks.
+struct BlockTrim {
+    apply: bool,
+    leading_skip: usize,
+    block_id: u64,
+    block_start_len: usize,
+    block_leading: usize,
+    leading_trimmed: u64,
+    trailing_trimmed: u64,
+}
+
+impl BlockTrim {
+    #[inline]
+    const fn new(leading_skip: usize, apply: bool) -> Self {
+        Self {
+            apply,
+            leading_skip,
+            block_id: 0,
+            block_start_len: 0,
+            block_leading: 0,
+            leading_trimmed: 0,
+            trailing_trimmed: 0,
         }
     }
-    let slice = &pkt_buf[start * ch..end * ch];
-    if !slice.is_empty() {
-        reserve_audio_samples(out, slice.len(), limits, max_samples)?;
-        out.extend_from_slice(slice);
-    }
-    Ok(())
-}
 
-fn apply_inline_discard(
-    out: &mut Vec<f32>,
-    before_len: usize,
-    frames: usize,
-    ch: usize,
-    sample_rate: u32,
-    discard_padding: i64,
-    leading_trimmed: &mut u64,
-    trailing_trimmed: &mut u64,
-) {
-    let count = usize::try_from(scale_ticks(
-        discard_padding.unsigned_abs(),
-        sample_rate,
-        NS_PER_SEC,
-    ))
-    .unwrap_or(usize::MAX)
-    .min(frames);
-    if count == 0 {
-        return;
+    #[inline]
+    fn begin_packet(
+        &mut self,
+        block_id: u64,
+        out_len_before: usize,
+        discard_padding: Option<i64>,
+        sample_rate: u32,
+    ) {
+        if !self.apply {
+            return;
+        }
+        if block_id != self.block_id {
+            self.block_id = block_id;
+            self.block_start_len = out_len_before;
+            self.block_leading = 0;
+        }
+        if let Some(dp) = discard_padding
+            && dp < 0
+        {
+            self.block_leading =
+                usize::try_from(scale_ticks(dp.unsigned_abs(), sample_rate, NS_PER_SEC))
+                    .unwrap_or(usize::MAX);
+        }
     }
-    if discard_padding > 0 {
-        out.truncate(before_len + (frames - count) * ch);
-        *trailing_trimmed = trailing_trimmed.saturating_add(count as u64);
-    } else {
-        drop(out.drain(before_len..before_len + count * ch));
-        *leading_trimmed = leading_trimmed.saturating_add(count as u64);
+
+    fn append_buffered(
+        &mut self,
+        pkt_buf: &[f32],
+        frames: usize,
+        ch: usize,
+        sample_rate: u32,
+        discard_padding: Option<i64>,
+        overhead_bytes: usize,
+        limits: &DecodeLimits,
+        max_samples: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), AudioError> {
+        let (mut start, mut end) = (0usize, frames);
+        if self.apply {
+            let skip_codec = self.leading_skip.min(end - start);
+            start += skip_codec;
+            self.leading_skip -= skip_codec;
+            self.leading_trimmed = self.leading_trimmed.saturating_add(skip_codec as u64);
+
+            let skip_block = self.block_leading.min(end - start);
+            start += skip_block;
+            self.block_leading -= skip_block;
+            self.leading_trimmed = self.leading_trimmed.saturating_add(skip_block as u64);
+
+            if let Some(dp) = discard_padding
+                && dp > 0
+            {
+                let mut drop_trail =
+                    usize::try_from(scale_ticks(dp as u64, sample_rate, NS_PER_SEC))
+                        .unwrap_or(usize::MAX);
+                let from_pkt = drop_trail.min(end - start);
+                end -= from_pkt;
+                drop_trail -= from_pkt;
+                self.trailing_trimmed = self.trailing_trimmed.saturating_add(from_pkt as u64);
+
+                if drop_trail > 0 {
+                    let prev_in_block = out.len().saturating_sub(self.block_start_len) / ch;
+                    let from_prev = drop_trail.min(prev_in_block);
+                    out.truncate(out.len() - from_prev * ch);
+                    self.trailing_trimmed = self.trailing_trimmed.saturating_add(from_prev as u64);
+                }
+            }
+        }
+        let slice = &pkt_buf[start * ch..end * ch];
+        if !slice.is_empty() {
+            reserve_audio_samples(out, slice.len(), overhead_bytes, limits, max_samples)?;
+            out.extend_from_slice(slice);
+        }
+        Ok(())
+    }
+
+    fn apply_inline(
+        &mut self,
+        out: &mut Vec<f32>,
+        before_len: usize,
+        frames: usize,
+        ch: usize,
+        sample_rate: u32,
+        discard_padding: Option<i64>,
+    ) {
+        if !self.apply {
+            return;
+        }
+        let skip_block = self.block_leading.min(frames);
+        if skip_block > 0 {
+            drop(out.drain(before_len..before_len + skip_block * ch));
+            self.block_leading -= skip_block;
+            self.leading_trimmed = self.leading_trimmed.saturating_add(skip_block as u64);
+        }
+        if let Some(dp) = discard_padding
+            && dp > 0
+        {
+            let block_emitted = out.len().saturating_sub(self.block_start_len) / ch;
+            let drop_trail = usize::try_from(scale_ticks(dp as u64, sample_rate, NS_PER_SEC))
+                .unwrap_or(usize::MAX)
+                .min(block_emitted);
+            if drop_trail > 0 {
+                out.truncate(out.len() - drop_trail * ch);
+                self.trailing_trimmed = self.trailing_trimmed.saturating_add(drop_trail as u64);
+            }
+        }
     }
 }

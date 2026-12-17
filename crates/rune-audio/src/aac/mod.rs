@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use self::codebooks::{Codebooks, SubbandInfo, subband_info};
-use self::ics::{IcsFrame, Lcg, MAX_SFBS, MAX_WINDOWS, apply_joint_stereo};
+use self::ics::{IcsFrame, Lcg, MAX_SFBS, MAX_WINDOWS, apply_joint_stereo, skip_fill_element};
 use self::imdct::{Dsp, FRAME_SAMPLES, WindowShape};
 
 /// Maximum number of output channels supported by [`AacDecoder`] (`1..=6`).
@@ -564,13 +564,7 @@ impl DecoderCore {
                     }
                     br.skip_bits(count * 8)?;
                 }
-                ID_FIL => {
-                    let mut count = br.read_bits(4)? as usize;
-                    if count == 15 {
-                        count = count + (br.read_bits(8)? as usize) - 1;
-                    }
-                    br.skip_bits(count * 8)?;
-                }
+                ID_FIL => skip_fill_element(br)?,
                 ID_END => {
                     terminated = true;
                     break;

@@ -137,6 +137,7 @@ const RAW_TABLES: [&[u32]; NUM_CODEBOOKS] = [
 ];
 
 /// Returns the packed `(bit_len << 20) | codeword` slice for tree index `0..12`.
+#[allow(dead_code)] // Used by #[path] integration tests.
 pub const fn packed_table(tree_idx: usize) -> &'static [u32] {
     RAW_TABLES[tree_idx]
 }
