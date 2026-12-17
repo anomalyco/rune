@@ -247,7 +247,24 @@ pub(crate) use quit::relaunch;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub(crate) use rune_core::cold;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
-pub(crate) use rune_gpu as gpu;
+#[doc(hidden)]
+pub mod gpu {
+    pub use rune_gpu::*;
+
+    /// Lazily installs the `rune-wgsl` runtime WGSL compiler hook table into `rune-gpu` across all
+    /// native backends when `wgsl-compiler` is enabled.
+    #[inline]
+    pub fn register_wgsl_compiler() {
+        rune_render::register_wgsl_compiler();
+    }
+
+    /// Lazily installs the `rune-wgsl` runtime WGSL compiler hook table for Metal and other native
+    /// backends when `wgsl-compiler` is enabled.
+    #[inline]
+    pub fn register_metal_wgsl_compiler() {
+        rune_render::register_wgsl_compiler();
+    }
+}
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub(crate) use rune_image::pixels;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]

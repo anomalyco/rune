@@ -18,6 +18,7 @@ PUBLISH_SCRIPT = REPO_ROOT / "scripts" / "publish-crates.sh"
 TEST_VERSION = "0.0.0-dev.99"
 
 EXPECTED_CRATES = [
+    ("crates/rune-wgsl", "rune-wgsl", "rune-ui-wgsl", "rune_ui_wgsl", "MIT"),
     ("crates/rune-motion", "rune-motion", "rune-ui-motion", "rune_ui_motion", "MIT"),
     ("crates/rune-justify", "rune-justify", "rune-ui-justify", "rune_ui_justify", "MIT"),
     ("crates/rune-json", "rune-json", "rune-ui-json", "rune_ui_json", "MIT"),
@@ -78,7 +79,7 @@ EXPECTED_CRATES = [
     ("crates/rune-kit", "rune-kit", "rune-ui-kit", "rune_kit", "MIT"),
 ]
 
-COMPANIONS = EXPECTED_CRATES[46:]
+COMPANIONS = EXPECTED_CRATES[47:]
 
 FAKE_CARGO_PY = """\
 import io
@@ -200,10 +201,10 @@ class PublishCratesTests(unittest.TestCase):
                 f"STDOUT:\n{cls.result.stdout}\nSTDERR:\n{cls.result.stderr}"
             )
 
-    def test_staged_workspace_has_52_members_and_rewritten_deps(self) -> None:
+    def test_staged_workspace_has_53_members_and_rewritten_deps(self) -> None:
         root = tomllib.loads((self.stage_dir / "src" / "Cargo.toml").read_text(encoding="utf-8"))
         expected_dirs = [row[0] for row in EXPECTED_CRATES]
-        self.assertEqual(len(expected_dirs), 52)
+        self.assertEqual(len(expected_dirs), 53)
         self.assertEqual(root["workspace"]["members"], expected_dirs)
         self.assertEqual(root["workspace"]["default-members"], expected_dirs)
 

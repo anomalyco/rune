@@ -47,7 +47,7 @@ impl fmt::Display for ShaderError {
         match self {
             Self::InvalidBytecode(reason) => write!(f, "invalid DXBC/DXIL bytecode: {reason}"),
             Self::NoWgslCompiler => {
-                f.write_str("WGSL shader compilation requires registering Dx12WgslCompilerHooks")
+                f.write_str("WGSL shader compilation requires enabling `wgsl-compiler` and calling `register_wgsl_compiler()` (or registering Dx12WgslCompilerHooks)")
             }
             Self::CompilerUnavailable(msg) => write!(f, "DX12 shader compiler unavailable: {msg}"),
             Self::CompileFailed(msg) => write!(f, "DX12 shader compile failed: {msg}"),
@@ -96,17 +96,16 @@ pub fn register_wgsl_compiler(hooks: Dx12WgslCompilerHooks) -> bool {
     WGSL_HOOKS.set(hooks).is_ok()
 }
 
-/// Returns the currently registered WGSL compiler hook, if any, lazily installing the built-in
-/// `rune_gpu::wgsl` hook when `rune_core::render_used::wgsl_compiler_used` is latched and
-/// `wgsl-compiler` is enabled.
+/// Returns the currently registered WGSL compiler hook, if any, lazily bridging an installed
+/// [`crate::wgsl_hooks`] table when `wgsl-compiler` is enabled.
 #[inline]
 pub fn wgsl_compiler() -> Option<Dx12WgslCompilerHooks> {
     if let Some(hooks) = WGSL_HOOKS.get().copied() {
         return Some(hooks);
     }
     #[cfg(feature = "wgsl-compiler")]
-    if crate::wgsl::hooks::wgsl_hooks_or_lazy_for(crate::wgsl::hooks::HOOK_HLSL).is_some() {
-        let _ = install_hook_bridge();
+    if crate::wgsl_hooks::wgsl_hooks_for(crate::wgsl_hooks::HOOK_HLSL).is_some() {
+        let _installed = install_hook_bridge();
         return WGSL_HOOKS.get().copied();
     }
     None
@@ -127,9 +126,9 @@ fn compile_dx12_via_hooks(
     bindings: &RootSignatureBindings,
     constants: &[(&str, f64)],
 ) -> Result<Vec<u8>, String> {
-    let table = crate::wgsl::hooks::wgsl_hooks_for(crate::wgsl::hooks::HOOK_HLSL)
+    let table = crate::wgsl_hooks::wgsl_hooks_for(crate::wgsl_hooks::HOOK_HLSL)
         .ok_or_else(|| ShaderError::NoWgslCompiler.to_string())?;
-    let req = crate::wgsl::hooks::HlslEmitRequest {
+    let req = crate::wgsl_hooks::HlslEmitRequest {
         source,
         entry_point: Some(entry_point),
         resource_map: &bindings.resource_map,

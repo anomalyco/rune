@@ -288,7 +288,7 @@ fn gpu_filtered_backdrop_blur_matches_cpu_boot_on_opaque_and_alpha_modifying_mat
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
-    use rune_gpu::wgsl::{FieldBinding, parse_and_validate, struct_layout};
+    use rune_wgsl::{FieldBinding, parse_and_validate, struct_layout};
 
     assert_eq!(size_of::<BackdropCompositeUniform>(), 96);
     assert!(align_of::<BackdropCompositeUniform>() <= 16);

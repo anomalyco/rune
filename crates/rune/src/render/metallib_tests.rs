@@ -9,6 +9,7 @@ use super::*;
 #[test]
 #[ignore]
 fn dump_uber_msl() {
+    crate::gpu::register_wgsl_compiler();
     let wgsl = uber_wgsl();
     let wgsl_hash = uber_wgsl_hash(&wgsl);
     println!("---BEGIN_WGSL_BLAKE3---\n{}\n---END_WGSL_BLAKE3---", wgsl_hash.to_hex());

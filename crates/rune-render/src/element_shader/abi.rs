@@ -421,7 +421,7 @@ pub fn build_pipeline(
     full.push('\n');
     full.push_str(spec.source());
     let pipeline = {
-        rune_gpu::register_wgsl_compiler();
+        crate::register_wgsl_compiler();
         let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("element shader"),
             source: rune_gpu::ShaderSource::Wgsl(full.into()),

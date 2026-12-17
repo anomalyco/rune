@@ -16,6 +16,7 @@ bytemuck = { workspace = true }
 rune = { workspace = true, default-features = true }
 rune-font = { workspace = true }
 rune-svg = { workspace = true }
+rune-wgsl = { workspace = true }
 rune-codecs = { workspace = true, default-features = false }
 
 [[test]]

@@ -642,7 +642,7 @@ impl super::Renderer {
     /// already cached, broken, in-flight, or lost.
     pub fn prewarm_shader(&mut self, device: &rune_gpu::Device, spec: &ShaderSpec) {
         hooks::register_element_shader_render();
-        rune_gpu::register_wgsl_compiler();
+        crate::register_wgsl_compiler();
         if self.is_element_shader_host_lost() {
             return;
         }

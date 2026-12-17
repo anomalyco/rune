@@ -95,8 +95,9 @@ pub mod vulkan;
 pub use crate::vulkan::vk_ffi as vk;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub mod webgpu;
-#[cfg(feature = "wgsl-compiler")]
-pub mod wgsl;
+pub mod wgsl_hooks;
+#[cfg(all(test, feature = "wgsl-compiler"))]
+mod wgsl_hooks_tests;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
@@ -214,21 +215,31 @@ pub fn register_effects_metallib() {
 /// No-op on non-Apple targets or when `metal-wgsl-compiler` is disabled.
 #[inline]
 pub fn register_metal_wgsl_compiler() {
+    #[cfg(all(test, feature = "wgsl-compiler"))]
+    {
+        let _installed = wgsl_hooks_tests::install_test_wgsl_hooks();
+    }
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     metal::register_wgsl_compiler();
-    #[cfg(all(not(target_vendor = "apple"), feature = "wgsl-compiler"))]
-    let _ = wgsl::register_runtime_hooks();
 }
 
-/// Registers the lazy runtime WGSL compiler hook across all native backends
-/// (Metal on Apple, `rune_gpu::wgsl` on DX12/Vulkan). Lean apps using only precompiled
-/// built-in shaders never call this so Thin LTO strips the runtime translator. No-op when
-/// `wgsl-compiler` is disabled.
+/// Wires registered [`wgsl_hooks`] into the active native backend adapters (Metal on Apple, DX12
+/// on Windows, Vulkan on Linux/Android). Callers providing the first-party compiler install
+/// `rune-wgsl` first via [`wgsl_hooks::install_wgsl_hooks`] (or call
+/// `rune_render::register_wgsl_compiler()` / `rune::gpu::register_wgsl_compiler()`).
+/// Lean apps using only precompiled built-in shaders never call this so Thin LTO strips
+/// `rune-wgsl`. No-op when `wgsl-compiler` is disabled or no hook table is installed.
 #[inline]
 pub fn register_wgsl_compiler() {
+    #[cfg(all(test, feature = "wgsl-compiler"))]
+    {
+        let _installed = wgsl_hooks_tests::install_test_wgsl_hooks();
+    }
     register_metal_wgsl_compiler();
-    #[cfg(feature = "wgsl-compiler")]
-    let _ = wgsl::register_runtime_hooks();
+    #[cfg(all(target_os = "windows", feature = "wgsl-compiler"))]
+    if wgsl_hooks::wgsl_hooks_for(wgsl_hooks::HOOK_HLSL).is_some() {
+        let _installed = dx12::shader::install_hook_bridge();
+    }
 }
 
 /// Whether `device` belongs to Rune's native Apple Metal backend and allocates sampled textures

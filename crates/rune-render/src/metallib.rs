@@ -446,6 +446,7 @@ pub fn with_metallib_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     feature = "metal-wgsl-compiler",
 ))]
 pub fn native_uber_msl(wgsl: &str) -> [String; 2] {
+    crate::register_wgsl_compiler();
     let (vs, fs) = rune_gpu::metal::render_msl(wgsl, &[&uber_bind_entries()], NATIVE_MSL_VERSION).expect("render_msl");
     [vs, fs]
 }

@@ -38,8 +38,8 @@ ogg-audio = ["ios-media", "macos-media", "dep:rune-audio"]
 # `default-features = false`), `SurfaceRenderer` stays uninhabited, `video.wgsl` and the
 # `web-sys` media bindings are omitted, and `Player` fails as unsupported. No effect on native.
 web-video = ["dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
-# Enable runtime WGSL compilation/validation via `rune-gpu/wgsl-compiler` (implied by `default`).
-wgsl-compiler = ["rune-gpu/wgsl-compiler"]
+# Enable runtime WGSL compilation/validation via `rune-wgsl` and `rune-gpu/wgsl-compiler` (implied by `default`).
+wgsl-compiler = ["dep:rune-wgsl", "rune-gpu/wgsl-compiler"]
 # Deprecated no-op alias (Apple uses direct Metal).
 wgpu-metal-fallback = []
 # Windows: video/audio playback (`Player`), media probing (`probe_media`), thumbnail extraction
@@ -57,6 +57,7 @@ rune-core = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-staging = { workspace = true }
+rune-wgsl = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 
