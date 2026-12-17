@@ -14,17 +14,21 @@ mod builtins;
 mod helpers;
 mod io;
 mod matrix;
+mod ptr;
 mod storage;
 mod texture;
 #[cfg(test)]
 mod binding_tests;
 #[cfg(test)]
 mod codegen_tests;
+#[cfg(test)]
+mod ptr_binding_tests;
 use bindings::{
     Reachability, collect_reachability, collect_stmt_local_names, topo_sorted_reachable_helpers,
 };
 use helpers::*;
 use io::{hlsl_param_io, hlsl_return_io};
+use ptr::{PtrTarget, collect_io_struct_kinds};
 use super::{WgslError, WgslStage};
 
 /// Options controlling WGSL -> HLSL SM 5.1 translation.
@@ -82,7 +86,8 @@ pub(super) struct HlslWriter<'a> {
     pub(super) global_array_elems: HashMap<String, String>,
     pub(super) locals: HashMap<String, String>,
     pub(super) local_array_elems: HashMap<String, String>,
-    local_renames: HashMap<String, String>,
+    pub(super) ptr_lets: HashMap<String, PtrTarget>,
+    pub(super) local_renames: HashMap<String, String>,
     reserved_names: HashSet<String>,
     local_rename_counter: u64,
     pub(super) const_map: HashMap<&'a str, &'a ConstDecl>,
@@ -92,7 +97,9 @@ pub(super) struct HlslWriter<'a> {
     continuing_stack: Vec<HlslLoopFrame>,
     pub(super) in_function_body: bool,
     pub(super) hoisted_stmts: RefCell<Vec<String>>,
+    pub(super) ptr_idx_pre_decls: RefCell<Option<Vec<String>>>,
     temp_counter: Cell<u64>,
+    pub(super) emit_error: RefCell<Option<WgslError>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,35 +112,14 @@ pub(super) enum IoKind {
 impl<'a> HlslWriter<'a> {
     pub(super) fn new(module: &'a ValidatedModule, opts: &'a HlslOptions) -> Self {
         let struct_names = module.structs().keys().cloned().collect();
-        let mut io_struct_kinds = HashMap::new();
-        for f in &module.ast.functions {
-            let Some(st) = entry_stage(&f.attrs) else { continue };
-            for p in &f.params {
-                if let TypeExpr::Named(sn) = &p.ty
-                    && module.structs().contains_key(sn)
-                {
-                    let kind = match st {
-                        WgslStage::Vertex => IoKind::VertexInput,
-                        _ => IoKind::InterStage,
-                    };
-                    io_struct_kinds.insert(sn.clone(), kind);
-                }
-            }
-            if let Some(TypeExpr::Named(sn)) = &f.return_ty
-                && module.structs().contains_key(sn)
-            {
-                let kind = match st {
-                    WgslStage::Fragment => IoKind::FragmentOutput,
-                    _ => IoKind::InterStage,
-                };
-                io_struct_kinds.insert(sn.clone(), kind);
-            }
-        }
+        let io_struct_kinds = collect_io_struct_kinds(module, opts.entry_point.as_deref());
         let reachable = collect_reachability(module, opts.entry_point.as_deref());
         let mut buffer_structs = HashSet::new();
         let mut raw_storage = HashMap::new();
         for g in module.globals() {
-            if matches!(g.space, AddressSpace::Uniform | AddressSpace::Immediate) {
+            if matches!(g.space, AddressSpace::Uniform | AddressSpace::Immediate)
+                && reachable.includes_global(&g.name)
+            {
                 collect_hlsl_buffer_structs(&g.ty, module, &mut buffer_structs);
             }
             if g.space == AddressSpace::Storage && reachable.includes_global(&g.name) {
@@ -153,6 +139,7 @@ impl<'a> HlslWriter<'a> {
             global_array_elems: HashMap::new(),
             locals: HashMap::new(),
             local_array_elems: HashMap::new(),
+            ptr_lets: HashMap::new(),
             local_renames: HashMap::new(),
             reserved_names: HashSet::new(),
             local_rename_counter: 0,
@@ -163,7 +150,9 @@ impl<'a> HlslWriter<'a> {
             continuing_stack: Vec::new(),
             in_function_body: false,
             hoisted_stmts: RefCell::new(Vec::new()),
+            ptr_idx_pre_decls: RefCell::new(None),
             temp_counter: Cell::new(0),
+            emit_error: RefCell::new(None),
         }
     }
 
@@ -188,7 +177,7 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
-    fn flush_hoisted(&mut self, pad: &str) {
+    pub(super) fn flush_hoisted(&mut self, pad: &str) {
         let stmts = self.take_hoisted();
         self.write_hoisted(&stmts, pad);
     }
@@ -242,17 +231,22 @@ impl<'a> HlslWriter<'a> {
                 self.write_function(f, Some(stage))?;
             }
         }
+        if let Some(err) = self.emit_error.borrow_mut().take() {
+            return Err(err);
+        }
         Ok(())
     }
 
     fn write_function(&mut self, f: &FnDecl, stage: Option<WgslStage>) -> Result<(), WgslError> {
         self.locals.clear();
         self.local_array_elems.clear();
+        self.ptr_lets.clear();
         self.local_renames.clear();
         self.reserved_names.clear();
         self.local_rename_counter = 0;
         self.continuing_stack.clear();
         self.hoisted_stmts.borrow_mut().clear();
+        *self.ptr_idx_pre_decls.borrow_mut() = None;
         self.temp_counter.set(0);
         for g in self.module.globals() {
             self.reserved_names.insert(g.name.clone());
@@ -268,6 +262,7 @@ impl<'a> HlslWriter<'a> {
         }
         for s in &self.module.ast.structs {
             self.reserved_names.insert(s.name.clone());
+            self.reserved_names.insert(hlsl_ident(&s.name));
         }
         for decl in &self.module.ast.functions {
             self.reserved_names.insert(decl.name.clone());
@@ -306,15 +301,25 @@ impl<'a> HlslWriter<'a> {
             } else {
                 ("", String::new())
             };
-            if let Some((base_ty, dims, elem_ty)) = self.resolve_hlsl_type_array_dims(&p.ty) {
+            let (ptr_mod, base_ty, dims, arr_elem, is_ptr) =
+                if let Some((q, b, d, e)) = self.resolve_hlsl_ptr_param(&p.ty) {
+                    (q, b, d, e, true)
+                } else if let Some((b, d, e)) = self.resolve_hlsl_type_array_dims(&p.ty) {
+                    ("", b, d, Some(e), false)
+                } else {
+                    ("", self.hlsl_type_expr(&p.ty), String::new(), None, false)
+                };
+            let pname = self.alloc_local_ident(&p.name);
+            if let Some(elem_ty) = arr_elem {
                 self.locals.remove(&p.name);
                 self.local_array_elems.insert(p.name.clone(), elem_ty);
-                write!(self.out, "{mods}{base_ty} {}{dims}{sem}", hlsl_ident(&p.name)).ok();
             } else {
-                let ty = self.hlsl_type_expr(&p.ty);
-                self.locals.insert(p.name.clone(), ty.clone());
-                write!(self.out, "{mods}{ty} {}{sem}", hlsl_ident(&p.name)).ok();
+                self.locals.insert(p.name.clone(), base_ty.clone());
             }
+            if is_ptr {
+                self.ptr_lets.insert(p.name.clone(), PtrTarget::Lvalue(pname.clone()));
+            }
+            write!(self.out, "{mods}{ptr_mod}{base_ty} {pname}{dims}{sem}").ok();
         }
         writeln!(self.out, "){ret_sem} {{").ok();
         self.in_function_body = true;
@@ -333,18 +338,21 @@ impl<'a> HlslWriter<'a> {
     }
 
     fn alloc_local_ident(&mut self, name: &str) -> String {
-        let shadows = self.locals.contains_key(name)
-            || self.local_array_elems.contains_key(name)
+        let escaped = hlsl_ident(name);
+        let shadows_ident = |other: &str| hlsl_ident(other) == escaped;
+        let shadows = self.locals.keys().any(|k| shadows_ident(k))
+            || self.local_array_elems.keys().any(|k| shadows_ident(k))
+            || self.ptr_lets.keys().any(|k| shadows_ident(k))
             || self
                 .module
                 .globals()
                 .iter()
-                .any(|g| g.name == name && self.reachable.includes_global(&g.name))
-            || self.const_map.contains_key(name)
-            || self.module.ast.overrides.iter().any(|o| o.name == name);
+                .any(|g| self.reachable.includes_global(&g.name) && shadows_ident(&g.name))
+            || self.const_map.keys().any(|k| shadows_ident(*k))
+            || self.module.ast.overrides.iter().any(|o| shadows_ident(&o.name));
         if !shadows {
             self.local_renames.remove(name);
-            return hlsl_ident(name);
+            return escaped;
         }
         loop {
             let candidate = format!("_rune_loc_{name}_{}", self.local_rename_counter);
@@ -361,15 +369,11 @@ impl<'a> HlslWriter<'a> {
     }
 
     fn write_scoped_stmts(&mut self, stmts: &[Stmt], indent: usize) -> Result<(), WgslError> {
-        let saved_locals = self.locals.clone();
-        let saved_arrays = self.local_array_elems.clone();
-        let saved_renames = self.local_renames.clone();
+        let saved = self.save_local_scope();
         for s in stmts {
             self.write_stmt(s, indent)?;
         }
-        self.locals = saved_locals;
-        self.local_array_elems = saved_arrays;
-        self.local_renames = saved_renames;
+        self.restore_local_scope(saved);
         Ok(())
     }
 
@@ -380,6 +384,9 @@ impl<'a> HlslWriter<'a> {
                 writeln!(self.out, "{pad}{{").ok();
                 self.write_scoped_stmts(stmts, indent + 1)?;
                 writeln!(self.out, "{pad}}}").ok();
+            }
+            Stmt::Let { name, init, .. } if self.try_bind_ptr_let(name, init) => {
+                self.flush_hoisted(&pad);
             }
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
                 let decl = self.format_local_decl(name, ty.as_ref(), Some(init), true, "float")?;
@@ -546,9 +553,7 @@ impl<'a> HlslWriter<'a> {
         indent: usize,
         pad: &str,
     ) -> Result<(), WgslError> {
-        let saved_locals = self.locals.clone();
-        let saved_arrays = self.local_array_elems.clone();
-        let saved_renames = self.local_renames.clone();
+        let saved = self.save_local_scope();
         let init_s = match init {
             Some(s) => self.inline_simple_stmt(s)?,
             None => String::new(),
@@ -597,9 +602,7 @@ impl<'a> HlslWriter<'a> {
             }
         }
         writeln!(self.out, "{pad}}}").ok();
-        self.locals = saved_locals;
-        self.local_array_elems = saved_arrays;
-        self.local_renames = saved_renames;
+        self.restore_local_scope(saved);
         Ok(())
     }
 
@@ -612,15 +615,24 @@ impl<'a> HlslWriter<'a> {
         let flag = self.alloc_continuing_flag();
         let pre_pad = "    ".repeat(indent + 1);
         let body_pad = "    ".repeat(indent + 2);
-        let saved_locals = self.locals.clone();
-        let saved_arrays = self.local_array_elems.clone();
-        let saved_renames = self.local_renames.clone();
+        let saved = self.save_local_scope();
         let saved_out = std::mem::take(&mut self.out);
         let mut pre_decls = Vec::new();
         self.continuing_stack.push(HlslLoopFrame::Continuing(flag.clone()));
         let mut body_res = Ok(());
         for s in body {
             let r = match s {
+                Stmt::Let { name, init, .. }
+                    if self.try_bind_loop_ptr_let(
+                        name,
+                        init,
+                        &pre_pad,
+                        &body_pad,
+                        &mut pre_decls,
+                    ) =>
+                {
+                    Ok(())
+                }
                 Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
                     self.emit_hoisted_loop_decl(name, ty.as_ref(), Some(init), &pre_pad, &body_pad, &mut pre_decls)
                 }
@@ -651,9 +663,7 @@ impl<'a> HlslWriter<'a> {
             self.write_stmt(s, indent + 1)?;
         }
         self.continuing_stack.pop();
-        self.locals = saved_locals;
-        self.local_array_elems = saved_arrays;
-        self.local_renames = saved_renames;
+        self.restore_local_scope(saved);
         Ok(())
     }
 
@@ -678,6 +688,7 @@ impl<'a> HlslWriter<'a> {
             };
             self.flush_hoisted(body_pad);
             let decl_name = self.alloc_local_ident(name);
+            self.ptr_lets.remove(name);
             self.locals.remove(name);
             self.local_array_elems.insert(name.to_owned(), elem_ty.clone());
             pre_decls.push(format!("{pre_pad}{elem_ty} {decl_name}[{len}] = ({elem_ty}[{len}])0;"));
@@ -706,6 +717,7 @@ impl<'a> HlslWriter<'a> {
         let rhs = init.map(|e| self.emit_expr(e));
         self.flush_hoisted(body_pad);
         let decl_name = self.alloc_local_ident(name);
+        self.ptr_lets.remove(name);
         self.local_array_elems.remove(name);
         self.locals.insert(name.to_owned(), ty_str.clone());
         pre_decls.push(format!("{pre_pad}{ty_str} {decl_name} = ({ty_str})0;"));
@@ -726,6 +738,7 @@ impl<'a> HlslWriter<'a> {
         let kw = if is_const { "const " } else { "" };
         if let Some((elem_ty, len, rhs)) = self.try_format_array_init(ty, init) {
             let decl_name = self.alloc_local_ident(name);
+            self.ptr_lets.remove(name);
             self.locals.remove(name);
             self.local_array_elems.insert(name.to_owned(), elem_ty.clone());
             return Ok(format!("{kw}{elem_ty} {decl_name}[{len}] = {rhs}"));
@@ -741,6 +754,7 @@ impl<'a> HlslWriter<'a> {
             .unwrap_or_else(|| default_ty.to_owned());
         let rhs = init.map(|e| self.emit_expr(e));
         let decl_name = self.alloc_local_ident(name);
+        self.ptr_lets.remove(name);
         self.local_array_elems.remove(name);
         self.locals.insert(name.to_owned(), ty_str.clone());
         Ok(match rhs {

@@ -272,7 +272,9 @@ impl<'a> HlslWriter<'a> {
             }
         }
         for g in self.module.globals() {
-            if matches!(g.space, AddressSpace::Uniform | AddressSpace::Immediate) {
+            if matches!(g.space, AddressSpace::Uniform | AddressSpace::Immediate)
+                && self.reachable.includes_global(&g.name)
+            {
                 record_array_mat_cx2(&g.ty, &mut needed);
             }
         }
@@ -325,8 +327,9 @@ impl<'a> HlslWriter<'a> {
             return;
         }
         let mut has_array_field = false;
+        let sid = hlsl_ident(&s.name);
         let mut split_mats: Vec<(String, u8, Scalar)> = Vec::new();
-        writeln!(self.out, "struct {} {{", s.name).ok();
+        writeln!(self.out, "struct {sid} {{").ok();
         let mut cursor = 0u32;
         let mut pad_idx = 0u32;
         for (idx, f) in s.fields.iter().enumerate() {
@@ -374,15 +377,13 @@ impl<'a> HlslWriter<'a> {
             let cols: Vec<String> = (0..*c).map(|i| format!("_s.{fid}_col{i}")).collect();
             writeln!(
                 self.out,
-                "{sty}{c}x2 _rune_mat_{}_{fid}({} _s) {{ return {sty}{c}x2({}); }}",
-                s.name,
-                s.name,
+                "{sty}{c}x2 _rune_mat_{sid}_{fid}({sid} _s) {{ return {sty}{c}x2({}); }}",
                 cols.join(", ")
             )
             .ok();
         }
         if !has_array_field {
-            write!(self.out, "{} _ctor_{}(", s.name, s.name).ok();
+            write!(self.out, "{sid} _ctor_{sid}(").ok();
             for (idx, f) in s.fields.iter().enumerate() {
                 if idx > 0 {
                     self.out.push_str(", ");
@@ -390,7 +391,7 @@ impl<'a> HlslWriter<'a> {
                 write!(self.out, "{} _a{idx}", self.hlsl_type_expr(&f.ty)).ok();
             }
             writeln!(self.out, ") {{").ok();
-            writeln!(self.out, "    {} _r = ({})0;", s.name, s.name).ok();
+            writeln!(self.out, "    {sid} _r = ({sid})0;").ok();
             for (idx, f) in s.fields.iter().enumerate() {
                 let fid = hlsl_ident(&f.name);
                 let fl = layout.and_then(|sl| sl.fields.get(idx));
@@ -542,10 +543,11 @@ impl<'a> HlslWriter<'a> {
 
     pub(super) fn try_emit_split_mat_member_read(&self, base: &Expr, field: &str) -> Option<String> {
         let base_ty = self.infer_hlsl_expr_type(base);
-        if !self.buffer_structs.contains(&base_ty) {
+        let raw = self.raw_struct_name(&base_ty)?;
+        if !self.buffer_structs.contains(raw) {
             return None;
         }
-        let sl = self.module.struct_layout(&base_ty)?;
+        let sl = self.module.struct_layout(raw)?;
         let fl = sl.fields.iter().find(|f| f.name == field)?;
         matches!(fl.ty, Type::Mat(_, 2, _))
             .then(|| format!("_rune_mat_{base_ty}_{}({})", hlsl_ident(field), self.emit_expr(base)))
@@ -559,10 +561,11 @@ impl<'a> HlslWriter<'a> {
     ) -> Option<String> {
         let Expr::Member { base, field } = lhs else { return None };
         let base_ty = self.infer_hlsl_expr_type(base);
-        if !self.buffer_structs.contains(&base_ty) {
+        let raw = self.raw_struct_name(&base_ty)?;
+        if !self.buffer_structs.contains(raw) {
             return None;
         }
-        let sl = self.module.struct_layout(&base_ty)?;
+        let sl = self.module.struct_layout(raw)?;
         let fl = sl.fields.iter().find(|f| f.name == *field)?;
         let Type::Mat(c, 2, sc) = fl.ty else { return None };
         let b = self.emit_lhs_cached(base);
@@ -608,10 +611,11 @@ impl<'a> HlslWriter<'a> {
             }
             Expr::Member { base: owner, field } => {
                 let owner_ty = self.infer_hlsl_expr_type(owner);
-                if !self.buffer_structs.contains(&owner_ty) {
+                let raw = self.raw_struct_name(&owner_ty)?;
+                if !self.buffer_structs.contains(raw) {
                     return None;
                 }
-                let sl = self.module.struct_layout(&owner_ty)?;
+                let sl = self.module.struct_layout(raw)?;
                 let fl = sl.fields.iter().find(|f| f.name == *field)?;
                 let Type::Array { elem, .. } = &fl.ty else { return None };
                 let Type::Mat(c, 2, sc) = **elem else { return None };

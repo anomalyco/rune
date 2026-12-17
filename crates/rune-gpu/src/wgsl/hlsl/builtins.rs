@@ -7,7 +7,8 @@ use std::fmt::Write as _;
 
 use super::HlslWriter;
 use super::helpers::{HLSL_SIGN_HELPERS, format_hlsl_f32, hlsl_ident, is_abstract_literal};
-use super::storage::unwrap_addr_of;
+use super::ptr::PtrTarget;
+use super::storage::{raw_load_expr, unwrap_addr_of};
 use crate::wgsl::ast::{
     AssignOp, BinOp, Expr, Literal, Module, Stmt, TemplateArg, TypeExpr, UnOp, module_calls_builtin,
 };
@@ -526,18 +527,25 @@ impl<'a> HlslWriter<'a> {
             Expr::Lit(Literal::Int(v, Some('u'))) => format!("{}u", *v as u32),
             Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
             Expr::Lit(Literal::Float(v, _)) => format_hlsl_f32(*v),
-            Expr::Ident(name) => self
-                .try_emit_raw_storage_ident_load(name)
-                .unwrap_or_else(|| self.emit_local_ident(name)),
-            Expr::Unary { op, expr } => {
-                let op_s = match op {
-                    UnOp::Neg => "-",
-                    UnOp::Not => "!",
-                    UnOp::BitNot => "~",
-                    UnOp::AddrOf | UnOp::Deref => "",
-                };
-                format!("({op_s}{})", self.emit_expr(expr))
-            }
+            Expr::Ident(name) => match self.ptr_lets.get(name) {
+                Some(PtrTarget::Lvalue(lv)) => lv.clone(),
+                Some(PtrTarget::RawStorage(raw)) => {
+                    if matches!(raw.ty, Type::Array { .. }) {
+                        raw.buf.clone()
+                    } else {
+                        raw_load_expr(&raw.buf, &raw.off, &raw.ty, raw.is_rw)
+                    }
+                }
+                None => self
+                    .try_emit_raw_storage_ident_load(name)
+                    .unwrap_or_else(|| self.emit_local_ident(name)),
+            },
+            Expr::Unary { op, expr } => match op {
+                UnOp::AddrOf | UnOp::Deref => self.emit_expr(expr),
+                UnOp::Neg => format!("(-{})", self.emit_expr(expr)),
+                UnOp::Not => format!("(!{})", self.emit_expr(expr)),
+                UnOp::BitNot => format!("(~{})", self.emit_expr(expr)),
+            },
             Expr::Binary { op, left, right } => self.emit_binary(*op, left, right),
             Expr::Member { base, field } => {
                 if let Some(load) = self.try_emit_raw_storage_place_load(expr) {
@@ -619,6 +627,9 @@ impl<'a> HlslWriter<'a> {
         if let Some(early) = self.emit_hlsl_place_builtin_call(callee, args) {
             return early;
         }
+        if let Some(call) = self.try_emit_user_inout_call(callee, args) {
+            return call;
+        }
         let a: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
         if let Some(builtin) = self.emit_hlsl_builtin_call(callee, args, &a) {
             return builtin;
@@ -636,10 +647,11 @@ impl<'a> HlslWriter<'a> {
             };
         }
         if self.struct_names.contains(callee) {
+            let sid = hlsl_ident(callee);
             return if a.is_empty() {
-                format!("(({callee})0)")
+                format!("(({sid})0)")
             } else {
-                format!("_ctor_{callee}({})", a.join(", "))
+                format!("_ctor_{sid}({})", a.join(", "))
             };
         }
         if callee == "array"
@@ -669,7 +681,7 @@ impl<'a> HlslWriter<'a> {
             if a.is_empty() {
                 return format!("(({hlsl_ty})0)");
             }
-            if self.struct_names.contains(&hlsl_ty) {
+            if matches!(self.module.aliases.get(callee), Some(Type::Struct(_))) {
                 return format!("_ctor_{hlsl_ty}({})", a.join(", "));
             }
             if a.len() == 1 {
