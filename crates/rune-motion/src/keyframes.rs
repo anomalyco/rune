@@ -23,8 +23,7 @@ pub enum Keyframe<T> {
     Move { value: T },
 }
 
-/// Maximum number of keyframe segments scheduled by one [`AnimationStore::play_keyframes`] call
-/// via repeat expansion (tracks longer than this still execute one full pass).
+/// Maximum number of keyframe segments scheduled by one [`AnimationStore::play_keyframes`] call.
 const MAX_SCHEDULED_KEYFRAMES: usize = 4_096;
 
 /// An ordered keyframe track for one property (`KeyframeTrack`).
@@ -76,8 +75,8 @@ impl<T: Animatable> Keyframes<T> {
         self
     }
     /// Plays the whole track `times` times (≥ 1). Endless loops belong to [`crate::PhaseAnimator`].
-    /// [`AnimationStore::play_keyframes`] caps repeated segments at 4,096 per call (always running
-    /// at least one full pass).
+    /// [`AnimationStore::play_keyframes`] caps scheduled segments at 4,096 per call, truncating
+    /// longer tracks and capping repeat expansion at that limit.
     pub fn repeat(mut self, times: u32) -> Self {
         self.repeat = times.max(1);
         self
@@ -91,9 +90,6 @@ impl<T: Animatable> Keyframes<T> {
     }
     pub fn frames(&self) -> &[Keyframe<T>] {
         &self.frames
-    }
-    fn last_value(&self) -> Option<T> {
-        self.frames.last().map(Keyframe::value)
     }
 }
 
@@ -119,17 +115,18 @@ impl<T: Animatable> Keyframe<T> {
 impl AnimationStore {
     /// Plays `keyframes` on a property from its current value (cancels anything scheduled on it).
     /// Returns `None` without creating or modifying a track when `kf` is empty.
+    /// Caps scheduled segments at 4,096 per call, truncating longer tracks and repeat expansion.
     /// Under Reduce Motion, spatial tracks jump to the final value and fades take the short fade.
     pub fn play_keyframes<T: Animatable>(&mut self, node: crate::NodeId, prop: Prop<T>, kf: &Keyframes<T>) -> Option<TrackId> {
-        let last = kf.last_value()?;
-        let first = kf.frames[0].value();
+        let frames = &kf.frames[..kf.frames.len().min(MAX_SCHEDULED_KEYFRAMES)];
+        let last = frames.last()?.value();
+        let first = frames[0].value();
         let start = if self.has(node, prop) { self.sample(node, prop).unwrap() } else { first };
         let init = lanes(&start);
         let (t, created) = self.ensure(node, prop.id, prop.class, &init[..T::LANES]);
         let t = t as usize;
         let n = T::LANES;
-        let frames = &kf.frames;
-        let max_reps = (MAX_SCHEDULED_KEYFRAMES / frames.len().max(1)).max(1) as u32;
+        let max_reps = (MAX_SCHEDULED_KEYFRAMES / frames.len()) as u32;
         let reps = kf.repeat.clamp(1, max_reps);
         let delay = if kf.delay.is_finite() { kf.delay.max(0.0) } else { 0.0 };
         if self.reduced_motion() && prop.class.reduce(Curve::Spring(Spring::SMOOTH)) != Curve::Spring(Spring::SMOOTH) {

@@ -44,10 +44,16 @@ pub fn rubber_band_with(overshoot: f32, dimension: f32, c: f32) -> f32 {
     if overshoot.is_infinite() {
         return dimension.copysign(overshoot);
     }
-    let x = f64::from(overshoot.abs());
-    let d = f64::from(dimension);
-    let ratio = (x * f64::from(c)) / d;
-    let y = ((1.0 - 1.0 / (ratio + 1.0)) * d) as f32;
+    let x = overshoot.abs();
+    let xc = x * c;
+    let denom = xc / dimension + 1.0;
+    let y = if xc.is_finite() && denom.is_finite() {
+        (1.0 - 1.0 / denom) * dimension
+    } else {
+        let d = f64::from(dimension);
+        let ratio = (f64::from(x) * f64::from(c)) / d;
+        ((1.0 - 1.0 / (ratio + 1.0)) * d) as f32
+    };
     y.copysign(overshoot)
 }
 

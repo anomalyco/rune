@@ -398,6 +398,22 @@ fn delay_rebase_and_shift_ignore_non_finite_offsets() {
     assert!((store.get(n, X).unwrap() - 75.0).abs() < 1e-3);
     assert_eq!(store.get(n2, X), Some(100.0));
 
+    // Non-finite or zero `rebase` offsets preserve held state without forcing a resample.
+    let mut held = AnimationStore::new();
+    let hn = NodeId(12);
+    held.set(hn, X, 0.0);
+    let hid = held.animate(hn, X, 100.0, Curve::linear(1.0).delay(5.0));
+    held.tick_at(0.25);
+    assert!(held.touched().next().is_some());
+    held.tick_at(0.5);
+    assert_eq!(held.touched().count(), 0);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0] {
+        held.rebase(hid.index_usize(), bad);
+    }
+    assert_eq!(held.logical_end(hid), Some(6.0));
+    held.tick_at(0.75);
+    assert_eq!(held.touched().count(), 0);
+
     let mut anim = Animated::new(0.0_f32);
     anim.animate_to(10.0, Curve::linear(1.0), 0.0);
     let before_val = anim.sample(0.25);
@@ -436,14 +452,15 @@ fn keyframes_cap_repeats_and_stop_cubic_wrapping_on_final_pass() {
     // 4,096 / 3 = 1,365 full passes -> 4,095 segments * 0.25 s = 1,023.75 s.
     assert_eq!(store.logical_end(id), Some(1_023.75));
 
-    // Tracks already exceeding 4,096 frames still execute one full pass without repeating.
+    // Tracks exceeding 4,096 frames are truncated to the absolute 4,096-segment cap.
     let mut long = Keyframes::new();
-    for _ in 0..4_100 {
-        long = long.linear(1.0_f32, 0.25);
+    for i in 0..4_100 {
+        long = long.linear((i + 1) as f32, 0.25);
     }
     let long = long.repeat(4);
     let long_id = store.play_keyframes(NodeId(21), X, &long).unwrap();
-    assert_eq!(store.logical_end(long_id), Some(1_025.0));
+    assert_eq!(store.logical_end(long_id), Some(1_024.0));
+    assert_eq!(store.target(NodeId(21), X), Some(4_096.0));
 
     // Reduced-motion duration uses the same capped repeat count.
     let mut reduced = AnimationStore::new();
@@ -477,19 +494,34 @@ fn keyframes_cap_repeats_and_stop_cubic_wrapping_on_final_pass() {
     assert_eq!(cstore.get(n, X), Some(30.0));
     assert_eq!(cstore.velocity(n, X), Some(0.0));
     assert!(!cstore.is_animating(n, X));
+
+    // A cubic track truncated at 4,096 segments ends its last scheduled segment at velocity 0.
+    let mut long_cstore = AnimationStore::new();
+    long_cstore.set(n, X, 0.0);
+    let mut long_cubic = Keyframes::new();
+    for i in 0..4_100 {
+        long_cubic = long_cubic.cubic([10.0_f32, 20.0, 30.0][i % 3], 0.25);
+    }
+    let long_cid = long_cstore.play_keyframes(n, X, &long_cubic).unwrap();
+    assert_eq!(long_cstore.logical_end(long_cid), Some(1_024.0));
+    long_cstore.tick_at(1_024.0 - 1e-4);
+    let trunc_near_end = long_cstore.velocity(n, X).unwrap();
+    assert!(trunc_near_end.abs() < 0.5, "truncated cubic should approach velocity 0, got {trunc_near_end}");
+    long_cstore.tick_at(1_024.0);
+    assert_eq!(long_cstore.get(n, X), Some(10.0));
+    assert_eq!(long_cstore.velocity(n, X), Some(0.0));
+    assert!(!long_cstore.is_animating(n, X));
 }
 
 #[test]
 fn pixel_scale_eps_snap_and_gesture_helpers_guard_non_finite_and_extremes() {
     let mut store = AnimationStore::new();
     store.set_pixel_scale(2.5);
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, -3.0] {
         store.set_pixel_scale(bad);
         assert_eq!(store.pixel_scale(), 2.5, "bad={bad:?}");
     }
-    store.set_pixel_scale(0.0);
-    assert_eq!(store.pixel_scale(), 1.0);
-    store.set_pixel_scale(-3.0);
+    store.set_pixel_scale(0.5);
     assert_eq!(store.pixel_scale(), 1.0);
 
     assert_eq!(PropClass::Spatial.eps(f32::NAN), PropClass::Spatial.eps(1.0));
@@ -531,6 +563,7 @@ fn pixel_scale_eps_snap_and_gesture_helpers_guard_non_finite_and_extremes() {
         assert_eq!(rubber_band_with(100.0, 800.0, bad_c), 0.0, "c={bad_c:?}");
         assert_eq!(rubber_band_with(f32::INFINITY, 800.0, bad_c), 0.0, "c={bad_c:?}");
     }
+    assert_eq!(rubber_band_with(100.0, 100.0, 0.55).to_bits(), 0x420d_ef7b);
     let huge = rubber_band_with(f32::MAX, f32::MAX, 10.0);
     assert!(huge.is_finite() && huge > 0.0 && huge < f32::MAX, "huge={huge}");
 }
