@@ -365,6 +365,7 @@ impl CxCore {
     #[inline(never)]
     #[doc(hidden)] pub fn a11y_active(&self) -> bool {
         self.a11y_read.set(true);
+        crate::memo::read_a11y_active(self.a11y_active);
         self.a11y_active
     }
     #[inline(never)]
@@ -403,8 +404,8 @@ impl<S> Cx<S> {
     pub fn absorb<T>(&mut self, other: Cx<T>) { self.core.absorb(other.core); }
 
     /// Whether the native accessibility adapter has activated this surface's accessibility tree.
-    /// Check before building accessibility-only proxy elements, and include it in the version
-    /// of any memo that depends on it. The view rebuilds when the active state changes.
+    /// Check before building accessibility-only proxy elements. Reads are automatically tracked
+    /// inside `memo`, and the view rebuilds when the active state changes.
     #[inline(always)]
     pub fn a11y_active(&self) -> bool { self.core.a11y_active() }
 

@@ -809,3 +809,96 @@ fn a11y_actions_delegates_explicit_set_keeps_custom_actions_and_expires_stale() 
     rt.frame(0.0);
     assert!(!rt.a11y_action(&ActionRequest { action: Ak::Focus, ..click }));
 }
+
+#[test]
+fn cx_a11y_active_inside_memo_and_retained_region_rebuilds_on_toggle() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use crate::{RetainedRegion, memo};
+
+    struct S {
+        tick: u32,
+        outer_builds: Arc<AtomicUsize>,
+        inner_builds: Arc<AtomicUsize>,
+        region: RetainedRegion,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        let outer = memo("a11y-outer", 0u32, || {
+            s.outer_builds.fetch_add(1, Ordering::Relaxed);
+            memo("a11y-inner", 0u32, || {
+                s.inner_builds.fetch_add(1, Ordering::Relaxed);
+                if cx.a11y_active() {
+                    el().key("proxy").role("button").label("Proxy").size(40.0, 20.0)
+                } else {
+                    el().key("plain").size(40.0, 20.0)
+                }
+            })
+        });
+        let reg = el().key("rhost").size(40.0, 20.0).retained(&s.region, |_, rcx| {
+            memo("a11y-reg-memo", 0u32, || {
+                if rcx.a11y_active() {
+                    el().key("rproxy").size(40.0, 20.0)
+                } else {
+                    el().key("rplain").size(40.0, 20.0)
+                }
+            })
+        });
+        col()
+            .key("root")
+            .size(200.0, 120.0)
+            .child(el().key(format!("tick-{}", s.tick)).size(1.0, 1.0))
+            .child(outer)
+            .child(reg)
+    }
+
+    let outer_builds = Arc::new(AtomicUsize::new(0));
+    let inner_builds = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::new(
+        S {
+            tick: 0,
+            outer_builds: Arc::clone(&outer_builds),
+            inner_builds: Arc::clone(&inner_builds),
+            region: RetainedRegion::new(),
+        },
+        view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!((outer_builds.load(Ordering::Relaxed), inner_builds.load(Ordering::Relaxed)), (1, 1));
+    assert_eq!(rt.core().commit.a11y_view(), Some(false));
+    assert!(rt.find("plain").is_some() && rt.find("proxy").is_none());
+    assert!(rt.find("rplain").is_some() && rt.find("rproxy").is_none());
+
+    // Unrelated root rebuild reuses both nested memos and preserves `a11y_view`.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((outer_builds.load(Ordering::Relaxed), inner_builds.load(Ordering::Relaxed)), (1, 1));
+    assert_eq!(rt.core().commit.a11y_view(), Some(false));
+
+    // Activating a11y (`false -> true`) invalidates the view and rebuilds memos with constant keys.
+    rt.core_mut().a11y_activate("Window");
+    assert!(rt.stale());
+    rt.frame(2.0 / 60.0);
+    assert_eq!((outer_builds.load(Ordering::Relaxed), inner_builds.load(Ordering::Relaxed)), (2, 2));
+    assert_eq!(rt.core().commit.a11y_view(), Some(true));
+    assert!(rt.find("proxy").is_some() && rt.find("plain").is_none());
+    assert!(rt.find("rproxy").is_some() && rt.find("rplain").is_none());
+
+    // Isolated retained splice reusing `a11y-reg-memo` keeps `a11y_view` at `Some(true)`.
+    rt.update_retained(|s, _| s.region.invalidate());
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(rt.core().commit.a11y_view(), Some(true));
+
+    // Deactivating a11y (`true -> false`) invalidates and rebuilds memos back to plain output.
+    rt.core_mut().a11y_deactivate();
+    assert!(rt.stale());
+    rt.frame(4.0 / 60.0);
+    assert_eq!((outer_builds.load(Ordering::Relaxed), inner_builds.load(Ordering::Relaxed)), (3, 3));
+    assert_eq!(rt.core().commit.a11y_view(), Some(false));
+    assert!(rt.find("plain").is_some() && rt.find("proxy").is_none());
+    assert!(rt.find("rplain").is_some() && rt.find("rproxy").is_none());
+}

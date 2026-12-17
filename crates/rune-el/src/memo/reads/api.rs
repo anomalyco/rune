@@ -39,6 +39,11 @@ use crate::runtime::layout_read::{scoped_key, size, window_key};
     record(|| Read::WindowFocused(focused));
 }
 
+/// Records a `Cx::a11y_active` read for the memo building, if any.
+#[doc(hidden)] pub fn read_a11y_active(active: bool) {
+    record(|| Read::A11yActive(active));
+}
+
 /// Records a `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read for the memo
 /// building, if any.
 #[doc(hidden)] pub fn read_popup_open(flag: &Rc<Cell<bool>>, open: bool) {
