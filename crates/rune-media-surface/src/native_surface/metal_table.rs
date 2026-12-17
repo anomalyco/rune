@@ -12,6 +12,6 @@ pub(crate) type Function = (
 
 #[rustfmt::skip]
 pub(crate) const FUNCTIONS: &[Function] = &[
-    ("k5b20fd7de151d389de8801cb86c1a349", "ma296204d201adb9a06ebb1b634a4a20c::vs", &[], [0, 0, 0], &[]),
-    ("ka357bcfb94d28585ecbfb51764f5fbd1", "m2f6b824fd635fa8345c0717e1c3362e3::fs", &[], [0, 0, 0], &[]),
+    ("k5b20fd7de151d389de8801cb86c1a349", "m93c2bf6681df0586a857bdad7f67c9d5::vs", &[], [1, 1, 1], &[]),
+    ("ka357bcfb94d28585ecbfb51764f5fbd1", "m85c83f20df61345089cb31972f4cdbfa::fs", &[], [1, 1, 1], &[]),
 ];

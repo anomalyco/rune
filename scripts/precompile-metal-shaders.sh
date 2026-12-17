@@ -28,8 +28,8 @@ for arg in "$@"; do
     esac
 done
 
-if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
-    echo "error: xcrun -sdk macosx metal not found (install Xcode or Metal Toolchain)" >&2
+if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+    echo "error: xcrun -sdk macosx metal cannot run (install Xcode and run: xcodebuild -downloadComponent MetalToolchain)" >&2
     exit 1
 fi
 
@@ -440,7 +440,7 @@ if sys.argv[3] == "0":
         (tmp / "windfoil_hash.rs", pathlib.Path("crates/rune-render-core/src/uber/windfoil_hash.rs"), "wrote crates/rune-render-core/src/shaders/uber_windfoil.metallib and uber_windfoil_native.metallib"),
     ])
 
-staged_rs = [str(staged) for staged, _, _ in staged_outputs if staged.suffix == ".rs"]
+staged_rs = [str(staged) for staged, _, _ in staged_outputs if staged.suffix == ".rs" and staged.name not in ("metallib_hash.rs", "windfoil_hash.rs")]
 rustfmt = shutil.which("rustfmt")
 if rustfmt and staged_rs:
     subprocess.run([rustfmt, "--edition", "2024", *staged_rs], check=True)

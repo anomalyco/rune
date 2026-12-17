@@ -94,10 +94,6 @@ fn vulkan_extra_core_shaders() -> Vec<(&'static str, String)> {
             "rune/rect_opaque.wgsl",
             include_str!("../../../rune-render-core/src/shaders/rect_opaque.wgsl").to_owned(),
         ),
-        (
-            "rune/rect_fast.wgsl",
-            include_str!("../../../rune-render-core/src/shaders/rect_fast.wgsl").to_owned(),
-        ),
         ("rune/pinned_classic (k0 rect)", pin(&classic, 0)),
         ("rune/pinned_classic (k1 shadow)", pin(&classic, 1)),
         ("rune/pinned_windfoil (k2 glyph)", pin(&windfoil, 2)),

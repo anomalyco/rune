@@ -79,7 +79,7 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     assert!(!ios_recorded.is_empty(), "builtin_table.rs IOS_SOURCES must not be empty");
 
     let clip = include_str!("../../../rune-render-core/src/shaders/clip.wgsl");
-    let core_shaders: [(&str, String); 3] = [
+    let core_shaders: [(&str, String); 4] = [
         (
             "rune/glyph_compact.wgsl",
             format!("{clip}\n{}", include_str!("../../../rune-render-core/src/shaders/glyph_compact.wgsl")),
@@ -87,6 +87,10 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
         (
             "rune/glyph_compact_unfaded.wgsl",
             include_str!("../../../rune-render-core/src/shaders/glyph_compact_unfaded.wgsl").to_owned(),
+        ),
+        (
+            "rune/rect_fast.wgsl",
+            include_str!("../../../rune-render-core/src/shaders/rect_fast.wgsl").to_owned(),
         ),
         (
             "rune/surface_alpha.wgsl",
