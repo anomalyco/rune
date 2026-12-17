@@ -358,6 +358,8 @@ impl GridEditState {
     /// - `Enter` / `Shift+Enter` validates, commits, and steps down / up one row.
     /// - `Tab` / `Shift+Tab` validates, commits, and steps to the next / previous cell (wrapping
     ///   across rows, including unmounted virtual rows).
+    /// - While an IME composition is active (`TextEdit::is_composing`), all keys return
+    ///   [`GridEditorKeyOutcome::PassToEditor`].
     /// - All other keys return [`GridEditorKeyOutcome::PassToEditor`].
     #[allow(clippy::too_many_arguments)]
     pub fn handle_editor_key_preview(
@@ -369,7 +371,7 @@ impl GridEditState {
         row_id: impl Fn(usize) -> String,
         tx: &mut Tx,
     ) -> GridEditorKeyOutcome {
-        if !self.is_editing() {
+        if !self.is_editing() || self.editor.is_composing() {
             return GridEditorKeyOutcome::PassToEditor;
         }
         let plain_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;

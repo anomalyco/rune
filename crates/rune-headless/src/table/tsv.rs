@@ -7,6 +7,10 @@ use super::CellCoord;
 /// [`plan_tsv_paste_in_range`].
 pub(super) const MAX_TSV_FILL_CELLS: usize = 1_048_576;
 
+/// Maximum total duplicated cell-text bytes expanded by a single `1 × 1` TSV fill-paste in
+/// [`plan_tsv_paste_in_range`] (32 MiB, matching the clipboard format cap).
+pub(super) const MAX_TSV_FILL_BYTES: usize = 32 * 1024 * 1024;
+
 /// Appends a single cell formatted for spreadsheet-compatible TSV, quoting the cell with `"` and
 /// doubling interior quotes whenever it contains a tab, newline, carriage return, or quote.
 fn push_tsv_cell(out: &mut String, cell: &str) {
@@ -179,7 +183,8 @@ pub fn plan_tsv_paste(
 ///
 /// - When `tsv` parses to a single `1 × 1` value and `range` spans multiple cells, that value
 ///   fills every cell in `range` (standard spreadsheet fill-paste), returning an empty vector if
-///   the range overflows or exceeds `1_048_576` cells.
+///   the range overflows, exceeds `1_048_576` cells, exceeds `32 MiB` of duplicated cell text, or
+///   cannot be reserved.
 /// - Otherwise, the parsed 2D block is anchored at `range.map_or(origin, |(lo, _)| lo)` and
 ///   clipped to `0..rows` × `0..cols`.
 pub fn plan_tsv_paste_in_range(
@@ -213,10 +218,24 @@ pub fn plan_tsv_paste_in_range(
                 return Vec::new();
             };
             let val = &parsed[0][0];
-            let mut out = Vec::with_capacity(cell_count);
+            if !cell_count
+                .checked_mul(val.len())
+                .is_some_and(|bytes| bytes <= MAX_TSV_FILL_BYTES)
+            {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            if out.try_reserve_exact(cell_count).is_err() {
+                return Vec::new();
+            }
             for r in r_lo..=r_hi {
                 for c in c_lo..=c_hi {
-                    out.push((CellCoord::new(r, c), val.clone()));
+                    let mut copy = String::new();
+                    if !val.is_empty() && copy.try_reserve_exact(val.len()).is_err() {
+                        return Vec::new();
+                    }
+                    copy.push_str(val);
+                    out.push((CellCoord::new(r, c), copy));
                 }
             }
             return out;
