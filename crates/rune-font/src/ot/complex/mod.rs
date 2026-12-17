@@ -47,7 +47,6 @@ pub(crate) fn preprocess(
     outer_chars: (&[char], &[char]),
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
-    has_rphf: bool,
     has_thai_ot: bool,
     max_len: usize,
 ) -> Result<(), FontError> {

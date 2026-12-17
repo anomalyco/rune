@@ -343,7 +343,7 @@ impl ShapePlan {
         let gsub = tv.gsub()?;
         let gpos = tv.gpos()?;
         let has_gpos_table = tv.has_gpos();
-        let (use_morx, use_kerx) = select_aat_tables(tv.has_morx(), tv.has_kerx(), gsub.is_some(), has_gpos_table);
+        let (use_morx, use_kerx) = select_aat_tables(tv.morx().is_some(), tv.kerx().is_some(), gsub.is_some(), has_gpos_table);
         let script = resolve_script_tag(gsub.as_ref(), gpos.as_ref(), script);
         let mut complex = ComplexShaper::from_script(script);
         // Match HarfBuzz `ot/shaper/mod.rs`: fall back to the default shaper when USE's `GSUB`
@@ -645,7 +645,7 @@ impl ShapePlan {
         } else {
             complex::preprocess(
                 self.complex, self.script, cmap, outer_chars, &mut buf.glyphs,
-                &mut buf.complex_scratch, self.has_rphf, self.has_thai_ot, max_len,
+                &mut buf.complex_scratch, self.has_thai_ot, max_len,
             )?;
             let gsub = if self.gsub_lookups.is_empty() { None } else { tv.gsub()? };
             complex::run_gsub(

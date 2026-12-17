@@ -386,3 +386,33 @@ fn indic_tml2_keeps_gdef_mark_vowel_advances_nonzero() {
     assert!(approx(buf.glyphs()[3].x_advance, 500.0));
     assert!(approx(buf.glyphs()[3].x_offset, 0.0));
 }
+
+#[test]
+fn malformed_aat_morx_and_kerx_do_not_suppress_valid_opentype() {
+    let cmap = [('a', 1), ('b', 3)];
+    let gsub = build_script_layout(
+        tags::LATN,
+        &[(tags::CCMP, &[0])],
+        &[build_lookup(1, 0, None, &[&gsub_single2(&[1], &[2])])],
+    );
+    let gpos = build_script_layout(
+        tags::LATN,
+        &[(tags::KERN, &[0])],
+        &[build_lookup(1, 0, None, &[&gpos_single_xadv(2, -20)])],
+    );
+    // Truncated 4-byte morx and kerx tables (below 8-byte AAT header) must fail parsing and fall
+    // back to valid GSUB/GPOS rather than suppressing them.
+    let mut tables = base_tables(8, &cmap, &[500; 8]);
+    tables.push((Tag::new(*b"morx"), vec![0, 2, 0, 0]));
+    tables.push((Tag::new(*b"kerx"), vec![0, 2, 0, 0]));
+    tables.push((tags::GSUB, gsub));
+    tables.push((tags::GPOS, gpos));
+    let bytes = build_sfnt(SFNT_TRUETYPE, tables);
+    let font = FontRef::from_data(&bytes).unwrap();
+    let plan = ShapePlan::new(&font, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    assert!(!plan.has_morx() && !plan.has_kerx());
+    let mut buf = ShapeBuffer::new();
+    plan.shape(&font, "ab", &[], &mut buf).unwrap();
+    assert_eq!(gids(&buf), vec![2, 3]);
+    assert!(approx(buf.glyphs()[0].x_advance, 480.0));
+}

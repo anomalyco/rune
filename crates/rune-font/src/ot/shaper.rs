@@ -615,20 +615,6 @@ impl<'a> TableView<'a> {
         )
     }
     #[inline]
-    pub fn has_morx(self) -> bool {
-        self.data.map_or_else(
-            || self.font.table_record(TAG_MORX).is_some(),
-            ShaperData::has_morx,
-        )
-    }
-    #[inline]
-    pub fn has_kerx(self) -> bool {
-        self.data.map_or_else(
-            || self.font.table_record(TAG_KERX).is_some(),
-            ShaperData::has_kerx,
-        )
-    }
-    #[inline]
     pub fn has_trak(self) -> bool {
         self.data.map_or_else(
             || self.font.table_record(TAG_TRAK).is_some(),
