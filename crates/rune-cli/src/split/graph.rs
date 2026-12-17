@@ -26,6 +26,7 @@ pub(crate) struct WbindgenDescriptors {
     pub marker_imports: BTreeSet<u32>,
     pub generic_import_shims: BTreeSet<u32>,
     pub pure_describe_funcs: BTreeSet<u32>,
+    pub runtime_table_referenced_shims: BTreeSet<u32>,
 }
 
 impl WbindgenDescriptors {
@@ -191,15 +192,15 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     Ok(SplitPlan { main, shared, chunks, dispatch_slots })
 }
 
-fn for_each_direct_callee(module: &ParsedModule, body: &ParsedFuncBody, mut f: impl FnMut(u32)) {
-    for &callee in &body.direct_funcs {
+fn for_each_direct_call(module: &ParsedModule, body: &ParsedFuncBody, mut f: impl FnMut(u32)) {
+    for &callee in &body.direct_calls {
         f(callee);
     }
     for reloc in &body.relocs {
-        if matches!(
-            reloc.entry.ty,
-            RelocationType::FunctionIndexLeb | RelocationType::FunctionIndexI32
-        ) {
+        if reloc.entry.ty == RelocationType::FunctionIndexLeb
+            && reloc.body_offset > 0
+            && matches!(module.raw[body.body_range.start + reloc.body_offset - 1], 0x10 | 0x12)
+        {
             if let Some(LinkingSymbol::Func { index, .. }) =
                 module.linking.symbols.get(reloc.entry.index as usize)
             {
@@ -207,6 +208,16 @@ fn for_each_direct_callee(module: &ParsedModule, body: &ParsedFuncBody, mut f: i
             }
         }
     }
+}
+
+fn is_table_index_reloc(ty: RelocationType) -> bool {
+    matches!(
+        ty,
+        RelocationType::TableIndexSleb
+            | RelocationType::TableIndexI32
+            | RelocationType::TableIndexSleb64
+            | RelocationType::TableIndexI64
+    )
 }
 
 fn classify_wbindgen_descriptors(
@@ -233,6 +244,10 @@ fn classify_wbindgen_descriptors(
         imp_func_idx += 1;
     }
 
+    if desc.marker_imports.is_empty() {
+        return desc;
+    }
+
     let mut runtime_exports = BTreeSet::new();
     let mut describe_exports = Vec::new();
     for exp in &module.exports {
@@ -250,11 +265,11 @@ fn classify_wbindgen_descriptors(
 
     for (def_idx, body) in module.bodies.iter().enumerate() {
         let f = module.num_imported_funcs + def_idx as u32;
-        if split_func_set.contains(&f) {
+        if split_func_set.contains(&f) || runtime_exports.contains(&f) {
             continue;
         }
         let mut is_generic = false;
-        for_each_direct_callee(module, body, |callee| {
+        for_each_direct_call(module, body, |callee| {
             if describe_generic_imports.contains(&callee) {
                 is_generic = true;
             }
@@ -264,12 +279,36 @@ fn classify_wbindgen_descriptors(
         }
     }
 
+    // Protect any function reachable from runtime roots without crossing a generic import shim
+    // so runtime functions and export aliases of `__wbindgen_describe_*` are never pruned.
+    let mut runtime_roots = runtime_exports.clone();
+    runtime_roots.extend(split_func_set);
+    if let Some(start) = module.start_func {
+        runtime_roots.insert(start);
+    }
+    for init in &module.linking.init_funcs {
+        if let Some(LinkingSymbol::Func { index, .. }) =
+            module.linking.symbols.get(init.symbol_index as usize)
+        {
+            runtime_roots.insert(*index);
+        }
+    }
+    for g in &module.defined_globals {
+        runtime_roots.extend(&g.init_funcs);
+    }
+    let runtime_reach =
+        traverse_reachable(module, &runtime_roots, &desc.generic_import_shims, &desc.marker_imports);
+
+    let is_excluded = |f: u32| {
+        split_func_set.contains(&f)
+            || desc.generic_import_shims.contains(&f)
+            || runtime_exports.contains(&f)
+            || runtime_reach.funcs.contains(&f)
+    };
+
     let mut queue = VecDeque::new();
     for f in describe_exports {
-        if !split_func_set.contains(&f)
-            && !desc.generic_import_shims.contains(&f)
-            && desc.pure_describe_funcs.insert(f)
-        {
+        if !is_excluded(f) && desc.pure_describe_funcs.insert(f) {
             queue.push_back(f);
         }
     }
@@ -277,14 +316,11 @@ fn classify_wbindgen_descriptors(
     let mut rev_callers: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (def_idx, body) in module.bodies.iter().enumerate() {
         let caller = module.num_imported_funcs + def_idx as u32;
-        if split_func_set.contains(&caller)
-            || desc.generic_import_shims.contains(&caller)
-            || runtime_exports.contains(&caller)
-        {
+        if is_excluded(caller) {
             continue;
         }
         let mut calls_describe = false;
-        for_each_direct_callee(module, body, |callee| {
+        for_each_direct_call(module, body, |callee| {
             if describe_imports.contains(&callee) {
                 calls_describe = true;
             } else if callee >= module.num_imported_funcs {
@@ -302,6 +338,34 @@ fn classify_wbindgen_descriptors(
                 if desc.pure_describe_funcs.insert(caller) {
                     queue.push_back(caller);
                 }
+            }
+        }
+    }
+
+    if !desc.generic_import_shims.is_empty() {
+        let mut record_shim_table_ref = |ty: RelocationType, sym_idx: u32| {
+            if is_table_index_reloc(ty) {
+                if let Some(LinkingSymbol::Func { index, .. }) =
+                    module.linking.symbols.get(sym_idx as usize)
+                {
+                    if desc.generic_import_shims.contains(index) {
+                        desc.runtime_table_referenced_shims.insert(*index);
+                    }
+                }
+            }
+        };
+        for (def_idx, body) in module.bodies.iter().enumerate() {
+            let f = module.num_imported_funcs + def_idx as u32;
+            if desc.generic_import_shims.contains(&f) || desc.pure_describe_funcs.contains(&f) {
+                continue;
+            }
+            for reloc in &body.relocs {
+                record_shim_table_ref(reloc.entry.ty, reloc.entry.index);
+            }
+        }
+        for seg in &module.data_segments {
+            for reloc in &seg.relocs {
+                record_shim_table_ref(reloc.entry.ty, reloc.entry.index);
             }
         }
     }

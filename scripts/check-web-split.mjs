@@ -106,7 +106,7 @@ function buildDummyMainImports(mainMod) {
     return imports;
 }
 
-function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts, errors) {
+function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts, requireGenericWrapper, errors) {
     let mainMod;
     try {
         mainMod = new WebAssembly.Module(mainArt.bytes);
@@ -133,11 +133,13 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
         return;
     }
 
+    const linkedModules = [];
     let sharedInst = null;
     if (sharedArt) {
         try {
             const sharedMod = new WebAssembly.Module(sharedArt.bytes);
             sharedInst = new WebAssembly.Instance(sharedMod, { __rune_main: mainInst.exports });
+            linkedModules.push(sharedMod);
         } catch (err) {
             errors.push(`shared (${sharedFile}) failed WebAssembly.Instance link check: ${err.message}`);
         }
@@ -151,8 +153,35 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
         try {
             const chunkMod = new WebAssembly.Module(art.bytes);
             new WebAssembly.Instance(chunkMod, chunkImports);
+            linkedModules.push(chunkMod);
         } catch (err) {
             errors.push(`chunk "${name}" (${file}) failed WebAssembly.Instance link check: ${err.message}`);
+        }
+    }
+
+    if (requireGenericWrapper) {
+        const mainGenExports = new Set(
+            WebAssembly.Module.exports(mainMod)
+                .filter((exp) => exp.kind === 'function' && exp.name.startsWith('__rune_gen_'))
+                .map((exp) => exp.name),
+        );
+        const matched = new Set();
+        for (const mod of linkedModules) {
+            for (const imp of WebAssembly.Module.imports(mod)) {
+                if (
+                    imp.module === '__rune_main'
+                    && imp.kind === 'function'
+                    && imp.name.startsWith('__rune_gen_')
+                    && mainGenExports.has(imp.name)
+                ) {
+                    matched.add(imp.name);
+                }
+            }
+        }
+        if (matched.size === 0) {
+            errors.push(
+                `${mainLabel} matched 0 __rune_gen_* wrapper export/import pair(s) across shared/chunks (expected >= 1; main exported ${mainGenExports.size})`,
+            );
         }
     }
 }
@@ -164,6 +193,7 @@ export function verifySplitBuild(dir, options = {}) {
         requireShared = true,
         requireLoader = false,
         requireUnstampedLoader = false,
+        requireGenericWrapper = false,
         manifestFile = 'split-manifest.json',
         expectedMainFile = 'app_bg.wasm',
         expectedChunkTag = null,
@@ -357,7 +387,7 @@ export function verifySplitBuild(dir, options = {}) {
     }
 
     if (mainArt) {
-        verifyWasmLinkage(expectedMainFile, mainArt, sharedArt, manifest.shared?.file ?? null, chunkArts, errors);
+        verifyWasmLinkage(expectedMainFile, mainArt, sharedArt, manifest.shared?.file ?? null, chunkArts, requireGenericWrapper, errors);
     }
 
     return {
@@ -553,12 +583,14 @@ function runCli() {
 
         const checkA = verify(dirA, {
             expectNames: false,
+            requireGenericWrapper: true,
             maxMainRawBytes: opts.maxMainRawBytes,
             maxMainBrotliBytes: opts.maxMainBrotliBytes,
         });
         if (!checkA.ok) throw new Error(`stripped build A failed:\n- ${checkA.errors.join('\n- ')}`);
         const checkB = verify(dirB, {
             expectNames: false,
+            requireGenericWrapper: true,
             maxMainRawBytes: opts.maxMainRawBytes,
             maxMainBrotliBytes: opts.maxMainBrotliBytes,
         });
@@ -574,6 +606,7 @@ function runCli() {
         runWebBuild(opts.pkg, [...baseExtra, '--names'], namedDir);
         const named = verify(namedDir, {
             expectNames: true,
+            requireGenericWrapper: true,
             checkBudgets: false,
         });
         if (!named.ok) throw new Error(`named symbol-ownership check failed:\n- ${named.errors.join('\n- ')}`);

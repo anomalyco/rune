@@ -6,7 +6,10 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use wasmparser::{DefinedDataSymbol, RelocationEntry, RelocationType, SymbolFlags};
+use wasmparser::{
+    AbstractHeapType, DefinedDataSymbol, FuncType, GlobalType, HeapType, MemoryType, RefType,
+    RelocationEntry, RelocationType, SymbolFlags, TableType, ValType,
+};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -514,4 +517,89 @@ pub(crate) fn read_uleb128_u32(bytes: &[u8], mut pos: usize) -> Result<(u32, usi
         }
         shift += 7;
     }
+}
+
+pub(crate) fn encode_func_type(ty: &FuncType, out: &mut Vec<u8>) -> Result<(), CliError> {
+    out.push(0x60);
+    write_uleb128_u32(ty.params().len() as u32, out);
+    for &p in ty.params() {
+        encode_val_type(p, out)?;
+    }
+    write_uleb128_u32(ty.results().len() as u32, out);
+    for &r in ty.results() {
+        encode_val_type(r, out)?;
+    }
+    Ok(())
+}
+
+fn encode_val_type(vt: ValType, out: &mut Vec<u8>) -> Result<(), CliError> {
+    match vt {
+        ValType::I32 => out.push(0x7F),
+        ValType::I64 => out.push(0x7E),
+        ValType::F32 => out.push(0x7D),
+        ValType::F64 => out.push(0x7C),
+        ValType::V128 => out.push(0x7B),
+        ValType::Ref(rt) => encode_ref_type(rt, out)?,
+    }
+    Ok(())
+}
+
+fn encode_ref_type(rt: RefType, out: &mut Vec<u8>) -> Result<(), CliError> {
+    match (rt.is_nullable(), rt.heap_type()) {
+        (true, HeapType::Abstract { shared: false, ty: AbstractHeapType::Func }) => out.push(0x70),
+        (true, HeapType::Abstract { shared: false, ty: AbstractHeapType::Extern }) => {
+            out.push(0x6F)
+        }
+        _ => {
+            return Err(error_fmt(format_args!(
+                "unsupported WebAssembly reference type `{rt}` in split module"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_table_type(tab: &TableType, out: &mut Vec<u8>) -> Result<(), CliError> {
+    encode_ref_type(tab.element_type, out)?;
+    let mut flags = 0u8;
+    if tab.maximum.is_some() { flags |= 0x01; }
+    if tab.shared { flags |= 0x02; }
+    if tab.table64 { flags |= 0x04; }
+    out.push(flags);
+    if tab.table64 {
+        write_uleb128_u64(tab.initial, out);
+        if let Some(max) = tab.maximum { write_uleb128_u64(max, out); }
+    } else {
+        write_uleb128_u32(tab.initial as u32, out);
+        if let Some(max) = tab.maximum { write_uleb128_u32(max as u32, out); }
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_memory_type(mem: &MemoryType, out: &mut Vec<u8>) {
+    let mut flags = 0u8;
+    if mem.maximum.is_some() { flags |= 0x01; }
+    if mem.shared { flags |= 0x02; }
+    if mem.memory64 { flags |= 0x04; }
+    if mem.page_size_log2.is_some() { flags |= 0x08; }
+    out.push(flags);
+    if mem.memory64 {
+        write_uleb128_u64(mem.initial, out);
+        if let Some(max) = mem.maximum { write_uleb128_u64(max, out); }
+    } else {
+        write_uleb128_u32(mem.initial as u32, out);
+        if let Some(max) = mem.maximum { write_uleb128_u32(max as u32, out); }
+    }
+    if let Some(p) = mem.page_size_log2 {
+        write_uleb128_u32(p, out);
+    }
+}
+
+pub(crate) fn encode_global_type(g: &GlobalType, out: &mut Vec<u8>) -> Result<(), CliError> {
+    encode_val_type(g.content_type, out)?;
+    let mut flags = 0u8;
+    if g.mutable { flags |= 0x01; }
+    if g.shared { flags |= 0x02; }
+    out.push(flags);
+    Ok(())
 }

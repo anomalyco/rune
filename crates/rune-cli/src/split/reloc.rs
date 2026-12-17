@@ -84,6 +84,8 @@ pub struct ParsedFuncBody {
     pub body_range: Range<usize>,
     pub ops_start: usize,
     pub direct_funcs: Vec<u32>,
+    pub direct_calls: Vec<u32>,
+    pub ref_funcs: Vec<u32>,
     pub used_globals: Vec<u32>,
     pub used_data: Vec<u32>,
     pub used_tables: Vec<u32>,
@@ -716,7 +718,8 @@ fn parse_func_body(body: &FunctionBody<'_>) -> Result<ParsedFuncBody, CliError> 
         .map_err(|e| error_fmt(format_args!("invalid function locals: {e}")))?
         .original_position();
 
-    let (mut direct_funcs, mut used_globals, mut used_data) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut direct_funcs, mut direct_calls, mut ref_funcs) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut used_globals, mut used_data) = (Vec::new(), Vec::new());
     let (mut used_tables, mut used_types, mut indirect_call_types) =
         (Vec::new(), Vec::new(), Vec::new());
     let (mut uses_memory, mut uses_bulk_data) = (false, false);
@@ -727,9 +730,14 @@ fn parse_func_body(body: &FunctionBody<'_>) -> Result<ParsedFuncBody, CliError> 
     for op in ops {
         let op = op.map_err(|e| error_fmt(format_args!("invalid wasm operator: {e}")))?;
         match op {
-            Operator::Call { function_index }
-            | Operator::ReturnCall { function_index }
-            | Operator::RefFunc { function_index } => direct_funcs.push(function_index),
+            Operator::Call { function_index } | Operator::ReturnCall { function_index } => {
+                direct_funcs.push(function_index);
+                direct_calls.push(function_index);
+            }
+            Operator::RefFunc { function_index } => {
+                direct_funcs.push(function_index);
+                ref_funcs.push(function_index);
+            }
             Operator::CallIndirect { type_index, table_index }
             | Operator::ReturnCallIndirect { type_index, table_index } => {
                 used_types.push(type_index);
@@ -778,16 +786,8 @@ fn parse_func_body(body: &FunctionBody<'_>) -> Result<ParsedFuncBody, CliError> 
     }
 
     Ok(ParsedFuncBody {
-        body_range,
-        ops_start,
-        direct_funcs,
-        used_globals,
-        used_data,
-        used_tables,
-        used_types,
-        indirect_call_types,
-        uses_memory,
-        uses_bulk_data,
+        body_range, ops_start, direct_funcs, direct_calls, ref_funcs, used_globals, used_data,
+        used_tables, used_types, indirect_call_types, uses_memory, uses_bulk_data,
         relocs: Vec::new(),
     })
 }

@@ -11,6 +11,7 @@ use wasmparser::{
 use crate::split::abi::{MAIN_IMPORT_MODULE, SPLIT_POINTS_SECTION};
 use crate::split::graph::{Owner, build_split_plan};
 use crate::split::names::{TRAMPOLINE_NAME_PREFIX, WRAPPER_NAME_PREFIX};
+use crate::split::plan::PlannedElemTarget;
 use crate::split::patch::{
     encode_sleb128_i32_padded5, encode_uleb128_u32_padded5, write_custom_section, write_section,
     write_sleb128_i64, write_str, write_uleb128_u32,
@@ -84,6 +85,8 @@ struct InspectedWasm {
     imports: Vec<(String, String)>,
     exports: BTreeMap<String, (ExternalKind, u32)>,
     active_elem_slots: BTreeSet<u32>,
+    active_elem_entries: BTreeMap<u32, u32>,
+    declared_elems: Vec<Vec<u32>>,
     body_ops: Vec<Vec<String>>,
     has_name_section: bool,
     func_names: BTreeMap<u32, String>,
@@ -113,20 +116,27 @@ fn inspect_wasm(bytes: &[u8]) -> InspectedWasm {
             Payload::ElementSection(r) => {
                 for elem in r {
                     let elem = elem.expect("elem");
-                    if let ElementKind::Active { offset_expr, .. } = elem.kind {
-                        let mut base = None;
-                        for op in offset_expr.get_operators_reader() {
-                            if let Operator::I32Const { value } = op.expect("op") {
-                                base = Some(value as u32);
+                    match (elem.kind, elem.items) {
+                        (ElementKind::Active { offset_expr, .. }, wasmparser::ElementItems::Functions(fs)) => {
+                            let base = offset_expr.get_operators_reader().into_iter().find_map(|op| {
+                                match op.expect("op") {
+                                    Operator::I32Const { value } => Some(value as u32),
+                                    _ => None,
+                                }
+                            });
+                            if let Some(b) = base {
+                                for (i, f) in fs.into_iter().enumerate() {
+                                    let fn_idx = f.expect("elem fn");
+                                    info.active_elem_slots.insert(b + i as u32);
+                                    info.active_elem_entries.insert(b + i as u32, fn_idx);
+                                }
                             }
                         }
-                        if let (Some(b), wasmparser::ElementItems::Functions(fs)) = (base, elem.items)
-                        {
-                            for (i, f) in fs.into_iter().enumerate() {
-                                f.expect("elem fn");
-                                info.active_elem_slots.insert(b + i as u32);
-                            }
+                        (ElementKind::Declared, wasmparser::ElementItems::Functions(fs)) => {
+                            info.declared_elems
+                                .push(fs.into_iter().map(|f| f.expect("decl fn")).collect());
                         }
+                        _ => {}
                     }
                 }
             }
@@ -209,7 +219,7 @@ fn build_wbindgen_fixture(with_global_name_section: bool) -> Vec<u8> {
     for (m, n, ty) in [
         ("__wbindgen_placeholder__", "__wbindgen_describe", 0u8),
         ("__wbindgen_placeholder__", "__wbindgen_describe_generic_import", 1u8),
-        ("wbg", "__wbg_host_fn", 0u8),
+        ("A_wbg", "__wbg_host_fn", 0u8),
     ] {
         write_str(m, &mut sec_imp);
         write_str(n, &mut sec_imp);
@@ -355,7 +365,7 @@ fn build_wbindgen_fixture(with_global_name_section: bool) -> Vec<u8> {
     for (idx, name) in [
         (3u32, "main_entry"),
         (4, "split_alpha"),
-        (5, "breaks_if_inlined"),
+        (5, "z_breaks_if_inlined"),
         (6, "desc_helper"),
         (7, "orphan_desc"),
         (8, "__wbindgen_free"),
@@ -392,7 +402,7 @@ fn chunk_generic_import_shims_and_orphan_table_descriptors() {
         assert!(plan.main.defined_funcs.contains(&expected), "main must own func {expected}");
     }
     assert!(!plan.main.defined_funcs.contains(&7), "orphan_desc must be dropped from main");
-    assert_eq!(plan.main.active_elements, vec![(3, 9)], "only table_cb stays in slot 3");
+    assert_eq!(plan.main.active_elements, vec![(3, PlannedElemTarget::Func(9))], "only table_cb stays in slot 3");
     assert!(plan.dispatch_slots[&4] >= 4, "dispatch slot must not collide with slot 3");
 
     let alpha_plan =
@@ -417,22 +427,24 @@ fn chunk_generic_import_shims_and_orphan_table_descriptors() {
     let wbg_host_out = main
         .imports
         .iter()
-        .position(|(m, n)| m == "wbg" && n == "__wbg_host_fn")
-        .expect("wbg host import") as u32;
+        .position(|(m, n)| m == "A_wbg" && n == "__wbg_host_fn")
+        .expect("host import") as u32;
+    assert_ne!(wbg_host_out, 2, "host import index must genuinely remap from input 2");
     assert_eq!(
         main.body_ops[(host_wrap_idx - main.num_imported_funcs) as usize],
         vec!["local.get 0".to_string(), format!("call {wbg_host_out}"), "end".to_string()],
     );
 
-    // `__rune_gen_5` is a defined forwarding wrapper thunk calling defined `breaks_if_inlined`.
+    // `__rune_gen_5` is a defined forwarding wrapper thunk calling defined `z_breaks_if_inlined`.
     let (gen_kind, gen_wrap_idx) = *main.exports.get("__rune_gen_5").expect("__rune_gen_5");
     assert_eq!(gen_kind, ExternalKind::Func);
     assert!(gen_wrap_idx >= main.num_imported_funcs, "__rune_gen_5 must be a defined wrapper");
     let gen_target_out = main
         .func_names
         .iter()
-        .find_map(|(&idx, name)| (name == "breaks_if_inlined").then_some(idx))
-        .expect("breaks_if_inlined in main");
+        .find_map(|(&idx, name)| (name == "z_breaks_if_inlined").then_some(idx))
+        .expect("z_breaks_if_inlined in main");
+    assert_ne!(gen_target_out, 5, "generic shim index must genuinely remap from input 5");
     assert_ne!(gen_wrap_idx, gen_target_out);
     assert_eq!(
         main.body_ops[(gen_wrap_idx - main.num_imported_funcs) as usize],
@@ -588,10 +600,237 @@ fn extended_const_global_offset_active_segments() {
     assert!(matches!(parsed.data_segments[2].kind, ParsedDataKind::Active { offset_const: None, .. }));
 
     let plan = build_split_plan(&parsed).expect("plan ext-const");
-    assert_eq!(plan.main.active_elements, vec![(5, 2)]);
+    assert_eq!(plan.main.active_elements, vec![(5, PlannedElemTarget::Func(2))]);
     assert!(plan.dispatch_slots[&1] >= 6);
 
     let out = split_wasm_bytes(&wasm, false).expect("split ext-const");
     assert_eq!(inspect_wasm(&out.files["main.wasm"]).active_elem_slots, BTreeSet::from([5u32]));
     inspect_wasm(&out.files[&out.manifest.chunks[0].file]);
+}
+
+fn push_linking(wasm: &mut Vec<u8>, symtab: &[u8]) {
+    let mut linking = Vec::new();
+    write_uleb128_u32(2, &mut linking);
+    linking.push(8);
+    write_uleb128_u32(symtab.len() as u32, &mut linking);
+    linking.extend_from_slice(symtab);
+    write_custom_section("linking", &linking, wasm);
+}
+
+#[test]
+fn mixed_runtime_descriptor_reachability_and_ref_func_marker() {
+    // 1. Module WITH markers: runtime-called describe helper, runtime-aliased describe export,
+    //    and `ref.func` of both marker imports must NOT be pruned or misclassified.
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_section(1, &[0x02, 0x60, 0x01, 0x7F, 0x00, 0x60, 0x00, 0x00], &mut wasm); // 0:(i32)->(), 1:()->()
+    let mut imp = vec![0x02];
+    for n in ["__wbindgen_describe", "__wbindgen_describe_generic_import"] {
+        write_str("__wbindgen_placeholder__", &mut imp);
+        write_str(n, &mut imp);
+        imp.extend_from_slice(&[0x00, 0x00]);
+    }
+    write_section(2, &imp, &mut wasm);
+    // 2: main_entry, 3: shared_helper (calls desc, called by main), 4: aliased (calls alias_callee),
+    // 5: alias_callee (calls desc), 6: split_alpha, 7: alpha_ref_helper (non-split, ref.func 0 & 1),
+    // 8: orphan_pure (slot 2, pruned)
+    write_section(3, &[0x07, 1, 1, 1, 1, 1, 1, 1], &mut wasm);
+    write_section(4, &[0x01, 0x70, 0x00, 0x03], &mut wasm);
+    let mut exp = vec![0x03];
+    for (n, i) in [("main_entry", 2u8), ("__wbindgen_describe_alias", 4), ("runtime_alias", 4)] {
+        write_str(n, &mut exp);
+        exp.extend_from_slice(&[0x00, i]);
+    }
+    write_section(7, &exp, &mut wasm);
+    // Active slot 1 = aliased(4), slot 2 = orphan_pure(8); declarative = [0, 1]
+    write_section(9, &[0x02, 0x00, 0x41, 0x01, 0x0B, 0x02, 4, 8, 0x03, 0x00, 0x02, 0, 1], &mut wasm);
+    let mut code = vec![0x07];
+    let mut relocs = Vec::new();
+    let call_only = |code: &mut Vec<u8>, relocs: &mut Vec<_>, target: u32, with_arg: bool| {
+        let mut b = vec![0x00];
+        if with_arg { b.extend_from_slice(&[0x41, 0x01]); }
+        b.push(0x10);
+        let o = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(target));
+        b.push(0x0B);
+        push_body(code, relocs, &b, &[(0, o, target, None)]);
+    };
+    call_only(&mut code, &mut relocs, 3, false); // main_entry -> shared_helper
+    call_only(&mut code, &mut relocs, 0, true);  // shared_helper -> __wbindgen_describe
+    call_only(&mut code, &mut relocs, 5, false); // aliased -> alias_callee
+    call_only(&mut code, &mut relocs, 0, true);  // alias_callee -> __wbindgen_describe
+    call_only(&mut code, &mut relocs, 7, false); // split_alpha -> alpha_ref_helper
+    {
+        // alpha_ref_helper (non-split!): ref.func 0; drop; ref.func 1; drop (NOT calling either marker!)
+        let mut b = vec![0x00, 0xD2];
+        let o0 = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(0));
+        b.extend_from_slice(&[0x1A, 0xD2]);
+        let o1 = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(1));
+        b.extend_from_slice(&[0x1A, 0x0B]);
+        push_body(&mut code, &mut relocs, &b, &[(0, o0, 0, None), (0, o1, 1, None)]);
+    }
+    call_only(&mut code, &mut relocs, 0, true); // orphan_pure -> __wbindgen_describe
+    write_section(10, &code, &mut wasm);
+    let mut symtab = Vec::new();
+    write_uleb128_u32(9, &mut symtab);
+    push_func_sym(&mut symtab, 0x10 | 0x40, 0, Some("__wbindgen_describe"));
+    push_func_sym(&mut symtab, 0x10 | 0x40, 1, Some("__wbindgen_describe_generic_import"));
+    for (i, n) in [(2, "main_entry"), (3, "shared_helper"), (4, "aliased"), (5, "alias_callee"), (6, "split_alpha"), (7, "alpha_ref_helper"), (8, "orphan_pure")] {
+        push_func_sym(&mut symtab, 0, i, Some(n));
+    }
+    push_linking(&mut wasm, &symtab);
+    write_custom_section("reloc.CODE", &encode_reloc_section(6, &relocs), &mut wasm);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut wasm);
+    Validator::new_with_features(WasmFeatures::all()).validate_all(&wasm).expect("valid mixed fixture");
+
+    let plan = build_split_plan(&parse_wasm_module(&wasm).unwrap()).unwrap();
+    for kept in [2u32, 3, 4, 5] {
+        assert!(plan.main.defined_funcs.contains(&kept), "runtime func {kept} must stay on main");
+    }
+    assert!(!plan.main.defined_funcs.contains(&7), "ref.func-only helper must NOT be hoisted as generic shim");
+    assert!(!plan.main.defined_funcs.contains(&8), "orphan_pure must be pruned");
+    assert_eq!(plan.main.active_elements, vec![(1, PlannedElemTarget::Func(4))]);
+    assert_eq!(plan.chunks[0].defined_funcs, vec![7, 6]);
+
+    let out = split_wasm_bytes(&wasm, false).unwrap();
+    inspect_wasm(&out.files["main.wasm"]);
+    let alpha = inspect_wasm(&out.files[&out.manifest.chunks[0].file]);
+    assert_eq!(alpha.declared_elems, vec![vec![0, 1]]);
+
+    // 2. Module WITHOUT marker imports: `__wbindgen_describe_fake` stays in Table(0).
+    let mut no_mark = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_section(1, &[0x01, 0x60, 0x00, 0x00], &mut no_mark);
+    write_section(3, &[0x02, 0, 0], &mut no_mark);
+    write_section(4, &[0x01, 0x70, 0x00, 0x02], &mut no_mark);
+    let mut exp2 = vec![0x01];
+    write_str("__wbindgen_describe_fake", &mut exp2);
+    exp2.extend_from_slice(&[0x00, 0]);
+    write_section(7, &exp2, &mut no_mark);
+    write_section(9, &[0x01, 0x00, 0x41, 0x01, 0x0B, 0x01, 0], &mut no_mark);
+    write_section(10, &[0x02, 0x02, 0x00, 0x0B, 0x02, 0x00, 0x0B], &mut no_mark);
+    let mut st2 = vec![0x02];
+    push_func_sym(&mut st2, 0, 0, Some("__wbindgen_describe_fake"));
+    push_func_sym(&mut st2, 0, 1, Some("split_alpha"));
+    push_linking(&mut no_mark, &st2);
+    write_custom_section("reloc.CODE", &encode_reloc_section(5, &[]), &mut no_mark);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut no_mark);
+    let plan2 = build_split_plan(&parse_wasm_module(&no_mark).unwrap()).unwrap();
+    assert_eq!(plan2.main.active_elements, vec![(1, PlannedElemTarget::Func(0))]);
+}
+
+#[test]
+fn runtime_table_ref_preserves_generic_shim_slot_via_wrapper() {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_section(1, &[0x02, 0x60, 0x01, 0x7F, 0x01, 0x7F, 0x60, 0x00, 0x00], &mut wasm);
+    let mut imp = vec![0x01];
+    write_str("__wbindgen_placeholder__", &mut imp);
+    write_str("__wbindgen_describe_generic_import", &mut imp);
+    imp.extend_from_slice(&[0x00, 0x00]);
+    write_section(2, &imp, &mut wasm);
+    // 1: main_entry, 2: live_shim (slot 1, ref'd by data), 3: dead_shim (slot 2, self-ref only), 4: split_alpha
+    write_section(3, &[0x04, 1, 0, 0, 1], &mut wasm);
+    write_section(4, &[0x01, 0x70, 0x00, 0x03], &mut wasm);
+    write_section(5, &[0x01, 0x00, 0x01], &mut wasm);
+    let mut exp = vec![0x01];
+    write_str("main_entry", &mut exp);
+    exp.extend_from_slice(&[0x00, 1]);
+    write_section(7, &exp, &mut wasm);
+    write_section(9, &[0x01, 0x00, 0x41, 0x01, 0x0B, 0x02, 2, 3], &mut wasm);
+    let mut code = vec![0x04];
+    let mut relocs = Vec::new();
+    push_body(&mut code, &mut relocs, &[0x00, 0x0B], &[]); // main_entry
+    for (sym, slot) in [(2u32, 1i32), (3, 2)] {
+        let mut b = vec![0x00, 0x41];
+        let os = b.len();
+        b.extend_from_slice(&encode_sleb128_i32_padded5(slot));
+        b.push(0x10);
+        let oc = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(0));
+        b.push(0x0B);
+        push_body(&mut code, &mut relocs, &b, &[(1, os, sym, None), (0, oc, 0, None)]);
+    }
+    push_body(&mut code, &mut relocs, &[0x00, 0x0B], &[]); // split_alpha
+    write_section(10, &code, &mut wasm);
+    let mut data = vec![0x01, 0x00, 0x41, 0x10, 0x0B, 0x04];
+    let d_off = data.len() as u32;
+    data.extend_from_slice(&1u32.to_le_bytes());
+    write_section(11, &data, &mut wasm);
+    let mut symtab = vec![0x06];
+    push_func_sym(&mut symtab, 0x10 | 0x40, 0, Some("__wbindgen_describe_generic_import"));
+    for (i, n) in [(1, "main_entry"), (2, "z_live_shim"), (3, "dead_shim"), (4, "split_alpha")] {
+        push_func_sym(&mut symtab, 0, i, Some(n));
+    }
+    push_data_sym(&mut symtab, "ptr_table", 0, 0, 4);
+    push_linking(&mut wasm, &symtab);
+    write_custom_section("reloc.CODE", &encode_reloc_section(7, &relocs), &mut wasm);
+    write_custom_section("reloc.DATA", &encode_reloc_section(8, &[(2, d_off, 2, None)]), &mut wasm);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut wasm);
+
+    let out = split_wasm_bytes(&wasm, true).unwrap();
+    let main = inspect_wasm(&out.files["main.wasm"]);
+    assert!(!main.active_elem_entries.contains_key(&2), "self-ref-only dead_shim must be pruned");
+    let slot1_fn = *main.active_elem_entries.get(&1).expect("live_shim slot 1 must be preserved");
+    assert!(slot1_fn >= main.num_imported_funcs);
+    let live_out = main.func_names.iter().find_map(|(&i, n)| (n == "z_live_shim").then_some(i)).unwrap();
+    assert_ne!(slot1_fn, live_out, "slot 1 must hold the forwarding wrapper, not raw shim");
+    assert_eq!(
+        main.body_ops[(slot1_fn - main.num_imported_funcs) as usize],
+        vec!["local.get 0".to_string(), format!("call {live_out}"), "end".to_string()],
+    );
+}
+
+#[test]
+fn chunk_ref_func_emits_declarative_element_segment() {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_section(1, &[0x01, 0x60, 0x00, 0x00], &mut wasm);
+    let mut imp = vec![0x01];
+    write_str("env", &mut imp);
+    write_str("host_fn", &mut imp);
+    imp.extend_from_slice(&[0x00, 0x00]);
+    write_section(2, &imp, &mut wasm);
+    // 1: main_entry, 2: main_helper, 3: split_alpha (ref.func 1/2/0)
+    write_section(3, &[0x03, 0, 0, 0], &mut wasm);
+    let mut exp = vec![0x01];
+    write_str("main_entry", &mut exp);
+    exp.extend_from_slice(&[0x00, 1]);
+    write_section(7, &exp, &mut wasm);
+    write_section(9, &[0x01, 0x03, 0x00, 0x02, 0, 2], &mut wasm);
+    let mut code = vec![0x03];
+    let mut relocs = Vec::new();
+    {
+        let mut b = vec![0x00, 0x10];
+        let o = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(2));
+        b.push(0x0B);
+        push_body(&mut code, &mut relocs, &b, &[(0, o, 2, None)]);
+    }
+    push_body(&mut code, &mut relocs, &[0x00, 0x0B], &[]);
+    {
+        // split_alpha: ref.func 2 (main_helper), ref.func 0 (host_fn), ref.func 2 (dup)
+        let mut b = vec![0x00];
+        let mut lr = Vec::new();
+        for tgt in [2u32, 0, 2] {
+            b.push(0xD2);
+            let o = b.len();
+            b.extend_from_slice(&encode_uleb128_u32_padded5(tgt));
+            b.push(0x1A);
+            lr.push((0, o, tgt, None));
+        }
+        b.push(0x0B);
+        push_body(&mut code, &mut relocs, &b, &lr);
+    }
+    write_section(10, &code, &mut wasm);
+    let mut symtab = vec![0x04];
+    push_func_sym(&mut symtab, 0x10 | 0x40, 0, Some("host_fn"));
+    for (i, n) in [(1, "main_entry"), (2, "main_helper"), (3, "split_alpha")] {
+        push_func_sym(&mut symtab, 0, i, Some(n));
+    }
+    push_linking(&mut wasm, &symtab);
+    write_custom_section("reloc.CODE", &encode_reloc_section(5, &relocs), &mut wasm);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut wasm);
+
+    let out = split_wasm_bytes(&wasm, false).unwrap();
+    let alpha = inspect_wasm(&out.files[&out.manifest.chunks[0].file]);
+    assert_eq!(alpha.declared_elems, vec![vec![0, 1]]);
 }

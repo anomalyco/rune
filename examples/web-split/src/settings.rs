@@ -191,21 +191,14 @@ fn render_settings(s: &State, cx: &mut Cx<State>) -> El {
         );
 
     #[cfg(target_arch = "wasm32")]
-    let interop_label = format!("{}/5 ok", crate::shared::probe_host_interop("settings"));
-    #[cfg(target_arch = "wasm32")]
+    let interop_label = format!("{}/6 ok", crate::shared::probe_host_interop("settings"));
     let kv_rows = [
         ("Boundary macro", "#[rune::split(\"settings\")]"),
         (SHARED_DESCRIPTORS[0].id, SHARED_DESCRIPTORS[0].label),
         (SHARED_DESCRIPTORS[2].id, SHARED_DESCRIPTORS[2].label),
         ("Primary chunk owner", "settings.<hash12>.wasm"),
+        #[cfg(target_arch = "wasm32")]
         ("Host interop probe", interop_label.as_str()),
-    ];
-    #[cfg(not(target_arch = "wasm32"))]
-    let kv_rows = [
-        ("Boundary macro", "#[rune::split(\"settings\")]"),
-        (SHARED_DESCRIPTORS[0].id, SHARED_DESCRIPTORS[0].label),
-        (SHARED_DESCRIPTORS[2].id, SHARED_DESCRIPTORS[2].label),
-        ("Primary chunk owner", "settings.<hash12>.wasm"),
     ];
 
     let body = col()

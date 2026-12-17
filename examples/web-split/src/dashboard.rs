@@ -139,7 +139,7 @@ fn render_dashboard(s: &State, cx: &mut Cx<State>) -> El {
         );
 
     #[cfg(target_arch = "wasm32")]
-    let interop_label = format!("{}/5 ok", crate::shared::probe_host_interop("dashboard"));
+    let interop_label = format!("{}/6 ok", crate::shared::probe_host_interop("dashboard"));
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
     let mut kv_rows = if s.filter_errors_only {
         vec![
@@ -158,7 +158,6 @@ fn render_dashboard(s: &State, cx: &mut Cx<State>) -> El {
 
     #[cfg(target_arch = "wasm32")]
     kv_rows.push(("Host interop probe", interop_label.as_str()));
-
 
     let body = col()
         .w_full()

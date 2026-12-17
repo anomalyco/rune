@@ -101,10 +101,11 @@ function writeSplitFixture(dir, {
     includeShared = true,
     chunkBuildId = null,
     mainOpts = {},
+    sharedOpts = {},
     settingsOpts = {},
 } = {}) {
     const mainBuf = buildTinyWasm({ funcNames: mainNames, buildId, ...mainOpts });
-    const sharedBuf = buildTinyWasm({ funcNames: sharedNames, buildId: chunkBuildId });
+    const sharedBuf = buildTinyWasm({ funcNames: sharedNames, buildId: chunkBuildId, ...sharedOpts });
     const settingsBuf = buildTinyWasm({ funcNames: settingsNames, buildId: chunkBuildId, ...settingsOpts });
     const dashboardBuf = buildTinyWasm({ funcNames: dashboardNames, buildId: chunkBuildId });
 
@@ -452,5 +453,23 @@ test('verifySplitBuild rejects lingering wasm-bindgen placeholder/unused imports
             res.errors.some((e) => e.includes('chunk "settings"') && e.includes('failed WebAssembly.Instance link check')),
             `expected LinkError on externref/i32 mismatch, got: ${JSON.stringify(res.errors)}`,
         );
+    });
+});
+
+test('verifySplitBuild requireGenericWrapper enforces a linked __rune_gen_* export/import pair', () => {
+    withTempDir((dir) => {
+        writeSplitFixture(dir);
+        const missing = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
+        assert.equal(missing.ok, false);
+        assert.ok(missing.errors.some((e) => e.includes('matched 0 __rune_gen_* wrapper')));
+    });
+
+    withTempDir((dir) => {
+        writeSplitFixture(dir, {
+            mainOpts: { definedTypes: [0], exports: [['__rune_gen_42', 0]] },
+            sharedOpts: { imports: [['__rune_main', '__rune_gen_42', 0]] },
+        });
+        const ok = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
+        assert.equal(ok.ok, true, `expected matching __rune_gen_42 pair to pass: ${ok.errors.join('; ')}`);
     });
 });

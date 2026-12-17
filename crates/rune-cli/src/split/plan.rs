@@ -48,6 +48,13 @@ pub enum PlannedExportTarget {
     Tag(u32),
 }
 
+/// Target placed into an active `Table(0)` element slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlannedElemTarget {
+    Func(u32),
+    Wrapper(usize),
+}
+
 /// Planned export for an emitted module.
 #[derive(Debug, Clone)]
 pub struct PlannedExport {
@@ -72,7 +79,7 @@ pub struct ModulePlan {
     pub export_wrappers: Vec<PlannedExportWrapper>,
     pub exports: Vec<PlannedExport>,
     pub start_func: Option<u32>,
-    pub active_elements: Vec<(u32, u32)>,
+    pub active_elements: Vec<(u32, PlannedElemTarget)>,
     pub data_segments: Vec<u32>,
     pub manifest_imports: Vec<String>,
     pub split_point_symbols: Vec<String>,
@@ -119,9 +126,7 @@ pub(crate) fn plan_cross_module_exports(
             let body = &module.bodies[off];
             for &callee in &body.direct_funcs {
                 if callee < module.num_imported_funcs {
-                    if !wbg.marker_imports.contains(&callee) {
-                        main_needed_hosts.insert(callee);
-                    }
+                    main_needed_hosts.insert(callee);
                 } else if !wbg.pure_describe_funcs.contains(&callee) {
                     match func_owner.get(&callee) {
                         Some(Owner::Main) => { main_needed_funcs.insert(callee); }
@@ -261,7 +266,7 @@ pub(crate) fn build_main_plan(
     main_funcs: &[u32],
     main_data: &[u32],
     exports: Vec<PlannedExport>,
-    export_wrappers: Vec<PlannedExportWrapper>,
+    mut export_wrappers: Vec<PlannedExportWrapper>,
     wbg: &WbindgenDescriptors,
     existing_slots: &BTreeMap<u32, u32>,
     all_table_slots: &BTreeMap<u32, u32>,
@@ -299,8 +304,27 @@ pub(crate) fn build_main_plan(
 
     // `main` element segments NEVER reference unloaded chunk/shared functions or compile-time
     // `wasm-bindgen` descriptors (which `--keep-lld-exports` would otherwise keep GC-rooted).
+    // If a generic import shim's slot is referenced outside descriptor functions or from data,
+    // keep the slot populated via a forwarding wrapper thunk so `wasm-bindgen` rewrites its call.
     let mut active_elements = Vec::new();
     for (&slot, &func_idx) in existing_slots {
+        if wbg.generic_import_shims.contains(&func_idx)
+            && wbg.runtime_table_referenced_shims.contains(&func_idx)
+        {
+            let w_idx = export_wrappers
+                .iter()
+                .position(|w| w.target_input_func == func_idx)
+                .unwrap_or_else(|| {
+                    let idx = export_wrappers.len();
+                    export_wrappers.push(PlannedExportWrapper {
+                        export_name: format!("__rune_gen_{func_idx}"),
+                        target_input_func: func_idx,
+                    });
+                    idx
+                });
+            active_elements.push((slot, PlannedElemTarget::Wrapper(w_idx)));
+            continue;
+        }
         if wbg.is_compile_time_descriptor(func_idx) || wbg.marker_imports.contains(&func_idx) {
             continue;
         }
@@ -308,7 +332,7 @@ pub(crate) fn build_main_plan(
             if func_idx < module.num_imported_funcs {
                 host_funcs.insert(func_idx);
             }
-            active_elements.push((slot, func_idx));
+            active_elements.push((slot, PlannedElemTarget::Func(func_idx)));
         }
     }
 
@@ -405,9 +429,7 @@ pub(crate) fn build_chunk_plan(
             needs_table |= !body.used_tables.is_empty();
             needed_globals.extend(&body.used_globals);
             for &callee in &body.direct_funcs {
-                if ctx.wbg.marker_imports.contains(&callee)
-                    || ctx.wbg.pure_describe_funcs.contains(&callee)
-                {
+                if ctx.wbg.pure_describe_funcs.contains(&callee) {
                     continue;
                 }
                 if callee < module.num_imported_funcs {
@@ -575,7 +597,10 @@ pub(crate) fn build_chunk_plan(
         export_wrappers: Vec::new(),
         exports,
         start_func: None,
-        active_elements: active_map.into_iter().collect(),
+        active_elements: active_map
+            .into_iter()
+            .map(|(slot, f)| (slot, PlannedElemTarget::Func(f)))
+            .collect(),
         data_segments: owned_data.to_vec(),
         manifest_imports,
         split_point_symbols,
