@@ -40,7 +40,8 @@ rune-core ─────────┼─────────────�
   │       │                                                    │            │
   │       └──► rune-present (depends on procwatch, rune-core, rune-motion, rune-paint)
   ├──► rune-spell (depends on rune-core)                       │            │
-  └──► rune-media (depends on rune-core, rune-gpu, rune-image, rune-staging)
+  ├──► rune-media-surface (depends on rune-core, rune-gpu, rune-image, rune-staging)
+  └──► rune-media-av (depends on rune-core, rune-gpu, rune-image, rune-media-surface, rune-staging)
                    │
                    ▼
              crates/rune (depends on all core crates above, including procwatch and rune-preview)
@@ -55,7 +56,8 @@ rune-core ─────────┼─────────────�
 - `crates/rune-text`: text shaping and layout (Parley), font discovery, glyph rasterization (including CoreGraphics-matched font smoothing, DirectWrite on Windows, and Windfoil outlines), and icon rendering.
 - `crates/rune-edit`: single-line and rich text editing (`TextEdit`), undo history, IME composition, key events, and HTML import/export.
 - `crates/rune-transfer`: cross-platform clipboard and drag-out payload codecs and OS byte transport (macOS, Windows, Wayland, X11, iOS, Android, and `wasm32` file handles); host window/seat wiring stays in `crates/rune`.
-- `crates/rune-media`: video and audio playback, zero-copy native surfaces (macOS `IOSurface`, Windows D3D shared textures, Linux dmabufs), and audio recording.
+- `crates/rune-media-surface`: zero-copy native surfaces (macOS `IOSurface`, Windows D3D shared textures, Linux dmabufs, Android `AHardwareBuffer`, web external textures), refcounted video frame handles, and rational time primitives.
+- `crates/rune-media-av`: video and audio playback, color grading, remote streaming, thumbnails, voice, and audio recording (depends on `rune-media-surface`).
 - `crates/rune`: element tree (`el`), retained runtime and commit/paint pipeline (`runtime`), GPU renderer and shaders (`render`, `shaders`), native window/overlay/web/embedded hosts (`window`, `overlay`, `platform`), accessibility (`a11y`), and headless agent tooling (`tooling`).
 
 ### Crates above and beside `rune`
@@ -76,7 +78,7 @@ Slow or blocking work stays off the UI thread through dedicated mechanisms:
 - **Shared task pool and service threads** (`crates/rune-core/src/task.rs`): `rune::task::spawn` runs work on a shared worker pool on native targets (and on JS Promise Integration fibers on `wasm32`); `rune::task::serve` runs long-lived services on dedicated threads.
 - **Latest-wins requests** (`crates/rune-core/src/latest.rs`): `rune::Latest` runs debounced queries (such as search) on a bounded shared worker pool, drops stale results, and wakes the UI thread through a `Waker` so `poll` delivers only the latest answer.
 - **Image decoding** (`crates/rune-image/src/lib.rs`): image decode jobs run on `rune_core::task::spawn` rather than on the UI thread.
-- **Media pipelines** (`crates/rune-media/src/`): video/audio decoding, audio output, and native-surface completion run on background threads.
+- **Media pipelines** (`crates/rune-media-surface/src/`, `crates/rune-media-av/src/`): video/audio decoding, audio output, and native-surface completion run on background threads.
 - **GPU prewarming** (`crates/rune/src/render/prewarm.rs`, `crates/rune/src/render/warm.rs`): `prewarm_gpu` creates the GPU device and compiles pipelines on a background thread while the OS window loop starts up.
 
 ## One frame: OS event to present

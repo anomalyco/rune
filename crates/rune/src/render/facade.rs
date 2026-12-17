@@ -282,7 +282,7 @@ impl Renderer {
         RetainCpuGuard { renderer: self, prev }
     }
 
-    /// A window's or overlay's first native surface: lazily registers the `rune-media` backend
+    /// A window's or overlay's first native surface: lazily registers the `rune-media-surface` backend
     /// hooks and compiles its pipelines off the UI thread, calling `done` once ready.
     #[cfg(feature = "media")]
     #[inline]
@@ -298,7 +298,7 @@ impl Renderer {
         self.core.build_surfaces_generic(device, draws, done);
     }
 
-    /// Prepares native-surface draws for `viewport`, lazily registering the `rune-media` backend
+    /// Prepares native-surface draws for `viewport`, lazily registering the `rune-media-surface` backend
     /// hooks on the first non-empty draw list.
     #[cfg(feature = "media")]
     #[inline]
@@ -341,7 +341,7 @@ impl Renderer {
 
     /// Uploads a [`ScaledPaint`](crate::ScaledPaint)'s images, surfaces, element shaders, fade
     /// stops, glyph atlas changes, and instances at `scaled.size`, lazily registering the
-    /// `rune-media` backend hooks when `scaled.surfaces` is non-empty.
+    /// `rune-media-surface` backend hooks when `scaled.surfaces` is non-empty.
     #[cfg(feature = "media")]
     #[inline]
     pub fn prepare_scaled<S: rune_render::scaled::ScaledSurface>(
@@ -360,7 +360,7 @@ impl Renderer {
     }
 
     /// Uploads `scaled`, encodes its isolated layers, and draws `range` into `view`, lazily
-    /// registering the `rune-media` backend hooks when `scaled.surfaces` is non-empty.
+    /// registering the `rune-media-surface` backend hooks when `scaled.surfaces` is non-empty.
     #[cfg(feature = "media")]
     #[allow(clippy::too_many_arguments)]
     #[inline]

@@ -28,7 +28,8 @@ members = [
     "crates/rune-libm",
     "crates/rune-log",
     "crates/rune-markdown",
-    "crates/rune-media",
+    "crates/rune-media-av",
+    "crates/rune-media-surface",
     "crates/rune-paint",
     "crates/rune-patch",
     "crates/rune-present",
@@ -148,7 +149,8 @@ default-members = [
     "crates/rune-el",
     "crates/rune-gpu",
     "crates/rune-image",
-    "crates/rune-media",
+    "crates/rune-media-av",
+    "crates/rune-media-surface",
     "crates/rune-paint",
     "crates/rune-present",
     "crates/rune-preview",
@@ -229,7 +231,8 @@ rune-light = { path = "crates/rune-light" }
 rune-log = { path = "crates/rune-log" }
 rune-markdown = { path = "crates/rune-markdown" }
 rune-psychoscript = { path = "crates/rune-psychoscript" }
-rune-media = { path = "crates/rune-media", default-features = false }
+rune-media-av = { path = "crates/rune-media-av", default-features = false }
+rune-media-surface = { path = "crates/rune-media-surface", default-features = false }
 rune-mermaid = { path = "crates/rune-mermaid" }
 rune-justify = { path = "crates/rune-justify" }
 rune-motion = { path = "crates/rune-motion" }
@@ -317,7 +320,7 @@ debug = 0
 # debuginfo with 16 codegen units (matching CI's CARGO_PROFILE_TEST_DEBUG=0 / STRIP=debuginfo
 # overrides) to keep rustc/rust-lld memory and target disk usage lower on large test binaries.
 # opt-level 2, not 1: rustc 1.99.1 on aarch64 miscompiles a safe `#[derive(PartialEq)]` comparison
-# at opt-level 1 (rune-media's `video::phases::tests` fail on identical values; 0 and 2 pass).
+# at opt-level 1 (rune-media-av's `video::phases::tests` fail on identical values; 0 and 2 pass).
 [profile.test]
 opt-level = 2
 debug = 0
@@ -437,7 +440,10 @@ codegen-units = 8
 [profile.release.package.rune-window]
 codegen-units = 8
 
-[profile.release.package.rune-media]
+[profile.release.package.rune-media-surface]
+codegen-units = 8
+
+[profile.release.package.rune-media-av]
 codegen-units = 8
 
 [profile.release.package.rune-present]
@@ -505,7 +511,9 @@ codegen-units = 1
 codegen-units = 1
 [profile.release-lean.package.rune-window]
 codegen-units = 1
-[profile.release-lean.package.rune-media]
+[profile.release-lean.package.rune-media-surface]
+codegen-units = 1
+[profile.release-lean.package.rune-media-av]
 codegen-units = 1
 [profile.release-lean.package.rune-present]
 codegen-units = 1

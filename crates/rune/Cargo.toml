@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing via first-party `rune-json` in `rune`, `rune-core`, `rune-edit`,
 # `rune-el`, `rune-runtime`, `rune-image`, and `rune-vector` (`prefs::Prefs`,
 # `Theme::from_json` / `Theme::from_value`, Bodymovin/dotLottie JSON parsing,
@@ -149,20 +149,20 @@ macos-backdrop = ["desktop-shell"]
 windows-system-material = ["desktop-shell", "rune-runtime/windows-system-material"]
 # Video and audio playback (`Player`, `AudioOutput`, `AudioClip`, `Recorder`), media probing and
 # thumbnails (`probe_media`, `Thumbnails`), and zero-copy native surfaces (`NativeSurface`,
-# `El::native_surface`, `El::video`, `Frame::surface_texture`) via `rune-media`. On by default;
-# disable with `default-features = false` when an app never shows a `NativeSurface` or plays/records
-# media so `rune-media` and its native surface/video pipeline are not linked. `SurfaceFit`,
+# `El::native_surface`, `El::video`, `Frame::surface_texture`) via `rune-media-surface` and
+# `rune-media-av`. On by default; disable with `default-features = false` when an app never shows
+# a `NativeSurface` or plays/records media so neither media crate is linked. `SurfaceFit`,
 # `SurfacePlace`, and `ColorInfo` stay available via `rune-image`.
-media = ["full-runtime", "dep:rune-media", "rune-render/media", "rune-el/media", "rune-runtime/media"]
+media = ["full-runtime", "dep:rune-media-surface", "dep:rune-media-av", "rune-render/media", "rune-el/media", "rune-runtime/media"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `rune-audio`. Off by default so minimal windows avoid
 # compiling the audio codec crate; uncompressed WAV and raw PCM stay available.
-audio-decode = ["media", "rune-media?/audio-decode"]
+audio-decode = ["media", "rune-media-av?/audio-decode"]
 # macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off
 # (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
 # saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
-macos-media = ["media", "rune-media?/macos-media"]
+macos-media = ["media", "rune-media-av?/macos-media"]
 # macOS: automatically install Rune's standard Edit (Undo/Redo/Cut/Copy/Paste/Select All,
 # Dictation, Emoji) and Window (Minimize ⌘M, Zoom, Close ⌘W, Bring All to Front) menus on regular
 # (non-accessory) apps without calling `App::standard_menus`. On by default; disable with
@@ -179,12 +179,12 @@ macos-standard-menus = ["desktop-shell"]
 # `default-features = false` plus `media` for `NativeSurface`-only D3D11/D3D12 apps), Media
 # Foundation and WASAPI bindings are omitted and those operations report unsupported. No effect
 # off Windows.
-windows-media = ["media", "rune-media?/windows-media"]
+windows-media = ["media", "rune-media-av?/windows-media"]
 # Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
 # can't read, by decoding it in Rust (`rune-audio`) and handing AVPlayer the PCM. Off by default
 # so minimal builds avoid compiling `rune-audio`; those clips fail at once with
 # a clear message until enabled.
-ogg-audio = ["macos-media", "rune-media?/ogg-audio"]
+ogg-audio = ["macos-media", "rune-media-av?/ogg-audio"]
 # Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` in
 # `AppSpec::fonts`, `FontConfig`, and `rune::text::{add_font, decode_woff2}`. Off by default on
 # native targets so minimal windows omit `rune-brotli` (and its 122 KB static dictionary);
@@ -200,7 +200,7 @@ web-browser = ["text-full", "rune-image/web-browser", "rune-text/web-browser"]
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
 # backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
-web-video = ["media", "rune-media?/web-video", "rune-runtime/web-video"]
+web-video = ["media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video"]
 # Multi-frame animated image decoding, frame timing, background streaming (`rune-anim`), WebCodecs
 # browser animation helpers, and attached `AnimationControl` playback for GIF, WebP, and APNG via
 # `rune-image/animated`. On by default and not implied by `png`, `gif`, `webp`, or `web-browser`;
@@ -347,7 +347,7 @@ x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11"]
 # apps must enable `metal-backend` (there is no `wgpu` fallback after retiring `wgpu`, `wgpu-hal`,
 # and `naga`; `wgpu-metal-fallback` below is a deprecated no-op compatibility alias). No effect on
 # other platforms.
-metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend", "uber-shaders"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", "rune-media-av?/metal-backend", "rune-render/metal-backend", "uber-shaders"]
 # Apple: opt-in direct native Metal backend forwarder (implies `metal-backend` and
 # `rune-render/direct-metal`).
 direct-metal = ["metal-backend", "rune-render/direct-metal"]
@@ -360,7 +360,7 @@ direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render/direct-vulkan"]
 # Runtime WGSL compiler (`rune-wgsl`) for custom or unarchived shaders across DX12, Metal,
 # and Vulkan. On by default (and implied by `metal-wgsl-compiler`); disable with
 # `default-features = false` on lean builds backed strictly by precompiled shader archives.
-wgsl-compiler = ["rune-gpu/wgsl-compiler", "rune-media?/wgsl-compiler", "rune-render/wgsl-compiler"]
+wgsl-compiler = ["rune-gpu/wgsl-compiler", "rune-media-surface?/wgsl-compiler", "rune-media-av?/wgsl-compiler", "rune-render/wgsl-compiler"]
 # macOS and iOS: runtime WGSL->MSL translation via `rune-wgsl` for custom shaders.
 # Off (with `metal-backend` on), Apple builds serve built-in shaders from precompiled `.metallib` archives.
 metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-compiler"]
@@ -417,7 +417,8 @@ rune-el = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-json = { workspace = true, optional = true }
-rune-media = { workspace = true, optional = true }
+rune-media-av = { workspace = true, optional = true }
+rune-media-surface = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true, default-features = false }

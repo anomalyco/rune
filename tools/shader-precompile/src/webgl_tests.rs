@@ -146,7 +146,7 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
         ("surface_alpha.wgsl".into(), read_lf(&root, "crates/rune-render/src/shaders/surface_alpha.wgsl"), Vec::new()),
         ("damaged_blit.wgsl".into(), extract_raw_wgsl(&read_lf(&root, "crates/rune-render/src/damaged.rs"), "pub const BLIT_WGSL: &str = r#\""), Vec::new()),
         ("backdrop_blit.wgsl".into(), extract_raw_wgsl(&read_lf(&root, "crates/rune-render/src/pass/blit.rs"), "pub const BACKDROP_BLIT_WGSL: &str = r#\""), Vec::new()),
-        ("video.wgsl".into(), read_lf(&root, "crates/rune-media/src/native_surface/video.wgsl"), Vec::new()),
+        ("video.wgsl".into(), read_lf(&root, "crates/rune-media-surface/src/native_surface/video.wgsl"), Vec::new()),
         ("image_fast.wgsl".into(), read_lf(&root, "crates/rune-render/src/shaders/image_fast.wgsl"), Vec::new()),
         ("rect_opaque.wgsl".into(), read_lf(&root, "crates/rune-render/src/shaders/rect_opaque.wgsl"), Vec::new()),
         ("rect_fast.wgsl".into(), read_lf(&root, "crates/rune-render/src/shaders/rect_fast.wgsl"), Vec::new()),

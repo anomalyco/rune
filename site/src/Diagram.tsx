@@ -205,7 +205,8 @@ const crateRows: { label: string; crates: Crate[] }[] = [
     label: "Subsystems",
     crates: [
       { name: "rune-text", does: "Parley shaping and layout, font discovery, glyph atlas, icons" },
-      { name: "rune-media", does: "Video and audio playback, zero-copy native surfaces, recording" },
+      { name: "rune-media-surface", does: "Zero-copy native video surfaces, frame handles, rational time" },
+      { name: "rune-media-av", does: "Video and audio playback, grading, streaming, recording" },
       { name: "rune-image", does: "Content-addressed image decoding, linear-light mips, SVG/AVIF, app icons" },
       { name: "rune-spell", does: "Platform spellchecking (Windows, macOS, Linux and web Hunspell)" },
     ],

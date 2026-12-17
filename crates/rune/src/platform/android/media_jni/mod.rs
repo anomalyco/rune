@@ -1,4 +1,4 @@
-//! JNI bridge between `rune-media`'s Android playback backend and `dev.rune.RuneMediaPlayer`.
+//! JNI bridge between `rune-media-av`'s Android playback backend and `dev.rune.RuneMediaPlayer`.
 //!
 //! Caches the `dev/rune/RuneMediaPlayer` global class reference and all static/instance
 //! `jmethodID`s during `JNI_OnLoad` so background threads attached via `AttachCurrentThread`
@@ -20,8 +20,8 @@ use rune_core::android_ffi::{
     JNI_FALSE, JNI_TRUE, JNIEnv, jbyte, jbyteArray, jclass, jint, jlong, jmethodID, jobject,
     jsize, jvalue,
 };
-use rune_media::MediaStream;
-use rune_media::video::android_bridge::{
+use rune_media_av::MediaStream;
+use rune_media_av::video::android_bridge::{
     AndroidDecodedFrame, AndroidOpenSpec, AndroidPlayerFactory, AndroidPlayerSession,
     AndroidSessionStatus, AndroidSourceSpec, install_android_player_factory,
 };
@@ -239,7 +239,7 @@ pub(super) unsafe fn register_media_natives(env: *mut JNIEnv) {
     }
 }
 
-/// Installs this JNI media player factory into `rune-media`.
+/// Installs this JNI media player factory into `rune-media-av`.
 pub(super) fn install() {
     install_android_player_factory(Arc::new(JniMediaFactory));
 }

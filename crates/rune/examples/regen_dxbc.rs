@@ -474,12 +474,12 @@ fn main() {
     println!("blur_atlas_composite.vs.dxbc {} bytes, blur_atlas_composite.fs.dxbc {} bytes, WGSL {blur_atlas_comp_wgsl}, ABI {abi:#018x}", blur_atlas_comp_vs.len(), blur_atlas_comp_fs.len());
     drop(logged);
 
-    // rune-media's video pass (native surfaces: browser pages, video frames), written into rune-media.
+    // rune-media-surface's video pass (native surfaces: browser pages, video frames), written into rune-media-surface.
     let start = HLSL.lock().unwrap().len();
     rune::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let logged = HLSL.lock().unwrap();
     let (video_vs, video_fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
-    let media = format!("{root}/../rune-media");
+    let media = format!("{root}/../rune-media-surface");
     std::fs::create_dir_all(format!("{media}/shaders/dxbc")).unwrap();
     std::fs::write(format!("{media}/shaders/dxbc/video.vs.dxbc"), &video_vs).unwrap();
     std::fs::write(format!("{media}/shaders/dxbc/video.fs.dxbc"), &video_fs).unwrap();

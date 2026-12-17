@@ -563,14 +563,14 @@ fn fast_pass_dxbc_is_fresh() {
     }
 }
 
-/// rune-media's video pass (native surfaces): its two stages and the hash of the WGSL they came
+/// rune-media-surface's video pass (native surfaces): its two stages and the hash of the WGSL they came
 /// from, which `native_surface::dxbc` checks before it uses them.
 #[cfg(feature = "media")]
 #[test]
 fn video_dxbc_is_fresh() {
     capture();
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let media = concat!(env!("CARGO_MANIFEST_DIR"), "/../rune-media");
+    let media = concat!(env!("CARGO_MANIFEST_DIR"), "/../rune-media-surface");
     let wgsl = std::fs::read_to_string(format!("{media}/src/native_surface/video.wgsl")).unwrap();
     let recorded = std::fs::read_to_string(format!("{media}/src/native_surface/dxbc_hash.rs")).unwrap();
     assert!(recorded.contains(&format!("\"{}\"", wgsl_hash(&wgsl))), "video.wgsl: {STALE}");

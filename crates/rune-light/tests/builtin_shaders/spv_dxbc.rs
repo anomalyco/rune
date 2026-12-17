@@ -127,17 +127,17 @@ fn every_builtin_shader_has_precompiled_spv() {
     static LIGHT_SPV: &rune_gpu::AlignedSpv<[u8]> =
         &rune_gpu::AlignedSpv(*include_bytes!("../../src/shaders/light_vulkan.spv"));
     static SURFACE_SPV: &rune_gpu::AlignedSpv<[u8]> = &rune_gpu::AlignedSpv(*include_bytes!(
-        "../../../rune-media/shaders/vulkan/surface_vulkan.spv"
+        "../../../rune-media-surface/shaders/vulkan/surface_vulkan.spv"
     ));
     static GRADE_SPV: &rune_gpu::AlignedSpv<[u8]> = &rune_gpu::AlignedSpv(*include_bytes!(
-        "../../../rune-media/shaders/vulkan/grade_vulkan.spv"
+        "../../../rune-media-av/shaders/vulkan/grade_vulkan.spv"
     ));
 
     let gpu_table = include_str!("../../../rune-gpu/src/spv_table.rs");
     let fx_table = include_str!("../../../rune-fx/src/spv_table.rs");
     let light_table = include_str!("../../src/spv_table.rs");
-    let surface_table = include_str!("../../../rune-media/src/native_surface/spv_table.rs");
-    let grade_table = include_str!("../../../rune-media/src/grade/spv_table.rs");
+    let surface_table = include_str!("../../../rune-media-surface/src/native_surface/spv_table.rs");
+    let grade_table = include_str!("../../../rune-media-av/src/grade/spv_table.rs");
 
     let extract_hash = |src: &str, name: &str| -> String {
         let needle = format!("const {name}: &str = \"");
@@ -289,7 +289,7 @@ fn extract_escaped_wgsl(rs_src: &str, marker: &str) -> String {
 }
 
 fn extra_archived_shaders() -> Vec<(&'static str, String)> {
-    let dmabuf = include_str!("../../../rune-media/src/native_surface/dmabuf_format.rs");
+    let dmabuf = include_str!("../../../rune-media-surface/src/native_surface/dmabuf_format.rs");
     let hdr = include_str!("../../../rune/src/tooling/headless/hdr_encode.rs");
     let vd = include_str!("../../../rune/src/tooling/virtual_desktop/composite.rs");
     vec![
@@ -297,10 +297,10 @@ fn extra_archived_shaders() -> Vec<(&'static str, String)> {
         ("rune/virtual_desktop_composite", extract_raw_wgsl(vd, "pub(super) const SHADER: &str = r#\"")),
         ("rune-media/dmabuf_alpha_fill", extract_escaped_wgsl(dmabuf, "pub(crate) const ALPHA_FILL_WGSL: &str = \"")),
         ("rune-media/dmabuf_swap_rb", extract_escaped_wgsl(dmabuf, "pub(crate) const SWAP_RB_WGSL: &str = \"")),
-        ("rune-media/grade_single.wgsl", include_str!("../../../rune-media/src/grade/pass_single.wgsl").to_owned()),
-        ("rune-media/grade_lut.wgsl", include_str!("../../../rune-media/src/grade/pass_lut.wgsl").to_owned()),
-        ("rune-media/grade_dual.wgsl", include_str!("../../../rune-media/src/grade/pass_dual.wgsl").to_owned()),
-        ("rune-media/grade_external.wgsl", include_str!("../../../rune-media/src/grade/pass_external.wgsl").to_owned()),
+        ("rune-media/grade_single.wgsl", include_str!("../../../rune-media-av/src/grade/pass_single.wgsl").to_owned()),
+        ("rune-media/grade_lut.wgsl", include_str!("../../../rune-media-av/src/grade/pass_lut.wgsl").to_owned()),
+        ("rune-media/grade_dual.wgsl", include_str!("../../../rune-media-av/src/grade/pass_dual.wgsl").to_owned()),
+        ("rune-media/grade_external.wgsl", include_str!("../../../rune-media-av/src/grade/pass_external.wgsl").to_owned()),
     ]
 }
 
@@ -344,14 +344,14 @@ fn every_builtin_shader_has_precompiled_dxbc() {
     static EFFECTS_DXBC: &[u8] = include_bytes!("../../../rune-gpu/src/shaders/effects_dx12.dxbc");
     static FX_DXBC: &[u8] = include_bytes!("../../../rune-fx/src/shaders/fx_dx12.dxbc");
     static LIGHT_DXBC: &[u8] = include_bytes!("../../src/shaders/light_dx12.dxbc");
-    static SURFACE_DXBC: &[u8] = include_bytes!("../../../rune-media/shaders/dxbc/surface_dx12.dxbc");
-    static GRADE_DXBC: &[u8] = include_bytes!("../../../rune-media/shaders/dxbc/grade_dx12.dxbc");
+    static SURFACE_DXBC: &[u8] = include_bytes!("../../../rune-media-surface/shaders/dxbc/surface_dx12.dxbc");
+    static GRADE_DXBC: &[u8] = include_bytes!("../../../rune-media-av/shaders/dxbc/grade_dx12.dxbc");
 
     let gpu_table = include_str!("../../../rune-gpu/src/builtin_dxbc/table.rs");
     let fx_table = include_str!("../../../rune-fx/src/dxbc_table.rs");
     let light_table = include_str!("../../src/dxbc_table.rs");
-    let surface_table = include_str!("../../../rune-media/src/dxbc_table.rs");
-    let grade_table = include_str!("../../../rune-media/src/grade/dxbc_table.rs");
+    let surface_table = include_str!("../../../rune-media-surface/src/dxbc_table.rs");
+    let grade_table = include_str!("../../../rune-media-av/src/grade/dxbc_table.rs");
 
     let extract_hash = |src: &str, name: &str| -> String {
         let needle = format!("const {name}: &str = \"");

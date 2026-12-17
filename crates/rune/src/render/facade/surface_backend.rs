@@ -1,6 +1,6 @@
-//! Concrete `rune-media` implementation of [`rune_render::surface_hooks`], registered lazily on
+//! Concrete `rune-media-surface` implementation of [`rune_render::surface_hooks`], registered lazily on
 //! first native-surface or video entry point so `rune-render` compiles without depending on
-//! `rune-media` and Thin LTO dead-strips the native-surface backend from apps without surfaces.
+//! `rune-media-surface` and Thin LTO dead-strips the native-surface backend from apps without surfaces.
 
 #![forbid(unsafe_code)]
 
@@ -363,7 +363,7 @@ fn register_surface_backend_hooks_cold() {
     });
 }
 
-/// Registers the `rune-media` native-surface backend hook table once per process.
+/// Registers the `rune-media-surface` native-surface backend hook table once per process.
 #[inline(always)]
 pub(crate) fn ensure_surface_backend_hooks() {
     if surface_backend_hooks().is_none() {

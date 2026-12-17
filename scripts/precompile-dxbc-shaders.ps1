@@ -21,8 +21,8 @@ try {
             crates/rune-gpu/src/builtin_dxbc/table.rs `
             crates/rune-fx/src/dxbc_table.rs `
             crates/rune-light/src/dxbc_table.rs `
-            crates/rune-media/src/dxbc_table.rs `
-            crates/rune-media/src/grade/dxbc_table.rs
+            crates/rune-media-surface/src/dxbc_table.rs `
+            crates/rune-media-av/src/grade/dxbc_table.rs
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }

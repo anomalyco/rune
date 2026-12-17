@@ -44,7 +44,7 @@ pub use rune_spell as spell;
 
 #[cfg(feature = "media")]
 #[doc(hidden)]
-pub use rune_media::{NativeSurface, native_surface};
+pub use rune_media_surface::{NativeSurface, native_surface};
 #[cfg(feature = "hot")]
 #[doc(hidden)]
 pub use runtime::hot;

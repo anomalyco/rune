@@ -1,6 +1,6 @@
 //! Build-time freshness checker verifying ALL 161 source-derived DXBC stage keys across
 //! `rune-gpu` (`builtin_flat_dx12.dxbc` + `uber_dx12.dxbc` + `effects_dx12.dxbc`), `rune-fx` (`fx_dx12.dxbc`),
-//! `rune-light` (`light_dx12.dxbc`), and `rune-media` (`surface_dx12.dxbc` + `grade_dx12.dxbc`),
+//! `rune-light` (`light_dx12.dxbc`), `rune-media-surface` (`surface_dx12.dxbc`), and `rune-media-av` (`grade_dx12.dxbc`),
 //! plus disjoint core-vs-FX partition validation for `src/uber/pass_dxbc_hash.rs` and
 //! `src/uber/fx_pass_dxbc_hash.rs`.
 
@@ -276,36 +276,39 @@ pub(crate) fn check_all_dxbc_keys(
         checked += check_source_entries("rune-light", &keys, &refs, report);
     }
 
-    if root.join("../rune-media").is_dir() {
-        let surface_tbl = read_lf_rel(root, "../rune-media/src/dxbc_table.rs", on_path);
+    if root.join("../rune-media-surface").is_dir() {
+        let surface_tbl = read_lf_rel(root, "../rune-media-surface/src/dxbc_table.rs", on_path);
         let surface_keys = parse_spv_table_keys(&surface_tbl, "const ENTRIES:");
-        let dmabuf_rs = read_lf_rel(root, "../rune-media/src/native_surface/dmabuf_format.rs", on_path);
+        let dmabuf_rs = read_lf_rel(root, "../rune-media-surface/src/native_surface/dmabuf_format.rs", on_path);
         let surface_joined = [
-            ("video", read_lf_rel(root, "../rune-media/src/native_surface/video.wgsl", on_path)),
+            ("video", read_lf_rel(root, "../rune-media-surface/src/native_surface/video.wgsl", on_path)),
             ("dmabuf_alpha", extract_escaped_const(&dmabuf_rs, "pub(crate) const ALPHA_FILL_WGSL: &str = \"")),
             ("dmabuf_swap", extract_escaped_const(&dmabuf_rs, "pub(crate) const SWAP_RB_WGSL: &str = \"")),
         ];
         let surface_refs: Vec<(&str, &str, &[&str])> =
             surface_joined.iter().map(|(n, s)| (*n, s.as_str(), &[][..])).collect();
-        checked += check_source_entries("rune-media (surface)", &surface_keys, &surface_refs, report);
+        checked += check_source_entries("rune-media-surface", &surface_keys, &surface_refs, report);
+    }
 
-        let grade_tbl = read_lf_rel(root, "../rune-media/src/grade/dxbc_table.rs", on_path);
+    if root.join("../rune-media-av").is_dir() {
+        let grade_tbl = read_lf_rel(root, "../rune-media-av/src/grade/dxbc_table.rs", on_path);
         let grade_keys = parse_spv_table_keys(&grade_tbl, "const ENTRIES:");
         let grade_joined = [
-            ("grade_single", read_lf_rel(root, "../rune-media/src/grade/pass_single.wgsl", on_path)),
-            ("grade_lut", read_lf_rel(root, "../rune-media/src/grade/pass_lut.wgsl", on_path)),
-            ("grade_dual", read_lf_rel(root, "../rune-media/src/grade/pass_dual.wgsl", on_path)),
-            ("grade_external", read_lf_rel(root, "../rune-media/src/grade/pass_external.wgsl", on_path)),
+            ("grade_single", read_lf_rel(root, "../rune-media-av/src/grade/pass_single.wgsl", on_path)),
+            ("grade_lut", read_lf_rel(root, "../rune-media-av/src/grade/pass_lut.wgsl", on_path)),
+            ("grade_dual", read_lf_rel(root, "../rune-media-av/src/grade/pass_dual.wgsl", on_path)),
+            ("grade_external", read_lf_rel(root, "../rune-media-av/src/grade/pass_external.wgsl", on_path)),
         ];
         let grade_refs: Vec<(&str, &str, &[&str])> =
             grade_joined.iter().map(|(n, s)| (*n, s.as_str(), &[][..])).collect();
-        checked += check_source_entries("rune-media (grade)", &grade_keys, &grade_refs, report);
+        checked += check_source_entries("rune-media-av", &grade_keys, &grade_refs, report);
     }
 
     if root.join("../rune/src/tooling/headless/hdr_encode.rs").is_file()
         && root.join("../rune-fx").is_dir()
         && root.join("../rune-light").is_dir()
-        && root.join("../rune-media").is_dir()
+        && root.join("../rune-media-surface").is_dir()
+        && root.join("../rune-media-av").is_dir()
         && checked != 161
     {
         report.messages.push(format!(
