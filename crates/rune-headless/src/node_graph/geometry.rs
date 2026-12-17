@@ -118,6 +118,11 @@ pub fn cubic_bezier_controls(
     to: [f32; 2],
     to_side: PortSide,
 ) -> ([f32; 2], [f32; 2]) {
+    let finite = |p: [f32; 2]| {
+        [if p[0].is_finite() { p[0] } else { 0.0 }, if p[1].is_finite() { p[1] } else { 0.0 }]
+    };
+    let from = finite(from);
+    let to = finite(to);
     let dx = to[0] - from[0];
     let dy = to[1] - from[1];
     let dist = dx.hypot(dy);

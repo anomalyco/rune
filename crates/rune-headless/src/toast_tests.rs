@@ -424,4 +424,26 @@ fn toast_stack_guards_non_finite_timers_clocks_and_placement() {
     assert_eq!(expanded.height, 0.0);
     assert_eq!(expanded.scale, 1.0);
     assert_eq!(expanded.lift, 24.0 * GAP);
+    let huge = deep.place(oldest, |_| f32::MAX).expect("oldest huge expanded");
+    assert_eq!(huge.lift, f32::MAX);
+    assert!(huge.lift.is_finite());
+
+    // Desynced timers from a non-finite expand/collapse reconcile on the next finite `Tick`.
+    let mut s3 = ToastStack::<&str>::default();
+    drop(s3.step(ToastEvent::Shown { key: "a".into(), options: "A", secs: Some(5.0), now: 10.0 }));
+    let id = s3.entries()[0].id;
+    drop(s3.step(ToastEvent::PointerOver { now: f64::NAN }));
+    assert_eq!(effects(s3.step(ToastEvent::Tick { now: 110.0 })), vec![]);
+    assert_eq!(s3.entries().len(), 1);
+    assert_eq!(s3.entries()[0].timer, ToastTimer::Paused { left: 0.0 });
+    drop(s3.step(ToastEvent::PointerLeft { now: f64::NAN }));
+    assert_eq!(effects(s3.step(ToastEvent::Tick { now: 115.0 })), vec![ToastEffect::Closed(id)]);
+    assert!(s3.entries().is_empty());
+
+    drop(s3.step(ToastEvent::Shown { key: "b".into(), options: "B", secs: Some(5.0), now: 120.0 }));
+    let id_b = s3.entries()[0].id;
+    drop(s3.step(ToastEvent::PointerOver { now: 122.0 }));
+    drop(s3.step(ToastEvent::PointerLeft { now: f64::NAN }));
+    assert_eq!(effects(s3.step(ToastEvent::Tick { now: 130.0 })), vec![ToastEffect::WakeAt(133.0)]);
+    assert_eq!(effects(s3.step(ToastEvent::Tick { now: 133.0 })), vec![ToastEffect::Closed(id_b)]);
 }

@@ -672,16 +672,30 @@ fn geometry_guards_non_finite_anchors_bezier_and_large_segments() {
     assert!(close2(a_nan, [100.0, 0.0]));
     assert!(close2(a_inf, [200.0, 0.0]));
 
-    // Non-finite endpoint distance falls back to a 32.0 handle length.
+    // Non-finite endpoints sanitize to 0.0 and non-finite endpoint distance falls back to 32.0.
     let (c1, c2) =
         cubic_bezier_controls([f32::NAN, 0.0], PortSide::Right, [100.0, 50.0], PortSide::Left);
-    assert!(c1[0].is_nan());
-    assert!(close2(c2, [68.0, 50.0]));
+    assert!(c1[0].is_finite() && c1[1].is_finite() && c2[0].is_finite() && c2[1].is_finite());
+    assert!(close(c1[1], 0.0) && close(c2[1], 50.0));
+    let (c1_inf, c2_inf) = cubic_bezier_controls(
+        [f32::INFINITY, f32::NEG_INFINITY],
+        PortSide::Right,
+        [f32::NAN, 10.0],
+        PortSide::Left,
+    );
+    assert!(close2(c1_inf, [32.0, 0.0]));
+    assert!(close2(c2_inf, [-32.0, 10.0]));
     let (c1_far, c2_far) = cubic_bezier_controls(
         [-f32::MAX, 0.0],
         PortSide::Bottom,
         [f32::MAX, 0.0],
         PortSide::Top,
+    );
+    assert!(
+        c1_far[0].is_finite()
+            && c1_far[1].is_finite()
+            && c2_far[0].is_finite()
+            && c2_far[1].is_finite()
     );
     assert!(close(c1_far[1], 32.0));
     assert!(close(c2_far[1], -32.0));
