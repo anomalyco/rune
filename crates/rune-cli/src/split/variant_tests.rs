@@ -714,7 +714,7 @@ fn rename_if_changed_preserves_contents_on_case_only_rename_and_updates_casing()
     assert!(rename_if_changed(dir, "missing.wasm", "alpha.abcdef012345.wasm").is_err());
     assert_eq!(fs::read(dir.join("alpha.abcdef012345.wasm")).unwrap(), updated);
 
-    // Non-ASCII 1-to-1 simple uppercase rename preserves bytes and updates casing.
+    // Non-ASCII uppercase-to-lowercase rename preserves bytes and updates casing.
     let unicode_dir = dir.join("unicode");
     fs::create_dir_all(&unicode_dir).unwrap();
     fs::write(unicode_dir.join("CAF\u{00c9}.wasm"), payload).unwrap();
@@ -728,6 +728,20 @@ fn rename_if_changed_preserves_contents_on_case_only_rename_and_updates_casing()
     assert_eq!(unicode_entries.len(), 1);
     assert!(unicode_entries[0].starts_with("caf"), "unexpected casing: {unicode_entries:?}");
 
+    // Titlecase/multi-char Unicode case-only rename (`ᾀ` -> `ᾈ`) preserves bytes and casing.
+    let title_dir = dir.join("titlecase");
+    fs::create_dir_all(&title_dir).unwrap();
+    fs::write(title_dir.join("\u{1f80}.wasm"), payload).unwrap();
+    rename_if_changed(&title_dir, "\u{1f80}.wasm", "\u{1f88}.wasm")
+        .expect("titlecase Unicode rename should succeed");
+    assert_eq!(fs::read(title_dir.join("\u{1f88}.wasm")).unwrap(), payload);
+    let title_entries: Vec<String> = fs::read_dir(&title_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(title_entries.len(), 1);
+    assert_ne!(title_entries[0], "\u{1f80}.wasm", "unexpected casing: {title_entries:?}");
+
     // On case-sensitive filesystems, a case-variant source still replaces a distinct target.
     let pair_dir = dir.join("pair");
     fs::create_dir_all(&pair_dir).unwrap();
@@ -740,6 +754,38 @@ fn rename_if_changed_preserves_contents_on_case_only_rename_and_updates_casing()
         assert_eq!(fs::read(pair_dir.join("beta.wasm")).unwrap(), b"new");
         assert!(!pair_dir.join("Beta.wasm").exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn rename_if_changed_preserves_both_posix_hard_links() {
+    let tmp = TempDir::new("hard-link-rename");
+    let dir = tmp.path();
+    let payload = b"\x00asm\x01\x00\x00\x00hard-link-payload";
+    let src = dir.join("Alpha.wasm");
+    let case_dst = dir.join("alpha.wasm");
+    fs::write(&src, payload).unwrap();
+
+    let dst_name = match fs::hard_link(&src, &case_dst) {
+        Ok(()) => "alpha.wasm",
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            fs::hard_link(&src, dir.join("beta.wasm")).unwrap();
+            "beta.wasm"
+        }
+        Err(err) => panic!("unexpected hard_link error: {err}"),
+    };
+    let dst = dir.join(dst_name);
+
+    rename_if_changed(dir, "Alpha.wasm", dst_name)
+        .expect("renaming a hard link onto its sibling link should succeed");
+    assert_eq!(fs::read(&src).unwrap(), payload);
+    assert_eq!(fs::read(&dst).unwrap(), payload);
+    let mut entries: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["Alpha.wasm".to_string(), dst_name.to_string()]);
 }
 
 #[test]
