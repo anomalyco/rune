@@ -156,9 +156,9 @@ impl OverlayCore {
             }
             Input::Focus(focused) => {
                 let was_focused = app.rt().window_has_focus();
-                app.window_focus(focused);
+                app.driver(|rt, app| rt.window_focus_keep_hover(app, focused));
                 if !focused {
-                    self.finish_blur(app, was_focused);
+                    self.finish_blur(app, was_focused, true);
                     if self.options.keys.takes_keys() {
                         self.ime.clear();
                         if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut()
