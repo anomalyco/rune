@@ -146,8 +146,9 @@ impl PixelBuffer {
     pub fn color(&self) -> Result<ColorInfo, String> {
         self.info().map(|(_, _, color)| color)
     }
-    #[cfg(test)]
-    pub(crate) fn cv_pixel_buffer(&self) -> &CVPixelBuffer {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn cv_pixel_buffer(&self) -> &CVPixelBuffer {
         &self.buffer
     }
     /// Runs `f` once after this handle, every clone made after this call, CoreVideo's metal
