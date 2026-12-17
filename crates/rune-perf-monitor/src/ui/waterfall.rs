@@ -179,12 +179,12 @@ impl WaterfallData {
 #[inline]
 pub(crate) fn stage_name_to_waterfall_idx(stage: Option<&str>) -> Option<usize> {
     match stage? {
-        "host" | "runtime" | "redraw" | "input" | "motion" | "a11y" => Some(0),
+        "host" | "runtime" | "redraw" | "input" | "motion" | "a11y" | "poll" => Some(0),
         "view" | "commit" => Some(1),
         "layout" | "apply" => Some(2),
         "text" | "glyph_atlas" | "text_warm" | "system_font_fallback" => Some(3),
-        "paint" => Some(4),
-        "encode" | "submit" | "upload" | "encodeSubmit" => Some(5),
+        "paint" | "occlude" | "layers" => Some(4),
+        "encode" | "submit" | "upload" | "damage" | "encodeSubmit" => Some(5),
         _ => None,
     }
 }

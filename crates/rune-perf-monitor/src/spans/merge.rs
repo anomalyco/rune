@@ -167,7 +167,9 @@ pub(crate) fn merge_summaries(
         .non_pacing_attributed_ns
         .saturating_add(extra.non_pacing_attributed_ns);
     base.poll_count = base.poll_count.saturating_add(extra.poll_count);
-    if extra.top_system.is_some() && extra.top_system_us > base.top_system_us {
+    if extra.top_system.is_some()
+        && (base.top_system.is_none() || extra.top_system_us > base.top_system_us)
+    {
         base.top_system = extra.top_system;
         base.top_system_us = extra.top_system_us;
     }

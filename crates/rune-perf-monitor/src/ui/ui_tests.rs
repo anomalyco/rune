@@ -970,3 +970,27 @@ fn waterfall_classifies_input_and_motion_stages_under_host() {
     );
     assert_eq!(super::format::stage_pretty_label(rune::FrameStage::A11y), "A11y");
 }
+
+#[test]
+fn waterfall_and_pretty_labels_cover_all_known_stages() {
+    use crate::StageGroup as G;
+    use rune::FrameStage as S;
+    assert_eq!(super::waterfall::stage_name_to_waterfall_idx(Some("poll")), Some(0));
+    assert_eq!(super::waterfall::stage_name_to_waterfall_idx(Some("occlude")), Some(4));
+    assert_eq!(super::waterfall::stage_name_to_waterfall_idx(Some("layers")), Some(4));
+    assert_eq!(super::waterfall::stage_name_to_waterfall_idx(Some("damage")), Some(5));
+    assert_eq!(super::format::stage_pretty_label(S::Poll), "Poll");
+    assert_eq!(super::format::stage_pretty_label(S::Damage), "Damage");
+    assert_eq!(super::format::stage_pretty_label(S::Occlude), "Occlude");
+    assert_eq!(super::format::stage_pretty_label(S::Layers), "Layers");
+    for stage in crate::stages::ALL_STAGES {
+        let want = match crate::default_stage_group(stage) {
+            G::Host => Some(0), G::View => Some(1), G::Layout => Some(2),
+            G::Text => Some(3), G::Paint => Some(4), G::EncodeSubmit => Some(5),
+            G::Pacing | G::Other => None,
+        };
+        let name = crate::stages::stage_name(stage);
+        assert_eq!(super::waterfall::stage_name_to_waterfall_idx(Some(name)), want, "{name}");
+        assert_ne!(super::format::stage_pretty_label(stage), "Other", "{name}");
+    }
+}
