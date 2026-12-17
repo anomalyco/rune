@@ -781,3 +781,121 @@ fn nested_scroll_fade_blur_downgrades_preserving_inner_fade_or_inlining_plain_sc
     assert_eq!(planner.dispositions[1], Disposition::Inline);
     assert!(matches!(planner.dispositions[2], Disposition::Render { cache: None, .. }));
 }
+
+#[test]
+fn sanitize_layer_opacity_maps_non_finite_and_non_positive_to_zero() {
+    use crate::layers::policy::{needed_layer_features, sanitize_layer_opacity};
+
+    for zero in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, -0.0, 0.0] {
+        assert_eq!(sanitize_layer_opacity(zero).to_bits(), 0.0f32.to_bits(), "input {zero}");
+    }
+    assert_eq!(sanitize_layer_opacity(0.25), 0.25);
+    assert_eq!(sanitize_layer_opacity(1.0), 1.0);
+    assert_eq!(sanitize_layer_opacity(1.5), 1.0);
+    assert_eq!(sanitize_layer_opacity(f32::MAX), 1.0);
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut layer =
+            crate::Instance::begin_layer([0.0, 0.0, 10.0, 10.0], NO_CLIP, crate::LayerSpec::default());
+        layer.fill[3] = bad;
+        layer.params[2] = 4.0;
+        assert_eq!(needed_layer_features(&[layer, crate::Instance::end_layer()]), (false, false, false));
+    }
+}
+
+#[cfg(feature = "media")]
+#[test]
+fn isolated_surfaces_treats_nan_blend_child_as_hidden() {
+    let parent =
+        crate::Instance::begin_layer([0.0, 0.0, 100.0, 100.0], NO_CLIP, crate::LayerSpec::default());
+    let mut child =
+        crate::Instance::begin_layer([0.0, 0.0, 50.0, 50.0], NO_CLIP, crate::LayerSpec::default())
+            .with_blend_mode(rune_core::BlendMode::Multiply);
+    child.fill[3] = f32::NAN;
+    let instances = [parent, child, crate::Instance::end_layer(), crate::Instance::end_layer()];
+    let mut draw = rune_image::place::SurfaceDraw::new(0u32, [0.0, 0.0, 40.0, 40.0]);
+    draw.before_instance = 1;
+    assert_eq!(crate::layers::isolated_surfaces(&[draw], &instances), vec![false]);
+}
+
+#[test]
+fn bucket_of_distinguishes_nan_from_oversized_and_saturates_rounding() {
+    assert_eq!(bucket_of([0.0, 0.0, f32::NAN, f32::NAN]), ([0, 0], 0, 0));
+    assert_eq!(bucket_of([0.0, 0.0, f32::NEG_INFINITY, -5.0]), ([0, 0], 0, 0));
+    assert_eq!(bucket_of([0.0, 0.0, 0.0, -0.0]), ([0, 0], 0, 0));
+    assert_eq!(bucket_of([0.0, 0.0, f32::INFINITY, 10.0]), ([u32::MAX, BUCKET], u32::MAX, 10));
+    assert_eq!(
+        bucket_of([0.0, 0.0, f32::MAX, u32::MAX as f32]),
+        ([u32::MAX, u32::MAX], u32::MAX, u32::MAX),
+    );
+    assert_eq!(bucket_of([0.0, 0.0, 64.0, 65.0]), ([64, 128], 64, 65));
+
+    let mut planner = Planner::default();
+    let mut inf_with_vis = layer_with(f32::INFINITY, 64.0, 0.5, 0.0, Some((7, 1)));
+    inf_with_vis.vis = [0.0, 0.0, 100.0, 64.0];
+    let mut inf_all = layer_with(f32::INFINITY, f32::INFINITY, 0.5, 0.0, Some((8, 1)));
+    inf_all.begin = 3;
+    inf_all.end = 5;
+    let plan = [inf_with_vis, inf_all];
+    let slots: [Option<TestTarget>; 2] = [None, None];
+    let pools = Pools { slots: &slots, retained: &[], spare: &[], bpp: 8 };
+    planner.decide(&plan, &pools, 64 << 20, true, 4096, 8192);
+    assert!(matches!(planner.dispositions[0], Disposition::Render { cache: None, .. }));
+    assert_eq!(planner.dispositions[1], Disposition::Inline);
+}
+
+#[test]
+fn decide_rejects_zero_bucket_cache_and_saturates_active_bytes() {
+    let mut planner = Planner::default();
+
+    // Sub-pixel cached layer rounds to a zero-width bucket and must not consume `max_caches`.
+    let sub = layer_with(0.5, 16.0, 0.5, 0.0, Some((1, 1)));
+    let mut normal = layer_with(64.0, 64.0, 0.5, 0.0, Some((2, 1)));
+    normal.begin = 3;
+    normal.end = 5;
+    let slots2: [Option<HeldTarget>; 2] = [None, None];
+    let pools2 = Pools { slots: &slots2, retained: &[], spare: &[], bpp: 4 };
+    planner.decide_with_target_cap(
+        &[sub, normal],
+        &pools2,
+        64 * 1024,
+        1,
+        SparePolicy::STANDARD,
+        true,
+        4096,
+        8192,
+    );
+    assert_eq!(planner.dispositions[0], Disposition::Skip);
+    assert!(matches!(planner.dispositions[1], Disposition::Render { cache: Some((2, 1)), .. }));
+
+    // Near-`u64::MAX` retained + new cache additions saturate instead of overflowing or wrapping.
+    let huge = u64::MAX - 10;
+    let retained = [
+        HeldTarget(super::super::Held {
+            size: [64, 64],
+            bytes: huge,
+            cache: Some((10, 1)),
+            last_used: 2,
+            content: [0.0; 2],
+        }),
+        HeldTarget(super::super::Held {
+            size: [64, 64],
+            bytes: 100,
+            cache: Some((11, 1)),
+            last_used: 1,
+            content: [0.0; 2],
+        }),
+    ];
+    let mut l0 = layer_with(64.0, 64.0, 0.5, 0.0, Some((10, 1)));
+    let mut l1 = layer_with(64.0, 64.0, 0.5, 0.0, Some((11, 1)));
+    let mut l2 = layer_with(64.0, 64.0, 0.5, 0.0, Some((12, 1)));
+    (l0.begin, l0.end) = (0, 2);
+    (l1.begin, l1.end) = (3, 5);
+    (l2.begin, l2.end) = (6, 8);
+    let slots3: [Option<HeldTarget>; 3] = [None, None, None];
+    let pools3 = Pools { slots: &slots3, retained: &retained, spare: &[], bpp: 4 };
+    planner.decide(&[l0, l1, l2], &pools3, huge, true, 4096, 8192);
+    assert!(matches!(planner.dispositions[0], Disposition::Cached { cache: Some((10, 1)), .. }));
+    assert!(matches!(planner.dispositions[1], Disposition::Render { cache: None, .. }));
+    assert!(matches!(planner.dispositions[2], Disposition::Render { cache: None, .. }));
+}

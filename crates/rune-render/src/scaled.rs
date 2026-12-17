@@ -353,7 +353,7 @@ impl Renderer {
             let padded_w = scaled.size.0.saturating_add(pl).saturating_add(pr);
             let padded_h = scaled.size.1.saturating_add(pt).saturating_add(pb);
             let max_dim = self.max_texture_dim();
-            if padded_w <= max_dim && padded_h <= max_dim {
+            if padded_w > 0 && padded_h > 0 && padded_w <= max_dim && padded_h <= max_dim {
                 let padded = scaled.shifted_for_pad(scaled.backdrop_pad, (padded_w, padded_h));
                 let pad_tex = device.create_texture(&rune_gpu::TextureDescriptor {
                     label: Some("scaled backdrop pad"),
@@ -594,7 +594,45 @@ impl Renderer {
         capture: &SubtreeCapture<S>,
         target_format: rune_gpu::TextureFormat,
     ) -> rune_staging::Readback {
-        let (w, h) = capture.size;
+        let max_dim = self.max_texture_dim().max(1);
+        let empty = capture.size.0 == 0 || capture.size.1 == 0;
+        let (w, h) = (capture.size.0.clamp(1, max_dim), capture.size.1.clamp(1, max_dim));
+        if empty {
+            let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
+                label: Some("subtree capture"),
+                size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: rune_gpu::TextureDimension::D2,
+                format: target_format,
+                usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }));
+            let view = texture.create_view(&Default::default());
+            let readback = rune_staging::Readback::new(device, "subtree capture readback", w, h, 4);
+            let mut encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+                label: Some("subtree capture"),
+            });
+            drop(encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                label: Some("subtree capture clear"),
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                        store: rune_gpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }));
+            readback.copy_from(&mut encoder, &texture);
+            queue.submit([encoder.finish()]);
+            return readback;
+        }
         self.add_format(device, target_format);
 
         let prev_srgb = self.srgb_blend;

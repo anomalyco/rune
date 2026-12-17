@@ -585,14 +585,20 @@ impl Renderer {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(non_bb);
-        let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
+        let edge = |v: f32, o: f32, max: u32| ((v - o).clamp(0.0, max as f32) as u32).min(max);
         for (at, instance) in &self.effects {
             if instance.kind() == Some(Kind::BackdropBlur) {
                 continue;
             }
             let Some((target, inline_clip)) = self.effect_target(*at) else { continue };
             let (origin, size) = self.target_frame(target);
+            if !instance.clip.iter().all(|v| v.is_finite()) || !origin.iter().all(|v| v.is_finite()) {
+                continue;
+            }
             let outer = if let Some(ic) = inline_clip {
+                if !ic.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
                 let (ix0, iy0) = (edge(ic[0].floor(), origin[0], size[0]), edge(ic[1].floor(), origin[1], size[1]));
                 let (ix1, iy1) = (edge(ic[2].ceil(), origin[0], size[0]), edge(ic[3].ceil(), origin[1], size[1]));
                 if ix1 <= ix0 || iy1 <= iy0 { continue; }

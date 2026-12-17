@@ -29,7 +29,9 @@ fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool 
         && size[1] >= height
         && (size == bucket
             || u64::from(size[0]) * u64::from(size[1])
-                <= 2 * u64::from(width.max(BUCKET)) * u64::from(height.max(BUCKET)))
+                <= u64::from(width.max(BUCKET))
+                    .saturating_mul(u64::from(height.max(BUCKET)))
+                    .saturating_mul(2))
 }
 
 impl Planner {
@@ -105,13 +107,13 @@ impl Planner {
                 continue;
             };
             let bytes = self.kept.held(at, pools).bytes;
-            let over = active + bytes > budget || active_caches >= max_caches;
+            let over = active.saturating_add(bytes) > budget || active_caches >= max_caches;
             // A cache with contents keeps its place under the budget: it can't be made again cheaply.
             if over && layer.begin + 1 < layer.end {
                 continue;
             }
             if !over {
-                active += bytes;
+                active = active.saturating_add(bytes);
                 active_caches += 1;
             }
             self.dispositions[index] = Disposition::Cached {
@@ -223,14 +225,18 @@ impl Planner {
                 // that missed `retained` (e.g. elided after a layer-format switch): leaving
                 // `cache = None` clears it from `resident_caches` so children re-emit next frame.
                 let has_contents = layer.begin + 1 < layer.end;
-                let needed = u64::from(bucket[0]) * u64::from(bucket[1]) * bpp;
+                let needed = u64::from(bucket[0])
+                    .saturating_mul(u64::from(bucket[1]))
+                    .saturating_mul(bpp);
                 if has_contents
+                    && bucket[0] > 0
+                    && bucket[1] > 0
                     && bucket[0] <= max_dim
                     && bucket[1] <= max_dim
-                    && active + needed <= budget
+                    && active.saturating_add(needed) <= budget
                     && active_caches < max_caches
                 {
-                    active += needed;
+                    active = active.saturating_add(needed);
                     active_caches += 1;
                     cache = Some((node, sig));
                     match previous {
@@ -240,7 +246,7 @@ impl Planner {
                         Some(at) => {
                             let prev = self.kept.held(at, pools);
                             let prev_kept_bytes = if layer.blur == 0.0 && layer.shader.is_none() {
-                                u64::from(prev.size[0]) * u64::from(prev.size[1]) * bpp
+                                u64::from(prev.size[0]).saturating_mul(u64::from(prev.size[1])).saturating_mul(bpp)
                             } else {
                                 prev.bytes
                             };
@@ -383,7 +389,7 @@ impl Planner {
             };
             let (bucket, width, height) = clamped_bucket_of(bounds, max_target);
             let reserved_cache_bytes = if is_cached {
-                u64::from(bucket[0]) * u64::from(bucket[1]) * bpp
+                u64::from(bucket[0]).saturating_mul(u64::from(bucket[1])).saturating_mul(bpp)
             } else {
                 0
             };
@@ -395,7 +401,7 @@ impl Planner {
             // Retained bytes that remain attached after `Move::Unblur` / `Move::Unshader`.
             let kept_bytes_of = |t: &super::Held| {
                 if layer.blur == 0.0 && layer.shader.is_none() {
-                    u64::from(t.size[0]) * u64::from(t.size[1]) * bpp
+                    u64::from(t.size[0]).saturating_mul(u64::from(t.size[1])).saturating_mul(bpp)
                 } else {
                     t.bytes
                 }
@@ -424,10 +430,10 @@ impl Planner {
                             {
                                 *cache = None;
                             }
-                            active -= reserved_cache_bytes;
+                            active = active.saturating_sub(reserved_cache_bytes);
                             active_caches -= 1;
                         } else if extra > 0 {
-                            active += extra;
+                            active = active.saturating_add(extra);
                             self.trim(active, active_caches, budget, max_caches, pools);
                         }
                     }
@@ -473,10 +479,10 @@ impl Planner {
                                     {
                                         *cache = None;
                                     }
-                                    active -= reserved_cache_bytes;
+                                    active = active.saturating_sub(reserved_cache_bytes);
                                     active_caches -= 1;
                                 } else if extra > 0 {
-                                    active += extra;
+                                    active = active.saturating_add(extra);
                                     self.trim(active, active_caches, budget, max_caches, pools);
                                 }
                             }
@@ -521,10 +527,10 @@ impl Planner {
                                 {
                                     *cache = None;
                                 }
-                                active -= reserved_cache_bytes;
+                                active = active.saturating_sub(reserved_cache_bytes);
                                 active_caches -= 1;
                             } else if extra > 0 {
-                                active += extra;
+                                active = active.saturating_add(extra);
                                 self.trim(active, active_caches, budget, max_caches, pools);
                             }
                         }

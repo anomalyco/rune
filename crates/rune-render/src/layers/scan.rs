@@ -411,7 +411,7 @@ impl Renderer {
             }
             let parent = self.layers.stack.last().copied();
             let parent_cached_hit = parent.is_some_and(|p| self.layers.plan[p].cached_hit);
-            let opacity = i.fill[3].clamp(0.0, 1.0);
+            let opacity = super::policy::sanitize_layer_opacity(i.fill[3]);
             let empty_clip = !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1]);
             let planned = match parent.map(|p| self.layers.plan[p].planned) {
                 _ if opacity == 0.0 || empty_clip => Planned::Hidden,

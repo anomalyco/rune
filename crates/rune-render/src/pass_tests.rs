@@ -476,3 +476,63 @@ fn missing_copy_diagnostic_dedup_suppresses_overflow_and_resets_on_new_tap_epoch
     );
     assert!(!should_emit_diagnostic_for_epoch(BASE, EPOCH_B));
 }
+
+#[test]
+fn clamp_copy_rect_and_plan_copy_use_exact_i64_bounds() {
+    use super::blit::{CopyPlan, plan_copy};
+    use super::{CopyRect, clamp_copy_rect};
+
+    // Reject non-finite rects/origins, inverted/empty rects, and zero target dimensions.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(clamp_copy_rect([bad, 0.0, 10.0, 10.0], [0.0, 0.0], [32, 32], [0, 0], [32, 32]), None);
+        assert_eq!(clamp_copy_rect([0.0, 0.0, 10.0, 10.0], [bad, 0.0], [32, 32], [0, 0], [32, 32]), None);
+        assert_eq!(plan_copy(None, [bad, 0.0], [32, 32], [0, 0], [32, 32]), CopyPlan::Empty);
+    }
+    assert_eq!(clamp_copy_rect([10.0, 0.0, 10.0, 10.0], [0.0, 0.0], [32, 32], [0, 0], [32, 32]), None);
+    assert_eq!(clamp_copy_rect([0.0, 10.0, 10.0, 5.0], [0.0, 0.0], [32, 32], [0, 0], [32, 32]), None);
+    assert_eq!(clamp_copy_rect([0.0, 0.0, 10.0, 10.0], [0.0, 0.0], [0, 32], [0, 0], [32, 32]), None);
+    assert_eq!(clamp_copy_rect([0.0, 0.0, 10.0, 10.0], [0.0, 0.0], [32, 32], [0, 0], [32, 0]), None);
+
+    // Exact `i64` arithmetic above `2^24` (`16_777_217`) avoids `f32` rounding underflow/overflow.
+    assert_eq!(
+        clamp_copy_rect([0.0, 0.0, 20_000_000.0, 4.0], [0.0, 0.0], [16_777_219, 4], [16_777_217, 0], [10, 4]),
+        Some(CopyRect { src_x: 16_777_217, src_y: 0, dst_x: 0, dst_y: 0, w: 2, h: 4 }),
+    );
+
+    // Extreme finite bounds clamp without overflowing `i64` or `bd_origin + bd_size`.
+    let huge = [-f32::MAX, -f32::MAX, f32::MAX, f32::MAX];
+    assert_eq!(
+        clamp_copy_rect(huge, [0.0, 0.0], [64, 32], [0, 0], [64, 32]),
+        Some(CopyRect { src_x: 0, src_y: 0, dst_x: 0, dst_y: 0, w: 64, h: 32 }),
+    );
+    assert_eq!(clamp_copy_rect(huge, [-f32::MAX, 0.0], [64, 32], [0, 0], [64, 32]), None);
+    assert_eq!(clamp_copy_rect(huge, [f32::MAX, 0.0], [64, 32], [0, 0], [64, 32]), None);
+    assert_eq!(clamp_copy_rect(huge, [0.0, 0.0], [64, 32], [u32::MAX - 2, 0], [10, 4]), None);
+
+    // `plan_copy(None, ...)` matches full-target `clamp_copy_rect` across shifted/fractional/huge origins.
+    for (origin, src_size, bd_origin, bd_size) in [
+        ([15.0, 25.0], [40, 30], [10, 30], [100, 100]),
+        ([-10.0, -20.0], [100, 100], [0, 0], [80, 80]),
+        ([0.3, -1.7], [20, 20], [0, 0], [20, 20]),
+        ([16_777_216.0, 0.0], [5, 1], [16_777_217, 0], [10, 1]),
+    ] {
+        let expected = match clamp_copy_rect(huge, origin, src_size, bd_origin, bd_size) {
+            Some(r) => CopyPlan::Single(r),
+            None => CopyPlan::Empty,
+        };
+        assert_eq!(plan_copy(None, origin, src_size, bd_origin, bd_size), expected);
+    }
+
+    // `CopyRect::union` saturates endpoints and keeps mismatched offsets within both spans.
+    let hi = CopyRect { src_x: u32::MAX - 5, src_y: 0, dst_x: u32::MAX - 5, dst_y: 0, w: 10, h: 2 };
+    let u_hi = hi.union(hi);
+    assert_eq!(u_hi.src_x, u32::MAX - 5);
+    assert_eq!(u_hi.w, 5);
+    assert_eq!(u_hi.src_x.checked_add(u_hi.w), Some(u32::MAX));
+
+    let a = CopyRect { src_x: 10, src_y: 0, dst_x: 0, dst_y: 0, w: 5, h: 4 };
+    let b = CopyRect { src_x: 10, src_y: 0, dst_x: 100, dst_y: 0, w: 5, h: 4 };
+    let u_mis = a.union(b);
+    assert_eq!(u_mis.w, 5);
+    assert!(u_mis.src_x + u_mis.w <= 15 && u_mis.dst_x + u_mis.w <= 105);
+}

@@ -236,21 +236,11 @@ pub fn plan_copy<'a>(
     bd_origin: [u32; 2],
     bd_size: [u32; 2],
 ) -> CopyPlan<'a> {
-    let [vw, vh] = bd_size;
     match copy {
-        None => {
-            let src_x = (-origin[0]).max(0.0) as u32;
-            let src_y = (-origin[1]).max(0.0) as u32;
-            let dst_x = origin[0].max(0.0) as u32;
-            let dst_y = origin[1].max(0.0) as u32;
-            let w = src_size[0].saturating_sub(src_x).min(vw.saturating_sub(dst_x));
-            let h = src_size[1].saturating_sub(src_y).min(vh.saturating_sub(dst_y));
-            if w > 0 && h > 0 {
-                CopyPlan::Single(CopyRect { src_x, src_y, dst_x, dst_y, w, h })
-            } else {
-                CopyPlan::Empty
-            }
-        }
+        None => match super::copy_rect::clamp_full_copy_rect(origin, src_size, bd_origin, bd_size) {
+            Some(rect) => CopyPlan::Single(rect),
+            None => CopyPlan::Empty,
+        },
         Some(rects) => {
             let mut union: Option<CopyRect> = None;
             let mut sum_area = 0u64;

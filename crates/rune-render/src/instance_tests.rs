@@ -269,3 +269,73 @@ fn disjoint_fold_fails_closed_on_translucent_lcd_overlap_count_rounded_rot_and_n
         &[rect(10.0, 10.0, 16.0, 16.0), faded_child],
     );
 }
+
+#[test]
+fn end_layer_generic_guards_bounds_sanitizes_opacity_and_saturates_index() {
+    use rune_image::place::SurfaceDraw;
+
+    // Out-of-bounds `start` and `surface_start` are clean no-ops.
+    let mut empty_insts: Vec<Instance> = Vec::new();
+    let mut empty_surfs: Vec<SurfaceDraw<u32>> = Vec::new();
+    let mut marks: Vec<u32> = Vec::new();
+    end_layer_generic(&mut empty_insts, &mut empty_surfs, &mut marks, 0, 0);
+    assert!(empty_insts.is_empty());
+
+    let scope = Instance::begin_layer([0.0, 0.0, 100.0, 100.0], NO_CLIP, LayerSpec::default());
+    let mut one_inst = vec![scope];
+    end_layer_generic(&mut one_inst, &mut empty_surfs, &mut marks, 1, 0);
+    end_layer_generic(&mut one_inst, &mut empty_surfs, &mut marks, 0, 1);
+    assert_eq!(one_inst.len(), 1);
+
+    // Works regardless of `media` feature: transfers clip, scales opacity, saturates `before_instance`.
+    let clip = [10.0, 20.0, 80.0, 90.0];
+    let mut fold_scope = Instance::begin_layer(
+        [0.0, 0.0, 100.0, 100.0],
+        clip,
+        LayerSpec { opacity: 0.5, ..LayerSpec::default() },
+    );
+    let mut list = vec![fold_scope];
+    let mut surf = SurfaceDraw::new(1u32, [0.0, 0.0, 100.0, 100.0]);
+    surf.opacity = 0.8;
+    surf.before_instance = 0;
+    let mut surfs = [surf];
+    end_layer_generic(&mut list, &mut surfs, &mut marks, 0, 0);
+    assert!(list.is_empty());
+    assert_eq!(surfs[0].clip, clip);
+    assert!((surfs[0].opacity - 0.4).abs() < 1e-6);
+    assert_eq!(surfs[0].before_instance, 0);
+
+    // Preserves Smart Invert sign bit on finite inverted surfaces and decrements `before_instance`.
+    let mut inv_list = vec![fold_scope];
+    let mut inv_surf = SurfaceDraw::new(2u32, [0.0, 0.0, 100.0, 100.0]).with_invert_colors(true);
+    inv_surf.opacity = -0.8;
+    inv_surf.before_instance = 3;
+    let mut inv_surfs = [inv_surf];
+    end_layer_generic(&mut inv_list, &mut inv_surfs, &mut marks, 0, 0);
+    assert!(inv_surfs[0].invert_colors());
+    assert!((inv_surfs[0].opacity - (-0.4)).abs() < 1e-6);
+    assert_eq!(inv_surfs[0].before_instance, 2);
+
+    // Non-finite / negative scope opacities clamp to 0.0; > 1.0 clamps to 1.0; non-finite surface collapses.
+    for (scope_alpha, surf_alpha, expected) in [
+        (f32::NAN, 0.75, 0.0),
+        (f32::INFINITY, 0.75, 0.0),
+        (f32::NEG_INFINITY, 0.75, 0.0),
+        (-0.5, 0.75, 0.0),
+        (2.5, 0.75, 0.75),
+        (0.0, f32::INFINITY, 0.0),
+        (0.5, f32::NAN, 0.0),
+        (0.5, f32::NEG_INFINITY, 0.0),
+    ] {
+        fold_scope.fill[3] = scope_alpha;
+        let mut l = vec![fold_scope];
+        let mut s = SurfaceDraw::new(3u32, [0.0, 0.0, 10.0, 10.0]);
+        s.opacity = surf_alpha;
+        s.before_instance = 1;
+        let mut arr = [s];
+        end_layer_generic(&mut l, &mut arr, &mut marks, 0, 0);
+        assert!(l.is_empty());
+        assert_eq!(arr[0].opacity, expected, "scope={scope_alpha}, surf={surf_alpha}");
+        assert!(arr[0].opacity.is_finite());
+    }
+}

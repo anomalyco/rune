@@ -138,7 +138,7 @@ impl Held {
     fn new(size: [u32; 2], bpp: u64) -> Self {
         Self {
             size,
-            bytes: u64::from(size[0]) * u64::from(size[1]) * bpp,
+            bytes: u64::from(size[0]).saturating_mul(u64::from(size[1])).saturating_mul(bpp),
             cache: None,
             last_used: 0,
             content: [0.0; 2],
@@ -220,7 +220,7 @@ pub fn isolated_surfaces<S>(
                 match inst.kind() {
                     Some(Kind::Layer) => {
                         let parent_hidden = open.last().is_some_and(|&(_, h)| h);
-                        let hidden = parent_hidden || inst.fill[3].clamp(0.0, 1.0) == 0.0;
+                        let hidden = parent_hidden || super::policy::sanitize_layer_opacity(inst.fill[3]) == 0.0;
                         if !hidden
                             && !inst.layer_blend_mode().is_normal()
                             && let Some(&(parent_idx, _)) = open.last()
@@ -254,7 +254,7 @@ pub fn isolated_surfaces<S>(
         match inst.kind() {
             Some(Kind::Layer) => {
                 let parent_additive = stack.last().is_some_and(|&(_, add)| add);
-                let opacity = inst.fill[3].clamp(0.0, 1.0);
+                let opacity = super::policy::sanitize_layer_opacity(inst.fill[3]);
                 let additive = inst.layer_blend() == Blend::PlusLighter;
                 let has_blend_mode = !inst.layer_blend_mode().is_normal();
                 let explicit_isolated = inst.layer_isolated()
@@ -338,11 +338,20 @@ pub(super) const BUCKET: u32 = 64;
 
 /// A target's texture size for `bounds`: whole 64-pixel buckets, beside the size it was asked for.
 pub fn bucket_of(bounds: [f32; 4]) -> ([u32; 2], u32, u32) {
-    let (width, height) = (bounds[2] as u32, bounds[3] as u32);
+    let dim = |v: f32| {
+        if v.is_nan() || v <= 0.0 {
+            0
+        } else if v >= u32::MAX as f32 {
+            u32::MAX
+        } else {
+            v as u32
+        }
+    };
+    let (width, height) = (dim(bounds[2]), dim(bounds[3]));
     (
         [
-            width.div_ceil(BUCKET) * BUCKET,
-            height.div_ceil(BUCKET) * BUCKET,
+            width.div_ceil(BUCKET).saturating_mul(BUCKET),
+            height.div_ceil(BUCKET).saturating_mul(BUCKET),
         ],
         width,
         height,
