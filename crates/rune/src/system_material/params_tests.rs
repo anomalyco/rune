@@ -8,6 +8,7 @@ use super::{
     backdrop_color_matrix, backdrop_env_enabled, backdrop_filter_plan, backdrop_mask_digest,
     build_fade_mask_pixels, compute_backdrop_mask, slots_match_draws, visual_effect_config,
 };
+use crate::system_material::MaterialModeExt as _;
 use crate::{Cx, El, Env, Runtime, el};
 use rune_motion::NodeId;
 
@@ -621,6 +622,8 @@ fn backdrop_union_overlap_masks_and_slot_param_resync_detection() {
 mod macos_live {
     use super::*;
     use crate::system_material::CONTENT_LAYER_Z_POSITION;
+    #[cfg(not(feature = "macos-backdrop"))]
+    use crate::system_material::macos::MacosMaterialModeExt as _;
     use crate::system_material::macos::{MaskCache, Materials};
     use rune_objc::app_kit::{NSImageResizingMode, NSVisualEffectMaterial};
     #[cfg(feature = "macos-backdrop")]

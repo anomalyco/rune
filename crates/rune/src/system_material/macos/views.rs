@@ -5,6 +5,7 @@ use std::ptr;
 use super::Slot;
 #[cfg(feature = "macos-backdrop")]
 use crate::system_material::BackdropConfig;
+use crate::system_material::MaterialModeExt as _;
 use crate::system_material::{MaterialParams, Mode, SystemMaterial, visual_effect_config};
 use rune_objc::{AnyObject, CGPoint, CGRect, CGSize, Class, Retained, YES, lookup_class, msg_send};
 
@@ -30,13 +31,30 @@ pub(super) fn backdrop_availability_runtime() -> (bool, bool) {
     (false, false)
 }
 
-impl Mode {
+/// macOS-specific resolution helpers for [`Mode`], kept as an extension trait (matching
+/// `MaterialModeExt`) so this module needs no inherent `impl Mode` (`E0116`). Scoped to
+/// `crate::system_material` so `macos` can re-export it under `#[cfg(test)]` for `resolve`.
+pub(in crate::system_material) trait MacosMaterialModeExt {
     /// The material actually shown for default params: `Glass` falls back to the popover effect
     /// view before macOS 26 and in legacy mode; `Backdrop` falls back to `Popover` unless
     /// `macos-backdrop` is compiled in, enabled, and available at runtime; `Popover` and
     /// `Sidebar` stay as requested.
     #[cfg(test)]
-    pub(in crate::system_material) fn resolve(self, material: SystemMaterial) -> SystemMaterial {
+    fn resolve(self, material: SystemMaterial) -> SystemMaterial;
+
+    /// Resolves the native material for a specific draw `(material, params)`, taking both
+    /// tone-filter availability and any runtime failure latch into account.
+    fn resolve_draw(
+        self,
+        material: SystemMaterial,
+        params: MaterialParams,
+        backdrop_failed: bool,
+    ) -> SystemMaterial;
+}
+
+impl MacosMaterialModeExt for Mode {
+    #[cfg(test)]
+    fn resolve(self, material: SystemMaterial) -> SystemMaterial {
         self.resolve_with(
             material,
             glass_effect_class().is_some(),
@@ -44,9 +62,7 @@ impl Mode {
         )
     }
 
-    /// Resolves the native material for a specific draw `(material, params)`, taking both
-    /// tone-filter availability and any runtime failure latch into account.
-    pub(super) fn resolve_draw(
+    fn resolve_draw(
         self,
         material: SystemMaterial,
         params: MaterialParams,
