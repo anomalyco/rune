@@ -10,7 +10,7 @@ use std::borrow::Cow;
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 use std::rc::Rc;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub mod cached;
@@ -178,99 +178,99 @@ impl SentItem {
 
 /// The JSON fields `bridge.js` reads for one item; `parent` overrides the item's own `parent` for
 /// the full-tree dump (a patch upsert clears it, since it stands in its parent's child order).
-#[doc(hidden)] pub fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_json::Map<String, Value> {
-    let mut obj = serde_json::Map::new();
+#[doc(hidden)] pub fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> Vec<(String, Value)> {
+    let mut obj = Vec::new();
     let aria = &it.aria;
-    obj.insert("k".into(), json!(it.kind));
-    obj.insert("p".into(), json!(it.path));
-    obj.insert("r".into(), json!(it.rect.map(json_f32_1)));
-    if it.font_size != 0.0 { obj.insert("s".into(), json!(json_f32_1(it.font_size))); }
-    if let Some(l) = it.level { obj.insert("l".into(), json!(l)); }
-    if let Some(x) = it.expanded { obj.insert("x".into(), json!(x)); }
-    if !it.text.is_empty() { obj.insert("t".into(), json!(it.text)); }
-    if !it.description.is_empty() { obj.insert("d".into(), json!(it.description)); }
-    if !it.value.is_empty() { obj.insert("v".into(), json!(it.value)); }
-    if let Some(pr) = it.pressed { obj.insert("pr".into(), json!(pr)); }
-    if let Some(s) = it.selected { obj.insert("se".into(), json!(s)); }
-    if let Some(c) = it.checked { obj.insert("c".into(), json!(c)); }
+    obj.push(("k".into(), json!(it.kind)));
+    obj.push(("p".into(), json!(&it.path)));
+    obj.push(("r".into(), json!(it.rect.map(json_f32_1))));
+    if it.font_size != 0.0 { obj.push(("s".into(), json!(json_f32_1(it.font_size)))); }
+    if let Some(l) = it.level { obj.push(("l".into(), json!(l))); }
+    if let Some(x) = it.expanded { obj.push(("x".into(), json!(x))); }
+    if !it.text.is_empty() { obj.push(("t".into(), json!(&it.text))); }
+    if !it.description.is_empty() { obj.push(("d".into(), json!(&it.description))); }
+    if !it.value.is_empty() { obj.push(("v".into(), json!(&it.value))); }
+    if let Some(pr) = it.pressed { obj.push(("pr".into(), json!(pr))); }
+    if let Some(s) = it.selected { obj.push(("se".into(), json!(s))); }
+    if let Some(c) = it.checked { obj.push(("c".into(), json!(c))); }
     if let Some((pos, size)) = it.set {
-        obj.insert("n".into(), match size {
+        obj.push(("n".into(), match size {
             Some(n) => json!([pos, n]),
             None => json!([pos, -1]),
-        });
+        }));
     }
-    if let Some(lv) = it.live { obj.insert("lv".into(), json!(lv)); }
-    if let Some([min, max, val]) = it.range { obj.insert("rg".into(), json!([min, max, val])); }
-    if !it.value_text.is_empty() { obj.insert("vt".into(), json!(it.value_text)); }
-    if it.disabled { obj.insert("dis".into(), json!(true)); }
-    if it.disabled_pressable { obj.insert("dp".into(), json!(true)); }
-    if it.busy { obj.insert("b".into(), json!(true)); }
-    if let Some(g) = it.tag { obj.insert("g".into(), json!(g)); }
-    if let Some(o) = it.role { obj.insert("o".into(), json!(o)); }
-    if let Some(a) = parent { obj.insert("a".into(), json!(a)); }
-    if let Some(id) = it.id.as_deref() { obj.insert("i".into(), json!(id)); }
-    if let Some(h) = it.href.as_deref() { obj.insert("h".into(), json!(h)); }
+    if let Some(lv) = it.live { obj.push(("lv".into(), json!(lv))); }
+    if let Some([min, max, val]) = it.range { obj.push(("rg".into(), json!([min, max, val]))); }
+    if !it.value_text.is_empty() { obj.push(("vt".into(), json!(&it.value_text))); }
+    if it.disabled { obj.push(("dis".into(), json!(true))); }
+    if it.disabled_pressable { obj.push(("dp".into(), json!(true))); }
+    if it.busy { obj.push(("b".into(), json!(true))); }
+    if let Some(g) = it.tag { obj.push(("g".into(), json!(g))); }
+    if let Some(o) = it.role { obj.push(("o".into(), json!(o))); }
+    if let Some(a) = parent { obj.push(("a".into(), json!(a))); }
+    if let Some(id) = it.id.as_deref() { obj.push(("i".into(), json!(id))); }
+    if let Some(h) = it.href.as_deref() { obj.push(("h".into(), json!(h))); }
     if let Some(f) = it.font.as_ref() {
         let arr = match f.text_transform {
-            Some(tt) => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align, tt]),
-            None => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]),
+            Some(tt) => json!([&f.family, f.weight, f.line_height, f.tracking, f.italic, f.align, tt]),
+            None => json!([&f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]),
         };
-        obj.insert("f".into(), arr);
+        obj.push(("f".into(), arr));
     }
-    if it.selectable { obj.insert("e".into(), json!(true)); }
+    if it.selectable { obj.push(("e".into(), json!(true))); }
     if let Some([sx, sy]) = it.scroll {
-        obj.insert("sc".into(), json!([json_f32_1(sx), json_f32_1(sy)]));
+        obj.push(("sc".into(), json!([json_f32_1(sx), json_f32_1(sy)])));
     }
-    if aria.multiselectable() { obj.insert("ms".into(), json!(true)); }
-    if aria.required() { obj.insert("rq".into(), json!(true)); }
-    if aria.multiline() { obj.insert("ml".into(), json!(true)); }
-    if aria.read_only() { obj.insert("ro".into(), json!(true)); }
-    if aria.invalid() { obj.insert("inv".into(), json!(true)); }
-    if let Some(so) = aria.sorted_aria() { obj.insert("so".into(), json!(so)); }
-    if let Some(rd) = aria.role_description.as_deref() { obj.insert("rd".into(), json!(rd)); }
-    if let Some(ph) = aria.placeholder.as_deref() { obj.insert("ph".into(), json!(ph)); }
-    if let Some(ks) = aria.shortcut.as_deref() { obj.insert("ks".into(), json!(ks)); }
-    if let Some(hp) = aria.has_popup { obj.insert("hp".into(), json!(hp.as_aria())); }
-    if let Some(or) = aria.orientation { obj.insert("or".into(), json!(or.as_aria())); }
-    if let Some(ac) = aria.auto_complete { obj.insert("ac".into(), json!(ac.as_aria())); }
-    if let Some(cu) = aria.current { obj.insert("cu".into(), json!(cu.as_aria())); }
-    if let Some(ct) = aria.controls.as_deref() { obj.insert("ct".into(), json!(ct)); }
-    if let Some(ow) = aria.owns.as_deref() { obj.insert("ow".into(), json!(ow)); }
-    if let Some(rc) = aria.row_count { obj.insert("rc".into(), json!(rc)); }
-    if let Some(cc) = aria.column_count { obj.insert("cc".into(), json!(cc)); }
-    if let Some(ri) = aria.row_index { obj.insert("ri".into(), json!(ri)); }
-    if let Some(ci) = aria.column_index { obj.insert("ci".into(), json!(ci)); }
-    if let Some(rs) = aria.row_span { obj.insert("rs".into(), json!(rs.get())); }
-    if let Some(cs) = aria.column_span { obj.insert("cs".into(), json!(cs.get())); }
-    if let Some(st) = aria.list_start { obj.insert("st".into(), json!(st)); }
+    if aria.multiselectable() { obj.push(("ms".into(), json!(true))); }
+    if aria.required() { obj.push(("rq".into(), json!(true))); }
+    if aria.multiline() { obj.push(("ml".into(), json!(true))); }
+    if aria.read_only() { obj.push(("ro".into(), json!(true))); }
+    if aria.invalid() { obj.push(("inv".into(), json!(true))); }
+    if let Some(so) = aria.sorted_aria() { obj.push(("so".into(), json!(so))); }
+    if let Some(rd) = aria.role_description.as_deref() { obj.push(("rd".into(), json!(rd))); }
+    if let Some(ph) = aria.placeholder.as_deref() { obj.push(("ph".into(), json!(ph))); }
+    if let Some(ks) = aria.shortcut.as_deref() { obj.push(("ks".into(), json!(ks))); }
+    if let Some(hp) = aria.has_popup { obj.push(("hp".into(), json!(hp.as_aria()))); }
+    if let Some(or) = aria.orientation { obj.push(("or".into(), json!(or.as_aria()))); }
+    if let Some(ac) = aria.auto_complete { obj.push(("ac".into(), json!(ac.as_aria()))); }
+    if let Some(cu) = aria.current { obj.push(("cu".into(), json!(cu.as_aria()))); }
+    if let Some(ct) = aria.controls.as_deref() { obj.push(("ct".into(), json!(ct))); }
+    if let Some(ow) = aria.owns.as_deref() { obj.push(("ow".into(), json!(ow))); }
+    if let Some(rc) = aria.row_count { obj.push(("rc".into(), json!(rc))); }
+    if let Some(cc) = aria.column_count { obj.push(("cc".into(), json!(cc))); }
+    if let Some(ri) = aria.row_index { obj.push(("ri".into(), json!(ri))); }
+    if let Some(ci) = aria.column_index { obj.push(("ci".into(), json!(ci))); }
+    if let Some(rs) = aria.row_span { obj.push(("rs".into(), json!(rs.get()))); }
+    if let Some(cs) = aria.column_span { obj.push(("cs".into(), json!(cs.get()))); }
+    if let Some(st) = aria.list_start { obj.push(("st".into(), json!(st))); }
     if let Some(dir) = it.dir {
-        obj.insert("dir".into(), json!(dir));
+        obj.push(("dir".into(), json!(dir)));
     }
     if let Some(lg) = it.lang {
-        obj.insert("lg".into(), json!(lg.as_ref().map_or("", crate::text::Language::as_str)));
+        obj.push(("lg".into(), json!(lg.as_ref().map_or("", crate::text::Language::as_str))));
     }
     if let Some(ca) = it.custom_action.as_deref() {
-        obj.insert("ca".into(), json!(ca));
+        obj.push(("ca".into(), json!(ca)));
     }
     if let Some(ti) = it.test_id.as_deref() {
-        obj.insert("ti".into(), json!(ti));
+        obj.push(("ti".into(), json!(ti)));
     }
     if it.secure {
-        obj.insert("sec".into(), json!(true));
+        obj.push(("sec".into(), json!(true)));
     }
     if !it.runs.is_empty() {
         let out: Vec<Value> = it.runs.iter().map(|r| {
-            let mut ro = serde_json::Map::new();
-            ro.insert("t".into(), json!(r.text));
-            if let Some(h) = &r.href { ro.insert("h".into(), json!(h)); }
-            if let Some(p) = &r.path { ro.insert("p".into(), json!(p)); }
-            if let Some(i) = r.link { ro.insert("i".into(), json!(i)); }
-            if let Some(d) = &r.description { ro.insert("d".into(), json!(d)); }
-            if let Some(rect) = r.rect { ro.insert("r".into(), json!(rect.map(json_f32_1))); }
-            if let Some(lg) = r.lang { ro.insert("lg".into(), json!(lg.as_str())); }
+            let mut ro = Vec::new();
+            ro.push(("t".into(), json!(&r.text)));
+            if let Some(h) = &r.href { ro.push(("h".into(), json!(h))); }
+            if let Some(p) = &r.path { ro.push(("p".into(), json!(p))); }
+            if let Some(i) = r.link { ro.push(("i".into(), json!(i))); }
+            if let Some(d) = &r.description { ro.push(("d".into(), json!(d))); }
+            if let Some(rect) = r.rect { ro.push(("r".into(), json!(rect.map(json_f32_1)))); }
+            if let Some(lg) = r.lang { ro.push(("lg".into(), json!(lg.as_str()))); }
             Value::Object(ro)
         }).collect();
-        obj.insert("u".into(), Value::Array(out));
+        obj.push(("u".into(), Value::Array(out)));
     }
     obj
 }
@@ -593,7 +593,7 @@ impl PatchState {
             }
         }
 
-        let mut changed_orders = serde_json::Map::new();
+        let mut changed_orders = Vec::new();
         for (slot, &(ps, pe)) in s.order_parents.iter().enumerate() {
             let parent_key = &s.key_arena[ps..pe];
             let next_indices = &s.order_lists[slot];
@@ -621,7 +621,7 @@ impl PatchState {
                     let (cs, ce) = s.key_spans[ci];
                     entry.children.push(s.key_arena[cs..ce].to_owned());
                 }
-                changed_orders.insert(parent_key.to_owned(), json!(entry.children));
+                changed_orders.push((parent_key.to_owned(), json!(&entry.children)));
             }
         }
         self.orders.retain(|_, entry| entry.seen_epoch == epoch);
@@ -635,7 +635,7 @@ impl PatchState {
 fn build_patch_value(
     removed: Vec<String>,
     upserts: Vec<Value>,
-    changed_orders: serde_json::Map<String, Value>,
+    changed_orders: Vec<(String, Value)>,
     next_root_dir: Option<&'static str>,
     next_root_lang: Option<Option<&str>>,
     next_field_labels: Option<(&str, &str)>,
@@ -650,25 +650,25 @@ fn build_patch_value(
     {
         return None;
     }
-    let mut patch = serde_json::Map::new();
-    patch.insert("p".into(), json!(1));
+    let mut patch = Vec::new();
+    patch.push(("p".into(), json!(1)));
     if dir_changed && let Some(dir) = next_root_dir {
-        patch.insert("dir".into(), json!(dir));
+        patch.push(("dir".into(), json!(dir)));
     }
     if lang_changed && let Some(lang) = next_root_lang {
-        patch.insert("lang".into(), json!(lang.unwrap_or("")));
+        patch.push(("lang".into(), json!(lang.unwrap_or(""))));
     }
     if fl_changed && let Some((text, password)) = next_field_labels {
-        patch.insert("fl".into(), json!([text, password]));
+        patch.push(("fl".into(), json!([text, password])));
     }
     if !removed.is_empty() {
-        patch.insert("d".into(), json!(removed));
+        patch.push(("d".into(), json!(removed)));
     }
     if !upserts.is_empty() {
-        patch.insert("u".into(), Value::Array(upserts));
+        patch.push(("u".into(), Value::Array(upserts)));
     }
     if !changed_orders.is_empty() {
-        patch.insert("o".into(), Value::Object(changed_orders));
+        patch.push(("o".into(), Value::Object(changed_orders)));
     }
     Some(Value::Object(patch))
 }

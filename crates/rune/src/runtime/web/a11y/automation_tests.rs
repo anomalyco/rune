@@ -1,13 +1,13 @@
 //! Tests for opt-in web automation mode (`App::web_automation` / `globalThis.RUNE_AUTOMATION`),
 //! real `<input>`/`<textarea>` mirror tags, and direct `a11y_value` replacement.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;
 use crate::{App, AppSpec, Cx, El, Env, Runtime, TextEdit, col, el, text, text_input};
 
 fn items_json<S: 'static>(rt: &Runtime<S>) -> Vec<Value> {
-    serde_json::from_str(&rt.a11y_json()).expect("valid a11y json")
+    rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y json").into_array().expect("a11y json array")
 }
 
 fn find_key<'a>(items: &'a [Value], key: &str) -> &'a Value {
@@ -156,7 +156,7 @@ fn automation_mode_mirrors_inputs_as_form_controls_while_focused_and_keeps_passw
 
     // Incremental patch keys match the <input>/<textarea> tags so syncA11yPatch updates and orders them.
     let mut mirror = A11yMirror::default();
-    let patch0: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
+    let patch0: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
     let root_order = patch0["o"][""].as_array().expect("root order");
     assert!(root_order.contains(&json!(format!("input:{}", search["p"].as_str().unwrap()))));
     assert!(root_order.contains(&json!(format!("textarea:{}", bio["p"].as_str().unwrap()))));
@@ -165,7 +165,7 @@ fn automation_mode_mirrors_inputs_as_form_controls_while_focused_and_keeps_passw
     // 2. Direct a11y_value on an unfocused field focuses it, replaces TextEdit, fires on_input_change,
     //    and keeps the mirrored <input> mounted with the updated value while focused.
     let search_path = search["p"].as_str().unwrap().to_owned();
-    assert!(rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_value", "path": search_path, "text": "hello world" })));
+    assert!(rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_value", "path": &search_path, "text": "hello world" })));
     rt.frame(0.0);
     assert!(rt.state.search.focused, "a11y_value must focus the target field");
     assert_eq!(rt.state.search.text, "hello world");
@@ -200,8 +200,8 @@ fn automation_mode_mirrors_inputs_as_form_controls_while_focused_and_keeps_passw
     assert_eq!(find_key(&items_json(&rt), "pw").get("v"), None);
 
     // 5. Read-only and disabled fields reject a11y_value without mutating state.
-    assert!(!rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_value", "path": ro["p"], "text": "hacked" })));
-    assert!(!rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_value", "path": dis["p"], "text": "hacked" })));
+    assert!(!rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_value", "path": &ro["p"], "text": "hacked" })));
+    assert!(!rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_value", "path": &dis["p"], "text": "hacked" })));
     rt.frame(0.0);
     assert_eq!(rt.state.readonly.text, "fixed");
     assert_eq!(rt.state.disabled.text, "locked");

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::{PatchState, item_key};
 use crate::runtime::web_a11y::{A11yFont, A11yItem, A11yMirror, A11yRun, round1};
@@ -128,7 +128,7 @@ fn virtual_scroll_shift_keeps_staying_rows_unmutated_and_non_virtual_commits_sta
 
     let mut mirror = A11yMirror::default();
     let mut model = MirrorModel::default();
-    let first: Value = serde_json::from_str(
+    let first: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("initial patch"),
     ).unwrap();
     model.apply_patch(&first);
@@ -155,7 +155,7 @@ fn virtual_scroll_shift_keeps_staying_rows_unmutated_and_non_virtual_commits_sta
     );
 
     // Flush once scrolling settles: staying rows must not be re-upserted.
-    let settle: Value = serde_json::from_str(
+    let settle: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("settle patch"),
     ).unwrap();
     let upserts = settle["u"].as_array().expect("settle patch has upserts");
@@ -200,14 +200,14 @@ fn sticky_header_counter_shifts_while_normal_rows_stay_unmutated() {
 
     let mut mirror = A11yMirror::default();
     let mut model = MirrorModel::default();
-    let first: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).unwrap()).unwrap();
+    let first: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).unwrap()).unwrap();
     model.apply_patch(&first);
 
     // Scroll down 120 px so the sticky header sticks at top=0 while rows scroll up by 120 px.
     rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 120.0));
     rt.frame(0.0);
 
-    let patch: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("scroll patch")).unwrap();
+    let patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("scroll patch")).unwrap();
     let upserts = patch["u"].as_array().expect("upserts");
     // Only the scroll container and the counter-shifted sticky header text should be upserted;
     // none of the 25 regular rows should be touched.
@@ -457,7 +457,7 @@ fn web_mirror_focus_and_export_expose_feed_role_and_virtual_article_set_position
 
     let mut mirror = A11yMirror::default();
     let mut model = MirrorModel::default();
-    let first: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
+    let first: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
     model.apply_patch(&first);
     let items = rt.web_a11y_items();
     assert_eq!(model, MirrorModel::from_full(&items));
@@ -470,8 +470,8 @@ fn web_mirror_focus_and_export_expose_feed_role_and_virtual_article_set_position
     // Focusing an article gives the focus proxy role="article" and [pos, size].
     rt.update(|_, tx| tx.focus("row-0", true));
     rt.frame(1.0 / 60.0);
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("article focus")).unwrap();
-    assert_eq!((&focus["o"], &focus["t"], &focus["n"]), (&serde_json::json!("article"), &serde_json::json!("Row 0"), &serde_json::json!([1, 400])));
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("article focus")).unwrap();
+    assert_eq!((&focus["o"], &focus["t"], &focus["n"]), (&rune_json::json!("article"), &rune_json::json!("Row 0"), &rune_json::json!([1, 400])));
 
     // Switching to role("feed") and growing the list updates container role and article set sizes.
     rt.update(|s, _| {
@@ -479,7 +479,7 @@ fn web_mirror_focus_and_export_expose_feed_role_and_virtual_article_set_position
         s.count = 405;
     });
     rt.frame(1.0 / 60.0);
-    let update: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("feed patch")).unwrap();
+    let update: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("feed patch")).unwrap();
     model.apply_patch(&update);
     let after = rt.web_a11y_items();
     assert_eq!(model, MirrorModel::from_full(&after));
@@ -488,8 +488,8 @@ fn web_mirror_focus_and_export_expose_feed_role_and_virtual_article_set_position
     let row0_after = after.iter().find(|it| it.id.as_deref() == Some("row-0")).expect("first article after");
     assert_eq!(row0_after.set, Some((1, Some(405))));
 
-    let focus_after: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("updated article focus")).unwrap();
-    assert_eq!((&focus_after["o"], &focus_after["n"]), (&serde_json::json!("article"), &serde_json::json!([1, 405])));
+    let focus_after: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("updated article focus")).unwrap();
+    assert_eq!((&focus_after["o"], &focus_after["n"]), (&rune_json::json!("article"), &rune_json::json!([1, 405])));
 
     // Static HTML export emits <div id="rows" role="feed" aria-label="Activity">.
     let exported = rt.core().export_nodes();
@@ -550,7 +550,7 @@ fn web_mirror_and_focus_expose_virtual_row_set_pos_dividers_unknown_size_and_eag
 
     let mut mirror = A11yMirror::default();
     let mut model = MirrorModel::default();
-    let first: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
+    let first: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
     model.apply_patch(&first);
     let items = rt.web_a11y_items();
     assert_eq!(model, MirrorModel::from_full(&items));
@@ -560,29 +560,29 @@ fn web_mirror_and_focus_expose_virtual_row_set_pos_dividers_unknown_size_and_eag
     let a4 = items.iter().find(|it| it.id.as_deref() == Some("a4")).expect("a4");
     assert_eq!(a1.set, Some((1, None)));
     assert_eq!(a4.set, Some((3, None)));
-    assert_eq!(a1.to_json()["n"], serde_json::json!([1, -1]));
-    assert_eq!(a4.to_json()["n"], serde_json::json!([3, -1]));
+    assert_eq!(a1.to_json()["n"], rune_json::json!([1, -1]));
+    assert_eq!(a4.to_json()["n"], rune_json::json!([3, -1]));
     let h0 = items.iter().find(|it| it.path.ends_with("/h0")).expect("h0");
     assert_eq!(h0.set, None);
 
     // Focusing a1 with unknown total emits "n": [1, -1] on the focus proxy.
     rt.update(|_, tx| tx.focus("a1", true));
     rt.frame(1.0 / 60.0);
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
-    assert_eq!((&focus["o"], &focus["n"]), (&serde_json::json!("article"), &serde_json::json!([1, -1])));
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
+    assert_eq!((&focus["o"], &focus["n"]), (&rune_json::json!("article"), &rune_json::json!([1, -1])));
 
     // Prepending + revealing known total updates patch and focus proxy to [2, 4].
     rt.update(|s, _| { s.prepended = true; s.known_total = true; });
     rt.frame(1.0 / 60.0);
-    let patch: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("updated patch")).unwrap();
+    let patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("updated patch")).unwrap();
     model.apply_patch(&patch);
     let after = rt.web_a11y_items();
     assert_eq!(model, MirrorModel::from_full(&after));
     assert_eq!(after.iter().find(|it| it.id.as_deref() == Some("ap")).unwrap().set, Some((1, Some(4))));
     assert_eq!(after.iter().find(|it| it.id.as_deref() == Some("a1")).unwrap().set, Some((2, Some(4))));
     assert_eq!(after.iter().find(|it| it.id.as_deref() == Some("a4")).unwrap().set, Some((4, Some(4))));
-    let focus_after: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("updated focus")).unwrap();
-    assert_eq!(focus_after["n"], serde_json::json!([2, 4]));
+    let focus_after: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("updated focus")).unwrap();
+    assert_eq!(focus_after["n"], rune_json::json!([2, 4]));
 
     // Eager El::virtualize automatically excludes heading rows in the web mirror too.
     fn eager_view(_: &(), _: &mut Cx<()>) -> El {

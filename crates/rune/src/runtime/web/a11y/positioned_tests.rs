@@ -2,7 +2,7 @@
 //! positioned runs, exact reading-order text, UTF-16 caret-browsing selection offsets,
 //! `live_scale`/`view_box` incremental patches, non-merging with sibling text, and secure/empty safety.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;
 use crate::{Cx, Env, Key, KeyEvent, Link, Live, Mods, PositionedText, Runtime, col, el, positioned_text, row, text};
@@ -73,7 +73,7 @@ fn positioned_text_mirrors_per_line_and_inline_link_runs_in_reading_order() {
     assert_eq!(joined, page.text(), "concatenated runs preserve exact reading-order text");
 
     // JSON serialization carries per-run "r" rects.
-    let json_items: Vec<Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let json_items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let jpdf = json_items.iter().find(|v| v["p"].as_str().is_some_and(|p| p.ends_with("/pdf"))).unwrap();
     let jruns = jpdf["u"].as_array().unwrap();
     assert_eq!(jruns[0]["r"], json!([10.0, 20.0, 88.0, 14.0]));
@@ -136,7 +136,7 @@ fn positioned_text_web_mirror_scales_with_live_scale_and_never_merges_or_leaks_s
     rt.frame(0.0);
     assert_eq!(rt.core().commit.commits, commits_before);
     let patch1 = rt.web_a11y_patch(&mut mirror).expect("live_scale emits web mirror patch").to_owned();
-    let v1: Value = serde_json::from_str(&patch1).unwrap();
+    let v1: Value = rune_json::parse_owned(&patch1).unwrap();
     let up = v1["u"].as_array().unwrap().iter()
         .find(|it| it["p"].as_str().is_some_and(|p| p.ends_with("/pdf")))
         .expect("pdf item updated in patch");
@@ -166,7 +166,7 @@ fn positioned_text_caret_browsing_publishes_exact_utf16_focus_proxy_selection() 
         rt.key(KeyEvent { key: Key::Right, mods: Mods { shift: true, ..Mods::default() } });
         rt.frame(0.0);
     }
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
     assert_eq!(focus["ro"], Value::Bool(true));
     assert_eq!(focus["sel"]["a"], json!(0));
     assert_eq!(focus["sel"]["f"], json!(7), "'café 🦀' is 7 UTF-16 code units");

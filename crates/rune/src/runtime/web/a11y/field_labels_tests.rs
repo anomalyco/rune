@@ -1,7 +1,7 @@
 //! Tests for localizing the web bridge's hidden input fallback labels (`Label::TextInput` and
 //! `Label::PasswordInput`) via `set_labels`, patch `"fl"` emission, and deferred-patch focus sync.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::labels::{Label, set_labels, test_lock};
 use crate::runtime::web_a11y::A11yMirror;
@@ -82,7 +82,7 @@ fn focus_json(rt: &mut Runtime<Form>, mirror: &mut A11yMirror, key: &str) -> Val
     let key = key.to_owned();
     rt.update(move |_, tx| tx.focus(key, true));
     rt.frame(0.0);
-    serde_json::from_str(rt.core().web_a11y_focus(mirror).expect("focus json")).unwrap()
+    rune_json::parse_owned(rt.core().web_a11y_focus(mirror).expect("focus json")).unwrap()
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn web_hidden_input_field_labels_preserve_english_golden_and_sync_german_and_res
     let mut mirror = A11yMirror::default();
 
     // 1. Default English emits NO "fl" key in either patch or focus payloads.
-    let initial: Value = serde_json::from_str(
+    let initial: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("initial patch"),
     )
     .unwrap();
@@ -115,7 +115,7 @@ fn web_hidden_input_field_labels_preserve_english_golden_and_sync_german_and_res
         _ => None,
     });
 
-    let de_patch: Value = serde_json::from_str(
+    let de_patch: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("German set_labels emits patch"),
     )
     .unwrap();
@@ -123,7 +123,7 @@ fn web_hidden_input_field_labels_preserve_english_golden_and_sync_german_and_res
     assert_eq!(de_patch["fl"], json!(["Texteingabe", "Passworteingabe"]));
     assert!(rt.core().web_a11y_patch(&mut mirror).is_none(), "idle frame emits no duplicate patch");
 
-    let f_plain_de: Value = serde_json::from_str(
+    let f_plain_de: Value = rune_json::parse_owned(
         rt.core().web_a11y_focus(&mut mirror).expect("German set_labels marks focus dirty"),
     )
     .unwrap();
@@ -157,14 +157,14 @@ fn web_hidden_input_field_labels_preserve_english_golden_and_sync_german_and_res
 
     set_labels(|_| None);
 
-    let reset_patch: Value = serde_json::from_str(
+    let reset_patch: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("reset emits English fl patch"),
     )
     .unwrap();
     assert_eq!(reset_patch["fl"], json!(["Text input", "Password input"]));
     assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
 
-    let reset_focus: Value = serde_json::from_str(
+    let reset_focus: Value = rune_json::parse_owned(
         rt.core().web_a11y_focus(&mut mirror).expect("reset marks focus dirty"),
     )
     .unwrap();
@@ -190,7 +190,7 @@ fn web_focus_carries_field_labels_before_deferred_patch_flushes() {
 
     // Resetting back to English before any patch flushes must still send English fl in focus.
     set_labels(|_| None);
-    let f_reset: Value = serde_json::from_str(
+    let f_reset: Value = rune_json::parse_owned(
         rt.core().web_a11y_focus(&mut mirror).expect("deferred reset emits English fl in focus"),
     )
     .unwrap();
@@ -225,7 +225,7 @@ fn deferred_patch_emits_english_reset_after_focus_german_then_blur_then_reset() 
 
     // 3. Reset back to English while unfocused; the deferred first patch MUST emit English fl.
     set_labels(|_| None);
-    let patch: Value = serde_json::from_str(
+    let patch: Value = rune_json::parse_owned(
         rt.core()
             .web_a11y_patch(&mut mirror)
             .expect("deferred patch must reset bridge labels back to English"),

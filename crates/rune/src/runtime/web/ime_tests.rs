@@ -1,6 +1,6 @@
 use super::*;
 use crate::input::host_events::WebActivate;
-use serde_json::json;
+use rune_json::json;
 
 #[test]
 fn classify_web_ime_target_covers_all_focus_and_ime_combinations() {
@@ -399,7 +399,7 @@ fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
     rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
 }
 
-fn preedit_ev(key: &str, expected: &str, start: usize, end: usize, text: &str) -> serde_json::Value {
+fn preedit_ev(key: &str, expected: &str, start: usize, end: usize, text: &str) -> rune_json::Value {
     let caret = start + text.encode_utf16().count();
     json!({
         "kind": "preedit", "key": key, "base": 0, "expected": expected,
@@ -407,7 +407,7 @@ fn preedit_ev(key: &str, expected: &str, start: usize, end: usize, text: &str) -
     })
 }
 
-fn edit_ev(key: &str, expected: &str, start: usize, end: usize, text: &str) -> serde_json::Value {
+fn edit_ev(key: &str, expected: &str, start: usize, end: usize, text: &str) -> rune_json::Value {
     let caret = start + text.encode_utf16().count();
     json!({
         "kind": "edit", "key": key, "base": 0, "expected": expected,

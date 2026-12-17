@@ -1,5 +1,5 @@
 use super::*;
-use serde_json::json;
+use rune_json::json;
 
 #[test]
 fn utf16_replacement_preserves_callbacks_and_rejects_stale_context() {

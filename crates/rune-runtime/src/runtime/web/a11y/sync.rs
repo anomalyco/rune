@@ -1,7 +1,7 @@
 //! Web accessibility mirror dirty tracking, scroll digests, schedule events, and patch/snapshot sync.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::{A11yMirror, FrameStamp, RuntimeCore, schedule};
 #[allow(unused_imports)]
@@ -290,7 +290,7 @@ impl WebA11ySyncCoreExt for RuntimeCore {
         );
         mirror.tree_cache.release_oversized_prev();
         let patch = patch?;
-        mirror.patch_json = serde_json::to_string(&patch).unwrap_or_else(|_| r#"{"p":1}"#.into());
+        mirror.patch_json = patch.to_string();
         Some(&mirror.patch_json)
     }
 
@@ -334,7 +334,7 @@ impl WebA11ySyncCoreExt for RuntimeCore {
         if mirror.patch.synced_build_id().is_none_or(|id| id == cur_id) {
             mirror.tree_cache.release_oversized_prev();
         }
-        let next = serde_json::to_string(&values).unwrap_or_else(|_| "[]".into());
+        let next = Value::Array(values).to_string();
         if mirror.json == next {
             return None;
         }

@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::super::tree::cache::{CachedBuf, CachedItem, MirrorTreeCache, ReusedItemSpan};
 use super::{DiffScratch, OrderEntry, PatchState, SentEntry, SentItem, build_patch_value};
@@ -107,7 +107,7 @@ fn sync_order_entry(
     next_indices: &[usize],
     items: &[CachedItem],
     epoch: u64,
-    changed_orders: &mut serde_json::Map<String, Value>,
+    changed_orders: &mut Vec<(String, Value)>,
 ) {
     let same = orders.get_mut(parent_key).is_some_and(|existing| {
         existing.seen_epoch = epoch;
@@ -133,7 +133,7 @@ fn sync_order_entry(
             let ck: &str = &items[ci].key;
             entry.children.push(ck.to_owned());
         }
-        changed_orders.insert(parent_key.to_owned(), json!(entry.children));
+        changed_orders.push((parent_key.to_owned(), json!(&entry.children)));
     }
 }
 
@@ -173,7 +173,7 @@ impl PatchState {
         if cache.last_sync_unchanged() {
             #[cfg(any(test, feature = "test-helpers"))] { self.last_stats.tier = 1; }
             let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
-            return build_patch_value(Vec::new(), Vec::new(), serde_json::Map::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
+            return build_patch_value(Vec::new(), Vec::new(), Vec::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
         }
         let prev_gaps = cache.prev_gaps();
         // Tier 2: same length, identical span offsets and parents, and matching `(key, parent_key)`
@@ -200,7 +200,7 @@ impl PatchState {
             });
             #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 2, sent_compared, orders_rebuilt: 0 }; }
             let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
-            return build_patch_value(Vec::new(), upserts, serde_json::Map::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
+            return build_patch_value(Vec::new(), upserts, Vec::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
         }
         self.diff_cached_tier3(cache, root_dir, root_lang, field_labels)
     }
@@ -322,7 +322,7 @@ impl PatchState {
             prev_ne = sp.new_start + sp.len;
         }
 
-        let mut changed_orders = serde_json::Map::new();
+        let mut changed_orders = Vec::new();
         if !parent_slot.is_empty() {
             let (mut k, mut s_idx) = (0usize, 0usize);
             while k < next.items.len() {
@@ -450,7 +450,7 @@ impl PatchState {
                 upserts.push(entry.item.to_patch_json());
             }
         }
-        let mut changed_orders = serde_json::Map::new();
+        let mut changed_orders = Vec::new();
         for (slot, pk_rc) in order_parents_rc.iter().enumerate() {
             sync_order_entry(&mut self.orders, pk_rc, &order_lists[slot], items, epoch, &mut changed_orders);
         }

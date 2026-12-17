@@ -822,7 +822,7 @@ fn on_link_and_on_link_secondary_distinguish_touch_tap_mouse_keyboard_and_a11y()
         rt.state.links.pop(),
         Some(("guide".to_owned(), false, None, crate::PointerButton::Primary, 0))
     );
-    assert!(rt.web_a11y_action(&serde_json::json!({
+    assert!(rt.web_a11y_action(&rune_json::json!({
         "kind": "a11y_link",
         "path": doc_path.as_str(),
         "link": 0,

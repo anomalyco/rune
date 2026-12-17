@@ -1,6 +1,6 @@
 use super::*;
 use super::super::test_fixtures::{inline_bad, inline_good, link_rows};
-use serde_json::json;
+use rune_json::json;
 
 #[path = "a11y_roles_tests.rs"]
 mod roles;
@@ -81,7 +81,7 @@ fn inline_link_help_mirrors_as_description_on_runs_and_focus_proxy() {
     assert_eq!(item_links[3].description, None);
     assert_eq!(item_links[4].description.as_deref(), Some("Open Enter"));
 
-    let json_items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let json_items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let runs = json_items[0]["u"].as_array().expect("inline link runs");
     let link_runs: Vec<_> = runs.iter().filter(|r| r.get("h").is_some()).collect();
     assert_eq!(link_runs.len(), 5);
@@ -103,7 +103,7 @@ fn inline_link_help_mirrors_as_description_on_runs_and_focus_proxy() {
     let mut mirror = A11yMirror::default();
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let f0: serde_json::Value = serde_json::from_str(
+    let f0: Value = rune_json::parse_owned(
         rt.core().web_a11y_focus(&mut mirror).expect("focus proxy update for link 0"),
     ).unwrap();
     assert_eq!(f0["o"], "link");
@@ -112,7 +112,7 @@ fn inline_link_help_mirrors_as_description_on_runs_and_focus_proxy() {
 
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let f1: serde_json::Value = serde_json::from_str(
+    let f1: Value = rune_json::parse_owned(
         rt.core().web_a11y_focus(&mut mirror).expect("focus proxy update for link 1"),
     ).unwrap();
     assert_eq!(f1["o"], "link");
@@ -577,19 +577,19 @@ fn web_mirror_focus_proxy_and_export_use_help_as_fallback_name() {
     let mut mirror = A11yMirror::default();
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let f1: serde_json::Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus 1")).unwrap();
+    let f1: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus 1")).unwrap();
     assert_eq!(f1["t"], "Rotate");
     assert_eq!(f1.get("d"), None);
 
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let f2: serde_json::Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus 2")).unwrap();
+    let f2: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus 2")).unwrap();
     assert_eq!(f2["t"], "Turn");
     assert_eq!(f2["d"], "Rotate");
 
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let f3: serde_json::Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus 3")).unwrap();
+    let f3: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus 3")).unwrap();
     assert_eq!(f3["t"], "Delete");
     assert_eq!(f3["d"], "Moves it to the Trash");
 
@@ -711,7 +711,7 @@ fn mirrors_updates_and_clears_sort_shortcut_and_cell_spans_in_web_a11y() {
     assert_eq!(raw_hdr.aria.sorted, Some(true));
     assert_eq!(raw_hdr.aria.shortcut.as_deref(), Some("Control+S"));
 
-    let items: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json");
+    let items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("a11y_json array");
     let hdr = find(&items, "hdr");
     assert_eq!((hdr.get("so"), hdr.get("ks")), (Some(&json!("ascending")), Some(&json!("Control+S"))));
     let save = find(&items, "save");
@@ -725,19 +725,19 @@ fn mirrors_updates_and_clears_sort_shortcut_and_cell_spans_in_web_a11y() {
     // Seed patch cache and verify focus proxy exposes all 4 attributes.
     let mut mirror = A11yMirror::default();
     let initial_patch: Value =
-        serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
+        rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
     assert!(initial_patch["u"].as_array().is_some_and(|u| !u.is_empty()));
 
     rt.update(|_, tx| tx.focus("hdr", true));
     rt.frame(0.0);
     let focus_hdr: Value =
-        serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus hdr")).unwrap();
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus hdr")).unwrap();
     assert_eq!((focus_hdr.get("so"), focus_hdr.get("ks")), (Some(&json!("ascending")), Some(&json!("Control+S"))));
 
     rt.update(|_, tx| tx.focus("merged", true));
     rt.frame(0.0);
     let focus_merged: Value =
-        serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus merged")).unwrap();
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus merged")).unwrap();
     assert_eq!((focus_merged.get("rs"), focus_merged.get("cs")), (Some(&json!(2)), Some(&json!(3))));
 
     // 2. Updating all 4 attributes emits incremental upserts with new values and updates focus proxy.
@@ -749,7 +749,7 @@ fn mirrors_updates_and_clears_sort_shortcut_and_cell_spans_in_web_a11y() {
     });
     rt.frame(1.0 / 60.0);
     let update_patch: Value =
-        serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("update patch")).unwrap();
+        rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("update patch")).unwrap();
     let upserts = update_patch["u"].as_array().expect("update upserts");
     let hdr_u = find(upserts, "hdr");
     assert_eq!((hdr_u.get("so"), hdr_u.get("ks")), (Some(&json!("descending")), Some(&json!("Shift+Meta+K"))));
@@ -758,7 +758,7 @@ fn mirrors_updates_and_clears_sort_shortcut_and_cell_spans_in_web_a11y() {
     assert_eq!((merged_u.get("rs"), merged_u.get("cs")), (Some(&json!(3)), Some(&json!(4))));
 
     let focus_merged_u: Value =
-        serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("updated focus merged")).unwrap();
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("updated focus merged")).unwrap();
     assert_eq!((focus_merged_u.get("rs"), focus_merged_u.get("cs")), (Some(&json!(3)), Some(&json!(4))));
 
     // 3. Clearing all 4 attributes to None / default span 1 emits incremental upserts omitting them.
@@ -771,7 +771,7 @@ fn mirrors_updates_and_clears_sort_shortcut_and_cell_spans_in_web_a11y() {
     });
     rt.frame(2.0 / 60.0);
     let clear_patch: Value =
-        serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("clear patch")).unwrap();
+        rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("clear patch")).unwrap();
     let cleared = clear_patch["u"].as_array().expect("clear upserts");
     let hdr_c = find(cleared, "hdr");
     assert_eq!((hdr_c.get("so"), hdr_c.get("ks")), (None, None));
@@ -780,6 +780,6 @@ fn mirrors_updates_and_clears_sort_shortcut_and_cell_spans_in_web_a11y() {
     assert_eq!((merged_c.get("rs"), merged_c.get("cs")), (None, None));
 
     let focus_hdr_c: Value =
-        serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("cleared focus hdr")).unwrap();
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("cleared focus hdr")).unwrap();
     assert_eq!((focus_hdr_c.get("so"), focus_hdr_c.get("ks")), (None, None));
 }

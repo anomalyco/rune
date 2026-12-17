@@ -3,13 +3,13 @@
 //! accessible descendants exposed, matching native AccessKit (`a11y/tree.rs`), whereas
 //! `a11y_hidden`, `inert`, `secure`, zero opacity, and `list-marker` continue to prune.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;
 use crate::{Cx, Direction, El, Env, LiveRegion, Runtime, TextEdit, TextStyle, col, el, row, text, text_input};
 
 fn items_json<S: 'static>(rt: &Runtime<S>) -> Vec<Value> {
-    serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json")
+    rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("a11y_json array")
 }
 
 fn find_key<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
@@ -83,7 +83,7 @@ fn a11y_hidden_inert_secure_opacity_scrim_and_list_marker_still_prune() {
     let mut rt = Runtime::new((), view, (480.0, 600.0), Env::default());
     rt.frame(0.0);
     let raw = rt.a11y_json();
-    let items: Vec<Value> = serde_json::from_str(&raw).expect("valid a11y_json");
+    let items: Vec<Value> = rune_json::parse_owned(&raw).expect("valid a11y_json").into_array().expect("a11y_json array");
 
     for forbidden in ["hid", "hid-btn", "hid-txt", "inrt", "inrt-btn", "inrt-txt", "sec", "sec-txt", "zero", "zero-btn", "marker", "scrim", "none-rd"] {
         assert!(find_key(&items, forbidden).is_none(), "expected {forbidden} to be pruned from mirror: {items:?}");
@@ -186,7 +186,7 @@ fn role_none_and_presentation_expose_descendants_without_wrapper_matching_access
     rt.frame(0.0);
 
     let raw = rt.a11y_json();
-    let items: Vec<Value> = serde_json::from_str(&raw).expect("valid a11y_json");
+    let items: Vec<Value> = rune_json::parse_owned(&raw).expect("valid a11y_json").into_array().expect("a11y_json array");
     let tree = rt.accessibility_tree();
 
     // None of the presentational wrappers appear in either web mirror or native AccessKit.
@@ -406,7 +406,7 @@ fn role_none_conflict_resolution_keeps_inputs_focusable_custom_actions_and_live_
     let mut mirror = A11yMirror::default();
     rt.update(|_, tx| tx.focus("focus-none", true));
     rt.frame(0.0);
-    let focus_proxy: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
+    let focus_proxy: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
     assert_eq!(focus_proxy["o"], "group");
     assert_eq!(focus_proxy["t"], "Focusable card");
 
@@ -416,7 +416,7 @@ fn role_none_conflict_resolution_keeps_inputs_focusable_custom_actions_and_live_
     let pin_btn = items.iter().find(|v| v.get("ca").and_then(Value::as_str) == Some("pin")).expect("custom action button");
     assert_eq!(pin_btn["a"], json!(custom_idx));
     assert_eq!(find_key(&items, "row-txt").expect("row-txt")["a"], json!(custom_idx));
-    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_custom", "path": pin_btn["p"], "id": "pin" })));
+    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_custom", "path": &pin_btn["p"], "id": "pin" })));
     rt.frame(0.0);
     assert!(rt.state.pinned);
 

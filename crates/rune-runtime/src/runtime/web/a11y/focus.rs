@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::patch::{
     DEFAULT_PASSWORD_INPUT_LABEL, DEFAULT_TEXT_INPUT_LABEL, clean_zero, resolved_field_labels,
@@ -170,38 +170,38 @@ impl WebA11yFocusCoreExt for RuntimeCore {
         let next = focused.map(|(i, active, _, inline_link, text_owner)| match active {
             Some(row) => {
                 let mut item = self.web_focus_item(row, None, rect, id_counts);
-                if let Some(o) = item.as_object_mut() {
+                if item.is_object() {
                     if text_owner {
-                        o.insert("te".into(), json!(true));
+                        item["te"] = json!(true);
                     }
-                    o.insert("f".into(), json!(self.mirror_name_with_help(i, None).0.unwrap_or_default()));
+                    item["f"] = json!(self.mirror_name_with_help(i, None).0.unwrap_or_default());
                     if let Some(ac) = self.mirror_aria_with(i, id_counts).auto_complete {
-                        o.insert("fac".into(), json!(ac.as_aria()));
+                        item["fac"] = json!(ac.as_aria());
                     }
                     let host = &self.tree.nodes[i];
                     if host.input.is_some()
                         && host.role() != "combobox"
                         && let Some(ti) = host.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
                     {
-                        o.insert("fti".into(), json!(ti));
+                        item["fti"] = json!(ti);
                     }
-                    self.web_attach_caret_selection(i, o);
+                    self.web_attach_caret_selection(i, &mut item);
                     if text_owner {
-                        emitted_fl = Self::web_attach_field_labels(patch_sent_fl, o);
+                        emitted_fl = Self::web_attach_field_labels(patch_sent_fl, &mut item);
                     }
                 }
                 item.to_string()
             }
             None => {
                 let mut item = self.web_focus_item(i, inline_link, rect, id_counts);
-                if let Some(o) = item.as_object_mut() {
-                    let is_textbox = o.get("o").and_then(Value::as_str) == Some("textbox");
+                if item.is_object() {
+                    let is_textbox = item.get("o").and_then(Value::as_str) == Some("textbox");
                     if text_owner && !is_textbox {
-                        o.insert("te".into(), json!(true));
+                        item["te"] = json!(true);
                     }
-                    let is_secure = o.get("sec").and_then(Value::as_bool) == Some(true);
+                    let is_secure = item.get("sec").and_then(Value::as_bool) == Some(true);
                     if is_textbox || is_secure || text_owner {
-                        emitted_fl = Self::web_attach_field_labels(patch_sent_fl, o);
+                        emitted_fl = Self::web_attach_field_labels(patch_sent_fl, &mut item);
                     }
                 }
                 item.to_string()
@@ -221,7 +221,7 @@ trait WebA11yFocusHelpers {
     fn web_focus_rect(&self, i: usize, inline_link: Option<usize>) -> [f32; 4];
     fn web_attach_field_labels(
         patch_sent_fl: bool,
-        o: &mut serde_json::Map<String, Value>,
+        o: &mut Value,
     ) -> Option<(Cow<'static, str>, Cow<'static, str>)>;
     fn web_focus_item(&self, i: usize, inline_link: Option<usize>, rect: [f32; 4], id_counts: Option<&IdKeyCounts>) -> Value;
     fn resolve_focus_container(
@@ -239,7 +239,7 @@ trait WebA11yFocusHelpers {
         focus_role: &str,
         container: FocusContainer,
     ) -> Option<(usize, Option<usize>)>;
-    fn web_attach_caret_selection(&self, host: usize, o: &mut serde_json::Map<String, Value>);
+    fn web_attach_caret_selection(&self, host: usize, o: &mut Value);
 }
 
 impl WebA11yFocusHelpers for RuntimeCore {
@@ -288,14 +288,14 @@ impl WebA11yFocusHelpers for RuntimeCore {
 
     fn web_attach_field_labels(
         patch_sent_fl: bool,
-        o: &mut serde_json::Map<String, Value>,
+        o: &mut Value,
     ) -> Option<(Cow<'static, str>, Cow<'static, str>)> {
         let (text, password) = resolved_field_labels();
         if text != DEFAULT_TEXT_INPUT_LABEL
             || password != DEFAULT_PASSWORD_INPUT_LABEL
             || patch_sent_fl
         {
-            o.insert("fl".into(), json!([text.as_ref(), password.as_ref()]));
+            o["fl"] = json!([&*text, &*password]);
             Some((text, password))
         } else {
             None
@@ -314,16 +314,16 @@ impl WebA11yFocusHelpers for RuntimeCore {
             }).map_or("link", roles::focus_role);
             let name = link.label.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_owned)
                 .unwrap_or_else(|| clean_slice_for(spec, n.input.as_deref(), link.start as usize, link.end as usize));
-            let mut o = serde_json::Map::new();
-            o.insert("id".into(), json!(format!("{}:{k}", n.id.0)));
-            o.insert("o".into(), json!(role));
-            o.insert("t".into(), json!(name));
-            o.insert("r".into(), json!(rect));
+            let mut o = Value::Object(Vec::new());
+            o["id"] = json!(format!("{}:{k}", n.id.0));
+            o["o"] = json!(role);
+            o["t"] = json!(&name);
+            o["r"] = json!(rect);
             if let Some(d) = link_description(link.help.as_deref(), &name) {
-                o.insert("d".into(), json!(d));
+                o["d"] = json!(d);
             }
-            if self.node_disabled(i) || n.inert() { o.insert("dis".into(), json!(true)); }
-            return Value::Object(o);
+            if self.node_disabled(i) || n.inert() { o["dis"] = json!(true); }
+            return o;
         }
         let role = self.a11y_role(i);
         let base_focus_role = role.map_or("group", roles::focus_role);
@@ -336,34 +336,34 @@ impl WebA11yFocusHelpers for RuntimeCore {
         } else {
             base_focus_role
         };
-        let mut o = serde_json::Map::new();
-        o.insert("id".into(), json!(n.id.0.to_string()));
-        o.insert("o".into(), json!(focus_role));
-        o.insert("r".into(), json!(rect));
+        let mut o = Value::Object(Vec::new());
+        o["id"] = json!(n.id.0.to_string());
+        o["o"] = json!(focus_role);
+        o["r"] = json!(rect);
         let desc = self.descendant_label(i, self.subtree_end(i));
         let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
         let name = named
             .or_else(|| n.input.as_deref().map(|inp| inp.placeholder.clone()).filter(|s| !s.is_empty()))
             .unwrap_or_default();
-        o.insert("t".into(), json!(name));
+        o["t"] = json!(&name);
         let description = self.mirror_description(i, (!name.is_empty()).then_some(name.as_str()), help_as_name);
-        if !description.is_empty() { o.insert("d".into(), json!(description)); }
+        if !description.is_empty() { o["d"] = json!(description); }
         let mut selected = role.is_some_and(roles::selectable_item).then_some(n.focus.selected);
         let checked = n.a11y.checked.or_else(|| (role == Some(crate::a11y::Role::RadioButton)).then_some(if n.focus.selected { crate::el::Checked::True } else { crate::el::Checked::False }));
         if let Some(c) = checked {
             match checked_attr(Some(focus_role)) {
-                Some(CheckedAttr::Pressed) => { o.insert("pr".into(), json!(checked_str(c))); }
-                Some(CheckedAttr::Checked) => { o.insert("c".into(), json!(checked_str(c))); }
+                Some(CheckedAttr::Pressed) => { o["pr"] = json!(checked_str(c)); }
+                Some(CheckedAttr::Checked) => { o["c"] = json!(checked_str(c)); }
                 Some(CheckedAttr::Selected) => { selected = Some(c == crate::el::Checked::True); }
                 None => {}
             }
         }
         let in_secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
             .any(|j| self.tree.nodes[j].is_secure());
-        if let Some(s) = selected { o.insert("s".into(), json!(s)); }
-        if !in_secure && let Some(open) = n.a11y.expanded { o.insert("x".into(), json!(open)); }
+        if let Some(s) = selected { o["s"] = json!(s); }
+        if !in_secure && let Some(open) = n.a11y.expanded { o["x"] = json!(open); }
         if let Some(c) = container {
-            o.insert("co".into(), json!(c.aria_role));
+            o["co"] = json!(c.aria_role);
             let c_secure = std::iter::successors(Some(c.node), |&j| self.tree.nodes[j].parent())
                 .any(|j| self.tree.nodes[j].is_secure());
             if !c_secure {
@@ -372,13 +372,13 @@ impl WebA11yFocusHelpers for RuntimeCore {
                     .0
                     .filter(|s| !s.is_empty())
                 {
-                    o.insert("cl".into(), json!(label));
+                    o["cl"] = json!(label);
                 }
                 let c_aria = self.mirror_aria_with(c.node, id_counts);
-                if c_aria.multiselectable() { o.insert("cms".into(), json!(true)); }
-                if let Some(or) = c_aria.orientation { o.insert("cor".into(), json!(or.as_aria())); }
-                if let Some(rc) = c_aria.row_count { o.insert("crc".into(), json!(rc)); }
-                if let Some(cc) = c_aria.column_count { o.insert("ccc".into(), json!(cc)); }
+                if c_aria.multiselectable() { o["cms"] = json!(true); }
+                if let Some(or) = c_aria.orientation { o["cor"] = json!(or.as_aria()); }
+                if let Some(rc) = c_aria.row_count { o["crc"] = json!(rc); }
+                if let Some(cc) = c_aria.column_count { o["ccc"] = json!(cc); }
             }
         }
         if let Some(r) = row_ancestor
@@ -388,7 +388,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
                 .as_deref()
                 .and_then(|m| m.row_index)
         {
-            o.insert("rri".into(), json!(ri));
+            o["rri"] = json!(ri);
         }
         let set_pos = self.mirror_set_pos(i).or_else(|| {
             let role = role?;
@@ -396,46 +396,46 @@ impl WebA11yFocusHelpers for RuntimeCore {
             self.non_virtual_set_pos(i, role, focus_role, c)
         });
         if let Some((pos, size)) = set_pos {
-            o.insert("n".into(), match size {
+            o["n"] = match size {
                 Some(n) => json!([pos, n]),
                 None => json!([pos, -1]),
-            });
+            };
         }
-        if let Some(level) = n.a11y.level { o.insert("l".into(), json!(level)); }
-        if n.a11y.disabled || n.inert() { o.insert("dis".into(), json!(true)); }
-        if n.a11y.more.as_deref().is_some_and(|m| m.busy()) { o.insert("b".into(), json!(true)); }
-        if !in_secure && let Some(rg) = finite_range(n) { o.insert("rg".into(), json!(rg)); }
-        if let Some(value) = self.mirror_value(i) { o.insert("v".into(), json!(value)); }
+        if let Some(level) = n.a11y.level { o["l"] = json!(level); }
+        if n.a11y.disabled || n.inert() { o["dis"] = json!(true); }
+        if n.a11y.more.as_deref().is_some_and(|m| m.busy()) { o["b"] = json!(true); }
+        if !in_secure && let Some(rg) = finite_range(n) { o["rg"] = json!(rg); }
+        if let Some(value) = self.mirror_value(i) { o["v"] = json!(value); }
         let aria = self.mirror_aria_with(i, id_counts);
-        if aria.multiselectable() { o.insert("ms".into(), json!(true)); }
-        if aria.required() { o.insert("rq".into(), json!(true)); }
-        if aria.multiline() { o.insert("ml".into(), json!(true)); }
-        if aria.read_only() { o.insert("ro".into(), json!(true)); }
-        if aria.invalid() { o.insert("inv".into(), json!(true)); }
-        if let Some(so) = aria.sorted_aria() { o.insert("so".into(), json!(so)); }
-        if let Some(rd) = aria.role_description.as_deref() { o.insert("rd".into(), json!(rd)); }
-        if let Some(ph) = aria.placeholder.as_deref() { o.insert("ph".into(), json!(ph)); }
-        if let Some(ks) = aria.shortcut.as_deref() { o.insert("ks".into(), json!(ks)); }
-        if n.input.is_some() && in_secure { o.insert("sec".into(), json!(true)); }
+        if aria.multiselectable() { o["ms"] = json!(true); }
+        if aria.required() { o["rq"] = json!(true); }
+        if aria.multiline() { o["ml"] = json!(true); }
+        if aria.read_only() { o["ro"] = json!(true); }
+        if aria.invalid() { o["inv"] = json!(true); }
+        if let Some(so) = aria.sorted_aria() { o["so"] = json!(so); }
+        if let Some(rd) = aria.role_description.as_deref() { o["rd"] = json!(rd); }
+        if let Some(ph) = aria.placeholder.as_deref() { o["ph"] = json!(ph); }
+        if let Some(ks) = aria.shortcut.as_deref() { o["ks"] = json!(ks); }
+        if n.input.is_some() && in_secure { o["sec"] = json!(true); }
         if n.input.is_some() && n.role() != "combobox" && focus_role == "textbox"
             && let Some(ti) = n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
         {
-            o.insert("ti".into(), json!(ti));
+            o["ti"] = json!(ti);
         }
-        if let Some(hp) = aria.has_popup { o.insert("hp".into(), json!(hp.as_aria())); }
-        if let Some(or) = aria.orientation { o.insert("or".into(), json!(or.as_aria())); }
-        if let Some(ac) = aria.auto_complete { o.insert("ac".into(), json!(ac.as_aria())); }
-        if let Some(cu) = aria.current { o.insert("cu".into(), json!(cu.as_aria())); }
-        if let Some(ct) = aria.controls.as_deref() { o.insert("ct".into(), json!(ct)); }
-        if let Some(ow) = aria.owns.as_deref() { o.insert("ow".into(), json!(ow)); }
-        if let Some(rc) = aria.row_count { o.insert("rc".into(), json!(rc)); }
-        if let Some(cc) = aria.column_count { o.insert("cc".into(), json!(cc)); }
-        if let Some(ri) = aria.row_index { o.insert("ri".into(), json!(ri)); }
-        if let Some(ci) = aria.column_index { o.insert("ci".into(), json!(ci)); }
-        if let Some(rs) = aria.row_span { o.insert("rs".into(), json!(rs.get())); }
-        if let Some(cs) = aria.column_span { o.insert("cs".into(), json!(cs.get())); }
+        if let Some(hp) = aria.has_popup { o["hp"] = json!(hp.as_aria()); }
+        if let Some(or) = aria.orientation { o["or"] = json!(or.as_aria()); }
+        if let Some(ac) = aria.auto_complete { o["ac"] = json!(ac.as_aria()); }
+        if let Some(cu) = aria.current { o["cu"] = json!(cu.as_aria()); }
+        if let Some(ct) = aria.controls.as_deref() { o["ct"] = json!(ct); }
+        if let Some(ow) = aria.owns.as_deref() { o["ow"] = json!(ow); }
+        if let Some(rc) = aria.row_count { o["rc"] = json!(rc); }
+        if let Some(cc) = aria.column_count { o["cc"] = json!(cc); }
+        if let Some(ri) = aria.row_index { o["ri"] = json!(ri); }
+        if let Some(ci) = aria.column_index { o["ci"] = json!(ci); }
+        if let Some(rs) = aria.row_span { o["rs"] = json!(rs.get()); }
+        if let Some(cs) = aria.column_span { o["cs"] = json!(cs.get()); }
         self.web_attach_caret_selection(i, &mut o);
-        Value::Object(o)
+        o
     }
 
     fn resolve_focus_container(
@@ -609,22 +609,22 @@ impl WebA11yFocusHelpers for RuntimeCore {
         (found && count > 0).then_some((pos, Some(count)))
     }
 
-    fn web_attach_caret_selection(&self, host: usize, o: &mut serde_json::Map<String, Value>) {
+    fn web_attach_caret_selection(&self, host: usize, o: &mut Value) {
         let n = &self.tree.nodes[host];
         if n.input.is_none() && self.is_caret_browsing_node(n) {
-            o.insert("ro".into(), json!(true));
+            o["ro"] = json!(true);
             if let Some((h, ai, a_byte, fi, f_byte)) = self.caret_browse_endpoints()
                 && h == host
                 && let (Some(a_spec), Some(f_spec)) = (self.tree.nodes[ai].text_spec(), self.tree.nodes[fi].text_spec())
             {
                 let a_u16 = clean_slice(a_spec, 0, a_byte).encode_utf16().count();
                 let f_u16 = clean_slice(f_spec, 0, f_byte).encode_utf16().count();
-                o.insert("sel".into(), json!({
+                o["sel"] = json!({
                     "ap": self.tree.nodes[ai].path.as_str(),
                     "a": a_u16,
                     "fp": self.tree.nodes[fi].path.as_str(),
                     "f": f_u16,
-                }));
+                });
             }
         }
     }

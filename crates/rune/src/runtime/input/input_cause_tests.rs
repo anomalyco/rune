@@ -3,7 +3,7 @@
 //! and `Tx` size budget.
 
 use rune_a11y::{Action as Ak, ActionData};
-use serde_json::json;
+use rune_json::json;
 
 use super::field_menu::{EditAction, FieldMenu};
 use crate::runtime::selection::drag::TextDragDrop;

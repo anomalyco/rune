@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::super::super::patch::PatchState;
 use super::super::super::{A11yItem, A11yMirror};
@@ -22,8 +22,8 @@ impl MirrorModel {
         let mut fresh = PatchState::default();
         let mut model = Self { dir: Some(dir.to_owned()), ..Self::default() };
         if let Some(patch) = fresh.diff(items) {
-            let raw = serde_json::to_string(&patch).expect("serialize full patch");
-            let round: Value = serde_json::from_str(&raw).expect("parse full patch");
+            let raw = rune_json::to_string(&patch).expect("serialize full patch");
+            let round: Value = rune_json::parse_owned(&raw).expect("parse full patch");
             model.apply_patch(&round);
         }
         model
@@ -103,7 +103,7 @@ fn sync_and_check<S: 'static>(
     let patch = rt
         .core()
         .web_a11y_patch(mirror)
-        .map(|raw| serde_json::from_str::<Value>(raw).expect("valid patch json"));
+        .map(|raw| rune_json::parse_owned(raw).expect("valid patch json"));
     if let Some(p) = &patch { model.apply_patch(p); }
     let full = rt.web_a11y_items();
     assert_eq!(materialized(mirror), full, "{label}: cached items diverge from full walk");

@@ -38,8 +38,8 @@ fn checked_state_maps_to_role_appropriate_aria_attributes() {
     let mut rt = Runtime::new(false, view, (480.0, 600.0), Env::default());
     rt.frame(0.0);
     let mut mirror = A11yMirror::default();
-    let parse_items = |json: &str| -> Vec<serde_json::Value> { serde_json::from_str(json).unwrap() };
-    let find = |items: &[serde_json::Value], label: &str| -> serde_json::Value {
+    let parse_items = |json: &str| -> Vec<rune_json::Value> { rune_json::parse_owned(json).unwrap().into_array().unwrap() };
+    let find = |items: &[rune_json::Value], label: &str| -> rune_json::Value {
         items.iter().find(|v| v["t"] == label).unwrap_or_else(|| panic!("missing {label}: {items:?}")).clone()
     };
 
@@ -97,11 +97,11 @@ fn checked_state_maps_to_role_appropriate_aria_attributes() {
     assert_eq!(find(&after, "Lights").get("c"), Some(&json!("true")));
 
     // The focus proxy uses the same role-specific attributes.
-    let focus_json = |rt: &mut Runtime<bool>, mirror: &mut A11yMirror, key: &str| -> serde_json::Value {
+    let focus_json = |rt: &mut Runtime<bool>, mirror: &mut A11yMirror, key: &str| -> rune_json::Value {
         let key = key.to_owned();
         rt.update(move |_, tx| tx.focus(key, true));
         rt.frame(0.0);
-        serde_json::from_str(rt.core().web_a11y_focus(mirror).expect("focus proxy update")).unwrap()
+        rune_json::parse_owned(rt.core().web_a11y_focus(mirror).expect("focus proxy update")).unwrap()
     };
     let f_wrap = focus_json(&mut rt, &mut mirror, "wrap");
     assert_eq!((f_wrap.get("o"), f_wrap.get("pr"), f_wrap.get("c")), (Some(&json!("button")), Some(&json!("true")), None));
@@ -242,8 +242,8 @@ fn status_alert_and_live_regions_preserve_role_politeness_and_skip_unchanged_rep
     let mut mirror = A11yMirror::default();
     let json = rt.web_a11y(&mut mirror).expect("initial mirror").to_owned();
     assert!(!json.contains("top-secret-status"), "secure status text must never reach the mirror: {json}");
-    let items: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
-    let by_key = |items: &[serde_json::Value], key: &str| -> serde_json::Value {
+    let items: Vec<rune_json::Value> = rune_json::parse_owned(&json).unwrap().into_array().unwrap();
+    let by_key = |items: &[rune_json::Value], key: &str| -> rune_json::Value {
         let suffix = format!("/{key}");
         items.iter().find(|v| v["p"].as_str().is_some_and(|p| p.ends_with(&suffix)))
             .unwrap_or_else(|| panic!("missing {key}: {items:?}")).clone()
@@ -304,7 +304,7 @@ fn status_alert_and_live_regions_preserve_role_politeness_and_skip_unchanged_rep
         s.empty_status = "Connected";
     });
     rt.frame(0.0);
-    let updated: Vec<serde_json::Value> = serde_json::from_str(rt.web_a11y(&mut mirror).expect("status update")).unwrap();
+    let updated: Vec<rune_json::Value> = rune_json::parse_owned(rt.web_a11y(&mut mirror).expect("status update")).unwrap().into_array().unwrap();
     let status2 = by_key(&updated, "save-status");
     assert_eq!(status2["p"], status_path);
     assert_eq!((status2.get("o"), status2.get("lv"), &status2["t"]),
@@ -328,7 +328,7 @@ fn radiogroup_mirrors_named_container_around_radio_children() {
 
     let mut rt = Runtime::new(0usize, view, (320.0, 200.0), Env::new(false, 1.0));
     rt.frame(0.0);
-    let items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let items: Vec<rune_json::Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let group_idx = items.iter().position(|v| v["k"] == "group" && v.get("o") == Some(&json!("radiogroup")))
         .unwrap_or_else(|| panic!("missing radiogroup container: {items:?}"));
     assert_eq!(items[group_idx]["g"], json!("div"));
@@ -361,7 +361,7 @@ fn named_progressbar_mirrors_role_range_and_value_text() {
 
     let mut rt = Runtime::new(Some(0.42), view, (320.0, 200.0), Env::new(false, 1.0));
     rt.frame(0.0);
-    let items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let items: Vec<rune_json::Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let bars: Vec<_> = items.iter().filter(|v| v["k"] == "progressbar").collect();
     assert_eq!(bars.len(), 3, "expected 3 named progressbars (unnamed omitted): {items:?}");
 
@@ -384,7 +384,7 @@ fn named_progressbar_mirrors_role_range_and_value_text() {
     let usage_path = bars[0]["p"].clone();
     rt.update(|p, _| *p = None);
     rt.frame(0.0);
-    let after: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let after: Vec<rune_json::Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let usage2 = after.iter().find(|v| v["p"] == usage_path).expect("usage progressbar kept");
     assert_eq!((&usage2["k"], &usage2["o"], &usage2["t"], usage2.get("rg"), usage2.get("vt")),
         (&json!("progressbar"), &json!("progressbar"), &json!("5 hours plan usage"), None, None));
@@ -420,7 +420,7 @@ fn combobox_and_a11y_value_project_to_web_mirror_and_focus_proxy() {
     rt.frame(0.0);
     let mut mirror = A11yMirror::default();
 
-    let parse_items = |json: &str| -> Vec<serde_json::Value> { serde_json::from_str(json).unwrap() };
+    let parse_items = |json: &str| -> Vec<rune_json::Value> { rune_json::parse_owned(json).unwrap().into_array().unwrap() };
     let items = parse_items(rt.web_a11y(&mut mirror).expect("initial mirror"));
     let preset = items.iter().find(|it| it["t"] == "Message content preset").expect("combobox mirrored");
     assert_eq!(preset.get("o"), Some(&json!("combobox")));
@@ -430,11 +430,11 @@ fn combobox_and_a11y_value_project_to_web_mirror_and_focus_proxy() {
     assert_eq!(empty_combo.get("o"), Some(&json!("combobox")));
     assert_eq!(empty_combo.get("v"), None);
 
-    let focus = |rt: &mut Runtime<State>, mirror: &mut A11yMirror, key: &str| -> serde_json::Value {
+    let focus = |rt: &mut Runtime<State>, mirror: &mut A11yMirror, key: &str| -> rune_json::Value {
         let key = key.to_owned();
         rt.update(move |_, tx| tx.focus(key, true));
         rt.frame(0.0);
-        serde_json::from_str(rt.core().web_a11y_focus(mirror).expect("focus proxy update")).unwrap()
+        rune_json::parse_owned(rt.core().web_a11y_focus(mirror).expect("focus proxy update")).unwrap()
     };
 
     let f_preset = focus(&mut rt, &mut mirror, "preset");
@@ -446,7 +446,7 @@ fn combobox_and_a11y_value_project_to_web_mirror_and_focus_proxy() {
     // Updating the selected value while focus remains on the combobox refreshes both focus proxy and mirror.
     rt.update(|s, _| s.value = Some("Everything".into()));
     rt.frame(0.0);
-    let f_updated: serde_json::Value = serde_json::from_str(
+    let f_updated: rune_json::Value = rune_json::parse_owned(
         rt.core().web_a11y_focus(&mut mirror).expect("focus proxy updates when value changes"),
     ).unwrap();
     assert_eq!(f_updated.get("v"), Some(&json!("Everything")));
@@ -536,7 +536,7 @@ fn web_a11y_invalidates_mirror_when_zoom_changes() {
     let at_125 = rt.web_a11y(&mut mirror).expect("zoom change invalidates mirror").to_owned();
     assert_eq!(mirror.zoom, 1.25f32.to_bits());
     assert_ne!(at_1, at_125);
-    let items_125: Vec<serde_json::Value> = serde_json::from_str(&at_125).unwrap();
+    let items_125: Vec<rune_json::Value> = rune_json::parse_owned(&at_125).unwrap().into_array().unwrap();
     assert_eq!(items_125[0]["r"], json!([25.0, 30.0, 100.0, 40.0]));
     assert!(rt.web_a11y(&mut mirror).is_none(), "second read at 1.25 emits nothing");
 
@@ -601,8 +601,8 @@ fn scrollbar_mirrors_to_web_a11y_json_patches_focus_proxy_and_static_export() {
     let mut rt = Runtime::new(25.0f64, view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json");
-    let find_key = |items: &[serde_json::Value], key: &str| -> serde_json::Value {
+    let items: Vec<rune_json::Value> = rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("a11y_json array");
+    let find_key = |items: &[rune_json::Value], key: &str| -> rune_json::Value {
         let suffix = format!("/{key}");
         items
             .iter()
@@ -644,8 +644,8 @@ fn scrollbar_mirrors_to_web_a11y_json_patches_focus_proxy_and_static_export() {
     let _ = rt.core().web_a11y_patch(&mut mirror).expect("initial patch");
     rt.update(|_, tx| tx.focus("bar-interactive", true));
     rt.frame(0.0);
-    let focus: serde_json::Value =
-        serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
+    let focus: rune_json::Value =
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
     assert_eq!(focus["o"], json!("scrollbar"));
     assert_eq!(focus["t"], json!("Code position"));
     assert_eq!(focus["rg"], json!([0.0, 100.0, 25.0]));
@@ -656,8 +656,8 @@ fn scrollbar_mirrors_to_web_a11y_json_patches_focus_proxy_and_static_export() {
     // Updating the range value produces an incremental patch with updated rg/vt.
     rt.update(|pos, _| *pos = 60.0);
     rt.frame(0.0);
-    let patch: serde_json::Value =
-        serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("range patch")).unwrap();
+    let patch: rune_json::Value =
+        rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("range patch")).unwrap();
     let upserts = patch["u"].as_array().expect("patch upserts");
     let patched_plain = find_key(upserts, "bar-plain");
     assert_eq!(patched_plain["o"], json!("scrollbar"));

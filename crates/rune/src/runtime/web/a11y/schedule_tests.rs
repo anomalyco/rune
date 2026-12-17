@@ -419,7 +419,7 @@ fn host_settle_flushes_within_settle_time_when_frames_run_every_100ms_after_scro
         SCROLL_SETTLE + host.idle_delay,
         "mirror must flush right after settle + idle without extending on 100 ms frames",
     );
-    let patch: serde_json::Value = serde_json::from_str(patch_json).unwrap();
+    let patch: rune_json::Value = rune_json::parse_owned(patch_json).unwrap();
     let scroll_y = patch["u"]
         .as_array()
         .and_then(|arr| arr.iter().find_map(|it| it.get("sc").and_then(|sc| sc[1].as_f64())))

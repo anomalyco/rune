@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune_motion::{Spring, Vec2};
-use serde_json::Value;
+use rune_json::Value;
 
 use super::patch::PatchState;
 use super::{A11yItem, A11yMirror, round1};
@@ -31,8 +31,8 @@ impl MirrorModel {
         let mut fresh = PatchState::default();
         let mut model = Self { dir: Some(dir.to_owned()), ..Self::default() };
         if let Some(patch) = fresh.diff(items) {
-            let raw = serde_json::to_string(&patch).expect("serialize full patch");
-            let round: Value = serde_json::from_str(&raw).expect("parse full patch");
+            let raw = rune_json::to_string(&patch).expect("serialize full patch");
+            let round: Value = rune_json::parse_owned(&raw).expect("parse full patch");
             model.apply_patch(&round);
         }
         model
@@ -119,7 +119,7 @@ fn sync_and_check<S: 'static>(
     let patch = rt
         .core()
         .web_a11y_patch(mirror)
-        .map(|raw| serde_json::from_str::<Value>(raw).expect("valid patch json"));
+        .map(|raw| rune_json::parse_owned(raw).expect("valid patch json"));
     if let Some(p) = &patch {
         model.apply_patch(p);
     }
@@ -271,14 +271,14 @@ fn dpr_3_virtual_rows_and_sticky_header_scroll_preserve_cache_and_screen_bounds(
     srt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 20.333));
     let _ = srt.frame(0.0);
     let unstuck = sync_and_check(&srt, &mut sm, &mut smod, "sticky-unstuck").expect("unstuck patch");
-    assert_eq!(unstuck["u"].as_array().map(Vec::len), Some(1));
+    assert_eq!(unstuck["u"].as_array().map(<[Value]>::len), Some(1));
     let items_unstuck = srt.web_a11y_items();
     assert_eq!(find_item(&items_unstuck, "/hdr-text").rect[1], 60.0);
 
     srt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 160.333));
     let _ = srt.frame(0.0);
     let stuck = sync_and_check(&srt, &mut sm, &mut smod, "sticky-stuck").expect("stuck patch");
-    assert_eq!(stuck["u"].as_array().map(Vec::len), Some(2));
+    assert_eq!(stuck["u"].as_array().map(<[Value]>::len), Some(2));
     let items_stuck = srt.web_a11y_items();
     let pane_sc = find_item(&items_stuck, "/pane").scroll.expect("pane scroll")[1];
     let hdr_y = find_item(&items_stuck, "/hdr-text").rect[1];
