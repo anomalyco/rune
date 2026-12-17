@@ -209,11 +209,14 @@ fn glyf_y_min(font: &FontRef<'_>, gid: GlyphId) -> Option<i16> {
         return None;
     }
     let entry = slice_at(glyf, start, end - start)?;
-    if entry.len() < 10 {
+    let num_contours = i16_at(entry, 0)?;
+    // Matches `skrifa-0.44.0/src/metrics.rs:358-364` and `read-fonts-0.41.0`
+    // `generated_glyf.rs:79-85,97-102,692-696,1260-1262`: simple glyphs require 12 bytes
+    // (10-byte header + `instructionLength`), while composite glyphs require 10 bytes.
+    let min_len = if num_contours >= 0 { 12 } else { 10 };
+    if entry.len() < min_len {
         return None;
     }
-    // Matches `skrifa-0.44.0/src/metrics.rs:358-364` and `read-fonts-0.41.0` `Glyph::read`:
-    // any non-empty 10+-byte `glyf` entry (including `num_contours == 0`) supplies `y_min`.
     i16_at(entry, 4)
 }
 

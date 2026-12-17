@@ -90,6 +90,9 @@ fn core_tables(
                 pi16(&mut glyf, y_min);
                 pi16(&mut glyf, 100);
                 pi16(&mut glyf, 100);
+                if contours >= 0 {
+                    pu16(&mut glyf, 0); // instructionLength (SimpleGlyph::MIN_SIZE = 12)
+                }
             }
         }
         if long_loca {
@@ -297,14 +300,31 @@ fn sbix_strike_selection_and_outer_bearings() {
             select_bitmap_glyph(&font, BitmapFormat::Sbix, Some(48.0), GlyphId(3)),
             None
         );
-        // Zero-contour 10-byte glyf entry keeps hmtx lsb=77 and header y_min=-80 (matching skrifa).
+        // Zero-contour 12-byte glyf entry keeps hmtx lsb=77 and header y_min=-80 (matching skrifa).
         let g4 = select_bitmap_glyph(&font, BitmapFormat::Sbix, Some(48.0), GlyphId(4)).unwrap();
         assert_eq!((g4.bearing_x, g4.bearing_y), (77.0, -80.0));
-        // Composite glyf + 'dupe' uses target PNG and g5's outer bearings.
+        // Composite 10-byte glyf + 'dupe' uses target PNG and g5's outer bearings.
         let g5 = select_bitmap_glyph(&font, BitmapFormat::Sbix, Some(48.0), GlyphId(5)).unwrap();
         assert_eq!((g5.bearing_x, g5.bearing_y), (-15.0, -40.0));
         assert_eq!((g5.width, g5.height), (48, 42));
     }
+    // Truncated 10-byte simple glyph (missing instructionLength) drops y_min while keeping lsb=77.
+    let mut trunc = vec![0u8; 10];
+    trunc[4..6].copy_from_slice(&(-80i16).to_be_bytes());
+    let mut trunc_loca = Vec::new();
+    pu16(&mut trunc_loca, 0);
+    pu16(&mut trunc_loca, 5);
+    let mut t_trunc = core_tables(1, &[77], false, None);
+    t_trunc.push((tags::LOCA, trunc_loca));
+    t_trunc.push((tags::GLYF, trunc));
+    t_trunc.push((
+        tags::SBIX,
+        build_sbix(1, &[(48, &[Some((0, 0, sbix_type::PNG, &png48))])]),
+    ));
+    let f_trunc = FontRef::from_data(&build_sfnt(t_trunc)).unwrap();
+    let g_trunc =
+        select_bitmap_glyph(&f_trunc, BitmapFormat::Sbix, Some(48.0), GlyphId(0)).unwrap();
+    assert_eq!((g_trunc.bearing_x, g_trunc.bearing_y), (77.0, 0.0));
 }
 
 #[test]

@@ -1,10 +1,12 @@
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 use crate::be::{
-    F2Dot14, Fixed, Tag, f2dot14_at, i32_at, round_f32_to_i32, slice_at, tags, tail_at,
-    try_resize_fill, u16_at, u32_at,
+    F2Dot14, Fixed, Tag, f2dot14_at, i32_at, slice_at, tags, tail_at, try_resize_fill, u16_at,
+    u32_at,
 };
 use crate::error::FontError;
+use crate::hint::{div_16dot16, mul_div};
 use crate::hvar::{DeltaSetIndexMap, ItemVariationStore};
 
 /// Single variation axis entry from an `fvar` table.
@@ -50,6 +52,33 @@ impl AxisRecord {
         } else {
             0.0
         }
+    }
+
+    /// Normalizes a 16.16 fixed-point user coordinate to `[-1.0, 1.0]` in 16.16 fixed-point,
+    /// matching `read-fonts-0.41.0/src/tables/fvar.rs:184-201`.
+    fn normalize_fixed(&self, value: i32) -> i32 {
+        let min_value = self.min_value.0;
+        let default_value = self.default_value.0;
+        let max_value = self.max_value.0.max(min_value);
+        let value = value.clamp(min_value, max_value);
+        let norm = match value.cmp(&default_value) {
+            Ordering::Less => {
+                let num = default_value.saturating_sub(value);
+                let den = default_value.saturating_sub(min_value);
+                if den == 0 {
+                    0
+                } else {
+                    div_16dot16(num, den).wrapping_neg()
+                }
+            }
+            Ordering::Greater => {
+                let num = value.saturating_sub(default_value);
+                let den = max_value.saturating_sub(default_value);
+                if den == 0 { 0 } else { div_16dot16(num, den) }
+            }
+            Ordering::Equal => 0,
+        };
+        norm.clamp(-Fixed::ONE.0, Fixed::ONE.0)
     }
 }
 
@@ -347,6 +376,66 @@ impl<'a> Avar<'a> {
         }
         prev_to
     }
+
+    /// Applies the piecewise-linear segment map for `axis_index` to a 16.16 fixed-point coordinate,
+    /// matching `read-fonts-0.41.0/src/tables/avar.rs:10-126`.
+    fn map_axis_fixed(&self, axis_index: u16, coord: i32) -> i32 {
+        if axis_index >= self.axis_count {
+            return coord;
+        }
+        let mut off = 0usize;
+        for _ in 0..axis_index {
+            let Some(count) = u16_at(self.maps, off) else {
+                return coord;
+            };
+            off += 2 + count as usize * 4;
+        }
+        let Some(count) = u16_at(self.maps, off).map(|c| c as usize) else {
+            return coord;
+        };
+        if count == 0 {
+            return coord;
+        }
+        let pairs = off + 2;
+        let read_pair = |idx: usize| -> Option<(i32, i32)> {
+            let from = i32::from(f2dot14_at(self.maps, pairs + idx * 4)?.to_raw()) * 4;
+            let to = i32::from(f2dot14_at(self.maps, pairs + idx * 4 + 2)?.to_raw()) * 4;
+            Some((from, to))
+        };
+        let Some((first_from, first_to)) = read_pair(0) else {
+            return coord;
+        };
+        if coord < first_from {
+            return coord.wrapping_sub(first_from).wrapping_add(first_to);
+        }
+        if coord == first_from {
+            return first_to;
+        }
+        let mut prev_from = first_from;
+        let mut prev_to = first_to;
+        for i in 1..count {
+            let Some((cur_from, cur_to)) = read_pair(i) else {
+                return coord;
+            };
+            if coord == cur_from {
+                return cur_to;
+            }
+            if coord < cur_from {
+                let denom = cur_from.wrapping_sub(prev_from);
+                if denom == 0 {
+                    return cur_to;
+                }
+                return prev_to.wrapping_add(mul_div(
+                    cur_to.wrapping_sub(prev_to),
+                    coord.wrapping_sub(prev_from),
+                    denom,
+                ));
+            }
+            prev_from = cur_from;
+            prev_to = cur_to;
+        }
+        coord.wrapping_sub(prev_from).wrapping_add(prev_to)
+    }
 }
 
 /// Normalizes user-space axis settings into `out` (one `F2Dot14` in `[-1.0, 1.0]` per `fvar` axis).
@@ -360,7 +449,7 @@ pub fn normalize_coords(
 ) -> Result<(), FontError> {
     let count = fvar.axis_count() as usize;
     try_resize_fill(out, count, F2Dot14::ZERO)?;
-    let written = normalize_coords_into_slice(fvar, avar, settings, out);
+    let written = try_normalize_coords_into_slice(fvar, avar, settings, out)?;
     if written != count {
         return Err(FontError::InvalidTable(tags::FVAR));
     }
@@ -399,49 +488,60 @@ fn apply_avar2_delta(coord_fixed: i32, delta_2dot14: f64) -> i32 {
         .clamp(-Fixed::ONE.0, Fixed::ONE.0)
 }
 
-fn normalize_axis_v1(
+fn normalize_axis_v1_fixed(
     fvar: &Fvar<'_>,
     avar: Option<&Avar<'_>>,
     settings: &[(Tag, f32)],
     index: u16,
-) -> Option<f32> {
+) -> Option<i32> {
     let axis = fvar.axis(index)?;
-    let mut user = axis.default_value.to_f32();
+    let mut user_bits = axis.default_value.0;
     for &(tag, val) in settings {
         if tag == axis.tag {
-            user = val;
+            user_bits = if val.is_finite() {
+                round_f64_to_i32(f64::from(val) * f64::from(Fixed::ONE.0))
+            } else {
+                axis.default_value.0
+            };
         }
     }
-    let mut norm = axis.normalize(user);
+    let mut norm = axis.normalize_fixed(user_bits);
     if let Some(av) = avar {
-        norm = av.map_axis(index, norm);
+        norm = av.map_axis_fixed(index, norm);
     }
-    Some(norm.clamp(-1.0, 1.0))
+    Some(norm.clamp(-Fixed::ONE.0, Fixed::ONE.0))
 }
 
-fn normalize_avar2(
+fn normalize_v1_into(
     fvar: &Fvar<'_>,
-    avar: &Avar<'_>,
+    avar: Option<&Avar<'_>>,
     settings: &[(Tag, f32)],
     out: &mut [F2Dot14],
 ) -> usize {
+    for (i, slot) in out.iter_mut().enumerate() {
+        let Some(bits) = normalize_axis_v1_fixed(fvar, avar, settings, i as u16) else {
+            return i;
+        };
+        *slot = fixed_to_f2dot14(bits);
+    }
+    out.len()
+}
+
+fn try_normalize_avar2(
+    fvar: &Fvar<'_>,
+    avar: &Avar<'_>,
+    store: ItemVariationStore<'_>,
+    settings: &[(Tag, f32)],
+    out: &mut [F2Dot14],
+) -> Result<usize, FontError> {
     let limit = out.len();
     let mut stack_fixed = [0i32; MAX_INLINE_AVAR2_AXES];
     let mut heap_fixed = Vec::new();
     let mut stack_2dot14 = [F2Dot14::ZERO; MAX_INLINE_AVAR2_AXES];
     let mut heap_2dot14 = Vec::new();
     let (fixed, snapshot) = if limit > MAX_INLINE_AVAR2_AXES {
-        if try_resize_fill(&mut heap_fixed, limit, 0).is_err()
-            || try_resize_fill(&mut heap_2dot14, limit, F2Dot14::ZERO).is_err()
-        {
-            for (i, slot) in out.iter_mut().enumerate() {
-                let Some(norm) = normalize_axis_v1(fvar, Some(avar), settings, i as u16) else {
-                    return i;
-                };
-                *slot = F2Dot14::from_f32(norm);
-            }
-            return limit;
-        }
+        try_resize_fill(&mut heap_fixed, limit, 0)?;
+        try_resize_fill(&mut heap_2dot14, limit, F2Dot14::ZERO)?;
         (heap_fixed.as_mut_slice(), heap_2dot14.as_mut_slice())
     } else {
         (&mut stack_fixed[..limit], &mut stack_2dot14[..limit])
@@ -449,33 +549,49 @@ fn normalize_avar2(
 
     let mut written = 0usize;
     for i in 0..limit {
-        let Some(norm) = normalize_axis_v1(fvar, Some(avar), settings, i as u16) else {
+        let Some(bits) = normalize_axis_v1_fixed(fvar, Some(avar), settings, i as u16) else {
             break;
         };
-        let bits = round_f32_to_i32(norm * Fixed::ONE.0 as f32).clamp(-Fixed::ONE.0, Fixed::ONE.0);
         fixed[i] = bits;
         snapshot[i] = fixed_to_f2dot14(bits);
         written = i + 1;
     }
     let snap = &snapshot[..written];
-    if let Some(store) = avar.var_store {
-        for i in 0..written {
-            let (outer, inner) = match avar.axis_index_map {
-                Some(map) if !map.is_empty() => map.get(i as u32),
-                _ => (0, i as u16),
-            };
-            let delta = store.compute_delta_f64(outer, inner, snap);
-            let updated = apply_avar2_delta(fixed[i], delta);
-            out[i] = fixed_to_f2dot14(updated);
-        }
-    } else {
-        out[..written].copy_from_slice(snap);
+    for i in 0..written {
+        let (outer, inner) = match avar.axis_index_map {
+            Some(map) if !map.is_empty() => map.get(i as u32),
+            _ => (0, i as u16),
+        };
+        let delta = store.compute_delta_f64(outer, inner, snap);
+        let updated = apply_avar2_delta(fixed[i], delta);
+        out[i] = fixed_to_f2dot14(updated);
     }
-    written
+    Ok(written)
+}
+
+pub(crate) fn try_normalize_coords_into_slice(
+    fvar: &Fvar<'_>,
+    avar: Option<&Avar<'_>>,
+    settings: &[(Tag, f32)],
+    out: &mut [F2Dot14],
+) -> Result<usize, FontError> {
+    out.fill(F2Dot14::ZERO);
+    let limit = (fvar.axis_count() as usize).min(out.len());
+    let use_avar = avar.filter(|a| a.axis_count() == fvar.axis_count());
+    if let Some((av, store)) = use_avar.and_then(|a| a.var_store.map(|s| (a, s))) {
+        return try_normalize_avar2(fvar, av, store, settings, &mut out[..limit]);
+    }
+    Ok(normalize_v1_into(
+        fvar,
+        use_avar,
+        settings,
+        &mut out[..limit],
+    ))
 }
 
 /// Normalizes user-space axis settings into caller-supplied `out` without allocating for `avar` v1
-/// or up to 64 axes in `avar` v2 (falling back to a fallible heap scratch buffer above 64 axes).
+/// or up to 64 axes in `avar` v2 (falling back to a fallible heap scratch buffer above 64 axes; on
+/// allocation failure it writes `avar` v1 segment-mapped coordinates).
 ///
 /// Writes `min(fvar.axis_count(), out.len())` coordinates (applying `avar` segment maps, and for
 /// `avar` v2 its `ItemVariationStore` / `DeltaSetIndexMap` deltas, when `avar.axis_count()` matches
@@ -487,19 +603,14 @@ pub fn normalize_coords_into_slice(
     settings: &[(Tag, f32)],
     out: &mut [F2Dot14],
 ) -> usize {
-    out.fill(F2Dot14::ZERO);
-    let limit = (fvar.axis_count() as usize).min(out.len());
-    let use_avar = avar.filter(|a| a.axis_count() == fvar.axis_count());
-    if let Some(av) = use_avar.filter(|a| a.var_store.is_some()) {
-        return normalize_avar2(fvar, av, settings, &mut out[..limit]);
+    match try_normalize_coords_into_slice(fvar, avar, settings, out) {
+        Ok(written) => written,
+        Err(_) => {
+            let limit = (fvar.axis_count() as usize).min(out.len());
+            let use_avar = avar.filter(|a| a.axis_count() == fvar.axis_count());
+            normalize_v1_into(fvar, use_avar, settings, &mut out[..limit])
+        }
     }
-    for (i, slot) in out[..limit].iter_mut().enumerate() {
-        let Some(norm) = normalize_axis_v1(fvar, use_avar, settings, i as u16) else {
-            return i;
-        };
-        *slot = F2Dot14::from_f32(norm);
-    }
-    limit
 }
 
 /// Returns `true` when `coords` contains at least one non-zero normalized coordinate.

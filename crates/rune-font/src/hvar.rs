@@ -155,13 +155,13 @@ impl<'a> ItemVariationStore<'a> {
                     if coord <= start {
                         return 0.0;
                     }
-                    scalar *= (coord - start) / (peak - start);
+                    scalar = (scalar * (coord - start)) / (peak - start);
                 }
                 Ordering::Greater => {
                     if coord >= end {
                         return 0.0;
                     }
-                    scalar *= (end - coord) / (end - peak);
+                    scalar = (scalar * (end - coord)) / (end - peak);
                 }
             }
         }

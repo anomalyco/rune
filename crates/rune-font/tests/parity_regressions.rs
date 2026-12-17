@@ -508,6 +508,28 @@ fn avar_v2_normalization_clamping_and_validation() {
     pfvar.normalize_coords_into_slice(Some(&pavar), &[(tgt, 0.75), (driv, 1.0)], &mut out);
     assert_eq!(out, [F2Dot14::from_raw(1), F2Dot14::from_raw(8192)]);
 
+    // 16.16 fixed-point normalization & segment-map interpolation: AVAR=8 -> 5243 -> 2622 -> 656.
+    fvar.normalize_coords_into_slice(Some(&pos), &[(avar_tag, 8.0)], &mut out);
+    assert_eq!(out, [F2Dot14::from_raw(656), F2Dot14::from_raw(656)]);
+
+    // Null varStoreOffset still uses 16.16 -> 2.14 rounding: -0.5 / 16384 = -2/65536 -> 0.
+    let sym_fvar_bytes = build_fvar(&[(tgt, -16384, 0, 16384)]);
+    let sym_fvar = Fvar::parse(&sym_fvar_bytes).unwrap();
+    let null_store_bytes = build_avar2(2, 0, 0, &[&[]], None, None);
+    let null_store = Avar::parse(&null_store_bytes).unwrap();
+    sym_fvar.normalize_coords_into_slice(Some(&null_store), &[(tgt, -0.5)], &mut short);
+    assert_eq!(short, [F2Dot14::ZERO]);
+
+    // Multi-axis scalar multiplies before dividing: regions [0, 10000, 10000], coords [3100, 3700],
+    // delta 32767 -> 3100 + 3758 = 6858 (not 6859).
+    let mfvar_bytes = build_fvar(&[(tgt, 0, 0, 16384), (driv, 0, 0, 16384)]);
+    let mfvar = Fvar::parse(&mfvar_bytes).unwrap();
+    let mivs = build_ivs_2axis([0, 10000, 10000], [0, 10000, 10000], &[&[32767, 0]]);
+    let mavar_bytes = build_avar2(2, 0, 0, &[&[], &[]], None, Some(&mivs));
+    let mavar = Avar::parse(&mavar_bytes).unwrap();
+    mfvar.normalize_coords_into_slice(Some(&mavar), &[(tgt, 3100.0), (driv, 3700.0)], &mut out);
+    assert_eq!(out, [F2Dot14::from_raw(6858), F2Dot14::from_raw(3700)]);
+
     // Version, reserved, truncation, and offset-bounds checks.
     assert_eq!(
         Avar::parse(&build_avar2(0, 0, 0, &[], None, None)).unwrap_err(),

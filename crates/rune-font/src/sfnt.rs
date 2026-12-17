@@ -19,7 +19,9 @@ use crate::metrics::{
 use crate::name::Name;
 use crate::ot::{Gdef, Gpos, Gsub, ShapeBuffer, ShapePlan};
 use crate::outline::{GlyphMetrics, OutlineSink, outline_glyph, outline_glyph_scaled};
-use crate::var::{Avar, Fvar, has_non_zero_coords, normalize_coords, normalize_coords_into_slice};
+use crate::var::{
+    Avar, Fvar, has_non_zero_coords, normalize_coords, try_normalize_coords_into_slice,
+};
 use crate::var_meta::{Mvar, Stat, Vvar};
 
 /// TrueType 1.0 SFNT signature (`0x00010000`).
@@ -536,8 +538,10 @@ impl<'a> FontRef<'a> {
         normalize_coords(&fvar, avar.as_ref(), settings, out)
     }
 
-    /// Converts user-space axis settings into caller-supplied `out` without allocating (applying
-    /// `avar`), zero-filling trailing slots and returning the count written.
+    /// Converts user-space axis settings into caller-supplied `out` (applying `avar`) without
+    /// allocating for `avar` v1 or up to 64 axes in `avar` v2 (falling back to a fallible heap
+    /// scratch buffer above 64 axes and returning [`FontError::OutOfMemory`] on allocation
+    /// failure), zero-filling trailing slots and returning the count written.
     pub fn normalize_coords_into_slice(
         &self,
         settings: &[(Tag, f32)],
@@ -548,12 +552,7 @@ impl<'a> FontRef<'a> {
             return Ok(0);
         };
         let avar = self.avar()?;
-        Ok(normalize_coords_into_slice(
-            &fvar,
-            avar.as_ref(),
-            settings,
-            out,
-        ))
+        try_normalize_coords_into_slice(&fvar, avar.as_ref(), settings, out)
     }
 
     /// Emits a glyph outline in font units (y-up) at the given normalized variation coordinates.
