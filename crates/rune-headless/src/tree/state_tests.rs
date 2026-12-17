@@ -292,8 +292,14 @@ fn clear_preserves_rtl_and_collapse_all_hoists_in_one_pass() {
     st.clear_filter();
     assert!(st.is_expanded("r"));
 
-    // Repeating collapse_all once everything is already closed is a safe no-op.
+    // Even when all ancestors are already closed, `collapse_all` hoists cursor/selection/anchor.
     st.collapse_all();
+    assert!(!st.is_expanded("r") && !st.is_expanded("m"));
+    st.select("c");
+    assert_eq!(st.cursor(), Some("c"));
+    assert!(st.is_selected("c") && !st.is_selected("r"));
     st.collapse_all();
-    assert!(!st.is_expanded("r"));
+    assert_eq!(st.cursor(), Some("r"));
+    assert!(st.is_selected("r") && !st.is_selected("c"));
+    assert_eq!(st.anchor, Some(0));
 }

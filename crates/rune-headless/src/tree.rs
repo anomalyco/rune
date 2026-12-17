@@ -283,13 +283,13 @@ impl TreeState {
     }
 
     pub fn collapse_all(&mut self) {
-        let mut any_closed = false;
+        let mut changed = false;
         match &mut self.filter {
             Some(f) => {
                 for closed in &mut f.closed {
                     if !*closed {
                         *closed = true;
-                        any_closed = true;
+                        changed = true;
                     }
                 }
             }
@@ -297,13 +297,10 @@ impl TreeState {
                 for n in &mut self.nodes {
                     if n.open {
                         n.open = false;
-                        any_closed = true;
+                        changed = true;
                     }
                 }
             }
-        }
-        if !any_closed {
-            return;
         }
         if let Some(c) = self.cursor {
             let root = self.root_of(c);
@@ -313,20 +310,25 @@ impl TreeState {
                 } else {
                     self.cursor = Some(root);
                 }
+                changed = true;
             }
         }
         if let Some(a) = self.anchor {
             let root = self.root_of(a);
             if root != a {
                 self.anchor = Some(root);
+                changed = true;
             }
         }
         if self.edit.as_ref().is_some_and(|e| {
             self.index.get(&e.id).is_some_and(|&ei| self.nodes[ei].parent.is_some())
         }) {
             self.edit = None;
+            changed = true;
         }
-        self.dirty();
+        if changed {
+            self.dirty();
+        }
     }
     pub fn expand_to(&mut self, id: &str) {
         let Some(&i) = self.index.get(id) else { return };
