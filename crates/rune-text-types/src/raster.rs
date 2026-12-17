@@ -1,6 +1,8 @@
-//! Rasterization mode, subpixel order, glyph effect, and Apple pipeline PODs plus runtime hooks.
+//! Rasterization mode, subpixel order, glyph effect, and Apple pipeline PODs.
 
+#[cfg(feature = "full-raster")]
 use std::sync::OnceLock;
+#[cfg(feature = "full-raster")]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Glyph key tag base for Windfoil outline-drawn modes (`FontSmoothing::outline_key`).
@@ -13,58 +15,130 @@ pub const STROKE_KEY: u8 = 0x20;
 #[doc(hidden)]
 pub const SHADOW_KEY: u8 = 0x21;
 
-static CLASSIC_SMOOTHING_HOOK: OnceLock<fn() -> FontSmoothing> = OnceLock::new();
-#[cfg(target_os = "macos")]
-static USER_SMOOTHING_HOOK: OnceLock<fn() -> bool> = OnceLock::new();
+#[cfg(feature = "full-raster")]
 static DUAL_SOURCE_HOOK: OnceLock<fn() -> Option<bool>> = OnceLock::new();
 /// What the last renderer said about outline glyphs: 0 nothing yet, 1 drawn, 2 unavailable.
+#[cfg(feature = "full-raster")]
 static OUTLINES: AtomicU8 = AtomicU8::new(0);
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "full-raster"))]
 static ALLOWED: OnceLock<bool> = OnceLock::new();
+#[cfg(feature = "full-raster")]
 static USER_SMOOTHING_QUERIED: AtomicBool = AtomicBool::new(false);
-
-/// Registers the platform fallback used by [`FontSmoothing::classic`] off macOS and Windows
-/// (for example browser `navigator.platform` detection on `wasm32-unknown-unknown`).
-#[doc(hidden)]
-pub fn register_classic_smoothing_hook(hook: fn() -> FontSmoothing) {
-    CLASSIC_SMOOTHING_HOOK.set(hook).ok();
-}
-
-/// Registers the macOS `AppleFontSmoothing` preference reader (invoked lazily on first
-/// `FontSmoothing::On.pipeline()` call, never during registration).
-#[doc(hidden)]
-pub fn register_user_smoothing_hook(_hook: fn() -> bool) {
-    #[cfg(target_os = "macos")]
-    {
-        USER_SMOOTHING_HOOK.set(_hook).ok();
-    }
-}
 
 /// Registers the renderer dual-source blending query backing [`FontSmoothing::support`].
 #[doc(hidden)]
-pub fn register_dual_source_hook(hook: fn() -> Option<bool>) {
-    DUAL_SOURCE_HOOK.set(hook).ok();
+pub fn register_dual_source_hook(_hook: fn() -> Option<bool>) {
+    #[cfg(feature = "full-raster")]
+    DUAL_SOURCE_HOOK.set(_hook).ok();
 }
 
 /// Updates the outline-shader availability code (`0` untried, `1` drawn, `2` unavailable)
 /// backing [`FontSmoothing::support`].
 #[doc(hidden)]
 #[inline]
-pub fn set_outlines_state(value: u8) {
-    OUTLINES.store(value, Ordering::Relaxed);
+pub fn set_outlines_state(_value: u8) {
+    #[cfg(feature = "full-raster")]
+    OUTLINES.store(_value, Ordering::Relaxed);
 }
 
+/// What a browser's page text draws like, from its `navigator` platform and touch points:
+/// Safari, Chrome and Firefox on a Mac draw with font smoothing unless a page turns it off.
+/// iPhones and iPads never smooth, and an iPad reports itself as a Mac with a touch screen.
+#[doc(hidden)]
+pub fn browser_default(platform: &str, touch_points: u32) -> FontSmoothing {
+    let mac = platform.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("mac"));
+    if mac && touch_points <= 1 { FontSmoothing::On } else { FontSmoothing::Off }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+fn browser_classic() -> FontSmoothing {
+    thread_local! {
+        static MODE: FontSmoothing = probe_browser_classic();
+    }
+    MODE.with(|mode| *mode)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+fn probe_browser_classic() -> FontSmoothing {
+    use wasm_bindgen::JsValue;
+
+    let Ok(nav) = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("navigator")) else {
+        return FontSmoothing::Off;
+    };
+    if !nav.is_object() {
+        return FontSmoothing::Off;
+    }
+    let uad_platform = js_sys::Reflect::get(&nav, &JsValue::from_str("userAgentData"))
+        .ok()
+        .filter(JsValue::is_object)
+        .and_then(|uad| js_sys::Reflect::get(&uad, &JsValue::from_str("platform")).ok())
+        .and_then(|v| v.as_string())
+        .filter(|s| !s.is_empty());
+    let platform = uad_platform.or_else(|| {
+        js_sys::Reflect::get(&nav, &JsValue::from_str("platform"))
+            .ok()
+            .and_then(|v| v.as_string())
+    });
+    let Some(platform) = platform else {
+        return FontSmoothing::Off;
+    };
+    let touch_points = js_sys::Reflect::get(&nav, &JsValue::from_str("maxTouchPoints"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0u32, |v| v.min(f64::from(u32::MAX)) as u32);
+    browser_default(&platform, touch_points)
+}
+
+/// Whether the user lets text smooth: false only when `AppleFontSmoothing` reads 0 for this app
+/// (its own domain or the global one), as AppKit, SwiftUI and GPUI read it. A string counts as
+/// its number, as `NSUserDefaults` reads one.
+#[cfg(all(target_os = "macos", feature = "full-raster"))]
+#[allow(unsafe_code)]
+fn macos_smoothing_allowed_by_user() -> bool {
+    use rune_objc::cf::{CFNumberGetTypeID, CFStringGetTypeID, CFStringRef, CFTypeRef};
+    use rune_objc::{CFNumber, CFString, CFType, CfRef};
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFPreferencesCurrentApplication: CFStringRef;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C-unwind" {
+        fn CFPreferencesCopyAppValue(key: CFStringRef, application_id: CFStringRef) -> CFTypeRef;
+    }
+
+    let key = CFString::from_str("AppleFontSmoothing");
+    // SAFETY: `key` is a live `CFString`, `kCFPreferencesCurrentApplication` is a constant
+    // CoreFoundation exports for the life of the process, and `CFPreferencesCopyAppValue`
+    // returns null or a `+1` retained object per the Copy Rule.
+    let value = unsafe {
+        let raw = CFPreferencesCopyAppValue(key.as_ptr(), kCFPreferencesCurrentApplication);
+        CfRef::from_create_rule(raw.cast::<CFType>())
+    };
+    let Some(value) = value else { return true };
+    let ty = value.type_id();
+    // SAFETY: `CFNumberGetTypeID` and `CFStringGetTypeID` are always safe to call.
+    let (number_ty, string_ty) = unsafe { (CFNumberGetTypeID(), CFStringGetTypeID()) };
+    let level = if ty == number_ty {
+        // SAFETY: `value.type_id()` matched `CFNumberGetTypeID()`.
+        unsafe { value.cast::<CFNumber>() }.to_i64()
+    } else if ty == string_ty {
+        // SAFETY: `value.type_id()` matched `CFStringGetTypeID()`.
+        unsafe { value.cast::<CFString>() }.to_string_utf8().trim().parse::<i64>().ok()
+    } else {
+        None
+    };
+    level != Some(0)
+}
+
+#[cfg(feature = "full-raster")]
 fn smoothing_allowed_by_user() -> bool {
     USER_SMOOTHING_QUERIED.store(true, Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
-        if let Some(&allowed) = ALLOWED.get() {
-            return allowed;
-        }
-        match USER_SMOOTHING_HOOK.get() {
-            Some(&hook) => *ALLOWED.get_or_init(hook),
-            None => true,
-        }
+        *ALLOWED.get_or_init(macos_smoothing_allowed_by_user)
     }
     #[cfg(not(target_os = "macos"))]
     true
@@ -73,20 +147,31 @@ fn smoothing_allowed_by_user() -> bool {
 /// Whether the host macOS `AppleFontSmoothing` preference has been queried in this process.
 #[doc(hidden)]
 pub fn user_font_smoothing_queried() -> bool {
-    USER_SMOOTHING_QUERIED.load(Ordering::Relaxed)
+    #[cfg(feature = "full-raster")]
+    {
+        USER_SMOOTHING_QUERIED.load(Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "full-raster"))]
+    {
+        false
+    }
 }
 
 /// Cached value of `smoothing_allowed_by_user` if already queried in this process, without
 /// triggering a `CFPreferences` lookup otherwise.
 #[doc(hidden)]
 pub fn cached_smoothing_allowed_by_user() -> Option<bool> {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "full-raster"))]
     {
         ALLOWED.get().copied()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), feature = "full-raster"))]
     {
         USER_SMOOTHING_QUERIED.load(Ordering::Relaxed).then_some(true)
+    }
+    #[cfg(not(feature = "full-raster"))]
+    {
+        None
     }
 }
 
@@ -187,9 +272,16 @@ pub enum FontSmoothing {
 
 impl Default for FontSmoothing {
     fn default() -> Self {
-        match FontSmoothing::classic() {
-            FontSmoothing::On => FontSmoothing::On,
-            _ => FontSmoothing::WindfoilChromium,
+        #[cfg(feature = "full-raster")]
+        {
+            match FontSmoothing::classic() {
+                FontSmoothing::On => FontSmoothing::On,
+                _ => FontSmoothing::WindfoilChromium,
+            }
+        }
+        #[cfg(not(feature = "full-raster"))]
+        {
+            FontSmoothing::Off
         }
     }
 }
@@ -199,14 +291,26 @@ impl FontSmoothing {
     /// `DirectWrite` on Windows and `Off` elsewhere. Where it's `On` it stays the default; an
     /// app's setting offers it as the way back elsewhere.
     pub fn classic() -> FontSmoothing {
-        // macOS only, not iOS: `On` reproduces CoreGraphics as measured on a Mac, not on iOS.
-        if cfg!(target_os = "macos") {
-            FontSmoothing::On
-        } else if cfg!(target_os = "windows") {
-            FontSmoothing::DirectWrite
-        } else if let Some(hook) = CLASSIC_SMOOTHING_HOOK.get() {
-            hook()
-        } else {
+        #[cfg(feature = "full-raster")]
+        {
+            // macOS only, not iOS: `On` reproduces CoreGraphics as measured on a Mac, not on iOS.
+            if cfg!(target_os = "macos") {
+                FontSmoothing::On
+            } else if cfg!(target_os = "windows") {
+                FontSmoothing::DirectWrite
+            } else {
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+                {
+                    browser_classic()
+                }
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+                {
+                    FontSmoothing::Off
+                }
+            }
+        }
+        #[cfg(not(feature = "full-raster"))]
+        {
             FontSmoothing::Off
         }
     }
@@ -218,9 +322,20 @@ impl FontSmoothing {
     /// `On` draws as `Off` when the user turned smoothing off (`AppleFontSmoothing` 0), as AppKit
     /// and SwiftUI then do.
     pub fn pipeline(self) -> ApplePipeline {
-        match self {
-            FontSmoothing::On => self.pipeline_with_user_smoothing(smoothing_allowed_by_user()),
-            _ => self.pipeline_with_user_smoothing(true),
+        #[cfg(feature = "full-raster")]
+        {
+            match self {
+                FontSmoothing::On => self.pipeline_with_user_smoothing(smoothing_allowed_by_user()),
+                _ => self.pipeline_with_user_smoothing(true),
+            }
+        }
+        #[cfg(not(feature = "full-raster"))]
+        {
+            if matches!(self, FontSmoothing::On) {
+                ApplePipeline::SMOOTHED
+            } else {
+                ApplePipeline::UNSMOOTHED
+            }
         }
     }
 
@@ -354,19 +469,30 @@ impl FontSmoothing {
 
     /// Whether this machine draws `self` as named, and if not, why in a line.
     pub fn support(self) -> SmoothingSupport {
-        let outlines_out = OUTLINES.load(Ordering::Relaxed) == 2;
-        let no_dual = DUAL_SOURCE_HOOK.get().and_then(|f| f()) == Some(false);
-        match self {
-            FontSmoothing::DirectWrite if !cfg!(target_os = "windows") => SmoothingSupport::No("DirectWrite is Windows only"),
-            FontSmoothing::ClearType if !cfg!(target_os = "windows") => SmoothingSupport::No("ClearType is Windows only"),
-            FontSmoothing::WindfoilRgb | FontSmoothing::ClearType if no_dual || outlines_out => {
-                SmoothingSupport::Fallback("This GPU can't blend subpixel text (dual-source blending), so it draws grayscale")
+        #[cfg(feature = "full-raster")]
+        {
+            let outlines_out = OUTLINES.load(Ordering::Relaxed) == 2;
+            let no_dual = DUAL_SOURCE_HOOK.get().and_then(|f| f()) == Some(false);
+            match self {
+                FontSmoothing::DirectWrite if !cfg!(target_os = "windows") => SmoothingSupport::No("DirectWrite is Windows only"),
+                FontSmoothing::ClearType if !cfg!(target_os = "windows") => SmoothingSupport::No("ClearType is Windows only"),
+                FontSmoothing::WindfoilRgb | FontSmoothing::ClearType if no_dual || outlines_out => {
+                    SmoothingSupport::Fallback("This GPU can't blend subpixel text (dual-source blending), so it draws grayscale")
+                }
+                FontSmoothing::Slug if outlines_out => SmoothingSupport::No("Slug draws on the GPU, and this renderer can't build its shader"),
+                _ if outlines_out && self.look().is_some() => {
+                    SmoothingSupport::Fallback("This renderer can't build the outline shader: the CPU fills the same coverage, and moving text scales its masks")
+                }
+                _ => SmoothingSupport::Yes,
             }
-            FontSmoothing::Slug if outlines_out => SmoothingSupport::No("Slug draws on the GPU, and this renderer can't build its shader"),
-            _ if outlines_out && self.look().is_some() => {
-                SmoothingSupport::Fallback("This renderer can't build the outline shader: the CPU fills the same coverage, and moving text scales its masks")
+        }
+        #[cfg(not(feature = "full-raster"))]
+        {
+            if matches!(self, FontSmoothing::Off | FontSmoothing::On) {
+                SmoothingSupport::Yes
+            } else {
+                SmoothingSupport::No("requires text-full")
             }
-            _ => SmoothingSupport::Yes,
         }
     }
 }

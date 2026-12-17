@@ -134,6 +134,7 @@ pub use crate::icon::Icon;
 pub use crate::icon::IconCacheKey;
 pub use crate::icon::IconSource;
 pub use crate::icon::OwnedIcon;
+pub use crate::icon::OwnedIconCoverage;
 pub use crate::icon::SanitizedSvg;
 pub use crate::icon::SvgDiagnostic;
 pub use crate::icon::SvgDiagnosticKind;
@@ -148,6 +149,8 @@ pub use crate::icon::anim::PlaybackInput;
 #[doc(hidden)]
 pub use crate::icon::color::IconKind;
 pub use crate::icon::icon_coverage;
+pub use crate::icon::icon_coverage_owned;
+pub use crate::icon::icon_coverage_owned_scaled;
 pub use crate::icon::icon_coverage_placed;
 pub use crate::icon::icon_coverage_scaled;
 pub use crate::icon::icon_coverage_source;

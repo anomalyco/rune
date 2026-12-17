@@ -1,7 +1,10 @@
 //! POD text styling, spans, direction, locale, shape-key hashing, icon handles, and layout query
 //! traits for Rune, with zero `rune-image`, `rune-font`, `rune-paint`, or `rune-svg` dependencies.
 
-#![forbid(unsafe_code)]
+// Remains `forbid(unsafe_code)` on every target except macOS `full-raster`, where a single
+// `#[allow(unsafe_code)]` FFI helper in `raster.rs` reads `AppleFontSmoothing` via CoreFoundation
+// (under workspace `unsafe_code = "deny"`).
+#![cfg_attr(not(all(target_os = "macos", feature = "full-raster")), forbid(unsafe_code))]
 
 pub mod block;
 pub mod case;

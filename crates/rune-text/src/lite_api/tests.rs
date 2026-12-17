@@ -91,6 +91,18 @@ fn lite_text_system_layout_and_value_types_smoke() {
     assert_eq!(segmenter::ceil_grapheme_boundary("aé", 2), 3);
     assert!(Block::Heading(2).is_heading());
     assert!(CodeBlockLayout::DEFAULT.is_default());
+    assert_eq!(crate::FontSmoothing::default(), crate::FontSmoothing::Off);
+    assert_eq!(crate::FontSmoothing::classic(), crate::FontSmoothing::Off);
+    assert_eq!(crate::FontSmoothing::Off.support(), crate::SmoothingSupport::Yes);
+    assert_eq!(
+        crate::FontSmoothing::Windfoil.support(),
+        crate::SmoothingSupport::No("requires text-full")
+    );
+    assert_eq!(crate::Script::default(), crate::Script([0; 4]));
+    assert_eq!(
+        crate::fonts::locale::FallbackKey::default(),
+        crate::fonts::locale::FallbackKey::new(crate::Script::default(), None)
+    );
 }
 
 #[cfg(feature = "text-system")]

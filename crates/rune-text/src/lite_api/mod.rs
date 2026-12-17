@@ -198,9 +198,10 @@ pub use hash::{
     trim_line_layouts,
 };
 pub use icon::{
-    AnimState, AnimatedQuad, Facing, Icon, IconKind, PlaybackInput, SanitizedSvg, SvgDiagnostic,
-    SvgDiagnosticKind, SvgLimits, admit_icon_svg, icon_coverage, icon_coverage_placed,
-    icon_coverage_scaled, icon_coverage_source, sanitize_svg, set_icon_swap, set_icon_swap_size,
+    AnimState, AnimatedQuad, Facing, Icon, IconKind, OwnedIconCoverage, PlaybackInput,
+    SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, icon_coverage,
+    icon_coverage_owned, icon_coverage_owned_scaled, icon_coverage_placed, icon_coverage_scaled,
+    icon_coverage_source, sanitize_svg, set_icon_swap, set_icon_swap_size,
 };
 pub use layout::{
     CachedElision, ColumnLayout, ColumnPolicy, ColumnSlice, DEFAULT_MONO_TAB_COLUMNS, Keep,

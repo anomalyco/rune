@@ -5,7 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 /// Four-byte ISO 15924 script tag (for example `*b"Latn"`, `*b"Hani"`, `*b"Arab"`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Script(pub [u8; 4]);
 
 impl Script {
@@ -232,6 +232,13 @@ impl FallbackKey {
         self.is_tracked
     }
 
+}
+
+impl Default for FallbackKey {
+    #[inline]
+    fn default() -> Self {
+        Self::new(Script::default(), None)
+    }
 }
 
 impl From<Script> for FallbackKey {

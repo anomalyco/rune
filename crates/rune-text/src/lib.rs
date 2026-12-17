@@ -352,16 +352,12 @@ pub struct TextSystem {
 #[cfg(feature = "text-full")]
 pub(crate) use rune_core::hash_usable_cap;
 
-/// Installs the runtime callbacks that `rune-text-types` delegates to `rune-text` (owned icon
-/// coverage, platform font-smoothing defaults/preferences, dual-source blending state, and
-/// OS/browser dictionary word segmentation). Safe and idempotent; never queries macOS
-/// `AppleFontSmoothing` during registration.
+/// Installs the runtime callbacks that `rune-text-types` delegates to `rune-text` (dual-source
+/// blending state and OS/browser dictionary word segmentation). Safe and idempotent.
 #[cfg(feature = "text-full")]
 pub(crate) fn install_text_type_hooks() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        icon::install_owned_coverage_hook();
-        raster::coretext_match::install_smoothing_hooks();
         rune_text_types::raster::register_dual_source_hook(rune_paint::atlas::dual_source_state);
         rune_text_types::segmenter::register_words_hook(segmenter::words);
     });

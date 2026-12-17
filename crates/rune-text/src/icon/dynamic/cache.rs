@@ -58,7 +58,6 @@ impl Default for DynamicIconCache {
 impl DynamicIconCache {
     /// Creates an empty cache governed by `limits`.
     pub fn new(limits: DynamicIconLimits) -> Self {
-        crate::install_text_type_hooks();
         Self {
             limits,
             slots: Vec::new(),

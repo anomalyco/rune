@@ -10,10 +10,28 @@ description = "POD text styling, spans, direction, locale, shape-key hashing, ic
 # depend on without a cycle.
 doctest = false
 
+[features]
+default = []
+# Full-rasterization `FontSmoothing` defaults, support reporting, and lazy macOS
+# `AppleFontSmoothing` preference reads (enabled by `rune-text/text-full`; off for `lite-api` so
+# lite builds default to `FontSmoothing::Off` and report `No("requires text-full")` for other modes).
+full-raster = ["dep:rune-objc"]
+# Direct `globalThis.navigator` probing for `FontSmoothing::classic` on browser
+# `wasm32-unknown-unknown` targets via `js-sys` (enabled by `rune-text/web-browser`; emits no
+# `wasm-bindgen` JS snippets).
+web-browser = ["full-raster", "dep:js-sys", "dep:wasm-bindgen"]
+
 [dependencies]
 rune-core = { workspace = true }
 rune-motion = { workspace = true }
 rune-unicode = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune-objc = { workspace = true, optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
 
 [lints]
 workspace = true

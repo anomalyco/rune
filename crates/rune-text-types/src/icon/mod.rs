@@ -5,7 +5,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[doc(hidden)]
 pub mod view_box;
@@ -13,18 +13,6 @@ pub mod view_box;
 pub use rune_core::svg_sanitize::{
     SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
 };
-
-/// Callback implementing monochrome raster coverage for [`OwnedIcon::coverage`] and
-/// [`OwnedIcon::coverage_scaled`] (`stroke_scale == None` uses unscaled `1.0`).
-pub type OwnedCoverageHook = fn(&OwnedIcon, u32, Option<f32>) -> Vec<u8>;
-
-static OWNED_COVERAGE_HOOK: OnceLock<OwnedCoverageHook> = OnceLock::new();
-
-/// Registers the rasterizer hook backing [`OwnedIcon::coverage`] and [`OwnedIcon::coverage_scaled`].
-#[doc(hidden)]
-pub fn register_owned_coverage_hook(hook: OwnedCoverageHook) {
-    OWNED_COVERAGE_HOOK.set(hook).ok();
-}
 
 /// An SVG icon body as found in `@opencode/ui`'s catalog, drawn in its element's colour.
 ///
@@ -378,17 +366,6 @@ impl OwnedIcon {
     #[inline]
     pub fn strong_count(&self) -> usize {
         Arc::strong_count(&self.0)
-    }
-
-    /// Monochrome coverage at `px` × `px` device pixels, matching `icon_coverage`.
-    pub fn coverage(&self, px: u32) -> Vec<u8> {
-        OWNED_COVERAGE_HOOK.get().map_or_else(Vec::new, |f| f(self, px, None))
-    }
-
-    /// Monochrome coverage at `px` × `px` device pixels with `stroke_scale`, matching
-    /// `icon_coverage_scaled`.
-    pub fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8> {
-        OWNED_COVERAGE_HOOK.get().map_or_else(Vec::new, |f| f(self, px, Some(stroke_scale)))
     }
 
     #[inline]

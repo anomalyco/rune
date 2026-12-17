@@ -28,6 +28,7 @@ text-full = [
     "dep:rune-unicode",
     "dep:rune-win32",
     "rune-image/runtime",
+    "rune-text-types/full-raster",
 ]
 # Minimal OS-native text shaper and `R8Unorm` glyph mask rasterizer (`system_text` /
 # `SystemTextEngine` and Windows `dwrite_com` only), omitting the `lite_api` compatibility facade
@@ -67,7 +68,7 @@ text-system = ["text-system-core", "lite-api"]
 # SVG icons via `web-sys`). Off (for example with `default-features = false`), `rune-text` emits
 # no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`, using the built-in Latin collator,
 # rule-based `rune-unicode` word segmentation, and app/embedded fonts. No effect on native or WASI targets.
-web-browser = ["text-full", "rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]
+web-browser = ["text-full", "rune-image/web-browser", "rune-text-types/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
 # `AppSpec::fonts` supplies the app's own fonts, or opt into only `embedded-sans` / `embedded-mono`

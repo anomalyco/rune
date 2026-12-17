@@ -42,7 +42,19 @@ impl PlaybackInput {
     }
 }
 
+pub trait OwnedIconCoverage {
+    fn coverage(&self, px: u32) -> Vec<u8>;
+    fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8>;
+}
+
+impl OwnedIconCoverage for OwnedIcon {
+    fn coverage(&self, _px: u32) -> Vec<u8> { Vec::new() }
+    fn coverage_scaled(&self, _px: u32, _stroke_scale: f32) -> Vec<u8> { Vec::new() }
+}
+
 pub fn icon_coverage(_icon: &Icon, _px: u32) -> Vec<u8> { Vec::new() }
+pub fn icon_coverage_owned(_icon: &OwnedIcon, _px: u32) -> Vec<u8> { Vec::new() }
+pub fn icon_coverage_owned_scaled(_icon: &OwnedIcon, _px: u32, _stroke_scale: f32) -> Vec<u8> { Vec::new() }
 pub fn icon_coverage_source(_icon: &IconSource, _px: u32) -> Vec<u8> { Vec::new() }
 pub fn icon_coverage_scaled(_icon: &Icon, _px: u32, _stroke_scale: f32) -> Vec<u8> { Vec::new() }
 pub fn icon_coverage_placed(_icon: &Icon, _px: u32, _origin: [f32; 2]) -> Vec<u8> { Vec::new() }

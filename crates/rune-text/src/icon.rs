@@ -35,13 +35,6 @@ use rune_svg::{Cap, Fill, Join, Point, Transform};
 
 use super::{Atlas, Rasterized};
 
-pub(crate) fn install_owned_coverage_hook() {
-    rune_text_types::icon::register_owned_coverage_hook(|icon, px, stroke_scale| {
-        let scale = stroke_scale.map_or(1.0, |s| stroke_scale::quantize(s).1);
-        icon_coverage_data(dynamic::IconData::from_owned(icon), px, scale)
-    });
-}
-
 fn attr<'a>(el: &'a str, name: &str) -> Option<&'a str> {
     let bytes = el.as_bytes();
     let mut i = usize::from(bytes.first() == Some(&b'<'));
@@ -212,15 +205,45 @@ const MAX_ICON_PX: u32 = 8192;
 
 /// `icon`'s coverage at `px` × `px` device pixels, row-major, as the glyph atlas stores it.
 pub fn icon_coverage(icon: &Icon, px: u32) -> Vec<u8> {
-    crate::install_text_type_hooks();
     icon_coverage_at(dynamic::IconData::from_icon(icon), px, px as f32, Point::new(0.0, 0.0), 1.0)
 }
 
 /// `icon`'s coverage at `px` × `px` device pixels for either a static or dynamic [`IconSource`].
 pub fn icon_coverage_source(icon: &IconSource, px: u32) -> Vec<u8> {
-    crate::install_text_type_hooks();
     let (data, _) = icon.resolved();
     icon_coverage_at(data, px, px as f32, Point::new(0.0, 0.0), 1.0)
+}
+
+/// Monochrome coverage at `px` × `px` device pixels for a runtime-owned [`OwnedIcon`],
+/// matching [`icon_coverage`].
+pub fn icon_coverage_owned(icon: &OwnedIcon, px: u32) -> Vec<u8> {
+    icon_coverage_data(dynamic::IconData::from_owned(icon), px, 1.0)
+}
+
+/// [`icon_coverage_owned`] with every stroked element's `stroke-width` multiplied by
+/// `stroke_scale` (sanitized and quantized identically to `El::icon_stroke_scale`).
+pub fn icon_coverage_owned_scaled(icon: &OwnedIcon, px: u32, stroke_scale: f32) -> Vec<u8> {
+    let (_, scale) = stroke_scale::quantize(stroke_scale);
+    icon_coverage_data(dynamic::IconData::from_owned(icon), px, scale)
+}
+
+/// Extension methods for rasterizing monochrome coverage directly from an [`OwnedIcon`].
+pub trait OwnedIconCoverage {
+    /// Monochrome coverage at `px` × `px` device pixels, matching [`icon_coverage`].
+    fn coverage(&self, px: u32) -> Vec<u8>;
+    /// Monochrome coverage at `px` × `px` device pixels with `stroke_scale`, matching
+    /// [`icon_coverage_scaled`].
+    fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8>;
+}
+
+impl OwnedIconCoverage for OwnedIcon {
+    fn coverage(&self, px: u32) -> Vec<u8> {
+        icon_coverage_owned(self, px)
+    }
+
+    fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8> {
+        icon_coverage_owned_scaled(self, px, stroke_scale)
+    }
 }
 
 pub(crate) fn icon_coverage_data(icon: dynamic::IconData<'_>, px: u32, stroke_scale: f32) -> Vec<u8> {
@@ -230,7 +253,6 @@ pub(crate) fn icon_coverage_data(icon: dynamic::IconData<'_>, px: u32, stroke_sc
 /// [`icon_coverage`] with every stroked element's `stroke-width` multiplied by `stroke_scale`
 /// (sanitized and quantized identically to `El::icon_stroke_scale`).
 pub fn icon_coverage_scaled(icon: &Icon, px: u32, stroke_scale: f32) -> Vec<u8> {
-    crate::install_text_type_hooks();
     let (_, scale) = stroke_scale::quantize(stroke_scale);
     icon_coverage_at(dynamic::IconData::from_icon(icon), px, px as f32, Point::new(0.0, 0.0), scale)
 }
@@ -240,7 +262,6 @@ pub fn icon_coverage_scaled(icon: &Icon, px: u32, stroke_scale: f32) -> Vec<u8> 
 /// that compare with Chromium's pixels; Rune draws every icon at 0.
 #[doc(hidden)]
 pub fn icon_coverage_placed(icon: &Icon, px: u32, origin: [f32; 2]) -> Vec<u8> {
-    crate::install_text_type_hooks();
     icon_coverage_at(dynamic::IconData::from_icon(icon), px, px as f32, Point::new(origin[0], origin[1]), 1.0)
 }
 

@@ -28,23 +28,8 @@ mod web_platform {
     }
 }
 
-pub(crate) fn install_smoothing_hooks() {
-    #[cfg(target_os = "macos")]
-    rune_text_types::raster::register_user_smoothing_hook(super::macos::smoothing_allowed_by_user);
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-    rune_text_types::raster::register_classic_smoothing_hook(|| {
-        web_platform::browser_platform().map_or(FontSmoothing::Off, |p| browser_default(&p.0, p.1))
-    });
-}
-
-/// What a browser's page text draws like, from its `navigator` platform and touch points:
-/// Safari, Chrome and Firefox on a Mac draw with font smoothing unless a page turns it off.
-/// iPhones and iPads never smooth, and an iPad reports itself as a Mac with a touch screen.
-#[cfg(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test))]
-pub(crate) fn browser_default(platform: &str, touch_points: u32) -> FontSmoothing {
-    let mac = platform.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("mac"));
-    if mac && touch_points <= 1 { FontSmoothing::On } else { FontSmoothing::Off }
-}
+#[cfg(test)]
+pub(crate) use rune_text_types::raster::browser_default;
 
 /// Glyph x phases are in sixtieths of a device pixel ([`PHASES`]), which hold every step
 /// CoreGraphics quantises to (fifths to wholes).
