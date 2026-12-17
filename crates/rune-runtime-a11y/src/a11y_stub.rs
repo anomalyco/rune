@@ -19,15 +19,7 @@ pub use rune_runtime::a11y::{
     TreeId, TreeInfo, TreeUpdate, UpdateKind,
 };
 
-/// No-op accessibility link when `a11y-tree` is disabled.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AccessibilityLink;
-
-impl AccessibilityLink {
-    #[inline(always)] pub fn new() -> Self { Self }
-    #[inline(always)] pub fn activate(&self) {}
-    #[inline(always)] pub fn service<S: 'static>(&mut self, _rt: &mut crate::runtime::Runtime<S>, _name: &str) -> Option<TreeUpdate> { None }
-}
+pub use rune_runtime::runtime::semantic::AccessibilityLink;
 
 #[doc(hidden)]
 pub use crate::runtime::semantic::host_bridge::env_a11y_disabled;
@@ -42,9 +34,8 @@ pub use crate::runtime::semantic::host_bridge::env_a11y_disabled;
     #[doc(hidden)] pub use crate::runtime::semantic::hooks::covered::*;
 }
 
-#[doc(hidden)] pub mod throttle {
-    #[doc(hidden)] pub use crate::runtime::semantic::host_bridge::MOTION_MAX_DEFER;
-}
+#[doc(hidden)]
+pub use rune_runtime::runtime::semantic::throttle;
 
 #[doc(hidden)] pub mod key_index {
     #[doc(hidden)] pub struct Relations<'a>(std::marker::PhantomData<&'a ()>);

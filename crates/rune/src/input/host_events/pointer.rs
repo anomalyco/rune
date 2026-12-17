@@ -1,5 +1,5 @@
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) use crate::runtime::web_runtime::WebActivate;
+pub(crate) use rune_runtime::runtime::web::hooks::WebActivate;
 use crate::runtime::{AppDriver, RuntimeCore};
 
 /// Host-neutral mouse button input at view point `(x, y)`.

@@ -6,9 +6,9 @@
 //! `SelectTextAct`, `DelegateAct`, `A11yAct`, `Changes`, `A11yModalMask`, `A11yWalkStats`,
 //! `Line`, `A11yAuditRule`, `A11yIssue`, `A11yAuditOptions`, and `covered` live here and are
 //! re-exported by `crate::a11y` and `crate::runtime::semantic` with zero public API drift.
-//! `AccessibilityLink` wraps `Arc<Shared>` and stateful tree-sync/throttle orchestration, so it
-//! stays in `crate::a11y` (re-exported here) until the `Inbox`/`Shared`/`TreeCommitTarget` bridge
-//! splits out alongside `rune-runtime-a11y`.
+//! `AccessibilityLink` lives in `super::link` (alongside `super::host_bridge` and
+//! `super::throttle`) and dispatches tree builds, action resolution, pacing classification, and
+//! `RUNE_A11Y_LOG` checks into `rune-runtime-a11y` through `A11Y_HOOK`.
 //!
 //! Until `rune-runtime-a11y` is extracted into its own crate, the first call into [`a11y`]
 //! invokes a registered `A11Y_HOOK_BOOTSTRAP` callback if present, and otherwise installs the
@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 
 use rune_motion::NodeId;
 
-use super::{SemanticHost, SemanticView};
+use super::{SemanticHost, SemanticView, TreeCommitTarget};
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use crate::a11y::tree::Walk;
 #[doc(hidden)] pub use crate::a11y::{
@@ -502,12 +502,34 @@ impl A11yAuditOptions {
     }
 }
 
-/// Dispatch table routing core runtime accessibility calls to `crate::a11y` (and, after
-/// extraction, `rune-runtime-a11y`).
+/// Whether strictly bounds/transform-only element updates are emitted or deferred for a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum BoundsMode {
+    /// Emit all changed bounds synchronously while keeping `scrolled_only` / `focus_only` fast paths.
+    Emit,
+    /// Suppress strictly bounds/transform-only updates while non-streaming motion is active.
+    DeferInMotion,
+    /// Force-flush bounds on the `MOTION_MAX_DEFER` deadline, bypassing geometry-skipping shortcuts.
+    ForceFlush,
+}
+
+/// Host-turn flags passed from `AccessibilityLink` to desktop accessibility sync pacing.
+#[cfg(any(feature = "a11y-tree", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct PacedTurn {
+    #[doc(hidden)] pub live_visible: bool,
+    #[doc(hidden)] pub dragging: bool,
+    #[doc(hidden)] pub scroll_active: bool,
+    #[doc(hidden)] pub window_motion_moving: bool,
+}
+
+/// Dispatch table routing core runtime accessibility calls to `rune-runtime-a11y`.
 #[derive(Clone, Copy)]
 #[allow(clippy::type_complexity)]
 #[doc(hidden)] pub struct A11yHooks {
-    #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub activate: fn(&mut SemanticHost<'_>, &str),
+    #[doc(hidden)] pub activate: fn(&mut SemanticHost<'_>, &str),
     #[doc(hidden)] pub activation_build_pending: fn(SemanticView<'_>) -> bool,
     #[doc(hidden)] pub clear_activation_build: fn(&mut SemanticHost<'_>),
     #[doc(hidden)] pub deactivate: fn(&mut SemanticHost<'_>),
@@ -516,6 +538,10 @@ impl A11yAuditOptions {
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub streaming_active: fn(SemanticView<'_>) -> bool,
     #[doc(hidden)] pub urgent: fn(SemanticView<'_>) -> bool,
     #[doc(hidden)] pub changes: fn(SemanticView<'_>) -> Changes,
+    #[doc(hidden)] pub update_with_revision: fn(&mut SemanticHost<'_>, BoundsMode) -> Option<(TreeUpdate, SemanticRevision)>,
+    #[doc(hidden)] pub sync_in_place: fn(&mut SemanticHost<'_>, BoundsMode, &mut dyn TreeCommitTarget, &mut dyn FnMut(SemanticRevision)) -> Option<SemanticRevision>,
+    #[cfg(any(feature = "a11y-tree", test))] #[doc(hidden)] pub paced_bounds_mode: fn(SemanticView<'_>, &mut super::throttle::State, crate::time::Instant, std::time::Duration, PacedTurn) -> Option<BoundsMode>,
+    #[doc(hidden)] pub log_enabled: fn() -> bool,
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub current_revision: fn(SemanticView<'_>) -> SemanticRevision,
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub update: fn(&mut SemanticHost<'_>) -> Option<TreeUpdate>,
     #[doc(hidden)] pub accessibility_tree: fn(SemanticView<'_>) -> TreeUpdate,
@@ -523,7 +549,8 @@ impl A11yAuditOptions {
     #[doc(hidden)] pub audit: fn(SemanticView<'_>, &A11yAuditOptions) -> Vec<A11yIssue>,
     #[doc(hidden)] pub audit_redacted: fn(SemanticView<'_>, &A11yAuditOptions, bool) -> Vec<A11yIssue>,
     #[doc(hidden)] pub action: fn(&mut SemanticHost<'_>, &ActionRequest) -> bool,
-    #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub action_fenced: fn(&mut SemanticHost<'_>, &ActionRequest, SemanticActionFence) -> Result<(), SemanticActionRejection>,
+    #[doc(hidden)] pub action_fenced: fn(&mut SemanticHost<'_>, &ActionRequest, SemanticActionFence) -> Result<(), SemanticActionRejection>,
+    #[doc(hidden)] pub set_scroll_offset_fenced: fn(&mut SemanticHost<'_>, TreeId, A11yNodeId, Option<f64>, Option<f64>, SemanticActionFence) -> Result<(), SemanticActionRejection>,
     #[doc(hidden)] pub verify_queued_fence: fn(SemanticView<'_>, QueuedActionFence) -> bool,
     #[doc(hidden)] pub action_ancestor: fn(SemanticView<'_>, usize) -> Option<usize>,
     #[doc(hidden)] pub queue_delegate: fn(&mut SemanticHost<'_>, usize, Action) -> bool,
@@ -571,6 +598,14 @@ fn noop_with_accessible_name_lookup(_: SemanticView<'_>, f: &mut dyn FnMut(&dyn 
     let lookup = |_: usize| None;
     f(&lookup);
 }
+fn noop_sync_in_place(
+    _: &mut SemanticHost<'_>,
+    _: BoundsMode,
+    _: &mut dyn TreeCommitTarget,
+    _: &mut dyn FnMut(SemanticRevision),
+) -> Option<SemanticRevision> {
+    None
+}
 fn noop_covered_step(state: &mut covered::State, _: covered::Event) -> Effects<covered::Effect> {
     *state = covered::State::Idle;
     Effects::none()
@@ -578,7 +613,7 @@ fn noop_covered_step(state: &mut covered::State, _: covered::Event) -> Effects<c
 
 #[doc(hidden)]
 pub const DEFAULT_A11Y: A11yHooks = A11yHooks {
-    #[cfg(any(test, feature = "test-helpers"))] activate: |_, _| {},
+    activate: |_, _| {},
     activation_build_pending: |_| false,
     clear_activation_build: |_| {},
     deactivate: |_| {},
@@ -587,6 +622,10 @@ pub const DEFAULT_A11Y: A11yHooks = A11yHooks {
     #[cfg(any(test, feature = "test-helpers"))] streaming_active: |_| false,
     urgent: |_| false,
     changes: |_| Changes::default(),
+    update_with_revision: |_, _| None,
+    sync_in_place: noop_sync_in_place,
+    #[cfg(any(feature = "a11y-tree", test))] paced_bounds_mode: |_, _, _, _, _| None,
+    log_enabled: || false,
     #[cfg(any(test, feature = "test-helpers"))] current_revision: |_| SemanticRevision::NONE,
     #[cfg(any(test, feature = "test-helpers"))] update: |_| None,
     accessibility_tree: noop_accessibility_tree,
@@ -594,7 +633,8 @@ pub const DEFAULT_A11Y: A11yHooks = A11yHooks {
     audit: |_, _| Vec::new(),
     audit_redacted: |_, _, _| Vec::new(),
     action: |_, _| false,
-    #[cfg(any(test, feature = "test-helpers"))] action_fenced: |_, _, _| Err(SemanticActionRejection::InactiveTree),
+    action_fenced: |_, _, _| Err(SemanticActionRejection::InactiveTree),
+    set_scroll_offset_fenced: |_, _, _, _, _, _| Err(SemanticActionRejection::InactiveTree),
     verify_queued_fence: |_, _| false,
     action_ancestor: |_, _| None,
     queue_delegate: |_, _, _| false,

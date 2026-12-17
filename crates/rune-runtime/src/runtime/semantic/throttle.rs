@@ -13,6 +13,7 @@
 //! modal/`a11y_modal` toggle, live-region update, focused input edit, caret-browse selection,
 //! `Tx::announce`) always flush immediately (0 ms), while geometry-only drag/hover input commits
 //! stay deferred during active motion.
+#![forbid(unsafe_code)]
 #![cfg_attr(not(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))), allow(dead_code))]
 
 use std::time::Duration;
