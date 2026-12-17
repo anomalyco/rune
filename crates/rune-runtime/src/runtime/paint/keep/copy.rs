@@ -447,7 +447,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         if (self.paint.keep.or_init().prev_shift[o].flags & shift::HAS_UNBOXED_SHAPE) != 0
             && self.paint.has_open_retained_capture()
         {
-            self.paint.fast.retained_unshiftable_shape = true;
+            self.paint.fast.or_insert().retained_unshiftable_shape = true;
         }
         let copied_end = match plan {
             None => {
@@ -496,7 +496,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         if tree_order || !k.last_same_topo || o != i || r.capture_slot() != 0 || layer != 0 || vp_changed || inh == 0
             || (r.range_mask & (RANGE_HELP | RANGE_DROP)) != 0 || (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0
             || k.has_lifted || !k.prev_dot_cycles.is_empty() || k.cycles.has_open_cycle()
-            || !self.motion.flying.is_empty() || self.paint.paint_rank.is_some() || self.paint.fast.snapshot.is_some()
+            || !self.motion.flying.is_empty() || self.paint.paint_rank.is_some() || self.paint.fast.get().is_some_and(|fast| fast.snapshot.is_some())
             || self.paint.has_open_retained_capture() || self.tree.has_sticky || self.tree.has_retained_layer
             || !self.paint.row_dy.is_empty() || !self.paint.row_dy_exact.is_empty() || !self.paint.row_phase_pt.is_empty()
         {

@@ -41,7 +41,7 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
         || k.cycles.has_open_cycle()
         || !rt.motion.flying.is_empty()
         || rt.paint.paint_rank.is_some()
-        || rt.paint.fast.snapshot.is_some()
+        || rt.paint.fast.get().is_some_and(|fast| fast.snapshot.is_some())
         || rt.paint.has_open_retained_capture()
         || rt.tree.has_sticky
         || rt.tree.has_retained_layer

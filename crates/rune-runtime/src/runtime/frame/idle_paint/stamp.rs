@@ -346,7 +346,7 @@ impl RuntimeCore {
         if applied_shape_splice {
             prev.active_shape_hash = self.active_shape_hash(true);
         }
-        self.paint.fast.idle_stamp = Some(prev);
+        self.paint.fast_or_insert().idle_stamp = Some(prev);
     }
 }
 

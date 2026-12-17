@@ -148,8 +148,8 @@ fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_wi
         assert!(!rt.frame(1.0 / 60.0));
         assert_eq!(rt.core().tree.build_gen, build0, "phase={phase}: active splice must skip build()");
         assert_eq!(rt.core().paint_count(), paints_before + 1, "phase={phase}: splice must advance paint_count");
-        assert_eq!(rt.core().paint.fast.active_shape_splices, u64::from(phase));
-        assert_eq!(rt.core().paint.fast.idle_build_skips, 0);
+        assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, u64::from(phase));
+        assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, 0);
         assert_eq!(rt.core().cache_counts().paint_hits + rt.core().cache_counts().paint_misses, total_nodes);
         assert_eq!(rt.core().cache_counts().paint_misses, 2);
         assert!(!presented.as_ref().unwrap().unchanged(&rt, &cfg, false, None));
@@ -165,12 +165,12 @@ fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_wi
         assert!(!r.frame(1.0 / 60.0));
     });
     assert_eq!(rt.core().tree.build_gen, build0, "Hold active splice must skip build()");
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 4);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 4);
     assert!(!rt.core().has_dirty_active_shape());
     assert!(rt.core().has_dirty_passive_shape(), "passive shape must remain held");
     assert_bit_identical(&rt, &make_fresh(next_ls.clone(), 3, 0), "Hold active splice keeps passive held");
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(rt.core().paint.fast.last_repaint_spliced);
+    assert!(rt.core().paint.fast.or_init().last_repaint_spliced);
     assert_bit_identical(&rt, &make_fresh(next_ls.clone(), 3, 1), "after quiet promotion of held passive shape");
 
     // 3. In Live mode with a dirty passive shape alongside an active update, fail closed to full build().
@@ -180,7 +180,7 @@ fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_wi
     let build_before_live_passive = rt.core().tree.build_gen;
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(rt.core().tree.build_gen, build_before_live_passive + 1, "Live mode dirty passive must fail closed");
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 4);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 4);
     assert_bit_identical(&rt, &make_fresh(next_ls5, 3, 2), "Live fallback with dirty passive");
 
     // 4. Variable-length active update (4 -> 6 bars) fails closed BEFORE mutating anything.
@@ -189,7 +189,7 @@ fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_wi
     let build_before_varlen = rt.core().tree.build_gen;
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(rt.core().tree.build_gen, build_before_varlen + 1, "length delta must fail closed");
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 4);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 4);
     assert_bit_identical(&rt, &make_fresh(grown_ls, 3, 2), "variable-length fallback");
 
     // 5. Subsequent PaintKeep strict_check verifies zero bookkeeping drift after splices.
@@ -315,7 +315,7 @@ fn guard1_concurrent_rev_bump_and_shape_replacement_triggers_race_rewake_with_ze
     assert!(!rt.frame(1.0 / 60.0));
     assert!(raced.load(Ordering::Acquire), "mid-splice race hook must have fired");
     assert_eq!(rt.core().tree.build_gen, build0, "raced pass still spliced rev 1 cleanly");
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
     assert_bit_identical(&rt, &make_fresh(1, 1), "raced pass emitted exact rev 1");
     assert!(rt.core().has_dirty_active_shape(), "rev 2 must NEVER be consumed without painting");
     assert!(rt.core().live_pending(), "post-publish race re-wake must arm live_pending");
@@ -329,7 +329,7 @@ fn guard1_concurrent_rev_bump_and_shape_replacement_triggers_race_rewake_with_ze
     // Next frame splices rev 2 and settles to rest.
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(rt.core().tree.build_gen, build0);
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 2);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 2);
     assert!(!rt.core().has_dirty_active_shape());
     assert!(rt.core().rests());
     assert_bit_identical(&rt, &make_fresh(2, 2), "follow-up frame painted exact rev 2");
@@ -413,21 +413,21 @@ fn guard1_simultaneous_pixels_size_opacity_text_ime_and_pointer_fail_closed_to_f
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some());
 
     // Baseline: shape-only update splices cleanly without full build().
     let b0 = rt.core().tree.build_gen;
     assert!(ls.set(fixed_bars(1, 3, 160.0, 24.0, BAR_A, Shape::new())));
     assert!(!rt.frame(0.016));
     assert_eq!(rt.core().tree.build_gen, b0, "baseline active shape must splice");
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
 
     // 1. Simultaneous Pixels update -> fails closed to full build().
     assert!(ls.set(fixed_bars(2, 3, 160.0, 24.0, BAR_A, Shape::new())));
     px.set(8, 8, [0, 255, 0, 255].repeat(64));
     assert!(!rt.frame(0.016));
     assert_eq!(rt.core().tree.build_gen, b0 + 1, "simultaneous Pixels must fail closed");
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
     assert!(rt.core().images.all_shown_current());
 
     // 2. Simultaneous Live<f32> opacity update -> fails closed to full build().
@@ -436,7 +436,7 @@ fn guard1_simultaneous_pixels_size_opacity_text_ime_and_pointer_fail_closed_to_f
     assert!(op.set(0.4));
     assert!(!rt.frame(0.016));
     assert_eq!(rt.core().tree.build_gen, b1 + 1, "simultaneous Live opacity must fail closed");
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
 
     // 3. Simultaneous Live<f32> size update -> fails closed to full build().
     let b2 = rt.core().tree.build_gen;
@@ -444,7 +444,7 @@ fn guard1_simultaneous_pixels_size_opacity_text_ime_and_pointer_fail_closed_to_f
     assert!(lw.set(64.0));
     assert!(!rt.frame(0.016));
     assert_eq!(rt.core().tree.build_gen, b2 + 1, "simultaneous Live width must fail closed");
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
 
     // 4. Simultaneous LiveText update -> fails closed to full build().
     let b3 = rt.core().tree.build_gen;
@@ -452,7 +452,7 @@ fn guard1_simultaneous_pixels_size_opacity_text_ime_and_pointer_fail_closed_to_f
     assert!(lt.set("updated"));
     assert!(!rt.frame(0.016));
     assert_eq!(rt.core().tree.build_gen, b3 + 1, "simultaneous LiveText must fail closed");
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
 
     // 5. Simultaneous IME Preedit -> fails closed to full build().
     let b4 = rt.core().tree.build_gen;
@@ -460,7 +460,7 @@ fn guard1_simultaneous_pixels_size_opacity_text_ime_and_pointer_fail_closed_to_f
     rt.ime(Ime::Preedit("ni".to_string(), Some((0, 2)), Vec::new()));
     rt.frame(0.016);
     assert!(rt.core().tree.build_gen > b4, "simultaneous IME must fail closed");
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
     rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
     rt.frame(0.016);
 
@@ -470,7 +470,7 @@ fn guard1_simultaneous_pixels_size_opacity_text_ime_and_pointer_fail_closed_to_f
     rt.pointer_move(40.0, 20.0);
     rt.frame(0.016);
     assert!(rt.core().tree.build_gen > b5, "simultaneous pointer move must fail closed");
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
 }
 
 #[test]
@@ -535,7 +535,7 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         let vis_p = fixed_bars(phase, 3, 120.0, 24.0, BAR_A, Shape::new());
         let off_p = fixed_bars(phase, 2, 120.0, 20.0, BAR_B, Shape::new());
         let before = rt.core().tree.build_gen;
-        let splices_before = rt.core().paint.fast.active_shape_splices;
+        let splices_before = rt.core().paint.fast.or_init().active_shape_splices;
         assert!(ls_vis.set(vis_p.clone()));
         assert!(ls_off.set(off_p.clone()));
         rt.update(|st, tx| {
@@ -545,7 +545,7 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         });
         assert!(!rt.frame(0.016));
         assert_eq!(rt.core().tree.build_gen, before + 1);
-        assert_eq!(rt.core().paint.fast.active_shape_splices, splices_before);
+        assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, splices_before);
         let mut fresh = Runtime::new(
             TreeSt { ls_vis: LiveShape::new(vis_p), ls_off: LiveShape::new(off_p), swapped, show_extra },
             tree_view,
@@ -590,7 +590,7 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         let next = fixed_bars(1, 3, 120.0, 24.0, BAR_A, Shape::new());
         assert!(ls.set(next.clone()));
         hrt.frame(0.016);
-        assert_eq!(hrt.core().paint.fast.active_shape_splices, 0, "hazard must fail closed");
+        assert_eq!(hrt.core().paint.fast.or_init().active_shape_splices, 0, "hazard must fail closed");
         assert!(hrt.core().tree.build_gen > b_before, "hazard must run full build()");
         if let Some((cid, sig0)) = cache_sig0 {
             assert_ne!(hrt.core().paint.node_caches.or_init()[&cid].signature, sig0, "El::cache must invalidate");
@@ -625,7 +625,7 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         let b_before = srt.core().tree.build_gen;
         assert!(ls.set(fixed_bars(1, 3, 120.0, 24.0, BAR_A, Shape::new())));
         srt.frame(0.016);
-        assert_eq!(srt.core().paint.fast.active_shape_splices, 0);
+        assert_eq!(srt.core().paint.fast.or_init().active_shape_splices, 0);
         assert_eq!(srt.core().tree.build_gen, b_before + 1);
     }
 
@@ -652,13 +652,13 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         assert!(ls.set(fixed_bars(1, 3, 140.0, 24.0, BAR_A, Shape::new())));
         scrt.frame(0.016);
         assert_eq!(scrt.core().tree.build_gen, b0, "resting scroll viewport splices shape-only");
-        assert_eq!(scrt.core().paint.fast.active_shape_splices, 1);
+        assert_eq!(scrt.core().paint.fast.or_init().active_shape_splices, 1);
 
         assert!(ls.set(fixed_bars(2, 3, 140.0, 24.0, BAR_A, Shape::new())));
         scrt.wheel(70.0, 25.0, -30.0);
         scrt.frame(0.016);
         assert!(scrt.core().tree.build_gen > b0, "scroll wheel must fail closed to full build()");
-        assert_eq!(scrt.core().paint.fast.active_shape_splices, 1);
+        assert_eq!(scrt.core().paint.fast.or_init().active_shape_splices, 1);
     }
 
     // E. Active text flight fails closed to full build().
@@ -694,11 +694,11 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         flrt.frame(1.0 / 120.0);
         assert!(!flrt.core().motion.flights().is_empty(), "text flight must be active");
         let b_before = flrt.core().tree.build_gen;
-        let splices_before = flrt.core().paint.fast.active_shape_splices;
+        let splices_before = flrt.core().paint.fast.or_init().active_shape_splices;
         assert!(ls.set(fixed_bars(1, 3, 160.0, 24.0, BAR_A, Shape::new())));
         flrt.frame(1.0 / 120.0);
         assert!(flrt.core().tree.build_gen > b_before, "active text flight must fail closed");
-        assert_eq!(flrt.core().paint.fast.active_shape_splices, splices_before);
+        assert_eq!(flrt.core().paint.fast.or_init().active_shape_splices, splices_before);
     }
 }
 
@@ -728,17 +728,17 @@ fn clipped_static_shader_allows_idle_skip_while_orphan_draw_fails_closed() {
     let mut rt = Runtime::new(true, dual_view, (160.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert_eq!(rt.core().element_shaders().len(), 1);
-    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some());
     let b0 = rt.core().tree.build_gen;
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().tree.build_gen, b0, "owned visible static shader must skip full build");
-    assert_eq!(rt.core().paint.fast.idle_build_skips, 1);
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, 1);
 
     // One zero-size static shader + one orphan synthetic draw (matching count 1 == 1) must fail closed.
     let mut orphan_rt = Runtime::new(false, dual_view, (160.0, 60.0), Env::new(true, 1.0));
     orphan_rt.frame(0.0);
     assert!(orphan_rt.core().element_shaders().is_empty());
-    assert!(orphan_rt.core().paint.fast.idle_stamp.is_some());
+    assert!(orphan_rt.core().paint.fast.or_init().idle_stamp.is_some());
     let tail_idx = (orphan_rt.core().instances.len() - 1) as u32;
     let fake_shader = crate::render::ElementShaderDraw::new(
         tail_idx,
@@ -754,5 +754,5 @@ fn clipped_static_shader_allows_idle_skip_while_orphan_draw_fails_closed() {
     let b1 = orphan_rt.core().tree.build_gen;
     orphan_rt.frame(1.0 / 60.0);
     assert_eq!(orphan_rt.core().tree.build_gen, b1 + 1, "orphan shader draw must fail closed");
-    assert_eq!(orphan_rt.core().paint.fast.idle_build_skips, 0);
+    assert_eq!(orphan_rt.core().paint.fast.or_init().idle_build_skips, 0);
 }

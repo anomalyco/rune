@@ -272,15 +272,22 @@ impl RuntimeCore {
 
     #[inline(never)]
     fn try_skip_idle_build_active(&mut self) -> IdleBuildSkip {
-        let headless = self.paint.fast.headless_step;
-        if self.paint.fast.has_snapshot_recorder()
-            || (!headless && self.paint.fast.headless_geom_only)
-        {
-            return IdleBuildSkip::Rebuild;
-        }
-        let Some(prev) = self.paint.fast.idle_stamp else {
+        let Some(fast) = self.paint.fast.get() else {
             return IdleBuildSkip::Rebuild;
         };
+        let headless = fast.headless_step;
+        if fast.has_snapshot_recorder() || (!headless && fast.headless_geom_only) {
+            return IdleBuildSkip::Rebuild;
+        }
+        let Some(prev) = fast.idle_stamp else {
+            return IdleBuildSkip::Rebuild;
+        };
+        let (headless_geom_only, frame_quiet, frame_pixels_candidate, frame_active_shape_candidate) = (
+            fast.headless_geom_only,
+            fast.frame_quiet,
+            fast.frame_pixels_candidate,
+            fast.frame_active_shape_candidate,
+        );
         if self.text.has_pending_smoothing_change() || self.help_changes() {
             return IdleBuildSkip::Rebuild;
         }
@@ -293,18 +300,18 @@ impl RuntimeCore {
             }
             return self.try_skip_quiet_loop_build(prev);
         }
-        let all_images_current = if self.paint.fast.headless_geom_only {
+        let all_images_current = if headless_geom_only {
             hooks::paint::headless_shown_pixels_current(self)
         } else {
             self.images.all_shown_current()
         };
         let mode = self.paint.passive_shape_mode;
-        let dirty_shape = if self.paint.fast.headless_geom_only {
+        let dirty_shape = if headless_geom_only {
             hooks::paint::has_dirty_headless_shape(self, mode != crate::el::PassiveShapeMode::Live)
         } else {
             hooks::paint::has_dirty_shape_for_mode(self)
         };
-        let idle_quiet = self.paint.fast.frame_quiet
+        let idle_quiet = frame_quiet
             && all_images_current
             && matches!(
                 mode,
@@ -313,16 +320,16 @@ impl RuntimeCore {
             && !dirty_shape;
         let pixels_in_place = !headless
             && !all_images_current
-            && self.paint.fast.frame_pixels_candidate
+            && frame_pixels_candidate
             && !dirty_shape;
         let passive_only = !headless
             && mode == crate::el::PassiveShapeMode::Live
             && dirty_shape
-            && self.paint.fast.frame_quiet
+            && frame_quiet
             && !hooks::paint::has_dirty_active_shape(self);
         let active_only = !headless
             && dirty_shape
-            && self.paint.fast.frame_active_shape_candidate
+            && frame_active_shape_candidate
             && (mode == crate::el::PassiveShapeMode::Hold
                 || (mode == crate::el::PassiveShapeMode::Live && !hooks::paint::has_dirty_passive_shape(self)));
         let shape_only = (active_only || passive_only)
@@ -365,11 +372,11 @@ impl RuntimeCore {
             );
             let mut next_stamp = cur;
             next_stamp.active_shape_hash = self.active_shape_hash(true);
-            self.paint.fast.idle_stamp = Some(next_stamp);
+            self.paint.fast.or_insert().idle_stamp = Some(next_stamp);
             self.paint.keep.or_insert().record_shape_splice();
             #[cfg(any(test, feature = "test-helpers"))]
             {
-                self.paint.fast.active_shape_splices += u64::from(active_only);
+                self.paint.fast.or_insert().active_shape_splices += u64::from(active_only);
             }
             return IdleBuildSkip::Skipped { animating: false };
         }
@@ -390,7 +397,7 @@ impl RuntimeCore {
             if let Some(after) = self.text.mask_cache_frame(false) {
                 self.schedule_wakes([after]);
             }
-            self.paint.fast.upload_prefix.hold_build_frame = None;
+            if let Some(fast) = self.paint.fast.get_mut() { fast.upload_prefix.hold_build_frame = None; }
             hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.nodes.len());
             self.motion.set_anim_sources(0);
             self.motion.record_rewind_unchanged(
@@ -402,7 +409,7 @@ impl RuntimeCore {
             self.paint.keep.or_insert().record_idle_skip();
             #[cfg(any(test, feature = "test-helpers"))]
             {
-                self.paint.fast.pixels_build_skips += 1;
+                self.paint.fast.or_insert().pixels_build_skips += 1;
             }
             return IdleBuildSkip::Skipped { animating: false };
         }
@@ -414,7 +421,7 @@ impl RuntimeCore {
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
         }
-        if !self.paint.fast.headless_geom_only {
+        if !self.paint.fast.get().is_some_and(|fast| fast.headless_geom_only) {
             let pre = (hooks::paint::paint_count(self), self.instances.len());
             hooks::paint::sync_quiet_idle_upload_prefix(self, &[], pre);
         }
@@ -427,10 +434,10 @@ impl RuntimeCore {
             &self.paint,
         );
         self.paint.keep.or_insert().record_idle_skip();
-        self.paint.fast.last_idle_quiet_skip = true;
+        self.paint.fast.or_insert().last_idle_quiet_skip = true;
         #[cfg(any(test, feature = "test-helpers"))]
         {
-            self.paint.fast.idle_build_skips += 1;
+            self.paint.fast.or_insert().idle_build_skips += 1;
         }
         IdleBuildSkip::Skipped { animating: false }
     }
@@ -438,7 +445,7 @@ impl RuntimeCore {
     /// Repaints only the trailing tooltip overlay slice via [`RuntimeCore::update_help`] when a
     /// quiet-screen tooltip fade is the sole changing visual, skipping full-tree `build()`.
     fn try_repaint_tooltip_overlay(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
-        if !self.paint.fast.frame_quiet
+        if !self.paint.fast.get().is_some_and(|fast| fast.frame_quiet)
             || !self.images.all_shown_current()
             || !matches!(
                 self.paint.passive_shape_mode,
@@ -477,7 +484,7 @@ impl RuntimeCore {
             self.schedule_wakes([after]);
         }
         self.paint.keep.or_insert().cycles.bump_paint();
-        self.paint.fast.invalidate_upload_prefix();
+        if let Some(fast) = self.paint.fast.get_mut() { fast.invalidate_upload_prefix(); }
         hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.nodes.len());
         self.motion.set_anim_sources(0);
         self.motion.record_rewind_unchanged(
@@ -488,19 +495,24 @@ impl RuntimeCore {
         );
         let next_eligible = !self.text.atlas.missed_this_frame()
             && (self.idle_paint_eligible() || self.tooltip_fade_only_eligible());
-        self.paint.fast.idle_stamp =
+        let next_stamp =
             next_eligible.then(|| self.compute_idle_paint_stamp_with_scroll_mix(Some(cur.scroll_mix)));
+        if let Some(stamp) = next_stamp {
+            self.paint.fast.or_insert().idle_stamp = Some(stamp);
+        } else if let Some(fast) = self.paint.fast.get_mut() {
+            fast.idle_stamp = None;
+        }
         self.paint.keep.or_insert().record_idle_skip();
         #[cfg(any(test, feature = "test-helpers"))]
         {
-            self.paint.fast.idle_build_skips += 1;
+            self.paint.fast.or_insert().idle_build_skips += 1;
         }
         IdleBuildSkip::Skipped { animating: false }
     }
 
     fn try_skip_quiet_loop_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
         let has_dirty_shapes = hooks::paint::has_dirty_shape_for_mode(self);
-        if !self.paint.fast.frame_quiet
+        if !self.paint.fast.get().is_some_and(|fast| fast.frame_quiet)
             || !self.images.all_shown_current()
             || !matches!(
                 self.paint.passive_shape_mode,
@@ -563,11 +575,11 @@ impl RuntimeCore {
         }
         next_stamp.caret_blink_stamp = self.compute_caret_blink_stamp();
         next_stamp.active_shape_hash = self.active_shape_hash(true);
-        self.paint.fast.idle_stamp = Some(next_stamp);
+        self.paint.fast.or_insert().idle_stamp = Some(next_stamp);
         self.paint.keep.or_insert().record_idle_skip();
         #[cfg(any(test, feature = "test-helpers"))]
         {
-            self.paint.fast.quiet_loop_patches += 1;
+            self.paint.fast.or_insert().quiet_loop_patches += 1;
         }
         IdleBuildSkip::Skipped { animating }
     }

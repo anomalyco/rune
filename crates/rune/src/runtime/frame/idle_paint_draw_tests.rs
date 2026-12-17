@@ -1,3 +1,4 @@
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -26,7 +27,7 @@ fn ordinary_draw_without_pointer_motion_reuses_paint() {
     let paint = rt.core().paint_count();
     rt.frame(0.016);
     assert_eq!(rt.core().paint_count(), paint);
-    assert_eq!(rt.core().paint.fast.idle_build_skips, 1);
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, 1);
 }
 
 #[test]
@@ -139,13 +140,13 @@ fn push_driven_native_surface_unblocks_idle_skip_active_shape_loop_step_and_uplo
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().paint_count(), paints0);
     assert_eq!(rt.core().tree.build_gen, build0);
-    assert_eq!(rt.core().paint.fast.idle_build_skips, 1);
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, 1);
 
     // 2. Active LiveShape bump hits try_splice_active_shapes without full build().
     assert!(ls.set(Shape::new().rect([0.0, 0.0, 24.0, 16.0], BAR)));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().tree.build_gen, build0);
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
 
     // 3. Tail update runs full build() and emits a certified UploadPrefixProof covering the prefix.
     let prev = rt.instances.clone();
@@ -232,7 +233,7 @@ fn pull_video_surface_stays_gated_for_idle_skip_and_loop_step() {
     let paints0 = rt.core().paint_count();
     rt.frame(1.0 / 60.0);
     assert_eq!(
-        rt.core().paint.fast.idle_build_skips,
+        rt.core().paint.fast.or_init().idle_build_skips,
         0,
         "pull-driven video surface must not skip idle build"
     );

@@ -18,11 +18,11 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 use crate::runtime::paint::pixel_snap;
 
-impl crate::runtime::paint::state::PaintState {
+impl PaintStateRetainedFallbackExt for crate::runtime::paint::state::PaintState {
     /// Returns `true` when any host/offscreen effect side-table holds entries whose instance
     /// indices are not re-based by `apply_composite_shifts` during presenter-only re-composition.
     #[inline]
-    #[doc(hidden)] pub fn has_untracked_recomposite_effects(&self) -> bool {
+    fn has_untracked_recomposite_effects(&self) -> bool {
         !self.host_dot_cycles.is_empty()
             || !self.layer_drop_shadows.is_empty()
             || !self.layer_motion_blurs.is_empty()
@@ -30,6 +30,11 @@ impl crate::runtime::paint::state::PaintState {
             || !self.backdrop_filters.is_empty()
             || !self.effect_backdrops.is_empty()
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateRetainedFallbackExt {
+    fn has_untracked_recomposite_effects(&self) -> bool;
 }
 
 impl PaintRetainedFallbackCoreExt for RuntimeCore {
@@ -166,7 +171,7 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
                     _ => {}
                 }
             }
-            let has_unshiftable_shape = self.paint.fast.retained_unshiftable_shape
+            let has_unshiftable_shape = self.paint.fast.get().is_some_and(|fast| fast.retained_unshiftable_shape)
                 || self.subtree_has_unshiftable_shape(cap.node_index);
             let n = &self.tree.nodes[cap.node_index];
             let has_own_rigid_owner = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
@@ -181,7 +186,7 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
                     cur = self.tree.nodes[p].parent();
                 }
             }
-            let parent_rigid = self.paint.fast.retained_parent_rigid;
+            let parent_rigid = self.paint.fast.get().map_or([0.0; 2], |fast| fast.retained_parent_rigid);
             let has_scroll_delta = pose.scroll_delta != rune_motion::Vec2::ZERO;
             let raw_dx_px = dx_pt * s;
             let raw_dy_px = dy_pt * s;
@@ -189,7 +194,7 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
                 || (raw_dy_px - raw_dy_px.round()).abs() >= pixel_snap::RIGID_EPS;
             let has_shift = is_frac || raw_dx_px.round() != 0.0 || raw_dy_px.round() != 0.0;
             let has_unquantized_tri = has_triangle
-                && (self.paint.fast.retained_unquantized_tri
+                && (self.paint.fast.get().is_some_and(|fast| fast.retained_unquantized_tri)
                     || self.paint.keep.or_init().subtree_shift_vis_cleared(cap.node_index)
                     || self.subtree_has_unquantized_shape_ops(cap.node_index));
             let bounds = PresentRect::new(
@@ -228,8 +233,8 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
                     raw_dy_px,
                     fade_margin,
                     approx_eff_clip_px,
-                    self.paint.fast.retained_outer_fade,
-                    self.paint.fast.retained_outer_fade_origin,
+                    self.paint.fast.get().map_or([0.0; 4], |fast| fast.retained_outer_fade),
+                    self.paint.fast.get().map_or([0.0; 4], |fast| fast.retained_outer_fade_origin),
                 );
             let needs_retry_for_rigid = is_frac
                 && !snap_off
@@ -401,8 +406,11 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
                 .truncate(cap.overlay_start.min(self.hit.overlay_hits.len()));
             self.hit.invalidate_grids();
         } else {
-            let outer_fade = self.paint.fast.retained_outer_fade;
-            let outer_fade_origin = self.paint.fast.retained_outer_fade_origin;
+            let (outer_fade, outer_fade_origin) = self
+                .paint
+                .fast
+                .get()
+                .map_or(([0.0; 4], [0.0; 4]), |fast| (fast.retained_outer_fade, fast.retained_outer_fade_origin));
             for inst in &mut self.instances[inst_start..] {
                 if !matches!(inst.kind(), Some(Kind::LayerEnd)) {
                     if dx_px != 0.0 || dy_px != 0.0 {

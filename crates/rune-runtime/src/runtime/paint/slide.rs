@@ -11,7 +11,8 @@
 //! returns `Err` so the host runs an ordinary frame.
 
 use std::ops::Range;
-use crate::runtime::paint::PaintSlotExt;
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use super::*;
 
@@ -282,7 +283,7 @@ fn shows(r: [f32; 4], clip: [f32; 4], vp: [f32; 4]) -> bool {
         && r[3] >= clip[1].max(vp[1]) - m && r[1] <= clip[3].min(vp[3]) + m
 }
 
-impl paint_state::PaintState {
+impl PaintStateSlideExt for paint_state::PaintState {
     /// Node `i`'s loop glides: its edges land where the slide puts them, not on whole pixels, as
     /// a browser's compositor moves a transformed layer, so that a loop-only step (which moves
     /// only the clip and soft edges) and an ordinary frame draw the same picture. Only for what a
@@ -293,7 +294,7 @@ impl paint_state::PaintState {
     /// of the window and of its content alike, so a pair with one essential half is drawn by
     /// ordinary frames.
     #[inline]
-    #[doc(hidden)] pub fn slide_glides(
+    fn slide_glides(
         nodes: &[Node],
         motion: &crate::runtime::tracks::MotionState,
         reduced_motion: bool,
@@ -312,7 +313,7 @@ impl paint_state::PaintState {
     /// pair `slide_fits` then refuses (in a layer, over input, out of sight) still glides, drawn
     /// by ordinary frames, so its picture doesn't change with whether a step ran.
     #[inline]
-    #[doc(hidden)] pub fn slide_pair(
+    fn slide_pair(
         nodes: &[Node],
         motion: &crate::runtime::tracks::MotionState,
         i: usize,
@@ -336,7 +337,7 @@ impl paint_state::PaintState {
 
     /// Parent index of a counter-sliding shimmer child (`i == p + 1` inside a `slide_pair` window).
     #[inline]
-    #[doc(hidden)] pub fn slide_counter_parent(
+    fn slide_counter_parent(
         nodes: &[Node],
         motion: &crate::runtime::tracks::MotionState,
         i: usize,
@@ -346,7 +347,7 @@ impl paint_state::PaintState {
     }
 
     /// Paint reached node `i`: a window whose subtree it has passed is complete.
-    #[doc(hidden)] pub fn slide_node_opens(&mut self, i: usize, instances_len: usize, scale: f32) {
+    fn slide_node_opens(&mut self, i: usize, instances_len: usize, scale: f32) {
         let c = &mut self.keep.or_insert().cycles;
         c.opened = (i, instances_len);
         // A subtree paints in one run, in tree order or the layers' (`update_layer_paint_order`),
@@ -363,7 +364,7 @@ impl paint_state::PaintState {
     /// step of the anchor's pose (its laid-out place held), else anchored here. Any other node
     /// keeps `r`.
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn slide_anchor(
+    fn slide_anchor(
         &mut self,
         nodes: &[Node],
         motion: &crate::runtime::tracks::MotionState,
@@ -394,7 +395,7 @@ impl paint_state::PaintState {
     /// from `rect` (points) at `k` points of rect per point of offset and ancestors' scale `sc`:
     /// recorded if it is a sliding window a loop-only step can move.
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn note_slide(
+    fn note_slide(
         &mut self,
         nodes: &[Node],
         motion: &crate::runtime::tracks::MotionState,
@@ -538,7 +539,7 @@ impl paint_state::PaintState {
     }
 
     /// The open window's subtree is painted: its instances, and what each node under it showed.
-    #[doc(hidden)] pub fn close_slide(&mut self, len: usize, s: f32) {
+    fn close_slide(&mut self, len: usize, s: f32) {
         let Some(k) = self.keep.or_insert().cycles.open.take() else { return };
         let (drawn, seen) = (&self.drawn, &self.seen);
         let c = &mut self.keep.or_insert().cycles;
@@ -586,7 +587,7 @@ impl paint_state::PaintState {
     /// Computes each recorded slide's pose at animation time `t` into `CyclePaint::slide_poses`,
     /// reusing its buffer with zero allocations in steady state.
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn slide_poses(
+    fn slide_poses(
         &mut self,
         nodes: &[Node],
         motion: &crate::runtime::tracks::MotionState,
@@ -669,7 +670,7 @@ impl paint_state::PaintState {
     }
 
     /// Writes each slide's computed pose into `predicted` for `RUNE_LOOP_CHECK=1`.
-    #[doc(hidden)] pub fn predict_slides(&self, predicted: &mut [Instance]) {
+    fn predict_slides(&self, predicted: &mut [Instance]) {
         let c = &self.keep.or_init().cycles;
         for (sl, &pose) in c.slides.iter().zip(&c.slide_poses) {
             match (pose, &sl.kind) {
@@ -694,7 +695,7 @@ impl paint_state::PaintState {
 
     /// Applies each slide's computed pose into `instances`, keeps `paint.drawn` current for
     /// `Rewind` and hit/inspection tools, and appends patched indices.
-    #[doc(hidden)] pub fn apply_slides(
+    fn apply_slides(
         &mut self,
         nodes: &[Node],
         scene: &Scene,
@@ -783,4 +784,21 @@ impl paint_state::PaintState {
             self.bump_drawn_gen();
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateSlideExt {
+    fn slide_glides(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
+    fn slide_pair(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, i: usize) -> bool;
+    fn slide_counter_parent(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, i: usize) -> Option<usize>;
+    fn slide_node_opens(&mut self, i: usize, instances_len: usize, scale: f32);
+    fn slide_anchor(&mut self, nodes: &[Node], motion: &crate::runtime::tracks::MotionState, scene: &Scene, s: f32, reduced_motion: bool, i: usize, rect: [f32; 4], exact: [f32; 4], r: [f32; 4], k: f32) -> [f32; 4];
+    fn note_slide(&mut self, nodes: &[Node], motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, viewport: (f32, f32), reduced_motion: bool, root_inh: Inh, i: usize, outer: [[f32; 4]; 3], rect: [f32; 4], r: [f32; 4], scales: (f32, f32));
+    fn slide_fits(&self, nodes: &[Node], motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, root_inh: Inh, i: usize, r: [f32; 4], clip: [f32; 4], vp: [f32; 4]) -> Result<(usize, usize, [f32; 4]), &'static str>;
+    fn close_slide(&mut self, len: usize, s: f32);
+    fn counter_pose(sl: &Slide, shown: &[([f32; 4], bool)], glyphs: &[([f32; 4], bool)], glyph_outer: &[bool], ow: [f32; 2]) -> Option<([f32; 4], [u32; 4])>;
+    fn slide_poses(&mut self, nodes: &[Node], motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances: &[Instance], now_t: f64, reduced_motion: bool, rewind_active: bool, t: f64) -> Result<(), &'static str>;
+    fn slide_checked(&mut self, k: usize, instances: &[Instance]) -> bool;
+    fn predict_slides(&self, predicted: &mut [Instance]);
+    fn apply_slides(&mut self, nodes: &[Node], scene: &Scene, instances: &mut [Instance], patched: &mut Vec<u32>, scene_offset_current: bool);
 }

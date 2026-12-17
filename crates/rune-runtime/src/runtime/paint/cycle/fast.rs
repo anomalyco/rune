@@ -249,9 +249,9 @@ impl OpacityTrackSlot {
     }
 }
 
-impl paint_state::PaintState {
+impl PaintStateCycleFastExt for paint_state::PaintState {
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn finish_track_layer(
+    fn finish_track_layer(
         &mut self,
         nodes: &[Node],
         instances: &[Instance],
@@ -334,6 +334,11 @@ impl paint_state::PaintState {
             kind, descendants, invalidated_keep: false, has_rewind_target, rewind_exact,
         });
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateCycleFastExt {
+    fn finish_track_layer(&mut self, nodes: &[Node], instances: &[Instance], surfaces_len: usize, start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>);
 }
 
 impl PaintCycleFastCoreExt for RuntimeCore {

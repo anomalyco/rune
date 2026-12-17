@@ -63,15 +63,19 @@ impl RuntimeCore {
         if !self.images.set_animated_images_paused(paused) {
             return;
         }
-        self.paint.fast.invalidate_idle();
+        if let Some(fast) = self.paint.fast.get_mut() {
+            fast.invalidate_idle();
+        }
         if let Some(keep) = self.paint.keep.get_mut() {
             keep.off_once = true;
         }
         if paused {
-            self.paint.fast.image_resume_pending = false;
+            if let Some(fast) = self.paint.fast.get_mut() {
+                fast.image_resume_pending = false;
+            }
             self.motion.clear_image_wake();
         } else {
-            self.paint.fast.image_resume_pending = true;
+            self.paint.fast.or_insert().image_resume_pending = true;
         }
     }
 

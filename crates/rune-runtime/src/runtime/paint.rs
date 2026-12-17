@@ -39,10 +39,11 @@ pub use build::snapshot::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, 
 #[doc(hidden)] pub mod tracks;
 #[doc(hidden)] pub mod web_image;
 
-/// Crate-local extension traits holding [`RuntimeCore`] paint methods so `runtime/paint/**`,
-/// `runtime/paint_probe.rs`, and `runtime/text_fill.rs` contain zero inherent `impl RuntimeCore`
-/// blocks ahead of extracting `crates/rune-runtime-paint` (outside `blend.rs`, `exit_mask.rs`,
-/// and `mod core_fwd` below).
+/// Crate-local extension traits holding [`RuntimeCore`] and [`state::PaintState`] paint methods
+/// so `runtime/paint/**`, `runtime/paint_probe.rs`, and `runtime/text_fill.rs` contain zero
+/// inherent `impl RuntimeCore` or `impl PaintState` blocks ahead of extracting
+/// `crates/rune-runtime-paint` (outside `state/**`, `blend.rs`, `exit_mask.rs`, and
+/// `mod core_fwd` below).
 #[allow(unused_imports)]
 pub(crate) mod paint_ext {
     pub(crate) use crate::runtime::paint::border::PaintBorderCoreExt;
@@ -178,6 +179,39 @@ pub(crate) mod paint_ext {
     pub(crate) use crate::runtime::paint::retained::wheel_pose::PaintRetainedWheelPoseCoreExt;
     pub(crate) use crate::runtime::text_fill::PaintTextFillCoreExt;
     pub(crate) use crate::runtime::paint::web_image::PaintWebImageCoreExt;
+    pub(crate) use crate::runtime::paint::build::layers::PaintStateBuildLayersExt;
+    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    pub(crate) use crate::runtime::paint::build::snapshot::PaintStateBuildSnapshotExt;
+    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    pub(crate) use crate::runtime::paint::build::snapshot::layers::PaintStateBuildSnapshotLayersExt;
+    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    pub(crate) use crate::runtime::paint::build::snapshot::stub::PaintStateBuildSnapshotStubExt;
+    pub(crate) use crate::runtime::paint::cache_layer::close::PaintStateCacheLayerCloseExt;
+    pub(crate) use crate::runtime::paint::caches::PaintStateCachesExt;
+    pub(crate) use crate::runtime::paint::content::shape_patch::PaintStateShapePatchExt;
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    pub(crate) use crate::runtime::paint::keep::cycle::fast::PaintStateCycleFastExt;
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    pub(crate) use crate::runtime::paint::keep::cycle::layers::PaintStateCycleLayersExt;
+    pub(crate) use crate::runtime::paint::grid::PaintStateGridExt;
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    pub(crate) use crate::runtime::paint::keep::scan::PaintStateKeepScanExt;
+    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    pub(crate) use crate::runtime::paint::keep::runtime::PaintStateKeepStubRuntimeExt;
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+    pub(crate) use crate::runtime::paint_probe::PaintStateProbeExt;
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    pub(crate) use crate::runtime::paint::keep::reclip::rest::PaintStateReclipRestExt;
+    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    pub(crate) use crate::runtime::paint::keep_rest::PaintStateReclipRestExt;
+    pub(crate) use crate::runtime::paint::retained::coverage::PaintStateRetainedCoverageExt;
+    pub(crate) use crate::runtime::paint::retained::fallback::PaintStateRetainedFallbackExt;
+    pub(crate) use crate::runtime::paint::retained::latch::PaintStateRetainedLatchExt;
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    pub(crate) use crate::runtime::paint::keep::slide::PaintStateSlideExt;
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    pub(crate) use crate::runtime::paint::keep::slide::marquee::PaintStateSlideMarqueeExt;
+    pub(crate) use crate::runtime::paint::text_flights::PaintStateTextFlightsExt;
 }
 
 /// Thin `#[inline(always)]` inherent [`RuntimeCore`] forwarders for paint extension-trait methods
@@ -694,5 +728,89 @@ mod core_fwd {
         #[doc(hidden)] pub fn step_retired_text(&mut self, quiet_skip: bool) -> bool { <Self as crate::runtime::text_fill::PaintTextFillCoreExt>::step_retired_text(self, quiet_skip) }
         #[inline(always)]
         #[doc(hidden)] pub fn text_fill_due(&self) -> bool { <Self as crate::runtime::text_fill::PaintTextFillCoreExt>::text_fill_due(self) }
+    }
+
+    impl crate::runtime::paint::state::PaintState {
+        #[inline(always)] #[doc(hidden)] pub fn rest(&mut self, live_nodes: usize, live_inst: usize, live_hits: [usize; 5], live_marks: usize, live_sticky_frames: usize, idle_rest: bool, tree: &crate::runtime::types::TreeState) { <Self as super::caches::PaintStateCachesExt>::rest(self, live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, tree) }
+        #[inline(always)] #[doc(hidden)] pub fn clear_isolated_caches(&mut self) { <Self as super::caches::PaintStateCachesExt>::clear_isolated_caches(self) }
+        #[inline(always)] #[doc(hidden)] pub fn keep_check_mismatches(&self) -> usize { <Self as super::caches::PaintStateCachesExt>::keep_check_mismatches(self) }
+        #[inline(always)] #[doc(hidden)] pub fn reset_keep_frame_counts(&mut self) { <Self as super::caches::PaintStateCachesExt>::reset_keep_frame_counts(self) }
+        #[inline(always)] #[doc(hidden)] pub fn keep_frame_counts(&self) -> (u32, u32) { <Self as super::caches::PaintStateCachesExt>::keep_frame_counts(self) }
+        #[cfg(any(test, feature = "test-helpers"))]
+        #[inline(always)] #[doc(hidden)] pub fn keep_last_kept(&self) -> usize { <Self as super::caches::PaintStateCachesExt>::keep_last_kept(self) }
+        #[inline(always)] #[doc(hidden)] pub fn set_paint_keep_copies(&mut self, copies: bool) { <Self as super::caches::PaintStateCachesExt>::set_paint_keep_copies(self, copies) }
+        #[inline(always)] #[doc(hidden)] pub fn set_paint_keep_strict(&mut self, strict: bool) { <Self as super::caches::PaintStateCachesExt>::set_paint_keep_strict(self, strict) }
+        #[cfg(any(test, feature = "test-helpers"))]
+        #[inline(always)] #[doc(hidden)] pub fn keep_mut(&mut self) -> &mut super::keep::PaintKeep { <Self as super::caches::PaintStateCachesExt>::keep_mut(self) }
+        #[inline(always)] #[doc(hidden)] pub fn scale_settling(&self) -> bool { <Self as super::caches::PaintStateCachesExt>::scale_settling(self) }
+        #[inline(always)] #[doc(hidden)] pub fn prune_static_scales(&mut self, scene: &rune_motion::Scene) { <Self as super::caches::PaintStateCachesExt>::prune_static_scales(self, scene) }
+        #[inline(always)] #[doc(hidden)] pub fn record_static_scale_target(&mut self, id: NodeId, target: f32) { <Self as super::caches::PaintStateCachesExt>::record_static_scale_target(self, id, target) }
+        #[cfg(any(test, feature = "test-helpers"))]
+        #[inline(always)] #[doc(hidden)] pub fn tracks_static_scale(&self, id: NodeId) -> bool { <Self as super::caches::PaintStateCachesExt>::tracks_static_scale(self, id) }
+        #[inline(always)] #[doc(hidden)] pub fn prune_caches(&mut self, has_cache: bool, scene: &rune_motion::Scene, resident_caches: &mut std::collections::HashMap<u64, u64>) { <Self as super::caches::PaintStateCachesExt>::prune_caches(self, has_cache, scene, resident_caches) }
+        #[inline(always)] #[doc(hidden)] pub fn begin_frame(&mut self) { <Self as super::caches::PaintStateCachesExt>::begin_frame(self) }
+        #[inline(always)] #[doc(hidden)] pub fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>) { <Self as super::caches::PaintStateCachesExt>::record_moved(self, ids) }
+        #[inline(always)] #[doc(hidden)] pub fn note_cycle_other_deadline(&mut self) { <Self as super::caches::PaintStateCachesExt>::note_cycle_other_deadline(self) }
+        #[inline(always)] #[doc(hidden)] pub fn take_cycle_check_clock(&mut self) -> Option<f64> { <Self as super::caches::PaintStateCachesExt>::take_cycle_check_clock(self) }
+        #[inline(always)] #[doc(hidden)] pub fn take_cycle_check_t(&mut self) -> Option<f64> { <Self as super::caches::PaintStateCachesExt>::take_cycle_check_t(self) }
+        #[cfg(any(test, feature = "test-helpers"))]
+        #[inline(always)] #[doc(hidden)] pub fn text_quad_count(&self) -> usize { <Self as super::caches::PaintStateCachesExt>::text_quad_count(self) }
+        #[inline(always)] #[doc(hidden)] pub fn copy_kept_drawn_scale(&mut self, i: usize, o: usize, len: usize) { <Self as super::caches::PaintStateCachesExt>::copy_kept_drawn_scale(self, i, o, len) }
+        #[inline(always)] #[doc(hidden)] pub fn fast(&self) -> Option<&super::content::shape_patch::PaintFastState> { <Self as super::content::shape_patch::PaintStateShapePatchExt>::fast(self) }
+        #[inline(always)] #[doc(hidden)] pub fn fast_mut(&mut self) -> Option<&mut super::content::shape_patch::PaintFastState> { <Self as super::content::shape_patch::PaintStateShapePatchExt>::fast_mut(self) }
+        #[inline(always)] #[doc(hidden)] pub fn fast_or_insert(&mut self) -> &mut super::content::shape_patch::PaintFastState { <Self as super::content::shape_patch::PaintStateShapePatchExt>::fast_or_insert(self) }
+        #[inline(always)] #[doc(hidden)] pub fn scratch_retained_bytes(&self) -> usize { <Self as super::paint_ext::PaintStateReclipRestExt>::scratch_retained_bytes(self) }
+        #[inline(always)] #[doc(hidden)] pub fn release_hidden(&mut self) { <Self as super::paint_ext::PaintStateReclipRestExt>::release_hidden(self) }
+        #[inline(always)] #[doc(hidden)] pub fn draw_text_flights(&mut self, flights: &mut Vec<crate::flight::TextFlight>, nodes: &[Node], tables: &crate::runtime::types::NodeTables, scene: &rune_motion::Scene, text: &mut crate::text::TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { <Self as super::text_flights::PaintStateTextFlightsExt>::draw_text_flights(self, flights, nodes, tables, scene, text, images, instances, s, now, reduced, viewport) }
+        #[inline(always)] #[doc(hidden)] pub fn paint_grid(&mut self, node: NodeId, flow: crate::el::Flow, s: f32, g: &crate::el::grid::Grid, r: [f32; 4], r_exact: [f32; 4], clip: [f32; 4], fade: [f32; 4], o: f32, glyph_count: &mut usize, text: &mut crate::text::TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>) { <Self as super::grid::PaintStateGridExt>::paint_grid(self, node, flow, s, g, r, r_exact, clip, fade, o, glyph_count, text, images, instances) }
+        #[inline(always)] #[doc(hidden)] pub fn has_presenter(&self) -> bool { <Self as super::retained::latch::PaintStateRetainedLatchExt>::has_presenter(self) }
+        #[inline(always)] #[doc(hidden)] pub fn has_active_retained_layers(&self) -> bool { <Self as super::retained::latch::PaintStateRetainedLatchExt>::has_active_retained_layers(self) }
+        #[inline(always)] #[doc(hidden)] pub fn has_untracked_recomposite_effects(&self) -> bool { <Self as super::retained::fallback::PaintStateRetainedFallbackExt>::has_untracked_recomposite_effects(self) }
+        #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+        #[inline(always)] #[doc(hidden)] pub fn is_snapshot(&self) -> bool { <Self as super::build::snapshot::PaintStateBuildSnapshotExt>::is_snapshot(self) }
+        #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+        #[inline(always)] #[doc(hidden)] pub fn is_snapshot(&self) -> bool { <Self as super::build::snapshot::stub::PaintStateBuildSnapshotStubExt>::is_snapshot(self) }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        #[inline(always)] #[doc(hidden)] pub fn idle_paint_state_ready(&self) -> bool { <Self as super::keep::scan::PaintStateKeepScanExt>::idle_paint_state_ready(self) }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        #[inline(always)] #[doc(hidden)] pub fn idle_paint_state_ready_ignoring_moved(&self) -> bool { <Self as super::keep::scan::PaintStateKeepScanExt>::idle_paint_state_ready_ignoring_moved(self) }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        #[inline(always)] #[doc(hidden)] pub fn material_flags_bits(&self) -> u8 { <Self as super::keep::scan::PaintStateKeepScanExt>::material_flags_bits(self) }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        #[inline(always)] #[doc(hidden)] pub fn keep_off_once(&self) -> bool { <Self as super::keep::scan::PaintStateKeepScanExt>::keep_off_once(self) }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        #[inline(always)] #[doc(hidden)] pub fn advance_keep_frame(&mut self) { <Self as super::keep::scan::PaintStateKeepScanExt>::advance_keep_frame(self) }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        #[inline(always)] #[doc(hidden)] pub fn record_idle_skip_hits(&mut self, node_count: usize) { <Self as super::keep::scan::PaintStateKeepScanExt>::record_idle_skip_hits(self, node_count) }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        #[inline(always)] #[doc(hidden)] pub fn native_views(&self) -> &[NativeViewDraw] { <Self as super::keep::scan::PaintStateKeepScanExt>::native_views(self) }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        #[inline(always)] #[doc(hidden)] pub fn push_native_view(&mut self, draw: NativeViewDraw) { <Self as super::keep::scan::PaintStateKeepScanExt>::push_native_view(self, draw) }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        #[inline(always)] #[doc(hidden)] pub fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool { <Self as super::keep::scan::PaintStateKeepScanExt>::note_unresolved_anchor(self, path, key) }
+        #[cfg(any(test, feature = "test-helpers"))]
+        #[inline(always)] #[doc(hidden)] pub fn push_element_shader_for_test(&mut self, draw: crate::render::ElementShaderDraw) { <Self as super::keep::scan::PaintStateKeepScanExt>::push_element_shader_for_test(self, draw) }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        #[inline(always)] #[doc(hidden)] pub fn slide_counter_parent(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, i: usize) -> Option<usize> { <Self as super::keep::slide::PaintStateSlideExt>::slide_counter_parent(nodes, motion, i) }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        #[inline(always)] #[doc(hidden)] pub fn idle_paint_state_ready(&self) -> bool { <Self as super::keep::runtime::PaintStateKeepStubRuntimeExt>::idle_paint_state_ready(self) }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        #[inline(always)] #[doc(hidden)] pub fn idle_paint_state_ready_ignoring_moved(&self) -> bool { <Self as super::keep::runtime::PaintStateKeepStubRuntimeExt>::idle_paint_state_ready_ignoring_moved(self) }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        #[inline(always)] #[doc(hidden)] pub fn material_flags_bits(&self) -> u8 { <Self as super::keep::runtime::PaintStateKeepStubRuntimeExt>::material_flags_bits(self) }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        #[inline(always)] #[doc(hidden)] pub fn keep_off_once(&self) -> bool { <Self as super::keep::runtime::PaintStateKeepStubRuntimeExt>::keep_off_once(self) }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        #[inline(always)] #[doc(hidden)] pub fn advance_keep_frame(&mut self) { <Self as super::keep::runtime::PaintStateKeepStubRuntimeExt>::advance_keep_frame(self) }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        #[inline(always)] #[doc(hidden)] pub fn record_idle_skip_hits(&mut self, node_count: usize) { <Self as super::keep::runtime::PaintStateKeepStubRuntimeExt>::record_idle_skip_hits(self, node_count) }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        #[inline(always)] #[doc(hidden)] pub fn native_views(&self) -> &[NativeViewDraw] { <Self as super::keep::runtime::PaintStateKeepStubRuntimeExt>::native_views(self) }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        #[inline(always)] #[doc(hidden)] pub fn push_native_view(&mut self, draw: NativeViewDraw) { <Self as super::keep::runtime::PaintStateKeepStubRuntimeExt>::push_native_view(self, draw) }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        #[inline(always)] #[doc(hidden)] pub fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool { <Self as super::keep::runtime::PaintStateKeepStubRuntimeExt>::note_unresolved_anchor(self, path, key) }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        #[inline(always)] #[doc(hidden)] pub fn slide_counter_parent(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, i: usize) -> Option<usize> { <Self as super::keep::runtime::PaintStateKeepStubRuntimeExt>::slide_counter_parent(nodes, motion, i) }
     }
 }

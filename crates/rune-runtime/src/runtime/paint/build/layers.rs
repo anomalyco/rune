@@ -109,10 +109,10 @@ use super::*;
 
 use crate::runtime::paint::content::clip::{rounded_contains, trim_round_mask};
 
-impl paint_state::PaintState {
+impl PaintStateBuildLayersExt for paint_state::PaintState {
     // Phases of `build`'s single paint loop; keep them inlined into it.
     #[inline(always)]
-    #[doc(hidden)] pub fn needs_tree_order(&self) -> bool {
+    fn needs_tree_order(&self) -> bool {
         // Non-empty only when paint order differs from storage order `0..n` (exiting nodes
         // placed in their subtree/sibling slot, sticky/paint_order siblings, raised/flying or
         // lifted-anchor passes). Steady-state trees keep `layer_paint_order` empty.
@@ -120,14 +120,14 @@ impl paint_state::PaintState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn close_all_layers(&mut self, sink: &mut LayerSink<'_>) {
+    fn close_all_layers(&mut self, sink: &mut LayerSink<'_>) {
         while let Some((_, start, surface_start)) = sink.layers.pop() {
             self.close_one_layer(sink, start, surface_start);
         }
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn close_layers_to_parent(&mut self, sink: &mut LayerSink<'_>, node_parent: Option<usize>) {
+    fn close_layers_to_parent(&mut self, sink: &mut LayerSink<'_>, node_parent: Option<usize>) {
         while let Some(&(ancestor, start, surface_start)) = sink.layers.last() {
             let mut parent = node_parent;
             while parent.is_some_and(|p| p != ancestor) { parent = sink.nodes[parent.unwrap()].parent(); }
@@ -140,7 +140,7 @@ impl paint_state::PaintState {
     /// Ends the layer opened at instance `start`: rasterized into its `El::cache` when it is the
     /// open cache's, else closed in the stream.
     #[inline(always)]
-    #[doc(hidden)] pub fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize) {
+    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize) {
         if sink.active_cache.is_some_and(|ac| ac.instance_start == start) {
             let ac = sink.active_cache.take().unwrap();
             self.close_cached_layer(
@@ -155,6 +155,14 @@ impl paint_state::PaintState {
         }
     }
 
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateBuildLayersExt {
+    fn needs_tree_order(&self) -> bool;
+    fn close_all_layers(&mut self, sink: &mut LayerSink<'_>);
+    fn close_layers_to_parent(&mut self, sink: &mut LayerSink<'_>, node_parent: Option<usize>);
+    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize);
 }
 
 impl PaintBuildLayersCoreExt for RuntimeCore {

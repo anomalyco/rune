@@ -61,7 +61,7 @@ fn focus_path<S: 'static>(rt: &mut Runtime<S>, path: Option<String>, keyboard: b
 
 fn paint_frame<S: 'static>(rt: &mut Runtime<S>, dt: f64, label: &str) {
     let before = rt.core().paint_count();
-    rt.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = rt.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     rt.frame(dt);
     assert!(rt.core().paint_count() > before, "{label}: expected paint pass to run");
 }

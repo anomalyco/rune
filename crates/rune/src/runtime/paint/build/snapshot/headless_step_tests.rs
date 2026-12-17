@@ -322,7 +322,7 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
     assert!(!fresh.frame(0.0));
     assert!(!rt.core().instances.is_empty());
     assert!(!rt.core().paint.keep.or_init().off_once);
-    assert!(!rt.core().paint.fast.headless_geom_only);
+    assert!(!rt.core().paint.fast.or_init().headless_geom_only);
     let gpu_bytes0 = instance_bytes(&rt.core().instances);
     let bg0 = rt.core().tree.build_gen;
     let skips0 = rt.core().idle_skip_counts().0;
@@ -332,7 +332,7 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
     assert_eq!(rt.core().tree.build_gen, bg0);
     assert_eq!(rt.core().idle_skip_counts().0, skips0 + 1);
     assert!(!rt.core().paint.keep.or_init().off_once, "quiet step_headless must not invalidate PaintKeep");
-    assert!(!rt.core().paint.fast.headless_geom_only);
+    assert!(!rt.core().paint.fast.or_init().headless_geom_only);
     assert_eq!(instance_bytes(&rt.core().instances), gpu_bytes0);
 
     // Subsequent quiet GPU frame must still skip in O(1) with identical instances.
@@ -353,13 +353,13 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
     assert!(rt.step_headless(DT));
     assert!(rt.core().instances.is_empty());
     assert!(rt.core().paint.keep.or_init().off_once);
-    assert!(rt.core().paint.fast.headless_geom_only);
+    assert!(rt.core().paint.fast.or_init().headless_geom_only);
 
     // Next GPU frame(0.0) must rebuild bit-identical GPU instances.
     assert!(!rt.frame(0.0));
     fresh.core_mut().paint.keep.or_insert().off_once = true;
     assert!(!fresh.frame(0.0));
-    assert!(!rt.core().paint.fast.headless_geom_only);
+    assert!(!rt.core().paint.fast.or_init().headless_geom_only);
     assert!(!rt.core().instances.is_empty());
     assert_eq!(
         instance_bytes(&rt.core().instances),
@@ -424,7 +424,7 @@ fn animated_svg_stays_awake_across_frame_snapshot_without_atlas_rasterization() 
     assert!(rt.step_headless(0.0));
     assert!(rt.core().paint.animated_icons_shown());
     assert!(rt.core().paint.animated_icons());
-    assert!(rt.core().paint.fast.idle_stamp.is_none());
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_none());
     assert_eq!(rt.core().text.atlas.rasterized(), 0);
 
     // Calling frame_snapshot while the animated SVG is active must preserve wake state and MUST
@@ -433,7 +433,7 @@ fn animated_svg_stays_awake_across_frame_snapshot_without_atlas_rasterization() 
     assert!(snap.animating, "frame_snapshot must report animating for active animated SVG");
     assert!(rt.core().paint.animated_icons());
     assert!(
-        rt.core().paint.fast.idle_stamp.is_none(),
+        rt.core().paint.fast.or_init().idle_stamp.is_none(),
         "idle_stamp must not be armed while animated SVG is active"
     );
     assert!(rt.step_headless(0.05), "step_headless after frame_snapshot must keep advancing SVG");

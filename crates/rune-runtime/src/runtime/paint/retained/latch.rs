@@ -44,16 +44,16 @@ fn latch_if_virtual_active(rt: &RuntimeCore) {
     }
 }
 
-impl PaintState {
+impl PaintStateRetainedLatchExt for PaintState {
     /// Returns `true` when the lazy independent presentation bridge has been allocated.
     #[inline]
-    #[doc(hidden)] pub fn has_presenter(&self) -> bool {
+    fn has_presenter(&self) -> bool {
         used() && self.present.is_some()
     }
 
     /// Returns `true` while any eligible retained layer (or manual patch session) is live.
     #[inline]
-    #[doc(hidden)] pub fn has_active_retained_layers(&self) -> bool {
+    fn has_active_retained_layers(&self) -> bool {
         used()
             && self
                 .present
@@ -63,7 +63,7 @@ impl PaintState {
 
     /// Returns `true` while retained presentation is animating, dirty/uncomposited, mid-capture, or manually driven.
     #[inline]
-    #[doc(hidden)] pub fn has_busy_retained_layers(&self) -> bool {
+    fn has_busy_retained_layers(&self) -> bool {
         used()
             && self
                 .present
@@ -73,7 +73,7 @@ impl PaintState {
 
     /// Returns `true` when the presenter bridge is manually driven outside `El::retained_layer`.
     #[inline]
-    #[doc(hidden)] pub fn has_manual_retained_layers(&self) -> bool {
+    fn has_manual_retained_layers(&self) -> bool {
         used()
             && self
                 .present
@@ -83,7 +83,7 @@ impl PaintState {
 
     /// Eligible retained layers already captured during the current `build()`.
     #[inline]
-    #[doc(hidden)] pub fn eligible_retained_capture_count(&self) -> usize {
+    fn eligible_retained_capture_count(&self) -> usize {
         if !used() {
             return 0;
         }
@@ -94,7 +94,7 @@ impl PaintState {
 
     /// Returns `true` while `build()` is currently painting inside an active retained capture.
     #[inline]
-    #[doc(hidden)] pub fn is_capturing_retained(&self) -> bool {
+    fn is_capturing_retained(&self) -> bool {
         used()
             && self
                 .present
@@ -106,7 +106,7 @@ impl PaintState {
     /// Returns `true` when a retained capture slot is open (including fixed-viewport roots before
     /// child capture activates).
     #[inline]
-    #[doc(hidden)] pub fn has_open_retained_capture(&self) -> bool {
+    fn has_open_retained_capture(&self) -> bool {
         used()
             && self
                 .present
@@ -117,7 +117,7 @@ impl PaintState {
     /// Expanded viewport cull rectangle in device pixels while capturing inside an active retained
     /// layer (falling back to `outer_clip_px` once off-screen overscan crosses the instance cap).
     #[inline]
-    #[doc(hidden)] pub fn retained_capture_cull_px(&self) -> Option<[f32; 4]> {
+    fn retained_capture_cull_px(&self) -> Option<[f32; 4]> {
         if !used() {
             return None;
         }
@@ -137,7 +137,7 @@ impl PaintState {
     /// Returns `true` when a retained capture drained instances inside an ancestor layer opened at
     /// `layer_start` during this frame's `build()`.
     #[inline]
-    #[doc(hidden)] pub fn retained_drained_after(&self, layer_start: usize) -> bool {
+    fn retained_drained_after(&self, layer_start: usize) -> bool {
         used()
             && self
                 .present
@@ -147,7 +147,7 @@ impl PaintState {
 
     /// Bitmask of glyph atlas pages sampled by live retained layer `Arc<Vec<Instance>>` buffers.
     #[inline]
-    #[doc(hidden)] pub fn pinned_retained_glyph_pages(&self) -> u32 {
+    fn pinned_retained_glyph_pages(&self) -> u32 {
         if !used() {
             return 0;
         }
@@ -155,6 +155,20 @@ impl PaintState {
             .as_deref()
             .map_or(0, PresentBridge::pinned_glyph_pages)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateRetainedLatchExt {
+    fn has_presenter(&self) -> bool;
+    fn has_active_retained_layers(&self) -> bool;
+    fn has_busy_retained_layers(&self) -> bool;
+    fn has_manual_retained_layers(&self) -> bool;
+    fn eligible_retained_capture_count(&self) -> usize;
+    fn is_capturing_retained(&self) -> bool;
+    fn has_open_retained_capture(&self) -> bool;
+    fn retained_capture_cull_px(&self) -> Option<[f32; 4]>;
+    fn retained_drained_after(&self, layer_start: usize) -> bool;
+    fn pinned_retained_glyph_pages(&self) -> u32;
 }
 
 impl RetainedKeepState {

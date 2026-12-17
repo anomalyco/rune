@@ -264,7 +264,7 @@ fn delayed_loop_wake_behind_earlier_scroll_hold_wake_is_not_masked_or_dropped() 
     assert!((rt.core().motion.raw_loop_wake().unwrap().0 - 0.90).abs() < 1e-6);
     assert!((rt.core().motion.loop_wake().unwrap().0 - 0.50).abs() < 1e-6);
     assert!(
-        rt.core().paint.fast.idle_stamp.is_none(),
+        rt.core().paint.fast.or_init().idle_stamp.is_none(),
         "delayed loop wake behind scroll_hold_wake must fail closed on idle_paint_eligible"
     );
 
@@ -341,20 +341,20 @@ fn image_wake_behind_earlier_scroll_hold_wake_is_not_masked_or_dropped() {
     assert!((rt.core().motion.image_wake().unwrap().0 - 0.80).abs() < 1e-6);
     assert!((rt.core().motion.loop_wake().unwrap().0 - 0.30).abs() < 1e-6);
     assert!(
-        rt.core().paint.fast.idle_stamp.is_none(),
+        rt.core().paint.fast.or_init().idle_stamp.is_none(),
         "pending image_wake behind scroll_hold_wake must fail closed on idle_paint_eligible"
     );
 
     // Also verify the `image_wake_ok` guard directly when an image_wake is armed without
     // `had_unkeepable_image` (defending against any future image wake source).
-    let prev_unkeepable = rt.core().paint.fast.had_unkeepable_image;
-    rt.core_mut().paint.fast.had_unkeepable_image = false;
+    let prev_unkeepable = rt.core().paint.fast.or_init().had_unkeepable_image;
+    if let Some(fast) = rt.core_mut().paint.fast.get_mut() { fast.had_unkeepable_image = false; }
     rt.core_mut().record_idle_paint_stamp(false, false, false);
     assert!(
-        rt.core().paint.fast.idle_stamp.is_none(),
+        rt.core().paint.fast.or_init().idle_stamp.is_none(),
         "image_wake alone must still fail closed on idle_paint_eligible behind scroll_hold_wake"
     );
-    rt.core_mut().paint.fast.had_unkeepable_image = prev_unkeepable;
+    rt.core_mut().paint.fast.or_insert().had_unkeepable_image = prev_unkeepable;
 
     // Crossing `0.30 s` must rebuild (0 skips) and preserve the `0.80 s` `image_wake`.
     assert!(!rt.frame(0.292));
@@ -431,7 +431,7 @@ fn dormant_live_tween_and_10fps_dot_cycle_keep_quiet_polls_zero_patch_and_quanti
     assert!(fast.core().has_hard_caret_slot());
 
     let (build0, paint0) = (fast.core().tree.build_gen, fast.core().paint_count());
-    let (loop_steps0, patches0) = (fast.core().paint.fast.loop_steps, fast.core().paint.fast.quiet_loop_patches);
+    let (loop_steps0, patches0) = (fast.core().paint.fast.or_init().loop_steps, fast.core().paint.fast.or_init().quiet_loop_patches);
     let gen0 = fast.upload_prefix_proof().expect("seed upload prefix proof").next_stream_gen;
 
     // 1. Four unchanged sub-step polls inside `[0.10, 0.20)` (`0.115, 0.130, 0.145, 0.160`):
@@ -442,8 +442,8 @@ fn dormant_live_tween_and_10fps_dot_cycle_keep_quiet_polls_zero_patch_and_quanti
         assert!(!reference.frame(0.015));
         assert_eq!(fast.core().tree.build_gen, build0, "sub-step {step}: must skip build");
         assert_eq!(fast.core().paint_count(), paint0, "sub-step {step}: must skip paint");
-        assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches0 + step);
-        assert_eq!(fast.core().paint.fast.loop_steps, loop_steps0);
+        assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + step);
+        assert_eq!(fast.core().paint.fast.or_init().loop_steps, loop_steps0);
         let wake = fast.wake_deadline().expect("10 Hz quantized wake");
         assert!(
             (wake - 0.20).abs() < 1e-6,
@@ -461,14 +461,14 @@ fn dormant_live_tween_and_10fps_dot_cycle_keep_quiet_polls_zero_patch_and_quanti
     reference.core_mut().clear_idle_stamp_for_test();
     assert!(!fast.frame(0.035));
     assert!(!reference.frame(0.035));
-    assert_eq!(fast.core().paint.fast.loop_steps, loop_steps0);
+    assert_eq!(fast.core().paint.fast.or_init().loop_steps, loop_steps0);
     assert!((fast.wake_deadline().unwrap() - 0.20).abs() < 1e-6);
 
     reference.core_mut().clear_idle_stamp_for_test();
     assert!(!fast.frame(0.012));
     assert!(!reference.frame(0.012));
     assert_eq!(fast.core().tree.build_gen, build0, "10 fps tick must patch in place");
-    assert_eq!(fast.core().paint.fast.loop_steps, loop_steps0 + 1);
+    assert_eq!(fast.core().paint.fast.or_init().loop_steps, loop_steps0 + 1);
     assert!((fast.wake_deadline().unwrap() - 0.30).abs() < 1e-6);
     assert_bit_identical(&fast, &reference, "10 fps dot bucket tick");
 
@@ -524,14 +524,14 @@ fn paused_time_scale_zero_dot_cycle_does_not_arm_wake_on_quiet_polls() {
     assert!((wake0 - 2.0).abs() < 1e-6, "only 2.0 s hard caret wake should be armed, got {wake0}");
 
     let build0 = fast.core().tree.build_gen;
-    let patches0 = fast.core().paint.fast.quiet_loop_patches;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
     // Quiet poll at `0.16 s`: takes quiet patch without rebuilding AND must NOT arm a `0.20 s`
     // wake for the paused `time_scale(0.0)` DotCycle!
     reference.core_mut().clear_idle_stamp_for_test();
     assert!(!fast.frame(0.16));
     assert!(!reference.frame(0.16));
     assert_eq!(fast.core().tree.build_gen, build0, "quiet poll must skip build");
-    assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches0 + 1);
+    assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + 1);
     let wake1 = fast.wake_deadline().expect("hard caret wake must remain armed");
     assert!(
         (wake1 - 2.0).abs() < 1e-6,
@@ -597,7 +597,7 @@ fn production_scroll_slot_and_opacity_track_loop_step_settle_with_zero_extra_pol
     }
     assert!(scroll_fast_steps >= 3, "expected rigid scroll loop_step hits, got {scroll_fast_steps}");
     assert!(!scroll_fast.core().animating && !scroll_fast.core().has_active_scroll_coast());
-    assert!(scroll_fast.core().paint.fast.idle_stamp.is_some());
+    assert!(scroll_fast.core().paint.fast.or_init().idle_stamp.is_some());
 
     let (s_build0, s_skips0) = (scroll_fast.core().tree.build_gen, scroll_fast.core().idle_skip_counts().0);
     now += DT_60;
@@ -658,7 +658,7 @@ fn production_scroll_slot_and_opacity_track_loop_step_settle_with_zero_extra_pol
     }
     assert!(op_fast_steps >= 4, "expected opacity track loop_step hits, got {op_fast_steps}");
     assert!(!op_rt.core().animating);
-    assert!(op_rt.core().paint.fast.idle_stamp.is_some());
+    assert!(op_rt.core().paint.fast.or_init().idle_stamp.is_some());
 
     let (build_settled, skips_settled) = (op_rt.core().tree.build_gen, op_rt.core().idle_skip_counts().0);
     op_now += DT_60;
@@ -695,7 +695,7 @@ fn finished_loops_counter_slide_pair_reduced_motion_and_dirty_since_build_safety
         rt.frame(0.5);
         rt.frame(DT_60);
     }
-    assert!(fin.core().paint.fast.had_painted_loop && !fin.core().has_running_painted_loop());
+    assert!(fin.core().paint.fast.or_init().had_painted_loop && !fin.core().has_running_painted_loop());
     let (fin_build0, fin_skips0) = (fin.core().tree.build_gen, fin.core().idle_skip_counts().0);
     for step in 1..=5u64 {
         fin_ref.core_mut().clear_idle_stamp_for_test();
@@ -783,7 +783,7 @@ fn finished_loops_counter_slide_pair_reduced_motion_and_dirty_since_build_safety
         rt.set_live_visible(true);
         assert!(!rt.frame(0.0));
     }
-    assert!(red.core().paint.fast.had_painted_loop && !red.core().has_running_painted_loop());
+    assert!(red.core().paint.fast.or_init().had_painted_loop && !red.core().has_running_painted_loop());
     let (red_build0, red_skips0) = (red.core().tree.build_gen, red.core().idle_skip_counts().0);
     for step in 1..=5u64 {
         red_ref.core_mut().clear_idle_stamp_for_test();

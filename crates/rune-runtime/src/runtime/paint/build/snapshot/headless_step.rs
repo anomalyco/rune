@@ -71,7 +71,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         }
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
-                self.core.paint.fast.headless_step = false;
+                if let Some(fast) = self.core.paint.fast.get_mut() { fast.headless_step = false; }
                 if self.core.tree.build_gen != self.build_gen0 {
                     self.core.paint.keep.or_insert().off_once = true;
                     self.core.paint.keep.or_insert().cycles.begin(0);
@@ -82,22 +82,27 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         let build_gen0 = self.tree.build_gen;
         let commits0 = self.commit.commits;
         let splices0 = self.commit.retained.stats.splices;
-        let pre_stamp = self.paint.fast.idle_stamp;
-        self.paint.fast.last_idle_quiet_skip = false;
-        self.paint.fast.headless_step = true;
+        let pre_stamp = {
+            let fast = self.paint.fast.or_insert();
+            let pre = fast.idle_stamp;
+            fast.last_idle_quiet_skip = false;
+            fast.headless_step = true;
+            pre
+        };
         let guard = Guard {
             core: self,
             build_gen0,
         };
         let animating = guard.core.frame(app, dt);
-        let quiet_skip = guard.core.paint.fast.last_idle_quiet_skip
+        let (last_idle_quiet_skip, cur_stamp) = guard.core.paint.fast.get().map_or((false, None), |fast| (fast.last_idle_quiet_skip, fast.idle_stamp));
+        let quiet_skip = last_idle_quiet_skip
             && !animating
             && was_built
             && guard.core.tree.build_gen == build_gen0
             && guard.core.commit.commits == commits0
             && guard.core.commit.retained.stats.splices == splices0
             && pre_stamp.is_some()
-            && guard.core.paint.fast.idle_stamp == pre_stamp;
+            && cur_stamp == pre_stamp;
         drop(guard);
         !quiet_skip
     }
@@ -106,13 +111,13 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
     /// or `frame_snapshot`) still matches its recorded `(id, generation)` signature.
     #[inline]
     fn headless_shown_pixels_current(&self) -> bool {
-        self.paint.fast.headless_pixels.iter().all(|&(idx, pid, pgen)| {
+        self.paint.fast.get().is_none_or(|fast| fast.headless_pixels.iter().all(|&(idx, pid, pgen)| {
             self.tree
                 .nodes
                 .get(idx)
                 .and_then(|n| n.vis.pixels.as_ref())
                 .is_some_and(|p| p.signature() == (pid, pgen))
-        })
+        }))
     }
 
     /// Whether any mounted versioned shape has a revision newer than what the last geometry-only
@@ -122,7 +127,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
     /// identical order, so a single monotonic cursor validates every mounted shape in `O(n)`.
     #[inline]
     fn has_dirty_headless_shape(&self, active_only: bool) -> bool {
-        let recorded = &self.paint.fast.headless_shape_revs;
+        let recorded = self.paint.fast.get().map_or(&[][..], |fast| fast.headless_shape_revs.as_slice());
         let mut cur = 0usize;
         for &i in &self.tree.versioned_shape_nodes {
             let Some(n) = self.tree.nodes.get(i) else {
@@ -264,7 +269,7 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
             && let Some(pixels) = n.vis.pixels.as_ref()
         {
             let (pid, pgen) = pixels.signature();
-            self.paint.fast.headless_pixels.push((i, pid, pgen));
+            self.paint.fast.or_insert().headless_pixels.push((i, pid, pgen));
         }
 
         #[cfg(feature = "media")]

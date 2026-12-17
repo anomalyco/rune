@@ -366,7 +366,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                     .as_deref()
                     .unwrap_or_else(|| self.text.families().0),
             );
-            if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+            if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                 let extra_clip = pl_clip != clip && is_finite_clip(pl_clip);
                 if extra_clip {
                     rec.push(PaintCommand::PushClip(RoundedBox {
@@ -473,7 +473,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                 let hl_color = scale_color_alpha(highlight, o);
                 if a != b && e.preedit().is_none() {
                     let (da, db) = super::redacted::masked_selection_range(a, b, mask_len);
-                    if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                    if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                         emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color, Some(da..db));
                     }
                 }
@@ -492,7 +492,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                     for (sa, sf, _) in e.secondary_carets() {
                         if sa != sf {
                             let (da, db) = super::redacted::masked_selection_range(sa, sf, mask_len);
-                            if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                            if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                                 emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color, Some(da..db));
                             }
                         } else if e.focused && input_caret.is_some() {
@@ -522,7 +522,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                 let (da, db) = e.display_selection_range(a, b);
                 if let Some((shown_a, shown_b)) = shown_bytes {
                     let (sa, sb) = (da.max(shown_a), db.min(shown_b));
-                    if sa < sb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                    if sa < sb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                         emit_snapshot_selection_boxes(rec, flow, sa, sb, origin, tk, s, inv_s, clip, Some(i), key, hl_color, secure_sel_bytes.clone());
                     }
                 }
@@ -546,7 +546,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                         if let Some((shown_a, shown_b)) = shown_bytes {
                             let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
                             let (ca, cb) = (da.max(shown_a), db.min(shown_b));
-                            if ca < cb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                            if ca < cb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                                 emit_snapshot_selection_boxes(rec, flow, ca, cb, origin, tk, s, inv_s, clip, Some(i), key, hl_color, secure_sel_bytes.clone());
                             }
                         }
@@ -570,7 +570,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                 }
             }
             if e.focused && !is_secure && e.preedit().is_some()
-                && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
+                && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
             {
                 let comp_c = scale_color_alpha(color, o);
                 let pa = e.display_preedit_start();
@@ -629,7 +629,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
             let (Some(laid), Some(inp)) = (&n.text_layout(), &n.input) else { return };
             let (flow, e) = (laid.view(), &inp.edit);
             let sp_c = scale_color_alpha(SPELLING, o);
-            if sp_c.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+            if sp_c.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                 for &(a, b) in found.iter().filter(|&&(a, b)| caret.is_none_or(|c| c < a || c > b)) {
                     let (da, db) = e.display_selection_range(a, b);
                     let parts = n.elided.map_or([Some((da, db)), None], |el| el.visible_parts(da, db));
@@ -694,7 +694,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
             spec.cold.selection_style.map_or(spec.cold.selection, |st| st.pick(true).0),
             o,
         );
-        if mark_hl.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+        if mark_hl.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             for &(_, a, b) in mark_ranges.iter().filter(|m| m.0 == i) {
                 let Some(marked) = spec.content.get(a..b) else { continue };
                 let mut at = a;
@@ -718,7 +718,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                 .selection_style
                 .map_or((spec.cold.selection, None), |st| st.pick(window_focused));
             let hl_color = scale_color_alpha(highlight, o);
-            if hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+            if hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                 emit_snapshot_selection_boxes(rec, flow, a, b, base_origin, tk, s, inv_s, clip, Some(i), key, hl_color, None);
             }
             if let Some(c) = ink {

@@ -229,33 +229,41 @@ impl SnapshotRecorder {
     (w > 0 && h > 0).then(|| ([w, h], Arc::<[u8]>::from(rgba)))
 }
 
-impl paint_state::PaintState {
+impl PaintStateBuildSnapshotExt for paint_state::PaintState {
     /// Whether this runtime is currently executing inside [`Runtime::frame_snapshot`] or
     /// [`Runtime::step_headless`].
     #[inline(always)]
-    #[doc(hidden)] pub fn is_snapshot(&self) -> bool {
-        self.fast.snapshot.is_some() || self.fast.headless_step
+    fn is_snapshot(&self) -> bool {
+        self.fast.get().is_some_and(|fast| fast.snapshot.is_some() || fast.headless_step)
     }
 
     /// Whether `build()` is currently running the scratch masked-layout snapshot rebuild.
     #[inline(always)]
-    #[doc(hidden)] pub fn is_masked_snapshot_pass(&self) -> bool {
-        self.fast.snapshot.as_deref().is_some_and(|rec| rec.masked_pass)
+    fn is_masked_snapshot_pass(&self) -> bool {
+        self.fast.get().and_then(|fast| fast.snapshot.as_deref()).is_some_and(|rec| rec.masked_pass)
     }
 
     #[inline]
-    #[doc(hidden)] pub fn snapshot_reset_pass(&mut self, n_nodes: usize) {
-        if let Some(rec) = self.fast.snapshot.as_deref_mut() {
+    fn snapshot_reset_pass(&mut self, n_nodes: usize) {
+        if let Some(rec) = self.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             rec.reset_pass(n_nodes);
         }
     }
 
     #[inline]
-    #[doc(hidden)] pub fn snapshot_warn(&mut self, feature: &'static str, key: Option<&str>) {
-        if let Some(rec) = self.fast.snapshot.as_deref_mut() {
+    fn snapshot_warn(&mut self, feature: &'static str, key: Option<&str>) {
+        if let Some(rec) = self.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             rec.warn(feature, key);
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateBuildSnapshotExt {
+    fn is_snapshot(&self) -> bool;
+    fn is_masked_snapshot_pass(&self) -> bool;
+    fn snapshot_reset_pass(&mut self, n_nodes: usize);
+    fn snapshot_warn(&mut self, feature: &'static str, key: Option<&str>);
 }
 
 #[inline(always)]
@@ -325,25 +333,26 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
         }
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
-                self.core.paint.fast.snapshot = None;
+                let fast = self.core.paint.fast.or_insert();
+                fast.snapshot = None;
+                fast.headless_geom_only = true;
+                if self.completed {
+                    fast.invalidate_upload_prefix();
+                } else {
+                    fast.invalidate_idle();
+                }
                 self.core.paint.keep.or_insert().off_once = true;
                 self.core.paint.keep.or_insert().cycles.begin(0);
-                self.core.paint.fast.headless_geom_only = true;
-                if self.completed {
-                    self.core.paint.fast.invalidate_upload_prefix();
-                } else {
-                    self.core.paint.fast.invalidate_idle();
-                }
             }
         }
-        self.paint.fast.snapshot = Some(Box::default());
+        self.paint.fast.or_insert().snapshot = Some(Box::default());
         let mut guard = Guard { core: self, completed: false };
         let animating = guard.core.frame(app, dt);
         if guard.core.has_unmasked_secure_text() {
             guard.core.rebuild_masked_snapshot();
         }
         guard.completed = true;
-        let mut rec = guard.core.paint.fast.snapshot.take().unwrap_or_default();
+        let mut rec = guard.core.paint.fast.get_mut().and_then(|fast| fast.snapshot.take()).unwrap_or_default();
         while let Some(scope) = rec.scopes.pop() {
             rec.pop_scope(scope);
         }
@@ -400,7 +409,7 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
         &mut self,
         node: primitives::NodePaint<'_>,
     ) -> (Option<usize>, Option<usize>, [f32; 4]) {
-        if self.paint.fast.headless_step {
+        if self.paint.fast.get().is_some_and(|fast| fast.headless_step) {
             (None, None, self.headless_step_node_box(node))
         } else if self.paint.is_snapshot() {
             (None, None, self.snapshot_node_box(node))
@@ -441,7 +450,7 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
     ) -> [f32; 4] {
         let inv_s = inv_scale(s);
         let shape = rounded_box_pt(r_px, [radius_pt * s; 4], inv_s);
-        if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+        if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             if has_shadow {
                 rec.warn("shadow", None);
             }

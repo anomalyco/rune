@@ -2,7 +2,8 @@
 //! `CyclePaint::loop_step` (split from `slide.rs`).
 
 use crate::render::Kind;
-use crate::runtime::paint::PaintSlotExt;
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use crate::runtime::anchor::boundary_index_live;
 use crate::runtime::key_index::KeyIndex;
 
@@ -254,12 +255,12 @@ fn x_shows_stable(at: [f32; 4], dx: f32, was: bool, clip: [f32; 4], vp: [f32; 4]
         == glyphs.iter().filter(|g| g.1).count()
 }
 
-impl paint_state::PaintState {
+impl PaintStateSlideMarqueeExt for paint_state::PaintState {
     /// Whether node `i` is a sideways-sliding marquee child under a stationary clipped ancestor
     /// (and not part of a counter-sliding shimmer pair), so paint snaps its slide offset rigidly
     /// onto whole device pixels (`offset_delta_px`) matching `loop_step`'s in-place translation.
     #[inline]
-    #[doc(hidden)] pub fn marquee_snaps(
+    fn marquee_snaps(
         nodes: &[Node],
         motion: &crate::runtime::tracks::MotionState,
         reduced_motion: bool,
@@ -280,7 +281,7 @@ impl paint_state::PaintState {
     /// both `i`'s instances/glyphs and its descendants' are captured inside `i..end`.
     /// Caller must gate on [`Self::marquee_snaps`].
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn note_marquee(
+    fn note_marquee(
         &mut self,
         nodes: &[Node],
         anchors: (bool, Option<&KeyIndex>),
@@ -430,4 +431,11 @@ impl paint_state::PaintState {
         }
         Ok(end)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateSlideMarqueeExt {
+    fn marquee_snaps(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
+    fn note_marquee(&mut self, nodes: &[Node], anchors: (bool, Option<&KeyIndex>), motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, viewport: (f32, f32), pinh: &Inh, pcold: &InhCold, i: usize, pose_ok: bool, outer: [[f32; 4]; 3]);
+    fn marquee_fits(&self, nodes: &[Node], anchors: (bool, Option<&KeyIndex>), motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, pinh: &Inh, pcold: &InhCold, i: usize, pose_ok: bool, clip: [f32; 4]) -> Result<usize, &'static str>;
 }

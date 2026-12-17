@@ -1,3 +1,4 @@
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -135,7 +136,7 @@ fn quiet_repaint_splices_dirty_versioned_shape_bit_identically_across_len_transi
         let repainted = rt.core_mut().repaint_dirty_versioned_shapes();
         assert!(repainted);
         assert!(
-            rt.core().paint.fast.last_repaint_spliced,
+            rt.core().paint.fast.or_init().last_repaint_spliced,
             "rev={next_rev}: expected fast in-place splice without second full build"
         );
         assert_eq!(
@@ -233,7 +234,7 @@ fn quiet_repaint_fallback_preserves_paint_keep_reuse_instead_of_cold_repaint() {
 
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
     assert!(
-        !rt.core().paint.fast.last_repaint_spliced,
+        !rt.core().paint.fast.or_init().last_repaint_spliced,
         "non-leaf versioned shape must exercise the fallback self.build() path"
     );
     let total = rt.core().tree.nodes.len() as u32;
@@ -314,7 +315,7 @@ fn quiet_repaint_splices_multiple_dirty_shapes_bit_identically() {
         |r| r.frame(0.07),
     );
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(rt.core().paint.fast.last_repaint_spliced);
+    assert!(rt.core().paint.fast.or_init().last_repaint_spliced);
 
     let mut fresh = Runtime::new(
         St { tick: 1, rev_a: Rc::new(Cell::new(1)), rev_b: Rc::new(Cell::new(3)) },
@@ -403,7 +404,7 @@ fn quiet_timer_unchanged_frames_skip_build_even_with_scroll_input_and_dirty_vers
         assert!(!animating);
         assert!(presented.as_ref().unwrap().unchanged(&rt, &cfg, animating, None));
         assert_eq!(rt.core().paint_count(), paints_after_boot, "step={step}: build must be skipped");
-        assert_eq!(rt.core().paint.fast.idle_build_skips, step);
+        assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, step);
         let counts = rt.core().cache_counts();
         assert_eq!((counts.paint_hits, counts.paint_misses), (total_nodes, 0));
     }
@@ -423,12 +424,12 @@ fn quiet_timer_unchanged_frames_skip_build_even_with_scroll_input_and_dirty_vers
     );
     assert!(!presented.as_ref().unwrap().unchanged(&rt, &cfg, animating, None));
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(rt.core().paint.fast.last_repaint_spliced);
+    assert!(rt.core().paint.fast.or_init().last_repaint_spliced);
     simulate_gpu_upload(&mut rt);
     Presented::record(&mut presented, &rt, &cfg, false);
     let paints_after_draw = rt.core().paint_count();
 
-    let skips_before_next = rt.core().paint.fast.idle_build_skips;
+    let skips_before_next = rt.core().paint.fast.or_init().idle_build_skips;
     rev.set(6);
     let animating = RuntimeCore::with_passive_shape_mode_in(
         &mut rt,
@@ -442,7 +443,7 @@ fn quiet_timer_unchanged_frames_skip_build_even_with_scroll_input_and_dirty_vers
         paints_after_draw,
         "immediately following quiet frame after splice must skip build on the first wake"
     );
-    assert_eq!(rt.core().paint.fast.idle_build_skips, skips_before_next + 1);
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, skips_before_next + 1);
 }
 
 #[test]
@@ -509,7 +510,7 @@ fn quiet_idle_skip_still_repaints_on_caret_blink_and_in_place_pixels_and_env_cha
         assert!(presented.as_ref().unwrap().unchanged(&rt, &cfg, anim, None));
     }
     assert_eq!(rt.core().paint_count(), base_paints, "pre-blink quiet wakes must skip build");
-    assert_eq!(rt.core().paint.fast.idle_build_skips, 3);
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, 3);
 
     // Cross 530 ms deadline (0.30 + 0.25 = 0.55 s) with a dirty passive shape rev:
     // hard caret blink toggles in place without a full build -> !unchanged -> splice updates chart!
@@ -525,10 +526,10 @@ fn quiet_idle_skip_still_repaints_on_caret_blink_and_in_place_pixels_and_env_cha
         base_paints,
         "due hard caret blink must patch in place without running full build"
     );
-    assert_eq!(rt.core().paint.fast.quiet_loop_patches, 1);
+    assert_eq!(rt.core().paint.fast.or_init().quiet_loop_patches, 1);
     assert!(!presented.as_ref().unwrap().unchanged(&rt, &cfg, anim, None));
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(rt.core().paint.fast.last_repaint_spliced);
+    assert!(rt.core().paint.fast.or_init().last_repaint_spliced);
     simulate_gpu_upload(&mut rt);
     Presented::record(&mut presented, &rt, &cfg, false);
 
@@ -651,14 +652,14 @@ fn quiet_repaint_splice_shifts_subsequent_surface_and_shader_indices() {
     );
     rt.core_mut().paint.push_element_shader_for_test(fake_shader);
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(rt.core().paint.fast.last_repaint_spliced);
+    assert!(rt.core().paint.fast.or_init().last_repaint_spliced);
     let shifted = rt.core().element_shaders()[0].layer_instance;
     assert_eq!(shifted, tail_idx + 3, "ElementShaderDraw::layer_instance must shift by +delta");
 
     // Shrink chart 4 -> 1 bars (-3 instances) and verify index shifts back cleanly.
     rev.set(3);
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(rt.core().paint.fast.last_repaint_spliced);
+    assert!(rt.core().paint.fast.or_init().last_repaint_spliced);
     assert_eq!(
         rt.core().element_shaders()[0].layer_instance,
         tail_idx,
@@ -716,7 +717,7 @@ fn quiet_repaint_inside_opacity_layer_falls_back_cleanly_across_empty_transition
         );
         assert!(rt.core_mut().repaint_dirty_versioned_shapes());
         assert!(
-            !rt.core().paint.fast.last_repaint_spliced,
+            !rt.core().paint.fast.or_init().last_repaint_spliced,
             "step={step} rev={next_rev}: empty/single transition inside opacity(0.5) must fall back"
         );
         assert!(!rt.core().has_dirty_versioned_shape());
@@ -843,7 +844,7 @@ fn quiet_repaint_splice_preserves_non_srgb_theme_scope() {
     );
     assert_eq!(observed.get(), None, "Hold must not invoke memoized shape builder");
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(rt.core().paint.fast.last_repaint_spliced);
+    assert!(rt.core().paint.fast.or_init().last_repaint_spliced);
     assert_eq!(
         observed.get(),
         Some(false),
@@ -918,7 +919,7 @@ fn quiet_repaint_fallback_preserves_drawn_rect_wrote_and_rotates_image_shown() {
     assert!(!rt.core().images.has_slot(&px, 0));
 
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(!rt.core().paint.fast.last_repaint_spliced);
+    assert!(!rt.core().paint.fast.or_init().last_repaint_spliced);
     assert!(
         rt.core().paint.drawn_rect_wrote,
         "fallback repaint must preserve drawn_rect_wrote instead of clearing it via begin_frame()"

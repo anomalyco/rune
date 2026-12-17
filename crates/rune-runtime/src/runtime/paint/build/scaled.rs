@@ -328,11 +328,11 @@ impl<'a> ScaledGuard<'a> {
         let surfaces = std::mem::take(&mut core.surfaces);
         let marks = std::mem::take(&mut core.marks);
         let text_rows = std::mem::take(&mut core.paint.text_rows);
-        let pending_shape_slot = core.paint.fast.pending_shape_slot.take();
+        let pending_shape_slot = core.paint.fast.get_mut().and_then(|fast| fast.pending_shape_slot.take());
         let caret_pulse = core.paint.keep.get_mut().and_then(|keep| keep.cycles.caret_pulse.take());
         let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
         let caret_blink_seen = core.paint.caret_blink_seen;
-        let isolated_scale_ratio = core.paint.fast.isolated_scale_ratio.replace(ratio);
+        let isolated_scale_ratio = core.paint.fast.or_insert().isolated_scale_ratio.replace(ratio);
         let mut guard = Self {
             core,
             instances,
@@ -395,7 +395,11 @@ impl<'a> ScaledGuard<'a> {
 
 impl Drop for ScaledGuard<'_> {
     fn drop(&mut self) {
-        self.core.paint.fast.isolated_scale_ratio = self.isolated_scale_ratio;
+        if let Some(ratio) = self.isolated_scale_ratio {
+            self.core.paint.fast.or_insert().isolated_scale_ratio = Some(ratio);
+        } else if let Some(fast) = self.core.paint.fast.get_mut() {
+            fast.isolated_scale_ratio = None;
+        }
         self.core.instances = std::mem::take(&mut self.instances);
         self.core.paint.selection_rect_indices = std::mem::take(&mut self.selection_rect_indices);
         self.core.surfaces = std::mem::take(&mut self.surfaces);
@@ -404,7 +408,11 @@ impl Drop for ScaledGuard<'_> {
             std::mem::swap(&mut self.core.paint.text_quads, &mut self.core.paint.isolated_text_quads);
         }
         self.core.paint.text_rows = std::mem::take(&mut self.text_rows);
-        self.core.paint.fast.pending_shape_slot = self.pending_shape_slot;
+        if let Some(pending) = self.pending_shape_slot.take() {
+            self.core.paint.fast.or_insert().pending_shape_slot = Some(pending);
+        } else if let Some(fast) = self.core.paint.fast.get_mut() {
+            fast.pending_shape_slot = None;
+        }
         if let Some(caret_pulse) = self.caret_pulse.take() {
             self.core.paint.keep.or_insert().cycles.caret_pulse = Some(caret_pulse);
         } else if let Some(keep) = self.core.paint.keep.get_mut() {

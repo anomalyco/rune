@@ -195,7 +195,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                     return;
                 };
                 let flow = laid.view();
-                let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else { return };
+                let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
                 let line_h_default = spec_style.line_px() * s * tk;
                 let box_w = (x1 - x0).max(flow.full_width() * tk).max(40.0 * s * tk);
                 let mut para_idx = 0usize;
@@ -387,7 +387,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                 let num_style = crate::tok::TextStyle { family: crate::tok::Family::Mono, ..spec_style };
                 let div_w = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
                 let cull_pad = spec_style.line_px() * 2.0 * s * tk;
-                if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     for (bg_top, bg_h, para_count, nums) in code_gutter_runs {
                         let digits = crate::text::code_digits_for_count(para_count);
                         let geom = code_style.layout().line_geometry(spec_style.size, s, digits);
@@ -442,7 +442,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                         .unwrap_or(self.text.families().0),
                 );
                 let marker_color = rich_style.marker.unwrap_or_else(|| text_color.alpha(0.68));
-                if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     for (indent_px, baseline_y, line_idx, blk, num) in markers {
                         match blk {
                             Block::Bullet(lvl) => {
@@ -513,7 +513,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
             };
             let flow = laid.view();
             let elided = self.tree.nodes[i].elided;
-            let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else { return };
+            let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
             let drawn = elided.map(|e| e.line_fills(&spec.cold.line_fills));
             let fills = drawn.as_deref().unwrap_or(&spec.cold.line_fills);
             let box_w = (x1 - x0).max(flow.full_width() * tk);
@@ -588,7 +588,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
         let pill_fg_default = spec.cold.pill_colors.and_then(|(_, fg)| fg).unwrap_or(color);
         let unelided_display = n.elided.is_none().then(|| spec.display_str(n.input.as_deref()));
 
-        if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+        if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             for idx in order {
                 let d = &self.paint.deco_scratch[idx];
                 let mut rect = if base_d_origin != base_rest || tk != 1.0 {
@@ -654,7 +654,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
             let fg = pi.fg.unwrap_or(pill_fg_default);
             let kind = crate::runtime::hooks::icon_kind(&mut self.text, pi.icon);
             let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pi.start, node_time));
-            if icon_o > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+            if icon_o > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                 emit_snapshot_inline_icon(rec, Some(i), pi.icon, kind, [at[0], at[1], drawn, drawn], fg, icon_o, inv_s);
             }
         }
@@ -669,7 +669,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
             ];
             let drawn = px * tk;
             let img_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(img_byte, node_time));
-            if img_o > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+            if img_o > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                 emit_snapshot_inline_image(rec, Some(i), &pixels, at, [drawn, drawn], img_o, inv_s, shown, shown_x);
             }
         }
@@ -691,7 +691,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
             }
             if let Some(pixels) = &b.image {
                 let bare_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, node_time));
-                if bare_o > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                if bare_o > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     emit_snapshot_inline_image(rec, Some(i), pixels, at, drawn, bare_o, inv_s, shown, shown_x);
                 }
                 continue;
@@ -701,7 +701,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
             if drawn[0] <= 1e-4 { continue; }
             let kind = crate::runtime::hooks::icon_kind(&mut self.text, icon);
             let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, node_time));
-            if icon_o > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+            if icon_o > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                 emit_snapshot_inline_icon(rec, Some(i), icon, kind, [at[0], at[1], drawn[0], drawn[0]], fg, icon_o, inv_s);
             }
         }
@@ -723,7 +723,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
         look: &crate::HelpLook,
     ) {
         use crate::runtime::input::help::draw::TipCap;
-        if self.paint.fast.snapshot.is_none() || alpha <= 0.0005 { return; }
+        if self.paint.fast.get().is_none_or(|fast| fast.snapshot.is_none()) || alpha <= 0.0005 { return; }
         let (inv_s, [pad_x, pad_y], key) = (inv_scale(s), look.padding, look.key);
         let at_k = |p: [f32; 2]| [pivot[0] + (p[0] - pivot[0]) * k, pivot[1] + (p[1] - pivot[1]) * k];
         let rect_k = |r: [f32; 4]| { let [x, y] = at_k([r[0], r[1]]); [x, y, r[2] * k, r[3] * k] };
@@ -748,7 +748,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
             let mut at = full[0] + pad_x * s;
             let words_at = if rtl { full[0] + full[2] - pad_x * s - row.tw * s } else { at };
             if !row.words_text.is_empty() {
-                if scale_color_alpha(look.ink, alpha).a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                if scale_color_alpha(look.ink, alpha).a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     let shift = if row.layout.is_rtl() { (wrap - row.keys_w).max(1.0) * s - row.layout.full_width() } else { 0.0 };
                     let origin = at_k([words_at - shift, top + ((row.ch - row.th) * 0.5 * s).round()]);
                     emit_text(rec, &row.layout, &row.words_text, row_line, origin, look.font, &words_fb, look.ink);
@@ -761,7 +761,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                 let cw = cap_item.width();
                 let cap = [at, top + ((row.ch - key.height) * 0.5 * s).round(), cw * s, key.height * s].map(|v| v.round());
                 let (cap_r, cap_fill) = (rect_k(cap), scale_color_alpha(key.fill, alpha));
-                if cap_r[2] > 0.0 && cap_r[3] > 0.0 && cap_fill.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                if cap_r[2] > 0.0 && cap_r[3] > 0.0 && cap_fill.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     rec.push(PaintCommand::Fill {
                         element_index: None, key: None, role: "tooltip_keycap",
                         shape: rounded_box_pt(cap_r, [key.radius * s * k; 4], inv_s),
@@ -770,7 +770,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                 }
                 match cap_item {
                     TipCap::Text(label, layout, _) => {
-                        if !label.is_empty() && scale_color_alpha(key.ink, alpha).a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                        if !label.is_empty() && scale_color_alpha(key.ink, alpha).a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                             let origin = [cap[0] + ((cap[2] - layout.full_width()) * 0.5).round(), cap[1] + ((cap[3] - layout.height()) * 0.5).round()];
                             emit_text(rec, layout, label, 0, at_k(origin), key.font, &key_fb, key.ink);
                         }
@@ -780,7 +780,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                         if exact > 1e-4 && drawn > 1e-4 && icon_o > 0.0005 {
                             let pos = at_k([cap[0] + ((cap[2] - exact) * 0.5).round(), cap[1] + ((cap[3] - exact) * 0.5).round()]);
                             let kind = crate::runtime::hooks::icon_kind(&mut self.text, icon);
-                            if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                            if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                                 emit_snapshot_inline_icon(rec, None, icon, kind, [pos[0], pos[1], drawn, drawn], Color { a: 1.0, ..key.ink }, icon_o, inv_s);
                             }
                         }

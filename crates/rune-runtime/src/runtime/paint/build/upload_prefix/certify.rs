@@ -33,11 +33,10 @@ fn prev_inh_cold_of<'a>(k: &'a PaintKeep, h: &Inh) -> &'a InhCold {
 /// `sticky_frame`) exported by container node `i` (previously `o`) to its children.
 #[doc(hidden)] pub fn exported_inh_exact_eq(rt: &RuntimeCore, i: usize, o: usize) -> bool {
     #[cfg(any(test, feature = "test-helpers"))]
-    rt.paint
-        .fast
-        .upload_prefix
-        .inh_eq_calls
-        .set(rt.paint.fast.upload_prefix.inh_eq_calls.get() + 1);
+    {
+        let calls = &rt.paint.fast.or_init().upload_prefix.inh_eq_calls;
+        calls.set(calls.get() + 1);
+    }
     let k = rt.paint.keep.or_init();
     let (Some(cur), Some(prev)) = (rt.paint.inh_scratch.get(i), k.inh.get(o)) else {
         return false;
@@ -144,9 +143,12 @@ fn debug_assert_certified_slice(
 
 impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
     fn compute_certified_upload_prefix(&self) -> spans::CertifiedUploadRanges {
-        let t = &self.paint.fast.upload_prefix;
+        let Some(fast) = self.paint.fast.get() else {
+            return spans::CertifiedUploadRanges::EMPTY;
+        };
+        let t = &fast.upload_prefix;
         let k = self.paint.keep.or_init();
-        let tree_order = self.paint.fast.last_build_tree_order;
+        let tree_order = fast.last_build_tree_order;
         if t.prev_stream_gen == 0
             || k.unshifted_kept == 0
             || self.instances.len() < MIN_UPLOAD_PREFIX_INSTANCES

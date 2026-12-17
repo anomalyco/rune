@@ -435,7 +435,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             }
             if !self.paint.is_masked_snapshot_pass() {
                 if matches!(self.paint.node_image, paint_keep::NodeImage::Unkeepable) {
-                    self.paint.fast.had_unkeepable_image = true;
+                    self.paint.fast.or_insert().had_unkeepable_image = true;
                 }
                 // Do not keep nodes inside an `El::rotate` layer: `Inh::turn` hashes a per-frame
                 // `turn_scratch` index (not its affine matrix), and `keep_copy` does not restore

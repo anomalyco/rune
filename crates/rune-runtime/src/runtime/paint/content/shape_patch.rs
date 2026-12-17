@@ -153,72 +153,28 @@ use super::*;
     #[doc(hidden)] pub quiet_loop_patches: u64,
 }
 
-impl crate::runtime::paint::state::PaintEngineSlot for PaintFastState {
-    #[inline(always)]
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+impl PaintStateShapePatchExt for crate::runtime::paint::state::PaintState {
+    #[inline]
+    fn fast(&self) -> Option<&PaintFastState> {
+        self.fast.get()
     }
 
-    #[inline(always)]
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
+    #[inline]
+    fn fast_mut(&mut self) -> Option<&mut PaintFastState> {
+        self.fast.get_mut()
+    }
+
+    #[inline]
+    fn fast_or_insert(&mut self) -> &mut PaintFastState {
+        self.fast.or_insert()
     }
 }
 
-impl std::ops::Deref for crate::runtime::paint::state::PaintFastSlot {
-    type Target = PaintFastState;
-
-    #[inline]
-    fn deref(&self) -> &PaintFastState {
-        self.get_or_init_slot(|| {
-            Box::<PaintFastState>::default()
-                as Box<dyn crate::runtime::paint::state::PaintEngineSlot>
-        })
-        .as_any()
-        .downcast_ref::<PaintFastState>()
-        .expect("PaintState::fast slot must hold PaintFastState")
-    }
-}
-
-impl std::ops::DerefMut for crate::runtime::paint::state::PaintFastSlot {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut PaintFastState {
-        self.get_or_init_slot_mut(|| {
-            Box::<PaintFastState>::default()
-                as Box<dyn crate::runtime::paint::state::PaintEngineSlot>
-        })
-        .as_any_mut()
-        .downcast_mut::<PaintFastState>()
-        .expect("PaintState::fast slot must hold PaintFastState")
-    }
-}
-
-impl crate::runtime::paint::state::PaintState {
-    #[inline]
-    #[doc(hidden)]
-    pub fn fast(&self) -> Option<&PaintFastState> {
-        self.fast_slot()
-            .and_then(|slot| slot.as_any().downcast_ref::<PaintFastState>())
-    }
-
-    #[inline]
-    #[doc(hidden)]
-    pub fn fast_mut(&mut self) -> Option<&mut PaintFastState> {
-        self.fast_slot_mut()
-            .and_then(|slot| slot.as_any_mut().downcast_mut::<PaintFastState>())
-    }
-
-    #[inline]
-    #[doc(hidden)]
-    pub fn fast_or_insert(&mut self) -> &mut PaintFastState {
-        self.fast_slot_or_insert_with(|| {
-            Box::<PaintFastState>::default()
-                as Box<dyn crate::runtime::paint::state::PaintEngineSlot>
-        })
-        .as_any_mut()
-        .downcast_mut::<PaintFastState>()
-        .expect("PaintState::fast slot must hold PaintFastState")
-    }
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateShapePatchExt {
+    fn fast(&self) -> Option<&PaintFastState>;
+    fn fast_mut(&mut self) -> Option<&mut PaintFastState>;
+    fn fast_or_insert(&mut self) -> &mut PaintFastState;
 }
 
 impl PaintFastState {
@@ -509,7 +465,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         own_faded: bool,
         in_open_layer: bool,
     ) {
-        let pending = self.paint.fast.pending_shape_slot.take();
+        let pending = self.paint.fast.get_mut().and_then(|fast| fast.pending_shape_slot.take());
         let n = &self.tree.nodes[i];
         let is_versioned = n
             .vis
@@ -523,11 +479,11 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         let node_id = n.id;
         let node_epoch = n.epoch;
         if self.paint.keep.or_init().in_lifted {
-            self.paint.fast.shape_slots.remove(&node_id);
+            if let Some(fast) = self.paint.fast.get_mut() { fast.shape_slots.remove(&node_id); }
             return;
         }
         let Some((rec_inst0, rec_inh)) = self.paint.keep.or_init().recording_header(i) else {
-            self.paint.fast.shape_slots.remove(&node_id);
+            if let Some(fast) = self.paint.fast.get_mut() { fast.shape_slots.remove(&node_id); }
             return;
         };
         let in_open_cycle = self.paint.keep.or_init().cycles.has_open_cycle();
@@ -565,22 +521,24 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
                 post: ShapePostArgs::default(),
             },
         };
-        self.paint.fast.shape_slots.insert(node_id, slot);
+        self.paint.fast.or_insert().shape_slots.insert(node_id, slot);
     }
 
     /// Drops cached slots and per-window painted revisions for unmounted or non-versioned nodes at
     /// end of paint in O(N) time.
     #[inline]
     fn prune_versioned_shape_slots(&mut self) {
-        if self.paint.fast.shape_slots.is_empty() && self.paint.fast.painted_revs.is_empty() { return; }
+        if self.paint.fast.get().is_none_or(|fast| fast.shape_slots.is_empty() && fast.painted_revs.is_empty()) { return; }
         self.prune_versioned_shape_slots_cold();
     }
     #[cold]
     #[inline(never)]
     fn prune_versioned_shape_slots_cold(&mut self) {
         if !self.tree.has_versioned_shapes() {
-            self.paint.fast.shape_slots.clear();
-            self.paint.fast.painted_revs.clear();
+            if let Some(fast) = self.paint.fast.get_mut() {
+                fast.shape_slots.clear();
+                fast.painted_revs.clear();
+            }
             return;
         }
         let nodes = &self.tree.nodes;
@@ -593,19 +551,20 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
                 .and_then(|vc| vc.shape_builder.as_ref())
                 .is_some_and(|sb| sb.is_versioned())
         };
-        self.paint.fast.shape_slots.retain(|id, _| is_mounted_versioned(id));
-        self.paint.fast.painted_revs.retain(|id, _| is_mounted_versioned(id));
+        if let Some(fast) = self.paint.fast.get_mut() {
+            fast.shape_slots.retain(|id, _| is_mounted_versioned(id));
+            fast.painted_revs.retain(|id, _| is_mounted_versioned(id));
+        }
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     fn last_repaint_spliced(&self) -> bool {
-        self.paint.fast.last_repaint_spliced
+        self.paint.fast.get().is_some_and(|fast| fast.last_repaint_spliced)
     }
 
     fn splice_frame_preconditions(&self) -> bool {
-        self.paint.fast.can_reuse_keep_same_frame()
+        self.paint.fast.get().is_none_or(|fast| fast.can_reuse_keep_same_frame() && !fast.had_painted_loop)
             && self.quiet_splice_frame_preconditions()
-            && !self.paint.fast.had_painted_loop
             && !self.paint.animated_icons_shown()
     }
 
@@ -669,7 +628,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         let scale_bits = s.to_bits();
         let srgb = self.paint.srgb_blend;
         let inst_len = self.instances.len();
-        let mut scratch = std::mem::take(&mut self.paint.fast.splice_scratch);
+        let mut scratch = self.paint.fast.get_mut().map_or_else(Vec::new, |fast| std::mem::take(&mut fast.splice_scratch));
         scratch.clear();
         let mut patches = Vec::with_capacity(self.tree.versioned_shape_nodes.len());
         let mut ok = true;
@@ -689,7 +648,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.or_init().leaf_splice_info(i) else {
                 ok = false; break;
             };
-            let Some(&slot) = self.paint.fast.shape_slots.get(&n.id) else { ok = false; break };
+            let Some(&slot) = self.paint.fast.get().and_then(|fast| fast.shape_slots.get(&n.id)) else { ok = false; break };
             let Some(inh) = self.paint.inh_scratch.get(i).copied() else { ok = false; break };
             let in_cached_subtree = self.tree.has_cache
                 && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
@@ -787,7 +746,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         self.clear_versioned_shape_frame_revs();
         if !ok {
             scratch.clear();
-            self.paint.fast.splice_scratch = scratch;
+            if scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = scratch; }
             return Err("versioned shape changed");
         }
         Ok(LoopShapePlan { patches, scratch })
@@ -807,7 +766,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             }
         }
         plan.scratch.clear();
-        self.paint.fast.splice_scratch = plan.scratch;
+        if plan.scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = plan.scratch; }
     }
 
     /// Commits planned same-length shape splices into `self.instances` inside `loop_step`,
@@ -832,10 +791,10 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
                     if p.mark != 0 { self.paint.has_compositor_markers = true; }
                 }
             }
-            if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
+            if let Some(slot) = self.paint.fast.get_mut().and_then(|fast| fast.shape_slots.get_mut(&p.node_id)) {
                 slot.had_overlaps = p.new_overlaps;
             }
-            self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
+            self.paint.fast.or_insert().record_painted_rev(p.node_id, p.node_epoch, p.rev);
             self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
             if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
@@ -849,10 +808,10 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             // `held_paint` instead of falling back to full `Damage::plan`; missed-drawable safety
             // is preserved by re-including `cycles.spliced_shape_ranges` in `patched` until the
             // next full paint or `bump_paint`. Preserve `upload_prefix` for the enclosing loop step.
-            self.paint.fast.clear_idle_stamp();
+            if let Some(fast) = self.paint.fast.get_mut() { fast.clear_idle_stamp(); }
         }
         plan.scratch.clear();
-        self.paint.fast.splice_scratch = plan.scratch;
+        if plan.scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = plan.scratch; }
         if self.has_dirty_active_shape() {
             self.frame.live.waker().notify();
             if !self.frame.live.visible() { self.frame.live.set(); }

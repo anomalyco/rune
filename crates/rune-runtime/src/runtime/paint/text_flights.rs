@@ -1,12 +1,14 @@
 //! Text flights drawn as an overlay of glyph instances, from their source text to their landed text.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
-impl state::PaintState {
+impl PaintStateTextFlightsExt for state::PaintState {
     /// All destination rectangles below come from this frame's completed growth/scroll build.
     /// The overlay only writes draw instances, never layout or app state.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn draw_text_flights(
+    fn draw_text_flights(
         &mut self,
         flights: &mut Vec<TextFlight>,
         nodes: &[Node],
@@ -114,4 +116,10 @@ impl state::PaintState {
         });
         !flights.is_empty()
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateTextFlightsExt {
+    fn draw_text_flights(&mut self, flights: &mut Vec<TextFlight>, nodes: &[Node], tables: &types::NodeTables, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool;
+    fn draw_text_flights_cold(&mut self, flights: &mut Vec<TextFlight>, nodes: &[Node], tables: &types::NodeTables, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool;
 }

@@ -563,14 +563,24 @@ impl RuntimeCore {
             && !live_size.layout_reads_moved
             && !self.settled
             && self.commit.commits == commits0;
-        self.paint.fast.frame_quiet = frame_no_commit && !live_mutated && !self.live_pending();
-        self.paint.fast.frame_pixels_candidate = frame_no_commit && !live_mutated;
-        self.paint.fast.frame_active_shape_candidate = frame_no_commit
+        let frame_quiet = frame_no_commit && !live_mutated && !self.live_pending();
+        let frame_pixels_candidate = frame_no_commit && !live_mutated;
+        let frame_active_shape_candidate = frame_no_commit
             && !frame_had_input
             && !live_mutated
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready();
+        if frame_quiet || frame_pixels_candidate || frame_active_shape_candidate {
+            let fast = self.paint.fast.or_insert();
+            fast.frame_quiet = frame_quiet;
+            fast.frame_pixels_candidate = frame_pixels_candidate;
+            fast.frame_active_shape_candidate = frame_active_shape_candidate;
+        } else if let Some(fast) = self.paint.fast.get_mut() {
+            fast.frame_quiet = false;
+            fast.frame_pixels_candidate = false;
+            fast.frame_active_shape_candidate = false;
+        }
         let mut animating = self.step_motion(app, dt, instant_scroll, commits0 == 0 || instant_scroll);
         let mut extra_anim =
             live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();

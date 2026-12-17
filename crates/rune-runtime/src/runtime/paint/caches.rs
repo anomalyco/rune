@@ -1,5 +1,5 @@
-//! Typed `PaintEngineSlot` storage and extension-trait accessors for the six lazy cache fields on
-//! [`PaintState`] (`pixel_snap`, `static_scales`, `keep`, `node_caches`, `text_quads` /
+//! Typed `PaintEngineSlot` storage and extension-trait accessors for the seven lazy paint slots on
+//! [`PaintState`] (`fast`, `pixel_snap`, `static_scales`, `keep`, `node_caches`, `text_quads` /
 //! `isolated_text_quads`, and `gradient_glyphs`).
 //!
 //! Keeping these concrete wrappers, downcasts, and [`PaintState`] cache helpers here decouples
@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::any::Any;
 
 use rune_motion::{NodeId, Scene};
@@ -17,13 +19,15 @@ use crate::runtime::types::TreeState;
 
 use super::cache_layer::{NodeCache, ScaleSettle};
 use super::content::GradientGlyphCache;
+use super::content::shape_patch::PaintFastState;
 use super::keep::{PaintKeep, rest_paint_state};
 use super::pixel_snap::Glides;
 use super::quads::TextQuads;
 #[cfg(debug_assertions)]
 use super::state::BitVec;
 use super::state::{
-    GradientGlyphsSlot, NodeCachesSlot, PaintEngineSlot, PaintKeepSlot, PaintState, PixelSnapSlot,
+    GradientGlyphsSlot, NodeCachesSlot, PaintEngineSlot, PaintFastSlot, PaintKeepSlot, PaintState,
+    PixelSnapSlot,
     StaticScalesSlot, TextQuadsSlot, scratch,
 };
 
@@ -126,6 +130,7 @@ macro_rules! impl_paint_slot {
     };
 }
 
+impl_paint_slot!(PaintFastSlot, PaintFastBox(PaintFastState), PaintFastState::default());
 impl_paint_slot!(PixelSnapSlot, PixelSnapBox(Glides), Glides::default());
 impl_paint_slot!(
     StaticScalesSlot,
@@ -145,11 +150,10 @@ impl_paint_slot!(
     GradientGlyphCache::new()
 );
 
-impl PaintState {
+impl PaintStateCachesExt for PaintState {
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn rest(
+    fn rest(
         &mut self,
         live_nodes: usize,
         live_inst: usize,
@@ -202,8 +206,7 @@ impl PaintState {
     /// Releases persistent isolated-paint quad cache and pooled scratch buffers (on idle rest or
     /// hidden-window cleanup).
     #[inline]
-    #[doc(hidden)]
-    pub fn clear_isolated_caches(&mut self) {
+    fn clear_isolated_caches(&mut self) {
         if let Some(isolated) = self.isolated_text_quads.get_mut() {
             isolated.clear();
         }
@@ -217,8 +220,7 @@ impl PaintState {
     /// Debug builds: total `PaintKeep` self-check mismatches observed (both unshifted and
     /// scroll-shifted copies). Always `0` in release builds.
     #[inline]
-    #[doc(hidden)]
-    pub fn keep_check_mismatches(&self) -> usize {
+    fn keep_check_mismatches(&self) -> usize {
         #[cfg(debug_assertions)]
         {
             self.keep
@@ -231,32 +233,28 @@ impl PaintState {
         }
     }
 
-    #[doc(hidden)]
-    pub fn reset_keep_frame_counts(&mut self) {
+    fn reset_keep_frame_counts(&mut self) {
         if let Some(keep) = self.keep.get_mut() {
             keep.frame_hits = 0;
             keep.frame_misses = 0;
         }
     }
 
-    #[doc(hidden)]
-    pub fn keep_frame_counts(&self) -> (u32, u32) {
+    fn keep_frame_counts(&self) -> (u32, u32) {
         self.keep
             .get()
             .map_or((0, 0), |keep| (keep.frame_hits, keep.frame_misses))
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)]
-    pub fn keep_last_kept(&self) -> usize {
+    fn keep_last_kept(&self) -> usize {
         self.keep.get().map_or(0, |keep| keep.last_kept)
     }
 
     /// Debug builds: copy kept subtrees instead of repainting them for the self-check. No-op in release.
     #[inline]
     #[cfg_attr(not(debug_assertions), allow(unused_variables))]
-    #[doc(hidden)]
-    pub fn set_paint_keep_copies(&mut self, copies: bool) {
+    fn set_paint_keep_copies(&mut self, copies: bool) {
         #[cfg(debug_assertions)]
         {
             if copies {
@@ -270,8 +268,7 @@ impl PaintState {
     /// Debug builds: opt into panicking on any `PaintKeep` self-check mismatch. No-op in release.
     #[inline]
     #[cfg_attr(not(debug_assertions), allow(unused_variables))]
-    #[doc(hidden)]
-    pub fn set_paint_keep_strict(&mut self, strict: bool) {
+    fn set_paint_keep_strict(&mut self, strict: bool) {
         #[cfg(debug_assertions)]
         {
             if strict {
@@ -284,20 +281,17 @@ impl PaintState {
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
-    #[doc(hidden)]
-    pub fn keep_mut(&mut self) -> &mut PaintKeep {
+    fn keep_mut(&mut self) -> &mut PaintKeep {
         self.keep.or_insert()
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn scale_settling(&self) -> bool {
+    fn scale_settling(&self) -> bool {
         self.scale_frame.is_some() || self.pixel_snap.get().is_some_and(Glides::easing)
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn prune_static_scales(&mut self, scene: &Scene) {
+    fn prune_static_scales(&mut self, scene: &Scene) {
         if let Some(scales) = self.static_scales.get_mut()
             && !scales.is_empty()
         {
@@ -306,8 +300,7 @@ impl PaintState {
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn record_static_scale_target(&mut self, id: NodeId, target: f32) {
+    fn record_static_scale_target(&mut self, id: NodeId, target: f32) {
         self.static_scales
             .or_insert()
             .insert(id, ScaleSettle::Still(target));
@@ -315,16 +308,14 @@ impl PaintState {
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
-    #[doc(hidden)]
-    pub fn tracks_static_scale(&self, id: NodeId) -> bool {
+    fn tracks_static_scale(&self, id: NodeId) -> bool {
         self.static_scales
             .get()
             .is_some_and(|scales| scales.contains_key(&id))
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn prune_caches(
+    fn prune_caches(
         &mut self,
         has_cache: bool,
         scene: &Scene,
@@ -352,38 +343,33 @@ impl PaintState {
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn begin_frame(&mut self) {
+    fn begin_frame(&mut self) {
         self.keep.or_insert().frame += 1;
         self.drawn_rect_wrote = false;
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+    fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         if let Some(keep) = self.keep.get_mut() {
             keep.moved.extend(ids);
         }
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn note_cycle_other_deadline(&mut self) {
+    fn note_cycle_other_deadline(&mut self) {
         if let Some(keep) = self.keep.get_mut() {
             keep.cycles.other_deadline();
         }
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn take_cycle_check_clock(&mut self) -> Option<f64> {
+    fn take_cycle_check_clock(&mut self) -> Option<f64> {
         self.keep
             .get_mut()
             .and_then(|keep| keep.cycles.check_clock.take())
     }
 
-    #[doc(hidden)]
-    pub fn take_cycle_check_t(&mut self) -> Option<f64> {
+    fn take_cycle_check_t(&mut self) -> Option<f64> {
         self.keep
             .get_mut()
             .and_then(|keep| keep.cycles.check_t.take())
@@ -391,16 +377,14 @@ impl PaintState {
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
-    #[doc(hidden)]
-    pub fn text_quad_count(&self) -> usize {
+    fn text_quad_count(&self) -> usize {
         self.text_quads.get().map_or(0, TextQuads::len)
     }
 
     /// Copies `keep.drawn_scale[o..o + len]` into `self.drawn_scale[i..i + len]` while keeping
     /// `self.drawn_scale` empty whenever all copied and current scales are `1.0`.
     #[inline]
-    #[doc(hidden)]
-    pub fn copy_kept_drawn_scale(&mut self, i: usize, o: usize, len: usize) {
+    fn copy_kept_drawn_scale(&mut self, i: usize, o: usize, len: usize) {
         if len == 0 {
             return;
         }
@@ -426,8 +410,7 @@ impl PaintState {
 
     /// Copies `keep.seen[o..o + len]` into `self.seen[i..i + len]`.
     #[inline]
-    #[doc(hidden)]
-    pub fn copy_kept_seen(&mut self, i: usize, o: usize, len: usize) {
+    fn copy_kept_seen(&mut self, i: usize, o: usize, len: usize) {
         if let Some(keep) = self.keep.get_mut() {
             self.seen.copy_range_from(i, &keep.seen, o, len);
             keep.copy_scene_stamps(i, o, len);
@@ -438,8 +421,7 @@ impl PaintState {
     /// treating empty lazy buffers as all `1.0`.
     #[cfg(debug_assertions)]
     #[inline]
-    #[doc(hidden)]
-    pub fn kept_drawn_scale_eq(&self, r: usize, o: usize, len: usize) -> bool {
+    fn kept_drawn_scale_eq(&self, r: usize, o: usize, len: usize) -> bool {
         let cur = &self.drawn_scale;
         let prev = self
             .keep
@@ -456,10 +438,43 @@ impl PaintState {
     /// Debug self-check: compares `self.seen[r..r + len]` with `keep.seen[o..o + len]`.
     #[cfg(debug_assertions)]
     #[inline]
-    #[doc(hidden)]
-    pub fn kept_seen_eq(&self, r: usize, o: usize, len: usize) -> bool {
+    fn kept_seen_eq(&self, r: usize, o: usize, len: usize) -> bool {
         let empty = BitVec::new();
         self.seen
             .range_eq(r, self.keep.get().map_or(&empty, |keep| &keep.seen), o, len)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateCachesExt {
+    fn rest(&mut self, live_nodes: usize, live_inst: usize, live_hits: [usize; 5], live_marks: usize, live_sticky_frames: usize, idle_rest: bool, tree: &TreeState);
+    fn clear_isolated_caches(&mut self);
+    fn keep_check_mismatches(&self) -> usize;
+    fn reset_keep_frame_counts(&mut self);
+    fn keep_frame_counts(&self) -> (u32, u32);
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn keep_last_kept(&self) -> usize;
+    fn set_paint_keep_copies(&mut self, copies: bool);
+    fn set_paint_keep_strict(&mut self, strict: bool);
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn keep_mut(&mut self) -> &mut PaintKeep;
+    fn scale_settling(&self) -> bool;
+    fn prune_static_scales(&mut self, scene: &Scene);
+    fn record_static_scale_target(&mut self, id: NodeId, target: f32);
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn tracks_static_scale(&self, id: NodeId) -> bool;
+    fn prune_caches(&mut self, has_cache: bool, scene: &Scene, resident_caches: &mut std::collections::HashMap<u64, u64>);
+    fn begin_frame(&mut self);
+    fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>);
+    fn note_cycle_other_deadline(&mut self);
+    fn take_cycle_check_clock(&mut self) -> Option<f64>;
+    fn take_cycle_check_t(&mut self) -> Option<f64>;
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn text_quad_count(&self) -> usize;
+    fn copy_kept_drawn_scale(&mut self, i: usize, o: usize, len: usize);
+    fn copy_kept_seen(&mut self, i: usize, o: usize, len: usize);
+    #[cfg(debug_assertions)]
+    fn kept_drawn_scale_eq(&self, r: usize, o: usize, len: usize) -> bool;
+    #[cfg(debug_assertions)]
+    fn kept_seen_eq(&self, r: usize, o: usize, len: usize) -> bool;
 }

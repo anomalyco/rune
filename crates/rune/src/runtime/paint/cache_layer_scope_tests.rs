@@ -63,7 +63,7 @@ fn paint_hash_of<S: 'static>(rt: &Runtime<S>, id: NodeId) -> u64 {
 /// Runs a frame and verifies `RuntimeCore::build` actually executed (never vacuously skipped).
 fn frame_painted<S: 'static>(rt: &mut Runtime<S>, dt: f64, label: &str) {
     let before = rt.core().paint_count();
-    rt.paint.fast.idle_stamp = None;
+    if let Some(fast) = rt.paint.fast.get_mut() { fast.idle_stamp = None; }
     rt.frame(dt);
     assert!(rt.core().paint_count() > before, "{label}: expected paint pass to run");
 }

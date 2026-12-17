@@ -44,7 +44,7 @@ fn place_inline_image(
     if visible {
         if let Some((image, next)) = images.place_at(pixels, [rect[2], rect[3]], Some(now)) {
             if let Some(at) = next {
-                paint.fast.had_unkeepable_image = true;
+                paint.fast.or_insert().had_unkeepable_image = true;
                 *inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
             }
             let mut flags = placed_image_flags(&image);
@@ -63,7 +63,7 @@ fn place_inline_image(
             });
             return;
         }
-        paint.fast.had_unkeepable_image = true;
+        paint.fast.or_insert().had_unkeepable_image = true;
     }
     if paint.is_capturing_retained() && rect[2] > 0.0 && rect[3] > 0.0 {
         paint.note_unpainted_retained_capture_px(
@@ -551,7 +551,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
             let drawn = px * tk;
             let (w, h) = pixels.size();
             if w == 0 || h == 0 {
-                self.paint.fast.had_unkeepable_image = true;
+                self.paint.fast.or_insert().had_unkeepable_image = true;
                 continue;
             }
             let mut rect = inline_image_rect(at, glide, [drawn, drawn], [w as f32, h as f32], resting_image);
@@ -583,7 +583,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
                     place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, pixels, rect, radii, bare_o, now, clip, fade, shown, shown_x, &mut inline_image_wake, invert_inline);
                     continue;
                 }
-                self.paint.fast.had_unkeepable_image = true;
+                self.paint.fast.or_insert().had_unkeepable_image = true;
             }
             let Some(icon) = pill.icon else { continue };
             let pill_fg = pill.fg.unwrap_or(color);

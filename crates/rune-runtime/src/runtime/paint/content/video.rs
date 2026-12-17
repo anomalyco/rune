@@ -3,7 +3,8 @@
 //! dead-strip the media paint and GPU surface pipeline under LTO.
 
 use std::sync::Arc;
-use crate::runtime::paint::PaintSlotExt;
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use super::*;
 

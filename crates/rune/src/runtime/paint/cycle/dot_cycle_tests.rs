@@ -450,7 +450,7 @@ fn dot_cycle_raised_modal_fallback_keeps_paint_keep_sound() {
     rt.frame(0.0);
 
     assert!(rt.core().tree.has_raise);
-    assert!(rt.core().paint.fast.last_build_tree_order);
+    assert!(rt.core().paint.fast.or_init().last_build_tree_order);
     assert!(rt.core().paint.host_dot_cycles().is_empty(), "raised overlay must force GPU fallback");
     assert_eq!(gpu_dot_instances(&rt).len(), 25, "Frame 0 fallback must splice 25 GPU dots");
 

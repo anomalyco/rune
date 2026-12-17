@@ -75,7 +75,7 @@ fn quiet_repaint_splice_under_tree_order_splices_zero_shift_and_refuses_shifting
     };
 
     let (mut rt, rev, extra) = make();
-    assert!(rt.core().paint.fast.last_build_tree_order);
+    assert!(rt.core().paint.fast.or_init().last_build_tree_order);
     assert!(rt.core().tree.has_raise);
 
     // 1. Zero-shift quiet promotion (`Hold` -> `Live`) splices in place under tree_order + raise.
@@ -245,7 +245,7 @@ fn quiet_repaint_shifting_splice_declines_with_kept_dot_cycles_without_underflow
         rt.core_mut().set_paint_keep_force_copy(true);
         rt.frame(0.0);
         assert!(!rt.core().paint.keep.or_init().dot_cycles.is_empty());
-        assert!(!rt.core().paint.fast.had_painted_loop);
+        assert!(!rt.core().paint.fast.or_init().had_painted_loop);
 
         // Zero-shift splice beside disjoint kept DotCycle succeeds cleanly.
         rev.set(1);
@@ -427,7 +427,7 @@ fn paint_cycle_tick_tree_order_open_layer_advances_paint_id_for_arm_cycle() {
 
     let (mut web, rev) = make();
     let (mut ordinary, ord_rev) = make();
-    assert!(web.core().paint.fast.last_build_tree_order);
+    assert!(web.core().paint.fast.or_init().last_build_tree_order);
     assert!(web.core().tree.has_raise);
     assert!(
         web.core()
@@ -529,7 +529,7 @@ fn quiet_promotion_splices_and_preserves_keep_across_real_hover_interaction() {
     RuntimeCore::with_passive_shape_mode_in(&mut rt, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
         r.frame(DT);
     });
-    assert!(rt.core().paint.fast.last_build_interaction, "Hold pass must trigger real hover interaction");
+    assert!(rt.core().paint.fast.or_init().last_build_interaction, "Hold pass must trigger real hover interaction");
     let build_before = rt.core().tree.build_gen;
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
     assert!(rt.core().last_repaint_spliced(), "isolated leaf splice must succeed under real hover interaction");
@@ -553,7 +553,7 @@ fn quiet_promotion_splices_and_preserves_keep_across_real_hover_interaction() {
         RuntimeCore::with_passive_shape_mode_in(r, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
             r.frame(DT);
         });
-        assert!(r.core().paint.fast.last_build_interaction);
+        assert!(r.core().paint.fast.or_init().last_build_interaction);
     }
     full_ref.core_mut().paint.keep.or_insert().off_once = true;
     assert!(rt2.core_mut().repaint_dirty_versioned_shapes());

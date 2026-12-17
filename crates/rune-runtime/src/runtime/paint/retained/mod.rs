@@ -305,11 +305,12 @@ impl PaintRetainedCoreExt for RuntimeCore {
         let mask_start = self.paint.layer_masks.len();
         let material_start = self.paint.materials.len();
 
-        self.paint.fast.retained_unshiftable_shape = false;
-        self.paint.fast.retained_unquantized_tri = false;
-        self.paint.fast.retained_parent_rigid = args.parent_rigid;
-        self.paint.fast.retained_outer_fade = args.fade;
-        self.paint.fast.retained_outer_fade_origin = args.fade_origin;
+        let fast = self.paint.fast.or_insert();
+        fast.retained_unshiftable_shape = false;
+        fast.retained_unquantized_tri = false;
+        fast.retained_parent_rigid = args.parent_rigid;
+        fast.retained_outer_fade = args.fade;
+        fast.retained_outer_fade_origin = args.fade_origin;
         let prefer_threaded = early_fallback.is_none() && spec.prefer_threaded;
         let bridge = self.ensure_present_bridge_inner(prefer_threaded);
         bridge.open_fallback_baked = baked.map(|b| (i, b.gliding, b.scroll_delta, b.moving));

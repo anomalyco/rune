@@ -94,11 +94,11 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
     assert!(blink_due > fast.core().clock + 0.1);
 
     let build0 = fast.core().tree.build_gen;
-    let patches0 = fast.core().paint.fast.quiet_loop_patches;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
 
     // 1. Quiet frames while `self.clock < blink_due` (Visible phase) patch in place without vetoing.
     for step in 1..=5u64 {
-        reference.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         assert!(fast.frame(DT));
         assert!(reference.frame(DT));
         assert_eq!(
@@ -106,7 +106,7 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
             build0,
             "step {step}: focused composer must not veto quiet loop patch before blink_due"
         );
-        assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches0 + step);
+        assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + step);
         assert_bit_identical(&fast, &reference, &format!("hard blink visible step {step}"));
         assert_eq!(
             fast.core().edit.caret_blink.due().map(|(_, d)| d),
@@ -118,7 +118,7 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
     // 2. Reaching the first blink deadline (`Visible -> Hidden`) in one exact step patches the
     //    caret in place without a full build and arms the next blink deadline without marking `cycles.mixed`.
     let dt_to_toggle = (blink_due - fast.core().clock).max(0.0);
-    reference.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     assert!(fast.frame(dt_to_toggle));
     assert!(reference.frame(dt_to_toggle));
     assert!(!fast.core().edit.caret_blink.is_visible());
@@ -127,7 +127,7 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
         build0,
         "blink toggle frame must patch hard caret in place without full build"
     );
-    assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches0 + 6);
+    assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + 6);
     assert_bit_identical(&fast, &reference, "hard blink toggle visible->hidden");
     let (_, blink_due_2) = fast
         .core()
@@ -139,9 +139,9 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
 
     // 3. Consecutive quiet frames during the Hidden phase also patch in place without vetoing.
     let build1 = fast.core().tree.build_gen;
-    let patches1 = fast.core().paint.fast.quiet_loop_patches;
+    let patches1 = fast.core().paint.fast.or_init().quiet_loop_patches;
     for step in 1..=5u64 {
-        reference.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         assert!(fast.frame(DT));
         assert!(reference.frame(DT));
         assert_eq!(
@@ -149,13 +149,13 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
             build1,
             "hidden step {step}: quiet loop patch must stay active across Hidden phase"
         );
-        assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches1 + step);
+        assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches1 + step);
         assert_bit_identical(&fast, &reference, &format!("hard blink hidden step {step}"));
     }
 
     // 4. Reaching the second blink deadline (`Hidden -> Visible`) in one exact step flips the caret back on in place.
     let dt_to_toggle_2 = (blink_due_2 - fast.core().clock).max(0.0);
-    reference.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     assert!(fast.frame(dt_to_toggle_2));
     assert!(reference.frame(dt_to_toggle_2));
     assert!(fast.core().edit.caret_blink.is_visible());
@@ -164,7 +164,7 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
         build1,
         "hidden->visible hard caret toggle must patch in place without full build"
     );
-    assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches1 + 6);
+    assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches1 + 6);
     assert_bit_identical(&fast, &reference, "hard blink toggle hidden->visible");
 }
 
@@ -254,14 +254,14 @@ fn quiet_co_splice_patches_loop_pulsing_caret_and_fixed_arity_shape_bit_identica
     assert_ne!(fast.core().motion.anim_sources() & AnimSource::LOOP, 0);
 
     let build0 = fast.core().tree.build_gen;
-    let patches0 = fast.core().paint.fast.quiet_loop_patches;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
 
     // 1. Consecutive quiet frames bumping the fixed-arity passive shape alongside the continuous
     //    cycle and pulsing caret must co-splice all three in place without running full `build()`.
     for step in 1..=6u64 {
         rev_f.set(step);
         rev_r.set(step);
-        reference.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         assert!(fast.frame(DT));
         assert!(reference.frame(DT));
         assert_eq!(
@@ -269,7 +269,7 @@ fn quiet_co_splice_patches_loop_pulsing_caret_and_fixed_arity_shape_bit_identica
             build0,
             "step {step}: loop + pulsing caret + fixed-arity shape must co-splice without rebuild"
         );
-        assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches0 + step);
+        assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + step);
         assert_ne!(
             fast.core().motion.anim_sources() & AnimSource::CARET_PULSE,
             0
@@ -283,7 +283,7 @@ fn quiet_co_splice_patches_loop_pulsing_caret_and_fixed_arity_shape_bit_identica
     extra_r.set(true);
     rev_f.set(7);
     rev_r.set(7);
-    reference.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     assert!(fast.frame(DT));
     assert!(reference.frame(DT));
     assert!(
@@ -603,7 +603,7 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
         );
 
         ordinary.core_mut().frame.test_clock_mut().unwrap().seek(now);
-        ordinary.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = ordinary.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         ordinary.frame(dt);
         assert_bit_identical(fast, ordinary, label);
     };
@@ -635,7 +635,7 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
         (58.5, [0.0; 4], Some(60.0), "quiet pre-rest Hidden"),
         (0.5, q_base_fill, None, "quiet Hidden->Resting"),
     ] {
-        ref_rt.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = ref_rt.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         assert!(!quiet.frame(dt));
         assert!(!ref_rt.frame(dt));
         assert_eq!(quiet.core().tree.build_gen, q_build0, "{label}: must skip full build");
@@ -656,7 +656,7 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
             Err("checked against an ordinary frame"),
             "{label}"
         );
-        checked.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = checked.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         checked.frame(dt);
         assert_eq!(checked.core_mut().loop_checked(), Some((0, 0.0)), "{label}");
     }

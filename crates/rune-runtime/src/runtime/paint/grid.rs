@@ -13,15 +13,17 @@
 //! where the key holds copies them, keeping the atlas pages they sample resident. A row with a
 //! colour glyph or an outline glyph (another atlas, or a record drawn per frame) always draws.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::rc::Rc;
 
 use super::*;
 use crate::el::grid::{DrawnRow, ErasedLaidRow, Grid, GridCell, GridRow};
 
-impl state::PaintState {
+impl PaintStateGridExt for state::PaintState {
     /// Paints node `node`'s grid inside its snapped box `r` (exact `r_exact`, device px edges).
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn paint_grid(
+    fn paint_grid(
         &mut self,
         node: NodeId,
         flow: crate::el::Flow,
@@ -104,7 +106,7 @@ impl state::PaintState {
             }
             let (start, glyphs) = (instances.len(), *glyph_count);
             let mut pages = Some(Vec::new());
-            let laid = Self::laid_row(text, s, row, cols * cw, flow);
+            let laid = <Self as PaintStateGridPrivExt>::laid_row(text, s, row, cols * cw, flow);
             let laid_epoch = text.text_epoch();
             if !laid.cached {
                 pages = None;
@@ -188,7 +190,14 @@ impl state::PaintState {
         }
         text.set_emit(crate::text::outline::Emit::Atlas);
     }
+}
 
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateGridExt {
+    fn paint_grid(&mut self, node: NodeId, flow: crate::el::Flow, s: f32, g: &Grid, r: [f32; 4], r_exact: [f32; 4], clip: [f32; 4], fade: [f32; 4], o: f32, glyph_count: &mut usize, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>);
+}
+
+impl PaintStateGridPrivExt for state::PaintState {
     /// Row `row`'s shaped line and cells at this scale, width, flow, and text epoch, shaped on
     /// its first paint or after [`TextSystem::text_epoch`] advances.
     fn laid_row(text: &mut TextSystem, s: f32, row: &GridRow, width_pt: f32, flow: crate::el::Flow) -> LaidRowRef {
@@ -378,6 +387,14 @@ impl state::PaintState {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait PaintStateGridPrivExt {
+    fn laid_row(text: &mut TextSystem, s: f32, row: &GridRow, width_pt: f32, flow: crate::el::Flow) -> LaidRowRef;
+    fn paint_grid_text(&mut self, s: f32, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, spec: &crate::el::TextSpec, layout: &Rc<crate::text::BrokenParagraph>, origin: [f32; 2], clip: [f32; 4], text_clip: Option<[f32; 4]>, fade: [f32; 4], o: f32, glyph_count: &mut usize, pages: &mut Option<Vec<(u16, u32)>>, bounds: &mut RowYBounds);
+    fn paint_grid_cell(&mut self, s: f32, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, cell: &GridCell, layout: &Rc<crate::text::BrokenParagraph>, origin: [f32; 2], clip: [f32; 4], fade: [f32; 4], o: f32, glyph_count: &mut usize, pages: &mut Option<Vec<(u16, u32)>>, bounds: &mut RowYBounds);
+    fn emit_grid_glyphs(&self, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, layout: &crate::text::BrokenParagraph, origin: [f32; 2], clip: [f32; 4], glyph_clip: [f32; 4], fade: [f32; 4], glyph_count: &mut usize, pages: &mut Option<Vec<(u16, u32)>>, bounds: &mut RowYBounds, fill_for: impl FnMut(&crate::text::GlyphQuad) -> [f32; 4]);
 }
 
 /// Vertical glyph clip and rounded-pen extents collected while painting a cached `DrawnRow`.

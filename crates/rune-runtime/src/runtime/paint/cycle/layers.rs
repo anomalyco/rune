@@ -24,12 +24,12 @@ impl CyclePaint {
     }
 }
 
-impl paint_state::PaintState {
+impl PaintStateCycleLayersExt for paint_state::PaintState {
     /// Closes an ordinary layer at `start`: captures its lone primitive before `end_layer` when
     /// it belongs to the open opacity-cycle subtree, runs `end_layer`, and either completes the
     /// cycle slot or shifts recorded slots on a fold. Returns `true` when `end_layer` removed the
     /// layer marker (`instances.len() < before`).
-    #[doc(hidden)] pub fn end_paint_layer(
+    fn end_paint_layer(
         &mut self, nodes: &[Node], instances: &mut Vec<Instance>,
         surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>,
         start: usize, surface_start: usize,
@@ -200,6 +200,12 @@ impl paint_state::PaintState {
             hit_scale, paint_scale: None, kind, descendants, has_rewind_target, rewind_exact,
         });
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateCycleLayersExt {
+    fn end_paint_layer(&mut self, nodes: &[Node], instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, start: usize, surface_start: usize) -> bool;
+    fn finish_cycle_layer(&mut self, nodes: &[Node], instances: &[Instance], surfaces_len: usize, start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>);
 }
 
 impl PaintCycleLayersCoreExt for RuntimeCore {

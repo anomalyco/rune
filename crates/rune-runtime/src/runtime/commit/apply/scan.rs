@@ -748,7 +748,7 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
             scene.store_mut().remove(old.id, P_SHAPE_MIX);
         }
         if let Some(new_sb) = new_sb && new_sb.carry_last_painted_from(old_sb) {
-            let local = paint.fast.carry_painted_rev_epoch(old.id, old.epoch, nodes[new_i].epoch);
+            let local = paint.fast_mut().and_then(|fast| fast.carry_painted_rev_epoch(old.id, old.epoch, nodes[new_i].epoch));
             if std::rc::Rc::strong_count(new_sb) == 1 {
                 new_sb.sync_carried_painted_rev(local);
             }

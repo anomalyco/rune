@@ -88,7 +88,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             }
             let n = &self.tree.nodes[i];
             if n.material.is_some() { self.paint.has_materials = true; }
-            if n.vis.has_surface() { self.paint.fast.had_any_surface = true; }
+            if n.vis.has_surface() { self.paint.fast.or_insert().had_any_surface = true; }
             let presented_opt = if !tree_order {
                 let next_is_child = i + 1 < n_nodes && self.tree.nodes[i + 1].parent() == Some(i);
                 match node_parent {
@@ -130,7 +130,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 self.scene.presented(node_id)
             };
             let Some(mut p) = presented_opt else { continue };
-            let masked_pose = self.paint.fast.snapshot.as_deref().and_then(|rec| rec.masked_pose(i));
+            let masked_pose = self.paint.fast.get().and_then(|fast| fast.snapshot.as_deref()).and_then(|rec| rec.masked_pose(i));
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             if let Some(mp) = masked_pose {
                 p.rect = if snap_disabled { mp.exact } else { mp.snapped };
@@ -691,7 +691,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && paint_visible;
             let loop_drawn = has_loop && (((visible || loop_vis) && (base_opacity >= 1.0 / 255.0 || painted)) || in_cache || self.paint.keep.or_init().cycles.open_slide_owns(i));
             if loop_drawn && !loop_still { self.paint.keep.or_insert().cycles.note_drawn_loop(i); }
-            if painted && (n.looping.is_some() || loop_value.is_some()) { self.paint.fast.had_painted_loop = true; }
+            if painted && (n.looping.is_some() || loop_value.is_some()) { self.paint.fast.or_insert().had_painted_loop = true; }
             debug_assert!(!pinh.anchor_hidden(), "anchored overlay {:?} reached paint without a resolved anchor", n.path);
             // Unpulled out of sight, a video still counts, so a scroll across a clip edge doesn't commit.
             #[cfg(feature = "media")]

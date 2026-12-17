@@ -27,13 +27,13 @@ use crate::runtime::rect::intersect;
 const POSE_VIRTUAL_MAX_CAPTURE_OVERSCAN_VP: f32 = 2.0;
 const POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_PT: f32 = 64.0;
 
-impl PaintState {
+impl PaintStateRetainedCoverageExt for PaintState {
     /// Returns the active device-pixel viewport window for node visibility and leaf text/image
     /// emission (`default_vp` outside retained capture). Once a scrollable capture exceeds
     /// [`POSE_MAX_RETAINED_INSTANCES`], clamps further off-screen overscan culling back to
     /// `outer_clip_px` so visible pixels finish cleanly without unbounded off-screen allocation.
     #[inline]
-    #[doc(hidden)] pub fn retained_leaf_vp_px(
+    fn retained_leaf_vp_px(
         &mut self,
         default_vp: [f32; 4],
         inst_len: usize,
@@ -64,7 +64,7 @@ impl PaintState {
     /// Records an omitted/unpainted device-pixel region `rect_px` (intersected with the node's
     /// authored inner `clip_px`) against the currently open scrollable retained capture.
     #[inline]
-    #[doc(hidden)] pub fn note_unpainted_retained_capture_px(
+    fn note_unpainted_retained_capture_px(
         &mut self,
         rect_px: [f32; 4],
         clip_px: [f32; 4],
@@ -87,6 +87,12 @@ impl PaintState {
             self.keep.or_insert().retained.mark_node_unpainted();
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateRetainedCoverageExt {
+    fn retained_leaf_vp_px(&mut self, default_vp: [f32; 4], inst_len: usize) -> [f32; 4];
+    fn note_unpainted_retained_capture_px(&mut self, rect_px: [f32; 4], clip_px: [f32; 4]);
 }
 
 impl PaintRetainedCoverageCoreExt for RuntimeCore {
