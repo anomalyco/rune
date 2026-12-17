@@ -13,6 +13,7 @@ use rune_layout::MIN_SCROLL_CULL_ROWS;
 use super::super::*;
 use super::eligibility::{
     PinContext, child_row_style_eligible, node_pins_row, row_contains_live_focus_target,
+    row_matches_reveal,
 };
 use super::{EagerCullViewport, subtree_end};
 
@@ -311,6 +312,83 @@ fn merge_dynamic_pins(
         rune_core::sort::sort_u32(&mut pinned);
     }
     pinned
+}
+
+/// Merges row ordinals (`> 0`) targeted by active `Keep`, `Reveal`, and `GlideRevealState`
+/// requests on viewport `vp_path` into `pinned_children` (kept sorted and deduplicated), leaving
+/// cached `static_pinned` metadata untouched.
+///
+/// Callers guard this behind `scroll_requests.owns(vp_path)` so steady-state commits pay zero cost.
+#[doc(hidden)] pub fn merge_scroll_request_pins(
+    nodes: &[Node],
+    list_idx: usize,
+    rows: &[RowSpan],
+    vp_path: &str,
+    scroll_requests: &crate::runtime::scroll::requests::Requests,
+    pinned_children: &mut Vec<u32>,
+) {
+    let list_path = nodes[list_idx].path.as_str();
+    let in_list = |p: &str| list_path.is_empty() || path_matches_focus(list_path, p);
+
+    let mut keep_paths: Vec<&str> = Vec::new();
+    for k in scroll_requests.keeps() {
+        if k.viewport != vp_path {
+            continue;
+        }
+        if in_list(k.path.as_str()) {
+            keep_paths.push(k.path.as_str());
+        }
+        if let Some(ref hold) = k.hold
+            && in_list(hold.path.as_str())
+        {
+            keep_paths.push(hold.path.as_str());
+        }
+        for fb in &k.fallbacks {
+            if in_list(fb.path.as_str()) {
+                keep_paths.push(fb.path.as_str());
+            }
+        }
+    }
+
+    let mut reveals: Vec<(Option<&str>, &str, Option<&str>)> = Vec::new();
+    for r in scroll_requests.reveals() {
+        if r.viewport == vp_path {
+            reveals.push((r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref()));
+        }
+    }
+    if scroll_requests.glide_reveal().viewport() == Some(vp_path)
+        && let Some(gr) = scroll_requests.glide_reveal_request()
+    {
+        reveals.push((gr.scope.as_deref(), gr.key.as_str(), gr.highlight.as_deref()));
+    }
+
+    if keep_paths.is_empty() && reveals.is_empty() {
+        return;
+    }
+
+    let initial_len = pinned_children.len();
+    let mut added = false;
+    for (ord, row) in rows.iter().enumerate().skip(1) {
+        let ord_u32 = ord as u32;
+        if pinned_children[..initial_len].binary_search(&ord_u32).is_ok() {
+            continue;
+        }
+        let start = row.start as usize;
+        let end = row.end as usize;
+        let row_path = nodes[start].path.as_str();
+        let pin_for_keep = keep_paths.iter().any(|&p| path_matches_focus(row_path, p));
+        let pin_for_reveal = !pin_for_keep
+            && reveals
+                .iter()
+                .any(|&(scope, key, hl)| row_matches_reveal(nodes, start, end, scope, key, hl));
+        if pin_for_keep || pin_for_reveal {
+            pinned_children.push(ord_u32);
+            added = true;
+        }
+    }
+    if added {
+        rune_core::sort::sort_u32(pinned_children);
+    }
 }
 
 #[inline]
