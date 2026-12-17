@@ -156,7 +156,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         "_rune_ext_sample_clamp_to_edge(ext_p0_1, ext_p1, ext_p2, ext_params, smp, uv)",
         "_rune_ext_load(ext_p0_1, ext_p1, ext_p2, ext_params, int2(0, 0))",
         "_rune_sample2d_clamp_to_edge(tex2d, smp, uv)",
-        "read_ext(pos.xy, u, ext_p0_1, ext_p1, ext_p2, ext_params, tex2d, smp)",
+        "read_ext(pos.xy, ext_p0_1, ext_p1, ext_p2, ext_params, tex2d, smp)",
         "const auto ext_p0 = 1.0f;",
     ] {
         assert!(

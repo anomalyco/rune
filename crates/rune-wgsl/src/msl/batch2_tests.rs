@@ -160,10 +160,10 @@ fn cs_ptr() {
         "uint inc_atomic(device atomic_uint* p",
         "thread Pair* const lp = (&local_pair);",
         "(*lp).a = 4.0f;",
-        "read_rta(ro_arr,",
-        "read_rta(ro_buf.tail,",
+        "read_rta(ro_arr)",
+        "read_rta(ro_buf.tail)",
         "const auto rta_alias = rw_arr;",
-        "write_rta(rw_arr, total,",
+        "write_rta(rw_arr, total)",
     ] {
         assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
     }
@@ -526,13 +526,13 @@ fn cs_fixed() {
         "p[1u] = (v + 1.0f);",
         "float read_fixed(const device float* p",
         "return (p[0u] + p[1u]);",
-        "write_fixed(fixed_g, 2.0f,",
-        "write_fixed(holder.arr.data(), 3.0f,",
+        "write_fixed(fixed_g, 2.0f)",
+        "write_fixed(holder.arr.data(), 3.0f)",
         "device float* const local_p = holder.arr.data();",
         "local_p[2u] = 4.0f;",
         "const auto g_p = fixed_ro;",
-        "read_fixed(fixed_ro,",
-        "read_fixed(ro_holder.arr.data(),",
+        "read_fixed(fixed_ro)",
+        "read_fixed(ro_holder.arr.data())",
     ] {
         assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
     }
