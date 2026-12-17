@@ -10,7 +10,7 @@ use crate::fonts::locale::{FontStyle, FontWeight};
 use super::compose::{
     Prop, SpanArena, push_inline_boxes, push_no_wrap_props,
     push_span_line_height_modes, push_span_props, resolve_default_features,
-    resolve_engine_variations, resolve_family_stack,
+    resolve_engine_variations, resolve_family_stack, resolve_family_stack_with_tail,
 };
 use super::*;
 
@@ -277,8 +277,12 @@ impl TextSystem {
             mono_style, features, explicit_trak, unligated.as_ref(), predicted_family_feats.as_deref(),
         );
 
-        let sans_ids = resolve_family_stack(&self.font_state.fonts, &self.font_state.family_aliases, sans);
-        let mono_ids = has_mono_span.then(|| resolve_family_stack(&self.font_state.fonts, &self.font_state.family_aliases, mono));
+        let fallback_tail_len = self.font_state.symbol_families.len()
+            + self.font_state.math.as_deref().map_or(0, <[&str]>::len)
+            + self.on_demand_fallback_families().len()
+            + crate::layout::shape_styles::PLATFORM_FAMILY.len();
+        let sans_ids = resolve_family_stack_with_tail(&self.font_state.fonts, &self.font_state.family_aliases, sans, fallback_tail_len);
+        let mono_ids = has_mono_span.then(|| resolve_family_stack_with_tail(&self.font_state.fonts, &self.font_state.family_aliases, mono, fallback_tail_len));
         let engine_lang = language;
         let default_vars = resolve_engine_variations(style, style.size, &base_axes);
         let analysis_mode = AnalysisMode { byte_order_ltr: byte_order, no_wrap: no_wrap_analysis };
@@ -362,7 +366,7 @@ impl TextSystem {
                 .then(|| arena.intern_features(mono_span_feats.to_vec()));
             push_span_props(
                 arena, fonts, aliases, text, spans, style, scale, line_height_mode, rel_ratio,
-                mono_stack_idx, mono_feats_idx, &base_axes, base_spacing, mono_style, corrected, scratch,
+                mono_stack_idx, mono_feats_idx, &base_axes, base_spacing, mono_style, corrected, fallback_tail_len, scratch,
             );
             for ov in family_overrides {
                 let mut mapped = Vec::with_capacity(ov.features.len() + 2);
@@ -381,7 +385,7 @@ impl TextSystem {
                 arena, text, &flat_styles, &resized_ranges, line_height_mode, line_px, rel_ratio, scale,
             );
             for (range, stack) in &scratch.resolved_styles.scripts {
-                let fi = arena.intern_families(resolve_family_stack(fonts, aliases, stack));
+                let fi = arena.intern_families(resolve_family_stack_with_tail(fonts, aliases, stack, fallback_tail_len));
                 arena.push(range.clone(), Prop::Families(fi));
             }
             for (range, w) in weights {
@@ -403,7 +407,7 @@ impl TextSystem {
                 arena.push(range.clone(), Prop::SynthBold(true));
             }
             for (range, stack) in &scratch.routed {
-                let fi = arena.intern_families(resolve_family_stack(fonts, aliases, &scratch.stacks[*stack]));
+                let fi = arena.intern_families(resolve_family_stack_with_tail(fonts, aliases, &scratch.stacks[*stack], fallback_tail_len));
                 arena.push(range.clone(), Prop::Families(fi));
             }
             for (range, stack) in &pua_routed {

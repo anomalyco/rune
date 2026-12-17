@@ -883,3 +883,70 @@ fn system_fonts_env_values() {
         assert!(!switch::from_env(v), "{v:?}");
     }
 }
+
+#[test]
+fn cjk_fullwidth_punct_prefers_cjk_over_symbol_family_and_queues_load_once() {
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    let style = TextStyle::new(16.0, 400.0);
+    let sample = "测试文字？，。！：；✦";
+
+    let mut ts = TextSystem::new_local(&[INTER], ("Inter", "ui-monospace"));
+    ts.font_state.symbol_families.clear();
+    let _sym_id = register_test_font(&mut ts, make_test_font("Mock Apple Symbols", &['？', '，', '！', '：', '；', '✦'], false));
+    ts.font_state.push_symbol_family_for_test("Mock Apple Symbols", false);
+    let cjk_id = register_test_font(&mut ts, make_test_font("Mock CJK", &['测', '试', '文', '字', '？', '，', '。', '！', '：', '；', '✦'], false));
+    ts.font_state.fallbacks.system_cjk.push(cjk_id);
+    ts.font_state.register_cjk_fallbacks(&[cjk_id]);
+    ts.font_state.fallbacks.cjk.extend([None, Some("zh-CN".to_owned())]);
+    ts.font_state.fallbacks.asked.extend(sample.chars());
+
+    let (glyphs, _, _) = glyph_signature(&mut ts, sample, &[], style);
+    assert_eq!(glyphs.len(), 11, "{glyphs:?}");
+    for (i, (fam, gid)) in glyphs.iter().enumerate() {
+        let want = if i == 10 { "Mock Apple Symbols" } else { "Mock CJK" };
+        assert_eq!(fam, want, "glyph[{i}] got {fam} (gid={gid})");
+        assert_ne!(*gid, 0);
+    }
+
+    // Explicit user font containing `？` still overrides CJK fallback.
+    ts.apply_families("Inter, \"Mock Apple Symbols\"", "ui-monospace");
+    let (explicit, _, _) = glyph_signature(&mut ts, "测试文字？", &[], style);
+    assert_eq!(explicit.len(), 5, "{explicit:?}");
+    assert!(explicit[..4].iter().all(|(f, g)| f == "Mock CJK" && *g != 0));
+    assert_eq!(explicit[4].0, "Mock Apple Symbols");
+
+    // Symbol family covering `？` must not suppress CJK fallback loading, and misses must not loop.
+    let mut load_ts = TextSystem::new_local(&[INTER], ("Inter", "ui-monospace"));
+    if load_ts.font_state.allows_system_fonts() {
+        load_ts.font_state.symbol_families.clear();
+        load_ts.font_state.fallbacks.cjk.clear();
+        load_ts.font_state.fallbacks.asked.clear();
+        load_ts.font_state.fallbacks.system_cjk.clear();
+        load_ts.font_state.fallbacks.cjk_families.clear();
+        register_test_font(&mut load_ts, make_test_font("Mock Apple Symbols", &['？'], false));
+        load_ts.font_state.push_symbol_family_for_test("Mock Apple Symbols", false);
+        let _ = glyph_signature(&mut load_ts, "？", &[], style);
+        assert!(load_ts.font_state.fallbacks.asked.contains(&'？'), "symbol font must not suppress CJK lookup");
+        assert!(!load_ts.font_state.fallbacks.cjk.is_empty(), "CJK fallback locale must be recorded");
+
+        load_ts.font_state.fallbacks.system_cjk.clear();
+        load_ts.font_state.fallbacks.cjk_families.clear();
+        load_ts.font_state.has_unresolved_fallback = false;
+        let snapshot = (
+            load_ts.font_state.fallbacks.asked.len(),
+            load_ts.font_state.fallbacks.cjk.len(),
+            load_ts.font_state.font_files.len(),
+        );
+        let _ = glyph_signature(&mut load_ts, "？", &[], TextStyle::new(18.0, 400.0));
+        assert_eq!(
+            (
+                load_ts.font_state.fallbacks.asked.len(),
+                load_ts.font_state.fallbacks.cjk.len(),
+                load_ts.font_state.font_files.len(),
+            ),
+            snapshot,
+            "uncovered CJK fallback must not re-query on subsequent layouts",
+        );
+        assert!(!load_ts.font_state.has_unresolved_fallback);
+    }
+}

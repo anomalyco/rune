@@ -841,7 +841,7 @@ fn non_finite_attributes_match_multi_face_families_dedup_buckets_and_keep_synthe
     let fid = col.family_id("Inter").unwrap();
     let (mut fam_buf, mut buckets, mut faces_out) = (Vec::new(), Vec::new(), Vec::new());
     for attrs in [bad_attrs[0], bad_attrs[1], bad_attrs[0]] {
-        col.populate_cluster_buckets(&[fid], attrs, false, Script::from_bytes(*b"Latn"), None, &mut fam_buf, &mut buckets, &mut faces_out);
+        col.populate_cluster_buckets(&[fid], 1, attrs, false, Script::from_bytes(*b"Latn"), None, &mut fam_buf, &mut buckets, &mut faces_out);
     }
     assert_eq!((buckets.len(), faces_out.len()), (1, 1));
     assert_eq!(buckets[0].1, Attributes::new(FontWidth::NORMAL, FontStyle::Oblique(None), FontWeight::NORMAL));
@@ -853,4 +853,30 @@ fn non_finite_attributes_match_multi_face_families_dedup_buckets_and_keep_synthe
         let ufid = ucol.register_fonts(blob.clone(), Some(FontInfoOverride { family_name: None, width: Some(w), style: Some(st), weight: Some(wt) }))[0].0;
         assert!(ucol.unregister_font(ufid, w, st, wt) && ucol.family(ufid).unwrap().fonts().is_empty());
     }
+}
+
+#[test]
+fn populate_cluster_buckets_inserts_script_fallbacks_after_explicit_prefix() {
+    let mut col = FontCollection::new();
+    let blob = FontBlob::from_static(INTER_REG);
+    let reg = |col: &mut FontCollection, name: &str| {
+        let ov = FontInfoOverride { family_name: Some(name.to_owned()), width: None, style: None, weight: None };
+        col.register_fonts(blob.clone(), Some(ov))[0].0
+    };
+    let inter = reg(&mut col, "MockInter");
+    let sym = reg(&mut col, "MockSym");
+    let cjk = reg(&mut col, "MockCjk");
+    let hani = Script::from_bytes(*b"Hani");
+    assert!(col.set_fallbacks(FallbackKey::new(hani, None), [cjk]));
+
+    let (mut fam_buf, mut buckets, mut faces_out) = (Vec::new(), Vec::new(), Vec::new());
+    let attrs = Attributes::default();
+    col.populate_cluster_buckets(&[inter, sym], 1, attrs, false, hani, None, &mut fam_buf, &mut buckets, &mut faces_out);
+    assert_eq!(fam_buf, vec![inter, cjk, sym]);
+    col.populate_cluster_buckets(&[inter, sym], 2, attrs, false, hani, None, &mut fam_buf, &mut buckets, &mut faces_out);
+    assert_eq!(fam_buf, vec![inter, sym, cjk]);
+    col.populate_cluster_buckets(&[sym, inter, sym], 2, attrs, false, hani, None, &mut fam_buf, &mut buckets, &mut faces_out);
+    assert_eq!(fam_buf, vec![sym, inter, cjk]);
+    col.populate_cluster_buckets(&[inter, sym], 99, attrs, false, hani, None, &mut fam_buf, &mut buckets, &mut faces_out);
+    assert_eq!(fam_buf, vec![inter, sym, cjk]);
 }

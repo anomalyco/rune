@@ -899,3 +899,57 @@ fn variation_span_metrics_reuse_run_metrics_0ulp_and_clear_caches_shrinks_span_s
     assert_eq!(scratch.span_scratch.total_capacity(), 0);
     assert_eq!(scratch.shaper.retained_bytes(), 0);
 }
+
+#[test]
+fn cjk_fallback_beats_symbol_tail_for_fullwidth_punct_only() {
+    use crate::fonts::locale::{FallbackKey, Script};
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
+
+    let mut fonts = FontCollection::new();
+    let reg = |fonts: &mut FontCollection, name: &str, cps: &[char]| {
+        fonts.register_fonts(FontBlob::from_vec(make_test_font(name, cps, false)), None)[0].0
+    };
+    let primary = reg(&mut fonts, "Mock Primary", &['A']);
+    let sym = reg(&mut fonts, "Mock Sym", &['？', '，', '！', '：', '；', '→', '⌘']);
+    let cjk = reg(&mut fonts, "Mock CJK", &['测', '试', '文', '字', '？', '，', '。', '！', '：', '；', '→', '⌘']);
+    let hani = Script::from_bytes(*b"Hani");
+    assert!(fonts.set_fallbacks(FallbackKey::new(hani, None), [cjk]));
+
+    let mut stack = FamilyStack::from_slice(&[primary, sym]);
+    stack.set_explicit_len(1);
+    assert_eq!(stack.explicit_len(), 1);
+    let mut scratch = EngineScratch::new();
+    let sample = "A测试文字？，。！：；→⌘";
+    let (_, broken) = shape_and_break_with_locale(&fonts, &mut scratch, &stack, sample, None);
+    for (idx, ch) in sample.char_indices() {
+        let g = glyphs_in_byte_range(&broken, idx..idx + ch.len_utf8());
+        let expected = match ch {
+            'A' => "Mock Primary",
+            '→' | '⌘' => "Mock Sym",
+            _ => "Mock CJK",
+        };
+        assert_eq!(g.len(), 1, "{ch:?}");
+        assert_eq!(g[0].0, expected, "char {ch:?} resolved to {:?}", g[0]);
+        assert_ne!(g[0].1, 0, "char {ch:?} must not be .notdef");
+    }
+
+    // Explicit user-listed symbol font keeps priority over CJK script fallback.
+    stack.set_explicit_len(2);
+    let (_, explicit_broken) = shape_and_break_with_locale(&fonts, &mut scratch, &stack, "测试？。", None);
+    for (idx, ch) in "测试？。".char_indices() {
+        let g = glyphs_in_byte_range(&explicit_broken, idx..idx + ch.len_utf8());
+        assert_eq!(g[0].0, if ch == '？' { "Mock Sym" } else { "Mock CJK" }, "{ch:?}");
+    }
+
+    // Symbol tail still covers fullwidth punctuation when no CJK fallback font has it.
+    let mut no_punct = FontCollection::new();
+    let p2 = reg(&mut no_punct, "Mock Primary", &['A']);
+    let s2 = reg(&mut no_punct, "Mock Sym", &['？']);
+    let c2 = reg(&mut no_punct, "Mock CJK", &['测']);
+    assert!(no_punct.set_fallbacks(FallbackKey::new(hani, None), [c2]));
+    let mut st2 = FamilyStack::from_slice(&[p2, s2]);
+    st2.set_explicit_len(1);
+    let (_, tail_broken) = shape_and_break_with_locale(&no_punct, &mut scratch, &st2, "测？", None);
+    let q_idx = "测".len();
+    assert_eq!(glyphs_in_byte_range(&tail_broken, q_idx..q_idx + '？'.len_utf8())[0].0, "Mock Sym");
+}

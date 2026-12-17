@@ -43,9 +43,9 @@ pub(super) use variations::resolve_variations;
 
 /// The family every stack ends in: in a browser, the face the page draws (`platform_face`).
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-const PLATFORM_FAMILY: &[&str] = crate::fonts::platform_face::FAMILY;
+pub(crate) const PLATFORM_FAMILY: &[&str] = crate::fonts::platform_face::FAMILY;
 #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
-const PLATFORM_FAMILY: &[&str] = &[];
+pub(crate) const PLATFORM_FAMILY: &[&str] = &[];
 
 fn into_owned_family(f: FontFamilyName<'_>) -> FontFamilyName<'static> {
     match f {

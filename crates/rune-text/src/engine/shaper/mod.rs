@@ -325,7 +325,7 @@ impl Shaper {
                 text, infos, (char_range.start + c)..(char_range.start + g_end), char_offsets[c]..char_offsets[g_end],
             );
             let Some(next_face) = select_face_for_cluster_cached(
-                collection, c_si, &c_style.families, c_style.attributes(), script, c_style.locale,
+                collection, c_si, &c_style.families, c_style.families.explicit_len(), c_style.attributes(), script, c_style.locale,
                 &self.cluster_scratch, &mut self.family_scratch, &mut self.face_buckets,
             ) else { c = g_end; continue; };
             let Some(next_req) = face_allowed(next_face.face.blob(), next_face.face.index()) else {

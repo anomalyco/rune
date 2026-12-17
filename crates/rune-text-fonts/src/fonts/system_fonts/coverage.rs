@@ -260,9 +260,9 @@ impl FontState {
             if include_symbols {
                 let symbols = non_emoji(&self.symbol_families, self.emoji);
                 push_named_ids(collection, aliases, symbols, ids);
-            }
-            if let Some(math) = self.math.as_deref() {
-                push_named_ids(collection, aliases, math.iter().copied(), ids);
+                if let Some(math) = self.math.as_deref() {
+                    push_named_ids(collection, aliases, math.iter().copied(), ids);
+                }
             }
         };
         match family {
@@ -294,6 +294,22 @@ impl FontState {
                 push_family_ids(&self.fonts, &self.family_aliases, named_list(list, system), &mut ids);
                 ids.extend_from_slice(&sans_ids);
                 Rc::from(ids)
+            }
+        }
+    }
+
+    /// Explicit (symbol- and math-tail-free) `FamilyId`s for an inline [`rune_text_types::SpanFamily`].
+    pub(super) fn span_explicit_family_ids(&mut self, slot: (&str, &str), family: &rune_text_types::SpanFamily) -> Vec<FamilyId> {
+        match family {
+            rune_text_types::SpanFamily::Sans => self.active_family_ids_inner(slot, rune_core::tok::Family::Sans, false, false),
+            rune_text_types::SpanFamily::Mono => self.active_family_ids_inner(slot, rune_core::tok::Family::Mono, false, false),
+            rune_text_types::SpanFamily::SystemMono => self.active_family_ids_inner(slot, rune_core::tok::Family::SystemMono, false, false),
+            rune_text_types::SpanFamily::Named(list) => {
+                let mut ids = Vec::new();
+                let system = self.system_mono.as_deref().unwrap_or_default();
+                push_family_ids(&self.fonts, &self.family_aliases, named_list(list, system), &mut ids);
+                ids.extend(self.active_family_ids_inner(slot, rune_core::tok::Family::Sans, false, false));
+                ids
             }
         }
     }
