@@ -794,3 +794,113 @@ fn non_special_empty_paths_and_component_setter_edge_cases() {
         }
     }
 }
+
+#[test]
+fn set_host_strips_tab_and_newline_before_empty_guard() {
+    let mut http = Url::parse("http://example.com/p").unwrap();
+    assert_eq!(http.set_host(Some("\t\n\r")), Err(ParseError::EmptyHost));
+    assert_eq!(http.as_str(), "http://example.com/p");
+    http.set_host(Some("ex\tam\nple.org\r")).unwrap();
+    assert_eq!(http.as_str(), "http://example.org/p");
+
+    let mut custom = Url::parse("foo://bar/p").unwrap();
+    custom.set_host(Some("\t")).unwrap();
+    assert_eq!(custom.as_str(), "foo:///p");
+    assert!(custom.has_authority());
+    assert!(!custom.has_host());
+    custom.set_host(Some("new\thost\n")).unwrap();
+    assert_eq!(custom.as_str(), "foo://newhost/p");
+
+    for raw in ["foo://user@bar/p", "foo://:secret@bar/p", "foo://bar:8080/p"] {
+        let mut url = Url::parse(raw).unwrap();
+        assert_eq!(url.set_host(Some("\t\r\n")), Err(ParseError::EmptyHost), "raw={raw}");
+        assert_eq!(url.as_str(), raw, "raw={raw}");
+    }
+
+    let mut file = Url::parse("file://fileserver/share/a").unwrap();
+    file.set_host(Some("\t\n")).unwrap();
+    assert_eq!(file.as_str(), "file:///share/a");
+    assert!(file.has_authority());
+    assert!(!file.has_host());
+}
+
+#[test]
+fn set_host_none_empty_path_sets_cannot_be_a_base() {
+    for (input, expected) in [
+        ("foo://bar", "foo:"),
+        ("foo://", "foo:"),
+        ("foo://bar?q=1", "foo:?q=1"),
+        ("foo://bar#f", "foo:#f"),
+    ] {
+        let mut url = Url::parse(input).unwrap();
+        assert!(!url.cannot_be_a_base(), "input={input}");
+        url.set_host(None).unwrap();
+        assert_eq!(url.as_str(), expected, "input={input}");
+        assert!(!url.has_authority(), "input={input}");
+        assert!(!url.has_host(), "input={input}");
+        assert!(url.cannot_be_a_base(), "input={input}");
+        assert_eq!(url.path(), "", "input={input}");
+        assert!(url.path_segments().is_none(), "input={input}");
+        assert!(url.path_segments_mut().is_err(), "input={input}");
+        assert_eq!(url.join("other"), Err(ParseError::RelativeUrlWithCannotBeABaseBase));
+        assert_eq!(url.set_host(Some("baz")), Err(ParseError::SetHostOnCannotBeABaseUrl));
+    }
+
+    let mut bare = Url::parse("foo://bar").unwrap();
+    bare.set_host(None).unwrap();
+    assert_eq!(bare.join("#frag").unwrap().as_str(), "foo:#frag");
+
+    let mut rooted = Url::parse("foo://bar/").unwrap();
+    rooted.set_host(None).unwrap();
+    assert_eq!(rooted.as_str(), "foo:/");
+    assert!(!rooted.has_authority());
+    assert!(!rooted.cannot_be_a_base());
+    assert_eq!(rooted.join("other").unwrap().as_str(), "foo:/other");
+    rooted.set_host(Some("baz")).unwrap();
+    assert_eq!(rooted.as_str(), "foo://baz/");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn windows_file_path_rejects_dot_hosts_and_accepts_mixed_case_verbatim_unc() {
+    for raw in [
+        "file://./PhysicalDrive0",
+        "file://../share/a",
+        "file://.../share/a",
+        "file://%2e/PhysicalDrive0",
+        "file://%2e%2e/share/a",
+        "file://localhost/share/a",
+    ] {
+        assert_eq!(Url::parse(raw).unwrap().to_windows_file_path(), Err(()), "raw={raw}");
+    }
+    assert_eq!(
+        Url::parse("file://localhost/C:/foo").unwrap().to_windows_file_path().unwrap(),
+        r"C:\foo"
+    );
+    assert_eq!(
+        Url::parse("file://LOCALHOST/C:/foo").unwrap().to_windows_file_path().unwrap(),
+        r"C:\foo"
+    );
+
+    for raw in [
+        r"\\?\Unc\fileserver\share\a.txt",
+        r"\\?\uNc\fileserver\share\a.txt",
+        r"\\?\UNC/fileserver/share/a.txt",
+        r"\\?\Unc/fileserver/share/a.txt",
+    ] {
+        assert_eq!(
+            Url::from_windows_file_path(raw).unwrap().as_str(),
+            "file://fileserver/share/a.txt",
+            "raw={raw}"
+        );
+    }
+    for bad in [
+        r"\\?\Unc",
+        r"\\?\Unc\",
+        r"\\?\Unc\localhost\share\a.txt",
+        r"\\?\Unc\.\PhysicalDrive0",
+        r"\\?\é",
+    ] {
+        assert_eq!(Url::from_windows_file_path(bad), Err(()), "bad={bad}");
+    }
+}

@@ -97,19 +97,20 @@ impl Url {
                 }
                 builder.clear_host(is_file);
             }
-            Some("") => {
-                if (special && !is_file) || (!is_file && has_creds_or_port) {
-                    return Err(ParseError::EmptyHost);
-                }
-                builder.clear_host(true);
-            }
             Some(raw) => {
                 let cleaned = strip_tab_and_newline(raw);
-                let parsed = parse_host(&cleaned, !special)?;
-                if is_file && matches!(&parsed, Host::Domain(d) if d == "localhost") {
+                if cleaned.is_empty() {
+                    if (special && !is_file) || (!is_file && has_creds_or_port) {
+                        return Err(ParseError::EmptyHost);
+                    }
                     builder.clear_host(true);
                 } else {
-                    builder.set_parsed_host(parsed);
+                    let parsed = parse_host(&cleaned, !special)?;
+                    if is_file && matches!(&parsed, Host::Domain(d) if d == "localhost") {
+                        builder.clear_host(true);
+                    } else {
+                        builder.set_parsed_host(parsed);
+                    }
                 }
             }
         }

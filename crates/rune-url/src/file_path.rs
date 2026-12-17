@@ -141,14 +141,15 @@ pub(crate) fn from_windows_str(path: &str) -> Result<Url, ()> {
     if path.is_empty() || path.contains('\0') {
         return Err(());
     }
-    if let Some(unc) = path
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| path.strip_prefix(r"\\?\unc\"))
-    {
-        return from_windows_unc(unc);
-    }
     let (normalized, is_verbatim) = match path.strip_prefix(r"\\?\") {
-        Some(rest) => (rest, true),
+        Some(rest) => {
+            if rest.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("UNC"))
+                && rest.as_bytes().get(3).is_some_and(|&b| matches!(b, b'\\' | b'/'))
+            {
+                return from_windows_unc(&rest[4..]);
+            }
+            (rest, true)
+        }
         None => (path, false),
     };
     if !is_verbatim
@@ -261,8 +262,11 @@ pub(crate) fn to_windows_string(url: &Url) -> Result<String, ()> {
     match url.host {
         HostInternal::Domain | HostInternal::Ipv4(_) => {
             let host = url.host_str().filter(|h| !h.is_empty()).ok_or(())?;
+            if host.bytes().all(|b| b == b'.') {
+                return Err(());
+            }
             let share = segs.next().ok_or(())?;
-            if share.is_empty() {
+            if matches!(share, "" | "." | "..") {
                 return Err(());
             }
             let mut out = String::with_capacity(2 + host.len() + path.len());

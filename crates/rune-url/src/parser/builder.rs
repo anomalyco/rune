@@ -330,7 +330,7 @@ impl UrlBuilder {
                     s.push('/');
                     s.push_str(seg);
                 }
-                false
+                !self.has_authority && segments.is_empty()
             }
         };
 
