@@ -153,7 +153,7 @@ use edges::snap_with;
 /// One moving node's glide: its edges' corrections go from `from` to `to` (the resting rect's
 /// rounding) as their motion goes from `span` to 0.
 #[derive(Clone, Copy)]
-struct Glide {
+#[doc(hidden)] pub struct Glide {
     #[doc(hidden)] pub rest: [f32; 4],
     #[doc(hidden)] pub k: f32,
     /// Resting edges in device px, less the rigid translation.

@@ -48,7 +48,7 @@ use super::*;
     /// steps still execute after release unless invalidated.
     #[doc(hidden)] pub unit: Unit,
     #[doc(hidden)] pub gesture_id: u64,
-    next_gesture_id: u64,
+    #[doc(hidden)] pub next_gesture_id: u64,
     #[doc(hidden)] pub capture: Capture,
     /// Queued press/drag steps paired with `Action::Focus` entries in `Runtime::queue`.
     #[doc(hidden)] pub steps: VecDeque<(String, Step)>,

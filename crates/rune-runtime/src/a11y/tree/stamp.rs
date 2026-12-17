@@ -106,7 +106,7 @@ struct StampKeyId {
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct StampStats {
+#[doc(hidden)] pub struct StampStats {
     #[doc(hidden)] pub cache_hit: bool,
     #[doc(hidden)] pub stamp_scan_nodes: usize,
     #[doc(hidden)] pub clip_scan_nodes: usize,

@@ -501,7 +501,7 @@ impl HitState {
 }
 
 #[derive(Default)]
-struct DisabledCursorCache {
+#[doc(hidden)] pub struct DisabledCursorCache {
     stamp: Option<(u64, u64, bool, usize)>,
     #[doc(hidden)] pub entries: Vec<(u32, u32, bool)>,
     #[cfg(any(test, feature = "test-helpers"))]

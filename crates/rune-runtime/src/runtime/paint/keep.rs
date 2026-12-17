@@ -70,14 +70,14 @@ const CAPTURE_SLOT_SHIFT: u32 = 24;
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct PaintRec {
     #[doc(hidden)] pub id: NodeId,
-    own: u64,
+    #[doc(hidden)] pub own: u64,
     #[doc(hidden)] pub inh: u64,
     #[doc(hidden)] pub epoch: u32,
     #[doc(hidden)] pub up: u32,
     #[doc(hidden)] pub end: u32,
     #[doc(hidden)] pub inst_start: u32,
     /// Low 24 bits: `extra_base` (`EXTRA_NONE` when absent); high 8 bits: `capture_slot`.
-    extra_base_and_slot: u32,
+    #[doc(hidden)] pub extra_base_and_slot: u32,
     /// Instance count (`inst_end - inst_start`), or `INST_LEN_OVERFLOW` when spilled to `RANGE_GLYPHS`.
     #[doc(hidden)] pub inst_len: u16,
     #[doc(hidden)] pub range_mask: u8,

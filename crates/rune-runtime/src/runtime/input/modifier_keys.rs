@@ -39,11 +39,11 @@ const ALL: [Modifier; 14] = [
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub rtl_layout_override: Option<bool>,
     /// Bit `i` set while `ALL[i]` is down.
-    held: u16,
+    #[doc(hidden)] pub held: u16,
     /// Bits of modifiers whose matching physical key-up is already queued later in the same
     /// frame batch before focus loss, so a leading `PhysicalInput::Modifiers` (Windows
     /// `WM_KEYUP`/`WM_SYSKEYUP`, X11 XIM replay) lets the real key-up deliver the release.
-    defer_releases: u16,
+    #[doc(hidden)] pub defer_releases: u16,
     /// The last `PhysicalInput::Modifiers`, to see a flag turn off. A flag that was never on
     /// says nothing: AltGr (Right Alt on many layouts) is down without `alt` on X11 and Wayland.
     #[doc(hidden)] pub last: Mods,

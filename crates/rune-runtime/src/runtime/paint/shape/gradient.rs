@@ -68,7 +68,7 @@ impl ClipPoly {
 }
 
 #[derive(Clone, Copy)]
-enum BandFill { Uncomputed, Transparent, Visible([f32; 4]) }
+#[doc(hidden)] pub enum BandFill { Uncomputed, Transparent, Visible([f32; 4]) }
 
 #[doc(hidden)] pub struct GradientScratch {
     #[doc(hidden)] pub pts_px: Vec<[f32; 2]>,

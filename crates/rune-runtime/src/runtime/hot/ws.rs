@@ -31,7 +31,7 @@ enum FrameState {
     Binary,
 }
 
-struct Frame {
+#[doc(hidden)] pub struct Frame {
     #[doc(hidden)] pub fin: bool,
     #[doc(hidden)] pub opcode: u8,
     #[doc(hidden)] pub payload: Vec<u8>,

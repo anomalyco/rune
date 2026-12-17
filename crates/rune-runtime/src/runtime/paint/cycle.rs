@@ -182,7 +182,7 @@ use super::*;
     #[doc(hidden)] pub eligible: bool,
 }
 
-struct Slot {
+#[doc(hidden)] pub struct Slot {
     #[doc(hidden)] pub node: usize,
     #[doc(hidden)] pub curve: crate::Cycle,
     /// What else fades the drawn instance(s): its own and its ancestors' opacity besides the
@@ -386,7 +386,7 @@ impl Slot {
     #[doc(hidden)] pub invalidated_keep: bool,
 }
 
-struct RotationSlot {
+#[doc(hidden)] pub struct RotationSlot {
     #[doc(hidden)] pub node: usize,
     node_id: NodeId,
     #[doc(hidden)] pub at: usize,
