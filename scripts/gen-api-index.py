@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 TARGET_TYPES = ("El", "Cx", "Tx", "App", "AppSpec")
+FULL_RUNTIME_CFG = 'not(all(feature = "flat-core", not(feature = "full-runtime")))'
 TARGET_SET = frozenset(TARGET_TYPES)
 KNOWN_MACROS = frozenset({
     "app_setters", "canvas_handlers", "cx_core_forwarders",
@@ -472,9 +473,11 @@ def collect_mod_cfgs(src_root: Path, repo_root: Path) -> dict[str, tuple[str, ..
             if m.cfg_test: i = skip_to(toks, i, n, True); continue
             _, after_vis = is_plain_pub(toks, i)
             if m.cfgs and after_vis + 2 < n and toks[after_vis].text == "mod" and toks[after_vis + 1].kind == "IDENT" and toks[after_vis + 2].text == ";":
-                mod_name = toks[after_vis + 1].text
-                for tgt in ((f"{parent_dir}/{m.path}",) if m.path else (f"{base}/{mod_name}.rs", f"{base}/{mod_name}/")):
-                    mod_cfgs[tgt] = combine_cfgs(mod_cfgs.get(tgt, ()), m.cfgs)
+                cfgs = tuple(c for c in m.cfgs if c != FULL_RUNTIME_CFG)
+                if cfgs:
+                    mod_name = toks[after_vis + 1].text
+                    for tgt in ((f"{parent_dir}/{m.path}",) if m.path else (f"{base}/{mod_name}.rs", f"{base}/{mod_name}/")):
+                        mod_cfgs[tgt] = combine_cfgs(mod_cfgs.get(tgt, ()), cfgs)
                 i = after_vis + 3; continue
             i = skip_to(toks, i, n, True)
     return mod_cfgs

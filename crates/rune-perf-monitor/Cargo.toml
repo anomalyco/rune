@@ -12,7 +12,7 @@ ui = []
 
 [dependencies]
 procwatch = { workspace = true, features = ["release-gauges"] }
-rune = { workspace = true, default-features = false }
+rune = { workspace = true, default-features = false, features = ["full-runtime"] }
 rune-perf = { workspace = true }
 rune-present = { workspace = true }
 

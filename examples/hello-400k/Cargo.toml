@@ -5,20 +5,24 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-rune = { workspace = true, default-features = false }
+# Keep `text-system` (which adds `lite-api` alongside `text-system-core`, matching `rune-el`'s
+# unconditional `rune-text/lite-api` edge) so unifying `flat-core` with `full-runtime` without
+# `text-full` retains `SystemTextEngine` rendering; narrow Linux/Windows to `text-system-core`
+# once `rune-el` gates `lite-api` (or `rune-text::lite_api` switches its guards to `text-system-core`).
+rune = { workspace = true, default-features = false, features = ["text-system"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rune = { workspace = true, default-features = false, features = ["direct-vulkan", "flat-core", "text-system-core"] }
+rune = { workspace = true, default-features = false, features = ["direct-vulkan", "flat-core"] }
 
 [target.'cfg(windows)'.dependencies]
-rune = { workspace = true, default-features = false, features = ["direct-dx12", "flat-core", "text-system-core"] }
+rune = { workspace = true, default-features = false, features = ["direct-dx12", "flat-core"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-rune = { workspace = true, default-features = false, features = ["direct-vulkan", "text-system"] }
+rune = { workspace = true, default-features = false, features = ["direct-vulkan"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 # Temporary until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`.
-rune = { workspace = true, default-features = false, features = ["direct-metal", "text-system", "uber-shaders"] }
+rune = { workspace = true, default-features = false, features = ["direct-metal", "uber-shaders"] }
 
 [lints]
 workspace = true
