@@ -138,9 +138,9 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
         "uber (classic) (blake3 {uber_hash}) is missing from IOS_SOURCES in crates/rune-gpu/src/metal/builtin_table.rs"
     );
 
-    // rune-media/video.wgsl lives in rune-media's crate-local metal_table.rs, not core builtin_table.rs.
-    let video_hash = super::super::builtin_wgsl_hash(include_str!("../../../rune-media/src/native_surface/video.wgsl"));
-    let media_table = include_str!("../../../rune-media/src/native_surface/metal_table.rs");
+    // rune-media-surface's video.wgsl lives in its crate-local metal_table.rs, not core builtin_table.rs.
+    let video_hash = super::super::builtin_wgsl_hash(include_str!("../../../rune-media-surface/src/native_surface/video.wgsl"));
+    let media_table = include_str!("../../../rune-media-surface/src/native_surface/metal_table.rs");
     let media_recorded = parse_sources(media_table, "const SOURCES:");
     assert!(
         macos_recorded.binary_search(&video_hash.as_str()).is_err()
@@ -149,7 +149,7 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     );
     assert!(
         media_recorded.binary_search(&video_hash.as_str()).is_ok(),
-        "rune-media/video.wgsl (blake3 {video_hash}) is missing from crates/rune-media/src/native_surface/metal_table.rs"
+        "rune-media/video.wgsl (blake3 {video_hash}) is missing from crates/rune-media-surface/src/native_surface/metal_table.rs"
     );
 }
 

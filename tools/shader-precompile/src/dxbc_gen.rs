@@ -551,12 +551,12 @@ pub fn run_dxbc(repo_root: &Path, specs: &[ShaderSpec], check_only: bool) -> Res
         (
             Bucket::MediaSurface,
             "rune-media (surface)",
-            "crates/rune-media/src/dxbc_table.rs",
+            "crates/rune-media-surface/src/dxbc_table.rs",
         ),
         (
             Bucket::MediaGrade,
             "rune-media (grade)",
-            "crates/rune-media/src/grade/dxbc_table.rs",
+            "crates/rune-media-av/src/grade/dxbc_table.rs",
         ),
     ];
     for (bucket, label, rel) in crate_tables {

@@ -1,4 +1,4 @@
-//! Every pipeline Rune, rune-fx, rune-light and rune-media ship finds its function in Rune's
+//! Every pipeline Rune, rune-fx, rune-light and rune-media-surface ship finds its function in Rune's
 //! precompiled Metal libraries under `RUNE_GPU_BACKEND=metal`. A miss means a shader or its
 //! layout changed: run `scripts/precompile-metal-shaders.sh` on a Mac, which runs this test with
 //! `RUNE_METAL_CAPTURE` set to capture and partition them into core + crate-local `.metallib`s.
@@ -57,7 +57,7 @@ fn windfoil_wgsl(clip: &str, shader: &str, outline: &str) -> String {
 /// Canonical `(group, label, wgsl)` inventory of all 46 built-in shaders partitioned by owning
 /// Metal library: `"core"` (flat-frame shaders), `"uber"` (iOS core only; macOS uses
 /// `uber*_native.metallib`), `"effects"` (lazily registered offscreen layer effects,
-/// backdrop-blur, and mipmap shaders), `"media"` (`rune-media`), `"fx"` (`rune-fx`), and
+/// backdrop-blur, and mipmap shaders), `"media"` (`rune-media-surface`), `"fx"` (`rune-fx`), and
 /// `"light"` (`rune-light`).
 fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
     let clip = include_str!("../../rune-render/src/shaders/clip.wgsl");
@@ -253,11 +253,11 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             "rune/surface_alpha.wgsl",
             include_str!("../../rune-render/src/shaders/surface_alpha.wgsl").to_owned(),
         ),
-        // rune-media
+        // rune-media-surface
         (
             "media",
             "rune-media/video.wgsl",
-            include_str!("../../rune-media/src/native_surface/video.wgsl").to_owned(),
+            include_str!("../../rune-media-surface/src/native_surface/video.wgsl").to_owned(),
         ),
         // rune-fx
         (
@@ -471,7 +471,7 @@ fn every_builtin_pipeline_is_precompiled() {
 }
 
 /// Cross-platform, GPU-free freshness guard: runs on Windows, Linux and macOS and fails as soon
-/// as any built-in WGSL shader in `rune`, `rune-gpu`, `rune-media`, `rune-fx` or `rune-light`
+/// as any built-in WGSL shader in `rune`, `rune-gpu`, `rune-media-surface`, `rune-fx` or `rune-light`
 /// drifts from its owning precompiled table (`builtin_table.rs` or crate-local `metal_table.rs`).
 #[test]
 fn every_builtin_shader_source_matches_precompiled_table() {
@@ -531,16 +531,16 @@ fn every_builtin_shader_source_matches_precompiled_table() {
             include_bytes!("../src/shaders/light_native_ios_sim.metallib").as_slice(),
         ),
         (
-            "crates/rune-media/shaders/metal/video_native.metallib",
-            include_bytes!("../../rune-media/shaders/metal/video_native.metallib").as_slice(),
+            "crates/rune-media-surface/shaders/metal/video_native.metallib",
+            include_bytes!("../../rune-media-surface/shaders/metal/video_native.metallib").as_slice(),
         ),
         (
-            "crates/rune-media/shaders/metal/video_native_ios.metallib",
-            include_bytes!("../../rune-media/shaders/metal/video_native_ios.metallib").as_slice(),
+            "crates/rune-media-surface/shaders/metal/video_native_ios.metallib",
+            include_bytes!("../../rune-media-surface/shaders/metal/video_native_ios.metallib").as_slice(),
         ),
         (
-            "crates/rune-media/shaders/metal/video_native_ios_sim.metallib",
-            include_bytes!("../../rune-media/shaders/metal/video_native_ios_sim.metallib")
+            "crates/rune-media-surface/shaders/metal/video_native_ios_sim.metallib",
+            include_bytes!("../../rune-media-surface/shaders/metal/video_native_ios_sim.metallib")
                 .as_slice(),
         ),
     ] {
@@ -560,7 +560,7 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     let effects_table = include_str!("../../rune-gpu/src/metal/effects_table.rs");
     let fx_table = include_str!("../../rune-fx/src/metal_table.rs");
     let light_table = include_str!("../src/metal_table.rs");
-    let media_table = include_str!("../../rune-media/src/native_surface/metal_table.rs");
+    let media_table = include_str!("../../rune-media-surface/src/native_surface/metal_table.rs");
 
     let rec_core_macos = parse_string_array(core_table, "const MACOS_SOURCES:");
     let rec_core_ios = parse_string_array(core_table, "const IOS_SOURCES:");
@@ -635,7 +635,7 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     assert_eq!(
         rec_media,
         as_strs(&exp_media),
-        "rune-media SOURCES drifted; run scripts/precompile-metal-shaders.sh"
+        "rune-media-surface SOURCES drifted; run scripts/precompile-metal-shaders.sh"
     );
 
     // Verify zero overlap across core (iOS), effects, fx, light, and media, and full 46-shader coverage.

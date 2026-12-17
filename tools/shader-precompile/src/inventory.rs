@@ -1,5 +1,5 @@
 //! Canonical built-in WGSL shader inventory across `rune-render`, `rune-gpu`, `rune-fx`,
-//! `rune-light`, `rune-media`, and `rune` tooling.
+//! `rune-light`, `rune-media-surface`, `rune-media-av`, and `rune` tooling.
 //!
 //! Mirrors `crates/rune-render/build.rs`, `crates/rune-render/src/variant.rs`, and
 //! `crates/rune-light/tests/builtin_shaders.rs` so every LF-normalized WGSL string hashes to the
@@ -37,8 +37,8 @@ impl Bucket {
             Self::Effects => "crates/rune-gpu/src/shaders/effects_vulkan.spv",
             Self::Fx => "crates/rune-fx/src/shaders/fx_vulkan.spv",
             Self::Light => "crates/rune-light/src/shaders/light_vulkan.spv",
-            Self::MediaSurface => "crates/rune-media/shaders/vulkan/surface_vulkan.spv",
-            Self::MediaGrade => "crates/rune-media/shaders/vulkan/grade_vulkan.spv",
+            Self::MediaSurface => "crates/rune-media-surface/shaders/vulkan/surface_vulkan.spv",
+            Self::MediaGrade => "crates/rune-media-av/shaders/vulkan/grade_vulkan.spv",
         }
     }
 
@@ -49,8 +49,8 @@ impl Bucket {
             Self::Effects => "crates/rune-gpu/src/shaders/effects_dx12.dxbc",
             Self::Fx => "crates/rune-fx/src/shaders/fx_dx12.dxbc",
             Self::Light => "crates/rune-light/src/shaders/light_dx12.dxbc",
-            Self::MediaSurface => "crates/rune-media/shaders/dxbc/surface_dx12.dxbc",
-            Self::MediaGrade => "crates/rune-media/shaders/dxbc/grade_dx12.dxbc",
+            Self::MediaSurface => "crates/rune-media-surface/shaders/dxbc/surface_dx12.dxbc",
+            Self::MediaGrade => "crates/rune-media-av/shaders/dxbc/grade_dx12.dxbc",
         }
     }
 }
@@ -257,7 +257,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
     let sfb_comp_body =
         extract_raw_wgsl(&scroll_fade_rs, "const COMPOSITE_BODY_WGSL: &str = r#\"");
 
-    let dmabuf_rs = read_lf(root, "crates/rune-media/src/native_surface/dmabuf_format.rs");
+    let dmabuf_rs = read_lf(root, "crates/rune-media-surface/src/native_surface/dmabuf_format.rs");
     let hdr_encode_rs = read_lf(root, "crates/rune/src/tooling/headless/hdr_encode.rs");
     let vd_composite_rs = read_lf(root, "crates/rune/src/tooling/virtual_desktop/composite.rs");
 
@@ -556,7 +556,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
         plain(
             Bucket::MediaSurface,
             "rune-media/video.wgsl",
-            read_lf(root, "crates/rune-media/src/native_surface/video.wgsl"),
+            read_lf(root, "crates/rune-media-surface/src/native_surface/video.wgsl"),
         ),
         plain(
             Bucket::MediaSurface,
@@ -572,22 +572,22 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
         plain(
             Bucket::MediaGrade,
             "rune-media/grade_single.wgsl",
-            read_lf(root, "crates/rune-media/src/grade/pass_single.wgsl"),
+            read_lf(root, "crates/rune-media-av/src/grade/pass_single.wgsl"),
         ),
         plain(
             Bucket::MediaGrade,
             "rune-media/grade_lut.wgsl",
-            read_lf(root, "crates/rune-media/src/grade/pass_lut.wgsl"),
+            read_lf(root, "crates/rune-media-av/src/grade/pass_lut.wgsl"),
         ),
         plain(
             Bucket::MediaGrade,
             "rune-media/grade_dual.wgsl",
-            read_lf(root, "crates/rune-media/src/grade/pass_dual.wgsl"),
+            read_lf(root, "crates/rune-media-av/src/grade/pass_dual.wgsl"),
         ),
         plain(
             Bucket::MediaGrade,
             "rune-media/grade_external.wgsl",
-            read_lf(root, "crates/rune-media/src/grade/pass_external.wgsl"),
+            read_lf(root, "crates/rune-media-av/src/grade/pass_external.wgsl"),
         ),
         // ---- rune-fx ----
         with_layout(

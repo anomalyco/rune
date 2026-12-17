@@ -10,7 +10,7 @@
 #               (lazily registered offscreen layer effects, blur-atlas, drop-shadow, scroll-fade-blur, backdrop-blur, and mipmap shaders)
 # - rune-fx:    crates/rune-fx/src/shaders/fx_native{,_ios,_ios_sim}.metallib + crates/rune-fx/src/metal_table.rs
 # - rune-light: crates/rune-light/src/shaders/light_native{,_ios,_ios_sim}.metallib + crates/rune-light/src/metal_table.rs
-# - rune-media: crates/rune-media/shaders/metal/video_native{,_ios,_ios_sim}.metallib + crates/rune-media/src/native_surface/metal_table.rs
+# - rune-media: crates/rune-media-surface/shaders/metal/video_native{,_ios,_ios_sim}.metallib + crates/rune-media-surface/src/native_surface/metal_table.rs
 # Pass `--builtin-only` to regenerate only the split core + crate-local native Metal libraries and tables.
 # App builds embed the committed libraries and do not run xcrun. Needs a Mac with a GPU.
 set -eu
@@ -264,7 +264,7 @@ def fmt_rows(rows):
 crate_tables = [
     ("fx", "rune-fx", pathlib.Path("crates/rune-fx/src/metal_table.rs")),
     ("light", "rune-light", pathlib.Path("crates/rune-light/src/metal_table.rs")),
-    ("media", "rune-media", pathlib.Path("crates/rune-media/src/native_surface/metal_table.rs")),
+    ("media", "rune-media", pathlib.Path("crates/rune-media-surface/src/native_surface/metal_table.rs")),
 ]
 generated_tables = {bucket_name for bucket_name, _, _ in crate_tables}
 
@@ -311,9 +311,9 @@ link_plan = [
     ("macosx", "light", "crates/rune-light/src/shaders/light_native.metallib"),
     ("iphoneos", "light", "crates/rune-light/src/shaders/light_native_ios.metallib"),
     ("iphonesimulator", "light", "crates/rune-light/src/shaders/light_native_ios_sim.metallib"),
-    ("macosx", "media", "crates/rune-media/shaders/metal/video_native.metallib"),
-    ("iphoneos", "media", "crates/rune-media/shaders/metal/video_native_ios.metallib"),
-    ("iphonesimulator", "media", "crates/rune-media/shaders/metal/video_native_ios_sim.metallib"),
+    ("macosx", "media", "crates/rune-media-surface/shaders/metal/video_native.metallib"),
+    ("iphoneos", "media", "crates/rune-media-surface/shaders/metal/video_native_ios.metallib"),
+    ("iphonesimulator", "media", "crates/rune-media-surface/shaders/metal/video_native_ios_sim.metallib"),
 ]
 
 stage = cap / "stage"

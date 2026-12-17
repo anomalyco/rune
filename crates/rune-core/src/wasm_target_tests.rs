@@ -128,7 +128,7 @@ fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
 fn gpu_manifests_keep_vulkan_excluded_on_all_wasm32_targets() {
     // `wgpu` was retired in #8098 (satellite crates migrated in #7646) and `ash`/`libloading`
     // were replaced by first-party direct Vulkan FFI over `libc::dlopen` in #8129.
-    for name in ["rune-gpu", "rune-fx", "rune-light", "rune-media"] {
+    for name in ["rune-gpu", "rune-fx", "rune-light", "rune-media-surface", "rune-media-av"] {
         let manifest = read_crate_file(name, "Cargo.toml");
         for (dep, dep_feature) in [
             ("ash", "dep:ash"),
@@ -145,7 +145,7 @@ fn gpu_manifests_keep_vulkan_excluded_on_all_wasm32_targets() {
         }
     }
 
-    for name in ["rune-gpu", "rune-media"] {
+    for name in ["rune-gpu", "rune-media-surface", "rune-media-av"] {
         let manifest = read_crate_file(name, "Cargo.toml");
         assert!(
             manifest.contains(LINUX_ANDROID_TABLE),
@@ -221,7 +221,7 @@ fn core_production_cfgs_do_not_conflate_wasm32_with_browser() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn phase2_manifests_gate_browser_deps_on_wasm32_unknown_os() {
-    for name in ["rune-image", "rune-media", "rune-text", "rune-embed"] {
+    for name in ["rune-image", "rune-media-surface", "rune-media-av", "rune-text", "rune-embed"] {
         let manifest = read_crate_file(name, "Cargo.toml");
         assert!(
             !manifest.contains(BARE_WASM_TABLE),
@@ -343,7 +343,7 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
     );
 
     assert_no_bare_wasm32_cfgs(
-        "rune-media",
+        "rune-media-av",
         &[
             "src/audio/clip/mod.rs",
             "src/recorder/mod.rs",
@@ -366,7 +366,7 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
         "src/native_surface/pipeline/imported.rs",
         "src/native_surface/pipeline/importer.rs",
     ] {
-        let src = read_crate_file("rune-media", rel);
+        let src = read_crate_file("rune-media-surface", rel);
         for (idx, raw) in src.lines().enumerate() {
             let line = raw.trim();
             if line.starts_with("//") || !line.contains(r#"feature = "web-video""#) {
@@ -374,7 +374,7 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
             }
             assert!(
                 line.contains(r#"target_os = "unknown""#),
-                "crates/rune-media/{rel}:{} must scope web-video cfg to target_os = \"unknown\": {line}",
+                "crates/rune-media-surface/{rel}:{} must scope web-video cfg to target_os = \"unknown\": {line}",
                 idx + 1,
             );
         }

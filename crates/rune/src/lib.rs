@@ -269,7 +269,7 @@ pub mod gpu {
 pub(crate) use rune_image::pixels;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(feature = "media")]
-pub(crate) use rune_media::{audio, recorder, video};
+pub(crate) use rune_media_av::{audio, recorder, video};
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_imports))]
 pub(crate) use runtime::{
@@ -841,40 +841,44 @@ pub use rune_image as image;
 pub use rune_json;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(feature = "media")]
-pub use rune_media as media;
+pub use rune_media_av as media;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(feature = "media")]
-pub use rune_media::{
+pub use rune_media_surface::{
+    DisplayGeometry, FrameError, FrameIndex, FrameMemory, FrameRate, FrameStorageKind,
+    NativeSurface, RationalTime, SampleAspect, VideoFrame, VideoFrameBuilder, WeakVideoFrame,
+    native_surface,
+};
+#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
+#[cfg(feature = "media")]
+pub use rune_media_av::{
     AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioEvent, AudioInputCallback,
     AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder, AudioInputState,
     AudioInputStream, AudioLoopBounds, AudioMixerOutput, AudioOutput, AudioOutputError,
     AudioOutputSpec, AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback,
     AudioRenderInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,
     CallbackPcmSource, ClockError, ClockMode, DEFAULT_FALLBACK_GOP_WINDOW,
-    DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket, DecodedThumbnail, DisplayGeometry,
-    FakeMicrophone, FakeVoice, FrameBarrier, FrameBudget, FrameClock, FrameError, FrameIndex,
-    FrameKey, FrameMemory, FrameRate, FrameRequest, FrameRingCache, FrameStorageKind, GopBatch,
-    GopBatchPlan, GopDecodeRequest, GopDecoderFactory, GopDecoderSession, GopIndex, GopRange,
-    KeyframeEntry, Level, MAX_THUMBNAIL_DIMENSION, MediaInfo, MediaRequest, MediaSource,
+    DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket, DecodedThumbnail, FakeMicrophone,
+    FakeVoice, FrameBarrier, FrameBudget, FrameClock, FrameKey, FrameRequest, FrameRingCache,
+    GopBatch, GopBatchPlan, GopDecodeRequest, GopDecoderFactory, GopDecoderSession, GopIndex,
+    GopRange, KeyframeEntry, Level, MAX_THUMBNAIL_DIMENSION, MediaInfo, MediaRequest, MediaSource,
     MediaStream, MicPermission, MixerConfig, MixerError, MixerEvent, MixerEventKind,
-    MultiTrackMixer, NativeSurface, NeighborWindow, OutputLimiter, PcmWindowSource,
-    PcmWindowStreamer, Player, PlayerState, RationalTime, ReadinessKind, ReadinessToken,
-    RealtimeStep, RecordFormat, Recorder, RecorderConfig, RecorderState, Recording, SampleAspect,
-    SampleFormat, ScrubDirection, ScrubError, SeekReceipt, ShuttleConfig, ShuttleEffect,
-    ShuttleEffects, ShuttleEvent, ShuttleRate, ShuttleState, ShuttleTransport, SoloMode,
-    StreamingPcmRing, StripBatchStats, StripCancelToken, StripSampleCallback, StripSampleEvent,
-    StripScopeId, Thumbnail, ThumbnailAssetId, ThumbnailCacheBudget, ThumbnailCacheInsert,
-    ThumbnailCacheKey, ThumbnailCacheStats, ThumbnailLayout, ThumbnailPoolConfig,
-    ThumbnailPoolStats, ThumbnailPrecision, ThumbnailQuality, ThumbnailRequest, ThumbnailSample,
-    ThumbnailSizeMode, ThumbnailSizeSpec, ThumbnailSlotState, ThumbnailStripCache,
-    ThumbnailStripError, ThumbnailStripHandle, ThumbnailStripPool, ThumbnailStripRequest,
-    Thumbnails, TimelineClip, TimestampTarget, TokenResolution, TrackConfig, TrackHandle,
-    TrackId as AudioTrackId, TrackRole, Video, VideoFrame, VideoFrameBuilder, Voice, VoiceError,
-    VoiceEvent, VoiceMic, VoicePushError, VoiceSpeaker, VoiceSpec, VoiceState, WarmupPlan,
-    WaveformBin, WaveformBuilder, WaveformConfig, WaveformError, WaveformJob, WaveformLevel,
-    WaveformMipmap, WaveformProgress, WaveformState, WeakVideoFrame, WindowStreamConfig,
-    list_audio_input_devices, native_surface, plan_gop_batches, probe_media,
-    resolve_thumbnail_layout, step_shuttle,
+    MultiTrackMixer, NeighborWindow, OutputLimiter, PcmWindowSource, PcmWindowStreamer, Player,
+    PlayerState, ReadinessKind, ReadinessToken, RealtimeStep, RecordFormat, Recorder,
+    RecorderConfig, RecorderState, Recording, SampleFormat, ScrubDirection, ScrubError,
+    SeekReceipt, ShuttleConfig, ShuttleEffect, ShuttleEffects, ShuttleEvent, ShuttleRate,
+    ShuttleState, ShuttleTransport, SoloMode, StreamingPcmRing, StripBatchStats, StripCancelToken,
+    StripSampleCallback, StripSampleEvent, StripScopeId, Thumbnail, ThumbnailAssetId,
+    ThumbnailCacheBudget, ThumbnailCacheInsert, ThumbnailCacheKey, ThumbnailCacheStats,
+    ThumbnailLayout, ThumbnailPoolConfig, ThumbnailPoolStats, ThumbnailPrecision, ThumbnailQuality,
+    ThumbnailRequest, ThumbnailSample, ThumbnailSizeMode, ThumbnailSizeSpec, ThumbnailSlotState,
+    ThumbnailStripCache, ThumbnailStripError, ThumbnailStripHandle, ThumbnailStripPool,
+    ThumbnailStripRequest, Thumbnails, TimelineClip, TimestampTarget, TokenResolution, TrackConfig,
+    TrackHandle, TrackId as AudioTrackId, TrackRole, Video, Voice, VoiceError, VoiceEvent,
+    VoiceMic, VoicePushError, VoiceSpeaker, VoiceSpec, VoiceState, WarmupPlan, WaveformBin,
+    WaveformBuilder, WaveformConfig, WaveformError, WaveformJob, WaveformLevel, WaveformMipmap,
+    WaveformProgress, WaveformState, WindowStreamConfig, list_audio_input_devices,
+    plan_gop_batches, probe_media, resolve_thumbnail_layout, step_shuttle,
 };
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub use rune_motion::{

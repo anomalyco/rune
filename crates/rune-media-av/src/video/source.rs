@@ -1,0 +1,314 @@
+//! Where a clip comes from: a file path, a URL, or in-memory bytes, optionally with request
+//! headers.
+
+use super::{Kind, Player, ThumbnailRequest};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A random-access, read-only byte stream for in-memory or container-embedded media.
+///
+/// Implementations can borrow bytes that already exist (a decoded asset, a container
+/// sub-resource) or synthesize them; Rune asks only for ranges it needs.
+pub trait ByteStream: Send + Sync {
+    /// Total byte length of the media stream.
+    fn len(&self) -> u64;
+
+    /// Whether the stream holds no bytes.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// MIME type hint (e.g. `"video/mp4"`, `"audio/wav"`).
+    fn mime(&self) -> &str;
+
+    /// Lowercase container extension without leading dot (e.g. `"mp4"`, `"mov"`, `"mp3"`,
+    /// `"wav"`).
+    fn ext(&self) -> &str;
+
+    /// Reads up to `dst.len()` bytes starting at `offset`. Returns 0 at or past EOF.
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize>;
+}
+
+/// A cheap, cloneable handle to a [`ByteStream`], for [`MediaSource::Stream`].
+///
+/// Clones share the same bytes and identity: two handles made from one [`MediaStream`] compare
+/// equal, while separately built handles are distinct even with identical contents.
+#[derive(Clone)]
+pub struct MediaStream {
+    id: u64,
+    stream: Arc<dyn ByteStream>,
+}
+
+static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
+
+impl MediaStream {
+    /// Wraps `stream` in a handle with a fresh identity.
+    pub fn new(stream: Arc<dyn ByteStream>) -> Self {
+        Self { id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed), stream }
+    }
+
+    /// A handle over an owned byte slice, described by its `mime` type hint and `ext`ension.
+    ///
+    /// ```no_run
+    /// use rune_media_av::MediaStream;
+    /// use std::sync::Arc;
+    ///
+    /// let bytes: Arc<[u8]> = Arc::from(std::fs::read("clip.mp4").unwrap());
+    /// let stream = MediaStream::from_bytes(bytes, "video/mp4", "mp4");
+    /// assert_eq!(stream.ext(), "mp4");
+    /// ```
+    pub fn from_bytes(bytes: Arc<[u8]>, mime: impl Into<String>, ext: impl Into<String>) -> Self {
+        Self::new(Arc::new(MemoryStream { bytes, mime: mime.into(), ext: normalize_ext(ext.into()) }))
+    }
+
+    /// This handle's stable identity: unique per construction, shared by clones.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Total byte length of the stream.
+    pub fn len(&self) -> u64 {
+        self.stream.len()
+    }
+
+    /// Whether the stream holds no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.stream.is_empty()
+    }
+
+    /// The stream's MIME type hint.
+    pub fn mime(&self) -> &str {
+        self.stream.mime()
+    }
+
+    /// The stream's lowercase container extension.
+    pub fn ext(&self) -> &str {
+        self.stream.ext()
+    }
+
+    /// Reads up to `dst.len()` bytes starting at `offset`, returning 0 at or past EOF.
+    pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+        self.stream.read_at(offset, dst)
+    }
+
+    /// The whole stream.
+    #[cfg_attr(not(any(all(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")), feature = "ogg-audio"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))), allow(dead_code))]
+    pub(crate) fn read_to_end(&self) -> io::Result<Vec<u8>> {
+        let len = self.len();
+        let mut out = vec![0u8; usize::try_from(len).map_err(|_| io::Error::other("media stream is too long"))?];
+        let mut at = 0u64;
+        while at < len {
+            let read = self.read_at(at, &mut out[at as usize..])?;
+            if read == 0 {
+                break;
+            }
+            at += read as u64;
+        }
+        out.truncate(at as usize);
+        Ok(out)
+    }
+
+    #[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))), allow(dead_code))]
+    pub(crate) fn byte_stream(&self) -> &Arc<dyn ByteStream> {
+        &self.stream
+    }
+}
+
+impl From<Arc<dyn ByteStream>> for MediaStream {
+    fn from(stream: Arc<dyn ByteStream>) -> Self {
+        Self::new(stream)
+    }
+}
+
+impl std::fmt::Debug for MediaStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaStream")
+            .field("id", &self.id)
+            .field("len", &self.len())
+            .field("mime", &self.mime())
+            .field("ext", &self.ext())
+            .finish()
+    }
+}
+
+impl PartialEq for MediaStream {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for MediaStream {}
+
+/// An owned byte slice behind [`MediaStream::from_bytes`].
+struct MemoryStream {
+    bytes: Arc<[u8]>,
+    mime: String,
+    ext: String,
+}
+
+impl ByteStream for MemoryStream {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn mime(&self) -> &str {
+        &self.mime
+    }
+
+    fn ext(&self) -> &str {
+        &self.ext
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(self.bytes.len());
+        if start == self.bytes.len() {
+            return Ok(0);
+        }
+        let len = dst.len().min(self.bytes.len() - start);
+        dst[..len].copy_from_slice(&self.bytes[start..start + len]);
+        Ok(len)
+    }
+}
+
+fn normalize_ext(mut ext: String) -> String {
+    let trimmed = ext.trim().trim_start_matches('.');
+    if trimmed.len() == ext.len() {
+        ext.make_ascii_lowercase();
+        ext
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Where media comes from. Strings containing `://` are URLs; anything else is a file path.
+///
+/// Local file sources ([`MediaSource::File`] and `file:` URLs) open strictly as self-contained
+/// local media files: macOS forbids external references (`AVAssetReferenceRestrictions::ForbidAll`),
+/// and Windows requires a plain local disk path with a direct media container extension and
+/// resolves it from a local byte stream without wildcard handler fallback. Network `http(s)://`
+/// URLs keep URL resolution unchanged.
+///
+/// [`MediaSource::Stream`] plays bytes already in memory ([`Player::stream`],
+/// [`Player::audio_stream`]) without a temporary file on any platform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MediaSource {
+    File(PathBuf),
+    Url(String),
+    /// In-memory media described by a [`MediaStream`].
+    Stream(MediaStream),
+}
+
+impl From<&str> for MediaSource {
+    fn from(s: &str) -> Self {
+        if s.contains("://") { Self::Url(s.into()) } else { Self::File(s.into()) }
+    }
+}
+impl From<String> for MediaSource {
+    fn from(s: String) -> Self {
+        if s.contains("://") { Self::Url(s) } else { Self::File(s.into()) }
+    }
+}
+impl From<PathBuf> for MediaSource {
+    fn from(path: PathBuf) -> Self {
+        Self::File(path)
+    }
+}
+impl From<&Path> for MediaSource {
+    fn from(path: &Path) -> Self {
+        Self::File(path.into())
+    }
+}
+impl From<MediaStream> for MediaSource {
+    fn from(stream: MediaStream) -> Self {
+        Self::Stream(stream)
+    }
+}
+
+/// A media URL with HTTP request headers, for clips behind authentication. Build it with
+/// [`Player::request`], then make the player with [`audio`](Self::audio) or
+/// [`video`](Self::video). Every request the player makes for the clip sends the headers.
+/// Header values never appear in `Debug` output or logs. On the web, a request with headers
+/// produces a failed player: HTML media elements cannot send custom headers.
+///
+/// ```no_run
+/// let token = "…";
+/// let clip = rune_media_av::Player::request("https://example.com/media/clip.m4a")
+///     .header("Authorization", format!("Bearer {token}"))
+///     .audio();
+/// clip.play();
+/// ```
+#[derive(Clone)]
+pub struct MediaRequest {
+    url: String,
+    headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for MediaRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("MediaRequest").field("url", &self.url).field("headers", &names).finish()
+    }
+}
+
+pub(super) fn set_header(headers: &mut Vec<(String, String)>, name: impl Into<String>, value: impl Into<String>) {
+    let (name, value) = (name.into(), value.into());
+    headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+    headers.push((name, value));
+}
+
+impl MediaRequest {
+    /// A request for `url` with no headers yet.
+    pub(super) fn new(url: impl Into<String>) -> Self {
+        Self { url: url.into(), headers: Vec::new() }
+    }
+    /// Adds a header sent with every request for the clip. A repeated name replaces the earlier
+    /// value.
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        set_header(&mut self.headers, name, value);
+        self
+    }
+    /// An audio clip, as [`Player::audio`].
+    pub fn audio(self) -> Player {
+        Player::create(MediaSource::Url(self.url), Kind::Audio, self.headers, false)
+    }
+    /// A video, muted, as [`Player::url`].
+    pub fn video(self) -> Player {
+        Player::create(MediaSource::Url(self.url), Kind::Video, self.headers, false)
+    }
+    /// A video-only player (no audio track opened or routed), permanently muted, as
+    /// [`Player::video_only`].
+    pub fn video_only(self) -> Player {
+        Player::create(MediaSource::Url(self.url), Kind::Video, self.headers, true)
+    }
+    /// Starts a [`ThumbnailRequest`] for this URL, carrying the configured request headers.
+    ///
+    /// ```no_run
+    /// let strip = rune_media_av::Player::request("https://example.com/clip.mp4")
+    ///     .header("Authorization", "Bearer token")
+    ///     .thumbnails()
+    ///     .times([0.0, 2.0])
+    ///     .start();
+    /// assert_eq!(strip.len(), 2);
+    /// ```
+    pub fn thumbnails(self) -> ThumbnailRequest {
+        ThumbnailRequest::with_headers(MediaSource::Url(self.url), self.headers)
+    }
+    /// Synchronously probes container metadata for this URL, sending the configured request
+    /// headers without creating a [`Player`].
+    ///
+    /// Returns an error on Windows when headers are non-empty (Media Foundation's network source
+    /// does not accept custom headers), and on platforms without a metadata probe backend.
+    ///
+    /// ```no_run
+    /// let info = rune_media_av::Player::request("https://example.com/clip.mp4")
+    ///     .header("Authorization", "Bearer token")
+    ///     .probe()?;
+    /// # let _ = info;
+    /// # Ok::<(), String>(())
+    /// ```
+    pub fn probe(self) -> Result<super::MediaInfo, String> {
+        super::probe::probe_with_headers(&MediaSource::Url(self.url), &self.headers)
+    }
+}

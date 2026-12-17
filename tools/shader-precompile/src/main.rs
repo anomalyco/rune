@@ -955,12 +955,12 @@ fn run() -> Result<(), String> {
         (
             Bucket::MediaSurface,
             "rune-media (surface)",
-            "crates/rune-media/src/native_surface/spv_table.rs",
+            "crates/rune-media-surface/src/native_surface/spv_table.rs",
         ),
         (
             Bucket::MediaGrade,
             "rune-media (grade)",
-            "crates/rune-media/src/grade/spv_table.rs",
+            "crates/rune-media-av/src/grade/spv_table.rs",
         ),
     ];
     for (bucket, label, rel) in crate_tables {
@@ -1075,7 +1075,7 @@ override INFERRED_FLAG = false;
     #[test]
     fn vulkan_external_texture_matches_descriptors_abi() {
         let root = repo_root();
-        let src = inventory::read_lf(&root, "crates/rune-media/src/grade/pass_external.wgsl");
+        let src = inventory::read_lf(&root, "crates/rune-media-av/src/grade/pass_external.wgsl");
         let lowered = lower_external_texture_for_spv(&src);
         assert!(lowered.contains("@group(0) @binding(1) var t_ext_planes: binding_array<texture_2d<f32>, 3>;"));
         assert!(lowered.contains("@group(0) @binding(3) var<uniform> t_ext_params: RuneExternalTextureParams;"));

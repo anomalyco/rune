@@ -55,7 +55,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
     video_signature: &mut u64,
 ) {
     let Some(surface) = surface.downcast_ref::<crate::NativeSurface>() else {
-        debug_assert!(false, "HostedSurface did not contain rune_media::NativeSurface");
+        debug_assert!(false, "HostedSurface did not contain rune_media_surface::NativeSurface");
         return;
     };
     let [rx, ry, w, h] = args.rect;
@@ -110,7 +110,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
         return;
     };
     let Some(surface) = surface.downcast_ref::<crate::NativeSurface>() else {
-        debug_assert!(false, "HostedSurface did not contain rune_media::NativeSurface");
+        debug_assert!(false, "HostedSurface did not contain rune_media_surface::NativeSurface");
         return;
     };
     let (w, h, now) = dims;
@@ -142,7 +142,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
     surface: &rune_core::hosted_surface::HostedSurface,
 ) -> u64 {
     let Some(surface) = surface.downcast_ref::<crate::NativeSurface>() else {
-        debug_assert!(false, "HostedSurface did not contain rune_media::NativeSurface");
+        debug_assert!(false, "HostedSurface did not contain rune_media_surface::NativeSurface");
         return signature;
     };
     surface.fold_unpulled_video(signature)

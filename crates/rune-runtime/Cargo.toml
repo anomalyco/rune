@@ -41,7 +41,7 @@ headless = ["rune-el/headless"]
 hot = ["dep:subsecond", "dep:rune-preview", "devtools", "rune-preview/hot"]
 hunspell = ["spellcheck", "rune-spell?/hunspell"]
 json = ["dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json"]
-media = ["dep:rune-media", "rune-render/media", "rune-el/media"]
+media = ["dep:rune-media-surface", "rune-render/media", "rune-el/media"]
 retained-paint = []
 spellcheck = ["dep:rune-spell", "rune-el/spellcheck"]
 test-helpers = [
@@ -60,7 +60,7 @@ text-full = ["rune-text/text-full"]
 text-selection = []
 tooling = ["devtools", "headless", "rune-el/tooling"]
 virtual-list = []
-web-video = ["media", "rune-media?/web-video"]
+web-video = ["media", "rune-media-surface?/web-video"]
 windows-system-material = ["desktop-shell"]
 
 [dependencies]
@@ -73,7 +73,7 @@ rune-el = { workspace = true }
 rune-image = { workspace = true }
 rune-json = { workspace = true, optional = true }
 rune-layout = { workspace = true }
-rune-media = { workspace = true, optional = true }
+rune-media-surface = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true, default-features = false }

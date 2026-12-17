@@ -61,15 +61,15 @@ const DXBC_ARCHIVES: [(&str, &str, &str, &str); 7] = [
         "ARCHIVE_BLAKE3",
     ),
     (
-        "../rune-media",
-        "../rune-media/shaders/dxbc/surface_dx12.dxbc",
-        "../rune-media/src/dxbc_table.rs",
+        "../rune-media-surface",
+        "../rune-media-surface/shaders/dxbc/surface_dx12.dxbc",
+        "../rune-media-surface/src/dxbc_table.rs",
         "ARCHIVE_BLAKE3",
     ),
     (
-        "../rune-media",
-        "../rune-media/shaders/dxbc/grade_dx12.dxbc",
-        "../rune-media/src/grade/dxbc_table.rs",
+        "../rune-media-av",
+        "../rune-media-av/shaders/dxbc/grade_dx12.dxbc",
+        "../rune-media-av/src/grade/dxbc_table.rs",
         "ARCHIVE_BLAKE3",
     ),
 ];
@@ -422,16 +422,16 @@ fn check_spv(
         check_spv_keys("rune-light", &light_keys, &expected_light, report);
     }
 
-    if root.join("../rune-media").is_dir() {
-        let surface_table = read_lf_rel(root, "../rune-media/src/native_surface/spv_table.rs", on_path);
-        verify_spv_archive(root, "../rune-media/shaders/vulkan/surface_vulkan.spv", &surface_table, "ARCHIVE_BLAKE3", report, on_path);
+    if root.join("../rune-media-surface").is_dir() {
+        let surface_table = read_lf_rel(root, "../rune-media-surface/src/native_surface/spv_table.rs", on_path);
+        verify_spv_archive(root, "../rune-media-surface/shaders/vulkan/surface_vulkan.spv", &surface_table, "ARCHIVE_BLAKE3", report, on_path);
         let surface_keys = parse_spv_table_keys(&surface_table, "const ENTRIES:");
-        let video = read_lf_rel(root, "../rune-media/src/native_surface/video.wgsl", on_path);
-        let dmabuf_rs = read_lf_rel(root, "../rune-media/src/native_surface/dmabuf_format.rs", on_path);
+        let video = read_lf_rel(root, "../rune-media-surface/src/native_surface/video.wgsl", on_path);
+        let dmabuf_rs = read_lf_rel(root, "../rune-media-surface/src/native_surface/dmabuf_format.rs", on_path);
         let dmabuf_alpha = extract_escaped_const(&dmabuf_rs, "pub(crate) const ALPHA_FILL_WGSL: &str = \"");
         let dmabuf_swap = extract_escaped_const(&dmabuf_rs, "pub(crate) const SWAP_RB_WGSL: &str = \"");
         check_spv_keys(
-            "rune-media (surface)",
+            "rune-media-surface",
             &surface_keys,
             &[
                 ("video.wgsl", short(&video)),
@@ -440,16 +440,18 @@ fn check_spv(
             ],
             report,
         );
+    }
 
-        let grade_table = read_lf_rel(root, "../rune-media/src/grade/spv_table.rs", on_path);
-        verify_spv_archive(root, "../rune-media/shaders/vulkan/grade_vulkan.spv", &grade_table, "ARCHIVE_BLAKE3", report, on_path);
+    if root.join("../rune-media-av").is_dir() {
+        let grade_table = read_lf_rel(root, "../rune-media-av/src/grade/spv_table.rs", on_path);
+        verify_spv_archive(root, "../rune-media-av/shaders/vulkan/grade_vulkan.spv", &grade_table, "ARCHIVE_BLAKE3", report, on_path);
         let grade_keys = parse_spv_table_keys(&grade_table, "const ENTRIES:");
-        let pass_single = read_lf_rel(root, "../rune-media/src/grade/pass_single.wgsl", on_path);
-        let pass_lut = read_lf_rel(root, "../rune-media/src/grade/pass_lut.wgsl", on_path);
-        let pass_dual = read_lf_rel(root, "../rune-media/src/grade/pass_dual.wgsl", on_path);
-        let pass_ext = read_lf_rel(root, "../rune-media/src/grade/pass_external.wgsl", on_path);
+        let pass_single = read_lf_rel(root, "../rune-media-av/src/grade/pass_single.wgsl", on_path);
+        let pass_lut = read_lf_rel(root, "../rune-media-av/src/grade/pass_lut.wgsl", on_path);
+        let pass_dual = read_lf_rel(root, "../rune-media-av/src/grade/pass_dual.wgsl", on_path);
+        let pass_ext = read_lf_rel(root, "../rune-media-av/src/grade/pass_external.wgsl", on_path);
         check_spv_keys(
-            "rune-media (grade)",
+            "rune-media-av",
             &grade_keys,
             &[
                 ("grade/pass_single.wgsl", short(&pass_single)),
