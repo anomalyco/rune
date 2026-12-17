@@ -37,9 +37,10 @@ pub use build::snapshot::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, 
 #[doc(hidden)] pub mod tracks;
 #[doc(hidden)] pub mod web_image;
 
-/// Crate-local extension traits holding [`RuntimeCore`] paint methods so `runtime/paint/**` and
-/// `runtime/paint_probe.rs` contain zero inherent `impl RuntimeCore` blocks ahead of extracting
-/// `crates/rune-runtime-paint`.
+/// Crate-local extension traits holding [`RuntimeCore`] paint methods so `runtime/paint/**`,
+/// `runtime/paint_probe.rs`, and `runtime/text_fill.rs` contain zero inherent `impl RuntimeCore`
+/// blocks ahead of extracting `crates/rune-runtime-paint` (outside `blend.rs`, `exit_mask.rs`,
+/// and `mod core_fwd` below).
 #[allow(unused_imports)]
 pub(crate) mod paint_ext {
     pub(crate) use crate::runtime::paint::border::PaintBorderCoreExt;
@@ -57,6 +58,7 @@ pub(crate) mod paint_ext {
     pub(crate) use crate::runtime::paint::build::layers::drop_shadow::PaintBuildLayersDropShadowCoreExt;
     pub(crate) use crate::runtime::paint::build::layers::motion_blur::PaintBuildLayersMotionBlurCoreExt;
     pub(crate) use crate::runtime::paint::build::layers::scroll_fade_blur::PaintBuildLayersScrollFadeBlurCoreExt;
+    pub(crate) use crate::runtime::paint::build::pose::PaintBuildPoseCoreExt;
     pub(crate) use crate::runtime::paint::build::primitives::cold::PaintBuildPrimitivesColdCoreExt;
     pub(crate) use crate::runtime::paint::build::primitives::PaintBuildPrimitivesCoreExt;
     pub(crate) use crate::runtime::paint::build::scaled::PaintBuildScaledCoreExt;
@@ -125,8 +127,11 @@ pub(crate) mod paint_ext {
     pub(crate) use crate::runtime::paint::keep::cycle::step::retained::PaintCycleStepRetainedCoreExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     pub(crate) use crate::runtime::paint::keep::cycle::step::tick::PaintCycleStepTickCoreExt;
+    pub(crate) use crate::runtime::paint::helpers::PaintHelpersCoreExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     pub(crate) use crate::runtime::paint::keep::buffers::PaintKeepBuffersCoreExt;
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    pub(crate) use crate::runtime::paint::keep::PaintKeepCoreExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     pub(crate) use crate::runtime::paint::keep::close::PaintKeepCloseCoreExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
@@ -168,12 +173,14 @@ pub(crate) mod paint_ext {
     pub(crate) use crate::runtime::paint::retained::virtual_window::PaintRetainedVirtualWindowCoreExt;
     pub(crate) use crate::runtime::paint::retained::wheel_pose::blockers::PaintRetainedWheelPoseBlockersCoreExt;
     pub(crate) use crate::runtime::paint::retained::wheel_pose::PaintRetainedWheelPoseCoreExt;
+    pub(crate) use crate::runtime::text_fill::PaintTextFillCoreExt;
     pub(crate) use crate::runtime::paint::web_image::PaintWebImageCoreExt;
 }
 
 /// Thin `#[inline(always)]` inherent [`RuntimeCore`] forwarders for paint extension-trait methods
-/// called outside the `runtime/paint/**` + `runtime/paint_probe.rs` slice (including retained
-/// `crates/rune` tests and sibling prep slices), keeping this prep PR independently compilable.
+/// called outside the `runtime/paint/**`, `runtime/paint_probe.rs`, and `runtime/text_fill.rs`
+/// slice (including retained `crates/rune` tests and sibling prep slices), keeping this prep PR
+/// independently compilable.
 #[allow(unused_imports, clippy::too_many_arguments, clippy::type_complexity)]
 mod core_fwd {
     use rune_motion::{NodeId, Vec2};
@@ -668,5 +675,21 @@ mod core_fwd {
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         #[inline(always)]
         #[doc(hidden)] pub fn rich_scroll_samples(&self) -> Vec<ScrollSample> { <Self as crate::runtime::paint_probe::PaintProbeCoreExt>::rich_scroll_samples(self) }
+        #[inline(always)]
+        #[doc(hidden)] pub fn evict_offscreen_text(&mut self, viewports: f32, budget: std::time::Duration) -> bool { <Self as crate::runtime::text_fill::PaintTextFillCoreExt>::evict_offscreen_text(self, viewports, budget) }
+        #[inline(always)]
+        #[doc(hidden)] pub fn fill_text(&mut self) -> bool { <Self as crate::runtime::text_fill::PaintTextFillCoreExt>::fill_text(self) }
+        #[inline(always)]
+        #[doc(hidden)] pub fn fill_text_near(&mut self) { <Self as crate::runtime::text_fill::PaintTextFillCoreExt>::fill_text_near(self) }
+        #[inline(always)]
+        #[doc(hidden)] pub fn fill_text_near_for(&mut self, action: &crate::runtime::input::action::Action) { <Self as crate::runtime::text_fill::PaintTextFillCoreExt>::fill_text_near_for(self, action) }
+        #[inline(always)]
+        #[doc(hidden)] pub fn fill_text_near_node(&mut self, target: usize) { <Self as crate::runtime::text_fill::PaintTextFillCoreExt>::fill_text_near_node(self, target) }
+        #[inline(always)]
+        #[doc(hidden)] pub fn fill_text_within(&mut self, budget: std::time::Duration, reach: Option<f32>, scope: crate::runtime::text_fill::TextFillScope) -> bool { <Self as crate::runtime::text_fill::PaintTextFillCoreExt>::fill_text_within(self, budget, reach, scope) }
+        #[inline(always)]
+        #[doc(hidden)] pub fn step_retired_text(&mut self, quiet_skip: bool) -> bool { <Self as crate::runtime::text_fill::PaintTextFillCoreExt>::step_retired_text(self, quiet_skip) }
+        #[inline(always)]
+        #[doc(hidden)] pub fn text_fill_due(&self) -> bool { <Self as crate::runtime::text_fill::PaintTextFillCoreExt>::text_fill_due(self) }
     }
 }

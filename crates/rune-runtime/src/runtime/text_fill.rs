@@ -1,5 +1,7 @@
 //! A long paste's paragraphs that wait to be shaped (`text::Lazy`): shaped a few a frame, those
 //! the field shows first, and all of those near what an input needs before it reads them.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 /// How long a frame shapes waiting paragraphs.
@@ -59,24 +61,24 @@ impl TextFillScope {
 }
 
 
-impl RuntimeCore {
+impl PaintTextFillCoreExt for RuntimeCore {
     /// Shapes waiting paragraphs of each field for up to [`BUDGET`], prioritizing visible and
     /// focused fields and rotating across waiting candidates so no field starves. True while some
     /// still wait, so another frame comes.
-    #[doc(hidden)] pub fn fill_text(&mut self) -> bool {
+    fn fill_text(&mut self) -> bool {
         self.fill_text_within(BUDGET, None, TextFillScope::All)
     }
 
     /// Before an untargeted text-offset query: shapes every waiting paragraph within a window's
     /// height of the drawn rows.
-    #[doc(hidden)] pub fn fill_text_near(&mut self) {
+    fn fill_text_near(&mut self) {
         self.fill_text_within(std::time::Duration::MAX, Some(1.0), TextFillScope::All);
     }
 
     /// Before a targeted layout read (such as a post-dismiss secondary repost or text drag-drop
     /// caret lookup): shapes waiting paragraphs within a window's height of the drawn rows only
     /// inside `target`'s subtree.
-    #[doc(hidden)] pub fn fill_text_near_node(&mut self, target: usize) {
+    fn fill_text_near_node(&mut self, target: usize) {
         if self.paint.text_rows.is_empty()
             && self
                 .tree
@@ -96,7 +98,7 @@ impl RuntimeCore {
     /// menu, or touch handle drag): shapes waiting paragraphs within a window's height of the
     /// drawn rows only for `action`'s target subtree or focused node, leaving unrelated off-target
     /// `by_line` blocks to background [`BUDGET`] [`Self::fill_text`].
-    #[doc(hidden)] pub fn fill_text_near_for(&mut self, action: &Action) {
+    fn fill_text_near_for(&mut self, action: &Action) {
         let Some(scope) = self.text_fill_scope_for(action) else {
             return;
         };
@@ -137,7 +139,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn text_fill_due(&self) -> bool {
+    fn text_fill_due(&self) -> bool {
         self.tree.text_fill_due(&self.paint.text_rows)
     }
 
@@ -145,7 +147,7 @@ impl RuntimeCore {
     /// active (`500 µs`) or quiet-skip (`1,000 µs`) frame budget. Returns `true` while retired
     /// batches remain queued.
     #[inline]
-    #[doc(hidden)] pub fn step_retired_text(&mut self, quiet_skip: bool) -> bool {
+    fn step_retired_text(&mut self, quiet_skip: bool) -> bool {
         if !self.text.has_retired_paragraphs() {
             return false;
         }
@@ -165,7 +167,7 @@ impl RuntimeCore {
     /// budget for the margin and off-screen paragraphs.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn fill_visible_by_line(
+    fn fill_visible_by_line(
         &mut self,
         i: usize,
         r: [f32; 4],
@@ -320,7 +322,7 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn fill_text_within(
+    fn fill_text_within(
         &mut self,
         budget: std::time::Duration,
         reach: Option<f32>,
@@ -551,7 +553,7 @@ impl RuntimeCore {
     /// Evicts strictly off-screen shaped paragraphs of every tracked viewport-bounded input
     /// outside `viewports` extra viewport heights of its painted clip (used by active soft trim
     /// and idle rest). Never sets `commit.dirty`, bumps `n.epoch`, or advances `text_fill_gen`.
-    #[doc(hidden)] pub fn evict_offscreen_text(&mut self, viewports: f32, budget: std::time::Duration) -> bool {
+    fn evict_offscreen_text(&mut self, viewports: f32, budget: std::time::Duration) -> bool {
         if self.paint.text_rows.is_empty() {
             return false;
         }
@@ -613,6 +615,23 @@ impl RuntimeCore {
             })
         });
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintTextFillCoreExt {
+    fn fill_text(&mut self) -> bool;
+    fn fill_text_near(&mut self);
+    fn fill_text_near_node(&mut self, target: usize);
+    fn fill_text_near_for(&mut self, action: &Action);
+    fn text_fill_scope_for(&self, action: &Action) -> Option<TextFillScope>;
+    fn text_fill_due(&self) -> bool;
+    fn step_retired_text(&mut self, quiet_skip: bool) -> bool;
+    fn fill_visible_by_line(&mut self, i: usize, r: [f32; 4], exact_off: [f32; 2], sc: f32, cover: Option<(f32, [f32; 2])>, scale_motion: ScaleMotion, rest: f32, moving_to_one: bool, gliding: bool, shown: [f32; 2]);
+    fn fill_visible_by_line_cold(&mut self, i: usize, r: [f32; 4], exact_off: [f32; 2], sc: f32, cover: Option<(f32, [f32; 2])>, scale_motion: ScaleMotion, rest: f32, moving_to_one: bool, gliding: bool, shown: [f32; 2]);
+    fn fill_text_within(&mut self, budget: std::time::Duration, reach: Option<f32>, scope: TextFillScope) -> bool;
+    fn evict_offscreen_text(&mut self, viewports: f32, budget: std::time::Duration) -> bool;
+    fn evict_node_offscreen(&mut self, i: usize, rows: (f32, f32), viewports: f32, budget: std::time::Duration) -> bool;
+    fn prune_text_rows(&mut self);
 }
 
 /// Extra viewport heights retained around the painted clip during periodic active soft trim.

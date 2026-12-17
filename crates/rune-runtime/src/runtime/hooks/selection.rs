@@ -161,7 +161,7 @@ fn perform_selection_edit_action_impl(
 #[cold]
 #[inline(never)]
 fn register_selection_cold() {
-    rune_render::layers::register_layer_isolation();
+    rune_core::render_used::mark_layer_isolation();
     crate::runtime::host_hooks::register_clipboard();
     crate::runtime::host_hooks::register_popup_menu();
     let sp = super::paint::selection_paint();

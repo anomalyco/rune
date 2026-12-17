@@ -1,5 +1,7 @@
 //! Per-node pose helpers extracted from `build`: sticky and flight inheritance, static-scale
 //! settling, sticky frame bounds, matched-flight cover, and loop wake scheduling.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[inline(always)]
@@ -139,10 +141,10 @@ use super::*;
     Some((k, [x, (ph - n.local.h * k) * 0.5]))
 }
 
-impl RuntimeCore {
+impl PaintBuildPoseCoreExt for RuntimeCore {
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn apply_sticky_inh(
+    fn apply_sticky_inh(
         &mut self,
         i: usize,
         node_parent: Option<usize>,
@@ -159,6 +161,11 @@ impl RuntimeCore {
         }
         self.apply_sticky_inh_active(i, node_parent, p, sticky_y, sticky_x, pinh, pinh_clips, pcold_buf, layers)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildPoseCoreExt {
+    fn apply_sticky_inh(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)]) -> f32;
 }
 
 

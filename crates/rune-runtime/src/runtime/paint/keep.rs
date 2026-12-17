@@ -12,6 +12,8 @@
 //!
 //! Debug builds paint a subtree they would copy and say on stderr where the copy would differ.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::hash::{Hash, Hasher};
 use super::*;
 
@@ -316,10 +318,10 @@ fn logging() -> bool { log_level() != 0 }
 #[doc(hidden)] pub use shift::inh_key_from_base;
 #[doc(hidden)] pub use shift::contain::mix_growth_bottom;
 
-impl RuntimeCore {
+impl PaintKeepCoreExt for RuntimeCore {
     /// Whether this paint copies what it can, from the window's shared state, and if so which
     /// of its subtrees are as last paint left them.
-    #[doc(hidden)] pub fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
+    fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
         let retry_pass = std::mem::take(&mut self.paint.keep.in_retry);
         self.paint.keep.reset_pass_telemetry();
         self.paint.keep.frame_paint_passes = self.paint.keep.frame_paint_passes.saturating_add(1);
@@ -548,7 +550,7 @@ impl RuntimeCore {
     fn is_lifted_root(&self, i: usize) -> bool { self.tree.nodes[i].vis_flags.raise() || self.paint.is_lifted_anchor(i) }
 
     /// Opens node `i`'s record, before it paints anything.
-    #[doc(hidden)] pub fn keep_open(&mut self, i: usize, glyphs: usize) {
+    fn keep_open(&mut self, i: usize, glyphs: usize) {
         self.paint.keep.node_unquantized_tri = false;
         self.paint.slide_node_opens(i, self.instances.len(), self.env.scale);
         if !self.paint.keep.recording { return; }
@@ -609,6 +611,14 @@ impl RuntimeCore {
         k.open_starts.push(starts);
         k.hi = k.hi.max(i + 1);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintKeepCoreExt {
+    fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]);
+    fn keep_atlas_stamp(&self) -> (u64, u64, u64, u64);
+    fn is_lifted_root(&self, i: usize) -> bool;
+    fn keep_open(&mut self, i: usize, glyphs: usize);
 }
 
 #[doc(hidden)] pub mod buffers;
