@@ -63,5 +63,23 @@ fn march_terminates_at_extreme_distances_and_preserves_occlusion() {
     // Opposite extremes overflow f32 distance, yet f64 direction stays finite and finds a near slab.
     let wall = [Prim::rect(10.0, -5.0, 10.0, 10.0).floating(-5.0, 5.0)];
     assert!(blocked(&wall, [-10.0, 0.0, 0.0], [f32::MAX, 0.0, 0.0]));
+    assert!(!blocked(&wall, [-10.0, 50.0, 0.0], [beyond_stall, 50.0, 0.0]));
     assert!(!blocked(&wall, [-10.0, 50.0, 0.0], [f32::MAX, 50.0, 0.0]));
+}
+
+#[test]
+fn grazing_ray_reaches_blocker_past_4096_steps() {
+    // 600 px ray at z = 0 grazing a slab 0.125 px below it; hits the blocker at x = 550 on step
+    // 4,401 (a 4,096-step cap would cut off at 512.05 px and miss it).
+    let floor = Prim::rect(-10.0, -20.0, 620.0, 40.0).floating(-10.0, -0.125);
+    let blocker = Prim::rect(550.0, -20.0, 10.0, 40.0).floating(-20.0, 20.0);
+    let p = [0.0, 0.0, 0.0];
+    let target = [600.0, 0.0, 0.0];
+
+    assert!(blocked(&[floor, blocker], p, target));
+    assert!(!blocked(&[floor], p, target));
+
+    let light = Light::point(target[0], target[1], target[2]).radius(0.0);
+    assert_eq!(ground_truth(&[floor, blocker], &light, p, 4), 0.0);
+    assert_eq!(ground_truth(&[floor], &light, p, 4), 1.0);
 }

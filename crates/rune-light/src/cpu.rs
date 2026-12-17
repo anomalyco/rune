@@ -77,7 +77,12 @@ fn smooth(res: f32) -> f32 {
     k * k * (3.0 - 2.0 * k)
 }
 
-const MAX_BLOCKED_STEPS: usize = 4096;
+const MAX_BLOCKED_STEPS: usize = 65_536;
+const BLOCKED_MIN_STEP: f64 = 0.02;
+const BLOCKED_REL_STEP: f64 = 1e-4;
+// Distance where `t * BLOCKED_REL_STEP` meets `scene_sd`'s 1e4 fallback cap.
+const BLOCKED_FAR_START: f64 = 1e8;
+const BLOCKED_FAR_REL_STEP: f64 = 1e-2;
 
 /// Unit direction and Euclidean distance from `from` to `to`, computed in `f64` so large or
 /// subnormal `f32` deltas never overflow or underflow; returns `None` if zero or non-finite.
@@ -141,15 +146,25 @@ pub fn estimate(prims: &[Prim], light: &Light, p: [f32; 3]) -> f32 {
 }
 
 fn blocked(prims: &[Prim], p: [f32; 3], target: [f32; 3]) -> bool {
+    if !prims.iter().any(|pr| pr.flags() & FLAG_OCCLUDER != 0) {
+        return false;
+    }
     let Some((rd, dist)) = ray_to(p, target) else {
         return false;
     };
-    let mut t = 0.05f32;
+    let mut t = 0.05f64;
     for _ in 0..MAX_BLOCKED_STEPS {
-        if !t.is_finite() || f64::from(t) >= dist {
+        if !t.is_finite() || t >= dist {
             break;
         }
-        let q = [p[0] + rd[0] * t, p[1] + rd[1] * t, p[2] + rd[2] * t];
+        let q = [
+            (f64::from(p[0]) + f64::from(rd[0]) * t) as f32,
+            (f64::from(p[1]) + f64::from(rd[1]) * t) as f32,
+            (f64::from(p[2]) + f64::from(rd[2]) * t) as f32,
+        ];
+        if !q.iter().all(|c| c.is_finite()) {
+            break;
+        }
         let h = scene_sd(prims, q);
         if h < 0.01 {
             return true;
@@ -157,7 +172,13 @@ fn blocked(prims: &[Prim], p: [f32; 3], target: [f32; 3]) -> bool {
         if !h.is_finite() {
             break;
         }
-        let next_t = t + h.max(0.02);
+        // Scale the minimum step with `t` (rather than `dist`) so near-field blockers are never
+        // skipped toward distant lights, and ramp past `BLOCKED_FAR_START` so extreme rays finish
+        // well before `MAX_BLOCKED_STEPS` even past `scene_sd`'s 1e4 cap.
+        let min_step = BLOCKED_MIN_STEP
+            .max(t * BLOCKED_REL_STEP)
+            .max((t - BLOCKED_FAR_START).max(0.0) * BLOCKED_FAR_REL_STEP);
+        let next_t = t + f64::from(h).max(min_step);
         if !next_t.is_finite() || next_t <= t {
             break;
         }
