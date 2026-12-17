@@ -299,21 +299,34 @@ impl HlslWriter<'_> {
         }
     }
 
+    fn contains_atomic(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Atomic(_) => true,
+            Type::Array { elem, .. } | Type::Ptr { inner: elem, .. } => self.contains_atomic(elem),
+            Type::Struct(sn) => self
+                .module
+                .struct_layout_for(sn, false)
+                .is_some_and(|sl| sl.fields.iter().any(|fl| self.contains_atomic(&fl.ty))),
+            _ => false,
+        }
+    }
+
     fn is_raw_storage_value_type(&self, ty: &Type) -> bool {
         match ty {
             Type::Scalar(Scalar::U32 | Scalar::I32 | Scalar::F32)
-            | Type::Atomic(Scalar::U32 | Scalar::I32)
             | Type::Vec(_, Scalar::U32 | Scalar::I32 | Scalar::F32)
             | Type::Mat(_, _, Scalar::F32) => true,
             Type::Struct(sn) => self.module.struct_layout_for(sn, false).is_some_and(|sl| {
-                !sl.fields.iter().any(|fl| matches!(fl.ty, Type::Array { len: None, .. }))
+                !sl.fields.iter().any(|fl| {
+                    matches!(fl.ty, Type::Array { len: None, .. }) || self.contains_atomic(&fl.ty)
+                })
             }),
             _ => false,
         }
     }
 
     /// Emits a pointer subscript expression, hoisting every non-literal index (including plain
-    /// variables) into a fresh `const` temporary so later mutations cannot redirect the pointer.
+    /// variables) into a fresh temporary so later mutations cannot redirect the pointer.
     pub(super) fn emit_ptr_index_captured(&self, index: &Expr) -> String {
         let emitted = self.emit_expr(index);
         if !self.in_function_body || matches!(index, Expr::Lit(Literal::Int(..))) {
@@ -321,7 +334,14 @@ impl HlslWriter<'_> {
         }
         let ty = if self.infer_hlsl_expr_type(index) == "int" { "int" } else { "uint" };
         let tmp = self.alloc_temp("_ptr_idx");
-        self.hoisted_stmts.borrow_mut().push(format!("const {ty} {tmp} = ({ty})({emitted});"));
+        if let Some(decls) = self.ptr_idx_pre_decls.borrow_mut().as_mut() {
+            decls.push(format!("{ty} {tmp} = ({ty})0;"));
+            self.hoisted_stmts.borrow_mut().push(format!("{tmp} = ({ty})({emitted});"));
+        } else {
+            self.hoisted_stmts
+                .borrow_mut()
+                .push(format!("const {ty} {tmp} = ({ty})({emitted});"));
+        }
         tmp
     }
 
@@ -367,6 +387,14 @@ impl HlslWriter<'_> {
                 && let Some(place) =
                     self.resolve_raw_storage_place_with(unwrap_addr_of(arg), IndexCache::NonLiteral)
             {
+                if self.contains_atomic(&place.ty) {
+                    self.record_emit_error(WgslError::msg(format!(
+                        "HLSL inout pointer copy-in/copy-out does not support atomic pointees (parameter '{}' of '{}')",
+                        param.name, callee
+                    )));
+                    emitted_args.push("0".to_owned());
+                    continue;
+                }
                 if !place.is_rw || !self.is_raw_storage_value_type(&place.ty) {
                     self.record_emit_error(WgslError::msg(format!(
                         "HLSL: cannot pass raw storage place to mutable pointer parameter '{}' of '{}'",
@@ -424,6 +452,30 @@ impl HlslWriter<'_> {
             hoisted.push(format!("{};", raw_store_stmt(&place.buf, &place.off, &place.ty, tmp)));
         }
         Some(result)
+    }
+
+    /// Binds a top-level loop-body pointer `let`, hoisting captured `_ptr_idx_N` declarations into
+    /// `pre_decls` (before `do {`) and flushing their assignments at `body_pad` so the pointer
+    /// remains in scope inside `continuing`.
+    pub(super) fn try_bind_loop_ptr_let(
+        &mut self,
+        name: &str,
+        init: &Expr,
+        pre_pad: &str,
+        body_pad: &str,
+        pre_decls: &mut Vec<String>,
+    ) -> bool {
+        let prev = self.ptr_idx_pre_decls.replace(Some(Vec::new()));
+        let bound = self.try_bind_ptr_let(name, init);
+        let collected = self.ptr_idx_pre_decls.replace(prev).unwrap_or_default();
+        if !bound {
+            return false;
+        }
+        for decl in collected {
+            pre_decls.push(format!("{pre_pad}{decl}"));
+        }
+        self.flush_hoisted(body_pad);
+        true
     }
 
     /// Binds a function-local pointer `let` (`let p = &place;` or `let p = other_ptr;`) to its

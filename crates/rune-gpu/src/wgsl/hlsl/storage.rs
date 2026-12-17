@@ -234,9 +234,13 @@ impl<'a> HlslWriter<'a> {
         cache: IndexCache,
     ) -> Option<RawStoragePlace> {
         let saved = self.hoisted_stmts.borrow().len();
+        let saved_ptrs = self.ptr_idx_pre_decls.borrow().as_ref().map_or(0, Vec::len);
         let res = self.resolve_raw_storage_place_inner(expr, cache);
         if res.is_none() {
             self.hoisted_stmts.borrow_mut().truncate(saved);
+            if let Some(decls) = self.ptr_idx_pre_decls.borrow_mut().as_mut() {
+                decls.truncate(saved_ptrs);
+            }
         }
         res
     }

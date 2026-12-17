@@ -97,6 +97,7 @@ pub(super) struct HlslWriter<'a> {
     continuing_stack: Vec<HlslLoopFrame>,
     pub(super) in_function_body: bool,
     pub(super) hoisted_stmts: RefCell<Vec<String>>,
+    pub(super) ptr_idx_pre_decls: RefCell<Option<Vec<String>>>,
     temp_counter: Cell<u64>,
     pub(super) emit_error: RefCell<Option<WgslError>>,
 }
@@ -149,6 +150,7 @@ impl<'a> HlslWriter<'a> {
             continuing_stack: Vec::new(),
             in_function_body: false,
             hoisted_stmts: RefCell::new(Vec::new()),
+            ptr_idx_pre_decls: RefCell::new(None),
             temp_counter: Cell::new(0),
             emit_error: RefCell::new(None),
         }
@@ -175,7 +177,7 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
-    fn flush_hoisted(&mut self, pad: &str) {
+    pub(super) fn flush_hoisted(&mut self, pad: &str) {
         let stmts = self.take_hoisted();
         self.write_hoisted(&stmts, pad);
     }
@@ -244,6 +246,7 @@ impl<'a> HlslWriter<'a> {
         self.local_rename_counter = 0;
         self.continuing_stack.clear();
         self.hoisted_stmts.borrow_mut().clear();
+        *self.ptr_idx_pre_decls.borrow_mut() = None;
         self.temp_counter.set(0);
         for g in self.module.globals() {
             self.reserved_names.insert(g.name.clone());
@@ -619,8 +622,15 @@ impl<'a> HlslWriter<'a> {
         let mut body_res = Ok(());
         for s in body {
             let r = match s {
-                Stmt::Let { name, init, .. } if self.try_bind_ptr_let(name, init) => {
-                    self.flush_hoisted(&body_pad);
+                Stmt::Let { name, init, .. }
+                    if self.try_bind_loop_ptr_let(
+                        name,
+                        init,
+                        &pre_pad,
+                        &body_pad,
+                        &mut pre_decls,
+                    ) =>
+                {
                     Ok(())
                 }
                 Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {

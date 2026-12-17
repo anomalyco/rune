@@ -740,3 +740,129 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     assert_no_duplicate_registers(&hlsl.source);
     verify_hlsl_with_fxc("escaped_global_shadow", &hlsl.source, &hlsl.entry_points);
 }
+
+#[test]
+fn loop_continuing_captured_ptr_index_hoists_above_do_block_fxc() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    var arr: array<f32, 2> = array<f32, 2>(0.0, 0.0);
+    var i: u32 = 0u;
+    loop {
+        let p = &arr[i];
+        i = 1u;
+        continuing {
+            *p = 2.0;
+            break if true;
+        }
+    }
+    var si: u32 = 0u;
+    loop {
+        let sp = &out_buf[si];
+        si = 1u;
+        continuing {
+            *sp = arr[0u] + arr[1u];
+            break if true;
+        }
+    }
+}
+"#;
+    let hlsl = compile_to_hlsl(src, &HlslOptions::default())
+        .expect("compile loop continuing captured ptr index");
+    let cs_body = &hlsl.source[hlsl.source.find("void cs_main").expect("cs_main")..];
+    for expected in [
+        "uint _ptr_idx_0 = (uint)0;",
+        "_ptr_idx_0 = (uint)(i);",
+        "arr[_ptr_idx_0] = 2.0;",
+        "uint _ptr_idx_1 = (uint)0;",
+        "_ptr_idx_1 = (uint)(si);",
+        "out_buf.Store(((uint)(_ptr_idx_1) * 4u), asuint((arr[0u] + arr[1u])));",
+    ] {
+        assert!(cs_body.contains(expected), "missing `{expected}` in:\n{cs_body}");
+    }
+    let decl0 = cs_body.find("uint _ptr_idx_0 = (uint)0;").expect("decl _ptr_idx_0");
+    let do0 = cs_body.find("do {").expect("first do {");
+    let assign0 = cs_body.find("_ptr_idx_0 = (uint)(i);").expect("assign _ptr_idx_0");
+    let end0 = cs_body.find("} while (false);").expect("first } while (false);");
+    let use0 = cs_body.find("arr[_ptr_idx_0] = 2.0;").expect("use _ptr_idx_0");
+    assert!(decl0 < do0 && do0 < assign0 && assign0 < end0 && end0 < use0, "HLSL:\n{cs_body}");
+    let rest = &cs_body[use0..];
+    let decl1 = rest.find("uint _ptr_idx_1 = (uint)0;").expect("decl _ptr_idx_1");
+    let do1 = rest.find("do {").expect("second do {");
+    let assign1 = rest.find("_ptr_idx_1 = (uint)(si);").expect("assign _ptr_idx_1");
+    let end1 = rest.find("} while (false);").expect("second } while (false);");
+    let use1 = rest.find("out_buf.Store(((uint)(_ptr_idx_1) * 4u)").expect("use _ptr_idx_1");
+    assert!(decl1 < do1 && do1 < assign1 && assign1 < end1 && end1 < use1, "HLSL:\n{cs_body}");
+    assert!(!cs_body.contains("const uint _ptr_idx_"), "HLSL:\n{cs_body}");
+    assert!(!cs_body.contains("arr[i] = 2.0;"), "HLSL:\n{cs_body}");
+    verify_hlsl_with_fxc("loop_continuing_captured_ptr_index", &hlsl.source, &hlsl.entry_points);
+}
+
+#[test]
+fn storage_ptr_inout_rejects_atomic_pointees() {
+    let cases = [
+        (
+            "atomic<u32>",
+            r#"
+@group(0) @binding(0) var<storage, read_write> buf: array<atomic<u32>>;
+fn inc_u(p: ptr<storage, atomic<u32>, read_write>) { _ = atomicAdd(p, 1u); }
+@compute @workgroup_size(1) fn cs_main() { inc_u(&buf[0u]); }
+"#,
+        ),
+        (
+            "atomic<i32> alias",
+            r#"
+@group(0) @binding(0) var<storage, read_write> buf: array<atomic<i32>>;
+fn inc_i(p: ptr<storage, atomic<i32>, read_write>) { _ = atomicAdd(p, 1i); }
+@compute @workgroup_size(1) fn cs_main() {
+    var idx: u32 = 0u;
+    let p = &buf[idx];
+    inc_i(p);
+}
+"#,
+        ),
+        (
+            "struct containing atomic array",
+            r#"
+struct Inner { counts: array<atomic<u32>, 2>, };
+struct Outer { inner: Inner, };
+@group(0) @binding(0) var<storage, read_write> buf: Outer;
+fn touch(p: ptr<storage, Outer, read_write>) { _ = atomicLoad(&(*p).inner.counts[0u]); }
+@compute @workgroup_size(1) fn cs_main() { touch(&buf); }
+"#,
+        ),
+        (
+            "array of atomics",
+            r#"
+@group(0) @binding(0) var<storage, read_write> buf: array<atomic<u32>, 2>;
+fn touch_arr(p: ptr<storage, array<atomic<u32>, 2>, read_write>) { _ = atomicLoad(&(*p)[0u]); }
+@compute @workgroup_size(1) fn cs_main() { touch_arr(&buf); }
+"#,
+        ),
+    ];
+    for (label, src) in cases {
+        let Err(err) = compile_to_hlsl(src, &HlslOptions::default()) else {
+            panic!("expected atomic rejection for {label}");
+        };
+        assert!(
+            err.to_string().contains("HLSL inout pointer copy-in/copy-out does not support atomic pointees"),
+            "{label}: unexpected error: {err}"
+        );
+    }
+
+    let ok_src = r#"
+struct Mixed { plain: f32, count: atomic<u32>, };
+@group(0) @binding(0) var<storage, read_write> mixed: Mixed;
+fn set_f(p: ptr<storage, f32, read_write>) { *p = 3.0; }
+@compute @workgroup_size(1) fn cs_main() {
+    set_f(&mixed.plain);
+    let ap = &mixed.count;
+    _ = atomicAdd(ap, 1u);
+}
+"#;
+    let hlsl = compile_to_hlsl(ok_src, &HlslOptions::default())
+        .expect("allow non-atomic sibling field inout and direct atomic let alias");
+    verify_hlsl_with_fxc("storage_ptr_mixed_atomic_sibling", &hlsl.source, &hlsl.entry_points);
+}
