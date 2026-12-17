@@ -61,6 +61,11 @@ fn gpu_system_headerbar_renders_title_buttons_and_edges_without_sctk_adwaita() {
         "/src/window/titlebar/linux.rs"
     ))
     .expect("read crates/rune/src/window/titlebar/linux.rs");
+    let rune_el_linux_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-el/src/runtime_pods/titlebar/linux.rs"
+    ))
+    .expect("read crates/rune-el/src/runtime_pods/titlebar/linux.rs");
     let corners_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/window/surface/corners.rs"
@@ -68,12 +73,43 @@ fn gpu_system_headerbar_renders_title_buttons_and_edges_without_sctk_adwaita() {
     .expect("read crates/rune/src/window/surface/corners.rs");
 
     assert!(
-        linux_rs.contains("SYSTEM_HEADERBAR_HEIGHT: f32 = 36.0"),
-        "Linux GPU CSD fallback must define the 36 pt system headerbar height"
+        rune_el_linux_rs.contains("pub const SYSTEM_HEADERBAR_HEIGHT: f32 = 36.0"),
+        "rune-el Linux GPU CSD fallback must define the 36 pt system headerbar height"
     );
     assert!(
-        linux_rs.contains("pub(crate) fn system_csd_corner_radius("),
-        "Linux GPU CSD fallback must expose Rune's own floating corner radius"
+        rune_el_linux_rs.contains("pub fn system_csd_corner_radius("),
+        "rune-el Linux GPU CSD fallback must define Rune's own floating corner radius"
+    );
+
+    let linux_compact: String = linux_rs
+        .lines()
+        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let reexports = |symbol: &str| {
+        linux_compact.split(';').any(|stmt| {
+            let Some((_, rest)) = stmt
+                .split_once("pub(crate)userune_el::runtime_pods::titlebar::linux::")
+                .or_else(|| stmt.split_once("pubuserune_el::runtime_pods::titlebar::linux::"))
+            else {
+                return false;
+            };
+            rest.strip_prefix('{')
+                .and_then(|inner| inner.strip_suffix('}'))
+                .unwrap_or(rest)
+                .split(',')
+                .any(|item| item == symbol)
+        })
+    };
+
+    assert!(
+        reexports("SYSTEM_HEADERBAR_HEIGHT"),
+        "crates/rune/src/window/titlebar/linux.rs must re-export SYSTEM_HEADERBAR_HEIGHT from rune_el"
+    );
+    assert!(
+        reexports("system_csd_corner_radius"),
+        "crates/rune/src/window/titlebar/linux.rs must re-export system_csd_corner_radius from rune_el"
     );
     assert!(
         !corners_rs.contains("WindowExtWayland::content_corner_radius"),

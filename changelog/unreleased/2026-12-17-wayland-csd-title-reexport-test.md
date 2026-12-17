@@ -1,0 +1,1 @@
+- Update the `wayland_csd_title` integration test in `crates/rune/tests/integration/wayland_csd_title.rs` to assert `SYSTEM_HEADERBAR_HEIGHT` and `system_csd_corner_radius` are defined in `crates/rune-el/src/runtime_pods/titlebar/linux.rs` and re-exported by `crates/rune/src/window/titlebar/linux.rs`.
