@@ -33,7 +33,7 @@ fn full_width_punctuation_without_marked_text_commits() {
         (" ", "\u{3000}"),
     ] {
         assert!(
-            should_direct_commit(&key(Some(ascii)), false, fullwidth),
+            should_direct_commit(&key(Some(ascii)), false, fullwidth, false),
             "expected {ascii:?} -> {fullwidth:?} to direct-commit"
         );
     }
@@ -43,22 +43,24 @@ fn full_width_punctuation_without_marked_text_commits() {
 fn plain_typing_and_marked_text_and_shortcuts_stay_unchanged() {
     // Plain Latin and half-width punctuation match the key event's characters.
     for ch in ["a", "A", ",", ".", "?", " ", "ü", "й"] {
-        assert!(!should_direct_commit(&key(Some(ch)), false, ch), "{ch:?}");
+        assert!(!should_direct_commit(&key(Some(ch)), false, ch, false), "{ch:?}");
     }
+    // Explicit replacementRange (e.g. PressAndHold replacing the last char) commits even on match.
+    assert!(should_direct_commit(&key(Some("e")), false, "e", true));
     // Marked text is already committed by winit's own insertText: path.
-    assert!(!should_direct_commit(&key(Some(",")), true, "，"));
+    assert!(!should_direct_commit(&key(Some(",")), true, "，", false));
     // Empty and control characters are never direct commits.
     for bad in ["", "\r", "\n", "\t", "\u{1b}", "\u{7f}", "，\n"] {
-        assert!(!should_direct_commit(&key(Some(",")), false, bad), "{bad:?}");
+        assert!(!should_direct_commit(&key(Some(",")), false, bad, false), "{bad:?}");
     }
     // Cmd chords never turn into IME commits, and Ctrl chords only commit non-alphabetic,
     // non-whitespace text whose base key (`chars_ignoring_mods`) is present and differs.
     let mut cmd = key(Some("c"));
     cmd.cmd = true;
-    assert!(!should_direct_commit(&cmd, false, "ç"));
+    assert!(!should_direct_commit(&cmd, false, "ç", false));
     let mut ctrl = key(Some("c"));
     ctrl.ctrl = true;
-    assert!(!should_direct_commit(&ctrl, false, "ç"));
+    assert!(!should_direct_commit(&ctrl, false, "ç", false));
     let ctrl_kd = |chars: Option<&str>, ign: Option<&str>, alt: bool, cmd: bool, option_as_alt: bool| {
         KeyDown {
             view: 1,
@@ -70,19 +72,19 @@ fn plain_typing_and_marked_text_and_shortcuts_stay_unchanged() {
             option_as_alt,
         }
     };
-    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, false), false, ","));
-    assert!(should_direct_commit(&ctrl_kd(Some("."), Some("ю"), true, false, false), false, "."));
-    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), false, false, false), false, ","));
-    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, true), false, ","));
-    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, true, false), false, ","));
-    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some(","), true, false, false), false, ","));
-    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some(" "), true, false, false), false, " "));
-    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some("б"), true, false, false), false, " "));
-    assert!(!should_direct_commit(&ctrl_kd(Some("\u{01}"), Some("a"), false, false, false), false, "\u{01}"));
-    assert!(!should_direct_commit(&ctrl_kd(Some("\u{03}"), Some("c"), false, false, false), false, "\u{03}"));
-    assert!(!should_direct_commit(&ctrl_kd(Some("t"), Some("е"), true, false, false), false, "t"));
-    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, true, false, false), false, ","));
-    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, false, false, false), false, ","));
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, false), false, ",", false));
+    assert!(should_direct_commit(&ctrl_kd(Some("."), Some("ю"), true, false, false), false, ".", false));
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), false, false, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, true), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, true, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some(","), true, false, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some(" "), true, false, false), false, " ", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some("б"), true, false, false), false, " ", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{01}"), Some("a"), false, false, false), false, "\u{01}", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{03}"), Some("c"), false, false, false), false, "\u{03}", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("t"), Some("е"), true, false, false), false, "t", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, true, false, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, false, false, false), false, ",", false));
     // Option text whose characters already match the NSEvent stays on KeyboardInput.
     let mut opt = KeyDown {
         view: 1,
@@ -93,11 +95,11 @@ fn plain_typing_and_marked_text_and_shortcuts_stay_unchanged() {
         alt: true,
         option_as_alt: false,
     };
-    assert!(!should_direct_commit(&opt, false, "å"));
-    assert!(!should_direct_commit(&opt, false, "a"));
+    assert!(!should_direct_commit(&opt, false, "å", false));
+    assert!(!should_direct_commit(&opt, false, "a", false));
     // With Option-as-Alt enabled, Option chords stay on KeyboardInput even if IME inserts text.
     opt.option_as_alt = true;
-    assert!(!should_direct_commit(&opt, false, "α"));
+    assert!(!should_direct_commit(&opt, false, "α", false));
 }
 
 #[test]
@@ -323,7 +325,7 @@ fn direct_commit_keeps_unselected_option_key_composing_when_left_or_right_is_alt
         alt: true,
         option_as_alt: option_as_alt_matches(OptionAsAlt::Left, true, NX_DEVICELALTKEYMASK),
     };
-    assert!(!should_direct_commit(&left_kd, false, "「"));
+    assert!(!should_direct_commit(&left_kd, false, "「", false));
 
     let right_kd = KeyDown {
         view: 1,
@@ -335,9 +337,9 @@ fn direct_commit_keeps_unselected_option_key_composing_when_left_or_right_is_alt
         option_as_alt: option_as_alt_matches(OptionAsAlt::Left, true, NX_DEVICERALTKEYMASK),
     };
     assert!(!right_kd.option_as_alt);
-    assert!(should_direct_commit(&right_kd, false, "「"));
+    assert!(should_direct_commit(&right_kd, false, "「", false));
     // Layout character matching NSEvent.characters stays on KeyboardInput (types '[').
-    assert!(!should_direct_commit(&right_kd, false, "["));
+    assert!(!should_direct_commit(&right_kd, false, "[", false));
 }
 
 #[cfg(target_os = "macos")]

@@ -95,6 +95,7 @@
     key_down: &KeyDown,
     has_marked_text: bool,
     inserted: &str,
+    has_replacement_range: bool,
 ) -> bool {
     if has_marked_text || inserted.is_empty() || inserted.chars().any(char::is_control) {
         return false;
@@ -105,6 +106,9 @@
     if key_down.ctrl {
         return key_down.chars_ignoring_mods.as_deref().is_some_and(|ign| ign != inserted)
             && !inserted.chars().all(|c| c.is_alphabetic() || c.is_whitespace());
+    }
+    if has_replacement_range {
+        return true;
     }
     if key_down.chars.as_deref() == Some(inserted) {
         return false;
@@ -142,7 +146,7 @@ impl DirectCommit {
 
     #[doc(hidden)] pub fn record_insert(&mut self, view: usize, has_marked_text: bool, inserted: &str) {
         let Some(active) = self.stack.last_mut().filter(|a| a.key_down.view == view) else { return };
-        if !should_direct_commit(&active.key_down, has_marked_text, inserted) { return; }
+        if !should_direct_commit(&active.key_down, has_marked_text, inserted, false) { return; }
         match &mut active.commit {
             Some(existing) => existing.push_str(inserted),
             None => active.commit = Some(inserted.to_owned()),

@@ -126,17 +126,17 @@ fn macos_ime_state_machine_handles_commit_direct_and_mouse_down() {
     let old = ime.begin_key_down();
     assert!(ime.set_marked_text(true));
     assert_eq!(ime.state(), ImeState::Preedit);
-    assert!(!ime.finish_key_down(old));
+    assert!(!ime.finish_key_down(old, true));
 
     let old = ime.begin_key_down();
     assert_eq!(ime.insert_text(true, "日本"), InsertTextAction::CommitMarked);
-    assert!(!ime.finish_key_down(old));
+    assert!(!ime.finish_key_down(old, true));
     assert_eq!(ime.state(), ImeState::Ground);
 
     // Mouse-down flush with active marked text.
     let old = ime.begin_key_down();
     assert!(!ime.set_marked_text(true));
-    assert!(!ime.finish_key_down(old));
+    assert!(!ime.finish_key_down(old, true));
     assert!(ime.begin_mouse_down(true));
     assert_eq!(ime.finish_mouse_down(true, "ni"), MouseDownAction::ClearAndCommit);
     assert_eq!(ime.state(), ImeState::Ground);
@@ -148,7 +148,7 @@ fn macos_ime_do_command_by_selector_records_non_noop_commands() {
     let old = ime.begin_key_down();
     assert!(ime.do_command_by_selector(false, false));
     assert!(!ime.do_command_by_selector(false, true));
-    assert!(ime.finish_key_down(old));
+    assert!(ime.finish_key_down(old, true));
 }
 
 #[test]
@@ -351,12 +351,13 @@ fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
         alt: false,
         option_as_alt: false,
         commit: None,
+        replacement: None,
     };
-    assert!(should_direct_commit(&comma, false, "，"));
-    assert!(!should_direct_commit(&comma, false, ","));
-    assert!(!should_direct_commit(&comma, true, "，"));
+    assert!(should_direct_commit(&comma, false, "，", false));
+    assert!(!should_direct_commit(&comma, false, ",", false));
+    assert!(!should_direct_commit(&comma, true, "，", false));
     assert!(!should_direct_commit(&comma, false, "
-"));
+", false));
 
     let alt_shortcut = ActiveDirectKeyDown {
         chars: Some("å".into()),
@@ -366,8 +367,9 @@ fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
         alt: true,
         option_as_alt: true,
         commit: None,
+        replacement: None,
     };
-    assert!(!should_direct_commit(&alt_shortcut, false, "å"));
+    assert!(!should_direct_commit(&alt_shortcut, false, "å", false));
 
     let ctrl_kd = |chars: Option<&str>, ign: Option<&str>, alt: bool, cmd: bool, option_as_alt: bool| {
         ActiveDirectKeyDown {
@@ -378,24 +380,25 @@ fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
             alt,
             option_as_alt,
             commit: None,
+            replacement: None,
         }
     };
     // Russian layout Ctrl+Option+, / . and Ctrl+, emit layout punctuation differing from base key.
-    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, false), false, ","));
-    assert!(should_direct_commit(&ctrl_kd(Some("."), Some("ю"), true, false, false), false, "."));
-    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), false, false, false), false, ","));
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, false), false, ",", false));
+    assert!(should_direct_commit(&ctrl_kd(Some("."), Some("ю"), true, false, false), false, ".", false));
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), false, false, false), false, ",", false));
     // Option-as-Alt, Cmd, matching base key (US), whitespace, control bytes, letters, and missing base key stay off.
-    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, true), false, ","));
-    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, true, false), false, ","));
-    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some(","), true, false, false), false, ","));
-    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some(" "), true, false, false), false, " "));
-    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some("б"), true, false, false), false, " "));
-    assert!(!should_direct_commit(&ctrl_kd(Some("\u{01}"), Some("a"), false, false, false), false, "\u{01}"));
-    assert!(!should_direct_commit(&ctrl_kd(Some("\u{03}"), Some("c"), false, false, false), false, "\u{03}"));
-    assert!(!should_direct_commit(&ctrl_kd(Some("t"), Some("е"), true, false, false), false, "t"));
-    assert!(!should_direct_commit(&ctrl_kd(Some("c"), Some("c"), false, false, false), false, "ç"));
-    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, true, false, false), false, ","));
-    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, false, false, false), false, ","));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, true), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, true, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some(","), true, false, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some(" "), true, false, false), false, " ", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some("б"), true, false, false), false, " ", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{01}"), Some("a"), false, false, false), false, "\u{01}", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{03}"), Some("c"), false, false, false), false, "\u{03}", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("t"), Some("е"), true, false, false), false, "t", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some("c"), Some("c"), false, false, false), false, "ç", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, true, false, false), false, ",", false));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, false, false, false), false, ",", false));
 
     assert!(!option_as_alt_matches(OptionAsAlt::None, true, NX_DEVICELALTKEYMASK));
     assert!(option_as_alt_matches(OptionAsAlt::OnlyLeft, true, NX_DEVICELALTKEYMASK));
@@ -464,10 +467,12 @@ fn deferred_keyboard_metadata_queue_preserves_fifo_order_without_overwriting() {
     q.push_deferred(KeyEventMetadata {
         key_commands: vec!["moveLeft:".into()],
         direct_commit: Some("，".into()),
+        direct_commit_replacement: Some(None),
     });
     q.push_deferred(KeyEventMetadata {
         key_commands: vec!["moveRight:".into()],
         direct_commit: None,
+        direct_commit_replacement: None,
     });
 
     let prev1 = q.activate_deferred();
@@ -484,10 +489,12 @@ fn deferred_keyboard_metadata_queue_preserves_fifo_order_without_overwriting() {
     let outer = q.activate_immediate(KeyEventMetadata {
         key_commands: vec!["outer:".into()],
         direct_commit: None,
+        direct_commit_replacement: None,
     });
     let inner = q.activate_immediate(KeyEventMetadata {
         key_commands: vec!["inner:".into()],
         direct_commit: Some("。".into()),
+        direct_commit_replacement: Some(None),
     });
     assert_eq!(q.take_key_commands(), vec!["inner:".to_owned()]);
     assert_eq!(q.take_direct_commit().as_deref(), Some("。"));
@@ -624,7 +631,7 @@ fn macos_ime_multiline_dictation_commits_marked_and_direct_text() {
         let old = ime.begin_key_down();
         assert_eq!(ime.insert_text(true, sample), InsertTextAction::CommitMarked);
         assert_eq!(ime.state(), ImeState::Committed);
-        assert!(!ime.finish_key_down(old));
+        assert!(!ime.finish_key_down(old, true));
         assert_eq!(ime.state(), ImeState::Ground);
     }
 
@@ -713,13 +720,142 @@ fn macos_ime_rejects_bare_line_breaks_and_control_sequences_and_keeps_committed_
     let old = ime.begin_key_down();
     assert_eq!(ime.insert_text(true, "日本"), InsertTextAction::CommitMarked);
     assert_eq!(ime.insert_text(false, "a\nb"), InsertTextAction::None);
-    assert!(!ime.finish_key_down(old));
+    assert!(!ime.finish_key_down(old, true));
     assert_eq!(ime.state(), ImeState::Ground);
 
     assert!(!ime.set_marked_text(true));
     let old = ime.begin_key_down();
     assert_eq!(ime.insert_text(true, "日本"), InsertTextAction::CommitMarked);
     assert_eq!(ime.insert_text(false, " "), InsertTextAction::None);
-    assert!(ime.finish_key_down(old));
+    assert!(ime.finish_key_down(old, true));
     assert_eq!(ime.state(), ImeState::Ground);
+}
+
+#[test]
+fn macos_ime_suppresses_silently_handled_key_down_and_tracks_marked_ranges() {
+    use rune_objc::foundation::NSNotFound;
+    use rune_objc::{NSRange, NSUInteger};
+
+    use super::hooks::{
+        ActiveDirectKeyDown, KeyEventMetadata, KeyMetadataQueue, should_direct_commit,
+    };
+    use super::view_ime::{compute_marked_origin, compute_marked_range, compute_selected_range};
+    use crate::platform::macos::MacosImeDocument;
+
+    // (a) handleEvent: == true with zero callbacks (e.g. PressAndHold repeat) suppresses KeyboardInput.
+    let mut ime = MacosIme::default();
+    let old = ime.begin_key_down();
+    assert!(!ime.finish_key_down(old, true));
+
+    // (b) handleEvent: == true with insertText: (plain key or non-accentable repeat) still forwards.
+    let old = ime.begin_key_down();
+    assert_eq!(ime.insert_text(false, "e"), InsertTextAction::None);
+    assert!(ime.finish_key_down(old, true));
+
+    // (c) handleEvent: == false still forwards even with zero callbacks (e.g. Cmd/Ctrl shortcut).
+    let old = ime.begin_key_down();
+    assert!(ime.finish_key_down(old, false));
+
+    // (d) should_direct_commit honors explicit replacement_range even when inserted == chars.
+    let e_kd = ActiveDirectKeyDown {
+        chars: Some("e".into()),
+        chars_ignoring_mods: Some("e".into()),
+        ctrl: false,
+        cmd: false,
+        alt: false,
+        option_as_alt: false,
+        commit: None,
+        replacement: None,
+    };
+    assert!(!should_direct_commit(&e_kd, false, "e", false));
+    assert!(should_direct_commit(&e_kd, false, "e", true));
+    let mut cmd_e = e_kd.clone();
+    cmd_e.cmd = true;
+    assert!(!should_direct_commit(&cmd_e, false, "e", true));
+
+    // Direct-commit replacement stays paired with KeyEventMetadata across deferred FIFO dispatch.
+    let mut q = KeyMetadataQueue::default();
+    q.push_deferred(KeyEventMetadata {
+        key_commands: Vec::new(),
+        direct_commit: Some("é".into()),
+        direct_commit_replacement: Some(Some(3..4)),
+    });
+    let prev = q.activate_deferred();
+    assert_eq!(q.take_direct_commit().as_deref(), Some("é"));
+    assert_eq!(q.take_direct_commit_replacement(), Some(Some(3..4)));
+    assert_eq!(q.take_direct_commit_replacement(), None);
+    q.restore(prev);
+
+    // (e) markedRange / selectedRange preserve non-zero UTF-16 origin ("caf" + "é") and {0, 0} fallback.
+    let not_found = NSRange::new(NSNotFound as NSUInteger, 0);
+    assert_eq!(compute_marked_range(None, 0), not_found);
+    assert_eq!(compute_selected_range(0, None, NSRange::new(0, 0), None, true), NSRange::new(0, 0));
+    assert_eq!(compute_selected_range(0, None, NSRange::new(0, 0), None, false), not_found);
+
+    let doc = MacosImeDocument { text: "cafe".into(), selection: 4..4, start_offset: 0 };
+    assert_eq!(compute_selected_range(0, None, NSRange::new(0, 0), Some(&doc), true), NSRange::new(4, 0));
+    let origin = compute_marked_origin(None, NSRange::new(3, 1), Some(&doc));
+    assert_eq!(origin, 3);
+    assert_eq!(compute_marked_range(Some(origin), 1), NSRange::new(3, 1));
+    assert_eq!(
+        compute_selected_range(1, Some(origin), NSRange::new(0, 1), None, true),
+        NSRange::new(3, 1),
+    );
+    // Subsequent setMarkedText: with NSNotFound keeps the active marked origin (3, not 4).
+    assert_eq!(compute_marked_origin(Some(origin), not_found, Some(&doc)), 3);
+}
+
+#[test]
+fn macos_ime_nested_key_down_restores_outer_state_and_isolates_direct_replacement() {
+    use super::hooks::{KeyEventMetadata, KeyMetadataQueue};
+    use super::view_ime::select_ime_replacement;
+
+    // Nested keyDown: must not erase the outer keyDown:'s phase, callbacks, or forward flag.
+    let mut ime = MacosIme::default();
+    let outer = ime.begin_key_down();
+    assert_eq!(ime.insert_text(false, "a"), InsertTextAction::None);
+    assert!(ime.do_command_by_selector(false, false));
+
+    let inner = ime.begin_key_down();
+    assert!(!ime.finish_key_down(inner, true), "silently handled inner keyDown suppresses itself");
+
+    // Outer callbacks and forward flag survive the nested keyDown:.
+    assert!(ime.finish_key_down(outer, true));
+
+    // Unwind path: restore_key_down puts back the outer frame's saw_insert_or_command.
+    let outer2 = ime.begin_key_down();
+    assert_eq!(ime.insert_text(false, "b"), InsertTextAction::None);
+    let inner2 = ime.begin_key_down();
+    ime.restore_key_down(inner2);
+    assert!(ime.finish_key_down(outer2, true));
+
+    // A deferred direct commit with `None` replacement must NOT steal a queued shared `ime_replacement`.
+    let mut shared = Some(7..9);
+    let mut q = KeyMetadataQueue::default();
+    q.push_deferred(KeyEventMetadata {
+        key_commands: Vec::new(),
+        direct_commit: Some("，".into()),
+        direct_commit_replacement: Some(None),
+    });
+    q.push_deferred(KeyEventMetadata {
+        key_commands: Vec::new(),
+        direct_commit: Some("é".into()),
+        direct_commit_replacement: Some(Some(3..4)),
+    });
+
+    let prev1 = q.activate_deferred();
+    assert_eq!(q.take_direct_commit().as_deref(), Some("，"));
+    assert_eq!(select_ime_replacement(q.take_direct_commit_replacement(), || shared.take()), None);
+    assert_eq!(shared, Some(7..9), "shared ime_replacement must remain untouched");
+    q.restore(prev1);
+
+    let prev2 = q.activate_deferred();
+    assert_eq!(q.take_direct_commit().as_deref(), Some("é"));
+    assert_eq!(select_ime_replacement(q.take_direct_commit_replacement(), || shared.take()), Some(3..4));
+    assert_eq!(shared, Some(7..9));
+    q.restore(prev2);
+
+    // Without an active direct commit, non-direct Ime events still consume the shared replacement.
+    assert_eq!(select_ime_replacement(q.take_direct_commit_replacement(), || shared.take()), Some(7..9));
+    assert_eq!(shared, None);
 }
