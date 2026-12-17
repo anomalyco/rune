@@ -59,7 +59,12 @@ struct Harness {
     date: DatePickerState,
 }
 
-fn harness_view(s: &Harness, _: &mut Cx<Harness>) -> El {
+fn harness_view(s: &Harness, cx: &mut Cx<Harness>) -> El {
+    if matches!(s.kind, ControlKind::TextInputAction) {
+        // `action_button` omits `.focusable(true)` on desktop so presses keep editor focus;
+        // enable `web_focus` so Tab visits the pressable `role="button"` copy action.
+        cx.web_focus();
+    }
     let mut k = Kit::neutral(true);
     k.c.border_focus = FOCUS_SENTINEL;
     k.metrics.focus_ring = s.ring;
