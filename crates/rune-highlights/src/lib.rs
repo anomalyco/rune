@@ -99,15 +99,18 @@ impl Lang {
 
     /// The language `name` names, ignoring ASCII case: Highlights' names and aliases (`ts`,
     /// `typescript`, `c++`, `dockerfile`, `text`), as its `isSupportedLanguage` accepts them.
+    /// A name that is also a plain tag (`rst`, `restructuredtext`, `asciidoc`, `adoc`) is
+    /// [`Self::PLAIN`].
     pub fn from_name(name: &str) -> Option<Lang> {
         let lower = || name.bytes().map(|b| b.to_ascii_lowercase());
-        langs::ALIASES.binary_search_by(|(k, _)| k.bytes().cmp(lower())).ok().map(|i| Lang(langs::ALIASES[i].1))
+        let i = langs::ALIASES.binary_search_by(|(k, _)| k.bytes().cmp(lower())).ok()?;
+        Some(if auto::is_plain_tag(name) { Self::PLAIN } else { Lang(langs::ALIASES[i].1) })
     }
 
     /// Resolves a code language tag or alias, ignoring ASCII case and surrounding ASCII
     /// whitespace: returns Highlights' dedicated lexer when [`Self::from_name`] matches one,
     /// [`Self::PLAIN`] for empty or explicitly plain/non-code tags (`plain`, `text`, `txt`,
-    /// `plaintext`, `log`, `csv`, `tsv`, `raw`, `none`, `output`, `ansi`, ...), and
+    /// `plaintext`, `logs`, `raw`, `none`, `output`, `ansi`, `rst`, `asciidoc`, ...), and
     /// [`Self::AUTO`] for any other non-empty language tag (`blood`, `mojo`, `odin`, `lean`,
     /// `prisma`, `cue`, `nu`, `v`, `kdl`, `ron`, `wit`, `capnp`, ...).
     pub fn from_name_or_auto(name: &str) -> Lang {
@@ -138,9 +141,10 @@ impl Lang {
         (1..langs::NAMES.len() as u8).map(Lang)
     }
 
-    /// Every name and alias of a language with a lexer, with its language.
+    /// Every name and alias [`Self::from_name`] resolves to a language with a lexer, with its
+    /// language.
     pub fn aliases() -> impl Iterator<Item = (&'static str, Lang)> {
-        langs::ALIASES.iter().filter(|(_, l)| *l != 0).map(|&(k, l)| (k, Lang(l)))
+        langs::ALIASES.iter().filter(|(k, l)| *l != 0 && !auto::is_plain_tag(k)).map(|&(k, l)| (k, Lang(l)))
     }
 }
 

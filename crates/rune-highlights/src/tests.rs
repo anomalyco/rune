@@ -156,7 +156,7 @@ fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
         "rust", "RS", "typescript", "ts", "python", "c++", "wgsl", "jl", "sol",
         "twig", "bsl", "1c", "jinja", "liquid", "blade", "hbs", "haml", "pug",
         "mojo", "odin", "lean", "prisma", "cue", "nu", "v", "kdl", "ron", "wit",
-        "luau", "move", "raku", "templ", "log", "csv", "tsv", "rst", "org", "asciidoc",
+        "luau", "move", "raku", "templ", "log", "csv", "tsv", "org",
     ] {
         let expected = Lang::from_name(dedicated).unwrap();
         assert_ne!(expected, Lang::PLAIN);
@@ -164,13 +164,23 @@ fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
         assert_eq!(Lang::from_name_or_auto(dedicated), expected, "{dedicated}");
     }
 
-    // Empty and explicit non-code/plain/math/terminal tags without a dedicated lexer stay Lang::PLAIN.
+    // Empty and explicit non-code/plain/math/terminal/prose-markup tags stay Lang::PLAIN.
     for plain in [
         "", "   ", "plain", "PLAIN", "plaintext", "text", "txt", "TEXT", "logs",
         "raw", "none", "output", "ansi", "ascii", "stdout", "stderr", "nohighlight",
         "no-highlight", "off", "math", "MATH", "terminal", "TERMINAL",
+        "rst", "RST", " rst ", "restructuredtext", "reStructuredText", "asciidoc", "AsciiDoc", "adoc",
     ] {
         assert_eq!(Lang::from_name_or_auto(plain), Lang::PLAIN, "{plain:?} must resolve to PLAIN");
+    }
+
+    // Plain tags take priority over a Highlights lexer of the same name, in every lookup.
+    let prose = "Title\n=====\n\nAn ordinary paragraph of text.\n";
+    let mut h = Highlighter::new();
+    for plain in ["rst", "RST", "restructuredtext", "asciidoc", "adoc"] {
+        assert_eq!(Lang::from_name(plain), Some(Lang::PLAIN), "{plain}");
+        assert!(!Lang::aliases().any(|(name, _)| name.eq_ignore_ascii_case(plain)), "{plain}");
+        assert!(h.highlight(Lang::from_name_or_auto(plain), prose).is_empty(), "{plain}");
     }
 
     // Any other non-empty code tag resolves to Lang::AUTO.

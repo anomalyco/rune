@@ -222,7 +222,8 @@ pub(crate) struct AutoRun {
     pub(crate) token: Token,
 }
 
-/// Returns `true` when `name` explicitly names plain text, logs, or tabular non-code output.
+/// Returns `true` when `name` explicitly names plain text, logs, prose markup, or other
+/// non-code output. A plain tag stays plain even when Highlights has a lexer under that name.
 pub(crate) fn is_plain_tag(name: &str) -> bool {
     let lower = || name.bytes().map(|b| b.to_ascii_lowercase());
     PLAIN_TAGS.binary_search_by(|k| k.bytes().cmp(lower())).is_ok()
@@ -685,9 +686,10 @@ pub(crate) fn lex_line_slice(
     (i, state, ctx)
 }
 
-pub(super) const PLAIN_TAGS: [&str; 17] = [
-    "ansi", "ascii", "logs", "math", "no-highlight", "nohighlight", "none", "off", "output",
-    "plain", "plaintext", "raw", "stderr", "stdout", "terminal", "text", "txt",
+pub(super) const PLAIN_TAGS: [&str; 21] = [
+    "adoc", "ansi", "ascii", "asciidoc", "logs", "math", "no-highlight", "nohighlight", "none",
+    "off", "output", "plain", "plaintext", "raw", "restructuredtext", "rst", "stderr", "stdout",
+    "terminal", "text", "txt",
 ];
 
 pub(super) const CONTROL_KEYWORDS: [&str; 34] = [
