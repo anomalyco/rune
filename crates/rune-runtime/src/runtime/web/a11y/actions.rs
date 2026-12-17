@@ -54,7 +54,7 @@ impl WebA11yActionsCoreExt for RuntimeCore {
     /// Dispatches assistive-tech activation of a mirrored button, inline link, or custom action.
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
     fn web_a11y_action<E: crate::AsRuneJson>(&mut self, event: &E) -> bool {
-        let event = event.as_serde_json();
+        let event = event.as_rune_json();
         let Some(path) = event["path"].as_str() else { return false };
         match event["kind"].as_str() {
             Some("a11y_press") => {

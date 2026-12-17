@@ -7,7 +7,7 @@
 
 #![cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 
-use serde_json::{Map, Value, json};
+use rune_json::{Value, json};
 
 use super::super::cutout::{ClipCutout, MaskPlan, clip_cutouts_from_draw, plan_mask};
 use super::super::focus::{FocusDir, PlatformFocusEvent, ResponderCommand};
@@ -316,30 +316,30 @@ pub(crate) fn to_json(plans: &[WebSlotPlan]) -> String {
     let items: Vec<Value> = plans
         .iter()
         .map(|p| {
-            let mut obj = Map::with_capacity(9);
-            obj.insert("id".into(), Value::String(p.view_id.get().to_string()));
-            obj.insert("c".into(), json!(p.clip_frame));
-            obj.insert("i".into(), json!(p.inner_frame));
+            let mut obj: Vec<(String, Value)> = Vec::with_capacity(9);
+            obj.push(("id".into(), Value::String(p.view_id.get().to_string())));
+            obj.push(("c".into(), json!(p.clip_frame)));
+            obj.push(("i".into(), json!(p.inner_frame)));
             if p.radius >= 0.05 {
-                obj.insert("r".into(), json!(p.radius));
+                obj.push(("r".into(), json!(p.radius)));
             }
             if p.opacity < 0.999 {
-                obj.insert("o".into(), json!(p.opacity));
+                obj.push(("o".into(), json!(p.opacity)));
             }
             if p.inert {
-                obj.insert("in".into(), Value::Bool(true));
+                obj.push(("in".into(), Value::Bool(true)));
             }
             if p.fully_occluded {
-                obj.insert("occ".into(), Value::Bool(true));
+                obj.push(("occ".into(), Value::Bool(true)));
             }
             if let Some(cp) = &p.clip_path {
-                obj.insert("cp".into(), Value::String(cp.clone()));
+                obj.push(("cp".into(), Value::String(cp.clone())));
             }
-            obj.insert("z".into(), json!(p.z_index));
+            obj.push(("z".into(), json!(p.z_index)));
             Value::Object(obj)
         })
         .collect();
-    serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
+    rune_json::to_string(&Value::Array(items)).unwrap_or_else(|_| "[]".into())
 }
 
 /// Serializes a deferred [`ResponderCommand`] into JSON for `bridge.js::focusNativeView`.
@@ -363,8 +363,7 @@ pub(crate) fn responder_command_json(cmd: ResponderCommand) -> String {
 fn parse_view_id(value: &Value) -> Option<NativeViewId> {
     let raw = match value {
         Value::String(s) => s.parse::<u64>().ok()?,
-        Value::Number(n) => n.as_u64()?,
-        _ => return None,
+        other => other.as_u64()?,
     };
     NativeViewId::from_raw(raw)
 }

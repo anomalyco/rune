@@ -223,7 +223,7 @@ impl Bridge {
                 }
                 return;
             }
-            if let Ok(mut event) = serde_json::from_str(&event) {
+            if let Ok(mut event) = rune_json::parse_owned(&event) {
                 // A DOM event fired synchronously by page JavaScript Rune called mid-frame (a
                 // same-tab router tearing the route down) is dropped rather than re-entering.
                 let _web_turn = rune_window::platform::web::enter_web_external_turn();

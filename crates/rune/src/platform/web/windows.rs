@@ -619,7 +619,7 @@ impl Running {
     /// keyboard focus. Returns `Some(redraw)` when handled here.
     pub(super) fn in_canvas_bridge_event(
         &mut self,
-        event: &mut serde_json::Value,
+        event: &mut rune_json::Value,
         window: &Arc<Window>,
     ) -> Option<bool> {
         let kind = event["kind"].as_str()?;

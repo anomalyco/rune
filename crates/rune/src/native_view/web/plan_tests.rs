@@ -2,7 +2,7 @@
 //! CSS `clip-path` occlusion masks, document-mode vertical offsets, z-index stacking, and the
 //! Rust <-> `bridge.js` JSON focus/sync contract.
 
-use serde_json::json;
+use rune_json::json;
 
 use crate::{Color, Cx, El, Env, NativeView, NativeViewDraw, Occluder, Runtime, ScrollSpec, col, el};
 
@@ -182,7 +182,7 @@ fn build_frame_plan_deduplicates_last_winner_and_assigns_stacking_order_and_json
     assert_eq!(plans[1].clip_frame, [30.0, 20.0, 80.0, 40.0]);
     assert_eq!(plans[1].z_index, 2);
 
-    let parsed: serde_json::Value = serde_json::from_str(&to_json(&plans)).expect("valid json");
+    let parsed = rune_json::parse_owned(&to_json(&plans)).expect("valid json");
     let arr = parsed.as_array().expect("json array");
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["id"], b.id().get().to_string());
@@ -257,25 +257,25 @@ fn runtime_scroll_and_non_modal_overlay_produce_web_slot_plan_with_clip_and_cuto
 fn focus_command_and_event_json_contract_round_trips() {
     let view = NativeViewId::from_raw(42).expect("non-zero id");
 
-    let enter_fwd: serde_json::Value = serde_json::from_str(&responder_command_json(
+    let enter_fwd = rune_json::parse_owned(&responder_command_json(
         ResponderCommand::Enter { view, dir: FocusDir::Forward, seq: 7 },
     ))
     .expect("enter forward json");
     assert_eq!(enter_fwd, json!({ "kind": "enter", "id": "42", "backward": false, "seq": 7 }));
 
-    let enter_bwd: serde_json::Value = serde_json::from_str(&responder_command_json(
+    let enter_bwd = rune_json::parse_owned(&responder_command_json(
         ResponderCommand::Enter { view, dir: FocusDir::Backward, seq: 8 },
     ))
     .expect("enter backward json");
     assert_eq!(enter_bwd, json!({ "kind": "enter", "id": "42", "backward": true, "seq": 8 }));
 
-    let reclaim_one: serde_json::Value = serde_json::from_str(&responder_command_json(
+    let reclaim_one = rune_json::parse_owned(&responder_command_json(
         ResponderCommand::Reclaim { view: Some(view) },
     ))
     .expect("reclaim one json");
     assert_eq!(reclaim_one, json!({ "kind": "reclaim", "id": "42" }));
 
-    let reclaim_any: serde_json::Value = serde_json::from_str(&responder_command_json(
+    let reclaim_any = rune_json::parse_owned(&responder_command_json(
         ResponderCommand::Reclaim { view: None },
     ))
     .expect("reclaim any json");

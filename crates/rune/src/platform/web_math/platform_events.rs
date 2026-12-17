@@ -9,7 +9,7 @@ use crate::runtime::{AppDriver, RuntimeCore};
 
 pub(crate) use crate::runtime::PrimaryPointer;
 
-pub(crate) fn parse_primary_pointer(event: &serde_json::Value) -> PrimaryPointer {
+pub(crate) fn parse_primary_pointer(event: &rune_json::Value) -> PrimaryPointer {
     match (event["hover"].as_bool(), event["coarse"].as_bool()) {
         (Some(false), Some(true)) => PrimaryPointer::Touch,
         (Some(false), _) => PrimaryPointer::NoHover,
@@ -17,7 +17,7 @@ pub(crate) fn parse_primary_pointer(event: &serde_json::Value) -> PrimaryPointer
     }
 }
 
-pub(crate) fn parse_visual_viewport(value: &serde_json::Value) -> Option<[f32; 3]> {
+pub(crate) fn parse_visual_viewport(value: &rune_json::Value) -> Option<[f32; 3]> {
     let v = value.as_array()?;
     let (top, bottom, layout_h) = (
         v.first()?.as_f64()? as f32,
@@ -29,12 +29,12 @@ pub(crate) fn parse_visual_viewport(value: &serde_json::Value) -> Option<[f32; 3
 
 /// Parses the 8 browser `forced-colors` system colour RGB triples:
 /// Canvas, CanvasText, Highlight, HighlightText, GrayText, ButtonFace, ButtonText, LinkText.
-pub(crate) fn parse_contrast(value: &serde_json::Value) -> Option<crate::SystemContrast> {
+pub(crate) fn parse_contrast(value: &rune_json::Value) -> Option<crate::SystemContrast> {
     let list = value.as_array()?;
     if list.len() != 8 {
         return None;
     }
-    let color = |c: &serde_json::Value| {
+    let color = |c: &rune_json::Value| {
         let d = |i: usize| crate::color::srgb_decode(c[i].as_f64().unwrap_or(0.0) as f32 / 255.0);
         crate::Color { r: d(0), g: d(1), b: d(2), a: 1.0 }
     };
@@ -50,22 +50,22 @@ pub(crate) fn parse_contrast(value: &serde_json::Value) -> Option<crate::SystemC
     })
 }
 
-pub(crate) fn parse_languages(value: &serde_json::Value) -> Vec<String> {
+pub(crate) fn parse_languages(value: &rune_json::Value) -> Vec<String> {
     value
         .as_array()
         .map(|list| list.iter().filter_map(|v| v.as_str()).map(str::to_owned).collect())
         .unwrap_or_default()
 }
 
-pub(crate) fn apply_motion(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+pub(crate) fn apply_motion(rt: &mut RuntimeCore, event: &rune_json::Value) -> bool {
     rt.set_system_reduced_motion(event["reduced"].as_bool().unwrap_or(false))
 }
 
-pub(crate) fn apply_transparency(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+pub(crate) fn apply_transparency(rt: &mut RuntimeCore, event: &rune_json::Value) -> bool {
     rt.set_system_reduced_transparency(event["reduced"].as_bool().unwrap_or(false))
 }
 
-pub(crate) fn apply_fullscreen(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+pub(crate) fn apply_fullscreen(rt: &mut RuntimeCore, event: &rune_json::Value) -> bool {
     let active = event["active"].as_bool().unwrap_or(false);
     if rt.is_full_screen() == active {
         return false;
@@ -74,7 +74,7 @@ pub(crate) fn apply_fullscreen(rt: &mut RuntimeCore, event: &serde_json::Value) 
     true
 }
 
-pub(crate) fn parse_shortcuts_inhibit_status(event: &serde_json::Value) -> crate::ShortcutsInhibitStatus {
+pub(crate) fn parse_shortcuts_inhibit_status(event: &rune_json::Value) -> crate::ShortcutsInhibitStatus {
     match event["status"].as_str() {
         Some("active") => crate::ShortcutsInhibitStatus::Active,
         Some("permission_required") => crate::ShortcutsInhibitStatus::PermissionRequired,
@@ -83,11 +83,11 @@ pub(crate) fn parse_shortcuts_inhibit_status(event: &serde_json::Value) -> crate
     }
 }
 
-pub(crate) fn apply_shortcuts_inhibit(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+pub(crate) fn apply_shortcuts_inhibit(rt: &mut RuntimeCore, event: &rune_json::Value) -> bool {
     rt.sync_shortcuts_inhibit_status(parse_shortcuts_inhibit_status(event))
 }
 
-pub(crate) fn apply_contrast(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+pub(crate) fn apply_contrast(rt: &mut RuntimeCore, event: &rune_json::Value) -> bool {
     let colors = parse_contrast(&event["colors"]);
     let increased = event["increased"].as_bool().unwrap_or(false) || colors.is_some();
     let colors_changed = rt.set_system_contrast(colors);
@@ -95,23 +95,23 @@ pub(crate) fn apply_contrast(rt: &mut RuntimeCore, event: &serde_json::Value) ->
     colors_changed || increased_changed
 }
 
-pub(crate) fn parse_text_scale(value: &serde_json::Value) -> f32 {
+pub(crate) fn parse_text_scale(value: &rune_json::Value) -> f32 {
     value
         .as_f64()
         .and_then(crate::platform::text_scale::from_f64)
         .unwrap_or(crate::platform::text_scale::DEFAULT)
 }
 
-pub(crate) fn apply_text_scale(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+pub(crate) fn apply_text_scale(rt: &mut RuntimeCore, event: &rune_json::Value) -> bool {
     rt.set_system_text_scale(parse_text_scale(&event["scale"]))
 }
 
-pub(crate) fn apply_languages(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+pub(crate) fn apply_languages(rt: &mut RuntimeCore, event: &rune_json::Value) -> bool {
     rt.set_languages(parse_languages(&event["languages"]))
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub(crate) fn parse_clock_change(event: &serde_json::Value) -> Option<crate::ClockChangeKind> {
+pub(crate) fn parse_clock_change(event: &rune_json::Value) -> Option<crate::ClockChangeKind> {
     match event["change"].as_str()? {
         "time_zone" => Some(crate::ClockChangeKind::TimeZoneChanged),
         "system_clock" => Some(crate::ClockChangeKind::SystemClockAdjusted),
@@ -124,7 +124,7 @@ pub(crate) fn parse_clock_change(event: &serde_json::Value) -> Option<crate::Clo
 pub(crate) fn apply_clock_change(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
-    event: &serde_json::Value,
+    event: &rune_json::Value,
 ) -> bool {
     let Some(kind) = parse_clock_change(event) else {
         return false;
@@ -133,11 +133,11 @@ pub(crate) fn apply_clock_change(
     true
 }
 
-pub(crate) fn parse_hour_cycle(value: &serde_json::Value) -> Option<crate::HourCycle> {
+pub(crate) fn parse_hour_cycle(value: &rune_json::Value) -> Option<crate::HourCycle> {
     value.as_str().and_then(rune_core::hour_cycle::from_intl_hour_cycle)
 }
 
-pub(crate) fn apply_hour_cycle(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+pub(crate) fn apply_hour_cycle(rt: &mut RuntimeCore, event: &rune_json::Value) -> bool {
     let Some(cycle) = parse_hour_cycle(&event["hourCycle"]) else { return false };
     let changed = rt.apply_os_hour_cycle_event(cycle);
     #[cfg(target_arch = "wasm32")]
@@ -154,7 +154,7 @@ pub(crate) struct FocusChange {
 pub(crate) fn apply_focus(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
-    event: &serde_json::Value,
+    event: &rune_json::Value,
 ) -> FocusChange {
     let focused = event["focused"].as_bool().unwrap_or(false);
     let changed = rt.window_focus(app, focused);
@@ -178,7 +178,7 @@ pub(crate) fn apply_visibility(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
     shared: &SharedCore,
-    event: &serde_json::Value,
+    event: &rune_json::Value,
 ) -> VisibilityAction {
     let visible = event["visible"].as_bool().unwrap_or(false);
     let focused = event["focused"].as_bool().unwrap_or(false);
@@ -227,7 +227,7 @@ pub(crate) fn apply_init(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
     shared: &SharedCore,
-    event: &serde_json::Value,
+    event: &rune_json::Value,
     viewport_changed: bool,
     pointer_changed: bool,
 ) -> InitOutcome {
