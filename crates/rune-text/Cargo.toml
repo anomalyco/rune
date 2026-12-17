@@ -28,7 +28,6 @@ text-full = [
     "dep:rune-unicode",
     "dep:skrifa",
     "dep:rune-win32",
-    "dep:zeroize",
     "rune-image/runtime",
 ]
 # Minimal OS-native text shaper and `R8Unorm` glyph mask rasterizer (`system_text` /
@@ -120,7 +119,6 @@ rune-svg = { workspace = true, optional = true }
 # Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
 rune-unicode = { workspace = true, optional = true }
 skrifa = { workspace = true, optional = true }
-zeroize = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`

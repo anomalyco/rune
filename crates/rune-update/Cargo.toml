@@ -10,16 +10,16 @@ description = "Cross-platform self-updater core, feeds, Ed25519 trust, verified 
 default = ["runtime", "in-app", "net", "tar-zst", "delta", "ed25519"]
 # Core updater models, feeds, trust verification, persistence, streaming checksums, and state
 # machines. Disable (`default-features = false, features = ["win-resources"]`) in build scripts so
-# host `build.rs` compiles only `winresource`.
+# host `build.rs` compiles only the pure-Rust `.res` emitter with zero external dependencies.
 runtime = ["dep:rune-json", "dep:rune-sha"]
 in-app = ["runtime", "dep:rune-core", "local-tx"]
-net = ["runtime", "dep:rune-http", "dep:libc", "dep:schannel"]
+net = ["runtime", "dep:rune-http", "dep:libc"]
 tar-zst = ["runtime", "dep:rune-zstd"]
 delta = ["runtime", "dep:rune-patch", "dep:rune-zstd"]
 diff = ["delta"]
 ed25519 = ["runtime", "dep:rune-base64"]
-ed25519-sign = ["ed25519", "dep:zeroize"]
-manifest-sign = ["ed25519-sign", "dep:rune-rand", "dep:zeroize"]
+ed25519-sign = ["ed25519"]
+manifest-sign = ["ed25519-sign", "dep:rune-rand"]
 local-tx = [
     "runtime",
     "dep:libc",
@@ -31,7 +31,7 @@ electron-yaml = ["runtime", "dep:rune-base64"]
 native-dialog = ["dep:rune-win32"]
 authenticode = ["runtime", "dep:rune-win32"]
 win-install = ["dep:rune-json", "dep:rune-sha", "dep:rune-deflate", "dep:rune-core", "dep:rune-win32"]
-win-resources = ["dep:winresource"]
+win-resources = []
 test-hooks = ["in-app"]
 
 [[bin]]
@@ -61,8 +61,6 @@ rune-patch = { workspace = true, optional = true }
 rune-rand = { workspace = true, default-features = false, optional = true }
 rune-sha = { workspace = true, default-features = false, optional = true }
 rune-zstd = { workspace = true, optional = true }
-winresource = { version = "0.1", default-features = false, optional = true }
-zeroize = { workspace = true, optional = true }
 
 [target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "ios"))))'.dependencies]
 libc = { workspace = true, optional = true }
@@ -72,7 +70,6 @@ libc = { workspace = true, optional = true }
 rune-objc = { workspace = true, features = ["app-kit", "foundation"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-schannel = { version = "0.1.31", optional = true }
 rune-win32 = { workspace = true, optional = true }
 
 [lints]

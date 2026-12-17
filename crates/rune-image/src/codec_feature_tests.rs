@@ -486,7 +486,7 @@ fn web_browser_feature_gates_manifest_deps_and_js_snippets() {
     assert!(
         manifest.lines().any(|l| {
             l.trim_start()
-                .starts_with(r#"web-browser = ["runtime", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]"#)
+                .starts_with(r#"web-browser = ["runtime", "dep:js-sys", "dep:wasm-bindgen"]"#)
         }),
         "feature `web-browser` must gate optional browser wasm deps in crates/rune-image/Cargo.toml"
     );
@@ -497,7 +497,7 @@ fn web_browser_feature_gates_manifest_deps_and_js_snippets() {
         .split("\n[")
         .next()
         .unwrap_or("");
-    for dep in ["js-sys = {", "wasm-bindgen = {", "wasm-bindgen-futures = {"] {
+    for dep in ["js-sys = {", "wasm-bindgen = {"] {
         let line = browser_section
             .lines()
             .find(|l| l.trim_start().starts_with(dep))
