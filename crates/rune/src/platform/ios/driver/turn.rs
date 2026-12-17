@@ -1,25 +1,22 @@
 //! Frame, background-poll, memory-trim, remote-notification, and termination turns on [`BoxedApp`].
 
+use crate::platform::embed::ErasedLayerHost;
 use crate::platform::embed_frame::FrameSummary;
 use crate::time::Instant;
 
 use super::BoxedApp;
 
-impl<S: 'static> BoxedApp<S> {
+impl BoxedApp {
     pub(super) fn trim_memory_impl(&mut self, all: bool, memory_warning: bool) -> bool {
-        let Some(host) = &mut self.host else {
+        let (Some(host), Some(core)) = (&mut self.host, self.state.core_mut()) else {
             return false;
         };
-        host.trim_memory(all);
-        if let Some(on_rest) = self.on_rest {
-            let _ = host.runtime_mut().update_if(|s, tx| on_rest(s, tx));
+        host.trim_memory(core, all);
+        self.state.run_on_rest();
+        if memory_warning {
+            self.state.run_on_memory_warning();
         }
-        if memory_warning
-            && let Some(on_memory_warning) = self.on_memory_warning
-        {
-            let _ = host.runtime_mut().update_if(|s, tx| on_memory_warning(s, tx));
-        }
-        let stale = host.runtime().stale();
+        let stale = self.state.core().is_some_and(|core| core.stale());
         self.apply_tx_keep_awake();
         stale
     }
@@ -30,35 +27,45 @@ impl<S: 'static> BoxedApp<S> {
         }
         self.terminated = true;
         self.idle_inhibit.release();
-        if let Some(host) = &mut self.host {
-            if let Some(on_close) = self.on_close {
-                host.runtime_mut().update(|s, tx| on_close(s, tx));
-            }
-            if let Some(on_quit) = self.on_quit {
-                host.runtime_mut().update(|s, tx| on_quit(s, tx));
-            }
+        if self.host.is_some() {
+            self.state.run_on_close();
+            self.state.run_on_quit();
         }
     }
 
     pub(super) fn frame_at_impl(&mut self, at: Instant) -> Option<FrameSummary> {
         self.drain_handle_events();
         let host = self.host.as_mut()?;
-        let _ = host.receive_clipboard();
-        let _ = host.receive_ios_sync_paste(&self.sync_paste.1);
-        let _ = self.remote_notifications.drain(host.runtime_mut());
+        if let Some(core) = self.state.core_mut() {
+            let _ = host.receive_clipboard(core);
+            let _ = host.receive_ios_sync_paste(core, &self.sync_paste.1);
+        }
+        let _ = self.state.remote_notifications_drain();
         if let Some(menus) = &mut self.menus {
             menus.drain();
         }
-        let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
+        self.state.shared_drain_window(&mut |_| {});
         if let Some(menus) = &mut self.menus {
             menus.drain();
-            menus.sync_app_menu_title(host.runtime_mut().core_mut());
+            if let Some(core) = self.state.core_mut() {
+                menus.sync_app_menu_title(core);
+            }
         }
-        let out = host.frame_summary_at(at);
+        let mut out = None;
+        self.state.with_runtime_mut(&mut |rt| {
+            out = Some(host.frame_summary_at(rt, at));
+        });
+        let out = out?;
         self.apply_tx_keep_awake();
         if out.drew {
-            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-            self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            #[cfg(any(
+                feature = "tooling",
+                feature = "hot",
+                all(debug_assertions, feature = "json"),
+                test
+            ))]
+            self.presented_frames
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if !self.ready_notified {
                 self.ready_notified = true;
                 self.handle.set_ready(true);
@@ -81,51 +88,58 @@ impl<S: 'static> BoxedApp<S> {
         let Some(host) = self.host.as_mut() else {
             return (false, None);
         };
-        let mut dirty = host.receive_clipboard();
-        dirty |= host.receive_ios_sync_paste(&self.sync_paste.1);
-        dirty |= self.remote_notifications.drain(host.runtime_mut());
+        let mut dirty = false;
+        if let Some(core) = self.state.core_mut() {
+            dirty |= host.receive_clipboard(core);
+            dirty |= host.receive_ios_sync_paste(core, &self.sync_paste.1);
+        }
+        dirty |= self.state.remote_notifications_drain();
         if let Some(menus) = &mut self.menus {
             menus.drain();
         }
-        let _ = self.shared.drain_window(host.runtime_mut(), |changed| {
+        self.state.shared_drain_window(&mut |changed| {
             dirty |= changed;
         });
         if let Some(menus) = &mut self.menus {
             menus.drain();
-            dirty |= menus.sync_app_menu_title(host.runtime_mut().core_mut());
+            if let Some(core) = self.state.core_mut() {
+                dirty |= menus.sync_app_menu_title(core);
+            }
         }
-        dirty |= host.runtime_mut().poll_hidden();
-        host.flush_clipboard();
-        let core = host.runtime().core();
-        let wake_after_secs = core
-            .next_wake_duration(core.poll_wake_deadline())
-            .map(|d| d.as_secs_f64());
+        dirty |= self.state.poll_hidden();
+        let wake_after_secs = if let Some(core) = self.state.core_mut() {
+            host.flush_clipboard(core);
+            core.next_wake_duration(core.poll_wake_deadline())
+                .map(|d| d.as_secs_f64())
+        } else {
+            None
+        };
         self.apply_tx_keep_awake();
         (dirty, wake_after_secs)
     }
 
     pub(super) fn drain_background_remote_notifications_impl(&mut self) {
-        if !self.remote_notifications.has_pending() {
+        if !self.state.remote_notifications_has_pending() {
             return;
         }
-        if let Some(host) = self.host.as_mut() {
-            let _ = self.remote_notifications.drain(host.runtime_mut());
+        if self.host.is_some() {
+            let _ = self.state.remote_notifications_drain();
         }
     }
 
     pub(super) fn set_keep_awake(&mut self, keep_awake: bool) {
         self.handle.set_keep_awake_state(keep_awake);
-        if let Some(host) = self.host.as_mut() {
-            let _changed = host.runtime_mut().core_mut().set_keep_awake(keep_awake);
+        if let Some(core) = self.state.core_mut() {
+            let _changed = core.set_keep_awake(keep_awake);
         }
         self.idle_inhibit.set_requested(keep_awake);
     }
 
     pub(super) fn apply_tx_keep_awake(&mut self) {
         let next = self
-            .host
-            .as_mut()
-            .and_then(|host| host.runtime_mut().core_mut().host.window_keep_awake.take());
+            .state
+            .core_mut()
+            .and_then(|core| core.host.window_keep_awake.take());
         if let Some(keep_awake) = next {
             self.set_keep_awake(keep_awake);
         }
@@ -134,10 +148,7 @@ impl<S: 'static> BoxedApp<S> {
     pub(super) fn sync_keep_awake_visible(&mut self, visible: bool) {
         let shown = visible
             && !self.terminated
-            && self
-                .host
-                .as_ref()
-                .is_some_and(crate::platform::embed::LayerHost::has_surface);
+            && self.host.as_ref().is_some_and(ErasedLayerHost::has_surface);
         if shown {
             self.drain_handle_events();
         }

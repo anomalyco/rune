@@ -66,7 +66,7 @@ pub(crate) fn is_pure_cmd_v(raw: &super::keys::RawUiKey) -> bool {
 /// Routes a UIKit responder `paste:` action into `rt`, resolving an open text `PopupMenu`
 /// cleanly when `from_open_popup` is true so no stale popup lingers, or dismissing any stale text
 /// popup and running `EditAction::Paste`.
-#[cfg(any(target_os = "ios", test))]
+#[cfg(test)]
 pub(crate) fn perform_responder_paste_on<S: 'static>(
     rt: &mut crate::Runtime<S>,
     from_open_popup: bool,
@@ -80,6 +80,23 @@ pub(crate) fn perform_responder_paste_on<S: 'static>(
         rt.resolve_popup(None).ok();
     }
     rt.perform_edit_action(EditAction::Paste)
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn perform_responder_paste_erased(
+    state: &mut dyn crate::platform::target_hooks::IosAppState,
+    from_open_popup: bool,
+) -> bool {
+    let front_is_text_menu = state.core().is_some_and(|core| core.front_is_text_menu());
+    if from_open_popup && front_is_text_menu {
+        if state.resolve_popup(Some("paste")) {
+            return true;
+        }
+        let _ = state.resolve_popup(None);
+    } else if front_is_text_menu {
+        let _ = state.resolve_popup(None);
+    }
+    state.perform_edit_action(EditAction::Paste)
 }
 
 #[cfg(target_os = "ios")]

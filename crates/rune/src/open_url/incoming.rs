@@ -97,7 +97,7 @@ impl Inbox<String> {
 
     /// Sends links to `app`'s hook while the returned guard lives, after the links kept so far,
     /// if the app has the hook. Installs the handler if `prepare` didn't.
-    #[cfg_attr(not(any(test, target_os = "ios", target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn listen<S: 'static>(&'static self, app: &App<S>, glue: &dyn Glue) -> Option<Listening<String>> {
         let hook = app.on_open_url?;
@@ -114,7 +114,7 @@ impl Inbox<String> {
 
     /// Sends CoreSpotlight item identifiers to `app`'s `on_spotlight_open` hook while the returned
     /// guard lives, after any identifiers kept before the window started, if the app has the hook.
-    #[cfg_attr(not(any(test, target_os = "ios", target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn listen_spotlight<S: 'static>(&'static self, app: &App<S>, glue: &dyn Glue) -> Option<Listening<String>> {
         app.on_spotlight_open.as_ref()?;
@@ -128,7 +128,7 @@ impl Inbox<String> {
 impl Inbox<Vec<PathBuf>> {
     /// Sends opened file batches to `app`'s hook while the returned guard lives, after the
     /// batches kept so far, if the app has the hook. Installs the handler if `prepare` didn't.
-    #[cfg_attr(not(any(test, target_os = "ios", target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn listen_files<S: 'static>(&'static self, app: &App<S>, glue: &dyn Glue) -> Option<Listening<Vec<PathBuf>>> {
         let hook = app.on_open_files?;
@@ -147,7 +147,7 @@ impl Inbox<Vec<PathBuf>> {
 impl Inbox<super::instance::LaunchArgs> {
     /// Sends secondary-instance launch payloads to `app`'s `on_open_args` hook while the returned
     /// guard lives, after any payloads kept before the window started, if the app has the hook.
-    #[cfg_attr(not(any(test, target_os = "ios", target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn listen_args<S: 'static>(&'static self, app: &App<S>, glue: &dyn Glue) -> Option<Listening<super::instance::LaunchArgs>> {
         app.on_open_args.as_ref()?;
@@ -310,15 +310,36 @@ pub(crate) fn receive_args(launch: super::instance::LaunchArgs) -> bool { ARGS_I
 #[cfg(target_os = "macos")]
 pub(crate) fn receive_spotlight_open(id: String) -> bool { SPOTLIGHT_INBOX.try_receive(id) }
 
-/// For a starting window: its app's links, opened files, forwarded secondary-instance arguments,
-/// and CoreSpotlight opens, while the guard lives.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-impl crate::window::shell_hooks::IncomingListenersHost for Listeners {}
+#[cfg(not(target_arch = "wasm32"))]
+struct Sinks {
+    shared_core: Arc<crate::app::SharedCore>,
+    urls: Option<Sink<String>>,
+    files: Option<Sink<Vec<PathBuf>>>,
+    args: bool,
+    spotlight: bool,
+    shares: bool,
+    services: Option<crate::app::service::ServiceListening>,
+}
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) fn listen_erased(
-    sinks: crate::window::shell_hooks::IncomingSinks,
-) -> Box<dyn crate::window::shell_hooks::IncomingListenersHost> {
+fn listen_shares(core: Arc<crate::app::SharedCore>) -> Option<Listening<crate::SharedContent>> {
+    crate::share::incoming::listen_core(core)
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn listen_shares(core: Arc<crate::app::SharedCore>) -> Option<Listening<crate::SharedContent>> {
+    // `share::incoming::listen_core` is gated desktop-only; attach `core` via `listen` with a
+    // transient `App<()>` so `share/incoming.rs` stays untouched in this prep change.
+    let mut shared = crate::app::Shared::<()>::default();
+    shared.core = core;
+    let mut app = App::new(crate::AppSpec::new("", (0.0, 0.0), || (), |_, _| crate::el()));
+    app.shared = Arc::new(shared);
+    app.on_share = Some(Box::new(|_, _, _| {}));
+    crate::share::incoming::listen(&app)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn listen_sinks(sinks: Sinks) -> Listeners {
     let _urls = sinks.urls.and_then(|sink| INBOX.listen_sink(&NativeUrl, sink));
     let _files = sinks.files.and_then(|sink| FILES_INBOX.listen_sink(&NativeFiles, sink));
     let _args = sinks
@@ -341,21 +362,59 @@ pub(crate) fn listen_erased(
             )
         })
         .flatten();
-    let _shares = sinks
-        .shares
-        .then(|| crate::share::incoming::listen_core(sinks.shared_core))
-        .flatten();
-    Box::new(Listeners {
+    let _shares = sinks.shares.then(|| listen_shares(sinks.shared_core)).flatten();
+    Listeners {
         _urls,
         _files,
         _args,
         _spotlight,
         _shares,
-        _services: None,
-    })
+        _services: sinks.services,
+    }
 }
 
-#[cfg_attr(not(any(test, target_os = "ios", target_os = "android")), allow(dead_code))]
+/// For a starting window: its app's links, opened files, forwarded secondary-instance arguments,
+/// and CoreSpotlight opens, while the guard lives.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl crate::window::shell_hooks::IncomingListenersHost for Listeners {}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) fn listen_erased(
+    sinks: crate::window::shell_hooks::IncomingSinks,
+) -> Box<dyn crate::window::shell_hooks::IncomingListenersHost> {
+    Box::new(listen_sinks(Sinks {
+        shared_core: sinks.shared_core,
+        urls: sinks.urls,
+        files: sinks.files,
+        args: sinks.args,
+        spotlight: sinks.spotlight,
+        shares: sinks.shares,
+        services: None,
+    }))
+}
+
+/// For a starting mobile host: subscribes type-erased incoming sinks while the guard lives.
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+pub(crate) fn listen_mobile(sinks: crate::platform::target_hooks::MobileIncomingSinks) -> Listeners {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        listen_sinks(Sinks {
+            shared_core: sinks.shared_core,
+            urls: sinks.urls,
+            files: sinks.files,
+            args: sinks.args,
+            spotlight: sinks.spotlight,
+            shares: sinks.shares,
+            services: sinks.services,
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Listeners { _services: sinks.services, ..Listeners::default() }
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn listen<S: 'static>(app: &App<S>) -> Listeners {
     Listeners {
         _urls: INBOX.listen(app, &NativeUrl),

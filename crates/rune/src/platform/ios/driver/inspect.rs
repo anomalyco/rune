@@ -5,31 +5,29 @@ use crate::runtime::{AppDriver, RuntimeCore};
 
 use super::{BoxedApp, effective_dark};
 
-impl<S: 'static> BoxedApp<S> {
+impl BoxedApp {
     pub(super) fn inspect_rt_inner(&self) -> Option<&RuntimeCore> {
-        self.host.as_ref().map(|h| h.runtime().core())
+        self.state.core()
     }
 
     pub(super) fn inspect_with_driver_inner(
         &mut self,
         f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver),
     ) {
-        let Some(host) = self.host.as_mut() else {
+        let Some(host) = self.host.as_ref() else {
             return;
         };
-        {
-            let (core, mut app) = host.runtime_mut().split_mut();
-            f(core, &mut app);
+        self.state.with_driver(f);
+        if let Some(core) = self.state.core_mut() {
+            host.flush_clipboard(core);
         }
-        host.flush_clipboard();
     }
 
     pub(super) fn inspect_set_color_scheme_inner(&mut self, scheme: ColorScheme) {
         self.color_scheme = scheme;
         let dark = effective_dark(scheme, self.system_dark);
-        if let Some(host) = &mut self.host {
-            let rt = host.runtime_mut();
-            rt.core_mut().host.set_color_scheme(scheme);
+        if let Some(rt) = self.state.core_mut() {
+            rt.host.set_color_scheme(scheme);
             rt.set_system_dark(dark);
         }
     }

@@ -322,6 +322,8 @@ pub(crate) fn register_bootstraps() {
         crate::platform::android::ensure_target_host_hooks,
     );
     #[cfg(target_os = "ios")]
+    crate::platform::target_hooks::register_ios_run(crate::platform::ios::run);
+    #[cfg(target_os = "ios")]
     crate::platform::target_hooks::register_bootstrap(
         crate::platform::ios::ensure_target_host_hooks,
     );

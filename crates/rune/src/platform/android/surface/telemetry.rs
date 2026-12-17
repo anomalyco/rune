@@ -34,16 +34,31 @@ pub(crate) const fn should_arm_gpu_timing(adpf_v2: bool, obs_enabled: bool) -> b
 /// stream carries compositor markers (`El::effect` or non-zero `El::mark`).
 #[cfg(any(target_os = "android", test))]
 #[inline]
+pub(crate) fn compositor_state_blocks_unchanged_skip(
+    has_compositor: bool,
+    draws_own: bool,
+    animating: bool,
+    rt: &crate::runtime::RuntimeCore,
+) -> bool {
+    has_compositor
+        && (draws_own
+            || animating
+            || rt.frame.compositor_redraw_requested()
+            || rt.paint.has_compositor_markers())
+}
+
+#[cfg(test)]
+#[inline]
 pub(crate) fn compositor_blocks_unchanged_skip<S: 'static>(
     compositor: Option<&dyn crate::compose::Compositor<S>>,
     rt: &crate::runtime::RuntimeCore,
 ) -> bool {
-    compositor.is_some_and(|c| {
-        c.draws_own()
-            || c.animating()
-            || rt.frame.compositor_redraw_requested()
-            || rt.paint.has_compositor_markers()
-    })
+    compositor_state_blocks_unchanged_skip(
+        compositor.is_some(),
+        compositor.is_some_and(|c| c.draws_own()),
+        compositor.is_some_and(|c| c.animating()),
+        rt,
+    )
 }
 
 /// Returns whether Android may snapshot the just-presented surface as an unchanged-frame skip

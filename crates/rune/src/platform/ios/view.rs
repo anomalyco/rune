@@ -405,7 +405,10 @@ pub fn view_app<S: 'static>(app: App<S>) -> *mut c_void {
         "rune::ios::view must be called on the UIKit main thread"
     );
     let frame = CGRect::default();
-    let view = create_rune_view(BoxedApp::new(app), frame);
+    let view = create_rune_view(
+        BoxedApp::new(crate::platform::target_hooks::PreparedIosApp::from_app(app)),
+        frame,
+    );
     Retained::into_raw(view).cast::<c_void>()
 }
 
