@@ -288,7 +288,6 @@ impl caret::TextInputState {
         let was = self.input_click.dragging_path().is_some();
         self.input_click.on_focus_change(focused);
         self.text_drag.on_focus_change(focused);
-        self.pending_period_space = None;
         let dropped_handle = self.handle_drag.field_path().is_some_and(|p| Some(p) != focused);
         if dropped_handle {
             self.handle_drag = super::touch_ui::HandleDrag::Idle;

@@ -5,7 +5,7 @@
 use super::*;
 use crate::{
     Block, Cx, El, Env, Ime, InputMode, Key, KeyEvent, KeyPlatform, Mark, MarkRange, Mods,
-    TextEdit, TextSubstitutions, TextStyle, col, text_input,
+    TextEdit, TextReplacement, TextSubstitutions, TextStyle, col, text_input,
 };
 
 fn style() -> TextStyle {
@@ -362,7 +362,10 @@ fn runtime_smart_period_timing_repeat_undo_and_triple_space() {
     assert!(rt.state.edit.text.ends_with("hook  "));
 
     // Pointer click inside the field disarms pending space even when focus stays put.
-    rt.update(|s, _| s.edit = TextEdit::default());
+    rt.update(|s, _| {
+        s.edit = TextEdit::default();
+        s.edit.focused = true;
+    });
     rt.frame(0.0);
     type_str(&mut rt, "click");
     press_space(&mut rt, Mods::default(), false);
@@ -383,10 +386,6 @@ fn runtime_smart_period_timing_repeat_undo_and_triple_space() {
 
 #[test]
 fn runtime_smart_period_edge_cases_and_suppression() {
-    let _guard = crate::spell::with_test_replacements(vec![
-        ("omw".into(), "On my way!".into()),
-    ]);
-
     struct S {
         prose: TextEdit,
         other: TextEdit,
@@ -404,6 +403,7 @@ fn runtime_smart_period_edge_cases_and_suppression() {
                     .size(300.0, 40.0)
                     .smart_period(true)
                     .text_replacement(true)
+                    .text_replacements([TextReplacement::new("omw", "On my way!")])
                     .on_edit(|s: &mut S| &mut s.prose),
             )
             .child(
@@ -482,15 +482,35 @@ fn runtime_smart_period_edge_cases_and_suppression() {
     // Replacing a non-empty selection with Space does not arm period substitution.
     rt.update(|s, _| {
         s.prose = TextEdit::new("hellox");
+        s.prose.focused = true;
         s.prose.set_selection(5, 6);
     });
     rt.frame(0.0);
     type_str(&mut rt, "  ");
     assert_eq!(rt.state.prose.text, "hello  ");
 
-    // IME preedit and commit clear armed state and never trigger smart_period.
+    // IME events (including Enabled, empty preedit, preedit, and commit) clear armed state.
     rt.update(|s, _| {
         s.prose = TextEdit::new("hi");
+        s.prose.focused = true;
+        s.prose.set_caret(2);
+    });
+    rt.frame(0.0);
+    press_space(&mut rt, Mods::default(), false);
+    rt.ime(Ime::Enabled);
+    rt.frame(0.0);
+    press_space(&mut rt, Mods::default(), false);
+    assert_eq!(rt.state.prose.text, "hi  ");
+
+    type_str(&mut rt, "em ");
+    rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
+    rt.frame(0.0);
+    press_space(&mut rt, Mods::default(), false);
+    assert_eq!(rt.state.prose.text, "hi  em  ");
+
+    rt.update(|s, _| {
+        s.prose = TextEdit::new("hi");
+        s.prose.focused = true;
         s.prose.set_caret(2);
     });
     rt.frame(0.0);
@@ -514,7 +534,10 @@ fn runtime_smart_period_edge_cases_and_suppression() {
     assert_eq!(rt.state.prose.text, "hi  ok  yo  ");
 
     // Focus change to another field and back disarms pending space.
-    rt.update(|s, _| s.prose = TextEdit::default());
+    rt.update(|s, _| {
+        s.prose = TextEdit::default();
+        s.prose.focused = true;
+    });
     rt.frame(0.0);
     type_str(&mut rt, "tab ");
     focus_field(&mut rt, "other");
