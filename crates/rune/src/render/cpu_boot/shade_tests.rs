@@ -3,7 +3,7 @@ use super::{Pixels, Scene, Target, drift, paint};
 use crate::color::Color;
 use crate::el::{Direction, El, Shadow, el};
 use crate::pixels::ImageAtlas;
-use crate::render::{Gpu, Instance, KIND_INSET, KIND_SHADOW, NO_CLIP, Offscreen, Renderer};
+use crate::render::{Gpu, Instance, KIND_INSET, KIND_SHADOW, Kind, NO_CLIP, Offscreen, Renderer};
 use crate::runtime::{Cx, Env, Runtime};
 use crate::text::Atlas;
 
