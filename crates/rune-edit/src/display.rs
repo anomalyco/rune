@@ -27,6 +27,34 @@ impl<'a> LineCursor<'a> {
     }
 }
 
+#[inline]
+fn is_preedit_continuation(line_start: usize, preedit_range: Option<(usize, usize)>) -> bool {
+    preedit_range.is_some_and(|(ps, pe)| ps < line_start && line_start <= pe)
+}
+
+#[inline]
+fn display_line_model_offset(
+    line_start: usize,
+    preedit_range: Option<(usize, usize)>,
+    preedit_model_start: usize,
+    map: &DisplayMap,
+) -> usize {
+    if is_preedit_continuation(line_start, preedit_range) {
+        preedit_model_start
+    } else {
+        map.display_to_model(line_start)
+    }
+}
+
+/// Matches `apply_text_and_attr_replace`'s default continuation block on commit.
+#[inline]
+fn preedit_continuation_block(base: Block) -> Block {
+    match base {
+        Block::Code => Block::Code,
+        _ => Block::Paragraph,
+    }
+}
+
 impl TextEdit {
     /// Map a model byte range `start..end` (in `self.text`) onto `self.display().0` byte ranges,
     /// shifting or splitting around any active IME `preedit` splice.
@@ -95,7 +123,7 @@ impl TextEdit {
                 (&self.text, None)
             };
         let map = self.display_map_cow();
-        let display_blocks = self.display_blocks(disp_text, &map);
+        let display_blocks = self.display_blocks(disp_text, preedit_range, &map);
         let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
         let push_block_span = |line_idx: usize, start: usize, end: usize, spans: &mut Vec<Span>| {
             if start >= end {
@@ -216,14 +244,21 @@ impl TextEdit {
             });
         }
 
-        // If IME preedit is active, style the preedit range with `self.active_marks()` (which
-        // includes any pending typing style or inherited marks at the caret).
+        // If IME preedit is active, style the preedit range with any pending typing style or the
+        // marks a replacement inherits (matching `Ime::Commit` when replacing a selection).
         if let Some((ps, pe)) = preedit_range
             && ps < pe
         {
             let ps = ps as u32;
             let pe = pe as u32;
-            let active = self.active_marks();
+            let (a, b) = self.range();
+            let active = if a < b {
+                self.typing
+                    .at((self.anchor, self.focus))
+                    .map_or_else(|| self.replacement_marks(a, b), <[Mark]>::to_vec)
+            } else {
+                self.active_marks()
+            };
             for m in active.iter().filter(|m| !m.is_pill() && !matches!(m, Mark::Link(_))) {
                 push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links);
             }
@@ -312,38 +347,79 @@ impl TextEdit {
             .collect()
     }
 
-    fn display_blocks(&self, disp_text: &str, map: &DisplayMap) -> Vec<Block> {
+    /// Matches `apply_text_and_attr_replace`'s `takes_line_b` rule for the surviving line at `line_a`.
+    fn preedit_merged_line(&self, a: usize, b: usize, line_a: usize, line_b: usize) -> usize {
+        let takes_line_b = line_a < line_b && {
+            let (range_a, range_b) = (self.line_range(line_a), self.line_range(line_b));
+            range_a.is_empty() && a == range_a.start && b == range_b.start
+        };
+        if takes_line_b { line_b } else { line_a }
+    }
+
+    fn display_blocks(
+        &self,
+        disp_text: &str,
+        preedit_range: Option<(usize, usize)>,
+        map: &DisplayMap,
+    ) -> Vec<Block> {
         let line_count = 1 + count_newlines(disp_text.as_bytes());
         if self.blocks.is_empty() {
             return vec![Block::Paragraph; line_count];
         }
         if self.has_display_transforms() {
+            let (a, b) = self.range();
+            let pre_merge = preedit_range.map(|_| {
+                let line_a = self.line_of_byte(a);
+                let line_b = self.line_of_byte(b).max(line_a);
+                (line_a, self.preedit_merged_line(a, b, line_a, line_b))
+            });
             let mut out = Vec::with_capacity(line_count);
             let mut line_start = 0usize;
             let mut cursor = LineCursor::new(&self.text);
-            for (i, b) in disp_text.bytes().enumerate() {
-                if b == b'\n' {
-                    let ml = cursor.line_of_byte(map.display_to_model(line_start));
-                    out.push(self.blocks.get(ml));
+            let block_at = |line_start: usize, cursor: &mut LineCursor<'_>| {
+                let m = display_line_model_offset(line_start, preedit_range, a, map);
+                let mut ml = cursor.line_of_byte(m);
+                if let Some((line_a, merged_line)) = pre_merge
+                    && ml == line_a
+                {
+                    ml = merged_line;
+                }
+                let blk = self.blocks.get(ml);
+                if is_preedit_continuation(line_start, preedit_range) {
+                    preedit_continuation_block(blk)
+                } else {
+                    blk
+                }
+            };
+            for (i, byte) in disp_text.bytes().enumerate() {
+                if byte == b'\n' {
+                    out.push(block_at(line_start, &mut cursor));
                     line_start = i + 1;
                 }
             }
-            let ml = cursor.line_of_byte(map.display_to_model(line_start));
-            out.push(self.blocks.get(ml));
+            out.push(block_at(line_start, &mut cursor));
             return out;
         }
-        if self.preedit().is_none() {
+        let Some((pre, _)) = self.preedit() else {
             return self.blocks.to_dense(line_count);
-        }
+        };
         let (a, b) = self.range();
         let line_a = self.line_of_byte(a);
-        let line_b = self.line_of_byte(b);
+        let line_b = self.line_of_byte(b).max(line_a);
         let model_lines = 1 + count_newlines(self.text.as_bytes());
-        let mut out = self.blocks.to_dense(model_lines);
-        if line_b > line_a && line_b < out.len() {
-            out.drain(line_a + 1..=line_b);
+        let inserted = 1 + count_newlines(pre.as_bytes());
+        if line_a >= model_lines || (line_a == line_b && inserted == 1) {
+            return self.blocks.to_dense(line_count);
         }
-        out.resize(line_count, out.get(line_a).copied().unwrap_or(Block::Paragraph));
+        let base = self.blocks.get(self.preedit_merged_line(a, b, line_a, line_b));
+        let cont = preedit_continuation_block(base);
+        let suffix_start = (line_b + 1).min(model_lines);
+        let mut out = Vec::with_capacity(line_count);
+        out.extend((0..line_a).map(|l| self.blocks.get(l)));
+        out.push(base);
+        out.resize(line_a + inserted, cont);
+        out.extend((suffix_start..model_lines).map(|l| self.blocks.get(l)));
+        out.resize(line_count, cont);
         out
     }
 
@@ -358,20 +434,23 @@ impl TextEdit {
             return Vec::new();
         }
         if self.has_display_transforms() {
-            let (disp_text, _) = self.display();
+            let (disp_text, preedit_range) = self.display();
             let map = self.display_map_cow();
+            let pre_model_start = self.range().0;
             let line_count = 1 + count_newlines(disp_text.as_bytes());
             let mut out = Vec::with_capacity(line_count);
             let mut line_start = 0usize;
             let mut cursor = LineCursor::new(&self.text);
             for (i, b) in disp_text.bytes().enumerate() {
                 if b == b'\n' {
-                    let ml = cursor.line_of_byte(map.display_to_model(line_start));
+                    let m = display_line_model_offset(line_start, preedit_range, pre_model_start, &map);
+                    let ml = cursor.line_of_byte(m);
                     out.push(items.get(ml).copied().unwrap_or(default));
                     line_start = i + 1;
                 }
             }
-            let ml = cursor.line_of_byte(map.display_to_model(line_start));
+            let m = display_line_model_offset(line_start, preedit_range, pre_model_start, &map);
+            let ml = cursor.line_of_byte(m);
             out.push(items.get(ml).copied().unwrap_or(default));
             return out;
         }
@@ -384,7 +463,7 @@ impl TextEdit {
         let pre_newlines = count_newlines(pre.as_bytes());
         let removed = line_b.saturating_sub(line_a) + 1;
         let inserted = 1 + pre_newlines;
-        if removed == inserted || line_a >= items.len() {
+        if (removed == 1 && inserted == 1) || line_a >= items.len() {
             return items.to_vec();
         }
         let base = items[line_a];
@@ -436,7 +515,11 @@ impl TextEdit {
                 {
                     continue;
                 }
-                let ml = cursor.line_of_byte(map.display_to_model(i + 1));
+                let m_nl = map.display_to_model(i);
+                if self.text.as_bytes().get(m_nl) != Some(&b'\n') {
+                    continue;
+                }
+                let ml = cursor.line_of_byte(m_nl + 1);
                 if ml > 0
                     && ml < model_lines
                     && u32::try_from(ml).is_ok_and(|n| soft.binary_search(&n).is_ok())

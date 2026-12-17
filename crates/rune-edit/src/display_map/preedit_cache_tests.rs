@@ -757,3 +757,236 @@ fn display_soft_breaks_remaps_across_preedits_multiline_replacements_and_direct_
     sec.soft_breaks = crate::SharedSlice::from_vec(vec![1, 2]);
     assert!(sec.display_soft_breaks().is_empty());
 }
+
+fn assert_preedit_commit_specs_match(edit: &TextEdit, text: &str, expected: &[Block]) {
+    let base = rune_core::tok::TextStyle::new(14.0, 400.0);
+    let pre = edit.rich_display_specs(base, RichStyle::default());
+    assert_eq!(pre.3.as_slice(), expected);
+    let mut committed = edit.clone();
+    committed.ime(&Ime::Commit(text.into()));
+    let post = committed.rich_display_specs(base, RichStyle::default());
+    assert_eq!((&pre.0, &pre.1, &pre.3), (&post.0, &post.1, &post.3));
+    assert!(pre.2.is_empty() && post.2.is_empty());
+}
+
+#[test]
+fn multiline_preedit_splices_display_blocks_without_shifting_trailing_lines() {
+    let base = rune_core::tok::TextStyle::new(14.0, 400.0);
+    let mut e = TextEdit::from_parts(
+        "h1\ntail\nend",
+        vec![],
+        vec![Block::Heading(1), Block::Code, Block::Quote],
+    );
+    e.set_caret(2);
+    e.ime(&Ime::Preedit("p1\np2".into(), None, Vec::new()));
+    let (spans, _, _, blocks) = e.rich_display_specs(base, RichStyle::default());
+    let expected_h1 = &[Block::Heading(1), Block::Paragraph, Block::Code, Block::Quote][..];
+    assert_eq!(blocks.as_slice(), expected_h1);
+    assert!(spans.iter().any(|s| s.mono && s.start == 8 && s.end == 12));
+    assert!(!spans.iter().any(|s| s.size.is_some() && s.start == 5 && s.end == 7));
+    let mut committed_h1 = e.clone();
+    committed_h1.ime(&Ime::Commit("p1\np2".into()));
+    assert_eq!(committed_h1.rich_display_specs(base, RichStyle::default()).3.as_slice(), expected_h1);
+
+    e.ime(&Ime::Preedit("p1\n".into(), None, Vec::new()));
+    assert_eq!(e.rich_display_specs(base, RichStyle::default()).3.as_slice(), expected_h1);
+
+    e.set_selection(1, 5);
+    e.ime(&Ime::Preedit("p1\np2\np3".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(
+        &e,
+        "p1\np2\np3",
+        &[Block::Heading(1), Block::Paragraph, Block::Paragraph, Block::Quote],
+    );
+
+    e.set_selection(1, 10);
+    e.ime(&Ime::Preedit("x".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(&e, "x", &[Block::Heading(1)]);
+
+    let mut code = TextEdit::from_parts(
+        "c1\ntail\nend",
+        vec![],
+        vec![Block::Code, Block::Quote, Block::Heading(1)],
+    );
+    code.set_caret(2);
+    code.ime(&Ime::Preedit("p1\np2".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(
+        &code,
+        "p1\np2",
+        &[Block::Code, Block::Code, Block::Quote, Block::Heading(1)],
+    );
+
+    let mut quote = TextEdit::from_parts(
+        "q\ntail\nend",
+        vec![],
+        vec![Block::Quote, Block::Code, Block::Heading(1)],
+    );
+    quote.set_caret(1);
+    quote.ime(&Ime::Preedit("p1\np2".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(
+        &quote,
+        "p1\np2",
+        &[Block::Quote, Block::Paragraph, Block::Code, Block::Heading(1)],
+    );
+}
+
+#[test]
+fn remap_lines_and_blocks_handle_equal_line_count_preedit_with_and_without_transforms() {
+    let expected_blocks = &[Block::Heading(1), Block::Paragraph, Block::Quote][..];
+
+    let mut plain = TextEdit::from_parts(
+        "h1\ncode\ntail",
+        vec![],
+        vec![Block::Heading(1), Block::Code, Block::Quote],
+    );
+    plain.set_selection(1, 5);
+    plain.ime(&Ime::Preedit("p1\np2".into(), None, Vec::new()));
+    assert_eq!(plain.remap_lines(&[10u8, 20, 30], 0), vec![10, 10, 30]);
+    assert_preedit_commit_specs_match(&plain, "p1\np2", expected_blocks);
+
+    // Shorter caller slices stay in bounds when `line_b` or `line_a` passes `items.len()`.
+    plain.set_selection(1, 10);
+    assert_eq!(plain.remap_lines(&[10u8, 20], 0), vec![10, 10]);
+    plain.set_caret(10);
+    assert_eq!(plain.remap_lines(&[10u8, 20], 0), vec![10, 20]);
+
+    let mut xform = TextEdit::from_parts(
+        "h1\ncode\n[xx]tail",
+        vec![],
+        vec![Block::Heading(1), Block::Code, Block::Quote],
+    )
+    .with_concealed([8..12]);
+    xform.set_selection(1, 5);
+    xform.ime(&Ime::Preedit("p1\np2".into(), None, Vec::new()));
+    assert_eq!(xform.display().0, "hp1\np2de\ntail");
+    assert_eq!(xform.remap_lines(&[10u8, 20, 30], 0), vec![10, 10, 30]);
+    assert_preedit_commit_specs_match(&xform, "p1\np2", expected_blocks);
+
+    // A trailing newline in the preedit starts the next display line at `pe`.
+    xform.ime(&Ime::Preedit("p1\n".into(), None, Vec::new()));
+    assert_eq!(xform.display(), (String::from("hp1\nde\ntail"), Some((1, 4))));
+    assert_eq!(xform.remap_lines(&[10u8, 20, 30], 0), vec![10, 10, 30]);
+    assert_preedit_commit_specs_match(&xform, "p1\n", expected_blocks);
+
+    let mut xform_code = TextEdit::from_parts(
+        "code\nh1\n[xx]tail",
+        vec![],
+        vec![Block::Code, Block::Heading(1), Block::Quote],
+    )
+    .with_concealed([8..12]);
+    xform_code.set_selection(1, 6);
+    xform_code.ime(&Ime::Preedit("p1\np2".into(), None, Vec::new()));
+    assert_eq!(xform_code.remap_lines(&[10u8, 20, 30], 0), vec![10, 10, 30]);
+    assert_preedit_commit_specs_match(&xform_code, "p1\np2", &[Block::Code, Block::Code, Block::Quote]);
+
+    xform.set_selection(0, 1);
+    xform.ime(&Ime::Preedit("H".into(), None, Vec::new()));
+    assert_eq!(xform.remap_lines(&[10u8, 20, 30], 0), vec![10, 20, 30]);
+    assert_preedit_commit_specs_match(&xform, "H", &[Block::Heading(1), Block::Code, Block::Quote]);
+}
+
+#[test]
+fn preedit_replacing_empty_leading_line_inherits_next_line_block() {
+    let mut e = TextEdit::from_parts("\ncode", vec![], vec![Block::Paragraph, Block::Code]);
+    e.set_selection(0, 1);
+    e.ime(&Ime::Preedit("x\ny".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(&e, "x\ny", &[Block::Code, Block::Code]);
+    e.ime(&Ime::Preedit("x".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(&e, "x", &[Block::Code]);
+
+    let mut xform = TextEdit::from_parts("\ncode[xx]", vec![], vec![Block::Paragraph, Block::Code])
+        .with_concealed([5..9]);
+    xform.set_selection(0, 1);
+    xform.ime(&Ime::Preedit("x\ny".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(&xform, "x\ny", &[Block::Code, Block::Code]);
+
+    let mut h1 = TextEdit::from_parts("\nh1[xx]", vec![], vec![Block::Paragraph, Block::Heading(1)])
+        .with_concealed([3..7]);
+    h1.set_selection(0, 1);
+    h1.ime(&Ime::Preedit("x\ny".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(&h1, "x\ny", &[Block::Heading(1), Block::Paragraph]);
+}
+
+#[test]
+fn concealed_soft_break_does_not_leak_onto_preceding_hard_break() {
+    let concealed_soft = TextEdit::new("a\nb\nc").rich().with_soft_breaks(vec![2]).with_concealed([2..4]);
+    assert_eq!(concealed_soft.display().0, "a\nc");
+    assert!(concealed_soft.display_soft_breaks().is_empty());
+
+    let keep_after_concealed =
+        TextEdit::new("aXX\nb").rich().with_soft_breaks(vec![1]).with_concealed([1..3]);
+    assert_eq!(keep_after_concealed.display_soft_breaks(), vec![1]);
+
+    let keep_visible_soft =
+        TextEdit::new("a\nb\nc").rich().with_soft_breaks(vec![2]).with_concealed([1..3]);
+    assert_eq!(keep_visible_soft.display_soft_breaks(), vec![1]);
+
+    let keep_first_soft =
+        TextEdit::new("a\nb\nc").rich().with_soft_breaks(vec![1]).with_concealed([2..4]);
+    assert_eq!(keep_first_soft.display_soft_breaks(), vec![1]);
+
+    let mut pre = TextEdit::new("a\nb\nc").rich().with_soft_breaks(vec![2]).with_concealed([2..4]);
+    pre.set_caret(1);
+    pre.ime(&Ime::Preedit("p\n".into(), None, Vec::new()));
+    assert!(pre.display_soft_breaks().is_empty());
+}
+
+#[test]
+fn selection_preedit_inline_marks_match_ime_commit() {
+    let base = rune_core::tok::TextStyle::new(14.0, 400.0);
+    let summary = |spans: &[rune_text::Span]| {
+        rune_text::flatten_spans(spans)
+            .into_iter()
+            .map(|s| (s.start, s.end, s.weight.is_some(), s.italic, s.underline.is_some()))
+            .collect::<Vec<_>>()
+    };
+
+    let make = || {
+        TextEdit::from_parts(
+            "abcd",
+            vec![MarkRange::new(0..2, Mark::Italic), MarkRange::new(2..4, Mark::Bold)],
+            vec![Block::Paragraph],
+        )
+    };
+
+    let mut fwd = make();
+    fwd.set_selection(1, 3);
+    fwd.ime(&Ime::Preedit("XY".into(), None, Vec::new()));
+    let pre_fwd = summary(&fwd.rich_display_specs(base, RichStyle::default()).0);
+    fwd.ime(&Ime::Commit("XY".into()));
+    let post_fwd = summary(&fwd.rich_display_specs(base, RichStyle::default()).0);
+    assert_eq!(fwd.text, "aXYd");
+    assert_eq!(pre_fwd, vec![(0, 3, false, true, false), (3, 4, true, false, false)]);
+    assert_eq!(pre_fwd, post_fwd);
+
+    let mut rev = make();
+    rev.set_selection(3, 1);
+    rev.ime(&Ime::Preedit("XY".into(), None, Vec::new()));
+    let pre_rev = summary(&rev.rich_display_specs(base, RichStyle::default()).0);
+    rev.ime(&Ime::Commit("XY".into()));
+    let post_rev = summary(&rev.rich_display_specs(base, RichStyle::default()).0);
+    assert_eq!(pre_rev, post_fwd);
+    assert_eq!(pre_rev, post_rev);
+
+    let mut armed = make();
+    armed.set_selection(1, 3);
+    armed.typing = crate::Typing::Armed { at: (1, 3), marks: vec![Mark::Underline] };
+    armed.ime(&Ime::Preedit("XY".into(), None, Vec::new()));
+    let pre_armed = summary(&armed.rich_display_specs(base, RichStyle::default()).0);
+    armed.ime(&Ime::Commit("XY".into()));
+    let post_armed = summary(&armed.rich_display_specs(base, RichStyle::default()).0);
+    assert_eq!(pre_armed, post_armed);
+    assert!(armed.marks().contains(&MarkRange::new(1..3, Mark::Underline)));
+
+    let mut plain_lead = TextEdit::from_parts(
+        "ab\ncd",
+        vec![MarkRange::new(3..5, Mark::Bold)],
+        vec![Block::Paragraph, Block::Paragraph],
+    );
+    plain_lead.set_selection(1, 4);
+    plain_lead.ime(&Ime::Preedit("XY".into(), None, Vec::new()));
+    let pre_plain = summary(&plain_lead.rich_display_specs(base, RichStyle::default()).0);
+    plain_lead.ime(&Ime::Commit("XY".into()));
+    let post_plain = summary(&plain_lead.rich_display_specs(base, RichStyle::default()).0);
+    assert_eq!(pre_plain, post_plain);
+}
