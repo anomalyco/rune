@@ -220,7 +220,7 @@ pub struct LineExtra {
     pub num_justify_gaps: u32,
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 #[derive(Clone, Debug)]
 pub(super) struct SysLine {
     pub(super) shaped: crate::system_text::ShapedLine,
@@ -238,7 +238,7 @@ pub struct BrokenParagraph {
     pub height: f32,
     pub alignment: Alignment,
     pub max_width: Option<f32>,
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     pub(super) sys_lines: Vec<SysLine>,
 }
 
@@ -258,7 +258,7 @@ impl BrokenParagraph {
             height: 0.0,
             alignment: Alignment::Start,
             max_width: None,
-            #[cfg(feature = "text-system")]
+            #[cfg(feature = "text-system-core")]
             sys_lines: Vec::new(),
         }
     }
@@ -273,7 +273,7 @@ impl BrokenParagraph {
         self.height = 0.0;
         self.alignment = Alignment::Start;
         self.max_width = None;
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         self.sys_lines.clear();
     }
 

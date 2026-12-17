@@ -1,7 +1,7 @@
 //! Shaping and layout entry points on `TextSystem`.
 //!
-//! Under `feature = "text-system"`, lines are shaped through [`crate::system_text::SystemTextEngine`].
-//! Without `text-system`, layout methods return a shared empty [`BrokenParagraph`] with zero
+//! Under `feature = "text-system-core"`, lines are shaped through [`crate::system_text::SystemTextEngine`].
+//! Without `text-system-core`, layout methods return a shared empty [`BrokenParagraph`] with zero
 //! allocations.
 
 use std::rc::Rc;
@@ -28,7 +28,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
     ) -> Rc<BrokenParagraph> {
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         {
             use super::engine::{BreakReason, LineExtra, LineRecord, ShapedParagraph, SysLine};
 
@@ -134,7 +134,7 @@ impl TextSystem {
                 sys_lines,
             })
         }
-        #[cfg(not(feature = "text-system"))]
+        #[cfg(not(feature = "text-system-core"))]
         {
             let _ = (text, style, scale, max_width, align);
             Rc::clone(&self.empty_layout)

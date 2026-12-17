@@ -1,8 +1,8 @@
 //! Minimal glyph atlas implementing `rune_paint::atlas::GlyphAtlas`.
 //!
-//! When `feature = "text-system"` is enabled, [`Atlas`] backs page 0 with a lazily allocated
+//! When `feature = "text-system-core"` is enabled, [`Atlas`] backs page 0 with a lazily allocated
 //! single-page `2048 × 2048` `R8Unorm` shelf packer (0 bytes until the first glyph mask is
-//! inserted) and tracks dirty rectangles for GPU upload. Without `text-system`, it is a
+//! inserted) and tracks dirty rectangles for GPU upload. Without `text-system-core`, it is a
 //! zero-allocation inert stub.
 
 use std::collections::HashMap;
@@ -13,10 +13,10 @@ use rune_paint::atlas::{GlyphAtlas, OutlineSurface, ResidentTileEntry};
 pub use super::cache::{AtlasBacking, AtlasPage, GlyphQuad, MAX_OVERFLOW_PAGES, PathGlyph};
 use super::outline::OutlineStore;
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 const START_ROWS: u32 = 128;
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct SysGlyphKey {
     pub(super) font_id: u32,
@@ -24,7 +24,7 @@ pub(super) struct SysGlyphKey {
     pub(super) size_q: u32,
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum OverflowState {
     #[default]
@@ -32,7 +32,7 @@ enum OverflowState {
     NeedsReset,
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CachedGlyph {
     pub(super) x: u16,
@@ -67,21 +67,21 @@ pub struct Atlas {
     content_rev: u64,
     drained_rev: u64,
     needs_full_resend: bool,
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     shelf_x: u32,
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     shelf_y: u32,
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     shelf_h: u32,
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     overflow: OverflowState,
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     rasterized: u64,
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     missed: u64,
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     missed_this_frame: bool,
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     glyphs: rune_core::HashMap<SysGlyphKey, Option<CachedGlyph>>,
 }
 
@@ -130,21 +130,21 @@ impl Atlas {
             content_rev: 0,
             drained_rev: 0,
             needs_full_resend: false,
-            #[cfg(feature = "text-system")]
+            #[cfg(feature = "text-system-core")]
             shelf_x: 0,
-            #[cfg(feature = "text-system")]
+            #[cfg(feature = "text-system-core")]
             shelf_y: 0,
-            #[cfg(feature = "text-system")]
+            #[cfg(feature = "text-system-core")]
             shelf_h: 0,
-            #[cfg(feature = "text-system")]
+            #[cfg(feature = "text-system-core")]
             overflow: OverflowState::Ready,
-            #[cfg(feature = "text-system")]
+            #[cfg(feature = "text-system-core")]
             rasterized: 0,
-            #[cfg(feature = "text-system")]
+            #[cfg(feature = "text-system-core")]
             missed: 0,
-            #[cfg(feature = "text-system")]
+            #[cfg(feature = "text-system-core")]
             missed_this_frame: false,
-            #[cfg(feature = "text-system")]
+            #[cfg(feature = "text-system-core")]
             glyphs: rune_core::HashMap::default(),
         }
     }
@@ -154,20 +154,20 @@ impl Atlas {
     }
 
     pub(super) fn begin_frame_with_pins(&mut self, pinned_pages: u32) {
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         {
             self.missed_this_frame = false;
             if self.overflow == OverflowState::NeedsReset && (pinned_pages & 1) == 0 {
                 self.reset_page0_for_frame();
             }
         }
-        #[cfg(not(feature = "text-system"))]
+        #[cfg(not(feature = "text-system-core"))]
         {
             let _ = pinned_pages;
         }
     }
 
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     fn record_miss(&mut self) -> Option<CachedGlyph> {
         self.overflow = OverflowState::NeedsReset;
         self.missed = self.missed.wrapping_add(1);
@@ -175,7 +175,7 @@ impl Atlas {
         None
     }
 
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     fn reset_page0_for_frame(&mut self) {
         self.data.fill(0);
         self.glyphs.clear();
@@ -201,12 +201,12 @@ impl Atlas {
         }
     }
 
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     pub(super) fn get_glyph(&self, key: SysGlyphKey) -> Option<Option<CachedGlyph>> {
         self.glyphs.get(&key).copied()
     }
 
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     pub(super) fn insert_glyph(
         &mut self,
         key: SysGlyphKey,
@@ -294,7 +294,7 @@ impl Atlas {
         self.drained_rev = self.content_rev;
         self.resident_caches.clear();
         self.resident_cache_tiles.clear();
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         {
             self.shelf_x = 0;
             self.shelf_y = 0;
@@ -384,27 +384,27 @@ impl Atlas {
     }
     pub fn steady_pages(&self) -> usize { 1 }
     pub fn rasterized(&self) -> u64 {
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         { self.rasterized }
-        #[cfg(not(feature = "text-system"))]
+        #[cfg(not(feature = "text-system-core"))]
         { 0 }
     }
     pub fn missed(&self) -> u64 {
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         { self.missed }
-        #[cfg(not(feature = "text-system"))]
+        #[cfg(not(feature = "text-system-core"))]
         { 0 }
     }
     pub fn missed_this_frame(&self) -> bool {
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         { self.missed_this_frame }
-        #[cfg(not(feature = "text-system"))]
+        #[cfg(not(feature = "text-system-core"))]
         { false }
     }
     pub fn glyph_entries(&self) -> usize {
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         { self.glyphs.len() }
-        #[cfg(not(feature = "text-system"))]
+        #[cfg(not(feature = "text-system-core"))]
         { 0 }
     }
     pub fn icon_entries(&self) -> usize { 0 }

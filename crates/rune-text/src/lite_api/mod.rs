@@ -5,11 +5,12 @@
 //! `TextSystem`, `engine`, `fonts`, `icon`, `outline`, `profile`, and `segmenter`), reusing the
 //! canonical POD definitions from `rune-text-types` without depending on `rune-font`, `rune-svg`,
 //! or `rune-justify`:
-//! - With `feature = "text-system"`, [`TextSystem`] delegates shaping and `R8Unorm` glyph-mask
-//!   rasterization to [`crate::system_text::SystemTextEngine`] and packs glyphs into a lazily
-//!   allocated single-page `2048 × 2048` shelf [`Atlas`] implementing
-//!   `rune_paint::atlas::GlyphAtlas` (plus an inert `OutlineStore` implementing `OutlineSurface`).
-//! - Without `feature = "text-system"`, [`TextSystem`] and [`Atlas`] are zero-allocation inert
+//! - With `feature = "text-system-core"` (also implied by `text-system`), [`TextSystem`] delegates
+//!   shaping and `R8Unorm` glyph-mask rasterization to [`crate::system_text::SystemTextEngine`]
+//!   and packs glyphs into a lazily allocated single-page `2048 × 2048` shelf [`Atlas`]
+//!   implementing `rune_paint::atlas::GlyphAtlas` (plus an inert `OutlineStore` implementing
+//!   `OutlineSurface`).
+//! - Without `feature = "text-system-core"`, [`TextSystem`] and [`Atlas`] are zero-allocation inert
 //!   stubs returning empty layouts and empty dirty rects.
 
 #![forbid(unsafe_code)]

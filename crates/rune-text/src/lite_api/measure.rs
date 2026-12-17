@@ -1,4 +1,4 @@
-//! Free-standing text measurement helpers (delegating to `SystemTextEngine` under `text-system`).
+//! Free-standing text measurement helpers (delegating to `SystemTextEngine` under `text-system-core`).
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -11,7 +11,7 @@ use super::span::Span;
 use super::styles::{InlineBox, SpanStyle};
 use super::system::TextSystem;
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 fn with_engine<R>(f: impl FnOnce(&mut crate::system_text::SystemTextEngine) -> R) -> Option<R> {
     use std::cell::RefCell;
     thread_local! {
@@ -25,7 +25,7 @@ fn with_engine<R>(f: impl FnOnce(&mut crate::system_text::SystemTextEngine) -> R
     })
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub(super) fn sys_style_for<'a>(style: TextStyle, scale: f32, sans: &'a str, mono: &'a str) -> crate::system_text::SystemFontStyle<'a> {
     use crate::system_text::{SystemFontFamily, SystemFontStyle};
     use rune_core::tok::Family;
@@ -86,7 +86,7 @@ pub struct MeasuredLineMetrics {
 }
 
 pub fn advance(text: &str, style: TextStyle) -> f32 {
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     {
         if text.is_empty() {
             return 0.0;
@@ -94,7 +94,7 @@ pub fn advance(text: &str, style: TextStyle) -> f32 {
         let ss = sys_style_for(style, 1.0, "", "");
         with_engine(|eng| eng.shape_line(text, ss).map_or(0.0, |l| l.width)).unwrap_or(0.0)
     }
-    #[cfg(not(feature = "text-system"))]
+    #[cfg(not(feature = "text-system-core"))]
     {
         let _ = (text, style);
         0.0
@@ -102,7 +102,7 @@ pub fn advance(text: &str, style: TextStyle) -> f32 {
 }
 
 pub fn measure(text: &str, _spans: &[Span], style: TextStyle, max_width: Option<f32>) -> (f32, f32) {
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     {
         let lh = style.line_px();
         if text.is_empty() {
@@ -116,7 +116,7 @@ pub fn measure(text: &str, _spans: &[Span], style: TextStyle, max_width: Option<
         }
         (0.0, lh)
     }
-    #[cfg(not(feature = "text-system"))]
+    #[cfg(not(feature = "text-system-core"))]
     {
         let _ = (text, max_width);
         (0.0, style.line_px())

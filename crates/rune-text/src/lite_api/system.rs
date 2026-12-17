@@ -108,9 +108,9 @@ pub struct TextSystem {
     pub smoothing: FontSmoothing,
     pub(super) dynamic_icons: DynamicIconCache,
     pub(super) empty_layout: Rc<BrokenParagraph>,
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     pub(super) engine: Option<crate::system_text::SystemTextEngine>,
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     pub(super) ink_spans: Vec<(u32, u32, u32)>,
     emoji: Option<String>,
     language: Option<Language>,
@@ -144,9 +144,9 @@ impl TextSystem {
             smoothing: FontSmoothing::Off,
             dynamic_icons: DynamicIconCache::default(),
             empty_layout: Rc::new(BrokenParagraph::empty()),
-            #[cfg(feature = "text-system")]
+            #[cfg(feature = "text-system-core")]
             engine: crate::system_text::SystemTextEngine::new(),
-            #[cfg(feature = "text-system")]
+            #[cfg(feature = "text-system-core")]
             ink_spans: Vec::new(),
             emoji: None,
             language: None,
@@ -320,7 +320,7 @@ impl TextSystem {
     pub fn release_masks_keeping_backing(&mut self) { self.release_masks(); }
     pub fn release_hidden(&mut self) {
         self.release_masks();
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         self.ink_spans.clear();
         self.dynamic_icons.trim();
     }
@@ -329,7 +329,7 @@ impl TextSystem {
     }
     pub fn begin_frame_with_pins(&mut self, pinned_pages: u32, _pin_outlines: bool) -> Option<Duration> {
         self.atlas.begin_frame_with_pins(pinned_pages);
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         self.ink_spans.clear();
         None
     }
@@ -341,7 +341,7 @@ impl TextSystem {
     }
     pub fn color_glyph_opt(&self, _color: u32) -> Option<&rune_image::pixels::Pixels> { None }
     pub fn set_glyph_inks(&mut self, _element: Color, spans: &[Span]) {
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         {
             self.ink_spans.clear();
             for (i, s) in spans.iter().enumerate() {
@@ -352,11 +352,11 @@ impl TextSystem {
                 }
             }
         }
-        #[cfg(not(feature = "text-system"))]
+        #[cfg(not(feature = "text-system-core"))]
         { let _ = spans; }
     }
     pub fn set_glyph_color_inks(&mut self, _element: Color, spans: &[ColorSpan]) {
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         {
             self.ink_spans.clear();
             for (i, s) in spans.iter().enumerate() {
@@ -367,7 +367,7 @@ impl TextSystem {
                 }
             }
         }
-        #[cfg(not(feature = "text-system"))]
+        #[cfg(not(feature = "text-system-core"))]
         { let _ = spans; }
     }
 
