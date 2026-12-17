@@ -184,6 +184,13 @@ struct SendCtx(*mut CallbackContext);
 // `AudioQueueDispose` guarantees no more callbacks execute.
 unsafe impl Send for SendCtx {}
 
+impl SendCtx {
+    fn mark_stopping(&self) {
+        // SAFETY: `self.0` remains alive until `dispose_queue` finishes `AudioQueueDispose`.
+        unsafe { (*self.0).stopping.store(true, Ordering::Release) };
+    }
+}
+
 struct ListenerCtx {
     shared: Weak<SharedInput>,
     stopping: Arc<AtomicBool>,
@@ -201,7 +208,6 @@ struct RegisteredListener {
 struct InputDeviceListeners {
     stopping: Arc<AtomicBool>,
     entries: [Option<RegisteredListener>; 2],
-    alive_registered: bool,
 }
 
 // SAFETY: Each `raw` pointer owns a cloned `Arc<ListenerCtx>` read only by CoreAudio's property
@@ -227,7 +233,7 @@ impl InputDeviceListeners {
         } else {
             None
         };
-        Self { stopping, alive_registered: alive.is_some(), entries: [alive, default] }
+        Self { stopping, entries: [alive, default] }
     }
 
     fn mark_stopping(&self) {
@@ -360,6 +366,29 @@ unsafe extern "C" fn device_property_listener(
     0
 }
 
+/// Wraps a value moved into a deferred teardown thread so that if thread spawning fails and
+/// drops the closure synchronously inside a callback, the value is leaked instead of running
+/// its `Drop` (matching the queue/context leak contract on spawn failure).
+struct LeakUnlessTaken<T>(Option<T>);
+
+impl<T> LeakUnlessTaken<T> {
+    fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    fn take(&mut self) -> Option<T> {
+        self.0.take()
+    }
+}
+
+impl<T> Drop for LeakUnlessTaken<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            std::mem::forget(value);
+        }
+    }
+}
+
 pub(super) struct PlatformHandle {
     queue: SendQueue,
     ctx: SendCtx,
@@ -377,6 +406,12 @@ impl Opening {
         Self(Some((SendQueue(queue), SendCtx(ctx))))
     }
 
+    fn mark_stopping(&self) {
+        if let Some((_, ref ctx)) = self.0 {
+            ctx.mark_stopping();
+        }
+    }
+
     /// The live handle. The queue stays running and the context stays owned by it.
     fn disarm(mut self, listeners: InputDeviceListeners) -> PlatformHandle {
         let (queue, ctx) = self.0.take().expect("an opening is armed until it is disarmed");
@@ -387,6 +422,7 @@ impl Opening {
 impl Drop for Opening {
     fn drop(&mut self) {
         if let Some((queue, ctx)) = self.0.take() {
+            ctx.mark_stopping();
             dispose_queue(queue, ctx, None);
         }
     }
@@ -394,19 +430,19 @@ impl Drop for Opening {
 
 impl PlatformHandle {
     pub(super) fn stop(self) {
-        // SAFETY: `ctx.0` remains alive until after `AudioQueueDispose` finishes.
-        unsafe { (*self.ctx.0).stopping.store(true, Ordering::Release) };
+        self.ctx.mark_stopping();
         if let Some(ref listeners) = self.listeners {
             listeners.mark_stopping();
         }
         if IN_AUDIO_CALLBACK.try_with(std::cell::Cell::get).unwrap_or(false) {
             // Avoid synchronous dispose deadlock if invoked from inside the AudioQueue or HAL callback.
+            // `LeakUnlessTaken` leaks `listeners` instead of running `Drop` synchronously if `spawn` fails.
             let queue = self.queue;
             let ctx = self.ctx;
-            let listeners = self.listeners;
+            let mut deferred_listeners = LeakUnlessTaken::new(self.listeners);
             std::thread::Builder::new()
                 .name("rune-audio-input-stop".into())
-                .spawn(move || dispose_queue(queue, ctx, listeners))
+                .spawn(move || dispose_queue(queue, ctx, deferred_listeners.take().flatten()))
                 .ok();
         } else {
             dispose_queue(self.queue, self.ctx, self.listeners);
@@ -415,6 +451,7 @@ impl PlatformHandle {
 }
 
 fn dispose_queue(queue: SendQueue, ctx: SendCtx, listeners: Option<InputDeviceListeners>) {
+    ctx.mark_stopping();
     drop(listeners);
     // SAFETY: Synchronous `AudioQueueStop` + `AudioQueueDispose` ensure the callback cannot
     // run again before `CallbackContext` is reclaimed.
@@ -527,7 +564,10 @@ pub(super) fn open_stream(
     // From here on every failure disposes the queue and its callback context through this guard.
     let opening = Opening::new(queue, ctx_ptr);
 
-    if let Some(uid) = device_id {
+    // Pin the queue to the exact resolved device UID (including default-device opens) so a
+    // concurrent default-input switch before `AudioQueueNewInput` cannot bind a different device
+    // than the one `InputDeviceListeners` monitors.
+    if let Some(uid) = resolved_uid.as_deref().filter(|u| !u.is_empty()) {
         // SAFETY: Creates a temporary UTF-8 `CFStringRef` and assigns it as the queue's device.
         let cf_uid = unsafe {
             CFStringCreateWithBytes(
@@ -585,7 +625,11 @@ pub(super) fn open_stream(
     }
 
     let listeners = InputDeviceListeners::register(shared, target_device_id, device_id.is_none());
-    if listeners.alive_registered && !is_device_alive(target_device_id) {
+    // Check liveness unconditionally (even if `DeviceIsAlive` listener registration failed because
+    // the device vanished between `AudioQueueStart` and `register`).
+    if !is_device_alive(target_device_id) {
+        opening.mark_stopping();
+        listeners.mark_stopping();
         drop(listeners);
         let label = resolved_uid.unwrap_or_else(|| "default audio input device".to_owned());
         return Err(AudioInputError::DeviceNotFound(label));
@@ -691,5 +735,27 @@ mod tests {
         assert!(ctx.shared.upgrade().is_some());
         drop(stream);
         assert!(ctx.shared.upgrade().is_none(), "ListenerCtx must not retain SharedInput");
+    }
+
+    #[test]
+    fn leak_unless_taken_drops_when_taken_and_leaks_otherwise() {
+        struct DropFlag<'a>(&'a AtomicBool);
+        impl Drop for DropFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped_taken = AtomicBool::new(false);
+        let mut guard = LeakUnlessTaken::new(DropFlag(&dropped_taken));
+        let value = guard.take().expect("value still held");
+        drop(guard);
+        assert!(!dropped_taken.load(Ordering::SeqCst));
+        drop(value);
+        assert!(dropped_taken.load(Ordering::SeqCst));
+
+        let dropped_leaked = AtomicBool::new(false);
+        drop(LeakUnlessTaken::new(DropFlag(&dropped_leaked)));
+        assert!(!dropped_leaked.load(Ordering::SeqCst));
     }
 }
