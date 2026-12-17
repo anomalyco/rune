@@ -49,7 +49,7 @@ pub trait SurfaceDrawList {
     fn get(&self, index: usize) -> ErasedSurfaceDraw<'_>;
 }
 
-impl<S: SurfaceRevision> SurfaceDrawList for [SurfaceDraw<S>] {
+impl<S: SurfaceRevision> SurfaceDrawList for &[SurfaceDraw<S>] {
     #[inline]
     fn len(&self) -> usize {
         <[SurfaceDraw<S>]>::len(self)
@@ -81,9 +81,26 @@ pub trait SurfaceBuildingBackend: Send {
     fn try_finish(&self, device: &rune_gpu::Device) -> Option<Box<dyn SurfaceRendererBackend>>;
 }
 
-/// Per-device native-surface importer (`!Send` allowed, e.g. macOS `CVMetalTextureCache`;
-/// excluded from [`crate::WarmRenderer`]).
-pub trait SurfaceImporterBackend {
+/// Conditional `Send` bound matching `Renderer`'s cross-thread contract (`crates/rune/src/render/warmup.rs`):
+/// required on non-Apple native targets (Linux, Windows, Android) and relaxed on Apple (where
+/// `CVMetalTextureCache` is `!Send`) and `wasm32` (where WebGPU handles are single-threaded).
+#[cfg(not(any(target_vendor = "apple", target_arch = "wasm32")))]
+#[doc(hidden)]
+pub trait MaybeSend: Send {}
+
+#[cfg(not(any(target_vendor = "apple", target_arch = "wasm32")))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+
+#[cfg(any(target_vendor = "apple", target_arch = "wasm32"))]
+#[doc(hidden)]
+pub trait MaybeSend {}
+
+#[cfg(any(target_vendor = "apple", target_arch = "wasm32"))]
+impl<T: ?Sized> MaybeSend for T {}
+
+/// Per-device native-surface importer (`Send` on non-Apple native targets; `!Send` allowed on Apple
+/// for `CVMetalTextureCache` and on `wasm32`; excluded from [`crate::WarmRenderer`]).
+pub trait SurfaceImporterBackend: MaybeSend {
     fn import_erased(
         &mut self,
         queue: &rune_gpu::Queue,
@@ -111,9 +128,9 @@ pub trait SurfaceImporterBackend {
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
 }
 
-/// Full native-surface pass renderer and importer (`!Send` allowed; excluded from
-/// [`crate::WarmRenderer`]).
-pub trait SurfaceRendererBackend {
+/// Full native-surface pass renderer and importer (`Send` on non-Apple native targets; `!Send`
+/// allowed on Apple and `wasm32`; excluded from [`crate::WarmRenderer`]).
+pub trait SurfaceRendererBackend: MaybeSend {
     fn adopt_importer(&mut self, importer: Box<dyn Any>);
 
     fn set_srgb_blend(&mut self, enabled: bool);

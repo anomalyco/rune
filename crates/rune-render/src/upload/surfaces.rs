@@ -199,7 +199,21 @@ impl Renderer {
     /// so the next frame draws it). Until then `prepare_surfaces` draws no surface: a clip that's
     /// opening has no picture yet anyway. Without this call, `prepare_surfaces` compiles in place.
     #[cfg(feature = "media")]
-    pub fn build_surfaces<S: rune_image::place::SurfaceRevision>(
+    #[inline]
+    pub fn build_surfaces(
+        &mut self,
+        device: &rune_gpu::Device,
+        draws: &[crate::PaintSurfaceDraw],
+        done: impl FnOnce() + Send + 'static,
+    ) {
+        self.build_surfaces_generic(device, draws, done);
+    }
+
+    /// Generic counterpart to [`Self::build_surfaces`] for callers supplying custom
+    /// `SurfaceDraw<S>` handles.
+    #[cfg(feature = "media")]
+    #[doc(hidden)]
+    pub fn build_surfaces_generic<S: rune_image::place::SurfaceRevision>(
         &mut self,
         device: &rune_gpu::Device,
         draws: &[rune_image::place::SurfaceDraw<S>],
@@ -293,7 +307,22 @@ impl Renderer {
     }
 
     #[cfg(feature = "media")]
-    pub fn prepare_surfaces<S: rune_image::place::SurfaceRevision>(
+    #[inline]
+    pub fn prepare_surfaces(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        draws: &[crate::PaintSurfaceDraw],
+        viewport: (u32, u32),
+    ) {
+        self.prepare_surfaces_generic(device, queue, draws, viewport);
+    }
+
+    /// Generic counterpart to [`Self::prepare_surfaces`] for callers supplying custom
+    /// `SurfaceDraw<S>` handles (such as [`crate::ScaledPaint`]).
+    #[cfg(feature = "media")]
+    #[doc(hidden)]
+    pub fn prepare_surfaces_generic<S: rune_image::place::SurfaceRevision>(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
@@ -351,7 +380,7 @@ impl Renderer {
             if self.layers.additive.is_some() {
                 s.add_plus_lighter(device, layer_fmt);
             }
-            s.prepare(device, queue, draws, viewport);
+            s.prepare(device, queue, &draws, viewport);
             if !s.changed_before_instances().is_empty() {
                 self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
                 if let Some(blur) = &mut self.backdrop_blur {

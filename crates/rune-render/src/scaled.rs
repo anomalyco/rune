@@ -299,7 +299,7 @@ impl Renderer {
         self.upload_images(device, queue, images);
         #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
-            self.prepare_surfaces(device, queue, &scaled.surfaces, scaled.size);
+            self.prepare_surfaces_generic(device, queue, &scaled.surfaces, scaled.size);
         }
         self.set_fade_stops(scaled.fade_stops);
         self.set_element_shaders(&scaled.element_shaders);
@@ -494,7 +494,7 @@ impl Renderer {
         self.upload_images(device, queue, images);
         #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
-            self.prepare_surfaces(device, queue, &scaled.surfaces, scaled.size);
+            self.prepare_surfaces_generic(device, queue, &scaled.surfaces, scaled.size);
         }
         let byte_source = scaled.srgb_blend
             && matches!(
