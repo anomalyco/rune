@@ -521,6 +521,7 @@ pub(super) fn run_shuttered_frame(
                 tree["settle"] = outcome.to_json();
             }
             crate::tooling::apply_rune_tree_hook(&mut tree);
+            crate::tooling::sanitize_non_finite(&mut tree);
             if has_extra {
                 // Several files share one rendered text.
                 let text = rune_json::to_string_pretty(&tree).unwrap();

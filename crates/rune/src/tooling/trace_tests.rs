@@ -125,7 +125,7 @@ fn trace_records_refresh_rate_changes_for_present_summary() {
     let text = std::fs::read_to_string(&tmp.0).unwrap();
     let frames: Vec<Value> = text.lines().skip(1).map(|l| rune_json::parse_owned(l).unwrap()).collect();
     assert!(frames[0].get("hz").is_none(), "unchanged rate is omitted: {}", frames[0]);
-    assert_eq!(frames[1]["hz"], 120.0, "rate change is recorded on the frame where it settled");
+    assert_eq!(frames[1]["hz"].as_f64(), Some(120.0), "rate change is recorded on the frame where it settled");
     assert!(frames[2].get("hz").is_none(), "sub-0.01 Hz jitter does not repeat hz: {}", frames[2]);
     assert!(frames[3].get("hz").is_none(), "steady rate is omitted: {}", frames[3]);
     let summary = crate::frame::present_time::Summary::of_trace(&text).unwrap();

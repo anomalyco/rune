@@ -117,6 +117,27 @@ pub(crate) fn apply_rune_tree_hook(tree: &mut Value) {
     if let Some(hook) = hook { hook(tree); }
 }
 
+/// Replaces non-finite `Value::Float` entries with `Value::Null` iteratively so
+/// `rune_json::to_string_pretty` / `rune_json::to_vec_pretty` cannot fail on `NaN` or infinity
+/// (for example values injected by a `set_tree_hook` callback), matching `serde_json`'s encoding.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[allow(dead_code)]
+pub(crate) fn sanitize_non_finite(root: &mut Value) {
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Float(f) => {
+                if !f.is_finite() {
+                    *value = Value::Null;
+                }
+            }
+            Value::Array(items) => stack.extend(items.iter_mut()),
+            Value::Object(entries) => stack.extend(entries.iter_mut().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+}
+
 /// Transitional wrapper for `tooling/headless/windows/spec.rs` until DEP-18 PR-final.
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[allow(dead_code)]

@@ -599,6 +599,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                     tree["settle"] = outcome.to_json();
                 }
                 crate::tooling::apply_rune_tree_hook(&mut tree);
+                crate::tooling::sanitize_non_finite(&mut tree);
                 let text = rune_json::to_string_pretty(&tree).unwrap();
                 if at_snap && let Err(err) = crate::tooling::try_write_tree_file(base, &text) {
                     s.record_error(err);

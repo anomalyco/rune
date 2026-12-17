@@ -288,8 +288,14 @@ fn control_input_core(core: &mut RuntimeCore, app: &mut dyn AppDriver, command: 
         }
     }
     if let Some(scroll) = command.get("scroll") {
+        let as_f32 = |v: &Value| match v {
+            Value::Int(i) => Some(*i as f32),
+            Value::Uint(u) => Some(*u as f32),
+            Value::Float(f) if f.is_finite() => Some(*f as f32),
+            _ => None,
+        };
         let parsed = scroll.as_array().and_then(|arr| match arr {
-            [x, y, dy] => Some([x.as_f64()? as f32, y.as_f64()? as f32, dy.as_f64()? as f32]),
+            [x, y, dy] => Some([as_f32(x)?, as_f32(y)?, as_f32(dy)?]),
             _ => None,
         });
         match parsed {
@@ -407,6 +413,7 @@ fn headless_core(
             let motion: Vec<Value> = core.hot_motion().into_iter().map(|(k, a, b)| json!([k, a, b])).collect();
             tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": &state_addr, "request": &command["id"], "pixels_ns": pixels_ns, "scrolls": scrolls, "motion": motion});
             crate::tooling::apply_rune_tree_hook(&mut tree);
+            crate::tooling::sanitize_non_finite(&mut tree);
             match publish_snapshot(png, &pixels, &tree, (w, h)) {
                 Ok(()) => {
                     use std::io::Write as _;

@@ -40,7 +40,7 @@ pub(crate) fn try_parse_rune_script_bounded(
     max_events: Option<usize>,
     allow_file_io: bool,
 ) -> Result<Vec<Ev>, String> {
-    let Value::Array(items) = list else {
+    let Some(items) = list.into_array() else {
         return Err("script must be an array of events or {\"events\": [...]}".into());
     };
     if let Some(limit) = max_events

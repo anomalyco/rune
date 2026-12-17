@@ -411,6 +411,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                     json!({ "key": f.key, "frame": f.frame, "visible": f.visible, "focused": f.focused })
                 }).collect::<Vec<_>>().into();
                 crate::tooling::apply_rune_tree_hook(&mut tree);
+                crate::tooling::sanitize_non_finite(&mut tree);
                 let text = rune_json::to_string_pretty(&tree).unwrap();
                 if at_snap {
                     crate::tooling::try_write_tree_file(base, &text).map_err(StartError::Headless)?;
