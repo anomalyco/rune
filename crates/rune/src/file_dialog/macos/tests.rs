@@ -432,6 +432,7 @@ mod appkit {
         assert!(get_bool!(panel, canChooseFiles));
         assert!(get_bool!(panel, canChooseDirectories));
         assert!(get_bool!(panel, allowsMultipleSelection));
+        assert!(!get_bool!(panel, isAccessoryViewDisclosed));
         assert_eq!(get_str!(panel, title), "Attach");
         assert_eq!(get_str!(panel, nameFieldStringValue), "notes.md");
         assert_eq!(get_str!(panel, prompt), "Select");
@@ -579,7 +580,19 @@ mod appkit {
         let open_cb_panel = unsafe { NSOpenPanel::open_panel() };
         let open_cbs = configure_panel(&open_cb_panel, &open_cb_cfg);
         assert!(panel_has_accessory_view(&open_cb_panel));
+        assert!(get_bool!(open_cb_panel, isAccessoryViewDisclosed));
         assert_eq!(super::super::live::collect_checked_ids(&open_cbs), vec!["readonly".to_owned()]);
+
+        let folder_cb_opts =
+            FileDialogOptions::new().checkbox("subfolders", "Include subfolders", false);
+        let folder_cb_cfg =
+            OpenPanelConfig::from_options(FileDialogKind::Folder, false, &folder_cb_opts);
+        // SAFETY: running on the macOS main thread.
+        let folder_cb_panel = unsafe { NSOpenPanel::open_panel() };
+        let folder_cbs = configure_panel(&folder_cb_panel, &folder_cb_cfg);
+        assert!(panel_has_accessory_view(&folder_cb_panel));
+        assert!(get_bool!(folder_cb_panel, isAccessoryViewDisclosed));
+        assert!(super::super::live::collect_checked_ids(&folder_cbs).is_empty());
     }
 
     #[test]
