@@ -1,0 +1,1 @@
+- Fixed `cpu_boot` scroll and tile-damage over-invalidation along flush clip and rect boundaries by skipping zero-coverage clip guard-band primitives in `damage::tile` and zero-coverage clip or axis-aligned rect guard-band primitives in `scroll::tile_moved`.

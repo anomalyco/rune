@@ -12,8 +12,9 @@ use super::Scene;
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, interior};
 use super::image_stamps::{CropKey, ImageStamps};
 use super::raster::Exec;
-use super::shade::Clip;
-use crate::render::{INSTANCE_WORDS, Kind};
+use super::shade::{Clip, is_slanted};
+use crate::render::instance::shader_consts;
+use crate::render::{INSTANCE_WORDS, Instance, Kind};
 
 /// Minimum instance count before per-instance damage hashing splits across pool workers.
 const PARALLEL_HASH_MIN: usize = 2048;
@@ -314,6 +315,82 @@ fn gallop_flat(flats: &[(u32, Flat)], mut cur: usize, target: u32) -> usize {
     }
 }
 
+/// Whether `i` is a non-scope primitive whose clip evaluates to `0.0` at every pixel centre in `r`
+/// (e.g. a scrolling item reaching `r` only through `Instance::pixel_bounds`'s 1 px clip guard band).
+#[inline]
+fn clipped_out(i: &Instance, r: [u32; 4]) -> bool {
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return true;
+    }
+    let c = i.clip;
+    let (x0, y0) = (r[0] as f32 + 0.5, r[1] as f32 + 0.5);
+    let (x1, y1) = ((r[2] - 1) as f32 + 0.5, (r[3] - 1) as f32 + 0.5);
+    let outside = !(c[2] > c[0] && c[3] > c[1])
+        || x1 - c[0] <= -0.5
+        || y1 - c[1] <= -0.5
+        || c[2] - x0 <= -0.5
+        || c[3] - y0 <= -0.5;
+    outside
+        && matches!(
+            i.kind(),
+            Some(
+                Kind::Rect | Kind::Shadow | Kind::Glyph | Kind::Inset | Kind::Gradient
+                | Kind::Segment | Kind::Triangle | Kind::Image | Kind::Dashed | Kind::Radial
+            )
+        )
+        && i.fill.iter().all(|v| v.is_finite())
+}
+
+/// Whether `i` is a non-rounded, axis-aligned `Kind::Rect` whose coverage evaluates to `0.0` at
+/// every pixel centre in `r` (e.g. a flush sibling reaching `r` only via `GROW_RECT_PAD`).
+#[inline]
+fn rect_outside(i: &Instance, r: [u32; 4]) -> bool {
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return true;
+    }
+    if i.kind() != Some(Kind::Rect)
+        || i.radii != [0.0; 4]
+        || is_slanted(i)
+        || !(i.rect[2] >= 0.0 && i.rect[3] >= 0.0)
+        || !i.rect.iter().all(|v| v.is_finite())
+        || !i.params.iter().all(|v| v.is_finite())
+        || !i.fill.iter().all(|v| v.is_finite())
+        || (i.params[0] > 0.0
+            && (!i.border.iter().all(|v| v.is_finite()) || !i.uv.iter().all(|v| v.is_finite())))
+    {
+        return false;
+    }
+    let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
+    let center = [i.rect[0] + half[0], i.rect[1] + half[1]];
+    if !(center[0].is_finite() && center[1].is_finite()) {
+        return false;
+    }
+    let (x0, y0) = (r[0] as f32 + 0.5, r[1] as f32 + 0.5);
+    let (x1, y1) = ((r[2] - 1) as f32 + 0.5, (r[3] - 1) as f32 + 0.5);
+    let qx = (center[0].clamp(x0, x1) - center[0]).abs() - half[0];
+    let qy = (center[1].clamp(y0, y1) - center[1]).abs() - half[1];
+    let d = qx.max(qy);
+    let span = i.params[2].max(shader_consts::SOFT_MIN) * 2.0;
+    d.is_finite() && span.is_finite() && 0.5 - d / span <= 0.0
+}
+
+/// Whether `i` is a non-scope primitive guaranteed to contribute zero coverage to every pixel in `r`.
+#[inline]
+pub(super) fn invisible_in(i: &Instance, r: [u32; 4]) -> bool {
+    clipped_out(i, r) || rect_outside(i, r)
+}
+
+#[inline]
+fn mix_tail(scene: &Scene<'_>, each: &[u64], ri: [u32; 4], mut hash: u64, entries: &[u32]) -> u64 {
+    for &n in entries {
+        let idx = n as usize;
+        if !clipped_out(&scene.instances[idx], ri) {
+            hash = mix(hash, each[idx]);
+        }
+    }
+    hash
+}
+
 /// Tile `t`'s hash: how it starts, then each instance it draws, by its colour where it fills the
 /// tile (`flat_slice`, strictly sorted ascending alongside `bins.tile(t)`), else by its inputs.
 fn tile(
@@ -329,33 +406,28 @@ fn tile(
     let Some(&first_n) = entries.first() else {
         return hash;
     };
-    let Some(&(last_flat_idx, _)) = flat_slice.last().filter(|f| first_n <= f.0) else {
-        for &n in entries {
-            hash = mix(hash, each[n as usize]);
-        }
-        return hash;
-    };
     let (w, h) = scene.size;
     let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
-    let r = [(tx * TILE_W) as f32, (ty * TILE_H) as f32, ((tx + 1) * TILE_W).min(w) as f32, ((ty + 1) * TILE_H).min(h) as f32];
+    let ri = [tx * TILE_W, ty * TILE_H, ((tx + 1) * TILE_W).min(w), ((ty + 1) * TILE_H).min(h)];
+    let Some(&(last_flat_idx, _)) = flat_slice.last().filter(|f| first_n <= f.0) else {
+        return mix_tail(scene, each, ri, hash, entries);
+    };
+    let r = ri.map(|v| v as f32);
     let mut f_cur = flat_slice.partition_point(|f| f.0 < first_n);
     for (pos, &n) in entries.iter().enumerate() {
         if n > last_flat_idx {
-            for &rem in &entries[pos..] {
-                hash = mix(hash, each[rem as usize]);
-            }
-            return hash;
+            return mix_tail(scene, each, ri, hash, &entries[pos..]);
+        }
+        let idx = n as usize;
+        if clipped_out(&scene.instances[idx], ri) {
+            continue;
         }
         if flat_slice[f_cur].0 < n {
             f_cur = gallop_flat(flat_slice, f_cur, n);
             if f_cur == flat_slice.len() {
-                for &rem in &entries[pos..] {
-                    hash = mix(hash, each[rem as usize]);
-                }
-                return hash;
+                return mix_tail(scene, each, ri, hash, &entries[pos..]);
             }
         }
-        let idx = n as usize;
         let token = if flat_slice[f_cur].0 == n
             && bounds_cover(bins.bounds[idx], r)
             && (inside(r, flat_slice[f_cur].1.sure)
