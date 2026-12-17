@@ -678,6 +678,9 @@ impl NoopSurface<'_> {
     pub fn unconfigure(&self) {}
 
     #[must_use]
+    pub const fn take_present_uncommitted(&self) -> bool { false }
+
+    #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
         CurrentSurfaceTexture::Validation
     }

@@ -272,6 +272,9 @@ impl<'window> WebGpuSurface<'window> {
         self.configured.set(None);
     }
 
+    #[must_use]
+    pub const fn take_present_uncommitted(&self) -> bool { false }
+
     /// Acquires the current frame's swapchain texture directly without pushing per-frame
     /// browser error scopes, allowing post-configure caller scopes (such as `acquire_texture`)
     /// and the device's `uncapturederror` listener to observe swapchain errors.

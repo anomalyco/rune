@@ -78,6 +78,8 @@ pub(crate) trait WindowBackend: Send + Sync {
     fn id(&self) -> WindowId;
     fn scale_factor(&self) -> f64;
     fn request_redraw(&self);
+    fn pre_present_notify(&self) {}
+    fn cancel_present_notify(&self) {}
     fn reset_dead_keys(&self) {}
     fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError>;
     fn outer_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError>;

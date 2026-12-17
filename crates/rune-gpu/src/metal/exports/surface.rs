@@ -344,6 +344,9 @@ impl Surface<'_> {
             Some(Arc::new(MetalQueue(device.0.shared.clone())));
     }
 
+    #[must_use]
+    pub const fn take_present_uncommitted(&self) -> bool { false }
+
     /// Creates a cloneable `Send + Sync` lease for off-main-thread drawable acquisition and
     /// presentation while this `Surface<'window>` retains ownership of `_target`.
     #[cfg(not(feature = "test-gpu-noop"))]

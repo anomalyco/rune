@@ -38,6 +38,7 @@ use crate::event::WindowEvent;
 use crate::window::ActivationToken;
 
 use super::state::{ActivationTokenData, WaylandState, WindowObjectData};
+use super::window::FrameCallbackData;
 use super::window::configure::{XdgDecorationMode, XdgWindowStates, parse_wm_capabilities};
 use super::{logical_to_physical_rounded, make_window_id};
 
@@ -101,15 +102,31 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
     }
 }
 
-impl Dispatch<WlCallback, ()> for WaylandState {
+impl Dispatch<WlCallback, FrameCallbackData> for WaylandState {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &WlCallback,
-        _event: wl_callback::Event,
-        _data: &(),
+        event: wl_callback::Event,
+        data: &FrameCallbackData,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        let wl_callback::Event::Done { .. } = event else {
+            return;
+        };
+        let matched = state.windows.get(&data.window_id).is_some_and(|win| {
+            win.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .frame_callback_received(data.callback_id)
+        });
+        if matched
+            && state
+                .redraw_flags
+                .get(&data.window_id)
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            state.dispatched_events = true;
+        }
     }
 }
 
@@ -232,6 +249,9 @@ impl Dispatch<XdgSurface, WindowObjectData> for WaylandState {
             let mut st = win.lock().unwrap();
             st.initial_configure_done = true;
             let outcome = st.apply_configure();
+            if outcome.occluded == Some(false) {
+                st.cancel_frame_callback();
+            }
             let phys = logical_to_physical_rounded(st.size, st.scale_factor);
             (outcome, phys)
         };

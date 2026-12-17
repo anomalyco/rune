@@ -266,6 +266,9 @@ impl<'window> Surface<'window> {
         }
     }
 
+    #[must_use]
+    pub const fn take_present_uncommitted(&self) -> bool { false }
+
     pub fn unconfigure(&self) {
         self.raw.unconfigure();
         let bound = self.bound.lock().unwrap_or_else(|e| e.into_inner()).take();
