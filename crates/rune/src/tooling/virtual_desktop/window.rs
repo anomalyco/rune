@@ -21,6 +21,7 @@ use crate::{WindowHandle, WindowSpec};
 
 mod member;
 mod spec;
+pub(crate) use spec::AnyWindowSpecDesktopExt;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
 pub(super) use spec::ErasedDesktopApp;
 

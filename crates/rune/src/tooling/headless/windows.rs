@@ -17,6 +17,7 @@ use crate::WindowHandle;
 #[path = "windows/pool.rs"] mod pool;
 #[path = "windows/quit.rs"] mod quit;
 #[path = "windows/spec.rs"] mod spec;
+pub(crate) use spec::AnyWindowSpecHeadlessExt;
 #[path = "windows/target.rs"] mod target;
 #[cfg(all(test, not(target_arch = "wasm32")))] #[path = "windows/focus_tests.rs"] mod focus_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))] #[path = "windows/quit_tests.rs"] mod quit_tests;

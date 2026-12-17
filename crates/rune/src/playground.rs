@@ -172,6 +172,7 @@ impl<S: 'static> Playground<S> {
             shortcut.parse().ok(),
             attach::<S>,
             attach_headless::<S>,
+            manifest::<S>,
         )
     }
 

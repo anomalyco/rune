@@ -2,9 +2,8 @@
 //! [`crate::window::tooling_hooks::ErasedHeadlessSpec`]) into
 //! [`HostedWindow`](super::HostedWindow) and standalone headless execution.
 //!
-//! The `impl crate::AnyWindowSpec` methods here are temporary inherent forwarders so out-of-fence
-//! `tooling.rs` and `tooling/headless.rs` keep their existing call sites unchanged until
-//! `rune-devtools` extraction migrates those calls to a local helper/extension trait.
+//! Exposes [`AnyWindowSpecHeadlessExt`] so callers lower `crate::AnyWindowSpec` without an
+//! inherent `impl` outside its defining crate.
 
 #[cfg(any(
     feature = "tooling",
@@ -707,9 +706,8 @@ mod active {
         })
     }
 
-    impl crate::AnyWindowSpec {
-        /// Render this window headless; `scale` converts a physical size option to points.
-        pub(crate) fn headless(self, args: Args, scale: f32) -> Result<(), StartError> {
+    impl super::AnyWindowSpecHeadlessExt for crate::AnyWindowSpec {
+        fn headless(self, args: Args, scale: f32) -> Result<(), StartError> {
             match self.into_headless_spec() {
                 ErasedHeadlessSpec::Window(source) => run_erased_window(source, args, scale),
                 ErasedHeadlessSpec::Shared(source) => {
@@ -720,9 +718,7 @@ mod active {
             }
         }
 
-        /// Build this window as a hosted window inside a non-`--desktop` headless run.
-        #[allow(clippy::too_many_arguments)]
-        pub(crate) fn into_headless(
+        fn into_headless(
             self,
             args: &Args,
             selected: bool,
@@ -753,12 +749,25 @@ mod active {
     }
 }
 
-#[cfg(not(any(
-    feature = "tooling",
-    feature = "hot",
-    all(debug_assertions, feature = "devtools"),
-    test,
-)))]
+/// Lowers [`crate::AnyWindowSpec`] into standalone or pooled headless runs.
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
+pub(crate) trait AnyWindowSpecHeadlessExt {
+    /// Render this window headless; `scale` converts a physical size option to points.
+    fn headless(self, args: crate::app::Args, scale: f32) -> Result<(), crate::app::StartError>;
+    /// Build this window as a hosted window inside a non-`--desktop` headless run.
+    #[allow(clippy::too_many_arguments)]
+    fn into_headless(
+        self,
+        args: &crate::app::Args,
+        selected: bool,
+        apply_scene: bool,
+        scale: f32,
+        dark: bool,
+        wake: crate::tooling::HeadlessWake,
+    ) -> Result<super::HostedWindow, crate::app::StartError>;
+}
+
+#[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)))]
 #[allow(dead_code)]
 #[cold]
 #[inline(never)]
@@ -766,23 +775,12 @@ fn without_tooling_error() -> crate::app::StartError {
     crate::app::StartError::Window(crate::app::WITHOUT_TOOLING.into())
 }
 
-#[cfg(not(any(
-    feature = "tooling",
-    feature = "hot",
-    all(debug_assertions, feature = "devtools"),
-    test,
-)))]
-#[allow(dead_code)]
-impl crate::AnyWindowSpec {
-    pub(crate) fn headless(
-        self,
-        _: crate::app::Args,
-        _: f32,
-    ) -> Result<(), crate::app::StartError> {
+#[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)))]
+impl AnyWindowSpecHeadlessExt for crate::AnyWindowSpec {
+    fn headless(self, _: crate::app::Args, _: f32) -> Result<(), crate::app::StartError> {
         Err(without_tooling_error())
     }
-
-    pub(crate) fn into_headless(
+    fn into_headless(
         self,
         _: &crate::app::Args,
         _: bool,

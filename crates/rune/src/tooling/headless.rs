@@ -97,7 +97,7 @@ pub(crate) use timeline::Timeline;
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(unused_imports))]
 pub(crate) use overlay::headless_overlay_standalone;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-pub(crate) use windows::{HostedWindow, OpenedGuard};
+pub(crate) use windows::{AnyWindowSpecHeadlessExt, HostedWindow, OpenedGuard};
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 use windows::{WindowPool, await_key_in_pool, fire_in_pool};
 #[cfg(any(feature = "tooling", feature = "devtools", test))]

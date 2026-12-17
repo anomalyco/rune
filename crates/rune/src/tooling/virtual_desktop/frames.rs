@@ -10,7 +10,7 @@ use crate::render::{Gpu, OFFSCREEN_FORMAT_LINEAR, Renderer};
 use crate::tooling::{Args, Ev, Kind, Pos, Shot, StartError, Timeline, Trace};
 
 use super::composite::{Composite, DOWN, KEY_SHADOW, SHADOW, Slot, Target, Uniform, pixels};
-use super::{Desk, Files, Focus, Member, Pointer};
+use super::{AnyWindowSpecDesktopExt as _, Desk, Files, Focus, Member, Pointer};
 
 /// Renders `windows` composited over the `--desktop` backdrop. `selected` is the window
 /// `--scene`, `--tree` and `--trace` describe, or `None` while waiting for `--window KEY` to
