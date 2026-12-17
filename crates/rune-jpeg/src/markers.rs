@@ -199,6 +199,11 @@ pub(crate) fn parse_until_scan(
                 if payload.len() != 2 {
                     return Err(JpegError::InvalidMarker);
                 }
+                let frame = state.frame.ok_or(JpegError::InvalidMarker)?;
+                let lines = u32::from(u16::from_be_bytes([payload[0], payload[1]]));
+                if lines == 0 || lines != frame.height {
+                    return Err(JpegError::InvalidDimensions);
+                }
             }
             0xE3..=0xED | MARKER_APP15 | MARKER_COM | 0xCC | 0xDF => {}
             MARKER_SOS => {

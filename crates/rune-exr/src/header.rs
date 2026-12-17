@@ -475,9 +475,40 @@ fn parse_part(
     Err(ExrError::InvalidHeader)
 }
 
+/// Returns `true` when `compression` is supported by the pixel decoders (matching `decode.rs`,
+/// `tiled.rs`, and `compress.rs`).
+const fn is_decodable_compression(compression: Compression) -> bool {
+    matches!(
+        compression,
+        Compression::None | Compression::Rle | Compression::Zips | Compression::Zip | Compression::Piz
+    )
+}
+
+/// Priority rank for selecting the default part of a multipart OpenEXR file (higher wins; ties keep
+/// the earliest part, falling back to part 0 when every part ranks `0`):
+/// - `4`: decodable compression with full `R`, `G`, and `B`
+/// - `3`: decodable compression with at least one of `R`, `G`, `B`, or `Y`
+/// - `2`: non-decodable compression with full `R`, `G`, and `B`
+/// - `1`: non-decodable compression with at least one of `R`, `G`, `B`, or `Y`
+/// - `0`: no color or luminance channels
+fn multipart_rank(info: &ExrInfo) -> u8 {
+    let decodable = is_decodable_compression(info.compression);
+    let has_rgb = info.has_rgb();
+    let has_color_or_y = has_rgb
+        || info.channels.iter().any(|c| matches!(c.name.as_str(), "R" | "G" | "B" | "Y"));
+    match (decodable, has_rgb, has_color_or_y) {
+        (true, true, _) => 4,
+        (true, false, true) => 3,
+        (false, true, _) => 2,
+        (false, false, true) => 1,
+        (_, false, false) => 0,
+    }
+}
+
 /// Parses and validates an OpenEXR v2 header under `limits`, supporting single-part scanline,
-/// single-part `ONE_LEVEL` tiled, and multipart flat files (selecting the first part containing
-/// `R`, `G`, and `B` channels, or part 0 when none has RGB).
+/// single-part `ONE_LEVEL` tiled, and multipart flat files (selecting the highest-ranked part by
+/// decodable compression and color channels, breaking ties by earliest part and falling back to
+/// part 0).
 pub(crate) fn parse_header(bytes: &[u8], limits: ExrLimits) -> Result<ParsedHeader, ExrError> {
     if bytes.len() < EXR_MAGIC.len() {
         return Err(ExrError::UnexpectedEof);
@@ -535,8 +566,7 @@ pub(crate) fn parse_header(bytes: &[u8], limits: ExrLimits) -> Result<ParsedHead
         });
     }
 
-    let mut first: Option<(usize, usize, ParsedPart)> = None;
-    let mut selected: Option<(usize, usize, ParsedPart)> = None;
+    let mut best: Option<(u8, usize, usize, ParsedPart)> = None;
     let mut total_chunks = 0usize;
 
     for part_idx in 0..=MAX_PARTS {
@@ -546,8 +576,7 @@ pub(crate) fn parse_header(bytes: &[u8], limits: ExrLimits) -> Result<ParsedHead
         let &marker = bytes.get(pos).ok_or(ExrError::UnexpectedEof)?;
         if marker == 0 {
             pos += 1;
-            let (idx, chunks_before, chosen) =
-                selected.or(first).ok_or(ExrError::InvalidHeader)?;
+            let (_, idx, chunks_before, chosen) = best.ok_or(ExrError::InvalidHeader)?;
             let part_index = i32::try_from(idx).map_err(|_| ExrError::InvalidHeader)?;
             return Ok(ParsedHeader {
                 info: chosen.info,
@@ -576,11 +605,9 @@ pub(crate) fn parse_header(bytes: &[u8], limits: ExrLimits) -> Result<ParsedHead
         let chunks_before = total_chunks;
         total_chunks =
             total_chunks.checked_add(part.chunk_count).ok_or(ExrError::InvalidDimensions)?;
-        if selected.is_none() && part.info.has_rgb() {
-            selected = Some((part_idx, chunks_before, part));
-            first = None;
-        } else if selected.is_none() && first.is_none() {
-            first = Some((part_idx, chunks_before, part));
+        let rank = multipart_rank(&part.info);
+        if best.as_ref().is_none_or(|b| rank > b.0) {
+            best = Some((rank, part_idx, chunks_before, part));
         }
     }
 
