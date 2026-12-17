@@ -236,7 +236,7 @@ impl VirtualList {
     /// pinned overscan fill.
     #[doc(hidden)] pub fn select_with(&mut self, offset: f64, pinned: bool, budget: SelectBudget<'_>, committing: bool) {
         let max = self.camera_max_offset();
-        let offset = if pinned { max } else if self.passed { offset } else { offset.min(max) };
+        let offset = if pinned { max } else if self.nested && self.passed { offset } else { offset.min(max) };
         let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
         let (mut full_start, full_end) = self.overscan(offset);
         if pinned {

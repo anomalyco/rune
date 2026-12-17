@@ -272,3 +272,204 @@ fn always_bounce_bitmask_builders_equality_and_size_lock() {
     assert!(std::mem::size_of::<crate::el::ElCold>() <= 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
+fn sync_test_thumb(thumb: &crate::Live<[f32; 4]>, pos: crate::ScrollPos, track_len: f32) {
+    let h = if pos.max[1] > 0.5 && pos.viewport[1] > 0.0 {
+        (track_len * pos.viewport[1] / (pos.viewport[1] + pos.max[1])).clamp(16.0, track_len)
+    } else {
+        0.0
+    };
+    let top = if pos.max[1] > 0.0 {
+        (track_len - h) * (pos.offset[1] / pos.max[1]).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let _ = thumb.snap([0.0, top, 6.0, h]);
+}
+
+#[test]
+fn non_sole_virtual_list_collapse_stays_mounted_with_taller_thumb_on_frame_zero() {
+    use crate::{Cx, El, Env, Live, Runtime, ScrollPos, el};
+
+    struct State {
+        rows: usize,
+        version: u32,
+        thumb: Live<[f32; 4]>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let thumb = s.thumb.clone();
+        let list = col()
+            .key("rows")
+            .w_full()
+            .virtual_overscan(0.0, 0.0)
+            .virtual_rows_version(s.version)
+            .virtual_rows(
+                s.rows,
+                20.0,
+                |_: &State, i| format!("r{i}").into(),
+                |_: &State, _| el().w_full().h(20.0),
+            );
+        let vp = col()
+            .key("scroll")
+            .size(240.0, 200.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .on_scroll_offset(move |pos: ScrollPos| sync_test_thumb(&thumb, pos, 200.0))
+            .child(
+                col()
+                    .key("wrap")
+                    .w_full()
+                    .child(el().key("hdr").w_full().h(24.0).sticky_top(0.0))
+                    .child(list),
+            );
+        col()
+            .size(240.0, 200.0)
+            .child(vp)
+            .child(el().key("thumb").absolute(0.0, 0.0).live_rect(&s.thumb))
+    }
+
+    for keep_sticky in [false, true] {
+        let mut rt = Runtime::new(
+            State { rows: 200, version: 1, thumb: Live::new([0.0; 4]) },
+            view,
+            (240.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        for _ in 0..16 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        {
+            let v = rt.core().commit.virtuals().iter().find(|(p, _)| p.ends_with("/rows")).expect("rows").1;
+            assert!(!v.sole_scroll_child, "keep_sticky={keep_sticky}: wrapped list must be non-sole");
+            assert_eq!(v.tail, 0.0, "keep_sticky={keep_sticky}: no trailing sibling below list");
+            assert!(!v.range.is_empty());
+        }
+        assert_eq!(rt.scroll_at_bottom("scroll"), Some(true));
+        let thumb_before = rt.state.thumb.get()[3];
+        assert!(thumb_before > 0.0, "keep_sticky={keep_sticky}: initial thumb must be visible");
+
+        rt.update(|s, tx| {
+            s.rows = 25;
+            s.version += 1;
+            tx.instant();
+            if keep_sticky {
+                tx.keep_on_screen("hdr");
+            }
+        });
+        let animating = rt.frame(1.0 / 60.0);
+        {
+            let v = rt.core().commit.virtuals().iter().find(|(p, _)| p.ends_with("/rows")).expect("rows").1;
+            assert!(!v.passed(), "keep_sticky={keep_sticky}: tail==0 collapse must not set passed");
+            assert!(!v.range.is_empty(), "keep_sticky={keep_sticky}: range must stay non-empty on frame 0");
+        }
+        assert!(!rt.core().virtual_viewport_uncovered(), "keep_sticky={keep_sticky}: viewport must be covered");
+        let (_, y) = rt.scroll_offset_f64("scroll").expect("offset");
+        let (_, max_y) = rt.scroll_max_f64("scroll").expect("max");
+        assert!((max_y - 324.0).abs() < 0.5, "keep_sticky={keep_sticky}: expected max_y 324, got {max_y}");
+        assert!(y <= max_y + 0.5, "keep_sticky={keep_sticky}: offset {y} exceeded max {max_y}");
+        if !keep_sticky {
+            assert!((y - max_y).abs() < 0.5, "pinned collapse must land at {max_y}, got {y}");
+        }
+        let thumb_after = rt.state.thumb.get()[3];
+        assert!(
+            thumb_after > thumb_before,
+            "keep_sticky={keep_sticky}: collapsed thumb must grow taller ({thumb_after} vs {thumb_before})"
+        );
+        assert!(!animating, "keep_sticky={keep_sticky}: instant collapse must not request extra frame");
+        assert_eq!(rt.next_wake(), None, "keep_sticky={keep_sticky}: no extra wake deadline");
+    }
+}
+
+#[test]
+fn on_scroll_offset_view_reads_shrink_recommits_same_frame_without_looping() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use crate::{Cx, El, Env, Live, Runtime, ScrollPos, Tracked, el};
+
+    struct State {
+        count: usize,
+        scroll_y: Rc<RefCell<Tracked<f32>>>,
+        thumb: Live<[f32; 4]>,
+        views: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        const ROW_H: f32 = 40.0;
+        const VP_H: f32 = 700.0;
+        s.views.set(s.views.get() + 1);
+        let y = **s.scroll_y.borrow();
+        let start = ((y / ROW_H).floor() as isize).max(0) as usize;
+        let end = (((y + VP_H) / ROW_H).ceil() as isize).max(start as isize) as usize;
+        let (start, end) = (start.min(s.count), end.min(s.count));
+        let custom = col()
+            .key("custom")
+            .w_full()
+            .h(s.count as f32 * ROW_H)
+            .pt(start as f32 * ROW_H)
+            .children((start..end).map(|i| el().key(format!("item-{i}")).w_full().h(ROW_H)));
+        let sy = Rc::clone(&s.scroll_y);
+        let thumb = s.thumb.clone();
+        let vp = col()
+            .key("scroll")
+            .size(240.0, VP_H)
+            .scroll(ScrollSpec::default())
+            .on_scroll_offset(move |pos: ScrollPos| {
+                Tracked::set(&mut *sy.borrow_mut(), pos.offset[1]);
+                sync_test_thumb(&thumb, pos, VP_H);
+            })
+            .child(custom);
+        col()
+            .size(240.0, VP_H)
+            .child(vp)
+            .child(el().key("thumb").absolute(0.0, 0.0).live_rect(&s.thumb))
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            count: 100,
+            scroll_y: Rc::new(RefCell::new(Tracked::new(0.0))),
+            thumb: Live::new([0.0; 4]),
+            views: Rc::new(Cell::new(0)),
+        },
+        view,
+        (240.0, 700.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().enable_view_reads();
+    rt.frame(0.0);
+
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 3300.0));
+    rt.frame(1.0 / 60.0);
+    assert!((rt.scroll_offset_f64("scroll").expect("offset").1 - 3300.0).abs() < 0.5);
+    assert!(rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-99")));
+    let thumb_before = rt.state.thumb.get()[3];
+    assert!(thumb_before > 0.0);
+
+    rt.update(|s, tx| {
+        s.count = 30;
+        tx.instant();
+    });
+    let views_before = rt.state.views.get();
+    let animating = rt.frame(1.0 / 60.0);
+    assert!((rt.scroll_offset_f64("scroll").expect("offset").1 - 500.0).abs() < 0.5);
+    assert!((rt.scroll_max_f64("scroll").expect("max").1 - 500.0).abs() < 0.5);
+    assert!((**rt.state.scroll_y.borrow() - 500.0).abs() < 0.5);
+    assert!(
+        rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-29")),
+        "collapsed bottom item must render on the collapse frame itself"
+    );
+    assert!(
+        rt.state.views.get() >= views_before + 2,
+        "expected initial commit plus synchronous scroll-tell recommit"
+    );
+    let thumb_after = rt.state.thumb.get()[3];
+    assert!(thumb_after > thumb_before, "thumb must grow taller ({thumb_after} vs {thumb_before})");
+    assert!(!animating, "must stop cleanly without looping");
+    assert_eq!(rt.next_wake(), None);
+
+    let views_after = rt.state.views.get();
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(rt.state.views.get(), views_after, "no extra rebuilds after settling");
+}

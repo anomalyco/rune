@@ -480,7 +480,7 @@ fn stack_unsettled_outside_row(
     if proj.unsettled {
         let eff_top = (v.top + proj.dy).max(0.0);
         let list_offset = (raw_scroll - eff_top).max(0.0);
-        v.set_passed((v.nested || !v.sole_scroll_child) && list_offset >= v.extent());
+        v.set_passed(v.passes_at(list_offset, false));
         (list_offset, false)
     } else {
         v.locate(raw_scroll, held)
@@ -753,7 +753,7 @@ fn stack_logical_top(
     let v = virtuals.get_mut(list_path).expect("virtual list");
     if let Some(eff_top) = eff_top {
         let lo = (raw_scroll - eff_top).max(0.0);
-        v.set_passed((v.nested || !v.sole_scroll_child) && lo >= v.extent());
+        v.set_passed(v.passes_at(lo, false));
         (lo, false)
     } else {
         v.locate(raw_scroll, held)

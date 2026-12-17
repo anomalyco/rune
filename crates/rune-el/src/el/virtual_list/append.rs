@@ -299,12 +299,21 @@ impl VirtualList {
         (offset.max(0.0), false)
     }
 
+    /// Whether a list at `(list_offset, list_pinned)` lies wholly above the viewport's start and
+    /// can genuinely be scrolled past. Non-nested lists with `tail <= 0.0` (or sole scroll
+    /// children) have no trailing content below them, so `list_offset >= self.extent()` is stale
+    /// pre-clamp scroll offset rather than a passed list.
+    #[inline]
+    #[doc(hidden)] pub fn passes_at(&self, list_offset: f64, list_pinned: bool) -> bool {
+        !list_pinned && (self.nested || (!self.sole_scroll_child && self.tail > 0.0)) && list_offset >= self.extent()
+    }
+
     /// [`VirtualList::at`], noting whether a nested or shared-viewport list lies wholly above the
     /// viewport's top and so anchors nothing (`select`, `hold` and the commits that anchor the
     /// reader).
     pub fn locate(&mut self, scroll: f64, pinned: bool) -> (f64, bool) {
         let at = self.at(scroll, pinned);
-        self.passed = !at.1 && (self.nested || !self.sole_scroll_child) && at.0 >= self.extent();
+        self.passed = self.passes_at(at.0, at.1);
         at
     }
 
