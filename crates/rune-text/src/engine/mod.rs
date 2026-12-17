@@ -3,7 +3,7 @@
 //! - **Stage 1 (`Arc<ShapedParagraph>`):** text analysis (UAX #9 bidi, UAX #29 graphemes,
 //!   UAX #14 + Chromium line breaks, OS dictionary word runs), sweep-line span flattening,
 //!   itemization, grapheme font fallback over [`crate::fonts::collection::FontCollection`],
-//!   and `harfrust` / verified-ASCII shaping into immutable, `Send + Sync` flat arrays.
+//!   and `rune-font` / verified-ASCII shaping into immutable, `Send + Sync` flat arrays.
 //! - **Stage 2 (`Rc<BrokenParagraph>`):** width-dependent greedy or `rune-justify` total-fit
 //!   line breaking with a 48-byte `Copy` stack cursor, UAX #9 L2 visual reordering, alignment,
 //!   and fractional vertical line quantization — sharing `Arc<ShapedParagraph>` with zero
@@ -295,8 +295,8 @@ impl FontMetrics {
         }
     }
 
-    /// Extracts scaled metrics from `skrifa::metrics::Metrics` matching HarfBuzz / Parley defaults.
-    pub fn from_skrifa_metrics(metrics: &skrifa::metrics::Metrics, font_size: f32) -> Self {
+    /// Extracts scaled metrics from `rune_font::ScaledMetrics` matching HarfBuzz / Parley defaults.
+    pub fn from_scaled_metrics(metrics: &rune_font::ScaledMetrics, font_size: f32) -> Self {
         let fallback_size = font_size / 18.0;
         let (underline_offset, underline_size) = metrics
             .underline

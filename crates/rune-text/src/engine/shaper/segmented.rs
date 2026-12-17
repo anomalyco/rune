@@ -6,6 +6,10 @@
 use std::ops::Range;
 
 use rune_core::zeroize::{Zeroize, Zeroizing};
+use rune_font::{
+    BufferClusterLevel, Direction, Feature, GlyphBuffer, GlyphInfo, GlyphPosition, Language,
+    ShapeOptions, ShapePlan, Shaper as FontShaper, Tag, UnicodeBuffer,
+};
 
 use super::super::ascii_table::segment::{INLINE_DIRTY_SPANS, MAX_DIRTY_SPANS};
 use super::super::ascii_table::{ASCII_START, AsciiShapeTable, SegmentPlan, reserve_ascii_edit_headroom};
@@ -117,12 +121,12 @@ pub(super) struct SegmentedShapeCtx<'a, 'f> {
     pub(super) text_is_plain_ascii: bool,
     pub(super) byte_range: Range<usize>,
     pub(super) font_size: f32,
-    pub(super) direction: harfrust::Direction,
-    pub(super) hb_script: harfrust::Script,
-    pub(super) language: Option<&'a harfrust::Language>,
-    pub(super) features: &'a [harfrust::Feature],
-    pub(super) harf_shaper: &'a harfrust::Shaper<'f>,
-    pub(super) shaper_plan: &'a harfrust::ShapePlan,
+    pub(super) direction: Direction,
+    pub(super) hb_script: Tag,
+    pub(super) language: Option<&'a Language>,
+    pub(super) features: &'a [Feature],
+    pub(super) harf_shaper: &'a FontShaper<'f>,
+    pub(super) shaper_plan: &'a ShapePlan,
     pub(super) table: &'a AsciiShapeTable,
 }
 
@@ -136,8 +140,8 @@ impl<'a> SegmentedShapeCtx<'a, '_> {
 type RetainedTarget<'a> = (&'a mut Vec<u8>, &'a mut Vec<CachedDirtySpan>, usize, usize);
 
 struct SplicePayload<'a> {
-    infos: &'a [harfrust::GlyphInfo],
-    positions: &'a [harfrust::GlyphPosition],
+    infos: &'a [GlyphInfo],
+    positions: &'a [GlyphPosition],
     bytes: &'a [u8],
     spans: &'a [CachedDirtySpan],
 }
@@ -145,7 +149,7 @@ struct SplicePayload<'a> {
 struct ShapeRunner<'r, 'a, 'f> {
     ctx: &'r SegmentedShapeCtx<'a, 'f>,
     guard: usize,
-    buffer: Option<harfrust::UnicodeBuffer>,
+    buffer: Option<UnicodeBuffer>,
     peak_buffer_chars: &'r mut usize,
     shaper_grew: &'r mut bool,
     harf_calls: usize,
@@ -153,18 +157,18 @@ struct ShapeRunner<'r, 'a, 'f> {
 }
 
 impl ShapeRunner<'_, '_, '_> {
-    fn into_buffer(self) -> harfrust::UnicodeBuffer {
+    fn into_buffer(self) -> UnicodeBuffer {
         self.buffer.unwrap_or_default()
     }
 
-    fn shape_one(&mut self, d_start: usize, d_end: usize) -> Option<(SpanContext, harfrust::GlyphBuffer)> {
+    fn shape_one(&mut self, d_start: usize, d_end: usize) -> Option<(SpanContext, GlyphBuffer)> {
         let run_bytes = self.ctx.run_bytes();
         let span_bytes = &run_bytes[d_start..d_end];
         let ctx = SpanContext::compute(self.ctx, d_start, d_end);
         let mut buffer = self.buffer.take().unwrap_or_default();
         let d_len = span_bytes.len();
         buffer.clear();
-        buffer.set_cluster_level(harfrust::BufferClusterLevel::MonotoneCharacters);
+        buffer.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
         buffer.reserve(d_len);
         if d_len > *self.peak_buffer_chars {
             *self.peak_buffer_chars = d_len;
@@ -178,14 +182,14 @@ impl ShapeRunner<'_, '_, '_> {
         buffer.set_post_context_codepoints(&ctx.post[..usize::from(ctx.post_len)]);
         buffer.set_direction(self.ctx.direction);
         buffer.set_script(self.ctx.hb_script);
-        if let Some(lang) = self.ctx.language {
-            buffer.set_language(lang.clone());
+        if let Some(&lang) = self.ctx.language {
+            buffer.set_language(lang);
         }
         self.harf_calls = self.harf_calls.saturating_add(1);
         self.harf_bytes = self.harf_bytes.saturating_add(d_len);
         let gbuf = self.ctx.harf_shaper.shape(
             buffer,
-            harfrust::ShapeOptions::new()
+            ShapeOptions::new()
                 .plan(Some(self.ctx.shaper_plan))
                 .features(self.ctx.features)
                 .point_size(Some(self.ctx.font_size)),
@@ -208,8 +212,8 @@ impl ShapeRunner<'_, '_, '_> {
     fn shape_spans_into(
         &mut self,
         spans: &[(u32, u32)],
-        dst_infos: &mut Vec<harfrust::GlyphInfo>,
-        dst_positions: &mut Vec<harfrust::GlyphPosition>,
+        dst_infos: &mut Vec<GlyphInfo>,
+        dst_positions: &mut Vec<GlyphPosition>,
         mut dst_span_glyphs: Option<&mut Vec<(u32, u32, u32)>>,
         mut dst_retained: Option<RetainedTarget<'_>>,
     ) -> bool {
@@ -256,16 +260,16 @@ pub(super) enum SegmentedShapeResult {
     Retained,
     Transient {
         span_glyphs: Vec<(u32, u32, u32)>,
-        glyph_infos: Vec<harfrust::GlyphInfo>,
-        glyph_positions: Vec<harfrust::GlyphPosition>,
+        glyph_infos: Vec<GlyphInfo>,
+        glyph_positions: Vec<GlyphPosition>,
     },
     Fallback,
 }
 
 /// Reusable scratch and retained dirty-span cache for segmented plain-ASCII shaping.
 pub(super) struct SegmentedAsciiScratch {
-    glyph_infos: Vec<harfrust::GlyphInfo>,
-    glyph_positions: Vec<harfrust::GlyphPosition>,
+    glyph_infos: Vec<GlyphInfo>,
+    glyph_positions: Vec<GlyphPosition>,
     span_glyphs: Vec<(u32, u32, u32)>,
     retained: Option<RetainedSegmentedRun>,
     cached_spans: Vec<CachedDirtySpan>,
@@ -300,7 +304,7 @@ impl SegmentedAsciiScratch {
         }
     }
 
-    pub(super) fn output(&self) -> (&[(u32, u32, u32)], &[harfrust::GlyphInfo], &[harfrust::GlyphPosition]) {
+    pub(super) fn output(&self) -> (&[(u32, u32, u32)], &[GlyphInfo], &[GlyphPosition]) {
         (&self.span_glyphs, &self.glyph_infos, &self.glyph_positions)
     }
     pub(super) const fn harf_calls(&self) -> usize { self.harf_calls }
@@ -313,8 +317,8 @@ impl SegmentedAsciiScratch {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.glyph_infos.capacity() * std::mem::size_of::<harfrust::GlyphInfo>()
-            + self.glyph_positions.capacity() * std::mem::size_of::<harfrust::GlyphPosition>()
+        self.glyph_infos.capacity() * std::mem::size_of::<GlyphInfo>()
+            + self.glyph_positions.capacity() * std::mem::size_of::<GlyphPosition>()
             + self.span_glyphs.capacity() * std::mem::size_of::<(u32, u32, u32)>()
             + self.cached_spans.capacity() * std::mem::size_of::<CachedDirtySpan>()
             + self.cached_bytes.capacity()
@@ -445,13 +449,13 @@ impl SegmentedAsciiScratch {
         Some(gs)
     }
 
-    fn finish_ok(&mut self, runner: ShapeRunner<'_, '_, '_>) -> (SegmentedShapeResult, harfrust::UnicodeBuffer) {
+    fn finish_ok(&mut self, runner: ShapeRunner<'_, '_, '_>) -> (SegmentedShapeResult, UnicodeBuffer) {
         self.harf_calls = self.harf_calls.saturating_add(runner.harf_calls);
         self.harf_bytes = self.harf_bytes.saturating_add(runner.harf_bytes);
         (SegmentedShapeResult::Retained, runner.into_buffer())
     }
 
-    fn fail_and_clear(&mut self, runner: ShapeRunner<'_, '_, '_>) -> (SegmentedShapeResult, harfrust::UnicodeBuffer) {
+    fn fail_and_clear(&mut self, runner: ShapeRunner<'_, '_, '_>) -> (SegmentedShapeResult, UnicodeBuffer) {
         self.harf_calls = self.harf_calls.saturating_add(runner.harf_calls);
         self.harf_bytes = self.harf_bytes.saturating_add(runner.harf_bytes);
         self.clear_retained();
@@ -459,7 +463,7 @@ impl SegmentedAsciiScratch {
         (SegmentedShapeResult::Fallback, runner.into_buffer())
     }
 
-    fn shape_transient(&mut self, mut runner: ShapeRunner<'_, '_, '_>, plan: &SegmentPlan) -> (SegmentedShapeResult, harfrust::UnicodeBuffer) {
+    fn shape_transient(&mut self, mut runner: ShapeRunner<'_, '_, '_>, plan: &SegmentPlan) -> (SegmentedShapeResult, UnicodeBuffer) {
         let dirty_spans = plan.dirty_spans();
         let mut glyph_infos = Vec::with_capacity(plan.dirty_bytes());
         let mut glyph_positions = Vec::with_capacity(plan.dirty_bytes());
@@ -479,10 +483,10 @@ impl SegmentedAsciiScratch {
         ctx_in: &SegmentedShapeCtx<'_, '_>,
         plan_key: PlanKeyRef<'_>,
         plan: &SegmentPlan,
-        buffer: harfrust::UnicodeBuffer,
+        buffer: UnicodeBuffer,
         peak_buffer_chars: &mut usize,
         shaper_grew: &mut bool,
-    ) -> (SegmentedShapeResult, harfrust::UnicodeBuffer) {
+    ) -> (SegmentedShapeResult, UnicodeBuffer) {
         let guard_u8 = ctx_in.table.segment_guard();
         let guard = usize::from(guard_u8);
         if guard == 0 {
@@ -576,7 +580,7 @@ impl SegmentedAsciiScratch {
         plan: &SegmentPlan,
         prefix: usize,
         suffix: usize,
-    ) -> (SegmentedShapeResult, harfrust::UnicodeBuffer) {
+    ) -> (SegmentedShapeResult, UnicodeBuffer) {
         let dirty_spans = plan.dirty_spans();
         let (m_prev, m_new) = (self.cached_spans.len(), dirty_spans.len());
         let reused = prefix + suffix;
@@ -660,8 +664,8 @@ fn shift_u32(val: u32, old_len: usize, new_len: usize) -> u32 {
 }
 
 fn verify_guard_slice(
-    infos: &[harfrust::GlyphInfo],
-    positions: &[harfrust::GlyphPosition],
+    infos: &[GlyphInfo],
+    positions: &[GlyphPosition],
     run_bytes: &[u8],
     table: &AsciiShapeTable,
     (byte_base, glyph_base, cluster_base, guard, pair_on_last): (usize, usize, usize, usize, bool),
@@ -695,8 +699,8 @@ fn verify_guard_slice(
 }
 
 fn verify_span_guards(
-    infos: &[harfrust::GlyphInfo],
-    positions: &[harfrust::GlyphPosition],
+    infos: &[GlyphInfo],
+    positions: &[GlyphPosition],
     run_bytes: &[u8],
     d_start: usize,
     d_end: usize,
@@ -723,7 +727,7 @@ fn verify_span_guards(
 
 #[inline]
 fn apply_right_seam_delta(
-    pos: &mut harfrust::GlyphPosition,
+    pos: &mut GlyphPosition,
     last_b: u8,
     right_seam_byte: Option<u8>,
     table: &AsciiShapeTable,

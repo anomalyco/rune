@@ -9,6 +9,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rune_font::{
+    BufferClusterLevel, Direction, F2Dot14, Feature as FontFeature, FontRef, GlyphInfo,
+    GlyphPosition, Language as FontLanguage, ShapeOptions, ShapePlan, ShaperData, ShaperInstance,
+    Tag, UnicodeBuffer, Variation as FontVariation, tags,
+};
+
 use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::{FamilyId, FontCollection};
 use crate::fonts::locale::{Language, Script, Synthesis};
@@ -17,7 +23,7 @@ use super::analyze::Analysis;
 use super::ascii_table::{AsciiShapeTable, scan_plain_ascii};
 use super::shaped::ShapedParagraphBuilder;
 use super::spans::{FlattenedSpans, SpanInput};
-use super::unicode::script_to_harfrust;
+use super::unicode::script_to_opentype;
 use super::{BidiLevel, FontMetrics, InlineBox, Variation};
 
 mod cache;
@@ -35,7 +41,7 @@ use cache::{
 };
 
 use cluster_map::{
-    GraphemeCluster, SelectedFace, emit_ascii_run, emit_harfrust_run, emit_segmented_ascii_run,
+    GraphemeCluster, SelectedFace, emit_ascii_run, emit_segmented_ascii_run, emit_shaped_run,
     FaceBucketCache, face_covers_ascii, select_face_for_cluster_cached,
 };
 
@@ -66,16 +72,16 @@ pub struct AsciiFontHint {
 
 enum AsciiTableState { Cold(u8), Ready(Arc<AsciiShapeTable>), Ineligible }
 
-/// First-party `harfrust` shaper with LRU caches and verified-ASCII fast path.
+/// First-party `rune-font` shaper with LRU caches and verified-ASCII fast path.
 pub struct Shaper {
-    data_cache: SmallLru<DataKey, harfrust::ShaperData>,
-    instance_cache: SmallLru<InstanceKey, harfrust::ShaperInstance>,
-    plan_cache: SmallLru<PlanKey, harfrust::ShapePlan>,
+    data_cache: SmallLru<DataKey, ShaperData>,
+    instance_cache: SmallLru<InstanceKey, ShaperInstance>,
+    plan_cache: SmallLru<PlanKey, ShapePlan>,
     metrics_cache: SmallLru<MetricsKey, (FontMetrics, f32)>,
     ascii_cache: SmallLru<PlanKey, AsciiTableState>,
-    buffer: Option<harfrust::UnicodeBuffer>,
+    buffer: Option<UnicodeBuffer>,
     seg_scratch: segmented::SegmentedAsciiScratch,
-    features_scratch: Vec<harfrust::Feature>,
+    features_scratch: Vec<FontFeature>,
     cluster_scratch: GraphemeCluster,
     family_scratch: Vec<FamilyId>,
     face_buckets: FaceBucketCache,
@@ -110,7 +116,7 @@ impl Shaper {
             plan_cache: SmallLru::new(PLAN_CACHE_CAP),
             metrics_cache: SmallLru::new(METRICS_CACHE_CAP),
             ascii_cache: SmallLru::new(ASCII_CACHE_CAP),
-            buffer: Some(harfrust::UnicodeBuffer::new()),
+            buffer: Some(UnicodeBuffer::new()),
             seg_scratch: segmented::SegmentedAsciiScratch::new(),
             features_scratch: Vec::new(),
             cluster_scratch: GraphemeCluster::default(),
@@ -165,7 +171,7 @@ impl Shaper {
         self.ascii_cache.clear();
         self.last_ascii_table = None;
         self.seg_scratch.clear_and_shrink();
-        self.buffer = Some(harfrust::UnicodeBuffer::new());
+        self.buffer = Some(UnicodeBuffer::new());
         self.peak_buffer_chars = 0;
         drop_vec(&mut self.features_scratch);
         drop_vec(&mut self.cluster_scratch.chars);
@@ -186,7 +192,7 @@ impl Shaper {
         let plan_key_bytes: usize = self.plan_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
         let metrics_key_bytes: usize = self.metrics_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
         let unicode_buffer_bytes = self.peak_buffer_chars
-            * (std::mem::size_of::<harfrust::GlyphInfo>() + std::mem::size_of::<harfrust::GlyphPosition>());
+            * (std::mem::size_of::<GlyphInfo>() + std::mem::size_of::<GlyphPosition>());
         self.data_cache.entries.len() * EST_SHAPER_DATA_BYTES
             + self.plan_cache.entries.len() * EST_SHAPE_PLAN_BYTES
             + self.instance_cache.entries.len() * 128
@@ -196,7 +202,7 @@ impl Shaper {
             + metrics_key_bytes
             + ascii_bytes
             + self.seg_scratch.retained_bytes()
-            + self.features_scratch.capacity() * std::mem::size_of::<harfrust::Feature>()
+            + self.features_scratch.capacity() * std::mem::size_of::<FontFeature>()
             + self.cluster_scratch.chars.capacity() * std::mem::size_of::<(char, bool, bool)>()
             + self.family_scratch.capacity() * std::mem::size_of::<FamilyId>()
             + self.face_buckets.retained_bytes()
@@ -391,10 +397,10 @@ impl Shaper {
         allow_segmented_ascii: bool,
         require_ascii_table: bool,
     ) -> bool {
-        let direction = if bidi_level.is_rtl() { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight };
-        let hb_script = script_to_harfrust(script);
-        let hb_lang = style.locale.and_then(|l| harfrust::Language::from_str(l.as_str()).ok());
-        build_harfrust_features(style, &mut self.features_scratch);
+        let direction = if bidi_level.is_rtl() { Direction::RightToLeft } else { Direction::LeftToRight };
+        let hb_script = script_to_opentype(script);
+        let hb_lang = style.locale.and_then(|l| FontLanguage::from_str(l.as_str()).ok());
+        build_shaper_features(style, &mut self.features_scratch);
 
         let (blob, face_index, synthesis, is_emoji) = (selected.face.blob().clone(), selected.face.index(), selected.synthesis, selected.is_emoji);
         let inst_key = InstanceKeyRef {
@@ -412,7 +418,7 @@ impl Shaper {
         };
 
         let run_text = &text[byte_range.clone()];
-        let run_ascii_mask = if self.ascii_fast_path && direction == harfrust::Direction::LeftToRight && hb_script == harfrust::script::LATIN {
+        let run_ascii_mask = if self.ascii_fast_path && direction == Direction::LeftToRight && hb_script == tags::LATN {
             known_ascii_mask.or_else(|| (byte_range.len() == char_range.len()).then(|| scan_plain_ascii(run_text.as_bytes())).flatten())
         } else {
             None
@@ -469,20 +475,22 @@ impl Shaper {
             );
             return true;
         }
-        let Ok(font_ref) = harfrust::FontRef::from_index(blob.data(), face_index) else { return !require_ascii_table };
+        let Ok(font_ref) = FontRef::from_index(blob.data(), face_index) else { return !require_ascii_table };
         let (shaper_data, d_new) = self.data_cache.get_or_insert_with(
             DataKey { blob_id: blob.id(), index: face_index },
-            || harfrust::ShaperData::new(&font_ref),
+            || ShaperData::new(&font_ref),
         );
         *grew |= d_new;
         let (instance, i_new) = self.instance_cache.get_or_insert_with(inst_key, || {
-            harfrust::ShaperInstance::from_variations(&font_ref, variations_iter(&synthesis, style.variations))
+            ShaperInstance::from_variations(&font_ref, variations_iter(&synthesis, style.variations))
         });
         *grew |= i_new;
         let harf_shaper = shaper_data.shaper(&font_ref).instance(Some(instance)).build();
-        let (plan, p_new) = self.plan_cache.get_or_insert_with(plan_key, || {
-            harfrust::ShapePlan::new(&harf_shaper, direction, Some(hb_script), hb_lang.as_ref(), &self.features_scratch)
-        });
+        let Ok((plan, p_new)) = self.plan_cache.try_get_or_insert_with(plan_key, || {
+            ShapePlan::for_shaper(&harf_shaper, direction, Some(hb_script), hb_lang.as_ref(), &self.features_scratch)
+        }) else {
+            return !require_ascii_table;
+        };
         *grew |= p_new;
 
         let mut buffer = self.buffer.take().unwrap_or_default();
@@ -574,9 +582,9 @@ impl Shaper {
             return false;
         }
 
-        // Standard HarfRust shaping pass.
+        // Standard rune-font shaping pass.
         buffer.clear();
-        buffer.set_cluster_level(harfrust::BufferClusterLevel::MonotoneCharacters);
+        buffer.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
         let run_chars = char_range.len();
         buffer.reserve(run_chars);
         if run_chars > self.peak_buffer_chars {
@@ -593,7 +601,7 @@ impl Shaper {
         self.harf_bytes_submitted = self.harf_bytes_submitted.saturating_add(run_text.len());
         let gbuf = harf_shaper.shape(
             buffer,
-            harfrust::ShapeOptions::new()
+            ShapeOptions::new()
                 .plan(Some(plan))
                 .features(&self.features_scratch)
                 .point_size(Some(style.font_size)),
@@ -606,7 +614,7 @@ impl Shaper {
             self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem));
         }
         let metrics_index = builder.intern_metrics(metrics);
-        emit_harfrust_run(
+        emit_shaped_run(
             builder, text, byte_range, char_range, analysis.char_info(),
             flattened.char_style_indices, style, run_style_idx, face_id, metrics_index,
             upem, bidi_level, is_emoji, gbuf.glyph_infos(), gbuf.glyph_positions(),
@@ -623,35 +631,34 @@ fn resolve_metrics_in(
     blob: &FontBlob,
     index: u32,
     font_size: f32,
-    coords: &[harfrust::NormalizedCoord],
+    coords: &[F2Dot14],
     grew: &mut bool,
 ) -> (FontMetrics, f32) {
     let key = MetricsKeyRef { blob_id: blob.id(), index, size_bits: font_size.to_bits(), coords };
     let (val, inserted) = cache.get_or_insert_with(key, || {
-            let Ok(fr) = skrifa::FontRef::from_index(blob.data(), index) else { return (FontMetrics::fallback(font_size), 1000.0); };
-            let sk_coords: Vec<skrifa::instance::NormalizedCoord> = coords.iter().map(|c| skrifa::instance::NormalizedCoord::from_bits(c.to_bits())).collect();
-            let m = skrifa::metrics::Metrics::new(&fr, skrifa::prelude::Size::new(font_size), skrifa::instance::LocationRef::new(&sk_coords));
-            (FontMetrics::from_skrifa_metrics(&m, font_size), f32::from(m.units_per_em).max(1.0))
-        });
+        let Ok(fr) = FontRef::from_index(blob.data(), index) else { return (FontMetrics::fallback(font_size), 1000.0); };
+        let m = fr.scaled_metrics(Some(font_size), coords);
+        (FontMetrics::from_scaled_metrics(&m, font_size), f32::from(m.units_per_em).max(1.0))
+    });
     *grew |= inserted;
     *val
 }
 
-fn build_harfrust_features(style: &SpanInput<'_>, out: &mut Vec<harfrust::Feature>) {
+fn build_shaper_features(style: &SpanInput<'_>, out: &mut Vec<FontFeature>) {
     out.clear();
     if style.letter_spacing.abs() > 1e-6 {
-        for tag in [b"liga", b"clig", b"dlig", b"hlig"] {
-            out.push(harfrust::Feature::new(harfrust::Tag::new(tag), 0, ..));
+        for tag in [*b"liga", *b"clig", *b"dlig", *b"hlig"] {
+            out.push(FontFeature::new(Tag::new(tag), 0));
         }
     }
     for f in style.features {
-        out.push(harfrust::Feature::new(harfrust::Tag::new(&f.tag), u32::from(f.value), ..));
+        out.push(FontFeature::new(Tag::new(f.tag), u32::from(f.value)));
     }
 }
 
-fn variations_iter<'a>(synth: &'a Synthesis, vars: &'a [Variation]) -> impl Iterator<Item = harfrust::Variation> + 'a {
-    synth.variation_settings().iter().map(|&(tag, val)| harfrust::Variation { tag: harfrust::Tag::new(&tag), value: val })
-        .chain(vars.iter().map(|v| harfrust::Variation { tag: harfrust::Tag::new(&v.tag), value: v.value }))
+fn variations_iter<'a>(synth: &'a Synthesis, vars: &'a [Variation]) -> impl Iterator<Item = FontVariation> + 'a {
+    synth.variation_settings().iter().map(|&(tag, val)| FontVariation { tag: Tag::new(tag), value: val })
+        .chain(vars.iter().map(|v| FontVariation { tag: Tag::new(v.tag), value: v.value }))
 }
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
 #[allow(clippy::too_many_arguments)]

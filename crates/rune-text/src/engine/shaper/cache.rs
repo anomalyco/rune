@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+use rune_font::{F2Dot14, Feature};
+
 use super::super::Variation;
 
 /// Borrowed, stack-only `Copy` key capable of matching a stored owned key without heap
@@ -111,7 +113,7 @@ pub(super) struct PlanKeyRef<'a> {
     pub(super) dir: u8,
     pub(super) script: [u8; 4],
     pub(super) lang: Option<&'a str>,
-    pub(super) features: &'a [harfrust::Feature],
+    pub(super) features: &'a [Feature],
 }
 
 impl LookupKey<PlanKey> for PlanKeyRef<'_> {
@@ -126,7 +128,7 @@ impl LookupKey<PlanKey> for PlanKeyRef<'_> {
                 .features
                 .iter()
                 .zip(stored.features.iter())
-                .all(|(f, &(st, sv))| f.tag.into_bytes() == st && f.value == sv)
+                .all(|(f, &(st, sv))| f.tag.to_bytes() == st && f.value == sv)
     }
 
     fn to_owned_key(self) -> PlanKey {
@@ -137,7 +139,7 @@ impl LookupKey<PlanKey> for PlanKeyRef<'_> {
             dir: self.dir,
             script: self.script,
             lang: self.lang.map(str::to_owned),
-            features: self.features.iter().map(|f| (f.tag.into_bytes(), f.value)).collect(),
+            features: self.features.iter().map(|f| (f.tag.to_bytes(), f.value)).collect(),
         }
     }
 }
@@ -161,7 +163,7 @@ pub(super) struct MetricsKeyRef<'a> {
     pub(super) blob_id: u64,
     pub(super) index: u32,
     pub(super) size_bits: u32,
-    pub(super) coords: &'a [harfrust::NormalizedCoord],
+    pub(super) coords: &'a [F2Dot14],
 }
 
 impl LookupKey<MetricsKey> for MetricsKeyRef<'_> {
@@ -175,7 +177,7 @@ impl LookupKey<MetricsKey> for MetricsKeyRef<'_> {
                 .coords
                 .iter()
                 .zip(stored.coords.iter())
-                .all(|(c, &st)| c.to_bits() == st)
+                .all(|(c, &st)| c.to_raw() == st)
     }
 
     fn to_owned_key(self) -> MetricsKey {
@@ -185,7 +187,7 @@ impl LookupKey<MetricsKey> for MetricsKeyRef<'_> {
             blob_id: self.blob_id,
             index: self.index,
             size_bits: self.size_bits,
-            coords: self.coords.iter().map(|c| c.to_bits()).collect(),
+            coords: self.coords.iter().map(|c| c.to_raw()).collect(),
         }
     }
 }
@@ -242,6 +244,28 @@ impl<K, V> SmallLru<K, V> {
         let slot = self.entries.len();
         self.entries.push((key.to_owned_key(), f(), t));
         (&mut self.entries[slot].1, true)
+    }
+
+    pub(super) fn try_get_or_insert_with<Q: LookupKey<K>, E>(
+        &mut self,
+        key: Q,
+        f: impl FnOnce() -> Result<V, E>,
+    ) -> Result<(&mut V, bool), E> {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| key.matches(k)) {
+            let t = self.next_tick();
+            self.entries[pos].2 = t;
+            return Ok((&mut self.entries[pos].1, false));
+        }
+        let val = f()?;
+        let t = self.next_tick();
+        if self.entries.len() >= self.cap {
+            let slot = self.evict_slot();
+            self.entries[slot] = (key.to_owned_key(), val, t);
+            return Ok((&mut self.entries[slot].1, true));
+        }
+        let slot = self.entries.len();
+        self.entries.push((key.to_owned_key(), val, t));
+        Ok((&mut self.entries[slot].1, true))
     }
 
     pub(super) fn insert<Q: LookupKey<K>>(&mut self, key: Q, val: V) {

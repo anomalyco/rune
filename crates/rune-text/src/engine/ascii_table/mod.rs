@@ -1,8 +1,8 @@
-//! HarfRust-verified per-`ShapePlan` ASCII shaping fast path (`AsciiShapeTable`).
+//! `rune-font`-verified per-`ShapePlan` ASCII shaping fast path (`AsciiShapeTable`).
 //!
-//! Single-glyph mappings and base advances are probed directly through `harfrust`, while
+//! Single-glyph mappings and base advances are probed directly through `rune-font`, while
 //! `GSUB`, `GPOS`, `GDEF`, and legacy `kern` tables are statically audited fail-closed in
-//! [`audit`] so output matches `harfrust` bit-for-bit (0-ULP). Mixed clean+contextual ASCII
+//! [`audit`] so output matches `rune-font` bit-for-bit (0-ULP). Mixed clean+contextual ASCII
 //! runs split dirty spans via [`segment::SegmentPlan`].
 
 #![forbid(unsafe_code)]
@@ -13,8 +13,11 @@ pub mod segment;
 #[cfg(test)]
 mod tests;
 
-use skrifa::raw::{FontRef, TableProvider as _};
-use skrifa::{GlyphId, GlyphId16, MetadataProvider as _, Tag};
+use rune_font::audit::{Gdef, Gpos, Gsub};
+use rune_font::{
+    BufferClusterLevel, Direction, F2Dot14, Feature, FontRef, GlyphId, Language, ShapeOptions,
+    ShapePlan, Shaper, Tag, UnicodeBuffer, tags,
+};
 
 pub(crate) use context::ContextRuleSet;
 pub use segment::SegmentPlan;
@@ -68,7 +71,7 @@ pub fn scan_plain_ascii(bytes: &[u8]) -> Option<u128> {
     Some(all)
 }
 
-/// Verified per-`ShapePlan` lookup table guaranteeing 0-ULP equivalence with `harfrust`.
+/// Verified per-`ShapePlan` lookup table guaranteeing 0-ULP equivalence with `rune-font`.
 pub struct AsciiShapeTable {
     pub(crate) eligible_mask: u128,
     pub(crate) non_ascii_context_unsafe_mask: u128,
@@ -86,13 +89,13 @@ pub struct AsciiShapeTable {
     kern_offsets: [u16; ASCII_COUNT + 1],
     kern_right: Box<[u8]>,
     kern_delta: Box<[i32]>,
-    normalized_coords: Box<[harfrust::NormalizedCoord]>,
+    normalized_coords: Box<[F2Dot14]>,
     pub(crate) segment_guard: u8,
     pub(crate) segment_pad: u8,
 }
 
 impl AsciiShapeTable {
-    /// Returns whether `bytes` can be shaped bit-for-bit identically to `harfrust` directly.
+    /// Returns whether `bytes` can be shaped bit-for-bit identically to `rune-font` directly.
     #[inline]
     pub fn can_shape(
         &self,
@@ -199,7 +202,7 @@ impl AsciiShapeTable {
     }
 
     #[inline]
-    pub fn normalized_coords(&self) -> &[harfrust::NormalizedCoord] {
+    pub fn normalized_coords(&self) -> &[F2Dot14] {
         &self.normalized_coords
     }
 
@@ -281,16 +284,16 @@ impl AsciiShapeTable {
         }
     }
 
-    /// Probes all 97 ASCII slots through `harfrust` and audits OpenType tables fail-closed.
+    /// Probes all 97 ASCII slots through `rune-font` and audits OpenType tables fail-closed.
     pub fn build(
         font_data: &[u8],
         font_index: u32,
-        harf_shaper: &harfrust::Shaper<'_>,
-        shaper_plan: &harfrust::ShapePlan,
-        language: Option<&harfrust::Language>,
-        features: &[harfrust::Feature],
-        mut buffer: harfrust::UnicodeBuffer,
-    ) -> (Option<Box<Self>>, harfrust::UnicodeBuffer) {
+        harf_shaper: &Shaper<'_>,
+        shaper_plan: &ShapePlan,
+        language: Option<&Language>,
+        features: &[Feature],
+        mut buffer: UnicodeBuffer,
+    ) -> (Option<Box<Self>>, UnicodeBuffer) {
         let built = build_inner(
             font_data,
             font_index,
@@ -307,58 +310,54 @@ impl AsciiShapeTable {
 fn build_inner(
     font_data: &[u8],
     font_index: u32,
-    harf_shaper: &harfrust::Shaper<'_>,
-    shaper_plan: &harfrust::ShapePlan,
-    language: Option<&harfrust::Language>,
-    features: &[harfrust::Feature],
-    buffer: &mut harfrust::UnicodeBuffer,
+    harf_shaper: &Shaper<'_>,
+    shaper_plan: &ShapePlan,
+    language: Option<&Language>,
+    features: &[Feature],
+    buffer: &mut UnicodeBuffer,
 ) -> Option<Box<AsciiShapeTable>> {
-    if features.iter().any(|f| f.start != 0 || f.end != u32::MAX) {
+    if features.iter().any(|f| !f.is_global()) {
         return None;
     }
     let font = FontRef::from_index(font_data, font_index).ok()?;
-    if [b"morx", b"mort", b"kerx", b"trak"]
-        .iter()
-        .any(|t| font.table_data(Tag::new(t)).is_some())
+    if [*b"morx", *b"mort", *b"kerx", *b"trak"]
+        .into_iter()
+        .any(|t| font.table_record(Tag::new(t)).is_some())
     {
         return None;
     }
     let has_legacy_kern = audit::check_legacy_kern(&font)?;
-    let mark_cd = match font.gdef() {
-        Ok(gdef) => gdef.glyph_class_def().transpose().ok()?,
-        Err(_) if font.table_data(Tag::new(b"GDEF")).is_some() => return None,
-        Err(_) => None,
-    };
-    let is_mark = |g: GlyphId16| mark_cd.as_ref().is_some_and(|cd| cd.get(g) == 3);
+    let mark_cd = Gdef::from_font(&font).ok()?.and_then(|gdef| gdef.glyph_class_def());
+    let is_mark = |g: GlyphId| mark_cd.is_some_and(|cd| cd.get(g) == 3);
 
-    let charmap = font.charmap();
+    let charmap = font.cmap().ok();
     let mut glyph_id = [0_u16; ASCII_COUNT];
     let mut base_x_advance = [0_i32; ASCII_COUNT];
-    let mut slot_gid = [GlyphId16::new(0); TOTAL_SLOTS];
-    let mut reachable: Vec<Vec<GlyphId16>> = vec![Vec::new(); TOTAL_SLOTS];
+    let mut slot_gid = [GlyphId::NOTDEF; TOTAL_SLOTS];
+    let mut reachable: Vec<Vec<GlyphId>> = vec![Vec::new(); TOTAL_SLOTS];
     let mut st = audit::AuditState::new();
 
     for slot in 0..TOTAL_SLOTS {
         let byte = slot_to_byte(slot);
         let cmap_gid = charmap
-            .map(u32::from(byte))
-            .and_then(|g| u16::try_from(g.to_u32()).ok())
-            .map_or(GlyphId16::new(0), GlyphId16::new);
+            .as_ref()
+            .and_then(|c| c.map(char::from(byte)))
+            .unwrap_or(GlyphId::NOTDEF);
         slot_gid[slot] = cmap_gid;
         reachable[slot].push(cmap_gid);
 
         let mut probe = std::mem::take(buffer);
         probe.clear();
-        probe.set_cluster_level(harfrust::BufferClusterLevel::MonotoneCharacters);
+        probe.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
         probe.add(char::from(byte), 0);
-        probe.set_direction(harfrust::Direction::LeftToRight);
-        probe.set_script(harfrust::script::LATIN);
-        if let Some(lang) = language {
-            probe.set_language(lang.clone());
+        probe.set_direction(Direction::LeftToRight);
+        probe.set_script(tags::LATN);
+        if let Some(&lang) = language {
+            probe.set_language(lang);
         }
         let gbuf = harf_shaper.shape(
             probe,
-            harfrust::ShapeOptions::new()
+            ShapeOptions::new()
                 .plan(Some(shaper_plan))
                 .features(features),
         );
@@ -367,7 +366,7 @@ fn build_inner(
             && positions.len() == 1
             && let Ok(gid16) = u16::try_from(infos[0].glyph_id)
         {
-            let (sg, pos) = (GlyphId16::new(gid16), positions[0]);
+            let (sg, pos) = (GlyphId::new(gid16), positions[0]);
             if pos.x_offset == 0 && pos.y_offset == 0 && pos.y_advance == 0 && !is_mark(cmap_gid) && !is_mark(sg) {
                 st.eligible |= 1_u128 << byte;
                 slot_gid[slot] = sg;
@@ -388,11 +387,11 @@ fn build_inner(
 
     let active_tags = audit::active_feature_tags(features);
     let coords = harf_shaper.coords();
-    let has_nonzero_coords = coords.iter().any(|c| c.to_bits() != 0);
+    let has_nonzero_coords = coords.iter().any(|c| c.to_raw() != 0);
 
-    if font.table_data(Tag::new(b"GSUB")).is_some() {
+    if let Some(gsub) = Gsub::from_font(&font).ok()? {
         audit::audit_gsub(
-            &font.gsub().ok()?,
+            &gsub,
             &active_tags,
             language.is_some(),
             has_nonzero_coords,
@@ -405,9 +404,9 @@ fn build_inner(
         return None;
     }
 
-    let (has_opt_gpos_kern, has_any_gpos_kern) = if font.table_data(Tag::new(b"GPOS")).is_some() {
+    let (has_opt_gpos_kern, has_any_gpos_kern) = if let Some(gpos) = Gpos::from_font(&font).ok()? {
         audit::audit_gpos(
-            &font.gpos().ok()?,
+            &gpos,
             &active_tags,
             language.is_some(),
             has_nonzero_coords,
@@ -420,7 +419,7 @@ fn build_inner(
     if has_legacy_kern && has_any_gpos_kern {
         return None;
     }
-    if active_tags.contains(&Tag::new(b"kern")) && !has_opt_gpos_kern && has_legacy_kern {
+    if active_tags.contains(&tags::KERN) && !has_opt_gpos_kern && has_legacy_kern {
         audit::audit_legacy_kern_pairs(&font, &slot_gid, &mut st)?;
     }
     if (st.eligible & PRINTABLE_MASK) == 0 {

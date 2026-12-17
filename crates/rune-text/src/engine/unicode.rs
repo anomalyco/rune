@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use rune_font::{Tag, tags};
 use rune_unicode::{
     BidiClass, BidiMirroringGlyph, GeneralCategory, GraphemeClusterBreak,
     Script as UnicodeScript, bidi_mirroring_glyph, lookup,
@@ -163,11 +164,35 @@ pub const fn script_to_iso15924(script: UnicodeScript) -> Script {
     Script::from_bytes(script.iso15924_tag())
 }
 
-/// Converts an ISO 15924 [`Script`] to a `harfrust::Script`.
+/// Converts an ISO 15924 [`Script`] to its OpenType four-byte script [`Tag`].
 #[inline]
-pub fn script_to_harfrust(script: Script) -> harfrust::Script {
-    harfrust::Script::from_iso15924_tag(harfrust::Tag::new(&script.to_bytes()))
-        .unwrap_or(harfrust::script::UNKNOWN)
+pub const fn script_to_opentype(script: Script) -> Tag {
+    let bytes = script.to_bytes();
+    match &bytes {
+        b"Beng" => tags::BNG2,
+        b"Deva" => tags::DEV2,
+        b"Gujr" => tags::GJR2,
+        b"Guru" => tags::GUR2,
+        b"Hira" | b"Kana" | b"Hrkt" => Tag::new(*b"kana"),
+        b"Knda" => tags::KND2,
+        b"Laoo" => tags::LAO,
+        b"Mlym" => tags::MLM2,
+        b"Mymr" => tags::MYM2,
+        b"Nkoo" => tags::NKO,
+        b"Orya" => tags::ORY2,
+        b"Taml" => tags::TML2,
+        b"Telu" => tags::TEL2,
+        b"Vaii" => Tag::new(*b"vai "),
+        b"Yiii" => Tag::new(*b"yi  "),
+        b"Zmth" => Tag::new(*b"math"),
+        b"Zyyy" | b"Zinh" | b"Zzzz" => tags::DFLT,
+        _ => Tag::new([
+            bytes[0].to_ascii_lowercase(),
+            bytes[1].to_ascii_lowercase(),
+            bytes[2].to_ascii_lowercase(),
+            bytes[3].to_ascii_lowercase(),
+        ]),
+    }
 }
 
 /// Whether `script` is Common (`Zyyy`), Inherited (`Zinh`), or Unknown (`Zzzz`).

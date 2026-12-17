@@ -5,6 +5,8 @@
 
 use std::ops::Range;
 
+use rune_font::{Direction, FontRef, Language as FontLanguage, ShapePlan, ShaperData, ShaperInstance};
+
 use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Language, Script, Synthesis};
 
@@ -14,11 +16,11 @@ use super::super::incremental::VerifiedFace;
 use super::super::shaped::{ShapedParagraphBuilder, snap_sorted_offsets};
 use super::super::spans::{FlattenedSpans, FlattenedStyles, SpanInput};
 use super::super::unicode::{
-    is_cjk_common_char, is_cjk_script, is_neutral_script, script_to_harfrust, script_to_iso15924,
+    is_cjk_common_char, is_cjk_script, is_neutral_script, script_to_iso15924, script_to_opentype,
 };
 use super::super::{BidiLevel, InlineBox};
 use super::cache::{DataKey, InstanceKeyRef, PlanKeyRef};
-use super::{AsciiTableState, Shaper, build_harfrust_features, variations_iter};
+use super::{AsciiTableState, Shaper, build_shaper_features, variations_iter};
 
 /// Policy governing face admission and contextual-face `AsciiShapeTable` certification during
 /// windowed Stage-1 shaping.
@@ -35,7 +37,7 @@ impl Shaper {
     ///
     /// Returns `false` (aborting to full-run shaping) if an unseen face outside `verified_faces`
     /// is selected, or if a face is contextual (`!window_safe`) and cannot be shaped strictly via
-    /// `AsciiShapeTable::can_shape` without falling through to HarfRust.
+    /// `AsciiShapeTable::can_shape` without falling through to `rune-font`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn shape_window_into(
         &mut self,
@@ -124,7 +126,7 @@ impl Shaper {
         else {
             return false;
         };
-        build_harfrust_features(style, &mut self.features_scratch);
+        build_shaper_features(style, &mut self.features_scratch);
         let script = Script::from_bytes(*b"Latn");
         let inst_key = InstanceKeyRef {
             blob_id,
@@ -148,28 +150,30 @@ impl Shaper {
                 AsciiTableState::Ineligible | AsciiTableState::Cold(_) => false,
             };
         }
-        let Ok(font_ref) = harfrust::FontRef::from_index(blob_data, face_index) else {
+        let Ok(font_ref) = FontRef::from_index(blob_data, face_index) else {
             return false;
         };
-        let hb_script = script_to_harfrust(script);
-        let hb_lang = style.locale.and_then(|l| l.as_str().parse::<harfrust::Language>().ok());
+        let hb_script = script_to_opentype(script);
+        let hb_lang = style.locale.and_then(|l| l.as_str().parse::<FontLanguage>().ok());
         let (shaper_data, _) = self.data_cache.get_or_insert_with(
             DataKey { blob_id, index: face_index },
-            || harfrust::ShaperData::new(&font_ref),
+            || ShaperData::new(&font_ref),
         );
         let (instance, _) = self.instance_cache.get_or_insert_with(inst_key, || {
-            harfrust::ShaperInstance::from_variations(&font_ref, variations_iter(synthesis, style.variations))
+            ShaperInstance::from_variations(&font_ref, variations_iter(synthesis, style.variations))
         });
         let harf_shaper = shaper_data.shaper(&font_ref).instance(Some(instance)).build();
-        let (plan, _) = self.plan_cache.get_or_insert_with(plan_key, || {
-            harfrust::ShapePlan::new(
+        let Ok((plan, _)) = self.plan_cache.try_get_or_insert_with(plan_key, || {
+            ShapePlan::for_shaper(
                 &harf_shaper,
-                harfrust::Direction::LeftToRight,
+                Direction::LeftToRight,
                 Some(hb_script),
                 hb_lang.as_ref(),
                 &self.features_scratch,
             )
-        });
+        }) else {
+            return false;
+        };
         let buffer = self.buffer.take().unwrap_or_default();
         let (built, returned) = super::super::ascii_table::AsciiShapeTable::build(
             blob_data,

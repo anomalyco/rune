@@ -1,11 +1,12 @@
 //! Grapheme-cluster font fallback selector (`rune-unicode` NFC/NFD + UTS #51 presentation)
-//! over `&[FamilyId]` ([`FontCollection`]) and `harfrust` → [`ShapedCluster`] emitter.
+//! over `&[FamilyId]` ([`FontCollection`]) and `rune-font` → [`ShapedCluster`] emitter.
 
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
 use std::ops::Range;
 
+use rune_font::{F2Dot14, GlyphInfo, GlyphPosition};
 use rune_unicode::{Decomposed, compose_canonical, decompose_canonical_one};
 
 use crate::fonts::collection::{Charmap, FaceInfo, FamilyId};
@@ -186,12 +187,12 @@ impl GraphemeCluster {
 pub use super::face_select::{face_covers_ascii, select_face_for_cluster};
 pub(super) use super::face_select::{FaceBucketCache, select_face_for_cluster_cached};
 
-/// Emits a `harfrust`-shaped run into `builder`, splitting multi-grapheme ligatures in both LTR
+/// Emits a `rune-font`-shaped run into `builder`, splitting multi-grapheme ligatures in both LTR
 /// and RTL (cluster `0` owns glyphs; clusters `0..g` share `1/g` advance; `1..g` carry
 /// `LIGATURE_CONT`), preserving zero-glyph ignorable runs, applying `letter_spacing` (skipping
 /// zero-width format controls) and `word_spacing`, and zeroing newlines.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_harfrust_run(
+pub fn emit_shaped_run(
     builder: &mut ShapedParagraphBuilder,
     text: &str,
     byte_range: Range<usize>,
@@ -205,9 +206,9 @@ pub fn emit_harfrust_run(
     units_per_em: f32,
     bidi_level: BidiLevel,
     is_emoji: bool,
-    glyph_infos: &[harfrust::GlyphInfo],
-    glyph_positions: &[harfrust::GlyphPosition],
-    normalized_coords: &[harfrust::NormalizedCoord],
+    glyph_infos: &[GlyphInfo],
+    glyph_positions: &[GlyphPosition],
+    normalized_coords: &[F2Dot14],
     char_byte_offsets: &mut Vec<u32>,
 ) {
     let run_text = &text[byte_range.clone()];
@@ -227,7 +228,7 @@ pub fn emit_harfrust_run(
 
     let mut run_advance = 0.0_f32;
     let mut run_multi_span = false;
-    emit_harfrust_slice(
+    emit_shaped_slice(
         builder,
         text,
         char_range.start,
@@ -271,10 +272,10 @@ pub fn emit_harfrust_run(
     });
 }
 
-/// Zero-allocation logical group walker emitting one `harfrust`-shaped slice directly into
-/// `builder` (shared by [`emit_harfrust_run`] and [`emit_segmented_ascii_run`]).
+/// Zero-allocation logical group walker emitting one `rune-font`-shaped slice directly into
+/// `builder` (shared by [`emit_shaped_run`] and [`emit_segmented_ascii_run`]).
 #[allow(clippy::too_many_arguments)]
-fn emit_harfrust_slice(
+fn emit_shaped_slice(
     builder: &mut ShapedParagraphBuilder,
     text: &str,
     char_start_abs: usize,
@@ -285,8 +286,8 @@ fn emit_harfrust_slice(
     run_style_idx: u32,
     scale: f32,
     is_rtl: bool,
-    glyph_infos: &[harfrust::GlyphInfo],
-    glyph_positions: &[harfrust::GlyphPosition],
+    glyph_infos: &[GlyphInfo],
+    glyph_positions: &[GlyphPosition],
     char_byte: impl Fn(usize) -> u32,
     run_advance: &mut f32,
     run_multi_span: &mut bool,
@@ -459,7 +460,7 @@ fn emit_harfrust_slice(
 }
 
 /// Records UAX #9 Rule L1 classification and isolate depth events for one emitted cluster
-/// outside the `Whitespace` fast path (shared by HarfRust and browser platform-font emitters).
+/// outside the `Whitespace` fast path (shared by `rune-font` and browser platform-font emitters).
 #[inline]
 pub(super) fn record_cluster_l1(
     builder: &mut ShapedParagraphBuilder,
@@ -481,7 +482,7 @@ pub(super) fn record_cluster_l1(
     }
 }
 
-/// Fast single-pass emitter for HarfRust-verified plain-ASCII LTR runs via [`AsciiShapeTable`].
+/// Fast single-pass emitter for `rune-font`-verified plain-ASCII LTR runs via [`AsciiShapeTable`].
 #[allow(clippy::too_many_arguments)]
 pub fn emit_ascii_run(
     builder: &mut ShapedParagraphBuilder,
@@ -611,7 +612,7 @@ fn emit_clean_ascii_slice(
 }
 
 /// Emits a mixed clean+dirty plain-ASCII LTR run, stitching `AsciiShapeTable` clean slices with
-/// `harfrust`-shaped dirty spans left-to-right for 0-ULP parity.
+/// `rune-font`-shaped dirty spans left-to-right for 0-ULP parity.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_segmented_ascii_run(
     builder: &mut ShapedParagraphBuilder,
@@ -629,8 +630,8 @@ pub fn emit_segmented_ascii_run(
     table: &AsciiShapeTable,
     used_mask: u128,
     span_glyphs: &[(u32, u32, u32)],
-    glyph_infos: &[harfrust::GlyphInfo],
-    glyph_positions: &[harfrust::GlyphPosition],
+    glyph_infos: &[GlyphInfo],
+    glyph_positions: &[GlyphPosition],
 ) {
     let bytes = &text.as_bytes()[byte_range.clone()];
     if bytes.is_empty() { return; }
@@ -657,7 +658,7 @@ pub fn emit_segmented_ascii_run(
                 &mut run_advance, &mut run_multi_span,
             );
         }
-        emit_harfrust_slice(
+        emit_shaped_slice(
             builder,
             text,
             char_range.start + d_start,
