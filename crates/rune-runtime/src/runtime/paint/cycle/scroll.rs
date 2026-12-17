@@ -3,6 +3,8 @@
 //! descendants stay inside `safe` and offscreen ones stay clear. Non-pow2 scales retain painted
 //! baselines so multi-tick shifts compute from `painted + total_delta` without rounding drift.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::ops::Range;
 
 use crate::render::KIND_LAYER_END;
@@ -178,7 +180,7 @@ impl ScrollSlot {
     }
 }
 
-impl RuntimeCore {
+impl PaintCycleScrollCoreExt for RuntimeCore {
     /// Exact horizontal overflow matching `scroll/x.rs::scroll_overflow_x`.
     fn plain_scroll_overflow_x(&self, v: usize) -> f64 {
         let (view, flow, end_pad) = (self.tree.nodes[v].target, self.tree.nodes[v].flow(), f64::from(self.scroll_end_inset_x(v)));
@@ -223,7 +225,7 @@ impl RuntimeCore {
     }
 
     /// Records rigid-scroll slots for active scroll viewports right after `keep_end`.
-    #[doc(hidden)] pub fn record_scroll_slots(&mut self, vp: [f32; 4]) {
+    fn record_scroll_slots(&mut self, vp: [f32; 4]) {
         if !self.paint.keep.recording || self.reduced_motion
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
             || self.scroll.scrolls.is_empty() || !self.scroll.requests.is_empty()
@@ -472,7 +474,7 @@ impl RuntimeCore {
         cyc.scroll_base_sticky_frames_len = self.scroll.sticky_frame.frames_len();
     }
 
-    #[doc(hidden)] pub fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str> {
+    fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str> {
         if (self.motion.anim_sources() & AnimSource::SCROLL) == 0 { return Ok(Vec::new()); }
         if self.paint.keep.cycles.scrolls.is_empty() || self.motion.has_rewind()
             || !self.scroll.requests.is_empty()
@@ -634,7 +636,7 @@ impl RuntimeCore {
         Ok(steps)
     }
 
-    #[doc(hidden)] pub fn predict_scroll_steps(&self, steps: &[ScrollStep], predicted: &mut [Instance]) {
+    fn predict_scroll_steps(&self, steps: &[ScrollStep], predicted: &mut [Instance]) {
         let slots = &self.paint.keep.cycles.scrolls;
         for step in steps {
             let sl = &slots[step.slot_idx];
@@ -644,7 +646,7 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn apply_scroll_steps(&mut self, steps: &[ScrollStep], patched: &mut Vec<u32>) {
+    fn apply_scroll_steps(&mut self, steps: &[ScrollStep], patched: &mut Vec<u32>) {
         let cyc = &self.paint.keep.cycles;
         let (base_clips_len, base_cold_len, base_sticky_len) =
             (cyc.scroll_base_inh_clips_len, cyc.scroll_base_inh_cold_len, cyc.scroll_base_sticky_frames_len);
@@ -794,4 +796,14 @@ impl RuntimeCore {
             if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.recs, node, end); }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintCycleScrollCoreExt {
+    fn plain_scroll_overflow_x(&self, v: usize) -> f64;
+    fn collect_above_dep_targets(&self) -> Vec<usize>;
+    fn record_scroll_slots(&mut self, vp: [f32; 4]);
+    fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str>;
+    fn predict_scroll_steps(&self, steps: &[ScrollStep], predicted: &mut [Instance]);
+    fn apply_scroll_steps(&mut self, steps: &[ScrollStep], patched: &mut Vec<u32>);
 }

@@ -2,6 +2,8 @@
 //! and unshifted keep-copy validation.
 
 #![forbid(unsafe_code)]
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use super::*;
 
@@ -140,8 +142,8 @@ fn debug_assert_certified_slice(
     }
 }
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn compute_certified_upload_prefix(&self) -> spans::CertifiedUploadRanges {
+impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
+    fn compute_certified_upload_prefix(&self) -> spans::CertifiedUploadRanges {
         let t = &self.paint.fast.upload_prefix;
         let k = &self.paint.keep;
         let tree_order = self.paint.fast.last_build_tree_order;
@@ -294,7 +296,7 @@ impl RuntimeCore {
     }
 
 
-    #[doc(hidden)] pub fn compute_certified_upload_suffix_in(
+    fn compute_certified_upload_suffix_in(
         &self,
         n: usize,
         tree_order: bool,
@@ -491,7 +493,7 @@ impl RuntimeCore {
     ///
     /// Fails closed on unbalanced `Kind::Layer`/`Kind::LayerEnd`, non-in-place blur/turn/transform
     /// or custom shader/mask layers, `Effect`/`BackdropBlur`, or mismatched opening bytes.
-    #[doc(hidden)] pub fn self_layer_descent_ok(
+    fn self_layer_descent_ok(
         &self,
         i: usize,
         o: usize,
@@ -592,7 +594,7 @@ impl RuntimeCore {
         Some((opened_layers, open_len as u64))
     }
 
-    #[doc(hidden)] pub fn subtree_is_unshifted_keep_copy(
+    fn subtree_is_unshifted_keep_copy(
         &self,
         i: usize,
         o_raw: u32,
@@ -720,4 +722,14 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildUploadPrefixCertifyCoreExt {
+    fn compute_certified_upload_prefix(&self) -> spans::CertifiedUploadRanges;
+    fn compute_certified_upload_suffix_in(&self, n: usize, tree_order: bool, suffix_floor: usize, base_len: usize, proof_compared: &mut u64) -> (usize, bool);
+    fn clean_self_layer_sibling(&self, c: usize, co: usize, n: usize, tree_order: bool, live: &[Instance], proof_compared: &mut u64, has_layers: &mut bool) -> bool;
+    fn self_layer_descent_ok(&self, i: usize, o: usize, first_child: usize, tree_order: bool) -> Option<(usize, u64)>;
+    fn subtree_is_unshifted_keep_copy(&self, i: usize, o_raw: u32, max_inst: usize) -> bool;
+    fn kept_dot_cycles_unchanged(&self, i: usize, end: usize, o: usize, was_end: usize) -> bool;
 }

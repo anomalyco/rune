@@ -8,6 +8,8 @@
 //! synchronized with `Uploads::shadow_stamp` while clamping subsequent builds to unmutated slots.
 
 #![forbid(unsafe_code)]
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use super::*;
 
@@ -24,7 +26,7 @@ use super::*;
     MIN_UPLOAD_PREFIX_INSTANCES, PendingBuildProof, UploadPrefixTracker,
 };
 
-impl RuntimeCore {
+impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     #[inline]
     fn make_upload_prefix_proof_with_meta(
         &self,
@@ -92,7 +94,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn cert_frame_preconditions(&self) -> bool {
+    fn cert_frame_preconditions(&self) -> bool {
         !self.paint.is_snapshot()
             && self.motion.flying.is_empty()
             && self.motion.flights().is_empty()
@@ -132,7 +134,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn first_paint_child(
+    fn first_paint_child(
         &self,
         tree_order: bool,
         parent: Option<usize>,
@@ -153,7 +155,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn next_paint_sibling(
+    fn next_paint_sibling(
         &self,
         tree_order: bool,
         cur: usize,
@@ -171,7 +173,7 @@ impl RuntimeCore {
     /// Captures the pre-swap baseline stream identity right before [`Self::keep_swap`] swaps
     /// `self.instances` into `PaintKeep::instances` and advances `cycles.paint`.
     #[inline]
-    #[doc(hidden)] pub fn begin_upload_prefix_frame(&mut self) {
+    fn begin_upload_prefix_frame(&mut self) {
         let (fallback_paint, keep_len) = (self.paint_count(), self.instances.len());
         let t = &mut self.paint.fast.upload_prefix;
         let gpu_len = t.retained_prev.map_or(keep_len, |r| r.comp_len);
@@ -201,7 +203,7 @@ impl RuntimeCore {
     /// Assigns a fresh stream generation to the completed `self.instances` buffer and records an
     /// `O(1)` build snapshot so prefix/suffix certification runs lazily when a renderer queries
     /// [`Self::upload_prefix_proof`].
-    #[doc(hidden)] pub fn finish_upload_prefix_frame(&mut self) {
+    fn finish_upload_prefix_frame(&mut self) {
         if self.paint.is_snapshot() {
             self.paint.fast.upload_prefix.invalidate();
             return;
@@ -329,7 +331,7 @@ impl RuntimeCore {
 
     /// Syncs retained-layer base instances and updates `UploadPrefixTracker` after a loop-only
     /// step (`loop_step` or web `paint_cycle_tick`) without zeroing `active_stream_gen`.
-    #[doc(hidden)] pub fn sync_loop_step_upload_prefix(
+    fn sync_loop_step_upload_prefix(
         &mut self,
         patched: &[u32],
         spliced_pre: Option<(u64, usize)>,
@@ -359,7 +361,7 @@ impl RuntimeCore {
     /// Synchronizes `UploadPrefixTracker` across an in-place `loop_step` mutation by advancing
     /// `active_stream_gen` in the shared bit-63 patched namespace and clamping the next `build()`
     /// proof to exclude every mutated slot.
-    #[doc(hidden)] pub fn note_upload_prefix_loop_patch(&mut self, patched: &[u32]) {
+    fn note_upload_prefix_loop_patch(&mut self, patched: &[u32]) {
         let cur_len = self.instances.len();
         if patched.is_empty() {
             let t = &self.paint.fast.upload_prefix;
@@ -402,7 +404,7 @@ impl RuntimeCore {
     /// Synchronizes `UploadPrefixTracker` after an in-place shape splice (`try_splice_active_shapes`
     /// or `try_splice_dirty_versioned_shapes`), emitting a certified `[0..prefix_len)` (and
     /// optional trailing `suffix_len` when `!any_delta`) proof instead of `NoCandidate`.
-    #[doc(hidden)] pub fn finish_upload_prefix_splice(
+    fn finish_upload_prefix_splice(
         &mut self,
         pre: (u64, usize),
         dirty: (usize, usize),
@@ -509,7 +511,7 @@ impl RuntimeCore {
     /// Synchronizes `UploadPrefixTracker` after an idle-skipped frame (`try_skip_idle_build`),
     /// either certifying the unchanged prefix/suffix around in-place quiet loop patches or
     /// emitting a zero-scan identity proof keeping `active_stream_gen` intact when nothing moved.
-    #[doc(hidden)] pub fn sync_quiet_idle_upload_prefix(
+    fn sync_quiet_idle_upload_prefix(
         &mut self,
         patched: &[u32],
         pre: (u64, usize),
@@ -598,7 +600,7 @@ impl RuntimeCore {
     }
 
     /// Widens `(abs_start, abs_end)` around any ancestor (or self) opening a `KIND_LAYER` scope.
-    #[doc(hidden)] pub fn outer_layer_bounds_for_node(
+    fn outer_layer_bounds_for_node(
         &self,
         node_idx: usize,
         abs_start: usize,
@@ -625,7 +627,7 @@ impl RuntimeCore {
     /// uploaded baseline paint ID so `write_instances` and `arm_loop_inline_damage` hit the `O(K)`
     /// `patched` fast path instead of mismatching against the unsubmitted `paint_count()`.
     #[inline]
-    #[doc(hidden)] pub fn upload_baseline_paint(&self, looped: bool) -> u64 {
+    fn upload_baseline_paint(&self, looped: bool) -> u64 {
         if looped {
             let t = &self.paint.fast.upload_prefix;
             if t.uploaded_paint != 0 && t.uploaded_len == self.instances.len() {
@@ -642,7 +644,7 @@ impl RuntimeCore {
     /// so intervening `Unchanged` frames that skip GPU submission can re-anchor to the renderer's
     /// live shadow baseline instead of triggering `RejectReason::StreamOrPaintMismatch`.
     #[inline]
-    #[doc(hidden)] pub fn note_upload_prefix_submitted(
+    fn note_upload_prefix_submitted(
         &mut self,
         paint: u64,
         proof: Option<crate::render::UploadPrefixProof>,
@@ -671,7 +673,7 @@ impl RuntimeCore {
     /// exact length and digest of the uploaded stream, so the next `build()` certifies clean spans
     /// against bit-identical `PaintKeep::instances` bytes.
     #[inline]
-    #[doc(hidden)] pub fn restore_unchanged_upload_prefix(&mut self) {
+    fn restore_unchanged_upload_prefix(&mut self) {
         if self.paint.is_snapshot() {
             return;
         }
@@ -696,7 +698,7 @@ impl RuntimeCore {
     /// stream, lazily materializing the proof from the latest build snapshot at most once and
     /// including synchronized bit-63 patched proofs for `looped == true` frames.
     #[inline]
-    #[doc(hidden)] pub fn upload_prefix_proof(
+    fn upload_prefix_proof(
         &self,
         looped: bool,
     ) -> Option<crate::render::UploadPrefixProof> {
@@ -716,7 +718,7 @@ impl RuntimeCore {
         })
     }
 
-    #[doc(hidden)] pub fn custom_layer_draw_bounds(&self, max_inst: usize) -> (usize, usize) {
+    fn custom_layer_draw_bounds(&self, max_inst: usize) -> (usize, usize) {
         let (mut limit, mut floor) = (max_inst, 0usize);
         let mut note = |idx: u32| {
             let i = idx as usize;
@@ -776,4 +778,31 @@ impl RuntimeCore {
         }
         Some((0, self.instances.len()))
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildUploadPrefixCoreExt {
+    fn make_upload_prefix_proof_with_meta(&self, base: (u64, u64, usize), next_stream_gen: u64, r: spans::CertifiedUploadRanges, meta: (u32, [u32; 2], u64)) -> crate::render::UploadPrefixProof;
+    fn make_upload_prefix_proof_ranges(&self, base: (u64, u64, usize), next_stream_gen: u64, ranges: spans::CertifiedUploadRanges) -> crate::render::UploadPrefixProof;
+    fn make_upload_prefix_proof(&self, base: (u64, u64, usize), next_stream_gen: u64, edges: (usize, usize), prefix_has_layers: bool, proof_compared: u64) -> crate::render::UploadPrefixProof;
+    fn cert_frame_preconditions(&self) -> bool;
+    fn upload_prefix_build_eligible(&self) -> bool;
+    fn first_paint_child(&self, tree_order: bool, parent: Option<usize>, n: usize) -> Option<usize>;
+    fn next_paint_sibling(&self, tree_order: bool, cur: usize, end: usize, parent_end: usize) -> Option<usize>;
+    fn begin_upload_prefix_frame(&mut self);
+    fn finish_upload_prefix_frame(&mut self);
+    fn ensure_pending_upload_prefix_proof(&self);
+    fn compute_retained_exit_certified_upload_prefix(&self, prev: retained::PrevRetainedUpload) -> spans::CertifiedUploadRanges;
+    fn sync_loop_step_upload_prefix(&mut self, patched: &[u32], spliced_pre: Option<(u64, usize)>);
+    fn note_upload_prefix_loop_patch(&mut self, patched: &[u32]);
+    fn finish_upload_prefix_splice(&mut self, pre: (u64, usize), dirty: (usize, usize), any_delta: bool, check_enclosing_layers: bool, allow_promote_hold: bool);
+    fn sync_quiet_idle_upload_prefix(&mut self, patched: &[u32], pre: (u64, usize));
+    fn certified_clean_prefix_suffix(&self, base_len: usize, arg0: (usize, usize), any_delta: bool, arg1: (usize, usize)) -> (usize, usize, bool);
+    fn outer_layer_bounds_for_node(&self, node_idx: usize, abs_start: usize, abs_end: usize) -> (usize, usize);
+    fn upload_baseline_paint(&self, looped: bool) -> u64;
+    fn note_upload_prefix_submitted(&mut self, paint: u64, proof: Option<crate::render::UploadPrefixProof>, len: usize);
+    fn restore_unchanged_upload_prefix(&mut self);
+    fn upload_prefix_proof(&self, looped: bool) -> Option<crate::render::UploadPrefixProof>;
+    fn custom_layer_draw_bounds(&self, max_inst: usize) -> (usize, usize);
+    fn enclosing_layer_bounds_for_instance(&self, inst_idx: usize) -> Option<(usize, usize)>;
 }

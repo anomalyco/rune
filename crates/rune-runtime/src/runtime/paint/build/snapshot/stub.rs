@@ -7,6 +7,8 @@
 //! the full snapshot recorder and `step_headless` modules.
 
 #![forbid(unsafe_code)]
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use super::super::*;
 use super::types::{FrameSnapshot, SnapshotFrame, UnsupportedPaint};
@@ -80,8 +82,8 @@ impl paint_state::PaintState {
     Some(open_turned_layer(instances, layers, (i, surfaces), rect, turn, clips))
 }
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame {
+impl PaintBuildSnapshotStubCoreExt for RuntimeCore {
+    fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame {
         let animating = self.frame(app, dt);
         SnapshotFrame {
             animating,
@@ -100,7 +102,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn step_headless(&mut self, app: &mut dyn AppDriver, dt: f64) -> bool {
+    fn step_headless(&mut self, app: &mut dyn AppDriver, dt: f64) -> bool {
         let was_built = self.tree.built && self.tree.built_matches();
         let build_gen0 = self.tree.build_gen;
         let commits0 = self.commit.commits;
@@ -120,17 +122,17 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn headless_shown_pixels_current(&self) -> bool {
+    fn headless_shown_pixels_current(&self) -> bool {
         true
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn has_dirty_headless_shape(&self, _active_only: bool) -> bool {
+    fn has_dirty_headless_shape(&self, _active_only: bool) -> bool {
         false
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn paint_or_snapshot_node_box(
+    fn paint_or_snapshot_node_box(
         &mut self,
         node: primitives::NodePaint<'_>,
     ) -> (Option<usize>, Option<usize>, [f32; 4]) {
@@ -138,11 +140,11 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn snapshot_drag_preview(&mut self) {}
+    fn snapshot_drag_preview(&mut self) {}
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_tooltip(
+    fn snapshot_tooltip(
         &mut self,
         _r_px: [f32; 4],
         bounds_pt: [f32; 4],
@@ -160,7 +162,7 @@ impl RuntimeCore {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_tooltip_rows(
+    fn snapshot_tooltip_rows(
         &mut self,
         _rows: &[crate::runtime::input::help::draw::TipRow],
         _full: [f32; 4],
@@ -174,7 +176,7 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn snapshot_reopen_raised_layers(
+    fn snapshot_reopen_raised_layers(
         &mut self,
         _node_parent: Option<usize>,
         _stop_at: Option<usize>,
@@ -185,14 +187,14 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn snapshot_close_layers(
+    fn snapshot_close_layers(
         &mut self,
         _to_parent: Option<Option<usize>>,
     ) {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn snapshot_open_node_layers(
+    fn snapshot_open_node_layers(
         &mut self,
         _node: NodeLayers<'_>,
     ) -> LayerScope {
@@ -200,7 +202,7 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn snapshot_apply_brightness(
+    fn snapshot_apply_brightness(
         &mut self,
         _i: usize,
         _brightness: f32,
@@ -208,10 +210,27 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn snapshot_apply_color_matrix(
+    fn snapshot_apply_color_matrix(
         &mut self,
         _i: usize,
         _matrix: crate::color_matrix::ColorMatrix,
     ) {
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSnapshotStubCoreExt {
+    fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame;
+    fn step_headless(&mut self, app: &mut dyn AppDriver, dt: f64) -> bool;
+    fn headless_shown_pixels_current(&self) -> bool;
+    fn has_dirty_headless_shape(&self, _active_only: bool) -> bool;
+    fn paint_or_snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) -> (Option<usize>, Option<usize>, [f32; 4]);
+    fn snapshot_drag_preview(&mut self);
+    fn snapshot_tooltip(&mut self, _r_px: [f32; 4], bounds_pt: [f32; 4], _radius_pt: f32, _fill: Color, _ring: Option<(f32, Color)>, _alpha: f32, _s: f32, _has_shadow: bool, _has_arrow: bool, _has_content: bool) -> [f32; 4];
+    fn snapshot_tooltip_rows(&mut self, _rows: &[crate::runtime::input::help::draw::TipRow], _full: [f32; 4], _pivot: [f32; 2], _wrap: f32, _k: f32, _alpha: f32, _s: f32, _look: &crate::HelpLook);
+    fn snapshot_reopen_raised_layers(&mut self, _node_parent: Option<usize>, _stop_at: Option<usize>, _pinh: &mut Inh, _pinh_clips: &mut ([f32; 4], [f32; 4]), _pcold: &mut InhCold);
+    fn snapshot_close_layers(&mut self, _to_parent: Option<Option<usize>>);
+    fn snapshot_open_node_layers(&mut self, _node: NodeLayers<'_>) -> LayerScope;
+    fn snapshot_apply_brightness(&mut self, _i: usize, _brightness: f32);
+    fn snapshot_apply_color_matrix(&mut self, _i: usize, _matrix: crate::color_matrix::ColorMatrix);
 }

@@ -1,8 +1,10 @@
 //! Paint a resolved node into the isolated target and store what its children inherit.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
-impl RuntimeCore {
+impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
     /// Checks whether every descendant in `i + 1..end` is provably invisible under `clip` (empty
     /// or strictly outside `vp` by `clip_gap > 2.0`), or strictly contained inside unclipped
     /// offscreen `screen_r` (`screen_gap > 4.0`) with zero out-of-flow or excess-bleed children.
@@ -157,7 +159,7 @@ impl RuntimeCore {
         Some(end)
     }
 
-    #[doc(hidden)] pub fn paint_isolated_node(
+    fn paint_isolated_node(
         &mut self,
         pass: &mut PaintPass,
         target: &mut CaptureTarget,
@@ -751,4 +753,10 @@ impl RuntimeCore {
         }
         Ok(None)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildScaledWalkNodeCoreExt {
+    fn try_cull_offscreen_subtree(&self, pass: &PaintPass, i: usize, p: &rune_motion::Presented, screen_r: [f32; 4], clip: [f32; 4], vp: [f32; 4], blur: f32, sc: f32, own_sc: f32, anchor: [f32; 2], anchor_to: [f32; 2], size_frac: [Option<f32>; 2], screen_units: crate::el::ScreenScale, screen_fit: pose::ScreenFit, row_h: f32, mask: f32, visible: bool) -> Option<usize>;
+    fn paint_isolated_node(&mut self, pass: &mut PaintPass, target: &mut CaptureTarget, node: IsolatedNode<'_>, pcold_buf: &mut Option<InhCold>, next: Option<usize>) -> Result<Option<usize>, String>;
 }

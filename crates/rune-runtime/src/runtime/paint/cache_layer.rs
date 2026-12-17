@@ -1,5 +1,7 @@
 //! `El::cache` offscreen raster caching: subtree eligibility and state hashing before paint,
 //! and bounds/signature sealing when a cached layer closes.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::hash::{Hash, Hasher};
 
 use super::*;
@@ -177,9 +179,9 @@ impl NodeCache {
     }
 }
 
-impl RuntimeCore {
+impl PaintCacheLayerCoreExt for RuntimeCore {
     #[inline]
-    #[doc(hidden)] pub fn prepare_cache_layers(
+    fn prepare_cache_layers(
         &mut self,
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
@@ -472,7 +474,7 @@ impl RuntimeCore {
         mask
     }
 
-    #[doc(hidden)] pub fn node_has_live_animated_icon_impl(
+    fn node_has_live_animated_icon_impl(
         text: &mut crate::text::TextSystem,
         scene: &rune_motion::Scene,
         paint: &super::state::PaintState,
@@ -511,6 +513,15 @@ impl RuntimeCore {
             })
         })
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintCacheLayerCoreExt {
+    fn prepare_cache_layers(&mut self, sel_ranges: &[(usize, usize, usize)], mark_ranges: &[(usize, usize, usize)], default_ring: Option<usize>) -> u64;
+    fn prepare_cache_layers_cold(&mut self, sel_ranges: &[(usize, usize, usize)], mark_ranges: &[(usize, usize, usize)], default_ring: Option<usize>) -> u64;
+    fn fold_scoped_cache_state(&mut self, sel_ranges: &[(usize, usize, usize)], mark_ranges: &[(usize, usize, usize)]);
+    fn focus_paint_mask(&self, i: usize, f: FocusFrame<'_>) -> u8;
+    fn node_has_live_animated_icon_impl(text: &mut crate::text::TextSystem, scene: &rune_motion::Scene, paint: &super::state::PaintState, t: f64, n: &Node) -> bool;
 }
 
 #[inline]

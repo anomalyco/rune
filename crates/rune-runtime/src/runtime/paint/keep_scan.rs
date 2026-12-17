@@ -1,6 +1,8 @@
 //! What paint keep asks of each node: its own key, what its fields say, and what the runtime
 //! holds for it besides them.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[path = "keep_scan/invalidation.rs"]

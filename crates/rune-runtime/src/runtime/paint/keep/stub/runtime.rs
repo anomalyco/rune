@@ -1,5 +1,7 @@
 //! Stub `PaintState` and `RuntimeCore` methods when compiled without `retained-paint`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use crate::runtime::key_index::KeyIndex;
 
 use super::*;
@@ -335,9 +337,9 @@ impl state::PaintState {
     }
 }
 
-impl RuntimeCore {
+impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     #[inline]
-    #[doc(hidden)] pub fn keep_begin(
+    fn keep_begin(
         &mut self,
         _tree_order: bool,
         _vp: [f32; 4],
@@ -350,12 +352,12 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn keep_open(&mut self, _i: usize, _glyphs: usize) {
+    fn keep_open(&mut self, _i: usize, _glyphs: usize) {
         self.paint.keep.node_unquantized_tri = false;
     }
 
     #[inline]
-    #[doc(hidden)] pub fn keep_swap(&mut self) {
+    fn keep_swap(&mut self) {
         self.paint.keep.cycles.begin(self.commit.commits);
         self.instances.clear();
         if self.track_marks {
@@ -368,7 +370,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn keep_reset_retry(&mut self) {
+    fn keep_reset_retry(&mut self) {
         let k = &mut self.paint.keep;
         k.cycles.begin(self.commit.commits);
         k.retained.clear_cur();
@@ -378,7 +380,7 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn keep_painted(
+    fn keep_painted(
         &mut self,
         _i: usize,
         _painted_ok: bool,
@@ -390,7 +392,7 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn keep_close(
+    fn keep_close(
         &mut self,
         _parent: Option<Option<usize>>,
         _layers: &mut Vec<(usize, usize, usize)>,
@@ -400,7 +402,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn keep_end(&mut self) {
+    fn keep_end(&mut self) {
         let n = self.tree.nodes.len();
         let k = &mut self.paint.keep;
         k.moved.clear();
@@ -410,7 +412,7 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn keep_or_paint(
+    fn keep_or_paint(
         &mut self,
         _i: usize,
         _pinh: &Inh,
@@ -423,7 +425,7 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn try_skip_offscreen_subtree(
+    fn try_skip_offscreen_subtree(
         &mut self,
         _i: usize,
         _pinh: &Inh,
@@ -439,7 +441,7 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn try_skip_deferred_cull_run(
+    fn try_skip_deferred_cull_run(
         &mut self,
         _i: usize,
         _node_parent: Option<usize>,
@@ -450,7 +452,7 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn apply_keep_leaf_splice(
+    fn apply_keep_leaf_splice(
         &mut self,
         _i: usize,
         _delta: isize,
@@ -460,7 +462,7 @@ impl RuntimeCore {
     ) {
     }
 
-    #[doc(hidden)] pub fn needs_gpu_element_label(
+    fn needs_gpu_element_label(
         &self,
         why: crate::render::cpu_boot::NeedsGpu,
         instance_index: Option<usize>,
@@ -478,7 +480,7 @@ impl RuntimeCore {
         (!label.is_empty()).then_some(label)
     }
 
-    #[doc(hidden)] pub fn arm_dot_cycle_wake(
+    fn arm_dot_cycle_wake(
         &mut self,
         spec: &crate::DotCycle,
         wakes: bool,
@@ -519,7 +521,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn paint_dot_cycle(
+    fn paint_dot_cycle(
         &mut self,
         p: cycle::dot_cycle::DotCyclePaint<'_>,
     ) {
@@ -573,7 +575,7 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn rebase_retained_dot_cycles(
+    fn rebase_retained_dot_cycles(
         _k: &mut PaintKeep,
         _start_node: usize,
         _end_node: usize,
@@ -583,77 +585,77 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
+    fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
         if let Some(dt) = self.paint.dot_cycle_ambient.take() {
             *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
         }
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn wants_leaf_opacity_slot(&self, _i: usize) -> bool {
+    fn wants_leaf_opacity_slot(&self, _i: usize) -> bool {
         false
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn maybe_open_cycle_layer(
+    fn maybe_open_cycle_layer(
         &mut self,
         _info: cycle::CycleLayerOpen,
     ) {
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn maybe_record_leaf_cycle(
+    fn maybe_record_leaf_cycle(
         &mut self,
         _info: cycle::LeafCycleInfo,
     ) {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn quiet_scene_and_moved_clean(&self) -> bool {
+    fn quiet_scene_and_moved_clean(&self) -> bool {
         self.scene.changed().is_empty() && self.paint.keep.moved.is_empty()
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn has_hard_caret_slot(&self) -> bool {
+    fn has_hard_caret_slot(&self) -> bool {
         false
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn has_running_painted_loop(&self) -> bool {
+    fn has_running_painted_loop(&self) -> bool {
         self.paint.fast.had_painted_loop
     }
     #[inline]
-    #[doc(hidden)] pub fn quiet_moved_clean(&self) -> bool {
+    fn quiet_moved_clean(&self) -> bool {
         self.paint.keep.moved.is_empty()
     }
     #[inline]
-    #[doc(hidden)] pub fn has_dynamic_or_unowned_element_shader(&self) -> bool {
+    fn has_dynamic_or_unowned_element_shader(&self) -> bool {
         !self.paint.element_shaders().is_empty()
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn quiet_loop_slots_eligible(&self) -> bool {
+    fn quiet_loop_slots_eligible(&self) -> bool {
         false
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn try_patch_quiet_loops(
+    fn try_patch_quiet_loops(
         &mut self,
         _has_dirty_shapes: bool,
     ) -> Option<bool> {
         None
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn record_scroll_slots(&mut self, _vp: [f32; 4]) {}
+    fn record_scroll_slots(&mut self, _vp: [f32; 4]) {}
 
     #[inline]
-    #[doc(hidden)] pub fn cycle_paint(&self) -> (u64, Vec<u32>) {
+    fn cycle_paint(&self) -> (u64, Vec<u32>) {
         (self.paint.keep.cycles.paint, Vec::new())
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn cycle_shape_spliced(&self) -> bool {
+    fn cycle_shape_spliced(&self) -> bool {
         false
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn paint_count(&self) -> u64 {
+    fn paint_count(&self) -> u64 {
         self.paint.keep.cycles.paint
     }
     #[inline]
-    #[doc(hidden)] pub fn instances_digest_key(&self) -> (u64, u64, u64, usize) {
+    fn instances_digest_key(&self) -> (u64, u64, u64, usize) {
         (
             self.tree.build_gen,
             self.paint_count(),
@@ -662,11 +664,11 @@ impl RuntimeCore {
         )
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn loop_step(&mut self, _dt: f64) -> Result<Vec<u32>, &'static str> {
+    fn loop_step(&mut self, _dt: f64) -> Result<Vec<u32>, &'static str> {
         Err("retained-paint disabled")
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn loop_step_into(
+    fn loop_step_into(
         &mut self,
         _dt: f64,
         _out: &mut Vec<u32>,
@@ -674,63 +676,63 @@ impl RuntimeCore {
         Err("retained-paint disabled")
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn loop_step_checked(&mut self, _dt: f64) -> Result<Vec<u32>, &'static str> {
+    fn loop_step_checked(&mut self, _dt: f64) -> Result<Vec<u32>, &'static str> {
         Err("retained-paint disabled")
     }
     #[inline]
-    #[doc(hidden)] pub fn set_paint_keep_copies(&mut self, copies: bool) {
+    fn set_paint_keep_copies(&mut self, copies: bool) {
         self.paint.set_paint_keep_copies(copies);
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn loop_check_on(&self) -> bool {
+    fn loop_check_on(&self) -> bool {
         false
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn loop_checked(&mut self) -> Option<(usize, f32)> {
+    fn loop_checked(&mut self) -> Option<(usize, f32)> {
         None
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn icon_slots_ready_impl(&self) -> bool {
+    fn icon_slots_ready_impl(&self) -> bool {
         true
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn predict_icon_slots_impl(
+    fn predict_icon_slots_impl(
         &mut self,
         _t: f64,
         _predicted: &mut [Instance],
     ) {
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn sample_icon_slots_impl(
+    fn sample_icon_slots_impl(
         &mut self,
         _patched: &mut Vec<u32>,
     ) -> Option<f64> {
         None
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn close_retained_capture_slide(
+    fn close_retained_capture_slide(
         &mut self,
         _cap: &crate::present::OpenRetainedCapture,
     ) {
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn apply_retained_cycle_shifts(
+    fn apply_retained_cycle_shifts(
         &mut self,
         _bridge: &crate::present::PresentBridge,
         _frame: &crate::present::PresentedFrame,
     ) {
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn paint_cycle_tick(&mut self) -> bool {
+    fn paint_cycle_tick(&mut self) -> bool {
         false
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn begin_upload_prefix_frame(&mut self) {}
+    fn begin_upload_prefix_frame(&mut self) {}
     #[inline(always)]
-    #[doc(hidden)] pub fn finish_upload_prefix_frame(&mut self) {}
+    fn finish_upload_prefix_frame(&mut self) {}
     #[inline(always)]
-    #[doc(hidden)] pub fn finish_upload_prefix_splice(
+    fn finish_upload_prefix_splice(
         &mut self,
         _pre: (u64, usize),
         _dirty: (usize, usize),
@@ -740,14 +742,14 @@ impl RuntimeCore {
     ) {
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn sync_quiet_idle_upload_prefix(
+    fn sync_quiet_idle_upload_prefix(
         &mut self,
         _patched: &[u32],
         _pre: (u64, usize),
     ) {
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn outer_layer_bounds_for_node(
+    fn outer_layer_bounds_for_node(
         &self,
         _node_idx: usize,
         abs_start: usize,
@@ -756,11 +758,11 @@ impl RuntimeCore {
         (abs_start, abs_end)
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn upload_baseline_paint(&self, _looped: bool) -> u64 {
+    fn upload_baseline_paint(&self, _looped: bool) -> u64 {
         self.paint_count()
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn note_upload_prefix_submitted(
+    fn note_upload_prefix_submitted(
         &mut self,
         _paint: u64,
         _proof: Option<crate::render::UploadPrefixProof>,
@@ -768,23 +770,82 @@ impl RuntimeCore {
     ) {
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn restore_unchanged_upload_prefix(&mut self) {}
+    fn restore_unchanged_upload_prefix(&mut self) {}
     #[inline(always)]
-    #[doc(hidden)] pub fn upload_prefix_proof(
+    fn upload_prefix_proof(
         &self,
         _looped: bool,
     ) -> Option<crate::render::UploadPrefixProof> {
         None
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn record_active_retained_upload_sig(
+    fn record_active_retained_upload_sig(
         &mut self,
         _bridge: &crate::present::PresentBridge,
         _frame: &crate::present::PresentedFrame,
     ) {
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn clear_active_retained_upload_sig(&mut self) {}
+    fn clear_active_retained_upload_sig(&mut self) {}
     #[inline(always)]
-    #[doc(hidden)] pub fn record_retained_upload_prefix_baseline(&mut self) {}
+    fn record_retained_upload_prefix_baseline(&mut self) {}
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintKeepStubRuntimeCoreExt {
+    fn keep_begin(&mut self, _tree_order: bool, _vp: [f32; 4], _default_ring: Option<usize>, _sel: &[(usize, usize, usize)], _marks: &[(usize, usize, usize)]);
+    fn keep_open(&mut self, _i: usize, _glyphs: usize);
+    fn keep_swap(&mut self);
+    fn keep_reset_retry(&mut self);
+    fn keep_painted(&mut self, _i: usize, _painted_ok: bool, _shift_node: Option<ShiftNode>);
+    fn keep_close(&mut self, _parent: Option<Option<usize>>, _layers: &mut Vec<(usize, usize, usize)>, _active_cache: &mut Option<ActiveCache>, _glyph_count: &mut usize);
+    fn keep_end(&mut self);
+    fn keep_or_paint(&mut self, _i: usize, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _glyph_count: &mut usize, _tree_order: bool) -> Option<usize>;
+    fn try_skip_offscreen_subtree(&mut self, _i: usize, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32, _tree_order: bool) -> Option<usize>;
+    fn try_skip_deferred_cull_run(&mut self, _i: usize, _node_parent: Option<usize>, _vp: [f32; 4], _tree_order: bool) -> Option<usize>;
+    fn apply_keep_leaf_splice(&mut self, _i: usize, _delta: isize, _new_insts: &[Instance], _spliced_rev: u64, _shape_flags: crate::runtime::paint::shape::ShapeEmitFlags);
+    fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String>;
+    fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f64>>);
+    fn paint_dot_cycle(&mut self, p: cycle::dot_cycle::DotCyclePaint<'_>);
+    fn rebase_retained_dot_cycles(_k: &mut PaintKeep, _start_node: usize, _end_node: usize, _inst_start: usize, _slot: u8);
+    fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>);
+    fn wants_leaf_opacity_slot(&self, _i: usize) -> bool;
+    fn maybe_open_cycle_layer(&mut self, _info: cycle::CycleLayerOpen);
+    fn maybe_record_leaf_cycle(&mut self, _info: cycle::LeafCycleInfo);
+    fn quiet_scene_and_moved_clean(&self) -> bool;
+    fn has_hard_caret_slot(&self) -> bool;
+    fn has_running_painted_loop(&self) -> bool;
+    fn quiet_moved_clean(&self) -> bool;
+    fn has_dynamic_or_unowned_element_shader(&self) -> bool;
+    fn quiet_loop_slots_eligible(&self) -> bool;
+    fn try_patch_quiet_loops(&mut self, _has_dirty_shapes: bool) -> Option<bool>;
+    fn record_scroll_slots(&mut self, _vp: [f32; 4]);
+    fn cycle_paint(&self) -> (u64, Vec<u32>);
+    fn cycle_shape_spliced(&self) -> bool;
+    fn paint_count(&self) -> u64;
+    fn instances_digest_key(&self) -> (u64, u64, u64, usize);
+    fn loop_step(&mut self, _dt: f64) -> Result<Vec<u32>, &'static str>;
+    fn loop_step_into(&mut self, _dt: f64, _out: &mut Vec<u32>) -> Result<(), &'static str>;
+    fn loop_step_checked(&mut self, _dt: f64) -> Result<Vec<u32>, &'static str>;
+    fn set_paint_keep_copies(&mut self, copies: bool);
+    fn loop_check_on(&self) -> bool;
+    fn loop_checked(&mut self) -> Option<(usize, f32)>;
+    fn icon_slots_ready_impl(&self) -> bool;
+    fn predict_icon_slots_impl(&mut self, _t: f64, _predicted: &mut [Instance]);
+    fn sample_icon_slots_impl(&mut self, _patched: &mut Vec<u32>) -> Option<f64>;
+    fn close_retained_capture_slide(&mut self, _cap: &crate::present::OpenRetainedCapture);
+    fn apply_retained_cycle_shifts(&mut self, _bridge: &crate::present::PresentBridge, _frame: &crate::present::PresentedFrame);
+    fn paint_cycle_tick(&mut self) -> bool;
+    fn begin_upload_prefix_frame(&mut self);
+    fn finish_upload_prefix_frame(&mut self);
+    fn finish_upload_prefix_splice(&mut self, _pre: (u64, usize), _dirty: (usize, usize), _any_delta: bool, _check_enclosing_layers: bool, _allow_promote_hold: bool);
+    fn sync_quiet_idle_upload_prefix(&mut self, _patched: &[u32], _pre: (u64, usize));
+    fn outer_layer_bounds_for_node(&self, _node_idx: usize, abs_start: usize, abs_end: usize) -> (usize, usize);
+    fn upload_baseline_paint(&self, _looped: bool) -> u64;
+    fn note_upload_prefix_submitted(&mut self, _paint: u64, _proof: Option<crate::render::UploadPrefixProof>, _len: usize);
+    fn restore_unchanged_upload_prefix(&mut self);
+    fn upload_prefix_proof(&self, _looped: bool) -> Option<crate::render::UploadPrefixProof>;
+    fn record_active_retained_upload_sig(&mut self, _bridge: &crate::present::PresentBridge, _frame: &crate::present::PresentedFrame);
+    fn clear_active_retained_upload_sig(&mut self);
+    fn record_retained_upload_prefix_baseline(&mut self);
 }

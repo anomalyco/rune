@@ -1,6 +1,8 @@
 //! Painter-stream instances for what CSS layers between an element's background and its border:
 //! the fill drawn on its own under the ring, and inset shadows inside the border
 //! (`El::border`, `El::box_shadow`).
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 /// `rect` and its signed `radii` brought in by `by` device pixels on each side, `[top, right,
@@ -83,11 +85,11 @@ use super::*;
     }
 }
 
-impl RuntimeCore {
+impl PaintBorderCoreExt for RuntimeCore {
     /// Active snapped device-pixel border inset `[top, right, bottom, left]` for ancestor `p`,
     /// matching `paint_node_box`'s visible-border check. Returns `[0.0; 4]` when unbordered or
     /// transparent.
-    #[doc(hidden)] pub fn node_active_border_inset_px(&self, p: usize, s: f32) -> [f32; 4] {
+    fn node_active_border_inset_px(&self, p: usize, s: f32) -> [f32; 4] {
         let n = &self.tree.nodes[p];
         if n.vis.border_width() <= 0.0 {
             return [0.0; 4];
@@ -152,6 +154,11 @@ impl RuntimeCore {
             .map(|ws| ws.map(|v| pixel_snap::line_width(v * s) * stroke_user_sc))
             .unwrap_or([bw; 4])
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBorderCoreExt {
+    fn node_active_border_inset_px(&self, p: usize, s: f32) -> [f32; 4];
 }
 
 /// The fill of the bordered box `boxed` (its `ring` instance with the fill set) drawn without

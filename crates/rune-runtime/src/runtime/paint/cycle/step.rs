@@ -1,6 +1,8 @@
 //! Loop-only step execution (`RuntimeCore::loop_step`), parity verification (`loop_checked`),
 //! rotation/icon slot sampling, and wake re-arming split from `cycle.rs`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 #[path = "step/retained.rs"]
 #[doc(hidden)] pub mod retained;
 #[path = "step/tick.rs"]
@@ -68,10 +70,10 @@ impl CyclePaint {
     }
 }
 
-impl RuntimeCore {
+impl PaintCycleStepCoreExt for RuntimeCore {
     /// The paint the instances come from, and the instances a loop-only step changes (ascending).
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    #[doc(hidden)] pub fn cycle_paint(&self) -> (u64, Vec<u32>) {
+    fn cycle_paint(&self) -> (u64, Vec<u32>) {
         let c = &self.paint.keep.cycles;
         let mut out = Vec::with_capacity(c.slots.len());
         for s in &c.slots {
@@ -88,24 +90,24 @@ impl RuntimeCore {
     /// Whether the last step spliced a passive `El::shape_with_rev` revision in place. Such an
     /// instance keeps its index, so the host cannot tell it changed from the slot list alone.
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_arch = "wasm32")), allow(dead_code))]
-    #[doc(hidden)] pub fn cycle_shape_spliced(&self) -> bool {
+    fn cycle_shape_spliced(&self) -> bool {
         self.paint.keep.cycles.shape_spliced
     }
 
     /// The paint the instances come from.
-    #[doc(hidden)] pub fn paint_count(&self) -> u64 {
+    fn paint_count(&self) -> u64 {
         self.paint.keep.cycles.paint
     }
 
     /// Stamp uniquely identifying the current contents of `self.instances` across full `build()`
     /// passes, `El::shape_with_rev` in-place splices, retained-present recomposites, and `loop_step`.
     #[inline]
-    #[doc(hidden)] pub fn instances_digest_key(&self) -> (u64, u64, u64, usize) {
+    fn instances_digest_key(&self) -> (u64, u64, u64, usize) {
         (self.tree.build_gen, self.paint_count(), self.paint.fast.loop_steps, self.instances.len())
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn bump_loop_steps_for_test(&mut self) {
+    fn bump_loop_steps_for_test(&mut self) {
         self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
     }
 
@@ -116,7 +118,7 @@ impl RuntimeCore {
     /// view, layout or paint). Returns the instances it wrote (ascending), or why it takes an
     /// ordinary frame: anything else is due (input, a wake, a timer, a commit, other motion), a
     /// loop on screen is one a step can't draw, or a step would show or hide anything.
-    #[doc(hidden)] pub fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
+    fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
         let mut patched = Vec::new();
         self.loop_step_with_check_into(dt, checking(), &mut patched)?;
         Ok(patched)
@@ -126,7 +128,7 @@ impl RuntimeCore {
     /// ascending patched instance indices into caller-owned `out`, retaining its capacity across
     /// frames.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn loop_step_into(
+    fn loop_step_into(
         &mut self,
         dt: f64,
         out: &mut Vec<u32>,
@@ -136,35 +138,35 @@ impl RuntimeCore {
 
     /// A loop-only step that only says what it would draw, for the ordinary frame that runs
     /// instead to be compared with (`loop_checked`), whether or not `RUNE_LOOP_CHECK` is set.
-    #[doc(hidden)] pub fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
+    fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
         let mut patched = Vec::new();
         self.loop_step_with_check_into(dt, true, &mut patched)?;
         Ok(patched)
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn set_loop_check_clock(&mut self, clock: f64) {
+    fn set_loop_check_clock(&mut self, clock: f64) {
         self.paint.keep.cycles.check_clock = Some(clock);
     }
 
     #[inline]
-    #[doc(hidden)] pub fn set_paint_keep_copies(&mut self, copies: bool) {
+    fn set_paint_keep_copies(&mut self, copies: bool) {
         self.paint.set_paint_keep_copies(copies);
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn set_paint_keep_force_copy(&mut self, on: bool) {
+    fn set_paint_keep_force_copy(&mut self, on: bool) {
         self.paint.keep.force_copy = on;
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {
+    fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {
         let mut patched = Vec::new();
         self.loop_step_with_check_into(dt, check, &mut patched)?;
         Ok(patched)
     }
 
-    #[doc(hidden)] pub fn loop_step_with_check_into(
+    fn loop_step_with_check_into(
         &mut self,
         dt: f64,
         check: bool,
@@ -375,7 +377,7 @@ impl RuntimeCore {
     }
 
     /// `RUNE_LOOP_CHECK=1` is set (`checking`).
-    #[doc(hidden)] pub fn loop_check_on(&self) -> bool { checking() }
+    fn loop_check_on(&self) -> bool { checking() }
 
     /// Why a loop on screen has no slot or window (`loop_step`'s answer): the first such loop's
     /// reason, from what paint read.
@@ -423,7 +425,7 @@ impl RuntimeCore {
     /// ordinary frame that ran instead drew. The instances that differ, and by how much at most
     /// (the largest difference in any field, in pixels or colour; infinite when their number or
     /// soft edges differ). None when no step was checked.
-    #[doc(hidden)] pub fn loop_checked(&mut self) -> Option<(usize, f32)> {
+    fn loop_checked(&mut self) -> Option<(usize, f32)> {
         self.paint.keep.cycles.check_clock = None;
         self.paint.keep.cycles.check_t = None;
         let predicted = self.paint.keep.cycles.check.take()?;
@@ -449,7 +451,7 @@ impl RuntimeCore {
 
     /// A layer may have folded a primitive after its slot was observed. Never patch a different
     /// instance, even if the instance count stayed the same.
-    #[doc(hidden)] pub fn slots_hold(&self) -> bool {
+    fn slots_hold(&self) -> bool {
         let c = &self.paint.keep.cycles;
         c.slots.iter().all(|s| s.holds(&self.instances))
             && c.dot_cycles.iter().all(|s| s.holds(&self.instances))
@@ -463,7 +465,7 @@ impl RuntimeCore {
 
     /// The angle (radians) each recorded rotation slot takes at animation time `t`, or why a step
     /// can't draw it.
-    #[doc(hidden)] pub fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str> {
+    fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str> {
         let rotations = &self.paint.keep.cycles.rotations;
         if rotations.is_empty() {
             return Ok(Vec::new());
@@ -483,14 +485,14 @@ impl RuntimeCore {
 
     /// Writes each rotation slot's sampled angle into its `KIND_GLYPH` instance, preserving
     /// missed-drawable re-reporting for `loop_step` (`include_prior_dirty = true`).
-    #[doc(hidden)] pub fn apply_rotations(&mut self, turns: &[f32], patched: &mut Vec<u32>) {
+    fn apply_rotations(&mut self, turns: &[f32], patched: &mut Vec<u32>) {
         self.apply_rotations_with(turns, patched, true);
     }
 
     /// Writes each rotation slot's sampled angle into its `KIND_GLYPH` instance, reporting a slot
     /// in `patched` only when its `params[0]` bits changed (or when `include_prior_dirty` is true
     /// and the slot already mutated since the last full build).
-    #[doc(hidden)] pub fn apply_rotations_with(
+    fn apply_rotations_with(
         &mut self,
         turns: &[f32],
         patched: &mut Vec<u32>,
@@ -511,14 +513,14 @@ impl RuntimeCore {
 
     /// True when every recorded animated icon already has both double-buffered atlas slots on
     /// live (non-evicted) pages so `loop_step` never allocates or evicts a glyph page.
-    #[doc(hidden)] pub fn icon_slots_ready(&self) -> bool {
+    fn icon_slots_ready(&self) -> bool {
         if self.paint.keep.cycles.icons.is_empty() {
             return true;
         }
         crate::runtime::hooks::icon_slots_ready(self)
     }
 
-    #[doc(hidden)] pub fn icon_slots_ready_impl(&self) -> bool {
+    fn icon_slots_ready_impl(&self) -> bool {
         self.paint.keep.cycles.icons.iter().all(|s| {
             self.text.icon_anim_slots_ready_with_playback_source(&s.ic, s.sized, s.facing, s.stroke_scale, s.rate, s.playback, s.scope_id)
         })
@@ -534,7 +536,7 @@ impl RuntimeCore {
         crate::runtime::hooks::predict_icon_slots(self, t, predicted);
     }
 
-    #[doc(hidden)] pub fn predict_icon_slots_impl(&mut self, t: f64, predicted: &mut [Instance]) {
+    fn predict_icon_slots_impl(&mut self, t: f64, predicted: &mut [Instance]) {
         let count = self.paint.keep.cycles.icons.len();
         for idx in 0..count {
             let s = self.paint.keep.cycles.icons[idx].clone();
@@ -557,14 +559,14 @@ impl RuntimeCore {
     /// Evaluates animated SVG icon slots in place without rebuilding or walking the paint tree,
     /// patching only the `uv` and atlas page of instances whose quantized pixels actually changed
     /// and returning the earliest next animated-icon sample timestamp (in animation time).
-    #[doc(hidden)] pub fn sample_icon_slots(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
+    fn sample_icon_slots(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
         if self.paint.keep.cycles.icons.is_empty() {
             return None;
         }
         crate::runtime::hooks::sample_icon_slots(self, patched)
     }
 
-    #[doc(hidden)] pub fn sample_icon_slots_impl(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
+    fn sample_icon_slots_impl(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
         if self.paint.keep.cycles.icons.is_empty() {
             return None;
         }
@@ -621,7 +623,7 @@ impl RuntimeCore {
 
     /// Re-arms `loop_wake` to the earlier of any quantized GPU `DotCycle` boundary, any stepped
     /// ambient loop wake, and `icon_wake`.
-    #[doc(hidden)] pub fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
+    fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
         let prev_scroll_hold = self.motion.scroll_hold_wake();
         self.motion.clear_loop_wake();
         let c = &self.paint.keep.cycles;
@@ -669,7 +671,7 @@ impl RuntimeCore {
 
     /// Samples each cycle at the clock into its slot, re-reporting previously-mutated slots for
     /// missed-drawable safety (`loop_step` / `paint_cycle_tick`).
-    #[doc(hidden)] pub fn sample_cycle_slots(&mut self, patched: &mut Vec<u32>) {
+    fn sample_cycle_slots(&mut self, patched: &mut Vec<u32>) {
         self.sample_cycle_slots_with(patched, true);
     }
 
@@ -681,7 +683,7 @@ impl RuntimeCore {
     /// quiet polls between stepped ticks. When `include_prior_dirty` is `true` (`loop_step` /
     /// `paint_cycle_tick`), any slot already mutated since the last full build is also re-reported
     /// so a renderer that missed an earlier drawable redraws every diverged slot.
-    #[doc(hidden)] pub fn sample_cycle_slots_with(
+    fn sample_cycle_slots_with(
         &mut self,
         patched: &mut Vec<u32>,
         include_prior_dirty: bool,
@@ -767,7 +769,7 @@ impl RuntimeCore {
 
 
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-    #[doc(hidden)] pub fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan) {
+    fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan) {
         let c = &self.paint.keep.cycles;
         let any_slide = c.slides.iter().any(|sl| sl.has_rewind_target);
         let any_track = opacity_plan.track_updates.iter().chain(&opacity_plan.live_updates)
@@ -797,4 +799,43 @@ impl RuntimeCore {
         self.paint.keep.cycles.rewind_changed = changed;
         self.paint.keep.cycles.rewind_deltas = deltas;
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintCycleStepCoreExt {
+    fn cycle_paint(&self) -> (u64, Vec<u32>);
+    fn cycle_shape_spliced(&self) -> bool;
+    fn paint_count(&self) -> u64;
+    fn instances_digest_key(&self) -> (u64, u64, u64, usize);
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn bump_loop_steps_for_test(&mut self);
+    fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str>;
+    fn loop_step_into(&mut self, dt: f64, out: &mut Vec<u32>) -> Result<(), &'static str>;
+    fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str>;
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn set_loop_check_clock(&mut self, clock: f64);
+    fn set_paint_keep_copies(&mut self, copies: bool);
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn set_paint_keep_force_copy(&mut self, on: bool);
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str>;
+    fn loop_step_with_check_into(&mut self, dt: f64, check: bool, patched: &mut Vec<u32>) -> Result<(), &'static str>;
+    fn loop_check_on(&self) -> bool;
+    fn loop_refusal(&self) -> &'static str;
+    fn loop_checked(&mut self) -> Option<(usize, f32)>;
+    fn slots_hold(&self) -> bool;
+    fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str>;
+    fn apply_rotations(&mut self, turns: &[f32], patched: &mut Vec<u32>);
+    fn apply_rotations_with(&mut self, turns: &[f32], patched: &mut Vec<u32>, include_prior_dirty: bool);
+    fn icon_slots_ready(&self) -> bool;
+    fn icon_slots_ready_impl(&self) -> bool;
+    fn predict_icon_slots(&mut self, t: f64, predicted: &mut [Instance]);
+    fn predict_icon_slots_impl(&mut self, t: f64, predicted: &mut [Instance]);
+    fn sample_icon_slots(&mut self, patched: &mut Vec<u32>) -> Option<f64>;
+    fn sample_icon_slots_impl(&mut self, patched: &mut Vec<u32>) -> Option<f64>;
+    fn rearm_loop_wake(&mut self, icon_wake: Option<f64>);
+    fn sample_cycle_slots(&mut self, patched: &mut Vec<u32>);
+    fn sample_cycle_slots_with(&mut self, patched: &mut Vec<u32>, include_prior_dirty: bool);
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+    fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan);
 }

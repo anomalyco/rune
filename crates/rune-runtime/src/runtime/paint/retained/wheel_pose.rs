@@ -2,6 +2,8 @@
 //! stepping and unified scroll/chrome hold-wake synchronization on the GPU pose-only retained
 //! scroll fast path.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
 
 use crate::present::{
@@ -48,11 +50,11 @@ struct PreviewedWheelEase {
     lands: bool,
 }
 
-impl RuntimeCore {
+impl PaintRetainedWheelPoseCoreExt for RuntimeCore {
     /// Routes a notched-wheel retarget (`wheel_notch`) on `viewport_id` into the retained pose
     /// fast path, requesting lazy pose arming when unarmed and marking scroll animation active
     /// when an armed layer can step the [`scroll_wheel::WheelEase`] curve inside `PoseOnly`.
-    #[cold] #[inline(never)] #[doc(hidden)] pub fn route_wheel_notch_to_retained_pose_impl(
+    #[cold] #[inline(never)] fn route_wheel_notch_to_retained_pose_impl(
         &mut self,
         viewport_id: NodeId,
         aim_y: f64,
@@ -155,7 +157,7 @@ impl RuntimeCore {
     /// retained scrollport currently in pass-through (e.g. an unrevealed `Phase::Hidden` or
     /// fading overlay `.hover_target()` scrollbar), so `PoseOnly` arms on the first settled frame
     /// instead of waiting through an entire fade-in / glide without an arm request.
-    #[cold] #[inline(never)] #[doc(hidden)] pub fn request_lazy_pose_arm_for_passthrough_wheel_impl(
+    #[cold] #[inline(never)] fn request_lazy_pose_arm_for_passthrough_wheel_impl(
         &mut self,
         viewport_id: NodeId,
     ) {
@@ -297,7 +299,7 @@ impl RuntimeCore {
 
     /// Returns `true` when any scroll viewport currently holds an active `WheelEase` curve.
     #[inline]
-    #[doc(hidden)] pub fn any_wheel_ease_active(&self) -> bool {
+    fn any_wheel_ease_active(&self) -> bool {
         self.scroll
             .scrolls
             .values()
@@ -307,7 +309,7 @@ impl RuntimeCore {
     /// Returns `true` when the armed retained scroll viewport has an active vertical `WheelEase`
     /// glide driving presenter animation frames.
     #[inline]
-    #[doc(hidden)] pub fn wheel_ease_pose_active(&self) -> bool {
+    fn wheel_ease_pose_active(&self) -> bool {
         let Some(armed) = self
             .paint
             .present
@@ -463,7 +465,7 @@ impl RuntimeCore {
     /// Validates whether `armed` has an active vertical `WheelEase` whose next step remains wholly
     /// inside [`crate::present::VirtualWindowCertificate`], `ScrollThresholdBounds`, and
     /// `PaintedCoverage`.
-    #[doc(hidden)] pub fn can_pose_only_wheel_ease(
+    fn can_pose_only_wheel_ease(
         &self,
         armed: &ArmedPoseLayer,
     ) -> Result<bool, PoseRejectReason> {
@@ -474,7 +476,7 @@ impl RuntimeCore {
     /// Advances an active `WheelEase` on the armed retained viewport by one frame step and stages
     /// its exact `ScrollDelta` onto `PresentBridge`, returning a rollback token so any downstream
     /// failure restores runtime and presenter state verbatim.
-    #[doc(hidden)] pub fn advance_wheel_ease_for_pose(
+    fn advance_wheel_ease_for_pose(
         &mut self,
         explicit_dt_s: Option<f64>,
     ) -> Result<Option<WheelEasePoseStep>, PoseRejectReason> {
@@ -581,7 +583,7 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn rollback_wheel_ease_pose(
+    fn rollback_wheel_ease_pose(
         &mut self,
         rb: WheelEasePoseRollback,
         reason: PoseRejectReason,
@@ -629,13 +631,13 @@ impl RuntimeCore {
 
     /// Recomputes and arms the earliest scroll/chrome hold wake across all viewports and all
     /// mounted `scroll_chrome` drivers without clobbering unrelated loop or caret wakes.
-    #[doc(hidden)] pub fn sync_retained_scroll_hold_wake(&mut self) {
+    fn sync_retained_scroll_hold_wake(&mut self) {
         let now = self.now_clock();
         let earliest_hold_due = self.earliest_retained_scroll_hold_due(now);
         self.wake_for_scroll_hold(earliest_hold_due);
     }
 
-    #[doc(hidden)] pub fn earliest_retained_scroll_hold_due(&mut self, now: f64) -> Option<f64> {
+    fn earliest_retained_scroll_hold_due(&mut self, now: f64) -> Option<f64> {
         let phased_hold_due = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(now))
             .flatten();
@@ -654,7 +656,7 @@ impl RuntimeCore {
     /// independent of distant unrelated `loop_wake`s) so an active unpaused `Rewind` resyncs via
     /// one trailing non-`view()` `build()` pass.
     #[inline]
-    #[doc(hidden)] pub fn schedule_rewind_resync_at(&mut self, due: f64) {
+    fn schedule_rewind_resync_at(&mut self, due: f64) {
         if self.motion.rewind_recording() && !self.needs_commit() {
             let now = self.now_clock();
             let target = self
@@ -666,7 +668,7 @@ impl RuntimeCore {
 
     /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible
     /// wheel, `WheelEase`, `TouchCoast`, or presenter frame fell back to `Full` at the frame gate.
-    #[cold] #[inline(never)] #[doc(hidden)] pub fn record_pose_gate_rejection_impl(
+    #[cold] #[inline(never)] fn record_pose_gate_rejection_impl(
         &mut self,
         wheel_only: bool,
         other_input: bool,
@@ -740,6 +742,26 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedWheelPoseCoreExt {
+    fn route_wheel_notch_to_retained_pose_impl(&mut self, viewport_id: NodeId, aim_y: f64, moved: bool) -> bool;
+    fn request_lazy_pose_arm_for_passthrough_wheel_impl(&mut self, viewport_id: NodeId);
+    fn invalidate_pose_on_wheel(&mut self, reason: PoseRejectReason, authoritative_offset: Option<Vec2>, rearm: bool);
+    fn request_lazy_pose_arm_for_passthrough_wheel_at(&mut self, viewport_id: NodeId, target_y: Option<f64>);
+    fn viewport_allows_passthrough_pose_prearm(&self, viewport_id: NodeId, target_y: Option<f64>) -> bool;
+    fn viewport_allows_scroll_chrome_prearm(&self, viewport_id: NodeId, cur_offset: Vec2, aim_offset: Vec2, content: &crate::present::RetainedLayerContent) -> bool;
+    fn any_wheel_ease_active(&self) -> bool;
+    fn wheel_ease_pose_active(&self) -> bool;
+    fn preview_wheel_ease_for_pose(&self, armed: &ArmedPoseLayer, explicit_dt_s: Option<f64>) -> Result<Option<PreviewedWheelEase>, PoseRejectReason>;
+    fn can_pose_only_wheel_ease(&self, armed: &ArmedPoseLayer) -> Result<bool, PoseRejectReason>;
+    fn advance_wheel_ease_for_pose(&mut self, explicit_dt_s: Option<f64>) -> Result<Option<WheelEasePoseStep>, PoseRejectReason>;
+    fn rollback_wheel_ease_pose(&mut self, rb: WheelEasePoseRollback, reason: PoseRejectReason, revert_bridge_delta: bool, invalidate_bridge: bool);
+    fn sync_retained_scroll_hold_wake(&mut self);
+    fn earliest_retained_scroll_hold_due(&mut self, now: f64) -> Option<f64>;
+    fn schedule_rewind_resync_at(&mut self, due: f64);
+    fn record_pose_gate_rejection_impl(&mut self, wheel_only: bool, other_input: bool, runtime_pose: Result<(), PoseRejectReason>, resize_or_moving: bool, comp_or_srgb: bool);
 }
 
 /// Explicit gate-rejection disposition for an armed retained pose layer.

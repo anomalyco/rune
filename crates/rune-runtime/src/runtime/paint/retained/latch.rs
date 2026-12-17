@@ -9,6 +9,8 @@
 //! without feature flags.
 
 #![forbid(unsafe_code)]
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use std::sync::atomic::Ordering;
 
@@ -200,11 +202,11 @@ impl RetainedKeepState {
     }
 }
 
-impl RuntimeCore {
+impl PaintRetainedLatchCoreExt for RuntimeCore {
     /// Presenter clock timestamp in seconds matching either the window's monotonic wall epoch or
     /// the deterministic headless virtual clock.
     #[inline]
-    #[doc(hidden)] pub fn present_clock_s(&self) -> f64 {
+    fn present_clock_s(&self) -> f64 {
         if !used() || self.wall_start.is_none() {
             return self.clock;
         }
@@ -216,7 +218,7 @@ impl RuntimeCore {
 
     /// Event timestamp in presenter seconds for pointer hit-testing against `PresentedFrame`.
     #[inline]
-    #[doc(hidden)] pub fn present_event_time_s(&self) -> f64 {
+    fn present_event_time_s(&self) -> f64 {
         if !used() || self.wall_start.is_none() {
             return self.clock;
         }
@@ -232,7 +234,7 @@ impl RuntimeCore {
     /// Restores the non-retained base instance, mark, and overlay-hit streams before
     /// `PaintKeep::keep_swap()` runs.
     #[inline]
-    #[doc(hidden)] pub fn begin_retained_paint(&mut self) {
+    fn begin_retained_paint(&mut self) {
         latch_if_virtual_active(self);
         if used() {
             self.begin_retained_paint_impl();
@@ -242,7 +244,7 @@ impl RuntimeCore {
     /// Opens capture for node `args.node_index` when it carries `El::retained_layer` or is the
     /// active implicit auto-pose virtual scrollport.
     #[inline]
-    #[doc(hidden)] pub fn maybe_open_retained_layer(
+    fn maybe_open_retained_layer(
         &mut self,
         args: RetainedOpenArgs,
         baked: Option<BakedRetainedFallback>,
@@ -259,7 +261,7 @@ impl RuntimeCore {
     /// Closes an enclosing ancestor `Kind::Layer` without folding when a retained child drained
     /// inside it; returns `true` if handled (leaving `folded = false`).
     #[inline]
-    #[doc(hidden)] pub fn close_retained_ancestor_layer(&mut self, start: usize) -> bool {
+    fn close_retained_ancestor_layer(&mut self, start: usize) -> bool {
         if !used() || !self.paint.retained_drained_after(start) {
             return false;
         }
@@ -272,7 +274,7 @@ impl RuntimeCore {
 
     /// Returns `true` when the currently open retained capture is rooted at `node_index`.
     #[inline]
-    #[doc(hidden)] pub fn retained_capture_is_node(&self, node_index: usize) -> bool {
+    fn retained_capture_is_node(&self, node_index: usize) -> bool {
         used()
             && self
                 .paint
@@ -284,7 +286,7 @@ impl RuntimeCore {
 
     /// Returns `true` when closing layers to `to_parent` exits the currently open retained capture.
     #[inline]
-    #[doc(hidden)] pub fn retained_capture_exits(
+    fn retained_capture_exits(
         &self,
         to_parent: Option<Option<usize>>,
     ) -> bool {
@@ -313,7 +315,7 @@ impl RuntimeCore {
 
     /// Layer stack depth recorded when the currently open retained capture began.
     #[inline]
-    #[doc(hidden)] pub fn retained_capture_layer_depth(&self) -> usize {
+    fn retained_capture_layer_depth(&self) -> usize {
         if !used() {
             return 0;
         }
@@ -327,7 +329,7 @@ impl RuntimeCore {
     /// Finalizes the open retained capture right after its own inner `Kind::Layer` scopes closed
     /// and right before any enclosing ancestor `Kind::Layer` closes.
     #[inline]
-    #[doc(hidden)] pub fn close_open_retained_capture(&mut self) {
+    fn close_open_retained_capture(&mut self) {
         if used() {
             self.close_open_retained_capture_impl();
         }
@@ -336,14 +338,14 @@ impl RuntimeCore {
     /// Commits captured retained layers and composites the active `PresentedFrame` into
     /// `self.instances` and `self.hit.overlay_hits`.
     #[inline]
-    #[doc(hidden)] pub fn finish_retained_paint(&mut self) {
+    fn finish_retained_paint(&mut self) {
         if used() {
             self.finish_retained_paint_impl();
         }
     }
 
     #[inline]
-    #[doc(hidden)] pub fn maybe_prepare_retained_fallback_paint(
+    fn maybe_prepare_retained_fallback_paint(
         &mut self,
         i: usize,
         s: f32,
@@ -357,7 +359,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn apply_baked_retained_fallback_scroll(
+    fn apply_baked_retained_fallback_scroll(
         &mut self,
         i: usize,
         s: f32,
@@ -373,7 +375,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn take_retained_fallback_retry(
+    fn take_retained_fallback_retry(
         &mut self,
         layers: &mut Vec<(usize, usize, usize)>,
     ) -> bool {
@@ -384,14 +386,14 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn record_captured_text_coverage(&mut self, leaf: &TextLeaf) {
+    fn record_captured_text_coverage(&mut self, leaf: &TextLeaf) {
         if used() {
             self.record_captured_text_coverage_impl(leaf);
         }
     }
 
     #[inline]
-    #[doc(hidden)] pub fn sync_presented_scroll_chrome_for_input(&mut self) {
+    fn sync_presented_scroll_chrome_for_input(&mut self) {
         if used() {
             self.sync_presented_scroll_chrome_for_input_impl();
         }
@@ -399,21 +401,21 @@ impl RuntimeCore {
 
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn clear_retained_pose_chrome_watch(&mut self) {
+    fn clear_retained_pose_chrome_watch(&mut self) {
         if used() {
             self.clear_retained_pose_chrome_watch_impl();
         }
     }
 
     #[inline]
-    #[doc(hidden)] pub fn reconcile_retired_pose_frame(&mut self) {
+    fn reconcile_retired_pose_frame(&mut self) {
         if used() {
             self.reconcile_retired_pose_frame_impl();
         }
     }
 
     #[inline]
-    #[doc(hidden)] pub fn retire_and_reconcile_failed_pose(
+    fn retire_and_reconcile_failed_pose(
         &mut self,
         encoded_frame_id: FrameId,
         reason: PoseRejectReason,
@@ -424,7 +426,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn retained_scroll_observers_settled(&self) -> bool {
+    fn retained_scroll_observers_settled(&self) -> bool {
         if !used() {
             return true;
         }
@@ -433,14 +435,14 @@ impl RuntimeCore {
 
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn invalidate_armed_pose_from_host(&mut self, reason: PoseRejectReason) {
+    fn invalidate_armed_pose_from_host(&mut self, reason: PoseRejectReason) {
         if used() {
             self.invalidate_armed_pose_from_host_impl(reason);
         }
     }
 
     #[inline]
-    #[doc(hidden)] pub fn route_wheel_to_retained_pose(
+    fn route_wheel_to_retained_pose(
         &mut self,
         viewport_id: NodeId,
         new_offset: Vec2,
@@ -456,14 +458,14 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn note_wheel_rejected_for_pose(&mut self, reason: PoseRejectReason) {
+    fn note_wheel_rejected_for_pose(&mut self, reason: PoseRejectReason) {
         if used() {
             self.note_wheel_rejected_for_pose_impl(reason);
         }
     }
 
     #[inline]
-    #[doc(hidden)] pub fn route_programmatic_scroll_to_retained_pose(
+    fn route_programmatic_scroll_to_retained_pose(
         &mut self,
         viewport_id: NodeId,
         new_offset: Vec2,
@@ -483,20 +485,20 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn finish_retained_pose_wheel_burst(&mut self) {
+    fn finish_retained_pose_wheel_burst(&mut self) {
         if used() {
             self.finish_retained_pose_wheel_burst_impl();
         }
     }
 
     #[inline]
-    #[doc(hidden)] pub fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool {
+    fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool {
         used() && self.viewport_allows_pose_only_scroll_impl(viewport_id)
     }
 
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn can_pose_only_frame(&self) -> Result<(), PoseRejectReason> {
+    fn can_pose_only_frame(&self) -> Result<(), PoseRejectReason> {
         if !used() {
             return Err(PoseRejectReason::NoArmedLayer);
         }
@@ -505,13 +507,13 @@ impl RuntimeCore {
 
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn can_pose_only_frame_ignoring_poll(&self) -> bool {
+    fn can_pose_only_frame_ignoring_poll(&self) -> bool {
         used() && self.can_pose_only_frame_with_options(false, true).is_ok()
     }
 
     #[inline]
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn can_pose_only_frame_with_touch_coast(&self) -> Result<(), PoseRejectReason> {
+    fn can_pose_only_frame_with_touch_coast(&self) -> Result<(), PoseRejectReason> {
         if !used() {
             return Err(PoseRejectReason::NoArmedLayer);
         }
@@ -520,7 +522,7 @@ impl RuntimeCore {
 
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn step_retained_pose_only(
+    fn step_retained_pose_only(
         &mut self,
         target_size_px: [u32; 2],
         atlas_epoch: u64,
@@ -533,18 +535,18 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn step_retained_present_after_motion(&mut self) -> bool {
+    fn step_retained_present_after_motion(&mut self) -> bool {
         used() && self.step_retained_present_after_motion_impl()
     }
 
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn sync_retained_present_for_upload(&mut self) -> bool {
+    fn sync_retained_present_for_upload(&mut self) -> bool {
         used() && self.sync_retained_present_for_upload_impl()
     }
 
     #[inline]
-    #[doc(hidden)] pub fn route_touch_scroll_to_retained_pose(
+    fn route_touch_scroll_to_retained_pose(
         &mut self,
         viewport_id: NodeId,
         before_offset: Option<(f64, f64)>,
@@ -553,7 +555,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn request_lazy_pose_arm_for_touch_coast(&mut self, viewport_id: NodeId) {
+    fn request_lazy_pose_arm_for_touch_coast(&mut self, viewport_id: NodeId) {
         if used() {
             self.request_lazy_pose_arm_for_touch_coast_impl(viewport_id);
         }
@@ -561,13 +563,13 @@ impl RuntimeCore {
 
     #[inline]
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn prepare_deferred_touch_coast_for_pose(&mut self) -> bool {
+    fn prepare_deferred_touch_coast_for_pose(&mut self) -> bool {
         used() && self.prepare_deferred_touch_coast_for_pose_impl()
     }
 
     #[inline]
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn step_retained_pose_only_with_coast(
+    fn step_retained_pose_only_with_coast(
         &mut self,
         dt_s: f64,
         target_size_px: [u32; 2],
@@ -586,7 +588,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn route_wheel_notch_to_retained_pose(
+    fn route_wheel_notch_to_retained_pose(
         &mut self,
         viewport_id: NodeId,
         aim_y: f64,
@@ -596,7 +598,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn request_lazy_pose_arm_for_passthrough_wheel(
+    fn request_lazy_pose_arm_for_passthrough_wheel(
         &mut self,
         viewport_id: NodeId,
     ) {
@@ -606,7 +608,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn record_pose_gate_rejection(
+    fn record_pose_gate_rejection(
         &mut self,
         wheel_only: bool,
         other_input: bool,
@@ -627,13 +629,13 @@ impl RuntimeCore {
 
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn can_pre_poll_for_pose(&self, app_wake_pending: bool) -> bool {
+    fn can_pre_poll_for_pose(&self, app_wake_pending: bool) -> bool {
         used() && self.can_pre_poll_for_pose_impl(app_wake_pending)
     }
 
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn pre_poll_for_pose(&mut self, app: &mut dyn AppDriver) -> bool {
+    fn pre_poll_for_pose(&mut self, app: &mut dyn AppDriver) -> bool {
         if !used() {
             return true;
         }
@@ -642,7 +644,7 @@ impl RuntimeCore {
 
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn step_retained_pose_only_with_driver(
+    fn step_retained_pose_only_with_driver(
         &mut self,
         app: &mut dyn AppDriver,
         target_size_px: [u32; 2],
@@ -661,7 +663,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn verify_armed_virtual_window_live(
+    fn verify_armed_virtual_window_live(
         &self,
         armed: &ArmedPoseLayer,
         candidate_scroll: Option<(f64, f64)>,
@@ -673,7 +675,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn verify_armed_virtual_window_live_for_slide(
+    fn verify_armed_virtual_window_live_for_slide(
         &self,
         armed: &ArmedPoseLayer,
         candidate_scroll: Option<(f64, f64)>,
@@ -686,18 +688,18 @@ impl RuntimeCore {
 
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn armed_pose_idle_unchanged(&self) -> bool {
+    fn armed_pose_idle_unchanged(&self) -> bool {
         used() && self.armed_pose_idle_unchanged_impl()
     }
 
     #[inline]
-    #[doc(hidden)] pub fn dirty_images_safe_for_pose_only(&self) -> bool {
+    fn dirty_images_safe_for_pose_only(&self) -> bool {
         used() && self.dirty_images_safe_for_pose_only_impl()
     }
 
     #[inline]
     #[cfg_attr(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn retained_keep_open_state(
+    fn retained_keep_open_state(
         &mut self,
         i: usize,
         keep: bool,
@@ -710,7 +712,7 @@ impl RuntimeCore {
 
     #[inline]
     #[cfg_attr(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn retained_unmark_owner_slot(&self, owner: usize) -> u8 {
+    fn retained_unmark_owner_slot(&self, owner: usize) -> u8 {
         if !used() {
             return self.paint.keep.recs[owner].capture_slot();
         }
@@ -719,7 +721,7 @@ impl RuntimeCore {
 
     #[inline]
     #[cfg_attr(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn retained_keep_slot_matches(&self, was_slot: u8) -> bool {
+    fn retained_keep_slot_matches(&self, was_slot: u8) -> bool {
         if !used() {
             return was_slot == BASE_CAPTURE_SLOT;
         }
@@ -728,7 +730,7 @@ impl RuntimeCore {
 
     #[inline]
     #[cfg_attr(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn retained_keep_can_copy(
+    fn retained_keep_can_copy(
         &self,
         r: PaintRec,
         span: (usize, usize, usize),
@@ -736,4 +738,57 @@ impl RuntimeCore {
     ) -> bool {
         used() && self.retained_keep_can_copy_impl(r, span, geom)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedLatchCoreExt {
+    fn present_clock_s(&self) -> f64;
+    fn present_event_time_s(&self) -> f64;
+    fn begin_retained_paint(&mut self);
+    fn maybe_open_retained_layer(&mut self, args: RetainedOpenArgs, baked: Option<BakedRetainedFallback>, clip: &mut [f32; 4], pinh_clip: &mut [f32; 4], rounded: &mut Option<([f32; 4], [f32; 4])>, visible: &mut bool);
+    fn close_retained_ancestor_layer(&mut self, start: usize) -> bool;
+    fn retained_capture_is_node(&self, node_index: usize) -> bool;
+    fn retained_capture_exits(&self, to_parent: Option<Option<usize>>) -> bool;
+    fn retained_capture_layer_depth(&self) -> usize;
+    fn close_open_retained_capture(&mut self);
+    fn finish_retained_paint(&mut self);
+    fn maybe_prepare_retained_fallback_paint(&mut self, i: usize, s: f32, pinh: &mut Inh, pcold_buf: &mut Option<InhCold>) -> Option<BakedRetainedFallback>;
+    fn apply_baked_retained_fallback_scroll(&mut self, i: usize, s: f32, dx: &mut f32, dy: &mut f32, next_rigid: &mut [f32; 2], next_cold: &mut InhCold) -> bool;
+    fn take_retained_fallback_retry(&mut self, layers: &mut Vec<(usize, usize, usize)>) -> bool;
+    fn record_captured_text_coverage(&mut self, leaf: &TextLeaf);
+    fn sync_presented_scroll_chrome_for_input(&mut self);
+    fn clear_retained_pose_chrome_watch(&mut self);
+    fn reconcile_retired_pose_frame(&mut self);
+    fn retire_and_reconcile_failed_pose(&mut self, encoded_frame_id: FrameId, reason: PoseRejectReason);
+    fn retained_scroll_observers_settled(&self) -> bool;
+    fn invalidate_armed_pose_from_host(&mut self, reason: PoseRejectReason);
+    fn route_wheel_to_retained_pose(&mut self, viewport_id: NodeId, new_offset: Vec2, residual_delta: Vec2, moved: bool) -> bool;
+    fn note_wheel_rejected_for_pose(&mut self, reason: PoseRejectReason);
+    fn route_programmatic_scroll_to_retained_pose(&mut self, viewport_id: NodeId, new_offset: Vec2, moved: bool, no_structural_mutation: bool) -> bool;
+    fn finish_retained_pose_wheel_burst(&mut self);
+    fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool;
+    fn can_pose_only_frame(&self) -> Result<(), PoseRejectReason>;
+    fn can_pose_only_frame_ignoring_poll(&self) -> bool;
+    fn can_pose_only_frame_with_touch_coast(&self) -> Result<(), PoseRejectReason>;
+    fn step_retained_pose_only(&mut self, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason>;
+    fn step_retained_present_after_motion(&mut self) -> bool;
+    fn sync_retained_present_for_upload(&mut self) -> bool;
+    fn route_touch_scroll_to_retained_pose(&mut self, viewport_id: NodeId, before_offset: Option<(f64, f64)>) -> bool;
+    fn request_lazy_pose_arm_for_touch_coast(&mut self, viewport_id: NodeId);
+    fn prepare_deferred_touch_coast_for_pose(&mut self) -> bool;
+    fn step_retained_pose_only_with_coast(&mut self, dt_s: f64, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason>;
+    fn route_wheel_notch_to_retained_pose(&mut self, viewport_id: NodeId, aim_y: f64, moved: bool) -> bool;
+    fn request_lazy_pose_arm_for_passthrough_wheel(&mut self, viewport_id: NodeId);
+    fn record_pose_gate_rejection(&mut self, wheel_only: bool, other_input: bool, runtime_pose: Result<(), PoseRejectReason>, resize_or_moving: bool, comp_or_srgb: bool);
+    fn can_pre_poll_for_pose(&self, app_wake_pending: bool) -> bool;
+    fn pre_poll_for_pose(&mut self, app: &mut dyn AppDriver) -> bool;
+    fn step_retained_pose_only_with_driver(&mut self, app: &mut dyn AppDriver, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason>;
+    fn verify_armed_virtual_window_live(&self, armed: &ArmedPoseLayer, candidate_scroll: Option<(f64, f64)>) -> Result<(), PoseRejectReason>;
+    fn verify_armed_virtual_window_live_for_slide(&self, armed: &ArmedPoseLayer, candidate_scroll: Option<(f64, f64)>) -> Result<(), PoseRejectReason>;
+    fn armed_pose_idle_unchanged(&self) -> bool;
+    fn dirty_images_safe_for_pose_only(&self) -> bool;
+    fn retained_keep_open_state(&mut self, i: usize, keep: bool) -> (bool, u8);
+    fn retained_unmark_owner_slot(&self, owner: usize) -> u8;
+    fn retained_keep_slot_matches(&self, was_slot: u8) -> bool;
+    fn retained_keep_can_copy(&self, r: PaintRec, span: (usize, usize, usize), geom: (bool, [f32; 4], [f32; 4], [f32; 2])) -> bool;
 }

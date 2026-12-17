@@ -1,5 +1,7 @@
 //! What each node paints this frame, for `rune::motion_gate`: its presented colours, corners,
 //! blurs, shadow, effect payload, image and place in the paint order.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use rune_el::runtime_pods::motion_gate::{C_BORDER, C_FILL, C_GRADIENT, C_OUTLINE, C_SHADOW, C_TEXT, FrameMeta, GlyphProbe, NodeMotionProbe, Paint, S_BACKDROP, S_BLUR, S_BORDER, S_RADIUS, S_SHADOW, ScrollSample, VerticalThumbMetrics};
 
@@ -11,13 +13,13 @@ use rune_el::runtime_pods::motion_gate::{C_BORDER, C_FILL, C_GRADIENT, C_OUTLINE
     #[doc(hidden)] pub glyph_px: Option<GlyphProbe>,
 }
 
-impl RuntimeCore {
+impl PaintProbeCoreExt for RuntimeCore {
     /// Captures node `i`'s unsnapped exact rect, snapped box rect, and emitted `KIND_GLYPH`
     /// device-pixel bounds + per-glyph origins when `motion_gate` recording (`paint_rank`) is
     /// enabled.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn record_pixel_probe(
+    fn record_pixel_probe(
         &mut self,
         i: usize,
         exact_px: [f32; 4],
@@ -58,7 +60,7 @@ impl RuntimeCore {
 
     /// Every presented node's paint, keyed by its path and whether it's leaving. Paint ranks come
     /// from the last frame built once [`Runtime::paint_rank`] is on.
-    #[doc(hidden)] pub fn paints(&self) -> HashMap<(String, bool), Paint> {
+    fn paints(&self) -> HashMap<(String, bool), Paint> {
         let mut out = HashMap::default();
         for (i, n) in self.tree.nodes.iter().enumerate() {
             let Some(p) = self.scene.presented(n.id) else { continue };
@@ -183,7 +185,7 @@ impl RuntimeCore {
     }
     /// Per-node presented motion probes (post-keep ancestor clip, effective opacity, velocities,
     /// opacity target, and active spring tag) for `rune::motion_gate`.
-    #[doc(hidden)] pub fn motion_probes(
+    fn motion_probes(
         &self,
     ) -> HashMap<(String, bool), NodeMotionProbe> {
         let mut out = HashMap::default();
@@ -321,7 +323,7 @@ impl RuntimeCore {
     }
 
     /// Per-frame timing, scale, and wake/deadline metadata captured after `RuntimeCore::frame`.
-    #[doc(hidden)] pub fn frame_meta(
+    fn frame_meta(
         &self,
         why: u16,
         script_step: Option<String>,
@@ -358,7 +360,7 @@ impl RuntimeCore {
 
     /// Rich post-keep vertical scroll viewport snapshots (including painted scrollbar rail & thumb)
     /// for `rune::motion_gate`.
-    #[doc(hidden)] pub fn rich_scroll_samples(&self) -> Vec<ScrollSample> {
+    fn rich_scroll_samples(&self) -> Vec<ScrollSample> {
         let mut out = Vec::new();
         for (i, n) in self.tree.nodes.iter().enumerate() {
             if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
@@ -483,6 +485,15 @@ impl RuntimeCore {
         }
         out
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintProbeCoreExt {
+    fn record_pixel_probe(&mut self, i: usize, exact_px: [f32; 4], box_px: [f32; 4], content_start: usize);
+    fn paints(&self) -> HashMap<(String, bool), Paint>;
+    fn motion_probes(&self) -> HashMap<(String, bool), NodeMotionProbe>;
+    fn frame_meta(&self, why: u16, script_step: Option<String>) -> FrameMeta;
+    fn rich_scroll_samples(&self) -> Vec<ScrollSample>;
 }
 
 fn unpremul([r, g, b, a]: [f32; 4]) -> Color {

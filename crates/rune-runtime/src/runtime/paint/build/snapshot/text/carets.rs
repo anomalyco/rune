@@ -1,5 +1,7 @@
 //! Collapsed highlight caret fills and editing/browse caret emission for [`Runtime::frame_snapshot`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::super::*;
 use super::super::super::*;
 
@@ -67,9 +69,9 @@ use super::super::super::*;
     })
 }
 
-impl RuntimeCore {
+impl PaintBuildSnapshotTextCaretsCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_highlight_carets(
+    fn snapshot_highlight_carets(
         &mut self,
         i: usize,
         key: &Option<Arc<str>>,
@@ -139,7 +141,7 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn snapshot_text_carets(
+    fn snapshot_text_carets(
         &mut self,
         i: usize,
         inv_s: f32,
@@ -186,4 +188,10 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSnapshotTextCaretsCoreExt {
+    fn snapshot_highlight_carets(&mut self, i: usize, key: &Option<Arc<str>>, r: [f32; 4], s: f32, inv_s: f32, o: f32, tk: f32, gliding: bool, origin: [f32; 2], clip: [f32; 4]);
+    fn snapshot_text_carets(&mut self, i: usize, inv_s: f32, o: f32, color: Color, clip: [f32; 4], carets: SnapshotCarets);
 }

@@ -5,6 +5,8 @@
 //! features (sticky headers, flights, color filters, soft-fade clips, scroll/growth setup,
 //! matched-flight covers, turned layers, and retained chrome spans).
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[doc(hidden)] pub struct SlowInhColdArgs<'a> {
@@ -48,10 +50,10 @@ use super::*;
     #[doc(hidden)] pub next_snap_parent: Option<pixel_snap::Parent>,
 }
 
-impl RuntimeCore {
+impl PaintBuildFinishColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn paint_flight_glyph_pages_cold(&self) -> u32 {
+    fn paint_flight_glyph_pages_cold(&self) -> u32 {
         let mut pinned_pages = 0u32;
         for f in self.motion.flights() {
             for q in &f.glyphs {
@@ -65,7 +67,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn begin_sticky_paint_cold(&mut self, n_nodes: usize) {
+    fn begin_sticky_paint_cold(&mut self, n_nodes: usize) {
         self.scroll.stuck.resize(n_nodes, [0.0; 2]);
         self.scroll.sticky_nodes.begin_paint(&self.scroll.stuck);
         let mut holds_sig = 0u64;
@@ -138,7 +140,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn finish_masked_snapshot_paint_cold(
+    fn finish_masked_snapshot_paint_cold(
         &mut self,
         mut layers: Vec<(usize, usize, usize)>,
         mut active_cache: Option<ActiveCache>,
@@ -152,7 +154,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn prune_icon_anim_clocks_cold(&mut self) {
+    fn prune_icon_anim_clocks_cold(&mut self) {
         let tree = &self.tree;
         self.paint.icon_anim_clocks.retain(|&(id, scope_id, icon_key), _| {
             let Some(&idx) = tree.node_index.get(&id) else { return false };
@@ -174,13 +176,13 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn prune_last_anchor_targets_cold(&mut self) {
+    fn prune_last_anchor_targets_cold(&mut self) {
         self.paint.last_anchor_targets.retain(|id, _| self.tree.node_index.contains_key(id));
     }
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn warn_material_fallback_cold(&mut self) {
+    fn warn_material_fallback_cold(&mut self) {
         self.paint.material_fallback_warned = true;
         let fallen = self.paint.material_fallbacks.len();
         let total = self.paint.materials.len() + fallen;
@@ -192,7 +194,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn apply_node_color_filters_cold(
+    fn apply_node_color_filters_cold(
         &mut self,
         i: usize,
         first_instance: usize,
@@ -228,7 +230,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn apply_node_post_paint_clips_cold(
+    fn apply_node_post_paint_clips_cold(
         &mut self,
         i: usize,
         first_instance: usize,
@@ -291,7 +293,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn apply_child_clip_or_fold_cold(
+    fn apply_child_clip_or_fold_cold(
         &mut self,
         i: usize,
         s: f32,
@@ -389,7 +391,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn setup_node_inh_cold(
+    fn setup_node_inh_cold(
         &mut self,
         i: usize,
         s: f32,
@@ -496,7 +498,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn apply_node_cover_cold(
+    fn apply_node_cover_cold(
         k: f32,
         c: [f32; 2],
         p_rect: rune_motion::Rect,
@@ -528,7 +530,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn store_unturned_drawn_cold(
+    fn store_unturned_drawn_cold(
         &mut self,
         i: usize,
         n_nodes: usize,
@@ -548,7 +550,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn store_slow_inh_cold(&mut self, a: SlowInhColdArgs<'_>) -> (u16, u32) {
+    fn store_slow_inh_cold(&mut self, a: SlowInhColdArgs<'_>) -> (u16, u32) {
         let mut next_cold = a
             .next_cold_opt
             .unwrap_or_else(|| *a.pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(a.pinh)));
@@ -600,7 +602,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn finish_sticky_fade_cold(&mut self, i: usize, s: f32) {
+    fn finish_sticky_fade_cold(&mut self, i: usize, s: f32) {
         let n = &self.tree.nodes[i];
         if n.scroll.is_some()
             && n.scroll_axes.x()
@@ -615,7 +617,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn record_retained_chrome_span_cold(
+    fn record_retained_chrome_span_cold(
         &mut self,
         i: usize,
         first_instance: usize,
@@ -632,4 +634,23 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildFinishColdCoreExt {
+    fn paint_flight_glyph_pages_cold(&self) -> u32;
+    fn begin_sticky_paint_cold(&mut self, n_nodes: usize);
+    fn finish_masked_snapshot_paint_cold(&mut self, layers: Vec<(usize, usize, usize)>, active_cache: Option<ActiveCache>, glyph_count: usize) -> bool;
+    fn prune_icon_anim_clocks_cold(&mut self);
+    fn prune_last_anchor_targets_cold(&mut self);
+    fn warn_material_fallback_cold(&mut self);
+    fn apply_node_color_filters_cold(&mut self, i: usize, first_instance: usize, eff_brightness: f32, eff_color_matrix: Option<crate::color_matrix::ColorMatrix>);
+    fn apply_node_post_paint_clips_cold(&mut self, i: usize, first_instance: usize, primitive_start: usize, surface_start: usize, faded_slot: Option<usize>, text_start: Option<usize>, glyphs_clear: bool, r: [f32; 4], r_paint_exact: [f32; 4], sc: f32, clip: [f32; 4], fade: [f32; 4], fade_origin: [f32; 4], rounded: Option<([f32; 4], [f32; 4])>, layer_round: Option<([f32; 4], [f32; 4])>, has_fade: bool);
+    fn apply_child_clip_or_fold_cold(&mut self, i: usize, s: f32, p: &rune_motion::Presented, r: [f32; 4], r_paint_exact: [f32; 4], rect_pt: [f32; 4], sc: f32, unscaled: bool, o: f32, effective_opacity: f32, in_cache: bool, skip_paint: bool, loop_drawn: bool, clip: &mut [f32; 4], fade: &mut [f32; 4], fade_origin: &mut [f32; 4], rounded: &mut Option<([f32; 4], [f32; 4])>, layers: &mut Vec<(usize, usize, usize)>) -> [f32; 4];
+    fn setup_node_inh_cold(&mut self, i: usize, s: f32, p: &rune_motion::Presented, pinh: &Inh, pcold_buf: Option<&InhCold>, origin_contain: Option<[f32; 2]>, open_cache: bool, sc: f32, snap_grid: bool, r_exact: [f32; 4], rect_pt: [f32; 4], dx: &mut f32, dy: &mut f32, next_rigid: &mut [f32; 2]) -> InhCold;
+    fn apply_node_cover_cold(k: f32, c: [f32; 2], p_rect: rune_motion::Rect, pinh_dy: f32, pinh_clip: [f32; 4], r: [f32; 4], rect_pt: [f32; 4], pc_fade: [f32; 4], pc_fade_origin: [f32; 4], clip: &mut [f32; 4], hit_clip: &mut [f32; 4], scale: &mut f32, anchor: &mut [f32; 2], anchor_to: &mut [f32; 2], dx: &mut f32, dy: &mut f32, cover_offset: &mut [f32; 2], outer: &mut Option<[[f32; 4]; 3]>);
+    fn store_unturned_drawn_cold(&mut self, i: usize, n_nodes: usize, r: [f32; 4], s: f32, direct_shape_turn: bool, full_clip: [f32; 4]);
+    fn store_slow_inh_cold(&mut self, a: SlowInhColdArgs<'_>) -> (u16, u32);
+    fn finish_sticky_fade_cold(&mut self, i: usize, s: f32);
+    fn record_retained_chrome_span_cold(&mut self, i: usize, first_instance: usize, layers: &[(usize, usize, usize)]);
 }

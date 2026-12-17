@@ -1,5 +1,7 @@
 //! Per-node GPU primitive emission: native materials, outer and inset shadows, fills, gradients,
 //! video/native surfaces, borders, effect slots, focus rings/outlines and leaf content.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[doc(hidden)] pub mod cold;
@@ -68,8 +70,8 @@ use super::*;
     #[doc(hidden)] pub glyph_count: &'a mut usize,
 }
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>, [f32; 4]) {
+impl PaintBuildPrimitivesCoreExt for RuntimeCore {
+    fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>, [f32; 4]) {
         let NodePaint {
             i, s, now, pinh, pinh_clip, pcold_buf, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
             radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin, rounded,
@@ -435,4 +437,9 @@ impl RuntimeCore {
         if self.paint.paint_rank.is_some() && !in_cache && !skip_paint && unscaled && (scale_motion == ScaleMotion::Still || moving_to_one) && !turned && cover.is_none() && self.tree.nodes[i].vis.cold.get().is_none_or(|c| c.growth_card.is_none()) { self.record_pixel_probe(i, raw_edges.map(|v| v * s), r, content_start); }
         (faded_slot, text_start, border_inset)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildPrimitivesCoreExt {
+    fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>, [f32; 4]);
 }

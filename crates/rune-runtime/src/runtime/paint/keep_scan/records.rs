@@ -1,5 +1,7 @@
 //! Reads, adjusts, and verifies the subtree spans recorded by paint keep.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::{Instance, Node, NodeId, PaintKeep, RuntimeCore, own_key_with, shift};
 #[cfg(debug_assertions)]
 use super::{PaintRec, inh_key};
@@ -124,10 +126,10 @@ impl PaintKeep {
     }
 }
 
-impl RuntimeCore {
+impl PaintKeepScanRecordsCoreExt for RuntimeCore {
     /// Updates `PaintKeep` recorded instance ranges, leaf `own` key, and conservative `ShiftRec`
     /// bounds after splicing `new_insts` into leaf node `i` (with net length change `delta`).
-    #[doc(hidden)] pub fn apply_keep_leaf_splice(
+    fn apply_keep_leaf_splice(
         &mut self,
         i: usize,
         delta: isize,
@@ -189,14 +191,19 @@ impl RuntimeCore {
     }
 }
 
-impl RuntimeCore {
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintKeepScanRecordsCoreExt {
+    fn apply_keep_leaf_splice(&mut self, i: usize, delta: isize, new_insts: &[Instance], spliced_rev: u64, shape_flags: crate::runtime::paint::shape::ShapeEmitFlags);
+}
+
+impl PaintKeepScanRecords2CoreExt for RuntimeCore {
     /// Returns the decoded keyed element path (for example `"logout/head"`) responsible for a
     /// `CpuPainter` `NeedsGpu` refusal on the current painted frame, or `None` when the cause is
     /// scene-wide, the element and its ancestors have no key, or `PaintKeep` did not record spans.
     ///
     /// Called only on the cold `NeedsGpu` refusal path so normal frames allocate nothing.
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String> {
+    fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String> {
         let node_idx = if let Some(idx) = instance_index {
             self.paint.keep.node_for_instance(&self.tree.nodes, idx)?
         } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
@@ -207,10 +214,15 @@ impl RuntimeCore {
     }
 }
 
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintKeepScanRecords2CoreExt {
+    fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String>;
+}
+
 #[cfg(debug_assertions)]
-impl RuntimeCore {
+impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
     /// Debug builds: subtree `r` painted what its copy from the last paint would have.
-    #[doc(hidden)] pub fn keep_check(&mut self, r: usize) {
+    fn keep_check(&mut self, r: usize) {
         if self.keep_atlas_stamp() != self.paint.keep.atlas_stamp { return; }
         let o = self.paint.keep.verify[r] as usize;
         if let Some(plan) = self.paint.keep.verify_shift[r] {
@@ -237,7 +249,7 @@ impl RuntimeCore {
     }
 
     /// Debug builds: compares rebased hit/wheel/help/drop slices in place (zero allocation).
-    #[doc(hidden)] pub fn check_kept_hits(&self, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, rect_eq: impl Fn([f32; 4], [f32; 4]) -> bool) {
+    fn check_kept_hits(&self, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, rect_eq: impl Fn([f32; 4], [f32; 4]) -> bool) {
         let k = &self.paint.keep;
         let prev = prev_paint_slices(&self.paint, was);
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
@@ -253,7 +265,7 @@ impl RuntimeCore {
 
     /// Debug builds: compares marks, glyph count, atlas pages, and held images shared by
     /// `keep_check` and `shift::check_shifted`, then records any mismatch.
-    #[doc(hidden)] pub fn check_kept_common_tails(&mut self, r: usize, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, shifted: bool, allow_image_race: bool) {
+    fn check_kept_common_tails(&mut self, r: usize, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, shifted: bool, allow_image_race: bool) {
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let k = &self.paint.keep;
         if self.track_marks && self.marks.get(range(now.inst(&k.rec_extras))) != prev_paint_slices(&self.paint, was).marks { differ.push("marks"); }
@@ -269,7 +281,7 @@ impl RuntimeCore {
 
     /// Debug builds: compares freshly painted instances byte-for-byte against a 2D
     /// layout-shifted subtree slice from `was`.
-    #[doc(hidden)] pub fn instances_match_layout_shift(
+    fn instances_match_layout_shift(
         &self,
         o: usize,
         len: usize,
@@ -309,7 +321,7 @@ impl RuntimeCore {
     /// Debug builds: strictly bit-exact (`to_bits()`) hit/wheel/overlay/help/drop rect verification
     /// for 2D layout-shifted reuse (no `near_rect` masking).
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn check_layout_shifted_hits(
+    fn check_layout_shifted_hits(
         &self,
         r: usize,
         now: PaintRec,
@@ -354,4 +366,15 @@ impl RuntimeCore {
             && differ.iter().all(|&d| matches!(d, "held images" | "instances" | "marks"))
             && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h))
     }
+}
+
+#[cfg(debug_assertions)]
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintKeepScanRecordsDebugCoreExt {
+    fn keep_check(&mut self, r: usize);
+    fn check_kept_hits(&self, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, rect_eq: impl Fn([f32; 4], [f32; 4]) -> bool);
+    fn check_kept_common_tails(&mut self, r: usize, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, shifted: bool, allow_image_race: bool);
+    fn instances_match_layout_shift(&self, o: usize, len: usize, now: PaintRec, was: PaintRec, sp: &shift::ShiftPlan, outline_x_rebase: Option<(f32, f32, f32)>) -> bool;
+    fn check_layout_shifted_hits(&self, r: usize, now: PaintRec, was: PaintRec, arg0: [f32; 2], outer_clip: [f32; 4], s: f32, pow2: bool, differ: &mut Vec<&'static str>);
+    fn held_images_raced(&self, was_images: [u32; 2], differ: &[&str]) -> bool;
 }

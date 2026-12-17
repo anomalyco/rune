@@ -1,5 +1,7 @@
 //! Glyph emission and quad reuse for the visible pieces of a text leaf.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use crate::runtime::paint::content::clip::band_line_range;
 
@@ -13,8 +15,8 @@ const WHOLE_PIECE_MAX_BYTES: usize = 4096;
 /// glyphs before `push_glyph` and cache a clip-windowed `TextQuads` entry.
 const HORIZONTAL_CULL_MIN_GLYPHS: usize = 4096;
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn paint_text_glyphs(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, mut opening: Option<&mut Opening>, glyph_count: &mut usize) {
+impl PaintContentTextGlyphsCoreExt for RuntimeCore {
+    fn paint_text_glyphs(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, mut opening: Option<&mut Opening>, glyph_count: &mut usize) {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, scale_motion, place_masks, direct, rest_origin, glide, clip, fade, shown, selected_ink, ..
         } = leaf;
@@ -693,4 +695,9 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintContentTextGlyphsCoreExt {
+    fn paint_text_glyphs(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, opening: Option<&mut Opening>, glyph_count: &mut usize);
 }

@@ -1,6 +1,8 @@
 //! Scoped pose-blocker predicates, stationary chrome effect disjointness checks, and pre-poll /
 //! benign-cursor preservation helpers for GPU pose-only retained scrolling.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2, snap::grid};
 
 use crate::present::{PosePlan, PoseRejectReason, PresentBridge, PresentRect};
@@ -53,11 +55,11 @@ fn present_rect_to_px(rect: PresentRect, scale: f32) -> [f32; 4] {
     ]
 }
 
-impl RuntimeCore {
+impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
     /// Returns `true` when all active ambient loops are offloaded to Core Animation
     /// (`host_dot_cycles`) with zero CPU-patched loops, GPU dot cycles, or animated icons.
     #[inline]
-    #[doc(hidden)] pub fn all_loops_ca_offloaded(&self) -> bool {
+    fn all_loops_ca_offloaded(&self) -> bool {
         !self.paint.host_dot_cycles.is_empty()
             && !self.motion.loops_active()
             && self.motion.loops_is_empty()
@@ -70,7 +72,7 @@ impl RuntimeCore {
     /// Returns `true` when `AnimSource::LOOP | AnimSource::ICON_ANIM` are paced (not due on this
     /// frame) or fully offloaded to Core Animation (`host_dot_cycles`).
     #[inline]
-    #[doc(hidden)] pub fn paced_loops_exempt_for_pose_frame(
+    fn paced_loops_exempt_for_pose_frame(
         &self,
         now_clock: f64,
     ) -> bool {
@@ -82,7 +84,7 @@ impl RuntimeCore {
 
     /// `AnimSource` bitmask permitted during a `PoseOnly` frame at `now_clock`.
     #[inline]
-    #[doc(hidden)] pub fn pose_frame_allowed_anim_sources(
+    fn pose_frame_allowed_anim_sources(
         &self,
         now_clock: f64,
     ) -> u16 {
@@ -95,7 +97,7 @@ impl RuntimeCore {
 
     /// Node index range of the currently armed retained layer when versioned shapes exist.
     #[inline]
-    #[doc(hidden)] pub fn armed_retained_node_range(
+    fn armed_retained_node_range(
         &self,
     ) -> Option<std::ops::Range<usize>> {
         if !self.tree.has_versioned_shapes() {
@@ -112,7 +114,7 @@ impl RuntimeCore {
     /// Earliest non-`poll` deadline included in `poll_wake_deadline()` (touch/pointer holds,
     /// gesture arena, tooltip/help, key repeat/keymap, paste queue).
     #[inline]
-    #[doc(hidden)] pub fn non_frame_poll_wake_deadline(&self) -> Option<f64> {
+    fn non_frame_poll_wake_deadline(&self) -> Option<f64> {
         [
             self.pointer.touch_hold_deadline(),
             self.pointer.touch_press_delay_deadline(),
@@ -132,7 +134,7 @@ impl RuntimeCore {
     /// `LayerMotionBlurDraw` is strictly disjoint from (or, for masks/drop shadows, an invariant
     /// outer wrapper around) the armed/candidate retained layer scissor and never spans into or
     /// encloses the retained instance range.
-    #[doc(hidden)] pub fn pose_chrome_effect_rects_clear(
+    fn pose_chrome_effect_rects_clear(
         &self,
         target_viewport: Option<NodeId>,
     ) -> bool {
@@ -302,14 +304,14 @@ impl RuntimeCore {
     /// Returns `true` when a persistent per-frame blocker is active that would immediately reject
     /// `PoseOnly` again on the very next frame, preventing `ArmAndDraw -> Disarm` thrashing.
     #[inline]
-    #[doc(hidden)] pub fn has_continuous_pose_blocker(&self) -> bool {
+    fn has_continuous_pose_blocker(&self) -> bool {
         !rune_core::render_used::retained_layer_used() || self.has_continuous_pose_blocker_for(None)
     }
 
     /// Like [`Self::has_continuous_pose_blocker`], optionally scoping stationary chrome effect
     /// disjointness checks against `target_viewport` during pass-through pre-arming.
     #[inline]
-    #[doc(hidden)] pub fn has_continuous_pose_blocker_for(
+    fn has_continuous_pose_blocker_for(
         &self,
         target_viewport: Option<NodeId>,
     ) -> bool {
@@ -357,7 +359,7 @@ impl RuntimeCore {
     /// Returns `true` when a paced 30 Hz `loop_wake` tick legitimately preempted an armed frame
     /// without mutating the runtime or posed retained layer, so disarming does not increment
     /// `consecutive_zero_pose_arms`.
-    #[doc(hidden)] pub fn is_transient_paced_loop_wake_tick(&self) -> bool {
+    fn is_transient_paced_loop_wake_tick(&self) -> bool {
         let now_clock = self.now_clock();
         self.motion.loop_wake().is_some_and(|w| w.0 <= now_clock)
             && !self.needs_commit()
@@ -372,7 +374,7 @@ impl RuntimeCore {
     /// blocker is a due `frame` poll wake (`poll.cadence` / `wake_after`), or when the runtime is
     /// already `PoseOnly`-ready and the host wants to drain a pure `app_wake_pending`.
     #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn can_pre_poll_for_pose_impl(&self, app_wake_pending: bool) -> bool {
+    fn can_pre_poll_for_pose_impl(&self, app_wake_pending: bool) -> bool {
         let now_clock = self.now_clock();
         let frame_poll_due = self
             .frame
@@ -392,7 +394,7 @@ impl RuntimeCore {
     /// the poll was a pure no-op (re-arming subsequent wakes from the poll clock so `PoseOnly`
     /// proceeds without disarming).
     #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn pre_poll_for_pose_impl(&mut self, app: &mut dyn crate::runtime::AppDriver) -> bool {
+    fn pre_poll_for_pose_impl(&mut self, app: &mut dyn crate::runtime::AppDriver) -> bool {
         if !self.any_wheel_ease_active()
             && let Err((reason, ran)) = self.try_slide_armed_visible_rows_for_pose(app)
         {
@@ -435,7 +437,7 @@ impl RuntimeCore {
     /// read-only `on_visible_rows` callback can slide `VirtualWindowCertificate` bounds in-place
     /// without breaking out of `PoseOnly`.
     #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn step_retained_pose_only_with_driver_impl(
+    fn step_retained_pose_only_with_driver_impl(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,
         target_size_px: [u32; 2],
@@ -461,7 +463,7 @@ impl RuntimeCore {
     /// - If it returns `true` or mutates any state, updates `v.reported_visible` (preventing
     ///   double-fire on the fallback frame), marks `commit.dirty` / merges `Tx`, and returns
     ///   `Err(PoseRejectReason::UnrelatedDirtyOrCommit)` so the host falls back to `Full`.
-    #[doc(hidden)] pub fn try_slide_armed_visible_rows_for_pose(
+    fn try_slide_armed_visible_rows_for_pose(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,
     ) -> Result<(), (PoseRejectReason, bool)> {
@@ -569,7 +571,7 @@ impl RuntimeCore {
         Ok(())
     }
 
-    #[doc(hidden)] pub fn finish_pose_slide_reject(
+    fn finish_pose_slide_reject(
         &mut self,
         wheel_step: Option<super::WheelEasePoseStep>,
         reason: PoseRejectReason,
@@ -602,7 +604,7 @@ impl RuntimeCore {
     /// `self.frame.queue` stays empty for `maybe_stage_arm_retained_pose`.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn sync_scroll_observers_before_build(
+    fn sync_scroll_observers_before_build(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,
         completions_queued: bool,
@@ -697,7 +699,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn has_active_pose_scroll_gesture(&self) -> bool {
+    fn has_active_pose_scroll_gesture(&self) -> bool {
         self.wheel_gesture_active()
             || self.has_active_scroll_coast()
             || self.scroll.has_active_wheel_ease()
@@ -706,7 +708,7 @@ impl RuntimeCore {
 
     /// Returns `true` when a pass-through `Full` paint should retain `same_gesture_rearm` across
     /// virtual overscan fill, sticky clamping, or an active wheel/ease/coast scroll gesture.
-    #[doc(hidden)] pub fn should_preserve_gesture_rearm_on_empty(
+    fn should_preserve_gesture_rearm_on_empty(
         &self,
         bridge: &PresentBridge,
         had_lazy_rearm: bool,
@@ -731,7 +733,7 @@ impl RuntimeCore {
 
     /// Keeps `same_gesture_rearm` alive across mid-gesture `Full` overscan splice frames until
     /// either `ArmAndDraw` succeeds or the wheel gesture, wheel ease, and touch coast end.
-    #[doc(hidden)] pub fn preserve_gesture_rearm_after_splice(
+    fn preserve_gesture_rearm_after_splice(
         &self,
         bridge: &mut PresentBridge,
         had_lazy_rearm: bool,
@@ -744,6 +746,30 @@ impl RuntimeCore {
             bridge.request_same_gesture_rearm();
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedWheelPoseBlockersCoreExt {
+    fn all_loops_ca_offloaded(&self) -> bool;
+    fn paced_loops_exempt_for_pose_frame(&self, now_clock: f64) -> bool;
+    fn pose_frame_allowed_anim_sources(&self, now_clock: f64) -> u16;
+    fn armed_retained_node_range(&self) -> Option<std::ops::Range<usize>>;
+    fn non_frame_poll_wake_deadline(&self) -> Option<f64>;
+    fn pose_chrome_effect_rects_clear(&self, target_viewport: Option<NodeId>) -> bool;
+    fn pose_target_clip_and_span(&self, target_viewport: Option<NodeId>) -> Option<([f32; 4], Option<(usize, usize)>)>;
+    fn layer_instance_disjoint_from_retained(&self, layer_inst: u32, retained_span: Option<(usize, usize)>) -> bool;
+    fn has_continuous_pose_blocker(&self) -> bool;
+    fn has_continuous_pose_blocker_for(&self, target_viewport: Option<NodeId>) -> bool;
+    fn is_transient_paced_loop_wake_tick(&self) -> bool;
+    fn can_pre_poll_for_pose_impl(&self, app_wake_pending: bool) -> bool;
+    fn pre_poll_for_pose_impl(&mut self, app: &mut dyn crate::runtime::AppDriver) -> bool;
+    fn step_retained_pose_only_with_driver_impl(&mut self, app: &mut dyn crate::runtime::AppDriver, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason>;
+    fn try_slide_armed_visible_rows_for_pose(&mut self, app: &mut dyn crate::runtime::AppDriver) -> Result<(), (PoseRejectReason, bool)>;
+    fn finish_pose_slide_reject(&mut self, wheel_step: Option<super::WheelEasePoseStep>, reason: PoseRejectReason, observer_ran: bool) -> PoseRejectReason;
+    fn sync_scroll_observers_before_build(&mut self, app: &mut dyn crate::runtime::AppDriver, completions_queued: bool, observer_snaps: bool, sources: &mut u16, waits: &mut Option<f64>, animating: &mut bool) -> bool;
+    fn has_active_pose_scroll_gesture(&self) -> bool;
+    fn should_preserve_gesture_rearm_on_empty(&self, bridge: &PresentBridge, had_lazy_rearm: bool) -> bool;
+    fn preserve_gesture_rearm_after_splice(&self, bridge: &mut PresentBridge, had_lazy_rearm: bool);
 }
 
 #[inline]

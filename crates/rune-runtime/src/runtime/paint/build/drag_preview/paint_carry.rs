@@ -1,6 +1,8 @@
 //! The snapshot guard both nested paint passes share: it restores the live frame's emissive
 //! outputs and per-node scratch when an isolated subtree capture or in-app drag preview ends.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::ops::{Deref, DerefMut};
 
 use crate::runtime::RuntimeCore;
@@ -142,7 +144,7 @@ impl Drop for PaintCarry<'_> {
     }
 }
 
-impl RuntimeCore {
+impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
     /// Snapshots every emissive output and per-node scratch vector a nested paint pass can append
     /// to, and disables the native-material modes, returning a guard that restores all of it when
     /// dropped. Both the isolated subtree capture and the in-app drag preview paint through this.
@@ -151,7 +153,7 @@ impl RuntimeCore {
     /// compositor markers they justify stay too; an isolated subtree capture's are swapped out
     /// (`false`), so all of that comes back with the live frame's own.
     #[inline]
-    #[doc(hidden)] pub fn carry_paint(&mut self, keep_live_instances: bool) -> PaintCarry<'_> {
+    fn carry_paint(&mut self, keep_live_instances: bool) -> PaintCarry<'_> {
         PaintCarry {
             native_materials: std::mem::replace(&mut self.paint.native_materials, false),
             native_dot_cycles: std::mem::replace(&mut self.paint.native_dot_cycles, false),
@@ -201,4 +203,9 @@ impl RuntimeCore {
             core: self,
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildDragPreviewPaintCarryCoreExt {
+    fn carry_paint(&mut self, keep_live_instances: bool) -> PaintCarry<'_>;
 }

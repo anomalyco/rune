@@ -1,5 +1,7 @@
 //! Paint layer scoping: dissolve pre-pass, tree-order check, layer stack closing, raised ancestor
 //! reopening, `El::cache` eligibility/opening, rounded clips, backdrop blur, cutouts and isolation.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[doc(hidden)] pub mod cold;
@@ -155,9 +157,9 @@ impl paint_state::PaintState {
 
 }
 
-impl RuntimeCore {
+impl PaintBuildLayersCoreExt for RuntimeCore {
     #[inline]
-    #[doc(hidden)] pub fn clamp_to_scroll_viewport(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
+    fn clamp_to_scroll_viewport(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
         if !self.tree.nodes[node_idx].vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
             return mask;
         }
@@ -165,7 +167,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn prepare_dissolve(&mut self) {
+    fn prepare_dissolve(&mut self) {
         self.paint.dissolve_scratch.clear();
         if !self.tree.has_dissolve {
             return;
@@ -176,7 +178,7 @@ impl RuntimeCore {
     /// Closes every open paint layer (`to_parent: None`), or those outside node parent
     /// `Some(p)`'s ancestors.
     #[inline]
-    #[doc(hidden)] pub fn close_layers(
+    fn close_layers(
         &mut self,
         to_parent: Option<Option<usize>>,
         layers: &mut Vec<(usize, usize, usize)>,
@@ -193,7 +195,7 @@ impl RuntimeCore {
         self.close_layers_slow(to_parent, layers, active_cache, glyph_count);
     }
 
-    #[doc(hidden)] pub fn open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope {
+    fn open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope {
         if self.paint.is_snapshot() { return self.snapshot_open_node_layers(node); }
         let NodeLayers {
             i, s, now, p, pinh, pinh_clips, pcold_buf, r, r_exact, radii, w, h, sc, scale_target, m,
@@ -395,4 +397,12 @@ impl RuntimeCore {
         }
     }
 
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildLayersCoreExt {
+    fn clamp_to_scroll_viewport(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4];
+    fn prepare_dissolve(&mut self);
+    fn close_layers(&mut self, to_parent: Option<Option<usize>>, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize);
+    fn open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope;
 }

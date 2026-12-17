@@ -5,6 +5,8 @@
 //! and `moving_to_one` resting-grid projection) out of line so the hot box painter compiles fast
 //! on WebAssembly and keeps register pressure low.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[doc(hidden)] pub struct LayeredFillArgs<'a> {
@@ -64,11 +66,11 @@ use super::*;
     #[doc(hidden)] pub ring_rect: [f32; 4],
 }
 
-impl RuntimeCore {
+impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn paint_node_outer_shadows_cold(
+    fn paint_node_outer_shadows_cold(
         &mut self,
         i: usize,
         r: [f32; 4],
@@ -164,7 +166,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn record_native_view_for_paint_cold(
+    fn record_native_view_for_paint_cold(
         &mut self,
         i: usize,
         r: [f32; 4],
@@ -203,7 +205,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn build_dashed_border_cold(
+    fn build_dashed_border_cold(
         &self,
         i: usize,
         [dash, gap]: [f32; 2],
@@ -246,7 +248,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn paint_layered_fill_and_surface_cold(&mut self, a: LayeredFillArgs<'_>) {
+    fn paint_layered_fill_and_surface_cold(&mut self, a: LayeredFillArgs<'_>) {
         let LayeredFillArgs {
             i, r, w, h, radii, base, fill, fill_replace_w, overlay, ring, apart, has_area,
             upright_border, slant_uv, slant, flat, border_a, blur, s, k_px, o, srgb, now,
@@ -436,7 +438,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn maybe_record_opacity_cycle_rect_cold(&mut self, a: OpacityCycleRectArgs) -> bool {
+    fn maybe_record_opacity_cycle_rect_cold(&mut self, a: OpacityCycleRectArgs) -> bool {
         let n = &self.tree.nodes[a.i];
         if let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind)
             && !self.motion.loop_held(n.id, self.reduced_motion)
@@ -508,7 +510,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn paint_focus_ring_or_outline_cold(
+    fn paint_focus_ring_or_outline_cold(
         &mut self,
         i: usize,
         is_focus_ring: bool,
@@ -561,7 +563,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn resolve_moving_to_one_grid_cold(
+    fn resolve_moving_to_one_grid_cold(
         &self,
         i: usize,
         s: f32,
@@ -691,4 +693,15 @@ impl RuntimeCore {
         });
         (exact_off, still_exact, still_r)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildPrimitivesColdCoreExt {
+    fn paint_node_outer_shadows_cold(&mut self, i: usize, r: [f32; 4], w: f32, h: f32, radii: [f32; 4], o: f32, srgb: bool, k_px: f32, slant: f32, clip: [f32; 4], fade: [f32; 4], rounded: Option<([f32; 4], [f32; 4])>, pinh: &Inh, pcold_buf: Option<&InhCold>, resolved_fill: Color, stuck_k: f32, focus_flat: bool, native_material: Option<f32>, wayland_blur_hole: Option<f32>, windows_blur_hole: Option<f32>, blur_hole: Option<f32>);
+    fn record_native_view_for_paint_cold(&mut self, i: usize, r: [f32; 4], radii: [f32; 4], effective_opacity: f32, pinh_clip: [f32; 4], content_clip: [f32; 4], fade: [f32; 4], fade_origin: [f32; 4], vp: [f32; 4], turn_index: u32, in_open_layer: bool, isolate: bool, in_cache: bool) -> bool;
+    fn build_dashed_border_cold(&self, i: usize, arg0: [f32; 2], r: [f32; 4], w: f32, h: f32, radii: [f32; 4], border: [f32; 4], border_bottom: Option<[f32; 4]>, bw: f32, blur: f32, s: f32, stroke_sc: f32, loop_value: Option<f32>, clip: [f32; 4], fade: [f32; 4]) -> Instance;
+    fn paint_layered_fill_and_surface_cold(&mut self, a: LayeredFillArgs<'_>);
+    fn maybe_record_opacity_cycle_rect_cold(&mut self, a: OpacityCycleRectArgs) -> bool;
+    fn paint_focus_ring_or_outline_cold(&mut self, i: usize, is_focus_ring: bool, ol: crate::el::Outline, r: [f32; 4], w: f32, h: f32, radii: [f32; 4], s: f32, sc: f32, target_s: f32, stroke_user_sc: f32, o: f32, srgb: bool, slant: f32, clip: [f32; 4], fade: [f32; 4]);
+    fn resolve_moving_to_one_grid_cold(&self, i: usize, s: f32, sc: f32, r: [f32; 4], r_exact: [f32; 4], raw_edges: [f32; 4], pinh: &Inh, pcold_buf: Option<&InhCold>, snaps: bool, snap_disabled: bool, unscaled: bool, un_snapped_offset: bool, cover_is_none: bool, snap_rest: Option<&pixel_snap::Parent>, rigid: [f32; 2], eff_shift: [f32; 2], steady: [f32; 2], contain_shift: [f32; 2], rigid_shift: [f32; 2]) -> ([f32; 2], Option<[f32; 4]>, Option<[f32; 4]>);
 }

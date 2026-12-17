@@ -1,6 +1,8 @@
 //! Paint-time capture, automatic Phase 1 eligibility detection, off-screen/scrolled-off culling
 //! expansion, and zero-rebuild presenter re-composition for [`crate::El::retained_layer`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::sync::Arc;
 
 use rune_paint::{Kind, NO_CLIP};
@@ -49,18 +51,18 @@ use crate::runtime::rect::intersect;
     #[doc(hidden)] pub layer_depth: usize,
 }
 
-impl RuntimeCore {
+impl PaintRetainedCoreExt for RuntimeCore {
     /// Lazily initializes `self.paint.present` on imperative presenter calls
     /// (`Runtime::present_send_property`, `Runtime::present_apply_patch`), latching
     /// `RETAINED_LAYER` so consumer paths in `rune` and `rune-render` stay active.
-    #[doc(hidden)] pub fn ensure_present_bridge(&mut self, prefer_threaded: bool) -> &mut PresentBridge {
+    fn ensure_present_bridge(&mut self, prefer_threaded: bool) -> &mut PresentBridge {
         rune_core::render_used::mark_retained_layer();
         self.ensure_present_bridge_inner(prefer_threaded)
     }
 
     /// Non-latching counterpart called only from `retained` paths already gated by
     /// `rune_core::render_used::retained_layer_used()`.
-    #[doc(hidden)] pub fn ensure_present_bridge_inner(
+    fn ensure_present_bridge_inner(
         &mut self,
         prefer_threaded: bool,
     ) -> &mut PresentBridge {
@@ -91,7 +93,7 @@ impl RuntimeCore {
     /// `PaintKeep::keep_swap()` runs.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn begin_retained_paint_impl(&mut self) {
+    fn begin_retained_paint_impl(&mut self) {
         self.paint.keep.retained.clear_drawn_rects();
         self.record_retained_upload_prefix_baseline();
         self.sync_auto_pose_scrollport_for_paint();
@@ -101,7 +103,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn is_descendant_of(&self, mut idx: usize, ancestor: usize) -> bool {
+    fn is_descendant_of(&self, mut idx: usize, ancestor: usize) -> bool {
         while let Some(p) = self.tree.nodes[idx].parent() {
             if p == ancestor {
                 return true;
@@ -122,7 +124,7 @@ impl RuntimeCore {
     /// scroll offset, outer clip, and isolated opacity seamlessly.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn maybe_open_retained_layer_impl(
+    fn maybe_open_retained_layer_impl(
         &mut self,
         mut args: RetainedOpenArgs,
         baked: Option<BakedRetainedFallback>,
@@ -350,7 +352,7 @@ impl RuntimeCore {
     /// and right before any enclosing ancestor `Kind::Layer` closes.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn close_open_retained_capture_impl(&mut self) {
+    fn close_open_retained_capture_impl(&mut self) {
         let Some(cap) = self.paint.present.as_deref_mut().and_then(|p| p.open_capture.take()) else {
             return;
         };
@@ -599,4 +601,14 @@ impl RuntimeCore {
             }),
         });
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedCoreExt {
+    fn ensure_present_bridge(&mut self, prefer_threaded: bool) -> &mut PresentBridge;
+    fn ensure_present_bridge_inner(&mut self, prefer_threaded: bool) -> &mut PresentBridge;
+    fn begin_retained_paint_impl(&mut self);
+    fn is_descendant_of(&self, idx: usize, ancestor: usize) -> bool;
+    fn maybe_open_retained_layer_impl(&mut self, args: RetainedOpenArgs, baked: Option<BakedRetainedFallback>, clip: &mut [f32; 4], pinh_clip: &mut [f32; 4], rounded: &mut Option<([f32; 4], [f32; 4])>, visible: &mut bool);
+    fn close_open_retained_capture_impl(&mut self);
 }

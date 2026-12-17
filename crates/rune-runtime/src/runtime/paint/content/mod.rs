@@ -1,5 +1,7 @@
 //! Leaf content painting inside a box: vector shapes, images, icons and rich text.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 #[doc(hidden)] pub mod clip;
 #[doc(hidden)] pub mod icon;
 #[doc(hidden)] pub mod shader;
@@ -104,8 +106,8 @@ use super::*;
     paint_tracks::press_tint(paint_tracks::group_tint(n, c, group), press_to, pressed)
 }
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn paint_content(
+impl PaintContentCoreExt for RuntimeCore {
+    fn paint_content(
         &mut self,
         i: usize,
         b: LeafBox,
@@ -153,8 +155,14 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn push_icon(&mut self, inst: Instance) {
+    fn push_icon(&mut self, inst: Instance) {
         if self.paint.paint_rank.is_some() && inst.uv[2] > 0.0 { self.paint.icon_aprons.push(apron_key(&inst)); }
         self.instances.push(inst);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintContentCoreExt {
+    fn paint_content(&mut self, i: usize, b: LeafBox, sel_ranges: &[(usize, usize, usize)], mark_ranges: &[(usize, usize, usize)], glyph_count: &mut usize) -> Option<usize>;
+    fn push_icon(&mut self, inst: Instance);
 }

@@ -9,6 +9,8 @@
 //! also unchanged).
 
 #![forbid(unsafe_code)]
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use super::spans::classify_layer_and_effect;
 use super::*;
@@ -173,11 +175,11 @@ fn single_retained_sig_for_frame(
     })
 }
 
-impl RuntimeCore {
+impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
     /// Captures the atomic CPU-composited single retained-layer signature from the exact `frame`
     /// just spliced into `self.instances` (never re-querying a racy `ThreadedPresenter` frame).
     #[inline]
-    #[doc(hidden)] pub fn record_active_retained_upload_sig(
+    fn record_active_retained_upload_sig(
         &mut self,
         bridge: &PresentBridge,
         frame: &PresentedFrame,
@@ -188,7 +190,7 @@ impl RuntimeCore {
 
     /// Clears the active retained-layer upload signature when no retained layer was composited.
     #[inline]
-    #[doc(hidden)] pub fn clear_active_retained_upload_sig(&mut self) {
+    fn clear_active_retained_upload_sig(&mut self) {
         self.paint.fast.upload_prefix.active_retained_single = None;
     }
 
@@ -196,7 +198,7 @@ impl RuntimeCore {
     /// `UploadPrefixTracker` right before `PresentBridge::begin_paint` swaps `base_instances`
     /// back into `self.instances`.
     #[inline]
-    #[doc(hidden)] pub fn record_retained_upload_prefix_baseline(&mut self) {
+    fn record_retained_upload_prefix_baseline(&mut self) {
         let active_sig = self.paint.fast.upload_prefix.active_retained_single.take();
         let Some(bridge) = self.paint.present.as_deref() else {
             self.paint.fast.upload_prefix.retained_prev = None;
@@ -234,7 +236,7 @@ impl RuntimeCore {
     /// Certifies the unshifted `[0..z_slot)` base prefix (and advances past an unchanged reused
     /// single stationary `Direct` layer, up to `[0..total)` when the trailing base suffix is also
     /// unchanged) while a stationary retained layer is mounted.
-    #[doc(hidden)] pub fn compute_retained_certified_upload_prefix(&self) -> spans::CertifiedUploadRanges {
+    fn compute_retained_certified_upload_prefix(&self) -> spans::CertifiedUploadRanges {
         let t = &self.paint.fast.upload_prefix;
         let k = &self.paint.keep;
         let tree_order = self.paint.fast.last_build_tree_order;
@@ -543,7 +545,7 @@ impl RuntimeCore {
     /// Walks the leading paint spine inside `[0..walk_limit)` over base-stream buffer `live`,
     /// descending through balanced in-place `SELF_LAYER` containers via [`Self::self_layer_descent_ok`]
     /// and committing only at `layer_depth == 0` so `[0..prefix_len)` stays balanced.
-    #[doc(hidden)] pub fn certify_prefix_spine(
+    fn certify_prefix_spine(
         &self,
         n: usize,
         tree_order: bool,
@@ -776,4 +778,13 @@ impl RuntimeCore {
 
         (depth0_frontier, proof_compared, depth0_has_layers)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildUploadPrefixRetainedCoreExt {
+    fn record_active_retained_upload_sig(&mut self, bridge: &PresentBridge, frame: &PresentedFrame);
+    fn clear_active_retained_upload_sig(&mut self);
+    fn record_retained_upload_prefix_baseline(&mut self);
+    fn compute_retained_certified_upload_prefix(&self) -> spans::CertifiedUploadRanges;
+    fn certify_prefix_spine(&self, n: usize, tree_order: bool, walk_limit: usize, live: &[Instance]) -> (usize, u64, bool);
 }

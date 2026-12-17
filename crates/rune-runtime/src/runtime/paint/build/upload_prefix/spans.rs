@@ -9,6 +9,8 @@
 //! same-offset kept spans.
 
 #![forbid(unsafe_code)]
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use crate::render::upload::prefix::{
     MAX_UPLOAD_CLEAN_SPANS, PrefixExclusionRanges, UploadCleanSpan, span_disjoint_from_ranges,
@@ -298,7 +300,7 @@ fn flush_open_span(
     }
 }
 
-impl RuntimeCore {
+impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
     /// Collects exact sorted, disjoint `[start, end)` exclusion intervals for every custom layer
     /// draw (widened to its enclosing `SELF_LAYER` scope), failing closed on capacity overflow or
     /// lifted-root ambiguity so `collect_interior_clean_spans` admits clean spans between draws.
@@ -373,7 +375,7 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn collect_interior_clean_spans(
+    fn collect_interior_clean_spans(
         &self,
         n: usize,
         tree_order: bool,
@@ -397,7 +399,7 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn collect_interior_clean_spans_shifted(
+    fn collect_interior_clean_spans_shifted(
         &self,
         n: usize,
         tree_order: bool,
@@ -656,7 +658,7 @@ impl RuntimeCore {
     /// Scans post-retained base ranges `[ret_end..suffix_start)` when `cur_s.inserted == prev_s.inserted`
     /// and merges any certified stationary spans into `clean_spans`.
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn merge_post_retained_clean_spans(
+    fn merge_post_retained_clean_spans(
         &self,
         n: usize,
         tree_order: bool,
@@ -709,4 +711,12 @@ impl RuntimeCore {
             );
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildUploadPrefixSpansCoreExt {
+    fn collect_custom_draw_exclusions(&self, coord_shift: usize, retained_slot: Option<(usize, usize, bool)>) -> PrefixExclusionRanges;
+    fn collect_interior_clean_spans(&self, n: usize, tree_order: bool, win_start: usize, win_end: usize, custom_bounds: (usize, usize), loop_dirty_bounds: (usize, usize), proof_compared: &mut u64) -> ([UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS], u8, bool);
+    fn collect_interior_clean_spans_shifted(&self, n: usize, tree_order: bool, win_start: usize, win_end: usize, coord_shift: usize, retained_slot: Option<(usize, usize, bool)>, custom_bounds: (usize, usize), loop_dirty_bounds: (usize, usize), proof_compared: &mut u64) -> ([UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS], u8, bool);
+    fn merge_post_retained_clean_spans(&self, n: usize, tree_order: bool, base_len: usize, ret_slot: (usize, usize, bool), comp_window: (usize, usize), custom_bounds: (usize, usize), loop_dirty_bounds: (usize, usize), clean_spans: &mut [UploadCleanSpan; MAX_INTERIOR_CLEAN_SPANS], span_count: &mut u8, prefix_has_layers: &mut bool, proof_compared: &mut u64);
 }

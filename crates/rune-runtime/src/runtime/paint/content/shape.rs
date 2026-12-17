@@ -1,12 +1,14 @@
 //! Vector shape and decoded image/pixel leaf emission inside [`RuntimeCore::paint_content`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
-impl RuntimeCore {
+impl PaintContentShapeCoreExt for RuntimeCore {
     /// Runs `f` on `host` with its runtime's [`crate::el::PassiveShapeMode`] set to `mode`,
     /// restoring the previous mode even if `f` unwinds.
     #[inline]
-    #[doc(hidden)] pub fn with_passive_shape_mode_in<H: ?Sized, R>(
+    fn with_passive_shape_mode_in<H: ?Sized, R>(
         host: &mut H,
         rt_mut: fn(&mut H) -> &mut Self,
         mode: crate::el::PassiveShapeMode,
@@ -32,7 +34,7 @@ impl RuntimeCore {
     /// `ShapeBuilder` revision so two windows sharing an `Rc<ShapeBuilder>` remain isolated even
     /// when a window's splice slot is absent after a non-recording or hidden pass.
     #[inline]
-    #[doc(hidden)] pub fn shape_painted_rev(
+    fn shape_painted_rev(
         &self,
         node_id: NodeId,
         node_epoch: u32,
@@ -43,7 +45,7 @@ impl RuntimeCore {
     /// Whether any mounted versioned shape (`El::shape_with_rev`, `El::shape_with_live`,
     /// `El::live_shape`) has a revision newer than this window's last painted pass. O(1) when absent.
     #[inline]
-    #[doc(hidden)] pub fn has_dirty_versioned_shape(&self) -> bool {
+    fn has_dirty_versioned_shape(&self) -> bool {
         self.tree.versioned_shape_nodes.iter().any(|&i| {
             self.tree.nodes.get(i).is_some_and(|n| {
                 n.vis
@@ -61,7 +63,7 @@ impl RuntimeCore {
     /// revision newer than this window's last painted pass. Passive `El::shape_with_rev` nodes are
     /// excluded so quiet/speculative idle skips hold passive bumps unchanged.
     #[inline]
-    #[doc(hidden)] pub fn has_dirty_active_shape(&self) -> bool {
+    fn has_dirty_active_shape(&self) -> bool {
         self.tree.versioned_shape_nodes.iter().any(|&i| {
             self.tree.nodes.get(i).is_some_and(|n| {
                 n.vis
@@ -80,7 +82,7 @@ impl RuntimeCore {
     /// window's last painted pass. Stationary passive HUD shapes outside `retained_range` remain
     /// exempt during `PoseOnly` retained scrolling and flush on settle or the next full commit.
     #[inline]
-    #[doc(hidden)] pub fn has_dirty_active_or_retained_shape(
+    fn has_dirty_active_or_retained_shape(
         &self,
         retained_range: Option<std::ops::Range<usize>>,
     ) -> bool {
@@ -104,7 +106,7 @@ impl RuntimeCore {
     /// Whether any mounted passive versioned shape (`El::shape_with_rev`) has a revision newer
     /// than this window's last painted pass. O(1) when absent.
     #[inline]
-    #[doc(hidden)] pub fn has_dirty_passive_shape(&self) -> bool {
+    fn has_dirty_passive_shape(&self) -> bool {
         self.tree.versioned_shape_nodes.iter().any(|&i| {
             self.tree.nodes.get(i).is_some_and(|n| {
                 n.vis
@@ -123,7 +125,7 @@ impl RuntimeCore {
     /// Whether a `loop_step` fast path must yield for a dirty shape under the current
     /// [`crate::el::PassiveShapeMode`]: any versioned shape in `Live`, active shapes in `Hold`.
     #[inline]
-    #[doc(hidden)] pub fn has_dirty_shape_for_mode(&self) -> bool {
+    fn has_dirty_shape_for_mode(&self) -> bool {
         if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Live {
             self.has_dirty_versioned_shape()
         } else {
@@ -134,7 +136,7 @@ impl RuntimeCore {
     /// Snapshots versioned shape revisions once before `prepare_cache_layers` and `keep_begin` so
     /// concurrent updates or mid-paint bumps cannot skew keys within a single `build()` pass.
     #[inline]
-    #[doc(hidden)] pub fn begin_versioned_shape_frame(&self) {
+    fn begin_versioned_shape_frame(&self) {
         if !self.tree.has_versioned_shapes() {
             return;
         }
@@ -154,7 +156,7 @@ impl RuntimeCore {
 
     /// Clears any snapshotted per-pass revision cells on mounted versioned shapes.
     #[inline]
-    #[doc(hidden)] pub fn clear_versioned_shape_frame_revs(&self) {
+    fn clear_versioned_shape_frame_revs(&self) {
         if !self.tree.has_versioned_shapes() {
             return;
         }
@@ -178,7 +180,7 @@ impl RuntimeCore {
     /// builder's per-frame snapshot is consumed, and leaves missing/stale passive entries
     /// unrecorded during `Hold` rather than reading shared `last_painted_rev`.
     #[inline]
-    #[doc(hidden)] pub fn finish_versioned_shape_frame(&mut self) {
+    fn finish_versioned_shape_frame(&mut self) {
         if !self.tree.has_versioned_shapes() {
             return;
         }
@@ -246,7 +248,7 @@ impl RuntimeCore {
     /// Preserves single-frame `PaintKeep` hit/miss totals, replays active text flights at the same
     /// `self.t`, resizes `marks` when tracked, and re-arms paced animated SVG icon wakes cleared
     /// by `begin_paint_frame`.
-    #[doc(hidden)] pub fn repaint_dirty_versioned_shapes(&mut self) -> bool {
+    fn repaint_dirty_versioned_shapes(&mut self) -> bool {
         #[cfg(any(test, feature = "test-helpers"))]
         {
             self.paint.fast.last_repaint_spliced = false;
@@ -316,7 +318,7 @@ impl RuntimeCore {
     /// independent leaf slices outside captured/transformed/retained/cached layers, validates all
     /// dirty leaves before mutating any state, and triggers a race re-wake if a concurrent bump
     /// lands between snapshot, resolve, and publish.
-    #[doc(hidden)] pub fn try_splice_active_shapes_impl(&mut self) -> bool {
+    fn try_splice_active_shapes_impl(&mut self) -> bool {
         struct ActivePatch {
             node_idx: usize,
             node_id: NodeId,
@@ -539,7 +541,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
+    fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
         self.paint.fast.node_unshiftable_shape = false;
         let n = &self.tree.nodes[i];
         if !n.vis.has_shape() && n.vis.pixels.is_none() {
@@ -762,4 +764,25 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintContentShapeCoreExt {
+    fn with_passive_shape_mode_in<H: ?Sized, R>(host: &mut H, rt_mut: fn(&mut H) -> &mut Self, mode: crate::el::PassiveShapeMode, f: impl FnOnce(&mut H) -> R) -> R;
+    fn shape_painted_rev(&self, node_id: NodeId, node_epoch: u32) -> Option<u64>;
+    fn has_dirty_versioned_shape(&self) -> bool;
+    fn has_dirty_active_shape(&self) -> bool;
+    fn has_dirty_active_or_retained_shape(&self, retained_range: Option<std::ops::Range<usize>>) -> bool;
+    fn has_dirty_passive_shape(&self) -> bool;
+    fn has_dirty_shape_for_mode(&self) -> bool;
+    fn begin_versioned_shape_frame(&self);
+    fn begin_versioned_shape_frame_cold(&self);
+    fn clear_versioned_shape_frame_revs(&self);
+    fn clear_versioned_shape_frame_revs_cold(&self);
+    fn finish_versioned_shape_frame(&mut self);
+    fn finish_versioned_shape_frame_cold(&mut self);
+    fn repaint_dirty_versioned_shapes(&mut self) -> bool;
+    fn try_splice_active_shapes_impl(&mut self) -> bool;
+    fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox);
+    fn paint_box_shape_and_pixels_cold(&mut self, i: usize, b: &LeafBox);
 }

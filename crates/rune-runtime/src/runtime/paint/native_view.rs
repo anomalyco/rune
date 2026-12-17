@@ -1,5 +1,7 @@
 //! Per-frame collection of visible `El::native_view` placements in physical device pixels.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use crate::native_view::{NativeViewDraw, NativeViewPlacement};
 
@@ -58,32 +60,10 @@ fn register_native_view_paint_cold() {
     NATIVE_VIEW_PAINT_HOOK.get().is_some()
 }
 
-impl<S: 'static> Runtime<S> {
-    /// The visible [`El::native_view`](crate::El::native_view) elements of the last built frame,
-    /// in paint order and physical pixels ([`NativeViewDraw`]).
-    ///
-    /// ```
-    /// # use rune::{Env, NativeView, Runtime, el};
-    /// let slot = NativeView::new();
-    /// let mut rt = Runtime::new(
-    ///     slot,
-    ///     |s, _| el().child(el().size(120.0, 80.0).radius(10.0).native_view(s)),
-    ///     (200.0, 200.0),
-    ///     Env::default(),
-    /// );
-    /// rt.frame(0.0);
-    /// let draw = &rt.native_views()[0];
-    /// assert_eq!(draw.points(rt.window_scale()), ([0.0, 0.0, 120.0, 80.0], None, 10.0));
-    /// ```
-    pub fn native_views(&self) -> &[NativeViewDraw] {
-        self.core().native_views()
-    }
-}
-
-impl RuntimeCore {
+impl PaintNativeViewCoreExt for RuntimeCore {
     /// Visible `El::native_view` elements of the last built frame, in paint order and physical pixels.
     #[inline]
-    #[doc(hidden)] pub fn native_views(&self) -> &[NativeViewDraw] {
+    fn native_views(&self) -> &[NativeViewDraw] {
         self.paint.native_views()
     }
 
@@ -97,7 +77,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn record_native_view_draw(
+    fn record_native_view_draw(
         &mut self,
         i: usize,
         r: [f32; 4],
@@ -294,7 +274,7 @@ impl RuntimeCore {
     ///
     /// Returns immediately in O(1) when the frame contains no native views.
     #[inline]
-    #[doc(hidden)] pub fn resolve_native_view_occluders(&mut self) {
+    fn resolve_native_view_occluders(&mut self) {
         if self.paint.native_views().is_empty() {
             return;
         }
@@ -351,4 +331,14 @@ impl RuntimeCore {
             draw.occluders = occs;
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintNativeViewCoreExt {
+    fn native_views(&self) -> &[NativeViewDraw];
+    fn record_native_view_draw(&mut self, i: usize, r: [f32; 4], radii: [f32; 4], effective_opacity: f32, pinh_clip: [f32; 4], content_clip: [f32; 4], fade: [f32; 4], fade_origin: [f32; 4], vp: [f32; 4], turned: Option<([f32; 4], [f32; 4])>, in_isolated_layer: bool) -> bool;
+    fn record_native_view_draw_impl(&mut self, i: usize, r: [f32; 4], radii: [f32; 4], effective_opacity: f32, pinh_clip: [f32; 4], content_clip: [f32; 4], fade: [f32; 4], fade_origin: [f32; 4], vp: [f32; 4], turned: Option<([f32; 4], [f32; 4])>, in_isolated_layer: bool) -> bool;
+    fn push_native_view_under_punch(&mut self, rect: [f32; 4], radii: [f32; 4], clip: [f32; 4], fade: [f32; 4], fade_origin: [f32; 4]) -> usize;
+    fn resolve_native_view_occluders(&mut self);
+    fn resolve_native_view_occluders_impl(&mut self);
 }

@@ -1,6 +1,8 @@
 //! Painted-coverage capture, wheel-to-pose routing (strictly after owner/axis/phase/scroll-chain
 //! resolution), and zero-rebuild pose-only stepping for [`crate::present::PresentBridge`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
 
 use super::fallback::apply_composite_shifts;
@@ -10,7 +12,7 @@ use crate::present::{
 };
 use crate::runtime::RuntimeCore;
 
-impl RuntimeCore {
+impl PaintRetainedPoseCoreExt for RuntimeCore {
     /// Routes a resolved wheel scroll on viewport `viewport_id` into the armed retained pose fast
     /// path strictly AFTER owner, axis, phase, modifier, cancellation, and scroll-chain resolution.
     ///
@@ -18,7 +20,7 @@ impl RuntimeCore {
     /// `false` when declined (with exact [`PoseRejectReason`] recorded in [`PoseTelemetry`]).
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn route_wheel_to_retained_pose_checked(
+    fn route_wheel_to_retained_pose_checked(
         &mut self,
         viewport_id: NodeId,
         new_offset: Vec2,
@@ -161,7 +163,7 @@ impl RuntimeCore {
     /// Records a wheel-handler, modifier, cancellation, or notched-glide rejection when an armed
     /// retained pose layer exists so telemetry accounts for every wheel frame.
     #[cold] #[inline(never)]
-    #[doc(hidden)] pub fn note_wheel_rejected_for_pose_impl(&mut self, reason: PoseRejectReason) {
+    fn note_wheel_rejected_for_pose_impl(&mut self, reason: PoseRejectReason) {
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return;
         };
@@ -177,7 +179,7 @@ impl RuntimeCore {
     /// Routes an instant single-viewport vertical programmatic scroll (`Tx::scroll_to_y`) through
     /// `PropertyUpdate::ScrollDelta` when the armed `VirtualWindowCertificate` covers `new_offset`
     /// with no structural view/layout mutations, or lazily requests auto-pose arming when unarmed.
-    #[cold] #[inline(never)] #[doc(hidden)] pub fn route_programmatic_scroll_to_retained_pose_impl(
+    #[cold] #[inline(never)] fn route_programmatic_scroll_to_retained_pose_impl(
         &mut self,
         viewport_id: NodeId,
         new_offset: Vec2,
@@ -229,7 +231,7 @@ impl RuntimeCore {
     /// Invalidates any armed pose layer when a non-vertical, anchored, or gliding programmatic
     /// scroll request moves a viewport outside the in-certificate `PoseOnly` path.
     #[inline]
-    #[doc(hidden)] pub fn invalidate_pose_for_programmatic_scroll(&mut self) {
+    fn invalidate_pose_for_programmatic_scroll(&mut self) {
         if rune_core::render_used::retained_layer_used() && self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).is_some() {
             self.invalidate_pose_on_route(PoseRejectReason::UnrelatedDirtyOrCommit, None, Vec2::ZERO, false);
         }
@@ -237,7 +239,7 @@ impl RuntimeCore {
 
     /// Schedules a trailing full-frame hover refresh (and passive HUD shape flush when any
     /// passive versioned shape was deferred across `PoseOnly`) when a pose-only scroll burst ends.
-    #[cold] #[inline(never)] #[doc(hidden)] pub fn finish_retained_pose_wheel_burst_impl(&mut self) {
+    #[cold] #[inline(never)] fn finish_retained_pose_wheel_burst_impl(&mut self) {
         let gesture_done = !self.has_active_pose_scroll_gesture();
         let needs_hover = self.paint.present.as_deref_mut().is_some_and(|b| {
             b.set_pending_pose_wheel(false);
@@ -256,7 +258,7 @@ impl RuntimeCore {
     /// Returns `true` when an unarmed wheel event on `viewport_id` should request lazy pose arming
     /// on the ensuing commit (including when a structurally eligible single vertical `virtual_rows`
     /// list is about to remount/refill around `new_offset`).
-    #[doc(hidden)] pub fn viewport_allows_lazy_pose_arm(
+    fn viewport_allows_lazy_pose_arm(
         &self,
         viewport_id: NodeId,
         new_offset: Vec2,
@@ -282,7 +284,7 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn viewport_root_observers_clean(&self, viewport_idx: usize, target_y: Option<f64>) -> bool {
+    fn viewport_root_observers_clean(&self, viewport_idx: usize, target_y: Option<f64>) -> bool {
         let n = &self.tree.nodes[viewport_idx];
         if n.virtual_list() || n.virtual_items() || n.scroll_snap.is_some() {
             return false;
@@ -324,7 +326,7 @@ impl RuntimeCore {
     /// Returns `true` when `viewport_id` declares a `.retained_layer(...)` (even if currently
     /// in pass-through rather than present in `bridge.contents`).
     #[inline]
-    #[doc(hidden)] pub fn node_declares_retained_layer(&self, viewport_id: NodeId) -> bool {
+    fn node_declares_retained_layer(&self, viewport_id: NodeId) -> bool {
         self.tree
             .node_index
             .get(&viewport_id)
@@ -333,7 +335,7 @@ impl RuntimeCore {
 
     /// Returns `true` when viewport `viewport_id` has no unsupported virtual list, stick-bottom,
     /// scroll-snap, or scroll-observer callbacks requiring a full UI pass.
-    #[cold] #[inline(never)] #[doc(hidden)] pub fn viewport_allows_pose_only_scroll_impl(&self, viewport_id: NodeId) -> bool {
+    #[cold] #[inline(never)] fn viewport_allows_pose_only_scroll_impl(&self, viewport_id: NodeId) -> bool {
         let Some(&i) = self.tree.node_index.get(&viewport_id) else {
             return false;
         };
@@ -349,7 +351,7 @@ impl RuntimeCore {
     /// Checks whether the runtime has zero unrelated pending work so a `PoseOnly` frame may run
     /// without swallowing commits, input, live updates, effects, native surfaces, or overlays.
     #[cold] #[inline(never)]
-    #[doc(hidden)] pub fn can_pose_only_frame_with_options(
+    fn can_pose_only_frame_with_options(
         &self,
         allow_touch_coast: bool,
         ignore_frame_poll_due: bool,
@@ -476,7 +478,7 @@ impl RuntimeCore {
     /// Executes one zero-rebuild, zero-CPU-splice pose-only runtime step, latching exactly one
     /// [`crate::present::PresentedFrame`] and returning its validated [`PosePlan`].
     #[cold] #[inline(never)]
-    #[doc(hidden)] pub fn step_retained_pose_only_with_dt(
+    fn step_retained_pose_only_with_dt(
         &mut self,
         explicit_dt_s: Option<f64>,
         target_size_px: [u32; 2],
@@ -486,7 +488,7 @@ impl RuntimeCore {
         self.step_retained_pose_only_inner(None, explicit_dt_s, target_size_px, atlas_epoch, binding_epoch)
     }
 
-    #[doc(hidden)] pub fn step_retained_pose_only_inner(
+    fn step_retained_pose_only_inner(
         &mut self,
         app: Option<&mut dyn crate::runtime::AppDriver>,
         explicit_dt_s: Option<f64>,
@@ -593,7 +595,7 @@ impl RuntimeCore {
     /// Returns the last composited or pending [`crate::present::FrameId`] for the lazy presenter.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn last_composited_present_frame_id(&self) -> Option<crate::present::FrameId> {
+    fn last_composited_present_frame_id(&self) -> Option<crate::present::FrameId> {
         if !rune_core::render_used::retained_layer_used() { return None; }
         self.paint.present.as_deref().and_then(|b| {
             b.pending_pose_plan()
@@ -604,13 +606,13 @@ impl RuntimeCore {
 
     /// Returns admission and exact rejection-reason telemetry for GPU pose-only retained scrolling.
     #[inline]
-    #[doc(hidden)] pub fn present_pose_telemetry(&self) -> PoseTelemetry {
+    fn present_pose_telemetry(&self) -> PoseTelemetry {
         if !rune_core::render_used::retained_layer_used() { return PoseTelemetry::default(); }
         self.paint.present.as_deref().map_or_else(PoseTelemetry::default, PresentBridge::pose_telemetry)
     }
 
     #[inline]
-    #[doc(hidden)] pub fn has_post_composite_overlays(&self) -> bool {
+    fn has_post_composite_overlays(&self) -> bool {
         !self.motion.flights().is_empty() || !self.motion.flying.is_empty() || crate::app_drag::peek_global().is_some()
     }
 
@@ -647,7 +649,7 @@ impl RuntimeCore {
     /// Advances presenter motion after `step_motion` without rebuilding `view()` or re-running
     /// `build()` when `idle_paint` skipped the full paint pass (unless a text flight or in-app
     /// drag preview must paint above the composed stream).
-    #[cold] #[inline(never)] #[doc(hidden)] pub fn step_retained_present_after_motion_impl(&mut self) -> bool {
+    #[cold] #[inline(never)] fn step_retained_present_after_motion_impl(&mut self) -> bool {
         let Some(mut bridge) = self.paint.present.take() else {
             return false;
         };
@@ -681,7 +683,7 @@ impl RuntimeCore {
     /// Re-composites the latest `PresentedFrame` straight into `self.instances` when the native
     /// host pulls a fresher background frame right before GPU upload.
     #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn sync_retained_present_for_upload_impl(&mut self) -> bool {
+    fn sync_retained_present_for_upload_impl(&mut self) -> bool {
         if self.has_post_composite_overlays()
             || self.commit.relayout
             || self.paint.pixel_snap.easing()
@@ -715,44 +717,75 @@ impl RuntimeCore {
     /// Whether the window has live retained layers and requests platform scanout confirmation.
     #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     #[inline]
-    #[doc(hidden)] pub fn wants_present_feedback(&self) -> bool { self.paint.has_active_retained_layers() }
+    fn wants_present_feedback(&self) -> bool { self.paint.has_active_retained_layers() }
 
     /// Whether any submitted retained frame is still awaiting a platform scanout timestamp.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn has_pending_present_confirmations(&self) -> bool { rune_core::render_used::retained_layer_used() && self.paint.present.as_deref().is_some_and(PresentBridge::has_pending_confirmations) }
+    fn has_pending_present_confirmations(&self) -> bool { rune_core::render_used::retained_layer_used() && self.paint.present.as_deref().is_some_and(PresentBridge::has_pending_confirmations) }
 
     /// Whether any eligible retained layer is currently live.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn has_active_retained_layers(&self) -> bool { self.paint.has_active_retained_layers() }
+    fn has_active_retained_layers(&self) -> bool { self.paint.has_active_retained_layers() }
 
     /// Whether retained presentation is currently animating, dirty/uncomposited, mid-capture, or manually driven.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn has_busy_retained_layers(&self) -> bool {
+    fn has_busy_retained_layers(&self) -> bool {
         rune_core::render_used::retained_layer_used() && (self.paint.has_busy_retained_layers() || self.wheel_ease_pose_active())
     }
 
     /// Whether a newer `PresentedFrame` has not yet been composited into `self.instances`.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn has_uncomposited_retained_frame(&self) -> bool {
+    fn has_uncomposited_retained_frame(&self) -> bool {
         rune_core::render_used::retained_layer_used() && self.paint.present.as_deref().is_some_and(PresentBridge::has_uncomposited_frame)
     }
 
     /// Whether the lazy presenter still has active spring motion, scroll momentum, or an active `PoseOnly` `WheelEase` glide.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn retained_present_animating(&self) -> bool {
+    fn retained_present_animating(&self) -> bool {
         rune_core::render_used::retained_layer_used() && (self.paint.present.as_deref().is_some_and(PresentBridge::is_animating) || self.wheel_ease_pose_active() || self.only_armed_chrome_opacity_tracks_active())
     }
 
     /// Next host wake deadline requested by `InlinePresenter`, or `None` when unused/idle.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn retained_present_wake_deadline(&self) -> Option<crate::time::Instant> {
+    fn retained_present_wake_deadline(&self) -> Option<crate::time::Instant> {
         if !rune_core::render_used::retained_layer_used() { return None; }
         self.paint.present.as_deref().and_then(PresentBridge::next_wake_deadline)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedPoseCoreExt {
+    fn route_wheel_to_retained_pose_checked(&mut self, viewport_id: NodeId, new_offset: Vec2, residual_delta: Vec2, moved: bool) -> Result<(Vec2, Vec2), PoseRejectReason>;
+    fn invalidate_pose_on_route(&mut self, reason: PoseRejectReason, authoritative_offset: Option<Vec2>, residual_delta: Vec2, rearm: bool);
+    fn note_wheel_rejected_for_pose_impl(&mut self, reason: PoseRejectReason);
+    fn route_programmatic_scroll_to_retained_pose_impl(&mut self, viewport_id: NodeId, new_offset: Vec2, moved: bool, no_structural_mutation: bool) -> bool;
+    fn invalidate_pose_for_programmatic_scroll(&mut self);
+    fn finish_retained_pose_wheel_burst_impl(&mut self);
+    fn viewport_allows_lazy_pose_arm(&self, viewport_id: NodeId, new_offset: Vec2, content: &crate::present::RetainedLayerContent) -> bool;
+    fn viewport_root_observers_clean(&self, viewport_idx: usize, target_y: Option<f64>) -> bool;
+    fn node_declares_retained_layer(&self, viewport_id: NodeId) -> bool;
+    fn viewport_allows_pose_only_scroll_impl(&self, viewport_id: NodeId) -> bool;
+    fn can_pose_only_frame_with_options(&self, allow_touch_coast: bool, ignore_frame_poll_due: bool) -> Result<(), PoseRejectReason>;
+    fn step_retained_pose_only_with_dt(&mut self, explicit_dt_s: Option<f64>, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason>;
+    fn step_retained_pose_only_inner(&mut self, app: Option<&mut dyn crate::runtime::AppDriver>, explicit_dt_s: Option<f64>, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason>;
+    fn last_composited_present_frame_id(&self) -> Option<crate::present::FrameId>;
+    fn present_pose_telemetry(&self) -> PoseTelemetry;
+    fn has_post_composite_overlays(&self) -> bool;
+    fn recomposite_retained_frame_into_instances(&mut self, bridge: &mut PresentBridge, frame: &crate::present::PresentedFrame) -> bool;
+    fn step_retained_present_after_motion_impl(&mut self) -> bool;
+    fn sync_retained_present_for_upload_impl(&mut self) -> bool;
+    #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
+    fn wants_present_feedback(&self) -> bool;
+    fn has_pending_present_confirmations(&self) -> bool;
+    fn has_active_retained_layers(&self) -> bool;
+    fn has_busy_retained_layers(&self) -> bool;
+    fn has_uncomposited_retained_frame(&self) -> bool;
+    fn retained_present_animating(&self) -> bool;
+    fn retained_present_wake_deadline(&self) -> Option<crate::time::Instant>;
 }

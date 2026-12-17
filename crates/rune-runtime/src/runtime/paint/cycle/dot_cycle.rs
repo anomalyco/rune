@@ -1,6 +1,8 @@
 //! Single-element wall-clock [`DotCycle`] painting, `PaintKeep` copy/re-sampling, `loop_step`
 //! patching, and macOS Core Animation offload eligibility + overlap fallback.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 /// One visible, unobstructed [`crate::DotCycle`] element eligible for platform Core Animation
@@ -453,8 +455,8 @@ impl CyclePaint {
     }
 }
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f64>>) {
+impl PaintCycleDotCycleCoreExt for RuntimeCore {
+    fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f64>>) {
         if !wakes || spec.held(self.reduced_motion) || !self.frame.live.visible() || !spec.has_animated_dots() { return; }
         self.paint.fast.had_painted_loop = true;
         if let Some(dt) = spec.frame_interval() {
@@ -482,7 +484,7 @@ impl RuntimeCore {
     /// `PaintKeep` tracking.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn paint_dot_cycle(&mut self, p: DotCyclePaint<'_>) {
+    fn paint_dot_cycle(&mut self, p: DotCyclePaint<'_>) {
         let Some(spec) = self.tree.nodes[p.i].vis.cold.get().and_then(|c| c.dot_cycle.as_deref()).copied() else { return };
         if !(spec.view.is_finite() && spec.view > 0.0 && p.w > 0.0 && p.h > 0.0 && spec.color.a > 0.0) { return; }
         let n = &self.tree.nodes[p.i];
@@ -571,7 +573,7 @@ impl RuntimeCore {
     }
 
     /// Re-samples and re-registers any [`KeptDotCycle`] entries in a subtree copied by `PaintKeep`.
-    #[doc(hidden)] pub fn keep_copy_dot_cycles(
+    fn keep_copy_dot_cycles(
         &mut self, i: usize, o: usize, len: usize, was_inst0: u32, new_inst0: usize, shift_px: [f32; 2],
     ) {
         let prev_len = self.paint.keep.prev_dot_cycles.len();
@@ -617,7 +619,7 @@ impl RuntimeCore {
 
     /// Adjusts `PaintKeep::dot_cycles` when a layer opened at `start` with `layer_opacity` folds
     /// into its lone primitive, shifting indices down and preserving the folded opacity scale.
-    #[doc(hidden)] pub fn unmark_dot_cycles_after(
+    fn unmark_dot_cycles_after(
         k: &mut PaintKeep, start: usize, owner_slot: u8, layer_opacity: f32,
     ) {
         for kd in &mut k.dot_cycles {
@@ -634,7 +636,7 @@ impl RuntimeCore {
     }
 
     /// Rebases GPU `KeptDotCycle` instance offsets inside a closing eligible retained capture.
-    #[doc(hidden)] pub fn rebase_retained_dot_cycles(
+    fn rebase_retained_dot_cycles(
         k: &mut PaintKeep, start_node: usize, end_node: usize, inst_start: usize, slot: u8,
     ) {
         for kd in &mut k.dot_cycles {
@@ -650,7 +652,7 @@ impl RuntimeCore {
     /// Debug builds: compares `now_insts` against `was_insts`, re-sampling any GPU `KeptDotCycle`
     /// slices inside `o..o + len` at `self.clock` so `keep_check` verifies exact parity.
     #[cfg(debug_assertions)]
-    #[doc(hidden)] pub fn keep_check_instances_match(
+    fn keep_check_instances_match(
         &self, o: usize, len: usize, was_inst0: u32, now_insts: &[Instance], was_insts: &[Instance],
     ) -> bool {
         let bytes = bytemuck::cast_slice::<Instance, u8>;
@@ -663,7 +665,7 @@ impl RuntimeCore {
     /// Debug builds: returns a resampled copy of `was_insts` when `o..o + len` holds any GPU
     /// `KeptDotCycle` so `keep_check` and `shift::check_shifted` verify exact parity.
     #[cfg(debug_assertions)]
-    #[doc(hidden)] pub fn resampled_was_instances_for_shift(
+    fn resampled_was_instances_for_shift(
         &self, o: usize, len: usize, was_inst0: u32, was_insts: &[Instance],
     ) -> Option<Vec<Instance>> {
         if self.paint.keep.prev_dot_cycles.is_empty() { return None; }
@@ -687,7 +689,7 @@ impl RuntimeCore {
     /// Resolves pending macOS Core Animation dot-cycle candidates after all normal nodes, modals,
     /// popups, sticky headers, tooltips, and drag previews have emitted their instances.
     #[inline]
-    #[doc(hidden)] pub fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
+    fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
         if let Some(dt) = self.paint.dot_cycle_ambient.take() {
             *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
         }
@@ -773,4 +775,19 @@ impl RuntimeCore {
             self.arm_dot_cycle_wake(&cand.spec, cand.wakes, cand.node_time_scale, Some(ambient));
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintCycleDotCycleCoreExt {
+    fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f64>>);
+    fn paint_dot_cycle(&mut self, p: DotCyclePaint<'_>);
+    fn keep_copy_dot_cycles(&mut self, i: usize, o: usize, len: usize, was_inst0: u32, new_inst0: usize, shift_px: [f32; 2]);
+    fn unmark_dot_cycles_after(k: &mut PaintKeep, start: usize, owner_slot: u8, layer_opacity: f32);
+    fn rebase_retained_dot_cycles(k: &mut PaintKeep, start_node: usize, end_node: usize, inst_start: usize, slot: u8);
+    #[cfg(debug_assertions)]
+    fn keep_check_instances_match(&self, o: usize, len: usize, was_inst0: u32, now_insts: &[Instance], was_insts: &[Instance]) -> bool;
+    #[cfg(debug_assertions)]
+    fn resampled_was_instances_for_shift(&self, o: usize, len: usize, was_inst0: u32, was_insts: &[Instance]) -> Option<Vec<Instance>>;
+    fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>);
+    fn resolve_ca_dot_cycles_cold(&mut self, ambient: &mut Option<f64>);
 }

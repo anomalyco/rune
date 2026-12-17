@@ -1,10 +1,12 @@
 //! Paint keep: closing a node's record once it and its subtree painted, and the end of a paint.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
-impl RuntimeCore {
+impl PaintKeepCloseCoreExt for RuntimeCore {
     /// Node `i` painted itself (not yet its children): what it emitted, and what painting it
     /// found, say whether it can be copied.
-    #[doc(hidden)] pub fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
+    fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
         let node_image = std::mem::take(&mut self.paint.node_image);
         let node_unquantized_tri = std::mem::take(&mut self.paint.keep.node_unquantized_tri);
         let node_unshiftable_shape = std::mem::take(&mut self.paint.fast.node_unshiftable_shape);
@@ -63,7 +65,7 @@ impl RuntimeCore {
 
     /// Closes the records of the open subtrees node `next`'s parent isn't inside (all of them
     /// for None), with the layers they opened.
-    #[doc(hidden)] pub fn keep_close(&mut self, parent: Option<Option<usize>>, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize) {
+    fn keep_close(&mut self, parent: Option<Option<usize>>, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize) {
         if !self.paint.keep.recording || self.paint.keep.in_lifted { return; }
         while let Some(&r) = self.paint.keep.open.last() {
             if let Some(Some(p)) = parent && r <= p { break; }
@@ -119,7 +121,7 @@ impl RuntimeCore {
     }
 
     /// The end of a paint: what was moved is painted, and what wasn't kept is said.
-    #[doc(hidden)] pub fn keep_end(&mut self) {
+    fn keep_end(&mut self) {
         self.paint.close_slide(self.instances.len(), self.env.scale);
         let n = self.tree.nodes.len();
         let k = &mut self.paint.keep;
@@ -168,4 +170,11 @@ impl RuntimeCore {
             k.why = [0; 6];
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintKeepCloseCoreExt {
+    fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>);
+    fn keep_close(&mut self, parent: Option<Option<usize>>, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize);
+    fn keep_end(&mut self);
 }
