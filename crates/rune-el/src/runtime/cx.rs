@@ -364,8 +364,7 @@ impl CxCore {
     }
     #[inline(never)]
     #[doc(hidden)] pub fn a11y_active(&self) -> bool {
-        self.a11y_read.set(true);
-        crate::memo::read_a11y_active(self.a11y_active);
+        self.a11y_read.set(true); crate::memo::read_a11y_active(self.a11y_active);
         self.a11y_active
     }
     #[inline(never)]

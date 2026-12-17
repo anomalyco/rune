@@ -836,7 +836,7 @@ fn cx_a11y_active_inside_memo_and_retained_region_rebuilds_on_toggle() {
                 }
             })
         });
-        let reg = el().key("rhost").size(40.0, 20.0).retained(&s.region, |_, rcx| {
+        let reg = el().key("rhost").size(40.0, 20.0).retained(&s.region, |_: &S, rcx| {
             memo("a11y-reg-memo", 0u32, || {
                 if rcx.a11y_active() {
                     el().key("rproxy").size(40.0, 20.0)
@@ -888,7 +888,7 @@ fn cx_a11y_active_inside_memo_and_retained_region_rebuilds_on_toggle() {
     assert!(rt.find("rproxy").is_some() && rt.find("rplain").is_none());
 
     // Isolated retained splice reusing `a11y-reg-memo` keeps `a11y_view` at `Some(true)`.
-    rt.update_retained(|s, _| s.region.invalidate());
+    rt.update_retained(|s, _| { s.region.invalidate(); });
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.retained_stats().splices, 1);
     assert_eq!(rt.core().commit.a11y_view(), Some(true));
