@@ -780,7 +780,8 @@ fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_op
 #[test]
 fn android_page_entry_preserves_prewarm_effects_and_prewarm_shaders() {
     use crate::platform::android::page::PageEntry;
-    use crate::runtime::{SharedState, SharedWindowDefaults};
+    use crate::app::shared_runtime::SharedWindowDefaults;
+    use crate::runtime::SharedState;
     use crate::window::WindowHandle;
     use crate::{App, AppSpec, PrewarmEffects, ShaderSpec, SharedWindowSpec, WindowSpec, el};
 
@@ -858,7 +859,8 @@ fn can_skip_unchanged_before_acquire_requires_presented_non_compositor_healthy_s
 fn android_present_mode_forwards_builder_and_ignores_env_and_no_vsync() {
     use super::ANDROID_FRAME_CALLBACK_PACED;
     use crate::platform::android::page::PageEntry;
-    use crate::runtime::{SharedState, SharedWindowDefaults};
+    use crate::app::shared_runtime::SharedWindowDefaults;
+    use crate::runtime::SharedState;
     use crate::window::{WindowHandle, resolve_present_mode};
     use crate::{App, AppSpec, SharedWindowSpec, WindowSpec, el};
     use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};

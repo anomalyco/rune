@@ -4,8 +4,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::app::Shared;
-use crate::app::shared_runtime::{SharedWindowDefaults, shared_runtime_for_spec};
-use crate::runtime::{Env, HostRuntime, SharedState};
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::runtime::{Env, SharedState};
 use crate::tooling::Args;
 use crate::window::{Life, Sight};
 use crate::{SharedWindowSpec, WindowHandle};

@@ -181,29 +181,29 @@ pub trait Compositor<S: 'static>: 'static {
 /// `WindowApp`'s vtable in apps without a compositor.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct CompositorHooks<S: 'static> {
-    pub(crate) render: fn(&mut dyn Compositor<S>, &mut crate::runtime::HostRuntime<S>, crate::frame::compositor::CompositorArgs<'_>) -> bool,
-    pub(crate) render_cpu: fn(&mut dyn Compositor<S>, &mut crate::runtime::HostRuntime<S>, crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome,
-    pub(crate) offscreen_wake: fn(&mut dyn Compositor<S>, &mut crate::runtime::HostRuntime<S>, Option<(&crate::render::Gpu, &mut Renderer)>) -> Option<OffscreenUpdate>,
-    pub(crate) offscreen_wake_finished: fn(&mut dyn Compositor<S>, &mut crate::runtime::HostRuntime<S>),
+    pub(crate) render: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>, crate::frame::compositor::CompositorArgs<'_>) -> bool,
+    pub(crate) render_cpu: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>, crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome,
+    pub(crate) offscreen_wake: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>, Option<(&crate::render::Gpu, &mut Renderer)>) -> Option<OffscreenUpdate>,
+    pub(crate) offscreen_wake_finished: fn(&mut dyn Compositor<S>, &mut crate::app::shared_runtime::HostRuntime<S>),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn compositor_render_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::runtime::HostRuntime<S>, args: crate::frame::compositor::CompositorArgs<'_>) -> bool {
+fn compositor_render_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>, args: crate::frame::compositor::CompositorArgs<'_>) -> bool {
     rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn compositor_render_cpu_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::runtime::HostRuntime<S>, args: crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome {
+fn compositor_render_cpu_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>, args: crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome {
     rt.with_runtime_mut(|rt| crate::frame::compositor::render_cpu(Some(comp), rt, args))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn compositor_offscreen_wake_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::runtime::HostRuntime<S>, gpu: Option<(&crate::render::Gpu, &mut Renderer)>) -> Option<OffscreenUpdate> {
+fn compositor_offscreen_wake_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>, gpu: Option<(&crate::render::Gpu, &mut Renderer)>) -> Option<OffscreenUpdate> {
     rt.with_runtime_mut(|rt| comp.offscreen_wake(rt, gpu))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn compositor_offscreen_wake_finished_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::runtime::HostRuntime<S>) {
+fn compositor_offscreen_wake_finished_hook<S: 'static>(comp: &mut dyn Compositor<S>, rt: &mut crate::app::shared_runtime::HostRuntime<S>) {
     rt.with_runtime_mut(|rt| comp.offscreen_wake_finished(rt));
 }
 

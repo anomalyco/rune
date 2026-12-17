@@ -254,7 +254,7 @@ impl Host {
         let (initial_gpu, comp) = (app.gpu.take().map(Arc::new), app.compositor.take());
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
-        let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
+        let shared_defaults = crate::app::shared_runtime::SharedWindowDefaults::from_app(&app);
         let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let shared_state = app.shared_state.take();
         let overlay_defaults = crate::overlay::OverlayDefaults::from_spec(
@@ -333,13 +333,13 @@ impl Host {
         let shared_core = shared.core.clone();
         let geometry = SpecGeometry { title: spec.title, size: spec.size, min_size: spec.min_size };
         let mut rt = match shared_state {
-            Some(ss) => crate::runtime::HostRuntime::from_owned_with_shared(
+            Some(ss) => crate::app::shared_runtime::HostRuntime::from_owned_with_shared(
                 rt,
                 ss,
                 prepared.waker.clone(),
                 shared_defaults.clone(),
             ),
-            None => crate::runtime::HostRuntime::Owned(rt),
+            None => crate::app::shared_runtime::HostRuntime::Owned(rt),
         };
         // Host::in_turn owns turn_scope on native windows; taking it off rt avoids nested entry
         // while keeping the inherited copy installed on SharedState.

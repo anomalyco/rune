@@ -167,7 +167,7 @@ impl HostedWindow {
         let on_services = std::mem::take(&mut app.on_services);
         let settle_ready = app.settle_ready.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
-        let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
+        let shared_defaults = crate::app::shared_runtime::SharedWindowDefaults::from_app(&app);
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
         crate::credentials::note_headless_runtime();
@@ -199,13 +199,13 @@ impl HostedWindow {
         let shortcuts_core = shared.shortcuts.core.clone();
         let min_size = spec.min_size;
         let rt = match shared_state {
-            Some(ss) => crate::runtime::HostRuntime::from_owned_with_shared(
+            Some(ss) => crate::app::shared_runtime::HostRuntime::from_owned_with_shared(
                 rt,
                 ss,
                 wake.waker(),
                 shared_defaults.clone(),
             ),
-            None => crate::runtime::HostRuntime::Owned(rt),
+            None => crate::app::shared_runtime::HostRuntime::Owned(rt),
         };
         let mut typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
             rt, shared, shared_waker: wake.waker(), shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_quit,

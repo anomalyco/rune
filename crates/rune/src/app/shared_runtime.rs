@@ -7,14 +7,15 @@
 //! extracting `rune-runtime` avoids `E0116` coherence violations.
 
 mod defaults;
-pub(crate) mod headless;
-pub(crate) mod headless_lifecycle;
+mod headless;
+mod headless_lifecycle;
 mod host_runtime;
 mod window_parts;
 
 pub(crate) use defaults::SharedWindowDefaults;
 pub(crate) use headless::HeadlessSharedState;
 pub(crate) use headless_lifecycle::HeadlessLifecycle;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use host_runtime::HostRuntime;
 #[cfg_attr(
     any(

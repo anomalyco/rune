@@ -15,7 +15,8 @@ use crate::frame::clock::FrameClock;
 use crate::platform::embed_frame::EmbedDamage;
 #[cfg(target_os = "android")]
 use crate::render::Renderer;
-use crate::runtime::{HostRuntime, SharedState, SharedWindowDefaults, Waker};
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults};
+use crate::runtime::{SharedState, Waker};
 use crate::window::WindowHandle;
 use crate::windows::WindowSpec;
 

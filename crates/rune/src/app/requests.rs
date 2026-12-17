@@ -806,7 +806,7 @@ impl<S: 'static> DrainRuntime<S> for crate::runtime::Runtime<S> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl<S: 'static> DrainRuntime<S> for crate::runtime::HostRuntime<S> {
+impl<S: 'static> DrainRuntime<S> for crate::app::shared_runtime::HostRuntime<S> {
     #[inline]
     fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>) {
         self.update_if_ordered(f)

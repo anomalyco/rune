@@ -2,7 +2,7 @@
 //! and end-to-end `InputConnection` text editing through `Runtime` and `ImeSync`.
 
 use crate::edit::{Ime, TextEdit};
-use crate::runtime::HostRuntime;
+use crate::app::shared_runtime::HostRuntime;
 use crate::{
     Cx, El, Env, Key, KeyEvent, KeyPlatform, Keybind, MediaKey, Mods, PhysicalKeyCode, Runtime,
     TextStyle, col, el, row, text_input,

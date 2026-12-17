@@ -131,9 +131,6 @@ mod scroll;
 pub(crate) mod selection;
 pub(crate) mod semantic;
 pub(crate) mod shared_state;
-pub(crate) use crate::app::shared_runtime::{HeadlessLifecycle, SharedWindowDefaults};
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use crate::app::shared_runtime::HostRuntime;
 pub(crate) use shared_state::SharedState;
 pub(crate) mod subtree_capture;
 mod system_settings;

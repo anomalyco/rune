@@ -5,11 +5,19 @@
 //! `RuntimeCore` and `Measurement` compiles once in `librune.rlib` instead of being
 //! monomorphized per app state type.
 
+use std::any::Any;
 use std::marker::PhantomData;
+use std::time::Duration;
 
+use rune_core::NetworkStatus;
+use rune_core::runtime_pods::clock::ClockChangeKind;
+use rune_core::time::SystemTime;
+use rune_el::QuitReason;
 use rune_el::playground::Request;
+use rune_el::runtime_pods::app::CloseResponse;
+use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitResponse};
 
-use super::{Cx, El, Ime, KeyEvent, Tx, cx, handler_state, handler_state_ref};
+use super::{Cx, El, Ime, KeyEvent, Runtime, Tx, cx, handler_state, handler_state_ref};
 #[cfg(any(feature = "devtools", test))]
 pub(crate) use super::playground::{FILTER, call, stage_element};
 pub(crate) use super::playground::{Moved, Nav, Region};
@@ -76,6 +84,48 @@ pub(crate) trait PlaygroundLive<S: 'static> {
     fn stage_env(&self, app: &S, env: super::Env) -> Option<super::Env>;
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// Type-erased headless multi-window shared-state driver stored on [`RuntimeHooks<S>`].
+///
+/// Entrypoints that may re-enter `Runtime<S>` take `self: Box<Self>` and immediately restore the
+/// box onto `rt.hooks.shared_windows` before executing, preserving re-entrancy and unwind safety
+/// without leaking `crate::app::shared_runtime` into `crate::runtime`.
+pub(crate) trait HeadlessSharedDriver<S: 'static>: 'static {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn note_mutated(&mut self);
+    fn is_secondary(&self) -> bool;
+    fn drain_handle_updates(self: Box<Self>, rt: &mut Runtime<S>);
+    #[cfg(test)]
+    fn handle_woken(&self) -> bool;
+    fn shared_window_keys(&self) -> Vec<&str>;
+    fn focused_window_key<'a>(&'a self, rt: &'a Runtime<S>) -> Option<&'a str>;
+    fn with_window(self: Box<Self>, rt: &mut Runtime<S>, key: &str, f: &mut dyn FnMut(&mut Runtime<S>));
+    fn request_close_window(self: Box<Self>, rt: &mut Runtime<S>, key: &str) -> bool;
+    fn sync_primary_focus(self: Box<Self>, rt: &mut Runtime<S>, focused: bool);
+    fn drain_shared_windows(self: Box<Self>, rt: &mut Runtime<S>);
+    fn set_network_status_all(self: Box<Self>, rt: &mut Runtime<S>, status: NetworkStatus) -> bool;
+    fn notify_clock_change_all(self: Box<Self>, rt: &mut Runtime<S>, kind: ClockChangeKind);
+    fn set_wall_time_all(self: Box<Self>, rt: &mut Runtime<S>, at: SystemTime);
+    fn advance_wall_time_all(self: Box<Self>, rt: &mut Runtime<S>, by: Duration);
+}
+
+/// Type-erased headless main-window close, quit, and `on_ready` lifecycle driver stored on
+/// [`RuntimeHooks<S>`].
+pub(crate) trait HeadlessLifecycleDriver<S: 'static>: 'static {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn window_closed(&self) -> bool;
+    fn quitted(&self) -> bool;
+    fn quit_reason(&self) -> Option<QuitReason>;
+    fn quit_cleanup_status(&self) -> QuitCleanupStatus;
+    fn has_on_ready(&self) -> bool;
+    fn quit_cleanup_deadline(&self) -> Option<f64>;
+    fn request_close(self: Box<Self>, rt: &mut Runtime<S>) -> CloseResponse;
+    fn request_quit(self: Box<Self>, rt: &mut Runtime<S>, reason: QuitReason) -> QuitResponse;
+    fn poll_quit_cleanup(self: Box<Self>, rt: &mut Runtime<S>);
+    fn run_on_ready(self: Box<Self>, rt: &mut Runtime<S>);
 }
 
 /// Read-only access to the app's state and view function, sufficient for `Measurement`,
@@ -195,8 +245,8 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     #[allow(clippy::type_complexity)]
     pub(crate) on_panic: Option<std::rc::Rc<dyn Fn(&mut S, &super::PanicReport, &mut Tx)>>,
     pub(crate) playground: Option<Box<dyn PlaygroundLive<S>>>,
-    pub(crate) shared_windows: Option<Box<crate::app::shared_runtime::HeadlessSharedState<S>>>,
-    pub(crate) headless_lifecycle: Option<Box<crate::app::shared_runtime::HeadlessLifecycle<S>>>,
+    pub(crate) shared_windows: Option<Box<dyn HeadlessSharedDriver<S>>>,
+    pub(crate) headless_lifecycle: Option<Box<dyn HeadlessLifecycleDriver<S>>>,
 }
 
 impl<S: 'static> RuntimeHooks<S> {

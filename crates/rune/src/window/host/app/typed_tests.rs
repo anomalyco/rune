@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::{TypedWindowApp, WindowApp};
 use crate::compose::CompositorHooks;
-use crate::runtime::HostRuntime;
+use crate::app::shared_runtime::HostRuntime;
 use crate::{App, AppSpec, Compositor, Cx, El, Frame, OffscreenUpdate, Runtime, SharedWindowSpec, el};
 
 fn unit_view(_: &u32, _: &mut Cx<u32>) -> El {

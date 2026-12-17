@@ -78,12 +78,6 @@ pub(in crate::runtime) use selection::{apply_frozen_in_flatten, apply_frozen_off
 pub(crate) use shell::share_forget_native;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use shell::share_show_in_window;
-#[cfg(test)]
-pub(crate) use shell::{clipboard_registered, native_menu_registered, shortcuts_registered};
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use shell::{
-    clipboard_watch_registered, drag_out_registered, file_dialog_registered, popup_menu_registered,
-};
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use shell::user_presence_registered;
 pub(crate) use shell::share_registered;

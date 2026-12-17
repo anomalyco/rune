@@ -8,8 +8,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::app_drag::{DragPayload, PayloadDragOutcome, PayloadHoverPhase, reset_global_for_test};
-use crate::app::shared_runtime::shared_runtime_for_spec;
-use crate::runtime::{Env, HostRuntime, SharedWindowDefaults};
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::runtime::Env;
 use crate::{
     App, AppSpec, CloseResponse, Cx, El, Key, KeyEvent, Mods, SharedWindowSpec, Tx, WindowSpec,
     col, el,
