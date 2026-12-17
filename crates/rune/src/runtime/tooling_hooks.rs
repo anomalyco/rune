@@ -4,8 +4,8 @@
 //! `crate::playground` and `crate::hot`).
 //!
 //! While these modules share the `rune` crate, the first call lazily invokes
-//! `crate::tooling::ensure_runtime_hooks()` (or `ensure_mobile_inspect_hooks()`). Once
-//! `rune-devtools` splits out, the host crate calls `register` directly (or leaves the table
+//! `host_hooks_bootstrap::ensure_runtime_tooling_hooks()` (or `ensure_mobile_inspect_hooks()`).
+//! Once `rune-devtools` splits out, the host crate calls `register` directly (or leaves the table
 //! unregistered for lean builds).
 
 #![forbid(unsafe_code)]
@@ -172,7 +172,7 @@ fn get() -> Option<&'static RuntimeToolingHooks> {
 #[cold]
 #[inline(never)]
 fn register_default() -> Option<&'static RuntimeToolingHooks> {
-    crate::tooling::ensure_runtime_hooks();
+    crate::runtime::host_hooks_bootstrap::ensure_runtime_tooling_hooks();
     HOOKS.get()
 }
 

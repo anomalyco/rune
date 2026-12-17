@@ -19,6 +19,7 @@ use std::rc::{Rc, Weak};
 #[path = "shared_state/turn_scope_tests.rs"]
 mod turn_scope_tests;
 
+use super::api::TurnScope;
 use super::{AppDriver, AppRefMut, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx, Waker};
 
 struct SharedPeer {
@@ -167,7 +168,7 @@ fn finish_shared_update_panic(
 pub(crate) struct SharedState<S: 'static> {
     core: Rc<SharedStateCore>,
     state: RefCell<Option<S>>,
-    turn_scope: Cell<Option<crate::app::TurnScope<S>>>,
+    turn_scope: Cell<Option<TurnScope<S>>>,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -211,12 +212,12 @@ impl<S: 'static> SharedState<S> {
     }
 
     #[inline]
-    pub(crate) fn set_turn_scope(&self, scope: Option<crate::app::TurnScope<S>>) {
+    pub(crate) fn set_turn_scope(&self, scope: Option<TurnScope<S>>) {
         self.turn_scope.set(scope);
     }
 
     #[inline]
-    pub(crate) fn turn_scope(&self) -> Option<crate::app::TurnScope<S>> {
+    pub(crate) fn turn_scope(&self) -> Option<TurnScope<S>> {
         self.turn_scope.get()
     }
 
@@ -413,7 +414,7 @@ impl<S: 'static> SharedRuntime<S> {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(crate) fn take_turn_scope(&mut self) -> Option<crate::app::TurnScope<S>> {
+    pub(crate) fn take_turn_scope(&mut self) -> Option<TurnScope<S>> {
         self.hooks.as_mut().and_then(|h| h.turn_scope.take())
     }
 
@@ -441,7 +442,7 @@ impl<S: 'static> SharedRuntime<S> {
         self.run_turn_scope_hook(scope, key.as_deref(), true);
         struct Guard<'a, S: 'static> {
             rt: &'a mut SharedRuntime<S>,
-            scope: crate::app::TurnScope<S>,
+            scope: TurnScope<S>,
             key: Option<Rc<str>>,
         }
         impl<S: 'static> Drop for Guard<'_, S> {
@@ -460,7 +461,7 @@ impl<S: 'static> SharedRuntime<S> {
     }
 
     #[inline(never)]
-    fn run_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>, enter: bool) {
+    fn run_turn_scope_hook(&mut self, scope: TurnScope<S>, key: Option<&str>, enter: bool) {
         let invoke = |state: &mut S| {
             if enter {
                 scope.enter(state, key);

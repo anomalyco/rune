@@ -87,8 +87,8 @@ impl RuntimeCore {
         unsafe { dst.write(Self::new(viewport, env, text)) };
     }
 
-    pub(crate) fn configure_core(&mut self, core: crate::app::config::CoreConfig) {
-        let crate::app::config::CoreConfig {
+    pub(crate) fn configure_core(&mut self, core: crate::runtime::api::CoreConfig) {
+        let crate::runtime::api::CoreConfig {
             in_window_popup_menus,
             modifier_keys,
             media_keys,

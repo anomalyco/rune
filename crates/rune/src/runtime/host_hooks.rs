@@ -6,11 +6,11 @@
 //! default callbacks through `runtime::host_hooks_bootstrap` via `OnceLock::get_or_init`. When
 //! `rune-runtime` extracts into its own crate, only `host_hooks_bootstrap.rs` moves into
 //! `crates/rune/src/lib.rs` (or into the host crate) to call [`register_platform`],
-//! [`register_window`], and [`register_share_host`] directly.
+//! [`register_window`], [`register_share_host`], and [`register_subtree_cpu`] directly.
 //!
-//! [`ShareHostHooks`] stays in its own `OnceLock` slot initialized only from `hooks/shell.rs`
-//! on first share-sheet use so apps without share sheets keep dead-stripping intact under Thin
-//! LTO.
+//! [`ShareHostHooks`] and [`SubtreeCpuHooks`] stay in their own `OnceLock` slots initialized only
+//! on first use so apps without share sheets or CPU subtree captures keep dead-stripping intact
+//! under Thin LTO.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +21,8 @@ use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use rune_core::system_prefs::SystemScrollBars;
+#[cfg(feature = "desktop-shell")]
+use rune_el::open_path::{OpenPathError, OpenWithRequest, PathRequest};
 
 use crate::frame::profile::Phase;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -118,6 +120,10 @@ pub(crate) struct PlatformRuntimeHooks {
         fn(&rune_el::open_url::Link, Option<&str>) -> Result<(), crate::OpenUrlError>,
     pub(crate) url_scheme_dispatch_native: fn(crate::open_url::scheme::Request),
     pub(crate) url_scheme_dispatch_headless: fn(&mut HostState, crate::open_url::scheme::Request),
+    #[cfg(feature = "desktop-shell")]
+    pub(crate) open_path_native: fn(PathRequest) -> Result<(), OpenPathError>,
+    #[cfg(feature = "desktop-shell")]
+    pub(crate) open_with_path_native: fn(OpenWithRequest) -> Result<(), OpenPathError>,
 }
 
 /// Window- and frame-level host hooks supplied by the host crate.
@@ -129,6 +135,16 @@ pub(crate) struct WindowRuntimeHooks {
     pub(crate) install_text_profile_hook: fn(),
     #[cfg(feature = "frame-profile")]
     pub(crate) live_log_waker: fn(&'static std::panic::Location<'static>, std::time::Duration),
+}
+
+/// Lazy CPU subtree-capture callback supplied by the host crate on first use.
+pub(crate) struct SubtreeCpuHooks {
+    pub(crate) paint_prepared_subtree_pixels: fn(
+        &crate::render::SubtreeCapture,
+        &str,
+        &mut crate::text::Atlas,
+        &crate::pixels::ImageAtlas,
+    ) -> Result<crate::Pixels, String>,
 }
 
 /// Lazy host share-sheet callbacks with `&winit::window::Window` erased to `&dyn Any`.
@@ -145,6 +161,7 @@ static PLATFORM: OnceLock<PlatformRuntimeHooks> = OnceLock::new();
 static WINDOW: OnceLock<WindowRuntimeHooks> = OnceLock::new();
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static SHARE_HOST: OnceLock<ShareHostHooks> = OnceLock::new();
+static SUBTREE_CPU: OnceLock<SubtreeCpuHooks> = OnceLock::new();
 
 /// Registers the platform runtime hook table; the first registration wins.
 pub(crate) fn register_platform(hooks: PlatformRuntimeHooks) -> &'static PlatformRuntimeHooks {
@@ -160,6 +177,11 @@ pub(crate) fn register_window(hooks: WindowRuntimeHooks) -> &'static WindowRunti
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn register_share_host(hooks: ShareHostHooks) -> &'static ShareHostHooks {
     SHARE_HOST.get_or_init(|| hooks)
+}
+
+/// Registers the lazy CPU subtree-capture hook table; the first registration wins.
+pub(crate) fn register_subtree_cpu(hooks: SubtreeCpuHooks) -> &'static SubtreeCpuHooks {
+    SUBTREE_CPU.get_or_init(|| hooks)
 }
 
 #[inline(always)]
@@ -186,6 +208,14 @@ pub(crate) fn share_host() -> &'static ShareHostHooks {
         return hooks;
     }
     super::host_hooks_bootstrap::ensure_share_host()
+}
+
+#[inline]
+fn subtree_cpu() -> &'static SubtreeCpuHooks {
+    if let Some(hooks) = SUBTREE_CPU.get() {
+        return hooks;
+    }
+    super::host_hooks_bootstrap::ensure_subtree_cpu()
 }
 
 /// Thread-local guard restoring the active view scroll-bar preference scope on drop.
@@ -512,6 +542,18 @@ pub(crate) fn url_scheme_dispatch_headless(
     (platform().url_scheme_dispatch_headless)(host, request);
 }
 
+#[cfg(feature = "desktop-shell")]
+#[inline]
+pub(crate) fn open_path_native(request: PathRequest) -> Result<(), OpenPathError> {
+    (platform().open_path_native)(request)
+}
+
+#[cfg(feature = "desktop-shell")]
+#[inline]
+pub(crate) fn open_with_path_native(request: OpenWithRequest) -> Result<(), OpenPathError> {
+    (platform().open_with_path_native)(request)
+}
+
 #[inline]
 pub(crate) fn app_color_scheme() -> crate::ColorScheme {
     (window().app_color_scheme)()
@@ -543,4 +585,14 @@ pub(crate) fn live_log_waker(
     wait: std::time::Duration,
 ) {
     (window().live_log_waker)(at, wait);
+}
+
+#[inline]
+pub(crate) fn paint_prepared_subtree_pixels(
+    capture: &crate::render::SubtreeCapture,
+    key: &str,
+    atlas: &mut crate::text::Atlas,
+    images: &crate::pixels::ImageAtlas,
+) -> Result<crate::Pixels, String> {
+    (subtree_cpu().paint_prepared_subtree_pixels)(capture, key, atlas, images)
 }

@@ -5,44 +5,7 @@ use super::*;
 
 pub use rune_el::runtime_pods::app::CloseResponse;
 
-/// Stored hooks for [`App::turn_scope`] or [`App::turn_scope_with_key`].
-pub(crate) enum TurnScope<S> {
-    Simple { enter: fn(&mut S), leave: fn(&mut S) },
-    WithKey { enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>) },
-}
-
-impl<S> Clone for TurnScope<S> { fn clone(&self) -> Self { *self } }
-impl<S> Copy for TurnScope<S> {}
-
-impl<S> TurnScope<S> {
-    #[inline]
-    pub(crate) fn enter(self, state: &mut S, key: Option<&str>) {
-        match self {
-            #[cfg(feature = "hot")]
-            Self::Simple { enter, .. } => crate::app::tooling_hooks::patched_or_original!("turn_scope::enter", enter, state),
-            #[cfg(not(feature = "hot"))]
-            Self::Simple { enter, .. } => enter(state),
-            #[cfg(feature = "hot")]
-            Self::WithKey { enter, .. } => crate::app::tooling_hooks::patched_or_original!("turn_scope::enter", enter, state, key),
-            #[cfg(not(feature = "hot"))]
-            Self::WithKey { enter, .. } => enter(state, key),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn leave(self, state: &mut S, key: Option<&str>) {
-        match self {
-            #[cfg(feature = "hot")]
-            Self::Simple { leave, .. } => crate::app::tooling_hooks::patched_or_original!("turn_scope::leave", leave, state),
-            #[cfg(not(feature = "hot"))]
-            Self::Simple { leave, .. } => leave(state),
-            #[cfg(feature = "hot")]
-            Self::WithKey { leave, .. } => crate::app::tooling_hooks::patched_or_original!("turn_scope::leave", leave, state, key),
-            #[cfg(not(feature = "hot"))]
-            Self::WithKey { leave, .. } => leave(state, key),
-        }
-    }
-}
+pub(crate) use crate::runtime::api::TurnScope;
 
 impl<S: 'static> App<S> {
     app_setters! { @set

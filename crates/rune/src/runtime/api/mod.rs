@@ -6,6 +6,10 @@ use super::*;
 
 mod a11y;
 mod clipboard;
+mod config;
+pub(crate) use config::{
+    CoreConfig, OnClockChange, OnFileDrag, OnFrameLanded, RuntimeConfig, TurnScope,
+};
 mod elements;
 mod frame;
 mod host_ext;

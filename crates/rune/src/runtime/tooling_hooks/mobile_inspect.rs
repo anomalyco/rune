@@ -101,7 +101,7 @@ fn get() -> Option<&'static MobileInspectHooks> {
 #[cold]
 #[inline(never)]
 fn register_default() -> Option<&'static MobileInspectHooks> {
-    crate::tooling::ensure_mobile_inspect_hooks();
+    crate::runtime::host_hooks_bootstrap::ensure_mobile_inspect_hooks();
     HOOKS.get()
 }
 

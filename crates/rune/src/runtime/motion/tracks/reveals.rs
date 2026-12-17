@@ -47,7 +47,7 @@ impl MotionState {
 
     #[inline]
     pub(in crate::runtime) fn set_reveal_fps(&mut self, fps: f32) {
-        self.reveal_fps = crate::app::RuntimeConfig::<()>::normalize_reveal_fps(fps);
+        self.reveal_fps = crate::runtime::api::RuntimeConfig::<()>::normalize_reveal_fps(fps);
     }
 
     /// Largest remaining reveal fade fraction (`0.0..=1.0`) among running reveals in `ri`'s subtree.
