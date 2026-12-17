@@ -544,9 +544,11 @@ fn covered_wayland_blocking_modes_and_unpresentable_layer_resolve_not_committed_
     );
 }
 
+// Each lifecycle case runs in its own `#[test]` so only one `Overlay<State>` lives on the test
+// thread stack in unoptimized debug builds (default 2 MiB stack).
+
 #[test]
-fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committed() {
-    // 1. `hide()` resolves pending `WaitingCommit` with `NotCommitted`.
+fn hide_resolves_waiting_commit_not_committed() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.dirty = true;
@@ -559,8 +561,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
         vec![("hide", CommittedOutcome::NotCommitted)]
     );
     assert!(overlay.after_committed.is_empty());
+}
 
-    // 2. `layer_closed()` resolves pending `WaitingCommit` with `NotCommitted`.
+#[test]
+fn layer_closed_resolves_waiting_commit_not_committed() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.dirty = true;
@@ -572,8 +576,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
         vec![("layer_closed", CommittedOutcome::NotCommitted)]
     );
     assert!(overlay.after_committed.is_empty());
+}
 
-    // 3. `layer_output_gone()` resolves pending `WaitingCommit` with `NotCommitted`.
+#[test]
+fn layer_output_gone_resolves_waiting_commit_not_committed() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.dirty = true;
@@ -585,8 +591,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
         vec![("layer_output_gone", CommittedOutcome::NotCommitted)]
     );
     assert!(overlay.after_committed.is_empty());
+}
 
-    // 4. `PrepareOutcome::OutputGone` resolves pending `WaitingCommit` with `NotCommitted`.
+#[test]
+fn prepare_output_gone_resolves_waiting_commit_not_committed() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.dirty = true;
@@ -598,9 +606,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
         vec![("output_gone", CommittedOutcome::NotCommitted)]
     );
     assert!(overlay.after_committed.is_empty());
+}
 
-    // 5. `handle.close()` preserves pre-close callbacks for `close_host()` to deliver `NotCommitted`,
-    //    ignores late calls after `close()`, and bounds re-queueing from inside a `NotCommitted` callback.
+#[test]
+fn close_host_delivers_pre_close_and_bounds_requeue() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     let handle_for_cb = handle.clone();
@@ -625,8 +634,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
     );
     assert_eq!(overlay.rt.state.requeue_count, 1);
     assert!(overlay.after_committed.is_empty());
+}
 
-    // 6. Bounded queue eviction at `MAX_PENDING` resolves oldest batch with `NotCommitted`.
+#[test]
+fn after_committed_queue_evicts_oldest_past_max_pending() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     overlay.dirty = true;
@@ -640,8 +651,10 @@ fn lifecycle_teardown_and_bounded_requeue_during_close_host_resolve_not_committe
         overlay.rt.state.outcomes,
         vec![("oldest", CommittedOutcome::NotCommitted)]
     );
+}
 
-    // 7. Callback calling `tx.close_window()` hides the overlay immediately.
+#[test]
+fn close_window_from_after_committed_hides_immediately() {
     let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
     handle.after_committed(|s, outcome, tx| {
