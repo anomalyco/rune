@@ -190,7 +190,7 @@ impl RuntimeCore {
             || self.commit.relayout
             || self.mounts_pending()
             || !self.frame.queue.is_empty()
-            || self.paint.fast.image_resume_pending
+            || self.paint.fast().is_some_and(|fast| fast.image_resume_pending)
     }
 
     /// Whether layout callbacks, a drawn-rect live write, or a pending commit/relayout are
@@ -303,7 +303,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn invalidate_rendered_text(&mut self) {
         self.paint.keep.cycles.bump_paint();
         self.paint.keep.invalidate();
-        self.paint.fast.invalidate_idle();
+        if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
         self.invalidate();
     }
 

@@ -109,7 +109,9 @@ impl RuntimeCore {
     /// move or [`Cx::zoom`]), preserving GPU sparse backing on live GPU windows so new-scale
     /// glyphs pack cleanly onto page 0 without allocating flat CPU page shadows.
     fn purge_stale_scale_masks(&mut self) {
-        self.paint.fast.invalidate_idle();
+        if let Some(fast) = self.paint.fast_mut() {
+            fast.invalidate_idle();
+        }
         self.paint.text_rows.clear();
         self.paint.text_quads.clear();
         self.paint.gradient_glyphs.clear();

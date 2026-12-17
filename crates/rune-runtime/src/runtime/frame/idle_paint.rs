@@ -32,14 +32,14 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn has_pull_video_surface(&self) -> bool {
         #[cfg(feature = "media")]
         {
-            if !self.paint.fast.had_any_surface && self.surfaces.is_empty() {
+            if self.paint.fast().is_none_or(|fast| !fast.had_any_surface) && self.surfaces.is_empty() {
                 return false;
             }
             crate::runtime::hooks::has_pull_video(&self.surfaces)
         }
         #[cfg(not(feature = "media"))]
         {
-            let _ = self.paint.fast.had_any_surface;
+            let _ = self.paint.fast().is_some_and(|fast| fast.had_any_surface);
             false
         }
     }
@@ -150,12 +150,14 @@ impl RuntimeCore {
             && self.scene.exiting().is_empty()
             && !self.tree.text_fill_due(&self.paint.text_rows)
             && !self.has_pull_video_surface()
-            && !self.paint.fast.had_unkeepable_image
-            && !self.paint.fast.image_resume_pending
-            && (!self.paint.fast.last_build_interaction
-                || (!self.pointer.hover_dirty
-                    && !self.scene.store().running()
-                    && self.frame.queue.is_empty()))
+            && self.paint.fast().is_none_or(|fast| {
+                !fast.had_unkeepable_image
+                    && !fast.image_resume_pending
+                    && (!fast.last_build_interaction
+                        || (!self.pointer.hover_dirty
+                            && !self.scene.store().running()
+                            && self.frame.queue.is_empty()))
+            })
             && !self.paint.videos_active()
             && !self.paint.shader_clocks_active()
             && !self.has_dynamic_element_shader()
@@ -255,8 +257,13 @@ impl RuntimeCore {
     /// in-place patching of `loop_step`-compatible loops and animated SVG icons).
     #[inline]
     #[doc(hidden)] pub fn try_skip_idle_build(&mut self, motion_clean: bool) -> IdleBuildSkip {
-        self.paint.fast.last_idle_quiet_skip = false;
-        if !motion_clean || self.paint.fast.idle_stamp.is_none() || !self.frame.queue.is_empty() {
+        let has_stamp = if let Some(fast) = self.paint.fast_mut() {
+            fast.last_idle_quiet_skip = false;
+            fast.idle_stamp.is_some()
+        } else {
+            false
+        };
+        if !motion_clean || !has_stamp || !self.frame.queue.is_empty() {
             return IdleBuildSkip::Rebuild;
         }
         self.try_skip_idle_build_active()
@@ -570,19 +577,21 @@ impl RuntimeCore {
         build_anim: bool,
     ) {
         let is_snap = hooks::paint::is_snapshot(&self.paint);
-        let dirty_active_shape = if self.paint.fast.headless_geom_only {
+        let (headless_geom_only, headless_step, has_snapshot_recorder) =
+            self.paint.fast().map_or((false, false, false), |fast| {
+                (fast.headless_geom_only, fast.headless_step, fast.has_snapshot_recorder())
+            });
+        let dirty_active_shape = if headless_geom_only {
             hooks::paint::has_dirty_headless_shape(self, true)
         } else {
             hooks::paint::has_dirty_active_shape(self)
         };
-        let images_current = if self.paint.fast.headless_geom_only {
+        let images_current = if headless_geom_only {
             hooks::paint::headless_shown_pixels_current(self)
         } else {
             self.images.all_shown_current()
         };
-        let base_ok = (!is_snap
-            || self.paint.fast.headless_step
-            || self.paint.fast.has_snapshot_recorder())
+        let base_ok = (!is_snap || headless_step || has_snapshot_recorder)
             && !build_anim
             && self.frame.queue.is_empty()
             && !dirty_active_shape
@@ -602,20 +611,24 @@ impl RuntimeCore {
                     && self.idle_paint_base_eligible(true, true, false)
                     && hooks::paint::quiet_moved_clean(self)
                     && hooks::paint::quiet_loop_slots_eligible(self)));
-        self.paint.fast.idle_stamp = eligible.then(|| self.compute_idle_paint_stamp());
+        if let Some(stamp) = eligible.then(|| self.compute_idle_paint_stamp()) {
+            self.paint.fast_or_insert().idle_stamp = Some(stamp);
+        } else if let Some(fast) = self.paint.fast_mut() {
+            fast.idle_stamp = None;
+        }
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn idle_skip_counts(&self) -> (u64, u64, u64) {
-        (
-            self.paint.fast.idle_build_skips,
-            self.paint.fast.pixels_build_skips,
-            self.paint.fast.active_shape_splices,
-        )
+        self.paint.fast().map_or((0, 0, 0), |fast| {
+            (fast.idle_build_skips, fast.pixels_build_skips, fast.active_shape_splices)
+        })
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn clear_idle_stamp_for_test(&mut self) {
-        self.paint.fast.clear_idle_stamp();
+        if let Some(fast) = self.paint.fast_mut() {
+            fast.clear_idle_stamp();
+        }
     }
 }

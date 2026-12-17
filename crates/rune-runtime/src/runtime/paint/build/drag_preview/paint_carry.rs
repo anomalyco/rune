@@ -64,7 +64,7 @@ use crate::runtime::paint::cache_layer::AnotherFrame;
     unturned_drawn: Vec<([f32; 4], [f32; 4])>,
     self_origin_delta: Vec<([f32; 2], [f32; 2])>,
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-    pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,
+    pixel_probes: Option<Box<dyn crate::runtime::paint::state::PaintEngineSlot>>,
 }
 
 impl Deref for PaintCarry<'_> {
