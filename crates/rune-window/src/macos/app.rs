@@ -582,11 +582,10 @@ impl RuneApplicationDelegate {
 
         let now = time::now();
         self.ivars().start_time.set(Some(now));
-        let deadline = match self.control_flow() {
-            ControlFlow::Wait => None,
-            ControlFlow::Poll => Some(now),
-            ControlFlow::WaitUntil(instant) => Some(instant),
-        };
+        let has_pending_redraw = !self.exiting()
+            && !panic_info.is_panicking()
+            && !self.ivars().pending_redraw.borrow().is_empty();
+        let deadline = cleared_wake_deadline(self.control_flow(), now, has_pending_redraw);
         self.ivars().waker.borrow_mut().start_at(deadline);
     }
 }
@@ -820,6 +819,28 @@ fn maybe_dispatch_device_event(delegate: &RuneApplicationDelegate, event: &NSEve
             });
         }
         _ => {}
+    }
+}
+
+/// Computes the `EventLoopWaker` deadline at the end of a `kCFRunLoopBeforeWaiting` turn.
+///
+/// When a redraw was queued after `pending_redraw` was drained (for example during
+/// `Event::AboutToWait` or `WindowEvent::RedrawRequested`), `CFRunLoopWakeUp` alone is a no-op
+/// because Core Foundation has not marked the run loop sleeping yet; arming the timer for `now`
+/// ensures the loop wakes immediately on the next turn instead of sleeping in `mach_msg`.
+#[inline]
+pub(crate) fn cleared_wake_deadline(
+    control_flow: ControlFlow,
+    now: Instant,
+    has_pending_redraw: bool,
+) -> Option<Instant> {
+    if has_pending_redraw {
+        return Some(now);
+    }
+    match control_flow {
+        ControlFlow::Wait => None,
+        ControlFlow::Poll => Some(now),
+        ControlFlow::WaitUntil(instant) => Some(instant),
     }
 }
 

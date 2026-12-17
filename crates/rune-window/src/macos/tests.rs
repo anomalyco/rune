@@ -297,6 +297,30 @@ fn device_events_and_activation_hack_gating() {
     assert!(!should_activate_window_on_launch(true, false, false, true));
     assert!(!should_activate_window_on_launch(true, false, true, false));
 }
+
+#[test]
+fn cleared_wake_deadline_wakes_immediately_for_pending_redraw() {
+    use std::time::Duration;
+
+    use rune_core::time;
+
+    use super::app::cleared_wake_deadline;
+    use crate::event_loop::ControlFlow;
+
+    let past = time::now();
+    let now = past + Duration::from_millis(5);
+    let future = now + Duration::from_millis(25);
+
+    assert_eq!(cleared_wake_deadline(ControlFlow::Wait, now, false), None);
+    assert_eq!(cleared_wake_deadline(ControlFlow::Poll, now, false), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(future), now, false), Some(future));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(past), now, false), Some(past));
+
+    assert_eq!(cleared_wake_deadline(ControlFlow::Wait, now, true), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::Poll, now, true), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(future), now, true), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(past), now, true), Some(now));
+}
 #[test]
 fn event_loop_singleton_guard_rejects_second_creation() {
     use std::sync::atomic::AtomicBool;

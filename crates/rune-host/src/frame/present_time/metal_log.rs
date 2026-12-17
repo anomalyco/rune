@@ -549,6 +549,11 @@ impl Log {
 
     /// Enables or disables temporary callback buffering for one-shot `Tx::after_presented`
     /// waits when no permanent `App::on_frame_presented` hook is registered.
+    ///
+    /// Disabling while unread completions remain buffered (for example newer `seq > max_seq`
+    /// entries retained by [`Self::poll_and_watch_up_to_with`]) leaves `callbacks` and `watch`
+    /// armed until those entries are drained; call [`Self::clear_callbacks`] to discard them on
+    /// teardown or surface replacement.
     #[doc(hidden)] pub fn set_after_presented_active(&self, active: bool) {
         if self.callbacks_permanent {
             return;
@@ -557,11 +562,23 @@ impl Log {
         if active {
             buf.watch = true;
             self.callbacks.store(true, Ordering::Release);
-        } else {
+        } else if buf.entries.is_empty() {
             self.callbacks.store(false, Ordering::Release);
             buf.watch = false;
-            buf.entries.clear();
         }
+    }
+
+    /// Disables temporary callback buffering and discards any unread buffered completions (for
+    /// example on window hide, close, or surface replacement). No-op when a permanent
+    /// `App::on_frame_presented` hook owns the log.
+    #[doc(hidden)] pub fn clear_callbacks(&self) {
+        if self.callbacks_permanent {
+            return;
+        }
+        let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
+        self.callbacks.store(false, Ordering::Release);
+        buf.watch = false;
+        buf.entries.clear();
     }
 
     /// The drawable the last `nextDrawable` returned, once.
