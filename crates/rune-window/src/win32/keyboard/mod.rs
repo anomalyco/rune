@@ -452,12 +452,7 @@ impl PartialKeyEventInfo {
         let hkl = hkl_from_u64(layout.hkl);
         let lp = destructure_key_lparam(lparam);
         let vkey = wparam as u16;
-        let scancode = if lp.scancode == 0 {
-            // SAFETY: valid VK, map type, and HKL handle.
-            unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl) as u16 }
-        } else {
-            new_ex_scancode(lp.scancode, lp.extended)
-        };
+        let scancode = resolve_scancode(vkey, &lp, hkl);
         let physical_key = if vkey == VK_PACKET {
             PhysicalKey::Unidentified(NativeKeyCode::Unidentified)
         } else {
@@ -604,6 +599,32 @@ fn destructure_key_lparam(lparam: isize) -> KeyLParam {
 #[inline]
 fn new_ex_scancode(scancode: u8, extended: bool) -> u16 {
     u16::from(scancode) | if extended { 0xe000 } else { 0 }
+}
+
+/// Resolves the extended Win32 scancode for `vkey` from `lp`, re-deriving from `vkey` on `hkl`
+/// when `lp.scancode` is zero or when an ASCII alphanumeric virtual key (`0`–`9`, `A`–`Z`) arrives
+/// with a conflicting scancode (e.g. synthetic `Ctrl+C`/`Ctrl+V` carrying Ctrl's `0x1D`).
+/// Non-alphanumeric keys (modifiers, numpad navigation, `VK_CANCEL`, `VK_PAUSE`, `VK_NUMLOCK`,
+/// `VK_SNAPSHOT`, `VK_PACKET`, `VK_PROCESSKEY`, and `VK_OEM_*`) keep their raw scancode.
+fn resolve_scancode(vkey: u16, lp: &KeyLParam, hkl: HKL) -> u16 {
+    if lp.scancode == 0 {
+        // SAFETY: valid VK, map type, and HKL handle.
+        return unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl) as u16 };
+    }
+    let raw = new_ex_scancode(lp.scancode, lp.extended);
+    if matches!(vkey, 0x30..=0x39 | 0x41..=0x5A) {
+        // SAFETY: valid extended scancode, map type, and HKL handle.
+        let raw_vk = unsafe { MapVirtualKeyExW(u32::from(raw), MAPVK_VSC_TO_VK_EX, hkl) as u16 };
+        if raw_vk != vkey {
+            // SAFETY: valid VK, map type, and HKL handle.
+            let mapped =
+                unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl) as u16 };
+            if mapped != 0 {
+                return mapped;
+            }
+        }
+    }
+    raw
 }
 
 fn get_kbd_state() -> [u8; 256] {

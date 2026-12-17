@@ -16,12 +16,14 @@ use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
-    WM_KILLFOCUS, WM_SYSCHAR,
+    WM_KEYUP, WM_KILLFOCUS, WM_SYSCHAR,
 };
 
 use crate::event::ElementState;
 use crate::keyboard::scancode::from_win32_scancode;
-use crate::keyboard::{Key, KeyCode, NamedKey, NativeKey, NativeKeyCode, PhysicalKey, SmolStr};
+use crate::keyboard::{
+    Key, KeyCode, KeyLocation, NamedKey, NativeKey, NativeKeyCode, PhysicalKey, SmolStr,
+};
 
 use super::layout::{
     Layout, LayoutCache, ToUnicodeResult, WindowsModifiers, decode_dead_key, hkl_from_u64,
@@ -555,4 +557,122 @@ fn prepare_layout_matches_full_vk_scan_and_avoids_overallocating() {
             usize::from(mods_end) * 448,
         );
     }
+}
+
+fn make_key_lparam(scancode: u8, extended: bool, up: bool) -> isize {
+    let mut bits: u32 = 1 | (u32::from(scancode) << 16);
+    if extended {
+        bits |= 1 << 24;
+    }
+    if up {
+        bits |= (1 << 30) | (1 << 31);
+    }
+    bits as i32 as isize
+}
+
+fn with_probe_layout(klid: &str, f: impl FnOnce(u64, HKL)) {
+    // SAFETY: queries count of currently loaded keyboard layouts.
+    let count = unsafe { GetKeyboardLayoutList(0, ptr::null_mut()) };
+    let existing: Vec<HKL> = if count > 0 {
+        let mut list = vec![ptr::null_mut(); count as usize];
+        // SAFETY: `list` has `count` writable `HKL` slots.
+        let filled = unsafe { GetKeyboardLayoutList(count, list.as_mut_ptr()) };
+        list.truncate(filled.max(0) as usize);
+        list
+    } else {
+        Vec::new()
+    };
+    let wide = encode_wide(klid);
+    // SAFETY: loads `klid` without activating it or notifying the shell.
+    let hkl = unsafe { LoadKeyboardLayoutW(wide.as_ptr(), KLF_NOTELLSHELL) };
+    if hkl.is_null() {
+        return;
+    }
+    struct Guard(HKL, bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.1 {
+                // SAFETY: unloads the layout this test loaded and never activated.
+                ignore(unsafe { UnloadKeyboardLayout(self.0) });
+            }
+        }
+    }
+    let _guard = Guard(hkl, !existing.contains(&hkl));
+    f(hkl as usize as u64, hkl);
+}
+
+#[test]
+fn mismatched_alnum_scancode_falls_back_to_vk_and_preserves_valid_and_modifiers() {
+    const VK_C: u16 = 0x43;
+    const VK_V: u16 = 0x56;
+
+    let win = StandaloneHwnd::new();
+    let hwnd = win.raw();
+    let mut ctrl_kbd = [0u8; 256];
+    ctrl_kbd[usize::from(VK_CONTROL)] = 0x80;
+    ctrl_kbd[usize::from(VK_LCONTROL)] = 0x80;
+
+    let send = |layout: &Arc<Layout>, vkey: u16, sc: u8, ext: bool, up: bool, kbd: [u8; 256]| {
+        win.drain_key_messages();
+        let builder = KeyEventBuilder::default();
+        let mut result = ProcResult::DefWindowProc(0);
+        let msg = if up { WM_KEYUP } else { WM_KEYDOWN };
+        let events = builder.process_message_with(
+            hwnd,
+            msg,
+            usize::from(vkey),
+            make_key_lparam(sc, ext, up),
+            false,
+            &mut result,
+            || Arc::clone(layout),
+            || kbd,
+        );
+        assert_eq!(events.len(), 1);
+        events.into_iter().next().unwrap().event
+    };
+
+    // `VK_CONTROL` with extended Right Ctrl scancode `0xE01D` must stay `ControlRight` / `Right`.
+    let current = LayoutCache::current_layout();
+    for (up, state) in [(false, ElementState::Pressed), (true, ElementState::Released)] {
+        let ev = send(&current, VK_CONTROL, 0x1D, true, up, [0u8; 256]);
+        assert_eq!(ev.state, state);
+        assert_eq!(ev.physical_key, PhysicalKey::Code(KeyCode::ControlRight));
+        assert_eq!(ev.location, KeyLocation::Right);
+        assert_eq!(ev.logical_key, Key::Named(NamedKey::Control));
+    }
+
+    let check_layout = |klid: &str, lang_id: u64, ch_c: &str, ch_v: &str| {
+        with_probe_layout(klid, |locale_id, hkl| {
+            // SAFETY: queries `VK_C` scancode on `hkl` to confirm the expected layout loaded.
+            let sc_c = unsafe { MapVirtualKeyExW(u32::from(VK_C), MAPVK_VK_TO_VSC_EX, hkl) };
+            if (locale_id & 0xFFFF) != lang_id || sc_c != 0x2E {
+                return;
+            }
+            let layout = Arc::new(LayoutCache::prepare_layout(locale_id));
+            // Mismatched Ctrl scancode (`0x1D` and extended `0xE01D`) on both keydown and keyup.
+            for (vk, code, ch) in [(VK_C, KeyCode::KeyC, ch_c), (VK_V, KeyCode::KeyV, ch_v)] {
+                for (sc, ext) in [(0x1D, false), (0x1D, true)] {
+                    for (up, state) in
+                        [(false, ElementState::Pressed), (true, ElementState::Released)]
+                    {
+                        let ev = send(&layout, vk, sc, ext, up, ctrl_kbd);
+                        assert_eq!(ev.state, state);
+                        assert_eq!(ev.physical_key, PhysicalKey::Code(code));
+                        assert_eq!(ev.location, KeyLocation::Standard);
+                        assert_eq!(ev.logical_key, Key::Character(SmolStr::new(ch)));
+                    }
+                }
+            }
+            // Valid `VK_C` scancode (`0x2E`) and zero scancode (`0x00`) continue to match `KeyC`.
+            for sc in [0x2Eu8, 0x00u8] {
+                let ev = send(&layout, VK_C, sc, false, false, ctrl_kbd);
+                assert_eq!(ev.physical_key, PhysicalKey::Code(KeyCode::KeyC));
+                assert_eq!(ev.location, KeyLocation::Standard);
+                assert_eq!(ev.logical_key, Key::Character(SmolStr::new(ch_c)));
+            }
+        });
+    };
+
+    check_layout("00000409", 0x0409, "c", "v");
+    check_layout("00000419", 0x0419, "\u{0441}", "\u{043C}");
 }
