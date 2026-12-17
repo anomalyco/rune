@@ -429,6 +429,7 @@ fn carets_report_style_kind_and_element_index_for_primary_secondary_and_browse()
                     .color(Color::WHITE)
                     .selectable(true)
                     .caret_browsing(true)
+                    .caret_on_pointer_focus()
                     .caret(CARET_COLOR, SEL_COLOR)
                     .caret_style(BROWSE_STYLE),
             )
@@ -658,6 +659,7 @@ fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometr
                     .color(Color::WHITE)
                     .selectable(true)
                     .caret_browsing(true)
+                    .caret_on_pointer_focus()
                     .caret(CARET_COLOR, SEL_COLOR),
             )
     }

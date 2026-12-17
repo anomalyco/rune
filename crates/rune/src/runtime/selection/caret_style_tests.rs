@@ -712,12 +712,12 @@ fn caret_browsing_pointer_opt_in_and_group_modality_flip_invalidation() {
                 .size(200.0, 60.0)
                 .selection_group(true)
                 .caret_browsing(true)
-                .caret(CARET_COLOR, SEL_COLOR)
                 .child(
                     text("first line")
                         .key("p1")
                         .font(TextStyle::new(14.0, 400.0).lh(20.0))
-                        .selectable(true),
+                        .selectable(true)
+                        .caret(CARET_COLOR, SEL_COLOR),
                 )
         },
         (200.0, 60.0),
