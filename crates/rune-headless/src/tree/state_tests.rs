@@ -257,3 +257,49 @@ fn inline_edit_rejects_filtered_out_nodes_and_clears_when_hidden_by_filter_or_co
         "Space on filtered folder without matching children must not open it as a file",
     );
 }
+
+#[test]
+fn clear_preserves_rtl_and_collapse_all_hoists_in_one_pass() {
+    let mut st = TreeState::new();
+    st.set_right_to_left(true);
+    st.insert(None, "r".into(), true);
+    st.clear();
+    assert!(st.rtl, "clear() must preserve rtl");
+
+    st.insert(None, "r".into(), true);
+    st.insert(Some("r"), "m".into(), true);
+    st.insert(Some("m"), "c".into(), false);
+    st.set_expanded("r", true);
+    st.set_expanded("m", true);
+    st.select("c");
+    assert!(st.begin_edit("c", "c"));
+
+    st.collapse_all();
+    assert!(!st.is_expanded("r") && !st.is_expanded("m"));
+    assert_eq!(st.cursor(), Some("r"));
+    assert!(st.is_selected("r") && !st.is_selected("c"));
+    assert_eq!(st.anchor, Some(0));
+    assert_eq!(st.editing(), None);
+
+    // Filtered collapse_all closes `filter.closed` without clearing `node.open`.
+    st.set_expanded("r", true);
+    let labels = ["r", "m", "c"];
+    st.filter(&|i| labels[i] == "c");
+    assert!(st.is_expanded("r"));
+    st.collapse_all();
+    assert!(!st.is_expanded("r"));
+    assert!(st.nodes[0].open, "filtered collapse_all must preserve underlying node.open");
+    st.clear_filter();
+    assert!(st.is_expanded("r"));
+
+    // Even when all ancestors are already closed, `collapse_all` hoists cursor/selection/anchor.
+    st.collapse_all();
+    assert!(!st.is_expanded("r") && !st.is_expanded("m"));
+    st.select("c");
+    assert_eq!(st.cursor(), Some("c"));
+    assert!(st.is_selected("c") && !st.is_selected("r"));
+    st.collapse_all();
+    assert_eq!(st.cursor(), Some("r"));
+    assert!(st.is_selected("r") && !st.is_selected("c"));
+    assert_eq!(st.anchor, Some(0));
+}

@@ -187,11 +187,11 @@ impl TreeState {
         true
     }
 
-    /// Removes all nodes, selection, cursor, filter, and inline edit state while keeping key, multi, and viewport metrics.
+    /// Removes all nodes, selection, cursor, filter, and inline edit state while keeping key, multi, viewport metrics, and `rtl`.
     pub fn clear(&mut self) {
         *self = Self {
             key: std::mem::take(&mut self.key), multi: self.multi,
-            viewport: self.viewport, row_height: self.row_height, ..Self::new()
+            viewport: self.viewport, row_height: self.row_height, rtl: self.rtl, ..Self::new()
         };
     }
 
@@ -275,8 +275,60 @@ impl TreeState {
             if self.nodes[i].branch || !self.nodes[i].children.is_empty() { self.set_open(i, true); }
         }
     }
+    fn root_of(&self, mut i: usize) -> usize {
+        while let Some(p) = self.nodes[i].parent {
+            i = p;
+        }
+        i
+    }
+
     pub fn collapse_all(&mut self) {
-        for i in 0..self.nodes.len() { self.set_open(i, false); }
+        let mut changed = false;
+        match &mut self.filter {
+            Some(f) => {
+                for closed in &mut f.closed {
+                    if !*closed {
+                        *closed = true;
+                        changed = true;
+                    }
+                }
+            }
+            None => {
+                for n in &mut self.nodes {
+                    if n.open {
+                        n.open = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(c) = self.cursor {
+            let root = self.root_of(c);
+            if root != c {
+                if !self.multi && self.nodes[c].selected {
+                    self.select_only(root);
+                } else {
+                    self.cursor = Some(root);
+                }
+                changed = true;
+            }
+        }
+        if let Some(a) = self.anchor {
+            let root = self.root_of(a);
+            if root != a {
+                self.anchor = Some(root);
+                changed = true;
+            }
+        }
+        if self.edit.as_ref().is_some_and(|e| {
+            self.index.get(&e.id).is_some_and(|&ei| self.nodes[ei].parent.is_some())
+        }) {
+            self.edit = None;
+            changed = true;
+        }
+        if changed {
+            self.dirty();
+        }
     }
     pub fn expand_to(&mut self, id: &str) {
         let Some(&i) = self.index.get(id) else { return };

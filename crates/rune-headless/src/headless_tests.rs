@@ -903,3 +903,31 @@ fn toggle_switch_checkbox_aria_disabled_keeps_focus_and_drops_handlers() {
     assert_ne!(focused_key(&rt).as_deref(), Some("cb-hard"), "hard disabled wins over aria_disabled");
     assert_eq!(rt.state.hits, 0, "aria_disabled drops toggle handlers");
 }
+
+#[test]
+fn roving_type_ahead_usize_max_and_menu_wire_trigger_controls() {
+    let labels = ["alpha", "apricot", "beta"];
+    let mut rf = RovingFocus::vertical();
+    rf.set_active(Some(usize::MAX));
+    // `2^(2k) - 1` is divisible by 3, so `usize::MAX % 3 == 0` -> `(0 + 1) % 3 == 1` ("apricot").
+    assert_eq!(
+        rf.handle_key(&text_key("a"), Direction::Ltr, 0.0, labels.len(), |i| labels[i], |_| false),
+        RovingOutcome::Moved(1),
+    );
+    rf.set_active(Some(usize::MAX));
+    assert_eq!(
+        rf.handle_key(&text_key("al"), Direction::Ltr, 2.0, labels.len(), |i| labels[i], |_| false),
+        RovingOutcome::Moved(0),
+    );
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let closed = Menu::new("act").open(false).wire_trigger(el().key("btn-closed").role("button"));
+        let open = Menu::new("act").open(true).wire_trigger(el().key("btn-open").role("button"));
+        col().child(closed).child(open).child(el().key("act-menu").role("menu"))
+    }
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(find_a11y(&tree, "btn-closed").unwrap().get("controls").is_none());
+    assert_eq!(find_a11y(&tree, "btn-open").unwrap()["controls"], rune::rune_json::json!(["act-menu"]));
+}

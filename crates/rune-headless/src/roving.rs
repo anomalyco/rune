@@ -190,11 +190,13 @@ impl RovingFocus {
         let cycle = prefix.chars().all(|c| c == first);
         let needle = if cycle { &prefix[..first.len_utf8()] } else { prefix.as_str() };
         let start = match self.active {
-            Some(r) if cycle => (r + 1) % len,
+            Some(r) if cycle => (r % len + 1) % len,
             Some(r) => r % len,
             None => 0,
         };
-        let found = (0..len).map(|k| (start + k) % len).find(|&r| {
+        let found = (0..len)
+            .map(|k| if k < len - start { start + k } else { k - (len - start) })
+            .find(|&r| {
             if is_disabled(r) {
                 return false;
             }
