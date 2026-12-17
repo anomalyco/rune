@@ -15,7 +15,10 @@ pub(crate) fn decode_alpha(
     let &header = chunk.first().ok_or(WebpError::UnexpectedEof)?;
     let compression = header & 0x03;
     let filter = (header >> 2) & 0x03;
-    let _preprocessing = (header >> 4) & 0x03;
+    let preprocessing = (header >> 4) & 0x03;
+    if (header & 0xc0) != 0 || preprocessing > 1 {
+        return Err(WebpError::InvalidAlpha);
+    }
 
     let count = limits.check_image_bytes(width, height, 1)?;
     let payload = &chunk[1..];

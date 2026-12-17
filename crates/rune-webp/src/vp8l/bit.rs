@@ -39,6 +39,9 @@ impl<'a> BitReader<'a> {
             let bytes = ((64 - self.bits) >> 3) as usize;
             self.pos += bytes;
             self.bits += (bytes as u32) << 3;
+            if self.bits < 64 {
+                self.buf &= (1u64 << self.bits) - 1;
+            }
         } else {
             while self.bits <= 56 && self.pos < self.data.len() {
                 self.buf |= u64::from(self.data[self.pos]) << self.bits;

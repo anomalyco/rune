@@ -231,15 +231,21 @@ fn decode_planes(data: &[u8], limits: DecodeLimits) -> Result<DecodedPlanes, Web
     let mb_no_skip_coeff = bd0.read_flag()?;
     let prob_skip_false = if mb_no_skip_coeff { bd0.read_literal(8)? as u8 } else { 0 };
 
-    let mut part_decoders: [Option<BoolDecoder<'_>>; MAX_PARTITIONS] = [None; MAX_PARTITIONS];
-    for i in 0..num_parts {
-        part_decoders[i] = Some(BoolDecoder::new(parts[i])?);
-    }
-
     let w = hdr.width as usize;
     let h = hdr.height as usize;
     let mb_w = w.div_ceil(16);
     let mb_h = h.div_ceil(16);
+
+    let mut part_decoders: [Option<BoolDecoder<'_>>; MAX_PARTITIONS] = [None; MAX_PARTITIONS];
+    for i in 0..num_parts.min(mb_h) {
+        if parts[i].is_empty() {
+            if !mb_no_skip_coeff {
+                return Err(WebpError::UnexpectedEof);
+            }
+            continue;
+        }
+        part_decoders[i] = Some(BoolDecoder::new(parts[i])?);
+    }
 
     // Padded planes: row 0 = 127 (top border), col 0 = 129 (left border), Y has +4 right-ext cols.
     let y_stride = mb_w.checked_mul(16).and_then(|v| v.checked_add(5)).ok_or(WebpError::InvalidDimensions)?;
@@ -282,9 +288,6 @@ fn decode_planes(data: &[u8], limits: DecodeLimits) -> Result<DecodedPlanes, Web
             y_plane[ext_start..ext_start + 4].fill(right_edge);
         }
 
-        let Some(ref mut td) = part_decoders[mb_y & part_mask] else {
-            return Err(WebpError::InvalidHeader);
-        };
         let mut left_bmodes = [B_DC_PRED; 4];
         let mut left_y_nz = [0u8; 4];
         let mut left_u_nz = [0u8; 2];
@@ -336,6 +339,9 @@ fn decode_planes(data: &[u8], limits: DecodeLimits) -> Result<DecodedPlanes, Web
                 );
                 false
             } else {
+                let td = part_decoders[mb_y & part_mask]
+                    .as_mut()
+                    .ok_or(WebpError::UnexpectedEof)?;
                 decode_and_reconstruct_mb(
                     td, &probs, &q, y_mode, &b_modes, uv_mode, mb_x, mb_y,
                     &mut above_y_nz[mb_x * 4..mb_x * 4 + 4], &mut left_y_nz,
