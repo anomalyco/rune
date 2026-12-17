@@ -65,7 +65,9 @@ impl RuntimeCore {
             c.awaiting_elision
                 && self.text.atlas.resident_caches.get(&id.0) == Some(&c.signature)
         }) {
-            self.paint.fast.clear_idle_stamp();
+            if let Some(fast) = self.paint.fast_mut() {
+                fast.clear_idle_stamp();
+            }
         }
     }
 
@@ -121,7 +123,7 @@ impl RuntimeCore {
                 self.paint
                     .record_moved(self.scene.paint_changed().iter().copied());
             }
-            if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
+            if !forced_off && self.paint.fast().is_none_or(|fast| fast.can_reuse_keep_same_frame()) {
                 hooks::paint::advance_keep_frame(&mut self.paint);
             }
             *build_anim |= hooks::paint::build(self);
@@ -150,7 +152,7 @@ impl RuntimeCore {
             self.paint
                 .record_moved(self.scene.paint_changed().iter().copied());
         }
-        if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
+        if !forced_off && self.paint.fast().is_none_or(|fast| fast.can_reuse_keep_same_frame()) {
             hooks::paint::advance_keep_frame(&mut self.paint);
         }
         let repaint_anim = hooks::paint::build(self);

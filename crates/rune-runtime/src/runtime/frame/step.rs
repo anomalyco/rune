@@ -563,9 +563,11 @@ impl RuntimeCore {
         }
         animating |= extra_anim;
         let prev_non_text_fill = self.motion.non_text_fill_animating() || extra_anim;
-        self.paint.fast.frame_quiet = false;
-        self.paint.fast.frame_pixels_candidate = false;
-        self.paint.fast.frame_active_shape_candidate = false;
+        if let Some(fast) = self.paint.fast_mut() {
+            fast.frame_quiet = false;
+            fast.frame_pixels_candidate = false;
+            fast.frame_active_shape_candidate = false;
+        }
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true, true);
         }

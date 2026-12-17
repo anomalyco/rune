@@ -197,7 +197,7 @@ impl RuntimeCore {
             dropped = true;
         }
         if dropped || has_memo_pixels {
-            self.paint.fast.invalidate_idle();
+            if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
             self.commit.dirty = true;
         }
     }
@@ -207,7 +207,7 @@ impl RuntimeCore {
     /// The next visible frame places what it draws again.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn drop_hidden_masks(&mut self) {
-        self.paint.fast.invalidate_idle();
+        if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
         self.motion.clear_flights();
         self.text.release_masks();
         self.paint.text_quads.clear();
@@ -272,7 +272,7 @@ impl RuntimeCore {
         } else {
             if !self.marks.is_empty() {
                 self.paint.keep.invalidate();
-                self.paint.fast.invalidate_idle();
+                if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
             }
             self.marks = Vec::new();
         }
@@ -401,7 +401,7 @@ impl RuntimeCore {
         if self.text.trim_after_view_close() {
             self.paint.keep.cycles.bump_paint();
             self.paint.keep.invalidate();
-            self.paint.fast.invalidate_idle();
+            if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
             self.invalidate();
         }
         if rune_core::render_used::image_used() {
@@ -461,14 +461,14 @@ impl RuntimeCore {
 
     /// Invalidates `UploadPrefixTracker` after a visible-only quiet settlement.
     #[inline]
-    #[doc(hidden)] pub fn invalidate_upload_prefix(&mut self) { self.paint.fast.upload_prefix.invalidate(); }
+    #[doc(hidden)] pub fn invalidate_upload_prefix(&mut self) { if let Some(fast) = self.paint.fast_mut() { fast.upload_prefix.invalidate(); } }
 
     fn finish_compacted_image_moves(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
         if moved.is_empty() { return; }
         self.remap_compacted_image_uvs(moved);
         self.paint.keep.cycles.bump_paint();
         self.paint.keep.invalidate();
-        self.paint.fast.invalidate_idle();
+        if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
     }
 
     fn element_shader_pinned_rects(&self) -> Vec<(usize, [f32; 4])> {
@@ -487,7 +487,7 @@ impl RuntimeCore {
         if self.text.rest_held_only() {
             self.paint.keep.cycles.bump_paint();
             self.paint.keep.invalidate();
-            self.paint.fast.invalidate_idle();
+            if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
             self.invalidate();
         }
         self.trim_idle_node_paragraphs();

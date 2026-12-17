@@ -561,8 +561,10 @@ impl RuntimeCore {
             self.reduced_motion,
             self.viewport,
         );
-        if had_flights || flights_active || self.instances.len() != before_flights_len {
-            self.paint.fast.invalidate_upload_prefix();
+        if (had_flights || flights_active || self.instances.len() != before_flights_len)
+            && let Some(fast) = self.paint.fast_mut()
+        {
+            fast.invalidate_upload_prefix();
         }
         let flights_source = source(flights_active, AnimSource::TEXT_FLIGHT);
         // A launch that lands fast still leaves its input's placeholder fading back in.
@@ -622,10 +624,14 @@ impl RuntimeCore {
             return;
         }
         let missed_now = self.text.atlas.missed_this_frame();
-        if missed_now && !self.paint.fast.prev_frame_missed_glyphs {
-            self.schedule_wakes([std::time::Duration::ZERO]);
+        if missed_now {
+            if self.paint.fast().is_none_or(|fast| !fast.prev_frame_missed_glyphs) {
+                self.schedule_wakes([std::time::Duration::ZERO]);
+            }
+            self.paint.fast_or_insert().prev_frame_missed_glyphs = true;
+        } else if let Some(fast) = self.paint.fast_mut() {
+            fast.prev_frame_missed_glyphs = false;
         }
-        self.paint.fast.prev_frame_missed_glyphs = missed_now;
     }
 
     /// Whether any scroll viewport has active coasting animation (`AnimSource::SCROLL`,
@@ -710,8 +716,11 @@ impl RuntimeCore {
             self.commit_virtual_scroll(app, &Tx::default());
         }
         if live_size.relaid_out { self.restore_reflow_caret(app, None); }
-        self.paint.fast.invalidate_idle();
-        if self.paint.fast.can_reuse_keep_same_frame() {
+        let can_reuse = self.paint.fast_mut().is_none_or(|fast| {
+            fast.invalidate_idle();
+            fast.can_reuse_keep_same_frame()
+        });
+        if can_reuse {
             hooks::paint::advance_keep_frame(&mut self.paint);
         }
         let prev_non_text_fill = self.motion.non_text_fill_animating();

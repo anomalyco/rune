@@ -14,6 +14,7 @@ use rune_el::runtime_pods::motion_gate::{C_BORDER, C_FILL, C_GRADIENT, C_OUTLINE
 }
 
 #[derive(Default)]
+#[repr(transparent)]
 struct PixelProbesSlot(Vec<Option<PixelProbe>>);
 
 impl crate::runtime::paint::state::PaintEngineSlot for PixelProbesSlot {

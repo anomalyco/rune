@@ -344,14 +344,19 @@ impl PaintState {
             + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks)
             + vb(&self.icon_aprons) + {
                 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-                { self.pixel_probes().map_or(0, vb) }
+                {
+                    self.pixel_probes()
+                        .map_or(0, |probes| std::mem::size_of_val(probes).saturating_add(vb(probes)))
+                }
                 #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))))]
                 { 0 }
             }
             + win_mat + self.paint_rank.as_ref().map_or(0, vb)
             + mb(&self.icon_anim_clocks) + mb(&self.edge_top) + mb(&self.static_scales)
             + mb(&self.last_anchor_targets) + mb(&self.node_caches) + mb(&self.text_rows)
-            + self.fast().map_or(0, |fast| fast.retained_bytes())
+            + self.fast().map_or(0, |fast| {
+                std::mem::size_of_val(fast).saturating_add(fast.retained_bytes())
+            })
             + self.gradient_glyphs.retained_bytes()
             + unresolved_tbl + unresolved_str
     }
