@@ -206,10 +206,11 @@ impl Reorder {
     /// The pointer moved `(dx, dy)` since the press on row `index`, which is `h` tall.
     pub(super) fn follow(&mut self, index: usize, count: usize, dx: f32, dy: f32, h: f32) {
         let slop = self.slop();
+        let outside = self.cancel_x.is_some_and(|max| !dx.is_finite() || dx.abs() > max);
         let (from, pitch) = match self.grip.get() {
             Some(&Lift::Dragging { from, to, dy: prev_dy, pitch, count: prev_count }) => {
                 if !dy.is_finite() {
-                    let clamped = if from >= count { None } else { to.map(|t| t.min(count - 1)) };
+                    let clamped = if outside || from >= count { None } else { to.map(|t| t.min(count - 1)) };
                     if clamped != to || prev_count != count {
                         self.grip.hold(Lift::Dragging { from, to: clamped, dy: prev_dy, pitch, count });
                     }
@@ -229,7 +230,6 @@ impl Reorder {
             Some(&Lift::Pressed { index }) => (index, row_pitch(h, self.gap)),
             None => (index, row_pitch(h, self.gap)),
         };
-        let outside = self.cancel_x.is_some_and(|max| !dx.is_finite() || dx.abs() > max);
         let to = if outside || count == 0 || from >= count {
             None
         } else {

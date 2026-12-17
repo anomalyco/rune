@@ -388,4 +388,19 @@ fn non_finite_gap_cancel_margin_height_and_dx_stay_finite_and_bounded() {
         unbounded.follow(0, 3, bad_dx, 39.0, 24.0);
         assert_eq!(unbounded.target(), Some(2), "bad_dx={bad_dx} must stay inside without cancel_outside_x");
     }
+
+    // 5. Horizontal cancellation (including non-finite dx) clears a stale target even when dy is non-finite.
+    for bad_dx in [f32::NAN, f32::INFINITY, 200.0] {
+        let mut bounded = Reorder::new().gap(2.0).cancel_outside_x(80.0);
+        bounded.follow(0, 3, 0.0, 39.0, 24.0);
+        assert_eq!(bounded.target(), Some(2));
+        bounded.follow(0, 3, bad_dx, f32::NAN, 24.0);
+        assert_eq!((bounded.dragging(), bounded.target(), bounded.offset()), (Some(0), None, Some(39.0)));
+        assert_eq!(bounded.shift(1), 0.0);
+        assert_eq!(bounded.end(false), None);
+    }
+    let mut unbounded = Reorder::new().gap(2.0);
+    unbounded.follow(0, 3, 0.0, 39.0, 24.0);
+    unbounded.follow(0, 3, f32::NAN, f32::NAN, 24.0);
+    assert_eq!((unbounded.target(), unbounded.offset()), (Some(2), Some(39.0)));
 }
