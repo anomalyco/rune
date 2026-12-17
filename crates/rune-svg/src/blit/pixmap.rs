@@ -173,10 +173,9 @@ impl Pixmap {
     }
 
     /// Converts sRGB-premultiplied pixels directly into linear-light premultiplied sRGB-encoded
-    /// RGBA8 in `dst` (`dst.len() == self.data.len()`), avoiding a straight-alpha intermediate
-    /// buffer. Returns `true` if any pixel has `alpha < 255`.
+    /// RGBA8 in `dst` across the overlapping whole-pixel prefix, avoiding a straight-alpha
+    /// intermediate buffer. Returns `true` if any converted pixel has `alpha < 255`.
     pub fn to_linear_premul_into(&self, dst: &mut [u8]) -> bool {
-        debug_assert_eq!(dst.len(), self.data.len());
         let lut = &*LINEAR_SRGB;
         let mut has_alpha = false;
         for (d, s) in dst.chunks_exact_mut(4).zip(self.data.chunks_exact(4)) {

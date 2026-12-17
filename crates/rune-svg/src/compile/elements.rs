@@ -21,6 +21,16 @@ use super::style::{InheritedStyle, LocalProps};
 use super::walk::{CmdSink, CompileEngine, PendingLayer, WalkTask};
 use super::{DrawCmd, FillStyle, StrokeStyle};
 
+#[inline]
+fn is_finite_rect(x: f32, y: f32, w: f32, h: f32) -> bool {
+    x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && (x + w).is_finite() && (y + h).is_finite() && w > 0.0 && h > 0.0
+}
+
+#[inline]
+fn tf_is_finite(t: Transform) -> bool {
+    [t.xx, t.xy, t.yx, t.yy, t.x, t.y].iter().all(|v| v.is_finite())
+}
+
 impl CompileEngine {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn enter_element(
@@ -86,6 +96,13 @@ impl CompileEngine {
         if let Some(tf_str) = self.docs[doc_idx].doc.attr(node, "transform") {
             ctm = concat_tf(ctm, parse_transform(tf_str));
         }
+        if !tf_is_finite(ctm) {
+            self.ancestors.pop();
+            if use_target.is_some() {
+                self.use_cycle.pop();
+            }
+            return Ok(());
+        }
 
         let mut rect_clip: Option<([f32; 4], Transform)> = None;
         if tag.as_ref() == "svg" {
@@ -106,7 +123,7 @@ impl CompileEngine {
                 .attr(node, "height")
                 .and_then(Length::parse)
                 .map_or(vp[1], |l| l.resolve(vp[1], style.font_size));
-            if sw <= 0.0 || sh <= 0.0 || !sw.is_finite() || !sh.is_finite() {
+            if !is_finite_rect(sx, sy, sw, sh) {
                 self.ancestors.pop();
                 if use_target.is_some() {
                     self.use_cycle.pop();
@@ -114,11 +131,12 @@ impl CompileEngine {
                 return Ok(());
             }
             ctm = concat_tf(ctm, Transform::new(1.0, 0.0, 0.0, 1.0, sx, sy));
+            let clip_ok = tf_is_finite(ctm);
             let overflow_visible = props.get("overflow").is_some_and(|v| v.trim() == "visible");
-            if !overflow_visible {
+            if clip_ok && !overflow_visible {
                 rect_clip = Some(([0.0, 0.0, sw, sh], ctm));
             }
-            if let Some(vb) = doc.attr(node, "viewBox").and_then(parse_view_box) {
+            if clip_ok && let Some(vb) = doc.attr(node, "viewBox").and_then(parse_view_box) {
                 let par = doc
                     .attr(node, "preserveAspectRatio")
                     .map(PreserveAspectRatio::parse)
@@ -127,6 +145,13 @@ impl CompileEngine {
                 vp = [vb.w, vb.h];
             } else {
                 vp = [sw, sh];
+            }
+            if !clip_ok || !tf_is_finite(ctm) {
+                self.ancestors.pop();
+                if use_target.is_some() {
+                    self.use_cycle.pop();
+                }
+                return Ok(());
             }
         }
 
@@ -217,6 +242,7 @@ impl CompileEngine {
                     .and_then(|tid| self.docs[doc_idx].defs.get(tid));
                 if let Some(target) = target_opt
                     && !self.use_cycle.contains(&target)
+                    && !self.ancestors.contains(&target)
                 {
                     let doc = &self.docs[doc_idx].doc;
                     let ux = doc
@@ -228,8 +254,9 @@ impl CompileEngine {
                         .and_then(Length::parse)
                         .map_or(0.0, |l| l.resolve(vp[1], style.font_size));
                     let mut use_ctm = concat_tf(ctm, Transform::new(1.0, 0.0, 0.0, 1.0, ux, uy));
+                    let mut valid = ux.is_finite() && uy.is_finite() && tf_is_finite(use_ctm);
                     let mut use_vp = vp;
-                    if matches!(doc.element_tag(target), Some((NsKind::Svg, "symbol"))) {
+                    if valid && matches!(doc.element_tag(target), Some((NsKind::Svg, "symbol"))) {
                         let uw = doc
                             .attr(node, "width")
                             .and_then(Length::parse)
@@ -238,28 +265,33 @@ impl CompileEngine {
                             .attr(node, "height")
                             .and_then(Length::parse)
                             .map_or(vp[1], |l| l.resolve(vp[1], style.font_size));
-                        if let Some(vb) = doc.attr(target, "viewBox").and_then(parse_view_box) {
+                        if !is_finite_rect(ux, uy, uw, uh) {
+                            valid = false;
+                        } else if let Some(vb) = doc.attr(target, "viewBox").and_then(parse_view_box) {
                             let par = doc
                                 .attr(target, "preserveAspectRatio")
                                 .map(PreserveAspectRatio::parse)
                                 .unwrap_or_default();
                             use_ctm =
                                 concat_tf(use_ctm, view_box_transform(vb, 0.0, 0.0, uw, uh, par));
+                            valid = tf_is_finite(use_ctm);
                             use_vp = [vb.w, vb.h];
                         }
                     }
-                    self.tasks.push(WalkTask::Enter {
-                        doc_idx,
-                        node: target,
-                        ctm: use_ctm,
-                        vp: use_vp,
-                        style,
-                        parent_local: Some(local),
-                        xml_depth: xml_depth + 1,
-                        sub_depth,
-                        use_target: Some(target),
-                        is_use_root: true,
-                    });
+                    if valid {
+                        self.tasks.push(WalkTask::Enter {
+                            doc_idx,
+                            node: target,
+                            ctm: use_ctm,
+                            vp: use_vp,
+                            style,
+                            parent_local: Some(local),
+                            xml_depth: xml_depth + 1,
+                            sub_depth,
+                            use_target: Some(target),
+                            is_use_root: true,
+                        });
+                    }
                 }
             }
             "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
@@ -323,7 +355,7 @@ impl CompileEngine {
                             ResolvedImage::Raster(pm) => {
                                 let iw = iw_opt.unwrap_or(pm.width() as f32);
                                 let ih = ih_opt.unwrap_or(pm.height() as f32);
-                                if iw > 0.0 && ih > 0.0 {
+                                if is_finite_rect(ix, iy, iw, ih) {
                                     let sink = self.sinks.last_mut().expect("active sink");
                                     record_bbox(&mut sink.layer_stack, ctm, [ix, iy, ix + iw, iy + ih]);
                                     sink.cmds.push(DrawCmd::DrawImage {
@@ -340,7 +372,7 @@ impl CompileEngine {
                                     parse_sub_svg_doc(&sub_bytes, budget)?;
                                 let iw = iw_opt.unwrap_or(sw);
                                 let ih = ih_opt.unwrap_or(sh);
-                                if iw > 0.0 && ih > 0.0 {
+                                if is_finite_rect(ix, iy, iw, ih) {
                                     let new_doc_idx = self.docs.len();
                                     let sub_root = sub_doc.doc.root;
                                     self.docs.push(sub_doc);
@@ -352,36 +384,38 @@ impl CompileEngine {
                                     };
                                     let fit_tf = view_box_transform(vb, ix, iy, iw, ih, par);
                                     let sub_ctm = concat_tf(concat_tf(ctm, fit_tf), sub_vb_tf);
-                                    let sink = self.sinks.last_mut().expect("active sink");
-                                    record_bbox(&mut sink.layer_stack, ctm, [ix, iy, ix + iw, iy + ih]);
-                                    sink.cmds.push(DrawCmd::PushLayer {
-                                        opacity: 1.0,
-                                        blend_mode: crate::blit::pixmap::BlendMode::Normal,
-                                        rect_clip: Some(([ix, iy, ix + iw, iy + ih], ctm)),
-                                        clip: None,
-                                        mask: None,
-                                        filter: None,
-                                        layer_bbox_root: Some(transform_rect_aabb(
-                                            ctm,
-                                            [ix, iy, ix + iw, iy + ih],
-                                        )),
-                                    });
-                                    let saved_anc =
-                                        std::mem::replace(&mut self.ancestors, vec![sub_root]);
-                                    let saved_use = std::mem::take(&mut self.use_cycle);
-                                    self.tasks.push(WalkTask::RestoreContext {
-                                        ancestors: saved_anc,
-                                        use_cycle: saved_use,
-                                    });
-                                    self.tasks.push(WalkTask::PushCmd(DrawCmd::PopLayer));
-                                    self.enqueue_doc_root_children(
-                                        new_doc_idx,
-                                        sub_ctm,
-                                        sub_vp,
-                                        sub_depth + 1,
-                                        options,
-                                        budget,
-                                    )?;
+                                    if tf_is_finite(sub_ctm) {
+                                        let sink = self.sinks.last_mut().expect("active sink");
+                                        record_bbox(&mut sink.layer_stack, ctm, [ix, iy, ix + iw, iy + ih]);
+                                        sink.cmds.push(DrawCmd::PushLayer {
+                                            opacity: 1.0,
+                                            blend_mode: crate::blit::pixmap::BlendMode::Normal,
+                                            rect_clip: Some(([ix, iy, ix + iw, iy + ih], ctm)),
+                                            clip: None,
+                                            mask: None,
+                                            filter: None,
+                                            layer_bbox_root: Some(transform_rect_aabb(
+                                                ctm,
+                                                [ix, iy, ix + iw, iy + ih],
+                                            )),
+                                        });
+                                        let saved_anc =
+                                            std::mem::replace(&mut self.ancestors, vec![sub_root]);
+                                        let saved_use = std::mem::take(&mut self.use_cycle);
+                                        self.tasks.push(WalkTask::RestoreContext {
+                                            ancestors: saved_anc,
+                                            use_cycle: saved_use,
+                                        });
+                                        self.tasks.push(WalkTask::PushCmd(DrawCmd::PopLayer));
+                                        self.enqueue_doc_root_children(
+                                            new_doc_idx,
+                                            sub_ctm,
+                                            sub_vp,
+                                            sub_depth + 1,
+                                            options,
+                                            budget,
+                                        )?;
+                                    }
                                 }
                             }
                             ResolvedImage::SkippedRaster => {}
@@ -516,8 +550,11 @@ impl CompileEngine {
                     vp,
                     style.font_size,
                 ) {
+                    let full_tf = concat_tf(ctm, mtf);
                     let clip = clip.map(|(rect, vp_tf)| (rect, concat_tf(ctm, vp_tf)));
-                    scheduled.push((mnode, concat_tf(ctm, mtf), clip, marker_vp));
+                    if tf_is_finite(full_tf) && clip.is_none_or(|(_, ctf)| tf_is_finite(ctf)) {
+                        scheduled.push((mnode, full_tf, clip, marker_vp));
+                    }
                 }
             }
             for (mnode, full_tf, clip, marker_vp) in scheduled.into_iter().rev() {

@@ -9,7 +9,7 @@ use crate::css::color::{PaintValue, parse_color, parse_paint, parse_url_ref};
 use crate::xml::Length;
 
 use super::defs::parse_opacity;
-use super::shapes::parse_number_list;
+use super::shapes::{parse_number_list, viewport_diag};
 
 /// Inherited SVG style carried down the iterative `WalkFrame` stack.
 #[derive(Clone, Debug)]
@@ -121,7 +121,7 @@ impl InheritedStyle {
         parent_local: Option<&LocalProps>,
         vp: [f32; 2],
     ) -> LocalProps {
-        let diag = ((vp[0] * vp[0] + vp[1] * vp[1]) * 0.5).sqrt();
+        let diag = viewport_diag(vp);
 
         // Font size resolves first so `em`/`ex` lengths on this element see updated font-size.
         if let Some(v) = props.get("font-size") {

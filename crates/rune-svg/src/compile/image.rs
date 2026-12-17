@@ -114,10 +114,21 @@ pub(crate) fn resolve_image_href(
     if rw > budget.max_side || rh > budget.max_side {
         return Err(SvgError::new("SVG embedded image is too large"));
     }
-    budget.charge_pixmap(rw, rh)?;
+    let probed_bytes = budget.charge_pixmap(rw, rh)?;
 
     if let Some(ref decode) = options.raster_decode {
         if let Some(dec) = decode(effective_mime, &bytes)? {
+            if !budget.fits_surface(dec.width, dec.height) {
+                return Err(SvgError::new("SVG exceeds decoded pixel budget"));
+            }
+            let decoded_bytes = u64::from(dec.width)
+                .checked_mul(u64::from(dec.height))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| SvgError::new("SVG exceeds decoded pixel budget"))?;
+            let excess = decoded_bytes.saturating_sub(probed_bytes);
+            if excess > 0 {
+                budget.charge_bytes(excess)?;
+            }
             if let Some(pm) = Pixmap::from_straight_rgba(dec.width, dec.height, &dec.rgba) {
                 return Ok(Some(ResolvedImage::Raster(pm)));
             }

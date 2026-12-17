@@ -5,7 +5,7 @@ use crate::geom::Transform;
 
 use crate::blit::pixmap::{mul255, premul_rgba};
 use crate::compile::defs::{GradientDef, GradientStop, SpreadMethod, Units, bbox_to_user_tf};
-use crate::compile::shapes::{concat_tf, invert_tf, map_pt};
+use crate::compile::shapes::{concat_tf, invert_tf, map_pt, viewport_diag};
 
 const LUT_LEN: usize = 1024;
 
@@ -20,19 +20,19 @@ pub(crate) struct GradientSampler {
 
 enum GradientKind {
     Linear {
-        x1: f32,
-        y1: f32,
-        dx: f32,
-        dy: f32,
-        inv_len_sq: f32,
+        x1: f64,
+        y1: f64,
+        dx: f64,
+        dy: f64,
+        inv_len_sq: f64,
     },
     Radial {
-        fx: f32,
-        fy: f32,
-        fr: f32,
-        dx: f32,
-        dy: f32,
-        dr: f32,
+        fx: f64,
+        fy: f64,
+        fr: f64,
+        dx: f64,
+        dy: f64,
+        dr: f64,
         a: f64,
     },
     Degenerate,
@@ -59,7 +59,7 @@ impl GradientSampler {
                     Units::ObjectBoundingBox => {
                         let bw = object_bbox[2] - object_bbox[0];
                         let bh = object_bbox[3] - object_bbox[1];
-                        if bw <= 0.0 || bh <= 0.0 {
+                        if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
                             return None;
                         }
                         bbox_to_user_tf(object_bbox, g.transform)
@@ -74,9 +74,6 @@ impl GradientSampler {
                 let y1 = g.y1.resolve(rh, 12.0);
                 let x2 = g.x2.resolve(rw, 12.0);
                 let y2 = g.y2.resolve(rh, 12.0);
-                let dx = x2 - x1;
-                let dy = y2 - y1;
-                let len_sq = dx * dx + dy * dy;
                 let full_tf = concat_tf(device_ctm, grad_to_user);
                 let Some(inv_tf) = invert_tf(full_tf) else {
                     return Some(Self {
@@ -87,15 +84,23 @@ impl GradientSampler {
                         fallback_last: last,
                     });
                 };
-                let kind = if len_sq <= 1e-12 || !len_sq.is_finite() {
+                let kind = if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()) {
                     GradientKind::Degenerate
                 } else {
-                    GradientKind::Linear {
-                        x1,
-                        y1,
-                        dx,
-                        dy,
-                        inv_len_sq: 1.0 / len_sq,
+                    let dx = f64::from(x2) - f64::from(x1);
+                    let dy = f64::from(y2) - f64::from(y1);
+                    let len_sq = dx * dx + dy * dy;
+                    let inv_len_sq = 1.0 / len_sq;
+                    if len_sq <= 1e-12 || !len_sq.is_finite() || !inv_len_sq.is_finite() {
+                        GradientKind::Degenerate
+                    } else {
+                        GradientKind::Linear {
+                            x1: f64::from(x1),
+                            y1: f64::from(y1),
+                            dx,
+                            dy,
+                            inv_len_sq,
+                        }
                     }
                 };
                 Some(Self {
@@ -112,7 +117,7 @@ impl GradientSampler {
                     Units::ObjectBoundingBox => {
                         let bw = object_bbox[2] - object_bbox[0];
                         let bh = object_bbox[3] - object_bbox[1];
-                        if bw <= 0.0 || bh <= 0.0 {
+                        if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
                             return None;
                         }
                         bbox_to_user_tf(object_bbox, g.transform)
@@ -121,16 +126,14 @@ impl GradientSampler {
                 };
                 let (rw, rh, rdiag) = match g.units {
                     Units::ObjectBoundingBox => (1.0, 1.0, 1.0),
-                    Units::UserSpaceOnUse => {
-                        (vp[0], vp[1], ((vp[0] * vp[0] + vp[1] * vp[1]) * 0.5).sqrt())
-                    }
+                    Units::UserSpaceOnUse => (vp[0], vp[1], viewport_diag(vp)),
                 };
                 let cx = g.cx.resolve(rw, 12.0);
                 let cy = g.cy.resolve(rh, 12.0);
                 let r = g.r.resolve(rdiag, 12.0);
-                let mut fx = g.fx.map_or(cx, |l| l.resolve(rw, 12.0));
-                let mut fy = g.fy.map_or(cy, |l| l.resolve(rh, 12.0));
-                let fr = g.fr.resolve(rdiag, 12.0).max(0.0);
+                let fx = g.fx.map_or(cx, |l| l.resolve(rw, 12.0));
+                let fy = g.fy.map_or(cy, |l| l.resolve(rh, 12.0));
+                let fr_raw = g.fr.resolve(rdiag, 12.0);
 
                 let full_tf = concat_tf(device_ctm, grad_to_user);
                 let Some(inv_tf) = invert_tf(full_tf) else {
@@ -142,7 +145,14 @@ impl GradientSampler {
                         fallback_last: last,
                     });
                 };
-                if !r.is_finite() || r <= 0.0 {
+                if !(cx.is_finite()
+                    && cy.is_finite()
+                    && fx.is_finite()
+                    && fy.is_finite()
+                    && r.is_finite()
+                    && fr_raw.is_finite())
+                    || r <= 0.0
+                {
                     return Some(Self {
                         kind: GradientKind::Degenerate,
                         spread: g.spread,
@@ -151,29 +161,39 @@ impl GradientSampler {
                         fallback_last: last,
                     });
                 }
+                let (cx64, cy64, r64) = (f64::from(cx), f64::from(cy), f64::from(r));
+                let (mut fx64, mut fy64) = (f64::from(fx), f64::from(fy));
+                let fr64 = f64::from(fr_raw.max(0.0));
                 // SVG 1.1: when fr == 0 and focal point lies outside outer circle, clamp focal
                 // point just inside the outer circle boundary.
-                if fr <= 0.0 {
-                    let fdx = fx - cx;
-                    let fdy = fy - cy;
-                    let dist_sq = fdx * fdx + fdy * fdy;
-                    let r_sq = r * r;
-                    if dist_sq > r_sq {
-                        let scale = (r * 0.999_99) / dist_sq.sqrt();
-                        fx = cx + fdx * scale;
-                        fy = cy + fdy * scale;
+                if fr64 <= 0.0 {
+                    let fdx = fx64 - cx64;
+                    let fdy = fy64 - cy64;
+                    let dist = fdx.hypot(fdy);
+                    if dist > r64 {
+                        let scale = (r64 * 0.999_99) / dist;
+                        fx64 = cx64 + fdx * scale;
+                        fy64 = cy64 + fdy * scale;
                     }
                 }
-                let dx = cx - fx;
-                let dy = cy - fy;
-                let dr = r - fr;
-                let a = f64::from(dx) * f64::from(dx) + f64::from(dy) * f64::from(dy)
-                    - f64::from(dr) * f64::from(dr);
+                let dx = cx64 - fx64;
+                let dy = cy64 - fy64;
+                let dr = r64 - fr64;
+                let a = dx * dx + dy * dy - dr * dr;
+                if !a.is_finite() {
+                    return Some(Self {
+                        kind: GradientKind::Degenerate,
+                        spread: g.spread,
+                        inv_tf,
+                        lut,
+                        fallback_last: last,
+                    });
+                }
                 Some(Self {
                     kind: GradientKind::Radial {
-                        fx,
-                        fy,
-                        fr,
+                        fx: fx64,
+                        fy: fy64,
+                        fr: fr64,
                         dx,
                         dy,
                         dr,
@@ -200,7 +220,7 @@ impl GradientSampler {
                 dx,
                 dy,
                 inv_len_sq,
-            } => ((gx - x1) * dx + (gy - y1) * dy) * inv_len_sq,
+            } => (((f64::from(gx) - x1) * dx + (f64::from(gy) - y1) * dy) * inv_len_sq) as f32,
             GradientKind::Radial {
                 fx,
                 fy,
@@ -210,10 +230,10 @@ impl GradientSampler {
                 dr,
                 a,
             } => {
-                let px0 = f64::from(gx - fx);
-                let py0 = f64::from(gy - fy);
-                let b = -(px0 * f64::from(dx) + py0 * f64::from(dy) + f64::from(fr) * f64::from(dr));
-                let c = px0 * px0 + py0 * py0 - f64::from(fr) * f64::from(fr);
+                let px0 = f64::from(gx) - fx;
+                let py0 = f64::from(gy) - fy;
+                let b = -(px0 * dx + py0 * dy + fr * dr);
+                let c = px0 * px0 + py0 * py0 - fr * fr;
                 let t64 = if a.abs() < 1e-12 {
                     if b.abs() < 1e-12 {
                         return self.fallback_last;
@@ -227,8 +247,8 @@ impl GradientSampler {
                     let sq = disc.sqrt();
                     let t1 = (-b - sq) / a;
                     let t2 = (-b + sq) / a;
-                    let r1 = f64::from(fr) + t1 * f64::from(dr);
-                    let r2 = f64::from(fr) + t2 * f64::from(dr);
+                    let r1 = fr + t1 * dr;
+                    let r2 = fr + t2 * dr;
                     match (r1 >= 0.0, r2 >= 0.0) {
                         (true, true) => t1.max(t2),
                         (true, false) => t1,
