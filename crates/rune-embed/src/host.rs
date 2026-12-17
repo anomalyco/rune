@@ -142,14 +142,15 @@ impl EmbedState {
         self.apply_ops(&patch.ops, tx)
     }
 
-    /// Applies incremental [`TreeOp`]s and flushes any queued imperative commands onto `tx`.
+    /// Applies incremental [`TreeOp`]s atomically and flushes any queued imperative commands onto
+    /// `tx` only when the batch succeeds.
     pub fn apply_ops(&mut self, ops: &[TreeOp], tx: &mut Tx) -> Result<bool, PatchError> {
-        let res = self.store.apply_ops(ops);
+        let changed = self.store.apply_ops(ops)?;
         let cmds = self.store.drain_tx_cmds();
         if !cmds.is_empty() {
             flush_tx_cmds(cmds, tx);
         }
-        res
+        Ok(changed)
     }
 
     /// Replaces the set of nodes observed for [`EmbedEvent::LayoutRect`] events.

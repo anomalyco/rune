@@ -42,12 +42,14 @@ impl ControlledInput {
         let mut edit = TextEdit::new(props.value.as_deref().unwrap_or(""));
         edit.set_single_line(props.single_line);
         edit.set_secure(props.secure);
+        edit.set_max_len(props.max_len);
         Self { edit, seq: 0 }
     }
 
     fn sync_flags(&mut self, props: &NodeProps) {
         self.edit.set_single_line(props.single_line);
         self.edit.set_secure(props.secure);
+        self.edit.set_max_len(props.max_len);
     }
 
     /// Synchronizes an external controlled value update against `self.seq`.
@@ -306,13 +308,17 @@ impl TreeStore {
         Ok(())
     }
 
-    /// Applies an ordered batch of [`TreeOp`]s, returning `Ok(true)` if any visible node state
-    /// changed or `Ok(false)` when every operation was a no-op (or pure imperative `Tx` command).
+    /// Applies an ordered batch of [`TreeOp`]s atomically, returning `Ok(true)` if any visible node
+    /// state changed or `Ok(false)` when every operation was a no-op (or pure imperative `Tx`
+    /// command).
     pub fn apply_patch(&mut self, patch: &Patch) -> Result<bool, PatchError> {
         self.apply_ops(&patch.ops)
     }
 
-    /// Applies a slice of [`TreeOp`]s in order.
+    /// Applies a slice of [`TreeOp`]s atomically in order.
+    ///
+    /// On failure, earlier mutations to nodes, controlled inputs, watched layout rects, root, and
+    /// newly queued `Tx` commands in `ops` are rolled back while `revision` stays monotonic.
     pub fn apply_ops(&mut self, ops: &[TreeOp]) -> Result<bool, PatchError> {
         if ops.len() > self.limits.max_ops_per_patch {
             return Err(PatchError::LimitExceeded {
@@ -320,11 +326,30 @@ impl TreeStore {
                 limit: self.limits.max_ops_per_patch,
             });
         }
+        let Some((first, rest)) = ops.split_first() else {
+            return Ok(false);
+        };
+        if rest.is_empty() {
+            return self.apply_op(first).map_err(|source| PatchError::AtOp {
+                index: 0,
+                source: Box::new(source),
+            });
+        }
+        let prev_root = self.root;
+        let prev_nodes = self.nodes.clone();
+        let prev_inputs = self.inputs.clone();
+        let prev_want_rects = self.want_rects.clone();
+        let prev_tx_len = self.pending_tx.len();
         let mut changed = false;
         for (index, op) in ops.iter().enumerate() {
             match self.apply_op(op) {
                 Ok(op_changed) => changed |= op_changed,
                 Err(source) => {
+                    self.root = prev_root;
+                    self.nodes = prev_nodes;
+                    self.inputs = prev_inputs;
+                    self.want_rects = prev_want_rects;
+                    self.pending_tx.truncate(prev_tx_len);
                     return Err(PatchError::AtOp {
                         index,
                         source: Box::new(source),

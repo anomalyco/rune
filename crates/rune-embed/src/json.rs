@@ -19,6 +19,13 @@ use crate::types::{EmbedEvent, HostCommand, Patch, PatchError, TreeSpec};
 /// (at most 12 trailing zeros for `1e12`).
 const FIXED_ZEROS: &str = "0000000000000000";
 
+/// Maximum JSON container nesting depth accepted when decoding `rune-embed` wire payloads.
+///
+/// Each [`TreeSpec`] level adds two JSON containers (the node itself and its `children` array),
+/// plus headroom for an enclosing [`HostCommand::ReplaceTree`] envelope and nested property
+/// containers so [`crate::Limits::default`]'s `max_depth = 128` round-trips cleanly.
+const MAX_JSON_CONTAINER_DEPTH: usize = 512;
+
 /// Error returned while encoding or decoding `rune-embed` JSON wire payloads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Error(String);
@@ -116,6 +123,18 @@ impl Writer<'_> {
             first: true,
         }
     }
+
+    pub(super) fn comma(&mut self) {
+        self.out.push(',');
+    }
+
+    pub(super) fn end_array(&mut self) {
+        self.out.push(']');
+    }
+
+    pub(super) fn end_object(&mut self) {
+        self.out.push('}');
+    }
 }
 
 /// Scoped writer for members of a single compact JSON object.
@@ -144,6 +163,11 @@ impl ObjectWriter<'_> {
     pub(super) fn field_str(&mut self, key: &str, value: &str) {
         self.write_key(key);
         write_escaped_str(self.out, value);
+    }
+
+    pub(super) fn begin_array_field(mut self, key: &str) {
+        self.write_key(key);
+        self.out.push('[');
     }
 
     pub(super) fn end(self) {
@@ -245,7 +269,9 @@ pub(crate) fn to_string<T: Encode + ?Sized>(value: &T) -> Result<String, Error> 
 /// fields in standalone trees, props, patches, and mount options (stricter than prior `serde`
 /// visitors, which ignored repeated unknown keys).
 pub(crate) fn from_str<T: Decode>(input: &str) -> Result<T, Error> {
-    let opts = ParseOptions::new().reject_duplicate_keys(true);
+    let opts = ParseOptions::new()
+        .max_depth(MAX_JSON_CONTAINER_DEPTH)
+        .reject_duplicate_keys(true);
     let doc = parse_with(input, opts)?;
     T::decode(doc.root())
 }

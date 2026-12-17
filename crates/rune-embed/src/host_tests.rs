@@ -4,7 +4,7 @@ use rune::{Env, Key, KeyEvent, Mods};
 
 use crate::{
     ColorSpec, EmbedEvent, EmbedOptions, HeadlessEmbed, HostCommand, NodeId, NodeKind, NodeProps,
-    Patch, PropChange, PropsPatch, ScrollMode, TreeOp, TreeSpec, build_app,
+    Patch, PatchError, PropChange, PropsPatch, ScrollMode, TreeOp, TreeSpec, build_app,
 };
 
 fn n(id: u32) -> NodeId {
@@ -422,4 +422,111 @@ fn json_command_and_event_wire_round_trip() {
     assert!(dispatch_ndjson_line(&handle, "   ").unwrap());
     assert!(!dispatch_ndjson_line(&handle, r#"{"cmd":"unmount"}"#).unwrap());
     assert!(!handle.is_mounted());
+}
+
+#[test]
+fn failed_patch_skips_tx_flush_and_layout_rect_sanitizes_non_finite_values() {
+    let mut host = HeadlessEmbed::new((320.0, 240.0), Env::new(true, 1.0));
+    let tree = TreeSpec::new(n(1), NodeKind::Col)
+        .props(NodeProps {
+            w_full: true,
+            h_full: true,
+            ..NodeProps::default()
+        })
+        .child(
+            TreeSpec::new(n(2), NodeKind::Box)
+                .key("first")
+                .props(NodeProps {
+                    w: Some(80.0),
+                    h: Some(32.0),
+                    focusable: Some(true),
+                    on_focus: true,
+                    ..NodeProps::default()
+                }),
+        )
+        .child(
+            TreeSpec::new(n(3), NodeKind::Box)
+                .key("second")
+                .props(NodeProps {
+                    w: Some(80.0),
+                    h: Some(32.0),
+                    focusable: Some(true),
+                    on_focus: true,
+                    ..NodeProps::default()
+                }),
+        );
+    host.replace_tree(tree).unwrap();
+    host.frame(0.0);
+    host.focus(n(2), true).unwrap();
+    host.frame(1.0 / 60.0);
+    drop(host.drain_events());
+    assert_eq!(
+        host.runtime().presented_focus_key(),
+        Some(n(2).element_key().as_str())
+    );
+
+    let commits_before = host.runtime().stats.commits;
+    let err = host
+        .apply_ops(&[
+            TreeOp::Create {
+                id: n(4),
+                kind: NodeKind::Box,
+                key: None,
+                props: NodeProps::default(),
+            },
+            TreeOp::Focus {
+                id: n(3),
+                ring: true,
+            },
+            TreeOp::Blur,
+            TreeOp::SetRoot { id: Some(n(999)) },
+        ])
+        .unwrap_err();
+    assert_eq!(
+        err,
+        PatchError::AtOp {
+            index: 3,
+            source: Box::new(PatchError::UnknownNode(n(999))),
+        }
+    );
+    assert!(!host.store().contains(n(4)));
+    assert_eq!(host.runtime().stats.commits, commits_before);
+    host.frame(1.0 / 60.0);
+    assert_eq!(host.runtime().stats.commits, commits_before);
+    assert_eq!(
+        host.runtime().presented_focus_key(),
+        Some(n(2).element_key().as_str())
+    );
+    assert!(host.drain_events().is_empty());
+
+    let (rect, scale) = crate::view::sanitize_layout_rect(
+        [-0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+        f32::NAN,
+    );
+    assert_eq!(rect, [0.0, 0.0, 0.0, 0.0]);
+    assert!(rect.iter().all(|v| v.to_bits() == 0.0_f32.to_bits()));
+    assert_eq!(scale, 1.0);
+
+    for bad_scale in [0.0, -0.0, -2.0, f32::INFINITY, f32::NEG_INFINITY] {
+        let (r, s) = crate::view::sanitize_layout_rect([-4.5, 0.0, 100.0, 50.0], bad_scale);
+        assert_eq!(r, [-4.5, 0.0, 100.0, 50.0]);
+        assert_eq!(s, 1.0);
+    }
+    let (_, good_scale) = crate::view::sanitize_layout_rect([1.0, 2.0, 3.0, 4.0], 2.5);
+    assert_eq!(good_scale, 2.5);
+
+    #[cfg(feature = "json")]
+    {
+        let encoded = crate::encode_event_json(&EmbedEvent::LayoutRect {
+            id: n(2),
+            key: None,
+            rect,
+            scale,
+        })
+        .unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"type":"layout_rect","id":2,"rect":[0.0,0.0,0.0,0.0],"scale":1.0}"#
+        );
+    }
 }

@@ -226,6 +226,27 @@ impl TreeSpec {
     }
 }
 
+impl Drop for TreeSpec {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = Vec::new();
+        for child in self.children.drain(..) {
+            if !child.children.is_empty() {
+                stack.push(child);
+            }
+        }
+        while let Some(mut node) = stack.pop() {
+            for child in node.children.drain(..) {
+                if !child.children.is_empty() {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
 /// Ordered batch of incremental [`TreeOp`] mutations.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Patch {
@@ -254,7 +275,8 @@ impl Patch {
 /// Single flat-ID incremental mutation against a [`crate::TreeStore`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum TreeOp {
-    /// Removes all nodes and controlled inputs and resets the root to `None`.
+    /// Removes all nodes, controlled inputs, and watched layout-rect IDs, and resets the root to
+    /// `None`.
     Clear,
     /// Sets or clears the root node ID.
     SetRoot { id: Option<NodeId> },

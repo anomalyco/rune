@@ -16,6 +16,23 @@ use crate::types::{
 const DEFAULT_FONT_SIZE: f32 = 14.0;
 const DEFAULT_FONT_WEIGHT: f32 = 400.0;
 
+#[inline]
+fn sanitize_coord(v: f32) -> f32 {
+    if v.is_finite() && v != 0.0 { v } else { 0.0 }
+}
+
+/// Normalizes runtime layout geometry so emitted [`EmbedEvent::LayoutRect`] events never carry
+/// `-0.0`, non-finite coordinates, or non-positive/non-finite scale factors.
+#[inline]
+pub(crate) fn sanitize_layout_rect(rect: [f32; 4], scale: f32) -> ([f32; 4], f32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (rect.map(sanitize_coord), scale)
+}
+
 /// Rune view function rendering the retained tree inside [`EmbedState`].
 ///
 /// Pass directly to [`rune::AppSpec::new`], [`rune::Runtime::new`], or `rune::embed::LayerHost`
@@ -335,11 +352,12 @@ fn apply_event_and_a11y_props(
     if want_rect {
         out = out.on_layout_tx(move |s: &mut EmbedState, rect, tx| {
             let key = s.node_key_owned(id);
+            let (rect, scale) = sanitize_layout_rect(rect, tx.scale());
             s.emit(EmbedEvent::LayoutRect {
                 id,
                 key,
                 rect,
-                scale: tx.scale(),
+                scale,
             });
             tx.live_only();
         });

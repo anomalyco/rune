@@ -61,7 +61,7 @@ impl TreeStore {
     ) {
         let mut order = Vec::with_capacity(expected_nodes);
         let mut stack = vec![(root, None)];
-        while let Some((spec, parent)) = stack.pop() {
+        while let Some((mut spec, parent)) = stack.pop() {
             let id = spec.id;
             let kind = spec.kind;
             let child_ids: Vec<NodeId> = spec.children.iter().map(|c| c.id).collect();
@@ -84,7 +84,7 @@ impl TreeStore {
                 id,
                 RetainedNode {
                     kind,
-                    key: spec.key,
+                    key: spec.key.take(),
                     props: clean,
                     parent,
                     children: child_ids,
@@ -93,7 +93,7 @@ impl TreeStore {
                 },
             );
             order.push(id);
-            for child in spec.children.into_iter().rev() {
+            for child in std::mem::take(&mut spec.children).into_iter().rev() {
                 stack.push((child, Some(id)));
             }
         }

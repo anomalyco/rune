@@ -10,11 +10,12 @@ impl TreeStore {
     pub fn apply_op(&mut self, op: &TreeOp) -> Result<bool, PatchError> {
         match op {
             TreeOp::Clear => {
-                if self.nodes.is_empty() && self.root.is_none() {
+                if self.nodes.is_empty() && self.root.is_none() && self.want_rects.is_empty() {
                     return Ok(false);
                 }
                 self.nodes.clear();
                 self.inputs.clear();
+                self.want_rects.clear();
                 self.root = None;
                 let _rev = self.next_revision();
                 Ok(true)

@@ -1,6 +1,6 @@
 //! `rune-json` codec implementations for `rune-embed` wire protocol types.
 
-use rune_json::Node;
+use rune_json::{ArrayIter, Node};
 
 use super::{Decode, Encode, Error, ObjectWriter, Writer};
 use crate::props::NodeProps;
@@ -140,95 +140,167 @@ impl Decode for ColorSpec {
 
 impl Encode for TreeSpec {
     fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
-        let mut obj = w.object();
-        obj.field("id", &self.id)?;
-        obj.field("kind", &self.kind)?;
-        if let Some(ref key) = self.key {
-            obj.field_str("key", key);
+        let mut stack: Vec<&[Self]> = Vec::new();
+        let mut current = self;
+        loop {
+            let mut obj = w.object();
+            obj.field("id", &current.id)?;
+            obj.field("kind", &current.kind)?;
+            if let Some(ref key) = current.key {
+                obj.field_str("key", key);
+            }
+            obj.field("props", &current.props)?;
+            if let Some((first, rest)) = current.children.split_first() {
+                obj.begin_array_field("children");
+                stack.push(rest);
+                current = first;
+                continue;
+            }
+            obj.end();
+
+            loop {
+                let Some(rest) = stack.last_mut() else {
+                    return Ok(());
+                };
+                if let Some((next, tail)) = rest.split_first() {
+                    *rest = tail;
+                    w.comma();
+                    current = next;
+                    break;
+                }
+                stack.pop();
+                w.end_array();
+                w.end_object();
+            }
         }
-        obj.field("props", &self.props)?;
-        if !self.children.is_empty() {
-            obj.field("children", &self.children)?;
-        }
-        obj.end();
-        Ok(())
     }
 }
 
-impl Decode for TreeSpec {
-    fn decode(node: Node<'_>) -> Result<Self, Error> {
-        if let Some(mut seq) = node.iter_array() {
-            let value = Self {
-                id: NodeId::decode(seq.next().ok_or_else(|| Error::missing_field("id"))?)?,
-                kind: NodeKind::decode(seq.next().ok_or_else(|| Error::missing_field("kind"))?)?,
-                key: match seq.next() {
-                    Some(item) => Option::<String>::decode(item)?,
-                    None => None,
-                },
-                props: match seq.next() {
-                    Some(item) => NodeProps::decode(item)?,
-                    None => NodeProps::default(),
-                },
-                children: match seq.next() {
-                    Some(item) => Vec::<Self>::decode(item)?,
-                    None => Vec::new(),
-                },
-            };
-            if seq.next().is_some() {
-                return Err(Error::msg("trailing elements in struct TreeSpec"));
-            }
-            return Ok(value);
-        }
-        let Some(map) = node.iter_object() else {
-            return Err(Error::msg("expected struct TreeSpec"));
+fn decode_tree_spec_header(node: Node<'_>) -> Result<(TreeSpec, Option<ArrayIter<'_>>), Error> {
+    if let Some(mut seq) = node.iter_array() {
+        let id = NodeId::decode(seq.next().ok_or_else(|| Error::missing_field("id"))?)?;
+        let kind = NodeKind::decode(seq.next().ok_or_else(|| Error::missing_field("kind"))?)?;
+        let key = match seq.next() {
+            Some(item) => Option::<String>::decode(item)?,
+            None => None,
         };
-        let mut id: Option<NodeId> = None;
-        let mut kind: Option<NodeKind> = None;
-        let mut key: Option<Option<String>> = None;
-        let mut props: Option<NodeProps> = None;
-        let mut children: Option<Vec<Self>> = None;
-        for (field, value) in map {
-            match field {
-                "id" => {
-                    if id.is_some() {
-                        return Err(Error::duplicate_field("id"));
-                    }
-                    id = Some(NodeId::decode(value)?);
-                }
-                "kind" => {
-                    if kind.is_some() {
-                        return Err(Error::duplicate_field("kind"));
-                    }
-                    kind = Some(NodeKind::decode(value)?);
-                }
-                "key" => {
-                    if key.is_some() {
-                        return Err(Error::duplicate_field("key"));
-                    }
-                    key = Some(Option::<String>::decode(value)?);
-                }
-                "props" => {
-                    if props.is_some() {
-                        return Err(Error::duplicate_field("props"));
-                    }
-                    props = Some(NodeProps::decode(value)?);
-                }
-                "children" => {
-                    if children.is_some() {
-                        return Err(Error::duplicate_field("children"));
-                    }
-                    children = Some(Vec::<Self>::decode(value)?);
-                }
-                _ => {}
-            }
+        let props = match seq.next() {
+            Some(item) => NodeProps::decode(item)?,
+            None => NodeProps::default(),
+        };
+        let children = match seq.next() {
+            Some(item) => Some(
+                item.iter_array()
+                    .ok_or_else(|| Error::msg("expected array"))?,
+            ),
+            None => None,
+        };
+        if seq.next().is_some() {
+            return Err(Error::msg("trailing elements in struct TreeSpec"));
         }
-        Ok(Self {
+        let cap = children.as_ref().map_or(0, ExactSizeIterator::len);
+        return Ok((
+            TreeSpec {
+                id,
+                kind,
+                key,
+                props,
+                children: Vec::with_capacity(cap),
+            },
+            children,
+        ));
+    }
+    let Some(map) = node.iter_object() else {
+        return Err(Error::msg("expected struct TreeSpec"));
+    };
+    let mut id: Option<NodeId> = None;
+    let mut kind: Option<NodeKind> = None;
+    let mut key: Option<Option<String>> = None;
+    let mut props: Option<NodeProps> = None;
+    let mut children: Option<ArrayIter<'_>> = None;
+    for (field, value) in map {
+        match field {
+            "id" => {
+                if id.is_some() {
+                    return Err(Error::duplicate_field("id"));
+                }
+                id = Some(NodeId::decode(value)?);
+            }
+            "kind" => {
+                if kind.is_some() {
+                    return Err(Error::duplicate_field("kind"));
+                }
+                kind = Some(NodeKind::decode(value)?);
+            }
+            "key" => {
+                if key.is_some() {
+                    return Err(Error::duplicate_field("key"));
+                }
+                key = Some(Option::<String>::decode(value)?);
+            }
+            "props" => {
+                if props.is_some() {
+                    return Err(Error::duplicate_field("props"));
+                }
+                props = Some(NodeProps::decode(value)?);
+            }
+            "children" => {
+                if children.is_some() {
+                    return Err(Error::duplicate_field("children"));
+                }
+                children = Some(
+                    value
+                        .iter_array()
+                        .ok_or_else(|| Error::msg("expected array"))?,
+                );
+            }
+            _ => {}
+        }
+    }
+    let cap = children.as_ref().map_or(0, ExactSizeIterator::len);
+    Ok((
+        TreeSpec {
             id: id.ok_or_else(|| Error::missing_field("id"))?,
             kind: kind.ok_or_else(|| Error::missing_field("kind"))?,
             key: key.unwrap_or_default(),
             props: props.unwrap_or_default(),
-            children: children.unwrap_or_default(),
-        })
+            children: Vec::with_capacity(cap),
+        },
+        children,
+    ))
+}
+
+impl Decode for TreeSpec {
+    fn decode(node: Node<'_>) -> Result<Self, Error> {
+        struct Frame<'a> {
+            spec: TreeSpec,
+            pending: ArrayIter<'a>,
+        }
+
+        let mut stack: Vec<Frame<'_>> = Vec::new();
+        let mut current = node;
+        loop {
+            let (spec, children) = decode_tree_spec_header(current)?;
+            if let Some(mut pending) = children
+                && let Some(first) = pending.next()
+            {
+                stack.push(Frame { spec, pending });
+                current = first;
+                continue;
+            }
+            let mut finished = spec;
+            loop {
+                let Some(top) = stack.last_mut() else {
+                    return Ok(finished);
+                };
+                top.spec.children.push(finished);
+                if let Some(next) = top.pending.next() {
+                    current = next;
+                    break;
+                }
+                finished = stack.pop().expect("non-empty stack").spec;
+            }
+        }
     }
 }
 
