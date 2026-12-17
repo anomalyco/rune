@@ -288,95 +288,40 @@ fn native_status(code: i64, conflict: i64) -> Result<(), ShortcutError> {
     }
 }
 
-impl<S: 'static> crate::App<S> {
-    /// Register when the app starts, on the same thread and state as its windows.
-    /// Errors are reported once to stderr and retained by `AppHandle::take_shortcut_errors`.
-    /// Headless scripts register virtually, without connecting to the desktop.
-    ///
-    /// On Wayland, all startup shortcuts bind together in one GlobalShortcuts portal session.
-    /// Each shortcut defaults to its canonical accelerator string as its portal id and
-    /// `"Shortcut <chord>"` as its description; use [`Self::global_shortcut_named`] to give it
-    /// a custom stable id and user-facing description.
-    pub fn global_shortcut(self, accelerator: &str, handler: fn(&mut S, &mut crate::Tx)) -> Self {
-        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)));
-        self
-    }
+/// Forwards `App::global_shortcut*` and `App::global_double_press` into `hub` while
+/// `Hub::pending`, `ShortcutDetails`, and `ShortcutHandler` stay private to `shortcuts`.
+pub(crate) fn app_pending_press<S: 'static>(
+    hub: &Hub<S>,
+    trigger: Result<Trigger, ShortcutError>,
+    named: Option<(String, String)>,
+    handler: fn(&mut S, &mut crate::Tx),
+) {
+    let details = match named {
+        Some((id, description)) => ShortcutDetails::named(id, description),
+        None => ShortcutDetails::default(),
+    };
+    hub.pending(trigger, details, ShortcutHandler::Press(Arc::new(handler)));
+}
 
-    /// Register a startup global shortcut with a stable desktop `id` and a user-facing
-    /// `description` shown in Wayland's GlobalShortcuts consent dialog and desktop Settings.
-    ///
-    /// A blank `id` falls back to the canonical accelerator string; a blank `description` falls
-    /// back to `"Shortcut <chord>"`. Other platforms ignore `id` and `description`.
-    pub fn global_shortcut_named(
-        self,
-        accelerator: &str,
-        id: impl Into<String>,
-        description: impl Into<String>,
-        handler: fn(&mut S, &mut crate::Tx),
-    ) -> Self {
-        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::named(id, description), ShortcutHandler::Press(Arc::new(handler)));
-        self
-    }
+/// Forwards `App::global_shortcut_hold*` and `App::global_double_press_hold` into `hub` while
+/// `Hub::pending`, `ShortcutDetails`, and `ShortcutHandler` stay private to `shortcuts`.
+pub(crate) fn app_pending_phase<S: 'static>(
+    hub: &Hub<S>,
+    trigger: Result<Trigger, ShortcutError>,
+    named: Option<(String, String)>,
+    handler: fn(&mut S, GlobalShortcutEvent, &mut crate::Tx),
+) {
+    let details = match named {
+        Some((id, description)) => ShortcutDetails::named_hold(id, description),
+        None => ShortcutDetails::hold(),
+    };
+    hub.pending(trigger, details, ShortcutHandler::Phase(Arc::new(handler)));
+}
 
-    /// Register a startup global shortcut that reports both press and release phases (for
-    /// hold-to-talk). Unregistering while held synthesizes a clean `ShortcutPhase::Released`.
-    pub fn global_shortcut_hold(
-        self,
-        accelerator: &str,
-        handler: fn(&mut S, GlobalShortcutEvent, &mut crate::Tx),
-    ) -> Self {
-        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)));
-        self
-    }
-
-    /// Like [`Self::global_shortcut_hold`], with a stable desktop `id` and user-facing
-    /// `description` for Wayland's GlobalShortcuts portal.
-    pub fn global_shortcut_hold_named(
-        self,
-        accelerator: &str,
-        id: impl Into<String>,
-        description: impl Into<String>,
-        handler: fn(&mut S, GlobalShortcutEvent, &mut crate::Tx),
-    ) -> Self {
-        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::named_hold(id, description), ShortcutHandler::Phase(Arc::new(handler)));
-        self
-    }
-
-    /// Register a startup modifier double-press shortcut (for example `ShortcutModifier::Alt`
-    /// or `DoublePress::new(ShortcutModifier::RightAlt).within(Duration::from_millis(300))`).
-    ///
-    /// Fires when the modifier is tapped twice within its interval without any intervening key.
-    /// Wayland's GlobalShortcuts portal has no modifier-only API and reports
-    /// `ShortcutError::Unsupported` via `take_shortcut_errors`.
-    pub fn global_double_press(
-        self,
-        trigger: impl Into<DoublePress>,
-        handler: fn(&mut S, &mut crate::Tx),
-    ) -> Self {
-        self.shared.shortcuts.pending(Ok(Trigger::DoublePress(trigger.into())), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)));
-        self
-    }
-
-    /// Like [`Self::global_double_press`], delivering [`ShortcutPhase::Pressed`] when the second
-    /// tap starts and [`ShortcutPhase::Released`] when the modifier is released (hold-to-talk
-    /// after double-tap).
-    pub fn global_double_press_hold(
-        self,
-        trigger: impl Into<DoublePress>,
-        handler: fn(&mut S, GlobalShortcutEvent, &mut crate::Tx),
-    ) -> Self {
-        self.shared.shortcuts.pending(Ok(Trigger::DoublePress(trigger.into())), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)));
-        self
-    }
-
-    /// Let `global_shortcut` and `register_shortcut` take a chord without ⌘, ⌃ or ⌥ (Ctrl, Alt
-    /// or Super elsewhere), such as Space or ⇧A, which then can't be typed in any app. By
-    /// default those fail with `InvalidAccelerator`; F1–F24 and Print Screen are always allowed
-    /// alone.
-    pub fn allow_unmodified_shortcuts(self) -> Self {
-        register_shortcuts(); self.shared.shortcuts.allow_unmodified();
-        self
-    }
+/// Forwards `App::allow_unmodified_shortcuts` into `hub`.
+pub(crate) fn app_allow_unmodified(hub: &HubCore) {
+    register_shortcuts();
+    hub.allow_unmodified();
 }
 
 /// Forwards `AppHandle::register_shortcut*` and `AppHandle::register_double_press` into `hub`

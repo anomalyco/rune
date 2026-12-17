@@ -13,12 +13,11 @@
 //! `open_url::incoming`, `session_lock`, `shortcuts`, `taskbar`, `system_material`, or
 //! `native_view` helpers directly.
 //!
-//! `open_url::instance` registers a lazy bootstrap `fn()` via [`register_bootstrap`] before `main`
-//! (without eagerly populating [`HOOKS`]); the first call to [`get`] invokes that bootstrap once,
-//! falling back to `crate::open_url::instance::ensure_window_shell_hooks()` while both modules
-//! live in the same crate if the pre-main constructor was skipped or stripped. Once `rune-shell`
-//! splits out above `rune-host`, `runtime/host_hooks_bootstrap.rs` (or the shell crate) wires
-//! `register_bootstrap` / [`register`] directly and drops the in-crate fallback.
+//! `runtime/host_hooks_bootstrap.rs` (and `open_url::instance`) register a lazy bootstrap `fn()`
+//! via [`register_bootstrap`] before `main` (without eagerly populating [`HOOKS`]); the first call
+//! to [`get`] invokes that bootstrap once, falling back to `crate::ensure_el_hooks()` when called
+//! before a pre-main constructor. Once `rune-shell` splits out above `rune-host`, the facade wires
+//! `register_bootstrap` / [`register`] directly (or leaves the table unregistered for lean builds).
 //!
 //! Placed under `window/host/` (desktop-only, keeping `wasm32`, `android`, and `ios` untouched and
 //! keeping `crates/rune/src/window/` at its 40-file breadth ceiling) and mounted as
@@ -754,14 +753,11 @@ fn get() -> Option<&'static WindowShellHooks> {
 #[cold]
 #[inline(never)]
 fn register_default() -> Option<&'static WindowShellHooks> {
+    if BOOTSTRAP.get().is_none() {
+        crate::ensure_el_hooks();
+    }
     if let Some(boot) = BOOTSTRAP.get() {
         boot();
-    } else {
-        // Fallback while `open_url::instance` lives in this crate so skipping or stripping the
-        // pre-main constructor cannot turn shell callbacks into silent no-ops or permanently latch
-        // `None` in lazy `OnceCell` native-view slots. `W0-6c PR 5` wires `register_bootstrap` in
-        // `runtime/host_hooks_bootstrap.rs` and drops this fallback once `rune-shell` splits out.
-        crate::open_url::instance::ensure_window_shell_hooks();
     }
     HOOKS.get()
 }
