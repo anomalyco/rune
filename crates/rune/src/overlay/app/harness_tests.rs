@@ -11,7 +11,7 @@ use super::host::build_parts;
 use super::{
     AfterCommittedSlot, AfterHiddenSlot, AfterPresentedSlot, AppOverlayDefaults, OverlayApp,
     OverlayDefaults, TypedOverlayApp, close_shared_updates, drain_shared_updates, notify_callback,
-    run_setup_hook,
+    impl_overlay_app, run_setup_hook,
 };
 use crate::OverlaySpec;
 use crate::compose::Compositor;
@@ -26,7 +26,7 @@ use crate::time::Instant;
 use crate::app::AppSpec;
 use crate::window::DriverBridge;
 
-pub(in crate::overlay) struct Overlay<T: 'static> {
+pub(crate) struct Overlay<T: 'static> {
     pub(in crate::overlay) core: OverlayCore,
     pub(in crate::overlay) rt: Runtime<T>,
     pub(in crate::overlay) compositor: Option<Box<dyn Compositor<T>>>,

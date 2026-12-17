@@ -617,20 +617,7 @@ fn dev_reference_matches_non_reentrant_lifecycle_walk() {
 }
 
 #[cfg(not(target_os = "windows"))]
-#[path = "../dib.rs"]
-mod dib_portable;
-
-#[cfg(not(target_os = "windows"))]
-#[path = "../drop_target.rs"]
-mod drop_target_portable;
-
-#[cfg(not(target_os = "windows"))]
-#[path = "../../../window/win32/slot.rs"]
-mod slot_portable;
-
-#[cfg(not(target_os = "windows"))]
-#[path = "../../../window/win32/handover.rs"]
-mod handover_portable;
+use crate::platform::win32_drop_target as drop_target_portable;
 
 #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
 #[path = "../../../system_material/windows/policy.rs"]

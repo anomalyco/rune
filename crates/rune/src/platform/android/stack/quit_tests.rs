@@ -84,7 +84,7 @@ fn active_destroy_runs_sync_on_quit_and_visible_on_close_skipping_blocking_clean
 
     let mut stack = make_stack();
     let hidden_spec = WindowSpec::from_app("hidden", hidden_app)
-        .options(WindowOptions { visible: false, ..Default::default() });
+        .options({ let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o });
     stack.set_initial(vec![
         WindowSpec::from_app("main", main_app).into(),
         hidden_spec.into(),

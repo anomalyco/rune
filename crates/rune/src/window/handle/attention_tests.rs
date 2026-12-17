@@ -270,10 +270,10 @@ fn win32_flash_params_map_informational_critical_and_stop() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn attention_does_not_steal_focus_unminimize_or_request_redraw() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-host/src/window");
     let show_src = std::fs::read_to_string(root.join("host/lifecycle/show.rs")).expect("read show.rs");
     let flash_fn = show_src
-        .split("pub(in crate::window) fn flash(&mut self, attention: Option<crate::window::Attention>)")
+        .split("pub fn flash(&mut self, attention: Option<crate::window::Attention>)")
         .nth(1)
         .and_then(|s| s.split("/// Wayland: activates this window").next())
         .expect("locate Host::flash");
@@ -299,9 +299,9 @@ fn attention_does_not_steal_focus_unminimize_or_request_redraw() {
 
     let win_src = std::fs::read_to_string(root.join("surface/win.rs")).expect("read win.rs");
     let win_flash = win_src
-        .split("pub(in crate::window) fn flash(&self, attention: Option<crate::window::Attention>)")
+        .split("pub fn flash(&self, attention: Option<crate::window::Attention>)")
         .nth(1)
-        .and_then(|s| s.split("pub(in crate::window) fn is_panel").next())
+        .and_then(|s| s.split("pub fn is_panel").next())
         .expect("locate Win::flash");
     assert!(win_flash.contains("crate::platform::win32::is_live_window"));
     assert!(win_flash.contains("crate::platform::win32::taskbar::flash"));
@@ -321,9 +321,9 @@ fn attention_does_not_steal_focus_unminimize_or_request_redraw() {
     let pres_src = std::fs::read_to_string(root.join("surface/win/presentation.rs"))
         .expect("read presentation.rs");
     let win_hide = pres_src
-        .split("pub(in crate::window) fn hide(&self)")
+        .split("pub fn hide(&self)")
         .nth(1)
-        .and_then(|s| s.split("pub(in crate::window) fn rests(&self)").next())
+        .and_then(|s| s.split("pub fn rests(&self)").next())
         .expect("locate Win::hide");
     let cancel_pos = win_hide
         .find("self.native.attention.cancel()")

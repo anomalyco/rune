@@ -7,6 +7,7 @@
 //! reports whether a Rune drop target claimed the drop so `bridge.js` falls back to focused
 //! text-field paste only when no drop target claimed it.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 use wasm_bindgen::{JsValue, prelude::*};
 use rune_window::window::Window;

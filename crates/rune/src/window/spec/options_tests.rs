@@ -256,12 +256,12 @@ fn apply_unix_app_id_sets_winit_name_with_window_precedence_and_process_fallback
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[test]
 fn host_creation_and_wayland_activation_use_per_window_app_id() {
-    let create = include_str!("../host/create/plan.rs");
+    let create = include_str!("../../../../rune-host/src/window/host/create/plan.rs");
     assert!(
         create.contains("apply_unix_app_id(attrs, self.app_id.as_deref(), crate::app::app_id())"),
         "Host::try_create must apply per-window app_id with process fallback"
     );
-    let show = include_str!("../host/lifecycle/show.rs");
+    let show = include_str!("../../../../rune-host/src/window/host/lifecycle/show.rs");
     assert!(
         show.contains("effective_app_id(self.app_id.as_deref(), crate::app::app_id())"),
         "Host::wayland_activate must pass the resolved per-window app_id"

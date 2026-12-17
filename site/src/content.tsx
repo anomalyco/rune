@@ -334,7 +334,7 @@ export const layers: Entry[] = [
       { label: "Not", values: ["Skia, compute Vello, hand-written Vulkan/D3D12"] },
     ],
     code: [
-      at("crates/rune/src/render.rs"),
+      at("crates/rune-host/src/render.rs"),
       at("crates/rune/src/shaders/shader.wgsl", "one uber-quad pipeline"),
       at("crates/rune-shape/src/lib.rs", "strokes and fills"),
     ],
@@ -354,10 +354,10 @@ export const layers: Entry[] = [
       { label: "Not", values: ["SDL3, another UI framework"] },
     ],
     code: [
-      at("crates/rune/src/window/mod.rs", "window host"),
-      at("crates/rune/src/platform/macos.rs"),
-      at("crates/rune/src/platform/win32.rs", "overlays"),
-      at("crates/rune/src/platform/layer_shell.rs", "Wayland overlays"),
+      at("crates/rune-host/src/window/mod.rs", "window host"),
+      at("crates/rune-host/src/platform/macos.rs"),
+      at("crates/rune-host/src/platform/win32.rs", "overlays"),
+      at("crates/rune-host/src/platform/layer_shell.rs", "Wayland overlays"),
       at("crates/rune/src/a11y/mod.rs", "UI Automation, NSAccessibility and AT-SPI adapters"),
     ],
   },

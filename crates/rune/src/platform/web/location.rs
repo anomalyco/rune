@@ -1,6 +1,7 @@
 //! Browser history (`popstate` / `hashchange`) listener guard and URL synchronization for
 //! [`Running`].
 
+use crate::platform::web::app::WebAppExt as _;
 use std::{cell::RefCell, rc::Weak, sync::Arc};
 
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};

@@ -126,6 +126,8 @@ jobs:
             --config 'profile.test.package.rune-runtime.codegen-units=32' \
             --config 'profile.test.package.rune-runtime-a11y.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-host.opt-level="s"' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
             -p rune --test heap_trim_custom_alloc \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
       - name: Run unified rune unit, integration, and motion stability tests (lavapipe)
@@ -139,7 +141,9 @@ jobs:
             --config 'profile.test.package.rune-runtime.codegen-units=32' \
             --config 'profile.test.package.rune-runtime-a11y.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
-            -p rune-runtime -p rune-runtime-a11y -p rune \
+            --config 'profile.test.package.rune-host.opt-level="s"' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            -p rune-runtime -p rune-runtime-a11y -p rune-host -p rune \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
   linux-kit-and-web-apps:
@@ -339,6 +343,8 @@ jobs:
             --config 'profile.test.package.rune-runtime.codegen-units=32' \
             --config 'profile.test.package.rune-runtime-a11y.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
+            --config 'profile.test.package.rune-host.opt-level="s"' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
             -p rune --test heap_trim_custom_alloc \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
       - name: Run unified rune unit, integration, and motion stability tests (WARP)
@@ -352,7 +358,9 @@ jobs:
             --config 'profile.test.package.rune-runtime.codegen-units=32' \
             --config 'profile.test.package.rune-runtime-a11y.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
-            -p rune-runtime -p rune-runtime-a11y -p rune \
+            --config 'profile.test.package.rune-host.opt-level="s"' \
+            --config 'profile.test.package.rune-host.codegen-units=32' \
+            -p rune-runtime -p rune-runtime-a11y -p rune-host -p rune \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
   windows-kit-and-web-apps:

@@ -355,6 +355,7 @@ fn open_window_script(
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn open_window_script_core(
     args: &crate::app::Args,
     created: Instant,

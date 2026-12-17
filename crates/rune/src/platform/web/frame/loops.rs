@@ -1,6 +1,7 @@
 //! Web loop-only step helper (`loop_step`), visible `Rest` trims (`10 s` idle / `30 s` sustained),
 //! `FrameCap` redraw gating, pre-rAF `resting_wake` timer polling, and host frame request commits.
 
+use crate::platform::web::app::WebAppExt as _;
 use rune_window::{platform::web::WindowExtWebSys, window::Window};
 
 use crate::frame::clock::FrameClock;

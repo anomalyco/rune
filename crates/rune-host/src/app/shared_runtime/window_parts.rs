@@ -1,0 +1,158 @@
+//! Per-window [`RuntimeCore`] and [`RuntimeHooks`] construction for shared secondary windows.
+//!
+//! Kept in `crate::app::shared_runtime` so `crate::runtime::shared_state` stays free of
+//! [`SharedWindowDefaults`] (and its transitive `rune_gpu` / `GpuLossPolicy` types) and
+//! [`SharedWindowSpec`].
+
+use std::rc::Rc;
+
+use super::SharedWindowDefaults;
+use crate::runtime::shared_state::{SharedRuntime, SharedState};
+use crate::runtime::{Env, RuntimeCore, RuntimeHooks, Waker};
+use crate::text::TextSystem;
+use crate::{SharedWindowSpec, Tx};
+
+struct SharedWindowCoreParams<'a> {
+    key: &'a str,
+    title: &'a str,
+    srgb_blend: Option<bool>,
+    font_smoothing: Option<crate::FontSmoothing>,
+    defaults: &'a SharedWindowDefaults,
+    size: (f32, f32),
+    env: Env,
+    waker: Waker,
+    font_smoothing_override: Option<crate::FontSmoothing>,
+    respect_user_font_smoothing: bool,
+}
+
+#[inline(never)]
+fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
+    let text = TextSystem::for_window(p.defaults.fonts, p.defaults.families);
+    let mut core = RuntimeCore::new(p.size, p.env, text);
+    core.enable_motion_needs_cause();
+    core.set_window_key(Some(p.key));
+    core.host.window_title.start(p.title);
+    core.set_system_contrast(crate::runtime::host_hooks::contrast_preset());
+    core.set_system_increased_contrast(crate::runtime::host_hooks::increased_contrast_preset());
+    core.set_system_reduced_transparency(crate::runtime::host_hooks::reduced_transparency_preset());
+    if let Some(text_scale) = crate::runtime::host_hooks::text_scale_preset() {
+        core.set_system_text_scale(text_scale);
+    }
+    core.set_live_waker(p.waker.clone());
+    #[cfg(feature = "hot")]
+    if super::super::tooling_hooks::hot_enabled() {
+        super::super::tooling_hooks::connect_hot_session(&mut core, p.waker);
+    }
+    #[cfg(not(feature = "hot"))]
+    let _ = p.waker;
+    core.set_srgb_blend(p.srgb_blend.unwrap_or(p.defaults.srgb_blend));
+    let smoothing = p
+        .font_smoothing_override
+        .or(p.font_smoothing)
+        .unwrap_or(p.defaults.font_smoothing);
+    core.set_respect_user_font_smoothing(p.respect_user_font_smoothing);
+    core.set_font_smoothing(smoothing);
+    if let Some(emoji) = p.defaults.emoji_family.as_deref() {
+        core.set_emoji_family(Some(emoji));
+    }
+    core.set_wheel_glide(p.defaults.wheel_glide);
+    core.set_wheel_curve(p.defaults.wheel_curve);
+    core.set_wheel_line(p.defaults.wheel_line);
+    if let Some(on) = p.defaults.trackpad_momentum {
+        core.set_trackpad_momentum(on);
+    }
+    core.set_in_window_popup_menus(p.defaults.in_window_popup_menus);
+    core.set_tab_visits_controls(p.defaults.tab_visits_controls);
+    core.set_max_native_materials(p.defaults.max_native_materials);
+    core.set_reveal_fps(p.defaults.reveal_fps);
+    core.commit.panic.set_enabled(p.defaults.recover_panics);
+    core.commit
+        .panic
+        .set_capture_location(p.defaults.capture_panic_location);
+    core
+}
+
+/// Builds the per-window [`RuntimeCore`] and [`RuntimeHooks<S>`] for a shared secondary window
+/// described by `spec`, applying app-level `defaults` and window-level overrides.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn shared_window_parts<S: 'static>(
+    spec: &SharedWindowSpec<S>,
+    defaults: &SharedWindowDefaults,
+    turn_scope: Option<crate::app::TurnScope<S>>,
+    size: (f32, f32),
+    env: Env,
+    waker: Waker,
+    font_smoothing_override: Option<crate::FontSmoothing>,
+    respect_user_font_smoothing: bool,
+) -> (RuntimeCore, RuntimeHooks<S>) {
+    let mut core = build_shared_window_core(SharedWindowCoreParams {
+        key: &spec.key,
+        title: &spec.title,
+        srgb_blend: spec.srgb_blend,
+        font_smoothing: spec.font_smoothing,
+        defaults,
+        size,
+        env,
+        waker,
+        font_smoothing_override,
+        respect_user_font_smoothing,
+    });
+
+    let mut hooks = RuntimeHooks::new(spec.view);
+    hooks.on_key_capture = spec.on_key_capture;
+    hooks.on_key_up_capture = spec.on_key_up_capture;
+    core.set_has_on_key_up_capture(spec.on_key_up_capture.is_some());
+    hooks.on_focus = spec.on_focus;
+    hooks.on_mods = spec.on_mods;
+    hooks.on_visibility = spec.on_visibility;
+    hooks.on_network_change = spec.on_network_change;
+    core.host.has_on_network_change = spec.on_network_change.is_some();
+    hooks.on_clock_change = spec.on_clock_change;
+    core.host.has_on_clock_change = spec.on_clock_change.is_some();
+    hooks.on_frame_landed = spec.on_frame_landed.as_ref().map(|f| {
+        let f = std::sync::Arc::clone(f);
+        std::rc::Rc::new(move |s: &mut S, landed: crate::FrameLanded, tx: &mut Tx| f(s, landed, tx))
+            as crate::app::OnFrameLanded<S>
+    });
+    core.host.has_on_frame_landed = hooks.on_frame_landed.is_some();
+    hooks.on_ime = spec.on_ime;
+    hooks.on_back_gesture = spec.on_back_gesture;
+    hooks.turn_scope = turn_scope;
+
+    (core, hooks)
+}
+
+/// Builds a [`SharedRuntime<S>`] for a shared secondary window described by `spec`.
+#[cfg_attr(
+    any(
+        target_arch = "wasm32",
+        all(
+            target_os = "ios",
+            not(any(feature = "devtools", feature = "tooling", test, feature = "test-hooks"))
+        ),
+    ),
+    allow(dead_code)
+)]
+#[doc(hidden)] pub fn shared_runtime_for_spec<S: 'static>(
+    spec: &SharedWindowSpec<S>,
+    shared: Rc<SharedState<S>>,
+    size: (f32, f32),
+    env: Env,
+    waker: Waker,
+    font_smoothing_override: Option<crate::FontSmoothing>,
+    respect_user_font_smoothing: bool,
+) -> SharedRuntime<S> {
+    let defaults = shared.defaults_clone::<SharedWindowDefaults>();
+    let (core, hooks) = shared_window_parts(
+        spec,
+        &defaults,
+        shared.turn_scope(),
+        size,
+        env,
+        waker.clone(),
+        font_smoothing_override,
+        respect_user_font_smoothing,
+    );
+    let peer = shared.subscribe(waker);
+    SharedRuntime::new(core, shared, peer, spec.poll, spec.on_key, hooks)
+}

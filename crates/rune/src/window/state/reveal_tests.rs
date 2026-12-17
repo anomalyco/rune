@@ -136,8 +136,8 @@ fn wayland_deferred_visible_false_window_creates_visibly_on_first_open_and_show(
 #[test]
 fn host_resume_and_try_create_route_through_resume_action_and_create_visible() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let events = std::fs::read_to_string(manifest.join("src/window/host/events/mod.rs")).unwrap();
-    let create = std::fs::read_to_string(manifest.join("src/window/host/create/plan.rs")).unwrap();
+    let events = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/events/mod.rs")).unwrap();
+    let create = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/create/plan.rs")).unwrap();
 
     assert!(
         events.contains("resume_action(self.launcher(), self.open_at_start, self.options.visible, self.wayland)"),
@@ -270,7 +270,7 @@ fn wayland_suspended_visibility_lifecycle_deduplicates_survives_denied_activate_
 #[test]
 fn host_show_and_vendored_winit_wire_wayland_suspended_occlusion() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let show = std::fs::read_to_string(manifest.join("src/window/host/lifecycle/show.rs")).unwrap();
+    let show = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/lifecycle/show.rs")).unwrap();
     assert!(
         show.contains("found_for_window(self.life, w.is_minimized_native(), self.wayland)"),
         "Host::found must route through found_for_window",

@@ -35,7 +35,7 @@ fn app_window_spec_and_overlay_builders_preserve_window_backdrop() {
     assert_eq!(window.app.window_backdrop, WindowBackdrop::MicaAlt);
 
     // Replacing WindowOptions keeps portable window_backdrop.
-    let with_opts = window.options(WindowOptions { transparent: true, ..Default::default() });
+    let with_opts = window.options({ let mut __o: crate::WindowOptions = Default::default(); __o.transparent = true; __o });
     assert_eq!(with_opts.app.window_backdrop, WindowBackdrop::MicaAlt);
 
     // Overlay defaults to None and retains configured backdrop without new OverlayOptions fields.

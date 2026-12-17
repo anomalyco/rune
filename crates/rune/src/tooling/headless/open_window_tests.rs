@@ -450,11 +450,7 @@ fn desktop_hosts_open_window_composites_selects_and_closes_it() {
                                     el().key("desk-pop").w_full().h_full().fill(BLUE)
                                 }),
                             )
-                            .options(WindowOptions {
-                                position: Some((160, 40)),
-                                physical_size: Some((60, 60)),
-                                ..Default::default()
-                            });
+                            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((160, 40)); __o.physical_size = Some((60, 60)); __o });
                             *s.lock().unwrap() = Some(open_window(pop));
                             true
                         }
@@ -470,11 +466,7 @@ fn desktop_hosts_open_window_composites_selects_and_closes_it() {
                 })
             };
             let app = App::new(main_spec).init(move || slot);
-            vec![WindowSpec::from_app("main", app).options(WindowOptions {
-                position: Some((20, 20)),
-                physical_size: Some((100, 60)),
-                ..Default::default()
-            })]
+            vec![WindowSpec::from_app("main", app).options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((20, 20)); __o.physical_size = Some((100, 60)); __o })]
         })
         .unwrap()
         .expect("desktop run returns headless report");

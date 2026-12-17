@@ -401,7 +401,7 @@ fn end_to_end_reopen_plan_preserves_size_maximized_and_fullscreen_when_display_i
 
 #[test]
 fn window_plan_filters_reopen_position_before_center_and_apply() {
-    let plan_rs = include_str!("../host/create/plan.rs");
+    let plan_rs = include_str!("../../../../rune-host/src/window/host/create/plan.rs");
     let filter_at = plan_rs
         .find("filter_reopen_position(")
         .expect("window_plan must filter restored position against connected displays");

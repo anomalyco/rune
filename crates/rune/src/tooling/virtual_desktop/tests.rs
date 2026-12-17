@@ -56,7 +56,7 @@ fn each_window_takes_its_tab_opt_in_and_titlebar_inset() {
     }
     let window = |tab: bool, borderless: bool| {
         let spec = WindowSpec::new("w", AppSpec::new("W", (300.0, 100.0), || (), view)).tab_visits_controls(tab);
-        let spec = WindowSpec { options: crate::WindowOptions { borderless, ..Default::default() }, ..spec };
+        let spec = WindowSpec { options: { let mut __o: crate::WindowOptions = Default::default(); __o.borderless = borderless; __o }, ..spec };
         let mut w = Window::new(spec, None, &Args::default(), true, true, 1.0);
         let rt = w.rt_mut::<()>();
         rt.frame(0.0);
@@ -389,7 +389,7 @@ fn bottom_anchored_fit_content_height_keeps_bottom_edge_fixed_across_spring_and_
             .child(el().key("query").size(100.0, 50.0))
     }
     let app = App::new(AppSpec::new("launcher", (400.0, 300.0), || 1usize, view))
-        .window_options(WindowOptions { position: Some((200, 700)), ..Default::default() })
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((200, 700)); __o })
         .fit_content_height()
         .resize_anchor(ResizeAnchor::Bottom);
     let mut w = Window::new(WindowSpec::from_app("launcher", app), None, &Args::default(), true, true, 1.0);
@@ -438,7 +438,7 @@ fn virtual_desktop_window_applies_size_limits_before_resize_and_persists_across_
     spec.min_size = Some((420.0, 560.0));
     let app = App::new(spec)
         .keep_running()
-        .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() });
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((100, 100)); __o });
     let mut w = Window::new(WindowSpec::from_app("device", app), Some(handle.clone()), &Args::default(), true, true, 1.0);
     let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
     w.start(&desktop);
@@ -880,7 +880,7 @@ fn virtual_desktop_window_opacity_spring_binding_and_zero_hit_passthrough() {
             crate::AppSpec::new(key, (200.0, 200.0), || (), |_, _| crate::el()),
         );
         let spec = crate::WindowSpec {
-            options: crate::WindowOptions { position: Some((0, 0)), ..Default::default() },
+            options: { let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((0, 0)); __o },
             ..spec
         };
         let mut w = Window::new(spec, Some(handle.clone()), &args, false, false, 1.0);

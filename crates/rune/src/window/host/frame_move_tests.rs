@@ -346,7 +346,7 @@ fn first_fit_commit_carries_center_once_when_armed_and_keeps_anchor_thereafter()
     }
 
     let work_area = [0.0, 0.0, 1920.0, 1040.0];
-    let mut opts = crate::WindowOptions { min_size: Some((0.0, 0.0)), ..Default::default() };
+    let mut opts = { let mut __o: crate::WindowOptions = Default::default(); __o.min_size = Some((0.0, 0.0)); __o };
     let mut aspect_ratio = None;
 
     // Window opened at 400x500 centred in 1920x1040 (top = floor((1040 - 500) / 4) = 135),
@@ -429,7 +429,7 @@ fn first_fit_commit_carries_center_once_when_armed_and_keeps_anchor_thereafter()
 #[test]
 fn take_clamped_frame_request_applies_same_turn_aspect_ratio_before_clamping() {
     let mut rt = Runtime::new((), |_, _| el(), (360.0, 780.0), Env::default());
-    let mut options = crate::WindowOptions { min_size: Some((200.0, 200.0)), ..Default::default() };
+    let mut options = { let mut __o: crate::WindowOptions = Default::default(); __o.min_size = Some((200.0, 200.0)); __o };
     let mut aspect_ratio = None;
     let visible = [0.0, 33.0, 1728.0, 1084.0];
 

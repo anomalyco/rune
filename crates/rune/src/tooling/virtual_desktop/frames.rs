@@ -33,18 +33,18 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let primary = desktop.primary().frame.map(|v| v as f32);
     let size = args.size.unwrap_or((primary[2], primary[3]));
     let frames_log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun {
-        script: args.script.clone(),
-        events: script.iter().map(Ev::public).collect(),
+    crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun::from_parts(
+        args.script.clone(),
+        script.iter().map(Ev::public).collect(),
         scale,
-        fps: timeline.fps,
+        timeline.fps,
         size,
-        start: timeline.start_frame as f64 * timeline.dt,
-        frames: timeline.frames,
-        end: timeline.last_frame as f64 * timeline.dt,
-        desktop: Some(backdrop.clone()),
-        windows: frames_log.clone(),
-    });
+        timeline.start_frame as f64 * timeline.dt,
+        timeline.frames,
+        timeline.last_frame as f64 * timeline.dt,
+        Some(backdrop.clone()),
+        frames_log.clone(),
+    ));
 
     let scene_index = selected.unwrap_or(0);
     let mut members: Vec<Box<dyn Member>> = windows.into_iter().enumerate()

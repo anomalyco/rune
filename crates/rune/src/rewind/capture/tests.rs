@@ -133,17 +133,17 @@ fn privacy_by_default_excludes_text_dynamic_keys_secure_and_ime_at_ingestion() {
     let mut recorder = CaptureRecorder::default();
 
     // Feed sensitive pre-routing IME and keyboard events: both must be dropped immediately.
-    let key_ev = WindowEvent::Key(RawKeyEvent {
-        physical_key: PhysicalKey::Code(PhysicalKeyCode::KeyA),
-        logical_key: LogicalKey::Character("TOP_SECRET_CHAR_KEY".into()),
-        key_without_modifiers: Some(LogicalKey::Character("a".into())),
-        location: KeyLocation::Standard,
-        pressed: true,
-        repeat: false,
-        text: Some("TOP_SECRET_TYPED_TEXT".into()),
-        mods: Mods::default(),
-        consumed_mods: Mods::default(),
-    });
+    let key_ev = WindowEvent::Key(RawKeyEvent::from_parts(
+        PhysicalKey::Code(PhysicalKeyCode::KeyA),
+        LogicalKey::Character("TOP_SECRET_CHAR_KEY".into()),
+        Some(LogicalKey::Character("a".into())),
+        KeyLocation::Standard,
+        true,
+        false,
+        Some("TOP_SECRET_TYPED_TEXT".into()),
+        Mods::default(),
+        Mods::default(),
+    ));
     let ime_ev = WindowEvent::Ime(Ime::Commit("TOP_SECRET_IME_COMMIT".into()));
     let ptr_secure = WindowEvent::PointerButton {
         button: PointerButton::Primary,

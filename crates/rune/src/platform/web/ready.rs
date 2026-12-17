@@ -5,6 +5,7 @@
 //! `0x0`) still run `on_ready` and an initial covered `AppSpec::poll` without configuring a
 //! WebGPU swapchain, allocating a CPU backing store, or marking `web.first.presented`.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::time::Duration;
 
 use rune_window::window::Window;

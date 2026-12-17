@@ -1,5 +1,6 @@
 //! Thin `wasm_bindgen` bridge reading W3C Pointer Events Level 3 telemetry captured in `bridge.js`.
 
+use crate::platform::web::app::WebAppExt as _;
 use wasm_bindgen::{JsValue, prelude::*};
 
 use super::app::WebApp;

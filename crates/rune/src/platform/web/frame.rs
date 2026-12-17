@@ -1,5 +1,6 @@
 //! Per-frame redraw loop and host frame request application.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 use rune_window::{event_loop::{ActiveEventLoop, EventLoopProxy}, platform::web::WindowExtWebSys, window::Window};
 use crate::frame::clock::FrameClock;
@@ -247,7 +248,8 @@ impl FrameHost for WebFrameHost<'_> {
             self.r.retire_failed_retained_frame(fid, was_pose, crate::present::PoseRejectReason::CompositorOrEffectPass);
             if was_pose { self.r.app.rt_mut().reconcile_retired_pose_frame(); }
         }
-        match reason { ReacquireReason::Reblend => self.reblend() }
+        #[allow(unreachable_patterns)]
+        match reason { ReacquireReason::Reblend => self.reblend(), _ => true }
     }
 
     fn on_missed(&mut self, missed: Missed, stepped: bool) {

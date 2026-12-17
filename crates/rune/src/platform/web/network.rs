@@ -1,6 +1,7 @@
 //! Browser network reachability guard (`navigator.onLine`, `online`/`offline` window events, and
 //! optional Network Information API `navigator.connection` `change` listener via `js_sys::Reflect`).
 
+use crate::platform::web::app::WebAppExt as _;
 use std::{cell::RefCell, rc::Weak};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 

@@ -5,6 +5,7 @@
 //! CPU runtime footprints synchronously on demand (zero per-frame cost when uncalled), while
 //! falling back cleanly to the last published snapshot if called re-entrantly mid-frame.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Weak;

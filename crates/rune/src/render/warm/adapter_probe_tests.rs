@@ -19,7 +19,7 @@ impl FakeClock {
     }
 }
 
-impl Clock for Arc<FakeClock> {
+impl Clock for FakeClock {
     fn now(&self) -> Instant {
         *self.0.lock().unwrap_or_else(|e| e.into_inner())
     }

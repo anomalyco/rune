@@ -1,5 +1,6 @@
 //! Primary web app startup (`Browser::start_app`), error overlay rendering, and startup diagnostics.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 
 use rune_window::{

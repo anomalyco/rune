@@ -58,9 +58,9 @@ fn wayland_csd_features_stay_default_on_compat_noops_without_sctk_adwaita() {
 fn gpu_system_headerbar_renders_title_buttons_and_edges_without_sctk_adwaita() {
     let linux_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/window/titlebar/linux.rs"
+        "/../rune-host/src/window/titlebar/linux.rs"
     ))
-    .expect("read crates/rune/src/window/titlebar/linux.rs");
+    .expect("read crates/rune-host/src/window/titlebar/linux.rs");
     let rune_el_linux_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../rune-el/src/runtime_pods/titlebar/linux.rs"
@@ -68,9 +68,9 @@ fn gpu_system_headerbar_renders_title_buttons_and_edges_without_sctk_adwaita() {
     .expect("read crates/rune-el/src/runtime_pods/titlebar/linux.rs");
     let corners_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/window/surface/corners.rs"
+        "/../rune-host/src/window/surface/corners.rs"
     ))
-    .expect("read crates/rune/src/window/surface/corners.rs");
+    .expect("read crates/rune-host/src/window/surface/corners.rs");
 
     assert!(
         rune_el_linux_rs.contains("pub const SYSTEM_HEADERBAR_HEIGHT: f32 = 36.0"),
@@ -90,7 +90,7 @@ fn gpu_system_headerbar_renders_title_buttons_and_edges_without_sctk_adwaita() {
     let reexports = |symbol: &str| {
         linux_compact.split(';').any(|stmt| {
             let Some((_, rest)) = stmt
-                .split_once("pub(crate)userune_el::runtime_pods::titlebar::linux::")
+                .split_once("pubuserune_el::runtime_pods::titlebar::linux::")
                 .or_else(|| stmt.split_once("pubuserune_el::runtime_pods::titlebar::linux::"))
             else {
                 return false;
@@ -105,11 +105,11 @@ fn gpu_system_headerbar_renders_title_buttons_and_edges_without_sctk_adwaita() {
 
     assert!(
         reexports("SYSTEM_HEADERBAR_HEIGHT"),
-        "crates/rune/src/window/titlebar/linux.rs must re-export SYSTEM_HEADERBAR_HEIGHT from rune_el"
+        "crates/rune-host/src/window/titlebar/linux.rs must re-export SYSTEM_HEADERBAR_HEIGHT from rune_el"
     );
     assert!(
         reexports("system_csd_corner_radius"),
-        "crates/rune/src/window/titlebar/linux.rs must re-export system_csd_corner_radius from rune_el"
+        "crates/rune-host/src/window/titlebar/linux.rs must re-export system_csd_corner_radius from rune_el"
     );
     assert!(
         !corners_rs.contains("WindowExtWayland::content_corner_radius"),

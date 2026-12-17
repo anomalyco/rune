@@ -465,6 +465,7 @@ fn plan_menu_dyn(descriptions: &[Description], label_menu: &dyn Fn(&str) -> Stri
                     named_groups.insert(pos, (name.as_str(), vec![d]));
                 }
             }
+            _ => {}
         }
     }
 

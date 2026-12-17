@@ -529,9 +529,10 @@ fn no_direct_surface_configure_outside_helper() {
             bad.extend(direct_surface_configure_calls(&rel, &src));
         }
     }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut bad = Vec::new();
-    walk(&root, &mut bad);
+    walk(&manifest.join("src"), &mut bad);
+    walk(&manifest.join("../rune-host/src"), &mut bad);
     assert!(bad.is_empty(), "direct surface.configure calls bypass window::configure:\n{}", bad.join("\n"));
 }
 

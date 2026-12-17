@@ -544,7 +544,7 @@ mod shutdown_machine {
             }
         }
     }
-    impl Clock for Arc<WatchedClock> {
+    impl Clock for WatchedClock {
         fn now(&self) -> Instant {
             let mut at = self.at.lock().unwrap();
             at.1 = true;

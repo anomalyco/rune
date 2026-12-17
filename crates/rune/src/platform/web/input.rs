@@ -1,3 +1,4 @@
+use crate::platform::web::app::WebAppExt as _;
 #[allow(unused_imports)]
 use crate::runtime::web_ext::*;
 use super::*;

@@ -21,6 +21,7 @@ members = [
     "crates/rune-font",
     "crates/rune-fs-watch",
     "crates/rune-gpu",
+    "crates/rune-host",
     "crates/rune-http",
     "crates/rune-hunspell",
     "crates/rune-image",
@@ -152,6 +153,7 @@ default-members = [
     "crates/rune-edit",
     "crates/rune-el",
     "crates/rune-gpu",
+    "crates/rune-host",
     "crates/rune-image",
     "crates/rune-media-av",
     "crates/rune-media-surface",
@@ -222,6 +224,7 @@ rune-font = { path = "crates/rune-font" }
 rune-fs-watch = { path = "crates/rune-fs-watch" }
 rune-fx = { path = "crates/rune-fx" }
 rune-gpu = { path = "crates/rune-gpu", default-features = false }
+rune-host = { path = "crates/rune-host", default-features = false }
 rune-headless = { path = "crates/rune-headless" }
 rune-highlights = { path = "crates/rune-highlights" }
 rune-http = { path = "crates/rune-http" }
@@ -363,6 +366,9 @@ opt-level = 0
 [profile.test.package.rune-runtime-a11y]
 opt-level = 0
 
+[profile.test.package.rune-host]
+opt-level = 0
+
 [profile.test.package.rune-kit-core]
 opt-level = 0
 
@@ -410,6 +416,9 @@ opt-level = 0
 [profile.test-quick.package.rune-runtime-a11y]
 opt-level = 0
 
+[profile.test-quick.package.rune-host]
+opt-level = 0
+
 [profile.release]
 opt-level = "s"
 lto = "thin"
@@ -432,6 +441,9 @@ codegen-units = 16
 codegen-units = 16
 
 [profile.release.package.rune-runtime-a11y]
+codegen-units = 16
+
+[profile.release.package.rune-host]
 codegen-units = 16
 
 [profile.release.package.rune-el]
@@ -521,6 +533,8 @@ codegen-units = 1
 [profile.release-lean.package.rune-runtime]
 codegen-units = 1
 [profile.release-lean.package.rune-runtime-a11y]
+codegen-units = 1
+[profile.release-lean.package.rune-host]
 codegen-units = 1
 [profile.release-lean.package.rune-el]
 codegen-units = 1

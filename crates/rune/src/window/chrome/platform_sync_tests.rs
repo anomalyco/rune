@@ -152,9 +152,9 @@ fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
             .replace("\r\n", "\n")
     };
 
-    let platform_sync = read("src/window/chrome/platform_sync.rs");
+    let platform_sync = read("../rune-host/src/window/chrome/platform_sync.rs");
     let apply_start = platform_sync
-        .find("pub(in crate::window) fn apply_cursor_core(")
+        .find("pub fn apply_cursor_core(")
         .expect("find Win::apply_cursor_core");
     let apply_end = platform_sync[apply_start..]
         .find("fn apply_cursor_core_for_live_resize(")
@@ -167,7 +167,7 @@ fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
     );
 
     let reset_start = platform_sync
-        .find("pub(in crate::window) fn reset_cursor_core(")
+        .find("pub fn reset_cursor_core(")
         .expect("find Win::reset_cursor_core");
     let reset_end = platform_sync[reset_start..]
         .find("fn apply_cursor_core_unchecked(")
@@ -180,27 +180,27 @@ fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
         "Win::reset_cursor_core must reset unconditionally during teardown",
     );
 
-    let close = read("src/window/host/lifecycle/close.rs");
+    let close = read("../rune-host/src/window/host/lifecycle/close.rs");
     assert_eq!(close.matches("reset_cursor_core(").count(), 2, "close and hide paths must use reset_cursor_core");
     assert!(!close.contains("apply_cursor_core("), "close.rs must not go through live-resize-deferred apply_cursor_core");
 
-    let transparency = read("src/window/host/lifecycle/transparency.rs");
+    let transparency = read("../rune-host/src/window/host/lifecycle/transparency.rs");
     assert!(transparency.contains("w.reset_cursor_core(self.app.rt());"));
     assert!(!transparency.contains("apply_cursor_core("));
 
-    let gpu_loss = read("src/window/host/gpu_loss.rs");
+    let gpu_loss = read("../rune-host/src/window/host/gpu_loss.rs");
     assert!(gpu_loss.contains("w.reset_cursor_core(self.app.rt());"));
     assert!(!gpu_loss.contains("apply_cursor_core("));
 
     let any_host = format!(
         "{}\n{}",
-        read("src/window/host/any_host.rs"),
-        read("src/window/host/any_host/turn.rs"),
+        read("../rune-host/src/window/host/any_host.rs"),
+        read("../rune-host/src/window/host/any_host/turn.rs"),
     );
     assert!(any_host.contains("w.reassert_cursor_core();"));
     assert!(any_host.contains("w.flush_deferred_cursor_core(event_loop, self.app.rt());"));
 
-    let os_cursor = read("src/input/cursor/os.rs");
+    let os_cursor = read("../rune-host/src/input/cursor/os.rs");
     assert!(
         !os_cursor.contains("PENDING")
             && !os_cursor.contains("make_pending")
@@ -210,10 +210,10 @@ fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
     );
 
     let sync_start = platform_sync
-        .find("pub(in crate::window) fn sync_platform_core(")
+        .find("pub fn sync_platform_core(")
         .expect("find sync_platform_core");
     let sync_end = platform_sync[sync_start..]
-        .find("pub(super) const fn should_skip_macos_cursor_sync(")
+        .find("pub const fn should_skip_macos_cursor_sync(")
         .expect("find end of sync_platform_core");
     let sync_body = &platform_sync[sync_start..sync_start + sync_end];
     assert!(
@@ -223,7 +223,7 @@ fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
     );
 
     let flush_start = platform_sync
-        .find("pub(in crate::window) fn flush_deferred_cursor_core(")
+        .find("pub fn flush_deferred_cursor_core(")
         .expect("find Win::flush_deferred_cursor_core");
     let gated_body = &platform_sync[apply_end..flush_start];
     assert!(
@@ -232,7 +232,7 @@ fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
         "Win::apply_cursor_core_for_live_resize must return early when on_sync defers",
     );
     let flush_end = platform_sync[flush_start..]
-        .find("pub(in crate::window) fn reassert_cursor_core(")
+        .find("pub fn reassert_cursor_core(")
         .expect("find end of Win::flush_deferred_cursor_core");
     let flush_body = &platform_sync[flush_start..flush_start + flush_end];
     assert!(
@@ -243,7 +243,7 @@ fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
 
     let reassert_start = flush_start + flush_end;
     let reassert_end = platform_sync[reassert_start..]
-        .find("pub(in crate::window) fn reset_cursor_core(")
+        .find("pub fn reset_cursor_core(")
         .expect("find end of Win::reassert_cursor_core");
     let reassert_body = &platform_sync[reassert_start..reassert_start + reassert_end];
     assert!(
@@ -257,7 +257,7 @@ fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
         "platform_sync.rs must funnel OsCursor::apply exclusively through apply_cursor_core_unchecked",
     );
 
-    let macos_cursor = read("src/platform/macos/cursor.rs");
+    let macos_cursor = read("../rune-host/src/platform/macos/cursor.rs");
     assert!(
         macos_cursor
             .contains("winit::platform::macos::ns_cursor_for_icon(crate::cursor::os::icon(other))"),

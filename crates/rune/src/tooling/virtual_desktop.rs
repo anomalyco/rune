@@ -371,6 +371,6 @@ impl Desk {
 
     fn snapshot(&self, i: usize, t: f64) -> WindowFrame {
         let (frame, visible, focused) = self.state(i);
-        WindowFrame { t, key: self.members[i].key().to_owned(), frame, visible, focused }
+        WindowFrame::from_parts(t, self.members[i].key().to_owned(), frame, visible, focused)
     }
 }

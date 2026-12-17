@@ -465,11 +465,11 @@ fn runtime_ime_queries_return_none_for_offscreen_secure_virtualized_input() {
 fn windows_cancel_checks_get_focus_before_imm_get_context() {
     let ime_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/platform/ime.rs"
+        "/../rune-host/src/platform/ime.rs"
     ))
     .expect("read platform/ime.rs");
     let after_helper = ime_rs
-        .split("pub(crate) const fn windows_should_cancel_ime")
+        .split("pub const fn windows_should_cancel_ime")
         .nth(1)
         .expect("windows_should_cancel_ime helper");
     let win_cancel = after_helper
@@ -496,13 +496,13 @@ fn rune_window_macos_ime_uses_per_view_ivars_and_forbids_unsafe_in_bridge() {
     let view_ime = std::fs::read_to_string(root.join("crates/rune-window/src/macos/view_ime.rs"))
         .expect("read rune-window macOS view_ime.rs")
         .replace("\r\n", "\n");
-    let ime_macos = std::fs::read_to_string(root.join("crates/rune/src/platform/ime/macos.rs"))
-        .expect("read crates/rune/src/platform/ime/macos.rs")
+    let ime_macos = std::fs::read_to_string(root.join("crates/rune-host/src/platform/ime/macos.rs"))
+        .expect("read crates/rune-host/src/platform/ime/macos.rs")
         .replace("\r\n", "\n");
 
     assert!(
         ime_macos.contains("#![forbid(unsafe_code)]"),
-        "crates/rune/src/platform/ime/macos.rs must remain #![forbid(unsafe_code)] with zero swizzles",
+        "crates/rune-host/src/platform/ime/macos.rs must remain #![forbid(unsafe_code)] with zero swizzles",
     );
     assert!(
         view.contains("pub(crate) ime_document: RefCell<Option<MacosImeDocument>>")

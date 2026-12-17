@@ -590,12 +590,12 @@ fn terminal_gpu_loss_and_disconnect_release_held_inhibition_immediately() {
     assert_eq!(s.status(), ShortcutsInhibitStatus::Inactive);
 
     // Verify Host::enter_terminal_loss and events/window/mod.rs both release shortcuts_inhibit.
-    let gpu_loss_src = include_str!("../../window/host/gpu_loss.rs");
+    let gpu_loss_src = include_str!("../../../../rune-host/src/window/host/gpu_loss.rs");
     assert!(
         gpu_loss_src.contains("self.release_shortcuts_inhibit();"),
         "enter_terminal_loss must release shortcut inhibition immediately"
     );
-    let win_events_src = include_str!("../../window/host/events/window/mod.rs");
+    let win_events_src = include_str!("../../../../rune-host/src/window/host/events/window/mod.rs");
     assert!(
         win_events_src.contains("self.release_shortcuts_inhibit();"),
         "latched GPU-loss window events must defensively release shortcut inhibition on blur/hide/0x0"

@@ -12,7 +12,7 @@ pub(crate) fn start(on_sample: SampleSink) -> Result<Win32Handle, DesktopPointer
     let watch = DesktopMouseWatch::new(move |sample: RawPointerSample| {
         let metrics = crate::window::displays::primary_display_metrics();
         let (x, y) = super::physical_to_logical(sample.x, sample.y, metrics.origin_px, metrics.scale);
-        on_sample(DesktopPointerEvent { x, y, kind: sample.kind });
+        on_sample(DesktopPointerEvent::from_parts(x, y, sample.kind));
     })
     .map_err(|err| match err {
         HookStartError::PermissionDenied => DesktopPointerError::PermissionDenied,

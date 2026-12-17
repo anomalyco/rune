@@ -20,13 +20,6 @@ pub(super) fn register_drag_out() {
 fn register_drag_out_cold() {
     crate::overlay::runtime_hooks::shell_presenters::register_drag_out_host(
         crate::overlay::runtime_hooks::shell_presenters::DragOutHostHooks {
-            #[cfg(any(
-                test,
-                all(
-                    unix,
-                    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-                )
-            ))]
             capture_and_notify: capture_and_notify_impl,
             begin_from: begin_from_impl,
             #[cfg(target_os = "macos")]
