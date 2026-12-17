@@ -191,6 +191,7 @@ pub(crate) struct SurfaceInner {
     pub(crate) swapchain_gen: AtomicU64,
     pub(crate) live_frame: Mutex<Option<LiveFrame>>,
     pub(crate) acquiring: AtomicBool,
+    pub(crate) present_uncommitted: AtomicBool,
     pub(crate) bound_device: Mutex<Option<(VulkanDevice, TextureUsages, Arc<[TextureFormat]>)>>,
 }
 
@@ -341,6 +342,7 @@ impl SurfaceTexture {
     pub fn present(self) {
         let taken = self.release_frame();
         if self.inner.swapchain_gen.load(Ordering::Acquire) != self.swapchain_gen {
+            self.inner.present_uncommitted.store(true, Ordering::Release);
             if let Some(st) = taken {
                 if let Some(surf) = self.inner.clone_raw() {
                     surf.discard(st);
@@ -350,7 +352,10 @@ impl SurfaceTexture {
                 .report_validation("SurfaceTexture::present: surface was reconfigured or dropped");
             return;
         }
-        let Some(mut st) = taken else { return };
+        let Some(mut st) = taken else {
+            self.inner.present_uncommitted.store(true, Ordering::Release);
+            return;
+        };
         let queue = VulkanQueue::new(Arc::clone(&self.device.shared));
         if !st.present_signaled {
             if let Some(raw_tex) = &self.texture.raw {
@@ -364,6 +369,7 @@ impl SurfaceTexture {
             let cb = match transition_cb {
                 Ok(cb) => cb,
                 Err(err) => {
+                    self.inner.present_uncommitted.store(true, Ordering::Release);
                     resources::report_vk_error(&self.hub, &err);
                     if let Some(surf) = self.inner.clone_raw() {
                         surf.discard(st);
@@ -372,6 +378,7 @@ impl SurfaceTexture {
                 }
             };
             if let Err(err) = queue.submit_for_surface(vec![cb], &mut st) {
+                self.inner.present_uncommitted.store(true, Ordering::Release);
                 resources::report_vk_error(&self.hub, &err);
                 if let Some(surf) = self.inner.clone_raw() {
                     surf.discard(st);
@@ -380,10 +387,18 @@ impl SurfaceTexture {
             }
         }
         let Some(surf) = self.inner.clone_raw() else {
+            self.inner.present_uncommitted.store(true, Ordering::Release);
             return;
         };
-        if let Err(err) = surf.present(&queue, st) {
-            resources::report_vk_error(&self.hub, &err);
+        match surf.present(&queue, st) {
+            Ok(SurfaceStatus::Good | SurfaceStatus::Suboptimal) => {
+                self.inner.present_uncommitted.store(false, Ordering::Release);
+            }
+            Ok(_) => self.inner.present_uncommitted.store(true, Ordering::Release),
+            Err(err) => {
+                self.inner.present_uncommitted.store(true, Ordering::Release);
+                resources::report_vk_error(&self.hub, &err);
+            }
         }
     }
 }
@@ -452,6 +467,7 @@ impl<'window> Surface<'window> {
                 swapchain_gen: AtomicU64::new(0),
                 live_frame: Mutex::new(None),
                 acquiring: AtomicBool::new(false),
+                present_uncommitted: AtomicBool::new(false),
                 bound_device: Mutex::new(None),
             }),
             config_lock: Mutex::new(()),
@@ -505,6 +521,7 @@ impl<'window> Surface<'window> {
         }
         let cfg_guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.inner.invalidate_live_frame();
+        self.inner.present_uncommitted.store(false, Ordering::Release);
         // Lock order: `config_lock` -> `live_frame` -> `inner.raw` -> `bound_device` (and
         // `VulkanSurface::config_lock` outside `inner.raw`). `ConfigureGuard` clears `configuring`
         // on `Err`/panic so `get_current_texture` never observes an uncommitted swapchain.
@@ -559,6 +576,11 @@ impl<'window> Surface<'window> {
 
     pub fn set_present_rects(&self, rects: &[[i32; 4]]) {
         self.with_raw(|s| s.set_present_rects(rects));
+    }
+
+    #[must_use]
+    pub fn take_present_uncommitted(&self) -> bool {
+        self.inner.present_uncommitted.swap(false, Ordering::AcqRel)
     }
 
     pub fn set_next_acquire_timeout(&self, timeout: Option<Duration>) -> bool {

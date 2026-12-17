@@ -379,6 +379,8 @@ impl Window {
     #[inline]
     pub fn pre_present_notify(&self) { self.inner.pre_present_notify(); }
     #[inline]
+    pub fn cancel_present_notify(&self) { self.inner.cancel_present_notify(); }
+    #[inline]
     pub fn reset_dead_keys(&self) { self.inner.reset_dead_keys(); }
     #[inline]
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> { self.inner.inner_position() }

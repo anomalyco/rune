@@ -232,6 +232,7 @@ impl WindowBackend for UnixWindow {
     fn scale_factor(&self) -> f64 { match_unix!(self, w => w.scale_factor()) }
     fn request_redraw(&self) { match_unix!(self, w => w.request_redraw()) }
     fn pre_present_notify(&self) { match_unix!(self, w => w.pre_present_notify()) }
+    fn cancel_present_notify(&self) { match_unix!(self, w => w.cancel_present_notify()) }
     fn reset_dead_keys(&self) { match_unix!(self, w => w.reset_dead_keys()) }
     fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> { match_unix!(self, w => w.inner_position()) }
     fn outer_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> { match_unix!(self, w => w.outer_position()) }

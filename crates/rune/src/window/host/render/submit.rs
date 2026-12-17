@@ -301,6 +301,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         all(target_os = "windows", feature = "windows-system-material")
     )))]
     gpu.queue.present(frame);
+    if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted) { l.window.cancel_present_notify(); l.window.request_redraw(); }
     present_stage.end();
     // `frame` has been consumed by `queue.present`: mark released before any post-present polls.
     host.note_frame_texture_released();
@@ -450,6 +451,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         }
         *encoded_present_frame_id_out = encoded_present_frame_id;
     } else {
+        l.window.cancel_present_notify();
         if let Some(fid) = encoded_present_frame_id {
             host.retire_failed_retained_frame(
                 fid,

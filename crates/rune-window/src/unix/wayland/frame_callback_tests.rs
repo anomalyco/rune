@@ -1,6 +1,7 @@
 //! Deterministic tests for Wayland `wl_surface.frame` / `wl_callback.done` pacing.
 
 use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -77,6 +78,11 @@ fn frame_callback_state_transition_table() {
     assert!(!state.on_done(3));
     assert_eq!(state.begin_request(true, &mut next_id), Some(4));
     assert_eq!(next_id, 4);
+
+    // Repeated cancel while idle is a no-op.
+    state.cancel();
+    state.cancel();
+    assert_eq!(state, FrameCallbackState::None);
 
     // Counter wrap skips 0 so callback IDs remain non-zero.
     state.cancel();
@@ -203,21 +209,19 @@ fn frame_request_ids(msgs: &[(u32, u16, Vec<u8>)], surface_id: u32) -> Vec<u32> 
         .collect()
 }
 
-fn read_blocking_msg(stream: &mut UnixStream) -> Option<(u32, u16, Vec<u8>)> {
+fn read_blocking_msg(stream: &mut UnixStream) -> std::io::Result<(u32, u16, Vec<u8>)> {
     let mut header = [0u8; 8];
-    if stream.read_exact(&mut header).is_err() {
-        return None;
-    }
+    stream.read_exact(&mut header)?;
     let sender = u32::from_ne_bytes([header[0], header[1], header[2], header[3]]);
     let size_op = u32::from_ne_bytes([header[4], header[5], header[6], header[7]]);
     let size = (size_op >> 16) as usize;
     let opcode = (size_op & 0xffff) as u16;
     assert!(size >= 8, "invalid wire message size {size}");
     let mut payload = vec![0u8; size - 8];
-    if !payload.is_empty() && stream.read_exact(&mut payload).is_err() {
-        return None;
+    if !payload.is_empty() {
+        stream.read_exact(&mut payload)?;
     }
-    Some((sender, opcode, payload))
+    Ok((sender, opcode, payload))
 }
 
 #[test]
@@ -230,10 +234,18 @@ fn wayland_frame_callback_paces_redraws_and_recovers_on_unsuspend_and_close() {
         return;
     };
 
-    let handshake = thread::spawn(move || {
+    let handshake = thread::spawn(move || -> Result<UnixStream, String> {
         let mut registry_id = 0u32;
         let mut sync_count = 0u32;
-        while let Some((sender, opcode, payload)) = read_blocking_msg(&mut server) {
+        while sync_count < 2 {
+            let (sender, opcode, payload) = match read_blocking_msg(&mut server) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    server.shutdown(Shutdown::Both).ok();
+                    drop(server);
+                    return Err(format!("mock handshake failed after {sync_count}/2 syncs: {err}"));
+                }
+            };
             if sender == 1 && opcode == wl_display::REQ_GET_REGISTRY_OPCODE {
                 registry_id = read_u32(&payload, 0);
                 send_registry_global(&mut server, registry_id, 1, "wl_compositor", 6);
@@ -256,16 +268,17 @@ fn wayland_frame_callback_paces_redraws_and_recovers_on_unsuspend_and_close() {
                 let cb_id = read_u32(&payload, 0);
                 send_callback_done(&mut server, cb_id, sync_count);
                 sync_count += 1;
-                if sync_count == 2 {
-                    break;
-                }
             }
         }
-        server
+        Ok(server)
     });
 
-    let mut event_loop = WaylandEventLoop::<()>::from_connection(conn).expect("init event loop");
-    let mut server = handshake.join().expect("handshake thread");
+    let event_loop_res = WaylandEventLoop::<()>::from_connection(conn);
+    let mut server = handshake
+        .join()
+        .expect("handshake thread panicked")
+        .expect("mock handshake failed");
+    let mut event_loop = event_loop_res.expect("init event loop");
     event_loop.conn.flush().expect("flush initial requests");
     let _ = drain_wire_msgs(&mut server);
 
@@ -451,6 +464,39 @@ fn wayland_frame_callback_paces_redraws_and_recovers_on_unsuspend_and_close() {
     send_callback_done(&mut server, cb3_id, 148);
     event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll late cb3 done");
     let _ = drain_wire_msgs(&mut server);
+
+    // `cancel_present_notify` (e.g. uncommitted/failed present) restores immediate redraw and
+    // ignores stale `wl_callback.done` for the cancelled callback ID.
+    window.pre_present_notify();
+    let cb_cancel_ids = frame_request_ids(&drain_wire_msgs(&mut server), surface_id);
+    assert_eq!(cb_cancel_ids.len(), 1);
+    let cb_cancel_id = cb_cancel_ids[0];
+    let (cb_cancel_seq, cb_cancel_obj_id) = {
+        let st = event_loop.state.borrow();
+        let win = st.windows.get(&window_id).unwrap().lock().unwrap();
+        let (seq, cb) = win.pending_frame_callback.as_ref().expect("pending cb_cancel");
+        assert!(!win.can_redraw());
+        (*seq, cb.id())
+    };
+    window.request_redraw();
+    event_loop.poll_once(Some(Duration::ZERO)).expect("drain wake pipe before cancel");
+    assert!(!event_loop.state.borrow().has_pending_redraws());
+
+    window.cancel_present_notify();
+    assert!(event_loop.conn.object_info(cb_cancel_obj_id).is_err());
+    {
+        let st = event_loop.state.borrow();
+        let mut win = st.windows.get(&window_id).unwrap().lock().unwrap();
+        assert!(win.can_redraw());
+        assert_eq!(win.frame_callback_state, FrameCallbackState::None);
+        assert!(win.pending_frame_callback.is_none());
+        assert!(!win.frame_callback_received(cb_cancel_seq));
+    }
+    assert!(event_loop.state.borrow().has_pending_redraws());
+    assert_eq!(event_loop.state.borrow().take_ready_redraws(), vec![window_id]);
+    send_callback_done(&mut server, cb_cancel_id, 156);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll stale cancelled done");
+    window.cancel_present_notify();
 
     // Closing the window before `done` destroys the pending `WlCallback` and destroys `wl_surface`.
     window.pre_present_notify();

@@ -179,6 +179,13 @@ impl WindowBackend for WaylandWindow {
             .request_frame_callback(self.window_id);
     }
 
+    fn cancel_present_notify(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel_frame_callback();
+    }
+
     fn reset_dead_keys(&self) {
         crate::unix::xkb::reset_dead_keys();
     }

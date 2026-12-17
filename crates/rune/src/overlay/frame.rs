@@ -379,6 +379,16 @@ pub(super) fn present_submitted(
         };
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         gpu.queue.present(frame);
+        let uncommitted = live.surface.take_present_uncommitted();
+        #[allow(irrefutable_let_patterns)]
+        if let Backing::Window(w) = &live.backing {
+            if uncommitted {
+                w.cancel_present_notify();
+                w.request_redraw();
+            } else if gpu.is_lost() {
+                w.cancel_present_notify();
+            }
+        }
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Backing::Window(w) = &live.backing {
             crate::platform::x11::resize_sync::ack_after_present(w);
