@@ -22,6 +22,13 @@ use solve::{
     UntouchedScan, has_definite_size, is_independent_subtree_container, mark_plans_dirty_to_root,
 };
 
+/// Whether `RetainedRegion` runtime paths may execute in this process (`true` unconditionally
+/// under `hot` so a freshly reloaded `cdylib` can mount a region before the host latch flips).
+#[inline(always)]
+pub(in crate::runtime) fn retained_region_active() -> bool {
+    cfg!(feature = "hot") || crate::el::used::retained_region_used()
+}
+
 /// Maximum direct children of spine ancestors whose rects are checked individually after a splice.
 /// Beyond this threshold, isolated splicing requires explicit definite width and height on every
 /// dirty host container.
@@ -59,7 +66,21 @@ impl Measurement<'_> {
     /// first-seen ingress order, splices their flattened subtrees into the committed tree without
     /// calling root `view()`, and rolls back cleanly to [`SpliceOutcome::Fallback`] if layout
     /// bounds, focus/IME, window settings, parent presence, or subtree eligibility fail.
+    #[inline]
     pub(in crate::runtime) fn splice_retained(
+        self,
+        text: &mut TextSystem,
+        tx: &Tx,
+    ) -> SpliceOutcome {
+        if !retained_region_active() {
+            return SpliceOutcome::Fallback;
+        }
+        self.splice_retained_cold(text, tx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn splice_retained_cold(
         mut self,
         text: &mut TextSystem,
         tx: &Tx,
@@ -703,6 +724,8 @@ impl Measurement<'_> {
     }
 }
 
+#[cfg(test)]
+mod latch_tests;
 #[cfg(test)]
 mod scroll_splice_tests;
 #[cfg(test)]

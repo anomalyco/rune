@@ -3,8 +3,7 @@
 //! A `RetainedRegion` owns an explicit generation-fenced mount handle (`Send + Sync`, unique owner)
 //! and mounts an **owned repeatable builder** (`'static` closure/fn taking fresh read-only `&S` and
 //! `&mut Cx<S>` — never a render-stack borrow) onto a keyed container element via
-//! [`RetainedRegion::view`], [`RetainedRegion::view_from`], or
-//! [`El::retained`].
+//! [`RetainedRegion::view`], [`RetainedRegion::view_from`], or [`El::retained`].
 //!
 //! When an isolated invalidation marks only fixed-footprint `RetainedRegion`(s) dirty (and no root
 //! state, environment, layout-read, focus/IME, exit, or structural change is pending), the runtime
@@ -334,7 +333,7 @@ impl fmt::Debug for RetainedRegion {
 impl RetainedRegion {
     /// Creates a new unmounted [`RetainedRegion`] handle with a unique monotonic id.
     pub fn new() -> Self {
-        rune_core::render_used::mark_layer_isolation();
+        crate::el::used::mark_retained_region();
         Self { hub: Arc::new(RegionHub::new()) }
     }
 
@@ -448,6 +447,7 @@ impl RetainedRegion {
     }
 
     fn make_spec(&self, builder: RetainedBuilderFn) -> Rc<RetainedSpec> {
+        crate::el::used::mark_retained_region();
         crate::memo::note_retained_seen();
         Rc::new(RetainedSpec {
             id: self.hub.id,

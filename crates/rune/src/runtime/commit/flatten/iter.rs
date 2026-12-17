@@ -144,7 +144,8 @@ fn owned_children_pending(
     t: &FlattenTarget<'_, '_>,
     retained_siblings: Option<crate::memo::BuiltRc>,
 ) -> PendingChildren<'static> {
-    if memo.is_none()
+    if retained::retained_region_active()
+        && memo.is_none()
         && env.attach_taffy
         && env.sx.is_none()
         && let Some(built) = retained_siblings
@@ -385,7 +386,9 @@ fn advance_node<'e>(
             }
         }
         PendingChildren::RetainedSiblings(st) => {
-            if let Some(next) = advance_retained_siblings(st, exit, t) {
+            if retained::retained_region_active()
+                && let Some(next) = advance_retained_siblings(st, exit, t)
+            {
                 return Some(next);
             }
         }

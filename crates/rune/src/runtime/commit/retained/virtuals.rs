@@ -10,13 +10,7 @@ use crate::runtime::commit::path::node_path;
 use super::eligibility::{el_splice_blocker, path_eq_or_under};
 use super::*;
 
-/// Pre-splice snapshot of virtual-list and scroll state mutated by interior virtual windowing
-/// and `measure_virtuals`, so both in-pass fallbacks and `CommitState::discard_measured`
-/// restore exact pre-splice state before full `Rebuild` runs.
-///
-/// Dirty `VirtualList` entries start as `O(visible)` [`VirtualListUndo::Delta`] journals and
-/// only promote to a full clone lazily before an `O(total_rows)` destructive mutation.
-pub(in crate::runtime) struct VirtualSpliceCheckpoint {
+struct VirtualSpliceCheckpointInner {
     dirty_prefixes: Vec<String>,
     saved_virtuals: HashMap<String, VirtualListUndo>,
     saved_recent: Option<parked_virtuals::RecentVirtuals>,
@@ -28,84 +22,63 @@ pub(in crate::runtime) struct VirtualSpliceCheckpoint {
     saved_virtual_culled: HashSet<String>,
 }
 
-impl VirtualSpliceCheckpoint {
-    /// Captures all pre-splice virtual and scroll state for dirty `plans` in `O(visible)`.
-    pub(super) fn capture(m: &Measurement<'_>, plans: &[SplicePlan]) -> Self {
-        let dirty_prefixes: Vec<String> = plans.iter().map(|p| p.path.clone()).collect();
-        let is_dirty = |path: &str| {
-            dirty_prefixes
-                .iter()
-                .any(|prefix| path_eq_or_under(path, prefix))
-        };
+/// Pre-splice snapshot of virtual-list and scroll state mutated by interior virtual windowing
+/// and `measure_virtuals`, so both in-pass fallbacks and `CommitState::discard_measured`
+/// restore exact pre-splice state before full `Rebuild` runs.
+///
+/// Dirty `VirtualList` entries start as `O(visible)` [`VirtualListUndo::Delta`] journals and
+/// only promote to a full clone lazily before an `O(total_rows)` destructive mutation.
+pub(in crate::runtime) struct VirtualSpliceCheckpoint(Option<VirtualSpliceCheckpointInner>);
 
-        let mut saved_virtuals = HashMap::default();
-        for (path, v) in m.virtuals.iter() {
-            if is_dirty(path) {
-                saved_virtuals.insert(path.clone(), VirtualListUndo::capture(v));
-            }
+impl Drop for VirtualSpliceCheckpoint {
+    #[inline]
+    fn drop(&mut self) {
+        if !retained_region_active() {
+            debug_assert!(self.0.is_none());
+            std::mem::forget(self.0.take());
+            return;
         }
-        let saved_recent = m.recent_virtuals.snapshot_if_any_under(is_dirty);
-        let saved_items = m.virtual_items.snapshot_under(is_dirty);
-        let saved_virtual_inputs = m
-            .virtual_inputs
-            .iter()
-            .filter(|(p, _)| is_dirty(p))
-            .map(|(p, inp)| (p.clone(), inp.clone()))
-            .collect();
-
-        Self {
-            dirty_prefixes,
-            saved_virtuals,
-            saved_recent,
-            saved_items,
-            saved_scrolls: m.scrolls.clone(),
-            saved_touch_scroll: *m.touch_scroll,
-            saved_resize_proportions: m.resize_proportions.clone(),
-            saved_virtual_inputs,
-            saved_virtual_culled: m.virtual_culled.clone(),
+        if let Some(inner) = self.0.take() {
+            drop_checkpoint_cold(inner);
         }
     }
+}
 
-    /// Promotes `path`'s rollback entry from `Delta` to a full pre-splice clone immediately
-    /// before an `O(total_rows)` destructive mutation runs on `v`.
-    #[inline]
-    pub(in crate::runtime::commit) fn promote_full(&mut self, path: &str, v: &VirtualList) {
+#[cold]
+#[inline(never)]
+fn drop_checkpoint_cold(inner: VirtualSpliceCheckpointInner) {
+    drop(inner);
+}
+
+impl VirtualSpliceCheckpointInner {
+    #[cold]
+    #[inline(never)]
+    fn promote_full_cold(&mut self, path: &str, v: &VirtualList) {
         if let Some(undo) = self.saved_virtuals.get_mut(path) {
             undo.promote_full(v);
         }
     }
 
-    /// Records the pre-splice measured height & explicit extent of mounted row `row` while in
-    /// `Delta` mode (`O(1)` per visible row).
-    #[inline]
-    pub(in crate::runtime::commit) fn record_measured_row(
-        &mut self,
-        path: &str,
-        v: &VirtualList,
-        row: usize,
-    ) {
+    #[cold]
+    #[inline(never)]
+    fn record_measured_row_cold(&mut self, path: &str, v: &VirtualList, row: usize) {
         if let Some(undo) = self.saved_virtuals.get_mut(path) {
             undo.record_measured_row(v, row);
         }
     }
 
-    /// Records the pre-splice `row_no_anchor[index]` bit before mutating it while in `Delta` mode.
-    #[inline]
-    pub(in crate::runtime::commit) fn record_no_anchor(
-        &mut self,
-        path: &str,
-        v: &VirtualList,
-        index: usize,
-        next: bool,
-    ) {
+    #[cold]
+    #[inline(never)]
+    fn record_no_anchor_cold(&mut self, path: &str, v: &VirtualList, index: usize, next: bool) {
         if let Some(undo) = self.saved_virtuals.get_mut(path) {
             undo.record_no_anchor(v, index, next);
         }
     }
 
-    /// Restores pre-splice virtual and scroll state atomically across all dirty prefixes.
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime) fn rollback(
+    fn rollback_cold(
         self,
         virtuals: &mut HashMap<String, VirtualList>,
         recent_virtuals: &mut parked_virtuals::RecentVirtuals,
@@ -143,6 +116,127 @@ impl VirtualSpliceCheckpoint {
             virtual_inputs.insert(path, input);
         }
         *virtual_culled = self.saved_virtual_culled;
+    }
+}
+
+impl VirtualSpliceCheckpoint {
+    #[cfg(test)]
+    pub(super) fn empty() -> Self {
+        Self(None)
+    }
+
+    /// Captures all pre-splice virtual and scroll state for dirty `plans` in `O(visible)`.
+    pub(super) fn capture(m: &Measurement<'_>, plans: &[SplicePlan]) -> Self {
+        let dirty_prefixes: Vec<String> = plans.iter().map(|p| p.path.clone()).collect();
+        let is_dirty = |path: &str| {
+            dirty_prefixes
+                .iter()
+                .any(|prefix| path_eq_or_under(path, prefix))
+        };
+
+        let mut saved_virtuals = HashMap::default();
+        for (path, v) in m.virtuals.iter() {
+            if is_dirty(path) {
+                saved_virtuals.insert(path.clone(), VirtualListUndo::capture(v));
+            }
+        }
+        let saved_recent = m.recent_virtuals.snapshot_if_any_under(is_dirty);
+        let saved_items = m.virtual_items.snapshot_under(is_dirty);
+        let saved_virtual_inputs = m
+            .virtual_inputs
+            .iter()
+            .filter(|(p, _)| is_dirty(p))
+            .map(|(p, inp)| (p.clone(), inp.clone()))
+            .collect();
+
+        Self(Some(VirtualSpliceCheckpointInner {
+            dirty_prefixes,
+            saved_virtuals,
+            saved_recent,
+            saved_items,
+            saved_scrolls: m.scrolls.clone(),
+            saved_touch_scroll: *m.touch_scroll,
+            saved_resize_proportions: m.resize_proportions.clone(),
+            saved_virtual_inputs,
+            saved_virtual_culled: m.virtual_culled.clone(),
+        }))
+    }
+
+    /// Promotes `path`'s rollback entry from `Delta` to a full pre-splice clone immediately
+    /// before an `O(total_rows)` destructive mutation runs on `v`.
+    #[inline]
+    pub(in crate::runtime::commit) fn promote_full(&mut self, path: &str, v: &VirtualList) {
+        if !retained_region_active() {
+            return;
+        }
+        if let Some(inner) = self.0.as_mut() {
+            inner.promote_full_cold(path, v);
+        }
+    }
+
+    /// Records the pre-splice measured height & explicit extent of mounted row `row` while in
+    /// `Delta` mode (`O(1)` per visible row).
+    #[inline]
+    pub(in crate::runtime::commit) fn record_measured_row(
+        &mut self,
+        path: &str,
+        v: &VirtualList,
+        row: usize,
+    ) {
+        if !retained_region_active() {
+            return;
+        }
+        if let Some(inner) = self.0.as_mut() {
+            inner.record_measured_row_cold(path, v, row);
+        }
+    }
+
+    /// Records the pre-splice `row_no_anchor[index]` bit before mutating it while in `Delta` mode.
+    #[inline]
+    pub(in crate::runtime::commit) fn record_no_anchor(
+        &mut self,
+        path: &str,
+        v: &VirtualList,
+        index: usize,
+        next: bool,
+    ) {
+        if !retained_region_active() {
+            return;
+        }
+        if let Some(inner) = self.0.as_mut() {
+            inner.record_no_anchor_cold(path, v, index, next);
+        }
+    }
+
+    /// Restores pre-splice virtual and scroll state atomically across all dirty prefixes.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn rollback(
+        mut self,
+        virtuals: &mut HashMap<String, VirtualList>,
+        recent_virtuals: &mut parked_virtuals::RecentVirtuals,
+        virtual_items: &mut virtual_items::VirtualItemsState,
+        scrolls: &mut HashMap<NodeId, ScrollState>,
+        touch_scroll: &mut Option<scroll_touch::TouchScroll>,
+        resize_proportions: &mut measure::ResizeProportions,
+        virtual_inputs: &mut HashMap<String, Box<InputSpec>>,
+        virtual_culled: &mut HashSet<String>,
+    ) {
+        if !retained_region_active() {
+            return;
+        }
+        if let Some(inner) = self.0.take() {
+            inner.rollback_cold(
+                virtuals,
+                recent_virtuals,
+                virtual_items,
+                scrolls,
+                touch_scroll,
+                resize_proportions,
+                virtual_inputs,
+                virtual_culled,
+            );
+        }
     }
 
     /// Rolls back pre-splice virtual and scroll state directly on an active [`Measurement`].

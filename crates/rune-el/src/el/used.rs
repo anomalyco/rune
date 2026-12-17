@@ -58,6 +58,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Set by `Tx::capture_subtree`, `Tx::capture_subtree_erased`, `CpuPainter::capture_subtree`,
 /// `Renderer::capture_subtree_pixels`, and `Runtime::capture_subtree_pixels`.
 #[doc(hidden)] pub static USED_SUBTREE_CAPTURE: AtomicBool = AtomicBool::new(false);
+/// Set by `RetainedRegion::new` and `RetainedRegion::make_spec` (and synchronized on `hot`
+/// builds when expanding an element carrying `ElFlags::HAS_RETAINED`).
+static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
 
 /// Marks the text-editing subsystem used and preserves immediate `LAYER_EFFECTS_HOOK`
 /// registration (matching `register_edit_cold`).
@@ -200,6 +203,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
     USED_SUBTREE_CAPTURE.store(true, Ordering::Release);
 }
 
+/// Marks the `RetainedRegion` subsystem used and preserves immediate `LAYER_EFFECTS_HOOK`
+/// registration (matching `RetainedRegion::new`).
+#[inline(always)]
+#[doc(hidden)] pub fn mark_retained_region() {
+    USED_RETAINED_REGION.store(true, Ordering::Release);
+    rune_core::render_used::mark_layer_isolation();
+}
+
 /// Whether selection hooks are needed (directly or transitively through `text-edit`).
 #[inline(always)]
 #[doc(hidden)] pub fn selection_used() -> bool {
@@ -271,4 +282,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[inline(always)]
 #[doc(hidden)] pub fn subtree_capture_used() -> bool {
     USED_SUBTREE_CAPTURE.load(Ordering::Acquire)
+}
+
+/// Whether any `RetainedRegion` has been constructed or mounted in this process.
+#[inline(always)]
+#[doc(hidden)] pub fn retained_region_used() -> bool {
+    USED_RETAINED_REGION.load(Ordering::Acquire)
 }

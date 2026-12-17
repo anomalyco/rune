@@ -508,7 +508,8 @@ fn enter_node<E: FlattenEl>(
             el.style_mut(&mut s).set_height(h);
         }
     }
-    let retained_siblings_built = (parent_sx.is_none()
+    let retained_siblings_built = (retained::retained_region_active()
+        && parent_sx.is_none()
         && child_sx.is_none()
         && on_path.is_none()
         && t.memo_ctx.retained.is_some())

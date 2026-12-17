@@ -15,7 +15,26 @@ impl Measurement<'_> {
     /// When `before_window` is `true`, eager [`.virtualize()`](crate::El::virtualize) containers
     /// defer expanding their children until after `window_tree` culls offscreen rows so offscreen
     /// retained regions are never expanded or staged.
+    #[inline]
     pub(in crate::runtime::commit) fn expand_retained(
+        &mut self,
+        root: &mut El,
+        cx_out: &mut cx::CxCore,
+        before_window: bool,
+    ) {
+        if !retained_region_active() {
+            return;
+        }
+        #[cfg(feature = "hot")]
+        if root.flags.has(ElFlags::HAS_RETAINED) {
+            crate::el::used::mark_retained_region();
+        }
+        self.expand_retained_cold(root, cx_out, before_window);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expand_retained_cold(
         &mut self,
         root: &mut El,
         cx_out: &mut cx::CxCore,
@@ -35,13 +54,34 @@ impl Measurement<'_> {
     /// those finalize).
     #[inline]
     pub(in crate::runtime::commit) fn may_have_retained_in(el: &El) -> bool {
-        el.flags.has(ElFlags::HAS_RETAINED)
+        retained_region_active() && el.flags.has(ElFlags::HAS_RETAINED)
     }
 
     /// Expands any [`El::retained`](crate::El::retained) containers under `el` using `parent` and
     /// `index` as its resolved tree path prefix (used inside `finalize_portal_content` because
     /// portal content lives outside `el.children` during the initial root expansion pass).
+    #[inline]
     pub(in crate::runtime::commit) fn expand_retained_subtree(
+        &mut self,
+        el: &mut El,
+        parent: &str,
+        index: usize,
+        cx_out: &mut cx::CxCore,
+        before_window: bool,
+    ) {
+        if !retained_region_active() {
+            return;
+        }
+        #[cfg(feature = "hot")]
+        if el.flags.has(ElFlags::HAS_RETAINED) {
+            crate::el::used::mark_retained_region();
+        }
+        self.expand_retained_subtree_cold(el, parent, index, cx_out, before_window);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expand_retained_subtree_cold(
         &mut self,
         el: &mut El,
         parent: &str,
