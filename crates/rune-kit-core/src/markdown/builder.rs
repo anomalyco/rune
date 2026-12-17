@@ -181,8 +181,9 @@ impl Markdown {
         /// earlier closed lines never reflow on append, upgrading to total-fit once closed.
         [set] justify(on: bool) => justify;
         /// The source is still arriving. A table sizes its columns to the first body row as it
-        /// arrives and to later rows at their newline. A diagram brings in each node and edge as
-        /// its line arrives. The tail draws as what it's about to become: an emphasis, strike or
+        /// arrives. Later rows usually count at their newline; wide words and a long final
+        /// paragraph can use spare width sooner. A diagram brings in each node and edge as its line arrives.
+        /// The tail draws as what it's about to become: an emphasis, strike or
         /// code span still open draws styled (never its markers), markers at the very end wait for
         /// the next character, and a trailing `| …` line waits until it's a table or isn't. Off,
         /// the text is whole. Pair with [`Self::streaming_motion`]`(false)` to keep this structural

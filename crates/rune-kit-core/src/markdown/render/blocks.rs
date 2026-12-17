@@ -322,13 +322,7 @@ impl Renderer<'_> {
                 let avail = eff_w.map(|w| (w - self.flow.get().inset).max(0.0));
                 self.mermaid(src, self.source_at(n).filter(|s| s.len == src.len()), code_map, n, avail)
             }
-            Block::Table(t) => {
-                let (head_maps, row_maps) = match map {
-                    BlockMap::Table(tm) => (tm.head.as_slice(), tm.rows.as_slice()),
-                    _ => (&[][..], &[][..]),
-                };
-                bidi::directed(self.table(t, pre, head_maps, row_maps, top_level), bidi::table_dir(t))
-            }
+            Block::Table(t) => bidi::directed(self.table(t, pre, map, top_level), bidi::table_dir(t)),
             Block::Image { src, alt, title } => self.image(src, alt, title),
             Block::Rule if s.rule.a <= 0.0 => el().w_full().h(0.0),
             Block::Rule => el().w_full().h(0.5).fill(s.rule),

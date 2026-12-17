@@ -103,7 +103,7 @@ fn append(rt: &mut Card, chunk: &str) {
 
 // A rounded card can put the cell clip on a layer. Use the visible part
 // of each mask so an overflowing word isn't counted in the next cell.
-fn masks(rt: &Card, cell: &ElementInfo) -> impl Iterator<Item = ([f32; 4], [f32; 4])> {
+fn masks<S: 'static>(rt: &Runtime<S>, cell: &ElementInfo) -> impl Iterator<Item = ([f32; 4], [f32; 4])> {
     use rune::render::{KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
     let [x, y, w, h] = cell.rect;
     let mut layers = Vec::<[f32; 4]>::new();
@@ -133,7 +133,7 @@ fn masks(rt: &Card, cell: &ElementInfo) -> impl Iterator<Item = ([f32; 4], [f32;
 }
 
 // The fixtures use one mask per digit or letter.
-fn ink(rt: &Card, cell: &ElementInfo, tick: usize) -> Vec<[f32; 4]> {
+fn ink<S: 'static>(rt: &Runtime<S>, cell: &ElementInfo, tick: usize) -> Vec<[f32; 4]> {
     masks(rt, cell).map(|(rect, clip)| {
         let [x, y, w, h] = rect;
         let [l, t, r, b] = clip;
@@ -205,6 +205,382 @@ fn the_stationary_plate_joins_the_viewport_even_when_the_body_scrolls() {
             "plate left viewport at {tick}: {plate:?} vs {viewport:?}");
     }
     assert!(by_key(&rt, "tbc").rect[2] > by_key(&rt, "tb").rect[2] + 100.0);
+}
+
+#[test]
+fn a_later_paragraph_uses_the_empty_space_before_the_newline() {
+    let kit = Kit::neutral(true);
+    let mut rt = new_rt(StreamDoc {
+        src: "| Day | Stop | Why |\n|---|---|---|\n| Fri | Park | Sun |\n| Sat | **North market** near the train station |".into(),
+        style: MarkdownStyle::from_kit(&kit).table_card(&kit).table_full_width(false).text_width(680.0),
+        width: 680.0,
+        streaming: true,
+        streaming_motion: true,
+        scroll_wide: true,
+    }, 2.0);
+    rt.set_paint_keep_strict(true);
+    rt.set_outline_gliding(false);
+    let mut run = rune::motion_gate::Run::new(rt, 120.0);
+    run.idle(0.3);
+    run.step();
+    let fixed = ["/r0/c0", "/r0/c1"].map(|path| by_suffix(&run.rt, path).rect);
+    let cell = |rt: &Runtime<StreamDoc>| by_suffix(rt, "/r1/c2");
+    let narrow = cell(&run.rt).rect[2];
+    let mut prev = narrow;
+    let mut target = 0.0;
+    for tick in 0..252 {
+        if tick < 90 && tick % 10 == 0 {
+            push_chunk(&mut run.rt, " Pick up fruit and bread for the train.");
+        }
+        if tick == 90 {
+            push_chunk(&mut run.rt, " |\n| Sun | Pier | Boat |\n");
+        }
+        if tick == 120 {
+            run.rt.update(|d, tx| {
+                tx.instant();
+                d.streaming = false;
+            });
+        }
+        run.step();
+        let why = cell(&run.rt);
+        let visible = ink(&run.rt, &why, tick).len();
+        assert_eq!(run.rt.paint_keep_mismatches(), 0);
+        assert!(why.rect[2] >= prev - 0.05, "width reversed at {tick}: {prev} -> {:?}", why.rect);
+        prev = why.rect[2];
+        if tick < 90 {
+            assert_eq!(["/r0/c0", "/r0/c1"].map(|path| by_suffix(&run.rt, path).rect), fixed);
+            target = why.target[2];
+        } else {
+            assert!((why.target[2] - target).abs() < 0.1, "newline changed the final width");
+        }
+        if tick == 89 {
+            assert!(prev > narrow * 3.0 && why.rect[3] < 250.0, "still wrapped to the header: {:?}", why.rect);
+            assert!(visible > 180);
+        }
+    }
+    let findings = rune::motion_gate::check(&run.rec);
+    assert!(findings.is_empty(), "{findings:#?}");
+    assert!(!run.rt.animating);
+}
+
+#[test]
+fn only_start_aligned_paragraphs_take_spare_width() {
+    let prose = " The last train follows the river through town and turns at the old station.";
+    for (mark, text, widen) in [
+        ("---:", prose, false),
+        (":---:", prose, false),
+        ("---", " Next stop", false),
+        ("---", " `one_very_long_identifier_without_spaces`", false),
+        ("---", " 北口から川沿いの道をまっすぐ進んでください。橋を渡ったところに駅があります。", true),
+        ("---", " התחנה נמצאת ליד הנהר במרחק הליכה קצרה מהשוק הישן.", true),
+    ] {
+        let mut rt = card(&format!("| Day | Why |\n|---|{mark}|\n| Fri | Sun |\n| Sat |"));
+        let cell = |rt: &Card| by_suffix(rt, "/r1/c1").target[2];
+        let prior = cell(&rt);
+        append(&mut rt, text);
+        rt.frame(1.0 / 120.0);
+        if widen {
+            assert!(cell(&rt) > prior * 2.0, "{text} stayed narrow");
+        } else {
+            assert_eq!(cell(&rt), prior, "{mark} moved for {text}");
+        }
+    }
+}
+
+#[test]
+fn open_rtl_tables_keep_the_leading_column_in_place() {
+    for src in [
+        "| יום | שם |\n|---|---|\n| א | ב |\n| ג |",
+        "| 1 | 2 |\n|---|---|\n| 3 | 4 |\n| 5 |",
+    ] {
+        let mut rt = card(src);
+        let column = |rt: &Card| by_suffix(rt, "/r0/c0").target;
+        let width = |rt: &Card| by_suffix(rt, "/r0/c1").target[2];
+        let initial = width(&rt);
+        // A numeric header takes its direction from the first strong letter.
+        append(&mut rt, " התחנה");
+        rt.frame(1.0 / 120.0);
+        let start = column(&rt);
+        append(&mut rt, " נמצאת ליד הנהר במרחק הליכה קצרה מהשוק הישן.");
+        rt.frame(1.0 / 120.0);
+        // Mirroring a numeric table subtracts the column from the far edge.
+        assert!((width(&rt) - initial).abs() < 0.001);
+        assert_eq!(column(&rt), start);
+    }
+}
+
+#[test]
+fn a_left_to_right_table_in_a_right_to_left_document_stays_put() {
+    let table = "| Day | Why |\n|---|---|\n| Fri | Sun |\n| Sat |";
+    let paragraph = " The last train follows the river through town and turns at the old station.";
+    for src in [
+        format!("שלום\n\n{table}"),
+        format!("> שלום\n>\n> {}", table.replace('\n', "\n> ")),
+    ] {
+        let mut rt = card(&src);
+        let column = |rt: &Card| by_suffix(rt, "/r0/c0").target;
+        let start = column(&rt);
+        assert!(start[0] > 400.0, "expected right anchoring");
+        append(&mut rt, paragraph);
+        rt.frame(1.0 / 120.0);
+        assert_eq!(column(&rt), start);
+    }
+}
+
+#[test]
+fn a_long_word_in_a_middle_column_gets_room_before_the_last_paragraph() {
+    let mut rt = card("| Day | Stop | Why |\n|---|---|---|\n| Fri | Park | Sun |\n| Sat |");
+    let first = by_suffix(&rt, "/r0/c0").rect;
+    let stop = |rt: &Card| by_suffix(rt, "/r1/c1");
+    let initial = stop(&rt).rect[2];
+    append(&mut rt, " **North Market** by the train station |");
+    for _ in 0..80 { rt.frame(1.0 / 120.0); }
+    let wide = stop(&rt).rect[2];
+    assert!(wide > initial + 5.0);
+    for tick in 0..90 {
+        if tick % 10 == 0 { append(&mut rt, " The farmers arrive just after sunrise."); }
+        rt.frame(1.0 / 120.0);
+        assert_eq!(by_suffix(&rt, "/r0/c0").rect, first);
+        let cell = stop(&rt);
+        assert_eq!(cell.rect[2], wide);
+        assert_eq!(ink(&rt, &cell, tick).len(), 28);
+    }
+}
+
+#[test]
+fn mixing_code_and_punctuation_keeps_the_open_cell_wide() {
+    for (first, next) in [
+        (" `long_identifier` re", "-renders"),
+        (" Strawberry-picking", " `v`"),
+        (" a Strawberry `x", "`"),
+        (" a `Strawberry", "`"),
+        (" \\(abcdefghijklm", "\\)"),
+        (" 1 (abcdefghijklm", ")"),
+    ] {
+        let mut rt = card("| Day | Stop | Why |\n|---|---|---|\n| Fri | Park | Sun |\n| Sat |");
+        let width = |rt: &Card| by_suffix(rt, "/r1/c1").target[2];
+        let initial = width(&rt);
+        append(&mut rt, first);
+        rt.frame(1.0 / 120.0);
+        let before = width(&rt);
+        append(&mut rt, next);
+        rt.frame(1.0 / 120.0);
+        let after = width(&rt);
+        assert!(before > initial + 5.0 && after >= before - 0.05, "{first}{next}: {initial} -> {before} -> {after}");
+    }
+}
+
+#[test]
+fn an_unsettled_direction_or_equation_does_not_drive_the_column() {
+    let neutral = "| 1 | 2 |\n|---|---|\n| 3 | 4 |\n| 5 |";
+    let named = "| Day | Why |\n|---|---|\n| Fri | Sun |\n| Sat |";
+    for (start, word, end) in [
+        (neutral, " Strawberry", "-picking"),
+        (named, " $abcdefghijklm", "$"),
+    ] {
+        let mut rt = card(start);
+        let width = |rt: &Card| by_suffix(rt, "/r1/c1").target[2];
+        let initial = width(&rt);
+        for chunk in [word, end] {
+            append(&mut rt, chunk);
+            rt.frame(1.0 / 120.0);
+            assert!((width(&rt) - initial).abs() < 0.05, "{word}{end}: {initial} -> {}", width(&rt));
+        }
+    }
+}
+
+#[test]
+fn a_delimiter_that_may_still_close_does_not_drive_the_column() {
+    for (begin, end) in [
+        (" 1 \\(abcdefghijklm", "\\)"),
+        (" `a` \\(abcdefghijklm", "\\)"),
+        (" [1](#\\() `x` \\(abcdefghijklm", "\\)"),
+        (" **2** \\(abcdefghijklm", "\\)"),
+        (" *\\(abcdefghijklm", "\\)"),
+        (" **\\(abcdefghijklm", "\\)"),
+        (" ~~\\(abcdefghijklm", "\\)"),
+        (" [\\(abcdefghijklm", "\\)"),
+        (" ![](u)\\(abcdefghijklm", "\\)"),
+        (" <a>\\(abcdefghijklm", "\\)"),
+        (" [[`abcdefghijklm", "`"),
+    ] {
+        let mut rt = card("| Day | Stop | Why |\n|---|---|---|\n| Fri | Park | Sun |\n| Sat |");
+        let width = |rt: &Card| by_suffix(rt, "/r1/c1").target[2];
+        let initial = width(&rt);
+        for chunk in [begin, end] {
+            append(&mut rt, chunk);
+            rt.frame(1.0 / 120.0);
+            assert_eq!(width(&rt), initial, "{begin}{end}");
+        }
+        append(&mut rt, " Strawberry-picking");
+        rt.frame(1.0 / 120.0);
+        assert!(width(&rt) > initial + 5.0);
+    }
+}
+
+#[test]
+fn replacing_link_text_keeps_an_open_expression_out_of_the_width() {
+    let k = Kit::neutral(true);
+    let style = MarkdownStyle::from_kit(&k).table_card(&k).table_full_width(false).text_width(680.0);
+    for (prior, prefix) in [("#1", "1 "), ("Park", "#1 "), ("Park", "#1"), ("Park", "#1 1 ")] {
+        let width = |end: &str| {
+            let src = format!("| Day | Stop | Why |\n|---|---|---|\n| Fri | {prior} | Sun |\n| Sat | {prefix}{end}");
+            let plan = Markdown::new(src.as_str())
+                .streaming(true)
+                .scroll_wide(true)
+                .text_links(7u64, |run| run.match_indices("#1")
+                    .map(|(at, _)| TextLink::new(at..at + 2, "ticket:1").text("999"))
+                    .collect())
+                .table_plan(0, &style)
+                .unwrap();
+            plan.column_widths()[1]
+        };
+        let rest = width("");
+        let open = width("\\(abcdefghijklm");
+        let closed = width("\\(abcdefghijklm\\)");
+        assert_eq!((open, closed), (rest, rest), "{prior} / {prefix}");
+        assert!(width("(abcdefghijklm)") > rest + 5.0);
+    }
+}
+
+#[test]
+fn closing_a_cell_releases_literal_delimiters_before_the_row_finishes() {
+    for literal in ["1 \\(abcdefghijklm", "$2.50 per passenger", "`strawberries for sale"] {
+        let mut rt = card("| Day | Stop | Why |\n|---|---|---|\n| Fri | Park | Sun |\n| Sat |");
+        let width = |rt: &Card| by_suffix(rt, "/r1/c1").target[2];
+        let initial = width(&rt);
+        append(&mut rt, &format!(" {literal} "));
+        rt.frame(1.0 / 120.0);
+        assert_eq!(width(&rt), initial, "pending {literal}");
+        append(&mut rt, "|");
+        rt.frame(1.0 / 120.0);
+        let closed = width(&rt);
+        assert!(closed > initial + 5.0, "closed {literal}");
+        append(&mut rt, " Rain");
+        rt.frame(1.0 / 120.0);
+        assert_eq!(width(&rt), closed, "{literal}");
+    }
+}
+
+#[test]
+fn windowed_cell_closing_pipe_releases_a_literal_price() {
+    let k = Kit::neutral(true);
+    let style = MarkdownStyle::from_kit(&k).table_card(&k).table_full_width(false).text_width(680.0);
+    let src = "a\n\n".repeat(32) + "|A|B|\n|---|---|\n|F|P|\n|S|$2.50/ticket";
+    let mut rt = Runtime::new(
+        (src, style),
+        |(src, style): &(String, MarkdownStyle), _| {
+            col().w(680.0).h_full().scroll(rune::ScrollSpec { stick_bottom: true }).child(
+                Markdown::new(src.as_str()).key("doc")
+                    .streaming(true).windowed(true).scroll_wide(true).render(style),
+            )
+        },
+        (720.0, 1600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let width = |rt: &Card| by_suffix(rt, "/r1/c1").target[2];
+    let initial = width(&rt);
+    append(&mut rt, "|");
+    rt.frame(1.0 / 120.0);
+    let closed = width(&rt);
+    assert!(closed > initial + 5.0, "price: {initial} -> {closed}");
+    append(&mut rt, "\n");
+    rt.frame(1.0 / 120.0);
+    assert_eq!(width(&rt), closed);
+}
+
+#[test]
+fn replacing_the_dollar_sign_does_not_turn_pending_math_into_prose() {
+    let k = Kit::neutral(true);
+    let style = MarkdownStyle::from_kit(&k).table_card(&k).table_full_width(false).text_width(680.0);
+    let width = |end: &str| {
+        let src = format!("| Day | Stop | Why |\n|---|---|---|\n| Fri | Park | Sun |\n| Sat | {end}");
+        Markdown::new(src.as_str())
+            .streaming(true)
+            .scroll_wide(true)
+            .text_links(9u64, |run| run.match_indices("$1")
+                .map(|(at, _)| TextLink::new(at..at + 2, "price:1").text("USD1"))
+                .collect())
+            .table_plan(0, &style).unwrap().column_widths()[1]
+    };
+    let rest = width("");
+    let open = width("$1abcdefghijklm");
+    let closed = width("$1abcdefghijklm$");
+    assert_eq!((open, closed), (rest, rest));
+    assert!(width("$1abcdefghijklm|") > rest + 5.0);
+}
+
+#[test]
+fn replacing_the_only_word_before_an_expression_with_a_number_keeps_the_column_narrow() {
+    let k = Kit::neutral(true);
+    let style = MarkdownStyle::from_kit(&k).table_card(&k).table_full_width(false).text_width(680.0);
+    let width = |end: &str| {
+        let src = format!("| Day | Stop | Why |\n|---|---|---|\n| Fri | Park | Sun |\n| Sat | PR {end}");
+        Markdown::new(src.as_str())
+            .streaming(true)
+            .scroll_wide(true)
+            .text_links(21u64, |run| run.match_indices("PR")
+                .map(|(at, _)| TextLink::new(at..at + 2, "ticket:1").text("1"))
+                .collect())
+            .table_plan(0, &style).unwrap().column_widths()[1]
+    };
+    for (start, end) in [("$abcdefghijklm", "$"), ("\\(abcdefghijklm", "\\)")] {
+        let initial = width("");
+        assert_eq!(width(start), initial, "{start}");
+        assert_eq!(width(&format!("{start}{end}")), initial);
+        assert!(width(&format!("{start}|")) > initial + 5.0);
+    }
+}
+
+#[test]
+fn parentheses_after_markup_are_still_prose() {
+    for begin in [" (abcdefghijklm", " 1 (abcdefghijklm", " 1 *(abcdefghijklm)*", " **1**(abcdefghijklm)", " \\(abcdefghijklm"] {
+        let mut rt = card("| Day | Stop | Why |\n|---|---|---|\n| Fri | Park | Sun |\n| Sat |");
+        let initial = by_suffix(&rt, "/r1/c1").target[2];
+        append(&mut rt, begin);
+        rt.frame(1.0 / 120.0);
+        assert!(by_suffix(&rt, "/r1/c1").target[2] > initial + 5.0, "{begin}");
+    }
+}
+
+#[test]
+fn punctuation_in_a_wide_first_word_does_not_give_back_width() {
+    let mut rt = card("| Day | Why |\n|---|---|\n| Fri | Sun |\n| Sat |");
+    let mut previous = 0.0;
+    for chunk in [" Strawberry", "-", "picking", " at the farm"] {
+        append(&mut rt, chunk);
+        rt.frame(1.0 / 120.0);
+        let current = by_suffix(&rt, "/r1/c1").target[2];
+        assert!(current >= previous - 0.05, "{chunk}: {previous} -> {current}");
+        previous = current;
+    }
+    assert!(previous > 120.0);
+}
+
+#[test]
+fn a_first_word_keeps_its_ink_as_the_last_column_opens() {
+    let k = Kit::neutral(true);
+    let mut rt = new_rt(StreamDoc {
+        src: "| Day | Why |\n|---|---|\n| Fri | Sun |\n| Sat | ".into(),
+        style: MarkdownStyle::from_kit(&k).table_card(&k).table_full_width(false).text_width(608.0),
+        width: 608.0,
+        streaming: true,
+        streaming_motion: true,
+        scroll_wide: true,
+    }, 2.0);
+    rt.set_outline_gliding(false);
+    let text = "Market stalls on the tree-lined road offer red apples, home-baked bread and fresh fruit.";
+    let mut previous = 0;
+    for (tick, bytes) in text.as_bytes().chunks(5).enumerate() {
+        push_chunk(&mut rt, std::str::from_utf8(bytes).unwrap());
+        rt.frame(1.0 / 120.0);
+        let cell = by_suffix(&rt, "/r1/c1");
+        let count = ink(&rt, &cell, tick).len();
+        assert!(count >= previous, "lost earlier words at {tick}: {previous} -> {count}");
+        previous = count;
+    }
+    assert!(previous > 25);
 }
 
 #[test]

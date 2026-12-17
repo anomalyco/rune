@@ -924,7 +924,9 @@ fn finishing_a_wide_cell_rewraps_at_the_moving_boundary() {
 
 fn check_wrapped_cell(scroll_wide: bool) {
     let mut rt = new_rt(StreamDoc {
-        src: "| Key | Value |\n|---|---|\n| a | short |\n| b | one two three four five six seven eight nine ten".into(),
+        // Keep the value in a middle column. The last column can now take
+        // spare space before the newline without moving its neighbours.
+        src: "| Key | Value | ID |\n|---|---|---|\n| a | short | 1 |\n| b | one two three four five six seven eight nine ten".into(),
         style: MarkdownStyle::neutral(true).text_width(580.0).table_full_width(false),
         width: 580.0,
         streaming: true,
@@ -947,7 +949,7 @@ fn check_wrapped_cell(scroll_wide: bool) {
     };
     let old = cell(&rt).rect;
     assert!(rows(&rt) >= 3, "fixture must wrap: {old:?}");
-    push_chunk(&mut rt, " |\n");
+    push_chunk(&mut rt, " | 2 |\n");
     rt.frame(1.0 / 120.0);
     let first = cell(&rt);
     assert!(first.target[2] > old[2] + 100.0 && first.target[3] < old[3] - 20.0);

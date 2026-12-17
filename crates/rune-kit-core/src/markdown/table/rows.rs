@@ -8,9 +8,18 @@ pub(super) struct Rows<'a> {
     pub(super) pre: Option<&'a memo::PreTable>,
     pub(super) head_maps: &'a [SpanMap],
     pub(super) row_maps: &'a [Vec<SpanMap>],
+    pub(super) pending: Option<(usize, u32)>,
 }
 
-impl Rows<'_> {
+impl<'a> Rows<'a> {
+    pub(super) fn new(t: &'a Table, pre_block: Option<&'a memo::PreBlock>, map: Option<&'a BlockMap>) -> Self {
+        let (head_maps, row_maps, pending) = match map {
+            Some(BlockMap::Table(m)) => (m.head.as_slice(), m.rows.as_slice(), m.pending),
+            _ => (&[][..], &[][..], None),
+        };
+        Self { t, pre_block, pre: pre_block.and_then(memo::PreBlock::table), head_maps, row_maps, pending }
+    }
+
     pub(super) fn head(self, renderer: &Renderer<'_>, geom: &Geometry) -> El {
         let Self { t, pre, head_maps, .. } = self;
         let s = renderer.s;

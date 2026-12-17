@@ -434,6 +434,7 @@ impl Markdown {
             tail_para_closed,
             ..self.renderer(style, sources, tasks)
         };
+        r.flow.set(render::Flow { root_rtl: root_dir == Some(rune::Direction::Rtl), ..r.flow.get() });
         let windowed_blocks = self.windowed && blocks.len() > render::WINDOW_BLOCKS_MIN;
         let chunked =
             !windowed_blocks && self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();

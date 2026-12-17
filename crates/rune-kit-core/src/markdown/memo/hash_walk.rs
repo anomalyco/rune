@@ -20,8 +20,8 @@ fn hash_span(sp: &Span, h: &mut impl Hasher) {
 }
 
 fn hash_flow(f: Flow, h: &mut impl Hasher) {
-    let Flow { lists, ink, inset, cols, lead, quoted } = f;
-    (lists, ink, inset.to_bits(), cols, quoted).hash(h);
+    let Flow { root_rtl, lists, ink, inset, cols, lead, quoted } = f;
+    (root_rtl, lists, ink, inset.to_bits(), cols, quoted).hash(h);
     match lead {
         None => 0u8.hash(h),
         Some((cols, lead, before)) => {

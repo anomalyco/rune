@@ -103,6 +103,8 @@ impl std::ops::Deref for Renderer<'_> {
 /// What the blocks being drawn sit in.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Flow {
+    /// The document's start edge is on the right, even for a left-to-right block.
+    pub(super) root_rtl: bool,
     /// Lists around them (0 at the top level).
     pub(super) lists: u32,
     /// A block quote's text colour, when they're in one.
