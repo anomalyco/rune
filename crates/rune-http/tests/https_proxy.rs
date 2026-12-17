@@ -269,12 +269,58 @@ fn proxy_authorization_isolation_connect_forwarding_and_limits() {
     )
     .send(
         &Request::get(format!("http://127.0.0.1:{direct_port}/direct"))
+            .header("Host", format!("127.0.0.1:{direct_port}"))
+            .header("Connection", "close")
             .header("Proxy-Authorization", "Basic c2VjcmV0"),
     )
     .expect("direct request with stripped Proxy-Authorization");
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.read_to_end_limited(16).expect("body"), b"ok");
     direct_srv.join().expect("join");
+
+    // The same 3 explicit headers fail when max_headers=1, when no Proxy-Authorization is present,
+    // or when forwarded over a plain-HTTP proxy that retains Proxy-Authorization.
+    let err = Client::with_config(ClientConfig::new().proxy(ProxyConfig::None).max_headers(1))
+        .send(
+            &Request::get(format!("http://127.0.0.1:{decoy_port}/direct"))
+                .header("Host", format!("127.0.0.1:{decoy_port}"))
+                .header("Connection", "close")
+                .header("Proxy-Authorization", "Basic c2VjcmV0"),
+        )
+        .expect_err("Host + Connection with stripped Proxy-Authorization must exceed max_headers=1");
+    assert!(
+        matches!(err, Error::TooManyHeaders { max: 1, .. }),
+        "got: {err:?}"
+    );
+    let err = Client::with_config(ClientConfig::new().proxy(ProxyConfig::None).max_headers(2))
+        .send(
+            &Request::get(format!("http://127.0.0.1:{decoy_port}/direct"))
+                .header("Host", format!("127.0.0.1:{decoy_port}"))
+                .header("Connection", "close")
+                .header("X-Extra", "1"),
+        )
+        .expect_err("3 non-stripped headers must exceed max_headers=2");
+    assert!(
+        matches!(err, Error::TooManyHeaders { count: 3, max: 2 }),
+        "got: {err:?}"
+    );
+    let err = Client::with_config(
+        ClientConfig::new()
+            .proxy(ProxyConfig::url(format!("http://127.0.0.1:{decoy_port}")))
+            .max_headers(2),
+    )
+    .send(
+        &Request::get("http://origin.example/item")
+            .header("Host", "origin.example")
+            .header("Connection", "close")
+            .header("Proxy-Authorization", "Basic c2VjcmV0"),
+    )
+    .expect_err("plain-HTTP proxy retains Proxy-Authorization and must exceed max_headers=2");
+    assert!(
+        matches!(err, Error::TooManyHeaders { count: 3, max: 2 }),
+        "got: {err:?}"
+    );
+    assert_eq!(decoy.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 
     // NO_PROXY bypass also strips caller Proxy-Authorization from the direct origin request.
     let (bypass_port, bypass_srv) = spawn_once(|mut sock| {

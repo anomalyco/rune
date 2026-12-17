@@ -266,7 +266,9 @@ pub(crate) fn validate_request_headers<'a>(
     user_agent: Option<&str>,
     max_headers: usize,
 ) -> Result<HeaderFlags<'a>> {
-    if headers.len() > max_headers {
+    // Allow one extra input header for a single `Proxy-Authorization` stripped when no
+    // plain-HTTP proxy is used; exact limits are enforced below and in `build_request_head`.
+    if headers.len() > max_headers.saturating_add(1) {
         return Err(Error::TooManyHeaders {
             count: headers.len(),
             max: max_headers,
@@ -305,6 +307,12 @@ pub(crate) fn validate_request_headers<'a>(
             }
             flags.proxy_auth = Some(value.as_str());
         }
+    }
+    if flags.proxy_auth.is_none() && headers.len() > max_headers {
+        return Err(Error::TooManyHeaders {
+            count: headers.len(),
+            max: max_headers,
+        });
     }
     if !flags.has_user_agent
         && let Some(ua) = user_agent
