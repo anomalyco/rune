@@ -377,7 +377,7 @@ impl Window {
     #[inline]
     pub fn request_redraw(&self) { self.inner.request_redraw(); }
     #[inline]
-    pub fn pre_present_notify(&self) {}
+    pub fn pre_present_notify(&self) { self.inner.pre_present_notify(); }
     #[inline]
     pub fn reset_dead_keys(&self) { self.inner.reset_dead_keys(); }
     #[inline]

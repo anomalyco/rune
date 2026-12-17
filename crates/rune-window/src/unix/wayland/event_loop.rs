@@ -36,7 +36,7 @@ use super::seat::keyboard::fire_repeat_timer;
 use super::seat::serial::{register_live_display, unregister_live_display};
 use super::state::{WaylandState, WindowObjectData, should_mark_dispatched};
 use super::window::configure::{PendingConfigure, accept_requested_inner_size};
-use super::window::{WaylandWindow, WaylandWindowState};
+use super::window::{FrameCallbackState, WaylandWindow, WaylandWindowState};
 use super::{logical_to_physical_rounded, make_window_id};
 
 struct ProxyShared<T> {
@@ -192,6 +192,9 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             theme: attrs.preferred_theme,
             content_corner_radius: 0.0,
             initial_configure_done: false,
+            frame_callback_state: FrameCallbackState::None,
+            next_frame_callback_id: 0,
+            pending_frame_callback: None,
             pending_configure: PendingConfigure::default(),
             last_configure: None,
             configured_resize_size: (None, None),
@@ -309,9 +312,9 @@ impl ActiveLoopBackend for WaylandActiveLoop {
 
 /// Direct native Wayland [`PlatformEventLoop`] backed by `libc::poll` and [`WakePipe`].
 pub struct WaylandEventLoop<T: Send + 'static = ()> {
-    conn: Connection,
+    pub(super) conn: Connection,
     event_queue: EventQueue<WaylandState>,
-    state: Rc<RefCell<WaylandState>>,
+    pub(super) state: Rc<RefCell<WaylandState>>,
     wake_pipe: Arc<WakePipe>,
     proxy_shared: Arc<ProxyShared<T>>,
     control_flow: Rc<Cell<ControlFlow>>,
@@ -324,6 +327,10 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
     pub fn new() -> Result<Self, EventLoopError> {
         let conn = Connection::connect_to_env()
             .map_err(|e| EventLoopError::Os(OsError::new(format!("Wayland connect failed: {e}"))))?;
+        Self::from_connection(conn)
+    }
+
+    pub(super) fn from_connection(conn: Connection) -> Result<Self, EventLoopError> {
         let mut event_queue = conn.new_event_queue::<WaylandState>();
         let qh = event_queue.handle();
         let display = conn.display();
@@ -373,7 +380,7 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
         })
     }
 
-    fn make_active_loop(&self) -> ActiveEventLoop {
+    pub(super) fn make_active_loop(&self) -> ActiveEventLoop {
         ActiveEventLoop::from_inner(UnixActiveLoop::Wayland(WaylandActiveLoop {
             conn: self.conn.clone(),
             owned_display: WaylandOwnedDisplay::new(self.conn.clone()),
@@ -389,7 +396,7 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
         !self.proxy_shared.queue.lock().unwrap().is_empty()
     }
 
-    fn poll_once(&mut self, timeout: Option<Duration>) -> Result<(), EventLoopError> {
+    pub(super) fn poll_once(&mut self, timeout: Option<Duration>) -> Result<(), EventLoopError> {
         self.conn.flush().ok();
         if let Some(guard) = self.event_queue.prepare_read() {
             let display_fd = guard.connection_fd().as_raw_fd();
@@ -540,7 +547,8 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
                 }
 
                 let now = rune_core::time::now();
-                let dispatched = self.state.borrow().dispatched_events || self.has_user_events();
+                let dispatched =
+                    pending_work || self.state.borrow().dispatched_events || self.has_user_events();
                 if !dispatched && matches!(control_flow, ControlFlow::Wait) {
                     continue;
                 }
@@ -622,20 +630,8 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
                 app.user_event(&active, ev);
             }
 
-            // Emit RedrawRequested only for configured windows (never before initial xdg_surface::configure).
-            let redraws: Vec<WindowId> = {
-                let st = self.state.borrow();
-                st.redraw_flags
-                    .iter()
-                    .filter_map(|(&wid, flag)| {
-                        let configured = st
-                            .windows
-                            .get(&wid)
-                            .is_some_and(|w| w.lock().unwrap().initial_configure_done);
-                        (configured && flag.swap(false, Ordering::AcqRel)).then_some(wid)
-                    })
-                    .collect()
-            };
+            // Emit RedrawRequested only for configured windows without an in-flight frame callback.
+            let redraws = self.state.borrow().take_ready_redraws();
             for wid in redraws {
                 app.window_event(&active, wid, WindowEvent::RedrawRequested);
             }

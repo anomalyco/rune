@@ -177,11 +177,29 @@ impl WaylandState {
     pub(crate) fn has_pending_redraws(&self) -> bool {
         self.redraw_flags.iter().any(|(wid, f)| {
             f.load(Ordering::Acquire)
-                && self
-                    .windows
-                    .get(wid)
-                    .is_some_and(|w| w.lock().unwrap().initial_configure_done)
+                && self.windows.get(wid).is_some_and(|w| {
+                    w.lock().unwrap_or_else(std::sync::PoisonError::into_inner).can_redraw()
+                })
         })
+    }
+
+    /// Collects configured windows with a pending redraw and no in-flight frame callback,
+    /// clearing each returned window's redraw flag and consuming any completed callback latch.
+    pub(crate) fn take_ready_redraws(&self) -> Vec<WindowId> {
+        self.redraw_flags
+            .iter()
+            .filter_map(|(&wid, flag)| {
+                if !flag.load(Ordering::Acquire) {
+                    return None;
+                }
+                let ready = self.windows.get(&wid).is_some_and(|w| {
+                    w.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take_redraw_ready()
+                });
+                (ready && flag.swap(false, Ordering::AcqRel)).then_some(wid)
+            })
+            .collect()
     }
 
     /// Destroys Wayland protocol objects for every already-dropped window, returning removed

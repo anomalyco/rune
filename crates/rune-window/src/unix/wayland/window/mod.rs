@@ -3,7 +3,9 @@
 pub(crate) mod configure;
 pub(crate) mod state;
 
-pub(crate) use self::state::{WaylandWindowState, WindowPointerRef};
+pub(crate) use self::state::{
+    FrameCallbackData, FrameCallbackState, WaylandWindowState, WindowPointerRef,
+};
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -165,8 +167,16 @@ impl WindowBackend for WaylandWindow {
     }
 
     fn request_redraw(&self) {
-        self.redraw_requested.store(true, Ordering::Release);
-        self.wake_pipe.wake();
+        if !self.redraw_requested.swap(true, Ordering::AcqRel) {
+            self.wake_pipe.wake();
+        }
+    }
+
+    fn pre_present_notify(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .request_frame_callback(self.window_id);
     }
 
     fn reset_dead_keys(&self) {

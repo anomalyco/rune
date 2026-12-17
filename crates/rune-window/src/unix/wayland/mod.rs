@@ -71,4 +71,6 @@ impl DisplayBackend for WaylandOwnedDisplay {
 }
 
 #[cfg(test)]
+mod frame_callback_tests;
+#[cfg(test)]
 mod tests;
