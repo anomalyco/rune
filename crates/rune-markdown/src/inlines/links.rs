@@ -52,9 +52,10 @@ pub(super) fn parse_inline_link(
 
     // Destination.
     let (dest_start, dest_end, after_dest) = if bytes[i] == b'<' {
-        if i < cache.no_angle_close {
+        if i < cache.no_link_angle_close || i < cache.no_angle_close {
             return None;
         }
+        let mut saw_escaped_gt = false;
         let mut j = i + 1;
         while j < end {
             match bytes[j] {
@@ -63,6 +64,8 @@ pub(super) fn parse_inline_link(
                 b'\\' if j + 1 < end && bytes[j + 1].is_ascii_punctuation() => {
                     if bytes[j + 1] == b')' {
                         saw_close_paren = true;
+                    } else if bytes[j + 1] == b'>' {
+                        saw_escaped_gt = true;
                     }
                     j += 2;
                 }
@@ -74,7 +77,10 @@ pub(super) fn parse_inline_link(
             }
         }
         if j >= end {
-            cache.no_angle_close = end;
+            cache.no_link_angle_close = end;
+            if !saw_escaped_gt {
+                cache.no_angle_close = end;
+            }
             return None;
         }
         (i + 1, j, j + 1)

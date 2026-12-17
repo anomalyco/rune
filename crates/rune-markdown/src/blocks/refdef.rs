@@ -77,15 +77,25 @@ pub(crate) fn can_retry_refdefs(src: &str, lines: &[SpanLine], state: &mut RefDe
 
 /// Extracts zero or more leading link reference definitions from `lines`, inserting them
 /// into `refdefs` (first definition wins) and removing the consumed lines from `lines`.
+///
+/// When `at_close` is `false` (speculative probing before a candidate GFM table delimiter),
+/// an open multi-line title after a line-ending destination waits in [`RefDefState::WaitByte`]
+/// instead of committing a title-less definition prematurely. When `at_close` is `true`, any
+/// pending [`RefDefState::WaitByte`] is re-evaluated so an unclosed next-line title falls back
+/// to `title: None`.
 pub(crate) fn extract_refdefs<'a>(
     src: &'a str,
     lines: &mut Vec<SpanLine>,
     refdefs: &mut ReferenceDefinitions<'a>,
     state: &mut RefDefState,
+    at_close: bool,
 ) {
     if lines.is_empty() {
         *state = RefDefState::Pending;
         return;
+    }
+    if at_close && matches!(*state, RefDefState::WaitByte { .. }) {
+        *state = RefDefState::Pending;
     }
     if !can_retry_refdefs(src, lines, state) {
         return;
@@ -93,7 +103,7 @@ pub(crate) fn extract_refdefs<'a>(
     let mut consumed_total = 0usize;
     let mut next_state = RefDefState::Pending;
     while consumed_total < lines.len() {
-        match parse_one(src, &lines[consumed_total..]) {
+        match parse_one(src, &lines[consumed_total..], at_close) {
             Ok((consumed, key, def)) => {
                 refdefs.insert(key, def);
                 consumed_total += consumed;
@@ -132,6 +142,7 @@ fn line_has_unescaped(bytes: &[u8], start: usize, end: usize, target: u8) -> boo
 fn parse_one<'a>(
     src: &'a str,
     lines: &[SpanLine],
+    at_close: bool,
 ) -> Result<(usize, String, LinkDef<'a>), RefDefState> {
     let bytes = src.as_bytes();
     let mut li = 0usize;
@@ -245,6 +256,14 @@ fn parse_one<'a>(
         }
     }
 
+    if !at_close {
+        if let Some(byte) = title_unclosed {
+            return Err(RefDefState::WaitByte {
+                byte,
+                scanned_lines: lines.len(),
+            });
+        }
+    }
     if dest_ends_line {
         let dest = unescape_and_decode(&src[dest_start..dest_end]);
         let span = def_start..lines[dest_li].end;

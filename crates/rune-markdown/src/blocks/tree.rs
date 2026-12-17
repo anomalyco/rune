@@ -242,6 +242,7 @@ impl<'a> BlockParser<'a> {
                     &mut lines,
                     &mut self.refdefs,
                     &mut self.arena[id].refdef_state,
+                    true,
                 );
                 if lines.is_empty() {
                     self.arena[id].kind = NodeKind::Removed;

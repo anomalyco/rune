@@ -14,6 +14,7 @@ use crate::util::is_ascii_ws;
 #[derive(Default)]
 pub(super) struct FailCache {
     pub(super) no_angle_close: usize,
+    pub(super) no_link_angle_close: usize,
     pub(super) no_comment_close: usize,
     pub(super) no_pi_close: usize,
     pub(super) no_cdata_close: usize,

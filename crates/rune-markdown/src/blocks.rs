@@ -290,6 +290,7 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                         &mut lines,
                         &mut bp.refdefs,
                         &mut bp.arena[tip].refdef_state,
+                        true,
                     );
                     if !lines.is_empty() {
                         bp.arena[tip].start = lines[0].start;
@@ -513,9 +514,15 @@ fn try_upgrade_table<'a>(
             &mut lines,
             &mut bp.refdefs,
             &mut bp.arena[tip].refdef_state,
+            false,
         );
     }
-    if lines.len() == 1 {
+    if lines.len() == 1
+        && !matches!(
+            bp.arena[tip].refdef_state,
+            refdef::RefDefState::WaitByte { .. }
+        )
+    {
         let hdr_line = lines[0];
         let (header, header_cols) = split_table_row_counted(src, hdr_line.start, hdr_line.end);
         if header_cols == alignments.len() {
