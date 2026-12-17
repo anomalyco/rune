@@ -4,21 +4,21 @@ use crate::{Button, Kit};
 
 use super::{TextArea, TextInput};
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(v);
     }
     v.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn editor_node<'a>(tree: &'a serde_json::Value, box_key: &str) -> &'a serde_json::Value {
+fn editor_node<'a>(tree: &'a rune::rune_json::Value, box_key: &str) -> &'a rune::rune_json::Value {
     let outer = find_a11y(tree, box_key)
         .unwrap_or_else(|| panic!("no accessibility node with key {box_key:?}"));
     find_a11y(outer, "input")
         .unwrap_or_else(|| panic!("no inner `input` accessibility node under {box_key:?}"))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 

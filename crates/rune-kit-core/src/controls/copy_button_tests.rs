@@ -251,7 +251,7 @@ fn announcer_label<S: 'static>(rt: &Runtime<S>) -> Option<String> {
     let status = kids.iter().find(|n| n["role"].as_str() == Some("status") && n.get("key").is_none())?;
     status
         .get("name")
-        .and_then(serde_json::Value::as_str)
+        .and_then(rune::rune_json::Value::as_str)
         .map(|s| s.trim_end_matches('\u{200B}').to_owned())
 }
 

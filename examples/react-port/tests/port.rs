@@ -10,7 +10,7 @@ use std::time::Duration;
 use react_port::{LoadState, State, app_with_delay};
 use rune::memo::MemoVerifyMode;
 use rune::{Env, Key, KeyEvent, Runtime};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 const DT: f64 = 1.0 / 60.0;
 const SIZE: (f32, f32) = (920.0, 620.0);

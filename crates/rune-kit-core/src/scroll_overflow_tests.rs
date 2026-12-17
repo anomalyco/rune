@@ -207,7 +207,7 @@ fn chevrons_are_non_focusable_and_absent_from_accessibility_tree() {
         let info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect(key);
         assert!(!info.focusable, "{key} must stay out of focus order");
     }
-    fn has_key(v: &serde_json::Value, key: &str) -> bool {
+    fn has_key(v: &rune::rune_json::Value, key: &str) -> bool {
         if v["key"] == key {
             return true;
         }

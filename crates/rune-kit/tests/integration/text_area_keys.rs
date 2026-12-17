@@ -64,7 +64,7 @@ fn view(s: &CodeApp, _: &mut Cx<CodeApp>) -> El {
         )
 }
 
-fn find_node<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_node<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"].as_str() == Some(key) {
         return Some(v);
     }

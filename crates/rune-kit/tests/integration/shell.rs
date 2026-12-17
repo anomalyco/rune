@@ -117,7 +117,7 @@ fn runtime(s: S) -> Runtime<S> {
 }
 
 /// The accessibility node keyed `key`, at any depth.
-fn a11y_node<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn a11y_node<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }

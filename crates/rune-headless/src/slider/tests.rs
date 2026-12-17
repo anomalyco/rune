@@ -8,14 +8,14 @@ use super::{
     pointer_frac, step_slider_drag,
 };
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -97,7 +97,7 @@ fn headless_slider_aria_keyboard_and_a11y_actions() {
     assert_eq!(node["role"], "slider");
     assert_eq!(node["name"], "Volume");
     assert_eq!(node["value"], "25%");
-    assert_eq!(node["range"], serde_json::json!([25.0, 0.0, 100.0, 5.0]));
+    assert_eq!(node["range"], rune::rune_json::json!([25.0, 0.0, 100.0, 5.0]));
 
     rt.update(|_, tx| tx.focus("vol", true));
     rt.frame(0.0);
@@ -227,7 +227,7 @@ fn headless_slider_drag_cancel_rtl_and_disabled() {
     rt.frame(0.0);
     let node = find_a11y(&rt.accessibility_json(), "s").unwrap().clone();
     assert_eq!(node["value"], "Mixed");
-    assert_eq!(node["range"], serde_json::json!([null, 0.0, 100.0, 5.0]));
+    assert_eq!(node["range"], rune::rune_json::json!([null, 0.0, 100.0, 5.0]));
 
     // Disabled strips handlers and marks disabled.
     rt.update(|s, _| {
@@ -309,11 +309,11 @@ fn range_slider_spec_and_headless_runtime_behaviour() {
     let lo = find_a11y(&tree, "clip-low").expect("low slider");
     assert_eq!(lo["role"], "slider");
     assert_eq!(lo["name"], "Minimum");
-    assert_eq!(lo["range"], serde_json::json!([20.0, 0.0, 70.0, 10.0]));
+    assert_eq!(lo["range"], rune::rune_json::json!([20.0, 0.0, 70.0, 10.0]));
     let hi = find_a11y(&tree, "clip-high").expect("high slider");
     assert_eq!(hi["role"], "slider");
     assert_eq!(hi["name"], "Maximum");
-    assert_eq!(hi["range"], serde_json::json!([80.0, 30.0, 100.0, 10.0]));
+    assert_eq!(hi["range"], rune::rune_json::json!([80.0, 30.0, 100.0, 10.0]));
 
     // Keyboard stepping honors min_gap.
     rt.update(|_, tx| tx.focus("clip-low", true));

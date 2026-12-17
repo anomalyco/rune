@@ -3,14 +3,14 @@ use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col, el, 
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 

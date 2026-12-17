@@ -10,14 +10,14 @@ use super::{
     Uint64Codec, apply_codec_input_change, commit_codec, step_codec_by, step_codec_scrub,
 };
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -533,7 +533,7 @@ fn runtime_codec_typing_escape_stepping_scrub_precedence_and_a11y() {
     assert_eq!(big_node["value"], "9007199254740993");
     assert_eq!(
         big_node["range"],
-        serde_json::json!([
+        rune::rune_json::json!([
             9_007_199_254_740_993_i64 as f64,
             9_007_199_254_740_992_i64 as f64,
             9_007_199_254_740_995_i64 as f64,
@@ -547,7 +547,7 @@ fn runtime_codec_typing_escape_stepping_scrub_precedence_and_a11y() {
     // Fraction node carries exact "3/8" alongside [0.375, 0.0, 2.0, 0.125] numeric projection.
     let frac_node = find_a11y(&tree, "frac-in").expect("frac-in a11y");
     assert_eq!(frac_node["value"], "3/8");
-    assert_eq!(frac_node["range"], serde_json::json!([0.375, 0.0, 2.0, 0.125]));
+    assert_eq!(frac_node["range"], rune::rune_json::json!([0.375, 0.0, 2.0, 0.125]));
 
     // Unprojected codec omits `range` while preserving exact text and !is_empty().
     assert!(!rt.state.unproj.is_empty());

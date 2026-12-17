@@ -224,7 +224,7 @@ fn accesskit_set_value_increment_and_decrement_update_value() {
     assert_eq!(node["role"], "slider");
     assert_eq!(node["name"], "Volume");
     assert_eq!(node["value"], "50%");
-    assert_eq!(node["range"], serde_json::json!([0.5, 0.0, 100.0, 5.0]));
+    assert_eq!(node["range"], rune::rune_json::json!([0.5, 0.0, 100.0, 5.0]));
     assert!(node["children"].is_null(), "decorative children must stay hidden: {node}");
 
     assert!(rt.accessibility_action("slider", Action::SetValue, Some(ActionData::NumericValue(37.25))));
@@ -396,7 +396,7 @@ fn multiple_steps_in_one_frame_accumulate_and_forced_states_render() {
     assert!(!st.frame(0.0), "static sliders schedule no idle animation");
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }

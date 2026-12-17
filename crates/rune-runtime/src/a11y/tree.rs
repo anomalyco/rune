@@ -733,7 +733,7 @@ fn urgent_non_commit(view: SemanticView<'_>, last: &Stamp) -> bool {
 
 /// [`accessibility_tree`] as nested JSON, as `--tree` writes it under `"accessibility"`.
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub fn accessibility_json(view: SemanticView<'_>) -> serde_json::Value {
+#[doc(hidden)] pub fn accessibility_json(view: SemanticView<'_>) -> rune_json::Value {
     super::dump::json(&accessibility_tree(view), false)
 }
 

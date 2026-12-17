@@ -348,7 +348,7 @@ mod tests {
 
     use super::*;
 
-    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
         if v["key"] == key {
             return Some(v);
         }
@@ -440,8 +440,8 @@ mod tests {
         assert_eq!(node["role"], "scroll-bar");
         assert_eq!(node["orientation"], "vertical");
         assert_eq!(node["name"], "Document scroll");
-        assert_eq!(node["controls"], serde_json::json!(["content-viewport"]));
-        assert_eq!(node["range"], serde_json::json!([150.0, 0.0, 600.0, null]));
+        assert_eq!(node["controls"], rune::rune_json::json!(["content-viewport"]));
+        assert_eq!(node["range"], rune::rune_json::json!([150.0, 0.0, 600.0, null]));
     }
 
     #[test]

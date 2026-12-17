@@ -101,7 +101,7 @@ fn click_row(rt: &mut Runtime<App>, key: &str, mods: Mods) {
     rt.frame(0.0);
 }
 
-fn find_grid(v: &serde_json::Value) -> Option<&serde_json::Value> {
+fn find_grid(v: &rune::rune_json::Value) -> Option<&rune::rune_json::Value> {
     if v["role"] == "grid" {
         return Some(v);
     }

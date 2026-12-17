@@ -294,7 +294,7 @@ fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_close_submenus(
     use std::cell::Cell;
     use std::rc::Rc;
     use rune::{Key, KeyEvent, Mods};
-    use serde_json::Value;
+    use rune::rune_json::Value;
     use crate::Button;
 
     fn find_a11y<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
@@ -463,7 +463,7 @@ fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_close_submenus(
 
 #[test]
 fn split_context_menu_leaves_trigger_unannotated_and_anchors_to_point() {
-    use serde_json::Value;
+    use rune::rune_json::Value;
 
     fn find_a11y<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
         if node.get("key").and_then(Value::as_str) == Some(key) {
@@ -529,7 +529,7 @@ fn split_context_menu_leaves_trigger_unannotated_and_anchors_to_point() {
 #[test]
 fn styled_menu_matches_headless_menu_roles_keys_and_disabled_skip() {
     use rune::{HasPopup, Key, KeyEvent, Mods};
-    use serde_json::Value;
+    use rune::rune_json::Value;
 
     #[derive(Default)]
     struct Local {
@@ -623,7 +623,7 @@ fn styled_menu_matches_headless_menu_roles_keys_and_disabled_skip() {
     let h_export = find_a11y(&h_tree, "h-menu-item-export").expect("headless submenu item");
     assert_eq!(h_export["description"], "Beta");
     assert_eq!(h_export["hasPopup"], "menu");
-    assert_eq!(h_export["controls"], serde_json::json!(["export-sub"]));
+    assert_eq!(h_export["controls"], rune::rune_json::json!(["export-sub"]));
     assert!(has_state(h_export, "collapsed"));
     assert_eq!(h_menu["activeDescendant"], "h-menu-item-wrap", "checked item wins default active focus");
 
@@ -636,7 +636,7 @@ fn styled_menu_matches_headless_menu_roles_keys_and_disabled_skip() {
     let tree = rt.accessibility_json();
     let btn = find_a11y(&tree, "edit-btn").expect("trigger visible");
     assert_eq!(btn["hasPopup"], "menu");
-    assert_eq!(btn["controls"], serde_json::json!(["edit-menu"]));
+    assert_eq!(btn["controls"], rune::rune_json::json!(["edit-menu"]));
     assert!(has_state(btn, "expanded"));
 
     let s_menu = find_a11y(&tree, "edit-menu").expect("styled menu");

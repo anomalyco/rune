@@ -1,5 +1,5 @@
 use rune::{Color, Cx, Direction, El, Env, Runtime, col, el, text};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::*;
 use crate::PaletteSeed;

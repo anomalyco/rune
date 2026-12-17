@@ -137,7 +137,7 @@ fn drag_select_pair<S: 'static>(rt_iso: &mut Runtime<S>, rt_full: &mut Runtime<S
     }
 }
 
-fn find_json_key<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_json_key<'a>(val: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
     if val.get("key").and_then(|k| k.as_str()) == Some(key) { return Some(val); }
     val.get("children").and_then(|c| c.as_array()).and_then(|a| a.iter().find_map(|c| find_json_key(c, key)))
 }

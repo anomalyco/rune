@@ -19,14 +19,14 @@ fn press_text<S: 'static>(rt: &mut Runtime<S>, s: &str) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -109,7 +109,7 @@ fn radio_group_aria_attributes_roving_wrap_and_disabled_skip() {
     assert_eq!(r0["name"], "Light");
     assert_eq!(r0["position"], 1);
     assert_eq!(r0["shortcut"], "F2");
-    assert_eq!(r0["controls"], serde_json::json!(["preview"]));
+    assert_eq!(r0["controls"], rune::rune_json::json!(["preview"]));
     assert!(has_state(r0, "checked"));
     assert!(!has_state(r0, "unchecked"));
 

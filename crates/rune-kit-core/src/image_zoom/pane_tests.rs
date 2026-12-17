@@ -21,7 +21,7 @@ fn approx4(a: [f32; 4], b: [f32; 4]) -> bool {
     (0..4).all(|i| (a[i] - b[i]).abs() < 0.75)
 }
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if node.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(node);
     }

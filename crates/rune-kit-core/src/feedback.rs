@@ -655,7 +655,7 @@ mod progress_tests {
     use super::{Progress, ProgressCircle};
     use crate::Kit;
 
-    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
         if v["key"] == key {
             return Some(v);
         }
@@ -722,19 +722,19 @@ mod progress_tests {
         assert_eq!(text_at(&rt, "def/header/value").as_deref(), Some("50%"));
         let def = find_a11y(&tree, "def").expect("def node");
         assert_eq!(def["value"], "50%");
-        assert_eq!(def["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
+        assert_eq!(def["range"], rune::rune_json::json!([0.5, 0.0, 1.0, null]));
 
         // Custom value_text overrides both visible show_value text and a11y value.
         assert_eq!(text_at(&rt, "tr/header/value").as_deref(), Some("%50"));
         let tr = find_a11y(&tree, "tr").expect("tr node");
         assert_eq!(tr["value"], "%50");
-        assert_eq!(tr["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
+        assert_eq!(tr["range"], rune::rune_json::json!([0.5, 0.0, 1.0, null]));
 
         // Without show_value(), value_text updates a11y without inserting a visible value label.
         assert_eq!(text_at(&rt, "a11y-only/header/value"), None);
         let a11y_only = find_a11y(&tree, "a11y-only").expect("a11y-only node");
         assert_eq!(a11y_only["value"], "%50");
-        assert_eq!(a11y_only["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
+        assert_eq!(a11y_only["range"], rune::rune_json::json!([0.5, 0.0, 1.0, null]));
 
         // Indeterminate Progress supports custom value_text without emitting numeric range.
         assert_eq!(text_at(&rt, "indet-text/header/value").as_deref(), Some("3 / 5"));
@@ -751,11 +751,11 @@ mod progress_tests {
         // ProgressCircle defaults to "{}%" and accepts custom value_text matching Slider.
         let ring_def = find_a11y(&tree, "ring-def").expect("ring-def node");
         assert_eq!(ring_def["value"], "25%");
-        assert_eq!(ring_def["range"], serde_json::json!([0.25, 0.0, 1.0, null]));
+        assert_eq!(ring_def["range"], rune::rune_json::json!([0.25, 0.0, 1.0, null]));
 
         let ring_tr = find_a11y(&tree, "ring-tr").expect("ring-tr node");
         assert_eq!(ring_tr["value"], "%50");
-        assert_eq!(ring_tr["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
+        assert_eq!(ring_tr["range"], rune::rune_json::json!([0.5, 0.0, 1.0, null]));
     }
 }
 

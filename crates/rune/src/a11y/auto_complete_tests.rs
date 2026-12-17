@@ -2,7 +2,7 @@
 //! `accessibility_json()`, incremental updates, anchored popup modals, and the web DOM mirror.
 
 use rune_a11y::{AutoComplete as AkAutoComplete, HasPopup as AkHasPopup, Role};
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::edit::{Key, TextEdit};
 use crate::runtime::web_a11y::A11yMirror;
@@ -201,7 +201,7 @@ fn editable_combobox_auto_complete_is_readable_closed_and_open_on_desktop_and_we
 
     let mut mirror = A11yMirror::default();
     let mut patch_mirror = A11yMirror::default();
-    let closed_items: Vec<Value> = serde_json::from_str(rt.web_a11y(&mut mirror).expect("initial mirror")).unwrap();
+    let closed_items: Vec<Value> = rune_json::parse_owned(rt.web_a11y(&mut mirror).expect("initial mirror")).unwrap().into_array().expect("json array");
     let w_closed = closed_items
         .iter()
         .find(|v| v["o"] == "combobox" && v["t"] == "Fruit")
@@ -215,9 +215,9 @@ fn editable_combobox_auto_complete_is_readable_closed_and_open_on_desktop_and_we
 
     // Clicking the closed editable combobox in the web mirror focuses it and updates focus proxy.
     let closed_path = w_closed["p"].as_str().unwrap().to_owned();
-    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": closed_path })));
+    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &closed_path })));
     rt.frame(0.0);
-    let focus_closed: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
+    let focus_closed: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
     assert_eq!(focus_closed["o"], "combobox");
     assert_eq!(focus_closed["t"], "Fruit");
     assert_eq!(focus_closed["ac"], "list");
@@ -251,7 +251,7 @@ fn editable_combobox_auto_complete_is_readable_closed_and_open_on_desktop_and_we
     assert!(actions(j_open).is_empty(), "kept modal trigger is inert: {j_open}");
     assert!(find(&json, "other").is_none(), "background button pruned while modal popup open");
 
-    let open_items: Vec<Value> = serde_json::from_str(rt.web_a11y(&mut mirror).expect("open mirror")).unwrap();
+    let open_items: Vec<Value> = rune_json::parse_owned(rt.web_a11y(&mut mirror).expect("open mirror")).unwrap().into_array().expect("json array");
     let w_open = open_items
         .iter()
         .find(|v| v["o"] == "combobox" && v["t"] == "Fruit")
@@ -265,7 +265,7 @@ fn editable_combobox_auto_complete_is_readable_closed_and_open_on_desktop_and_we
     assert!(!open_items.iter().any(|v| v["t"] == "Other"), "background button pruned in web mirror");
     assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": w_open["p"].as_str().unwrap() })));
 
-    let open_patch: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut patch_mirror).expect("open patch")).unwrap();
+    let open_patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut patch_mirror).expect("open patch")).unwrap();
     let upserts = open_patch["u"].as_array().expect("upserts on open");
     let p_combo = upserts.iter().find(|v| v["o"] == "combobox" && v["t"] == "Fruit").expect("combo patched");
     assert_eq!((&p_combo["ac"], &p_combo["ct"], &p_combo["x"]), (&json!("list"), &json!("fruit-list"), &json!(true)));
@@ -282,7 +282,7 @@ fn editable_combobox_auto_complete_is_readable_closed_and_open_on_desktop_and_we
     ] {
         rt.update(|s, _| s.mode = next_mode);
         rt.frame(0.0);
-        let patch: Value = serde_json::from_str(
+        let patch: Value = rune_json::parse_owned(
             rt.core().web_a11y_patch(&mut patch_mirror).expect("auto_complete change emits patch"),
         ).unwrap();
         let u = patch["u"].as_array().expect("upserts");
@@ -319,7 +319,7 @@ fn web_focus_proxy_carries_focused_input_auto_complete_with_active_descendant() 
     rt.frame(0.0);
 
     let mut mirror = A11yMirror::default();
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus json")).unwrap();
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus json")).unwrap();
     assert_eq!(focus["o"], "option");
     assert_eq!(focus["t"], "Apple");
     assert_eq!(focus["f"], "Search fruit");
@@ -397,7 +397,7 @@ fn auto_complete_edges_secure_disabled_read_only_and_rtl() {
     // combobox, so nothing in the mirror offers its completions.
     let a11y_str = rt.a11y_json();
     assert!(!a11y_str.contains("hunter2"), "secure combobox value must not leak: {a11y_str}");
-    let items: Vec<Value> = serde_json::from_str(&a11y_str).unwrap();
+    let items: Vec<Value> = rune_json::parse_owned(&a11y_str).unwrap().into_array().expect("json array");
     let w_sec = items.iter().find(|v| v["t"] == "Secret").expect("secure combobox mirrored as a textbox");
     assert_eq!((&w_sec["k"], &w_sec["o"], w_sec.get("v")), (&json!("textbox"), &json!("textbox"), None), "secure combobox in web mirror: {w_sec}");
     let w_dis = items.iter().find(|v| v["t"] == "Disabled combo").expect("disabled combo in web mirror");

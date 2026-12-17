@@ -21,7 +21,7 @@ fn step_node(id: &str, title: &str, pos: [f32; 2]) -> GraphNode {
         .port(PortSpec::output("out", "Out"))
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }

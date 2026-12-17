@@ -108,7 +108,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[inline(always)]
-    pub fn accessibility_json(&self) -> serde_json::Value { self.core().accessibility_json() }
+    pub fn accessibility_json(&self) -> rune_json::Value { self.core().accessibility_json() }
 
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[inline(always)]

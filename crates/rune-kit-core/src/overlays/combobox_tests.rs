@@ -343,7 +343,7 @@ fn styled_combobox_shares_headless_state_types_and_filter_contract() {
     assert!(rt.state.combo.is_open());
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(v);
     }
@@ -579,7 +579,7 @@ fn multi_select_chips_wrap_preserve_filter_and_remove_by_button_and_backspace() 
     assert!(rt.state.combo.is_open());
 
     // Listbox is multiselectable; active option starts unselected.
-    let has_state = |n: &serde_json::Value, st: &str| {
+    let has_state = |n: &rune::rune_json::Value, st: &str| {
         n["states"].as_array().is_some_and(|arr| arr.iter().any(|v| v == st))
     };
     let tree = rt.accessibility_json();

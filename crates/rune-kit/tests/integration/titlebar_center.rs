@@ -484,7 +484,7 @@ fn leading_past_midpoint_pushes_short_center_right_without_overlap() {
     assert!(center[0] + center[2] <= trail[0] - 5.5, "center clears trailing: center={center:?} trail={trail:?}");
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(v);
     }

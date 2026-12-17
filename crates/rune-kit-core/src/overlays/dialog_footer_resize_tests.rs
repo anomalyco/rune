@@ -17,7 +17,7 @@ fn has_key<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
     rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key))
 }
 
-fn find_a11y<'a>(tree: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(tree: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if tree.get("key").and_then(|v| v.as_str()) == Some(key) {
         return Some(tree);
     }

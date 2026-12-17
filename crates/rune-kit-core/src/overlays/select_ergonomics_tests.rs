@@ -1,5 +1,5 @@
 use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::{Select, SelectAppearance, SelectOption, listbox_max_height};
 use crate::{Kit, Placement, PopupRowMetrics, root};

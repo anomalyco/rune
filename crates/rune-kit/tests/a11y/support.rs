@@ -8,7 +8,7 @@ use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 use rune_kit::diff::DiffState;
 use rune_kit::shell::PaneState;
 use rune_kit::{ComboboxState, FileNode, Kit, ShortcutRecorderState, TableState, TreeModel};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 /// The state every scene reads and its handlers write.
 pub struct App {
@@ -69,7 +69,7 @@ pub fn settle(rt: &mut Runtime<App>) {
 
 /// The node keyed `key`; panics with the whole tree when there is none.
 pub fn node<'a>(tree: &'a Value, key: &str) -> &'a Value {
-    find(tree, key).unwrap_or_else(|| panic!("no node keyed {key:?} in {}", serde_json::to_string_pretty(tree).unwrap()))
+    find(tree, key).unwrap_or_else(|| panic!("no node keyed {key:?} in {}", rune::rune_json::to_string_pretty(tree).unwrap()))
 }
 
 pub fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
@@ -169,7 +169,7 @@ pub fn no_echo(v: &Value) {
 pub fn golden(name: &str, tree: &Value) {
     let mut tree = tree.clone();
     strip(&mut tree);
-    let actual = serde_json::to_string_pretty(&tree).unwrap() + "\n";
+    let actual = rune::rune_json::to_string_pretty(&tree).unwrap() + "\n";
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/a11y/golden").join(format!("{name}.json"));
     if std::env::var_os("RUNE_BLESS").is_some_and(|v| v != "0") {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -192,12 +192,13 @@ pub fn golden(name: &str, tree: &Value) {
 }
 
 fn strip(v: &mut Value) {
-    if let Some(o) = v.as_object_mut() {
-        for k in ["bounds", "scroll", "selection", "shortcut"] {
-            o.remove(k);
-        }
-        if let Some(Value::Array(c)) = o.get_mut("children") {
-            c.iter_mut().for_each(strip);
-        }
+    if !v.is_object() {
+        return;
+    }
+    for k in ["bounds", "scroll", "selection", "shortcut"] {
+        v.remove(k);
+    }
+    if let Some(Value::Array(c)) = v.get_mut("children") {
+        c.iter_mut().for_each(strip);
     }
 }

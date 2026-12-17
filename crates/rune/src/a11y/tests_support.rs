@@ -1,7 +1,7 @@
 //! Readers of `accessibility_json()` and the AccessKit tree, and a key press, shared by the
 //! accessibility tests.
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::edit::{Key, KeyEvent, Mods};
 use crate::Runtime;

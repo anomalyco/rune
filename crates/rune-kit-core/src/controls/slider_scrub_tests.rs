@@ -113,7 +113,7 @@ fn assert_rect_near(actual: [f32; 4], expected: [f32; 4], label: &str) {
     }
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
@@ -392,7 +392,7 @@ fn keyboard_step_decouples_discrete_keyboard_and_a11y_stepping_from_continuous_p
     // AccessKit reports range_step = 5.0, Increment/Decrement step by 5.0, SetValue stays continuous.
     let json = rt.accessibility_json();
     let node = find_a11y(&json, "scrub").expect("scrub a11y node");
-    assert_eq!(node["range"], serde_json::json!([0.0, 0.0, 120.0, 5.0]));
+    assert_eq!(node["range"], rune::rune_json::json!([0.0, 0.0, 120.0, 5.0]));
 
     assert!(rt.accessibility_action("scrub", Action::SetValue, Some(ActionData::NumericValue(37.25))));
     rt.frame(1.0 / 60.0);

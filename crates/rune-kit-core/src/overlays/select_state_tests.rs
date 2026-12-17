@@ -1,5 +1,5 @@
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, WheelEvent, col};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::{Kit, Select, SelectAppearance, SelectEvent, SelectOption, SelectPhase, SelectState, root};
 

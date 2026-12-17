@@ -2,7 +2,7 @@
 //! `accessibility_json()`, incremental updates, the web DOM mirror + focus proxy, and static HTML export.
 
 use rune_a11y::Role;
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::runtime::web_a11y::A11yMirror;
 use crate::{
@@ -213,12 +213,12 @@ fn role_description_updates_incrementally_in_accesskit_and_web_mirror_and_focus_
         assert_eq!(row_ak.role_description(), next);
 
         let patch_str = rt.core().web_a11y_patch(&mut mirror).expect("role_description change emits mirror patch");
-        let patch: Value = serde_json::from_str(patch_str).unwrap();
+        let patch: Value = rune_json::parse_owned(patch_str).unwrap();
         let upserts = patch["u"].as_array().expect("patch upserts");
         let row_patch = upserts.iter().find(|u| u["g"] == "article").expect("article upserted");
         assert_eq!(row_patch.get("rd").and_then(Value::as_str), next);
 
-        let items: Vec<Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+        let items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
         let row_item = items.iter().find(|it| it["g"] == "article").expect("article in a11y_json");
         assert_eq!(row_item.get("rd").and_then(Value::as_str), next);
         let plain_item = items.iter().find(|it| it["t"] == "Plain box").expect("labelled group in a11y_json");
@@ -231,24 +231,24 @@ fn role_description_updates_incrementally_in_accesskit_and_web_mirror_and_focus_
         tx.focus("row-1", true);
     });
     rt.frame(0.0);
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).unwrap()).unwrap();
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).unwrap()).unwrap();
     assert_eq!(focus["o"], "article");
     assert_eq!(focus["rd"], "card");
 
     rt.update(|_, tx| tx.focus("chip", true));
     rt.frame(0.0);
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).unwrap()).unwrap();
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).unwrap()).unwrap();
     assert_eq!(focus["o"], "button");
     assert_eq!(focus["rd"], "divider");
 
     rt.update(|_, tx| tx.focus("plain", true));
     rt.frame(0.0);
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).unwrap()).unwrap();
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).unwrap()).unwrap();
     assert!(focus.get("rd").is_none(), "focus proxy omits rd on roleless element: {focus}");
 
     rt.update(|_, tx| tx.focus("cmd", true));
     rt.frame(0.0);
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).unwrap()).unwrap();
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).unwrap()).unwrap();
     assert_eq!(focus["o"], "textbox");
     assert_eq!(focus["rd"], "command bar");
 }

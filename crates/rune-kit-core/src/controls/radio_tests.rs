@@ -19,21 +19,21 @@ fn press_text<S: 'static>(rt: &mut Runtime<S>, s: &str) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn states_of(node: &serde_json::Value) -> Vec<&str> {
+fn states_of(node: &rune::rune_json::Value) -> Vec<&str> {
     let mut states: Vec<&str> =
         node["states"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).collect();
     states.sort_unstable();
     states
 }
 
-fn actions_of(node: &serde_json::Value) -> Vec<&str> {
+fn actions_of(node: &rune::rune_json::Value) -> Vec<&str> {
     let mut actions: Vec<&str> =
         node["actions"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).collect();
     actions.sort_unstable();

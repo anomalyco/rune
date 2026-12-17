@@ -3,7 +3,7 @@
 use std::f32::consts::PI;
 
 use rune::{Color, Cx, El, Env, PaintCommand, Runtime, col, row, text};
-use serde_json::{Value, json};
+use rune::rune_json::{Value, json};
 
 use super::{Accordion, AccordionItem};
 use crate::{AccordionMetrics, Button, Kit};

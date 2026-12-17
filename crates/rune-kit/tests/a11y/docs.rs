@@ -127,7 +127,7 @@ fn markdown_headings_expose_all_six_a11y_levels() {
         [("One", 1), ("Two", 2), ("Three", 3), ("Four", 4), ("Five", 5), ("Six", 6)],
     );
 
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json");
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("json array");
     let mirror_headings: Vec<(&str, u64)> = mirror
         .iter()
         .filter(|v| v["k"] == "heading")
@@ -236,14 +236,14 @@ Between
 
     // 6. Web accessibility mirror JSON: ordered lists use g="ol" (with st when start != 1),
     //    unordered & task lists use g="ul", list items use g="li", and no stray marker text appears.
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json");
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("json array");
     let list_groups: Vec<_> = mirror
         .iter()
         .filter(|v| v["k"] == "group" && matches!(v["g"].as_str(), Some("ol" | "ul")))
         .collect();
     let tags_and_starts: Vec<_> = list_groups
         .iter()
-        .map(|v| (v["g"].as_str().unwrap(), v.get("st").and_then(serde_json::Value::as_u64)))
+        .map(|v| (v["g"].as_str().unwrap(), v.get("st").and_then(rune::rune_json::Value::as_u64)))
         .collect();
     assert_eq!(
         tags_and_starts,
@@ -259,7 +259,7 @@ Between
         "web mirror list tags and starts must match Markdown list semantics: {mirror:?}"
     );
     assert!(
-        mirror.iter().all(|v| !matches!(v.get("t").and_then(serde_json::Value::as_str), Some("1." | "2." | "3." | "4." | "5."))),
+        mirror.iter().all(|v| !matches!(v.get("t").and_then(rune::rune_json::Value::as_str), Some("1." | "2." | "3." | "4." | "5."))),
         "web mirror must not duplicate list-marker strings beside native <ol>"
     );
 
@@ -271,7 +271,7 @@ Between
 ").build(&k).key("md"))
     }
     let rt_ot = mount(App::default(), ordered_task_view);
-    let ot_mirror: Vec<serde_json::Value> = serde_json::from_str(&rt_ot.a11y_json()).expect("valid a11y_json");
+    let ot_mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt_ot.a11y_json()).expect("valid a11y_json").into_array().expect("json array");
     let ot_list = ot_mirror.iter().find(|v| v["k"] == "group" && v["g"] == "ol").expect("ordered task list mirrors as <ol>");
     assert_eq!(ot_list.get("st"), None);
     assert_eq!(with_role(&rt_ot.accessibility_json(), "check-box").len(), 2);

@@ -211,7 +211,7 @@ fn slots_are_hidden_from_accessibility_and_presses_toggle_the_select() {
     assert!(!dump.contains("\"Layer\""), "trailing Badge must be pruned from combobox a11y tree: {dump}");
     assert!(!dump.contains("\"SW\""), "leading text must be pruned from combobox a11y tree: {dump}");
 
-    fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_a11y<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
         if node.get("key").and_then(|v| v.as_str()) == Some(key) {
             return Some(node);
         }

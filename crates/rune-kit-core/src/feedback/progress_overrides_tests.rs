@@ -46,7 +46,7 @@ fn find_el<'a>(els: &'a [rune::ElementInfo], suffix: &str) -> &'a rune::ElementI
         .unwrap_or_else(|| panic!("no element with path suffix {suffix:?}"))
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
@@ -468,13 +468,13 @@ fn progress_overrides_preserve_accessibility_role_label_and_value_text() {
     assert_eq!(quota["role"], "progress-indicator");
     assert_eq!(quota["name"], "Quota");
     assert_eq!(quota["value"], "65 / 100");
-    assert_eq!(quota["range"], serde_json::json!([0.65, 0.0, 1.0, null]));
+    assert_eq!(quota["range"], rune::rune_json::json!([0.65, 0.0, 1.0, null]));
 
     let upload = find_a11y(&tree, "upload").expect("upload a11y node");
     assert_eq!(upload["role"], "progress-indicator");
     assert_eq!(upload["name"], "Upload");
     assert_eq!(upload["value"], "40%");
-    assert_eq!(upload["range"], serde_json::json!([0.4, 0.0, 1.0, null]));
+    assert_eq!(upload["range"], rune::rune_json::json!([0.4, 0.0, 1.0, null]));
 
     let sync = find_a11y(&tree, "sync").expect("sync a11y node");
     assert_eq!(sync["role"], "progress-indicator");
@@ -517,6 +517,6 @@ fn progress_build_normalizes_non_finite_and_out_of_range_values() {
         assert_near(fill.rect[2], expected_w, 0.5, &format!("{key} fill width"));
         let node = find_a11y(&tree, key).unwrap_or_else(|| panic!("missing a11y node {key}"));
         assert_eq!(node["value"], expected_text);
-        assert_eq!(node["range"], serde_json::json!([expected_val, 0.0, 1.0, null]));
+        assert_eq!(node["range"], rune::rune_json::json!([expected_val, 0.0, 1.0, null]));
     }
 }

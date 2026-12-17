@@ -5,7 +5,7 @@
 use rune::{
     Cx, El, Env, Key, KeyEvent, MenuItem as NativeMenuItem, Mods, Runtime, Shortcut, col, el, text,
 };
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::{
     Button, Keybind, Kit, Menu, MenuCheckPlacement, MenuEntry, MenuItem, Menubar, MenubarMenu,

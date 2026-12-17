@@ -1,6 +1,6 @@
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use rune_kit::{Kit, Select, SelectAppearance, SelectOption, root};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::support::press;
 

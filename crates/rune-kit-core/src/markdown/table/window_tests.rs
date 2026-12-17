@@ -39,14 +39,14 @@ fn make_table(rows: usize, prefix: &str, wide: bool) -> String {
     out
 }
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if node["key"] == key {
         return Some(node);
     }
     node["children"].as_array()?.iter().find_map(|child| find_a11y(child, key))
 }
 
-fn find_a11y_by_role<'a>(node: &'a serde_json::Value, role: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y_by_role<'a>(node: &'a rune::rune_json::Value, role: &str) -> Option<&'a rune::rune_json::Value> {
     if node["role"] == role {
         return Some(node);
     }

@@ -1,7 +1,7 @@
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use rune_kit::headless::{combobox_chip_key, combobox_chip_remove_key};
 use rune_kit::{Combobox, ComboboxOption, ComboboxState, Kit};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 fn press<S: 'static>(rt: &mut Runtime<S>, key: Key, mods: Mods) {
     rt.key(KeyEvent { key, mods });
@@ -132,7 +132,7 @@ fn multi_select_fifty_options_filter_toggle_chips_backspace_and_aria_parity() {
     assert!(has_state(opt13, "unselected"));
     assert!(!has_state(opt13, "selected"));
 
-    let mirror: Vec<Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let mirror: Vec<Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     assert!(
         mirror.iter().any(|v| v["o"] == "listbox" && v["ms"] == true),
         "web mirror listbox must expose aria-multiselectable: {mirror:?}"

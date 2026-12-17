@@ -2,7 +2,7 @@ use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text}
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
@@ -174,7 +174,7 @@ fn cell_selection_press_extend_and_row_queries() {
 
 #[test]
 fn aria_cell_selected_emits_selected_and_unselected_only_for_gridcells() {
-    fn has_state(v: &serde_json::Value, state: &str) -> bool {
+    fn has_state(v: &rune::rune_json::Value, state: &str) -> bool {
         v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
     }
 
@@ -346,7 +346,7 @@ fn cell_selection_handle_key_accepts_real_cmd_ctrl_home_end_and_rejects_unrelate
 
 #[test]
 fn aria_row_header_emits_role_name_and_column_index_across_table_roles() {
-    fn has_state(v: &serde_json::Value, state: &str) -> bool {
+    fn has_state(v: &rune::rune_json::Value, state: &str) -> bool {
         v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
     }
 
@@ -406,7 +406,7 @@ fn aria_row_header_emits_role_name_and_column_index_across_table_roles() {
 
 #[test]
 fn aria_row_header_blank_label_derives_name_and_preserves_optional_index_and_spans() {
-    fn has_state(v: &serde_json::Value, state: &str) -> bool {
+    fn has_state(v: &rune::rune_json::Value, state: &str) -> bool {
         v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
     }
 

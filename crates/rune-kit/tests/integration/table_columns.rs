@@ -24,7 +24,7 @@ fn header<S>(rt: &Runtime<S>, id: &str) -> ElementInfo {
     find(rt, |e| e.role == "columnheader" && e.key.as_deref() == Some(id)).remove(0)
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, role: &str, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, role: &str, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["role"] == role && v["key"] == key {
         return Some(v);
     }

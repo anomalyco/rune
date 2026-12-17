@@ -120,7 +120,7 @@ fn assert_near(actual: f32, expected: f32, label: &str) {
     assert!((actual - expected).abs() < 0.1, "{label}: got {actual}, expected {expected}");
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
@@ -377,7 +377,7 @@ fn touch_drag_and_touch_cancel_work_like_mouse() {
     assert_near(rt.state.low, pre, "touch cancel restores low");
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|s| s.iter().any(|v| v == state))
 }
 
@@ -457,23 +457,23 @@ fn accessibility_tree_web_mirror_and_disabled_state() {
     assert_eq!(lo["role"], "slider");
     assert_eq!(lo["name"], "Low clip");
     assert_eq!(lo["value"], "2.0%");
-    assert_eq!(lo["range"], serde_json::json!([2.0, 0.0, 97.0, 0.5]));
+    assert_eq!(lo["range"], rune::rune_json::json!([2.0, 0.0, 97.0, 0.5]));
     assert!(lo["children"].is_null(), "decorative low children stay hidden: {lo}");
 
     let hi = find_a11y(group, "clip-high").expect("high slider node");
     assert_eq!(hi["role"], "slider");
     assert_eq!(hi["name"], "High clip");
     assert_eq!(hi["value"], "98.0%");
-    assert_eq!(hi["range"], serde_json::json!([98.0, 3.0, 100.0, 0.5]));
+    assert_eq!(hi["range"], rune::rune_json::json!([98.0, 3.0, 100.0, 0.5]));
     assert!(hi["children"].is_null(), "decorative high children stay hidden: {hi}");
 
     // Web accessibility mirror exposes both sliders with dynamic bounds and value text.
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     let m_lo = mirror.iter().find(|v| v["o"] == "slider" && v["t"] == "Low clip").expect("mirrored low");
-    assert_eq!(m_lo["rg"], serde_json::json!([0.0, 97.0, 2.0]));
+    assert_eq!(m_lo["rg"], rune::rune_json::json!([0.0, 97.0, 2.0]));
     assert_eq!(m_lo["vt"], "2.0%");
     let m_hi = mirror.iter().find(|v| v["o"] == "slider" && v["t"] == "High clip").expect("mirrored high");
-    assert_eq!(m_hi["rg"], serde_json::json!([3.0, 100.0, 98.0]));
+    assert_eq!(m_hi["rg"], rune::rune_json::json!([3.0, 100.0, 98.0]));
     assert_eq!(m_hi["vt"], "98.0%");
 
     // AccessKit Increment, Decrement, SetValue respect min_gap and step snapping, and reject NaN.

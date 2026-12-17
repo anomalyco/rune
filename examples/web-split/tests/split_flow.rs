@@ -9,7 +9,7 @@
 use rune::lazy::{LazyError, LazyState};
 use rune::{Env, Runtime};
 use rune_headless::split::{self, SplitError};
-use serde_json::Value;
+use rune::rune_json::Value;
 use web_split::{State, Tab, app};
 
 const DT: f64 = 1.0 / 60.0;

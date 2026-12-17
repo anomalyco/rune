@@ -478,7 +478,7 @@ fn accessibility_tree_reflects_mounted_and_pinned_items_without_list_set_size() 
     let mut rt = Runtime::new(App { src: src.clone() }, view, (600.0, 400.0), Env::new(true, 1.0));
     settle(&mut rt);
 
-    fn find_by_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_by_key<'a>(v: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
         if v["key"] == key {
             return Some(v);
         }

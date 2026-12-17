@@ -359,8 +359,8 @@ fn spinbutton_accessibility_supports_range_increment_decrement_and_set_value() {
     assert_eq!(spin_nodes.len(), 5, "all five NumberField editors expose Role::SpinButton");
 
     let json = rt.accessibility_json();
-    let find_input = |root: &serde_json::Value, parent_key: &str| -> serde_json::Value {
-        fn walk(n: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+    let find_input = |root: &rune::rune_json::Value, parent_key: &str| -> rune::rune_json::Value {
+        fn walk(n: &rune::rune_json::Value, key: &str) -> Option<rune::rune_json::Value> {
             if n["key"].as_str() == Some(key) {
                 return Some(n.clone());
             }
@@ -379,7 +379,7 @@ fn spinbutton_accessibility_supports_range_increment_decrement_and_set_value() {
     assert_eq!(interval["role"], "spin-button");
     assert_eq!(interval["name"], "Interval");
     assert_eq!(interval["value"], "15");
-    assert_eq!(interval["range"], serde_json::json!([15.0, 10.0, 60.0, 1.0]));
+    assert_eq!(interval["range"], rune::rune_json::json!([15.0, 10.0, 60.0, 1.0]));
 
     let threshold = find_input(&json, "threshold");
     assert_eq!(threshold["role"], "spin-button");

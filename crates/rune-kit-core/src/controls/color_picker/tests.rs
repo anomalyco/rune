@@ -287,14 +287,14 @@ fn drag_scratch_holds_saturation_and_value() {
     assert_eq!(unpack(pack(1.0, 0.0)), (1.0, 0.0));
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn states(node: &serde_json::Value) -> Vec<&str> {
+fn states(node: &rune::rune_json::Value) -> Vec<&str> {
     node["states"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default()
 }
 
@@ -539,7 +539,7 @@ fn inputs_switcher_toggles_hex_and_rgb_and_commits_cleanly() {
     assert_eq!((r_node["role"].as_str(), r_node["name"].as_str()), (Some("spin-button"), Some("Red")));
     assert_eq!((g_node["role"].as_str(), g_node["name"].as_str()), (Some("spin-button"), Some("Green")));
     assert_eq!((b_node["role"].as_str(), b_node["name"].as_str()), (Some("spin-button"), Some("Blue")));
-    assert_eq!(r_node["range"], serde_json::json!([17.0, 0.0, 255.0, 1.0]));
+    assert_eq!(r_node["range"], rune::rune_json::json!([17.0, 0.0, 255.0, 1.0]));
 
     // Step red channel up via keyboard -> updates color, syncs hex, commits once.
     rt.state.commits.clear();
@@ -667,12 +667,12 @@ fn square_and_strip_are_sliders_and_swatches_a_radio_group() {
     assert_eq!(square["role"], "slider");
     assert_eq!(square["name"], "Saturation and brightness");
     assert_eq!(square["value"], "Saturation 100%, brightness 100%");
-    assert_eq!(square["range"], serde_json::json!([100.0, 0.0, 100.0, 1.0]));
+    assert_eq!(square["range"], rune::rune_json::json!([100.0, 0.0, 100.0, 1.0]));
     let hue = find_a11y(&tree, "hue").unwrap();
     assert_eq!(hue["role"], "slider");
     assert_eq!(hue["name"], "Hue");
     assert_eq!(hue["value"], "120°");
-    assert_eq!(hue["range"], serde_json::json!([120.0, 0.0, 360.0, 1.0]));
+    assert_eq!(hue["range"], rune::rune_json::json!([120.0, 0.0, 360.0, 1.0]));
     let group = find_a11y(&tree, "swatches").unwrap();
     assert_eq!(group["role"], "radio-group");
     assert_eq!(group["name"], "Suggested colors");

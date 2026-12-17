@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use rune::render::{KIND_LAYER, KIND_LAYER_END};
 use rune::{Cx, El, Env, Runtime, col, el, icon, text};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::{Select, SelectAppearance, SelectOption, SelectOptionState};
 use crate::{Kit, root};

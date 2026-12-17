@@ -38,14 +38,14 @@ fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
     settle(rt);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(v);
     }
     v.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node.get("states")
         .and_then(|s| s.as_array())
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(state)))
@@ -431,19 +431,19 @@ fn compact_trigger_accessibility_roles_controls_and_split_parity() {
     let file_tree = rt.accessibility_json();
     let file_trigger = find_a11y(&file_tree, "compact-btn").expect("compact trigger");
     assert!(has_state(file_trigger, "expanded"));
-    assert_eq!(file_trigger["controls"], serde_json::json!(["file-menu"]));
+    assert_eq!(file_trigger["controls"], rune::rune_json::json!(["file-menu"]));
     assert_eq!(find_a11y(&file_tree, "file-menu").expect("file menu")["name"], "File");
 
     press_key(&mut rt, Key::Right);
     let edit_tree = rt.accessibility_json();
     let edit_trigger = find_a11y(&edit_tree, "compact-btn").expect("compact trigger");
     assert!(has_state(edit_trigger, "expanded"));
-    assert_eq!(edit_trigger["controls"], serde_json::json!(["edit-menu"]));
+    assert_eq!(edit_trigger["controls"], rune::rune_json::json!(["edit-menu"]));
     assert_eq!(find_a11y(&edit_tree, "edit-menu").expect("edit menu")["name"], "Edit commands");
 
     // Web mirror exposes `menubar` with a single direct `menuitem` and omits `*-trigger` wrapper.
     let web = rt.a11y_json();
-    let web_nodes: Vec<serde_json::Value> = serde_json::from_str(&web).expect("valid web mirror json");
+    let web_nodes: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&web).expect("valid web mirror json").into_array().expect("json array");
     let bar_idx = web_nodes
         .iter()
         .position(|n| n.get("i").and_then(|v| v.as_str()) == Some("compact-bar") && n.get("o").and_then(|v| v.as_str()) == Some("menubar"))

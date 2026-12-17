@@ -229,14 +229,14 @@ fn find_target<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
         .target
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -520,7 +520,7 @@ fn headless_popover_controls_toggle_and_dismiss_outside_only_and_wheel() {
     let tree = rt.accessibility_json();
     let trig = find_a11y(&tree, "trig").unwrap();
     assert_eq!(trig["hasPopup"], "dialog");
-    assert_eq!(trig["controls"], serde_json::json!(["h-content"]));
+    assert_eq!(trig["controls"], rune::rune_json::json!(["h-content"]));
 
     // Dismiss::outside_only_tx ignores Escape and forwards Tx on outside press.
     rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });

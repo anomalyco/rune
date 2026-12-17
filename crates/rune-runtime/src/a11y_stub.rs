@@ -285,7 +285,7 @@ pub mod tree {
         TreeUpdate { nodes: Vec::new(), tree: None, tree_id: TreeId::ROOT, focus: ROOT, kind: UpdateKind::Full }
     }
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-    #[inline(always)] #[doc(hidden)] pub fn accessibility_json(_view: SemanticView<'_>) -> serde_json::Value { serde_json::Value::Null }
+    #[inline(always)] #[doc(hidden)] pub fn accessibility_json(_view: SemanticView<'_>) -> rune_json::Value { rune_json::Value::Null }
     #[inline(always)] #[doc(hidden)] pub fn virtual_set_pos(_view: SemanticView<'_>, _i: usize, _parent_role: Role) -> Option<(usize, Option<usize>, bool)> { None }
     #[inline(always)] #[doc(hidden)] pub fn focused_input_hash_impl(_view: SemanticView<'_>) -> u64 { 0 }
     #[inline(always)] #[doc(hidden)] pub fn input_focus_hash_impl(_view: SemanticView<'_>, _n: &crate::runtime::Node) -> u64 { 0 }

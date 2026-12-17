@@ -357,7 +357,7 @@ fn activating_while_modal_open_does_not_announce_unchanged_background_on_close()
     assert!(heard.is_empty(), "unchanged status must stay quiet on close after mid-modal activation: {heard:?}");
 }
 
-fn find_json<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_json<'a>(v: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
     if v["key"] == key { return Some(v); }
     v["children"].as_array()?.iter().find_map(|c| find_json(c, key))
 }
@@ -745,7 +745,7 @@ fn virtual_articles_in_log_region_and_feed_report_set_size_and_update_incrementa
     assert_eq!(rows["role"], "log");
     assert!(rows["setSize"].is_null(), "log must not carry container setSize: {rows}");
     let r0 = find_json(&json, "row-0").unwrap();
-    assert_eq!((&r0["role"], r0["position"].as_u64(), r0["setSize"].as_u64()), (&serde_json::json!("article"), Some(1), Some(400)));
+    assert_eq!((&r0["role"], r0["position"].as_u64(), r0["setSize"].as_u64()), (&rune_json::json!("article"), Some(1), Some(400)));
     assert_eq!(mirror.by_key("row-0").unwrap().1.size_of_set(), Some(400));
     assert_eq!(mirror.by_key("row-0").unwrap().1.position_in_set(), Some(0));
 

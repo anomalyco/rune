@@ -242,7 +242,7 @@ fn progress_circle_custom_thickness_color_and_track_color_render_without_glyph_i
     }
 
     // Accessibility attributes remain intact on both rings.
-    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
         if v["key"] == key {
             return Some(v);
         }
@@ -255,13 +255,13 @@ fn progress_circle_custom_thickness_color_and_track_color_render_without_glyph_i
     assert_eq!(w_node["role"], "progress-indicator");
     assert_eq!(w_node["name"], "Quota");
     assert_eq!(w_node["value"], "61%");
-    assert_eq!(w_node["range"], serde_json::json!([0.61, 0.0, 1.0, null]));
+    assert_eq!(w_node["range"], rune::rune_json::json!([0.61, 0.0, 1.0, null]));
 
     let d_node = find("danger-ring");
     assert_eq!(d_node["role"], "progress-indicator");
     assert_eq!(d_node["name"], "Over limit");
     assert_eq!(d_node["value"], "85 / 100");
-    assert_eq!(d_node["range"], serde_json::json!([0.85, 0.0, 1.0, null]));
+    assert_eq!(d_node["range"], rune::rune_json::json!([0.85, 0.0, 1.0, null]));
 }
 
 #[test]

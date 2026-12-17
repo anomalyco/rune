@@ -375,7 +375,7 @@ fn sliders_read_range_value_and_step_by_any_input() {
     let tree = rt.accessibility_json();
     let vol = node(&tree, "volume");
     assert_eq!((said(vol), vol["value"].as_str()), (("slider", "Volume"), Some("40%")));
-    assert_eq!(vol["range"], serde_json::json!([40.0, 0.0, 100.0, 5.0]));
+    assert_eq!(vol["range"], rune::rune_json::json!([40.0, 0.0, 100.0, 5.0]));
     assert!(can(vol, "focus") && can(vol, "increment") && can(vol, "decrement") && can(vol, "set-value"));
     assert!(vol["children"].is_null(), "decorative slider parts stay hidden: {vol}");
     let speed = node(&tree, "speed");
@@ -441,13 +441,13 @@ fn range_sliders_read_group_and_per_handle_bounds() {
     assert_eq!(said(clip), ("group", "Clip"));
     let lo = node(clip, "clip-low");
     assert_eq!((said(lo), lo["value"].as_str()), (("slider", "Low clip"), Some("10%")));
-    assert_eq!(lo["range"], serde_json::json!([10.0, 0.0, 88.0, 1.0]));
+    assert_eq!(lo["range"], rune::rune_json::json!([10.0, 0.0, 88.0, 1.0]));
     assert!(can(lo, "focus") && can(lo, "increment") && can(lo, "decrement") && can(lo, "set-value"));
     assert!(lo["children"].is_null());
 
     let hi = node(clip, "clip-high");
     assert_eq!((said(hi), hi["value"].as_str()), (("slider", "High clip"), Some("90%")));
-    assert_eq!(hi["range"], serde_json::json!([90.0, 12.0, 100.0, 1.0]));
+    assert_eq!(hi["range"], rune::rune_json::json!([90.0, 12.0, 100.0, 1.0]));
     assert!(can(hi, "focus") && can(hi, "increment") && can(hi, "decrement") && can(hi, "set-value"));
     assert!(hi["children"].is_null());
 
@@ -662,7 +662,7 @@ fn textarea_plain_trailing_and_scroll_bar_accessibility() {
     assert!(has(disabled, "disabled") && !can(disabled, "set-value"));
 
     // Web accessibility mirror exposes the trailing Send button and omits the decorative scroll bar.
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     assert!(
         mirror.iter().any(|v| v["t"] == "Send" && v["k"] == "button"),
         "web mirror exposes trailing Send button: {mirror:?}"
@@ -782,7 +782,7 @@ fn segmented_control_tabs_icons_descriptions_and_controls() {
     assert_eq!(tab0["position"], 1);
     assert_eq!(tab0["shortcut"], cmd1);
     assert!(tab0["description"].is_null(), "help matching label does not echo as description: {tab0}");
-    assert_eq!(tab0["controls"], serde_json::json!(["settings-panel"]));
+    assert_eq!(tab0["controls"], rune::rune_json::json!(["settings-panel"]));
     assert!(can(tab0, "click") && can(tab0, "focus"));
 
     let tab1 = node(sections, "segment1");
@@ -791,13 +791,13 @@ fn segmented_control_tabs_icons_descriptions_and_controls() {
     assert_eq!(tab1["position"], 2);
     assert_eq!(tab1["shortcut"], "F2");
     assert_eq!(tab1["description"], "2 connection errors", "explicit description overrides tooltip text");
-    assert_eq!(tab1["controls"], serde_json::json!(["settings-panel"]));
+    assert_eq!(tab1["controls"], rune::rune_json::json!(["settings-panel"]));
 
     let tab2 = node(sections, "segment2");
     assert_eq!(said(tab2), ("tab", "Security"));
     assert!(has(tab2, "disabled") && actions(tab2).is_empty());
     assert_eq!(tab2["description"], "Locked by policy");
-    assert_eq!(tab2["controls"], serde_json::json!(["settings-panel"]));
+    assert_eq!(tab2["controls"], rune::rune_json::json!(["settings-panel"]));
 
     // Icon-only segment uses help as its accessible name without echoing it as description;
     // labelled segment whose help differs from its label uses help as description.
@@ -816,7 +816,7 @@ fn segmented_control_tabs_icons_descriptions_and_controls() {
     no_echo(&tree);
 
     // Web accessibility mirror exposes tablist orientation, tab roles, aria-selected, description, and controls.
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     let m_list = mirror.iter().find(|v| v["o"] == "tablist" && v["t"] == "Settings sections").expect("mirrored tablist");
     assert_eq!(m_list["or"], "horizontal");
     let m_tab0 = mirror.iter().find(|v| v["o"] == "tab" && v["t"] == "General").expect("mirrored tab0");

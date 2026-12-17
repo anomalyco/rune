@@ -369,8 +369,8 @@ impl<T> std::future::Future for GateFuture<T> {
     }
 }
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-    if node.get("key").and_then(serde_json::Value::as_str) == Some(key) {
+fn find_a11y<'a>(node: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
+    if node.get("key").and_then(rune_json::Value::as_str) == Some(key) {
         return Some(node);
     }
     node.get("children")?
@@ -460,7 +460,7 @@ fn lazy_view_region_busy_and_one_shot_announcements_across_split_slot_lifecycle(
     let loading_json = rt.accessibility_json();
     let loading_node = find_a11y(&loading_json, "settings-panel").expect("region in a11y json");
     assert_eq!(loading_node["role"], "region");
-    assert_eq!(loading_node["states"], serde_json::json!(["busy"]));
+    assert_eq!(loading_node["states"], rune_json::json!(["busy"]));
     assert!(rt.take_announcements().is_empty());
 
     // Fail attempt 1 -> busy clears, one-shot Polite announcement fires, focus is NOT stolen.

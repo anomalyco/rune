@@ -1,7 +1,7 @@
 use std::mem::size_of;
 
 use rune::{Align, Cx, Direction, El, Env, Runtime, Tx, col};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::{ControlSize, DescriptionList, DescriptionListLayout, Kit, Link};
 

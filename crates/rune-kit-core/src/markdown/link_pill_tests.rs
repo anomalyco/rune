@@ -11,7 +11,7 @@ fn make_pill_logo(r: u8, g: u8, b: u8) -> Pixels {
     px
 }
 
-fn find_a11y_role<'a>(node: &'a serde_json::Value, role: &str, out: &mut Vec<&'a serde_json::Value>) {
+fn find_a11y_role<'a>(node: &'a rune::rune_json::Value, role: &str, out: &mut Vec<&'a rune::rune_json::Value>) {
     if node.get("role").and_then(|v| v.as_str()) == Some(role) {
         out.push(node);
     }

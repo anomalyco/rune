@@ -6,14 +6,14 @@ use super::*;
 use crate::Kit;
 use crate::zoom_pan::ZoomPanKeyAction;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn count_a11y_nodes(v: &serde_json::Value) -> usize {
+fn count_a11y_nodes(v: &rune::rune_json::Value) -> usize {
     let children = v["children"]
         .as_array()
         .map(|arr| arr.iter().map(count_a11y_nodes).sum::<usize>())
