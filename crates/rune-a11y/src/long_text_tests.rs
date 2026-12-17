@@ -265,3 +265,55 @@ fn line_in_overflow_and_nan_drawn_points_or_metrics_return_cleanly() {
         vec![Rect::new(0.0, 0.0, 40.0, 20.0)]
     );
 }
+
+#[test]
+fn line_in_and_line_of_in_count_partial_gap_lines_consistently() {
+    let cases: &[(&str, &[(usize, usize)], &[(usize, usize)])] = &[
+        ("abcdef", &[(3, 6)], &[(0, 3), (3, 6)]),
+        ("ab\ncdefgh\nij", &[(6, 10), (10, 12)], &[(0, 3), (3, 6), (6, 10), (10, 12)]),
+        ("abcdefghi", &[(0, 2), (6, 9)], &[(0, 2), (2, 6), (6, 9)]),
+        ("ab\ncd\nef", &[(6, 8)], &[(0, 3), (3, 6), (6, 8)]),
+        ("ab\ncdef\nghij", &[(0, 1), (10, 12)], &[(0, 1), (1, 3), (3, 8), (8, 10), (10, 12)]),
+    ];
+    for &(content, drawn, expected) in cases {
+        let mut root = Node::new(Role::Window);
+        root.set_children([NodeId(1)]);
+        let mut field = Node::new(Role::MultilineTextInput);
+        field.set_value(content);
+        field.set_text_selection(long_text_selection(NodeId(1), 0, 0));
+        field.set_children([NodeId(10)]);
+        let mut lbox = Node::new(Role::GenericContainer);
+        lbox.set_class_name(LINES_BOX_CLASS);
+        lbox.set_author_id("1:0");
+        let line_ids: Vec<NodeId> = (0..drawn.len()).map(|k| NodeId(11 + k as u64)).collect();
+        lbox.set_children(line_ids.clone());
+        let mut nodes = vec![(NodeId(0), root), (NodeId(1), field), (NodeId(10), lbox)];
+        for (id, &(a, b)) in line_ids.into_iter().zip(drawn.iter()) {
+            let mut ln = Node::new(Role::GenericContainer);
+            ln.set_class_name(LINE_CLASS);
+            ln.set_author_id(format!("{a}:{b}"));
+            nodes.push((id, ln));
+        }
+        let tree = A11yTree::new(
+            TreeUpdate {
+                nodes,
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(1),
+                kind: UpdateKind::Full,
+            },
+            true,
+        );
+        let fnode = tree.node_by_id(NodeId(1)).unwrap();
+        let (text, _) = long_text(&fnode).unwrap();
+        let state = drawn_state(&fnode, text);
+        for (n, &span) in expected.iter().enumerate() {
+            assert_eq!(text.line_in(n, &state), Some(span), "content={content:?} line={n}");
+            for i in span.0..span.1 {
+                assert_eq!(text.line_of_in(i, &state), n, "content={content:?} byte={i}");
+            }
+        }
+        assert_eq!(text.line_in(expected.len(), &state), None, "content={content:?}");
+        assert_eq!(text.line_of_in(content.len(), &state), expected.len() - 1, "content={content:?}");
+    }
+}

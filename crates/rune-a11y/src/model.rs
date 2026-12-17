@@ -245,6 +245,15 @@ const _: () = assert!(core::mem::size_of::<Node>() <= 128);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<NodeMore>() <= 656);
 
+#[inline]
+fn opt_eq_or_empty<T: PartialEq>(a: Option<&T>, b: Option<&T>, is_empty: fn(&T) -> bool) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b,
+        (Some(v), None) | (None, Some(v)) => is_empty(v),
+    }
+}
+
 impl PartialEq for Node {
     fn eq(&self, other: &Self) -> bool {
         self.role == other.role
@@ -255,8 +264,12 @@ impl PartialEq for Node {
             && self.children == other.children
             && self.label == other.label
             && self.value == other.value
-            && self.more == other.more
-            && self.text_run == other.text_run
+            && opt_eq_or_empty(self.more.as_deref(), other.more.as_deref(), NodeMore::is_empty)
+            && opt_eq_or_empty(
+                self.text_run.as_deref(),
+                other.text_run.as_deref(),
+                TextRunData::is_empty,
+            )
     }
 }
 
@@ -296,6 +309,24 @@ impl fmt::Debug for Node {
 }
 
 impl TextRunData {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        let Self {
+            character_lengths,
+            word_starts,
+            character_positions,
+            character_widths,
+            previous_on_line,
+            next_on_line,
+        } = self;
+        character_lengths.is_empty()
+            && word_starts.is_empty()
+            && character_positions.is_none()
+            && character_widths.is_none()
+            && previous_on_line.is_none()
+            && next_on_line.is_none()
+    }
+
     #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
         let Self {
@@ -467,6 +498,10 @@ impl NodeMore {
             && *custom_actions == other.custom_actions
     }
 
+    fn is_empty(&self) -> bool {
+        self.transform.is_none() && self.is_empty_ignoring_transform()
+    }
+
     fn is_empty_ignoring_transform(&self) -> bool {
         self.eq_fields_ignoring_transform(&NodeMore::default())
     }
@@ -499,9 +534,59 @@ impl Node {
             && self.children == other.children
             && self.label == other.label
             && self.value == other.value
-            && self.text_run == other.text_run
+            && opt_eq_or_empty(
+                self.text_run.as_deref(),
+                other.text_run.as_deref(),
+                TextRunData::is_empty,
+            )
             && more_eq
     }
 }
 
 mod props;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eq_treats_cleared_empty_more_and_text_run_as_none() {
+        let plain = Node::new(Role::TextRun);
+
+        let mut cleared_more = Node::new(Role::TextRun);
+        cleared_more.set_description("temp");
+        cleared_more.clear_description();
+        cleared_more.set_transform(Affine::scale(2.0));
+        cleared_more.clear_transform();
+        assert!(cleared_more.more_ref().is_some_and(NodeMore::is_empty));
+        assert_eq!(plain, cleared_more);
+        assert_eq!(cleared_more, plain);
+        assert!(plain.eq_ignoring_geometry(&cleared_more));
+        assert!(cleared_more.eq_ignoring_geometry(&plain));
+
+        let mut with_transform = Node::new(Role::TextRun);
+        with_transform.set_transform(Affine::scale(2.0));
+        assert!(!with_transform.more_ref().is_some_and(NodeMore::is_empty));
+        assert_ne!(plain, with_transform);
+        assert_ne!(with_transform, plain);
+        assert!(plain.eq_ignoring_geometry(&with_transform));
+
+        let mut cleared_run = Node::new(Role::TextRun);
+        cleared_run.set_character_lengths([1]);
+        cleared_run.clear_character_lengths();
+        cleared_run.set_word_starts([0]);
+        cleared_run.clear_word_starts();
+        cleared_run.set_character_positions([0.0]);
+        cleared_run.clear_character_positions();
+        assert!(cleared_run.text_run_ref().is_some_and(TextRunData::is_empty));
+        assert_eq!(plain, cleared_run);
+        assert_eq!(cleared_run, plain);
+        assert!(plain.eq_ignoring_geometry(&cleared_run));
+        assert!(cleared_run.eq_ignoring_geometry(&plain));
+
+        let mut nonempty_run = Node::new(Role::TextRun);
+        nonempty_run.set_next_on_line(NodeId(9));
+        assert_ne!(plain, nonempty_run);
+        assert!(!plain.eq_ignoring_geometry(&nonempty_run));
+    }
+}

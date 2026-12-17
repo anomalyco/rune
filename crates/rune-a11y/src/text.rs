@@ -244,10 +244,14 @@ impl<'a> TextPosition<'a> {
     }
 
     pub fn is_word_start(&self) -> bool {
-        self.is_paragraph_start()
-            || u8::try_from(self.inner.character_index)
+        if self.is_paragraph_start() {
+            return true;
+        }
+        let len = self.inner.node.data().character_lengths().len();
+        self.inner.character_index < len
+            && u8::try_from(self.inner.character_index)
                 .ok()
-                .is_some_and(|idx| self.word_starts(&self.inner.node).binary_search(&idx).is_ok())
+                .is_some_and(|idx| self.word_starts(&self.inner.node).contains(&idx))
     }
 
     #[inline]
@@ -303,19 +307,18 @@ impl<'a> TextPosition<'a> {
         let mut total = 0usize;
         for node in self.root_node.text_runs() {
             if is_masked {
+                let len = node.data().character_lengths().len();
                 if node.id() == self.inner.node.id() {
-                    return total + self.inner.character_index;
+                    return total + self.inner.character_index.min(len);
                 }
-                total += node.data().character_lengths().len();
+                total += len;
                 continue;
             }
             let text = node.data().value().unwrap_or_default();
             if node.id() == self.inner.node.id() {
                 let lengths = node.data().character_lengths();
-                let byte_end: usize = lengths[..self.inner.character_index]
-                    .iter()
-                    .map(|&l| usize::from(l))
-                    .sum();
+                let end = self.inner.character_index.min(lengths.len());
+                let byte_end: usize = lengths[..end].iter().map(|&l| usize::from(l)).sum();
                 return total + text.get(..byte_end).map_or(0, |s| s.chars().count());
             }
             total += text.chars().count();
@@ -328,19 +331,18 @@ impl<'a> TextPosition<'a> {
         let mut total = 0usize;
         for node in self.root_node.text_runs() {
             if is_masked {
+                let len = node.data().character_lengths().len();
                 if node.id() == self.inner.node.id() {
-                    return total + self.inner.character_index * PASSWORD_MASKING_CHARACTER.len_utf16();
+                    return total + self.inner.character_index.min(len) * PASSWORD_MASKING_CHARACTER.len_utf16();
                 }
-                total += node.data().character_lengths().len() * PASSWORD_MASKING_CHARACTER.len_utf16();
+                total += len * PASSWORD_MASKING_CHARACTER.len_utf16();
                 continue;
             }
             let text = node.data().value().unwrap_or_default();
             if node.id() == self.inner.node.id() {
                 let lengths = node.data().character_lengths();
-                let byte_end: usize = lengths[..self.inner.character_index]
-                    .iter()
-                    .map(|&l| usize::from(l))
-                    .sum();
+                let end = self.inner.character_index.min(lengths.len());
+                let byte_end: usize = lengths[..end].iter().map(|&l| usize::from(l)).sum();
                 return total
                     + text
                         .get(..byte_end)
@@ -469,21 +471,18 @@ impl<'a> TextPosition<'a> {
 
     pub fn forward_to_word_start(&self) -> Self {
         let pos = self.inner.biased_to_start(&self.root_node);
-        if let Ok(cur) = u8::try_from(pos.character_index) {
-            let starts = self.word_starts(&pos.node);
-            let idx = match starts.binary_search(&cur) {
-                Ok(i) => i + 1,
-                Err(i) => i,
+        let len = pos.node.data().character_lengths().len();
+        if let Some(start) = self
+            .word_starts(&pos.node)
+            .iter()
+            .map(|&s| usize::from(s))
+            .filter(|&s| s > pos.character_index && s < len)
+            .min()
+        {
+            return Self {
+                root_node: self.root_node,
+                inner: InnerPosition { node: pos.node, character_index: start },
             };
-            if let Some(&start) = starts.get(idx) {
-                return Self {
-                    root_node: self.root_node,
-                    inner: InnerPosition {
-                        node: pos.node,
-                        character_index: usize::from(start),
-                    },
-                };
-            }
         }
         for node in pos.node.following_text_runs(&self.root_node) {
             let start_pos = Self {
@@ -493,13 +492,17 @@ impl<'a> TextPosition<'a> {
             if start_pos.is_paragraph_start() {
                 return start_pos;
             }
-            if let Some(&start) = self.word_starts(&node).first() {
+            let len = node.data().character_lengths().len();
+            if let Some(start) = self
+                .word_starts(&node)
+                .iter()
+                .map(|&s| usize::from(s))
+                .filter(|&s| s < len)
+                .min()
+            {
                 return Self {
                     root_node: self.root_node,
-                    inner: InnerPosition {
-                        node,
-                        character_index: usize::from(start),
-                    },
+                    inner: InnerPosition { node, character_index: start },
                 };
             }
         }
@@ -512,23 +515,18 @@ impl<'a> TextPosition<'a> {
     }
 
     pub fn backward_to_word_start(&self) -> Self {
+        let len = self.inner.node.data().character_lengths().len();
+        if let Some(start) = self
+            .word_starts(&self.inner.node)
+            .iter()
+            .map(|&s| usize::from(s))
+            .filter(|&s| s < self.inner.character_index && s < len)
+            .max()
         {
-            let starts = self.word_starts(&self.inner.node);
-            let idx = match u8::try_from(self.inner.character_index) {
-                Ok(cur) => match starts.binary_search(&cur) {
-                    Ok(i) | Err(i) => i,
-                },
-                Err(_) => starts.len(),
+            return Self {
+                root_node: self.root_node,
+                inner: InnerPosition { node: self.inner.node, character_index: start },
             };
-            if let Some(prev) = idx.checked_sub(1) {
-                return Self {
-                    root_node: self.root_node,
-                    inner: InnerPosition {
-                        node: self.inner.node,
-                        character_index: usize::from(starts[prev]),
-                    },
-                };
-            }
         }
         if self.inner.character_index != 0 {
             let candidate = Self {
@@ -543,13 +541,17 @@ impl<'a> TextPosition<'a> {
             }
         }
         for node in self.inner.node.preceding_text_runs(&self.root_node) {
-            if let Some(&start) = self.word_starts(&node).last() {
+            let len = node.data().character_lengths().len();
+            if let Some(start) = self
+                .word_starts(&node)
+                .iter()
+                .map(|&s| usize::from(s))
+                .filter(|&s| s < len)
+                .max()
+            {
                 return Self {
                     root_node: self.root_node,
-                    inner: InnerPosition {
-                        node,
-                        character_index: usize::from(start),
-                    },
+                    inner: InnerPosition { node, character_index: start },
                 };
             }
             let candidate = Self {
