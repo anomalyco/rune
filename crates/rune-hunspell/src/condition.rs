@@ -5,6 +5,7 @@
 
 use alloc::vec::Vec;
 
+use crate::aff::AffixRule;
 use crate::error::HunspellError;
 use crate::error::MAX_CLASS_CHARS;
 use crate::error::MAX_CONDITION_OPS;
@@ -136,6 +137,59 @@ impl ConditionPool {
         let offset = u32::try_from(start_op).map_err(|_| HunspellError::LimitExceeded)?;
         let len = u16::try_from(op_count).map_err(|_| HunspellError::LimitExceeded)?;
         Ok(Condition { offset, len })
+    }
+
+    /// Removes `ignore` characters from compiled conditions on `rules` in place: drops literal
+    /// matches, prunes class members (mapping emptied negated classes to `.` and emptied positive
+    /// classes to a never-matching empty class), and normalizes 0-op conditions to
+    /// [`Condition::ANY`].
+    ///
+    /// Every non-`ANY` condition from [`Self::parse`] owns a disjoint slice of `self.ops` and
+    /// `self.classes`, so compacting each rule in place never aliases another rule.
+    pub(crate) fn strip_ignores(&mut self, rules: &mut [AffixRule], ignore: &[char]) {
+        if ignore.is_empty() {
+            return;
+        }
+        for rule in rules {
+            if rule.cond.is_any() {
+                continue;
+            }
+            let start = rule.cond.offset as usize;
+            let end = start + usize::from(rule.cond.len);
+            let mut write = start;
+            for read in start..end {
+                let next = match self.ops[read] {
+                    CondOp::Any => CondOp::Any,
+                    CondOp::Char(ch) if ignore.contains(&ch) => continue,
+                    CondOp::Char(ch) => CondOp::Char(ch),
+                    CondOp::Class { offset, len, negated } => {
+                        let c_start = offset as usize;
+                        let c_end = c_start + usize::from(len);
+                        let mut c_write = c_start;
+                        for c_read in c_start..c_end {
+                            let member = self.classes[c_read];
+                            if !ignore.contains(&member) {
+                                self.classes[c_write] = member;
+                                c_write += 1;
+                            }
+                        }
+                        match ((c_write - c_start) as u16, negated) {
+                            (0, true) => CondOp::Any,
+                            (0, false) => CondOp::Class { offset: 0, len: 0, negated: false },
+                            (new_len, _) => CondOp::Class { offset, len: new_len, negated },
+                        }
+                    }
+                };
+                self.ops[write] = next;
+                write += 1;
+            }
+            let new_len = (write - start) as u16;
+            rule.cond = if new_len == 0 {
+                Condition::ANY
+            } else {
+                Condition { offset: rule.cond.offset, len: new_len }
+            };
+        }
     }
 
     /// Matches `cond` against the front of `strip + rest` without allocating a combined string

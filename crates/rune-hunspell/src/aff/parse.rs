@@ -171,6 +171,8 @@ impl AffBuilder {
         if !self.ignore_chars.is_empty() {
             strip_affix_ignores(&mut self.prefixes, &mut self.strings, &self.ignore_chars)?;
             strip_affix_ignores(&mut self.suffixes, &mut self.strings, &self.ignore_chars)?;
+            self.conditions.strip_ignores(&mut self.prefixes, &self.ignore_chars);
+            self.conditions.strip_ignores(&mut self.suffixes, &self.ignore_chars);
         }
         self.conditions.shrink_to_fit();
         let prefixes = AffixTable::build(self.prefixes, &self.strings, true);
