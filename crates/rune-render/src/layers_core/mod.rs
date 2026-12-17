@@ -100,6 +100,7 @@ pub struct LayersCore {
     pub effect_backdrops: rune_paint::EffectBackdropState,
     pub blur_cohort: Vec<rune_paint::BlurCohortSlot>,
     pub descriptor_commit: DescriptorCommit,
+    #[cfg_attr(any(feature = "layer-effects", test), allow(dead_code))]
     pub(crate) staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
     pub fx: Option<Box<dyn LayersFxBackend>>,
 }

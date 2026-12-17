@@ -1,5 +1,6 @@
 use super::*;
 use crate::pass::blit::{CopyPlan, plan_copy};
+use rune_paint::backdrop_math::LayerStep;
 use crate::pass::{CopyRect, clamp_copy_rect};
 use crate::{KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_RECT, LayerSpec, NO_CLIP};
 
