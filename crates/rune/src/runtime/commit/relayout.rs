@@ -167,7 +167,7 @@ impl RuntimeCore {
     /// Which way this commit measures, together with the blocking virtual list (if a scroll-only
     /// commit fell back to `Rebuild` because a wanted list was ineligible for remounting).
     fn commit_kind_with_blocker(&self, tx: &Tx) -> (CommitKind, Option<(String, commit::remount::eligibility::RemountBlocker)>) {
-        if self.commit.retained.has_pending_live() {
+        if commit::retained::retained_region_active() && self.commit.retained.has_pending_live() {
             if self.commit.state_unchanged
                 && !self.commit.relayout
                 && (self.commit.watch.cause & CommitWhy::VIRTUAL == 0
@@ -471,7 +471,7 @@ impl RuntimeCore {
                 }
             });
         }
-        if kind == CommitKind::Retained {
+        if commit::retained::retained_region_active() && kind == CommitKind::Retained {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
                 let (m, text) = this.reused_measurement(app, true);
@@ -492,7 +492,7 @@ impl RuntimeCore {
                 }
             });
         }
-        if self.commit.retained.has_pending_live() {
+        if commit::retained::retained_region_active() && self.commit.retained.has_pending_live() {
             use crate::memo::retained::RetainedFallbackReason as Reason;
             if self.commit.watch.cause & CommitWhy::RETAINED != 0 {
                 let env_changed = self.commit.relayout

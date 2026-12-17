@@ -189,16 +189,28 @@ fn own_has_pixels(el: &El) -> bool {
 }
 
 /// Whether `el` itself (excluding children) mounts a [`RetainedRegion`](super::retained::RetainedRegion).
+#[inline]
 fn own_has_retained(el: &El) -> bool {
-    el.cold.get().is_some_and(|c| c.retained.is_some())
+    crate::el::used::retained_region_used()
+        && el.cold.get().is_some_and(|c| c.retained.is_some())
 }
 
 /// Whether `el` or anything under it mounts a [`RetainedRegion`](super::retained::RetainedRegion).
+#[inline]
 #[doc(hidden)] pub fn el_has_retained(el: &El) -> bool {
+    if !crate::el::used::retained_region_used() {
+        return false;
+    }
+    el_has_retained_cold(el)
+}
+
+#[cold]
+#[inline(never)]
+fn el_has_retained_cold(el: &El) -> bool {
     own_has_retained(el)
-        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_retained(&e.content))))
+        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_retained_cold(&e.content))))
         || el.memo_children().is_some_and(|m| m.has_retained)
-        || el.children.iter().any(el_has_retained)
+        || el.children.iter().any(el_has_retained_cold)
 }
 
 /// Maximum disjoint contiguous sibling ranges tracked per memo around one retained child.
@@ -316,8 +328,18 @@ fn root_allows_retained_sibling_reuse(root: &El, shared: &Shared) -> bool {
         })
 }
 
+#[inline]
 fn build_retained_sibling_plan(root: &El, shared: &Shared) -> Option<Box<RetainedSiblingPlan>> {
-    if !shared.has_retained || !root_allows_retained_sibling_reuse(root, shared) {
+    if !crate::el::used::retained_region_used() || !shared.has_retained {
+        return None;
+    }
+    build_retained_sibling_plan_cold(root, shared)
+}
+
+#[cold]
+#[inline(never)]
+fn build_retained_sibling_plan_cold(root: &El, shared: &Shared) -> Option<Box<RetainedSiblingPlan>> {
+    if !root_allows_retained_sibling_reuse(root, shared) {
         return None;
     }
     let children = &shared.children;

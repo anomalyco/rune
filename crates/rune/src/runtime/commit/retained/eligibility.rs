@@ -364,7 +364,17 @@ impl RuntimeCore {
 
     /// Checks window-wide preconditions for taking `CommitKind::Retained`, returning the reason
     /// when a full `Rebuild` is required instead.
+    #[inline]
     pub(in crate::runtime) fn retained_global_blocker(&self, tx: &Tx) -> Option<RetainedFallbackReason> {
+        if !retained_region_active() {
+            return Some(RetainedFallbackReason::GlobalBlocked);
+        }
+        self.retained_global_blocker_cold(tx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retained_global_blocker_cold(&self, tx: &Tx) -> Option<RetainedFallbackReason> {
         if self.commit.commits == 0 || self.tree.nodes.is_empty() {
             return Some(RetainedFallbackReason::GlobalBlocked);
         }
@@ -422,6 +432,7 @@ impl RuntimeCore {
     /// last committed element snapshot.
     ///
     /// Returns one human-readable warning per stale region; always empty in release builds.
+    #[inline]
     pub(crate) fn verify_retained_regions(&mut self, app: &dyn ViewDriver) -> Vec<String> {
         #[cfg(not(debug_assertions))]
         {
@@ -430,75 +441,85 @@ impl RuntimeCore {
         }
         #[cfg(debug_assertions)]
         {
-            if self.commit.retained.mounted.is_empty() {
+            if !retained_region_active() {
                 return Vec::new();
             }
-            let entries: Vec<_> = self
-                .commit
-                .retained
-                .mounted
-                .values()
-                .filter(|e| {
-                    e.hub
-                        .upgrade()
-                        .is_some_and(|h| h.generation_matches(e.generation))
-                })
-                .map(|e| (e.path.clone(), e.provided.clone(), e.builder.clone(), e.snapshot.clone()))
-                .collect();
-            if entries.is_empty() {
-                return Vec::new();
-            }
-            let _blend = crate::theme::scope(self.paint.srgb_blend());
-            let _bars = crate::runtime::host_hooks::scroll_bars_scope(
-                self.host.scroll_bars.state,
-                self.host.scroll_bars.runtime_id,
-            );
-            let _verify = crate::memo::Verification::enter();
-            let base_zoom = self.host.zoom.k;
-            let base_reduced = self.reduced_motion;
-            let base_time_scale = self.time_scale;
-            let base_defaults = self.commit.defaults.clone();
-            let base_titlebar = self.titlebar_set();
-            let cues = self.kbd.access_keys.show_cues();
-            let saved_unchanged = self.commit.state_unchanged;
-            let state = app.states_ref();
-            let (m, text) = self.measurement(app, false);
-            let mut warnings = Vec::new();
-            crate::text::lend(&mut *text, || {
-                for (path, provided, builder, prev_snap) in entries {
-                    let mut sub_cx = m.fresh_cx();
-                    sub_cx.zoom = base_zoom;
-                    sub_cx.reduced_motion = base_reduced;
-                    sub_cx.time_scale = base_time_scale;
-                    sub_cx.defaults = base_defaults.clone();
-                    sub_cx.titlebar = base_titlebar;
-                    sub_cx.provided = provided.clone();
-                    let (mut fresh, _) = crate::runtime::with_provided(provided.as_ref(), || {
-                        input::focus::access_keys::with_keyboard_cues(cues, || {
-                            builder(state, sub_cx)
-                        })
-                    });
-                    if !crate::input::key_diagnostics::clean(&fresh) {
-                        let _ = crate::input::key_diagnostics::repair_at(&mut fresh, &path);
-                    }
-                    let mut cur_snap = Vec::new();
-                    crate::memo::print_el(&fresh, "", &mut cur_snap);
-                    if let Some(i) = (0..prev_snap.len().max(cur_snap.len()))
-                        .find(|&i| prev_snap.get(i) != cur_snap.get(i))
-                    {
-                        warnings.push(format!(
-                            "rune: retained region {path:?} is stale at element {i}: committed {:?}, built {:?}. Call invalidate() after mutating state it reads.",
-                            prev_snap.get(i).map_or("(none)", String::as_str),
-                            cur_snap.get(i).map_or("(none)", String::as_str),
-                        ));
-                    }
-                }
-            });
-            drop(m);
-            self.commit.state_unchanged = saved_unchanged;
-            rune_core::sort::small_sort_unstable_by(&mut warnings, |a, b| a < b);
-            warnings
+            self.verify_retained_regions_cold(app)
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[cold]
+    #[inline(never)]
+    fn verify_retained_regions_cold(&mut self, app: &dyn ViewDriver) -> Vec<String> {
+        if self.commit.retained.mounted.is_empty() {
+            return Vec::new();
+        }
+        let entries: Vec<_> = self
+            .commit
+            .retained
+            .mounted
+            .values()
+            .filter(|e| {
+                e.hub
+                    .upgrade()
+                    .is_some_and(|h| h.generation_matches(e.generation))
+            })
+            .map(|e| (e.path.clone(), e.provided.clone(), e.builder.clone(), e.snapshot.clone()))
+            .collect();
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let _blend = crate::theme::scope(self.paint.srgb_blend());
+        let _bars = crate::runtime::host_hooks::scroll_bars_scope(
+            self.host.scroll_bars.state,
+            self.host.scroll_bars.runtime_id,
+        );
+        let _verify = crate::memo::Verification::enter();
+        let base_zoom = self.host.zoom.k;
+        let base_reduced = self.reduced_motion;
+        let base_time_scale = self.time_scale;
+        let base_defaults = self.commit.defaults.clone();
+        let base_titlebar = self.titlebar_set();
+        let cues = self.kbd.access_keys.show_cues();
+        let saved_unchanged = self.commit.state_unchanged;
+        let state = app.states_ref();
+        let (m, text) = self.measurement(app, false);
+        let mut warnings = Vec::new();
+        crate::text::lend(&mut *text, || {
+            for (path, provided, builder, prev_snap) in entries {
+                let mut sub_cx = m.fresh_cx();
+                sub_cx.zoom = base_zoom;
+                sub_cx.reduced_motion = base_reduced;
+                sub_cx.time_scale = base_time_scale;
+                sub_cx.defaults = base_defaults.clone();
+                sub_cx.titlebar = base_titlebar;
+                sub_cx.provided = provided.clone();
+                let (mut fresh, _) = crate::runtime::with_provided(provided.as_ref(), || {
+                    input::focus::access_keys::with_keyboard_cues(cues, || {
+                        builder(state, sub_cx)
+                    })
+                });
+                if !crate::input::key_diagnostics::clean(&fresh) {
+                    let _ = crate::input::key_diagnostics::repair_at(&mut fresh, &path);
+                }
+                let mut cur_snap = Vec::new();
+                crate::memo::print_el(&fresh, "", &mut cur_snap);
+                if let Some(i) = (0..prev_snap.len().max(cur_snap.len()))
+                    .find(|&i| prev_snap.get(i) != cur_snap.get(i))
+                {
+                    warnings.push(format!(
+                        "rune: retained region {path:?} is stale at element {i}: committed {:?}, built {:?}. Call invalidate() after mutating state it reads.",
+                        prev_snap.get(i).map_or("(none)", String::as_str),
+                        cur_snap.get(i).map_or("(none)", String::as_str),
+                    ));
+                }
+            }
+        });
+        drop(m);
+        self.commit.state_unchanged = saved_unchanged;
+        rune_core::sort::small_sort_unstable_by(&mut warnings, |a, b| a < b);
+        warnings
     }
 }
 

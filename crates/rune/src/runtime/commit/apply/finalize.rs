@@ -319,7 +319,7 @@ impl RuntimeCore {
         self.commit
             .memo_reuse
             .commit_parked(kind == relayout::CommitKind::Rebuild, park_now_s);
-        if self.commit.retained.is_active() || kind == relayout::CommitKind::Retained {
+        if retained::retained_region_active() && (self.commit.retained.is_active() || kind == relayout::CommitKind::Retained) {
             let env_stamp = self.retained_env_stamp();
             let present_nodes = &self.tree.nodes[..present_len];
             let node_flags = || retained_node_flags(present_nodes);
@@ -445,7 +445,8 @@ impl RuntimeCore {
         self.commit.clear_settle();
         // After the commit: a new height changes the insets, which the next frame's view reads.
         self.set_titlebar(titlebar);
-        if self.commit.retained.is_active()
+        if retained::retained_region_active()
+            && self.commit.retained.is_active()
             && matches!(
                 kind,
                 relayout::CommitKind::Rebuild
