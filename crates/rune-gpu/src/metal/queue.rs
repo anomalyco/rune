@@ -234,12 +234,12 @@ impl MetalQueue {
             st.last += 1;
             let value = st.last;
             keep.stamp_submit_with_pool(value, Some(&self.0.pool));
+            if pace_chunks {
+                self.0.pace_chunk_commits(&st);
+            }
             if drawable {
                 st.held = Some(Held { cb: raw_cb, value, keep, has_external_wait });
             } else {
-                if pace_chunks {
-                    self.0.pace_chunk_commits(&st);
-                }
                 self.0.commit_pending(&mut st, Pending { value, cb: raw_cb, keep, drawable: None, has_external_wait });
             }
         }
