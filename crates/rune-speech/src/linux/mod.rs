@@ -85,7 +85,7 @@ mod client {
         }
     }
 
-    enum Cmd {
+    pub(super) enum Cmd {
         Speak { id: UtteranceId, text: String, options: SpeechOptions },
         Pause,
         Resume,
@@ -94,11 +94,11 @@ mod client {
         Shutdown(mpsc::SyncSender<()>),
     }
 
-    struct Connection {
+    pub(super) struct Connection {
         tx: mpsc::Sender<Cmd>,
         stream: Transport,
         shutting_down: Arc<AtomicBool>,
-        disconnected: Arc<AtomicBool>,
+        pub(super) disconnected: Arc<AtomicBool>,
         writer: Option<JoinHandle<()>>,
         reader: Option<JoinHandle<()>>,
     }
@@ -124,10 +124,38 @@ mod client {
         join_if_not_current(dead.reader.take());
     }
 
+    /// Marks `disconnected` and removes the matching `Connection` (`Arc::ptr_eq`) under
+    /// `conn_slot`, releasing the mutex before returning so teardown runs unlocked.
+    pub(super) fn detach_conn(conn_slot: &Mutex<Option<Connection>>, disconnected: &Arc<AtomicBool>) -> Option<Connection> {
+        let mut guard = conn_slot.lock().unwrap_or_else(|e| e.into_inner());
+        disconnected.store(true, Ordering::Release);
+        if guard.as_ref().is_some_and(|c| Arc::ptr_eq(&c.disconnected, disconnected)) { guard.take() } else { None }
+    }
+
+    /// Sends `cmd` while holding `conn_slot` if live; returns `cmd` untouched when disconnected.
+    pub(super) fn try_send_on_slot(conn_slot: &Mutex<Option<Connection>>, cmd: Cmd) -> Result<(), (Cmd, &'static str)> {
+        let guard = conn_slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = guard.as_ref().filter(|c| !c.disconnected.load(Ordering::Acquire)) else {
+            return Err((cmd, "speech-dispatcher disconnected"));
+        };
+        conn.tx.send(cmd).map_err(|mpsc::SendError(returned)| {
+            conn.disconnected.store(true, Ordering::Release);
+            (returned, "speech-dispatcher worker stopped")
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_test_conn(stream: UnixStream) -> (Connection, mpsc::Receiver<Cmd>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::channel();
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let conn = Connection { tx, stream: Transport::Unix(stream), shutting_down: Arc::new(AtomicBool::new(false)), disconnected: disconnected.clone(), writer: None, reader: None };
+        (conn, rx, disconnected)
+    }
+
     pub(crate) struct LinuxBackend {
         sink: SpeechSink,
         voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
-        conn: Mutex<Option<Connection>>,
+        conn: Arc<Mutex<Option<Connection>>>,
         spawn_attempted: AtomicBool,
         endpoint_override: Option<SsipEndpoint>,
         reply_timeout: Duration,
@@ -138,7 +166,7 @@ mod client {
             Arc::new(Self {
                 sink,
                 voices: Arc::new(Mutex::new(Arc::from([]))),
-                conn: Mutex::new(None),
+                conn: Arc::new(Mutex::new(None)),
                 spawn_attempted: AtomicBool::new(false),
                 endpoint_override: None,
                 reply_timeout: REPLY_TIMEOUT,
@@ -154,20 +182,20 @@ mod client {
         }
 
         #[cfg(test)]
-        pub(crate) fn with_endpoint_and_timeout(
-            endpoint: SsipEndpoint,
-            reply_timeout: Duration,
-            sink: SpeechSink,
-        ) -> Arc<dyn SpeechBackend> {
+        pub(crate) fn with_endpoint_and_timeout(endpoint: SsipEndpoint, reply_timeout: Duration, sink: SpeechSink) -> Arc<dyn SpeechBackend> {
+            Self::with_endpoint_and_timeout_arc(endpoint, reply_timeout, sink)
+        }
+
+        #[cfg(test)]
+        pub(super) fn with_endpoint_and_timeout_arc(endpoint: SsipEndpoint, reply_timeout: Duration, sink: SpeechSink) -> Arc<Self> {
             Arc::new(Self {
-                sink,
-                voices: Arc::new(Mutex::new(Arc::from([]))),
-                conn: Mutex::new(None),
-                spawn_attempted: AtomicBool::new(true),
-                endpoint_override: Some(endpoint),
-                reply_timeout,
+                sink, voices: Arc::new(Mutex::new(Arc::from([]))), conn: Arc::new(Mutex::new(None)),
+                spawn_attempted: AtomicBool::new(true), endpoint_override: Some(endpoint), reply_timeout,
             })
         }
+
+        #[cfg(test)]
+        pub(super) fn has_conn(&self) -> bool { self.conn.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
 
         fn ensure_connected(&self) -> Result<(), SpeechError> {
             loop {
@@ -212,13 +240,14 @@ mod client {
                 })
                 .map_err(|e| SpeechError::Unavailable(format!("spawn SSIP reader: {e}")))?;
 
+            let w_conn = self.conn.clone();
             let w_disc = disconnected.clone();
             let w_voices = self.voices.clone();
             let w_sink = self.sink.clone();
             let writer = thread::Builder::new()
                 .name("rune-speech-ssip-write".into())
                 .spawn(move || {
-                    writer_loop(writer_stream, cmd_rx, reply_rx, pending_id, w_disc, w_voices, w_sink, ready_tx, reply_timeout)
+                    writer_loop(writer_stream, cmd_rx, reply_rx, pending_id, w_conn, w_disc, w_voices, w_sink, ready_tx, reply_timeout)
                 })
                 .map_err(|e| SpeechError::Unavailable(format!("spawn SSIP writer: {e}")))?;
 
@@ -289,15 +318,16 @@ mod client {
             ))
         }
 
-        fn send_cmd(&self, cmd: Cmd) -> Result<(), SpeechError> {
-            self.ensure_connected()?;
-            let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(conn) = guard.as_ref() else {
-                return Err(SpeechError::Unavailable("speech-dispatcher disconnected".into()));
-            };
-            conn.tx
-                .send(cmd)
-                .map_err(|_| SpeechError::Unavailable("speech-dispatcher worker stopped".into()))
+        fn send_cmd(&self, mut cmd: Cmd) -> Result<(), SpeechError> {
+            for attempt in 0..2 {
+                self.ensure_connected()?;
+                match try_send_on_slot(&self.conn, cmd) {
+                    Ok(()) => return Ok(()),
+                    Err((_, msg)) if attempt == 1 => return Err(SpeechError::Unavailable(msg.into())),
+                    Err((returned, _)) => cmd = returned,
+                }
+            }
+            Err(SpeechError::Unavailable("speech-dispatcher disconnected".into()))
         }
     }
 
@@ -338,7 +368,7 @@ mod client {
 
         fn stop(&self) {
             let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(conn) = guard.as_ref() {
+            if let Some(conn) = guard.as_ref() && !conn.disconnected.load(Ordering::Acquire) {
                 let _ok = conn.tx.send(Cmd::Stop).is_ok();
             }
         }
@@ -553,6 +583,7 @@ mod client {
         cmd_rx: mpsc::Receiver<Cmd>,
         reply_rx: mpsc::Receiver<SsipReply>,
         pending_id: Arc<Mutex<Option<UtteranceId>>>,
+        conn_slot: Arc<Mutex<Option<Connection>>>,
         disconnected: Arc<AtomicBool>,
         voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
         sink: SpeechSink,
@@ -608,11 +639,12 @@ mod client {
                 }
             }
         };
-        let reset_conn = |s: &Transport| {
-            disconnected.store(true, Ordering::Release);
+        let disconnect = |s: &Transport| {
+            // Detach before dropping/shutdown/callbacks/drain so every Ok send is drained.
+            drop(detach_conn(&conn_slot, &disconnected));
             s.shutdown_both();
-            drain_buffered();
         };
+        let reset_conn = |s: &Transport| { disconnect(s); drain_buffered(); };
 
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
@@ -624,8 +656,7 @@ mod client {
                         let report = !pending_armed || still_pending;
                         match err {
                             SsipError::Transport(speech_err) => {
-                                disconnected.store(true, Ordering::Release);
-                                stream.shutdown_both();
+                                disconnect(&stream);
                                 if report { sink.on_failed(id, speech_err); }
                                 drain_buffered();
                                 break;
