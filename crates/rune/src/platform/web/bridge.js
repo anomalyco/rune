@@ -6393,10 +6393,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths) {
     const s = (scale > 0 && Number.isFinite(scale))
         ? scale
         : (globalThis.devicePixelRatio > 0 ? globalThis.devicePixelRatio : 1);
-    const snap = v => {
-        const n = Math.round(v * s) / s;
-        return n === 0 ? 0 : n;
-    };
+    const snap = v => (Math.round(v * s) / s) || 0;
     const cpStr = clipPaths || '';
     let clipCursor = 0;
     let needsReclaim = false;
@@ -6422,6 +6419,11 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths) {
         }
         const slot = h.nativeViewSlots.get(id);
         if (!slot) continue;
+        if (!h.nativeViews || slot.clipEl.parentElement !== h.nativeViews) {
+            if (h.nativeViewFocusedId === id) h.nativeViewFocusedId = null;
+            h.nativeViewSlots.delete(id);
+            continue;
+        }
         const cur = slot.cur;
         const cs = slot.clipEl.style;
 
@@ -6459,7 +6461,9 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths) {
             needsReclaim = true;
         }
 
-        const ct = `translate3d(${snap(cx)}px,${snap(cy)}px,0)`;
+        const scx = snap(cx);
+        const scy = snap(cy);
+        const ct = `translate3d(${scx}px,${scy}px,0)`;
         const cwStr = `${cw}px`;
         const chStr = `${ch}px`;
         const vis = occ ? 'hidden' : 'visible';
@@ -6479,7 +6483,9 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths) {
         if (cur.inert !== nextInert) { cur.inert = nextInert; slot.clipEl.inert = nextInert; }
 
         const is = slot.containerEl.style;
-        const it = `translate3d(${snap(ix)}px,${snap(iy)}px,0)`;
+        const six = (snap(cx + ix) - scx) || 0;
+        const siy = (snap(cy + iy) - scy) || 0;
+        const it = `translate3d(${six}px,${siy}px,0)`;
         const iwStr = `${iw}px`;
         const ihStr = `${ih}px`;
         const rStr = rad >= 0.05 ? `${rad}px` : '';

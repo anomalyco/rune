@@ -9628,6 +9628,92 @@ test('syncNativeViews diffs styles without cssText rewrites, snaps DPR, handles 
     }
 });
 
+test('syncNativeViews skips stale re-parented slots without mutating new owner or desyncing clipPaths, and avoids 1px clipped content jitter', () => {
+    const { h: hA, doc } = setup();
+    const canvasB = doc.createElement('canvas');
+    doc.body.append(canvasB);
+    const hB = bridge.mount(canvasB, () => {}, false, false, false, 'data-testid');
+    try {
+        const makeEl = id => {
+            const clipEl = doc.createElement('div');
+            clipEl.setAttribute('data-rune-native-view-id', String(id));
+            const containerEl = doc.createElement('div');
+            containerEl.setAttribute('data-rune-native-view-container', '');
+            clipEl.insertBefore(containerEl, null);
+            return { clipEl, containerEl };
+        };
+
+        // (a1) Canvas B adopts slot 1 before canvas A emits HIDE: B's wrapper stays untouched.
+        const s1 = makeEl('1');
+        bridge.attachNativeView(hA, '1', s1.clipEl, s1.containerEl);
+        syncNv(hA, [{ id: '1', c: [0, 0, 100, 50], i: [0, 0, 100, 50], z: 1 }]);
+        hA.nativeViewFocusedId = '1';
+
+        bridge.attachNativeView(hB, '1', s1.clipEl, s1.containerEl);
+        syncNv(hB, [{ id: '1', c: [30, 40, 200, 90], i: [0, 0, 200, 90], z: 3 }]);
+        assert.equal(s1.clipEl.parentElement, hB.nativeViews);
+
+        syncNv(hA, [{ id: '1', hide: true }]);
+        assert.equal(hA.nativeViewSlots.has('1'), false);
+        assert.equal(hA.nativeViewFocusedId, null);
+        assert.equal(s1.clipEl.parentElement, hB.nativeViews);
+        assert.equal(s1.clipEl.style.display, 'block');
+        assert.equal(s1.clipEl.style.pointerEvents, 'auto');
+        assert.equal(s1.clipEl.inert, false);
+        assert.equal(s1.clipEl.style.transform, 'translate3d(30px,40px,0)');
+
+        // (a2) Canvas B adopts slot 2 before canvas A emits a clip-path update followed by valid slot 3:
+        // slot 2 is untouched by A, A drops slot 2 + focus, and slot 3 still gets its exact clipPath.
+        const s2 = makeEl('2');
+        const s3 = makeEl('3');
+        bridge.attachNativeView(hA, '2', s2.clipEl, s2.containerEl);
+        bridge.attachNativeView(hA, '3', s3.clipEl, s3.containerEl);
+        syncNv(hA, [
+            { id: '2', c: [0, 0, 80, 40], i: [0, 0, 80, 40], z: 1 },
+            { id: '3', c: [0, 50, 80, 40], i: [0, 0, 80, 40], z: 2 },
+        ]);
+        hA.nativeViewFocusedId = '2';
+
+        bridge.attachNativeView(hB, '2', s2.clipEl, s2.containerEl);
+        syncNv(hB, [{ id: '2', c: [12, 16, 150, 70], i: [0, 0, 150, 70], cp: 'inset(5%)', z: 4 }]);
+
+        syncNv(hA, [
+            { id: '2', c: [99, 99, 10, 10], i: [0, 0, 10, 10], cp: 'inset(40%)', z: 1 },
+            { id: '3', c: [0, 50, 80, 40], i: [0, 0, 80, 40], cp: 'inset(15%)', z: 2 },
+        ]);
+        assert.equal(hA.nativeViewSlots.has('2'), false);
+        assert.equal(hA.nativeViewFocusedId, null);
+        assert.equal(s2.clipEl.style.transform, 'translate3d(12px,16px,0)');
+        assert.equal(s2.clipEl.style.clipPath, 'inset(5%)');
+        assert.equal(s3.clipEl.style.clipPath, 'inset(15%)');
+
+        // (b) Fractional clip move with constant content origin (cx + ix, cy + iy) preserves scx + six and scy + siy.
+        const parseT = el => {
+            const m = /^translate3d\((-?[\d.]+)px,(-?[\d.]+)px,0\)$/.exec(el.style.transform);
+            assert.ok(m, `unexpected transform: ${el.style.transform}`);
+            assert.ok(!el.style.transform.includes('-0px'), `must not emit -0px: ${el.style.transform}`);
+            return [Number(m[1]), Number(m[2])];
+        };
+        for (const [scale, contentX, contentY, clips] of [
+            [2, 10.2, 20.2, [[10.0, 20.0], [10.3, 20.3], [10.4, 20.1], [10.6, 20.6]]],
+            [1.5, 10.2, 15.2, [[10.0, 15.0], [10.4, 15.4], [10.5, 15.1], [10.7, 15.6]]],
+        ]) {
+            const expectedX = Math.round(contentX * scale) / scale;
+            const expectedY = Math.round(contentY * scale) / scale;
+            for (const [cx, cy] of clips) {
+                syncNv(hA, [{ id: '3', c: [cx, cy, 80, 40], i: [contentX - cx, contentY - cy, 80, 40], cpChanged: false, z: 2 }], { scale });
+                const [scx, scy] = parseT(s3.clipEl);
+                const [six, siy] = parseT(s3.containerEl);
+                assert.ok(Math.abs((scx + six) - expectedX) < 1e-12, `scale=${scale} cx=${cx}: ${scx}+${six} != ${expectedX}`);
+                assert.ok(Math.abs((scy + siy) - expectedY) < 1e-12, `scale=${scale} cy=${cy}: ${scy}+${siy} != ${expectedY}`);
+            }
+        }
+    } finally {
+        bridge.destroy(hA);
+        bridge.destroy(hB);
+    }
+});
+
 test('nativeViews focus handoff handles Enter, Refused, ClickedIn, iframe blur, TabbedOut, Reclaim, and external blur', async () => {
     const { h, doc, win, canvas, events } = setup();
     try {
