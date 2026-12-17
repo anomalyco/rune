@@ -1,13 +1,13 @@
 //! Iterative `O(dirty)` uniform fixed-track CSS Grid fast path.
 
 use crate::geom::{AvailableSpace, Line, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
-use crate::length::{CompactLength, MAX_GRID_TRACKS};
+use crate::length::MAX_GRID_TRACKS;
 use crate::scratch::{
     apply_alignment_fallback, compute_alignment_offset, compute_scrollable_overflow_contribution,
     sum_axis_gaps,
 };
 use crate::solver::{LayoutSolver, StepOutcome};
-use crate::store::{SlotId, SlotMeta};
+use crate::store::SlotId;
 use crate::store::uniform::{
     MAX_UNIFORM_GRID_DIRTY, OverflowEdges, UniformDirtyState, UniformGridCache, UniformGridSig,
     inspect_uniform_auto, inspect_uniform_axis, is_uniform_grid_child, is_uniform_grid_container,
@@ -56,94 +56,6 @@ fn is_valid_uniform_child(cs: &LayoutStyle) -> bool {
         && !cs.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
-fn fixed_non_neg_len(r: CompactLength) -> Option<f32> {
-    (r.tag() == CompactLength::LENGTH_TAG)
-        .then(|| r.value())
-        .filter(|&v| v >= 0.0 && !v.is_sign_negative() && v.is_finite())
-}
-
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
-fn definite_uniform_child_height(cs: &LayoutStyle, has_ctx: bool) -> Option<f32> {
-    if has_ctx
-        || !is_valid_uniform_child(cs)
-        || cs.box_sizing() != BoxSizing::BorderBox
-        || cs.is_replaced()
-        || cs.is_compressible_replaced()
-        || cs.scrollbar_width() != 0.0
-        || !cs.min_size().height.is_auto()
-        || !cs.max_size().height.is_auto()
-    {
-        return None;
-    }
-    let m = cs.margin();
-    if fixed_non_neg_len(m.top.into_raw()) != Some(0.0)
-        || fixed_non_neg_len(m.bottom.into_raw()) != Some(0.0)
-    {
-        return None;
-    }
-    let h = fixed_non_neg_len(cs.size().height.into_raw())?;
-    let (p, b) = (cs.padding(), cs.border());
-    let pb_h = fixed_non_neg_len(p.top.into_raw())?
-        + fixed_non_neg_len(b.top.into_raw())?
-        + fixed_non_neg_len(p.bottom.into_raw())?
-        + fixed_non_neg_len(b.bottom.into_raw())?;
-    (h >= pb_h).then_some(h)
-}
-
-fn infer_uniform_auto_row_h(
-    styles: &[LayoutStyle],
-    meta: &[SlotMeta],
-    curr_children: &[u32],
-    cached: Option<&UniformGridCache>,
-    c_start: u32,
-    count: usize,
-) -> Option<f32> {
-    let start = c_start as usize;
-    if let Some(ug) = cached
-        && ug.sig.child_count == count
-        && ug.sig.flow.is_row()
-        && let Some(dirty_slice) = ug.dirty.dirty_slice()
-    {
-        let cand_h = f32::from_bits(ug.sig.row_h_bits);
-        if cand_h.is_finite() && cand_h >= 0.0 && !cand_h.is_sign_negative() {
-            let mut in_bounds = true;
-            let mut all_match = true;
-            for &ord in dirty_slice {
-                if (ord as usize) >= count {
-                    in_bounds = false;
-                    break;
-                }
-                let ci = curr_children[start + ord as usize] as usize;
-                let Some(h) = definite_uniform_child_height(&styles[ci], meta[ci].has_context()) else {
-                    return None;
-                };
-                if h.to_bits() != ug.sig.row_h_bits {
-                    if dirty_slice.len() < count {
-                        return None;
-                    }
-                    all_match = false;
-                }
-            }
-            if in_bounds && all_match {
-                return Some(cand_h);
-            }
-        }
-    }
-    let first_ci = curr_children[start] as usize;
-    let first_h = definite_uniform_child_height(&styles[first_ci], meta[first_ci].has_context())?;
-    let first_bits = first_h.to_bits();
-    for &raw_ci in &curr_children[start + 1..start + count] {
-        let ci = raw_ci as usize;
-        if definite_uniform_child_height(&styles[ci], meta[ci].has_context())
-            .is_none_or(|h| h.to_bits() != first_bits)
-        {
-            return None;
-        }
-    }
-    Some(first_h)
-}
-
 pub(super) fn try_enter_uniform_grid(
     solver: &mut LayoutSolver<'_, '_>,
     node: SlotId,
@@ -177,18 +89,8 @@ pub(super) fn try_enter_uniform_grid(
     let gap_w = gap_w_raw.resolve_or_zero(inner_w).max(0.0);
     let gap_h = gap_h_raw.resolve_or_zero(inner_h).max(0.0);
 
-    let node_key = node.0 as u64;
-    let min_sz = st.min_size().maybe_resolve(inputs.parent_size);
-    let max_sz = st.max_size().maybe_resolve(inputs.parent_size);
-    let min_h_is_auto = st.min_size().height.is_auto();
-    let max_h_is_auto = st.max_size().height.is_auto();
-    let align_items = st.align_items();
-    let justify_items = st.justify_items();
-    let align_content = st.align_content();
-    let justify_content = st.justify_content();
     let auto_c = inspect_uniform_auto(gs.auto_cols())?;
     let auto_r = inspect_uniform_auto(gs.auto_rows())?;
-    let mut children_validated = false;
     let (cols, col_w, rows, row_h) = if flow.is_row() {
         let (ec, cw) = inspect_uniform_axis(gs.cols.as_ref())??;
         let ec = ec.min(MAX_GRID_TRACKS);
@@ -204,48 +106,7 @@ pub(super) fn try_enter_uniform_grid(
                     return None;
                 }
             }
-            None => match auto_r {
-                Some(h) => (needed_r, h),
-                None => {
-                    // Infer uniform implicit row height when every child is a non-measured,
-                    // definite-height BorderBox item and auto tracks cannot stretch vertically
-                    // (avoiding stale container `grid_auto_rows` across variable-height remounts).
-                    let may_stretch_h = matches!(
-                        align_content.keyword(),
-                        AlignContentKeyword::Normal | AlignContentKeyword::Stretch
-                    ) && (known.height.is_some()
-                        || (!min_h_is_auto && min_sz.height.is_none_or(|mh| !mh.is_finite() || mh > 0.0)));
-                    if needed_r > MAX_GRID_TRACKS
-                        || align_items.keyword == AlignItemsKeyword::Baseline
-                        || may_stretch_h
-                        || !max_h_is_auto
-                    {
-                        if !solver.store.uniform_grids.is_empty() {
-                            solver.store.uniform_grids.remove(&node_key);
-                        }
-                        return None;
-                    }
-                    let cached = (!solver.store.uniform_grids.is_empty())
-                        .then(|| solver.store.uniform_grids.get(&node_key))
-                        .flatten();
-                    let inferred = infer_uniform_auto_row_h(
-                        &solver.store.styles,
-                        &solver.store.meta,
-                        &solver.store.curr_children,
-                        cached,
-                        c_start,
-                        count,
-                    );
-                    let Some(h) = inferred else {
-                        if !solver.store.uniform_grids.is_empty() {
-                            solver.store.uniform_grids.remove(&node_key);
-                        }
-                        return None;
-                    };
-                    children_validated = true;
-                    (needed_r, h)
-                }
-            },
+            None => (needed_r, auto_r?),
         };
         (ec, cw, er, rh)
     } else {
@@ -270,8 +131,13 @@ pub(super) fn try_enter_uniform_grid(
 
     let tracks_w = cols as f32 * col_w + sum_axis_gaps(gap_w, cols);
     let tracks_h = rows as f32 * row_h + sum_axis_gaps(gap_h, rows);
+    let min_sz = st.min_size().maybe_resolve(inputs.parent_size);
+    let max_sz = st.max_size().maybe_resolve(inputs.parent_size);
     let outer_w = super::resolve_outer_axis(known.width, tracks_w, inset_sum.width, min_sz.width, max_sz.width);
     let outer_h = super::resolve_outer_axis(known.height, tracks_h, inset_sum.height, min_sz.height, max_sz.height);
+    let node_key = node.0 as u64;
+    let align_content = st.align_content();
+    let justify_content = st.justify_content();
     let sig = UniformGridSig {
         child_count: count,
         cols: cols as u32,
@@ -284,17 +150,16 @@ pub(super) fn try_enter_uniform_grid(
         border_bits: rect_bits(border),
         outer_w_bits: outer_w.to_bits(),
         outer_h_bits: outer_h.to_bits(),
-        align_items,
-        justify_items,
+        align_items: st.align_items(),
+        justify_items: st.justify_items(),
         align_content,
         justify_content,
         flow,
     };
     if inputs.run_mode == RunMode::ComputeSize {
-        let mut validated = children_validated;
+        let mut validated = false;
         let mut invalid = false;
-        if !validated
-            && let Some(ug) = solver.store.uniform_grids.get(&node_key)
+        if let Some(ug) = solver.store.uniform_grids.get(&node_key)
             && ug.sig == sig
             && let Some(dirty_slice) = ug.dirty.dirty_slice()
         {
@@ -357,14 +222,16 @@ pub(super) fn try_enter_uniform_grid(
         && ug.overflow.finite
         && let Some(dirty_slice) = ug.dirty.dirty_slice()
     {
-        let mut ok = dirty_slice.iter().all(|&ord| (ord as usize) < count);
-        if ok && !children_validated {
-            for &ord in dirty_slice {
-                let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + ord as usize] as usize];
-                if !is_valid_uniform_child(cs) {
-                    ok = false;
-                    break;
-                }
+        let mut ok = true;
+        for &ord in dirty_slice {
+            if (ord as usize) >= count {
+                ok = false;
+                break;
+            }
+            let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + ord as usize] as usize];
+            if !is_valid_uniform_child(cs) {
+                ok = false;
+                break;
             }
         }
         if ok {
@@ -404,13 +271,11 @@ pub(super) fn try_enter_uniform_grid(
     }
 
     // Validate all children for full uniform pass.
-    if !children_validated {
-        for k in 0..count {
-            let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
-            if !is_valid_uniform_child(cs) {
-                solver.store.uniform_grids.remove(&node_key);
-                return None;
-            }
+    for k in 0..count {
+        let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
+        if !is_valid_uniform_child(cs) {
+            solver.store.uniform_grids.remove(&node_key);
+            return None;
         }
     }
 
