@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -300,7 +300,16 @@ spellcheck = ["full-runtime", "dep:rune-spell", "rune-el/spellcheck"]
 # `default-features = false` so lean builds omit `rune-edit`, leave `EDIT_HOOK` unregistered,
 # and compile a minimal stub module while keeping `Key`, `KeyEvent`, `Mods`, and `KeyPlatform`
 # from `rune-core`.
-text-edit = ["full-runtime", "dep:rune-edit", "rune-el/text-edit"]
+text-edit = ["full-runtime", "text-selection", "dep:rune-edit", "rune-el/text-edit"]
+# Selectable text, caret browsing, inline text links, image/link/selection context menus,
+# touch selection handles, highlight layout queries, `Cx::mark_texts`, `positioned_text`
+# selection/highlight painting, and bounded incremental virtual-selection copy
+# (`runtime::selection`, `runtime::selection_rects_host`, and the 12 `runtime::virtual_list`
+# selection files mounted by `selection::selectable`). On by default, implied by `text-edit`,
+# and enabled in unit-test builds; disable with `default-features = false` so lean builds
+# leave `SELECTION_HOOK` unregistered and compile thin no-op stubs while keeping all public
+# `El`/`Tx`/`Runtime` APIs, clipboard/paste queues, and `App::on_ime` intact.
+text-selection = ["full-runtime"]
 # Virtualized list, column, grid, and item windowing, overscan fill pacing, and enclosing-growth
 # scroll anchoring (`El::virtualize`, `El::virtual_rows*`, `El::virtual_cols*`,
 # `El::virtual_grid*`, `El::virtual_items`). On by default and enabled in unit-test builds;
@@ -544,7 +553,7 @@ required-features = ["virtual-list"]
 
 [[test]]
 name = "integration"
-required-features = ["devtools", "desktop-shell", "virtual-list"]
+required-features = ["devtools", "desktop-shell", "text-selection", "virtual-list"]
 
 [[test]]
 name = "pixel_stability"
@@ -574,7 +583,7 @@ required-features = ["devtools"]
 
 [[test]]
 name = "public_api"
-required-features = ["virtual-list"]
+required-features = ["text-selection", "virtual-list"]
 
 [[test]]
 name = "alloc"
@@ -585,7 +594,7 @@ name = "heap_trim_custom_alloc"
 
 [[test]]
 name = "layer_hook_unregistered"
-required-features = ["virtual-list"]
+required-features = ["text-selection", "virtual-list"]
 
 [[test]]
 name = "macos_harness"

@@ -413,6 +413,7 @@ impl PointerState {
         self.press.hold(held);
         self.hover_dirty = true;
     }
+    #[cfg_attr(not(any(feature = "text-selection", test)), allow(dead_code))]
     pub(in crate::runtime) fn clear_press_link(&mut self) {
         if let Some(h) = self.press.held_mut() {
             h.link = None;
@@ -572,6 +573,7 @@ impl PointerState {
     }
 
     #[inline]
+    #[cfg_attr(not(any(feature = "text-selection", test)), allow(dead_code))]
     pub(in crate::runtime) fn take_link_hover_gone(
         &mut self,
         path: &str,

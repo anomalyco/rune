@@ -34,7 +34,9 @@ use crate::flight::{TextFlight, transformed};
 use crate::render::KIND_EFFECT;
 use crate::render::{Instance, KIND_DASHED, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, NO_CLIP};
 use crate::shape::{LineCap, Op, Shape};
-use crate::text::{Deco, PaintedDeco, GlyphQuad, TextFlow, TextLayout, TextSystem};
+#[cfg(any(feature = "text-selection", test))]
+use crate::text::Deco;
+use crate::text::{PaintedDeco, GlyphQuad, TextFlow, TextLayout, TextSystem};
 use event_log::log_event;
 
 #[inline(always)]
@@ -128,6 +130,10 @@ pub use rest::{
     runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
 };
 mod scroll;
+#[cfg(any(feature = "text-selection", test))]
+pub(crate) mod selection;
+#[cfg(not(any(feature = "text-selection", test)))]
+#[path = "runtime/selection/stub/mod.rs"]
 pub(crate) mod selection;
 pub(crate) mod semantic;
 pub(crate) mod shared_state;
@@ -272,7 +278,9 @@ pub(crate) use selection::highlight_reads::HighlightReadRequest;
 pub use selection::highlight_reads::{HighlightAnchor, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery};
 pub use selection::image_menu::ImageMenu;
 pub use selection::text_marks::TextMark;
-use selection::{caret, click as input_click, links, select_all, text_marks};
+#[cfg(any(feature = "text-selection", test))]
+use selection::select_all;
+use selection::{caret, click as input_click, links, text_marks};
 
 use virtual_list::{fill as virtual_fill, row_reorder};
 
@@ -645,9 +653,12 @@ mod tests;
 #[cfg(any(not(any(target_os = "ios", target_os = "android")), test))]
 pub(crate) use scroll::x::WheelScrollDelta;
 
+#[cfg(any(feature = "text-selection", test))]
 #[path = "runtime/selection/rects.rs"]
 #[allow(dead_code, unused_imports)]
 pub(crate) mod selection_rects_host;
+#[cfg(not(any(feature = "text-selection", test)))]
+pub(crate) use selection::rects_stub as selection_rects_host;
 
 pub(crate) mod host_hooks;
 mod host_hooks_bootstrap;

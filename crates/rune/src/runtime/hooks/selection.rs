@@ -9,7 +9,14 @@
 //! When an application never uses selectable text, inputs, links, or image menus, Thin LTO folds
 //! `SELECTION_HOOK.get()` to `None` and dead-strips `runtime::selection` (including
 //! `image_menu.rs`'s `PopupMenu`/`FileDialog`/`Clipboard` roots, `freeze.rs`, caret browsing, and
-//! selection paint/copy machinery) automatically with zero feature-flag friction.
+//! selection paint/copy machinery) automatically with zero feature-flag friction. When the
+//! `text-selection` feature is disabled outside unit-test builds, `SELECTION_HOOK` is omitted and
+//! `selection()` unconditionally returns `None`.
+
+#![cfg_attr(
+    not(any(feature = "text-selection", test)),
+    allow(dead_code, unused_imports)
+)]
 
 use super::HookSlot;
 use crate::KeyEvent;
@@ -89,8 +96,10 @@ pub(in crate::runtime) struct SelectionHooks {
         fn(&mut RuntimeCore, &mut dyn AppDriver, crate::runtime::field_menu::EditAction) -> bool,
 }
 
+#[cfg(any(feature = "text-selection", test))]
 static SELECTION_HOOK: HookSlot<SelectionHooks> = HookSlot::new();
 
+#[cfg(any(feature = "text-selection", test))]
 #[cfg(any(target_os = "ios", target_os = "windows", test))]
 fn can_perform_selection_edit_action_impl(
     rt: &RuntimeCore,
@@ -103,6 +112,7 @@ fn can_perform_selection_edit_action_impl(
     }
 }
 
+#[cfg(any(feature = "text-selection", test))]
 #[cfg(any(target_os = "ios", target_os = "windows", test))]
 fn perform_selection_edit_action_impl(
     rt: &mut RuntimeCore,
@@ -134,16 +144,20 @@ fn perform_selection_edit_action_impl(
 /// Registers the text-selection and image/link context-menu subsystem hooks on first use.
 #[inline]
 pub(crate) fn register_selection() {
-    // Mirror direct registrations into the latch so `el::set_selectable_if_hooked` sees them
-    // without depending on `runtime::hooks`. Kept outside `register_selection_cold` so Thin LTO
-    // sees no store cycle when selection is unused.
-    crate::el::used::USED_SELECTION.store(true, std::sync::atomic::Ordering::Relaxed);
-    if SELECTION_HOOK.get().is_some() {
-        return;
+    #[cfg(any(feature = "text-selection", test))]
+    {
+        // Mirror direct registrations into the latch so `el::set_selectable_if_hooked` sees them
+        // without depending on `runtime::hooks`. Kept outside `register_selection_cold` so Thin LTO
+        // sees no store cycle when selection is unused.
+        crate::el::used::USED_SELECTION.store(true, std::sync::atomic::Ordering::Relaxed);
+        if SELECTION_HOOK.get().is_some() {
+            return;
+        }
+        register_selection_cold();
     }
-    register_selection_cold();
 }
 
+#[cfg(any(feature = "text-selection", test))]
 #[cold]
 #[inline(never)]
 fn register_selection_cold() {
@@ -186,19 +200,29 @@ fn register_selection_cold() {
 /// Returns `true` if the selection subsystem hook has already been registered in this process.
 #[inline(always)]
 pub(crate) fn selection_registered() -> bool {
-    SELECTION_HOOK.get().is_some() || crate::el::used::selection_used()
+    #[cfg(any(feature = "text-selection", test))]
+    {
+        SELECTION_HOOK.get().is_some() || crate::el::used::selection_used()
+    }
+    #[cfg(not(any(feature = "text-selection", test)))]
+    {
+        false
+    }
 }
 
 /// Returns the registered selection subsystem hooks, or `None` if no selectable text, input, link,
 /// or image-menu API has been used in this process.
 #[inline(always)]
 pub(in crate::runtime) fn selection() -> Option<&'static SelectionHooks> {
-    if let Some(h) = SELECTION_HOOK.get() {
-        return Some(h);
-    }
-    if crate::el::used::selection_used() {
-        register_selection_cold();
-        return SELECTION_HOOK.get();
+    #[cfg(any(feature = "text-selection", test))]
+    {
+        if let Some(h) = SELECTION_HOOK.get() {
+            return Some(h);
+        }
+        if crate::el::used::selection_used() {
+            register_selection_cold();
+            return SELECTION_HOOK.get();
+        }
     }
     None
 }
@@ -221,6 +245,7 @@ pub(in crate::runtime) fn apply_frozen_in_flatten(
         return None;
     }
     let Some(h) = selection() else {
+        #[cfg(any(feature = "text-selection", test))]
         debug_assert!(
             false,
             "apply_frozen_in_flatten dispatched with non-empty frozen map without selection hook registered"
@@ -256,6 +281,7 @@ pub(in crate::runtime) fn apply_frozen_offscreen(
         return;
     }
     let Some(h) = selection() else {
+        #[cfg(any(feature = "text-selection", test))]
         debug_assert!(
             false,
             "apply_frozen_offscreen dispatched with non-empty frozen map without selection hook registered"
@@ -450,6 +476,7 @@ impl RuntimeCore {
         from_change: bool,
     ) {
         let Some(h) = selection() else {
+            #[cfg(any(feature = "text-selection", test))]
             debug_assert!(
                 false,
                 "apply_select_request dispatched without selection hook registered"
