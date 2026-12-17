@@ -166,13 +166,14 @@ impl SpanStyle {
     pub fn span_letter_spacing(&self) -> Option<f32> { self.letter_spacing.map(FinitePt::get) }
     pub const fn span_lang(&self) -> Option<Language> { self.lang }
     pub fn has_effect(&self) -> bool {
-        self.family.is_some()
-            || !self.features.is_empty()
-            || self.baseline_offset.is_some()
-            || self.expand_line_height.is_some()
-            || self.line_height_mode.is_some()
-            || self.letter_spacing.is_some()
-            || self.lang.is_some()
+        self.start < self.end
+            && (self.family.is_some()
+                || !self.features.is_empty()
+                || self.baseline_offset.is_some()
+                || self.expand_line_height.is_some()
+                || self.line_height_mode.is_some()
+                || self.letter_spacing.is_some()
+                || self.lang.is_some())
     }
     pub fn with_range(&self, start: u32, end: u32) -> Self {
         let mut copy = self.clone();
@@ -180,7 +181,20 @@ impl SpanStyle {
         copy.end = end;
         copy
     }
-    pub fn for_text_input(&self) -> Option<Self> { self.has_effect().then(|| self.clone()) }
+    pub fn for_text_input(&self) -> Option<Self> {
+        let out = Self {
+            start: self.start,
+            end: self.end,
+            family: self.family.clone(),
+            features: self.features.clone(),
+            baseline_offset: None,
+            expand_line_height: None,
+            line_height_mode: None,
+            letter_spacing: self.letter_spacing,
+            lang: self.lang,
+        };
+        out.has_effect().then_some(out)
+    }
     pub fn heap_bytes(&self) -> usize {
         let fam = match &self.family { Some(SpanFamily::Named(s)) => s.capacity(), _ => 0 };
         fam + self.features.capacity() * std::mem::size_of::<([u8; 4], u16)>()

@@ -1,12 +1,22 @@
-use crate::edit::{Ime, TextEdit};
-use crate::el::{El, LineFill, el, text_input};
-use crate::text::{LineHeightMode, SpanFamily, SpanStyle, TextDecoration};
-use crate::{Color, Span, TextStyle, Tx};
+#[cfg(feature = "text-edit")]
+use crate::edit::Ime;
+use crate::edit::TextEdit;
+#[cfg(feature = "text-edit")]
+use crate::el::{El, el};
+use crate::el::{LineFill, text_input};
+#[cfg(feature = "text-edit")]
+use crate::text::SpanFamily;
+use crate::text::{LineHeightMode, SpanStyle, TextDecoration};
+#[cfg(feature = "text-edit")]
+use crate::Tx;
+use crate::{Color, Span, TextStyle};
 
 const RED: Color = Color { r: 1.0, g: 0.2, b: 0.2, a: 1.0 };
 const BLUE: Color = Color { r: 0.2, g: 0.4, b: 1.0, a: 1.0 };
 const GREEN: Color = Color { r: 0.2, g: 0.8, b: 0.3, a: 1.0 };
 
+// `edit_stub` keeps concealed ranges and IME preedit intentionally inert without `text-edit`.
+#[cfg(feature = "text-edit")]
 #[test]
 fn sync_input_rich_matches_per_span_mapping_for_512_concealed_ranges_and_styled_spans_in_preedit() {
     let count = 512usize;
@@ -238,4 +248,14 @@ fn sync_input_rich_drops_mapped_decorations_when_masked_and_keeps_them_when_reve
         rts.cold.span_styles,
         vec![SpanStyle::new(0, 6).family("IBM Plex Mono")],
     );
+    assert!(
+        SpanStyle::new(0, 6)
+            .baseline_offset(4.0)
+            .expand_line_height(true)
+            .line_height_mode(LineHeightMode::Absolute)
+            .for_text_input()
+            .is_none()
+    );
+    assert!(!SpanStyle::new(3, 3).family("IBM Plex Mono").has_effect());
+    assert!(SpanStyle::new(3, 3).family("IBM Plex Mono").for_text_input().is_none());
 }

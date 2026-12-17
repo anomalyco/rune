@@ -242,8 +242,22 @@ impl TextEdit {
     pub fn force_dir(&mut self, _flow: Flow) {}
     pub fn clear_dir(&mut self) {}
 
+    fn clamp_display_range(&self, start: usize, end: usize) -> Option<(u32, u32)> {
+        if self.is_masked() || start >= end {
+            return None;
+        }
+        let s = self.text.floor_char_boundary(start);
+        let e = self.text.floor_char_boundary(end);
+        if s >= e {
+            return None;
+        }
+        let (Ok(s), Ok(e)) = (u32::try_from(s), u32::try_from(e)) else {
+            return None;
+        };
+        Some((s, e))
+    }
     pub fn map_range_to_display(&self, start: usize, end: usize) -> Vec<(u32, u32)> {
-        if start < end { vec![(start as u32, end as u32)] } else { Vec::new() }
+        self.clamp_display_range(start, end).map_or_else(Vec::new, |r| vec![r])
     }
     pub fn rich_display_specs(
         &self,
@@ -256,10 +270,14 @@ impl TextEdit {
     pub fn for_each_display_range_in(
         &self,
         _map: &DisplayMap,
-        _start: usize,
-        _end: usize,
-        _emit: impl FnMut(u32, u32),
-    ) {}
+        start: usize,
+        end: usize,
+        mut emit: impl FnMut(u32, u32),
+    ) {
+        if let Some((s, e)) = self.clamp_display_range(start, end) {
+            emit(s, e);
+        }
+    }
     pub fn display_pills(&self) -> Vec<(u32, u32, &str)> { Vec::new() }
     pub fn remap_lines<T: Copy>(&self, items: &[T], _default: T) -> Vec<T> { items.to_vec() }
     pub fn display_soft_breaks(&self) -> Vec<u32> { Vec::new() }
