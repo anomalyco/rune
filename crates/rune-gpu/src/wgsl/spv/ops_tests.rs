@@ -169,7 +169,7 @@ fn eval_f16(h0: H, h1: H, v2: V2H, v4: V4H) -> vec4<f32> {
     let b_v4 = clamp(splat4, vec4h(0.0h), vec4h(1.0h));
     let c2 = vec2<f32>(v2) + vec2<f32>(b_v2);
     let c4 = vec4<f32>(v4) + vec4<f32>(b_v4);
-    return vec4<f32>(f32(arith) + b_s, cmps + c2.x + length(v2), c2.y + c4.x, c4.w + f32(sin(h0)));
+    return vec4<f32>(f32(arith) + b_s, cmps + c2.x + f32(length(v2)), c2.y + c4.x, c4.w + f32(sin(h0)));
 }
 
 @compute @workgroup_size(1)

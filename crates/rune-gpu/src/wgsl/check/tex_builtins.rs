@@ -1,4 +1,4 @@
-//! Return-type resolution and validation for WGSL texture, math, and derivative builtins.
+//! Return-type resolution and validation for WGSL texture, atomic, math, and derivative builtins.
 
 #![forbid(unsafe_code)]
 
@@ -6,8 +6,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::{Expr, Module, TypeExpr};
-use crate::wgsl::check::ops::{operand_abstractness_with_vecs, vec_abstractness};
+use crate::wgsl::ast::{AccessMode, AddressSpace, Expr, Module, TypeExpr};
+use crate::wgsl::check::ops::{
+    eval_abstract_i64, is_abstract_int_expr_in, operand_abstractness_with_vecs,
+    types_compatible_with_expr_in, vec_abstractness,
+};
 use crate::wgsl::check::{CheckCtx, ConstValue, Scalar, Type};
 use crate::wgsl::lexer::Span;
 
@@ -213,6 +216,111 @@ fn classify_float_operand(
     }
 }
 
+fn check_atomic_int_arg(
+    callee: &str,
+    label: &str,
+    scalar: Scalar,
+    expr: &Expr,
+    got: &Type,
+    consts: &dyn Fn(&str) -> Option<ConstValue>,
+    span: Span,
+) -> Result<(), WgslError> {
+    let expected = Type::Scalar(scalar);
+    if !types_compatible_with_expr_in(&expected, got, expr, consts) {
+        return Err(WgslError::at(
+            span,
+            format!(
+                "{callee}() {label} argument type mismatch: expected {expected:?}, got {got:?}"
+            ),
+        ));
+    }
+    if is_abstract_int_expr_in(consts, expr)
+        && eval_abstract_i64(expr, consts).is_none_or(|v| match scalar {
+            Scalar::I32 => i32::try_from(v).is_err(),
+            Scalar::U32 => u32::try_from(v).is_err(),
+            _ => true,
+        })
+    {
+        return Err(WgslError::at(
+            span,
+            format!("{callee}() {label} argument out of {scalar:?} range"),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_atomic_builtin_return(
+    callee: &str,
+    args: &[Expr],
+    arg_tys: &[Type],
+    consts: &dyn Fn(&str) -> Option<ConstValue>,
+    span: Span,
+) -> Result<Option<Type>, WgslError> {
+    let (expected_args, allow_read) = match callee {
+        "atomicLoad" => (1, true),
+        "atomicStore" | "atomicAdd" | "atomicSub" | "atomicMax" | "atomicMin" | "atomicAnd"
+        | "atomicOr" | "atomicXor" | "atomicExchange" => (2, false),
+        "atomicCompareExchangeWeak" => (3, false),
+        _ => return Ok(None),
+    };
+    if args.len() != expected_args || arg_tys.len() != expected_args {
+        let noun = if expected_args == 1 { "argument" } else { "arguments" };
+        return Err(WgslError::at(
+            span,
+            format!("{callee}() expects {expected_args} {noun}, got {}", arg_tys.len()),
+        ));
+    }
+    let bad_ptr = || {
+        let qual = if allow_read { "readable" } else { "writable" };
+        WgslError::at(
+            span,
+            format!(
+                "{callee}() requires a {qual} pointer to atomic<i32> or atomic<u32>, got {:?}",
+                arg_tys[0]
+            ),
+        )
+    };
+    let Type::Ptr {
+        space: AddressSpace::Workgroup | AddressSpace::Storage,
+        inner,
+        access,
+    } = &arg_tys[0]
+    else {
+        return Err(bad_ptr());
+    };
+    let access_ok =
+        matches!((access, allow_read), (AccessMode::ReadWrite, _) | (AccessMode::Read, true));
+    if !access_ok {
+        return Err(bad_ptr());
+    }
+    let Type::Atomic(scalar @ (Scalar::I32 | Scalar::U32)) = inner.as_ref() else {
+        return Err(bad_ptr());
+    };
+    match callee {
+        "atomicLoad" => Ok(Some(Type::Scalar(*scalar))),
+        "atomicStore" => {
+            check_atomic_int_arg(callee, "value", *scalar, &args[1], &arg_tys[1], consts, span)?;
+            Ok(Some(Type::Void))
+        }
+        "atomicCompareExchangeWeak" => {
+            check_atomic_int_arg(callee, "compare", *scalar, &args[1], &arg_tys[1], consts, span)?;
+            check_atomic_int_arg(callee, "value", *scalar, &args[2], &arg_tys[2], consts, span)?;
+            Ok(Some(Type::Struct(
+                if *scalar == Scalar::I32 {
+                    "__atomic_compare_exchange_result<i32>"
+                } else {
+                    "__atomic_compare_exchange_result<u32>"
+                }
+                .to_owned(),
+            )))
+        }
+        _ => {
+            check_atomic_int_arg(callee, "value", *scalar, &args[1], &arg_tys[1], consts, span)?;
+            Ok(Some(Type::Scalar(*scalar)))
+        }
+    }
+}
+
 pub(super) fn resolve_math_or_derivative_builtin(
     callee: &str,
     args: &[Expr],
@@ -221,6 +329,9 @@ pub(super) fn resolve_math_or_derivative_builtin(
     abs_vecs: &dyn Fn(&str) -> (bool, bool),
     span: Span,
 ) -> Result<Option<Type>, WgslError> {
+    if let Some(ty) = resolve_atomic_builtin_return(callee, args, arg_tys, consts, span)? {
+        return Ok(Some(ty));
+    }
     match callee {
         "atan" | "sinh" => {
             if args.len() != 1 || arg_tys.len() != 1 {
