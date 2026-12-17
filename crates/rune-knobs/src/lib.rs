@@ -241,13 +241,21 @@ impl Knob {
         (self.min.clamp(-f32::MAX, f32::MAX), self.max.clamp(-f32::MAX, f32::MAX))
     }
     fn clamp(&self, v: f32) -> f32 {
+        // `f64` resolves half-steps only while both `|v - lo| / step` and `max(|v|, |lo|) / step`
+        // stay below `2^52`; beyond that, subtracting `lo` loses `v`'s precision (e.g. `6.0` on
+        // `[-f32::MAX, f32::MAX]` with `step = 0.5` would snap to `0.0`).
+        const MAX_EXACT_STEPS: f64 = (1u64 << 52) as f64;
         let (lo, hi) = self.bounds();
         let v = if v.is_nan() { lo } else { v.clamp(lo, hi) };
         if self.min.is_finite() && self.step > 0.0 && self.step.is_finite() {
-            let (lo64, hi64, step64) = (lo as f64, hi as f64, self.step as f64);
-            let snapped = lo64 + ((v as f64 - lo64) / step64).round() * step64;
-            if snapped.is_finite() {
-                return snapped.clamp(lo64, hi64) as f32;
+            let (lo64, hi64, step64, v64) = (lo as f64, hi as f64, self.step as f64, v as f64);
+            let steps = (v64 - lo64) / step64;
+            let scale = v64.abs().max(lo64.abs());
+            if steps.is_finite() && steps.abs() < MAX_EXACT_STEPS && scale / step64 < MAX_EXACT_STEPS {
+                let snapped = lo64 + steps.round() * step64;
+                if snapped.is_finite() {
+                    return snapped.clamp(lo64, hi64) as f32;
+                }
             }
         }
         v

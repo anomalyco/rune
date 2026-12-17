@@ -409,6 +409,7 @@ fn clamp_and_random_stay_finite_for_infinite_and_full_f32_bounds() {
     const INF_DEFAULT: Knob = Knob::new("InfDef", f32::NAN, f32::NAN, f32::INFINITY);
     const FULL: Knob = Knob::new("Full", -f32::MAX, f32::MAX, 0.0);
     const FULL_STEP: Knob = Knob::new("FullStep", -f32::MAX, f32::MAX, 0.0).step(1.0);
+    const FULL_HALF: Knob = Knob::new("FullHalf", -f32::MAX, f32::MAX, 0.0).step(0.5);
     const EXTREME_G: Group = Group::new(
         "Ext",
         "e",
@@ -433,6 +434,9 @@ fn clamp_and_random_stay_finite_for_infinite_and_full_f32_bounds() {
     assert_eq!(INF_NEG_EQ.clamp(1.0), 0.0);
     assert_eq!(INF_INV_FIN.clamp(1.0), 2.0);
     assert_eq!(INF_DEFAULT.clamp(1.0), 0.0);
+    assert_eq!(FULL_HALF.clamp(6.0), 6.0);
+    assert_eq!(FULL_STEP.clamp(6.0), 6.0);
+    assert_eq!((FULL_HALF.clamp(f32::NEG_INFINITY), FULL_HALF.clamp(f32::INFINITY)), (-f32::MAX, f32::MAX));
 
     let mut k = Knobs::default();
     // Seed 1 yields `(seed >> 40) == 0` on the first xorshift64 step, exercising `f == 0.0`.
