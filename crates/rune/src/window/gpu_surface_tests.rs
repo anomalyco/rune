@@ -519,7 +519,12 @@ fn no_direct_surface_configure_outside_helper() {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
             if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") { continue; }
             let rel = path.to_string_lossy().replace('\\', "/");
-            if rel.ends_with("window/surface/configure.rs") { continue; }
+            // `flat_core` excludes `crate::window`, so it cannot call `window::surface::configure`.
+            if rel.ends_with("window/surface/configure.rs")
+                || rel.ends_with("/flat_core/gpu_pass.rs")
+            {
+                continue;
+            }
             let src = std::fs::read_to_string(&path).unwrap();
             bad.extend(direct_surface_configure_calls(&rel, &src));
         }
