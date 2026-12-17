@@ -372,4 +372,12 @@ fn windowed_word_motion_matches_full_line_across_unicode_and_pills() {
             assert_eq!(next_word_in_on(&sample, i, &pills, platform), want_next, "next {platform:?} default @{i}");
         }
     }
+    // VT (`0x0b`) must coalesce with a trailing ASCII space instead of splitting at the window edge.
+    let vt = format!("{} foo", "\x0b".repeat(256));
+    assert_eq!(next_word_in_on(&vt, 0, &[], KeyPlatform::Windows), 257);
+    assert_eq!(next_word_in_on(&vt, 0, &[], KeyPlatform::Mac), vt.len());
+    assert_eq!(
+        next_word_in_on(&vt, 0, &[], KeyPlatform::Windows),
+        next_word_in_on_with_half(&vt, 0, &[], KeyPlatform::Windows, usize::MAX),
+    );
 }

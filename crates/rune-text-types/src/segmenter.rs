@@ -113,22 +113,18 @@ pub fn word_starts_for_lengths(text: &str, lengths: &[u8]) -> Vec<u8> {
 #[doc(hidden)]
 pub const WORD_WINDOW_HALF: usize = 256;
 
-#[inline]
-fn is_visible_ascii(b: u8) -> bool {
-    b < 0x80 && !b.is_ascii_whitespace()
-}
-
-/// Whether contiguous `b' '` run `bytes[sp_start..sp_end]` sits strictly between two visible
-/// ASCII bytes (`< 0x80` and non-whitespace). Cutting at an outer edge of such a run never splits
-/// a `WSegSpace` run (UAX #29 WB3d) and cannot be crossed by WB4 combining marks/format/ZWJ,
-/// WB6/7/11/12, WB15/16 `Regional_Indicator` parity, `tailor_word_ends` digit-`.` joins,
-/// non-ASCII whitespace coalescing, or dictionary segmenters.
+/// Whether contiguous `b' '` run `bytes[sp_start..sp_end]` sits strictly between two printable
+/// non-space ASCII bytes (`0x21..=0x7e`, rejecting VT `0x0b`, all ASCII whitespace, and control
+/// bytes / DEL `0x7f`). Cutting at an outer edge of such a run never splits a `WSegSpace` run
+/// (UAX #29 WB3d) and cannot be crossed by WB4 combining marks/format/ZWJ, WB6/7/11/12, WB15/16
+/// `Regional_Indicator` parity, `tailor_word_ends` digit-`.` joins, whitespace coalescing, or
+/// dictionary segmenters.
 #[inline]
 fn is_safe_space_run(bytes: &[u8], sp_start: usize, sp_end: usize) -> bool {
     sp_start > 0
         && sp_end < bytes.len()
-        && is_visible_ascii(bytes[sp_start - 1])
-        && is_visible_ascii(bytes[sp_end])
+        && bytes[sp_start - 1].is_ascii_graphic()
+        && bytes[sp_end].is_ascii_graphic()
 }
 
 /// Returns a safe UTF-8 subslice `(start, end)` of `line` covering `at` with at least `half`
@@ -211,9 +207,14 @@ mod tests {
             (non_ascii.find("yy").unwrap(), non_ascii.len()),
         );
 
-        // Never cut adjacent to tabs; fall back to full line on spaceless scripts.
+        // Never cut adjacent to tabs, VT (`0x0b`, whitespace in `char::is_whitespace` but not
+        // `u8::is_ascii_whitespace`), or other control bytes; fall back to full line on spaceless scripts.
         let tabs = "aa \t bb";
         assert_eq!(word_window(tabs, 0, 1), (0, tabs.len()));
+        let vt = format!("{} foo", "\x0b".repeat(WORD_WINDOW_HALF));
+        assert_eq!(word_window(&vt, 0, WORD_WINDOW_HALF), (0, vt.len()));
+        let vt_right = format!("foo {}", "\x0b".repeat(WORD_WINDOW_HALF));
+        assert_eq!(word_window(&vt_right, vt_right.len(), WORD_WINDOW_HALF), (0, vt_right.len()));
         let thai = "ภาษาไทยทดสอบ".repeat(40);
         assert_eq!(word_window(&thai, thai.len() / 2, 8), (0, thai.len()));
 
