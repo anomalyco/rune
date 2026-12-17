@@ -14,7 +14,7 @@ use rune_objc::metal::{
 };
 use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 
-use super::super::encode::{clear_subresource, zero_shared_subresource};
+use super::super::encode::{MAX_PASSES_PER_CB, clear_subresource, zero_shared_subresource};
 use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
 use super::{Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
@@ -192,9 +192,13 @@ impl Shared {
     }
 
     pub(in super::super) fn commit_clears(&self, st: &mut State) {
-        let Some(Clears { cb, keep }) = st.clears.take() else {
+        let Some(Clears { cb, keep, .. }) = st.clears.take() else {
             return;
         };
+        debug_assert!(
+            st.held.is_none(),
+            "held frame buffer must be flushed before committing clears",
+        );
         self.commit_standalone(st, cb, keep);
     }
 
@@ -390,34 +394,59 @@ impl Shared {
             return;
         }
         let mut st = self.lock();
-        if st.clears.is_none() {
+        let alloc_clears = |st: &mut State| -> bool {
             let Some(cb) = self.command_buffer() else {
-                self.fail_locked(st, "Metal could not create a command buffer");
-                return;
+                return false;
             };
             #[cfg(debug_assertions)]
             cb.set_label(Some(&NSString::from_str("rune metal lazy clears")));
             let keep = st.take_keep(8);
-            st.clears = Some(Clears { cb, keep });
+            st.clears = Some(Clears { cb, keep, passes: 0 });
+            true
+        };
+        if st.clears.is_none() && !alloc_clears(&mut st) {
+            self.fail_locked(st, "Metal could not create a command buffer");
+            return;
         }
+        let mut touched_current_cb = false;
         let mut failed = false;
-        if let Some(clears) = st.clears.as_mut() {
-            for sub in iter {
-                if !clear_subresource(self, &clears.cb, texture, sub.mip, sub.layer) {
-                    failed = true;
-                    break;
+        for sub in iter {
+            if st.clears.as_ref().is_some_and(|c| c.passes >= MAX_PASSES_PER_CB) {
+                if touched_current_cb {
+                    if let Some(clears) = st.clears.as_mut() {
+                        clears.keep.push(texture.clone());
+                    }
+                }
+                // Preserve FIFO submission and shared-event ordering: any held frame buffer owns
+                // the last assigned serial and must commit before the rotated clears buffer.
+                self.flush_held(&mut st);
+                self.commit_clears(&mut st);
+                touched_current_cb = false;
+                if !alloc_clears(&mut st) {
+                    self.fail_locked(st, "Metal could not create a command buffer");
+                    return;
                 }
             }
-            if !failed {
-                clears.keep.push(texture.clone());
+            let Some(clears) = st.clears.as_mut() else {
+                break;
+            };
+            if !clear_subresource(self, &clears.cb, texture, sub.mip, sub.layer) {
+                failed = true;
+                break;
             }
+            clears.passes += 1;
+            touched_current_cb = true;
         }
         if failed {
-            if let Some(Clears { cb, mut keep }) = st.clears.take() {
+            if let Some(Clears { cb, mut keep, .. }) = st.clears.take() {
                 drop(cb);
                 keep.clear();
             }
             self.fail_locked(st, "Metal could not create a clear render encoder");
+        } else if touched_current_cb {
+            if let Some(clears) = st.clears.as_mut() {
+                clears.keep.push(texture.clone());
+            }
         }
     }
 

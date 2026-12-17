@@ -46,10 +46,10 @@ pub(super) fn open_pass_encoder<T>(
 ) -> Option<(T, Keep)> {
     let open = {
         let mut guard = rec.lock();
-        match guard.pass_buffer() {
+        match guard.begin_pass_buffer() {
             None => Err(Some(guard.take_dispatch_lost())),
             Some(cb) => match make(cb) {
-                Some(raw) => { guard.drawable |= drawable; Ok(raw) }
+                Some(raw) => { guard.passes_in_cb += 1; guard.drawable |= drawable; Ok(raw) }
                 None => Err(None),
             },
         }

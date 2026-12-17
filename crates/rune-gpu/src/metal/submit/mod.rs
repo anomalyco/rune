@@ -484,6 +484,7 @@ pub(super) struct Held {
 struct Clears {
     cb: Obj<MTLCommandBuffer>,
     keep: Keep,
+    pub(super) passes: u32,
 }
 
 /// Writes staged since the last submit, committed ahead of it.
@@ -561,6 +562,18 @@ impl State {
             }
         }
         (count, oldest)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clears_state(&self) -> Option<(usize, u32)> {
+        self.clears
+            .as_ref()
+            .map(|c| (std::ptr::from_ref::<MTLCommandBuffer>(&c.cb).addr(), c.passes))
+    }
+
+    #[cfg(test)]
+    pub(super) fn retire_values(&self) -> Vec<u64> {
+        self.retire.iter().map(|p| p.value).collect()
     }
 }
 
