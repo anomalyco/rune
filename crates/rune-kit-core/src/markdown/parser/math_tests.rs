@@ -750,3 +750,92 @@ fn math_allow_suffix_cache_keys_and_dialect_search_stay_isolated() {
         assert_eq!(maths_in(&entry.doc.0), ["$(2+1)$"]);
     });
 }
+
+#[test]
+fn single_line_bracket_display_math_block_and_inline() {
+    let math = |t: &str| vec![(t.to_owned(), Some("math".to_owned()))];
+
+    // Standalone single-line `\[…\]` paragraphs (including spaces, quotes, loose lists, UTF-8, TeX `\\`).
+    assert_eq!(display(r"\[E = mc^2\]"), math("E = mc^2"));
+    assert_eq!(display("\\[E = mc^2\\]\n"), math("E = mc^2"));
+    assert_eq!(display("  \\[E = mc^2\\]  \n"), math("E = mc^2"));
+    assert_eq!(display(r"\[ E = mc^2 \]"), math(" E = mc^2 "));
+    assert_eq!(display(r"\[φ + ∫\]"), math("φ + ∫"));
+    assert_eq!(display(r"\[a \\ b\]"), math(r"a \\ b"));
+    assert_eq!(display(r"\[[0, 1]\]"), math("[0, 1]"));
+    assert_eq!(display("> \\[E = mc^2\\]\n"), math("E = mc^2"));
+    assert_eq!(display("- intro\n\n  \\[E = mc^2\\]\n"), math("E = mc^2"));
+    assert_eq!(display("before\n\n\\[E = mc^2\\]\n\nafter"), math("E = mc^2"));
+    // No duplicate inline span when claimed as a standalone display block.
+    assert!(maths(r"\[E = mc^2\]").is_empty());
+
+    // Inline `\[…\]` mid-line, at start of paragraph, adjacent, and inside containers.
+    assert_eq!(maths(r"Einstein wrote \[E = mc^2\] here."), [r"\[E = mc^2\]"]);
+    assert_eq!(para(r"Einstein wrote \[E = mc^2\] here.").text, r"Einstein wrote \[E = mc^2\] here.");
+    assert_eq!(maths(r"\[E = mc^2\] is famous."), [r"\[E = mc^2\]"]);
+    assert_eq!(para(r"\[E = mc^2\] is famous.").text, r"\[E = mc^2\] is famous.");
+    assert_eq!(maths(r"\[a\] and \[b\]"), [r"\[a\]", r"\[b\]"]);
+    assert_eq!(maths(r"\[a\]\[b\]"), [r"\[a\]", r"\[b\]"]);
+    assert_eq!(maths("- \\[E = mc^2\\]\n"), [r"\[E = mc^2\]"]);
+    assert_eq!(maths("# \\[E = mc^2\\]"), [r"\[E = mc^2\]"]);
+    assert_eq!(maths("| a |\n|---|\n| \\[E = mc^2\\] |\n"), [r"\[E = mc^2\]"]);
+    assert_eq!(maths(r"**\[E = mc^2\]**"), [r"\[E = mc^2\]"]);
+    assert_eq!(maths(r"[\[E = mc^2\]](https://example.com)"), [r"\[E = mc^2\]"]);
+    assert_eq!(maths("foo\n\\[E = mc^2\\]"), [r"\[E = mc^2\]"]);
+    assert_eq!(maths("\\[E = mc^2\\]\nNext"), [r"\[E = mc^2\]"]);
+    assert_eq!(maths(r"\\\[E = mc^2\]"), [r"\[E = mc^2\]"]);
+    assert_eq!(maths(r"\\\[E = mc^2\] text"), [r"\[E = mc^2\]"]);
+    assert_eq!(maths(r"**bold**\\\[E = mc^2\]"), [r"\[E = mc^2\]"]);
+    assert_eq!(maths(r"\( \[E = mc^2\]"), [r"\[E = mc^2\]"]);
+    assert_eq!(maths(r"\[ \(a+b\)"), [r"\(a+b\)"]);
+
+    // Escaped brackets, links, code spans, empty/unclosed/multiline-opener-with-text stay literal.
+    for literal in [
+        r"\[escaped bracket",
+        r"\[not a link](https://example.com)",
+        r"[click](https://example.com)",
+        r"[foo\]](https://example.com)",
+        r"\\[E = mc^2\]",
+        r"\\[E = mc^2\] text",
+        r"**bold**\\[E = mc^2\]",
+        r"\[a \\]",
+        r"\[\]",
+        r"\[   \]",
+        "你好\\]",
+        "`\\[E = mc^2\\]`",
+        "\\[a `b\\]`",
+        "\\[a\nb\\]",
+        "\\[a\\\nb\\]",
+    ] {
+        assert!(display(literal).is_empty(), "display({literal:?}): {:?}", display(literal));
+        assert!(maths(literal).is_empty(), "maths({literal:?}): {:?}", maths(literal));
+    }
+    assert_eq!(para(r"\[not a link](https://example.com)").text, "[not a link](https://example.com)");
+    let p_link = para("See [docs](https://example.com) for \\[E = mc^2\\]");
+    assert_eq!(maths("See [docs](https://example.com) for \\[E = mc^2\\]"), [r"\[E = mc^2\]"]);
+    assert_eq!(p_link.text, r"See docs for \[E = mc^2\]");
+    assert!(p_link.links.iter().any(|(_, _, url)| url == "https://example.com"), "{:?}", p_link.links);
+
+    // Multi-line `\[\n...\n\]` display blocks remain intact.
+    assert_eq!(display("\\[\nE = mc^2\n\\]\n"), math("E = mc^2"));
+
+    // Streaming prefixes (including multibyte UTF-8) never panic and settle cleanly.
+    for full in ["\\[E = mc^2\\]", "公式：\\[x^2 + y^2\\]", "before\n\n\\[E = mc^2\\]"] {
+        for (i, _) in full.char_indices().skip(1) {
+            let prefix = &full[..i];
+            let _ = parse_doc(prefix, true);
+            let _ = crate::markdown::stream::parse_streaming(prefix, true);
+            let _ = crate::markdown::cache::stream_cached(prefix);
+        }
+    }
+
+    // Linear scan on repeated unclosed `\[` and bounds-checked `bracket_at`.
+    let brackets = "\\[ ".repeat((1 << 18) / 3);
+    let t = rune::time::now();
+    assert!(maths(&brackets).is_empty());
+    assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+    assert_eq!(bracket_at(b"\\[a\\]", 0, 4), Err(4));
+    assert_eq!(bracket_at("你好\\]".as_bytes(), 0, "你好\\]".len()), Ok(None));
+    assert_eq!(bracket_at(b"\\[a\\\nb\\]", 0, 8), Err(4));
+    assert_eq!(bracket_at(b"\\\\[a\\]", 1, 6), Ok(None));
+}

@@ -5,6 +5,10 @@ fn inline_delimiters_pick_text_or_display_style() {
     assert_eq!(inline_tex("$e^x$"), Some(("e^x", false)));
     assert_eq!(inline_tex("\\( z_i \\)"), Some(("z_i", false)));
     assert_eq!(inline_tex("$$\\frac{a}{b}$$"), Some(("\\frac{a}{b}", true)));
+    assert_eq!(inline_tex("\\[ E = mc^2 \\]"), Some(("E = mc^2", true)));
+    assert_eq!(inline_tex("\\[E = mc^2\\]"), Some(("E = mc^2", true)));
+    assert_eq!(inline_tex("\\[ \\]"), None);
+    assert_eq!(inline_tex("\\[\\]"), None);
     assert_eq!(inline_tex("$ $"), None);
     assert_eq!(inline_tex("e^x"), None);
 }

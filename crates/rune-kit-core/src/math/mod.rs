@@ -1,7 +1,8 @@
 //! Sandboxed, off-UI-thread LaTeX math rendering for closed ```` ```latex ```` and
-//! ```` ```math ```` Markdown fences (`anomalyco/opencode#64380`), `$$` paragraphs, and inline
-//! `$…$`, `\(…\)` and `$$…$$` in text, which stand on the line's baseline (in text style but for
-//! `$$`) and show their source until rendered or when they fail.
+//! ```` ```math ```` Markdown fences (`anomalyco/opencode#64380`), `$$` / `\[` display
+//! paragraphs, and inline `$…$`, `\(…\)`, `$$…$$`, and `\[…\]` in text, which stand on the
+//! line's baseline (in text style but for `$$` and `\[`) and show their source until rendered
+//! or when they fail.
 //!
 //! - **Zero startup and zero hot-path cost:** the `wasmi` interpreter (native) / Web Worker
 //!   (`wasm32`), the deflated `ratex-math.wasm` module, and the deflated KaTeX font pack are never
@@ -596,11 +597,13 @@ pub(crate) fn may_have_inline_math(src: &str) -> bool {
     src.contains('$') || src.contains("\\(") || src.contains("\\[")
 }
 
-/// Extracts `(trimmed_tex, display)` from inline math as written (`$…$`, `\(…\)`, `$$…$$`) with
-/// zero allocation: `$$` keeps display style, the others set text style (`display = false`), as
-/// KaTeX's inline mode does.
+/// Extracts `(trimmed_tex, display)` from inline math as written (`$…$`, `\(…\)`, `$$…$$`,
+/// `\[…\]`) with zero allocation: `$$` and `\[` keep display style, the others set text style
+/// (`display = false`), as KaTeX's inline mode does.
 fn inline_tex(raw: &str) -> Option<(&str, bool)> {
     let (tex, display) = if let Some(t) = raw.strip_prefix("$$").and_then(|t| t.strip_suffix("$$")) {
+        (t, true)
+    } else if let Some(t) = raw.strip_prefix("\\[").and_then(|t| t.strip_suffix("\\]")) {
         (t, true)
     } else if let Some(t) = raw.strip_prefix("\\(").and_then(|t| t.strip_suffix("\\)")) {
         (t, false)
