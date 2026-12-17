@@ -423,7 +423,7 @@ impl TextSystem {
             let mut r = (laid.lazy.is_some() && self.is_system_fallback_epoch(laid.shaped_epoch.get())).then(|| Rc::new(laid.clone()))?;
             if !self.refresh_waiting_for_fill(&mut r) { return None; }
             return Some(match self.fill_paragraphs(&r, budget, rows, reach) {
-                Some((b, m)) => (b, m || b.height != laid.height),
+                Some((b, m)) => { let moved = m || b.height != laid.height; (b, moved) }
                 None => { let m = r.height != laid.height; (r, m) }
             });
         }
