@@ -640,9 +640,21 @@ impl Renderer {
 
     /// Stages the atlas's queued fills (after this frame's row uploads, which they draw over), to
     /// be recorded into the frame's encoder after those uploads (`encode_fills`). Returns `true`
-    /// when any fill pass was staged.
+    /// when any fill pass was staged, or `false` (leaving queued fills pending on `atlas`) when
+    /// the lazy [`FillPass`] cannot be initialized yet.
     pub fn fill_atlas(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, staging: &rune_staging::Staging, atlas: &mut dyn GlyphAtlas) -> bool {
-        if self.cpu_atlas_fills || !matches!(self.uber, variant::Uber::Windfoil { .. }) { return false; }
+        if self.cpu_atlas_fills
+            || !matches!(self.uber, variant::Uber::Windfoil { .. })
+            || !atlas.has_pending_fills()
+        {
+            return false;
+        }
+        // Materialize and verify `FillPass` before `take_fills()` drains `atlas.fills` and
+        // transitions queued glyphs from `Residency::Pending` to `Residency::Filled`.
+        self.ensure_fill_pass(device);
+        if !matches!(&self.uber, variant::Uber::Windfoil { fill, .. } if fill.is_ready()) {
+            return false;
+        }
         let mut fills = atlas.take_fills();
         if cfg!(debug_assertions) && drift::fill_stats_enabled() && fills.iter().any(|(_, f)| !f.is_empty()) {
             let masks: usize = fills.iter().map(|(_, f)| f.len()).sum();
@@ -657,11 +669,7 @@ impl Renderer {
         // A prepare whose fills no draw recorded: they go now, before their instances are
         // written over.
         self.submit_fills();
-        self.ensure_fill_pass(device);
         let variant::Uber::Windfoil { fill, .. } = &mut self.uber else { return false };
-        if !fill.is_ready() {
-            return false;
-        }
         for (page, _) in &fills {
             let texture: Option<&rune_gpu::Texture> = if *page == 0 {
                 Some(&self.atlas)
