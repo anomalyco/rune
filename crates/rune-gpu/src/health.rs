@@ -40,24 +40,24 @@ impl ErrorLog {
     }
 }
 
-/// Whether `device`'s GPU was removed (a reset after a timeout, a driver update, a GPU
-/// unplugged). D3D12 says so before wgpu does: Rune's wgpu-hal keeps a removed device's work
-/// pending, never finished (`vendor/wgpu-hal`, `Device::reached`), and wgpu hears of the
-/// removal only at the device's next submission. False on other backends, whose loss reaches
-/// wgpu's lost callback.
+/// Whether `device` is lost or its GPU was removed (a reset after a timeout, a driver update, a
+/// GPU unplugged, a command-buffer hang, or a polled `destroy()`). Checks `device.is_lost()` on
+/// every backend; on Windows this also queries `ID3D12Device::GetDeviceRemovedReason` in case
+/// D3D12 reports removal before the device's loss latch flips.
 #[allow(unsafe_code)]
 pub fn removed(device: &crate::Device) -> bool {
+    if device.is_lost() {
+        return true;
+    }
     #[cfg(target_os = "windows")]
     {
-        device.is_lost()
-            || device
-                .try_raw_d3d12_device()
-                // SAFETY: plain status query on the live `ID3D12Device`.
-                .is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_err())
+        device
+            .try_raw_d3d12_device()
+            // SAFETY: plain status query on the live `ID3D12Device`.
+            .is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_err())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = device;
         false
     }
 }
@@ -81,18 +81,29 @@ impl std::fmt::Display for PollFailed {
 }
 
 /// `Device::poll`, every Rune wait on the GPU goes through: a lost or removed device is an
-/// error, never a wait that can't end and never a panic. wgpu 30 panics in `poll` once a fence
-/// read fails ("Error in Device::poll: Parent device is lost"): on Vulkan that is how a lost
-/// device shows. Until wgpu returns that as an error, the panic is caught here, and only that
-/// one (wgpu holds no lock when it panics there; a callback's panic during the poll goes on).
-/// On D3D12 the removal is asked first, so it never reaches wgpu's panic.
-pub fn poll(device: &crate::Device, kind: crate::PollType) -> Result<crate::PollStatus, PollFailed> {
-    if removed(device) {
+/// error, never a wait that can't end and never a panic. Checks [`removed`] both before calling
+/// `device.poll` and after it returns (including on `Ok(_)`, because backends can record loss or
+/// complete a deferred `destroy()` during `poll` while returning `Ok`). Catches an
+/// `"Error in Device::poll"` panic as [`PollFailed::Lost`]; any other panic resumes unwinding.
+pub fn poll(
+    device: &crate::Device,
+    kind: crate::PollType,
+) -> Result<crate::PollStatus, PollFailed> {
+    poll_using(|| removed(device), || device.poll(kind))
+}
+
+/// Core of [`poll`], factored out so unit tests can exercise pre-poll and mid-poll loss across
+/// every target without requiring a live GPU backend.
+fn poll_using(
+    mut is_removed: impl FnMut() -> bool,
+    poll: impl FnOnce() -> Result<crate::PollStatus, crate::PollError>,
+) -> Result<crate::PollStatus, PollFailed> {
+    if is_removed() {
         return Err(PollFailed::Lost);
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.poll(kind))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(poll)) {
+        Ok(_) if is_removed() => Err(PollFailed::Lost),
         Ok(Ok(status)) => Ok(status),
-        Ok(Err(_)) if removed(device) => Err(PollFailed::Lost),
         Ok(Err(error)) => Err(PollFailed::Wait(error)),
         Err(panic) => lost_or_resume(panic),
     }
