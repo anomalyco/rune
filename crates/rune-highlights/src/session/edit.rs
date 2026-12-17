@@ -9,8 +9,9 @@ use super::compact::{has_effective_edits, rehydrate_compact_settled};
 use super::query::live_line_str;
 use super::types::line_ending_from_flags;
 use super::{
-    CompactFloor, EditError, EditReport, Engine, HighlightSession, LineBytePos, LineChange,
-    LineEnding, PendingCursor, SessionEdit, init_engine, read_pending, should_compact,
+    CompactFloor, EditError, EditReport, Engine, FreezeState, HighlightSession, LineBytePos,
+    LineChange, LineEnding, PendingCursor, SessionEdit, can_replace_compacted_live, init_engine,
+    read_pending, should_compact,
 };
 
 mod live;
@@ -177,8 +178,9 @@ impl HighlightSession {
                             }
                             CompactFloor::Settled { .. } => true,
                         };
+                        let before_cap = wasm.memory_bytes();
                         let need_compact = should_compact(
-                            wasm.memory_bytes(),
+                            before_cap,
                             next_byte_len,
                             new_lc,
                             *compact_floor,
@@ -187,54 +189,26 @@ impl HighlightSession {
                         self.revision = self.revision.saturating_add(1);
                         if need_compact {
                             let current = self.text();
-                            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-                            {
-                                self.web_gen_checked = crate::web_ready_generation();
-                            }
-                            self.engine = init_engine(self.lang, &current);
-                            match &self.engine {
-                                Engine::Live { line_count: clc, pending: cp, .. } => {
-                                    Ok(EditReport {
-                                        revision: self.revision,
-                                        changed: true,
-                                        previous_line_count: prev_lc,
-                                        line_count: *clc,
-                                        pending: cp.is_some(),
-                                        next_pending_line: cp.map(|c| c.next_line),
-                                        line_changes: vec![LineChange {
-                                            old_lines: 0..prev_lc,
-                                            new_lines: 0..*clc,
-                                        }],
-                                    })
-                                }
-                                Engine::Auto(doc) => {
-                                    let clc = doc.line_count();
-                                    Ok(EditReport {
-                                        revision: self.revision,
-                                        changed: true,
-                                        previous_line_count: prev_lc,
-                                        line_count: clc,
-                                        pending: doc.is_pending(),
-                                        next_pending_line: doc.next_pending_line(),
-                                        line_changes: vec![LineChange {
-                                            old_lines: 0..prev_lc,
-                                            new_lines: 0..clc,
-                                        }],
-                                    })
-                                }
-                                _ => Err(EditError::Faulted),
-                            }
-                        } else {
-                            Ok(EditReport {
-                                revision: self.revision,
-                                changed: true,
-                                previous_line_count: prev_lc,
-                                line_count: new_lc,
-                                pending: next_pending.is_some(),
-                                next_pending_line: next_pending.map(|c| c.next_line),
+                            let fresh = init_engine(self.lang, &current);
+                            return Ok(self.try_replace_compacted_after_edit(
+                                fresh,
+                                before_cap,
+                                prev_lc,
+                                new_lc,
+                                next_byte_len,
+                                next_pending,
                                 line_changes,
-                            })
+                            ));
                         }
+                        Ok(EditReport {
+                            revision: self.revision,
+                            changed: true,
+                            previous_line_count: prev_lc,
+                            line_count: new_lc,
+                            pending: next_pending.is_some(),
+                            next_pending_line: next_pending.map(|c| c.next_line),
+                            line_changes,
+                        })
                     }
                     Err(_) => {
                         self.engine = Engine::Faulted;
@@ -243,6 +217,65 @@ impl HighlightSession {
                     }
                 }
             }
+        }
+    }
+
+    /// Installs `fresh` after an edit triggered compaction only when
+    /// [`can_replace_compacted_live`] confirms it is a strictly smaller live engine.
+    ///
+    /// Rejected candidates leave the existing live engine intact and return the incremental
+    /// [`EditReport`]; a non-shrinking `Engine::Live` also rebases `compact_floor` to
+    /// `before_cap` and `next_byte_len` so subsequent edits do not rebuild repeatedly.
+    pub(super) fn try_replace_compacted_after_edit(
+        &mut self,
+        fresh: Engine,
+        before_cap: usize,
+        prev_lc: usize,
+        new_lc: usize,
+        next_byte_len: usize,
+        next_pending: Option<PendingCursor>,
+        line_changes: Vec<LineChange>,
+    ) -> EditReport {
+        if can_replace_compacted_live(&fresh, before_cap) {
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                self.web_gen_checked = crate::web_ready_generation();
+            }
+            self.engine = fresh;
+            let Engine::Live { line_count: clc, pending: cp, .. } = &self.engine else {
+                unreachable!("can_replace_compacted_live only accepts Engine::Live");
+            };
+            return EditReport {
+                revision: self.revision,
+                changed: true,
+                previous_line_count: prev_lc,
+                line_count: *clc,
+                pending: cp.is_some(),
+                next_pending_line: cp.map(|c| c.next_line),
+                line_changes: vec![LineChange { old_lines: 0..prev_lc, new_lines: 0..*clc }],
+            };
+        }
+        if matches!(fresh, Engine::Live { .. })
+            && let Engine::Live { compact_floor, .. } = &mut self.engine
+        {
+            *compact_floor = if next_pending.is_none() {
+                CompactFloor::Settled {
+                    cap: before_cap,
+                    bytes: next_byte_len,
+                    freeze: FreezeState::Eligible,
+                }
+            } else {
+                CompactFloor::Initial { bytes: next_byte_len }
+            };
+        }
+        EditReport {
+            revision: self.revision,
+            changed: true,
+            previous_line_count: prev_lc,
+            line_count: new_lc,
+            pending: next_pending.is_some(),
+            next_pending_line: next_pending.map(|c| c.next_line),
+            line_changes,
         }
     }
 
