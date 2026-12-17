@@ -1,6 +1,8 @@
 //! Order-independence tests for `El::disabled` / `El::aria_disabled` / `El::focusable(false)`
 //! combined with builders that enable focus (`El::link`, `El::on_step`, `El::focusable(true)`,
 //! `El::dir_by_paragraph`).
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::Action as Ak;
 use rune_json::{Value, json};
 

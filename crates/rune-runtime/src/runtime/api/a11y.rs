@@ -114,25 +114,9 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn a11y_json(&self) -> String { web::hooks::a11y_json(self.core()) }
 
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[inline(always)]
-    #[doc(hidden)] pub fn web_a11y_items(&self) -> Vec<web_a11y::A11yItem> { web::hooks::web_a11y_items(self.core()) }
-
     #[cfg(target_arch = "wasm32")]
     #[inline(always)]
     #[doc(hidden)] pub fn page_scroll_x(&self) -> Vec<(String, f32, bool)> { web::hooks::page_scroll_x(self.core()) }
-
-    #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-    #[inline(always)]
-    #[doc(hidden)] pub fn web_a11y_patch<'a>(&self, mirror: &'a mut web_a11y::A11yMirror) -> Option<&'a str> { web::hooks::web_a11y_patch(self.core(), mirror) }
-
-    #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-    #[inline(always)]
-    #[doc(hidden)] pub fn web_a11y<'a>(&self, mirror: &'a mut web_a11y::A11yMirror) -> Option<&'a str> { web::hooks::web_a11y(self.core(), mirror) }
-
-    #[cfg(target_arch = "wasm32")]
-    #[inline(always)]
-    #[doc(hidden)] pub fn web_a11y_focus<'a>(&self, mirror: &'a mut web_a11y::A11yMirror) -> Option<&'a str> { web::hooks::web_a11y_focus(self.core(), mirror) }
 
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
     #[inline(always)]
@@ -205,24 +189,8 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
     #[inline(always)]
-    #[doc(hidden)] pub fn web_edit_context(&mut self, mirror: &mut web_runtime::Mirror) -> Option<bool> {
-        self.with_scoped_driver(|core, app| web::hooks::web_edit_context(core, app, mirror))
-    }
-
-    #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-    #[inline(always)]
-    #[doc(hidden)] pub fn web_context(&self, mirror: &mut web_runtime::Mirror) -> bool { web::hooks::web_context(self.core(), mirror) }
-
-    #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-    #[inline(always)]
     #[doc(hidden)] pub fn web_key(&mut self, event: &rune_json::Value) -> bool {
         self.with_scoped_driver(|core, app| web::hooks::web_key(core, app, event))
-    }
-
-    #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-    #[inline(always)]
-    #[doc(hidden)] pub fn web_ime(&mut self, event: &rune_json::Value, mirror: &mut web_runtime::Mirror) -> bool {
-        self.with_scoped_driver(|core, app| web::hooks::web_ime(core, app, event, mirror))
     }
 
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
@@ -241,9 +209,4 @@ impl<S: 'static> Runtime<S> {
         self.with_scoped_driver(|core, app| web::hooks::web_autofill(core, app, key, text, secure));
     }
 
-    #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-    #[inline(always)]
-    #[doc(hidden)] pub fn web_edit(&mut self, event: &rune_json::Value, mirror: &mut web_runtime::Mirror) {
-        self.with_scoped_driver(|core, app| web::hooks::web_edit(core, app, event, mirror));
-    }
 }

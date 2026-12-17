@@ -1298,6 +1298,7 @@ dependencies = [
  "rune-preview",
  "rune-render",
  "rune-runtime",
+ "rune-runtime-a11y",
  "rune-shape",
  "rune-speech",
  "rune-spell",
@@ -1875,6 +1876,21 @@ dependencies = [
  "rune-text",
  "rune-transfer",
  "subsecond",
+]
+
+[[package]]
+name = "rune-runtime-a11y"
+version = "0.0.1"
+dependencies = [
+ "procwatch",
+ "rune-a11y",
+ "rune-core",
+ "rune-el",
+ "rune-json",
+ "rune-layout",
+ "rune-motion",
+ "rune-runtime",
+ "rune-text",
 ]
 
 [[package]]

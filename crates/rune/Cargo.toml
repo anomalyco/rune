@@ -15,7 +15,7 @@ default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", 
 # `Runtime::accessibility_json`, `Runtime::a11y_json`, `tooling::set_tree_hook`, and
 # `PassTimings::to_json_value`). On by default and implied by `devtools`, `tooling`, `hot`, and
 # `text-compare`. Disable with `default-features = false` so lean native apps omit `rune-json`.
-json = ["full-runtime", "dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json", "rune-vector/json"]
+json = ["full-runtime", "dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json", "rune-runtime-a11y/json", "rune-vector/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -102,9 +102,9 @@ webgl = []
 # Disable with `default-features = false` (without enabling `devtools`, `tooling`, or `hot`) so
 # lean native and `wasm32` builds skip compiling the snapshot recorder, headless stepper/shutter
 # backends, and static HTML exporter while keeping public data types and no-op/empty stubs.
-headless = ["full-runtime", "rune-el/headless", "rune-runtime/headless"]
-devtools = ["dep:rune-preview", "headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
-tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling"]
+headless = ["full-runtime", "rune-el/headless", "rune-runtime/headless", "rune-runtime-a11y/headless"]
+devtools = ["dep:rune-preview", "headless", "json", "rune-el/devtools", "rune-runtime/devtools", "rune-runtime-a11y/devtools"]
+tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling", "rune-runtime-a11y/tooling"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
 # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.
@@ -300,7 +300,7 @@ spellcheck = ["full-runtime", "dep:rune-spell", "rune-el/spellcheck", "rune-runt
 # `default-features = false` so lean builds omit `rune-edit`, leave `EDIT_HOOK` unregistered,
 # and compile a minimal stub module while keeping `Key`, `KeyEvent`, `Mods`, and `KeyPlatform`
 # from `rune-core`.
-text-edit = ["full-runtime", "text-selection", "dep:rune-edit", "rune-el/text-edit", "rune-runtime/text-edit"]
+text-edit = ["full-runtime", "text-selection", "dep:rune-edit", "rune-el/text-edit", "rune-runtime/text-edit", "rune-runtime-a11y/text-edit"]
 # Selectable text, caret browsing, inline text links, image/link/selection context menus,
 # touch selection handles, highlight layout queries, `Cx::mark_texts`, `positioned_text`
 # selection/highlight painting, and bounded incremental virtual-selection copy
@@ -388,13 +388,13 @@ wgpu-metal-fallback = []
 # (`crates/rune/src/a11y/**` and `rune-a11y`). Enabled by `default`, implied by `accessibility`,
 # and enabled in unit-test builds. Disable with `default-features = false` so lean builds omit
 # `rune-a11y` and compile no-op stubs (`a11y_stub.rs`).
-a11y-tree = ["full-runtime", "dep:rune-a11y", "rune-el/a11y-tree", "rune-runtime/a11y-tree"]
+a11y-tree = ["full-runtime", "dep:rune-a11y", "rune-el/a11y-tree", "rune-runtime/a11y-tree", "rune-runtime-a11y/a11y-tree"]
 # Every window and overlay exposes its elements to the OS accessibility API through `rune-a11y`:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
 # assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
 # and `--tree` still report the tree.
-accessibility = ["a11y-tree", "rune-a11y?/macos", "rune-a11y?/windows", "rune-a11y?/linux", "rune-a11y?/android", "rune-el/accessibility", "rune-runtime/accessibility"]
+accessibility = ["a11y-tree", "rune-a11y?/macos", "rune-a11y?/windows", "rune-a11y?/linux", "rune-a11y?/android", "rune-el/accessibility", "rune-runtime/accessibility", "rune-runtime-a11y/accessibility"]
 # `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
 # Enable from `[dev-dependencies]` only.
 test-support = ["full-runtime", "rune-el/test-support", "rune-runtime/test-support"]
@@ -426,6 +426,7 @@ rune-present = { workspace = true, default-features = false }
 rune-preview = { workspace = true, optional = true }
 rune-render = { workspace = true, default-features = false }
 rune-runtime = { workspace = true }
+rune-runtime-a11y = { workspace = true }
 rune-shape = { workspace = true }
 rune-speech = { workspace = true, optional = true }
 rune-spell = { workspace = true, default-features = false, optional = true }
@@ -489,6 +490,7 @@ rune-a11y = { workspace = true }
 rune-cpu-boot = { workspace = true, features = ["test-hooks"] }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-runtime = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection", "virtual-list"] }
+rune-runtime-a11y = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 # Experimental rune-font + rune-svg oracle in `examples/text_quality.rs` and `span_styles` tests.
 rune-font = { workspace = true }
 rune-svg = { workspace = true }

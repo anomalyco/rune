@@ -4,6 +4,8 @@
 //! testing (including inside selectable text and scrollers), AccessKit + web mirror, zero double
 //! text shaping, composition with `El::inline`, and no-op edge cases.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use crate::color::Color;
 use crate::el::{col, el, rich, row, text, text_input};

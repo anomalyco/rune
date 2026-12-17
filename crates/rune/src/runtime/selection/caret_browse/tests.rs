@@ -1,6 +1,8 @@
 //! Headless runtime tests for opt-in keyboard caret browsing (`El::caret_browsing(true)`) on
 //! mounted `El::selectable(true)` text and `El::selection_group(true)` containers.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, ActionData, Role, TextPosition, TextSelection as AkSel};
 use rune_json::Value;
 

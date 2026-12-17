@@ -2,6 +2,8 @@
 //! `El::on_input_change` dispatch path, strict scoping to `on_input_change`, panic-safe reset,
 //! and `Tx` size budget.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, ActionData};
 use rune_json::json;
 

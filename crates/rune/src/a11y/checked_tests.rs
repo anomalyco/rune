@@ -2,6 +2,8 @@
 //! toggleable roles (`checkbox`, `switch`, `radio`, `button`, menu items, `treeitem`),
 //! ensuring native AccessKit matches the web accessibility mirror.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Role, Toggled};
 use rune_json::json;
 

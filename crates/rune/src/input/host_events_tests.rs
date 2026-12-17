@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use winit::dpi::PhysicalPosition;
 use winit::event::{MouseScrollDelta, TouchPhase};
 use winit::keyboard::ModifiersState;

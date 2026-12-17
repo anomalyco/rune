@@ -1,6 +1,8 @@
 //! Headless runtime tests for opt-in per-message/row `Tab` / `Shift+Tab` caret stops inside a
 //! `selection_group(true).caret_browsing(true).caret_row_stops(true)` host (`#4292`).
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::collections::HashSet;
 
 use rune_a11y::Role;

@@ -1,6 +1,8 @@
 //! Parity tests for accessibility text-run capacity pre-sizing, scratch cluster reuse,
 //! owned `LocalLines` moves, `LineCache` hits, and long-field fallback (`#7499`).
 
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
 use rune_a11y::{Node as AkNode, NodeId as AkId, Role, TextDirection, TextPosition, TextSelection};
 
 use super::RUN_MAX_BYTES;

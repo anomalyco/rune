@@ -9,6 +9,8 @@
 //!   side-panel toggles (`geom_hashed <= 35`, `by_id.capacity() == 0`), multi-commit + `prune_exited`
 //!   span composition, and negative flex-resize invalidation (`1200 -> 600` width).
 
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
 use super::*;
 use crate::a11y::node;
 use crate::{Color, Icon, InlineIcon, RetainedRegion, RichStyle, TextStyle};

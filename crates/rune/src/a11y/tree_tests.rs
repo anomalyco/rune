@@ -1,5 +1,7 @@
 //! Live-region suppression across modal open/close cycles in `A11yTree`.
 
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
 use rune_a11y::{Live, Node, NodeId, Role, TreeUpdate};
 use rune_core::fx::{FxHashMap, FxHashSet};
 

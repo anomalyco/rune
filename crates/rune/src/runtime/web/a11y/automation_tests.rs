@@ -1,6 +1,8 @@
 //! Tests for opt-in web automation mode (`App::web_automation` / `globalThis.RUNE_AUTOMATION`),
 //! real `<input>`/`<textarea>` mirror tags, and direct `a11y_value` replacement.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;

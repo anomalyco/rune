@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use crate::input::host_events::WebActivate;
 use rune_json::json;

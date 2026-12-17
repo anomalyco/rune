@@ -2,6 +2,8 @@
 //! `live_text_reflow`, `memo`, `selection_group`, `.secure()`, width relayout, native copy,
 //! Web `sync_copy` (`copy_text()`), and Web a11y.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use crate::el::{El, col, el, row, text, text_input};
 use crate::memo::memo;
 use crate::runtime::{Env, Runtime};

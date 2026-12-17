@@ -1,6 +1,8 @@
 //! Tests for localizing the web bridge's hidden input fallback labels (`Label::TextInput` and
 //! `Label::PasswordInput`) via `set_labels`, patch `"fl"` emission, and deferred-patch focus sync.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_json::{Value, json};
 
 use crate::labels::{Label, set_labels, test_lock};

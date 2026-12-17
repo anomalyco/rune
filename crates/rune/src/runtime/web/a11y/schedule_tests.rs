@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::time::Duration;
 
 use crate::machine::{Attempt, Seq};

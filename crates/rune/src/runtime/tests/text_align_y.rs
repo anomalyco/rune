@@ -1,5 +1,7 @@
 //! Headless Runtime and CPU-boot pixel tests for `El::align_y` and `El::set_align_y`.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::cell::RefCell;
 
 use super::*;

@@ -1,6 +1,8 @@
 //! Deterministic `O(dirty)` skip-walk and Stage 1 scroll-only unit tests for the web DOM
 //! accessibility mirror walk cache (`#8315`).
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 

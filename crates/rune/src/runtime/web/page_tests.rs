@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 
 fn tall(_: &u32, _: &mut Cx<u32>) -> El {

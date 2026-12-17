@@ -3,6 +3,8 @@
 //! inheritance, per-thread `O(1)` fast-path reset, transparent wrappers, logical key preview
 //! routing, and web accessibility mirror ID disambiguation.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use crate::{
     Color, Cx, El, Env, EscapeBand, GrowthSpec, Key, KeyEvent, Mods, OverlayTarget, Runtime,
     ScrollSpec, col, el, region, row,

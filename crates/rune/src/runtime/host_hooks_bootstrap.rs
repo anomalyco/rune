@@ -349,6 +349,8 @@ pub(crate) fn register_bootstraps() {
         ),
     ))]
     crate::window::tooling_hooks::register_bootstrap(crate::tooling::ensure_window_hooks);
+    rune_runtime_a11y::register_a11y_hooks();
+    rune_runtime_a11y::register_web_hooks();
     host_hooks::register_platform_bootstrap(ensure_platform);
     host_hooks::register_window_bootstrap(ensure_window);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

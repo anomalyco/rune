@@ -1,6 +1,8 @@
 //! Non-generic boundary between the web host (`Browser`, `Running`) and the typed `App<S>`,
 //! `Runtime<S>`, `Shared<S>` and `Compositor<S>`.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::sync::Arc;
 
 use wasm_bindgen::{JsCast, JsValue};

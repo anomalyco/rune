@@ -4,7 +4,6 @@ use rune_motion::NodeId;
 
 use super::{SemanticView, hash_modal_layers};
 use crate::a11y::Announcement;
-use crate::a11y::tree::A11yTree;
 use crate::el::PointerEvent;
 use crate::el::virtual_list::VirtualList;
 use crate::runtime::types::ScrollState;
@@ -273,8 +272,8 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn a11y(self) -> Option<&'a A11yTree> {
-        self.core.host.a11y()
+    #[doc(hidden)] pub fn a11y_slot(self) -> Option<&'a dyn super::A11yTreeSlot> {
+        self.core.host.a11y_slot()
     }
 
     #[cfg(any(test, feature = "test-helpers"))]

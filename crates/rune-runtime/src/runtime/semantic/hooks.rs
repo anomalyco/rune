@@ -27,7 +27,6 @@ use rune_motion::NodeId;
 use super::{SemanticHost, SemanticView};
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use crate::a11y::tree::Walk;
-pub use crate::a11y::AccessibilityLink;
 #[doc(hidden)] pub use crate::a11y::{
     Action, ActionData, ActionRequest, NodeId as A11yNodeId, Role, TreeId, TreeUpdate, UpdateKind,
 };
@@ -364,8 +363,8 @@ pub struct A11yIssue {
 pub struct A11yAuditOptions {
     rules: u8,
     #[cfg(any(feature = "a11y-tree", test))] #[doc(hidden)] pub min_target_size: f32,
-    #[cfg(any(feature = "a11y-tree", test))] pub(crate) min_text_contrast: f32,
-    #[cfg(any(feature = "a11y-tree", test))] pub(crate) min_large_text_contrast: f32,
+    #[cfg(any(feature = "a11y-tree", test))] #[doc(hidden)] pub min_text_contrast: f32,
+    #[cfg(any(feature = "a11y-tree", test))] #[doc(hidden)] pub min_large_text_contrast: f32,
     #[cfg(any(feature = "a11y-tree", test))] allowed_keys: Vec<String>,
 }
 
@@ -417,7 +416,7 @@ impl A11yAuditOptions {
     }
 
     #[cfg(any(feature = "a11y-tree", test))]
-    #[inline] pub(crate) fn allows_key(&self, key: Option<&str>) -> bool { key.is_some_and(|k| self.allowed_keys.iter().any(|allowed| allowed == k)) }
+    #[inline] #[doc(hidden)] pub fn allows_key(&self, key: Option<&str>) -> bool { key.is_some_and(|k| self.allowed_keys.iter().any(|allowed| allowed == k)) }
 }
 
 /// Covered-window screen-reader refresh pacing state machine (`#6935`).
@@ -627,93 +626,6 @@ static DEFAULT_A11Y: A11yHooks = A11yHooks {
     #[cfg(any(test, feature = "test-helpers"))] lines_box_print: |_, _, _| 0,
 };
 
-#[cfg(any(feature = "a11y-tree", test))]
-fn with_accessible_name_lookup_impl(
-    view: SemanticView<'_>,
-    f: &mut dyn FnMut(&dyn Fn(usize) -> Option<String>),
-) {
-    let rels = crate::a11y::key_index::Relations::lazy();
-    let lookup = |i: usize| crate::a11y::node::accessible_name(view, i, &rels);
-    f(&lookup);
-}
-
-#[cfg(any(feature = "a11y-tree", test))]
-fn resolve_target_node_id_impl(ak_id: A11yNodeId) -> Option<NodeId> {
-    if ak_id == ROOT || ak_id == TOOLTIP || ak_id == ANNOUNCER {
-        return None;
-    }
-    Some(split_id(ak_id).0)
-}
-
-#[cfg(any(feature = "a11y-tree", test))]
-fn default_a11y_hooks() -> A11yHooks {
-    A11yHooks {
-        #[cfg(any(test, feature = "test-helpers"))]
-        activate: crate::a11y::tree::activate,
-        activation_build_pending: crate::a11y::tree::activation_build_pending,
-        clear_activation_build: crate::a11y::tree::clear_activation_build,
-        deactivate: crate::a11y::tree::deactivate,
-        view_changed: crate::a11y::tree::view_changed,
-        active: crate::a11y::tree::active,
-        #[cfg(any(test, feature = "test-helpers"))]
-        streaming_active: crate::a11y::tree::streaming_active,
-        urgent: crate::a11y::tree::urgent,
-        changes: crate::a11y::tree::changes,
-        #[cfg(any(test, feature = "test-helpers"))]
-        current_revision: crate::a11y::tree::current_revision,
-        #[cfg(any(test, feature = "test-helpers"))]
-        update: crate::a11y::tree::update,
-        accessibility_tree: crate::a11y::tree::accessibility_tree,
-        #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-        accessibility_json: crate::a11y::tree::accessibility_json,
-        audit: crate::a11y::audit::audit,
-        audit_redacted: crate::a11y::audit::audit_redacted,
-        action: crate::a11y::actions::action,
-        #[cfg(any(test, feature = "test-helpers"))]
-        action_fenced: crate::a11y::actions::action_fenced,
-        verify_queued_fence: crate::a11y::actions::verify_queued_fence,
-        action_ancestor: crate::a11y::actions::action_ancestor,
-        queue_delegate: crate::a11y::actions::queue_delegate,
-        accessibility_action: crate::a11y::actions::accessibility_action,
-        run_action: crate::a11y::actions::run,
-        role: crate::a11y::node::role,
-        #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
-        role_description: crate::a11y::node::role_description,
-        active_descendant: crate::a11y::node::active_descendant,
-        related_target: crate::a11y::node::related_target,
-        portal_owned: crate::a11y::node::portal_owned,
-        modal_mask: crate::a11y::node::modal_mask,
-        in_tree_visible: crate::a11y::node::in_tree_visible,
-        #[cfg(debug_assertions)]
-        warn_nameless: crate::a11y::node::warn_nameless,
-        keyed: crate::a11y::node::keyed,
-        words: crate::a11y::node::words,
-        #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
-        help_name: crate::a11y::node::help_name,
-        help_description: crate::a11y::node::help_description,
-        virtual_set_pos: crate::a11y::tree::virtual_set_pos,
-        caret_active_descendant: crate::a11y::text::caret_active_descendant,
-        with_accessible_name_lookup: with_accessible_name_lookup_impl,
-        inline_link_accessible_name: crate::a11y::node::inline_link_accessible_name,
-        text_lines: crate::a11y::text::runs::lines,
-        text_geometry_lines: crate::a11y::text::runs::geometry_lines,
-        resolve_target_node_id: resolve_target_node_id_impl,
-        covered_step: covered::step,
-        #[cfg(any(test, feature = "test-helpers"))]
-        stamp_nodes_len: crate::a11y::tree::stamp_nodes_len,
-        #[cfg(any(test, feature = "test-helpers"))]
-        walk_builds_key_index: crate::a11y::tree::walk_builds_key_index,
-        #[cfg(any(test, feature = "test-helpers"))]
-        last_walk_stats: crate::a11y::tree::last_walk_stats,
-        #[cfg(any(test, feature = "test-helpers"))]
-        node_lines: crate::a11y::text::node_lines,
-        #[cfg(any(test, feature = "test-helpers"))]
-        uses_long_field: crate::a11y::text::uses_long_field,
-        #[cfg(any(test, feature = "test-helpers"))]
-        lines_box_print: crate::a11y::text::lines_box_print,
-    }
-}
-
 static A11Y_HOOK: OnceLock<A11yHooks> = OnceLock::new();
 static A11Y_HOOK_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 
@@ -730,15 +642,14 @@ static A11Y_HOOK_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 #[cold]
 #[inline(never)]
 fn init_a11y_hooks_cold() -> &'static A11yHooks {
+    if A11Y_HOOK_BOOTSTRAP.get().is_none() {
+        crate::runtime::host_hooks::ensure_el_hooks();
+    }
+    if let Some(hooks) = A11Y_HOOK.get() {
+        return hooks;
+    }
     if let Some(boot) = A11Y_HOOK_BOOTSTRAP.get() {
         boot();
-        if let Some(hooks) = A11Y_HOOK.get() {
-            return hooks;
-        }
-    }
-    #[cfg(any(feature = "a11y-tree", test))]
-    {
-        register_a11y(default_a11y_hooks());
     }
     A11Y_HOOK.get().unwrap_or(&DEFAULT_A11Y)
 }

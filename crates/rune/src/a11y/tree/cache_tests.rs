@@ -12,6 +12,8 @@
 //!    all invalidate accurately and produce identical AccessKit `TreeUpdate` nodes and focus to a
 //!    fresh full walk.
 
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
 use rune_a11y::{Live, Node, NodeId, Role, Toggled, TreeUpdate};
 use rune_core::fx::{FxHashMap, FxHashSet};
 

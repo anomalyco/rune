@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 use rune_window::keyboard::ModifiersState;

@@ -3,6 +3,8 @@
 //! full `Tx` parity (`focus*`, `blur`, `scroll_into_view`, `announce`), shared-state fan-out,
 //! pre-mount FIFO queueing, and unmount / mount-failure / foreign-app queue purging.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Weak, atomic::{AtomicUsize, Ordering}};

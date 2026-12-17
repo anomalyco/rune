@@ -2,6 +2,8 @@
 //! `--html` static export, the web accessibility mirror (snapshot + incremental patches), and
 //! focused text-input proxies.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_json::Value;
 
 use crate::app::{DEFAULT_TEST_ID_ATTRIBUTE, normalize_test_id_attribute};

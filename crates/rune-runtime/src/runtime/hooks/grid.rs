@@ -119,18 +119,15 @@ fn ensure_grid_a11y() {
     if GRID_A11Y_HOOK.get().is_some() {
         return;
     }
-    if let Some(boot) = GRID_A11Y_BOOTSTRAP.get() {
-        boot();
+    if GRID_A11Y_BOOTSTRAP.get().is_none() {
+        crate::runtime::host_hooks::ensure_el_hooks();
         if GRID_A11Y_HOOK.get().is_some() {
             return;
         }
     }
-    // Temporary default bootstrap until `rune-runtime-a11y` is extracted into its own crate.
-    register_grid_a11y(GridA11yHooks {
-        a11y_grid_rows: crate::a11y::text::grid_rows,
-        a11y_hash_grid_node: crate::a11y::node::hash_grid_node,
-        a11y_grid_sub_print: crate::a11y::text::grid_sub_print,
-    });
+    if let Some(boot) = GRID_A11Y_BOOTSTRAP.get() {
+        boot();
+    }
 }
 
 #[cold]

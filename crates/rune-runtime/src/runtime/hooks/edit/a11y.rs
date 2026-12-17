@@ -129,37 +129,15 @@ pub(super) fn ensure_edit_a11y() {
     if EDIT_A11Y_HOOK.get().is_some() {
         return;
     }
-    if let Some(boot) = EDIT_A11Y_BOOTSTRAP.get() {
-        boot();
+    if EDIT_A11Y_BOOTSTRAP.get().is_none() {
+        crate::runtime::host_hooks::ensure_el_hooks();
         if EDIT_A11Y_HOOK.get().is_some() {
             return;
         }
     }
-    // Temporary default bootstrap until `rune-runtime-a11y` is extracted into its own crate.
-    register_edit_a11y(EditA11yHooks {
-        a11y_edit_set_value: crate::a11y::actions::edit_set_value,
-        a11y_edit_replace: crate::a11y::actions::edit_replace,
-        a11y_edit_select: crate::a11y::actions::edit_select,
-        a11y_field_display_misspelled: crate::a11y::text::field_display_misspelled,
-        a11y_field_display_misspelled_in_bands:
-            crate::a11y::text::field_display_misspelled_in_bands,
-        a11y_split_lines_for_spelling: crate::a11y::text::split_lines_for_spelling,
-        a11y_split_lines_for_spelling_with: crate::a11y::text::split_lines_for_spelling_with,
-        a11y_field_select_bytes: crate::a11y::actions::field_select_bytes_impl,
-        a11y_hash_input_node_print: crate::a11y::node::hash_input_node_print_impl,
-        a11y_hash_input_text: crate::a11y::node::hash_input_text_impl,
-        a11y_field_selection: crate::a11y::text::field_selection_impl,
-        a11y_field_display_selection: crate::a11y::text::field_display_selection_impl,
-        a11y_input_drawn_text: crate::a11y::text::input_drawn_text_impl,
-        a11y_input_drawn_len: crate::a11y::text::input_drawn_len_impl,
-        a11y_input_props: crate::a11y::text::input_props_impl,
-        a11y_uses_long_field: crate::a11y::text::uses_long_field_impl,
-        a11y_long_field_lines_box_print: crate::a11y::text::lines_box_print_impl,
-        a11y_long_field_build_lines_box: crate::a11y::text::build_lines_box_impl,
-        a11y_hash_input_line_cache: crate::a11y::text::hash_input_line_cache_impl,
-        a11y_focused_input_hash: crate::a11y::tree::focused_input_hash_impl,
-        a11y_input_focus_hash: crate::a11y::tree::input_focus_hash_impl,
-    });
+    if let Some(boot) = EDIT_A11Y_BOOTSTRAP.get() {
+        boot();
+    }
 }
 
 #[inline(always)]

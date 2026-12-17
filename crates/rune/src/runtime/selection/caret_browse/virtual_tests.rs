@@ -3,6 +3,8 @@
 //! pinning, `Cmd/Ctrl+C` copy and `truncated()`, rapid repeat keys, stale/deleted rows,
 //! AccessKit / web mirror updates, `PaintKeep` consistency, and zero idle wakeups.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, Role};
 use rune_json::Value;
 

@@ -2,6 +2,8 @@
 //! state (scroll offsets, memo caches, virtual list measurements, text fields) and exclusion from
 //! paint, loops, hit-testing, focus/Tab order, modals, AccessKit, web a11y mirror, and HTML export.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use std::borrow::Cow;
 use std::cell::Cell;

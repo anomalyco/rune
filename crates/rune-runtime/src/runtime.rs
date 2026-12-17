@@ -156,10 +156,6 @@ use virtual_list::items_stub as virtual_items;
 #[path = "runtime/virtual_list/stub.rs"]
 #[doc(hidden)] pub mod virtual_list;
 #[doc(hidden)] pub mod visible;
-#[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub mod web;
-#[cfg(not(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers"))))]
-#[path = "runtime/web_stub.rs"]
 #[doc(hidden)] pub mod web;
 #[doc(hidden)] pub mod window_requests;
 #[doc(hidden)] pub mod zoom;
@@ -282,14 +278,10 @@ use selection::{caret, click as input_click, links, text_marks};
 
 use virtual_list::{fill as virtual_fill, row_reorder};
 
-#[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub use web::a11y as web_a11y;
 #[doc(hidden)] pub use web::{export as web_export, page as web_page};
 pub use web::export::{
     DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
 };
-#[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-#[doc(hidden)] pub use web::runtime as web_runtime;
 
 #[doc(hidden)] pub use anchor::anchor_position;
 use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
