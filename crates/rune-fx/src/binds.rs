@@ -37,6 +37,10 @@ impl<K> BindSet<K> {
         self.now.len() - 1
     }
 
+    pub(crate) fn key(&self, i: usize) -> &K {
+        &self.now[i].0
+    }
+
     pub(crate) fn get(&self, i: usize) -> &rune_gpu::BindGroup {
         &self.now[i].1
     }

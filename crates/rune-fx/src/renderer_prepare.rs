@@ -37,12 +37,15 @@ impl FxRenderer {
         self.viewport = frame.viewport;
         self.blur_weights.clear();
         self.blur_cleared = 0;
-        let wants_blur = |l: &FxLayer| match l.fx {
-            Fx::Distort(DistortParams::Lens(p)) => p.frost_blur_pt() > 0.0,
-            Fx::Fill(FillParams { style: FillStyle::FlutedGlass(p), .. }) => p.frost > 0.0,
-            _ => false,
+        let wants_blur = |l: &FxLayer| {
+            !l.silent()
+                && match l.fx {
+                    Fx::Distort(DistortParams::Lens(p)) => p.frost_blur_pt() > 0.0,
+                    Fx::Fill(FillParams { style: FillStyle::FlutedGlass(p), .. }) => p.frost.is_finite() && p.frost > 0.0,
+                    _ => false,
+                }
         };
-        if frame.layers.iter().any(wants_blur) {
+        if frame.viewport[0] > 0 && frame.viewport[1] > 0 && frame.layers.iter().any(wants_blur) {
             self.blur_passes.get();
             if self.blur.as_ref().is_none_or(|b| b.size != frame.viewport) {
                 let blur_uniforms = self.blur_uniforms.ensure_static(device);
@@ -63,12 +66,20 @@ impl FxRenderer {
                 self.prepared.push(None);
                 continue;
             };
-            let s = if slot.scale > 0.0 { slot.scale } else { frame.scale };
-            let x0 = (b.x * s).floor().max(slot.clip[0].floor()).max(0.0);
-            let y0 = (b.y * s).floor().max(slot.clip[1].floor()).max(0.0);
-            let x1 = ((b.x + b.w) * s).ceil().min(slot.clip[2].ceil()).min(vw);
-            let y1 = ((b.y + b.h) * s).ceil().min(slot.clip[3].ceil()).min(vh);
-            if x1 <= x0 || y1 <= y0 {
+            let s = if slot.scale.is_finite() && slot.scale > 0.0 { slot.scale } else { frame.scale };
+            let c = slot.clip;
+            let bounds_ok = b.x.is_finite() && b.y.is_finite() && b.w.is_finite() && b.h.is_finite() && b.w >= 0.0 && b.h >= 0.0;
+            let clip_ok = c.into_iter().all(f32::is_finite) && c[2] > c[0] && c[3] > c[1];
+            if !s.is_finite() || s <= 0.0 || vw <= 0.0 || vh <= 0.0 || !bounds_ok || !clip_ok {
+                stats.culled_offscreen += 1;
+                self.prepared.push(None);
+                continue;
+            }
+            let x0 = (b.x * s).floor().max(c[0].floor()).max(0.0);
+            let y0 = (b.y * s).floor().max(c[1].floor()).max(0.0);
+            let x1 = ((b.x + b.w) * s).ceil().min(c[2].ceil()).min(vw);
+            let y1 = ((b.y + b.h) * s).ceil().min(c[3].ceil()).min(vh);
+            if x0.is_nan() || y0.is_nan() || x1.is_nan() || y1.is_nan() || x1 <= x0 || y1 <= y0 {
                 stats.culled_offscreen += 1;
                 self.prepared.push(None);
                 continue;
@@ -93,10 +104,13 @@ impl FxRenderer {
             let needs_bd = layer.fx.needs_backdrop() || slot.blend.needs_backdrop();
             stats.needs_backdrop |= needs_bd;
             let blur_px = match layer.fx {
-                Fx::Distort(DistortParams::Lens(p)) => (p.frost_blur_pt() * s).max(0.0),
-                Fx::Fill(FillParams { style: FillStyle::FlutedGlass(p), .. }) => (p.frost.clamp(0.0, 1.0) * LENS_FROST_SIGMA * s).max(0.0),
+                Fx::Distort(DistortParams::Lens(p)) => p.frost_blur_pt() * s,
+                Fx::Fill(FillParams { style: FillStyle::FlutedGlass(p), .. }) if p.frost.is_finite() && p.frost > 0.0 => {
+                    p.frost.min(1.0) * LENS_FROST_SIGMA * s
+                }
                 _ => 0.0,
             };
+            let blur_px = if blur_px.is_finite() { blur_px.max(0.0) } else { 0.0 };
             // Layers that bind the same resources share one group, kept across frames.
             let reads_bd = needs_bd && frame.backdrop.is_some();
             let bd = if reads_bd { frame.backdrop.unwrap() } else { &self.dummy };

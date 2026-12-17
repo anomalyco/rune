@@ -216,3 +216,64 @@ fn stops_keep_order_and_cap() {
     assert_eq!(Stops::hex(&[0; 9]).len(), MAX_STOPS);
     assert_eq!(Stops::new(&[]).len(), 1);
 }
+
+#[test]
+fn all_fill_styles_pack_finitely_with_non_finite_parameters() {
+    let bad_rgb = Rgb([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+    let bad_stops = Stops::new(&[bad_rgb, Rgb([f32::INFINITY, f32::NAN, 0.5])]);
+    let styles: [FillStyle; 11] = [
+        LiquidMetalParams {
+            tint: bad_rgb, light: bad_rgb, flow: f32::NAN, scale: f32::INFINITY, speed: f32::NEG_INFINITY,
+            bevel: f32::NAN, dome: f32::INFINITY, angle: f32::NAN, iridescence: f32::NEG_INFINITY,
+            contrast: f32::NAN, ..LiquidMetalParams::chrome()
+        }.into(),
+        MeshGradientParams {
+            colors: bad_stops, points: [[f32::NAN, f32::INFINITY]; MAX_STOPS],
+            drift: f32::NAN, speed: f32::INFINITY, sharpness: f32::NEG_INFINITY, warp: f32::NAN,
+        }.into(),
+        DitherParams {
+            colors: bad_stops, pixel: f32::NAN, angle: f32::INFINITY, scale: f32::NEG_INFINITY,
+            speed: f32::NAN, bias: f32::INFINITY, contrast: f32::NAN, ..DitherParams::bayer()
+        }.into(),
+        GrainGradientParams {
+            colors: bad_stops, angle: f32::NAN, center: [f32::INFINITY, f32::NEG_INFINITY],
+            amount: f32::NAN, size: f32::INFINITY, fps: f32::NAN, ..GrainGradientParams::ember()
+        }.into(),
+        FlutedGlassParams {
+            rib: f32::NAN, angle: f32::INFINITY, refraction: f32::NEG_INFINITY, frost: f32::NAN,
+            dispersion: f32::INFINITY, highlight: f32::NEG_INFINITY, tint: bad_rgb, tint_amount: f32::NAN,
+        }.into(),
+        MetaballParams {
+            colors: bad_stops, base: bad_rgb, count: 4, size: f32::NAN, speed: f32::INFINITY, gloss: f32::NEG_INFINITY,
+        }.into(),
+        SwirlParams {
+            colors: bad_stops, scale: f32::NAN, speed: f32::INFINITY, twist: f32::NEG_INFINITY, warp: f32::NAN,
+        }.into(),
+        VoronoiParams {
+            colors: bad_stops, edge_color: bad_rgb, scale: f32::NAN, speed: f32::INFINITY,
+            edge: f32::NEG_INFINITY, depth: f32::NAN,
+        }.into(),
+        WaveParams {
+            colors: bad_stops, amplitude: f32::NAN, frequency: f32::INFINITY, speed: f32::NEG_INFINITY,
+            angle: f32::NAN, softness: f32::INFINITY,
+        }.into(),
+        HalftoneParams {
+            ink: bad_rgb, base: bad_rgb, cell: f32::NAN, angle: f32::INFINITY, ramp_angle: f32::NEG_INFINITY,
+            scale: f32::NAN, speed: f32::INFINITY, bias: f32::NEG_INFINITY, contrast: f32::NAN, ..HalftoneParams::print()
+        }.into(),
+        PlasticParams {
+            color: bad_rgb, roughness: f32::NAN, dome: f32::INFINITY, bevel: f32::NEG_INFINITY, angle: f32::NAN,
+        }.into(),
+    ];
+    for style in styles {
+        for (t, intensity) in [(f32::NAN, 1.0), (f32::INFINITY, f32::INFINITY)] {
+            let layer = Fx::fill(FillParams::new(style).intensity(intensity)).on(card()).at(t);
+            let (i, data) = packed(&layer).expect("non-empty fill packs");
+            let floats = [i.rect, i.shape, i.bounds, i.c0, i.c1, i.c2, i.p0, i.p1, i.p2, i.p3, i.t, i.aux, i.aux2, i.xf, i.clip];
+            assert!(floats.into_iter().flatten().all(f32::is_finite), "{style:?} -> {i:?}");
+            assert!(data.into_iter().flatten().all(f32::is_finite), "{style:?} table non-finite");
+        }
+        assert!(Fx::fill(FillParams::new(style).intensity(f32::NAN)).on(card()).pack().is_none());
+    }
+    assert!(oklab(bad_rgb).into_iter().all(f32::is_finite));
+}

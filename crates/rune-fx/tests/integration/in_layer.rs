@@ -938,3 +938,47 @@ fn write_demo_still() {
     let encoded = rune_codecs::png::encode_rgba8(w * 2, h, &out).unwrap();
     std::fs::write(path, encoded).unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn set_layer_backdrop_preserves_source_texture_view() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let fmt = rune_gpu::TextureFormat::Rgba8UnormSrgb;
+    let view = |label| {
+        gpu.device
+            .create_texture(&rune_gpu::TextureDescriptor {
+                label: Some(label),
+                size: rune_gpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: rune_gpu::TextureDimension::D2,
+                format: fmt,
+                usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    };
+    let (bd, src_a, src_b) = (view("fx-bd"), view("fx-src-a"), view("fx-src-b"));
+    let img = |slot: Option<u32>| {
+        let shape = Shape::rounded(0.0, 0.0, 16.0, 16.0, 0.0);
+        let layer = Fx::fill(DitherParams { input: FillInput::Image, ..DitherParams::bayer() }).on(shape);
+        match slot {
+            Some(s) => layer.source(s, shape.rect),
+            None => layer,
+        }
+    };
+    let slot = FxSlot::default().blend(FxBlend::Multiply).backdrop_srgb(false);
+    let mut fx = FxRenderer::new(&gpu.device, fmt, FxOptions::default());
+    let l0 = [img(Some(0))];
+    fx.prepare_with_slots(&gpu.device, &gpu.queue, &FxFrame { viewport: [16, 16], scale: 1.0, layers: &l0, backdrop: Some(&bd), sources: &[&src_a] }, &[slot]);
+    let bg_a = fx.layer_bind_group(0).expect("prepared with frame backdrop").clone();
+    let layers = [img(Some(0)), img(Some(1)), img(None)];
+    fx.prepare_with_slots(&gpu.device, &gpu.queue, &FxFrame { viewport: [16, 16], scale: 1.0, layers: &layers, backdrop: None, sources: &[&src_a, &src_b] }, &[slot, slot, slot]);
+    for i in 0..layers.len() {
+        fx.set_layer_backdrop(&gpu.device, &bd, i);
+    }
+    assert_eq!(fx.layer_bind_group(0), Some(&bg_a), "set_layer_backdrop must keep src_a");
+    assert_ne!(fx.layer_bind_group(1), Some(&bg_a), "distinct source must not collapse onto src_a");
+    assert_ne!(fx.layer_bind_group(0), fx.layer_bind_group(2), "source must not revert to dummy");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
+}

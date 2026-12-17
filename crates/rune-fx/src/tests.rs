@@ -748,3 +748,250 @@ fn blur_uniform_pool_is_allocated_lazily_on_first_fractional_crossfade() {
     gpu.queue.submit([enc.finish()]);
     gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prepare_culls_non_finite_geometry_and_skips_idle_blur_pyramid() {
+    let Some(gpu) = rune::render::Gpu::test_headless() else { return };
+    let fmt = rune_gpu::TextureFormat::Rgba8UnormSrgb;
+    assert_eq!(MaskPyramid::new(&gpu.device, 0, 0).size, [1, 1]);
+    assert_eq!(MaskPyramid::new(&gpu.device, 0, 8).size, [1, 8]);
+
+    let mut fx = FxRenderer::new(&gpu.device, fmt, FxOptions::default());
+    let shape = Shape::rounded(8.0, 8.0, 32.0, 32.0, 6.0);
+    let frosted = Fx::lens(LensParams { frost: 1.0, ..Default::default() }).on(shape);
+    let s = fx.prepare(&gpu.device, &gpu.queue, &FxFrame { viewport: [0, 64], scale: 1.0, layers: &[frosted.clone()], backdrop: None, sources: &[] });
+    assert_eq!((s.drawn, s.culled_offscreen), (0, 1));
+    assert!(!fx.has_blur_pyramid(), "zero viewport must not allocate blur pyramid");
+
+    let idle = [frosted.opacity(0.0), Fx::fill(FlutedGlassParams::frosted()).on(shape).opacity(0.0)];
+    let s = fx.prepare(&gpu.device, &gpu.queue, &FxFrame { viewport: [64, 64], scale: 1.0, layers: &idle, backdrop: None, sources: &[] });
+    assert_eq!((s.drawn, s.culled_idle), (0, 2));
+    assert!(!fx.has_blur_pyramid(), "silent frosted layers must not allocate blur pyramid");
+
+    let bad_frost = [
+        Fx::fill(FlutedGlassParams { frost: f32::INFINITY, ..FlutedGlassParams::frosted() }).on(shape),
+        Fx::fill(FlutedGlassParams { frost: f32::NAN, ..FlutedGlassParams::frosted() }).on(shape),
+    ];
+    fx.prepare(&gpu.device, &gpu.queue, &FxFrame { viewport: [64, 64], scale: 1.0, layers: &bad_frost, backdrop: None, sources: &[] });
+    assert!(!fx.has_blur_pyramid(), "non-finite fluted frost must not allocate blur pyramid");
+
+    let glow = Fx::glow(GlowParams::default()).on(shape);
+    let layers = [
+        Fx::glow(GlowParams::default()).on(Shape::rounded(f32::NAN, 8.0, 16.0, 16.0, 0.0)),
+        Fx::glow(GlowParams::default()).on(Shape::rounded(8.0, 8.0, f32::NAN, 16.0, 0.0)),
+        glow.clone(), glow.clone(), glow.clone(), glow.clone(),
+    ];
+    let slots = [
+        FxSlot::default(), FxSlot::default(),
+        FxSlot::default().clip([f32::NAN, 0.0, 64.0, 64.0], [0; 4]),
+        FxSlot::default().clip([32.0, 0.0, 16.0, 64.0], [0; 4]),
+        FxSlot::default().clip([0.0, 0.0, f32::INFINITY, 64.0], [0; 4]),
+        FxSlot::default().scale(f32::NAN),
+    ];
+    let s = fx.prepare_with_slots(&gpu.device, &gpu.queue, &FxFrame { viewport: [64, 64], scale: 1.0, layers: &layers, backdrop: None, sources: &[] }, &slots);
+    assert_eq!((s.drawn, s.culled_offscreen), (1, 5));
+    assert!((0..5).all(|i| fx.layer_bind_group(i).is_none()) && fx.layer_bind_group(5).is_some());
+    for bad_scale in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+        let s = fx.prepare(&gpu.device, &gpu.queue, &FxFrame { viewport: [64, 64], scale: bad_scale, layers: &[glow.clone()], backdrop: None, sources: &[] });
+        assert_eq!((s.drawn, s.culled_offscreen), (0, 1), "scale={bad_scale}");
+    }
+
+    let target = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("fx-draw-guard"),
+        size: rune_gpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
+        format: fmt, usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+    }).create_view(&Default::default());
+    fx.prepare(&gpu.device, &gpu.queue, &FxFrame { viewport: [64, 64], scale: 1.0, layers: &[glow.clone()], backdrop: None, sources: &[] });
+    let draw_noop = |fx: &FxRenderer, origins: &[[f32; 2]]| {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                    view: &target, depth_slice: None, resolve_target: None,
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            for &origin in origins {
+                fx.draw_layer_in(&mut pass, fmt, origin, 0);
+            }
+        }
+        gpu.queue.submit([enc.finish()]);
+    };
+    draw_noop(&fx, &[[f32::NAN, 0.0], [0.0, f32::INFINITY]]);
+    fx.prepare(&gpu.device, &gpu.queue, &FxFrame { viewport: [0, 0], scale: 1.0, layers: &[glow], backdrop: None, sources: &[] });
+    draw_noop(&fx, &[[0.0, 0.0]]);
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
+}
+
+#[test]
+fn cpu_effects_and_sim_uniform_stay_finite_on_degenerate_inputs() {
+    assert_eq!(cpu::gnoise(f32::NAN, 0.0, 0, 1), 0.0);
+    assert_eq!(cpu::gnoise(0.0, f32::INFINITY, 4, 1), 0.0);
+    assert_eq!(cpu::gnoise(f32::NEG_INFINITY, f32::NAN, 0, 1), 0.0);
+    assert!(cpu::gnoise(f32::MAX, f32::MAX, 0, 1).is_finite());
+
+    let shapes = [
+        Shape::rounded(0.0, 0.0, -10.0, -5.0, f32::NAN),
+        Shape::rounded(0.0, 0.0, 0.0, 0.0, 0.0),
+        Shape::rounded(f32::NAN, f32::INFINITY, f32::MAX, f32::MAX, f32::MAX),
+    ];
+    let styles = [
+        ElectricStyle::Arc { a: [-f32::MAX, 0.0], b: [f32::MAX, 0.0] },
+        ElectricStyle::Arc { a: [f32::NAN, 0.0], b: [f32::INFINITY, 10.0] },
+        ElectricStyle::Border,
+        ElectricStyle::Charged,
+    ];
+    let mut data = Vec::new();
+    for style in styles {
+        let ep = ElectricParams {
+            style, amplitude: f32::MAX, frequency: f32::INFINITY, speed: f32::NAN,
+            glow: f32::INFINITY, forks: 1.0, flicker: f32::NAN, fork_len: -5.0, ..Default::default()
+        };
+        for shape in shapes {
+            for t in [f32::NAN, f32::INFINITY, -f32::MAX, 0.5] {
+                data.clear();
+                let xf = cpu::electric(&ep, shape, t, 3, false, &mut data);
+                assert!(xf.into_iter().all(f32::is_finite), "{style:?} {t}");
+                assert!(data.iter().flatten().all(|v| v.is_finite()), "{style:?} {t}");
+            }
+        }
+    }
+    let huge = ElectricParams { style: ElectricStyle::Border, amplitude: 1e38, glow: 20.0, ..Default::default() };
+    data.clear();
+    cpu::electric(&huge, card(), 0.5, 3, false, &mut data);
+    assert!(data.iter().flatten().all(|v| v.is_finite()), "blur3 f64 sum at 1e38");
+    data.clear();
+    cpu::embers(&FireParams::default(), card().rect, 4.0, 0.5, 813_096_354, &mut data);
+    cpu::sparkles(&SparkleParams::default(), card().rect, 0.5, 813_096_354, false, &mut data);
+
+    for (t, life, burst) in [(f32::NAN, 1.0, None), (f32::INFINITY, 1.0, None), (0.5, 0.0, None), (0.5, -1.0, None), (0.5, f32::NAN, None), (0.5, 1.0, Some(f32::NAN))] {
+        data.clear();
+        let sp = SparkleParams { life, burst, ..Default::default() };
+        assert_eq!(cpu::sparkles(&sp, card().rect, t, 1, false, &mut data).1, 0.0);
+        assert!(data.is_empty());
+    }
+    let bad_fp = FireParams {
+        height: f32::NAN, scale: f32::INFINITY, speed: f32::MAX, intensity: f32::INFINITY,
+        embers: 8, ember_rise: f32::INFINITY, ember_size: f32::NAN, ember_life: f32::NAN,
+        warp: f32::MAX, swirl: f32::INFINITY, smoke: f32::NAN, ..Default::default()
+    };
+    for bad_t in [f32::NAN, f32::INFINITY] {
+        data.clear();
+        assert_eq!(cpu::embers(&bad_fp, card().rect, f32::NAN, bad_t, 1, &mut data).1, 0.0);
+    }
+    data.clear();
+    cpu::embers(&bad_fp, Rect::new(f32::NAN, 0.0, -5.0, 10.0), f32::NAN, 0.5, 1, &mut data);
+    assert!(data.iter().flatten().all(|v| v.is_finite()));
+
+    let bad_ap = AuroraParams { scale: f32::NAN, speed: f32::INFINITY, intensity: 1.0, ..Default::default() };
+    data.clear();
+    cpu::aurora(&bad_ap, Rect::new(f32::NAN, 0.0, f32::INFINITY, 10.0), f32::INFINITY, 1, &mut data);
+    assert!(data.iter().flatten().all(|v| v.is_finite()));
+
+    let layer = Fx::fire(bad_fp).on(shapes[2]);
+    let u = crate::sim::make_uniform(&layer, &bad_fp, [32, 32], f32::NAN, [f32::NAN, f32::INFINITY]);
+    assert!(u.to_rows().into_iter().flatten().all(f32::is_finite));
+}
+
+#[test]
+fn pack_motion_samples_and_time_helpers_guard_non_finite_inputs() {
+    let silent = [
+        Fx::glow(GlowParams::default()).on(card()).opacity(f32::NAN),
+        Fx::glow(GlowParams { intensity: f32::NAN, ..Default::default() }).on(card()),
+        Fx::glow(GlowParams { heat: f32::NAN, ..Default::default() }).on(card()),
+        Fx::pulse(PulseParams { intensity: f32::NAN, ..Default::default() }).on(card()),
+        Fx::electric(ElectricParams { intensity: f32::NAN, ..Default::default() }).on(card()),
+        Fx::fire(FireParams { intensity: f32::NAN, ..Default::default() }).on(card()),
+        Fx::distort(DistortParams::HeatHaze { height: 10.0, scale: 10.0, speed: 1.0, amount: f32::NAN, whole_shape: false }).on(card()),
+        Fx::distort(DistortParams::Shockwave { at: [0.0; 2], reach: 10.0, width: 2.0, amount: f32::NAN, chroma: 0.0, t0: 0.0, duration: 1.0 }).on(card()),
+        Fx::distort(DistortParams::ChromaSplit { offset: [f32::NAN, 0.0], glitch: 0.0, feather: 0.0 }).on(card()),
+        Fx::distort(DistortParams::ChromaSplit { offset: [0.0, 0.0], glitch: f32::NAN, feather: 0.0 }).on(card()),
+        Fx::shimmer(ShimmerParams { intensity: f32::NAN, base_alpha: f32::NAN, ..Default::default() }).on(card()),
+        Fx::sparkles(SparkleParams { intensity: f32::NAN, ..Default::default() }).on(card()),
+        Fx::aurora(AuroraParams { intensity: f32::NAN, ..Default::default() }).on(card()),
+        Fx::grain(GrainParams { amount: f32::NAN, ..Default::default() }).on(card()),
+    ];
+    for l in silent {
+        assert!(l.pack().is_none() && !l.is_animating(), "{l:?}");
+    }
+    let bad_windows = [
+        Fx::pulse(PulseParams { style: PulseStyle::Ripple { at: [0.0; 2] }, t0: 0.0, duration: 0.0, ..Default::default() }).on(card()).at(-1.0),
+        Fx::pulse(PulseParams { style: PulseStyle::Ripple { at: [0.0; 2] }, t0: f32::NAN, duration: 1.0, ..Default::default() }).on(card()),
+        Fx::pulse(PulseParams { style: PulseStyle::Ping { from: [0.0; 2], dir: [1.0, 0.0], travel: 10.0 }, t0: 0.0, duration: f32::INFINITY, ..Default::default() }).on(card()).at(0.5),
+        Fx::pulse(PulseParams { style: PulseStyle::Ping { from: [0.0; 2], dir: [1.0, 0.0], travel: 10.0 }, t0: 0.0, duration: f32::NAN, ..Default::default() }).on(card()).at(-1.0),
+        Fx::pulse(PulseParams { style: PulseStyle::Ping { from: [0.0; 2], dir: [1.0, 0.0], travel: 10.0 }, t0: 0.0, duration: 0.0, repeat: f32::INFINITY, ..Default::default() }).on(card()),
+        Fx::electric(ElectricParams { zap: Some(f32::NAN), ..Default::default() }).on(card()).at(0.1),
+        Fx::distort(DistortParams::shockwave([0.0; 2], 0.0)).on(card()).at(f32::NAN),
+        Fx::distort(DistortParams::Shockwave { at: [0.0; 2], reach: 10.0, width: 2.0, amount: 1.0, chroma: 0.0, t0: 0.0, duration: f32::INFINITY }).on(card()),
+        Fx::sparkles(SparkleParams { burst: Some(0.0), life: -0.05, ..Default::default() }).on(card()).at(0.01),
+    ];
+    for l in bad_windows {
+        assert!(l.pack().is_none() && !l.is_animating(), "{l:?}");
+    }
+
+    let id = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    assert_eq!(invert([0.0; 6]), id);
+    assert_eq!(invert([f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]), id);
+    assert_eq!(invert([1.0, 0.0, 0.0, f32::INFINITY, 0.0, 0.0]), id);
+    assert_eq!(invert([1e-8, 0.0, 0.0, 1.0, f32::MAX, 0.0]), id);
+
+    let track = |t: f32| {
+        assert!(t.is_finite(), "track received non-finite time {t}");
+        Pose { x: t * 100.0, scale: 0.0, opacity: f32::NAN, ..Default::default() }
+    };
+    let mb_bad = MotionBlurParams { frame_dt: f32::NAN, shutter_angle: f32::INFINITY, px_per_sample: f32::NAN, ..Default::default() };
+    let mb_px = MotionBlurParams { px_per_sample: f32::NAN, ..Default::default() };
+    let mb_def = MotionBlurParams::default();
+    for (p, t, sc) in [(&mb_bad, 1.0, 1.0), (&mb_def, f32::NAN, 1.0), (&mb_def, 1.0, f32::INFINITY), (&mb_px, 1.0, 4.0)] {
+        let ms = MotionSamples::from_track(p, card().rect, t, sc, track);
+        assert!(ms.count >= 1 && ms.travel_px.is_finite());
+        assert!(ms.xforms[..ms.count as usize].iter().flatten().all(|v| v.is_finite()));
+    }
+
+    let bad_rgb = Rgb([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+    let mut ms = MotionSamples::from_track(&MotionBlurParams::default(), card().rect, f32::NAN, 1.0, track);
+    ms.blur = [f32::NAN, f32::INFINITY];
+    let live = [
+        Fx::glow(GlowParams { color: bad_rgb, radius: f32::NAN, breathe: f32::INFINITY, breathe_period: f32::NAN, reach: f32::INFINITY, ..Default::default() }).on(card()),
+        Fx::pulse(PulseParams { style: PulseStyle::Ripple { at: [f32::NAN, 0.0] }, reach: f32::NAN, t0: 0.0, duration: 1.0, ..Default::default() }).on(card()).at(0.5),
+        Fx::electric(ElectricParams { style: ElectricStyle::Arc { a: [0.0; 2], b: [f32::NAN, 1.0] }, amplitude: f32::NAN, glow: f32::INFINITY, ..Default::default() }).on(card()),
+        Fx::fire(FireParams { height: f32::NAN, ember_life: f32::INFINITY, ..Default::default() }).on(card()),
+        Fx::distort(DistortParams::Lens(LensParams { tint: bad_rgb, bevel: f32::NAN, magnification: f32::INFINITY, presence: f32::NAN, ..Default::default() })).on(card()),
+        Fx::distort(DistortParams::ChromaSplit { offset: [1.0, f32::NAN], glitch: f32::INFINITY, feather: f32::NAN }).on(card()),
+        Fx::motion_blur(MotionBlurParams::default(), ms).on(card()).source(0, Rect::new(f32::NAN, 0.0, f32::INFINITY, 1.0)),
+        Fx::shimmer(ShimmerParams { base: bad_rgb, base_alpha: f32::NAN, period: f32::INFINITY, ..Default::default() }).on(card()),
+        Fx::sparkles(SparkleParams { color: bad_rgb, margin: f32::NAN, size: f32::INFINITY, ..Default::default() }).on(card()),
+        Fx::aurora(AuroraParams { a: bad_rgb, scale: f32::NAN, speed: f32::INFINITY, ..Default::default() }).on(card()),
+        Fx::grain(GrainParams { amount: 1.0, fps: f32::NAN, feather: f32::INFINITY }).on(card()),
+    ];
+    for l in live {
+        let (_, i, _) = l.pack().expect("finite-amplitude layer packs");
+        let floats = [i.rect, i.shape, i.bounds, i.c0, i.c1, i.c2, i.p0, i.p1, i.p2, i.p3, i.t, i.aux, i.aux2, i.xf, i.clip];
+        assert!(floats.into_iter().flatten().all(f32::is_finite), "{l:?} -> {i:?}");
+    }
+
+    let mut shots = OneShots::new(usize::MAX / 2 + 1);
+    shots.trigger(1.0, 7);
+    shots.trigger(f32::NAN, 8);
+    shots.trigger(f32::INFINITY, 9);
+    assert_eq!(shots.live(1.0, 5.0).map(|(s, _)| s.data).collect::<Vec<_>>(), vec![7]);
+
+    let mut ph = Phase::new(f32::NAN);
+    assert!(ph.at(f32::NAN).is_finite());
+    ph.set_speed(1.0, 2.0);
+    ph.set_speed(f32::NAN, 5.0);
+    ph.set_speed(2.0, f32::INFINITY);
+    assert_eq!(ph.at(1.0), 0.0);
+    assert_eq!(ph.at(2.0), 2.0);
+
+    let mut h = Heat::new(f32::NAN, f32::NAN);
+    h.set(f32::NAN, true);
+    h.set(0.0, true);
+    h.attack = f32::NAN;
+    h.cool = f32::INFINITY;
+    assert!((0.0..=1.0).contains(&h.at(f32::NAN)));
+    assert!(!h.is_active(f32::NAN));
+}

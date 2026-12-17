@@ -27,6 +27,9 @@ fn disp(x0: f32, t0: f32, per0: i32, seed: u32, oct: u32) -> f32 {
 /// Approximate Gaussian blur (three box passes) of a sampled path, radius in samples.
 /// `wrap`: periodic (border loops) or clamped (arcs).
 fn blur3(v: &[f32], radius: f32, wrap: bool) -> Vec<f32> {
+    if v.len() < 4 || !radius.is_finite() || radius <= 0.0 {
+        return v.to_vec();
+    }
     let n = v.len() as i64;
     let r = ((radius * 0.58).round() as i64).clamp(0, n / 2 - 1);
     if r == 0 {
@@ -41,18 +44,20 @@ fn blur3(v: &[f32], radius: f32, wrap: bool) -> Vec<f32> {
             i.clamp(0, n - 1) as usize
         }
     };
-    let inv = 1.0 / (2 * r + 1) as f32;
+    let count = (2 * r + 1) as f64;
+    let max_f32 = f64::from(f32::MAX);
     let last = v.len() - 1;
     for _ in 0..3 {
-        let mut acc: f32 = (-r..=r).map(|k| a[idx(k)]).sum();
+        let mut acc: f64 = (-r..=r).map(|k| f64::from(a[idx(k)])).sum();
         // The window's entering (`hi`, sample `i + r + 1`) and leaving (`lo`, sample `i - r`)
         // indices step by one per output, wrapping or clamping at the ends: the same samples
         // the per-sample `rem_euclid`/`clamp` picked, without an `i64` division per step.
         let (mut lo, mut hi) = (idx(-r), idx(r + 1));
         let mut logical_lo = -r;
         for out in b.iter_mut() {
-            *out = acc * inv;
-            acc += a[hi] - a[lo];
+            let mean = acc / count;
+            *out = if mean.is_finite() { mean.clamp(-max_f32, max_f32) as f32 } else { 0.0 };
+            acc += f64::from(a[hi]) - f64::from(a[lo]);
             if wrap {
                 hi = if hi == last { 0 } else { hi + 1 };
                 lo = if lo == last { 0 } else { lo + 1 };
@@ -68,9 +73,13 @@ fn blur3(v: &[f32], radius: f32, wrap: bool) -> Vec<f32> {
 }
 
 fn rrect_total(rect: Rect, r: f32) -> f32 {
-    let r = r.clamp(0.0, rect.w.min(rect.h) * 0.5);
-    let b = (rect.w * 0.5 - r, rect.h * 0.5 - r);
-    4.0 * (b.1 + r * PI * 0.5 + b.0)
+    let w = if rect.w.is_finite() { rect.w.max(0.0) } else { 0.0 };
+    let h = if rect.h.is_finite() { rect.h.max(0.0) } else { 0.0 };
+    let max_r = w.min(h) * 0.5;
+    let r = if r.is_finite() { r.clamp(0.0, max_r) } else { 0.0 };
+    let b = (w * 0.5 - r, h * 0.5 - r);
+    let total = 4.0 * (b.1 + r * PI * 0.5 + b.0);
+    if total.is_finite() { total } else { f32::MAX }
 }
 
 const FORK_SAMPLES: usize = 16;
@@ -89,7 +98,7 @@ struct Strikes {
 
 impl Strikes {
     fn new(speed: f32, seed: u32) -> Strikes {
-        let period = if speed > 0.0 { (0.55 / speed).clamp(0.05, 4.0) } else { f32::INFINITY };
+        let period = if speed.is_finite() && speed > 0.0 { (0.55 / speed).clamp(0.05, 4.0) } else { f32::INFINITY };
         Strikes { period, seed: hu(seed, 0x5157) }
     }
     fn start(&self, k: i32) -> f32 {
@@ -100,15 +109,17 @@ impl Strikes {
     }
     /// (current strike, its age, its duration)
     fn at(&self, t: f32) -> (i32, f32, f32) {
+        let t = fin(t, 0.0);
         if self.period.is_infinite() {
             return (0, t.max(0.0), f32::INFINITY);
         }
         let mut k = (t / self.period).floor() as i32;
         if t < self.start(k) {
-            k -= 1;
+            k = k.saturating_sub(1);
         }
         let s = self.start(k);
-        (k, t - s, self.start(k + 1) - s)
+        let next = self.start(k.saturating_add(1));
+        (k, fin(t - s, 0.0).max(0.0), fin(next - s, self.period).max(0.0))
     }
     /// Re-strikes reuse the channel's coarse shape for a few strikes, then it wanders off.
     fn channel(&self, k: i32) -> u32 {
@@ -179,27 +190,37 @@ fn mpd(mut pts: Vec<f32>, periodic: bool, levels: u32, amp: impl Fn(u32) -> f32,
 
 /// Linear resample of control points: keeps the kinks sharp. `limit` soft-clamps the offset (0 flattens it).
 fn resample(ctrl: &[f32], out: &mut [f32], periodic: bool, limit: f32) {
-    if limit <= 0.0 {
+    if ctrl.is_empty() || out.is_empty() || !limit.is_finite() || limit <= 0.0 {
         out.fill(0.0);
         return;
     }
     let (m, n) = (ctrl.len(), out.len());
     for (i, v) in out.iter_mut().enumerate() {
-        let x = if periodic { i as f32 / n as f32 * m as f32 } else { i as f32 / (n - 1) as f32 * (m - 1) as f32 };
+        let x = if periodic {
+            i as f32 / n as f32 * m as f32
+        } else if n > 1 {
+            i as f32 / (n - 1) as f32 * (m - 1) as f32
+        } else {
+            0.0
+        };
         let i0 = (x.floor() as usize).min(m - 1);
         let f = x - i0 as f32;
         let i1 = if periodic { (i0 + 1) % m } else { (i0 + 1).min(m - 1) };
         let d = ctrl[i0] + (ctrl[i1] - ctrl[i0]) * f;
-        *v = limit * (d / limit).tanh();
+        *v = if d.is_nan() { 0.0 } else { limit * (d / limit).tanh() };
     }
 }
 
 /// A fork's sideways wander: a clamped random walk, so it kinks like the main bolt.
 fn fork_walk(hk: u32, len: f32) -> [f32; FORK_SAMPLES] {
     let mut s = [0.0f32; FORK_SAMPLES];
+    if !len.is_finite() || len <= 0.0 {
+        return s;
+    }
     let mut acc = 0.0f32;
+    let bound = len * 0.3;
     for (i, v) in s.iter_mut().enumerate().skip(1) {
-        acc = (acc + gauss3(hu(hk, 100 + i as u32)) * len * 0.07).clamp(-len * 0.3, len * 0.3);
+        acc = fin(acc + gauss3(hu(hk, 100 + i as u32)) * len * 0.07, acc).clamp(-bound, bound);
         *v = acc;
     }
     s
@@ -215,14 +236,23 @@ fn fork_env(age: f32, life: f32) -> (f32, f32, f32) {
 
 /// Sideways scale of an arc's main bolt (pt).
 fn arc_amp(p: &ElectricParams, l: f32) -> f32 {
-    p.amplitude * (l / 100.0).sqrt()
+    fin(fin(p.amplitude, 0.0).max(0.0) * (fin(l, 0.0).max(0.0) / 100.0).sqrt(), 0.0)
 }
 fn arc_fork_len(l: f32) -> f32 {
-    (l * 0.16).clamp(12.0, 80.0)
+    if l.is_finite() { (l * 0.16).clamp(12.0, 80.0) } else { 12.0 }
 }
 /// How far an arc's bolt and forks can reach off the A-B line, so bounds never clip them.
 pub(crate) fn arc_reach(p: &ElectricParams, l: f32) -> f32 {
-    2.0 * arc_amp(p, l) + if p.forks > 0.0 { arc_fork_len(l) * 1.1 } else { 0.0 }
+    let forks = if p.forks.is_finite() && p.forks > 0.0 { arc_fork_len(l) * 1.1 } else { 0.0 };
+    fin(2.0 * arc_amp(p, l) + forks, forks)
+}
+
+fn push_blurred(data: &mut Vec<[f32; 4]>, v: &[f32], glow: f32, step: f32, wrap: bool) {
+    if step.is_finite() && step > 0.0 {
+        push_samples(data, &blur3(v, fin(glow * 1.2 / step, 0.0), wrap));
+    } else {
+        push_samples(data, v);
+    }
 }
 
 /// Electric tables. Layout at `first`: [N, strands, forks, 0], [strand brightness k0..k2, 0],
@@ -234,10 +264,15 @@ pub(crate) fn arc_reach(p: &ElectricParams, l: f32) -> f32 {
 /// are the previous strikes' afterimages. Forks branch off at the strike and die away.
 pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, reduced: bool, data: &mut Vec<[f32; 4]>) -> [f32; 4] {
     let first = data.len() as f32;
-    let freq = p.frequency / 100.0;
+    let amplitude = fin(p.amplitude, 0.0).max(0.0);
+    let freq = fin(p.frequency, 0.0).max(0.0) / 100.0;
+    let speed = fin(p.speed, 0.0).max(0.0);
+    let glow = fin(p.glow, 0.0).max(0.0);
+    let flicker = fin(p.flicker, 0.0).clamp(0.0, 1.0);
+    let fork_len = fin(p.fork_len, 0.0).max(0.0);
     let strands = if p.zap.is_some() { 1 } else { p.strands.clamp(1, 3) as usize };
-    let rate = if reduced { 0.0 } else { p.forks };
-    let st = Strikes::new(if reduced || p.zap.is_some() { 0.0 } else { p.speed }, seed);
+    let rate = if reduced { 0.0 } else { fin(p.forks, 0.0).max(0.0) };
+    let st = Strikes::new(if reduced || p.zap.is_some() { 0.0 } else { speed }, seed);
     let (k, age, dur) = if reduced && p.zap.is_none() { (0, 1.0, f32::INFINITY) } else { st.at(t - p.zap.unwrap_or(0.0)) };
     // When each strike began, on the layer clock (a zap is strike 0 only).
     let start = |ks: i32| match p.zap {
@@ -245,13 +280,14 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
         None => st.start(ks),
     };
     let still = reduced || st.period.is_infinite();
-    let noise = |j: usize| if reduced { 1.0 } else { 1.0 - p.flicker * 0.25 * (0.5 + 0.5 * gnoise(t * 14.0, j as f32 * 3.7, 0, seed.wrapping_add(17))) };
+    let noise = |j: usize| if reduced { 1.0 } else { 1.0 - flicker * 0.25 * (0.5 + 0.5 * gnoise(t * 14.0, j as f32 * 3.7, 0, seed.wrapping_add(17))) };
+    let prev_gap = if still { 0.0 } else { fin(st.start(k) - st.start(k.saturating_sub(1)), 0.0).max(0.0) };
     let bright = match p.zap {
-        Some(_) => [zap_env(age, p.flicker, reduced, st.strike_seed(0)) * noise(0), 0.0, 0.0],
+        Some(_) => [zap_env(age, flicker, reduced, st.strike_seed(0)) * noise(0), 0.0, 0.0],
         None => [
-            if reduced { 1.0 } else { strike_env(age, dur, p.flicker, st.strike_seed(k)) * noise(0) },
+            if reduced { 1.0 } else { strike_env(age, dur, flicker, st.strike_seed(k)) * noise(0) },
             if still { 0.0 } else { ghost_env(age) * noise(1) },
-            if still { 0.0 } else { ghost_env(age + st.start(k) - st.start(k - 1)) * noise(2) },
+            if still { 0.0 } else { ghost_env(age + prev_gap) * noise(2) },
         ],
     };
     let hdr = data.len();
@@ -259,12 +295,16 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
     data.push([bright[0], bright[1], bright[2], 0.0]);
     match p.style {
         ElectricStyle::Arc { a, b } => {
-            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-            let l = (dx * dx + dy * dy).sqrt().max(1.0);
+            let a = [fin(a[0], 0.0), fin(a[1], 0.0)];
+            let b = [fin(b[0], 0.0), fin(b[1], 0.0)];
+            let dx = f64::from(b[0]) - f64::from(a[0]);
+            let dy = f64::from(b[1]) - f64::from(a[1]);
+            let l64 = dx.hypot(dy).max(1.0);
+            let l = fin(l64 as f32, f32::MAX);
             let n = (l.ceil() as usize).clamp(32, 1024).next_multiple_of(4);
             let step = l / (n - 1) as f32;
             let amp = arc_amp(p, l);
-            let levels = ((l * freq * 6.0).max(8.0).log2().ceil() as u32).clamp(3, 8);
+            let levels = (fin(l * freq * 6.0, 8.0).max(8.0).log2().ceil() as u32).clamp(3, 8);
             // Self-similar roughness: each halving keeps 2^-0.62 of the offset.
             let path = |ks: i32| {
                 let ctrl = mpd(vec![0.0, 0.0], false, levels, |lv| amp * 0.65 * 2f32.powf(-0.62 * lv as f32), st.channel(ks), st.strike_seed(ks), 2);
@@ -272,20 +312,23 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
                 resample(&ctrl, &mut v, false, amp * 2.0);
                 v
             };
-            let paths: Vec<Vec<f32>> = (0..strands.max(2) as i32).map(|j| path(k - j)).collect();
+            let paths: Vec<Vec<f32>> = (0..strands.max(2) as i32).map(|j| path(k.saturating_sub(j))).collect();
             for v in &paths[..strands] {
                 push_samples(data, v);
             }
             // The halo follows the blurred path (a real bloom of the line), so it never striates.
             for v in &paths[..strands] {
-                push_samples(data, &blur3(v, p.glow * 1.2 / step, false));
+                push_blurred(data, v, glow, step, false);
             }
-            let dir = [dx / l, dy / l];
+            let dir = [(dx / l64) as f32, (dy / l64) as f32];
             let nrm = [-dir[1], dir[0]];
             let mut forks = 0;
             'strikes: for j in 0..2 {
-                let ks = k - j;
+                let ks = k.saturating_sub(j);
                 let fage = t - start(ks);
+                if !fage.is_finite() {
+                    continue;
+                }
                 for c in 0..3u32 {
                     if forks == 4 {
                         break 'strikes;
@@ -298,12 +341,15 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
                     let path = &paths[j as usize];
                     let u0 = 0.12 + 0.73 * u01(hk + 3);
                     let i0 = ((u0 * (n - 1) as f32) as usize).clamp(2, n - 3);
-                    let slope = (path[i0 + 2] - path[i0 - 2]) / (4.0 * step);
+                    let slope = if step > 0.0 { fin((path[i0 + 2] - path[i0 - 2]) / (4.0 * step), 0.0) } else { 0.0 };
                     let side = if u01(hk + 4) > 0.5 { 1.0 } else { -1.0 };
                     // Branches lean on toward the far electrode, off the local direction of the bolt.
                     let ang = slope.atan() + (0.35 + 0.5 * u01(hk + 5)) * side;
                     let len = arc_fork_len(l) * (0.45 + 0.55 * u01(hk + 6));
-                    let o = [a[0] + dir[0] * u0 * l + nrm[0] * path[i0], a[1] + dir[1] * u0 * l + nrm[1] * path[i0]];
+                    let o = [
+                        fin(a[0] + dir[0] * u0 * l + nrm[0] * path[i0], 0.0),
+                        fin(a[1] + dir[1] * u0 * l + nrm[1] * path[i0], 0.0),
+                    ];
                     let (sa, ca) = ang.sin_cos();
                     let fd = [dir[0] * ca - dir[1] * sa, dir[0] * sa + dir[1] * ca];
                     let (grow, lifee, heat) = fork_env(fage, life);
@@ -320,31 +366,34 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
             let total = rrect_total(shape.rect, shape.radius);
             let n = (total.ceil() as usize).clamp(64, 2048).next_multiple_of(4);
             let step = total / n as f32;
-            let cells = ((total * freq).round() as usize).max(3);
+            let cells = fin(total * freq, 0.0).round().clamp(3.0, 4096.0) as usize;
             let path = |ks: i32| {
                 let ch = st.channel(ks);
-                let coarse: Vec<f32> = (0..cells).map(|i| p.amplitude * 0.7 * gauss3(hu(ch, i as u32 * 3 + 5))).collect();
-                let ctrl = mpd(coarse, true, 3, |lv| p.amplitude * 0.7 * 2f32.powf(-0.62 * (lv + 1) as f32), ch, st.strike_seed(ks), 1);
+                let coarse: Vec<f32> = (0..cells).map(|i| fin(amplitude * 0.7 * gauss3(hu(ch, i as u32 * 3 + 5)), 0.0)).collect();
+                let ctrl = mpd(coarse, true, 3, |lv| amplitude * 0.7 * 2f32.powf(-0.62 * (lv + 1) as f32), ch, st.strike_seed(ks), 1);
                 let mut v = vec![0.0f32; n];
-                resample(&ctrl, &mut v, true, p.amplitude * 1.7);
+                resample(&ctrl, &mut v, true, amplitude * 1.7);
                 v
             };
-            let paths: Vec<Vec<f32>> = (0..strands.max(2) as i32).map(|j| path(k - j)).collect();
+            let paths: Vec<Vec<f32>> = (0..strands.max(2) as i32).map(|j| path(k.saturating_sub(j))).collect();
             for v in &paths[..strands] {
                 push_samples(data, v);
             }
             for v in &paths[..strands] {
-                push_samples(data, &blur3(v, p.glow * 1.2 / step, true));
+                push_blurred(data, v, glow, step, true);
             }
             let mut buf = vec![0.0f32; n];
             for j in 0..strands {
-                crawl(&mut buf, cells, p.speed, t, seed.wrapping_add(j as u32 * 7919), j as f32, false);
+                crawl(&mut buf, cells, speed, t, seed.wrapping_add(j as u32 * 7919), j as f32, false);
                 push_samples(data, &buf);
             }
             let mut forks = 0;
             'strikes: for j in 0..2 {
-                let ks = k - j;
+                let ks = k.saturating_sub(j);
                 let fage = t - start(ks);
+                if !fage.is_finite() {
+                    continue;
+                }
                 for c in 0..3u32 {
                     if forks == 5 {
                         break 'strikes;
@@ -355,7 +404,7 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
                         continue;
                     }
                     let i0 = ((u01(hk + 3) * n as f32) as usize).min(n - 1);
-                    let len = p.fork_len * (0.6 + 0.6 * u01(hk + 4));
+                    let len = fin(fork_len * (0.6 + 0.6 * u01(hk + 4)), 0.0);
                     let (grow, lifee, heat) = fork_env(fage, life);
                     data.push([i0 as f32 * step, total, paths[j as usize][i0], 0.0]);
                     data.push([len, grow, lifee * bright[0].max(0.6), heat]);
@@ -372,23 +421,23 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
             let total = rrect_total(shape.rect, shape.radius);
             let n = (total.ceil() as usize).clamp(64, 2048).next_multiple_of(4);
             let step = total / n as f32;
-            let cells = ((total * freq).round() as i32).max(3);
-            let sp = p.speed * 0.35;
+            let cells = fin(total * freq, 0.0).round().clamp(3.0, 4096.0) as i32;
+            let sp = speed * 0.35;
             let tm = if reduced { 0.0 } else { t };
             let mut buf = vec![0.0f32; n];
             for (i, v) in buf.iter_mut().enumerate() {
                 let x = i as f32 / n as f32 * cells as f32;
-                *v = disp(x, tm * sp, cells, seed, 3) * p.amplitude;
+                *v = fin(disp(x, tm * sp, cells, seed, 3) * amplitude, 0.0);
             }
             push_samples(data, &buf);
-            push_samples(data, &blur3(&buf, p.glow * 1.2 / step, true));
-            crawl(&mut buf, cells as usize, p.speed, tm, seed, 0.0, true);
+            push_blurred(data, &buf, glow, step, true);
+            crawl(&mut buf, cells as usize, speed, tm, seed, 0.0, true);
             push_samples(data, &buf);
             let mut forks = 0;
             for j in 0..5u32 {
                 let Some(f) = fork_slot(seed, j, t, rate * 0.5, 0.3, 0.25) else { continue };
                 let hk = f.hk;
-                let len = p.fork_len * 0.4 * (0.6 + 0.6 * u01(hk + 4));
+                let len = fin(fork_len * 0.4 * (0.6 + 0.6 * u01(hk + 4)), 0.0);
                 let (grow, lifee, heat) = fork_env(f.age, f.life);
                 data.push([u01(hk + 3) * total, total, 0.0, 0.0]);
                 data.push([len, grow, lifee, heat]);
@@ -420,9 +469,18 @@ struct ForkSlot {
 }
 
 fn fork_slot(seed: u32, j: u32, t: f32, rate: f32, base_p: f32, var_p: f32) -> Option<ForkSlot> {
+    if !t.is_finite() || !rate.is_finite() || rate <= 0.0 || !base_p.is_finite() || !var_p.is_finite() {
+        return None;
+    }
     let hj = hu(seed, j * 977 + 13);
     let p = base_p + var_p * u01(hj);
+    if !p.is_finite() || p <= 0.0 {
+        return None;
+    }
     let tau = t / p + u01(hj + 1);
+    if !tau.is_finite() {
+        return None;
+    }
     let kk = tau.floor();
     let age = (tau - kk) * p;
     let hk = hu(hj, kk as i32 as u32);
@@ -430,7 +488,7 @@ fn fork_slot(seed: u32, j: u32, t: f32, rate: f32, base_p: f32, var_p: f32) -> O
         return None;
     }
     let life = 0.15 + 0.1 * u01(hk + 2);
-    if age > life {
+    if !age.is_finite() || age < 0.0 || age > life {
         return None;
     }
     Some(ForkSlot { hk, age, life })

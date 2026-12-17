@@ -628,6 +628,9 @@ impl FxRenderer {
     /// shaded in window coordinates; the viewport is shifted so they land in that target, so they
     /// take the layer's opacity, blur and clip when it composites. Resets the viewport after.
     pub fn draw_layer_in(&self, pass: &mut rune_gpu::RenderPass<'_>, format: rune_gpu::TextureFormat, origin: [f32; 2], layer: usize) {
+        if self.viewport[0] == 0 || self.viewport[1] == 0 || !origin[0].is_finite() || !origin[1].is_finite() {
+            return;
+        }
         let Some(Some(p)) = self.prepared.get(layer) else { return };
         let target = self.pipes.target(format).expect("FxRenderer::add_format first");
         let shifted = origin != [0.0; 2];
@@ -659,13 +662,14 @@ impl FxRenderer {
     pub fn set_layer_backdrop(&mut self, device: &rune_gpu::Device, backdrop: &rune_gpu::TextureView, layer: usize) {
         let Some(Some(p)) = self.prepared.get(layer).copied() else { return };
         if !p.needs_backdrop { return; }
+        let src = self.binds.key(p.bind).0[1].clone();
         let blurred = if p.blur_px > 0.0 {
             self.blur.as_ref().map_or(&self.dummy, |b| &b.result)
         } else {
             &self.dummy
         };
         let enc = 2 | usize::from(p.backdrop_srgb);
-        let bind = fx1(&mut self.binds, device, &self.bgl1, &self.sampler, &self.backdrop_encoding, [backdrop, &self.dummy, blurred], enc);
+        let bind = fx1(&mut self.binds, device, &self.bgl1, &self.sampler, &self.backdrop_encoding, [backdrop, &src, blurred], enc);
         self.prepared[layer].as_mut().unwrap().bind = bind;
     }
 
@@ -726,6 +730,8 @@ impl MaskPyramid {
     pub const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba16Float;
 
     pub fn new(device: &rune_gpu::Device, width: u32, height: u32) -> MaskPyramid {
+        let width = width.max(1);
+        let height = height.max(1);
         let mips = (32 - width.max(height).leading_zeros()).clamp(1, 7);
         let texture = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("fx mask pyramid"),

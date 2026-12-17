@@ -22,44 +22,83 @@ impl FxLayer {
         match &self.fx {
             Fx::Glow(p) => (p.breathe > 0.0 && !rm) || p.style == GlowStyle::Aura && p.aura_speed > 0.0 && !rm,
             Fx::Pulse(p) => match p.style {
-                PulseStyle::Ping { .. } => p.repeat > 0.0 || t < p.t0 + p.duration * PING_LIFE,
-                PulseStyle::Ripple { .. } => t < p.t0 + p.duration,
+                PulseStyle::Ping { .. } => {
+                    (p.repeat.is_finite() && p.repeat > 0.0) || before_end(t, p.t0, p.duration * PING_LIFE)
+                }
+                PulseStyle::Ripple { .. } => before_end(t, p.t0, p.duration),
                 _ => !rm,
             },
-            Fx::Distort(DistortParams::Shockwave { t0, duration, .. }) => t < t0 + duration,
+            Fx::Distort(DistortParams::Shockwave { t0, duration, .. }) => before_end(t, *t0, *duration),
             Fx::Distort(DistortParams::Lens(_)) => false,
             Fx::Distort(DistortParams::ChromaSplit { glitch, .. }) => *glitch > 0.0 && !rm,
             Fx::MotionBlur(_, s) => s.is_moving(),
             Fx::Grain(g) => g.fps > 0.0 && !rm,
             Fx::Fill(p) => p.animates() && !rm,
-            Fx::Electric(ElectricParams { zap: Some(t0), .. }) => t < t0 + ElectricParams::ZAP_LIFE,
-            Fx::Sparkles(p @ SparkleParams { burst: Some(t0), .. }) => t < t0 + p.burst_life(),
+            Fx::Electric(ElectricParams { zap: Some(t0), .. }) => before_end(t, *t0, ElectricParams::ZAP_LIFE),
+            Fx::Sparkles(p @ SparkleParams { burst: Some(t0), .. }) => {
+                p.life.is_finite() && p.life > 0.0 && before_end(t, *t0, p.burst_life())
+            }
             _ => !rm,
         }
     }
 
     /// Whether the layer draws nothing whatever the time: no opacity, or an amplitude of zero.
-    fn silent(&self) -> bool {
-        // `!(opacity > 0.0)` was this test: a NaN opacity is as invisible as none.
-        if self.opacity.is_nan() || self.opacity <= 0.0 {
+    pub(crate) fn silent(&self) -> bool {
+        if empty(self.opacity) {
             return true;
         }
         match &self.fx {
-            Fx::Glow(p) => p.intensity <= 0.0 || p.heat <= 0.0,
-            Fx::Pulse(p) => p.intensity <= 0.0,
-            Fx::Electric(p) => p.intensity <= 0.0,
-            Fx::Fire(p) => p.intensity <= 0.0,
-            Fx::Distort(DistortParams::HeatHaze { amount, .. } | DistortParams::Shockwave { amount, .. }) => *amount <= 0.0,
-            Fx::Distort(DistortParams::ChromaSplit { offset, glitch, .. }) => *offset == [0.0, 0.0] && *glitch <= 0.0,
+            Fx::Glow(p) => empty(p.intensity) || empty(p.heat),
+            Fx::Pulse(p) => empty(p.intensity),
+            Fx::Electric(p) => empty(p.intensity),
+            Fx::Fire(p) => empty(p.intensity),
+            Fx::Distort(DistortParams::HeatHaze { amount, .. } | DistortParams::Shockwave { amount, .. }) => empty(*amount),
+            Fx::Distort(DistortParams::ChromaSplit { offset, glitch, .. }) => {
+                empty(offset[0].abs()) && empty(offset[1].abs()) && empty(*glitch)
+            }
             Fx::Distort(DistortParams::Lens(_) | DistortParams::Crt { .. }) => false,
             Fx::MotionBlur(..) => self.source.is_none(),
-            Fx::Shimmer(p) => p.intensity <= 0.0 && p.base_alpha <= 0.0,
-            Fx::Sparkles(p) => p.intensity <= 0.0 || p.count == 0,
-            Fx::Aurora(p) => p.intensity <= 0.0,
-            Fx::Grain(p) => p.amount <= 0.0,
+            Fx::Shimmer(p) => empty(p.intensity) && empty(p.base_alpha),
+            Fx::Sparkles(p) => empty(p.intensity) || p.count == 0,
+            Fx::Aurora(p) => empty(p.intensity),
+            Fx::Grain(p) => empty(p.amount),
             Fx::Fill(p) => p.draws_nothing(self.shape.rect),
         }
     }
+}
+
+/// Return `x` when finite, otherwise `default`.
+#[inline]
+pub(crate) fn fin(x: f32, default: f32) -> f32 {
+    if x.is_finite() { x } else { default }
+}
+
+/// Equivalent to `!(x > 0.0)` so NaN amplitudes are treated as zero without tripping clippy.
+#[inline]
+fn empty(x: f32) -> bool {
+    x.is_nan() || x <= 0.0
+}
+
+/// Inclusive end `t0 + len` of a finite, positive-length one-shot window, or `None` if invalid.
+#[inline]
+fn window_end(t0: f32, len: f32) -> Option<f32> {
+    if !t0.is_finite() || !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    let end = t0 + len;
+    end.is_finite().then_some(end)
+}
+
+/// Whether `t` lies inside a finite, positive-length one-shot window `[t0, t0 + len]`.
+#[inline]
+fn in_window(t: f32, t0: f32, len: f32) -> bool {
+    t.is_finite() && window_end(t0, len).is_some_and(|end| t >= t0 && t <= end)
+}
+
+/// Whether a finite, positive-length one-shot window has not yet ended at finite time `t`.
+#[inline]
+fn before_end(t: f32, t0: f32, len: f32) -> bool {
+    t.is_finite() && window_end(t0, len).is_some_and(|end| t < end)
 }
 
 /// A ping's life in multiples of its duration: the head arrives at 1, then blooms and cools.
@@ -158,9 +197,16 @@ impl FxLayer {
         }
         let s = self.shape;
         let r = s.rect;
+        let time = fin(self.time, 0.0);
+        let opacity = fin(self.opacity, 0.0).clamp(0.0, 1.0);
+        let radius = if r.w.is_finite() && r.h.is_finite() {
+            fin(s.radius, 0.0).min(r.w * 0.5).min(r.h * 0.5).max(0.0)
+        } else {
+            0.0
+        };
         let mut i = InstRaw {
-            rect: r.xywh(),
-            shape: [s.radius.min(r.w * 0.5).min(r.h * 0.5).max(0.0), 1.0, self.opacity.min(1.0), 0.0],
+            rect: [fin(r.x, 0.0), fin(r.y, 0.0), fin(r.w, 0.0), fin(r.h, 0.0)],
+            shape: [radius, 1.0, opacity, 0.0],
             bounds: [0.0; 4],
             c0: [0.0; 4],
             c1: [0.0; 4],
@@ -169,63 +215,70 @@ impl FxLayer {
             p1: [0.0; 4],
             p2: [0.0; 4],
             p3: [0.0; 4],
-            t: [self.time, (self.seed % 65_536) as f32, 0.0, if self.reduced_motion { 1.0 } else { 0.0 }],
+            t: [time, (self.seed % 65_536) as f32, 0.0, if self.reduced_motion { 1.0 } else { 0.0 }],
             aux: [0.0; 4],
-            aux2: self.source.map_or([0.0, 0.0, 1.0, 1.0], |s| s.rect.xywh()),
+            aux2: self.source.map_or([0.0, 0.0, 1.0, 1.0], |s| {
+                [fin(s.rect.x, 0.0), fin(s.rect.y, 0.0), fin(s.rect.w, 1.0), fin(s.rect.h, 1.0)]
+            }),
             xf: [0.0; 4],
             clip: NO_CLIP,
             fade: [0; 4],
         };
         let rm = self.reduced_motion;
-        let looped_t = if rm { CALM_T } else { self.time };
+        let looped_t = if rm { CALM_T } else { time };
         let (kind, bounds) = match &self.fx {
             Fx::Glow(p) => {
                 i.t[2] = match p.style { GlowStyle::Soft => 0.0, GlowStyle::Neon => 1.0, GlowStyle::Aura => 2.0, GlowStyle::Mask => 3.0 };
                 i.c0 = p.color.v4();
                 i.c1 = p.core.v4();
                 i.c2 = p.third.v4();
-                i.p0 = [p.radius, p.intensity, p.inner, p.occlusion];
-                i.p1 = [p.breathe, p.breathe_period, p.heat.clamp(0.0, 1.0), p.hot];
-                i.p2 = [p.aura_speed, p.rim_width, p.reach, 0.0];
-                (KIND_GLOW, r.inflate(p.radius * p.reach * (1.0 + 0.22 * p.breathe)))
+                i.p0 = [fin(p.radius, 0.0), fin(p.intensity, 0.0), fin(p.inner, 0.0), fin(p.occlusion, 0.0)];
+                i.p1 = [fin(p.breathe, 0.0), fin(p.breathe_period, 2.6), fin(p.heat, 0.0).clamp(0.0, 1.0), fin(p.hot, 0.0)];
+                i.p2 = [fin(p.aura_speed, 0.0), fin(p.rim_width, 0.6), fin(p.reach, 0.0), 0.0];
+                (KIND_GLOW, r.inflate(fin(i.p0[0] * i.p2[2] * (1.0 + 0.22 * i.p1[0]), 0.0)))
             }
             Fx::Pulse(p) => {
+                let repeat = fin(p.repeat, 0.0);
                 i.c0 = p.color.v4();
                 i.c1 = p.core.v4();
-                i.p0 = [p.count as f32, p.period, p.reach, p.width];
-                i.p1 = [p.intensity, p.t0, p.duration, p.repeat];
-                i.p2 = [0.0, p.lag, p.head_radius, p.occlusion];
+                i.p0 = [p.count as f32, fin(p.period, 2.4), fin(p.reach, 0.0), fin(p.width, 0.0)];
+                i.p1 = [fin(p.intensity, 0.0), fin(p.t0, 0.0), fin(p.duration, 0.75), repeat];
+                i.p2 = [0.0, fin(p.lag, 0.16), fin(p.head_radius, 0.0), fin(p.occlusion, 0.0)];
                 let (v, b) = match p.style {
-                    PulseStyle::Radar => (0.0, r.inflate(p.reach + p.width * 3.2 * 4.0)),
-                    PulseStyle::Breathe => (1.0, r.inflate(p.reach * 5.0)),
-                    PulseStyle::Heartbeat => (2.0, r.inflate(p.reach + p.width * 16.0 + 2.0)),
+                    PulseStyle::Radar => (0.0, r.inflate(fin(i.p0[2] + i.p0[3] * 3.2 * 4.0, 0.0))),
+                    PulseStyle::Breathe => (1.0, r.inflate(fin(i.p0[2] * 5.0, 0.0))),
+                    PulseStyle::Heartbeat => (2.0, r.inflate(fin(i.p0[2] + i.p0[3] * 16.0 + 2.0, 0.0))),
                     PulseStyle::Ping { from, dir, travel } => {
-                        if p.repeat <= 0.0 && (self.time < p.t0 || self.time > p.t0 + p.duration * PING_LIFE) {
+                        if repeat <= 0.0 && !in_window(self.time, p.t0, p.duration * PING_LIFE) {
                             return None;
                         }
                         // A zero direction points right rather than nowhere (the shader would normalise it to NaN).
-                        let l = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
-                        let d = if l > 1e-6 { [dir[0] / l, dir[1] / l] } else { [1.0, 0.0] };
-                        i.aux = [from[0], from[1], d[0], d[1]];
-                        i.p2[0] = travel;
-                        let to = [from[0] + d[0] * travel, from[1] + d[1] * travel];
-                        let back = [from[0] - d[0] * travel * 0.06, from[1] - d[1] * travel * 0.06];
-                        (3.0, Rect::from_points(back, to).inflate(p.head_radius * 10.0 + 30.0))
+                        let from_p = [fin(from[0], 0.0), fin(from[1], 0.0)];
+                        let (dx, dy) = (f64::from(fin(dir[0], 0.0)), f64::from(fin(dir[1], 0.0)));
+                        let l = dx.hypot(dy);
+                        let d = if l > 1e-6 { [(dx / l) as f32, (dy / l) as f32] } else { [1.0, 0.0] };
+                        let travel_v = fin(travel, 0.0);
+                        i.aux = [from_p[0], from_p[1], d[0], d[1]];
+                        i.p2[0] = travel_v;
+                        let to = [from[0] + d[0] * travel_v, from[1] + d[1] * travel_v];
+                        let back = [from[0] - d[0] * travel_v * 0.06, from[1] - d[1] * travel_v * 0.06];
+                        (3.0, Rect::from_points(back, to).inflate(fin(i.p2[2] * 10.0 + 30.0, 30.0)))
                     }
                     PulseStyle::Ripple { at } => {
-                        if self.time < p.t0 || self.time > p.t0 + p.duration {
+                        if !in_window(self.time, p.t0, p.duration) {
                             return None;
                         }
-                        i.aux = [at[0], at[1], 0.0, 0.0];
-                        if p.reach <= 0.0 {
-                            let far2 = corners(r)
+                        let at_p = [fin(at[0], 0.0), fin(at[1], 0.0)];
+                        i.aux = [at_p[0], at_p[1], 0.0, 0.0];
+                        if i.p0[2] <= 0.0 {
+                            let far = corners(r)
                                 .iter()
                                 .map(|c| {
-                                    let (dx, dy) = (c[0] - at[0], c[1] - at[1]);
-                                    dx * dx + dy * dy
+                                    (f64::from(fin(c[0], 0.0)) - f64::from(at_p[0]))
+                                        .hypot(f64::from(fin(c[1], 0.0)) - f64::from(at_p[1]))
                                 })
-                                .fold(0.0, f32::max);
-                            i.p0[2] = far2.sqrt();
+                                .fold(0.0f64, f64::max) as f32;
+                            i.p0[2] = fin(far, f32::MAX);
                         }
                         (4.0, r.inflate(1.0))
                     }
@@ -236,7 +289,7 @@ impl FxLayer {
             Fx::Electric(p) => {
                 i.t[0] = looped_t;
                 if let Some(t0) = p.zap {
-                    if self.time < t0 || self.time > t0 + ElectricParams::ZAP_LIFE {
+                    if !in_window(self.time, t0, ElectricParams::ZAP_LIFE) {
                         return None;
                     }
                     i.t[0] = self.time;
@@ -244,25 +297,26 @@ impl FxLayer {
                 i.c0 = p.color.v4();
                 i.c1 = p.core.v4();
                 i.c2 = p.cool.v4();
-                i.p0 = [p.amplitude, p.frequency, p.speed, p.core_width];
-                i.p1 = [p.intensity, p.glow, p.forks, p.flicker];
-                i.p2 = [p.strands.clamp(1, 3) as f32, p.gap, p.fork_len, p.occlusion];
-                let m = p.amplitude * 1.7 + p.glow * 5.0;
+                i.p0 = [fin(p.amplitude, 0.0), fin(p.frequency, 2.4), fin(p.speed, 0.0), fin(p.core_width, 0.6)];
+                i.p1 = [fin(p.intensity, 0.0), fin(p.glow, 0.0), fin(p.forks, 0.0), fin(p.flicker, 0.0)];
+                i.p2 = [p.strands.clamp(1, 3) as f32, fin(p.gap, 0.0), fin(p.fork_len, 0.0), fin(p.occlusion, 0.0)];
+                let m = fin(i.p0[0] * 1.7 + i.p1[1] * 5.0, 0.0);
                 match p.style {
                     ElectricStyle::Arc { a, b } => {
                         i.t[2] = 0.0;
-                        i.aux = [a[0], a[1], b[0], b[1]];
-                        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-                        let len = (dx * dx + dy * dy).sqrt().max(1.0);
-                        (KIND_ELECTRIC, Rect::from_points(a, b).inflate(p.glow * 5.0 + p.core_width * 3.0 + cpu::arc_reach(p, len)))
+                        let fa = [fin(a[0], 0.0), fin(a[1], 0.0)];
+                        let fb = [fin(b[0], 0.0), fin(b[1], 0.0)];
+                        i.aux = [fa[0], fa[1], fb[0], fb[1]];
+                        let len = fin((f64::from(fb[0]) - f64::from(fa[0])).hypot(f64::from(fb[1]) - f64::from(fa[1])).max(1.0) as f32, f32::MAX);
+                        (KIND_ELECTRIC, Rect::from_points(a, b).inflate(fin(i.p1[1] * 5.0 + i.p0[3] * 3.0 + cpu::arc_reach(p, len), 0.0)))
                     }
                     ElectricStyle::Border => {
                         i.t[2] = 1.0;
-                        (KIND_ELECTRIC, r.inflate(m + p.gap.max(0.0) + p.fork_len * 1.3))
+                        (KIND_ELECTRIC, r.inflate(fin(m + i.p2[1].max(0.0) + i.p2[2] * 1.3, 0.0)))
                     }
                     ElectricStyle::Charged => {
                         i.t[2] = 2.0;
-                        (KIND_ELECTRIC, r.inflate(m + p.gap.max(0.0) + p.fork_len * 0.6))
+                        (KIND_ELECTRIC, r.inflate(fin(m + i.p2[1].max(0.0) + i.p2[2] * 0.6, 0.0)))
                     }
                 }
             }
@@ -272,23 +326,28 @@ impl FxLayer {
                 i.c0 = p.low.v4();
                 i.c1 = p.mid.v4();
                 i.c2 = p.hot.v4();
-                i.p0 = [p.height, p.scale, p.speed, p.intensity];
-                i.p1 = [if rm { 0.0 } else { p.embers.min(40) as f32 }, p.ember_rise, p.ember_size, p.ember_life];
-                i.p2 = [p.warp, p.sides, p.base_glow, p.occlusion];
-                i.p3 = [p.swirl, 0.0, 0.0, 0.0];
+                let height = fin(p.height, 0.0);
+                let ember_rise = fin(p.ember_rise, 0.0);
+                let ember_size = fin(p.ember_size, 0.0);
+                let ember_life = fin(p.ember_life, 0.1);
+                let sides = fin(p.sides, 0.0);
+                i.p0 = [height, fin(p.scale, 20.0), fin(p.speed, 0.0), fin(p.intensity, 0.0)];
+                i.p1 = [if rm { 0.0 } else { p.embers.min(40) as f32 }, ember_rise, ember_size, ember_life];
+                i.p2 = [fin(p.warp, 0.0), sides, fin(p.base_glow, 0.0), fin(p.occlusion, 0.0)];
+                i.p3 = [fin(p.swirl, 0.0), 0.0, 0.0, 0.0];
                 // Embers: spawn up to 0.55 H, fly (v0 - vt) / drag, then drift vt for the rest of life.
                 let ember_up = if p.embers > 0 && !rm {
-                    let life = p.ember_life.max(0.1) * 1.4;
-                    p.height * 0.55 + p.ember_rise * (1.48 / cpu::EMBER_DRAG + 0.32 * life) + p.ember_size * 4.0
+                    let life = ember_life.max(0.1) * 1.4;
+                    fin(height * 0.55 + ember_rise * (1.48 / cpu::EMBER_DRAG + 0.32 * life) + ember_size * 4.0, 0.0)
                 } else {
                     0.0
                 };
-                let ember_side = if p.embers > 0 && !rm { 7.5 * p.ember_life.max(0.1) * 1.4 + 9.0 } else { 0.0 };
+                let ember_side = if p.embers > 0 && !rm { fin(7.5 * ember_life.max(0.1) * 1.4 + 9.0, 0.0) } else { 0.0 };
                 let b = match p.style {
-                    FireStyle::Border => r.inflate((p.height * p.sides * 0.3).max(2.5) * 4.6 + 2.0),
+                    FireStyle::Border => r.inflate(fin((height * sides * 0.3).max(2.5) * 4.6 + 2.0, 0.0)),
                     _ => {
                         // Room above the flames for the smoke they leave (simulated fire).
-                        let up = (p.height * 2.6 + 8.0).max(ember_up) + 4.0;
+                        let up = fin((height * 2.6 + 8.0).max(ember_up) + 4.0, 0.0);
                         Rect::new(r.x - ember_side, r.y - up, r.w + 2.0 * ember_side, up + 4.0)
                     }
                 };
@@ -297,94 +356,110 @@ impl FxLayer {
             Fx::Distort(d) => {
                 let b = match *d {
                     DistortParams::HeatHaze { height, scale, speed, amount, whole_shape } => {
+                        let (height, amount) = (fin(height, 0.0), fin(amount, 0.0));
                         i.t[0] = looped_t;
                         i.t[2] = 0.0;
-                        i.p0 = [height, scale, speed, amount];
+                        i.p0 = [height, fin(scale, 14.0), fin(speed, 0.0), amount];
                         i.p1 = [whole_shape as u32 as f32, 0.0, 0.0, 0.0];
-                        if whole_shape { r.inflate(amount + 2.0) } else { Rect::new(r.x - 4.0, r.y - height - 4.0, r.w + 8.0, height + 12.0) }
+                        if whole_shape { r.inflate(fin(amount + 2.0, 2.0)) } else { Rect::new(r.x - 4.0, r.y - height - 4.0, r.w + 8.0, fin(height + 12.0, 12.0)) }
                     }
                     DistortParams::Shockwave { at, reach, width, amount, chroma, t0, duration } => {
-                        if self.time < t0 || self.time > t0 + duration {
+                        if !in_window(self.time, t0, duration) {
                             return None;
                         }
+                        let at_p = [fin(at[0], 0.0), fin(at[1], 0.0)];
+                        let (reach, width, amount, chroma) = (fin(reach, 0.0), fin(width, 0.0), fin(amount, 0.0), fin(chroma, 0.0));
                         i.t[2] = 1.0;
-                        i.aux = [at[0], at[1], 0.0, 0.0];
+                        i.aux = [at_p[0], at_p[1], 0.0, 0.0];
                         i.p0 = [reach, width, amount, chroma];
                         i.p1 = [t0, duration, 0.0, 0.0];
-                        Rect::new(at[0], at[1], 0.0, 0.0).inflate(reach + width * 5.0 + amount)
+                        Rect::new(at[0], at[1], 0.0, 0.0).inflate(fin(reach + width * 5.0 + amount, 0.0))
                     }
                     DistortParams::Lens(l) => {
                         i.t[2] = 2.0;
-                        let veil = if l.veil.is_finite() { l.veil.clamp(0.0, 1.0) } else { 0.0 };
+                        let veil = fin(l.veil, 0.0).clamp(0.0, 1.0);
                         let frost = if l.frost_blur_pt() > 0.0 { l.frost } else { 0.0 };
                         i.xf[2] = if l.preserve_backdrop_alpha { 1.0 } else { 0.0 };
-                        i.c0 = [l.tint.0[0], l.tint.0[1], l.tint.0[2], veil];
-                        i.p0 = [l.bevel, l.depth, l.dispersion, l.magnification];
-                        i.p1 = [l.presence.clamp(0.0, 1.0), frost, l.shadow, l.rim];
+                        i.c0 = [fin(l.tint.0[0], 0.0), fin(l.tint.0[1], 0.0), fin(l.tint.0[2], 0.0), veil];
+                        i.p0 = [fin(l.bevel, 0.0), fin(l.depth, 0.0), fin(l.dispersion, 0.0), fin(l.magnification, 1.0)];
+                        i.p1 = [fin(l.presence, 0.0).clamp(0.0, 1.0), frost, fin(l.shadow, 0.0), fin(l.rim, 0.0)];
                         let mut b = r;
                         if let Some(s2) = l.second {
-                            i.p2 = [l.light_angle, l.tint_amount, l.union_k, s2.radius.min(s2.rect.w * 0.5).min(s2.rect.h * 0.5)];
-                            i.p3 = s2.rect.xywh();
-                            i.shape[3] = l.morph;
+                            let r2 = if s2.rect.w.is_finite() && s2.rect.h.is_finite() {
+                                fin(s2.radius, 0.0).min(s2.rect.w * 0.5).min(s2.rect.h * 0.5).max(0.0)
+                            } else {
+                                0.0
+                            };
+                            i.p2 = [fin(l.light_angle, 0.0), fin(l.tint_amount, 0.0), fin(l.union_k, 0.0), r2];
+                            i.p3 = [fin(s2.rect.x, 0.0), fin(s2.rect.y, 0.0), fin(s2.rect.w, 0.0), fin(s2.rect.h, 0.0)];
+                            i.shape[3] = fin(l.morph, 0.0);
                             b = b.union(s2.rect);
                         } else {
-                            i.p2 = [l.light_angle, l.tint_amount, 0.0, 0.0];
+                            i.p2 = [fin(l.light_angle, 0.0), fin(l.tint_amount, 0.0), 0.0, 0.0];
                         }
                         b.inflate(28.0)
                     }
                     DistortParams::Crt { bulge, scanline, scan_depth, chroma, vignette, glow, roll, feather } => {
+                        let feather = fin(feather, 0.0);
                         i.t[2] = 3.0;
-                        i.p0 = [bulge, scanline, scan_depth, chroma];
-                        i.p1 = [vignette, glow, roll, feather];
+                        i.p0 = [fin(bulge, 0.0), fin(scanline, 0.0), fin(scan_depth, 0.0), fin(chroma, 0.0)];
+                        i.p1 = [fin(vignette, 0.0), fin(glow, 0.0), fin(roll, 0.0), feather];
                         r.inflate(feather)
                     }
                     DistortParams::ChromaSplit { offset, glitch, feather } => {
+                        let feather = fin(feather, 0.0);
                         i.t[2] = 4.0;
-                        i.p0 = [offset[0], offset[1], glitch, feather];
+                        i.p0 = [fin(offset[0], 0.0), fin(offset[1], 0.0), fin(glitch, 0.0), feather];
                         r.inflate(feather)
                     }
                 };
                 (KIND_DISTORT, b)
             }
             Fx::MotionBlur(_, ms) => {
-                i.xf = [0.0, ms.count as f32, if ms.mode == BlurMode::Shutter { 0.0 } else { 1.0 }, 0.0];
-                i.aux = [ms.blur[0], ms.blur[1], 0.0, 0.0];
+                let count = (ms.count as usize).min(MAX_MOTION_SAMPLES) as f32;
+                i.xf = [0.0, count, if ms.mode == BlurMode::Shutter { 0.0 } else { 1.0 }, 0.0];
+                i.aux = [fin(ms.blur[0], 0.0), fin(ms.blur[1], 0.0), 0.0, 0.0];
                 (KIND_MOTION, ms.bounds.inflate(2.0))
             }
             Fx::Shimmer(p) => {
                 i.t[2] = 0.0;
                 i.c0 = p.color.v4();
-                i.c1 = [p.base.0[0], p.base.0[1], p.base.0[2], p.base_alpha];
-                i.p0 = [p.period, p.band, p.angle, p.intensity];
-                i.p1 = [p.use_mask as u32 as f32, p.pause, p.feather, 0.0];
+                i.c1 = [fin(p.base.0[0], 0.0), fin(p.base.0[1], 0.0), fin(p.base.0[2], 0.0), fin(p.base_alpha, 0.0)];
+                i.p0 = [fin(p.period, 1.8), fin(p.band, 28.0), fin(p.angle, 0.0), fin(p.intensity, 0.0)];
+                i.p1 = [p.use_mask as u32 as f32, fin(p.pause, 0.0), fin(p.feather, 0.0), 0.0];
                 (KIND_EXTRAS, r.inflate(1.0))
             }
             Fx::Sparkles(p) => {
                 if let Some(t0) = p.burst
-                    && (self.time < t0 || self.time > t0 + p.burst_life())
+                    && (!p.life.is_finite() || p.life <= 0.0 || !in_window(self.time, t0, p.burst_life()))
                 {
                     return None;
                 }
+                let (margin, size) = (fin(p.margin, 0.0), fin(p.size, 0.0));
                 i.t[2] = 1.0;
                 i.c0 = p.color.v4();
-                i.p0 = [p.count.min(64) as f32, p.life, p.size, p.intensity];
-                i.p1 = [p.margin, 0.0, 0.0, 0.0];
-                (KIND_EXTRAS, r.inflate(p.margin + p.size * cpu::SPARKLE_MAX_SCALE + 2.0))
+                i.p0 = [p.count.min(64) as f32, fin(p.life, 0.0), size, fin(p.intensity, 0.0)];
+                i.p1 = [margin, 0.0, 0.0, 0.0];
+                (KIND_EXTRAS, r.inflate(fin(margin + size * cpu::SPARKLE_MAX_SCALE + 2.0, 2.0)))
             }
             Fx::Aurora(p) => {
                 i.t[2] = 2.0;
                 i.c0 = p.a.v4();
                 i.c1 = p.b.v4();
                 i.c2 = p.c.v4();
-                i.p0 = [p.scale, p.speed, p.intensity, p.feather];
+                i.p0 = [fin(p.scale, 120.0), fin(p.speed, 0.0), fin(p.intensity, 0.0), fin(p.feather, 0.0)];
                 (KIND_EXTRAS, r.inflate(1.0))
             }
             Fx::Grain(p) => {
                 i.t[2] = 3.0;
-                i.p0 = [p.amount, p.fps, p.feather, 0.0];
+                i.p0 = [fin(p.amount, 0.0), fin(p.fps, 0.0), fin(p.feather, 0.0), 0.0];
                 (KIND_EXTRAS, r.inflate(1.0))
             }
-            Fx::Fill(p) => (KIND_FILL, p.pack(&mut i, rm, self.time)?),
+            Fx::Fill(p) => {
+                let b = p.pack(&mut i, rm, self.time)?;
+                let b = if r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() { b } else { r };
+                (KIND_FILL, b)
+            }
         };
         Some((kind, i, bounds))
     }
@@ -396,9 +471,10 @@ impl FxLayer {
         match &self.fx {
             Fx::MotionBlur(_, ms) => {
                 i.xf[0] = data.len() as f32;
-                for x in &ms.xforms[..ms.count as usize] {
-                    data.push([x[0], x[1], x[2], x[3]]);
-                    data.push([x[4], x[5], x[6], x[7]]);
+                let count = (ms.count as usize).min(MAX_MOTION_SAMPLES);
+                for x in &ms.xforms[..count] {
+                    data.push([fin(x[0], 1.0), fin(x[1], 0.0), fin(x[2], 0.0), fin(x[3], 1.0)]);
+                    data.push([fin(x[4], 0.0), fin(x[5], 0.0), fin(x[6], 0.0), fin(x[7], 0.0)]);
                 }
             }
             Fx::Electric(p) => i.xf = cpu::electric(p, self.shape, t, self.seed, rm, data),
