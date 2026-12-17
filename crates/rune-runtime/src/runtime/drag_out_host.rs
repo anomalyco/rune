@@ -1,0 +1,129 @@
+//! The host's side of drag-outs: starting OS drag sessions and reporting how they ended.
+
+use super::*;
+
+impl RuntimeCore {
+    /// A drag-out the pointer move just delivered asked for. The shell must start the OS
+    /// session before returning from that move event.
+    /// The drag to start, its rects and press in window points (the view's times its zoom).
+    #[doc(hidden)] pub fn take_drag_out(&mut self) -> Option<crate::drag_out::DragOutStart> {
+        let k = self.host.zoom();
+        self.pointer.drag_out_request.take().map(|s| crate::drag_out::DragOutStart {
+            rect: s.rect.map(|v| v * k),
+            bounds: s.bounds.map(|v| v * k),
+            press: (s.press.0 * k, s.press.1 * k),
+            ..s
+        })
+    }
+
+    /// Where the host reports how a drag-out ended; delivered to `on_drag_end` next frame.
+    #[doc(hidden)] pub fn drag_end_sink(&self) -> crate::drag_out::DragEnds { self.pointer.drag_ends.clone() }
+    #[doc(hidden)] pub fn drag_ends_pending(&self) -> bool { !self.pointer.drag_ends.borrow().is_empty() || self.has_app_drag_pending() }
+
+    /// Whether this host can start OS drags. Without, `drag_out` elements act as if they had
+    /// none.
+    #[doc(hidden)] pub fn set_os_drag(&mut self, supported: bool) { self.pointer.os_drag = supported; }
+
+    #[doc(hidden)] pub fn drags_out(&self, n: &Node) -> bool { self.pointer.os_drag && n.handlers.get().is_some_and(|h| h.drag_out.is_some()) }
+
+    /// Whether the live, allowed view tree currently mounts any `El::drag_out` element while the
+    /// host supports OS drags. Matches `has_drop_targets`: exiting subtrees and elements behind an
+    /// active modal do not count.
+    #[cfg_attr(not(any(any(test, feature = "test-helpers"), all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn has_drag_out(&self) -> bool {
+        self.pointer.os_drag
+            && (0..self.tree.nodes.len()).any(|i| {
+                !self.subtree_exiting(i)
+                    && self.allowed(i)
+                    && (self.tree.nodes[i].handlers.get().is_some_and(|h| h.drag_out.is_some())
+                        || self.can_drag_selection_out(i))
+            })
+    }
+
+    /// Whether an outgoing OS drag session started from this runtime is still awaiting `on_drag_end`.
+    #[cfg_attr(not(any(any(test, feature = "test-helpers"), all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn has_active_drag_out(&self) -> bool {
+        self.pointer.drags_open > 0
+    }
+
+    /// Hit-tests a live, allowed `El::drag_out` element at logical view point `(x, y)` for an
+    /// OS-driven drag initiator (iOS `UIDragInteractionDelegate`).
+    ///
+    /// Evaluates the element's `drag_out` closure, queues `Action::DragStart` so
+    /// `El::on_drag_start` fires, drops any held press/hover, and returns the `DragOutStart`
+    /// with geometry scaled to window points. Returns `None` when no draggable element matches or
+    /// its closure yields `None` / an empty `DragItem`.
+    #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub fn begin_drag_out_at(
+        &mut self,
+        app: &dyn ViewDriver,
+        x: f32,
+        y: f32,
+    ) -> Option<crate::drag_out::DragOutStart> {
+        if !self.in_viewport(x, y) || self.modal_blocking_point(x, y).is_some() {
+            return None;
+        }
+        let mut cursor = self.primary_target(x, y)?;
+        let idx = loop {
+            if self.subtree_exiting(cursor) || !self.allowed(cursor) {
+                return None;
+            }
+            let n = &self.tree.nodes[cursor];
+            if n.handlers.drag_out.is_some() {
+                break cursor;
+            }
+            if n.handlers.on_press.is_some()
+                || n.handlers.on_drag.is_some()
+                || n.input.is_some()
+                || n.handlers.modal.is_some()
+            {
+                return None;
+            }
+            cursor = n.parent()?;
+        };
+        let f = self.tree.nodes[idx].handlers.drag_out.clone()?;
+        let item = f(app.states_ref()).filter(|item| !item.is_empty())?;
+        let n = &self.tree.nodes[idx];
+        let path = n.path.to_string();
+        let r = self.offset_xywh_for_presented(
+            idx,
+            self.paint
+                .drawn
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| self.target_rect_in_window(idx)),
+        );
+        let clip = self.presented_clip_for(
+            idx,
+            self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale),
+            false,
+        );
+        let (x0, y0) = (r[0].max(clip[0]), r[1].max(clip[1]));
+        let rect = [
+            x0,
+            y0,
+            ((r[0] + r[2]).min(clip[2]) - x0).max(0.0),
+            ((r[1] + r[3]).min(clip[3]) - y0).max(0.0),
+        ];
+        let k = self.host.zoom();
+        log_event!(self, "drag-out {path}");
+        self.drop_drag_out_request();
+        self.frame.queue.push(Action::DragStart(path.clone()));
+        self.drop_press();
+        self.pointer_leave();
+        Some(crate::drag_out::DragOutStart {
+            path,
+            item,
+            rect: rect.map(|v| v * k),
+            bounds: r.map(|v| v * k),
+            press: (x * k, y * k),
+        })
+    }
+
+    /// Reports completion of an outgoing OS drag session for `path` so `El::on_drag_end` runs on
+    /// the next frame.
+    #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub fn finish_drag_out(&mut self, path: String, outcome: crate::DragOutcome) {
+        self.pointer.drag_ends.borrow_mut().push((path, outcome));
+    }
+}

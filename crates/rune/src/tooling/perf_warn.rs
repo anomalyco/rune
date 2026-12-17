@@ -502,6 +502,10 @@ fn stamp_from_hook(stamp: crate::runtime::tooling_hooks::StallStamp) -> Stamp {
             wait_ms,
             major_faults,
         }),
+        #[cfg(not(test))]
+        crate::runtime::tooling_hooks::StallStamp::Fake { .. } => {
+            unreachable!("Fake stall stamps are only constructed under cfg(test)")
+        }
     }
 }
 

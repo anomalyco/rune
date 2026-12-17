@@ -1,0 +1,387 @@
+//! Ancestor drag claiming (`El::claims_drag_axis`): lets an `on_drag` ancestor take over a
+//! primary press that began on a descendant once pointer travel crosses the ancestor's
+//! `El::drag_threshold` along its axis while that axis leads (under a mouse), or when a finger
+//! leaves `TOUCH_SLOP` along that axis (under touch).
+
+use rune_motion::NodeId;
+
+use crate::machine::Effects;
+
+use super::*;
+
+/// One undecided claiming ancestor for a single axis (horizontal or vertical).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub struct ClaimAxis {
+    #[doc(hidden)] pub node: NodeId,
+    #[doc(hidden)] pub threshold: f32,
+}
+
+/// Undecided claiming ancestors discovered on the first displaced pointer move of a press.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[doc(hidden)] pub struct ClaimCandidates {
+    #[doc(hidden)] pub horizontal: Option<ClaimAxis>,
+    #[doc(hidden)] pub vertical: Option<ClaimAxis>,
+}
+
+/// How a held primary press stands against ancestor [`crate::El::claims_drag_axis`] elements.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[doc(hidden)] pub enum DragClaim {
+    /// Not yet evaluated (no displaced move has arrived since press-down).
+    #[default]
+    Unchecked,
+    /// Waiting for pointer travel to exceed an undecided claiming ancestor's threshold.
+    Pending(ClaimCandidates),
+    /// Decided: ineligible, no claiming ancestors, all axes yielded, or an ancestor claimed.
+    Settled,
+}
+
+/// Events fed into [`step_claim`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub enum ClaimEvent {
+    /// First displaced move resolved the innermost eligible claiming ancestors (if any).
+    Discover(ClaimCandidates),
+    /// Pointer moved `(dx, dy)` points from the press origin.
+    Move { dx: f32, dy: f32 },
+    /// Press ended, cancelled, or became ineligible.
+    Settle,
+}
+
+/// Side effect requested by [`step_claim`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum ClaimEffect {
+    /// Transfer the held press to `node`'s `on_drag` along `horizontal`.
+    Claim { node: NodeId, horizontal: bool },
+}
+
+/// Pure transition function for ancestor drag claiming.
+#[doc(hidden)] pub fn step_claim(state: &mut DragClaim, event: ClaimEvent) -> Effects<ClaimEffect> {
+    match (*state, event) {
+        (_, ClaimEvent::Settle) => {
+            *state = DragClaim::Settled;
+            Effects::none()
+        }
+        (DragClaim::Unchecked, ClaimEvent::Discover(candidates)) => {
+            *state = if candidates.horizontal.is_some() || candidates.vertical.is_some() {
+                DragClaim::Pending(candidates)
+            } else {
+                DragClaim::Settled
+            };
+            Effects::none()
+        }
+        (DragClaim::Pending(mut c), ClaimEvent::Move { dx, dy }) => {
+            let ax = dx.abs();
+            let ay = dy.abs();
+            if let Some(h) = c.horizontal {
+                if ax > h.threshold && ax > ay {
+                    *state = DragClaim::Settled;
+                    return Effects::one(ClaimEffect::Claim { node: h.node, horizontal: true });
+                }
+                if ay > h.threshold {
+                    c.horizontal = None;
+                }
+            }
+            if let Some(v) = c.vertical {
+                if ay > v.threshold && ay > ax {
+                    *state = DragClaim::Settled;
+                    return Effects::one(ClaimEffect::Claim { node: v.node, horizontal: false });
+                }
+                if ax > v.threshold {
+                    c.vertical = None;
+                }
+            }
+            *state = if c.horizontal.is_some() || c.vertical.is_some() {
+                DragClaim::Pending(c)
+            } else {
+                DragClaim::Settled
+            };
+            Effects::none()
+        }
+        _ => Effects::none(),
+    }
+}
+
+impl RuntimeCore {
+    /// Evaluates mouse [`El::claims_drag_axis`] on a held press at window point `(x, y)`.
+    /// Returns `true` if a claiming ancestor took over the press and queued its `Phase::Down`.
+    #[doc(hidden)] pub fn try_claim_mouse_drag(&mut self, x: f32, y: f32) -> bool {
+        let Some(held) = self.pointer.press.held() else { return false };
+        if matches!(held.claim, DragClaim::Settled) {
+            return false;
+        }
+        let (dx, dy) = (x - held.at.0, y - held.at.1);
+        if dx == 0.0 && dy == 0.0 {
+            return false;
+        }
+        if matches!(held.claim, DragClaim::Unchecked) {
+            let candidates = self.discover_mouse_claim_candidates();
+            let Some(held) = self.pointer.press.held_mut() else { return false };
+            let _ = step_claim(&mut held.claim, ClaimEvent::Discover(candidates));
+            if matches!(held.claim, DragClaim::Settled) {
+                return false;
+            }
+        }
+        let Some(held) = self.pointer.press.held_mut() else { return false };
+        let effects = step_claim(&mut held.claim, ClaimEvent::Move { dx, dy });
+        let mut claimed = false;
+        for effect in effects {
+            let ClaimEffect::Claim { node, horizontal } = effect;
+            claimed |= self.claim_press_drag(node, horizontal);
+        }
+        claimed
+    }
+
+    /// Validates the currently held mouse press target for ancestor claiming, returning its live
+    /// node index and optional axis restriction (`Some(!child_axis)` when the target has its own
+    /// `on_drag` and declared `child_axis` via [`El::claims_drag_axis`], or `None` when any axis
+    /// may claim). Returns `None` if the held press cannot be claimed under a mouse.
+    fn mouse_claim_target(&self) -> Option<(usize, Option<bool>)> {
+        let held = self.pointer.press.held()?;
+        if held.touch
+            || held.button != crate::PointerButton::Primary
+            || held.modified_press.is_some()
+            || held.drag_out.is_some()
+            || held.hit == capture::Hit::Cancelled
+            || self.edit.input_click.captured()
+            || self.edit.selectable.phase.drag_active()
+        {
+            return None;
+        }
+        let i = self.live_index(&held.path)?;
+        let n = &self.tree.nodes[i];
+        if self.drags_out(n)
+            || n.handlers.app_drag.is_some()
+            || self.is_selectable(i)
+            || self.textbox_input(i).is_some()
+        {
+            return None;
+        }
+        let only_axis = if held.drag_handler.is_some() || n.handlers.on_drag.is_some() {
+            Some(!n.handlers.claims_drag_axis?)
+        } else {
+            None
+        };
+        Some((i, only_axis))
+    }
+
+    /// Resolves the innermost eligible horizontal and vertical claiming ancestors of the current
+    /// held mouse press, or empty candidates if the press cannot be claimed.
+    ///
+    /// A descendant with its own `on_drag` keeps its press unless it declares an axis via
+    /// [`El::claims_drag_axis`], in which case only orthogonal claiming ancestors (`!axis`) may
+    /// compete and claim the press.
+    fn discover_mouse_claim_candidates(&self) -> ClaimCandidates {
+        let Some((i, only_axis)) = self.mouse_claim_target() else {
+            return ClaimCandidates::default();
+        };
+        let n = &self.tree.nodes[i];
+        let mut candidates = ClaimCandidates::default();
+        let mut p = n.parent();
+        while let Some(a) = p {
+            if !self.subtree_exiting(a)
+                && !self.subtree_unmounted(a)
+                && self.allowed(a)
+                && self.drags_with(a, crate::PointerButton::Primary)
+                && let Some(axis) = self.tree.nodes[a].handlers.claims_drag_axis
+                && only_axis.is_none_or(|want| want == axis)
+            {
+                let slot = if axis { &mut candidates.horizontal } else { &mut candidates.vertical };
+                if slot.is_none() {
+                    let threshold = self.tree.nodes[a]
+                        .handlers
+                        .drag_threshold
+                        .unwrap_or(crate::drag_out::DRAG_THRESHOLD);
+                    *slot = Some(ClaimAxis { node: self.tree.nodes[a].id, threshold });
+                }
+                if only_axis.is_some() || (candidates.horizontal.is_some() && candidates.vertical.is_some()) {
+                    break;
+                }
+            }
+            p = self.tree.nodes[a].parent();
+        }
+        candidates
+    }
+
+    fn claiming_ancestor(
+        &self,
+        start: usize,
+        horizontal: bool,
+        same_axis_scroll: Option<NodeId>,
+    ) -> Option<NodeId> {
+        let mut p = self.tree.nodes[start].parent();
+        while let Some(a) = p {
+            if !self.subtree_exiting(a)
+                && !self.subtree_unmounted(a)
+                && self.allowed(a)
+                && self.drags_with(a, crate::PointerButton::Primary)
+                && self.tree.nodes[a].handlers.claims_drag_axis == Some(horizontal)
+            {
+                let inner_scroll_wins = same_axis_scroll
+                    .and_then(|sid| self.tree.node_index.get(&sid).copied())
+                    .is_some_and(|si| si != a && self.node_holds(a, si));
+                return (!inner_scroll_wins).then_some(self.tree.nodes[a].id);
+            }
+            p = self.tree.nodes[a].parent();
+        }
+        None
+    }
+
+    /// Resolves the innermost live, allowed [`El::claims_drag_axis`] ancestor for `horizontal`
+    /// when a touch finger leaves `TOUCH_SLOP`, yielding to `same_axis_scroll` if that scroll
+    /// viewport sits strictly inside the claiming ancestor. A draggable descendant with an
+    /// orthogonal [`El::touch_drag_axis`] (`!horizontal`) yields so the ancestor can claim.
+    #[doc(hidden)] pub fn touch_drag_claim(
+        &self,
+        horizontal: bool,
+        same_axis_scroll: Option<NodeId>,
+    ) -> Option<NodeId> {
+        let held = self.pointer.press.held()?;
+        if held.button != crate::PointerButton::Primary
+            || held.drag_out.is_some()
+            || held.hit == capture::Hit::Cancelled
+        {
+            return None;
+        }
+        let i = self.live_index(&held.path)?;
+        let n = &self.tree.nodes[i];
+        if self.drags_out(n) {
+            return None;
+        }
+        let yields_axis = self.press_drag_axis() == Some(!horizontal);
+        if !yields_axis
+            && (held.drag_handler.is_some() || n.handlers.on_drag.is_some() || n.handlers.app_drag.is_some())
+        {
+            return None;
+        }
+        self.claiming_ancestor(i, horizontal, same_axis_scroll)
+    }
+
+    /// Like [`Self::touch_drag_claim`] for a `Mode::Caught` touch where `press_down` was skipped:
+    /// resolves a perpendicular [`El::claims_drag_axis`] ancestor from `origin` without requiring
+    /// a pre-existing held press on the child.
+    #[doc(hidden)] pub fn touch_drag_claim_at(
+        &self,
+        origin: (f32, f32),
+        horizontal: bool,
+        same_axis_scroll: Option<NodeId>,
+    ) -> Option<NodeId> {
+        let start = self.primary_target(origin.0, origin.1)
+            .or_else(|| self.chain_start(origin.0, origin.1))?;
+        let n = &self.tree.nodes[start];
+        if self.drags_out(n) || n.handlers.on_drag.is_some() || n.handlers.app_drag.is_some() {
+            return None;
+        }
+        self.claiming_ancestor(start, horizontal, same_axis_scroll)
+    }
+
+    /// Queues one cancelled `Phase::Up` for an active descendant `on_drag` without dropping the
+    /// held press, used when an orthogonal `touch_drag_axis` or `claims_drag_axis` child yields to
+    /// a claiming ancestor.
+    fn queue_cancelled_held_drag(&mut self) {
+        let Some(held) = self.pointer.press.held() else { return };
+        let Some(fallback) = held.drag_handler.clone() else { return };
+        let live = self.node_index(&held.path).filter(|&i| self.drags_with(i, held.button));
+        let handler = live.and_then(|i| self.tree.nodes[i].handlers.on_drag.clone()).unwrap_or(fallback);
+        let (path, at, button, activation, prev_drag, time) =
+            (held.path.clone(), held.at, held.button, held.activation, held.drag, self.sample_drag_time(&held.vel));
+        let (x, y) = self.pointer.pos.unwrap_or(at);
+        let (dx, dy) = (x - at.0, y - at.1);
+        let [lx, ly] = match live {
+            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.nodes[i].id) => self.to_local(i, x, y),
+            _ => [prev_drag.start_x + dx, prev_drag.start_y + dy],
+        };
+        let screen = self.screen_at(x, y);
+        let telemetry = self.pointer.drag_telemetry(prev_drag.telemetry);
+        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped: false, window: [x, y], screen, velocity: [0.0; 2], time, frame_id: self.frame.active_frame_id(), telemetry, ..prev_drag };
+        self.stop_drag_edge_scroll();
+        self.pointer.push_drag_gone(path.clone(), handler);
+        self.frame.queue.push_press(Action::Drag(path, d, button), activation);
+    }
+
+    /// Transfers the held primary press from its pressed descendant to claiming ancestor `node`:
+    /// cancels any active descendant `on_drag` (delivering one cancelled `Phase::Up`) or pending
+    /// in-app payload drag, drops the descendant's press without firing `on_press` or changing
+    /// focus, clears its pressed visual state, and queues `Phase::Down` at the original press
+    /// origin.
+    #[doc(hidden)] pub fn claim_press_drag(&mut self, node: NodeId, horizontal: bool) -> bool {
+        self.claim_press_drag_at(node, horizontal, None)
+    }
+
+    /// Like [`Self::claim_press_drag`], also supporting a perpendicular `Mode::Caught` claim when
+    /// no child `Held` press exists yet (starting a paired primary touch drag on `node` at
+    /// `origin`).
+    #[doc(hidden)] pub fn claim_press_drag_at(
+        &mut self,
+        node: NodeId,
+        horizontal: bool,
+        origin: Option<(f32, f32)>,
+    ) -> bool {
+        let Some(&ai) = self.tree.node_index.get(&node) else { return false };
+        if self.subtree_exiting(ai)
+            || self.subtree_unmounted(ai)
+            || !self.allowed(ai)
+            || !self.drags_with(ai, crate::PointerButton::Primary)
+            || self.tree.nodes[ai].handlers.claims_drag_axis != Some(horizontal)
+        {
+            return false;
+        }
+        let Some(handler) = self.tree.nodes[ai].handlers.on_drag.clone() else { return false };
+        if let Some((at, touch, activation, press_mods, down_time)) = self
+            .pointer
+            .press
+            .held()
+            .map(|h| (h.at, h.touch, h.activation, h.drag.press_mods, h.drag.time))
+        {
+            if !touch {
+                let Some((ci, only_axis)) = self.mouse_claim_target() else { return false };
+                if only_axis.is_some_and(|want| want != horizontal)
+                    || ci == ai
+                    || !self.node_holds(ai, ci)
+                {
+                    return false;
+                }
+            }
+            if self.pointer.app_drag.is_pending() {
+                self.cancel_app_drag_with(false);
+            }
+            self.queue_cancelled_held_drag();
+            let path = self.tree.nodes[ai].path.clone();
+            let down = Drag { press_mods, time: down_time, ..self.down_drag(ai, at.0, at.1, 1, touch) };
+            let Some(held) = self.pointer.press.held_mut() else { return false };
+            held.path = path.to_string();
+            held.drag = down;
+            held.hit = capture::Hit::down(false);
+            held.moved = true;
+            held.click_slop = None;
+            held.drag_out = None;
+            held.link = None;
+            held.pressed_on_down = false;
+            held.drag_handler = Some(handler);
+            held.claim = DragClaim::Settled;
+            held.press_visual_due = None;
+            self.pointer.hover_dirty = true;
+            self.pointer.end_press_repeat();
+            self.begin_pressing_observer();
+            self.frame.queue.push_press(Action::Drag(path.to_string(), down, crate::PointerButton::Primary), activation);
+            return true;
+        }
+        let Some(at) = origin else { return false };
+        let now = self.now_clock();
+        let press_mods = self.pointer.touch.down_mods;
+        let down_time = self.pointer.touch.down_time;
+        let path = self.tree.nodes[ai].path.clone();
+        let down = Drag { press_mods, time: down_time, ..self.down_drag(ai, at.0, at.1, 1, true) };
+        self.pointer.note_primary_down(true);
+        let mut held = capture::Held::new(path.to_string(), down, crate::PointerButton::Primary, at, now, false, None)
+            .drag_handler(Some(handler))
+            .velocity(self.start_drag_velocity(true));
+        held.touch = true;
+        held.moved = true;
+        held.claim = DragClaim::Settled;
+        self.pointer.hold_press(held);
+        self.pointer.hover_dirty = true;
+        self.pointer.end_press_repeat();
+        self.begin_pressing_observer();
+        self.frame.queue.push_press(Action::Drag(path.to_string(), down, crate::PointerButton::Primary), None);
+        true
+    }
+}

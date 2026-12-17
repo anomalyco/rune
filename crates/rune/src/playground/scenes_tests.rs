@@ -4,9 +4,9 @@ use super::*;
 fn unwinding_a_scene_restores_the_enclosing_clock() {
     use crate::{SceneClock, scene_clock, with_scene_clock};
 
-    let outer = SceneClock { now: 4.0, dt: 0.1 };
+    let outer = SceneClock::from_parts(4.0, 0.1);
     with_scene_clock(outer, || {
-        let inner = SceneClock { now: 12.0, dt: 0.5 };
+        let inner = SceneClock::from_parts(12.0, 0.5);
         let result = std::panic::catch_unwind(|| with_scene_clock(inner, || panic!("scene failed")));
         assert!(result.is_err());
         assert_eq!(scene_clock(), outer);

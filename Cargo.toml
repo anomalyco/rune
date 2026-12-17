@@ -35,6 +35,7 @@ members = [
     "crates/rune-preview",
     "crates/rune-rand",
     "crates/rune-render",
+    "crates/rune-runtime",
     "crates/rune-sha",
     "crates/rune-speech",
     "crates/rune-spell",
@@ -144,6 +145,7 @@ default-members = [
     "crates/rune-present",
     "crates/rune-preview",
     "crates/rune-render",
+    "crates/rune-runtime",
     "crates/rune-spell",
     "crates/rune-svg",
     "crates/rune-text",
@@ -228,6 +230,7 @@ rune-rand = { path = "crates/rune-rand" }
 rune-ref = { path = "crates/rune-ref" }
 rune-register = { path = "crates/rune-register" }
 rune-render = { path = "crates/rune-render", default-features = false }
+rune-runtime = { path = "crates/rune-runtime", default-features = false }
 rune-sha = { path = "crates/rune-sha" }
 rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
@@ -319,6 +322,9 @@ opt-level = 0
 [profile.test.package.rune-el]
 opt-level = 0
 
+[profile.test.package.rune-runtime]
+opt-level = 0
+
 [profile.test.package.rune-kit-core]
 opt-level = 0
 
@@ -360,6 +366,9 @@ opt-level = 0
 [profile.test-quick.package.rune-el]
 opt-level = 0
 
+[profile.test-quick.package.rune-runtime]
+opt-level = 0
+
 [profile.release]
 opt-level = "s"
 lto = "thin"
@@ -376,6 +385,9 @@ debug = 0
 # `opt-level = "s"` and `lto = "thin"` so ThinLTO's cross-module summary preserves dead-code
 # stripping and binary size without serializing the tail onto one core.
 [profile.release.package.rune]
+codegen-units = 16
+
+[profile.release.package.rune-runtime]
 codegen-units = 16
 
 [profile.release.package.rune-el]
@@ -446,6 +458,8 @@ opt-level = 0
 debug = 0
 
 [profile.release-lean.package.rune]
+codegen-units = 1
+[profile.release-lean.package.rune-runtime]
 codegen-units = 1
 [profile.release-lean.package.rune-el]
 codegen-units = 1

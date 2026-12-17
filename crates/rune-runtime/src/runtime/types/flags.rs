@@ -1,0 +1,209 @@
+//! Bit-packed boolean and small-enum flags on [`super::Node`].
+//!
+//! Packs single-byte booleans and tiny enums into one `u32` so `Node` stays packed at
+//! 160 bytes without extra heap indirection.
+
+use super::RowLayout;
+use crate::OptionAsAlt;
+use crate::el::{Flow, Pin};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[doc(hidden)] pub struct NodeFlags(#[doc(hidden)] pub u32);
+
+impl NodeFlags {
+    const IN_ROW_SHIFT: u32 = 0;
+    const IN_ROW_MASK: u32 = 0b11 << Self::IN_ROW_SHIFT;
+
+    #[doc(hidden)] pub const WIDTH_LEADS: u32 = 1 << 2;
+    #[doc(hidden)] pub const INSTANT_CHANGES: u32 = 1 << 3;
+    #[doc(hidden)] pub const ANIMATED_CHANGES: u32 = 1 << 4;
+    #[doc(hidden)] pub const INSTANT_ENTRANCES: u32 = 1 << 5;
+    #[doc(hidden)] pub const STREAMING: u32 = 1 << 6;
+    #[doc(hidden)] pub const WHOLE: u32 = 1 << 7;
+    #[doc(hidden)] pub const DIRECTED: u32 = 1 << 8;
+    const PIN_PHYSICAL: u32 = 1 << 9;
+    #[doc(hidden)] pub const SCALE_TRACK: u32 = 1 << 10;
+    #[doc(hidden)] pub const GROUP_FADE: u32 = 1 << 11;
+    #[doc(hidden)] pub const VIRTUAL_MOUNT: u32 = 1 << 12;
+    #[doc(hidden)] pub const VIRTUAL_LIST: u32 = 1 << 13;
+    #[doc(hidden)] pub const VIRTUAL_ITEMS: u32 = 1 << 14;
+    #[doc(hidden)] pub const SELECTION_GROUP: u32 = 1 << 15;
+    /// Inside an `El::hidden(true)` subtree (this element or an ancestor).
+    #[doc(hidden)] pub const HIDDEN: u32 = 1 << 16;
+    /// Inside an `El::inert` subtree (this element or an ancestor, including hidden subtrees).
+    #[doc(hidden)] pub const INERT: u32 = 1 << 17;
+    /// Resolved layout direction is `Flow::Rtl` when set (`Flow::Ltr` when clear).
+    const FLOW_RTL: u32 = 1 << 18;
+    /// Interior descendant of an offscreen definite-height scroll row whose inner layout and text
+    /// shaping are deferred until the row enters its scroll viewport's active window.
+    #[doc(hidden)] pub const DEFERRED_OFFSCREEN: u32 = 1 << 19;
+
+    #[doc(hidden)] pub const IME_CURSOR: u32 = 1 << 20;
+
+    const OPT_ALT_SHIFT: u32 = 21;
+    const OPT_ALT_MASK: u32 = 0b11 << Self::OPT_ALT_SHIFT;
+
+    /// Inside an `El::selection_enabled(false)` subtree (unless a descendant
+    /// `El::selection_enabled(true)` reopens selection): its texts don't select.
+    #[doc(hidden)] pub const SELECTION_OFF: u32 = 1 << 23;
+    /// Inside an enclosing `.whole_rows()` column without crossing an overlay, portal, or scrollport.
+    #[doc(hidden)] pub const IN_WHOLE_ROWS: u32 = 1 << 24;
+
+    #[doc(hidden)] pub const IN_FLOW: u32 = 1 << 25;
+    #[doc(hidden)] pub const COLLAPSING: u32 = 1 << 26;
+    #[doc(hidden)] pub const MOVED_STUB: u32 = 1 << 27;
+    /// Flattened by the last commit rather than reused from a memo/virtual-list cache.
+    #[doc(hidden)] pub const REBUILT: u32 = 1 << 28;
+    /// Subset of `REBUILT` whose paint epoch changed after `preserve_unchanged_epochs`.
+    #[doc(hidden)] pub const REPAINTED: u32 = 1 << 29;
+    /// Inside an `El::freeze_while_selected(true)` subtree no `false` opts out of.
+    #[doc(hidden)] pub const FREEZE_WHILE_SELECTED: u32 = 1 << 30;
+    /// Inside an `El::secure()` element or ancestor subtree.
+    #[doc(hidden)] pub const IN_SECURE: u32 = 1 << 31;
+
+    const COMMIT_MARKS: u32 = Self::REBUILT | Self::REPAINTED;
+    #[doc(hidden)] pub const EPOCH_IGNORE: u32 = Self::COMMIT_MARKS | Self::VIRTUAL_MOUNT;
+
+    const MOVED_STUB_KEEP: u32 = Self::INSTANT_CHANGES
+        | Self::ANIMATED_CHANGES
+        | Self::INSTANT_ENTRANCES
+        | Self::DIRECTED
+        | Self::PIN_PHYSICAL
+        | Self::SCALE_TRACK
+        | Self::GROUP_FADE
+        | Self::HIDDEN
+        | Self::FLOW_RTL
+        | Self::DEFERRED_OFFSCREEN
+        | Self::IN_WHOLE_ROWS
+        | Self::SELECTION_OFF
+        | Self::IN_FLOW
+        | Self::FREEZE_WHILE_SELECTED
+        | Self::IN_SECURE;
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn moved_stub(old: Self) -> Self {
+        Self((old.0 & Self::MOVED_STUB_KEEP) | Self::MOVED_STUB)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has(self, bit: u32) -> bool {
+        self.0 & bit != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn set(&mut self, bit: u32, on: bool) {
+        if on {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn same_for_epoch(self, other: Self) -> bool {
+        (self.0 & !Self::EPOCH_IGNORE) == (other.0 & !Self::EPOCH_IGNORE)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn clear_commit_marks(&mut self) {
+        self.0 &= !Self::COMMIT_MARKS;
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn in_row(self) -> RowLayout {
+        match (self.0 & Self::IN_ROW_MASK) >> Self::IN_ROW_SHIFT {
+            1 => RowLayout::Snaps,
+            2 => RowLayout::Horizontal,
+            _ => RowLayout::Free,
+        }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn set_in_row(&mut self, row: RowLayout) {
+        let bits = match row {
+            RowLayout::Free => 0,
+            RowLayout::Snaps => 1,
+            RowLayout::Horizontal => 2,
+        };
+        self.0 = (self.0 & !Self::IN_ROW_MASK) | (bits << Self::IN_ROW_SHIFT);
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn pin(self) -> Pin {
+        if self.has(Self::PIN_PHYSICAL) { Pin::Physical } else { Pin::Flowing }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn set_pin(&mut self, pin: Pin) {
+        self.set(Self::PIN_PHYSICAL, matches!(pin, Pin::Physical));
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn flow(self) -> Flow {
+        if self.has(Self::FLOW_RTL) { Flow::Rtl } else { Flow::Ltr }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn set_flow(&mut self, flow: Flow) {
+        self.set(Self::FLOW_RTL, matches!(flow, Flow::Rtl));
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn ime_option_as_alt(self) -> OptionAsAlt {
+        match (self.0 & Self::OPT_ALT_MASK) >> Self::OPT_ALT_SHIFT {
+            1 => OptionAsAlt::Left,
+            2 => OptionAsAlt::Right,
+            3 => OptionAsAlt::Both,
+            _ => OptionAsAlt::None,
+        }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn set_ime_option_as_alt(&mut self, mode: OptionAsAlt) {
+        let bits = match mode {
+            OptionAsAlt::None => 0,
+            OptionAsAlt::Left => 1,
+            OptionAsAlt::Right => 2,
+            OptionAsAlt::Both => 3,
+        };
+        self.0 = (self.0 & !Self::OPT_ALT_MASK) | (bits << Self::OPT_ALT_SHIFT);
+    }
+}
+
+/// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` at flatten time so
+/// retired or post-compaction nodes never dereference unmounted Taffy slots.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[doc(hidden)] pub struct NodeLayoutFlags(u8);
+
+impl NodeLayoutFlags {
+    #[doc(hidden)] pub const STACKS_VERTICALLY: u8 = 1 << 0;
+    #[doc(hidden)] pub const STACKS_FORWARD_VERTICALLY: u8 = 1 << 1;
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn from_style(style: &rune_layout::CompactStyle) -> Self {
+        let bits = match style.display() {
+            rune_layout::prelude::Display::Flex => match style.flex_direction() {
+                rune_layout::prelude::FlexDirection::Column => {
+                    Self::STACKS_VERTICALLY | Self::STACKS_FORWARD_VERTICALLY
+                }
+                rune_layout::prelude::FlexDirection::ColumnReverse => Self::STACKS_VERTICALLY,
+                _ => 0,
+            },
+            rune_layout::prelude::Display::Block => {
+                Self::STACKS_VERTICALLY | Self::STACKS_FORWARD_VERTICALLY
+            }
+            _ => 0,
+        };
+        Self(bits)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn stacks_vertically(self) -> bool {
+        self.0 & Self::STACKS_VERTICALLY != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn stacks_forward_vertically(self) -> bool {
+        self.0 & Self::STACKS_FORWARD_VERTICALLY != 0
+    }
+}

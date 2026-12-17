@@ -378,12 +378,12 @@ fn presented_detects_non_modal_occlusion_open_move_and_close() {
 
 #[test]
 fn cutout_geometry_hit_testing_and_overlapping_boolean_subtraction() {
-    let occ = Occluder {
-        rect: [40.0, 40.0, 100.0, 80.0],
-        radii: [20.0; 4],
-        alpha: 1.0,
-        color: Some(rgb(0.2, 0.2, 0.2)),
-    };
+    let occ = Occluder::from_parts(
+        [40.0, 40.0, 100.0, 80.0],
+        [20.0; 4],
+        1.0,
+        Some(rgb(0.2, 0.2, 0.2)),
+    );
     let cutouts = clip_cutouts_from_draw([10.0, 10.0, 100.0, 80.0], &[occ], 2.0);
     assert_eq!(cutouts.len(), 1);
     let c = cutouts[0];

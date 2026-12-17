@@ -1,19 +1,21 @@
-//! Default host registration for [`super::host_hooks`] while `runtime` still lives inside `crates/rune`.
+//! Default host registration for [`rune_runtime::runtime::host_hooks`] supplied by `rune`.
 //!
-//! Isolated in this single file so extracting `crates/rune-runtime` only needs to move this
-//! module into `crates/rune/src/lib.rs` (calling `register_platform`, `register_window`,
-//! `register_share_host`, `register_subtree_cpu`, `hot::register_dlopen_hooks`, and the
-//! `tooling_hooks` / `mobile_inspect` hooks).
+//! Registers lazy `fn()` bootstrap pointers (rather than eagerly populating every hook table) so
+//! apps without share sheets or CPU subtree captures keep dead-stripping intact under Thin LTO.
+//! Installed both from `crate::init_rune_el_hooks_cold` (covering `wasm32` and all `App` / shell
+//! entry points) and from a pre-main native constructor so standalone `rune::Runtime::new` calls
+//! (including unit/integration tests and downstream callers) observe host hooks automatically.
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::any::Any;
 use std::cell::RefCell;
 
 use rune_core::system_prefs::SystemScrollBars;
-
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-use super::host_hooks::ShareHostHooks;
-use super::host_hooks::{PlatformRuntimeHooks, SubtreeCpuHooks, WindowRuntimeHooks};
+use rune_runtime::runtime::host_hooks::ShareHostHooks;
+use rune_runtime::runtime::host_hooks::{
+    PlatformRuntimeHooks, SubtreeCpuHooks, WindowRuntimeHooks,
+};
 
 thread_local! {
     static SCROLL_BAR_SCOPES: RefCell<Vec<crate::platform::scroll_bars::Scope>> =
@@ -89,15 +91,13 @@ fn share_show_in_window(
 
 #[cold]
 #[inline(never)]
-pub(super) fn ensure_platform() -> &'static PlatformRuntimeHooks {
-    super::host_hooks::register_platform(PlatformRuntimeHooks {
-        #[cfg(any(feature = "a11y-tree", test, target_os = "windows"))]
+pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
+    rune_runtime::runtime::host_hooks::register_platform(PlatformRuntimeHooks {
         current_hour_cycle: crate::platform::hour_cycle::current,
         cached_hour_cycle: crate::platform::hour_cycle::cached,
         hour_cycle_is_cached: crate::platform::hour_cycle::is_cached,
         #[cfg(target_os = "windows")]
         hour_cycle_setting_gen: crate::platform::hour_cycle::setting_generation,
-        #[cfg(any(test, target_os = "windows", target_os = "android"))]
         cached_languages: crate::platform::languages::cached,
         #[cfg(target_os = "windows")]
         languages_setting_gen: crate::platform::languages::setting_generation,
@@ -107,30 +107,20 @@ pub(super) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         system_languages: crate::platform::languages::system_languages,
         scroll_bars_scope_enter,
         scroll_bars_scope_exit,
-        #[cfg(any(feature = "a11y-tree", test))]
         reduced_motion: crate::platform::preferences::reduced_motion,
-        #[cfg(any(feature = "a11y-tree", test))]
         caret_blink_current: crate::platform::caret_blink::current,
-        #[cfg(any(feature = "a11y-tree", test))]
         contrast: crate::platform::preferences::contrast,
-        #[cfg(any(feature = "a11y-tree", test))]
         increased_contrast_with: crate::platform::preferences::increased_contrast_with,
-        #[cfg(any(feature = "a11y-tree", test))]
         text_scale_current: crate::platform::text_scale::current,
         text_scale_sanitize: sanitize_text_scale,
-        #[cfg(any(feature = "a11y-tree", test))]
         reduced_transparency: crate::platform::preferences::reduced_transparency,
         contrast_preset: crate::platform::preferences::contrast_preset,
         increased_contrast_preset: crate::platform::preferences::increased_contrast_preset,
         reduced_transparency_preset: crate::platform::preferences::reduced_transparency_preset,
         text_scale_preset: crate::platform::text_scale::preset,
-        #[cfg(any(feature = "a11y-tree", test))]
         bold_text: crate::platform::preferences::bold_text,
-        #[cfg(any(feature = "a11y-tree", test))]
         button_shapes: crate::platform::preferences::button_shapes,
-        #[cfg(any(feature = "a11y-tree", test))]
         differentiate_without_color: crate::platform::preferences::differentiate_without_color,
-        #[cfg(any(feature = "a11y-tree", test))]
         invert_colors: crate::platform::preferences::invert_colors,
         has_rtl_keyboard_layout: crate::platform::ime::has_rtl_keyboard_layout,
 
@@ -199,8 +189,8 @@ fn reject_shared_window_requests(requests: &[rune_el::el::SharedWindowRequest], 
 
 #[cold]
 #[inline(never)]
-pub(super) fn ensure_window() -> &'static WindowRuntimeHooks {
-    super::host_hooks::register_window(WindowRuntimeHooks {
+pub(crate) fn ensure_window() -> &'static WindowRuntimeHooks {
+    rune_runtime::runtime::host_hooks::register_window(WindowRuntimeHooks {
         app_color_scheme: crate::window::app_color_scheme,
         read_surface_stats: crate::frame::surface_stats::read,
         frame_profile_enter: crate::frame::profile::enter_phase,
@@ -216,8 +206,8 @@ pub(super) fn ensure_window() -> &'static WindowRuntimeHooks {
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cold]
 #[inline(never)]
-pub(super) fn ensure_share_host() -> &'static ShareHostHooks {
-    super::host_hooks::register_share_host(ShareHostHooks {
+pub(crate) fn ensure_share_host() -> &'static ShareHostHooks {
+    rune_runtime::runtime::host_hooks::register_share_host(ShareHostHooks {
         show_in_window: share_show_in_window,
         #[cfg(target_os = "macos")]
         forget_native: crate::share::macos::forget,
@@ -237,8 +227,8 @@ fn paint_prepared_subtree_pixels(
 
 #[cold]
 #[inline(never)]
-pub(super) fn ensure_subtree_cpu() -> &'static SubtreeCpuHooks {
-    super::host_hooks::register_subtree_cpu(SubtreeCpuHooks {
+pub(crate) fn ensure_subtree_cpu() -> &'static SubtreeCpuHooks {
+    rune_runtime::runtime::host_hooks::register_subtree_cpu(SubtreeCpuHooks {
         paint_prepared_subtree_pixels,
     })
 }
@@ -246,7 +236,7 @@ pub(super) fn ensure_subtree_cpu() -> &'static SubtreeCpuHooks {
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 #[cold]
 #[inline(never)]
-pub(super) fn ensure_hot_dlopen_hooks() {
+fn ensure_hot_dlopen_hooks() {
     crate::hot::ensure_dlopen_hooks();
 }
 
@@ -259,7 +249,7 @@ pub(super) fn ensure_hot_dlopen_hooks() {
 ))]
 #[cold]
 #[inline(never)]
-pub(super) fn ensure_runtime_tooling_hooks() {
+fn ensure_runtime_tooling_hooks() {
     crate::tooling::ensure_runtime_hooks();
 }
 
@@ -274,6 +264,79 @@ pub(super) fn ensure_runtime_tooling_hooks() {
 ))]
 #[cold]
 #[inline(never)]
-pub(super) fn ensure_mobile_inspect_hooks() {
+fn ensure_mobile_inspect_hooks() {
     crate::tooling::ensure_mobile_inspect_hooks();
 }
+
+/// Registers lazy host-hook bootstrap pointers with `rune-runtime`. Idempotent; does not eagerly
+/// populate any hook table or initialize OS/CPU subsystems.
+pub(crate) fn register_bootstraps() {
+    use rune_runtime::runtime::host_hooks;
+
+    host_hooks::register_platform_bootstrap(ensure_platform);
+    host_hooks::register_window_bootstrap(ensure_window);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    host_hooks::register_share_host_bootstrap(ensure_share_host);
+    host_hooks::register_subtree_cpu_bootstrap(ensure_subtree_cpu);
+    #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+    host_hooks::register_hot_dlopen_bootstrap(ensure_hot_dlopen_hooks);
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        debug_assertions,
+        feature = "tooling",
+        feature = "devtools",
+        test,
+    ))]
+    host_hooks::register_runtime_tooling_bootstrap(ensure_runtime_tooling_hooks);
+    #[cfg(all(
+        any(target_os = "android", target_os = "ios"),
+        any(
+            feature = "tooling",
+            feature = "hot",
+            all(debug_assertions, feature = "json"),
+            test,
+        ),
+    ))]
+    host_hooks::register_mobile_inspect_bootstrap(ensure_mobile_inspect_hooks);
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+))]
+extern "C" fn register_bootstraps_ctor() {
+    register_bootstraps();
+}
+
+// SAFETY: ELF `.init_array` holds C-ABI function pointers invoked when the binary or shared
+// library loads (before `main`). `register_bootstraps` only stores static `fn` pointers into
+// uncontended `OnceLock` slots with zero heap allocation, TLS, or OS syscalls.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    all(target_os = "windows", not(target_env = "msvc")),
+))]
+#[allow(unsafe_code)]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static REGISTER_HOST_HOOK_BOOTSTRAPS: extern "C" fn() = register_bootstraps_ctor;
+
+// SAFETY: Mach-O `__DATA,__mod_init_func` holds C-ABI function pointers invoked by dyld before
+// `main`. Never take `&REGISTER_HOST_HOOK_BOOTSTRAPS` (macOS 13+ `ld-prime` lowers it into
+// `__TEXT,__init_offsets`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static REGISTER_HOST_HOOK_BOOTSTRAPS: extern "C" fn() = register_bootstraps_ctor;
+
+// SAFETY: PE/COFF `.CRT$XCU` holds C-ABI static initializer pointers invoked by the MSVC CRT
+// before `main`. `register_bootstraps` only stores static `fn` pointers into `OnceLock` slots.
+#[cfg(all(target_os = "windows", target_env = "msvc"))]
+#[allow(unsafe_code)]
+#[used]
+#[unsafe(link_section = ".CRT$XCU")]
+static REGISTER_HOST_HOOK_BOOTSTRAPS: extern "C" fn() = register_bootstraps_ctor;

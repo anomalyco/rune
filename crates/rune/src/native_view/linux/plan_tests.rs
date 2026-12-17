@@ -43,7 +43,7 @@ fn make_draw(
 }
 
 fn occ(rect: [f32; 4]) -> Occluder {
-    Occluder { rect, radii: [0.0; 4], alpha: 1.0, color: None }
+    Occluder::from_parts(rect, [0.0; 4], 1.0, None)
 }
 
 fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {

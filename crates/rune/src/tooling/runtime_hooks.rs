@@ -232,7 +232,6 @@ impl tooling_hooks::InteractionTrackerBackend for super::interaction::Tracker {
         super::interaction::flush();
     }
 
-    #[cfg(test)]
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
@@ -241,6 +240,37 @@ impl tooling_hooks::InteractionTrackerBackend for super::interaction::Tracker {
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 fn new_interaction_tracker() -> Box<dyn tooling_hooks::InteractionTrackerBackend> {
     Box::new(super::interaction::Tracker::default())
+}
+
+#[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+struct NoopInteractionTracker;
+
+#[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+impl tooling_hooks::InteractionTrackerBackend for NoopInteractionTracker {
+    fn note(
+        &mut self,
+        action: &'static str,
+        rank: u8,
+        _path: Option<&str>,
+        _page: Option<&str>,
+        _modal: Option<&str>,
+    ) -> tooling_hooks::InteractionNote {
+        let empty = std::sync::Arc::<str>::from("");
+        tooling_hooks::InteractionNote {
+            route: tooling_hooks::InteractionName { hash: 0, text: std::sync::Arc::clone(&empty) },
+            control: tooling_hooks::InteractionName { hash: 0, text: empty },
+            action,
+            rank,
+        }
+    }
+    fn frame_begins(&mut self, _: bool, _: usize, _: tooling_hooks::RebuiltSubtreesFn<'_>) {}
+    fn ran(&mut self, _: tooling_hooks::InteractionNote, _: Option<crate::time::Instant>, _: crate::time::Instant, _: std::time::Duration) {}
+    fn set_reused(&mut self, _: &mut dyn Iterator<Item = (usize, usize)>) {}
+    fn committed(&mut self, _: u16) {}
+    fn built_and_send(&mut self, _: u32, _: usize) {}
+    fn finish_and_send(&mut self, _: crate::time::Instant, _: Option<crate::time::Instant>, _: usize, _: tooling_hooks::RebuiltSubtreesFn<'_>) {}
+    fn flush_and_send(&mut self, _: usize, _: tooling_hooks::RebuiltSubtreesFn<'_>) {}
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
 }
 
 #[cfg(feature = "hot")]
@@ -272,6 +302,16 @@ pub(crate) fn ensure_runtime_hooks() {
             ),
         ))]
         dev_tooling_enabled: super::dev_tooling_enabled,
+        #[cfg(all(
+            not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+            not(any(
+                feature = "tooling",
+                feature = "hot",
+                all(debug_assertions, feature = "devtools"),
+                test,
+            )),
+        ))]
+        dev_tooling_enabled: || false,
         #[cfg(debug_assertions)]
         perf_warn_warm: super::perf_warn::warm,
         #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
@@ -298,14 +338,24 @@ pub(crate) fn ensure_runtime_hooks() {
         new_commit_meter,
         #[cfg(any(feature = "tooling", feature = "devtools", test))]
         interaction_on: super::interaction::on,
+        #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+        interaction_on: || false,
         #[cfg(any(feature = "tooling", feature = "devtools", test))]
         interaction_active: super::interaction::active,
+        #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+        interaction_active: || false,
         #[cfg(any(feature = "tooling", feature = "devtools", test))]
         interaction_add: super::interaction::add,
+        #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+        interaction_add: |_, _| {},
         #[cfg(any(feature = "tooling", feature = "devtools", test))]
         new_interaction_tracker,
+        #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+        new_interaction_tracker: || Box::new(NoopInteractionTracker),
         #[cfg(any(feature = "devtools", test))]
         is_playground_stage: crate::playground::is_stage,
+        #[cfg(not(any(feature = "devtools", test)))]
+        is_playground_stage: |_| false,
         #[cfg(feature = "hot")]
         hot_original_only,
         #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]

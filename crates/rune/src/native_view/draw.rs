@@ -13,18 +13,6 @@ use super::{NativeViewId, NativeViewInner, NativeViewPlacement};
 /// [`NativeViewDraw::points`]).
 pub type NativeViewDraw = rune_el::runtime_pods::native_view::NativeViewDraw<Occluder>;
 
-impl rune_el::runtime_pods::native_view::OccluderScale for Occluder {
-    #[inline]
-    fn div_scale(self, scale: f32) -> Self {
-        Self {
-            rect: self.rect.map(|v| v / scale),
-            radii: self.radii.map(|v| v / scale),
-            alpha: self.alpha,
-            color: self.color,
-        }
-    }
-}
-
 /// Upgrades the slot if at least one strong [`NativeView`](super::NativeView) clone is still
 /// alive.
 #[allow(dead_code)]

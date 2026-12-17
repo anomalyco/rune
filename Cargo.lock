@@ -1295,6 +1295,7 @@ dependencies = [
  "rune-present",
  "rune-preview",
  "rune-render",
+ "rune-runtime",
  "rune-speech",
  "rune-spell",
  "rune-split-macro",
@@ -1806,6 +1807,31 @@ dependencies = [
  "rune-text",
  "rune-win32",
  "web-sys",
+]
+
+[[package]]
+name = "rune-runtime"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "procwatch",
+ "rune-a11y",
+ "rune-core",
+ "rune-edit",
+ "rune-el",
+ "rune-image",
+ "rune-layout",
+ "rune-media",
+ "rune-motion",
+ "rune-paint",
+ "rune-present",
+ "rune-preview",
+ "rune-render",
+ "rune-spell",
+ "rune-text",
+ "rune-transfer",
+ "serde_json",
+ "subsecond",
 ]
 
 [[package]]

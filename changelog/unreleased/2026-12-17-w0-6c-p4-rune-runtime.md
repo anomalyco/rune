@@ -1,0 +1,1 @@
+- Extract `rune-runtime` (`crates/rune-runtime`) out of `crates/rune` (retained UI tree, commit/layout/paint/scroll/input/selection runtime, and platform-free accessibility tree builder) while retaining all host-integrated tests and `rune::*` public APIs via compatibility shims.

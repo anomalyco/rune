@@ -70,7 +70,7 @@ fn adopted_panel_titlebar_target_drags_panel_and_ignores_double_click() {
 #[test]
 fn no_user_close_path_calls_programmatic_close_directly() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dirs = ["src/runtime/input", "src/window/titlebar", "src/native_menu"];
+    let dirs = ["../rune-runtime/src/runtime/input", "src/window/titlebar", "src/native_menu"];
     let mut bad = Vec::new();
     let mut saw_nested_input = false;
     for rel in dirs {
@@ -80,7 +80,7 @@ fn no_user_close_path_calls_programmatic_close_directly() {
         files.sort();
         for path in files {
             let sub = path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/");
-            if rel == "src/runtime/input" && sub.contains('/') {
+            if rel == "../rune-runtime/src/runtime/input" && sub.contains('/') {
                 saw_nested_input = true;
             }
             let src = std::fs::read_to_string(&path).unwrap();

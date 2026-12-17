@@ -407,7 +407,7 @@ impl LiveCore {
         ops.clear_scene();
         self.generation += 1;
         self.pending_scene_setup = None;
-        let scene_clock = crate::SceneClock { now: self.now, dt: 1.0 / 60.0 };
+        let scene_clock = crate::SceneClock::from_parts(self.now, 1.0 / 60.0);
         if self.selected < self.scene_count {
             let setup = ops.build_scene(self.selected, self.variant_at(), scene_clock);
             if !setup.is_empty() { self.pending_scene_setup = Some(setup); }
@@ -725,6 +725,5 @@ impl<S: 'static> crate::runtime::driver::PlaygroundLive<S> for Live<S> {
     fn require_trigger(&self, key: char) -> Request { self.core.require_trigger(key) }
     fn stage_state(&self) -> Option<&dyn Any> { Live::stage_state(self) }
     fn stage_env(&self, app: &S, env: crate::Env) -> Option<crate::Env> { Live::stage_env(self, app, env) }
-    #[cfg(test)]
     fn as_any(&self) -> &dyn Any { self }
 }
