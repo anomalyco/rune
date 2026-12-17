@@ -11,19 +11,28 @@ description = "Glyph atlas, Windfoil outline storage and filling, SVG icon raste
 doctest = false
 
 [features]
-default = ["png", "svg", "web-browser"]
+default = ["icons", "png", "svg", "web-browser"]
+# Monochrome analytic-AA and SMIL-animated SVG icon rasterization (`icon.rs` / `icon/**`, plus
+# browser `wasm32` Canvas 2D colour icons when `web-browser` is also enabled). Enabled by
+# `default`, `svg`, `web-browser`, and `test-hooks` (as well as `cfg(test)`). Off (for example
+# with `default-features = false`), `icon` mounts the inert `icon/stub.rs` counterpart (keeping
+# `stroke_scale` and the bounded `DynamicIconCache` intact) and omits the icon rasterizer.
+icons = []
 # Decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
 # Off, PNG bitmap strikes are skipped and no Rust PNG codec is linked.
 png = ["rune-image/png"]
-# Colour SVG icons rasterized directly via pure-Rust `rune-svg`. Off, native targets draw
-# every icon monochrome, while browser `wasm32` rasterizes restricted colour SVG icons
-# synchronously via native Canvas 2D (`Path2D` + 2D context) driven by `rune-svg`.
-svg = ["rune-image/svg", "rune-svg/svg"]
+# Colour SVG icons rasterized directly via pure-Rust `rune-svg`. Implies `icons`. Off, native
+# targets draw every icon monochrome (when `icons` is on), while browser `wasm32` rasterizes
+# restricted colour SVG icons synchronously via native Canvas 2D (`Path2D` + 2D context) driven by
+# `rune-svg`.
+svg = ["icons", "rune-image/svg", "rune-svg/svg"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`raster/browser_platform.js`),
-# Canvas 2D colour SVG icons via `web-sys` + `rune-svg/svg`, and browser platform glyph faces.
-# Off (for example with `default-features = false`), `rune-text-raster` emits no `wasm-bindgen`
-# JS snippets on `wasm32-unknown-unknown`. No effect on native or WASI targets.
+# Canvas 2D colour SVG icons via `web-sys` + `rune-svg/svg` (implies `icons`), and browser
+# platform glyph faces. Off (for example with `default-features = false`), `rune-text-raster`
+# emits no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`. No effect on native or WASI
+# targets.
 web-browser = [
+    "icons",
     "rune-image/web-browser",
     "rune-svg/svg",
     "rune-text-fonts/web-browser",
@@ -32,8 +41,10 @@ web-browser = [
     "dep:wasm-bindgen",
     "dep:web-sys",
 ]
-# Internal test hooks consumed by `rune-text`'s `[dev-dependencies]` integration tests.
-test-hooks = []
+# Internal test hooks consumed by `rune-text`'s `[dev-dependencies]` integration tests. Implies
+# `icons` so `rune-text`'s icon, atlas, cache-gauge, and quality tests keep running the real
+# icon module even under `--no-default-features --features text-full`.
+test-hooks = ["icons"]
 
 [dependencies]
 bytemuck = { workspace = true }

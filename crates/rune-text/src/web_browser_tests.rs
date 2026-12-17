@@ -32,7 +32,7 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
     assert!(
         text_manifest.lines().any(|l| {
             l.trim_start().starts_with(
-                r#"web-browser = ["text-full", "rune-image/web-browser", "rune-text-fonts/web-browser", "rune-text-raster/web-browser", "rune-text-types/web-browser", "dep:wasm-bindgen"]"#,
+                r#"web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text-fonts/web-browser", "rune-text-raster/web-browser", "rune-text-types/web-browser", "dep:wasm-bindgen"]"#,
             )
         }),
         "feature `web-browser` must gate optional browser deps in crates/rune-text/Cargo.toml"
@@ -141,8 +141,8 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
     assert!(
         rune_manifest
             .lines()
-            .any(|l| l.trim_start().starts_with(r#"web-browser = ["text-full", "rune-image/web-browser", "rune-text/web-browser"]"#)),
-        "feature `web-browser` must forward to text-full, rune-image, and rune-text in crates/rune/Cargo.toml"
+            .any(|l| l.trim_start().starts_with(r#"web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text/web-browser"]"#)),
+        "feature `web-browser` must forward to text-full, icons, rune-image, and rune-text in crates/rune/Cargo.toml"
     );
 }
 
