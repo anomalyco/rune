@@ -1537,11 +1537,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         handledPastes.add(event);
         event.preventDefault();
         const data = event.clipboardData;
+        const text = data?.getData('text/plain') ?? '';
+        // Files, images, and HTML go only to non-secure fields: skip sending an empty paste when
+        // stripping them leaves no text so a password selection is not wiped.
+        if (isSecure && !text && (data?.getData('text/html')
+            || [...(data?.files ?? [])].some(Boolean)
+            || [...(data?.items ?? [])].some(i => i?.kind === 'file'))) return;
         h.image = !isSecure ? findClipboardImageFile(data?.items, data?.files) : undefined;
-        // Files go only to non-secure text fields: a password field takes text alone.
         const files = !isSecure ? offerFiles(clipboardFiles(data)) : [];
         try {
-            send({ kind: 'paste', text: data?.getData('text/plain') ?? '', html: !isSecure ? data?.getData('text/html') ?? '' : '', image: !!h.image, files }, () => settleFiles(files));
+            send({ kind: 'paste', text, html: !isSecure ? data?.getData('text/html') ?? '' : '', image: !!h.image, files }, () => settleFiles(files));
         } finally {
             if (h.syncing) queueMicrotask(() => { h.image = undefined; });
             else h.image = undefined;
@@ -2264,8 +2269,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 const tag = event.target?.tagName;
                 if ((tag === 'BUTTON' || tag === 'A') && (event.key === 'Enter' || event.key === ' ') && !event.ctrlKey && !event.metaKey && !event.altKey) return;
                 const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
+                const macShiftInsert = isMac() && !!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Insert';
                 const nav = ['Escape', 'Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
-                if (!chord && !nav.includes(event.key)) return;
+                if (!chord && !macShiftInsert && !nav.includes(event.key)) return;
                 if (isAppImeField(h.field) ? isPasteKeyChord(event) : (h.key && isPrimaryPasteChord(event))) return;
                 const browser = browserShortcut(event, false);
                 if (!browser) event.preventDefault();

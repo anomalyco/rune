@@ -13536,6 +13536,18 @@ test('focused Rune fields receive native document/a11y/canvas paste, non-Latin K
         assert.equal(pPw.isPrevented(), true);
         assert.deepEqual(events, [{ kind: 'paste', text: 's3cr3t', html: '', image: false, files: [] }]);
 
+        // Secure field with image-, file-, or HTML-only clipboard prevents default without sending an empty paste.
+        for (const [label, targetEl, pOnly] of [
+            ['image-item-a11y', h.a11y, makePaste(btn, '', '', [], [{ kind: 'file', type: 'image/png', getAsFile: () => { throw new Error('must not read file on secure paste'); } }])],
+            ['file', h.password, makePaste(h.password, '', '', [fakeFile], [])],
+            ['html', h.password, makePaste(h.password, '', '<b>only-html</b>')],
+        ]) {
+            events.length = 0;
+            targetEl.dispatchEvent(pOnly.ev);
+            assert.equal(pOnly.isPrevented(), true, `secure ${label}-only paste must preventDefault`);
+            assert.deepEqual(events, [], `secure ${label}-only paste must not send empty paste`);
+        }
+
         // 3. Pasting directly on h.field and bubbling to document delivers exactly once.
         bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
         bridge.activate(h);
@@ -13791,6 +13803,24 @@ test('focused Rune fields receive native document/a11y/canvas paste, non-Latin K
         assert.deepEqual(auto.events, []);
     } finally {
         bridge.destroy(auto.h);
+        if (prevAuto === undefined) delete globalThis.RUNE_AUTOMATION;
+        else globalThis.RUNE_AUTOMATION = prevAuto;
+    }
+
+    // 10b. macOS automation mirror button forwards Shift+Insert to Rune when not in app-IME mode (Cmd+V stays un-prevented).
+    globalThis.RUNE_AUTOMATION = true;
+    const macAuto = setup({ platform: 'MacIntel' });
+    try {
+        bridge.sync(macAuto.h, '#0/tb', '', 0, 0, 0, false);
+        bridge.syncA11y(macAuto.h, JSON.stringify([{ k: 'button', p: '#0/ab', r: [0, 0, 80, 24], t: 'B' }]));
+        const macBtn = macAuto.h.a11yNodes.get('button:#0/ab');
+        macAuto.events.length = 0;
+        assert.equal(dispatchKeydown(macAuto.h.a11y, { target: macBtn, key: 'v', code: 'KeyV', metaKey: true }), false);
+        assert.deepEqual(macAuto.events, []);
+        assert.equal(dispatchKeydown(macAuto.h.a11y, { target: macBtn, key: 'Insert', code: 'Insert', shiftKey: true }), true);
+        assert.deepEqual(macAuto.events.map(e => e.key), ['Insert']);
+    } finally {
+        bridge.destroy(macAuto.h);
         if (prevAuto === undefined) delete globalThis.RUNE_AUTOMATION;
         else globalThis.RUNE_AUTOMATION = prevAuto;
     }
