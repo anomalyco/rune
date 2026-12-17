@@ -24,6 +24,7 @@ use line::{
 use table::{parse_delimiter_row, split_table_row, split_table_row_counted};
 use tree::{BlockParser, CodeLine, NodeId, NodeKind, OpenKind};
 
+pub(crate) use line::split_lines;
 pub(crate) use tree::SpanLine;
 
 /// Byte ranges of body rows in top-level GFM tables, in source order.

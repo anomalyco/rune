@@ -105,7 +105,7 @@ pub(crate) fn extract_refdefs<'a>(
     while consumed_total < lines.len() {
         match parse_one(src, &lines[consumed_total..], at_close) {
             Ok((consumed, key, def)) => {
-                refdefs.insert(key, def);
+                refdefs.insert_normalized(key, def);
                 consumed_total += consumed;
             }
             Err(err_state) => {

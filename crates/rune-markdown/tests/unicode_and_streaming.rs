@@ -6,8 +6,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use rune_markdown::{
-    BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, MAX_NESTING_DEPTH, Options, Parser, Tag,
-    TagEnd, root_table_rows,
+    BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkDef, LinkType, MAX_NESTING_DEPTH,
+    Options, Parser, ReferenceDefinitions, Tag, TagEnd, root_table_rows,
 };
 
 fn parse_checked(src: &str, opts: Options) -> Vec<(Event<'_>, Range<usize>)> {
@@ -552,4 +552,107 @@ fn setext_heading_attributes_and_standalone_attr_line() {
         Event::Start(Tag::Heading { level: HeadingLevel::H1, id: None, .. })
     ));
     assert!(disabled.iter().any(|e| matches!(e, Event::Text(t) if t == "{#off}")));
+}
+
+#[test]
+fn inline_only_parser_and_reference_definitions_insert() {
+    // ReferenceDefinitions::insert normalizes labels, keeps first definition, rejects blanks.
+    let mut defs = ReferenceDefinitions::new();
+    assert!(!defs.insert("   \t\n ", LinkDef { dest: Cow::Borrowed("https://bad"), title: None, span: 0..0 }));
+    assert!(defs.insert(
+        "  Foo   BAR ",
+        LinkDef {
+            dest: Cow::Borrowed("https://example.com/first"),
+            title: Some(Cow::Borrowed("Title")),
+            span: 0..0,
+        },
+    ));
+    assert!(!defs.insert(
+        "foo bar",
+        LinkDef { dest: Cow::Borrowed("https://example.com/second"), title: None, span: 0..0 },
+    ));
+    assert_eq!(defs.get("FOO bar").map(|d| d.dest.as_ref()), Some("https://example.com/first"));
+    assert_eq!(defs.len(), 1);
+
+    // Block-leading syntax stays purely inline (no block events emitted).
+    for src in [
+        "# hi",
+        "- a",
+        "---",
+        "    code",
+        "[x]: https://example.com",
+        "```\n*em*",
+    ] {
+        let p = Parser::new_inline(src, Options::all());
+        assert!(p.reference_definitions().is_empty());
+        let evs: Vec<_> = p.into_offset_iter().collect();
+        for (ev, r) in &evs {
+            assert!(r.start <= r.end && r.end <= src.len());
+            assert!(src.is_char_boundary(r.start) && src.is_char_boundary(r.end));
+            assert!(
+                !matches!(
+                    ev,
+                    Event::Start(
+                        Tag::Paragraph
+                            | Tag::Heading { .. }
+                            | Tag::List(_)
+                            | Tag::Item
+                            | Tag::CodeBlock(_)
+                            | Tag::BlockQuote(_)
+                            | Tag::HtmlBlock
+                            | Tag::Table(_)
+                    ) | Event::Html(_)
+                        | Event::Rule
+                ),
+                "unexpected block event {ev:?} for {src:?}",
+            );
+        }
+    }
+    let indented: Vec<_> = Parser::new_inline("    code", Options::empty()).collect();
+    assert_eq!(indented, [Event::Text(Cow::Borrowed("    code"))]);
+
+    // Reference links resolve via new_inline_with_refs, even after an unclosed HTML comment.
+    let ref_src = "<!-- unclosed [Foo bar]";
+    let p_ref = Parser::new_inline_with_refs(ref_src, Options::all(), &defs);
+    assert!(p_ref.reference_definitions().is_empty());
+    let ref_evs: Vec<_> = p_ref.collect();
+    assert!(ref_evs.iter().any(|e| matches!(
+        e,
+        Event::Start(Tag::Link {
+            link_type: LinkType::Shortcut,
+            dest_url: Cow::Borrowed("https://example.com/first"),
+            title: Cow::Borrowed("Title"),
+            ..
+        })
+    )));
+
+    // Footnote references remain literal in inline-only mode (no footnote definitions exist).
+    let fn_evs: Vec<_> = Parser::new_inline("see [^1]", Options::ENABLE_FOOTNOTES).collect();
+    assert!(!fn_evs.iter().any(|e| matches!(e, Event::FootnoteReference(_))));
+
+    // CRLF and CR line endings preserve exact UTF-8 byte offsets; trailing newline adds no break.
+    let crlf = "caf\u{00e9}\r\nbar";
+    let crlf_evs: Vec<_> = Parser::new_inline(crlf, Options::empty()).into_offset_iter().collect();
+    assert_eq!(
+        crlf_evs,
+        [
+            (Event::Text(Cow::Borrowed("caf\u{00e9}")), 0..5),
+            (Event::SoftBreak, 5..7),
+            (Event::Text(Cow::Borrowed("bar")), 7..10),
+        ]
+    );
+    let cr_hard = "a  \rb";
+    let cr_evs: Vec<_> = Parser::new_inline(cr_hard, Options::empty()).into_offset_iter().collect();
+    assert_eq!(
+        cr_evs,
+        [
+            (Event::Text(Cow::Borrowed("a")), 0..1),
+            (Event::HardBreak, 1..4),
+            (Event::Text(Cow::Borrowed("b")), 4..5),
+        ]
+    );
+    let trailing: Vec<_> = Parser::new_inline("hi\n", Options::empty()).into_offset_iter().collect();
+    assert_eq!(trailing, [(Event::Text(Cow::Borrowed("hi")), 0..2)]);
+    assert_eq!(Parser::new_inline("hi\r\n", Options::empty()).count(), 1);
+    assert_eq!(Parser::new_inline("", Options::empty()).count(), 0);
 }

@@ -43,7 +43,7 @@ pub(super) fn emit<'a>(
         options,
         refdefs,
         footnotes,
-        ref_budget: src.len().saturating_mul(16).max(65_536),
+        ref_budget: inlines::default_ref_budget(src.len()),
     };
     let mut autocompleted_cells = 0usize;
     let mut stack = Vec::new();

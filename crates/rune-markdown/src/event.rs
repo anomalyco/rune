@@ -290,8 +290,23 @@ pub struct ReferenceDefinitions<'a> {
 }
 
 impl<'a> ReferenceDefinitions<'a> {
+    /// Creates an empty [`ReferenceDefinitions`] map.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a definition under `label` (normalized per CommonMark §4.7) if absent (first
+    /// definition wins). Returns `false` if `label` is invalid or already defined.
+    pub fn insert(&mut self, label: &str, def: LinkDef<'a>) -> bool {
+        let Some(key) = normalize_label(label) else {
+            return false;
+        };
+        self.insert_normalized(key, def)
+    }
+
     /// Inserts a definition under `normalized_label` if absent (first definition wins).
-    pub(crate) fn insert(&mut self, normalized_label: String, def: LinkDef<'a>) -> bool {
+    pub(crate) fn insert_normalized(&mut self, normalized_label: String, def: LinkDef<'a>) -> bool {
         match self.map.entry(normalized_label) {
             Entry::Vacant(slot) => {
                 slot.insert(def);
