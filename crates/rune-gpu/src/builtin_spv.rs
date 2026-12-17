@@ -18,10 +18,32 @@
 //! Lookups accept either raw WGSL (LF or CRLF normalized identically) or pre-hashed
 //! `"b3:<64-hex>"` sentinels emitted by `crates/rune-render/build.rs` on WGSL-compiler-free
 //! native builds, returning zero-copy `&'static [u32]` SPIR-V word slices.
+//!
+//! Outside Linux, Android, `test`, and the `test-shader-archives` feature, the registry statics
+//! and lookup logic compile out into zero-static `#[inline(always)]` no-op stubs so non-Vulkan
+//! builds never pull in `.spv` bytes or registry state.
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 use std::sync::OnceLock;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 use rune_core::sync::RwLock;
 
 pub use crate::shader_hash::{
@@ -57,6 +79,12 @@ impl AlignedSpv<[u8]> {
     ///
     /// Returns an empty slice when the byte length is not a multiple of 4 or on big-endian
     /// targets so non-Vulkan big-endian builds stay clean.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        test,
+        feature = "test-shader-archives",
+    ))]
     #[inline]
     pub fn as_words(&self) -> &[u32] {
         #[cfg(target_endian = "little")]
@@ -72,7 +100,25 @@ impl AlignedSpv<[u8]> {
         }
     }
 
+    /// Zero-copy view of the 4-byte-aligned SPIR-V archive as little-endian `u32` words.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        test,
+        feature = "test-shader-archives",
+    )))]
+    #[inline(always)]
+    pub fn as_words(&self) -> &[u32] {
+        &[]
+    }
+
     /// Slices and validates the SPIR-V module referenced by `entry`.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        test,
+        feature = "test-shader-archives",
+    ))]
     #[inline]
     pub fn slice_entry(&self, entry: BuiltinSpvEntry) -> Option<&[u32]> {
         if cfg!(target_endian = "big") || self.0.len() % 4 != 0 {
@@ -87,6 +133,18 @@ impl AlignedSpv<[u8]> {
             return None;
         }
         Some(module)
+    }
+
+    /// Slices and validates the SPIR-V module referenced by `entry`.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        test,
+        feature = "test-shader-archives",
+    )))]
+    #[inline(always)]
+    pub fn slice_entry(&self, _entry: BuiltinSpvEntry) -> Option<&[u32]> {
+        None
     }
 }
 
@@ -105,6 +163,12 @@ pub struct BuiltinSpvEntry {
 static FLAT_CORE_ARCHIVE: &AlignedSpv<[u8]> =
     &AlignedSpv(*include_bytes!("shaders/builtin_flat_vulkan.spv"));
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 #[derive(Clone, Copy)]
 struct RegisteredSpvLibrary {
     archive: &'static AlignedSpv<[u8]>,
@@ -112,12 +176,36 @@ struct RegisteredSpvLibrary {
 }
 
 /// Fast-path count of registered crate-local `.spv` archives so core-only lookups skip the lock.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 static EXTRA_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 static EXTRA_LIBRARIES: RwLock<Vec<RegisteredSpvLibrary>> = RwLock::new(Vec::new());
 
 /// Lookups that found no precompiled SPIR-V entry.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 static MISSES: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !rune_core::env::flag("RUNE_DISABLE_SPV"))
@@ -129,6 +217,12 @@ fn enabled() -> bool {
 /// `rune-media`) and by [`register_effects_spv_library`] so binaries that never construct those
 /// subsystems dead-strip their `.spv` bytes completely under Thin LTO. Idempotent when called
 /// repeatedly with the same static slices.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 pub fn register_builtin_spv_library(
     archive: &'static AlignedSpv<[u8]>,
     entries: &'static [BuiltinSpvEntry],
@@ -153,6 +247,12 @@ pub fn register_builtin_spv_library(
 /// Flat-only binaries that never reference this call allow ThinLTO/FatLTO to dead-strip
 /// `uber_vulkan.spv` and `UBER_ENTRIES` completely. Idempotent; no-op on non-Vulkan targets
 /// or when the `uber-shaders` feature is disabled outside tests.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 #[inline]
 pub fn register_uber_spv_library() {
     #[cfg(all(
@@ -175,6 +275,12 @@ pub fn register_uber_spv_library() {
 /// Flat-frame binaries that never touch offscreen layers, backdrop blur, or mipmaps never call
 /// this, letting Thin LTO dead-strip `effects_vulkan.spv` and `EFFECTS_ENTRIES`. Idempotent;
 /// no-op on non-Vulkan targets or when the `effects-shaders` feature is disabled outside tests.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 #[inline]
 pub fn register_effects_spv_library() {
     #[cfg(all(
@@ -191,6 +297,12 @@ pub fn register_effects_spv_library() {
     }
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 fn find_in_table(
     archive: &'static AlignedSpv<[u8]>,
     entries: &'static [BuiltinSpvEntry],
@@ -201,6 +313,12 @@ fn find_in_table(
 }
 
 /// Looks up a precompiled SPIR-V 1.3 module by its exact table `key`.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 pub fn lookup_builtin_spv_key(key: &str) -> Option<&'static [u32]> {
     if !enabled() {
         return None;
@@ -224,6 +342,12 @@ pub fn lookup_builtin_spv_key(key: &str) -> Option<&'static [u32]> {
 }
 
 /// Looks up a precompiled SPIR-V 1.3 module by precomputed WGSL BLAKE3 `hash`.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 #[inline]
 pub fn lookup_builtin_spv_by_hash(hash: &rune_core::blake3::Hash) -> Option<&'static [u32]> {
     let hex = hash.to_hex();
@@ -232,6 +356,12 @@ pub fn lookup_builtin_spv_by_hash(hash: &rune_core::blake3::Hash) -> Option<&'st
 
 /// Looks up a precompiled SPIR-V 1.3 module by precomputed WGSL BLAKE3 `hash` and optional
 /// pipeline override `constants` (such as `layer_blur.wgsl`'s `MODE`/`ADDITIVE`).
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 pub fn lookup_builtin_spv_by_hash_with_constants(
     hash: &rune_core::blake3::Hash,
     constants: &[(&str, f64)],
@@ -245,6 +375,12 @@ pub fn lookup_builtin_spv_by_hash_with_constants(
 
 /// Looks up a precompiled SPIR-V 1.3 module for `wgsl` (raw WGSL source or `"b3:<64-hex>"`
 /// sentinel).
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 #[inline]
 pub fn lookup_builtin_spv(wgsl: &str) -> Option<&'static [u32]> {
     let hash = source_hash(wgsl);
@@ -253,6 +389,12 @@ pub fn lookup_builtin_spv(wgsl: &str) -> Option<&'static [u32]> {
 
 /// Looks up a precompiled SPIR-V 1.3 module for `wgsl` (raw WGSL source or `"b3:<64-hex>"`
 /// sentinel) specialized with `constants`.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 #[inline]
 pub fn lookup_builtin_spv_with_constants(
     wgsl: &str,
@@ -263,11 +405,46 @@ pub fn lookup_builtin_spv_with_constants(
 }
 
 /// Total number of failed precompiled SPIR-V lookups in this process.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+))]
 #[doc(hidden)]
 #[inline]
 pub fn spv_misses() -> usize {
     MISSES.load(Ordering::Relaxed)
 }
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+)))]
+#[rustfmt::skip]
+mod stub {
+    use rune_core::blake3::Hash;
+    use super::{AlignedSpv, BuiltinSpvEntry};
+
+    #[inline(always)] pub fn register_builtin_spv_library(_: &'static AlignedSpv<[u8]>, _: &'static [BuiltinSpvEntry]) {}
+    #[inline(always)] pub fn register_uber_spv_library() {}
+    #[inline(always)] pub fn register_effects_spv_library() {}
+    #[inline(always)] pub fn lookup_builtin_spv_key(_: &str) -> Option<&'static [u32]> { None }
+    #[inline(always)] pub fn lookup_builtin_spv_by_hash(_: &Hash) -> Option<&'static [u32]> { None }
+    #[inline(always)] pub fn lookup_builtin_spv_by_hash_with_constants(_: &Hash, _: &[(&str, f64)]) -> Option<&'static [u32]> { None }
+    #[inline(always)] pub fn lookup_builtin_spv(_: &str) -> Option<&'static [u32]> { None }
+    #[inline(always)] pub fn lookup_builtin_spv_with_constants(_: &str, _: &[(&str, f64)]) -> Option<&'static [u32]> { None }
+    #[doc(hidden)] #[inline(always)] pub fn spv_misses() -> usize { 0 }
+}
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    test,
+    feature = "test-shader-archives",
+)))]
+pub use stub::*;
 
 #[cfg(test)]
 pub(crate) fn flat_archive() -> &'static AlignedSpv<[u8]> {

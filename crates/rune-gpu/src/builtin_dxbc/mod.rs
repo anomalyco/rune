@@ -19,14 +19,23 @@
 //! Lookups accept either raw WGSL (LF or CRLF normalized identically) or pre-hashed
 //! `"b3:<64-hex>"` sentinels emitted by `crates/rune-render/build.rs`, returning zero-copy
 //! `&'static [u8]` DXBC container slices without loading `d3dcompiler_47.dll`.
+//!
+//! Outside Windows, `test`, and the `test-shader-archives` feature, the registry statics and
+//! lookup logic compile out into zero-static `#[inline(always)]` no-op stubs so non-Windows
+//! builds never pull in `.dxbc` bytes or registry state.
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 use std::sync::OnceLock;
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 use rune_core::sync::RwLock;
 
+pub use crate::shader_hash::archive_blake3_hex;
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 use crate::shader_hash::{source_hash, variant_key};
 
 /// FourCC magic header shared by FXC DXBC containers (`"DXBC"`).
@@ -50,6 +59,7 @@ pub struct BuiltinDxbcEntry {
 
 impl BuiltinDxbcEntry {
     /// Slices and validates the DXBC blob referenced by this entry inside `archive`.
+    #[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
     #[inline]
     pub fn slice_from(self, archive: &[u8]) -> Option<&[u8]> {
         let start = self.byte_offset as usize;
@@ -61,27 +71,41 @@ impl BuiltinDxbcEntry {
         }
         Some(blob)
     }
+
+    /// Slices and validates the DXBC blob referenced by this entry inside `archive`.
+    #[cfg(not(any(target_os = "windows", test, feature = "test-shader-archives")))]
+    #[inline(always)]
+    pub fn slice_from(self, _archive: &[u8]) -> Option<&[u8]> {
+        let _ = self;
+        None
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
 static FLAT_CORE_ARCHIVE: &[u8] = include_bytes!("../shaders/builtin_flat_dx12.dxbc");
 
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 #[derive(Clone, Copy)]
 struct RegisteredDxbcLibrary {
     archive: &'static [u8],
     entries: &'static [BuiltinDxbcEntry],
 }
 
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 static EXTRA_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 static EXTRA_LIBRARIES: RwLock<Vec<RegisteredDxbcLibrary>> = RwLock::new(Vec::new());
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 static MISSES: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !rune_core::env::flag("RUNE_DISABLE_DXBC"))
 }
 
 /// Canonical lookup key for `(hash, constants, entry_point)`.
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 pub fn stage_key(
     hash: &rune_core::blake3::Hash,
     constants: &[(&str, f64)],
@@ -99,6 +123,7 @@ pub fn stage_key(
 /// `rune-media`) and by [`register_effects_dxbc_library`] so binaries that never construct those
 /// subsystems dead-strip their `.dxbc` bytes completely under Thin LTO. Idempotent when called
 /// repeatedly with the same static slices.
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 pub fn register_builtin_dxbc_library(
     archive: &'static [u8],
     entries: &'static [BuiltinDxbcEntry],
@@ -122,12 +147,10 @@ pub fn register_builtin_dxbc_library(
 /// Flat-only binaries that never reference this call allow ThinLTO/FatLTO to dead-strip
 /// `uber_dx12.dxbc` and `UBER_ENTRIES` completely. Idempotent; no-op on non-Windows targets
 /// or when the `uber-shaders` feature is disabled outside tests.
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 #[inline]
 pub fn register_uber_dxbc_library() {
-    #[cfg(all(
-        any(target_os = "windows", test),
-        any(feature = "uber-shaders", test),
-    ))]
+    #[cfg(all(any(target_os = "windows", test), any(feature = "uber-shaders", test)))]
     {
         static UBER_ARCHIVE: &[u8] = include_bytes!("../shaders/uber_dx12.dxbc");
         static REGISTERED: OnceLock<()> = OnceLock::new();
@@ -143,6 +166,7 @@ pub fn register_uber_dxbc_library() {
 /// Flat-frame binaries that never touch offscreen layers, backdrop blur, or mipmaps never call
 /// this, letting Thin LTO dead-strip `effects_dx12.dxbc` and `EFFECTS_ENTRIES`. Idempotent;
 /// no-op on non-Windows targets or when the `effects-shaders` feature is disabled outside tests.
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 #[inline]
 pub fn register_effects_dxbc_library() {
     #[cfg(all(
@@ -158,6 +182,7 @@ pub fn register_effects_dxbc_library() {
     }
 }
 
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 fn find_in_table(
     archive: &'static [u8],
     entries: &'static [BuiltinDxbcEntry],
@@ -168,6 +193,7 @@ fn find_in_table(
 }
 
 /// Looks up a precompiled DXBC SM 5.1 blob by its exact table `key`.
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 pub fn lookup_builtin_dxbc_key(key: &str) -> Option<&'static [u8]> {
     if !enabled() {
         return None;
@@ -191,6 +217,7 @@ pub fn lookup_builtin_dxbc_key(key: &str) -> Option<&'static [u8]> {
 }
 
 /// Looks up a precompiled DXBC SM 5.1 blob by precomputed WGSL BLAKE3 `hash` and `entry_point`.
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 #[inline]
 pub fn lookup_builtin_dxbc_by_hash(
     hash: &rune_core::blake3::Hash,
@@ -202,6 +229,7 @@ pub fn lookup_builtin_dxbc_by_hash(
 
 /// Looks up a precompiled DXBC SM 5.1 blob by precomputed WGSL BLAKE3 `hash`, `entry_point`, and
 /// optional pipeline override `constants`.
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 #[inline]
 pub fn lookup_builtin_dxbc_by_hash_with_constants(
     hash: &rune_core::blake3::Hash,
@@ -214,6 +242,7 @@ pub fn lookup_builtin_dxbc_by_hash_with_constants(
 
 /// Looks up a precompiled DXBC SM 5.1 blob for `wgsl` (raw WGSL source or `"b3:<64-hex>"`
 /// sentinel) and `entry_point`.
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 #[inline]
 pub fn lookup_builtin_dxbc(wgsl: &str, entry_point: &str) -> Option<&'static [u8]> {
     let hash = source_hash(wgsl);
@@ -222,6 +251,7 @@ pub fn lookup_builtin_dxbc(wgsl: &str, entry_point: &str) -> Option<&'static [u8
 
 /// Looks up a precompiled DXBC SM 5.1 blob for `wgsl` (raw WGSL source or `"b3:<64-hex>"`
 /// sentinel), `entry_point`, and override `constants`.
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 #[inline]
 pub fn lookup_builtin_dxbc_with_constants(
     wgsl: &str,
@@ -233,17 +263,32 @@ pub fn lookup_builtin_dxbc_with_constants(
 }
 
 /// Total number of failed precompiled DXBC lookups in this process.
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 #[doc(hidden)]
 #[inline]
 pub fn dxbc_misses() -> usize {
     MISSES.load(Ordering::Relaxed)
 }
 
-/// Returns the lowercase hex BLAKE3 digest of a raw `.dxbc` archive payload.
-#[must_use]
-pub fn archive_blake3_hex(bytes: &[u8]) -> String {
-    rune_core::blake3::hash(bytes).to_hex().to_string()
+#[cfg(not(any(target_os = "windows", test, feature = "test-shader-archives")))]
+#[rustfmt::skip]
+mod stub {
+    use rune_core::blake3::Hash;
+    use super::BuiltinDxbcEntry;
+
+    #[inline(always)] pub fn stage_key(_: &Hash, _: &[(&str, f64)], _: &str) -> String { String::new() }
+    #[inline(always)] pub fn register_builtin_dxbc_library(_: &'static [u8], _: &'static [BuiltinDxbcEntry]) {}
+    #[inline(always)] pub fn register_uber_dxbc_library() {}
+    #[inline(always)] pub fn register_effects_dxbc_library() {}
+    #[inline(always)] pub fn lookup_builtin_dxbc_key(_: &str) -> Option<&'static [u8]> { None }
+    #[inline(always)] pub fn lookup_builtin_dxbc_by_hash(_: &Hash, _: &str) -> Option<&'static [u8]> { None }
+    #[inline(always)] pub fn lookup_builtin_dxbc_by_hash_with_constants(_: &Hash, _: &str, _: &[(&str, f64)]) -> Option<&'static [u8]> { None }
+    #[inline(always)] pub fn lookup_builtin_dxbc(_: &str, _: &str) -> Option<&'static [u8]> { None }
+    #[inline(always)] pub fn lookup_builtin_dxbc_with_constants(_: &str, _: &str, _: &[(&str, f64)]) -> Option<&'static [u8]> { None }
+    #[doc(hidden)] #[inline(always)] pub fn dxbc_misses() -> usize { 0 }
 }
+#[cfg(not(any(target_os = "windows", test, feature = "test-shader-archives")))]
+pub use stub::*;
 
 #[cfg(test)]
 pub(crate) fn flat_archive() -> &'static [u8] {

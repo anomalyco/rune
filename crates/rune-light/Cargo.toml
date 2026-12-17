@@ -19,6 +19,7 @@ bytemuck = { workspace = true }
 [dev-dependencies]
 rune = { workspace = true, default-features = true }
 rune-fx = { workspace = true }
+rune-gpu = { workspace = true, features = ["test-shader-archives"] }
 rune-core = { workspace = true }
 rune-wgsl = { workspace = true }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
