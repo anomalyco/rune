@@ -748,17 +748,23 @@ fn mask_bounds_pattern_bbox_and_decoded_image_budget_guards() {
     let xml = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs>
         <mask id="obb"><rect width="8" height="8" fill="white"/></mask>
         <mask id="bad" maskUnits="userSpaceOnUse" x="1e20em" y="0" width="4" height="4"/>
+        <mask id="ow" width="1e40" height="8"/><mask id="oh" width="8" height="1e40"/>
+        <mask id="ox" x="1e40" width="8" height="8"/>
     </defs></svg>"#;
     let doc = XmlDoc::parse(xml, &mut budget).unwrap();
     let sheet = Stylesheet::from_doc(&doc, &mut budget).unwrap();
     let defs = DefsTable::build(&doc);
     let owned = OwnedDoc { doc, sheet, defs };
     let mut guard = ResourceGuard::new();
-    for (id, fs) in [("obb", 12.0), ("bad", 1e30)] {
-        let prep = prepare_mask_level(0, &owned, id, Transform::IDENTITY, None, [8.0, 8.0], fs, &mut budget, &mut guard).unwrap().unwrap();
+    let bbox = Some([0.0, 0.0, 8.0, 8.0]);
+    for (id, ob, fs) in [("obb", None, 12.0), ("bad", None, 1e30), ("ow", bbox, 12.0), ("oh", bbox, 12.0), ("ox", bbox, 12.0)] {
+        let prep = prepare_mask_level(0, &owned, id, Transform::IDENTITY, ob, [8.0, 8.0], fs, &mut budget, &mut guard).unwrap().unwrap();
         assert_eq!(prep.rect_user, Some([0.0; 4]), "mask={id}");
         guard.exit();
     }
+    let p_def = prepare_mask_level(0, &owned, "obb", Transform::IDENTITY, bbox, [8.0, 8.0], 12.0, &mut budget, &mut guard).unwrap().unwrap();
+    assert!(p_def.rect_user.is_some_and(|r| r[2] > 9.0 && r[3] > 9.0));
+    guard.exit();
 
     // 3. `record_bbox` skips non-finite inverse-transformed `bbox_local`; `<pattern>` skips non-finite origin.
     let mut pending = PendingLayer {
@@ -838,6 +844,8 @@ fn viewport_diag_gradient_f64_transform_and_shape_guards() {
         assert_eq!(parse_transform(raw), Transform::IDENTITY, "raw={raw}");
     }
     assert_eq!(parse_transform("translate(2, 3)"), Transform::translation(2.0, 3.0));
+    let nested_tf = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><g transform="scale(1e25)"><g transform="scale(1e25)"><rect width="1" height="1" fill="#f00"/></g></g></svg>"##;
+    assert!(compile_svg(nested_tf, &SvgOptions::default()).unwrap().cmds.is_empty());
     assert!(build_rect(Some("3e38"), Some("0"), Some("3e38"), Some("4"), None, None, [10.0, 10.0], 12.0).is_none());
     assert!(build_rect(Some("1e20em"), Some("0"), Some("4"), Some("4"), None, None, [10.0, 10.0], 1e30).is_none());
     assert!(build_rect(Some("0"), Some("0"), Some("10"), Some("10"), Some("1e20em"), None, [10.0, 10.0], 1e30).is_none());
@@ -874,11 +882,19 @@ fn canvas_export_guards_and_pixmap_linear_slice_safety() {
     assert!(export(r##"<defs><clipPath id="i"><rect width="4" height="4"/></clipPath><clipPath id="c"><rect width="8" height="8" clip-path="url(#i)"/><rect x="8" width="8" height="8"/></clipPath></defs><rect width="16" height="16" fill="#f00" clip-path="url(#c)"/>"##, black).is_none());
     assert_eq!(export(r##"<defs><clipPath id="e"/></defs><rect width="8" height="8" fill="#f00" clip-path="url(#e)"/><rect x="8" width="8" height="8" fill="#0f0"/>"##, black).unwrap().ops.len(), 1);
 
-    // 3. Silhouette masks resolve `currentColor` against `plan.current_color` for luminance vs alpha.
+    // 3. Silhouette masks resolve `currentColor`, suppress invalid bounds, and clip overflowing masks.
     let lum_mask = r##"<defs><mask id="m"><rect width="16" height="16" fill="currentColor"/></mask></defs><rect width="16" height="16" fill="#f00" mask="url(#m)"/>"##;
-    assert!(export(lum_mask, black).is_none() && export(lum_mask, [255, 255, 255, 0]).is_none() && export(lum_mask, [255, 255, 255, 255]).is_some());
+    assert!(export(lum_mask, black).is_none() && export(lum_mask, [255, 255, 255, 0]).is_none());
+    assert_eq!(export(lum_mask, [255, 255, 255, 255]).unwrap().ops[0].clips.len(), 1);
     let alpha_mask = r##"<defs><mask id="m" mask-type="alpha"><rect width="16" height="16" fill="currentColor"/></mask></defs><rect width="16" height="16" fill="#f00" mask="url(#m)"/>"##;
     assert!(export(alpha_mask, black).is_some() && export(alpha_mask, [0, 0, 0, 0]).is_none());
+    let neg_mask = r##"<defs><mask id="m" maskUnits="userSpaceOnUse" width="-4" height="8"><rect width="16" height="16" fill="white"/></mask></defs><rect width="16" height="16" fill="#f00" mask="url(#m)"/><rect x="8" width="8" height="8" fill="#0f0"/>"##;
+    assert_eq!(export(neg_mask, black).unwrap().ops.len(), 1);
+    let tight_mask = export(r##"<defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><rect width="16" height="16" fill="white"/></mask></defs><rect width="16" height="16" fill="#f00" mask="url(#m)"/>"##, black).unwrap();
+    assert_eq!(tight_mask.ops[0].clips.len(), 2);
+    assert_eq!(tight_mask.ops[0].clips[0].path, "M0 0L8 0L8 8L0 8Z");
+    assert!(export(r##"<g transform="scale(1e25)"><g transform="scale(1e25)"><rect width="1" height="1" fill="#f00"/></g></g>"##, black).is_none());
+    assert!(compile_icon_plan(r##"<g transform="scale(1e38)"><rect width="1" height="1" fill="#f00"/></g>"##, [0.0, 0.0, 16.0, 16.0], 160, black, 1.0).unwrap().to_canvas_ops().is_none());
 
     // 4. `Pixmap::to_linear_premul_into` safely converts only the overlapping whole-pixel prefix.
     let pm = Pixmap::from_premul_vec(2, 1, vec![10, 20, 30, 255, 40, 80, 120, 128]).unwrap();

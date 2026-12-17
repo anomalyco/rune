@@ -11,7 +11,7 @@ use crate::geom::{Cap, Join, Transform};
 use crate::aaa::Rule;
 use crate::blit::pixmap::BlendMode;
 use crate::compile::defs::{GradientDef, GradientStop, Units, bbox_to_user_tf};
-use crate::compile::shapes::{concat_tf, map_pt, viewport_diag};
+use crate::compile::shapes::{concat_tf, invert_tf, map_pt, transform_rect_aabb, viewport_diag};
 use crate::compile::{ClipPlan, DrawCmd, IconPlan, MaskPlan, Paint};
 use crate::path_stroke::{PathBuf, Segment};
 
@@ -107,6 +107,11 @@ pub(crate) const MAX_EXPORT_GRADIENT_STOPS: usize = 65_536;
 
 struct StopBudgetExceeded;
 
+#[inline]
+fn tf_is_finite(t: Transform) -> bool {
+    [t.xx, t.xy, t.yx, t.yy, t.x, t.y].iter().all(|v| v.is_finite())
+}
+
 struct LayerState {
     opacity: f64,
     clips_len: usize,
@@ -128,6 +133,9 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
             stroke_scale: plan.stroke_scale,
         })
         .ok()?;
+    if !tf_is_finite(root_tf) {
+        return None;
+    }
     let vp = plan.compiled.viewport_size;
     let mut ops = Vec::new();
     let mut clips: Vec<CanvasClipOp> = Vec::new();
@@ -163,6 +171,9 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
                 if !suppressed {
                     if let Some((r, tf)) = rect_clip {
                         let dev_tf = concat_tf(root_tf, *tf);
+                        if !tf_is_finite(dev_tf) {
+                            return None;
+                        }
                         let path = rect_path_d(*r, dev_tf)?;
                         clips.push(CanvasClipOp {
                             path,
@@ -176,7 +187,7 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
                     }
                     if !suppressed
                         && let Some(m) = mask
-                        && !push_silhouette_mask(m, root_tf, plan.current_color, &mut clips)
+                        && !push_silhouette_mask(m, root_tf, plan.current_color, &mut clips)?
                     {
                         suppressed = true;
                     }
@@ -202,6 +213,9 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
                     continue;
                 }
                 let dev_tf = concat_tf(root_tf, *ctm);
+                if !tf_is_finite(dev_tf) {
+                    return None;
+                }
                 let Some(path_d) = format_path_d(path, None) else {
                     continue;
                 };
@@ -321,6 +335,9 @@ fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipO
         }
         Units::UserSpaceOnUse => concat_tf(concat_tf(root_tf, plan.owner_ctm), plan.clip_tf),
     };
+    if !tf_is_finite(clip_base) {
+        return None;
+    }
     let rule = plan.shapes[0].rule;
     if plan.shapes.len() > 1
         && plan
@@ -333,6 +350,9 @@ fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipO
     let mut combined = String::new();
     for shape in &plan.shapes {
         let tf = concat_tf(clip_base, shape.ctm);
+        if !tf_is_finite(tf) {
+            return None;
+        }
         if let Some(seg) = format_path_d(&shape.path, Some(tf)) {
             if !combined.is_empty() && !seg.is_empty() {
                 combined.push(' ');
@@ -361,12 +381,32 @@ fn push_silhouette_mask(
     root_tf: Transform,
     current_color: [u8; 4],
     out: &mut Vec<CanvasClipOp>,
-) -> bool {
+) -> Option<bool> {
     if let Some(parent) = &plan.parent_mask
-        && !push_silhouette_mask(parent, root_tf, current_color, out)
+        && !push_silhouette_mask(parent, root_tf, current_color, out)?
     {
-        return false;
+        return Some(false);
     }
+    let rect_bounds = match plan.rect_user {
+        Some([rx, ry, rw, rh]) => {
+            let (x1, y1) = (rx + rw, ry + rh);
+            if !(rx.is_finite()
+                && ry.is_finite()
+                && rw.is_finite()
+                && rh.is_finite()
+                && x1.is_finite()
+                && y1.is_finite()
+                && rw > 0.0
+                && rh > 0.0)
+            {
+                return Some(false);
+            }
+            Some([rx, ry, x1, y1])
+        }
+        None => None,
+    };
+    let inv_owner = rect_bounds.and_then(|_| invert_tf(plan.owner_ctm));
+    let mut needs_rect_clip = rect_bounds.is_some() && inv_owner.is_none();
     let mut combined = String::new();
     let mut rule = Rule::NonZero;
     for cmd in &plan.cmds {
@@ -400,10 +440,29 @@ fn push_silhouette_mask(
             if !bright {
                 continue;
             }
+            if !needs_rect_clip
+                && let (Some(rb), Some(inv)) = (rect_bounds, inv_owner)
+            {
+                let local_tf = concat_tf(inv, *ctm);
+                let pb = path.bounds();
+                let bb = transform_rect_aabb(local_tf, [pb.left(), pb.top(), pb.right(), pb.bottom()]);
+                if !tf_is_finite(local_tf)
+                    || !bb.iter().all(|v| v.is_finite())
+                    || bb[0] < rb[0]
+                    || bb[1] < rb[1]
+                    || bb[2] > rb[2]
+                    || bb[3] > rb[3]
+                {
+                    needs_rect_clip = true;
+                }
+            }
             if combined.is_empty() {
                 rule = fill.rule;
             }
             let tf = concat_tf(root_tf, *ctm);
+            if !tf_is_finite(tf) {
+                return None;
+            }
             if let Some(seg) = format_path_d(path, Some(tf)) {
                 if !combined.is_empty() && !seg.is_empty() {
                     combined.push(' ');
@@ -413,13 +472,23 @@ fn push_silhouette_mask(
         }
     }
     if combined.is_empty() {
-        return false;
+        return Some(false);
+    }
+    if needs_rect_clip && let Some(rb) = rect_bounds {
+        let rect_tf = concat_tf(root_tf, plan.owner_ctm);
+        if !tf_is_finite(rect_tf) {
+            return None;
+        }
+        out.push(CanvasClipOp {
+            path: rect_path_d(rb, rect_tf)?,
+            rule: Rule::NonZero,
+        });
     }
     out.push(CanvasClipOp {
         path: combined,
         rule,
     });
-    true
+    Some(true)
 }
 
 fn resolve_canvas_paint(
