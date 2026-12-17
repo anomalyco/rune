@@ -492,7 +492,7 @@ impl Panel {
             if (is_down || kind == NSEventType::LeftMouseUp)
                 && ev.window().as_deref().is_some_and(|w| std::ptr::eq(w, panel_win))
             {
-                if is_down && crate::popup_menu::will_suppress_left_mouse_down(ev) {
+                if is_down && crate::overlay::runtime_hooks::shell_presenters::popup_menu_will_suppress_left_mouse_down(ev) {
                     return;
                 }
                 let point = ev.location_in_window();

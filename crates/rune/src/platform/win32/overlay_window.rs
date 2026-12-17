@@ -302,7 +302,7 @@ impl OverlayWindow {
         if !self.input.fading.replace(true) { self.observe_current(); }
         if self.layered_cpu { return; }
         #[cfg(feature = "windows-system-material")]
-        if crate::system_material::windows::overlay_no_layered() { return; }
+        if crate::window::shell_hooks::system_material_windows_overlay_no_layered() { return; }
         // SAFETY: a Win32 call on a live layered window owned by this thread.
         unsafe { SetLayeredWindowAttributes(self.input.hwnd, 0, alpha, LWA_ALPHA); }
     }
@@ -348,7 +348,7 @@ fn overlay_styles(hwnd: HWND, mode: OverlayInput, keys: crate::KeyPolicy) -> Res
     let through = if mode == OverlayInput::All { 0 } else { WS_EX_TRANSPARENT };
     let no_activate = if crate::overlay::keys::can_take_keys(keys) { 0 } else { WS_EX_NOACTIVATE };
     #[cfg(feature = "windows-system-material")]
-    let skip_layered = crate::system_material::windows::overlay_no_layered();
+    let skip_layered = crate::window::shell_hooks::system_material_windows_overlay_no_layered();
     #[cfg(not(feature = "windows-system-material"))]
     let skip_layered = false;
     // SAFETY: style changes on a live window owned by this thread.

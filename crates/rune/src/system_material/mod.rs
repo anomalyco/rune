@@ -109,8 +109,8 @@ pub(crate) fn assign(views: &[(SystemMaterial, Option<NodeId>)], draws: &[(Syste
 /// Core Animation `zPosition` for the drawn UI layer (`CAMetalLayer` on Metal or
 /// `CoreAnimationSink`'s `CALayer` on CPU) so it always composites above `RuneMaterialHost`
 /// (`0.0`) and below `DotCycleLayers` (`1.5`) and `RuneNativeViewHost` (`2.0`).
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-pub(crate) const CONTENT_LAYER_Z_POSITION: f64 = 1.0;
+#[allow(unused_imports)]
+pub(crate) use crate::app::shell_hooks::CONTENT_LAYER_Z_POSITION;
 
 /// Outcome of reconciling macOS native `El::system_material` views on a CPU-rendered (`CALayer`)
 /// window (`CpuFirst::Only` or no-Metal fallback).
@@ -475,30 +475,9 @@ impl DeferredTxFlush {
 /// How the shell hosts materials, from `RUNE_SYSTEM_MATERIAL`: unset for native views synced
 /// with the drawable; `legacy` forces the pre-26 `NSVisualEffectView` path; `unsynced` moves
 /// native views outside the drawable's transaction (to compare); `off` draws the fallback.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Mode {
-    #[default]
-    Synced,
-    Legacy,
-    Unsynced,
-    Off,
-}
+pub(crate) use crate::app::shell_hooks::MaterialMode as Mode;
 
 impl Mode {
-    pub(crate) fn parse(value: Option<&str>) -> Mode {
-        match value.map(str::trim) {
-            Some("legacy") => Mode::Legacy,
-            Some("unsynced") => Mode::Unsynced,
-            Some("off" | "0") => Mode::Off,
-            _ => Mode::Synced,
-        }
-    }
-
-    #[cfg_attr(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"), all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    pub(crate) fn from_env() -> Mode {
-        Mode::parse(rune_core::env::var("RUNE_SYSTEM_MATERIAL").as_deref())
-    }
-
     /// Resolves which native material backs `material` given whether `NSGlassEffectView` and
     /// opt-in `SystemMaterial::Backdrop` (`macos-backdrop`) are available: `Glass` falls back
     /// to `Popover` before macOS 26 and in legacy mode; `Backdrop` falls back to `Popover` when

@@ -716,8 +716,21 @@ pub(crate) struct WindowShellHooks {
     pub(crate) native_view_present_draws: fn(&RuntimeCore) -> (&[NativeViewDraw], f32),
 }
 
+/// Callbacks supplied by `crate::system_material::windows` (or a future `rune-shell` crate)
+/// for Win32 platform callers.
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+pub(crate) struct WindowsMaterialHooks {
+    pub(crate) advanced_effects_if_started: fn() -> Option<bool>,
+    pub(crate) notify_wm_setting_change: fn(),
+    pub(crate) overlay_no_layered: fn() -> bool,
+}
+
 static HOOKS: OnceLock<WindowShellHooks> = OnceLock::new();
 static BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+static WINDOWS_MATERIAL_HOOKS: OnceLock<WindowsMaterialHooks> = OnceLock::new();
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+static WINDOWS_MATERIAL_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 
 /// Registers the lazy window-shell bootstrap callback. The first registration wins.
 pub(crate) fn register_bootstrap(boot: fn()) {
@@ -1000,6 +1013,57 @@ pub(crate) fn taskbar_register_window_app_id(window_id: u64, app_id: &str) {
     }
     #[cfg(not(feature = "desktop-shell"))]
     let _ = (window_id, app_id);
+}
+
+/// Registers the lazy Windows system-material platform-hook bootstrap callback. The first
+/// registration wins.
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+pub(crate) fn register_windows_material_bootstrap(boot: fn()) {
+    WINDOWS_MATERIAL_BOOTSTRAP.get_or_init(|| boot);
+}
+
+/// Registers the Windows system-material platform callbacks. The first registration wins.
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+pub(crate) fn register_windows_material_hooks(hooks: WindowsMaterialHooks) {
+    WINDOWS_MATERIAL_HOOKS.get_or_init(|| hooks);
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+#[inline]
+pub(crate) fn system_material_windows_advanced_effects_if_started() -> Option<bool> {
+    (WINDOWS_MATERIAL_HOOKS.get()?.advanced_effects_if_started)()
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+#[inline]
+pub(crate) fn system_material_windows_notify_wm_setting_change() {
+    if let Some(hooks) = WINDOWS_MATERIAL_HOOKS.get() {
+        (hooks.notify_wm_setting_change)();
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+#[inline]
+pub(crate) fn system_material_windows_overlay_no_layered() -> bool {
+    if let Some(hooks) = WINDOWS_MATERIAL_HOOKS.get() {
+        return (hooks.overlay_no_layered)();
+    }
+    system_material_windows_overlay_no_layered_cold()
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+#[cold]
+#[inline(never)]
+fn system_material_windows_overlay_no_layered_cold() -> bool {
+    if WINDOWS_MATERIAL_BOOTSTRAP.get().is_none() {
+        crate::ensure_el_hooks();
+    }
+    if let Some(boot) = WINDOWS_MATERIAL_BOOTSTRAP.get() {
+        boot();
+    }
+    WINDOWS_MATERIAL_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.overlay_no_layered)())
 }
 
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

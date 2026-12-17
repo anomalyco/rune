@@ -570,6 +570,33 @@ impl crate::window::shell_hooks::MaterialsHost for Materials {
     }
 }
 
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+pub(crate) fn ensure_windows_material_hooks() {
+    crate::window::shell_hooks::register_windows_material_hooks(
+        crate::window::shell_hooks::WindowsMaterialHooks {
+            advanced_effects_if_started,
+            notify_wm_setting_change,
+            overlay_no_layered,
+        },
+    );
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+extern "C" fn register_windows_material_hooks_bootstrap_ctor() {
+    crate::window::shell_hooks::register_windows_material_bootstrap(ensure_windows_material_hooks);
+}
+
+// SAFETY: PE/COFF `.CRT$XCU` holds C-ABI static initializer pointers invoked by the Windows CRT
+// (both MSVC and GNU/MinGW) before `main`, matching `open_url/instance.rs` and
+// `rune-window/src/win32/event_loop.rs`. `register_windows_material_bootstrap` only stores a
+// static `fn` pointer into a `OnceLock` slot.
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+#[allow(unsafe_code)]
+#[used]
+#[unsafe(link_section = ".CRT$XCU")]
+static REGISTER_WINDOWS_MATERIAL_HOOKS_BOOTSTRAP: extern "C" fn() =
+    register_windows_material_hooks_bootstrap_ctor;
+
 #[cfg(test)]
 mod acrylic_tests;
 #[cfg(test)]

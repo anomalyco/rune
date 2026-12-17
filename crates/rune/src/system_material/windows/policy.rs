@@ -203,6 +203,7 @@ mod imp {
                 .ok();
 
             LAST_PUBLISHED.store(snapshot().bits(), Ordering::Release);
+            super::super::ensure_windows_material_hooks();
             STARTED.store(true, Ordering::Release);
         });
     }

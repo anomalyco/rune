@@ -250,10 +250,10 @@ impl SurfaceBlur {
                 needs_commit: false,
             };
         };
-        let env_mode = crate::system_material::Mode::from_env();
+        let env_mode = crate::app::shell_hooks::MaterialMode::from_env();
         let material_region = if (presenting_frame || self.tracker.accepts_backdrop_materials())
             && requested == crate::WindowBackdrop::None
-            && env_mode != crate::system_material::Mode::Off
+            && env_mode != crate::app::shell_hooks::MaterialMode::Off
         {
             build_elements_region(materials, has_materials, window_scale, region_spec.logical_size)
         } else {

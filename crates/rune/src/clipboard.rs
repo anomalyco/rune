@@ -28,49 +28,6 @@ mod web;
 pub(crate) use rune_transfer::clipboard::Notify;
 #[cfg(target_os = "windows")]
 pub(crate) use rune_transfer::clipboard::decode_utf16_nul;
-#[cfg(target_os = "macos")]
-static TIFF_TO_PNG_HOOK: crate::runtime::hooks::HookSlot<fn(&[u8]) -> Option<ClipboardImage>> =
-    crate::runtime::hooks::HookSlot::new();
-
-/// Registers the macOS TIFF-to-PNG transcoder hook on first file-drop target or clipboard use so
-/// plain apps without drop targets or clipboard usage dead-strip ImageIO TIFF transcoding.
-#[cfg(target_os = "macos")]
-#[inline]
-pub(crate) fn register_tiff_to_png() {
-    if TIFF_TO_PNG_HOOK.get().is_some() {
-        return;
-    }
-    register_tiff_to_png_cold();
-}
-
-#[cfg(target_os = "macos")]
-#[cold]
-#[inline(never)]
-fn register_tiff_to_png_cold() {
-    TIFF_TO_PNG_HOOK.register(rune_transfer::clipboard::tiff_to_png);
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn tiff_to_png_via_hook(tiff: &[u8]) -> Option<ClipboardImage> {
-    if TIFF_TO_PNG_HOOK.get().is_none()
-        && (crate::el::used::USED_TIFF_TO_PNG.load(Ordering::Relaxed)
-            || crate::el::used::clipboard_used())
-    {
-        register_tiff_to_png_cold();
-    }
-    if let Some(&convert) = TIFF_TO_PNG_HOOK.get() {
-        convert(tiff)
-    } else {
-        #[cfg(test)]
-        {
-            rune_transfer::clipboard::tiff_to_png(tiff)
-        }
-        #[cfg(not(test))]
-        {
-            None
-        }
-    }
-}
 pub use rune_transfer::clipboard::{
     ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, ClipboardWrite,
     CopyError, CopyImageError, MAX_FORMAT_BYTES, MAX_IMAGE_BYTES, MAX_WEB_FILES, MemoryClipboard,
@@ -157,8 +114,6 @@ struct ClipboardHooks {
     flush_core: fn(&Client, &mut crate::runtime::RuntimeCore),
     #[cfg(not(target_arch = "wasm32"))]
     receive: fn(&Client, &mut crate::runtime::RuntimeCore) -> bool,
-    #[cfg(target_os = "windows")]
-    clear_secret_now: fn(),
 }
 
 static CLIPBOARD_HOOK: crate::runtime::hooks::HookSlot<ClipboardHooks> =
@@ -194,12 +149,21 @@ pub(crate) fn register_clipboard() {
 fn register_clipboard_cold() {
     crate::ensure_el_hooks();
     #[cfg(target_os = "macos")]
-    register_tiff_to_png();
+    crate::overlay::runtime_hooks::shell_presenters::register_tiff_to_png();
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::app::shell_hooks::register_clipboard_set_keep_alive(set_keep_alive_impl);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     crate::overlay::runtime_hooks::shell_presenters::register_clipboard_host(
         crate::overlay::runtime_hooks::shell_presenters::ClipboardHostHooks {
             new_client: new_client_impl,
             shutdown: shutdown_impl,
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            ensure_host_hooks,
+            #[cfg(target_os = "windows")]
+            clear_secret_now: rune_transfer::clipboard::clear_secret_now,
         },
     );
     CLIPBOARD_HOOK.register(ClipboardHooks {
@@ -208,8 +172,6 @@ fn register_clipboard_cold() {
         flush_core: Client::flush_core_impl,
         #[cfg(not(target_arch = "wasm32"))]
         receive: Client::receive_core_impl,
-        #[cfg(target_os = "windows")]
-        clear_secret_now: rune_transfer::clipboard::clear_secret_now,
     });
 }
 
@@ -312,13 +274,18 @@ pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
     rune_transfer::clipboard::clipboard_read_primary_format(mime)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn set_keep_alive_impl(keep_alive: Option<Duration>) {
+    ensure_host_hooks();
+    rune_transfer::clipboard::set_keep_alive(keep_alive);
+}
+
 /// Sets the process-wide idle keep-alive for the shared native clipboard worker (`App::clipboard_keep_alive`).
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub fn set_keep_alive(keep_alive: Option<Duration>) {
     register_clipboard();
-    ensure_host_hooks();
-    rune_transfer::clipboard::set_keep_alive(keep_alive);
+    set_keep_alive_impl(keep_alive);
 }
 
 /// Current process-wide idle keep-alive for the shared native clipboard worker.
@@ -326,15 +293,6 @@ pub fn set_keep_alive(keep_alive: Option<Duration>) {
 #[doc(hidden)]
 pub fn keep_alive() -> Option<Duration> {
     rune_transfer::clipboard::keep_alive()
-}
-
-/// Wipes the secret Rune copied last, if the clipboard still holds it, from outside any handler
-/// (the session locking, `platform::win32::session_lock`). Nothing was copied yet: nothing to do.
-#[cfg(target_os = "windows")]
-pub(crate) fn clear_secret_now() {
-    if let Some(h) = clipboard_hooks() {
-        (h.clear_secret_now)();
-    }
 }
 
 #[cfg(all(

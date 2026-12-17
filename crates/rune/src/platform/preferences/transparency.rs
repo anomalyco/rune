@@ -24,7 +24,7 @@ pub(crate) fn windows_enable_transparency_is_reduced(value: Option<u32>) -> bool
 #[cfg(target_os = "windows")]
 pub(super) fn read_windows() -> bool {
     #[cfg(feature = "windows-system-material")]
-    if let Some(enabled) = crate::system_material::windows::advanced_effects_if_started() {
+    if let Some(enabled) = crate::window::shell_hooks::system_material_windows_advanced_effects_if_started() {
         return !enabled;
     }
     let val = rune_core::win_reg::CURRENT_USER

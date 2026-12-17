@@ -42,30 +42,12 @@ pub use style::PopupMenuStyle;
 mod macos;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use macos as host;
-#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
-pub(crate) fn will_suppress_left_mouse_down(event: &rune_objc::app_kit::NSEvent) -> bool {
-    popup_menu_hooks().is_some_and(|h| (h.will_suppress_left_mouse_down)(event))
-}
 #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 mod win32;
 #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 use win32 as host;
 #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
-pub(crate) use win32::{Turns, enter_menu_loop, layout, turns};
-#[cfg(all(not(feature = "desktop-shell"), target_os = "windows"))]
-#[allow(dead_code)]
-mod win32 {
-    pub(crate) struct MenuLoopGuard;
-    pub(crate) struct Turns;
-    #[inline(always)]
-    pub(crate) fn enter_menu_loop() -> Option<MenuLoopGuard> { Some(MenuLoopGuard) }
-    #[inline(always)]
-    pub(crate) fn turns(_: rune_win32::Win32::Foundation::HWND) -> Turns { Turns }
-    #[inline(always)]
-    pub(crate) fn layout() -> rune_win32::Win32::UI::WindowsAndMessaging::TRACK_POPUP_MENU_FLAGS { 0 }
-}
-#[cfg(all(not(feature = "desktop-shell"), target_os = "windows"))]
-pub(crate) use win32::{Turns, enter_menu_loop, layout, turns};
+pub(crate) use win32::{Turns, layout, turns};
 
 /// Platforms without native menus: nothing opens, so every request answers `None` at once.
 #[cfg(not(all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows"))))]
@@ -95,8 +77,6 @@ struct PopupMenuHooks {
     open: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver, Option<&Arc<Window>>, bool) -> bool,
     cancel: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver),
     stop: fn(&mut Presenter),
-    #[cfg(target_os = "macos")]
-    will_suppress_left_mouse_down: fn(&rune_objc::app_kit::NSEvent) -> bool,
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -125,15 +105,13 @@ fn register_popup_menu_cold() {
         crate::overlay::runtime_hooks::shell_presenters::PopupMenuHostHooks {
             start: host::start,
             new_presenter: new_presenter_impl,
+            #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
+            will_suppress_left_mouse_down: macos::will_suppress_left_mouse_down,
         },
     );
     POPUP_MENU_HOOK.register(PopupMenuHooks {
         answer: Presenter::answer_core_impl, open: Presenter::open_core_impl,
         cancel: Presenter::cancel_core_impl, stop: Presenter::stop_impl,
-        #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
-        will_suppress_left_mouse_down: macos::will_suppress_left_mouse_down,
-        #[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
-        will_suppress_left_mouse_down: |_| false,
     });
 }
 
@@ -441,11 +419,6 @@ impl crate::overlay::runtime_hooks::shell_presenters::PopupMenuPresenter for Pre
     fn dismiss(&mut self) {
         Self::dismiss(self);
     }
-}
-
-#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
-pub(super) fn pending_turn() -> Option<Waker> {
-    crate::overlay::runtime_hooks::shell_presenters::pending_popup_turn()
 }
 
 #[cfg(test)]

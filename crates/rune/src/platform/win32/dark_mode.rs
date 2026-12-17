@@ -389,7 +389,7 @@ fn on_system_settings_change(
     }
     #[cfg(feature = "windows-system-material")]
     if matches!(message, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
-        crate::system_material::windows::notify_wm_setting_change();
+        crate::window::shell_hooks::system_material_windows_notify_wm_setting_change();
     }
     if refresh_theme {
         with_system_theme_query_and_flush(|| {

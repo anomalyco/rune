@@ -51,8 +51,6 @@ struct NativeMenuVtable {
         crate::Mods,
     ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)>,
     drop_guard: fn(&mut MenuGuard),
-    #[cfg(target_os = "macos")]
-    promote_default_menu: fn(&rune_objc::app_kit::NSApplication),
 }
 
 static NATIVE_MENU_HOOK: crate::runtime::hooks::HookSlot<NativeMenuVtable> =
@@ -95,6 +93,8 @@ fn register_native_menu_cold() {
             adopt_standard_view: standard_macos::adopt,
             #[cfg(target_os = "macos")]
             take_unhandled: |key| key.and_then(standard_macos::take_unhandled),
+            #[cfg(target_os = "macos")]
+            promote_default_menu: super::guard::promote_default_menu_impl,
         },
     );
     NATIVE_MENU_HOOK.register(NativeMenuVtable {
@@ -122,8 +122,6 @@ fn register_native_menu_cold() {
         #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         match_accelerator: MenuGuard::match_accelerator_impl,
         drop_guard: MenuGuard::drop_guard_impl,
-        #[cfg(target_os = "macos")]
-        promote_default_menu: super::guard::promote_default_menu_impl,
     });
 }
 
@@ -235,15 +233,5 @@ pub(super) fn match_accelerator(
 pub(super) fn drop_guard(guard: &mut MenuGuard) {
     if let Some(h) = NATIVE_MENU_HOOK.get() {
         (h.drop_guard)(guard);
-    }
-}
-
-/// Promotes an accessory app's menu bar to winit's default app menu when its Dock icon becomes
-/// visible. No-op when `NATIVE_MENU_HOOK` is unregistered.
-#[cfg(target_os = "macos")]
-#[inline]
-pub(crate) fn promote_default_menu(app: &rune_objc::app_kit::NSApplication) {
-    if let Some(h) = NATIVE_MENU_HOOK.get() {
-        (h.promote_default_menu)(app);
     }
 }

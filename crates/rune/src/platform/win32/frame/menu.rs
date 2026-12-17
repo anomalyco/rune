@@ -1,12 +1,160 @@
 //! Keyboard and pointer access to the native window menu.
 
+#[cfg(feature = "desktop-shell")]
+use std::cell::{Cell, RefCell};
+#[cfg(feature = "desktop-shell")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use rune_win32::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use rune_win32::Win32::Graphics::Gdi::ClientToScreen;
 use rune_win32::Win32::UI::WindowsAndMessaging::*;
 use winit::platform::windows::WindowExtWindows;
 
 use crate::platform::win32;
+#[cfg(feature = "desktop-shell")]
+use crate::runtime::Waker;
 use crate::runtime::WindowMenu;
+
+#[cfg(feature = "desktop-shell")]
+static NEXT_TIMER: AtomicUsize = AtomicUsize::new(0x5255_4e50);
+#[cfg(feature = "desktop-shell")]
+const TURN_MS: u32 = 16;
+
+#[cfg(feature = "desktop-shell")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ModalPhase {
+    #[default]
+    Idle,
+    Active,
+}
+
+#[cfg(feature = "desktop-shell")]
+thread_local! {
+    static TURN: RefCell<Option<Waker>> = const { RefCell::new(None) };
+    static IN_TURN: Cell<ModalPhase> = const { Cell::new(ModalPhase::Idle) };
+    static IN_MENU: Cell<ModalPhase> = const { Cell::new(ModalPhase::Idle) };
+}
+
+/// Guard preventing re-entrant Win32 modal menu loops (`TrackPopupMenu` / `TrackPopupMenuEx`) on
+/// the same thread.
+pub(crate) struct MenuLoopGuard;
+
+#[cfg(feature = "desktop-shell")]
+impl Drop for MenuLoopGuard {
+    fn drop(&mut self) {
+        IN_MENU.with(|phase| phase.set(ModalPhase::Idle));
+    }
+}
+
+/// Enters a Win32 modal menu loop on this thread, returning `None` if one is already active.
+#[cfg(feature = "desktop-shell")]
+pub(crate) fn enter_menu_loop() -> Option<MenuLoopGuard> {
+    IN_MENU.with(|phase| {
+        if phase.get() != ModalPhase::Idle {
+            return None;
+        }
+        phase.set(ModalPhase::Active);
+        Some(MenuLoopGuard)
+    })
+}
+
+#[cfg(not(feature = "desktop-shell"))]
+#[inline(always)]
+fn enter_menu_loop() -> Option<MenuLoopGuard> {
+    Some(MenuLoopGuard)
+}
+
+#[cfg(feature = "desktop-shell")]
+struct TurnGuard;
+
+#[cfg(feature = "desktop-shell")]
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        IN_TURN.with(|phase| phase.set(ModalPhase::Idle));
+    }
+}
+
+/// Installs this thread's modal-turn waker (forwarded by `popup_menu::win32::start`).
+#[cfg(feature = "desktop-shell")]
+pub(crate) fn set_turn_waker(turn: Waker) {
+    TURN.with(|t| *t.borrow_mut() = Some(turn));
+}
+
+#[cfg(feature = "desktop-shell")]
+#[allow(unsafe_code)]
+pub(crate) unsafe extern "system" fn turn(_: HWND, _: u32, _: usize, _: u32) {
+    let entered = IN_TURN.with(|phase| {
+        if phase.get() != ModalPhase::Idle {
+            return false;
+        }
+        phase.set(ModalPhase::Active);
+        true
+    });
+    if !entered {
+        return;
+    }
+    let _guard = TurnGuard;
+    // Clone before invoking so the `RefCell` borrow is released before user code runs.
+    let waker = TURN
+        .with(|t| t.borrow().clone())
+        .or_else(crate::overlay::runtime_hooks::shell_presenters::pending_popup_turn);
+    if let Some(waker) = waker {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+    }
+}
+
+/// Asks for the event loop's idle turn about once a frame while a modal loop over `hwnd` runs
+/// (a menu's), until it drops.
+#[cfg(feature = "desktop-shell")]
+pub(crate) struct Turns {
+    hwnd: HWND,
+    pub(crate) id: usize,
+    armed: bool,
+}
+
+#[cfg(not(feature = "desktop-shell"))]
+struct Turns;
+
+#[cfg(feature = "desktop-shell")]
+#[allow(unsafe_code)]
+pub(crate) fn turns(hwnd: HWND) -> Turns {
+    let id = NEXT_TIMER.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: a timer on this thread's live window, killed when the guard drops.
+    let armed = unsafe { IsWindow(hwnd) != 0 && SetTimer(hwnd, id, TURN_MS, Some(turn)) != 0 };
+    Turns { hwnd, id, armed }
+}
+
+#[cfg(not(feature = "desktop-shell"))]
+#[inline(always)]
+fn turns(_: HWND) -> Turns {
+    Turns
+}
+
+#[cfg(feature = "desktop-shell")]
+impl Drop for Turns {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `IsWindow` safely validates `self.hwnd` on this thread before killing the timer.
+        if self.armed && unsafe { IsWindow(self.hwnd) != 0 } {
+            // SAFETY: `self.hwnd` was just confirmed live and `self.id` is the timer `turns` armed on it.
+            unsafe { KillTimer(self.hwnd, self.id) };
+        }
+    }
+}
+
+/// How a menu lays out in the app's language ([`crate::labels::set_direction`]): from its left
+/// edge, or right to left from its right edge, mirrored, as a right-to-left Windows lays out its
+/// menus.
+#[cfg(feature = "desktop-shell")]
+pub(crate) fn layout() -> TRACK_POPUP_MENU_FLAGS {
+    if crate::labels::rtl() { TPM_LAYOUTRTL | TPM_RIGHTALIGN } else { TPM_LEFTALIGN }
+}
+
+#[cfg(not(feature = "desktop-shell"))]
+#[inline(always)]
+fn layout() -> TRACK_POPUP_MENU_FLAGS {
+    0
+}
 
 /// Whether the window has a window menu (`WS_SYSMENU`) for Alt+Space to open.
 pub(crate) fn has_window_menu(window: &winit::window::Window) -> bool {
@@ -51,10 +199,10 @@ pub(super) fn client_top_right(hwnd: HWND) -> Option<(i32, i32)> {
 
 /// Shows the window menu at screen point (`x`, `y`) until it closes, and carries out the pick.
 pub(super) fn track_window_menu(hwnd: HWND, x: i32, y: i32) {
-    let Some(_modal) = crate::popup_menu::enter_menu_loop() else { return };
+    let Some(_modal) = enter_menu_loop() else { return };
     // SAFETY: `IsWindow` safely validates whether `hwnd` still refers to a live window.
     if unsafe { IsWindow(hwnd) == 0 } { return; }
-    let _turns = crate::popup_menu::turns(hwnd);
+    let _turns = turns(hwnd);
     // SAFETY: Win32 calls on a live window this thread owns and its own system menu.
     unsafe {
         let menu = GetSystemMenu(hwnd, 0);
@@ -69,7 +217,7 @@ pub(super) fn track_window_menu(hwnd: HWND, x: i32, y: i32) {
         enable(SC_MAXIMIZE, !zoomed && style & WS_MAXIMIZEBOX != 0);
         enable(SC_CLOSE, true);
         SetMenuDefaultItem(menu, SC_CLOSE, 0);
-        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | crate::popup_menu::layout(), x, y, 0, hwnd, std::ptr::null());
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | layout(), x, y, 0, hwnd, std::ptr::null());
         if picked != 0 && IsWindow(hwnd) != 0 { PostMessageW(hwnd, WM_SYSCOMMAND, picked as WPARAM, 0); }
     }
 }

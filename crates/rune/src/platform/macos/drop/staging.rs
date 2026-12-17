@@ -489,7 +489,7 @@ pub(super) fn write_staged_image_with<'a>(
 ) -> Option<PathBuf> {
     let png;
     let bytes: &[u8] = if image.kind == "public.tiff" {
-        png = crate::clipboard::tiff_to_png_via_hook(&image.bytes)?;
+        png = crate::overlay::runtime_hooks::shell_presenters::tiff_to_png_via_hook(&image.bytes)?;
         png.png()
     } else {
         &image.bytes

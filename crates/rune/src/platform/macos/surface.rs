@@ -263,7 +263,7 @@ pub(crate) fn pin_contents(
         unsafe {
             set_layer_contents_gravity(layer, anchor);
             disable_layer_actions(layer);
-            let (): () = msg_send![layer, setZPosition: crate::system_material::CONTENT_LAYER_Z_POSITION];
+            let (): () = msg_send![layer, setZPosition: crate::app::shell_hooks::CONTENT_LAYER_Z_POSITION];
             if let Some(space) = wide_color_space {
                 set_wide_color_layer(layer, space);
                 return;
