@@ -1,4 +1,4 @@
-//! Math in Markdown text (`math` feature): `$…$`, `\(…\)` and `$$…$$` in a line, and a
+//! Math in Markdown text (`math` feature): `$…$`, `\(…\)`, `$$…$$`, and `\[…\]` in a line, and a
 //! paragraph that is one display equation, with `anomalyco/opencode`'s delimiter rules
 //! (`packages/ui/src/context/marked-parser.tsx`), so `$0.60 to $12.50`, `$5.00/$6.00` and
 //! `$HOME/$USER` stay text. Inline math keeps its source as written in the text, styled
@@ -9,13 +9,13 @@
 //! found first and masked in-place (exact byte length preserved) before rune-markdown parses the
 //! document, so TeX lines like `=`, `---`, `- x`, or `> 0` cannot split an equation into Setext
 //! headings, lists, or quotes. A second pass over the masked parse finds single-line `$$…$$`
-//! paragraphs and inline math runs (less code spans, raw HTML, autolinks, and link/image
-//! destinations or reference tails, and never across a link or image's edge). Inline math is
-//! opaque to emphasis, strong, and strikethrough delimiters: when any span crosses one, `*`, `_`,
-//! and `~` bytes inside kept inline spans (excluding collapsed/shortcut reference link labels) are
-//! replaced with `a` in `parse_src` (preserving exact byte length and surrounding punctuation such
-//! as `<$x$>`) before the final walk, which hands [`Math::claim`] each event before its own
-//! handling.
+//! and `\[…\]` paragraphs and inline math runs (less code spans, raw HTML, autolinks, and
+//! link/image destinations or reference tails, and never across a link or image's edge). Inline
+//! math is opaque to emphasis, strong, and strikethrough delimiters: when any span crosses one,
+//! `*`, `_`, and `~` bytes inside kept inline spans (excluding collapsed/shortcut reference link
+//! labels) are replaced with `a` in `parse_src` (preserving exact byte length and surrounding
+//! punctuation such as `<$x$>`) before the final walk, which hands [`Math::claim`] each event
+//! before its own handling.
 
 mod display;
 
@@ -134,7 +134,20 @@ impl Math {
                 _ => false,
             };
             if inline {
-                found.run = Some(found.run.map_or_else(|| r.clone(), |run| run.start.min(r.start)..run.end.max(r.end)));
+                // Include a leading escape's backslash when a run opens with `\[` or `\\` so
+                // single-line bracket math (and escaped-backslash runs before it) at the start of a
+                // paragraph, heading, list item, or table cell scans with intact escape parity.
+                let run_start = if found.run.is_none()
+                    && matches!(ev, Event::Text(_))
+                    && r.start > 0
+                    && matches!(parse_src.as_bytes().get(r.start), Some(b'[' | b'\\'))
+                    && escaped(parse_src.as_bytes(), r.start)
+                {
+                    r.start - 1
+                } else {
+                    r.start
+                };
+                found.run = Some(found.run.map_or_else(|| run_start..r.end, |run| run.start.min(run_start)..run.end.max(r.end)));
                 if let Some(events) = &mut found.para {
                     events.push((matches!(ev, Event::SoftBreak | Event::HardBreak), r));
                 }
@@ -352,8 +365,8 @@ fn push_block(b: &mut Builder, src: &str, lines: &[Range<usize>]) {
 
 /// The TeX source lines of a paragraph that is one display equation: `$$` (or `$`, `\[`) alone
 /// on its first line and its closer alone on its last, as OpenCode's block rule reads it, or
-/// one line that is a whole `$$…$$`. Each line runs from its first event to the break after
-/// it, so a quote's `>` and a list's indent stay out.
+/// one line that is a whole `$$…$$` or `\[…\]`. Each line runs from its first event to the break
+/// after it, so a quote's `>` and a list's indent stay out.
 fn block_lines(src: &str, events: &[(bool, Range<usize>)]) -> Option<Vec<Range<usize>>> {
     let mut lines: Vec<Range<usize>> = Vec::new();
     let mut open: Option<usize> = None;
@@ -363,7 +376,7 @@ fn block_lines(src: &str, events: &[(bool, Range<usize>)]) -> Option<Vec<Range<u
             lines.push((start <= r.start).then_some(start..r.start)?);
         } else if open.is_none() {
             // An escape's text starts after its backslash.
-            open = Some(if src[..r.start].ends_with('\\') { r.start - 1 } else { r.start });
+            open = Some(if escaped(src.as_bytes(), r.start) { r.start - 1 } else { r.start });
         }
     }
     let (start, end) = (open?, events.last()?.1.end);
@@ -375,7 +388,10 @@ fn block_lines(src: &str, events: &[(bool, Range<usize>)]) -> Option<Vec<Range<u
     };
     if let [line] = &lines[..] {
         let t = trimmed(line);
-        return display_at(src.as_bytes(), t.start, t.end)
+        let bytes = src.as_bytes();
+        let matched = display_at(bytes, t.start, t.end)
+            .or_else(|| bracket_at(bytes, t.start, t.end).ok().flatten());
+        return matched
             .filter(|&e| e == t.end)
             .map(|_| std::iter::once(t.start + 2..t.end - 2).collect());
     }
@@ -398,15 +414,15 @@ fn block_lines(src: &str, events: &[(bool, Range<usize>)]) -> Option<Vec<Range<u
 ///
 /// One pass: `opaque` is in source order and its ranges never overlap (each is one event: a
 /// code span, an inline HTML tag, an autolink), so `next`, the first range that ends after `i`,
-/// only moves forward. A `\(` whose line holds no `\)` is looked for once per line, not once per
-/// `\(` (see [`paren_at`]).
+/// only moves forward. A `\(` or `\[` whose line holds no matching closer is looked for once per
+/// line, not once per opener (see [`paren_at`] and [`bracket_at`]).
 fn scan(src: &str, run: Range<usize>, opaque: &[Range<usize>], allow_suffix: bool, out: &mut Vec<Range<usize>>) {
     let s = src.as_bytes();
     let end = run.end.min(s.len());
     let mut i = run.start;
     let mut next = opaque.partition_point(|o| o.end <= i);
-    // Every `\(` at `i` with `i + 2 <= no_close` has no `\)` before its line ends.
-    let mut no_close = 0;
+    // Every `\(` / `\[` at `i` with `i + 2 <= no_close_*` has no closer before its line ends.
+    let (mut no_close_paren, mut no_close_bracket) = (0, 0);
     while i < end {
         while opaque.get(next).is_some_and(|o| o.end <= i) {
             next += 1;
@@ -421,9 +437,14 @@ fn scan(src: &str, run: Range<usize>, opaque: &[Range<usize>], allow_suffix: boo
             continue;
         }
         let found = match s[i] {
-            b'\\' if i + 1 < end && s[i + 1] == b'(' && i + 2 <= no_close => None,
+            b'\\' if i + 1 < end && s[i + 1] == b'(' && i + 2 <= no_close_paren => None,
             b'\\' if i + 1 < end && s[i + 1] == b'(' => paren_at(s, i, end).unwrap_or_else(|stop| {
-                no_close = stop;
+                no_close_paren = stop;
+                None
+            }),
+            b'\\' if i + 1 < end && s[i + 1] == b'[' && i + 2 <= no_close_bracket => None,
+            b'\\' if i + 1 < end && s[i + 1] == b'[' => bracket_at(s, i, end).unwrap_or_else(|stop| {
+                no_close_bracket = stop;
                 None
             }),
             b'\\' => {
@@ -467,6 +488,30 @@ fn paren_at(s: &[u8], i: usize, end: usize) -> Result<Option<usize>, usize> {
         match s[j] {
             b'\n' => return Err(j),
             b'\\' if j + 1 < end && s[j + 1] == b')' => return Ok(s[i + 2..j].iter().any(|c| !c.is_ascii_whitespace()).then_some(j + 2)),
+            b'\\' => j += 2,
+            _ => j += 1,
+        }
+    }
+    Err(j.min(end))
+}
+
+/// `\[…\]` at `i`, on one line and not empty: its end. `Err(stop)` when no `\]` follows before
+/// the line or `end` does, `stop` being where the search ended. A later `\[` at `k` with
+/// `k + 2 <= stop` has none either: this search passes through `k + 2` (it steps onto the `\` or
+/// over it as an escaped character, then onto the `[`), so a search from there sees the same bytes.
+fn bracket_at(s: &[u8], i: usize, end: usize) -> Result<Option<usize>, usize> {
+    let end = end.min(s.len());
+    if end.saturating_sub(i) < 2 || s[i] != b'\\' || s[i + 1] != b'[' || escaped(s, i) {
+        return Ok(None);
+    }
+    let mut j = i + 2;
+    while j < end {
+        match s[j] {
+            b'\n' => return Err(j),
+            b'\\' if j + 1 < end && s[j + 1] == b'\n' => return Err(j + 1),
+            b'\\' if j + 1 < end && s[j + 1] == b']' => {
+                return Ok(s[i + 2..j].iter().any(|c| !c.is_ascii_whitespace()).then_some(j + 2));
+            }
             b'\\' => j += 2,
             _ => j += 1,
         }

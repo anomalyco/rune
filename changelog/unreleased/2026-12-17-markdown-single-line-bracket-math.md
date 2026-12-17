@@ -1,0 +1,1 @@
+- Support single-line `\[…\]` display math in `rune-kit` Markdown both as standalone single-line display equations and inline (rendering in display style via `inline_tex`) while preserving escaped brackets, Markdown links, and existing multi-line `\[…\]` display block masking.
