@@ -14,21 +14,27 @@
 
 pub mod config;
 pub mod cpu;
+mod dxbc_archive;
 pub mod lut;
 pub mod params;
 pub mod pool;
 pub mod runner;
 pub mod shader;
+mod spv_archive;
 mod uniforms;
 
 #[cfg(test)]
 mod cpu_tests;
+#[cfg(test)]
+mod dxbc_archive_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gpu_tests;
 #[cfg(test)]
 mod lut_tests;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(test)]
+mod spv_archive_tests;
 
 pub use config::{DEFAULT_MAX_CACHED_LUTS, GradeConfig, GradeError, choose_intermediate_format};
 pub use cpu::{

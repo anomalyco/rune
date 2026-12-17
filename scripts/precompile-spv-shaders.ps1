@@ -21,7 +21,8 @@ try {
             crates/rune-gpu/src/spv_table.rs `
             crates/rune-fx/src/spv_table.rs `
             crates/rune-light/src/spv_table.rs `
-            crates/rune-media/src/native_surface/spv_table.rs
+            crates/rune-media/src/native_surface/spv_table.rs `
+            crates/rune-media/src/grade/spv_table.rs
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }

@@ -953,9 +953,14 @@ fn run() -> Result<(), String> {
         (Bucket::Fx, "rune-fx", "crates/rune-fx/src/spv_table.rs"),
         (Bucket::Light, "rune-light", "crates/rune-light/src/spv_table.rs"),
         (
-            Bucket::Media,
-            "rune-media",
+            Bucket::MediaSurface,
+            "rune-media (surface)",
             "crates/rune-media/src/native_surface/spv_table.rs",
+        ),
+        (
+            Bucket::MediaGrade,
+            "rune-media (grade)",
+            "crates/rune-media/src/grade/spv_table.rs",
         ),
     ];
     for (bucket, label, rel) in crate_tables {

@@ -107,7 +107,7 @@ fn vulkan_extra_core_shaders() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Cross-platform, GPU-free SPIR-V precompilation guard: verifies all 5 word-aligned `.spv`
+/// Cross-platform, GPU-free SPIR-V precompilation guard: verifies all 7 word-aligned `.spv`
 /// archives, registers them with `rune_gpu::register_builtin_spv_library`, and asserts
 /// `misses == 0` across every built-in shader (raw WGSL, CRLF WGSL, `"b3:<64-hex>"` sentinels,
 /// and all 5 `layer_blur` pipeline-override variants).
@@ -126,14 +126,18 @@ fn every_builtin_shader_has_precompiled_spv() {
         &rune_gpu::AlignedSpv(*include_bytes!("../../../rune-fx/src/shaders/fx_vulkan.spv"));
     static LIGHT_SPV: &rune_gpu::AlignedSpv<[u8]> =
         &rune_gpu::AlignedSpv(*include_bytes!("../../src/shaders/light_vulkan.spv"));
-    static VIDEO_SPV: &rune_gpu::AlignedSpv<[u8]> = &rune_gpu::AlignedSpv(*include_bytes!(
-        "../../../rune-media/shaders/vulkan/video_vulkan.spv"
+    static SURFACE_SPV: &rune_gpu::AlignedSpv<[u8]> = &rune_gpu::AlignedSpv(*include_bytes!(
+        "../../../rune-media/shaders/vulkan/surface_vulkan.spv"
+    ));
+    static GRADE_SPV: &rune_gpu::AlignedSpv<[u8]> = &rune_gpu::AlignedSpv(*include_bytes!(
+        "../../../rune-media/shaders/vulkan/grade_vulkan.spv"
     ));
 
     let gpu_table = include_str!("../../../rune-gpu/src/spv_table.rs");
     let fx_table = include_str!("../../../rune-fx/src/spv_table.rs");
     let light_table = include_str!("../../src/spv_table.rs");
-    let media_table = include_str!("../../../rune-media/src/native_surface/spv_table.rs");
+    let surface_table = include_str!("../../../rune-media/src/native_surface/spv_table.rs");
+    let grade_table = include_str!("../../../rune-media/src/grade/spv_table.rs");
 
     let extract_hash = |src: &str, name: &str| -> String {
         let needle = format!("const {name}: &str = \"");
@@ -141,13 +145,14 @@ fn every_builtin_shader_has_precompiled_spv() {
         let (val, _) = rest.split_once('"').expect("unterminated archive hash");
         val.to_owned()
     };
-    let archives: [(&str, &'static rune_gpu::AlignedSpv<[u8]>, String, Vec<rune_gpu::BuiltinSpvEntry>); 6] = [
+    let archives: [(&str, &'static rune_gpu::AlignedSpv<[u8]>, String, Vec<rune_gpu::BuiltinSpvEntry>); 7] = [
         ("builtin_flat_vulkan.spv", FLAT_SPV, extract_hash(gpu_table, "FLAT_ARCHIVE_BLAKE3"), parse_spv_entries(gpu_table, "const FLAT_ENTRIES:")),
         ("uber_vulkan.spv", UBER_SPV, extract_hash(gpu_table, "UBER_ARCHIVE_BLAKE3"), parse_spv_entries(gpu_table, "const UBER_ENTRIES:")),
         ("effects_vulkan.spv", EFFECTS_SPV, extract_hash(gpu_table, "EFFECTS_ARCHIVE_BLAKE3"), parse_spv_entries(gpu_table, "const EFFECTS_ENTRIES:")),
         ("fx_vulkan.spv", FX_SPV, extract_hash(fx_table, "ARCHIVE_BLAKE3"), parse_spv_entries(fx_table, "const ENTRIES:")),
         ("light_vulkan.spv", LIGHT_SPV, extract_hash(light_table, "ARCHIVE_BLAKE3"), parse_spv_entries(light_table, "const ENTRIES:")),
-        ("video_vulkan.spv", VIDEO_SPV, extract_hash(media_table, "ARCHIVE_BLAKE3"), parse_spv_entries(media_table, "const ENTRIES:")),
+        ("surface_vulkan.spv", SURFACE_SPV, extract_hash(surface_table, "ARCHIVE_BLAKE3"), parse_spv_entries(surface_table, "const ENTRIES:")),
+        ("grade_vulkan.spv", GRADE_SPV, extract_hash(grade_table, "ARCHIVE_BLAKE3"), parse_spv_entries(grade_table, "const ENTRIES:")),
     ];
 
     let mut all_table_keys = Vec::new();
@@ -330,7 +335,7 @@ fn parse_dxbc_entries(src: &str, marker: &str) -> Vec<rune_gpu::BuiltinDxbcEntry
     entries
 }
 
-/// Cross-platform, GPU-free DXBC precompilation guard: verifies all 5 `.dxbc` archives,
+/// Cross-platform, GPU-free DXBC precompilation guard: verifies all 7 `.dxbc` archives,
 /// payload BLAKE3 hashes, sorted stage keys, and lookup resolution across all 67 built-in shaders.
 #[test]
 fn every_builtin_shader_has_precompiled_dxbc() {
@@ -339,12 +344,14 @@ fn every_builtin_shader_has_precompiled_dxbc() {
     static EFFECTS_DXBC: &[u8] = include_bytes!("../../../rune-gpu/src/shaders/effects_dx12.dxbc");
     static FX_DXBC: &[u8] = include_bytes!("../../../rune-fx/src/shaders/fx_dx12.dxbc");
     static LIGHT_DXBC: &[u8] = include_bytes!("../../src/shaders/light_dx12.dxbc");
-    static MEDIA_DXBC: &[u8] = include_bytes!("../../../rune-media/shaders/dxbc/media_dx12.dxbc");
+    static SURFACE_DXBC: &[u8] = include_bytes!("../../../rune-media/shaders/dxbc/surface_dx12.dxbc");
+    static GRADE_DXBC: &[u8] = include_bytes!("../../../rune-media/shaders/dxbc/grade_dx12.dxbc");
 
     let gpu_table = include_str!("../../../rune-gpu/src/builtin_dxbc/table.rs");
     let fx_table = include_str!("../../../rune-fx/src/dxbc_table.rs");
     let light_table = include_str!("../../src/dxbc_table.rs");
-    let media_table = include_str!("../../../rune-media/src/dxbc_table.rs");
+    let surface_table = include_str!("../../../rune-media/src/dxbc_table.rs");
+    let grade_table = include_str!("../../../rune-media/src/grade/dxbc_table.rs");
 
     let extract_hash = |src: &str, name: &str| -> String {
         let needle = format!("const {name}: &str = \"");
@@ -359,7 +366,8 @@ fn every_builtin_shader_has_precompiled_dxbc() {
         ("effects_dx12.dxbc", EFFECTS_DXBC, extract_hash(gpu_table, "EFFECTS_ARCHIVE_BLAKE3"), parse_dxbc_entries(gpu_table, "const EFFECTS_ENTRIES:")),
         ("fx_dx12.dxbc", FX_DXBC, extract_hash(fx_table, "ARCHIVE_BLAKE3"), parse_dxbc_entries(fx_table, "const ENTRIES:")),
         ("light_dx12.dxbc", LIGHT_DXBC, extract_hash(light_table, "ARCHIVE_BLAKE3"), parse_dxbc_entries(light_table, "const ENTRIES:")),
-        ("media_dx12.dxbc", MEDIA_DXBC, extract_hash(media_table, "ARCHIVE_BLAKE3"), parse_dxbc_entries(media_table, "const ENTRIES:")),
+        ("surface_dx12.dxbc", SURFACE_DXBC, extract_hash(surface_table, "ARCHIVE_BLAKE3"), parse_dxbc_entries(surface_table, "const ENTRIES:")),
+        ("grade_dx12.dxbc", GRADE_DXBC, extract_hash(grade_table, "ARCHIVE_BLAKE3"), parse_dxbc_entries(grade_table, "const ENTRIES:")),
     ];
 
     let mut all_keys = Vec::new();

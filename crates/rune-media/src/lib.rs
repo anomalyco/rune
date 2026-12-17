@@ -3,6 +3,11 @@
 
 pub mod audio;
 pub mod clock;
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "web-video",
+    test
+))]
 mod dxbc_archive;
 #[cfg(test)]
 mod dxbc_archive_tests;
