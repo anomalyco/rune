@@ -3,7 +3,12 @@
 
 #[doc(hidden)]
 pub mod atlas;
+#[cfg(any(feature = "icons", test))]
 #[doc(hidden)]
+pub mod icon;
+#[cfg(not(any(feature = "icons", test)))]
+#[doc(hidden)]
+#[path = "icon/stub.rs"]
 pub mod icon;
 #[doc(hidden)]
 pub mod outline;

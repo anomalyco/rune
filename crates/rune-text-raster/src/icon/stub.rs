@@ -1,27 +1,29 @@
 #![forbid(unsafe_code)]
-//! Inert, SVG-free drop-in replacement for `crates/rune-text/src/icon.rs`, matching its
-//! crate-visible and public API 1:1 ahead of `#[cfg(not(feature = "icons"))]`.
+//! Inert, `rune-svg`-free drop-in replacement for `crates/rune-text-raster/src/icon.rs`, mounted
+//! from `src/lib.rs` as `#[path = "icon/stub.rs"] pub mod icon;` when `not(any(feature = "icons",
+//! test))`.
 //!
-//! Currently mounted as `mod stub;` inside `icon.rs` under `#[cfg(feature = "text-full")]` so CI
-//! typechecks every signature without altering live behavior. Intentionally omits:
-//! - Items consumed only inside `icon/` (`ctm_is_safe`, `union`, `union_rect`, `then`,
+//! Also kept compiled as `mod stub;` inside `icon.rs` when `icons` or `test` is enabled so default
+//! and test CI builds continue typechecking every signature without altering live behavior.
+//! Intentionally omits:
+//! - Items consumed only inside `icon/` and `rune-text`'s `icon` integration tests (which run with
+//!   `test-hooks` -> `icons`): `aaa`, `area`, `clip`, `convex`, `dash`, `view_box`, `attr`,
+//!   `ctm_is_safe`, `paint_shape_clipped`, `union`, `union_rect`, `transform`, `then`,
 //!   `anim::RestCoverage`, `anim::parse`, and `AnimatedIcons::{has_plan, insert_plan,
-//!   render_rest_coverage}`).
-//! - `aaa` (its sole caller outside `icon/`, `raster/effects.rs`, moves off `crate::icon::aaa`
-//!   separately) and `area` (`layout/cache/maintenance.rs` moves from
-//!   `crate::icon::area::shrink_idle_scratch` to `crate::icon::shrink_idle_scratch` separately).
-//! - The six `impl TextSystem` methods currently in `icon/color.rs` (`icon_kind*` and
-//!   `color_icon*`), which cannot be duplicated while both modules compile together and move onto
-//!   the extracted raster state before `icons` is gated off (returning `IconKind::Mono` / `None`).
+//!   render_rest_coverage}`.
+//!
+//! The six `impl RasterState` methods (`icon_kind*` returning `IconKind::Mono`, `color_icon*`
+//! returning `None`) live under `#[cfg(not(any(feature = "icons", test)))]` in `mod color` so they
+//! never collide with `icon/color.rs` while both modules compile together.
 
 #[path = "stroke_scale.rs"]
-pub(crate) mod stroke_scale;
+pub mod stroke_scale;
 
 pub use dynamic::{
     DynamicIconCache, DynamicIconError, DynamicIconId, DynamicIconLimits, IconCacheKey, IconSource,
     OwnedIcon,
 };
-pub(crate) use rune_text_types::icon::swapped;
+pub use rune_text_types::icon::swapped;
 pub use rune_text_types::icon::{
     Facing, Icon, SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg,
     sanitize_svg, set_icon_swap, set_icon_swap_size, swap_id, swap_state, swapped_size,
@@ -31,11 +33,11 @@ use crate::atlas::{Atlas, Rasterized};
 
 /// No-op idle scratch release when SVG icon rasterization is compiled out.
 #[inline]
-pub(crate) fn shrink_idle_scratch() {}
+pub fn shrink_idle_scratch() {}
 
-/// Inert counterpart of `icon::rasterize_icon` (matches its crate-visible `pub(super)` reach).
+/// Inert counterpart of `icon::rasterize_icon`.
 #[inline]
-pub(crate) fn rasterize_icon(
+pub fn rasterize_icon(
     _icon: dynamic::IconData<'_>,
     _sized: (u32, f32),
     _facing: Facing,
@@ -90,11 +92,7 @@ impl OwnedIconCoverage for OwnedIcon {
 }
 
 #[inline]
-pub(crate) fn icon_coverage_data(
-    _icon: dynamic::IconData<'_>,
-    _px: u32,
-    _stroke_scale: f32,
-) -> Vec<u8> {
+pub fn icon_coverage_data(_icon: dynamic::IconData<'_>, _px: u32, _stroke_scale: f32) -> Vec<u8> {
     Vec::new()
 }
 
@@ -111,7 +109,25 @@ pub fn icon_coverage_placed(_icon: &Icon, _px: u32, _origin: [f32; 2]) -> Vec<u8
     Vec::new()
 }
 
-pub(crate) mod anim {
+#[doc(hidden)]
+#[inline]
+pub fn num(_el: &str, _name: &str) -> f32 {
+    0.0
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn opacity(_v: Option<&str>) -> f32 {
+    1.0
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn numbers(_s: &str) -> Vec<f32> {
+    Vec::new()
+}
+
+pub mod anim {
     use rune_motion::{AnimPlayback, AnimRate, PlaybackClock};
 
     use super::{Facing, IconCacheKey};
@@ -159,65 +175,65 @@ pub(crate) mod anim {
     }
 
     #[derive(Default)]
-    pub(crate) struct AnimatedIcons;
+    pub struct AnimatedIcons;
 
     impl AnimatedIcons {
         #[inline]
-        pub(crate) fn estimated_bytes(&self) -> usize {
+        pub fn estimated_bytes(&self) -> usize {
             0
         }
 
         #[cfg(any(test, feature = "test-hooks"))]
         #[inline]
-        pub(crate) fn gauge_bytes(&self) -> usize {
+        pub fn gauge_bytes(&self) -> usize {
             0
         }
 
         #[cfg(any(test, feature = "test-hooks"))]
         #[inline]
-        pub(crate) fn slot_count(&self) -> usize {
+        pub fn slot_count(&self) -> usize {
             0
         }
 
         #[inline]
-        pub(crate) fn has_any(&self) -> bool {
+        pub fn has_any(&self) -> bool {
             false
         }
 
         #[inline]
-        pub(crate) fn has_slots(&self) -> bool {
+        pub fn has_slots(&self) -> bool {
             false
         }
 
         #[inline]
-        pub(crate) fn release_slots(&mut self) {}
+        pub fn release_slots(&mut self) {}
 
         #[inline]
-        pub(crate) fn trim(&mut self, _keep_held: bool) {}
+        pub fn trim(&mut self, _keep_held: bool) {}
 
         #[inline]
-        pub(crate) fn evict_dynamic(&mut self, _id: u64) {}
+        pub fn evict_dynamic(&mut self, _id: u64) {}
 
         #[inline]
-        pub(crate) fn begin_frame(&mut self) {}
+        pub fn begin_frame(&mut self) {}
 
         #[inline]
-        pub(crate) fn is_finite(&self, _icon_key: IconCacheKey) -> bool {
+        pub fn is_finite(&self, _icon_key: IconCacheKey) -> bool {
             false
         }
 
         #[inline]
-        pub(crate) fn clip_info(&self, _icon_key: IconCacheKey) -> Option<(f64, bool)> {
+        pub fn clip_info(&self, _icon_key: IconCacheKey) -> Option<(f64, bool)> {
             None
         }
 
         #[inline]
-        pub(crate) fn is_live_at(&self, _icon_key: IconCacheKey, _t: f64, _mount_t: f64) -> bool {
+        pub fn is_live_at(&self, _icon_key: IconCacheKey, _t: f64, _mount_t: f64) -> bool {
             false
         }
 
         #[inline]
-        pub(crate) fn is_live_controlled(
+        pub fn is_live_controlled(
             &self,
             _icon_key: IconCacheKey,
             _t: f64,
@@ -226,8 +242,9 @@ pub(crate) mod anim {
             false
         }
 
+        #[allow(clippy::too_many_arguments)]
         #[inline]
-        pub(crate) fn slots_ready(
+        pub fn slots_ready(
             &self,
             _atlas: &Atlas,
             _icon_ptr: IconCacheKey,
@@ -241,8 +258,9 @@ pub(crate) mod anim {
             false
         }
 
+        #[allow(clippy::too_many_arguments)]
         #[inline]
-        pub(crate) fn frame_quad(
+        pub fn frame_quad(
             &mut self,
             _atlas: &mut Atlas,
             _icon_ptr: IconCacheKey,
@@ -258,8 +276,9 @@ pub(crate) mod anim {
             None
         }
 
+        #[allow(clippy::too_many_arguments)]
         #[inline]
-        pub(crate) fn frame_quad_controlled(
+        pub fn frame_quad_controlled(
             &mut self,
             _atlas: &mut Atlas,
             _icon_ptr: IconCacheKey,
@@ -276,8 +295,9 @@ pub(crate) mod anim {
             None
         }
 
+        #[allow(clippy::too_many_arguments)]
         #[inline]
-        pub(crate) fn frame_quad_in_place(
+        pub fn frame_quad_in_place(
             &mut self,
             _atlas: InPlaceAtlas<'_>,
             _icon_ptr: IconCacheKey,
@@ -293,8 +313,9 @@ pub(crate) mod anim {
             None
         }
 
+        #[allow(clippy::too_many_arguments)]
         #[inline]
-        pub(crate) fn frame_quad_in_place_controlled(
+        pub fn frame_quad_in_place_controlled(
             &mut self,
             _atlas: InPlaceAtlas<'_>,
             _icon_ptr: IconCacheKey,
@@ -313,52 +334,119 @@ pub(crate) mod anim {
     }
 }
 
-pub(crate) mod color {
+pub mod color {
     pub use rune_text_types::icon::IconKind;
 
     #[derive(Default)]
-    pub(crate) struct ColorIcons;
+    pub struct ColorIcons;
 
     impl ColorIcons {
         #[inline]
-        pub(crate) fn estimated_bytes(&self) -> usize {
+        pub fn estimated_bytes(&self) -> usize {
             0
         }
 
         #[cfg(any(test, feature = "test-hooks"))]
         #[inline]
-        pub(crate) fn gauge_bytes(&self) -> usize {
+        pub fn gauge_bytes(&self) -> usize {
             0
         }
 
         #[inline]
-        pub(crate) fn evict_dynamic(&mut self, _id: u64) {}
+        pub fn evict_dynamic(&mut self, _id: u64) {}
 
         #[inline]
-        pub(crate) fn trim(&mut self) {}
+        pub fn trim(&mut self) {}
 
         #[inline]
-        pub(crate) fn trim_with_mode(&mut self, _keep_held: bool) {}
+        pub fn trim_with_mode(&mut self, _keep_held: bool) {}
 
         #[inline]
-        pub(crate) fn has_images(&self) -> bool {
+        pub fn has_images(&self) -> bool {
             false
         }
 
         #[inline]
-        pub(crate) fn release_images(&mut self) {}
+        pub fn release_images(&mut self) {}
 
         #[inline]
-        pub(crate) fn begin_frame(&mut self) {}
+        pub fn begin_frame(&mut self) {}
+    }
+
+    #[cfg(not(any(feature = "icons", test)))]
+    impl crate::raster::RasterState {
+        /// Always returns [`IconKind::Mono`] when SVG icon rasterization is compiled out.
+        #[doc(hidden)]
+        #[inline]
+        pub fn icon_kind(&mut self, _icon: &'static super::Icon) -> IconKind {
+            IconKind::Mono
+        }
+
+        /// Always returns [`IconKind::Mono`] when SVG icon rasterization is compiled out.
+        #[doc(hidden)]
+        #[inline]
+        pub fn icon_kind_source(&mut self, _icon: &super::IconSource) -> IconKind {
+            IconKind::Mono
+        }
+
+        /// Always returns `None` when SVG icon rasterization is compiled out.
+        #[inline]
+        pub fn color_icon(
+            &mut self,
+            _icon: &'static super::Icon,
+            _px: u32,
+            _color: rune_core::color::Color,
+            _one: bool,
+        ) -> Option<&rune_image::pixels::Pixels> {
+            None
+        }
+
+        /// Always returns `None` when SVG icon rasterization is compiled out.
+        #[inline]
+        pub fn color_icon_source(
+            &mut self,
+            _icon: &super::IconSource,
+            _px: u32,
+            _color: rune_core::color::Color,
+            _one: bool,
+        ) -> Option<&rune_image::pixels::Pixels> {
+            None
+        }
+
+        /// Always returns `None` when SVG icon rasterization is compiled out.
+        #[inline]
+        pub fn color_icon_scaled(
+            &mut self,
+            _icon: &'static super::Icon,
+            _px: u32,
+            _color: rune_core::color::Color,
+            _one: bool,
+            _stroke_scale: f32,
+        ) -> Option<&rune_image::pixels::Pixels> {
+            None
+        }
+
+        /// Always returns `None` when SVG icon rasterization is compiled out.
+        #[inline]
+        pub fn color_icon_scaled_source(
+            &mut self,
+            _icon: &super::IconSource,
+            _px: u32,
+            _color: rune_core::color::Color,
+            _one: bool,
+            _stroke_scale: f32,
+        ) -> Option<&rune_image::pixels::Pixels> {
+            None
+        }
     }
 }
 
-pub(crate) mod dynamic {
+pub mod dynamic {
     use std::num::NonZeroU64;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    pub(crate) use rune_text_types::icon::IconData;
+    pub use rune_text_types::icon::IconData;
     use rune_text_types::icon::SvgLimits;
     pub use rune_text_types::icon::{
         DynamicIconError, DynamicIconId, DynamicIconLimits, IconCacheKey, IconSource, OwnedIcon,
@@ -422,8 +510,9 @@ pub(crate) mod dynamic {
         }
 
         #[cfg(any(test, feature = "test-hooks"))]
+        #[doc(hidden)]
         #[inline]
-        pub(crate) fn gauge_bytes(&self) -> usize {
+        pub fn gauge_bytes(&self) -> usize {
             0
         }
 
@@ -461,7 +550,8 @@ pub(crate) mod dynamic {
             self.register_owned_with_evict(icon, &mut |_| {})
         }
 
-        pub(crate) fn register_owned_with_evict(
+        #[doc(hidden)]
+        pub fn register_owned_with_evict(
             &mut self,
             icon: OwnedIcon,
             on_evict: &mut impl FnMut(u64),
@@ -541,7 +631,8 @@ pub(crate) mod dynamic {
             self.retain_with_evict(keep, &mut |_| {});
         }
 
-        pub(crate) fn retain_with_evict(
+        #[doc(hidden)]
+        pub fn retain_with_evict(
             &mut self,
             mut keep: impl FnMut(DynamicIconId, &OwnedIcon) -> bool,
             on_evict: &mut impl FnMut(u64),
@@ -562,7 +653,8 @@ pub(crate) mod dynamic {
             self.set_limits_with_evict(limits, &mut |_| {});
         }
 
-        pub(crate) fn set_limits_with_evict(
+        #[doc(hidden)]
+        pub fn set_limits_with_evict(
             &mut self,
             limits: DynamicIconLimits,
             on_evict: &mut impl FnMut(u64),
@@ -576,7 +668,8 @@ pub(crate) mod dynamic {
             self.clear_with_evict(&mut |_| {});
         }
 
-        pub(crate) fn clear_with_evict(&mut self, on_evict: &mut impl FnMut(u64)) {
+        #[doc(hidden)]
+        pub fn clear_with_evict(&mut self, on_evict: &mut impl FnMut(u64)) {
             for (_, icon) in self.entries.drain(..) {
                 on_evict(icon.id());
             }

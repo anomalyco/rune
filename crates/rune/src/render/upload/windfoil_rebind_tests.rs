@@ -11,9 +11,12 @@
 //! - device-loss / staging-loss recovery.
 
 use super::*;
+#[cfg(feature = "icons")]
 use crate::Icon;
+#[cfg(feature = "icons")]
 use crate::pixels::Pixels;
 use crate::text::outline::{OutlineStore, Support, WIDTH};
+#[cfg(feature = "icons")]
 use crate::text::{GlyphQuad, TextSystem};
 use rune_present::{
     FrameId, LayerContentKey, POSE_MAX_CHROME_QUADS, PoseChromeQuad, PosePlan, RetainedLayerId,
@@ -21,6 +24,7 @@ use rune_present::{
 
 const SIZE: (u32, u32) = (64, 64);
 
+#[cfg(feature = "icons")]
 const ICON: Icon = Icon {
     name: "box",
     view: 16.0,
@@ -56,6 +60,7 @@ fn isolated_group(bounds: [f32; 4], children: &[Instance]) -> Vec<Instance> {
     out
 }
 
+#[cfg(feature = "icons")]
 fn glyph_from_quad(q: &GlyphQuad, fill: [f32; 4]) -> Instance {
     let [ux, uy] = q.atlas_uv();
     Instance {
@@ -70,6 +75,7 @@ fn glyph_from_quad(q: &GlyphQuad, fill: [f32; 4]) -> Instance {
     }
 }
 
+#[cfg(feature = "icons")]
 fn image_inst(rect: [f32; 4], page: usize, uv: [f32; 4]) -> Instance {
     Instance {
         rect,
@@ -81,6 +87,7 @@ fn image_inst(rect: [f32; 4], page: usize, uv: [f32; 4]) -> Instance {
     }
 }
 
+#[cfg(feature = "icons")]
 fn read_page(device: &rune_gpu::Device, queue: &rune_gpu::Queue, texture: &rune_gpu::Texture) -> Vec<u8> {
     let rows = texture.height();
     let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
@@ -117,6 +124,7 @@ fn read_page(device: &rune_gpu::Device, queue: &rune_gpu::Queue, texture: &rune_
     out
 }
 
+#[cfg(feature = "icons")]
 fn assert_page_matches(
     device: &rune_gpu::Device,
     queue: &rune_gpu::Queue,
@@ -289,6 +297,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
 
 /// Refused Windfoil adoption leaves the renderer Classic (`Unavailable`), skips rebinding and page
 /// replacement, keeps Classic glyph output intact, and stays idle on subsequent frames.
+#[cfg(feature = "icons")]
 #[test]
 fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -348,6 +357,7 @@ fn windfoil_refused_adoption_skips_rebind_and_keeps_classic_output() {
 /// Multi-page Windfoil adoption replaces existing pages (and prunes any shrunk overflow pages)
 /// before running a single binding sweep, bumps secondary glyph versions, preserves exact GPU
 /// texels across all pages, and drops stale glyph bindings on parked spares.
+#[cfg(feature = "icons")]
 #[test]
 fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -525,6 +535,7 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
 
 /// Page-0 growth without Windfoil adoption (both Classic and already-Windfoil) rebinds once and
 /// resends page 0's texels cleanly without touching secondary pages.
+#[cfg(feature = "icons")]
 #[test]
 fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -603,6 +614,7 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
 
 /// First draw on a fresh Classic renderer with outlines, page 0 past `ATLAS_START_ROWS`, and an
 /// overflow page 1 allocates final page sizes and runs a single binding sweep (`0 -> 1`).
+#[cfg(feature = "icons")]
 #[test]
 fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
@@ -809,6 +821,7 @@ fn already_armed_pose_disarms_forgets_shadow_and_rearms_cleanly_on_windfoil_adop
 
 /// Dropped-staging `resend_uploads` and host device-loss recovery preserve a single Windfoil
 /// binding sweep and restore exact atlas texels and rendered output.
+#[cfg(feature = "icons")]
 #[test]
 fn device_loss_and_staging_loss_recovery_preserve_single_windfoil_rebind() {
     let Some(gpu1) = Gpu::test_headless_or_noop() else {

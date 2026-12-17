@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing via first-party `rune-json` in `rune`, `rune-core`, `rune-edit`,
 # `rune-el`, `rune-runtime`, `rune-image`, and `rune-vector` (`prefs::Prefs`,
 # `Theme::from_json` / `Theme::from_value`, Bodymovin/dotLottie JSON parsing,
@@ -195,7 +195,7 @@ woff2 = ["text-full", "rune-text/woff2"]
 # `segmenter/web.js`, and Canvas 2D color SVG icons). Off (for example with
 # `default-features = false`), those companion crates emit no `wasm-bindgen` JS snippets. No
 # effect on native or WASI targets.
-web-browser = ["text-full", "rune-image/web-browser", "rune-text/web-browser"]
+web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text/web-browser"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
@@ -245,9 +245,14 @@ icc = ["rune-image/icc"]
 # (`CGPDFDocument` / `CGBitmapContext`). Off or on non-macOS targets, `PdfPreview` returns
 # `PdfPreviewError::Unsupported`.
 pdf-preview = ["rune-image/pdf-preview"]
+# Monochrome analytic-AA and SMIL-animated SVG icon rasterization (`rune-text/icons` ->
+# `rune-text-raster/icons`). Enabled by `default`, `svg`, and `web-browser`; omit under
+# `default-features = false` (for example `text-full` alone) so icon-free builds compile the inert
+# `icon/stub.rs` counterpart instead of the icon rasterizer.
+icons = ["text-full", "rune-text/icons"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
 # scalable Linux app icons, rasterized by pure-Rust `rune-svg`. Off, those images resolve to `Image::error`.
-svg = ["text-full", "rune-image/svg", "rune-text/svg"]
+svg = ["text-full", "icons", "rune-image/svg", "rune-text/svg"]
 # Include embedded bitmap images when rasterizing SVGs. Plain `svg` stays vector-only.
 svg-raster = ["svg", "rune-image/svg-raster"]
 # Opt-in SVG `<text>` rasterization using app-supplied font bytes (`SvgRasterOptions`,

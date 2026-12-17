@@ -19,9 +19,9 @@ pub mod convex;
 pub mod dash;
 pub mod dynamic;
 pub mod stroke_scale;
-// Compiled alongside the live module so CI typechecks every stub signature ahead of gating `icon/`
-// behind `#[cfg(feature = "icons")]`; `clippy::duplicate_mod` covers `stub` mounting the shared
-// `stroke_scale.rs` leaf via `#[path]`.
+// Kept compiled alongside the live module so default and test CI builds continue typechecking
+// every stub signature when `icons` is enabled; `clippy::duplicate_mod` covers `stub` mounting the
+// shared `stroke_scale.rs` leaf via `#[path]`.
 #[allow(dead_code, unused_imports, clippy::duplicate_mod)]
 mod stub;
 pub mod view_box;
