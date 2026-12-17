@@ -720,6 +720,7 @@ pub use headless_run::{
 pub(crate) mod shell_hooks;
 pub use shell_hooks::PowerEvent;
 pub(crate) use shell_hooks::{OnPower, OnSpotlightOpen};
+mod menu;
 mod shortcuts;
 
 #[cfg(test)]

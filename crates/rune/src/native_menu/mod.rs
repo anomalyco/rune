@@ -21,7 +21,12 @@
 //!   `MenuError::Unsupported`; headless scripts use the same item lookup and action dispatch on
 //!   every platform.
 use std::sync::Arc;
-use crate::{App, AppHandle, Shortcut, Tx};
+#[cfg(test)]
+use crate::App;
+#[cfg(all(feature = "desktop-shell", test))]
+use crate::AppHandle;
+use crate::app::Shared;
+use crate::{Shortcut, Tx};
 
 mod about_panel;
 #[cfg(all(feature = "desktop-shell", any(test, target_os = "macos")))]
@@ -100,7 +105,6 @@ pub(crate) use default_macos::set_layout_direction;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) use key_equivalent::set_key_equivalent;
 // Shutdown routes through `overlay::runtime_hooks::shell_presenters::native_menu_shutdown`.
-// Preserve line count above `impl<S> App<S>` so `docs/api-index.md` line numbers stay unchanged.
 
 /// Where a [`MenuItem`] appears in a native menu bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,7 +266,7 @@ impl<S> Clone for MenuItem<S> {
 impl<S> MenuItem<S> {
     pub fn new(title: impl Into<String>, action: fn(&mut S, &mut Tx)) -> Self {
         crate::ensure_el_hooks();
-        rune_render::layers::register_layer_isolation();
+        rune_core::render_used::mark_layer_isolation();
         Self { meta: ItemMeta::new(title.into()), kind: ItemKind::Action(MenuAction::Fn(action)) }
     }
     /// A menu item whose action is a closure capturing per-item data, such as an entry from a
@@ -289,7 +293,7 @@ impl<S> MenuItem<S> {
         action: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
     ) -> Self {
         crate::ensure_el_hooks();
-        rune_render::layers::register_layer_isolation();
+        rune_core::render_used::mark_layer_isolation();
         Self {
             meta: ItemMeta::new(title.into()),
             kind: ItemKind::Action(MenuAction::Shared(Arc::new(action))),
@@ -505,96 +509,45 @@ impl std::fmt::Display for MenuError {
 }
 impl std::error::Error for MenuError {}
 
-impl<S: 'static> App<S> {
-    /// Add a custom native item at startup. Deferred failures (including Unsupported on
-    /// unsupported platforms such as web, Android, or Linux without the `dbus` feature) are
-    /// available through AppHandle::take_menu_errors(). On Windows, named menus (`MenuItem::menu`)
-    /// attach as a Win32 menu bar on standard OS-decorated windows; custom-titlebar
-    /// (`App::titlebar`) and borderless windows keep the Win32 menu bar unattached so Rune's
-    /// custom chrome is not clobbered. On Linux (with `dbus`), named menus export over
-    /// `com.canonical.dbusmenu` to the desktop's global menu host (for example KDE Plasma) on all
-    /// toplevel windows.
-    pub fn menu_item(self, item: MenuItem<S>) -> Self {
-        register_native_menu();
-        rune_render::layers::register_layer_isolation();
-        self.shared.menus.push(&self.shared, item);
-        self
-    }
-
-    /// Like [`Self::menu_item`], accepting a non-generic [`ErasedMenuItem`] (including nested
-    /// submenus) and moving its [`MenuActionHandler`] leaves into the app's menu table.
-    #[inline]
-    pub fn menu_item_erased(self, item: ErasedMenuItem) -> Self {
-        self.menu_item(item.into_typed())
-    }
-
-    /// Opt in to showing app-menu items ([`MenuLocation::App`], including [`MenuItem::about`])
-    /// as a leftmost top-level menu (slot 0, ahead of `File` and `Edit`) titled `title` on
-    /// Windows, Linux (`com.canonical.dbusmenu`), and in-window fallback bars
-    /// (`rune_kit::native_menu_bar`).
-    ///
-    /// Defaults to `None`, preserving standard desktop menu bar ordering (`File`, `Edit`, …)
-    /// with `MenuLocation::App` omitted on non-macOS/iOS platforms. Passing an empty or
-    /// whitespace-only string clears the title back to `None`. On macOS and iOS,
-    /// `MenuLocation::App` items continue going into the OS's native application menu with no
-    /// duplication.
-    pub fn app_menu_title(self, title: impl Into<String>) -> Self {
-        self.shared.menus.core.set_app_menu_title(Some(title.into()));
-        self
-    }
+/// Forwards `App::menu_item` into `shared.menus` while `Hub::push` stays private to
+/// `native_menu`.
+pub(crate) fn app_menu_item<S: 'static>(shared: &Arc<Shared<S>>, item: MenuItem<S>) {
+    register_native_menu();
+    rune_core::render_used::mark_layer_isolation();
+    shared.menus.push(shared, item);
 }
 
-impl<S: 'static> AppHandle<S> {
-    /// Replace all this App's custom items, preserving native defaults on macOS, rebuilding
-    /// the attached Win32 menu bar on standard OS-decorated Windows windows, updating the
-    /// exported `com.canonical.dbusmenu` global menu on Linux (with the `dbus` feature), and
-    /// rebuilding `UIMenuSystem.mainSystem` on iOS / iPadOS. Validates and queues the new
-    /// snapshot; enabled/checked changes reach the native menu bar on the next event-loop drain.
-    /// Native installation failures are retained by take_menu_errors(). On unsupported platforms
-    /// (web, Android, or Linux without `dbus`) this returns Unsupported without changing anything
-    /// (except inside a headless run). Named top-level menus also take the app's current labels
-    /// (`rune::set_labels`), so an app calls this again after its language changes.
-    pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
-        register_native_menu();
-        rune_render::layers::register_layer_isolation();
-        let items = items.into_iter();
-        let mut actions = Vec::with_capacity(items.size_hint().0);
-        let descriptions: Vec<_> = items.map(|i| i.split(&mut actions)).collect();
-        self.shared.menus.set(&self.shared, descriptions, actions)?;
-        self.shared.core.wake();
-        Ok(())
-    }
+/// Forwards `App::app_menu_title` into `hub` while `Hub::core` stays private to `native_menu`.
+pub(crate) fn app_menu_title<S>(hub: &Hub<S>, title: String) {
+    hub.core.set_app_menu_title(Some(title));
+}
 
-    /// Like [`Self::set_menu`], replacing all custom items from an iterator of non-generic
-    /// [`ErasedMenuItem`]s.
-    #[inline]
-    pub fn set_menu_erased(
-        &self,
-        items: impl IntoIterator<Item = ErasedMenuItem>,
-    ) -> Result<(), MenuError> {
-        self.set_menu(items.into_iter().map(ErasedMenuItem::into_typed))
-    }
+/// Forwards `AppHandle::set_menu` into `shared.menus` while `Hub::set` and `MenuItem::split`
+/// stay private to `native_menu`.
+pub(crate) fn handle_set_menu<S: 'static>(
+    shared: &Arc<Shared<S>>,
+    items: impl IntoIterator<Item = MenuItem<S>>,
+) -> Result<(), MenuError> {
+    register_native_menu();
+    rune_core::render_used::mark_layer_isolation();
+    let items = items.into_iter();
+    let mut actions = Vec::with_capacity(items.size_hint().0);
+    let descriptions: Vec<_> = items.map(|i| i.split(&mut actions)).collect();
+    shared.menus.set(shared, descriptions, actions)
+}
 
-    /// Updates the opt-in leftmost app-menu title for [`MenuLocation::App`] items on Windows,
-    /// Linux (`com.canonical.dbusmenu`), and in-window fallback bars
-    /// ([`Cx::app_menu_title`](crate::Cx::app_menu_title) / `rune_kit::native_menu_bar`).
-    ///
-    /// Passing `None` or an empty/whitespace-only string clears the title back to `None`,
-    /// restoring default non-macOS menu bar ordering (`File`, `Edit`, …) with
-    /// `MenuLocation::App` omitted. On macOS and iOS this updates
-    /// [`Cx::app_menu_title`](crate::Cx::app_menu_title) while leaving native application menus
-    /// unchanged with no duplication. Safe to call from any thread.
-    pub fn set_app_menu_title(&self, title: Option<String>) {
-        if self.shared.menus.core.set_app_menu_title(title) {
-            self.shared.core.wake();
-        }
-    }
+/// Forwards `AppHandle::set_app_menu_title` into `hub` while `Hub::core` stays private to
+/// `native_menu`, returning `true` when the normalized title changed.
+pub(crate) fn handle_set_app_menu_title<S>(hub: &Hub<S>, title: Option<String>) -> bool {
+    hub.core.set_app_menu_title(title)
+}
 
-    #[inline]
-    pub fn take_menu_errors(&self) -> Vec<MenuError> {
-        register_native_menu();
-        self.shared.menus.core.take_errors()
-    }
+/// Forwards `AppHandle::take_menu_errors` into `hub` while `Hub::core` and
+/// `HubCore::take_errors` stay private to `native_menu`.
+#[inline]
+pub(crate) fn handle_take_errors<S>(hub: &Hub<S>) -> Vec<MenuError> {
+    register_native_menu();
+    hub.core.take_errors()
 }
 
 /// The jump list as the Dock menu (`set_jump_list` on macOS).
