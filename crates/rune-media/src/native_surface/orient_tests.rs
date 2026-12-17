@@ -424,6 +424,7 @@ fn oriented_frames_draw_like_frames_turned_upright_on(gpu: Gpu) {
         for m in ORIENTS {
             let o = Orient(m);
             for frame in [bgra_ramp(16, 8).0, synthetic(32, 16, 3)] {
+                let is_nv12 = !matches!(frame.format, Format::Bgra);
                 let upright = turned(&frame, o);
                 let [uw, uh] = [upright.width, upright.height];
                 let (oriented, reference) = (NativeSurface::new(), NativeSurface::new());
@@ -434,7 +435,20 @@ fn oriented_frames_draw_like_frames_turned_upright_on(gpu: Gpu) {
                     let rect = [0.0, 0.0, w as f32, h as f32];
                     let got = render(&gpu, &mut renderer, &[draw(&oriented, rect)], (w, h));
                     let want = render(&gpu, &mut renderer, &[draw(&reference, rect)], (w, h));
-                    let tol = if what == "1:1" { 1 } else { 2 };
+                    // 1:1 uses `textureLoad` (no filtering). Scaled draws filter bilinearly;
+                    // separable 8-bit X-then-Y `lerp` (e.g. Mesa lavapipe `lp_build_lerp_2d`)
+                    // can differ by ±1/255 across axis-swapping turns (such as Y = 18 vs 17 on
+                    // `[0, 1, 1, 0]` 2x byte 204). Near black, NV12 BT.709 video range into
+                    // `Rgba8UnormSrgb` scales ±1 Y by `(255/219) * (12.92/4.5) ≈ 3.34` sRGB
+                    // levels (`7` vs `3`) and ±1 Cr by `≈ 5.15`, so allow `<= 6` only for
+                    // scaled axis-swapping NV12 draws.
+                    let tol = if what == "1:1" {
+                        1
+                    } else if is_nv12 && o.swaps() {
+                        6
+                    } else {
+                        2
+                    };
                     for (i, (g, r)) in got.iter().zip(&want).enumerate() {
                         assert!(g.abs_diff(*r) <= tol, "native={native} {m:?} {what} byte {i}: {g} != {r}");
                     }

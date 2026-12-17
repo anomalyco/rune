@@ -177,8 +177,11 @@ fn grain_on_grey(_: &(), _: &mut Cx<()>) -> El {
 fn grain_is_symmetric_in_both_blend_modes() {
     if !Gpu::test_adapter_available() { return; }
     for srgb in [false, true] {
+        // Use 0.30 rather than 0.06: in linear blend over #808080 (linear 0.2159), TPDF grain at
+        // 0.06 darkens by only ~1.18 sRGB levels on average (max 4), so a +0.17 ULP sRGB
+        // round-trip bias (within Vulkan's 0.6 ULP limit, seen on Mesa lavapipe) trips 20%.
         let (w, img) = snap_with("grain", grain_on_grey, srgb, Arc::default(), 1, || {
-            Fx::grain(GrainParams { amount: 0.06, ..Default::default() })
+            Fx::grain(GrainParams { amount: 0.30, ..Default::default() })
         });
         let (_, base) = snap_with("grain-base", grain_on_grey, srgb, Arc::default(), 1, || {
             Fx::grain(GrainParams { amount: 0.0, ..Default::default() })
