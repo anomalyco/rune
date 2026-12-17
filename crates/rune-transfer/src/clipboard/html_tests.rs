@@ -1,4 +1,4 @@
-use super::{is_cf_html, pack_cf_html, sanitize_html as clean, unpack_cf_html};
+use super::{MAX_RICH_BYTES, is_cf_html, pack_cf_html, sanitize_html as clean, unpack_cf_html};
 
 #[test]
 fn formatting_survives() {
@@ -232,4 +232,70 @@ fn is_cf_html_rejects_malformed_headers_and_wraps_them_cleanly() {
         assert!(is_cf_html(&wrapped), "re-wrapped payload must be valid CF_HTML");
         assert_eq!(unpack_cf_html(wrapped.as_bytes()).as_deref(), Some(bad));
     }
+}
+
+#[test]
+fn unpack_cf_html_preserves_multibyte_utf8_across_rich_limit_and_clamps_fragment() {
+    let empty_packed = pack_cf_html("");
+    let start_frag = empty_packed.find("<!--EndFragment-->").expect("fragment marker");
+    let pad = MAX_RICH_BYTES - start_frag - 2;
+    let mut fragment = String::with_capacity(MAX_RICH_BYTES);
+    for _ in 0..pad {
+        fragment.push('a');
+    }
+    fragment.push('🦀'); // 4 bytes straddling byte offset MAX_RICH_BYTES in the envelope
+    fragment.push_str("<b>tail</b>");
+    assert!(fragment.len() <= MAX_RICH_BYTES);
+
+    let packed = pack_cf_html(&fragment);
+    assert!(start_frag + fragment.len() > MAX_RICH_BYTES);
+    assert!(!packed.is_char_boundary(MAX_RICH_BYTES));
+    let unpacked = unpack_cf_html(packed.as_bytes()).expect("valid envelope within 2x limit");
+    assert_eq!(unpacked.len(), fragment.len());
+    assert!(unpacked == fragment, "unpacked fragment differed from original");
+    drop(packed);
+    drop(fragment);
+    drop(unpacked);
+
+    // Fragment exceeding MAX_RICH_BYTES inside a <= 2x envelope is clamped on a UTF-8 boundary.
+    let mut oversized = String::with_capacity(MAX_RICH_BYTES + 16);
+    for _ in 0..(MAX_RICH_BYTES - 1) {
+        oversized.push('b');
+    }
+    oversized.push('🦀');
+    oversized.push('z');
+    let packed_over = pack_cf_html(&oversized);
+    assert!(packed_over.len() <= MAX_RICH_BYTES * 2);
+    let clamped = unpack_cf_html(packed_over.as_bytes()).expect("oversized fragment clamps");
+    assert_eq!(clamped.len(), MAX_RICH_BYTES - 1);
+    drop(packed_over);
+    drop(oversized);
+    drop(clamped);
+
+    // Truncation at MAX_RICH_BYTES * 2 backs up across a split multibyte code point.
+    let max_env = MAX_RICH_BYTES * 2;
+    let mut huge = vec![b'c'; max_env + 8];
+    huge[max_env - 1..max_env + 3].copy_from_slice("🦀".as_bytes());
+    let huge_unpacked = unpack_cf_html(&huge).expect("envelope truncation backs up cleanly");
+    assert_eq!(huge_unpacked.len(), MAX_RICH_BYTES);
+    drop(huge_unpacked);
+
+    // Genuinely invalid UTF-8 is still rejected (both within and beyond MAX_RICH_BYTES * 2).
+    assert_eq!(unpack_cf_html(b"<b>bad\xFF</b>"), None);
+    assert_eq!(unpack_cf_html(b"<b>truncated\xF0\x9F"), None);
+    huge[12] = 0xFF;
+    assert_eq!(unpack_cf_html(&huge), None);
+    huge[12] = b'c';
+    huge[max_env - 1] = 0xC3;
+    huge[max_env] = b'x';
+    assert_eq!(unpack_cf_html(&huge), None);
+    // Multi-byte lead sequence whose first byte past the boundary is a continuation byte (0xA6)
+    // but whose remaining bytes are malformed, NUL-terminated, or hit EOF.
+    huge[max_env - 2..max_env + 2].copy_from_slice(&[0xF0, 0x9F, 0xA6, 0xFF]);
+    assert_eq!(unpack_cf_html(&huge), None);
+    huge[max_env - 2..max_env + 2].copy_from_slice(&[0xF0, 0x9F, 0xA6, 0x00]);
+    assert_eq!(unpack_cf_html(&huge), None);
+    assert_eq!(unpack_cf_html(&huge[..max_env + 1]), None);
+    huge[max_env - 2..max_env + 2].copy_from_slice(&[0xF0, 0x9F, 0xFF, 0x80]);
+    assert_eq!(unpack_cf_html(&huge), None);
 }

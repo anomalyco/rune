@@ -10,21 +10,27 @@ use rune_core::linux_x11::{
 
 use super::super::{
     IncrReceiveStep, IncrReceiver, X11_TEXT_PROBE_ORDER, x11_filter_advertised_targets,
-    x11_normalize_text_bytes, x11_selection_atom,
+    x11_matches_selection_notify, x11_normalize_text_bytes, x11_selection_atom,
 };
 use super::{INCR_TOTAL_TIMEOUT, READ_TIMEOUT, X11State};
 use crate::clipboard::offer::{SelectionKind, is_plain_text_mime, match_mime};
 use crate::pipe::timeout_ms;
 
 impl X11State {
+    fn clear_read_property(&self, prop_atom: u32) {
+        self.conn.delete_property(self.window, prop_atom).ok();
+        self.conn.flush().ok();
+    }
+
     fn convert_and_read(&mut self, selection: u32, target: u32, max_bytes: usize) -> Option<(u32, Vec<u8>)> {
-        self.conn.delete_property(self.window, self.atoms.prop_data).ok();
+        let prop_atom = self.next_read_property();
+        self.conn.delete_property(self.window, prop_atom).ok();
         self.conn
             .convert_selection(
                 self.window,
                 selection,
                 target,
-                self.atoms.prop_data,
+                prop_atom,
                 x11::CURRENT_TIME,
             )
             .ok()?;
@@ -38,45 +44,65 @@ impl X11State {
         loop {
             while let Ok(Some(ev)) = self.conn.poll_for_event() {
                 if rune_core::time::now() >= deadline {
+                    self.clear_read_property(prop_atom);
                     return None;
                 }
                 match ev {
-                    XEvent::SelectionNotify(sn)
-                        if sn.requestor == self.window && sn.selection == selection =>
-                    {
-                        if sn.property == x11::NONE {
-                            return None;
-                        }
-                        let reply = self
-                            .conn
-                            .get_property(true, self.window, sn.property, AtomEnum::ANY, 0, long_length)
-                            .ok()?
-                            .reply()
-                            .ok()?;
-                        if reply.type_ == self.atoms.incr {
-                            incr = Some((sn.target, IncrReceiver::new(max_bytes)));
-                            deadline = (rune_core::time::now() + READ_TIMEOUT).min(total_deadline);
-                            self.conn.flush().ok();
-                        } else if reply.bytes_after == 0 && reply.value.len() <= max_bytes {
-                            return Some((reply.type_, reply.value));
-                        } else {
-                            return None;
+                    XEvent::SelectionNotify(sn) if incr.is_none() => {
+                        match x11_matches_selection_notify(
+                            sn.requestor,
+                            sn.selection,
+                            sn.target,
+                            sn.property,
+                            self.window,
+                            selection,
+                            target,
+                            prop_atom,
+                            x11::NONE,
+                        ) {
+                            None => self.handle_event(XEvent::SelectionNotify(sn)),
+                            Some(false) => return None,
+                            Some(true) => {
+                                let Some(reply) = self
+                                    .conn
+                                    .get_property(true, self.window, prop_atom, AtomEnum::ANY, 0, long_length)
+                                    .ok()
+                                    .and_then(|c| c.reply().ok())
+                                else {
+                                    self.clear_read_property(prop_atom);
+                                    return None;
+                                };
+                                if reply.type_ == self.atoms.incr {
+                                    incr = Some((sn.target, IncrReceiver::new(max_bytes)));
+                                    deadline = (rune_core::time::now() + READ_TIMEOUT).min(total_deadline);
+                                    self.conn.flush().ok();
+                                } else if reply.bytes_after == 0 && reply.value.len() <= max_bytes {
+                                    return Some((reply.type_, reply.value));
+                                } else {
+                                    self.clear_read_property(prop_atom);
+                                    return None;
+                                }
+                            }
                         }
                     }
                     XEvent::PropertyNotify(pn)
                         if incr.is_some()
                             && pn.window == self.window
-                            && pn.atom == self.atoms.prop_data
+                            && pn.atom == prop_atom
                             && pn.state == Property::NEW_VALUE =>
                     {
-                        let reply = self
+                        let Some(reply) = self
                             .conn
-                            .get_property(true, self.window, self.atoms.prop_data, AtomEnum::ANY, 0, long_length)
-                            .ok()?
-                            .reply()
-                            .ok()?;
+                            .get_property(true, self.window, prop_atom, AtomEnum::ANY, 0, long_length)
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                        else {
+                            self.clear_read_property(prop_atom);
+                            return None;
+                        };
                         self.conn.flush().ok();
                         if reply.bytes_after != 0 {
+                            self.clear_read_property(prop_atom);
                             return None;
                         }
                         let Some((ty, rx)) = incr.as_mut() else {
@@ -95,7 +121,10 @@ impl X11State {
                                 }
                                 return None;
                             }
-                            IncrReceiveStep::TooLarge => return None,
+                            IncrReceiveStep::TooLarge => {
+                                self.clear_read_property(prop_atom);
+                                return None;
+                            }
                         }
                     }
                     other => self.handle_event(other),
@@ -103,12 +132,14 @@ impl X11State {
             }
             let rem = deadline.saturating_duration_since(rune_core::time::now());
             if rem.is_zero() {
+                self.clear_read_property(prop_atom);
                 return None;
             }
             let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
             // SAFETY: `fd` is the live X11 socket owned by `self.conn`.
             let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms(rem)) };
             if ret < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                self.clear_read_property(prop_atom);
                 return None;
             }
         }

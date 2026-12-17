@@ -191,6 +191,10 @@ mod data_control_keep_alive_tests {
     struct MockState {
         selection_text: String,
         primary_supported: bool,
+        seat_version: u32,
+        ignore_sync_after: Option<usize>,
+        seat_releases: usize,
+        sync_count: usize,
         connects: usize,
         disconnects: usize,
         owned_source: Option<u32>,
@@ -215,11 +219,30 @@ mod data_control_keep_alive_tests {
                 state: Arc::new(Mutex::new(MockState {
                     selection_text: initial_text.into(),
                     primary_supported,
+                    seat_version: 5,
                     ..MockState::default()
                 })),
                 changed: Arc::new(Condvar::new()),
                 threads: Mutex::new(Vec::new()),
             })
+        }
+
+        fn with_seat_version(initial_text: &str, seat_version: u32) -> Arc<Self> {
+            let mock = Self::with_primary(initial_text, true);
+            mock.state.lock().unwrap().seat_version = seat_version;
+            mock
+        }
+
+        fn set_ignore_sync_after(&self, limit: Option<usize>) {
+            self.state.lock().unwrap().ignore_sync_after = limit;
+        }
+
+        fn seat_releases(&self) -> usize {
+            self.state.lock().unwrap().seat_releases
+        }
+
+        fn sync_count(&self) -> usize {
+            self.state.lock().unwrap().sync_count
         }
 
         fn set_text(&self, text: &str) {
@@ -302,8 +325,10 @@ mod data_control_keep_alive_tests {
                 let mut fds = VecDeque::new();
                 let mut registries = HashSet::new();
                 let mut managers = HashSet::new();
+                let mut seats = HashSet::new();
                 let mut devices = HashSet::new();
                 let mut offers = HashSet::new();
+                let mut syncs = 0usize;
                 // Server-allocated Wayland IDs must start at WL_SERVER_ID_START (0xff00_0000).
                 let mut next_offer_id: u32 = 0xff00_0000;
                 let sfd = server.as_raw_fd();
@@ -358,9 +383,10 @@ mod data_control_keep_alive_tests {
                             if sender == 1 && opcode == 1 && payload.len() >= 4 {
                                 let reg_id = u32_at(payload, 0);
                                 registries.insert(reg_id);
+                                let seat_version = state.lock().unwrap().seat_version;
                                 for (name, iface, ver) in [
                                     (1u32, "ext_data_control_manager_v1", 1u32),
-                                    (2u32, "wl_seat", 5u32),
+                                    (2u32, "wl_seat", seat_version),
                                 ] {
                                     let mut p = Vec::new();
                                     push_u32(&mut p, name);
@@ -369,9 +395,17 @@ mod data_control_keep_alive_tests {
                                     send_msg(&mut server, reg_id, 0, &p).ok();
                                 }
                             } else if sender == 1 && opcode == 0 && payload.len() >= 4 {
-                                let cb_id = u32_at(payload, 0);
-                                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
-                                send_msg(&mut server, 1, 1, &cb_id.to_ne_bytes()).ok();
+                                syncs += 1;
+                                let ignore = {
+                                    let mut s = state.lock().unwrap();
+                                    s.sync_count += 1;
+                                    s.ignore_sync_after.is_some_and(|limit| syncs > limit)
+                                };
+                                if !ignore {
+                                    let cb_id = u32_at(payload, 0);
+                                    send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
+                                    send_msg(&mut server, 1, 1, &cb_id.to_ne_bytes()).ok();
+                                }
                             } else if registries.contains(&sender)
                                 && opcode == 0
                                 && payload.len() >= 8
@@ -382,8 +416,12 @@ mod data_control_keep_alive_tests {
                                     let new_id = u32_at(payload, after_str + 4);
                                     if iface == "ext_data_control_manager_v1" {
                                         managers.insert(new_id);
+                                    } else if iface == "wl_seat" {
+                                        seats.insert(new_id);
                                     }
                                 }
+                            } else if seats.contains(&sender) && opcode == 3 {
+                                state.lock().unwrap().seat_releases += 1;
                             } else if managers.contains(&sender)
                                 && opcode == 1
                                 && payload.len() >= 8
@@ -605,5 +643,82 @@ mod data_control_keep_alive_tests {
             DataControlBoard::open_primary_with_connection(conn).is_none(),
             "compositor omitting initial primary_selection must fall back instead of silently dropping writes"
         );
+    }
+
+    #[test]
+    fn data_control_skips_wl_seat_release_on_v4_and_sends_it_on_v5() {
+        if !wayland_available() {
+            return;
+        }
+        for (version, expected_releases) in [(4u32, 0usize), (5u32, 1usize)] {
+            let mock = MockCompositor::with_seat_version("", version);
+            let conn = mock.connect().expect("connect mock compositor");
+            let board = DataControlBoard::open_with_connection(conn).expect("open data control");
+            drop(board);
+            assert!(mock.wait_disconnects(1, Duration::from_secs(2)));
+            assert_eq!(mock.seat_releases(), expected_releases, "wl_seat v{version}");
+        }
+    }
+
+    #[test]
+    fn roundtrip_bounded_times_out_and_joins_on_stalled_compositor() {
+        if !wayland_available() {
+            return;
+        }
+        use rune_core::linux_wayland::protocol::{wl_callback, wl_registry};
+        use rune_core::linux_wayland::{Dispatch, QueueHandle};
+
+        struct SyncState;
+        impl Dispatch<wl_registry::WlRegistry, ()> for SyncState {
+            fn event(
+                _: &mut Self,
+                _: &wl_registry::WlRegistry,
+                _: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for SyncState {
+            fn event(
+                _: &mut Self,
+                _: &wl_callback::WlCallback,
+                event: wl_callback::Event,
+                done: &Arc<AtomicBool>,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(event, wl_callback::Event::Done { .. }) {
+                    done.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let mock = MockCompositor::with_seat_version("", 4);
+        // Stall on the very first wl_display.sync (answer zero syncs).
+        mock.set_ignore_sync_after(Some(0));
+        let conn = mock.connect().expect("connect mock compositor");
+        let started = rune_core::time::now();
+        let worker = std::thread::spawn(move || {
+            let mut queue = conn.new_event_queue::<SyncState>();
+            let qh = queue.handle();
+            let registry = conn.display().get_registry(&qh, ());
+            let mut state = SyncState;
+            let ok = super::super::protocol::roundtrip_bounded(
+                &conn,
+                &mut queue,
+                &mut state,
+                Duration::from_millis(60),
+            );
+            drop((registry, queue, conn));
+            ok
+        });
+        let ok = worker.join().expect("roundtrip thread should join cleanly");
+        let elapsed = started.elapsed();
+        assert!(!ok, "stalled compositor sync must fail via bounded timeout");
+        assert!(elapsed < Duration::from_secs(1), "bounded roundtrip took {elapsed:?}");
+        assert!(mock.wait_disconnects(1, Duration::from_secs(2)));
+        assert!(mock.sync_count() >= 1);
     }
 }

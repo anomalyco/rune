@@ -506,10 +506,29 @@ pub(crate) fn pack_cf_html(fragment: &str) -> String {
 /// out-of-bounds offsets from other apps.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn unpack_cf_html(raw: &[u8]) -> Option<String> {
-    let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len()).min(MAX_RICH_BYTES);
-    let raw = &raw[..len];
-    if raw.is_empty() { return None; }
-    let text = std::str::from_utf8(raw).ok()?;
+    const MAX_ENVELOPE_BYTES: usize = MAX_RICH_BYTES * 2;
+    let scan_len = raw.len().min(MAX_ENVELOPE_BYTES + 1);
+    let nul_or_end = raw[..scan_len].iter().position(|&b| b == 0).unwrap_or(scan_len);
+    if nul_or_end == 0 { return None; }
+    let text = if nul_or_end > MAX_ENVELOPE_BYTES {
+        match std::str::from_utf8(&raw[..MAX_ENVELOPE_BYTES]) {
+            Ok(text) => text,
+            Err(err) if err.error_len().is_none() => {
+                let valid = err.valid_up_to();
+                let tail = &raw[valid..raw.len().min(valid + 4)];
+                let starts_valid = match std::str::from_utf8(tail) {
+                    Ok(_) => true,
+                    Err(tail_err) => tail_err.valid_up_to() > 0,
+                };
+                if !starts_valid { return None; }
+                std::str::from_utf8(&raw[..valid]).ok()?
+            }
+            Err(_) => return None,
+        }
+    } else {
+        std::str::from_utf8(&raw[..nul_or_end]).ok()?
+    };
+    if text.is_empty() { return None; }
 
     let (mut start_html, mut end_html, mut start_frag, mut end_frag) = (None, None, None, None);
     let mut header_end = 0;
@@ -534,20 +553,20 @@ pub(crate) fn unpack_cf_html(raw: &[u8]) -> Option<String> {
         (s >= header_end && s <= e && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e)).then(|| &text[s..e])
     };
     if let (Some(s), Some(e)) = (start_frag, end_frag) && let Some(frag) = slice(s, e) && !frag.is_empty() {
-        return Some(frag.to_owned());
+        return Some(clamp_utf8(frag, MAX_RICH_BYTES).to_owned());
     }
     const START_MARK: &str = "<!--StartFragment-->";
     const END_MARK: &str = "<!--EndFragment-->";
     if let Some(s) = text.find(START_MARK).map(|i| i + START_MARK.len())
         && let Some(e) = text[s..].find(END_MARK).map(|i| s + i)
     {
-        return Some(text[s..e].to_owned());
+        return Some(clamp_utf8(&text[s..e], MAX_RICH_BYTES).to_owned());
     }
     if let (Some(s), Some(e)) = (start_html, end_html) && let Some(doc) = slice(s, e) && !doc.is_empty() {
-        return Some(doc.to_owned());
+        return Some(clamp_utf8(doc, MAX_RICH_BYTES).to_owned());
     }
     let body = if saw_header { &text[header_end..] } else { text }.trim();
-    (!body.is_empty()).then(|| body.to_owned())
+    (!body.is_empty()).then(|| clamp_utf8(body, MAX_RICH_BYTES).to_owned())
 }
 
 /// Browsers and WebKit read pasteboard HTML without a charset declaration as Latin-1; prepend

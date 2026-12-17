@@ -12,6 +12,7 @@ use rune_core::linux_x11::{
 use super::super::{
     IncrSender, x11_advertised_metadata_atoms, x11_encode_string_target, x11_offered_target_names,
     x11_reply_type_atom, x11_resolve_target_mime, x11_should_clear_ownership,
+    x11_unwatched_incr_windows,
 };
 use super::{ActiveIncr, MAX_ACTIVE_INCR, OUTGOING_INCR_TOTAL_TIMEOUT, READ_TIMEOUT, X11State};
 
@@ -110,6 +111,7 @@ impl X11State {
             .change_property32(PropMode::REPLACE, requestor, prop, self.atoms.incr, &[size_hint])
             .is_err()
         {
+            self.unwatch_incr_windows([requestor]);
             return false;
         }
         let now = rune_core::time::now();
@@ -162,11 +164,36 @@ impl X11State {
         true
     }
 
+    fn unwatch_incr_windows(&self, removed: impl IntoIterator<Item = u32>) {
+        let windows = x11_unwatched_incr_windows(
+            self.window,
+            removed,
+            self.incrs.keys().map(|&(win, _)| win),
+        );
+        if windows.is_empty() {
+            return;
+        }
+        let aux = ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT);
+        for window in windows {
+            self.conn.change_window_attributes(window, &aux).ok();
+        }
+        self.conn.flush().ok();
+    }
+
+    pub(super) fn clear_all_incrs(&mut self) {
+        if self.incrs.is_empty() {
+            return;
+        }
+        let removed: Vec<u32> = self.incrs.drain().map(|((win, _), _)| win).collect();
+        self.unwatch_incr_windows(removed);
+    }
+
     fn handle_property_delete(&mut self, window: u32, atom: u32) {
         let now = rune_core::time::now();
         let Some(active) = self.incrs.get_mut(&(window, atom)) else { return };
         if now >= active.total_deadline {
             self.incrs.remove(&(window, atom));
+            self.unwatch_incr_windows([window]);
             return;
         }
         let chunk = active.sender.next_chunk().to_vec();
@@ -177,12 +204,21 @@ impl X11State {
         self.conn.flush().ok();
         if done {
             self.incrs.remove(&(window, atom));
+            self.unwatch_incr_windows([window]);
         }
     }
 
     pub(in crate::clipboard::x11) fn prune_stale_incrs(&mut self) {
         let now = rune_core::time::now();
-        self.incrs.retain(|_, v| v.deadline > now && v.total_deadline > now);
+        let mut removed = Vec::new();
+        self.incrs.retain(|&(win, _), v| {
+            let keep = v.deadline > now && v.total_deadline > now;
+            if !keep {
+                removed.push(win);
+            }
+            keep
+        });
+        self.unwatch_incr_windows(removed);
     }
 
     pub(in crate::clipboard::x11) fn handle_event(&mut self, ev: XEvent) {
@@ -193,7 +229,7 @@ impl X11State {
                     if let Some(old) = self.owned.take() {
                         old.offer.fire_lost();
                     }
-                    self.incrs.clear();
+                    self.clear_all_incrs();
                 }
             }
             XEvent::PropertyNotify(pn) if pn.state == Property::DELETE => {

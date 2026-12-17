@@ -6,6 +6,7 @@
 #[cfg(any(target_os = "ios", test))]
 use rune_core::Waker;
 
+use super::request::{InFlightWriteGuard, TrackedRequest};
 use super::retire::{ControlMsg, RetireContext, RetireOutcome, RetireSlot};
 use super::*;
 
@@ -36,8 +37,8 @@ impl SelectionOwnership {
 
 const FORBID_TEST_MSG: &str = "unit test reached the OS clipboard; install a test clipboard (`rt.use_clipboard` or `Client::use_memory`)";
 
-fn classify_request(req: &Request) -> ControlMsg {
-    match req {
+fn classify_request(msg: &TrackedRequest) -> ControlMsg {
+    match msg.request {
         Request::Wake => ControlMsg::Wake,
         Request::Shutdown => ControlMsg::Shutdown,
         _ => ControlMsg::Work,
@@ -45,13 +46,13 @@ fn classify_request(req: &Request) -> ControlMsg {
 }
 
 struct WorkerRetire {
-    ctx: RetireContext<Request>,
+    ctx: RetireContext<TrackedRequest>,
     in_flight_writes: Arc<AtomicU64>,
     initial_mutation_gen: u64,
 }
 
 pub(super) struct WorkerSlot {
-    slot: RetireSlot<Request>,
+    slot: RetireSlot<TrackedRequest>,
     /// Write-only generation for `WriteStamp::superseded()` (never advanced by `Request::Clear`).
     latest_write: Arc<AtomicU64>,
     /// Mutation generation advanced by every write, clear, or supersede for `ReadPrefetched`.
@@ -80,9 +81,11 @@ impl WorkerSlot {
                     let in_flight_writes = Arc::clone(&in_flight_writes);
                     move |recv, ctx| {
                         run_worker(
-                            recv,
+                            WorkerInbox::Tracked {
+                                recv,
+                                retire: WorkerRetire { ctx, in_flight_writes, initial_mutation_gen },
+                            },
                             move || open(),
-                            Some(WorkerRetire { ctx, in_flight_writes, initial_mutation_gen }),
                         );
                     }
                 },
@@ -97,10 +100,10 @@ impl WorkerSlot {
     }
 
     fn send_tracked(
-        sender: &mpsc::Sender<Request>,
+        sender: &mpsc::Sender<TrackedRequest>,
         latest_write: &AtomicU64,
         mutation_gen: &AtomicU64,
-        in_flight_writes: &AtomicU64,
+        in_flight_writes: &Arc<AtomicU64>,
         request: Request,
     ) -> Option<Request> {
         let is_write = matches!(request, Request::Write(..) | Request::WriteDirect { .. });
@@ -108,18 +111,15 @@ impl WorkerSlot {
         if is_write {
             latest_write.fetch_add(1, Ordering::AcqRel);
         }
-        if is_mutating {
+        let guard = if is_mutating {
             mutation_gen.fetch_add(1, Ordering::AcqRel);
-            in_flight_writes.fetch_add(1, Ordering::AcqRel);
-        }
-        match sender.send(request) {
+            Some(InFlightWriteGuard::acquire(in_flight_writes))
+        } else {
+            None
+        };
+        match sender.send(TrackedRequest { request, _guard: guard }) {
             Ok(()) => None,
-            Err(err) => {
-                if is_mutating {
-                    in_flight_writes.fetch_sub(1, Ordering::AcqRel);
-                }
-                Some(err.0)
-            }
+            Err(err) => Some(err.0.into_parts().0),
         }
     }
 
@@ -169,13 +169,10 @@ impl WorkerSlot {
             let generation = self.latest_write.fetch_add(1, Ordering::AcqRel) + 1;
             copy.stamp(generation, Arc::clone(&self.latest_write), revision_before);
             self.mutation_gen.fetch_add(1, Ordering::AcqRel);
-            self.in_flight_writes.fetch_add(1, Ordering::AcqRel);
-            match sender.send(Request::Write(copy, notify)) {
+            let guard = Some(InFlightWriteGuard::acquire(&self.in_flight_writes));
+            match sender.send(TrackedRequest { request: Request::Write(copy, notify), _guard: guard }) {
                 Ok(()) => None,
-                Err(err) => {
-                    self.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
-                    Some(err.0)
-                }
+                Err(err) => Some(err.0.into_parts().0),
             }
         });
         if let Some(rejected) = rejected {
@@ -210,13 +207,13 @@ impl WorkerSlot {
             self.latest_write.fetch_add(1, Ordering::AcqRel);
             self.mutation_gen.fetch_add(1, Ordering::AcqRel);
             if let Some(tx) = sender {
-                tx.send(Request::SupersedeWrite).ok();
+                tx.send(TrackedRequest::untracked(Request::SupersedeWrite)).ok();
             }
         });
     }
 
     pub(super) fn set_keep_alive(&self, keep_alive: Option<Duration>) {
-        self.slot.set_keep_alive(keep_alive, Request::Wake);
+        self.slot.set_keep_alive(keep_alive, TrackedRequest::untracked(Request::Wake));
     }
 
     pub(super) fn keep_alive(&self) -> Option<Duration> {
@@ -224,7 +221,7 @@ impl WorkerSlot {
     }
 
     pub(super) fn shutdown(&self) {
-        self.slot.shutdown(Request::Shutdown);
+        self.slot.shutdown(TrackedRequest::untracked(Request::Shutdown));
     }
 
     #[cfg(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "android"))))]
@@ -250,7 +247,9 @@ impl WorkerSlot {
     #[cfg(any(target_os = "ios", test))]
     fn queue_read(&self, purpose: Purpose, reply: mpsc::Sender<Reply>, wake: Waker) -> bool {
         self.slot.with_sender(|sender| {
-            sender.is_some_and(|tx| tx.send(Request::Read { purpose, reply, wake }).is_ok())
+            sender.is_some_and(|tx| {
+                tx.send(TrackedRequest::untracked(Request::Read { purpose, reply, wake })).is_ok()
+            })
         })
     }
 
@@ -274,7 +273,7 @@ impl WorkerSlot {
             let latest = self.mutation_gen.load(Ordering::Acquire);
             if in_flight > 0 || latest != write_gen {
                 if let Some(tx) = sender {
-                    return match tx.send(Request::Read { purpose, reply, wake }) {
+                    return match tx.send(TrackedRequest::untracked(Request::Read { purpose, reply, wake })) {
                         Ok(()) => Decision::Queued,
                         Err(_) => Decision::Immediate(None),
                     };
@@ -282,19 +281,19 @@ impl WorkerSlot {
                 return Decision::SpawnRead(purpose, reply, wake);
             }
             if let Some(tx) = sender {
-                match tx.send(Request::ReadPrefetched {
+                match tx.send(TrackedRequest::untracked(Request::ReadPrefetched {
                     purpose,
                     content,
                     revision,
                     write_gen,
                     reply,
                     wake,
-                }) {
+                })) {
                     Ok(()) => return Decision::Queued,
-                    Err(mpsc::SendError(Request::ReadPrefetched { content, .. })) => {
-                        return Decision::Immediate(content);
-                    }
-                    Err(_) => return Decision::Immediate(None),
+                    Err(mpsc::SendError(tracked)) => match tracked.request {
+                        Request::ReadPrefetched { content, .. } => return Decision::Immediate(content),
+                        _ => return Decision::Immediate(None),
+                    },
                 }
             }
             Decision::Immediate(content)
@@ -334,10 +333,12 @@ impl WorkerSlot {
         let pre = self.slot.with_existing_sender(|sender| {
             if self.in_flight_writes.load(Ordering::Acquire) > 0 {
                 if let Some(tx) = sender {
-                    return PreCheck::Done(match tx.send(Request::Read { purpose, reply, wake }) {
-                        Ok(()) => native::IosSyncPaste::Queued,
-                        Err(_) => native::IosSyncPaste::Immediate(None),
-                    });
+                    return PreCheck::Done(
+                        match tx.send(TrackedRequest::untracked(Request::Read { purpose, reply, wake })) {
+                            Ok(()) => native::IosSyncPaste::Queued,
+                            Err(_) => native::IosSyncPaste::Immediate(None),
+                        },
+                    );
                 }
                 return PreCheck::SpawnRead(purpose, reply, wake);
             }
@@ -409,7 +410,7 @@ impl Worker {
         let (sender, recv) = mpsc::channel();
         let (done, completed) = mpsc::channel();
         let handle = std::thread::Builder::new().name("rune-clipboard".into()).spawn(move || {
-            run_worker(recv, open, None);
+            run_worker(WorkerInbox::Untracked(recv), open);
             // Backend dropped (including Linux handoff) before acknowledging completion.
             done.send(()).ok();
         }).expect("clipboard worker");
@@ -474,26 +475,67 @@ fn reply_no_clipboard(request: Request) {
     }
 }
 
-struct InFlightWriteGuard<'a>(Option<&'a AtomicU64>);
-impl Drop for InFlightWriteGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(counter) = self.0 {
-            counter.fetch_sub(1, Ordering::AcqRel);
+enum WorkerInbox {
+    Tracked { recv: mpsc::Receiver<TrackedRequest>, retire: WorkerRetire },
+    #[cfg(test)]
+    Untracked(mpsc::Receiver<Request>),
+}
+
+impl WorkerInbox {
+    fn initial_mutation_gen(&self) -> u64 {
+        match self {
+            Self::Tracked { retire, .. } => retire.initial_mutation_gen,
+            #[cfg(test)]
+            Self::Untracked(_) => 0,
+        }
+    }
+
+    fn retire(&self) -> Option<&WorkerRetire> {
+        match self {
+            Self::Tracked { retire, .. } => Some(retire),
+            #[cfg(test)]
+            Self::Untracked(_) => None,
+        }
+    }
+
+    fn try_retire(&self, idle_since: Instant) -> Option<RetireOutcome<TrackedRequest>> {
+        match self {
+            Self::Tracked { recv, retire } => Some(retire.ctx.try_retire(
+                recv,
+                idle_since,
+                |slot_ka| slot_ka.filter(|_| retire.in_flight_writes.load(Ordering::Acquire) == 0),
+                classify_request,
+            )),
+            #[cfg(test)]
+            Self::Untracked(_) => None,
+        }
+    }
+
+    fn recv(&self, deadline: Option<Instant>) -> Result<TrackedRequest, mpsc::RecvTimeoutError> {
+        fn wait<T>(rx: &mpsc::Receiver<T>, deadline: Option<Instant>) -> Result<T, mpsc::RecvTimeoutError> {
+            match deadline {
+                Some(at) => rx.recv_timeout(at.saturating_duration_since(rune_core::time::now())),
+                None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            }
+        }
+        match self {
+            Self::Tracked { recv, .. } => wait(recv, deadline),
+            #[cfg(test)]
+            Self::Untracked(recv) => wait(recv, deadline).map(TrackedRequest::untracked),
         }
     }
 }
 
 fn run_worker<B: Backend>(
-    recv: mpsc::Receiver<Request>,
+    inbox: WorkerInbox,
     mut open: impl FnMut() -> Option<B>,
-    retire: Option<WorkerRetire>,
 ) {
     let mut clipboard: Option<B> = None;
-    let mut core = Core::with_mutation_gen(retire.as_ref().map_or(0, |ctx| ctx.initial_mutation_gen));
+    let mut core = Core::with_mutation_gen(inbox.initial_mutation_gen());
     let mut idle_since: Option<Instant> = None;
-    let mut pending: Option<Request> = None;
+    let mut pending: Option<TrackedRequest> = None;
     loop {
-        let request = if let Some(req) = pending.take() {
+        let tracked = if let Some(req) = pending.take() {
             req
         } else {
             let now = rune_core::time::now();
@@ -505,17 +547,15 @@ fn run_worker<B: Backend>(
             }
             let retire_at = (!busy)
                 .then(|| {
-                    let keep_alive = retire.as_ref()?.ctx.keep_alive()?;
+                    let keep_alive = inbox.retire()?.ctx.keep_alive()?;
                     idle_since.unwrap_or(now).checked_add(keep_alive)
                 })
                 .flatten();
-            if let (Some(r), Some(at)) = (&retire, retire_at) && now >= at {
-                match r.ctx.try_retire(
-                    &recv,
-                    idle_since.unwrap_or(now),
-                    |slot_ka| slot_ka.filter(|_| r.in_flight_writes.load(Ordering::Acquire) == 0),
-                    classify_request,
-                ) {
+            if let Some(at) = retire_at
+                && now >= at
+                && let Some(outcome) = inbox.try_retire(idle_since.unwrap_or(now))
+            {
+                match outcome {
                     RetireOutcome::Exit => break,
                     RetireOutcome::Request(req) => { pending = Some(req); continue; }
                     RetireOutcome::Stay => continue,
@@ -525,32 +565,34 @@ fn run_worker<B: Backend>(
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            let received = match deadline {
-                Some(at) => recv.recv_timeout(at.saturating_duration_since(rune_core::time::now())),
-                None => recv.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-            };
+            let received = inbox.recv(deadline);
             if let Some(cb) = &mut clipboard {
                 core.tick(cb);
             }
             match received {
-                Ok(Request::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Ok(Request::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                Ok(tracked) => match &tracked.request {
+                    Request::Shutdown => break,
+                    Request::Wake => {
+                        if clipboard.as_ref().is_some_and(|cb| !cb.is_alive()) {
+                            clipboard = None;
+                        }
+                        continue;
+                    }
+                    _ => tracked,
+                },
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
                     if clipboard.as_ref().is_some_and(|cb| !cb.is_alive()) {
                         clipboard = None;
                     }
                     continue;
                 }
-                Ok(request) => request,
             }
         };
+        let (request, _write_guard) = tracked.into_parts();
         if matches!(request, Request::Shutdown) { break; }
         if matches!(request, Request::Wake) { continue; }
         let is_mutating = request.is_mutating();
-        let _write_guard = InFlightWriteGuard(
-            is_mutating
-                .then(|| retire.as_ref().map(|ctx| &*ctx.in_flight_writes))
-                .flatten(),
-        );
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
         if matches!(request, Request::SupersedeWrite) && clipboard.is_none() && core.is_idle() {
             core.mutation_gen = core.mutation_gen.wrapping_add(1);
@@ -567,9 +609,11 @@ fn run_worker<B: Backend>(
         if clipboard.as_ref().is_some_and(|cb| !cb.is_alive()) { clipboard = None; }
         if clipboard.is_none() {
             clipboard = open();
-            if let (Some(cb), Some(r)) = (&mut clipboard, &retire) {
+            if let (Some(cb), Some(r)) = (&mut clipboard, inbox.retire()) {
                 let wake_tx = r.ctx.wake_sender();
-                cb.set_ownership_wake(Arc::new(move || { wake_tx.send(Request::Wake).ok(); }));
+                cb.set_ownership_wake(Arc::new(move || {
+                    wake_tx.send(TrackedRequest::untracked(Request::Wake)).ok();
+                }));
             }
         }
         let Some(cb) = &mut clipboard else {
@@ -587,16 +631,10 @@ fn run_worker<B: Backend>(
             idle_since = Some(rune_core::time::now());
         }
     }
-    if let Some(ctx) = &retire {
-        if let Some(req) = pending.take() && req.is_mutating() {
-            ctx.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
-        }
-        while let Ok(req) = recv.try_recv() {
-            if req.is_mutating() {
-                ctx.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-    }
+    // Dropping `pending` and `inbox` releases every unconsumed `InFlightWriteGuard` and closes the
+    // channel before backend teardown so concurrent callers also drop their guards on send failure.
+    drop(pending);
+    drop(inbox);
     if let Some(cb) = clipboard.as_mut() { core.clear(cb, None); }
     drop(clipboard);
 }
