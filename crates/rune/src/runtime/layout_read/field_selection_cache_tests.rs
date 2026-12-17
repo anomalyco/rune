@@ -93,6 +93,17 @@ fn init_without_bg_fill<S: 'static>(rt: &mut Runtime<S>) {
     rt.build();
 }
 
+fn settle_frames<S: 'static>(rt: &mut Runtime<S>, max_frames: usize, label: &str) {
+    let mut settled = false;
+    for _ in 0..max_frames {
+        if !rt.frame(1.0 / 60.0) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "{label}: frame transitions must settle within {max_frames} frames");
+}
+
 #[test]
 fn unchanged_frames_and_unrelated_commits_skip_range_queries_and_keep_unclipped_boxes() {
     struct State {
@@ -301,6 +312,10 @@ fn extension_threshold_drift_scroll_resize_dpr_zoom_and_style_match_uncached() {
     assert!(elem_single_scroll(&rt, "single") > 10.0);
     assert_seen_parity(&rt, &rt.state.seen.borrow(), "single", "single-line scrolled end");
 
+    // `single_line_offset` tracks the active caret (`focus`), so return the caret to byte 0
+    // first before restoring the forward `0..6` selection within the `90 pt` field.
+    rt.update(|s, _| s.single.set_caret(0));
+    rt.frame(1.0 / 60.0);
     rt.update(|s, _| s.single.set_selection(0, 6));
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
@@ -439,6 +454,8 @@ fn multi_caret_conceal_replace_bidi_preedit_focus_menu_secure_and_custom_measure
     });
     rt.frame(1.0 / 60.0);
     assert_cached_parity(&rt, "replace_ranges");
+    // Let the default 0.3 s SETTLE height spring from the 3-line -> 1-line edit finish.
+    settle_frames(&mut rt, 180, "replace_ranges");
     let _ = take_field_selection_range_queries();
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(take_field_selection_range_queries(), 0);
@@ -454,6 +471,7 @@ fn multi_caret_conceal_replace_bidi_preedit_focus_menu_secure_and_custom_measure
     });
     rt.frame(1.0 / 60.0);
     assert_cached_parity(&rt, "rtl byte_order");
+    settle_frames(&mut rt, 180, "rtl byte_order");
     let _ = take_field_selection_range_queries();
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(take_field_selection_range_queries(), 0);
