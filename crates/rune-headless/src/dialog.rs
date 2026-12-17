@@ -286,7 +286,7 @@ impl Dialog {
         } else {
             panel = panel.hit();
             if let (Some(close), false) = (self.close, self.close_disabled) {
-                panel = panel.on_escape_handler(close);
+                panel = panel.chain_on_escape_handler(close);
             }
         }
         let container = self

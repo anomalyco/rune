@@ -325,3 +325,73 @@ fn markdown_slots_uses_unique_hierarchical_keys_and_caps_depth() {
     #[cfg(target_arch = "wasm32")]
     check_deep_nesting_and_drop();
 }
+
+#[test]
+fn markdown_task_box_slot_chains_caller_press_and_key() {
+    struct App {
+        task_state: MarkdownTaskState,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let doc = MarkdownDocument::new(vec![MarkdownBlock::List {
+            ordered_start: None,
+            items: vec![MarkdownListItem {
+                task: Some((s.task_state, 114)),
+                blocks: vec![MarkdownBlock::Paragraph {
+                    inlines: vec![MarkdownInline::Text { text: "Ship".into(), source: 118..122 }],
+                    source: 118..122,
+                }],
+                source: 112..122,
+            }],
+            source: 112..122,
+        }]);
+        MarkdownSlots::new("doc")
+            .task_box_slot(|state, _| {
+                row()
+                    .size(24.0, 24.0)
+                    .on_press(|a: &mut App| a.log.push("caller-press"))
+                    .on_key(|a: &mut App, ev, _| {
+                        if matches!(&ev.key, Key::Text(t) if t == " ") {
+                            a.log.push("caller-key");
+                        }
+                        false
+                    })
+                    .child(text(state.marker()))
+            })
+            .on_task_toggle(|a: &mut App, _, next, _| {
+                a.task_state = next;
+                a.log.push("builder-toggle");
+            })
+            .build(&doc)
+    }
+
+    let mut rt = Runtime::new(
+        App { task_state: MarkdownTaskState::Open, log: Vec::new() },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let r = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("doc-task-114"))
+        .expect("task box")
+        .rect;
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    assert_eq!(rt.state.task_state, MarkdownTaskState::Done);
+    assert_eq!(rt.state.log, ["caller-press", "builder-toggle"]);
+
+    rt.state.log.clear();
+    rt.update(|_, tx| tx.focus("doc-task-114", true));
+    rt.frame(0.016);
+    rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.state.task_state, MarkdownTaskState::Open);
+    assert_eq!(rt.state.log, ["caller-key", "builder-toggle"]);
+}

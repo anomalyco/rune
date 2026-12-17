@@ -678,3 +678,63 @@ fn tab_strip_chains_caller_on_press_with_on_select() {
         "TabStrip must chain caller on_press before on_select instead of overwriting it"
     );
 }
+
+#[test]
+fn tab_strip_chains_close_button_press_and_tablist_key() {
+    #[derive(Default)]
+    struct App {
+        active: usize,
+        events: Vec<(&'static str, usize)>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        TabStrip::new("chain")
+            .selected(s.active)
+            .sibling_close(true)
+            .tablist(row().size(240.0, 32.0).on_key(|a: &mut App, ev, _| {
+                if ev.key == Key::Right {
+                    a.events.push(("caller-key", 0));
+                }
+                false
+            }))
+            .tab(TabStripItem::new("a", "Alpha").closable(true))
+            .tab(TabStripItem::new("b", "Beta").closable(true))
+            .render_tab(|st| row().size(80.0, 28.0).child(text(st.label)))
+            .render_close(|st| {
+                let idx = st.index;
+                row()
+                    .size(20.0, 20.0)
+                    .on_press(move |a: &mut App| a.events.push(("caller-close", idx)))
+                    .child(text("x"))
+            })
+            .on_select(|a: &mut App, i, _| {
+                a.active = i;
+                a.events.push(("select", i));
+            })
+            .on_close(|a: &mut App, i, _| a.events.push(("builder-close", i)))
+            .build()
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (260.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let rc = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("chain-close-0"))
+        .expect("close 0")
+        .rect;
+    let (cx, cy) = (rc[0] + rc[2] * 0.5, rc[1] + rc[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    assert_eq!(rt.state.events, [("caller-close", 0), ("builder-close", 0)]);
+
+    rt.state.events.clear();
+    rt.update(|_, tx| tx.focus("chain-tab-0", true));
+    rt.frame(0.016);
+    let mut t = 0.032;
+    send_key(&mut rt, Key::Right, Mods::default(), &mut t);
+    assert_eq!(rt.state.active, 1);
+    assert_eq!(rt.state.events, [("caller-key", 0), ("select", 1)]);
+}

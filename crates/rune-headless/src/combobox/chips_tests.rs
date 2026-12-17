@@ -687,3 +687,66 @@ fn chip_backspace_delete_without_remove_handler_keeps_focus_and_is_silent() {
     press(&mut rt, Key::Right, Mods::default());
     assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
 }
+
+#[test]
+fn chip_remove_bind_chains_caller_on_press_with_and_without_remove_handler() {
+    struct App {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        selected: Vec<String>,
+        with_remove: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let mut cb = Combobox::new("tags", &s.combo, &s.options, |a: &mut App| &mut a.combo)
+            .label("Tags")
+            .multiple(true)
+            .selected(&s.selected)
+            .render_chip_with(|_, remove| {
+                row().size(96.0, 24.0).child(
+                    remove.bind(
+                        el().size(20.0, 20.0)
+                            .on_press(|a: &mut App| a.log.push("caller-remove"))
+                            .child(text("x").a11y_hidden()),
+                    ),
+                )
+            });
+        if s.with_remove {
+            cb = cb.on_remove(|a: &mut App, _, _| a.log.push("builder-remove"));
+        }
+        root(cb.build(&mut layer), layer)
+    }
+
+    let app = App {
+        combo: ComboboxState::default(),
+        options: vec![ComboboxOption::new("alpha", "Alpha")],
+        selected: vec!["alpha".into()],
+        with_remove: true,
+        log: Vec::new(),
+    };
+    let mut rt = Runtime::new(app, view, (420.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let r = find_el(&rt, "tags-chip-remove-alpha").rect;
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.combo.is_open());
+    assert_eq!(rt.state.log, ["caller-remove", "builder-remove"]);
+
+    rt.update(|a, _| {
+        a.with_remove = false;
+        a.log.clear();
+    });
+    rt.frame(0.0);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.combo.is_open());
+    assert_eq!(rt.state.log, ["caller-remove"]);
+}

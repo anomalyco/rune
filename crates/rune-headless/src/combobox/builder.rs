@@ -457,7 +457,7 @@ impl ErasedCombobox {
                 self.current.clone()
             };
             let key = self.key.clone();
-            trigger = trigger.on_press(TxHandler::from_erased(move |mut s, tx| {
+            trigger = trigger.chain_on_press(TxHandler::from_erased(move |mut s, tx| {
                 let cleared = toggle_combobox(access(s.reborrow()), current.as_deref(), &key, tx);
                 if cleared && let Some(cb) = &search_change {
                     cb(s, "", tx);
@@ -520,7 +520,7 @@ impl ErasedCombobox {
             .on_edit_handler(EditLens::from_erased(pin_lens(move |s| {
                 edit_access(s).search_mut()
             })))
-            .on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
+            .chain_on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
                 let query = {
                     let state = change_access(s.reborrow());
                     on_combobox_search_change(
@@ -536,7 +536,7 @@ impl ErasedCombobox {
                     cb(s, &query, tx);
                 }
             }))
-            .on_input_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+            .chain_on_input_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
                 let cfg = ComboboxSearchKeyConfig {
                     close_on_choose,
                     backspace_remove: backspace_remove.as_deref(),
@@ -648,7 +648,7 @@ impl ErasedCombobox {
                                 visible_idx,
                             );
                         }))
-                        .on_press(TxHandler::from_erased(move |mut s, tx| {
+                        .chain_on_press(TxHandler::from_erased(move |mut s, tx| {
                             if close_on_choose {
                                 choose_access(s.reborrow()).close();
                             }
