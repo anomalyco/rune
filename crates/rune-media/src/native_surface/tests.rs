@@ -326,6 +326,7 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
     let surface = NativeSurface::new();
     surface.push_bytes(synthetic(16, 16, 0), 1).unwrap();
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    crate::register_wgsl_compiler();
     let shader = gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("overlap workload"),
         source: rune_gpu::ShaderSource::Wgsl(

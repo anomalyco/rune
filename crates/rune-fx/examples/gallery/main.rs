@@ -235,6 +235,7 @@ impl Ctx {
         let (backdrop, backdrop_view) = tex(&device, w, h, FMT, rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST);
         let out = Offscreen::with_format(&device, w, h, rune_gpu::TextureFormat::Rgba8Unorm);
         let pyramid = MaskPyramid::new(&device, w, h);
+        rune::wgpu::register_wgsl_compiler();
         let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("resolve"),
             source: rune_gpu::ShaderSource::Wgsl(include_str!("resolve.wgsl").into()),

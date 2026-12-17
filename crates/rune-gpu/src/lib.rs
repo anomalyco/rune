@@ -205,14 +205,15 @@ pub fn register_effects_metallib() {
     builtin_spv::register_effects_spv_library();
 }
 
-/// Registers Rune's native Metal runtime WGSL->MSL compiler hook when compiled on Apple with
-/// `metal-backend` and `metal-wgsl-compiler`.
+/// Bridges an installed [`wgsl_hooks`] table into Rune's native Metal runtime WGSL->MSL compiler
+/// hook when compiled on Apple with `metal-backend` and `metal-wgsl-compiler`.
 ///
-/// Called automatically by custom shader entry points (`ElementShader`, `Compositor` /
-/// `EffectCompositor`, color grading, and dev tooling) and by `metal::instance()` in debug/test
-/// builds or when `wgpu-metal-fallback` is enabled. Apps that only render Rune's 46 precompiled
-/// built-in shaders never call this, letting Thin LTO dead-strip `naga` from release binaries.
-/// No-op on non-Apple targets or when `metal-wgsl-compiler` is disabled.
+/// Callers providing the first-party compiler must install `rune-wgsl` first via
+/// [`wgsl_hooks::install_wgsl_hooks`] (or call `rune_render::register_wgsl_compiler()` /
+/// `rune::wgpu::register_wgsl_compiler()`). `metal::instance()` does not register it
+/// automatically, so apps that render only precompiled built-in shaders never reference
+/// `rune-wgsl` and let Thin LTO dead-strip it. No-op on non-Apple targets, when
+/// `metal-wgsl-compiler` is disabled, or when no hook table is installed.
 #[inline]
 pub fn register_metal_wgsl_compiler() {
     #[cfg(all(test, feature = "wgsl-compiler"))]
@@ -226,7 +227,7 @@ pub fn register_metal_wgsl_compiler() {
 /// Wires registered [`wgsl_hooks`] into the active native backend adapters (Metal on Apple, DX12
 /// on Windows, Vulkan on Linux/Android). Callers providing the first-party compiler install
 /// `rune-wgsl` first via [`wgsl_hooks::install_wgsl_hooks`] (or call
-/// `rune_render::register_wgsl_compiler()` / `rune::gpu::register_wgsl_compiler()`).
+/// `rune_render::register_wgsl_compiler()` / `rune::wgpu::register_wgsl_compiler()`).
 /// Lean apps using only precompiled built-in shaders never call this so Thin LTO strips
 /// `rune-wgsl`. No-op when `wgsl-compiler` is disabled or no hook table is installed.
 #[inline]
@@ -237,7 +238,7 @@ pub fn register_wgsl_compiler() {
     }
     register_metal_wgsl_compiler();
     #[cfg(all(target_os = "windows", feature = "wgsl-compiler"))]
-    if wgsl_hooks::wgsl_hooks_for(wgsl_hooks::HOOK_HLSL).is_some() {
+    if wgsl_hooks::get().is_some() {
         let _installed = dx12::shader::install_hook_bridge();
     }
 }

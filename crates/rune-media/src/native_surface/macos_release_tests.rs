@@ -71,6 +71,7 @@ fn begin_clear_pass<'e>(
 }
 
 fn encode_sample_texture(device: &rune_gpu::Device, texture: &rune_gpu::Texture, target: &Offscreen) -> rune_gpu::CommandEncoder {
+    crate::register_wgsl_compiler();
     let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("release-sample-test"),
         source: rune_gpu::ShaderSource::Wgsl(

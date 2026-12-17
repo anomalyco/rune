@@ -10,7 +10,6 @@
 
 use std::any::Any;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Type-erased parsed WGSL module (`ValidatedModule` when backed by the built-in compiler).
 pub type ParsedWgsl = Box<dyn Any + Send + Sync>;
@@ -100,49 +99,24 @@ pub struct WgslHookTable {
 }
 
 static WGSL_HOOKS: OnceLock<WgslHookTable> = OnceLock::new();
-static WGSL_HOOK_MASK: AtomicU8 = AtomicU8::new(0);
 
-#[allow(dead_code)]
-pub(crate) const HOOK_MSL: u8 = 1 << 0;
-#[allow(dead_code)]
-pub(crate) const HOOK_HLSL: u8 = 1 << 1;
-#[allow(dead_code)]
-pub(crate) const HOOK_SPV: u8 = 1 << 2;
-pub(crate) const HOOK_ALL: u8 = HOOK_MSL | HOOK_HLSL | HOOK_SPV;
-
-/// Installs the process-wide runtime WGSL compiler hook table and enables all backend slots.
+/// Installs the process-wide runtime WGSL compiler hook table across all backend slots.
 ///
-/// First registration wins; subsequent calls are ignored and return `false`.
+/// Publication is atomic via [`OnceLock`]; first registration wins and subsequent calls return
+/// `false`.
 #[inline]
 pub fn install_wgsl_hooks(table: WgslHookTable) -> bool {
-    if WGSL_HOOKS.set(table).is_ok() {
-        WGSL_HOOK_MASK.fetch_or(HOOK_ALL, Ordering::Release);
-        true
-    } else {
-        false
-    }
+    WGSL_HOOKS.set(table).is_ok()
 }
 
 /// Returns the currently installed runtime WGSL compiler hook table, if registered.
 #[inline]
 pub fn get() -> Option<WgslHookTable> {
-    wgsl_hooks_for(HOOK_ALL)
+    WGSL_HOOKS.get().copied()
 }
 
-/// Returns the currently installed runtime WGSL compiler hook table when all backend slots are
-/// enabled (alias of [`get`]).
+/// Returns the currently installed runtime WGSL compiler hook table (alias of [`get`]).
 #[inline]
 pub fn wgsl_hooks() -> Option<WgslHookTable> {
     get()
-}
-
-/// Returns the installed hook table when every backend bit in `mask` is enabled.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn wgsl_hooks_for(mask: u8) -> Option<WgslHookTable> {
-    if (WGSL_HOOK_MASK.load(Ordering::Acquire) & mask) == mask {
-        WGSL_HOOKS.get().copied()
-    } else {
-        None
-    }
 }

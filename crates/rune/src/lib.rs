@@ -988,7 +988,10 @@ pub use web_image::{WebImageClip, WebImageDraw};
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 /// `wgpu` types for [`Compositor`], [`Frame`] and [`GpuHandle`], so compositors stay on the same
 /// `wgpu` version and features Rune built with.
-pub use rune_gpu as wgpu;
+pub mod wgpu {
+    pub use crate::gpu::{register_metal_wgsl_compiler, register_wgsl_compiler};
+    pub use rune_gpu::*;
+}
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub use window::display_queue::{DisplayQueueWatch, watch_display_queue};
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]

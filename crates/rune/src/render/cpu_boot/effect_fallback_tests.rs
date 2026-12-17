@@ -717,6 +717,7 @@ fn gpu_renderer_ignores_fallback_and_renders_compositor_shader_cleanly() {
 
     // GPU compositor hook: render a 50% translucent green full-slot triangle; verify shader output
     // blends over the dark clear colour [10, 20, 30] with ZERO blue fallback showing through!
+    crate::gpu::register_wgsl_compiler();
     let shader = gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("test_effect_green"),
         source: rune_gpu::ShaderSource::Wgsl(

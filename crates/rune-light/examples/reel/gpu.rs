@@ -271,6 +271,7 @@ impl Ctx {
         let light = LightRenderer::new(&device, &queue, W, H, F16);
         let glass = GlassRenderer::new(&device, W, H, F16);
         let fx = FxRenderer::new(&device, F16, FxOptions { dither: false });
+        rune::wgpu::register_wgsl_compiler();
         let viz = Self::viz(&device, light.inspect().gi_size);
         let enc = Self::enc(&device, &queue);
         let query = (!ts_feat.is_empty()).then(|| {
@@ -644,6 +645,7 @@ impl Bloom {
             label: Some("bloom"),
             entries: &[bgl_entry(0, f, ubuf()), bgl_entry(1, f, ftex()), bgl_entry(2, f, rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering))],
         });
+        rune::wgpu::register_wgsl_compiler();
         let m = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("bloom"), source: rune_gpu::ShaderSource::Wgsl(wgsl_part("bloom").into()) });
         let pl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
         let pipe = |fs: &str, blend: Option<rune_gpu::BlendState>| {

@@ -496,6 +496,7 @@ struct Out {
         submit_via: Option<&SurfaceImporter>,
     ) -> Vec<u8> {
         let [w, h] = ext.dimensions();
+        crate::register_wgsl_compiler();
         let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("ext-surface-test"),
             source: rune_gpu::ShaderSource::Wgsl(SAMPLE_EXTERNAL_WGSL.into()),

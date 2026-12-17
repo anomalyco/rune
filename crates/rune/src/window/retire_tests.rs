@@ -104,6 +104,7 @@ impl BusyGpu {
 
     pub(crate) fn try_new() -> Option<Self> {
         let gpu = Arc::new(Gpu::test_headless()?);
+        crate::gpu::register_wgsl_compiler();
         let shader = gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("busy workload"),
             source: rune_gpu::ShaderSource::Wgsl(
