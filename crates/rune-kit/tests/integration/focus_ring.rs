@@ -365,7 +365,7 @@ fn container_harness_view(s: &ContainerHarness, cx: &mut Cx<ContainerHarness>) -
             .tab_stop(true)
             .on_change(|_: &mut ContainerHarness, _| {})
             .build(&k),
-        ContainerKind::TabStrip => TabStrip::new("tabs", TabOrientation::Horizontal)
+        ContainerKind::TabStrip => TabStrip::<ContainerHarness>::new("tabs", TabOrientation::Horizontal)
             .tabs([TabItem::new("t0", "Tab 0")])
             .viewport_width(Some(400.0))
             .active(Some("t0"))

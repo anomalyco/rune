@@ -389,7 +389,7 @@ impl<S: 'static> DiffView<S> {
             find_colors,
             bind: Box::new(self.handlers),
         });
-        view.build_root(st, self.key, s)
+        view.build_root(st, self.key, s, k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0)))
     }
 }
 
@@ -456,7 +456,7 @@ impl View {
         self.label(DiffLabel::Line { kind: c.kind, number, text: c.text })
     }
 
-    fn build_root(self: &Rc<Self>, st: &DiffState, key: String, s: &dyn Any) -> El {
+    fn build_root(self: &Rc<Self>, st: &DiffState, key: String, s: &dyn Any, focus_ring: FocusRingMetrics) -> El {
         let wrap = st.wraps();
         let split_unwrapped = !wrap && st.mode() == DiffMode::Split;
         let rows_parent = if self.whole {
@@ -527,8 +527,7 @@ impl View {
             root.grow(1.0).min_h(0.0).child(scroll)
         };
         if self.focusable {
-            let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
-            root = self.bind.bind_root_key(root.focusable(true).focus_ring(fr.width, fr.offset, self.look.focus), root_key);
+            root = self.bind.bind_root_key(root.focusable(true).focus_ring(focus_ring.width, focus_ring.offset, self.look.focus), root_key);
         }
         if let Some(ck) = st.cursor_key() {
             root = root.active_descendant(ck);
