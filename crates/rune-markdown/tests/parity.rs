@@ -736,3 +736,167 @@ fn unclosed_html_tag_with_quoted_gt_does_not_suppress_inner_tags_autolinks_or_an
     let adv = format!("<a x=\"{}>\"", "<b y=\"".repeat(4_000));
     assert_eq!(inline_html(&adv), vec![r#"<b y="<b y=">"#]);
 }
+
+#[test]
+fn failed_angle_link_with_escaped_gt_does_not_suppress_autolinks_or_inline_html() {
+    let inline_html = |src: &str| -> Vec<String> {
+        Parser::new(src)
+            .filter_map(|e| match e {
+                Event::InlineHtml(h) => Some(h.into_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+    let inline_links = |src: &str| -> Vec<String> {
+        Parser::new(src)
+            .filter_map(|e| match e {
+                Event::Start(Tag::Link {
+                    link_type: rune_markdown::LinkType::Inline,
+                    dest_url,
+                    ..
+                }) => Some(dest_url.into_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        collect_autolinks(r"[x](<https://example.com/\>", Options::empty()),
+        vec![r"https://example.com/\"],
+    );
+    assert_eq!(
+        collect_autolinks(r"[x](<https://example.com/\> )", Options::empty()),
+        vec![r"https://example.com/\"],
+    );
+    assert_eq!(
+        collect_autolinks(r"[x](<https://example.com/\\\>", Options::empty()),
+        vec![r"https://example.com/\\\"],
+    );
+    assert_eq!(inline_html(r"[x](<a href=foo\>"), vec![r"<a href=foo\>"]);
+    assert_eq!(inline_html(r"[x](<a href=foo\> )"), vec![r"<a href=foo\>"]);
+    assert_eq!(inline_html(r"[x](<!DECL\>"), vec![r"<!DECL\>"]);
+    assert_eq!(inline_html(r"[x](<!DECL\> )"), vec![r"<!DECL\>"]);
+
+    // Without an escaped `>`, the shared angle-close watermark still suppresses both scanners.
+    assert!(collect_autolinks("[x](<https://example.com/", Options::empty()).is_empty());
+    assert!(inline_html("[x](<a href=foo").is_empty());
+    assert!(inline_links("[x](<https://example.com/").is_empty());
+
+    // Repeated failed angle destinations with `\>` stay linear without producing links or HTML,
+    // while an escaped backslash `\\>` still closes the inline link destination.
+    let rep_escaped = "[a](<x\\>".repeat(4_000);
+    assert!(inline_links(&rep_escaped).is_empty());
+    assert!(inline_html(&rep_escaped).is_empty());
+    assert!(collect_autolinks(&rep_escaped, Options::empty()).is_empty());
+    let long_escaped = format!("[a](<{}", "x\\>".repeat(4_000));
+    assert!(inline_links(&long_escaped).is_empty());
+    assert_eq!(
+        inline_links(r"[x](<https://example.com/\\>)"),
+        vec![r"https://example.com/\"],
+    );
+}
+
+#[test]
+fn multiline_next_line_refdef_title_with_table_delimiter_lines_preserves_title() {
+    // Open double-quoted next-line title spanning repeated 1- and 2-column delimiter rows plus
+    // escaped quotes must wait instead of truncating, then allow a trailing table after closing.
+    let mut src = String::from("[a]: https://example.com\n\"line1\n");
+    for _ in 0..200 {
+        src.push_str("| - |\n\\\"\n| - | - |\n");
+    }
+    src.push_str("end\"\nH1 | H2\n| - | - |\n");
+    let parser = Parser::new_ext(&src, Options::ENABLE_TABLES);
+    let def = parser
+        .reference_definitions()
+        .get("a")
+        .expect("next-line multi-line refdef");
+    assert_eq!(def.dest.as_ref(), "https://example.com");
+    let title = def
+        .title
+        .as_deref()
+        .expect("title preserved across table delimiter rows");
+    assert!(title.starts_with("line1\n| - |\n\"\n| - | - |\n"));
+    assert!(title.ends_with("\nend"));
+    assert_eq!(title.matches("| - | - |").count(), 200);
+    let evs: Vec<_> = parser.collect();
+    assert!(evs.iter().any(|e| matches!(e, Event::Start(Tag::Table(a)) if a.len() == 2)));
+
+    for (open, close, label) in [('\'', '\'', "sq"), ('(', ')', "paren")] {
+        let doc = format!("[{label}]: /{label}\n{open}first\n| - |\nlast{close}\n");
+        let expected_dest = format!("/{label}");
+        let mut p = Parser::new_ext(&doc, Options::ENABLE_TABLES);
+        let d = p.reference_definitions().get(label).expect("refdef");
+        assert_eq!(d.dest.as_ref(), expected_dest.as_str());
+        assert_eq!(d.title.as_deref(), Some("first\n| - |\nlast"));
+        assert!(!p.any(|e| matches!(e, Event::Start(Tag::Table(_)))));
+    }
+
+    // Unclosed next-line title stays linear across delimiter rows, never upgrades to a table,
+    // and overrides `WaitByte` on close (EOF, blank line, drained prefix, Setext underline) to
+    // fall back to `title: None`.
+    let mut eof_unclosed = String::from("[eof]: /fallback\n\"never closed\n");
+    for _ in 0..4_000 {
+        eof_unclosed.push_str("| - |\n");
+    }
+    let eof_p = Parser::new_ext(&eof_unclosed, Options::ENABLE_TABLES);
+    let eof_d = eof_p
+        .reference_definitions()
+        .get("eof")
+        .expect("EOF fallback refdef");
+    assert_eq!(eof_d.dest.as_ref(), "/fallback");
+    assert!(eof_d.title.is_none());
+    let eof_evs: Vec<_> = eof_p.collect();
+    assert!(eof_evs.iter().any(|e| matches!(e, Event::Start(Tag::Paragraph))));
+    assert!(!eof_evs.iter().any(|e| matches!(e, Event::Start(Tag::Table(_)))));
+
+    let blank_p = Parser::new_ext(
+        "[blk]: /blank\n\"still open\n| - |\n\nafter\n",
+        Options::ENABLE_TABLES,
+    );
+    let bd = blank_p
+        .reference_definitions()
+        .get("blk")
+        .expect("blank-line fallback refdef");
+    assert_eq!(bd.dest.as_ref(), "/blank");
+    assert!(bd.title.is_none());
+
+    let drained_p = Parser::new_ext("[ok]: /1\n[b]: /2\n\"open\n| - |\n", Options::ENABLE_TABLES);
+    assert_eq!(
+        drained_p.reference_definitions().get("ok").map(|d| d.dest.as_ref()),
+        Some("/1"),
+    );
+    let dd = drained_p
+        .reference_definitions()
+        .get("b")
+        .expect("drained EOF fallback refdef");
+    assert_eq!(dd.dest.as_ref(), "/2");
+    assert!(dd.title.is_none());
+
+    let mut setext_p =
+        Parser::new_ext("[stx]: /setext\n\"still open\n| - |\n===\n", Options::ENABLE_TABLES);
+    let sd = setext_p
+        .reference_definitions()
+        .get("stx")
+        .expect("setext fallback refdef");
+    assert_eq!(sd.dest.as_ref(), "/setext");
+    assert!(sd.title.is_none());
+    assert!(setext_p.any(|e| matches!(
+        e,
+        Event::Start(Tag::Heading {
+            level: rune_markdown::HeadingLevel::H1,
+            ..
+        })
+    )));
+
+    let mut invalid_p = Parser::new_ext(
+        "[inv]: /inv\n\"open\n| - |\nclose\" trailing\n| - |\n",
+        Options::ENABLE_TABLES,
+    );
+    let id = invalid_p
+        .reference_definitions()
+        .get("inv")
+        .expect("invalid title fallback refdef");
+    assert_eq!(id.dest.as_ref(), "/inv");
+    assert!(id.title.is_none());
+    assert!(!invalid_p.any(|e| matches!(e, Event::Start(Tag::Table(_)))));
+}
