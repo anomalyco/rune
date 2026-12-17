@@ -1494,8 +1494,10 @@ dependencies = [
  "rune-core",
  "rune-objc",
  "rune-staging",
+ "rune-vk-ffi",
  "rune-wayland",
  "rune-wgsl",
+ "rune-win-com",
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
@@ -2030,6 +2032,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-vk-ffi"
+version = "0.0.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "rune-wayland"
 version = "0.0.1"
 dependencies = [
@@ -2043,6 +2052,14 @@ version = "0.1.0"
 [[package]]
 name = "rune-wgsl"
 version = "0.0.1"
+
+[[package]]
+name = "rune-win-com"
+version = "0.0.1"
+dependencies = [
+ "rune-core",
+ "rune-win32",
+]
 
 [[package]]
 name = "rune-win32"

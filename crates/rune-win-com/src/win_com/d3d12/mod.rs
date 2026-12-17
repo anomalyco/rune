@@ -307,8 +307,9 @@ impl ID3D12Debug {
 /// Enabling the D3D12 debug layer after a device exists resets active devices with
 /// `DXGI_ERROR_DEVICE_REMOVED`, so it may run at most once before the first device is created.
 /// Shared across `D3D12CreateDevice` and `dx12::device::D3d12Lib`.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum DebugLayerState {
+pub enum DebugLayerState {
     #[default]
     Unattempted,
     Attempted,
@@ -318,7 +319,8 @@ pub(crate) enum DebugLayerState {
 static DEBUG_LAYER_STATE: Mutex<DebugLayerState> = Mutex::new(DebugLayerState::Unattempted);
 
 /// Claims the single process-wide chance to invoke `ID3D12Debug::EnableDebugLayer`.
-pub(crate) fn claim_debug_layer_enable(state: &mut DebugLayerState) -> bool {
+#[doc(hidden)]
+pub fn claim_debug_layer_enable(state: &mut DebugLayerState) -> bool {
     if *state == DebugLayerState::Unattempted {
         *state = DebugLayerState::Attempted;
         true
@@ -327,7 +329,8 @@ pub(crate) fn claim_debug_layer_enable(state: &mut DebugLayerState) -> bool {
     }
 }
 
-pub(crate) fn try_enable_debug_layer_once_in(
+#[doc(hidden)]
+pub fn try_enable_debug_layer_once_in(
     lock: &Mutex<DebugLayerState>,
     enable: impl FnOnce(),
 ) -> bool {
@@ -341,11 +344,13 @@ pub(crate) fn try_enable_debug_layer_once_in(
 
 /// Runs `enable` at most once per process while holding the shared `DebugLayerState` lock,
 /// strictly before any D3D12 device has been created.
-pub(crate) fn try_enable_debug_layer_once(enable: impl FnOnce()) {
+#[doc(hidden)]
+pub fn try_enable_debug_layer_once(enable: impl FnOnce()) {
     let _ = try_enable_debug_layer_once_in(&DEBUG_LAYER_STATE, enable);
 }
 
-pub(crate) fn with_device_creation_guard_in<T>(
+#[doc(hidden)]
+pub fn with_device_creation_guard_in<T>(
     lock: &Mutex<DebugLayerState>,
     create: impl FnOnce() -> T,
     created: impl FnOnce(&T) -> bool,
@@ -360,7 +365,8 @@ pub(crate) fn with_device_creation_guard_in<T>(
 
 /// Serializes a `D3D12CreateDevice` call against `try_enable_debug_layer_once` and records
 /// `DebugLayerState::DeviceCreated` only when `created` reports a real device was returned.
-pub(crate) fn with_device_creation_guard<T>(
+#[doc(hidden)]
+pub fn with_device_creation_guard<T>(
     create: impl FnOnce() -> T,
     created: impl FnOnce(&T) -> bool,
 ) -> T {
