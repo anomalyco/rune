@@ -696,7 +696,7 @@ fn rounded_rect_contains_corner_math() {
     // Touching outside right edge -> NOT contained.
     assert!(!rounded_rect_contains(outer, [0.0; 4], [0.0, 0.0, 101.0, 100.0], [0.0; 4]));
     // Confirm Occluder::is_opaque threshold.
-    let opaque = Occluder { rect: [0.0; 4], radii: [0.0; 4], alpha: 1.0, color: None };
-    let semi = Occluder { rect: [0.0; 4], radii: [0.0; 4], alpha: 0.99, color: None };
+    let opaque = Occluder::from_parts([0.0; 4], [0.0; 4], 1.0, None);
+    let semi = Occluder::from_parts([0.0; 4], [0.0; 4], 0.99, None);
     assert!(opaque.is_opaque() && !semi.is_opaque());
 }

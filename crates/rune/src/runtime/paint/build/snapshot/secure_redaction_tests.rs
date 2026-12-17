@@ -91,7 +91,7 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
             PaintCommand::PushClip(b) => serde_json::json!({ "op": "PushClip", "rect": b.rect, "radii": b.radii }),
             PaintCommand::PushOpacityGroup(a) => serde_json::json!({ "op": "PushOpacityGroup", "alpha": a }),
             PaintCommand::Pop => serde_json::json!({ "op": "Pop" }),
-            PaintCommand::Fill { element_index, key, role, shape, color, text_line_index, text_bytes, decoration_style, composition_target } => {
+            PaintCommand::Fill { element_index, key, role, shape, color, text_line_index, text_bytes, decoration_style, composition_target, .. } => {
                 serde_json::json!({
                     "op": "Fill",
                     "element_index": element_index,
@@ -106,7 +106,7 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
                     "composition_target": composition_target,
                 })
             }
-            PaintCommand::Border { element_index, shape, widths, color, dash } => serde_json::json!({
+            PaintCommand::Border { element_index, shape, widths, color, dash, .. } => serde_json::json!({
                 "op": "Border",
                 "element_index": element_index,
                 "rect": shape.rect,
@@ -115,7 +115,7 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
                 "color": color_json(*color),
                 "dash": dash,
             }),
-            PaintCommand::Outline { element_index, shape, width, offset, color } => serde_json::json!({
+            PaintCommand::Outline { element_index, shape, width, offset, color, .. } => serde_json::json!({
                 "op": "Outline",
                 "element_index": element_index,
                 "rect": shape.rect,
@@ -161,6 +161,7 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
                 line_index,
                 byte_offset,
                 anchor_x,
+                ..
             } => serde_json::json!({
                 "op": "Caret",
                 "element_index": element_index,
@@ -172,7 +173,7 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
                 "byte_offset": byte_offset,
                 "anchor_x": anchor_x,
             }),
-            PaintCommand::Icon { element_index, rect, name, svg, view_box, tint, rotation } => serde_json::json!({
+            PaintCommand::Icon { element_index, rect, name, svg, view_box, tint, rotation, .. } => serde_json::json!({
                 "op": "Icon",
                 "element_index": element_index,
                 "rect": rect,
@@ -182,7 +183,7 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
                 "tint": tint.map(color_json),
                 "rotation": rotation,
             }),
-            PaintCommand::Image { element_index, rect, size_px, rgba8, crop, tint } => serde_json::json!({
+            PaintCommand::Image { element_index, rect, size_px, rgba8, crop, tint, .. } => serde_json::json!({
                 "op": "Image",
                 "element_index": element_index,
                 "rect": rect,
@@ -191,6 +192,7 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
                 "crop": crop,
                 "tint": tint.map(color_json),
             }),
+            other => panic!("unexpected PaintCommand variant: {other:?}"),
         })
         .collect();
     let diagnostics: Vec<serde_json::Value> = snap

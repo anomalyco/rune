@@ -85,12 +85,12 @@ fn document_mode_offset_shifts_clip_frame_without_shifting_local_cutouts() {
     // Band-relative coordinates at 2x scale: host at [40, 100, 200, 120]px -> [20, 50, 100, 60] CSS.
     // Non-modal popover occluder at [60, 120, 80, 40]px -> [30, 60, 40, 20] CSS, which is
     // [10, 10, 40, 20] in clip-local coordinates regardless of document scroll offset.
-    let occ = Occluder {
-        rect: [60.0, 120.0, 80.0, 40.0],
-        radii: [0.0; 4],
-        alpha: 1.0,
-        color: Some(Color::WHITE),
-    };
+    let occ = Occluder::from_parts(
+        [60.0, 120.0, 80.0, 40.0],
+        [0.0; 4],
+        1.0,
+        Some(Color::WHITE),
+    );
     let draw = make_draw(&slot, [40.0, 100.0, 200.0, 120.0], None, 0.0, 1.0, false, vec![occ]);
 
     let plan = WebSlotPlan::from_draw(&draw, 2.0, 640.0, 1).expect("document draw");
@@ -125,18 +125,18 @@ fn css_clip_path_covers_none_square_rounded_overlapping_and_fully_occluded() {
 
     // 4. Overlapping cutouts -> nonzero disjoint visible rectangles (never parity-inverting).
     let slot = NativeView::new();
-    let occ_a = Occluder {
-        rect: [20.0, 20.0, 50.0, 50.0],
-        radii: [0.0; 4],
-        alpha: 1.0,
-        color: Some(Color::WHITE),
-    };
-    let occ_b = Occluder {
-        rect: [40.0, 30.0, 50.0, 50.0],
-        radii: [0.0; 4],
-        alpha: 1.0,
-        color: Some(Color::WHITE),
-    };
+    let occ_a = Occluder::from_parts(
+        [20.0, 20.0, 50.0, 50.0],
+        [0.0; 4],
+        1.0,
+        Some(Color::WHITE),
+    );
+    let occ_b = Occluder::from_parts(
+        [40.0, 30.0, 50.0, 50.0],
+        [0.0; 4],
+        1.0,
+        Some(Color::WHITE),
+    );
     let draw = make_draw(
         &slot,
         [0.0, 0.0, 100.0, 100.0],
@@ -152,12 +152,12 @@ fn css_clip_path_covers_none_square_rounded_overlapping_and_fully_occluded() {
     assert!(!plan.fully_occluded);
 
     // 5. Full cover -> fully_occluded + inset(50%).
-    let full = Occluder {
-        rect: [0.0, 0.0, 100.0, 100.0],
-        radii: [0.0; 4],
-        alpha: 1.0,
-        color: Some(Color::WHITE),
-    };
+    let full = Occluder::from_parts(
+        [0.0, 0.0, 100.0, 100.0],
+        [0.0; 4],
+        1.0,
+        Some(Color::WHITE),
+    );
     let covered = make_draw(&slot, [0.0, 0.0, 100.0, 100.0], None, 0.0, 1.0, false, vec![full]);
     let covered_plan = WebSlotPlan::from_draw(&covered, 1.0, 0.0, 1).expect("covered");
     assert!(covered_plan.fully_occluded);

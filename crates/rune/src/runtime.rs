@@ -319,7 +319,7 @@ pub mod anchor {
         #[allow(unused_imports)]
         use super::{
             Align, Anchor, HashMap, LayoutEngine, MRect, Measurement, Node, NodeId, ScrollState,
-            Side, Virtuals, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index,
+            Side, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index,
             clean_viewport_bounds, in_subtree, inherited_zoom, rect_all_finite, sanitize_zoom,
             sticky, types, zoomed_gap, zoomed_rect,
         };
@@ -562,10 +562,7 @@ pub mod commit {
                 #[allow(unused_imports)]
                 use super::super::*;
                 #[allow(unused_imports)]
-                use super::{
-                    MAX_PLAIN_REUSE_CHILDREN, MatchedPlainRoot, match_plain_root,
-                    record_reused_span, take_reused_node, try_reuse_plain_same_slot,
-                };
+                use super::{MAX_PLAIN_REUSE_CHILDREN, try_reuse_plain_same_slot};
                 #[allow(unused_imports)]
                 pub use rune_runtime::runtime::commit::flatten::plain_reuse::container::*;
                 #[path = "commit/flatten/plain_reuse/container_tests.rs"]
@@ -1325,6 +1322,8 @@ pub mod frame {
 pub mod hooks {
     #[allow(unused_imports)]
     use super::*;
+    #[allow(unused_imports)]
+    pub use rune_runtime::runtime::hooks::grid;
     #[allow(unused_imports)]
     pub use rune_runtime::runtime::hooks::selection;
     #[allow(unused_imports)]
@@ -2970,6 +2969,8 @@ pub mod paint {
         #[allow(unused_imports)]
         use crate::text::LayoutId;
         #[allow(unused_imports)]
+        pub use rune_runtime::runtime::paint::quads::GlyphQuad;
+        #[allow(unused_imports)]
         pub use rune_runtime::runtime::paint::quads::*;
         #[path = "paint/quads/admission_tests.rs"]
         mod admission_tests;
@@ -4276,8 +4277,7 @@ pub mod web {
             };
             #[allow(unused_imports)]
             use super::{
-                A11yFont, A11yItem, CheckedAttr, align_name, checked_attr, checked_str,
-                clean_slice, effective_live, family_name, finite_range, flow_name, patch, round1,
+                A11yFont, A11yItem, align_name, clean_slice, family_name, patch, round1,
                 text_transform_name,
             };
             #[allow(unused_imports)]
@@ -4319,8 +4319,6 @@ pub mod web {
                 };
                 #[allow(unused_imports)]
                 use super::super::sync::is_spatial_prop;
-                #[allow(unused_imports)]
-                use super::{OWN_APP_SCROLL, OWN_NONE, OWN_PRES_TEST_ID, OWN_SCROLL_X, WalkState};
                 #[allow(unused_imports)]
                 use crate::present::PresentBridge;
                 #[allow(unused_imports)]

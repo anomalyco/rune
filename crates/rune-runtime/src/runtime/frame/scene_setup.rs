@@ -10,6 +10,12 @@ pub struct SceneClock {
     pub dt: f64,
 }
 
+impl SceneClock {
+    #[doc(hidden)]
+    #[inline]
+    pub const fn from_parts(now: f64, dt: f64) -> Self { Self { now, dt } }
+}
+
 thread_local! {
     static SCENE_CLOCK: std::cell::Cell<SceneClock> = const { std::cell::Cell::new(SceneClock { now: 0.0, dt: 0.0 }) };
 }

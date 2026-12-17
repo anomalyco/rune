@@ -407,7 +407,7 @@ impl LiveCore {
         ops.clear_scene();
         self.generation += 1;
         self.pending_scene_setup = None;
-        let scene_clock = crate::SceneClock { now: self.now, dt: 1.0 / 60.0 };
+        let scene_clock = crate::SceneClock::from_parts(self.now, 1.0 / 60.0);
         if self.selected < self.scene_count {
             let setup = ops.build_scene(self.selected, self.variant_at(), scene_clock);
             if !setup.is_empty() { self.pending_scene_setup = Some(setup); }

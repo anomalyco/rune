@@ -59,6 +59,12 @@ pub struct Occluder {
 }
 
 impl Occluder {
+    #[doc(hidden)]
+    #[inline]
+    pub const fn from_parts(rect: [f32; 4], radii: [f32; 4], alpha: f32, color: Option<Color>) -> Self {
+        Self { rect, radii, alpha, color }
+    }
+
     /// Returns `true` when this surface's effective opacity is fully opaque (`alpha >= 0.999`),
     /// suitable for cutting out of an overlaid host view rather than tinting it.
     #[inline]

@@ -181,7 +181,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     #[doc(hidden)] pub fn update_interaction(&mut self, held: Option<bool>) -> bool { self.core_mut().update_interaction(held) }
 
-    #[cfg(all(test, debug_assertions))]
+    #[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
     #[inline(always)]
     #[doc(hidden)] pub fn view_print(&self) -> live_check::ViewPrint { self.core().view_print() }
 
@@ -189,11 +189,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     #[doc(hidden)] pub fn wheel_lost(&mut self) { self.core_mut().wheel_lost(); }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(any(test, feature = "test-helpers"), target_os = "macos"))]
     #[inline(always)]
     #[doc(hidden)] pub fn take_queued_pointer(&mut self) -> Vec<Option<Drag>> { self.core_mut().take_queued_pointer() }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(any(test, feature = "test-helpers"), target_os = "macos"))]
     #[inline(always)]
     #[doc(hidden)] pub fn end_click_run(&mut self) { self.core_mut().end_click_run(); }
 }

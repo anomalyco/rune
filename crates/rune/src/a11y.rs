@@ -165,8 +165,7 @@ pub mod ios {
     pub mod tree {
         #[allow(unused_imports)]
         use super::{
-            IosElement, IosFrame, IosNotification, IosUpdateOutcome, clean_announcement, non_blank,
-            scroll_direction_to_action,
+            IosElement, IosFrame, IosNotification, IosUpdateOutcome, scroll_direction_to_action,
         };
         #[allow(unused_imports)]
         use crate::a11y::roles;
@@ -189,13 +188,10 @@ pub mod ios {
         #[path = "."]
         pub mod walk {
             #[allow(unused_imports)]
-            use super::{IosWalker, WalkAcc, WalkCtx};
+            use super::IosWalker;
             #[allow(unused_imports)]
             use crate::a11y::ios::{
-                IosCustomAction, IosElement, IosFrame, IosTraits, is_atomic_control,
-                is_internal_text_node, is_item_or_text_container, is_node_actionable,
-                is_scroll_container, is_status_or_meter, mul_affine, non_blank, resolve_hint,
-                resolve_value, scroll_axes_of, supports_activate, traits_for_node, transform_rect,
+                IosCustomAction, IosElement, IosFrame, IosTraits, traits_for_node,
             };
             #[allow(unused_imports)]
             use crate::a11y::tree::ANNOUNCER;
