@@ -42,7 +42,9 @@ impl RuntimeCore {
     #[inline(always)] #[doc(hidden)] pub fn init_app_drag_preview(&mut self, node_idx: usize, origin: (f32, f32), spec: &AppDragSourceSpec) -> ([f32; 2], [f32; 2], Rc<RefCell<Option<PreparedDragPreview>>>) { super::init_app_drag_preview(self, node_idx, origin, spec) }
     #[inline(always)] #[doc(hidden)] pub fn sync_app_drag_preview(&mut self, app: &dyn ViewDriver, committed: bool) { super::sync_app_drag_preview(self, app, committed) }
     #[inline(always)] #[doc(hidden)] pub fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String> { super::paint_at_scale(self, scale) }
+    #[inline(always)] #[doc(hidden)] pub fn paint_at_scale_into(&mut self, scale: f32, out: &mut ScaledPaint) -> Result<(), String> { super::paint_at_scale_into(self, scale, out) }
     #[inline(always)] #[doc(hidden)] pub fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> { super::paint_rect_at_scale(self, rect, scale) }
+    #[inline(always)] #[doc(hidden)] pub fn paint_rect_at_scale_into(&mut self, rect: [f32; 4], scale: f32, out: &mut ScaledPaint) -> Result<(), String> { super::paint_rect_at_scale_into(self, rect, scale, out) }
     #[inline(always)] #[doc(hidden)] pub fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> { super::paint_subtree_at_scale(self, key, scale) }
     #[inline(always)] #[doc(hidden)] pub fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame { super::frame_snapshot(self, app, dt) }
     #[inline(always)] #[doc(hidden)] pub fn snapshot_tooltip(&mut self, r_px: [f32; 4], bounds_pt: [f32; 4], radius_pt: f32, fill: Color, ring: Option<(f32, Color)>, alpha: f32, s: f32, has_shadow: bool, has_arrow: bool, has_content: bool) -> [f32; 4] { super::snapshot_tooltip(self, r_px, bounds_pt, radius_pt, fill, ring, alpha, s, has_shadow, has_arrow, has_content) }

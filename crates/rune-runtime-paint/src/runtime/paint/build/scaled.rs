@@ -280,6 +280,53 @@ struct ScaledGuard<'a> {
     isolated_scale_ratio: Option<f32>,
 }
 
+struct ReusableBuffers {
+    instances: Vec<Instance>,
+    marks: Vec<u32>,
+    surfaces: Vec<crate::render::PaintSurfaceDraw>,
+}
+
+impl ReusableBuffers {
+    #[inline]
+    fn take_from(out: &mut ScaledPaint) -> Self {
+        let mut instances = std::mem::take(&mut out.instances);
+        instances.clear();
+        let mut marks = std::mem::take(&mut out.marks);
+        marks.clear();
+        #[cfg(feature = "media")]
+        let surfaces = {
+            let mut s = std::mem::take(&mut out.surfaces);
+            s.clear();
+            s
+        };
+        #[cfg(not(feature = "media"))]
+        let surfaces = Vec::new();
+        Self { instances, marks, surfaces }
+    }
+}
+
+#[inline]
+fn replace_or_clear<T>(dst: &mut Vec<T>, src: Vec<T>) {
+    if src.is_empty() && src.capacity() == 0 { dst.clear(); } else { *dst = src; }
+}
+
+#[inline]
+fn store_scaled_paint_parts(dst: &mut ScaledPaint, parts: ScaledPaintParts) {
+    replace_or_clear(&mut dst.instances, parts.instances);
+    replace_or_clear(&mut dst.marks, parts.marks);
+    #[cfg(feature = "media")] replace_or_clear(&mut dst.surfaces, parts.surfaces);
+    #[cfg(not(feature = "media"))] let _ = parts.surfaces;
+    (dst.size, dst.scale, dst.srgb_blend, dst.fade_stops, dst.grayscale_text, dst.backdrop_pad) =
+        (parts.size, parts.scale, parts.srgb_blend, parts.fade_stops, parts.grayscale_text, parts.backdrop_pad);
+    replace_or_clear(&mut dst.element_shaders, parts.element_shaders);
+    replace_or_clear(&mut dst.layer_masks, parts.layer_masks);
+    replace_or_clear(&mut dst.layer_motion_blurs, parts.layer_motion_blurs);
+    replace_or_clear(&mut dst.layer_scroll_fade_blurs, parts.layer_scroll_fade_blurs);
+    replace_or_clear(&mut dst.layer_drop_shadows, parts.layer_drop_shadows);
+    replace_or_clear(&mut dst.backdrop_filters, parts.backdrop_filters);
+    replace_or_clear(&mut dst.effect_backdrops, parts.effect_backdrops);
+}
+
 impl<'a> ScaledGuard<'a> {
     fn enter(
         core: &'a mut RuntimeCore,
@@ -287,9 +334,16 @@ impl<'a> ScaledGuard<'a> {
         is_window_scope: bool,
         ratio: f32,
         reserve_cap: usize,
+        reuse: Option<ReusableBuffers>,
     ) -> Self {
         // Perform allocating snapshots before mutating `core` so any panic leaves `core` untouched.
-        let next_instances = Vec::with_capacity(reserve_cap);
+        let (mut next_instances, next_marks, next_surfaces) = match reuse {
+            Some(bufs) => (bufs.instances, bufs.marks, bufs.surfaces),
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        if next_instances.capacity() < reserve_cap {
+            next_instances.reserve_exact(reserve_cap);
+        }
         let has_inputs = !core.edit.input_scroll.is_empty()
             || match core.tree.fresh_input_indices() {
                 Some(ix) => !ix.inputs.is_empty(),
@@ -319,8 +373,8 @@ impl<'a> ScaledGuard<'a> {
         // smoothing so any setup panic still unwinds through `Drop` and restores live state.
         let instances = std::mem::replace(&mut core.instances, next_instances);
         let selection_rect_indices = std::mem::take(&mut core.paint.selection_rect_indices);
-        let surfaces = std::mem::take(&mut core.surfaces);
-        let marks = std::mem::take(&mut core.marks);
+        let surfaces = std::mem::replace(&mut core.surfaces, next_surfaces);
+        let marks = std::mem::replace(&mut core.marks, next_marks);
         let text_rows = std::mem::take(&mut core.paint.text_rows);
         let pending_shape_slot = core.paint.fast.get_mut().and_then(|fast| fast.pending_shape_slot.take());
         let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
@@ -461,54 +515,29 @@ impl PaintBuildScaledCoreExt for RuntimeCore {
     /// Repaints the entire last-built window UI into an isolated [`ScaledPaint`] at `scale`
     /// device pixels per view point without modifying `self.env.scale` or live-frame state.
     fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String> {
-        if !self.tree.built {
-            return Err("frame has not been built yet; call Runtime::frame before painting at scale".into());
-        }
-        let base_scale = self.env.scale;
-        let ratio = validate_scale(scale, base_scale)?;
-        let size = validate_dims(
-            (self.viewport.0 * scale).round(),
-            (self.viewport.1 * scale).round(),
-            format_args!("scaled window target"),
-        )?;
+        paint_at_scale_inner(self, scale, None)
+            .map(|res| res.expect("unbuffered paint_at_scale returns Some"))
+    }
 
-        // Fast path: when `scale` equals the live runtime scale and the live frame already used
-        // grayscale glyph masks, clone its outputs without re-walking the tree or re-rasterizing.
-        let already_grayscale = !self.text.atlas.lcd && grayscale_twin(self.text.font_smoothing()).is_none();
-        if scale.to_bits() == base_scale.to_bits() && already_grayscale {
-            return Ok(ScaledPaint::from_parts(ScaledPaintParts {
-                instances: self.instances.clone(),
-                marks: self.marks.clone(),
-                surfaces: self.surfaces.clone(),
-                element_shaders: self.paint.element_shaders.clone(),
-                layer_masks: self.paint.layer_masks.clone(),
-                layer_motion_blurs: self.paint.layer_motion_blurs.clone(),
-                layer_scroll_fade_blurs: self.paint.layer_scroll_fade_blurs.clone(),
-                layer_drop_shadows: self.paint.layer_drop_shadows.clone(),
-                backdrop_filters: self.paint.backdrop_filters.clone(),
-                effect_backdrops: self.paint.effect_backdrops.clone(),
-                ..self.empty_scaled_paint_parts(size, scale)
-            }));
-        }
-
-        self.paint_window_region_at_scale([0.0; 2], size, [0; 4], scale, ratio)
+    fn paint_at_scale_into(&mut self, scale: f32, out: &mut ScaledPaint) -> Result<(), String> {
+        paint_at_scale_inner(self, scale, Some(out)).map(|_| ())
     }
 
     /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the last-built
     /// window UI into an isolated, origin-translated [`ScaledPaint`] at `scale` device pixels per
     /// view point without modifying `self.env.scale` or live-frame state.
-    fn paint_rect_at_scale(
+    fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> {
+        paint_rect_at_scale_inner(self, rect, scale, None)
+            .map(|res| res.expect("unbuffered paint_rect_at_scale returns Some"))
+    }
+
+    fn paint_rect_at_scale_into(
         &mut self,
         rect: [f32; 4],
         scale: f32,
-    ) -> Result<ScaledPaint, String> {
-        if !self.tree.built {
-            return Err("frame has not been built yet; call Runtime::frame before painting at scale".into());
-        }
-        let ratio = validate_scale(scale, self.env.scale)?;
-        let (origin_px, size) = validate_rect(rect, scale, self.zoom())?;
-        let cull_pad_px = self.backdrop_blur_crop_pad(origin_px, size, scale);
-        self.paint_window_region_at_scale(origin_px, size, cull_pad_px, scale, ratio)
+        out: &mut ScaledPaint,
+    ) -> Result<(), String> {
+        paint_rect_at_scale_inner(self, rect, scale, Some(out)).map(|_| ())
     }
 
     /// Computes a bounded window-clamped halo around `(origin_px, size)` when the tree contains
@@ -564,16 +593,8 @@ impl PaintBuildScaledCoreExt for RuntimeCore {
         scale: f32,
         ratio: f32,
     ) -> Result<ScaledPaint, String> {
-        let order = if !self.paint.layer_paint_order.is_empty() {
-            WalkOrder::Indexed(self.paint.layer_paint_order.len())
-        } else {
-            WalkOrder::Sequential(self.tree.nodes.len())
-        };
-        if order.is_empty() {
-            return Ok(self.empty_scaled_paint(size, scale));
-        }
-
-        self.run_scaled_walk(order, scale, ratio, WalkScope::Window { origin_px, size, cull_pad_px })
+        paint_window_region_at_scale_inner(self, origin_px, size, cull_pad_px, scale, ratio, None)
+            .map(|res| res.expect("unbuffered paint_window_region_at_scale returns Some"))
     }
 
     /// Repaints the mounted element subtree named `key` into an isolated, origin-translated
@@ -598,62 +619,157 @@ impl PaintBuildScaledCoreExt for RuntimeCore {
         ratio: f32,
         scope: WalkScope<'_>,
     ) -> Result<ScaledPaint, String> {
-        let max_pad = match scope {
-            WalkScope::Window { cull_pad_px, .. } => cull_pad_px,
-            WalkScope::Subtree { .. } => [0; 4],
-        };
-        let reserve_cap = match scope {
-            WalkScope::Window { .. } => {
-                if self.paint.isolated_instance_cap > 0 {
-                    self.paint.isolated_instance_cap
-                } else {
-                    self.instances.len()
-                }
-            }
-            WalkScope::Subtree { .. } => {
-                if self.paint.isolated_instance_cap > 0 {
-                    self.paint.isolated_instance_cap
-                } else {
-                    order.len().saturating_mul(2).min(self.instances.len()).max(16)
-                }
-            }
-        };
-        let (srgb_blend, fade_stops) = (self.paint.srgb_blend(), self.fade_stops());
-        let mode = IsolatedScaleMode::Scaled { target_scale: scale, ratio };
-        let is_window_scope = matches!(scope, WalkScope::Window { .. });
-        let guard = ScaledGuard::enter(self, order, is_window_scope, ratio, reserve_cap);
-        let write_drawn = guard.write_drawn;
-        let walk_res = guard.core.run_isolated_paint_walk(order, mode, scope, write_drawn);
-        let mut instances = std::mem::take(&mut guard.core.instances);
-        let marks = std::mem::take(&mut guard.core.marks);
-        let mut surfaces = std::mem::take(&mut guard.core.surfaces);
-        drop(guard);
-        if !instances.is_empty() {
-            self.paint.isolated_instance_cap = instances.len();
+        run_scaled_walk_inner(self, order, scale, ratio, scope, None)
+            .map(|res| res.expect("unbuffered run_scaled_walk returns Some"))
+    }
+}
+
+fn paint_at_scale_inner(
+    core: &mut RuntimeCore,
+    scale: f32,
+    out: Option<&mut ScaledPaint>,
+) -> Result<Option<ScaledPaint>, String> {
+    if !core.tree.built {
+        return Err("frame has not been built yet; call Runtime::frame before painting at scale".into());
+    }
+    let base_scale = core.env.scale;
+    let ratio = validate_scale(scale, base_scale)?;
+    let size = validate_dims(
+        (core.viewport.0 * scale).round(),
+        (core.viewport.1 * scale).round(),
+        format_args!("scaled window target"),
+    )?;
+    // Fast path: when `scale` equals the live runtime scale and the live frame already used
+    // grayscale glyph masks, clone its outputs without re-walking the tree or re-rasterizing.
+    let already_grayscale = !core.text.atlas.lcd && grayscale_twin(core.text.font_smoothing()).is_none();
+    if scale.to_bits() == base_scale.to_bits() && already_grayscale {
+        if let Some(dst) = out {
+            dst.instances.clone_from(&core.instances);
+            dst.marks.clone_from(&core.marks);
+            #[cfg(feature = "media")] dst.surfaces.clone_from(&core.surfaces);
+            (dst.size, dst.scale, dst.srgb_blend, dst.fade_stops, dst.grayscale_text, dst.backdrop_pad) =
+                (size, scale, core.paint.srgb_blend(), core.fade_stops(), true, [0; 4]);
+            dst.element_shaders.clone_from(&core.paint.element_shaders);
+            dst.layer_masks.clone_from(&core.paint.layer_masks);
+            dst.layer_motion_blurs.clone_from(&core.paint.layer_motion_blurs);
+            dst.layer_scroll_fade_blurs.clone_from(&core.paint.layer_scroll_fade_blurs);
+            dst.layer_drop_shadows.clone_from(&core.paint.layer_drop_shadows);
+            dst.backdrop_filters.clone_from(&core.paint.backdrop_filters);
+            dst.effect_backdrops.clone_from(&core.paint.effect_backdrops);
+            return Ok(None);
         }
+        return Ok(Some(ScaledPaint::from_parts(ScaledPaintParts {
+            instances: core.instances.clone(), marks: core.marks.clone(), surfaces: core.surfaces.clone(),
+            element_shaders: core.paint.element_shaders.clone(), layer_masks: core.paint.layer_masks.clone(),
+            layer_motion_blurs: core.paint.layer_motion_blurs.clone(),
+            layer_scroll_fade_blurs: core.paint.layer_scroll_fade_blurs.clone(),
+            layer_drop_shadows: core.paint.layer_drop_shadows.clone(),
+            backdrop_filters: core.paint.backdrop_filters.clone(),
+            effect_backdrops: core.paint.effect_backdrops.clone(),
+            ..core.empty_scaled_paint_parts(size, scale)
+        })));
+    }
+    paint_window_region_at_scale_inner(core, [0.0; 2], size, [0; 4], scale, ratio, out)
+}
 
-        let mut out = walk_res?;
-        out.translate_to_origin(&mut instances, &mut surfaces);
-        let backdrop_pad = tight_backdrop_pad(&instances, out.size, max_pad);
+fn paint_rect_at_scale_inner(core: &mut RuntimeCore, rect: [f32; 4], scale: f32, out: Option<&mut ScaledPaint>) -> Result<Option<ScaledPaint>, String> {
+    if !core.tree.built { return Err("frame has not been built yet; call Runtime::frame before painting at scale".into()); }
+    let ratio = validate_scale(scale, core.env.scale)?;
+    let (origin_px, size) = validate_rect(rect, scale, core.zoom())?;
+    let cull_pad_px = core.backdrop_blur_crop_pad(origin_px, size, scale);
+    paint_window_region_at_scale_inner(core, origin_px, size, cull_pad_px, scale, ratio, out)
+}
 
-        Ok(ScaledPaint::from_parts(ScaledPaintParts {
-            instances,
-            marks,
-            surfaces,
-            size: out.size,
-            scale,
-            srgb_blend,
-            fade_stops,
-            grayscale_text: true,
-            element_shaders: out.element_shaders,
-            layer_masks: out.layer_masks,
-            layer_motion_blurs: out.layer_motion_blurs,
-            layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
-            layer_drop_shadows: out.layer_drop_shadows,
-            backdrop_filters: out.backdrop_filters,
-            effect_backdrops: out.effect_backdrops,
-            backdrop_pad,
-        }))
+fn paint_window_region_at_scale_inner(
+    core: &mut RuntimeCore,
+    origin_px: [f32; 2],
+    size: (u32, u32),
+    cull_pad_px: [u32; 4],
+    scale: f32,
+    ratio: f32,
+    out: Option<&mut ScaledPaint>,
+) -> Result<Option<ScaledPaint>, String> {
+    let order = if !core.paint.layer_paint_order.is_empty() {
+        WalkOrder::Indexed(core.paint.layer_paint_order.len())
+    } else {
+        WalkOrder::Sequential(core.tree.nodes.len())
+    };
+    if order.is_empty() {
+        let empty = core.empty_scaled_paint_parts(size, scale);
+        return if let Some(dst) = out {
+            store_scaled_paint_parts(dst, empty);
+            Ok(None)
+        } else {
+            Ok(Some(ScaledPaint::from_parts(empty)))
+        };
+    }
+    run_scaled_walk_inner(core, order, scale, ratio, WalkScope::Window { origin_px, size, cull_pad_px }, out)
+}
+
+fn run_scaled_walk_inner(
+    core: &mut RuntimeCore,
+    order: WalkOrder<'_>,
+    scale: f32,
+    ratio: f32,
+    scope: WalkScope<'_>,
+    mut out: Option<&mut ScaledPaint>,
+) -> Result<Option<ScaledPaint>, String> {
+    let max_pad = match scope {
+        WalkScope::Window { cull_pad_px, .. } => cull_pad_px,
+        WalkScope::Subtree { .. } => [0; 4],
+    };
+    let reserve_cap = if core.paint.isolated_instance_cap > 0 {
+        core.paint.isolated_instance_cap
+    } else if matches!(scope, WalkScope::Window { .. }) {
+        core.instances.len()
+    } else {
+        order.len().saturating_mul(2).min(core.instances.len()).max(16)
+    };
+    let (srgb_blend, fade_stops) = (core.paint.srgb_blend(), core.fade_stops());
+    let mode = IsolatedScaleMode::Scaled { target_scale: scale, ratio };
+    let is_window_scope = matches!(scope, WalkScope::Window { .. });
+    let reuse = out.as_deref_mut().map(ReusableBuffers::take_from);
+    let guard = ScaledGuard::enter(core, order, is_window_scope, ratio, reserve_cap, reuse);
+    let write_drawn = guard.write_drawn;
+    let walk_res = guard.core.run_isolated_paint_walk(order, mode, scope, write_drawn);
+    let mut instances = std::mem::take(&mut guard.core.instances);
+    let mut marks = std::mem::take(&mut guard.core.marks);
+    let mut surfaces = std::mem::take(&mut guard.core.surfaces);
+    drop(guard);
+    if !instances.is_empty() {
+        core.paint.isolated_instance_cap = instances.len();
+    }
+    let mut walk_out = match walk_res {
+        Ok(walk_out) => walk_out,
+        Err(err) => {
+            if let Some(dst) = out {
+                instances.clear();
+                marks.clear();
+                replace_or_clear(&mut dst.instances, instances);
+                replace_or_clear(&mut dst.marks, marks);
+                #[cfg(feature = "media")]
+                {
+                    surfaces.clear();
+                    replace_or_clear(&mut dst.surfaces, surfaces);
+                }
+            }
+            return Err(err);
+        }
+    };
+    walk_out.translate_to_origin(&mut instances, &mut surfaces);
+    let backdrop_pad = tight_backdrop_pad(&instances, walk_out.size, max_pad);
+    let parts = ScaledPaintParts {
+        instances, marks, surfaces, size: walk_out.size, scale, srgb_blend, fade_stops,
+        grayscale_text: true, element_shaders: walk_out.element_shaders, layer_masks: walk_out.layer_masks,
+        layer_motion_blurs: walk_out.layer_motion_blurs, layer_scroll_fade_blurs: walk_out.layer_scroll_fade_blurs,
+        layer_drop_shadows: walk_out.layer_drop_shadows, backdrop_filters: walk_out.backdrop_filters,
+        effect_backdrops: walk_out.effect_backdrops, backdrop_pad,
+    };
+    if let Some(dst) = out {
+        store_scaled_paint_parts(dst, parts);
+        Ok(None)
+    } else {
+        Ok(Some(ScaledPaint::from_parts(parts)))
     }
 }
 
@@ -662,7 +778,9 @@ impl PaintBuildScaledCoreExt for RuntimeCore {
     fn empty_scaled_paint_parts(&self, size: (u32, u32), scale: f32) -> ScaledPaintParts;
     fn empty_scaled_paint(&self, size: (u32, u32), scale: f32) -> ScaledPaint;
     fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String>;
+    fn paint_at_scale_into(&mut self, scale: f32, out: &mut ScaledPaint) -> Result<(), String>;
     fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String>;
+    fn paint_rect_at_scale_into(&mut self, rect: [f32; 4], scale: f32, out: &mut ScaledPaint) -> Result<(), String>;
     fn backdrop_blur_crop_pad(&mut self, origin_px: [f32; 2], size: (u32, u32), scale: f32) -> [u32; 4];
     fn paint_window_region_at_scale(&mut self, origin_px: [f32; 2], size: (u32, u32), cull_pad_px: [u32; 4], scale: f32, ratio: f32) -> Result<ScaledPaint, String>;
     fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String>;

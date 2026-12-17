@@ -4,7 +4,10 @@ use std::borrow::Cow;
 use std::hint::black_box;
 
 use rune::text::TextSystem;
-use rune::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, col, el, row, text};
+use rune::{
+    Color, Cx, El, Env, GrowthSpec, Runtime, ScaledPaint, ScrollSpec, TextStyle, col, el, row,
+    text,
+};
 
 use crate::report::{BenchResult, measure};
 
@@ -147,6 +150,7 @@ pub(crate) fn run_static_repaint(runs: usize) -> BenchResult {
         .collect();
     let mut rt = make_runtime(StaticState { cards }, static_view, (1280.0, 820.0));
     let mut instances = 0usize;
+    let mut painted: Option<ScaledPaint> = None;
     let res = measure(
         "static_repaint",
         "frame",
@@ -156,12 +160,21 @@ pub(crate) fn run_static_repaint(runs: usize) -> BenchResult {
         1,
         |_| {
             // Full paint traversal and draw-list emission over the unchanged card tree
-            // (bypasses both idle-frame skipping and paint_at_scale's same-scale clone shortcut).
-            let painted = rt
-                .paint_rect_at_scale([0.0, 0.0, 1280.0, 820.0], 2.0)
-                .expect("static_repaint paint_rect_at_scale");
-            instances = painted.instances.len();
-            black_box(&painted.instances);
+            // (bypasses both idle-frame skipping and paint_at_scale's same-scale clone shortcut),
+            // reusing `ScaledPaint` backing buffers across steady-state iterations.
+            if let Some(buf) = &mut painted {
+                rt.paint_rect_at_scale_into([0.0, 0.0, 1280.0, 820.0], 2.0, buf)
+                    .expect("static_repaint paint_rect_at_scale_into");
+                instances = buf.instances.len();
+                black_box(&buf.instances);
+            } else {
+                let buf = painted.insert(
+                    rt.paint_rect_at_scale([0.0, 0.0, 1280.0, 820.0], 2.0)
+                        .expect("static_repaint paint_rect_at_scale"),
+                );
+                instances = buf.instances.len();
+                black_box(&buf.instances);
+            }
         },
         String::new(),
     );

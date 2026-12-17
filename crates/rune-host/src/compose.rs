@@ -556,7 +556,7 @@ impl<S: 'static> Frame<'_, S> {
     /// stay unaffected.
     #[inline]
     pub fn draw_scaled_range_with(&mut self, scaled: &ScaledPaint, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
-        draw_scaled_range_core(self.scaled_draw_ctx(), scaled, view, format, load, range, hook);
+        draw_scaled_range_core(&mut self.scaled_draw_ctx(), scaled, view, format, load, range, hook);
     }
 
     #[inline(always)]
@@ -576,15 +576,31 @@ fn frame_surface_texture(ui: &mut Renderer, device: &rune_gpu::Device, queue: &r
 }
 
 #[inline(never)]
-fn draw_ui_scaled_core(ctx: ScaledDrawCtx<'_>, rect: Option<[f32; 4]>, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, scale: f32) -> Result<(u32, u32), String> {
-    let scaled = match rect { Some(r) => ctx.core.paint_rect_at_scale(r, scale)?, None => ctx.core.paint_at_scale(scale)? };
+fn draw_ui_scaled_core(mut ctx: ScaledDrawCtx<'_>, rect: Option<[f32; 4]>, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, scale: f32) -> Result<(u32, u32), String> {
+    let scaled = if let Some(mut buf) = ctx.core.paint.isolated_scaled_paint.take() {
+        let res = match rect {
+            Some(r) => ctx.core.paint_rect_at_scale_into(r, scale, &mut buf),
+            None => ctx.core.paint_at_scale_into(scale, &mut buf),
+        };
+        if let Err(err) = res {
+            ctx.core.paint.park_scaled_paint(buf);
+            return Err(err);
+        }
+        buf
+    } else {
+        Box::new(match rect {
+            Some(r) => ctx.core.paint_rect_at_scale(r, scale)?,
+            None => ctx.core.paint_at_scale(scale)?,
+        })
+    };
     let (size, range) = (scaled.size, scaled.instance_range());
-    draw_scaled_range_core(ctx, &scaled, view, format, load, range, &mut |_, _| {});
+    draw_scaled_range_core(&mut ctx, &scaled, view, format, load, range, &mut |_, _| {});
+    ctx.core.paint.park_scaled_paint(scaled);
     Ok(size)
 }
 
 #[inline(never)]
-fn draw_scaled_range_core(ctx: ScaledDrawCtx<'_>, scaled: &ScaledPaint, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
+fn draw_scaled_range_core(ctx: &mut ScaledDrawCtx<'_>, scaled: &ScaledPaint, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
     ctx.core.frame.clear_default_ui_prepared();
     let paint = ctx.core.paint_buffers_mut();
     #[cfg(feature = "media")]
