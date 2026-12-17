@@ -420,24 +420,75 @@ fn pinned_default_look_baseline() {
     }
 
     if rune::env::var("RUNE_BLESS").is_some_and(|v| v != "0") {
-        std::fs::create_dir_all(&golden_dir).expect("create golden dir");
         if cfg!(target_vendor = "apple") {
-            let existing_apple = std::fs::read_to_string(&apple_path).unwrap_or_default();
-            let apple_keys: BTreeSet<&str> = existing_apple.lines().map(baseline_key).collect();
-            let existing_base = std::fs::read_to_string(&baseline_path).unwrap_or_default();
-            let existing_base_by_key: BTreeMap<&str, &str> =
-                existing_base.lines().map(|line| (baseline_key(line), line)).collect();
+            let existing_apple = std::fs::read_to_string(&apple_path).unwrap_or_else(|err| {
+                panic!(
+                    "failed to read {} while blessing on Apple (refusing to overwrite shared baseline {}): {err}",
+                    apple_path.display(),
+                    baseline_path.display(),
+                )
+            });
+            let mut apple_keys = BTreeSet::new();
+            for line in existing_apple.lines() {
+                let key = baseline_key(line);
+                assert!(
+                    apple_keys.insert(key),
+                    "duplicate key {key:?} in {}",
+                    apple_path.display(),
+                );
+            }
+            let existing_base = std::fs::read_to_string(&baseline_path).unwrap_or_else(|err| {
+                panic!(
+                    "failed to read {} while blessing on Apple (refusing to overwrite shared baseline with Apple output): {err}",
+                    baseline_path.display(),
+                )
+            });
+            let mut existing_base_by_key = BTreeMap::new();
+            for line in existing_base.lines() {
+                let key = baseline_key(line);
+                assert!(
+                    existing_base_by_key.insert(key, line).is_none(),
+                    "duplicate key {key:?} in {}",
+                    baseline_path.display(),
+                );
+            }
+            let missing_in_base: Vec<&str> = apple_keys
+                .iter()
+                .copied()
+                .filter(|&key| !existing_base_by_key.contains_key(key))
+                .collect();
+            assert!(
+                missing_in_base.is_empty(),
+                "override key(s) in {} missing from {} (refusing to substitute Apple output): {missing_in_base:?}",
+                apple_path.display(),
+                baseline_path.display(),
+            );
             let mut base_out = Vec::with_capacity(lines.len());
             let mut apple_out = Vec::with_capacity(apple_keys.len());
+            let mut unmatched_overrides = apple_keys;
+            let mut seen_emitted = BTreeSet::new();
             for line in &lines {
                 let key = baseline_key(line);
-                if apple_keys.contains(key) {
+                assert!(seen_emitted.insert(key), "duplicate emitted baseline key {key:?}");
+                if unmatched_overrides.remove(key) {
+                    let preserved = existing_base_by_key.get(key).copied().unwrap_or_else(|| {
+                        panic!(
+                            "override key {key:?} in {} missing from {}",
+                            apple_path.display(),
+                            baseline_path.display(),
+                        )
+                    });
                     apple_out.push(line.as_str());
-                    base_out.push(existing_base_by_key.get(key).copied().unwrap_or(line.as_str()));
+                    base_out.push(preserved);
                 } else {
                     base_out.push(line.as_str());
                 }
             }
+            assert!(
+                unmatched_overrides.is_empty(),
+                "override key(s) in {} did not match any emitted story line: {unmatched_overrides:?}",
+                apple_path.display(),
+            );
             std::fs::write(&baseline_path, format!("{}\n", base_out.join("\n")))
                 .expect("write default-look baseline");
             if !apple_out.is_empty() {
@@ -445,6 +496,7 @@ fn pinned_default_look_baseline() {
                     .expect("write default-look apple baseline");
             }
         } else {
+            std::fs::create_dir_all(&golden_dir).expect("create golden dir");
             let fresh = format!("{}\n", lines.join("\n"));
             std::fs::write(&baseline_path, fresh).expect("write default-look baseline");
         }
