@@ -557,6 +557,22 @@ paired_dxbc_pass!(
     rec_abi = BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64,
 );
 
+/// Loads the precompiled batched blur-atlas composite pass only when `uber_key` uses the
+/// precompiled Windfoil uber layout (`BLUR_ATLAS_COMPOSITE` binds Windfoil's group-0 layout with
+/// sampler-index SRV `t4`, so `UberKey::Classic` and un-precompiled keys return `None` and compile
+/// WGSL instead).
+pub fn blur_atlas_composite_for_key<T>(
+    device: &rune_gpu::Device,
+    uber_key: crate::pipelines::cache::UberKey,
+    wgsl: &str,
+    make_pipeline: impl FnOnce(&Shaders) -> T,
+) -> Option<(Shaders, T)> {
+    if !matches!(uber_key, crate::pipelines::cache::UberKey::Windfoil { precompiled: true }) {
+        return None;
+    }
+    blur_atlas_composite(device, wgsl, make_pipeline)
+}
+
 macro_rules! paired_inline_dxbc_pass {
     (
         $(#[$doc:meta])*
