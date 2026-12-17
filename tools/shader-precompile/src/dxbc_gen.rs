@@ -549,9 +549,14 @@ pub fn run_dxbc(repo_root: &Path, specs: &[ShaderSpec], check_only: bool) -> Res
         (Bucket::Fx, "rune-fx", "crates/rune-fx/src/dxbc_table.rs"),
         (Bucket::Light, "rune-light", "crates/rune-light/src/dxbc_table.rs"),
         (
-            Bucket::Media,
-            "rune-media",
+            Bucket::MediaSurface,
+            "rune-media (surface)",
             "crates/rune-media/src/dxbc_table.rs",
+        ),
+        (
+            Bucket::MediaGrade,
+            "rune-media (grade)",
+            "crates/rune-media/src/grade/dxbc_table.rs",
         ),
     ];
     for (bucket, label, rel) in crate_tables {

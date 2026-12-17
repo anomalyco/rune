@@ -539,7 +539,8 @@ struct VsOut {
 }
 
 fn compile_module(device: &rune_gpu::Device, label: &str, wgsl: &str) -> rune_gpu::ShaderModule {
-    crate::native_surface::register_builtin_libraries();
+    super::dxbc_archive::register_builtin_library();
+    super::spv_archive::register_builtin_library();
     rune_gpu::register_wgsl_compiler();
     device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some(label),

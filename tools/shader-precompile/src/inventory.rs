@@ -15,17 +15,19 @@ pub enum Bucket {
     Effects,
     Fx,
     Light,
-    Media,
+    MediaSurface,
+    MediaGrade,
 }
 
 impl Bucket {
-    pub const ALL: [Bucket; 6] = [
+    pub const ALL: [Bucket; 7] = [
         Bucket::Flat,
         Bucket::Uber,
         Bucket::Effects,
         Bucket::Fx,
         Bucket::Light,
-        Bucket::Media,
+        Bucket::MediaSurface,
+        Bucket::MediaGrade,
     ];
 
     pub const fn archive_rel_path(self) -> &'static str {
@@ -35,7 +37,8 @@ impl Bucket {
             Self::Effects => "crates/rune-gpu/src/shaders/effects_vulkan.spv",
             Self::Fx => "crates/rune-fx/src/shaders/fx_vulkan.spv",
             Self::Light => "crates/rune-light/src/shaders/light_vulkan.spv",
-            Self::Media => "crates/rune-media/shaders/vulkan/video_vulkan.spv",
+            Self::MediaSurface => "crates/rune-media/shaders/vulkan/surface_vulkan.spv",
+            Self::MediaGrade => "crates/rune-media/shaders/vulkan/grade_vulkan.spv",
         }
     }
 
@@ -46,7 +49,8 @@ impl Bucket {
             Self::Effects => "crates/rune-gpu/src/shaders/effects_dx12.dxbc",
             Self::Fx => "crates/rune-fx/src/shaders/fx_dx12.dxbc",
             Self::Light => "crates/rune-light/src/shaders/light_dx12.dxbc",
-            Self::Media => "crates/rune-media/shaders/dxbc/media_dx12.dxbc",
+            Self::MediaSurface => "crates/rune-media/shaders/dxbc/surface_dx12.dxbc",
+            Self::MediaGrade => "crates/rune-media/shaders/dxbc/grade_dx12.dxbc",
         }
     }
 }
@@ -548,39 +552,40 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             "rune/virtual_desktop_composite",
             extract_raw_wgsl(&vd_composite_rs, "pub(super) const SHADER: &str = r#\""),
         ),
-        // ---- rune-media ----
+        // ---- rune-media (surface) ----
         plain(
-            Bucket::Media,
+            Bucket::MediaSurface,
             "rune-media/video.wgsl",
             read_lf(root, "crates/rune-media/src/native_surface/video.wgsl"),
         ),
         plain(
-            Bucket::Media,
+            Bucket::MediaSurface,
             "rune-media/dmabuf_alpha_fill",
             extract_escaped_wgsl(&dmabuf_rs, "pub(crate) const ALPHA_FILL_WGSL: &str = \""),
         ),
         plain(
-            Bucket::Media,
+            Bucket::MediaSurface,
             "rune-media/dmabuf_swap_rb",
             extract_escaped_wgsl(&dmabuf_rs, "pub(crate) const SWAP_RB_WGSL: &str = \""),
         ),
+        // ---- rune-media (grade) ----
         plain(
-            Bucket::Media,
+            Bucket::MediaGrade,
             "rune-media/grade_single.wgsl",
             read_lf(root, "crates/rune-media/src/grade/pass_single.wgsl"),
         ),
         plain(
-            Bucket::Media,
+            Bucket::MediaGrade,
             "rune-media/grade_lut.wgsl",
             read_lf(root, "crates/rune-media/src/grade/pass_lut.wgsl"),
         ),
         plain(
-            Bucket::Media,
+            Bucket::MediaGrade,
             "rune-media/grade_dual.wgsl",
             read_lf(root, "crates/rune-media/src/grade/pass_dual.wgsl"),
         ),
         plain(
-            Bucket::Media,
+            Bucket::MediaGrade,
             "rune-media/grade_external.wgsl",
             read_lf(root, "crates/rune-media/src/grade/pass_external.wgsl"),
         ),

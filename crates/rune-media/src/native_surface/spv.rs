@@ -1,5 +1,5 @@
-//! Crate-local precompiled SPIR-V 1.3 shader archive (`video_vulkan.spv`) for `rune-media`'s
-//! `SurfaceRenderer` (`video.wgsl`).
+//! Crate-local precompiled SPIR-V 1.3 shader archive (`surface_vulkan.spv`) for `rune-media`'s
+//! native-surface passes (`video.wgsl` and `dmabuf_format`).
 //!
 //! Registered lazily on `SurfaceRenderer` video pipeline creation so binaries that never draw
 //! video or native surfaces dead-strip its `.spv` bytes completely under Thin LTO.
@@ -10,9 +10,9 @@ pub(crate) mod table;
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) static LIBRARY: &rune_gpu::AlignedSpv<[u8]> =
-    &rune_gpu::AlignedSpv(*include_bytes!("../../shaders/vulkan/video_vulkan.spv"));
+    &rune_gpu::AlignedSpv(*include_bytes!("../../shaders/vulkan/surface_vulkan.spv"));
 
-/// Registers `rune-media`'s precompiled SPIR-V 1.3 shader archive (`video.wgsl`) with `rune-gpu`.
+/// Registers `rune-media`'s precompiled native-surface SPIR-V 1.3 shader archive with `rune-gpu`.
 ///
 /// Idempotent and zero-cost after the first call; no-op on non-Vulkan targets.
 #[inline]

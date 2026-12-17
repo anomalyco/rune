@@ -78,18 +78,12 @@ mod surface_tests;
 mod transfer_tests;
 mod types;
 
-/// Lazily registers `rune-media`'s precompiled shader archives (Metal, DXBC, SPIR-V) so
-/// standalone video and color-grading pipelines resolve without `wgsl-compiler`.
+/// Lazily registers `rune-media`'s precompiled native-surface shader archives (Metal, DXBC,
+/// SPIR-V) so standalone video pipelines resolve without `wgsl-compiler`.
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 pub(crate) fn register_builtin_libraries() {
-    #[cfg(any(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
-        test
-    ))]
-    {
-        metal::register_builtin_library();
-        spv::register_builtin_library();
-    }
+    metal::register_builtin_library();
+    spv::register_builtin_library();
     crate::dxbc_archive::register_builtin_library();
 }
 #[cfg(any(target_os = "linux", target_os = "android"))]
