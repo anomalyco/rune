@@ -64,6 +64,54 @@ impl MirrorModel {
         self.children.retain(|_, list| !list.is_empty());
     }
 
+    fn assert_canonical_eq(&self, other: &Self, label: &str) {
+        assert_eq!(self.children, other.children, "{label}: children mismatch");
+        assert_eq!(self.nodes.len(), other.nodes.len(), "{label}: node count mismatch");
+        let mut parent_of: BTreeMap<&str, &str> = BTreeMap::new();
+        for (pk, kids) in &self.children {
+            for k in kids {
+                parent_of.insert(k.as_str(), pk.as_str());
+            }
+        }
+        for (key, a_val) in &self.nodes {
+            let b_val = other.nodes.get(key).unwrap_or_else(|| panic!("{label}: missing {key}"));
+            let p_key = parent_of.get(key.as_str()).copied();
+            let sc_of = |nodes: &BTreeMap<String, Value>| {
+                p_key
+                    .and_then(|pk| nodes.get(pk))
+                    .and_then(|v| v.get("sc"))
+                    .and_then(Value::as_array)
+                    .map(|a| [a[0].as_f64().unwrap(), a[1].as_f64().unwrap()])
+            };
+            let (a_sc, b_sc) = (sc_of(&self.nodes), sc_of(&other.nodes));
+            let strip = |item: &Value, psc: Option<[f64; 2]>| {
+                let mut cloned = item.clone();
+                let has_sc = cloned.get("sc").is_some();
+                if let Some(sv) = cloned.get_mut("sc") {
+                    *sv = rune_json::json!([0.0, 0.0]);
+                }
+                let mut xy = [0.0, 0.0];
+                if let Some(arr) = cloned.get_mut("r").and_then(Value::as_array_mut) {
+                    xy[0] = arr[0].as_f64().unwrap() - psc.map_or(0.0, |s| s[0]);
+                    xy[1] = arr[1].as_f64().unwrap() - psc.map_or(0.0, |s| s[1]);
+                    arr[0] = rune_json::json!(0.0);
+                    arr[1] = rune_json::json!(0.0);
+                }
+                (cloned, xy, has_sc)
+            };
+            let (an, axy, asc) = strip(a_val, a_sc);
+            let (bn, bxy, bsc) = strip(b_val, b_sc);
+            assert_eq!(asc, bsc, "{label}: sc presence mismatch on {key}");
+            assert_eq!(an, bn, "{label}: node mismatch on {key}");
+            // `1e-3` allows only `f64` subtraction noise; any `0.1 px` drift fails.
+            let tol = if a_sc.is_some() { 1e-3 } else { 0.0 };
+            assert!(
+                (axy[0] - bxy[0]).abs() <= tol && (axy[1] - bxy[1]).abs() <= tol,
+                "{label}: position mismatch on {key}: {axy:?} vs {bxy:?}",
+            );
+        }
+    }
+
     /// Computes transformed screen-space bounds `[x, y, w, h]` for every node by walking from root
     /// and applying each scroll container's `sc: [tx, ty]` `translate3d(-tx, -ty, 0)`.
     fn screen_bounds(&self) -> BTreeMap<String, [f32; 4]> {
@@ -134,7 +182,7 @@ fn virtual_scroll_shift_keeps_staying_rows_unmutated_and_non_virtual_commits_sta
         rt.core().web_a11y_patch(&mut mirror).expect("initial patch"),
     ).unwrap();
     model.apply_patch(&first);
-    assert_eq!(model, MirrorModel::from_full(&rt.web_a11y_items()));
+    model.assert_canonical_eq(&MirrorModel::from_full(&rt.web_a11y_items()), "initial");
     assert!(rt.core().web_a11y_patch(&mut mirror).is_none(), "idle frame emits no patch");
 
     let initial_commits = rt.core().commit.commits;
@@ -170,7 +218,7 @@ fn virtual_scroll_shift_keeps_staying_rows_unmutated_and_non_virtual_commits_sta
 
     model.apply_patch(&settle);
     let full_after = rt.web_a11y_items();
-    assert_eq!(model, MirrorModel::from_full(&full_after));
+    model.assert_canonical_eq(&MirrorModel::from_full(&full_after), "after scroll");
 
     // Verify staying row's effective screen-space top matches its drawn box.
     let bounds = model.screen_bounds();
@@ -219,7 +267,7 @@ fn sticky_header_counter_shifts_while_normal_rows_stay_unmutated() {
 
     model.apply_patch(&patch);
     let full = rt.web_a11y_items();
-    assert_eq!(model, MirrorModel::from_full(&full));
+    model.assert_canonical_eq(&MirrorModel::from_full(&full), "sticky scroll");
 
     let bounds = model.screen_bounds();
     let hdr_key = item_key(full.iter().find(|it| it.text == "Section A").unwrap());
@@ -421,12 +469,16 @@ fn differential_random_patch_sequences_match_full_rebuild() {
             patched.apply_patch(&patch);
         }
         let full = MirrorModel::from_full(&items);
-        assert_eq!(patched, full, "step {step}: patched model diverged from full rebuild");
-        assert_eq!(
-            patched.screen_bounds(),
-            full.screen_bounds(),
-            "step {step}: transformed screen bounds diverged from full rebuild",
-        );
+        patched.assert_canonical_eq(&full, &format!("step {step}"));
+        let (pb, fb) = (patched.screen_bounds(), full.screen_bounds());
+        assert_eq!(pb.len(), fb.len(), "step {step}: screen bounds count mismatch");
+        for (k, pr) in &pb {
+            let fr = &fb[k];
+            assert!(
+                (pr[0] - fr[0]).abs() <= 1e-3 && (pr[1] - fr[1]).abs() <= 1e-3 && pr[2] == fr[2] && pr[3] == fr[3],
+                "step {step}: screen bounds diverged on {k}: {pr:?} vs {fr:?}",
+            );
+        }
     }
 }
 
@@ -462,7 +514,7 @@ fn web_mirror_focus_and_export_expose_feed_role_and_virtual_article_set_position
     let first: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
     model.apply_patch(&first);
     let items = rt.web_a11y_items();
-    assert_eq!(model, MirrorModel::from_full(&items));
+    model.assert_canonical_eq(&MirrorModel::from_full(&items), "items");
 
     let log_item = items.iter().find(|it| it.id.as_deref() == Some("rows")).expect("log container");
     assert_eq!((log_item.tag, log_item.role, log_item.live, log_item.set), (Some("div"), Some("log"), Some("polite"), None));
@@ -484,7 +536,7 @@ fn web_mirror_focus_and_export_expose_feed_role_and_virtual_article_set_position
     let update: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("feed patch")).unwrap();
     model.apply_patch(&update);
     let after = rt.web_a11y_items();
-    assert_eq!(model, MirrorModel::from_full(&after));
+    model.assert_canonical_eq(&MirrorModel::from_full(&after), "after");
     let feed_item = after.iter().find(|it| it.id.as_deref() == Some("rows")).expect("feed container");
     assert_eq!((feed_item.tag, feed_item.role, feed_item.live, feed_item.set), (Some("div"), Some("feed"), None, None));
     let row0_after = after.iter().find(|it| it.id.as_deref() == Some("row-0")).expect("first article after");
@@ -555,7 +607,7 @@ fn web_mirror_and_focus_expose_virtual_row_set_pos_dividers_unknown_size_and_eag
     let first: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
     model.apply_patch(&first);
     let items = rt.web_a11y_items();
-    assert_eq!(model, MirrorModel::from_full(&items));
+    model.assert_canonical_eq(&MirrorModel::from_full(&items), "items");
 
     // Unknown total maps to Some((pos, None)) in A11yItem and [pos, -1] in patch JSON.
     let a1 = items.iter().find(|it| it.id.as_deref() == Some("a1")).expect("a1");
@@ -579,7 +631,7 @@ fn web_mirror_and_focus_expose_virtual_row_set_pos_dividers_unknown_size_and_eag
     let patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("updated patch")).unwrap();
     model.apply_patch(&patch);
     let after = rt.web_a11y_items();
-    assert_eq!(model, MirrorModel::from_full(&after));
+    model.assert_canonical_eq(&MirrorModel::from_full(&after), "after");
     assert_eq!(after.iter().find(|it| it.id.as_deref() == Some("ap")).unwrap().set, Some((1, Some(4))));
     assert_eq!(after.iter().find(|it| it.id.as_deref() == Some("a1")).unwrap().set, Some((2, Some(4))));
     assert_eq!(after.iter().find(|it| it.id.as_deref() == Some("a4")).unwrap().set, Some((4, Some(4))));
@@ -626,4 +678,316 @@ fn duplicate_key_matching_previous_final_value_emits_no_spurious_upsert() {
         state.diff(&[stale_dup, final_item]).is_none(),
         "unchanged final duplicate key must not emit a spurious upsert",
     );
+}
+
+#[test]
+fn virtual_rows_prepend_and_above_viewport_expand_rebase_scroll_origin() {
+    struct Row {
+        id: usize,
+        h: f32,
+    }
+    struct S {
+        rows: Vec<Row>,
+        version: u64,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let rows = crate::col()
+            .key("rows")
+            .w_full()
+            .growth(crate::el::GrowthSpec::default())
+            .instant_changes()
+            .virtual_rows_version(s.version)
+            .virtual_overscan(1.5, 0.5)
+            .virtual_rows(
+                s.rows.len(),
+                40.0,
+                |s: &S, i| std::borrow::Cow::Owned(format!("m{}", s.rows[i].id)),
+                |s: &S, i| {
+                    let r = &s.rows[i];
+                    crate::text(format!("Message {}", r.id)).w_full().h(r.h)
+                },
+            );
+        crate::col().w_full().h_full().child(
+            crate::col()
+                .key("pane")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(rows),
+        )
+    }
+
+    let initial_rows = (100..300).map(|id| Row { id, h: 40.0 }).collect();
+    let mut rt = Runtime::new(S { rows: initial_rows, version: 0 }, view, (400.0, 240.0), Env::new(true, 1.0));
+    let settle = |rt: &mut Runtime<S>| {
+        rt.frame(0.0);
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 4000.0));
+    settle(&mut rt);
+
+    let mut mirror = A11yMirror::default();
+    let mut model = MirrorModel::default();
+    let first: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("initial")).unwrap();
+    model.apply_patch(&first);
+    let full0 = rt.web_a11y_items();
+    let pane_key = item_key(full0.iter().find(|it| it.scroll.is_some()).expect("pane"));
+    assert_eq!(mirror.patch.scroll_origin(&pane_key), None);
+
+    // 1. Prepend 50 older rows (2,000 px) while anchored at Message 200 (y = 4000).
+    rt.update(|s, tx| {
+        tx.instant();
+        let mut next: Vec<Row> = (50..100).map(|id| Row { id, h: 40.0 }).collect();
+        next.append(&mut s.rows);
+        s.rows = next;
+        s.version += 1;
+    });
+    settle(&mut rt);
+    if let Some(raw) = rt.core().web_a11y_patch(&mut mirror) {
+        let patch: Value = rune_json::parse_owned(raw).unwrap();
+        if let Some(us) = patch.get("u").and_then(Value::as_array) {
+            assert!(
+                !us.iter().any(|it| matches!(it.get("t").and_then(Value::as_str), Some("Message 200" | "Message 201"))),
+                "staying rows must not be re-upserted on anchored prepend: {us:?}",
+            );
+            assert!(
+                !us.iter().any(|it| it.get("sc").is_some()),
+                "scroller sc must be omitted when delta_sc == delta_row: {us:?}",
+            );
+        }
+        model.apply_patch(&patch);
+    }
+    let base_after_prepend = mirror.patch.scroll_origin(&pane_key).expect("rebased after prepend");
+    assert!((base_after_prepend[1] - 2000.0).abs() <= 0.2, "got {base_after_prepend:?}");
+    let full_pre = rt.web_a11y_items();
+    model.assert_canonical_eq(&MirrorModel::from_full(&full_pre), "after prepend");
+
+    // 2. Expand row 199 (immediately above the anchored viewport top) while row 198 stays
+    // mounted and unshifted in content space (so row 198 must be re-emitted under the new base).
+    let (expand_id, above_id) = (199usize, 198usize);
+    rt.update(|s, tx| {
+        tx.instant();
+        s.rows.iter_mut().find(|r| r.id == expand_id).unwrap().h = 120.0;
+        s.version += 1;
+    });
+    settle(&mut rt);
+    let exp_patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("expand patch")).unwrap();
+    let exp_us = exp_patch["u"].as_array().expect("upserts");
+    let exp_label = format!("Message {expand_id}");
+    let above_label = format!("Message {above_id}");
+    assert!(exp_us.iter().any(|it| it.get("t").and_then(Value::as_str) == Some(exp_label.as_str())));
+    assert!(exp_us.iter().any(|it| it.get("t").and_then(Value::as_str) == Some(above_label.as_str())));
+    assert!(
+        !exp_us.iter().any(|it| matches!(it.get("t").and_then(Value::as_str), Some("Message 200" | "Message 201"))),
+        "rows below expanded overscan row must stay un-upserted: {exp_us:?}",
+    );
+    model.apply_patch(&exp_patch);
+    let base_after_expand = mirror.patch.scroll_origin(&pane_key).expect("rebased after expand");
+    assert!((base_after_expand[1] - 2080.0).abs() <= 0.2, "got {base_after_expand:?}");
+    model.assert_canonical_eq(&MirrorModel::from_full(&rt.web_a11y_items()), "after expand");
+
+    // 3. Subsequent normal scroll preserves `base`, and returning to top stays exact.
+    rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 6500.0));
+    settle(&mut rt);
+    if let Some(raw) = rt.core().web_a11y_patch(&mut mirror) {
+        model.apply_patch(&rune_json::parse_owned(raw).unwrap());
+    }
+    assert_eq!(mirror.patch.scroll_origin(&pane_key), Some(base_after_expand));
+    model.assert_canonical_eq(&MirrorModel::from_full(&rt.web_a11y_items()), "after normal scroll");
+
+    rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 0.0));
+    settle(&mut rt);
+    if let Some(raw) = rt.core().web_a11y_patch(&mut mirror) {
+        model.apply_patch(&rune_json::parse_owned(raw).unwrap());
+    }
+    model.assert_canonical_eq(&MirrorModel::from_full(&rt.web_a11y_items()), "after return to top");
+}
+
+#[test]
+fn scroll_origin_rebase_nested_grandchildren_sticky_simultaneous_and_cleanup() {
+    let build = |outer_sc: f32, outer_y: f32, sticky_y: f32, inner_sc: Option<f32>, inner_y: f32| {
+        let mut items = Vec::new();
+        let mut outer = make_item("group", "#0/outer", [0.0, 0.0, 400.0, 300.0]);
+        outer.tag = Some("div");
+        outer.scroll = Some([0.0, outer_sc]);
+        items.push(outer);
+        let mut hdr = make_item("text", "#0/outer/hdr", [0.0, sticky_y, 400.0, 30.0]);
+        hdr.text = "Sticky".into();
+        hdr.parent = Some(0);
+        items.push(hdr);
+        for k in 0..4usize {
+            let mut r = make_item("text", &format!("#0/outer/r{k}"), [0.0, outer_y + 40.0 + k as f32 * 40.0, 400.0, 40.0]);
+            r.text = format!("Outer {k}");
+            r.parent = Some(0);
+            items.push(r);
+        }
+        let mut li = make_item("group", "#0/outer/li", [0.0, outer_y + 200.0, 400.0, 40.0]);
+        li.tag = Some("li");
+        li.parent = Some(0);
+        let li_idx = items.len();
+        items.push(li);
+        let mut gc = make_item("text", "#0/outer/li/gc", [12.0, outer_y + 208.0, 200.0, 24.0]);
+        gc.text = "Grandchild".into();
+        gc.parent = Some(li_idx);
+        items.push(gc);
+        let mut inner = make_item("group", "#0/outer/inner", [0.0, outer_y + 260.0, 400.0, 120.0]);
+        inner.tag = Some("div");
+        inner.scroll = inner_sc.map(|y| [0.0, y]);
+        inner.parent = Some(0);
+        let inner_idx = items.len();
+        items.push(inner);
+        for k in 0..3usize {
+            let mut r = make_item("text", &format!("#0/outer/inner/i{k}"), [0.0, outer_y + inner_y + k as f32 * 30.0, 400.0, 30.0]);
+            r.text = format!("Inner {k}");
+            r.parent = Some(inner_idx);
+            items.push(r);
+        }
+        items
+    };
+
+    let mut state = PatchState::default();
+    let mut model = MirrorModel::default();
+    let f1 = build(1000.0, 1000.0, 1000.0, Some(500.0), 500.0);
+    model.apply_patch(&state.diff(&f1).unwrap());
+    model.assert_canonical_eq(&MirrorModel::from_full(&f1), "f1");
+
+    // Anchored prepend (+400) on outer: zero patch, nested inner origin untouched.
+    let f2 = build(1400.0, 1400.0, 1400.0, Some(500.0), 500.0);
+    assert!(state.diff(&f2).is_none(), "pure anchored prepend must emit no patch");
+    assert_eq!(state.scroll_origin("div:#0/outer"), Some([0.0, 400.0]));
+    assert_eq!(state.scroll_origin("div:#0/outer/inner"), None);
+    model.assert_canonical_eq(&MirrorModel::from_full(&f2), "f2");
+
+    // Simultaneous scroll (+120) + prepend (+200): delta_sc = +320, rows shift +200, sticky +320.
+    let f3 = build(1720.0, 1600.0, 1720.0, Some(500.0), 500.0);
+    let p3 = state.diff(&f3).expect("f3 patch");
+    let u3 = p3["u"].as_array().unwrap();
+    let u3_paths: Vec<&str> = u3.iter().map(|v| v["p"].as_str().unwrap()).collect();
+    assert_eq!(u3_paths, vec!["#0/outer", "#0/outer/hdr"]);
+    assert_eq!(state.scroll_origin("div:#0/outer"), Some([0.0, 600.0]));
+    model.apply_patch(&p3);
+    assert!((model.screen_bounds()["p:#0/outer/hdr"][1] - 0.0).abs() <= 0.15);
+    model.assert_canonical_eq(&MirrorModel::from_full(&f3), "f3");
+
+    // Independent anchored prepend (+300) on nested inner scroller.
+    let f4 = build(1720.0, 1600.0, 1720.0, Some(800.0), 800.0);
+    assert!(state.diff(&f4).is_none(), "inner anchored prepend must emit no patch");
+    assert_eq!(state.scroll_origin("div:#0/outer"), Some([0.0, 600.0]));
+    assert_eq!(state.scroll_origin("div:#0/outer/inner"), Some([0.0, 300.0]));
+    model.assert_canonical_eq(&MirrorModel::from_full(&f4), "f4");
+
+    // Toggling `scroll` off on inner clears its origin and restores unshifted child rects.
+    let f5 = build(1720.0, 1600.0, 1720.0, None, 800.0);
+    let p5 = state.diff(&f5).expect("f5 patch");
+    assert_eq!(state.scroll_origin("div:#0/outer/inner"), None);
+    model.apply_patch(&p5);
+    model.assert_canonical_eq(&MirrorModel::from_full(&f5), "f5");
+
+    // Removing outer clears its origin.
+    let p6 = state.diff(&[]).expect("f6 clear patch");
+    assert_eq!(state.scroll_origin("div:#0/outer"), None);
+    model.apply_patch(&p6);
+    model.assert_canonical_eq(&MirrorModel::from_full(&[]), "f6");
+}
+
+#[test]
+fn scroll_origin_normal_scroll_skips_reused_rows_and_sticky_pairs() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = crate::col()
+            .key("list")
+            .w_full()
+            .child(crate::row().key("h1").w_full().h(30.0).sticky_top(0.0).child(crate::text("H1").h(30.0)))
+            .child(crate::row().key("h2").w_full().h(30.0).sticky_top(30.0).child(crate::text("H2").h(30.0)));
+        for i in 0..80 {
+            list = list.child(crate::text(format!("Row {i}")).key(format!("r{i}")).w_full().h(40.0));
+        }
+        crate::col().w_full().h_full().child(
+            crate::col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    let mut rt = Runtime::new((), view, (400.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    let _ = rt.core().web_a11y_patch(&mut mirror).expect("init");
+    let pane_key = item_key(rt.web_a11y_items().iter().find(|it| it.scroll.is_some()).unwrap());
+
+    rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 120.0));
+    rt.frame(0.0);
+    let _ = rt.core().web_a11y_patch(&mut mirror).expect("scroll");
+    let ps = mirror.patch.last_stats();
+    assert!(ps.origin_children_probed <= 4, "must skip reused rows on normal scroll: {ps:?}");
+    assert_eq!(mirror.patch.scroll_origin(&pane_key), None, "2 sticky headers must not rebase 80 rows");
+
+    // Pure scroll without sticky headers probes zero direct children.
+    fn plain_view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = crate::col().key("list").w_full();
+        for i in 0..80 { list = list.child(crate::text(format!("P{i}")).key(format!("p{i}")).w_full().h(40.0)); }
+        crate::col().w_full().h_full().child(crate::col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list))
+    }
+    let mut prt = Runtime::new((), plain_view, (400.0, 240.0), Env::new(true, 1.0));
+    prt.frame(0.0);
+    let mut pm = A11yMirror::default();
+    let _ = prt.core().web_a11y_patch(&mut pm);
+    prt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 120.0));
+    prt.frame(0.0);
+    let _ = prt.core().web_a11y_patch(&mut pm);
+    assert_eq!(pm.patch.last_stats().origin_children_probed, 0);
+}
+
+#[test]
+fn scroll_origin_f64_precision_and_candidate_overcount() {
+    let make = |py: f32, sy: f32, ys: &[f32]| {
+        let mut items = Vec::with_capacity(ys.len() + 1);
+        let mut p = make_item("group", "#0/p", [0.0, py, 400.0, 200.0]);
+        p.tag = Some("div");
+        p.scroll = Some([0.0, sy]);
+        items.push(p);
+        for (i, &y) in ys.iter().enumerate() {
+            let mut c = make_item("text", &format!("#0/p/r{i}"), [0.0, y, 400.0, 20.0]);
+            c.text = format!("R{i}");
+            c.parent = Some(0);
+            items.push(c);
+        }
+        items
+    };
+
+    // High-magnitude counterexample: py=0.1, cy=500040.2, sy=500000.2 -> base=-600000 rejected
+    // (|sy - base| > 524_288), while base=+500000.0 keeps exact 40.0 screen Y.
+    let (mut st, mut m) = (PatchState::default(), MirrorModel::default());
+    let f0 = make(0.1, 1_100_000.2, &[1_100_040.2, 1_100_080.2, 1_100_120.2]);
+    m.apply_patch(&st.diff(&f0).unwrap());
+    let f1 = make(0.1, 500_000.2, &[500_040.2, 500_080.2, 500_120.2]);
+    if let Some(p) = st.diff(&f1) { m.apply_patch(&p); }
+    assert_eq!(st.scroll_origin("div:#0/p"), None);
+    assert!((m.screen_bounds()["p:#0/p/r0"][1] - 40.0).abs() <= 0.11);
+
+    let (mut st2, mut m2) = (PatchState::default(), MirrorModel::default());
+    let g0 = make(0.1, 0.2, &[40.2, 80.2, 120.2]);
+    m2.apply_patch(&st2.diff(&g0).unwrap());
+    let g1 = make(0.1, 500_000.2, &[500_040.2, 500_080.2, 500_120.2]);
+    if let Some(p) = st2.diff(&g1) { m2.apply_patch(&p); }
+    assert_eq!(st2.scroll_origin("div:#0/p"), Some([0.0, 500_000.0]));
+    assert!((m2.screen_bounds()["p:#0/p/r0"][1] - 40.0).abs() <= 0.01);
+
+    // Overcount guard: prev_y=40.2 -> cy=600040.1 (single mismatched child among 1 shifted + 2 same).
+    let (mut st3, mut m3) = (PatchState::default(), MirrorModel::default());
+    let h0 = make(0.0, 0.0, &[40.2, 80.0, 120.0]);
+    m3.apply_patch(&st3.diff(&h0).unwrap());
+    let h1 = make(0.0, 100.0, &[600_040.1, 80.0, 120.0]);
+    if let Some(p) = st3.diff(&h1) { m3.apply_patch(&p); }
+    assert_eq!(st3.scroll_origin("div:#0/p"), None);
+    m3.assert_canonical_eq(&MirrorModel::from_full(&h1), "overcount");
+
+    // Existing base=-500000 with py=sy=0: newly mounted cy=550000.2 must reset base (not emit 550000.3).
+    let (mut st4, mut m4) = (PatchState::default(), MirrorModel::default());
+    m4.apply_patch(&st4.diff(&make(0.0, 500_000.0, &[500_040.0, 500_080.0, 500_120.0])).unwrap());
+    if let Some(p) = st4.diff(&make(0.0, 0.0, &[40.0, 80.0, 120.0])) { m4.apply_patch(&p); }
+    assert_eq!(st4.scroll_origin("div:#0/p"), Some([0.0, -500_000.0]));
+    let e2 = make(0.0, 0.0, &[40.0, 80.0, 120.0, 550_000.2]);
+    m4.apply_patch(&st4.diff(&e2).expect("reset patch"));
+    assert_eq!(st4.scroll_origin("div:#0/p"), None);
+    m4.assert_canonical_eq(&MirrorModel::from_full(&e2), "existing-base-child-overflow");
 }
