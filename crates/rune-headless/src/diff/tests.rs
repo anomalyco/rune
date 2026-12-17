@@ -158,9 +158,11 @@ fn strip_ansi_and_parse_handle_bare_hunks_utf8_and_truncated_escapes() {
     // CSI intermediate bytes and 2-byte Fe escapes.
     assert_eq!(strip_ansi("a\x1b[0 qb\x1bMc"), "abc");
 
-    // Bare ESC followed by a non-Fe byte is preserved verbatim.
-    assert_eq!(strip_ansi("a\x1bzb"), "a\x1bzb");
-    assert_eq!(strip_ansi("a\x1bzb\x1b[31mc\x1b[m"), "a\x1bzbc");
+    // 2-byte Fs escapes (0x60..=0x7e) are stripped; ESC followed by bytes outside 0x20..=0x7e stays verbatim.
+    assert_eq!(strip_ansi("a\x1bzb"), "ab");
+    assert_eq!(strip_ansi("a\x1bzb\x1b[31mc\x1b[m"), "abc");
+    assert_eq!(strip_ansi("a\x1b\x01b"), "a\x1b\x01b");
+    assert_eq!(strip_ansi("a\x1b\x7fb\x1b[31mc\x1b[m"), "a\x1b\x7fbc");
     assert_eq!(strip_ansi("a\x1b\x1b[31mb"), "a\x1bb");
 
     // Truncated and UTF-8-adjacent escapes never panic or slice mid-codepoint.
@@ -217,7 +219,8 @@ fn strip_ansi_and_parse_strip_osc_sequences_and_hyperlinks() {
     // Aborted OSC sequences yield to the following ESC rather than swallowing subsequent escapes.
     assert_eq!(strip_ansi("a\x1b]8;;x\x1b[32mb\x1b[mc"), "abc");
     assert_eq!(strip_ansi("a\x1b]8;;x\x1b]0;title\x07b"), "ab");
-    assert_eq!(strip_ansi("a\x1b]8;;x\x1bzb"), "a\x1bzb");
+    assert_eq!(strip_ansi("a\x1b]8;;x\x1bzb"), "ab");
+    assert_eq!(strip_ansi("a\x1b]8;;x\x1b\x01b"), "a\x1b\x01b");
 
     // `parse` and `parse_folded` match plain patches when OSC 8 hyperlinks wrap headers/hunks/lines.
     let plain = concat!(
@@ -651,4 +654,32 @@ fn diff_state_guards_collapse_gap_bounds_step_overflow_and_empty_selection() {
         DiffKeyAction::Handled
     );
     assert_eq!(nst.cursor(), Some(first_cur));
+}
+
+#[test]
+fn strip_ansi_handles_dcs_sos_pm_apc_nf_fp_fs_and_unquote_c_escapes() {
+    // DCS, SOS, PM, APC: ST-terminated only (BEL stays inside payload), UTF-8 safe, dropped at EOF.
+    for intro in ["P", "X", "^", "_"] {
+        assert_eq!(strip_ansi(&format!("a\x1b{intro}pay\x07café\x1b\\b")), "ab");
+        assert_eq!(strip_ansi(&format!("ok\x1b{intro}unterminated\x07tail")), "ok");
+        assert_eq!(strip_ansi(&format!("ok\x1b{intro}x\x1b")), "ok");
+        assert_eq!(strip_ansi(&format!("a\x1b{intro}x\x1b[31mb\x1b[mc")), "abc");
+        assert_eq!(strip_ansi(&format!("a\x1b{intro}x\x1b\x01b")), "a\x1b\x01b");
+    }
+
+    // nF intermediate sequences (0x20..=0x2f ... 0x30..=0x7e), including truncated & UTF-8-adjacent.
+    assert_eq!(strip_ansi("a\x1b(Bb\x1b$(Cc"), "abc");
+    assert_eq!(strip_ansi("ok\x1b("), "ok");
+    assert_eq!(strip_ansi("ok\x1b(é"), "oké");
+    assert_eq!(strip_ansi("a\x1b(\x1b[32mb\x1b[mc"), "abc");
+
+    // 2-byte Fp (0x30..=0x3f) and Fs (0x60..=0x7e) sequences.
+    assert_eq!(strip_ansi("a\x1b=b\x1b>c\x1b7d\x1b8e\x1bcf\x1b~g"), "abcdefg");
+
+    // Git C-escapes `\a`, `\b`, `\f`, `\v` in quoted diff paths.
+    let patch = "diff --git \"a/x\\ay\\bz\" \"b/p\\fq\\vr\"\nrename from \"x\\ay\\bz\"\nrename to \"p\\fq\\vr\"\n";
+    let files = parse(patch);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].old_path.as_deref(), Some("x\x07y\x08z"));
+    assert_eq!(files[0].new_path.as_deref(), Some("p\x0cq\x0br"));
 }
