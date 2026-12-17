@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[doc(hidden)] pub static USED_SUBTREE_CAPTURE: AtomicBool = AtomicBool::new(false);
 /// Set by `RetainedRegion::new` and `RetainedRegion::make_spec` (and synchronized on `hot`
 /// builds when expanding an element carrying `ElFlags::HAS_RETAINED`).
-#[doc(hidden)] pub static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
+static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
 
 /// Marks the text-editing subsystem used and preserves immediate `LAYER_EFFECTS_HOOK`
 /// registration (matching `register_edit_cold`).

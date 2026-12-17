@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Unit tests for the monotonic `USED_RETAINED_REGION` latch, lazy `RetainedRegistry` ingress
 //! allocation, `Built::retained_siblings` planning, and empty `VirtualSpliceCheckpoint` no-ops.
 

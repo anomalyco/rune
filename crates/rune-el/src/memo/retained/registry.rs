@@ -138,12 +138,13 @@ impl Default for RetainedRegistry {
 impl Drop for RetainedRegistry {
     #[inline]
     fn drop(&mut self) {
-        if !retained_region_used() {
-            debug_assert!(self.ingress.is_none());
-            debug_assert!(self.mounted.is_empty());
-            debug_assert!(self.path_to_id.is_empty());
-            debug_assert!(self.staged.is_empty());
-            debug_assert!(self.staged_path_to_id.is_empty());
+        if !retained_region_used()
+            && self.ingress.is_none()
+            && self.mounted.capacity() == 0
+            && self.path_to_id.capacity() == 0
+            && self.staged.capacity() == 0
+            && self.staged_path_to_id.capacity() == 0
+        {
             std::mem::forget(self.ingress.take());
             std::mem::forget(std::mem::take(&mut self.mounted));
             std::mem::forget(std::mem::take(&mut self.path_to_id));

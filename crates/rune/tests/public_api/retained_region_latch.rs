@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Subprocess-isolated end-to-end test for the monotonic `USED_RETAINED_REGION` latch: verifies
 //! `virtual_rows` + `memo` frames leave the latch unset, and late `RetainedRegion::new()` after
 //! frame 1 cleanly mounts, performs isolated splices (`splices == 2, fallbacks == 0`), and
