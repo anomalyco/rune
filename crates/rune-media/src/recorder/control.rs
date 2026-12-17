@@ -167,6 +167,9 @@ const CLOCK_SLACK: f64 = 1e-9;
 
 /// Whole samples recorded after `seconds` at `rate`.
 pub(super) fn frames_at(seconds: f64, rate: u32) -> u64 {
+    if !seconds.is_finite() || seconds <= 0.0 || rate == 0 {
+        return 0;
+    }
     ((seconds + CLOCK_SLACK) * rate as f64).floor().max(0.0) as u64
 }
 
@@ -195,9 +198,9 @@ impl FakeSession {
         let rate = inner.input.rate;
         let target = frames_at(elapsed, rate);
         let block = (rate / 100).max(1) as u64;
-        // Only the last few seconds still show in the meter.
+        // Only the last few seconds still show in the meter, keeping the loop O(1) bounded.
         inner.metered = inner.metered.max(target.saturating_sub(10 * rate as u64) / block * block);
-        while inner.metered + block <= target {
+        while target.saturating_sub(inner.metered) >= block {
             let input = &inner.input;
             inner.meter.push_samples((inner.metered..inner.metered + block).map(|i| input.sample(i)), rate);
             inner.metered += block;
@@ -209,10 +212,16 @@ impl FakeSession {
 /// Elapsed follows the clock from `anchor`. A clock behind the anchor (a new runtime on this
 /// thread) restarts from here.
 pub(super) fn advance(elapsed: &mut f64, anchor: &mut Option<(f64, f64)>, now: Option<f64>) {
-    let Some(now) = now else { return };
+    let Some(now) = now.filter(|n| n.is_finite()) else { return };
     match *anchor {
-        Some((clock, at)) if clock <= now => *elapsed = at + (now - clock),
-        _ => *anchor = Some((now, *elapsed)),
+        Some((clock, at)) if clock.is_finite() && at.is_finite() && clock <= now => {
+            let next = at + (now - clock);
+            if next.is_finite() {
+                *elapsed = next;
+            }
+        }
+        _ if elapsed.is_finite() => *anchor = Some((now, *elapsed)),
+        _ => {}
     }
 }
 
@@ -285,7 +294,7 @@ impl Control {
     /// A new runtime on this thread starts its clock at 0: a recording goes on from there.
     pub(super) fn restart_clock(&mut self) {
         if let Phase::Recording { anchor: anchor @ Some(_), .. } = &mut self.phase {
-            *anchor = Some((0.0, self.elapsed));
+            *anchor = self.elapsed.is_finite().then_some((0.0, self.elapsed));
         }
     }
 
@@ -302,6 +311,7 @@ impl Control {
 
     fn transition(&mut self, event: Event, now: Option<f64>) -> Effects<Effect> {
         use Effect::*;
+        let now = now.filter(|n| n.is_finite());
         let phase = std::mem::replace(&mut self.phase, Phase::Idle);
         let (phase, effects) = match (phase, event) {
             (
@@ -373,7 +383,8 @@ impl Control {
             }
             (Phase::Paused { attempt, source }, Event::Resume) => {
                 let effects = if matches!(source, Source::Device(_)) { Effects::one(ResumeDevice) } else { Effects::none() };
-                (Phase::Recording { attempt, source, anchor: now.map(|now| (now, self.elapsed)) }, effects)
+                let anchor = now.filter(|_| self.elapsed.is_finite()).map(|now| (now, self.elapsed));
+                (Phase::Recording { attempt, source, anchor }, effects)
             }
 
             (Phase::Recording { attempt, source, mut anchor }, Event::Stop) => {

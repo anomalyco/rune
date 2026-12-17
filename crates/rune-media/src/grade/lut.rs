@@ -359,13 +359,19 @@ impl Lut3d {
     #[inline]
     fn cell_coords(&self, rgb: [f32; 3]) -> ([usize; 3], [usize; 3], [f32; 3]) {
         let max_idx = (self.size - 1) as usize;
-        let max_f = max_idx as f32;
+        let max_f = max_idx as f64;
         let mut lo = [0usize; 3];
         let mut hi = [0usize; 3];
         let mut frac = [0.0f32; 3];
         for c in 0..3 {
-            let span = self.domain_max[c] - self.domain_min[c];
-            let raw = (rgb[c] - self.domain_min[c]) / span;
+            let min = f64::from(self.domain_min[c]);
+            let max = f64::from(self.domain_max[c]);
+            let denom = max - min;
+            let raw = if denom == 0.0 {
+                0.0
+            } else {
+                (f64::from(rgb[c]) - min) / denom
+            };
             let norm = if raw.is_finite() {
                 raw.clamp(0.0, 1.0)
             } else if raw > 0.0 {
@@ -377,19 +383,25 @@ impl Lut3d {
             let idx = (scaled.floor() as usize).min(max_idx);
             lo[c] = idx;
             hi[c] = (idx + 1).min(max_idx);
-            frac[c] = (scaled - idx as f32).clamp(0.0, 1.0);
+            frac[c] = (scaled - idx as f64).clamp(0.0, 1.0) as f32;
         }
         (lo, hi, frac)
     }
 }
 
 #[inline]
+fn finite_f32(v: f64) -> f32 {
+    if v.is_nan() { 0.0 } else { (v as f32).clamp(-f32::MAX, f32::MAX) }
+}
+
+#[inline]
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-    ]
+    let t = f64::from(t);
+    std::array::from_fn(|i| {
+        let a_i = f64::from(a[i]);
+        let b_i = f64::from(b[i]);
+        finite_f32(a_i + (b_i - a_i) * t)
+    })
 }
 
 #[inline]
@@ -402,11 +414,14 @@ fn tetra_combine(
     w2: f32,
     w3: f32,
 ) -> [f32; 3] {
-    [
-        c0[0] + w1 * (c1[0] - c0[0]) + w2 * (c2[0] - c1[0]) + w3 * (c3[0] - c2[0]),
-        c0[1] + w1 * (c1[1] - c0[1]) + w2 * (c2[1] - c1[1]) + w3 * (c3[1] - c2[1]),
-        c0[2] + w1 * (c1[2] - c0[2]) + w2 * (c2[2] - c1[2]) + w3 * (c3[2] - c2[2]),
-    ]
+    let (w1, w2, w3) = (f64::from(w1), f64::from(w2), f64::from(w3));
+    std::array::from_fn(|i| {
+        let v0 = f64::from(c0[i]);
+        let v1 = f64::from(c1[i]);
+        let v2 = f64::from(c2[i]);
+        let v3 = f64::from(c3[i]);
+        finite_f32(v0 + w1 * (v1 - v0) + w2 * (v2 - v1) + w3 * (v3 - v2))
+    })
 }
 
 fn validate_size(size: u32) -> Result<(), LutError> {

@@ -99,7 +99,9 @@ impl FakeMicrophone {
     /// the recorder keeps what it captured and reports
     /// [`RecorderState::Interrupted`](super::RecorderState::Interrupted).
     pub fn unplug_after(mut self, seconds: f64) -> Self {
-        self.unplug = Some(seconds.max(0.0));
+        if seconds.is_finite() {
+            self.unplug = Some(seconds.max(0.0));
+        }
         self
     }
     /// Recorders started on this thread while no window has run hear this microphone.

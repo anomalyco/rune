@@ -333,3 +333,64 @@ fn unity_gain_no_limiter_sanitizes_overflowed_track_sums_and_caps_initial_event_
     mixer.mix_block(0, &mut out).unwrap();
     assert_eq!(out, vec![0.75; 4]);
 }
+
+#[test]
+fn mix_block_crosses_u64_max_without_dropping_frames_events_or_gain_ramps() {
+    for max_block in [1usize, 2, 16] {
+        let cfg = MixerConfig::new(48_000, 1).unwrap().max_block_frames(max_block);
+        let mut mixer = MultiTrackMixer::new(cfg).unwrap();
+        let track = mixer
+            .add_track(
+                const_clip(48_000, 1, 4, 0.5),
+                TrackConfig::new(TrackRole::Dialogue).start_frame(u64::MAX - 1),
+            )
+            .unwrap();
+        mixer
+            .schedule_event(MixerEvent::new(u64::MAX, track.id(), MixerEventKind::SetGain(2.0)))
+            .unwrap();
+
+        let mut out = vec![99.0f32; 6];
+        assert_eq!(mixer.mix_block(u64::MAX - 2, &mut out).unwrap(), 6);
+        assert_eq!(mixer.pending_event_count(), 0, "max_block={max_block}");
+        assert_eq!(track.gain(), 2.0, "max_block={max_block}");
+        assert_eq!(out, vec![0.0, 0.5, 1.0, 0.0, 0.0, 0.0], "max_block={max_block}");
+    }
+
+    let cfg = MixerConfig::new(48_000, 1)
+        .unwrap()
+        .max_block_frames(16)
+        .ramp_frames(4);
+    let mut mixer = MultiTrackMixer::new(cfg).unwrap();
+    let track = mixer
+        .add_track(const_clip(48_000, 1, 4, 0.5), TrackConfig::new(TrackRole::Dialogue))
+        .unwrap();
+    let mut prime = [0.0f32; 1];
+    mixer.mix_block(0, &mut prime).unwrap();
+    assert_eq!(mixer.tracks[0].smoothed_gain, 1.0);
+    mixer
+        .schedule_event(MixerEvent::new(u64::MAX, track.id(), MixerEventKind::SetGain(0.0)))
+        .unwrap();
+    let mut tail = [9.0f32; 4];
+    assert_eq!(mixer.mix_block(u64::MAX, &mut tail).unwrap(), 4);
+    assert_eq!(mixer.pending_event_count(), 0);
+    assert_eq!(track.gain(), 0.0);
+    assert_eq!(tail, [0.0; 4]);
+    assert_eq!(mixer.tracks[0].smoothed_gain, 0.0);
+
+    let step_cfg = MixerConfig::new(48_000, 1)
+        .unwrap()
+        .max_block_frames(1)
+        .ramp_frames(4);
+    let mut stepped = MultiTrackMixer::new(step_cfg).unwrap();
+    let stepped_track = stepped
+        .add_track(const_clip(48_000, 1, 4, 0.5), TrackConfig::new(TrackRole::Dialogue))
+        .unwrap();
+    stepped.mix_block(0, &mut prime).unwrap();
+    stepped
+        .schedule_event(MixerEvent::new(u64::MAX, stepped_track.id(), MixerEventKind::SetGain(0.0)))
+        .unwrap();
+    assert_eq!(stepped.mix_block(u64::MAX, &mut tail).unwrap(), 4);
+    assert_eq!(stepped.pending_event_count(), 0);
+    assert_eq!(tail, [0.0; 4]);
+    assert!(stepped.tracks[0].smoothed_gain.is_finite() && stepped.tracks[0].smoothed_gain < 0.75);
+}

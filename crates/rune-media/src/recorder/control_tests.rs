@@ -150,3 +150,78 @@ fn stopped_device_path_override_replaces_initial_path() {
     c.step(Event::Start { path: PathBuf::from("next.webm"), virtual_clock: false }, None);
     assert_eq!(c.last_recording, None);
 }
+
+#[test]
+fn frames_at_meter_to_advance_and_transition_guard_non_finite_and_extreme_values() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0, -1.0] {
+        assert_eq!(frames_at(bad, 48_000), 0, "seconds={bad:?}");
+    }
+    assert_eq!(frames_at(1.0, 0), 0);
+    assert_eq!(frames_at(0.5, 48_000), 24_000);
+    assert_eq!(frames_at(4e14, 48_000), u64::MAX);
+
+    let input = fake::FakeMicrophone::samples(48_000, vec![0.5]).open().unwrap();
+    let mut session = FakeSession::new(input, PathBuf::from("unused.wav"), None);
+    let level = session.meter_to(4e14);
+    assert!(level.peak_db().is_finite() && level.rms_db().is_finite());
+    assert!(u64::MAX - session.0.metered < 480);
+    let metered_at_max = session.0.metered;
+    let again = session.meter_to(f64::MAX);
+    assert!(again.peak_db().is_finite() && again.rms_db().is_finite());
+    assert_eq!(session.0.metered, metered_at_max);
+    let nan_level = session.meter_to(f64::NAN);
+    assert!(nan_level.peak_db().is_finite() && nan_level.rms_db().is_finite());
+
+    let mut elapsed = 1.5;
+    let mut anchor = Some((10.0, 1.5));
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        advance(&mut elapsed, &mut anchor, Some(bad));
+        assert_eq!(elapsed, 1.5);
+        assert_eq!(anchor, Some((10.0, 1.5)));
+    }
+    let mut nan_elapsed = f64::NAN;
+    let mut no_anchor = None;
+    advance(&mut nan_elapsed, &mut no_anchor, Some(5.0));
+    assert!(nan_elapsed.is_nan());
+    assert_eq!(no_anchor, None);
+
+    let mut huge_elapsed = 0.0;
+    let mut huge_anchor = Some((-f64::MAX, 0.0));
+    advance(&mut huge_elapsed, &mut huge_anchor, Some(f64::MAX));
+    assert_eq!(huge_elapsed, 0.0);
+
+    let mut c = control();
+    let attempt = start(&mut c);
+    c.step(Event::Permission { attempt, granted: Ok(()) }, Some(f64::NAN));
+    let fake = FakeSession::new(
+        fake::FakeMicrophone::silence().open().unwrap(),
+        PathBuf::from("unused.wav"),
+        None,
+    );
+    c.step(Event::FakeOpened { attempt, opened: Ok(fake) }, Some(f64::NAN));
+    assert!(matches!(c.phase, Phase::Recording { anchor: None, .. }));
+    c.step(Event::Tick, Some(10.0));
+    match &c.phase {
+        Phase::Recording { anchor, .. } => assert_eq!(*anchor, Some((10.0, 0.0))),
+        _ => panic!("expected recording phase"),
+    }
+    c.step(Event::Tick, Some(11.5));
+    assert_eq!(c.elapsed, 1.5);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        c.step(Event::Tick, Some(bad));
+        assert_eq!(c.elapsed, 1.5);
+    }
+    c.step(Event::Pause, Some(f64::NEG_INFINITY));
+    assert_eq!(c.elapsed, 1.5);
+    c.step(Event::Resume, Some(f64::NAN));
+    assert!(matches!(c.phase, Phase::Recording { anchor: None, .. }));
+    c.step(Event::Pause, Some(12.0));
+    c.elapsed = f64::NAN;
+    c.step(Event::Resume, Some(20.0));
+    assert!(matches!(c.phase, Phase::Recording { anchor: None, .. }));
+    c.elapsed = 1.5;
+    c.step(Event::Tick, Some(20.0));
+    c.elapsed = f64::INFINITY;
+    c.restart_clock();
+    assert!(matches!(c.phase, Phase::Recording { anchor: None, .. }));
+}

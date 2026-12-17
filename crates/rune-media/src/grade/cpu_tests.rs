@@ -334,3 +334,92 @@ fn rgba_image_f32_rejects_oversized_dimensions_and_guards_mutated_public_fields(
         [0.0, 1.0, 0.0, 1.0]
     );
 }
+
+#[test]
+fn blur_primary_cdl_and_chain_sanitize_extreme_and_non_finite_values() {
+    let single = RgbaImageF32::new(
+        1,
+        1,
+        vec![[f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::INFINITY]],
+    )
+    .expect("single");
+    let blurred_single = eval_blur_separable(&single, &PreviewBlur::new(1.5));
+    let px = blurred_single.pixel(0, 0);
+    assert!(px[0].is_finite() && px[0] > 0.99e16 && px[0] <= 1e16, "px={px:?}");
+    assert!(px[1].is_finite() && px[1] < -0.99e16 && px[1] >= -1e16, "px={px:?}");
+    assert_eq!(px[2], 0.0, "px={px:?}");
+    assert!(px[3].is_finite() && px[3] > 0.99e16 && px[3] <= 1e16, "px={px:?}");
+
+    let mixed = RgbaImageF32::new(
+        2,
+        2,
+        vec![
+            [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MAX],
+            [-f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+            [0.5, -0.5, 0.25, 1.0],
+            [f32::NAN, f32::NAN, f32::NAN, f32::NEG_INFINITY],
+        ],
+    )
+    .expect("mixed");
+    let blurred_mixed = eval_blur_separable(&mixed, &PreviewBlur::new(1.5));
+    for p in &blurred_mixed.pixels {
+        assert!(p.iter().all(|v| v.is_finite() && v.abs() <= 1e16), "p={p:?}");
+    }
+
+    let primary_gamma = eval_primary(
+        [1e10; 3],
+        &PrimaryGrade::identity().with_gamma([0.01; 3]).with_saturation(0.5),
+    );
+    assert!(
+        primary_gamma.iter().all(|&v| v.is_finite() && v > 0.99e16 && v <= 1e16),
+        "primary_gamma={primary_gamma:?}"
+    );
+    let primary_contrast = eval_primary(
+        [1e10; 3],
+        &PrimaryGrade::identity().with_contrast(1e30).with_saturation(0.5),
+    );
+    assert!(
+        primary_contrast.iter().all(|&v| v.is_finite() && v > 0.99e16 && v <= 1e16),
+        "primary_contrast={primary_contrast:?}"
+    );
+
+    for sat in [0.5f32, 0.0] {
+        let cdl = eval_cdl(
+            [f32::INFINITY; 3],
+            &AscCdl::identity().with_power([100.0; 3]).with_saturation(sat),
+        );
+        assert!(
+            cdl.iter().all(|&v| v.is_finite() && v > 0.99e16 && v <= 1e16),
+            "sat={sat} cdl={cdl:?}"
+        );
+    }
+
+    let alpha_img = RgbaImageF32::new(
+        4,
+        1,
+        vec![
+            [0.2, 0.3, 0.4, f32::NAN],
+            [0.2, 0.3, 0.4, f32::INFINITY],
+            [0.2, 0.3, 0.4, f32::NEG_INFINITY],
+            [0.2, 0.3, 0.4, 0.5],
+        ],
+    )
+    .expect("alpha_img");
+    let lut = Arc::new(Lut3d::identity(2).expect("lut"));
+    let chains = [
+        GradeChain::new().with_primary(PrimaryGrade::identity().with_exposure(1.0)),
+        GradeChain::new().with_cdl(AscCdl::identity().with_offset([0.1; 3])),
+        GradeChain::new().with_lut(LutStage::new(lut)),
+        GradeChain::new().with_grain(FilmGrain::new(0.5, 7)),
+    ];
+    for chain in chains {
+        let out = evaluate_chain(&alpha_img, None, &chain).expect("chain eval");
+        let alphas: Vec<f32> = out.pixels.iter().map(|p| p[3]).collect();
+        assert_eq!(alphas, vec![0.0, 1e16, -1e16, 0.5]);
+    }
+    let blur_chain = GradeChain::new().with_blur(PreviewBlur::new(1.0));
+    let blur_out = evaluate_chain(&alpha_img, None, &blur_chain).expect("blur chain eval");
+    for p in &blur_out.pixels {
+        assert!(p.iter().all(|v| v.is_finite() && v.abs() <= 1e16), "p={p:?}");
+    }
+}

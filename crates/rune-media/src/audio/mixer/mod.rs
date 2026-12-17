@@ -424,19 +424,22 @@ impl MultiTrackMixer {
         }
         out.fill(0.0);
 
-        let end_frame = start_frame.saturating_add(total_frames as u64);
-        let mut cursor = start_frame;
+        let mut cursor = u128::from(start_frame);
+        let end_frame = cursor + (total_frames as u128);
         let mut out_offset = 0usize;
 
         while cursor < end_frame {
-            self.apply_due_events(cursor);
+            if let Ok(event_frame) = u64::try_from(cursor) {
+                self.apply_due_events(event_frame);
+            }
 
             let remaining = (end_frame - cursor) as usize;
             let next_event_delta = self
                 .events
                 .first()
-                .filter(|ev| ev.sample_frame > cursor && ev.sample_frame < end_frame)
-                .map(|ev| (ev.sample_frame - cursor) as usize);
+                .map(|ev| u128::from(ev.sample_frame))
+                .filter(|&ev_frame| ev_frame > cursor && ev_frame < end_frame)
+                .map(|ev_frame| (ev_frame - cursor) as usize);
             let span = remaining
                 .min(self.config.max_block_frames)
                 .min(next_event_delta.unwrap_or(usize::MAX));
@@ -444,7 +447,7 @@ impl MultiTrackMixer {
             let sub_out = &mut out[out_offset * ch..(out_offset + span) * ch];
             self.mix_sub_span(cursor, span, sub_out)?;
 
-            cursor = cursor.saturating_add(span as u64);
+            cursor += span as u128;
             out_offset += span;
         }
 
@@ -473,7 +476,7 @@ impl MultiTrackMixer {
 
     fn mix_sub_span(
         &mut self,
-        cursor: u64,
+        cursor: u128,
         span: usize,
         sub_out: &mut [f32],
     ) -> Result<(), MixerError> {
@@ -504,6 +507,10 @@ impl MultiTrackMixer {
                 continue;
             }
 
+            let Ok(cursor) = u64::try_from(cursor) else {
+                track.smoothed_gain = advance_smoothed_gain(prev_gain, target_gain, span, ramp_frames);
+                continue;
+            };
             let track_start = track.controls.start_frame();
             let leading_silence = track_start.saturating_sub(cursor).min(span as u64) as usize;
             let active_frames = span - leading_silence;
@@ -512,14 +519,20 @@ impl MultiTrackMixer {
                 continue;
             }
 
-            let source_offset = cursor.saturating_add(leading_silence as u64) - track_start;
+            let Some(active_start) = cursor.checked_add(leading_silence as u64) else {
+                track.smoothed_gain = advance_smoothed_gain(prev_gain, target_gain, span, ramp_frames);
+                continue;
+            };
+            let source_offset = active_start - track_start;
             let total_src = track.source.total_frames();
             if source_offset >= total_src {
                 track.smoothed_gain = advance_smoothed_gain(prev_gain, target_gain, span, ramp_frames);
                 continue;
             }
 
-            let want = (total_src - source_offset).min(active_frames as u64) as usize;
+            let max_timeline_frames = (u128::from(u64::MAX) - u128::from(active_start) + 1)
+                .min(active_frames as u128) as u64;
+            let want = (total_src - source_offset).min(max_timeline_frames) as usize;
             let track_ch = usize::from(track.source.channels()).clamp(1, usize::from(MAX_CHANNELS));
             let scratch_samples = want * track_ch;
             let read = track

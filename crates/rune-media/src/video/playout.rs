@@ -4,6 +4,7 @@
 //! Kept platform-independent so pause/resume continuity, de-click smoothing, seek/flush eviction,
 //! device-reopen recovery, and drift estimation compile and test on every target.
 
+use crate::audio::scrub::sanitize_sample;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -237,7 +238,7 @@ impl Playout {
             let gain = self.ramp.current();
             let total = frames * ch;
             for (o, &s) in dst[..total].iter_mut().zip(&src[..total]) {
-                *o = s * gain;
+                *o = sanitize_sample(s) * gain;
             }
             let last_base = (frames - 1) * ch;
             self.last_frame.copy_from_slice(&dst[last_base..last_base + ch]);
@@ -252,11 +253,14 @@ impl Playout {
                 let w = raised_cosine(self.xfade_pos, self.xfade_len);
                 let inv = 1.0 - w;
                 for c in 0..ch {
-                    dst[base + c] = self.xfade_from[c] * inv + (src[base + c] * gain) * w;
+                    dst[base + c] = sanitize_sample(
+                        sanitize_sample(self.xfade_from[c]) * inv
+                            + (sanitize_sample(src[base + c]) * gain) * w,
+                    );
                 }
             } else {
                 for c in 0..ch {
-                    dst[base + c] = src[base + c] * gain;
+                    dst[base + c] = sanitize_sample(src[base + c]) * gain;
                 }
             }
         }
@@ -295,17 +299,23 @@ impl Feed {
     pub(super) fn push_pcm(
         &mut self,
         pts: f64,
-        samples: Vec<f32>,
+        mut samples: Vec<f32>,
         channels: usize,
         rate: f64,
         skip_before: f64,
     ) -> Option<f64> {
-        if channels == 0 || !rate.is_finite() || rate <= 0.0 {
+        if channels == 0 || !rate.is_finite() || rate <= 0.0 || !pts.is_finite() {
             return None;
         }
         let end = pts + (samples.len() / channels) as f64 / rate;
-        if end <= skip_before {
+        if !end.is_finite()
+            || skip_before == f64::INFINITY
+            || (skip_before.is_finite() && end <= skip_before)
+        {
             return None;
+        }
+        for s in &mut samples {
+            *s = sanitize_sample(*s);
         }
         self.samples += samples.len();
         self.chunks.push_back(Chunk { pts, samples });
@@ -345,11 +355,14 @@ impl Feed {
         if channels == 0 || !rate.is_finite() || rate <= 0.0 {
             return 0;
         }
-        let Some(cursor) = self.cursor else {
+        let Some(cursor) = self.cursor.filter(|c| c.is_finite()) else {
             return self.samples;
         };
         let mut total = 0usize;
         for c in &self.chunks {
+            if !c.pts.is_finite() {
+                continue;
+            }
             let frames = c.samples.len() / channels;
             if frames == 0 {
                 continue;
@@ -390,6 +403,11 @@ impl Feed {
     ) -> Option<f64> {
         if channels == 0 || !rate.is_finite() || rate <= 0.0 {
             out.fill(0.0);
+            return None;
+        }
+        if !want.is_finite() {
+            let aligned = (out.len() / channels) * channels;
+            playout.write_silence(&mut out[..aligned]);
             return None;
         }
         let (mut cursor, drift) = match self.cursor {
@@ -443,7 +461,9 @@ impl Feed {
             written += n;
             cursor += n as f64 / rate;
         }
-        self.cursor = Some(cursor);
+        if cursor.is_finite() {
+            self.cursor = Some(cursor);
+        }
 
         // Only evict chunks safely behind what has actually been heard so pause/resume and
         // mid-clip output-device switches can re-queue exact unheard samples without skipping.
@@ -481,7 +501,8 @@ impl Drift {
         if self.avg.abs() > NUDGE {
             let nudge = self.avg;
             if since_start.is_some_and(|d| d < SETTLE) {
-                self.bias = (self.bias - nudge).clamp(-POSITION_SLACK, POSITION_SLACK);
+                let bias = if self.bias.is_finite() { self.bias } else { 0.0 };
+                self.bias = (bias - nudge).clamp(-POSITION_SLACK, POSITION_SLACK);
             }
             self.avg = 0.0;
             return Some(nudge);

@@ -145,10 +145,12 @@ pub fn eval_primary(rgb: [f32; 3], params: &PrimaryGrade) -> [f32; 3] {
         c[ch] = c[ch] * gain[ch] + lift[ch] * (1.0 - c[ch]);
         c[ch] = safe_pow_signed(c[ch], inv_gamma[ch]);
     }
+    c = c.map(sanitize_sample_f32);
     if (contrast - 1.0).abs() > 1e-6 {
         for v in &mut c {
             *v = (*v - pivot) * contrast + pivot;
         }
+        c = c.map(sanitize_sample_f32);
     }
     if (sat - 1.0).abs() > 1e-6 {
         let luma = dot3(c, LUMA_W);
@@ -188,6 +190,7 @@ pub fn eval_cdl(rgb: [f32; 3], params: &AscCdl) -> [f32; 3] {
         let v = (rgb[ch] * slope[ch] + offset[ch]).max(0.0);
         c[ch] = safe_pow_pos(v, power[ch]);
     }
+    c = c.map(sanitize_sample_f32);
     if (sat - 1.0).abs() > 1e-6 {
         let luma = dot3(c, LUMA_W);
         for v in &mut c {
@@ -279,10 +282,15 @@ pub fn eval_blur_separable(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImag
 
     // Horizontal pass: accumulate taps `-radius..=radius` across contiguous row sub-slices.
     let mut horiz = vec![[0.0f32; 4]; total];
+    let mut clean_row = vec![[0.0f32; 4]; w];
     for (src_row, dst_row) in src.pixels[..total]
         .chunks_exact(w)
         .zip(horiz.chunks_exact_mut(w))
     {
+        for (dst, &p) in clean_row.iter_mut().zip(src_row) {
+            *dst = p.map(sanitize_sample_f32);
+        }
+        let src_row = clean_row.as_slice();
         let first = src_row[0];
         let last = src_row[w - 1];
         for (tap_idx, &weight) in weights.iter().enumerate() {
@@ -363,10 +371,10 @@ pub fn eval_blur_separable(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImag
             }
         }
         for acc in out_row.iter_mut() {
-            acc[0] *= inv;
-            acc[1] *= inv;
-            acc[2] *= inv;
-            acc[3] *= inv;
+            acc[0] = sanitize_sample_f32(acc[0] * inv);
+            acc[1] = sanitize_sample_f32(acc[1] * inv);
+            acc[2] = sanitize_sample_f32(acc[2] * inv);
+            acc[3] = sanitize_sample_f32(acc[3] * inv);
         }
     }
 
@@ -464,19 +472,19 @@ pub fn evaluate_chain(
             GradeStage::Primary(p) => {
                 for px in &mut cur.pixels {
                     let rgb = eval_primary([px[0], px[1], px[2]], p);
-                    *px = [rgb[0], rgb[1], rgb[2], px[3]];
+                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
                 }
             }
             GradeStage::Cdl(cdl) => {
                 for px in &mut cur.pixels {
                     let rgb = eval_cdl([px[0], px[1], px[2]], cdl);
-                    *px = [rgb[0], rgb[1], rgb[2], px[3]];
+                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
                 }
             }
             GradeStage::Lut3d(lut) => {
                 for px in &mut cur.pixels {
                     let rgb = eval_lut([px[0], px[1], px[2]], lut);
-                    *px = [rgb[0], rgb[1], rgb[2], px[3]];
+                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
                 }
             }
             GradeStage::Grain(grain) => {
@@ -486,7 +494,7 @@ pub fn evaluate_chain(
                         let y = y as u32;
                         for (x, px) in row.iter_mut().enumerate() {
                             let rgb = eval_grain_pixel([px[0], px[1], px[2]], x as u32, y, grain);
-                            *px = [rgb[0], rgb[1], rgb[2], px[3]];
+                            *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
                         }
                     }
                 }

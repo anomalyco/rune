@@ -449,3 +449,84 @@ fn heard_wait_and_drift_handle_zero_negative_and_nonfinite_rates_and_offsets() {
         assert_eq!(drift.bias, 0.0, "bad={bad:?}");
     }
 }
+
+#[test]
+fn feed_playout_and_drift_guard_non_finite_timestamps_samples_and_bias() {
+    let mut feed = Feed::new();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(feed.push_pcm(bad, vec![0.25, 0.5], 2, 1_000.0, 0.0), None);
+    }
+    assert_eq!(feed.push_pcm(0.0, vec![0.25, 0.5], 2, 1_000.0, f64::INFINITY), None);
+    assert_eq!(feed.push_pcm(f64::MAX, vec![0.25, 0.5], 2, f64::MIN_POSITIVE, 0.0), None);
+    assert_eq!(feed.samples, 0);
+
+    assert!(
+        feed.push_pcm(0.0, vec![f32::NAN, 0.25, f32::INFINITY, f32::NEG_INFINITY], 2, 1_000.0, f64::NAN)
+            .is_some()
+    );
+    assert!(
+        feed.push_pcm(0.002, vec![-0.5, f32::NAN], 2, 1_000.0, f64::NEG_INFINITY)
+            .is_some()
+    );
+    assert_eq!(feed.chunks[0].samples, vec![0.0, 0.25, 0.0, 0.0]);
+    assert_eq!(feed.chunks[1].samples, vec![-0.5, 0.0]);
+
+    let mut playout = Playout::new(2, 1_000.0);
+    let dirty = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5];
+    let mut dst = [1.0f32; 4];
+    playout.write_audio(&mut dst, &dirty, 0.0);
+    assert_eq!(dst, [0.0; 4]);
+    assert_eq!(playout.last_frame, [0.0; 2]);
+
+    playout.write_audio(&mut dst, &dirty, 1.0);
+    assert!(dst.iter().all(|v| v.is_finite()));
+    assert!(playout.last_frame.iter().all(|v| v.is_finite()));
+
+    playout.arm_discontinuity();
+    playout.write_audio(&mut dst, &dirty, 1.0);
+    assert!(dst.iter().all(|v| v.is_finite()));
+    assert!(playout.last_frame.iter().all(|v| v.is_finite()));
+    assert!(playout.xfade_from.iter().all(|v| v.is_finite()));
+
+    let mut settle = [0.0f32; 16];
+    playout.write_audio(&mut settle, &[0.5; 16], 1.0);
+    let mut steady = [1.0f32; 2];
+    playout.write_audio(&mut steady, &[f32::NAN, 0.5], 1.0);
+    assert_eq!(steady, [0.0, 0.5]);
+
+    feed.cursor = Some(0.5);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut out = vec![99.0f32; 9];
+        assert_eq!(feed.fill(&mut playout, &mut out, 2, 1_000.0, bad, 0.5), None);
+        assert_eq!(feed.cursor, Some(0.5));
+        assert!(out[..8].iter().all(|v| v.is_finite()), "bad={bad:?} out={out:?}");
+    }
+    let mut tail = vec![99.0f32; 32];
+    assert_eq!(feed.fill(&mut playout, &mut tail, 2, 1_000.0, f64::NAN, 0.5), None);
+    assert_eq!(tail, vec![0.0; 32]);
+
+    let mut zero_ch = vec![1.0f32; 4];
+    assert_eq!(feed.fill(&mut playout, &mut zero_ch, 0, 1_000.0, f64::NAN, 0.0), None);
+    assert_eq!(zero_ch, vec![0.0; 4]);
+
+    let total_samples = feed.samples;
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        feed.cursor = Some(bad);
+        assert_eq!(feed.ahead_samples(2, 1_000.0), total_samples);
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        feed.chunks.push_back(Chunk { pts: bad, samples: vec![0.1; 8] });
+        feed.samples += 8;
+    }
+    feed.cursor = Some(0.0);
+    assert_eq!(feed.ahead_samples(2, 1_000.0), total_samples);
+
+    for bad_bias in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut drift = Drift { avg: 0.0, bias: bad_bias };
+        let nudge = drift
+            .observe(Some(0.1), Some(Duration::from_millis(100)))
+            .expect("expected nudge");
+        assert!(drift.bias.is_finite(), "bad_bias={bad_bias:?}");
+        assert!((drift.bias - (-nudge)).abs() < 1e-12, "bad_bias={bad_bias:?} bias={}", drift.bias);
+    }
+}
