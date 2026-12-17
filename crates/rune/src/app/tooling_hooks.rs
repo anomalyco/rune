@@ -17,7 +17,7 @@ use super::Args;
 use super::args::Length;
 use super::args::PreferPrefs;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-use super::args::Shutter;
+use super::{CaptureEncode, args::Shutter};
 #[cfg(all(
     any(not(target_arch = "wasm32"), feature = "tooling"),
     any(feature = "tooling", all(debug_assertions, feature = "devtools"), test),
@@ -126,6 +126,13 @@ pub(crate) struct ToolingHooks {
 
     #[cfg(any(feature = "devtools", test))]
     pub(crate) playground_offered_by_env: fn() -> bool,
+
+    #[cfg(any(feature = "tooling", feature = "devtools", test))]
+    pub(crate) make_hdr_encoder: fn(&rune_gpu::Device, &rune_gpu::Queue, rune_gpu::TextureFormat, CaptureEncode) -> Box<dyn super::headless_stepper::HdrEncoder>,
+    #[cfg(any(feature = "tooling", feature = "devtools", test))]
+    pub(crate) decode_readback_to_srgb_rgba8: fn(Vec<u8>, rune_gpu::TextureFormat, bool) -> Vec<u8>,
+    #[cfg(any(feature = "tooling", feature = "devtools", test))]
+    pub(crate) encode_linear_rgb_to_u16: fn([f32; 3], CaptureEncode) -> [u16; 3],
 }
 
 static HOOKS: OnceLock<ToolingHooks> = OnceLock::new();
@@ -345,10 +352,28 @@ pub(crate) fn playground_offered_by_env() -> bool {
     get().is_some_and(|hooks| (hooks.playground_offered_by_env)())
 }
 
-/// Type-erased callback used by `App::attach_playground` to attach a [`Playground`] to a window.
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+pub(crate) fn make_hdr_encoder(device: &rune_gpu::Device, queue: &rune_gpu::Queue, format: rune_gpu::TextureFormat, encode: CaptureEncode) -> Option<Box<dyn super::headless_stepper::HdrEncoder>> {
+    get().map(|h| (h.make_hdr_encoder)(device, queue, format, encode))
+}
+
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+pub(crate) fn decode_readback_to_srgb_rgba8(raw: Vec<u8>, format: rune_gpu::TextureFormat, premultiplied: bool) -> Vec<u8> {
+    match get() {
+        Some(h) => (h.decode_readback_to_srgb_rgba8)(raw, format, premultiplied),
+        None => raw,
+    }
+}
+
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+pub(crate) fn encode_linear_rgb_to_u16_fn() -> Option<fn([f32; 3], CaptureEncode) -> [u16; 3]> {
+    get().map(|h| h.encode_linear_rgb_to_u16)
+}
+
+/// Type-erased callback used by `App::attach_playground` to attach a [`ErasedPlayground`] to a window.
 pub(crate) type AttachPlayground<S> = fn(
     &mut crate::Runtime<S>,
-    Option<Playground<S>>,
+    Option<ErasedPlayground<S>>,
     &crate::AppSpec<S>,
     Option<Option<String>>,
     Option<String>,
@@ -362,10 +387,11 @@ pub(crate) type AttachPlayground<S> = fn(
 /// playground without importing `crate::playground`; the concrete builder methods and live stage
 /// runtime stay in `crate::playground`.
 #[cfg(any(feature = "devtools", test))]
-pub struct Playground<S: 'static> {
+#[doc(hidden)]
+pub struct ErasedPlayground<S: 'static> {
     inner: Box<dyn std::any::Any>,
     enabled: bool,
-    shortcut: Option<crate::Shortcut>,
+    shortcut: Option<rune_el::shortcuts::Shortcut>,
     attach: AttachPlayground<S>,
     attach_headless: fn(&mut crate::Runtime<S>, Self, &crate::AppSpec<S>),
     #[cfg_attr(
@@ -382,12 +408,12 @@ pub struct Playground<S: 'static> {
 }
 
 #[cfg(any(feature = "devtools", test))]
-impl<S: 'static> Playground<S> {
+impl<S: 'static> ErasedPlayground<S> {
     #[inline]
     pub(crate) fn from_spec<T: 'static>(
         spec: T,
         enabled: bool,
-        shortcut: Option<crate::Shortcut>,
+        shortcut: Option<rune_el::shortcuts::Shortcut>,
         attach: AttachPlayground<S>,
         attach_headless: fn(&mut crate::Runtime<S>, Self, &crate::AppSpec<S>),
         manifest: fn(Self, &crate::AppSpec<S>) -> rune_json::Value,
@@ -410,7 +436,7 @@ impl<S: 'static> Playground<S> {
     }
 
     #[inline]
-    pub(crate) fn into_parts<T: 'static>(self) -> (T, Option<crate::Shortcut>) {
+    pub(crate) fn into_parts<T: 'static>(self) -> (T, Option<rune_el::shortcuts::Shortcut>) {
         let spec = *self.inner.downcast::<T>().expect("Playground spec type mismatch");
         (spec, self.shortcut)
     }
@@ -426,12 +452,12 @@ impl<S: 'static> Playground<S> {
     }
 
     #[inline]
-    pub(crate) fn shortcut_key(&self) -> Option<&crate::Shortcut> {
+    pub(crate) fn shortcut_key(&self) -> Option<&rune_el::shortcuts::Shortcut> {
         self.shortcut.as_ref()
     }
 
     #[inline]
-    pub(crate) fn set_shortcut(&mut self, shortcut: Option<crate::Shortcut>) {
+    pub(crate) fn set_shortcut(&mut self, shortcut: Option<rune_el::shortcuts::Shortcut>) {
         self.shortcut = shortcut;
     }
 
@@ -463,14 +489,11 @@ impl<S: 'static> Playground<S> {
 /// Uninhabited zero-sized placeholder for [`App`](crate::App)'s playground slot when `devtools` is
 /// disabled.
 #[cfg(not(any(feature = "devtools", test)))]
-#[cfg_attr(
-    all(debug_assertions, feature = "json", not(any(feature = "devtools", test))),
-    doc(hidden)
-)]
-pub struct Playground<S: 'static>(std::convert::Infallible, std::marker::PhantomData<fn(S) -> S>);
+#[doc(hidden)]
+pub struct ErasedPlayground<S: 'static>(std::convert::Infallible, std::marker::PhantomData<fn(S) -> S>);
 
 #[cfg(not(any(feature = "devtools", test)))]
-impl<S: 'static> Playground<S> {
+impl<S: 'static> ErasedPlayground<S> {
     #[cfg(all(debug_assertions, feature = "json"))]
     #[inline(always)]
     pub(crate) fn into_never<T>(self) -> T {
@@ -483,6 +506,11 @@ impl<S: 'static> Playground<S> {
         match self.0 {}
     }
 }
+
+/// Transitional alias kept until `App::playground` and `WindowSpec::playground` accept
+/// `impl Into<ErasedPlayground<S>>` and `crate::playground::Playground<S>` becomes nominal.
+#[cfg_attr(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))), doc(hidden))]
+pub type Playground<S> = ErasedPlayground<S>;
 
 #[cfg_attr(
     any(target_arch = "wasm32", target_os = "android", target_os = "ios"),
@@ -510,10 +538,8 @@ impl Args {
     ///
     /// assert_eq!(Args::flags(), flags());
     /// ```
-    // Kept as `const fn`; `tooling/flags.rs` (pure const table) lowers into `app` when
-    // `rune-devtools` splits into its own crate.
-    pub const fn flags() -> &'static [crate::tooling::FlagSpec] {
-        crate::tooling::flags()
+    pub const fn flags() -> &'static [super::flags::FlagSpec] {
+        super::flags::flags()
     }
 
     pub fn parse() -> Args {

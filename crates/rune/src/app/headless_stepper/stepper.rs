@@ -19,7 +19,7 @@ use crate::{
         OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, surface_alpha::AlphaSurface,
     },
     runtime::{Env, Runtime},
-    tooling::{CaptureEncode, FrameSink},
+    app::{CaptureEncode, FrameSink},
 };
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use super::{
@@ -41,11 +41,11 @@ use super::timings::GpuTimer;
 /// or export [`PassTimings`] as JSON.
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub struct HeadlessStepper<S: 'static> {
-    pub(in crate::tooling::headless) inner: Box<StepperInner<S>>,
+    inner: Box<StepperInner<S>>,
 }
 
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-pub(in crate::tooling::headless) struct StepperInner<S: 'static> {
+struct StepperInner<S: 'static> {
     rt: Box<Runtime<S>>,
     shared: Arc<crate::app::Shared<S>>,
     wake: HeadlessWake,
@@ -108,19 +108,16 @@ const _: () = assert!(
 );
 
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-#[path = "stepper/core.rs"]
 mod core;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-#[path = "stepper/frame.rs"]
 mod frame;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-#[path = "stepper/render.rs"]
 mod render;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+mod shutter;
 #[cfg(test)]
-#[path = "stepper/sinks_tests.rs"]
 mod sinks_tests;
 #[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
-#[path = "stepper/stub.rs"]
 mod stub;
 #[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub use stub::HeadlessStepper;
@@ -187,7 +184,7 @@ impl<S: 'static> HeadlessStepper<S> {
         let (spec, state, shared, mut runtime_cfg) = app.try_into_parts(config.scene.as_deref())?;
         runtime_cfg.respect_user_font_smoothing = false;
         shared.core.connect(wake.waker());
-        let mut rt = crate::tooling::runtime_for_configured(
+        let mut rt = crate::app::runtime_for_configured(
             &spec,
             state,
             size,
@@ -584,7 +581,7 @@ fn seek_back_frame(from: u64, to: u64) -> String {
 const MAX_SEEK_STEPS: u64 = 10_000_000;
 
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-pub(in crate::tooling::headless) fn checked_seek_steps(
+pub(crate) fn checked_seek_steps(
     from_s: f64,
     target_s: f64,
     dt: f64,

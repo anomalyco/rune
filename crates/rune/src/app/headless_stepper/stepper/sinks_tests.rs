@@ -6,7 +6,7 @@ use super::super::gpu_sink::GpuSinkDriver;
 use super::super::rgba::{HeadlessPixelFormat, decode_raw_to_linear_f32};
 use super::resolve_stepper_capture_plan;
 use crate::render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR};
-use crate::tooling::{CaptureEncode, CapturedGpuFrame, GpuFrameRequest, GpuFrameSink};
+use crate::app::{CaptureEncode, CapturedGpuFrame, GpuFrameRequest, GpuFrameSink};
 
 #[test]
 fn stepper_capture_plan_and_rgb10a2_linear_decode() {
@@ -132,7 +132,8 @@ mod gpu_tests {
     use crate::compose::{Compositor, Frame};
     use crate::image::{ColorInfo, Transfer};
     use crate::render::Gpu;
-    use crate::tooling::{CapturedFrame, FrameSink, Shutter};
+    use crate::app::args::Shutter;
+    use crate::app::{CapturedFrame, FrameSink};
     use crate::{App, AppSpec, Color, Cx, El, Tx, el};
 
     #[derive(Default)]

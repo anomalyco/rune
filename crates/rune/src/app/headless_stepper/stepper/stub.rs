@@ -2,7 +2,7 @@
 //! `tooling` or `devtools`.
 //!
 //! Preserves 100% of [`HeadlessStepper`]'s public API surface while returning
-//! [`crate::tooling::WITHOUT_TOOLING`] from constructors and compiling out the offscreen GPU
+//! [`crate::app::WITHOUT_TOOLING`] from constructors and compiling out the offscreen GPU
 //! capture, shutter, and readback implementation.
 
 #![forbid(unsafe_code)]
@@ -31,7 +31,7 @@ impl<S: 'static> HeadlessStepper<S> {
     /// installed or creating a fresh headless [`Gpu`] device.
     pub fn new(app: App<S>, config: HeadlessStepperConfig) -> Result<Self, String> {
         let _ = (app, config);
-        Err(crate::tooling::WITHOUT_TOOLING.into())
+        Err(crate::app::WITHOUT_TOOLING.into())
     }
 
     /// Creates a new deterministic headless stepper reusing an existing [`Arc<Gpu>`].
@@ -41,7 +41,7 @@ impl<S: 'static> HeadlessStepper<S> {
         config: HeadlessStepperConfig,
     ) -> Result<Self, String> {
         let _ = (app, gpu, config);
-        Err(crate::tooling::WITHOUT_TOOLING.into())
+        Err(crate::app::WITHOUT_TOOLING.into())
     }
 
     /// Advances the app by one deterministic virtual frame.
