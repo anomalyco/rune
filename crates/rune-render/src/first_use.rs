@@ -4,20 +4,6 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::csd_corners::CsdCorners;
-#[cfg(any(feature = "layer-effects", test))]
-use super::{
-    backdrop_blur::{BackdropBlur, filter::BackdropFilterGpu},
-    layer_blur,
-    layers::{
-        affine::AffinePipelines,
-        blur_atlas::BlurAtlasPipelines,
-        cutout::InlineCutoutPipelines,
-        drop_shadow::DropShadowPipelines,
-        mask::MaskPipelines,
-        motion_blur::MotionBlurPipelines,
-        scroll_fade_blur::ScrollFadeBlurPipelines,
-    },
-};
 #[cfg(any(feature = "partial-damage", test))]
 use super::damaged::retained::{
     Blit as DamageBlit, Clear as DamageClear, OffsetBlit as DamageOffsetBlit,
@@ -30,7 +16,6 @@ use super::{
     variant,
 };
 
-#[cfg(any(feature = "layer-effects", test))]
 fn build_mipmap_downsample(device: &rune_gpu::Device) {
     let tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("mipmap builtin warmup"),
@@ -54,27 +39,32 @@ impl Renderer {
     /// Makes and drops a backdrop blur with its composite for this renderer's format, for regen_dxbc.
     #[doc(hidden)]
     pub fn make_backdrop_blur(&self, device: &rune_gpu::Device) {
-        #[cfg(any(feature = "layer-effects", test))]
-        BackdropBlur::new(device, &self.bind_layout, self.uber_key, self.layer_format())
-            .ensure_composite(device, self.format);
-        #[cfg(not(any(feature = "layer-effects", test)))]
-        let _ = device;
+        crate::ensure_fx_bootstrap();
+        if let Some(h) = crate::layers_core::fx_make_hooks() {
+            (h.make_backdrop_blur)(
+                device,
+                &self.bind_layout,
+                self.uber_key,
+                self.layer_format(),
+                self.format,
+            );
+        }
     }
 
     /// Makes and drops the batched blur-atlas pass and composite pipelines from WGSL, for
     /// `regen_dxbc` and `builtin_shaders`.
     #[doc(hidden)]
     pub fn make_blur_atlas(&self, device: &rune_gpu::Device) {
-        #[cfg(any(feature = "layer-effects", test))]
-        {
-            rune_gpu::register_effects_metallib();
-            let mut p = BlurAtlasPipelines::new_with_key(device, &self.bind_layout, self.uber_key);
-            p.ensure_blur(device, self.layer_format());
-            p.ensure_for_format(device, self.format);
-            p.ensure_for_format(device, self.layer_format());
+        crate::ensure_fx_bootstrap();
+        if let Some(h) = crate::layers_core::fx_make_hooks() {
+            (h.make_blur_atlas)(
+                device,
+                &self.bind_layout,
+                self.uber_key,
+                self.layer_format(),
+                self.format,
+            );
         }
-        #[cfg(not(any(feature = "layer-effects", test)))]
-        let _ = device;
     }
 
     /// Makes and drops the 24 B compact gray-glyph pipeline from WGSL against this renderer's
@@ -127,12 +117,13 @@ impl Renderer {
     /// Builds every built-in pipeline whose layout depends on this renderer's group 0 bind layout
     /// (`Classic` 6-binding vs `Windfoil` 7-binding).
     fn build_layout_builtins(&self, device: &rune_gpu::Device) {
-        #[cfg(any(feature = "layer-effects", test))]
-        {
-            self.make_backdrop_blur(device);
-            let mut filter = BackdropFilterGpu::new(device, &self.bind_layout, self.uber_key);
-            filter.ensure_composite(device, self.format);
-            self.make_blur_atlas(device);
+        crate::ensure_fx_bootstrap();
+        let fx = crate::layers_core::fx_make_hooks();
+        let layer_format = self.layer_format();
+        if let Some(h) = fx {
+            (h.make_backdrop_blur)(device, &self.bind_layout, self.uber_key, layer_format, self.format);
+            (h.make_backdrop_filter)(device, &self.bind_layout, self.uber_key, self.format);
+            (h.make_blur_atlas)(device, &self.bind_layout, self.uber_key, layer_format, self.format);
         }
         self.make_compact_glyph(device);
         drop(compact_glyph::compile_unfaded_wgsl_now(device, &self.bind_layout, self.format));
@@ -142,21 +133,15 @@ impl Renderer {
             drop(compact_glyph::compile_lcd_unfaded_wgsl_now(device, &self.bind_layout, self.format));
             self.make_glyph_lcd_atlas(device);
         }
-        #[cfg(any(feature = "layer-effects", test))]
-        {
-            let mut ds = DropShadowPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
-            ds.ensure_for_format(device, self.format);
-            let mut sfb = ScrollFadeBlurPipelines::new(device, &self.bind_layout, self.uber_key);
-            sfb.ensure_pass1(device, self.layer_format());
-            sfb.ensure_for_format(device, self.format);
-            let mut mask = MaskPipelines::new(device, &self.bind_layout, self.uber_key);
-            mask.ensure_for_format(device, self.format);
-            let mut affine = AffinePipelines::new(device, &self.bind_layout, self.uber_key);
-            affine.ensure_for_format(device, self.format);
-            let mut cutout = InlineCutoutPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
-            cutout.ensure_for_format(device, self.format);
-            let mut mb = MotionBlurPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
-            mb.ensure_for_format(device, self.format);
+        if let Some(h) = fx {
+            (h.make_layer_effects_builtins)(
+                device,
+                &self.bind_layout,
+                self.uber_key,
+                layer_format,
+                self.format,
+                false,
+            );
         }
     }
 
@@ -168,59 +153,56 @@ impl Renderer {
             f();
             start.elapsed().as_secs_f64() * 1e3
         }
-        let mut out = vec![
-            #[cfg(any(feature = "layer-effects", test))]
-            ("backdrop_blur", ms(|| self.make_backdrop_blur(device))),
-            #[cfg(any(feature = "layer-effects", test))]
-            ("backdrop_filter", ms(|| {
-                let mut f = BackdropFilterGpu::new(device, &self.bind_layout, self.uber_key);
-                f.ensure_composite(device, self.format);
-            })),
-            #[cfg(any(feature = "layer-effects", test))]
-            ("layer_blur", ms(|| drop(layer_blur::Pipeline::new(device, self.layer_format())))),
-            #[cfg(any(feature = "layer-effects", test))]
-            ("blur_atlas", ms(|| self.make_blur_atlas(device))),
-            ("compact_glyph", ms(|| {
-                self.make_compact_glyph(device);
-                drop(compact_glyph::compile_unfaded_wgsl_now(device, &self.bind_layout, self.format));
-                drop(compact_glyph::compile_lcd_gray_wgsl_now(device, &self.bind_layout, self.format));
-                if device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
-                    self.make_compact_glyph_lcd(device);
-                    drop(compact_glyph::compile_lcd_unfaded_wgsl_now(device, &self.bind_layout, self.format));
-                    self.make_glyph_lcd_atlas(device);
-                }
-            })),
-            ("damage_and_blit", ms(|| {
-                #[cfg(any(feature = "partial-damage", test))]
-                {
-                    drop(DamageBlit::new(device, self.format));
-                    drop(DamageOffsetBlit::new(device, self.format));
-                    drop(DamageClear::new(device, self.format));
-                }
-                drop(BackdropBlit::new(device, self.format));
-                #[cfg(not(target_arch = "wasm32"))]
-                drop(CsdCorners::new(device, self.format));
-            })),
-            #[cfg(any(feature = "layer-effects", test))]
-            ("layer_effects", ms(|| {
-                let mut ds = DropShadowPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
-                ds.ensure_blur_pipeline(device);
-                ds.ensure_for_format(device, self.format);
-                let mut sfb = ScrollFadeBlurPipelines::new(device, &self.bind_layout, self.uber_key);
-                sfb.ensure_pass1(device, self.layer_format());
-                sfb.ensure_for_format(device, self.format);
-                let mut mask = MaskPipelines::new(device, &self.bind_layout, self.uber_key);
-                mask.ensure_for_format(device, self.format);
-                let mut affine = AffinePipelines::new(device, &self.bind_layout, self.uber_key);
-                affine.ensure_for_format(device, self.format);
-                let mut cutout = InlineCutoutPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
-                cutout.ensure_for_format(device, self.format);
-                let mut mb = MotionBlurPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
-                mb.ensure_for_format(device, self.format);
-            })),
-            #[cfg(any(feature = "layer-effects", test))]
-            ("mipmap", ms(|| build_mipmap_downsample(device))),
-        ];
+        crate::ensure_fx_bootstrap();
+        let fx = crate::layers_core::fx_make_hooks();
+        let layer_format = self.layer_format();
+        let mut out = Vec::with_capacity(11);
+        if let Some(h) = fx {
+            out.push(("backdrop_blur", ms(|| {
+                (h.make_backdrop_blur)(device, &self.bind_layout, self.uber_key, layer_format, self.format);
+            })));
+            out.push(("backdrop_filter", ms(|| {
+                (h.make_backdrop_filter)(device, &self.bind_layout, self.uber_key, self.format);
+            })));
+            out.push(("layer_blur", ms(|| (h.make_layer_blur)(device, layer_format))));
+            out.push(("blur_atlas", ms(|| {
+                (h.make_blur_atlas)(device, &self.bind_layout, self.uber_key, layer_format, self.format);
+            })));
+        }
+        out.push(("compact_glyph", ms(|| {
+            self.make_compact_glyph(device);
+            drop(compact_glyph::compile_unfaded_wgsl_now(device, &self.bind_layout, self.format));
+            drop(compact_glyph::compile_lcd_gray_wgsl_now(device, &self.bind_layout, self.format));
+            if device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
+                self.make_compact_glyph_lcd(device);
+                drop(compact_glyph::compile_lcd_unfaded_wgsl_now(device, &self.bind_layout, self.format));
+                self.make_glyph_lcd_atlas(device);
+            }
+        })));
+        out.push(("damage_and_blit", ms(|| {
+            #[cfg(any(feature = "partial-damage", test))]
+            {
+                drop(DamageBlit::new(device, self.format));
+                drop(DamageOffsetBlit::new(device, self.format));
+                drop(DamageClear::new(device, self.format));
+            }
+            drop(BackdropBlit::new(device, self.format));
+            #[cfg(not(target_arch = "wasm32"))]
+            drop(CsdCorners::new(device, self.format));
+        })));
+        if let Some(h) = fx {
+            out.push(("layer_effects", ms(|| {
+                (h.make_layer_effects_builtins)(
+                    device,
+                    &self.bind_layout,
+                    self.uber_key,
+                    layer_format,
+                    self.format,
+                    true,
+                );
+            })));
+            out.push(("mipmap", ms(|| build_mipmap_downsample(device))));
+        }
         #[cfg(feature = "media")]
         if let Some(hooks) = crate::surface_hooks::surface_backend_hooks() {
             out.push(("video", ms(|| drop((hooks.new_renderer)(device, self.format)))));
@@ -254,10 +236,10 @@ pub fn make_straight_alpha(device: &rune_gpu::Device, format: rune_gpu::TextureF
 /// Makes and drops the layer blur's pipelines from their WGSL, for regen_dxbc.
 #[doc(hidden)]
 pub fn make_layer_blur(device: &rune_gpu::Device) {
-    #[cfg(any(feature = "layer-effects", test))]
-    drop(layer_blur::Pipeline::new(device, rune_gpu::TextureFormat::Rgba8Unorm));
-    #[cfg(not(any(feature = "layer-effects", test)))]
-    let _ = device;
+    crate::ensure_fx_bootstrap();
+    if let Some(h) = crate::layers_core::fx_make_hooks() {
+        (h.make_layer_blur)(device, rune_gpu::TextureFormat::Rgba8Unorm);
+    }
 }
 
 /// First 32 hex chars of the BLAKE3 of `wgsl` with `\r\n` normalised to `\n`, matching

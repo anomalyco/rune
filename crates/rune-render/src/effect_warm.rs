@@ -26,7 +26,9 @@ pub mod web;
 pub mod worker;
 
 #[cfg(any(feature = "layer-effects", test))]
-pub use hooks::{register_effect_warm, register_for_effects};
+pub use hooks::{DevicePipelineCacheFxExt, register_effect_warm, register_for_effects};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use hooks::harvest_retained_effects_into;
 #[cfg(any(feature = "layer-effects", test))]
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hooks::effect_warm_registered;
@@ -128,6 +130,13 @@ impl WarmedEffects {
         if built.contains(PrewarmEffects::SCROLL_FADE_BLUR) { self.scroll_fade_blur = None; }
         if blur_atlas { self.blur_atlas = None; }
     }
+}
+
+#[cfg(all(any(feature = "layer-effects", test), not(target_arch = "wasm32")))]
+impl crate::layers_core::fx_hooks::ErasedWarmedEffects for WarmedEffects {
+    fn is_empty(&self) -> bool { Self::is_empty(self) }
+    fn prune(&mut self, built: PrewarmEffects, blur_atlas: bool) { Self::prune(self, built, blur_atlas); }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> { self }
 }
 
 #[cfg(any(feature = "layer-effects", test))]

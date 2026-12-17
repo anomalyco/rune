@@ -63,9 +63,217 @@ fn register_effect_warm_cold() {
         #[cfg(any(target_os = "android", test))]
         run_worker_for_cache: super::worker::run_worker,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::layers_core::fx_hooks::register_fx_windfoil_warm_hooks(fx_windfoil_warm_hooks_table());
     #[cfg(target_arch = "wasm32")]
     let hooks = EffectWarmHooks;
     EFFECT_WARM_HOOK.set(hooks).ok();
+}
+
+/// Typed FX wrappers over [`crate::pipelines::cache::DevicePipelineCache`]'s type-erased
+/// `layer_blur` and `blur_atlas` cache entries.
+#[doc(hidden)]
+pub trait DevicePipelineCacheFxExt {
+    fn get_layer_blur(
+        &self,
+        format: rune_gpu::TextureFormat,
+        precompiled: bool,
+    ) -> Option<crate::layer_blur::Pipeline>;
+
+    fn put_layer_blur(
+        &self,
+        format: rune_gpu::TextureFormat,
+        precompiled: bool,
+        value: crate::layer_blur::Pipeline,
+    );
+
+    fn get_blur_atlas(
+        &self,
+        uber: crate::pipelines::cache::UberKey,
+        layer_format: rune_gpu::TextureFormat,
+        surface_format: rune_gpu::TextureFormat,
+    ) -> Option<crate::layers::blur_atlas::BlurAtlasPipelines>;
+
+    fn put_blur_atlas(
+        &self,
+        uber: crate::pipelines::cache::UberKey,
+        layer_format: rune_gpu::TextureFormat,
+        surface_format: rune_gpu::TextureFormat,
+        value: crate::layers::blur_atlas::BlurAtlasPipelines,
+    );
+}
+
+impl DevicePipelineCacheFxExt for crate::pipelines::cache::DevicePipelineCache {
+    #[inline]
+    fn get_layer_blur(
+        &self,
+        format: rune_gpu::TextureFormat,
+        precompiled: bool,
+    ) -> Option<crate::layer_blur::Pipeline> {
+        self.get_layer_blur_erased(format, precompiled)?.downcast_clone()
+    }
+
+    #[inline]
+    fn put_layer_blur(
+        &self,
+        format: rune_gpu::TextureFormat,
+        precompiled: bool,
+        value: crate::layer_blur::Pipeline,
+    ) {
+        self.put_layer_blur_erased(
+            format,
+            precompiled,
+            crate::pipelines::cache::ErasedCachedEntry::new(value, 5, 1, 1),
+        );
+    }
+
+    #[inline]
+    fn get_blur_atlas(
+        &self,
+        uber: crate::pipelines::cache::UberKey,
+        layer_format: rune_gpu::TextureFormat,
+        surface_format: rune_gpu::TextureFormat,
+    ) -> Option<crate::layers::blur_atlas::BlurAtlasPipelines> {
+        self.get_blur_atlas_erased(uber, layer_format, surface_format)?.downcast_clone()
+    }
+
+    #[inline]
+    fn put_blur_atlas(
+        &self,
+        uber: crate::pipelines::cache::UberKey,
+        layer_format: rune_gpu::TextureFormat,
+        surface_format: rune_gpu::TextureFormat,
+        value: crate::layers::blur_atlas::BlurAtlasPipelines,
+    ) {
+        let pipelines = value.pipeline_count();
+        self.put_blur_atlas_erased(
+            uber,
+            layer_format,
+            surface_format,
+            crate::pipelines::cache::ErasedCachedEntry::new(value, pipelines, 3, 1),
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fx_windfoil_warm_hooks_table() -> crate::layers_core::fx_hooks::FxWindfoilWarmHooks {
+    crate::layers_core::fx_hooks::FxWindfoilWarmHooks {
+        #[cfg(any(target_os = "android", test))]
+        run_chained: run_chained_effect_warm_impl,
+        can_harvest: can_harvest_chained_effects,
+        install_retained: install_retained_effects_for_renderer,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn can_harvest_chained_effects(renderer: &Renderer) -> bool {
+    matches!(renderer.effect_warm.state, super::State::Idle)
+        && !renderer.effect_warm.wanted.is_empty()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_retained_effects(
+    effect_warm: &mut EffectWarm,
+    mut warmed: Box<dyn crate::layers_core::fx_hooks::ErasedWarmedEffects>,
+    built: PrewarmEffects,
+    has_blur_atlas: bool,
+) -> bool {
+    warmed.prune(built, has_blur_atlas);
+    effect_warm.state = if warmed.is_empty() {
+        super::State::Consumed
+    } else {
+        let Ok(warmed) = warmed.into_any().downcast::<super::WarmedEffects>() else {
+            return false;
+        };
+        super::State::Ready(*warmed)
+    };
+    true
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_retained_effects_for_renderer(
+    renderer: &mut Renderer,
+    warmed: Box<dyn crate::layers_core::fx_hooks::ErasedWarmedEffects>,
+    built: PrewarmEffects,
+) -> bool {
+    let has_blur_atlas = renderer.layers.blur_atlas.pipelines.is_some();
+    install_retained_effects(&mut renderer.effect_warm, warmed, built, has_blur_atlas)
+}
+
+/// Harvests retained chained `WarmedEffects` matching `(format, layer_format)`, prunes any
+/// pipelines already built on the renderer's active layout, and installs the remainder directly
+/// into `effect_warm` (`State::Ready` or `State::Consumed`).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn harvest_retained_effects_into(
+    coord: &crate::variant::windfoil_warm::WindfoilWarmCoordinator,
+    effect_warm: &mut EffectWarm,
+    format: rune_gpu::TextureFormat,
+    layer_format: rune_gpu::TextureFormat,
+    built: PrewarmEffects,
+    has_blur_atlas: bool,
+) -> bool {
+    if !matches!(effect_warm.state, super::State::Idle) || effect_warm.wanted.is_empty() {
+        return false;
+    }
+    let Some(warmed) = coord.take_warmed_effects_for(format, layer_format) else {
+        return false;
+    };
+    install_retained_effects(effect_warm, warmed, built, has_blur_atlas)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "android", test)))]
+fn run_chained_effect_warm_impl(
+    device: rune_gpu::Device,
+    built: &crate::variant::Built,
+    uber_key: crate::pipelines::cache::UberKey,
+    plan: crate::layers_core::fx_hooks::DeferredEffectPlan,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<crate::layers_core::fx_hooks::RetainedWarmedEffects> {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    if plan.wanted.is_empty() || cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let hooks = get()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let job = super::WarmJob {
+        device: device.clone(),
+        layout: built.layout.clone(),
+        bind_layout: built.bind_layout.clone(),
+        shader: plan.wanted.needs_uber_shader().then(|| built.shader.clone()).flatten(),
+        uber_key,
+        format: plan.format,
+        layer_format: plan.layer_format,
+        vertex_entry: "vs",
+        plan: plan.wanted,
+        cancel: Arc::clone(cancel),
+        link: Arc::new(super::pace::Link::default()),
+        rest: (std::time::Duration::ZERO, std::time::Duration::ZERO),
+        sender,
+        timing: Arc::new(Mutex::new(None)),
+        observer_id: plan.observer_id,
+        #[cfg(any(test, feature = "test-hooks"))]
+        refuse: None,
+        #[cfg(any(test, feature = "test-hooks"))]
+        on_step: None,
+        #[cfg(any(test, feature = "test-hooks"))]
+        on_build: None,
+    };
+    (hooks.run_worker_for_cache)(job, plan.prefer_backdrop_blit);
+    let mut merged = super::WarmedEffects::default();
+    while let Ok(part) = receiver.try_recv() {
+        merged.merge(part);
+    }
+    drop(receiver);
+    crate::pipelines::cache::flush_pipeline_cache_async(&device);
+    (!cancel.load(Ordering::Acquire)).then(|| {
+        crate::layers_core::fx_hooks::RetainedWarmedEffects {
+            format: plan.format,
+            layer_format: plan.layer_format,
+            effects: Box::new(merged),
+        }
+    })
 }
 
 /// Registers `EFFECT_WARM_HOOK` plus only the specific effect hooks requested in `effects`.

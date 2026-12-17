@@ -176,6 +176,7 @@ pub fn register_layer_isolation() {
 #[cold]
 #[inline(never)]
 fn register_layer_isolation_cold() {
+    crate::layers_core::fx_hooks::register_fx_breaker_hooks(fx_breaker_hooks_table());
     LAYER_EFFECTS_HOOK
         .set(LayerEffectsHooks {
             prepare_frame_layers: Renderer::prepare_frame_layers_impl,
@@ -234,7 +235,7 @@ fn register_layer_shader_effects_cold() {
             ensure_shader_layer_formats: ensure_shader_layer_formats_impl,
             ensure_cutout_format: ensure_cutout_format_impl,
             new_layer_blur_uncached: layer_blur::Pipeline::new_uncached_inner,
-            build_blur_atlas_pipelines: Renderer::build_blur_atlas_pipelines_impl,
+            build_blur_atlas_pipelines: build_blur_atlas_pipelines_impl,
             clear_blur_atlas_all: clear_blur_atlas_all_impl,
             prewarm_layer_blur_for_cache:
                 crate::effect_warm::WebEffectWarmContext::prewarm_layer_blur_impl,
@@ -263,10 +264,18 @@ pub fn register_layer_effects() {
     register_layer_shader_effects();
 }
 
-/// Publishes the FX companion `FxMakeHooks` table before the primary `FxBootstrap` handle into
-/// `crate::layers_core::fx_hooks` without eagerly activating any lazy effect hook.
+/// Publishes the FX companion hook tables (`FxBreakerHooks`, `FxWindfoilWarmHooks`, `FxMakeHooks`)
+/// before the primary `FxBootstrap` handle into `crate::layers_core::fx_hooks` without eagerly
+/// activating any lazy effect hook.
 #[doc(hidden)]
+#[cold]
+#[inline(never)]
 pub fn install_fx_bootstrap() {
+    crate::layers_core::fx_hooks::register_fx_breaker_hooks(fx_breaker_hooks_table());
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::layers_core::fx_hooks::register_fx_windfoil_warm_hooks(
+        crate::effect_warm::hooks::fx_windfoil_warm_hooks_table(),
+    );
     crate::layers_core::register_fx_bootstrap(
         crate::layers_core::FxBootstrap {
             register_layer_isolation,
@@ -311,8 +320,234 @@ pub fn install_fx_bootstrap() {
                 rune_gpu::register_effects_metallib();
                 crate::layers::motion_blur::compile_wgsl_now(d, l, f);
             },
+            make_backdrop_blur: |d, l, k, lf, f| {
+                backdrop_blur::BackdropBlur::new(d, l, k, lf).ensure_composite(d, f);
+            },
+            make_backdrop_filter: |d, l, k, f| {
+                let mut filter = backdrop_blur::filter::BackdropFilterGpu::new(d, l, k);
+                filter.ensure_composite(d, f);
+            },
+            make_blur_atlas: |d, l, k, lf, f| {
+                rune_gpu::register_effects_metallib();
+                let mut p = super::blur_atlas::BlurAtlasPipelines::new_with_key(d, l, k);
+                p.ensure_blur(d, lf);
+                p.ensure_for_format(d, f);
+                p.ensure_for_format(d, lf);
+            },
+            make_layer_blur: |d, lf| {
+                drop(layer_blur::Pipeline::new(d, lf));
+            },
+            make_layer_effects_builtins,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "linux",
+                all(test, not(target_arch = "wasm32")),
+            ))]
+            fx_shader_sources: || &crate::uber_wgsl::fx_wgsl::SHADER_SOURCES,
         },
     );
+}
+
+fn make_layer_effects_builtins(
+    device: &rune_gpu::Device,
+    bind_layout: &rune_gpu::BindGroupLayout,
+    uber_key: crate::pipelines::cache::UberKey,
+    layer_format: rune_gpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
+    include_drop_shadow_blur: bool,
+) {
+    let mut ds = super::drop_shadow::DropShadowPipelines::new_with_key(
+        device,
+        bind_layout,
+        Some(uber_key),
+    );
+    if include_drop_shadow_blur {
+        ds.ensure_blur_pipeline(device);
+    }
+    ds.ensure_for_format(device, format);
+    let mut sfb = super::scroll_fade_blur::ScrollFadeBlurPipelines::new(
+        device,
+        bind_layout,
+        uber_key,
+    );
+    sfb.ensure_pass1(device, layer_format);
+    sfb.ensure_for_format(device, format);
+    let mut mask = super::mask::MaskPipelines::new(device, bind_layout, uber_key);
+    mask.ensure_for_format(device, format);
+    let mut affine = super::affine::AffinePipelines::new(device, bind_layout, uber_key);
+    affine.ensure_for_format(device, format);
+    let mut cutout = super::cutout::InlineCutoutPipelines::new_with_key(
+        device,
+        bind_layout,
+        Some(uber_key),
+    );
+    cutout.ensure_for_format(device, format);
+    let mut mb = super::motion_blur::MotionBlurPipelines::new_with_key(
+        device,
+        bind_layout,
+        Some(uber_key),
+    );
+    mb.ensure_for_format(device, format);
+}
+
+fn fx_breaker_hooks_table() -> crate::layers_core::fx_hooks::FxBreakerHooks {
+    crate::layers_core::fx_hooks::FxBreakerHooks {
+        layer_effects_active: || get().is_some(),
+        build_blur_atlas: build_blur_atlas_for_breaker,
+        clear_blur_atlas_all: |renderer| {
+            if let Some(h) = shader_effects() {
+                (h.clear_blur_atlas_all)(&mut renderer.layers);
+            }
+        },
+        cache_validated_blur_atlas: cache_validated_blur_atlas_pipelines,
+        build_layer_blur: build_layer_blur_for_breaker,
+        cache_layer_blur: cache_layer_blur_for_breaker,
+    }
+}
+
+fn build_blur_atlas_for_breaker(renderer: &mut Renderer, device: &rune_gpu::Device) {
+    if let Some(h) = shader_effects() {
+        (h.build_blur_atlas_pipelines)(renderer, device);
+    } else {
+        debug_assert!(
+            false,
+            "BlurAtlasPipelines built without LAYER_SHADER_EFFECTS_HOOK registered"
+        );
+    }
+}
+
+/// Publishes validated `BlurAtlasPipelines` into `DevicePipelineCache` only after the GPU error
+/// scope confirms zero errors (`Verdict::Now(None)` / `Event::Answered { error: None }`).
+fn cache_validated_blur_atlas_pipelines(renderer: &Renderer, device: &rune_gpu::Device) {
+    use crate::effect_warm::DevicePipelineCacheFxExt;
+
+    let Some(ba) = renderer.layers.blur_atlas.pipelines.as_ref() else {
+        return;
+    };
+    let layer_fmt = renderer.layer_format();
+    let main_fmt = renderer.format;
+    if let Some(c) = crate::pipelines::cache::for_device(device)
+        && c.get_blur_atlas(renderer.uber_key, layer_fmt, main_fmt).is_none()
+    {
+        let mut to_cache = ba.clone();
+        to_cache.drop_shader_modules();
+        c.put_blur_atlas(renderer.uber_key, layer_fmt, main_fmt, to_cache);
+    }
+}
+
+pub(crate) fn build_blur_atlas_pipelines_impl(renderer: &mut Renderer, device: &rune_gpu::Device) {
+    use crate::effect_warm::DevicePipelineCacheFxExt;
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    let refused = renderer.breakers.refuse_blur_atlas;
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let refused = false;
+    let layer_fmt = renderer.layer_format();
+    let main_fmt = renderer.format;
+    let blur_fmt = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_fmt };
+    let comp_main = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { main_fmt };
+    if !refused
+        && renderer.layers.blur_atlas.pipelines.is_none()
+        && let Some(cached) = crate::pipelines::cache::for_device(device)
+            .and_then(|c| c.get_blur_atlas(renderer.uber_key, layer_fmt, main_fmt))
+    {
+        renderer.layers.blur_atlas.pipelines = Some(cached);
+    }
+    let cache = renderer.layers.blur_atlas.pipelines.get_or_insert_with(|| {
+        super::blur_atlas::BlurAtlasPipelines::new_with_key(
+            device,
+            &renderer.bind_layout,
+            renderer.uber_key,
+        )
+    });
+    cache.ensure_blur(device, blur_fmt);
+    cache.ensure_for_format(device, comp_main);
+    cache.ensure_for_format(device, blur_fmt);
+    if !refused {
+        for fmt in renderer
+            .layers
+            .explicit_formats
+            .iter()
+            .copied()
+            .chain(renderer.extra.iter().map(|&(f, _)| f))
+        {
+            cache.ensure_for_format(device, fmt);
+        }
+    }
+}
+
+/// Validates an extra surface/target format for already-working `BlurAtlasPipelines` inside error
+/// scopes; on refusal, drops `BlurAtlasPipelines` and falls back to own-target blur.
+fn ensure_blur_atlas_format_checked(
+    renderer: &mut Renderer,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
+) {
+    if !renderer.breakers.blur_atlas.working() || renderer.layers.blur_atlas.pipelines.is_none() {
+        return;
+    }
+    if renderer
+        .layers
+        .blur_atlas
+        .pipelines
+        .as_ref()
+        .is_some_and(|p| p.get_composite(format).is_some())
+    {
+        return;
+    }
+    let verdict = crate::breaker::checked_sync_scopes(device, || {
+        if let Some(ba) = &mut renderer.layers.blur_atlas.pipelines {
+            ba.ensure_for_format(device, format);
+        }
+    });
+    if let crate::breaker::Verdict::Now(Some(why)) = verdict {
+        renderer.layers.blur_atlas.clear_all();
+        renderer.breakers.blur_atlas = crate::breaker::Health::Broken;
+        crate::breaker::report_blur_atlas(device, &why);
+    }
+}
+
+fn build_layer_blur_for_breaker(
+    renderer: &mut Renderer,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
+    refused: bool,
+) {
+    use crate::effect_warm::DevicePipelineCacheFxExt;
+    use crate::pipelines::cache;
+
+    let precompiled = cache::pass_precompiled();
+    let blur = (!refused)
+        .then(|| cache::for_device(device))
+        .flatten()
+        .and_then(|c| c.get_layer_blur(format, precompiled))
+        .or_else(|| {
+            let h = shader_effects()?;
+            Some((h.new_layer_blur_uncached)(device, format))
+        });
+    debug_assert!(
+        blur.is_some(),
+        "Feature::LayerBlur built without LAYER_SHADER_EFFECTS_HOOK registered"
+    );
+    if let Some(blur) = blur {
+        renderer.layers.blur = Some(blur);
+    }
+}
+
+fn cache_layer_blur_for_breaker(
+    renderer: &Renderer,
+    device_cache: &crate::pipelines::cache::DevicePipelineCache,
+    layer_fmt: rune_gpu::TextureFormat,
+) {
+    use crate::effect_warm::DevicePipelineCacheFxExt;
+
+    if let Some(blur) = &renderer.layers.blur {
+        device_cache.put_layer_blur(
+            layer_fmt,
+            crate::pipelines::cache::pass_precompiled(),
+            blur.clone(),
+        );
+    }
 }
 
 fn ensure_shader_layer_pipelines_impl(
@@ -350,7 +585,7 @@ fn ensure_shader_layer_formats_impl(
     if let Some(ds) = &mut renderer.layers.drop_shadow.pipelines {
         ds.ensure_for_format(device, format);
     }
-    renderer.ensure_blur_atlas_format_checked(device, format);
+    ensure_blur_atlas_format_checked(renderer, device, format);
 }
 
 fn ensure_cutout_format_impl(

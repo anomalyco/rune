@@ -1,7 +1,8 @@
-//! Freshness tests and offline generator for the checked-in `src/uber_wgsl_gen.rs.inc`.
+//! Freshness tests and offline generator for the checked-in `src/uber_wgsl_gen.rs.inc` (core)
+//! and `src/fx_wgsl_gen.rs.inc` (FX).
 //!
 //! Replaces `crates/rune-render/build.rs`: instead of compiling and executing a build script on
-//! every clean build, `src/uber_wgsl_gen.rs.inc` is committed and verified byte-for-byte here
+//! every clean build, both generated includes are committed and verified byte-for-byte here
 //! alongside all DX12 DXBC, Metal `.metallib`, and Vulkan SPIR-V precompiled shader checks.
 //!
 //! After editing any shader under `src/shaders/` or regenerating precompiled `.dxbc`/`.metallib`
@@ -515,7 +516,71 @@ fn push_pinned_target_wgsl(
     writeln!(out, "pub(crate) const {name}: &str = \"{b3}\";").unwrap();
 }
 
-fn render_uber_wgsl_gen(root: &Path) -> String {
+fn is_fx_dxbc_const(decl_line: &str) -> bool {
+    const FX_PREFIXES: &[&str] = &[
+        "LAYER_BLUR_",
+        "BACKDROP_BLUR_",
+        "BACKDROP_COMPOSITE_",
+        "BLUR_ATLAS_",
+        "BACKDROP_FILTER_COMPOSITE_",
+        "AFFINE_",
+        "LAYER_MASK_",
+        "SCROLL_FADE_BLUR_",
+        "DROP_SHADOW_",
+        "CUTOUT_",
+        "MOTION_BLUR_",
+    ];
+    decl_line
+        .strip_prefix("pub(crate) const ")
+        .is_some_and(|rest| FX_PREFIXES.iter().any(|p| rest.starts_with(p)))
+}
+
+fn split_dxbc_decls(dxbc_decls: &str) -> (String, String) {
+    let mut core = String::with_capacity(dxbc_decls.len());
+    let mut fx = String::with_capacity(dxbc_decls.len());
+    let mut lines = dxbc_decls.lines();
+    while let Some(cfg_line) = lines.next() {
+        assert_eq!(cfg_line, "#[cfg(target_os = \"windows\")]", "unexpected DXBC cfg line: {cfg_line}");
+        let decl_line = lines.next().expect("DXBC cfg attribute must precede a const declaration");
+        let target = if is_fx_dxbc_const(decl_line) { &mut fx } else { &mut core };
+        writeln!(target, "{cfg_line}").unwrap();
+        writeln!(target, "{decl_line}").unwrap();
+    }
+    (core, fx)
+}
+
+fn append_wgsl_digest_checks(out: &mut String, entries: &[(&str, &str)]) {
+    for &(file, src) in entries {
+        let digest = crate::uber_wgsl::fnv1a_64_lf(src.as_bytes());
+        writeln!(
+            out,
+            "const _: () = if REQUIRE_PRECOMPILED_SHADERS {{ assert!(fnv1a_64_lf(include_bytes!(\"shaders/{file}\")) == {digest:#018x}, \"RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/{file} drifted; run `{REGEN_CMD}`\"); }};"
+        )
+        .unwrap();
+    }
+}
+
+fn append_dxbc_digest_checks(out: &mut String, root: &Path, decls: &str) {
+    const MANIFEST_PREFIX: &str = "include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/";
+    let mut rest = decls;
+    while let Some((_, after)) = rest.split_once(MANIFEST_PREFIX) {
+        let Some((rel, tail)) = after.split_once("\"))") else {
+            break;
+        };
+        rest = tail;
+        let bytes = std::fs::read(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(!bytes.is_empty(), "{rel} must not be empty");
+        let digest = crate::uber_wgsl::fnv1a_64(&bytes);
+        writeln!(out, "#[cfg(target_os = \"windows\")]").unwrap();
+        writeln!(
+            out,
+            "const _: () = if REQUIRE_PRECOMPILED_SHADERS {{ assert!(fnv1a_64(include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{rel}\"))) == {digest:#018x}, \"RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and {rel} is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `{REGEN_CMD}`\"); }};"
+        )
+        .unwrap();
+    }
+}
+
+fn render_uber_wgsl_gen(root: &Path) -> (String, String) {
     let mut noop = |_: &str| {};
     let wgsl = ShaderTexts::load(root, &mut noop);
     let uber = wgsl.assemble_uber();
@@ -588,17 +653,20 @@ fn render_uber_wgsl_gen(root: &Path) -> String {
     let pin_c7_short = &pin_c7_b3[3..35];
     let pin_c8_short = &pin_c8_b3[3..35];
 
+    let (core_dxbc_decls, fx_dxbc_decls) = split_dxbc_decls(&dxbc_decls);
     let mut out = String::with_capacity(128 * 1024);
+    let mut fx = String::with_capacity(64 * 1024);
     out.push_str(GENERATED_HEADER);
+    fx.push_str(GENERATED_HEADER);
 
     push_always_wgsl(&mut out, "Shared clip helpers (`clip.wgsl`), embedded once.", "CLIP", "clip.wgsl", &wgsl.clip);
-    push_always_wgsl(&mut out, "Backdrop composite shader body (`backdrop_composite.wgsl`), embedded once.", "BACKDROP_COMPOSITE", "backdrop_composite.wgsl", &wgsl.backdrop_composite);
+    push_always_wgsl(&mut fx, "Backdrop composite shader body (`backdrop_composite.wgsl`), embedded once.", "BACKDROP_COMPOSITE", "backdrop_composite.wgsl", &wgsl.backdrop_composite);
     push_full_only_wgsl(&mut out, "Uber shader body (`shader.wgsl`), embedded once when runtime WGSL compilation is enabled.", "SHADER", "shader.wgsl", &wgsl.shader);
     push_full_only_wgsl(&mut out, "Windfoil outline glyph shader (`outline.wgsl`), embedded once when runtime WGSL compilation is enabled.", "OUTLINE", "outline.wgsl", &wgsl.outline);
-    push_sentinel_wgsl(&mut out, "Layer blur shader (`layer_blur.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "LAYER_BLUR", "layer_blur.wgsl", &wgsl.layer_blur, &b3(&wgsl.layer_blur));
-    push_sentinel_wgsl(&mut out, "Batched blur atlas pass shader (`blur_atlas.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "BLUR_ATLAS", "blur_atlas.wgsl", &wgsl.blur_atlas, &b3(&wgsl.blur_atlas));
-    push_sentinel_wgsl(&mut out, "Batched blur atlas composite shader (`blur_atlas_composite.wgsl`, or pre-hashed sentinel on lean native).", "BLUR_ATLAS_COMPOSITE", "blur_atlas_composite.wgsl", &wgsl.blur_atlas_composite, &b3(&format!("{}\n{}", wgsl.clip, wgsl.blur_atlas_composite)));
-    push_sentinel_wgsl(&mut out, "Backdrop blur shader (`backdrop_blur.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "BACKDROP_BLUR", "backdrop_blur.wgsl", &wgsl.backdrop_blur, &b3(&wgsl.backdrop_blur));
+    push_sentinel_wgsl(&mut fx, "Layer blur shader (`layer_blur.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "LAYER_BLUR", "layer_blur.wgsl", &wgsl.layer_blur, &b3(&wgsl.layer_blur));
+    push_sentinel_wgsl(&mut fx, "Batched blur atlas pass shader (`blur_atlas.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "BLUR_ATLAS", "blur_atlas.wgsl", &wgsl.blur_atlas, &b3(&wgsl.blur_atlas));
+    push_sentinel_wgsl(&mut fx, "Batched blur atlas composite shader (`blur_atlas_composite.wgsl`, or pre-hashed sentinel on lean native).", "BLUR_ATLAS_COMPOSITE", "blur_atlas_composite.wgsl", &wgsl.blur_atlas_composite, &b3(&format!("{}\n{}", wgsl.clip, wgsl.blur_atlas_composite)));
+    push_sentinel_wgsl(&mut fx, "Backdrop blur shader (`backdrop_blur.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "BACKDROP_BLUR", "backdrop_blur.wgsl", &wgsl.backdrop_blur, &b3(&wgsl.backdrop_blur));
     push_sentinel_wgsl(&mut out, "Surface alpha shader (`surface_alpha.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "SURFACE_ALPHA", "surface_alpha.wgsl", &wgsl.surface_alpha, &b3(&wgsl.surface_alpha));
     push_pinned_target_wgsl(&mut out, "Specialized fast-path `Kind::Image` shader (`image_fast.wgsl`), embedded on pinned-pipeline and test targets (or sentinel on lean native).", "IMAGE_FAST", "image_fast.wgsl", &wgsl.image_fast, &b3(&wgsl.image_fast));
     push_sentinel_wgsl(&mut out, "Specialized 24 B compact gray-glyph shader (`glyph_compact.wgsl`, or pre-hashed sentinel on lean native).", "GLYPH_COMPACT", "glyph_compact.wgsl", &wgsl.glyph_compact, &b3(&format!("{}\n{}", wgsl.clip, wgsl.glyph_compact)));
@@ -673,17 +741,13 @@ pub(crate) const PINNED_DXBC_FS_KEYS: [&str; 7] = [\n\
     \"{pin_c7_short}:fs\",\n\
     \"{pin_c8_short}:fs\",\n\
 ];\n\
-{metallib_decls}{dxbc_decls}"
+{metallib_decls}{core_dxbc_decls}"
     ).unwrap();
-    let wgsl_entries = [
+    fx.push_str(&fx_dxbc_decls);
+    let core_wgsl_entries = [
         ("clip.wgsl", wgsl.clip.as_str()),
         ("shader.wgsl", wgsl.shader.as_str()),
         ("outline.wgsl", wgsl.outline.as_str()),
-        ("layer_blur.wgsl", wgsl.layer_blur.as_str()),
-        ("blur_atlas.wgsl", wgsl.blur_atlas.as_str()),
-        ("blur_atlas_composite.wgsl", wgsl.blur_atlas_composite.as_str()),
-        ("backdrop_blur.wgsl", wgsl.backdrop_blur.as_str()),
-        ("backdrop_composite.wgsl", wgsl.backdrop_composite.as_str()),
         ("surface_alpha.wgsl", wgsl.surface_alpha.as_str()),
         ("image_fast.wgsl", wgsl.image_fast.as_str()),
         ("glyph_compact.wgsl", wgsl.glyph_compact.as_str()),
@@ -694,14 +758,14 @@ pub(crate) const PINNED_DXBC_FS_KEYS: [&str; 7] = [\n\
         ("glyph_compact_lcd_unfaded.wgsl", wgsl.glyph_compact_lcd_unfaded.as_str()),
         ("glyph_lcd_atlas.wgsl", wgsl.glyph_lcd_atlas.as_str()),
     ];
-    for (file, src) in wgsl_entries {
-        let digest = crate::uber_wgsl::fnv1a_64_lf(src.as_bytes());
-        writeln!(
-            out,
-            "const _: () = if REQUIRE_PRECOMPILED_SHADERS {{ assert!(fnv1a_64_lf(include_bytes!(\"shaders/{file}\")) == {digest:#018x}, \"RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/{file} drifted; run `{REGEN_CMD}`\"); }};"
-        )
-        .unwrap();
-    }
+    let fx_wgsl_entries = [
+        ("layer_blur.wgsl", wgsl.layer_blur.as_str()),
+        ("blur_atlas.wgsl", wgsl.blur_atlas.as_str()),
+        ("blur_atlas_composite.wgsl", wgsl.blur_atlas_composite.as_str()),
+        ("backdrop_blur.wgsl", wgsl.backdrop_blur.as_str()),
+        ("backdrop_composite.wgsl", wgsl.backdrop_composite.as_str()),
+    ];
+    append_wgsl_digest_checks(&mut out, &core_wgsl_entries);
     for (rel, expr) in [
         ("src/shaders/uber_native.metallib", "UBER_NATIVE_METALLIB_BYTES"),
         ("src/shaders/uber_windfoil_native.metallib", "UBER_WINDFOIL_NATIVE_METALLIB_BYTES"),
@@ -717,25 +781,10 @@ pub(crate) const PINNED_DXBC_FS_KEYS: [&str; 7] = [\n\
         )
         .unwrap();
     }
-    const MANIFEST_PREFIX: &str = "include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/";
-    let mut rest = dxbc_decls.as_str();
-    while let Some((_, after)) = rest.split_once(MANIFEST_PREFIX) {
-        let Some((rel, tail)) = after.split_once("\"))") else {
-            break;
-        };
-        rest = tail;
-        let bytes = std::fs::read(root.join(rel))
-            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
-        assert!(!bytes.is_empty(), "{rel} must not be empty");
-        let digest = crate::uber_wgsl::fnv1a_64(&bytes);
-        writeln!(out, "#[cfg(target_os = \"windows\")]").unwrap();
-        writeln!(
-            out,
-            "const _: () = if REQUIRE_PRECOMPILED_SHADERS {{ assert!(fnv1a_64(include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{rel}\"))) == {digest:#018x}, \"RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and {rel} is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `{REGEN_CMD}`\"); }};"
-        )
-        .unwrap();
-    }
-    out
+    append_dxbc_digest_checks(&mut out, root, &core_dxbc_decls);
+    append_wgsl_digest_checks(&mut fx, &fx_wgsl_entries);
+    append_dxbc_digest_checks(&mut fx, root, &fx_dxbc_decls);
+    (out, fx)
 }
 
 fn first_diff_summary(expected: &str, actual: &str) -> String {
@@ -769,24 +818,32 @@ fn first_diff_summary(expected: &str, actual: &str) -> String {
 #[test]
 fn generated_uber_wgsl_is_up_to_date() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let expected = render_uber_wgsl_gen(root);
+    let (expected_core, expected_fx) = render_uber_wgsl_gen(root);
+    let files = [
+        ("src/uber_wgsl_gen.rs.inc", include_str!("uber_wgsl_gen.rs.inc"), expected_core),
+        ("src/fx_wgsl_gen.rs.inc", include_str!("fx_wgsl_gen.rs.inc"), expected_fx),
+    ];
     let update = precompiled_check::env_flag_enabled(
         std::env::var_os("UPDATE_UBER_WGSL")
             .and_then(|v| v.into_string().ok())
             .as_deref(),
     );
     if update {
-        let out_path = root.join("src/uber_wgsl_gen.rs.inc");
-        std::fs::write(&out_path, expected.as_bytes())
-            .unwrap_or_else(|e| panic!("write {}: {e}", out_path.display()));
+        for (rel, _, expected) in &files {
+            let out_path = root.join(rel);
+            std::fs::write(&out_path, expected.as_bytes())
+                .unwrap_or_else(|e| panic!("write {}: {e}", out_path.display()));
+        }
         return;
     }
-    let checked_in = include_str!("uber_wgsl_gen.rs.inc").replace("\r\n", "\n");
-    if checked_in != expected {
-        panic!(
-            "crates/rune-render/src/uber_wgsl_gen.rs.inc is out of date.\n{}\nRegenerate with:\n  {REGEN_CMD}",
-            first_diff_summary(&expected, &checked_in)
-        );
+    for (rel, raw, expected) in &files {
+        let checked_in = raw.replace("\r\n", "\n");
+        if &checked_in != expected {
+            panic!(
+                "crates/rune-render/{rel} is out of date.\n{}\nRegenerate with:\n  {REGEN_CMD}",
+                first_diff_summary(expected, &checked_in)
+            );
+        }
     }
 }
 

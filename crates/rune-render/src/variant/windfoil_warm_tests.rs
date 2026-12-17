@@ -266,7 +266,7 @@ fn chained_warmed_effects_harvest_handles_subset_wanted_and_suppresses_duplicate
     // 2. Surface/layer format mismatch must NOT steal or drop the retained bundle.
     let mut wrong_ew = EffectWarm::default();
     wrong_ew.wanted = original_wanted;
-    assert!(!super::harvest_retained_effects_into(
+    assert!(!effect_warm::harvest_retained_effects_into(
         &coord,
         &mut wrong_ew,
         rune_gpu::TextureFormat::Bgra8Unorm,
@@ -281,7 +281,7 @@ fn chained_warmed_effects_harvest_handles_subset_wanted_and_suppresses_duplicate
     // pruning the already-built `ISOLATION` entry while preserving remaining warmed pipelines.
     let mut ew = EffectWarm::default();
     ew.wanted = PrewarmEffects::LAYER_BLUR;
-    assert!(super::harvest_retained_effects_into(
+    assert!(effect_warm::harvest_retained_effects_into(
         &coord,
         &mut ew,
         format,
@@ -328,7 +328,7 @@ fn chained_warmed_effects_harvest_handles_subset_wanted_and_suppresses_duplicate
     }
     let mut empty_ew = EffectWarm::default();
     empty_ew.wanted = PrewarmEffects::ISOLATION;
-    assert!(super::harvest_retained_effects_into(
+    assert!(effect_warm::harvest_retained_effects_into(
         &coord_empty,
         &mut empty_ew,
         format,

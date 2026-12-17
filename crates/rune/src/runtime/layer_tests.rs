@@ -91,7 +91,7 @@ fn isolated_layers_match_scalar_overlap_crossfade_and_nesting() {
     for i in &mut instances[..3] { i.clip = [8.0, 5.0, 24.0, 11.0]; }
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 16));
     assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 4, "clip uses the minimum bucket");
-    assert_eq!(renderer.layers.planner.dispositions[0].rect(), [8.0, 5.0, 16.0, 6.0]);
+    assert_eq!(renderer.layers_fx().planner.dispositions[0].rect(), [8.0, 5.0, 16.0, 6.0]);
     let out = pixels(&gpu, &renderer, &target);
     near(&out[(8 * 32 + 6) * 4..(8 * 32 + 7) * 4], [0; 4]);
     near(&out[(8 * 32 + 16) * 4..(8 * 32 + 17) * 4], rgba([0.5; 4]));
@@ -108,11 +108,11 @@ fn isolated_layers_match_scalar_overlap_crossfade_and_nesting() {
     let mut ordinary = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     ordinary.prepare(&gpu.device, &gpu.queue, &mut atlas, &[rect(bounds, [1.0; 4])], (32, 16));
     assert_eq!(ordinary.layer_stats(), LayerStats::default());
-    assert_eq!(ordinary.layers.plan.capacity(), 0);
-    assert_eq!(ordinary.layers.planner.capacities(), [0; 5]);
-    assert_eq!(ordinary.layers.targets.capacity(), 0);
-    assert_eq!(ordinary.layers.stack.capacity(), 0);
-    assert_eq!(ordinary.layers.pipelines.capacity(), 0);
+    assert_eq!(ordinary.layers_fx().plan.capacity(), 0);
+    assert_eq!(ordinary.layers_fx().planner.capacities(), [0; 5]);
+    assert_eq!(ordinary.layers_fx().targets.capacity(), 0);
+    assert_eq!(ordinary.layers_fx().stack.capacity(), 0);
+    assert_eq!(ordinary.layers_fx().pipelines.capacity(), 0);
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn dissolve_keeps_opaque_coverage_and_isolates_each_state() {
             assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER), "no dissolve scope at rest");
             assert_eq!(renderer.layer_stats().extra_passes, 0);
         } else {
-            assert!(renderer.layers.targets[0].is_some(), "mid-fade dissolve must isolate");
+            assert!(renderer.layers_fx().targets[0].is_some(), "mid-fade dissolve must isolate");
         }
         let out = pixels(&gpu, &renderer, &target);
         let want = [((1.0-t)*255.0).round() as u8, 0, (t*255.0).round() as u8, 255];
@@ -274,7 +274,7 @@ fn scale_and_fade_reuse_bucket_for_sixty_growing_frames() {
     rt.frame(0.0);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (256, 256));
     let allocations = renderer.layer_stats().allocations;
-    let first_bounds = renderer.layers.planner.dispositions[0].rect();
+    let first_bounds = renderer.layers_fx().planner.dispositions[0].rect();
     assert_eq!(allocations, 1);
     for frame in 1..=60 {
         let t = frame as f32 / 60.0;
@@ -286,7 +286,7 @@ fn scale_and_fade_reuse_bucket_for_sixty_growing_frames() {
         near(&out[(90 * 256 + 90) * 4..(90 * 256 + 91) * 4], rgba([0.1 + 0.8 * t; 4]));
         assert_eq!(renderer.layer_stats().allocations, allocations, "frame {frame}");
     }
-    assert!(renderer.layers.planner.dispositions[0].rect()[2] > first_bounds[2]);
+    assert!(renderer.layers_fx().planner.dispositions[0].rect()[2] > first_bounds[2]);
     // A genuine shrink drops an oversized allocation, then the tiny minimum bucket stays put.
     for size in [20.0, 19.0, 20.0] {
         let content = group([4.0, 4.0, size, size], 0.5, [1.0; 4]);
