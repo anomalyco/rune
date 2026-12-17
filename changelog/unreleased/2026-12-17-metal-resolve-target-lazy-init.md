@@ -1,0 +1,1 @@
+- Fixed native Metal MSAA render passes leaving `resolve_target` subresources uninitialized in the lazy-init tracker, which caused subsequent copies or shader reads of resolve-only textures to zero-fill them. (#9118)

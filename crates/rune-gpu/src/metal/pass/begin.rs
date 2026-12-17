@@ -108,6 +108,18 @@ fn resolve_lazy_load_op<V>(
     load_op
 }
 
+fn mark_resolve_initialized(rec: &Mutex<Rec>, resolve: &ViewRaw) {
+    let Some(tex) = &resolve.texture else { return };
+    let Some(lazy) = &tex.lazy_init else { return };
+    let range = SubresourceRange::single(resolve.range.base_mip, resolve.range.base_layer);
+    if tex.is_shared() {
+        rec.lock().record_pending_init(tex, range);
+    } else if lazy.has_uninit() {
+        let effects = lazy.step(Event::WriteFull(range));
+        debug_assert!(effects.is_empty(), "Event::WriteFull never emits lazy-clear effects");
+    }
+}
+
 pub(in crate::metal) struct DirectColorAttachment<'a> {
     pub view: &'a MetalView,
     pub depth_slice: Option<u32>,
@@ -236,6 +248,7 @@ impl MetalPass {
             drawable |= target.drawable;
             retain_view(&mut keep, target);
             if let Some(resolve) = resolve {
+                mark_resolve_initialized(&rec, &resolve);
                 drawable |= resolve.drawable;
                 retain_view(&mut keep, resolve);
             }
@@ -306,3 +319,7 @@ impl MetalPass {
         Self::new(rec, Some(raw), context, compact_xr, keep, bindings, occlusion)
     }
 }
+
+#[cfg(test)]
+#[path = "begin_tests.rs"]
+mod tests;
