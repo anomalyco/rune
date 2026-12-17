@@ -1,16 +1,18 @@
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
-use crate::be::{F2Dot14, slice_at, tags, tail_at, u16_at};
+use crate::be::{F2Dot14, tags, tail_at, u16_at};
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
 use crate::ot::context::{
     ContextFilter, ContextMatch, OuterContext, match_chain_context_budgeted, match_context_budgeted,
 };
 use crate::ot::gdef::{Gdef, GlyphClass};
+use crate::ot::gpos_pair::{
+    MAX_PAIR_SUBTABLES, PAIR_CACHE_MIN_GLYPHS, ParsedPairSubtable, apply_pair_lookup_cached,
+};
 use crate::ot::gsub::MAX_NESTING_DEPTH;
 use crate::ot::layout::{
-    ATTACH_CURSIVE, ATTACH_MARK, ATTACH_NONE, GlyphInfo, LayoutTable, LookupHeader, class_def,
+    ATTACH_CURSIVE, ATTACH_MARK, ATTACH_NONE, GlyphInfo, LayoutTable, LookupHeader,
     coverage_index, lookup_flag, next_glyph, prev_glyph,
 };
 use crate::ot::shape::Direction;
@@ -20,14 +22,14 @@ use crate::ot::value::{
 };
 
 const GPOS_SINGLE: u16 = 1;
-const GPOS_PAIR: u16 = 2;
+pub(super) const GPOS_PAIR: u16 = 2;
 const GPOS_CURSIVE: u16 = 3;
 const GPOS_MARK_TO_BASE: u16 = 4;
 const GPOS_MARK_TO_LIG: u16 = 5;
 const GPOS_MARK_TO_MARK: u16 = 6;
 const GPOS_CONTEXT: u16 = 7;
 const GPOS_CHAIN_CONTEXT: u16 = 8;
-const GPOS_EXTENSION: u16 = 9;
+pub(super) const GPOS_EXTENSION: u16 = 9;
 
 /// Zero-copy `GPOS` (glyph positioning) table reader supporting lookup types 1 through 9.
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +72,91 @@ impl<'a> Gpos<'a> {
         if header.subtable_count == 0 || glyphs.is_empty() || *budget == 0 {
             return;
         }
+        if (header.lookup_type == GPOS_PAIR || header.lookup_type == GPOS_EXTENSION)
+            && usize::from(header.subtable_count) <= MAX_PAIR_SUBTABLES
+            && glyphs.len() >= PAIR_CACHE_MIN_GLYPHS
+            && apply_pair_lookup_cached(
+                &header,
+                lookup_mask,
+                feat_mask,
+                gdef,
+                ivs,
+                coords,
+                glyphs,
+                budget,
+            )
+        {
+            return;
+        }
+        self.apply_lookup_generic(
+            &header,
+            lookup_mask,
+            feat_mask,
+            direction,
+            gdef,
+            outer,
+            ivs,
+            coords,
+            prev_non_mark,
+            glyphs,
+            attach_stack,
+            budget,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn apply_lookup_uncached(
+        &self,
+        lookup_idx: u16,
+        lookup_mask: u32,
+        feat_mask: u64,
+        direction: Direction,
+        gdef: Option<&Gdef<'_>>,
+        outer: OuterContext<'_>,
+        ivs: Option<ItemVariationStore<'_>>,
+        coords: &[F2Dot14],
+        prev_non_mark: &[u32],
+        glyphs: &mut [GlyphInfo],
+        attach_stack: &mut Vec<(u32, u32, i32)>,
+        budget: &mut usize,
+    ) {
+        let Some(header) = self.layout.lookup(lookup_idx) else {
+            return;
+        };
+        if header.subtable_count == 0 || glyphs.is_empty() || *budget == 0 {
+            return;
+        }
+        self.apply_lookup_generic(
+            &header,
+            lookup_mask,
+            feat_mask,
+            direction,
+            gdef,
+            outer,
+            ivs,
+            coords,
+            prev_non_mark,
+            glyphs,
+            attach_stack,
+            budget,
+        );
+    }
+
+    fn apply_lookup_generic(
+        &self,
+        header: &LookupHeader<'a>,
+        lookup_mask: u32,
+        feat_mask: u64,
+        direction: Direction,
+        gdef: Option<&Gdef<'_>>,
+        outer: OuterContext<'_>,
+        ivs: Option<ItemVariationStore<'_>>,
+        coords: &[F2Dot14],
+        prev_non_mark: &[u32],
+        glyphs: &mut [GlyphInfo],
+        attach_stack: &mut Vec<(u32, u32, i32)>,
+        budget: &mut usize,
+    ) {
         let mut pos = 0usize;
         while pos < glyphs.len() && *budget > 0 {
             if (lookup_mask != 0 && (glyphs[pos].mask & lookup_mask) == 0)
@@ -86,7 +173,7 @@ impl<'a> Gpos<'a> {
                 syllable: 0,
             };
             if let Some(next) = self.apply_at(
-                &header,
+                header,
                 filter,
                 pos,
                 glyphs.len(),
@@ -307,69 +394,11 @@ fn apply_pair(
     if feat_mask != 0 && (glyphs[second].feat_mask & feat_mask) == 0 {
         return None;
     }
-    let format = u16_at(sub, 0)?;
-    let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
-    let cov_idx = coverage_index(cov, glyphs[pos].gid)?;
-    let vf1 = u16_at(sub, 4)?;
-    let vf2 = u16_at(sub, 6)?;
-    let sz1 = value_record_size(vf1);
-    let sz2 = value_record_size(vf2);
-    let right_gid = glyphs[second].gid;
-
-    match format {
-        1 => {
-            if cov_idx >= u16_at(sub, 8)? as usize {
-                return None;
-            }
-            let ps = tail_at(sub, u16_at(sub, 10 + cov_idx * 2)? as usize)?;
-            let count = u16_at(ps, 0)? as usize;
-            let stride = 2usize.checked_add(sz1)?.checked_add(sz2)?;
-            let records = slice_at(ps, 2, count.checked_mul(stride)?)?;
-            let mut lo = 0usize;
-            let mut hi = count;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let base = mid * stride;
-                match u16_at(records, base)?.cmp(&right_gid.0) {
-                    Ordering::Less => lo = mid + 1,
-                    Ordering::Greater => hi = mid,
-                    Ordering::Equal => {
-                        // In PairPosFormat1, Device/VariationIndex offsets are relative to PairSet (`ps`).
-                        read_value_record(ps, records, base + 2, vf1, ivs, coords)
-                            .apply(&mut glyphs[pos]);
-                        read_value_record(ps, records, base + 2 + sz1, vf2, ivs, coords)
-                            .apply(&mut glyphs[second]);
-                        return Some(if vf2 != 0 { second + 1 } else { pos + 1 });
-                    }
-                }
-            }
-            None
-        }
-        2 => {
-            let cd1 = tail_at(sub, u16_at(sub, 8)? as usize)?;
-            let cd2 = tail_at(sub, u16_at(sub, 10)? as usize)?;
-            let c1_count = u16_at(sub, 12)? as usize;
-            let c2_count = u16_at(sub, 14)? as usize;
-            let c1 = class_def(cd1, glyphs[pos].gid) as usize;
-            let c2 = class_def(cd2, right_gid) as usize;
-            if c1 >= c1_count || c2 >= c2_count {
-                return None;
-            }
-            let cell = sz1.checked_add(sz2)?;
-            let off = 16usize.checked_add(
-                c1.checked_mul(c2_count)?
-                    .checked_add(c2)?
-                    .checked_mul(cell)?,
-            )?;
-            if off.checked_add(cell)? > sub.len() {
-                return None;
-            }
-            read_value_record(sub, sub, off, vf1, ivs, coords).apply(&mut glyphs[pos]);
-            read_value_record(sub, sub, off + sz1, vf2, ivs, coords).apply(&mut glyphs[second]);
-            Some(if vf2 != 0 { second + 1 } else { pos + 1 })
-        }
-        _ => None,
-    }
+    let parsed = ParsedPairSubtable::parse(sub)?;
+    let (d1, d2, vf2) = parsed.eval(glyphs[pos].gid, glyphs[second].gid, ivs, coords)?;
+    d1.apply(&mut glyphs[pos]);
+    d2.apply(&mut glyphs[second]);
+    Some(if vf2 != 0 { second + 1 } else { pos + 1 })
 }
 
 fn read_cursive_pair(
