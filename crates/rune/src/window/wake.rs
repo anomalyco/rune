@@ -109,7 +109,7 @@ pub(crate) enum WakeEvent {
     /// Windows / X11: queued global desktop pointer samples are ready for UI-thread dispatch
     /// (`crate::desktop_pointer::drain`).
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(not(any(target_os = "windows", all(target_os = "linux", x11))), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", all(target_os = "linux", feature = "x11"))), allow(dead_code))]
     DesktopPointer,
     /// Desktop OS memory-pressure warning (`crate::platform::memory_pressure`); trims Rune's own
     /// caches and runs `App::on_rest` / `App::on_memory_warning` on every live host.

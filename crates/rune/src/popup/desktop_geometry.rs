@@ -28,12 +28,12 @@ impl DesktopPhysicalRect {
         }
     }
 
-    #[cfg(any(test, x11))]
+    #[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     pub(crate) const fn right(self) -> i64 {
         self.x as i64 + self.width as i64
     }
 
-    #[cfg(any(test, x11))]
+    #[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     pub(crate) const fn bottom(self) -> i64 {
         self.y as i64 + self.height as i64
     }
@@ -172,7 +172,7 @@ pub(crate) fn uniform_shadow_bleed(
 /// Computes physical surface pixel dimensions for a popup whose logical card size is
 /// `(logical_w, logical_h)` with symmetric logical `effective_bleed`, matching
 /// [`expand_physical_rect_for_shadow`].
-#[cfg_attr(not(any(target_os = "windows", x11)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn surface_physical_size(
     logical_w: f32,
     logical_h: f32,

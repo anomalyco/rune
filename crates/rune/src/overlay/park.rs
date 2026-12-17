@@ -23,7 +23,7 @@ impl OverlayCore {
         if let Some(p) = position(event_loop, self.at, &self.options, self.pointer_edge) {
             attrs = attrs.with_position(p);
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         {
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             attrs = attrs.with_override_redirect(true).with_x11_window_type(vec![WindowType::Notification]);
@@ -82,7 +82,7 @@ impl OverlayCore {
         #[cfg(not(target_os = "macos"))]
         {
             window.set_cursor_hittest(self.options.input.resolved(self.interactive) == OverlayInput::All).ok();
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             {
                 let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
                 self.x11 = crate::platform::x11::overlay::InputWindow::new(

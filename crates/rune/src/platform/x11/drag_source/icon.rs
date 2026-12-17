@@ -32,7 +32,7 @@ pub(crate) fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
 }
 
 /// Decodes `image` into a [`PreparedX11Icon`] with its physical hotspot offset.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn prepare_x11_icon(
     image: &DragImage,
     bounds: [f32; 4],
@@ -82,7 +82,7 @@ pub(crate) fn prepare_x11_icon(
 
 /// Computes the clamped X11 `INT16` top-left window origin placing an icon with `hotspot` under
 /// `(root_x, root_y)` so `CreateWindow` and `ConfigureWindow` cannot wrap past `i16::MIN..=i16::MAX`.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 #[inline]
 pub(crate) const fn icon_window_origin(
     root_x: i16,
@@ -127,7 +127,7 @@ pub(crate) fn choose_drag_visual(
         .map(|v| (v.visual_id, 24))
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(super) mod window {
     use rune_core::linux_x11::{
         ConnectionError, XcbConn,

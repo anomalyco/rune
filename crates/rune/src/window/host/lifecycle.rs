@@ -289,11 +289,11 @@ impl Host {
         } else if let Some(r) = ratio {
             w.native.aspect_ratio = crate::platform::win32::AspectRatio::install(&w.window, r);
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if !self.wayland {
             crate::platform::x11::aspect_ratio::set_aspect_ratio(&w.window, ratio);
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", x11)))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
         let _ = w;
     }
 

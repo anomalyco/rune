@@ -8,13 +8,13 @@ use winit::window::Window;
 #[derive(Default)]
 pub(crate) struct DropPointer {
     /// A connection kept for the drag, so sampling 60 times a second doesn't reconnect.
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     x11: Option<(rune_core::linux_x11::XcbConn, u32)>,
 }
 
 impl DropPointer {
     pub(crate) fn new() -> Self {
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         return Self {
             x11: rune_core::linux_x11::connect(None).ok().and_then(|(c, screen)| {
                 let root = c.setup().roots.get(screen)?.root;
@@ -50,7 +50,7 @@ impl DropPointer {
             let (x, y) = crate::platform::win32::pointer_position()?;
             return screen_to_window(window, (x, y));
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         {
             let (c, root) = self.x11.as_ref()?;
             let p = c.query_pointer(*root).ok()?.reply().ok()?;
@@ -63,7 +63,7 @@ impl DropPointer {
 
 /// A screen point in physical pixels, in `window`'s content in points. `None` when the window
 /// can't say where it is (Wayland, including an X11 connection under XWayland).
-#[cfg(any(target_os = "windows", x11))]
+#[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 fn screen_to_window(window: &Window, (x, y): (i32, i32)) -> Option<(f32, f32)> {
     let origin = window.inner_position().ok()?;
     let scale = window.scale_factor() as f32;

@@ -199,7 +199,7 @@ impl Host {
         if let Some(w) = &self.win {
             w.native.cloak.lift_if_due(&w.window, now, self.native_handle.is_concealed());
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Some(w) = &self.win {
             w.lift_x11_cloak_if_due(now);
         }
@@ -208,7 +208,7 @@ impl Host {
             self.watch_handover(now);
             self.flush_pending_backdrop_transparency(event_loop);
         }
-        #[cfg(not(any(target_os = "windows", target_os = "linux", x11)))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
         let _ = (event_loop, now);
     }
 

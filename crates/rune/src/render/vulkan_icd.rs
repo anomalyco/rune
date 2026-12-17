@@ -245,7 +245,7 @@ pub(crate) fn resolve_display_device<D>(
 
 /// Validates a DRI3 `QueryVersion` + `Open` reply and `fstat(fd)` result (matching Mesa's
 /// `wsi_dri3_open`): requires DRI3 major version >= 1, `nfd == 1`, and a character-device fd.
-#[cfg_attr(not(all(target_os = "linux", x11)), allow(dead_code))]
+#[cfg_attr(not(all(target_os = "linux", feature = "x11")), allow(dead_code))]
 pub(crate) const fn dri3_reply_rdev(
     major_version: u32,
     nfd: u8,
@@ -259,7 +259,7 @@ pub(crate) const fn dri3_reply_rdev(
     }
 }
 
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(target_os = "linux", feature = "x11"))]
 mod x11_dri3 {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
     use rune_core::linux_x11 as x11;
@@ -296,7 +296,7 @@ mod x11_dri3 {
 /// Always returns `None` when built without the `x11` feature (Wayland-only builds).
 #[cfg(target_os = "linux")]
 fn x11_display_device() -> Option<crate::gpu::pick::CompositorDevice> {
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     {
         static DEVICE: std::sync::OnceLock<Option<crate::gpu::pick::CompositorDevice>> =
             std::sync::OnceLock::new();
@@ -307,7 +307,7 @@ fn x11_display_device() -> Option<crate::gpu::pick::CompositorDevice> {
             })
             .clone()
     }
-    #[cfg(not(x11))]
+    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     {
         None
     }

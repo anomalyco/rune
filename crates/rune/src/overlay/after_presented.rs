@@ -141,7 +141,7 @@ impl OverlayCore {
                     let inner = window.inner_size();
                     !window.is_minimized().unwrap_or(false) && inner.width > 0 && inner.height > 0
                 }
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 Backing::Xwayland(_) => false,
             };
             if !live_ready {

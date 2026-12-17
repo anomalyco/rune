@@ -251,7 +251,7 @@ impl WindowFrame<'_> {
             return Err(Missed::Unconfigured);
         };
         let inner = l.window.inner_size();
-        #[cfg(any(x11, target_os = "windows"))]
+        #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
         let mut sync_viewport = false;
         match prepare_window_acquire(
             l.minimized(),
@@ -278,13 +278,13 @@ impl WindowFrame<'_> {
                         ));
                     return Err(Missed::Unconfigured);
                 }
-                #[cfg(any(x11, target_os = "windows"))]
+                #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
                 {
                     sync_viewport = cfg!(target_os = "windows") || !self.host.wayland;
                 }
             }
             AcquirePrep::Ready => {
-                #[cfg(any(x11, target_os = "windows"))]
+                #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
                 if (cfg!(target_os = "windows") || !self.host.wayland)
                     && l.surface_ok
                     && l.take_pending_surface_resize().is_some()
@@ -293,7 +293,7 @@ impl WindowFrame<'_> {
                 }
             }
         }
-        #[cfg(any(x11, target_os = "windows"))]
+        #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
         if sync_viewport {
             let scale = l.window.scale_factor() as f32;
             let viewport = (

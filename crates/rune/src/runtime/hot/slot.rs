@@ -71,8 +71,9 @@ pub const fn dylib_abi_hash(rustc_tag: &str) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
-/// Non-empty compile-time compiler, target, and profile fingerprint emitted by `crates/rune/build.rs`.
-pub const RUNE_DYLIB_ABI_FINGERPRINT: &str = env!("RUNE_DYLIB_ABI_FINGERPRINT");
+/// Non-empty compile-time compiler, target, and profile fingerprint emitted by
+/// `crates/rune-preview/build.rs`.
+pub const RUNE_DYLIB_ABI_FINGERPRINT: &str = rune_preview::RUNE_DYLIB_ABI_FINGERPRINT;
 
 /// Deterministic ABI fingerprint stamped into `rune` so host binaries and hot-reloaded `cdylib`
 /// modules automatically verify exact shared `dylib` and `rustc` identity before calling any

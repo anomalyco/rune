@@ -86,9 +86,9 @@ impl OverlayCore {
             panel: None,
             #[cfg(target_os = "windows")]
             native: None,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             x11: None,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             x11_drag_window: None,
             files: Default::default(),
             #[cfg(all(

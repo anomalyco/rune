@@ -69,7 +69,7 @@ impl<C> QueryCache<C> {
 
 /// Maps an X11 query result into `QueryOutcome`: X11 protocol errors and missing extensions
 /// leave the connection healthy, while transport errors mean the connection must be dropped.
-#[cfg(all(test, x11))]
+#[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) fn classify_reply<T>(result: Result<Option<T>, rune_core::linux_x11::ReplyError>) -> QueryOutcome<T> {
     use rune_core::linux_x11::{ConnectionError, ReplyError};
     match result {
@@ -84,7 +84,7 @@ pub(crate) fn classify_reply<T>(result: Result<Option<T>, rune_core::linux_x11::
 /// Maps an X11 result that may also allocate an XID into `QueryOutcome`: X11 protocol
 /// errors and missing extensions leave the connection healthy, while transport errors or an
 /// exhausted XID range mean the connection must be dropped.
-#[cfg(all(test, x11))]
+#[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) fn classify_reply_or_id<T>(result: Result<Option<T>, rune_core::linux_x11::ReplyOrIdError>) -> QueryOutcome<T> {
     use rune_core::linux_x11::{ConnectionError, ReplyOrIdError};
     match result {
@@ -192,7 +192,7 @@ pub(crate) fn parse_xsettings_dpi(bytes: &[u8]) -> Option<f64> {
 
 /// Queries an Xft setting from XSETTINGS (`_XSETTINGS_SETTINGS`) first, falling back to the root
 /// window's `RESOURCE_MANAGER` database on `rune-window`'s primary X11 connection.
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 fn query_xft_setting<T>(
     screen: Option<usize>,
     from_xsettings: impl Fn(&[u8]) -> Option<T>,
@@ -209,7 +209,7 @@ fn query_xft_setting<T>(
 
 /// Reads the desktop's horizontal LCD subpixel order from X11 XSETTINGS (`Xft/RGBA`), falling
 /// back to the root window's `RESOURCE_MANAGER` database (`Xft.rgba`).
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) fn subpixel_order(screen: Option<usize>) -> Option<crate::text::SubpixelOrder> {
     query_xft_setting(
         screen,
@@ -220,7 +220,7 @@ pub(crate) fn subpixel_order(screen: Option<usize>) -> Option<crate::text::Subpi
 
 /// Reads the active X11 DPI from XSETTINGS (`Xft/DPI`), falling back to the root window's
 /// `RESOURCE_MANAGER` database (`Xft.dpi`), matching `winit`'s `XConnection::get_xft_dpi`.
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
 pub(crate) fn xft_dpi(screen: Option<usize>) -> Option<f64> {
     query_xft_setting(screen, parse_xsettings_dpi, parse_xft_dpi)

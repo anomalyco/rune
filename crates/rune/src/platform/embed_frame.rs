@@ -525,7 +525,7 @@ fn ime_option_as_alt(rt: &RuntimeCore) -> crate::OptionAsAlt {
 }
 
 /// Sanitized embedded swapchain dimensions and display scale.
-#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(any(all(test, not(target_arch = "wasm32")), all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows"))))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct EmbedViewport {
     pub(crate) px: (u32, u32),
@@ -536,7 +536,7 @@ pub(crate) struct EmbedViewport {
 
 /// Sanitizes `(viewport, scale)` against zero, negative, and non-finite inputs while clamping
 /// device pixels to `1..=max_dim.max(1)` so `wgpu::SurfaceConfiguration` never receives zero.
-#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(any(all(test, not(target_arch = "wasm32")), all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows"))))]
 pub(crate) fn sanitize_embed_viewport(viewport: (f32, f32), scale: f32, max_dim: u32) -> EmbedViewport {
     let suspended = !viewport.0.is_finite() || !viewport.1.is_finite() || viewport.0 <= 0.0 || viewport.1 <= 0.0;
     let scale = if scale.is_finite() { scale.max(1.0) } else { 1.0 };
@@ -549,7 +549,7 @@ pub(crate) fn sanitize_embed_viewport(viewport: (f32, f32), scale: f32, max_dim:
 }
 
 /// Target metadata used by [`EmbedDamage::prepare`] to plan and arm retained partial redraw.
-#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(any(all(test, not(target_arch = "wasm32")), all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows"))))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EmbedDamageTarget {
     pub(crate) size: (u32, u32),
@@ -560,7 +560,7 @@ pub(crate) struct EmbedDamageTarget {
     pub(crate) has_alpha: bool,
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows")))]
 impl EmbedDamageTarget {
     /// Builds target metadata directly from an attached swapchain `surface` and `config`.
     #[inline]
@@ -582,7 +582,7 @@ impl EmbedDamageTarget {
 }
 
 /// Resolved per-frame damage fraction and whole-frame reason from [`EmbedDamage`].
-#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(any(all(test, not(target_arch = "wasm32")), all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows"))))]
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EmbedDamageReport {
@@ -590,14 +590,14 @@ pub(crate) struct EmbedDamageReport {
     pub(crate) whole_why: Option<&'static str>,
 }
 
-#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(any(all(test, not(target_arch = "wasm32")), all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows"))))]
 impl Default for EmbedDamageReport {
     fn default() -> Self {
         Self { damage_pct: 100, whole_why: Some("whole") }
     }
 }
 
-#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(any(all(test, not(target_arch = "wasm32")), all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows"))))]
 #[inline]
 pub(crate) fn resolve_embed_damage_report(
     was_armed: bool,
@@ -629,7 +629,7 @@ pub(crate) fn resolve_embed_damage_report(
 
 /// Per-renderer partial-damage tracker shared by embedded [`super::embed::LayerHost`] surfaces
 /// (iOS, macOS, Android embedders) and stacked Android `AndroidSurface` pages.
-#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(any(all(test, not(target_arch = "wasm32")), all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows"))))]
 #[derive(Default)]
 pub(crate) struct EmbedDamage {
     damage: crate::window::damage::Damage,
@@ -642,7 +642,7 @@ pub(crate) struct EmbedDamage {
     last_drawn: Option<Result<crate::render::KeptDraw, &'static str>>,
 }
 
-#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(any(all(test, not(target_arch = "wasm32")), all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows"))))]
 impl EmbedDamage {
     /// Drops the tracked baseline so the next frame draws whole. Leaves `pending` set if a prior
     /// frame panicked before [`Self::finish`] so the next [`Self::prepare`] still drains

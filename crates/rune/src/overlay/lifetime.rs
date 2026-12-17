@@ -152,7 +152,7 @@ impl OverlayCore {
                 frame::record_presented(false);
             }
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if matches!(self.surface.live().map(|l| &l.backing), Some(Backing::Xwayland(_))) {
             if was_live && size == self.at.size {
                 self.place_xwayland(app, Some(event_loop));
@@ -201,7 +201,7 @@ impl OverlayCore {
         // Only an X11 window waits parked for its surface. A Wayland overlay's window is its
         // surface, and a Windows or macOS one that gives its GPU back is made for each show
         // (`park`): both wait.
-        let parks = cfg!(x11) && !wayland;
+        let parks = cfg!(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")) && !wayland;
         if !surface && !parks { return; }
         self.fit_for_show_in(app, Some(event_loop));
         self.resolve_size(event_loop);

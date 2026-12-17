@@ -235,7 +235,7 @@ impl PointerOwnership {
     }
 
     /// True while an injected press holds capture.
-    #[cfg_attr(not(x11), allow(dead_code))]
+    #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(dead_code))]
     pub(super) fn captured_by_injected(self) -> bool {
         matches!(self, Self::Captured { owner: InputSource::Injected, .. })
     }

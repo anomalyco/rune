@@ -414,7 +414,7 @@ pub(in crate::window) fn window_menu(window: &Window, menu: crate::runtime::Wind
             window.show_window_menu(winit::dpi::LogicalPosition::new(f64::from(x.max(0.0)), f64::from(y.max(0.0))));
             return;
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         {
             use crate::platform::x11::window_menu::{At, show_window_menu};
             let scale = window.scale_factor();
@@ -454,19 +454,19 @@ pub(in crate::window) const fn resolve_window_menu_trigger(
 }
 
 /// X11 EWMH/GTK window-manager state, or default unknown state when built without `x11`.
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 fn x11_wm_state(window: &Window, previous: crate::DecorationMode) -> crate::WindowManagerState {
     crate::platform::x11::wm_state::read(window, previous)
 }
-#[cfg(wayland_only)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
 fn x11_wm_state(_: &Window, _: crate::DecorationMode) -> crate::WindowManagerState {
     crate::WindowManagerState::default()
 }
 
 /// Whether the X11 window manager advertises `_GTK_SHOW_WINDOW_MENU` for `window`.
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 fn x11_window_menu(window: &Window) -> bool { crate::platform::x11::window_menu::has_window_menu(window) }
-#[cfg(wayland_only)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
 fn x11_window_menu(_: &Window) -> bool { false }
 
 /// Whether Alt+Space opens this window's window menu when no handler takes it: on Wayland every

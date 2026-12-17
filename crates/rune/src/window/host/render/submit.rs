@@ -308,7 +308,7 @@ pub(in crate::window::host) fn submit_and_present_window(
     let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         return crate::time::now();
     };
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     if !host.wayland {
         crate::platform::x11::resize_sync::ack_after_present(&l.window);
     }

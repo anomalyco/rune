@@ -348,12 +348,12 @@ impl Host {
         };
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
         let detected = {
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             let x11_order = (!self.wayland)
                 .then(|| self.win.as_ref().and_then(|w| crate::platform::x11::window_ids(&w.window)))
                 .flatten()
                 .and_then(|(_, screen)| crate::platform::x11::query::subpixel_order(screen));
-            #[cfg(not(x11))]
+            #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
             let x11_order: Option<crate::text::SubpixelOrder> = None;
             x11_order.unwrap_or_else(crate::text::subpixel::system_order)
         };

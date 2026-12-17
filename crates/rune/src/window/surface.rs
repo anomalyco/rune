@@ -55,7 +55,7 @@ pub(crate) use backoff::{Backoff, BackoffEffect, BackoffEvent};
 pub(crate) use configure::{ConfigureError, configure, configure_checked, generation as surface_generation};
 #[cfg(test)]
 pub(crate) use configure::{ConfigureErrorKind, classify_scope_error};
-#[cfg(any(x11, test))]
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test))]
 pub(crate) use configure::{PendingSurfaceResize, should_defer_surface_configure};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use configure::configure_then;
@@ -509,7 +509,7 @@ pub(crate) fn surface_config_with_present_mode(
 /// Like `surface_config_with_blend`, using an explicit `frame_latency` so both
 /// `desired_maximum_frame_latency` and Wayland present-mode selection reflect it.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(target_vendor = "apple", target_os = "android", desktop_embed, test)), allow(dead_code))]
+#[cfg_attr(not(any(all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows")), test)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn surface_config_with_latency(
     surface: &rune_gpu::Surface,

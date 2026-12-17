@@ -30,7 +30,7 @@ pub(crate) use snapshot::snapshot;
 pub(crate) use start::consume_macos_escape;
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(crate) use start::ensure_portal_probe;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) use start::{pump_x11, shutdown_x11};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(unused_imports)]
@@ -69,7 +69,7 @@ pub(crate) fn begin(
     wake: Arc<dyn Fn() + Send + Sync>,
     done: Box<dyn FnOnce(DragOutcome)>,
 ) {
-    #[cfg(not(x11))]
+    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     let _ = &wake;
     #[cfg(target_os = "macos")]
     {
@@ -106,7 +106,7 @@ pub(crate) fn begin(
     ))]
     {
         let picture = picture(&start.item, snapshot);
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if crate::platform::x11::window_ids(window).is_some() {
             crate::platform::x11::drag_source::begin_drag(window, start, picture, wake, done);
             return;

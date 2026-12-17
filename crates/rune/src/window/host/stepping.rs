@@ -790,8 +790,8 @@ mod tests {
             "hold_wayland_clipboard must not skip Wayland windows when XWayland sets DISPLAY",
         );
         assert!(
-            !body.contains("cfg!(x11)"),
-            "hold_wayland_clipboard must not gate Wayland windows on cfg!(x11)",
+            !body.contains("cfg!(x11)") && !body.contains("feature = \"x11\""),
+            "hold_wayland_clipboard must not gate Wayland windows on x11 cfg or feature",
         );
     }
 }

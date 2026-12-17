@@ -17,9 +17,9 @@ mod effects;
 mod input;
 mod motion;
 mod runtime;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod unix;
-#[cfg(not(any(test, target_os = "macos", target_os = "windows", x11)))]
+#[cfg(not(any(test, target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
 use backend::BackendOpenRequest;
 use backend::HostBackend;
 #[cfg(target_os = "macos")]
@@ -30,13 +30,13 @@ pub(crate) use backend::PresentOutcome;
     all(unix, not(target_os = "ios"), not(target_os = "android"))
 )))]
 use backend::UnsupportedBackend;
-#[cfg(wayland_only)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
 use backend::WaylandBackend;
 #[cfg(target_os = "windows")]
 use backend::Win32Backend;
-#[cfg(any(test, target_os = "macos", target_os = "windows", x11))]
+#[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) use backend::{BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupBackend};
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 use unix::UnixDesktopBackend;
 use content::PopupContent;
 use input::HostPointerFocus;
@@ -208,9 +208,9 @@ impl PopupHost {
         let _host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         let backend = HostBackend::Mac(MacBackend::new(_host_id));
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let backend = HostBackend::Unix(UnixDesktopBackend::new(_host_id));
-        #[cfg(wayland_only)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
         let backend = HostBackend::Wayland(WaylandBackend::new(_host_id));
         #[cfg(target_os = "windows")]
         let backend = HostBackend::Win32(Win32Backend::new());

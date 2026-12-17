@@ -16,14 +16,14 @@ use super::{ExportState, plan_linux_menu_bar};
 use crate::native_menu::plan::{AcceleratorEntry, find_accelerator};
 use crate::native_menu::{Description, MenuError};
 use crate::platform::wayland::appmenu::SurfaceAppMenu;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 use crate::platform::x11::appmenu::X11AppMenu;
 use crate::runtime::Waker;
 use crate::{KeyEvent, Mods, PhysicalKeyCode};
 
 enum WindowTarget {
     Wayland(SurfaceAppMenu),
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     X11(X11AppMenu),
     Unsupported,
 }
@@ -33,7 +33,7 @@ impl WindowTarget {
         if let Some(wayland) = SurfaceAppMenu::for_window(window) {
             return Self::Wayland(wayland);
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Some(x11) = X11AppMenu::for_window(window) {
             return Self::X11(x11);
         }
@@ -47,7 +47,7 @@ impl WindowTarget {
     fn is_dead(&self) -> bool {
         match self {
             Self::Wayland(wl) => wl.is_dead(),
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Self::X11(_) => false,
             Self::Unsupported => true,
         }
@@ -56,7 +56,7 @@ impl WindowTarget {
     fn x11_window_id(&self) -> Option<u32> {
         match self {
             Self::Wayland(_) | Self::Unsupported => None,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Self::X11(x11) => Some(x11.window_id()),
         }
     }
@@ -64,7 +64,7 @@ impl WindowTarget {
     fn set_address(&mut self, service_name: &str, object_path: &str) -> bool {
         match self {
             Self::Wayland(wl) => wl.set_address(service_name, object_path),
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Self::X11(x11) => x11.set_address(service_name, object_path),
             Self::Unsupported => false,
         }
@@ -73,7 +73,7 @@ impl WindowTarget {
     fn clear_address(&mut self) {
         match self {
             Self::Wayland(wl) => wl.clear_address(),
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Self::X11(x11) => x11.clear_address(),
             Self::Unsupported => {}
         }
@@ -82,7 +82,7 @@ impl WindowTarget {
     fn mark_window_destroyed(&mut self) {
         match self {
             Self::Wayland(_) | Self::Unsupported => {}
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Self::X11(x11) => x11.mark_window_destroyed(),
         }
     }

@@ -686,7 +686,7 @@ pub(crate) fn effective_app_id<'a>(window: Option<&'a str>, process: Option<&'a 
 pub(crate) fn apply_unix_app_id(mut attrs: winit::window::WindowAttributes, window: Option<&str>, process: Option<&str>) -> winit::window::WindowAttributes {
     if let Some(id) = effective_app_id(window, process) {
         attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         { attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id); }
     }
     attrs

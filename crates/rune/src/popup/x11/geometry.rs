@@ -29,7 +29,7 @@ impl X11Rect {
 
     /// Clamps coordinates and dimensions into X11 wire-protocol `CreateWindow` / `ConfigureWindow`
     /// (`i16` position, non-zero `u16` extent) ranges.
-    #[cfg_attr(not(any(test, x11)), allow(dead_code))]
+    #[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     pub(crate) fn to_x11_coords(self) -> (i16, i16, u16, u16) {
         let x = self.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         let y = self.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
@@ -175,7 +175,7 @@ pub(crate) fn resolve_x11_popup_geometry_with_shadow(
 
 /// Rescales an X11 popup across a scale change while preserving its logical card origin and
 /// re-applying uniform `requested_bleed` at `new_scale`, returning `(surface_rect, effective_bleed)`.
-#[cfg_attr(not(x11), allow(dead_code))]
+#[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rescale_x11_popup_rect_with_shadow(
     current_surface: X11Rect,

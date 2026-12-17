@@ -430,7 +430,7 @@ impl Win {
             (size.width, size.height),
             max_dim,
         );
-        #[cfg(any(x11, target_os = "windows"))]
+        #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
         if size.width > 0 && size.height > 0 && size.width <= max_dim && size.height <= max_dim {
             self.clear_pending_surface_resize();
         }

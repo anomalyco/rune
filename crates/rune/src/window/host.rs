@@ -88,7 +88,7 @@ pub(crate) struct Host {
     pub(in crate::window) macos_window: crate::MacWindowOptions,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(in crate::window) windows_window: crate::WindowsWindowOptions,
-    #[cfg_attr(not(x11), allow(dead_code))]
+    #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(dead_code))]
     pub(in crate::window) linux_window: crate::LinuxWindowOptions,
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub(in crate::window) exclude_from_capture: Option<bool>,
@@ -105,7 +105,7 @@ pub(crate) struct Host {
     /// `true` only while `Host::recreate_for_transparency` calls `try_create`, so Windows holds
     /// its cloak with DWM transitions suppressed and X11 keeps the replacement window unmapped
     /// until its first frame lands.
-    #[cfg_attr(not(any(target_os = "windows", x11)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     pub(in crate::window) recreating_for_transparency: bool,
     /// Fixed edge or corner for programmatic/content resizes (`App::resize_anchor`,
     /// `Tx::set_resize_anchor`, `WindowHandle::set_resize_anchor`), retained across recreation.

@@ -129,16 +129,16 @@ pub(crate) enum BackendEvent {
         wheel: WheelInput,
     },
     OutsidePointerPress,
-    #[cfg_attr(not(any(test, target_os = "windows", x11)), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMoved,
-    #[cfg_attr(not(any(test, target_os = "windows", x11)), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMinimized,
     #[cfg_attr(
-        not(any(test, target_os = "windows", target_os = "macos", x11)),
+        not(any(test, target_os = "windows", target_os = "macos", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))),
         allow(dead_code)
     )]
     ParentDeactivated,
-    #[cfg_attr(not(any(test, target_os = "windows", x11)), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentClosed,
     KeyboardFocus {
         id: PopupId,
@@ -205,7 +205,7 @@ pub(crate) struct BackendOpenRequest<'a> {
     pub grab_required: bool,
     pub passive: bool,
     #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", x11)),
+        not(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))),
         allow(dead_code)
     )]
     pub dismiss_on_escape: bool,
@@ -376,9 +376,9 @@ impl PopupBackend for UnsupportedBackend {
 pub(super) enum HostBackend {
     #[cfg(target_os = "macos")]
     Mac(MacBackend),
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     Unix(super::unix::UnixDesktopBackend),
-    #[cfg(wayland_only)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
     Wayland(WaylandBackend),
     #[cfg(target_os = "windows")]
     Win32(Win32Backend),
@@ -396,9 +396,9 @@ impl HostBackend {
         match self {
             #[cfg(target_os = "macos")]
             Self::Mac(b) => b,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Self::Unix(b) => b,
-            #[cfg(wayland_only)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
             Self::Wayland(b) => b,
             #[cfg(target_os = "windows")]
             Self::Win32(b) => b,
@@ -416,9 +416,9 @@ impl HostBackend {
         match self {
             #[cfg(target_os = "macos")]
             Self::Mac(b) => b,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Self::Unix(b) => b,
-            #[cfg(wayland_only)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
             Self::Wayland(b) => b,
             #[cfg(target_os = "windows")]
             Self::Win32(b) => b,

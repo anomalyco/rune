@@ -456,7 +456,7 @@ impl OverlayCore {
             self.backdrop_tracker = Default::default();
         }
         self.files = Default::default();
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         {
             self.x11.take();
             self.x11_drag_window.take();

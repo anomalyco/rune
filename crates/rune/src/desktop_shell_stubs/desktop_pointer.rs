@@ -43,7 +43,7 @@ pub(crate) fn shutdown() {}
 #[inline(always)]
 pub(crate) fn drain() {}
 
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(target_os = "linux", feature = "x11"))]
 #[inline(always)]
 pub(crate) fn has_active_subscribers() -> bool {
     false
@@ -56,5 +56,5 @@ pub(crate) use crate::window::desktop_pointer_types::{
 };
 
 #[allow(unused_imports)]
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(target_os = "linux", feature = "x11"))]
 pub(crate) use crate::window::desktop_pointer_types::x11_button;

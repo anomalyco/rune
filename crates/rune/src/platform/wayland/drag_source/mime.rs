@@ -27,7 +27,7 @@ impl LazyPayload {
     }
 
     /// Invokes the lazy producer and returns its encoded bytes, or `None` if production failed.
-    #[cfg_attr(not(any(test, x11, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn resolve(&self) -> Option<Arc<[u8]>> {
         (self.0)()
     }
@@ -242,7 +242,7 @@ pub(crate) fn offers_from_item(item: &crate::drag_out::DragItem) -> Vec<OfferedM
 /// Assembles offered MIME entries from a `DragItem` without `application/vnd.portal.filetransfer`
 /// (used by X11 XDND, which must never advertise the Wayland portal MIME type even when supplied
 /// explicitly via `DragItem::data`).
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn offers_from_item_without_portal(item: &crate::drag_out::DragItem) -> Vec<OfferedMime> {
     let mut offers = offers_from_item_with_portal(item, false);
     offers.retain(|o| o.mime != MIME_PORTAL_FILETRANSFER);

@@ -209,7 +209,7 @@ pub use surface::{WideColorBlend, WideColorDepth};
 pub use system_chrome::{Orientations, ScreenEdges, StatusBarStyle, SystemChrome};
 #[cfg(all(test, target_os = "linux", feature = "test-gpu-noop"))]
 use surface::acquire;
-#[cfg(any(x11, test))]
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test))]
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use surface::{PendingSurfaceResize, should_defer_surface_configure};
 #[cfg(target_arch = "wasm32")]
@@ -247,7 +247,7 @@ pub(crate) use surface::{
 pub(crate) use surface::{surface_config, surface_config_with_present_mode};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::surface_config_with;
-#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows")))]
 pub(crate) use surface::{apply_wide_color_depth, surface_config_with_latency};
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 pub(crate) use surface::acquire_checked_capped;

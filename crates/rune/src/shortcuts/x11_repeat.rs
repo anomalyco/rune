@@ -21,7 +21,7 @@ pub(super) enum Held {
 
 impl Held {
     /// True while a KeyRelease is buffered waiting to rule out an immediate synthetic repeat.
-    #[cfg_attr(not(all(target_os = "linux", x11)), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "linux", feature = "x11")), allow(dead_code))]
     pub(super) fn awaiting_repeat(&self) -> bool {
         matches!(self, Self::AwaitingRepeat { .. })
     }

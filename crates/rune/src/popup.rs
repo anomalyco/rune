@@ -48,7 +48,7 @@
 //!   descriptor structs (`LayerSpec`, `WindowSpec`, `WindowOptions`, `OverlaySpec`).
 
 mod actions;
-#[cfg(any(test, target_os = "windows", x11))]
+#[cfg(any(test, target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) mod desktop_geometry;
 #[cfg(any(
     target_os = "windows",
@@ -62,7 +62,7 @@ mod machine;
 mod placement;
 mod retry;
 mod types;
-#[cfg(any(test, x11))]
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) mod x11;
 
 pub use actions::{MAX_ACTIONS_PER_HOST, PopupAction, PopupActionSender, PopupContext};
@@ -72,7 +72,7 @@ pub use host::PopupHost;
     all(unix, not(target_os = "ios"), not(target_os = "android"))
 ))]
 pub(crate) use host::PresentOutcome;
-#[cfg(any(target_os = "macos", target_os = "windows", x11))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) use host::{BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupBackend};
 pub use machine::{
     CommitOrigin, DismissPhase, PopupEffect, PopupEffects, PopupEvent, PopupState,

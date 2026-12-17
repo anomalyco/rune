@@ -533,7 +533,7 @@ impl OverlayCore {
                         layer.place(self.at);
                         commit_layer = true;
                     }
-                    #[cfg(x11)]
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                     Some(Backing::Xwayland(_)) => self.place_xwayland(app, Some(event_loop)),
                     None => {
                         if self.has_pending_layer() {
@@ -615,7 +615,7 @@ impl OverlayCore {
         if requests.refollow && self.presence.shown() {
             if let Some(point) = super::placement::sample_pointer(event_loop) {
                 self.refollow(app, event_loop, point);
-                #[cfg(any(target_os = "windows", x11))]
+                #[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
                 if self
                     .options
                     .placement
@@ -659,7 +659,7 @@ impl OverlayCore {
                     .1
                     .global_pointer = native.global_pointer();
             }
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             if let Some(x11) = &self.x11 {
                 crate::sync::lock_unpoisoned(&self.shared.native)
                     .1
@@ -744,7 +744,7 @@ impl OverlayCore {
                 self.surface_input(app, crate::platform::layer_shell::Input::Focus(focused));
             }
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if requests.keys == Some(KeyRequest::Take)
             && self.presence.shown()
             && self.options.keys.takes_keys()

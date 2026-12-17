@@ -168,7 +168,7 @@ pub(crate) struct WindowShellHooks {
     #[cfg(feature = "desktop-shell")]
     pub(crate) desktop_pointer_shutdown: fn(),
 
-    #[cfg(all(feature = "desktop-shell", target_os = "linux", x11))]
+    #[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "x11"))]
     pub(crate) desktop_pointer_has_active_subscribers: fn() -> bool,
 
     #[cfg(feature = "desktop-shell")]
@@ -318,7 +318,7 @@ pub(crate) fn desktop_pointer_shutdown() {
     }
 }
 
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(target_os = "linux", feature = "x11"))]
 #[inline]
 pub(crate) fn desktop_pointer_has_active_subscribers() -> bool {
     #[cfg(feature = "desktop-shell")]

@@ -6,17 +6,17 @@
 //! Windows; the live `x11rb` + Vulkan surface driver (`backend`, `events`, `surface`, `window`)
 //! compiles under `#[cfg(x11)]`.
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod backend;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod events;
 pub(crate) mod geometry;
 pub(crate) mod keys;
 pub(crate) mod machine;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod surface;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod window;
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) use backend::{X11PopupBackend, is_supported_for_window};

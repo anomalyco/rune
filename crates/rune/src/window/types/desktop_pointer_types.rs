@@ -16,12 +16,7 @@ use crate::PointerButton;
 /// Subscription teardown handle implemented by `crate::desktop_pointer`'s hub.
 #[cfg(feature = "desktop-shell")]
 #[cfg_attr(
-    not(any(
-        test,
-        target_os = "macos",
-        target_os = "windows",
-        all(target_os = "linux", x11)
-    )),
+    not(any(test, target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11"))),
     allow(dead_code)
 )]
 pub(crate) trait Unsubscribe: Send + Sync {
@@ -159,12 +154,7 @@ pub struct DesktopPointerSubscription {
 #[cfg(feature = "desktop-shell")]
 impl DesktopPointerSubscription {
     #[cfg_attr(
-        not(any(
-            test,
-            target_os = "macos",
-            target_os = "windows",
-            all(target_os = "linux", x11)
-        )),
+        not(any(test, target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11"))),
         allow(dead_code)
     )]
     pub(crate) fn new(id: u64, hub: Arc<dyn Unsubscribe>) -> Self {
@@ -259,7 +249,7 @@ pub(crate) fn win32_message_kind(message: u32, mouse_data: u32) -> Option<Deskto
 
 /// Maps an X11 / XI2 raw button detail to Rune's [`PointerButton`], skipping scroll wheel
 /// buttons (`4..=7`).
-#[cfg(any(all(test, feature = "desktop-shell"), all(target_os = "linux", x11)))]
+#[cfg(any(all(test, feature = "desktop-shell"), all(target_os = "linux", feature = "x11")))]
 pub(crate) fn x11_button(detail: u32) -> Option<PointerButton> {
     match detail {
         0 => None,

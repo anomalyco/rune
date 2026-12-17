@@ -4,7 +4,7 @@
 //! Kept free of `x11rb` imports so every state transition and teardown-ordering invariant is
 //! verified by unit tests on all platforms.
 
-#![cfg_attr(not(x11), allow(dead_code))]
+#![cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(dead_code))]
 
 use crate::input::host_events::{CompactOptF32, WheelInput};
 use crate::machine::Effects;

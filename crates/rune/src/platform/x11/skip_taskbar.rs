@@ -143,7 +143,7 @@ pub(crate) const fn remap_strategy(is_unmapped: bool) -> RemapStrategy {
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod native {
     use winit::platform::x11::WindowExtX11;
     use winit::window::WindowLevel;
@@ -169,7 +169,7 @@ mod native {
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) use native::{apply_before_map, apply_before_remap};
 
 #[cfg(test)]

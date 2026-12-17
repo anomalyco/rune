@@ -261,14 +261,14 @@ impl crate::overlay::OverlayCore {
                         self.place_window(app.rt_mut(), el, &window);
                     } else {
                         self.sync_origin(app.rt_mut(), &window);
-                        #[cfg(x11)]
+                        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                         if let Some(x11) = &self.x11 { x11.update_geometry(); }
                     }
                 }
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             crate::overlay::Backing::Layer(_) => return false,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             crate::overlay::Backing::Xwayland(_) => {
                 self.place_xwayland(app, event_loop);
                 return self.surface.live().is_some();

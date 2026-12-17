@@ -347,7 +347,7 @@ pub(crate) fn fallback_late_changed() -> bool {
 }
 
 /// Monotonic generation bumped whenever `set_desktop_layout` changes the stored layout.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn desktop_layout_generation() -> u64 {
     DESKTOP_GENERATION.load(Ordering::Acquire)
 }

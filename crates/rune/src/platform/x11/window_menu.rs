@@ -21,7 +21,7 @@ pub(crate) fn advertised(supported: &[u32], atom: u32) -> bool {
     atom != 0 && supported.contains(&atom)
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod native {
     use winit::platform::x11::WindowExtX11;
 
@@ -50,7 +50,7 @@ mod native {
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) use native::{At, has_window_menu, show_window_menu};
 
 #[cfg(test)]

@@ -42,19 +42,19 @@ mod hub;
 mod macos;
 #[cfg(target_os = "windows")]
 mod win32;
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(target_os = "linux", feature = "x11"))]
 mod x11;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
-#[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11")))]
 use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::PointerButton;
 
-#[cfg(any(test, target_os = "macos", target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(test, target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11")))]
 use hub::{DispatchMode, Hub, PointerBackend, SampleSink};
 #[cfg(test)]
 use hub::{SampleRing, StampedEvent};
@@ -70,7 +70,7 @@ pub(crate) use crate::window::desktop_pointer_types::{
     WIN32_WM_XBUTTONUP, is_win32_pointer_message, win32_message_kind, win32_xbutton,
 };
 #[allow(unused_imports)]
-#[cfg(any(test, all(target_os = "linux", x11)))]
+#[cfg(any(test, all(target_os = "linux", feature = "x11")))]
 pub(crate) use crate::window::desktop_pointer_types::x11_button;
 
 /// Returns `true` when non-consuming global desktop pointer observation is supported on this
@@ -84,11 +84,11 @@ pub fn desktop_pointer_supported() -> bool {
     {
         true
     }
-    #[cfg(all(target_os = "linux", x11))]
+    #[cfg(all(target_os = "linux", feature = "x11"))]
     {
         x11::is_supported(EVENT_LOOP_WAYLAND.load(Ordering::Acquire))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11))))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11"))))]
     {
         false
     }
@@ -138,11 +138,11 @@ pub(crate) fn observe_desktop_pointer_boxed(
 fn subscribe_desktop_pointer_boxed(
     on_event: Box<dyn FnMut(DesktopPointerEvent) + Send + 'static>,
 ) -> Result<DesktopPointerSubscription, DesktopPointerError> {
-    #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11)))]
+    #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11")))]
     {
         global_hub().subscribe(on_event)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11))))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11"))))]
     {
         let _ = on_event;
         Err(DesktopPointerError::Unsupported)
@@ -178,9 +178,9 @@ pub(crate) fn enter_running_raw(
     send_wake: Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
     EVENT_LOOP_WAYLAND.store(wayland_loop, Ordering::Release);
-    #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11)))]
+    #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11")))]
     global_hub().enter_running(send_wake);
-    #[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11))))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11"))))]
     let _ = send_wake;
 }
 
@@ -203,24 +203,24 @@ pub(crate) fn enter_running(
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn shutdown() {
     EVENT_LOOP_WAYLAND.store(false, Ordering::Release);
-    #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11)))]
+    #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11")))]
     global_hub().shutdown();
 }
 
 /// Drains buffered off-thread desktop pointer samples on Rune's event-loop thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn drain() {
-    #[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
     global_hub().drain();
 }
 
 /// Returns `true` while at least one active X11 desktop pointer subscriber is registered.
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(target_os = "linux", feature = "x11"))]
 pub(crate) fn has_active_subscribers() -> bool {
     global_hub().has_live_subscribers()
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11")))]
 struct PlatformBackend;
 
 #[cfg(target_os = "macos")]
@@ -271,7 +271,7 @@ impl PointerBackend for PlatformBackend {
     }
 }
 
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(target_os = "linux", feature = "x11"))]
 impl PointerBackend for PlatformBackend {
     type Handle = x11::X11Handle;
     const MODE: DispatchMode = DispatchMode::Queued;
@@ -289,7 +289,7 @@ impl PointerBackend for PlatformBackend {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11")))]
 fn global_hub() -> &'static Arc<Hub<PlatformBackend>> {
     static HUB: OnceLock<Arc<Hub<PlatformBackend>>> = OnceLock::new();
     HUB.get_or_init(|| Hub::new(PlatformBackend))
@@ -310,7 +310,7 @@ pub(crate) fn flip_appkit_y(x: f64, y: f64, primary_height: f64) -> (f32, f32) {
 /// Converts physical desktop pixel coordinates `(px, py)` into top-down global logical points
 /// relative to the primary display's physical `origin_px` and backing `scale`.
 #[cfg_attr(
-    not(any(test, target_os = "windows", all(target_os = "linux", x11))),
+    not(any(test, target_os = "windows", all(target_os = "linux", feature = "x11"))),
     allow(dead_code)
 )]
 pub(crate) fn physical_to_logical(
@@ -341,7 +341,7 @@ pub(crate) fn macos_button(button_number: isize) -> PointerButton {
 
 /// Linux display-session probe used to distinguish pure X11 from Wayland (including
 /// XWayland-in-Wayland), matching `shortcuts::LinuxEnv`.
-#[cfg_attr(not(any(test, all(target_os = "linux", x11))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_os = "linux", feature = "x11"))), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LinuxSessionEnv<'a> {
     /// Whether Rune's own event loop is connected to Wayland.
@@ -351,7 +351,7 @@ pub(crate) struct LinuxSessionEnv<'a> {
     pub(crate) display: Option<&'a str>,
 }
 
-#[cfg_attr(not(any(test, all(target_os = "linux", x11))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_os = "linux", feature = "x11"))), allow(dead_code))]
 impl LinuxSessionEnv<'_> {
     /// True when the desktop session is Wayland (including an XWayland app inside Wayland).
     pub(crate) fn wayland_session(self) -> bool {

@@ -78,7 +78,7 @@ impl OverlayCore {
         {
             let closed = match self.surface.live_mut().map(|l| &mut l.backing) {
                 Some(Backing::Layer(layer)) => layer.drain().map(|kind| (kind, layer.close_reason().map(str::to_owned))),
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 Some(Backing::Xwayland(surface)) => {
                     surface.drain();
                     None
@@ -307,7 +307,7 @@ impl OverlayCore {
                 let compose_active = layer.has_pending_compose();
                 sync_layer_ime(app.rt_mut(), &mut self.ime, focused, compose_active, |step| layer.sync_ime(step))
             }
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Backing::Xwayland(_) => false,
         }
     }

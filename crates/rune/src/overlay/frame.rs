@@ -357,7 +357,7 @@ pub(super) fn present_submitted(
                         ));
                     }
                 }
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 Backing::Xwayland(_) => {
                     if want_present_feedback {
                         after_presented_wait = Some(crate::frame::after_presented::WaitKind::NextTurn { ready: false });
@@ -379,7 +379,7 @@ pub(super) fn present_submitted(
         };
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         gpu.queue.present(frame);
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Backing::Window(w) = &live.backing {
             crate::platform::x11::resize_sync::ack_after_present(w);
         }
