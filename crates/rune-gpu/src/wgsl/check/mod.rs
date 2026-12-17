@@ -317,22 +317,26 @@ pub fn validate_module(
     // in topological dependency order (rewriting `ast` so downstream emitters see dependencies first).
     order::resolve_module_declarations(&mut ast, &mut ctx)?;
 
-    // 3. Evaluate overrides against module consts and previously resolved overrides only.
+    // 3. Track f16 module consts (already topologically ordered) and evaluate overrides.
+    let mut f16_names = eval::collect_f16_consts(&ast.consts, &ctx)?;
     let mut override_consts = ctx.consts.clone();
     let mut override_names = ctx.composite_consts.clone();
     for o in &ast.overrides {
-        let ty = match &o.ty {
-            Some(t) => ctx.resolve_type(t, o.span)?,
-            None => o.init.as_ref().map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
-        };
-        let hint = eval::scalar_type_hint(&ty);
-        let default = match &o.init {
-            Some(expr) => eval::validate_const_expr(
+        let declared_ty = o.ty.as_ref().map(|t| ctx.resolve_type(t, o.span)).transpose()?;
+        let hint = declared_ty.as_ref().and_then(eval::scalar_type_hint);
+        let eval_res = match &o.init {
+            Some(expr) => eval::validate_const_expr_f16(
                 &override_consts, &override_names, &ctx.structs, &ctx.aliases,
-                expr, hint.as_ref().or(o.ty.as_ref()), o.span, 0,
+                &f16_names, expr, hint.as_ref().or(o.ty.as_ref()), o.span, 0,
             )?,
             None => None,
         };
+        let ty = declared_ty.unwrap_or_else(|| match eval_res {
+            Some((v, f)) => eval::const_value_type(v, f),
+            None => o.init.as_ref().map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
+        });
+        let default = eval_res.map(|(v, _)| v);
+        if eval_res.is_some_and(|(_, f)| f) { f16_names.insert(o.name.as_str()); }
         if let Some(v) = default { override_consts.entry(o.name.clone()).or_insert(v); }
         else { override_names.insert(o.name.clone()); }
         ctx.overrides.insert(o.name.clone(), (ty, default));
@@ -355,9 +359,9 @@ pub fn validate_module(
             if g.space != AddressSpace::Private {
                 return Err(WgslError::at(g.span, format!("global '{}' cannot have an initializer in {:?} address space", g.name, g.space)));
             }
-            let _ = eval::validate_const_expr(
+            let _ = eval::validate_const_expr_f16(
                 &override_consts, &override_names, &ctx.structs, &ctx.aliases,
-                init, g.ty.as_ref(), g.span, 0,
+                &f16_names, init, g.ty.as_ref(), g.span, 0,
             )?;
         }
         let ty = match &g.ty {

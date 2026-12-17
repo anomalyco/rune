@@ -866,45 +866,39 @@ fn cs_main() {
 
 #[test]
 fn const_scalar_casts_hints_and_float_overflow_are_checked() {
-    let ok = "enable f16;
-const U_RAW: u32 = 42u; const I_RAW: i32 = -7i;
+    let ok = "enable f16; const U_RAW: u32 = 42u; const I_RAW: i32 = -7i;
 const F_U = f32(42u); const F_I = f32(-7i); const F_B = f32(true); const F_AI: f32 = 12;
-const H_U = f16(65504u); const H_AI: f16 = -65504;
-const U_NI = u32(-1i); const I_HU = i32(2147483648u);
-const U_F = u32(7.9); const U_F32 = u32(7.9f); const I_F = i32(-7.9);
-const U_B = u32(true); const I_B = i32(true);
-const I_MIN: i32 = -2147483648; const U_MAX: u32 = 4294967295; const ABS_BIG = 1e39;
-alias ArrCast = array<f32, u32(3.9)>;
-@compute @workgroup_size(1) fn main() {}";
+const H_U = f16(65504u); const H_AI: f16 = -65504; const H_OK = f16(65504) * f16(1);
+const H_EQ = f16(65504) == f16(65504); const H_REF: f16 = 65504.0; const H_F = f32(H_REF) * 2.0;
+const U_NI = u32(-1i); const I_HU = i32(2147483648u); const U_F = u32(7.9); const U_F32 = u32(7.9f);
+const I_F = i32(-7.9); const U_B = u32(true); const I_B = i32(true); const ABS_BIG = 1e39;
+const I_MIN: i32 = -2147483648; const U_MAX: u32 = 4294967295; alias ArrCast = array<f32, u32(3.9)>;
+override N = 1u + 2u; override N2 = N + 1u; @compute @workgroup_size(1) fn main() {}";
     let m = parse_and_validate(ok).expect("valid const scalar casts and hints must pass");
     assert_eq!((m.const_f32("U_RAW"), m.const_f32("I_RAW")), (Some(42.0), Some(-7.0)));
+    assert_eq!((m.override_default("N"), m.override_default("N2")), (Some(ConstValue::U32(3)), Some(ConstValue::U32(4))));
     for (name, want) in [
-        ("F_U", ConstValue::F32(42.0)), ("F_I", ConstValue::F32(-7.0)), ("F_B", ConstValue::F32(1.0)),
-        ("F_AI", ConstValue::F32(12.0)), ("H_U", ConstValue::F32(65504.0)), ("H_AI", ConstValue::F32(-65504.0)),
-        ("U_NI", ConstValue::U32(u32::MAX)), ("I_HU", ConstValue::I32(i32::MIN)),
-        ("U_F", ConstValue::U32(7)), ("U_F32", ConstValue::U32(7)), ("I_F", ConstValue::I32(-7)),
-        ("U_B", ConstValue::U32(1)), ("I_B", ConstValue::I32(1)),
+        ("F_U", ConstValue::F32(42.0)), ("F_I", ConstValue::F32(-7.0)), ("F_B", ConstValue::F32(1.0)), ("F_AI", ConstValue::F32(12.0)),
+        ("H_U", ConstValue::F32(65504.0)), ("H_AI", ConstValue::F32(-65504.0)), ("H_OK", ConstValue::F32(65504.0)),
+        ("H_EQ", ConstValue::Bool(true)), ("H_F", ConstValue::F32(131008.0)), ("ABS_BIG", ConstValue::AbstractFloat(1e39)),
+        ("U_NI", ConstValue::U32(u32::MAX)), ("I_HU", ConstValue::I32(i32::MIN)), ("U_F", ConstValue::U32(7)), ("U_F32", ConstValue::U32(7)),
+        ("I_F", ConstValue::I32(-7)), ("U_B", ConstValue::U32(1)), ("I_B", ConstValue::I32(1)),
         ("I_MIN", ConstValue::I32(i32::MIN)), ("U_MAX", ConstValue::U32(u32::MAX)),
-        ("ABS_BIG", ConstValue::AbstractFloat(1e39)),
-    ] {
-        assert_eq!(m.const_value(name), Some(want), "{name}");
-    }
+    ] { assert_eq!(m.const_value(name), Some(want), "{name}"); }
     for decl in [
-        "const C = u32(-1);", "const C = u32(4294967296);", "const C = i32(2147483648);",
-        "const C = i32(-2147483649);", "const C = f32(1e39);", "enable f16; const C = f16(65505.0);",
-        "enable f16; const C = f16(100000u);", "const C: u32 = -1;", "const C: u32 = 4294967296;",
-        "const C: i32 = 2147483648;", "const C: i32 = -2147483649;", "const C: f32 = 1e39;",
-        "enable f16; const C: f16 = 70000.0;", "enable f16; const C: f16 = 70000;",
-        "const C: f32 = 1u;", "const C: u32 = 1i;", "alias A = array<f32, u32(-1)>;",
-        "const C = 1.0 / 0.0;", "const C = 0.0 / 0.0;", "const C = 1.0 % 0.0;",
-        "const C = 1e200 * 1e200;", "fn g() { const L = 1e20f * 1e20f; }",
-    ] {
-        assert_invalid(decl, &format!("{decl}\n@compute @workgroup_size(1) fn main() {{}}"));
-    }
-    let ovf = parse_and_validate("const C = 1e20f * 1e20f; @compute @workgroup_size(1) fn f() {}")
-        .expect_err("f32 const overflow must fail");
+        "const C = u32(-1);", "const C = u32(4294967296);", "const C = i32(2147483648);", "const C = i32(-2147483649);",
+        "const C = f32(1e39);", "enable f16; const C = f16(65505.0);", "enable f16; const C = f16(100000u);",
+        "const C: u32 = -1;", "const C: u32 = 4294967296;", "const C: i32 = 2147483648;", "const C: i32 = -2147483649;",
+        "const C: f32 = 1e39;", "enable f16; const C: f16 = 70000.0;", "enable f16; const C: f16 = 70000;",
+        "const C: f32 = 1u;", "const C: u32 = 1i;", "override O: f32 = 1u + 2u;", "alias A = array<f32, u32(-1)>;",
+        "const C = 1.0 / 0.0;", "const C = 0.0 / 0.0;", "const C = 1.0 % 0.0;", "const C = 1e200 * 1e200;",
+        "fn g() { const L = 1e20f * 1e20f; }", "enable f16; const C = f16(65504) * f16(2);",
+        "enable f16; const C = 65504.0h + 1.0h;", "enable f16; const H: f16 = 65504.0; const C = H * 2.0;",
+        "enable f16; const H = 65504.0h; override O = H * 2.0;", "enable f16; override H = f16(65504); override O = H * f16(2);",
+        "enable f16; const H: f16 = 65504.0; var<private> p = H * 2.0;", "enable f16; fn g() { const L = f16(65504) * f16(2); }",
+    ] { assert_invalid(decl, &format!("{decl}\n@compute @workgroup_size(1) fn main() {{}}")); }
+    let ovf = parse_and_validate("const C = 1e20f * 1e20f; @compute @workgroup_size(1) fn f() {}").expect_err("f32 overflow");
     assert!(ovf.message.contains("floating-point const arithmetic overflow or NaN"), "{ovf}");
-
     let cast = |name: &str, callee: &str, lit: Literal| ConstDecl {
         name: name.to_owned(), ty: None, span: Span::default(),
         init: Expr::Call { callee: callee.to_owned(), template_args: Vec::new(), args: vec![Expr::Lit(lit)] },
@@ -917,9 +911,7 @@ alias ArrCast = array<f32, u32(3.9)>;
     for (callee, lit) in [
         ("u32", Literal::Float(f64::NAN, None)), ("u32", Literal::Float(f64::INFINITY, Some('f'))),
         ("i32", Literal::Float(f64::NEG_INFINITY, None)), ("f32", Literal::Float(f64::NAN, None)),
-    ] {
-        assert!(validate_module(Module { consts: vec![cast("X", callee, lit)], ..Module::default() }, WgslCapabilities::empty()).is_err(), "{callee}");
-    }
+    ] { assert!(validate_module(Module { consts: vec![cast("X", callee, lit)], ..Module::default() }, WgslCapabilities::empty()).is_err(), "{callee}"); }
 }
 
 #[test]
@@ -945,6 +937,8 @@ fn template_arity_element_types_array_overflow_and_storage_formats_are_validated
     ).expect("valid atomic, sampled, and storage textures must pass");
     for decl in [
         "alias T = vec2<f32, f32>;", "alias T = vec3<>;", "alias T = mat2x2<f32, f32>;",
+        "fn g() { let _v = vec2<f32, f32>(1.0); }", "fn g() { let _m = mat2x2<f32, f32>(1.0, 0.0, 0.0, 1.0); }",
+        "fn g() { let _v = vec2<1>(1.0); }", "fn g() { let _m = mat2x2<1>(1.0, 0.0, 0.0, 1.0); }",
         "var<workgroup> a: atomic<f32>;", "var<workgroup> a: atomic<bool>;",
         "enable f16; var<workgroup> a: atomic<f16>;", "var<workgroup> a: atomic<u32, i32>;",
         "enable f16; @group(0) @binding(0) var t: texture_2d<f16>;",
@@ -962,11 +956,8 @@ fn template_arity_element_types_array_overflow_and_storage_formats_are_validated
         "@group(0) @binding(0) var t: texture_storage_3d<rgba8unorm, bogus>;",
         "@group(0) @binding(0) var t: texture_storage_2d<1, write>;",
         "@group(0) @binding(0) var t: texture_storage_2d<rgba8unorm, 1>;",
-    ] {
-        assert_invalid(decl, &format!("{decl}\n@compute @workgroup_size(1) fn main() {{}}"));
-    }
-    let ovf = parse_and_validate("alias Big = array<f32, 1073741824>; @compute @workgroup_size(1) fn f() {}")
-        .expect_err("array byte size overflow must fail");
+    ] { assert_invalid(decl, &format!("{decl}\n@compute @workgroup_size(1) fn main() {{}}")); }
+    let ovf = parse_and_validate("alias Big = array<f32, 1073741824>; @compute @workgroup_size(1) fn f() {}").expect_err("array overflow");
     assert!(ovf.message.contains("array byte size overflowed u32"), "{ovf}");
     let bad_len = Module {
         aliases: vec![AliasDecl {
@@ -989,10 +980,7 @@ alias InAlias = VsIn; alias OutStep = VsOut; alias OutAlias = OutStep;
 @vertex fn vs(inp: InAlias) -> OutAlias { return VsOut(vec4<f32>(inp.pos, 0.0, 1.0), inp.uv, vec4<f32>(1.0)); }
 @fragment fn fs(inp: OutAlias) -> @location(0) vec4<f32> { return inp.col; }";
     let m = parse_and_validate(src).expect("aliased entry-point I/O structs must validate");
-    let vs = m.entry_point("vs").expect("vs entry point");
-    assert_eq!(vs.input_locations, [0, 2]);
-    assert_eq!(vs.output_locations, [1, 3]);
-    let fs = m.entry_point("fs").expect("fs entry point");
-    assert_eq!(fs.input_locations, [1, 3]);
-    assert_eq!(fs.output_locations, [0]);
+    let (vs, fs) = (m.entry_point("vs").expect("vs"), m.entry_point("fs").expect("fs"));
+    assert_eq!((vs.input_locations.as_slice(), vs.output_locations.as_slice()), (&[0, 2][..], &[1, 3][..]));
+    assert_eq!((fs.input_locations.as_slice(), fs.output_locations.as_slice()), (&[1, 3][..], &[0][..]));
 }

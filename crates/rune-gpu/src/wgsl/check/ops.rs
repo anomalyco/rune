@@ -601,24 +601,38 @@ pub(super) fn resolve_type_ctor(
         return Ok(Some(ty));
     }
     if matches!(callee, "vec2" | "vec3" | "vec4") {
+        if template_args.len() > 1 {
+            return Err(WgslError::at(
+                span,
+                format!("{callee}<> expects at most 1 template argument, got {}", template_args.len()),
+            ));
+        }
         let n = callee.as_bytes()[3] - b'0';
         let (has_explicit, hint) = match template_args.first() {
             Some(TemplateArg::Type(t)) => match ctx.resolve_type(t, span)? {
                 Type::Scalar(s) => (true, s),
                 other => return Err(WgslError::at(span, format!("vector element type must be scalar, got {other:?}"))),
             },
-            _ => (false, arg_tys.first().map_or(Scalar::F32, scalar_of_ty)),
+            Some(_) => return Err(WgslError::at(span, format!("{callee}<> requires a scalar type argument"))),
+            None => (false, arg_tys.first().map_or(Scalar::F32, scalar_of_ty)),
         };
         let s = validate_vec_ctor_args(n, hint, has_explicit, args, arg_tys, consts, span)?;
         return Ok(Some(Type::Vec(n, s)));
     }
     if let Some((c, r)) = parse_mat_dims(callee) {
+        if template_args.len() > 1 {
+            return Err(WgslError::at(
+                span,
+                format!("{callee}<> expects at most 1 template argument, got {}", template_args.len()),
+            ));
+        }
         let s = match template_args.first() {
             Some(TemplateArg::Type(t)) => match ctx.resolve_type(t, span)? {
                 Type::Scalar(s) => s,
                 other => return Err(WgslError::at(span, format!("matrix element type must be floating-point, got {other:?}"))),
             },
-            _ => match arg_tys.first().map(scalar_of_ty) {
+            Some(_) => return Err(WgslError::at(span, format!("{callee}<> requires a floating-point scalar type argument"))),
+            None => match arg_tys.first().map(scalar_of_ty) {
                 Some(Scalar::F16) => Scalar::F16,
                 Some(Scalar::F32) | None => Scalar::F32,
                 Some(_) if args.first().is_some_and(|a| is_abstract_int_expr_in(consts, a)) => Scalar::F32,
