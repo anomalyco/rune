@@ -303,14 +303,7 @@ fn ensure_mobile_inspect_hooks() {
 pub(crate) fn register_bootstraps() {
     use rune_runtime::runtime::host_hooks;
 
-    crate::app::shell_hooks::register_bootstrap(crate::session_lock::ensure_app_shell_hooks);
-    #[cfg(not(target_arch = "wasm32"))]
-    crate::app::shell_hooks::register_clipboard_watch_bootstrap(
-        crate::clipboard::watch::register_clipboard_watch,
-    );
-    crate::app::shell_hooks::register_native_menu_bootstrap(
-        crate::native_menu::register_native_menu,
-    );
+    // Publish companion bootstrap pointers before primary app/window bootstraps.
     crate::app::menu::register_dispatch_bootstrap(crate::native_menu::ensure_dispatch_hooks);
     #[cfg(all(
         unix,
@@ -331,6 +324,14 @@ pub(crate) fn register_bootstraps() {
     #[cfg(target_os = "ios")]
     crate::platform::target_hooks::register_bootstrap(
         crate::platform::ios::ensure_target_host_hooks,
+    );
+    crate::app::shell_hooks::register_bootstrap(crate::session_lock::ensure_app_shell_hooks);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::app::shell_hooks::register_clipboard_watch_bootstrap(
+        crate::clipboard::watch::register_clipboard_watch,
+    );
+    crate::app::shell_hooks::register_native_menu_bootstrap(
+        crate::native_menu::register_native_menu,
     );
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {

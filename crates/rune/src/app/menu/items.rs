@@ -154,7 +154,7 @@ impl<S> Clone for ItemKind<S> {
 /// equivalent) animates like an in-window input handler unless the action calls
 /// [`Tx::instant`] or [`Tx::settle`].
 pub struct MenuItem<S> {
-    pub(super) meta: ItemMeta,
+    pub(crate) meta: ItemMeta,
     pub(super) kind: ItemKind<S>,
 }
 
