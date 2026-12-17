@@ -28,16 +28,30 @@ impl<'a> LineCursor<'a> {
 }
 
 #[inline]
+fn is_preedit_continuation(line_start: usize, preedit_range: Option<(usize, usize)>) -> bool {
+    preedit_range.is_some_and(|(ps, pe)| ps < line_start && line_start <= pe)
+}
+
+#[inline]
 fn display_line_model_offset(
     line_start: usize,
     preedit_range: Option<(usize, usize)>,
     preedit_model_start: usize,
     map: &DisplayMap,
 ) -> usize {
-    if preedit_range.is_some_and(|(ps, pe)| ps < line_start && line_start <= pe) {
+    if is_preedit_continuation(line_start, preedit_range) {
         preedit_model_start
     } else {
         map.display_to_model(line_start)
+    }
+}
+
+/// Matches `apply_text_and_attr_replace`'s default continuation block on commit.
+#[inline]
+fn preedit_continuation_block(base: Block) -> Block {
+    match base {
+        Block::Code => Block::Code,
+        _ => Block::Paragraph,
     }
 }
 
@@ -348,15 +362,22 @@ impl TextEdit {
             let mut out = Vec::with_capacity(line_count);
             let mut line_start = 0usize;
             let mut cursor = LineCursor::new(&self.text);
+            let block_at = |line_start: usize, cursor: &mut LineCursor<'_>| {
+                let m = display_line_model_offset(line_start, preedit_range, pre_model_start, map);
+                let blk = self.blocks.get(cursor.line_of_byte(m));
+                if is_preedit_continuation(line_start, preedit_range) {
+                    preedit_continuation_block(blk)
+                } else {
+                    blk
+                }
+            };
             for (i, b) in disp_text.bytes().enumerate() {
                 if b == b'\n' {
-                    let m = display_line_model_offset(line_start, preedit_range, pre_model_start, map);
-                    out.push(self.blocks.get(cursor.line_of_byte(m)));
+                    out.push(block_at(line_start, &mut cursor));
                     line_start = i + 1;
                 }
             }
-            let m = display_line_model_offset(line_start, preedit_range, pre_model_start, map);
-            out.push(self.blocks.get(cursor.line_of_byte(m)));
+            out.push(block_at(line_start, &mut cursor));
             return out;
         }
         let Some((pre, _)) = self.preedit() else {
@@ -371,12 +392,13 @@ impl TextEdit {
             return self.blocks.to_dense(line_count);
         }
         let base = self.blocks.get(line_a);
+        let cont = preedit_continuation_block(base);
         let suffix_start = (line_b + 1).min(model_lines);
         let mut out = Vec::with_capacity(line_count);
         out.extend((0..=line_a).map(|l| self.blocks.get(l)));
-        out.resize(line_a + inserted, base);
+        out.resize(line_a + inserted, cont);
         out.extend((suffix_start..model_lines).map(|l| self.blocks.get(l)));
-        out.resize(line_count, base);
+        out.resize(line_count, cont);
         out
     }
 
