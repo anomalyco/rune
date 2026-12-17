@@ -8,6 +8,7 @@ mod path;
 
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_imports))]
 pub(crate) use path::file_path;
+#[cfg(feature = "lottie")]
 pub(crate) use path::is_unc_or_device_path;
 
 use super::{Image, ImageCache, Input, icon_pixels};
@@ -46,6 +47,7 @@ extern "C" {
     fn fetch_bytes(url: &str, max_bytes: f64, timeout_ms: u32, cancel_id: u32) -> js_sys::Promise;
     /// Like `fetchBytes`, refusing HTTP redirects so validated Lottie URLs cannot redirect to
     /// unvalidated origins or private hosts.
+    #[cfg(feature = "lottie")]
     #[wasm_bindgen(js_name = fetchBytesStrict)]
     fn fetch_bytes_strict(url: &str, max_bytes: f64, timeout_ms: u32, cancel_id: u32) -> js_sys::Promise;
     /// Aborts an in-flight `fetchBytes` request registered under `cancel_id`, if still active.
@@ -751,7 +753,7 @@ async fn browser_still_reply(url: &str, promise: js_sys::Promise) -> Result<Stil
 
 /// Fetches raw bytes from `url` in the browser under `max_bytes` and `FETCH_TIMEOUT_MS`,
 /// invoking `on_start` with the cancellation id before awaiting and `on_finish` after.
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", feature = "lottie"))]
 pub(crate) async fn fetch_raw_bytes(
     url: &str,
     max_bytes: u64,
