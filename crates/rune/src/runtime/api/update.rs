@@ -26,7 +26,7 @@ impl<S: 'static> Runtime<S> {
         self.enter_turn_scope_hook(scope, key.as_deref());
         struct Guard<'a, S: 'static> {
             rt: &'a mut Runtime<S>,
-            scope: crate::app::TurnScope<S>,
+            scope: TurnScope<S>,
             key: Option<Rc<str>>,
         }
         impl<S: 'static> Drop for Guard<'_, S> {
@@ -40,7 +40,7 @@ impl<S: 'static> Runtime<S> {
         f(guard.rt)
     }
 
-    fn enter_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>) {
+    fn enter_turn_scope_hook(&mut self, scope: TurnScope<S>, key: Option<&str>) {
         if self.core().panic_recovery_enabled() {
             let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core().panic_location_capture_enabled());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -55,7 +55,7 @@ impl<S: 'static> Runtime<S> {
         }
     }
 
-    fn leave_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>) {
+    fn leave_turn_scope_hook(&mut self, scope: TurnScope<S>, key: Option<&str>) {
         if self.core().panic_recovery_enabled() {
             let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core().panic_location_capture_enabled());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

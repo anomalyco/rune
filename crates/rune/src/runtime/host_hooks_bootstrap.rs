@@ -2,7 +2,8 @@
 //!
 //! Isolated in this single file so extracting `crates/rune-runtime` only needs to move this
 //! module into `crates/rune/src/lib.rs` (calling `register_platform`, `register_window`,
-//! `register_share_host`, and `hot::register_dlopen_hooks`).
+//! `register_share_host`, `register_subtree_cpu`, `hot::register_dlopen_hooks`, and the
+//! `tooling_hooks` / `mobile_inspect` hooks).
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::any::Any;
@@ -12,7 +13,7 @@ use rune_core::system_prefs::SystemScrollBars;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::host_hooks::ShareHostHooks;
-use super::host_hooks::{PlatformRuntimeHooks, WindowRuntimeHooks};
+use super::host_hooks::{PlatformRuntimeHooks, SubtreeCpuHooks, WindowRuntimeHooks};
 
 thread_local! {
     static SCROLL_BAR_SCOPES: RefCell<Vec<crate::platform::scroll_bars::Scope>> =
@@ -177,6 +178,10 @@ pub(super) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         open_url_system_with_token: crate::open_url::open_system_with_token,
         url_scheme_dispatch_native: crate::open_url::scheme::dispatch_native,
         url_scheme_dispatch_headless: crate::open_url::scheme::dispatch_headless,
+        #[cfg(feature = "desktop-shell")]
+        open_path_native: crate::open_path::dispatch_path_native,
+        #[cfg(feature = "desktop-shell")]
+        open_with_path_native: crate::open_path::dispatch_open_with_path_native,
     })
 }
 
@@ -205,9 +210,56 @@ pub(super) fn ensure_share_host() -> &'static ShareHostHooks {
     })
 }
 
+fn paint_prepared_subtree_pixels(
+    capture: &crate::render::SubtreeCapture,
+    key: &str,
+    atlas: &mut crate::text::Atlas,
+    images: &crate::pixels::ImageAtlas,
+) -> Result<crate::Pixels, String> {
+    crate::render::cpu_boot::subtree::paint_prepared_subtree_pixels(
+        capture, key, atlas, images, None,
+    )
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn ensure_subtree_cpu() -> &'static SubtreeCpuHooks {
+    super::host_hooks::register_subtree_cpu(SubtreeCpuHooks {
+        paint_prepared_subtree_pixels,
+    })
+}
+
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 #[cold]
 #[inline(never)]
 pub(super) fn ensure_hot_dlopen_hooks() {
     crate::hot::ensure_dlopen_hooks();
+}
+
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    debug_assertions,
+    feature = "tooling",
+    feature = "devtools",
+    test,
+))]
+#[cold]
+#[inline(never)]
+pub(super) fn ensure_runtime_tooling_hooks() {
+    crate::tooling::ensure_runtime_hooks();
+}
+
+#[cfg(all(
+    any(target_os = "android", target_os = "ios"),
+    any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test,
+    ),
+))]
+#[cold]
+#[inline(never)]
+pub(super) fn ensure_mobile_inspect_hooks() {
+    crate::tooling::ensure_mobile_inspect_hooks();
 }

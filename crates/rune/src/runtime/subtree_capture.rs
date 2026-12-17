@@ -178,12 +178,11 @@ impl RuntimeCore {
         // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
         debug_assert!(cfg!(feature = "hot") || crate::el::used::subtree_capture_used());
         let capture = self.prepare_subtree_capture(key)?;
-        crate::render::cpu_boot::subtree::paint_prepared_subtree_pixels(
+        crate::runtime::host_hooks::paint_prepared_subtree_pixels(
             &capture,
             key,
             &mut self.text.atlas,
             &self.images,
-            None,
         )
     }
 }

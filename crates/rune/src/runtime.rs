@@ -65,7 +65,7 @@ pub(crate) mod driver;
 pub(crate) use driver::{AppDriver, AppRef, AppRefMut, PointerMap, RuntimeHooks, ViewDriver};
 
 pub(crate) mod anchor;
-mod api;
+pub(crate) mod api;
 pub use api::PaintBuffers;
 mod commit;
 mod core_prefix;

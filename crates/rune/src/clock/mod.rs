@@ -17,8 +17,7 @@ pub(crate) use rune_core::clock_conv::{
 
 pub use rune_core::runtime_pods::clock::ClockChangeKind;
 
-/// [`App::on_clock_change`](crate::App::on_clock_change)'s UI-thread hook signature.
-pub(crate) type OnClockChange<S> = fn(&mut S, ClockChangeKind, &mut crate::Tx);
+pub(crate) use crate::runtime::api::OnClockChange;
 
 /// Shared emitter handed to desktop platform clock watchers so notifications from OS callbacks or
 /// worker threads wake the event loop with [`WakeEvent::ClockChange`](crate::window::WakeEvent::ClockChange).

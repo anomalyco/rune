@@ -30,7 +30,7 @@ fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<rune_render::Ef
 #[cfg(feature = "desktop-shell")]
 impl HostState {
     pub(crate) fn open_paths(&mut self, requests: Vec<PathRequest>) {
-        self.dispatch_paths(requests, crate::open_path::dispatch_path_native);
+        self.dispatch_paths(requests, crate::runtime::host_hooks::open_path_native);
     }
 
     pub(crate) fn dispatch_paths(
@@ -52,7 +52,7 @@ impl HostState {
     }
 
     pub(crate) fn open_paths_with(&mut self, requests: Vec<OpenWithRequest>) {
-        self.dispatch_open_with(requests, crate::open_path::dispatch_open_with_path_native);
+        self.dispatch_open_with(requests, crate::runtime::host_hooks::open_with_path_native);
     }
 
     pub(crate) fn dispatch_open_with(
