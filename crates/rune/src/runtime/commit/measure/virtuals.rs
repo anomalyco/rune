@@ -663,13 +663,13 @@ fn pinned_headers_geom(v: &crate::el::virtual_list::VirtualList) -> crate::el::v
 
 fn finish_mounted_row(row: &mut El, i: usize, pinned: &[(usize, (f32, f32, f32))], sticky_depth: Option<u8>, full_row_w: Option<f32>, quiet: bool) {
     if let Some(&(_, geom)) = pinned.iter().find(|&&(h, _)| h == i) {
-        crate::el::virtual_rows::prepare_sticky_row(row, sticky_depth.unwrap_or(0), Some(geom));
+        crate::el::virtual_rows::prepare_pinned_row(row, sticky_depth, Some(geom));
     } else {
         if let Some(w) = full_row_w {
             crate::el::virtual_rows::prepare_grid_full_row(row, w);
         }
         if let Some(depth) = sticky_depth {
-            crate::el::virtual_rows::prepare_sticky_row(row, depth, None);
+            crate::el::virtual_rows::prepare_pinned_row(row, Some(depth), None);
         }
     }
     row.flags.set(ElFlags::VIRTUAL_MOUNT, quiet);

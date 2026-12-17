@@ -36,8 +36,8 @@ impl tracks::MotionState {
         for (source, target) in tx.take_cold(|cold| &mut cold.text_flights) {
             self.capture_text_flight(tree, paint, text, scale, viewport, t, source, target);
         }
-        for (source, target, gate) in tx.take_cold(|cold| &mut cold.launches) {
-            self.capture_launch(tree, paint, scale, viewport, source, target, gate, tracing);
+        for request in tx.take_cold(|cold| &mut cold.launches) {
+            self.capture_launch(tree, paint, scale, viewport, request, tracing);
         }
     }
 
@@ -353,11 +353,10 @@ impl tracks::MotionState {
         paint: &paint_state::PaintState,
         scale: f32,
         viewport: (f32, f32),
-        source: String,
-        target: String,
-        gate: Option<crate::Live<f32>>,
+        request: crate::flight::LaunchRequest,
         tracing: bool,
     ) {
+        let crate::flight::LaunchRequest { source, target, gate, clearance } = request;
         let nodes = &tree.nodes;
         let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else {
             self.launches.push_trace(tracing, LaunchTraceEvent {
@@ -415,7 +414,21 @@ impl tracks::MotionState {
             return;
         };
         // The keyed source owns the fill even when its text lives in a child.
-        self.launches.wait(if n.text().is_some() { n.id } else { src_id }, target, origin, from_clip, source_rect, n.vis.launch_fill, gate, tracing);
+        let from_fill = n.vis.launch_fill.or_else(|| {
+            if !clearance.is_finite() || clearance <= 0.0 { return None; }
+            // Composite solid and tinted field surfaces in front-to-back order.
+            let mut surface = Color::TRANSPARENT;
+            for j in std::iter::successors(Some(i), |&j| nodes[j].parent()) {
+                let fill = nodes[j].vis.fill;
+                if fill.a <= 0.0 { continue; }
+                let weight = (1.0 - surface.a) * fill.a;
+                let alpha = surface.a + weight;
+                surface = surface.mix(fill, weight / alpha).alpha(alpha);
+                if alpha >= 1.0 { return Some(surface); }
+            }
+            None
+        });
+        self.launches.wait(if n.text().is_some() { n.id } else { src_id }, target, origin, from_clip, source_rect, from_fill, gate, clearance, tracing);
     }
 
     /// `Tx::launch`, in the commit: each destination that just mounted starts with its first
@@ -428,6 +441,7 @@ impl tracks::MotionState {
         paint: &paint_state::PaintState,
         scene: &mut Scene,
         nodes: &[Node],
+        commit: &commit::CommitState,
         tx: &Tx,
         instant: bool,
         now: f64,
@@ -444,7 +458,7 @@ impl tracks::MotionState {
         let index: HashMap<NodeId, usize> = tree.nodes.iter().enumerate().map(|(k, n)| (n.id, k)).collect();
         let built: HashMap<NodeId, usize> = tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect();
         for mount in mounts {
-            let LaunchEffect::Mount { attempt, source, receiver, target, from, from_clip, source_rect, from_fill, gate } = mount;
+            let LaunchEffect::Mount { attempt, source, receiver, target, from, from_clip, source_rect, from_fill, gate, clearance } = mount;
             let Some(i) = nodes.iter().position(|n| crate::flight::selects(&target, &n.path, n.key.as_deref())) else {
                 self.launches.miss(attempt, "target_not_found", tracing);
                 continue;
@@ -502,10 +516,12 @@ impl tracks::MotionState {
             let start = MRect::new(at(0), at(1), w, h);
             let spring = tx.motion.map_or(crate::tok::motion::REFLOW, MotionSource::spring);
             scene.launch(to, start, LayoutAnim::new(spring).screen());
-            // By default the words lead and the box fades in behind them.
+            let rise = super::launches::Rise::new(from_adj[1] - rel[1] * k, start.x - t[0], commit.flight_target_y(nodes, i) - start.y, clearance, nodes, i);
+            // A rising launch passes over scrolling text. Keep its backing
+            // solid from takeoff so the moving words never mix with it.
             let fill = nodes[i].vis.fill;
             if fill.a > 0.0 {
-                scene.set(to, P_FILL, from_fill.unwrap_or_else(|| fill.alpha(0.0)));
+                scene.set(to, P_FILL, from_fill.unwrap_or_else(|| if rise.is_some() { fill } else { fill.alpha(0.0) }));
                 scene.animate(to, P_FILL, fill, spring);
             }
             self.flying.retain(|f| f.0 != to);
@@ -530,6 +546,7 @@ impl tracks::MotionState {
                     id: to,
                     source,
                     target,
+                    rise,
                     shift,
                     drawn: None,
                     drift: [0.0; 2],
@@ -567,27 +584,32 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let s = self.env.scale;
         if self.motion.launches().flying(n.id) {
+            let target_y = self.commit.flight_target_y(&self.tree.nodes, i);
             let dest_top = n
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))
-                .map_or(n.target[1], |h| {
+                .map_or(target_y, |h| {
                     let c = self.paint.inh_cold_of(h);
                     let (k, a, ato) = c.still;
                     let dy = h.dy - c.cover[1];
-                    ato[1] + (n.target[1] + dy - a[1]) * k
+                    ato[1] + (target_y + dy - a[1]) * k
                 });
             let mut clip = self
                 .motion
                 .launches()
                 .slot_clip(&self.scene, n.id, rect_top_pt, dest_top, s)
                 .unwrap_or(crate::render::NO_CLIP);
-            let parent_clip_top = self.screen_clip_of_parent(n.parent())[1];
-            let parent_paint_top = n
+            let parent_clip = self.screen_clip_of_parent(n.parent());
+            let parent_paint = n
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))
-                .map_or(parent_clip_top, |h| {
-                    self.paint.inh_paint_clip_of(h)[1].max(parent_clip_top)
-                });
+                .map_or(parent_clip, |h| self.paint.inh_paint_clip_of(h));
+            let parent_paint_top = parent_paint[1].max(parent_clip[1]);
+            if let Some(spill) = self.motion.launches().rise_spill(n.id) {
+                let bottom = self.motion.launches().rise_bottom(n.id, n.parent(), &self.tree.nodes, &self.paint, s)
+                    .unwrap_or_else(|| parent_paint[3].min(parent_clip[3]));
+                clip[3] = clip[3].min(bottom + spill * s);
+            }
             if self
                 .motion
                 .launches()

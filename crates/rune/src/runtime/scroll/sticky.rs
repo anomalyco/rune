@@ -22,7 +22,7 @@ pub(in crate::runtime) use keeps::{Hold, Keep, Reveal, keep_y};
 use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
 
 /// The nearest vertical scroll viewport around node `i` of `nodes`.
-fn vertical_viewport(nodes: &[Node], i: usize) -> Option<usize> {
+pub(in crate::runtime) fn vertical_viewport(nodes: &[Node], i: usize) -> Option<usize> {
     std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
         .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
 }

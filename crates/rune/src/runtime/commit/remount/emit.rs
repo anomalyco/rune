@@ -51,7 +51,7 @@ pub(super) fn can_reuse_item(
 
 impl ListPlan {
     pub(super) fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
-        self.pinned_headers.into_iter_owned().chain(self.range.clone())
+        self.pinned_headers.with_window(self.range.clone())
     }
 
     pub(super) fn can_reuse_row(&self, nodes: &[Node], taffy: &LayoutEngine, key: &str, row_i: usize) -> bool {

@@ -479,9 +479,10 @@ impl crate::el::virtual_list::VirtualList {
     }
 }
 
-#[doc(hidden)] pub fn prepare_sticky_row(row: &mut El, depth: u8, pinned_out_of_window: Option<(f32, f32, f32)>) {
-    let sticky = row.cold_mut().sticky.get_or_insert_with(Default::default);
-    sticky.ensure_top_with_depth(depth);
+#[doc(hidden)] pub fn prepare_pinned_row(row: &mut El, depth: Option<u8>, pinned_out_of_window: Option<(f32, f32, f32)>) {
+    if let Some(depth) = depth {
+        row.cold_mut().sticky.get_or_insert_with(Default::default).ensure_top_with_depth(depth);
+    }
     if let Some((top, pad_left, pad_right)) = pinned_out_of_window {
         row.set_pin(Some(pad_left), Some(top), Some(pad_right), None);
         if (pad_left > 0.0 || pad_right > 0.0)

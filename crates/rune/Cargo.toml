@@ -556,6 +556,10 @@ name = "integration"
 required-features = ["devtools", "desktop-shell", "text-selection", "virtual-list"]
 
 [[test]]
+name = "rising_launch"
+required-features = ["devtools"]
+
+[[test]]
 name = "pixel_stability"
 required-features = ["devtools"]
 

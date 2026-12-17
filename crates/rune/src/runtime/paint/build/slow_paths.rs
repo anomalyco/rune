@@ -174,16 +174,18 @@ impl RuntimeCore {
     ) -> Option<pose::FlightDest> {
         let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
         let root_dy = self.root_y_offset();
+        let target_y = self.commit.flight_target_y(&self.tree.nodes, i);
         let dest = self.motion.flight_inh(
             &self.tree.nodes,
             &mut self.paint,
             &self.scene,
             self.commit.commit_gen(),
+            &self.scroll,
             node_id,
             node_parent,
             !flight_in_place,
             presented_y,
-            self.tree.nodes[i].target[1],
+            target_y,
             root_dy,
             s,
             s,

@@ -1,0 +1,1 @@
+- `Tx::launch_rising` lifts text out of its source before crossing to a destination scrolling into view. The launch follows one spring and hands off its position and velocity when layout changes.

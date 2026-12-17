@@ -215,6 +215,7 @@ impl Measurement<'_> {
                 crate::el::virtual_list::SelectBudget::Scroll(&shown)
             };
             v.select_with(offset, pinned, budget, true);
+            if let Some(motion) = self.motion { motion.launches().mount_destinations(&path, v); }
             if held || !can_anchor {
                 v.anchor = None;
                 v.anchor_offset = None;
