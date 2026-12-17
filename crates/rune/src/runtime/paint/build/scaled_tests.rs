@@ -557,11 +557,13 @@ fn frame_draw_ui_at_scale_renders_3x_offscreen_and_1x_window_on_same_encoder() {
 
 #[test]
 fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
+    use crate::render::KIND_RECT;
     use crate::runtime::paint::PaintSlotExt as _;
     use crate::runtime::paint_keep::cycle::dot_cycle::KeptDotKind;
     use crate::{CaretStyle, Cycle, DotCycle, DotCycleDot, TextEdit, col, row, text_input};
     use std::time::Duration;
 
+    const PAD_COUNT: usize = 8;
     const STOPS: &[(f32, f32)] = &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)];
     const ANIM_DOTS: &[DotCycleDot] = &[
         DotCycleDot {
@@ -593,10 +595,11 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
+        // Keep default pixel snapping and 4 pt multiples (5 px at 1.25x) so `layout_shift`
+        // accepts `spin-row` and both spinners for shifted `PaintKeep` reuse.
         let anim = el()
             .key("anim-spin")
             .size(16.0, 16.0)
-            .pixel_snap(false)
             .dot_cycle(DotCycle {
                 view: 16.0,
                 color: Color::WHITE,
@@ -607,7 +610,6 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
         let held = el()
             .key("static-spin")
             .size(16.0, 16.0)
-            .pixel_snap(false)
             .dot_cycle(DotCycle {
                 view: 16.0,
                 color: Color::WHITE,
@@ -617,6 +619,7 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
             });
         let field = text_input(&s.edit, font_px(14.0))
             .key("field")
+            .label("Message")
             .size(180.0, 28.0)
             .caret(Color::WHITE, Color::WHITE)
             .caret_blink(true)
@@ -636,19 +639,19 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
             .child(
                 el().key("fold")
                     .opacity(0.5)
-                    .size(20.0, 10.0)
-                    .child(el().size(20.0, 10.0).fill(Color::WHITE)),
+                    .size(20.0, 12.0)
+                    .child(el().size(20.0, 12.0).fill(Color::WHITE)),
             )
             .child(field)
             .child(el().key("spacer").h(s.spacer_h));
-        for i in 0..8usize {
+        for i in 0..PAD_COUNT {
             stack = stack.child(
                 el().key(format!("pad-{i}"))
                     .size(40.0, 8.0)
                     .fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }),
             );
         }
-        stack.child(row().key("spin-row").h(24.0).gap(6.0).child(anim).child(held))
+        stack.child(row().key("spin-row").h(24.0).gap(8.0).child(anim).child(held))
     }
 
     let make_rt = |copies: bool| {
@@ -667,6 +670,34 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
         }
         rt.frame(0.0);
         rt
+    };
+
+    let dot_instances = |rt: &Runtime<State>| -> Vec<Instance> {
+        rt.instances
+            .iter()
+            .copied()
+            .filter(|q| {
+                q.params[1] == KIND_RECT
+                    && q.rect[2] > 0.0
+                    && q.rect[2] <= 5.0
+                    && q.rect[3] > 0.0
+                    && q.rect[3] <= 5.0
+            })
+            .collect()
+    };
+
+    let kept_dot_y = |rt: &Runtime<State>| -> Vec<f32> {
+        rt.core()
+            .paint
+            .keep
+            .or_init()
+            .dot_cycles
+            .iter()
+            .filter_map(|kd| match &kd.kind {
+                KeptDotKind::Gpu(g) => Some(g.slot.first_rect[1]),
+                KeptDotKind::Ca(_) => None,
+            })
+            .collect()
     };
 
     let snapshot = |rt: &Runtime<State>| {
@@ -704,6 +735,9 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
     assert_eq!(before.2.len(), 1, "expected 1 steppable CyclePaint DotCycleSlot");
     assert_eq!(before.3, 1, "expected dot_cycle_count == 1");
     assert!(before.5, "expected live CaretPulseSlot");
+    let spin_nodes = [before.1[0].0, before.1[1].0];
+    let dots_t0 = dot_instances(&rt);
+    assert_eq!(dots_t0.len(), 4, "expected 2 animated + 2 static dot instances");
 
     let _ = rt.paint_at_scale(1.0).expect("paint_at_scale 1.0x");
     assert_eq!(snapshot(&rt), before, "paint_at_scale must isolate PaintKeep and CyclePaint");
@@ -727,19 +761,69 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
     // `keep_copy_dot_cycles` -> `DotCycleSlot::apply` without panicking on leaked indices.
     rt.update(|s, _| s.header = "updated".into());
     rt.frame(0.25);
-    assert!(
-        rt.core().paint.keep.or_init().last_kept > 0,
-        "unchanged spin-row must be copied by PaintKeep"
+    {
+        let k = rt.core().paint.keep.or_init();
+        assert_eq!(k.dot_cycles.len(), 2);
+        assert_eq!(k.cycles.dot_cycles.len(), 1);
+        assert_eq!(k.cycles.dot_cycle_count, 1);
+        for node in spin_nodes {
+            assert!(
+                k.recs[node].kept_copy(),
+                "unshifted frame must copy DotCycle node {node} via PaintKeep"
+            );
+        }
+    }
+    let dots_t25 = dot_instances(&rt);
+    assert_eq!(dots_t25.len(), 4);
+    assert_ne!(
+        instance_bytes(&dots_t25),
+        instance_bytes(&dots_t0),
+        "copied animated dot instances must resample at clock=0.25"
     );
+    let dot_y_t25 = kept_dot_y(&rt);
+    assert_eq!(dot_y_t25.len(), 2);
 
-    // Shift `spin-row` vertically so `shift_px != [0.0, 0.0]` resamples both kept dot cycles.
+    // Shift `spin-row` vertically by 20 pt (25 px at 1.25x) so `copy_layout_shifted` runs
+    // `keep_copy_dot_cycles` with `shift_px != [0.0, 0.0]` on both kept dot cycles.
     rt.update(|s, _| s.spacer_h = 28.0);
     rt.frame(0.25);
+    {
+        let k = rt.core().paint.keep.or_init();
+        let shifted_kept = k.last_kept.saturating_sub(k.unshifted_kept);
+        assert_eq!(
+            shifted_kept,
+            PAD_COUNT + 3,
+            "shifted frame must copy all {PAD_COUNT} padding nodes plus spin-row and both spinners"
+        );
+        assert_eq!(k.dot_cycles.len(), 2);
+    }
+    let dot_y_t50 = kept_dot_y(&rt);
+    assert_eq!(dot_y_t50.len(), 2);
+    for (prev_y, next_y) in dot_y_t25.iter().zip(&dot_y_t50) {
+        assert_eq!(
+            next_y.to_bits(),
+            (prev_y + 25.0).to_bits(),
+            "shifted KeptDotCycle first_rect[1] must advance by 25 px"
+        );
+    }
+    let dots_t50 = dot_instances(&rt);
+    assert_eq!(dots_t50.len(), 4);
 
+    // Compare dot instances directly against a fresh runtime (avoiding raw glyph atlas UV
+    // offsets that legitimately differ after `rt`'s 1.0x `paint_at_scale` rasterization).
     let mut fresh = make_rt(false);
     fresh.update(|s, _| s.header = "updated".into());
     fresh.frame(0.25);
+    assert_eq!(
+        instance_bytes(&dots_t25),
+        instance_bytes(&dot_instances(&fresh)),
+        "unshifted kept dot instances must match a fresh repaint bit-for-bit"
+    );
     fresh.update(|s, _| s.spacer_h = 28.0);
     fresh.frame(0.25);
-    assert_eq!(instance_bytes(&rt.instances), instance_bytes(&fresh.instances));
+    assert_eq!(
+        instance_bytes(&dots_t50),
+        instance_bytes(&dot_instances(&fresh)),
+        "shifted kept dot instances must match a fresh repaint bit-for-bit"
+    );
 }
