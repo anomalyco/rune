@@ -259,12 +259,13 @@ pub(super) fn try_enter_culled_column(
     let ov = st.overflow();
     let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
 
-    let mut total_h = sum_axis_gaps(gap, count);
+    let mut total_h = 0.0f32;
     for k in 0..count {
         let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
         let (_, ch, _, _, margin, _) = resolve_child_fixed(cs, inner_w, align_items, whole_rows)?;
         total_h += ch + margin.vertical_axis_sum();
     }
+    total_h += sum_axis_gaps(gap, count);
     let content_h = total_h + inset_sum.height;
     let outer_h = inputs.known_dimensions.height.unwrap_or(content_h).maybe_clamp(min_h, max_h).max(inset_sum.height);
     if inputs.run_mode == RunMode::ComputeSize {
@@ -338,7 +339,8 @@ pub(super) fn step_culled_column(
                 resolve_child_fixed(cs, s.inner_w, s.align_items, s.whole_rows).expect("validated");
             (cw, ch, pad, border, margin, aself, cs.overflow(), cs.contain())
         };
-        let row_y = s.y + margin.top;
+        let gap_before = if k == 0 { 0.0 } else { s.gap };
+        let row_y = s.y + gap_before + margin.top;
         let row_end = row_y + ch;
         let intersects = row_end >= s.mat_y0 && row_y <= s.mat_y1;
         let pinned = solver.store.scroll_cull_targets[s.target_idx].pinned_children.binary_search(&k).is_ok();
@@ -349,7 +351,7 @@ pub(super) fn step_culled_column(
             AlignItemsKeyword::Center => free_c * 0.5,
             _ => 0.0,
         };
-        let cx = s.inset.left + margin.left + off_c;
+        let cx = s.inset.left + off_c + margin.left;
 
         if materialize {
             let mut lo = if s.waiting {
@@ -432,14 +434,14 @@ pub(super) fn step_culled_column(
                 bottom: row_y - s.border.top + ch,
             });
         }
-        s.y = row_end + margin.bottom + s.gap;
+        s.y += gap_before + margin.vertical_axis_sum() + ch;
         s.cursor += 1;
     }
     if s.is_scroll {
         s.overflow_rect.right += s.pad.right;
         s.overflow_rect.bottom += s.pad.bottom;
     }
-    let content_h = (s.y - s.gap - s.inset.top).max(0.0) + s.inset.vertical_axis_sum();
+    let content_h = (s.y - s.inset.top).max(0.0) + s.inset.vertical_axis_sum();
     if let Some(t) = solver.store.scroll_cull_targets.get_mut(s.target_idx) {
         let a_start = if s.active_start == u32::MAX { 0 } else { s.active_start };
         t.result = Some(ScrollCullResult {
