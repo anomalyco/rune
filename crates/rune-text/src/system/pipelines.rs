@@ -1,6 +1,6 @@
 //! Thin forwarding methods on [`TextSystem`] for colour glyph lookups, font smoothing modes,
 //! raster/outline pipeline controls, single-glyph placement, and cross-launch mask-cache I/O,
-//! delegating to [`crate::raster::RasterState`] and mirroring `self.smoothing`.
+//! delegating to [`crate::raster::RasterState`] with `self.atlas` and `self.smoothing` kept authoritative on `TextSystem`.
 
 use crate::atlas::place::Placed;
 use crate::*;
@@ -42,7 +42,7 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn direct_write(&mut self) -> bool {
-        self.raster.direct_write()
+        self.raster.direct_write(self.smoothing)
     }
 
     /// How glyphs rasterise and place ([`FontSmoothing`]).
@@ -71,28 +71,28 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn draws_outline_glides(&self) -> bool {
-        self.raster.draws_outline_glides(&self.atlas)
+        self.raster.draws_outline_glides(&self.atlas, self.smoothing)
     }
 
     /// Whether the next `begin_frame_pinned` will switch `smoothing` to match `requested` and `lcd_ok()`.
     #[doc(hidden)]
     #[inline]
     pub fn has_pending_smoothing_change(&mut self) -> bool {
-        self.raster.has_pending_smoothing_change(&self.atlas)
+        self.raster.has_pending_smoothing_change(&self.atlas, self.smoothing)
     }
 
     /// What the atlas quads of a still, unscaled text depend on besides its layout, origin and inks.
     #[doc(hidden)]
     #[inline]
     pub fn emit_key(&self) -> u64 {
-        self.raster.emit_key(&self.atlas, self.shaped_epoch)
+        self.raster.emit_key(&self.atlas, self.smoothing, self.shaped_epoch)
     }
 
     /// Like [`Self::emit_key`], excluding single-page atlas evictions and overflow-page additions.
     #[doc(hidden)]
     #[inline]
     pub fn emit_key_global(&self) -> u64 {
-        self.raster.emit_key_global(&self.atlas, self.shaped_epoch)
+        self.raster.emit_key_global(&self.atlas, self.smoothing, self.shaped_epoch)
     }
 
     /// Like [`Self::emit_key_global`], omitting `color_epoch` for pure alpha-mask caches.
@@ -100,12 +100,12 @@ impl TextSystem {
     #[inline]
     pub fn emit_key_alpha_atlas(&self) -> u64 {
         self.raster
-            .emit_key_alpha_atlas(&self.atlas, self.shaped_epoch)
+            .emit_key_alpha_atlas(&self.atlas, self.smoothing, self.shaped_epoch)
     }
 
     #[inline]
     pub(crate) fn glyph_key_tag(&mut self, direct_write: bool) -> u8 {
-        self.raster.glyph_key_tag(direct_write)
+        self.raster.glyph_key_tag(self.smoothing, direct_write)
     }
 
     /// Sets an optional per-glyph mask effect (outline stroke or drop-shadow mask) for
@@ -153,14 +153,13 @@ impl TextSystem {
     /// platform.
     #[inline]
     pub fn coverage_exponent(&self, fill: [f32; 4]) -> f32 {
-        self.raster.coverage_exponent(fill)
+        self.raster.coverage_exponent(self.smoothing, fill)
     }
 
     /// Rasterise and place glyphs in `mode` from the next placement on.
     #[inline]
     pub fn set_font_smoothing(&mut self, mode: FontSmoothing) {
-        self.raster.set_font_smoothing(&mut self.atlas, mode);
-        self.smoothing = self.raster.smoothing;
+        self.raster.set_font_smoothing(&mut self.atlas, &mut self.smoothing, mode);
     }
 
     /// Effective horizontal LCD subpixel order (without triggering a lazy OS probe).
@@ -179,9 +178,7 @@ impl TextSystem {
     /// Explicitly sets the horizontal LCD subpixel order, overriding host/monitor detection.
     #[inline]
     pub fn set_subpixel_order(&mut self, order: SubpixelOrder) -> bool {
-        let changed = self.raster.set_subpixel_order(&mut self.atlas, order);
-        self.smoothing = self.raster.smoothing;
-        changed
+        self.raster.set_subpixel_order(&mut self.atlas, &mut self.smoothing, order)
     }
 
     /// Updates the host- or monitor-detected horizontal LCD subpixel order without overriding an
@@ -189,11 +186,8 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn set_detected_subpixel_order(&mut self, order: SubpixelOrder) -> bool {
-        let changed = self
-            .raster
-            .set_detected_subpixel_order(&mut self.atlas, order);
-        self.smoothing = self.raster.smoothing;
-        changed
+        self.raster
+            .set_detected_subpixel_order(&mut self.atlas, &mut self.smoothing, order)
     }
 
     /// Controls whether [`FontSmoothing::On`] honours the host macOS `AppleFontSmoothing` user
@@ -201,11 +195,8 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn set_respect_user_font_smoothing(&mut self, respect: bool) -> bool {
-        let changed = self
-            .raster
-            .set_respect_user_font_smoothing(&mut self.atlas, respect);
-        self.smoothing = self.raster.smoothing;
-        changed
+        self.raster
+            .set_respect_user_font_smoothing(&mut self.atlas, &mut self.smoothing, respect)
     }
 
     /// Whether the Apple pipeline is still waiting to resolve `AppleFontSmoothing` on first use.
@@ -255,7 +246,7 @@ impl TextSystem {
         out: &mut Vec<GlyphQuad>,
     ) -> Placed {
         self.raster
-            .push_glyph(&mut self.atlas, face, coords, glyph, at, k, ink, byte, out)
+            .push_glyph(&mut self.atlas, self.smoothing, face, coords, glyph, at, k, ink, byte, out)
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
@@ -269,7 +260,7 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn draws_outlines(&self) -> bool {
-        self.raster.draws_outlines(&self.atlas)
+        self.raster.draws_outlines(&self.atlas, self.smoothing)
     }
 
     /// Keeps `node` in `RasterPath::Moving` for this frame when `PaintKeep` reuses its
@@ -277,12 +268,12 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn keep_outline_moving(&mut self, node: u64) {
-        self.raster.keep_outline_moving(&self.atlas, node);
+        self.raster.keep_outline_moving(&self.atlas, self.smoothing, node);
     }
 
     #[inline]
     pub(crate) fn quarter_pens(&mut self) -> bool {
-        self.raster.quarter_pens()
+        self.raster.quarter_pens(self.smoothing)
     }
 
     /// Steps text `node`'s raster path for this frame and draws the glyphs placed next its way.
@@ -293,7 +284,7 @@ impl TextSystem {
         node: u64,
         moving: bool,
     ) -> rune_core::machine::Effects<outline::PathEffect> {
-        self.raster.begin_text(&self.atlas, node, moving)
+        self.raster.begin_text(&self.atlas, self.smoothing, node, moving)
     }
 
     /// Draws the glyphs placed from here on `emit`'s way, until the next text.
@@ -313,7 +304,7 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn moving_emit(&self) -> outline::Emit {
-        self.raster.moving_emit(&self.atlas)
+        self.raster.moving_emit(&self.atlas, self.smoothing)
     }
 
     /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.

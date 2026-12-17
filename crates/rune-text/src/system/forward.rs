@@ -1,5 +1,5 @@
 //! Thin forwarding methods on [`TextSystem`] delegating to [`crate::fonts::FontState`] and
-//! flushing deferred invalidation, `rune.text.fonts` gauge sync, and mirrored slot-string updates.
+//! flushing deferred invalidation and `rune.text.fonts` gauge sync updates.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -85,7 +85,9 @@ impl TextSystem {
     /// Returns false, dropping nothing, when the slots already hold these families.
     #[inline]
     pub fn set_families(&mut self, sans: &str, mono: &str) -> bool {
-        let changed = self.font_state.set_families(sans, mono);
+        let changed = self
+            .font_state
+            .set_families(&mut self.sans, &mut self.mono, sans, mono);
         if changed {
             self.flush_font_effects();
         }
@@ -96,7 +98,8 @@ impl TextSystem {
     /// `measure::with_text`'s thread-local measurer.
     #[inline]
     pub(crate) fn apply_families(&mut self, sans: &str, mono: &str) {
-        self.font_state.apply_families(sans, mono);
+        self.font_state
+            .apply_families(&mut self.sans, &mut self.mono, sans, mono);
         self.flush_font_effects();
     }
 
@@ -144,7 +147,9 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn follow_chosen(&mut self) -> bool {
-        let changed = self.font_state.follow_chosen();
+        let changed = self
+            .font_state
+            .follow_chosen(&mut self.sans, &mut self.mono);
         self.flush_font_effects();
         changed
     }
@@ -153,7 +158,8 @@ impl TextSystem {
     /// same `named_list` / `family_list` fallback stack shaping uses.
     #[inline]
     pub fn resolved_family(&self, family: Family) -> Option<String> {
-        self.font_state.resolved_family(family)
+        self.font_state
+            .resolved_family((&self.sans, &self.mono), family)
     }
 
     /// Sets (or clears when `css` parses to no features) the default OpenType features for
@@ -263,9 +269,12 @@ impl TextSystem {
         weight: f32,
         italic: bool,
     ) -> Option<Rc<[([u8; 4], u16)]>> {
-        let out = self
-            .font_state
-            .primary_family_features(family, weight, italic);
+        let out = self.font_state.primary_family_features(
+            (&self.sans, &self.mono),
+            family,
+            weight,
+            italic,
+        );
         self.flush_font_effects();
         out
     }
@@ -309,7 +318,7 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn follow_full_faces(&mut self) -> bool {
-        let changed = self.font_state.follow_full_faces();
+        let changed = self.font_state.follow_full_faces((&self.sans, &self.mono));
         if changed {
             self.flush_font_effects();
         }
@@ -390,7 +399,8 @@ impl TextSystem {
 
     #[inline]
     pub(crate) fn ensure_lazy_pua_fonts(&mut self, text: &str) {
-        self.font_state.ensure_lazy_pua_fonts(text);
+        self.font_state
+            .ensure_lazy_pua_fonts((&self.sans, &self.mono), text);
         self.flush_font_effects();
     }
 
@@ -458,6 +468,7 @@ impl TextSystem {
         script_runs: &[(Range<usize>, [u8; 4])],
     ) -> Vec<(Range<usize>, f32)> {
         self.font_state.optical_scale_corrections(
+            (&self.sans, &self.mono),
             layout,
             text,
             layout_scale,
@@ -580,26 +591,31 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn follow_async_fallbacks(&mut self) -> bool {
-        let changed = self.font_state.follow_async_fallbacks();
+        let changed = self
+            .font_state
+            .follow_async_fallbacks((&self.sans, &self.mono));
         self.flush_font_effects();
         changed
     }
 
     #[inline]
     pub(crate) fn load_slot_fallbacks(&mut self) {
-        self.font_state.load_slot_fallbacks();
+        self.font_state
+            .load_slot_fallbacks((&self.sans, &self.mono));
         self.flush_font_effects();
     }
 
     #[inline]
     pub(crate) fn sync_cjk_fallbacks(&mut self) {
-        self.font_state.sync_cjk_fallbacks();
+        self.font_state.sync_cjk_fallbacks((&self.sans, &self.mono));
         self.flush_font_effects();
     }
 
     #[inline]
     pub(crate) fn preferred_emoji_family_names(&mut self) -> Vec<String> {
-        let out = self.font_state.preferred_emoji_family_names();
+        let out = self
+            .font_state
+            .preferred_emoji_family_names((&self.sans, &self.mono));
         self.flush_font_effects();
         out
     }
@@ -611,12 +627,13 @@ impl TextSystem {
         mono_span: bool,
     ) -> Vec<String> {
         self.font_state
-            .selected_color_family_names(family, mono_span)
+            .selected_color_family_names((&self.sans, &self.mono), family, mono_span)
     }
 
     #[inline]
     pub(crate) fn keyboard_family_names(&mut self) -> Vec<String> {
-        self.font_state.keyboard_family_names()
+        self.font_state
+            .keyboard_family_names((&self.sans, &self.mono))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -632,6 +649,7 @@ impl TextSystem {
         language: Option<Language>,
     ) {
         self.font_state.load_fallbacks(
+            (&self.sans, &self.mono),
             text,
             style,
             spans,
@@ -650,7 +668,8 @@ impl TextSystem {
         style: TextStyle,
         overrides: &[(Range<usize>, Option<Language>)],
     ) {
-        self.font_state.load_cjk_overrides(text, style, overrides);
+        self.font_state
+            .load_cjk_overrides((&self.sans, &self.mono), text, style, overrides);
         self.flush_font_effects();
     }
 
@@ -678,7 +697,7 @@ impl TextSystem {
     #[cfg(test)]
     #[inline]
     pub(crate) fn load_symbol_fonts(&mut self) {
-        self.font_state.load_symbol_fonts();
+        self.font_state.load_symbol_fonts((&self.sans, &self.mono));
         self.flush_font_effects();
     }
 
@@ -723,19 +742,22 @@ impl TextSystem {
     #[cfg(test)]
     #[inline]
     pub(crate) fn active_family_ids(&mut self, family: Family, mono_span: bool) -> Rc<[FamilyId]> {
-        self.font_state.active_family_ids(family, mono_span)
+        self.font_state
+            .active_family_ids((&self.sans, &self.mono), family, mono_span)
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn load_installed_maybe_async(&mut self, list: &str, emoji_mode: bool) {
-        self.font_state.load_installed_maybe_async(list, emoji_mode);
+        self.font_state
+            .load_installed_maybe_async((&self.sans, &self.mono), list, emoji_mode);
         self.flush_font_effects();
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn keyboard_coverage_ids(&mut self, prefer_apple_ui: bool) -> Vec<FamilyId> {
-        self.font_state.keyboard_coverage_ids(prefer_apple_ui)
+        self.font_state
+            .keyboard_coverage_ids((&self.sans, &self.mono), prefer_apple_ui)
     }
 }

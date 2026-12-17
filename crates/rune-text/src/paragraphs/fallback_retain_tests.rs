@@ -573,7 +573,8 @@ fn non_fallback_font_mutations_retain_full_invalidation() {
     check_full_invalidation("add_font", false, |ts| {
         let reg = TestFaceRegistry::new();
         reg.add_font(INTER_SEMI);
-        assert!(reg.follow(ts));
+        assert!(reg.follow(&mut ts.font_state, (&ts.sans, &ts.mono)));
+        ts.flush_font_effects();
     });
 }
 

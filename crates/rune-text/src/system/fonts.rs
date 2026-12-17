@@ -245,8 +245,6 @@ impl TextSystem {
         text.font_state.system_fonts = system_fonts;
         text.font_state.fonts = collection;
         text.font_state.families = (families.0.to_owned(), families.1.to_owned());
-        text.font_state.sans = sans.clone();
-        text.font_state.mono = mono.clone();
         text.font_state.slot_system_mono =
             [names_system_mono(families.0), names_system_mono(families.1)];
         text.font_state.font_files = font_files;
@@ -322,7 +320,7 @@ impl TextSystem {
 
     /// The `trak` table of the font text in `family` at `weight` shapes with first.
     pub(crate) fn primary_trak(&mut self, family: Family, weight: f32, italic: bool) -> Option<Rc<Trak>> {
-        let out = self.font_state.primary_trak(family, weight, italic);
+        let out = self.font_state.primary_trak((&self.sans, &self.mono), family, weight, italic);
         self.flush_font_effects();
         out
     }
@@ -335,7 +333,7 @@ impl TextSystem {
         weight: f32,
         italic: bool,
     ) -> Rc<[crate::engine::Variation]> {
-        let out = self.font_state.primary_axes(family, weight, italic);
+        let out = self.font_state.primary_axes((&self.sans, &self.mono), family, weight, italic);
         self.flush_font_effects();
         out
     }
@@ -347,7 +345,7 @@ impl TextSystem {
         weight: f32,
         italic: bool,
     ) -> Option<(f32, f32)> {
-        let out = self.font_state.primary_extents(family, weight, italic);
+        let out = self.font_state.primary_extents((&self.sans, &self.mono), family, weight, italic);
         self.flush_font_effects();
         out
     }
@@ -359,7 +357,7 @@ impl TextSystem {
         weight: f32,
         italic: bool,
     ) -> Option<MatchedFace> {
-        let out = self.font_state.primary_font(family, weight, italic);
+        let out = self.font_state.primary_font((&self.sans, &self.mono), family, weight, italic);
         self.flush_font_effects();
         out
     }
@@ -368,7 +366,7 @@ impl TextSystem {
     /// name, so a slot or `Family::Named` can be any font on the system.
     #[doc(hidden)]
     pub fn load_installed(&mut self, list: &str) {
-        self.font_state.load_installed(list);
+        self.font_state.load_installed((&self.sans, &self.mono), list);
         self.flush_font_effects();
     }
 
@@ -417,6 +415,7 @@ impl TextSystem {
             .saturating_add(self.raster.animated_icons.estimated_bytes())
             .saturating_add(self.raster.dynamic_icons.bytes())
             .saturating_add(self.raster.apple.heap_bytes())
+            .saturating_add(self.font_state.active_ids.heap_bytes())
             .saturating_add(self.font_state.private_font_metadata_bytes(color_faces_bytes));
         if self.font_state.shared_fonts.is_none() {
             bytes = bytes.saturating_add(fonts::collection_heap_bytes(&self.font_state.fonts));

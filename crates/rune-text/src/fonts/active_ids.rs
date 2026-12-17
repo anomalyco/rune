@@ -36,7 +36,6 @@ fn id_slice_bytes(slice: Option<&[FamilyId]>) -> usize {
 ///
 /// Owned directly by [`FontState`] so `fonts::system_fonts::coverage` stays decoupled from
 /// `layout::shape_styles`'s shaping-only `PlainAsciiPlanCache` and `ShapeScratch`.
-#[derive(Default)]
 pub(crate) struct ActiveFamilyIdCache {
     valid: bool,
     sans_key: String,
@@ -57,6 +56,34 @@ pub(crate) struct ActiveFamilyIdCache {
     mono_ids: Option<Rc<[FamilyId]>>,
     system_mono_ids: Option<Rc<[FamilyId]>>,
     named_ids: FxHashMap<Box<str>, Rc<[FamilyId]>>,
+    lease: procwatch::Lease,
+}
+
+impl Default for ActiveFamilyIdCache {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            sans_key: String::new(),
+            mono_key: String::new(),
+            system_mono_key: Vec::new(),
+            symbol_key: Vec::new(),
+            math_key: Vec::new(),
+            mono_scripts_key: Vec::new(),
+            alias_len: 0,
+            invalidation_epoch: 0,
+            shared_epoch: 0,
+            font_files_len: 0,
+            collection_families: 0,
+            full_faces_count: 0,
+            emoji_key: None,
+            lazy_pua_key: (0, 0),
+            sans_ids: None,
+            mono_ids: None,
+            system_mono_ids: None,
+            named_ids: FxHashMap::default(),
+            lease: procwatch::Lease::empty(&super::FONTS_GAUGE),
+        }
+    }
 }
 
 impl ActiveFamilyIdCache {
@@ -119,6 +146,14 @@ impl ActiveFamilyIdCache {
         self.mono_ids = None;
         self.system_mono_ids = None;
         self.named_ids = FxHashMap::default();
+        self.sync_gauge();
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.lease.set(self.heap_bytes());
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -182,6 +217,7 @@ impl ActiveFamilyIdCache {
         self.mono_ids = None;
         self.system_mono_ids = None;
         self.named_ids.clear();
+        self.sync_gauge();
     }
 
     #[inline]
@@ -191,6 +227,7 @@ impl ActiveFamilyIdCache {
     #[inline]
     pub(crate) fn set_sans_ids(&mut self, ids: Rc<[FamilyId]>) {
         self.sans_ids = Some(ids);
+        self.sync_gauge();
     }
     #[inline]
     pub(crate) fn mono_ids(&self) -> Option<Rc<[FamilyId]>> {
@@ -199,6 +236,7 @@ impl ActiveFamilyIdCache {
     #[inline]
     pub(crate) fn set_mono_ids(&mut self, ids: Rc<[FamilyId]>) {
         self.mono_ids = Some(ids);
+        self.sync_gauge();
     }
     #[inline]
     pub(crate) fn system_mono_ids(&self) -> Option<Rc<[FamilyId]>> {
@@ -207,6 +245,7 @@ impl ActiveFamilyIdCache {
     #[inline]
     pub(crate) fn set_system_mono_ids(&mut self, ids: Rc<[FamilyId]>) {
         self.system_mono_ids = Some(ids);
+        self.sync_gauge();
     }
     #[inline]
     pub(crate) fn named_ids(&self, list: &str) -> Option<Rc<[FamilyId]>> {
@@ -218,10 +257,16 @@ impl ActiveFamilyIdCache {
             self.named_ids.clear();
         }
         self.named_ids.insert(Box::from(list), ids);
+        self.sync_gauge();
     }
     #[cfg(test)]
     #[inline]
     pub(crate) fn named_ids_len(&self) -> usize {
         self.named_ids.len()
+    }
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.lease.bytes()
     }
 }

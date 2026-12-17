@@ -21,9 +21,8 @@ use crate::{ApplePipeline, ColorSpan, FontSmoothing, GlyphEffect, Span, Subpixel
 
 /// Owned rasterization, smoothing, colour-glyph, icon, and mask-cache state.
 ///
-/// Mirrors `smoothing` onto [`crate::TextSystem::smoothing`] on mutation; [`Atlas`] stays directly
-/// on [`crate::TextSystem::atlas`] and is passed by split borrow so external callers keep zero
-/// churn.
+/// Both [`Atlas`] and the effective `smoothing` mode stay directly on [`crate::TextSystem`] as the
+/// single source of truth and are passed by split borrow so external callers keep zero churn.
 #[doc(hidden)]
 pub struct RasterState {
     pub(crate) color_glyphs: GlyphMap<ColorGlyph>,
@@ -50,8 +49,6 @@ pub struct RasterState {
     pub(crate) dynamic_icons: DynamicIconCache,
     /// Byte ranges `(start, end, ink)` of coloured spans set by `set_glyph_inks`.
     pub(crate) ink_spans: Vec<(u32, u32, u32)>,
-    /// The mode glyphs draw in (mirrored to `TextSystem::smoothing`).
-    pub(crate) smoothing: FontSmoothing,
     /// The mode the app asked for (`set_font_smoothing`).
     pub(crate) requested: FontSmoothing,
     /// Whether `FontSmoothing::On` honours the host macOS `AppleFontSmoothing` user setting
@@ -104,7 +101,6 @@ impl RasterState {
             animated_icons: AnimatedIcons::default(),
             dynamic_icons: DynamicIconCache::default(),
             ink_spans: Vec::new(),
-            smoothing: FontSmoothing::default(),
             requested: FontSmoothing::default(),
             respect_user_smoothing: true,
             subpixel: SubpixelState::Auto,
@@ -244,9 +240,9 @@ impl RasterState {
         }
     }
 
-    pub(crate) fn direct_write(&mut self) -> bool {
+    pub(crate) fn direct_write(&mut self, smoothing: FontSmoothing) -> bool {
         matches!(
-            self.smoothing,
+            smoothing,
             FontSmoothing::DirectWrite | FontSmoothing::ClearType
         ) && self.windows.available()
     }
@@ -271,23 +267,32 @@ impl RasterState {
     }
 
     #[inline]
-    pub(crate) fn draws_outline_glides(&self, atlas: &Atlas) -> bool {
-        self.outline_gliding && self.draws_outlines(atlas)
+    pub(crate) fn draws_outline_glides(&self, atlas: &Atlas, smoothing: FontSmoothing) -> bool {
+        self.outline_gliding && self.draws_outlines(atlas, smoothing)
     }
 
     #[inline]
-    pub(crate) fn has_pending_smoothing_change(&mut self, atlas: &Atlas) -> bool {
-        self.requested.lcd() && self.requested.drawn(self.lcd_ok(atlas)) != self.smoothing
+    pub(crate) fn has_pending_smoothing_change(
+        &mut self,
+        atlas: &Atlas,
+        smoothing: FontSmoothing,
+    ) -> bool {
+        self.requested.lcd() && self.requested.drawn(self.lcd_ok(atlas)) != smoothing
     }
 
-    pub(crate) fn emit_key(&self, atlas: &Atlas, shaped_epoch: u64) -> u64 {
+    pub(crate) fn emit_key(
+        &self,
+        atlas: &Atlas,
+        smoothing: FontSmoothing,
+        shaped_epoch: u64,
+    ) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rune_motion::Fx::default();
         (
             atlas.clock,
             self.color_epoch,
             shaped_epoch,
-            self.smoothing,
+            smoothing,
             self.apple.pipeline(),
             atlas.lcd,
             self.subpixel_order(),
@@ -300,16 +305,16 @@ impl RasterState {
     }
 
     #[inline]
-    pub(crate) fn glyph_key_tag(&mut self, direct_write: bool) -> u8 {
-        let bgr = if self.smoothing.lcd() && self.subpixel_order().is_bgr() {
+    pub(crate) fn glyph_key_tag(&mut self, smoothing: FontSmoothing, direct_write: bool) -> u8 {
+        let bgr = if smoothing.lcd() && self.subpixel_order().is_bgr() {
             SUBPIXEL_BGR_KEY
         } else {
             0
         };
         if direct_write {
-            DIRECT_WRITE_KEY | (self.smoothing == FontSmoothing::ClearType) as u8 | bgr
+            DIRECT_WRITE_KEY | (smoothing == FontSmoothing::ClearType) as u8 | bgr
         } else {
-            self.smoothing
+            smoothing
                 .outline_key()
                 .map_or_else(|| self.apple.key(), |k| k | bgr)
         }
@@ -319,29 +324,29 @@ impl RasterState {
         self.glyph_effect = effect;
     }
 
-    pub(crate) fn coverage_exponent(&self, fill: [f32; 4]) -> f32 {
+    pub(crate) fn coverage_exponent(&self, smoothing: FontSmoothing, fill: [f32; 4]) -> f32 {
         let apple = coretext_match::apple_coverage();
-        coretext_match::coverage_exponent(
-            self.smoothing,
-            fill,
-            apple,
-            coretext_match::windows_gamma(),
-        )
+        coretext_match::coverage_exponent(smoothing, fill, apple, coretext_match::windows_gamma())
     }
 
-    pub(crate) fn set_font_smoothing(&mut self, atlas: &mut Atlas, mode: FontSmoothing) {
+    pub(crate) fn set_font_smoothing(
+        &mut self,
+        atlas: &mut Atlas,
+        smoothing: &mut FontSmoothing,
+        mode: FontSmoothing,
+    ) {
         self.requested = mode;
-        self.smoothing = if mode.lcd() {
+        *smoothing = if mode.lcd() {
             mode.drawn(self.lcd_ok(atlas))
         } else {
             mode
         };
         self.apple
             .set_state(macos::smoothing::PipelineState::from_mode(
-                self.smoothing,
+                *smoothing,
                 self.respect_user_smoothing,
             ));
-        atlas.lcd = self.smoothing.lcd();
+        atlas.lcd = smoothing.lcd();
         atlas.lcd_wanted = mode.lcd();
     }
 
@@ -356,54 +361,61 @@ impl RasterState {
             && matches!(self.subpixel, SubpixelState::Auto)
     }
 
-    pub(crate) fn set_subpixel_order(&mut self, atlas: &mut Atlas, order: SubpixelOrder) -> bool {
+    pub(crate) fn set_subpixel_order(
+        &mut self,
+        atlas: &mut Atlas,
+        smoothing: &mut FontSmoothing,
+        order: SubpixelOrder,
+    ) -> bool {
         let prev_order = self.subpixel_order();
-        let prev_smoothing = self.smoothing;
+        let prev_smoothing = *smoothing;
         self.subpixel = SubpixelState::Explicit(order);
-        self.sync_lcd_smoothing(atlas);
-        self.subpixel_order() != prev_order || self.smoothing != prev_smoothing
+        self.sync_lcd_smoothing(atlas, smoothing);
+        self.subpixel_order() != prev_order || *smoothing != prev_smoothing
     }
 
     pub(crate) fn set_detected_subpixel_order(
         &mut self,
         atlas: &mut Atlas,
+        smoothing: &mut FontSmoothing,
         order: SubpixelOrder,
     ) -> bool {
         if matches!(self.subpixel, SubpixelState::Explicit(_)) {
             return false;
         }
         let prev_order = self.subpixel_order();
-        let prev_smoothing = self.smoothing;
+        let prev_smoothing = *smoothing;
         self.subpixel = SubpixelState::Detected(order);
-        self.sync_lcd_smoothing(atlas);
-        self.subpixel_order() != prev_order || self.smoothing != prev_smoothing
+        self.sync_lcd_smoothing(atlas, smoothing);
+        self.subpixel_order() != prev_order || *smoothing != prev_smoothing
     }
 
-    fn sync_lcd_smoothing(&mut self, atlas: &mut Atlas) {
+    fn sync_lcd_smoothing(&mut self, atlas: &mut Atlas, smoothing: &mut FontSmoothing) {
         if self.requested.lcd() {
             let ok = support::lcd_ok(atlas.outlines.support())
                 && self.subpixel_order().allows_lcd()
                 && (self.requested != FontSmoothing::ClearType || self.windows.available());
-            self.smoothing = self.requested.drawn(ok);
-            atlas.lcd = self.smoothing.lcd();
+            *smoothing = self.requested.drawn(ok);
+            atlas.lcd = smoothing.lcd();
         }
     }
 
     pub(crate) fn set_respect_user_font_smoothing(
         &mut self,
         atlas: &mut Atlas,
+        smoothing: &mut FontSmoothing,
         respect: bool,
     ) -> bool {
         if self.respect_user_smoothing == respect {
             return false;
         }
         let prev_order = self.subpixel_order();
-        let prev_smoothing = self.smoothing;
+        let prev_smoothing = *smoothing;
         self.respect_user_smoothing = respect;
-        self.sync_lcd_smoothing(atlas);
-        let lcd_changed = self.subpixel_order() != prev_order || self.smoothing != prev_smoothing;
+        self.sync_lcd_smoothing(atlas, smoothing);
+        let lcd_changed = self.subpixel_order() != prev_order || *smoothing != prev_smoothing;
         let prev = self.apple.state();
-        let next = macos::smoothing::PipelineState::from_mode(self.smoothing, respect);
+        let next = macos::smoothing::PipelineState::from_mode(*smoothing, respect);
         self.apple.set_state(next);
         let apple_changed = match (prev, next) {
             (

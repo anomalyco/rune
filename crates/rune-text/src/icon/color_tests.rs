@@ -1,6 +1,7 @@
 use rune_core::color::Color;
 
 use super::*;
+use crate::TextSystem;
 
 #[cfg(feature = "svg")]
 /// Its left half `currentColor`, its right half its own red.

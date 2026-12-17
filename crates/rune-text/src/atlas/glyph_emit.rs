@@ -10,11 +10,9 @@ pub use lines::band_glyphs_exceed;
 pub use lines::certified_run_x_limits;
 pub(super) use lines::first_line_in_band;
 pub use super::place::GLIDE_PHASES;
-pub(crate) use super::place::{
-    DIRECT_WRITE_KEY, Face, SUBPIXEL_BGR_KEY, WINDFOIL_KEY, set_ink_spans,
-};
+pub(crate) use super::place::{DIRECT_WRITE_KEY, Face, WINDFOIL_KEY};
 #[cfg(test)]
-pub(crate) use super::place::{atlas_quad, place};
+pub(crate) use super::place::{atlas_quad, place, set_ink_spans};
 
 impl TextSystem {
     /// Glyph quads for single-line `text` with its layout box's top-left at `origin` (device px).

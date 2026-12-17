@@ -65,29 +65,24 @@ impl FontInvalidation {
 pub(crate) struct FontEffects {
     pub(crate) invalidation: FontInvalidation,
     pub(crate) sync_gauge: bool,
-    pub(crate) sync_slots: bool,
 }
 
 impl FontEffects {
     #[inline]
     pub(crate) fn is_empty(self) -> bool {
-        self.invalidation == FontInvalidation::None && !self.sync_gauge && !self.sync_slots
+        self.invalidation == FontInvalidation::None && !self.sync_gauge
     }
 }
 
 /// Owned font collection, slot configuration, fallback discovery, and font-side metadata state.
 ///
-/// Mirrors `sans` and `mono` onto [`crate::TextSystem`]'s public fields on mutation via
-/// [`FontEffects::sync_slots`].
+/// The public `sans` and `mono` slot strings stay directly on [`crate::TextSystem`] as the single
+/// source of truth and are passed by reference into the methods that read or update them.
 #[doc(hidden)]
 pub struct FontState {
     pub(crate) fonts: Collection,
     /// The slots' families as named; `sans` and `mono` are the lists text asks for.
     pub(crate) families: (String, String),
-    /// Resolved sans slot list (mirrored to `TextSystem::sans`).
-    pub(crate) sans: String,
-    /// Resolved mono slot list (mirrored to `TextSystem::mono`).
-    pub(crate) mono: String,
     /// The `choose_families` change these slots follow.
     pub(crate) chosen: u64,
     /// The language text shapes in, and the `set_language` change it follows.
@@ -194,8 +189,6 @@ impl FontState {
         Self {
             fonts: Collection::new(),
             families: (String::new(), String::new()),
-            sans: String::new(),
-            mono: String::new(),
             chosen: 0,
             language: None,
             language_epoch: 0,
@@ -262,11 +255,6 @@ impl FontState {
     }
 
     #[inline]
-    pub(crate) fn mark_slots_dirty(&mut self) {
-        self.pending_effects.sync_slots = true;
-    }
-
-    #[inline]
     pub(crate) fn clear_primary_caches(&mut self) {
         self.primary_traks.clear();
         self.primary_axes.clear();
@@ -321,13 +309,13 @@ impl FontState {
     }
 
     /// Loads the installed families CSS family list `list` names that aren't registered, by name.
-    pub(crate) fn load_installed(&mut self, list: &str) {
-        self.load_installed_maybe_async(list, false);
+    pub(crate) fn load_installed(&mut self, slot: (&str, &str), list: &str) {
+        self.load_installed_maybe_async(slot, list, false);
     }
 
     /// Loads any installed system font families named by `list` for preferred emoji resolution.
-    pub(crate) fn load_installed_emoji(&mut self, list: &str) {
-        self.load_installed_maybe_async(list, true);
+    pub(crate) fn load_installed_emoji(&mut self, slot: (&str, &str), list: &str) {
+        self.load_installed_maybe_async(slot, list, true);
     }
 
     /// The installed `Family::SystemMono` families, loading them the first time.
@@ -335,7 +323,7 @@ impl FontState {
         self.load_system_mono_maybe_async()
     }
 
-    pub(crate) fn sync_active_ids(&mut self) {
+    pub(crate) fn sync_active_ids(&mut self, slot: (&str, &str)) {
         let collection_families = self.fonts.family_count();
         let full_faces_count = if self.isolated {
             self.faces_taken
@@ -360,8 +348,8 @@ impl FontState {
             .as_deref()
             .map_or(0, |s| s.mutation_epoch());
         self.active_ids.sync(
-            self.sans.as_str(),
-            self.mono.as_str(),
+            slot.0,
+            slot.1,
             system,
             &self.symbol_families,
             math,
@@ -426,6 +414,7 @@ impl FontState {
     /// The `trak` table of the font text in `family` at `weight` shapes with first.
     pub(crate) fn primary_trak(
         &mut self,
+        slot: (&str, &str),
         family: Family,
         weight: f32,
         italic: bool,
@@ -435,7 +424,7 @@ impl FontState {
         if let Some(trak) = self.primary_traks.get(&key) {
             return trak.clone();
         }
-        let font = self.primary_font(family, weight, italic);
+        let font = self.primary_font(slot, family, weight, italic);
         let trak = font.and_then(|f| font_trak(&mut self.traks, f.face.blob(), f.face.index()));
         let at_cap = self.primary_traks.len() >= 256;
         match self.primary_traks.entry(key) {
@@ -458,6 +447,7 @@ impl FontState {
     /// shapes with first.
     pub(crate) fn primary_axes(
         &mut self,
+        slot: (&str, &str),
         family: Family,
         weight: f32,
         italic: bool,
@@ -467,7 +457,7 @@ impl FontState {
         if let Some(axes) = self.primary_axes.get(&key) {
             return axes.clone();
         }
-        let font = self.primary_font(family, weight, italic);
+        let font = self.primary_font(slot, family, weight, italic);
         let axes: Rc<[Variation]> = font
             .and_then(|f| {
                 rune_font::FontRef::from_index(f.face.blob().as_ref(), f.face.index())
@@ -496,11 +486,12 @@ impl FontState {
     /// The ascent and descent per em of the font text in `family` at `weight` shapes with first.
     pub(crate) fn primary_extents(
         &mut self,
+        slot: (&str, &str),
         family: Family,
         weight: f32,
         italic: bool,
     ) -> Option<(f32, f32)> {
-        let font = self.primary_font(family, weight, italic)?;
+        let font = self.primary_font(slot, family, weight, italic)?;
         let face =
             rune_font::FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
         let m = face.scaled_metrics(None, &[]);
@@ -511,6 +502,7 @@ impl FontState {
     /// The font text in `family` at `weight` shapes with first.
     pub(crate) fn primary_font(
         &mut self,
+        slot: (&str, &str),
         family: Family,
         weight: f32,
         italic: bool,
@@ -520,11 +512,11 @@ impl FontState {
             self.system_mono();
         }
         if let Family::Named(list) = family {
-            self.load_installed(list);
+            self.load_installed(slot, list);
         }
         let system = self.system_mono.as_deref().unwrap_or_default();
         let named = |list: &str| -> Vec<String> {
-            family_list(list, system, &self.sans)
+            family_list(list, system, slot.0)
                 .into_iter()
                 .filter_map(|f| match f {
                     FontFamilyName::Named(name) => Some(name.into_owned()),
@@ -533,17 +525,17 @@ impl FontState {
                 .collect()
         };
         let names = match family {
-            Family::Sans => named(&self.sans),
-            Family::Mono => named(&self.mono),
+            Family::Sans => named(slot.0),
+            Family::Mono => named(slot.1),
             Family::Named(list) => named_list(list, system)
                 .into_iter()
                 .filter_map(|f| match f {
                     FontFamilyName::Named(name) => Some(name.into_owned()),
                     _ => None,
                 })
-                .chain(named(&self.sans))
+                .chain(named(slot.0))
                 .collect(),
-            Family::SystemMono => system.iter().cloned().chain(named(&self.mono)).collect(),
+            Family::SystemMono => system.iter().cloned().chain(named(slot.1)).collect(),
         };
         let ids: Vec<FamilyId> = names
             .iter()
@@ -570,22 +562,30 @@ impl FontState {
         first
     }
 
-    pub(crate) fn add_static_font_bytes(&mut self, bytes: &'static [u8]) -> Vec<String> {
+    pub(crate) fn add_static_font_bytes(
+        &mut self,
+        slot: (&str, &str),
+        bytes: &'static [u8],
+    ) -> Vec<String> {
         let Some(blob) = super::woff2::normalize_static_font(bytes) else {
             return Vec::new();
         };
-        self.register_local_blob(blob)
+        self.register_local_blob(slot, blob)
     }
 
-    pub(crate) fn add_font_bytes_inner(&mut self, bytes: Arc<[u8]>) -> Vec<String> {
+    pub(crate) fn add_font_bytes_inner(
+        &mut self,
+        slot: (&str, &str),
+        bytes: Arc<[u8]>,
+    ) -> Vec<String> {
         let Some(arc) = super::woff2::decode_if_woff2(bytes, super::full_faces::MAX_FONT_BYTES)
         else {
             return Vec::new();
         };
-        self.register_local_blob(Blob::from_arc_slice(arc))
+        self.register_local_blob(slot, Blob::from_arc_slice(arc))
     }
 
-    fn register_local_blob(&mut self, blob: Blob) -> Vec<String> {
+    fn register_local_blob(&mut self, slot: (&str, &str), blob: Blob) -> Vec<String> {
         let ids =
             face_weights::register_blob_normalized(&mut self.fonts, &mut self.family_aliases, blob);
         let mut names = Vec::with_capacity(ids.len());
@@ -605,7 +605,7 @@ impl FontState {
                 shared.bump_mutation_epoch();
             }
             self.fallbacks.clear_color_family_cache();
-            self.sync_cjk_fallbacks();
+            self.sync_cjk_fallbacks(slot);
             self.drop_shaped();
             self.sync_fonts_gauge();
         }
@@ -635,7 +635,6 @@ impl FontState {
             .saturating_add(self.family_aliases.private_heap_bytes())
             .saturating_add(self.font_files.private_heap_bytes())
             .saturating_add(installed_bytes)
-            .saturating_add(self.active_ids.heap_bytes())
     }
 
     pub(crate) fn shared_font_collection_bytes(&mut self) -> u64 {
@@ -663,6 +662,8 @@ impl FontState {
 
     #[cfg(test)]
     pub(crate) fn fonts_gauge_bytes(&self) -> usize {
-        self.fonts_gauge.bytes()
+        self.fonts_gauge
+            .bytes()
+            .saturating_add(self.active_ids.gauge_bytes())
     }
 }

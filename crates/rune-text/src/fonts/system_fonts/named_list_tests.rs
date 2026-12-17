@@ -197,7 +197,7 @@ fn named_list_ui_monospace_updates_coverage_and_color_selection() {
     assert_eq!(quoted.first().copied(), Some(inter_id));
     assert!(!quoted.contains(&mono_id));
 
-    let span_ids = ts.font_state.span_family_ids(&SpanFamily::Named("MissingFont, ui-monospace".to_owned()));
+    let span_ids = ts.font_state.span_family_ids((&ts.sans, &ts.mono), &SpanFamily::Named("MissingFont, ui-monospace".to_owned()));
     assert_eq!(span_ids[..3], [mono_id, color_id, inter_id]);
 
     assert_eq!(

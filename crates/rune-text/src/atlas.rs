@@ -649,14 +649,14 @@ impl Atlas {
 }
 
 impl crate::raster::RasterState {
-    pub(crate) fn emit_key_global(&self, atlas: &Atlas, shaped_epoch: u64) -> u64 {
+    pub(crate) fn emit_key_global(&self, atlas: &Atlas, smoothing: FontSmoothing, shaped_epoch: u64) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rune_motion::Fx::default();
         (
             atlas.global_clock(),
             self.color_epoch,
             shaped_epoch,
-            self.smoothing,
+            smoothing,
             self.apple.pipeline(),
             atlas.lcd,
             self.subpixel_order(),
@@ -668,13 +668,13 @@ impl crate::raster::RasterState {
         h.finish()
     }
 
-    pub(crate) fn emit_key_alpha_atlas(&self, atlas: &Atlas, shaped_epoch: u64) -> u64 {
+    pub(crate) fn emit_key_alpha_atlas(&self, atlas: &Atlas, smoothing: FontSmoothing, shaped_epoch: u64) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rune_motion::Fx::default();
         (
             atlas.global_clock(),
             shaped_epoch,
-            self.smoothing,
+            smoothing,
             self.apple.pipeline(),
             atlas.lcd,
             self.subpixel_order(),

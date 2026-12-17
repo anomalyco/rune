@@ -179,9 +179,7 @@ pub struct TextSystem {
     pub(crate) fallback_chain: (u64, u64),
     /// ABA-safe 64-byte inline L0 front-cache for repeated short plain `layout_rich` hits.
     last_plain_hit: Option<Box<layout::cache::PlainHitL0>>,
-    /// Mirrored from `font_state.sans` on mutation for zero cross-workspace churn.
     pub sans: String,
-    /// Mirrored from `font_state.mono` on mutation for zero cross-workspace churn.
     pub mono: String,
     /// Cached resolved base family stacks and reusable per-shape scratch buffers (`layout::shape_styles`).
     family_stacks: layout::shape_styles::FamilyStackCache,
@@ -196,7 +194,7 @@ pub struct TextSystem {
     cluster_scratch: Vec<u32>,
     coords_scratch: Vec<i16>,
     /// The mode glyphs draw in: `requested`'s, or its grayscale twin while subpixel
-    /// text can't draw (`FontSmoothing::drawn`). Mirrored from `raster.smoothing` on mutation.
+    /// text can't draw (`FontSmoothing::drawn`).
     #[doc(hidden)]
     pub smoothing: FontSmoothing,
     /// Wrapping frame counter used by inline `BrokenParagraph` zoom-in-motion bypass.

@@ -263,32 +263,31 @@ impl FontState {
     /// too. Glyphs stay in the atlas under their own font's key until they age out. A family
     /// that isn't registered or installed falls back as it would at launch. Returns false,
     /// dropping nothing, when the slots already hold these families.
-    pub(crate) fn set_families(&mut self, sans: &str, mono: &str) -> bool {
+    pub(crate) fn set_families(&mut self, slot_sans: &mut String, slot_mono: &mut String, sans: &str, mono: &str) -> bool {
         if self.families.0 == sans && self.families.1 == mono {
             return false;
         }
         if !self.isolated {
             measure_scope::note_families(sans, mono);
         }
-        self.apply_families(sans, mono);
+        self.apply_families(slot_sans, slot_mono, sans, mono);
         true
     }
 
     /// Updates this text system's slots without touching measurement state, for
     /// `measure::with_text`'s thread-local measurer.
-    pub(crate) fn apply_families(&mut self, sans: &str, mono: &str) {
+    pub(crate) fn apply_families(&mut self, slot_sans: &mut String, slot_mono: &mut String, sans: &str, mono: &str) {
         if self.families.0 == sans && self.families.1 == mono {
             return;
         }
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        self.load_installed(sans);
-        self.load_installed(mono);
+        self.load_installed((slot_sans.as_str(), slot_mono.as_str()), sans);
+        self.load_installed((slot_sans.as_str(), slot_mono.as_str()), mono);
         self.families = (sans.to_owned(), mono.to_owned());
-        (self.sans, self.mono) = slots(sans, mono);
-        self.mark_slots_dirty();
+        (*slot_sans, *slot_mono) = slots(sans, mono);
         self.slot_system_mono = [names_system_mono(sans), names_system_mono(mono)];
-        self.sync_cjk_fallbacks();
-        self.load_slot_fallbacks();
+        self.sync_cjk_fallbacks((slot_sans.as_str(), slot_mono.as_str()));
+        self.load_slot_fallbacks((slot_sans.as_str(), slot_mono.as_str()));
         self.drop_shaped();
     }
 
@@ -357,7 +356,7 @@ impl FontState {
     /// Takes up the families and emoji family chosen since it last looked; true when either
     /// changed.
     #[doc(hidden)]
-    pub(crate) fn follow_chosen(&mut self) -> bool {
+    pub(crate) fn follow_chosen(&mut self, slot_sans: &mut String, slot_mono: &mut String) -> bool {
         if self.isolated {
             return false;
         }
@@ -368,7 +367,7 @@ impl FontState {
             self.chosen = chosen.epoch;
             let mut c = false;
             if let Some((sans, mono)) = chosen.families.as_ref() {
-                c |= self.set_families(sans, mono);
+                c |= self.set_families(slot_sans, slot_mono, sans, mono);
             }
             if let Some(emoji) = chosen.emoji.as_ref() {
                 c |= self.set_emoji_family(emoji.as_deref());
@@ -385,7 +384,7 @@ impl FontState {
     /// The first available family name in the collection that `family` resolves to, following the
     /// same `named_list` / `family_list` fallback stack shaping uses. Used when a text node has no
     /// shaped glyph runs (empty text) or is secure.
-    pub(crate) fn resolved_family(&self, family: Family) -> Option<String> {
+    pub(crate) fn resolved_family(&self, slot: (&str, &str), family: Family) -> Option<String> {
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mut find = |f: FontFamilyName<'_>| -> Option<String> {
             let id = match f {
@@ -395,16 +394,16 @@ impl FontState {
             self.fonts.family_name(id).map(|s| s.to_string())
         };
         let resolved = match family {
-            Family::Sans => family_list(&self.sans, system, &self.sans).into_iter().find_map(&mut find),
-            Family::Mono => family_list(&self.mono, system, &self.sans).into_iter().find_map(&mut find),
+            Family::Sans => family_list(slot.0, system, slot.0).into_iter().find_map(&mut find),
+            Family::Mono => family_list(slot.1, system, slot.0).into_iter().find_map(&mut find),
             Family::Named(list) => named_list(list, system)
                 .into_iter()
-                .chain(family_list(&self.sans, system, &self.sans))
+                .chain(family_list(slot.0, system, slot.0))
                 .find_map(&mut find),
             Family::SystemMono => system
                 .iter()
                 .map(|name| FontFamilyName::named(name.as_str()))
-                .chain(family_list(&self.mono, system, &self.sans))
+                .chain(family_list(slot.1, system, slot.0))
                 .find_map(&mut find),
         };
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]

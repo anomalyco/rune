@@ -42,35 +42,35 @@ enum Found {
 impl RasterState {
     /// Whether moving text draws from its outlines: in a mode drawn from them, when the active
     /// renderer can evaluate per-pixel outlines (`Support::Untried` or `Support::Drawn`).
-    pub(crate) fn draws_outlines(&self, atlas: &Atlas) -> bool {
-        self.smoothing.look().is_some() && atlas.outlines.support().draws_outlines()
+    pub(crate) fn draws_outlines(&self, atlas: &Atlas, smoothing: FontSmoothing) -> bool {
+        smoothing.look().is_some() && atlas.outlines.support().draws_outlines()
     }
 
     /// Keeps `node` in `RasterPath::Moving` for this frame when `PaintKeep` reuses its
     /// outline-glyph instances without re-running [`Self::begin_text`].
-    pub(crate) fn keep_outline_moving(&mut self, atlas: &Atlas, node: u64) {
-        if self.draws_outlines(atlas) {
+    pub(crate) fn keep_outline_moving(&mut self, atlas: &Atlas, smoothing: FontSmoothing, node: u64) {
+        if self.draws_outlines(atlas, smoothing) {
             self.paths.keep_moving(node);
         }
     }
 
     /// Whether pens sit on quarter pixels (Skia's) rather than CoreGraphics' steps.
-    pub(crate) fn quarter_pens(&mut self) -> bool {
-        self.direct_write() || self.smoothing.look().is_some()
+    pub(crate) fn quarter_pens(&mut self, smoothing: FontSmoothing) -> bool {
+        self.direct_write(smoothing) || smoothing.look().is_some()
     }
 
     /// Whether glyphs in this mode sit on whole-pixel pens: a TrueType-hinted outline's
     /// (`tt_hinted`), or every glyph's in a mode that keeps whole pens.
-    fn whole_pens(&self, tt_hinted: bool) -> bool {
-        tt_hinted || self.smoothing.look().is_some_and(|l| l.whole_pens)
+    fn whole_pens(&self, smoothing: FontSmoothing, tt_hinted: bool) -> bool {
+        tt_hinted || smoothing.look().is_some_and(|l| l.whole_pens)
     }
 
     /// Steps text `node`'s raster path for this frame (`moving`: its scale moves) and draws the
     /// glyphs placed next its way; what the step asks the painter to do.
-    pub(crate) fn begin_text(&mut self, atlas: &Atlas, node: u64, moving: bool) -> rune_core::machine::Effects<outline::PathEffect> {
-        let frame = if moving && self.draws_outlines(atlas) { outline::Frame::Moving } else { outline::Frame::Resting };
+    pub(crate) fn begin_text(&mut self, atlas: &Atlas, smoothing: FontSmoothing, node: u64, moving: bool) -> rune_core::machine::Effects<outline::PathEffect> {
+        let frame = if moving && self.draws_outlines(atlas, smoothing) { outline::Frame::Moving } else { outline::Frame::Resting };
         let (path, effects) = self.paths.step(node, frame);
-        self.emit = if self.draws_outlines(atlas) { path.emit() } else { outline::Emit::Atlas };
+        self.emit = if self.draws_outlines(atlas, smoothing) { path.emit() } else { outline::Emit::Atlas };
         effects
     }
 
@@ -82,15 +82,15 @@ impl RasterState {
     pub(crate) fn emit(&self) -> outline::Emit { self.emit }
 
     /// How glyphs that move outside a text's own path draw (a text flight's).
-    pub(crate) fn moving_emit(&self, atlas: &Atlas) -> outline::Emit {
-        if self.draws_outlines(atlas) { outline::Emit::Outline } else { outline::Emit::Atlas }
+    pub(crate) fn moving_emit(&self, atlas: &Atlas, smoothing: FontSmoothing) -> outline::Emit {
+        if self.draws_outlines(atlas, smoothing) { outline::Emit::Outline } else { outline::Emit::Atlas }
     }
 
     /// `glyph`'s outline record at `ppem`, building it the first time. A CJK face at small sizes
     /// takes its TrueType-hinted outline, whose strokes sit on whole pixels as DirectWrite's do:
     /// dense ideographs blur without it. A mode that autohints takes the light-autohinted
     /// outline at `ppem` for every face.
-    fn find_outline(&mut self, atlas: &mut Atlas, face: &Face, coords: &[i16], glyph: u32, ppem: f32) -> (Found, outline::Hinting) {
+    fn find_outline(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, coords: &[i16], glyph: u32, ppem: f32) -> (Found, outline::Hinting) {
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
         let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
@@ -100,7 +100,7 @@ impl RasterState {
         if kind == FaceKind::Color {
             return (Found::Elsewhere, outline::Hinting::None);
         }
-        let look = self.smoothing.look().map(|l| l.hint);
+        let look = smoothing.look().map(|l| l.hint);
         let hint = if look == Some(coretext_match::OutlineHint::Auto) {
             outline::Hinting::Auto(ppem)
         } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
@@ -132,15 +132,15 @@ impl RasterState {
     /// The dilation radius (device px), hint record, and raw hint transform values a glyph of
     /// `face` at `ppem` draws with, widened for synthetic bold; a TrueType-hinted outline
     /// (`tt_hinted`) takes CoreGraphics' hint no further.
-    fn outline_look(&mut self, atlas: &mut Atlas, face: &Face, coords: &[i16], ppem: f32, ink: u32, tt_hinted: bool) -> (f32, u32, Option<[f64; 11]>) {
-        if self.direct_write() {
+    fn outline_look(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, coords: &[i16], ppem: f32, ink: u32, tt_hinted: bool) -> (f32, u32, Option<[f64; 11]>) {
+        if self.direct_write(smoothing) {
             return (0.0, 0, None);
         }
-        let weight = if self.smoothing != FontSmoothing::Windfoil { 1.0 } else if tt_hinted { CJK_WEIGHT } else { outline::TEXT_WEIGHT };
+        let weight = if smoothing != FontSmoothing::Windfoil { 1.0 } else if tt_hinted { CJK_WEIGHT } else { outline::TEXT_WEIGHT };
         // Synthetic bold grows the outline by half Skia's stroke on every side (`synthetic_bold`).
         let bold = if face.bold { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
         let radius = self.apple.radius(ink, ppem) * weight + bold;
-        let cg_hint = self.smoothing.look().is_none_or(|l| l.hint == coretext_match::OutlineHint::CoreGraphics);
+        let cg_hint = smoothing.look().is_none_or(|l| l.hint == coretext_match::OutlineHint::CoreGraphics);
         if face.skew != 0 || tt_hinted || !cg_hint {
             return (radius as f32, 0, None);
         }
@@ -158,18 +158,18 @@ impl RasterState {
     /// stays translation-invariant across frames. None for a glyph outlines can't draw, which
     /// takes the atlas.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn push_outline(&mut self, atlas: &mut Atlas, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
+    pub(crate) fn push_outline(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
         let ppem = face.size * k;
-        let (g, tt_hinted) = match self.find_outline(atlas, face, coords, glyph, ppem).0 {
+        let (g, tt_hinted) = match self.find_outline(atlas, smoothing, face, coords, glyph, ppem).0 {
             Found::Draws(g, tt_hinted) => (g, tt_hinted),
             Found::Blank => return Some(Placed::Other),
             Found::Elsewhere => return None,
         };
-        let quarters = self.quarter_pens();
+        let quarters = self.quarter_pens(smoothing);
         let (rx, r_subpx) = if quarters { windows::glyph_x(at[0]) } else { coretext_match::glyph_x(at[0], ppem) };
-        let (radius, hint, _) = self.outline_look(atlas, face, coords, ppem, ink, tt_hinted);
-        let (phase_x, nudge) = pen_phase(self.whole_pens(tt_hinted), r_subpx);
-        let mut o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage: self.coverage_fn() };
+        let (radius, hint, _) = self.outline_look(atlas, smoothing, face, coords, ppem, ink, tt_hinted);
+        let (phase_x, nudge) = pen_phase(self.whole_pens(smoothing, tt_hinted), r_subpx);
+        let mut o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage: self.coverage_fn(smoothing) };
         // The quad of the atlas mask it lands on, shifted continuously by `self.glide` while
         // translating so `rect` and `pen` stay exact and translation-invariant across frames.
         let [left, top, w, h] = mask_box(&o, g.bbox);
@@ -192,8 +192,8 @@ impl RasterState {
     /// renderer's GPU fill when it draws outlines, filled here on the CPU otherwise, from the same
     /// coverage. Its box doesn't move with the y phase, which moves the ink down inside it. None
     /// for a glyph outlines can't draw.
-    pub(crate) fn windfoil_mask(&mut self, atlas: &mut Atlas, key: GlyphKey, face: &Face, coords: &[i16], ppem: f32, ink: u32, phase: [u8; 2]) -> Option<Rasterized> {
-        let (found, hinting) = self.find_outline(atlas, face, coords, key.glyph(), ppem);
+    pub(crate) fn windfoil_mask(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, key: GlyphKey, face: &Face, coords: &[i16], ppem: f32, ink: u32, phase: [u8; 2]) -> Option<Rasterized> {
+        let (found, hinting) = self.find_outline(atlas, smoothing, face, coords, key.glyph(), ppem);
         let (g, tt_hinted) = match found {
             Found::Draws(g, tt_hinted) => (g, tt_hinted),
             Found::Blank => {
@@ -202,13 +202,13 @@ impl RasterState {
             }
             Found::Elsewhere => return None,
         };
-        let (radius, hint, hint_values) = self.outline_look(atlas, face, coords, ppem, ink, tt_hinted);
-        let (phase_x, nudge) = pen_phase(self.whole_pens(tt_hinted), phase[0]);
+        let (radius, hint, hint_values) = self.outline_look(atlas, smoothing, face, coords, ppem, ink, tt_hinted);
+        let (phase_x, nudge) = pen_phase(self.whole_pens(smoothing, tt_hinted), phase[0]);
         let shift_y = phase[1] as f32 / GLIDE_PHASES as f32;
-        let o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage: self.coverage_fn() };
+        let o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage: self.coverage_fn(smoothing) };
         let [left, top, w, h] = mask_box(&o, g.bbox);
         let fill = Fill { record: g.record, hint, scale: o.scale, radius, pen: [phase_x - left, shift_y - top], coverage: o.coverage };
-        let lcd = self.smoothing.lcd();
+        let lcd = smoothing.lcd();
         let bgr = lcd && self.subpixel_order().is_bgr();
         let (texels, fill) = if lcd {
             let coverage = if bgr {
@@ -366,8 +366,8 @@ impl RasterState {
 
 impl RasterState {
     /// The coverage function the shader integrates for this mode's glyphs (`outline.wgsl`).
-    fn coverage_fn(&self) -> u32 {
-        let cov = self.smoothing.look().map_or(0, |l| l.coverage as u32);
+    fn coverage_fn(&self, smoothing: FontSmoothing) -> u32 {
+        let cov = smoothing.look().map_or(0, |l| l.coverage as u32);
         // `outline.wgsl`'s `outline_rgb` supports RGB (mode 2: -1/3, 0, +1/3) and BGR
         // (mode 4: +1/3, 0, -1/3), keeping moving outline glyphs matched with BGR atlas masks.
         if cov == coretext_match::Coverage::Rgb as u32 && self.subpixel_order().is_bgr() {

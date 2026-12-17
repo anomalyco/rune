@@ -703,7 +703,7 @@ impl FontState {
         self.system_mono.as_deref().unwrap_or_default()
     }
 
-    pub(crate) fn load_installed_maybe_async(&mut self, list: &str, emoji_mode: bool) {
+    pub(crate) fn load_installed_maybe_async(&mut self, slot: (&str, &str), list: &str, emoji_mode: bool) {
         if !self.allows_system_fonts() || (!emoji_mode && self.installed_lists.contains(list)) { return; }
         #[cfg(test)]
         if !emoji_mode { self.installed_list_parses = self.installed_list_parses.saturating_add(1); }
@@ -734,7 +734,7 @@ impl FontState {
         }
         if !emoji_mode && self.installed_lists.len() < 512 { self.installed_lists.insert(list.to_owned()); }
         if changed {
-            self.sync_cjk_fallbacks();
+            self.sync_cjk_fallbacks(slot);
             self.drop_shaped_if_unresolved();
         }
     }

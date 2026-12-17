@@ -445,8 +445,8 @@ impl TestFaceRegistry {
         ts.registry_behind(&self.count)
     }
 
-    pub(crate) fn follow(&self, ts: &mut FontState) -> bool {
-        ts.follow_from_registry(&self.registry, &self.count)
+    pub(crate) fn follow(&self, ts: &mut FontState, slot: (&str, &str)) -> bool {
+        ts.follow_from_registry(slot, &self.registry, &self.count)
     }
 }
 
@@ -468,11 +468,11 @@ impl FontState {
 
     /// Takes up the faces that arrived since it last looked; true when any did.
     #[doc(hidden)]
-    pub(crate) fn follow_full_faces(&mut self) -> bool {
-        self.follow_from_registry(&ARRIVED, &COUNT)
+    pub(crate) fn follow_full_faces(&mut self, slot: (&str, &str)) -> bool {
+        self.follow_from_registry(slot, &ARRIVED, &COUNT)
     }
 
-    fn follow_from_registry(&mut self, registry: &Mutex<Registry>, count: &AtomicUsize) -> bool {
+    fn follow_from_registry(&mut self, slot: (&str, &str), registry: &Mutex<Registry>, count: &AtomicUsize) -> bool {
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         let platform_changed = {
             let current = super::platform_face::generation();
@@ -544,7 +544,7 @@ impl FontState {
             }
             self.faces_taken = total;
             self.fallbacks.clear_color_family_cache();
-            self.sync_cjk_fallbacks();
+            self.sync_cjk_fallbacks(slot);
             self.drop_shaped();
             self.sync_fonts_gauge();
             return true;
@@ -566,7 +566,7 @@ impl FontState {
         self.faces_taken += faces.len();
         let declared = super::face_weights::declared_snapshot();
         let _added = self.apply_faces_with(&faces, declared);
-        self.sync_cjk_fallbacks();
+        self.sync_cjk_fallbacks(slot);
         self.drop_shaped();
         self.sync_fonts_gauge();
         true

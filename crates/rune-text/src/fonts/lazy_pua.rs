@@ -512,7 +512,7 @@ impl FontState {
     /// Materializes and adopts any pending lazy PUA fonts when `text` contains a PUA codepoint,
     /// before Parley shapes a cold run so frame 1 renders without `.notdef`. Checks feature state
     /// before scanning `text` so opt-out apps pay zero text scans.
-    pub(crate) fn ensure_lazy_pua_fonts(&mut self, text: &str) {
+    pub(crate) fn ensure_lazy_pua_fonts(&mut self, slot: (&str, &str), text: &str) {
         if self.isolated {
             let needs = self.local_lazy_pua.as_deref().is_some_and(LazyPuaState::is_pending);
             if !needs || !contains_pua(text) {
@@ -529,7 +529,7 @@ impl FontState {
             };
             let mut names = Vec::new();
             for slice in slices {
-                for name in self.add_static_font_bytes(slice) {
+                for name in self.add_static_font_bytes(slot, slice) {
                     if !names.contains(&name) {
                         names.push(name);
                     }
@@ -552,7 +552,7 @@ impl FontState {
             materialize_global();
         }
         if self.full_faces_behind() {
-            self.follow_full_faces();
+            self.follow_full_faces(slot);
         }
     }
 

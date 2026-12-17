@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::TextSystem;
 
 #[test]
 fn failed_async_enqueue_rolls_back_pending_script_and_slot_bits() {

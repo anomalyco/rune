@@ -14,7 +14,7 @@ use crate::atlas::place::{Face, GLIDE_PHASES, Placed, atlas_quad, place};
 use crate::path_stroke::{PathBuf, PathBuilder, PathStroker, Stroke};
 use crate::raster::coretext_match;
 use super::RasterState;
-use crate::{ATLAS_SIZE, Atlas, GlyphKey, GlyphQuad, Rasterized};
+use crate::{ATLAS_SIZE, Atlas, FontSmoothing, GlyphKey, GlyphQuad, Rasterized};
 
 struct StrokerScratchGuard<'a>(RefMut<'a, PathStroker>);
 
@@ -353,6 +353,7 @@ impl RasterState {
     pub(crate) fn push_effect_glyph(
         &mut self,
         atlas: &mut Atlas,
+        smoothing: FontSmoothing,
         face: &Face,
         coords: &[i16],
         glyph: u32,
@@ -369,7 +370,7 @@ impl RasterState {
         let ([fx, fy], [subpx, subpy]) = if soft_blur {
             ([at[0].round(), at[1].round()], [0, 0])
         } else {
-            let skia = self.direct_write() || self.smoothing.look().is_some();
+            let skia = self.direct_write(smoothing) || smoothing.look().is_some();
             place(at, font_size, self.glide, skia)
         };
         let key = GlyphKey::new(

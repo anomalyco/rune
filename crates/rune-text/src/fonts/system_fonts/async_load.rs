@@ -651,7 +651,7 @@ impl FontState {
     }
 
     #[doc(hidden)]
-    pub(crate) fn follow_async_fallbacks(&mut self) -> bool {
+    pub(crate) fn follow_async_fallbacks(&mut self, slot: (&str, &str)) -> bool {
         let results = self.fallbacks.async_load.drain_ready();
         if results.is_empty() {
             return false;
@@ -668,7 +668,7 @@ impl FontState {
         }
         let mut changed = false;
         for result in results {
-            changed |= self.apply_async_fallback(result);
+            changed |= self.apply_async_fallback(slot, result);
         }
         if changed {
             self.invalidate_for_system_fallback();
@@ -677,7 +677,7 @@ impl FontState {
         changed
     }
 
-    fn apply_async_fallback(&mut self, result: FallbackResult) -> bool {
+    fn apply_async_fallback(&mut self, slot: (&str, &str), result: FallbackResult) -> bool {
         let files_before = self.font_files.len();
         match result {
             #[cfg(not(windows))]
@@ -781,7 +781,7 @@ impl FontState {
                 let (registered, changed) =
                     self.finish_installed_family(&name, FontSource::Preloaded(entries));
                 if registered {
-                    self.sync_cjk_fallbacks();
+                    self.sync_cjk_fallbacks(slot);
                 }
                 changed
             }

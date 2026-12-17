@@ -516,6 +516,7 @@ impl FontState {
     /// registered.
     pub(crate) fn primary_family_features(
         &mut self,
+        slot: (&str, &str),
         family: Family,
         weight: f32,
         italic: bool,
@@ -527,7 +528,7 @@ impl FontState {
         if let Some(cached) = self.primary_family_features.get(&key) {
             return cached.clone();
         }
-        let font = self.primary_font(family, weight, italic);
+        let font = self.primary_font(slot, family, weight, italic);
         let feats = font.and_then(|f| self.face_family_features(f.face.blob(), f.face.index()));
         let at_cap = self.primary_family_features.len() >= 256;
         match self.primary_family_features.entry(key) {

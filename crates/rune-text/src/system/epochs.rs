@@ -58,10 +58,6 @@ impl TextSystem {
         if effects.is_empty() {
             return;
         }
-        if effects.sync_slots {
-            self.sans.clone_from(&self.font_state.sans);
-            self.mono.clone_from(&self.font_state.mono);
-        }
         match effects.invalidation {
             FontInvalidation::None => {}
             FontInvalidation::SystemFallback => self.invalidate_for_system_fallback_caches(),

@@ -325,13 +325,13 @@ impl TextSystem {
     /// registered family names in registration order without mutating process-wide measurement or
     /// epoch state.
     pub fn add_static_font_bytes(&mut self, bytes: &'static [u8]) -> Vec<String> {
-        let names = self.font_state.add_static_font_bytes(bytes);
+        let names = self.font_state.add_static_font_bytes((&self.sans, &self.mono), bytes);
         self.flush_font_effects();
         names
     }
 
     fn add_font_bytes_inner(&mut self, bytes: Arc<[u8]>) -> Vec<String> {
-        let names = self.font_state.add_font_bytes_inner(bytes);
+        let names = self.font_state.add_font_bytes_inner((&self.sans, &self.mono), bytes);
         self.flush_font_effects();
         names
     }

@@ -67,6 +67,7 @@ impl FontState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_fallbacks(
         &mut self,
+        slot: (&str, &str),
         text: &str,
         style: rune_core::tok::TextStyle,
         #[cfg_attr(not(any(windows, all(test, not(target_arch = "wasm32")))), allow(unused_variables))]
@@ -116,7 +117,7 @@ impl FontState {
         let mut span_covs: Vec<(std::ops::Range<usize>, FamilyCoverage)> = span_styles
             .iter()
             .filter_map(|s| {
-                let ids = self.span_family_ids(s.span_family()?);
+                let ids = self.span_family_ids(slot, s.span_family()?);
                 Some((s.range(), FamilyCoverage::from_ids(ids, attributes)))
             })
             .collect();
@@ -176,11 +177,11 @@ impl FontState {
                 if !has_span_family {
                     let run_cov = if in_mono && has_mono_cov {
                         mono_cov.get_or_insert_with(|| {
-                            FamilyCoverage::from_ids(self.active_family_ids(style.family, true), attributes)
+                            FamilyCoverage::from_ids(self.active_family_ids(slot, style.family, true), attributes)
                         })
                     } else {
                         primary_cov.get_or_insert_with(|| {
-                            FamilyCoverage::from_ids(self.active_family_ids(style.family, false), attributes)
+                            FamilyCoverage::from_ids(self.active_family_ids(slot, style.family, false), attributes)
                         })
                     };
                     if run_cov.covers(&self.fonts, ch) {
@@ -263,14 +264,14 @@ impl FontState {
                 }
                 if self.preferred_emoji.is_some() {
                     let pref_cov = preferred_emoji_cov.get_or_insert_with(|| {
-                        FamilyCoverage::from_ids(self.preferred_emoji_family_ids(), attributes)
+                        FamilyCoverage::from_ids(self.preferred_emoji_family_ids(slot), attributes)
                     });
                     if pref_cov.covers(&self.fonts, ch) {
                         continue;
                     }
                 }
                 let color_cov = color_covs[usize::from(in_mono)].get_or_insert_with(|| {
-                    let ids = self.selected_color_family_ids(style.family, in_mono);
+                    let ids = self.selected_color_family_ids(slot, style.family, in_mono);
                     FamilyCoverage::from_ids(ids, attributes)
                 });
                 if color_cov.covers(&self.fonts, ch) {
@@ -301,17 +302,17 @@ impl FontState {
                 #[cfg(not(target_vendor = "apple"))]
                 let apple_ui = false;
                 let cov = keyboard_covs[usize::from(apple_ui)].get_or_insert_with(|| {
-                    FamilyCoverage::from_ids(self.keyboard_coverage_ids(apple_ui), attributes)
+                    FamilyCoverage::from_ids(self.keyboard_coverage_ids(slot, apple_ui), attributes)
                 });
                 cov.covers(&self.fonts, ch)
             } else if !has_span_family {
                 let run_cov = if in_mono && has_mono_cov {
                     mono_cov.get_or_insert_with(|| {
-                        FamilyCoverage::from_ids(self.active_family_ids(style.family, true), attributes)
+                        FamilyCoverage::from_ids(self.active_family_ids(slot, style.family, true), attributes)
                     })
                 } else {
                     primary_cov.get_or_insert_with(|| {
-                        FamilyCoverage::from_ids(self.active_family_ids(style.family, false), attributes)
+                        FamilyCoverage::from_ids(self.active_family_ids(slot, style.family, false), attributes)
                     })
                 };
                 run_cov.covers(&self.fonts, ch)
@@ -334,7 +335,7 @@ impl FontState {
                         } else {
                             let mono = in_mono && style.family != rune_core::tok::Family::Mono;
                             let cov = no_sym_covs[usize::from(mono)].get_or_insert_with(|| {
-                                let ids = self.active_family_ids_inner(style.family, mono, false);
+                                let ids = self.active_family_ids_inner(slot, style.family, mono, false);
                                 FamilyCoverage::from_ids(ids, attributes)
                             });
                             cov.covers(&self.fonts, ch)
@@ -484,7 +485,7 @@ impl FontState {
                 if symbols_ready {
                     let non_emoji = non_emoji(SYMBOL_FAMILIES, self.emoji);
                     let mut sym_cov = FamilyCoverage::from_names(&self.fonts, &self.family_aliases, non_emoji, attributes);
-                    let kc = kb_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes));
+                    let kc = kb_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(slot, false), attributes));
                     missing.retain(|&ch| {
                         let by_kb = fallback::is_keyboard_symbol(ch) && kc.covers(&self.fonts, ch);
                         let by_sym = !by_kb && sym_cov.covers(&self.fonts, ch);
@@ -511,7 +512,7 @@ impl FontState {
                 let any_uncovered = symbol_math_chars.iter().any(|&ch| {
                     !sym_cov.covers(&self.fonts, ch)
                         && !(fallback::is_keyboard_symbol(ch)
-                            && kb_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes)).covers(&self.fonts, ch))
+                            && kb_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(slot, false), attributes)).covers(&self.fonts, ch))
                 });
                 if any_uncovered {
                     let _ = self.load_math_maybe_async();
@@ -525,6 +526,7 @@ impl FontState {
     /// `self.fallbacks.cjk`, so mixed-script multi-paragraph text loads each region's Han font.
     pub(crate) fn load_cjk_overrides(
         &mut self,
+        slot: (&str, &str),
         text: &str,
         style: rune_core::tok::TextStyle,
         overrides: &[(std::ops::Range<usize>, Option<crate::fonts::locale::Language>)],
@@ -542,7 +544,7 @@ impl FontState {
             if self.fallbacks.cjk.contains(&key) {
                 continue;
             }
-            self.load_fallbacks(slice, style, &[], &empty_mono, &[], &[], *lang);
+            self.load_fallbacks(slot, slice, style, &[], &empty_mono, &[], &[], *lang);
         }
     }
 }

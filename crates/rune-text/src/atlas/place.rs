@@ -16,6 +16,7 @@ impl crate::raster::RasterState {
     pub(crate) fn push_glyph(
         &mut self,
         atlas: &mut Atlas,
+        smoothing: FontSmoothing,
         face: &Face,
         coords: &[i16],
         glyph: u32,
@@ -33,18 +34,18 @@ impl crate::raster::RasterState {
             return self.push_platform_glyph(atlas, face, glyph, at, k, ink, byte, out);
         }
         if let Some(effect) = self.glyph_effect {
-            return self.push_effect_glyph(atlas, face, coords, glyph, at, k, ink, byte, effect, out);
+            return self.push_effect_glyph(atlas, smoothing, face, coords, glyph, at, k, ink, byte, effect, out);
         }
         if self.emit == outline::Emit::Outline
-            && let Some(placed) = self.push_outline(atlas, face, coords, glyph, at, k, ink, byte, out)
+            && let Some(placed) = self.push_outline(atlas, smoothing, face, coords, glyph, at, k, ink, byte, out)
         {
             return placed;
         }
         let [gx, gy] = at;
         let glide = self.glide;
         let (font, font_size, skew) = (&face.font, face.size * k, face.skew);
-        let direct_write = self.direct_write();
-        let windfoil = self.smoothing.look().is_some();
+        let direct_write = self.direct_write(smoothing);
+        let windfoil = smoothing.look().is_some();
         let radius = if direct_write {
             0.0
         } else {
@@ -61,7 +62,7 @@ impl crate::raster::RasterState {
             subpx,
             subpy,
             if direct_write { gamma as u32 } else { (radius as f32).to_bits() },
-            self.glyph_key_tag(direct_write),
+            self.glyph_key_tag(smoothing, direct_write),
             skew,
             face.bold,
         );
@@ -150,7 +151,7 @@ impl crate::raster::RasterState {
                 // Windfoil masks place their own entries (GPU-filled ones are queued, not uploaded).
                 if windfoil {
                     self.note_mask_font(face);
-                    if let Some(placed) = self.windfoil_mask(atlas, key, face, coords, font_size, ink, [subpx, subpy]) {
+                    if let Some(placed) = self.windfoil_mask(atlas, smoothing, key, face, coords, font_size, ink, [subpx, subpy]) {
                         return landed(placed, out);
                     }
                 }
@@ -173,7 +174,7 @@ impl crate::raster::RasterState {
                                 shift_y,
                                 skew,
                                 lum: gamma,
-                                lcd: self.smoothing == FontSmoothing::ClearType,
+                                lcd: smoothing == FontSmoothing::ClearType,
                                 bgr,
                             },
                         )

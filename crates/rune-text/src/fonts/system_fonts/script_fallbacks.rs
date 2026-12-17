@@ -339,7 +339,7 @@ impl FontState {
     /// bundled family is registered, includes the app's registered families so a host with no
     /// system fonts falls back to a bundled font instead of measuring as zero. Run where the slots
     /// are set.
-    pub(crate) fn sync_cjk_fallbacks(&mut self) {
+    pub(crate) fn sync_cjk_fallbacks(&mut self, slot: (&str, &str)) {
         let collection = &self.fonts;
         let aliases = &self.family_aliases;
         let sans_ids = slot_family_ids(collection, aliases, &self.families.0);
@@ -359,7 +359,7 @@ impl FontState {
         for &id in &self.fallbacks.system_cjk {
             if !(sans_ids.contains(&id) && mono_ids.contains(&id)) { push_unique(&mut next, id); }
         }
-        if (!slot_resolves(collection, aliases, &self.sans) || !slot_resolves(collection, aliases, &self.mono))
+        if (!slot_resolves(collection, aliases, slot.0) || !slot_resolves(collection, aliases, slot.1))
             && !self.fallbacks.own_families.iter().any(|id| next.contains(id))
         {
             for &id in &self.fallbacks.own_families { push_unique(&mut next, id); }

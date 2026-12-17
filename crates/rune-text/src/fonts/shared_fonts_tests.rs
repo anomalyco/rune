@@ -310,12 +310,12 @@ fn shared_runtime_add_font_swaps_once_and_invalidates_every_window() {
     assert!(registry.behind(&w1.font_state));
     assert!(registry.behind(&w2.font_state));
 
-    assert!(registry.follow(&mut w1.font_state));
+    assert!(registry.follow(&mut w1.font_state, (&w1.sans, &w1.mono)));
     w1.flush_font_effects();
     assert!(w1.text_epoch() > e1);
     assert!(!registry.behind(&w1.font_state));
 
-    assert!(registry.follow(&mut w2.font_state));
+    assert!(registry.follow(&mut w2.font_state, (&w2.sans, &w2.mono)));
     w2.flush_font_effects();
     assert!(w2.text_epoch() > e2);
     assert!(!registry.behind(&w2.font_state));
@@ -324,7 +324,7 @@ fn shared_runtime_add_font_swaps_once_and_invalidates_every_window() {
     // `own_families` without re-swapping or duplicating faces.
     let mut w3 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
     assert!(registry.behind(&w3.font_state));
-    assert!(registry.follow(&mut w3.font_state));
+    assert!(registry.follow(&mut w3.font_state, (&w3.sans, &w3.mono)));
     w3.flush_font_effects();
     assert!(!registry.behind(&w3.font_state));
 

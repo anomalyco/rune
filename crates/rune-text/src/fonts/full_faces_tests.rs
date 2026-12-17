@@ -356,8 +356,6 @@ fn web_like_text_system_with(
     }
     let (sans, mono) =
         crate::fonts::web_fallback::web_slot_families(families.0, families.1, true, embed_mono);
-    ts.font_state.sans = sans.clone();
-    ts.font_state.mono = mono.clone();
     ts.sans = sans;
     ts.mono = mono;
     ts.drop_shaped();
