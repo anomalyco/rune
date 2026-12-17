@@ -284,6 +284,7 @@ pub struct BrokenParagraph {
     pub width: f32,
     pub full_width: f32,
     pub height: f32,
+    pub(crate) height_f64: f64,
     pub alignment: Alignment,
     pub max_width: Option<f32>,
 }
@@ -310,6 +311,7 @@ impl Clone for BrokenParagraph {
             width: self.width,
             full_width: self.full_width,
             height: self.height,
+            height_f64: self.height_f64,
             alignment: self.alignment,
             max_width: self.max_width,
         }
@@ -366,8 +368,9 @@ impl BrokenParagraph {
             &self.shaped, params, scratch, &mut self.lines, &mut self.line_byte_ranges,
             &mut self.items, &mut self.glyph_slices, &mut self.line_extras,
             &mut self.large_line_item_lens, &mut self.width, &mut self.full_width,
-            &mut self.height, constraint_for,
+            &mut self.height_f64, constraint_for,
         );
+        self.height = self.height_f64 as f32;
         self.alignment = params.alignment;
         self.max_width = params.max_width;
         self.populate_inline_glyphs(&mut scratch.inline_bytes);
@@ -400,6 +403,7 @@ struct LineSink<'a> {
     line_extras: &'a mut Vec<LineExtra>,
     large_line_item_lens: &'a mut Vec<(u32, u32)>,
     line_y: f64,
+    height_f64: f64,
     gap_cursor: usize,
     line_gaps: &'a [(usize, f64)],
     isolate_cursor: align::IsolateCursor,
@@ -625,6 +629,7 @@ impl<'a> LineSink<'a> {
         let content_top = baseline - if invisible { 0.0 } else { cur.content_over };
         let content_bottom = baseline + if invisible { 0.0 } else { cur.content_under };
         self.line_y += f64::from(line_height);
+        self.height_f64 += f64::from(line_height);
 
         let mut rec = LineRecord::new(vis_start, vis_len, reason, top, baseline, bottom, cur.x);
         let inline_max = line_x + align_override.unwrap_or(line_max);
@@ -648,6 +653,7 @@ impl<'a> LineSink<'a> {
         }
         if let Some(&(_, gap)) = self.line_gaps.get(self.gap_cursor).filter(|&&(li, _)| li == line_idx) {
             self.line_y += gap;
+            self.height_f64 += gap;
         }
         *start_cluster = cur.cluster_idx;
         *start_item = cur.item_idx;

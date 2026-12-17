@@ -1,0 +1,1 @@
+- `rune-text`: preserve the exact `f64` height sum on `BrokenParagraph` and advance vertical placement across shaped and waiting paragraphs through a shared `advance_paragraph_y` helper, eliminating 1 px glyph/caret drift at fractional scales when deferred wrapped ASCII runs materialize (#9195).
