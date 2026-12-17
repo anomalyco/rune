@@ -193,8 +193,6 @@ pub(crate) fn parse_html_with(
             let raw_attrs = &body[tag_end..];
             let (attrs, has_trailing_slash) = if is_closing {
                 (raw_attrs, false)
-            } else if is_void {
-                (raw_attrs.trim_end_matches('/').trim_end(), true)
             } else {
                 split_trailing_slash(raw_attrs)
             };

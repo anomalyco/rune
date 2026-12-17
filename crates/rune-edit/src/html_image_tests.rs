@@ -246,10 +246,12 @@ fn quote_aware_tag_scan_and_attribute_escaping_round_trip() {
     });
     assert_eq!(decoded_alt.as_deref(), Some("A & <B> > \"C\" 'D'\t\r\n"));
 
-    // Unquoted `src` with `/` path segments (and self-closing `/>`) must not truncate at `/`.
+    // Unquoted `src` with `/` path segments must not truncate at `/`; per HTML5 §13.2.5.38, a
+    // trailing `/` immediately before `>` stays part of the unquoted value, while whitespace
+    // before `/>` terminates the attribute.
     let mut unquoted = Vec::new();
     let _ = TextEdit::from_html_with_images(
-        "<p><img src=images/photo.png alt=photo> <img src=https://example.com/a.png/> <img src=images/photo.png/ alt=dir></p>",
+        "<p><img src=images/photo.png alt=photo> <img src=https://example.com/a.png/> <img src=https://example.com/a.png /> <img src=images/photo.png/ alt=dir></p>",
         |src, alt| {
             unquoted.push((src.to_owned(), alt.map(str::to_owned)));
             Some(HtmlPill::from_alt("img:u", alt))
@@ -259,6 +261,7 @@ fn quote_aware_tag_scan_and_attribute_escaping_round_trip() {
         unquoted,
         [
             ("images/photo.png".to_owned(), Some("photo".to_owned())),
+            ("https://example.com/a.png/".to_owned(), None),
             ("https://example.com/a.png".to_owned(), None),
             ("images/photo.png/".to_owned(), Some("dir".to_owned())),
         ]
@@ -592,4 +595,49 @@ fn self_closing_and_void_html_tags_do_not_leak_block_or_mark_state() {
         assert_eq!(edit.text, "after", "input: {html:?}");
         assert!(edit.marks().is_empty(), "input: {html:?}");
     }
+}
+
+#[test]
+fn void_tag_unquoted_attrs_preserve_trailing_slash() {
+    let mut imgs = Vec::new();
+    let html = concat!(
+        "<img src=https://example.com/photo/>",
+        "<img src=https://example.com/a.png alt=foo/>",
+        r#"<img src="https://example.com/a.png"/>"#,
+        r#"<img src="https://example.com/a.png" />"#,
+        "<img src=https://example.com/a.png />",
+        "<img src=https://example.com/a.png/ />",
+        r#"<img src="https://example.com/a.png"//>"#,
+        "after",
+    );
+    let edit = TextEdit::from_html_with_images(html, |src, alt| {
+        imgs.push((src.to_owned(), alt.map(str::to_owned)));
+        None
+    });
+    assert_eq!(edit.text, "after");
+    assert!(edit.marks().is_empty());
+    assert_eq!(
+        imgs,
+        [
+            ("https://example.com/photo/".to_owned(), None),
+            (
+                "https://example.com/a.png".to_owned(),
+                Some("foo/".to_owned())
+            ),
+            ("https://example.com/a.png".to_owned(), None),
+            ("https://example.com/a.png".to_owned(), None),
+            ("https://example.com/a.png".to_owned(), None),
+            ("https://example.com/a.png/".to_owned(), None),
+            ("https://example.com/a.png".to_owned(), None),
+        ]
+    );
+
+    for br in ["<br>", "<br/>", "<br />", "<br//>"] {
+        let e = TextEdit::from_html(&format!("<p>a{br}b</p>"));
+        assert_eq!(e.text, "a\nb", "input: {br:?}");
+    }
+    assert_eq!(
+        TextEdit::from_html("<p>a</p><hr/><p>b</p>").blocks(),
+        &[Block::Paragraph, Block::Rule, Block::Paragraph]
+    );
 }
