@@ -212,8 +212,15 @@ impl Math {
         }
         if matches!(ev, Event::Start(Tag::Paragraph))
             && let Some(i) = self.blocks.iter().position(|blk| {
-                let inside = r.start <= blk.opener.start && blk.opener.end <= r.end;
-                if blk.masked { inside } else { blk.opener.start == r.start }
+                if blk.masked {
+                    r.start <= blk.opener.start
+                        && blk.opener.end <= r.end
+                        && src.as_bytes()[r.start..blk.opener.start]
+                            .iter()
+                            .all(|&ch| matches!(ch, b' ' | b'\t'))
+                } else {
+                    blk.opener.start == r.start
+                }
             })
         {
             b.flush_inline();
@@ -225,6 +232,9 @@ impl Math {
             && let Some(i) = self.blocks.iter().position(|blk| blk.masked && blk.opener == *r)
         {
             b.flush_inline();
+            if b.stack.len() == 1 {
+                b.root_start = src[..r.start].rfind('\n').map_or(0, |k| k + 1);
+            }
             b.tail = Tail::Code;
             push_block(b, src, &self.blocks.swap_remove(i).lines);
             return true;

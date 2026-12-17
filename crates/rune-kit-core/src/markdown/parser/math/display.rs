@@ -15,6 +15,11 @@ struct Prefix {
     post_quote_indent: usize,
 }
 
+enum Cand {
+    BlockStart(usize),
+    AfterBreak { line_start: usize, prefix: Prefix },
+}
+
 enum ScanBlock {
     Closed { opener: Range<usize>, blanks: Vec<Range<usize>>, body: Vec<Range<usize>>, end: usize },
     Unclosed { stop: usize, at_eof: bool },
@@ -22,16 +27,18 @@ enum ScanBlock {
 }
 
 /// Finds closed multi-line display equations (`$$`, `$`, or `\[` alone on a line through their
-/// matching closer) outside code and HTML blocks, and masks each one in-place (same byte length:
-/// opener bytes replaced with `a`, body and closer bytes replaced with spaces, keeping container
-/// prefixes and line breaks intact) so CommonMark block rules (`=`, `---`, `- `, `> `, `# `)
-/// cannot break an equation apart.
+/// matching closer) outside code and HTML blocks—including `$$` and `\[` opening immediately after
+/// a line break inside a paragraph, Setext heading, or tight list item—and masks each one in-place
+/// (same byte length: opener bytes replaced with `a`, body and closer bytes replaced with spaces,
+/// keeping container prefixes and line breaks intact) so CommonMark block rules (`=`, `---`, `- `,
+/// `> `, `# `) cannot break an equation apart.
 pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, str>, Vec<DisplayBlock>, Option<usize>) {
     if !src.contains('\n') || !(src.contains('$') || src.contains("\\[")) {
         return (Cow::Borrowed(src), Vec::new(), None);
     }
-    let (mut code, mut item_first, mut claimed_until) = (0usize, false, 0usize);
+    let (mut code, mut item_first, mut link_depth, mut claimed_until) = (0usize, false, 0usize, 0usize);
     let mut containers: Vec<(Range<usize>, bool)> = Vec::new();
+    let mut block_prefix: Option<Prefix> = None;
     // Per closer (`$$`, `$`, `\]`): `(quote_depth, stop)` where no closer exists before `stop`.
     let mut no_close = [(0usize, 0usize); 3];
     let (mut masked_ranges, mut blocks, mut open_display_from) = (Vec::new(), Vec::new(), None);
@@ -41,6 +48,7 @@ pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, s
             Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => {
                 code += 1;
                 item_first = false;
+                block_prefix = None;
                 continue;
             }
             Event::End(TagEnd::CodeBlock | TagEnd::HtmlBlock) => {
@@ -51,13 +59,31 @@ pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, s
             // A container: a quote, or a list item whose first text may open an equation.
             Event::Start(tag @ (Tag::BlockQuote(_) | Tag::Item)) => {
                 item_first = matches!(tag, Tag::Item);
+                block_prefix = None;
                 containers.push((r, item_first));
                 continue;
             }
             Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => {
                 // Items close before the quote holding them, so a quote's end finds this false already.
                 item_first = false;
+                block_prefix = None;
                 containers.pop();
+                continue;
+            }
+            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+                if item_first {
+                    item_first = false;
+                    block_prefix = Some(capture_prefix(src, &containers, r.start));
+                }
+                link_depth += 1;
+                continue;
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                link_depth = link_depth.saturating_sub(1);
+                continue;
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_)) => {
+                block_prefix = None;
                 continue;
             }
             _ => {}
@@ -65,31 +91,65 @@ pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, s
         let cand = match &ev {
             Event::Start(Tag::Paragraph | Tag::Heading { .. }) => {
                 item_first = false;
-                Some(r.start)
+                block_prefix = Some(capture_prefix(src, &containers, r.start));
+                Some(Cand::BlockStart(r.start))
             }
             Event::Text(_) if item_first => {
                 item_first = false;
-                Some(if src[..r.start].ends_with('\\') { r.start - 1 } else { r.start })
+                let pos = if src[..r.start].ends_with('\\') { r.start - 1 } else { r.start };
+                block_prefix = Some(capture_prefix(src, &containers, pos));
+                Some(Cand::BlockStart(pos))
             }
-            Event::Start(_) | Event::Rule | Event::TaskListMarker(_) => {
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough)
+            | Event::Code(_)
+            | Event::InlineHtml(_)
+            | Event::TaskListMarker(_)
+                if item_first =>
+            {
                 item_first = false;
+                block_prefix = Some(capture_prefix(src, &containers, r.start));
+                None
+            }
+            Event::SoftBreak | Event::HardBreak if link_depth == 0 => {
+                block_prefix.map(|prefix| Cand::AfterBreak { line_start: r.end, prefix })
+            }
+            Event::Start(
+                Tag::List(_)
+                | Tag::Table(_)
+                | Tag::TableHead
+                | Tag::TableRow
+                | Tag::TableCell
+                | Tag::FootnoteDefinition(_),
+            )
+            | Event::Rule => {
+                item_first = false;
+                block_prefix = None;
                 None
             }
             _ => None,
         };
-        let Some(pos) = cand.filter(|&p| p >= claimed_until) else { continue };
-        let line_start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let Some(cand) = cand else { continue };
         let limit = containers.last().map_or(src.len(), |(c, _)| c.end);
         let in_item = containers.iter().any(|(_, is_item)| *is_item);
         let quote_depth = containers.iter().filter(|(_, is_item)| !*is_item).count();
+        let (mut cur_line_start, mut cur_pos, mut prefix, mut allow_single_dollar) = match cand {
+            Cand::BlockStart(pos) if pos >= claimed_until => (
+                src[..pos].rfind('\n').map_or(0, |i| i + 1),
+                Some(pos),
+                Prefix { quote_depth, pre_quote_indent: 0, post_quote_indent: 0 },
+                true,
+            ),
+            Cand::AfterBreak { line_start, prefix } if line_start >= claimed_until && line_start < limit => {
+                (line_start, None, prefix, false)
+            }
+            _ => continue,
+        };
 
         // Scan this block and any back-to-back display equation immediately following its closer.
-        let (mut cur_line_start, mut cur_pos) = (line_start, Some(pos));
-        let mut prefix = Prefix { quote_depth, pre_quote_indent: 0, post_quote_indent: 0 };
+        let mut first_in_chain = true;
         loop {
             let line_nl = src[cur_line_start..limit].find('\n').map_or(limit, |d| cur_line_start + d);
             let line_end = strip_cr(src, cur_line_start, line_nl);
-            let first_in_chain = cur_pos.is_some();
             let content_start = match cur_pos.take() {
                 Some(p) => p,
                 None => {
@@ -103,12 +163,14 @@ pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, s
                     body_start
                 }
             };
-            let Some((opener_range, closer, closer_idx)) = match_opener(src, content_start, line_end) else {
+            let Some((opener_range, closer, closer_idx)) = match_opener(src, content_start, line_end, allow_single_dollar) else {
                 break;
             };
             if first_in_chain {
+                first_in_chain = false;
                 prefix = line_prefix(src, cur_line_start, opener_range.start, quote_depth, in_item);
             }
+            allow_single_dollar = true;
             if line_nl >= limit {
                 if limit == src.len() {
                     open_display_from.get_or_insert(cur_line_start);
@@ -155,6 +217,13 @@ pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, s
     (Cow::Owned(masked), blocks, open_display_from)
 }
 
+fn capture_prefix(src: &str, containers: &[(Range<usize>, bool)], pos: usize) -> Prefix {
+    let line_start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let in_item = containers.iter().any(|(_, is_item)| *is_item);
+    let quote_depth = containers.iter().filter(|(_, is_item)| !*is_item).count();
+    line_prefix(src, line_start, pos, quote_depth, in_item)
+}
+
 /// Computes the blockquote depth and list-item indents from `src[line_start..pos]`.
 fn line_prefix(src: &str, line_start: usize, pos: usize, quote_depth: usize, in_item: bool) -> Prefix {
     let slice = &src[line_start..pos];
@@ -169,14 +238,19 @@ fn line_prefix(src: &str, line_start: usize, pos: usize, quote_depth: usize, in_
     Prefix { quote_depth, pre_quote_indent: pre, post_quote_indent: post }
 }
 
-/// Matches a display equation opener (`$$`, `$`, or `\[`) alone on `src[start..end]`.
-fn match_opener(src: &str, start: usize, end: usize) -> Option<(Range<usize>, &'static str, usize)> {
+/// Matches a display equation opener (`$$`, optional `$`, or `\[`) alone on `src[start..end]`.
+fn match_opener(
+    src: &str,
+    start: usize,
+    end: usize,
+    allow_single_dollar: bool,
+) -> Option<(Range<usize>, &'static str, usize)> {
     let raw = &src[start..end];
     let lead = raw.len() - raw.trim_start_matches([' ', '\t']).len();
     let trimmed = raw[lead..].trim_end_matches([' ', '\t']);
     let (closer, idx) = match trimmed {
         "$$" => ("$$", 0),
-        "$" => ("$", 1),
+        "$" if allow_single_dollar => ("$", 1),
         "\\[" => ("\\]", 2),
         _ => return None,
     };
@@ -298,3 +372,7 @@ fn opens_code_fence(line: &str) -> bool {
     let n = bytes[i..].iter().take_while(|&&b| b == ch).count();
     n >= 3 && (ch == b'~' || !bytes[i + n..].contains(&b'`'))
 }
+
+#[cfg(test)]
+#[path = "display_tests.rs"]
+mod tests;
