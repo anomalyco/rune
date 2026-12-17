@@ -177,7 +177,7 @@ pub fn parse_vorbis_head(packet: &[u8]) -> Result<VorbisHead, AudioError> {
     })
 }
 
-fn parse_ogg_flac_head(packet: &[u8]) -> Result<FlacStreamInfo, AudioError> {
+pub(crate) fn parse_ogg_flac_head(packet: &[u8]) -> Result<FlacStreamInfo, AudioError> {
     if packet.len() < 51 {
         return Err(AudioError::InvalidHeader);
     }

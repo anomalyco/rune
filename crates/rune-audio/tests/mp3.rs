@@ -2,15 +2,12 @@
 
 extern crate alloc;
 
-#[path = "../src/mp3/mod.rs"]
-mod mp3;
-
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::error::Error;
 
-use mp3::{
+use rune_audio::mp3::{
     ChannelMode, DEFAULT_MAX_BYTES, DEFAULT_MAX_FRAMES, LAYER3_DECODER_DELAY, Mp3Decoder, Mp3Error,
     Mp3Gapless, Mp3Limits, MpegVersion, decode_mp3_into, probe_mp3,
 };
@@ -493,6 +490,11 @@ fn real_libmp3lame_mpeg1_and_mpeg2_parity() {
     assert_eq!((d1.total_frames, out1.len()), (Some(4608), 4608));
     let t1 = &out1[g1.effective_delay() as usize..out1.len() - g1.effective_padding() as usize];
     assert_eq!(t1.len(), 2646);
+    let unified_raw = assert_ok(rune_audio::decode(TINY_M1_LAME));
+    assert_eq!(unified_raw.samples(), out1.as_slice());
+    let unified_trim = assert_ok(rune_audio::decode_trimmed(TINY_M1_LAME));
+    assert_eq!((unified_trim.leading_trimmed, unified_trim.trailing_trimmed), (1_105, 857));
+    assert_eq!(unified_trim.audio.samples(), t1);
     for (i, exp) in [
         (100, 0.00492265f32),
         (500, -0.00170068),

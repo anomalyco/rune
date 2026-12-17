@@ -97,7 +97,7 @@ fn demuxes_opus_simple_block_block_group_and_unknown_sizes() {
     file.extend_from_slice(&elem(&[0x1F, 0x43, 0xB6, 0x75], &c2));
 
     assert_eq!(probe(&file), AudioFormat::Ebml);
-    assert_eq!(decode(&file), Err(AudioError::UnsupportedFormat));
+    assert_ne!(decode(&file), Err(AudioError::UnsupportedFormat));
     let summary = probe_info(&file).unwrap();
     assert_eq!(
         (summary.format, summary.sample_rate, summary.channels),

@@ -1,16 +1,9 @@
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-#[path = "../src/opus/range.rs"]
-mod range;
-
-#[path = "../src/opus/silk/mod.rs"]
-mod silk;
-
 use core::error::Error;
 
-use range::RangeDecoder;
-use silk::{SilkBandwidth, SilkDecoder, SilkError, SilkFrameInfo};
+use rune_audio::opus::RangeDecoder;
+use rune_audio::opus::silk::{SilkBandwidth, SilkDecoder, SilkError, SilkFrameInfo};
 
 const SINE_OPUS_OGG: &[u8] = include_bytes!("../../rune/tests/fixtures/sine-opus.ogg");
 

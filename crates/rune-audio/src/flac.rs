@@ -157,110 +157,36 @@ pub fn decode_flac_into(
     let mut scratch: Vec<i64> = Vec::new();
     let mut decoded_frames = 0u64;
     let mut cursor = FrameCursor::Start;
-    let channels = usize::from(info.channels);
 
     while !reader.is_at_end() {
         let frame_start = reader.byte_pos();
         let header = parse_frame_header(&mut reader, bytes, frame_start, &info)?;
-        if header.assignment.channels() != info.channels
-            || header.sample_rate != info.sample_rate
-            || header.block_size > usize::from(info.max_block_size)
-        {
-            return Err(AudioError::InvalidHeader);
-        }
+        validate_frame_header(&header, &info)?;
         let next_cursor = advance_frame_cursor(cursor, &header)?;
-
         let next_frames = decoded_frames
             .checked_add(header.block_size as u64)
             .ok_or(AudioError::MemoryLimitExceeded {
                 needed: None,
                 max: limits.max_bytes,
             })?;
-        let next_total_samples = limits.checked_sample_count(next_frames, info.channels)?;
+        let _samples = limits.checked_sample_count(next_frames, info.channels)?;
         if info.total_samples > 0 && next_frames > info.total_samples {
             return Err(AudioError::InvalidData);
         }
-
-        let frame_samples = header.block_size * channels;
-        let scratch_samples = scratch.len().max(frame_samples);
-        let scratch_bytes = scratch_samples
-            .checked_mul(size_of::<i64>())
-            .ok_or(AudioError::MemoryLimitExceeded {
-                needed: None,
-                max: limits.max_bytes,
-            })?;
-        let out_bytes = next_total_samples.saturating_mul(size_of::<f32>());
-        let combined_bytes = out_bytes
-            .checked_add(scratch_bytes)
-            .ok_or(AudioError::MemoryLimitExceeded {
-                needed: None,
-                max: limits.max_bytes,
-            })?;
-        limits.check_bytes(combined_bytes)?;
-        if scratch.len() < frame_samples {
-            let min_keep = out.len().max(initial_out_cap);
-            if out.capacity() > min_keep
-                && out.capacity().saturating_mul(size_of::<f32>()).saturating_add(scratch_bytes)
-                    > limits.max_bytes
-            {
-                out.shrink_to(min_keep);
-            }
-            let extra = frame_samples - scratch.len();
-            try_reserve_exact(&mut scratch, extra)?;
-            scratch.resize(frame_samples, 0);
-        }
-
-        for ch in 0..channels {
-            let extra_bit = u32::from(header.assignment.is_side_channel(ch));
-            let subframe_bps = u32::from(header.bits_per_sample) + extra_bit;
-            let start = ch * header.block_size;
-            decode_subframe(
-                &mut reader,
-                header.block_size,
-                subframe_bps,
-                &mut scratch[start..start + header.block_size],
-            )?;
-        }
-
-        reader.align_to_byte_zero()?;
-        let body_end = reader.byte_pos();
-        let expected_crc16 = reader.read_u16_be()?;
-        if crc16(&bytes[frame_start..body_end]) != expected_crc16 {
-            return Err(AudioError::ChecksumMismatch);
-        }
-        // RFC 9639 §8.2: only the final frame may be shorter than min_block_size.
-        if !reader.is_at_end() && header.block_size < usize::from(info.min_block_size) {
-            return Err(AudioError::InvalidHeader);
-        }
-
-        decorrelate(
-            header.assignment,
-            header.block_size,
-            header.bits_per_sample,
-            &mut scratch[..frame_samples],
+        decode_frame_body(
+            &mut reader,
+            bytes,
+            frame_start,
+            &info,
+            &header,
+            limits,
+            decoded_frames,
+            initial_out_cap,
+            expected_samples,
+            false,
+            &mut scratch,
+            out,
         )?;
-
-        let mut max_out = limits.max_bytes.saturating_sub(scratch_bytes) / size_of::<f32>();
-        if let Some(exp) = expected_samples {
-            max_out = max_out.min(exp);
-        }
-        if out.is_empty() {
-            if let Some(exp) = expected_samples {
-                let initial = exp.min(MAX_INITIAL_PREALLOC_SAMPLES).min(max_out).max(next_total_samples);
-                try_reserve_exact(out, initial)?;
-            }
-        }
-        let additional = next_total_samples - out.len();
-        try_reserve_bounded(out, additional, max_out)?;
-
-        let scale = 1.0f64 / ((1u64 << (header.bits_per_sample - 1)) as f64);
-        for i in 0..header.block_size {
-            for ch in 0..channels {
-                let sample = scratch[ch * header.block_size + i];
-                let norm = ((sample as f64) * scale) as f32;
-                out.push(norm.clamp(-1.0, 1.0));
-            }
-        }
         decoded_frames = next_frames;
         cursor = next_cursor;
     }
@@ -271,8 +197,197 @@ pub fn decode_flac_into(
     Ok(info)
 }
 
+/// Decodes a single raw RFC 9639 FLAC frame payload (as carried in Ogg-FLAC, Matroska `A_FLAC`,
+/// or ISO BMFF `fLaC` packets) and appends interleaved `f32` samples in `[-1.0, 1.0]` to `out`.
+///
+/// Reuses `scratch` across calls to avoid per-frame allocations. Returns the number of decoded
+/// PCM frames per channel appended (`block_size`).
+pub fn decode_flac_frame(
+    frame: &[u8],
+    info: &FlacStreamInfo,
+    limits: &DecodeLimits,
+    scratch: &mut Vec<i64>,
+    out: &mut Vec<f32>,
+) -> Result<usize, AudioError> {
+    limits.validate_stream(info.sample_rate, info.channels)?;
+    if frame.is_empty() {
+        return Err(AudioError::UnexpectedEof);
+    }
+    let mut reader = BitReader::new(frame, 0);
+    let header = parse_frame_header(&mut reader, frame, 0, info)?;
+    validate_frame_header(&header, info)?;
+    let channels = usize::from(info.channels);
+    let decoded_frames = (out.len() / channels) as u64;
+    decode_frame_body(
+        &mut reader,
+        frame,
+        0,
+        info,
+        &header,
+        limits,
+        decoded_frames,
+        out.len(),
+        None,
+        true,
+        scratch,
+        out,
+    )?;
+    Ok(header.block_size)
+}
+
+/// Decodes a sequence of raw RFC 9639 FLAC frame payloads into `out`, clearing any previous
+/// contents. Returns the total number of decoded PCM frames per channel.
+pub fn decode_flac_packets<'a, I>(
+    packets: I,
+    info: &FlacStreamInfo,
+    limits: &DecodeLimits,
+    out: &mut Vec<f32>,
+) -> Result<u64, AudioError>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    limits.validate_stream(info.sample_rate, info.channels)?;
+    out.clear();
+    let mut scratch = Vec::new();
+    let mut total = 0u64;
+    for packet in packets {
+        let frames = decode_flac_frame(packet, info, limits, &mut scratch, out)?;
+        total = total.checked_add(frames as u64).ok_or(AudioError::FramesExceeded {
+            frames: u64::MAX,
+            max: limits.max_frames,
+        })?;
+    }
+    Ok(total)
+}
+
+#[inline]
+fn validate_frame_header(header: &FrameHeader, info: &FlacStreamInfo) -> Result<(), AudioError> {
+    if header.assignment.channels() != info.channels
+        || header.sample_rate != info.sample_rate
+        || header.block_size > usize::from(info.max_block_size)
+    {
+        return Err(AudioError::InvalidHeader);
+    }
+    Ok(())
+}
+
+fn decode_frame_body(
+    reader: &mut BitReader<'_>,
+    bytes: &[u8],
+    frame_start: usize,
+    info: &FlacStreamInfo,
+    header: &FrameHeader,
+    limits: &DecodeLimits,
+    decoded_frames: u64,
+    initial_out_cap: usize,
+    expected_samples: Option<usize>,
+    single_packet: bool,
+    scratch: &mut Vec<i64>,
+    out: &mut Vec<f32>,
+) -> Result<(), AudioError> {
+    let channels = usize::from(info.channels);
+    let next_frames = decoded_frames
+        .checked_add(header.block_size as u64)
+        .ok_or(AudioError::MemoryLimitExceeded {
+            needed: None,
+            max: limits.max_bytes,
+        })?;
+    let next_total_samples = limits.checked_sample_count(next_frames, info.channels)?;
+    let frame_samples = header.block_size * channels;
+    let scratch_samples = scratch.len().max(frame_samples);
+    let scratch_bytes = scratch_samples
+        .checked_mul(size_of::<i64>())
+        .ok_or(AudioError::MemoryLimitExceeded {
+            needed: None,
+            max: limits.max_bytes,
+        })?;
+    let out_bytes = next_total_samples.saturating_mul(size_of::<f32>());
+    let combined_bytes = out_bytes
+        .checked_add(scratch_bytes)
+        .ok_or(AudioError::MemoryLimitExceeded {
+            needed: None,
+            max: limits.max_bytes,
+        })?;
+    limits.check_bytes(combined_bytes)?;
+    if scratch.len() < frame_samples {
+        let min_keep = out.len().max(initial_out_cap);
+        if out.capacity() > min_keep
+            && out
+                .capacity()
+                .saturating_mul(size_of::<f32>())
+                .saturating_add(scratch_bytes)
+                > limits.max_bytes
+        {
+            out.shrink_to(min_keep);
+        }
+        let extra = frame_samples - scratch.len();
+        try_reserve_exact(scratch, extra)?;
+        scratch.resize(frame_samples, 0);
+    }
+
+    for ch in 0..channels {
+        let extra_bit = u32::from(header.assignment.is_side_channel(ch));
+        let subframe_bps = u32::from(header.bits_per_sample) + extra_bit;
+        let start = ch * header.block_size;
+        decode_subframe(
+            reader,
+            header.block_size,
+            subframe_bps,
+            &mut scratch[start..start + header.block_size],
+        )?;
+    }
+
+    reader.align_to_byte_zero()?;
+    let body_end = reader.byte_pos();
+    let expected_crc16 = reader.read_u16_be()?;
+    if crc16(&bytes[frame_start..body_end]) != expected_crc16 {
+        return Err(AudioError::ChecksumMismatch);
+    }
+    if single_packet {
+        if !reader.is_at_end() {
+            return Err(AudioError::InvalidData);
+        }
+    } else if !reader.is_at_end() && header.block_size < usize::from(info.min_block_size) {
+        // RFC 9639 §8.2: only the final frame may be shorter than min_block_size.
+        return Err(AudioError::InvalidHeader);
+    }
+
+    decorrelate(
+        header.assignment,
+        header.block_size,
+        header.bits_per_sample,
+        &mut scratch[..frame_samples],
+    )?;
+
+    let mut max_out = limits.max_bytes.saturating_sub(scratch_bytes) / size_of::<f32>();
+    if let Some(exp) = expected_samples {
+        max_out = max_out.min(exp);
+    }
+    if out.is_empty()
+        && let Some(exp) = expected_samples
+    {
+        let initial = exp
+            .min(MAX_INITIAL_PREALLOC_SAMPLES)
+            .min(max_out)
+            .max(next_total_samples);
+        try_reserve_exact(out, initial)?;
+    }
+    let additional = next_total_samples - out.len();
+    try_reserve_bounded(out, additional, max_out)?;
+
+    let scale = 1.0f64 / ((1u64 << (header.bits_per_sample - 1)) as f64);
+    for i in 0..header.block_size {
+        for ch in 0..channels {
+            let sample = scratch[ch * header.block_size + i];
+            let norm = ((sample as f64) * scale) as f32;
+            out.push(norm.clamp(-1.0, 1.0));
+        }
+    }
+    Ok(())
+}
+
 /// Parses a 34-byte `STREAMINFO` metadata block payload.
-pub(crate) fn parse_stream_info(payload: &[u8]) -> Result<FlacStreamInfo, AudioError> {
+pub fn parse_stream_info(payload: &[u8]) -> Result<FlacStreamInfo, AudioError> {
     if payload.len() != STREAMINFO_LEN {
         return Err(AudioError::InvalidHeader);
     }
@@ -328,7 +443,13 @@ fn parse_headers(bytes: &[u8]) -> Result<(FlacStreamInfo, usize), AudioError> {
     if &bytes[..4] != b"fLaC" {
         return Err(AudioError::InvalidSignature);
     }
-    let mut pos = 4usize;
+    let (info, consumed) = parse_metadata_blocks(&bytes[4..])?;
+    Ok((info, 4 + consumed))
+}
+
+/// Parses a sequence of RFC 9639 metadata blocks starting at `bytes[0]` (without `fLaC` magic).
+pub(crate) fn parse_metadata_blocks(bytes: &[u8]) -> Result<(FlacStreamInfo, usize), AudioError> {
+    let mut pos = 0usize;
     let mut stream_info: Option<FlacStreamInfo> = None;
 
     loop {

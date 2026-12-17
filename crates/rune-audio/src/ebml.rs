@@ -16,6 +16,8 @@ use core::mem::size_of;
 
 use crate::error::{AudioError, DecodeLimits, try_reserve_exact};
 
+pub use crate::container::decode_pcm_packet;
+
 use self::wire::{
     ID_BLOCK_GROUP, ID_CLUSTER, ID_CLUSTER_TIMESTAMP, ID_CRC32, ID_INFO, ID_SEGMENT,
     ID_SIMPLE_BLOCK, ID_TRACKS, ID_VOID, checked_slice_end, enter_depth, is_level0_id,

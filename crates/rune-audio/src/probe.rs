@@ -17,6 +17,8 @@ pub enum AudioFormat {
     Mp3,
     /// ISO Base Media File Format container (`ftyp` box, such as `.m4a` or `.mp4`).
     Mp4,
+    /// MPEG-2/MPEG-4 ADTS-framed AAC elementary stream.
+    Aac,
     /// Format could not be identified from its leading bytes.
     Unknown,
 }
@@ -44,6 +46,9 @@ pub fn probe(bytes: &[u8]) -> AudioFormat {
     }
     if is_mp3(bytes) {
         return AudioFormat::Mp3;
+    }
+    if is_adts(bytes) {
+        return AudioFormat::Aac;
     }
     AudioFormat::Unknown
 }
@@ -93,4 +98,12 @@ fn is_mp3(bytes: &[u8]) -> bool {
         }
     }
     true
+}
+
+#[inline]
+fn is_adts(bytes: &[u8]) -> bool {
+    bytes.len() >= crate::aac::ADTS_HEADER_LEN
+        && bytes[0] == 0xFF
+        && (bytes[1] & 0xF6) == 0xF0
+        && crate::aac::AdtsHeader::parse(bytes).is_ok()
 }

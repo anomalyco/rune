@@ -9,6 +9,7 @@ use core::mem;
 
 use crate::error::{AudioError, DecodeLimits, try_reserve_bounded, try_reserve_exact};
 
+pub(crate) use self::ident::parse_ogg_flac_head;
 pub use self::ident::{
     OggCodec, OggStreamInfo, OpusHead, VorbisHead, identify_packet, parse_opus_head,
     parse_vorbis_head, probe_ogg, probe_ogg_with_limits,

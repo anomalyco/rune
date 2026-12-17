@@ -239,3 +239,129 @@ pub(crate) fn try_reserve_bounded<T>(
     buf.try_reserve_exact(target_cap - buf.len())
         .map_err(|_| AudioError::OutOfMemory)
 }
+
+impl From<crate::aac::AacError> for AudioError {
+    fn from(err: crate::aac::AacError) -> Self {
+        use crate::aac::AacError;
+        match err {
+            AacError::UnexpectedEof => Self::UnexpectedEof,
+            AacError::InvalidSync => Self::InvalidSignature,
+            AacError::InvalidHeader => Self::InvalidHeader,
+            AacError::InvalidData => Self::InvalidData,
+            AacError::UnsupportedFormat => Self::UnsupportedFormat,
+            AacError::OutOfMemory => Self::OutOfMemory,
+        }
+    }
+}
+
+impl From<crate::mp3::Mp3Error> for AudioError {
+    fn from(err: crate::mp3::Mp3Error) -> Self {
+        map_mp3_err(err, &DecodeLimits::default())
+    }
+}
+
+impl From<crate::mp4::Mp4Error> for AudioError {
+    fn from(err: crate::mp4::Mp4Error) -> Self {
+        map_mp4_err(err, &DecodeLimits::default())
+    }
+}
+
+impl From<crate::vorbis::VorbisError> for AudioError {
+    fn from(err: crate::vorbis::VorbisError) -> Self {
+        map_vorbis_err(err, &DecodeLimits::default())
+    }
+}
+
+impl From<crate::opus::OpusError> for AudioError {
+    fn from(err: crate::opus::OpusError) -> Self {
+        use crate::opus::OpusError;
+        match err {
+            OpusError::EmptyPacket | OpusError::TruncatedPacket => Self::UnexpectedEof,
+            OpusError::InvalidFrameCount
+            | OpusError::InvalidFrameLength
+            | OpusError::FrameTooLarge
+            | OpusError::PacketTooLong => Self::InvalidData,
+        }
+    }
+}
+
+impl From<crate::opus::SilkError> for AudioError {
+    fn from(err: crate::opus::SilkError) -> Self {
+        use crate::opus::SilkError;
+        match err {
+            SilkError::InvalidChannels
+            | SilkError::InvalidFrameDuration
+            | SilkError::InvalidHybridConfig => Self::InvalidHeader,
+            SilkError::BufferTooSmall => Self::InvalidData,
+        }
+    }
+}
+
+impl From<crate::opus::CeltError> for AudioError {
+    fn from(err: crate::opus::CeltError) -> Self {
+        use crate::opus::CeltError;
+        match err {
+            CeltError::InvalidChannels
+            | CeltError::InvalidFrameSize
+            | CeltError::InvalidBandRange => Self::InvalidHeader,
+            CeltError::FrameTooLarge
+            | CeltError::OutputTooSmall
+            | CeltError::BitReaderOverrun => Self::InvalidData,
+            CeltError::OutOfMemory => Self::OutOfMemory,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn map_mp3_err(err: crate::mp3::Mp3Error, limits: &DecodeLimits) -> AudioError {
+    use crate::mp3::Mp3Error;
+    match err {
+        Mp3Error::UnexpectedEof => AudioError::UnexpectedEof,
+        Mp3Error::InvalidHeader => AudioError::InvalidHeader,
+        Mp3Error::InvalidData => AudioError::InvalidData,
+        Mp3Error::UnsupportedFormat => AudioError::UnsupportedFormat,
+        Mp3Error::FramesExceeded => AudioError::FramesExceeded {
+            frames: limits.max_frames.saturating_add(1),
+            max: limits.max_frames,
+        },
+        Mp3Error::MemoryLimitExceeded => AudioError::MemoryLimitExceeded {
+            needed: None,
+            max: limits.max_bytes,
+        },
+        Mp3Error::OutOfMemory => AudioError::OutOfMemory,
+    }
+}
+
+#[inline]
+pub(crate) fn map_mp4_err(err: crate::mp4::Mp4Error, limits: &DecodeLimits) -> AudioError {
+    use crate::mp4::Mp4Error;
+    match err {
+        Mp4Error::UnexpectedEof => AudioError::UnexpectedEof,
+        Mp4Error::InvalidSignature => AudioError::InvalidSignature,
+        Mp4Error::InvalidBox | Mp4Error::NestingTooDeep => AudioError::InvalidChunk,
+        Mp4Error::MissingBox | Mp4Error::NoAudioTrack => AudioError::MissingData,
+        Mp4Error::Unsupported => AudioError::UnsupportedFormat,
+        Mp4Error::LimitExceeded => AudioError::FramesExceeded {
+            frames: limits.max_frames.saturating_add(1),
+            max: limits.max_frames,
+        },
+        Mp4Error::OutOfMemory => AudioError::OutOfMemory,
+    }
+}
+
+#[inline]
+pub(crate) fn map_vorbis_err(err: crate::vorbis::VorbisError, limits: &DecodeLimits) -> AudioError {
+    use crate::vorbis::VorbisError;
+    match err {
+        VorbisError::UnexpectedEof => AudioError::UnexpectedEof,
+        VorbisError::InvalidSignature => AudioError::InvalidSignature,
+        VorbisError::InvalidHeader | VorbisError::InvalidCodebook => AudioError::InvalidHeader,
+        VorbisError::InvalidPacket => AudioError::InvalidData,
+        VorbisError::Unsupported => AudioError::UnsupportedFormat,
+        VorbisError::LimitExceeded => AudioError::MemoryLimitExceeded {
+            needed: None,
+            max: limits.max_bytes,
+        },
+        VorbisError::OutOfMemory => AudioError::OutOfMemory,
+    }
+}

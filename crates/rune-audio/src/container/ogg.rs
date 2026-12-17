@@ -1,0 +1,324 @@
+//! Ogg container audio decoding (Opus, Vorbis, and FLAC-in-Ogg) with granule-position trimming.
+
+use alloc::vec::Vec;
+
+use crate::AudioInfo;
+use crate::error::{AudioError, DecodeLimits, map_vorbis_err};
+use crate::flac;
+use crate::ogg::{
+    self, OggCodec, OggPacketReader, parse_ogg_flac_head, parse_opus_head, parse_vorbis_head,
+};
+use crate::opus::{self, OpusDecoder};
+use crate::probe::AudioFormat;
+use crate::vorbis::VorbisDecoder;
+
+use super::{
+    checked_add_frames, max_samples_for, opus_packet_frames, overflow_err, reserve_audio_samples,
+};
+
+pub(super) fn decode_ogg(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    apply_trim: bool,
+    out: &mut Vec<f32>,
+) -> Result<(AudioInfo, u64, u64), AudioError> {
+    if bytes.is_empty() {
+        return Err(AudioError::MissingData);
+    }
+    let mut reader = OggPacketReader::with_limits(bytes, *limits);
+    let mut selected = None;
+    let mut saw_bos = false;
+    while let Some(pkt) = reader.next_packet()? {
+        if !pkt.is_bos {
+            break;
+        }
+        saw_bos = true;
+        let codec = ogg::identify_packet(&pkt.data);
+        if matches!(codec, OggCodec::Opus | OggCodec::Vorbis | OggCodec::Flac) {
+            selected = Some((codec, pkt));
+            break;
+        }
+    }
+    let Some((codec, bos)) = selected else {
+        return Err(if saw_bos {
+            AudioError::UnsupportedFormat
+        } else {
+            AudioError::MissingData
+        });
+    };
+    out.clear();
+    match codec {
+        OggCodec::Opus => decode_ogg_opus(
+            &mut reader,
+            bos.serial,
+            &bos.data,
+            bos.is_eos,
+            limits,
+            apply_trim,
+            out,
+        ),
+        OggCodec::Vorbis => decode_ogg_vorbis(
+            &mut reader,
+            bos.serial,
+            &bos.data,
+            bos.is_eos,
+            limits,
+            apply_trim,
+            out,
+        ),
+        OggCodec::Flac => decode_ogg_flac(
+            &mut reader,
+            bos.serial,
+            &bos.data,
+            bos.is_eos,
+            limits,
+            apply_trim,
+            out,
+        ),
+        OggCodec::Unknown => Err(AudioError::UnsupportedFormat),
+    }
+}
+
+fn decode_ogg_opus(
+    reader: &mut OggPacketReader<'_>,
+    serial: u32,
+    bos: &[u8],
+    bos_is_eos: bool,
+    limits: &DecodeLimits,
+    apply_trim: bool,
+    out: &mut Vec<f32>,
+) -> Result<(AudioInfo, u64, u64), AudioError> {
+    let head = parse_opus_head(bos)?;
+    let ch_u16 = u16::from(head.channels);
+    let ch = usize::from(head.channels);
+    limits.validate_stream(opus::SAMPLE_RATE_HZ, ch_u16)?;
+    let mut dec = OpusDecoder::from_head(head)?;
+    if bos_is_eos {
+        return Err(AudioError::MissingData);
+    }
+    let max_samples = max_samples_for(limits, ch_u16);
+    let mut saw_tags = false;
+    let mut decoded_frames = 0u64;
+    let mut leading_trimmed = 0u64;
+    let mut last_granule: Option<u64> = None;
+
+    while let Some(pkt) = reader.next_packet()? {
+        if pkt.serial != serial {
+            continue;
+        }
+        if !saw_tags {
+            if !pkt.data.starts_with(b"OpusTags") {
+                return Err(AudioError::InvalidHeader);
+            }
+            saw_tags = true;
+            if pkt.is_eos {
+                break;
+            }
+            continue;
+        }
+        let pkt_frames = opus_packet_frames(&pkt.data, dec.last_frame_size())?;
+        decoded_frames = checked_add_frames(decoded_frames, pkt_frames as u64, limits)?;
+        let write_frames = if apply_trim {
+            pkt_frames.saturating_sub(dec.skip_remaining())
+        } else {
+            pkt_frames
+        };
+        let add_samples = write_frames
+            .checked_mul(ch)
+            .ok_or_else(|| overflow_err(limits))?;
+        reserve_audio_samples(out, add_samples, limits, max_samples)?;
+        if apply_trim {
+            let (_written, skipped) = dec.decode_packet_with_skip(&pkt.data, out)?;
+            leading_trimmed = leading_trimmed.saturating_add(skipped as u64);
+        } else {
+            let _written = dec.decode_packet(&pkt.data, out)?;
+        }
+        if pkt.granule_position.is_some() {
+            last_granule = pkt.granule_position;
+        }
+        if pkt.is_eos {
+            break;
+        }
+    }
+    if !saw_tags {
+        return Err(AudioError::MissingData);
+    }
+    let mut trailing_trimmed = 0u64;
+    if apply_trim && let Some(end_granule) = last_granule {
+        let keep = end_granule.saturating_sub(u64::from(head.pre_skip));
+        let kept = (out.len() / ch) as u64;
+        if keep > 0 && keep < kept {
+            trailing_trimmed = kept - keep;
+            out.truncate((keep as usize) * ch);
+        }
+    }
+    let info = AudioInfo {
+        format: AudioFormat::Ogg,
+        sample_rate: opus::SAMPLE_RATE_HZ,
+        channels: ch_u16,
+        bits_per_sample: None,
+        total_frames: Some((out.len() / ch) as u64),
+    };
+    Ok((info, leading_trimmed, trailing_trimmed))
+}
+
+fn decode_ogg_vorbis(
+    reader: &mut OggPacketReader<'_>,
+    serial: u32,
+    ident: &[u8],
+    bos_is_eos: bool,
+    limits: &DecodeLimits,
+    apply_trim: bool,
+    out: &mut Vec<f32>,
+) -> Result<(AudioInfo, u64, u64), AudioError> {
+    let head = parse_vorbis_head(ident)?;
+    let ch_u16 = u16::from(head.channels);
+    let ch = usize::from(head.channels);
+    limits.validate_stream(head.sample_rate, ch_u16)?;
+    if bos_is_eos {
+        return Err(AudioError::MissingData);
+    }
+
+    let mut comment: Option<Vec<u8>> = None;
+    let mut setup: Option<Vec<u8>> = None;
+    let mut headers_ended = false;
+    while let Some(pkt) = reader.next_packet()? {
+        if pkt.serial != serial {
+            continue;
+        }
+        if comment.is_none() {
+            comment = Some(pkt.data);
+            if pkt.is_eos {
+                return Err(AudioError::MissingData);
+            }
+        } else {
+            headers_ended = pkt.is_eos;
+            setup = Some(pkt.data);
+            break;
+        }
+    }
+    let (Some(comment), Some(setup)) = (comment, setup) else {
+        return Err(AudioError::MissingData);
+    };
+    let mut dec = VorbisDecoder::from_headers(ident, &comment, &setup)
+        .map_err(|e| map_vorbis_err(e, limits))?;
+    let max_samples = max_samples_for(limits, ch_u16);
+    let mut pkt_buf = Vec::new();
+    let mut decoded_frames = 0u64;
+    let mut last_granule: Option<u64> = None;
+
+    if !headers_ended {
+        while let Some(pkt) = reader.next_packet()? {
+            if pkt.serial != serial {
+                continue;
+            }
+            pkt_buf.clear();
+            let frames = dec
+                .decode_packet(&pkt.data, &mut pkt_buf)
+                .map_err(|e| map_vorbis_err(e, limits))?;
+            decoded_frames = checked_add_frames(decoded_frames, frames as u64, limits)?;
+            if !pkt_buf.is_empty() {
+                reserve_audio_samples(out, pkt_buf.len(), limits, max_samples)?;
+                out.extend_from_slice(&pkt_buf);
+            }
+            if pkt.granule_position.is_some() {
+                last_granule = pkt.granule_position;
+            }
+            if pkt.is_eos {
+                break;
+            }
+        }
+    }
+
+    let trailing_trimmed = truncate_end_granule(out, ch, apply_trim, last_granule);
+    let info = AudioInfo {
+        format: AudioFormat::Ogg,
+        sample_rate: head.sample_rate,
+        channels: ch_u16,
+        bits_per_sample: None,
+        total_frames: Some((out.len() / ch) as u64),
+    };
+    Ok((info, 0, trailing_trimmed))
+}
+
+fn decode_ogg_flac(
+    reader: &mut OggPacketReader<'_>,
+    serial: u32,
+    bos: &[u8],
+    bos_is_eos: bool,
+    limits: &DecodeLimits,
+    apply_trim: bool,
+    out: &mut Vec<f32>,
+) -> Result<(AudioInfo, u64, u64), AudioError> {
+    let flac_info = parse_ogg_flac_head(bos)?;
+    let ch = usize::from(flac_info.channels);
+    limits.validate_stream(flac_info.sample_rate, flac_info.channels)?;
+    let mut skip_headers = u16::from_be_bytes([bos[7], bos[8]]);
+    let mut scan_until_last = skip_headers == 0 && (bos[13] & 0x80) == 0;
+    let mut scratch = Vec::new();
+    let mut last_granule: Option<u64> = None;
+
+    if !bos_is_eos {
+        while let Some(pkt) = reader.next_packet()? {
+            if pkt.serial != serial {
+                continue;
+            }
+            if skip_headers > 0 {
+                let _is_last = validate_ogg_flac_meta(&pkt.data)?;
+                skip_headers -= 1;
+            } else if scan_until_last {
+                if validate_ogg_flac_meta(&pkt.data)? {
+                    scan_until_last = false;
+                }
+            } else {
+                let _frames =
+                    flac::decode_flac_frame(&pkt.data, &flac_info, limits, &mut scratch, out)?;
+                if pkt.granule_position.is_some() {
+                    last_granule = pkt.granule_position;
+                }
+            }
+            if pkt.is_eos {
+                break;
+            }
+        }
+    }
+    if skip_headers > 0 || scan_until_last {
+        return Err(AudioError::MissingData);
+    }
+    let trailing_trimmed = truncate_end_granule(out, ch, apply_trim, last_granule);
+    let info = AudioInfo {
+        format: AudioFormat::Ogg,
+        sample_rate: flac_info.sample_rate,
+        channels: flac_info.channels,
+        bits_per_sample: Some(flac_info.bits_per_sample),
+        total_frames: Some((out.len() / ch) as u64),
+    };
+    Ok((info, 0, trailing_trimmed))
+}
+
+#[inline]
+fn truncate_end_granule(
+    out: &mut Vec<f32>,
+    ch: usize,
+    apply_trim: bool,
+    last_granule: Option<u64>,
+) -> u64 {
+    if apply_trim && let Some(end_granule) = last_granule {
+        let kept = (out.len() / ch) as u64;
+        if end_granule > 0 && end_granule < kept {
+            out.truncate((end_granule as usize) * ch);
+            return kept - end_granule;
+        }
+    }
+    0
+}
+
+#[inline]
+fn validate_ogg_flac_meta(packet: &[u8]) -> Result<bool, AudioError> {
+    let &head = packet.first().ok_or(AudioError::InvalidHeader)?;
+    let block_type = head & 0x7F;
+    if block_type == 0 || block_type == 127 {
+        return Err(AudioError::InvalidHeader);
+    }
+    Ok((head & 0x80) != 0)
+}
