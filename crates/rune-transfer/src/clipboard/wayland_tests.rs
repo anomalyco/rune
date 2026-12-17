@@ -665,17 +665,16 @@ mod data_control_keep_alive_tests {
         if !wayland_available() {
             return;
         }
-        use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
         use rune_core::linux_wayland::protocol::{wl_callback, wl_registry};
         use rune_core::linux_wayland::{Dispatch, QueueHandle};
 
         struct SyncState;
-        impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for SyncState {
+        impl Dispatch<wl_registry::WlRegistry, ()> for SyncState {
             fn event(
                 _: &mut Self,
                 _: &wl_registry::WlRegistry,
                 _: wl_registry::Event,
-                _: &GlobalListContents,
+                _: &(),
                 _: &Connection,
                 _: &QueueHandle<Self>,
             ) {
@@ -697,11 +696,14 @@ mod data_control_keep_alive_tests {
         }
 
         let mock = MockCompositor::with_seat_version("", 4);
-        mock.set_ignore_sync_after(Some(1));
+        // Stall on the very first wl_display.sync (answer zero syncs).
+        mock.set_ignore_sync_after(Some(0));
         let conn = mock.connect().expect("connect mock compositor");
         let started = rune_core::time::now();
         let worker = std::thread::spawn(move || {
-            let (globals, mut queue) = registry_queue_init::<SyncState>(&conn).unwrap();
+            let mut queue = conn.new_event_queue::<SyncState>();
+            let qh = queue.handle();
+            let registry = conn.display().get_registry(&qh, ());
             let mut state = SyncState;
             let ok = super::super::protocol::roundtrip_bounded(
                 &conn,
@@ -709,7 +711,7 @@ mod data_control_keep_alive_tests {
                 &mut state,
                 Duration::from_millis(60),
             );
-            drop((queue, globals, conn));
+            drop((registry, queue, conn));
             ok
         });
         let ok = worker.join().expect("roundtrip thread should join cleanly");
@@ -717,6 +719,6 @@ mod data_control_keep_alive_tests {
         assert!(!ok, "stalled compositor sync must fail via bounded timeout");
         assert!(elapsed < Duration::from_secs(1), "bounded roundtrip took {elapsed:?}");
         assert!(mock.wait_disconnects(1, Duration::from_secs(2)));
-        assert!(mock.sync_count() >= 2);
+        assert!(mock.sync_count() >= 1);
     }
 }

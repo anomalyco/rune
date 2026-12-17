@@ -513,10 +513,15 @@ pub(crate) fn unpack_cf_html(raw: &[u8]) -> Option<String> {
     let text = if nul_or_end > MAX_ENVELOPE_BYTES {
         match std::str::from_utf8(&raw[..MAX_ENVELOPE_BYTES]) {
             Ok(text) => text,
-            Err(err)
-                if err.error_len().is_none() && (raw[MAX_ENVELOPE_BYTES] & 0xC0) == 0x80 =>
-            {
-                std::str::from_utf8(&raw[..err.valid_up_to()]).ok()?
+            Err(err) if err.error_len().is_none() => {
+                let valid = err.valid_up_to();
+                let tail = &raw[valid..raw.len().min(valid + 4)];
+                let starts_valid = match std::str::from_utf8(tail) {
+                    Ok(_) => true,
+                    Err(tail_err) => tail_err.valid_up_to() > 0,
+                };
+                if !starts_valid { return None; }
+                std::str::from_utf8(&raw[..valid]).ok()?
             }
             Err(_) => return None,
         }

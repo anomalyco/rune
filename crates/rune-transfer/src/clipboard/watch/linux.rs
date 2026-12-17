@@ -11,15 +11,17 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use rune_core::fx::FxHashMap;
-use rune_core::linux_wayland::globals::{GlobalList, registry_queue_init};
+use rune_core::linux_wayland::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
 use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::{Connection, EventQueue, Proxy, QueueHandle};
+use rune_core::linux_wayland::wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 use super::{EmitFn, LinuxRevisionGuard, SelectionTracker};
 use crate::clipboard::lock;
 use crate::clipboard::offer::SelectionKind;
 use crate::clipboard::wayland::protocol::{
-    DataControlDevice, DataControlHandler, DataControlManager, DataControlOffer, bind_seats,
+    DataControlDevice, DataControlHandler, DataControlManager, DataControlOffer,
     impl_data_control_dispatch, poll_queue, roundtrip_bounded,
 };
 use crate::pipe::drain_queue;
@@ -147,7 +149,10 @@ enum WaylandAttempt {
 }
 
 struct WlWatchState {
-    manager: DataControlManager,
+    manager: Option<DataControlManager>,
+    ext_manager: Option<(u32, u32)>,
+    zwlr_manager: Option<(u32, u32)>,
+    pending_seats: Vec<(u32, u32)>,
     seats: FxHashMap<u32, (WlSeat, DataControlDevice)>,
     pending_offers: FxHashMap<u32, DataControlOffer>,
     tracker: SelectionTracker,
@@ -157,6 +162,45 @@ struct WlWatchState {
 }
 
 impl WlWatchState {
+    fn new(emit: EmitFn) -> Self {
+        Self {
+            manager: None,
+            ext_manager: None,
+            zwlr_manager: None,
+            pending_seats: Vec::new(),
+            seats: FxHashMap::default(),
+            pending_offers: FxHashMap::default(),
+            tracker: SelectionTracker::default(),
+            ready: false,
+            emit,
+            revision: None,
+        }
+    }
+
+    fn bind_initial(&mut self, registry: &WlRegistry, qh: &QueueHandle<Self>) -> bool {
+        let manager = if let Some((name, _)) = self.ext_manager.take() {
+            DataControlManager::Ext(registry.bind::<ExtDataControlManagerV1, (), _>(name, 1, qh, ()))
+        } else if let Some((name, version)) = self.zwlr_manager.take() {
+            DataControlManager::Zwlr(registry.bind::<ZwlrDataControlManagerV1, (), _>(
+                name,
+                version.min(2),
+                qh,
+                (),
+            ))
+        } else {
+            self.pending_seats.clear();
+            return false;
+        };
+        self.zwlr_manager = None;
+        self.manager = Some(manager);
+        let seats = std::mem::take(&mut self.pending_seats);
+        for (name, version) in seats {
+            let seat = registry.bind::<WlSeat, u32, _>(name, version.min(5), qh, name);
+            self.add_seat(name, seat, qh);
+        }
+        true
+    }
+
     fn consume_offer(&mut self, offer: Option<DataControlOffer>) -> bool {
         let Some(offer) = offer else {
             return false;
@@ -194,13 +238,21 @@ impl WlWatchState {
                 seat.release();
             }
         }
-        self.manager.destroy();
+        if let Some(manager) = self.manager.take() {
+            manager.destroy();
+        }
     }
 }
 
 impl DataControlHandler for WlWatchState {
     fn add_seat(&mut self, seat_id: u32, seat: WlSeat, qh: &QueueHandle<Self>) {
-        let device = self.manager.get_device(&seat, qh, seat_id);
+        let Some(manager) = &self.manager else {
+            if seat.version() >= 5 {
+                seat.release();
+            }
+            return;
+        };
+        let device = manager.get_device(&seat, qh, seat_id);
         if let Some((old_seat, old_dev)) = self.seats.insert(seat_id, (seat, device)) {
             old_dev.destroy();
             if old_seat.version() >= 5 {
@@ -231,6 +283,50 @@ impl DataControlHandler for WlWatchState {
         match kind {
             SelectionKind::Clipboard => self.on_clipboard_selection(seat_id, offer),
             SelectionKind::Primary => self.on_primary_selection(offer),
+        }
+    }
+}
+
+impl Dispatch<WlRegistry, ()> for WlWatchState {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global { name, interface, version } => {
+                if state.manager.is_some() {
+                    if interface == WlSeat::interface().name {
+                        let seat = registry.bind::<WlSeat, u32, _>(name, version.min(5), qh, name);
+                        DataControlHandler::add_seat(state, name, seat, qh);
+                    }
+                } else if interface == ExtDataControlManagerV1::interface().name && version >= 1 {
+                    state.ext_manager.get_or_insert((name, version));
+                } else if interface == ZwlrDataControlManagerV1::interface().name && version >= 1 {
+                    state.zwlr_manager.get_or_insert((name, version));
+                } else if interface == WlSeat::interface().name {
+                    state.pending_seats.push((name, version));
+                }
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                if state.manager.is_some() {
+                    if DataControlHandler::has_seat(state, name) {
+                        DataControlHandler::remove_seat(state, name);
+                    }
+                } else {
+                    if state.ext_manager.is_some_and(|(n, _)| n == name) {
+                        state.ext_manager = None;
+                    }
+                    if state.zwlr_manager.is_some_and(|(n, _)| n == name) {
+                        state.zwlr_manager = None;
+                    }
+                    state.pending_seats.retain(|&(n, _)| n != name);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -268,26 +364,21 @@ fn start_wayland_with(
                 ready_tx.send(WlReady::NotRunning).ok();
                 return;
             };
-            let Ok((globals, mut queue)) = registry_queue_init::<WlWatchState>(&conn) else {
+            let mut queue = conn.new_event_queue::<WlWatchState>();
+            let qh = queue.handle();
+            let registry = conn.display().get_registry(&qh, ());
+            let mut state = WlWatchState::new(emit);
+            let deadline = rune_core::time::now() + roundtrip_timeout;
+            if !roundtrip_bounded(&conn, &mut queue, &mut state, roundtrip_timeout) {
                 ready_tx.send(WlReady::NotRunning).ok();
                 return;
-            };
-            let qh = queue.handle();
-            let Some(manager) = DataControlManager::bind(&globals, &qh) else {
+            }
+            if !state.bind_initial(&registry, &qh) {
                 ready_tx.send(WlReady::FocusedOnly).ok();
                 return;
-            };
-            let mut state = WlWatchState {
-                manager,
-                seats: FxHashMap::default(),
-                pending_offers: FxHashMap::default(),
-                tracker: SelectionTracker::default(),
-                ready: false,
-                emit,
-                revision: None,
-            };
-            bind_seats(&globals, &mut state, &qh);
-            if !roundtrip_bounded(&conn, &mut queue, &mut state, roundtrip_timeout) {
+            }
+            let remaining = deadline.saturating_duration_since(rune_core::time::now());
+            if remaining.is_zero() || !roundtrip_bounded(&conn, &mut queue, &mut state, remaining) {
                 state.teardown();
                 queue.flush().ok();
                 ready_tx.send(WlReady::NotRunning).ok();
@@ -297,7 +388,7 @@ fn start_wayland_with(
             state.revision = Some(revision.clone());
             state.ready = true;
             ready_tx.send(WlReady::DataControl(revision, initial)).ok();
-            run_wayland_loop(&conn, &globals, &mut queue, &mut state, &stop_bg, &wake_bg);
+            run_wayland_loop(&conn, &registry, &mut queue, &mut state, &stop_bg, &wake_bg);
             state.teardown();
             queue.flush().ok();
         })
@@ -330,7 +421,7 @@ fn start_wayland_with(
 
 fn run_wayland_loop(
     _conn: &Connection,
-    _globals: &GlobalList,
+    _registry: &WlRegistry,
     queue: &mut EventQueue<WlWatchState>,
     state: &mut WlWatchState,
     stop: &AtomicBool,
@@ -516,16 +607,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rune_core::fx::FxHashMap;
     use rune_core::linux_wayland::Connection;
-    use rune_core::linux_wayland::globals::registry_queue_init;
     use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
 
     use super::{WaylandAttempt, WlWatchState, start_wayland_with};
-    use crate::clipboard::watch::SelectionTracker;
-    use crate::clipboard::wayland::protocol::{
-        DataControlHandler, DataControlManager, bind_seats, roundtrip_bounded,
-    };
+    use crate::clipboard::wayland::protocol::{DataControlHandler, roundtrip_bounded};
 
     fn push_u32(buf: &mut Vec<u8>, v: u32) {
         buf.extend_from_slice(&v.to_ne_bytes());
@@ -566,7 +652,7 @@ mod tests {
 
     fn spawn_mock_compositor(
         seat_version: u32,
-        reply_after_first_sync: bool,
+        max_sync_replies: Option<usize>,
     ) -> Option<(Connection, std::thread::JoinHandle<(usize, usize, bool)>)> {
         let (client, mut server) = UnixStream::pair().ok()?;
         let conn = Connection::from_socket(client).ok()?;
@@ -615,7 +701,7 @@ mod tests {
                         }
                     } else if sender == 1 && opcode == 0 && payload.len() >= 4 {
                         syncs += 1;
-                        if syncs == 1 || reply_after_first_sync {
+                        if max_sync_replies.is_none_or(|limit| syncs <= limit) {
                             let cb_id = u32_at(payload, 0);
                             send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes());
                             send_msg(&mut server, 1, 1, &cb_id.to_ne_bytes());
@@ -644,31 +730,24 @@ mod tests {
     #[test]
     fn wl_watch_state_guards_seat_release_by_version() {
         for (version, expected_releases) in [(4u32, 0usize), (5u32, 3usize)] {
-            let Some((conn, server)) = spawn_mock_compositor(version, true) else {
+            let Some((conn, server)) = spawn_mock_compositor(version, None) else {
                 return;
             };
-            let (globals, mut queue) = registry_queue_init::<WlWatchState>(&conn).unwrap();
+            let mut queue = conn.new_event_queue::<WlWatchState>();
             let qh = queue.handle();
-            let manager = DataControlManager::bind(&globals, &qh).unwrap();
-            let mut state = WlWatchState {
-                manager,
-                seats: FxHashMap::default(),
-                pending_offers: FxHashMap::default(),
-                tracker: SelectionTracker::default(),
-                ready: false,
-                emit: Arc::new(|_| {}),
-                revision: None,
-            };
-            bind_seats(&globals, &mut state, &qh);
+            let registry = conn.display().get_registry(&qh, ());
+            let mut state = WlWatchState::new(Arc::new(|_| {}));
             assert!(roundtrip_bounded(&conn, &mut queue, &mut state, Duration::from_secs(1)));
-            let replacement = globals.registry().bind::<WlSeat, u32, _>(2, version.min(5), &qh, 2);
+            assert!(state.bind_initial(&registry, &qh));
+            assert!(roundtrip_bounded(&conn, &mut queue, &mut state, Duration::from_secs(1)));
+            let replacement = registry.bind::<WlSeat, u32, _>(2, version.min(5), &qh, 2);
             state.add_seat(2, replacement, &qh);
             state.remove_seat(2);
-            let final_seat = globals.registry().bind::<WlSeat, u32, _>(2, version.min(5), &qh, 2);
+            let final_seat = registry.bind::<WlSeat, u32, _>(2, version.min(5), &qh, 2);
             state.add_seat(2, final_seat, &qh);
             state.teardown();
             queue.flush().ok();
-            drop((state, queue, globals, conn));
+            drop((state, registry, queue, conn));
             let (seat_releases, _, disconnected) = server.join().unwrap();
             assert!(disconnected);
             assert_eq!(seat_releases, expected_releases, "wl_seat v{version}");
@@ -677,18 +756,23 @@ mod tests {
 
     #[test]
     fn start_wayland_bounds_stalled_startup_roundtrip_and_joins() {
-        let Some((conn, server)) = spawn_mock_compositor(4, false) else {
-            return;
-        };
-        let started = rune_core::time::now();
-        let attempt =
-            start_wayland_with(Arc::new(|_| {}), move || Some(conn), Duration::from_millis(80));
-        let elapsed = started.elapsed();
-        assert!(matches!(attempt, WaylandAttempt::NotRunning));
-        assert!(elapsed < Duration::from_secs(1), "stalled startup roundtrip took {elapsed:?}");
-        let (seat_releases, syncs, disconnected) = server.join().unwrap();
-        assert!(disconnected, "watcher thread should exit and close its Wayland socket");
-        assert!(syncs >= 2, "expected initial registry sync plus bounded startup roundtrip");
-        assert_eq!(seat_releases, 0, "wl_seat v4 teardown must not emit opcode-3 release");
+        for (max_sync_replies, min_syncs) in [(Some(0), 1usize), (Some(1), 2usize)] {
+            let Some((conn, server)) = spawn_mock_compositor(4, max_sync_replies) else {
+                return;
+            };
+            let started = rune_core::time::now();
+            let attempt =
+                start_wayland_with(Arc::new(|_| {}), move || Some(conn), Duration::from_millis(80));
+            let elapsed = started.elapsed();
+            assert!(matches!(attempt, WaylandAttempt::NotRunning));
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "stalled startup roundtrip ({max_sync_replies:?}) took {elapsed:?}",
+            );
+            let (seat_releases, syncs, disconnected) = server.join().unwrap();
+            assert!(disconnected, "watcher thread should exit and close its Wayland socket");
+            assert!(syncs >= min_syncs, "expected >= {min_syncs} syncs, got {syncs}");
+            assert_eq!(seat_releases, 0, "wl_seat v4 teardown must not emit opcode-3 release");
+        }
     }
 }

@@ -289,4 +289,13 @@ fn unpack_cf_html_preserves_multibyte_utf8_across_rich_limit_and_clamps_fragment
     huge[max_env - 1] = 0xC3;
     huge[max_env] = b'x';
     assert_eq!(unpack_cf_html(&huge), None);
+    // Multi-byte lead sequence whose first byte past the boundary is a continuation byte (0xA6)
+    // but whose remaining bytes are malformed, NUL-terminated, or hit EOF.
+    huge[max_env - 2..max_env + 2].copy_from_slice(&[0xF0, 0x9F, 0xA6, 0xFF]);
+    assert_eq!(unpack_cf_html(&huge), None);
+    huge[max_env - 2..max_env + 2].copy_from_slice(&[0xF0, 0x9F, 0xA6, 0x00]);
+    assert_eq!(unpack_cf_html(&huge), None);
+    assert_eq!(unpack_cf_html(&huge[..max_env + 1]), None);
+    huge[max_env - 2..max_env + 2].copy_from_slice(&[0xF0, 0x9F, 0xFF, 0x80]);
+    assert_eq!(unpack_cf_html(&huge), None);
 }
