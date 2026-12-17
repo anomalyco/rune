@@ -102,6 +102,12 @@ pub(crate) use playground::Playground;
 #[allow(unused_imports)]
 pub(crate) use rune_runtime_a11y::a11y;
 #[doc(hidden)]
+#[allow(unused_imports, ambiguous_glob_reexports)]
+pub(crate) mod runtime {
+    pub use rune_host::runtime::*;
+    pub use rune_runtime_a11y::runtime::web_export;
+}
+#[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use tooling::virtual_desktop as desktop;
 #[cfg(feature = "media")]
