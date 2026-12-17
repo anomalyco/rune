@@ -232,33 +232,48 @@ impl NodeGraphState {
 
     /// World-space bounding box `[x, y, width, height]` containing all nodes, or `None` when empty.
     pub fn graph_bounds(&self) -> Option<[f32; 4]> {
-        self.bounds_of(self.nodes.iter().map(|n| &n.id))
+        Self::bounds_of_rects(self.compute_effective_rects())
     }
 
     /// World-space bounding box containing currently selected nodes, or `None` when none selected.
     pub fn selection_bounds(&self) -> Option<[f32; 4]> {
+        if self.selected_nodes.is_empty() {
+            return None;
+        }
         self.bounds_of(self.selected_nodes.iter())
     }
 
     fn bounds_of<'a>(&self, ids: impl IntoIterator<Item = &'a GraphNodeId>) -> Option<[f32; 4]> {
         let rects = self.compute_effective_rects();
+        let index = self.node_index_map();
+        Self::bounds_of_rects(
+            ids.into_iter().filter_map(|id| index.get(id).map(|&idx| rects[idx])),
+        )
+    }
+
+    fn bounds_of_rects(rects: impl IntoIterator<Item = [f32; 4]>) -> Option<[f32; 4]> {
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         let mut any = false;
-        for id in ids {
-            let Some(idx) = self.nodes.iter().position(|n| &n.id == id) else {
+        for [x, y, w, h] in rects {
+            let (x2, y2) = (x + w, y + h);
+            if !(x.is_finite() && y.is_finite() && x2.is_finite() && y2.is_finite()) {
                 continue;
-            };
-            let rect = rects[idx];
+            }
             any = true;
-            min_x = min_x.min(rect[0]);
-            min_y = min_y.min(rect[1]);
-            max_x = max_x.max(rect[0] + rect[2]);
-            max_y = max_y.max(rect[1] + rect[3]);
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x2);
+            max_y = max_y.max(y2);
         }
-        any.then_some([min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0)])
+        any.then_some([
+            min_x,
+            min_y,
+            (max_x - min_x).clamp(1.0, f32::MAX),
+            (max_y - min_y).clamp(1.0, f32::MAX),
+        ])
     }
 
     /// World-space rectangle `[x, y, w, h]` visible in `viewport`, inflated by `overscan` world

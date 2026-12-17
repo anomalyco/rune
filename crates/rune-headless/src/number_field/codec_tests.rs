@@ -816,3 +816,36 @@ fn fixed_decimal_codec_supports_locale_decimal_separator_and_f64_projections() {
     assert_eq!(arabic.parse_scaled("1\u{066B}25"), Some(125));
     assert_eq!(arabic.to_f64("1\u{066B}25"), Some(1.25));
 }
+
+#[test]
+fn codec_scrub_active_ignores_non_finite_moves_without_poisoning_last_x() {
+    let codec = Int64Codec::new().range(0..=10);
+    let mut scrub = CodecScrubState::Idle;
+    let make_ctx = || CodecScrubContext {
+        codec: &codec,
+        rate: DEFAULT_SCRUB_RATE,
+        committed_text: Some("5"),
+        current_value: Some(5.0),
+        current_text: "5",
+    };
+    assert!(step_codec_scrub(&mut scrub, ScrubEvent::Down { point: [20.0, 10.0] }, make_ctx()).is_empty());
+    let started: Vec<_> = step_codec_scrub(
+        &mut scrub,
+        ScrubEvent::Move { point: [28.0, 10.0], shift: false, alt: false },
+        make_ctx(),
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(started, vec![CodecScrubEffect::Began(Some("5".into())), CodecScrubEffect::Changed(Some("7".into()))]);
+    for bad_x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(step_codec_scrub(&mut scrub, ScrubEvent::Move { point: [bad_x, 10.0], shift: false, alt: false }, make_ctx()).is_empty());
+    }
+    let next: Vec<_> = step_codec_scrub(
+        &mut scrub,
+        ScrubEvent::Move { point: [32.0, 10.0], shift: false, alt: false },
+        make_ctx(),
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(next, vec![CodecScrubEffect::Changed(Some("8".into()))]);
+}

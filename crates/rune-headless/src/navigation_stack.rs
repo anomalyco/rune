@@ -378,7 +378,9 @@ impl<Id> NavigationStackState<Id> {
     /// when the phase changed.
     pub fn poll(&mut self, now: f64) -> bool {
         let now = finite_time(now);
-        self.phase.due().is_some_and(|(a, due)| now >= due && self.finish_transition(a))
+        self.phase
+            .due()
+            .is_some_and(|(a, due)| (!due.is_finite() || now >= due) && self.finish_transition(a))
     }
 
     /// Immediately settles any active transition or swipe to [`NavigationPhase::Idle`].
@@ -457,9 +459,9 @@ impl<Id: Clone> NavigationStackState<Id> {
         self.focus_generation = self.focus_generation.wrapping_add(1);
         let mut effects = Effects::one(NavigationEffect::Pushed(id));
         let dur = self.effective_transition_secs();
-        if dur > 0.0 {
+        let due = finite_time(now) + dur;
+        if dur > 0.0 && due.is_finite() {
             let attempt = self.seq.next();
-            let due = finite_time(now) + dur;
             self.phase = NavigationPhase::Pushing { from, attempt, due };
             effects.push(NavigationEffect::WakeAt { attempt, due });
         } else {
@@ -539,9 +541,9 @@ impl<Id: Clone> NavigationStackState<Id> {
             from_progress: progress, velocity: resolved_v,
         });
         let dur = self.effective_transition_secs();
-        if dur > 0.0 && progress > 1e-4 {
+        let due = now + (progress as f64).clamp(MIN_SETTLE_FRACTION, 1.0) * dur;
+        if dur > 0.0 && progress > 1e-4 && due.is_finite() {
             let attempt = self.seq.next();
-            let due = now + (progress as f64).clamp(MIN_SETTLE_FRACTION, 1.0) * dur;
             self.phase = NavigationPhase::CancellingSwipe {
                 from_progress: progress, velocity: resolved_v, attempt, due,
             };
@@ -569,10 +571,10 @@ impl<Id: Clone> NavigationStackState<Id> {
         }
         effects.push(NavigationEffect::Popped(removed.clone()));
         let dur = self.effective_transition_secs();
-        if dur > 0.0 {
+        let frac = if from_swipe { ((1.0 - start_progress) as f64).clamp(MIN_SETTLE_FRACTION, 1.0) } else { 1.0 };
+        let due = finite_time(now) + frac * dur;
+        if dur > 0.0 && due.is_finite() {
             let attempt = self.seq.next();
-            let frac = if from_swipe { ((1.0 - start_progress) as f64).clamp(MIN_SETTLE_FRACTION, 1.0) } else { 1.0 };
-            let due = finite_time(now) + frac * dur;
             self.phase = NavigationPhase::Popping { removed, start_progress, velocity, attempt, due };
             effects.push(NavigationEffect::WakeAt { attempt, due });
         } else {
