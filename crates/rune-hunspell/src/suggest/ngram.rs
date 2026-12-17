@@ -349,34 +349,35 @@ impl Dictionary {
             if root.flags.is_empty() {
                 continue;
             }
-            for &sfx in active_sfx {
+            for &pfx in active_pfx {
                 if scorer.is_full() || work == 0 {
                     return;
                 }
-                if !sfx.cross {
+                work -= 1;
+                if !pfx.cross {
                     continue;
                 }
-                let has_s = contains_flag(root.flags, sfx.flag);
-                let s_cont = pool.get(sfx.cont_flags);
-                let s_cf = self.aff.is_circumfix(s_cont);
-                let s_need = self.aff.is_needaffix(s_cont);
-                for &pfx in active_pfx {
+                let has_p = contains_flag(root.flags, pfx.flag);
+                let p_cont = pool.get(pfx.cont_flags);
+                let p_cf = self.aff.is_circumfix(p_cont);
+                let p_need = self.aff.is_needaffix(p_cont);
+                for &sfx in active_sfx {
                     if scorer.is_full() || work == 0 {
                         return;
                     }
-                    if !pfx.cross {
+                    work -= 1;
+                    if !sfx.cross {
                         continue;
                     }
-                    work -= 1;
-                    let has_p = contains_flag(root.flags, pfx.flag);
+                    let has_s = contains_flag(root.flags, sfx.flag);
                     if !has_p && !has_s {
                         continue;
                     }
-                    let p_cont = pool.get(pfx.cont_flags);
-                    if self.aff.is_circumfix(p_cont) != s_cf {
+                    let s_cont = pool.get(sfx.cont_flags);
+                    if self.aff.is_circumfix(s_cont) != p_cf {
                         continue;
                     }
-                    let p_need = self.aff.is_needaffix(p_cont);
+                    let s_need = self.aff.is_needaffix(s_cont);
                     if p_need && s_need {
                         continue;
                     }
