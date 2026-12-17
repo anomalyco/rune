@@ -24,7 +24,7 @@ use std::time::Duration;
 /// (8 MiB).
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum width or height (in pixels) accepted for [`NotificationImage::Rgba`].
+/// Maximum width or height (in pixels) accepted for [`NotificationImage`].
 pub const MAX_IMAGE_DIMENSION: u32 = 4096;
 
 /// Maximum length in bytes accepted for a local image path.
@@ -481,6 +481,7 @@ pub(crate) fn resolve_in_memory_encoded(img: &NotificationImage) -> Option<(Imag
         NotificationImage::Path(_) => None,
         NotificationImage::Encoded { mime, bytes } => {
             let fmt = validate_encoded(mime, bytes)?;
+            validate_encoded_dimensions(fmt, bytes)?;
             Some((fmt, bytes.clone()))
         }
         NotificationImage::Rgba { width, height, pixels } => {
@@ -511,6 +512,7 @@ pub(crate) fn read_validated_bytes(img: &NotificationImage) -> Option<(ImageForm
             if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
                 return None;
             }
+            validate_encoded_dimensions(fmt, &bytes)?;
             Some((fmt, bytes))
         }
         NotificationImage::Encoded { .. } | NotificationImage::Rgba { .. } => {
@@ -599,14 +601,23 @@ pub(crate) fn materialize_temp_file(img: &NotificationImage) -> Option<PathBuf> 
 pub(crate) fn resolve_local_file_path(img: &NotificationImage) -> Option<PathBuf> {
     match img {
         NotificationImage::Path(path) => {
-            validate_local_path(path)?;
+            let fmt = validate_local_path(path)?;
             if !path.is_absolute() {
                 return None;
             }
-            let meta = fs::metadata(path).ok()?;
+            let file = fs::File::open(path).ok()?;
+            let meta = file.metadata().ok()?;
             if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES as u64 {
                 return None;
             }
+            // PNG (24), GIF (10), and WebP (30) store dimensions in a fixed prefix; JPEG scans.
+            let cap = match fmt {
+                ImageFormat::Jpeg => MAX_IMAGE_BYTES as u64,
+                ImageFormat::Png | ImageFormat::Gif | ImageFormat::Webp => 30,
+            };
+            let mut header = Vec::with_capacity(meta.len().min(cap) as usize);
+            file.take(cap).read_to_end(&mut header).ok()?;
+            validate_encoded_dimensions(fmt, &header)?;
             Some(path.clone())
         }
         NotificationImage::Encoded { .. } | NotificationImage::Rgba { .. } => {

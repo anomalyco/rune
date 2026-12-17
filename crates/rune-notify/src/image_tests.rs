@@ -400,3 +400,103 @@ fn notification_builder_sets_avatar_image_and_expiry_backwards_compatibly() {
     assert_eq!(rich.image, Some(picture));
     assert_eq!(rich.expires_after, Some(Duration::from_secs(30)));
 }
+
+#[test]
+fn resolve_in_memory_encoded_rejects_oversized_and_truncated_headers() {
+    let oversized_png = minimal_png_header(5000, 5000);
+    assert_eq!(resolve_in_memory_encoded(&NotificationImage::png(oversized_png)), None);
+    assert_eq!(
+        resolve_in_memory_encoded(&NotificationImage::png(minimal_png_header(
+            MAX_IMAGE_DIMENSION + 1,
+            1
+        ))),
+        None
+    );
+    assert_eq!(
+        resolve_in_memory_encoded(&NotificationImage::png(minimal_png_header(0, 16))),
+        None
+    );
+    assert_eq!(
+        resolve_in_memory_encoded(&NotificationImage::png(b"\x89PNG\r\n\x1a\n".to_vec())),
+        None
+    );
+    let valid_png = minimal_png_header(MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION);
+    assert_eq!(
+        resolve_in_memory_encoded(&NotificationImage::png(valid_png.clone())),
+        Some((ImageFormat::Png, valid_png))
+    );
+    assert_eq!(
+        resolve_in_memory_encoded(&NotificationImage::jpeg(minimal_jpeg_header(0xC0, 5000, 16))),
+        None
+    );
+    let valid_jpg = minimal_jpeg_header(0xC0, 32, 24);
+    assert_eq!(
+        resolve_in_memory_encoded(&NotificationImage::jpeg(valid_jpg.clone())),
+        Some((ImageFormat::Jpeg, valid_jpg))
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_image_helpers_reject_oversized_and_truncated_headers() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let oversized_png_path = dir.join(format!("rune-notify-oversized-{pid}.png"));
+    let truncated_png_path = dir.join(format!("rune-notify-truncated-{pid}.png"));
+    let valid_png_path = dir.join(format!("rune-notify-valid-{pid}.png"));
+    let oversized_jpg_path = dir.join(format!("rune-notify-oversized-{pid}.jpg"));
+    let valid_jpg_path = dir.join(format!("rune-notify-valid-{pid}.jpg"));
+
+    let oversized_png = minimal_png_header(5000, 5000);
+    let valid_png = minimal_png_header(16, 16);
+    let oversized_jpg = minimal_jpeg_header(0xC0, 5000, 16);
+    let valid_jpg = minimal_jpeg_header(0xC0, 32, 24);
+
+    assert_eq!(read_validated_bytes(&NotificationImage::png(oversized_png.clone())), None);
+    assert_eq!(resolve_local_file_path(&NotificationImage::png(oversized_png.clone())), None);
+    assert_eq!(materialize_temp_file(&NotificationImage::png(oversized_png.clone())), None);
+
+    std::fs::write(&oversized_png_path, &oversized_png).expect("write oversized png");
+    std::fs::write(&truncated_png_path, b"\x89PNG\r\n\x1a\n").expect("write truncated png");
+    std::fs::write(&valid_png_path, &valid_png).expect("write valid png");
+    std::fs::write(&oversized_jpg_path, &oversized_jpg).expect("write oversized jpg");
+    std::fs::write(&valid_jpg_path, &valid_jpg).expect("write valid jpg");
+
+    assert_eq!(read_validated_bytes(&NotificationImage::path(&oversized_png_path)), None);
+    assert_eq!(resolve_local_file_path(&NotificationImage::path(&oversized_png_path)), None);
+    assert_eq!(materialize_temp_file(&NotificationImage::path(&oversized_png_path)), None);
+    assert_eq!(read_validated_bytes(&NotificationImage::path(&truncated_png_path)), None);
+    assert_eq!(resolve_local_file_path(&NotificationImage::path(&truncated_png_path)), None);
+    assert_eq!(read_validated_bytes(&NotificationImage::path(&oversized_jpg_path)), None);
+    assert_eq!(resolve_local_file_path(&NotificationImage::path(&oversized_jpg_path)), None);
+
+    assert_eq!(
+        read_validated_bytes(&NotificationImage::path(&valid_png_path)),
+        Some((ImageFormat::Png, valid_png.clone()))
+    );
+    assert_eq!(
+        resolve_local_file_path(&NotificationImage::path(&valid_png_path)).as_deref(),
+        Some(valid_png_path.as_path())
+    );
+    assert_eq!(
+        read_validated_bytes(&NotificationImage::path(&valid_jpg_path)),
+        Some((ImageFormat::Jpeg, valid_jpg))
+    );
+    assert_eq!(
+        resolve_local_file_path(&NotificationImage::path(&valid_jpg_path)).as_deref(),
+        Some(valid_jpg_path.as_path())
+    );
+    let materialized = resolve_local_file_path(&NotificationImage::png(valid_png))
+        .expect("valid encoded PNG materializes");
+    std::fs::remove_file(&materialized).ok();
+
+    for path in [
+        &oversized_png_path,
+        &truncated_png_path,
+        &valid_png_path,
+        &oversized_jpg_path,
+        &valid_jpg_path,
+    ] {
+        std::fs::remove_file(path).ok();
+    }
+}

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::linux_format::{
     BackendStatus, OwnerChange, PROBE_RETRY_INITIAL, PROBE_RETRY_MAX, PROBE_RETRY_MAX_ATTEMPTS,
-    PortalShown, ProbeRetry, classify_owner_change, click_for, in_flatpak, next_backoff,
+    PortalShown, ProbeRetry, classify_owner_change, in_flatpak, next_backoff,
     portal_action_unwire, should_ignore_fdo_owner, status_from_error_kind,
 };
 use crate::{caught, deliver};
@@ -354,14 +354,14 @@ fn run_session(commands: &WakeReceiver<Command>, conn: &Connection, sandboxed: b
             ActiveBackend::None => {}
             ActiveBackend::Portal { signals, shown, .. } => {
                 while let Some(message) = conn.try_next_signal(*signals) {
-                    let Ok((id, action, params)) =
+                    let Ok((wire_id, action, params)) =
                         message.decode_body::<(String, String, Vec<Value>)>()
                     else {
                         continue;
                     };
                     let key = portal_action_unwire(&action);
                     let token = portal_activation_token(&params);
-                    deliver(click_for(&id, shown.info(&id), key, token));
+                    deliver(shown.take_click(&wire_id, key, token));
                 }
             }
             ActiveBackend::Fdo { signals, shown, .. } => {

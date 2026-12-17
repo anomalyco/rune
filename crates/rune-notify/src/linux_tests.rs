@@ -436,8 +436,8 @@ fn portal_payload_carries_plain_body_buttons_and_version_gated_sound() {
             PortalButton { label: "Open", action: Cow::Owned("rune.action.app.open".into()) },
         ]
     );
-    assert_eq!(portal_action_unwire(&v1.buttons[0].action), "archive");
-    assert_eq!(portal_action_unwire(&v1.buttons[1].action), "app.open");
+    assert_eq!(portal_action_unwire(&v1.buttons[0].action), Some("archive"));
+    assert_eq!(portal_action_unwire(&v1.buttons[1].action), Some("app.open"));
 
     let v2 = portal_payload(&n, 2);
     assert_eq!(v2.sound, Some("default"));
@@ -785,8 +785,9 @@ fn fdo_hints_attaches_image_data_for_rgba_and_image_path_for_encoded() {
     assert_eq!(data.value_signature().unwrap().as_str(), "(iiibiiay)");
     assert!(!hints.contains_key("image-path"));
 
-    let png_note = Notification::new("n-png", "Avatar")
-        .image(NotificationImage::png(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+    let valid_png = crate::image::encode_rgba_as_png(1, 1, &[255, 0, 0, 255])
+        .expect("1x1 RGBA encodes to PNG");
+    let png_note = Notification::new("n-png", "Avatar").image(NotificationImage::png(valid_png));
     let hints = fdo_hints(&png_note, None);
     let path = hints
         .get("image-path")
@@ -824,4 +825,103 @@ fn initial_auto_activation_owner_change_does_not_wipe_shown_notifications() {
     // When no backend is connected yet (owner None), any non-ignored transition applies.
     assert!(should_apply_owner_change(None, "", ":1.42", OwnerChange::Acquired));
     assert!(should_apply_owner_change(None, ":1.42", "", OwnerChange::Lost));
+}
+
+#[test]
+fn portal_action_wire_round_trips_and_distinguishes_body_from_default_button() {
+    use std::collections::HashSet;
+
+    let ids = [
+        "default",
+        "reply",
+        "app.open",
+        "rune.action.",
+        "rune.action.foo",
+        "rune.action.default",
+        "rune.action.app.open",
+        "rune.action.rune.action.foo",
+    ];
+    let mut seen = HashSet::from([DEFAULT_ACTION.to_owned()]);
+    for id in ids {
+        let wire = portal_action_wire(id);
+        assert!(!wire.starts_with("app."), "wire action must not start with app.: {wire}");
+        assert_ne!(wire.as_ref(), DEFAULT_ACTION, "button {id} must not collide with body click");
+        assert_eq!(portal_action_unwire(&wire), Some(id));
+        assert!(seen.insert(wire.into_owned()), "wire action collided for {id}");
+    }
+    assert_eq!(portal_action_wire("default").as_ref(), "rune.action.default");
+    assert_eq!(portal_action_wire("rune.action.foo").as_ref(), "rune.action.rune.action.foo");
+    assert_eq!(portal_action_wire("rune.action.default").as_ref(), "rune.action.rune.action.default");
+    assert_eq!(portal_action_unwire(DEFAULT_ACTION), None);
+
+    let note = Notification::new("n", "Title").action("default", "Default");
+    let payload = portal_payload(&note, 2);
+    let body_click = click_with_action("n", &[], portal_action_unwire(payload.default_action), None);
+    let btn_click = click_with_action("n", &[], portal_action_unwire(&payload.buttons[0].action), None);
+    let prefixed_wire = portal_action_wire("rune.action.default");
+    let prefixed_click = click_with_action("n", &[], portal_action_unwire(&prefixed_wire), None);
+    assert_eq!(body_click.action(), None);
+    assert_eq!(btn_click.action(), Some("default"));
+    assert_eq!(prefixed_click.action(), Some("rune.action.default"));
+}
+
+#[test]
+fn fdo_and_portal_shown_treat_empty_id_as_untagged() {
+    let mut fdo = FdoShown::with_cap(8);
+    fdo.record_with_meta(String::new(), 10, Some("g".into()), "First".into(), vec![("k".into(), "1".into())]);
+    assert_eq!(fdo.replaces_id(""), 0);
+    fdo.record_with_meta(String::new(), 20, Some("g".into()), "Second".into(), vec![("k".into(), "2".into())]);
+    assert_eq!((fdo.len(), fdo.replaces_id("")), (2, 0));
+    assert_eq!(fdo.take_click(10, "default").expect("first").get("k"), Some("1"));
+    assert_eq!(fdo.take_click(20, "open").expect("second").get("k"), Some("2"));
+    assert_eq!((fdo.remove_by_id(""), fdo.len()), (None, 2));
+    assert_eq!(fdo.group_members("g"), vec![(String::new(), 10), (String::new(), 20)]);
+    fdo.remove_entry("", 10);
+    assert_eq!((fdo.len(), fdo.take_click(10, "default")), (1, None));
+    assert_eq!(fdo.take_click(20, "default").expect("second remains").get("k"), Some("2"));
+    fdo.remove_by_server(20);
+    assert!(fdo.is_empty());
+    fdo.record(String::new(), 30, vec![("k".into(), "old".into())]);
+    fdo.record(String::new(), 30, vec![("k".into(), "new".into())]);
+    assert_eq!((fdo.len(), fdo.take_click(30, "default").expect("recycled").get("k")), (1, Some("new")));
+
+    let mut portal = PortalShown::with_cap(8);
+    let w1 = portal.record_with_meta(String::new(), Some("g".into()), "First".into(), vec![("k".into(), "1".into())]);
+    let w2 = portal.record_with_meta(String::new(), Some("g".into()), "Second".into(), vec![("k".into(), "2".into())]);
+    let w_lit = portal.record_with_meta(w1.clone(), Some("g".into()), "Literal".into(), vec![("k".into(), "3".into())]);
+    assert_ne!(w1, w2);
+    assert_ne!(w1, w_lit);
+    assert_eq!(portal_id_wire(&w1).as_ref(), w_lit.as_str());
+    assert_eq!(portal_id_unwire(&w1), "");
+    assert_eq!(portal_id_unwire(&w_lit), w1.as_str());
+    assert_eq!(portal_id_unwire(&portal_id_wire("rune-id:x")), "rune-id:x");
+    assert_eq!(portal.info(&w1), &[("k".to_owned(), "1".to_owned())]);
+    assert_eq!(portal.info(&w2), &[("k".to_owned(), "2".to_owned())]);
+    assert_eq!(portal.info(&w_lit), &[("k".to_owned(), "3".to_owned())]);
+    assert!(portal.info("").is_empty());
+    assert_eq!(
+        portal.delivered(),
+        vec![
+            DeliveredNotification { id: String::new(), group: Some("g".into()), title: "First".into() },
+            DeliveredNotification { id: String::new(), group: Some("g".into()), title: "Second".into() },
+            DeliveredNotification { id: w1.clone(), group: Some("g".into()), title: "Literal".into() },
+        ]
+    );
+    portal.remove("");
+    assert_eq!(portal.group_ids("g"), vec![w1.clone(), w2.clone(), w_lit.clone()]);
+    portal.remove(&w1);
+    portal.remove(&w2);
+    assert_eq!(portal.group_ids("g"), vec![w_lit.clone()]);
+    let lit_click = portal.take_click(&w_lit, portal_action_unwire(&portal_action_wire("default")), Some("tok".into()));
+    assert_eq!((lit_click.id.as_str(), lit_click.get("k"), lit_click.action(), lit_click.activation_token()), (w1.as_str(), Some("3"), Some("default"), Some("tok")));
+    assert!(portal.delivered().is_empty());
+
+    let w3 = portal.record_with_meta(String::new(), Some("g".into()), "Third".into(), vec![("k".into(), "4".into())]);
+    let anon_click = portal.take_click(&w3, portal_action_unwire(DEFAULT_ACTION), None);
+    assert_eq!((anon_click.id.as_str(), anon_click.get("k"), anon_click.action()), ("", Some("4"), None));
+    assert!(portal.delivered().is_empty());
+    assert_eq!(portal.take_click(&w3, None, None).id, "");
+    let wt1 = portal.record("rune-id:x".into(), vec![("v".into(), "1".into())]);
+    let wt2 = portal.record("rune-id:x".into(), vec![("v".into(), "2".into())]);
+    assert_eq!((&wt1, portal.delivered().len(), portal.info(&wt2)), (&wt2, 1, &[("v".to_owned(), "2".to_owned())][..]));
 }
