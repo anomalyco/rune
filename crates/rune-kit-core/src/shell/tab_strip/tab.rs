@@ -6,7 +6,7 @@ use rune::{Anim, Beat, Color, Easing, El, MotionIntent, Sequence, SpringPair, Tr
 use super::drag::{DROP_ONTO_DRAGGED_OPACITY, DROP_ONTO_DRAGGED_SCALE, DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, Lane};
 use super::layout::{Strip, TabBind, TabBindCtx, TabItemCore};
 use super::{TabDensity, TabItemStatus};
-use crate::{ControlSize, Kit};
+use crate::{ControlSize, FocusRingMetrics, Kit};
 
 mod heading;
 mod press;
@@ -117,7 +117,8 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
 
     // The keyboard ring goes on the pill, inside it: the strip scrolls and would clip a ring
     // drawn outside, and a vertical slot reaches into the gaps (`tabs.css`, opencode#64909).
-    let mut pill = row().key("pill").w_full().h(h).radius(st.tab_radius).center_y().focus_ring(2.0, -2.0, c.border_focus);
+    let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+    let mut pill = row().key("pill").w_full().h(h).radius(st.tab_radius).center_y().focus_ring(fr.width, fr.offset, c.border_focus);
     pill = if lifted {
         grounded(pill, composite, st.tab_radius)
     } else if drop_onto_target {

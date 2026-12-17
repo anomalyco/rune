@@ -19,7 +19,7 @@ use super::{
     DEFAULT_INSPECTOR_GRIP_LABEL, DEFAULT_SIDEBAR_GRIP_LABEL, GRIP, GripStep, Pane, PaneMotion,
     PaneState, Peek, PeekHover, SidebarPeek, grip_direction,
 };
-use crate::Kit;
+use crate::{FocusRingMetrics, Kit};
 
 /// Type-erased mutable projection to a pane's [`PaneState`] inside the app's state.
 pub(super) type ErasedPaneAccess = Rc<dyn for<'a> Fn(StateAccess<'a>) -> &'a mut PaneState>;
@@ -521,7 +521,8 @@ pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Content
         grip = bind_grip(grip, p.access, leading, d.grip, content.narrow, content.on_width_change);
         grip = if d.grip.tab_stop {
             // Inset inside the 6pt grip so the pane's clip_soft(0.0) never trims the ring.
-            grip.focusable(true).focus_ring(2.0, -2.0, k.c.border_focus)
+            let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+            grip.focusable(true).focus_ring(fr.width, fr.offset, k.c.border_focus)
         } else {
             // Not a Tab stop by default: AppKit's dividers aren't either.
             grip.opacity(0.02).focusable(false)

@@ -569,13 +569,14 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
             }
         }
 
+        let fr = k.focus_ring_metrics();
         if let Some(hi) = k.forced {
-            root = root.focus_ring(2.0, 2.0, hi);
+            root = root.focus_ring(fr.width, fr.offset, hi);
             if forced_focus {
-                root = root.outline(2.0, 2.0, hi);
+                root = root.outline(fr.width, fr.offset, hi);
             }
         } else {
-            root = k.focus_ring_state(root, 2.0, 2.0, forced_focus);
+            root = k.focus_ring_state(root, fr.width, fr.offset, forced_focus);
         }
 
         if disabled {

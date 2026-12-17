@@ -20,7 +20,7 @@ use rune_headless::step_select_option as step_option;
 use super::combobox::{builder_setters, menu_width_setters, popup_surface_setters};
 use super::overlay::{Placement, trigger_key};
 use super::popover::{MenuWidth, PopupSurface, fit_scroll_bar};
-use crate::{ControlSize, Kit, State, headless, over};
+use crate::{ControlSize, FocusRingMetrics, Kit, State, headless, over};
 
 /// The listbox's tallest: its 4-point padding, six rows (2 points apart), and most of the
 /// seventh, whose label shows fading under the edge (206 points at the default 28-point row).
@@ -622,7 +622,8 @@ impl Select {
                 } else if open {
                     base.no_focus_ring()
                 } else {
-                    k.focus_ring_state(base, 2.0, 2.0, self.state == State::Focus)
+                    let fr = k.focus_ring_metrics();
+                    k.focus_ring_state(base, fr.width, fr.offset, self.state == State::Focus)
                 };
                 let mut t = attach_children(
                     t.h(m.height).pl(m.pl).pr(m.pr).py(m.py).gap(m.gap).radius(m.radius),
@@ -683,14 +684,16 @@ impl Select {
                     // the shadow, while focus is in the closed field (`:focus-within`) or invalid.
                     t = t.outline(1.0, -1.0, c.danger.fg).no_focus_ring();
                 } else if self.state == State::Focus && !open {
-                    t = t.outline(1.0, -1.0, c.border_focus).no_focus_ring();
+                    let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(1.0));
+                    t = t.outline(fr.width, fr.offset, c.border_focus).no_focus_ring();
                 } else {
                     t = k.elevate(t, k.elevation.input());
                     // select.css:73,100-103: focus inside drops the shadow and the hover tint.
                     t = if open {
                         t.no_focus_ring()
                     } else {
-                        t.focus_within_ring(1.0, -1.0, c.border_focus).focus_within_flat()
+                        let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(1.0));
+                        t.focus_within_ring(fr.width, fr.offset, c.border_focus).focus_within_flat()
                     };
                     if self.state == State::Rest && !open {
                         t = k.apply_hover_motion(t.hover(c.hover));

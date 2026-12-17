@@ -7,7 +7,7 @@ use rune::{Color, El, Icon, TextStyle, Tx, col, icon, row, spacer, text};
 
 use crate::headless::Disclosure;
 use crate::tokens::metrics::non_neg;
-use crate::{Kit, State};
+use crate::{FocusRingMetrics, Kit, State};
 
 type TitleRender = Box<dyn FnOnce(TextStyle, Color) -> El>;
 
@@ -320,7 +320,8 @@ impl Accordion {
                 if item.state == State::Rest {
                     trigger_el = k.apply_hover_motion(trigger_el.hover(c.hover));
                 }
-                let trigger_el = k.focus_ring(trigger_el, 2.0, -2.0);
+                let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+                let trigger_el = k.focus_ring(trigger_el, fr.width, fr.offset);
                 item.disclosure
                     .label(a11y_label)
                     .disabled(!enabled)
@@ -339,7 +340,8 @@ impl Accordion {
                         .child(row().key("leading").gap(8.0).center_y().children(item.leading).a11y_hidden());
                 }
                 trigger_el = trigger_el.child(title_node);
-                let trigger_el = k.focus_ring(trigger_el.radius(k.radius_sm()), 2.0, -2.0);
+                let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+                let trigger_el = k.focus_ring(trigger_el.radius(k.radius_sm()), fr.width, fr.offset);
                 let (trigger, content) = item
                     .disclosure
                     .label(a11y_label)
