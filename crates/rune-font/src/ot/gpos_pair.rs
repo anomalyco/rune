@@ -10,7 +10,7 @@ use crate::ot::layout::{GlyphInfo, LookupHeader, class_def, coverage_index, next
 use crate::ot::value::{ValueDelta, read_value_record, value_record_size};
 
 /// Minimum glyph-run length that activates the lookup-local `PairPos` stack cache.
-pub(super) const PAIR_CACHE_MIN_GLYPHS: usize = 64;
+pub(super) const PAIR_CACHE_MIN_GLYPHS: usize = 16;
 /// Maximum subtables per `PairPos` lookup handled by the stack-resolved fast path.
 pub(super) const MAX_PAIR_SUBTABLES: usize = 8;
 const PAIR_CACHE_SLOTS: usize = 32;

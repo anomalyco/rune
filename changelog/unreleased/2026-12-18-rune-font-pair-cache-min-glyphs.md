@@ -1,0 +1,1 @@
+- **Lower `PairPos` stack-cache threshold (`rune-font`):** Lower `PAIR_CACHE_MIN_GLYPHS` in `crates/rune-font/src/ot/gpos_pair.rs` from `64` to `16` so shorter 16–63 glyph runs reuse the lookup-local 32-slot direct-mapped `PairPos` stack cache (Closes #9370).
