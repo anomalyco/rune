@@ -110,7 +110,7 @@ pub(super) fn extract_snapshot(layout: &BrokenParagraph, expected_len: usize) ->
             return None;
         }
         let mut coords = Vec::new();
-        let face = Face::of(&gr, &mut coords);
+        let face = crate::atlas::glyph_emit::face_of(&gr, &mut coords);
         let synthesis = run.synthesis();
         let meta = RunMeta {
             text_start: run.text_range().start,

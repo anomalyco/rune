@@ -1,0 +1,201 @@
+use rune_core::color::Color;
+
+use crate::icon::color::*;
+use crate::icon::{Icon, IconCacheKey, IconSource, OwnedIcon};
+use rune_image::pixels::Pixels;
+use crate::TextSystem;
+
+#[cfg(feature = "svg")]
+/// Its left half `currentColor`, its right half its own red.
+static CURRENT: Icon = Icon::svg(
+    "current",
+    r##"<svg viewBox="0 0 16 16"><rect width="8" height="16" fill="currentColor"/><rect x="8" width="8" height="16" fill="#ff0000"/></svg>"##,
+);
+#[cfg(feature = "svg")]
+static OWN: Icon = Icon::svg("own", r##"<svg viewBox="0 0 16 16"><rect width="16" height="16" fill="#00ff00"/></svg>"##);
+/// A colour icon that never rasterizes (an empty view box): each size caches a 0-byte None.
+static BROKEN: Icon = Icon { name: "broken", view: 16.0, body: r##"<svg viewBox="0 0 0 16"><rect width="16" height="16" fill="#ff0000"/></svg>"## };
+
+#[cfg(feature = "svg")]
+fn srgb(r: u8, g: u8, b: u8) -> Color {
+    let [r, g, b] = [r, g, b].map(|c| rune_core::color::srgb_decode(c as f32 / 255.0));
+    Color { r, g, b, a: 1.0 }
+}
+
+#[cfg(feature = "svg")]
+fn rgb_at(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
+    let (w, _) = pixels.size();
+    let at = ((y * w + x) * 4) as usize;
+    pixels.rgba()[at..at + 4].try_into().unwrap()
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn colour_icon_images_are_keyed_by_the_colour_they_depend_on() {
+    let mut text = TextSystem::default();
+    let blue = srgb(0x33, 0x66, 0xcc);
+    let red = srgb(0xcc, 0x33, 0x00);
+
+    let image = text.color_icon(&CURRENT, 16, blue, false).expect("current image");
+    assert_eq!(rgb_at(image, 2, 8), [0x33, 0x66, 0xcc, 255], "currentColor takes the element's colour");
+    assert_eq!(rgb_at(image, 12, 8), [0xff, 0, 0, 255], "its own colours stay");
+    let first = image.signature();
+    assert_eq!(text.raster.color_icons.images.len(), 1);
+
+    // A hit, including a colour that differs only below 8-bit sRGB.
+    let near = Color { r: blue.r + 1e-7, ..blue };
+    for colour in [blue, near] {
+        let again = text.color_icon(&CURRENT, 16, colour, false).expect("hit");
+        assert_eq!(again.signature(), first, "a hit returns the cached image");
+    }
+    assert_eq!(text.raster.color_icons.images.len(), 1);
+
+    let other = text.color_icon(&CURRENT, 16, red, false).expect("another colour");
+    assert_eq!(rgb_at(other, 2, 8), [0xcc, 0x33, 0, 255]);
+    assert_eq!(text.raster.color_icons.images.len(), 2, "another currentColor is another image");
+
+    let one = text.color_icon(&CURRENT, 16, blue, true).expect("one colour");
+    assert_eq!(rgb_at(one, 2, 8), [0x33, 0x66, 0xcc, 255]);
+    assert_eq!(rgb_at(one, 12, 8), [0x33, 0x66, 0xcc, 255], "one colour paints its own colours too");
+    assert_eq!(text.raster.color_icons.images.len(), 3, "a silhouette is not the currentColor image");
+
+    for colour in [blue, red] {
+        let own = text.color_icon(&OWN, 16, colour, false).expect("own colours");
+        assert_eq!(rgb_at(own, 8, 8), [0, 0xff, 0, 255]);
+    }
+    assert_eq!(text.raster.color_icons.images.len(), 4, "an icon without currentColor ignores the colour");
+    text.color_icon(&OWN, 16, red, true).expect("own colours, one colour");
+    assert_eq!(text.raster.color_icons.images.len(), 5);
+}
+
+#[test]
+fn failed_colour_icons_count_toward_an_entry_cap() {
+    let mut text = TextSystem::default();
+    let over = MAX_IMAGES as u32 + 10;
+    for px in 1..=over {
+        assert!(text.color_icon(&BROKEN, px, Color::WHITE, false).is_none());
+    }
+    assert_eq!(text.raster.color_icons.bytes, 0, "failures weigh nothing against the byte budget");
+    // All drawn in the frame just ended: kept.
+    text.raster.color_icons.begin_frame();
+    assert_eq!(text.raster.color_icons.images.len(), over as usize);
+    // Only one drawn in the next: the rest go.
+    assert!(text.color_icon(&BROKEN, 1, Color::WHITE, false).is_none());
+    text.raster.color_icons.begin_frame();
+    assert_eq!(text.raster.color_icons.images.len(), 1);
+    assert!(text.raster.color_icons.images.contains_key(&(IconCacheKey::Static(&BROKEN as *const Icon as usize), 1, Paint::Own, crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q)));
+}
+
+#[test]
+fn unused_images_under_both_caps_stay() {
+    let mut text = TextSystem::default();
+    for px in 1..=10 {
+        assert!(text.color_icon(&BROKEN, px, Color::WHITE, false).is_none());
+    }
+    text.raster.color_icons.begin_frame();
+    text.raster.color_icons.begin_frame();
+    assert_eq!(text.raster.color_icons.images.len(), 10);
+}
+
+#[test]
+fn color_icons_rest_evicts_unused_rasters_and_accounts_map_capacity() {
+    use crate::layout::cache::hashbrown_map_bytes;
+    let mut text = TextSystem::default();
+    let check_gauge = |ts: &TextSystem| {
+        let expected = ts
+            .raster.color_icons
+            .bytes
+            .saturating_add(hashbrown_map_bytes(
+                ts.raster.color_icons.images.capacity(),
+                std::mem::size_of::<((IconCacheKey, u32, Paint, u16), Entry)>(),
+            ))
+            .saturating_add(hashbrown_map_bytes(
+                ts.raster.color_icons.kinds.capacity(),
+                std::mem::size_of::<(usize, Kind)>(),
+            ))
+            .saturating_add(hashbrown_map_bytes(
+                ts.raster.color_icons.dynamic_kinds.capacity(),
+                std::mem::size_of::<(u64, (Kind, bool))>(),
+            ));
+        assert_eq!(ts.raster.color_icons.estimated_bytes(), expected);
+        if procwatch::gauges_enabled() {
+            assert_eq!(ts.raster.color_icons.gauge_bytes(), expected);
+        }
+    };
+    check_gauge(&text);
+    assert_eq!(text.raster.color_icons.estimated_bytes(), 0);
+
+    // Static kind classification updates kinds capacity and syncs the gauge.
+    let _ = text.icon_kind(&BROKEN);
+    assert!(text.raster.color_icons.kinds.capacity() > 0);
+    assert!(text.raster.color_icons.estimated_bytes() > 0);
+    check_gauge(&text);
+
+    // Populate raster entries and dynamic kind entries across capacity growth.
+    #[cfg(feature = "svg")]
+    for px in 1..=64u32 {
+        assert!(text.color_icon(&OWN, px, Color::WHITE, false).is_some());
+    }
+    #[cfg(not(feature = "svg"))]
+    for px in 1..=64u32 {
+        let _ = text.color_icon(&BROKEN, px, Color::WHITE, false);
+    }
+    for i in 0..64u32 {
+        let dyn_icon = OwnedIcon::from_parts(format!("rest-dyn-{i}"), 16.0, BROKEN.body);
+        let _ = text.icon_kind_source(&IconSource::from(dyn_icon));
+    }
+    assert_eq!(text.raster.color_icons.images.len(), 64);
+    assert_eq!(text.raster.color_icons.dynamic_kinds.len(), 64);
+    #[cfg(feature = "svg")]
+    assert!(text.raster.color_icons.bytes > 0);
+    let peak_img_cap = text.raster.color_icons.images.capacity();
+    let peak_dyn_cap = text.raster.color_icons.dynamic_kinds.capacity();
+    check_gauge(&text);
+
+    // ActiveSoft trim keeps entries even after begin_frame clears used bits.
+    text.begin_frame();
+    text.trim_unused();
+    assert_eq!(text.raster.color_icons.images.len(), 64);
+    assert_eq!(text.raster.color_icons.dynamic_kinds.len(), 64);
+    check_gauge(&text);
+
+    // Touch one raster and one dynamic icon; rest() drops everything else and shrinks maps.
+    #[cfg(feature = "svg")]
+    assert!(text.color_icon(&OWN, 16, Color::WHITE, false).is_some());
+    #[cfg(not(feature = "svg"))]
+    let _ = text.color_icon(&BROKEN, 16, Color::WHITE, false);
+    let kept_dyn = OwnedIcon::from_parts("rest-dyn-kept", 16.0, BROKEN.body);
+    let _ = text.icon_kind_source(&IconSource::from(kept_dyn));
+
+    let _ = text.rest();
+    assert_eq!(text.raster.color_icons.images.len(), 1);
+    assert_eq!(text.raster.color_icons.dynamic_kinds.len(), 1);
+    #[cfg(feature = "svg")]
+    assert_eq!(text.raster.color_icons.bytes, 16 * 16 * 4);
+    assert!(text.raster.color_icons.images.capacity() < peak_img_cap);
+    assert!(text.raster.color_icons.dynamic_kinds.capacity() < peak_dyn_cap);
+    check_gauge(&text);
+
+    // Repeated rest() without begin_frame() preserves icons painted on the latest frame.
+    let img_cap = text.raster.color_icons.images.capacity();
+    let dyn_cap = text.raster.color_icons.dynamic_kinds.capacity();
+    let _ = text.rest();
+    assert_eq!(text.raster.color_icons.images.len(), 1);
+    assert_eq!(text.raster.color_icons.dynamic_kinds.len(), 1);
+    assert_eq!(text.raster.color_icons.images.capacity(), img_cap);
+    assert_eq!(text.raster.color_icons.dynamic_kinds.capacity(), dyn_cap);
+    check_gauge(&text);
+
+    // After another begin_frame() with no redraws, rest() drops empty image/dynamic maps to
+    // zero capacity while retaining static kinds and keeping the gauge exact.
+    text.begin_frame();
+    let _ = text.rest();
+    assert_eq!(text.raster.color_icons.images.len(), 0);
+    assert_eq!(text.raster.color_icons.images.capacity(), 0);
+    assert_eq!(text.raster.color_icons.bytes, 0);
+    assert_eq!(text.raster.color_icons.dynamic_kinds.len(), 0);
+    assert_eq!(text.raster.color_icons.dynamic_kinds.capacity(), 0);
+    let expected_kinds = if cfg!(feature = "svg") { 2 } else { 1 };
+    assert_eq!(text.raster.color_icons.kinds.len(), expected_kinds);
+    check_gauge(&text);
+}

@@ -384,17 +384,23 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
         "rune-text",
         &[
             "src/atlas/glyph_emit.rs",
-            "src/icon/color.rs",
             "src/layout/rich.rs",
             "src/layout/shape_styles.rs",
             "src/lib.rs",
             "src/measure.rs",
-            "src/raster/bitmap.rs",
-            "src/raster/coretext_match.rs",
-            "src/raster/effects.rs",
             "src/segmenter.rs",
             "src/system/config.rs",
             "src/system/fonts.rs",
+        ],
+    );
+
+    assert_no_bare_wasm32_cfgs(
+        "rune-text-raster",
+        &[
+            "src/icon/color.rs",
+            "src/raster/bitmap.rs",
+            "src/raster/coretext_match.rs",
+            "src/raster/effects.rs",
         ],
     );
 

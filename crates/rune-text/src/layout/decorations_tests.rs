@@ -217,7 +217,7 @@ fn layout_span_indexes_do_not_collide_at_32768_or_overflow_at_65536() {
     let line = layout.get(0).expect("single line");
     for item in line.items() {
         if let PositionedItem::GlyphRun(gr) = item {
-            let face = Face::of(&gr, &mut coords);
+            let face = crate::atlas::glyph_emit::face_of(&gr, &mut coords);
             assert!(!face.bold, "ordinal 32,768 must not set synthetic bold on a non-bold run");
         }
     }

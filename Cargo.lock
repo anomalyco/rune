@@ -1954,8 +1954,6 @@ dependencies = [
 name = "rune-text"
 version = "0.0.1"
 dependencies = [
- "bytemuck",
- "js-sys",
  "libc",
  "procwatch",
  "rune-core",
@@ -1969,11 +1967,11 @@ dependencies = [
  "rune-shape",
  "rune-svg",
  "rune-text-fonts",
+ "rune-text-raster",
  "rune-text-types",
  "rune-unicode",
  "rune-win32",
  "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]
@@ -1991,6 +1989,29 @@ dependencies = [
  "rune-unicode",
  "rune-win32",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "rune-text-raster"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "js-sys",
+ "libc",
+ "procwatch",
+ "rune-core",
+ "rune-font",
+ "rune-image",
+ "rune-motion",
+ "rune-objc",
+ "rune-paint",
+ "rune-shape",
+ "rune-svg",
+ "rune-text-fonts",
+ "rune-text-types",
+ "rune-win32",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

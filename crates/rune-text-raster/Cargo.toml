@@ -1,0 +1,80 @@
+[package]
+name = "rune-text-raster"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Glyph atlas, Windfoil outline storage and filling, SVG icon rasterization, platform glyph rasterizers, and RasterState for Rune."
+
+[lib]
+# Re-exported doc examples reference `rune_text::` / `rune::`, which `rune-text-raster` cannot
+# depend on without a cycle.
+doctest = false
+
+[features]
+default = ["png", "svg", "web-browser"]
+# Decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
+# Off, PNG bitmap strikes are skipped and no Rust PNG codec is linked.
+png = ["rune-image/png"]
+# Colour SVG icons rasterized directly via pure-Rust `rune-svg`. Off, native targets draw
+# every icon monochrome, while browser `wasm32` rasterizes restricted colour SVG icons
+# synchronously via native Canvas 2D (`Path2D` + 2D context) driven by `rune-svg`.
+svg = ["rune-image/svg", "rune-svg/svg"]
+# Web (`wasm32-unknown-unknown`): enable browser JS bindings (`raster/browser_platform.js`),
+# Canvas 2D colour SVG icons via `web-sys` + `rune-svg/svg`, and browser platform glyph faces.
+# Off (for example with `default-features = false`), `rune-text-raster` emits no `wasm-bindgen`
+# JS snippets on `wasm32-unknown-unknown`. No effect on native or WASI targets.
+web-browser = [
+    "rune-image/web-browser",
+    "rune-svg/svg",
+    "rune-text-fonts/web-browser",
+    "rune-text-types/web-browser",
+    "dep:js-sys",
+    "dep:wasm-bindgen",
+    "dep:web-sys",
+]
+# Internal test hooks consumed by `rune-text`'s `[dev-dependencies]` integration tests.
+test-hooks = []
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+rune-core = { workspace = true }
+rune-font = { workspace = true }
+rune-image = { workspace = true, features = ["runtime"] }
+rune-motion = { workspace = true }
+rune-paint = { workspace = true }
+rune-shape = { workspace = true }
+rune-svg = { workspace = true }
+rune-text-fonts = { workspace = true }
+rune-text-types = { workspace = true, features = ["full-raster"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+# Synchronous browser Canvas 2D rasterization of restricted colour SVG icons when `svg` is off.
+web-sys = { workspace = true, optional = true, features = [
+    "CanvasGradient",
+    "CanvasRenderingContext2d",
+    "CanvasWindingRule",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "ImageData",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2d",
+    "Path2d",
+    "Window",
+] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# CoreGraphics and CoreText fallback for Apple Color Emoji `emjc`-compressed `sbix` strikes on iOS.
+rune-objc = { workspace = true, features = ["core-graphics", "core-text"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

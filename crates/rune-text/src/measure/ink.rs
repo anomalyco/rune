@@ -12,7 +12,6 @@ use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, OutlineSink};
 use rune_svg::aaa::{Mask, Scratch};
 use rune_svg::{Command, Format, Origin, Placement, Vector};
 
-use super::super::Face;
 use super::with_text;
 use rune_core::tok::TextStyle;
 
@@ -192,7 +191,7 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
         for line in layout.lines() {
             for item in line.items() {
                 let PositionedItem::GlyphRun(run) = item else { continue };
-                let face = Face::of(&run, &mut coords);
+                let face = crate::atlas::glyph_emit::face_of(&run, &mut coords);
                 let shift_x = run.mono_shift_px();
                 let Ok(font) = FontRef::from_index(face.font.data.as_ref(), face.font.index) else { continue };
                 let Ok(head) = font.head() else { continue };
