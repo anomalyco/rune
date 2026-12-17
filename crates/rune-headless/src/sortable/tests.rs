@@ -970,4 +970,21 @@ fn sortable_distance_skips_nan_rects_in_grouped_and_ungrouped_targets() {
     );
     let only_nan = vec![SortableItemBounds::new("n", 0, [0.0, 0.0, f32::NAN, 40.0]).group("bad")];
     assert_eq!(resolve_sortable_target(&only_nan, &dragged, [10.0, 10.0], SortableAxis::Vertical, 0.0), None);
+    let inf_groups = vec![
+        SortableGroupBounds::new("inf", 0).body_rect([0.0, 0.0, f32::INFINITY, 40.0]),
+        SortableGroupBounds::new("ok", 0).body_rect([200.0, 200.0, 100.0, 40.0]),
+    ];
+    assert_eq!(
+        resolve_sortable_target_in_groups(&[], &inf_groups, &dragged, [10.0, 10.0], SortableAxis::Vertical, 0.0, None),
+        Some(SortableTarget::gap(Some("ok".into()), 0)),
+    );
+    let main_bad = vec![
+        SortableItemBounds::new("ny", 0, [0.0, f32::NAN, 100.0, 40.0]).group("bad"),
+        SortableItemBounds::new("ih", 0, [0.0, 0.0, 100.0, f32::INFINITY]).group("bad"),
+        SortableItemBounds::new("ok", 0, [200.0, 0.0, 100.0, 40.0]).group("ok"),
+    ];
+    assert_eq!(
+        resolve_sortable_target(&main_bad, &dragged, [10.0, 10.0], SortableAxis::Vertical, 0.0),
+        Some(SortableTarget::gap(Some("ok".into()), 0)),
+    );
 }
