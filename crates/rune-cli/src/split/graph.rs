@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use wasmparser::{ExternalKind, RefType, RelocationType, TableType};
+use wasmparser::{ExternalKind, RefType, RelocationType, TableType, TypeRef};
 
 use crate::CliError;
 use crate::split::abi::{SHARED_CHUNK_NAME, SplitPoint};
@@ -10,7 +10,31 @@ use crate::split::plan::{
     ChunkBuildCtx, ModulePlan, PlannedExport, PlannedExportTarget, build_chunk_plan,
     build_main_plan, plan_cross_module_exports,
 };
-use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedElementKind, ParsedModule};
+use crate::split::reloc::{
+    LinkingSymbol, ParsedDataKind, ParsedElementKind, ParsedFuncBody, ParsedModule,
+};
+
+pub(crate) const WBINDGEN_PLACEHOLDER_MODULE: &str = "__wbindgen_placeholder__";
+pub(crate) const WBINDGEN_DESCRIBE_IMPORT: &str = "__wbindgen_describe";
+pub(crate) const WBINDGEN_DESCRIBE_GENERIC_IMPORT: &str = "__wbindgen_describe_generic_import";
+pub(crate) const WBINDGEN_DESCRIBE_EXPORT_PREFIX: &str = "__wbindgen_describe_";
+
+/// Compile-time `wasm-bindgen` descriptor functions and marker imports that must stay on `main`
+/// (and out of `Table(0)` active element segments and split chunks) until `wasm-bindgen` runs.
+#[derive(Debug, Default)]
+pub(crate) struct WbindgenDescriptors {
+    pub marker_imports: BTreeSet<u32>,
+    pub generic_import_shims: BTreeSet<u32>,
+    pub pure_describe_funcs: BTreeSet<u32>,
+    pub runtime_table_referenced_shims: BTreeSet<u32>,
+}
+
+impl WbindgenDescriptors {
+    pub fn is_compile_time_descriptor(&self, func_idx: u32) -> bool {
+        self.generic_import_shims.contains(&func_idx)
+            || self.pure_describe_funcs.contains(&func_idx)
+    }
+}
 
 /// Ownership partition assigned to each function and data segment.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,8 +69,9 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         logical_entries.entry(point.logical_name.clone()).or_default().insert(func_idx);
     }
 
+    let wbg = classify_wbindgen_descriptors(module, &split_func_set);
     let existing_slots = collect_active_table_slots(module);
-    let main_roots = collect_main_roots(module, &split_func_set);
+    let main_roots = collect_main_roots(module, &split_func_set, &wbg);
     // Follow explicit `TableIndex*` relocations (avoid sweeping all type-matching table slots).
     let main_reach = traverse_reachable(module, &main_roots, &split_func_set, &BTreeSet::new());
 
@@ -66,6 +91,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         module,
         &split_entries,
         &split_func_set,
+        &wbg,
         &existing_slots,
         &main_reach,
         &chunk_reach,
@@ -88,15 +114,18 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     let export_maps = plan_cross_module_exports(
         module,
         &split_func_set,
+        &wbg,
         &func_owner,
         &shared_funcs,
         &chunk_funcs,
-    );
+    )?;
     let main = build_main_plan(
         module,
         &main_funcs,
         &main_data,
         export_maps.main_exports,
+        export_maps.main_export_wrappers,
+        &wbg,
         &existing_slots,
         &all_table_slots,
         &func_owner,
@@ -107,6 +136,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     let empty_shared = BTreeMap::new();
     let shared_ctx = ChunkBuildCtx {
         module,
+        wbg: &wbg,
         existing_slots: &existing_slots,
         all_table_slots: &all_table_slots,
         func_owner: &func_owner,
@@ -162,6 +192,187 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     Ok(SplitPlan { main, shared, chunks, dispatch_slots })
 }
 
+fn for_each_direct_call(module: &ParsedModule, body: &ParsedFuncBody, mut f: impl FnMut(u32)) {
+    for &callee in &body.direct_calls {
+        f(callee);
+    }
+    for reloc in &body.relocs {
+        if reloc.entry.ty == RelocationType::FunctionIndexLeb
+            && reloc.body_offset > 0
+            && matches!(module.raw[body.body_range.start + reloc.body_offset - 1], 0x10 | 0x12)
+        {
+            if let Some(LinkingSymbol::Func { index, .. }) =
+                module.linking.symbols.get(reloc.entry.index as usize)
+            {
+                f(*index);
+            }
+        }
+    }
+}
+
+fn is_table_index_reloc(ty: RelocationType) -> bool {
+    matches!(
+        ty,
+        RelocationType::TableIndexSleb
+            | RelocationType::TableIndexI32
+            | RelocationType::TableIndexSleb64
+            | RelocationType::TableIndexI64
+    )
+}
+
+fn classify_wbindgen_descriptors(
+    module: &ParsedModule,
+    split_func_set: &BTreeSet<u32>,
+) -> WbindgenDescriptors {
+    let mut desc = WbindgenDescriptors::default();
+    let (mut describe_imports, mut describe_generic_imports) = (BTreeSet::new(), BTreeSet::new());
+
+    let mut imp_func_idx = 0u32;
+    for imp in &module.imports {
+        if !matches!(imp.ty, TypeRef::Func(_)) {
+            continue;
+        }
+        if imp.module == WBINDGEN_PLACEHOLDER_MODULE {
+            if imp.name == WBINDGEN_DESCRIBE_IMPORT {
+                describe_imports.insert(imp_func_idx);
+                desc.marker_imports.insert(imp_func_idx);
+            } else if imp.name == WBINDGEN_DESCRIBE_GENERIC_IMPORT {
+                describe_generic_imports.insert(imp_func_idx);
+                desc.marker_imports.insert(imp_func_idx);
+            }
+        }
+        imp_func_idx += 1;
+    }
+
+    if desc.marker_imports.is_empty() {
+        return desc;
+    }
+
+    let mut runtime_exports = BTreeSet::new();
+    let mut describe_exports = Vec::new();
+    for exp in &module.exports {
+        if exp.kind != ExternalKind::Func {
+            continue;
+        }
+        if exp.name.starts_with(WBINDGEN_DESCRIBE_EXPORT_PREFIX) {
+            if module.defined_func_offset(exp.index).is_some() {
+                describe_exports.push(exp.index);
+            }
+        } else {
+            runtime_exports.insert(exp.index);
+        }
+    }
+
+    for (def_idx, body) in module.bodies.iter().enumerate() {
+        let f = module.num_imported_funcs + def_idx as u32;
+        if split_func_set.contains(&f) || runtime_exports.contains(&f) {
+            continue;
+        }
+        let mut is_generic = false;
+        for_each_direct_call(module, body, |callee| {
+            if describe_generic_imports.contains(&callee) {
+                is_generic = true;
+            }
+        });
+        if is_generic {
+            desc.generic_import_shims.insert(f);
+        }
+    }
+
+    // Protect any function reachable from runtime roots without crossing a generic import shim
+    // so runtime functions and export aliases of `__wbindgen_describe_*` are never pruned.
+    let mut runtime_roots = runtime_exports.clone();
+    runtime_roots.extend(split_func_set);
+    if let Some(start) = module.start_func {
+        runtime_roots.insert(start);
+    }
+    for init in &module.linking.init_funcs {
+        if let Some(LinkingSymbol::Func { index, .. }) =
+            module.linking.symbols.get(init.symbol_index as usize)
+        {
+            runtime_roots.insert(*index);
+        }
+    }
+    for g in &module.defined_globals {
+        runtime_roots.extend(&g.init_funcs);
+    }
+    let runtime_reach =
+        traverse_reachable(module, &runtime_roots, &desc.generic_import_shims, &desc.marker_imports);
+
+    let is_excluded = |f: u32| {
+        split_func_set.contains(&f)
+            || desc.generic_import_shims.contains(&f)
+            || runtime_exports.contains(&f)
+            || runtime_reach.funcs.contains(&f)
+    };
+
+    let mut queue = VecDeque::new();
+    for f in describe_exports {
+        if !is_excluded(f) && desc.pure_describe_funcs.insert(f) {
+            queue.push_back(f);
+        }
+    }
+
+    let mut rev_callers: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (def_idx, body) in module.bodies.iter().enumerate() {
+        let caller = module.num_imported_funcs + def_idx as u32;
+        if is_excluded(caller) {
+            continue;
+        }
+        let mut calls_describe = false;
+        for_each_direct_call(module, body, |callee| {
+            if describe_imports.contains(&callee) {
+                calls_describe = true;
+            } else if callee >= module.num_imported_funcs {
+                rev_callers.entry(callee).or_default().push(caller);
+            }
+        });
+        if calls_describe && desc.pure_describe_funcs.insert(caller) {
+            queue.push_back(caller);
+        }
+    }
+
+    while let Some(callee) = queue.pop_front() {
+        if let Some(callers) = rev_callers.get(&callee) {
+            for &caller in callers {
+                if desc.pure_describe_funcs.insert(caller) {
+                    queue.push_back(caller);
+                }
+            }
+        }
+    }
+
+    if !desc.generic_import_shims.is_empty() {
+        let mut record_shim_table_ref = |ty: RelocationType, sym_idx: u32| {
+            if is_table_index_reloc(ty) {
+                if let Some(LinkingSymbol::Func { index, .. }) =
+                    module.linking.symbols.get(sym_idx as usize)
+                {
+                    if desc.generic_import_shims.contains(index) {
+                        desc.runtime_table_referenced_shims.insert(*index);
+                    }
+                }
+            }
+        };
+        for (def_idx, body) in module.bodies.iter().enumerate() {
+            let f = module.num_imported_funcs + def_idx as u32;
+            if desc.generic_import_shims.contains(&f) || desc.pure_describe_funcs.contains(&f) {
+                continue;
+            }
+            for reloc in &body.relocs {
+                record_shim_table_ref(reloc.entry.ty, reloc.entry.index);
+            }
+        }
+        for seg in &module.data_segments {
+            for reloc in &seg.relocs {
+                record_shim_table_ref(reloc.entry.ty, reloc.entry.index);
+            }
+        }
+    }
+
+    desc
+}
+
 fn collect_active_table_slots(module: &ParsedModule) -> BTreeMap<u32, u32> {
     let mut slots = BTreeMap::new();
     for elem in &module.elements {
@@ -174,8 +385,13 @@ fn collect_active_table_slots(module: &ParsedModule) -> BTreeMap<u32, u32> {
     slots
 }
 
-fn collect_main_roots(module: &ParsedModule, split_funcs: &BTreeSet<u32>) -> BTreeSet<u32> {
+fn collect_main_roots(
+    module: &ParsedModule,
+    split_funcs: &BTreeSet<u32>,
+    wbg: &WbindgenDescriptors,
+) -> BTreeSet<u32> {
     let mut roots = BTreeSet::new();
+    roots.extend(&wbg.generic_import_shims);
     for exp in &module.exports {
         if exp.kind == ExternalKind::Func && !split_funcs.contains(&exp.index) {
             roots.insert(exp.index);
@@ -203,6 +419,7 @@ fn assign_ownership(
     module: &ParsedModule,
     split_entries: &BTreeMap<u32, SplitPoint>,
     split_func_set: &BTreeSet<u32>,
+    wbg: &WbindgenDescriptors,
     existing_slots: &BTreeMap<u32, u32>,
     main_reach: &Reachable,
     chunk_reach: &BTreeMap<String, Reachable>,
@@ -219,7 +436,7 @@ fn assign_ownership(
     }
     for def_idx in 0..module.bodies.len() {
         let f = module.num_imported_funcs + def_idx as u32;
-        if func_owner.contains_key(&f) {
+        if func_owner.contains_key(&f) || wbg.pure_describe_funcs.contains(&f) {
             continue;
         }
         let users: Vec<&str> = chunk_reach
@@ -244,12 +461,16 @@ fn assign_ownership(
     let orphan_table: BTreeSet<u32> = existing_slots
         .values()
         .copied()
-        .filter(|f| !func_owner.contains_key(f) && module.defined_func_offset(*f).is_some())
+        .filter(|f| {
+            !func_owner.contains_key(f)
+                && !wbg.is_compile_time_descriptor(*f)
+                && module.defined_func_offset(*f).is_some()
+        })
         .collect();
     if !orphan_table.is_empty() {
         let extra = traverse_reachable(module, &orphan_table, split_func_set, &BTreeSet::new());
         for f in extra.funcs {
-            if module.defined_func_offset(f).is_some() {
+            if module.defined_func_offset(f).is_some() && !wbg.pure_describe_funcs.contains(&f) {
                 func_owner.insert(f, Owner::Main);
             }
         }

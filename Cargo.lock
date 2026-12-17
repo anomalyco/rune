@@ -2647,6 +2647,7 @@ dependencies = [
 name = "web-split"
 version = "0.0.1"
 dependencies = [
+ "js-sys",
  "rune",
  "rune-headless",
  "serde_json",

@@ -8,6 +8,62 @@
 
 use rune::{Color, El, TextStyle, col, el, oklch, row, text};
 
+/// Exercises `wasm-bindgen` / `js-sys` host-import rewriting (`externref`, `JsValue::clone`,
+/// `Array::new_typed`, `Reflect::{set,get}`, and `wbg_cast` generic import shims via
+/// `Closure::once_into_js`) solely from lazy split chunks (`settings` and `dashboard`), never from
+/// `lib.rs`.
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+pub fn probe_host_interop(tag: &str) -> usize {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use wasm_bindgen::JsValue;
+    use wasm_bindgen::closure::Closure;
+
+    let arr: js_sys::Array<JsValue> = js_sys::Array::new_typed();
+    let val = JsValue::from_str(tag);
+    arr.push(&val.clone());
+    let len = usize::try_from(arr.length()).unwrap_or(0);
+    let ok_get = usize::from(arr.get(0).as_string().as_deref() == Some(tag));
+
+    let obj = js_sys::Object::new();
+    let key = JsValue::from_str("tag");
+    let ok_set = usize::from(js_sys::Reflect::set(&obj, &key, &val).unwrap_or(false));
+    let ok_ref = usize::from(
+        js_sys::Reflect::get(&obj, &key)
+            .ok()
+            .and_then(|v| v.as_string())
+            .as_deref()
+            == Some(tag),
+    );
+
+    let fired = Rc::new(Cell::new(false));
+    let fired_cb = Rc::clone(&fired);
+    let cb = Closure::once_into_js(move || fired_cb.set(true));
+    let ok_cb = usize::from(
+        cb.is_function()
+            && js_sys::Function::from(cb).call0(&JsValue::NULL).is_ok()
+            && fired.get(),
+    );
+
+    // Distinct chunk-only closure signature so `wasm-bindgen` emits a generic import shim
+    // (`wbg_cast`) that `rune split` hoists onto `main` behind a `__rune_gen_*` wrapper.
+    let math_cb: Box<dyn FnOnce(u32, u32) -> u32> =
+        Box::new(|a: u32, b: u32| a.wrapping_mul(31).wrapping_add(b));
+    let math_js = Closure::once_into_js(math_cb);
+    let ok_gen = usize::from(
+        math_js.is_function()
+            && js_sys::Function::from(math_js)
+                .call2(&JsValue::NULL, &7u32.into(), &13u32.into())
+                .ok()
+                .and_then(|v| v.as_f64())
+                == Some(230.0),
+    );
+
+    len + ok_get + ok_set + ok_ref + ok_cb + ok_gen
+}
+
 /// Static metadata entry shared across the lazy `settings` and `dashboard` chunks.
 #[derive(Clone, Copy, Debug)]
 pub struct SharedDescriptor {

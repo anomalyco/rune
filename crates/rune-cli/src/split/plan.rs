@@ -5,11 +5,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use wasmparser::{ExternalKind, GlobalType, MemoryType, RelocationType, TableType};
 
 use crate::CliError;
+use crate::args::error_fmt;
 use crate::split::abi::{
     MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_CHUNK_NAME, SHARED_IMPORT_MODULE,
 };
-use crate::split::graph::Owner;
+use crate::split::graph::{Owner, WbindgenDescriptors};
 use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable};
+
+/// Planned forwarding wrapper thunk emitted in `main` for a host import or `wasm-bindgen` generic
+/// import shim so `wasm-bindgen`'s call-site rewrites run on a defined local function body.
+#[derive(Debug, Clone)]
+pub struct PlannedExportWrapper {
+    pub export_name: String,
+    pub target_input_func: u32,
+}
 
 /// Planned function import for an emitted module.
 #[derive(Debug, Clone)]
@@ -33,10 +42,18 @@ pub struct PlannedGlobalImport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlannedExportTarget {
     Func(u32),
+    Wrapper(usize),
     Table(u32),
     Memory(u32),
     Global(u32),
     Tag(u32),
+}
+
+/// Target placed into an active `Table(0)` element slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlannedElemTarget {
+    Func(u32),
+    Wrapper(usize),
 }
 
 /// Planned export for an emitted module.
@@ -60,9 +77,10 @@ pub struct ModulePlan {
     pub defined_globals: Vec<u32>,
     pub defined_funcs: Vec<u32>,
     pub trampolines: Vec<(u32, u32)>,
+    pub export_wrappers: Vec<PlannedExportWrapper>,
     pub exports: Vec<PlannedExport>,
     pub start_func: Option<u32>,
-    pub active_elements: Vec<(u32, u32)>,
+    pub active_elements: Vec<(u32, PlannedElemTarget)>,
     pub data_segments: Vec<u32>,
     pub manifest_imports: Vec<String>,
     pub split_point_symbols: Vec<String>,
@@ -72,6 +90,7 @@ pub struct ModulePlan {
 
 pub(crate) struct ExportMaps {
     pub main_exports: Vec<PlannedExport>,
+    pub main_export_wrappers: Vec<PlannedExportWrapper>,
     pub main_func_names: BTreeMap<u32, String>,
     pub main_global_names: BTreeMap<u32, String>,
     pub shared_exports: Vec<PlannedExport>,
@@ -80,6 +99,7 @@ pub(crate) struct ExportMaps {
 
 pub(crate) struct ChunkBuildCtx<'a> {
     pub module: &'a ParsedModule,
+    pub wbg: &'a WbindgenDescriptors,
     pub existing_slots: &'a BTreeMap<u32, u32>,
     pub all_table_slots: &'a BTreeMap<u32, u32>,
     pub func_owner: &'a BTreeMap<u32, Owner>,
@@ -94,10 +114,11 @@ pub(crate) struct ChunkBuildCtx<'a> {
 pub(crate) fn plan_cross_module_exports(
     module: &ParsedModule,
     split_func_set: &BTreeSet<u32>,
+    wbg: &WbindgenDescriptors,
     func_owner: &BTreeMap<u32, Owner>,
     shared_funcs: &[u32],
     chunk_funcs: &BTreeMap<String, Vec<u32>>,
-) -> ExportMaps {
+) -> Result<ExportMaps, CliError> {
     let (mut main_needed_funcs, mut main_needed_hosts, mut main_needed_globals, mut shared_needed_funcs) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
 
@@ -106,8 +127,15 @@ pub(crate) fn plan_cross_module_exports(
             let body = &module.bodies[off];
             for &callee in &body.direct_funcs {
                 if callee < module.num_imported_funcs {
+                    if wbg.marker_imports.contains(&callee) {
+                        let caller = module.func_names.get(&f).map(String::as_str).unwrap_or("<unnamed>");
+                        let marker = module.imported_func(callee).map(|(i, _)| i.name.as_str()).unwrap_or("<unknown>");
+                        return Err(error_fmt(format_args!(
+                            "split-chunk function `{caller}` (index {f}) references compile-time `__wbindgen_placeholder__::{marker}` marker import (index {callee}), which cannot be referenced across split-module boundaries"
+                        )));
+                    }
                     main_needed_hosts.insert(callee);
-                } else {
+                } else if !wbg.pure_describe_funcs.contains(&callee) {
                     match func_owner.get(&callee) {
                         Some(Owner::Main) => { main_needed_funcs.insert(callee); }
                         Some(Owner::Shared) if func_owner.get(&f) != Some(&Owner::Shared) => {
@@ -121,7 +149,8 @@ pub(crate) fn plan_cross_module_exports(
         }
     }
 
-    let (mut used_main, mut main_exports) = (BTreeSet::new(), Vec::new());
+    let (mut used_main, mut main_exports, mut main_export_wrappers) =
+        (BTreeSet::new(), Vec::new(), Vec::new());
     let (mut main_func_names, mut main_global_names) = (BTreeMap::new(), BTreeMap::new());
 
     for exp in &module.exports {
@@ -136,14 +165,11 @@ pub(crate) fn plan_cross_module_exports(
             ExternalKind::Tag => PlannedExportTarget::Tag(exp.index),
         };
         if used_main.insert(exp.name.clone()) {
-            match target {
-                PlannedExportTarget::Func(i) => {
-                    main_func_names.entry(i).or_insert_with(|| exp.name.clone());
-                }
-                PlannedExportTarget::Global(i) => {
-                    main_global_names.entry(i).or_insert_with(|| exp.name.clone());
-                }
-                _ => {}
+            // Do not pre-seed `main_func_names` from `module.exports`: `wasm-bindgen`'s
+            // `unexport_intrinsics` deletes/rewrites exports such as `__wbindgen_free`, so chunks
+            // always bind dedicated `__rune_main_*` / `__rune_gen_*` exports instead.
+            if let PlannedExportTarget::Global(i) = target {
+                main_global_names.entry(i).or_insert_with(|| exp.name.clone());
             }
             main_exports.push(PlannedExport { name: exp.name.clone(), target });
         }
@@ -172,11 +198,28 @@ pub(crate) fn plan_cross_module_exports(
     }
     for &f in &main_needed_hosts {
         let name = unique_export_name(&format!("__rune_host_{f}"), &mut used_main);
+        let w_idx = main_export_wrappers.len();
+        main_export_wrappers.push(PlannedExportWrapper {
+            export_name: name.clone(),
+            target_input_func: f,
+        });
         main_func_names.insert(f, name.clone());
-        main_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
+        main_exports.push(PlannedExport { name, target: PlannedExportTarget::Wrapper(w_idx) });
     }
     for &f in &main_needed_funcs {
         if let std::collections::btree_map::Entry::Vacant(e) = main_func_names.entry(f) {
+            if wbg.generic_import_shims.contains(&f) {
+                let name = unique_export_name(&format!("__rune_gen_{f}"), &mut used_main);
+                let w_idx = main_export_wrappers.len();
+                main_export_wrappers.push(PlannedExportWrapper {
+                    export_name: name.clone(),
+                    target_input_func: f,
+                });
+                e.insert(name.clone());
+                main_exports
+                    .push(PlannedExport { name, target: PlannedExportTarget::Wrapper(w_idx) });
+                continue;
+            }
             let base = module
                 .func_names
                 .get(&f)
@@ -215,20 +258,24 @@ pub(crate) fn plan_cross_module_exports(
     }
     rune_core::sort::small_sort_unstable_by(&mut shared_exports, |a, b| a.name < b.name);
 
-    ExportMaps {
+    Ok(ExportMaps {
         main_exports,
+        main_export_wrappers,
         main_func_names,
         main_global_names,
         shared_exports,
         shared_func_names,
-    }
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_main_plan(
     module: &ParsedModule,
     main_funcs: &[u32],
     main_data: &[u32],
     exports: Vec<PlannedExport>,
+    mut export_wrappers: Vec<PlannedExportWrapper>,
+    wbg: &WbindgenDescriptors,
     existing_slots: &BTreeMap<u32, u32>,
     all_table_slots: &BTreeMap<u32, u32>,
     func_owner: &BTreeMap<u32, Owner>,
@@ -254,18 +301,46 @@ pub(crate) fn build_main_plan(
             }
         }
     }
+    for wrapper in &export_wrappers {
+        if wrapper.target_input_func < module.num_imported_funcs {
+            host_funcs.insert(wrapper.target_input_func);
+        }
+    }
     for g in &module.defined_globals {
         host_funcs.extend(g.init_funcs.iter().copied().filter(|&f| f < module.num_imported_funcs));
     }
 
-    // `main` element segments NEVER reference unloaded chunk/shared functions.
+    // `main` element segments NEVER reference unloaded chunk/shared functions or compile-time
+    // `wasm-bindgen` descriptors (which `--keep-lld-exports` would otherwise keep GC-rooted).
+    // If a generic import shim's slot is referenced outside descriptor functions or from data,
+    // keep the slot populated via a forwarding wrapper thunk so `wasm-bindgen` rewrites its call.
     let mut active_elements = Vec::new();
     for (&slot, &func_idx) in existing_slots {
+        if wbg.generic_import_shims.contains(&func_idx)
+            && wbg.runtime_table_referenced_shims.contains(&func_idx)
+        {
+            let w_idx = export_wrappers
+                .iter()
+                .position(|w| w.target_input_func == func_idx)
+                .unwrap_or_else(|| {
+                    let idx = export_wrappers.len();
+                    export_wrappers.push(PlannedExportWrapper {
+                        export_name: format!("__rune_gen_{func_idx}"),
+                        target_input_func: func_idx,
+                    });
+                    idx
+                });
+            active_elements.push((slot, PlannedElemTarget::Wrapper(w_idx)));
+            continue;
+        }
+        if wbg.is_compile_time_descriptor(func_idx) || wbg.marker_imports.contains(&func_idx) {
+            continue;
+        }
         if func_owner.get(&func_idx) == Some(&Owner::Main) || func_idx < module.num_imported_funcs {
             if func_idx < module.num_imported_funcs {
                 host_funcs.insert(func_idx);
             }
-            active_elements.push((slot, func_idx));
+            active_elements.push((slot, PlannedElemTarget::Func(func_idx)));
         }
     }
 
@@ -326,6 +401,7 @@ pub(crate) fn build_main_plan(
             .collect(),
         defined_funcs: main_funcs.to_vec(),
         trampolines: trampolines.into_iter().collect(),
+        export_wrappers,
         exports,
         start_func: module.start_func.filter(|f| func_owner.get(f) == Some(&Owner::Main)),
         active_elements,
@@ -361,6 +437,9 @@ pub(crate) fn build_chunk_plan(
             needs_table |= !body.used_tables.is_empty();
             needed_globals.extend(&body.used_globals);
             for &callee in &body.direct_funcs {
+                if ctx.wbg.pure_describe_funcs.contains(&callee) {
+                    continue;
+                }
                 if callee < module.num_imported_funcs {
                     // Route host imports through `main` exports (`__rune_host_<idx>`).
                     main_funcs.insert(callee);
@@ -435,6 +514,9 @@ pub(crate) fn build_chunk_plan(
 
     let mut active_map = BTreeMap::new();
     for (&slot, &func_idx) in ctx.existing_slots {
+        if ctx.wbg.is_compile_time_descriptor(func_idx) {
+            continue;
+        }
         if ctx.func_owner.get(&func_idx) == Some(&owner) {
             active_map.insert(slot, func_idx);
         }
@@ -520,9 +602,13 @@ pub(crate) fn build_chunk_plan(
         defined_globals: Vec::new(),
         defined_funcs: owned_funcs.to_vec(),
         trampolines: trampolines.into_iter().collect(),
+        export_wrappers: Vec::new(),
         exports,
         start_func: None,
-        active_elements: active_map.into_iter().collect(),
+        active_elements: active_map
+            .into_iter()
+            .map(|(slot, f)| (slot, PlannedElemTarget::Func(f)))
+            .collect(),
         data_segments: owned_data.to_vec(),
         manifest_imports,
         split_point_symbols,

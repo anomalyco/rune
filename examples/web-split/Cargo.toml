@@ -17,6 +17,7 @@ planted-regression = []
 rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true }
 wasm-bindgen = { workspace = true }
 
 [dev-dependencies]

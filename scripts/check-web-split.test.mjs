@@ -37,18 +37,41 @@ function encodeCustomSection(name, data) {
     return encodeSection(0, payload);
 }
 
-function buildTinyWasm({ funcNames = null, buildId = null } = {}) {
-    const fnCount = funcNames ? funcNames.length : 1;
+function buildTinyWasm({
+    funcNames = null,
+    buildId = null,
+    extraTypes = [],
+    imports = [],
+    definedTypes = null,
+    exports = [],
+} = {}) {
+    const defTypes = definedTypes ?? new Array(funcNames ? funcNames.length : 1).fill(0);
     const out = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    // Type 0: () -> ()
-    out.push(...encodeSection(1, [0x01, 0x60, 0x00, 0x00]));
-    // Function section: fnCount functions of type 0
-    out.push(...encodeSection(3, [...uleb(fnCount), ...new Array(fnCount).fill(0)]));
-    // Code section: fnCount empty bodies
-    const codeBody = [0x02, 0x00, 0x0b];
-    const codePayload = [...uleb(fnCount)];
-    for (let i = 0; i < fnCount; i++) codePayload.push(...codeBody);
-    out.push(...encodeSection(10, codePayload));
+    const types = [[0x60, 0x00, 0x00], ...extraTypes];
+    out.push(...encodeSection(1, [...uleb(types.length), ...types.flat()]));
+    if (imports.length > 0) {
+        const impPayload = [...uleb(imports.length)];
+        for (const [mod, name, tyIdx] of imports) {
+            impPayload.push(...encodeStr(mod), ...encodeStr(name), 0x00, ...uleb(tyIdx));
+        }
+        out.push(...encodeSection(2, impPayload));
+    }
+    if (defTypes.length > 0) {
+        out.push(...encodeSection(3, [...uleb(defTypes.length), ...defTypes.flatMap(uleb)]));
+    }
+    if (exports.length > 0) {
+        const expPayload = [...uleb(exports.length)];
+        for (const [name, fnIdx] of exports) {
+            expPayload.push(...encodeStr(name), 0x00, ...uleb(fnIdx));
+        }
+        out.push(...encodeSection(7, expPayload));
+    }
+    if (defTypes.length > 0) {
+        const codeBody = [0x02, 0x00, 0x0b];
+        const codePayload = [...uleb(defTypes.length)];
+        for (let i = 0; i < defTypes.length; i++) codePayload.push(...codeBody);
+        out.push(...encodeSection(10, codePayload));
+    }
 
     if (funcNames) {
         const sub = [...uleb(funcNames.length)];
@@ -77,10 +100,13 @@ function writeSplitFixture(dir, {
     dashboardImports = ['main', 'shared'],
     includeShared = true,
     chunkBuildId = null,
+    mainOpts = {},
+    sharedOpts = {},
+    settingsOpts = {},
 } = {}) {
-    const mainBuf = buildTinyWasm({ funcNames: mainNames, buildId });
-    const sharedBuf = buildTinyWasm({ funcNames: sharedNames, buildId: chunkBuildId });
-    const settingsBuf = buildTinyWasm({ funcNames: settingsNames, buildId: chunkBuildId });
+    const mainBuf = buildTinyWasm({ funcNames: mainNames, buildId, ...mainOpts });
+    const sharedBuf = buildTinyWasm({ funcNames: sharedNames, buildId: chunkBuildId, ...sharedOpts });
+    const settingsBuf = buildTinyWasm({ funcNames: settingsNames, buildId: chunkBuildId, ...settingsOpts });
     const dashboardBuf = buildTinyWasm({ funcNames: dashboardNames, buildId: chunkBuildId });
 
     const sharedHash = sha256(sharedBuf);
@@ -387,5 +413,63 @@ test('verifyDualSplitBuild validates paired WebGPU + WebGL2 manifests, unstamped
         const res = verifyDualSplitBuild(dir, { expectNames: false });
         assert.equal(res.ok, false);
         assert.ok(res.errors.some((e) => e.includes('missing chunkLoader hash')));
+    });
+});
+
+test('verifySplitBuild rejects lingering wasm-bindgen placeholder/unused imports and ABI mismatches', () => {
+    withTempDir((dir) => {
+        writeSplitFixture(dir, {
+            mainOpts: { imports: [['__wbindgen_placeholder__', '__wbindgen_describe', 0]] },
+        });
+        const res = verifySplitBuild(dir, { expectNames: false });
+        assert.equal(res.ok, false);
+        assert.ok(res.errors.some((e) => e.includes('__wbindgen_placeholder__::__wbindgen_describe')));
+    });
+
+    withTempDir((dir) => {
+        writeSplitFixture(dir, {
+            mainOpts: { imports: [['wbg', '__wbindgen_object_drop_ref_unused', 0]] },
+        });
+        const res = verifySplitBuild(dir, { expectNames: false });
+        assert.equal(res.ok, false);
+        assert.ok(res.errors.some((e) => e.includes('__wbindgen_object_drop_ref_unused')));
+    });
+
+    withTempDir((dir) => {
+        writeSplitFixture(dir, {
+            mainOpts: {
+                extraTypes: [[0x60, 0x01, 0x6f, 0x00]], // (externref) -> ()
+                definedTypes: [1],
+                exports: [['__rune_host_0', 0]],
+            },
+            settingsOpts: {
+                extraTypes: [[0x60, 0x01, 0x7f, 0x00]], // (i32) -> ()
+                imports: [['__rune_main', '__rune_host_0', 1]],
+            },
+        });
+        const res = verifySplitBuild(dir, { expectNames: false });
+        assert.equal(res.ok, false);
+        assert.ok(
+            res.errors.some((e) => e.includes('chunk "settings"') && e.includes('failed WebAssembly.Instance link check')),
+            `expected LinkError on externref/i32 mismatch, got: ${JSON.stringify(res.errors)}`,
+        );
+    });
+});
+
+test('verifySplitBuild requireGenericWrapper enforces a linked __rune_gen_* export/import pair', () => {
+    withTempDir((dir) => {
+        writeSplitFixture(dir);
+        const missing = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
+        assert.equal(missing.ok, false);
+        assert.ok(missing.errors.some((e) => e.includes('matched 0 __rune_gen_* wrapper')));
+    });
+
+    withTempDir((dir) => {
+        writeSplitFixture(dir, {
+            mainOpts: { definedTypes: [0], exports: [['__rune_gen_42', 0]] },
+            sharedOpts: { imports: [['__rune_main', '__rune_gen_42', 0]] },
+        });
+        const ok = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
+        assert.equal(ok.ok, true, `expected matching __rune_gen_42 pair to pass: ${ok.errors.join('; ')}`);
     });
 });
