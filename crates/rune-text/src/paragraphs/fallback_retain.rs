@@ -13,6 +13,8 @@
 //!   place (or poisons their keys on an edit+arrival frame so `lay_out_paragraphs` keeps clean
 //!   paragraphs while reshaping only edited and unclean ones).
 
+mod settled;
+
 use super::*;
 
 /// Mask XOR'd into `!is_base_clean()` paragraph keys on an edit+arrival frame so
@@ -738,7 +740,11 @@ impl TextSystem {
                 let take = take_for(&cand);
                 return (Some(cand), take, poisoned);
             }
+        } else if self.refresh_settled_for_edit(&mut cand, spec, scale, input, primary) {
+            let take = take_for(&cand);
+            return (Some(cand), take, false);
         }
+        if !self.is_system_fallback_epoch(cand.shaped_epoch.get()) { return (None, None, false); }
         let mut poisoned = (*cand).clone();
         poisoned.materialize_shifts();
         for para in Rc::make_mut(&mut poisoned.paragraphs) {

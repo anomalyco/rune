@@ -17,6 +17,7 @@ use classify::{
 thread_local! {
     static TAIL_RECORDS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TAIL_LAYOUT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MID_SPLICE_FALLBACK_MASK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]
@@ -40,6 +41,9 @@ pub(super) fn take_tail_records_visited() -> usize {
 pub(super) fn take_tail_layout_reads() -> usize {
     TAIL_LAYOUT_READS.with(|c| c.replace(0))
 }
+
+#[cfg(test)]
+pub(super) fn set_mid_splice_fallback_mask(mask: u32) { MID_SPLICE_FALLBACK_MASK.with(|c| c.set(mask)); }
 
 /// Result of [`TextSystem::try_splice_paragraphs`]: either an incremental splice succeeded,
 /// the edit fell outside the fast splice preconditions (`Fallback`, keeping `ReuseBounds`), or
@@ -405,6 +409,7 @@ impl TextSystem {
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
         let (mut new_w_top2, mut new_fw_top2) = (types::Top2Width::default(), types::Top2Width::default());
         let (mut new_mid_unclean, mut new_mid_has_fw) = (0u32, false);
+        let (mut has_stale_unclean_mid, mut fresh_unclean_epoch) = (false, None);
         let mut new_mid = take_dirty_paragraphs(dirty_len);
         for (idx, &(a, b, flow, key, _, run)) in dirty_found.iter().enumerate() {
             if let Some(r) = run {
@@ -432,6 +437,7 @@ impl TextSystem {
             let blank_eligible = can_share_blank && a == b && flow == Flow::Ltr
                 && (layout_spans.is_empty() || spans_in(layout_spans, a, b, &[], layout_disjoint).next().is_none());
             let words = &content[a..b];
+            let mut shaped_fresh = false;
             let (mut layout, mut height, mut widths) = match (kept, twin) {
                 (Some(o), _) => {
                     if blank_eligible && shared_blank.is_none() && o.y_frac == 0.0 {
@@ -460,7 +466,10 @@ impl TextSystem {
                         let spans_vec: Vec<Span> = if layout_spans.is_empty() { Vec::new() } else { spans_in(layout_spans, a, b, &[], layout_disjoint).collect() };
                         let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, ..TextInput::plain(words, &spans_vec, style) };
                         let prev_hint = match old_mid { [only] if dirty_len == 1 && only.is_shaped() => Some(&*only.layout), _ => None };
+                        #[cfg(test)]
+                        if idx < 32 && MID_SPLICE_FALLBACK_MASK.with(|c| { let b = 1u32 << idx; let m = c.get(); c.set(m & !b); m & b != 0 }) { self.invalidate_for_system_fallback(); }
                         let l = self.layout_input_with_prev(&para_in, scale, max_width, align, Keep::Owned, prev_hint);
+                        shaped_fresh = true;
                         let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
                         if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
                         (l, h, w)
@@ -489,6 +498,9 @@ impl TextSystem {
             };
             if !base_clean {
                 new_mid_unclean = new_mid_unclean.saturating_add(1);
+                has_stale_unclean_mid |= !shaped_fresh
+                    || self.shaped_epoch == epoch_start
+                    || *fresh_unclean_epoch.get_or_insert(self.shaped_epoch) != self.shaped_epoch;
             }
             let para = Paragraph::shaped_record(a, b, py, want_frac, height, widths, key, None, layout, line_offset, flow, base_clean);
             line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
@@ -713,7 +725,22 @@ impl TextSystem {
                 .then(|| fallback_retain::resolve_stable_primary_face(self, style.family, style.weight, style.italic))
                 .flatten()
                 .filter(|&now| Some(now) == prev_primary);
-            (epoch_start, kept)
+            let advance = kept.is_some()
+                && prev_lazy_rc.is_none()
+                && !still_waiting
+                && prev_unclean == old_mid_unclean
+                && !has_stale_unclean_mid
+                && fresh_unclean_epoch.is_none_or(|e| e == self.shaped_epoch)
+                && !self.has_measurer() && self.script_fallbacks.is_empty()
+                && {
+                    let (nl, bb) = fallback_retain::expected_blank_metrics(self, style, scale);
+                    nl.to_bits() == prev_newline.to_bits() && bb.map(f32::to_bits) == prev_blank_box.map(f32::to_bits)
+                };
+            #[cfg(debug_assertions)]
+            if advance && paragraphs.len() <= 1024 {
+                debug_assert!(paragraphs[..head_len].iter().chain(&paragraphs[tail_new_start..]).all(|p| p.is_shaped() && p.is_base_clean()));
+            }
+            (if advance { self.shaped_epoch } else { epoch_start }, kept)
         };
         let unclean_shaped = prev_unclean.saturating_sub(old_mid_unclean).saturating_add(new_mid_unclean);
         #[cfg(debug_assertions)]
