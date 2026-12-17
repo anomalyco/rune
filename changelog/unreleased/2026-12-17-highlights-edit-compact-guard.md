@@ -1,0 +1,1 @@
+- Guard post-edit compaction replacement in `rune-highlights` (`HighlightSession::apply_edits_inner`) with `can_replace_compacted_live` so faulted, fallback `Engine::Auto`, and non-shrinking rebuilds keep the live session and incremental `EditReport` intact (rebasing `compact_floor` on non-shrinking live candidates to avoid repeated rebuilds).
