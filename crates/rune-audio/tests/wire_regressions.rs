@@ -190,14 +190,63 @@ fn aac_rejects_implicit_sbr_in_id_fil() {
 
 #[test]
 fn opus_scratch_budget_rejected_before_allocation() {
-    let tight = DecodeLimits {
-        max_bytes: OpusDecoder::scratch_bytes(1) - 1,
+    assert_eq!(OpusDecoder::scratch_bytes(1), 59_296);
+    assert_eq!(OpusDecoder::scratch_bytes(2), 77_536);
+
+    let mut reader = OggPacketReader::new(SINE_OPUS_OGG);
+    let mut pkts = Vec::new();
+    while let Some(pkt) = reader.next_packet().unwrap() {
+        pkts.push(pkt.data);
+    }
+    // Single 20 ms Opus packet (960 frames = 3,840 B PCM); 50,000 B is well above PCM size
+    // yet below OpusDecoder::scratch_bytes(1) (59,296 B).
+    let mut one_ogg = ogg_page(0x02, 0, 9, 0, &pkts[0]);
+    one_ogg.extend_from_slice(&ogg_page(0x00, 0, 9, 1, &pkts[1]));
+    one_ogg.extend_from_slice(&ogg_page(0x04, 960, 9, 2, &pkts[2]));
+
+    let below_scratch = DecodeLimits {
+        max_bytes: 50_000,
         ..DecodeLimits::default()
     };
     assert!(matches!(
-        decode_with_limits(SINE_OPUS_OGG, &tight),
+        decode_with_limits(&one_ogg, &below_scratch),
         Err(AudioError::MemoryLimitExceeded { .. })
     ));
+    let exact_ogg = DecodeLimits {
+        max_bytes: OpusDecoder::scratch_bytes(1) + 960 * 4,
+        ..DecodeLimits::default()
+    };
+    assert_eq!(
+        decode_with_limits(&one_ogg, &exact_ogg)
+            .unwrap()
+            .frame_count(),
+        960
+    );
+
+    // EBML keeps pkt_buf (3,840 B) live while growing out (3,840 B), so exact_ogg fails and
+    // adding pkt_buf's 3,840 B succeeds.
+    let one_ebml = build_ebml(
+        b"A_OPUS",
+        &pkts[0],
+        48_000.0,
+        1,
+        16,
+        &block_group(0x00, &pkts[2], None),
+    );
+    assert!(matches!(
+        decode_with_limits(&one_ebml, &exact_ogg),
+        Err(AudioError::MemoryLimitExceeded { .. })
+    ));
+    let exact_ebml = DecodeLimits {
+        max_bytes: OpusDecoder::scratch_bytes(1) + 960 * 4 * 2,
+        ..DecodeLimits::default()
+    };
+    assert_eq!(
+        decode_with_limits(&one_ebml, &exact_ebml)
+            .unwrap()
+            .frame_count(),
+        960
+    );
 }
 
 #[test]

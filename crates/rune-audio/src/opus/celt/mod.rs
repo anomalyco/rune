@@ -12,6 +12,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::error::Error;
 use core::fmt;
+use core::mem::size_of;
 
 use super::range::{BITRES, RangeDecoder};
 
@@ -28,7 +29,7 @@ pub(super) mod tables;
 
 use self::bands::{DecodeBandsParams, unquant_all_bands};
 use self::folding::anti_collapse;
-use self::mdct::MdctPlan;
+use self::mdct::{MDCT_HEAP_BYTES, MdctPlan};
 use self::plc::decode_lost_noise;
 use self::quant_bands::{unquant_coarse_energy, unquant_energy_finalise, unquant_fine_energy};
 use self::rate::{clt_compute_allocation, init_caps};
@@ -118,6 +119,14 @@ pub struct CeltDecoder {
 }
 
 impl CeltDecoder {
+    /// Returns the fixed heap bytes allocated by [`Self::new`] (channel-independent).
+    #[inline]
+    pub const fn heap_bytes() -> usize {
+        MDCT_HEAP_BYTES
+            + (MAX_CHANNELS * MEM_STRIDE + NORM_BUF_LEN + MAX_CHANNELS * MAX_FRAME_SIZE)
+                * size_of::<f32>()
+    }
+
     /// Creates a new 48 kHz CELT decoder for `channels` (`1` or `2`).
     pub fn new(channels: usize) -> Result<Self, CeltError> {
         if channels == 0 || channels > MAX_CHANNELS {

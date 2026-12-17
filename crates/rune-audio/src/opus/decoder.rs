@@ -53,10 +53,12 @@ pub struct OpusDecoder {
 }
 
 impl OpusDecoder {
-    /// Returns the fixed heap scratch buffer size in bytes allocated for `channels` (`1..=2`).
+    /// Returns the fixed heap bytes allocated by [`Self::new`] for `channels` (`1..=2`),
+    /// including `CeltDecoder`'s buffers and MDCT tables (`SilkDecoder` uses zero heap memory).
     #[inline]
     pub const fn scratch_bytes(channels: u8) -> usize {
-        (MAX_FRAME_48K + F20 + F10 + F5) * (channels as usize) * size_of::<f32>()
+        CeltDecoder::heap_bytes()
+            + (MAX_FRAME_48K + F20 + F10 + F5) * (channels as usize) * size_of::<f32>()
     }
 
     /// Creates a 48 kHz mono or stereo Opus decoder with zero `pre_skip` and unity output gain.

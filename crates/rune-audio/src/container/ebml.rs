@@ -443,7 +443,7 @@ impl BlockTrim {
 
     fn append_buffered(
         &mut self,
-        pkt_buf: &[f32],
+        pkt_buf: &Vec<f32>,
         frames: usize,
         ch: usize,
         sample_rate: u32,
@@ -486,7 +486,9 @@ impl BlockTrim {
         }
         let slice = &pkt_buf[start * ch..end * ch];
         if !slice.is_empty() {
-            reserve_audio_samples(out, slice.len(), overhead_bytes, limits, max_samples)?;
+            let temp_bytes = pkt_buf.capacity().saturating_mul(size_of::<f32>());
+            let total_overhead = overhead_bytes.saturating_add(temp_bytes);
+            reserve_audio_samples(out, slice.len(), total_overhead, limits, max_samples)?;
             out.extend_from_slice(slice);
         }
         Ok(())

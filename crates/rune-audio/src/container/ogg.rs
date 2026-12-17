@@ -234,7 +234,8 @@ fn decode_ogg_vorbis(
             primed = true;
             decoded_frames = checked_add_frames(decoded_frames, frames as u64, limits)?;
             if !pkt_buf.is_empty() {
-                reserve_audio_samples(out, pkt_buf.len(), 0, limits, max_samples)?;
+                let temp_bytes = pkt_buf.capacity().saturating_mul(size_of::<f32>());
+                reserve_audio_samples(out, pkt_buf.len(), temp_bytes, limits, max_samples)?;
                 out.extend_from_slice(&pkt_buf);
             }
             if pkt.granule_position.is_some() {
