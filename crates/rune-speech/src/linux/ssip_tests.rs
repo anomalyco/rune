@@ -620,4 +620,127 @@ mod linux_hardening {
         let _ok = server.join().is_ok();
         let _ok = std::fs::remove_file(&sock_path).is_ok();
     }
+
+    #[test]
+    fn linux_send_cmd_racing_writer_drain_never_drops_speak() {
+        use std::sync::atomic::AtomicBool;
+
+        let sock_path = temp_sock_path("send-drain-race");
+        let _ok = std::fs::remove_file(&sock_path).is_ok();
+        let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+        let (rate_seen_tx, rate_seen_rx) = mpsc::channel::<()>();
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let srv_conns = conn_count.clone();
+
+        let server = thread::spawn(move || {
+            let (stream1, _) = listener.accept().expect("accept conn 1");
+            srv_conns.fetch_add(1, Ordering::SeqCst);
+            let mut writer1 = stream1.try_clone().expect("clone conn 1");
+            let mut reader1 = BufReader::new(stream1);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader1.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.starts_with("SET SELF CLIENT_NAME") {
+                    write_reply(&mut writer1, b"208 OK\r\n");
+                } else if trimmed == "LIST SYNTHESIS_VOICES" {
+                    write_reply(&mut writer1, b"249-Mock\ten_US\tnone\r\n249 OK\r\n");
+                } else if trimmed.starts_with("SET SELF RATE") {
+                    // Stall without replying until client shuts down conn 1 after timeout.
+                    let _ok = rate_seen_tx.send(()).is_ok();
+                } else {
+                    write_reply(&mut writer1, b"200 OK\r\n");
+                }
+            }
+            drop(writer1);
+            drop(reader1);
+
+            if let Ok((stream2, _)) = listener.accept() {
+                srv_conns.fetch_add(1, Ordering::SeqCst);
+                serve_normal_conn(stream2, 91, true, None);
+            }
+        });
+
+        let arm_send = Arc::new(AtomicBool::new(false));
+        let arm_drain = Arc::new(AtomicBool::new(true));
+        let (in_send_tx, in_send_rx) = mpsc::channel::<()>();
+        let (drained_tx, drained_rx) = mpsc::channel::<()>();
+        let (send_done_tx, send_done_rx) = mpsc::channel::<()>();
+
+        let before_send_lock: Arc<dyn Fn() + Send + Sync> = {
+            let arm_send = arm_send.clone();
+            let drained_rx = Mutex::new(drained_rx);
+            Arc::new(move || {
+                if arm_send.swap(false, Ordering::AcqRel) {
+                    let _ok = in_send_tx.send(()).is_ok();
+                    let _ok = drained_rx
+                        .lock()
+                        .expect("lock drained_rx")
+                        .recv_timeout(Duration::from_secs(3))
+                        .is_ok();
+                }
+            })
+        };
+        let after_drain: Arc<dyn Fn() + Send + Sync> = {
+            let arm_drain = arm_drain.clone();
+            let send_done_rx = Mutex::new(send_done_rx);
+            Arc::new(move || {
+                if arm_drain.swap(false, Ordering::AcqRel) {
+                    let _ok = drained_tx.send(()).is_ok();
+                    // Hold `cmd_rx` open briefly after `drain_buffered()` so an unsynchronized
+                    // `send_cmd` sends onto the dying channel before `cmd_rx` drops.
+                    let _ok = send_done_rx
+                        .lock()
+                        .expect("lock send_done_rx")
+                        .recv_timeout(Duration::from_millis(120))
+                        .is_ok();
+                }
+            })
+        };
+
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let engine = SpeechEngine::new(None, move |sink| {
+            LinuxBackend::with_endpoint_timeout_and_hooks(
+                SsipEndpoint::Unix(sock_str),
+                Duration::from_millis(80),
+                Some(before_send_lock),
+                Some(after_drain),
+                sink,
+            )
+        });
+        assert!(engine.is_available());
+
+        let _id1 = engine.speak("first".into(), &SpeechOptions::new().rate(1.25));
+        assert!(rate_seen_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+
+        arm_send.store(true, Ordering::Release);
+        let engine_t = engine.clone();
+        let speaker = thread::spawn(move || {
+            let id2 = engine_t.speak("second".into(), &SpeechOptions::new());
+            let _ok = send_done_tx.send(()).is_ok();
+            id2
+        });
+        assert!(in_send_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+
+        let id2 = speaker.join().expect("join speaker thread");
+        let events = wait_until(&engine, Duration::from_secs(2), |evs| {
+            evs.iter().any(|e| {
+                matches!(e, SpeechEvent::Finished { id } | SpeechEvent::Failed { id, .. } if *id == id2)
+            })
+        });
+        assert!(
+            events.iter().any(|e| matches!(e, SpeechEvent::Finished { id } if *id == id2)),
+            "second utterance must not be silently dropped during writer drain: events={events:?}"
+        );
+        assert!(events.iter().any(|e| matches!(e, SpeechEvent::Started { id } if *id == id2)));
+        assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+        assert_eq!(engine.state(), SpeechState::Idle);
+
+        engine.shutdown();
+        let _ok = server.join().is_ok();
+        let _ok = std::fs::remove_file(&sock_path).is_ok();
+    }
 }

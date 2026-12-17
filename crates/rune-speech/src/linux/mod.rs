@@ -14,7 +14,7 @@ mod client {
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, Mutex, Weak, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
@@ -127,10 +127,14 @@ mod client {
     pub(crate) struct LinuxBackend {
         sink: SpeechSink,
         voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
-        conn: Mutex<Option<Connection>>,
+        conn: Arc<Mutex<Option<Connection>>>,
         spawn_attempted: AtomicBool,
         endpoint_override: Option<SsipEndpoint>,
         reply_timeout: Duration,
+        #[cfg(test)]
+        before_send_lock: Option<Arc<dyn Fn() + Send + Sync>>,
+        #[cfg(test)]
+        after_drain: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     impl LinuxBackend {
@@ -138,10 +142,14 @@ mod client {
             Arc::new(Self {
                 sink,
                 voices: Arc::new(Mutex::new(Arc::from([]))),
-                conn: Mutex::new(None),
+                conn: Arc::new(Mutex::new(None)),
                 spawn_attempted: AtomicBool::new(false),
                 endpoint_override: None,
                 reply_timeout: REPLY_TIMEOUT,
+                #[cfg(test)]
+                before_send_lock: None,
+                #[cfg(test)]
+                after_drain: None,
             })
         }
 
@@ -159,13 +167,26 @@ mod client {
             reply_timeout: Duration,
             sink: SpeechSink,
         ) -> Arc<dyn SpeechBackend> {
+            Self::with_endpoint_timeout_and_hooks(endpoint, reply_timeout, None, None, sink)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn with_endpoint_timeout_and_hooks(
+            endpoint: SsipEndpoint,
+            reply_timeout: Duration,
+            before_send_lock: Option<Arc<dyn Fn() + Send + Sync>>,
+            after_drain: Option<Arc<dyn Fn() + Send + Sync>>,
+            sink: SpeechSink,
+        ) -> Arc<dyn SpeechBackend> {
             Arc::new(Self {
                 sink,
                 voices: Arc::new(Mutex::new(Arc::from([]))),
-                conn: Mutex::new(None),
+                conn: Arc::new(Mutex::new(None)),
                 spawn_attempted: AtomicBool::new(true),
                 endpoint_override: Some(endpoint),
                 reply_timeout,
+                before_send_lock,
+                after_drain,
             })
         }
 
@@ -212,13 +233,29 @@ mod client {
                 })
                 .map_err(|e| SpeechError::Unavailable(format!("spawn SSIP reader: {e}")))?;
 
+            let w_conn = Arc::downgrade(&self.conn);
             let w_disc = disconnected.clone();
             let w_voices = self.voices.clone();
             let w_sink = self.sink.clone();
+            #[cfg(test)]
+            let w_after_drain = self.after_drain.clone();
             let writer = thread::Builder::new()
                 .name("rune-speech-ssip-write".into())
                 .spawn(move || {
-                    writer_loop(writer_stream, cmd_rx, reply_rx, pending_id, w_disc, w_voices, w_sink, ready_tx, reply_timeout)
+                    writer_loop(
+                        writer_stream,
+                        cmd_rx,
+                        reply_rx,
+                        pending_id,
+                        w_conn,
+                        w_disc,
+                        w_voices,
+                        w_sink,
+                        ready_tx,
+                        reply_timeout,
+                        #[cfg(test)]
+                        w_after_drain,
+                    )
                 })
                 .map_err(|e| SpeechError::Unavailable(format!("spawn SSIP writer: {e}")))?;
 
@@ -290,14 +327,26 @@ mod client {
         }
 
         fn send_cmd(&self, cmd: Cmd) -> Result<(), SpeechError> {
-            self.ensure_connected()?;
-            let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(conn) = guard.as_ref() else {
-                return Err(SpeechError::Unavailable("speech-dispatcher disconnected".into()));
-            };
-            conn.tx
-                .send(cmd)
-                .map_err(|_| SpeechError::Unavailable("speech-dispatcher worker stopped".into()))
+            for attempt in 0..2 {
+                #[cfg(test)]
+                if let Some(hook) = &self.before_send_lock {
+                    hook();
+                }
+                {
+                    let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(conn) = guard.as_ref() {
+                        if !conn.disconnected.load(Ordering::Acquire) {
+                            return conn.tx.send(cmd).map_err(|_| {
+                                SpeechError::Unavailable("speech-dispatcher worker stopped".into())
+                            });
+                        }
+                    }
+                }
+                if attempt == 0 {
+                    self.ensure_connected()?;
+                }
+            }
+            Err(SpeechError::Unavailable("speech-dispatcher disconnected".into()))
         }
     }
 
@@ -339,25 +388,38 @@ mod client {
         fn stop(&self) {
             let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(conn) = guard.as_ref() {
-                let _ok = conn.tx.send(Cmd::Stop).is_ok();
+                if !conn.disconnected.load(Ordering::Acquire) {
+                    let _ok = conn.tx.send(Cmd::Stop).is_ok();
+                }
             }
         }
 
         fn shutdown(&self) {
-            let taken = self.conn.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let Some(mut conn) = taken else {
+            let taken = {
+                let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take().map(|conn| {
+                    conn.shutting_down.store(true, Ordering::Release);
+                    let done_rx = if !conn.disconnected.load(Ordering::Acquire) {
+                        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+                        conn.tx.send(Cmd::Shutdown(done_tx)).ok().map(|()| done_rx)
+                    } else {
+                        None
+                    };
+                    (conn, done_rx)
+                })
+            };
+            let Some((mut conn, done_rx)) = taken else {
                 return;
             };
-            conn.shutting_down.store(true, Ordering::Release);
-            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-            let sent = conn.tx.send(Cmd::Shutdown(done_tx)).is_ok();
             let on_writer = conn
                 .writer
                 .as_ref()
                 .is_some_and(|w| w.thread().id() == thread::current().id());
             // Allow `writer_loop` to send and flush `CANCEL SELF` + `QUIT` before closing socket.
-            if sent && !on_writer {
-                let _ok = done_rx.recv_timeout(SHUTDOWN_ACK_TIMEOUT).is_ok();
+            if let Some(done_rx) = done_rx {
+                if !on_writer {
+                    let _ok = done_rx.recv_timeout(SHUTDOWN_ACK_TIMEOUT).is_ok();
+                }
             }
             drop(conn.tx);
             conn.stream.shutdown_both();
@@ -548,16 +610,19 @@ mod client {
         overridden: bool,
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn writer_loop(
         mut stream: Transport,
         cmd_rx: mpsc::Receiver<Cmd>,
         reply_rx: mpsc::Receiver<SsipReply>,
         pending_id: Arc<Mutex<Option<UtteranceId>>>,
+        conn_slot: Weak<Mutex<Option<Connection>>>,
         disconnected: Arc<AtomicBool>,
         voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
         sink: SpeechSink,
         ready_tx: mpsc::SyncSender<Result<(), SpeechError>>,
         reply_timeout: Duration,
+        #[cfg(test)] after_drain: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
         let mut defaults = VoiceDefaults { voice: None, language: None, overridden: false };
         let init_res = (|| -> Result<bool, SpeechError> {
@@ -599,6 +664,18 @@ mod client {
             }
         };
 
+        let mark_disconnected = || {
+            // Serialize with `send_cmd` and `shutdown` under `conn_slot` so every command whose
+            // `tx.send` returned `Ok(())` is visible to `drain_buffered()`, while keeping
+            // `Connection` in the slot so `ensure_connected`/`shutdown` still joins both threads.
+            // Upgrade from `Weak` so `writer_loop` never forms an `Arc` cycle with `Connection::tx`.
+            if let Some(slot) = conn_slot.upgrade() {
+                let _guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                disconnected.store(true, Ordering::Release);
+            } else {
+                disconnected.store(true, Ordering::Release);
+            }
+        };
         let drain_buffered = || {
             while let Ok(queued) = cmd_rx.try_recv() {
                 match queued {
@@ -607,9 +684,13 @@ mod client {
                     Cmd::Pause | Cmd::Resume | Cmd::Stop | Cmd::RefreshVoices => {}
                 }
             }
+            #[cfg(test)]
+            if let Some(hook) = &after_drain {
+                hook();
+            }
         };
         let reset_conn = |s: &Transport| {
-            disconnected.store(true, Ordering::Release);
+            mark_disconnected();
             s.shutdown_both();
             drain_buffered();
         };
@@ -624,7 +705,7 @@ mod client {
                         let report = !pending_armed || still_pending;
                         match err {
                             SsipError::Transport(speech_err) => {
-                                disconnected.store(true, Ordering::Release);
+                                mark_disconnected();
                                 stream.shutdown_both();
                                 if report { sink.on_failed(id, speech_err); }
                                 drain_buffered();
