@@ -53,6 +53,9 @@ pub(crate) struct WindowPointerRef {
     pub(crate) pointer: WlPointer,
     pub(crate) seat: WlSeat,
     pub(crate) position: LogicalPosition<f64>,
+    /// Set when keyboard focus leaves so the next stationary press emits `CursorMoved` before
+    /// `MouseInput` in FIFO order (preserving coordinates across same-batch `motion`/`leave`).
+    pub(crate) needs_cursor_resync: bool,
     #[cfg(feature = "wayland-full")]
     pub(crate) latest_enter_serial: Option<u32>,
     pub(crate) latest_button_serial: u32,
@@ -265,7 +268,13 @@ impl WaylandWindowState {
     pub(crate) fn remove_seat_focus(&mut self, seat: &ObjectId) -> bool {
         let was_focused = self.has_focus();
         self.focused_seats.retain(|s| s != seat);
-        was_focused && !self.has_focus()
+        let lost_focus = was_focused && !self.has_focus();
+        if lost_focus {
+            for p in &mut self.entered_pointers {
+                p.needs_cursor_resync = true;
+            }
+        }
+        lost_focus
     }
 
     pub(crate) fn touch_down(&mut self, id: i32, seat: WlSeat, serial: u32) {
@@ -297,16 +306,29 @@ impl WaylandWindowState {
         if let Some(idx) = self.entered_pointers.iter().position(|p| p.pointer == *pointer) {
             let mut pref = self.entered_pointers.remove(idx);
             pref.position = position;
+            pref.needs_cursor_resync = false;
             self.entered_pointers.push(pref);
         }
     }
 
-    pub(crate) fn update_pointer_button_serial(&mut self, pointer: &WlPointer, serial: u32) {
-        if let Some(idx) = self.entered_pointers.iter().position(|p| p.pointer == *pointer) {
-            let mut pref = self.entered_pointers.remove(idx);
-            pref.latest_button_serial = serial;
-            self.entered_pointers.push(pref);
+    pub(crate) fn update_pointer_button_serial(
+        &mut self,
+        pointer: &WlPointer,
+        serial: u32,
+        pressed: bool,
+    ) -> Option<(LogicalPosition<f64>, f64)> {
+        let idx = self.entered_pointers.iter().position(|p| p.pointer == *pointer)?;
+        let mut pref = self.entered_pointers.remove(idx);
+        pref.latest_button_serial = serial;
+        let mut resync = None;
+        if pressed && pref.needs_cursor_resync {
+            pref.needs_cursor_resync = false;
+            if pref.position.x.is_finite() && pref.position.y.is_finite() {
+                resync = Some((pref.position, self.scale_factor));
+            }
         }
+        self.entered_pointers.push(pref);
+        resync
     }
 
     pub(super) fn with_interactive_serial(&self, mut f: impl FnMut(&WlSeat, u32)) {

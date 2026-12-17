@@ -235,6 +235,7 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                         pointer: proxy.clone(),
                         seat: data.seat.clone(),
                         position,
+                        needs_cursor_resync: false,
                         #[cfg(feature = "wayland-full")]
                         latest_enter_serial: Some(serial),
                         latest_button_serial,
@@ -336,8 +337,8 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                 );
             }
             wl_pointer::Event::Button { serial, button, state: WEnum::Value(btn_state), .. } => {
+                let pressed = matches!(btn_state, ButtonState::Pressed);
                 if let Some(seat_name) = seat_global {
-                    let pressed = matches!(btn_state, ButtonState::Pressed);
                     state.serial_tracker.lock().unwrap().on_pointer_button(seat_name, serial, pressed);
                 }
                 let window_id = state
@@ -351,16 +352,25 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                 let Some(window_id) = window_id else {
                     return;
                 };
-                if let Some(win) = state.windows.get(&window_id) {
-                    win.lock().unwrap().update_pointer_button_serial(proxy, serial);
+                let resync_move = if let Some(win) = state.windows.get(&window_id) {
+                    win.lock().unwrap().update_pointer_button_serial(proxy, serial, pressed)
                 } else {
                     return;
-                }
+                };
                 let el_state = match btn_state {
                     ButtonState::Pressed => ElementState::Pressed,
                     ButtonState::Released => ElementState::Released,
                     _ => return,
                 };
+                if let Some((position, scale)) = resync_move {
+                    state.events_sink.push_window_event(
+                        WindowEvent::CursorMoved {
+                            device_id: WAYLAND_DEVICE_ID,
+                            position: position.to_physical(scale),
+                        },
+                        window_id,
+                    );
+                }
                 state.events_sink.push_window_event(
                     WindowEvent::MouseInput {
                         device_id: WAYLAND_DEVICE_ID,
