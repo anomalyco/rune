@@ -727,3 +727,43 @@ fn wayland_layer_configure_with_fractional_scale_matches_exact_pixel_buffer_size
     .unwrap();
     assert_eq!(s76, WaylandConfiguredSize { size: (15.0, 15.0), needs_rescale: false });
 }
+
+#[test]
+fn sizing_helpers_guard_non_finite_inputs_and_size_changed_transitions() {
+    let fixed = SizingConfig::default();
+    let fit_h = SizingConfig { mode: ContentSizing::FitHeight, ..Default::default() };
+
+    assert_eq!(resolve_content_size(fixed, Some(OverlayPlacement::FullScreen), (200.0, 100.0), (0.0, 0.0), Some((f32::NAN, f32::INFINITY)), 1.0, 8192), (1.0, 1.0));
+    assert_eq!(resolve_content_size(fixed, Some(OverlayPlacement::FullScreen), (-5.0, f32::NAN), (0.0, 0.0), None, 1.0, 8192), (1.0, 1.0));
+    assert_eq!(
+        resolve_content_size(fixed, Some(OverlayPlacement::Rect { x: 0.0, y: 0.0, width: f32::INFINITY, height: f32::NAN }), (100.0, 100.0), (0.0, 0.0), None, 1.0, 8192),
+        (1.0, 1.0),
+    );
+    assert_eq!(
+        resolve_content_size(fit_h, None, (f32::NAN, 20.0), (f32::INFINITY, f32::NAN), Some((800.0, 600.0)), 1.0, 8192),
+        (1.0, 1.0),
+    );
+
+    let at = Placement { size: (50.0, f32::NAN), edge: ScreenEdge::Top, margin: 0.0, align: Align::Start, inset: 0.0 };
+    assert_eq!(
+        local_rect_for_pointer_with_policy(
+            at,
+            Some(OverlayPlacement::Rect { x: f32::NAN, y: f32::INFINITY, width: f32::NEG_INFINITY, height: 80.0 }),
+            (800.0, 600.0),
+            ContentSizing::FitHeight,
+            None,
+            crate::PointerEdgePolicy::Clamp,
+        ),
+        [0.0, 0.0, 1.0, 1.0],
+    );
+
+    assert!(size_changed((f32::NAN, 100.0), (0.0, 100.0), 1.0));
+    assert!(size_changed((100.0, 100.0), (100.0, f32::INFINITY), 1.0));
+    assert!(!size_changed((f32::NAN, 100.0), (f32::NAN, 100.0), 1.0));
+    assert!(size_changed((f32::NAN, 100.0), (f32::NAN, 101.0), 1.0));
+    assert!(!size_changed((f32::INFINITY, 50.0), (f32::INFINITY, 50.0), 1.0));
+    assert!(!size_changed((f32::NEG_INFINITY, 50.0), (f32::NEG_INFINITY, 50.0), 1.0));
+    assert!(size_changed((f32::INFINITY, 50.0), (f32::NEG_INFINITY, 50.0), 1.0));
+    assert!(size_changed((f32::NAN, 50.0), (f32::INFINITY, 50.0), 1.0));
+    assert!(!size_changed((100.0, 50.0), (100.0, 50.0), f32::NAN));
+}

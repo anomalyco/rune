@@ -3,7 +3,7 @@
 use winit::dpi::PhysicalPosition;
 use winit::event_loop::ActiveEventLoop;
 
-use super::{Placement, ScreenEdge};
+use super::{Placement, ScreenEdge, options};
 use crate::el::Align;
 use crate::{DisplayTarget, OverlayOptions, OverlayPlacement};
 
@@ -207,6 +207,11 @@ fn position_in_with_pointer(
     )
 }
 
+#[inline]
+fn clamp_i32(v: i64) -> i32 {
+    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
 /// Computes an overlay's physical desktop origin from the display's full bounds, its usable
 /// work area, an optional desktop physical `pointer`, and a `PointerEdgePolicy`.
 ///
@@ -222,17 +227,24 @@ fn position_in_with_pointer_policy(
     pointer: Option<(i32, i32)>,
     policy: crate::PointerEdgePolicy,
 ) -> PhysicalPosition<i32> {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let px = |v: f32| {
+        let scaled = f64::from(options::sanitize_coord(v)) * scale;
+        if scaled.is_finite() {
+            scaled.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64
+        } else if scaled.is_sign_positive() {
+            i64::MAX
+        } else {
+            i64::MIN
+        }
+    };
     let ((dx, dy), (dw, dh)) = display;
     let (edge, margin, align, inset) = match placement {
         Some(OverlayPlacement::FullScreen | OverlayPlacement::Rect { .. }) => {
-            let r = crate::overlay::options::local_rect(
-                at,
-                placement,
-                (dw as f32 / scale as f32, dh as f32 / scale as f32),
-            );
+            let r = options::local_rect(at, placement, logical_area_from((dw, dh), scale));
             return PhysicalPosition::new(
-                dx + (f64::from(r[0]) * scale).round() as i32,
-                dy + (f64::from(r[1]) * scale).round() as i32,
+                clamp_i32(i64::from(dx).saturating_add(px(r[0]))),
+                clamp_i32(i64::from(dy).saturating_add(px(r[1]))),
             );
         }
         Some(OverlayPlacement::AtPointer { offset } | OverlayPlacement::FollowPointer { offset }) => {
@@ -247,13 +259,10 @@ fn position_in_with_pointer_policy(
             } else {
                 pointer_in_work_area(display, bounds, scale, pointer)
             };
-            let (lx, ly) =
-                crate::overlay::options::place_at_pointer(at.size, offset, local_ptr, area, policy);
-            let x = i64::from(bx) + (f64::from(lx) * scale).round() as i64;
-            let y = i64::from(by) + (f64::from(ly) * scale).round() as i64;
+            let (lx, ly) = options::place_at_pointer(at.size, offset, local_ptr, area, policy);
             return PhysicalPosition::new(
-                x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                clamp_i32(i64::from(bx).saturating_add(px(lx))),
+                clamp_i32(i64::from(by).saturating_add(px(ly))),
             );
         }
         Some(OverlayPlacement::Edge {
@@ -265,50 +274,46 @@ fn position_in_with_pointer_policy(
         None => (at.edge, at.margin, at.align, at.inset),
     };
     let ((wx, wy), (ww, wh)) = work_area;
-    let px = |v: f32| (f64::from(v) * scale).round() as i64;
-    let (w, h) = (px(at.size.0.max(1.0)), px(at.size.1.max(1.0)));
+    let (w, h) = (px(options::sanitize_dim(at.size.0)), px(options::sanitize_dim(at.size.1)));
     let left = i64::from(wx);
     let top = i64::from(wy);
-    let right = left + i64::from(ww);
-    let bottom = top + i64::from(wh);
+    let right = left.saturating_add(i64::from(ww));
+    let bottom = top.saturating_add(i64::from(wh));
     let (x, y) = match edge {
         ScreenEdge::Top => (
             match align {
-                Align::Start => left + px(inset),
-                Align::Center => left + (i64::from(ww) - w) / 2,
-                Align::End => right - w - px(inset),
+                Align::Start => left.saturating_add(px(inset)),
+                Align::Center => left.saturating_add(i64::from(ww).saturating_sub(w) / 2),
+                Align::End => right.saturating_sub(w).saturating_sub(px(inset)),
             },
-            top + px(margin),
+            top.saturating_add(px(margin)),
         ),
         ScreenEdge::Bottom => (
             match align {
-                Align::Start => left + px(inset),
-                Align::Center => left + (i64::from(ww) - w) / 2,
-                Align::End => right - w - px(inset),
+                Align::Start => left.saturating_add(px(inset)),
+                Align::Center => left.saturating_add(i64::from(ww).saturating_sub(w) / 2),
+                Align::End => right.saturating_sub(w).saturating_sub(px(inset)),
             },
-            bottom - h - px(margin),
+            bottom.saturating_sub(h).saturating_sub(px(margin)),
         ),
         ScreenEdge::Left => (
-            left + px(margin),
+            left.saturating_add(px(margin)),
             match align {
-                Align::Start => top + px(inset),
-                Align::Center => top + (i64::from(wh) - h) / 2,
-                Align::End => bottom - h - px(inset),
+                Align::Start => top.saturating_add(px(inset)),
+                Align::Center => top.saturating_add(i64::from(wh).saturating_sub(h) / 2),
+                Align::End => bottom.saturating_sub(h).saturating_sub(px(inset)),
             },
         ),
         ScreenEdge::Right => (
-            right - w - px(margin),
+            right.saturating_sub(w).saturating_sub(px(margin)),
             match align {
-                Align::Start => top + px(inset),
-                Align::Center => top + (i64::from(wh) - h) / 2,
-                Align::End => bottom - h - px(inset),
+                Align::Start => top.saturating_add(px(inset)),
+                Align::Center => top.saturating_add(i64::from(wh).saturating_sub(h) / 2),
+                Align::End => bottom.saturating_sub(h).saturating_sub(px(inset)),
             },
         ),
     };
-    PhysicalPosition::new(
-        x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-        y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-    )
+    PhysicalPosition::new(clamp_i32(x), clamp_i32(y))
 }
 
 pub(super) fn monitor(

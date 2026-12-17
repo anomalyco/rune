@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// Converts a physical-pixel origin delta `(now - before)` into logical points at `scale`,
+/// subtracting in `f64` to avoid `i32` overflow on extreme coordinates.
+#[inline]
+pub(crate) fn pixel_delta_points(now: (i32, i32), before: (i32, i32), scale: f64) -> (f32, f32) {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let axis = |a: i32, b: i32| {
+        ((f64::from(a) - f64::from(b)) / s).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+    };
+    (axis(now.0, before.0), axis(now.1, before.1))
+}
+
 impl OverlayCore {
     /// Moving the window under a still pointer (`place`, `set_placement`, a resize that keeps
     /// the far edge) keeps the runtime's pointer and a held drag in step, so a drag that moves
@@ -35,9 +46,8 @@ impl OverlayCore {
             && before != origin
             && self.options.input.resolved(self.interactive) != OverlayInput::None
         {
-            let scale = window.scale_factor();
-            let points = |a: i32, b: i32| (f64::from(a - b) / scale) as f32;
-            rt.window_moved(points(origin.x, before.x), points(origin.y, before.y));
+            let (dx, dy) = pixel_delta_points((origin.x, origin.y), (before.x, before.y), window.scale_factor());
+            rt.window_moved(dx, dy);
         }
     }
 
@@ -601,10 +611,8 @@ impl OverlayCore {
             && before != pos
             && self.options.input.resolved(self.interactive) != OverlayInput::None
         {
-            let scale = window.scale_factor();
-            let points = |a: i32, b: i32| (f64::from(a - b) / scale) as f32;
-            app.rt_mut()
-                .window_moved(points(pos.x, before.x), points(pos.y, before.y));
+            let (dx, dy) = pixel_delta_points((pos.x, pos.y), (before.x, before.y), window.scale_factor());
+            app.rt_mut().window_moved(dx, dy);
         }
     }
 

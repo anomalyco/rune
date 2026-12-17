@@ -569,3 +569,94 @@ fn allow_overflow_past_monitor_border_and_live_set_pointer_edge_stay_pinned_on_d
     assert_eq!(ov.frame(), [1016.0, 266.0, 200.0, 100.0]);
     assert_eq!(ov.rt().stats.commits, commits);
 }
+
+#[test]
+fn headless_resolve_frame_and_callbacks_guard_non_finite_hide_and_close() {
+    use super::headless::{HeadlessDesktop, HeadlessDisplay};
+
+    struct BadDesktop;
+    impl HeadlessDesktop for BadDesktop {
+        fn display_count(&self) -> usize { 1 }
+        fn display_at(&self, _idx: usize) -> HeadlessDisplay {
+            HeadlessDisplay { id: 1, frame: [f64::NAN, f64::from(f32::MAX), f64::INFINITY, -50.0], primary: true }
+        }
+        fn primary_display_id(&self) -> u32 { 1 }
+        fn pointer(&self) -> Option<(f64, f64)> { Some((f64::NAN, 10.0)) }
+    }
+
+    let script = json!({
+        "displays": [{ "id": 1, "name": "Primary", "frame": [0, 0, 1000, 600], "scale": 1.0, "primary": true }],
+        "pointer": [200, 200],
+        "events": []
+    });
+    let desktop = VirtualDesktop::from_script(Some(&script), 1.0).unwrap();
+    let app_spec = AppSpec::new("host", (400.0, 300.0), || (), |_: &(), _| crate::el());
+    let spec = OverlaySpec::new("headless-guard", (200.0, 100.0), badge_view)
+        .sizing(ContentSizing::FitHeight)
+        .options(OverlayOptions::default());
+    let (host, handle) = OverlayHost::new(spec, 0u32, &app_spec, AppOverlayDefaults::default());
+    let mut ov = HeadlessOverlay::prepare(host, &Args::default(), false, true, None, 1.0, true, Arc::new(|| {})).unwrap();
+
+    handle.resize((f32::NAN, f32::INFINITY));
+    handle.set_placement(Some(OverlayPlacement::Rect { x: f32::NAN, y: f32::MAX, width: f32::NAN, height: -5.0 }));
+    ov.drain(&BadDesktop, 0.0);
+    for bad_scale in [f32::NAN, 0.0, -2.0, f32::INFINITY] {
+        ov.resolve_frame(&desktop, 2.0);
+        assert_eq!(ov.rt().window_scale(), 2.0);
+        ov.resolve_frame(&BadDesktop, bad_scale);
+        let f = ov.frame();
+        assert!(f.into_iter().all(f32::is_finite));
+        assert_eq!((f[0], f[1], f[2]), (0.0, f32::MAX, 1.0));
+        assert!(f[3] >= 1.0);
+        assert_eq!(ov.rt().window_scale(), 1.0);
+    }
+
+    let discarded = Arc::new(AtomicUsize::new(0));
+    let d = discarded.clone();
+    handle.after_presented(move |_, outcome, _| {
+        assert!(matches!(outcome, crate::PresentedOutcome::Discarded));
+        d.fetch_add(1, Ordering::Relaxed);
+    });
+    handle.hide();
+    ov.drain(&desktop, 0.016);
+    assert!(!ov.drawing());
+    assert_eq!(discarded.load(Ordering::Relaxed), 1);
+
+    let hidden = Arc::new(AtomicUsize::new(0));
+    let h = hidden.clone();
+    handle.after_hidden(move |_, _| { h.fetch_add(1, Ordering::Relaxed); });
+    ov.drain(&desktop, 0.032);
+    ov.drain(&desktop, 0.048);
+    assert_eq!(hidden.load(Ordering::Relaxed), 1);
+
+    handle.show();
+    ov.drain(&desktop, 0.064);
+    assert!(ov.drawing());
+    let h = hidden.clone();
+    handle.after_hidden(move |_, _| { h.fetch_add(1, Ordering::Relaxed); });
+    ov.rt_mut().shell_request = Some(crate::el::Shell::Close);
+    ov.drain(&desktop, 0.080);
+    assert!(!ov.drawing());
+    assert_eq!(hidden.load(Ordering::Relaxed), 2);
+
+    let captures = Arc::new(AtomicUsize::new(0));
+    let c = captures.clone();
+    handle.update(move |_, tx| {
+        tx.capture_frame(move |_: &mut u32, res, _| {
+            assert!(matches!(res, Err(crate::CaptureError::WindowClosed)));
+            c.fetch_add(1, Ordering::Relaxed);
+        });
+    });
+    ov.drain(&desktop, 0.096);
+    assert_eq!(captures.load(Ordering::Relaxed), 0);
+    let d = discarded.clone();
+    handle.after_presented(move |_, outcome, _| {
+        assert!(matches!(outcome, crate::PresentedOutcome::Discarded));
+        d.fetch_add(1, Ordering::Relaxed);
+    });
+    handle.close();
+    ov.drain(&desktop, 0.112);
+    assert!(ov.finished());
+    assert_eq!(discarded.load(Ordering::Relaxed), 2);
+    assert_eq!(captures.load(Ordering::Relaxed), 1);
+}
