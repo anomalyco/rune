@@ -527,10 +527,12 @@ fn escape_without_context_menu_rest_pruning_and_action_width_sanitization() {
     settle_guard(&mut rt);
 
     // 1. Non-finite and non-positive `SwipeConfig::action_width` fall back to `DEFAULT_ACTION_WIDTH`.
+    // Settle layout springs after each change: `SwipeRow::reduced_motion` only disables the row
+    // offset spring, while the keyed action button's `prop::FRAME` still uses the runtime spring.
     let pin_key = swipe_action_key("guard-row", "pin");
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -12.0] {
         rt.update(|s, _| s.swipe.config_mut().action_width = bad);
-        rt.frame(1.0 / 60.0);
+        settle_guard(&mut rt);
         let w = rt
             .elements()
             .into_iter()
@@ -540,7 +542,7 @@ fn escape_without_context_menu_rest_pruning_and_action_width_sanitization() {
         assert!((w - DEFAULT_ACTION_WIDTH).abs() < 0.5, "bad={bad}: expected {DEFAULT_ACTION_WIDTH}, got {w}");
     }
     rt.update(|s, _| s.swipe.config_mut().action_width = 92.0);
-    rt.frame(1.0 / 60.0);
+    settle_guard(&mut rt);
     let custom_w = rt
         .elements()
         .into_iter()
