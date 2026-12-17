@@ -149,243 +149,246 @@ impl RuntimeCore {
             || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
         let sel_ranges = self.selection_ranges();
         let menu_held = self.menu_held_input();
-        let (sem_view, rels) = (self.semantic_view(), crate::a11y::key_index::Relations::lazy());
-        let mut elements: Vec<_> = self.tree.nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| {
-                let p = self.scene.presented(n.id)?;
-                let exiting = self.subtree_exiting(i);
-                let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
-                let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
-                let drawn = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]));
-                // A flight carries the destination's laid-out text, which can be narrower than
-                // its box. Report the box carried along with it, so the element lands on its own
-                // frame instead of jumping out to it when the flight ends.
-                let rect = flight.map_or(drawn, |f| {
-                    let (d, c) = (f.destination, f.presented);
-                    let (zx, zy) = (c.w / d.w.max(1e-3), c.h / d.h.max(1e-3));
-                    [c.x + (drawn[0] - d.x) * zx, c.y + (drawn[1] - d.y) * zy, drawn[2] * zx, drawn[3] * zy]
-                });
-                let s = self.env.scale;
-                let clip = match flight {
-                    Some(f) if !self.motion.launches().flying(n.id) => f.clip.map(|v| v * s),
-                    _ => self.presented_node_clip_px(i, rect[1]),
-                };
-                let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
-                let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));
-                let visible = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
-                let revealing = flight.is_some() || self.motion.reveal_fading(n.id);
-                let mut disabled = n.a11y.disabled || n.focus.disabled;
-                let mut in_growing_row = false;
-                let mut scrolling = false;
-                let mut scrolled = [0.0; 2];
-                let mut live_intent = intent(n);
-                // Held at its landing width this frame: its re-layout is the design.
-                if self.motion.holds_landing(n.id) {
-                    live_intent |= 1 | 2;
-                }
-                // A group_opacity swap under an instant hover group is a deliberate cut (Beta's
-                // status/close swap), for it and what it contains: opacity and transition intent.
-                let up = |from: Option<usize>| std::iter::successors(from, |&pi| self.tree.nodes[pi].parent());
-                if let Some(gi) = up(Some(i)).find(|&j| self.tree.nodes[j].vis.group_opacity.is_some()) {
-                    let group = up(self.tree.nodes[gi].parent())
-                        .map(|pi| &self.tree.nodes[pi])
-                        .find(|g| g.vis.tracks_hover_paint() || g.vis_flags.hover_group());
-                    if group.and_then(|g| g.hover_motion(&self.tree.tables)).is_some_and(|(e, x)| [e, x].iter().any(|a| matches!(a.curve, rune_motion::Curve::Instant))) {
-                        live_intent |= 4 | 16;
-                    }
-                }
-                // Offsets are in points inside the scroll viewport; `rect` is in the window, after
-                // every scale and turn above. Below a lift (a flight or launch drawn over the
-                // window), the scales holding still above it carry them, unturned.
-                let mut lifted: Option<(f32, u32)> = None;
-                let mut j = i;
-                let mut steps = 0usize;
-                loop {
-                    let to_window = |at: Option<usize>, v: [f32; 2]| match lifted {
-                        Some((k, turn)) => {
-                            let [x, y] = v.map(|c| c * k);
-                            match turn.checked_sub(1).and_then(|t| self.paint.turn_scratch.get(t as usize)) {
-                                Some(t) => {
-                                    let [wx, wy] = t.map_vector_f64([f64::from(x), f64::from(y)]);
-                                    [wx as f32, wy as f32]
-                                }
-                                None => [x, y],
+        let sem_view = self.semantic_view();
+        let mut elements: Vec<ElementInfo> =
+            crate::runtime::semantic::hooks::with_accessible_name_lookup(sem_view, |accessible_name| {
+                self.tree.nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, n)| {
+                        let p = self.scene.presented(n.id)?;
+                        let exiting = self.subtree_exiting(i);
+                        let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
+                        let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
+                        let drawn = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]));
+                        // A flight carries the destination's laid-out text, which can be narrower than
+                        // its box. Report the box carried along with it, so the element lands on its own
+                        // frame instead of jumping out to it when the flight ends.
+                        let rect = flight.map_or(drawn, |f| {
+                            let (d, c) = (f.destination, f.presented);
+                            let (zx, zy) = (c.w / d.w.max(1e-3), c.h / d.h.max(1e-3));
+                            [c.x + (drawn[0] - d.x) * zx, c.y + (drawn[1] - d.y) * zy, drawn[2] * zx, drawn[3] * zy]
+                        });
+                        let s = self.env.scale;
+                        let clip = match flight {
+                            Some(f) if !self.motion.launches().flying(n.id) => f.clip.map(|v| v * s),
+                            _ => self.presented_node_clip_px(i, rect[1]),
+                        };
+                        let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
+                        let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));
+                        let visible = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
+                        let revealing = flight.is_some() || self.motion.reveal_fading(n.id);
+                        let mut disabled = n.a11y.disabled || n.focus.disabled;
+                        let mut in_growing_row = false;
+                        let mut scrolling = false;
+                        let mut scrolled = [0.0; 2];
+                        let mut live_intent = intent(n);
+                        // Held at its landing width this frame: its re-layout is the design.
+                        if self.motion.holds_landing(n.id) {
+                            live_intent |= 1 | 2;
+                        }
+                        // A group_opacity swap under an instant hover group is a deliberate cut (Beta's
+                        // status/close swap), for it and what it contains: opacity and transition intent.
+                        let up = |from: Option<usize>| std::iter::successors(from, |&pi| self.tree.nodes[pi].parent());
+                        if let Some(gi) = up(Some(i)).find(|&j| self.tree.nodes[j].vis.group_opacity.is_some()) {
+                            let group = up(self.tree.nodes[gi].parent())
+                                .map(|pi| &self.tree.nodes[pi])
+                                .find(|g| g.vis.tracks_hover_paint() || g.vis_flags.hover_group());
+                            if group.and_then(|g| g.hover_motion(&self.tree.tables)).is_some_and(|(e, x)| [e, x].iter().any(|a| matches!(a.curve, rune_motion::Curve::Instant))) {
+                                live_intent |= 4 | 16;
                             }
                         }
-                        None => at.map_or(v, |at| self.content_to_window(at, v)),
-                    };
-                    if j != i && let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[j].id) {
-                        let [x, y] = to_window(Some(j), [st.drawn_x, st.drawn.y() as f32]);
-                        scrolled = [scrolled[0] + x, scrolled[1] + y];
-                    }
-                    // A launch, and what it carries, leaves under the offsets it launched against
-                    // and takes on the scroll's only as it lands.
-                    let id = self.tree.nodes[j].id;
-                    let parent = self.tree.nodes[j].parent();
-                    let fix = self.motion.launches().carried(&self.scene, id);
-                    if fix != [0.0; 2] {
-                        let k = parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(1.0, |h| self.paint.inh_cold_of(h).still.0);
-                        scrolled = [scrolled[0] - fix[0] * k, scrolled[1] - fix[1] * k];
-                    }
-                    if lifted.is_none() && self.motion.flying.iter().any(|f| f.0 == id) {
-                        let is_launch = self.motion.launches().launched(id);
-                        let in_place = self.tree.nodes[j].vis.flight_in_place && !is_launch;
-                        lifted = Some(parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or((1.0, 0), |h| {
-                            let c = self.paint.inh_cold_of(h);
-                            (if is_launch { c.still.0 } else { c.held.0 }, if in_place { self.paint.inh_mod_of(h).turn } else { 0 })
-                        }));
-                    }
-                    steps += 1;
-                    if steps >= self.tree.nodes.len() { break; }
-                    let Some(pi) = step_up(&self.tree.nodes, j) else { break };
-                    let p = &self.tree.nodes[pi];
-                    disabled |= p.a11y.disabled || p.focus.disabled;
-                    moving |= animating(p.id)
-                        || self.motion.stacks.get(&p.id).is_some_and(|s| s.moving)
-                        || self.scroll.scrolls.get(&p.id).is_some_and(|s| s.slack.moving() || s.glide().is_some());
-                    live_intent |= intent(p);
-                    scrolling |= self.scroll.scrolls.get(&p.id).is_some_and(ScrollState::moving);
-                    in_growing_row |= self.motion.grows.get(&p.id).is_some_and(|g| g.moving());
-                    j = pi;
-                }
-                let secure = self.tree.node_is_secure(i);
-                let text_size = (!secure).then(|| {
-                    let spec = n.text_spec()?;
-                    if let (Some(r), Some((_, at))) = (&n.run_layout, &spec.cold.advance_in)
-                        && let Some(w) = r.advance(*at, s)
-                    {
-                        return Some([w, crate::text::spec_height(&r.layout, spec.style, s, spec.exact_lines) / s]);
-                    }
-                    if let Some(glide) = self.motion.wrap_glides.get(&n.id) {
-                        return Some(glide.size());
-                    }
-                    let laid = n.text_layout()?;
-                    let l = laid.view();
-                    // Parley shapes an empty string as a synthetic space to hold line metrics;
-                    // without inline boxes, an empty text node has zero laid-out width.
-                    let w = if spec.display_str(n.input.as_deref()).is_empty() && spec.cold.inline_boxes.is_empty() {
-                        0.0
-                    } else {
-                        text_width(if spec.wrap { l.width() } else { l.full_width() }) / s
-                    };
-                    let h = l.spec_height_with_mode(spec.style, s, spec.exact_lines, spec.cold.line_height_mode) / s;
-                    Some([w, h])
-                }).flatten();
-                let layout_info = if !exiting
-                    && i < self.commit.memo.present_len
-                    && self.commit.layout.mounted_node_index(n.id.0).is_some()
-                {
-                    let parent_node = n.parent().and_then(|pi| self.tree.nodes.get(pi));
-                    inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, &self.tree.tables, self.viewport.0)
-                } else {
-                    ([0.0; 4], None)
-                };
-                Some(ElementInfo {
-                    trace_name: n.trace_name,
-                    trace_namespace: n.trace_namespace,
-                    loop_phase: self.motion.loop_track(n.id).map(|l| {
-                        if l.held(self.reduced_motion) && !l.is_finite() { 0.0 }
-                        else { l.phase(self.scene.store().node_time(n.id)) }
-                    }),
-                    focusable: self.can_focus(i),
-                    focused: self.kbd.focus.path() == Some(&n.path),
-                    focus_visible: self.kbd.focus.keyboard() && self.kbd.focus.path() == Some(&n.path),
-                    inert: !self.allowed(i) || exiting,
-                    disabled,
-                    exiting,
-                    flying: self.motion.launches().flying(n.id),
-                    path: n.path.to_string(),
-                    key: n.key.as_deref().map(str::to_owned),
-                    test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
-                    role: n.role(),
-                    label: (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten(),
-                    accessible_name: crate::a11y::node::accessible_name(sem_view, i, &rels),
-                    text: match &n.text() {
-                        Some(t) => (!secure).then(|| t.source_text_for(n.input.as_deref()).to_owned()),
-                        // A text built from several (a rolling label's glyphs) reads as its label.
-                        None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role() == "text"),
-                    },
-                    rect,
-                    target: [n.target[0], n.target[1], n.target[2] - n.target[0], n.target[3] - n.target[1]],
-                    opacity: flight.map_or_else(|| self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
-                    layer_opacity: if flight.is_some() { 1.0 } else { self.tree.effective_layer_opacity(i) },
-                    scale: if flight.is_some() { 1.0 } else { self.effective_element_scale(i, p.transform.scale.x) },
-                    blur: if flight.is_some() { 0.0 } else { self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur) },
-                    backdrop_blur: if flight.is_some() || self.host.system_reduced_transparency { 0.0 } else { n.vis.backdrop_blur },
-                    radius: p.radius.0[0],
-                    fill: self.color(n.id, P_FILL, n.vis.fill),
-                    effective_fill: self.effective_surface_fill(i),
-                    border_color: (n.vis.border_width() > 0.0).then(|| self.color(n.id, P_BORDER, n.vis.border())),
-                    text_color: paint_tracks::text_color(n)
-                        .map(|c| paint_tracks::group_tint(n, self.color(n.id, P_TEXT, c), group_lit(&self.scene, n, self.paint.inh_scratch.get(i).map_or(0.0, |h| self.paint.inh_mod_of(h).group)))),
-                    text_style: n.text_spec().map(|spec| {
-                        let family = if secure {
-                            self.text.resolved_family(spec.style.family)
-                        } else {
-                            n.text_layout()
-                                .and_then(crate::text::resolved_family_of)
-                                .or_else(|| self.text.resolved_family(spec.style.family))
-                        };
-                        ResolvedTextStyle {
-                            family,
-                            size: spec.style.size,
-                            weight: spec.style.weight,
-                            line_height: spec.style.line_px(),
-                            tracking: spec.style.tracking,
-                            italic: spec.style.italic,
+                        // Offsets are in points inside the scroll viewport; `rect` is in the window, after
+                        // every scale and turn above. Below a lift (a flight or launch drawn over the
+                        // window), the scales holding still above it carry them, unturned.
+                        let mut lifted: Option<(f32, u32)> = None;
+                        let mut j = i;
+                        let mut steps = 0usize;
+                        loop {
+                            let to_window = |at: Option<usize>, v: [f32; 2]| match lifted {
+                                Some((k, turn)) => {
+                                    let [x, y] = v.map(|c| c * k);
+                                    match turn.checked_sub(1).and_then(|t| self.paint.turn_scratch.get(t as usize)) {
+                                        Some(t) => {
+                                            let [wx, wy] = t.map_vector_f64([f64::from(x), f64::from(y)]);
+                                            [wx as f32, wy as f32]
+                                        }
+                                        None => [x, y],
+                                    }
+                                }
+                                None => at.map_or(v, |at| self.content_to_window(at, v)),
+                            };
+                            if j != i && let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[j].id) {
+                                let [x, y] = to_window(Some(j), [st.drawn_x, st.drawn.y() as f32]);
+                                scrolled = [scrolled[0] + x, scrolled[1] + y];
+                            }
+                            // A launch, and what it carries, leaves under the offsets it launched against
+                            // and takes on the scroll's only as it lands.
+                            let id = self.tree.nodes[j].id;
+                            let parent = self.tree.nodes[j].parent();
+                            let fix = self.motion.launches().carried(&self.scene, id);
+                            if fix != [0.0; 2] {
+                                let k = parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(1.0, |h| self.paint.inh_cold_of(h).still.0);
+                                scrolled = [scrolled[0] - fix[0] * k, scrolled[1] - fix[1] * k];
+                            }
+                            if lifted.is_none() && self.motion.flying.iter().any(|f| f.0 == id) {
+                                let is_launch = self.motion.launches().launched(id);
+                                let in_place = self.tree.nodes[j].vis.flight_in_place && !is_launch;
+                                lifted = Some(parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or((1.0, 0), |h| {
+                                    let c = self.paint.inh_cold_of(h);
+                                    (if is_launch { c.still.0 } else { c.held.0 }, if in_place { self.paint.inh_mod_of(h).turn } else { 0 })
+                                }));
+                            }
+                            steps += 1;
+                            if steps >= self.tree.nodes.len() { break; }
+                            let Some(pi) = step_up(&self.tree.nodes, j) else { break };
+                            let p = &self.tree.nodes[pi];
+                            disabled |= p.a11y.disabled || p.focus.disabled;
+                            moving |= animating(p.id)
+                                || self.motion.stacks.get(&p.id).is_some_and(|s| s.moving)
+                                || self.scroll.scrolls.get(&p.id).is_some_and(|s| s.slack.moving() || s.glide().is_some());
+                            live_intent |= intent(p);
+                            scrolling |= self.scroll.scrolls.get(&p.id).is_some_and(ScrollState::moving);
+                            in_growing_row |= self.motion.grows.get(&p.id).is_some_and(|g| g.moving());
+                            j = pi;
                         }
-                    }),
-                    inset: self.tree.tables.node_inset(n),
-                    margin: layout_info.0,
-                    layout: layout_info.1,
-                    memo: inspect::innermost_memo(&self.tree.nodes, i),
-                    text_size,
-                    wrap: n.text().is_some_and(|t| t.wrap),
-                    truncate: n.text().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
-                    text_cut: !secure && n.text_cut(&self.tree.tables, s),
-                    clips: n.scroll.is_some() || n.vis.clip.is_some() || n.vis.clip_radius.is_some() || !p.mask.is_none(),
-                    scroll_axes: [n.scroll.is_some() && n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
-                    raised: n.vis_flags.raise(),
-                    hover: if (n.focus.highlight.is_some() && self.highlight_visible(i)) || (n.focus.fill.is_some() && self.focus_ring_visible(i)) { 1.0 }
-                        else { self.scene.get(n.id, P_HOVER).unwrap_or(0.0) },
-                    press: self.scene.get(n.id, P_PRESS).unwrap_or(0.0),
-                    moving,
-                    parent: n.parent(),
-                    visible,
-                    revealing,
-                    in_growing_row,
-                    scrolling,
-                    scrolled,
-                    live_intent,
-                    caret: self.caret_rect(&self.tree.nodes, i),
-                    edit_range: n.input.as_ref().filter(|inp| !secure && !inp.edit.is_secure() && (inp.edit.focused || (menu_held == Some(i) && inp.edit.anchor != inp.edit.focus))).map(|inp| [inp.edit.anchor, inp.edit.focus]),
-                    preedit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).and_then(|inp| {
-                        let (p, _) = inp.edit.preedit()?;
-                        let start = inp.edit.display_preedit_start();
-                        Some([start, start + p.len()])
-                    }),
-                    single_line_scroll: n.input.as_ref().filter(|inp| !secure && inp.single_line && !inp.edit.is_secure() && (inp.edit.focused || menu_held == Some(i))).map_or(0.0, |_| self.edit.single_line_scroll(&n.path)),
-                    drag_out: n.handlers.drag_out.is_some(),
-                    help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
-                    description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
-                    selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
-                        let (a, b) = selectable::range_in(&sel_ranges, i)?;
-                        t.copy_slice(a as u32, b as u32)
-                    }),
-                    level: n.a11y.level,
-                    expanded: n.a11y.expanded,
-                    item_selected: n.focus.selected,
-                    busy: n.a11y.more.as_deref().is_some_and(|m| m.busy()),
-                    stuck: sticky::scalar_stuck(self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2])),
-                    stuck_xy: self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]),
-                    material_fallback: self.paint.material_fallback(n.id),
-                    virtual_extent: self.commit.virtuals.contains_key(n.path.as_str()) && n.vis.fill.a == 0.0
-                        && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text().is_none() && n.vis.icon.is_none(),
-                })
-            })
-            .collect();
+                        let secure = self.tree.node_is_secure(i);
+                        let text_size = (!secure).then(|| {
+                            let spec = n.text_spec()?;
+                            if let (Some(r), Some((_, at))) = (&n.run_layout, &spec.cold.advance_in)
+                                && let Some(w) = r.advance(*at, s)
+                            {
+                                return Some([w, crate::text::spec_height(&r.layout, spec.style, s, spec.exact_lines) / s]);
+                            }
+                            if let Some(glide) = self.motion.wrap_glides.get(&n.id) {
+                                return Some(glide.size());
+                            }
+                            let laid = n.text_layout()?;
+                            let l = laid.view();
+                            // Parley shapes an empty string as a synthetic space to hold line metrics;
+                            // without inline boxes, an empty text node has zero laid-out width.
+                            let w = if spec.display_str(n.input.as_deref()).is_empty() && spec.cold.inline_boxes.is_empty() {
+                                0.0
+                            } else {
+                                text_width(if spec.wrap { l.width() } else { l.full_width() }) / s
+                            };
+                            let h = l.spec_height_with_mode(spec.style, s, spec.exact_lines, spec.cold.line_height_mode) / s;
+                            Some([w, h])
+                        }).flatten();
+                        let layout_info = if !exiting
+                            && i < self.commit.memo.present_len
+                            && self.commit.layout.mounted_node_index(n.id.0).is_some()
+                        {
+                            let parent_node = n.parent().and_then(|pi| self.tree.nodes.get(pi));
+                            inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, &self.tree.tables, self.viewport.0)
+                        } else {
+                            ([0.0; 4], None)
+                        };
+                        Some(ElementInfo {
+                            trace_name: n.trace_name,
+                            trace_namespace: n.trace_namespace,
+                            loop_phase: self.motion.loop_track(n.id).map(|l| {
+                                if l.held(self.reduced_motion) && !l.is_finite() { 0.0 }
+                                else { l.phase(self.scene.store().node_time(n.id)) }
+                            }),
+                            focusable: self.can_focus(i),
+                            focused: self.kbd.focus.path() == Some(&n.path),
+                            focus_visible: self.kbd.focus.keyboard() && self.kbd.focus.path() == Some(&n.path),
+                            inert: !self.allowed(i) || exiting,
+                            disabled,
+                            exiting,
+                            flying: self.motion.launches().flying(n.id),
+                            path: n.path.to_string(),
+                            key: n.key.as_deref().map(str::to_owned),
+                            test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
+                            role: n.role(),
+                            label: (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten(),
+                            accessible_name: accessible_name(i),
+                            text: match &n.text() {
+                                Some(t) => (!secure).then(|| t.source_text_for(n.input.as_deref()).to_owned()),
+                                // A text built from several (a rolling label's glyphs) reads as its label.
+                                None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role() == "text"),
+                            },
+                            rect,
+                            target: [n.target[0], n.target[1], n.target[2] - n.target[0], n.target[3] - n.target[1]],
+                            opacity: flight.map_or_else(|| self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
+                            layer_opacity: if flight.is_some() { 1.0 } else { self.tree.effective_layer_opacity(i) },
+                            scale: if flight.is_some() { 1.0 } else { self.effective_element_scale(i, p.transform.scale.x) },
+                            blur: if flight.is_some() { 0.0 } else { self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur) },
+                            backdrop_blur: if flight.is_some() || self.host.system_reduced_transparency { 0.0 } else { n.vis.backdrop_blur },
+                            radius: p.radius.0[0],
+                            fill: self.color(n.id, P_FILL, n.vis.fill),
+                            effective_fill: self.effective_surface_fill(i),
+                            border_color: (n.vis.border_width() > 0.0).then(|| self.color(n.id, P_BORDER, n.vis.border())),
+                            text_color: paint_tracks::text_color(n)
+                                .map(|c| paint_tracks::group_tint(n, self.color(n.id, P_TEXT, c), group_lit(&self.scene, n, self.paint.inh_scratch.get(i).map_or(0.0, |h| self.paint.inh_mod_of(h).group)))),
+                            text_style: n.text_spec().map(|spec| {
+                                let family = if secure {
+                                    self.text.resolved_family(spec.style.family)
+                                } else {
+                                    n.text_layout()
+                                        .and_then(crate::text::resolved_family_of)
+                                        .or_else(|| self.text.resolved_family(spec.style.family))
+                                };
+                                ResolvedTextStyle {
+                                    family,
+                                    size: spec.style.size,
+                                    weight: spec.style.weight,
+                                    line_height: spec.style.line_px(),
+                                    tracking: spec.style.tracking,
+                                    italic: spec.style.italic,
+                                }
+                            }),
+                            inset: self.tree.tables.node_inset(n),
+                            margin: layout_info.0,
+                            layout: layout_info.1,
+                            memo: inspect::innermost_memo(&self.tree.nodes, i),
+                            text_size,
+                            wrap: n.text().is_some_and(|t| t.wrap),
+                            truncate: n.text().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
+                            text_cut: !secure && n.text_cut(&self.tree.tables, s),
+                            clips: n.scroll.is_some() || n.vis.clip.is_some() || n.vis.clip_radius.is_some() || !p.mask.is_none(),
+                            scroll_axes: [n.scroll.is_some() && n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
+                            raised: n.vis_flags.raise(),
+                            hover: if (n.focus.highlight.is_some() && self.highlight_visible(i)) || (n.focus.fill.is_some() && self.focus_ring_visible(i)) { 1.0 }
+                                else { self.scene.get(n.id, P_HOVER).unwrap_or(0.0) },
+                            press: self.scene.get(n.id, P_PRESS).unwrap_or(0.0),
+                            moving,
+                            parent: n.parent(),
+                            visible,
+                            revealing,
+                            in_growing_row,
+                            scrolling,
+                            scrolled,
+                            live_intent,
+                            caret: self.caret_rect(&self.tree.nodes, i),
+                            edit_range: n.input.as_ref().filter(|inp| !secure && !inp.edit.is_secure() && (inp.edit.focused || (menu_held == Some(i) && inp.edit.anchor != inp.edit.focus))).map(|inp| [inp.edit.anchor, inp.edit.focus]),
+                            preedit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).and_then(|inp| {
+                                let (p, _) = inp.edit.preedit()?;
+                                let start = inp.edit.display_preedit_start();
+                                Some([start, start + p.len()])
+                            }),
+                            single_line_scroll: n.input.as_ref().filter(|inp| !secure && inp.single_line && !inp.edit.is_secure() && (inp.edit.focused || menu_held == Some(i))).map_or(0.0, |_| self.edit.single_line_scroll(&n.path)),
+                            drag_out: n.handlers.drag_out.is_some(),
+                            help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
+                            description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
+                            selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
+                                let (a, b) = selectable::range_in(&sel_ranges, i)?;
+                                t.copy_slice(a as u32, b as u32)
+                            }),
+                            level: n.a11y.level,
+                            expanded: n.a11y.expanded,
+                            item_selected: n.focus.selected,
+                            busy: n.a11y.more.as_deref().is_some_and(|m| m.busy()),
+                            stuck: sticky::scalar_stuck(self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2])),
+                            stuck_xy: self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]),
+                            material_fallback: self.paint.material_fallback(n.id),
+                            virtual_extent: self.commit.virtuals.contains_key(n.path.as_str()) && n.vis.fill.a == 0.0
+                                && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text().is_none() && n.vis.icon.is_none(),
+                        })
+                    })
+                    .collect()
+            });
         for f in self.motion.flights() {
             let r = if self.reduced_motion { f.source } else { f.presented };
             let c = if self.reduced_motion { f.source_clip } else { f.clip };

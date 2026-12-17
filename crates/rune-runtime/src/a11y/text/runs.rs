@@ -8,25 +8,8 @@ use crate::text::TextFlow;
 #[doc(hidden)] pub use shaped::{chunk_lines, push_chunked_line, strip_trailing_break};
 use shaped::{A11Y_MAX_CHARS, RawCluster, finish_piece_newline, push_piece_runs};
 
-/// One laid-out run or visual line: its bytes in the drawn text and each character's place in points.
-#[doc(hidden)] pub struct Line {
-    pub range: std::ops::Range<usize>,
-    /// Substituted spoken text when this run contains labelled replaced inline images or omits
-    /// `El::uncopied` bytes (`None` means use `&content[self.range]` directly).
-    pub text: Option<String>,
-    /// Raw byte offsets in `content` for each character index (`lengths.len() + 1` entries),
-    /// populated only when `text.is_some()` so caret/selection mapping stays on char boundaries.
-    #[doc(hidden)] pub raw_offsets: Option<Vec<usize>>,
-    pub rect: [f32; 4],
-    pub lengths: Vec<u8>,
-    pub positions: Vec<f32>,
-    pub widths: Vec<f32>,
-    pub word_starts: Vec<u8>,
-    pub rtl: bool,
-    pub continues_line: bool,
-    pub spelling_error: bool,
-    pub lang: Option<crate::text::Language>,
-}
+#[doc(hidden)]
+pub use crate::runtime::semantic::hooks::Line;
 
 /// `content`'s BiDi-split `TextRun`s from `layout` (device px at `s`), placed from `origin` in points.
 /// Each visual line splits at directional boundaries (`RightToLeft` runs measure positions from the

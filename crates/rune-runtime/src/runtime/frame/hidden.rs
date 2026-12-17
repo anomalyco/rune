@@ -141,10 +141,15 @@ impl RuntimeCore {
         let eligible_dirty = self.host.a11y.is_some() && self.host.system_screen_reader && dirty;
         let now = self.polled_at();
         let mut build_now = false;
-        for crate::a11y::covered::Effect::BuildNow in crate::a11y::covered::step(
-            &mut self.host.covered_a11y,
-            crate::a11y::covered::Event::CoveredWake { now, eligible_dirty },
-        ) {
+        for crate::runtime::semantic::hooks::covered::Effect::BuildNow in
+            crate::runtime::semantic::hooks::covered_step(
+                &mut self.host.covered_a11y,
+                crate::runtime::semantic::hooks::covered::Event::CoveredWake {
+                    now,
+                    eligible_dirty,
+                },
+            )
+        {
             build_now = true;
         }
         if self.host.covered_a11y.deadline().is_some() {

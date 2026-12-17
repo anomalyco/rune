@@ -40,12 +40,9 @@ pub use update::TreeCommitTarget;
 #[doc(hidden)] pub use walk::virtual_set_pos;
 #[doc(hidden)] pub use walk::own_content_print;
 
-/// The window or overlay itself.
-#[doc(hidden)] pub const ROOT: AkId = AkId(1);
-/// The help tooltip Rune draws, when one shows.
-#[doc(hidden)] pub const TOOLTIP: AkId = AkId(2);
-/// `Tx::announce`'s live region.
-#[doc(hidden)] pub const ANNOUNCER: AkId = AkId(3);
+#[doc(hidden)] pub use crate::runtime::semantic::hooks::{
+    ANNOUNCER, Changes, ROOT, TOOLTIP, element_id, link_id, split_id,
+};
 /// Bits under an element's id for the nodes it owns: its text's lines, links and named inline
 /// icons.
 const SUB: u32 = 16;
@@ -55,18 +52,13 @@ const SUB: u32 = 16;
 #[doc(hidden)] pub const LINES_BOX_CLASS: &str = "\x1frune-lines";
 #[doc(hidden)] pub const LINE_CLASS: &str = "\x1frune-line";
 
-#[doc(hidden)] pub fn element_id(id: NodeId) -> AkId { AkId(id.0 << SUB) }
 #[doc(hidden)] pub fn line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }
 #[doc(hidden)] pub fn lines_box_id(id: NodeId) -> AkId { AkId((id.0 << SUB) | (LINK_BASE - 1)) }
 #[doc(hidden)] pub fn drawn_line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }
-#[doc(hidden)] pub fn link_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (LINK_BASE + k as u64).min(BLOCK_BASE - 1)) }
 /// A rich-text block container (such as a `Block::Heading` wrapper around its `TextRun`s).
 #[doc(hidden)] pub fn block_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (BLOCK_BASE + k as u64).min(ICON_BASE - 1)) }
 /// A named inline icon (`InlineIcon::label`), by its pill's index.
 #[doc(hidden)] pub fn icon_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (ICON_BASE + k as u64).min((1 << SUB) - 1)) }
-/// The runtime node an AccessKit id names, and which of its own nodes: 0 the element, a line
-/// `1..LINK_BASE`, a link `LINK_BASE..BLOCK_BASE`, a block `BLOCK_BASE..ICON_BASE`, a named inline icon from `ICON_BASE`.
-#[doc(hidden)] pub fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
 #[doc(hidden)] pub fn sub_link(sub: u64) -> Option<usize> { (LINK_BASE..BLOCK_BASE).contains(&sub).then(|| (sub - LINK_BASE) as usize) }
 
 /// Whether `id` is a top-level sent node (an element slot, `ROOT`, `TOOLTIP`, or `ANNOUNCER`)
@@ -312,14 +304,16 @@ impl A11yTree {
     }
 }
 
-/// What an update changed that AccessKit's platform adapters don't announce: nodes added,
-/// removed or reordered, and boxes that moved (a scroll). Windows hosts raise WinEvents for
-/// them, so tools waiting on a reaction to their input see one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct Changes {
-    pub structure: bool,
-    pub moved: bool,
+impl crate::runtime::semantic::A11yTreeSlot for A11yTree {
+    #[inline]
+    fn rest(&mut self) {
+        self.shrink_buffers();
+        self.sync_gauge();
+    }
+    #[inline]
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    #[inline]
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
 }
 
 /// Bit-packed inherited flags carried by [`Walk`] so [`Walk`] stays `<= 80 B` (keeping

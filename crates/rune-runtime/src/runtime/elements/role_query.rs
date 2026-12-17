@@ -2,7 +2,9 @@
 //! `click_by_role`, `focus_by_role`, `accessibility_action_by_role`, and their `*_in` scoped
 //! counterparts).
 
-use crate::a11y::{Action, ActionData, ActionRequest, Role, TreeId};
+use crate::runtime::semantic::hooks::{
+    self as a11y_hooks, Action, ActionData, ActionRequest, Role, TreeId,
+};
 
 use super::*;
 
@@ -215,7 +217,7 @@ fn role_matches(raw_role: &str, resolved: Role, query: &str) -> bool {
     if (raw_role != "group" || resolved == Role::Group) && raw_role.eq_ignore_ascii_case(q) {
         return true;
     }
-    crate::a11y::roles::name(resolved).eq_ignore_ascii_case(q)
+    rune_el::a11y::roles::name(resolved).eq_ignore_ascii_case(q)
 }
 
 impl RuntimeCore {
@@ -238,89 +240,90 @@ impl RuntimeCore {
         let view = self.semantic_view();
         let modal_mask = view
             .active_modal()
-            .and_then(|_| crate::a11y::node::modal_mask(view));
-        let rels = crate::a11y::key_index::Relations::lazy();
-        let mut matches = Vec::new();
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            if scope.is_some_and(|s| !self.tree.is_descendant(i, s)) {
-                continue;
-            }
-            if self.scene.presented(n.id).is_none()
-                || self.subtree_exiting(i)
-                || self.subtree_unmounted(i)
-                || self.tree.node_is_secure(i)
-                || !crate::a11y::node::in_tree_visible(view, i)
-            {
-                continue;
-            }
-            if let Some(mask) = modal_mask.as_ref()
-                && !view.modal_member(i)
-                && !mask.visible(i)
-            {
-                continue;
-            }
-            if let Some(resolved) = crate::a11y::node::role(view, i)
-                && role_matches(n.role(), resolved, role)
-                && let Some(acc_name) = crate::a11y::node::accessible_name(view, i, &rels)
-                && acc_name == name
-            {
-                matches.push(RoleMatch::Node {
-                    index: i,
-                    path: n.path.to_string(),
-                    key: n.key.as_deref().map(str::to_owned),
-                    role: canonical_aria_role(resolved).unwrap_or(n.role()),
-                    name: acc_name,
-                });
-            }
-            if let Some(spec) = n.text().filter(|t| !t.redacted && !t.cold.links.is_empty()) {
-                let drawn = self.drawn_box(i);
-                for (k, l) in spec.cold.links.iter().enumerate() {
-                    let resolved = crate::a11y::roles::map(
-                        l.role,
-                        &crate::a11y::roles::RoleCtx {
-                            pressable: true,
-                            focusable: true,
-                            input: false,
-                            multiline: false,
-                            secure: false,
-                            scrolls: false,
-                            modal: false,
-                            default_button: false,
-                            labelled: true,
-                            keyed: true,
-                            has_text: true,
-                            image: false,
-                        },
-                    )
-                    .unwrap_or(Role::Link);
-                    if !role_matches(l.role, resolved, role) {
-                        continue;
-                    }
-                    let Some(acc_name) = crate::a11y::node::inline_link_accessible_name(
-                        spec,
-                        n.input.as_deref(),
-                        l,
-                    ) else {
-                        continue;
-                    };
-                    if acc_name != name {
-                        continue;
-                    }
-                    if self.link_boxes_for(i, k, drawn).is_empty() {
-                        continue;
-                    }
-                    matches.push(RoleMatch::Link {
-                        node_index: i,
-                        link_index: k,
-                        path: format!("{}#link-{k}", n.path),
-                        key: (!l.id.is_empty()).then(|| l.id.clone()),
-                        role: canonical_aria_role(resolved).unwrap_or(l.role),
+            .and_then(|_| a11y_hooks::modal_mask(view));
+        a11y_hooks::with_accessible_name_lookup(view, |accessible_name| {
+            let mut matches = Vec::new();
+            for (i, n) in self.tree.nodes.iter().enumerate() {
+                if scope.is_some_and(|s| !self.tree.is_descendant(i, s)) {
+                    continue;
+                }
+                if self.scene.presented(n.id).is_none()
+                    || self.subtree_exiting(i)
+                    || self.subtree_unmounted(i)
+                    || self.tree.node_is_secure(i)
+                    || !a11y_hooks::in_tree_visible(view, i)
+                {
+                    continue;
+                }
+                if let Some(mask) = modal_mask.as_ref()
+                    && !view.modal_member(i)
+                    && !mask.visible(i)
+                {
+                    continue;
+                }
+                if let Some(resolved) = a11y_hooks::role(view, i)
+                    && role_matches(n.role(), resolved, role)
+                    && let Some(acc_name) = accessible_name(i)
+                    && acc_name == name
+                {
+                    matches.push(RoleMatch::Node {
+                        index: i,
+                        path: n.path.to_string(),
+                        key: n.key.as_deref().map(str::to_owned),
+                        role: canonical_aria_role(resolved).unwrap_or(n.role()),
                         name: acc_name,
                     });
                 }
+                if let Some(spec) = n.text().filter(|t| !t.redacted && !t.cold.links.is_empty()) {
+                    let drawn = self.drawn_box(i);
+                    for (k, l) in spec.cold.links.iter().enumerate() {
+                        let resolved = rune_el::a11y::roles::map(
+                            l.role,
+                            &rune_el::a11y::roles::RoleCtx {
+                                pressable: true,
+                                focusable: true,
+                                input: false,
+                                multiline: false,
+                                secure: false,
+                                scrolls: false,
+                                modal: false,
+                                default_button: false,
+                                labelled: true,
+                                keyed: true,
+                                has_text: true,
+                                image: false,
+                            },
+                        )
+                        .unwrap_or(Role::Link);
+                        if !role_matches(l.role, resolved, role) {
+                            continue;
+                        }
+                        let Some(acc_name) = a11y_hooks::inline_link_accessible_name(
+                            spec,
+                            n.input.as_deref(),
+                            l,
+                        ) else {
+                            continue;
+                        };
+                        if acc_name != name {
+                            continue;
+                        }
+                        if self.link_boxes_for(i, k, drawn).is_empty() {
+                            continue;
+                        }
+                        matches.push(RoleMatch::Link {
+                            node_index: i,
+                            link_index: k,
+                            path: format!("{}#link-{k}", n.path),
+                            key: (!l.id.is_empty()).then(|| l.id.clone()),
+                            role: canonical_aria_role(resolved).unwrap_or(l.role),
+                            name: acc_name,
+                        });
+                    }
+                }
             }
-        }
-        matches
+            matches
+        })
     }
 
     fn resolve_unique_by_role(
@@ -479,7 +482,7 @@ impl RuntimeCore {
         let (node_index, target_node, path) = match matched {
             RoleMatch::Node { index, path, .. } => (
                 index,
-                crate::a11y::tree::element_id(self.tree.nodes[index].id),
+                a11y_hooks::element_id(self.tree.nodes[index].id),
                 path,
             ),
             RoleMatch::Link {
@@ -489,7 +492,7 @@ impl RuntimeCore {
                 ..
             } => (
                 node_index,
-                crate::a11y::tree::link_id(self.tree.nodes[node_index].id, link_index),
+                a11y_hooks::link_id(self.tree.nodes[node_index].id, link_index),
                 path,
             ),
         };
@@ -501,7 +504,7 @@ impl RuntimeCore {
                 path,
             });
         }
-        let queued = crate::a11y::actions::action(
+        let queued = a11y_hooks::action(
             &mut self.semantic_host(),
             &ActionRequest {
                 action: Action::Focus,
@@ -557,15 +560,15 @@ impl RuntimeCore {
         let matched = self.resolve_unique_by_role(within, role, name)?;
         let target_node = match matched {
             RoleMatch::Node { index, .. } => {
-                crate::a11y::tree::element_id(self.tree.nodes[index].id)
+                a11y_hooks::element_id(self.tree.nodes[index].id)
             }
             RoleMatch::Link {
                 node_index,
                 link_index,
                 ..
-            } => crate::a11y::tree::link_id(self.tree.nodes[node_index].id, link_index),
+            } => a11y_hooks::link_id(self.tree.nodes[node_index].id, link_index),
         };
-        Ok(crate::a11y::actions::action(
+        Ok(a11y_hooks::action(
             &mut self.semantic_host(),
             &ActionRequest {
                 action,

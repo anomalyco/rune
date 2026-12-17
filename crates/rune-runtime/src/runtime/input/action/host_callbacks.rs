@@ -2,8 +2,7 @@
 //! drains on [`RuntimeCore`].
 use super::*;
 use crate::PointerButton;
-use crate::a11y::actions::A11yAct;
-use crate::a11y::semantic::QueuedActionFence;
+use crate::runtime::semantic::{A11yAct, QueuedActionFence};
 use crate::frame::capture::{CapturedData, PendingCapture};
 
 macro_rules! queue_a11y_actions {

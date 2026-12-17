@@ -300,7 +300,7 @@ impl RuntimeCore {
         self.sync_interaction_gauge();
         rune_core::shrink_tracked_slab();
         types::sync_tracked_slab_gauge();
-        if let Some(a11y) = self.host.a11y_mut() {
+        if let Some(a11y) = self.host.a11y_slot_mut() {
             a11y.rest();
         }
     }

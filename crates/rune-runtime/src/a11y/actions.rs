@@ -22,76 +22,8 @@ use crate::runtime::semantic::{SemanticHost, SemanticView};
 /// Explicit element actions supported by `El::a11y_actions`.
 #[doc(hidden)] pub const EXPLICIT: [Ak; 2] = [Ak::Click, Ak::Focus];
 
-/// Boxed payload for [`A11yAct::SelectText`] so common accessibility actions stay `<= 32 B`.
-#[doc(hidden)] pub struct SelectTextAct {
-    #[doc(hidden)] pub anchor_path: Box<str>,
-    #[doc(hidden)] pub anchor: usize,
-    #[doc(hidden)] pub focus_path: Box<str>,
-    #[doc(hidden)] pub focus: usize,
-}
-
-/// Boxed payload for [`A11yAct::Delegate`] so common accessibility actions stay `<= 32 B`.
-#[doc(hidden)] pub struct DelegateAct {
-    #[doc(hidden)] pub target_key: Box<str>,
-    #[doc(hidden)] pub action: Ak,
-    #[doc(hidden)] pub proxy: Option<rune_motion::NodeId>,
-}
-
-/// An action request resolved against the tree it named, run at the next frame.
-#[doc(hidden)] pub enum A11yAct {
-    /// Focus the element, or one of its text's links.
-    Focus(Option<usize>),
-    Step(i32),
-    SetNumericValue(f64),
-    SetValue(rune_core::zeroize::Zeroizing<String>),
-    Replace(rune_core::zeroize::Zeroizing<String>),
-    /// Anchor and focus, in the field's display bytes.
-    Select(usize, usize),
-    /// Caret-browsing selection across one or two mounted selectable texts.
-    SelectText(Box<SelectTextAct>),
-    ScrollIntoView,
-    /// Pages (or, with `false`, lines) down and right.
-    Scroll { x: i32, y: i32, pages: bool },
-    /// Set scroll offset on one or both axes (`set_x`/`set_y` select which axes update so a
-    /// single-axis request leaves the sibling axis at its live runtime offset).
-    ScrollTo { x: f64, y: f64, set_x: bool, set_y: bool },
-    /// Delegate an unhandled element action to the nearest ancestor `El::on_a11y_action`.
-    Delegate(Box<DelegateAct>),
-    /// Run a custom accessibility action registered via `El::a11y_action`.
-    CustomAction(String),
-}
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<A11yAct>() <= 32);
-
-impl std::fmt::Debug for A11yAct {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Focus(link) => f.debug_tuple("Focus").field(link).finish(),
-            Self::Step(delta) => f.debug_tuple("Step").field(delta).finish(),
-            Self::SetNumericValue(value) => f.debug_tuple("SetNumericValue").field(value).finish(),
-            Self::SetValue(_) => f.debug_tuple("SetValue").field(&"[redacted]").finish(),
-            Self::Replace(_) => f.debug_tuple("Replace").field(&"[redacted]").finish(),
-            Self::Select(a, b) => f.debug_tuple("Select").field(a).field(b).finish(),
-            Self::SelectText(sel) => f
-                .debug_struct("SelectText")
-                .field("anchor_path", &sel.anchor_path)
-                .field("anchor", &sel.anchor)
-                .field("focus_path", &sel.focus_path)
-                .field("focus", &sel.focus)
-                .finish(),
-            Self::ScrollIntoView => f.write_str("ScrollIntoView"),
-            Self::Scroll { x, y, pages } => f.debug_struct("Scroll").field("x", x).field("y", y).field("pages", pages).finish(),
-            Self::ScrollTo { x, y, set_x, set_y } => f
-                .debug_struct("ScrollTo")
-                .field("x", &set_x.then_some(*x))
-                .field("y", &set_y.then_some(*y))
-                .finish(),
-            Self::Delegate(del) => f.debug_struct("Delegate").field("target_key", &del.target_key).field("action", &del.action).finish(),
-            Self::CustomAction(id) => f.debug_tuple("CustomAction").field(id).finish(),
-        }
-    }
-}
+#[doc(hidden)]
+pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, SelectTextAct};
 
 /// Stable 32-bit FNV-1a id for an AccessKit `CustomAction`, derived from `El::a11y_action`'s
 /// string id so reordering or removing sibling actions does not shift remaining ids.
