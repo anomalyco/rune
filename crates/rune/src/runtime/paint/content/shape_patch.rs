@@ -211,15 +211,23 @@ impl PaintFastState {
         self.upload_prefix.invalidate();
     }
 
-    pub(in crate::runtime) fn rest(&mut self, tree: &types::TreeState) {
-        self.idle_stamp = None;
+    /// Keeps a valid `idle_stamp` (and headless tracking slices) on active trims (`!idle_rest`) so
+    /// quiet follow-up frames—including paragraph-retirement drains—stay on `IdleBuildSkip::Skipped`.
+    /// Explicit invalidations (e.g. idle atlas reclaim) call [`Self::invalidate_idle`] first.
+    pub(in crate::runtime) fn rest(&mut self, idle_rest: bool, tree: &types::TreeState) {
+        if idle_rest { self.idle_stamp = None; }
         self.upload_prefix.invalidate();
         self.pending_shape_slot = None;
         self.shape_slots.retain(|id, _| tree.node_index.contains_key(id));
         self.painted_revs.retain(|id, _| tree.node_index.contains_key(id));
         crate::runtime::rest::shrink_clear(&mut self.splice_scratch, 32);
-        crate::runtime::rest::shrink_clear(&mut self.headless_pixels, 16);
-        crate::runtime::rest::shrink_clear(&mut self.headless_shape_revs, 16);
+        if self.idle_stamp.is_some() && self.headless_geom_only {
+            crate::runtime::rest::shrink_vec(&mut self.headless_pixels, 16);
+            crate::runtime::rest::shrink_vec(&mut self.headless_shape_revs, 16);
+        } else {
+            crate::runtime::rest::shrink_clear(&mut self.headless_pixels, 16);
+            crate::runtime::rest::shrink_clear(&mut self.headless_shape_revs, 16);
+        }
     }
 
     pub(in crate::runtime) fn release_hidden(&mut self) {
@@ -235,19 +243,9 @@ impl PaintFastState {
 
     #[inline]
     pub(in crate::runtime) fn retained_bytes(&self) -> usize {
-        self.shape_slots
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(NodeId, VersionedShapeSlot)>() + 1)
-            .saturating_add(
-                self.painted_revs
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(NodeId, (u32, u64))>() + 1),
-            )
-            .saturating_add(
-                self.splice_scratch
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Instance>()),
-            )
+        self.shape_slots.capacity().saturating_mul(std::mem::size_of::<(NodeId, VersionedShapeSlot)>() + 1)
+            .saturating_add(self.painted_revs.capacity().saturating_mul(std::mem::size_of::<(NodeId, (u32, u64))>() + 1))
+            .saturating_add(self.splice_scratch.capacity().saturating_mul(std::mem::size_of::<Instance>()))
     }
 
     #[inline]
