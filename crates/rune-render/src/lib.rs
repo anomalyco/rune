@@ -267,6 +267,9 @@ pub mod scaled;
 pub mod shader_check;
 #[doc(hidden)]
 pub mod surface_alpha;
+#[cfg(feature = "media")]
+#[doc(hidden)]
+pub mod surface_hooks;
 #[doc(hidden)]
 pub mod uber_wgsl;
 #[cfg(test)]
@@ -345,6 +348,12 @@ pub use upload::PlainSubmitPinGuard;
 pub use host::{NativeHostServices, register_native_host_services};
 #[cfg(target_arch = "wasm32")]
 pub use host::{WebHostServices, WebScopes, register_web_host_services};
+#[cfg(feature = "media")]
+#[doc(hidden)]
+pub use surface_hooks::{
+    ErasedSurfaceDraw, SurfaceBackendHooks, SurfaceBuildingBackend, SurfaceDrawList,
+    SurfaceImporterBackend, SurfaceRendererBackend, register_surface_backend_hooks,
+};
 pub use instance::{
     ClipCurve, Globals, INSTANCE_WORDS, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT,
     KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL,
@@ -532,11 +541,11 @@ macro_rules! def_renderer {
             $vis compact_glyph_draining: draw::compact_glyph::WorkerDrain,
             $vis first_frame_submitted: AtomicBool,
             #[cfg(feature = "media")]
-            $vis surfaces: Option<rune_media::native_surface::SurfaceRenderer>,
+            $vis surfaces: Option<Box<dyn surface_hooks::SurfaceRendererBackend>>,
             #[cfg(feature = "media")]
-            $vis surface_importer: Option<rune_media::native_surface::SurfaceImporter>,
+            $vis surface_importer: Option<Box<dyn surface_hooks::SurfaceImporterBackend>>,
             #[cfg(feature = "media")]
-            $vis surfaces_building: Option<rune_media::native_surface::Building>,
+            $vis surfaces_building: Option<Box<dyn surface_hooks::SurfaceBuildingBackend>>,
             #[cfg(feature = "media")]
             $vis surface_content_gen: u64,
             $vis pipeline: rune_gpu::RenderPipeline,

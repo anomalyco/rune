@@ -268,22 +268,7 @@ impl ImportedSurface {
     }
 }
 
-/// Logical GPU residency snapshot for imported native-surface textures and idle copy pools.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ImportResidency {
-    /// Total logical texel bytes across live imports, pending submits, and idle copy pools.
-    pub allocated_bytes: u64,
-    /// Bytes actively backing imported frames (`used_bytes <= allocated_bytes`).
-    pub used_bytes: u64,
-    /// Bytes pinned by current-frame cached/drawn imports.
-    pub pinned_bytes: u64,
-    /// Bytes in stale cached imports or unleased copy-pool slots reclaimable on prune/clear.
-    pub evictable_bytes: u64,
-    /// Bytes in imports awaiting GPU submission/completion fences.
-    pub in_flight_bytes: u64,
-    /// Distinct GPU texture plane allocations counted.
-    pub allocations: u32,
-}
+pub use rune_image::place::ImportResidency;
 
 impl Imported {
     /// Exact logical mip-chain texel bytes and plane count for this imported frame.

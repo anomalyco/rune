@@ -199,30 +199,43 @@ impl Renderer {
     /// so the next frame draws it). Until then `prepare_surfaces` draws no surface: a clip that's
     /// opening has no picture yet anyway. Without this call, `prepare_surfaces` compiles in place.
     #[cfg(feature = "media")]
+    #[inline]
     pub fn build_surfaces(
         &mut self,
         device: &rune_gpu::Device,
-        draws: &[rune_media::native_surface::SurfaceDraw],
+        draws: &[crate::PaintSurfaceDraw],
         done: impl FnOnce() + Send + 'static,
     ) {
-        if !draws.iter().any(|d| d.surface.latest().is_some())
+        self.build_surfaces_generic(device, draws, done);
+    }
+
+    /// Generic counterpart to [`Self::build_surfaces`] for callers supplying custom
+    /// `SurfaceDraw<S>` handles.
+    #[cfg(feature = "media")]
+    #[doc(hidden)]
+    pub fn build_surfaces_generic<S: rune_image::place::SurfaceRevision>(
+        &mut self,
+        device: &rune_gpu::Device,
+        draws: &[rune_image::place::SurfaceDraw<S>],
+        done: impl FnOnce() + Send + 'static,
+    ) {
+        if !draws.iter().any(|d| d.surface.has_latest_frame())
             || self.surfaces.is_some()
             || self.surfaces_building.is_some()
         {
             return;
         }
+        let Some(hooks) = crate::surface_hooks::surface_backend_hooks() else {
+            return;
+        };
         let mut extra = Vec::new();
         for &(format, _) in &self.extra {
             if format != self.format && !extra.contains(&format) {
                 extra.push(format);
             }
         }
-        self.surfaces_building = Some(rune_media::native_surface::SurfaceRenderer::build(
-            device,
-            self.format,
-            &extra,
-            Box::new(done),
-        ));
+        self.surfaces_building =
+            Some((hooks.build_renderer)(device, self.format, &extra, Box::new(done)));
     }
 
     /// Whether the native-surface pipeline is still compiling (`build_surfaces`), so the frame
@@ -283,9 +296,7 @@ impl Renderer {
     /// The punch pipeline has compiled (`set_punched_surfaces`).
     #[cfg(all(target_os = "windows", feature = "media"))]
     pub fn surface_punch_ready(&mut self) -> bool {
-        self.surfaces
-            .as_mut()
-            .is_some_and(rune_media::native_surface::SurfaceRenderer::punch_ready)
+        self.surfaces.as_mut().is_some_and(|s| s.punch_ready())
     }
 
     /// Whether the last frame drew surface `key` inside an isolated layer; None when it didn't
@@ -296,15 +307,30 @@ impl Renderer {
     }
 
     #[cfg(feature = "media")]
+    #[inline]
     pub fn prepare_surfaces(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        draws: &[rune_media::native_surface::SurfaceDraw],
+        draws: &[crate::PaintSurfaceDraw],
+        viewport: (u32, u32),
+    ) {
+        self.prepare_surfaces_generic(device, queue, draws, viewport);
+    }
+
+    /// Generic counterpart to [`Self::prepare_surfaces`] for callers supplying custom
+    /// `SurfaceDraw<S>` handles (such as [`crate::ScaledPaint`]).
+    #[cfg(feature = "media")]
+    #[doc(hidden)]
+    pub fn prepare_surfaces_generic<S: rune_image::place::SurfaceRevision>(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        draws: &[rune_image::place::SurfaceDraw<S>],
         viewport: (u32, u32),
     ) {
         let built = match &self.surfaces_building {
-            Some(building) => rune_media::native_surface::SurfaceRenderer::finish(device, building),
+            Some(building) => building.try_finish(device),
             None => None,
         };
         if built.is_some() {
@@ -317,32 +343,36 @@ impl Renderer {
         if self.surfaces.is_none() && self.surfaces_building.is_some() {
             return;
         }
-        let any_frame = draws.iter().any(|d| d.surface.latest().is_some());
+        let any_frame = draws.iter().any(|d| d.surface.has_latest_frame());
         if (any_frame || built.is_some()) && self.surfaces.is_none() {
-            let mut surfaces = built.unwrap_or_else(|| {
-                rune_media::native_surface::SurfaceRenderer::new(device, self.format)
-            });
-            if let Some(importer) = self.surface_importer.take() {
-                surfaces.adopt_importer(importer);
-            }
-            surfaces.set_srgb_blend(self.srgb_blend);
-            surfaces.set_staging(self.uploads.staging(device, queue));
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                let mut compiled = u64::from(surfaces.add_format(device, self.format));
-                for &(format, _) in &self.extra {
-                    compiled += u64::from(surfaces.add_format(device, format));
+            let surfaces = match built {
+                Some(surfaces) => Some(surfaces),
+                None => crate::surface_hooks::surface_backend_hooks()
+                    .map(|hooks| (hooks.new_renderer)(device, self.format)),
+            };
+            if let Some(mut surfaces) = surfaces {
+                if let Some(importer) = self.surface_importer.take() {
+                    surfaces.adopt_importer(importer.into_any());
                 }
-                self.uploads.surface_format_compiles += compiled;
-            }
-            #[cfg(not(any(test, feature = "test-hooks")))]
-            {
-                surfaces.ensure_format(device, self.format);
-                for &(format, _) in &self.extra {
-                    surfaces.ensure_format(device, format);
+                surfaces.set_srgb_blend(self.srgb_blend);
+                surfaces.set_staging(self.uploads.staging(device, queue));
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    let mut compiled = u64::from(surfaces.add_format(device, self.format));
+                    for &(format, _) in &self.extra {
+                        compiled += u64::from(surfaces.add_format(device, format));
+                    }
+                    self.uploads.surface_format_compiles += compiled;
                 }
+                #[cfg(not(any(test, feature = "test-hooks")))]
+                {
+                    surfaces.ensure_format(device, self.format);
+                    for &(format, _) in &self.extra {
+                        surfaces.ensure_format(device, format);
+                    }
+                }
+                self.surfaces = Some(surfaces);
             }
-            self.surfaces = Some(surfaces);
         }
         let layer_fmt = self.layer_format();
         if let Some(s) = &mut self.surfaces {
@@ -350,7 +380,7 @@ impl Renderer {
             if self.layers.additive.is_some() {
                 s.add_plus_lighter(device, layer_fmt);
             }
-            s.prepare(device, queue, draws, viewport);
+            s.prepare(device, queue, &draws, viewport);
             if !s.changed_before_instances().is_empty() {
                 self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
                 if let Some(blur) = &mut self.backdrop_blur {
@@ -362,7 +392,7 @@ impl Renderer {
             importer.prune_stale();
         }
         let occ_before = self.uploads.occlusion.heap_bytes();
-        self.uploads.occlusion.sync_surfaces(self.surfaces.as_ref());
+        self.uploads.occlusion.sync_surfaces(self.surfaces.as_deref());
         if self.uploads.occlusion.heap_bytes() != occ_before {
             self.uploads.sync_gauge();
         }
@@ -485,13 +515,36 @@ impl Renderer {
         }
     }
 
+    /// Type-erased native-surface import dispatched through [`crate::surface_hooks`].
+    #[cfg(feature = "media")]
+    #[doc(hidden)]
+    pub fn import_surface_erased(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        surface: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<Option<Box<dyn std::any::Any>>, String> {
+        if let Some(s) = &mut self.surfaces {
+            s.import_erased(queue, surface)
+        } else if let Some(importer) = &mut self.surface_importer {
+            importer.import_erased(queue, surface)
+        } else {
+            let Some(hooks) = crate::surface_hooks::surface_backend_hooks() else {
+                return Ok(None);
+            };
+            self.surface_importer
+                .insert((hooks.new_importer)(device))
+                .import_erased(queue, surface)
+        }
+    }
+
     /// Imports `surface`'s current frame onto `device` as `wgpu::Texture` plane(s), reusing this
     /// renderer's per-device importer and texture cache across frames (and sharing it with
     /// `El::native_surface` draws when present).
     ///
     /// Returns `Ok(None)` when `surface` holds no frame, `Ok(Some(_))` with the imported plane
     /// texture(s) and colour/orientation metadata, or `Err` if importing failed (also stored on
-    /// [`NativeSurface::last_error`](rune_media::native_surface::NativeSurface::last_error)).
+    /// `NativeSurface::last_error`).
     ///
     /// Samples the surface's already-pushed frame mailbox; it does not drive a
     /// `Player`-backed surface unless that surface is also drawn in the view tree.
@@ -500,15 +553,11 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        surface: &rune_media::native_surface::NativeSurface,
-    ) -> Result<Option<rune_media::native_surface::ImportedSurface>, String> {
-        if let Some(s) = &mut self.surfaces {
-            s.surface_texture(queue, surface)
-        } else {
-            self.surface_importer
-                .get_or_insert_with(|| rune_media::native_surface::SurfaceImporter::new(device))
-                .import(queue, surface)
-        }
+        surface: &crate::surface_hooks::DefaultSurface,
+    ) -> Result<Option<crate::surface_hooks::DefaultImportedSurface>, String> {
+        crate::surface_hooks::downcast_imported_surface(
+            self.import_surface_erased(device, queue, surface)?,
+        )
     }
 
     /// Splits the instances into runs that bind the same atlas pages, and notes their effects

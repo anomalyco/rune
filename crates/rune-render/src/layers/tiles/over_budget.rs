@@ -286,7 +286,7 @@ impl Renderer {
                     &self.effects,
                     {
                         #[cfg(feature = "media")]
-                        { self.surfaces.as_ref() }
+                        { self.surfaces.as_deref() }
                         #[cfg(not(feature = "media"))]
                         { None }
                     },

@@ -1,6 +1,6 @@
 //! Re-exports the resolved 128-byte device-pixel GPU ABI from [`rune_paint`], alongside the
 //! cross-crate outline texture width assertion and `end_layer` scope folding (which touches
-//! `SurfaceDraw` from `rune-media`).
+//! `SurfaceDraw` from `rune-image`).
 
 pub use rune_paint::ClipCurve;
 pub use rune_paint::Globals;
@@ -69,11 +69,11 @@ const MAX_DISJOINT_FOLD_PRIMITIVES: usize = 8;
 const DISJOINT_AA_APRON_PX: f32 = 1.0;
 
 /// Internal surface-draw element type threaded through paint layer scopes: resolves to
-/// `rune_media::native_surface::SurfaceDraw` when `media` is enabled, and an uninhabited
-/// zero-sized type when `media` is disabled so empty `Vec<PaintSurfaceDraw>` slices carry
-/// zero allocation and zero codegen cost.
+/// `rune_image::place::SurfaceDraw` when `media` is enabled, and an uninhabited zero-sized
+/// type when `media` is disabled so empty `Vec<PaintSurfaceDraw>` slices carry zero allocation
+/// and zero codegen cost.
 #[cfg(feature = "media")]
-pub type PaintSurfaceDraw = rune_media::native_surface::SurfaceDraw;
+pub type PaintSurfaceDraw = rune_image::place::SurfaceDraw<crate::surface_hooks::DefaultSurface>;
 
 #[cfg(not(feature = "media"))]
 #[doc(hidden)]

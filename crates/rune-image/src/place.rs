@@ -600,6 +600,12 @@ pub fn image_rect(node: [f32; 4], source: [u32; 2], fit: SurfaceFit, place: Surf
     if (scale - 1.0).abs() < 1e-6 { [x.round(), y.round(), w, h] } else { [x, y, w, h] }
 }
 
+mod surface;
+
+#[doc(hidden)]
+pub use surface::{SurfaceRevision, SurfaceStamp};
+pub use surface::{ImportResidency, SURFACE_FLAG_INVERT, SurfaceDraw};
+
 #[cfg(test)]
 #[path = "place_tests.rs"]
 mod tests;

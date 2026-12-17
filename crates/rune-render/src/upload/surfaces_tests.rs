@@ -618,7 +618,7 @@ fn give_back_and_trim_unused_trim_surfaces_and_retire_idle_completion() {
         while renderer
             .surfaces
             .as_ref()
-            .is_some_and(rune_media::native_surface::SurfaceRenderer::completion_spawned)
+            .is_some_and(|s| s.completion_spawned())
             && rune_core::time::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(1));

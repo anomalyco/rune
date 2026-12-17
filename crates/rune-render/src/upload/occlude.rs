@@ -282,7 +282,10 @@ impl Occlusion {
 
     /// Updates cached native-surface fences and invalidates the map if any fence moved.
     #[cfg(feature = "media")]
-    pub fn sync_surfaces(&mut self, surfaces: Option<&rune_media::native_surface::SurfaceRenderer>) {
+    pub fn sync_surfaces(
+        &mut self,
+        surfaces: Option<&dyn crate::surface_hooks::SurfaceRendererBackend>,
+    ) {
         let Some(s) = surfaces else {
             if !self.surface_fences.is_empty() {
                 self.surface_fences.clear();
@@ -334,7 +337,7 @@ impl Occlusion {
     pub fn ensure(
         &mut self,
         instances: &[Instance],
-        surfaces: Option<&rune_media::native_surface::SurfaceRenderer>,
+        surfaces: Option<&dyn crate::surface_hooks::SurfaceRendererBackend>,
     ) {
         self.sync_surfaces(surfaces);
         self.ensure_inner(instances);

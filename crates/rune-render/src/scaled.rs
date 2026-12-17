@@ -5,8 +5,24 @@ use rune_image::pixels::ImageAtlas;
 #[cfg(not(target_arch = "wasm32"))]
 use rune_image::pixels::Pixels;
 #[cfg(feature = "media")]
-use rune_media::native_surface::SurfaceDraw;
+use rune_image::place::SurfaceDraw;
 use rune_paint::atlas::GlyphAtlas;
+
+#[cfg(not(feature = "media"))]
+use crate::PaintSurfaceDraw as DefaultScaledSurface;
+#[cfg(feature = "media")]
+use crate::surface_hooks::DefaultSurface as DefaultScaledSurface;
+
+#[cfg(feature = "media")]
+#[doc(hidden)]
+pub use rune_image::place::SurfaceRevision as ScaledSurface;
+
+#[cfg(not(feature = "media"))]
+#[doc(hidden)]
+pub trait ScaledSurface: Clone {}
+
+#[cfg(not(feature = "media"))]
+impl<S: Clone> ScaledSurface for S {}
 
 use crate::backdrop_blur::BackdropFilterDraw;
 use crate::effect_backdrop::EffectBackdropDraw;
@@ -70,10 +86,13 @@ pub fn effect_slots_in(instances: &[Instance]) -> impl Iterator<Item = EffectSlo
 
 /// Owned construction inputs transferred without cloning into [`ScaledPaint::from_parts`].
 #[doc(hidden)]
-pub struct ScaledPaintParts {
+pub struct ScaledPaintParts<S = DefaultScaledSurface> {
     pub instances: Vec<Instance>,
     pub marks: Vec<u32>,
-    pub surfaces: Vec<crate::PaintSurfaceDraw>,
+    #[cfg(feature = "media")]
+    pub surfaces: Vec<SurfaceDraw<S>>,
+    #[cfg(not(feature = "media"))]
+    pub surfaces: Vec<S>,
     pub size: (u32, u32),
     pub scale: f32,
     pub srgb_blend: bool,
@@ -106,7 +125,7 @@ pub struct ScaledPaintParts {
 /// [`Renderer::prepare_lists`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
-pub struct ScaledPaint {
+pub struct ScaledPaint<S = DefaultScaledSurface> {
     /// Balanced device-pixel `Instance` stream (including any layer begin/end markers) for
     /// [`Self::scale`].
     pub instances: Vec<Instance>,
@@ -116,7 +135,9 @@ pub struct ScaledPaint {
     /// Native video / external surface draws recorded in painter order, with device-pixel rects
     /// at [`Self::scale`].
     #[cfg(feature = "media")]
-    pub surfaces: Vec<SurfaceDraw>,
+    pub surfaces: Vec<SurfaceDraw<S>>,
+    #[cfg(not(feature = "media"))]
+    _surface: std::marker::PhantomData<S>,
     /// Target size in device pixels (`(width, height)`), at least `(1, 1)`.
     pub size: (u32, u32),
     /// Scale factor (device pixels per view point) this stream was painted at.
@@ -151,16 +172,18 @@ pub struct ScaledPaint {
     pub backdrop_pad: [u32; 4],
 }
 
-impl ScaledPaint {
+impl<S> ScaledPaint<S> {
     /// Transfers owned vectors directly into a [`ScaledPaint`] without cloning.
     #[doc(hidden)]
     #[inline]
-    pub fn from_parts(parts: ScaledPaintParts) -> Self {
+    pub fn from_parts(parts: ScaledPaintParts<S>) -> Self {
         Self {
             instances: parts.instances,
             marks: parts.marks,
             #[cfg(feature = "media")]
             surfaces: parts.surfaces,
+            #[cfg(not(feature = "media"))]
+            _surface: std::marker::PhantomData,
             size: parts.size,
             scale: parts.scale,
             srgb_blend: parts.srgb_blend,
@@ -177,7 +200,10 @@ impl ScaledPaint {
         }
     }
 
-    fn shifted_for_pad(&self, pad: [u32; 4], padded_size: (u32, u32)) -> Self {
+    fn shifted_for_pad(&self, pad: [u32; 4], padded_size: (u32, u32)) -> Self
+    where
+        S: Clone,
+    {
         let (dx, dy) = (pad[0] as f32, pad[1] as f32);
         let mut out = self.clone();
         out.size = padded_size;
@@ -262,18 +288,18 @@ impl Renderer {
     /// LCD blending (`lcd_frame = false`) so tilted 3D-plane and off-window textures render crisp
     /// grayscale text without RGB subpixel fringes. Call [`Self::add_format`] first when drawing
     /// into a texture format different from [`Self::format`].
-    pub fn prepare_scaled(
+    pub fn prepare_scaled<S: ScaledSurface>(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
         atlas: &mut dyn GlyphAtlas,
-        scaled: &ScaledPaint,
+        scaled: &ScaledPaint<S>,
     ) {
         self.upload_images(device, queue, images);
         #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
-            self.prepare_surfaces(device, queue, &scaled.surfaces, scaled.size);
+            self.prepare_surfaces_generic(device, queue, &scaled.surfaces, scaled.size);
         }
         self.set_fade_stops(scaled.fade_stops);
         self.set_element_shaders(&scaled.element_shaders);
@@ -305,14 +331,14 @@ impl Renderer {
     /// `lcd_frame`, and invalidates the cached instance diff so a subsequent window-scale draw
     /// (such as `Frame::draw_ui`) on the same `encoder` stays unaffected.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_scaled_target_range_with(
+    pub fn draw_scaled_target_range_with<S: ScaledSurface>(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         encoder: &mut rune_gpu::CommandEncoder,
         images: &mut ImageAtlas,
         atlas: &mut dyn GlyphAtlas,
-        scaled: &ScaledPaint,
+        scaled: &ScaledPaint<S>,
         view: &rune_gpu::TextureView,
         format: rune_gpu::TextureFormat,
         load: rune_gpu::LoadOp<rune_gpu::Color>,
@@ -468,7 +494,7 @@ impl Renderer {
         self.upload_images(device, queue, images);
         #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
-            self.prepare_surfaces(device, queue, &scaled.surfaces, scaled.size);
+            self.prepare_surfaces_generic(device, queue, &scaled.surfaces, scaled.size);
         }
         let byte_source = scaled.srgb_blend
             && matches!(

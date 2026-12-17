@@ -222,7 +222,9 @@ impl Renderer {
             ("mipmap", ms(|| build_mipmap_downsample(device))),
         ];
         #[cfg(feature = "media")]
-        out.push(("video", ms(|| drop(rune_media::native_surface::SurfaceRenderer::new(device, self.format)))));
+        if let Some(hooks) = crate::surface_hooks::surface_backend_hooks() {
+            out.push(("video", ms(|| drop((hooks.new_renderer)(device, self.format)))));
+        }
         out.push(("alpha", ms(|| drop(AlphaSurface::new(device, self.format, (16, 16))))));
         // Also warm Windfoil (7-binding group 0, `FillPass`, and subpixel `dual_wgsl`) when this
         // renderer started Classic (macOS default), or warm `FillPass` + `dual_wgsl` directly on
