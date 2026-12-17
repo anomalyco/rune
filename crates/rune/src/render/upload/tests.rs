@@ -234,6 +234,7 @@ fn a_device_asked_for_immediates_draws_with_them() {
     } else {
         assert_eq!(plain.device.limits().max_immediate_size, 0, "only when asked");
     }
+    crate::gpu::register_wgsl_compiler();
     let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: None,
         source: rune_gpu::ShaderSource::Wgsl("

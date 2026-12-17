@@ -32,7 +32,7 @@ use super::hdr_encode::{
 #[test]
 fn wgsl_parses_validates_and_matches_uniform_layout() {
     use std::mem::{offset_of, size_of};
-    use rune_gpu::wgsl::{parse_and_validate, struct_layout};
+    use rune_wgsl::{parse_and_validate, struct_layout};
 
     let module = parse_and_validate(WGSL)
         .unwrap_or_else(|e| panic!("hdr_encode WGSL validation failed: {e}"));

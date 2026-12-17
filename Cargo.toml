@@ -73,6 +73,7 @@ members = [
     "crates/rune-perf-monitor",
     "crates/rune-psychoscript",
     "crates/rune-webp",
+    "crates/rune-wgsl",
     "crates/rune-win32",
     "crates/rune-window",
     "crates/rune-xkb",
@@ -247,6 +248,7 @@ rune-unix = { path = "crates/rune-unix" }
 rune-update = { path = "crates/rune-update", default-features = false }
 rune-url = { path = "crates/rune-url" }
 rune-webp = { path = "crates/rune-webp" }
+rune-wgsl = { path = "crates/rune-wgsl" }
 rune-win32 = { path = "crates/rune-win32" }
 rune-window = { path = "crates/rune-window", default-features = false }
 rune-xkb = { path = "crates/rune-xkb" }

@@ -27,6 +27,7 @@ struct Paint { device: rune_gpu::Device, module: rune_gpu::ShaderModule, pipelin
 
 impl Paint {
     fn new(device: &rune_gpu::Device) -> Self {
+        crate::gpu::register_wgsl_compiler();
         let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("slot paint"),
             source: rune_gpu::ShaderSource::Wgsl(r#"

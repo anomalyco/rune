@@ -689,8 +689,8 @@ mod abi_tests {
     #[test]
     fn wgsl_video_uniforms_layout_matches_rust() {
         let source = include_str!("../video.wgsl");
-        let module = rune_gpu::wgsl::parse_and_validate(source).expect("validate video.wgsl");
-        let layout = rune_gpu::wgsl::struct_layout(&module, "Uniforms")
+        let module = rune_wgsl::parse_and_validate(source).expect("validate video.wgsl");
+        let layout = rune_wgsl::struct_layout(&module, "Uniforms")
             .expect("WGSL struct Uniforms not found");
         assert_eq!(layout.size as usize, std::mem::size_of::<Uniforms>());
         let expected: &[(&str, usize)] = &[

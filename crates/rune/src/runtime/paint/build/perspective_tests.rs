@@ -667,9 +667,9 @@ fn paint_keep_and_same_visual_track_rotate_y_and_perspective_without_mismatch() 
 #[test]
 fn perspective_layer_wgsl_validates_in_naga() {
     let src = crate::render::layers::affine::source();
-    rune_gpu::wgsl::parse_and_validate_with_caps(
+    rune_wgsl::parse_and_validate_with_caps(
         &src,
-        rune_gpu::wgsl::WgslCapabilities::empty(),
+        rune_wgsl::WgslCapabilities::empty(),
     )
     .expect("validate perspective/affine WGSL");
 }

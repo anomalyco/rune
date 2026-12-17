@@ -110,11 +110,78 @@ fn read_rgba(device: &rune_gpu::Device, queue: &rune_gpu::Queue, tex: &rune_gpu:
     out
 }
 
+fn install_metal_wgsl_hooks() {
+    use rune_gpu::wgsl_hooks::{
+        HookShaderStage, MslEmitRequest, MslEmitResponse, ParsedWgsl, WgslHookTable,
+    };
+    use rune_wgsl::{MslBindTarget, MslOptions, ValidatedModule, WgslCapabilities, WgslStage};
+
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        fn parse_msl(label: &str, source: &str) -> Result<ParsedWgsl, String> {
+            let module = rune_wgsl::parse_and_validate_with_caps(source, WgslCapabilities::all())
+                .map_err(|e| format!("{label}: {e}"))?;
+            Ok(Box::new(module))
+        }
+        fn emit_msl(parsed: &ParsedWgsl, req: &MslEmitRequest<'_>) -> Result<MslEmitResponse, String> {
+            let module = parsed
+                .downcast_ref::<ValidatedModule>()
+                .ok_or_else(|| "unexpected Metal shader IR representation".to_owned())?;
+            let stage = match req.stage {
+                HookShaderStage::Vertex => WgslStage::Vertex,
+                HookShaderStage::Fragment => WgslStage::Fragment,
+                HookShaderStage::Compute => WgslStage::Compute,
+            };
+            let name = match req.entry_point {
+                Some(name) => name.to_owned(),
+                None => {
+                    let mut eps = module.entry_points().iter().filter(|e| e.stage == stage);
+                    match (eps.next(), eps.next()) {
+                        (Some(ep), None) => ep.name.clone(),
+                        _ => return Err(format!("no single {:?} entry point", req.stage)),
+                    }
+                }
+            };
+            let mut opts = MslOptions {
+                immediates_buffer: req.immediates_buffer,
+                sizes_buffer: req.sizes_buffer,
+                entry_point: Some(name.clone()),
+                ..Default::default()
+            };
+            for b in req.bindings {
+                opts.binding_map.insert((b.group, b.binding), MslBindTarget { buffer: b.buffer, texture: b.texture, sampler: b.sampler, external_texture: b.external_texture, mutable: b.mutable });
+            }
+            opts.overrides.extend(req.constants.iter().map(|&(k, v)| (k.to_owned(), v)));
+            let out = rune_wgsl::msl::emit_msl(module, &opts).map_err(|e| format!("{name}: {e}"))?;
+            let (function, workgroup) = out
+                .entry_points
+                .first()
+                .map(|(n, _, wg)| (n.clone(), *wg))
+                .unwrap_or((name, [0; 3]));
+            Ok(MslEmitResponse {
+                source: out.source,
+                function,
+                sized_bindings: out.sized_bindings,
+                workgroup,
+                workgroup_memory: out.workgroup_memory,
+            })
+        }
+        let _installed = rune_gpu::wgsl_hooks::install_wgsl_hooks(WgslHookTable {
+            parse_msl,
+            emit_msl,
+            emit_hlsl: |_| Err("HLSL hook unused in metal_staging".to_owned()),
+            emit_spv: |_| Err("SPIR-V hook unused in metal_staging".to_owned()),
+        });
+        rune_gpu::register_metal_wgsl_compiler();
+    });
+}
+
 fn build_fullscreen_pipeline(
     device: &rune_gpu::Device,
     wgsl: &str,
     entries: &[rune_gpu::BindGroupLayoutEntry],
 ) -> (rune_gpu::RenderPipeline, rune_gpu::BindGroupLayout) {
+    install_metal_wgsl_hooks();
     let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("harness"),
         source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),

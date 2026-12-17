@@ -156,6 +156,7 @@ fn shader_purge_decrements_wgpu_cpu_gauge_by_purged_shader_modules() {
     };
     let wgsl = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } \
                 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+    crate::register_wgsl_compiler();
     let lcd_mod = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("wgpu_cpu_purge_test_lcd"),
         source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
@@ -203,6 +204,7 @@ fn shader_release_drops_cached_uber_shader_immediately_and_keeps_layouts() {
     };
     let wgsl = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } \
                 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+    crate::register_wgsl_compiler();
     let uber_mod = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("uber_release_test"),
         source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),

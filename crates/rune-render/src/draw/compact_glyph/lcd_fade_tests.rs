@@ -429,12 +429,12 @@ fn unfaded_run_tracking_and_standalone_wgsl_validation() {
     assert_eq!(plan.runs, fresh.runs);
     assert!(plan.runs[2].unfaded, "cleared fade must flip run back to unfaded");
 
-    // Standalone unfaded WGSL shaders must omit clip_alpha_stops and fade varying, and validate via rune_gpu::wgsl.
+    // Standalone unfaded WGSL shaders must omit clip_alpha_stops and fade varying, and validate via rune_wgsl.
     let gray_src = crate::uber_wgsl::glyph_compact_unfaded();
     assert!(!gray_src.contains("fn clip_alpha_stops"), "unfaded gray shader must omit clip.wgsl");
     #[cfg(feature = "wgsl-compiler")]
     {
-        let gray_mod = rune_gpu::wgsl::parse_and_validate(gray_src).expect("validate glyph_compact_unfaded");
+        let gray_mod = rune_wgsl::parse_and_validate(gray_src).expect("validate glyph_compact_unfaded");
         assert!(!gray_mod.has_function("clip_alpha_stops"));
     }
 
@@ -442,9 +442,9 @@ fn unfaded_run_tracking_and_standalone_wgsl_validation() {
     assert!(!lcd_src.contains("fn clip_alpha_stops"), "unfaded LCD shader must omit clip.wgsl");
     #[cfg(feature = "wgsl-compiler")]
     {
-        let lcd_mod = rune_gpu::wgsl::parse_and_validate_with_caps(
+        let lcd_mod = rune_wgsl::parse_and_validate_with_caps(
             lcd_src,
-            rune_gpu::wgsl::WgslCapabilities::DUAL_SOURCE_BLENDING,
+            rune_wgsl::WgslCapabilities::DUAL_SOURCE_BLENDING,
         )
         .expect("validate glyph_compact_lcd_unfaded");
         assert!(!lcd_mod.has_function("clip_alpha_stops"));

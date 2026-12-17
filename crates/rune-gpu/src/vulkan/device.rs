@@ -612,7 +612,7 @@ impl VulkanDevice {
         VulkanShaderModule::from_spv_bytes(&self.shared, bytes)
     }
 
-    /// Creates a shader module from WGSL via `builtin_spv` or the registered `rune_gpu::wgsl` hook.
+    /// Creates a shader module from WGSL via `builtin_spv` or the registered `wgsl_hooks` table.
     pub fn create_shader_wgsl(&self, wgsl: &str) -> Result<VulkanShaderModule, VulkanError> {
         self.create_shader_wgsl_with_constants(wgsl, &[])
     }
@@ -628,12 +628,12 @@ impl VulkanDevice {
         }
         #[cfg(feature = "wgsl-compiler")]
         {
-            let Some(table) = crate::wgsl::hooks::wgsl_hooks_or_lazy_for(crate::wgsl::hooks::HOOK_SPV) else {
+            let Some(table) = crate::wgsl_hooks::get() else {
                 return Err(VulkanError::Unsupported(
-                    "WGSL source not found in precompiled builtin_spv archive",
+                    "WGSL source not found in precompiled builtin_spv archive (enable `wgsl-compiler` and call `register_wgsl_compiler()` for runtime compilation)",
                 ));
             };
-            let req = crate::wgsl::hooks::SpvEmitRequest { source: wgsl, constants, entry_point: None };
+            let req = crate::wgsl_hooks::SpvEmitRequest { source: wgsl, constants, entry_point: None };
             match (table.emit_spv)(&req) {
                 Ok(resp) => Ok(VulkanShaderModule::from_spv(&self.shared, &resp.words)?),
                 Err(err) => Err(VulkanError::Shader(ShaderError::WgslCompile(err))),

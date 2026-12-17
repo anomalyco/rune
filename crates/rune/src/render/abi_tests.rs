@@ -61,7 +61,7 @@ fn instance_word_indices_match_field_offsets() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wgsl_uniform_and_storage_layouts_match_rust() {
-    use rune_gpu::wgsl::{ValidatedModule, parse_and_validate, struct_layout};
+    use rune_wgsl::{ValidatedModule, parse_and_validate, struct_layout};
 
     let parse = |label: &str, source: &str| -> (ValidatedModule, ()) {
         let module = parse_and_validate(source).unwrap_or_else(|e| panic!("{label}: {e}"));
@@ -840,7 +840,7 @@ fn shader_consts_and_clip_radii_invariants() {
 #[test]
 fn wgsl_generated_constants_match_naga_ir() {
     use super::instance::shader_consts as sc;
-    use rune_gpu::wgsl::{
+    use rune_wgsl::{
         FieldBinding, Type, ValidatedModule, WgslCapabilities, parse_and_validate,
         parse_and_validate_with_caps, struct_layout,
     };

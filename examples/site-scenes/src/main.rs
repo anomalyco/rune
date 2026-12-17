@@ -133,6 +133,7 @@ impl Ctx {
         let black = target(&device, 1, 1, rune_gpu::TextureUsages::TEXTURE_BINDING);
         let out = Offscreen::with_format(&device, PW, PH, rune_gpu::TextureFormat::Rgba8Unorm);
         let rune = Renderer::new(&device, F16);
+        rune::wgpu::register_wgsl_compiler();
         let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("resolve"),
             source: rune_gpu::ShaderSource::Wgsl(include_str!("resolve.wgsl").into()),

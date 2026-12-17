@@ -257,7 +257,7 @@ fn virtual_desktop_window_scales_input_by_zoom_and_releases_keys_on_hide() {
 #[test]
 fn uniform_layout_matches_wgsl() {
     use std::mem::{offset_of, size_of};
-    use rune_gpu::wgsl::{parse_and_validate, struct_layout};
+    use rune_wgsl::{parse_and_validate, struct_layout};
     use super::composite::{SHADER, Uniform};
 
     let module = parse_and_validate(SHADER).unwrap_or_else(|e| panic!("virtual_desktop: {e}"));
@@ -288,7 +288,7 @@ fn uniform_layout_matches_wgsl() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn composite_shader_lowers_to_msl_with_integer_vectors() {
-    use rune_gpu::wgsl::{MslOptions, msl::emit_msl, parse_and_validate};
+    use rune_wgsl::{MslOptions, msl::emit_msl, parse_and_validate};
     use super::composite::SHADER;
 
     let module = parse_and_validate(SHADER).unwrap_or_else(|e| panic!("virtual_desktop: {e}"));

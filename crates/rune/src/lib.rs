@@ -247,7 +247,24 @@ pub(crate) use quit::relaunch;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub(crate) use rune_core::cold;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
-pub(crate) use rune_gpu as gpu;
+#[doc(hidden)]
+pub mod gpu {
+    pub use rune_gpu::*;
+
+    /// Lazily installs the `rune-wgsl` runtime WGSL compiler hook table into `rune-gpu` across all
+    /// native backends when `wgsl-compiler` is enabled.
+    #[inline]
+    pub fn register_wgsl_compiler() {
+        rune_render::register_wgsl_compiler();
+    }
+
+    /// Lazily installs the `rune-wgsl` runtime WGSL compiler hook table for Metal and other native
+    /// backends when `wgsl-compiler` is enabled.
+    #[inline]
+    pub fn register_metal_wgsl_compiler() {
+        rune_render::register_wgsl_compiler();
+    }
+}
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub(crate) use rune_image::pixels;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
@@ -971,7 +988,10 @@ pub use web_image::{WebImageClip, WebImageDraw};
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 /// `wgpu` types for [`Compositor`], [`Frame`] and [`GpuHandle`], so compositors stay on the same
 /// `wgpu` version and features Rune built with.
-pub use rune_gpu as wgpu;
+pub mod wgpu {
+    pub use crate::gpu::{register_metal_wgsl_compiler, register_wgsl_compiler};
+    pub use rune_gpu::*;
+}
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub use window::display_queue::{DisplayQueueWatch, watch_display_queue};
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]

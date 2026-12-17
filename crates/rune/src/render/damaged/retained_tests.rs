@@ -433,6 +433,7 @@ fn give_back_clears_dx12_hal_shader_cache_while_keeping_pipelines_valid() {
     }
 
     // Compile a tiny WGSL shader into a pipeline so wgpu-hal's DX12 `shader_cache` holds entries.
+    crate::gpu::register_wgsl_compiler();
     let module = gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("dx12-shader-cache-test"),
         source: rune_gpu::ShaderSource::Wgsl(

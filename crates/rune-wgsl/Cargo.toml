@@ -1,0 +1,14 @@
+[package]
+name = "rune-wgsl"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, pure-Rust WGSL parser, semantic validator, struct layouter, and MSL/HLSL/SPIR-V translator for Rune."
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

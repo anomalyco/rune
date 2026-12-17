@@ -124,6 +124,7 @@ fn fs_outline_rgb_ref(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
 "#;
 
     let wgsl = format!("{}\n{HARNESS}", variant::windfoil_wgsl());
+    crate::gpu::register_wgsl_compiler();
     let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("outline_rgb parity"),
         source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),

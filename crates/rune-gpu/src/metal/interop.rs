@@ -151,7 +151,7 @@ pub fn module_ready(module: &crate::ShaderModule) -> bool {
     }
 }
 
-/// Registers the runtime WGSL->MSL compiler hook (`naga`) for custom shaders (no-op when `metal-wgsl-compiler` is off).
+/// Bridges an installed `wgsl_hooks` table into the native Metal backend (no-op when `metal-wgsl-compiler` is off or no hooks are installed).
 #[inline]
 pub fn register_wgsl_compiler() { shader::register_builtin_wgsl_compiler(); }
 
@@ -393,8 +393,6 @@ pub fn write_shared_texture_disjoint(
 }
 
 pub(crate) fn init_direct_hooks() {
-    #[cfg(all(feature = "metal-wgsl-compiler", any(debug_assertions, test, feature = "wgpu-metal-fallback")))]
-    register_wgsl_compiler();
     crate::direct::set_direct(write_in_place);
     crate::direct::set_direct_texture_rect(write_texture_rect_in_place);
     crate::direct::set_direct_copy_texture_rows(copy_texture_rows_in_place);

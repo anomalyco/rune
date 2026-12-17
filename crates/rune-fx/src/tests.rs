@@ -332,7 +332,7 @@ fn wgsl_uniform_and_storage_layouts_match_rust() {
     use crate::pack::InstRaw;
     use crate::renderer::Globals;
     use crate::sim::SimUniform;
-    use rune_gpu::wgsl::{parse_and_validate, struct_layout};
+    use rune_wgsl::{parse_and_validate, struct_layout};
 
     let check = |label: &str, source: &str, structs: &[StructLayout<'_>]| {
         let module = parse_and_validate(source).unwrap_or_else(|e| panic!("{label}: {e}"));

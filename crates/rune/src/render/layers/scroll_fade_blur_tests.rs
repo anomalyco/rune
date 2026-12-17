@@ -42,9 +42,9 @@ fn scroll_fade_blur_size_invariants_preserved() {
 #[test]
 fn scroll_fade_blur_wgsl_validates_with_naga() {
     for (label, wgsl) in [("pass1", pass1_source()), ("composite", composite_source())] {
-        rune_gpu::wgsl::parse_and_validate_with_caps(
+        rune_wgsl::parse_and_validate_with_caps(
             &wgsl,
-            rune_gpu::wgsl::WgslCapabilities::empty(),
+            rune_wgsl::WgslCapabilities::empty(),
         )
         .unwrap_or_else(|e| panic!("scroll_fade_blur {label} WGSL validation failed: {e}"));
     }

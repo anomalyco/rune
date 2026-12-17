@@ -266,6 +266,7 @@ pub struct UiRenderer {
 
 impl UiRenderer {
     pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> UiRenderer {
+        rune::wgpu::register_wgsl_compiler();
         let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("ui"),
             source: rune_gpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()),

@@ -445,7 +445,7 @@ fn every_builtin_pipeline_is_precompiled() {
     if std::env::var_os("RUNE_METAL_CAPTURE").is_some()
         || rune_core::env::flag("RUNE_DISABLE_METALLIB")
     {
-        rune_gpu::register_wgsl_compiler();
+        rune::gpu::register_wgsl_compiler();
     }
     let Some(gpu) = rune::render::Gpu::test_headless() else {
         return;

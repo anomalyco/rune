@@ -294,6 +294,9 @@ pub mod upload;
 pub mod variant;
 #[doc(hidden)]
 pub mod warm;
+#[cfg(feature = "wgsl-compiler")]
+#[path = "pipelines/wgsl_bridge.rs"]
+mod wgsl_bridge;
 #[cfg(test)]
 mod wgsl_minify;
 #[cfg(target_os = "macos")]
@@ -1060,3 +1063,15 @@ pub fn corner_extent(radius: f32) -> f32 {
 }
 
 pub const CONTINUOUS_K: f32 = instance::shader_consts::CONTINUOUS_K;
+
+/// Lazily installs the `rune-wgsl` runtime WGSL compiler hook table into `rune-gpu` across all
+/// native backends when `wgsl-compiler` is enabled.
+///
+/// Called on custom-shader entry points so lean binaries backed solely by precompiled shader
+/// archives never reference `rune-wgsl` and let Thin LTO dead-strip it completely. No-op when
+/// `wgsl-compiler` is disabled.
+#[inline]
+pub fn register_wgsl_compiler() {
+    #[cfg(feature = "wgsl-compiler")]
+    wgsl_bridge::install();
+}

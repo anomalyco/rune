@@ -49,6 +49,7 @@ pub struct BandedPipeline {
 impl BandedPipeline {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let wgsl = format!("{CLIP_WGSL}\n{BANDED_WGSL}");
+        wgpu::register_wgsl_compiler();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("experimental banded gradient triangle"),
             source: wgpu::ShaderSource::Wgsl(wgsl.into()),

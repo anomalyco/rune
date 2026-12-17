@@ -1304,6 +1304,7 @@ dependencies = [
  "rune-text",
  "rune-transfer",
  "rune-unix",
+ "rune-wgsl",
  "rune-win32",
  "rune-window",
  "serde",
@@ -1469,6 +1470,7 @@ dependencies = [
  "rune-motion",
  "rune-staging",
  "rune-svg",
+ "rune-wgsl",
 ]
 
 [[package]]
@@ -1484,6 +1486,7 @@ dependencies = [
  "rune-core",
  "rune-objc",
  "rune-staging",
+ "rune-wgsl",
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
@@ -1626,6 +1629,7 @@ dependencies = [
  "rune-fx",
  "rune-gpu",
  "rune-staging",
+ "rune-wgsl",
  "rune-window",
 ]
 
@@ -1658,6 +1662,7 @@ dependencies = [
  "rune-image",
  "rune-objc",
  "rune-staging",
+ "rune-wgsl",
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
@@ -1805,6 +1810,7 @@ dependencies = [
  "rune-present",
  "rune-staging",
  "rune-text",
+ "rune-wgsl",
  "rune-win32",
  "web-sys",
 ]
@@ -1992,6 +1998,10 @@ version = "0.1.0"
 [[package]]
 name = "rune-webp"
 version = "0.1.0"
+
+[[package]]
+name = "rune-wgsl"
+version = "0.0.1"
 
 [[package]]
 name = "rune-win32"
