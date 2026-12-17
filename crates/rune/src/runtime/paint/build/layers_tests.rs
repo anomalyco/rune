@@ -662,3 +662,122 @@ fn empty_fractional_clip_emits_no_layers_or_rects_for_isolated_turned_or_cached_
         assert_eq!(rect_count, 0, "scale={scale}: empty fractional clip must emit zero KIND_RECT instances");
     }
 }
+
+#[test]
+fn bordered_rounded_card_with_covering_child_clip_corners_skips_layer() {
+    let run_scaled = |scale: f32, view: fn(&(), &mut Cx<()>) -> El| {
+        let mut rt = Runtime::new((), view, (300.0, 144.0), Env::new(true, scale));
+        rt.frame(0.0);
+        rt
+    };
+
+    // 1 px bordered clip_rounded(16) card with split top/bottom clip_corners rows.
+    let rt1 = run_scaled(1.0, |_, _| {
+        col().size(300.0, 144.0).border(1.0, Color::BLACK).clip_rounded(16.0)
+            .child(
+                el().size(300.0, 72.0).clip_corners([16.0, 16.0, 0.0, 0.0])
+                    .child(el().size(300.0, 72.0).fill(Color::WHITE)),
+            )
+            .child(
+                el().size(300.0, 72.0).clip_corners([0.0, 0.0, 16.0, 16.0])
+                    .child(el().size(300.0, 72.0).fill(Color::WHITE)),
+            )
+    });
+    assert_eq!(layer_count(&rt1), 0, "1 px bordered card with matching row clip_corners skips layer");
+    let top_fill = rt1.instances.iter()
+        .find(|i| i.params[1] == KIND_RECT && i.rect == [0.0, 0.0, 300.0, 72.0])
+        .expect("top row fill");
+    assert_eq!(top_fill.clip, [1.0, 1.0, 299.0, 72.0]);
+    assert_eq!(unpack_clip_radii(top_fill.fade[3]), [15.0, 15.0, 0.0, 0.0]);
+    let bot_fill = rt1.instances.iter()
+        .find(|i| i.params[1] == KIND_RECT && i.rect == [0.0, 72.0, 300.0, 72.0])
+        .expect("bottom row fill");
+    assert_eq!(bot_fill.clip, [1.0, 72.0, 299.0, 143.0]);
+    assert_eq!(unpack_clip_radii(bot_fill.fade[3]), [0.0, 0.0, 15.0, 15.0]);
+
+    // 2 px border and 2x HiDPI stay unisolated.
+    let rt2 = run_scaled(1.0, |_, _| {
+        col().size(300.0, 144.0).border(2.0, Color::BLACK).clip_rounded(16.0)
+            .child(
+                el().size(300.0, 72.0).clip_corners([16.0, 16.0, 0.0, 0.0])
+                    .child(el().size(300.0, 72.0).fill(Color::WHITE)),
+            )
+            .child(
+                el().size(300.0, 72.0).clip_corners([0.0, 0.0, 16.0, 16.0])
+                    .child(el().size(300.0, 72.0).fill(Color::WHITE)),
+            )
+    });
+    assert_eq!(layer_count(&rt2), 0, "2 px bordered card with matching row clip_corners skips layer");
+
+    let rt_hidpi = run_scaled(2.0, |_, _| {
+        col().size(300.0, 144.0).border(1.0, Color::BLACK).clip_rounded(16.0)
+            .child(
+                el().size(300.0, 72.0).clip_corners([16.0, 16.0, 0.0, 0.0])
+                    .child(el().size(300.0, 72.0).fill(Color::WHITE)),
+            )
+            .child(
+                el().size(300.0, 72.0).clip_corners([0.0, 0.0, 16.0, 16.0])
+                    .child(el().size(300.0, 72.0).fill(Color::WHITE)),
+            )
+    });
+    assert_eq!(layer_count(&rt_hidpi), 0, "2x HiDPI bordered card skips layer");
+
+    // Single-row full-height clip_corners([16; 4]), concentric r_child = 12, and asymmetric border_sides.
+    let rt_full = run_scaled(1.0, |_, _| {
+        el().size(300.0, 144.0).border(1.0, Color::BLACK).clip_rounded(16.0).child(
+            el().size(300.0, 144.0).clip_corners([16.0; 4])
+                .child(el().size(300.0, 144.0).fill(Color::WHITE)),
+        )
+    });
+    assert_eq!(layer_count(&rt_full), 0, "full-height clip_corners([16; 4]) skips layer");
+
+    let rt_r12 = run_scaled(1.0, |_, _| {
+        el().size(300.0, 144.0).border(1.0, Color::BLACK).clip_rounded(16.0).child(
+            el().size(300.0, 144.0).clip_corners([12.0; 4])
+                .child(el().size(300.0, 144.0).fill(Color::WHITE)),
+        )
+    });
+    assert_eq!(layer_count(&rt_r12), 0, "covering child radius 12 skips layer");
+
+    let rt_asym = run_scaled(1.0, |_, _| {
+        el().size(300.0, 144.0).border_sides([2.0, 1.0, 1.0, 1.0], Color::BLACK).clip_rounded(16.0).child(
+            el().size(300.0, 144.0).clip_corners([16.0; 4])
+                .child(el().size(300.0, 144.0).fill(Color::WHITE)),
+        )
+    });
+    assert_eq!(layer_count(&rt_asym), 0, "asymmetric border_sides([2, 1, 1, 1]) skips layer");
+
+    // Negative cases: tighter child radius 20, extra inner rounded corners [16, 16, 8, 8], and drop_shadow.
+    let rt_r20 = run_scaled(1.0, |_, _| {
+        el().size(300.0, 144.0).border(1.0, Color::BLACK).clip_rounded(16.0).child(
+            el().size(300.0, 144.0).clip_corners([20.0; 4])
+                .child(el().size(300.0, 144.0).fill(Color::WHITE)),
+        )
+    });
+    assert!(layer_count(&rt_r20) >= 1, "child radius 20 cutting deeper than outer must isolate");
+
+    let rt_inner_r = run_scaled(1.0, |_, _| {
+        col().size(300.0, 144.0).border(1.0, Color::BLACK).clip_rounded(16.0).child(
+            el().size(300.0, 72.0).clip_corners([16.0, 16.0, 8.0, 8.0])
+                .child(el().size(300.0, 72.0).fill(Color::WHITE)),
+        )
+    });
+    assert!(layer_count(&rt_inner_r) >= 1, "child clip_corners([16, 16, 8, 8]) must isolate");
+
+    let rt_shadow = run_scaled(1.0, |_, _| {
+        el().size(300.0, 144.0).border(1.0, Color::BLACK).clip_rounded(16.0).child(
+            el().size(300.0, 144.0).clip_corners([16.0; 4])
+                .drop_shadow(0.0, 4.0, 8.0, Color::BLACK)
+                .child(el().size(300.0, 144.0).fill(Color::WHITE)),
+        )
+    });
+    assert!(layer_count(&rt_shadow) >= 1, "child with drop_shadow must isolate");
+
+    let rt_bordered_child = run_scaled(1.0, |_, _| {
+        el().size(300.0, 144.0).border(1.0, Color::BLACK).clip_rounded(16.0).child(
+            el().size(300.0, 144.0).border(6.0, Color::BLACK).clip_corners([12.0; 4])
+                .child(el().size(300.0, 144.0).fill(Color::WHITE)),
+        )
+    });
+    assert!(layer_count(&rt_bordered_child) >= 1, "bordered child must stay isolated so grandchild clip uses child's own mask");
+}

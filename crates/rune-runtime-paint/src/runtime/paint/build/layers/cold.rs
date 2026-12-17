@@ -266,6 +266,22 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 *own_round = None;
             } else if rounded_contains(outer, inner) {
                 *rounded = None;
+            } else if self.tree.nodes[i].vis.alpha_cast == 0
+                && self.tree.nodes[i].vis.border_width() == 0.0
+                && !self.motion.has_retreating_shadows(self.tree.nodes[i].id)
+            {
+                let mut trimmed_clip = cut;
+                let mut trimmed_outer = Some(outer);
+                trim_round_mask(&mut trimmed_clip, &mut trimmed_outer, true);
+                let inner_covers = match trimmed_outer {
+                    Some(t) => rounded_contains(inner, t),
+                    None => rounded_contains(inner, (trimmed_clip, [0.0; 4])),
+                };
+                if inner_covers {
+                    *clip = intersect(*clip, trimmed_clip);
+                    *rounded = None;
+                    *own_round = trimmed_outer;
+                }
             }
         }
         if let Some((mask, _)) = rounded.or(*own_round) {
