@@ -696,7 +696,7 @@ impl RuntimeCore {
         let Some(c) = child else { return true };
         let scaled_or_turned = (n.static_scale - 1.0).abs() > 1e-5
             || (n.scale_track() && self.scene.get(id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
-            || (crate::runtime::paint::build::pose::interaction_scale(&self.scene, n) - 1.0).abs() > 1e-5
+            || (crate::runtime::motion::tracks::interaction_scale(&self.scene, n) - 1.0).abs() > 1e-5
             || presented_press_scale_xy(&self.scene, n).is_some()
             || n.vis.has_affine() || has_presented_3d(&self.scene, n) || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
         if scaled_or_turned { return true; }

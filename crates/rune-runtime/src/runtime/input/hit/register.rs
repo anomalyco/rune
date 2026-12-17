@@ -84,7 +84,7 @@ impl RuntimeCore {
                     self.unscale_hover_rect_from(n.parent(), rect_pt, turn_k)
                 } else { rect_pt };
                 let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-                let rect_pt = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
+                let rect_pt = crate::runtime::paint::state::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
                 let rect_pt = if let Some([px, py]) = press_xy {
                     let [ax, ay] = press_anchor;
                     [

@@ -83,13 +83,7 @@ static EPOCH: AtomicU32 = AtomicU32::new(1);
     base
 }
 
-#[derive(Clone, Copy, Default)]
-#[doc(hidden)] pub enum NodeImage {
-    #[default]
-    None,
-    Held(crate::pixels::Held),
-    Unkeepable,
-}
+#[doc(hidden)] pub use crate::runtime::paint::state::NodeImage;
 
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct ShiftNode {

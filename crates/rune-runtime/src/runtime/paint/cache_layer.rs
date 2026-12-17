@@ -35,8 +35,7 @@ struct FocusFrame<'a> {
     Settling { scale: f32, since: f64 },
 }
 
-#[derive(Clone, Copy)]
-#[doc(hidden)] pub struct AnotherFrame;
+#[doc(hidden)] pub use crate::runtime::paint::state::AnotherFrame;
 
 impl ScaleSettle {
     /// Paint samples the animation clock, not a wall-clock deadline. Continue to
