@@ -3,7 +3,7 @@
 //! reported to tools with its role.
 
 use rune::runtime::ElementInfo;
-use rune::{Color, Cursor, Cx, El, Env, Key, KeyEvent, Link, LinkPaint, Mark, MarkRange, Mods, Runtime, Span, TextEdit, TextStyle, Tx, col, rich, text_input};
+use rune::{Color, Cursor, Cx, El, Env, InlineBox, Key, KeyEvent, Link, LinkPaint, Mark, MarkRange, Mods, Runtime, Span, TextEdit, TextStyle, Tx, col, el, rich, text, text_input};
 use crate::support::{centre, click, drag, find, tick, wait};
 
 const TEXT: &str = "Hi @kit see docs and notes.md ok";
@@ -637,4 +637,37 @@ fn tx_focus_ignores_mark_link_inside_text_input() {
 /// A double-click's word as selected: on Windows with the space after it (`selectable::with_trailing_space`).
 fn w(word: &str) -> String {
     if cfg!(target_os = "windows") { format!("{word} ") } else { word.to_owned() }
+}
+
+#[test]
+fn wrapped_link_with_leading_inline_box_keeps_a11y_link_node() {
+    use rune_a11y::Role;
+
+    const URL: &str = "https://verylongsubdomain.example.com/some/path/that/wraps/across/lines";
+    struct Cfg { width: f32, box_w: f32 }
+    fn cfg_view(s: &Cfg, _: &mut Cx<Cfg>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().w_full().h_full().child(
+            text(URL)
+                .key("url")
+                .font(style)
+                .w(s.width)
+                .wrap()
+                .inline(0, InlineBox::new(s.box_w, 16.0), el().size(s.box_w, 16.0))
+                .link(Link::new(0..URL.len(), URL)),
+        )
+    }
+
+    for (label, width, box_w) in [
+        ("wrapped-favicon", 180.0, 21.0),
+        ("wrapped-inline-only-line0", 180.0, 160.0),
+        ("unwrapped-favicon", 1800.0, 21.0),
+    ] {
+        let mut rt = Runtime::new(Cfg { width, box_w }, cfg_view, (width + 40.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let tree = rt.accessibility_tree();
+        let links: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.role() == Role::Link).map(|(_, n)| n).collect();
+        assert_eq!(links.len(), 1, "{label}: expected 1 Link node, got {links:?}");
+        assert_eq!(links[0].url(), Some(URL), "{label}: link URL mismatch");
+    }
 }
