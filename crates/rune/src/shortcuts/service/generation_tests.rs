@@ -183,7 +183,7 @@ fn check(app: &App<u32>, expect: &Expect, ids: &Ids, replaces: bool, at: &str) {
     want.extend(ids.b.map(|id| id.0));
     if let Some(c) = ids.c && !(expect.c == Some('A') && a_cleared) { want.push(c.0); }
     want.sort();
-    let mut have: Vec<u32> = app.shared.shortcuts.handlers.lock().unwrap().keys().map(|id| id.0).collect();
+    let mut have: Vec<u32> = app.shared.shortcuts.hub().handlers.lock().unwrap().keys().map(|id| id.0).collect();
     have.sort();
     assert_eq!(have, want, "handlers: {at}");
 }
@@ -259,7 +259,7 @@ fn an_outgoing_close_leaves_a_newer_hosts_engine_and_handlers_alone() {
             current |= expect.a_current == Some(true);
             drop(b);
             place.finish();
-            assert!(app.shared.shortcuts.handlers.lock().unwrap().is_empty(), "B's close ends every handler: {at}");
+            assert!(app.shared.shortcuts.hub().handlers.lock().unwrap().is_empty(), "B's close ends every handler: {at}");
             assert_eq!((live(0), live(1)), (0, 0), "every backend went: {at}");
         }
     }
@@ -371,7 +371,7 @@ fn a_replaced_host_leaves_waiting_calls_to_the_newest_engine() {
     for a_first in [true, false] {
         let app = app("Newest");
         let handle = app.handle();
-        let control = app.shared.shortcuts.control.clone();
+        let control = app.shared.shortcuts.hub().control.clone();
         let key = control.key;
         let mut place = Place::new(true);
         {
@@ -410,7 +410,7 @@ fn a_replaced_host_leaves_waiting_calls_to_the_newest_engine() {
 fn a_host_that_installed_first_but_routed_last_runs_its_calls_and_activations() {
     let app = app("Reversed");
     let handle = app.handle();
-    let key = app.shared.shortcuts.control.key;
+    let key = app.shared.shortcuts.hub().control.key;
     let (mut a, mut b) = (Place::new(true), Place::new(true));
     let connects: [Connect; 2] = [connect::<4>, connect::<5>];
     for (place, connect) in [(&mut a, connects[0]), (&mut b, connects[1])] {
@@ -451,7 +451,7 @@ fn a_host_that_installed_first_but_routed_last_runs_its_calls_and_activations() 
 fn a_host_paused_before_it_takes_the_calls_leaves_them_to_the_host_routed_meanwhile() {
     let app = app("Paused");
     let handle = app.handle();
-    let control = app.shared.shortcuts.control.clone();
+    let control = app.shared.shortcuts.hub().control.clone();
     let key = control.key;
     let mut a = Place::new(true);
     let (a_woken, a_woke) = mpsc::channel();
@@ -496,7 +496,7 @@ fn a_host_paused_before_it_takes_the_calls_leaves_them_to_the_host_routed_meanwh
 fn a_host_that_takes_over_a_waiting_call_is_woken_for_it() {
     let app = app("Inherited");
     let handle = app.handle();
-    let key = app.shared.shortcuts.control.key;
+    let key = app.shared.shortcuts.hub().control.key;
     let (mut a, mut b) = (Place::new(true), Place::new(true));
     // A's wake is only noted: A drains when the test says it answers it.
     let (a_woken, a_woke) = mpsc::channel();
@@ -555,8 +555,8 @@ fn a_hosts_presses_run_in_the_order_they_came_whoever_takes_them_first() {
         for (n, step) in order.iter().enumerate() {
             let at = format!("{order:?} at {n}");
             match step {
-                X => app.shared.shortcuts.fire(&x).unwrap(),
-                Y => app.shared.shortcuts.fire(&y).unwrap(),
+                X => app.shared.shortcuts.hub().fire(&x).unwrap(),
+                Y => app.shared.shortcuts.hub().fire(&y).unwrap(),
                 ATakes => { let shared = app.shared.clone(); a.run(move |host| host.take(&shared)); }
                 ARuns => { a.run(|host| host.run_held()); }
                 BDelivers => { b.deliver(&app.shared); }

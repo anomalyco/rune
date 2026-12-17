@@ -661,7 +661,7 @@ fn a_window_s_first_updates_can_register_on_a_later_window() {
 /// the startup batch runs the press first, on this host's state.
 #[test]
 fn a_shortcut_pressed_before_launch_runs_before_the_updates_queued_after_it() {
-    use crate::{App, AppSpec, el};
+    use crate::{App, AppSpec, el, shortcuts::ShortcutsHubExt as _};
     type S = Vec<String>;
     const CHORD: &str = "ctrl+alt+shift+f19";
     let app: App<S> = App::new(AppSpec::new("startup", (10.0, 10.0), Vec::new, |_, _| el()))
@@ -669,7 +669,7 @@ fn a_shortcut_pressed_before_launch_runs_before_the_updates_queued_after_it() {
     // As Host::new: the guard attaches and registers the App's shortcuts.
     let shortcuts = crate::shortcuts::Guard::attach(&app.shared, Arc::new(|| {}), true, false);
     // The press, queued as the backend's sink queues it, on the thread that owns the engine.
-    app.shared.shortcuts.fire(&CHORD.parse().unwrap()).unwrap();
+    app.shared.shortcuts.hub().fire(&CHORD.parse().unwrap()).unwrap();
     let handle = app.handle();
     std::thread::spawn(move || handle.update(|s: &mut S, _| { let seen = s.len(); s.push(format!("saw {seen}")); })).join().unwrap();
     // As Host::resume.

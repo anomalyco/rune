@@ -14,6 +14,7 @@ use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults};
 use crate::runtime::{AppDriver, Env, RuntimeCore};
 #[cfg(test)]
 use crate::runtime::Runtime;
+use crate::shortcuts::ShortcutsHubExt as _;
 use crate::time::Instant;
 use crate::tooling::{Args, Kind, Trace};
 use crate::window::Life;
@@ -402,7 +403,7 @@ impl Window {
             size = window;
             rt.set_viewport(size, scale);
         }
-        let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.core.clone());
+        let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.hub().core.clone());
         let rt = match shared_state {
             Some(ss) => HostRuntime::from_owned_with_shared(rt, ss, Arc::new(|| {}), shared_defaults.clone()),
             None => HostRuntime::Owned(rt),

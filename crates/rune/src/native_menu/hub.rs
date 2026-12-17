@@ -144,9 +144,12 @@ impl HubCore {
     }
 }
 
-impl<S: 'static> std::ops::Deref for crate::app::shell_hooks::MenusHub<S> {
-    type Target = Hub<S>;
-    fn deref(&self) -> &Hub<S> {
+pub(crate) trait MenusHubExt<S> {
+    fn hub(&self) -> &Hub<S>;
+}
+
+impl<S: 'static> MenusHubExt<S> for crate::app::shell_hooks::MenusHub<S> {
+    fn hub(&self) -> &Hub<S> {
         self.get_or_init_hub(
             || Arc::new(HubCore::default()),
             |core| Hub {
@@ -404,7 +407,7 @@ fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: St
     let weak = Arc::downgrade(shared);
     AppHandle { shared: shared.clone() }.update(move |s, tx| {
         let Some(shared) = weak.upgrade() else { return };
-        if let Some(action) = shared.menus.resolve_action(revision, &id) {
+        if let Some(action) = shared.menus.hub().resolve_action(revision, &id) {
             // A menu pick or key equivalent is user input traveling via `AppHandle::update`;
             // ask for motion so it animates like `on_press`/`on_key` unless the handler opts out
             // with `tx.instant()` or `tx.settle()`.
@@ -416,5 +419,5 @@ fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: St
 
 #[cfg(test)]
 pub(crate) fn fire<S: 'static>(shared: &Arc<Shared<S>>, selector: &str) -> Result<(), MenuError> {
-    enqueue_core(&shared.menus.core, selector, None)
+    enqueue_core(&shared.menus.hub().core, selector, None)
 }

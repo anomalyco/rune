@@ -56,9 +56,12 @@ impl crate::app::shell_hooks::ShortcutsCoreHost for HubCoreInner {
     fn named(&self, title: &'static str) { Self::named(self, title); }
 }
 
-impl std::ops::Deref for HubCore {
-    type Target = HubCoreInner;
-    fn deref(&self) -> &HubCoreInner {
+pub(crate) trait ShortcutsCoreExt {
+    fn inner(&self) -> &HubCoreInner;
+}
+
+impl ShortcutsCoreExt for HubCore {
+    fn inner(&self) -> &HubCoreInner {
         self.as_any().downcast_ref::<HubCoreInner>().expect("ShortcutsCore backing type")
     }
 }
@@ -84,12 +87,16 @@ impl Hub {
 
 impl std::ops::Deref for Hub {
     type Target = HubCoreInner;
-    fn deref(&self) -> &HubCoreInner { &self.core }
+    fn deref(&self) -> &HubCoreInner { self.core.inner() }
 }
 
-impl<S: 'static> std::ops::Deref for crate::app::shell_hooks::ShortcutsHub<S> {
-    type Target = Hub;
-    fn deref(&self) -> &Hub {
+#[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(dead_code))]
+pub(crate) trait ShortcutsHubExt {
+    fn hub(&self) -> &Hub;
+}
+
+impl<S: 'static> ShortcutsHubExt for crate::app::shell_hooks::ShortcutsHub<S> {
+    fn hub(&self) -> &Hub {
         self.get_or_init_hub(HubCoreInner::new_erased, Hub::from_core)
     }
 }
@@ -184,9 +191,9 @@ impl Hub {
 
     pub(in crate::shortcuts) fn register(&self, trigger: Trigger, details: ShortcutDetails, handler: Handler) -> Result<ShortcutId, ShortcutError> {
         super::register_shortcuts();
-        let (id, stamp) = self.core.prepare_register(&trigger)?;
+        let (id, stamp) = self.core.inner().prepare_register(&trigger)?;
         self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
-        if let Err(e) = self.core.commit_register(id, trigger, details, stamp) {
+        if let Err(e) = self.core.inner().commit_register(id, trigger, details, stamp) {
             self.handlers.lock().unwrap().remove(&id);
             return Err(e);
         }
@@ -196,7 +203,7 @@ impl Hub {
     pub(in crate::shortcuts) fn unregister(&self, id: ShortcutId) -> Result<(), ShortcutError> {
         let handlers = self.handlers.clone();
         let active_delivery = self.active_delivery.clone();
-        self.core.unregister_engine(id, Box::new(move || {
+        self.core.inner().unregister_engine(id, Box::new(move || {
             let removed = handlers.lock().unwrap().remove(&id);
             if let Some((_, handler)) = removed
                 && handler.wants_release()
@@ -220,7 +227,7 @@ impl Hub {
         let mut ready_items = Vec::new();
         let mut ready_stamps = Vec::new();
         for (idx, (trigger, details, handler)) in pending.into_iter().enumerate() {
-            match trigger.and_then(|t| self.core.prepare_register(&t).map(|(id, stamp)| (id, stamp, t))) {
+            match trigger.and_then(|t| self.core.inner().prepare_register(&t).map(|(id, stamp)| (id, stamp, t))) {
                 Ok((id, stamp, t)) => {
                     self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
                     ready_indices.push(idx);
@@ -232,7 +239,7 @@ impl Hub {
             }
         }
         if !ready_items.is_empty() {
-            match self.core.commit_register_batch(ready_items, &ready_stamps) {
+            match self.core.inner().commit_register_batch(ready_items, &ready_stamps) {
                 Ok(results) => {
                     let mut handlers = self.handlers.lock().unwrap();
                     for ((idx, id), result) in ready_indices.into_iter().zip(ready_ids).zip(results) {
@@ -252,7 +259,7 @@ impl Hub {
             }
         }
         for error in outcomes.into_iter().flatten() {
-            self.core.record_error(error);
+            self.core.inner().record_error(error);
         }
     }
 }

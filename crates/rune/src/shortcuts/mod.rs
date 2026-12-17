@@ -29,8 +29,8 @@ pub use hold::{GlobalShortcutEvent, ShortcutPhase};
 pub use parse::Shortcut;
 #[allow(unused_imports)]
 pub(crate) use crate::app::shell_hooks::ShortcutsGuard as Guard;
-pub(crate) use service::{HubCore, core_new, guard_attach, hub_new, register_shortcuts};
-use service::{Hub, ShortcutHandler};
+pub(crate) use service::{HubCore, ShortcutsHubExt, core_new, guard_attach, hub_new, register_shortcuts};
+use service::{Hub, ShortcutHandler, ShortcutsCoreExt};
 use std::sync::Arc;
 
 pub use rune_el::shortcuts::{ShortcutError, ShortcutId};
@@ -333,17 +333,17 @@ pub(crate) fn hub_unregister(
 
 pub(crate) fn core_allow_unmodified(hub: &Arc<HubCore>) {
     register_shortcuts();
-    hub.allow_unmodified();
+    hub.inner().allow_unmodified();
 }
 
 pub(crate) fn core_owner(hub: &Arc<HubCore>, shortcut: &Shortcut) -> Option<String> {
     register_shortcuts();
-    hub.owner(shortcut)
+    hub.inner().owner(shortcut)
 }
 
 pub(crate) fn core_errors(hub: &Arc<HubCore>) -> Vec<ShortcutError> {
     register_shortcuts();
-    hub.errors()
+    hub.inner().errors()
 }
 
 

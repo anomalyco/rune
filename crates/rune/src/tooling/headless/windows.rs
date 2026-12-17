@@ -8,6 +8,7 @@ use crate::app::{SharedCore, WindowRequest};
 use crate::desktop::displays::VirtualDesktop;
 use crate::el::Shell;
 use crate::runtime::Env;
+use crate::shortcuts::ShortcutsHubExt as _;
 use crate::tooling::{Args, runtime_for_configured};
 use crate::window::{Life, Sight, WakeEvent};
 use crate::WindowHandle;
@@ -170,7 +171,7 @@ impl HostedWindow {
             rt.set_viewport(size, scale);
         }
         let shared_core = shared.core.clone();
-        let shortcuts_core = shared.shortcuts.core.clone();
+        let shortcuts_core = shared.shortcuts.hub().core.clone();
         let min_size = spec.min_size;
         let rt = match shared_state {
             Some(ss) => crate::app::shared_runtime::HostRuntime::from_owned_with_shared(

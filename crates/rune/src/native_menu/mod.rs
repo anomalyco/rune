@@ -90,7 +90,7 @@ const NATIVE_SUPPORTED: bool = cfg!(all(
         all(target_os = "linux", feature = "dbus"),
     )
 ));
-use hub::{HubCore, Presence, enqueue_core, validate};
+use hub::{HubCore, MenusHubExt, Presence, enqueue_core, validate};
 #[cfg(test)]
 pub(crate) use hub::fire;
 pub(crate) use crate::app::shell_hooks::MenuGuard;
@@ -578,7 +578,7 @@ impl crate::app::shell_hooks::NativeMenuGuardHost for guard::MenuGuard {
 pub(crate) fn app_menu_item<S: 'static>(shared: &Arc<Shared<S>>, item: MenuItem<S>) {
     register_native_menu();
     rune_core::render_used::mark_layer_isolation();
-    shared.menus.push(shared, item);
+    shared.menus.hub().push(shared, item);
 }
 
 /// Forwards `AppHandle::set_menu` into `shared.menus` while `Hub::set` and `MenuItem::split`
@@ -592,7 +592,7 @@ pub(crate) fn handle_set_menu<S: 'static>(
     let items = items.into_iter();
     let mut actions = Vec::with_capacity(items.size_hint().0);
     let descriptions: Vec<_> = items.map(|i| i.split(&mut actions)).collect();
-    shared.menus.set(shared, descriptions, actions)
+    shared.menus.hub().set(shared, descriptions, actions)
 }
 
 /// The jump list as the Dock menu (`set_jump_list` on macOS).

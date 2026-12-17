@@ -7,6 +7,7 @@ use crate::desktop::displays::VirtualDesktop;
 use crate::overlay::OverlayHost;
 use crate::overlay::headless::{HeadlessOverlay, HeadlessOverlayChanges};
 use crate::runtime::{AppDriver, RuntimeCore};
+use crate::shortcuts::ShortcutsHubExt as _;
 use crate::tooling::{Args, StartError};
 use crate::window::{Life, Sight};
 
@@ -109,7 +110,7 @@ impl HostedWindow {
         let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.waker(), true, false);
         let menus = crate::native_menu::MenuGuard::attach(&shared, true);
         let shared_core = shared.core.clone();
-        let shortcuts_core = shared.shortcuts.core.clone();
+        let shortcuts_core = shared.shortcuts.hub().core.clone();
         let mut app_options = crate::WindowOptions::default();
         app_options.transparent = true;
         app_options.borderless = true;

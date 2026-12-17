@@ -34,7 +34,7 @@ fn title_and_id_dispatch_on_the_state_thread_with_reentrant_menu_updates() {
     let h = handle.clone();
     handle.update(move |_, _| h.set_menu([item("replacement").checked(true)]).unwrap());
     drain(&app, &mut state);
-    assert_eq!(app.shared.menus.core.state.lock().unwrap().descriptions[0].meta.id, "replacement");
+    assert_eq!(app.shared.menus.hub().core.state.lock().unwrap().descriptions[0].meta.id, "replacement");
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn replacement_disable_and_shutdown_cancel_stale_actions() {
     drain(&app, &mut state);
     assert!(state.is_empty());
     assert_eq!(fire(&app.shared, "quick"), Err(MenuError::Disabled("quick".into())));
-    assert!(app.shared.menus.core.state.lock().unwrap().descriptions[0].meta.checked);
+    assert!(app.shared.menus.hub().core.state.lock().unwrap().descriptions[0].meta.checked);
     handle.set_menu([item("quick")]).unwrap();
     fire(&app.shared, "quick").unwrap();
     drop(guard);
@@ -64,7 +64,7 @@ fn validation_is_atomic_and_ambiguous_titles_require_ids() {
     assert_eq!(fire(&app.shared, "Open Quick Panel"), Err(MenuError::AmbiguousTitle("Open Quick Panel".into())));
     assert!(fire(&app.shared, "first").is_ok());
     assert!(matches!(app.handle().set_menu([item("duplicate"), item("duplicate")]), Err(MenuError::Invalid(_))));
-    assert_eq!(app.shared.menus.core.state.lock().unwrap().descriptions.len(), 2);
+    assert_eq!(app.shared.menus.hub().core.state.lock().unwrap().descriptions.len(), 2);
     assert!(matches!(fire(&app.shared, "missing"), Err(MenuError::UnknownItem(_))));
     let invalid = self::app().menu_item(item("same")).menu_item(item("same"));
     let _guard = MenuGuard::attach(&invalid.shared, true);
@@ -89,7 +89,7 @@ fn separators_need_no_ids_and_never_fire() {
     drain(&app, &mut state);
     assert_eq!(state, [3]);
     app.handle().set_menu([file("New"), MenuItem::separator().menu("File"), MenuItem::separator().menu("File")]).unwrap();
-    assert!(matches!(app.shared.menus.core.state.lock().unwrap().descriptions[1].kind, EntryKind::Separator));
+    assert!(matches!(app.shared.menus.hub().core.state.lock().unwrap().descriptions[1].kind, EntryKind::Separator));
     assert!(matches!(app.handle().set_menu([MenuItem::separator().menu(" ")]), Err(MenuError::Invalid(_))));
 }
 
@@ -113,7 +113,7 @@ fn about_item_validates_and_dispatches_headlessly() {
     let _guard = MenuGuard::attach(&app.shared, true);
     assert!(app.handle().take_menu_errors().is_empty());
     {
-        let state = app.shared.menus.core.state.lock().unwrap();
+        let state = app.shared.menus.hub().core.state.lock().unwrap();
         assert!(state.descriptions[0].meta.replaces_about);
         assert_eq!(state.descriptions[0].meta.location, Location::App);
         assert!(!state.descriptions[1].meta.replaces_about);
@@ -135,13 +135,13 @@ fn about_item_validates_and_dispatches_headlessly() {
     ] {
         assert!(matches!(app.handle().set_menu(bad), Err(MenuError::Invalid(_))));
     }
-    assert_eq!(app.shared.menus.core.state.lock().unwrap().descriptions.len(), 2);
+    assert_eq!(app.shared.menus.hub().core.state.lock().unwrap().descriptions.len(), 2);
 
     // Clearing removes the About item; setting a fresh About item works.
     app.handle().set_menu([]).unwrap();
-    assert!(app.shared.menus.core.state.lock().unwrap().descriptions.is_empty());
+    assert!(app.shared.menus.hub().core.state.lock().unwrap().descriptions.is_empty());
     app.handle().set_menu([about("About Again")]).unwrap();
-    assert_eq!(app.shared.menus.core.state.lock().unwrap().descriptions[0].meta.id, "About Again");
+    assert_eq!(app.shared.menus.hub().core.state.lock().unwrap().descriptions[0].meta.id, "About Again");
 
     // Invalid startup snapshot with duplicate About records MenuError::Invalid.
     let invalid = self::app().menu_item(about("About One")).menu_item(about("About Two"));
@@ -390,7 +390,7 @@ fn unsupported_native_platform_is_a_noop_but_headless_works() {
     let _guard = MenuGuard::attach(&app.shared, false);
     assert_eq!(app.handle().take_menu_errors(), [MenuError::Unsupported]);
     assert_eq!(app.handle().set_menu([item("other")]), Err(MenuError::Unsupported));
-    assert_eq!(app.shared.menus.core.state.lock().unwrap().descriptions[0].meta.id, "quick");
+    assert_eq!(app.shared.menus.hub().core.state.lock().unwrap().descriptions[0].meta.id, "quick");
 }
 
 #[cfg(target_os = "macos")]
@@ -550,18 +550,18 @@ fn menu_guard_drop_and_hub_recover_when_mutexes_are_poisoned_during_unwind() {
     // `MenuGuard` mid-unwind; `MenuGuard::drop` must not double-panic / abort the process.
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         let _guard = MenuGuard::attach(&shared, true);
-        let _state_lock = shared.menus.core.state.lock().unwrap();
-        let _actions_lock = shared.menus.actions.lock().unwrap();
+        let _state_lock = shared.menus.hub().core.state.lock().unwrap();
+        let _actions_lock = shared.menus.hub().actions.lock().unwrap();
         panic!("simulated panic while holding menu locks");
     }));
     assert!(unwound.is_err());
-    assert!(shared.menus.core.state.is_poisoned());
-    assert!(shared.menus.actions.is_poisoned());
+    assert!(shared.menus.hub().core.state.is_poisoned());
+    assert!(shared.menus.hub().actions.is_poisoned());
 
     // After unwind drop, `MenuGuard::drop` cleared descriptions and marked presence `Absent`,
     // and subsequent Hub / MenuGuard operations still work without panicking on PoisonError.
-    assert!(crate::sync::lock_unpoisoned(&shared.menus.core.state).descriptions.is_empty());
-    assert!(!crate::sync::lock_unpoisoned(&shared.menus.core.state).presence.running());
+    assert!(crate::sync::lock_unpoisoned(&shared.menus.hub().core.state).descriptions.is_empty());
+    assert!(!crate::sync::lock_unpoisoned(&shared.menus.hub().core.state).presence.running());
     assert!(handle.take_menu_errors().is_empty());
 
     let _guard2 = MenuGuard::attach(&shared, true);
