@@ -828,3 +828,115 @@ fn settled_direct_layout_ime_preedit_preserves_clean_paragraphs_across_fallback_
         assert_cold_parity(&pl_commit, &mcold_commit, label);
     }
 }
+struct MidSpliceMaskGuard;
+
+impl Drop for MidSpliceMaskGuard {
+    fn drop(&mut self) {
+        splice::set_mid_splice_fallback_mask(0);
+    }
+}
+
+#[test]
+fn settled_direct_layout_mid_splice_epoch_mono_span_and_cow_snapshot() {
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 1.0;
+    let max_w = Some(440.0);
+    let edit_line = 24usize;
+    let (doc0, ranges) = build_doc_sep(80, "\n", |i| format!("paragraph {i:03} settled ime epoch payload"));
+    let edit_at = ranges[edit_line].0 + 10;
+    let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+    let init_settled = |ts: &mut TextSystem, model: u64, spans: &[Span]| -> Rc<ParagraphLayout> {
+        keying::clear_edit_hints();
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
+        let TextLayout::Paragraphs(raw) = ts.layout_text(&editor_input(&doc0, spans, style), true, scale, max_w, Alignment::Start, None) else {
+            panic!("expected ParagraphLayout");
+        };
+        settle(ts, raw)
+    };
+
+    // 1. Mid-splice additive fallback bumps inside `try_splice_paragraphs`.
+    for (idx, (tag, insert, mask, bumps, expect_advance)) in [
+        ("advance", "に", 0b01u32, 1u64, true),
+        ("stale-unclean-mid", "に\n日", 0b10, 1, false),
+        ("multi-bump-unclean", "に\n日", 0b11, 2, false),
+        ("multi-bump-ascii-tail", "に\nok", 0b11, 2, false),
+        ("clean-head-bump-tail", "ok\nに", 0b10, 1, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let model = 7_264_701_u64 + idx as u64;
+        let sk = 0x7264_0701_0000_0001u64 + idx as u64;
+        let mut ts = isolated_local_text_system();
+        let pl0 = init_settled(&mut ts, model, &[]);
+        let (prefix_rc, suffix_rc) = (pl0.paragraphs[5].layout.clone(), pl0.paragraphs[60].layout.clone());
+        let doc_pre = splice_str(&doc0, edit_at, edit_at, insert);
+        let h_pre = keying::fx_hash_bytes(doc_pre.as_bytes());
+        ParagraphLayout::note_preedit_hint(doc_pre.as_ptr().addr(), doc_pre.len(), model, 1, h0, (h_pre, edit_at as u32, 0, insert.len() as u32), None);
+        ParagraphLayout::certify_edit_hint_shape(doc_pre.as_ptr().addr(), doc_pre.len(), h_pre, sk);
+        let mut spec_pre = editor_input(&doc_pre, &[], style);
+        spec_pre.shape_key = Some(sk);
+        let ep0 = ts.text_epoch();
+        let _guard = MidSpliceMaskGuard;
+        splice::set_mid_splice_fallback_mask(mask);
+        let pl = relayout(&mut ts, &spec_pre, scale, max_w, pl0, true, tag);
+        let extra = usize::from(insert.contains('\n'));
+        assert_eq!(ts.text_epoch(), ep0 + bumps, "{tag}: expected {bumps} mid-splice bump(s)");
+        assert_eq!(pl.shaped_epoch.get(), if expect_advance { ep0 + bumps } else { ep0 }, "{tag}: stamped_epoch");
+        assert!(!pl.waiting() && pl.lazy.is_none(), "{tag}: must stay settled");
+        assert!(pl.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.preedit.is_some()), "{tag}: no content copy");
+        assert!(pl.paragraphs[edit_line..=edit_line + extra].iter().any(|p| !p.is_base_clean()), "{tag}: unclean mid");
+        assert!(Rc::ptr_eq(&pl.paragraphs[5].layout, &prefix_rc) && Rc::ptr_eq(&pl.paragraphs[60 + extra].layout, &suffix_rc));
+    }
+
+    // 2. Immune-only settled refresh (dirty_indices & poison_indices both empty) uses COW on `shaped_epoch`.
+    let bold_spans = vec![Span::new(ranges[3].0, ranges[3].0 + 9).bold()];
+    let doc_n = splice_str(&doc0, edit_at, edit_at, "n");
+    let h_n = keying::fx_hash_bytes(doc_n.as_bytes());
+    for (mode_idx, use_owned) in [false, true].into_iter().enumerate() {
+        let label = if use_owned { "immune-cow-owned" } else { "immune-cow-borrowed" };
+        let model = 7_264_801_u64 + mode_idx as u64;
+        let sk = 0x7264_0801_0000_0001u64 + mode_idx as u64;
+        let mut ts = isolated_local_text_system();
+        let pl0 = init_settled(&mut ts, model, &bold_spans);
+        assert_eq!(pl0.keyed.as_ref().map(|k| k.unclean_shaped), Some(1));
+        let (snap, bold_rc, ep0) = (pl0.clone(), pl0.paragraphs[3].layout.clone(), pl0.shaped_epoch.get());
+        ts.invalidate_for_system_fallback();
+        ParagraphLayout::note_preedit_hint(doc_n.as_ptr().addr(), doc_n.len(), model, 1, h0, (h_n, edit_at as u32, 0, 1), None);
+        ParagraphLayout::certify_edit_hint_shape(doc_n.as_ptr().addr(), doc_n.len(), h_n, sk);
+        let mut spec_n = editor_input(&doc_n, &bold_spans, style);
+        spec_n.shape_key = Some(sk);
+        let shaped_before = ts.shaped;
+        let pl1 = relayout(&mut ts, &spec_n, scale, max_w, pl0, use_owned, label);
+        assert_eq!(snap.shaped_epoch.get(), ep0, "{label}: shared snapshot epoch must stay immutable");
+        assert_eq!(pl1.shaped_epoch.get(), ep0 + 1, "{label}: spliced layout epoch advances");
+        assert_eq!(ts.shaped - shaped_before, 1, "{label}: only edited line shapes");
+        assert!(Rc::ptr_eq(&pl1.paragraphs[3].layout, &bold_rc), "{label}: boot-ASCII bold span preserved");
+        assert!(!pl1.waiting() && pl1.lazy.is_none() && pl1.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.preedit.is_some()));
+    }
+
+    // 3. Inline `.mono()` span is not treated as boot-ASCII immune even when rendered in the primary family.
+    let mixed_spans = vec![Span::new(ranges[3].0, ranges[3].0 + 9).bold(), Span::new(ranges[4].0, ranges[4].0 + 9).mono()];
+    let mut ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER, INTER_SEMI]).families("Inter", "Inter").system_fonts(false));
+    let pl0 = init_settled(&mut ts, 7_264_901, &mixed_spans);
+    assert_eq!(pl0.keyed.as_ref().map(|k| k.unclean_shaped), Some(2));
+    let (snap, ep0) = (pl0.clone(), pl0.shaped_epoch.get());
+    let (bold_rc, mono_rc, prefix_rc, suffix_rc) = (
+        pl0.paragraphs[3].layout.clone(),
+        pl0.paragraphs[4].layout.clone(),
+        pl0.paragraphs[5].layout.clone(),
+        pl0.paragraphs[60].layout.clone(),
+    );
+    ts.invalidate_for_system_fallback();
+    ParagraphLayout::note_preedit_hint(doc_n.as_ptr().addr(), doc_n.len(), 7_264_901, 1, h0, (h_n, edit_at as u32, 0, 1), None);
+    ParagraphLayout::certify_edit_hint_shape(doc_n.as_ptr().addr(), doc_n.len(), h_n, 0x7264_0901_0000_0001);
+    let mut spec_n = editor_input(&doc_n, &mixed_spans, style);
+    spec_n.shape_key = Some(0x7264_0901_0000_0001);
+    let shaped_before = ts.shaped;
+    let pl1 = relayout(&mut ts, &spec_n, scale, max_w, pl0, true, "mono-span");
+    assert_eq!(ts.shaped - shaped_before, 2, "inline .mono() span paragraph must reshape alongside edited line");
+    assert!(Rc::ptr_eq(&pl1.paragraphs[3].layout, &bold_rc) && !Rc::ptr_eq(&pl1.paragraphs[4].layout, &mono_rc));
+    assert!(Rc::ptr_eq(&pl1.paragraphs[5].layout, &prefix_rc) && Rc::ptr_eq(&pl1.paragraphs[60].layout, &suffix_rc));
+    assert_eq!(snap.shaped_epoch.get(), ep0, "shared snapshot epoch untouched");
+    assert!(!pl1.waiting() && pl1.lazy.is_none() && pl1.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.preedit.is_some()));
+}

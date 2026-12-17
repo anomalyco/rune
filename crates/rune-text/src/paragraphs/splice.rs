@@ -17,6 +17,7 @@ use classify::{
 thread_local! {
     static TAIL_RECORDS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TAIL_LAYOUT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MID_SPLICE_FALLBACK_MASK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]
@@ -40,6 +41,9 @@ pub(super) fn take_tail_records_visited() -> usize {
 pub(super) fn take_tail_layout_reads() -> usize {
     TAIL_LAYOUT_READS.with(|c| c.replace(0))
 }
+
+#[cfg(test)]
+pub(super) fn set_mid_splice_fallback_mask(mask: u32) { MID_SPLICE_FALLBACK_MASK.with(|c| c.set(mask)); }
 
 /// Result of [`TextSystem::try_splice_paragraphs`]: either an incremental splice succeeded,
 /// the edit fell outside the fast splice preconditions (`Fallback`, keeping `ReuseBounds`), or
@@ -462,6 +466,8 @@ impl TextSystem {
                         let spans_vec: Vec<Span> = if layout_spans.is_empty() { Vec::new() } else { spans_in(layout_spans, a, b, &[], layout_disjoint).collect() };
                         let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, ..TextInput::plain(words, &spans_vec, style) };
                         let prev_hint = match old_mid { [only] if dirty_len == 1 && only.is_shaped() => Some(&*only.layout), _ => None };
+                        #[cfg(test)]
+                        if idx < 32 && MID_SPLICE_FALLBACK_MASK.with(|c| { let b = 1u32 << idx; let m = c.get(); c.set(m & !b); m & b != 0 }) { self.invalidate_for_system_fallback(); }
                         let l = self.layout_input_with_prev(&para_in, scale, max_width, align, Keep::Owned, prev_hint);
                         shaped_fresh = true;
                         let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);

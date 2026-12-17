@@ -86,7 +86,7 @@ impl TextSystem {
             return false;
         };
         if remaining == 0 {
-            laid.shaped_epoch.set(self.shaped_epoch);
+            Rc::make_mut(laid).shaped_epoch.set(self.shaped_epoch);
             return true;
         }
         let content = spec.content;
@@ -101,6 +101,10 @@ impl TextSystem {
         };
         let (mut dirty_indices, mut poison_indices) = (Vec::new(), Vec::new());
         let (sys_fams, mut cur) = (self.font_files.family_ids(), laid.shift_cursor_at(0));
+        let primary_family = self.fallbacks.own_families.iter().copied().find(|&id| {
+            !sys_fams.contains(&id)
+                && self.fonts.family(id).is_some_and(|f| f.fonts().iter().any(|fc| fc.blob().id() == primary.blob_id))
+        });
         for (i, p) in laid.paragraphs.iter().enumerate() {
             if !p.is_shaped() || p.is_base_clean() {
                 continue;
@@ -112,7 +116,20 @@ impl TextSystem {
                 let Some((na, nb)) = map_surviving(i, a, b) else {
                     return false;
                 };
-                if !self.is_boot_ascii_immune(&p.layout, &content[na..nb], &sys_fams) {
+                let has_mono_span = !layout_spans.is_empty()
+                    && spans_in(&layout_spans, na, nb, &[], layout_disjoint).any(|s| s.mono);
+                let only_primary_family = !has_mono_span && primary_family.is_some_and(|pf_id| {
+                    self.fonts.family(pf_id).is_some_and(|fam| {
+                        p.layout.lines().all(|line| {
+                            line.items().all(|item| match item {
+                                PositionedItem::GlyphRun(gr) => crate::is_hidden_size(gr.run().font_size())
+                                    || fam.fonts().iter().any(|fc| fc.blob().id() == gr.run().font().blob.id()),
+                                PositionedItem::InlineBox(_) => false,
+                            })
+                        })
+                    })
+                });
+                if !only_primary_family || !self.is_boot_ascii_immune(&p.layout, &content[na..nb], &sys_fams) {
                     dirty_indices.push(i);
                 }
             }
@@ -122,16 +139,14 @@ impl TextSystem {
             }
         }
         if dirty_indices.is_empty() {
+            let pl = Rc::make_mut(laid);
             if !poison_indices.is_empty() {
-                let pl = Rc::make_mut(laid);
                 let paras = Rc::make_mut(&mut pl.paragraphs);
                 for i in poison_indices {
                     paras[i].key ^= FALLBACK_POISON_MASK;
                 }
-                pl.shaped_epoch.set(self.shaped_epoch);
-            } else {
-                laid.shaped_epoch.set(self.shaped_epoch);
             }
+            pl.shaped_epoch.set(self.shaped_epoch);
             return true;
         }
         let old_content = laid.keyed.as_ref().and_then(|k| k.content.clone());
