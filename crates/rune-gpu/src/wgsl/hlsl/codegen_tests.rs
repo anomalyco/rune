@@ -985,6 +985,12 @@ struct Grid { cells: array<array<f32, 2>, 3>, }
     let deep_src = format!("struct Deep {{ a: {deep_ty}, }} @group(0) @binding(0) var<storage, read> d: Deep; @compute @workgroup_size(1) fn cs() {{ let x = d; _ = x; }}");
     let deep_err = compile_to_hlsl(&deep_src, &opts).expect_err("17-deep nested array must fail");
     assert!(deep_err.message.contains("maximum depth"), "unexpected error: {deep_err}");
-    let f16_hlsl = compile_to_hlsl("enable f16; struct H { a: array<f16, 2>, } @group(0) @binding(0) var<storage, read> h: H; @compute @workgroup_size(1) fn cs() { let x = h; _ = x; }", &opts).expect("emit f16 array");
-    assert!(f16_hlsl.source.contains("_i0 * 2u"), "expected 2-byte f16 stride in:\n{}", f16_hlsl.source);
+    for bad_f16 in [
+        "enable f16; struct H { a: array<f16, 2>, } @group(0) @binding(0) var<storage, read> h: H; @compute @workgroup_size(1) fn cs() { let x = h; _ = x; }",
+        "enable f16; @group(0) @binding(0) var<storage, read_write> h: array<f16>; @compute @workgroup_size(1) fn cs() { h[0u] = 1.0h; }",
+        "enable f16; @group(0) @binding(0) var<storage, read> h: array<array<vec2<f16>, 2>, 2>; @compute @workgroup_size(1) fn cs() { _ = h[0u][1u]; }",
+    ] {
+        let err = compile_to_hlsl(bad_f16, &opts).expect_err("f16 raw storage must fail in SM 5.1");
+        assert!(err.message.contains("f16 in storage buffers"), "unexpected error: {err}");
+    }
 }
