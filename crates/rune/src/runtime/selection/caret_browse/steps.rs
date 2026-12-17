@@ -6,7 +6,7 @@ use super::{StepOut, horiz_dist, pill_ranges, snap_out_of_pill};
 use crate::edit::{CaretArrow, CaretLanding, CaretMove};
 use crate::runtime::RuntimeCore;
 use crate::runtime::selectable::virtual_selection::EndRef;
-use crate::text::TextLayout;
+use crate::text::{EditFlowRef, TextLayout};
 
 pub(super) fn para_start(s: &str, at: usize) -> usize {
     let at = s.floor_char_boundary(at.min(s.len()));
@@ -55,14 +55,14 @@ impl RuntimeCore {
             let b = content.floor_char_boundary(sel.anchor.max(focus_byte).min(content.len()));
             let n = &self.tree.nodes[focus_node];
             let flow = n.text_layout().map(TextLayout::view);
-            let to = match (flow, n.elided) {
+            let to = match (flow.as_ref(), n.elided) {
                 (Some(l), Some(e)) => {
                     let da = e.range(a, a).0;
                     let db = e.range(b, b).0;
                     let df = e.range(focus_byte, focus_byte).0;
-                    e.content(crate::edit::collapse_edge(Some(l), da, db, df, right)).min(content.len())
+                    e.content(crate::edit::collapse_edge(Some(EditFlowRef(l)), da, db, df, right)).min(content.len())
                 }
-                (l, None) => crate::edit::collapse_edge(l, a, b, focus_byte, right),
+                (l, None) => crate::edit::collapse_edge(l.map(|f| EditFlowRef(f)), a, b, focus_byte, right),
                 (None, Some(_)) => if right { b } else { a },
             };
             return StepOut::Mounted(focus_node, to, crate::text::Affinity::Downstream);
@@ -112,6 +112,7 @@ impl RuntimeCore {
 
         if let Some(laid) = n.text_layout() {
             let flow = laid.view();
+            let flow_ref = EditFlowRef(&flow);
             let arrow = match (right, word) {
                 (false, false) => CaretArrow::Left,
                 (true, false) => CaretArrow::Right,
@@ -119,13 +120,13 @@ impl RuntimeCore {
                 (true, true) => CaretArrow::WordRight,
             };
             let drawn = n.elided.map_or(focus_byte, |e| e.range(focus_byte, focus_byte).0);
-            if let Some((landing, dir)) = crate::edit::visual_in(flow, drawn, affinity, arrow, false) {
+            if let Some((landing, dir)) = crate::edit::visual_in(flow_ref, drawn, affinity, arrow, false) {
                 match landing {
                     CaretLanding::At(mut j, mut side) => {
                         if word && self.kbd.key_platform != crate::KeyPlatform::Mac {
                             let step = if right { CaretArrow::Right } else { CaretArrow::Left };
-                            while crate::edit::space_ahead(flow, j, side, right)
-                                && let Some((CaretLanding::At(k, s), _)) = crate::edit::visual_in(flow, j, side, step, false)
+                            while crate::edit::space_ahead(flow_ref, j, side, right)
+                                && let Some((CaretLanding::At(k, s), _)) = crate::edit::visual_in(flow_ref, j, side, step, false)
                             {
                                 (j, side) = (k, s);
                             }

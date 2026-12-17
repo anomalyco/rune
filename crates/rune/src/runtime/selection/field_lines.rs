@@ -230,7 +230,7 @@ impl RuntimeCore {
             let (line, total) = crate::el::TextGeometryLine::visual_line(g, spec.display_str(Some(inp)), caret, affinity)?;
             crate::el::InputVisualSource::Computed(line, total)
         } else {
-            crate::el::InputVisualSource::Layout(n.text_layout().cloned()?)
+            crate::el::InputVisualSource::Layout(std::rc::Rc::new(n.text_layout().cloned()?))
         };
         let caret_rect = self.input_caret_rect_with(&self.tree.nodes, i, inp, spec, caret, affinity, true);
         Some(crate::el::InputVisualSnapshot {

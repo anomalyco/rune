@@ -83,7 +83,8 @@ fn home_end_target_uses_visual_wrapped_lines_and_rtl_layout() {
     let mid_pos = (mid_line.start + mid_line.end) / 2;
     let mut e = TextEdit::new(wrapped).with_line_home_end(true);
     e.set_caret(mid_pos);
-    let flow = Some(TextFlow::Single(&layout));
+    let raw_flow = TextFlow::Single(&layout);
+    let flow = Some(rune_text_types::EditFlowRef(&raw_flow));
     let start = e.home_end_target(flow, false, Mods::default(), true);
     let end = e.home_end_target(flow, true, Mods::default(), true);
     assert!(start > 0 && start < mid_pos, "visual line start {start} should be inside document before {mid_pos}");
@@ -744,7 +745,7 @@ fn home_end_preserves_soft_wrap_affinity_on_custom_layout() {
 
     let custom = wrapped_abcdef_custom_layout();
     let flow = TextFlow::Custom(&custom);
-    let some_flow = Some(flow);
+    let some_flow = Some(rune_text_types::EditFlowRef(&flow));
     let shift = Mods { shift: true, ..Mods::default() };
     let cmd = Mods { cmd: true, ..Mods::default() };
     let cmd_shift = Mods { cmd: true, shift: true, ..Mods::default() };
@@ -858,7 +859,7 @@ fn home_end_preserves_soft_wrap_affinity_on_engine_layout() {
     assert!(wrap > 1, "first visual line must contain at least 2 bytes: {lines:?}");
 
     let flow = TextFlow::Single(&layout);
-    let some_flow = Some(flow);
+    let some_flow = Some(rune_text_types::EditFlowRef(&flow));
     let shift = Mods { shift: true, ..Mods::default() };
     let cmd = Mods { cmd: true, ..Mods::default() };
     let ctrl = Mods { ctrl: true, ..Mods::default() };
@@ -920,7 +921,8 @@ fn paragraph_navigation_platform_semantics_selection_multi_caret_and_secure() {
     let (p1, p2) = (text.find('\n').unwrap(), text.rfind('\n').unwrap());
     let layout = ts.layout_rich(text, &[], TextStyle::new(14.0, 400.0), 1.0, Some(90.0));
     assert!(layout.lines().count() >= 4, "paragraph 0 must soft-wrap");
-    let flow = Some(TextFlow::Single(&layout));
+    let raw_flow = TextFlow::Single(&layout);
+    let flow = Some(rune_text_types::EditFlowRef(&raw_flow));
     let (opt, opt_s) = (Mods { alt: true, ..Mods::default() }, Mods { alt: true, shift: true, ..Mods::default() });
     let (ctrl_cmd, ctrl_only) = (Mods { ctrl: true, cmd: true, ..Mods::default() }, Mods { ctrl: true, ..Mods::default() });
     let ctrl_s = Mods { ctrl: true, cmd: true, shift: true, ..Mods::default() };

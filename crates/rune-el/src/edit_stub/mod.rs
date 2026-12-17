@@ -22,7 +22,7 @@ pub use rune_core::keys::{
 };
 #[doc(hidden)]
 pub use rune_core::keys::{ALT, CTRL, HYPER, PRIMARY, SHIFT, SUPER, fold, held};
-pub use rune_text::{Block, MAX_HEADING_LEVEL, MAX_LIST_LEVEL};
+pub use rune_text_types::{Block, MAX_HEADING_LEVEL, MAX_LIST_LEVEL};
 pub use secret::{SecretInput, SecretString, SecretVisibility};
 pub use text_edit::TextEdit;
 pub use types::{
@@ -45,7 +45,7 @@ pub fn prev_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
         return a;
     }
     let mut best = 0;
-    for (start, seg) in rune_text::segmenter::split_word_bound_indices(&s[..at]) {
+    for (start, seg) in rune_text_types::segmenter::split_word_bound_indices(&s[..at]) {
         if seg.contains('\n') || !is_ws_only(seg) {
             best = start;
         }
@@ -70,7 +70,7 @@ pub fn next_word_in_on(
     if let Some(&(_, b)) = pills.iter().find(|&&(a, b)| a <= j && j < b) {
         j = b;
     } else if !platform.mac() {
-        let mut iter = rune_text::segmenter::split_word_bound_indices(&s[j..]);
+        let mut iter = rune_text_types::segmenter::split_word_bound_indices(&s[j..]);
         match iter.next() {
             None => return s.len(),
             Some((_, seg)) if seg.contains('\n') || is_ws_only(seg) => return j + seg.len(),
@@ -87,7 +87,7 @@ pub fn next_word_in_on(
         }
     } else {
         let mut found = s.len();
-        for (off, seg) in rune_text::segmenter::split_word_bound_indices(&s[j..]) {
+        for (off, seg) in rune_text_types::segmenter::split_word_bound_indices(&s[j..]) {
             if !is_ws_only(seg) {
                 found = j + off + seg.len();
                 break;
@@ -178,7 +178,7 @@ pub fn classify_caret_key_on(
 
 #[doc(hidden)]
 pub fn collapse_edge(
-    layout: Option<rune_text::TextFlow<'_>>,
+    layout: Option<rune_text_types::EditFlowRef<'_>>,
     a: usize,
     b: usize,
     focus: usize,
@@ -189,26 +189,27 @@ pub fn collapse_edge(
     if (ca.y0 - cb.y0).abs() < 1.0 {
         return if (ca.x0 <= cb.x0) != right { a } else { b };
     }
-    let is_ltr = match l {
-        rune_text::TextFlow::Custom(_) => true,
-        _ => l.piece_at(focus).flow == rune_text::Flow::Ltr,
+    let is_ltr = if l.is_custom() {
+        true
+    } else {
+        l.piece_at(focus).is_none_or(|p| p.flow == rune_text_types::Flow::Ltr)
     };
     if right == is_ltr { b } else { a }
 }
 
 #[doc(hidden)]
 pub fn visual_in(
-    text: rune_text::TextFlow<'_>,
+    text: rune_text_types::EditFlowRef<'_>,
     at: usize,
     side: Affinity,
     arrow: CaretArrow,
     hidden: bool,
-) -> Option<(CaretLanding, rune_text::Flow)> {
-    if hidden || matches!(text, rune_text::TextFlow::Custom(_)) {
+) -> Option<(CaretLanding, rune_text_types::Flow)> {
+    if hidden || text.is_custom() {
         return None;
     }
-    let p = text.piece_at(at);
-    let bidi = p.layout.is_rtl() || p.layout.shaped().runs.iter().any(|r| r.bidi_level.is_rtl());
+    let p = text.piece_at(at)?;
+    let bidi = p.layout.is_rtl() || p.layout.has_rtl_runs();
     if !bidi {
         return None;
     }
@@ -220,7 +221,7 @@ pub fn visual_in(
     };
     let (mut from, mut side) = (p.shaped(at), side);
     for _ in 0..4 {
-        match rune_text::visual_step(p.layout, from, side, right, word) {
+        match p.layout.visual_step(from, side, right, word) {
             Some((j, s)) if p.content(j) == at && j != from => (from, side) = (j, s),
             Some((j, s)) => return Some((CaretLanding::At(p.content(j), s), p.flow)),
             None => return Some((CaretLanding::Edge, p.flow)),
@@ -231,16 +232,16 @@ pub fn visual_in(
 
 #[doc(hidden)]
 pub fn space_ahead(
-    text: rune_text::TextFlow<'_>,
+    text: rune_text_types::EditFlowRef<'_>,
     at: usize,
     side: Affinity,
     right: bool,
 ) -> bool {
-    if matches!(text, rune_text::TextFlow::Custom(_)) {
+    if text.is_custom() {
         return false;
     }
-    let p = text.piece_at(at);
-    rune_text::space_ahead(p.layout, p.shaped(at), side, right)
+    let Some(p) = text.piece_at(at) else { return false };
+    p.layout.space_ahead(p.shaped(at), side, right)
 }
 
 #[doc(hidden)]
@@ -250,12 +251,12 @@ pub fn step_dir_chord(
     pressed: bool,
     ctrl: bool,
     shift: bool,
-) -> (DirChord, Option<rune_text::Flow>) {
+) -> (DirChord, Option<rune_text_types::Flow>) {
     if !cfg!(target_os = "windows") {
         return (DirChord::Idle, None);
     }
     use Modifier::*;
-    use rune_text::Flow;
+    use rune_text_types::Flow;
     match (state, modifier, pressed) {
         (DirChord::Idle, ControlLeft | ControlRight, true) if !shift => (DirChord::Ctrl, None),
         (DirChord::Ctrl, ShiftLeft, true) if ctrl => (DirChord::Armed(KeySide::Left), None),
@@ -277,7 +278,7 @@ pub fn step_dir_chord(
 
 #[doc(hidden)]
 pub fn prev_char(s: &str, i: usize) -> usize {
-    rune_text::segmenter::prev_grapheme_boundary(s, i)
+    rune_text_types::segmenter::prev_grapheme_boundary(s, i)
 }
 
 #[doc(hidden)]
@@ -293,7 +294,7 @@ pub fn prev_backspace(s: &str, i: usize) -> usize {
     let cluster = &s[start..i];
     let emoji = cluster.chars().any(|c| {
         matches!(c as u32, 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F)
-    }) || (cluster.contains('\u{200D}') && cluster.chars().any(rune_text::is_pictographic));
+    }) || (cluster.contains('\u{200D}') && cluster.chars().any(rune_text_types::is_pictographic));
     if cluster == "\r\n" || emoji {
         return start;
     }
@@ -302,5 +303,5 @@ pub fn prev_backspace(s: &str, i: usize) -> usize {
 
 #[doc(hidden)]
 pub fn next_char(s: &str, i: usize) -> usize {
-    rune_text::segmenter::next_grapheme_boundary(s, i)
+    rune_text_types::segmenter::next_grapheme_boundary(s, i)
 }

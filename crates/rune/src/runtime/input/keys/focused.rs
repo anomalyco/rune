@@ -734,7 +734,13 @@ pub(super) fn apply_commands_with_cause(
     for &cmd in cmds {
         let rev_before = edit.content_revision();
         let fp_before = secure.then(|| edit.text_fingerprint());
-        let out = edit.apply_command(cmd, layout, read_only, kill_buffer.as_deref_mut(), page_lines);
+        let out = edit.apply_command(
+            cmd,
+            layout.as_ref().map(|f| crate::text::EditFlowRef(f)),
+            read_only,
+            kill_buffer.as_deref_mut(),
+            page_lines,
+        );
         combined.submit |= out.submit;
         combined.blur |= out.blur;
         if out.copy.is_some() {

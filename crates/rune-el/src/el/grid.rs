@@ -17,7 +17,7 @@ use rune_layout::prelude::*;
 use super::{El, TextSpec, base};
 use crate::color::Color;
 use crate::shape::Shape;
-use crate::text::BrokenParagraph;
+use std::any::Any;
 
 use crate::text::{Span};
 use crate::tok::TextStyle;
@@ -32,7 +32,7 @@ pub struct GridRow {
     /// [`GridRow::reading_line`].
     #[doc(hidden)] pub reading_line: Option<Box<str>>,
     /// The row's shaped line and cells at the scale, width, and text epoch they were shaped for.
-    #[doc(hidden)] pub laid: RefCell<Option<LaidRow>>,
+    #[doc(hidden)] pub laid: RefCell<Option<Box<dyn ErasedLaidRow>>>,
     /// What the row drew last, to draw again while nothing it depends on changed.
     #[doc(hidden)] pub drawn: RefCell<Option<DrawnRow>>,
     /// [`GridRow::wraps`].
@@ -98,13 +98,13 @@ impl GridCell {
     #[doc(hidden)] pub hits: std::cell::Cell<u32>,
 }
 
-#[doc(hidden)] pub struct LaidRow {
-    pub scale: u32,
-    #[doc(hidden)] pub width: u32,
-    pub epoch: u64,
-    #[doc(hidden)] pub flow: crate::el::Flow,
-    pub line: Rc<BrokenParagraph>,
-    #[doc(hidden)] pub cells: Vec<Rc<BrokenParagraph>>,
+/// Type-erased cached row layout stored on [`GridRow::laid`] so `rune-el` stays independent of
+/// `rune-text::BrokenParagraph`.
+#[doc(hidden)]
+pub trait ErasedLaidRow: Any {
+    /// Heap bytes retained by the boxed row layout and its cached cell-layout vector.
+    fn retained_vec_bytes(&self) -> usize;
+    fn as_any(&self) -> &dyn Any;
 }
 
 impl GridRow {
@@ -259,7 +259,7 @@ impl GridRow {
         if let Ok(laid) = self.laid.try_borrow()
             && let Some(l) = laid.as_ref()
         {
-            bytes = bytes.saturating_add(l.cells.capacity().saturating_mul(std::mem::size_of::<Rc<BrokenParagraph>>()));
+            bytes = bytes.saturating_add(l.retained_vec_bytes());
         }
         bytes
     }

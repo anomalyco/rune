@@ -6,10 +6,10 @@
 
 use std::hash::Hasher;
 
-use rune_text::BrokenParagraph;
-use rune_text::{TextFlow};
+use rune_text_types::{EditFlowRef, EditParagraph};
 
 use super::*;
+use crate::caret_motion::SingleFlow;
 
 mod edit;
 mod normalize;
@@ -467,18 +467,20 @@ impl TextEdit {
     /// Add a caret one line above the topmost active caret, preserving visual column when
     /// `layout` is provided (or character column per `\n` line when `layout` is `None`).
     /// Returns `true` if a new caret was added.
-    pub fn add_caret_above(&mut self, layout: Option<&BrokenParagraph>) -> bool {
-        self.add_caret_vertical(layout.map(TextFlow::Single), false)
+    pub fn add_caret_above(&mut self, layout: Option<&dyn EditParagraph>) -> bool {
+        let single = layout.map(SingleFlow);
+        self.add_caret_vertical(single.as_ref().map(|f| EditFlowRef(f)), false)
     }
 
     /// Add a caret one line below the bottommost active caret, preserving visual column when
     /// `layout` is provided (or character column per `\n` line when `layout` is `None`).
     /// Returns `true` if a new caret was added.
-    pub fn add_caret_below(&mut self, layout: Option<&BrokenParagraph>) -> bool {
-        self.add_caret_vertical(layout.map(TextFlow::Single), true)
+    pub fn add_caret_below(&mut self, layout: Option<&dyn EditParagraph>) -> bool {
+        let single = layout.map(SingleFlow);
+        self.add_caret_vertical(single.as_ref().map(|f| EditFlowRef(f)), true)
     }
 
-    fn add_caret_vertical(&mut self, layout: Option<TextFlow<'_>>, down: bool) -> bool {
+    fn add_caret_vertical(&mut self, layout: Option<EditFlowRef<'_>>, down: bool) -> bool {
         if self.secure || self.is_single_line() {
             return false;
         }
@@ -570,7 +572,7 @@ impl TextEdit {
         self.sync_invariants();
         let (pa, pb) = self.range();
         if pa == pb {
-            let word = rune_text::segmenter::split_word_bound_indices(&self.text)
+            let word = rune_text_types::segmenter::split_word_bound_indices(&self.text)
                 .map(|(i, w)| (i, i + w.len(), w))
                 .find(|&(s, e, w)| !w.trim().is_empty() && s <= pa && pa <= e);
             let Some((ws, we, _)) = word else {

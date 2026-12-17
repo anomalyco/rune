@@ -872,12 +872,12 @@ fn pill_edge_cases_words_lines_bidi_and_direct_text_mutation() {
     assert!(layout.len() >= 3, "wrapped into {} lines", layout.len());
     // Caret at end of line 0 ("hello world "), press Down onto the pill line: snaps to a pill edge on line 1, never jumps to EOF.
     w.set_caret(11);
-    w.key(&k(Key::Down), Some(&layout));
+    w.key(&k(Key::Down), Some(&layout as &dyn rune_text_types::EditParagraph));
     assert!(w.focus < w.text.len(), "Down onto a pill line stays on that line: {}", w.focus);
     assert!(w.pill_around(w.focus).is_none(), "caret never lands inside a pill: {}", w.focus);
     // Shift+Down across a pill line covers the pill whole.
     w.set_caret(0);
-    w.key(&KeyEvent { key: Key::Down, mods: Mods { shift: true, ..Mods::default() } }, Some(&layout));
+    w.key(&KeyEvent { key: Key::Down, mods: Mods { shift: true, ..Mods::default() } }, Some(&layout as &dyn rune_text_types::EditParagraph));
     assert!(w.pill_around(w.focus).is_none());
 
     // IME preedit right after a pill does not bleed its underline box into the pill's chip.

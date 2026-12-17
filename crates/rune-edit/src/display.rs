@@ -2,7 +2,7 @@
 //! links, pills and blocks mapped onto it.
 
 use super::*;
-use rune_text::Span;
+use rune_text_types::Span;
 
 struct LineCursor<'a> {
     bytes: &'a [u8],

@@ -278,7 +278,7 @@ impl TextSpec {
             if !self.redacted && !edit.text.is_empty() {
                 let text_hash = edit.certify_text_hash();
                 let last = edit_last_tuple(edit);
-                crate::text::ParagraphLayout::note_edit_hint(
+                crate::text::edit::hints::note_edit_hint(
                     edit.text.as_ptr().addr(),
                     edit.text.len(),
                     edit.model_id(),
@@ -293,7 +293,7 @@ impl TextSpec {
             let rev = edit.content_revision();
             self.replace_content(TextStr::from(pre.text));
             if !self.content.is_empty() {
-                crate::text::ParagraphLayout::note_preedit_hint(
+                crate::text::edit::hints::note_preedit_hint(
                     self.content.as_ptr().addr(),
                     self.content.len(),
                     model_id,
@@ -416,7 +416,7 @@ impl TextSpec {
             && inp.edit.preedit().is_some()
             && inp.edit.certified_text_hash().is_some()
         {
-            crate::text::ParagraphLayout::hint_content_hash(content)
+            crate::text::edit::hints::hint_content_hash(content)
         } else {
             None
         };
@@ -431,7 +431,7 @@ impl TextSpec {
             self.fresh_shape_key_for(content, scale)
         };
         if let Some(content_hash) = certified_hash {
-            crate::text::ParagraphLayout::certify_edit_hint_shape(
+            crate::text::edit::hints::certify_edit_hint_shape(
                 content.as_ptr().addr(),
                 content.len(),
                 content_hash,

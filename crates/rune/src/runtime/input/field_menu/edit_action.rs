@@ -156,10 +156,12 @@ impl RuntimeCore {
                         app,
                         crate::InputCause::Other,
                         |e| {
+                            let view = layout.as_ref().map(TextLayout::view);
+                            let flow = view.as_ref().map(|f| crate::text::EditFlowRef(f));
                             if ro {
-                                e.key_in_read_only_on(&ev, layout.as_ref().map(TextLayout::view), key_platform)
+                                e.key_in_read_only_on(&ev, flow, key_platform)
                             } else {
-                                e.key_in_on(&ev, layout.as_ref().map(TextLayout::view), key_platform)
+                                e.key_in_on(&ev, flow, key_platform)
                             }
                         },
                         &mut tx,

@@ -1398,6 +1398,7 @@ dependencies = [
  "js-sys",
  "rune-core",
  "rune-text",
+ "rune-text-types",
  "serde_json",
 ]
 
@@ -1415,7 +1416,7 @@ dependencies = [
  "rune-paint",
  "rune-present",
  "rune-spell",
- "rune-text",
+ "rune-text-types",
  "rune-transfer",
  "serde",
  "serde_json",

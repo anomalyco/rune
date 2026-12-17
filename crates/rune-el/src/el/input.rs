@@ -97,7 +97,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     let mut spec = if edit.is_secure() {
         let model_id = edit.model_id();
         InputSpec::evict_model_from_pool(model_id);
-        crate::text::ParagraphLayout::evict_model_edit_hints(model_id);
+        crate::text::edit::hints::evict_model_edit_hints(model_id);
         Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
     } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
         edit.refresh_view_snapshot_into(&mut pooled.edit);
@@ -495,7 +495,7 @@ impl El {
             .and_then(|c| c.input.as_deref_mut())
         {
             InputSpec::evict_model_from_pool(input.edit.model_id());
-            crate::text::ParagraphLayout::evict_model_edit_hints(input.edit.model_id());
+            crate::text::edit::hints::evict_model_edit_hints(input.edit.model_id());
             input.edit.set_secure(true);
             input.edit.set_substitutions(crate::edit::TextSubstitutions::NONE);
             input.substitutions_override = Some(crate::edit::TextSubstitutions::NONE);
@@ -633,7 +633,7 @@ impl El {
         let spec = if edit.is_secure() {
             let model_id = edit.model_id();
             InputSpec::evict_model_from_pool(model_id);
-            crate::text::ParagraphLayout::evict_model_edit_hints(model_id);
+            crate::text::edit::hints::evict_model_edit_hints(model_id);
             Box::new(InputSpec::new(edit, model_flags))
         } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
             pooled.edit = edit;
@@ -660,7 +660,7 @@ impl InputSpec {
         let mut spec = if edit.is_secure() {
             let model_id = edit.model_id();
             Self::evict_model_from_pool(model_id);
-            crate::text::ParagraphLayout::evict_model_edit_hints(model_id);
+            crate::text::edit::hints::evict_model_edit_hints(model_id);
             Box::new(Self::new(edit.view_snapshot(), model_flags))
         } else if let Some(mut pooled) = Self::take_pooled(edit.model_id()) {
             edit.refresh_view_snapshot_into(&mut pooled.edit);

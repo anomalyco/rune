@@ -176,7 +176,8 @@ fn visual_line_vs_paragraph_movement_and_deletion() {
     let mid = (lines[1].start + lines[1].end) / 2;
     let mut e = TextEdit::new(wrapped);
     e.set_caret(mid);
-    let flow = Some(TextFlow::Single(&layout));
+    let raw_flow = TextFlow::Single(&layout);
+    let flow = Some(rune_text_types::EditFlowRef(&raw_flow));
 
     // Visual line edges stay on wrapped line 1 (strictly inside paragraph 0).
     e.apply_command(EditCmd::MoveToBeginningOfLine { extend: false }, flow, false, None, 10);

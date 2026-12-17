@@ -47,6 +47,34 @@ pub struct WebHooks {
     pub touch_controls: fn() -> bool,
 }
 
+#[derive(Clone, Copy)]
+pub struct TextHooks {
+    pub primary_extents: fn(rune_core::tok::TextStyle) -> Option<(f32, f32)>,
+    pub add_font_checked: fn(std::sync::Arc<[u8]>) -> (Vec<String>, bool),
+    pub add_static_font_checked: fn(&'static [u8]) -> (Vec<String>, bool),
+}
+
+static TEXT: OnceLock<TextHooks> = OnceLock::new();
+
+pub fn register_text(hooks: TextHooks) {
+    TEXT.set(hooks).ok();
+}
+
+#[inline]
+pub fn primary_extents(style: rune_core::tok::TextStyle) -> Option<(f32, f32)> {
+    TEXT.get().and_then(|h| (h.primary_extents)(style))
+}
+
+#[inline]
+pub fn add_font_checked(bytes: std::sync::Arc<[u8]>) -> (Vec<String>, bool) {
+    TEXT.get().map_or_else(|| (Vec::new(), false), |h| (h.add_font_checked)(bytes))
+}
+
+#[inline]
+pub fn add_static_font_checked(bytes: &'static [u8]) -> (Vec<String>, bool) {
+    TEXT.get().map_or_else(|| (Vec::new(), false), |h| (h.add_static_font_checked)(bytes))
+}
+
 static PERF_WARN: OnceLock<PerfWarnHooks> = OnceLock::new();
 static APP_DRAG: OnceLock<AppDragHooks> = OnceLock::new();
 static PLATFORM: OnceLock<PlatformHooks> = OnceLock::new();

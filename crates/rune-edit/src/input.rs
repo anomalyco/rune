@@ -1,9 +1,9 @@
 //! Keys, IME and paste on a [`TextEdit`].
 
-use rune_text::BrokenParagraph;
-use rune_text::{Flow, TextFlow};
+use rune_text_types::{EditFlowRef, EditParagraph, Flow};
 
 use super::*;
+use crate::caret_motion::SingleFlow;
 use crate::display_map::{TransformShift, push_transform_shift};
 
 mod motion;
@@ -139,7 +139,7 @@ impl TextEdit {
 
     /// Moves the caret to `i` (on `side` of it, from a visual step), or collapses a selection to
     /// the end the arrow points at (`right`).
-    pub(super) fn move_h(&mut self, (i, side): (usize, Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
+    pub(super) fn move_h(&mut self, (i, side): (usize, Affinity), extend: bool, right: bool, layout: Option<EditFlowRef<'_>>) {
         let (a, b) = self.range();
         if !extend && a != b {
             let to = self.collapse_to(layout, right);
@@ -156,7 +156,7 @@ impl TextEdit {
     /// The end of the selection Left (`!right`) or Right collapses it to, as Notepad and Word do:
     /// the end drawn further that way when both sit on one line, so Left in an Arabic line goes
     /// to its logical end. Across lines, the end the arrow steps toward in the focus's paragraph.
-    fn collapse_to(&self, layout: Option<TextFlow<'_>>, right: bool) -> usize {
+    fn collapse_to(&self, layout: Option<EditFlowRef<'_>>, right: bool) -> usize {
         let (a, b) = self.range();
         if self.is_masked() {
             return if right { b } else { a };
@@ -166,40 +166,41 @@ impl TextEdit {
     }
 
     /// Applies one key. `layout` is the field's layout for the current text (device px).
-    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&BrokenParagraph>) -> EditOutcome {
-        self.key_in(ev, layout.map(TextFlow::Single))
+    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&dyn EditParagraph>) -> EditOutcome {
+        let single = layout.map(SingleFlow);
+        self.key_in(ev, single.as_ref().map(|f| EditFlowRef(f)))
     }
 
     /// [`Self::key`] with the field's layout as it draws it, one paragraph's or a by-paragraph field's.
     #[doc(hidden)]
-    pub fn key_in(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>) -> EditOutcome {
+    pub fn key_in(&mut self, ev: &KeyEvent, layout: Option<EditFlowRef<'_>>) -> EditOutcome {
         self.key_in_on(ev, layout, KeyPlatform::current())
     }
 
     /// [`Self::key_in`] evaluated under `platform`'s keyboard conventions.
     #[doc(hidden)]
-    pub fn key_in_on(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, platform: KeyPlatform) -> EditOutcome {
+    pub fn key_in_on(&mut self, ev: &KeyEvent, layout: Option<EditFlowRef<'_>>, platform: KeyPlatform) -> EditOutcome {
         self.key_inner_on(ev, layout, false, platform)
     }
 
     /// [`Self::key_in`] for a read-only field: keeps caret navigation, `Shift` selection,
     /// `Cmd/Ctrl+A`, `Cmd/Ctrl+C`, and `Escape` blur while refusing every mutating key.
     #[doc(hidden)]
-    pub fn key_in_read_only(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>) -> EditOutcome {
+    pub fn key_in_read_only(&mut self, ev: &KeyEvent, layout: Option<EditFlowRef<'_>>) -> EditOutcome {
         self.key_in_read_only_on(ev, layout, KeyPlatform::current())
     }
 
     /// [`Self::key_in_read_only`] evaluated under `platform`'s keyboard conventions.
     #[doc(hidden)]
-    pub fn key_in_read_only_on(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, platform: KeyPlatform) -> EditOutcome {
+    pub fn key_in_read_only_on(&mut self, ev: &KeyEvent, layout: Option<EditFlowRef<'_>>, platform: KeyPlatform) -> EditOutcome {
         self.key_inner_on(ev, layout, true, platform)
     }
 
-    pub(super) fn key_inner(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, read_only: bool) -> EditOutcome {
+    pub(super) fn key_inner(&mut self, ev: &KeyEvent, layout: Option<EditFlowRef<'_>>, read_only: bool) -> EditOutcome {
         self.key_inner_on(ev, layout, read_only, KeyPlatform::current())
     }
 
-    pub(super) fn key_inner_on(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, read_only: bool, platform: KeyPlatform) -> EditOutcome {
+    pub(super) fn key_inner_on(&mut self, ev: &KeyEvent, layout: Option<EditFlowRef<'_>>, read_only: bool, platform: KeyPlatform) -> EditOutcome {
         let mut out = EditOutcome::default();
         if matches!(ev.key, Key::Modifier { .. } | Key::Media(_)) { return out; }
         // Any key but Up and Down lets the column go.

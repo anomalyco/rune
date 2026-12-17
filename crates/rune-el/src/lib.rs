@@ -120,7 +120,25 @@ pub use rune_spell as spell;
 #[cfg(not(feature = "spellcheck"))]
 #[doc(hidden)]
 pub use spell_stub as spell;
-pub use rune_text as text;
+#[doc(hidden)]
+pub mod text {
+    pub use rune_text_types::*;
+    pub type BareIcon = rune_text_types::BareIcon<rune_image::pixels::Pixels>;
+    pub type PillChip = rune_text_types::PillChip<rune_image::pixels::Pixels>;
+    pub type TextInput<'a> = rune_text_types::TextInput<'a, rune_image::pixels::Pixels>;
+
+    #[inline]
+    pub fn shape_key(
+        text: &str,
+        spans: &[Span],
+        style: rune_core::tok::TextStyle,
+        scale: f32,
+        wrap_anywhere: bool,
+        pills: &[PillChip],
+    ) -> u64 {
+        rune_text_types::hash::shape_key(text, spans, style, scale, wrap_anywhere, pills)
+    }
+}
 
 pub use rune_core::{
     Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, Color, ColorMatrix, DateFieldFormat,

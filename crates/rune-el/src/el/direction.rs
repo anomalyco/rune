@@ -18,9 +18,9 @@
 //! right-to-left direction: layout reads one small enum per element.
 use super::*;
 
-pub use rune_text::Direction;
-#[doc(hidden)] pub use rune_text::Flow;
-use rune_text::first_strong_char;
+pub use rune_text_types::Direction;
+#[doc(hidden)] pub use rune_text_types::Flow;
+use rune_text_types::first_strong_char;
 
 impl El {
     /// Lays this element and its subtree out in `dir` (see [`Direction`]): `Rtl` mirrors rows,

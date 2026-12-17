@@ -5,7 +5,7 @@ use std::ops::Range;
 use rune_core::color::{Color, oklch, oklcha};
 use rune_core::keys::KeySide;
 use rune_core::Affinity;
-use rune_text::Block;
+use rune_text_types::Block;
 
 pub const IMAGE_FALLBACK_LABEL: &str = "\u{fffc}";
 #[doc(hidden)]
@@ -414,7 +414,7 @@ impl Default for RichStyle {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CodeBlockStyle {
-    layout: rune_text::CodeBlockLayout,
+    layout: rune_text_types::CodeBlockLayout,
     line_number_color: Option<Color>,
     gutter_divider: Option<Color>,
 }
@@ -425,7 +425,7 @@ const fn nonneg_pt(v: f32) -> f32 {
 
 impl CodeBlockStyle {
     pub const DEFAULT: Self = Self {
-        layout: rune_text::CodeBlockLayout::DEFAULT,
+        layout: rune_text_types::CodeBlockLayout::DEFAULT,
         line_number_color: None,
         gutter_divider: None,
     };
@@ -455,7 +455,7 @@ impl CodeBlockStyle {
     pub const fn line_number_color_value(self) -> Option<Color> { self.line_number_color }
     pub const fn gutter_divider_value(self) -> Option<Color> { self.gutter_divider }
     #[doc(hidden)]
-    pub const fn layout(self) -> rune_text::CodeBlockLayout { self.layout }
+    pub const fn layout(self) -> rune_text_types::CodeBlockLayout { self.layout }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

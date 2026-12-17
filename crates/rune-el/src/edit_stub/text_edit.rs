@@ -10,7 +10,7 @@ use rune_core::Affinity;
 use rune_core::color::Color;
 use rune_core::keys::{KeyEvent, KeyPlatform};
 use rune_core::tok::TextStyle;
-use rune_text::{Block, BrokenParagraph, Flow, Link, Span, TextFlow};
+use rune_text_types::{Block, EditFlowRef, EditParagraph, Flow, Link, Span};
 
 use super::types::{
     Caret, CaretStamp, Clause, DisplayMap, DraggedSlice, EditCmd, EditOutcome, History, HtmlImage,
@@ -223,7 +223,7 @@ impl TextEdit {
     pub fn apply_commands(
         &mut self,
         _cmds: &[EditCmd],
-        _layout: Option<TextFlow<'_>>,
+        _layout: Option<EditFlowRef<'_>>,
         _read_only: bool,
         _kill_buffer: Option<&mut String>,
         _page_lines: usize,
@@ -232,7 +232,7 @@ impl TextEdit {
     pub fn apply_command(
         &mut self,
         _cmd: EditCmd,
-        _layout: Option<TextFlow<'_>>,
+        _layout: Option<EditFlowRef<'_>>,
         _read_only: bool,
         _kill_buffer: Option<&mut String>,
         _page_lines: usize,
@@ -370,11 +370,11 @@ impl TextEdit {
     pub fn return_inserts_newline(&self) -> bool { false }
     pub fn set_return_inserts_newline(&mut self, _on: bool) {}
     pub fn with_return_inserts_newline(self, _on: bool) -> Self { self }
-    pub fn key(&mut self, _ev: &KeyEvent, _layout: Option<&BrokenParagraph>) -> EditOutcome { EditOutcome::default() }
-    pub fn key_in(&mut self, _ev: &KeyEvent, _layout: Option<TextFlow<'_>>) -> EditOutcome { EditOutcome::default() }
-    pub fn key_in_on(&mut self, _ev: &KeyEvent, _layout: Option<TextFlow<'_>>, _platform: KeyPlatform) -> EditOutcome { EditOutcome::default() }
-    pub fn key_in_read_only(&mut self, _ev: &KeyEvent, _layout: Option<TextFlow<'_>>) -> EditOutcome { EditOutcome::default() }
-    pub fn key_in_read_only_on(&mut self, _ev: &KeyEvent, _layout: Option<TextFlow<'_>>, _platform: KeyPlatform) -> EditOutcome { EditOutcome::default() }
+    pub fn key(&mut self, _ev: &KeyEvent, _layout: Option<&dyn EditParagraph>) -> EditOutcome { EditOutcome::default() }
+    pub fn key_in(&mut self, _ev: &KeyEvent, _layout: Option<EditFlowRef<'_>>) -> EditOutcome { EditOutcome::default() }
+    pub fn key_in_on(&mut self, _ev: &KeyEvent, _layout: Option<EditFlowRef<'_>>, _platform: KeyPlatform) -> EditOutcome { EditOutcome::default() }
+    pub fn key_in_read_only(&mut self, _ev: &KeyEvent, _layout: Option<EditFlowRef<'_>>) -> EditOutcome { EditOutcome::default() }
+    pub fn key_in_read_only_on(&mut self, _ev: &KeyEvent, _layout: Option<EditFlowRef<'_>>, _platform: KeyPlatform) -> EditOutcome { EditOutcome::default() }
     pub fn ime(&mut self, _ev: &Ime) -> EditOutcome { EditOutcome::default() }
     pub fn paste(&mut self, _s: &str) -> EditOutcome { EditOutcome::default() }
     pub fn paste_html(&mut self, _html_str: &str, _plain: &str) -> EditOutcome { EditOutcome::default() }
@@ -428,8 +428,8 @@ impl TextEdit {
         self.affinity = affinity;
     }
     pub fn clear_extra_carets(&mut self) -> bool { false }
-    pub fn add_caret_above(&mut self, _layout: Option<&BrokenParagraph>) -> bool { false }
-    pub fn add_caret_below(&mut self, _layout: Option<&BrokenParagraph>) -> bool { false }
+    pub fn add_caret_above(&mut self, _layout: Option<&dyn EditParagraph>) -> bool { false }
+    pub fn add_caret_below(&mut self, _layout: Option<&dyn EditParagraph>) -> bool { false }
     pub fn add_next_occurrence(&mut self) -> bool { false }
 
     pub fn pills(&self) -> impl Iterator<Item = (Range<usize>, &str)> + '_ { std::iter::empty() }

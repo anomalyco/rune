@@ -370,7 +370,7 @@ impl RuntimeCore {
             })
         {
             let layout = self.focused_layout();
-            return self.with_focused(app, crate::InputCause::Typed, |e| e.key_in_on(ev, layout.as_ref().map(TextLayout::view), key_platform), one);
+            return self.with_focused(app, crate::InputCause::Typed, |e| { let v = layout.as_ref().map(TextLayout::view); e.key_in_on(ev, v.as_ref().map(|f| crate::text::EditFlowRef(f)), key_platform) }, one);
         }
         false
     }
@@ -433,7 +433,8 @@ impl RuntimeCore {
                 cause,
                 |e| {
                     let view = layout.as_ref().map(TextLayout::view);
-                    if read_only { e.key_in_read_only_on(ev, view, key_platform) } else { e.key_in_on(ev, view, key_platform) }
+                    let flow = view.as_ref().map(|f| crate::text::EditFlowRef(f));
+                    if read_only { e.key_in_read_only_on(ev, flow, key_platform) } else { e.key_in_on(ev, flow, key_platform) }
                 },
                 one,
             ) {

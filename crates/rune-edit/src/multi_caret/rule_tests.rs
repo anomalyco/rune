@@ -299,23 +299,23 @@ fn add_caret_above_and_below_skip_consecutive_rules_preserving_column_and_rule_b
     let mut laid = doc_with_rules("aaaaa\n\n\naaaaa", blocks.clone());
     let layout = ts.layout_rich(&laid.text, &[], style, 1.0, None);
     laid.set_caret(3);
-    assert!(laid.add_caret_below(Some(&layout)));
+    assert!(laid.add_caret_below(Some(&layout as &dyn rune_text_types::EditParagraph)));
     assert_eq!(laid.carets(), vec![Caret::caret(3), Caret::caret(11)]);
-    assert!(!laid.add_caret_below(Some(&layout)));
+    assert!(!laid.add_caret_below(Some(&layout as &dyn rune_text_types::EditParagraph)));
 
     laid.set_caret(11);
-    assert!(laid.add_caret_above(Some(&layout)));
+    assert!(laid.add_caret_above(Some(&layout as &dyn rune_text_types::EditParagraph)));
     assert_eq!(laid.carets(), vec![Caret::caret(11), Caret::caret(3)]);
 
     let mut laid_trailing = doc_with_rules("aaaaa\n\n", trailing_blocks);
     let trailing_layout = ts.layout_rich(&laid_trailing.text, &[], style, 1.0, None);
     laid_trailing.set_caret(3);
-    assert!(!laid_trailing.add_caret_below(Some(&trailing_layout)));
+    assert!(!laid_trailing.add_caret_below(Some(&trailing_layout as &dyn rune_text_types::EditParagraph)));
     assert_eq!(laid_trailing.carets(), vec![Caret::caret(3)]);
 
     let mut laid_leading = doc_with_rules("\n\naaaaa", leading_blocks);
     let leading_layout = ts.layout_rich(&laid_leading.text, &[], style, 1.0, None);
     laid_leading.set_caret(5);
-    assert!(!laid_leading.add_caret_above(Some(&leading_layout)));
+    assert!(!laid_leading.add_caret_above(Some(&leading_layout as &dyn rune_text_types::EditParagraph)));
     assert_eq!(laid_leading.carets(), vec![Caret::caret(5)]);
 }

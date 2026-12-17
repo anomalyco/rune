@@ -2,6 +2,14 @@ use std::rc::Rc;
 
 use crate::{Color, Cx, El, Env, GridRow, Runtime, Span, TextStyle, col, grid};
 
+fn laid_row(row: &GridRow) -> std::cell::Ref<'_, crate::runtime::paint::grid::LaidRow> {
+    std::cell::Ref::map(row.laid.borrow(), |opt| {
+        opt.as_deref()
+            .and_then(|l| l.as_any().downcast_ref::<crate::runtime::paint::grid::LaidRow>())
+            .expect("cached LaidRow kept")
+    })
+}
+
 struct Screen {
     rows: Vec<Rc<GridRow>>,
 }
@@ -87,8 +95,7 @@ fn laid_row_reuses_cached_layout_when_text_epoch_is_unchanged() {
 
     let epoch0 = rt.text.text_epoch();
     let (line0, cell0) = {
-        let laid = retained.laid.borrow();
-        let laid = laid.as_ref().expect("row laid out on first paint");
+        let laid = laid_row(&retained);
         assert_eq!(laid.epoch, epoch0);
         (laid.line.clone(), laid.cells[0].clone())
     };
@@ -100,8 +107,7 @@ fn laid_row_reuses_cached_layout_when_text_epoch_is_unchanged() {
 
     assert_eq!(rt.text.text_epoch(), epoch0);
     assert_eq!(rt.stats.shaped, 0, "laid_row must hit cache when text_epoch is unchanged");
-    let laid = retained.laid.borrow();
-    let laid = laid.as_ref().expect("cached LaidRow kept");
+    let laid = laid_row(&retained);
     assert_eq!(laid.epoch, epoch0);
     assert!(Rc::ptr_eq(&laid.line, &line0), "line layout must be reused at same text_epoch");
     assert!(Rc::ptr_eq(&laid.cells[0], &cell0), "pinned cell layout must be reused at same text_epoch");
@@ -116,8 +122,7 @@ fn laid_row_invalidates_and_drops_stale_layout_on_text_epoch_bump() {
 
     let epoch0 = rt.text.text_epoch();
     let (weak_line, weak_cell) = {
-        let laid = retained.laid.borrow();
-        let laid = laid.as_ref().expect("row laid out on first paint");
+        let laid = laid_row(&retained);
         assert_eq!(laid.epoch, epoch0);
         (Rc::downgrade(&laid.line), Rc::downgrade(&laid.cells[0]))
     };
@@ -141,8 +146,7 @@ fn laid_row_invalidates_and_drops_stale_layout_on_text_epoch_bump() {
     assert!(weak_cell.upgrade().is_none(), "stale cell layout must be dropped on epoch mismatch");
 
     let (line1, cell1) = {
-        let laid = retained.laid.borrow();
-        let laid = laid.as_ref().expect("row re-laid after text_epoch bump");
+        let laid = laid_row(&retained);
         assert_eq!(laid.epoch, epoch_after);
         (laid.line.clone(), laid.cells[0].clone())
     };
@@ -152,8 +156,7 @@ fn laid_row_invalidates_and_drops_stale_layout_on_text_epoch_bump() {
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.stats.shaped, 0, "laid_row must hit cache again once refreshed to new text_epoch");
-    let laid = retained.laid.borrow();
-    let laid = laid.as_ref().expect("refreshed LaidRow kept");
+    let laid = laid_row(&retained);
     assert_eq!(laid.epoch, epoch_after);
     assert!(Rc::ptr_eq(&laid.line, &line1));
     assert!(Rc::ptr_eq(&laid.cells[0], &cell1));
@@ -175,7 +178,7 @@ fn laid_row_repaints_fresh_glyphs_after_font_change_without_rebuilding_row() {
 
     rt.frame(0.0);
     let epoch0 = rt.text.text_epoch();
-    let weak_line = Rc::downgrade(&retained.laid.borrow().as_ref().expect("initial laid row").line);
+    let weak_line = Rc::downgrade(&laid_row(&retained).line);
 
     let next_sans = if orig_sans == "monospace" { "sans-serif" } else { "monospace" };
     assert!(rt.core_mut().text.set_families(next_sans, &orig_mono));
@@ -183,7 +186,7 @@ fn laid_row_repaints_fresh_glyphs_after_font_change_without_rebuilding_row() {
 
     rt.frame(1.0 / 60.0);
     assert!(weak_line.upgrade().is_none(), "font family change must replace cached LaidRow");
-    assert_eq!(retained.laid.borrow().as_ref().expect("re-laid row").epoch, rt.text.text_epoch());
+    assert_eq!(laid_row(&retained).epoch, rt.text.text_epoch());
 
     let fresh_row = Rc::new(GridRow::new("iiiWWW iiiWWW", vec![], style));
     let mut fresh = Runtime::new(Screen { rows: vec![fresh_row] }, view, (240.0, 60.0), Env::new(true, 1.0));
@@ -469,7 +472,7 @@ fn drawn_row_invalidates_on_subpixel_phase_scale_clip_and_text_epoch() {
         rt.frame(9.0 / 60.0);
         assert_eq!(r.drawn.borrow().as_ref().unwrap().hits.get(), 0, "settled DrawnRow must start fresh");
     }
-    assert_eq!(r.laid.borrow().as_ref().unwrap().epoch, rt.text.text_epoch());
+    assert_eq!(laid_row(&r).epoch, rt.text.text_epoch());
 
     // 7. Fractional DPI alternating snapped row height (scale=1.5, ch=15.0 => 22.5 px alternating 22/23).
     let alt = make();
@@ -528,8 +531,7 @@ fn grid_row_owned_layout_does_not_churn_shared_text_cache_or_layout_ids() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.text.cached_layout_count(), before, "GridRow must use Keep::Owned and not populate TextSystem::layouts");
     for r in &rows {
-        let laid = r.laid.borrow();
-        let laid = laid.as_ref().expect("GridRow caches its own LaidRow");
+        let laid = laid_row(r);
         assert!(rt.text.layout_id(&laid.line).is_none(), "GridRow must not churn LayoutIds");
     }
 }

@@ -7,7 +7,7 @@
 //! an installed right-to-left keyboard layout (`GetKeyboardLayoutList`), and non-Windows
 //! platforms have no such gesture, matching Chrome.
 
-use rune_text::Flow;
+use rune_text_types::Flow;
 
 use super::{KeySide, Modifier, TextEdit};
 
