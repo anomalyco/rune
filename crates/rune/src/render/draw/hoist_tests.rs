@@ -1,7 +1,7 @@
 //! Live GPU 0-LSB pixel-parity and pipeline-bind reduction tests for bounded-lookahead disjoint
 //! `Rect`/`Glyph` draw-run hoisting (`draw::runs::hoist`).
 
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(all(not(target_arch = "wasm32"), feature = "icons"))]
 
 use bytemuck::Zeroable as _;
 

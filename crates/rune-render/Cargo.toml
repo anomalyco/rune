@@ -90,7 +90,7 @@ rune-win32 = { workspace = true }
 
 [dev-dependencies]
 rune-shape = { workspace = true }
-rune-text = { workspace = true, features = ["embedded-fonts"] }
+rune-text = { workspace = true, features = ["embedded-fonts", "icons"] }
 
 [lints]
 workspace = true
