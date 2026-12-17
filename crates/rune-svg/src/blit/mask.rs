@@ -329,10 +329,30 @@ pub(crate) fn apply_rendered_mask(
 ) {
     let w = layer.width();
     let h = layer.height();
-    let clip_px = rect_user.map(|[rx, ry, rw, rh]| {
-        let full_tf = concat_tf(layer_tf, owner_ctm);
-        transform_rect_aabb(full_tf, [rx, ry, rx + rw, ry + rh])
-    });
+    let clip_px = match rect_user {
+        Some([rx, ry, rw, rh]) => {
+            if !(rx.is_finite()
+                && ry.is_finite()
+                && rw.is_finite()
+                && rh.is_finite()
+                && (rx + rw).is_finite()
+                && (ry + rh).is_finite()
+                && rw > 0.0
+                && rh > 0.0)
+            {
+                layer.clear();
+                return;
+            }
+            let full_tf = concat_tf(layer_tf, owner_ctm);
+            let aabb = transform_rect_aabb(full_tf, [rx, ry, rx + rw, ry + rh]);
+            if !aabb.iter().all(|v| v.is_finite()) || aabb[2] <= aabb[0] || aabb[3] <= aabb[1] {
+                layer.clear();
+                return;
+            }
+            Some(aabb)
+        }
+        None => None,
+    };
 
     for y in 0..h {
         let yf = y as f32 + 0.5;
@@ -341,7 +361,7 @@ pub(crate) fn apply_rendered_mask(
             let xf = x as f32 + 0.5;
             let idx = (row + x as usize) * 4;
             let in_rect = clip_px.is_none_or(|[x0, y0, x1, y1]| {
-                xf >= x0 && xf <= x1 && yf >= y0 && yf <= y1
+                xf >= x0 && xf < x1 && yf >= y0 && yf < y1
             });
             if !in_rect {
                 layer.data_mut()[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);

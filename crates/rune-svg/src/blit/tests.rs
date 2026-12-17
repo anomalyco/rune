@@ -1,21 +1,39 @@
 //! Regression tests for dirty-rectangle-bounded SVG mask rasterization, compositing, clipping,
 //! and pattern sub-mask budget accounting.
 
+use std::sync::Arc;
+
 use crate::aaa::{Mask, Rule, Scratch};
+use crate::blit::gradient::GradientSampler;
 use crate::blit::layer::apply_rect_clip;
-use crate::blit::mask::{clear_mask_rect, ensure_zeroed_mask, rasterize_path_mask_bounded};
+use crate::blit::mask::{
+    apply_rendered_mask, clear_mask_rect, ensure_zeroed_mask, rasterize_path_mask_bounded,
+};
 use crate::blit::pattern::{PatternSampler, PreparedPattern};
 use crate::blit::pixmap::Pixmap;
 use crate::blit::render_compiled;
-use crate::compile::PatternPlan;
+use crate::compile::defs::{
+    DefsTable, GradientDef, GradientStop, LinearGradient, MaskType, RadialGradient, SpreadMethod,
+    Units,
+};
+use crate::compile::image::{ResolvedImage, resolve_image_href};
 use crate::compile::marker::{MarkerPlacement, MarkerPos, marker_transform, path_marker_placements};
+use crate::compile::resources::{OwnedDoc, ResourceGuard, prepare_mask_level, record_bbox};
+use crate::compile::shapes::{
+    build_circle, build_ellipse, build_line, build_rect, parse_transform, viewport_diag,
+};
+use crate::compile::style::InheritedStyle;
+use crate::compile::walk::PendingLayer;
+use crate::compile::{DrawCmd, PatternPlan};
+use crate::css::Stylesheet;
 use crate::geom::{Fill, Format, Origin, Point, Transform};
 use crate::path_stroke::{PathBuf, PathBuilder};
-use crate::xml::XmlDoc;
+use crate::xml::{Length, XmlDoc};
 use crate::{
-    CompileBudget, RenderOptions, SvgOptions, compile_svg, display_p3_to_srgb, parse_color,
-    preflight_compiled_svg_dimensions, preflight_svg_dimensions, render_compiled_svg_cover_pixmap,
-    render_compiled_svg_pixmap, render_svg_cover, render_svg_rgba,
+    CanvasPaint, CompileBudget, DecodedRaster, RenderOptions, SvgOptions, compile_icon_plan,
+    compile_svg, display_p3_to_srgb, parse_color, preflight_compiled_svg_dimensions,
+    preflight_svg_dimensions, render_compiled_svg_cover_pixmap, render_compiled_svg_pixmap,
+    render_svg_cover, render_svg_rgba,
 };
 
 fn pixel(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
@@ -620,4 +638,255 @@ fn display_p3_and_hue_guard_extreme_and_non_finite_inputs() {
     assert_eq!(parse_color("hsl(1e308turn, 100%, 50%)", [0; 4]), None);
     assert_eq!(parse_color("hsl(-1e308turn, 100%, 50%)", [0; 4]), None);
     assert_eq!(parse_color("hsl(1e308rad, 100%, 50%)", [0; 4]), None);
+}
+
+fn raster_opts(hw: u32, hh: u32, dw: u32, dh: u32, rgba_len: usize) -> SvgOptions {
+    SvgOptions {
+        raster_header_check: Some(Arc::new(move |_: &str, _: &[u8]| Ok((hw, hh)))),
+        raster_decode: Some(Arc::new(move |_: &str, _: &[u8]| {
+            Ok(Some(DecodedRaster { width: dw, height: dh, rgba: vec![255; rgba_len] }))
+        })),
+        ..SvgOptions::default()
+    }
+}
+
+#[test]
+fn use_ancestor_cycles_and_element_coord_extent_guards() {
+    let opts = SvgOptions::default();
+    let mut shallow = SvgOptions::default();
+    shallow.budget.max_xml_depth = 8;
+
+    // 1. Direct `<use>` targeting an active ancestor (or itself / root) stops before duplicating.
+    let self_group = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <g id="a"><rect x="0" y="0" width="8" height="8" fill="#ff0000"/><use href="#a" x="8"/></g>
+        <use id="u" href="#u"/>
+    </svg>"##;
+    assert_eq!(compile_svg(self_group, &shallow).unwrap().cmds.len(), 1);
+    let (_, _, _, rgba) = render_svg_rgba(self_group, 16, &opts).unwrap();
+    assert_eq!(pixel(&rgba, 16, 4, 4), [255, 0, 0, 255]);
+    assert_eq!(pixel(&rgba, 16, 12, 4), [0, 0, 0, 0]);
+
+    let nested_anc = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <g id="outer"><g><rect width="4" height="4" fill="#0000ff"/><use href="#outer" x="8"/></g></g>
+    </svg>"##;
+    let (_, _, _, nested_rgba) = render_svg_rgba(nested_anc, 16, &shallow).unwrap();
+    assert_eq!(pixel(&nested_rgba, 16, 2, 2), [0, 0, 255, 255]);
+    assert_eq!(pixel(&nested_rgba, 16, 10, 2), [0, 0, 0, 0]);
+
+    let root_use = br##"<svg id="root" xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <rect width="8" height="8" fill="#ff0000"/><use href="#root" x="8"/>
+    </svg>"##;
+    let (_, _, _, root_rgba) = render_svg_rgba(root_use, 16, &shallow).unwrap();
+    assert_eq!(pixel(&root_rgba, 16, 12, 4), [0, 0, 0, 0]);
+
+    // Non-cyclic sibling `<use>` still renders after its target is popped from `ancestors`.
+    let sibling_use = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <g id="s"><rect width="4" height="4" fill="#00ff00"/></g><use href="#s" x="8"/>
+    </svg>"##;
+    let (_, _, _, sib_rgba) = render_svg_rgba(sibling_use, 16, &opts).unwrap();
+    assert_eq!(pixel(&sib_rgba, 16, 2, 2), [0, 255, 0, 255]);
+    assert_eq!(pixel(&sib_rgba, 16, 10, 2), [0, 255, 0, 255]);
+
+    // 2. Nested `<svg>`, `<use>`, and `<image>` reject non-finite coordinates and overflowing extents.
+    let bad_nested = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" font-size="1e30">
+        <svg x="1e20em" width="4" height="4"><rect width="4" height="4" fill="#f00"/></svg>
+        <svg x="3e38" width="3e38" height="4"><rect width="4" height="4" fill="#f00"/></svg>
+        <svg y="3e38" width="4" height="3e38"><rect width="4" height="4" fill="#f00"/></svg>
+        <defs>
+            <rect id="r" width="4" height="4" fill="#f00"/>
+            <symbol id="sym" viewBox="0 0 4 4"><rect width="4" height="4" fill="#f00"/></symbol>
+        </defs>
+        <use href="#r" x="1e20em"/><use href="#sym" x="3e38" width="3e38" height="4"/>
+        <use href="#sym" y="3e38" width="4" height="3e38"/><use href="#sym" width="0" height="4"/>
+    </svg>"##;
+    assert!(compile_svg(bad_nested, &opts).unwrap().cmds.is_empty());
+
+    let img_opts = raster_opts(1, 1, 1, 1, 4);
+    let sub_uri = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%224%22%20height%3D%224%22%3E%3Crect%20width%3D%224%22%20height%3D%224%22%20fill%3D%22red%22%2F%3E%3C%2Fsvg%3E";
+    let bad_img = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" font-size="1e30">
+            <image x="1e20em" y="0" width="4" height="4" href="data:image/png;base64,AAAA"/>
+            <image x="3e38" y="0" width="3e38" height="4" href="data:image/png;base64,AAAA"/>
+            <image x="0" y="3e38" width="4" height="3e38" href="data:image/png;base64,AAAA"/>
+            <image x="3e38" y="0" width="3e38" height="4" href="{sub_uri}"/>
+        </svg>"#
+    );
+    assert!(compile_svg(bad_img.as_bytes(), &img_opts).unwrap().cmds.is_empty());
+    let ok_img = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><image width="1" height="1" href="data:image/png;base64,AAAA"/></svg>"#;
+    let compiled_img = compile_svg(ok_img, &img_opts).unwrap();
+    assert_eq!(compiled_img.cmds.len(), 1);
+    assert!(matches!(&compiled_img.cmds[0], DrawCmd::DrawImage { .. }));
+}
+
+#[test]
+fn mask_bounds_pattern_bbox_and_decoded_image_budget_guards() {
+    // 1. `apply_rendered_mask` clears on empty/negative/non-finite rects and uses half-open bounds.
+    let mut mask = Pixmap::new(4, 4).unwrap();
+    mask.data_mut().fill(255);
+    for empty in [
+        [0.0, 0.0, 0.0, 0.0],
+        [0.5, 0.5, 0.0, 0.0],
+        [0.0, 0.0, -2.0, 4.0],
+        [0.0, 0.0, f32::NAN, 4.0],
+        [f32::INFINITY, 0.0, 4.0, 4.0],
+        [3e38, 0.0, 3e38, 4.0],
+    ] {
+        let mut layer = Pixmap::new(4, 4).unwrap();
+        layer.data_mut().fill(255);
+        apply_rendered_mask(&mut layer, &mask, MaskType::Alpha, Some(empty), Transform::IDENTITY, Transform::IDENTITY);
+        assert!(layer.data().iter().all(|&b| b == 0), "expected cleared layer for {empty:?}");
+    }
+    let mut half = Pixmap::new(4, 4).unwrap();
+    half.data_mut().fill(255);
+    apply_rendered_mask(&mut half, &mask, MaskType::Alpha, Some([0.5, 0.5, 1.0, 1.0]), Transform::IDENTITY, Transform::IDENTITY);
+    assert_eq!(pixel(half.data(), 4, 0, 0), [255, 255, 255, 255]);
+    assert_eq!(pixel(half.data(), 4, 1, 0), [0, 0, 0, 0]);
+    assert_eq!(pixel(half.data(), 4, 0, 1), [0, 0, 0, 0]);
+
+    // 2. `prepare_mask_level` represents OBB-without-bbox and invalid regions as `Some([0.0; 4])`.
+    let mut budget = CompileBudget::root();
+    let xml = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs>
+        <mask id="obb"><rect width="8" height="8" fill="white"/></mask>
+        <mask id="bad" maskUnits="userSpaceOnUse" x="1e20em" y="0" width="4" height="4"/>
+    </defs></svg>"#;
+    let doc = XmlDoc::parse(xml, &mut budget).unwrap();
+    let sheet = Stylesheet::from_doc(&doc, &mut budget).unwrap();
+    let defs = DefsTable::build(&doc);
+    let owned = OwnedDoc { doc, sheet, defs };
+    let mut guard = ResourceGuard::new();
+    for (id, fs) in [("obb", 12.0), ("bad", 1e30)] {
+        let prep = prepare_mask_level(0, &owned, id, Transform::IDENTITY, None, [8.0, 8.0], fs, &mut budget, &mut guard).unwrap().unwrap();
+        assert_eq!(prep.rect_user, Some([0.0; 4]), "mask={id}");
+        guard.exit();
+    }
+
+    // 3. `record_bbox` skips non-finite inverse-transformed `bbox_local`; `<pattern>` skips non-finite origin.
+    let mut pending = PendingLayer {
+        push_cmd_idx: 0, doc_idx: 0, owner_ctm: Transform::scale(1e-5, 1e-5), vp: [10.0, 10.0],
+        font_size: 12.0, current_color: [0; 4], sub_depth: 0, clip_id: None, mask_id: None,
+        filter_raw: None, bbox_root: None, bbox_local: None,
+    };
+    record_bbox(std::slice::from_mut(&mut pending), Transform::IDENTITY, [1e35, 0.0, 2e35, 10.0]);
+    assert_eq!((pending.bbox_root, pending.bbox_local), (Some([1e35, 0.0, 2e35, 10.0]), None));
+
+    let bad_pat = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" font-size="1e30">
+        <defs><pattern id="p" patternUnits="userSpaceOnUse" x="1e20em" width="4" height="4"><rect width="4" height="4" fill="#f00"/></pattern></defs>
+        <rect width="8" height="8" fill="url(#p)"/>
+    </svg>"##;
+    assert!(compile_svg(bad_pat, &SvgOptions::default()).unwrap().cmds.is_empty());
+
+    // 4. `resolve_image_href` checks `fits_surface` and charges decoded byte excess over header probe.
+    let uri = "data:image/png;base64,AAAA";
+    let (mut b_side, mut b_px, mut b_tight, mut b_exact) = (CompileBudget::root(), CompileBudget::root(), CompileBudget::root(), CompileBudget::root());
+    b_side.max_side = 2;
+    b_px.max_pixels = 8;
+    b_tight.max_alloc_bytes = 64;
+    b_tight.charge_bytes(4).unwrap();
+    b_exact.max_alloc_bytes = 64;
+    assert!(resolve_image_href(uri, 0, &raster_opts(1, 1, 4, 4, 64), &mut b_side).is_err());
+    assert!(resolve_image_href(uri, 0, &raster_opts(1, 1, 4, 4, 64), &mut b_px).is_err());
+    assert!(resolve_image_href(uri, 0, &raster_opts(1, 1, 0, 0, 0), &mut CompileBudget::root()).is_err());
+    assert!(resolve_image_href(uri, 0, &raster_opts(1, 1, u32::MAX, u32::MAX, 0), &mut CompileBudget::root()).is_err());
+    assert!(resolve_image_href(uri, 0, &raster_opts(1, 1, 4, 4, 64), &mut b_tight).is_err());
+    assert!(matches!(resolve_image_href(uri, 0, &raster_opts(1, 1, 4, 4, 64), &mut b_exact), Ok(Some(ResolvedImage::Raster(_)))));
+    assert_eq!((b_exact.live_alloc_bytes, b_exact.alloc_bytes_used), (64, 64));
+    let mut b_smaller = CompileBudget::root();
+    assert!(matches!(resolve_image_href(uri, 0, &raster_opts(4, 4, 2, 2, 16), &mut b_smaller), Ok(Some(ResolvedImage::Raster(_)))));
+    assert_eq!((b_smaller.live_alloc_bytes, b_smaller.alloc_bytes_used), (64, 64));
+}
+
+#[test]
+fn viewport_diag_gradient_f64_transform_and_shape_guards() {
+    // 1. Normalized viewport diagonal stays finite for large `f32` viewports.
+    let d = viewport_diag([1e30, 1e30]);
+    assert!(d.is_finite() && (d - 1e30).abs() / 1e30 < 1e-5);
+    assert!(viewport_diag([f32::MAX, f32::MAX]).is_finite());
+    assert!(!viewport_diag([f32::INFINITY, 1.0]).is_finite() && !viewport_diag([f32::NAN, 1.0]).is_finite());
+    assert!(build_circle(Some("0"), Some("0"), Some("10%"), [1e30, 1e30], 12.0).is_some());
+    let mut props: rune_core::HashMap<Box<str>, Box<str>> = rune_core::HashMap::default();
+    props.insert("stroke-width".into(), "10%".into());
+    let mut style = InheritedStyle::root([0, 0, 0, 255]);
+    assert!(!style.apply_props(&props, None, [1e30, 1e30]).display_none);
+    assert!(style.stroke_width.is_finite() && (style.stroke_width - 1e29).abs() / 1e29 < 1e-5);
+
+    // 2. Linear and radial gradients evaluate large coordinates and focal clamping in `f64`.
+    let stops: Arc<[GradientStop]> = Arc::from([
+        GradientStop { offset: 0.0, color: [0, 0, 200, 255], is_current_color: false, stop_opacity: 1.0 },
+        GradientStop { offset: 1.0, color: [200, 0, 0, 255], is_current_color: false, stop_opacity: 1.0 },
+    ]);
+    let sample = |def: &GradientDef, vp: [f32; 2], x: u32, y: u32| {
+        GradientSampler::new(def, [0.0, 0.0, 16.0, 16.0], Transform::IDENTITY, 1.0, [0; 4], vp).unwrap().sample(x, y)
+    };
+    let mk_lin = |x1, x2| GradientDef::Linear(LinearGradient {
+        x1, y1: Length::Number(0.0), x2, y2: Length::Number(0.0),
+        units: Units::UserSpaceOnUse, transform: Transform::IDENTITY, spread: SpreadMethod::Pad, stops: Arc::clone(&stops),
+    });
+    let mk_rad = |cx, r, fx| GradientDef::Radial(RadialGradient {
+        cx, cy: Length::Number(0.0), r, fx, fy: fx.map(|_| Length::Number(0.0)), fr: Length::Number(0.0),
+        units: Units::UserSpaceOnUse, transform: Transform::IDENTITY, spread: SpreadMethod::Pad, stops: Arc::clone(&stops),
+    });
+    let lin_mid = sample(&mk_lin(Length::Number(-1e20), Length::Number(1e20)), [16.0, 16.0], 0, 0);
+    assert!((i32::from(lin_mid[0]) - 100).abs() <= 2 && lin_mid[3] == 255);
+    assert_eq!(sample(&mk_lin(Length::Em(1e38), Length::Number(10.0)), [16.0, 16.0], 0, 0), [200, 0, 0, 255]);
+    let near_edge = sample(&mk_rad(Length::Number(0.0), Length::Number(10.0), Some(Length::Number(1e20))), [16.0, 16.0], 9, 0);
+    assert!(near_edge[2] > 150 && near_edge[0] < 50, "clamped focal near (10,0): {near_edge:?}");
+    assert_eq!(sample(&mk_rad(Length::Number(0.0), Length::Percent(0.1), None), [1e30, 1e30], 0, 0), [0, 0, 200, 255]);
+    assert_eq!(sample(&mk_rad(Length::Em(1e38), Length::Number(10.0), None), [16.0, 16.0], 0, 0), [200, 0, 0, 255]);
+
+    // 3. `parse_transform` and basic shape builders reject non-finite values and overflowing extents.
+    for raw in ["scale(1e25) scale(1e25)", "translate(3e38) translate(3e38)", "rotate(180, 3e38, 3e38)", "translate(10, NaN)", "translate(10, 1e40)"] {
+        assert_eq!(parse_transform(raw), Transform::IDENTITY, "raw={raw}");
+    }
+    assert_eq!(parse_transform("translate(2, 3)"), Transform::translation(2.0, 3.0));
+    assert!(build_rect(Some("3e38"), Some("0"), Some("3e38"), Some("4"), None, None, [10.0, 10.0], 12.0).is_none());
+    assert!(build_rect(Some("1e20em"), Some("0"), Some("4"), Some("4"), None, None, [10.0, 10.0], 1e30).is_none());
+    assert!(build_rect(Some("0"), Some("0"), Some("10"), Some("10"), Some("1e20em"), None, [10.0, 10.0], 1e30).is_none());
+    assert!(build_circle(Some("3e38"), Some("0"), Some("1e38"), [10.0, 10.0], 12.0).is_none());
+    assert!(build_circle(Some("0"), Some("0"), Some("2e38"), [10.0, 10.0], 12.0).is_none());
+    assert!(build_ellipse(Some("3e38"), Some("0"), Some("1e38"), Some("4"), [10.0, 10.0], 12.0).is_none());
+    assert!(build_ellipse(Some("0"), Some("0"), Some("2e38"), Some("4"), [10.0, 10.0], 12.0).is_none());
+    assert!(build_line(Some("1e20em"), Some("0"), Some("4"), Some("4"), [10.0, 10.0], 1e30).is_none());
+    assert!(build_line(Some("-3e38"), Some("0"), Some("3e38"), Some("0"), [10.0, 10.0], 12.0).is_none());
+}
+
+#[test]
+fn canvas_export_guards_and_pixmap_linear_slice_safety() {
+    // 1. Large integral floats avoid `i64` saturation; large-viewport radial gradients stay finite.
+    let black = [0, 0, 0, 255];
+    let huge = compile_icon_plan(r##"<path d="M1e20 0L-1e20 10L0 10Z" fill="#f00"/>"##, [0.0, 0.0, 16.0, 16.0], 16, black, 1.0).unwrap().to_canvas_ops().unwrap();
+    let d = &huge.ops[0].path;
+    assert!(!d.contains("9223372036854775807") && !d.contains("9223372036854775808"), "d={d}");
+    assert!(d.starts_with("M10000000") && d.contains("L-10000000"), "d={d}");
+
+    let huge_rad = compile_icon_plan(
+        r##"<defs><radialGradient id="rg" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="50%"><stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#fff"/></radialGradient></defs><rect width="1e30" height="1e30" fill="url(#rg)"/>"##,
+        [0.0, 0.0, 1e30, 1e30], 16, black, 1.0,
+    ).unwrap().to_canvas_ops().unwrap();
+    assert!(matches!(huge_rad.ops[0].fill.as_ref().map(|f| &f.paint), Some(CanvasPaint::RadialGradient(_))));
+
+    // 2. Multi-shape `<clipPath>` falls back to `None` on even-odd, mixed rules, or child clips.
+    let export = |body: &str, cc: [u8; 4]| compile_icon_plan(body, [0.0, 0.0, 16.0, 16.0], 16, cc, 1.0).unwrap().to_canvas_ops();
+    let single_eo = export(r##"<defs><clipPath id="c"><rect width="8" height="8" clip-rule="evenodd"/></clipPath></defs><rect width="16" height="16" fill="#f00" clip-path="url(#c)"/>"##, black).unwrap();
+    assert_eq!(single_eo.ops[0].clips[0].rule, Rule::EvenOdd);
+    assert!(export(r##"<defs><clipPath id="c"><rect width="8" height="8"/><rect x="8" width="8" height="8"/></clipPath></defs><rect width="16" height="16" fill="#f00" clip-path="url(#c)"/>"##, black).is_some());
+    assert!(export(r##"<defs><clipPath id="c"><rect width="8" height="8" clip-rule="evenodd"/><rect x="4" width="8" height="8" clip-rule="evenodd"/></clipPath></defs><rect width="16" height="16" fill="#f00" clip-path="url(#c)"/>"##, black).is_none());
+    assert!(export(r##"<defs><clipPath id="c"><rect width="8" height="8"/><rect x="4" width="8" height="8" clip-rule="evenodd"/></clipPath></defs><rect width="16" height="16" fill="#f00" clip-path="url(#c)"/>"##, black).is_none());
+    assert!(export(r##"<defs><clipPath id="i"><rect width="4" height="4"/></clipPath><clipPath id="c"><rect width="8" height="8" clip-path="url(#i)"/><rect x="8" width="8" height="8"/></clipPath></defs><rect width="16" height="16" fill="#f00" clip-path="url(#c)"/>"##, black).is_none());
+    assert_eq!(export(r##"<defs><clipPath id="e"/></defs><rect width="8" height="8" fill="#f00" clip-path="url(#e)"/><rect x="8" width="8" height="8" fill="#0f0"/>"##, black).unwrap().ops.len(), 1);
+
+    // 3. Silhouette masks resolve `currentColor` against `plan.current_color` for luminance vs alpha.
+    let lum_mask = r##"<defs><mask id="m"><rect width="16" height="16" fill="currentColor"/></mask></defs><rect width="16" height="16" fill="#f00" mask="url(#m)"/>"##;
+    assert!(export(lum_mask, black).is_none() && export(lum_mask, [255, 255, 255, 0]).is_none() && export(lum_mask, [255, 255, 255, 255]).is_some());
+    let alpha_mask = r##"<defs><mask id="m" mask-type="alpha"><rect width="16" height="16" fill="currentColor"/></mask></defs><rect width="16" height="16" fill="#f00" mask="url(#m)"/>"##;
+    assert!(export(alpha_mask, black).is_some() && export(alpha_mask, [0, 0, 0, 0]).is_none());
+
+    // 4. `Pixmap::to_linear_premul_into` safely converts only the overlapping whole-pixel prefix.
+    let pm = Pixmap::from_premul_vec(2, 1, vec![10, 20, 30, 255, 40, 80, 120, 128]).unwrap();
+    assert!(!pm.to_linear_premul_into(&mut []));
+    let mut short = [0xEEu8; 6];
+    assert!(!pm.to_linear_premul_into(&mut short));
+    assert_eq!((&short[..4], &short[4..]), (&[10, 20, 30, 255][..], &[0xEE, 0xEE][..]));
+    let mut long = [0xEEu8; 12];
+    assert!(pm.to_linear_premul_into(&mut long));
+    assert_eq!((&long[..4], long[7], &long[8..]), (&[10, 20, 30, 255][..], 128, &[0xEE; 4][..]));
 }

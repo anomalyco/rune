@@ -73,6 +73,18 @@ pub(crate) fn tf_scale(t: Transform) -> (f32, f32) {
     (sx, sy)
 }
 
+/// Normalized SVG viewport diagonal `sqrt(w^2 + h^2) / sqrt(2)`, computed in `f64`.
+#[inline]
+pub(crate) fn viewport_diag(vp: [f32; 2]) -> f32 {
+    let d = f64::from(vp[0]).hypot(f64::from(vp[1])) / core::f64::consts::SQRT_2;
+    if d.is_finite() { d.min(f64::from(f32::MAX)) as f32 } else { d as f32 }
+}
+
+#[inline]
+fn tf_is_finite(t: Transform) -> bool {
+    t.xx.is_finite() && t.xy.is_finite() && t.yx.is_finite() && t.yy.is_finite() && t.x.is_finite() && t.y.is_finite()
+}
+
 /// Parses an SVG `transform="..."` attribute list into a single `Transform`.
 pub(crate) fn parse_transform(raw: &str) -> Transform {
     let mut acc = Transform::IDENTITY;
@@ -107,7 +119,15 @@ pub(crate) fn parse_transform(raw: &str) -> Transform {
         }
         let args_str = &raw[args_start..i];
         i += 1;
-        let nums = parse_number_list(args_str);
+        let mut cur = NumCursor::new(args_str);
+        let mut nums = Vec::new();
+        while let Some(v) = cur.next_f32() {
+            nums.push(v);
+        }
+        cur.skip_sep();
+        if cur.peek().is_some() {
+            return Transform::IDENTITY;
+        }
         let t = match name {
             "matrix" if nums.len() == 6 => {
                 Transform::new(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5])
@@ -135,7 +155,11 @@ pub(crate) fn parse_transform(raw: &str) -> Transform {
             }
             _ => continue,
         };
-        acc = concat_tf(acc, t);
+        let next = concat_tf(acc, t);
+        if !tf_is_finite(t) || !tf_is_finite(next) {
+            return Transform::IDENTITY;
+        }
+        acc = next;
     }
     acc
 }
@@ -237,7 +261,11 @@ impl<'a> NumCursor<'a> {
             }
         }
         let v: f32 = self.s[start..self.i].parse().ok()?;
-        v.is_finite().then_some(v)
+        if !v.is_finite() {
+            self.i = start;
+            return None;
+        }
+        Some(v)
     }
 }
 
@@ -552,6 +580,16 @@ fn emit_svg_arc(
     }
 }
 
+#[inline]
+fn finite_span(lo: f32, size: f32) -> bool {
+    lo.is_finite() && size.is_finite() && size > 0.0 && (lo + size).is_finite()
+}
+
+#[inline]
+fn finite_radius(c: f32, r: f32) -> bool {
+    c.is_finite() && r.is_finite() && r > 0.0 && (c - r).is_finite() && (c + r).is_finite() && (r + r).is_finite()
+}
+
 /// Builds a `<rect>` path resolving SVG lengths against `(vp_w, vp_h, font_size)`.
 pub(crate) fn build_rect(
     x: Option<&str>,
@@ -567,7 +605,7 @@ pub(crate) fn build_rect(
     let y = y.and_then(Length::parse).map_or(0.0, |l| l.resolve(vp[1], font_size));
     let w = w.and_then(Length::parse).map_or(0.0, |l| l.resolve(vp[0], font_size));
     let h = h.and_then(Length::parse).map_or(0.0, |l| l.resolve(vp[1], font_size));
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+    if !finite_span(x, w) || !finite_span(y, h) {
         return None;
     }
     let rx_raw = rx.and_then(Length::parse).map(|l| l.resolve(vp[0], font_size));
@@ -578,6 +616,9 @@ pub(crate) fn build_rect(
         (None, Some(b)) => (b, b),
         (None, None) => (0.0, 0.0),
     };
+    if !rx_v.is_finite() || !ry_v.is_finite() {
+        return None;
+    }
     if rx_v < 0.0 || ry_v < 0.0 {
         rx_v = 0.0;
         ry_v = 0.0;
@@ -621,11 +662,11 @@ pub(crate) fn build_circle(
     vp: [f32; 2],
     font_size: f32,
 ) -> Option<PathBuf> {
-    let diag = ((vp[0] * vp[0] + vp[1] * vp[1]) * 0.5).sqrt();
+    let diag = viewport_diag(vp);
     let cx = cx.and_then(Length::parse).map_or(0.0, |l| l.resolve(vp[0], font_size));
     let cy = cy.and_then(Length::parse).map_or(0.0, |l| l.resolve(vp[1], font_size));
     let r = r.and_then(Length::parse).map_or(0.0, |l| l.resolve(diag, font_size));
-    if !r.is_finite() || r <= 0.0 {
+    if !finite_radius(cx, r) || !finite_radius(cy, r) {
         return None;
     }
     let mut pb = PathBuilder::new();
@@ -646,7 +687,7 @@ pub(crate) fn build_ellipse(
     let cy = cy.and_then(Length::parse).map_or(0.0, |l| l.resolve(vp[1], font_size));
     let rx = rx.and_then(Length::parse).map_or(0.0, |l| l.resolve(vp[0], font_size));
     let ry = ry.and_then(Length::parse).map_or(0.0, |l| l.resolve(vp[1], font_size));
-    if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
+    if !finite_radius(cx, rx) || !finite_radius(cy, ry) {
         return None;
     }
     let rect = Rect::from_xywh(cx - rx, cy - ry, rx * 2.0, ry * 2.0)?;
@@ -668,6 +709,9 @@ pub(crate) fn build_line(
     let y1 = y1.and_then(Length::parse).map_or(0.0, |l| l.resolve(vp[1], font_size));
     let x2 = x2.and_then(Length::parse).map_or(0.0, |l| l.resolve(vp[0], font_size));
     let y2 = y2.and_then(Length::parse).map_or(0.0, |l| l.resolve(vp[1], font_size));
+    if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && (x2 - x1).is_finite() && (y2 - y1).is_finite()) {
+        return None;
+    }
     let mut pb = PathBuilder::new();
     pb.move_to(x1, y1);
     pb.line_to(x2, y2);

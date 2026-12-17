@@ -11,7 +11,7 @@ use crate::geom::{Cap, Join, Transform};
 use crate::aaa::Rule;
 use crate::blit::pixmap::BlendMode;
 use crate::compile::defs::{GradientDef, GradientStop, Units, bbox_to_user_tf};
-use crate::compile::shapes::{concat_tf, map_pt};
+use crate::compile::shapes::{concat_tf, map_pt, viewport_diag};
 use crate::compile::{ClipPlan, DrawCmd, IconPlan, MaskPlan, Paint};
 use crate::path_stroke::{PathBuf, Segment};
 
@@ -170,13 +170,13 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
                         });
                     }
                     if let Some(cp) = clip {
-                        if !push_clip_plan(cp, root_tf, &mut clips) {
+                        if !push_clip_plan(cp, root_tf, &mut clips)? {
                             suppressed = true;
                         }
                     }
                     if !suppressed
                         && let Some(m) = mask
-                        && !push_silhouette_mask(m, root_tf, &mut clips)
+                        && !push_silhouette_mask(m, root_tf, plan.current_color, &mut clips)
                     {
                         suppressed = true;
                     }
@@ -295,24 +295,24 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
     Some(CanvasIconPlan { px: plan.px, ops })
 }
 
-fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipOp>) -> bool {
+fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipOp>) -> Option<bool> {
     if let Some(parent) = &plan.parent_clip
-        && !push_clip_plan(parent, root_tf, out)
+        && !push_clip_plan(parent, root_tf, out)?
     {
-        return false;
+        return Some(false);
     }
     if plan.shapes.is_empty() {
-        return false;
+        return Some(false);
     }
     let clip_base = match plan.units {
         Units::ObjectBoundingBox => {
             let Some(bbox) = plan.owner_bbox else {
-                return false;
+                return Some(false);
             };
             let bw = bbox[2] - bbox[0];
             let bh = bbox[3] - bbox[1];
-            if bw <= 0.0 || bh <= 0.0 {
-                return false;
+            if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
+                return Some(false);
             }
             concat_tf(
                 concat_tf(root_tf, plan.owner_ctm),
@@ -321,12 +321,17 @@ fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipO
         }
         Units::UserSpaceOnUse => concat_tf(concat_tf(root_tf, plan.owner_ctm), plan.clip_tf),
     };
+    let rule = plan.shapes[0].rule;
+    if plan.shapes.len() > 1
+        && plan
+            .shapes
+            .iter()
+            .any(|sh| sh.rule == Rule::EvenOdd || sh.rule != rule || sh.child_clip.is_some())
+    {
+        return None;
+    }
     let mut combined = String::new();
-    let mut rule = Rule::NonZero;
-    for (idx, shape) in plan.shapes.iter().enumerate() {
-        if idx == 0 {
-            rule = shape.rule;
-        }
+    for shape in &plan.shapes {
         let tf = concat_tf(clip_base, shape.ctm);
         if let Some(seg) = format_path_d(&shape.path, Some(tf)) {
             if !combined.is_empty() && !seg.is_empty() {
@@ -336,7 +341,7 @@ fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipO
         }
     }
     if combined.is_empty() {
-        return false;
+        return Some(false);
     }
     out.push(CanvasClipOp {
         path: combined,
@@ -344,16 +349,21 @@ fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipO
     });
     if plan.shapes.len() == 1
         && let Some(sub) = plan.shapes[0].child_clip.as_deref()
-        && !push_clip_plan(sub, root_tf, out)
+        && !push_clip_plan(sub, root_tf, out)?
     {
-        return false;
+        return Some(false);
     }
-    true
+    Some(true)
 }
 
-fn push_silhouette_mask(plan: &MaskPlan, root_tf: Transform, out: &mut Vec<CanvasClipOp>) -> bool {
+fn push_silhouette_mask(
+    plan: &MaskPlan,
+    root_tf: Transform,
+    current_color: [u8; 4],
+    out: &mut Vec<CanvasClipOp>,
+) -> bool {
     if let Some(parent) = &plan.parent_mask
-        && !push_silhouette_mask(parent, root_tf, out)
+        && !push_silhouette_mask(parent, root_tf, current_color, out)
     {
         return false;
     }
@@ -370,17 +380,22 @@ fn push_silhouette_mask(plan: &MaskPlan, root_tf: Transform, out: &mut Vec<Canva
             if fill.opacity <= 0.0 {
                 continue;
             }
-            let bright = match &fill.paint {
-                Paint::Solid([r, g, b, a]) => {
-                    if *a == 0 {
+            let color = match &fill.paint {
+                Paint::Solid(c) => Some(*c),
+                Paint::CurrentColor => Some(current_color),
+                _ => None,
+            };
+            let bright = match color {
+                Some([r, g, b, a]) => {
+                    if a == 0 {
                         false
                     } else if matches!(plan.mask_type, crate::compile::defs::MaskType::Alpha) {
                         true
                     } else {
-                        u16::from(*r) + u16::from(*g) + u16::from(*b) > 0
+                        u16::from(r) + u16::from(g) + u16::from(b) > 0
                     }
                 }
-                _ => true,
+                None => true,
             };
             if !bright {
                 continue;
@@ -475,7 +490,7 @@ fn resolve_canvas_paint(
             let (rw, rh, rdiag) = match g.units {
                 Units::ObjectBoundingBox => (1.0, 1.0, 1.0),
                 Units::UserSpaceOnUse => {
-                    (vp[0], vp[1], ((vp[0] * vp[0] + vp[1] * vp[1]) * 0.5).sqrt())
+                    (vp[0], vp[1], viewport_diag(vp))
                 }
             };
             let cx = g.cx.resolve(rw, 12.0);
@@ -671,8 +686,16 @@ fn format_path_d(path: &PathBuf, tf: Option<Transform>) -> Option<String> {
 
 fn push_num(out: &mut String, v: f32) {
     let clean = if v.abs() < 1e-6 { 0.0 } else { v };
+    if !clean.is_finite() {
+        out.push('0');
+        return;
+    }
     if (clean - clean.round()).abs() < 1e-4 {
-        write!(out, "{}", clean.round() as i64).ok();
+        if clean.abs() < 9.0e18 {
+            write!(out, "{}", clean.round() as i64).ok();
+        } else {
+            write!(out, "{clean:.0}").ok();
+        }
     } else {
         write!(out, "{clean:.4}").ok();
         while out.ends_with('0') {

@@ -21,6 +21,11 @@ use super::style::{InheritedStyle, LocalProps};
 use super::walk::{CmdSink, CompileEngine, PendingLayer, WalkTask};
 use super::{DrawCmd, FillStyle, StrokeStyle};
 
+#[inline]
+fn is_finite_rect(x: f32, y: f32, w: f32, h: f32) -> bool {
+    x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && (x + w).is_finite() && (y + h).is_finite() && w > 0.0 && h > 0.0
+}
+
 impl CompileEngine {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn enter_element(
@@ -106,7 +111,7 @@ impl CompileEngine {
                 .attr(node, "height")
                 .and_then(Length::parse)
                 .map_or(vp[1], |l| l.resolve(vp[1], style.font_size));
-            if sw <= 0.0 || sh <= 0.0 || !sw.is_finite() || !sh.is_finite() {
+            if !is_finite_rect(sx, sy, sw, sh) {
                 self.ancestors.pop();
                 if use_target.is_some() {
                     self.use_cycle.pop();
@@ -217,6 +222,7 @@ impl CompileEngine {
                     .and_then(|tid| self.docs[doc_idx].defs.get(tid));
                 if let Some(target) = target_opt
                     && !self.use_cycle.contains(&target)
+                    && !self.ancestors.contains(&target)
                 {
                     let doc = &self.docs[doc_idx].doc;
                     let ux = doc
@@ -227,9 +233,10 @@ impl CompileEngine {
                         .attr(node, "y")
                         .and_then(Length::parse)
                         .map_or(0.0, |l| l.resolve(vp[1], style.font_size));
+                    let mut valid = ux.is_finite() && uy.is_finite();
                     let mut use_ctm = concat_tf(ctm, Transform::new(1.0, 0.0, 0.0, 1.0, ux, uy));
                     let mut use_vp = vp;
-                    if matches!(doc.element_tag(target), Some((NsKind::Svg, "symbol"))) {
+                    if valid && matches!(doc.element_tag(target), Some((NsKind::Svg, "symbol"))) {
                         let uw = doc
                             .attr(node, "width")
                             .and_then(Length::parse)
@@ -238,7 +245,9 @@ impl CompileEngine {
                             .attr(node, "height")
                             .and_then(Length::parse)
                             .map_or(vp[1], |l| l.resolve(vp[1], style.font_size));
-                        if let Some(vb) = doc.attr(target, "viewBox").and_then(parse_view_box) {
+                        if !is_finite_rect(ux, uy, uw, uh) {
+                            valid = false;
+                        } else if let Some(vb) = doc.attr(target, "viewBox").and_then(parse_view_box) {
                             let par = doc
                                 .attr(target, "preserveAspectRatio")
                                 .map(PreserveAspectRatio::parse)
@@ -248,18 +257,20 @@ impl CompileEngine {
                             use_vp = [vb.w, vb.h];
                         }
                     }
-                    self.tasks.push(WalkTask::Enter {
-                        doc_idx,
-                        node: target,
-                        ctm: use_ctm,
-                        vp: use_vp,
-                        style,
-                        parent_local: Some(local),
-                        xml_depth: xml_depth + 1,
-                        sub_depth,
-                        use_target: Some(target),
-                        is_use_root: true,
-                    });
+                    if valid {
+                        self.tasks.push(WalkTask::Enter {
+                            doc_idx,
+                            node: target,
+                            ctm: use_ctm,
+                            vp: use_vp,
+                            style,
+                            parent_local: Some(local),
+                            xml_depth: xml_depth + 1,
+                            sub_depth,
+                            use_target: Some(target),
+                            is_use_root: true,
+                        });
+                    }
                 }
             }
             "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
@@ -323,7 +334,7 @@ impl CompileEngine {
                             ResolvedImage::Raster(pm) => {
                                 let iw = iw_opt.unwrap_or(pm.width() as f32);
                                 let ih = ih_opt.unwrap_or(pm.height() as f32);
-                                if iw > 0.0 && ih > 0.0 {
+                                if is_finite_rect(ix, iy, iw, ih) {
                                     let sink = self.sinks.last_mut().expect("active sink");
                                     record_bbox(&mut sink.layer_stack, ctm, [ix, iy, ix + iw, iy + ih]);
                                     sink.cmds.push(DrawCmd::DrawImage {
@@ -340,7 +351,7 @@ impl CompileEngine {
                                     parse_sub_svg_doc(&sub_bytes, budget)?;
                                 let iw = iw_opt.unwrap_or(sw);
                                 let ih = ih_opt.unwrap_or(sh);
-                                if iw > 0.0 && ih > 0.0 {
+                                if is_finite_rect(ix, iy, iw, ih) {
                                     let new_doc_idx = self.docs.len();
                                     let sub_root = sub_doc.doc.root;
                                     self.docs.push(sub_doc);

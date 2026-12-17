@@ -197,7 +197,7 @@ pub(crate) fn resolve_paint_nonrecursive(
                     let bh = bbox[3] - bbox[1];
                     let (rx, ry, rw, rh) = match meta.units {
                         Units::ObjectBoundingBox => {
-                            if bw <= 0.0 || bh <= 0.0 {
+                            if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
                                 return Ok((fallback.map(Paint::Solid), None));
                             }
                             (
@@ -214,7 +214,13 @@ pub(crate) fn resolve_paint_nonrecursive(
                             meta.h.resolve(vp[1], font_size),
                         ),
                     };
-                    if !rw.is_finite() || !rh.is_finite() || rw <= 0.0 || rh <= 0.0 {
+                    if !rx.is_finite()
+                        || !ry.is_finite()
+                        || !rw.is_finite()
+                        || !rh.is_finite()
+                        || rw <= 0.0
+                        || rh <= 0.0
+                    {
                         return Ok((fallback.map(Paint::Solid), None));
                     }
                     let content_tf = if let Some(vb) = meta.view_box {
@@ -534,24 +540,41 @@ pub(crate) fn prepare_mask_level(
     let mw = owned.doc.attr(mnode, "width").and_then(Length::parse);
     let mh = owned.doc.attr(mnode, "height").and_then(Length::parse);
 
-    let rect_user = match (mask_units, owner_bbox) {
+    let [rx, ry, rw, rh] = match (mask_units, owner_bbox) {
         (Units::ObjectBoundingBox, Some(b)) => {
             let bw = b[2] - b[0];
             let bh = b[3] - b[1];
-            let rx = mx.unwrap_or(Length::Percent(-0.1)).resolve_bbox(bw, font_size);
-            let ry = my.unwrap_or(Length::Percent(-0.1)).resolve_bbox(bh, font_size);
-            let rw = mw.unwrap_or(Length::Percent(1.2)).resolve_bbox(bw, font_size);
-            let rh = mh.unwrap_or(Length::Percent(1.2)).resolve_bbox(bh, font_size);
-            Some([b[0] + rx, b[1] + ry, rw, rh])
+            if bw.is_finite() && bh.is_finite() {
+                let rx = mx.unwrap_or(Length::Percent(-0.1)).resolve_bbox(bw, font_size);
+                let ry = my.unwrap_or(Length::Percent(-0.1)).resolve_bbox(bh, font_size);
+                let rw = mw.unwrap_or(Length::Percent(1.2)).resolve_bbox(bw, font_size);
+                let rh = mh.unwrap_or(Length::Percent(1.2)).resolve_bbox(bh, font_size);
+                [b[0] + rx, b[1] + ry, rw, rh]
+            } else {
+                [0.0; 4]
+            }
         }
         (Units::UserSpaceOnUse, _) => {
             let rx = mx.unwrap_or(Length::Percent(-0.1)).resolve(vp[0], font_size);
             let ry = my.unwrap_or(Length::Percent(-0.1)).resolve(vp[1], font_size);
             let rw = mw.unwrap_or(Length::Percent(1.2)).resolve(vp[0], font_size);
             let rh = mh.unwrap_or(Length::Percent(1.2)).resolve(vp[1], font_size);
-            Some([rx, ry, rw, rh])
+            [rx, ry, rw, rh]
         }
-        _ => None,
+        (Units::ObjectBoundingBox, None) => [0.0; 4],
+    };
+    let rect_user = if rx.is_finite()
+        && ry.is_finite()
+        && rw.is_finite()
+        && rh.is_finite()
+        && (rx + rw).is_finite()
+        && (ry + rh).is_finite()
+        && rw > 0.0
+        && rh > 0.0
+    {
+        Some([rx, ry, rw, rh])
+    } else {
+        Some([0.0; 4])
     };
 
     let content_ctm = match (content_units, owner_bbox) {
@@ -622,7 +645,9 @@ pub(crate) fn record_bbox(layers: &mut [PendingLayer], ctm: Transform, local_bbo
         let lb = invert_tf(layer.owner_ctm)
             .map(|inv| transform_rect_aabb(inv, root_b))
             .unwrap_or(root_b);
-        union_bbox(&mut layer.bbox_local, lb);
+        if lb.iter().all(|v| v.is_finite()) {
+            union_bbox(&mut layer.bbox_local, lb);
+        }
     }
 }
 
