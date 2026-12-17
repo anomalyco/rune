@@ -452,6 +452,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         *encoded_present_frame_id_out = encoded_present_frame_id;
     } else {
         l.window.cancel_present_notify();
+        if !host.terminal_loss.is_terminal() && l.surface_retries.loss_retry(crate::time::now(), crate::render::Gpu::env_fallback_policy(), crate::gpu::fallback::software_fallback_available()).is_some() { l.window.request_redraw(); }
         if let Some(fid) = encoded_present_frame_id {
             host.retire_failed_retained_frame(
                 fid,
