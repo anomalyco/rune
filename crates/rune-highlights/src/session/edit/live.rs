@@ -40,7 +40,7 @@ pub(super) fn read_changes(wasm: &mut Wasm) -> Vec<LineChange> {
 }
 
 #[inline]
-pub(super) fn slice_merge_gap(line: Option<&str>, start: usize, end: usize) -> Result<&str, EditError> {
+pub(in crate::session) fn slice_merge_gap(line: Option<&str>, start: usize, end: usize) -> Result<&str, EditError> {
     line.and_then(|s| s.get(start..end)).ok_or(EditError::Faulted)
 }
 
