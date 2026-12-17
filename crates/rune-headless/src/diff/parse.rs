@@ -7,16 +7,23 @@ use std::fmt::{self, Write};
 use super::model::{FileDiff, FileStatus, Hunk, Line, LineKind, Side};
 use super::pairs;
 
-/// Strips 7-bit ANSI CSI (`ESC [ ...`), OSC (`ESC ] ...`, terminated by `BEL` or `ST` `ESC \`),
-/// and two-byte Fe (`ESC 0x40..=0x5f`) escape sequences from `patch`, returning [`Cow::Borrowed`]
-/// without allocating when no `ESC` (`0x1b`) byte is present.
+/// Strips 7-bit ECMA-48 ANSI escape sequences from `patch`, returning [`Cow::Borrowed`] without
+/// allocating when no `ESC` (`0x1b`) byte is present:
 ///
-/// Truncated escapes (such as a trailing `ESC`, an unterminated CSI sequence, or an unterminated
-/// OSC sequence at EOF) are dropped without panicking; an unterminated OSC sequence followed by
-/// another `ESC` (other than `ESC \`) stops before that `ESC` so the next escape is handled
-/// normally. A bare `ESC` followed by a non-Fe byte (outside `0x40..=0x5f`) is preserved
-/// verbatim. Every slice boundary falls on an ASCII byte (`< 0x80`) or EOF, so slicing stays on
-/// valid UTF-8 character boundaries when escapes contain or sit beside multi-byte text.
+/// - CSI (`ESC [ ...`)
+/// - OSC (`ESC ] ...`, terminated by `BEL` `0x07` or `ST` `ESC \`)
+/// - ST-terminated control strings: DCS (`ESC P`), SOS (`ESC X`), PM (`ESC ^`), and APC (`ESC _`)
+/// - nF intermediate sequences (`ESC` + `0x20..=0x2f`+ + final `0x30..=0x7e`)
+/// - two-byte Fp / Fe / Fs escapes (`ESC 0x30..=0x7e`)
+///
+/// Truncated escapes at EOF (such as a trailing `ESC`, an unterminated CSI/nF sequence, or an
+/// unterminated OSC/DCS/SOS/PM/APC sequence) are dropped without panicking; an unterminated
+/// OSC/DCS/SOS/PM/APC sequence followed by another `ESC` (other than `ESC \`) stops before that
+/// `ESC` so the next escape is handled normally. A bare `ESC` followed by a byte outside
+/// `0x20..=0x7e` (such as a C0 control, `DEL`, or non-ASCII UTF-8) is preserved verbatim. Every
+/// slice boundary falls on an ASCII byte (`< 0x80`), a valid char boundary immediately after an
+/// ASCII escape byte, or EOF, so slicing stays on valid UTF-8 character boundaries when escapes
+/// contain or sit beside multi-byte text.
 pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
     let bytes = patch.as_bytes();
     let Some(first) = bytes.iter().position(|&b| b == 0x1b) else {
@@ -61,7 +68,30 @@ pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
                 }
                 j
             }
-            Some(0x40..=0x5f) => i + 2,
+            Some(b'P' | b'X' | b'^' | b'_') => {
+                let mut j = i + 2;
+                while j < bytes.len() {
+                    if bytes[j] == 0x1b {
+                        if bytes.get(j + 1) == Some(&b'\\') {
+                            j += 2;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                j
+            }
+            Some(0x20..=0x2f) => {
+                let mut j = i + 2;
+                while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && (0x30..=0x7e).contains(&bytes[j]) {
+                    j += 1;
+                }
+                j
+            }
+            Some(0x30..=0x7e) => i + 2,
             None => i + 1,
             Some(_) => {
                 i += 1;
@@ -326,9 +356,13 @@ fn push_quoted(out: &mut String, prefix: &str, p: &str, force: bool) {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\x0b' => out.push_str("\\v"),
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
                 let b = c as u8;
                 out.push('\\');
@@ -450,9 +484,13 @@ fn unquote(p: &str) -> String {
             continue;
         }
         match it.next() {
+            Some(b'a') => bytes.push(0x07),
+            Some(b'b') => bytes.push(0x08),
+            Some(b'f') => bytes.push(0x0c),
             Some(b'n') => bytes.push(b'\n'),
-            Some(b't') => bytes.push(b'\t'),
             Some(b'r') => bytes.push(b'\r'),
+            Some(b't') => bytes.push(b'\t'),
+            Some(b'v') => bytes.push(0x0b),
             Some(d @ b'0'..=b'7') => {
                 let mut v = u32::from(d - b'0');
                 for _ in 0..2 {

@@ -263,6 +263,32 @@ fn parse_handles_quoted_paths_copy_rename_modes_and_binary_metadata() {
 }
 
 #[test]
+fn parse_and_patch_round_trip_git_c_escape_control_chars() {
+    let patch = concat!(
+        "diff --git \"a/bell\\a_bs\\b.txt\" \"b/ff\\f_vt\\v.txt\"\n",
+        "similarity index 100%\n",
+        "rename from \"bell\\a_bs\\b.txt\"\n",
+        "rename to \"ff\\f_vt\\v.txt\"\n",
+        "--- \"a/bell\\a_bs\\b.txt\"\n",
+        "+++ \"b/ff\\f_vt\\v.txt\"\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+    let parsed = parse(patch);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].old_path.as_deref(), Some("bell\x07_bs\x08.txt"));
+    assert_eq!(parsed[0].new_path.as_deref(), Some("ff\x0c_vt\x0b.txt"));
+    assert_eq!(parsed[0].status, FileStatus::Renamed);
+
+    let exported = parsed[0].patch();
+    assert!(exported.contains("\"a/bell\\a_bs\\b.txt\""), "patch:\n{exported}");
+    assert!(exported.contains("\"b/ff\\f_vt\\v.txt\""), "patch:\n{exported}");
+    let reparsed = parse(&exported);
+    assert_eq!(reparsed, parsed);
+}
+
+#[test]
 fn line_pairing_shifts_when_similarity_improves_and_word_diff_bounds_length() {
     // 1 removed line vs 3 added lines where the last added line closely matches the removed line.
     let patch = concat!(

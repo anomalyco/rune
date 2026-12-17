@@ -158,9 +158,9 @@ fn strip_ansi_and_parse_handle_bare_hunks_utf8_and_truncated_escapes() {
     // CSI intermediate bytes and 2-byte Fe escapes.
     assert_eq!(strip_ansi("a\x1b[0 qb\x1bMc"), "abc");
 
-    // Bare ESC followed by a non-Fe byte is preserved verbatim.
-    assert_eq!(strip_ansi("a\x1bzb"), "a\x1bzb");
-    assert_eq!(strip_ansi("a\x1bzb\x1b[31mc\x1b[m"), "a\x1bzbc");
+    // Bare ESC followed by a byte outside 0x20..=0x7e is preserved verbatim.
+    assert_eq!(strip_ansi("a\x1b\x7fb"), "a\x1b\x7fb");
+    assert_eq!(strip_ansi("a\x1b\x7fb\x1b[31mc\x1b[m"), "a\x1b\x7fbc");
     assert_eq!(strip_ansi("a\x1b\x1b[31mb"), "a\x1bb");
 
     // Truncated and UTF-8-adjacent escapes never panic or slice mid-codepoint.
@@ -217,7 +217,7 @@ fn strip_ansi_and_parse_strip_osc_sequences_and_hyperlinks() {
     // Aborted OSC sequences yield to the following ESC rather than swallowing subsequent escapes.
     assert_eq!(strip_ansi("a\x1b]8;;x\x1b[32mb\x1b[mc"), "abc");
     assert_eq!(strip_ansi("a\x1b]8;;x\x1b]0;title\x07b"), "ab");
-    assert_eq!(strip_ansi("a\x1b]8;;x\x1bzb"), "a\x1bzb");
+    assert_eq!(strip_ansi("a\x1b]8;;x\x1b\x7fb"), "a\x1b\x7fb");
 
     // `parse` and `parse_folded` match plain patches when OSC 8 hyperlinks wrap headers/hunks/lines.
     let plain = concat!(
@@ -265,6 +265,73 @@ fn strip_ansi_and_parse_strip_osc_sequences_and_hyperlinks() {
             assert!(!line.text.contains("8;;"));
         }
     }
+}
+
+#[test]
+fn strip_ansi_strips_string_sequences_nf_fp_and_fs() {
+    // DCS (ESC P), SOS (ESC X), PM (ESC ^), and APC (ESC _) payloads up to ST (ESC \).
+    assert_eq!(strip_ansi("a\x1bP1$r0m\x1b\\b"), "ab");
+    assert_eq!(strip_ansi("a\x1bXsecret\x1b\\b"), "ab");
+    assert_eq!(strip_ansi("a\x1b^private\x1b\\b"), "ab");
+    assert_eq!(strip_ansi("a\x1b_Gi=1;AAAA\x1b\\b"), "ab");
+    assert_eq!(strip_ansi("a\x1bP\x1b\\b\x1bX\x1b\\c\x1b^\x1b\\d\x1b_\x1b\\e"), "abcde");
+
+    // BEL does not terminate DCS/SOS/PM/APC; scanning continues through ST.
+    assert_eq!(strip_ansi("a\x1bPbell\x07inside\x1b\\b"), "ab");
+    assert_eq!(strip_ansi("a\x1b_bell\x07inside\x1b\\b"), "ab");
+
+    // Multi-byte UTF-8 inside string-sequence payloads stays on valid char boundaries.
+    assert_eq!(strip_ansi("前\x1bP日本語\x1b\\中\x1b_café🎉\x1b\\後"), "前中後");
+
+    // Truncated string sequences at EOF (including trailing ESC) drop cleanly.
+    assert_eq!(strip_ansi("ok\x1bP"), "ok");
+    assert_eq!(strip_ansi("ok\x1bPpayload café"), "ok");
+    assert_eq!(strip_ansi("ok\x1b_payload\x1b"), "ok");
+    assert_eq!(strip_ansi("ok\x1bXpayload"), "ok");
+    assert_eq!(strip_ansi("ok\x1b^payload"), "ok");
+
+    // Aborted string sequences yield to a following ESC so subsequent escapes work normally.
+    assert_eq!(strip_ansi("a\x1bPfoo\x1b[32mb\x1b[mc"), "abc");
+    assert_eq!(strip_ansi("a\x1b_foo\x1b]0;title\x07b"), "ab");
+    assert_eq!(strip_ansi("a\x1b^foo\x1b\x7fb"), "a\x1b\x7fb");
+
+    // nF sequences (ESC + 0x20..=0x2f intermediates + 0x30..=0x7e final).
+    assert_eq!(strip_ansi("a\x1b(Bb\x1b)0c\x1b#8d\x1b%Ge\x1b (Bf"), "abcdef");
+    assert_eq!(strip_ansi("ok\x1b("), "ok");
+    assert_eq!(strip_ansi("ok\x1b(é"), "oké");
+    assert_eq!(strip_ansi("ok\x1b( é"), "oké");
+    assert_eq!(strip_ansi("a\x1b(\x1b[31mb\x1b[m"), "ab");
+    assert_eq!(strip_ansi("a\x1b(\nb"), "a\nb");
+
+    // Fp (0x30..=0x3f) and Fs (0x60..=0x7e) two-byte escapes.
+    assert_eq!(strip_ansi("a\x1b7b\x1b8c\x1b=d\x1b>e\x1bcf\x1bzg\x1b~h"), "abcdefgh");
+
+    // Bare ESC followed by a byte outside 0x20..=0x7e (C0, DEL, non-ASCII) stays verbatim.
+    assert_eq!(strip_ansi("a\x1b\x7fb"), "a\x1b\x7fb");
+    assert_eq!(strip_ansi("a\x1b\nb"), "a\x1b\nb");
+    assert_eq!(strip_ansi("a\x1b\x7fb\x1b[31mc\x1b[m"), "a\x1b\x7fbc");
+    assert_eq!(strip_ansi("a\x1b]8;;x\x1b\x7fb"), "a\x1b\x7fb");
+
+    // `parse` and `parse_folded` stay clean when DCS/APC/nF/Fp/Fs appear in patch output.
+    let plain = concat!(
+        "diff --git a/f.rs b/f.rs\n",
+        "--- a/f.rs\n",
+        "+++ b/f.rs\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+    let noisy = concat!(
+        "\x1b(B\x1bP+q544e\x1b\\diff --git a/f.rs b/f.rs\x1b7\x1b8\n",
+        "\x1b_Gi=1;AAAA\x1b\\--- a/f.rs\n",
+        "\x1b=+++ b/f.rs\x1b>\n",
+        "\x1bc@@ -1 +1 @@\n",
+        "\x1b[31m-old\x1b[m\n",
+        "\x1b[32m+new\x1b[m\n",
+    );
+    assert_eq!(strip_ansi(noisy), plain);
+    assert_eq!(parse(noisy), parse(plain));
+    assert_eq!(parse_folded(noisy, 3), parse_folded(plain, 3));
 }
 
 #[test]
