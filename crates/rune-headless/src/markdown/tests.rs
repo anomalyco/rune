@@ -187,7 +187,6 @@ fn markdown_slots_dispatches_pluggable_slots_and_interactive_tasks() {
 
 #[test]
 fn markdown_slots_uses_unique_hierarchical_keys_and_caps_depth() {
-    use std::cell::Cell;
     use std::collections::HashSet;
 
     fn collect_keys(v: &rune::rune_json::Value, seen: &mut HashSet<String>) {
@@ -249,55 +248,80 @@ fn markdown_slots_uses_unique_hierarchical_keys_and_caps_depth() {
     let unkeyed = MarkdownSlots::new("").build(&MarkdownDocument::new(vec![sep()]));
     assert_eq!(unkeyed.key_ref(), None);
 
-    // Recursion stops at `MAX_MARKDOWN_DEPTH` (depths `0..128` render; depth `>= 128` is empty).
-    fn wrap_quotes(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
-        for _ in 0..depth {
-            inner = MarkdownBlock::BlockQuote { blocks: vec![inner], source: 0..0 };
+    // Recursion stops at `MAX_MARKDOWN_DEPTH` (depths `0..128` render; depth `>= 128` is empty),
+    // and arbitrarily deep ASTs build and drop in `O(1)` call stack (verified on a 512 KiB stack).
+    fn check_deep_nesting_and_drop() {
+        use std::cell::Cell;
+
+        fn wrap_quotes(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
+            for _ in 0..depth {
+                inner = MarkdownBlock::BlockQuote { blocks: vec![inner], source: 0..0 };
+            }
+            inner
         }
-        inner
+
+        fn wrap_lists(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
+            for _ in 0..depth {
+                inner = MarkdownBlock::List {
+                    ordered_start: None,
+                    items: vec![MarkdownListItem { task: None, blocks: vec![inner], source: 0..0 }],
+                    source: 0..0,
+                };
+            }
+            inner
+        }
+
+        let leaf = MarkdownBlock::CodeBlock { language: None, code: "ok".into(), source: 0..2 };
+        let hits = Rc::new(Cell::new(0usize));
+        let hits_c = hits.clone();
+        let slots = MarkdownSlots::new("doc").code_slot(move |_| {
+            hits_c.set(hits_c.get() + 1);
+            row()
+        });
+
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+            slots::MAX_MARKDOWN_DEPTH - 1,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 1);
+
+        hits.set(0);
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+            slots::MAX_MARKDOWN_DEPTH,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 0);
+
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+            slots::MAX_MARKDOWN_DEPTH + 16,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 0);
+
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_lists(
+            slots::MAX_MARKDOWN_DEPTH,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 0);
+
+        // 512-deep nested lists and blockquotes must build and drop cleanly without overflowing.
+        let deep_lists = MarkdownDocument::new(vec![wrap_lists(512, leaf.clone())]);
+        let _ = slots.build(&deep_lists);
+        drop(deep_lists);
+        let deep_quotes = MarkdownDocument::new(vec![wrap_quotes(512, leaf)]);
+        let _ = slots.build(&deep_quotes);
+        drop(deep_quotes);
+        assert_eq!(hits.get(), 0);
     }
 
-    fn wrap_lists(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
-        for _ in 0..depth {
-            inner = MarkdownBlock::List {
-                ordered_start: None,
-                items: vec![MarkdownListItem { task: None, blocks: vec![inner], source: 0..0 }],
-                source: 0..0,
-            };
-        }
-        inner
-    }
-
-    let leaf = MarkdownBlock::CodeBlock { language: None, code: "ok".into(), source: 0..2 };
-    let hits = Rc::new(Cell::new(0usize));
-    let hits_c = hits.clone();
-    let slots = MarkdownSlots::new("doc").code_slot(move |_| {
-        hits_c.set(hits_c.get() + 1);
-        row()
-    });
-
-    let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
-        slots::MAX_MARKDOWN_DEPTH - 1,
-        leaf.clone(),
-    )]));
-    assert_eq!(hits.get(), 1);
-
-    hits.set(0);
-    let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
-        slots::MAX_MARKDOWN_DEPTH,
-        leaf.clone(),
-    )]));
-    assert_eq!(hits.get(), 0);
-
-    let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
-        slots::MAX_MARKDOWN_DEPTH + 16,
-        leaf.clone(),
-    )]));
-    assert_eq!(hits.get(), 0);
-
-    let _ = slots.build(&MarkdownDocument::new(vec![wrap_lists(
-        slots::MAX_MARKDOWN_DEPTH,
-        leaf,
-    )]));
-    assert_eq!(hits.get(), 0);
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::Builder::new()
+        .name("markdown-slots-depth".into())
+        .stack_size(512 * 1024)
+        .spawn(check_deep_nesting_and_drop)
+        .expect("spawn markdown depth test thread")
+        .join()
+        .expect("markdown depth test panicked");
+    #[cfg(target_arch = "wasm32")]
+    check_deep_nesting_and_drop();
 }

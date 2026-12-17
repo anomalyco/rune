@@ -256,6 +256,29 @@ impl MarkdownDocument {
     }
 }
 
+impl Drop for MarkdownDocument {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.blocks);
+        while let Some(block) = stack.pop() {
+            match block {
+                MarkdownBlock::BlockQuote { blocks, .. } => stack.extend(blocks),
+                MarkdownBlock::List { items, .. } => {
+                    for item in items {
+                        stack.extend(item.blocks);
+                    }
+                }
+                MarkdownBlock::Heading { .. }
+                | MarkdownBlock::Paragraph { .. }
+                | MarkdownBlock::CodeBlock { .. }
+                | MarkdownBlock::DiagramBlock { .. }
+                | MarkdownBlock::MathBlock { .. }
+                | MarkdownBlock::Table { .. }
+                | MarkdownBlock::ThematicBreak { .. } => {}
+            }
+        }
+    }
+}
+
 // ---- Search highlights keyed for `Tx::scroll_center_highlight_in` ----
 
 /// A rendered highlight intersecting a single block, keyed for
