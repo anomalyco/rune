@@ -510,7 +510,7 @@ fn web_key_printable_cancels_active_autoscroll_while_text_field_focused() {
     rt.frame(0.0);
 
     // With autoscroll idle, printable keys in a focused field stay with the DOM text proxy.
-    assert!(!rt.web_key(&serde_json::json!({ "kind": "key", "key": "a", "code": "KeyA" })));
+    assert!(!rt.web_key(&rune_json::json!({ "kind": "key", "key": "a", "code": "KeyA" })));
     assert_eq!(rt.state.text.text, "hello");
 
     // Latch autoscroll over the scrollable area below the field.
@@ -520,7 +520,7 @@ fn web_key_printable_cancels_active_autoscroll_while_text_field_focused() {
 
     // Pressing a printable key cancels autoscroll without modifying the focused field.
     rt.core_mut().take_key_consumed();
-    rt.web_key(&serde_json::json!({ "kind": "key", "key": "a", "code": "KeyA" }));
+    rt.web_key(&rune_json::json!({ "kind": "key", "key": "a", "code": "KeyA" }));
     assert!(!rt.core().autoscroll_active(), "printable web_key cancels active autoscroll");
     assert!(rt.core_mut().take_key_consumed(), "cancelling key is marked consumed");
     rt.frame(0.0);

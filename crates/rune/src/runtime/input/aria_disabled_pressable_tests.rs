@@ -2,7 +2,7 @@
 //! parity across pointer, touch, keyboard, AccessKit, and the web accessibility mirror.
 
 use crate::a11y::Action as Ak;
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::el::{Cursor, Drag, El, col, el, row, text, text_input};
 use crate::runtime::motion::props::P_HOVER;
@@ -558,7 +558,7 @@ fn accesskit_and_web_mirror_advertise_and_dispatch_click_only_when_opted_in() {
     let _ = rt.a11y_update();
 
     let mut full_mirror = A11yMirror::default();
-    let full0: Vec<Value> = serde_json::from_str(rt.web_a11y(&mut full_mirror).unwrap()).unwrap();
+    let full0: Vec<Value> = rune_json::parse_owned(rt.web_a11y(&mut full_mirror).unwrap()).unwrap().into_array().unwrap();
     let mut mirror = A11yMirror::default();
     assert!(rt.web_a11y_patch(&mut mirror).is_some());
     assert!(rt.web_a11y_patch(&mut mirror).is_none());
@@ -574,7 +574,7 @@ fn accesskit_and_web_mirror_advertise_and_dispatch_click_only_when_opted_in() {
     assert!(node0.supports_action(Ak::Focus));
     assert!(!node0.supports_action(Ak::Click));
     assert!(!rt.accessibility_action("btn", Ak::Click, None));
-    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": btn0_item.path })));
+    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &btn0_item.path })));
 
     // Toggle aria_disabled_pressable(true): invalidates AccessKit stamp & incremental patch.
     rt.update(|s, _| s.pressable = true);
@@ -599,13 +599,13 @@ fn accesskit_and_web_mirror_advertise_and_dispatch_click_only_when_opted_in() {
 
     // Web mirror incremental patch emits dp: true and accepts a11y_press for btn (not disabled input).
     let patch_str = rt.web_a11y_patch(&mut mirror).expect("web mirror patch must reflect dp: true");
-    let patch: Value = serde_json::from_str(patch_str).unwrap();
+    let patch: Value = rune_json::parse_owned(patch_str).unwrap();
     let upserts = patch["u"].as_array().unwrap();
     let btn_u = upserts.iter().find(|v| v["p"] == btn0_item.path).expect("btn upsert missing");
     assert_eq!(btn_u["dis"], json!(true));
     assert_eq!(btn_u["dp"], json!(true));
 
-    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": btn0_item.path })));
+    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &btn0_item.path })));
     assert!(
         !rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": field_item.path })),
         "disabled input without on_press must keep rejecting a11y_press"
@@ -693,7 +693,7 @@ fn hard_disabled_and_non_pressable_aria_disabled_ancestors_always_block_press() 
 
         let item = web_items.iter().find(|it| it.path.ends_with(&format!("/{key}"))).unwrap();
         assert!(!item.disabled_pressable, "{key} must not emit dp: true");
-        assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": item.path })));
+        assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &item.path })));
     }
 
     // Even when focused under a non-pressable aria_disabled ancestor, Space stays blocked.

@@ -4211,7 +4211,7 @@ pub mod web {
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::web::a11y::*;
         #[allow(unused_imports)]
-        use serde_json::Value;
+        use rune_json::Value;
         #[path = "web/a11y/automation_tests.rs"]
         mod automation_tests;
         #[path = "web/a11y/dpr_scroll_tests.rs"]
@@ -4248,7 +4248,7 @@ pub mod web {
             #[allow(unused_imports)]
             pub use rune_runtime::runtime::web::a11y::patch::*;
             #[allow(unused_imports)]
-            use serde_json::{Value, json};
+            use rune_json::{Value, json};
             #[allow(unused_imports)]
             use std::borrow::Cow;
             #[allow(unused_imports)]

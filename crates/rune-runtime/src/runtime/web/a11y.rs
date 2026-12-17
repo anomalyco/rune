@@ -5,7 +5,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-use serde_json::Value;
+use rune_json::Value;
 
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 use super::*;
@@ -434,6 +434,6 @@ impl WebA11yCoreExt for RuntimeCore {
     /// Collect semantic DOM items for the current laid-out scene.
     fn a11y_json(&self) -> String {
         let values: Vec<Value> = self.web_a11y_items().iter().map(A11yItem::to_json).collect();
-        serde_json::to_string(&values).unwrap_or_else(|_| "[]".into())
+        Value::Array(values).to_string()
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use serde_json::json;
+use rune_json::json;
 
 #[test]
 fn inline_relative_and_explicit_href_links_emit_real_hrefs_while_opaque_ids_stay_action_only() {
@@ -43,7 +43,7 @@ fn inline_relative_and_explicit_href_links_emit_real_hrefs_while_opaque_ids_stay
     );
 
     // JSON omits "h" for opaque action links while preserving "p" and "i", and unsafe schemes stay plain text.
-    let json_items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let json_items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let runs = json_items[0]["u"].as_array().expect("runs array");
     let action = runs.iter().find(|r| r["t"] == "Action").expect("opaque link run");
     assert_eq!(action.get("h"), None, "opaque link id must not emit a relative href");
@@ -114,12 +114,12 @@ fn relative_el_href_routes_custom_on_press_and_has_scheme_distinguishes_colons_i
     assert_eq!(wiki.kind, "link");
     assert_eq!(wiki.href.as_deref(), Some("/wiki/Category:Rust"));
 
-    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": chat.path})));
+    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": &chat.path})));
     rt.frame(0.0);
     assert_eq!(rt.state, 1);
 
     // Default relative El::href press does not open an external URL natively.
-    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": wiki.path})));
+    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": &wiki.path})));
     rt.frame(0.0);
     assert!(rt.take_url_requests().is_empty());
 }
@@ -299,13 +299,13 @@ fn non_portal_duplicate_keys_disambiguate_dom_ids_and_scoped_aria_relations() {
     rt.update(|_, tx| tx.focus("tab-a", true));
     rt.frame(0.0);
     let mut cold = A11yMirror::default();
-    let cold_focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut cold).expect("cold focus")).unwrap();
-    assert_eq!((&cold_focus["ct"], &cold_focus["ow"]), (&json!(panel_a_id), &json!(status_a_id)));
+    let cold_focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut cold).expect("cold focus")).unwrap();
+    assert_eq!((&cold_focus["ct"], &cold_focus["ow"]), (&json!(&panel_a_id), &json!(&status_a_id)));
 
     let mut warm = A11yMirror::default();
     assert!(rt.core().web_a11y_patch(&mut warm).is_some());
-    let warm_focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut warm).expect("warm focus")).unwrap();
-    assert_eq!((&warm_focus["ct"], &warm_focus["ow"]), (&json!(panel_a_id), &json!(status_a_id)));
+    let warm_focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut warm).expect("warm focus")).unwrap();
+    assert_eq!((&warm_focus["ct"], &warm_focus["ow"]), (&json!(&panel_a_id), &json!(&status_a_id)));
 }
 
 #[test]
@@ -410,8 +410,8 @@ fn disambiguated_id_avoids_literal_suffix_collision_across_add_and_remove() {
     let mut mirror = A11yMirror::default();
     assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
     assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
-    let warm0: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("warm focus 0")).unwrap();
-    assert_eq!(warm0["ct"], json!(lit1));
+    let warm0: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("warm focus 0")).unwrap();
+    assert_eq!(warm0["ct"], json!(&lit1));
 
     let item_id = |rt: &Runtime<State>, suffix: &str| {
         rt.web_a11y_items()
@@ -433,9 +433,9 @@ fn disambiguated_id_avoids_literal_suffix_collision_across_add_and_remove() {
     assert_eq!(tab_a.aria.controls.as_deref(), Some(lit2.as_str()));
 
     let mut cold = A11yMirror::default();
-    let cold_focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut cold).expect("cold focus 1")).unwrap();
-    let warm_focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("warm focus 1")).unwrap();
-    assert_eq!((&cold_focus["ct"], &warm_focus["ct"]), (&json!(lit2), &json!(lit2)));
+    let cold_focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut cold).expect("cold focus 1")).unwrap();
+    let warm_focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("warm focus 1")).unwrap();
+    assert_eq!((&cold_focus["ct"], &warm_focus["ct"]), (&json!(&lit2), &json!(&lit2)));
 
     // Inserting literal `panel--p<id>-2` as well steps `comp-a/panel` to `-3`.
     rt.update(|s, _| s.literal_keys.push(lit2.clone()));
@@ -583,7 +583,7 @@ fn keyed_descendants_of_pruned_containers_do_not_disambiguate_visible_anchors() 
             .id
     };
     let focus_ct = |rt: &Runtime<bool>, m: &mut A11yMirror| -> String {
-        let v: Value = serde_json::from_str(rt.core().web_a11y_focus(m).expect("focus")).unwrap();
+        let v: Value = rune_json::parse_owned(rt.core().web_a11y_focus(m).expect("focus")).unwrap();
         v["ct"].as_str().expect("aria-controls").to_owned()
     };
     assert_eq!(item_id(&rt, "live-wrap/solo").as_deref(), Some("solo"));

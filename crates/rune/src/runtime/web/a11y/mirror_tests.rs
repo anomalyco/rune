@@ -1,13 +1,13 @@
 //! Headless tests for web DOM accessibility mirror container roles, disabled/busy states,
 //! treeitems with nested actions, range controls (`slider`/`spinbutton`), and focus proxy parity.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;
 use crate::{Cx, El, Env, Runtime, col, el, row, text};
 
 fn items_json<S: 'static>(rt: &Runtime<S>) -> Vec<Value> {
-    serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json")
+    rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("a11y_json array")
 }
 
 fn find_key<'a>(items: &'a [Value], key: &str) -> &'a Value {
@@ -242,7 +242,7 @@ fn disabled_controls_without_on_press_emit_aria_disabled_and_reject_a11y_press()
     let btn = find_key(&items, "btn");
     assert_eq!((&btn["k"], btn.get("dis")), (&json!("button"), Some(&json!(true))));
     let btn_path = btn["p"].as_str().unwrap().to_owned();
-    assert!(!rt.web_a11y_action(&json!({"kind": "a11y_press", "path": btn_path})),
+    assert!(!rt.web_a11y_action(&json!({"kind": "a11y_press", "path": &btn_path})),
         "disabled button must reject a11y_press");
     rt.frame(0.0);
     assert_eq!(rt.state.presses, 0);
@@ -267,7 +267,7 @@ fn disabled_controls_without_on_press_emit_aria_disabled_and_reject_a11y_press()
     let after = items_json(&rt);
     assert_eq!(find_key(&after, "btn").get("dis"), None);
     assert_eq!(find_key(&after, "menu").get("dis"), None);
-    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": btn_path})));
+    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": &btn_path})));
     rt.frame(0.0);
     assert_eq!(rt.state.presses, 1);
 }
@@ -342,7 +342,7 @@ fn tree_preserves_busy_treeitem_and_nested_row_action_as_sibling() {
     let _ = rt.core().web_a11y_patch(&mut mirror).expect("initial patch");
     rt.update(|b, _| *b = false);
     rt.frame(0.0);
-    let patch: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("busy clear patch")).unwrap();
+    let patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("busy clear patch")).unwrap();
     assert_eq!(patch["p"], json!(1));
     let upserts = patch["u"].as_array().expect("upserts");
     assert!(upserts.iter().any(|v| v["p"].as_str().is_some_and(|p| p.ends_with("/src")) && v.get("b").is_none()));
@@ -431,19 +431,19 @@ fn slider_and_spinbutton_export_range_value_text_and_focus_proxy_states() {
     let mut mirror = A11yMirror::default();
     rt.update(|_, tx| tx.focus("vol", true));
     rt.frame(0.0);
-    let f_vol: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus vol")).unwrap();
+    let f_vol: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus vol")).unwrap();
     assert_eq!((&f_vol["o"], &f_vol["t"], &f_vol["rg"], &f_vol["v"], f_vol.get("dis"), f_vol.get("b")),
         (&json!("slider"), &json!("Volume"), &json!([0.0, 100.0, 35.0]), &json!("35%"), None, Some(&json!(true))));
 
     rt.update(|s, _| { s.volume = 70.0; s.locked = true; s.busy = false; });
     rt.frame(0.0);
-    let f_vol2: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus vol updated")).unwrap();
+    let f_vol2: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus vol updated")).unwrap();
     assert_eq!((&f_vol2["rg"], &f_vol2["v"], f_vol2.get("dis"), f_vol2.get("b")),
         (&json!([0.0, 100.0, 70.0]), &json!("70%"), Some(&json!(true)), None));
 
     rt.update(|_, tx| tx.focus("sec-slider", true));
     rt.frame(0.0);
-    let f_sec: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus sec")).unwrap();
+    let f_sec: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus sec")).unwrap();
     assert_eq!((f_sec.get("rg"), f_sec.get("v")), (None, None), "secure focus proxy must omit range and value");
 }
 
@@ -505,7 +505,7 @@ fn live_text_updates_web_a11y_patch_snapshot_focus_and_schedule_without_commit()
     let mut snap_mirror = A11yMirror::default();
     let _ = rt.core().web_a11y_patch(&mut patch_mirror).expect("initial patch");
     let _ = rt.core().web_a11y(&mut snap_mirror).expect("initial snapshot");
-    let f0: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut patch_mirror).expect("initial focus")).unwrap();
+    let f0: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut patch_mirror).expect("initial focus")).unwrap();
     assert_eq!(f0["t"], json!("0"));
     assert!(rt.core().web_a11y_patch(&mut patch_mirror).is_none());
     assert!(rt.core().web_a11y(&mut snap_mirror).is_none());
@@ -522,14 +522,14 @@ fn live_text_updates_web_a11y_patch_snapshot_focus_and_schedule_without_commit()
         matches!(ev, crate::runtime::web_a11y::schedule::ScheduleEvent::Frame { dirty: true, scrolling: false, .. }),
         "expected dirty frame event after LiveText change, got {ev:?}",
     );
-    let patch: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut patch_mirror).expect("clock patch")).unwrap();
+    let patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut patch_mirror).expect("clock patch")).unwrap();
     let upserts = patch["u"].as_array().expect("upserts");
     let clock_upsert = upserts.iter().find(|v| v["p"].as_str().is_some_and(|p| p.ends_with("/clock")))
         .unwrap_or_else(|| panic!("missing clock upsert: {patch}"));
     assert_eq!(clock_upsert["t"], json!("00:01"));
     assert_eq!(clock_upsert.get("lv"), None, "plain LiveText must carry no aria-live");
 
-    let snap: Vec<Value> = serde_json::from_str(rt.core().web_a11y(&mut snap_mirror).expect("clock snapshot")).unwrap();
+    let snap: Vec<Value> = rune_json::parse_owned(rt.core().web_a11y(&mut snap_mirror).expect("clock snapshot")).unwrap().into_array().unwrap();
     assert_eq!(find_key(&snap, "clock")["t"], json!("00:01"));
     assert!(rt.core().web_a11y_focus(&mut patch_mirror).is_none(), "unrelated LiveText must not re-emit focus proxy");
 
@@ -547,7 +547,7 @@ fn live_text_updates_web_a11y_patch_snapshot_focus_and_schedule_without_commit()
     status.set("working for 12s");
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.stats.commits, commits);
-    let patch: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut patch_mirror).expect("status patch")).unwrap();
+    let patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut patch_mirror).expect("status patch")).unwrap();
     let upserts = patch["u"].as_array().expect("status upserts");
     let status_upsert = upserts.iter().find(|v| v["p"].as_str().is_some_and(|p| p.ends_with("/status")))
         .unwrap_or_else(|| panic!("missing status upsert: {patch}"));
@@ -557,12 +557,12 @@ fn live_text_updates_web_a11y_patch_snapshot_focus_and_schedule_without_commit()
     count.set("42");
     rt.frame(4.0 / 60.0);
     assert_eq!(rt.stats.commits, commits);
-    let patch: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut patch_mirror).expect("btn patch")).unwrap();
+    let patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut patch_mirror).expect("btn patch")).unwrap();
     let upserts = patch["u"].as_array().expect("btn upserts");
     let btn_upsert = upserts.iter().find(|v| v["p"].as_str().is_some_and(|p| p.ends_with("/btn")))
         .unwrap_or_else(|| panic!("missing btn upsert: {patch}"));
     assert_eq!(btn_upsert["t"], json!("42"));
-    let f1: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut patch_mirror).expect("focus proxy update")).unwrap();
+    let f1: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut patch_mirror).expect("focus proxy update")).unwrap();
     assert_eq!(f1["t"], json!("42"));
 
     // Per-frame LiveText ticks in app mode coalesce into one off-rAF idle flush without timer churn.
@@ -585,7 +585,7 @@ fn live_text_updates_web_a11y_patch_snapshot_focus_and_schedule_without_commit()
     let idle_ev = rt.core().web_a11y_idle_event(attempt, t0 + std::time::Duration::from_millis(20));
     let eff3: Vec<_> = crate::runtime::web_a11y::schedule::step(&mut seq, &mut sched, idle_ev).into_iter().collect();
     assert_eq!(eff3, vec![crate::runtime::web_a11y::schedule::ScheduleEffect::FlushNow]);
-    let coalesced: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut patch_mirror).expect("coalesced patch")).unwrap();
+    let coalesced: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut patch_mirror).expect("coalesced patch")).unwrap();
     let coalesced_clock = coalesced["u"].as_array().unwrap().iter()
         .find(|v| v["p"].as_str().is_some_and(|p| p.ends_with("/clock")))
         .unwrap_or_else(|| panic!("missing coalesced clock upsert: {coalesced}"));
@@ -645,7 +645,7 @@ fn rtl_root_emits_dir_only_on_flips_and_logical_text_alignment() {
     rt.frame(0.0);
 
     let mut mirror = A11yMirror::default();
-    let first: Value = serde_json::from_str(
+    let first: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("initial RTL patch"),
     ).unwrap();
     assert_eq!(first["dir"], "rtl");
@@ -673,7 +673,7 @@ fn rtl_root_emits_dir_only_on_flips_and_logical_text_alignment() {
     // Flipping the root back to LTR updates root dir and clears redundant child dir attributes.
     rt.update(|rtl, _| *rtl = false);
     rt.frame(0.0);
-    let flipped: Value = serde_json::from_str(
+    let flipped: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("LTR flip patch"),
     ).unwrap();
     assert_eq!(flipped["dir"], "ltr");
@@ -693,7 +693,7 @@ fn root_lang_tracks_active_text_system_language_and_clears_cleanly() {
     rt.frame(0.0);
     let mut mirror = A11yMirror::default();
 
-    let initial: Value = serde_json::from_str(
+    let initial: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("initial patch"),
     ).unwrap();
     assert_eq!(initial["dir"], "ltr");
@@ -703,7 +703,7 @@ fn root_lang_tracks_active_text_system_language_and_clears_cleanly() {
     // Setting language on the text system triggers a compact root-only lang patch.
     let ar = crate::text::Language::parse("ar-EG").ok();
     rt.core_mut().text.set_language(ar);
-    let set_ar: Value = serde_json::from_str(
+    let set_ar: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("lang set patch"),
     ).unwrap();
     assert_eq!(set_ar["lang"], "ar-EG");
@@ -714,14 +714,14 @@ fn root_lang_tracks_active_text_system_language_and_clears_cleanly() {
     // Changing language emits only the new BCP 47 tag.
     let he = crate::text::Language::parse("he-IL").ok();
     rt.core_mut().text.set_language(he);
-    let set_he: Value = serde_json::from_str(
+    let set_he: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("lang change patch"),
     ).unwrap();
     assert_eq!(set_he["lang"], "he-IL");
 
     // Clearing language emits empty string so bridge.js removes the lang attribute.
     rt.core_mut().text.set_language(None);
-    let cleared: Value = serde_json::from_str(
+    let cleared: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("lang clear patch"),
     ).unwrap();
     assert_eq!(cleared["lang"], "");
@@ -848,27 +848,27 @@ fn unfocused_text_inputs_areas_and_passwords_mirror_states_omit_secrets_and_hide
     // it from the mirror (zero duplicate textbox), while disabled fields ignore a11y_press.
     let mut mirror = A11yMirror::default();
     let _ = rt.core().web_a11y_patch(&mut mirror);
-    assert!(!rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_press", "path": dis["p"] })));
+    assert!(!rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_press", "path": &dis["p"] })));
 
-    assert!(rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_press", "path": reason["p"] })));
+    assert!(rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_press", "path": &reason["p"] })));
     rt.frame(0.0);
     assert!(rt.state.reason.focused, "a11y_press on mirrored textbox focuses the field");
-    let patch: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("focus hides mirror textbox")).unwrap();
+    let patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("focus hides mirror textbox")).unwrap();
     assert!(patch["d"].as_array().is_some_and(|d| d.iter().any(|k| k == &json!(format!("div:{}", reason["p"].as_str().unwrap())))),
         "focused textbox is deleted from [data-rune-a11y] patch: {patch}");
     let after_focus = items_json(&rt);
     assert!(after_focus.iter().all(|v| v["p"] != reason["p"]), "focused field omitted from mirror");
-    let focus_item: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
+    let focus_item: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
     assert_eq!((&focus_item["o"], &focus_item["t"], focus_item.get("ml"), focus_item.get("ph")),
         (&json!("textbox"), &json!("Reason"), Some(&json!(true)), Some(&json!("Explain why"))));
 
     // Focusing password field emits sec:true with zero secret leakage and restores Reason to mirror.
-    assert!(rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_press", "path": pw["p"] })));
+    assert!(rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_press", "path": &pw["p"] })));
     rt.frame(0.0);
     assert!(rt.state.pw.focused);
     let pw_focus_str = rt.core().web_a11y_focus(&mut mirror).expect("password focus item").to_owned();
     assert!(!pw_focus_str.contains("hunter2secret") && !pw_focus_str.contains('•'));
-    let pw_focus: Value = serde_json::from_str(&pw_focus_str).unwrap();
+    let pw_focus: Value = rune_json::parse_owned(&pw_focus_str).unwrap();
     assert_eq!((&pw_focus["o"], &pw_focus["t"], pw_focus.get("sec"), pw_focus.get("v"), pw_focus.get("rq")),
         (&json!("textbox"), &json!("Password"), Some(&json!(true)), None, Some(&json!(true))));
     let after_pw = items_json(&rt);
@@ -937,18 +937,18 @@ fn secure_editable_combobox_strips_combobox_metadata_suggestions_and_focus_deleg
     //    suggestion options or leaking value, mask, expanded, or autocomplete/popup attributes.
     let mut mirror = A11yMirror::default();
     let _ = rt.core().web_a11y_patch(&mut mirror);
-    assert!(rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_press", "path": sec["p"] })));
+    assert!(rt.core_mut().web_a11y_action(&json!({ "kind": "a11y_press", "path": &sec["p"] })));
     rt.frame(0.0);
     assert!(rt.state.secret.focused);
 
     let after = rt.a11y_json();
     assert!(!after.contains("hunter2") && !after.contains('•'), "focused mirror must not leak: {after}");
-    let after_items: Vec<Value> = serde_json::from_str(&after).unwrap();
+    let after_items: Vec<Value> = rune_json::parse_owned(&after).unwrap().into_array().unwrap();
     assert!(after_items.iter().all(|v| v["p"] != sec["p"]), "focused secure combobox omitted from mirror");
 
     let focus_str = rt.core().web_a11y_focus(&mut mirror).expect("password focus proxy").to_owned();
     assert!(!focus_str.contains("hunter2") && !focus_str.contains('•'), "focus proxy must not leak: {focus_str}");
-    let focus: Value = serde_json::from_str(&focus_str).unwrap();
+    let focus: Value = rune_json::parse_owned(&focus_str).unwrap();
     assert_eq!(
         (&focus["o"], &focus["t"], focus.get("sec"), focus.get("rq"), focus.get("ph")),
         (&json!("textbox"), &json!("Secret"), Some(&json!(true)), Some(&json!(true)), Some(&json!("Enter secret"))),

@@ -642,7 +642,7 @@ fn web_key_and_base_table_matches_chrome_and_native_across_layouts() {
                 true
             });
             rt.frame(0.0);
-            rt.web_key(&serde_json::json!({
+            rt.web_key(&rune_json::json!({
                 "kind": "key",
                 "key": case.dom_key,
                 "code": case.dom_code,

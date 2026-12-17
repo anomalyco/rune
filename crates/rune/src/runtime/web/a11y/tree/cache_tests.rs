@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::super::super::patch::PatchState;
 use super::super::super::{A11yItem, A11yMirror};
@@ -24,8 +24,8 @@ impl MirrorModel {
         let mut fresh = PatchState::default();
         let mut model = Self { dir: Some(dir.to_owned()), ..Self::default() };
         if let Some(patch) = fresh.diff(items) {
-            let raw = serde_json::to_string(&patch).expect("serialize full patch");
-            let round: Value = serde_json::from_str(&raw).expect("parse full patch");
+            let raw = rune_json::to_string(&patch).expect("serialize full patch");
+            let round: Value = rune_json::parse_owned(&raw).expect("parse full patch");
             model.apply_patch(&round);
         }
         model
@@ -112,7 +112,7 @@ fn sync_and_check<S: 'static>(
     let patch = rt
         .core()
         .web_a11y_patch(mirror)
-        .map(|raw| serde_json::from_str::<Value>(raw).expect("valid patch json"));
+        .map(|raw| rune_json::parse_owned(raw).expect("valid patch json"));
     if let Some(p) = &patch {
         model.apply_patch(p);
     }
@@ -210,7 +210,7 @@ fn typing_in_1000_row_thread_rebuilds_zero_messages_and_skips_patch_diff() {
         rt.frame(1.0 / 60.0);
         let patch = sync_and_check(&rt, &mut auto_mirror, &mut auto_model, &format!("auto-{k}"));
         let p = patch.expect("automation keystroke emits textbox value upsert");
-        assert_eq!(p["u"].as_array().map(Vec::len), Some(1));
+        assert_eq!(p["u"].as_array().map(<[Value]>::len), Some(1));
         assert_eq!(auto_mirror.tree_cache.last_stats().items_rebuilt, 1);
         let ps = auto_mirror.patch.last_stats();
         assert_eq!((ps.tier, ps.sent_compared, ps.orders_rebuilt), (2, 1, 0));
@@ -283,7 +283,7 @@ fn touch_and_wheel_scroll_settle_on_long_thread_rebuilds_only_scroller_and_stick
     srt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 160.0));
     srt.frame(0.0);
     let sp = sync_and_check(&srt, &mut sm, &mut smod, "sticky-scroll").expect("sticky patch");
-    assert_eq!(sp["u"].as_array().map(Vec::len), Some(2));
+    assert_eq!(sp["u"].as_array().map(<[Value]>::len), Some(2));
     let sws = sm.tree_cache.last_stats();
     let sps = sm.patch.last_stats();
     assert_eq!((sws.items_rebuilt, sps.tier, sps.sent_compared, sps.orders_rebuilt), (2, 2, 2, 0));
@@ -345,7 +345,7 @@ fn streaming_tokens_in_1000_row_thread_rebuilds_only_active_message() {
         rt.update(|s, _| { s.rev = k; s.active = format!("tok {k}"); });
         rt.frame(1.0 / 60.0);
         let patch = sync_and_check(&rt, &mut mirror, &mut model, &format!("stream-{k}")).expect("stream patch");
-        assert_eq!(patch["u"].as_array().map(Vec::len), Some(1));
+        assert_eq!(patch["u"].as_array().map(<[Value]>::len), Some(1));
         let ws = mirror.tree_cache.last_stats();
         let ps = mirror.patch.last_stats();
         assert_eq!((ws.items_rebuilt, ps.tier, ps.sent_compared, ps.orders_rebuilt), (1, 2, 1, 0));

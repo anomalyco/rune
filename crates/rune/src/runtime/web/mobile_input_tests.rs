@@ -1,5 +1,5 @@
 use super::*;
-use serde_json::json;
+use rune_json::json;
 
 #[test]
 fn enter_key_hint_variants_html_tokens_and_size_locks() {

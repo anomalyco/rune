@@ -2,7 +2,7 @@
 //! `--html` static export, the web accessibility mirror (snapshot + incremental patches), and
 //! focused text-input proxies.
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::app::{DEFAULT_TEST_ID_ATTRIBUTE, normalize_test_id_attribute};
 use crate::runtime::web_a11y::A11yMirror;
@@ -15,7 +15,7 @@ use crate::{
 };
 
 fn items_json<S: 'static>(rt: &Runtime<S>) -> Vec<Value> {
-    serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json")
+    rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("a11y_json array")
 }
 
 fn find_key<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
@@ -159,7 +159,7 @@ fn element_info_and_tree_json_report_test_id_and_allow_duplicates() {
     let tree_els = tree["elements"].as_array().expect("tree elements array");
     let tree_rows: Vec<_> = tree_els
         .iter()
-        .filter(|e| e.get("testId").and_then(Value::as_str) == Some("row"))
+        .filter(|e| e.get("testId").and_then(|v| v.as_str()) == Some("row"))
         .collect();
     assert_eq!(tree_rows.len(), 2, "duplicate testId entries in --tree JSON");
     assert_eq!(tree_rows[0]["key"], "r0");
@@ -167,7 +167,7 @@ fn element_info_and_tree_json_report_test_id_and_allow_duplicates() {
 
     let untagged = tree_els
         .iter()
-        .find(|e| e.get("key").and_then(Value::as_str) == Some("r2"))
+        .find(|e| e.get("key").and_then(|v| v.as_str()) == Some("r2"))
         .expect("untagged row in --tree JSON");
     assert!(untagged.get("testId").is_none(), "elements without test_id omit testId in --tree JSON");
 }
@@ -382,21 +382,21 @@ fn web_mirror_patch_updates_and_removes_test_id() {
     let mut rt = Runtime::new(State { tag: Some("first") }, view, (200.0, 100.0), Env::default());
     let mut mirror = A11yMirror::default();
     rt.frame(0.0);
-    let p1: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
+    let p1: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
     let upserts = p1["u"].as_array().expect("upserts");
     assert!(upserts.iter().any(|u| u["p"].as_str().is_some_and(|p| p.ends_with("/box")) && u["ti"] == "first"));
 
     // Change test_id -> patch upserts the div with new ti
     rt.update(|s, _| s.tag = Some("second"));
     rt.frame(0.0);
-    let p2: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("change patch")).unwrap();
+    let p2: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("change patch")).unwrap();
     let upserts2 = p2["u"].as_array().expect("upserts2");
     assert!(upserts2.iter().any(|u| u["p"].as_str().is_some_and(|p| p.ends_with("/box")) && u["ti"] == "second"));
 
     // Clear test_id -> unmirrored wrapper div is removed cleanly
     rt.update(|s, _| s.tag = None);
     rt.frame(0.0);
-    let p3: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("remove patch")).unwrap();
+    let p3: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("remove patch")).unwrap();
     let deleted = p3["d"].as_array().expect("deleted");
     assert!(deleted.iter().any(|k| k.as_str().is_some_and(|k| k.ends_with("/box"))));
 }
@@ -499,7 +499,7 @@ fn focused_textbox_moves_test_id_to_input_proxy_and_never_duplicates_on_canvas_f
     rt.frame(0.0);
     let items = items_json(&rt);
     assert!(find_key(&items, "email").is_none(), "focused email must be omitted from mirror");
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut a11y_mirror).expect("email focus")).unwrap();
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut a11y_mirror).expect("email focus")).unwrap();
     assert_eq!(focus["o"], "textbox");
     assert_eq!(focus["ti"], "email-input");
     rt.core().web_context(&mut edit_mirror);
@@ -511,7 +511,7 @@ fn focused_textbox_moves_test_id_to_input_proxy_and_never_duplicates_on_canvas_f
     let items = items_json(&rt);
     assert!(find_key(&items, "pw").is_none(), "focused password must be omitted from mirror");
     assert_eq!(find_key(&items, "email").expect("unfocused email back")["ti"], "email-input");
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut a11y_mirror).expect("pw focus")).unwrap();
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut a11y_mirror).expect("pw focus")).unwrap();
     assert_eq!(focus["o"], "textbox");
     assert_eq!(focus["sec"], true);
     assert_eq!(focus["ti"], "password-input");
@@ -525,7 +525,7 @@ fn focused_textbox_moves_test_id_to_input_proxy_and_never_duplicates_on_canvas_f
     let items = items_json(&rt);
     assert!(find_key(&items, "pal").is_none(), "focused palette input omitted from mirror");
     assert_eq!(find_key(&items, "opt-1").expect("opt-1 stays mirrored")["ti"], "palette-opt");
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut a11y_mirror).expect("pal focus")).unwrap();
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut a11y_mirror).expect("pal focus")).unwrap();
     assert_eq!(focus["o"], "option");
     assert_eq!(focus["fti"], "palette-input");
     assert!(focus.get("ti").is_none(), "active-descendant canvas focus proxy must not duplicate option ti");
@@ -535,7 +535,7 @@ fn focused_textbox_moves_test_id_to_input_proxy_and_never_duplicates_on_canvas_f
     rt.frame(0.0);
     let items = items_json(&rt);
     assert_eq!(find_key(&items, "combo").expect("combo stays mirrored")["ti"], "fruit-combo");
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut a11y_mirror).expect("combo focus")).unwrap();
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut a11y_mirror).expect("combo focus")).unwrap();
     assert_eq!(focus["o"], "combobox");
     assert!(focus.get("ti").is_none(), "mirrored combobox must not duplicate ti on focus proxy");
     assert!(focus.get("fti").is_none());
@@ -545,7 +545,7 @@ fn focused_textbox_moves_test_id_to_input_proxy_and_never_duplicates_on_canvas_f
     // 6. Focus button: stays mirrored in a11y_json, canvas focus proxy omits ti.
     rt.update(|_, tx| tx.focus("save", false));
     rt.frame(0.0);
-    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut a11y_mirror).expect("save focus")).unwrap();
+    let focus: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut a11y_mirror).expect("save focus")).unwrap();
     assert_eq!(focus["o"], "button");
     assert!(focus.get("ti").is_none(), "focused button must not duplicate ti on canvas focus proxy");
 

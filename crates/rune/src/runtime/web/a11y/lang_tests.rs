@@ -1,11 +1,11 @@
 //! Headless web DOM accessibility mirror tests for `El::lang` and `El::span_lang`.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::{Cx, El, Env, Runtime, TextEdit, TextStyle, col, el, row, text, text_input};
 
 fn items_json<S: 'static>(rt: &Runtime<S>) -> Vec<Value> {
-    serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json")
+    rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("a11y_json array")
 }
 
 fn find_key<'a>(items: &'a [Value], key: &str) -> &'a Value {

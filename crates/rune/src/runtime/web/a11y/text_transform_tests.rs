@@ -1,4 +1,4 @@
-use serde_json::Value;
+use rune_json::Value;
 
 use super::*;
 use crate::{Cx, El, Env, InlineImage, Key, KeyEvent, Link, Mods, Pixels, Runtime, TextCase, TextStyle, col, rich, row, text};
@@ -36,7 +36,7 @@ fn plain_text_keeps_six_field_font_json_uncopied_stripping_and_inline_merge() {
     let mut rt = Runtime::new((), view, (420.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let json: Vec<Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let json: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let code = json.iter().find(|v| v["p"].as_str().is_some_and(|p| p.ends_with("code"))).expect("code item");
     assert_eq!(code["t"], "run ls now");
     assert_eq!(code["f"].as_array().expect("font array").len(), 6, "plain text keeps 6-element font array");
@@ -56,14 +56,14 @@ fn plain_text_keeps_six_field_font_json_uncopied_stripping_and_inline_merge() {
         rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
         rt.frame(0.0);
     }
-    let inside: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus inside uncopied")).unwrap();
+    let inside: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus inside uncopied")).unwrap();
     assert_eq!(inside["sel"]["a"], 4);
     assert_eq!(inside["sel"]["f"], 4);
     for _ in 0..2 {
         rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
         rt.frame(0.0);
     }
-    let after_l: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus after l")).unwrap();
+    let after_l: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus after l")).unwrap();
     assert_eq!(after_l["sel"]["a"], 5);
     assert_eq!(after_l["sel"]["f"], 5);
 }
@@ -166,21 +166,21 @@ fn cased_text_emits_authored_text_and_css_text_transform_in_mirror_and_patches()
 
     // PatchState emits 7-element "f" for Uppercase -> Lowercase -> 6-element "f" for None.
     let mut mirror = A11yMirror::default();
-    let p1: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
+    let p1: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
     let f1 = p1["u"].as_array().unwrap().iter().find(|v| v["p"].as_str().unwrap().ends_with("dyn")).unwrap()["f"].as_array().unwrap();
     assert_eq!(f1.len(), 7);
     assert_eq!(f1[6], "uppercase");
 
     rt.update(|s, _| s.case = Some(TextCase::Lowercase));
     rt.frame(0.0);
-    let p2: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("lowercase patch")).unwrap();
+    let p2: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("lowercase patch")).unwrap();
     let f2 = p2["u"].as_array().unwrap().iter().find(|v| v["p"].as_str().unwrap().ends_with("dyn")).unwrap()["f"].as_array().unwrap();
     assert_eq!(f2.len(), 7);
     assert_eq!(f2[6], "lowercase");
 
     rt.update(|s, _| s.case = None);
     rt.frame(0.0);
-    let p3: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("clear case patch")).unwrap();
+    let p3: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("clear case patch")).unwrap();
     let f3 = p3["u"].as_array().unwrap().iter().find(|v| v["p"].as_str().unwrap().ends_with("dyn")).unwrap()["f"].as_array().unwrap();
     assert_eq!(f3.len(), 6, "clearing TextCase restores 6-element font array");
 }
@@ -229,7 +229,7 @@ fn caret_browse_utf16_offsets_align_with_cased_and_uncopied_authored_dom_text() 
     let mut seen = Vec::new();
     for _ in 0..30 {
         if let Some(json) = rt.core().web_a11y_focus(&mut mirror) {
-            let v: Value = serde_json::from_str(json).unwrap();
+            let v: Value = rune_json::parse_owned(json).unwrap();
             let a = v["sel"]["a"].as_u64().expect("sel.a") as usize;
             let f = v["sel"]["f"].as_u64().expect("sel.f") as usize;
             assert_eq!(a, f);

@@ -138,7 +138,7 @@ fn link_rect_matches_first_drawn_box_across_pointer_touch_keyboard_and_a11y() {
     approx_rect(got.expect("a11y click link_rect"), want, "a11y click");
 
     // 7. Web accessibility mirror a11y_link.
-    assert!(rt.web_a11y_action(&serde_json::json!({
+    assert!(rt.web_a11y_action(&rune_json::json!({
         "kind": "a11y_link",
         "path": doc_path.as_str(),
         "link": 0,

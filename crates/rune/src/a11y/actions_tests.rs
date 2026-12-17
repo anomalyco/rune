@@ -724,7 +724,7 @@ fn delegated_a11y_action_unkeyed_target_uses_path_and_toggling_updates_link() {
 
 #[test]
 fn delegated_a11y_action_mirrors_and_dispatches_on_web() {
-    use serde_json::json;
+    use rune_json::json;
 
     struct WebList {
         log: Vec<(String, Ak)>,
@@ -775,7 +775,7 @@ fn delegated_a11y_action_mirrors_and_dispatches_on_web() {
 
     let opt_path = opt.path.clone();
     let tree_path = tree_item.path.clone();
-    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": opt_path})));
+    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": &opt_path})));
     assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": tree_path})));
     // Disabled option rejects web a11y press.
     let disabled_path = opt_path.replace("o1", "o2");
