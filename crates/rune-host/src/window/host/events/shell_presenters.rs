@@ -21,15 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(target_os = "macos")]
 use rune_transfer::clipboard::ClipboardImage;
 
-#[cfg(any(
-    test, feature = "test-hooks",
-    all(
-        unix,
-        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-    )
-))]
-use rune_transfer::drag_out::{DragImage, DragItem};
-use rune_transfer::drag_out::{DragOutStart, DragOutcome};
+use rune_transfer::drag_out::{DragImage, DragItem, DragOutStart, DragOutcome};
 use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
