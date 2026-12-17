@@ -364,9 +364,9 @@ fn headless_frames_delivers_in_process_without_ffmpeg_or_out_dir() {
     assert_eq!(px(2), [true, false, false, true], "step 4 should be red");
     assert_eq!(px(3), [false, true, false, true], "step 5 should be green");
 
-    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&clip).unwrap()).unwrap();
+    let meta = rune_json::parse_owned(&std::fs::read_to_string(&clip).unwrap()).unwrap();
     assert_eq!(meta["framesWritten"], 4);
-    assert_eq!(meta["pixelSize"], serde_json::json!([40, 24]));
+    assert_eq!(meta["pixelSize"], rune_json::json!([40, 24]));
 }
 
 #[test]

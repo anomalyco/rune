@@ -379,7 +379,7 @@ mod integration {
         let out0 = dir.path().join("out0.png");
         std::fs::write(
             &ok_plan,
-            serde_json::json!([{ "story": "Motion/Slide", "out": out0 }]).to_string(),
+            rune_json::json!([{ "story": "Motion/Slide", "out": out0.to_string_lossy() }]).to_string(),
         ).unwrap();
         let no_pg_spec = AppSpec::new("nopg", (320.0, 200.0), GalleryState::default, gallery_view);
         let err = App::new(no_pg_spec)
@@ -394,9 +394,9 @@ mod integration {
         let out1 = dir.path().join("out1.png");
         std::fs::write(
             &bad_story,
-            serde_json::json!([
-                { "story": "Motion/Slide", "out": out0 },
-                { "story": "Does/NotExist", "out": out1 }
+            rune_json::json!([
+                { "story": "Motion/Slide", "out": out0.to_string_lossy() },
+                { "story": "Does/NotExist", "out": out1.to_string_lossy() }
             ]).to_string(),
         ).unwrap();
         let err = make_app(Default::default(), Default::default())
@@ -410,9 +410,9 @@ mod integration {
         let bad_var = dir.path().join("bad-var.json");
         std::fs::write(
             &bad_var,
-            serde_json::json!([
-                { "story": "Motion/Slide", "variant": "Big", "out": out0 },
-                { "story": "Motion/Slide", "variant": "Giant", "out": out1 }
+            rune_json::json!([
+                { "story": "Motion/Slide", "variant": "Big", "out": out0.to_string_lossy() },
+                { "story": "Motion/Slide", "variant": "Giant", "out": out1.to_string_lossy() }
             ]).to_string(),
         ).unwrap();
         let err = make_app(Default::default(), Default::default())
@@ -444,7 +444,7 @@ mod integration {
         let p_own_fresh = dir.path().join("own_fresh.png");
 
         let plan_path = dir.path().join("plan.json");
-        let plan = serde_json::json!([
+        let plan = rune_json::json!([
             // Multi-at array (intentionally unsorted -> sorted to [0.0, 0.4] on one stage).
             {
                 "story": "Motion/Slide",
@@ -453,7 +453,7 @@ mod integration {
                 "fps": 20,
                 "theme": "dark",
                 "at": [0.4, 0.0],
-                "out": [p_slide_t1, p_slide_t0]
+                "out": [p_slide_t1.to_string_lossy(), p_slide_t0.to_string_lossy()]
             },
             // Rewinding `at` to 0.0 resets the stage fresh.
             {
@@ -463,7 +463,7 @@ mod integration {
                 "fps": 20,
                 "theme": "dark",
                 "at": 0.0,
-                "out": p_slide_back
+                "out": p_slide_back.to_string_lossy()
             },
             // Light theme flip on same story.
             {
@@ -471,7 +471,7 @@ mod integration {
                 "stage": "320x200",
                 "scale": 2,
                 "theme": "light",
-                "out": p_slide_light
+                "out": p_slide_light.to_string_lossy()
             },
             // Variant "Big" (40 pt) with keyed crop + text_scale 1.5 -> 60 pt at 1x = 60x60 px.
             {
@@ -481,7 +481,7 @@ mod integration {
                 "scale": 1,
                 "text_scale": 1.5,
                 "crop": "puck",
-                "out": p_slide_big_puck
+                "out": p_slide_big_puck.to_string_lossy()
             },
             // Omitting variant & text_scale resets back to variant 0 (20 pt) and text_scale 1.0 -> 40x40 px at 2x.
             {
@@ -489,7 +489,7 @@ mod integration {
                 "stage": [300, 180],
                 "scale": 2,
                 "crop": "puck",
-                "out": p_slide_default_puck
+                "out": p_slide_default_puck.to_string_lossy()
             },
             // `prefer` override applies to this shot and does not leak to the next.
             {
@@ -497,13 +497,13 @@ mod integration {
                 "stage": "240x160",
                 "scale": 1,
                 "prefer": "reduce-motion",
-                "out": p_slide_rm
+                "out": p_slide_rm.to_string_lossy()
             },
             {
                 "story": "Static/Card",
                 "stage": "240x160",
                 "scale": 1,
-                "out": p_slide_reset
+                "out": p_slide_reset.to_string_lossy()
             },
             // Explicit rect crop relative to the stage (not the private sidebar widths).
             {
@@ -511,7 +511,7 @@ mod integration {
                 "stage": "240x160",
                 "scale": 1,
                 "crop": [0, 0, 50, 40],
-                "out": p_slide_rect
+                "out": p_slide_rect.to_string_lossy()
             },
             // whole_window includes custom (220 + 280 + 2) pt columns around a 240 pt stage = 742x160 at 1x.
             {
@@ -519,7 +519,7 @@ mod integration {
                 "stage": "240x160",
                 "scale": 1,
                 "whole_window": true,
-                "out": p_slide_whole
+                "out": p_slide_whole.to_string_lossy()
             },
             // Own-state Story: forward step reuses ONE init, rewinding re-inits fresh.
             {
@@ -529,7 +529,7 @@ mod integration {
                 "scale": 1,
                 "fps": 20,
                 "at": 0.0,
-                "out": p_own_t0
+                "out": p_own_t0.to_string_lossy()
             },
             {
                 "story": "Own/Counter",
@@ -538,7 +538,7 @@ mod integration {
                 "scale": 1,
                 "fps": 20,
                 "at": 0.3,
-                "out": p_own_t1
+                "out": p_own_t1.to_string_lossy()
             },
             {
                 "story": "Own/Counter",
@@ -546,7 +546,7 @@ mod integration {
                 "scale": 1,
                 "fps": 20,
                 "at": 0.0,
-                "out": p_own_fresh
+                "out": p_own_fresh.to_string_lossy()
             }
         ]);
         std::fs::write(&plan_path, plan.to_string()).unwrap();
@@ -644,9 +644,9 @@ mod integration {
         let plan_path = dir.path().join("plan.json");
         std::fs::write(
             &plan_path,
-            serde_json::json!([
-                { "story": "Motion/Slide", "stage": "120x80", "scale": 1, "out": out_a },
-                { "story": "Static/Card", "stage": "160x90", "scale": 1, "out": out_b }
+            rune_json::json!([
+                { "story": "Motion/Slide", "stage": "120x80", "scale": 1, "out": out_a.to_string_lossy() },
+                { "story": "Static/Card", "stage": "160x90", "scale": 1, "out": out_b.to_string_lossy() }
             ]).to_string(),
         ).unwrap();
 

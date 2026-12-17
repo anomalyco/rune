@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
 use crate::runtime::{Env, Runtime, SharedState};
@@ -283,7 +283,7 @@ fn shared_window_startup_syncs_mutations_both_ways_in_headless() {
     let px = img.get_pixel(70, 45).0;
     assert!(px[2] > 245 && px[0] < 10 && px[1] < 10, "inspector shows BLUE after mutations: {px:?}");
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "Inspector Panel");
     let keys: Vec<&str> = tree_json["elements"]
         .as_array()
@@ -406,7 +406,7 @@ fn shared_window_runtime_open_via_tx_close_and_reopen_in_headless() {
     let px = img.get_pixel(140, 100).0;
     assert!(px[1] > 245 && px[0] < 10 && px[2] < 10, "main rendered GREEN for count 23: {px:?}");
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     let keys: Vec<&str> = tree_json["elements"]
         .as_array()
         .unwrap()
@@ -458,7 +458,7 @@ fn shared_window_app_handle_open_and_update_syncs_peers() {
     let px = img.get_pixel(50, 30).0;
     assert!(px[0] > 245 && px[1] > 245 && px[2] < 10, "inspector shows YELLOW after handle.update: {px:?}");
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "Handle Inspector");
     let keys: Vec<&str> = tree_json["elements"]
         .as_array()
@@ -891,7 +891,7 @@ fn shared_window_headless_primary_and_runtime_opened_windows_see_distinct_window
     assert_eq!(*log.close_requests.lock().unwrap(), vec![Some("panel-a".into())]);
     assert_eq!(*log.closes.lock().unwrap(), vec![Some("panel-a".into())]);
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     let keys: Vec<&str> = tree_json["elements"]
         .as_array()
         .unwrap()

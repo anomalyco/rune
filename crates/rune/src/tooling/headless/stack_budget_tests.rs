@@ -62,7 +62,7 @@ fn headless_pool_runs_on_2mib_thread_stack() {
             app.args(["--tree", tree_path.to_str().unwrap()].map(String::from))
                 .try_run()
                 .expect("multi-window + overlay --tree run must complete on a 2 MiB thread");
-            let tree: serde_json::Value = serde_json::from_str(
+            let tree: rune_json::Value = rune_json::parse_owned(
                 &std::fs::read_to_string(&tree_path).expect("tree JSON must exist"),
             )
             .expect("tree JSON must parse");

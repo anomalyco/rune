@@ -70,9 +70,58 @@ impl Tally {
     }
 }
 
-/// Streams one log line without a per-step `serde_json::Value` tree, keys in the sorted order
-/// `serde_json::json!` printed them in: `differ` and `worst` are `null` when nothing was compared,
-/// and a `worst` that isn't finite is `"inf"`.
+struct IoSink<'a> {
+    out: &'a mut dyn std::io::Write,
+    err: std::io::Result<()>,
+}
+
+impl rune_json::JsonSink for IoSink<'_> {
+    fn push_str(&mut self, s: &str) {
+        if self.err.is_ok() {
+            self.err = self.out.write_all(s.as_bytes());
+        }
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if self.err.is_ok() {
+            let mut buf = [0u8; 4];
+            self.err = self.out.write_all(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+}
+
+fn format_row(
+    sink: &mut IoSink<'_>,
+    t: f64,
+    input: bool,
+    why: &str,
+    checked: Option<(usize, f32)>,
+) -> Result<(), rune_json::JsonError> {
+    let mut w = rune_json::JsonWriter::compact(sink);
+    w.begin_object()?;
+    match checked {
+        Some((n, _)) => w.field_u64("differ", n as u64)?,
+        None => w.field_null("differ")?,
+    }
+    w.field_bool("input", input)?;
+    if t.is_finite() {
+        w.field_f64("t", t)?;
+    } else {
+        w.field_null("t")?;
+    }
+    w.field_str("why", why)?;
+    match checked {
+        None => w.field_null("worst")?,
+        Some((_, d)) if d.is_finite() => w.field_f64("worst", f64::from(d))?,
+        Some(_) => w.field_str("worst", "inf")?,
+    }
+    w.end_object()?;
+    w.finish()
+}
+
+/// Streams one log line without a per-step `rune_json::Value` tree, with keys in sorted ASCII
+/// order: `differ` and `worst` are `null` when nothing was compared, and a `worst` that isn't
+/// finite is `"inf"`.
 fn write_row(
     log: &mut dyn std::io::Write,
     t: f64,
@@ -80,17 +129,9 @@ fn write_row(
     why: &str,
     checked: Option<(usize, f32)>,
 ) -> std::io::Result<()> {
-    log.write_all(b"{\"differ\":")?;
-    serde_json::to_writer(&mut *log, &checked.map(|(n, _)| n))?;
-    write!(log, ",\"input\":{input},\"t\":")?;
-    serde_json::to_writer(&mut *log, &t)?;
-    log.write_all(b",\"why\":")?;
-    serde_json::to_writer(&mut *log, why)?;
-    log.write_all(b",\"worst\":")?;
-    match checked {
-        None => log.write_all(b"null")?,
-        Some((_, d)) if d.is_finite() => serde_json::to_writer(&mut *log, &f64::from(d))?,
-        Some(_) => log.write_all(b"\"inf\"")?,
-    }
-    log.write_all(b"}\n")
+    let mut sink = IoSink { out: log, err: Ok(()) };
+    let res = format_row(&mut sink, t, input, why, checked);
+    sink.err?;
+    res.map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    sink.out.write_all(b"\n")
 }
