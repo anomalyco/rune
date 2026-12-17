@@ -484,6 +484,22 @@ SFX N zz b .
     // Overlapping `pfx_add` (`mb`) and `sfx_add` (`b`) must not fabricate `s_outer` on `zz`.
     assert!(!no_full.check("mb"));
     assert!(!with_full.check("mb"));
+
+    // Valid overlapping `s_outer` (`a -> rea -> rey` and `xz -> abz -> ac`) without `FULLSTRIP`.
+    let overlap_aff = "\
+PFX A Y 1
+PFX A 0 re .
+SFX B Y 1
+SFX B ea ey ea
+PFX C Y 1
+PFX C x ab .
+SFX D Y 1
+SFX D bz c .
+";
+    let overlap = Dictionary::new(overlap_aff, "2\na/AB\nxz/CD\n").expect("parse overlap dict");
+    assert!(overlap.check("rey"));
+    assert!(!overlap.check("ey"));
+    assert!(overlap.check("ac"));
 }
 
 #[test]

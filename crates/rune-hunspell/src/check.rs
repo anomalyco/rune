@@ -416,73 +416,50 @@ impl Dictionary {
         stem: &mut String,
         budget: &mut usize,
     ) -> CheckHit {
-        let conds = &self.aff.conditions;
-        let strip_ok = |strip: &str, has_rem: bool| self.aff.fullstrip || strip.is_empty() || has_rem;
-        let (p_pri, p_emp) = self.aff.prefixes.candidates(Self::edge_byte(word, true));
-        for &pfx in p_pri.iter().chain(p_emp.iter()) {
-            if !pfx.cross {
-                continue;
-            }
-            let p_cont = self.words.flags().get(pfx.cont_flags);
-            if opts.for_suggest && self.aff.is_nosuggest(p_cont) {
-                continue;
-            }
-            let Some(after_p) = word.strip_prefix(self.aff.rule_add(pfx)) else { continue };
-            let pfx_strip = self.aff.rule_strip(pfx);
-            mid.clear();
-            mid.push_str(pfx_strip);
-            mid.push_str(after_p);
-            let p_cf = self.aff.is_circumfix(p_cont);
-            let p_need = self.aff.is_needaffix(p_cont);
-            let (s_pri, s_emp) = self.aff.suffixes.candidates(Self::edge_byte(mid, false));
-            for &sfx in s_pri.iter().chain(s_emp.iter()) {
-                if !sfx.cross {
+        for outer_is_prefix in [true, false] {
+            let inner_is_prefix = !outer_is_prefix;
+            let outer_table = self.aff.table(outer_is_prefix);
+            let inner_table = self.aff.table(inner_is_prefix);
+            let (o_pri, o_emp) = outer_table.candidates(Self::edge_byte(word, outer_is_prefix));
+            for &outer in o_pri.iter().chain(o_emp.iter()) {
+                if !outer.cross {
                     continue;
                 }
-                if *budget == 0 {
-                    return CheckHit::Miss;
-                }
-                *budget -= 1;
-                let s_cont = self.words.flags().get(sfx.cont_flags);
-                let s_need = self.aff.is_needaffix(s_cont);
-                if (p_need && s_need) || p_cf != self.aff.is_circumfix(s_cont) {
+                let o_cont = self.words.flags().get(outer.cont_flags);
+                if self.aff.is_needaffix(o_cont)
+                    || (opts.for_suggest && self.aff.is_nosuggest(o_cont))
+                {
                     continue;
                 }
-                if opts.for_suggest && self.aff.is_nosuggest(s_cont) {
+                if !self.strip_rule(word, outer, outer_is_prefix, true, mid) {
                     continue;
                 }
-                let sfx_add = self.aff.rule_add(sfx);
-                let Some(core) = mid.strip_suffix(sfx_add) else { continue };
-                let sfx_strip = self.aff.rule_strip(sfx);
-                stem.clear();
-                stem.push_str(core);
-                stem.push_str(sfx_strip);
-                let p_outer = !p_need
-                    && strip_ok(sfx_strip, !core.is_empty())
-                    && strip_ok(pfx_strip, !after_p.is_empty())
-                    && conds.matches_suffix_parts(sfx.cond, core, sfx_strip)
-                    && conds.matches_prefix(pfx.cond, mid);
-                let s_outer = !s_need
-                    && stem.starts_with(pfx_strip)
-                    && strip_ok(pfx_strip, stem.len() > pfx_strip.len())
-                    && conds.matches_prefix(pfx.cond, stem)
-                    && word.strip_suffix(sfx_add).is_some_and(|before_s| {
-                        strip_ok(sfx_strip, !before_s.is_empty())
-                            && conds.matches_suffix_parts(sfx.cond, before_s, sfx_strip)
+                let o_cf = self.aff.is_circumfix(o_cont);
+                let (i_pri, i_emp) = inner_table.candidates(Self::edge_byte(mid, inner_is_prefix));
+                for &inner in i_pri.iter().chain(i_emp.iter()) {
+                    if !inner.cross {
+                        continue;
+                    }
+                    if *budget == 0 {
+                        return CheckHit::Miss;
+                    }
+                    *budget -= 1;
+                    let i_cont = self.words.flags().get(inner.cont_flags);
+                    if o_cf != self.aff.is_circumfix(i_cont)
+                        || (opts.for_suggest && self.aff.is_nosuggest(i_cont))
+                    {
+                        continue;
+                    }
+                    if !self.strip_rule(mid, inner, inner_is_prefix, true, stem) {
+                        continue;
+                    }
+                    let i_has_o = contains_flag(i_cont, outer.flag);
+                    let hit = self.match_stem(stem, i_cont, o_cont, opts, |sf| {
+                        contains_flag(sf, inner.flag) && (i_has_o || contains_flag(sf, outer.flag))
                     });
-                if !p_outer && !s_outer {
-                    continue;
-                }
-                let s_has_p = contains_flag(s_cont, pfx.flag);
-                let p_has_s = contains_flag(p_cont, sfx.flag);
-                let hit = self.match_stem(stem, p_cont, s_cont, opts, |sf| {
-                    let has_p = contains_flag(sf, pfx.flag);
-                    let has_s = contains_flag(sf, sfx.flag);
-                    (p_outer && has_s && (s_has_p || has_p))
-                        || (s_outer && has_p && (p_has_s || has_s))
-                });
-                if hit != CheckHit::Miss {
-                    return hit;
+                    if hit != CheckHit::Miss {
+                        return hit;
+                    }
                 }
             }
         }
