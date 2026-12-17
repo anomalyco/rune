@@ -20,14 +20,13 @@ use crate::win_com::{
 
 use super::dcomp::{DCompEvent, DCompState};
 use super::device::Dx12Device;
-use super::map_texture_format_nosrgb;
 use super::sync::{Dx12Queue, Dx12SyncState};
 use super::upload::Dx12Texture;
 use crate::types;
 
 use policy::{
     FramePermitState, WaitableHandle, build_default_config, build_surface_capabilities,
-    build_swapchain_desc1, present_sync_and_flags,
+    build_swapchain_desc1, present_sync_and_flags, validate_surface_format_and_color_space,
 };
 pub(crate) use policy::{
     can_resize_swapchain, clamp_dirty_rects, mode_uses_waitable, wait_for_frame_latency,
@@ -252,7 +251,8 @@ impl Dx12Surface {
         if config.width == 0 || config.height == 0 {
             return Err(SurfaceError::Other("swapchain extent must be non-zero".into()));
         }
-        let color_space = map_surface_color_space(config.color_space)?;
+        let (non_srgb, color_space) =
+            validate_surface_format_and_color_space(config.format, config.color_space)?;
         if device.is_lost() {
             return Err(SurfaceError::Lost);
         }
@@ -297,7 +297,6 @@ impl Dx12Surface {
         );
         let max_latency = config.desired_maximum_frame_latency.clamp(1, 15);
         let buffer_count = (max_latency + 1).clamp(2, 16);
-        let non_srgb = map_texture_format_nosrgb(config.format);
 
         // Declared before `guard` so any replaced device's `Arc<Dx12SyncState>` drops outside the lock.
         let mut retired_sync: Option<Arc<Dx12SyncState>> = None;
@@ -426,9 +425,9 @@ impl Dx12Surface {
                         .ok();
                         sc
                     }
-                    (SurfaceTargetKind::Hwnd(hwnd), true) => {
+                    (SurfaceTargetKind::Hwnd(_), true) | (SurfaceTargetKind::ExternalVisual(_), _) => {
                         // SAFETY: `factory` and `queue` are live; LUID & queue validated.
-                        let sc = unsafe {
+                        unsafe {
                             self.factory.CreateSwapChainForComposition(
                                 queue.raw_queue(),
                                 &sc_desc,
@@ -440,33 +439,7 @@ impl Dx12Surface {
                                 "CreateSwapChainForComposition: {}",
                                 hr_message(e)
                             ))
-                        })?;
-                        let sc3: IDXGISwapChain3 = sc
-                            .cast()
-                            .map_err(|e| SurfaceError::Other(format!("cast IDXGISwapChain3: {e}")))?;
-                        let bound = guard.dcomp.get_or_bind(*hwnd).map_err(SurfaceError::Other)?;
-                        bound.bind_swapchain(&sc3).map_err(SurfaceError::Other)?;
-                        sc
-                    }
-                    (SurfaceTargetKind::ExternalVisual(visual), _) => {
-                        // SAFETY: `factory` and `queue` are live; LUID & queue validated.
-                        let sc = unsafe {
-                            self.factory.CreateSwapChainForComposition(
-                                queue.raw_queue(),
-                                &sc_desc,
-                                None,
-                            )
-                        }
-                        .map_err(|e| {
-                            SurfaceError::Other(format!(
-                                "CreateSwapChainForComposition: {}",
-                                hr_message(e)
-                            ))
-                        })?;
-                        // SAFETY: attaching swapchain to caller-provided `IDCompositionVisual`.
-                        unsafe { visual.SetContent(&sc) }
-                            .map_err(|e| SurfaceError::Other(format!("SetContent: {}", hr_message(e))))?;
-                        sc
+                        })?
                     }
                 };
                 let sc3 = sc1
@@ -511,6 +484,20 @@ impl Dx12Surface {
             let res: ID3D12Resource = unsafe { swapchain3.GetBuffer(idx) }
                 .map_err(|e| SurfaceError::Other(format!("GetBuffer({idx}): {}", hr_message(e))))?;
             buffers.push(device.texture_from_raw(res, &tex_desc, D3D12_RESOURCE_STATE_PRESENT));
+        }
+        if effect == SwapchainEffect::CreateFresh {
+            match (&self.target, is_composition) {
+                (SurfaceTargetKind::Hwnd(hwnd), true) => {
+                    let bound = guard.dcomp.get_or_bind(*hwnd).map_err(SurfaceError::Other)?;
+                    bound.bind_swapchain(&swapchain3).map_err(SurfaceError::Other)?;
+                }
+                (SurfaceTargetKind::ExternalVisual(visual), _) => {
+                    // SAFETY: attaching swapchain to caller-provided `IDCompositionVisual`.
+                    unsafe { visual.SetContent(&swapchain3) }
+                        .map_err(|e| SurfaceError::Other(format!("SetContent: {}", hr_message(e))))?;
+                }
+                _ => {}
+            }
         }
 
         guard.next_generation = guard.next_generation.wrapping_add(1);

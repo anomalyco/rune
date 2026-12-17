@@ -304,8 +304,13 @@ pub(crate) fn resolve_texture_view_range(
     let view_dim = desc.dimension.unwrap_or_else(|| {
         infer_view_dimension(tex_dim, tex_layers, base_layer, desc.array_layer_count.unwrap_or(1))
     });
-    let layer_count = if tex_dim == types::TextureDimension::D3 {
-        desc.array_layer_count.unwrap_or(1)
+    if view_dim.compatible_texture_dimension() != tex_dim {
+        return Err(Dx12Error::InvalidArgument(format!("texture view dimension {view_dim:?} incompatible with {tex_dim:?}")));
+    }
+    let layer_count = if matches!(tex_dim, types::TextureDimension::D1 | types::TextureDimension::D3) {
+        let len = desc.array_layer_count.unwrap_or(1);
+        (base_layer == 0 && len == 1).then_some(len)
+            .ok_or_else(|| Dx12Error::InvalidArgument(format!("{tex_dim:?} texture view requires base_array_layer == 0 and array_layer_count == 1")))?
     } else {
         let def = match view_dim {
             Tvd::D1 | Tvd::D2 | Tvd::D3 => 1,
@@ -314,6 +319,9 @@ pub(crate) fn resolve_texture_view_range(
         };
         check(base_layer, desc.array_layer_count, def, tex_layers, "array_layer")?
     };
+    if matches!(view_dim, Tvd::D1 | Tvd::D2) && layer_count != 1 {
+        return Err(Dx12Error::InvalidArgument(format!("texture view dimension {view_dim:?} requires array_layer_count == 1")));
+    }
     let is_cube_tex = tex_dim == types::TextureDimension::D2 && tex_size.width == tex_size.height;
     if (view_dim == Tvd::Cube && (!is_cube_tex || layer_count != 6))
         || (view_dim == Tvd::CubeArray && (!is_cube_tex || layer_count == 0 || layer_count % 6 != 0))
@@ -598,10 +606,13 @@ impl Dx12Texture {
             // SAFETY: `self.resource` and `h.raw` are valid for creating an SRV.
             unsafe { self.device.CreateShaderResourceView(&self.resource, Some(&srv_desc), h.raw) };
         }
-        if self.usage.contains(types::TextureUsages::STORAGE_BINDING) {
+        if self.usage.contains(types::TextureUsages::STORAGE_BINDING)
+            && let Some(uav_desc) = build_uav_desc(
+                self.sample_count, format, view_dim, base_mip, base_layer, layer_count, self.size.depth_or_array_layers,
+            )
+        {
             let h = self.heaps.cbv_cpu.alloc(&self.device)?;
             inner.uav = Some(h);
-            let uav_desc = build_uav_desc(format, view_dim, base_mip, base_layer, layer_count);
             // SAFETY: `self.resource` and `h.raw` are valid for creating a UAV.
             unsafe { self.device.CreateUnorderedAccessView(&self.resource, None, Some(&uav_desc), h.raw) };
         }

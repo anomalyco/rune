@@ -470,3 +470,47 @@ fn can_zero_via_copy_rejects_uncopyable_depth_formats_and_accepts_copyable_ones(
         assert!(can_zero_via_copy(fmt, raw, Td::D2, e64, 1, 1), "{fmt:?} ({raw:?})");
     }
 }
+
+#[test]
+fn resolve_texture_view_range_enforces_dimension_compatibility_and_single_layer_views() {
+    let ext1 = Extent3d { width: 16, height: 1, depth_or_array_layers: 1 };
+    let ext1_4 = Extent3d { width: 16, height: 1, depth_or_array_layers: 4 };
+    let sq4 = Extent3d { width: 8, height: 8, depth_or_array_layers: 4 };
+    let ext3 = Extent3d { width: 8, height: 8, depth_or_array_layers: 8 };
+    let mk = |dimension, base_array_layer, array_layer_count| TextureViewDescriptor {
+        dimension,
+        base_array_layer,
+        array_layer_count,
+        ..Default::default()
+    };
+
+    assert_eq!(resolve_texture_view_range(Td::D1, ext1, 2, 1, &mk(Some(Tvd::D1), 0, Some(1))).unwrap(), (Tvd::D1, 2, 1));
+    assert_eq!(resolve_texture_view_range(Td::D2, sq4, 2, 4, &mk(Some(Tvd::D2), 2, Some(1))).unwrap(), (Tvd::D2, 2, 1));
+    assert_eq!(resolve_texture_view_range(Td::D3, ext3, 2, 1, &mk(Some(Tvd::D3), 0, Some(1))).unwrap(), (Tvd::D3, 2, 1));
+
+    for (dim, ext, layers, desc) in [
+        (Td::D1, ext1, 1, mk(Some(Tvd::D2), 0, Some(1))),
+        (Td::D1, ext1, 1, mk(Some(Tvd::D2Array), 0, Some(1))),
+        (Td::D1, ext1, 1, mk(Some(Tvd::D3), 0, Some(1))),
+        (Td::D2, sq4, 4, mk(Some(Tvd::D1), 0, Some(1))),
+        (Td::D2, sq4, 4, mk(Some(Tvd::D3), 0, Some(1))),
+        (Td::D3, ext3, 1, mk(Some(Tvd::D1), 0, Some(1))),
+        (Td::D3, ext3, 1, mk(Some(Tvd::D2), 0, Some(1))),
+        (Td::D3, ext3, 1, mk(Some(Tvd::D2Array), 0, Some(1))),
+        (Td::D3, ext3, 1, mk(Some(Tvd::CubeArray), 0, Some(6))),
+        (Td::D3, ext3, 1, mk(None, 1, None)),
+        (Td::D3, ext3, 8, mk(Some(Tvd::D3), 1, Some(1))),
+        (Td::D3, ext3, 1, mk(Some(Tvd::D3), 0, Some(0))),
+        (Td::D3, ext3, 8, mk(Some(Tvd::D3), 0, Some(2))),
+        (Td::D1, ext1_4, 4, mk(Some(Tvd::D1), 0, Some(2))),
+        (Td::D1, ext1_4, 4, mk(None, 0, Some(2))),
+        (Td::D1, ext1_4, 4, mk(Some(Tvd::D1), 1, Some(1))),
+        (Td::D2, sq4, 4, mk(Some(Tvd::D2), 0, Some(2))),
+        (Td::D2, sq4, 4, mk(Some(Tvd::D2), 1, Some(2))),
+    ] {
+        assert!(
+            matches!(resolve_texture_view_range(dim, ext, 2, layers, &desc), Err(Dx12Error::InvalidArgument(_))),
+            "expected InvalidArgument for dim={dim:?} desc={desc:?}"
+        );
+    }
+}

@@ -298,6 +298,10 @@ fn is_array_view(texture: &Dx12Texture, view_dim: types::TextureViewDimension, b
         )
 }
 
+pub(super) const D3D12_RTV_DIMENSION_TEXTURE1D: D3D12_RTV_DIMENSION = D3D12_RTV_DIMENSION(2i32);
+pub(super) const D3D12_UAV_DIMENSION_TEXTURE1D: D3D12_UAV_DIMENSION = D3D12_UAV_DIMENSION(2i32);
+pub(super) const D3D12_UAV_DIMENSION_TEXTURE3D: D3D12_UAV_DIMENSION = D3D12_UAV_DIMENSION(8i32);
+
 /// Builds a `D3D12_RENDER_TARGET_VIEW_DESC` targeting the exact mip and array/depth slice.
 pub(crate) fn build_rtv_desc(
     texture: &Dx12Texture,
@@ -312,7 +316,10 @@ pub(crate) fn build_rtv_desc(
         ..Default::default()
     };
     let is_array = is_array_view(texture, view_dim, base_layer);
-    if texture.dimension == types::TextureDimension::D3 {
+    if texture.dimension == types::TextureDimension::D1 {
+        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
+        desc.Anonymous.Texture1D = D3D12_TEX1D_RTV { MipSlice: base_mip };
+    } else if texture.dimension == types::TextureDimension::D3 {
         desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
         desc.Anonymous.Texture3D = D3D12_TEX3D_RTV {
             MipSlice: base_mip,
@@ -479,20 +486,53 @@ pub(crate) fn build_srv_desc(
     srv_desc
 }
 
-/// Builds a `D3D12_UNORDERED_ACCESS_VIEW_DESC` for 2D / 2D-array storage texture views, using
-/// `Texture2DArray` whenever `view_dim` is `D2Array` or `base_layer > 0 || layer_count > 1`.
+/// Builds the `D3D12_TEX3D_UAV` payload for `base_mip` on a 3D texture with `depth` slices.
+#[inline]
+pub(super) const fn build_tex3d_uav(base_mip: u32, depth: u32) -> D3D12_TEX3D_UAV {
+    D3D12_TEX3D_UAV {
+        MipSlice: base_mip,
+        FirstWSlice: 0,
+        WSize: match depth.checked_shr(base_mip) {
+            Some(w) if w > 0 => w,
+            _ => 1,
+        },
+    }
+}
+
+/// Builds a `D3D12_UNORDERED_ACCESS_VIEW_DESC` for 1D, 2D / 2D-array, and 3D storage texture views.
+///
+/// Returns `None` for multisampled, sRGB, depth/stencil, compressed, or multi-planar views so
+/// callers skip allocating an invalid D3D12 UAV descriptor.
 pub(crate) fn build_uav_desc(
+    sample_count: u32,
     format: types::TextureFormat,
     view_dim: types::TextureViewDimension,
     base_mip: u32,
     base_layer: u32,
     layer_count: u32,
-) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    depth: u32,
+) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    use types::TextureViewDimension as Tvd;
+    if sample_count != 1
+        || format.is_srgb()
+        || format.has_depth_aspect()
+        || format.has_stencil_aspect()
+        || format.is_compressed()
+        || format.is_multi_planar_format()
+    {
+        return None;
+    }
     let mut uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: map_texture_format(format),
         ..Default::default()
     };
-    if view_dim == types::TextureViewDimension::D2Array || base_layer > 0 || layer_count > 1 {
+    if view_dim == Tvd::D1 {
+        uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+        uav_desc.Anonymous.Texture1D = D3D12_TEX1D_UAV { MipSlice: base_mip };
+    } else if view_dim == Tvd::D3 {
+        uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        uav_desc.Anonymous.Texture3D = build_tex3d_uav(base_mip, depth);
+    } else if view_dim == Tvd::D2Array || base_layer > 0 || layer_count > 1 {
         uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
         uav_desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV {
             MipSlice: base_mip,
@@ -504,7 +544,7 @@ pub(crate) fn build_uav_desc(
         uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         uav_desc.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: base_mip, PlaneSlice: 0 };
     }
-    uav_desc
+    Some(uav_desc)
 }
 
 /// Builds a `D3D12_DEPTH_STENCIL_VIEW_DESC` targeting the exact mip and array slice with `flags`.

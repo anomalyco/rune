@@ -113,26 +113,36 @@ pub enum DCompEffect {
     Cleared,
 }
 
+fn plan_dcomp_step(
+    bound_hwnd: Option<HWND>,
+    failed: Option<&str>,
+    event: DCompEvent,
+) -> (bool, DCompEffect) {
+    match (bound_hwnd, failed, event) {
+        (Some(cur), _, DCompEvent::Bind { hwnd }) if cur == hwnd => (false, DCompEffect::ReuseBound),
+        (_, Some(reason), DCompEvent::Bind { .. }) => (false, DCompEffect::Failed(reason.to_owned())),
+        (_, _, DCompEvent::Bind { hwnd }) => (true, DCompEffect::Initialize { hwnd }),
+        (_, _, DCompEvent::Reset) => (true, DCompEffect::Cleared),
+    }
+}
+
 impl DCompState {
-    /// Pure transition function separating state policy from COM FFI side effects.
+    /// Transitions `DCompState` and detaches any bound visual content before returning to `Cold`
+    /// on `Reset` or when rebinding to a different `HWND`.
     pub fn step(&mut self, event: DCompEvent) -> DCompEffect {
-        match (&*self, event) {
-            (Self::Bound(bound), DCompEvent::Bind { hwnd }) if bound.hwnd == hwnd => {
-                DCompEffect::ReuseBound
+        let (bound_hwnd, failed) = match &*self {
+            Self::Bound(bound) => (Some(bound.hwnd), None),
+            Self::Failed(reason) => (None, Some(reason.as_str())),
+            Self::Cold => (None, None),
+        };
+        let (reset_to_cold, effect) = plan_dcomp_step(bound_hwnd, failed, event);
+        if reset_to_cold {
+            if let Self::Bound(bound) = self {
+                bound.clear_content();
             }
-            (Self::Failed(reason), DCompEvent::Bind { .. }) => DCompEffect::Failed(reason.clone()),
-            (_, DCompEvent::Bind { hwnd }) => {
-                *self = Self::Cold;
-                DCompEffect::Initialize { hwnd }
-            }
-            (_, DCompEvent::Reset) => {
-                if let Self::Bound(bound) = self {
-                    bound.clear_content();
-                }
-                *self = Self::Cold;
-                DCompEffect::Cleared
-            }
+            *self = Self::Cold;
         }
+        effect
     }
 
     /// Binds DirectComposition to `hwnd` lazily on demand, returning the active [`DCompBound`].
@@ -215,6 +225,50 @@ mod tests {
         assert_eq!(
             state.step(DCompEvent::Bind { hwnd }),
             DCompEffect::Initialize { hwnd }
+        );
+    }
+
+    #[test]
+    fn dcomp_step_plan_detaches_on_hwnd_rebind_and_reset_only() {
+        let hwnd1: HWND = ptr::without_provenance_mut(0x1234);
+        let hwnd2: HWND = ptr::without_provenance_mut(0x5678);
+
+        assert_eq!(
+            plan_dcomp_step(None, None, DCompEvent::Bind { hwnd: hwnd1 }),
+            (true, DCompEffect::Initialize { hwnd: hwnd1 })
+        );
+        assert_eq!(plan_dcomp_step(None, None, DCompEvent::Reset), (true, DCompEffect::Cleared));
+        assert_eq!(
+            plan_dcomp_step(Some(hwnd1), None, DCompEvent::Bind { hwnd: hwnd1 }),
+            (false, DCompEffect::ReuseBound)
+        );
+        assert_eq!(
+            plan_dcomp_step(Some(hwnd1), None, DCompEvent::Bind { hwnd: hwnd2 }),
+            (true, DCompEffect::Initialize { hwnd: hwnd2 })
+        );
+        assert_eq!(
+            plan_dcomp_step(Some(hwnd1), None, DCompEvent::Reset),
+            (true, DCompEffect::Cleared)
+        );
+        assert_eq!(
+            plan_dcomp_step(None, Some("boom"), DCompEvent::Bind { hwnd: hwnd2 }),
+            (false, DCompEffect::Failed("boom".into()))
+        );
+        assert_eq!(
+            plan_dcomp_step(None, Some("boom"), DCompEvent::Reset),
+            (true, DCompEffect::Cleared)
+        );
+
+        let mut state = DCompState::Failed("boom".into());
+        assert_eq!(
+            state.step(DCompEvent::Bind { hwnd: hwnd2 }),
+            DCompEffect::Failed("boom".into())
+        );
+        assert_eq!(state.step(DCompEvent::Reset), DCompEffect::Cleared);
+        assert!(!state.is_bound());
+        assert_eq!(
+            state.step(DCompEvent::Bind { hwnd: hwnd2 }),
+            DCompEffect::Initialize { hwnd: hwnd2 }
         );
     }
 }
