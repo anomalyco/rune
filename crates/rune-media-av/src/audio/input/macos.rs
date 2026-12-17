@@ -4,19 +4,21 @@
 #![allow(unsafe_code)]
 
 use super::super::coreaudio::{
-    AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectPropertyAddress,
-    AudioQueueAllocateBuffer, AudioQueueBuffer, AudioQueueDispose, AudioQueueEnqueueBuffer,
-    AudioQueueNewInput, AudioQueueSetProperty, AudioQueueStart, AudioQueueStop,
-    AudioStreamBasicDescription, K_AUDIO_FORMAT_FLAG_IS_FLOAT, K_AUDIO_FORMAT_FLAG_IS_PACKED,
-    K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE, K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT,
-    K_AUDIO_OBJECT_SYSTEM_OBJECT, NUM_AUDIO_QUEUE_BUFFERS, default_device_id,
-    read_nominal_sample_rate, read_stream_channels,
+    AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
+    AudioObjectPropertyAddress, AudioObjectRemovePropertyListener, AudioQueueAllocateBuffer,
+    AudioQueueBuffer, AudioQueueDispose, AudioQueueEnqueueBuffer, AudioQueueNewInput,
+    AudioQueueSetProperty, AudioQueueStart, AudioQueueStop, AudioStreamBasicDescription,
+    K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE, K_AUDIO_FORMAT_FLAG_IS_FLOAT,
+    K_AUDIO_FORMAT_FLAG_IS_PACKED, K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE,
+    K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT, K_AUDIO_OBJECT_SYSTEM_OBJECT, NUM_AUDIO_QUEUE_BUFFERS,
+    default_device_id, is_device_alive, read_nominal_sample_rate, read_stream_channels,
 };
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
 use std::ffi::{CStr, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
 const K_AUDIO_DEVICE_PROPERTY_DEVICE_UID: u32 = u32::from_be_bytes(*b"uid ");
@@ -159,11 +161,17 @@ struct CallbackContext {
     scratch: Mutex<Vec<f32>>,
 }
 
-struct CallbackFlagGuard;
+struct CallbackFlagGuard(bool);
+
+impl CallbackFlagGuard {
+    fn enter() -> Self {
+        Self(IN_AUDIO_CALLBACK.try_with(|c| c.replace(true)).unwrap_or(false))
+    }
+}
 
 impl Drop for CallbackFlagGuard {
     fn drop(&mut self) {
-        IN_AUDIO_CALLBACK.set(false);
+        IN_AUDIO_CALLBACK.try_with(|c| c.set(self.0)).ok();
     }
 }
 
@@ -176,9 +184,215 @@ struct SendCtx(*mut CallbackContext);
 // `AudioQueueDispose` guarantees no more callbacks execute.
 unsafe impl Send for SendCtx {}
 
+impl SendCtx {
+    fn mark_stopping(&self) {
+        // SAFETY: `self.0` remains alive until `dispose_queue` finishes `AudioQueueDispose`.
+        unsafe { (*self.0).stopping.store(true, Ordering::Release) };
+    }
+}
+
+struct ListenerCtx {
+    shared: Weak<SharedInput>,
+    stopping: Arc<AtomicBool>,
+    device_id: u32,
+    watch_default: bool,
+}
+
+struct RegisteredListener {
+    object_id: u32,
+    selector: u32,
+    raw: *const ListenerCtx,
+}
+
+/// Registered CoreAudio HAL listeners for an open input stream, removed on `Drop`.
+struct InputDeviceListeners {
+    stopping: Arc<AtomicBool>,
+    entries: [Option<RegisteredListener>; 2],
+}
+
+// SAFETY: Each `raw` pointer owns a cloned `Arc<ListenerCtx>` read only by CoreAudio's property
+// callback while registered and reclaimed in `Drop` only when removal confirms `status == 0`.
+unsafe impl Send for InputDeviceListeners {}
+
+impl InputDeviceListeners {
+    fn register(shared: &Arc<SharedInput>, device_id: u32, watch_default: bool) -> Self {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let ctx = Arc::new(ListenerCtx {
+            shared: Arc::downgrade(shared),
+            stopping: Arc::clone(&stopping),
+            device_id,
+            watch_default,
+        });
+        let alive = register_hal_listener(device_id, K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE, &ctx);
+        let default = if watch_default {
+            register_hal_listener(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE,
+                &ctx,
+            )
+        } else {
+            None
+        };
+        Self { stopping, entries: [alive, default] }
+    }
+
+    fn mark_stopping(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+}
+
+fn register_hal_listener(
+    object_id: u32,
+    selector: u32,
+    ctx: &Arc<ListenerCtx>,
+) -> Option<RegisteredListener> {
+    let address = AudioObjectPropertyAddress::global(selector);
+    let raw = Arc::into_raw(Arc::clone(ctx));
+    // SAFETY: `address` is valid and `raw` owns a cloned `Arc<ListenerCtx>` reclaimed below on
+    // failure or in `InputDeviceListeners::drop` when removal confirms `status == 0`.
+    let status = unsafe {
+        AudioObjectAddPropertyListener(
+            object_id,
+            &address,
+            device_property_listener,
+            raw.cast_mut().cast::<c_void>(),
+        )
+    };
+    if status == 0 {
+        Some(RegisteredListener { object_id, selector, raw })
+    } else {
+        // SAFETY: Registration failed so CoreAudio holds no reference to `raw`.
+        unsafe { drop(Arc::from_raw(raw)) };
+        None
+    }
+}
+
+impl Drop for InputDeviceListeners {
+    fn drop(&mut self) {
+        self.mark_stopping();
+        for entry in self.entries.iter_mut().filter_map(Option::take) {
+            let address = AudioObjectPropertyAddress::global(entry.selector);
+            // SAFETY: Removes the exact listener registered in `register_hal_listener`. Reclaim
+            // the `Arc<ListenerCtx>` only when CoreAudio confirms removal (`0`); if removal fails
+            // (for example `kAudioHardwareBadObjectError` after unplug), intentionally leak it so
+            // CoreAudio never invokes a dangling pointer.
+            unsafe {
+                let status = AudioObjectRemovePropertyListener(
+                    entry.object_id,
+                    &address,
+                    device_property_listener,
+                    entry.raw.cast_mut().cast::<c_void>(),
+                );
+                if status == 0 {
+                    drop(Arc::from_raw(entry.raw));
+                }
+            }
+        }
+    }
+}
+
+fn enqueue_error_reason(status: i32, stopping: bool, stopped: bool) -> Option<String> {
+    if status != 0 && !stopping && !stopped {
+        Some(format!("AudioQueueEnqueueBuffer failed (OSStatus {status})"))
+    } else {
+        None
+    }
+}
+
+fn evaluate_property_change(
+    selector: u32,
+    watch_default: bool,
+    device_alive: impl FnOnce() -> bool,
+    default_device: impl FnOnce() -> Option<u32>,
+) -> Option<&'static str> {
+    if selector == K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE {
+        (!device_alive()).then_some("audio input device disconnected")
+    } else if watch_default && selector == K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE {
+        if default_device().is_none() {
+            Some("no default audio input device")
+        } else if !device_alive() {
+            Some("default audio input device disconnected")
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+unsafe extern "C" fn device_property_listener(
+    _in_object_id: u32,
+    in_number_addresses: u32,
+    in_addresses: *const AudioObjectPropertyAddress,
+    in_client_data: *mut c_void,
+) -> i32 {
+    if in_client_data.is_null() || in_addresses.is_null() || in_number_addresses == 0 {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let _flag_guard = CallbackFlagGuard::enter();
+        // SAFETY: `in_client_data` stays valid until `AudioObjectRemovePropertyListener` returns
+        // `0` inside `InputDeviceListeners::drop` (or stays leaked if removal fails).
+        let ctx = unsafe { &*(in_client_data.cast::<ListenerCtx>()) };
+        if ctx.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(shared) = ctx.shared.upgrade() else {
+            return;
+        };
+        if shared.is_stopped() {
+            return;
+        }
+        // SAFETY: CoreAudio passes a valid, aligned slice of `in_number_addresses` addresses for
+        // the duration of this callback.
+        let addresses =
+            unsafe { std::slice::from_raw_parts(in_addresses, in_number_addresses as usize) };
+        let device_id = ctx.device_id;
+        for addr in addresses {
+            if let Some(reason) = evaluate_property_change(
+                addr.selector,
+                ctx.watch_default,
+                || is_device_alive(device_id),
+                default_input_device_id,
+            ) {
+                if !ctx.stopping.load(Ordering::Acquire) && !shared.is_stopped() {
+                    shared.mark_device_lost(reason.to_owned());
+                }
+                break;
+            }
+        }
+    }))
+    .ok();
+    0
+}
+
+/// Wraps a value moved into a deferred teardown thread so that if thread spawning fails and
+/// drops the closure synchronously inside a callback, the value is leaked instead of running
+/// its `Drop` (matching the queue/context leak contract on spawn failure).
+struct LeakUnlessTaken<T>(Option<T>);
+
+impl<T> LeakUnlessTaken<T> {
+    fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    fn take(&mut self) -> Option<T> {
+        self.0.take()
+    }
+}
+
+impl<T> Drop for LeakUnlessTaken<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            std::mem::forget(value);
+        }
+    }
+}
+
 pub(super) struct PlatformHandle {
     queue: SendQueue,
     ctx: SendCtx,
+    listeners: Option<InputDeviceListeners>,
 }
 
 /// The queue and context of a stream that is still opening: disposed unless
@@ -192,40 +406,53 @@ impl Opening {
         Self(Some((SendQueue(queue), SendCtx(ctx))))
     }
 
+    fn mark_stopping(&self) {
+        if let Some((_, ref ctx)) = self.0 {
+            ctx.mark_stopping();
+        }
+    }
+
     /// The live handle. The queue stays running and the context stays owned by it.
-    fn disarm(mut self) -> PlatformHandle {
+    fn disarm(mut self, listeners: InputDeviceListeners) -> PlatformHandle {
         let (queue, ctx) = self.0.take().expect("an opening is armed until it is disarmed");
-        PlatformHandle { queue, ctx }
+        PlatformHandle { queue, ctx, listeners: Some(listeners) }
     }
 }
 
 impl Drop for Opening {
     fn drop(&mut self) {
         if let Some((queue, ctx)) = self.0.take() {
-            dispose_queue(queue, ctx);
+            ctx.mark_stopping();
+            dispose_queue(queue, ctx, None);
         }
     }
 }
 
 impl PlatformHandle {
     pub(super) fn stop(self) {
-        // SAFETY: `ctx.0` remains alive until after `AudioQueueDispose` finishes.
-        unsafe { (*self.ctx.0).stopping.store(true, Ordering::Release) };
-        if IN_AUDIO_CALLBACK.try_with(|c| c.get()).unwrap_or(false) {
-            // Avoid synchronous dispose deadlock if invoked from inside the AudioQueue callback.
+        self.ctx.mark_stopping();
+        if let Some(ref listeners) = self.listeners {
+            listeners.mark_stopping();
+        }
+        if IN_AUDIO_CALLBACK.try_with(std::cell::Cell::get).unwrap_or(false) {
+            // Avoid synchronous dispose deadlock if invoked from inside the AudioQueue or HAL callback.
+            // `LeakUnlessTaken` leaks `listeners` instead of running `Drop` synchronously if `spawn` fails.
             let queue = self.queue;
             let ctx = self.ctx;
+            let mut deferred_listeners = LeakUnlessTaken::new(self.listeners);
             std::thread::Builder::new()
                 .name("rune-audio-input-stop".into())
-                .spawn(move || dispose_queue(queue, ctx))
+                .spawn(move || dispose_queue(queue, ctx, deferred_listeners.take().flatten()))
                 .ok();
         } else {
-            dispose_queue(self.queue, self.ctx);
+            dispose_queue(self.queue, self.ctx, self.listeners);
         }
     }
 }
 
-fn dispose_queue(queue: SendQueue, ctx: SendCtx) {
+fn dispose_queue(queue: SendQueue, ctx: SendCtx, listeners: Option<InputDeviceListeners>) {
+    ctx.mark_stopping();
+    drop(listeners);
     // SAFETY: Synchronous `AudioQueueStop` + `AudioQueueDispose` ensure the callback cannot
     // run again before `CallbackContext` is reclaimed.
     unsafe {
@@ -246,9 +473,8 @@ unsafe extern "C" fn input_callback(
     if in_user_data.is_null() || in_buffer.is_null() {
         return;
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        IN_AUDIO_CALLBACK.set(true);
-        let _flag_guard = CallbackFlagGuard;
+    catch_unwind(AssertUnwindSafe(|| {
+        let _flag_guard = CallbackFlagGuard::enter();
         // SAFETY: `in_user_data` points to the live `CallbackContext` owned by `PlatformHandle`.
         let ctx = unsafe { &*(in_user_data.cast::<CallbackContext>()) };
         if !ctx.stopping.load(Ordering::Acquire) && !ctx.shared.is_stopped() {
@@ -266,7 +492,14 @@ unsafe extern "C" fn input_callback(
             }
             if !ctx.stopping.load(Ordering::Acquire) && !ctx.shared.is_stopped() {
                 // SAFETY: Re-enqueues the buffer into the active input queue.
-                let _ = unsafe { AudioQueueEnqueueBuffer(in_aq, in_buffer, 0, std::ptr::null()) };
+                let status = unsafe { AudioQueueEnqueueBuffer(in_aq, in_buffer, 0, std::ptr::null()) };
+                if let Some(reason) = enqueue_error_reason(
+                    status,
+                    ctx.stopping.load(Ordering::Acquire),
+                    ctx.shared.is_stopped(),
+                ) {
+                    ctx.shared.mark_device_lost(reason);
+                }
             }
         }
     }))
@@ -279,17 +512,26 @@ pub(super) fn open_stream(
     sample_rate: u32,
     channels: u16,
 ) -> Result<PlatformHandle, AudioInputError> {
-    if let Some(uid) = device_id {
-        if find_input_device_id(uid).is_none() {
-            return Err(AudioInputError::DeviceNotFound(uid.to_owned()));
+    let (target_device_id, resolved_uid) = match device_id {
+        Some(uid) => {
+            let Some(id) = find_input_device_id(uid) else {
+                return Err(AudioInputError::DeviceNotFound(uid.to_owned()));
+            };
+            (id, uid.to_owned())
         }
-    } else if default_input_device_id().is_none() {
-        return Err(AudioInputError::DeviceNotFound("no default audio input device".to_owned()));
-    }
-
-    let resolved_uid = match device_id {
-        Some(uid) => Some(uid.to_owned()),
-        None => default_input_device_id().and_then(|id| read_cfstring_property(id, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID)),
+        None => {
+            let Some(id) = default_input_device_id() else {
+                return Err(AudioInputError::DeviceNotFound("no default audio input device".to_owned()));
+            };
+            let Some(uid) = read_cfstring_property(id, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID)
+                .filter(|u| !u.is_empty())
+            else {
+                return Err(AudioInputError::DeviceNotFound(
+                    "default audio input device has no UID".to_owned(),
+                ));
+            };
+            (id, uid)
+        }
     };
 
     let bytes_per_frame = 4 * u32::from(channels);
@@ -329,36 +571,37 @@ pub(super) fn open_stream(
     // From here on every failure disposes the queue and its callback context through this guard.
     let opening = Opening::new(queue, ctx_ptr);
 
-    if let Some(uid) = device_id {
-        // SAFETY: Creates a temporary UTF-8 `CFStringRef` and assigns it as the queue's device.
-        let cf_uid = unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                uid.as_ptr(),
-                uid.len() as isize,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        };
-        if cf_uid.is_null() {
-            return Err(AudioInputError::OpenFailed("couldn't allocate CoreFoundation device UID".to_owned()));
-        }
-        // SAFETY: Sets `kAudioQueueProperty_CurrentDevice` using a pointer to the `CFStringRef`.
-        let prop_status = unsafe {
-            AudioQueueSetProperty(
-                queue,
-                K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE,
-                (&raw const cf_uid).cast::<c_void>(),
-                size_of::<*const c_void>() as u32,
-            )
-        };
-        // SAFETY: Releases the temporary `CFStringRef`.
-        unsafe { CFRelease(cf_uid) };
-        if prop_status != 0 {
-            return Err(AudioInputError::DeviceNotFound(format!(
-                "couldn't bind audio queue to device '{uid}' (OSStatus {prop_status})"
-            )));
-        }
+    // Pin the queue to the exact resolved device UID (including default-device opens) so a
+    // concurrent default-input switch before `AudioQueueNewInput` cannot bind a different device
+    // than the one `InputDeviceListeners` monitors.
+    // SAFETY: Creates a temporary UTF-8 `CFStringRef` and assigns it as the queue's device.
+    let cf_uid = unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            resolved_uid.as_ptr(),
+            resolved_uid.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        )
+    };
+    if cf_uid.is_null() {
+        return Err(AudioInputError::OpenFailed("couldn't allocate CoreFoundation device UID".to_owned()));
+    }
+    // SAFETY: Sets `kAudioQueueProperty_CurrentDevice` using a pointer to the `CFStringRef`.
+    let prop_status = unsafe {
+        AudioQueueSetProperty(
+            queue,
+            K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE,
+            (&raw const cf_uid).cast::<c_void>(),
+            size_of::<*const c_void>() as u32,
+        )
+    };
+    // SAFETY: Releases the temporary `CFStringRef`.
+    unsafe { CFRelease(cf_uid) };
+    if prop_status != 0 {
+        return Err(AudioInputError::DeviceNotFound(format!(
+            "couldn't bind audio queue to device '{resolved_uid}' (OSStatus {prop_status})"
+        )));
     }
 
     let buffer_bytes = frames_per_buf.saturating_mul(bytes_per_frame);
@@ -386,25 +629,52 @@ pub(super) fn open_stream(
         return Err(AudioInputError::OpenFailed(format!("AudioQueueStart failed (OSStatus {start_status})")));
     }
 
-    shared.set_resolved_device_id(resolved_uid);
-    Ok(opening.disarm())
+    let listeners = InputDeviceListeners::register(shared, target_device_id, device_id.is_none());
+    // Check liveness unconditionally (even if `DeviceIsAlive` listener registration failed because
+    // the device vanished between `AudioQueueStart` and `register`).
+    if !is_device_alive(target_device_id) {
+        opening.mark_stopping();
+        listeners.mark_stopping();
+        drop(listeners);
+        return Err(AudioInputError::DeviceNotFound(resolved_uid));
+    }
+
+    shared.set_resolved_device_id(Some(resolved_uid));
+    Ok(opening.disarm(listeners))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{AudioInputConfig, AudioInputState, AudioInputStream};
     use super::*;
 
     #[test]
     fn callback_flag_guard_resets_thread_local_on_panic_and_scratch_reuses_capacity() {
         assert!(!IN_AUDIO_CALLBACK.get());
-        let res = std::panic::catch_unwind(|| {
-            IN_AUDIO_CALLBACK.set(true);
-            let _guard = CallbackFlagGuard;
+        let res_top = catch_unwind(|| {
+            let _guard = CallbackFlagGuard::enter();
             assert!(IN_AUDIO_CALLBACK.get());
             panic!("simulated unwind inside audio callback");
         });
-        assert!(res.is_err());
+        assert!(res_top.is_err());
         assert!(!IN_AUDIO_CALLBACK.get(), "RAII guard must reset IN_AUDIO_CALLBACK on unwind");
+
+        let outer = CallbackFlagGuard::enter();
+        assert!(IN_AUDIO_CALLBACK.get());
+        {
+            let _inner = CallbackFlagGuard::enter();
+            assert!(IN_AUDIO_CALLBACK.get());
+        }
+        assert!(IN_AUDIO_CALLBACK.get(), "inner guard drop must preserve outer true");
+        let res_nested = catch_unwind(|| {
+            let _nested = CallbackFlagGuard::enter();
+            assert!(IN_AUDIO_CALLBACK.get());
+            panic!("simulated nested unwind");
+        });
+        assert!(res_nested.is_err());
+        assert!(IN_AUDIO_CALLBACK.get(), "nested guard unwind must restore outer true");
+        drop(outer);
+        assert!(!IN_AUDIO_CALLBACK.get(), "outer guard drop must restore false");
 
         let mut scratch = Vec::with_capacity(512);
         let initial_ptr = scratch.as_ptr();
@@ -416,5 +686,80 @@ mod tests {
             assert_eq!(scratch.as_ptr(), initial_ptr);
             assert_eq!(scratch.capacity(), initial_cap);
         }
+    }
+
+    #[test]
+    fn enqueue_error_reason_respects_status_and_stop_flags() {
+        assert_eq!(enqueue_error_reason(0, false, false), None);
+        assert_eq!(enqueue_error_reason(-66671, true, false), None);
+        assert_eq!(enqueue_error_reason(-66671, false, true), None);
+        let reason = enqueue_error_reason(-66671, false, false).expect("non-zero while running");
+        assert!(reason.contains("-66671"));
+
+        let running = AudioInputStream::open_silent(AudioInputConfig::default()).unwrap();
+        if let Some(msg) = enqueue_error_reason(-50, false, running.shared.is_stopped()) {
+            running.shared.mark_device_lost(msg);
+        }
+        assert!(matches!(running.state(), AudioInputState::DeviceLost(ref s) if s.contains("-50")));
+
+        let stopped = AudioInputStream::open_silent(AudioInputConfig::default()).unwrap();
+        stopped.stop();
+        assert_eq!(enqueue_error_reason(-50, false, stopped.shared.is_stopped()), None);
+        assert_eq!(stopped.state(), AudioInputState::Stopped);
+    }
+
+    #[test]
+    fn property_change_rules_and_weak_listener_context() {
+        let alive = K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE;
+        let def = K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE;
+        assert_eq!(evaluate_property_change(alive, false, || true, || Some(1)), None);
+        assert_eq!(
+            evaluate_property_change(alive, false, || false, || Some(1)),
+            Some("audio input device disconnected"),
+        );
+        assert_eq!(
+            evaluate_property_change(def, true, || true, || None),
+            Some("no default audio input device"),
+        );
+        assert_eq!(
+            evaluate_property_change(def, true, || false, || Some(99)),
+            Some("default audio input device disconnected"),
+        );
+        assert_eq!(evaluate_property_change(def, true, || true, || Some(99)), None);
+        assert_eq!(evaluate_property_change(def, false, || false, || None), None);
+        assert_eq!(evaluate_property_change(K_AUDIO_OBJECT_PROPERTY_NAME, true, || false, || None), None);
+
+        let stream = AudioInputStream::open_silent(AudioInputConfig::default()).unwrap();
+        let ctx = Arc::new(ListenerCtx {
+            shared: Arc::downgrade(&stream.shared),
+            stopping: Arc::new(AtomicBool::new(false)),
+            device_id: 42,
+            watch_default: true,
+        });
+        assert!(ctx.shared.upgrade().is_some());
+        drop(stream);
+        assert!(ctx.shared.upgrade().is_none(), "ListenerCtx must not retain SharedInput");
+    }
+
+    #[test]
+    fn leak_unless_taken_drops_when_taken_and_leaks_otherwise() {
+        struct DropFlag<'a>(&'a AtomicBool);
+        impl Drop for DropFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped_taken = AtomicBool::new(false);
+        let mut guard = LeakUnlessTaken::new(DropFlag(&dropped_taken));
+        let value = guard.take().expect("value still held");
+        drop(guard);
+        assert!(!dropped_taken.load(Ordering::SeqCst));
+        drop(value);
+        assert!(dropped_taken.load(Ordering::SeqCst));
+
+        let dropped_leaked = AtomicBool::new(false);
+        drop(LeakUnlessTaken::new(DropFlag(&dropped_leaked)));
+        assert!(!dropped_leaked.load(Ordering::SeqCst));
     }
 }
