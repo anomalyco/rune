@@ -379,6 +379,12 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
 fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation() {
     let ascii_chars: Vec<char> = (0x20u8..=0x7Eu8).map(char::from).collect();
     let doc = "iiiiiiiiii 0123456789\niiiiiiiiii 0123456789\niiiiiiiiii 0123456789";
+    let assert_rebuilt_shared = |pl: &ParagraphLayout, old: &[usize], label: &str| {
+        let ptrs = layout_ptrs(pl);
+        assert_eq!(ptrs.len(), 3, "{label}: expected 3 paragraphs");
+        assert!(ptrs.iter().all(|p| !old.contains(p)), "{label}: every line must get a new Rc");
+        assert!(ptrs.iter().all(|&p| p == ptrs[0]), "{label}: adjacent identical lines share one Rc");
+    };
 
     // 3a. Shared-family priority: "RuneTestArrivingSans7270, Inter" starts on Inter, then
     //     "RuneTestArrivingSans7270" arrives via follow_async_fallbacks() -> must fully rebuild.
@@ -422,8 +428,8 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         Some(prio0),
     );
     let prio1_pl = as_paragraphs(&prio1);
-    assert_eq!(ts_prio.shaped - shaped_before, 3, "all 3 pure-ASCII lines must rebuild in arriving higher-priority family");
-    assert_ne!(layout_ptrs(prio1_pl), prio0_ptrs);
+    assert_eq!(ts_prio.shaped - shaped_before, 1, "3 identical lines shape once and share Rc via fresh reuse after invalidation");
+    assert_rebuilt_shared(prio1_pl, &prio0_ptrs, "3a");
     assert!(
         (prio1_pl.full_width - prio0_w).abs() > 10.0,
         "monospace custom family width {} must replace proportional Inter width {}",
@@ -473,8 +479,8 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         Alignment::Start,
         Some(bold0),
     );
-    assert_eq!(ts_bold.shaped - shaped_before_bold, 3, "weight 600 note must rebuild on Inter-SemiBold arrival");
-    assert_ne!(layout_ptrs(as_paragraphs(&bold1)), bold0_ptrs);
+    assert_eq!(ts_bold.shaped - shaped_before_bold, 1, "weight 600 identical lines shape once and share Rc on Inter-SemiBold arrival");
+    assert_rebuilt_shared(as_paragraphs(&bold1), &bold0_ptrs, "3b");
     assert!(bold0_weaks.iter().all(|w| w.upgrade().is_none()));
 
     let shaped_before_reg = ts_bold.shaped;
@@ -515,8 +521,8 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         Alignment::Start,
         Some(gen0),
     );
-    assert_eq!(ts_gen.shaped - shaped_before_gen, 3, "Generic(_) prefix must force full rebuild");
-    assert_ne!(layout_ptrs(as_paragraphs(&gen1)), gen0_ptrs);
+    assert_eq!(ts_gen.shaped - shaped_before_gen, 1, "Generic(_) prefix identical lines shape once and share Rc on full rebuild");
+    assert_rebuilt_shared(as_paragraphs(&gen1), &gen0_ptrs, "3c");
     assert!(gen0_weaks.iter().all(|w| w.upgrade().is_none()));
 }
 
