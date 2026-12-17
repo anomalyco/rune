@@ -168,6 +168,7 @@ impl HighlightSession {
     /// Creates a new session with explicit [`SessionConfig`] at revision `0`, reporting its owned
     /// heap bytes on `rune.highlights`.
     pub fn with_config(lang: Lang, src: &str, config: SessionConfig) -> Self {
+        let lang = lang.normalize();
         let mut session = Self {
             lang,
             config,
@@ -187,6 +188,7 @@ impl HighlightSession {
     /// double-counting.
     #[doc(hidden)]
     pub fn with_config_ungauged(lang: Lang, src: &str, config: SessionConfig) -> Self {
+        let lang = lang.normalize();
         Self {
             lang,
             config,
@@ -215,6 +217,7 @@ impl HighlightSession {
 
     #[cfg(test)]
     pub(crate) fn with_fallback_auto_for_test(lang: Lang, src: &str) -> Self {
+        let lang = lang.normalize();
         let mut session = Self {
             lang,
             config: SessionConfig::default(),
@@ -245,6 +248,7 @@ impl HighlightSession {
     /// Replaces both language and document inside a single fresh lexer instance, bumping
     /// [`revision`](Self::revision) once.
     pub fn reset_with_lang(&mut self, lang: Lang, src: &str) {
+        let lang = lang.normalize();
         self.lang = lang;
         self.revision = self.revision.saturating_add(1);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -258,6 +262,7 @@ impl HighlightSession {
     /// Changes the session's language. When active and `lang` differs from the current language,
     /// reloads the current text in a fresh instance and bumps [`revision`](Self::revision).
     pub fn set_lang(&mut self, lang: Lang) {
+        let lang = lang.normalize();
         if self.lang == lang {
             self.maybe_upgrade_web_engine();
             return;
@@ -613,7 +618,7 @@ fn can_replace_compacted_live(fresh: &Engine, before_cap: usize) -> bool {
 }
 
 fn init_engine(lang: Lang, src: &str) -> Engine {
-    if lang == Lang::PLAIN {
+    if lang == Lang::PLAIN || lang.is_disabled() {
         return Engine::Plain(PlainDoc::new(src));
     }
     if src.len() > i32::MAX as usize {
@@ -627,7 +632,7 @@ fn init_engine(lang: Lang, src: &str) -> Engine {
         return Engine::Auto(AutoDoc::new(src));
     };
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    let wasm = Wasm::new();
+    let wasm = Wasm::new_patched();
     let mut wasm = Box::new(wasm);
     let initialized = catch_unwind(AssertUnwindSafe(|| {
         let len = src.len() as i32;

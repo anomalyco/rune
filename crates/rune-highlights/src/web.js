@@ -35,6 +35,36 @@ export const WORKER_RECYCLE_MEMORY_BYTES = 2 * 1024 * 1024;
 export const WORKER_MAX_MEMORY_BYTES = 8 * 1024 * 1024;
 export const MAX_WORKER_REPLY_BYTES = 4 * 1024 * 1024;
 
+export const DISABLED_LANG_IDS = Object.freeze([9, 143]);
+export const ALIAS_TABLE_OFFSET = 6976;
+export const ALIAS_TABLE_LEN = 2698;
+const DISABLED_LANG_ID_SET = new Set(DISABLED_LANG_IDS);
+
+// Zeros the lang-ID byte (-> 0, PLAIN) for disabled languages inside `@pierre/highlights` 0.7.0's
+// embedded fence-alias table (20 u16 LE offsets for lengths 0..19, stride = len + 1).
+export function disableEmbeddedAliases(bytes) {
+    const base = ALIAS_TABLE_OFFSET;
+    const hdr = 40;
+    if (!bytes || bytes.byteLength < base + ALIAS_TABLE_LEN) return 0;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let patched = 0;
+    for (let len = 0; len < 19; len++) {
+        const start = dv.getUint16(base + len * 2, true);
+        const end = dv.getUint16(base + (len + 1) * 2, true);
+        const stride = len + 1;
+        if (start < hdr || end < start || end > ALIAS_TABLE_LEN || (end - start) % stride !== 0) {
+            return patched;
+        }
+        for (let off = start; off < end; off += stride) {
+            if (DISABLED_LANG_ID_SET.has(bytes[base + off])) {
+                bytes[base + off] = 0;
+                patched++;
+            }
+        }
+    }
+    return patched;
+}
+
 // Exact 23 `ID_Start` supplemental codepoints from `crates/rune-highlights/src/env.rs`.
 export const ID_START_ONLY = Object.freeze([
     0x037a, 0x0e33, 0x0eb3, 0x309b, 0x309c,
@@ -131,6 +161,7 @@ const ERR_OVER_MEMORY = ${ERR_OVER_MEMORY};
 const RECYCLE_MEMORY_BYTES = ${WORKER_RECYCLE_MEMORY_BYTES};
 const MAX_MEMORY_BYTES = ${WORKER_MAX_MEMORY_BYTES};
 const MAX_REPLY_BYTES = ${MAX_WORKER_REPLY_BYTES};
+const DISABLED_LANG_IDS = new Set([${DISABLED_LANG_IDS.join(',')}]);
 const ID_START_ONLY = new Set([${startList}]);
 const ID_CONTINUE_ONLY = new Set([${contList}]);
 const RE_ID_START = /^\\p{ID_Start}/u;
@@ -181,6 +212,24 @@ function validateExports(e) {
   );
 }
 
+function disableEmbeddedAliases(mem) {
+  const base = ${ALIAS_TABLE_OFFSET};
+  const hdr = 40;
+  if (!mem || mem.byteLength < base + ${ALIAS_TABLE_LEN}) return 0;
+  const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+  let patched = 0;
+  for (let len = 0; len < 19; len++) {
+    const start = dv.getUint16(base + len * 2, true);
+    const end = dv.getUint16(base + (len + 1) * 2, true);
+    const stride = len + 1;
+    if (start < hdr || end < start || end > ${ALIAS_TABLE_LEN} || (end - start) % stride !== 0) return patched;
+    for (let off = start; off < end; off += stride) {
+      if (DISABLED_LANG_IDS.has(mem[base + off])) { mem[base + off] = 0; patched++; }
+    }
+  }
+  return patched;
+}
+
 async function instantiateIsolated() {
   if (!compiledModule) return null;
   let memRef = null;
@@ -208,6 +257,7 @@ async function instantiateIsolated() {
   const e = instance && instance.exports;
   if (!validateExports(e)) return null;
   memRef = e.memory;
+  disableEmbeddedAliases(new Uint8Array(e.memory.buffer));
   return e;
 }
 
@@ -271,7 +321,7 @@ async function handleHighlight(id, body) {
   if (body.byteLength < 8) return sendErr(id, ERR_REJECTED, false);
   const langId = body[1];
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
-  if (langId === 0 || langId === 255 || dv.getUint16(2, true) !== 0) {
+  if (langId === 0 || langId === 255 || DISABLED_LANG_IDS.has(langId) || dv.getUint16(2, true) !== 0) {
     return sendErr(id, ERR_REJECTED, false);
   }
   const srcLen = dv.getUint32(4, true);
@@ -321,7 +371,7 @@ async function handleHighlightLines(id, body) {
   if (body.byteLength < 8) return sendErr(id, ERR_REJECTED, false);
   const langId = body[1];
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
-  if (langId === 0 || langId === 255 || dv.getUint16(2, true) !== 0) {
+  if (langId === 0 || langId === 255 || DISABLED_LANG_IDS.has(langId) || dv.getUint16(2, true) !== 0) {
     return sendErr(id, ERR_REJECTED, false);
   }
   const srcLen = dv.getUint32(4, true);

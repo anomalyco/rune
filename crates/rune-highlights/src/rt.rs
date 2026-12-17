@@ -11,6 +11,59 @@ pub fn trap() -> ! {
     panic!("highlights: wasm trap")
 }
 
+/// Linear-memory offset of `@pierre/highlights` 0.7.0's embedded fence-alias lookup table
+/// (20 little-endian `u16` bucket offsets covering tag lengths `0..19`, where bucket `len`
+/// holds `(lang_id: u8, tag: [u8; len])` entries of stride `len + 1`).
+pub(crate) const ALIAS_TABLE_OFFSET: usize = 6976;
+/// Number of length buckets in the embedded fence-alias table (`0..19`).
+const ALIAS_TABLE_BUCKETS: usize = 19;
+/// Byte length of the 20-entry `u16` header (`(19 + 1) * 2`).
+const ALIAS_TABLE_HEADER_LEN: usize = (ALIAS_TABLE_BUCKETS + 1) * 2;
+/// Total byte length of the embedded fence-alias table (`header[19]`).
+pub(crate) const ALIAS_TABLE_LEN: usize = 2698;
+/// Expected count of disabled embedded alias entries (`rst`, `adoc`, `asciidoc`, `restructuredtext`).
+pub(crate) const EXPECTED_DISABLED_ALIASES: usize = 4;
+
+/// Zeros the language-ID byte (`-> 0`, `PLAIN`) for every disabled language entry inside a slice
+/// starting at [`ALIAS_TABLE_OFFSET`]. Never panics on truncated or malformed slices.
+pub(crate) fn disable_embedded_aliases_in_table(table: &mut [u8]) -> usize {
+    if table.len() < ALIAS_TABLE_HEADER_LEN {
+        return 0;
+    }
+    let mut patched = 0usize;
+    for len in 0..ALIAS_TABLE_BUCKETS {
+        let s_off = len * 2;
+        let start = u16::from_le_bytes([table[s_off], table[s_off + 1]]) as usize;
+        let end = u16::from_le_bytes([table[s_off + 2], table[s_off + 3]]) as usize;
+        let stride = len + 1;
+        if start < ALIAS_TABLE_HEADER_LEN
+            || end < start
+            || end > table.len()
+            || (end - start) % stride != 0
+        {
+            return patched;
+        }
+        let mut off = start;
+        while off < end {
+            if crate::is_disabled_lang_id(table[off]) {
+                table[off] = 0;
+                patched += 1;
+            }
+            off += stride;
+        }
+    }
+    patched
+}
+
+/// Zeros disabled embedded alias IDs inside a full Wasm linear-memory buffer starting at byte `0`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn disable_embedded_aliases(mem: &mut [u8]) -> usize {
+    let Some(table) = mem.get_mut(ALIAS_TABLE_OFFSET..ALIAS_TABLE_OFFSET + ALIAS_TABLE_LEN) else {
+        return 0;
+    };
+    disable_embedded_aliases_in_table(table)
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use native_rt::{V128, bitmask, lanes, map2};
 
@@ -67,6 +120,13 @@ mod native_rt {
     }
 
     impl crate::Wasm {
+        pub(crate) fn new_patched() -> Self {
+            let mut wasm = Self::new();
+            let patched = super::disable_embedded_aliases(&mut wasm.mem);
+            debug_assert_eq!(patched, super::EXPECTED_DISABLED_ALIASES);
+            wasm
+        }
+
         #[inline(always)]
         pub fn ld8u(&self, a: i32, off: u64) -> i32 {
             read::<1>(&self.mem, at(a, off))[0] as i32
@@ -238,7 +298,7 @@ mod native_rt {
         }
 
         pub(crate) fn highlight_records(&mut self, lang: crate::Lang, src: &str) -> &[u8] {
-            if lang.0 == 0 || (lang.0 as usize) >= crate::langs::NAMES.len() {
+            if lang.0 == 0 || lang.is_disabled() || (lang.0 as usize) >= crate::langs::NAMES.len() {
                 trap();
             }
             let input = self.input_ptr() as u32 as usize;
