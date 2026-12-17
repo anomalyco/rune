@@ -16,7 +16,11 @@ mod estimates;
 mod ops;
 mod sections;
 
-use ops::{ErasedRowSource, TypedRowSource, WithKeyRowSource, cow_common_prefix_deque, cow_common_suffix_deque};
+use ops::{
+    ErasedRowSource, TypedRowSource, WithKeyRowSource, cow_common_prefix_deque,
+    cow_common_suffix_deque, with_key_collect_range, with_key_common_prefix_deque,
+    with_key_common_suffix_deque, with_key_mismatch,
+};
 
 pub use sections::{GridSection, GridSectionItem};
 

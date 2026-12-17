@@ -171,9 +171,9 @@ fn cow_common_suffix_slice<'a, T: Copy>(
 }
 
 #[inline]
-fn with_key_common_prefix_slice<S>(
-    st: &S,
-    key: &impl Fn(&S, usize, &mut dyn FnMut(&str)),
+fn with_key_common_prefix_slice<T: Copy>(
+    st: T,
+    key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
     slice: &[RowKey],
     base_idx: usize,
 ) -> usize {
@@ -188,9 +188,26 @@ fn with_key_common_prefix_slice<S>(
 }
 
 #[inline]
-fn with_key_common_suffix_slice<S>(
-    st: &S,
-    key: &impl Fn(&S, usize, &mut dyn FnMut(&str)),
+pub(super) fn with_key_common_prefix_deque<T: Copy>(
+    st: T,
+    key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
+    existing: &VecDeque<RowKey>,
+    limit: usize,
+) -> usize {
+    let (front, back) = existing.as_slices();
+    let f_lim = limit.min(front.len());
+    let matched_front = with_key_common_prefix_slice(st, key, &front[..f_lim], 0);
+    if matched_front < f_lim || f_lim == limit {
+        return matched_front;
+    }
+    let b_lim = limit - f_lim;
+    f_lim + with_key_common_prefix_slice(st, key, &back[..b_lim], f_lim)
+}
+
+#[inline]
+fn with_key_common_suffix_slice<T: Copy>(
+    st: T,
+    key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
     slice: &[RowKey],
     new_end_idx: usize,
 ) -> usize {
@@ -208,6 +225,67 @@ fn with_key_common_suffix_slice<S>(
         k += 1;
     }
     k
+}
+
+#[inline]
+pub(super) fn with_key_common_suffix_deque<T: Copy>(
+    st: T,
+    key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
+    existing: &VecDeque<RowKey>,
+    prefix: usize,
+    count: usize,
+) -> usize {
+    let old_len = existing.len();
+    let max_suf = (old_len - prefix).min(count - prefix);
+    if max_suf == 0 {
+        return 0;
+    }
+    let (front, back) = existing.as_slices();
+    let b_take = max_suf.min(back.len());
+    if b_take > 0 {
+        let b_slice = &back[back.len() - b_take..];
+        let matched_back = with_key_common_suffix_slice(st, key, b_slice, count);
+        if matched_back < b_take || b_take == max_suf {
+            return matched_back;
+        }
+    }
+    let f_take = max_suf - b_take;
+    let f_slice = &front[front.len() - f_take..];
+    b_take + with_key_common_suffix_slice(st, key, f_slice, count - b_take)
+}
+
+#[inline]
+pub(super) fn with_key_mismatch<T: Copy>(
+    st: T,
+    key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
+    index: usize,
+    expected: &str,
+) -> Option<String> {
+    let mut mismatch: Option<String> = None;
+    let mut called = false;
+    key(st, index, &mut |k| {
+        called = true;
+        mismatch = (k.as_bytes() != expected.as_bytes()).then(|| k.to_owned());
+    });
+    if called {
+        mismatch
+    } else {
+        (!expected.is_empty()).then(String::new)
+    }
+}
+
+#[inline]
+pub(super) fn with_key_collect_range<T: Copy>(
+    st: T,
+    key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
+    range: std::ops::Range<usize>,
+    out: &mut Vec<RowKey>,
+) {
+    for i in range {
+        let mut found: Option<RowKey> = None;
+        key(st, i, &mut |k| found = Some(RowKey::new(k)));
+        out.push(found.unwrap_or_default());
+    }
 }
 
 #[doc(hidden)] pub struct TypedRowSource<S, K, B> {
@@ -293,15 +371,7 @@ where
         existing: &VecDeque<RowKey>,
         limit: usize,
     ) -> usize {
-        let st = state::<S>(s);
-        let (front, back) = existing.as_slices();
-        let f_lim = limit.min(front.len());
-        let matched_front = with_key_common_prefix_slice(st, &self.key, &front[..f_lim], 0);
-        if matched_front < f_lim || f_lim == limit {
-            return matched_front;
-        }
-        let b_lim = limit - f_lim;
-        f_lim + with_key_common_prefix_slice(st, &self.key, &back[..b_lim], f_lim)
+        with_key_common_prefix_deque(state::<S>(s), &self.key, existing, limit)
     }
 
     fn common_suffix(
@@ -311,24 +381,7 @@ where
         prefix: usize,
         count: usize,
     ) -> usize {
-        let st = state::<S>(s);
-        let old_len = existing.len();
-        let max_suf = (old_len - prefix).min(count - prefix);
-        if max_suf == 0 {
-            return 0;
-        }
-        let (front, back) = existing.as_slices();
-        let b_take = max_suf.min(back.len());
-        if b_take > 0 {
-            let b_slice = &back[back.len() - b_take..];
-            let matched_back = with_key_common_suffix_slice(st, &self.key, b_slice, count);
-            if matched_back < b_take || b_take == max_suf {
-                return matched_back;
-            }
-        }
-        let f_take = max_suf - b_take;
-        let f_slice = &front[front.len() - f_take..];
-        b_take + with_key_common_suffix_slice(st, &self.key, f_slice, count - b_take)
+        with_key_common_suffix_deque(state::<S>(s), &self.key, existing, prefix, count)
     }
 
     fn key_mismatch(
@@ -337,18 +390,7 @@ where
         index: usize,
         expected: &str,
     ) -> Option<String> {
-        let st = state::<S>(s);
-        let mut mismatch: Option<String> = None;
-        let mut called = false;
-        (self.key)(st, index, &mut |k| {
-            called = true;
-            mismatch = (k.as_bytes() != expected.as_bytes()).then(|| k.to_owned());
-        });
-        if called {
-            mismatch
-        } else {
-            (!expected.is_empty()).then(String::new)
-        }
+        with_key_mismatch(state::<S>(s), &self.key, index, expected)
     }
 
     fn collect_range(
@@ -357,12 +399,7 @@ where
         range: std::ops::Range<usize>,
         out: &mut Vec<RowKey>,
     ) {
-        let st = state::<S>(s);
-        for i in range {
-            let mut key: Option<RowKey> = None;
-            (self.key)(st, i, &mut |k| key = Some(RowKey::new(k)));
-            out.push(key.unwrap_or_default());
-        }
+        with_key_collect_range(state::<S>(s), &self.key, range, out);
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
