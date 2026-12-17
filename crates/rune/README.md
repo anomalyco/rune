@@ -181,6 +181,69 @@ layout width unless `.border_layout()` is set.
 - **Text stays single-line until `.wrap()` is set**, and **borders consume `0 pt`** of layout
   space unless `.border_layout()` is set.
 
+#### Centering & alignment traps
+
+Every flex container defaults to cross-axis `stretch` and main-axis `flex-start`. `items_center()`
+and `center_y()` are aliases for CSS `align-items: center`, so `center_y()` centers *horizontally*
+inside a `col()`.
+
+| Method | Axis (CSS) | In `row()` / `el()` | In `col()` |
+| --- | --- | --- | --- |
+| `.items_center()` / `.center_y()` | Cross (`align-items`) | Vertical | Horizontal |
+| `.justify_center()` | Main (`justify-content`) | Horizontal | Vertical |
+| `.center()` | Both axes | Both | Both |
+| `.self_center()` | Child cross (`align-self`) | Vertical | Horizontal |
+
+`El::align` and `El::align_y` only align text inside text nodes (`text()`, `rich()`,
+`text_input()`); calling them on a container has no effect on child elements.
+
+- **Alignment does not propagate through wrappers:** each container applies its own defaults
+  independently. Any intermediate wrapper that grows larger than its child (from default stretch,
+  `.h_full()` / `.w_full()`, or a taller sibling) re-anchors the child to `stretch` / `flex-start`
+  unless that wrapper sets its own alignment or the child calls `.self_center()`.
+
+```rust
+// 60 pt tab-underline strip — wrong: `row()` stretches `col()` to 60 pt; `items_center()`
+// centers only horizontally, leaving the stack pinned to the top edge (main-axis flex-start).
+row().h(60.0).child(col().items_center().gap(4.0).child(text("Files")).child(underline));
+// Right: center `col()`'s main axis too, or hug content height with `.h_fit().self_center()`
+// (or `.h_fit()` inside `row().h(60.0).items_center()`).
+row().h(60.0).child(col().items_center().justify_center().gap(4.0).child(text("Files")).child(underline));
+
+// Fixed-height slider in a padded capsule row — wrong: `el().px(2.0)` stretches to 38 pt
+// and top-pins `slider_16pt` (same trap if a wrapper inside `items_center()` sets `.h_full()`).
+row().h(38.0).child(el().px(2.0).child(slider_16pt));
+// Right: center inside the wrapper, or override the child's cross axis with `.self_center()`.
+row().h(38.0).child(row().px(2.0).items_center().child(slider_16pt));
+row().h(38.0).child(el().px(2.0).child(slider_16pt.self_center()));
+```
+
+- **Fluid-width slider knob:** for standard sliders, use
+  `rune_kit::Slider::new("volume", value).fill().on_change(|s: &mut S, v: f32, _done: bool| s.volume = v).build(k)` (`rune-kit`), which provides pointer
+  drag, keyboard stepping, and accessibility. For a custom fluid-width track whose knob follows the
+  laid-out width, split the track into three CSS Grid columns (`GridTrack::new(0.0, share)` is
+  `minmax(0, share fr)`, so the side tracks can collapse to `0 pt`), scaling `frac` (`0.0..=1.0`)
+  and `1.0 - frac` by `2.0` so CSS Grid distributes 100% of the travel width under `f32` rounding
+  (matching `crates/rune-kit-core/src/controls/slider.rs`):
+
+```rust
+use rune::{GridTrack, el};
+
+let lead_share = frac * 2.0;
+let trail_share = (1.0 - frac).max(0.0) * 2.0;
+let track_y = (hit_h - bar_h) * 0.5;
+let knob_y = (hit_h - knob_d) * 0.5;
+
+el().w_full().min_w(knob_d).h(hit_h).shrink()
+    .grid_columns(&[
+        GridTrack::new(0.0, lead_share),
+        GridTrack::fixed(knob_d),
+        GridTrack::new(0.0, trail_share),
+    ])
+    .child(el().grid_place(0, 3, 0, 1).h(bar_h).mt(track_y).radius(bar_h * 0.5).fill(track_color))
+    .child(el().grid_place(1, 1, 0, 1).size(knob_d, knob_d).mt(knob_y).radius(knob_d * 0.5).fill(knob_color))
+```
+
 ### Motion, rendering, and materials
 
 - **Analytic springs:** `Spring::new(duration, bounce)` tracks retarget keeping exact position and
