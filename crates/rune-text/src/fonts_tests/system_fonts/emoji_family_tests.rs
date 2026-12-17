@@ -130,7 +130,7 @@ fn set_emoji_family_precedes_system_emoji_across_slots_and_preserves_text_symbol
     register_test_font(&mut ts, app_emoji);
     register_test_font(&mut ts, sys_emoji);
     ts.font_state.emoji = Some("Sys Emoji");
-    ts.font_state.push_symbol_family("Sys Emoji", true);
+    ts.font_state.push_symbol_family_for_test("Sys Emoji", true);
     ts.font_state.fallbacks.symbols = true;
     ts.font_state.fallbacks.asked.insert('\u{FE0F}');
     ts.apply_emoji_family(Some("App Emoji"));
@@ -231,7 +231,7 @@ fn explicit_emoji_family_precedes_selected_active_stack_color_font() {
 
     // 3. Absent from both -> falls back to system emoji.
     ts.font_state.emoji = Some("Sys Emoji");
-    ts.font_state.push_symbol_family("Sys Emoji", true);
+    ts.font_state.push_symbol_family_for_test("Sys Emoji", true);
     ts.font_state.fallbacks.asked.insert('\u{FE0F}');
     let (party, _, _) = glyph_signature(&mut ts, "Party 🎉", &[], style);
     assert!(party.iter().any(|(fam, gid)| fam == "Sys Emoji" && *gid != 0), "fallback to Sys Emoji: {party:?}");
@@ -282,7 +282,7 @@ fn emoji_family_parsing_digits_quotes_lists_and_missing_fallback() {
     register_test_font(&mut ts, backup);
     register_test_font(&mut ts, sys);
     ts.font_state.emoji = Some("Sys Emoji");
-    ts.font_state.push_symbol_family("Sys Emoji", true);
+    ts.font_state.push_symbol_family_for_test("Sys Emoji", true);
     ts.font_state.fallbacks.asked.insert('\u{FE0F}');
 
     // Unquoted name with space and digits.

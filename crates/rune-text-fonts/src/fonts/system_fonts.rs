@@ -390,6 +390,13 @@ impl super::FontState {
         )
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn push_symbol_family_for_test(&mut self, name: &'static str, is_emoji: bool) {
+        self.push_symbol_family(name, is_emoji);
+    }
+
     /// Adds `name` to `symbol_families`, keeping colour emoji families at the end so a symbol
     /// with a text form keeps it.
     fn push_symbol_family(&mut self, name: &'static str, is_emoji: bool) {

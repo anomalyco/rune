@@ -191,6 +191,7 @@ fn typographic_variable_families_enumerate_resolve_and_shape() {
     }
 }
 
+#[allow(unsafe_code)]
 fn assert_wss_only_subfamily_falls_back(wss_name: &str, expected_file_fragment: &str) {
     DW.with(|dw| {
         let dw = dw.as_ref().expect("DirectWrite must initialize on Windows");

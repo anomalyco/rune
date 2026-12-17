@@ -722,7 +722,7 @@ fn selected_color_emoji_precedes_system_emoji_in_families_and_named() {
         register_test_font(&mut ts, sys_emoji.clone());
         ts.apply_families(sans, mono);
         ts.font_state.emoji = Some("Sys Emoji");
-        ts.font_state.push_symbol_family("Sys Emoji", true);
+        ts.font_state.push_symbol_family_for_test("Sys Emoji", true);
         ts.font_state.fallbacks.asked.insert('\u{FE0F}');
         ts
     };
@@ -783,7 +783,7 @@ fn selected_color_emoji_precedes_system_emoji_in_families_and_named() {
     register_test_font(&mut rt_ts, sys_emoji);
     rt_ts.apply_families("Inter, \"Swapped Emoji\"", "ui-monospace");
     rt_ts.font_state.emoji = Some("Sys Emoji");
-    rt_ts.font_state.push_symbol_family("Sys Emoji", true);
+    rt_ts.font_state.push_symbol_family_for_test("Sys Emoji", true);
     rt_ts.font_state.fallbacks.asked.insert('\u{FE0F}');
     // Initially monochrome: Sys Emoji wins and caches false for Swapped Emoji.
     let (before_swap, _, _) = glyph_signature(&mut rt_ts, "Launch 🚀", &[], style);
@@ -812,7 +812,7 @@ fn unselected_registered_color_font_does_not_precede_system_emoji() {
     ts.sync_cjk_fallbacks();
     register_test_font(&mut ts, sys_emoji);
     ts.font_state.emoji = Some("Sys Emoji");
-    ts.font_state.push_symbol_family("Sys Emoji", true);
+    ts.font_state.push_symbol_family_for_test("Sys Emoji", true);
     ts.font_state.fallbacks.asked.insert('\u{FE0F}');
 
     for sample in ["Launch 🚀", "Heart ❤️", "Brazil 🇧🇷"] {
@@ -859,7 +859,7 @@ fn monochrome_selected_font_cannot_steal_emoji() {
     register_test_font(&mut ts, sys_emoji);
     ts.apply_families("Inter, \"Mono Extra\"", "ui-monospace");
     ts.font_state.emoji = Some("Sys Emoji");
-    ts.font_state.push_symbol_family("Sys Emoji", true);
+    ts.font_state.push_symbol_family_for_test("Sys Emoji", true);
     ts.font_state.fallbacks.asked.insert('\u{FE0F}');
 
     for sample in ["Launch 🚀", "Heart ❤️"] {

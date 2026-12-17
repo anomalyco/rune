@@ -139,7 +139,7 @@ fn empty_non_deferred_async_result_does_not_trigger_spurious_relayout() {
 #[test]
 fn slot_load_state_deduplicates_pending_dispatches() {
     let mut state = crate::fonts::system_fonts::async_load::AsyncFallbacks::default();
-    assert_eq!(state.slots, [SlotLoadState::Idle; FallbackSlot::COUNT]);
+    assert_eq!(state.slots(), &[SlotLoadState::Idle; FallbackSlot::COUNT]);
     assert!(!state.is_pending(FallbackSlot::Math));
     assert!(state.mark_pending(FallbackSlot::Math));
     assert!(state.is_pending(FallbackSlot::Math));
@@ -149,7 +149,7 @@ fn slot_load_state_deduplicates_pending_dispatches() {
     assert!(!state.mark_pending(FallbackSlot::Math), "loaded slot must not re-enter pending");
     // One slot's state never speaks for another's.
     assert!(state.mark_pending(FallbackSlot::MonoScripts));
-    assert_eq!(state.slots[FallbackSlot::Math.index()], SlotLoadState::Loaded);
+    assert_eq!(state.slots()[FallbackSlot::Math.index_for_test()], SlotLoadState::Loaded);
 }
 
 #[test]

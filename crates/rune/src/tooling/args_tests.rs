@@ -794,10 +794,13 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
         !text_default.contains("\"woff2\""),
         "crates/rune-text/Cargo.toml default must keep `woff2` opt-in on native targets: {text_default}"
     );
-    assert!(text.contains("woff2 = [\"text-full\", \"dep:rune-brotli\"]"));
+    assert!(text.contains("woff2 = [\"text-full\", \"rune-text-fonts/woff2\"]"));
+    let text_fonts = include_str!("../../../rune-text-fonts/Cargo.toml").replace("\r\n", "\n");
     assert!(
-        text.contains("rune-brotli = { workspace = true, default-features = false, optional = true }"),
-        "crates/rune-text/Cargo.toml must keep rune-brotli optional on non-browser targets"
+        !default_line(&text_fonts, "crates/rune-text-fonts/Cargo.toml").contains("\"woff2\"")
+            && text_fonts.contains("woff2 = [\"dep:rune-brotli\"]")
+            && text_fonts.contains("rune-brotli = { workspace = true, default-features = false, optional = true }"),
+        "crates/rune-text-fonts/Cargo.toml must keep woff2 and rune-brotli optional on non-browser targets"
     );
 }
 

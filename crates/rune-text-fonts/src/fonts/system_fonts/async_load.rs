@@ -121,6 +121,13 @@ impl FallbackSlot {
             Self::MonoScripts => 3, Self::SystemMono => 4, Self::SlotFallback => 5,
         }
     }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub const fn index_for_test(self) -> usize {
+        self.index()
+    }
 }
 
 #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
@@ -405,6 +412,13 @@ impl AsyncFallbacks {
         let Some(waker) = self.waker.clone() else { return false; };
         let inbox = Arc::downgrade(self.inbox.get_or_insert_with(|| Arc::new(Inbox::new())));
         dispatch_job(WorkItem { job, inbox, waker })
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn slots(&self) -> &[SlotLoadState; FallbackSlot::COUNT] {
+        &self.slots
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
