@@ -1,0 +1,1 @@
+- **Fail closed when slicing the gap between merged live highlight edits (`rune-highlights`, #9426):** Propagate `EditError::Faulted` via `slice_merge_gap` in `resolve_and_merge_live` instead of substituting `""` when `live_line_str` returns `None` or the gap byte range is invalid, preventing silent loss of untouched text between two merged same-line edits.

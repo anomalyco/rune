@@ -39,6 +39,11 @@ pub(super) fn read_changes(wasm: &mut Wasm) -> Vec<LineChange> {
     out
 }
 
+#[inline]
+pub(super) fn slice_merge_gap(line: Option<&str>, start: usize, end: usize) -> Result<&str, EditError> {
+    line.and_then(|s| s.get(start..end)).ok_or(EditError::Faulted)
+}
+
 pub(super) fn resolve_and_merge_live<'a>(
     wasm: &mut Wasm,
     line_count: usize,
@@ -106,9 +111,7 @@ pub(super) fn resolve_and_merge_live<'a>(
         if let Some(prev) = merged.last_mut()
             && prev.el == e.sl
         {
-            let gap = live_line_str(wasm, e.sl)
-                .and_then(|s| s.get(prev.ec_byte..e.sc_byte))
-                .unwrap_or("");
+            let gap = slice_merge_gap(live_line_str(wasm, e.sl), prev.ec_byte, e.sc_byte)?;
             append_merged(&mut prev.new_text, gap, &e.new_text);
             prev.el = e.el;
             prev.ec_u16 = e.ec_u16;

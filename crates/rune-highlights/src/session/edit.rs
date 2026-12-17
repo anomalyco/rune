@@ -20,6 +20,8 @@ mod plain;
 use live::{read_changes, removed_bytes_live, resolve_and_merge_live};
 use plain::apply_edits_plain;
 pub(super) use plain::PlainDoc;
+#[cfg(test)]
+pub(super) use live::slice_merge_gap;
 
 impl HighlightSession {
     /// Applies one incremental edit. Does not run tokenization; call [`step`](Self::step) or

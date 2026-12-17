@@ -590,3 +590,33 @@ fn paste_then_delete_churn_compacts_via_apply_edit_and_preserves_tokens() {
         );
     }
 }
+
+#[test]
+fn live_slice_merge_gap_fails_closed_and_same_line_batch_preserves_gap() {
+    use super::edit::slice_merge_gap;
+
+    let sample = "aé🎉z"; // bytes: a[0..1], é[1..3], 🎉[3..7], z[7..8]
+    assert_eq!(slice_merge_gap(None, 0, 0), Err(EditError::Faulted));
+    assert_eq!(slice_merge_gap(None, 1, 3), Err(EditError::Faulted));
+    assert_eq!(slice_merge_gap(Some(sample), 0, 9), Err(EditError::Faulted));
+    assert_eq!(slice_merge_gap(Some(sample), 9, 9), Err(EditError::Faulted));
+    assert_eq!(slice_merge_gap(Some(sample), 5, 3), Err(EditError::Faulted));
+    assert_eq!(slice_merge_gap(Some(sample), 2, 3), Err(EditError::Faulted));
+    assert_eq!(slice_merge_gap(Some(sample), 3, 5), Err(EditError::Faulted));
+    assert_eq!(slice_merge_gap(Some(sample), 3, 3), Ok(""));
+    assert_eq!(slice_merge_gap(Some(sample), 8, 8), Ok(""));
+    assert_eq!(slice_merge_gap(Some(sample), 1, 7), Ok("é🎉"));
+    assert_eq!(slice_merge_gap(Some(""), 0, 0), Ok(""));
+
+    let c_lang = Lang::from_name("c").expect("registered C language");
+    let mut live = HighlightSession::new(c_lang, "int alpha = beta;\n");
+    assert!(matches!(live.engine, Engine::Live { .. }));
+    let rep = live
+        .apply_edits(&[
+            SessionEdit::from_line_bytes(LineBytePos::new(0, 4), LineBytePos::new(0, 9), "x"),
+            SessionEdit::from_line_bytes(LineBytePos::new(0, 12), LineBytePos::new(0, 16), "y"),
+        ])
+        .expect("same-line merge");
+    assert!(rep.changed);
+    assert_eq!(live.text(), "int x = y;\n");
+}
