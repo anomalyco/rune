@@ -19,12 +19,16 @@ mod tests;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 
-use rune_motion::{AnimPlayback, AnimRate, PlaybackClock};
+#[cfg(test)]
+use rune_motion::PlaybackClock;
+use rune_motion::{AnimPlayback, AnimRate};
 use rune_svg::Point;
 
 use super::Facing;
 use super::dynamic::{IconCacheKey, IconData};
-use crate::atlas::{ATLAS_SIZE, Atlas, GlyphQuad};
+#[cfg(test)]
+use crate::atlas::GlyphQuad;
+use crate::atlas::{ATLAS_SIZE, Atlas};
 use eval::{LayerPool, NodeOverrides, RenderScope};
 pub(super) use eval::local_ctm_is_safe;
 use parse::CompiledAnim;
@@ -47,49 +51,67 @@ const MAX_PIXEL_PROBES: usize = 12;
 
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 
-/// Motion state of an animated icon at the sampled time.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum AnimState {
-    /// At least one track is actively interpolating right now. Returned by `frame_quad` under
-    /// [`AnimRate::DISPLAY_RATE`] so the host rides the display link; positive capped rates pace
-    /// moving tracks into [`Self::WaitingUntil`] at the next quantized pixel change.
-    Moving,
-    /// Sleep and wake once at the returned runtime timestamp (seconds) — either for the next
-    /// quantized pixel change during active motion (at the configured capped rate) or after a
-    /// flat hold / `begin` wait / discrete plateau / timed `<set>`.
-    WaitingUntil(f64),
-    /// All finite tracks have finished (or `<set>` without `dur` has already applied), or
-    /// playback is paused/seeked: stop scheduling frames and re-enable `El::cache` / `PaintKeep`.
-    Finished,
-}
+/// `rune-svg`-free animation playback boundary types kept unconditionally when `icon/` is gated
+/// behind `#[cfg(feature = "icons")]` (mirrored 1:1 in `icon/stub.rs`).
+mod types {
+    #[cfg(doc)]
+    use rune_motion::AnimRate;
+    use rune_motion::{AnimPlayback, PlaybackClock};
 
-/// Output of [`crate::TextSystem::animated_icon_quad`].
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub struct AnimatedQuad {
-    pub quad: GlyphQuad,
-    pub state: AnimState,
-    /// True when this call wrote/flipped the atlas slot; false when quantized pixels matched the
-    /// already-displayed slot (allowing `loop_step` / `is_unchanged` to skip presenting).
-    pub changed: bool,
-}
+    use crate::atlas::GlyphQuad;
 
-/// Playback sampling inputs for [`AnimatedIcons::frame_quad_controlled`].
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub struct PlaybackInput {
-    pub playback: AnimPlayback,
-    pub clock: PlaybackClock,
-    pub reduced_motion: bool,
-}
+    /// Motion state of an animated icon at the sampled time.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum AnimState {
+        /// At least one track is actively interpolating right now. Returned by `frame_quad` under
+        /// [`AnimRate::DISPLAY_RATE`] so the host rides the display link; positive capped rates
+        /// pace moving tracks into [`Self::WaitingUntil`] at the next quantized pixel change.
+        Moving,
+        /// Sleep and wake once at the returned runtime timestamp (seconds) — either for the next
+        /// quantized pixel change during active motion (at the configured capped rate) or after a
+        /// flat hold / `begin` wait / discrete plateau / timed `<set>`.
+        WaitingUntil(f64),
+        /// All finite tracks have finished (or `<set>` without `dur` has already applied), or
+        /// playback is paused/seeked: stop scheduling frames and re-enable `El::cache` /
+        /// `PaintKeep`.
+        Finished,
+    }
 
-impl PlaybackInput {
-    #[inline]
-    pub const fn auto() -> Self {
-        Self { playback: AnimPlayback::AUTO, clock: PlaybackClock::new(), reduced_motion: false }
+    /// Output of [`crate::TextSystem::animated_icon_quad`].
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct AnimatedQuad {
+        pub quad: GlyphQuad,
+        pub state: AnimState,
+        /// True when this call wrote/flipped the atlas slot; false when quantized pixels matched
+        /// the already-displayed slot (allowing `loop_step` / `is_unchanged` to skip presenting).
+        pub changed: bool,
+    }
+
+    /// Playback sampling inputs for controlled animated-icon evaluation
+    /// (`AnimatedIcons::frame_quad_controlled`).
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct PlaybackInput {
+        pub playback: AnimPlayback,
+        pub clock: PlaybackClock,
+        pub reduced_motion: bool,
+    }
+
+    impl PlaybackInput {
+        #[inline]
+        pub const fn auto() -> Self {
+            Self {
+                playback: AnimPlayback::AUTO,
+                clock: PlaybackClock::new(),
+                reduced_motion: false,
+            }
+        }
     }
 }
+
+pub use types::{AnimState, AnimatedQuad, PlaybackInput};
 
 /// Result of rendering an icon's static `t = 0` resting frame when SMIL tags are present.
 pub(crate) enum RestCoverage {
