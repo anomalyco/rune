@@ -521,9 +521,9 @@ pub(super) fn resolve_std_builtin_return(
         },
         "abs" | "acos" | "acosh" | "asin" | "asinh" | "atanh" | "ceil" | "cos" | "cosh"
         | "degrees" | "exp" | "exp2" | "floor" | "fract" | "inverseSqrt" | "log" | "log2"
-        | "normalize" | "radians" | "round" | "saturate" | "sin" | "sqrt" | "tan" | "tanh"
+        | "normalize" | "radians" | "round" | "sin" | "sqrt" | "tan" | "tanh"
         | "trunc" | "countLeadingZeros" | "countOneBits" | "countTrailingZeros"
-        | "firstLeadingBit" | "firstTrailingBit" | "reverseBits" | "quantizeToF16"
+        | "firstLeadingBit" | "firstTrailingBit" | "reverseBits"
             if arg_tys.len() == 1 => first_ty(),
         "atan2" if arg_tys.len() == 2 => match (&arg_tys[0], &arg_tys[1]) {
             (Type::Vec(n, s), _) | (_, Type::Vec(n, s)) => Type::Vec(*n, if *s == Scalar::F16 { Scalar::F16 } else { Scalar::F32 }),

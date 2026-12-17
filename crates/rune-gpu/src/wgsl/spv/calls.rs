@@ -2,10 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet};
+
 use super::fn_emit::{FnCtx, LocalSlot};
 use super::*;
 use crate::wgsl::{WgslError, WgslStage};
-use crate::wgsl::ast::{Expr, Literal, TemplateArg, UnOp};
+use crate::wgsl::ast::{Expr, FnDecl, Literal, TemplateArg, UnOp, collect_fn_calls};
 use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
 #[path = "ext_builtins.rs"]
@@ -548,9 +550,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             | "dpdyCoarse" | "fwidthCoarse"
                 if args.len() == 1 =>
             {
-                if matches!(entry_stage(&self.cur_fn.attrs), Some(WgslStage::Vertex | WgslStage::Compute)) {
-                    return Err(WgslError::msg(format!("SPIR-V: {callee}() is only valid in fragment shaders")));
-                }
+                self.require_stage(callee, WgslStage::Fragment)?;
                 let a = self.emit_expr(&args[0], accepts_f32_hint(&args[0]).then_some(&f32_ty))?;
                 if self.is_logical_half_expr(&args[0], &a.ty) {
                     return Err(WgslError::msg(format!("SPIR-V: {callee}() does not support f16 operands")));
@@ -606,6 +606,58 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(Some(val))
     }
 
+    /// Enforces that `callee` is emitted only for `required`, rejecting both incompatible entry
+    /// points and helpers statically reachable from any incompatible entry point (mirroring
+    /// `check::io::validate_entry_point_derivatives`).
+    pub(super) fn require_stage(&self, callee: &str, required: WgslStage) -> Result<(), WgslError> {
+        let req = stage_label(required);
+        if let Some(stage) = entry_stage(&self.cur_fn.attrs) {
+            return if stage == required {
+                Ok(())
+            } else {
+                Err(WgslError::msg(format!("SPIR-V: {callee}() is only valid in {req} shaders")))
+            };
+        }
+        let target = self.cur_fn.name.as_str();
+        let funcs = &self.b.module.ast.functions;
+        let helpers: HashMap<&str, &FnDecl> = funcs
+            .iter()
+            .filter(|f| entry_stage(&f.attrs).is_none())
+            .map(|f| (f.name.as_str(), f))
+            .collect();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&FnDecl> = Vec::new();
+        let mut calls: Vec<&str> = Vec::new();
+        for ep in funcs {
+            let Some(stage) = entry_stage(&ep.attrs) else { continue };
+            if stage == required {
+                continue;
+            }
+            visited.clear();
+            stack.clear();
+            stack.push(ep);
+            while let Some(cur) = stack.pop() {
+                calls.clear();
+                collect_fn_calls(&cur.body, &mut calls);
+                for &name in &calls {
+                    if name == target {
+                        let caller = stage_label(stage);
+                        return Err(WgslError::msg(format!(
+                            "SPIR-V: {callee}() in helper '{target}' is only valid in {req} shaders (called from @{caller} entry point '{}')",
+                            ep.name
+                        )));
+                    }
+                    if let Some(&dep) = helpers.get(name)
+                        && visited.insert(name)
+                    {
+                        stack.push(dep);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn emit_handle_ptr(&self, expr: &Expr) -> Result<u32, WgslError> {
         if let Expr::Ident(name) = expr {
             if let Some(LocalSlot::HandlePtr { ptr_id, .. }) = self.locals.get(name) {
@@ -618,6 +670,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Err(WgslError::msg(
             "SPIR-V: texture/sampler argument must be a resource variable or parameter",
         ))
+    }
+}
+
+fn stage_label(stage: WgslStage) -> &'static str {
+    match stage {
+        WgslStage::Vertex => "vertex",
+        WgslStage::Fragment => "fragment",
+        WgslStage::Compute => "compute",
     }
 }
 

@@ -13,12 +13,12 @@ use super::{
     GLSL_U_MIN, GLSL_UNPACK_HALF_2X16, GLSL_UNPACK_SNORM_2X16, GLSL_UNPACK_SNORM_4X8,
     GLSL_UNPACK_UNORM_2X16, GLSL_UNPACK_UNORM_4X8, accepts_f32_hint, maybe_half_ty, wide_ty,
 };
-use crate::wgsl::ast::{AccessMode, Expr, UnOp};
-use crate::wgsl::check::{Scalar, Type};
-use crate::wgsl::spv::fn_emit::FnCtx;
+use crate::wgsl::ast::{AccessMode, BinOp, Expr, Literal, UnOp};
+use crate::wgsl::check::{ConstValue, Scalar, Type};
+use crate::wgsl::spv::fn_emit::{FnCtx, LocalSlot};
+use crate::wgsl::spv::texture::MAX_CONST_DEPTH;
 use crate::wgsl::spv::{
-    OP_BITCAST, OP_I_EQUAL, OP_I_SUB, OP_SELECT, SC_STORAGE_BUFFER, SpvType, Val, entry_stage,
-    push_inst,
+    OP_BITCAST, OP_I_EQUAL, OP_I_SUB, OP_SELECT, SC_STORAGE_BUFFER, SpvType, Val, push_inst,
 };
 use crate::wgsl::{WgslError, WgslStage};
 
@@ -132,6 +132,55 @@ fn check_compatible_vec_widths(callee: &str, tys: &[&Type]) -> Result<(), WgslEr
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
+    fn is_abstract_int_operand(&self, expr: &Expr, allow_locals: bool, depth: usize) -> bool {
+        if depth >= MAX_CONST_DEPTH {
+            return false;
+        }
+        match expr {
+            Expr::Lit(Literal::Int(_, None)) => true,
+            Expr::Ident(name) => {
+                if allow_locals && let Some(slot) = self.locals.get(name) {
+                    return matches!(slot, LocalSlot::Const { .. });
+                }
+                matches!(self.b.module.const_value(name), Some(ConstValue::AbstractInt(_)))
+                    || self.b.module.ast.consts.iter().any(|c| {
+                        c.name == *name
+                            && c.ty.is_none()
+                            && self.is_abstract_int_operand(&c.init, false, depth + 1)
+                    })
+            }
+            Expr::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => {
+                self.is_abstract_int_operand(expr, allow_locals, depth + 1)
+            }
+            Expr::Binary { op, left, right }
+                if matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Mod
+                        | BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor
+                        | BinOp::Shl
+                        | BinOp::Shr
+                ) =>
+            {
+                self.is_abstract_int_operand(left, allow_locals, depth + 1)
+                    && self.is_abstract_int_operand(right, allow_locals, depth + 1)
+            }
+            Expr::Call { callee, template_args, args }
+                if matches!(callee.as_str(), "vec2" | "vec3" | "vec4")
+                    && template_args.is_empty()
+                    && !args.is_empty() =>
+            {
+                args.iter().all(|a| self.is_abstract_int_operand(a, allow_locals, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     fn emit_numeric_arg(&mut self, callee: &str, expr: &Expr) -> Result<Val, WgslError> {
         let f32_ty = Type::Scalar(Scalar::F32);
         let v = self.emit_expr(expr, accepts_f32_hint(expr).then_some(&f32_ty))?;
@@ -576,14 +625,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let is_half = self.is_logical_half_expr(&args[0], &a.ty);
                 let target = wide_ty(&[&a.ty], Scalar::F32);
                 let a = self.splat_or_coerce(a, &target)?;
-                let lo = self.splat_or_coerce(
-                    Val { id: self.b.intern_const_f32(0.0)?, ty: f32_ty.clone() },
-                    &target,
-                )?;
-                let hi = self.splat_or_coerce(
-                    Val { id: self.b.intern_const_f32(1.0)?, ty: f32_ty },
-                    &target,
-                )?;
+                let lo_id = self.b.intern_const_f32(0.0)?;
+                let hi_id = self.b.intern_const_f32(1.0)?;
+                let lo = self.splat_or_coerce(Val { id: lo_id, ty: f32_ty.clone() }, &target)?;
+                let hi = self.splat_or_coerce(Val { id: hi_id, ty: f32_ty }, &target)?;
                 let tid = self.b.intern_type(self.b.spv_type_for(&target, false)?)?;
                 Val {
                     id: self.emit_ext(tid, GLSL_F_CLAMP, &[a.id, lo.id, hi.id]),
@@ -596,6 +641,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return Err(WgslError::msg(
                         "SPIR-V: quantizeToF16() requires f32 operands, not f16",
                     ));
+                }
+                let is_f32 = matches!(a.ty, Type::Scalar(Scalar::F32) | Type::Vec(_, Scalar::F32));
+                let is_abs_int = matches!(a.ty, Type::Scalar(Scalar::I32) | Type::Vec(_, Scalar::I32))
+                    && self.is_abstract_int_operand(&args[0], true, 0);
+                if !is_f32 && !is_abs_int {
+                    return Err(WgslError::msg(format!(
+                        "SPIR-V: quantizeToF16() requires an f32 scalar or vector, got {:?}",
+                        a.ty
+                    )));
                 }
                 let target = wide_ty(&[&a.ty], Scalar::F32);
                 let a = self.coerce(a, &target)?;
@@ -700,14 +754,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         args.len()
                     )));
                 }
-                if matches!(
-                    entry_stage(&self.cur_fn.attrs),
-                    Some(WgslStage::Vertex | WgslStage::Fragment)
-                ) {
-                    return Err(WgslError::msg(format!(
-                        "SPIR-V: {callee}() is only valid in compute shaders"
-                    )));
-                }
+                self.require_stage(callee, WgslStage::Compute)?;
                 let sem_bits = match callee {
                     "workgroupBarrier" => MEM_SEM_WORKGROUP,
                     "storageBarrier" => MEM_SEM_STORAGE,

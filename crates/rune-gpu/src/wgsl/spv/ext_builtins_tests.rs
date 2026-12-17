@@ -229,8 +229,27 @@ fn cs_main() {
     assert_eq!(dist_count, 3);
     verify_spirv_with_spirv_val("extended_float_builtins_and_quantize", &spv);
 
-    let bad_q = "enable f16; @compute @workgroup_size(1) fn f() { _ = quantizeToF16(1.0h); }";
-    assert!(compile_to_spv(bad_q, &SpvOptions::default()).is_err(), "quantizeToF16(f16) must fail");
+    let ok_q = "@compute @workgroup_size(1) fn f() { let a: f32 = quantizeToF16(1) + quantizeToF16(1.5); let b: vec2<f32> = quantizeToF16(vec2(1, 2)); _ = a + b.x; }";
+    let ok_q_spv = compile_to_spv(ok_q, &SpvOptions::default()).expect("quantizeToF16 abstract args must pass");
+    verify_spirv_with_spirv_val("quantize_to_f16_abstract", &ok_q_spv);
+    for (label, bad_q) in [
+        ("quantizeToF16(f16)", "enable f16; @compute @workgroup_size(1) fn f() { _ = quantizeToF16(1.0h); }"),
+        ("quantizeToF16(vec2h)", "enable f16; @compute @workgroup_size(1) fn f() { _ = quantizeToF16(vec2h(1.0h, 2.0h)); }"),
+        ("quantizeToF16(i32)", "@compute @workgroup_size(1) fn f() { _ = quantizeToF16(1i); }"),
+        ("quantizeToF16(u32)", "@compute @workgroup_size(1) fn f() { _ = quantizeToF16(1u); }"),
+        ("quantizeToF16(vec2<i32>)", "@compute @workgroup_size(1) fn f() { _ = quantizeToF16(vec2<i32>(1, 2)); }"),
+        ("quantizeToF16(vec2<u32>)", "@compute @workgroup_size(1) fn f() { _ = quantizeToF16(vec2<u32>(1u, 2u)); }"),
+        ("quantizeToF16(let i32)", "@compute @workgroup_size(1) fn f() { let v: i32 = 1; _ = quantizeToF16(v); }"),
+        ("quantizeToF16(const i32)", "const CI: i32 = 1; @compute @workgroup_size(1) fn f() { _ = quantizeToF16(CI); }"),
+        ("quantizeToF16(const vec2i)", "const CV = vec2<i32>(1, 2); @compute @workgroup_size(1) fn f() { _ = quantizeToF16(CV); }"),
+    ] {
+        let err = compile_to_spv(bad_q, &SpvOptions::default()).expect_err(label);
+        assert!(err.message.contains("f32"), "{label}: {err}");
+    }
+    assert!(
+        compile_to_spv("@compute @workgroup_size(1) fn f() { let _x: i32 = quantizeToF16(1); }", &SpvOptions::default()).is_err(),
+        "quantizeToF16(1) must return f32, not i32"
+    );
 }
 
 #[test]
@@ -431,12 +450,20 @@ fn cs_main() {
     }
     verify_spirv_with_spirv_val("barriers_and_storage_atomics", &spv);
 
-    for (label, bad) in [
-        ("barrier in frag", "@fragment fn fs() -> @location(0) vec4<f32> { workgroupBarrier(); return vec4<f32>(0.0); }"),
-        ("barrier in vert", "@vertex fn vs() -> @builtin(position) vec4<f32> { storageBarrier(); return vec4<f32>(0.0); }"),
-        ("workgroup atomic", "var<workgroup> wg: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicLoad(&wg); }"),
+    let ok_bar_helper = "fn sync() { workgroupBarrier(); } @compute @workgroup_size(1) fn cs() { sync(); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }";
+    let ok_bar_spv = compile_to_spv(ok_bar_helper, &SpvOptions::default()).expect("compute-only barrier helper must pass");
+    verify_spirv_with_spirv_val("barrier_helper_compute_only", &ok_bar_spv);
+    for (label, bad, needle) in [
+        ("barrier in frag", "@fragment fn fs() -> @location(0) vec4<f32> { workgroupBarrier(); return vec4<f32>(0.0); }", "only valid in compute shaders"),
+        ("barrier in vert", "@vertex fn vs() -> @builtin(position) vec4<f32> { storageBarrier(); return vec4<f32>(0.0); }", "only valid in compute shaders"),
+        ("barrier helper in frag", "fn sync() { workgroupBarrier(); } @fragment fn fs() -> @location(0) vec4<f32> { sync(); return vec4<f32>(0.0); }", "only valid in compute shaders"),
+        ("barrier transitive helper in frag", "fn leaf() { workgroupBarrier(); } fn mid() { leaf(); } @fragment fn fs() -> @location(0) vec4<f32> { mid(); return vec4<f32>(0.0); }", "only valid in compute shaders"),
+        ("barrier helper in vert", "fn sync() { storageBarrier(); } @vertex fn vs() -> @builtin(position) vec4<f32> { sync(); return vec4<f32>(0.0); }", "only valid in compute shaders"),
+        ("barrier shared helper in compute+frag", "fn sync() { textureBarrier(); } @compute @workgroup_size(1) fn cs() { sync(); } @fragment fn fs() -> @location(0) vec4<f32> { sync(); return vec4<f32>(0.0); }", "only valid in compute shaders"),
+        ("workgroup atomic", "var<workgroup> wg: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicLoad(&wg); }", ""),
     ] {
-        assert!(compile_to_spv(bad, &SpvOptions::default()).is_err(), "{label}: must fail");
+        let err = compile_to_spv(bad, &SpvOptions::default()).expect_err(label);
+        assert!(err.message.contains(needle), "{label}: {err}");
     }
 }
 
@@ -559,16 +586,25 @@ fn cs_main() {
     let comp_spv = compile_to_spv(comp_src, &SpvOptions::default()).expect("compute tex compiles");
     verify_spirv_with_spirv_val("texture_compare_level_grad_levels_compute", &comp_spv);
 
-    for (label, bad) in [
-        ("levels ms", "@group(0) @binding(0) var t: texture_multisampled_2d<f32>; @compute @workgroup_size(1) fn f() { _ = textureNumLevels(t); }"),
-        ("levels depth ms", "@group(0) @binding(0) var t: texture_depth_multisampled_2d; @compute @workgroup_size(1) fn f() { _ = textureNumLevels(t); }"),
-        ("levels storage", "@group(0) @binding(0) var t: texture_storage_2d<rgba8unorm, write>; @compute @workgroup_size(1) fn f() { _ = textureNumLevels(t); }"),
-        ("cmp in compute", "@group(0) @binding(0) var t: texture_depth_2d; @group(0) @binding(1) var s: sampler_comparison; @compute @workgroup_size(1) fn f() { _ = textureSampleCompare(t, s, vec2<f32>(0.5), 0.5); }"),
-        ("bias in compute", "@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler; @compute @workgroup_size(1) fn f() { _ = textureSampleBias(t, s, vec2<f32>(0.5), 1.0); }"),
-        ("cmp wrong sampler", "@group(0) @binding(0) var t: texture_depth_2d; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { return vec4<f32>(textureSampleCompare(t, s, vec2<f32>(0.5), 0.5)); }"),
-        ("bias wrong sampler", "@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler_comparison; @fragment fn f() -> @location(0) vec4<f32> { return textureSampleBias(t, s, vec2<f32>(0.5), 1.0); }"),
-        ("bias u32 tex", "@group(0) @binding(0) var t: texture_2d<u32>; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { _ = textureSampleBias(t, s, vec2<f32>(0.5), 1.0); return vec4<f32>(0.0); }"),
+    let ok_tex_helper = "@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var d: texture_depth_2d; @group(0) @binding(2) var s: sampler; @group(0) @binding(3) var c: sampler_comparison; fn h(uv: vec2<f32>) -> vec4<f32> { return textureSampleBias(t, s, uv, 0.5) * textureSampleCompare(d, c, uv, 0.5); } @vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs() -> @location(0) vec4<f32> { return h(vec2<f32>(0.5)); }";
+    let ok_tex_spv = compile_to_spv(ok_tex_helper, &SpvOptions::default()).expect("fragment-only implicit-LOD helper must pass");
+    verify_spirv_with_spirv_val("implicit_lod_helper_fragment_only", &ok_tex_spv);
+    for (label, bad, needle) in [
+        ("levels ms", "@group(0) @binding(0) var t: texture_multisampled_2d<f32>; @compute @workgroup_size(1) fn f() { _ = textureNumLevels(t); }", ""),
+        ("levels depth ms", "@group(0) @binding(0) var t: texture_depth_multisampled_2d; @compute @workgroup_size(1) fn f() { _ = textureNumLevels(t); }", ""),
+        ("levels storage", "@group(0) @binding(0) var t: texture_storage_2d<rgba8unorm, write>; @compute @workgroup_size(1) fn f() { _ = textureNumLevels(t); }", ""),
+        ("cmp in compute", "@group(0) @binding(0) var t: texture_depth_2d; @group(0) @binding(1) var s: sampler_comparison; @compute @workgroup_size(1) fn f() { _ = textureSampleCompare(t, s, vec2<f32>(0.5), 0.5); }", "only valid in fragment shaders"),
+        ("bias in compute", "@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler; @compute @workgroup_size(1) fn f() { _ = textureSampleBias(t, s, vec2<f32>(0.5), 1.0); }", "only valid in fragment shaders"),
+        ("cmp helper in vert", "@group(0) @binding(0) var t: texture_depth_2d; @group(0) @binding(1) var s: sampler_comparison; fn h(uv: vec2<f32>) -> f32 { return textureSampleCompare(t, s, uv, 0.5); } @vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(h(vec2<f32>(0.5))); }", "only valid in fragment shaders"),
+        ("cmp transitive helper in vert", "@group(0) @binding(0) var t: texture_depth_2d; @group(0) @binding(1) var s: sampler_comparison; fn leaf(uv: vec2<f32>) -> f32 { return textureSampleCompare(t, s, uv, 0.5); } fn mid(uv: vec2<f32>) -> f32 { return leaf(uv); } @vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(mid(vec2<f32>(0.5))); }", "only valid in fragment shaders"),
+        ("bias helper in vert", "@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler; fn h(uv: vec2<f32>) -> vec4<f32> { return textureSampleBias(t, s, uv, 1.0); } @vertex fn vs() -> @builtin(position) vec4<f32> { return h(vec2<f32>(0.5)); }", "only valid in fragment shaders"),
+        ("bias helper in compute", "@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler; fn h(uv: vec2<f32>) -> vec4<f32> { return textureSampleBias(t, s, uv, 1.0); } @compute @workgroup_size(1) fn cs() { _ = h(vec2<f32>(0.5)); }", "only valid in fragment shaders"),
+        ("cmp shared helper in frag+vert", "@group(0) @binding(0) var t: texture_depth_2d; @group(0) @binding(1) var s: sampler_comparison; fn h(uv: vec2<f32>) -> f32 { return textureSampleCompare(t, s, uv, 0.5); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(h(vec2<f32>(0.5))); } @vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(h(vec2<f32>(0.5))); }", "only valid in fragment shaders"),
+        ("cmp wrong sampler", "@group(0) @binding(0) var t: texture_depth_2d; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { return vec4<f32>(textureSampleCompare(t, s, vec2<f32>(0.5), 0.5)); }", ""),
+        ("bias wrong sampler", "@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler_comparison; @fragment fn f() -> @location(0) vec4<f32> { return textureSampleBias(t, s, vec2<f32>(0.5), 1.0); }", ""),
+        ("bias u32 tex", "@group(0) @binding(0) var t: texture_2d<u32>; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { _ = textureSampleBias(t, s, vec2<f32>(0.5), 1.0); return vec4<f32>(0.0); }", ""),
     ] {
-        assert!(compile_to_spv(bad, &SpvOptions::default()).is_err(), "{label}: must fail");
+        let err = compile_to_spv(bad, &SpvOptions::default()).expect_err(label);
+        assert!(err.message.contains(needle), "{label}: {err}");
     }
 }

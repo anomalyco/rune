@@ -801,7 +801,10 @@ fn cs_main() {
     let dha: f16 = distance(vec2h(1.0h, 0.0h), vec2(0.0, 1.0)) + dh;
     let lf: f32 = one_f + length(vec2f(1.0, 2.0));
     let df: f32 = one_f + distance(vec2(0, 0), vec2(3, 4));
-    _ = f32(dha) + lf + df;
+    let qf: f32 = quantizeToF16(1) + quantizeToF16(1.5) + quantizeToF16(vec2(1, 2)).x;
+    let sf: f32 = saturate(1) + saturate(one_f);
+    let sh: f16 = saturate(1.0h);
+    _ = f32(dha + sh) + lf + df + qf + sf;
 }
 "#;
     parse_and_validate_with_caps(ok_src, WgslCapabilities::all())
@@ -835,6 +838,14 @@ fn cs_main() {
         ("store private atomic", "atomicStore(&priv_u, 1u);"),
         ("length f16 + f32", "let one: f32 = 1.0; _ = one + length(vec2h(1.0h, 2.0h));"),
         ("distance f16 + f32", "let one: f32 = 1.0; _ = one + distance(vec2h(1.0h, 0.0h), vec2h(0.0h, 1.0h));"),
+        ("quantizeToF16 i32", "_ = quantizeToF16(1i);"),
+        ("quantizeToF16 u32", "_ = quantizeToF16(1u);"),
+        ("quantizeToF16 vec2i", "_ = quantizeToF16(vec2i(1, 2));"),
+        ("quantizeToF16 vec2u", "_ = quantizeToF16(vec2u(1u, 2u));"),
+        ("quantizeToF16 f16", "_ = quantizeToF16(1.0h);"),
+        ("quantizeToF16 0 args", "_ = quantizeToF16();"),
+        ("quantizeToF16 as i32", "let _x: i32 = quantizeToF16(1);"),
+        ("saturate i32", "_ = saturate(1i);"),
     ];
     for (label, stmt) in bad_stmts {
         let src = format!(

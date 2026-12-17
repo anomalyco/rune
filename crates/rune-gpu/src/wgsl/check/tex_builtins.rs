@@ -333,7 +333,7 @@ pub(super) fn resolve_math_or_derivative_builtin(
         return Ok(Some(ty));
     }
     match callee {
-        "atan" | "sinh" => {
+        "atan" | "sinh" | "saturate" => {
             if args.len() != 1 || arg_tys.len() != 1 {
                 return Err(WgslError::at(
                     span,
@@ -386,7 +386,7 @@ pub(super) fn resolve_math_or_derivative_builtin(
             };
             Ok(Some(Type::Vec(3, s)))
         }
-        _ if is_derivative_builtin(callee) => {
+        _ if callee == "quantizeToF16" || is_derivative_builtin(callee) => {
             if args.len() != 1 || arg_tys.len() != 1 {
                 return Err(WgslError::at(
                     span,

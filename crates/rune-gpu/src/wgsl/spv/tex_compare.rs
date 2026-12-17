@@ -9,18 +9,17 @@ use crate::wgsl::ast::Expr;
 use crate::wgsl::check::{Scalar, Type};
 use crate::wgsl::spv::fn_emit::FnCtx;
 use crate::wgsl::spv::{
-    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, SpvType, Val, entry_stage,
-    push_inst,
+    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, SpvType, Val, push_inst,
 };
 use crate::wgsl::{WgslError, WgslStage};
 
 // SPIR-V 1.3 image opcodes and ImageOperands mask bits (verified against unified SPIR-V grammar).
-pub(super) const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
-pub(super) const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
-pub(super) const OP_IMAGE_DREF_GATHER: u16 = 97;
-pub(super) const OP_IMAGE_QUERY_LEVELS: u16 = 106;
-pub(super) const IMG_OP_BIAS: u32 = 0x01;
-pub(super) const IMG_OP_GRAD: u32 = 0x04;
+pub(in crate::wgsl::spv) const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
+pub(in crate::wgsl::spv) const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
+pub(in crate::wgsl::spv) const OP_IMAGE_DREF_GATHER: u16 = 97;
+pub(in crate::wgsl::spv) const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+pub(in crate::wgsl::spv) const IMG_OP_BIAS: u32 = 0x01;
+pub(in crate::wgsl::spv) const IMG_OP_GRAD: u32 = 0x04;
 
 /// Maps a WGSL storage texture texel format to `(sampled_scalar, spv_image_format, is_extended)`.
 ///
@@ -82,13 +81,6 @@ pub(crate) fn storage_format_info(format: &str) -> Result<(Scalar, u32, bool), W
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
-    fn check_fragment_only_tex(&self, callee: &str) -> Result<(), WgslError> {
-        if matches!(entry_stage(&self.cur_fn.attrs), Some(WgslStage::Vertex | WgslStage::Compute)) {
-            return Err(WgslError::msg(format!("SPIR-V: {callee}() is only valid in fragment shaders")));
-        }
-        Ok(())
-    }
-
     pub(super) fn emit_texture_ext_call(
         &mut self,
         callee: &str,
@@ -96,7 +88,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     ) -> Result<Option<Val>, WgslError> {
         match callee {
             "textureSampleCompare" => {
-                self.check_fragment_only_tex(callee)?;
+                self.require_stage(callee, WgslStage::Fragment)?;
                 self.emit_depth_compare_call(callee, args, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, false, false)
             }
             "textureSampleCompareLevel" => {
@@ -245,7 +237,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     fn emit_sample_bias(&mut self, args: &[Expr]) -> Result<Option<Val>, WgslError> {
-        self.check_fragment_only_tex("textureSampleBias")?;
+        self.require_stage("textureSampleBias", WgslStage::Fragment)?;
         let (img, smp, is_array) = self.emit_float_sampled_tex("textureSampleBias", args, 4)?;
         let (coord_id, next) = self.emit_sample_coord(args, is_array)?;
         let f32_ty = Type::Scalar(Scalar::F32);
