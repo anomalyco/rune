@@ -269,6 +269,10 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
         "A - alpha",
         "alpha - B",
         "row 0001 -a",
+        "a == b",
+        "a -- b",
+        "a <= b",
+        "cargo check --workspace --target debug",
     ];
     for s in admitted {
         let mask = scan_plain_ascii(s.as_bytes()).expect("plain ascii");
@@ -282,7 +286,7 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
 
     let rejected = [
         ":-)", "A - B", "A  -  B", "A -B", "A- B", "A = B", "A  =  B", "((A", "[[0", "1:",
-        "a->b", "a=>b", "a == b", "a -- b", "a <- b", "a <= b", "A-b", "a-B", "[0]", "0001 - 2",
+        "a->b", "a=>b", "a <- b", "a --> b", "a ==> b", "a <=> b", "A-b", "a-B", "[0]", "0001 - 2",
     ];
     for s in rejected {
         let mask = scan_plain_ascii(s.as_bytes()).expect("plain ascii");
@@ -599,4 +603,82 @@ fn markdown_bullets_tasks_and_code_assignments_resize_with_zero_offscreen_shapes
     ));
     assert_eq!(ts_jump.shaped - before, 0, "markdown immediate 760 -> 387 must shape 0");
     assert_flow_0ulp(&j1, &drained, &samples, "markdown jump 387");
+}
+
+#[test]
+fn inter_multiglyph_ligature_prefixes_stay_fast_and_match_full_shaping_0ulp() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let mut ts = local_text_system();
+    let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("Inter AsciiLine");
+    let table = &ascii.shape_plan.as_ref().expect("Inter AsciiShapePlan").table;
+    let ctx = table.context_rules.as_deref().expect("Inter must populate context_rules");
+    assert!(ctx.rule_count() <= MAX_CONTEXT_RULES);
+
+    let cmd = "cargo check --workspace --target debug log number 000";
+    let cmd_mask = scan_plain_ascii(cmd.as_bytes()).expect("plain ascii");
+    assert!(table.can_shape(cmd.as_bytes(), cmd_mask, true, true), "must admit flag prefix line");
+    assert!(
+        table.plan_segments(cmd.as_bytes(), cmd_mask, true, true).is_none(),
+        "flag prefix line must stay on the clean ASCII fast path",
+    );
+
+    let dirty_arrow =
+        "amber lantern orchard quiet harbor copper meadow signal drift pebble willow breeze a --> b";
+    let dirty_mask = scan_plain_ascii(dirty_arrow.as_bytes()).expect("plain ascii");
+    let plan = table.plan_segments(dirty_arrow.as_bytes(), dirty_mask, true, true).expect("dirty plan");
+    let arrow_pos = dirty_arrow.find("-->").expect("needle") + 1;
+    assert!(
+        plan.dirty_spans().iter().any(|&(s, e)| (s as usize) <= arrow_pos && (e as usize) > arrow_pos),
+        "dirty spans must cover full 3-glyph ligature",
+    );
+
+    for slice in [b"a -- b".as_slice(), b"a == b".as_slice(), b"a <= b".as_slice()] {
+        let mask = scan_plain_ascii(slice).expect("plain ascii");
+        assert!(
+            !table.can_shape(slice, mask, true, false),
+            "!whole_text must fail closed for multi-glyph ligature anchor in {slice:?}",
+        );
+    }
+
+    let (col, inter) = make_inter_collection();
+    let mut reference = EngineScratch::new();
+    reference.shaper.ascii_fast_path = false;
+    let mut fast = EngineScratch::new();
+    for _ in 0..4 {
+        let _warm = shape_plain(&mut fast, &col, inter, "warmup plain ascii run");
+    }
+
+    let samples = [
+        "---", "===", "<<=", "<--", "==>", "a--", "==a", "<=", "!=", "!==", "...",
+        "fi", "fl", "ffi", "ffl",
+        "a -- b", "a == b", "a <= b", "a --> b", "a ==> b", "a <=> b",
+        "a <-- b", "a --- b", "a === b", "a != b", "a !== b", "a ... b",
+        "a<<=b", "a--b", "a==b", "a<=b", "a->b", "a=>b", "a<-b",
+        "office waffle efficient",
+        "cargo check --workspace --target debug",
+    ];
+    for s in samples {
+        let exp = shape_plain(&mut reference, &col, inter, s);
+        let got = shape_plain(&mut fast, &col, inter, s);
+        assert_shaped_0ulp(&exp, &got, s);
+    }
+
+    let tokens = ["-", "=", "<", ">", "!", ".", ":", "f", "i", "l", "a", " "];
+    let tail = ["-", "=", ">", "<", "i", "l", "a", " "];
+    let mut buf = String::with_capacity(8);
+    for t0 in tokens {
+        for t1 in tokens {
+            for t2 in tail {
+                buf.clear();
+                buf.push('a');
+                buf.push_str(t0);
+                buf.push_str(t1);
+                buf.push_str(t2);
+                buf.push('b');
+                let exp = shape_plain(&mut reference, &col, inter, &buf);
+                let got = shape_plain(&mut fast, &col, inter, &buf);
+                assert_shaped_0ulp(&exp, &got, &buf);
+            }
+        }
+    }
 }

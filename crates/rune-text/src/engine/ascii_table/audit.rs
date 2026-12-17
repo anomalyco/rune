@@ -502,17 +502,36 @@ pub(super) fn audit_gsub(
                         for lig in lset.ok()?.ligatures().iter() { bump_u8(&mut st.max_input_tail, lig.ok()?.component_glyph_ids().len()); }
                     }
                     let cov = sub.coverage();
-                    if skips { st.eligible &= !covered_mask(reachable, &cov, st.eligible); continue; }
+                    let sets: &[Vec<GlyphId>] = reachable;
+                    if skips { st.eligible &= !covered_mask(sets, &cov, st.eligible); continue; }
                     for s1 in 0..TOTAL_SLOTS {
                         let b1 = slot_to_byte(s1);
                         if !has_byte(st.eligible, b1) { continue; }
-                        for &g1 in &reachable[s1] {
+                        for &g1 in &sets[s1] {
+                            if !has_byte(st.eligible, b1) { break; }
                             let Some(ci) = cov.get(g1) else { continue };
                             for lig in lsets.get(usize::from(ci)).ok()?.ligatures().iter() {
+                                if !has_byte(st.eligible, b1) { break; }
                                 let lig = lig.ok()?;
-                                let Some(c0) = lig.component_glyph_ids().first() else { st.eligible &= !(1_u128 << b1); continue; };
-                                let right = mask_where(reachable, st.eligible, |g| g == c0);
-                                if right != 0 { record_pair_masks(1_u128 << b1, right, st); }
+                                let components = lig.component_glyph_ids();
+                                if components.is_empty() {
+                                    st.eligible &= !(1_u128 << b1);
+                                    break;
+                                }
+                                let elig = st.eligible;
+                                if (2..=MAX_CTX_REST).contains(&components.len()) {
+                                    audit_rule_masks(
+                                        1_u128 << b1,
+                                        std::iter::empty(),
+                                        components.iter().map(|gid| Ok(glyph_mask(sets, gid, elig))),
+                                        std::iter::empty(),
+                                        skips,
+                                        st,
+                                    )?;
+                                } else if let Some(c0) = components.first() {
+                                    let right = glyph_mask(sets, c0, elig);
+                                    if right != 0 { record_pair_masks(1_u128 << b1, right, st); }
+                                }
                             }
                         }
                     }
