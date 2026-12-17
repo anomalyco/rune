@@ -679,6 +679,36 @@ impl AacDecoder {
         fixed.saturating_add((channels as usize).saturating_mul(per_channel))
     }
 
+    /// Returns the extra temporary heap bytes allocated by [`Self::decode_frame`] when decoding a
+    /// multi-block ADTS frame (`raw_data_blocks > 1`), or `Some(0)` for single-block frames.
+    #[inline]
+    #[allow(dead_code)] // Used by crate::container; unused by #[path] integration tests.
+    pub(crate) const fn multi_block_temp_bytes(channels: u8, raw_data_blocks: u8) -> Option<usize> {
+        if raw_data_blocks <= 1 {
+            return Some(0);
+        }
+        let ch = channels as usize;
+        let Some(delay_bytes) = FRAME_SAMPLES.checked_mul(size_of::<f32>()) else {
+            return None;
+        };
+        let Some(overlap_per_ch) = size_of::<ChannelOverlap>().checked_add(delay_bytes) else {
+            return None;
+        };
+        let Some(overlaps) = ch.checked_mul(overlap_per_ch) else {
+            return None;
+        };
+        let Some(frames) = (raw_data_blocks as usize).checked_mul(FRAME_SAMPLES) else {
+            return None;
+        };
+        let Some(samples) = frames.checked_mul(ch) else {
+            return None;
+        };
+        let Some(pcm) = samples.checked_mul(size_of::<f32>()) else {
+            return None;
+        };
+        overlaps.checked_add(pcm)
+    }
+
     /// Creates a raw AAC-LC decoder configured from an MPEG-4 `AudioSpecificConfig` slice.
     pub fn from_asc(asc: &[u8]) -> Result<Self, AacError> {
         let config = AudioSpecificConfig::parse(asc)?;

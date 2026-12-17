@@ -860,7 +860,11 @@ fn range_decoder_guards_invalid_frequencies_shifts_and_degenerate_icdfs() {
         assert!(d.error());
     }
     let mut d = RangeDecoder::new(&[0xFF; 8]);
-    let _ = d.decode_bin(31);
+    let _ = d.dec_bit_logp(1);
+    assert_eq!(d.range(), 1u32 << 30);
+    assert!(!d.error());
+    let sym = d.decode_bin(31);
+    assert!(sym < (1u32 << 31));
     assert!(d.error());
     assert!(d.range() >= 1);
 

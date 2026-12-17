@@ -289,14 +289,21 @@ fn decode_ebml_vorbis(
         if primed {
             let _min = checked_add_frames(raw_frames, min_pkt_frames as u64, limits)?;
             let scratch_bytes = dec.scratch_bytes();
-            reserve_temp_samples(&mut pkt_buf, max_pkt_samples, out.len(), scratch_bytes, limits)?;
+            reserve_temp_samples(
+                &mut pkt_buf,
+                max_pkt_samples,
+                out.capacity(),
+                scratch_bytes,
+                limits,
+            )?;
         } else {
             pkt_buf.clear();
         }
         let buf_bytes = out
-            .len()
-            .saturating_add(pkt_buf.capacity())
-            .saturating_mul(size_of::<f32>());
+            .capacity()
+            .checked_add(pkt_buf.capacity())
+            .and_then(|n| n.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| overflow_err(limits))?;
         dec.set_max_bytes(limits.max_bytes.saturating_sub(buf_bytes));
         let n = match dec.decode_packet(pkt.data, &mut pkt_buf) {
             Ok(n) => n,

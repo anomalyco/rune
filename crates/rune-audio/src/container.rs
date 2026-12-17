@@ -169,6 +169,7 @@ fn decode_aac_adts(
     limits.check_bytes(aac_scratch)?;
     let ch = usize::from(first.channels);
     let max_samples = max_samples_for(limits, first.channels);
+    let initial_out_cap = out.capacity();
     out.clear();
 
     let mut dec = AacDecoder::new_adts();
@@ -212,7 +213,26 @@ fn decode_aac_adts(
         let add_samples = (expected as usize)
             .checked_mul(ch)
             .ok_or_else(|| overflow_err(limits))?;
-        reserve_audio_samples(out, add_samples, aac_scratch, limits, max_samples)?;
+        let temp_bytes = AacDecoder::multi_block_temp_bytes(frame_ch, header.raw_data_blocks)
+            .ok_or_else(|| overflow_err(limits))?;
+        let overhead_bytes = aac_scratch
+            .checked_add(temp_bytes)
+            .ok_or_else(|| overflow_err(limits))?;
+        if temp_bytes > 0 {
+            let needed_len = out
+                .len()
+                .checked_add(add_samples)
+                .ok_or_else(|| overflow_err(limits))?;
+            let capped =
+                max_samples.min(limits.max_bytes.saturating_sub(overhead_bytes) / size_of::<f32>());
+            if needed_len <= capped {
+                let target_cap = capped.max(initial_out_cap);
+                if out.capacity() > target_cap {
+                    out.shrink_to(target_cap);
+                }
+            }
+        }
+        reserve_audio_samples(out, add_samples, overhead_bytes, limits, max_samples)?;
         match dec.decode_frame(&bytes[offset..end], out) {
             Ok(_n) => decoded_frames = next_frames,
             Err(e) if skip_corrupt && is_skippable_aac_err(e) => {}
