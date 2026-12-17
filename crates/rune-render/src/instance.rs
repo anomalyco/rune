@@ -294,9 +294,28 @@ fn try_fold_disjoint_layer(
 /// Close a runtime scope, folding empty, single-draw, or small (`2..=8`) pairwise-disjoint pure
 /// opaque (`opacity == 1.0`) clip/fade non-LCD leaf groups back into the direct path. Only the
 /// trailing scope records move, so video insertions before this scope keep their indices.
+#[inline]
 pub fn end_layer(
     instances: &mut Vec<Instance>,
     surfaces: &mut [PaintSurfaceDraw],
+    marks: &mut Vec<u32>,
+    start: usize,
+    surface_start: usize,
+) {
+    #[cfg(feature = "media")]
+    end_layer_generic(instances, surfaces, marks, start, surface_start);
+    #[cfg(not(feature = "media"))]
+    {
+        let _ = (surfaces, surface_start);
+        end_layer_generic::<PaintSurfaceDraw>(instances, &mut [], marks, start, 0);
+    }
+}
+
+/// Generic counterpart to [`end_layer`] for hosts supplying custom `SurfaceDraw<S>` handles.
+#[doc(hidden)]
+pub fn end_layer_generic<S>(
+    instances: &mut Vec<Instance>,
+    surfaces: &mut [rune_image::place::SurfaceDraw<S>],
     marks: &mut Vec<u32>,
     start: usize,
     surface_start: usize,

@@ -3,6 +3,9 @@
 //! All `&self` / `&mut self` rendering, damage, upload, and residency methods delegate directly
 //! through `Deref<Target = rune_render::RendererCore>` / `DerefMut` in `render.rs`.
 
+#[cfg(feature = "media")]
+pub(super) mod surface_backend;
+
 use super::*;
 
 /// [`Renderer::new`] and [`Renderer::new_classic`]'s shared failure, outlined so the panic
@@ -277,6 +280,118 @@ impl Renderer {
         let prev = self.retain_cpu_for_handover();
         self.set_retain_cpu_for_handover(true);
         RetainCpuGuard { renderer: self, prev }
+    }
+
+    /// A window's or overlay's first native surface: lazily registers the `rune-media` backend
+    /// hooks and compiles its pipelines off the UI thread, calling `done` once ready.
+    #[cfg(feature = "media")]
+    #[inline]
+    pub fn build_surfaces(
+        &mut self,
+        device: &rune_gpu::Device,
+        draws: &[crate::native_surface::SurfaceDraw],
+        done: impl FnOnce() + Send + 'static,
+    ) {
+        if !draws.is_empty() {
+            surface_backend::ensure_surface_backend_hooks();
+        }
+        self.core.build_surfaces_generic(device, draws, done);
+    }
+
+    /// Prepares native-surface draws for `viewport`, lazily registering the `rune-media` backend
+    /// hooks on the first non-empty draw list.
+    #[cfg(feature = "media")]
+    #[inline]
+    pub fn prepare_surfaces(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        draws: &[crate::native_surface::SurfaceDraw],
+        viewport: (u32, u32),
+    ) {
+        if !draws.is_empty() {
+            surface_backend::ensure_surface_backend_hooks();
+        }
+        self.core
+            .prepare_surfaces_generic(device, queue, draws, viewport);
+    }
+
+    /// Imports `surface`'s current frame onto `device` as `wgpu::Texture` plane(s), reusing this
+    /// renderer's per-device importer and texture cache across frames (and sharing it with
+    /// `El::native_surface` draws when present).
+    ///
+    /// Returns `Ok(None)` when `surface` holds no frame, `Ok(Some(_))` with the imported plane
+    /// texture(s) and colour/orientation metadata, or `Err` if importing failed (also stored on
+    /// [`NativeSurface::last_error`](crate::NativeSurface::last_error)).
+    ///
+    /// Samples the surface's already-pushed frame mailbox; it does not drive a
+    /// `Player`-backed surface unless that surface is also drawn in the view tree.
+    #[cfg(feature = "media")]
+    pub fn surface_texture(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        surface: &crate::NativeSurface,
+    ) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
+        surface_backend::ensure_surface_backend_hooks();
+        surface_backend::downcast_imported_surface(
+            self.core.import_surface_erased(device, queue, surface)?,
+        )
+    }
+
+    /// Uploads a [`ScaledPaint`](crate::ScaledPaint)'s images, surfaces, element shaders, fade
+    /// stops, glyph atlas changes, and instances at `scaled.size`, lazily registering the
+    /// `rune-media` backend hooks when `scaled.surfaces` is non-empty.
+    #[cfg(feature = "media")]
+    #[inline]
+    pub fn prepare_scaled<S: rune_render::scaled::ScaledSurface>(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        images: &mut rune_image::pixels::ImageAtlas,
+        atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
+        scaled: &rune_render::ScaledPaint<S>,
+    ) {
+        if !scaled.surfaces.is_empty() {
+            surface_backend::ensure_surface_backend_hooks();
+        }
+        self.core
+            .prepare_scaled(device, queue, images, atlas, scaled);
+    }
+
+    /// Uploads `scaled`, encodes its isolated layers, and draws `range` into `view`, lazily
+    /// registering the `rune-media` backend hooks when `scaled.surfaces` is non-empty.
+    #[cfg(feature = "media")]
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn draw_scaled_target_range_with<S: rune_render::scaled::ScaledSurface>(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        images: &mut rune_image::pixels::ImageAtlas,
+        atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
+        scaled: &rune_render::ScaledPaint<S>,
+        view: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
+        range: std::ops::Range<u32>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        if !scaled.surfaces.is_empty() {
+            surface_backend::ensure_surface_backend_hooks();
+        }
+        self.core.draw_scaled_target_range_with(
+            device, queue, encoder, images, atlas, scaled, view, format, load, range, hook,
+        );
+    }
+
+    /// Makes, times and drops every built-in pass Rune ships, in milliseconds each.
+    #[cfg(feature = "media")]
+    #[doc(hidden)]
+    pub fn first_use_ms(&self, device: &rune_gpu::Device) -> Vec<(&'static str, f64)> {
+        surface_backend::ensure_surface_backend_hooks();
+        self.core.first_use_ms(device)
     }
 
     #[cfg(test)]

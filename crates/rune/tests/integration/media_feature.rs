@@ -1,8 +1,9 @@
 //! Compile and manifest guards for Rune's default-on `media` feature:
 //! - Default builds keep `rune-media`, `NativeSurface`, `Player`, `El::native_surface`, and
 //!   `El::video` enabled with zero breaking changes.
-//! - Opting out via `default-features = false` omits `rune-media` from both `rune` and
-//!   `rune-render` (including when `metal-backend` is enabled), while preserving `SurfaceFit`,
+//! - `rune-render` never depends on `rune-media` (it exposes a `media = []` hook seam so both
+//!   crates compile in parallel), and opting out via `default-features = false` omits `rune-media`
+//!   from `rune` (including when `metal-backend` is enabled), while preserving `SurfaceFit`,
 //!   `SurfacePlace`, `ColorInfo`, `capture_color_info`, `El::pixels_fit`, `El::surface_anchor`,
 //!   `El::surface_unscaled`, and the `El`/`Tx` size contracts.
 
@@ -74,8 +75,8 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
     );
 
     assert!(
-        render_manifest.contains(r#"media = ["dep:rune-media"]"#),
-        "rune-render must define media feature enabling dep:rune-media"
+        render_manifest.lines().any(|line| line.trim() == "media = []"),
+        "rune-render must define media = [] with zero rune-media dependency"
     );
     let render_default = render_manifest
         .lines()
@@ -85,22 +86,24 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         render_default.contains(r#""media""#),
         "media must stay enabled by default in crates/rune-render/Cargo.toml: {render_default}"
     );
-    let render_media_dep = render_manifest
-        .lines()
-        .find(|line| line.trim_start().starts_with("rune-media = {"))
-        .expect("crates/rune-render/Cargo.toml must declare rune-media dependency");
     assert!(
-        render_media_dep.contains("optional = true"),
-        "rune-media must be optional in crates/rune-render/Cargo.toml: {render_media_dep}"
+        !render_default.contains("rune-media"),
+        "crates/rune-render/Cargo.toml default must not reference rune-media: {render_default}"
+    );
+    assert!(
+        !render_manifest
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| line.contains("rune-media")),
+        "crates/rune-render/Cargo.toml must have zero non-comment rune-media references"
     );
     let render_metal = render_manifest
         .lines()
         .find(|line| line.trim_start().starts_with("metal-backend = ["))
         .expect("crates/rune-render/Cargo.toml must define metal-backend feature");
     assert!(
-        render_metal.contains(r#""rune-media?/metal-backend""#)
-            && !render_metal.contains(r#""rune-media/metal-backend""#),
-        "rune-render metal-backend must use weak rune-media?/metal-backend: {render_metal}"
+        !render_metal.contains("rune-media"),
+        "rune-render metal-backend must not reference rune-media: {render_metal}"
     );
 }
 
