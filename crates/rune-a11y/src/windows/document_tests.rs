@@ -567,3 +567,166 @@ fn text_changed_bubbles_to_nearest_document_deduped_without_crossing_boundaries(
     assert!(ids3.iter().any(|s| s == "long-in"));
     assert!(!ids3.iter().any(|s| s == "outer-doc"));
 }
+
+#[test]
+fn get_children_excludes_partially_covered_paragraphs_and_keeps_enclosed_middle() {
+    let r = |y: f64| Some(Rect::new(0.0, y, 100.0, y + 10.0));
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)], None)),
+        (NodeId(1), container(Role::Document, "doc", vec![NodeId(2), NodeId(4), NodeId(6)], None)),
+        (NodeId(2), container(Role::Paragraph, "p1", vec![NodeId(3)], r(0.0))),
+        (NodeId(3), text_run("Hello", r(0.0))),
+        (NodeId(4), container(Role::Paragraph, "p2", vec![NodeId(5)], r(10.0))),
+        (NodeId(5), text_run("Mid", r(10.0))),
+        (NodeId(6), container(Role::Paragraph, "p3", vec![NodeId(7)], r(20.0))),
+        (NodeId(7), text_run("World", r(20.0))),
+    ]);
+    let tp = text_provider_of(&ctx, NodeId(1));
+    // SAFETY: in-process COM call in unit test.
+    let mid = unsafe { test_client::document_range(&tp) }.unwrap();
+    let (mut moved_s, mut moved_e) = (0i32, 0i32);
+    // Start 2 chars into "Hello" ("llo"), end 2 chars before end of "World" ("Wor").
+    // SAFETY: in-process COM range calls in unit test.
+    unsafe {
+        (mid.vtbl().MoveEndpointByUnit)(
+            mid.as_raw(),
+            TextPatternRangeEndpoint_Start,
+            TextUnit_Character,
+            2,
+            &mut moved_s,
+        )
+        .ok()
+        .unwrap();
+        (mid.vtbl().MoveEndpointByUnit)(
+            mid.as_raw(),
+            TextPatternRangeEndpoint_End,
+            TextUnit_Character,
+            -2,
+            &mut moved_e,
+        )
+        .ok()
+        .unwrap();
+    }
+    assert_eq!((moved_s, moved_e), (2, -2));
+    assert_eq!(range_text(&mid), "lloMidWor");
+    assert_eq!(enclosing_id(&mid), "doc");
+    assert_eq!(child_ids(&mid), vec!["p2"]);
+}
+
+#[test]
+fn visible_ranges_skip_omitted_run_bounds_and_clip_long_text_drawn_lines() {
+    // A `TextRun` with omitted bounds (`None`) inside a visible paragraph must not be reported.
+    let vis = Some(Rect::new(0.0, 0.0, 100.0, 40.0));
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)], None)),
+        (NodeId(1), container(Role::Document, "doc", vec![NodeId(2), NodeId(4)], vis)),
+        (NodeId(2), container(Role::Paragraph, "p-clipped", vec![NodeId(3)], vis)),
+        (NodeId(3), text_run("omitted", None)),
+        (NodeId(4), container(Role::Paragraph, "p-vis", vec![NodeId(5)], vis)),
+        (NodeId(5), text_run("shown", vis)),
+    ]);
+    let tp = text_provider_of(&ctx, NodeId(1));
+    assert_eq!(visible_texts(&tp), vec!["shown"]);
+
+    // `long_text` field with drawn lines: empty, partially offscreen, no lines, and fully offscreen.
+    let make_long = |value: &str, segs: &[(&str, Option<Rect>)]| {
+        let mut field = container(Role::MultilineTextInput, "lf", vec![], vis);
+        field.set_value(value);
+        field.set_text_selection(TextSelection {
+            anchor: WeakPosition { node: NodeId(1), character_index: 0 },
+            focus: WeakPosition { node: NodeId(1), character_index: 0 },
+        });
+        let mut nodes = vec![(NodeId(0), container(Role::Window, "win", vec![NodeId(1)], None))];
+        if !segs.is_empty() {
+            field.set_children(vec![NodeId(2)]);
+            let seg_ids: Vec<NodeId> = (0..segs.len()).map(|i| NodeId(10 + i as u64)).collect();
+            let mut lbox = container(Role::GenericContainer, "0:0", seg_ids.clone(), vis);
+            lbox.set_class_name("\x1frune-lines");
+            nodes.push((NodeId(1), field));
+            nodes.push((NodeId(2), lbox));
+            for (id, (span, bounds)) in seg_ids.into_iter().zip(segs.iter().copied()) {
+                let mut seg = container(Role::GenericContainer, span, vec![], bounds);
+                seg.set_class_name("\x1frune-line");
+                nodes.push((id, seg));
+            }
+        } else {
+            nodes.push((NodeId(1), field));
+        }
+        let c = make_context(nodes);
+        visible_texts(&text_provider_of(&c, NodeId(1)))
+    };
+
+    // Empty value returns empty non-null SAFEARRAY.
+    assert!(make_long("", &[("0:0", Some(Rect::new(0.0, 0.0, 50.0, 10.0)))]).is_empty());
+    // Non-empty without drawn lines returns empty (does not fabricate 0..len).
+    assert!(make_long("alpha\nbeta\ngamma", &[]).is_empty());
+    // Partially offscreen: first two contiguous lines merge; third (offscreen) and fourth (None) skipped.
+    assert_eq!(
+        make_long(
+            "alpha\nbeta\ngamma\ndelta",
+            &[
+                ("0:6", Some(Rect::new(0.0, 0.0, 50.0, 15.0))),
+                ("6:11", Some(Rect::new(0.0, 15.0, 50.0, 30.0))),
+                ("11:17", Some(Rect::new(0.0, 80.0, 50.0, 95.0))),
+                ("17:22", None),
+            ],
+        ),
+        vec!["alpha\nbeta\n"]
+    );
+    // Fully offscreen drawn lines return empty non-null SAFEARRAY.
+    assert!(
+        make_long(
+            "alpha\nbeta",
+            &[
+                ("0:6", Some(Rect::new(0.0, 100.0, 50.0, 115.0))),
+                ("6:10", Some(Rect::new(0.0, 115.0, 50.0, 130.0))),
+            ],
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn text_changed_bubbles_through_hidden_intermediate_paragraph_and_stops_at_input() {
+    let mut hidden_p = container(Role::Paragraph, "hidden-p", vec![NodeId(3), NodeId(4)], None);
+    hidden_p.set_hidden();
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)], None)),
+        (NodeId(1), container(Role::Document, "doc", vec![NodeId(2), NodeId(5)], None)),
+        (NodeId(2), hidden_p),
+        (NodeId(3), text_run("a", None)),
+        (NodeId(4), text_run("b", None)),
+        (NodeId(5), container(Role::TextInput, "in", vec![NodeId(6)], None)),
+        (NodeId(6), text_run("x", None)),
+    ]);
+
+    // Two runs changed inside a hidden intermediate paragraph still bubble once to `doc`.
+    let ev = apply_update(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(3), text_run("A", None)), (NodeId(4), text_run("B", None))],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    let ids = text_changed_ids(&ev);
+    assert_eq!(ids.iter().filter(|s| s.as_str() == "doc").count(), 1);
+    assert!(!ids.iter().any(|s| s == "hidden-p"));
+
+    // Updating a `TextRun` inside a nested `TextInput` notifies `in`, NOT `doc`.
+    let ev_in = apply_update(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(6), text_run("X", None))],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    let ids_in = text_changed_ids(&ev_in);
+    assert!(ids_in.iter().any(|s| s == "in"));
+    assert!(!ids_in.iter().any(|s| s == "doc"));
+}

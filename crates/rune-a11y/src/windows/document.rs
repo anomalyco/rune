@@ -10,7 +10,7 @@ use std::sync::Arc;
 use rune_core::com::{ComPtr, ComResult, IUnknown};
 use rune_win32::Win32::System::Com::SAFEARRAY;
 
-use crate::long_text::long_text;
+use crate::long_text::{drawn_lines, long_text};
 use crate::text::{InnerPosition, TextRange};
 use crate::{FilterResult, NodeId, NodeRef, Rect, Role, common_filter as filter};
 
@@ -216,29 +216,14 @@ fn visible_clip_rect(node: &NodeRef<'_>) -> VisibleClip {
     }
 }
 
-fn effective_run_bounds(run: &NodeRef<'_>, root_id: NodeId) -> Option<Rect> {
-    if let Some(rect) = run.bounding_box() {
-        return Some(rect);
-    }
-    let mut cur = run.parent();
-    while let Some(ancestor) = cur {
-        if ancestor.id() == root_id {
-            break;
-        }
-        if let Some(rect) = ancestor.bounding_box() {
-            return Some(rect);
-        }
-        cur = ancestor.parent();
-    }
-    None
-}
-
 fn is_run_visible(run: &NodeRef<'_>, root_id: NodeId, doc_clip: Option<Rect>) -> bool {
     if run.is_hidden() {
         return false;
     }
-    let Some(bounds) = effective_run_bounds(run, root_id) else {
-        return doc_clip.is_none();
+    // Rune omits bounds for fully clipped runs; treat missing bounds as not visible rather than
+    // inheriting a visible ancestor's rect.
+    let Some(bounds) = run.bounding_box() else {
+        return false;
     };
     if bounds.is_empty() {
         return false;
@@ -281,18 +266,50 @@ impl PlatformNode {
         self.resolve_with_context(|node, context| {
             context.mark_tree_traversed();
             if let Some((text, _)) = long_text(&node) {
-                return match visible_clip_rect(&node) {
-                    VisibleClip::Hidden => safe_array_from_com_slice(&[]),
-                    VisibleClip::Unbounded | VisibleClip::Rect(_) => {
-                        let mut ranges = Vec::with_capacity(1);
+                if text.is_empty() {
+                    return safe_array_from_com_slice(&[]);
+                }
+                let doc_clip = match visible_clip_rect(&node) {
+                    VisibleClip::Hidden => return safe_array_from_com_slice(&[]),
+                    VisibleClip::Unbounded => None,
+                    VisibleClip::Rect(rect) => Some(rect),
+                };
+                let lines = drawn_lines(&node, text);
+                if lines.is_empty() {
+                    return safe_array_from_com_slice(&[]);
+                }
+                let root_id = node.id();
+                let mut ranges: Vec<ComPtr<IUnknown>> = Vec::new();
+                let mut current: Option<(usize, usize)> = None;
+                for line in lines {
+                    if line.start < line.end && is_run_visible(&line.node, root_id, doc_clip) {
+                        match &mut current {
+                            Some((_, end)) if *end == line.start => *end = line.end,
+                            Some((start, end)) => {
+                                push_range(
+                                    &mut ranges,
+                                    PlatformRange::new_long(&self.context, root_id, *start, *end)
+                                        .into_com(),
+                                );
+                                *start = line.start;
+                                *end = line.end;
+                            }
+                            None => current = Some((line.start, line.end)),
+                        }
+                    } else if let Some((start, end)) = current.take() {
                         push_range(
                             &mut ranges,
-                            PlatformRange::new_long(&self.context, node.id(), 0, text.len())
-                                .into_com(),
+                            PlatformRange::new_long(&self.context, root_id, start, end).into_com(),
                         );
-                        safe_array_from_com_slice(&ranges)
                     }
-                };
+                }
+                if let Some((start, end)) = current {
+                    push_range(
+                        &mut ranges,
+                        PlatformRange::new_long(&self.context, root_id, start, end).into_com(),
+                    );
+                }
+                return safe_array_from_com_slice(&ranges);
             }
             if !node.supports_text_ranges() {
                 return safe_array_from_com_slice(&[]);
@@ -406,6 +423,9 @@ impl PlatformRange {
             let end_idx = end_pos.inner.character_index;
             let start_key = (start_run.relative_index_path(root_id), start_idx);
             let end_key = (end_run.relative_index_path(root_id), end_idx);
+            if start_key >= end_key {
+                return safe_array_from_com_slice(&[]);
+            }
             let (at_start, at_end) =
                 container_text_run_span(root_id, &enclosing).map_or((false, false), |(f, l)| {
                     (
@@ -426,9 +446,10 @@ impl PlatformRange {
                         last.data().character_lengths().len(),
                     );
                     if c_start < c_end {
-                        c_start < end_key && c_end > start_key
+                        start_key < end_key && start_key <= c_start && c_end <= end_key
                     } else {
-                        (at_start || start_key.0 <= c_start.0)
+                        start_key < end_key
+                            && (at_start || start_key.0 <= c_start.0)
                             && (at_end || c_start.0 <= end_key.0)
                     }
                 } else {

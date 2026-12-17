@@ -310,8 +310,10 @@ impl<'a> AdapterChangeHandler<'a> {
         }
         if let Some(parent) = node.filtered_parent(&filter) {
             self.insert_text_change_if_needed_parent(parent);
-            self.bubble_text_change_to_document(parent);
         }
+        // Walk raw ancestors independently of `filtered_parent` so an excluded (e.g. offscreen or
+        // hidden) intermediate paragraph cannot suppress bubbling to an enclosing `Role::Document`.
+        self.bubble_text_change_to_document(*node);
     }
 
     fn element_for_possibly_removed_node(
