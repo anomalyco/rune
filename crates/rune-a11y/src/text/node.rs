@@ -110,7 +110,7 @@ impl<'a> NodeRef<'a> {
 
     pub fn supports_text_ranges(&self) -> bool {
         (self.is_text_input()
-            || matches!(self.role(), Role::Label | Role::Document | Role::Terminal))
+            || matches!(self.role(), Role::Label | Role::Document | Role::RootWebArea | Role::Terminal))
             && self.text_runs().next().is_some()
     }
 

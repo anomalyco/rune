@@ -7,15 +7,18 @@ use core::mem::offset_of;
 use core::ptr;
 use std::sync::Arc;
 
-use rune_core::com::{ComPtr, ComResult, IUnknown};
+use rune_core::com::{ComPtr, ComResult, HResult, IUnknown, base_from_slot};
 use rune_win32::Win32::System::Com::SAFEARRAY;
 
 use crate::long_text::{drawn_lines, long_text};
 use crate::text::{InnerPosition, TextRange};
 use crate::{FilterResult, NodeId, NodeRef, Rect, Role, common_filter as filter};
 
-use super::com::{IRawElementProviderSimple, IRawElementProviderSimpleVtbl, ITextRangeProvider};
-use super::node::{PlatformNode, PlatformNodeCom, VTBL_SIMPLE};
+use super::com::{
+    IRawElementProviderSimple, IRawElementProviderSimpleVtbl, ITextChildProviderVtbl,
+    ITextRangeProvider, agile_iunknown_vtbl_for_slot,
+};
+use super::node::{PlatformNode, PlatformNodeCom, VTBL_SIMPLE, com_out_ptr};
 use super::table_scroll::providers_safe_array;
 use super::text::PlatformRange;
 use super::text_move::uia_catch;
@@ -27,7 +30,39 @@ const _: () = assert!(offset_of!(PlatformNodeCom, vtbl_simple) == 0);
 /// own their own `TextPattern` text ranges and do not merge into an enclosing `Role::Document`.
 #[inline]
 pub(super) fn is_text_boundary(node: &NodeRef<'_>) -> bool {
-    node.is_text_input() || matches!(node.role(), Role::Document | Role::Terminal)
+    node.is_text_input()
+        || matches!(node.role(), Role::Document | Role::RootWebArea | Role::Terminal)
+}
+
+/// Returns the nearest strict ancestor text-range boundary supporting `TextPattern` (excluding
+/// `long_text` fields, which own no `TextRun` subtree), stopping at intermediate boundaries so
+/// descendants of an empty inner document or text input never leak into an outer container.
+pub(super) fn enclosing_text_container<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    let mut cur = node.parent();
+    while let Some(ancestor) = cur {
+        if is_text_boundary(&ancestor) {
+            return (ancestor.supports_text_ranges() && long_text(&ancestor).is_none())
+                .then_some(ancestor);
+        }
+        cur = ancestor.parent();
+    }
+    None
+}
+
+fn range_from_child_node<'a>(root: NodeRef<'a>, child: &NodeRef<'a>) -> ComResult<TextRange<'a>> {
+    if long_text(&root).is_some() || !is_strict_descendant_in_text_scope(child, root.id()) {
+        return Err(invalid_arg());
+    }
+    if !root.supports_text_ranges() {
+        return Err(element_not_available());
+    }
+    // Per UIA `ITextProvider::RangeFromChild`, return a spanning range over the child's text runs,
+    // or a degenerate range at its insertion point when it owns no text runs inside this provider.
+    if let Some((first, last)) = child_text_run_span(root.id(), child) {
+        Ok(span_range(root, first, last))
+    } else {
+        insertion_range(root, child).ok_or_else(element_not_available)
+    }
 }
 
 #[inline]
@@ -362,26 +397,64 @@ impl PlatformNode {
             }
             let root = self.node(tree)?;
             let child_ref = child_node.node(tree).map_err(|_| invalid_arg())?;
-            if long_text(&root).is_some()
-                || !is_strict_descendant_in_text_scope(&child_ref, root.id())
-            {
-                return Err(invalid_arg());
-            }
-            if !root.supports_text_ranges() {
-                return Err(element_not_available());
-            }
-            // Per UIA `ITextProvider::RangeFromChild`, return a spanning range over the child's
-            // text runs, or a degenerate range at its insertion point when it owns no text runs
-            // inside this provider (distinct from #9343's note asking for a degenerate range for
-            // every child).
-            let range = if let Some((first, last)) = child_text_run_span(root.id(), &child_ref) {
-                span_range(root, first, last)
-            } else {
-                insertion_range(root, &child_ref).ok_or_else(element_not_available)?
-            };
+            let range = range_from_child_node(root, &child_ref)?;
             Ok(PlatformRange::new(&self.context, range).into_com())
         })
     }
+}
+
+impl PlatformNode {
+    pub(crate) fn text_child_container(&self) -> ComResult<*mut c_void> {
+        self.resolve_with_context(|node, context| {
+            context.mark_tree_traversed();
+            let Some(container) = enclosing_text_container(&node) else {
+                return Ok(ptr::null_mut());
+            };
+            Ok(context.get_or_create_platform_node(container.id())?.into_simple().into_raw())
+        })
+    }
+
+    pub(crate) fn text_child_range(&self) -> ComResult<*mut c_void> {
+        self.resolve_with_context(|node, context| {
+            context.mark_tree_traversed();
+            let Some(container) = enclosing_text_container(&node) else {
+                return Ok(ptr::null_mut());
+            };
+            let range = range_from_child_node(container, &node)?;
+            Ok(PlatformRange::new(&self.context, range).into_com().into_raw())
+        })
+    }
+}
+
+// Slot 18: ITextChildProvider
+pub(crate) static VTBL_TEXT_CHILD: ITextChildProviderVtbl = ITextChildProviderVtbl {
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 18>(),
+    TextContainer: text_child_get_container,
+    TextRange: text_child_get_range,
+};
+
+unsafe extern "system" fn text_child_get_container(
+    this: *mut c_void,
+    ret_val: *mut *mut c_void,
+) -> HResult {
+    let body = || {
+        // SAFETY: `this` is non-null slot 18 of a live `PlatformNodeCom`.
+        unsafe { &(*base_from_slot::<PlatformNodeCom, 18>(this)).inner }.text_child_container()
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
+}
+
+unsafe extern "system" fn text_child_get_range(
+    this: *mut c_void,
+    ret_val: *mut *mut c_void,
+) -> HResult {
+    let body = || {
+        // SAFETY: `this` is non-null slot 18 of a live `PlatformNodeCom`.
+        unsafe { &(*base_from_slot::<PlatformNodeCom, 18>(this)).inner }.text_child_range()
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 impl PlatformRange {

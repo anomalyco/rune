@@ -288,7 +288,7 @@ impl<'a> AdapterChangeHandler<'a> {
         }
         let mut cur = start.parent();
         while let Some(ancestor) = cur {
-            if ancestor.role() == Role::Document {
+            if matches!(ancestor.role(), Role::Document | Role::RootWebArea) {
                 self.insert_text_change_if_needed_parent(ancestor);
                 return;
             }

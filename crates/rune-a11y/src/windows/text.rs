@@ -31,6 +31,7 @@ use super::com::{
     ITextRangeProviderVtbl, agile_iunknown_vtbl_for_slot, drop_ftm,
 };
 use super::context::Context;
+use super::document_search::{style_id_for_node, style_id_for_range};
 use super::node::com_out_ptr;
 use super::text_move::{
     State, long_endpoint, position_from_endpoint, runs, set_endpoint_position, set_long_endpoint,
@@ -268,7 +269,7 @@ impl PlatformRange {
         self.with_tree_and_context(|tree, context| f(self.upgrade_for_read(tree)?, context))
     }
 
-    fn read<F, T>(&self, f: F) -> ComResult<T>
+    pub(super) fn read<F, T>(&self, f: F) -> ComResult<T>
     where
         F: FnOnce(Range<'_>) -> ComResult<T>,
     {
@@ -314,6 +315,7 @@ impl PlatformRange {
             return self.long_read(|text, node, _, start, end| {
                 let val: Variant = match id {
                     UIA_IsReadOnlyAttributeId => node.is_read_only().into(),
+                    UIA_StyleIdAttributeId => style_id_for_node(&node, node.id()).into(),
                     UIA_CultureAttributeId => locale_lcid_variant(node.language()),
                     UIA_CaretPositionAttributeId => {
                         let at = start;
@@ -350,6 +352,7 @@ impl PlatformRange {
         self.read(|range| {
             let val: Variant = match id {
                 UIA_IsReadOnlyAttributeId => range.node().is_read_only().into(),
+                UIA_StyleIdAttributeId => Variant::from(style_id_for_range(&range)),
                 UIA_CultureAttributeId => range_culture_variant(range.language()),
                 UIA_CaretPositionAttributeId => {
                     let mut value = CaretPosition_Unknown;
@@ -428,12 +431,41 @@ impl PlatformRange {
 
     fn get_text(&self, max_length: i32) -> ComResult<BStr> {
         if max_length < -1 { return Err(invalid_arg()); }
+        let mask_to_bstr = |count: usize| -> ComResult<BStr> {
+            let cap = if max_length == -1 { count } else { count.min(max_length as usize) };
+            let mut buffer = StringBuffer::acquire();
+            buffer.clear();
+            buffer.extend(core::iter::repeat_n(crate::tree::PASSWORD_MASKING_CHARACTER as u16, cap));
+            BStr::from_wide(&buffer)
+        };
         if self.is_long() {
-            return self.long_read(|text, _, _, start, end| {
-                bstr_from_str_max_utf16(text.slice(start, end), max_length)
+            return self.long_read(|text, node, _, start, end| {
+                let slice = text.slice(start, end);
+                if node.is_password_input() {
+                    return mask_to_bstr(slice.chars().count());
+                }
+                bstr_from_str_max_utf16(slice, max_length)
             });
         }
         self.read(|range| {
+            if range.node().is_password_input() {
+                // Mask unconditionally: `text_runs_need_masking` treats single- and repeated-char
+                // passwords (e.g. "a", "aaa") as already masked, which would leak plaintext.
+                let mut count = 0usize;
+                if !range.is_degenerate() {
+                    let (r_start, r_end) = (range.start, range.end);
+                    range.traverse_text(|run, s| {
+                        if !s.is_empty() {
+                            let len = run.data().character_lengths().len();
+                            let s_idx = if run.id() == r_start.node.id() { r_start.character_index.min(len) } else { 0 };
+                            let e_idx = if run.id() == r_end.node.id() { r_end.character_index.min(len) } else { len };
+                            count += e_idx.saturating_sub(s_idx);
+                        }
+                        None::<()>
+                    });
+                }
+                return mask_to_bstr(count);
+            }
             let mut buffer = StringBuffer::acquire();
             let mut result = WideString::new(&mut buffer);
             range.write_text(&mut result).unwrap();
@@ -648,17 +680,17 @@ unsafe extern "system" fn range_expand_to_enclosing_unit(this: *mut c_void, unit
 }
 
 unsafe extern "system" fn range_find_attribute(
-    this: *mut c_void, _id: UIA_TEXTATTRIBUTE_ID, _value: VARIANT, _backward: BOOL, ret_val: *mut *mut c_void,
+    this: *mut c_void, id: UIA_TEXTATTRIBUTE_ID, value: VARIANT, backward: BOOL, ret_val: *mut *mut c_void,
 ) -> HResult {
-    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut())) }
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer; `value` is a valid caller-owned `[in] VARIANT`.
+    unsafe { range_out(this, ret_val, ptr::null_mut(), |me| me.find_attribute(id, &value, backward != 0)) }
 }
 
 unsafe extern "system" fn range_find_text(
-    this: *mut c_void, _text: BSTR, _backward: BOOL, _ignore_case: BOOL, ret_val: *mut *mut c_void,
+    this: *mut c_void, text: BSTR, backward: BOOL, ignore_case: BOOL, ret_val: *mut *mut c_void,
 ) -> HResult {
-    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut())) }
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer; `text` is null or a valid caller-owned `[in] BSTR`.
+    unsafe { range_out(this, ret_val, ptr::null_mut(), |me| me.find_text(text, backward != 0, ignore_case != 0)) }
 }
 
 unsafe extern "system" fn range_get_attribute_value(

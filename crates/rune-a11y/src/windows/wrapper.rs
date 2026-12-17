@@ -415,6 +415,10 @@ impl NodeWrapper<'_> {
         self.node.supports_text_ranges() || long_text(self.node).is_some()
     }
 
+    pub(crate) fn is_text_child_pattern_supported(&self) -> bool {
+        super::document::enclosing_text_container(self.node).is_some()
+    }
+
     pub(crate) fn is_expand_collapse_pattern_supported(&self) -> bool {
         self.node.supports_expand_collapse()
     }

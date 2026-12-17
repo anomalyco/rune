@@ -340,7 +340,7 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn supports_document(&self) -> bool {
-        self.0.role() == Role::RootWebArea
+        matches!(self.0.role(), Role::Document | Role::RootWebArea)
     }
 
     pub(crate) fn supports_editable_text(&self) -> bool {

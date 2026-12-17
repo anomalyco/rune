@@ -358,7 +358,7 @@ impl WeakRange {
 pub(super) fn text_node_filter(root_id: NodeId, node: &NodeRef<'_>) -> FilterResult {
     if node.id() == root_id || node.role() == Role::TextRun {
         FilterResult::Include
-    } else if node.is_text_input() || matches!(node.role(), Role::Document | Role::Terminal) {
+    } else if node.is_text_input() || matches!(node.role(), Role::Document | Role::RootWebArea | Role::Terminal) {
         FilterResult::ExcludeSubtree
     } else {
         FilterResult::ExcludeNode
