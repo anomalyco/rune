@@ -373,6 +373,8 @@ mod x11_tests {
     fn xinput2_focus_filter_ignores_grab_ungrab_and_pointer() {
         assert!(ignores_xinput2_focus(NotifyMode::GRAB, NotifyDetail::ANCESTOR));
         assert!(ignores_xinput2_focus(NotifyMode::UNGRAB, NotifyDetail::NONLINEAR));
+        assert!(ignores_xinput2_focus(NotifyMode::PASSIVE_GRAB, NotifyDetail::ANCESTOR));
+        assert!(ignores_xinput2_focus(NotifyMode::PASSIVE_UNGRAB, NotifyDetail::NONLINEAR));
         assert!(ignores_xinput2_focus(NotifyMode::NORMAL, NotifyDetail::POINTER));
         assert!(ignores_xinput2_focus(NotifyMode::WHILE_GRABBED, NotifyDetail::POINTER));
 

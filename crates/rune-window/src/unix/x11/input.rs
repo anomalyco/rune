@@ -8,11 +8,16 @@ use crate::event::MouseButton;
 
 use super::connection::XConnection;
 
-/// Filters spurious XI2 `FocusIn`/`FocusOut` notifications caused by passive grabs or pointer
-/// crossings while preserving `Normal` and `WhileGrabbed` transitions.
+/// Filters spurious XI2 `FocusIn`/`FocusOut` notifications caused by active or passive grabs or
+/// pointer crossings while preserving `Normal` and `WhileGrabbed` transitions.
 pub(crate) const fn ignores_xinput2_focus(mode: NotifyMode, detail: NotifyDetail) -> bool {
-    matches!(mode, NotifyMode::GRAB | NotifyMode::UNGRAB)
-        || matches!(detail, NotifyDetail::POINTER)
+    matches!(
+        mode,
+        NotifyMode::GRAB
+            | NotifyMode::UNGRAB
+            | NotifyMode::PASSIVE_GRAB
+            | NotifyMode::PASSIVE_UNGRAB
+    ) || matches!(detail, NotifyDetail::POINTER)
 }
 
 /// Converts an XI2 `Fp1616` fixed-point value to `f64`.

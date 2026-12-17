@@ -10,7 +10,9 @@ use crate::event::{
     DeviceEvent, DeviceId, ElementState, Modifiers, MouseScrollDelta, Touch, TouchPhase,
     WindowEvent,
 };
+use crate::keyboard::ModifiersState;
 use crate::unix::EventSink;
+use crate::unix::xkb::KeyboardContext;
 
 use super::super::input::{
     DeviceValuators, ScrollAxis, fp1616_to_f64, fp3232_to_f64, ignores_xinput2_focus,
@@ -35,23 +37,21 @@ impl X11EventProcessor {
             return;
         }
         if ev.detail != 0 && !self.composing_windows.contains(&ev.event) {
-            if let Some(win_ev) = self.build_xkb_key_event(u32::from(ev.detail), pressed) {
-                self.events_sink.push_window_event(win_ev, make_window_id(ev.event));
-            }
+            push_xkb_key_event_with_state(
+                &mut self.xkb,
+                &mut self.pressed_keys,
+                self.active_window,
+                &mut self.events_sink,
+                ev.event,
+                u32::from(ev.detail),
+                pressed,
+                u16::from(ev.state),
+            );
         }
     }
 
     pub(super) fn build_xkb_key_event(&mut self, keycode: u32, pressed: bool) -> Option<WindowEvent> {
-        let repeat = if pressed {
-            !self.pressed_keys.insert(keycode)
-        } else {
-            self.pressed_keys.remove(&keycode);
-            false
-        };
-        let state = if pressed { ElementState::Pressed } else { ElementState::Released };
-        let mut ctx = self.xkb.key_context()?;
-        let event = ctx.process_key_event(keycode, state, repeat);
-        Some(WindowEvent::KeyboardInput { device_id: DeviceId(1), event, is_synthetic: false })
+        build_xkb_key_event_inner(&mut self.xkb, &mut self.pressed_keys, keycode, pressed)
     }
 
     pub(super) fn on_xi_button(
@@ -252,6 +252,86 @@ impl X11EventProcessor {
                 .push_device_event(DeviceEvent::MouseMotion { delta: (dx, dy) }, device_id);
         }
     }
+}
+
+fn build_xkb_key_event_inner(
+    xkb: &mut KeyboardContext,
+    pressed_keys: &mut HashSet<u32>,
+    keycode: u32,
+    pressed: bool,
+) -> Option<WindowEvent> {
+    let repeat = if pressed {
+        !pressed_keys.insert(keycode)
+    } else {
+        pressed_keys.remove(&keycode);
+        false
+    };
+    let state = if pressed { ElementState::Pressed } else { ElementState::Released };
+    let mut ctx = xkb.key_context()?;
+    let event = ctx.process_key_event(keycode, state, repeat);
+    Some(WindowEvent::KeyboardInput { device_id: DeviceId(1), event, is_synthetic: false })
+}
+
+/// Decodes `keycode` under `ev_state`'s effective 8-bit X11 modifier mask when it diverges from
+/// `xkb`'s live state, and brackets the emitted `KeyboardInput` with `ModifiersChanged` whenever
+/// the event's modifiers differ from what `window` is currently assumed to hold (`live_mods` while
+/// `active_window == Some(window)`, otherwise `ModifiersState::empty()`). Restores `xkb`'s exact
+/// depressed/latched/locked masks and layout groups immediately after decoding.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_xkb_key_event_with_state(
+    xkb: &mut KeyboardContext,
+    pressed_keys: &mut HashSet<u32>,
+    active_window: Option<u32>,
+    events_sink: &mut EventSink,
+    window: u32,
+    keycode: u32,
+    pressed: bool,
+    ev_state: u16,
+) {
+    let Some(st) = xkb.state_mut() else {
+        return;
+    };
+    let live_mods = st.modifiers();
+    let snapshot = st.snapshot_and_apply_x11_state(ev_state);
+    let event_mods = st.modifiers();
+    let win_ev = build_xkb_key_event_inner(xkb, pressed_keys, keycode, pressed);
+    if let (Some(snap), Some(st)) = (snapshot, xkb.state_mut()) {
+        st.restore_x11_state(snap);
+    }
+    let Some(win_ev) = win_ev else {
+        return;
+    };
+    let wid = make_window_id(window);
+    let assumed_host_mods =
+        if active_window == Some(window) { live_mods } else { ModifiersState::empty() };
+    if event_mods != assumed_host_mods {
+        events_sink
+            .push_window_event(WindowEvent::ModifiersChanged(Modifiers::from(event_mods)), wid);
+        events_sink.push_window_event(win_ev, wid);
+        events_sink.push_window_event(
+            WindowEvent::ModifiersChanged(Modifiers::from(assumed_host_mods)),
+            wid,
+        );
+    } else {
+        events_sink.push_window_event(win_ev, wid);
+    }
+}
+
+/// Emits `ModifiersChanged` for `active_window` matching `xkb`'s current state (or empty if `xkb`
+/// has no active state), keeping the host synchronized after a keymap reload replaces `XkbState`.
+pub(super) fn sync_active_window_modifiers(
+    xkb: &mut KeyboardContext,
+    active_window: Option<u32>,
+    events_sink: &mut EventSink,
+) {
+    let Some(active) = active_window else {
+        return;
+    };
+    let mods = xkb.state_mut().map_or(ModifiersState::empty(), |st| st.modifiers());
+    events_sink.push_window_event(
+        WindowEvent::ModifiersChanged(Modifiers::from(mods)),
+        make_window_id(active),
+    );
 }
 
 /// Outcome of applying an X11 `FocusIn` transition onto `active_window`.
