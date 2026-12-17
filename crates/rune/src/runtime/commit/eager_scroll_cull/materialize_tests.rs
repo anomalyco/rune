@@ -757,6 +757,17 @@ fn keep_on_screen_and_scroll_anchor_fallback_pin_without_undef_all() {
     assert_title_deferred(&culled, "title-750");
     assert!(count_materialized_titles(&culled, None) < 120);
 
+    // Let `ModeEvent::Step` drain `hand.direct` -> `hand.scrolling` set by `follow_keeps`'s
+    // `keep_moved()` (mirrors `tests/integration/scroll_anchor.rs`) so `anchor_holds()` re-arms.
+    for rt in [&mut culled, &mut reference] {
+        for _ in 0..4 {
+            rt.frame(DT);
+        }
+        let core = rt.core();
+        let vp_idx = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).expect("vp");
+        assert!(core.scroll.anchor_holds(&core.tree.nodes, vp_idx));
+    }
+
     // 2. `scroll_anchor` with primary `row-220` removed + 100 rows prepended: fallback `row-221`
     //    holds position, visible neighbors materialize, and cull stays active.
     for rt in [&mut culled, &mut reference] {
@@ -782,6 +793,12 @@ fn keep_on_screen_and_scroll_anchor_fallback_pin_without_undef_all() {
     // 3. `scroll_to_bottom_instant` while `scroll_anchor` captures a pre-commit `Keep` (from the
     //    middle and when already at bottom) keeps eager scroll cull enabled.
     for _ in 0..2 {
+        for _ in 0..4 {
+            culled.frame(DT);
+        }
+        let core = culled.core();
+        let vp_idx = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).expect("vp");
+        assert!(core.scroll.anchor_holds(&core.tree.nodes, vp_idx));
         culled.update(|s, tx| {
             s.tick += 1;
             tx.scroll_to_bottom_instant("vp");
