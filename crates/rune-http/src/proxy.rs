@@ -1,6 +1,6 @@
 //! HTTP proxy resolution (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`) and `CONNECT` tunnel handshake.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use crate::error::{Error, Result};
 use crate::headers::validate_header_value;
@@ -60,10 +60,17 @@ pub(crate) struct ProxyEndpoint {
 /// prefixes (for example `10.0.0.0/8`, `192.168.0.0/16`, `fc00::/7`, `fe80::/10`, `::1/128`), and
 /// optional `:port` qualifiers (including bracketed `[::1]:8080`).
 pub fn matches_no_proxy(no_proxy: &str, host: &str, port: u16) -> bool {
-    let bare_host = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
+    let bare_host = if host.contains(['[', ']']) {
+        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        if inner.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        inner
+    } else {
+        host
+    };
     let host_lc = bare_host.to_ascii_lowercase();
     let host_domain = host_lc.strip_suffix('.').unwrap_or(&host_lc);
     let host_ip = bare_host.parse::<IpAddr>().ok();
@@ -163,6 +170,9 @@ fn matches_cidr(ip: IpAddr, rule: &str) -> bool {
 fn parse_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
     if let Some(after_open) = entry.strip_prefix('[') {
         let (addr, rest) = after_open.split_once(']')?;
+        if addr.parse::<Ipv6Addr>().is_err() {
+            return None;
+        }
         if rest.is_empty() {
             return Some((addr, None));
         }
@@ -302,23 +312,37 @@ pub(crate) fn parse_proxy_url(raw: &str) -> Result<ProxyEndpoint> {
 pub(crate) fn establish_connect_tunnel(
     stream: &mut dyn IoStream,
     target: &Url,
-    proxy: &ProxyEndpoint,
+    proxy_auth: Option<&str>,
     max_header_bytes: usize,
     max_headers: usize,
 ) -> Result<Vec<u8>> {
     let authority = target.authority_with_port();
+    let mut connect_header_count = 1usize;
     let mut wire = String::with_capacity(authority.len() * 2 + 64);
     wire.push_str("CONNECT ");
     wire.push_str(&authority);
     wire.push_str(" HTTP/1.1\r\nHost: ");
     wire.push_str(&authority);
     wire.push_str("\r\n");
-    if let Some(auth) = &proxy.auth_header {
+    if let Some(auth) = proxy_auth {
+        connect_header_count += 1;
         wire.push_str("Proxy-Authorization: ");
         wire.push_str(auth);
         wire.push_str("\r\n");
     }
     wire.push_str("\r\n");
+    if connect_header_count > max_headers {
+        return Err(Error::TooManyHeaders {
+            count: connect_header_count,
+            max: max_headers,
+        });
+    }
+    if wire.len() > max_header_bytes {
+        return Err(Error::HeaderTooLarge {
+            size: wire.len(),
+            max: max_header_bytes,
+        });
+    }
 
     write_all_retry(stream, wire.as_bytes()).map_err(|err| match err {
         Error::Timeout(_) => err,

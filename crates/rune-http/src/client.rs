@@ -242,7 +242,7 @@ impl Client {
             seed = establish_connect_tunnel(
                 stream.as_mut(),
                 &url,
-                ep,
+                flags.proxy_auth.or(ep.auth_header.as_deref()),
                 self.config.max_header_bytes,
                 self.config.max_headers,
             )?;

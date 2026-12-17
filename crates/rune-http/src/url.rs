@@ -187,7 +187,7 @@ pub(crate) fn parse_host_port(hostport: &str, default_port: u16) -> Result<(Stri
         let port = if rest.is_empty() {
             default_port
         } else if let Some(port_str) = rest.strip_prefix(':') {
-            parse_port(port_str)?
+            parse_port(port_str, default_port)?
         } else {
             return Err(Error::InvalidUrl(
                 "unexpected characters after IPv6 literal in URL".to_owned(),
@@ -202,7 +202,7 @@ pub(crate) fn parse_host_port(hostport: &str, default_port: u16) -> Result<(Stri
                 "IPv6 literal in URL must be enclosed in brackets".to_owned(),
             ));
         }
-        (h, parse_port(p)?)
+        (h, parse_port(p, default_port)?)
     } else {
         (hostport, default_port)
     };
@@ -221,8 +221,11 @@ pub(crate) fn parse_host_port(hostport: &str, default_port: u16) -> Result<(Stri
     Ok((host_str.to_ascii_lowercase(), port, false))
 }
 
-fn parse_port(port_str: &str) -> Result<u16> {
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+fn parse_port(port_str: &str, default_port: u16) -> Result<u16> {
+    if port_str.is_empty() {
+        return Ok(default_port);
+    }
+    if !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Error::InvalidUrl(format!("invalid port: {port_str}")));
     }
     let port = port_str

@@ -254,18 +254,18 @@ impl Response {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct HeaderFlags {
+pub(crate) struct HeaderFlags<'a> {
     has_host: bool,
     has_connection: bool,
     has_user_agent: bool,
-    has_proxy_auth: bool,
+    pub(crate) proxy_auth: Option<&'a str>,
 }
 
-pub(crate) fn validate_request_headers(
-    headers: &[(String, String)],
+pub(crate) fn validate_request_headers<'a>(
+    headers: &'a [(String, String)],
     user_agent: Option<&str>,
     max_headers: usize,
-) -> Result<HeaderFlags> {
+) -> Result<HeaderFlags<'a>> {
     if headers.len() > max_headers {
         return Err(Error::TooManyHeaders {
             count: headers.len(),
@@ -298,7 +298,12 @@ pub(crate) fn validate_request_headers(
         } else if name.eq_ignore_ascii_case("user-agent") {
             flags.has_user_agent = true;
         } else if name.eq_ignore_ascii_case("proxy-authorization") {
-            flags.has_proxy_auth = true;
+            if flags.proxy_auth.is_some() {
+                return Err(Error::InvalidHeader(
+                    "duplicate Proxy-Authorization header in request".to_owned(),
+                ));
+            }
+            flags.proxy_auth = Some(value.as_str());
         }
     }
     if !flags.has_user_agent
@@ -312,7 +317,7 @@ pub(crate) fn validate_request_headers(
 pub(crate) fn build_request_head(
     request: &Request,
     url: &Url,
-    flags: HeaderFlags,
+    flags: HeaderFlags<'_>,
     user_agent: Option<&str>,
     http_proxy: Option<&ProxyEndpoint>,
     max_header_bytes: usize,
@@ -347,7 +352,7 @@ pub(crate) fn build_request_head(
         wire.push_str(ua);
         wire.push_str("\r\n");
     }
-    if !flags.has_proxy_auth
+    if flags.proxy_auth.is_none()
         && let Some(proxy) = http_proxy
         && let Some(auth) = &proxy.auth_header
     {
@@ -357,6 +362,10 @@ pub(crate) fn build_request_head(
         wire.push_str("\r\n");
     }
     for (name, value) in &request.headers {
+        if http_proxy.is_none() && name.eq_ignore_ascii_case("proxy-authorization") {
+            total_headers -= 1;
+            continue;
+        }
         wire.push_str(name);
         wire.push_str(": ");
         wire.push_str(value);
