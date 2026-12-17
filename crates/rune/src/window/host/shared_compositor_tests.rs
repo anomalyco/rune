@@ -450,11 +450,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
             s.revision = 42.0;
             s.term3_watch = Some(Arc::clone(&log));
             let spec = SharedWindowSpec::new("term-3", "Term 3", (40.0, 30.0), term_view)
-                .options(WindowOptions {
-                    borderless: true,
-                    position: Some((20, 150)),
-                    ..Default::default()
-                })
+                .options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((20, 150)); __o })
                 .poll(term3_poll)
                 .compositor(PaintComp::new(WGPU_YELLOW, log, None));
             drop(tx.open_shared_window(spec));
@@ -474,7 +470,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
         .compositor(PaintComp::new(WGPU_BLUE, Arc::clone(&headless_main_log), None));
     let _t2 = app.shared_window(
         SharedWindowSpec::new("term-2", "Term 2", (80.0, 60.0), term_view)
-            .options(WindowOptions { borderless: true, ..Default::default() })
+            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o })
             .compositor(PaintComp::new(WGPU_GREEN, Arc::clone(&headless_t2_log), None)),
     );
     app.args(
@@ -518,11 +514,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
     let mut spec = AppSpec::new("Main", (120.0, 100.0), SharedTerm::default, term_view);
     spec.poll = Some(main_poll);
     let mut desktop_app = App::new(spec)
-        .window_options(WindowOptions {
-            borderless: true,
-            position: Some((20, 40)),
-            ..Default::default()
-        })
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((20, 40)); __o })
         .compositor(PaintComp::new(
             WGPU_BLUE,
             Arc::clone(&main_log),
@@ -537,11 +529,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
     });
     let _t2_h = desktop_app.shared_window(
         SharedWindowSpec::new("term-2", "Term 2", (120.0, 100.0), term_view)
-            .options(WindowOptions {
-                borderless: true,
-                position: Some((220, 40)),
-                ..Default::default()
-            })
+            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((220, 40)); __o })
             .compositor(PaintComp::new(
                 WGPU_GREEN,
                 Arc::clone(&term2_log),
@@ -550,11 +538,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
     );
     let _kept_h = desktop_app.shared_window(
         SharedWindowSpec::new("kept", "Kept", (40.0, 30.0), term_view)
-            .options(WindowOptions {
-                borderless: true,
-                position: Some((350, 150)),
-                ..Default::default()
-            })
+            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((350, 150)); __o })
             .keep_running()
             .poll(kept_poll)
             .compositor(PaintComp::new(WGPU_WHITE, Arc::clone(&kept_log), None)),

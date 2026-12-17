@@ -293,18 +293,18 @@ fn run_with_window(
 
     if let Some(last) = shots.last() {
         let last_size = resolve_shot_size(&mut win, last.sizing, base).unwrap_or(default_size);
-        crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun {
-            script: None,
-            events: Vec::new(),
-            scale: last.scale,
-            fps: last.fps,
-            size: last_size,
-            start: 0.0,
-            frames: total_frames_stepped,
-            end: last.at,
-            desktop: None,
-            windows: Default::default(),
-        });
+        crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun::from_parts(
+            None,
+            Vec::new(),
+            last.scale,
+            last.fps,
+            last_size,
+            0.0,
+            total_frames_stepped,
+            last.at,
+            None,
+            Default::default(),
+        ));
     }
 
     report_summary(&mut win, &gpu, &settle_summary, shots.len(), wall);

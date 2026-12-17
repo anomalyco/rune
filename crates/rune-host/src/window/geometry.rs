@@ -40,6 +40,19 @@ pub struct WindowGeometry {
     pub full_screen: bool,
 }
 
+impl WindowGeometry {
+    #[doc(hidden)]
+    pub const fn from_parts(
+        physical_size: (u32, u32),
+        scale_factor: f64,
+        has_output: bool,
+        maximized: bool,
+        full_screen: bool,
+    ) -> Self {
+        Self { physical_size, scale_factor, has_output, maximized, full_screen }
+    }
+}
+
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl WindowGeometry {
     /// Reads the native window now. On X11 the size is a blocking round trip to the server.

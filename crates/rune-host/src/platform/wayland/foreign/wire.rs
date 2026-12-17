@@ -30,9 +30,9 @@ use crate::platform::wayland::transient::wire::{
 
 thread_local! {
     /// One shared `zxdg_exporter_v2` slot per `wl_display` pointer on the UI thread.
-    static CONTROLLERS: RefCell<FxHashMap<usize, ForeignSlot<DisplayExporter>>> = RefCell::new(FxHashMap::default());
+    #[doc(hidden)] pub static CONTROLLERS: RefCell<FxHashMap<usize, ForeignSlot<DisplayExporter>>> = RefCell::new(FxHashMap::default());
     /// Each Wayland window's export, by its `wl_surface` pointer, on the UI thread.
-    static EXPORTS: RefCell<FxHashMap<usize, Export>> = RefCell::new(FxHashMap::default());
+    #[doc(hidden)] pub static EXPORTS: RefCell<FxHashMap<usize, Export>> = RefCell::new(FxHashMap::default());
     /// The focused window's surface, whose handle a dialog's parent names.
     static FOCUSED: Cell<Option<usize>> = const { Cell::new(None) };
 }

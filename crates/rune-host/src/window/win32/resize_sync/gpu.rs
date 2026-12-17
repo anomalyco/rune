@@ -17,6 +17,8 @@ use rune_gpu::win_com::{
 };
 
 mod ring;
+#[cfg(any(test, feature = "test-hooks"))]
+mod test_support;
 
 #[doc(hidden)] pub use ring::{DragSlot, DragTargetRing, SharedDragTarget};
 

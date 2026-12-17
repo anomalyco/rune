@@ -523,11 +523,7 @@ fn gpu_desktop_overlay_composites_above_window_and_fades_out() {
             })
     });
     let mut app = App::new(main_tap_spec);
-    app.window_options = WindowOptions {
-        position: Some((0, 0)),
-        borderless: true,
-        ..Default::default()
-    };
+    app.window_options = { let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((0, 0)); __o.borderless = true; __o };
     let overlay = app.overlay(
         OverlaySpec::new("cover", (100.0, 100.0), |_: &(), _| {
             el().key("cover-blue").w_full().h_full().fill(BLUE)

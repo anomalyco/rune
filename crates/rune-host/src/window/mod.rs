@@ -68,7 +68,7 @@ use crate::windows::{AnyWindowSpec, Display};
 #[doc(hidden)] pub mod display_queue;
 #[doc(hidden)] pub mod displays;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-mod driver_bridge;
+#[doc(hidden)] pub mod driver_bridge;
 #[doc(hidden)] pub mod event_loop;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 #[doc(hidden)] pub use event_loop::{ExitAction, exit_action};

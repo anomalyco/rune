@@ -373,7 +373,7 @@ macro_rules! impl_overlay_app {
                 notify_callback(&mut $($deref)? self.rt, self.on_availability, availability)
             }
 
-            fn notify_outside_press(&mut self, button: $crate::PointerButton) -> bool {
+            fn notify_outside_press(&mut self, button: $crate::input::canvas_input::PointerButton) -> bool {
                 notify_callback(&mut $($deref)? self.rt, self.on_outside_press, button)
             }
 
@@ -417,7 +417,7 @@ macro_rules! impl_overlay_app {
                 self.after_committed_slot.close_from_shared()
             }
 
-            fn deliver_after_committed(&mut self, id: u64, outcome: $crate::CommittedOutcome) -> bool {
+            fn deliver_after_committed(&mut self, id: u64, outcome: $crate::overlay::CommittedOutcome) -> bool {
                 self.after_committed_slot.deliver(&mut $($deref)? self.rt, id, outcome)
             }
 
@@ -488,14 +488,14 @@ macro_rules! impl_overlay_app {
 
             #[allow(dead_code)]
             fn has_updates(&self) -> bool {
-                !$crate::sync::lock_unpoisoned(&self.shared.updates).is_empty()
+                !rune_core::sync::lock_unpoisoned(&self.shared.updates).is_empty()
             }
 
             #[allow(dead_code)]
             fn has_pending_callbacks(&self) -> bool {
-                !$crate::sync::lock_unpoisoned(&self.shared.after_hidden).is_empty()
-                    || !$crate::sync::lock_unpoisoned(&self.shared.after_presented).is_empty()
-                    || !$crate::sync::lock_unpoisoned(&self.shared.after_committed).is_empty()
+                !rune_core::sync::lock_unpoisoned(&self.shared.after_hidden).is_empty()
+                    || !rune_core::sync::lock_unpoisoned(&self.shared.after_presented).is_empty()
+                    || !rune_core::sync::lock_unpoisoned(&self.shared.after_committed).is_empty()
             }
 
             #[allow(dead_code)]

@@ -152,6 +152,7 @@ pub mod present_time {
     use crate::time::Instant;
     #[cfg(test)]
     #[path = "present_time_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
     #[cfg(test)]
     #[path = "present_time_walk_tests.rs"]
@@ -165,6 +166,7 @@ pub mod presented {
     pub use rune_host::frame::presented::*;
     #[cfg(test)]
     #[path = "presented_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
 }
 #[cfg(test)]

@@ -271,6 +271,8 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
             ReacquireReason::ContentResize => true,
             #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
             ReacquireReason::SurfaceUsage => self.surface.upgrade_copy_src(),
+            #[allow(unreachable_patterns)]
+            _ => true,
         }
     }
 

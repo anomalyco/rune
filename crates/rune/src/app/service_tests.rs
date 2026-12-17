@@ -52,12 +52,14 @@ impl ServiceGlue for FakeGlue {
 fn sample_req(message: &str, text: &str) -> ServiceRequest {
     ServiceRequest {
         message: message.to_owned(),
-        input: ServiceInput {
-            text: Some(text.to_owned()),
-            urls: vec![format!("https://example.com/{message}")],
-            files: vec![PathBuf::from(format!("/tmp/{message}.txt"))],
-            image: Some(vec![0x89, b'P', b'N', b'G']),
-            user_data: Some("from-test".to_owned()),
+        input: {
+            let mut input = ServiceInput::default();
+            input.text = Some(text.to_owned());
+            input.urls = vec![format!("https://example.com/{message}")];
+            input.files = vec![PathBuf::from(format!("/tmp/{message}.txt"))];
+            input.image = Some(vec![0x89, b'P', b'N', b'G']);
+            input.user_data = Some("from-test".to_owned());
+            input
         },
     }
 }
@@ -110,7 +112,8 @@ fn app_on_service_ignores_invalid_messages_and_replaces_duplicates() {
     let mut handlers = std::mem::take(&mut app.on_services);
     let (spec, state, _, _) = app.into_parts(None);
     let mut rt = Runtime::new(*state, spec.view, spec.size, Env::default());
-    let input = ServiceInput { text: Some("hi".into()), ..ServiceInput::default() };
+    let mut input = ServiceInput::default();
+    input.text = Some("hi".into());
     rt.update(|s, tx| {
         handlers.dispatch("msgA", s, &input, tx);
         handlers.dispatch("msgB", s, &input, tx);

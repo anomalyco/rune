@@ -36,7 +36,7 @@ fn startup_shared_window_materializes_inherits_defaults_and_sets_window_keys() {
         .tab_visits_controls(true);
     let _insp = app.shared_window(
         SharedWindowSpec::new("inspector", "Inspector", (240.0, 160.0), insp_view)
-            .options(WindowOptions { position: Some((450, 80)), ..Default::default() }),
+            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((450, 80)); __o }),
     );
     let _override_win = app.shared_window(
         SharedWindowSpec::new("preview", "Preview", (180.0, 120.0), insp_view)

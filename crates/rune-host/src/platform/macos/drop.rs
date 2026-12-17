@@ -57,7 +57,7 @@ struct Dest {
 thread_local! {
     /// Each content view's steps since its host last took them, by the view's address (a trusted
     /// internal pointer key, so Fx-hashed).
-    static DESTS: RefCell<FxHashMap<usize, Dest>> = RefCell::default();
+    #[doc(hidden)] pub static DESTS: RefCell<FxHashMap<usize, Dest>> = RefCell::default();
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
 }
 

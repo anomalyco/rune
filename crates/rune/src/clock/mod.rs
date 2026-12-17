@@ -5,4 +5,5 @@
 pub use rune_host::clock::*;
 #[cfg(test)]
 #[path = "tests.rs"]
+#[allow(unsafe_code)]
 mod tests;

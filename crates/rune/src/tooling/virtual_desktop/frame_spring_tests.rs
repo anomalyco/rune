@@ -28,7 +28,7 @@ fn open_window(app: App<LandState>, handle: Option<WindowHandle>, scale: f32) ->
 #[test]
 fn set_window_frame_animates_all_four_components_and_commits_on_landing_frame() {
     let app = App::new(AppSpec::new("panel", (400.0, 300.0), LandState::default, plain_view))
-        .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() })
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((100, 100)); __o })
         .on_frame_landed(|s, landed, _tx| {
             s.events.push(landed);
             s.step += 1;
@@ -77,7 +77,7 @@ fn set_window_frame_animates_all_four_components_and_commits_on_landing_frame() 
 #[test]
 fn retargeting_mid_flight_reports_superseded_then_landed_exactly_once_each() {
     let app = App::new(AppSpec::new("panel", (400.0, 300.0), LandState::default, plain_view))
-        .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() })
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((100, 100)); __o })
         .on_frame_landed(|s, landed, _tx| s.events.push(landed));
     let (mut w, _desktop) = open_window(app, None, 1.0);
 
@@ -113,7 +113,7 @@ fn retargeting_mid_flight_reports_superseded_then_landed_exactly_once_each() {
 #[test]
 fn tx_instant_and_reduced_motion_snap_and_fire_on_next_frame() {
     let app = App::new(AppSpec::new("panel", (400.0, 300.0), LandState::default, plain_view))
-        .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() })
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((100, 100)); __o })
         .on_frame_landed(|s, landed, _tx| s.events.push(landed));
     let (mut w, _desktop) = open_window(app, None, 1.0);
     let dt = 1.0 / 60.0;
@@ -153,7 +153,7 @@ fn tx_instant_and_reduced_motion_snap_and_fire_on_next_frame() {
 fn window_handle_set_frame_honors_custom_spring_none_jump_and_clamping() {
     let handle = WindowHandle::new("panel");
     let app = App::new(AppSpec::new("panel", (400.0, 300.0), LandState::default, plain_view))
-        .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() })
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((100, 100)); __o })
         .on_frame_landed(|s, landed, _tx| s.events.push(landed));
     let (mut w, desktop) = open_window(app, Some(handle.clone()), 1.0);
     let dt = 1.0 / 60.0;
@@ -200,7 +200,7 @@ fn chaining_next_move_inside_on_frame_landed_sequences_without_timeouts() {
         chain_target: Some(STEP2),
         ..Default::default()
     }, plain_view))
-    .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() })
+    .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((100, 100)); __o })
     .on_frame_landed(|s, landed, tx| {
         s.events.push(landed);
         if !landed.superseded

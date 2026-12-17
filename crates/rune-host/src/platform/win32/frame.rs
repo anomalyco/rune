@@ -310,7 +310,7 @@ impl Win32ChromeHook for DragRegionsHook {
 thread_local! {
     /// The windows on this thread with a custom frame. (`GetWindowSubclass` would say, but the
     /// system's version 5 comctl32 exports it only by ordinal.)
-    static FRAMED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    #[doc(hidden)] pub static FRAMED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[doc(hidden)] pub fn installed(hwnd: HWND) -> bool {

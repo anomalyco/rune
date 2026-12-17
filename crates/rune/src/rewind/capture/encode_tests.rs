@@ -197,17 +197,17 @@ fn strict_prepare_strips_sensitive_data_before_handing_to_worker() {
     );
     recorder.record_window_event(
         2,
-        &WindowEvent::Key(RawKeyEvent {
-            physical_key: PhysicalKey::Code(PhysicalKeyCode::KeyS),
-            logical_key: LogicalKey::Character("PREPARE_SECRET_KEY".into()),
-            key_without_modifiers: None,
-            location: KeyLocation::Standard,
-            pressed: true,
-            repeat: false,
-            text: Some("PREPARE_SECRET_TYPED".into()),
-            mods: Mods::default(),
-            consumed_mods: Mods::default(),
-        }),
+        &WindowEvent::Key(RawKeyEvent::from_parts(
+            PhysicalKey::Code(PhysicalKeyCode::KeyS),
+            LogicalKey::Character("PREPARE_SECRET_KEY".into()),
+            None,
+            KeyLocation::Standard,
+            true,
+            false,
+            Some("PREPARE_SECRET_TYPED".into()),
+            Mods::default(),
+            Mods::default(),
+        )),
         true,
     );
 

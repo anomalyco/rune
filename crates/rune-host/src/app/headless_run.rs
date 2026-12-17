@@ -25,6 +25,24 @@ pub struct HeadlessRun {
     #[doc(hidden)] pub windows: std::sync::Arc<std::sync::Mutex<Vec<WindowFrame>>>,
 }
 
+impl HeadlessRun {
+    #[doc(hidden)]
+    pub fn from_parts(
+        script: Option<PathBuf>,
+        events: Vec<TimedEvent>,
+        scale: f32,
+        fps: f64,
+        size: (f32, f32),
+        start: f64,
+        frames: usize,
+        end: f64,
+        desktop: Option<PathBuf>,
+        windows: std::sync::Arc<std::sync::Mutex<Vec<WindowFrame>>>,
+    ) -> Self {
+        Self { script, events, scale, fps, size, start, frames, end, desktop, windows }
+    }
+}
+
 /// Where a `--desktop` run drew one window from time `t` on.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +54,13 @@ pub struct WindowFrame {
     pub visible: bool,
     /// The key window, which script keys reach.
     pub focused: bool,
+}
+
+impl WindowFrame {
+    #[doc(hidden)]
+    pub const fn from_parts(t: f64, key: String, frame: [f32; 4], visible: bool, focused: bool) -> Self {
+        Self { t, key, frame, visible, focused }
+    }
 }
 
 impl HeadlessRun {
@@ -104,6 +129,13 @@ impl HeadlessRun {
 pub struct TimedEvent {
     pub t: f64,
     pub event: ScriptEvent,
+}
+
+impl TimedEvent {
+    #[doc(hidden)]
+    pub const fn from_parts(t: f64, event: ScriptEvent) -> Self {
+        Self { t, event }
+    }
 }
 
 /// One input (or marker) a script feeds the app.
@@ -403,7 +435,7 @@ pub fn headless_run() -> Option<&'static HeadlessRun> {
 
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
-    static TEST_TURN_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[doc(hidden)] pub static TEST_TURN_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_TURN_RUN: std::cell::Cell<Option<Option<&'static HeadlessRun>>> =
         const { std::cell::Cell::new(None) };
 }

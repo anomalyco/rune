@@ -94,7 +94,7 @@ static HAS_CONTROLLER: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 thread_local! {
     /// One shared Wayland data-device controller per `wl_display` pointer, always touched on the UI thread.
-    static CONTROLLERS: RefCell<FxHashMap<usize, Controller>> = RefCell::new(FxHashMap::default());
+    #[doc(hidden)] pub static CONTROLLERS: RefCell<FxHashMap<usize, Controller>> = RefCell::new(FxHashMap::default());
 }
 
 /// Removes a window's surface from the shared display controller on drop, tearing down the

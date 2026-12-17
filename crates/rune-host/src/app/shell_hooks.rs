@@ -786,7 +786,9 @@ impl<S: 'static> MenusHub<S> {
     #[cfg(target_os = "windows")]
     fn attach_window(&mut self, window: &winit::window::Window);
     #[cfg(all(any(test, feature = "test-hooks"), target_os = "windows", feature = "desktop-shell"))]
-    fn attach_hwnd(&mut self, hwnd: rune_win32::Win32::Foundation::HWND);
+    fn attach_hwnd(&mut self, _hwnd: rune_win32::Win32::Foundation::HWND) {
+        unreachable!("test-only hook");
+    }
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     fn attach_window(&mut self, window: &winit::window::Window, wake: Waker);
     #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -881,7 +883,9 @@ impl crate::overlay::runtime_hooks::shell_presenters::NativeMenuGuard for MenuGu
     fn fire(&self, shortcut: &Shortcut) -> Result<(), ShortcutError>;
     fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError>;
     #[cfg(any(test, feature = "test-hooks"))]
-    fn fire_double_press(&self, modifier: ShortcutModifier, phase: ShortcutPhase) -> Result<(), ShortcutError>;
+    fn fire_double_press(&self, _modifier: ShortcutModifier, _phase: ShortcutPhase) -> Result<(), ShortcutError> {
+        unreachable!("test-only hook");
+    }
     fn named(&self, title: &'static str);
 }
 

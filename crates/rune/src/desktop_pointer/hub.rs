@@ -127,6 +127,7 @@ impl SampleRing {
                 }
                 self.buf.push_back(stamped);
             }
+            _ => {}
         }
     }
 

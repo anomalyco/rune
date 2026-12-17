@@ -387,6 +387,7 @@ impl Native {
                             existing.unwrap_or_else(|| self.add_top(&root, name))
                         }
                         Location::Dock => unreachable!(),
+                        _ => continue,
                     }
                 };
                 if d.meta.replaces_about {

@@ -130,6 +130,25 @@ fn resolve_wait_fn() -> Option<WaitForCompositorClockFn> {
     fn backoff_after_error(&self, timeout_ms: u32);
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+impl<B: ClockBackend + ?Sized> ClockBackend for std::sync::Arc<B> {
+    fn reset_control(&self) {
+        (**self).reset_control();
+    }
+    fn signal_control(&self) {
+        (**self).signal_control();
+    }
+    fn wait_control_infinite(&self) {
+        (**self).wait_control_infinite();
+    }
+    fn wait_compositor_clock(&self, timeout_ms: u32) -> ClockWaitResult {
+        (**self).wait_compositor_clock(timeout_ms)
+    }
+    fn backoff_after_error(&self, timeout_ms: u32) {
+        (**self).backoff_after_error(timeout_ms);
+    }
+}
+
 struct Win32ClockBackend {
     ctrl_event: HANDLE,
     wait_fn: WaitForCompositorClockFn,

@@ -14,7 +14,7 @@ fn sample_state(
     maximized: bool,
     full_screen: bool,
 ) -> WindowGeometry {
-    WindowGeometry { physical_size, scale_factor, has_output, maximized, full_screen }
+    WindowGeometry::from_parts(physical_size, scale_factor, has_output, maximized, full_screen)
 }
 
 #[test]

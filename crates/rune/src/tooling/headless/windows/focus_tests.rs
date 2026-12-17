@@ -151,7 +151,7 @@ fn single_hidden_window_receives_focus_when_shown_and_after_hide_reshow() {
     let desktop = crate::tooling::try_desktop(&args, None).unwrap();
     let wake = HeadlessWake::default();
     let handle = WindowHandle::new("main");
-    let hidden = WindowOptions { visible: false, ..Default::default() };
+    let hidden = { let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o };
     let (win, log) = make_single_window(&args, hidden, Some(handle.clone()), wake.clone());
 
     let mut pool = WindowPool::new(vec![win], &args, &desktop, 1.0, true, wake).unwrap();

@@ -290,7 +290,7 @@ impl OverlayHost {
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-enum Backing {
+#[doc(hidden)] pub enum Backing {
     Window(Arc<Window>),
     #[cfg(all(
         unix,

@@ -179,7 +179,7 @@ fn tx_focus_window_switches_between_popouts_and_handles_self() {
 #[test]
 fn tx_focus_window_ignores_unknown_empty_hidden_and_closed_targets() {
     let mut app = build_app(FocusState::default());
-    let hidden_handle = app.shared_window(popout_spec("hidden").options(crate::WindowOptions { visible: false, ..Default::default() }));
+    let hidden_handle = app.shared_window(popout_spec("hidden").options({ let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o }));
     let kept_handle = app.shared_window(popout_spec("kept").keep_running());
     app.shared_window(popout_spec("ephemeral"));
     let mut rt = app.headless_runtime((200.0, 120.0), Env::default());

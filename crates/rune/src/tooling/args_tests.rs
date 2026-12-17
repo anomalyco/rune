@@ -127,6 +127,7 @@ fn flags_metadata_invariants() {
             FlagValue::Required(hint) | FlagValue::Optional(hint) => {
                 assert!(!hint.is_empty() && hint.trim() == hint, "bad value hint on {}", spec.name);
             }
+            other => panic!("unexpected FlagValue {other:?} on {}", spec.name),
         }
         assert_eq!(spec.repeatable, spec.name == "--crop", "unexpected repeatable on {}", spec.name);
         if spec.name != "--help" && spec.feature.is_none() {
@@ -295,6 +296,7 @@ fn flags_and_parser_stay_synchronized() {
                 let (_, extra_val) = Args::parse_process_argv(with_val, true);
                 assert!(extra_val.is_empty(), "{} {value} left unexpected extra args: {extra_val:?}", spec.name);
             }
+            other => panic!("unexpected FlagValue {other:?} on {}", spec.name),
         }
     }
 

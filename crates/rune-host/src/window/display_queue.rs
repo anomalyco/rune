@@ -161,7 +161,7 @@ struct Registry {
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
-    static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
+    #[doc(hidden)] pub static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
 }
 
 #[cfg(not(target_arch = "wasm32"))]

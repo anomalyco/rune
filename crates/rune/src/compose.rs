@@ -11,6 +11,7 @@ use crate::render::{EffectBackdropHook, Instance, Kind, Renderer};
 use crate::runtime::{Runtime, RuntimeCore};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "compose_tests.rs"]
+#[allow(unsafe_code)]
 mod tests;
 #[cfg(all(test, feature = "cpu-boot", not(target_arch = "wasm32")))]
 #[path = "compose/cpu_tests.rs"]

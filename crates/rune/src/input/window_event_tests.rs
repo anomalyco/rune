@@ -27,17 +27,17 @@ fn dummy_device() -> DeviceId {
 }
 
 fn sample_key_event(code: PhysicalKeyCode, pressed: bool, repeat: bool) -> WindowEvent {
-    WindowEvent::Key(RawKeyEvent {
-        physical_key: PhysicalKey::Code(code),
-        logical_key: LogicalKey::Character("a".to_owned()),
-        key_without_modifiers: Some(LogicalKey::Character("a".to_owned())),
-        location: KeyLocation::Standard,
+    WindowEvent::Key(RawKeyEvent::from_parts(
+        PhysicalKey::Code(code),
+        LogicalKey::Character("a".to_owned()),
+        Some(LogicalKey::Character("a".to_owned())),
+        KeyLocation::Standard,
         pressed,
         repeat,
-        text: pressed.then(|| "a".to_owned()),
-        mods: Mods { ctrl: true, ..Mods::default() },
-        consumed_mods: Mods::default(),
-    })
+        pressed.then(|| "a".to_owned()),
+        Mods { ctrl: true, ..Mods::default() },
+        Mods::default(),
+    ))
 }
 
 #[test]

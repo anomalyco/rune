@@ -779,7 +779,7 @@ fn headless_inspect_deny_input_matches_rposition_select_window() {
     // Waking hidden touched windows by duplicate key targets the last live match (rposition).
     pool.windows[1].hide();
     pool.windows[1].inspect.woken = false;
-    let hidden = WindowOptions { visible: false, ..Default::default() };
+    let hidden = { let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o };
     let (w_dup_tail, _) =
         make_counter_window_with_handle("dup", inspector_counter_state, hidden, &args, HeadlessWake::default());
     pool.windows.push(w_dup_tail);

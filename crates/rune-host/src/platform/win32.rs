@@ -450,7 +450,7 @@ fn thread_name(thread: rune_win32::Win32::Foundation::HANDLE) -> Option<String> 
 }
 
 #[allow(unsafe_code)]
-fn last_error() -> String {
+#[doc(hidden)] pub fn last_error() -> String {
     // SAFETY: reads this thread's last Win32 error.
     let code = unsafe { rune_win32::Win32::Foundation::GetLastError() };
     format!("Win32 error {code}")

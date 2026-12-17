@@ -133,6 +133,23 @@ pub struct RawKeyEvent {
     pub consumed_mods: Mods,
 }
 
+impl RawKeyEvent {
+    #[doc(hidden)]
+    pub const fn from_parts(
+        physical_key: PhysicalKey,
+        logical_key: LogicalKey,
+        key_without_modifiers: Option<LogicalKey>,
+        location: KeyLocation,
+        pressed: bool,
+        repeat: bool,
+        text: Option<String>,
+        mods: Mods,
+        consumed_mods: Mods,
+    ) -> Self {
+        Self { physical_key, logical_key, key_without_modifiers, location, pressed, repeat, text, mods, consumed_mods }
+    }
+}
+
 impl Drop for RawKeyEvent {
     fn drop(&mut self) {
         if let Some(text) = &mut self.text {

@@ -90,7 +90,8 @@ virtual-list = ["rune-runtime/virtual-list"]
 # Internal: enabled exclusively by the top-level `rune` crate on `wasm32` so `rune::App::new`
 # triggers `rune::__rune_ensure_el_hooks()` where `wasm-ld` lacks a pre-main `.init_array`
 # constructor. Standalone `rune-host` builds leave it off and fall back to
-# `rune_runtime::runtime::host_hooks::ensure_el_hooks()`.
+# `rune_runtime::runtime::host_hooks::ensure_el_hooks()`. Never enable on standalone
+# `rune-host` WASM binaries that do not link `rune` (the extern symbol would fail to link).
 wasm-facade-bootstrap = []
 web-video = ["media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video"]
 wgpu-metal-fallback = []

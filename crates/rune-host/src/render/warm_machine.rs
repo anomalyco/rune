@@ -24,6 +24,13 @@ use crate::time::Instant;
     fn now(&self) -> Instant;
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+impl<C: Clock + ?Sized> Clock for std::sync::Arc<C> {
+    fn now(&self) -> Instant {
+        (**self).now()
+    }
+}
+
 /// Real monotonic process clock.
 #[derive(Clone, Copy, Debug, Default)]
 #[doc(hidden)] pub struct SystemClock;

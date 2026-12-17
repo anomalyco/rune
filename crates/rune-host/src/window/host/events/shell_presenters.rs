@@ -99,7 +99,9 @@ use crate::app::shell_hooks::MenuError;
         all(debug_assertions, feature = "json"),
         test, feature = "test-hooks"
     ))]
-    fn fire(&self, selector: &str) -> Result<(), MenuError>;
+    fn fire(&self, _selector: &str) -> Result<(), MenuError> {
+        unreachable!("test-only hook");
+    }
 }
 
 /// Type-erased per-window clipboard client backed by `crate::clipboard::Client`.
@@ -108,9 +110,13 @@ use crate::app::shell_hooks::MenuError;
     fn flush_core(&self, rt: &mut RuntimeCore);
     fn receive_core(&self, rt: &mut RuntimeCore) -> bool;
     #[cfg(any(test, feature = "test-hooks"))]
-    fn use_memory(&mut self, clipboard: &rune_transfer::clipboard::MemoryClipboard);
+    fn use_memory(&mut self, _clipboard: &rune_transfer::clipboard::MemoryClipboard) {
+        unreachable!("test-only hook");
+    }
     #[cfg(any(test, feature = "test-hooks"))]
-    fn read_core(&self, rt: &RuntimeCore);
+    fn read_core(&self, _rt: &RuntimeCore) {
+        unreachable!("test-only hook");
+    }
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -134,8 +140,9 @@ use crate::app::shell_hooks::MenuError;
     fn open_core(&mut self, rt: &mut RuntimeCore, window: Option<&Window>) -> bool;
     fn open_standalone_core(&mut self, rt: &mut RuntimeCore) -> bool;
     #[cfg(any(test, feature = "test-hooks"))]
-    fn open_core_with_boxed<'a>(&mut self, rt: &mut RuntimeCore, show: FileDialogShowFn<'a>)
-    -> bool;
+    fn open_core_with_boxed<'a>(&mut self, _rt: &mut RuntimeCore, _show: FileDialogShowFn<'a>) -> bool {
+        unreachable!("test-only hook");
+    }
     fn cancel_core(&mut self, rt: &mut RuntimeCore, app: &mut dyn AppDriver);
     #[cfg(any(
         feature = "tooling",
@@ -143,7 +150,9 @@ use crate::app::shell_hooks::MenuError;
         all(debug_assertions, feature = "json"),
         test, feature = "test-hooks"
     ))]
-    fn dismiss(&mut self);
+    fn dismiss(&mut self) {
+        unreachable!("test-only hook");
+    }
 }
 
 /// Type-erased per-window pop-up menu presenter backed by `crate::popup_menu::Presenter`.
@@ -164,7 +173,9 @@ use crate::app::shell_hooks::MenuError;
         all(debug_assertions, feature = "json"),
         test, feature = "test-hooks"
     ))]
-    fn dismiss(&mut self);
+    fn dismiss(&mut self) {
+        unreachable!("test-only hook");
+    }
 }
 
 /// Native-menu lifecycle callbacks registered lazily when `native_menu` activates.
@@ -987,13 +998,6 @@ impl ClipboardWatch {
 
 /// Desktop OS drag-out callbacks registered lazily when `drag_out` activates.
 #[doc(hidden)] pub struct DragOutHostHooks {
-    #[cfg(any(
-        test, feature = "test-hooks",
-        all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        )
-    ))]
     #[doc(hidden)] pub capture_and_notify:
         fn(&DragItem, [f32; 4], [f32; 4], Option<SnapshotSource<'_>>) -> Option<DragImage>,
     #[doc(hidden)] pub begin_from: fn(
@@ -1082,13 +1086,6 @@ fn drag_out_hooks() -> Option<&'static DragOutHostHooks> {
 
 /// Captures an element snapshot from `source` when `item` carries no custom image, then notifies
 /// `DragItem::on_image` with whichever picture the drag will show.
-#[cfg(any(
-    test, feature = "test-hooks",
-    all(
-        unix,
-        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-    )
-))]
 #[doc(hidden)] pub fn drag_out_capture_and_notify(
     item: &DragItem,
     clear: [f32; 4],

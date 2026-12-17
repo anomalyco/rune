@@ -28,9 +28,23 @@ pub mod a11y {
     pub use rune_runtime::a11y::*;
     pub use rune_runtime::runtime::semantic::host_bridge::env_a11y_disabled;
     #[cfg(feature = "a11y-tree")]
-    pub use rune_runtime::runtime::semantic::host_bridge::{
-        Actions, Activation, Deactivation, Inbox, Shared,
-    };
+    pub use rune_runtime::runtime::semantic::host_bridge::{Deactivation, Inbox, Shared};
+    #[cfg(all(
+        feature = "a11y-tree",
+        any(
+            feature = "test-hooks",
+            all(
+                feature = "accessibility",
+                any(
+                    target_os = "windows",
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "android",
+                ),
+            ),
+        ),
+    ))]
+    pub use rune_runtime::runtime::semantic::host_bridge::{Actions, Activation};
 
     #[doc(hidden)]
     #[allow(unused_imports)]
@@ -343,6 +357,9 @@ unsafe extern "C-unwind" {
 /// Triggers the top-level `rune` facade's hook bootstrap on `wasm32` (where `wasm-ld` has no
 /// pre-main `.init_array` constructor) when built behind `rune` (`wasm-facade-bootstrap`), or
 /// falls back to `rune_runtime::runtime::host_hooks::ensure_el_hooks()` when linked standalone.
+///
+/// `wasm-facade-bootstrap` is strictly for builds that link the `rune` facade crate; never enable
+/// it on standalone `rune-host` WASM binaries or `wasm-ld` will reject `__rune_ensure_el_hooks`.
 #[cfg(target_arch = "wasm32")]
 #[inline]
 pub(crate) fn ensure_wasm_facade_hooks() {

@@ -227,6 +227,7 @@ pub mod app {
     not(any(target_os = "macos", target_os = "ios", target_os = "android"))
 ))]
     #[path = "clipboard_tests.rs"]
+    #[allow(unsafe_code)]
     mod clipboard_tests;
     #[cfg(test)]
     #[path = "primary_selection_tests.rs"]

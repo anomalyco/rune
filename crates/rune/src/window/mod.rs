@@ -123,6 +123,7 @@ use surface::{SurfaceRetries, composing};
 mod dispatch_env_tests;
 #[cfg(test)]
 #[path = "gpu_surface_tests.rs"]
+#[allow(unsafe_code)]
 mod gpu_surface_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -291,6 +292,7 @@ pub mod chrome {
         use crate::platform::macos::{content_view, is_panel, is_panel_object, ns_window};
         #[cfg(test)]
         #[path = "chrome/mac_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -468,6 +470,7 @@ pub mod display_queue {
     use std::cell::RefCell;
     #[cfg(all(test, not(target_arch = "wasm32")))]
     #[path = "display_queue_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
 }
 #[cfg(test)]
@@ -500,6 +503,7 @@ pub mod displays {
     use crate::windows::Display;
     #[cfg(test)]
     #[path = "displays_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
     #[cfg(test)]
     #[doc(hidden)]
@@ -527,6 +531,7 @@ pub mod displays {
         use crate::windows::Display;
         #[cfg(test)]
         #[path = "displays/watch_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
 }
@@ -616,6 +621,7 @@ pub mod handle {
     mod attention_tests;
     #[cfg(test)]
     #[path = "handle/minimized_tests.rs"]
+    #[allow(unsafe_code)]
     mod minimized_tests;
     #[cfg(test)]
     #[path = "handle_tests.rs"]
@@ -819,6 +825,7 @@ pub mod host {
         mod a11y_tests;
         #[cfg(test)]
         #[path = "host/create/reattach_tests.rs"]
+        #[allow(unsafe_code)]
         mod reattach_tests;
         #[cfg(test)]
         #[cfg(any(target_os = "macos", test))]
@@ -1085,6 +1092,7 @@ pub mod host {
         };
         #[cfg(test)]
         #[path = "host/gpu_loss_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -1093,6 +1101,13 @@ pub mod host {
     pub mod lifecycle {
         #[allow(unused_imports, ambiguous_glob_reexports)]
         pub use rune_host::window::host::lifecycle::*;
+        #[allow(unused_imports)]
+        pub(super) use super::{Host, WindowApp};
+        #[allow(unused_imports)]
+        pub(super) use crate::window::state::{
+            Cover, Found, FrameHoldEffect, FrameHoldEvent, HoldFacts, Life, MinimizeEvent,
+            RestEffect, RestEvent, Reveal, RevealEffect, found_for_window, hold, rest,
+        };
         #[cfg(test)]
         #[doc(hidden)]
         #[path = "."]
@@ -1683,8 +1698,6 @@ pub mod spec {
         pub use rune_host::window::spec::options::*;
         #[allow(unused_imports)]
         use super::Display;
-        #[allow(unused_imports)]
-        use super::shared::spec_setters;
         #[cfg(test)]
         #[path = "spec/options_tests.rs"]
         mod tests;
@@ -1930,6 +1943,11 @@ pub mod surface {
         pub mod diff {
             #[allow(unused_imports, ambiguous_glob_reexports)]
             pub use rune_host::window::surface::damage::diff::*;
+            #[allow(unused_imports)]
+            pub(super) use super::{
+                Area, InlineArea, MANY, MOST_PCT, RECTS, RectList, SCRATCH_MIN_CAP,
+                SCRATCH_SHRINK_FRAMES, exceeds_most_pct, max_area_px,
+            };
             #[cfg(test)]
             #[doc(hidden)]
             #[path = "."]
@@ -2600,25 +2618,6 @@ pub mod win32 {
         #[cfg(test)]
         #[path = "win32/resize_sync/tests.rs"]
         mod tests;
-        #[cfg(test)]
-        #[doc(hidden)]
-        #[path = "."]
-        pub mod gpu {
-            #[allow(unused_imports, ambiguous_glob_reexports)]
-            pub use rune_host::window::win32::resize_sync::gpu::*;
-            #[allow(unused_imports)]
-            use rune_gpu::d3d11_interop::{
-                D3d11Device, SharedFence, create_d3d11_device_for_luid, create_shared_fence, d3d12_device_luid,
-            };
-            #[allow(unused_imports)]
-            use rune_gpu::win_com::{
-                DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-                DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DxWrapper, IDXGIDevice3,
-            };
-            #[cfg(test)]
-            #[path = "win32/resize_sync/gpu/test_support.rs"]
-            mod test_support;
-        }
     }
     #[cfg(test)]
     #[doc(hidden)]
@@ -2653,6 +2652,7 @@ pub mod win32 {
         use tp_wait::{TpContext, WAIT_FAILED_OUTCOME, pack_result, relative_filetime, tp_wait_callback};
         #[cfg(test)]
         #[path = "win32/slot_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
         #[cfg(test)]
         #[path = "win32/slot_tp_tests.rs"]

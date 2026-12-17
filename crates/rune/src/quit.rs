@@ -9,6 +9,7 @@ pub use rune_host::quit::*;
 use std::sync::{Arc, Mutex};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "quit/tests.rs"]
+#[allow(unsafe_code)]
 mod tests;
 #[cfg(test)]
 #[doc(hidden)]

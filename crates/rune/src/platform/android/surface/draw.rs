@@ -546,6 +546,8 @@ impl FrameHost for PageDraw<'_> {
             ReacquireReason::ContentResize => true,
             #[cfg(test)]
             ReacquireReason::SurfaceUsage => true,
+            #[allow(unreachable_patterns)]
+            _ => true,
         }
     }
 

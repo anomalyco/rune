@@ -543,7 +543,7 @@ fn changed_inner_inline(
     (r[2] > r[0] && r[3] > r[1]).then_some(r)
 }
 
-fn push_near(rects: &mut Vec<[u32; 4]>, mut r: [u32; 4]) {
+#[doc(hidden)] pub fn push_near(rects: &mut Vec<[u32; 4]>, mut r: [u32; 4]) {
     while let Some(i) = rects.iter().position(|q| near(*q, r)) {
         r = join(rects.swap_remove(i), r);
     }

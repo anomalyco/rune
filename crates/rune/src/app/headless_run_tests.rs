@@ -1,18 +1,18 @@
 use super::*;
 
 fn sample_run(scale: f32, fps: f64, size: (f32, f32)) -> HeadlessRun {
-    HeadlessRun {
-        script: None,
-        events: Vec::new(),
+    HeadlessRun::from_parts(
+        None,
+        Vec::new(),
         scale,
         fps,
         size,
-        start: 0.0,
-        frames: 0,
-        end: 0.0,
-        desktop: None,
-        windows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-    }
+        0.0,
+        0,
+        0.0,
+        None,
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    )
 }
 
 #[test]
@@ -279,11 +279,7 @@ fn try_run_windows_with_args_report_returns_published_report_for_sequential_nest
             ]
             .map(String::from),
             |_| {
-                [crate::WindowSpec::new("alpha", spec()).options(crate::WindowOptions {
-                    position: Some((10, 10)),
-                    physical_size: Some((80, 60)),
-                    ..Default::default()
-                })]
+                [crate::WindowSpec::new("alpha", spec()).options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((10, 10)); __o.physical_size = Some((80, 60)); __o })]
             },
         )
         .expect("first desktop run should succeed")
@@ -348,11 +344,7 @@ fn try_run_windows_with_args_report_returns_published_report_for_sequential_nest
                         "nested run inside init must restore outer active headless_run()",
                     );
                 });
-                [crate::WindowSpec::from_app("beta", beta_app).options(crate::WindowOptions {
-                    position: Some((20, 20)),
-                    physical_size: Some((40, 30)),
-                    ..Default::default()
-                })]
+                [crate::WindowSpec::from_app("beta", beta_app).options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((20, 20)); __o.physical_size = Some((40, 30)); __o })]
             },
         )
         .expect("second desktop run should succeed")

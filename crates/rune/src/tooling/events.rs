@@ -389,7 +389,7 @@ impl Ev {
             Kind::KeyUp(key) => ScriptEvent::KeyUp(key.clone()),
             Kind::Resize(dw, dh) => ScriptEvent::Resize { dw: *dw, dh: *dh },
         };
-        TimedEvent { t: self.t, event }
+        TimedEvent::from_parts(self.t, event)
     }
 }
 

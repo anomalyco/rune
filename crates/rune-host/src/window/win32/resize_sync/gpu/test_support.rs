@@ -13,7 +13,7 @@ impl DragDevice {
     /// into a CPU-readable D3D11 staging texture, signals `release`, and returns `(pixels,
     /// release_value)` with tightly-packed 4-byte-per-pixel rows.
     /// Used by off-screen tests to prove bit-exact sub-rect D3D12 -> D3D11 transfer without an HWND.
-    pub(in crate::window::win32::resize_sync) fn readback_via_d3d11(
+    #[doc(hidden)] pub fn readback_via_d3d11(
         &mut self,
         target: &SharedDragTarget,
         copy_size: (u32, u32),
@@ -85,7 +85,7 @@ impl DragDevice {
     }
 
     /// Creates a plain default-usage BGRA8 D3D11 texture for off-screen GPU-copy tests.
-    pub(in crate::window::win32::resize_sync) fn create_test_dst_texture(&self, size: (u32, u32)) -> Result<ID3D11Texture2D, String> {
+    #[doc(hidden)] pub fn create_test_dst_texture(&self, size: (u32, u32)) -> Result<ID3D11Texture2D, String> {
 
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size.0,
@@ -112,7 +112,7 @@ impl DragDevice {
 
     /// GPU-only D3D11 copy without CPU map/readback, for measuring steady-state off-screen
     /// D3D12 -> D3D11 shared-texture transfer latency.
-    pub(in crate::window::win32::resize_sync) fn gpu_copy_only_via_d3d11(
+    #[doc(hidden)] pub fn gpu_copy_only_via_d3d11(
         &mut self,
         target: &SharedDragTarget,
         dst: &ID3D11Texture2D,

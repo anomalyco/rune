@@ -78,7 +78,7 @@ fn fixed_locks_min_and_max_to_opening_size() {
     assert_eq!(attrs.max_inner_size, Some(restored));
 
     // Falls back to options.physical_size when attrs.inner_size is absent.
-    let phys_opts = WindowOptions { physical_size: Some((1200, 800)), ..Default::default() };
+    let phys_opts = { let mut __o: crate::WindowOptions = Default::default(); __o.physical_size = Some((1200, 800)); __o };
     let attrs = fixed(Window::default_attributes(), &phys_opts, (900.0, 640.0));
     let expected_phys: Size = PhysicalSize::new(1200_u32, 800_u32).into();
     assert_eq!(attrs.min_inner_size, Some(expected_phys));

@@ -26,6 +26,7 @@ pub(crate) mod web_history;
 pub(crate) mod web_math;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/maximize_no_activate_tests.rs"]
+#[allow(unsafe_code)]
 mod win32_maximize_no_activate_tests;
 #[cfg(test)]
 #[doc(hidden)]
@@ -85,6 +86,7 @@ pub mod activation {
     use crate::time::Instant;
     #[cfg(test)]
     #[path = "activation_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
 }
 #[cfg(test)]
@@ -145,6 +147,7 @@ pub mod cpu_frames {
         use super::{Canvas, Put, bounds};
         #[cfg(test)]
         #[path = "cpu_frames/macos_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -255,6 +258,7 @@ pub mod promotion {
     use crate::time::Instant;
     #[cfg(test)]
     #[path = "promotion_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
     #[cfg(test)]
     #[path = "promotion/reassert_tests.rs"]
@@ -521,6 +525,7 @@ pub mod layer_shell {
     mod configure_tests;
     #[cfg(test)]
     #[path = "layer_shell/dnd_tests.rs"]
+    #[allow(unsafe_code)]
     mod dnd_tests;
     #[cfg(test)]
     #[path = "layer_shell_tests.rs"]
@@ -530,6 +535,7 @@ pub mod layer_shell {
     mod idle_inhibit_tests;
     #[cfg(test)]
     #[path = "layer_shell/keys_tests.rs"]
+    #[allow(unsafe_code)]
     mod keys_tests;
     #[cfg(test)]
     #[path = "layer_shell/output_tests.rs"]
@@ -983,6 +989,7 @@ pub mod macos {
         };
         #[cfg(test)]
         #[path = "macos/appearance_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -1005,6 +1012,7 @@ pub mod macos {
         pub use rune_host::platform::macos::background::*;
         #[cfg(test)]
         #[path = "macos/background_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -1023,6 +1031,7 @@ pub mod macos {
         use crate::time::Instant;
         #[cfg(test)]
         #[path = "macos/display_link_recovery_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -1334,6 +1343,7 @@ pub mod macos {
         };
         #[cfg(test)]
         #[path = "macos/restorable_state_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -1374,6 +1384,7 @@ pub mod macos {
         use provider_class::ServicesProvider;
         #[cfg(test)]
         #[path = "macos/services_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -1465,6 +1476,7 @@ pub mod macos {
         use crate::platform::text_scale::{DEFAULT, resolve_macos_scale};
         #[cfg(test)]
         #[path = "macos/text_scale_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -1542,6 +1554,7 @@ pub mod macos_background {
     pub use rune_host::platform::macos_background::*;
     #[cfg(test)]
     #[path = "macos/background_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
 }
 #[cfg(test)]
@@ -1561,6 +1574,7 @@ pub mod macos_display_link_recovery {
     use crate::time::Instant;
     #[cfg(test)]
     #[path = "macos/display_link_recovery_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
 }
 #[cfg(test)]
@@ -1749,6 +1763,7 @@ pub mod wayland {
     mod axis_value120_tests;
     #[cfg(all(test, unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[path = "wayland/wire_test_support.rs"]
+    #[allow(unsafe_code)]
     pub(crate) mod wire_test_support;
     #[cfg(test)]
     #[doc(hidden)]
@@ -1809,6 +1824,7 @@ pub mod wayland {
         mod file_transfer_tests;
         #[cfg(all(test, target_os = "linux"))]
         #[path = "wayland/drag_source/sway_e2e_tests.rs"]
+        #[allow(unsafe_code)]
         mod sway_e2e_tests;
     }
     #[cfg(test)]
@@ -1988,6 +2004,7 @@ pub mod wayland {
                 use crate::platform::wayland::serial;
                 #[cfg(test)]
                 #[path = "wayland/drop/wire/app_drag_tests.rs"]
+                #[allow(unsafe_code)]
                 mod tests;
             }
         }
@@ -2114,6 +2131,7 @@ pub mod wayland {
         pub use rune_host::platform::wayland::primary_selection::*;
         #[cfg(all(test, target_os = "linux"))]
         #[path = "wayland/primary_selection/sway_e2e_tests.rs"]
+        #[allow(unsafe_code)]
         mod sway_e2e_tests;
         #[cfg(test)]
         #[doc(hidden)]
@@ -2164,6 +2182,7 @@ pub mod wayland {
         use std::time::Duration;
         #[cfg(test)]
         #[path = "wayland/teardown_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -2263,6 +2282,7 @@ pub mod win32 {
     use winit::platform::windows::WindowExtWindows;
     #[cfg(test)]
     #[path = "win32/maximize_no_activate_tests.rs"]
+    #[allow(unsafe_code)]
     mod maximize_no_activate_tests;
     #[cfg(test)]
     #[doc(hidden)]
@@ -2356,6 +2376,7 @@ pub mod win32 {
         use rune_win32::Win32::UI::WindowsAndMessaging::{WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED};
         #[cfg(test)]
         #[path = "win32/dark_mode_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -2401,6 +2422,7 @@ pub mod win32 {
         };
         #[cfg(test)]
         #[path = "win32/dib_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -2619,6 +2641,7 @@ pub mod win32 {
         use procedure::handle_message;
         #[cfg(test)]
         #[path = "win32/frame_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -2657,6 +2680,7 @@ pub mod win32 {
         use rune_win32::Win32::UI::WindowsAndMessaging::MINMAXINFO;
         #[cfg(test)]
         #[path = "win32/minmaxinfo_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -2671,6 +2695,7 @@ pub mod win32 {
         use rune_win32::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
         #[cfg(test)]
         #[path = "win32/nccalcsize_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -2772,6 +2797,7 @@ pub mod win32 {
         };
         #[cfg(test)]
         #[path = "win32/placement_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -2880,6 +2906,7 @@ pub mod win32 {
         use winit::platform::windows::{WindowExtWindows, set_hwnd_skip_taskbar_reapply};
         #[cfg(test)]
         #[path = "win32/window_options_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -2892,6 +2919,7 @@ pub mod win32 {
         use std::sync::OnceLock;
         #[cfg(test)]
         #[path = "win32/winrt_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]
@@ -3070,6 +3098,7 @@ pub mod win32_winrt {
     use std::sync::OnceLock;
     #[cfg(test)]
     #[path = "win32/winrt_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
 }
 #[cfg(test)]
@@ -3097,6 +3126,7 @@ pub mod win32_dib {
     };
     #[cfg(test)]
     #[path = "win32/dib_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
 }
 #[cfg(test)]
@@ -3272,6 +3302,7 @@ pub mod win32_slot {
     use tp_wait::{TpContext, WAIT_FAILED_OUTCOME, pack_result, relative_filetime, tp_wait_callback};
     #[cfg(test)]
     #[path = "../window/win32/slot_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
     #[cfg(test)]
     #[path = "../window/win32/slot_tp_tests.rs"]

@@ -53,6 +53,7 @@ mod native_surface;
 mod opacity_tests;
 #[cfg(test)]
 #[path = "render/prewarm_tests.rs"]
+#[allow(unsafe_code)]
 mod prewarm_tests;
 #[cfg(test)]
 #[path = "render/residency_tests.rs"]
@@ -99,6 +100,7 @@ pub mod device {
         use super::super::prewarm;
         #[cfg(test)]
         #[path = "device/experimental_tests.rs"]
+        #[allow(unsafe_code)]
         mod experimental_tests;
         #[cfg(test)]
         #[path = "device/policy/linux_gl_tests.rs"]
@@ -129,6 +131,7 @@ pub mod gpu_loss {
     use report::{PRINTED, enable_uncaptured_logging_for_test, print_once};
     #[cfg(all(test, not(target_arch = "wasm32")))]
     #[path = "gpu_loss_tests.rs"]
+    #[allow(unsafe_code)]
     mod tests;
     #[cfg(all(test, not(target_arch = "wasm32")))]
     #[path = "gpu_loss_tap_tests.rs"]

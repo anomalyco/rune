@@ -44,6 +44,7 @@ pub mod cursor {
         use crate::cursor::MAX_SIDE;
         #[cfg(test)]
         #[path = "cursor/image_tests.rs"]
+        #[allow(unsafe_code)]
         mod tests;
     }
     #[cfg(test)]

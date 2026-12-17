@@ -53,6 +53,13 @@ pub struct DesktopPointerEvent {
 }
 
 impl DesktopPointerEvent {
+    #[doc(hidden)]
+    pub const fn from_parts(x: f32, y: f32, kind: DesktopPointerKind) -> Self {
+        Self { x, y, kind }
+    }
+}
+
+impl DesktopPointerEvent {
     /// Creates a pointer motion event at top-down global logical point `(x, y)`.
     #[inline]
     pub const fn move_to(x: f32, y: f32) -> Self {
