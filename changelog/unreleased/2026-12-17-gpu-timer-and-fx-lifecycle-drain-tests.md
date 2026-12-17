@@ -1,0 +1,1 @@
+- Fixed `gpu_timer_poll_mode_tests` to record a real render-pass timestamp write for slot 1 (`2..4`), reset slot 2 before harvesting so unwritten queries `4..6` are never resolved on teardown, and drain `device.poll` before drop in both `gpu_timer_poll_mode_tests` and `rune-fx`'s `an_idle_frame_submits_nothing` integration test.

@@ -95,6 +95,42 @@ fn harvest_signals_only_harvests_mapping_and_advances_metal_without_polling() {
     //    under HarvestSignalsOnly without invoking device.poll.
     ring.deferred_resolve = true;
     assert!(ring.arm_frame(99, false));
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("gpu-timer-slot1-target"),
+        size: rune_gpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let writes = ring.active_writes();
+    assert_eq!(
+        writes.as_ref().map(|w| (w.beginning_of_pass_write_index, w.end_of_pass_write_index)),
+        Some((Some(2), Some(3))),
+    );
+    {
+        let _pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            label: Some("gpu-timer-slot1-write"),
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                    store: rune_gpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: writes,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    queue.submit([encoder.finish()]);
     ring.on_submitted(&queue);
     assert_eq!(
         ring.slots[1].phase,
@@ -149,8 +185,10 @@ fn harvest_signals_only_harvests_mapping_and_advances_metal_without_polling() {
         &mut |_| false,
     );
     assert!(lost.is_err());
+    assert_eq!(step_slot(&mut ring.slots[2].phase, SlotEvent::Reset), None);
 
-    // Drain any pending map callback cleanly before dropping the ring.
+    // Drain slot 1's pending resolve/map cleanly before dropping the ring (slot 2 stays Idle
+    // so harvesting slot 1 never submits an unwritten 4..6 resolve right before drop).
     device
         .poll(rune_gpu::PollType::wait_indefinitely())
         .expect("drain pending map");
@@ -158,6 +196,11 @@ fn harvest_signals_only_harvests_mapping_and_advances_metal_without_polling() {
         ring.poll_completed(&device, &queue, false, TimerPollMode::HarvestSignalsOnly)
             .is_ok()
     );
+    assert_eq!(ring.slots[1].phase, SlotPhase::Idle);
+    assert_eq!(ring.slots[2].phase, SlotPhase::Idle);
+    device
+        .poll(rune_gpu::PollType::wait_indefinitely())
+        .expect("drain before drop");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
