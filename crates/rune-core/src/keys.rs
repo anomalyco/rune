@@ -319,7 +319,8 @@ pub enum Key {
     /// Page Down, as `PageUp` the other way.
     PageDown,
     /// Insert (Help on older Mac keyboards). Off macOS, `Shift+Insert` pastes into a focused text
-    /// field or root `on_paste` handler; bare `Insert` and other chords are left for apps to bind.
+    /// field or root `on_paste` handler and `Ctrl+Insert` copies from a focused text field or text
+    /// selection; bare `Insert` and other chords are left for apps to bind.
     Insert,
     /// Print Screen (SysRq). Text fields ignore it; apps can bind it. Windows sends it only
     /// on release, so its press and release arrive together.
@@ -502,9 +503,9 @@ impl KeyEvent {
 
     /// The standard edit command this is (paste, copy, cut, select all, undo, redo, format):
     /// `Key::Command(c)` with the primary modifier alone, ⌘ on macOS and Ctrl elsewhere, or
-    /// Shift too for ⇧⌘Z, plus `Shift+Insert` for paste off macOS. Another modifier
-    /// (Ctrl+Alt+V, ⌃⌘C, Ctrl+Shift+V, Ctrl+Shift+Insert) makes it an app's chord, which
-    /// reaches `on_key` instead.
+    /// Shift too for ⇧⌘Z, plus `Shift+Insert` for paste and `Ctrl+Insert` for copy off macOS.
+    /// Another modifier (Ctrl+Alt+V, ⌃⌘C, Ctrl+Shift+V, Ctrl+Shift+Insert) makes it an app's
+    /// chord, which reaches `on_key` instead.
     #[doc(hidden)]
     pub fn edit_command(&self) -> Option<char> {
         self.edit_command_on(KeyPlatform::current())
@@ -525,7 +526,11 @@ impl KeyEvent {
                 }
                 (c == 'z' || !self.mods.shift).then_some(c)
             }
-            Key::Insert => (!platform.mac() && held(self.mods, platform) == SHIFT).then_some('v'),
+            Key::Insert if !platform.mac() => match held(self.mods, platform) {
+                SHIFT => Some('v'),
+                PRIMARY => Some('c'),
+                _ => None,
+            },
             _ => None,
         }
     }

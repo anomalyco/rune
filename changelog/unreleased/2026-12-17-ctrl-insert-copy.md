@@ -1,0 +1,1 @@
+- Text input and selectable text: recognize `Ctrl+Insert` (with Ctrl alone) as clipboard copy on Windows and Linux via `KeyEvent::edit_command_on`, alongside `Shift+Insert` paste, leaving macOS, bare `Insert`, and extra-modifier chords unchanged.

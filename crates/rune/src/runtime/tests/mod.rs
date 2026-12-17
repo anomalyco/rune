@@ -36,6 +36,7 @@ mod icon_stroke_scale;
 mod id_pruning;
 mod inline_box;
 mod input_clipboard;
+mod input_ctrl_insert;
 mod instant_entrances;
 mod lang;
 mod layout_hover;
