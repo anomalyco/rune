@@ -479,3 +479,63 @@ test('measureRun keeps exact prefix calls at boundary 64 and switches to dedupli
         else delete globalThis.OffscreenCanvas;
     }
 });
+
+test('measureRun preserves decreasing short-word prefixes and tracks outIdx across mixed short/long/short spans', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const calls = [];
+    const ctx = {
+        canvas: { width: 64, height: 64 },
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        measureText(t) {
+            calls.push(t);
+            if (t === 'A') return { width: 10 };
+            if (t === 'AB') return { width: 8 };
+            if (t.length === 80) return { width: 400 };
+            if (t === '\u0628') return { width: 7 };
+            if (t === 'X') return { width: 12 };
+            if (t === 'XY') return { width: 9 };
+            return { width: t.length * 5 };
+        },
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+
+        const longWord = '\u0628'.repeat(80);
+        const text = `AB ${longWord} XY`;
+        // Span 0: "AB" [0..2], count 2; Span 1: longWord [3..83], count 80; Span 2: "XY" [84..86], count 2.
+        const spans = new Uint32Array([0, 2, 2, 3, 83, 80, 84, 86, 2]);
+        const ends = new Uint32Array([
+            1, 2,
+            ...Array.from({ length: 80 }, (_, i) => i + 1),
+            1, 2,
+        ]);
+        const out = measureRun('400 14px sans-serif', text, false, 'en', spans, ends);
+        assert.equal(out.length, 84);
+        // Short span 0 preserves exact decreasing widths `[10, 8]`.
+        assert.deepEqual(Array.from(out.slice(0, 2)), [10, 8]);
+        // Long span 1 uses deduplicated linear path (full + single grapheme) ending at exact 400.
+        assert.equal(out[2], 5);
+        assert.equal(out[81], 400);
+        for (let i = 3; i <= 81; i++) {
+            assert.ok(out[i] >= out[i - 1], `non-monotonic at ${i}`);
+        }
+        // Short span 2 starts cleanly at outIdx 82 and preserves `[12, 9]`.
+        assert.deepEqual(Array.from(out.slice(82, 84)), [12, 9]);
+        // Total measureText calls: 2 ("A","AB") + 2 (longWord,"\u0628") + 2 ("X","XY") = 6.
+        assert.equal(calls.length, 6);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});

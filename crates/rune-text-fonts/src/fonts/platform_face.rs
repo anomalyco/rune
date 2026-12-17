@@ -39,7 +39,10 @@ use wasm_bindgen::prelude::*;
 use super::web_fallback::{
     DEFAULT_WEB_SANS, PLATFORM_FAMILY_NAME, PlatformFamilyScope, format_canvas_font,
 };
-use super::width_cache::{CachedWidths, FontKey, MAX_SINGLE_CACHED_PREFIXES, WidthCache};
+use super::width_cache::{
+    CachedWidths, FontKey, MAX_SINGLE_CACHED_PREFIXES, WidthCache, collect_cacheable_prefixes,
+    sanitize_prefix,
+};
 
 /// The family every stack ends in.
 pub const FAMILY: &[&str] = &[PLATFORM_FAMILY_NAME];
@@ -181,12 +184,6 @@ fn id_of(unit: Unit) -> u32 {
             }
         }
     })
-}
-
-#[inline]
-fn clamp_prefix(raw: f64, prev: f32) -> f32 {
-    let w = raw as f32;
-    if w.is_finite() && w >= prev { w } else { prev }
 }
 
 /// Parley's shaper for the face: one glyph per grapheme. Each unit's trailing white space is
@@ -331,20 +328,16 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
                     continue;
                 }
                 if count == 1 {
-                    let w = clamp_prefix(measured.get(base).copied().unwrap_or(0.0), 0.0);
-                    cache.insert(&font_key, text, CachedWidths::Single(w));
-                } else {
-                    scratch.clear();
-                    scratch.reserve(count);
-                    let mut prev = 0.0f32;
-                    for k in 0..count {
-                        let w = clamp_prefix(measured.get(base + k).copied().unwrap_or(f64::from(prev)), prev);
-                        scratch.push(w);
-                        prev = w;
+                    if let Some(&raw) = measured.get(base) {
+                        let w = raw as f32;
+                        if w.is_finite() {
+                            cache.insert(&font_key, text, CachedWidths::Single(w));
+                        }
                     }
-                    if let Some(cw) = CachedWidths::from_slice(&scratch) {
-                        cache.insert(&font_key, text, cw);
-                    }
+                } else if collect_cacheable_prefixes(&measured, base, count, &mut scratch)
+                    && let Some(cw) = CachedWidths::from_slice(&scratch)
+                {
+                    cache.insert(&font_key, text, cw);
                 }
             }
         });
@@ -354,7 +347,7 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
         match src {
             WidthSource::Cached(ci) => cached_widths[ci].as_slice().get(i).copied().unwrap_or(prev),
             WidthSource::Measured(base) => {
-                clamp_prefix(measured.get(base + i).copied().unwrap_or(f64::from(prev)), prev)
+                measured.get(base + i).map_or(prev, |&raw| sanitize_prefix(raw, prev))
             }
         }
     };

@@ -14,6 +14,41 @@ pub(super) const MAX_WIDTH_CACHE_PREFIXES: usize = 32_768;
 /// dominate the cache budget.
 pub(super) const MAX_SINGLE_CACHED_PREFIXES: usize = 1024;
 
+/// Converts a Canvas 2D prefix width to `f32` without clamping decreasing values (preserving exact
+/// whole-word advances when contextual shaping or kerning narrows a prefix, e.g. `[10.0, 8.0]`),
+/// returning `fallback` only for non-finite values (including `f64` overflow to `f32::INFINITY`).
+#[inline]
+pub(super) fn sanitize_prefix(raw: f64, fallback: f32) -> f32 {
+    let w = raw as f32;
+    if w.is_finite() { w } else { fallback }
+}
+
+/// Converts a span's raw Canvas 2D prefix measurements into `out` when all `count` values are
+/// present and finite as `f32`, returning `false` (skipping cache insertion) otherwise.
+pub(super) fn collect_cacheable_prefixes(
+    measured: &[f64],
+    base: usize,
+    count: usize,
+    out: &mut Vec<f32>,
+) -> bool {
+    out.clear();
+    let Some(slice) = measured.get(base..base.saturating_add(count)) else {
+        return false;
+    };
+    if slice.len() != count {
+        return false;
+    }
+    out.reserve(count);
+    for &raw in slice {
+        let w = raw as f32;
+        if !w.is_finite() {
+            return false;
+        }
+        out.push(w);
+    }
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct FontKey {
     pub(super) font: String,
@@ -190,5 +225,32 @@ mod tests {
         assert_eq!((pcache.entries, pcache.total_prefixes), (fit, MAX_WIDTH_CACHE_PREFIXES));
         pcache.insert(&k, "next", CachedWidths::Single(2.0));
         assert_eq!((pcache.entries, pcache.total_prefixes), (1, 1));
+    }
+
+    #[test]
+    fn sanitize_and_collect_preserve_decreasing_prefixes_and_skip_non_finite() {
+        // Decreasing prefix `[10.0, 8.0]` (e.g. ligature/kerning narrowing) keeps total width 8.0.
+        let raw = [10.0_f64, 8.0];
+        let mut buf = Vec::new();
+        assert!(collect_cacheable_prefixes(&raw, 0, 2, &mut buf));
+        assert_eq!(buf, vec![10.0, 8.0]);
+        let mut before = 0.0f32;
+        let mut advances = Vec::new();
+        for &w in &buf {
+            advances.push(w - before);
+            before = w;
+        }
+        assert_eq!(advances, vec![10.0, -2.0]);
+        assert_eq!(advances.iter().sum::<f32>(), 8.0);
+
+        // Non-finite or truncated slices are rejected from caching, while `sanitize_prefix` falls back.
+        assert!(!collect_cacheable_prefixes(&[10.0, f64::NAN], 0, 2, &mut buf));
+        assert!(!collect_cacheable_prefixes(&[10.0, f64::INFINITY], 0, 2, &mut buf));
+        assert!(!collect_cacheable_prefixes(&[10.0, f64::MAX], 0, 2, &mut buf));
+        assert!(!collect_cacheable_prefixes(&[10.0], 0, 2, &mut buf));
+        assert_eq!(sanitize_prefix(8.0, 10.0), 8.0);
+        assert_eq!(sanitize_prefix(f64::NAN, 10.0), 10.0);
+        assert_eq!(sanitize_prefix(f64::INFINITY, 10.0), 10.0);
+        assert_eq!(sanitize_prefix(f64::MAX, 10.0), 10.0);
     }
 }
