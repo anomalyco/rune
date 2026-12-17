@@ -580,3 +580,154 @@ fn props_patch_json_distinguishes_omitted_null_and_value() {
     assert_eq!(again, patch);
     assert!(!round.contains("\"gap\""));
 }
+
+#[test]
+fn apply_ops_rolls_back_state_and_pending_tx_while_keeping_revision_monotonic() {
+    let mut store = TreeStore::default();
+    let tree = TreeSpec::new(n(1), NodeKind::Col)
+        .child(TreeSpec::new(n(2), NodeKind::Text).props(text_props("orig")))
+        .child(TreeSpec::new(n(3), NodeKind::TextInput).props(input_props("draft")));
+    store.replace_tree(tree).unwrap();
+    store.set_want_rects([n(2)]).unwrap();
+    assert!(!store.apply_op(&TreeOp::Blur).unwrap());
+    assert!(!store.apply_ops(&[]).unwrap());
+
+    let rev_before = store.revision();
+    let v1 = store.subtree_version(n(1));
+    let v2 = store.subtree_version(n(2));
+    let v3 = store.subtree_version(n(3));
+
+    let err = store
+        .apply_ops(&[
+            TreeOp::Create {
+                id: n(4),
+                kind: NodeKind::Box,
+                key: None,
+                props: NodeProps::default(),
+            },
+            TreeOp::SetText {
+                id: n(2),
+                text: "mutated".into(),
+            },
+            TreeOp::SetValue {
+                id: n(3),
+                value: "changed".into(),
+                ack_seq: None,
+                selection: None,
+            },
+            TreeOp::WantRects { ids: vec![n(4)] },
+            TreeOp::Focus {
+                id: n(3),
+                ring: true,
+            },
+            TreeOp::SetRoot { id: Some(n(999)) },
+        ])
+        .unwrap_err();
+    assert_eq!(
+        err,
+        PatchError::AtOp {
+            index: 5,
+            source: Box::new(PatchError::UnknownNode(n(999))),
+        }
+    );
+    assert!(store.revision() > rev_before);
+    assert_eq!(store.root(), Some(n(1)));
+    assert_eq!(store.len(), 3);
+    assert!(!store.contains(n(4)));
+    assert_eq!(store.props_of(n(2)).unwrap().text.as_deref(), Some("orig"));
+    assert_eq!(store.input_value(n(3)), Some("draft"));
+    assert!(store.wants_rect(n(2)));
+    assert!(!store.wants_rect(n(4)));
+    assert_eq!(store.subtree_version(n(1)), v1);
+    assert_eq!(store.subtree_version(n(2)), v2);
+    assert_eq!(store.subtree_version(n(3)), v3);
+    assert_eq!(store.drain_tx_cmds(), vec![crate::store::TxCmd::Blur]);
+
+    // Single-op fast path preserves `AtOp { index: 0, .. }` and leaves state/tx clean.
+    assert_eq!(
+        store.apply_ops(&[TreeOp::Focus {
+            id: n(999),
+            ring: false,
+        }]),
+        Err(PatchError::AtOp {
+            index: 0,
+            source: Box::new(PatchError::UnknownNode(n(999))),
+        })
+    );
+    assert!(store.drain_tx_cmds().is_empty());
+
+    // `max_ops_per_patch == 0` allows empty batches and rejects single-op batches.
+    let mut zero_cap = TreeStore::new(Limits {
+        max_ops_per_patch: 0,
+        ..Limits::default()
+    });
+    assert!(!zero_cap.apply_ops(&[]).unwrap());
+    assert_eq!(
+        zero_cap.apply_ops(&[TreeOp::Blur]),
+        Err(PatchError::LimitExceeded {
+            what: "patch ops",
+            limit: 0,
+        })
+    );
+}
+
+#[test]
+fn clear_drops_want_rects_and_controlled_input_syncs_max_len() {
+    let mut store = TreeStore::default();
+    assert!(!store.set_want_rects([n(42)]).unwrap());
+    assert!(store.wants_rect(n(42)));
+    assert!(store.apply_op(&TreeOp::Clear).unwrap());
+    assert!(!store.wants_rect(n(42)));
+    assert!(!store.apply_op(&TreeOp::Clear).unwrap());
+
+    let mut props = input_props("");
+    props.max_len = Some(3);
+    store
+        .apply_op(&TreeOp::Create {
+            id: n(1),
+            kind: NodeKind::TextInput,
+            key: None,
+            props,
+        })
+        .unwrap();
+    assert!(store.set_want_rects([n(1)]).unwrap());
+    assert_eq!(store.input(n(1)).unwrap().edit.max_len(), Some(3));
+    store.input_edit_mut(n(1)).unwrap().insert("abcdef");
+    assert_eq!(store.input_value(n(1)), Some("abc"));
+
+    store
+        .apply_op(&TreeOp::PatchProps {
+            id: n(1),
+            patch: PropsPatch {
+                max_len: PropChange::Set(5),
+                ..PropsPatch::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(store.input(n(1)).unwrap().edit.max_len(), Some(5));
+    store.input_edit_mut(n(1)).unwrap().insert("defg");
+    assert_eq!(store.input_value(n(1)), Some("abcde"));
+
+    store
+        .apply_op(&TreeOp::PatchProps {
+            id: n(1),
+            patch: PropsPatch {
+                max_len: PropChange::Clear,
+                ..PropsPatch::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(store.input(n(1)).unwrap().edit.max_len(), None);
+    store.input_edit_mut(n(1)).unwrap().insert("fg");
+    assert_eq!(store.input_value(n(1)), Some("abcdefg"));
+
+    let mut updated = input_props("abcdefg");
+    updated.max_len = Some(6);
+    store
+        .replace_tree(TreeSpec::new(n(1), NodeKind::TextInput).props(updated))
+        .unwrap();
+    assert_eq!(store.input(n(1)).unwrap().edit.max_len(), Some(6));
+
+    assert!(store.apply_op(&TreeOp::Clear).unwrap());
+    assert!(!store.wants_rect(n(1)));
+}

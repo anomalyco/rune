@@ -5,8 +5,8 @@ use super::{
 };
 use crate::{
     ClipMode, ColorSpec, CursorKind, EmbedEvent, HostCommand, InputModeKind, ItemsAlign, Justify,
-    NodeId, NodeKind, NodeProps, Patch, PropChange, PropsPatch, RoleKind, ScrollMode, TextAlign,
-    TreeOp, TreeSpec,
+    Limits, NodeId, NodeKind, NodeProps, Patch, PropChange, PropsPatch, RoleKind, ScrollMode,
+    TextAlign, TreeOp, TreeSpec,
 };
 
 fn round_trip<T>(value: &T) -> T
@@ -260,4 +260,137 @@ fn f32_boundaries_and_non_finite_rejection() {
     assert!(to_string(&ClipMode::Rounded { radius: f32::INFINITY }).is_err());
     assert!(from_str::<ClipMode>(r#"{"mode":"rounded","radius":1e308}"#).is_err());
     assert!(from_str::<HostCommand>("42").is_err());
+}
+
+#[test]
+fn default_max_depth_tree_spec_round_trips_and_rejects_over_budget() {
+    let depth = Limits::default().max_depth as u32;
+    let mut tree = TreeSpec::new(NodeId(depth), NodeKind::Text)
+        .key("leaf")
+        .props(NodeProps {
+            corners: Some([1.0, 2.0, 3.0, 4.0]),
+            ..NodeProps::default()
+        });
+    for id in (0..depth).rev() {
+        tree = TreeSpec::new(NodeId(id), NodeKind::Col).child(tree);
+    }
+
+    let raw_cmd = to_string(&HostCommand::ReplaceTree { tree }).expect("encode deep command");
+    let HostCommand::ReplaceTree { tree: decoded } =
+        from_str::<HostCommand>(&raw_cmd).expect("decode default max_depth command")
+    else {
+        panic!("expected replace_tree command");
+    };
+    let mut cur = &decoded;
+    for expected in 0..=depth {
+        assert_eq!(cur.id, NodeId(expected));
+        if expected == depth {
+            assert_eq!(cur.key.as_deref(), Some("leaf"));
+            assert_eq!(cur.props.corners, Some([1.0, 2.0, 3.0, 4.0]));
+            assert!(cur.children.is_empty());
+        } else {
+            assert_eq!(cur.children.len(), 1);
+            cur = &cur.children[0];
+        }
+    }
+
+    // Verify duplicate-field rejection when `TreeSpec::decode` is called directly without parser dedup.
+    for dup in [
+        r#"{"id":1,"id":2,"kind":"box"}"#,
+        r#"{"id":1,"kind":"box","kind":"col"}"#,
+        r#"{"id":1,"kind":"box","key":"a","key":"b"}"#,
+        r#"{"id":1,"kind":"box","props":{},"props":{}}"#,
+        r#"{"id":1,"kind":"col","children":[],"children":[]}"#,
+    ] {
+        let doc = parse_with(dup, ParseOptions::new()).expect("parse with duplicates allowed");
+        let err = TreeSpec::decode(doc.root()).expect_err(dup);
+        assert!(err.to_string().contains("duplicate field"), "{dup}: {err}");
+    }
+    assert!(from_str::<TreeSpec>(r#"{"id":1,"kind":"col","children":null}"#).is_err());
+    assert!(from_str::<TreeSpec>(r#"[1,"col",null,{},null]"#).is_err());
+
+    // Verify mixed object/positional branching with `children` before `id`/`kind`.
+    let branched_raw = concat!(
+        r#"{"children":[[2,"col",null,{},[[4,"text"],[5,"spacer"]]],"#,
+        r#"{"id":3,"kind":"box"}],"id":1,"kind":"col"}"#,
+    );
+    let branched: TreeSpec = from_str(branched_raw).expect("decode mixed object/positional tree");
+    let encoded_branched = to_string(&branched).expect("encode branched tree");
+    let reparsed_branched: TreeSpec = from_str(&encoded_branched).expect("reparse branched tree");
+    assert_eq!(reparsed_branched, branched);
+    assert_eq!(branched.children[0].children.len(), 2);
+    assert_eq!(branched.children[1].id, NodeId(3));
+
+    // Payloads exceeding the 512-container wire depth budget are rejected by `from_str`.
+    let mut over = String::new();
+    for _ in 0..=300 {
+        over.push_str(r#"{"id":1,"kind":"col","children":["#);
+    }
+    over.push_str(r#"{"id":2,"kind":"box"}"#);
+    for _ in 0..=300 {
+        over.push_str("]}");
+    }
+    assert!(from_str::<TreeSpec>(&over).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn deep_tree_spec_encode_decode_and_drop_on_small_stack() {
+    use std::fmt::Write as _;
+
+    const DEPTH: u32 = 2_000;
+
+    fn assert_chain(root: &TreeSpec) {
+        let mut cur = root;
+        for expected in 0..=DEPTH {
+            assert_eq!(cur.id, NodeId(expected));
+            if expected == DEPTH {
+                assert_eq!(cur.kind, NodeKind::Text);
+                assert!(cur.children.is_empty());
+            } else {
+                assert_eq!(cur.kind, NodeKind::Col);
+                assert_eq!(cur.children.len(), 1);
+                cur = &cur.children[0];
+            }
+        }
+    }
+
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let mut tree = TreeSpec::new(NodeId(DEPTH), NodeKind::Text);
+            for id in (0..DEPTH).rev() {
+                tree = TreeSpec::new(NodeId(id), NodeKind::Col).child(tree);
+            }
+            let raw = to_string(&tree).expect("encode deep TreeSpec");
+            let opts = ParseOptions::new()
+                .max_depth(DEPTH as usize * 2 + 16)
+                .reject_duplicate_keys(true);
+            let doc = parse_with(&raw, opts).expect("parse deep TreeSpec tape");
+            let decoded = TreeSpec::decode(doc.root()).expect("decode deep TreeSpec");
+            assert_chain(&decoded);
+            drop(decoded);
+            drop(doc);
+            drop(raw);
+            drop(tree);
+
+            let mut pos = String::new();
+            for id in 0..DEPTH {
+                write!(pos, r#"[{id},"col",null,{{}},["#).expect("write prefix");
+            }
+            let leaf_id = DEPTH;
+            write!(pos, r#"[{leaf_id},"text"]"#).expect("write leaf");
+            for _ in 0..DEPTH {
+                pos.push_str("]]");
+            }
+            let pos_doc = parse_with(&pos, opts).expect("parse deep positional TreeSpec tape");
+            let pos_decoded =
+                TreeSpec::decode(pos_doc.root()).expect("decode deep positional TreeSpec");
+            assert_chain(&pos_decoded);
+            drop(pos_decoded);
+        })
+        .expect("spawn 256 KiB stack thread");
+    handle
+        .join()
+        .expect("256 KiB stack thread completed without overflow");
 }
