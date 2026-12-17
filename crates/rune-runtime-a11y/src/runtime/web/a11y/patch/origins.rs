@@ -2,11 +2,10 @@
 //!
 //! When scroll anchoring absorbs a prepend or above-viewport resize of `Δ`, both the scroller's
 //! raw scroll offset and its staying direct children move by `+Δ` in unscrolled content space.
-//! Storing `base: [f64; 2]` per scroller lets `PatchState` emit `sc = raw_scroll - base` and
-//! direct children at `r[0..2] = (raw_rect[0..2] - scroller_rect[0..2]) - base` (computed in
-//! `f64` before rounding to `0.1 px`), keeping screen-space coordinates unchanged through
-//! `bridge.js`'s existing `translate3d(-sc[0], -sc[1], 0)` wrapper with zero DOM writes on
-//! staying rows and zero wire schema or `bridge.js` changes.
+//! Storing `base: [f64; 2]` per scroller lets `PatchState` subtract `base` from the already
+//! tenth-rounded `f64` values of `sc` and `round1(child - parent)` so `json_f32_1(r) - json_f32_1(sc)`
+//! matches the unshifted snapshot identically whenever `|rebased| <= MAX_REBASED_COORD`, with zero
+//! DOM writes on staying rows and zero wire schema or `bridge.js` changes.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use super::super::round1;
@@ -17,16 +16,17 @@ use crate::runtime::HashMap;
 const MAX_SCROLL_ORIGIN: f64 = 1_000_000.0;
 /// `f32` half-ULP stays strictly below `0.05` up to `2^20` (`1_048_576`), so capping rebased
 /// coordinates at `524_288` keeps `json_f32_1(round1_f64(x) as f32) == round1_f64(x)` exact.
-pub(super) const MAX_REBASED_COORD: f64 = 524_288.0;
+const MAX_REBASED_COORD: f64 = 524_288.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ScrollOrigin {
     pub(super) base: [f64; 2],
     pub(super) raw_scroll: [f64; 2],
+    pub(super) raw_rect: [f32; 2],
 }
 
 #[inline]
-pub(super) fn round1_f64(v: f64) -> f64 {
+fn round1_f64(v: f64) -> f64 {
     let r = (v * 10.0).round() / 10.0;
     if r == 0.0 { 0.0 } else { r }
 }
@@ -42,7 +42,12 @@ fn pair_finite_f64([x, y]: [f64; 2]) -> bool {
 }
 
 #[inline]
-pub(super) fn base_valid(b: [f64; 2], next_sc: [f64; 2]) -> bool {
+fn raw_rel_tenth(val: f32, parent: f32) -> f64 {
+    round1_f64(f64::from(clean_zero(round1(val - parent))))
+}
+
+#[inline]
+fn base_valid(b: [f64; 2], next_sc: [f64; 2]) -> bool {
     pair_finite_f64(b)
         && b[0].abs() <= MAX_SCROLL_ORIGIN
         && b[1].abs() <= MAX_SCROLL_ORIGIN
@@ -51,11 +56,26 @@ pub(super) fn base_valid(b: [f64; 2], next_sc: [f64; 2]) -> bool {
 }
 
 #[inline]
+pub(super) fn coord_pair_in_range(
+    child_rect: [f32; 4],
+    parent_rect: [f32; 2],
+    base: [f64; 2],
+) -> bool {
+    let rx = raw_rel_tenth(child_rect[0], parent_rect[0]);
+    let ry = raw_rel_tenth(child_rect[1], parent_rect[1]);
+    rx.is_finite()
+        && ry.is_finite()
+        && (rx - base[0]).abs() <= MAX_REBASED_COORD
+        && (ry - base[1]).abs() <= MAX_REBASED_COORD
+}
+
+#[inline]
 pub(super) fn shifted_coord(val: f32, parent: f32, base: f64) -> f32 {
+    let raw = clean_zero(round1(val - parent));
     if base == 0.0 {
-        clean_zero(round1(val - parent))
+        raw
     } else {
-        clean_zero(round1_f64((f64::from(val) - f64::from(parent)) - base) as f32)
+        clean_zero(round1_f64(round1_f64(f64::from(raw)) - base) as f32)
     }
 }
 
@@ -93,8 +113,8 @@ pub(super) fn shift_scroll(scroll: Option<[f32; 2]>, base: [f64; 2]) -> Option<[
             [clean_zero(x), clean_zero(y)]
         } else {
             [
-                clean_zero(round1_f64(f64::from(x) - base[0]) as f32),
-                clean_zero(round1_f64(f64::from(y) - base[1]) as f32),
+                clean_zero(round1_f64(round1_f64(f64::from(x)) - base[0]) as f32),
+                clean_zero(round1_f64(round1_f64(f64::from(y)) - base[1]) as f32),
             ]
         }
     })
@@ -174,9 +194,35 @@ impl<'a> Iterator for CachedGapDirectChildren<'a> {
     }
 }
 
+/// Validates direct children of a reused span against an active `scroll_origins` entry. Returns
+/// `true` if the origin was removed because a child exceeded [`MAX_REBASED_COORD`].
+pub(super) fn validate_reused_span(
+    items: &[CachedItem],
+    sp: &ReusedItemSpan,
+    p_idx: usize,
+    scroll_origins: &mut HashMap<String, ScrollOrigin>,
+) -> bool {
+    let pk: &str = &items[p_idx].key;
+    let Some(o) = scroll_origins.get(pk).copied() else {
+        return false;
+    };
+    if o.base == [0.0, 0.0] {
+        return false;
+    }
+    let prect = [items[p_idx].item.rect[0], items[p_idx].item.rect[1]];
+    for ni in sp.new_start..sp.new_start + sp.len {
+        if items[ni].parent == Some(p_idx) && !coord_pair_in_range(items[ni].item.rect, prect, o.base)
+        {
+            scroll_origins.remove(pk);
+            return true;
+        }
+    }
+    false
+}
+
 /// Updates `scroll_origins[key]` for a single scroller with zero heap allocations on non-rebasing
-/// calls. Returns `true` iff its emitted `base` changed (including reset when leaving `f32`
-/// exact-tenth precision range or losing `item.scroll`).
+/// calls. Returns `true` iff its emitted `base` changed (including reset when any inspected child
+/// or scroll offset leaves the exact `f32` tenth-rounding range, or when `item.scroll` clears).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_scroller<'a, I, F>(
     key: &str,
@@ -195,12 +241,12 @@ where
     let Some(next_sc_f32) = next_sc else {
         return scroll_origins.remove(key).is_some_and(|o| o.base != [0.0, 0.0]);
     };
-    let next_sc = [
+    let next_sc = quantize_pair_f64([
         f64::from(clean_zero(next_sc_f32[0])),
         f64::from(clean_zero(next_sc_f32[1])),
-    ];
+    ]);
     if !pair_finite_f64(next_sc) {
-        return false;
+        return scroll_origins.remove(key).is_some_and(|o| o.base != [0.0, 0.0]);
     }
     let Some(prev_sent_sc) = sent.get(key).and_then(|e| e.item.scroll()) else {
         return scroll_origins.remove(key).is_some_and(|o| o.base != [0.0, 0.0]);
@@ -208,17 +254,33 @@ where
     let prev_entry = scroll_origins.get(key).copied();
     let old_base = prev_entry.map_or([0.0, 0.0], |o| o.base);
     let prev_raw_sc = prev_entry.map_or(
-        [f64::from(prev_sent_sc[0]), f64::from(prev_sent_sc[1])],
+        quantize_pair_f64([f64::from(prev_sent_sc[0]), f64::from(prev_sent_sc[1])]),
         |o| o.raw_scroll,
     );
     let delta = quantize_pair_f64([next_sc[0] - prev_raw_sc[0], next_sc[1] - prev_raw_sc[1]]);
     if delta == [0.0, 0.0] {
-        if old_base != [0.0, 0.0] && !base_valid(old_base, next_sc) {
-            scroll_origins.remove(key);
-            return true;
-        }
-        if let Some(o) = scroll_origins.get_mut(key) {
-            o.raw_scroll = next_sc;
+        if old_base != [0.0, 0.0] {
+            let mut ok = base_valid(old_base, next_sc);
+            if ok {
+                for (_, crect) in direct_children {
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    {
+                        *probed += 1;
+                    }
+                    if !coord_pair_in_range(crect, parent_rect, old_base) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                scroll_origins.remove(key);
+                return true;
+            }
+            if let Some(o) = scroll_origins.get_mut(key) {
+                o.raw_scroll = next_sc;
+                o.raw_rect = parent_rect;
+            }
         }
         return false;
     }
@@ -229,6 +291,7 @@ where
     let mut keep_same = 0usize;
     let mut keep_c1 = 0usize;
     let mut keep_c2 = 0usize;
+    let mut any_non_finite = false;
     let (mut min_rx, mut max_rx) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_ry, mut max_ry) = (f64::INFINITY, f64::NEG_INFINITY);
 
@@ -237,13 +300,15 @@ where
         {
             *probed += 1;
         }
-        let rx = f64::from(crect[0]) - f64::from(parent_rect[0]);
-        let ry = f64::from(crect[1]) - f64::from(parent_rect[1]);
+        let rx = raw_rel_tenth(crect[0], parent_rect[0]);
+        let ry = raw_rel_tenth(crect[1], parent_rect[1]);
         if rx.is_finite() && ry.is_finite() {
             min_rx = min_rx.min(rx);
             max_rx = max_rx.max(rx);
             min_ry = min_ry.min(ry);
             max_ry = max_ry.max(ry);
+        } else {
+            any_non_finite = true;
         }
         let Some(prev_c) = sent.get(ckey) else {
             continue;
@@ -261,11 +326,9 @@ where
                 keep_c2 += 1;
             }
         } else {
-            // Also test the first mismatched child's shift so simultaneous scroll + prepend
-            // (where `delta_sc != delta_row`) still rebases to the shared child shift.
             let dr = quantize_pair_f64([
-                rx - old_base[0] - f64::from(prev_xy[0]),
-                ry - old_base[1] - f64::from(prev_xy[1]),
+                rx - old_base[0] - round1_f64(f64::from(prev_xy[0])),
+                ry - old_base[1] - round1_f64(f64::from(prev_xy[1])),
             ]);
             let b2 = quantize_pair_f64([old_base[0] + dr[0], old_base[1] + dr[1]]);
             if dr != [0.0, 0.0] && b2 != old_base && b2 != cand1 && base_valid(b2, next_sc) {
@@ -278,11 +341,12 @@ where
     }
 
     let children_fit = |b: [f64; 2]| {
-        min_rx > max_rx
-            || ((min_rx - b[0]).abs() <= MAX_REBASED_COORD
-                && (max_rx - b[0]).abs() <= MAX_REBASED_COORD
-                && (min_ry - b[1]).abs() <= MAX_REBASED_COORD
-                && (max_ry - b[1]).abs() <= MAX_REBASED_COORD)
+        !any_non_finite
+            && (min_rx > max_rx
+                || ((min_rx - b[0]).abs() <= MAX_REBASED_COORD
+                    && (max_rx - b[0]).abs() <= MAX_REBASED_COORD
+                    && (min_ry - b[1]).abs() <= MAX_REBASED_COORD
+                    && (max_ry - b[1]).abs() <= MAX_REBASED_COORD))
     };
     let c1_count = if cand1_valid && children_fit(cand1) { keep_c1 } else { 0 };
     let c2_count = if cand2.is_some_and(children_fit) { keep_c2 } else { 0 };
@@ -302,6 +366,7 @@ where
                     ScrollOrigin {
                         base: new_base,
                         raw_scroll: next_sc,
+                        raw_rect: parent_rect,
                     },
                 );
             }
@@ -309,12 +374,13 @@ where
         }
     }
 
-    if old_base != [0.0, 0.0] && !base_valid(old_base, next_sc) {
+    if old_base != [0.0, 0.0] && (!base_valid(old_base, next_sc) || !children_fit(old_base)) {
         scroll_origins.remove(key);
         return true;
     }
     if let Some(o) = scroll_origins.get_mut(key) {
         o.raw_scroll = next_sc;
+        o.raw_rect = parent_rect;
     }
     false
 }

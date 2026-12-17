@@ -7,8 +7,8 @@ use rune_json::{Value, json};
 
 use super::super::tree::cache::{CachedBuf, CachedItem, MirrorTreeCache, ReusedItemSpan};
 use super::origins::{
-    ScrollOrigin, base_of, cached_gap_direct_children, effective_origin_f64, evaluate_scroller,
-    prune_scroll_origins,
+    ScrollOrigin, base_of, cached_gap_direct_children, coord_pair_in_range, effective_origin_f64,
+    evaluate_scroller, prune_scroll_origins, validate_reused_span,
 };
 use super::{DiffScratch, OrderEntry, PatchState, SentEntry, SentItem, build_patch_value};
 use crate::runtime::HashMap;
@@ -206,9 +206,11 @@ impl PatchState {
                     || (!self.scroll_origins.is_empty() && self.scroll_origins.contains_key(key))
                 {
                     let orders = &self.orders;
-                    origins_changed |= evaluate_scroller(
+                    let prect = [ci.item.rect[0], ci.item.rect[1]];
+                    let rect_moved = self.scroll_origins.get(key).is_some_and(|o| o.raw_rect != prect);
+                    let base_changed = evaluate_scroller(
                         key,
-                        [ci.item.rect[0], ci.item.rect[1]],
+                        prect,
                         ci.item.scroll,
                         &self.sent,
                         &mut self.scroll_origins,
@@ -221,9 +223,41 @@ impl PatchState {
                         #[cfg(any(test, feature = "test-helpers"))]
                         &mut self.last_stats.origin_children_probed,
                     );
+                    origins_changed |= base_changed;
+                    if (rect_moved || base_changed) && self.scroll_origins.contains_key(key) {
+                        for sp in spans {
+                            if sp.new_outer_parent == Some(idx)
+                                && validate_reused_span(items, sp, idx, &mut self.scroll_origins)
+                            {
+                                origins_changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !self.scroll_origins.is_empty() && let Some(p_idx) = ci.parent {
+                    let pk: &str = &items[p_idx].key;
+                    if let Some(o) = self.scroll_origins.get(pk)
+                        && o.base != [0.0, 0.0]
+                        && !coord_pair_in_range(
+                            ci.item.rect,
+                            [items[p_idx].item.rect[0], items[p_idx].item.rect[1]],
+                            o.base,
+                        )
+                    {
+                        self.scroll_origins.remove(pk);
+                        origins_changed = true;
+                    }
                 }
                 true
             });
+            if !self.scroll_origins.is_empty() {
+                for sp in spans {
+                    if !sp.parent_same && let Some(p_idx) = sp.new_outer_parent {
+                        origins_changed |= validate_reused_span(items, sp, p_idx, &mut self.scroll_origins);
+                    }
+                }
+            }
             if origins_changed {
                 return self.diff_cached_full(next, root_dir, root_lang, field_labels, false);
             }

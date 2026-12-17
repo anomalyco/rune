@@ -103,8 +103,8 @@ impl MirrorModel {
             let (bn, bxy, bsc) = strip(b_val, b_sc);
             assert_eq!(asc, bsc, "{label}: sc presence mismatch on {key}");
             assert_eq!(an, bn, "{label}: node mismatch on {key}");
-            // `0.11` allows a single `0.1 px` `round1` sign-crossing midpoint; non-scrollers are exact.
-            let tol = if a_sc.is_some() { 0.11 } else { 0.0 };
+            // `1e-3` allows only `f64` subtraction noise; any `0.1 px` drift fails.
+            let tol = if a_sc.is_some() { 1e-3 } else { 0.0 };
             assert!(
                 (axy[0] - bxy[0]).abs() <= tol && (axy[1] - bxy[1]).abs() <= tol,
                 "{label}: position mismatch on {key}: {axy:?} vs {bxy:?}",
@@ -475,7 +475,7 @@ fn differential_random_patch_sequences_match_full_rebuild() {
         for (k, pr) in &pb {
             let fr = &fb[k];
             assert!(
-                (pr[0] - fr[0]).abs() <= 0.15 && (pr[1] - fr[1]).abs() <= 0.15 && pr[2] == fr[2] && pr[3] == fr[3],
+                (pr[0] - fr[0]).abs() <= 1e-3 && (pr[1] - fr[1]).abs() <= 1e-3 && pr[2] == fr[2] && pr[3] == fr[3],
                 "step {step}: screen bounds diverged on {k}: {pr:?} vs {fr:?}",
             );
         }
@@ -980,4 +980,14 @@ fn scroll_origin_f64_precision_and_candidate_overcount() {
     if let Some(p) = st3.diff(&h1) { m3.apply_patch(&p); }
     assert_eq!(st3.scroll_origin("div:#0/p"), None);
     m3.assert_canonical_eq(&MirrorModel::from_full(&h1), "overcount");
+
+    // Existing base=-500000 with py=sy=0: newly mounted cy=550000.2 must reset base (not emit 550000.3).
+    let (mut st4, mut m4) = (PatchState::default(), MirrorModel::default());
+    m4.apply_patch(&st4.diff(&make(0.0, 500_000.0, &[500_040.0, 500_080.0, 500_120.0])).unwrap());
+    if let Some(p) = st4.diff(&make(0.0, 0.0, &[40.0, 80.0, 120.0])) { m4.apply_patch(&p); }
+    assert_eq!(st4.scroll_origin("div:#0/p"), Some([0.0, -500_000.0]));
+    let e2 = make(0.0, 0.0, &[40.0, 80.0, 120.0, 550_000.2]);
+    m4.apply_patch(&st4.diff(&e2).expect("reset patch"));
+    assert_eq!(st4.scroll_origin("div:#0/p"), None);
+    m4.assert_canonical_eq(&MirrorModel::from_full(&e2), "existing-base-child-overflow");
 }

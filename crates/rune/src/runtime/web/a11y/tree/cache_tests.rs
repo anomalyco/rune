@@ -105,7 +105,7 @@ impl MirrorModel {
             let ((an, axy, asc), (bn, bxy, bsc)) = (strip(a_val, a_sc), strip(b_val, b_sc));
             assert_eq!(asc, bsc, "{label}: sc presence mismatch on {key}");
             assert_eq!(an, bn, "{label}: node mismatch on {key}");
-            let tol = if a_sc.is_some() { 0.15 } else { 0.0 };
+            let tol = if a_sc.is_some() { 1e-3 } else { 0.0 };
             assert!((axy[0] - bxy[0]).abs() <= tol && (axy[1] - bxy[1]).abs() <= tol, "{label}: pos mismatch on {key}: {axy:?} vs {bxy:?}");
         }
     }
