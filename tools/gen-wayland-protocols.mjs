@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Offline Wayland XML -> Rust protocol bindings generator for `crates/rune-core/src/linux_wayland/proto/`.
+// Offline Wayland XML -> Rust protocol bindings generator for `crates/rune-wayland/src/proto/`.
 //
 // Zero npm dependencies. Run manually only when updating or adding a Wayland protocol XML:
 //   bun tools/gen-wayland-protocols.mjs <xml-root-dir-or-cargo-registry-src>
@@ -76,7 +76,7 @@ const BUCKETS = {
   ],
 };
 
-// 8 core desktop protocols (38 interfaces) enabled by `rune-core`'s `wayland-core` feature.
+// 8 core desktop protocols (38 interfaces) enabled by `rune-wayland`'s `wayland-core` feature.
 // The remaining 22 protocols (55 interfaces) in `TARGET_XMLS` are gated behind `wayland`.
 const CORE_PROTOCOLS = new Set([
   "wayland.xml",
@@ -467,7 +467,7 @@ function emitInterface(iface) {
 
 function main() {
   const args = process.argv.slice(2);
-  let outDir = resolve("crates/rune-core/src/linux_wayland/proto");
+  let outDir = resolve("crates/rune-wayland/src/proto");
   const roots = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--out") outDir = resolve(args[++i]);
@@ -538,10 +538,10 @@ function main() {
     "use std::sync::Arc;",
     "",
     "use super::all;",
-    "use crate::linux_wayland::ffi::{self, SyncSlice, WlInterface, WlMessage};",
-    "use crate::linux_wayland::macros::{wl_bits, wl_enum, wl_proxy_struct};",
-    "use crate::linux_wayland::queue::{Connection, QueueHandle};",
-    "use crate::linux_wayland::types::{",
+    "use crate::ffi::{self, SyncSlice, WlInterface, WlMessage};",
+    "use crate::macros::{wl_bits, wl_enum, wl_proxy_struct};",
+    "use crate::queue::{Connection, QueueHandle};",
+    "use crate::types::{",
     "    Arg, ArgType, Dispatch, DispatchError, Interface, MessageDesc, ObjectData, ObjectId, Proxy, RawMessage,",
     "    SendArg, WEnum, bad_message, sender_proxy, take_opt_proxy, take_proxy, to_cstring,",
     "};",
@@ -611,7 +611,7 @@ function main() {
     "}",
     "",
     `#[cfg(test)]`,
-    `pub(crate) static ALL_INTERFACES: &[&crate::linux_wayland::types::Interface] = &[`,
+    `pub(crate) static ALL_INTERFACES: &[&crate::types::Interface] = &[`,
     allIfaces,
     `];`,
     "",

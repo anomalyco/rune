@@ -8,12 +8,12 @@
 
 use std::sync::Arc;
 
-use rune_core::linux_wayland::backend::ObjectId;
-use rune_core::linux_wayland::Proxy;
-use rune_core::linux_wayland::protocol::wl_region::WlRegion;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
-use rune_core::linux_wayland::plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
+use rune_wayland::backend::ObjectId;
+use rune_wayland::Proxy;
+use rune_wayland::protocol::wl_region::WlRegion;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
+use rune_wayland::plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use super::policy::{BlurSync, SurfaceBlurTracker, WaylandBackdropInputs, WaylandBlurSeam};

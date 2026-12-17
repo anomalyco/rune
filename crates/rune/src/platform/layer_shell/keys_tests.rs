@@ -4,7 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
-use rune_core::linux_wayland::{Connection, Proxy};
+use rune_wayland::{Connection, Proxy};
 use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 
 use crate::el::Align;

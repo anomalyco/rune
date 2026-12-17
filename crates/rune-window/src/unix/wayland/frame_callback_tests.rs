@@ -7,11 +7,11 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
-use rune_core::linux_wayland::protocol::{
+use rune_wayland::protocol::{
     wl_callback, wl_display, wl_pointer, wl_registry, wl_seat, wl_surface,
 };
-use rune_core::linux_wayland::xdg::shell::client::{xdg_surface, xdg_toplevel};
-use rune_core::linux_wayland::{Connection, ObjectId, Proxy};
+use rune_wayland::xdg::shell::client::{xdg_surface, xdg_toplevel};
+use rune_wayland::{Connection, ObjectId, Proxy};
 
 use crate::event::WindowEvent;
 use crate::unix::QueuedEvent;

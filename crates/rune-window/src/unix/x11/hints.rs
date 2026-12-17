@@ -1,6 +1,6 @@
 //! X11 `WM_NORMAL_HINTS` DPI math, Motif decoration hints, and EWMH property helpers.
 
-use rune_core::linux_x11::{XcbConn, xproto::{self, PropMode}};
+use rune_x11::{XcbConn, xproto::{self, PropMode}};
 
 use crate::dpi::{Size, validate_scale_factor};
 use crate::icon::Icon;

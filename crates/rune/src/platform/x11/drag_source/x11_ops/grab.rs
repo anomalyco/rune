@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, XcbConn,
     xproto::{
         AtomEnum, CreateWindowAux, EventMask, GrabMode, GrabStatus, KeyButMask, PropMode,

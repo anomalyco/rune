@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use rune_core::linux_wayland::{Connection, Dispatch, QueueHandle};
-use rune_core::linux_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::{
+use rune_wayland::{Connection, Dispatch, QueueHandle};
+use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::{
     self, ZwpPointerGesturePinchV1,
 };
-use rune_core::linux_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::{
+use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::{
     self, ZwpPointerGesturesV1,
 };
 

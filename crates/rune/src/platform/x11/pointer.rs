@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-use rune_core::linux_x11::{self as x11, Event, XcbConn, xinput::{Device, EventMask, XIEventMask}};
+use rune_x11::{self as x11, Event, XcbConn, xinput::{Device, EventMask, XIEventMask}};
 
 pub(crate) struct MouseWatch {
     connection: Arc<XcbConn>,

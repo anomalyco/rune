@@ -129,7 +129,7 @@ pub(crate) fn choose_drag_visual(
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(super) mod window {
-    use rune_core::linux_x11::{
+    use rune_x11::{
         ConnectionError, XcbConn,
         shape::{SK, SO},
         xproto::{

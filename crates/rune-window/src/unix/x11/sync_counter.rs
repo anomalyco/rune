@@ -1,6 +1,6 @@
 //! EWMH §6.2 `_NET_WM_SYNC_REQUEST_COUNTER` state machine (`XSync >= 3.0`).
 
-use rune_core::linux_x11::{XcbConn, sync, xproto::{self, PropMode}};
+use rune_x11::{XcbConn, sync, xproto::{self, PropMode}};
 
 use super::atoms::Atoms;
 

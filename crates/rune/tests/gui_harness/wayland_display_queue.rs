@@ -18,10 +18,10 @@ mod wayland {
     use std::time::Duration;
     use rune::{App, AppSpec, CpuFirst, DisplayQueueWatch, el};
     use rune::raw_window_handle::RawDisplayHandle;
-    use rune_core::linux_wayland::backend::Backend;
-    use rune_core::linux_wayland::protocol::wl_callback::{self, WlCallback};
-    use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
-    use rune_core::linux_wayland::{Connection, Dispatch, QueueHandle};
+    use rune_wayland::backend::Backend;
+    use rune_wayland::protocol::wl_callback::{self, WlCallback};
+    use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+    use rune_wayland::{Connection, Dispatch, QueueHandle};
 
     #[derive(Default)]
     struct WlState {
@@ -45,7 +45,7 @@ mod wayland {
 
     struct Substrate {
         _conn: Connection,
-        queue: rune_core::linux_wayland::EventQueue<WlState>,
+        queue: rune_wayland::EventQueue<WlState>,
         state: WlState,
         _reg: WlRegistry,
         _cb: WlCallback,

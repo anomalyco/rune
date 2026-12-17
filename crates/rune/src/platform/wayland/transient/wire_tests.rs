@@ -7,14 +7,14 @@ use std::time::Duration;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
-use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
-use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
-use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
-use rune_core::linux_wayland::xdg::shell::client::xdg_surface::{self, XdgSurface};
-use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
-use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use rune_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_compositor::WlCompositor;
+use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_wayland::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use rune_wayland::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
+use rune_wayland::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use super::{RawParent, attach_raw, has_controller, is_display_dead, mark_display_dead, shutdown};
 use crate::platform::wayland::wire_test_support::{push_str, push_u32, send_done, send_msg, u32_at};

@@ -8,11 +8,11 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use rune_core::linux_wayland::globals::registry_queue_init;
-use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
-use rune_core::linux_wayland::protocol::wl_keyboard;
-use rune_core::linux_wayland::protocol::wl_seat;
-use rune_core::linux_wayland::{Connection, Proxy};
+use rune_wayland::globals::registry_queue_init;
+use rune_wayland::protocol::wl_compositor::WlCompositor;
+use rune_wayland::protocol::wl_keyboard;
+use rune_wayland::protocol::wl_seat;
+use rune_wayland::{Connection, Proxy};
 use winit::event::{DeviceId, ElementState, Ime, KeyEvent as WinitKeyEvent, WindowEvent};
 use winit::keyboard::{Key as WinitKey, KeyCode, KeyLocation, NativeKey, PhysicalKey};
 

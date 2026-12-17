@@ -269,9 +269,9 @@ fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_close
     use std::io::Read;
     use std::os::unix::net::UnixStream;
     use std::ptr::NonNull;
-    use rune_core::linux_wayland::backend::Backend;
-    use rune_core::linux_wayland::protocol::wl_callback::{self, WlCallback};
-    use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+    use rune_wayland::backend::Backend;
+    use rune_wayland::protocol::wl_callback::{self, WlCallback};
+    use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
     use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
     use crate::el::Align;
     use crate::overlay::{Placement, ScreenEdge};
@@ -450,7 +450,7 @@ fn watch_exits_after_one_wake_on_closed_socket() -> std::io::Result<()> {
 fn display_error_reports_dead_connection_and_none_when_live() -> std::io::Result<()> {
     use std::os::unix::net::UnixStream;
     use std::ptr::NonNull;
-    use rune_core::linux_wayland::{Connection, Proxy};
+    use rune_wayland::{Connection, Proxy};
     use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 
     let (client, _server) = UnixStream::pair()?;
@@ -535,7 +535,7 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
     use std::ptr::NonNull;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
-    use rune_core::linux_wayland::{Connection, Proxy};
+    use rune_wayland::{Connection, Proxy};
     use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
     use crate::el::Align;
     use crate::overlay::{Placement, ScreenEdge};
@@ -657,7 +657,7 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
 
 #[test]
 fn layer_shell_maps_diagonal_and_bidirectional_resize_cursors() {
-    use rune_core::linux_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
+    use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
     use crate::el::Cursor;
     assert_eq!(super::shape(Cursor::ResizeColumn), Shape::ColResize);
     assert_eq!(super::shape(Cursor::ResizeRow), Shape::RowResize);
@@ -679,7 +679,7 @@ fn layer_shell_maps_diagonal_and_bidirectional_resize_cursors() {
 fn layer_surface_fail_connection_populates_close_reason_once() -> std::io::Result<()> {
     use std::os::unix::net::UnixStream;
     use std::ptr::NonNull;
-    use rune_core::linux_wayland::{Connection, Proxy};
+    use rune_wayland::{Connection, Proxy};
     use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 
     let (client, server) = UnixStream::pair()?;
@@ -713,7 +713,7 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
     use std::os::unix::net::UnixStream;
     use std::ptr::NonNull;
     use std::sync::{Arc, Mutex};
-    use rune_core::linux_wayland::{Connection, Proxy};
+    use rune_wayland::{Connection, Proxy};
     use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
     use crate::el::Align;
     use crate::overlay::{Placement, ScreenEdge};
@@ -886,7 +886,7 @@ fn request_frame_reports_done_id_in_changes_only_after_compositor_answers() -> s
     use std::os::unix::net::UnixStream;
     use std::ptr::NonNull;
     use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
-    use rune_core::linux_wayland::{Connection, Proxy};
+    use rune_wayland::{Connection, Proxy};
 
     let (client, server) = UnixStream::pair()?;
     let mut server_tx = server.try_clone()?;

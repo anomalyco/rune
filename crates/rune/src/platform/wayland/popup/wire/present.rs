@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use rune_core::linux_wayland::Proxy;
+use rune_wayland::Proxy;
 
 use super::super::positioner::{
     FRACTIONAL_SCALE_DENOMINATOR, ParentGeometry, XDG_SHELL_V3, XdgPositionerParams,

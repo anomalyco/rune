@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use rune_core::linux_x11::{CURRENT_TIME, xinput::Fp3232};
+use rune_x11::{CURRENT_TIME, xinput::Fp3232};
 
 use crate::dpi::{LogicalSize, PhysicalSize, Size};
 use crate::event::{Modifiers, WindowEvent};

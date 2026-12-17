@@ -2,12 +2,12 @@
 
 use std::sync::atomic::Ordering;
 
-use rune_core::linux_wayland::protocol::wl_output::{self, Mode, Transform, WlOutput};
-use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
-use rune_core::linux_wayland::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::{
+use rune_wayland::protocol::wl_output::{self, Mode, Transform, WlOutput};
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use rune_wayland::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::{
     self, ZxdgOutputManagerV1,
 };
-use rune_core::linux_wayland::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
+use rune_wayland::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
 
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeInfo};

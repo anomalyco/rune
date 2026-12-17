@@ -13,22 +13,22 @@ use std::sync::{Arc, mpsc};
 
 use rune_core::fx::FxHashMap;
 
-use rune_core::linux_wayland::backend::Backend;
-use rune_core::linux_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use rune_core::linux_wayland::protocol::wl_buffer::{self, WlBuffer};
-use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
-use rune_core::linux_wayland::protocol::wl_data_device::{self, WlDataDevice};
-use rune_core::linux_wayland::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
-use rune_core::linux_wayland::protocol::wl_data_offer::{self, WlDataOffer};
-use rune_core::linux_wayland::protocol::wl_data_source::{self, WlDataSource};
-use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
-use rune_core::linux_wayland::protocol::wl_seat::{self, WlSeat};
-use rune_core::linux_wayland::protocol::wl_shm::{self, WlShm};
-use rune_core::linux_wayland::protocol::wl_shm_pool::{self, WlShmPool};
-use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
-use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
-use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
-use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
+use rune_wayland::backend::Backend;
+use rune_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_buffer::{self, WlBuffer};
+use rune_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_wayland::protocol::wl_data_device::{self, WlDataDevice};
+use rune_wayland::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
+use rune_wayland::protocol::wl_data_offer::{self, WlDataOffer};
+use rune_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_wayland::protocol::wl_seat::{self, WlSeat};
+use rune_wayland::protocol::wl_shm::{self, WlShm};
+use rune_wayland::protocol::wl_shm_pool::{self, WlShmPool};
+use rune_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use std::borrow::Cow;
 
@@ -494,7 +494,7 @@ impl Dispatch<WlDataDevice, u32> for QueueState {
         }
     }
 
-    rune_core::linux_wayland::event_created_child!(QueueState, WlDataDevice, [
+    rune_wayland::event_created_child!(QueueState, WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
     ]);
 }
@@ -654,7 +654,7 @@ impl Controller {
         seat: u32,
         serial: u32,
         origin_surface: SurfaceId,
-        origin_obj_id: rune_core::linux_wayland::backend::ObjectId,
+        origin_obj_id: rune_wayland::backend::ObjectId,
         within_app: bool,
         offers: Vec<OfferedMime>,
         actions_mask: u32,

@@ -10,15 +10,15 @@ use std::cell::RefCell;
 
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rune_core::fx::FxHashMap;
-use rune_core::linux_wayland::backend::{Backend, ObjectId};
-use rune_core::linux_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use rune_core::linux_wayland::wp::presentation_time::client::wp_presentation::{
+use rune_wayland::backend::{Backend, ObjectId};
+use rune_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_wayland::wp::presentation_time::client::wp_presentation::{
     self, WpPresentation,
 };
-use rune_core::linux_wayland::wp::presentation_time::client::wp_presentation_feedback::{
+use rune_wayland::wp::presentation_time::client::wp_presentation_feedback::{
     self, WpPresentationFeedback,
 };
 

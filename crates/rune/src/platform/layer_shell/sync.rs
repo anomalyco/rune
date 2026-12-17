@@ -5,9 +5,9 @@
 //! callback on a private event queue lets winit's `wake_on_wayland_read` wake the event loop
 //! when the answer lands, even when no layer surface is shown.
 
-use rune_core::linux_wayland::backend::Backend;
-use rune_core::linux_wayland::protocol::wl_callback::{self, WlCallback};
-use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_wayland::backend::Backend;
+use rune_wayland::protocol::wl_callback::{self, WlCallback};
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use winit::raw_window_handle::WaylandDisplayHandle;
 
 use super::super::layer_shell_machine::connection;

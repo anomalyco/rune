@@ -2,20 +2,20 @@
 //! `xdg_positioner` enum translation helpers.
 
 use rune_core::fx::{FxHashMap, FxHashSet};
-use rune_core::linux_wayland::backend::Backend;
-use rune_core::linux_wayland::globals::GlobalList;
-use rune_core::linux_wayland::protocol::wl_callback::WlCallback;
-use rune_core::linux_wayland::protocol::wl_keyboard::WlKeyboard;
-use rune_core::linux_wayland::protocol::wl_pointer::WlPointer;
-use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::{Proxy, QueueHandle};
-use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
-use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
-use rune_core::linux_wayland::xdg::shell::client::xdg_popup::XdgPopup;
-use rune_core::linux_wayland::xdg::shell::client::xdg_positioner::{self, XdgPositioner};
-use rune_core::linux_wayland::xdg::shell::client::xdg_surface::XdgSurface;
-use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use rune_wayland::backend::Backend;
+use rune_wayland::globals::GlobalList;
+use rune_wayland::protocol::wl_callback::WlCallback;
+use rune_wayland::protocol::wl_keyboard::WlKeyboard;
+use rune_wayland::protocol::wl_pointer::WlPointer;
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Proxy, QueueHandle};
+use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_wayland::xdg::shell::client::xdg_popup::XdgPopup;
+use rune_wayland::xdg::shell::client::xdg_positioner::{self, XdgPositioner};
+use rune_wayland::xdg::shell::client::xdg_surface::XdgSurface;
+use rune_wayland::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
 use super::super::positioner::{
     ParentGeometry, PopupBufferLayout, XDG_SHELL_V3, XdgPositionerParams,

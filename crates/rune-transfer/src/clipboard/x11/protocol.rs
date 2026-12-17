@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use rune_core::fx::FxHashMap;
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, Event as XEvent, XcbConn,
     xproto::{AtomEnum, CreateWindowAux, EventMask, PropMode, WindowClass},
 };

@@ -1,0 +1,12 @@
+[package]
+name = "rune-x11"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Minimal first-party X11 wire client over dlopen(libxcb.so.1) for desktop Unix."
+
+[target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm"))))'.dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

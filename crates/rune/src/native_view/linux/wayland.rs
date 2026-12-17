@@ -16,10 +16,10 @@
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use rune_core::linux_wayland::backend::ObjectId;
-use rune_core::linux_wayland::Proxy;
-use rune_core::linux_wayland::protocol::wl_subsurface::WlSubsurface;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::backend::ObjectId;
+use rune_wayland::Proxy;
+use rune_wayland::protocol::wl_subsurface::WlSubsurface;
+use rune_wayland::protocol::wl_surface::WlSurface;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::{
     HandleError, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,

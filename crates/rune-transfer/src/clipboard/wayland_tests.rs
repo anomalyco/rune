@@ -93,7 +93,7 @@ mod data_control_keep_alive_tests {
     use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::Duration;
 
-    use rune_core::linux_wayland::Connection;
+    use rune_wayland::Connection;
 
     use super::super::DataControlBoard;
     use super::super::super::native::WorkerSlot;
@@ -665,8 +665,8 @@ mod data_control_keep_alive_tests {
         if !wayland_available() {
             return;
         }
-        use rune_core::linux_wayland::protocol::{wl_callback, wl_registry};
-        use rune_core::linux_wayland::{Dispatch, QueueHandle};
+        use rune_wayland::protocol::{wl_callback, wl_registry};
+        use rune_wayland::{Dispatch, QueueHandle};
 
         struct SyncState;
         impl Dispatch<wl_registry::WlRegistry, ()> for SyncState {

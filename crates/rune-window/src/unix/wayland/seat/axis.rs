@@ -1,6 +1,6 @@
 //! Wayland pointer wheel / touchpad axis translation (`wl_seat` v1..=9, `AxisValue120`).
 
-use rune_core::linux_wayland::protocol::wl_pointer::AxisSource;
+use rune_wayland::protocol::wl_pointer::AxisSource;
 
 use crate::dpi::{LogicalPosition, validate_scale_factor};
 use crate::event::{MouseScrollDelta, TouchPhase};

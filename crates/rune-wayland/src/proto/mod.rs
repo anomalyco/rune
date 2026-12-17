@@ -50,7 +50,7 @@ pub(crate) mod all {
 }
 
 #[cfg(test)]
-pub(crate) static ALL_INTERFACES: &[&crate::linux_wayland::types::Interface] = &[
+pub(crate) static ALL_INTERFACES: &[&crate::types::Interface] = &[
     &all::wl_display::WL_DISPLAY_DESC,
     &all::wl_registry::WL_REGISTRY_DESC,
     &all::wl_callback::WL_CALLBACK_DESC,

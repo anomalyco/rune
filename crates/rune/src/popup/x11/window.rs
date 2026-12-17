@@ -1,11 +1,11 @@
-//! Native `rune_core::linux_x11::XcbConn` window creation, EWMH popup-menu hints, RandR /
+//! Native `rune_x11::XcbConn` window creation, EWMH popup-menu hints, RandR /
 //! `_NET_WORKAREA` queries, pointer/keyboard grabbing, keyboard-mapping cache, and socket `Watch`
 //! management for [`super::X11PopupBackend`].
 
 use std::ffi::c_void;
 use std::os::fd::AsRawFd;
 
-use rune_core::linux_x11::{
+use rune_x11::{
     Event as XEvent, XcbConn,
     xproto::{
         AtomEnum, ChangeWindowAttributesAux, ColormapAlloc, EventMask, KeyButMask, NotifyDetail,

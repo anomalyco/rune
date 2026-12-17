@@ -13,15 +13,15 @@
 use std::collections::hash_map::Entry;
 
 use rune_core::fx::FxHashMap;
-use rune_core::linux_wayland::backend::WaylandError;
-use rune_core::linux_wayland::protocol::wl_callback::WlCallback;
-use rune_core::linux_wayland::protocol::wl_fixes::WlFixes;
-use rune_core::linux_wayland::protocol::wl_registry::WlRegistry;
-use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::{Connection, EventQueue, Proxy};
-use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
-use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use rune_wayland::backend::WaylandError;
+use rune_wayland::protocol::wl_callback::WlCallback;
+use rune_wayland::protocol::wl_fixes::WlFixes;
+use rune_wayland::protocol::wl_registry::WlRegistry;
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, EventQueue, Proxy};
+use rune_wayland::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
+use rune_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use winit::window::Window;
 
 use crate::machine::{Attempt, Seq};

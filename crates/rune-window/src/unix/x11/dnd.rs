@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::str::Utf8Error;
 use std::sync::Arc;
 
-use rune_core::linux_x11::{self as x11, xproto::{self, EventMask}};
+use rune_x11::{self as x11, xproto::{self, EventMask}};
 
 use super::connection::XConnection;
 

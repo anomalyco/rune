@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::platform::x11::WindowExtX11;
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, ConnectionError, Event as XEvent, ReplyError, XcbConn,
     xproto::{
         AtomEnum, ClientMessageEvent, EventMask, KeyButMask, MapState, MotionNotifyEvent, PropMode,

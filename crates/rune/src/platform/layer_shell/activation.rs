@@ -8,13 +8,13 @@
 
 use std::sync::Arc;
 
-use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, QueueHandle};
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, EventQueue, QueueHandle};
 #[cfg(test)]
-use rune_core::linux_wayland::Proxy;
-use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_token_v1::{self, XdgActivationTokenV1};
-use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use rune_wayland::Proxy;
+use rune_wayland::xdg::activation::v1::client::xdg_activation_token_v1::{self, XdgActivationTokenV1};
+use rune_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
 use super::super::layer_shell_machine::activation::{StartFlush, TokenPoll, Wire, begin_request};
 use super::super::layer_shell_machine::connection;
@@ -171,7 +171,7 @@ impl PendingActivationToken {
         let Some(globals) = self.globals.clone() else {
             return TokenPoll::Done(None);
         };
-        let inner_err = globals.dispatch_inner_queue().err().map(rune_core::linux_wayland::DispatchError::Backend);
+        let inner_err = globals.dispatch_inner_queue().err().map(rune_wayland::DispatchError::Backend);
         let dispatch_err = self.queue.dispatch_pending(&mut self.state).err().or(inner_err);
         self.seen_drain_gen = globals.inner_drain_gen();
         if let Some(raw) = self.state.0.take() {

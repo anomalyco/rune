@@ -293,7 +293,7 @@ mod wayland {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use rune_core::linux_wayland::Connection;
+    use rune_wayland::Connection;
     use winit::raw_window_handle::WaylandDisplayHandle;
 
     use super::{DropFlag, Phase, make_overlay};

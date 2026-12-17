@@ -1,8 +1,8 @@
 //! External-link launches: one `xdg_activation_v1` token per queued link, with a bounded fallback.
 
-use rune_core::linux_wayland::backend::ObjectId;
-use rune_core::linux_wayland::Proxy;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::backend::ObjectId;
+use rune_wayland::Proxy;
+use rune_wayland::protocol::wl_surface::WlSurface;
 
 use crate::machine::Attempt;
 use crate::open_url::Link;

@@ -14,19 +14,19 @@ use std::sync::{Arc, mpsc};
 #[cfg(test)]
 use raw_window_handle::RawDisplayHandle;
 use rune_core::fx::FxHashMap;
-use rune_core::linux_wayland::backend::Backend;
-use rune_core::linux_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
-use rune_core::linux_wayland::protocol::wl_seat::{self, WlSeat};
-use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
-use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
+use rune_wayland::backend::Backend;
+use rune_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_wayland::protocol::wl_seat::{self, WlSeat};
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
+use rune_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
     self, ZwpPrimarySelectionDeviceV1,
 };
-use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
+use rune_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
     self, ZwpPrimarySelectionOfferV1,
 };
-use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::{
+use rune_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::{
     self, ZwpPrimarySelectionSourceV1,
 };
 
@@ -405,7 +405,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, u32> for QueueState {
         }
     }
 
-    rune_core::linux_wayland::event_created_child!(QueueState, ZwpPrimarySelectionDeviceV1, [
+    rune_wayland::event_created_child!(QueueState, ZwpPrimarySelectionDeviceV1, [
         zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, ()),
     ]);
 }

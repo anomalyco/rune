@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, Event as XrbEvent, sync,
     xproto::{self, EventMask},
 };

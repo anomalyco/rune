@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use rune_core::linux_wayland::backend::ObjectId;
-use rune_core::linux_wayland::Connection;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::backend::ObjectId;
+use rune_wayland::Connection;
+use rune_wayland::protocol::wl_surface::WlSurface;
 use winit::window::Window;
 
 use crate::open_url::Link;

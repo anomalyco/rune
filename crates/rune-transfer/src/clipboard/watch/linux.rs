@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use rune_core::fx::FxHashMap;
-use rune_core::linux_wayland::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
-use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
-use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
-use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_wayland::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 use super::{EmitFn, LinuxRevisionGuard, SelectionTracker};
 use crate::clipboard::lock;
@@ -446,7 +446,7 @@ fn run_wayland_loop(
 fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
     use std::os::fd::AsRawFd;
 
-    use rune_core::linux_x11::{
+    use rune_x11::{
         Event as XEvent, XcbConn,
         xfixes::SelectionEventMask,
         xproto::{CreateWindowAux, WindowClass},
@@ -607,8 +607,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rune_core::linux_wayland::Connection;
-    use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+    use rune_wayland::Connection;
+    use rune_wayland::protocol::wl_seat::WlSeat;
 
     use super::{WaylandAttempt, WlWatchState, start_wayland_with};
     use crate::clipboard::wayland::protocol::{DataControlHandler, roundtrip_bounded};

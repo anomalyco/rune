@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use rune_core::fx::FxHashMap;
-use rune_core::linux_wayland::protocol::wl_data_device::WlDataDevice;
-use rune_core::linux_wayland::protocol::wl_data_offer::WlDataOffer;
-use rune_core::linux_wayland::protocol::wl_data_source::WlDataSource;
-use rune_core::linux_wayland::Proxy;
+use rune_wayland::protocol::wl_data_device::WlDataDevice;
+use rune_wayland::protocol::wl_data_offer::WlDataOffer;
+use rune_wayland::protocol::wl_data_source::WlDataSource;
+use rune_wayland::Proxy;
 
 use super::super::layer_shell_machine::dnd::{
     self as dnd_machine, DataDeviceSync, DragSerial, DragSerialEvent,

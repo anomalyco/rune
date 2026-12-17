@@ -13,9 +13,9 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use rune_core::fx::FxHashMap;
-use rune_core::linux_wayland::globals::{GlobalList, registry_queue_init};
-use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::{Connection, EventQueue, Proxy, QueueHandle};
+use rune_wayland::globals::{GlobalList, registry_queue_init};
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::{Connection, EventQueue, Proxy, QueueHandle};
 
 use super::super::native::SelectionOwnership;
 use super::super::offer::{

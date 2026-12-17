@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, ReplyError,
     properties::{AspectRatio, WmSizeHints, WmSizeHintsSpecification},
     sync, xinput,

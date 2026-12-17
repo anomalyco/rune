@@ -106,7 +106,7 @@ impl X11Guard {
                 }
             }
             RawDisplayHandle::Xcb(handle) => {
-                use rune_core::linux_x11::{
+                use rune_x11::{
                     self as x11, XcbConn,
                     xproto::{GrabMode, GrabStatus},
                 };
@@ -152,7 +152,7 @@ impl Drop for X11Guard {
                 }
             }
             NativeConnection::Xcb(conn_ptr) => {
-                use rune_core::linux_x11::{self as x11, XcbConn};
+                use rune_x11::{self as x11, XcbConn};
                 // SAFETY: non-owning borrow of winit's still-live xcb_connection_t.
                 if let Ok(xcb) = unsafe { XcbConn::borrow_raw(conn_ptr) } {
                     xcb.ungrab_keyboard(x11::CURRENT_TIME).ok();

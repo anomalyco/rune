@@ -12,13 +12,13 @@ use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
 use rune_core::fx::FxHashMap;
-use rune_core::linux_wayland::backend::{Backend, ObjectId};
-use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
-use rune_core::linux_wayland::protocol::wl_registry::WlRegistry;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
-use rune_core::linux_wayland::xdg::foreign::zv2::client::zxdg_exported_v2::{self, ZxdgExportedV2};
-use rune_core::linux_wayland::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
+use rune_wayland::backend::{Backend, ObjectId};
+use rune_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_registry::WlRegistry;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_wayland::xdg::foreign::zv2::client::zxdg_exported_v2::{self, ZxdgExportedV2};
+use rune_wayland::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
 use winit::window::Window;
 
 use super::{Effect, Event, State, step};

@@ -14,7 +14,7 @@
 
 use std::ptr::NonNull;
 
-use rune_core::linux_x11::{XcbConn, shm};
+use rune_x11::{XcbConn, shm};
 
 /// One page used to verify that the live X server can actually map a local SysV SHM segment.
 const PROBE_BYTES: usize = 4096;

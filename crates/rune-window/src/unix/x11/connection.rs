@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, XcbConn, randr, resource_manager, shape, sync, xinput, xkb,
     xproto::{self, ClientMessageData, ClientMessageEvent},
 };
@@ -36,7 +36,7 @@ pub(crate) fn take_bounded_property_bytes(
     Some(reply.value)
 }
 
-/// Shared X11 connection state built directly over `rune_core::linux_x11::XcbConn`.
+/// Shared X11 connection state built directly over `rune_x11::XcbConn`.
 pub(crate) struct XConnection {
     xcb: XcbConn,
     atoms: Box<Atoms>,
