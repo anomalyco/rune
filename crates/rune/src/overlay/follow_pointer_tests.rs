@@ -612,26 +612,40 @@ fn headless_resolve_frame_and_callbacks_guard_non_finite_hide_and_close() {
     }
 
     let discarded = Arc::new(AtomicUsize::new(0));
-    let d = discarded.clone();
-    handle.after_presented(move |_, outcome, _| {
+    let requeued = Arc::new(AtomicUsize::new(0));
+    let (d, r) = (discarded.clone(), requeued.clone());
+    handle.after_presented(move |_, outcome, tx| {
         assert!(matches!(outcome, crate::PresentedOutcome::Discarded));
         d.fetch_add(1, Ordering::Relaxed);
+        tx.after_presented(move |_: &mut u32, next_outcome, _| {
+            assert!(matches!(next_outcome, crate::PresentedOutcome::Presented(None)));
+            r.fetch_add(1, Ordering::Relaxed);
+        });
     });
     handle.hide();
     ov.drain(&desktop, 0.016);
     assert!(!ov.drawing());
-    assert_eq!(discarded.load(Ordering::Relaxed), 1);
+    assert_eq!((discarded.load(Ordering::Relaxed), requeued.load(Ordering::Relaxed)), (1, 0));
+    assert!(ov.rt().has_pending_after_presented());
 
     let hidden = Arc::new(AtomicUsize::new(0));
     let h = hidden.clone();
     handle.after_hidden(move |_, _| { h.fetch_add(1, Ordering::Relaxed); });
     ov.drain(&desktop, 0.032);
     ov.drain(&desktop, 0.048);
-    assert_eq!(hidden.load(Ordering::Relaxed), 1);
+    assert_eq!((hidden.load(Ordering::Relaxed), requeued.load(Ordering::Relaxed)), (1, 0));
 
     handle.show();
     ov.drain(&desktop, 0.064);
     assert!(ov.drawing());
+    let pending_ids = ov.rt_mut().take_after_presented();
+    assert_eq!(pending_ids.len(), 1);
+    for id in pending_ids {
+        ov.with_driver(&mut |rt, app| {
+            let _ = rt.deliver_after_presented(app, id, crate::PresentedOutcome::Presented(None));
+        });
+    }
+    assert_eq!(requeued.load(Ordering::Relaxed), 1);
     let h = hidden.clone();
     handle.after_hidden(move |_, _| { h.fetch_add(1, Ordering::Relaxed); });
     ov.rt_mut().shell_request = Some(crate::el::Shell::Close);

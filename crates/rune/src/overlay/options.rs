@@ -751,9 +751,23 @@ pub(crate) fn scale_under(frame: [f64; 4], displays: &[([f64; 4], f64)]) -> Opti
     if !valid(frame) {
         return None;
     }
+    // Dekker's FastTwoSum on opposite-sign finite f64 inputs (cannot overflow) avoids both
+    // `a0 + aw` overflow near `f64::MAX` and catastrophic cancellation like `[-1e20, 1e20]`.
+    let fast_two_sum = |a: f64, b: f64| {
+        let (x, y) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+        let s = x + y;
+        (s, y - (s - x))
+    };
     let span = |a0: f64, aw: f64, b0: f64, bw: f64| {
         let (lo, lw, hi, hw) = if a0 <= b0 { (a0, aw, b0, bw) } else { (b0, bw, a0, aw) };
-        (lw - (hi - lo)).clamp(0.0, hw)
+        let rem = if lo >= 0.0 {
+            let (d, e) = fast_two_sum(hi, -lo);
+            (lw - d) - e
+        } else {
+            let (s, e) = fast_two_sum(lo, lw);
+            (s - hi) + e
+        };
+        rem.clamp(0.0, hw)
     };
     displays
         .iter()

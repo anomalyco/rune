@@ -154,4 +154,8 @@ fn placement_helpers_and_scale_under_guard_non_finite_and_overflow() {
     let huge = [([1.5e308, 1.5e308, 1.0e308, 1.0e308], 1.5), ([1.2e308, 1.2e308, 1.0e308, 1.0e308], 2.0)];
     assert_eq!(scale_under([1.0e308, 1.0e308, 1.0e308, 1.0e308], &huge), Some(2.0));
     assert_eq!(scale_under([-1.5e308, 0.0, 1.0e308, 100.0], &[([1.5e308, 0.0, 1.0e308, 100.0], 2.0)]), None);
+    assert_eq!(scale_under([-1e20, 0.0, 1e20, 100.0], &[([-1920.0, 0.0, 1920.0, 1080.0], 2.0)]), Some(2.0));
+    assert_eq!(scale_under([-1e20, 0.0, 1920.0, 100.0], &[([-1e20, 0.0, 1920.0, 1080.0], 1.5)]), Some(1.5));
+    assert_eq!(scale_under([-1920.0, 0.0, 1e20, 100.0], &[([1e20, 0.0, 1920.0, 1080.0], 2.0)]), None);
+    assert_eq!(scale_under([1920.0, 0.0, 1e20, 100.0], &[([1e20, 0.0, 1920.0, 1080.0], 2.0)]), Some(2.0));
 }

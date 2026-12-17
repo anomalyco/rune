@@ -469,7 +469,12 @@ impl HeadlessOverlay {
                 }
                 PresenceEffect::Hidden => {
                     self.host.core.presence = Presence::Hidden { release_at: None };
-                    app_ref.driver(|rt, app| { rt.set_live_visible(app, false); rt.cancel_after_presented(app); });
+                    app_ref.driver(|rt, app| {
+                        rt.set_live_visible(app, false);
+                        for id in rt.take_after_presented() {
+                            let _ = rt.deliver_after_presented(app, id, crate::PresentedOutcome::Discarded);
+                        }
+                    });
                     let _ran = app_ref.run_after_hidden();
                     for id in self.host.core.after_committed.take_waiting_ids() {
                         let _ = app_ref.deliver_after_committed(id, super::CommittedOutcome::NotCommitted);
