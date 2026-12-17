@@ -1,0 +1,1 @@
+- Capture and copy `PaintKeep` `SceneStamp` entries across offscreen subtree and deferred-cull skips, fail closed on deferred-cull skips during `SCENE_ORIGIN_SPAN` steps, and reset active `cur_scene_stamps` slots to `SceneStamp::NONE` instead of retaining stale pre-swap stamps.

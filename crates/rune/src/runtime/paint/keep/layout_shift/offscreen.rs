@@ -148,7 +148,7 @@ fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
 impl RuntimeCore {
     /// Fast-skips a dirty `SCAN_KEEP` subtree `i..end` strictly outside `intersect(vis_clip, vp)`
     /// by `> 2.0 px`, including scroll-clipped offscreen overscan rows inside virtual and settled
-    /// growth lists while preserving exact `Inh`, `PaintRec`, and `ShiftRec` state.
+    /// growth lists while preserving exact `Inh`, `PaintRec`, `ShiftRec`, and `SceneStamp` state.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint) fn try_skip_offscreen_subtree(
@@ -402,6 +402,9 @@ impl RuntimeCore {
                 flags,
                 contain: 0,
             };
+            if !k.cur_virtual_origins.is_empty() && j < k.cur_scene_stamps.len() {
+                k.cur_scene_stamps[j] = super::super::buffers::SceneStamp::capture(&self.scene, n);
+            }
         }
         let k = &mut self.paint.keep;
         for j in (i + 1..end).rev() {
@@ -440,6 +443,7 @@ impl RuntimeCore {
             || !k.on
             || k.in_lifted
             || !k.last_same_topo
+            || !k.stepped_virtual_origins.is_empty()
             || parent >= n_nodes
             || k.prev.len() != n_nodes
             || k.prev_shift.len() != n_nodes
@@ -621,6 +625,7 @@ impl RuntimeCore {
             self.paint.inh_scratch[run_start..valid_end].fill(pinh);
         }
         let k = &mut self.paint.keep;
+        k.copy_scene_stamps(run_start, run_start, len);
         let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
         let nodes = &self.tree.nodes;
         for j in run_start..valid_end {
