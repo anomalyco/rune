@@ -165,10 +165,10 @@ impl AnimationStore {
         }
     }
 
-    /// Shifts every absolute time of track `t` by `delta`.
+    /// Shifts every absolute time of track `t` by `delta`. Non-finite offsets are ignored.
     pub(super) fn rebase(&mut self, t: usize, delta: f64) {
         self.resample(t);
-        if delta == 0.0 {
+        if !delta.is_finite() || delta == 0.0 {
             return;
         }
         let l0 = self.t_lane0[t] as usize;

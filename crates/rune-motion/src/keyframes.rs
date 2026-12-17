@@ -23,6 +23,10 @@ pub enum Keyframe<T> {
     Move { value: T },
 }
 
+/// Maximum number of keyframe segments scheduled by one [`AnimationStore::play_keyframes`] call
+/// via repeat expansion (tracks longer than this still execute one full pass).
+const MAX_SCHEDULED_KEYFRAMES: usize = 4_096;
+
 /// An ordered keyframe track for one property (`KeyframeTrack`).
 #[derive(Clone, Debug)]
 pub struct Keyframes<T> {
@@ -72,6 +76,8 @@ impl<T: Animatable> Keyframes<T> {
         self
     }
     /// Plays the whole track `times` times (≥ 1). Endless loops belong to [`crate::PhaseAnimator`].
+    /// [`AnimationStore::play_keyframes`] caps repeated segments at 4,096 per call (always running
+    /// at least one full pass).
     pub fn repeat(mut self, times: u32) -> Self {
         self.repeat = times.max(1);
         self
@@ -122,18 +128,21 @@ impl AnimationStore {
         let (t, created) = self.ensure(node, prop.id, prop.class, &init[..T::LANES]);
         let t = t as usize;
         let n = T::LANES;
+        let frames = &kf.frames;
+        let max_reps = (MAX_SCHEDULED_KEYFRAMES / frames.len().max(1)).max(1) as u32;
+        let reps = kf.repeat.clamp(1, max_reps);
         let delay = if kf.delay.is_finite() { kf.delay.max(0.0) } else { 0.0 };
         if self.reduced_motion() && prop.class.reduce(Curve::Spring(Spring::SMOOTH)) != Curve::Spring(Spring::SMOOTH) {
             let target = lanes(&last);
-            let has_spring = kf.frames.iter().any(|f| matches!(*f, Keyframe::Spring { spring, .. } if spring != Spring::NONE));
+            let has_spring = frames.iter().any(|f| matches!(*f, Keyframe::Spring { spring, .. } if spring != Spring::NONE));
             let curve = if has_spring {
                 Curve::Spring(Spring::SMOOTH)
             } else {
-                let timed: f32 = kf.frames.iter().map(|f| match *f {
+                let timed: f32 = frames.iter().map(|f| match *f {
                     Keyframe::Linear { .. } | Keyframe::Cubic { .. } => f.duration(),
                     Keyframe::Spring { .. } | Keyframe::Move { .. } => 0.0,
                 }).sum();
-                let total = timed * kf.repeat as f32;
+                let total = timed * reps as f32;
                 if total.is_finite() && total > 0.0 { Curve::ease_in_out(total) } else { Curve::Instant }
             };
             let anim = crate::Anim { delay, ..crate::Anim::new(curve) };
@@ -148,16 +157,16 @@ impl AnimationStore {
         self.cancel_track_pending(t);
         let mut at = self.time_of(t) + f64::from(delay);
         let mut prev = init;
-        let frames = &kf.frames;
-        for _ in 0..kf.repeat {
+        for rep in 0..reps {
             for (k, frame) in frames.iter().enumerate() {
                 let v = lanes(&frame.value());
                 let dur = frame.duration();
                 // Catmull-Rom: the next keyframe's lanes and duration when this one and the next are
-                // both cubic. Resolved once per keyframe, not once per lane.
+                // both cubic. Wrap only across non-final repeats so intermediate joins stay C¹ while
+                // the final pass ends at velocity 0. Resolved once per keyframe, not once per lane.
                 let next_cubic = match *frame {
                     Keyframe::Cubic { .. } => {
-                        match frames.get(k + 1).or_else(|| if kf.repeat > 1 { frames.first() } else { None }) {
+                        match frames.get(k + 1).or_else(|| if rep + 1 < reps { frames.first() } else { None }) {
                             Some(next @ Keyframe::Cubic { value, .. }) => Some((lanes(value), next.duration())),
                             _ => None,
                         }

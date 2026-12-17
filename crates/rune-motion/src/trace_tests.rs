@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::{Mount, NodeId, NodeSpec, Rect, Scene, Transition};
+use crate::{Color, Corners, Mask, Mount, NodeId, NodeSpec, Phase, Rect, Scene, Sides, Transform, Transition, Vec2};
 
 use super::*;
 
@@ -218,4 +218,73 @@ fn animated_exit_prunes_on_final_frame_and_remount_allocates_fresh_id() {
     assert_eq!(metas, [1, 2], "remount after animated exit must allocate a new monotonic id");
     let gone: Vec<u32> = text.lines().skip(1).flat_map(|l| int_array(l, "g")).collect();
     assert_eq!(gone, [1]);
+}
+
+#[test]
+fn non_finite_values_and_non_positive_hz_emit_finite_json_numbers() {
+    assert_eq!(r2(f32::NAN), 0.0);
+    assert_eq!(r2(f32::INFINITY), 0.0);
+    assert_eq!(r2(f32::NEG_INFINITY), 0.0);
+    assert_eq!(r3(f64::NAN), 0.0);
+    assert_eq!(r3(f64::INFINITY), 0.0);
+    assert_eq!(r3(f64::NEG_INFINITY), 0.0);
+    assert_eq!(r3(1e307), 1e307);
+
+    for bad_hz in [0.0_f32, -60.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let hdr = TraceHeader {
+            launch: "test".into(),
+            width: f32::NAN,
+            height: f32::INFINITY,
+            hz: bad_hz,
+            scale: f32::NEG_INFINITY,
+        };
+        let (mut trace, buf) = MotionTrace::in_memory(&hdr);
+        trace.set_time_scale(f32::NAN);
+        let item = Presented {
+            node: NodeId(1),
+            parent: None,
+            rect: Rect::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 10.0),
+            opacity: f32::NAN,
+            transform: Transform::IDENTITY,
+            anchor: Vec2::ZERO,
+            blur: 0.0,
+            radius: Corners([f32::INFINITY, 0.0, 0.0, 0.0]),
+            fill: Color::TRANSPARENT,
+            mask: Mask { inset: Sides([1.0, f32::NAN, 0.0, 0.0]), feather: Sides::ZERO },
+            phase: Phase::Present,
+            in_flow: true,
+            flags: 0,
+            draw: 1.0,
+        };
+        let item2 = Presented {
+            node: NodeId(2),
+            rect: Rect::new(f32::INFINITY, 1.0, f32::INFINITY, 10.0),
+            ..item
+        };
+        trace.frame(
+            f64::NAN,
+            &[item, item2],
+            &[],
+            &[],
+            &[(NodeId(1), 1, f32::INFINITY), (NodeId(1), 1, f32::MAX)],
+        );
+        trace.set_time_scale(f32::INFINITY);
+        trace.frame(f64::MAX, &[], &[], &[], &[(NodeId(1), 1, f32::NAN)]);
+        trace.set_time_scale(f32::NEG_INFINITY);
+        trace.frame(0.0, &[], &[], &[], &[]);
+        trace.set_time_scale(0.0);
+        trace.frame(0.5, &[], &[], &[], &[]);
+        drop(trace);
+
+        let text = buf.contents();
+        assert!(!text.contains("NaN") && !text.contains("inf") && !text.contains("Inf"), "bad_hz={bad_hz:?}:\n{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].contains(r#""width":0,"height":0,"hz":60,"scale":1"#), "{}", lines[0]);
+        assert!(lines[1].starts_with(r#"{"t":0,"n":1,"sc":1,"#), "{}", lines[1]);
+        assert!(lines[1].contains(r#""ai":[[1,0,0,0,10,1,0],[1,0,0,0,10,1,0]]"#), "{}", lines[1]);
+        assert!(lines[2].starts_with(r#"{"t":0,"n":1,"sc":1,"#), "{}", lines[2]);
+        assert_eq!(lines[3], r#"{"t":0,"n":1,"sc":1}"#);
+        assert_eq!(lines[4], r#"{"t":500,"n":30,"sc":0}"#);
+    }
 }

@@ -372,7 +372,11 @@ impl AnimationStore {
     }
 
     /// Device pixels per point; sets settle thresholds below the 1/64 px snap quantum.
+    /// Non-finite scales are ignored; finite scales below `1.0` clamp to `1.0`.
     pub fn set_pixel_scale(&mut self, scale: f32) {
+        if !scale.is_finite() {
+            return;
+        }
         self.pixel_scale = scale.max(1.0);
     }
 

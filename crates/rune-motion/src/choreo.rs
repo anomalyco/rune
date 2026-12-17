@@ -321,13 +321,16 @@ impl Choreography {
                     Some((s, when)) => self.cue_time(store, s, when, now),
                 };
                 let Some(base) = base else { continue };
-                let at = (base + cue.delay as f64).max(t0 + cue.not_before as f64);
+                let cue_delay = if cue.delay.is_finite() { f64::from(cue.delay) } else { 0.0 };
+                let not_before = if cue.not_before.is_finite() { f64::from(cue.not_before) } else { 0.0 };
+                let at = (base + cue_delay).max(t0 + not_before);
                 // First-use ops create their track at the target; wait until the cue's time
                 // arrives rather than publishing the target value ahead of schedule.
                 if at > now && self.steps[k].ops.has_missing_track(store) {
                     continue;
                 }
-                let delay = (at - now).max(0.0) as f32;
+                let raw_delay = (at - now).max(0.0) as f32;
+                let delay = if raw_delay.is_finite() { raw_delay } else { 0.0 };
                 let first = self.tracks.len() as u32;
                 self.steps[k].ops.apply_scheduled(
                     store,
@@ -499,7 +502,7 @@ impl PhaseAnimator {
             return;
         }
         let now = store.now();
-        let hold = self.hold as f64;
+        let hold = if self.hold.is_finite() { f64::from(self.hold).max(0.0) } else { 0.0 };
         if self.next == Next::Unstarted {
             self.tracks.clear();
             self.phases[0].apply(store, 0.0, true, &mut self.tracks);

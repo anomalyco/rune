@@ -6,10 +6,22 @@
 use crate::value::Rect;
 
 /// Rounds `v` points to the 1/64 device-pixel grid at `scale` device pixels per point.
+/// Non-finite `v` returns `0.0`; invalid `scale` or overflow returns `v` unchanged.
 #[inline]
 pub fn grid(v: f32, scale: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return v;
+    }
     let q = 64.0 * scale;
-    (v * q).round() / q
+    let scaled = v * q;
+    if !q.is_finite() || !scaled.is_finite() {
+        return v;
+    }
+    let snapped = scaled.round() / q;
+    if snapped.is_finite() { snapped } else { v }
 }
 
 /// Snaps a rectangle's four edges to the 1/64 px grid and derives its size from them.

@@ -482,14 +482,17 @@ impl LoopTrack {
         }
     }
     /// Moves the track onto a clock reading `delta` more, at the same place.
+    /// Non-finite offsets are ignored.
     pub fn shift(&mut self, delta: f64) {
+        if !delta.is_finite() { return; }
         if let Phase::Playing { since } = &mut self.phase { *since += delta; }
         self.amplitude.shift(delta);
     }
     /// Moves a periodic loop — or a finite track opted in via [`LoopSpec::follow_clock`] — `dt`
     /// further along its timeline for time its clock didn't see; a loop still waiting starts `dt`
-    /// sooner. Other finite tracks keep their place.
+    /// sooner. Other finite tracks keep their place. Non-finite steps are ignored.
     pub fn advance(&mut self, dt: f64) {
+        if !dt.is_finite() { return; }
         if (!self.is_finite() || self.spec.follow_clock)
             && let Phase::Playing { since } = &mut self.phase
         {

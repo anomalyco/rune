@@ -47,9 +47,11 @@ pub const REDUCED_FADE: Curve = Curve::Tween { duration: REDUCED_FADE_DURATION, 
 
 impl PropClass {
     /// Settle thresholds, set below the 1/64 px snap quantum so the final snap is invisible
-    /// (research 06 §2.3). `pixel_scale` is device pixels per point.
+    /// (research 06 §2.3). `pixel_scale` is device pixels per point (clamped to `[1.0, 1e6]`,
+    /// with `NaN` treated as `1.0`).
     pub fn eps(self, pixel_scale: f32) -> Eps {
-        let px = 1.0 / (128.0 * pixel_scale.max(1.0));
+        let scale = if pixel_scale.is_nan() { 1.0 } else { pixel_scale.clamp(1.0, 1e6) };
+        let px = 1.0 / (128.0 * scale);
         let pos = match self {
             PropClass::Spatial | PropClass::Shape | PropClass::Gesture | PropClass::Blur => px,
             PropClass::Scale | PropClass::Rotation | PropClass::Presence => 1e-5,

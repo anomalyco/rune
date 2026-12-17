@@ -224,14 +224,18 @@ pub struct MotionTrace {
 impl MotionTrace {
     pub fn new(out: impl Write + Send + 'static, header: &TraceHeader) -> io::Result<MotionTrace> {
         let mut out: Box<dyn Write + Send> = Box::new(io::BufWriter::new(out));
+        let width = finite_f32(header.width, 0.0);
+        let height = finite_f32(header.height, 0.0);
+        let hz = if header.hz.is_finite() && header.hz > 0.0 { header.hz } else { 60.0 };
+        let scale = finite_f32(header.scale, 1.0);
         writeln!(
             out,
             r#"{{"type":"header","launch":{},"width":{},"height":{},"hz":{},"scale":{},"platform":"rune","units":"pt","clock":"virtual"}}"#,
             JsonStr(&header.launch),
-            header.width,
-            header.height,
-            header.hz,
-            header.scale
+            width,
+            height,
+            hz,
+            scale
         )?;
         Ok(MotionTrace {
             out,
@@ -239,7 +243,7 @@ impl MotionTrace {
             ids: FxMap::default(),
             states: FxMap::default(),
             last_t: None,
-            hz: header.hz.max(1.0) as f64,
+            hz: f64::from(hz).max(1.0),
             time_scale: 1.0,
             line: String::new(),
             names: FxMap::default(),
@@ -267,8 +271,9 @@ impl MotionTrace {
     }
 
     /// The clock's time scale, written as `sc` so motion-lint counts the app's own frames.
+    /// Non-finite values fall back to `1.0`.
     pub fn set_time_scale(&mut self, sc: f32) {
-        self.time_scale = sc;
+        self.time_scale = finite_f32(sc, 1.0);
     }
 
     /// Set before the first frame when comparing against another host (for example `pill`).
@@ -328,8 +333,13 @@ impl MotionTrace {
         events: &[MotionEvent],
         intents: &[(NodeId, u32, f32)],
     ) {
-        let t_ms = t * 1000.0;
-        let n = self.last_t.map_or(1, |last| (((t_ms - last) / (1000.0 / self.hz)).round().max(1.0)) as u64);
+        let raw_t_ms = t * 1000.0;
+        let t_ms = if raw_t_ms.is_finite() { raw_t_ms } else { 0.0 };
+        let step_ms = 1000.0 / self.hz;
+        let n = self.last_t.map_or(1, |last| {
+            let frames = (t_ms - last) / step_ms;
+            if frames.is_finite() { frames.round().max(1.0) as u64 } else { 1 }
+        });
         self.last_t = Some(t_ms);
         let mut line = std::mem::take(&mut self.line);
         line.clear();
@@ -436,6 +446,7 @@ impl MotionTrace {
                 if k > 0 {
                     line.push(',');
                 }
+                let dur_ms = finite_f32((secs * 1000.0).round(), 0.0);
                 write!(
                     line,
                     "[{id},{},{},{},{},{bits},{}]",
@@ -443,7 +454,7 @@ impl MotionTrace {
                     r2(rect.y),
                     r2(rect.w),
                     r2(rect.h),
-                    (secs * 1000.0).round()
+                    dur_ms
                 ).ok();
             }
             line.push(']');
@@ -495,12 +506,23 @@ fn same(a: &[f32; 12], b: &[f32; 12]) -> bool {
     a.iter().zip(b).all(|(x, y)| x == y || (x.is_nan() && y.is_nan()))
 }
 
+fn finite_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
 fn r2(v: f32) -> f64 {
-    (v as f64 * 100.0).round() / 100.0
+    if !v.is_finite() {
+        return 0.0;
+    }
+    (f64::from(v) * 100.0).round() / 100.0
 }
 
 fn r3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let out = (v * 1000.0).round() / 1000.0;
+    if out.is_finite() { out } else { v }
 }
 
 struct JsonStr<'a>(&'a str);

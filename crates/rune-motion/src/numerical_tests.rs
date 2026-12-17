@@ -3,7 +3,10 @@
 use crate::layer::{Eps, Kind, Layer, proportional_tween};
 use crate::math::sin_cos;
 use crate::prelude::*;
-use crate::{Choreography, CubicBezier, Cycle, Keyframe, PropClass, REDUCED_FADE, StepPosition};
+use crate::{
+    Choreography, CubicBezier, Cycle, Keyframe, LoopSpec, LoopTrack, PhaseAnimator, Prop, PropClass, REDUCED_FADE,
+    StepPosition, deceleration, project, rubber_band, rubber_band_with,
+};
 
 const _: () = {
     let b = CubicBezier::new(f32::NAN, 0.0, f32::INFINITY, 1.0);
@@ -365,4 +368,228 @@ fn sin_cos_wide_angles_and_clocks_stay_bounded_and_finite() {
     m.set_scale(0.001);
     assert_eq!(m.scale(), 0.02);
     assert!((m.step() - (1.5 + 0.02 / 60.0)).abs() < 1e-12);
+}
+
+#[test]
+fn delay_rebase_and_shift_ignore_non_finite_offsets() {
+    const X: Prop<f32> = Prop::custom(120, PropClass::Spatial);
+    let mut store = AnimationStore::new();
+    let n = NodeId(10);
+    store.set(n, X, 0.0);
+    let id = store.animate(n, X, 100.0, Curve::linear(1.0));
+    store.tick_at(0.25);
+    let expected_end = store.logical_end(id).unwrap();
+    let mut started = vec![id];
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0, -1.0] {
+        store.delay(&mut started, bad);
+        assert_eq!(store.logical_end(id), Some(expected_end), "bad={bad:?}");
+    }
+
+    // Finite delay that overflows `secs * clock_scale` is rejected inside `rebase`.
+    let n2 = NodeId(11);
+    store.set_node_time_scale(n2, 2.0);
+    store.set(n2, X, 0.0);
+    let id2 = store.animate(n2, X, 100.0, Curve::linear(1.0));
+    assert_eq!(store.logical_end(id2), Some(0.75));
+    store.delay(&mut [id2], f64::MAX);
+    assert_eq!(store.logical_end(id2), Some(0.75));
+
+    store.tick_at(0.75);
+    assert!((store.get(n, X).unwrap() - 75.0).abs() < 1e-3);
+    assert_eq!(store.get(n2, X), Some(100.0));
+
+    let mut anim = Animated::new(0.0_f32);
+    anim.animate_to(10.0, Curve::linear(1.0), 0.0);
+    let before_val = anim.sample(0.25);
+    let before_settle = anim.settle_time();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        anim.shift(bad);
+        assert_eq!(anim.sample(0.25), before_val, "bad={bad:?}");
+        assert_eq!(anim.settle_time(), before_settle, "bad={bad:?}");
+    }
+
+    let mut track = LoopTrack::new(LoopSpec::rotation(1.0), 0.0);
+    track.enabled(false, 0.0);
+    let before_phase = track.phase(0.25);
+    assert_eq!(before_phase, 0.25);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        track.shift(bad);
+        track.advance(bad);
+        assert_eq!(track.phase(0.25), before_phase, "bad={bad:?}");
+        assert!(track.active(0.05), "bad={bad:?}");
+        assert!(!track.active(5.0), "bad={bad:?}");
+    }
+}
+
+#[test]
+fn keyframes_cap_repeats_and_stop_cubic_wrapping_on_final_pass() {
+    const X: Prop<f32> = Prop::custom(121, PropClass::Spatial);
+    let mut store = AnimationStore::new();
+    let n = NodeId(20);
+    store.set(n, X, 0.0);
+    let capped = Keyframes::new()
+        .linear(1.0_f32, 0.25)
+        .linear(2.0, 0.25)
+        .linear(3.0, 0.25)
+        .repeat(u32::MAX);
+    let id = store.play_keyframes(n, X, &capped).unwrap();
+    // 4,096 / 3 = 1,365 full passes -> 4,095 segments * 0.25 s = 1,023.75 s.
+    assert_eq!(store.logical_end(id), Some(1_023.75));
+
+    // Tracks already exceeding 4,096 frames still execute one full pass without repeating.
+    let mut long = Keyframes::new();
+    for _ in 0..4_100 {
+        long = long.linear(1.0_f32, 0.25);
+    }
+    let long = long.repeat(4);
+    let long_id = store.play_keyframes(NodeId(21), X, &long).unwrap();
+    assert_eq!(store.logical_end(long_id), Some(1_025.0));
+
+    // Reduced-motion duration uses the same capped repeat count.
+    let mut reduced = AnimationStore::new();
+    reduced.set_reduced_motion(true);
+    reduced.set(n, prop::OPACITY, 0.0);
+    let short = Keyframes::new().linear(1.0_f32, 0.000_01).repeat(u32::MAX);
+    let rid = reduced.play_keyframes(n, prop::OPACITY, &short).unwrap();
+    let rend = reduced.logical_end(rid).unwrap();
+    assert!((rend - f64::from(0.000_01_f32 * 4_096.0)).abs() < 1e-6, "rend={rend}");
+
+    // Repeated cubics stay C1 across intermediate joins and finish at velocity 0 on the final pass.
+    let mut cstore = AnimationStore::new();
+    cstore.set(n, X, 0.0);
+    let cubic = Keyframes::new()
+        .cubic(10.0_f32, 0.25)
+        .cubic(20.0, 0.25)
+        .cubic(30.0, 0.25)
+        .repeat(2);
+    cstore.play_keyframes(n, X, &cubic).unwrap();
+    cstore.tick_at(0.75 - 1e-4);
+    let before_join = cstore.velocity(n, X).unwrap();
+    cstore.tick_at(0.75 + 1e-4);
+    let after_join = cstore.velocity(n, X).unwrap();
+    assert!(before_join < -15.0 && after_join < -15.0, "join velocities: {before_join}, {after_join}");
+    assert!((before_join - after_join).abs() < 1.0, "join discontinuity: {before_join} vs {after_join}");
+
+    cstore.tick_at(1.5 - 1e-4);
+    let near_end = cstore.velocity(n, X).unwrap();
+    assert!(near_end.abs() < 0.5, "final pass should approach velocity 0, got {near_end}");
+    cstore.tick_at(1.5);
+    assert_eq!(cstore.get(n, X), Some(30.0));
+    assert_eq!(cstore.velocity(n, X), Some(0.0));
+    assert!(!cstore.is_animating(n, X));
+}
+
+#[test]
+fn pixel_scale_eps_snap_and_gesture_helpers_guard_non_finite_and_extremes() {
+    let mut store = AnimationStore::new();
+    store.set_pixel_scale(2.5);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        store.set_pixel_scale(bad);
+        assert_eq!(store.pixel_scale(), 2.5, "bad={bad:?}");
+    }
+    store.set_pixel_scale(0.0);
+    assert_eq!(store.pixel_scale(), 1.0);
+    store.set_pixel_scale(-3.0);
+    assert_eq!(store.pixel_scale(), 1.0);
+
+    assert_eq!(PropClass::Spatial.eps(f32::NAN), PropClass::Spatial.eps(1.0));
+    assert_eq!(PropClass::Spatial.eps(f32::NEG_INFINITY), PropClass::Spatial.eps(1.0));
+    assert_eq!(PropClass::Spatial.eps(0.0), PropClass::Spatial.eps(1.0));
+    assert_eq!(PropClass::Spatial.eps(f32::INFINITY), PropClass::Spatial.eps(1e6));
+    assert_eq!(PropClass::Spatial.eps(f32::MAX), PropClass::Spatial.eps(1e6));
+    assert_eq!(PropClass::Spatial.eps(2.0).pos, 1.0 / 256.0);
+
+    assert_eq!(crate::snap::grid(f32::NAN, 2.0), 0.0);
+    assert_eq!(crate::snap::grid(f32::INFINITY, 2.0), 0.0);
+    assert_eq!(crate::snap::grid(f32::NEG_INFINITY, 2.0), 0.0);
+    for bad_scale in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        assert_eq!(crate::snap::grid(12.34, bad_scale), 12.34, "scale={bad_scale:?}");
+    }
+    assert_eq!(crate::snap::grid(1e38, 1.0), 1e38);
+    assert_eq!(crate::snap::grid(f32::MAX, 2.3e-41), f32::MAX);
+    let expected_snap = (200.3_f32 * (64.0 * 2.0)).round() / (64.0 * 2.0);
+    assert_eq!(crate::snap::grid(200.3, 2.0).to_bits(), expected_snap.to_bits());
+
+    for bad_rate in [0.0_f32, -0.5, 1.0, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(project(10.0, 1000.0, bad_rate), 10.0, "rate={bad_rate:?}");
+    }
+    assert_eq!(project(10.0, f32::NAN, deceleration::NORMAL), 10.0);
+    assert_eq!(project(10.0, f32::INFINITY, deceleration::NORMAL), 10.0);
+    assert_eq!(project(f32::NAN, 100.0, deceleration::NORMAL), 0.0);
+    assert_eq!(project(10.0, f32::MAX, 0.999_999), 10.0);
+    let expected_proj = 10.0_f32 + (1000.0_f32 / 1000.0) * deceleration::NORMAL / (1.0 - deceleration::NORMAL);
+    assert_eq!(project(10.0, 1000.0, deceleration::NORMAL).to_bits(), expected_proj.to_bits());
+
+    assert_eq!(rubber_band(f32::INFINITY, 800.0), 800.0);
+    assert_eq!(rubber_band(f32::NEG_INFINITY, 800.0), -800.0);
+    assert_eq!(rubber_band(f32::NAN, 800.0), 0.0);
+    assert_eq!(rubber_band(100.0, 0.0), 0.0);
+    assert_eq!(rubber_band(100.0, -800.0), 0.0);
+    assert_eq!(rubber_band(100.0, f32::NAN), 0.0);
+    assert_eq!(rubber_band(f32::INFINITY, f32::INFINITY), 0.0);
+    for bad_c in [0.0_f32, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(rubber_band_with(100.0, 800.0, bad_c), 0.0, "c={bad_c:?}");
+        assert_eq!(rubber_band_with(f32::INFINITY, 800.0, bad_c), 0.0, "c={bad_c:?}");
+    }
+    let huge = rubber_band_with(f32::MAX, f32::MAX, 10.0);
+    assert!(huge.is_finite() && huge > 0.0 && huge < f32::MAX, "huge={huge}");
+}
+
+#[test]
+fn choreo_and_phase_animator_sanitize_non_finite_delays_and_holds() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut store = AnimationStore::new();
+        let a = NodeId(30);
+        let mut ch = Choreography::new();
+        let s1 = ch.step(Cue::at(bad).not_before(bad), |ops| {
+            ops.animate(a, prop::OPACITY, 1.0, Curve::Instant);
+        });
+        store.set_time(0.5);
+        ch.tick(&mut store);
+        store.tick();
+        assert_eq!(ch.start_time(s1), Some(0.5), "bad={bad:?}");
+        assert!(ch.is_done(&store), "bad={bad:?}");
+        assert_eq!(store.get(a, prop::OPACITY), Some(1.0));
+    }
+
+    // Negative finite cue offsets remain allowed for overlapping steps.
+    let mut store = AnimationStore::new();
+    let (a, b) = (NodeId(31), NodeId(32));
+    store.set(a, prop::OPACITY, 0.0);
+    store.set(b, prop::OPACITY, 0.0);
+    let mut ch = Choreography::new();
+    let s1 = ch.step(Cue::now(), |ops| {
+        ops.animate(a, prop::OPACITY, 1.0, Curve::linear(0.5));
+    });
+    let s2 = ch.step(Cue::arrived(s1).after(-0.25), |ops| {
+        ops.animate(b, prop::OPACITY, 1.0, Curve::linear(0.25));
+    });
+    store.set_time(0.0);
+    ch.tick(&mut store);
+    assert_eq!(ch.start_time(s2), Some(0.25));
+
+    for bad_hold in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -2.0] {
+        let mut rstore = AnimationStore::new();
+        let n = NodeId(33);
+        let mut rep = PhaseAnimator::new()
+            .hold(bad_hold)
+            .phase(|p| {
+                p.animate(n, prop::OPACITY, 0.0, Curve::linear(0.25));
+            })
+            .phase(|p| {
+                p.animate(n, prop::OPACITY, 1.0, Curve::linear(0.25));
+            });
+        rstore.set_time(0.0);
+        rep.tick(&mut rstore);
+        rstore.tick();
+        assert_eq!(rep.current(), 1, "bad_hold={bad_hold:?}");
+        rstore.set_time(0.125);
+        rep.tick(&mut rstore);
+        rstore.tick();
+        assert_eq!(rep.current(), 1, "bad_hold={bad_hold:?}");
+        rstore.set_time(0.25);
+        rep.tick(&mut rstore);
+        rstore.tick();
+        assert_eq!(rep.current(), 0, "bad_hold={bad_hold:?}");
+    }
 }
