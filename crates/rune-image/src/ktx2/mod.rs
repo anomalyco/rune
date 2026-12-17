@@ -16,20 +16,15 @@ use crate::{ColorGamut, Decoded, ImageError, ImageLimits, MAX_ALLOC, MAX_SIDE};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::DecodeFailure;
 
-/// 12-byte KTX2 file identifier (`«KTX 20»\r\n\x1A\n`).
-pub(crate) const KTX2_IDENTIFIER: [u8; 12] = [
-    0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
-];
+#[cfg(any(
+    all(test, feature = "png"),
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+pub(crate) use crate::header::ktx2_probe::KTX2_IDENTIFIER;
+pub(crate) use crate::header::ktx2_probe::is_ktx2;
+use crate::header::ktx2_probe::{HEADER_BYTES, parse_raw_header};
 
-const HEADER_BYTES: usize = 80;
 const LEVEL_INDEX_ENTRY_BYTES: usize = 24;
-const MAX_METADATA_BYTES: usize = 1024 * 1024;
-
-/// Whether `bytes` begins with the 12-byte KTX2 file identifier.
-#[inline]
-pub(crate) fn is_ktx2(bytes: &[u8]) -> bool {
-    bytes.starts_with(&KTX2_IDENTIFIER)
-}
 
 /// Maps a Vulkan `VkFormat` to `(BlockFormat, default_srgb)` for supported ASTC LDR and BC7 formats.
 fn vk_format_to_block(vk_format: u32) -> Option<(BlockFormat, bool)> {
@@ -101,63 +96,21 @@ fn le_u64(bytes: &[u8], off: usize) -> u64 {
 }
 
 fn parse_header(hdr: &[u8; HEADER_BYTES]) -> Result<Ktx2Header, ImageError> {
-    if hdr[..12] != KTX2_IDENTIFIER {
-        return Err(ImageError("invalid KTX2 identifier".into()));
-    }
-    let vk_format = le_u32(hdr, 12);
-    let (format, default_srgb) = vk_format_to_block(vk_format).ok_or_else(|| {
-        ImageError(format!("unsupported KTX2 vkFormat {vk_format} (expected ASTC LDR or BC7)"))
+    let raw = parse_raw_header(hdr)?;
+    let (format, default_srgb) = vk_format_to_block(raw.vk_format).ok_or_else(|| {
+        ImageError(format!("unsupported KTX2 vkFormat {} (expected ASTC LDR or BC7)", raw.vk_format))
     })?;
-    let type_size = le_u32(hdr, 16);
-    if type_size != 1 {
-        return Err(ImageError(format!("invalid KTX2 typeSize {type_size} for block format")));
-    }
-    let width = le_u32(hdr, 20);
-    let height = le_u32(hdr, 24);
-    let depth = le_u32(hdr, 28);
-    let layers = le_u32(hdr, 32);
-    let faces = le_u32(hdr, 36);
-    let level_count_raw = le_u32(hdr, 40);
-    let supercompression = le_u32(hdr, 44);
-    let dfd_offset = le_u32(hdr, 48);
-    let dfd_length = le_u32(hdr, 52);
-    let kvd_offset = le_u32(hdr, 56);
-    let kvd_length = le_u32(hdr, 60);
-
-    if width == 0 || height == 0 {
-        return Err(ImageError("KTX2 image has zero dimension".into()));
-    }
-    if depth != 0 || layers != 0 || faces != 1 {
-        return Err(ImageError(format!(
-            "unsupported KTX2 dimensionality (depth={depth}, layers={layers}, faces={faces}; 2D single-face only)"
-        )));
-    }
-    if supercompression != 0 && supercompression != 2 {
-        return Err(ImageError(format!(
-            "unsupported KTX2 supercompressionScheme {supercompression} (expected 0=none or 2=zstd)"
-        )));
-    }
-    let level_count = if level_count_raw == 0 { 1 } else { level_count_raw as usize };
-    let max_mips = crate::mips::mip_count_for(width, height);
-    if level_count > max_mips {
-        return Err(ImageError(format!(
-            "KTX2 levelCount {level_count} exceeds maximum {max_mips} for {width}x{height}"
-        )));
-    }
-    if dfd_length as usize > MAX_METADATA_BYTES || kvd_length as usize > MAX_METADATA_BYTES {
-        return Err(ImageError("KTX2 metadata section exceeds size limit".into()));
-    }
     Ok(Ktx2Header {
         format,
         default_srgb,
-        width,
-        height,
-        level_count,
-        supercompression,
-        dfd_offset,
-        dfd_length,
-        kvd_offset,
-        kvd_length,
+        width: raw.width,
+        height: raw.height,
+        level_count: raw.level_count,
+        supercompression: raw.supercompression,
+        dfd_offset: raw.dfd_offset,
+        dfd_length: raw.dfd_length,
+        kvd_offset: raw.kvd_offset,
+        kvd_length: raw.kvd_length,
     })
 }
 
@@ -380,18 +333,6 @@ fn decompress_level(
         }
         _ => Err(ImageError("unsupported KTX2 supercompression scheme".into())),
     }
-}
-
-/// Validates a KTX2 header from `bytes` under `limits` and returns its declared `(width, height)`.
-pub(crate) fn probe_dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
-    let hdr_bytes: &[u8; HEADER_BYTES] = bytes
-        .get(..HEADER_BYTES)
-        .ok_or_else(|| ImageError("truncated KTX2 header".into()))?
-        .try_into()
-        .unwrap();
-    let hdr = parse_header(hdr_bytes)?;
-    validate_limits(&hdr, None, limits)?;
-    Ok((hdr.width, hdr.height))
 }
 
 /// Decodes a KTX2 image from an in-memory byte slice, loading all levels (`max_px == None`) or
