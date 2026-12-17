@@ -112,12 +112,15 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
         frame: &crate::present::PresentedFrame,
         plan: Option<&PosePlan>,
     ) {
+        let Some(keep) = self.paint.keep.get() else {
+            return;
+        };
         let s = if self.env.scale.is_finite() && self.env.scale > 0.0 {
             self.env.scale
         } else {
             frame.dpi_scale.max(1e-3)
         };
-        for group in self.paint.keep.or_init().retained.drawn_rect_groups() {
+        for group in keep.retained.drawn_rect_groups() {
             let Some(sample) = frame.layer(group.layer_id) else {
                 continue;
             };
@@ -134,7 +137,7 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
                     (dx_pt, dy_pt)
                 }
             };
-            for (base, live) in self.paint.keep.or_init().retained.drawn_rect_slice(group) {
+            for (base, live) in keep.retained.drawn_rect_slice(group) {
                 if !live.source.has_active_subscribers() {
                     live.store_quiet([base[0] + dx, base[1] + dy, base[2], base[3]]);
                 }
@@ -148,7 +151,11 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
     #[inline]
     fn sync_captured_drawn_rects_latest(&self) {
         if !rune_core::render_used::retained_layer_used()
-            || self.paint.keep.or_init().retained.drawn_rect_groups().is_empty()
+            || self
+                .paint
+                .keep
+                .get()
+                .is_none_or(|keep| keep.retained.drawn_rect_groups().is_empty())
         {
             return;
         }
@@ -166,7 +173,10 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
     /// retained layer still has zero visual `El::live_*` subscribers across all windows.
     #[inline]
     fn captured_drawn_rects_unsubscribed(&self) -> bool {
-        self.paint.keep.or_init().retained.all_drawn_rects_unsubscribed()
+        self.paint
+            .keep
+            .get()
+            .is_none_or(|keep| keep.retained.all_drawn_rects_unsubscribed())
     }
 
     fn capture_retained_drawn_rects(

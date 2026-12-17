@@ -430,7 +430,9 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn clear_help_hits(&mut self) {
         self.hit.clear_help_hits();
-        self.paint.keep.or_insert().off_once = true;
+        if let Some(keep) = self.paint.keep.get_mut() {
+            keep.off_once = true;
+        }
     }
 
     /// A press or key: hide the tooltip, fading out, until the pointer leaves its element.

@@ -92,7 +92,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     /// instance keeps its index, so the host cannot tell it changed from the slot list alone.
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_arch = "wasm32")), allow(dead_code))]
     fn cycle_shape_spliced(&self) -> bool {
-        self.paint.keep.or_init().cycles.shape_spliced
+        self.paint.keep.get().is_some_and(|k| k.cycles.shape_spliced)
     }
 
     /// The paint the instances come from.
