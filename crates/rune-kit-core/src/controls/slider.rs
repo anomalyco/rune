@@ -39,7 +39,8 @@ pub(super) fn knob_visual(key: &'static str, knob_d: f32, knob_y: f32, state: St
     let knob = el().key(key).size(knob_d, knob_d).mt(knob_y).radius(knob_d * 0.5).border(1.0, c.border_base);
     let knob = k.surface_state(knob, state, c.knob, c.hover, c.pressed, !disabled);
     let knob = k.elevate(knob, &k.elevation.knob);
-    k.focus_ring_state(knob, 2.0, 2.0, state == State::Focus).a11y_hidden()
+    let fr = k.focus_ring_metrics();
+    k.focus_ring_state(knob, fr.width, fr.offset, state == State::Focus).a11y_hidden()
 }
 
 pub(super) fn slider_label(label: String, disabled: bool, k: &Kit) -> El {
@@ -310,7 +311,8 @@ impl Slider {
 
         let mut track = slider_track(if knobless { 2 } else { 3 }, bar_h, track_y, k);
         if mixed || knobless {
-            track = k.focus_ring_state(track, 2.0, 2.0, self.chrome.state == State::Focus);
+            let fr = k.focus_ring_metrics();
+            track = k.focus_ring_state(track, fr.width, fr.offset, self.chrome.state == State::Focus);
         }
 
         let mut visual = el().min_w(knob_d).h(hit_h).motion(k.motion.control);

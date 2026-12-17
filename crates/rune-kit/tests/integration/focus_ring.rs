@@ -1,4 +1,4 @@
-use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, SystemAccent, TextEdit, col};
+use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, PaintCommand, Runtime, SystemAccent, TextEdit, col};
 use rune_kit::*;
 
 fn view(s: &TextEdit, cx: &mut Cx<TextEdit>) -> El {
@@ -34,4 +34,191 @@ fn kit_controls_draw_one_ring_their_own() {
         if !stops.contains(&at) { stops.push(at); }
     }
     assert!(stops.len() >= 8, "Tab visited {stops:?}");
+}
+
+const FOCUS_SENTINEL: Color = Color { r: 0.9, g: 0.1, b: 0.8, a: 1.0 };
+
+#[derive(Clone, Copy)]
+enum ControlKind {
+    Segmented,
+    TextInputAction,
+    Slider,
+    SliderKnobless,
+    SliderMixed,
+    RangeSlider,
+    ShortcutRecorder,
+    ColorPicker,
+    DatePicker,
+}
+
+struct Harness {
+    ring: Option<FocusRingMetrics>,
+    kind: ControlKind,
+    edit: TextEdit,
+    shortcut: ShortcutRecorderState,
+    date: DatePickerState,
+}
+
+fn harness_view(s: &Harness, cx: &mut Cx<Harness>) -> El {
+    if matches!(s.kind, ControlKind::TextInputAction) {
+        // `action_button` omits `.focusable(true)` on desktop so presses keep editor focus;
+        // enable `web_focus` so Tab visits the pressable `role="button"` copy action.
+        cx.web_focus();
+    }
+    let mut k = Kit::neutral(true);
+    k.c.border_focus = FOCUS_SENTINEL;
+    k.metrics.focus_ring = s.ring;
+    let control = match s.kind {
+        ControlKind::Segmented => SegmentedControl::new(&["One", "Two"], Some(0)).key("seg").build(&k),
+        ControlKind::TextInputAction => TextInput::new(&s.edit)
+            .on_edit(|s: &mut Harness| &mut s.edit)
+            .copy_button()
+            .on_action(|_: &mut Harness, _| {})
+            .build(&k)
+            .key("ti"),
+        ControlKind::Slider => Slider::new("sl", 0.5).build(&k),
+        ControlKind::SliderKnobless => Slider::new("sl", 0.5).knobless().build(&k),
+        ControlKind::SliderMixed => Slider::new("sl", 0.5).mixed(true).build(&k),
+        ControlKind::RangeSlider => RangeSlider::new("rsl", 0.25, 0.75).build(&k),
+        ControlKind::ShortcutRecorder => {
+            ShortcutRecorder::new("sr", &s.shortcut, |s: &mut Harness| &mut s.shortcut).build(&k)
+        }
+        ControlKind::ColorPicker => ColorPicker::new(Hsv { h: 0.0, s: 1.0, v: 1.0 })
+            .swatches([Hsv { h: 120.0, s: 1.0, v: 1.0 }])
+            .build(&k),
+        ControlKind::DatePicker => DatePicker::new(&s.date).key("cal").build(&k),
+    };
+    col().padding(16.0).items_start().child(control)
+}
+
+fn is_sentinel(c: Color) -> bool {
+    (c.r - FOCUS_SENTINEL.r).abs() < 1e-4
+        && (c.g - FOCUS_SENTINEL.g).abs() < 1e-4
+        && (c.b - FOCUS_SENTINEL.b).abs() < 1e-4
+        && (c.a - FOCUS_SENTINEL.a).abs() < 1e-4
+}
+
+fn tab_focus_rings(kind: ControlKind, ring: Option<FocusRingMetrics>) -> Vec<(String, Vec<(f32, f32)>)> {
+    let state = Harness {
+        ring,
+        kind,
+        edit: TextEdit::new("hello"),
+        shortcut: ShortcutRecorderState::default(),
+        date: DatePickerState::new(DateValue::new(2026, 4, 15)),
+    };
+    let mut rt = Runtime::new(state, harness_view, (480.0, 480.0), Env::new(true, 1.0));
+    rt.set_tab_visits_controls(true);
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let mut visited = Vec::new();
+    for _ in 0..16 {
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        let snap = rt.frame_snapshot(0.0);
+        let els = rt.elements();
+        let Some(focused) = els.into_iter().find(|e| e.focused) else { continue };
+        if visited.iter().any(|(p, _)| p == &focused.path) {
+            break;
+        }
+        let rings = snap
+            .snapshot
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                PaintCommand::Outline { width, offset, color, .. } if is_sentinel(*color) => {
+                    Some((*width, *offset))
+                }
+                _ => None,
+            })
+            .collect();
+        visited.push((focused.path, rings));
+    }
+    visited
+}
+
+fn rings_for_suffix<'a>(stops: &'a [(String, Vec<(f32, f32)>)], suffix: &str) -> &'a [(f32, f32)] {
+    stops
+        .iter()
+        .find(|(path, _)| path.ends_with(suffix))
+        .map(|(_, rings)| rings.as_slice())
+        .unwrap_or_else(|| panic!("Tab did not visit {suffix:?}; visited: {stops:?}"))
+}
+
+#[test]
+fn controls_read_kit_focus_ring_metrics_and_preserve_defaults() {
+    let custom = Some(FocusRingMetrics { width: 1.5, offset: 2.0 });
+
+    let seg_default = tab_focus_rings(ControlKind::Segmented, None);
+    let seg_custom = tab_focus_rings(ControlKind::Segmented, custom);
+    assert_eq!(rings_for_suffix(&seg_default, "/segment0"), &[(2.0, -2.0)]);
+    assert_eq!(rings_for_suffix(&seg_custom, "/segment0"), &[(1.5, 2.0)]);
+
+    let ti_default = tab_focus_rings(ControlKind::TextInputAction, None);
+    let ti_custom = tab_focus_rings(ControlKind::TextInputAction, custom);
+    assert_eq!(rings_for_suffix(&ti_default, "/action"), &[(2.0, -2.0)]);
+    assert_eq!(rings_for_suffix(&ti_custom, "/action"), &[(1.5, 2.0)]);
+    // Outer TextInput shell remains governed by Kit::metrics.field (default 1.0, -1.0).
+    assert_eq!(rings_for_suffix(&ti_custom, "/input"), &[(1.0, -1.0)]);
+
+    for kind in [ControlKind::Slider, ControlKind::SliderKnobless, ControlKind::SliderMixed] {
+        let def = tab_focus_rings(kind, None);
+        let ovr = tab_focus_rings(kind, custom);
+        assert_eq!(def.len(), 1, "expected one slider stop: {def:?}");
+        assert_eq!(def[0].1, vec![(2.0, 2.0)]);
+        assert_eq!(ovr[0].1, vec![(1.5, 2.0)]);
+    }
+
+    let rsl_default = tab_focus_rings(ControlKind::RangeSlider, None);
+    let rsl_custom = tab_focus_rings(ControlKind::RangeSlider, custom);
+    assert_eq!(rsl_default.len(), 2, "expected two RangeSlider stops: {rsl_default:?}");
+    assert_eq!(rsl_custom.len(), 2, "expected two RangeSlider stops: {rsl_custom:?}");
+    for (_, rings) in &rsl_default {
+        assert_eq!(rings, &[(2.0, 2.0)]);
+    }
+    for (_, rings) in &rsl_custom {
+        assert_eq!(rings, &[(1.5, 2.0)]);
+    }
+
+    let sr_default = tab_focus_rings(ControlKind::ShortcutRecorder, None);
+    let sr_custom = tab_focus_rings(ControlKind::ShortcutRecorder, custom);
+    assert_eq!(rings_for_suffix(&sr_default, "/sr"), &[(2.0, 2.0)]);
+    assert_eq!(rings_for_suffix(&sr_custom, "/sr"), &[(1.5, 2.0)]);
+
+    let cp_default = tab_focus_rings(ControlKind::ColorPicker, None);
+    let cp_custom = tab_focus_rings(ControlKind::ColorPicker, custom);
+    for suffix in ["/square", "/hue", "/swatch0"] {
+        assert_eq!(rings_for_suffix(&cp_default, suffix), &[(2.0, 2.0)]);
+        assert_eq!(rings_for_suffix(&cp_custom, suffix), &[(1.5, 2.0)]);
+    }
+
+    let dp_default = tab_focus_rings(ControlKind::DatePicker, None);
+    let dp_custom = tab_focus_rings(ControlKind::DatePicker, custom);
+    assert_eq!(rings_for_suffix(&dp_default, "/cal-day-2026-04-15"), &[(2.0, 1.0)]);
+    assert_eq!(rings_for_suffix(&dp_custom, "/cal-day-2026-04-15"), &[(1.5, 2.0)]);
+}
+
+#[test]
+fn focus_ring_metrics_sanitizes_negative_and_non_finite_values() {
+    for bad_width in [-3.0, f32::NAN, f32::INFINITY] {
+        let stops = tab_focus_rings(
+            ControlKind::Segmented,
+            Some(FocusRingMetrics { width: bad_width, offset: 2.0 }),
+        );
+        assert!(rings_for_suffix(&stops, "/segment0").is_empty(), "width={bad_width}");
+    }
+    for bad_offset in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let stops = tab_focus_rings(
+            ControlKind::Segmented,
+            Some(FocusRingMetrics { width: 1.5, offset: bad_offset }),
+        );
+        assert_eq!(rings_for_suffix(&stops, "/segment0"), &[(1.5, 0.0)], "offset={bad_offset}");
+    }
+}
+
+#[test]
+fn switch_key_builder_sets_root_key_and_ignores_blank() {
+    let k = Kit::neutral(true);
+    assert_eq!(Switch::new(true).key("my-switch").build(&k).key_ref(), Some("my-switch"));
+    assert_eq!(Switch::new(true).key("   ").build(&k).key_ref(), None);
+    assert_eq!(Switch::new(false).key("").build(&k).key_ref(), None);
+    assert_eq!(Switch::new(false).build(&k).key_ref(), None);
 }

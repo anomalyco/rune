@@ -8,12 +8,17 @@ use crate::Kit;
 
 /// Width and outward offset of the keyboard focus ring drawn around push [`Button`](crate::Button),
 /// [`IconButton`](crate::IconButton), [`Checkbox`](crate::Checkbox), [`RadioItem`](crate::RadioItem),
-/// [`Switch`](crate::Switch), and [`Link`](crate::Link) controls (as well as custom elements
-/// painted with [`ButtonSkin::paint`](crate::ButtonSkin::paint)).
+/// [`Switch`](crate::Switch), [`Link`](crate::Link), [`SegmentedControl`](crate::SegmentedControl),
+/// [`TextInput`](crate::TextInput) action buttons, [`Slider`](crate::Slider),
+/// [`RangeSlider`](crate::RangeSlider), [`ShortcutRecorder`](crate::ShortcutRecorder),
+/// [`ColorPicker`](crate::ColorPicker), and [`DatePicker`](crate::DatePicker) controls (as well as
+/// custom elements painted with [`ButtonSkin::paint`](crate::ButtonSkin::paint)).
 ///
 /// Defaults to `width: 2.0, offset: 2.0` (a 2-point ring sitting 2 points outside the control's
-/// edge). Set `offset: -width` (for example [`FocusRingMetrics::inset`]) for an inset ring that
-/// stays visible inside clipped toolbars and split panes.
+/// edge) unless a control defines its own inset/tighter default when `Kit::metrics.focus_ring` is
+/// `None` (`2.0, -2.0` on `SegmentedControl` and `TextInput` action buttons; `2.0, 1.0` on
+/// `DatePicker` day cells). Set `offset: -width` (for example [`FocusRingMetrics::inset`]) for an
+/// inset ring that stays visible inside clipped toolbars and split panes.
 ///
 /// ```
 /// # use rune_kit_core::{Button, FocusRingMetrics, Kit};
@@ -271,11 +276,15 @@ impl ImageZoomMetrics {
 }
 
 impl Kit {
-    pub(crate) fn focus_ring_metrics(&self) -> FocusRingMetrics {
-        let m = self.metrics.focus_ring.unwrap_or_else(|| FocusRingMetrics::kit(self));
+    pub(crate) fn focus_ring_metrics_or(&self, default: FocusRingMetrics) -> FocusRingMetrics {
+        let m = self.metrics.focus_ring.unwrap_or(default);
         let width = non_neg(m.width);
         let offset = if m.offset.is_finite() { m.offset } else { 0.0 };
         FocusRingMetrics { width, offset }
+    }
+
+    pub(crate) fn focus_ring_metrics(&self) -> FocusRingMetrics {
+        self.focus_ring_metrics_or(FocusRingMetrics::kit(self))
     }
 
     pub(crate) fn icon_button_look(&self) -> IconButtonLook {

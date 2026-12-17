@@ -1,6 +1,6 @@
 use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, el, icon, row};
 
-use crate::{Acts, Kit, State, headless};
+use crate::{Acts, FocusRingMetrics, Kit, State, headless};
 
 use super::{ActionButton, EditActs, action_button, editor_input_spec, field_shell, trailing_slot};
 
@@ -281,6 +281,7 @@ impl TextInput {
             } else {
                 (rune::labels::label(rune::Label::Copy), None, k.glyph.copy, 20.0, k.radius.sm)
             };
+            let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
             let mut b = action_button(
                 k,
                 ActionButton { key: "action", label, help, glyph, side, radius, icon_color: c.icon_muted },
@@ -288,8 +289,8 @@ impl TextInput {
                 self.copy_acts,
             )
             .self_center()
-            // Inside, clear of the field's edge it sits on (`text-input.css`, opencode#64909).
-            .focus_ring(2.0, -2.0, c.border_focus);
+            // Inside by default, clear of the field's edge (`text-input.css`, opencode#64909).
+            .focus_ring(fr.width, fr.offset, c.border_focus);
             if self.clear {
                 b = b.mr(-m.padding_x);
             }

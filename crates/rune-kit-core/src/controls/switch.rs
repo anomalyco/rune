@@ -3,9 +3,10 @@
 
 use rune::{Color, El, TextStyle, Tx, el, row, text};
 
-use crate::{Acts, ControlSize, Kit, State, headless};
+use crate::{Acts, ControlSize, Kit, State, headless, nonblank};
 
 pub struct Switch {
+    key: Option<String>,
     label: Option<String>,
     checked: bool,
     standard: bool,
@@ -22,6 +23,7 @@ pub struct Switch {
 impl Switch {
     pub fn new(checked: bool) -> Switch {
         Switch {
+            key: None,
             label: None,
             checked,
             standard: false,
@@ -34,6 +36,11 @@ impl Switch {
             state: State::Rest,
             acts: Acts::default(),
         }
+    }
+    /// Explicit element key for the switch root (blank keys are ignored).
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = nonblank(key);
+        self
     }
     pub fn label(mut self, l: impl Into<String>) -> Self {
         self.label = Some(l.into());
@@ -141,6 +148,9 @@ impl Switch {
             );
         }
         root = root.child(control.key("control").a11y_hidden());
+        if let Some(key) = self.key {
+            root = root.key(key);
+        }
         let mut sw = headless::Switch::new(self.checked, root)
             .disabled(disabled)
             .with_acts(self.acts);
