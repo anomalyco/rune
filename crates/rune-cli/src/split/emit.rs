@@ -9,15 +9,16 @@ use wasmparser::{BinaryReader, BlockType, FuncType, Operator, OperatorsReader, R
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::split::abi::BUILD_ID_SECTION;
+use crate::split::data::{coalesce_data_segments, collect_indexed_data_segments, write_data_section};
 use crate::split::graph::Owner;
 use crate::split::patch::{
     DeferredFuncOffsetPatch, PatchMaps, apply_deferred_func_offsets, encode_func_type,
     encode_global_type, encode_memory_type, encode_table_type, patch_code_relocs,
-    patch_data_relocs, read_uleb128_u32, write_custom_section, write_section, write_sleb128_i64,
+    read_uleb128_u32, write_custom_section, write_section, write_sleb128_i64,
     write_str, write_uleb128_u32,
 };
 use crate::split::plan::{ModulePlan, PlannedElemTarget, PlannedExportTarget};
-use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule};
+use crate::split::reloc::{LinkingSymbol, ParsedModule};
 
 const WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
 
@@ -126,8 +127,12 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         next_global_idx += 1;
     }
 
-    for (out_idx, &in_data_idx) in plan.data_segments.iter().enumerate() {
-        maps.data_map.insert(in_data_idx, out_idx as u32);
+    let indexed_data = collect_indexed_data_segments(module, &plan.defined_funcs)?;
+    let data_groups = coalesce_data_segments(module, plan, &indexed_data);
+    for (out_idx, group) in data_groups.iter().enumerate() {
+        for &in_data_idx in &group.members {
+            maps.data_map.insert(in_data_idx, out_idx as u32);
+        }
     }
 
     let mut needs_data_count = false;
@@ -335,7 +340,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     // Section 12: DataCount
     if needs_data_count {
         let mut sec = Vec::new();
-        write_uleb128_u32(plan.data_segments.len() as u32, &mut sec);
+        write_uleb128_u32(data_groups.len() as u32, &mut sec);
         write_section(12, &sec, &mut out);
     }
 
@@ -394,35 +399,8 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         write_section(10, &sec, &mut out);
     }
 
-    // Section 11: Data (with exact `reloc.DATA` patching)
-    if !plan.data_segments.is_empty() {
-        let mut sec = Vec::new();
-        write_uleb128_u32(plan.data_segments.len() as u32, &mut sec);
-        for &d_idx in &plan.data_segments {
-            let seg = &module.data_segments[d_idx as usize];
-            let mut data_buf = seg.data.clone();
-            patch_data_relocs(module, &seg.relocs, &patch_maps, &func_code_offsets, &mut data_buf)?;
-            match &seg.kind {
-                ParsedDataKind::Passive => sec.push(0x01),
-                ParsedDataKind::Active { memory_index, offset_expr, offset_const } => {
-                    if *memory_index == 0 { sec.push(0x00); } else {
-                        sec.push(0x02);
-                        write_uleb128_u32(*memory_index, &mut sec);
-                    }
-                    if let Some(off) = offset_const {
-                        sec.push(0x41);
-                        write_sleb128_i64(i64::from(*off), &mut sec);
-                        sec.push(0x0B);
-                    } else {
-                        sec.extend_from_slice(offset_expr);
-                    }
-                }
-            }
-            write_uleb128_u32(data_buf.len() as u32, &mut sec);
-            sec.extend_from_slice(&data_buf);
-        }
-        write_section(11, &sec, &mut out);
-    }
+    // Section 11: Data (with exact `reloc.DATA` patching + contiguous active-segment coalescing)
+    write_data_section(module, &data_groups, &patch_maps, &func_code_offsets, &mut out)?;
 
     for custom in &module.preserved_customs {
         if custom.name == "target_features" || plan.owner == Owner::Main {
