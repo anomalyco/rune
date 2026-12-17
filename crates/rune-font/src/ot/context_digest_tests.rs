@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use super::buffer::UnicodeBuffer;
 use super::context::OuterContext;
-use super::digest::{FirstGlyphDigest, NO_DIGEST, hash_gsub};
+use super::digest::{DigestKind, FirstGlyphDigest, NO_DIGEST, hash_gsub};
 use super::features::Feature;
 use super::gsub::Gsub;
 use super::layout::{GlyphInfo, LookupEntry};
@@ -16,6 +16,8 @@ use super::shaper::{ShapeOptions, ShaperData, TableView};
 use crate::be::{GlyphId, Tag, tags};
 use crate::sfnt::FontRef;
 
+const GSUB_SINGLE: u16 = 1;
+const GSUB_LIGATURE: u16 = 4;
 const GSUB_CONTEXT: u16 = 5;
 const GSUB_CHAIN_CONTEXT: u16 = 6;
 const GSUB_EXTENSION: u16 = 7;
@@ -219,7 +221,7 @@ fn digest_exact_containment_and_fallback_bounds() {
     // Direct call with wrong expected kind -> None.
     let gsub_ok = Gsub::parse(&raw_direct).unwrap();
     let hdr = gsub_ok.layout.lookup(0).unwrap();
-    assert_eq!(FirstGlyphDigest::try_build(&hdr, GSUB_EXTENSION, GSUB_CONTEXT, false), None);
+    assert_eq!(FirstGlyphDigest::try_build(&hdr, GSUB_EXTENSION, GSUB_CONTEXT, DigestKind::Context), None);
 }
 
 #[test]
@@ -343,11 +345,18 @@ fn inter_regular_parity_and_buffer_bytes() {
         "a",
         "\u{00E9}",
         "->",
+        "a --> b a ==> b a <=> b fi fl ffi",
     ];
 
     for dir in [Direction::Ltr, Direction::Rtl] {
         let plan_fast = ShapePlan::for_shaper(&shaper, dir, Some(tags::LATN), None, &[]).unwrap();
         assert!(plan_fast.gsub_digests.len() >= 1);
+        if dir == Direction::Ltr {
+            assert!(
+                plan_fast.gsub_digests.len() > 2,
+                "Inter LTR Latin plan should include direct Single/Ligature digests",
+            );
+        }
         assert!(
             plan_fast
                 .gsub_digests
@@ -521,4 +530,212 @@ fn format_row(unit: &str, suffix: &str) -> String {
     }
     s.push_str(suffix);
     s
+}
+
+fn gsub_single1(cov: &[u8], delta: i16) -> Vec<u8> {
+    let mut o = Vec::new();
+    pu16(&mut o, 1);
+    pu16(&mut o, 6);
+    pu16(&mut o, delta as u16);
+    o.extend_from_slice(cov);
+    o
+}
+
+fn gsub_lig1(first_glyphs: &[u16], ligs: &[(u16, u16)]) -> Vec<u8> {
+    let cov = cov1(first_glyphs);
+    let mut o = Vec::new();
+    pu16(&mut o, 1);
+    let cov_off = 6 + ligs.len() * 2;
+    pu16(&mut o, cov_off as u16);
+    pu16(&mut o, ligs.len() as u16);
+    for i in 0..ligs.len() {
+        pu16(&mut o, (cov_off + cov.len() + i * 10) as u16);
+    }
+    o.extend_from_slice(&cov);
+    for &(lig_gid, comp) in ligs {
+        pu16(&mut o, 1);
+        pu16(&mut o, 4);
+        pu16(&mut o, lig_gid);
+        pu16(&mut o, 2);
+        pu16(&mut o, comp);
+    }
+    o
+}
+
+#[test]
+fn direct_single_and_ligature_digest_acceptance_and_rejections() {
+    let s1 = gsub_single1(&cov1(&[10, 513]), 5);
+    let s2 = gsub_single2(&[20], &[25]);
+    let l1 = gsub_lig1(&[10, 513], &[(30, 11), (31, 12)]);
+    let l2 = gsub_lig1(&[40], &[(42, 41)]);
+
+    for (lookup, label) in [
+        (build_lookup(GSUB_SINGLE, &[&s1]), "single fmt1 x1"),
+        (build_lookup(GSUB_SINGLE, &[&s1, &s2]), "single fmt1+fmt2"),
+        (build_lookup(GSUB_EXTENSION, &[&ext_sub(GSUB_SINGLE, &s1)]), "ext single x1"),
+        (
+            build_lookup(GSUB_EXTENSION, &[&ext_sub(GSUB_SINGLE, &s1), &ext_sub(GSUB_SINGLE, &s2)]),
+            "ext single fmt1+fmt2",
+        ),
+        (build_lookup(GSUB_LIGATURE, &[&l1]), "lig fmt1 x1"),
+        (build_lookup(GSUB_LIGATURE, &[&l1, &l2]), "lig fmt1 x2"),
+        (build_lookup(GSUB_EXTENSION, &[&ext_sub(GSUB_LIGATURE, &l1)]), "ext lig x1"),
+        (
+            build_lookup(
+                GSUB_EXTENSION,
+                &[&ext_sub(GSUB_LIGATURE, &l1), &ext_sub(GSUB_LIGATURE, &l2)],
+            ),
+            "ext lig x2",
+        ),
+    ] {
+        let raw = parse_single_lookup_gsub(lookup);
+        let d = Gsub::parse(&raw).unwrap().build_context_digest(0).expect(label);
+        assert!(d.may_contain(GlyphId(10)), "{label}");
+        assert!(d.may_contain(GlyphId(513)), "{label}");
+        assert!(d.may_contain(GlyphId(1)), "{label} mod-512 collision");
+        assert!(!d.may_contain(GlyphId(2)), "{label}");
+    }
+
+    let c1 = cov1(&[1]);
+    let make_hdr = |fmt: u16, cov_off: u16, extra: &[u8]| {
+        let mut o = Vec::new();
+        pu16(&mut o, fmt);
+        pu16(&mut o, cov_off);
+        pu16(&mut o, 0);
+        o.extend_from_slice(extra);
+        o
+    };
+    let s_fmt3 = make_hdr(3, 6, &c1);
+    let l_fmt2 = make_hdr(2, 6, &c1);
+    let s_null = make_hdr(1, 0, &c1);
+    let s_oob = make_hdr(1, 99, &[]);
+    let l_null = make_hdr(1, 0, &c1);
+    let l_oob = make_hdr(1, 99, &[]);
+    let gids_513: Vec<u16> = (0..513).collect();
+    let s_513 = gsub_single1(&cov1(&gids_513), 1);
+    let s_sat = gsub_single1(&cov2(&[(0, 255, 0), (256, 511, 256)]), 1);
+    let many_s = vec![s1.as_slice(); 257];
+    let many_l = vec![l1.as_slice(); 257];
+
+    for (lookup, label) in [
+        (build_lookup(GSUB_SINGLE, &[]), "single 0 subtables"),
+        (build_lookup(GSUB_LIGATURE, &[]), "lig 0 subtables"),
+        (build_lookup(GSUB_SINGLE, &many_s), "single 257 subtables"),
+        (build_lookup(GSUB_LIGATURE, &many_l), "lig 257 subtables"),
+        (build_lookup(GSUB_SINGLE, &[&s_fmt3]), "single fmt3"),
+        (build_lookup(GSUB_LIGATURE, &[&l_fmt2]), "lig fmt2"),
+        (build_lookup(GSUB_SINGLE, &[&s_null]), "single null cov"),
+        (build_lookup(GSUB_SINGLE, &[&s_oob]), "single oob cov"),
+        (build_lookup(GSUB_LIGATURE, &[&l_null]), "lig null cov"),
+        (build_lookup(GSUB_LIGATURE, &[&l_oob]), "lig oob cov"),
+        (build_lookup(GSUB_SINGLE, &[&s_513]), "single >512 cov entries"),
+        (build_lookup(GSUB_SINGLE, &[&s_sat]), "single saturated"),
+        (
+            build_lookup(
+                GSUB_EXTENSION,
+                &[&ext_sub(GSUB_SINGLE, &s1), &ext_sub(GSUB_LIGATURE, &l1)],
+            ),
+            "mixed ext single+lig",
+        ),
+    ] {
+        let raw = parse_single_lookup_gsub(lookup);
+        assert_eq!(Gsub::parse(&raw).unwrap().build_context_digest(0), None, "{label}");
+    }
+}
+
+#[test]
+fn direct_single_and_ligature_digest_exact_budget_parity() {
+    let s1 = gsub_single1(&cov1(&[10, 513]), 5);
+    let s2 = gsub_single2(&[20], &[25]);
+    let l1 = gsub_lig1(&[10, 513], &[(30, 11), (31, 12)]);
+    let l2 = gsub_lig1(&[40], &[(42, 41)]);
+
+    // Include hits (10, 513), mod-512 collision (1), definite misses (2, 3), and a masked-out
+    // slot (mask = 0) skipped by `skip_slot` with zero budget charge.
+    let spec: &[(u16, u32)] = &[
+        (2, 1),
+        (2, 0),
+        (1, 1),
+        (10, 1),
+        (11, 1),
+        (3, 1),
+        (513, 1),
+        (12, 1),
+        (20, 1),
+    ];
+    let make_glyphs = || -> Vec<GlyphInfo> {
+        spec.iter()
+            .enumerate()
+            .map(|(i, &(g, mask))| GlyphInfo {
+                gid: GlyphId(g),
+                cluster: i as u32,
+                mask,
+                ..GlyphInfo::default()
+            })
+            .collect()
+    };
+
+    for (lookup, label) in [
+        (build_lookup(GSUB_SINGLE, &[&s1]), "single x1"),
+        (build_lookup(GSUB_SINGLE, &[&s1, &s2]), "single x2"),
+        (build_lookup(GSUB_EXTENSION, &[&ext_sub(GSUB_SINGLE, &s1)]), "ext single x1"),
+        (
+            build_lookup(GSUB_EXTENSION, &[&ext_sub(GSUB_SINGLE, &s1), &ext_sub(GSUB_SINGLE, &s2)]),
+            "ext single x2",
+        ),
+        (build_lookup(GSUB_LIGATURE, &[&l1]), "lig x1"),
+        (build_lookup(GSUB_LIGATURE, &[&l1, &l2]), "lig x2"),
+        (build_lookup(GSUB_EXTENSION, &[&ext_sub(GSUB_LIGATURE, &l1)]), "ext lig x1"),
+        (
+            build_lookup(
+                GSUB_EXTENSION,
+                &[&ext_sub(GSUB_LIGATURE, &l1), &ext_sub(GSUB_LIGATURE, &l2)],
+            ),
+            "ext lig x2",
+        ),
+    ] {
+        let raw = parse_single_lookup_gsub(lookup);
+        let gsub = Gsub::parse(&raw).unwrap();
+        let digest = gsub.build_context_digest(0).expect(label);
+        for initial in 0..=47 {
+            let mut g_with = make_glyphs();
+            let mut g_none = make_glyphs();
+            let (mut lig_with, mut lig_none) = (1u16, 1u16);
+            let (mut edits_with, mut edits_none) = (Vec::new(), Vec::new());
+            let (mut b_with, mut b_none) = (initial, initial);
+
+            gsub.apply_lookup(
+                0, 1, false, 1, 0, Some(&digest), None, OuterContext::EMPTY,
+                &mut g_with, &mut lig_with, &mut edits_with, 64, &mut b_with,
+            )
+            .unwrap();
+            gsub.apply_lookup(
+                0, 1, false, 1, 0, None, None, OuterContext::EMPTY,
+                &mut g_none, &mut lig_none, &mut edits_none, 64, &mut b_none,
+            )
+            .unwrap();
+
+            assert_eq!(b_with, b_none, "{label} initial={initial}");
+            assert_eq!(lig_with, lig_none, "{label} initial={initial}");
+            let ids_with: Vec<(u16, bool)> = g_with.iter().map(|g| (g.gid.0, g.substituted)).collect();
+            let ids_none: Vec<(u16, bool)> = g_none.iter().map(|g| (g.gid.0, g.substituted)).collect();
+            assert_eq!(ids_with, ids_none, "{label} initial={initial}");
+        }
+    }
+
+    // Confirm a 1-subtable direct lookup charges 1 unit (not 2) per skipped slot.
+    let raw = parse_single_lookup_gsub(build_lookup(GSUB_SINGLE, &[&s1]));
+    let gsub = Gsub::parse(&raw).unwrap();
+    let digest = gsub.build_context_digest(0).unwrap();
+    let mut glyphs = vec![
+        GlyphInfo { gid: GlyphId(2), cluster: 0, mask: 1, ..GlyphInfo::default() },
+        GlyphInfo { gid: GlyphId(3), cluster: 1, mask: 1, ..GlyphInfo::default() },
+    ];
+    let (mut lig, mut edits, mut budget) = (1u16, Vec::new(), 10usize);
+    gsub.apply_lookup(
+        0, 1, false, 1, 0, Some(&digest), None, OuterContext::EMPTY,
+        &mut glyphs, &mut lig, &mut edits, 64, &mut budget,
+    )
+    .unwrap();
+    assert_eq!(budget, 8);
 }

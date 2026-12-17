@@ -15,6 +15,7 @@ use crate::ot::shaper::TableView;
 
 const DIGEST_WORDS: usize = 8;
 const DIGEST_BITS: usize = DIGEST_WORDS * 64;
+const DIGEST_MIN_DIRECT_SUBTABLES: usize = 1;
 const DIGEST_MIN_SUBTABLES: usize = 4;
 const DIGEST_MAX_SUBTABLES: usize = 256;
 const DIGEST_MAX_COVERAGE_ENTRIES: usize = 512;
@@ -23,8 +24,18 @@ const MAX_PLAN_DIGESTS: usize = 1024;
 /// Sentinel stored in [`LookupEntry::digest`] when a lookup has no digest.
 pub(crate) const NO_DIGEST: u16 = u16::MAX;
 
+/// `GSUB` lookup kind eligible for a precomputed [`FirstGlyphDigest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DigestKind {
+    Single,
+    Ligature,
+    Context,
+    ChainContext,
+}
+
 /// Conservative 512-bit modular filter (`gid & 511`) over the union of first-input coverages of a
-/// uniform format-3 contextual or chaining-contextual lookup.
+/// uniform `SingleSubst` (formats 1/2), `LigatureSubst` (format 1), or format-3 contextual /
+/// chaining-contextual lookup.
 ///
 /// False positives fall through to the normal matcher; false negatives cannot occur when
 /// constructed via [`Self::try_build`].
@@ -62,43 +73,69 @@ impl FirstGlyphDigest {
         }
     }
 
-    /// Builds a digest for `header` when every subtable resolves to `expected_kind` (format-3
-    /// `SequenceContext` or `ChainedSequenceContext`) within strict entry and span bounds.
+    /// Builds a digest for `header` when every subtable resolves to `expected_kind` (`SingleSubst`
+    /// formats 1/2, `LigatureSubst` format 1, or format-3 `SequenceContext` /
+    /// `ChainedSequenceContext`) within strict entry and span bounds.
     ///
     /// Returns `None` if the lookup falls outside bounds, contains any malformed/mismatched
-    /// subtable or coverage range, or saturates all 512 modular buckets.
+    /// subtable or coverage range (including null/OOB coverage offsets), or saturates all 512
+    /// modular buckets.
     pub(crate) fn try_build(
         header: &LookupHeader<'_>,
         ext_type: u16,
         expected_kind: u16,
-        is_chained: bool,
+        digest_kind: DigestKind,
     ) -> Option<Self> {
+        let min_subtables = match digest_kind {
+            DigestKind::Single | DigestKind::Ligature => DIGEST_MIN_DIRECT_SUBTABLES,
+            DigestKind::Context | DigestKind::ChainContext => DIGEST_MIN_SUBTABLES,
+        };
         let sub_count = header.subtable_count as usize;
-        if sub_count < DIGEST_MIN_SUBTABLES || sub_count > DIGEST_MAX_SUBTABLES {
+        if sub_count < min_subtables || sub_count > DIGEST_MAX_SUBTABLES {
             return None;
         }
         let mut digest = Self([0u64; DIGEST_WORDS]);
         let mut total_entries = 0usize;
         for s in 0..sub_count {
             let (kind, sub) = header.subtable(s, ext_type)?;
-            if kind != expected_kind || u16_at(sub, 0)? != 3 {
+            if kind != expected_kind {
                 return None;
             }
-            let (in_count, in_offs_pos) = if is_chained {
-                let back_count = u16_at(sub, 2)? as usize;
-                if back_count > MAX_CONTEXT_LENGTH {
-                    return None;
+            let fmt = u16_at(sub, 0)?;
+            let cov = match digest_kind {
+                DigestKind::Single => {
+                    if !matches!(fmt, 1 | 2) {
+                        return None;
+                    }
+                    cov_at(sub, slice_at(sub, 2, 2)?, 0)?
                 }
-                let in_pos = 4 + back_count * 2;
-                (u16_at(sub, in_pos)? as usize, in_pos + 2)
-            } else {
-                (u16_at(sub, 2)? as usize, 6)
+                DigestKind::Ligature => {
+                    if fmt != 1 {
+                        return None;
+                    }
+                    cov_at(sub, slice_at(sub, 2, 2)?, 0)?
+                }
+                DigestKind::Context | DigestKind::ChainContext => {
+                    if fmt != 3 {
+                        return None;
+                    }
+                    let (in_count, in_offs_pos) = if digest_kind == DigestKind::ChainContext {
+                        let back_count = u16_at(sub, 2)? as usize;
+                        if back_count > MAX_CONTEXT_LENGTH {
+                            return None;
+                        }
+                        let in_pos = 4 + back_count * 2;
+                        (u16_at(sub, in_pos)? as usize, in_pos + 2)
+                    } else {
+                        (u16_at(sub, 2)? as usize, 6)
+                    };
+                    if in_count == 0 || in_count > MAX_CONTEXT_LENGTH {
+                        return None;
+                    }
+                    let in_offs = slice_at(sub, in_offs_pos, in_count.checked_mul(2)?)?;
+                    cov_at(sub, in_offs, 0)?
+                }
             };
-            if in_count == 0 || in_count > MAX_CONTEXT_LENGTH {
-                return None;
-            }
-            let in_offs = slice_at(sub, in_offs_pos, in_count.checked_mul(2)?)?;
-            let cov = cov_at(sub, in_offs, 0)?;
             digest.add_coverage(cov, &mut total_entries)?;
         }
         if digest.0.iter().all(|&w| w == u64::MAX) {
