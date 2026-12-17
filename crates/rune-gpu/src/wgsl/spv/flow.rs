@@ -3,13 +3,19 @@
 
 #![forbid(unsafe_code)]
 
-use crate::wgsl::ast::{BinOp, Expr, Stmt, SwitchCase};
-use crate::wgsl::check::{InterpolationSampling, InterpolationType, Scalar, Type};
+use crate::wgsl::ast::{
+    AttrArg, Attribute, BinOp, Expr, Literal, Stmt, SwitchCase, TemplateArg, UnOp,
+};
+use crate::wgsl::check::{FieldBinding, InterpolationSampling, InterpolationType, Scalar, Type};
 use crate::wgsl::spv::matrix::{self, body_branches_to};
 use crate::wgsl::spv::{
-    DEC_FLAT, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_DECORATE, OP_LABEL, OP_LOOP_MERGE,
-    OP_SELECTION_MERGE, OP_SWITCH, SC_FUNCTION, SC_INPUT, SC_OUTPUT, SC_UNIFORM, SpvBuilder,
-    SpvType, Val, field_binding_is_flat, push_inst,
+    BI_FRAG_COORD, BI_FRAG_DEPTH, BI_FRONT_FACING, BI_GLOBAL_INVOCATION_ID, BI_INSTANCE_INDEX,
+    BI_LOCAL_INVOCATION_ID, BI_LOCAL_INVOCATION_INDEX, BI_NUM_WORKGROUPS, BI_POSITION,
+    BI_SAMPLE_ID, BI_SAMPLE_MASK, BI_VERTEX_INDEX, BI_WORKGROUP_ID, DEC_BUILTIN, DEC_FLAT,
+    DEC_INDEX, DEC_LOCATION, IoField, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT,
+    OP_COMPOSITE_EXTRACT, OP_DECORATE, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR,
+    OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_STORE, OP_SWITCH, OP_VARIABLE, SC_FUNCTION, SC_INPUT,
+    SC_OUTPUT, SC_UNIFORM, SpvBuilder, SpvType, Val, push_inst,
 };
 use crate::wgsl::{WgslError, WgslStage};
 
@@ -124,6 +130,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     steps.push(PlaceStep::Index);
                     cur = base;
                 }
+                Expr::Unary { op: UnOp::Deref | UnOp::AddrOf, expr: inner } => cur = inner,
                 Expr::Ident(name) => break name.as_str(),
                 _ => return None,
             }
@@ -131,6 +138,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let (mut ty, sc) = if let Some(slot) = self.locals.get(root) {
             match slot {
                 LocalSlot::Var { ty, .. } => (PlaceTy::Ref(ty), SC_FUNCTION),
+                LocalSlot::Ptr { ty, sc, .. } => (PlaceTy::Ref(ty), *sc),
                 _ => return None,
             }
         } else if let Some(g) = self.b.globals.get(root) {
@@ -472,4 +480,193 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
         Ok(())
     }
+}
+
+fn spv_builtin_id(name: &str, stage: WgslStage) -> Option<u32> {
+    match name {
+        "position" => Some(if stage == WgslStage::Fragment { BI_FRAG_COORD } else { BI_POSITION }),
+        "vertex_index" => Some(BI_VERTEX_INDEX),
+        "instance_index" => Some(BI_INSTANCE_INDEX),
+        "front_facing" => Some(BI_FRONT_FACING),
+        "frag_depth" if stage == WgslStage::Fragment => Some(BI_FRAG_DEPTH),
+        "sample_index" if stage == WgslStage::Fragment => Some(BI_SAMPLE_ID),
+        "sample_mask" if stage == WgslStage::Fragment => Some(BI_SAMPLE_MASK),
+        "num_workgroups" if stage == WgslStage::Compute => Some(BI_NUM_WORKGROUPS),
+        "global_invocation_id" => Some(BI_GLOBAL_INVOCATION_ID),
+        "local_invocation_id" => Some(BI_LOCAL_INVOCATION_ID),
+        "workgroup_id" => Some(BI_WORKGROUP_ID),
+        "local_invocation_index" => Some(BI_LOCAL_INVOCATION_INDEX),
+        _ => None,
+    }
+}
+
+pub(crate) fn field_binding_is_flat(ty: &Type) -> bool {
+    matches!(ty, Type::Scalar(Scalar::I32 | Scalar::U32) | Type::Vec(_, Scalar::I32 | Scalar::U32))
+}
+
+pub(super) fn is_sample_mask(binding: &FieldBinding) -> bool {
+    matches!(binding, FieldBinding::Builtin(n) if n == "sample_mask")
+}
+
+pub(super) fn is_local_inv_index(binding: &FieldBinding, ty: &Type) -> bool {
+    matches!(binding, FieldBinding::Builtin(n) if n == "local_invocation_index")
+        && *ty == Type::Scalar(Scalar::U32)
+}
+
+fn sample_mask_spv_type() -> SpvType {
+    SpvType::Array { elem: Box::new(SpvType::U32), len: Some(1), stride: None }
+}
+
+fn validate_builtin_io(name: &str, sc: u32, ty: &Type) -> Result<(), WgslError> {
+    match name {
+        "sample_index" if sc != SC_INPUT => {
+            Err(WgslError::msg("SPIR-V: @builtin(sample_index) is only valid on fragment inputs"))
+        }
+        "sample_index" if *ty != Type::Scalar(Scalar::U32) => {
+            Err(WgslError::msg("SPIR-V: @builtin(sample_index) requires type u32"))
+        }
+        "sample_mask" if *ty != Type::Scalar(Scalar::U32) => {
+            Err(WgslError::msg("SPIR-V: @builtin(sample_mask) requires type u32"))
+        }
+        "num_workgroups" if sc != SC_INPUT => {
+            Err(WgslError::msg("SPIR-V: @builtin(num_workgroups) is only valid on compute inputs"))
+        }
+        "num_workgroups" if *ty != Type::Vec(3, Scalar::U32) => {
+            Err(WgslError::msg("SPIR-V: @builtin(num_workgroups) requires type vec3<u32>"))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn emit_io_var(
+    b: &mut SpvBuilder<'_>,
+    sc: u32,
+    ty: &Type,
+    binding: &FieldBinding,
+    stage: WgslStage,
+) -> Result<u32, WgslError> {
+    let builtin_id = match binding {
+        FieldBinding::Builtin(name) => {
+            let bi = spv_builtin_id(name, stage)
+                .ok_or_else(|| WgslError::msg(format!("SPIR-V: unsupported builtin '{name}'")))?;
+            validate_builtin_io(name, sc, ty)?;
+            Some((name.as_str(), bi))
+        }
+        FieldBinding::Location { .. } => None,
+    };
+    let spv_ty =
+        if is_sample_mask(binding) { sample_mask_spv_type() } else { b.spv_type_for(ty, false)? };
+    let ptr_ty = b.intern_type(SpvType::Ptr(sc, Box::new(spv_ty)))?;
+    let var_id = b.alloc_id();
+    push_inst(&mut b.types_consts, OP_VARIABLE, &[ptr_ty, var_id, sc]);
+    if let Some((name, bi)) = builtin_id {
+        push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_BUILTIN, bi]);
+        if name == "sample_index" {
+            b.need_sample_rate_shading = true;
+            if stage == WgslStage::Fragment {
+                push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_FLAT]);
+            }
+        } else if name == "sample_mask" && sc == SC_INPUT && stage == WgslStage::Fragment {
+            push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_FLAT]);
+        }
+    } else if let FieldBinding::Location { location, blend_src } = binding {
+        push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_LOCATION, *location]);
+        if let Some(idx) = blend_src {
+            if stage != WgslStage::Fragment || sc != SC_OUTPUT {
+                return Err(WgslError::msg("SPIR-V: @blend_src is only valid on fragment outputs"));
+            }
+            if *idx > 1 {
+                return Err(WgslError::msg(format!("SPIR-V: @blend_src index {idx} must be 0 or 1")));
+            }
+            push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_INDEX, *idx]);
+        }
+        if sc == SC_INPUT && stage == WgslStage::Fragment && field_binding_is_flat(ty) {
+            push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_FLAT]);
+        }
+    }
+    Ok(var_id)
+}
+
+pub(in crate::wgsl::spv) fn load_io_input(
+    b: &mut SpvBuilder<'_>,
+    preload: &mut Vec<u32>,
+    vid: u32,
+    ty: &Type,
+    binding: &FieldBinding,
+) -> Result<u32, WgslError> {
+    let fty_id = b.intern_type(b.spv_type_for(ty, false)?)?;
+    if is_sample_mask(binding) {
+        let arr_ty = b.intern_type(sample_mask_spv_type())?;
+        let arr_val = b.alloc_id();
+        push_inst(preload, OP_LOAD, &[arr_ty, arr_val, vid]);
+        let elem = b.alloc_id();
+        push_inst(preload, OP_COMPOSITE_EXTRACT, &[fty_id, elem, arr_val, 0]);
+        return Ok(elem);
+    }
+    let loaded = b.alloc_id();
+    push_inst(preload, OP_LOAD, &[fty_id, loaded, vid]);
+    Ok(loaded)
+}
+
+pub(super) fn store_io_output(
+    b: &mut SpvBuilder<'_>,
+    body: &mut Vec<u32>,
+    field: &IoField,
+    val_id: u32,
+) -> Result<(), WgslError> {
+    let store_val = if field.sample_mask {
+        let arr_ty = b.intern_type(sample_mask_spv_type())?;
+        let wrapped = b.alloc_id();
+        push_inst(body, OP_COMPOSITE_CONSTRUCT, &[arr_ty, wrapped, val_id]);
+        wrapped
+    } else {
+        val_id
+    };
+    push_inst(body, OP_STORE, &[field.var_id, store_val]);
+    Ok(())
+}
+
+pub(super) fn attr_to_binding(attrs: &[Attribute]) -> Option<FieldBinding> {
+    for a in attrs {
+        if a.name == "builtin"
+            && let Some(AttrArg::Ident(b)) = a.args.first()
+        {
+            return Some(FieldBinding::Builtin(b.clone()));
+        }
+        if a.name == "location"
+            && let Some(AttrArg::Expr(Expr::Lit(Literal::Int(loc, _)))) = a.args.first()
+        {
+            return Some(FieldBinding::Location { location: *loc as u32, blend_src: None });
+        }
+    }
+    None
+}
+
+pub(super) fn expr_logical_op(root: &Expr) -> Option<(u16, bool)> {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Binary { op: BinOp::LogAnd, .. } => return Some((OP_LOGICAL_AND, true)),
+            Expr::Binary { op: BinOp::LogOr, .. } => return Some((OP_LOGICAL_OR, false)),
+            Expr::Binary { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => stack.push(expr),
+            Expr::Index { base, index } => {
+                stack.push(index);
+                stack.push(base);
+            }
+            Expr::Call { template_args, args, .. } => {
+                for arg in template_args {
+                    if let TemplateArg::Expr(e) = arg {
+                        stack.push(e);
+                    }
+                }
+                stack.extend(args);
+            }
+            Expr::Lit(_) | Expr::Ident(_) => {}
+        }
+    }
+    None
 }

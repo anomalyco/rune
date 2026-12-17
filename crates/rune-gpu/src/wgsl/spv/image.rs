@@ -8,18 +8,12 @@ use std::collections::{HashMap, HashSet};
 use super::calls::parse_vec_ctor;
 use super::layout::MAX_COMPOSITE_CONSTITUENTS;
 use super::matrix::{OP_CONSTANT_NULL, resolve_array_len};
-use super::{
-    BI_FRAG_COORD, BI_FRAG_DEPTH, BI_FRONT_FACING, BI_GLOBAL_INVOCATION_ID, BI_INSTANCE_INDEX,
-    BI_LOCAL_INVOCATION_ID, BI_LOCAL_INVOCATION_INDEX, BI_POSITION, BI_VERTEX_INDEX,
-    BI_WORKGROUP_ID, DEC_BUILTIN,
-    DEC_FLAT, DEC_INDEX, DEC_LOCATION, OP_CONSTANT_COMPOSITE, OP_DECORATE, OP_VARIABLE, SC_INPUT,
-    SC_OUTPUT, SpvBuilder, SpvType, push_inst,
-};
+use super::{OP_CONSTANT_COMPOSITE, SpvBuilder, ptr_wg, push_inst};
+use crate::wgsl::WgslError;
 use crate::wgsl::ast::{AccessMode, BinOp, ConstDecl, Expr, Literal, TemplateArg, TypeExpr, UnOp};
 use crate::wgsl::check::{
-    ConstValue, FieldBinding, Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims,
+    ConstValue, Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims,
 };
-use crate::wgsl::{WgslError, WgslStage};
 
 const MAX_TYPE_DEPTH: usize = 64;
 const PRIV_INIT_ERR: &str = "SPIR-V: private variable initializer must be a constant expression";
@@ -100,21 +94,6 @@ fn type_has_runtime_array<'a>(
 /// Returns a module-scope `const` value, excluding `override` defaults stored in `module.consts`.
 pub(super) fn module_const_only(module: &ValidatedModule, name: &str) -> Option<ConstValue> {
     (!module.overrides.contains_key(name)).then(|| module.const_value(name)).flatten()
-}
-
-pub(crate) fn spv_builtin_id(name: &str, stage: WgslStage) -> Option<u32> {
-    match name {
-        "position" => Some(if stage == WgslStage::Fragment { BI_FRAG_COORD } else { BI_POSITION }),
-        "vertex_index" => Some(BI_VERTEX_INDEX),
-        "instance_index" => Some(BI_INSTANCE_INDEX),
-        "front_facing" => Some(BI_FRONT_FACING),
-        "frag_depth" if stage == WgslStage::Fragment => Some(BI_FRAG_DEPTH),
-        "global_invocation_id" => Some(BI_GLOBAL_INVOCATION_ID),
-        "local_invocation_id" => Some(BI_LOCAL_INVOCATION_ID),
-        "workgroup_id" => Some(BI_WORKGROUP_ID),
-        "local_invocation_index" => Some(BI_LOCAL_INVOCATION_INDEX),
-        _ => None,
-    }
 }
 
 pub(crate) fn resolve_ast_type(
@@ -237,49 +216,13 @@ fn resolve_ast_type_depth(
                 };
                 Ok(Type::TextureStorage2d { format: format.clone(), access })
             }
+            "atomic" => {
+                ptr_wg::resolve_atomic_ast_type(args, |t| resolve_ast_type_depth(module, t, depth + 1))
+            }
+            "ptr" => ptr_wg::resolve_ptr_type(args, |t| resolve_ast_type_depth(module, t, depth + 1)),
             other => Err(WgslError::msg(format!("SPIR-V: unsupported template type '{other}'"))),
         },
     }
-}
-
-pub(crate) fn field_binding_is_flat(ty: &Type) -> bool {
-    matches!(ty, Type::Scalar(Scalar::I32 | Scalar::U32) | Type::Vec(_, Scalar::I32 | Scalar::U32))
-}
-
-pub(crate) fn emit_io_var(
-    b: &mut SpvBuilder<'_>,
-    sc: u32,
-    ty: &Type,
-    binding: &FieldBinding,
-    stage: WgslStage,
-) -> Result<u32, WgslError> {
-    let spv_ty = b.spv_type_for(ty, false)?;
-    let ptr_ty = b.intern_type(SpvType::Ptr(sc, Box::new(spv_ty)))?;
-    let var_id = b.alloc_id();
-    push_inst(&mut b.types_consts, OP_VARIABLE, &[ptr_ty, var_id, sc]);
-    match binding {
-        FieldBinding::Builtin(name) => {
-            let bi = spv_builtin_id(name, stage)
-                .ok_or_else(|| WgslError::msg(format!("SPIR-V: unsupported builtin '{name}'")))?;
-            push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_BUILTIN, bi]);
-        }
-        FieldBinding::Location { location, blend_src } => {
-            push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_LOCATION, *location]);
-            if let Some(idx) = blend_src {
-                if stage != WgslStage::Fragment || sc != SC_OUTPUT {
-                    return Err(WgslError::msg("SPIR-V: @blend_src is only valid on fragment outputs"));
-                }
-                if *idx > 1 {
-                    return Err(WgslError::msg(format!("SPIR-V: @blend_src index {idx} must be 0 or 1")));
-                }
-                push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_INDEX, *idx]);
-            }
-            if sc == SC_INPUT && stage == WgslStage::Fragment && field_binding_is_flat(ty) {
-                push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_FLAT]);
-            }
-        }
-    }
-    Ok(var_id)
 }
 
 fn can_const_null(module: &ValidatedModule, ty: &Type, depth: usize) -> bool {

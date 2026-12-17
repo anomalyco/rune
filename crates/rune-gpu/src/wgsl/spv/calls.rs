@@ -21,6 +21,9 @@ mod ops;
 #[path = "ops_tests.rs"]
 mod ops_tests;
 
+pub(super) use ext_builtins::{
+    MEM_SEM_NONE, MEM_SEM_WORKGROUP, OP_ATOMIC_STORE, OP_CONTROL_BARRIER, SCOPE_WORKGROUP,
+};
 pub(super) use ops::is_float;
 use ops::{
     common_numeric_scalar, normalize_spv_val_ty, resolve_logical_type, scalar_of, spv_scalar,
@@ -157,9 +160,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         // User-defined helper function call (checked before builtins to match `check/body.rs`)
         if let Some((fn_id, ret_ty, param_tys)) = self.b.helper_fns.get(callee).cloned() {
             let mut arg_ids = Vec::with_capacity(args.len());
+            let mut copy_backs = Vec::new();
             for (a, pt) in args.iter().zip(&param_tys) {
                 if is_handle_type(pt) {
                     arg_ids.push(self.emit_handle_ptr(a)?);
+                } else if let Type::Ptr { space, inner, .. } = pt {
+                    arg_ids.push(self.emit_ptr_call_arg(a, *space, inner, &mut copy_backs)?);
                 } else {
                     let hint = (!is_float(pt) || accepts_f32_hint(a)).then_some(pt);
                     let v = self.emit_expr(a, hint)?;
@@ -172,6 +178,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             w.extend_from_slice(&[rty_id, id, fn_id]);
             w.extend_from_slice(&arg_ids);
             push_inst(&mut self.body, OP_FUNCTION_CALL, &w);
+            self.flush_ptr_copy_backs(&copy_backs)?;
             return Ok(Val { id, ty: ret_ty });
         }
 

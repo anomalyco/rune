@@ -13,7 +13,7 @@ use super::{
     GLSL_U_MIN, GLSL_UNPACK_HALF_2X16, GLSL_UNPACK_SNORM_2X16, GLSL_UNPACK_SNORM_4X8,
     GLSL_UNPACK_UNORM_2X16, GLSL_UNPACK_UNORM_4X8, accepts_f32_hint, maybe_half_ty, wide_ty,
 };
-use crate::wgsl::ast::{AccessMode, BinOp, Expr, Literal, UnOp};
+use crate::wgsl::ast::{BinOp, Expr, Literal, UnOp};
 use crate::wgsl::check::{ConstValue, Scalar, Type};
 use crate::wgsl::spv::fn_emit::{FnCtx, LocalSlot};
 use crate::wgsl::spv::texture::MAX_CONST_DEPTH;
@@ -29,9 +29,9 @@ pub(super) const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
 pub(super) const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
 pub(super) const OP_BIT_REVERSE: u16 = 204;
 pub(super) const OP_BIT_COUNT: u16 = 205;
-pub(super) const OP_CONTROL_BARRIER: u16 = 224;
+pub(in crate::wgsl::spv) const OP_CONTROL_BARRIER: u16 = 224;
 pub(super) const OP_ATOMIC_LOAD: u16 = 227;
-pub(super) const OP_ATOMIC_STORE: u16 = 228;
+pub(in crate::wgsl::spv) const OP_ATOMIC_STORE: u16 = 228;
 pub(super) const OP_ATOMIC_EXCHANGE: u16 = 229;
 pub(super) const OP_ATOMIC_I_ADD: u16 = 234;
 pub(super) const OP_ATOMIC_I_SUB: u16 = 235;
@@ -45,12 +45,12 @@ pub(super) const OP_ATOMIC_XOR: u16 = 242;
 
 // SPIR-V Scope and MemorySemantics constants.
 pub(super) const SCOPE_DEVICE: u32 = 1;
-pub(super) const SCOPE_WORKGROUP: u32 = 2;
-pub(super) const MEM_SEM_NONE: u32 = 0;
+pub(in crate::wgsl::spv) const SCOPE_WORKGROUP: u32 = 2;
+pub(in crate::wgsl::spv) const MEM_SEM_NONE: u32 = 0;
 /// `AcquireRelease (0x08) | UniformMemory (0x40)` (covers `StorageBuffer` in GLSL450).
 pub(super) const MEM_SEM_STORAGE: u32 = 0x48;
 /// `AcquireRelease (0x08) | WorkgroupMemory (0x100)`.
-pub(super) const MEM_SEM_WORKGROUP: u32 = 0x108;
+pub(in crate::wgsl::spv) const MEM_SEM_WORKGROUP: u32 = 0x108;
 /// `AcquireRelease (0x08) | ImageMemory (0x800)`.
 pub(super) const MEM_SEM_TEXTURE: u32 = 0x808;
 
@@ -101,16 +101,6 @@ fn vec_width(ty: &Type) -> Option<u8> {
     match *ty {
         Type::Vec(n, _) => Some(n),
         _ => None,
-    }
-}
-
-fn root_ident(mut expr: &Expr) -> Option<&str> {
-    loop {
-        match expr {
-            Expr::Ident(name) => return Some(name.as_str()),
-            Expr::Member { base, .. } | Expr::Index { base, .. } => expr = base,
-            _ => return None,
-        }
     }
 }
 
@@ -407,38 +397,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 args.len()
             )));
         }
-        let Expr::Unary { op: UnOp::AddrOf, expr: target } = &args[0] else {
-            return Err(WgslError::msg(format!(
-                "SPIR-V: {callee}() requires an address-of place (&place) pointing to an atomic"
-            )));
-        };
-        let sc = self.lvalue_storage_class(target);
-        if sc != SC_STORAGE_BUFFER {
-            return Err(WgslError::msg(format!(
-                "SPIR-V: {callee}() only supports storage buffer atomics"
-            )));
-        }
-        if !is_load
-            && let Some(root) = root_ident(target)
-            && !self.locals.contains_key(root)
-            && self
-                .b
-                .module
-                .globals()
-                .iter()
-                .any(|g| g.name == root && g.access == Some(AccessMode::Read))
-        {
-            return Err(WgslError::msg(format!(
-                "SPIR-V: {callee}() requires a read_write storage buffer, got read-only '{root}'"
-            )));
-        }
-        let (ptr_id, dst_ty) = self.emit_lvalue(target)?;
-        let Type::Atomic(scalar @ (Scalar::I32 | Scalar::U32)) = dst_ty else {
-            return Err(WgslError::msg(format!(
-                "SPIR-V: {callee}() requires pointer to atomic<i32> or atomic<u32>, got {dst_ty:?}"
-            )));
-        };
-        let scope_id = self.b.intern_const_u32(SCOPE_DEVICE)?;
+        let (ptr_id, sc, scalar) = self.resolve_atomic_ptr(callee, &args[0], is_load)?;
+        let scope = if sc == SC_STORAGE_BUFFER { SCOPE_DEVICE } else { SCOPE_WORKGROUP };
+        let scope_id = self.b.intern_const_u32(scope)?;
         let sem_id = self.b.intern_const_u32(MEM_SEM_NONE)?;
         if is_load {
             let tid =
