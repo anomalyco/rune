@@ -111,10 +111,11 @@ mod client {
         }
     }
 
-    /// Shuts down and joins a `Connection`; must be called without holding `LinuxBackend::conn`
-    /// so a re-entrant `sink.on_failed` reconnect cannot deadlock.
+    /// Shuts down and joins a `Connection` without setting `shutting_down` (reserved for
+    /// intentional `shutdown()`), so `reader_loop`'s EOF path still delivers `on_failed` for any
+    /// outstanding in-flight utterances. Must be called without holding `LinuxBackend::conn` so a
+    /// re-entrant `sink.on_failed` reconnect cannot deadlock.
     fn teardown_connection(mut dead: Connection) {
-        dead.shutting_down.store(true, Ordering::Release);
         // Drop `tx` BEFORE joining `writer` so it exits `cmd_rx.recv()` if handshake completed
         // right as `recv_timeout` expired.
         drop(dead.tx);
