@@ -10,8 +10,6 @@ use rune_font::{FontRef, name_id, tags};
 use rune_json::Value;
 
 use crate::raster::macos::smoothing::*;
-use rune_core::HashMap;
-use rune_core::color::Color;
 use rune_font::{F2Dot14, GlyphId};
 
 const INTER: &[u8] = include_bytes!("../../../../../rune/assets/Inter-Regular.ttf");

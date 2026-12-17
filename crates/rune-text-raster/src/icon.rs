@@ -92,7 +92,8 @@ pub fn attr<'a>(el: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-fn num(el: &str, name: &str) -> f32 {
+#[doc(hidden)]
+pub fn num(el: &str, name: &str) -> f32 {
     attr(el, name)
         .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
         .filter(|v| v.is_finite())
@@ -566,7 +567,8 @@ pub fn union_rect(acc: &mut [u8], top: &[u8], stride: usize, rect: [u32; 4], alp
 }
 
 /// An opacity attribute (`0.5` or `50%`), clamped; 1 when absent or unreadable.
-fn opacity(v: Option<&str>) -> f32 {
+#[doc(hidden)]
+pub fn opacity(v: Option<&str>) -> f32 {
     let Some(v) = v.map(str::trim) else { return 1.0 };
     let n = match v.strip_suffix('%') {
         Some(p) => p.trim().parse::<f32>().map(|p| p / 100.0),
@@ -622,7 +624,8 @@ pub fn then(a: Transform, b: Transform) -> Transform {
 ///
 /// Each number is a contiguous slice of `s` (separators never join one), so it parses in place
 /// without an owned scratch `String`.
-fn numbers(s: &str) -> Vec<f32> {
+#[doc(hidden)]
+pub fn numbers(s: &str) -> Vec<f32> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut prev = ' ';
