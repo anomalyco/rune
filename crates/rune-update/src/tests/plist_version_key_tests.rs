@@ -303,6 +303,8 @@ fn xml_plist_handles_dtd_pi_attributes_comments_and_cdata() {
             "<string><![CDATA[</dict><key>Target</key><string>inside-cdata</string><dict>]]></string>",
             "<key>SkippedData</key>",
             "<data><!-- </data> -->AAAA<![CDATA[<key>Target</key><string>inside-data</string>]]></data>",
+            "<key>SkippedPi</key><string>x<?leaf </string> > ?>y</string>",
+            "<key>LeafPi</key><string>1.0<?leaf ignored?>.2</string>",
             "<key>SkippedInt</key><integer>42</integer>",
             "<key>Target</key><string>real-value</string >",
             "<key>Nested</key><dict>",
@@ -322,6 +324,7 @@ fn xml_plist_handles_dtd_pi_attributes_comments_and_cdata() {
     );
     assert_eq!(read_plist_string(&plist, "Mixed").unwrap(), "a & b &amp; c");
     assert_eq!(read_plist_string(&plist, "Empty").unwrap(), "");
+    assert_eq!(read_plist_string(&plist, "LeafPi").unwrap(), "1.0.2");
     assert_eq!(read_plist_string(&plist, "Target").unwrap(), "real-value");
     assert_eq!(
         read_plist_string(&plist, "AfterNested").unwrap(),
@@ -351,6 +354,7 @@ fn xml_plist_rejects_unterminated_constructs_and_nested_leaf_tags() {
         "<plist version=\"1.0\"><dict><key>Other</key><string><key>V</key><string>shadow</string></string><key>V</key><string>real</string></dict></plist>",
         "<plist version=\"1.0\"><dict><key>V</key><string>1</integer></string></dict></plist>",
         "<plist version=\"1.0\"><dict><key>V</key><string>1<!-- unterminated</string></dict></plist>",
+        "<plist version=\"1.0\"><dict><key>V</key><string>1<?unterminated</string></dict></plist>",
         "<plist version=\"1.0\"><dict><key>V</key><string>1<![CDATA[unterminated</string></dict></plist>",
         "<plist version=\"1.0\"><dict><key>V</key><string>1</dict></plist>",
     ] {

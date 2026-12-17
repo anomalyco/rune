@@ -347,6 +347,10 @@ fn read_xml_leaf_text(xml: &str, start: usize, closing_tag: &str) -> Option<(Str
             i = skip_xml_comment(xml, lt)?;
             continue;
         }
+        if xml[lt..].starts_with("<?") {
+            i = skip_xml_pi(xml, lt)?;
+            continue;
+        }
         if let Some(after_cdata) = xml[lt..].strip_prefix("<![CDATA[") {
             let end = after_cdata.find("]]>")?;
             out.push_str(&after_cdata[..end]);

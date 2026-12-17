@@ -32,6 +32,25 @@ struct PlannedZipEntry<'a> {
     executable: bool,
 }
 
+/// Maps `trimmed` using 1-to-1 simple Unicode uppercasing (matching Windows NTFS `$UpCase`
+/// ordinal semantics so multi-char expansions like `İ` -> `I\u{0307}` and `ß` -> `SS` stay
+/// distinct while single-char pairs like `Café` and `CAFÉ` collide).
+fn simple_uppercase_path(trimmed: &str) -> String {
+    if trimmed.is_ascii() {
+        return trimmed.to_ascii_uppercase();
+    }
+    trimmed
+        .chars()
+        .map(|c| {
+            let mut u = c.to_uppercase();
+            match (u.next(), u.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 fn record_unique_path(
     raw_name: &str,
     trimmed: &str,
@@ -40,11 +59,7 @@ fn record_unique_path(
     seen_files: &mut HashSet<String>,
     seen_dirs: &mut HashSet<String>,
 ) -> Result<(), String> {
-    let folded = if trimmed.is_ascii() {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_lowercase()
-    };
+    let folded = simple_uppercase_path(trimmed);
     for (idx, b) in folded.bytes().enumerate() {
         if b == b'/' && seen_files.contains(&folded[..idx]) {
             return Err(format!(
@@ -252,9 +267,46 @@ fn preflight_zip_entries(
     Ok(planned)
 }
 
+fn inflate_and_verify_entry<'a>(
+    entry: &PlannedZipEntry<'a>,
+) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+    let raw_name = entry.raw_name;
+    let inflated = match entry.method {
+        ZIP_METHOD_STORED => std::borrow::Cow::Borrowed(entry.compressed),
+        ZIP_METHOD_DEFLATED => {
+            let limit = usize::try_from(entry.uncomp_size)
+                .map_err(|_| format!("ZIP entry {raw_name:?} size overflow"))?;
+            let buf = rune_deflate::decompress_raw_limit(entry.compressed, limit)
+                .map_err(|e| format!("inflating ZIP entry {raw_name:?}: {e}"))?;
+            std::borrow::Cow::Owned(buf)
+        }
+        other => {
+            return Err(format!(
+                "unsupported ZIP compression method {other} for {raw_name:?}"
+            ));
+        }
+    };
+    if inflated.len() as u64 != entry.uncomp_size {
+        return Err(format!(
+            "ZIP entry {raw_name:?} inflated size mismatch: expected {}, got {}",
+            entry.uncomp_size,
+            inflated.len()
+        ));
+    }
+    let actual_crc = rune_deflate::crc32(&inflated);
+    if actual_crc != entry.expected_crc {
+        return Err(format!(
+            "ZIP entry {raw_name:?} CRC-32 mismatch: expected {:#010x}, got {actual_crc:#010x}",
+            entry.expected_crc
+        ));
+    }
+    Ok(inflated)
+}
+
 /// Strictly extracts a `.zip` byte slice into `dest_dir` using `rune_deflate`, running a
-/// side-effect-free preflight pass over all headers before creating `dest_dir`, then verifying
-/// CRC-32 and symlink/reparse-point safety while writing entries.
+/// side-effect-free preflight pass over all headers, inflated payloads, uncompressed lengths, and
+/// CRC-32 checksums before creating `dest_dir`, then verifying symlink/reparse-point safety while
+/// writing entries.
 pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
     if data.len() < 22 {
         return Err("ZIP archive too small".to_owned());
@@ -288,6 +340,13 @@ pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
         .ok_or_else(|| "ZIP Central Directory extends past EOCD".to_owned())?;
 
     let planned = preflight_zip_entries(data, cd_offset, cd_end, entry_count)?;
+    // Verify each entry's inflate stream, uncompressed length, and CRC-32 before creating
+    // `dest_dir`, dropping each buffer immediately so peak memory stays bounded by one entry.
+    for entry in &planned {
+        if !entry.is_dir {
+            drop(inflate_and_verify_entry(entry)?);
+        }
+    }
 
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("creating extract dir {}: {e}", dest_dir.display()))?;
@@ -299,37 +358,7 @@ pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
             continue;
         }
 
-        let raw_name = entry.raw_name;
-        let inflated: std::borrow::Cow<'_, [u8]> = match entry.method {
-            ZIP_METHOD_STORED => std::borrow::Cow::Borrowed(entry.compressed),
-            ZIP_METHOD_DEFLATED => {
-                let limit = usize::try_from(entry.uncomp_size)
-                    .map_err(|_| format!("ZIP entry {raw_name:?} size overflow"))?;
-                let buf = rune_deflate::decompress_raw_limit(entry.compressed, limit)
-                    .map_err(|e| format!("inflating ZIP entry {raw_name:?}: {e}"))?;
-                std::borrow::Cow::Owned(buf)
-            }
-            other => {
-                return Err(format!(
-                    "unsupported ZIP compression method {other} for {raw_name:?}"
-                ));
-            }
-        };
-
-        if inflated.len() as u64 != entry.uncomp_size {
-            return Err(format!(
-                "ZIP entry {raw_name:?} inflated size mismatch: expected {}, got {}",
-                entry.uncomp_size,
-                inflated.len()
-            ));
-        }
-        let actual_crc = rune_deflate::crc32(&inflated);
-        if actual_crc != entry.expected_crc {
-            return Err(format!(
-                "ZIP entry {raw_name:?} CRC-32 mismatch: expected {:#010x}, got {actual_crc:#010x}",
-                entry.expected_crc
-            ));
-        }
+        let inflated = inflate_and_verify_entry(&entry)?;
 
         if let Some(parent) = entry.rel.parent()
             && !parent.as_os_str().is_empty()

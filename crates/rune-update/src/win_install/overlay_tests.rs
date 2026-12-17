@@ -422,11 +422,26 @@ fn zip_preflight_validates_names_collisions_lfh_and_caps_before_creating_dest() 
     let valid_zip = build_test_zip(&[
         ("COM10.txt", b"ten"),
         ("console.txt", b"con"),
+        ("\u{00df}.txt", b"sharp-s"),
+        ("ss.txt", b"double-s"),
         ("sub/item.txt", b"nested"),
         ("sub/", b""),
     ]);
     extract_zip_bytes(&valid_zip, &ok_names).unwrap();
     assert_eq!(std::fs::read(ok_names.join("sub/item.txt")).unwrap(), b"nested");
+
+    // 1-to-1 simple uppercase leaves `İ` (U+0130) distinct from `i\u{0307}` (matching NTFS
+    // `$UpCase`). On normalization-insensitive macOS APFS they may still collide on disk after
+    // preflight passes, so accept only the post-preflight overwrite refusal there.
+    let dotted_dir = sb.join("dotted-i");
+    match extract_zip_bytes(
+        &build_test_zip(&[("\u{0130}.txt", b"1"), ("i\u{0307}.txt", b"2")]),
+        &dotted_dir,
+    ) {
+        Ok(()) => {}
+        Err(err) if cfg!(target_os = "macos") && err.contains("refusing to overwrite") => {}
+        Err(err) => panic!("expected simple-uppercase distinctness for dotted I, got: {err}"),
+    }
 
     assert_rejected_clean(
         &build_test_zip(&[
@@ -502,6 +517,15 @@ fn zip_preflight_validates_names_collisions_lfh_and_caps_before_creating_dest() 
         big_total[cd + 24..cd + 28].copy_from_slice(&(1u32 << 30).to_le_bytes());
     }
     assert_rejected_clean(&big_total, "maximum total extracted size", "total byte cap");
+
+    let mut bad_crc = base.clone();
+    bad_crc[cd1 + 16] ^= 0xFF;
+    assert_rejected_clean(&bad_crc, "CRC-32", "late entry CRC-32 mismatch");
+
+    let mut bad_deflate = build_test_zip(&[("first.txt", b"ok"), ("second.bin", &compressible)]);
+    let (_, lfh_d1) = locate_test_zip_headers(&bad_deflate, 1);
+    bad_deflate[lfh_d1 + 30 + "second.bin".len()] = 0x06; // reserved invalid DEFLATE BTYPE=11
+    assert_rejected_clean(&bad_deflate, "inflating", "late entry corrupt deflate stream");
 
     std::fs::remove_dir_all(&sb).ok();
 }
