@@ -10,11 +10,13 @@ mod resource;
 mod ring;
 #[cfg(test)]
 mod ring_tests;
+mod texture;
 mod zero;
 
-pub use resource::{Dx12Buffer, Dx12Sampler, Dx12Texture, Dx12TextureView};
+pub use resource::Dx12Buffer;
 pub(crate) use ring::UploadSlabPin;
 pub use ring::{UploadRef, UploadRing, UploadRingStats, UploadSlice};
+pub use texture::{Dx12Sampler, Dx12Texture, Dx12TextureView};
 pub(crate) use zero::{
     can_skip_non_rtds_init, can_zero_via_copy, copy_prepared_zero_subresource,
     emit_non_rtds_zero_subresource, prepare_zero_texture_subresource, zero_buffer_uncovered,
