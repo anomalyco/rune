@@ -182,4 +182,70 @@ impl Renderer<'_> {
         let key = before.map_or("s-end", |i| fmt_prefixed_usize(&mut key_buf, b's', i));
         col_motion(el().key(key).w_full().h(0.5).fill(color).a11y_hidden(), self.has_streaming_motion())
     }
+
+    /// Reserves the combined width of omitted trailing columns `rendered_len..col_count` with a
+    /// single lightweight spacer (plus one trailing growth gap for full-width `WidestFirst`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn append_trailing_cell_spacer(
+        &self,
+        r: El,
+        geom: &Geometry,
+        rendered_len: usize,
+        col_count: usize,
+        full: bool,
+        widest_first: bool,
+        live_cols: bool,
+    ) -> El {
+        let cols = &geom.cols;
+        let tail_nat: f32 = cols.natural[rendered_len..col_count].iter().sum();
+        let tail_min: f32 = cols.min[rendered_len..col_count].iter().sum();
+        let spacer = el().key("ct").a11y_hidden();
+        if let Some(ws) = geom.widths().filter(|ws| ws.len() >= col_count) {
+            let tail_w: f32 = ws[rendered_len..col_count].iter().sum();
+            r.child(col_motion(spacer.w(tail_w), live_cols))
+        } else if widest_first {
+            let tail_count = (col_count - rendered_len) as f32;
+            let tail_max: f32 = cols.natural[rendered_len..col_count]
+                .iter()
+                .zip(&cols.min[rendered_len..col_count])
+                .map(|(&nat, &mn)| nat.max(mn))
+                .sum();
+            if full {
+                r.child(col_motion(
+                    spacer.grow(tail_count * WIDEST_FIRST_CELL_GROW).min_w(tail_min).max_w(tail_max),
+                    live_cols,
+                ))
+                .child(col_motion(el().key("gt").grow(tail_nat / geom.total).a11y_hidden(), live_cols))
+            } else {
+                r.child(col_motion(spacer.grow(tail_count).min_w(tail_min).max_w(tail_max), live_cols))
+            }
+        } else if full && !self.scroll_wide {
+            r.child(col_motion(spacer.w_frac(tail_nat / geom.total).shrink().min_w(tail_min), live_cols))
+        } else if full {
+            r.child(col_motion(spacer.w_frac(tail_nat / geom.total).shrink().min_w(tail_nat), live_cols))
+        } else {
+            r.child(col_motion(spacer.w(tail_nat).shrink().min_w(tail_min), live_cols))
+        }
+    }
+
+    /// Subtle footer row indicating how many body rows were omitted by [`MAX_TABLE_RENDERED_CELLS`].
+    pub(super) fn table_truncation_row(&self, omitted: usize, rounded: bool, radius: f32) -> El {
+        let [pad_x, pad_y] = self.s.table_pad;
+        let label = if omitted == 1 { "… 1 more row".to_owned() } else { format!("… {omitted} more rows") };
+        let r = row()
+            .key("trunc")
+            .role("row")
+            .w_full()
+            .pl(self.pad_left(0, pad_x))
+            .pr(pad_x)
+            .py(pad_y)
+            .child(
+                col()
+                    .key("c0")
+                    .role("cell")
+                    .w_full()
+                    .child(rich(label, Vec::new()).font(self.body_font()).color(self.s.table_head_text)),
+            );
+        if rounded { r.clip_corners([0.0, 0.0, radius, radius]) } else { r }
+    }
 }

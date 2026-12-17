@@ -29,6 +29,10 @@ impl Options {
     pub const ENABLE_GFM: Self = Self(1 << 11);
     /// Enables GFM bare-URL autolinks (`http://`, `https://`, `www.`) independently.
     pub const ENABLE_AUTOLINKS: Self = Self(1 << 12);
+    /// Omits synthetic empty [`crate::Tag::TableCell`] events for absent trailing columns in short
+    /// GFM table rows. Intentionally excluded from [`Self::all`] so extension-only callers preserve
+    /// GFM/HTML-parity cell padding.
+    pub const NO_TABLE_CELL_PADDING: Self = Self(1 << 13);
 
     const ALL_BITS: u32 = Self::ENABLE_TABLES.0
         | Self::ENABLE_FOOTNOTES.0

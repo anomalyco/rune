@@ -39,15 +39,20 @@ pub(super) fn sampled_body_indices(rows: &[Vec<Inline>], n: usize) -> Vec<usize>
     if head_end >= rows.len() || n == 0 {
         return indices;
     }
-    let mut top: Vec<(usize, usize)> = Vec::with_capacity(SAMPLE_TOP_WIDE_PER_COL);
-    for col in 0..n {
-        top.clear();
-        for (i, cells) in rows.iter().enumerate().skip(head_end) {
-            let len = cells.get(col).map_or(0, |inl| inl.text.len());
+    // Iterate present cells per row so sparse wide tables stay `O(actual_cells)` instead of
+    // scanning `rows * cols` absent trailing slots.
+    let mut tops: Vec<Vec<(usize, usize)>> = (0..n).map(|_| Vec::new()).collect();
+    for (i, cells) in rows.iter().enumerate().skip(head_end) {
+        for (col, inl) in cells.iter().take(n).enumerate() {
+            let len = inl.text.len();
             if len == 0 {
                 continue;
             }
+            let top = &mut tops[col];
             if top.len() < SAMPLE_TOP_WIDE_PER_COL {
+                if top.is_empty() {
+                    top.reserve(SAMPLE_TOP_WIDE_PER_COL);
+                }
                 top.push((len, i));
                 if top.len() == SAMPLE_TOP_WIDE_PER_COL {
                     top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -60,7 +65,9 @@ pub(super) fn sampled_body_indices(rows: &[Vec<Inline>], n: usize) -> Vec<usize>
                 top.insert(pos, (len, i));
             }
         }
-        indices.extend(top.iter().map(|&(_, i)| i));
+    }
+    for top in tops {
+        indices.extend(top.into_iter().map(|(_, i)| i));
     }
     indices.sort_unstable();
     indices.dedup();

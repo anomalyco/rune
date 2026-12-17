@@ -129,6 +129,7 @@ pub(super) fn start(
                     head: Vec::new(),
                     rows: Vec::new(),
                     cell_maps: Vec::new(),
+                    parsed_cells: 0,
                 })),
                 Vec::new(),
                 Vec::new(),
@@ -143,7 +144,9 @@ pub(super) fn start(
         }
         Tag::TableCell => {
             b.flush_inline();
-            if b.table().is_some_and(|(_, cells, ..)| cells.len() >= MAX_TABLE_COLUMNS) {
+            if b.table().is_some_and(|(_, cells, ..)| cells.len() >= MAX_TABLE_COLUMNS)
+                || b.table_cell_budget_exhausted()
+            {
                 b.skip_cell = true;
             } else {
                 b.inline = Some((InlineKind::Cell, Inline::default(), Vec::new(), SpanMap::default()));
@@ -177,20 +180,8 @@ pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
                 b.push_code(text, fence, map, false);
             }
         }
-        TagEnd::TableHead => {
-            b.flush_inline();
-            if let Some((t, cells, head, _, cell_maps)) = b.table() {
-                t.head = std::mem::take(cells);
-                *head = std::mem::take(cell_maps);
-            }
-        }
-        TagEnd::TableRow => {
-            b.flush_inline();
-            if let Some((t, cells, _, rows, cell_maps)) = b.table() {
-                t.rows.push(std::mem::take(cells));
-                rows.push(std::mem::take(cell_maps));
-            }
-        }
+        TagEnd::TableHead => b.finish_table_head(),
+        TagEnd::TableRow => b.finish_table_row(),
         TagEnd::BlockQuote(_) => {
             if matches!(b.quote_slots.pop(), Some(QuoteSlot::Nested)) {
                 b.pop_container();

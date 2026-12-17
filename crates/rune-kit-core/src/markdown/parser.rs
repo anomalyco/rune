@@ -31,7 +31,14 @@ const PARSER_MAX_BLOCK_DEPTH: usize = 1024;
 
 #[inline]
 pub(super) fn parser_ext(src: &str, opts: Options) -> Parser<'_> {
-    Parser::new_ext_with_max_block_depth(src, opts, PARSER_MAX_BLOCK_DEPTH)
+    // `Table` tracks column count via `align`/`head` and omits absent trailing cells, so skipping
+    // synthetic trailing `TableCell` padding avoids `O(rows * cols)` event amplification on sparse
+    // wide tables while preserving interior empty cells.
+    Parser::new_ext_with_max_block_depth(
+        src,
+        opts | Options::NO_TABLE_CELL_PADDING,
+        PARSER_MAX_BLOCK_DEPTH,
+    )
 }
 
 /// What the source ends inside, from the last block-level start the walk met.

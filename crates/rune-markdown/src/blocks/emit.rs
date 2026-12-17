@@ -250,12 +250,14 @@ pub(super) fn emit<'a>(
                                 inlines::parse_table_cell(src, cell, &mut ctx, &mut out);
                                 out.push((Event::End(TagEnd::TableCell), cr));
                             }
-                            while col < ncols && autocompleted_cells < MAX_AUTOCOMPLETED_CELLS {
-                                autocompleted_cells += 1;
-                                col += 1;
-                                let pad = row_range.end..row_range.end;
-                                out.push((Event::Start(Tag::TableCell), pad.clone()));
-                                out.push((Event::End(TagEnd::TableCell), pad));
+                            if !options.contains(Options::NO_TABLE_CELL_PADDING) {
+                                while col < ncols && autocompleted_cells < MAX_AUTOCOMPLETED_CELLS {
+                                    autocompleted_cells += 1;
+                                    col += 1;
+                                    let pad = row_range.end..row_range.end;
+                                    out.push((Event::Start(Tag::TableCell), pad.clone()));
+                                    out.push((Event::End(TagEnd::TableCell), pad));
+                                }
                             }
                             out.push((Event::End(TagEnd::TableRow), row_range));
                         }
