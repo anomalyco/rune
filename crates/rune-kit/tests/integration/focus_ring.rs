@@ -400,7 +400,7 @@ fn container_tab_rings(kind: ContainerKind, ring: Option<FocusRingMetrics>) -> V
     let mut rt = new_container_rt(kind, ring);
     rt.frame(0.0);
     let mut visited = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
         let snap = rt.frame_snapshot(0.0);
         let Some(focused) = rt.elements().into_iter().find(|e| e.focused) else { continue };
@@ -426,12 +426,6 @@ fn select_containers_and_shell_read_kit_focus_ring_metrics() {
         ("CollapsibleInsetThenCustom", ContainerKind::CollapsibleInsetThenCustom, (3.0, 1.0), (3.0, 1.0)),
         ("ListRowPlain", ContainerKind::ListRowPlain, (2.0, -2.0), (1.5, 2.0)),
         ("ListRowTrailing", ContainerKind::ListRowTrailing, (2.0, -2.0), (1.5, 2.0)),
-        ("WheelPicker", ContainerKind::WheelPicker, (2.0, 2.0), (1.5, 2.0)),
-        ("WheelPickerForced", ContainerKind::WheelPickerForced, (2.0, 2.0), (1.5, 2.0)),
-        ("SplitView", ContainerKind::SplitView, (2.0, -2.0), (1.5, 2.0)),
-        ("SplitPane", ContainerKind::SplitPane, (2.0, -2.0), (1.5, 2.0)),
-        ("TabStrip", ContainerKind::TabStrip, (2.0, -2.0), (1.5, 2.0)),
-        ("DiffView", ContainerKind::DiffView, (2.0, -2.0), (1.5, 2.0)),
     ];
     for (name, kind, expected_default, expected_custom) in single_stop_cases {
         let def = container_tab_rings(kind, None);
@@ -440,6 +434,23 @@ fn select_containers_and_shell_read_kit_focus_ring_metrics() {
         assert_eq!(def[0].1, vec![expected_default], "{name} default");
         assert_eq!(ovr.len(), 1, "{name}: expected 1 Tab stop (custom), got {ovr:?}");
         assert_eq!(ovr[0].1, vec![expected_custom], "{name} custom");
+    }
+
+    // Controls that can expose additional focusable descendants (e.g. WheelPicker rows or
+    // internal scroll containers under `web_focus`): match the target stop by suffix.
+    let suffix_cases = [
+        ("WheelPicker", ContainerKind::WheelPicker, "/wp", (2.0, 2.0), (1.5, 2.0)),
+        ("WheelPickerForced", ContainerKind::WheelPickerForced, "/wp", (2.0, 2.0), (1.5, 2.0)),
+        ("SplitView", ContainerKind::SplitView, "/sidebar-grip", (2.0, -2.0), (1.5, 2.0)),
+        ("SplitPane", ContainerKind::SplitPane, "/sp-handle", (2.0, -2.0), (1.5, 2.0)),
+        ("TabStrip", ContainerKind::TabStrip, "/t-t0", (2.0, -2.0), (1.5, 2.0)),
+        ("DiffView", ContainerKind::DiffView, "/dv", (2.0, -2.0), (1.5, 2.0)),
+    ];
+    for (name, kind, suffix, expected_default, expected_custom) in suffix_cases {
+        let def = container_tab_rings(kind, None);
+        let ovr = container_tab_rings(kind, custom);
+        assert_eq!(rings_for_suffix(&def, suffix), &[expected_default], "{name} default: {def:?}");
+        assert_eq!(rings_for_suffix(&ovr, suffix), &[expected_custom], "{name} custom: {ovr:?}");
     }
 
     // Accordion plain trigger (L323) and trigger with trailing content (L342).
