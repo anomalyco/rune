@@ -537,7 +537,8 @@ mod hosted {
     use crate::frame::compositor::{CompositorArgs, CpuCompositorArgs, CpuCompositorOutcome, render, render_cpu};
     use crate::runtime::{AppDriver, Env, RuntimeCore, Waker};
     use crate::window::tooling_hooks::{HostedBuildRequest, HostedBuiltWindow, HostedSharedSource, HostedWindowBackend, HostedWindowSource};
-    use crate::{AnyWindowSpec, CloseResponse, PowerEvent, QuitCleanup, QuitReason, QuitResponse, ServiceInput, SharedContent, WindowHandle, WindowSpec};
+    use crate::app::shell_hooks::{MenuGuard, OnClipboardChange, OnOpenFiles, OnOpenUrl, OnPower, OnShare, PowerEvent, SharedContent, ShortcutsGuard};
+    use crate::{AnyWindowSpec, CloseResponse, QuitCleanup, QuitReason, QuitResponse, ServiceInput, WindowHandle, WindowSpec};
 
     use super::{Erased, ErasedShared};
 
@@ -554,11 +555,11 @@ mod hosted {
         on_quit_cleanup: Option<QuitCleanupHook<S>>,
         keep_visible_during_quit_cleanup: bool,
         on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
-        on_power: Option<crate::power::OnPower<S>>,
-        on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
-        on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
-        on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
-        on_share: Option<crate::share::incoming::OnShare<S>>,
+        on_power: Option<OnPower<S>>,
+        on_clipboard_change: Option<OnClipboardChange<S>>,
+        on_open_url: Option<OnOpenUrl<S>>,
+        on_open_files: Option<OnOpenFiles<S>>,
+        on_share: Option<OnShare<S>>,
         on_services: crate::app::service::ServiceHandlers<S>,
         settle_ready: Option<(Duration, Box<dyn FnMut(&S) -> bool>)>,
     }
@@ -733,7 +734,7 @@ mod hosted {
                 if let Some(mode) = req.font_smoothing { runtime.font_smoothing = mode; }
                 if req.connect_shared { shared.core.connect(req.waker.clone()); }
                 let (shortcuts, mut menus) = if req.attach_guards {
-                    (Some(crate::shortcuts::Guard::attach(&shared, req.waker.clone(), true, false)), Some(crate::native_menu::MenuGuard::attach(&shared, true)))
+                    (Some(ShortcutsGuard::attach(&shared, req.waker.clone(), true, false)), Some(MenuGuard::attach(&shared, true)))
                 } else { (None, None) };
                 let mut rt = runtime_for_configured(&spec, state, req.size, Env::new(req.dark, req.scale), req.waker.clone(), Some(runtime));
                 if let Some(menus) = menus.as_mut() { menus.sync_app_menu_title(rt.core_mut()); }
@@ -745,7 +746,7 @@ mod hosted {
             }
             #[cfg(feature = "hot")]
             let state_addr = format!("{:p}", crate::runtime::handler_state_ref(&rt.state) as *const dyn std::any::Any as *const ());
-            let (shared_core, shortcuts_core, min_size) = (shared.core.clone(), shared.shortcuts.core.clone(), spec.min_size);
+            let (shared_core, shortcuts_core, min_size) = (shared.core.clone(), shared.shortcuts.core_arc(), spec.min_size);
             let rt = match shared_state {
                 Some(ss) => HostRuntime::from_owned_with_shared(rt, ss, req.waker.clone(), shared_defaults.clone()),
                 None => HostRuntime::Owned(rt),
@@ -764,8 +765,8 @@ mod hosted {
             let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
             let shared: Arc<Shared<S>> = Arc::default();
             if req.connect_shared { shared.core.connect(req.waker.clone()); }
-            let shortcuts = crate::shortcuts::Guard::attach(&shared, req.waker.clone(), true, false);
-            let menus = crate::native_menu::MenuGuard::attach(&shared, true);
+            let shortcuts = ShortcutsGuard::attach(&shared, req.waker.clone(), true, false);
+            let menus = MenuGuard::attach(&shared, true);
             let on_frame_stage = if req.scope_observability { spec.on_frame_stage.take() } else { None }.map(|(gate, mut f)| crate::frame::stage::StageRegistration { gate, hook: Box::new(move |e: &crate::FrameStageEvent| f(e)) });
             let obs_reg = if req.scope_observability || req.take_observation_slot { spec.on_frame_observation.take() } else { None }.map(|(gate, mut f)| crate::frame::stage::ObservationRegistration { gate, hook: Box::new(move |e: crate::FrameObservation<'_>| f(e)) });
             let (observability, on_frame_observation) = if req.scope_observability {
@@ -777,7 +778,7 @@ mod hosted {
                 shared_runtime_for_spec(&spec, shared_state, req.size, Env::new(req.dark, req.scale), req.waker.clone(), req.font_smoothing, false)
             };
             on_core(shared_rt.core_mut());
-            let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.core.clone());
+            let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.core_arc());
             let comp = spec.take_compositor();
             let on_ready = spec.on_ready.take().filter(|_| req.keep_on_ready).map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
             let app = Box::new(TypedHostedApp { rt: HostRuntime::Shared(shared_rt), shared, shared_waker: req.waker, shared_defaults: Some(defaults), comp, on_close_request: spec.on_close_request, on_quit_request: None, on_close: spec.on_close, on_quit: None, on_quit_cleanup: None, keep_visible_during_quit_cleanup: false, on_reopen: None, on_power: None, on_clipboard_change: None, on_open_url: None, on_open_files: None, on_share: None, on_services: Default::default(), settle_ready: None });

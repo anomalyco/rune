@@ -110,15 +110,16 @@ pub(crate) fn end_fast(last: fn()) -> ! {
             crate::platform::ready_signal::clear();
             // Fast exit is only invoked by the desktop event loop (`window::handler::lifecycle`).
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
-            crate::overlay::runtime_hooks::shell_presenters::clipboard_shutdown();
-            crate::tray::remove_all();
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
-            crate::overlay::runtime_hooks::shell_presenters::native_menu_shutdown();
+            {
+                crate::overlay::runtime_hooks::shell_presenters::clipboard_shutdown();
+                crate::window::shell_hooks::tray_remove_all();
+                crate::overlay::runtime_hooks::shell_presenters::native_menu_shutdown();
+            }
             if send(Event::Exited).contains(&Effect::Relaunch) {
                 relaunch::spawn();
             }
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-            crate::open_url::instance::exited();
+            crate::window::shell_hooks::instance_exited();
         },
         last,
     );

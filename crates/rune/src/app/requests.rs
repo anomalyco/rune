@@ -222,7 +222,7 @@ pub(crate) struct SharedCore {
     web_overlays: Mutex<Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder>>,
     /// Secondary-instance launch payloads queued for `App::on_open_args`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    open_args: Mutex<Vec<crate::LaunchArgs>>,
+    open_args: Mutex<Vec<super::shell_hooks::LaunchArgs>>,
     /// CoreSpotlight item identifiers queued for `App::on_spotlight_open`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     spotlight_opens: Mutex<Vec<String>>,
@@ -231,7 +231,7 @@ pub(crate) struct SharedCore {
     services: Mutex<Vec<super::service::ServiceRequest>>,
     /// Incoming shared content queued for `App::on_share`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    shares: Mutex<Vec<crate::SharedContent>>,
+    shares: Mutex<Vec<super::shell_hooks::SharedContent>>,
     /// Type-erased purge callback installed by `Shared<S>` so `SharedCore::close_host()`
     /// immediately drops queued per-island updates even on web hosts holding only `Arc<SharedCore>`.
     #[cfg(any(target_arch = "wasm32", test))]
@@ -637,7 +637,7 @@ impl SharedCore {
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn push_open_args(&self, launch: crate::LaunchArgs) {
+    pub(crate) fn push_open_args(&self, launch: super::shell_hooks::LaunchArgs) {
         if self.is_closed() { return; }
         {
             let mut queue = crate::sync::lock_unpoisoned(&self.open_args);
@@ -648,7 +648,7 @@ impl SharedCore {
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn take_open_args(&self) -> Vec<crate::LaunchArgs> {
+    pub(crate) fn take_open_args(&self) -> Vec<super::shell_hooks::LaunchArgs> {
         std::mem::take(&mut *self.open_args.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
@@ -700,7 +700,7 @@ impl SharedCore {
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn push_share(&self, content: crate::SharedContent) {
+    pub(crate) fn push_share(&self, content: super::shell_hooks::SharedContent) {
         if self.is_closed() { return; }
         {
             let mut queue = crate::sync::lock_unpoisoned(&self.shares);
@@ -711,7 +711,7 @@ impl SharedCore {
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn take_shares(&self) -> Vec<crate::SharedContent> {
+    pub(crate) fn take_shares(&self) -> Vec<super::shell_hooks::SharedContent> {
         std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shares))
     }
 

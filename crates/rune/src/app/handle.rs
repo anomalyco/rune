@@ -334,8 +334,13 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn observe_desktop_pointer(
         &self,
-        on_event: impl FnMut(crate::DesktopPointerEvent) + Send + 'static,
-    ) -> Result<crate::DesktopPointerSubscription, crate::DesktopPointerError> {
+        on_event: impl FnMut(crate::window::desktop_pointer_types::DesktopPointerEvent)
+        + Send
+        + 'static,
+    ) -> Result<
+        crate::window::desktop_pointer_types::DesktopPointerSubscription,
+        crate::window::desktop_pointer_types::DesktopPointerError,
+    > {
         check_running_for_desktop_pointer(&self.shared.core)?;
         super::shell_hooks::observe_desktop_pointer(on_event)
     }
@@ -558,12 +563,12 @@ impl<S: 'static> AppHandle<S> {
     /// portal grabs, before the app runs and for chords headless runs didn't register.
     /// Ask after `ShortcutError::Conflict` to name the owner in a message.
     pub fn shortcut_owner(&self, shortcut: &Shortcut) -> Option<String> {
-        super::shell_hooks::shortcut_owner(&self.shared.shortcuts.core, shortcut)
+        super::shell_hooks::shortcut_owner(&self.shared.shortcuts, shortcut)
     }
 
     /// Drain startup registration failures. Runtime methods return their errors directly.
     pub fn take_shortcut_errors(&self) -> Vec<ShortcutError> {
-        super::shell_hooks::shortcut_errors(&self.shared.shortcuts.core)
+        super::shell_hooks::shortcut_errors(&self.shared.shortcuts)
     }
 }
 
@@ -637,9 +642,9 @@ fn mark_parent_closed_core(handle: &crate::WindowHandle) {
 #[inline(never)]
 fn check_running_for_desktop_pointer(
     core: &super::SharedCore,
-) -> Result<(), crate::DesktopPointerError> {
+) -> Result<(), crate::window::desktop_pointer_types::DesktopPointerError> {
     if !core.is_running() {
-        return Err(crate::DesktopPointerError::NotRunning);
+        return Err(crate::window::desktop_pointer_types::DesktopPointerError::NotRunning);
     }
     Ok(())
 }

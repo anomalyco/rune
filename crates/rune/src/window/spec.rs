@@ -362,7 +362,7 @@ impl<S: 'static> WindowSpec<S> {
         /// Predictive back gesture handler for this window, like [`App::on_back_gesture`].
         on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut crate::Tx) -> bool);
         /// In-window handler for text-field menus, like [`App::on_field_menu`].
-        on_field_menu(f: fn(&mut S, crate::FieldMenuRequest, &mut crate::Tx));
+        on_field_menu(f: fn(&mut S, rune_el::popup_menu::FieldMenuRequest, &mut crate::Tx));
         /// In-window handler for pop-up and context menus, like [`App::on_popup_menu`].
         ///
         /// ```no_run
@@ -371,7 +371,7 @@ impl<S: 'static> WindowSpec<S> {
         /// let _spec = WindowSpec::new("main", AppSpec::new("Main", (480.0, 320.0), || (), |_, _| el()))
         ///     .on_popup_menu(|_: &mut (), _req: PopupMenuRequest, _tx: &mut Tx| {});
         /// ```
-        on_popup_menu(f: fn(&mut S, crate::PopupMenuRequest, &mut crate::Tx));
+        on_popup_menu(f: fn(&mut S, rune_el::popup_menu::PopupMenuRequest, &mut crate::Tx));
         /// Routes pop-up and context menus to `on_popup_menu` / `on_field_menu` on macOS and
         /// Windows too (default `false`), like [`App::in_window_popup_menus`].
         ///
@@ -442,7 +442,7 @@ impl<S: 'static> WindowSpec<S> {
         /// Runs when the app is reopened, like `App::on_reopen`.
         on_reopen(f: fn(&mut S, bool, &mut crate::Tx) -> bool);
         /// Runs when the system sleeps, wakes, locks/unlocks the screen, or changes the active user session, like [`App::on_power`].
-        on_power(f: fn(&mut S, crate::PowerEvent, &mut crate::Tx));
+        on_power(f: fn(&mut S, crate::app::shell_hooks::PowerEvent, &mut crate::Tx));
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`].
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut crate::Tx));
@@ -463,12 +463,12 @@ impl<S: 'static> WindowSpec<S> {
         on_open_files(f: fn(&mut S, &[std::path::PathBuf], &mut crate::Tx));
         /// Receives raw command-line arguments and caller `cwd` from secondary launches, like
         /// [`App::on_open_args`].
-        on_open_args(f: impl Fn(&mut S, crate::LaunchArgs, &mut crate::Tx) + 'static);
+        on_open_args(f: impl Fn(&mut S, crate::app::shell_hooks::LaunchArgs, &mut crate::Tx) + 'static);
         /// Receives CoreSpotlight item identifiers opened from Spotlight on macOS, like
         /// [`App::on_spotlight_open`].
         on_spotlight_open(f: impl Fn(&mut S, String, &mut crate::Tx) + 'static);
         /// Receives content shared into the app from another app, like [`App::on_share`].
-        on_share(f: impl Fn(&mut S, crate::SharedContent, &mut crate::Tx) + 'static);
+        on_share(f: impl Fn(&mut S, crate::app::shell_hooks::SharedContent, &mut crate::Tx) + 'static);
         /// Receives macOS `NSServices` invocations for `message`, like [`App::on_service`].
         on_service(message: impl Into<String>, handler: impl FnMut(&mut S, &crate::ServiceInput, &mut crate::Tx) + 'static);
         /// Opts this window into catching panics in its `view`, `poll`, handlers, and updates,

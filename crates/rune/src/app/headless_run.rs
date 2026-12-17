@@ -127,11 +127,11 @@ pub enum ScriptEvent {
     /// method composes or commits, as the platform's IME hands it over.
     Ime(crate::Ime),
     /// A paste with HTML, RTF, image, or custom MIME formats beside the text (`{"paste": {"text": …, "html": …, "formats": …}}`).
-    PasteContent(crate::ClipboardContent),
+    PasteContent(rune_transfer::clipboard::ClipboardContent),
     /// `{"clipboard": ...}` or `{"type": "clipboard", ...}`: seeds the in-memory clipboard for subsequent app-driven clipboard reads.
-    Clipboard(crate::ClipboardContent),
+    Clipboard(rune_transfer::clipboard::ClipboardContent),
     /// A registered global shortcut chord. Only its handler runs; it never reaches `on_key`.
-    Shortcut(crate::Shortcut),
+    Shortcut(rune_el::shortcuts::Shortcut),
     /// A hardware key or modifier change (`{"physical": …}`).
     Physical(crate::PhysicalInput),
     Pointer { action: PointerAction, at: ScriptPoint },
@@ -159,7 +159,7 @@ pub enum ScriptEvent {
     Reopen,
     /// `{"power": "sleep" | "wake" | "dark-wake" | "lock" | "unlock" | "session-active" | "session-inactive"}`:
     /// a system power/lock event (`App::on_power`); `"wake"` takes optional `"user": false`.
-    Power(crate::PowerEvent),
+    Power(super::shell_hooks::PowerEvent),
     /// `{"clipboard_change": true}`: OS clipboard changed (`App::on_clipboard_change`).
     ClipboardChange,
     /// `{"close_request": true}`: a user-initiated close request (`App::on_close_request`).
@@ -215,7 +215,7 @@ pub enum ScriptEvent {
     /// `{"service": {"message": …, …}}`: a service invocation delivered to `App::on_service`.
     Service { message: String, input: crate::ServiceInput },
     /// `{"share": …}`: shared content delivered to `App::on_share`.
-    Share(crate::SharedContent),
+    Share(super::shell_hooks::SharedContent),
     /// `{"type": "resize", "dw": …, "dh": …, "dur": …}`: a person resizing the window, one step
     /// a frame, (dw, dh) points from its size when the resize began.
     Resize { dw: f32, dh: f32 },
@@ -240,9 +240,9 @@ pub enum ScriptEvent {
     FileDialogFiles(Vec<std::path::PathBuf>),
     /// `{"type": "file-dialog", "path" | "paths": …, "checked": […]}`: chosen path(s) and checked
     /// dialog checkbox IDs.
-    FileDialogChoice(crate::FileDialogChoice),
+    FileDialogChoice(rune_el::file_dialog::FileDialogChoice),
     /// `{"type": "user-presence", "status": …}` (or `"user-presence-cancel"`): answers the open user-presence prompt.
-    UserPresence(crate::UserPresenceResult),
+    UserPresence(rune_el::user_presence::UserPresenceResult),
     /// `{"drag_files": …}`: a file drag from another app moved over the window.
     DragFiles { paths: Vec<std::path::PathBuf>, at: ScriptPoint },
     /// `{"drop_files": …}`: files dropped on the window.

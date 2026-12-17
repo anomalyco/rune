@@ -12,106 +12,18 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, OnceLock};
 
-/// Lifecycle events delivered to the callback passed to
-/// [`AppHandle::lock_session`](crate::AppHandle::lock_session).
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SessionLockEvent {
-    /// The compositor confirmed the session is locked (`ext_session_lock_v1.locked`).
-    ///
-    /// Normal windows are hidden and only lock surfaces created for this lock are shown.
-    /// Watch [`App::on_displays`](crate::App::on_displays) to create lock overlays for any
-    /// output hot-plugged while locked.
-    Locked,
-    /// The compositor processed `ext_session_lock_v1.unlock_and_destroy` and answered the
-    /// follow-up `wl_display.sync` roundtrip; it is now safe to close lock surfaces or exit.
-    Unlocked,
-    /// The compositor rejected or ended the lock (`ext_session_lock_v1.finished`).
-    ///
-    /// Before [`Self::Locked`] this means the lock was refused. After [`Self::Locked`] Rune
-    /// answers with `ext_session_lock_v1.unlock_and_destroy` as required by the protocol, and the
-    /// session is unlocked.
-    Finished,
-    /// The Wayland display connection failed while this lock was being requested, held, or
-    /// released, or was already lost when the lock was requested.
-    ///
-    /// Per `ext_session_lock_v1`, the compositor keeps a held lock when its client disconnects, so
-    /// the session may still be locked and this process can no longer change its state.
-    /// [`SessionLockHandle::is_locked`] becomes `false`; a lock screen that must fail closed
-    /// should keep its record of the lock on `ConnectionLost` instead of treating the session as
-    /// unlocked.
-    ConnectionLost,
-    /// Session locking is unavailable on this platform or compositor (for example off Wayland or
-    /// when the compositor does not advertise `ext_session_lock_manager_v1`), or another session
-    /// lock is already active in this app.
-    Unsupported(String),
-}
-
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use crate::app::shell_hooks::HandleState;
+pub use crate::app::shell_hooks::{SessionLockEvent, SessionLockHandle};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) use crate::window::shell_hooks::{HandleState, HubCommand, OnSessionLockEvent};
-
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-#[derive(Default)]
-pub(crate) struct HandleState {
-    locked: AtomicBool,
-}
-
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-impl HandleState {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn set_locked(&self, locked: bool) {
-        self.locked.store(locked, Ordering::Release);
-    }
-
-    pub(crate) fn is_locked(&self) -> bool {
-        self.locked.load(Ordering::Acquire)
-    }
-}
-
-/// Handle returned by [`AppHandle::lock_session`](crate::AppHandle::lock_session).
-///
-/// Dropping this handle **never** unlocks the session; only an explicit [`Self::unlock`] or
-/// [`AppHandle::unlock_session`](crate::AppHandle::unlock_session) unlocks once
-/// [`SessionLockEvent::Locked`] has been received.
-#[derive(Clone)]
-pub struct SessionLockHandle {
-    state: Arc<HandleState>,
-}
-
-impl SessionLockHandle {
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
-    pub(crate) fn new(state: Arc<HandleState>) -> Self {
-        Self { state }
-    }
-
-    /// Returns a disconnected handle whose [`Self::is_locked`] is always `false`.
-    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android")), allow(dead_code))]
-    pub(crate) fn disconnected() -> Self {
-        Self { state: Arc::new(HandleState::default()) }
-    }
-
-    /// True while this lock attempt has been confirmed [`SessionLockEvent::Locked`] by the
-    /// compositor and has not yet ended or started unlocking.
-    #[inline]
-    pub fn is_locked(&self) -> bool {
-        self.state.is_locked()
-    }
-
-    /// Requests unlocking the session for this lock handle.
-    ///
-    /// Has effect only while this lock is actively held (`Locked`); an old handle from a
-    /// previous lock cycle cannot unlock a later lock, and calling unlock before
-    /// [`SessionLockEvent::Locked`] is ignored.
-    pub fn unlock(&self) {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        hub().push_unlock(Some(Arc::clone(&self.state)));
-    }
-}
+pub(crate) use crate::window::shell_hooks::{HubCommand, OnSessionLockEvent};
 
 /// Whether the running display session supports Wayland `ext_session_lock_v1` screen locking.
 ///
@@ -239,10 +151,6 @@ pub(crate) fn hub() -> &'static Hub {
 }
 
 /// Lazily populates [`crate::app::shell_hooks`] on first use by `crate::app`.
-#[cfg(any(
-    feature = "desktop-shell",
-    not(any(target_arch = "wasm32", target_os = "android")),
-))]
 pub(crate) fn ensure_app_shell_hooks() {
     crate::app::shell_hooks::register(crate::app::shell_hooks::AppShellHooks {
         #[cfg(feature = "desktop-shell")]
@@ -250,7 +158,23 @@ pub(crate) fn ensure_app_shell_hooks() {
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         session_lock_push_lock: |on_event| hub().push_lock(on_event),
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        session_lock_push_unlock: || hub().push_unlock(None),
+        session_lock_push_unlock: |target| hub().push_unlock(target),
+        menu_new_core: crate::native_menu::core_new,
+        menu_set_app_menu_title: crate::native_menu::core_set_app_menu_title,
+        menu_take_errors: crate::native_menu::core_take_errors,
+        menu_sync_app_menu_title: crate::native_menu::core_sync_app_menu_title,
+        menu_attach: crate::native_menu::attach_erased,
+        #[cfg(any(feature = "devtools", test))]
+        menu_push_playground: crate::native_menu::core_push_playground,
+        shortcut_new_core: crate::shortcuts::core_new,
+        shortcut_new_hub: crate::shortcuts::hub_new,
+        shortcut_pending: crate::shortcuts::hub_pending,
+        shortcut_register: crate::shortcuts::hub_register,
+        shortcut_unregister: crate::shortcuts::hub_unregister,
+        shortcut_allow_unmodified: crate::shortcuts::core_allow_unmodified,
+        shortcut_owner: crate::shortcuts::core_owner,
+        shortcut_errors: crate::shortcuts::core_errors,
+        shortcut_attach: crate::shortcuts::guard_attach,
     });
 }
 

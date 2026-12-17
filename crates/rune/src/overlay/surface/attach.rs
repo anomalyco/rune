@@ -365,15 +365,15 @@ impl OverlayCore {
         rt.set_viewport(self.at.size, scale);
         let os_drag = match &backing {
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Layer(_) => crate::drag_out::supported_overlay_backing(true, false, false),
+            Backing::Layer(_) => rune_transfer::drag_out::supported_overlay_backing(true, false, false),
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-            Backing::Xwayland(_) => crate::drag_out::supported_overlay_backing(false, true, false),
+            Backing::Xwayland(_) => rune_transfer::drag_out::supported_overlay_backing(false, true, false),
             Backing::Window(window) => {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 let is_wayland_toplevel = crate::overlay::toplevel::is_toplevel(window);
                 #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
                 let is_wayland_toplevel = { let _ = window; false };
-                crate::drag_out::supported_overlay_backing(false, false, is_wayland_toplevel)
+                rune_transfer::drag_out::supported_overlay_backing(false, false, is_wayland_toplevel)
             }
         };
         rt.set_os_drag(os_drag);

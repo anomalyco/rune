@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, Weak};
 
-use crate::app::Shared;
 use crate::machine::Attempt;
 
 #[cfg(target_os = "ios")]
@@ -167,9 +166,9 @@ enum Placed {
 }
 
 impl MenuGuard {
-    pub(crate) fn attach<S: 'static>(shared: &Arc<Shared<S>>, headless: bool) -> Self {
-        let mut guard = Self::attach_empty(&shared.menus.core, headless);
-        hooks::attach_hooked(&mut guard, &shared.menus.core);
+    pub(super) fn attach_core(core: &Arc<HubCore>, headless: bool) -> Self {
+        let mut guard = Self::attach_empty(core, headless);
+        hooks::attach_hooked(&mut guard, core);
         guard
     }
 

@@ -60,7 +60,7 @@ impl<S: 'static> crate::App<S> {
     ///         s.menu = Some(req);
     ///     });
     /// ```
-    pub fn on_popup_menu(mut self, f: fn(&mut S, crate::PopupMenuRequest, &mut Tx)) -> Self {
+    pub fn on_popup_menu(mut self, f: fn(&mut S, PopupMenuRequest, &mut Tx)) -> Self {
         self.runtime.on_popup_menu = Some(f);
         self
     }
@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(cfg.font_smoothing, FontSmoothing::default());
         assert!(cfg.respect_user_font_smoothing);
         assert_eq!(cfg.emoji_family, None);
-        assert_eq!(cfg.max_native_materials, crate::MAX_NATIVE_MATERIALS);
+        assert_eq!(cfg.max_native_materials, rune_el::system_material::MAX_NATIVE_MATERIALS);
         assert_eq!(cfg.reveal_fps, 0.0);
         assert!(cfg.wheel_glide);
         assert_eq!(cfg.wheel_curve, crate::WheelCurve::Chromium);
@@ -552,3 +552,5 @@ mod tests {
         assert!(cfg.on_focus.is_none() && cfg.on_focus_exit.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_url_change.is_none() && cfg.on_network_change.is_none() && cfg.on_clock_change.is_none() && cfg.on_file_drag.is_none() && cfg.on_frame_landed.is_none() && cfg.on_ime.is_none() && cfg.on_magic_tap.is_none() && cfg.on_back_gesture.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
     }
 }
+
+use rune_el::popup_menu::PopupMenuRequest;

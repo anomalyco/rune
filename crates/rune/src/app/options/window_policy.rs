@@ -192,7 +192,7 @@ impl<S: 'static> App<S> {
         /// Installed once per process when the first window of an app with it starts. With the
         /// default `macos-standard-menus` feature on, regular apps whose bar is still winit's
         /// default get these items automatically; off, call this or configure menus. macOS only.
-        standard_menus => standard_menus, crate::native_menu::register_native_menu;
+        standard_menus => standard_menus, super::super::shell_hooks::menu_register;
     }
 
     app_setters! { @map

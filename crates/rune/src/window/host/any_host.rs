@@ -297,7 +297,7 @@ impl AnyHost for Host {
         self.in_turn(|h| h.reopen_hook_in_turn(event_loop, has_visible_windows))
     }
     fn has_power_hook(&self) -> bool { !self.life.finished() && self.app.has_power() }
-    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
+    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::app::shell_hooks::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
     fn has_clipboard_change_hook(&self) -> bool { !self.life.finished() && self.app.has_clipboard_change() }
     fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }

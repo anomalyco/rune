@@ -165,7 +165,7 @@ impl Host {
                             crate::app_drag::push_pending_end(
                                 active.source_window,
                                 drag_id,
-                                crate::PayloadDragOutcome::Cancelled,
+                                rune_el::app_drag::PayloadDragOutcome::Cancelled,
                             );
                             self.native_handle.send(|_| crate::window::WakeEvent::FileDrop);
                         }

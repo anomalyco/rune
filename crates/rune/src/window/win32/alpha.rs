@@ -13,8 +13,9 @@
 
 use std::time::Duration;
 
+use rune_runtime::native_view::{NativeViewDraw, NativeViewPlacement};
+
 use crate::time::Instant;
-use crate::{NativeViewDraw, NativeViewPlacement};
 
 /// How long no [`NativeViewPlacement::Under`] view is shown before an opaque Windows
 /// DirectComposition swap chain returns to `CompositeAlphaMode::Opaque`.

@@ -298,15 +298,41 @@ fn ensure_mobile_inspect_hooks() {
 pub(crate) fn register_bootstraps() {
     use rune_runtime::runtime::host_hooks;
 
-    #[cfg(any(
-        feature = "desktop-shell",
-        not(any(target_arch = "wasm32", target_os = "android")),
-    ))]
     crate::app::shell_hooks::register_bootstrap(crate::session_lock::ensure_app_shell_hooks);
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    crate::window::shell_hooks::register_bootstrap(
-        crate::open_url::instance::ensure_window_shell_hooks,
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::app::shell_hooks::register_clipboard_watch_bootstrap(
+        crate::clipboard::watch::register_clipboard_watch,
     );
+    crate::app::shell_hooks::register_native_menu_bootstrap(
+        crate::native_menu::register_native_menu,
+    );
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        crate::window::shell_hooks::register_bootstrap(
+            crate::open_url::instance::ensure_window_shell_hooks,
+        );
+        crate::overlay::runtime_hooks::shell_presenters::register_file_dialog_bootstrap(
+            crate::file_dialog::Presenter::register_host,
+        );
+        crate::overlay::runtime_hooks::shell_presenters::register_popup_menu_bootstrap(
+            crate::popup_menu::register_popup_menu,
+        );
+        crate::overlay::runtime_hooks::shell_presenters::register_clipboard_bootstrap(
+            crate::clipboard::register_clipboard,
+        );
+        crate::overlay::runtime_hooks::shell_presenters::register_drag_out_bootstrap(
+            crate::drag_out::register_drag_out,
+        );
+        #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+        {
+            crate::overlay::runtime_hooks::shell_presenters::register_file_dialog_window_focus(
+                crate::file_dialog::window_focus,
+            );
+            crate::overlay::runtime_hooks::shell_presenters::register_file_dialog_window_hidden(
+                crate::file_dialog::window_hidden,
+            );
+        }
+    }
     crate::app::tooling_hooks::register_bootstrap(crate::tooling::ensure_registered);
     #[cfg(all(
         not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),

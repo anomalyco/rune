@@ -289,6 +289,16 @@ impl Drop for Presenter {
 
 impl crate::overlay::runtime_hooks::shell_presenters::FileDialogPresenter for Presenter {
     #[inline]
+    fn connect(&mut self, wake: Waker) {
+        Self::connect(self, wake);
+    }
+
+    #[inline]
+    fn set_virtual_dialogs(&mut self, enabled: bool) {
+        Self::set_virtual_dialogs(self, enabled);
+    }
+
+    #[inline]
     fn is_active(&self, rt: &crate::runtime::RuntimeCore) -> bool {
         Self::is_active(self, rt)
     }
@@ -305,6 +315,21 @@ impl crate::overlay::runtime_hooks::shell_presenters::FileDialogPresenter for Pr
         window: Option<&winit::window::Window>,
     ) -> bool {
         Self::open_core(self, rt, window)
+    }
+
+    #[inline]
+    fn open_standalone_core(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        Self::open_standalone_core(self, rt)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn open_core_with_boxed<'a>(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        show: crate::overlay::runtime_hooks::shell_presenters::FileDialogShowFn<'a>,
+    ) -> bool {
+        Self::open_core_with(self, rt, show)
     }
 
     #[inline]

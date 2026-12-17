@@ -690,10 +690,21 @@ impl Client {
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl crate::overlay::runtime_hooks::shell_presenters::ClipboardClient for Client {
     #[inline]
+    fn connect(&mut self, wake: Waker) { Self::connect(self, wake); }
+
+    #[inline]
     fn flush_core(&self, rt: &mut crate::runtime::RuntimeCore) { Self::flush_core(self, rt); }
 
     #[inline]
     fn receive_core(&self, rt: &mut crate::runtime::RuntimeCore) -> bool { Self::receive_core(self, rt) }
+
+    #[cfg(test)]
+    #[inline]
+    fn use_memory(&mut self, clipboard: &MemoryClipboard) { Self::use_memory(self, clipboard); }
+
+    #[cfg(test)]
+    #[inline]
+    fn read_core(&self, rt: &crate::runtime::RuntimeCore) { Self::read_core(self, rt); }
 }
 
 fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) -> bool {

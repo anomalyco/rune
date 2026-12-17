@@ -568,7 +568,7 @@ mod hosted_spec {
         fn rt_mut(&mut self) -> &mut RuntimeCore;
         fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
         fn run_reopen(&mut self, has_visible_windows: bool) -> bool;
-        fn run_power(&mut self, event: crate::PowerEvent);
+        fn run_power(&mut self, event: crate::app::shell_hooks::PowerEvent);
         fn run_clipboard_change(&mut self);
         fn run_on_close_request(&mut self) -> Option<crate::CloseResponse>;
         fn has_quit_request(&self) -> bool;
@@ -582,7 +582,7 @@ mod hosted_spec {
         fn run_open_url(&mut self, url: &str);
         fn run_open_files(&mut self, paths: &[PathBuf]);
         fn run_service(&mut self, message: &str, input: &crate::ServiceInput);
-        fn run_share(&mut self, content: &crate::SharedContent);
+        fn run_share(&mut self, content: &crate::app::shell_hooks::SharedContent);
         fn drain_headless_updates(&mut self, drain_menus: &mut dyn FnMut());
         fn drain_desktop_updates(
             &mut self,
@@ -642,9 +642,9 @@ mod hosted_spec {
         pub(crate) secondary: bool,
         pub(crate) options: crate::WindowOptions,
         pub(crate) shared_core: Arc<crate::app::SharedCore>,
-        pub(crate) shortcuts_core: Arc<crate::shortcuts::HubCore>,
-        pub(crate) shortcuts: Option<crate::shortcuts::Guard>,
-        pub(crate) menus: Option<crate::native_menu::MenuGuard>,
+        pub(crate) shortcuts_core: Arc<crate::app::shell_hooks::ShortcutsCore>,
+        pub(crate) shortcuts: Option<crate::app::shell_hooks::ShortcutsGuard>,
+        pub(crate) menus: Option<crate::app::shell_hooks::MenuGuard>,
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         pub(crate) overlay_defaults: Option<crate::overlay::OverlayDefaults>,
         pub(crate) native: crate::MacWindowOptions,

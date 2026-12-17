@@ -246,7 +246,7 @@ impl<S: 'static> App<S> {
         ///     .max_native_materials(8)
         ///     .run();
         /// ```
-        max_native_materials(max: usize) => runtime.max_native_materials = crate::system_material::clamp_max_native_materials(max);
+        max_native_materials(max: usize) => runtime.max_native_materials = rune_el::runtime_pods::system_material::clamp_max_native_materials(max);
         /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation
         /// (`0.0`, default = full display rate; positive finite values clamp to at least `1.0` Hz,
         /// non-positive or non-finite values normalize to `0.0`).
@@ -522,11 +522,13 @@ impl<S: 'static> App<S> {
     #[cfg(any(feature = "devtools", test))]
     pub fn playground(mut self, playground: Playground<S>) -> Self {
         if playground.is_enabled() && super::tooling_hooks::playground_offered_by_env() {
-            let item = crate::MenuItem::new("Playground", |_: &mut S, tx: &mut Tx| tx.toggle_playground())
-                .id("rune.playground")
-                .menu("View");
-            let item = match playground.shortcut_key() { Some(shortcut) => item.key_equivalent(shortcut.clone()), None => item };
-            self = self.menu_item(item);
+            let weak = Arc::downgrade(&self.shared);
+            let fire = Arc::new(move |check: Box<dyn FnOnce() -> bool + Send>| {
+                if let Some(shared) = weak.upgrade() {
+                    AppHandle { shared }.update(move |_, tx| { if check() { tx.animated(); tx.toggle_playground(); } });
+                }
+            });
+            super::shell_hooks::menu_push_playground(&self.shared.menus, playground.shortcut_key().cloned(), fire);
         }
         self.attach_playground = Some(playground.attach_fn());
         self.playground = Some(playground);

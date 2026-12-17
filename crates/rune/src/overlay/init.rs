@@ -50,7 +50,7 @@ impl OverlayCore {
         rt.host.native_overlay = true;
         rt.set_subtree_capture_hosted(true);
         rt.host.nonactivating_overlay = !options.keys.takes_keys();
-        rt.set_os_drag(crate::drag_out::supported_overlay());
+        rt.set_os_drag(rune_transfer::drag_out::supported_overlay());
         rt.set_pointer_lock_supported(false);
         rt.host.surface_stats = Some(meter.shared());
         OverlayCore {

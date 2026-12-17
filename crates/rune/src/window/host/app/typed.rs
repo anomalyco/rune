@@ -402,7 +402,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         self.on_power.is_some()
     }
 
-    fn queue_on_power(&mut self, event: crate::PowerEvent) -> bool {
+    fn queue_on_power(&mut self, event: crate::app::shell_hooks::PowerEvent) -> bool {
         let Some(f) = self.on_power else { return false };
         self.shared.queue_update(Box::new(move |s, tx| {
             #[cfg(feature = "hot")]

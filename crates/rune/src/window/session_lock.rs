@@ -6,8 +6,7 @@ use std::sync::Arc;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
 use super::WakeEvent;
-use super::shell_hooks::{self, HandleState, HubCommand, OnSessionLockEvent};
-use crate::SessionLockEvent;
+use super::shell_hooks::{self, HandleState, HubCommand, OnSessionLockEvent, SessionLockEvent};
 use crate::platform::session_lock_machine::{self, Effect, Event, State};
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

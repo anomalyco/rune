@@ -200,7 +200,7 @@ pub(crate) trait WindowApp {
     fn run_on_active_trim(&mut self) -> bool;
     fn queue_on_reopen(&mut self, has_visible_windows: bool) -> Option<Arc<AtomicBool>>;
     fn has_power(&self) -> bool;
-    fn queue_on_power(&mut self, event: crate::PowerEvent) -> bool;
+    fn queue_on_power(&mut self, event: crate::app::shell_hooks::PowerEvent) -> bool;
     fn has_clipboard_change(&self) -> bool;
     fn queue_on_clipboard_change(&mut self) -> bool;
     /// Whether the app set `App::on_window_event`.

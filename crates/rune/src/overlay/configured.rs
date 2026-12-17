@@ -316,7 +316,7 @@ impl<T: 'static> OverlaySpec<T> {
     ///     .on_field_menu(|_: &mut (), _req: FieldMenuRequest, _tx: &mut Tx| {});
     /// ```
     #[inline]
-    pub fn on_field_menu(mut self, f: fn(&mut T, crate::FieldMenuRequest, &mut crate::Tx)) -> Self {
+    pub fn on_field_menu(mut self, f: fn(&mut T, rune_el::popup_menu::FieldMenuRequest, &mut crate::Tx)) -> Self {
         crate::runtime::hooks::register_edit();
         self.runtime.on_field_menu = Some(f);
         self
@@ -333,7 +333,7 @@ impl<T: 'static> OverlaySpec<T> {
         ///     .options(OverlayOptions::default())
         ///     .on_popup_menu(|_: &mut (), _req: PopupMenuRequest, _tx: &mut Tx| {});
         /// ```
-        on_popup_menu(f: fn(&mut T, crate::PopupMenuRequest, &mut crate::Tx)) => runtime.on_popup_menu;
+        on_popup_menu(f: fn(&mut T, rune_el::popup_menu::PopupMenuRequest, &mut crate::Tx)) => runtime.on_popup_menu;
         /// Routes pop-up and context menus in this overlay to `on_popup_menu` / `on_field_menu` on
         /// macOS and Windows too, overriding the app's
         /// [`App::in_window_popup_menus`](crate::App::in_window_popup_menus) (default `false`).
@@ -529,7 +529,7 @@ impl<T: 'static> OverlaySpec<T> {
         ///     }
         /// });
         /// ```
-        on_materials(f: impl FnMut(crate::MaterialFrame<'_>) + 'static) => on_materials;
+        on_materials(f: impl FnMut(crate::app::shell_hooks::MaterialFrame<'_>) + 'static) => on_materials;
     }
 
     overlay_setters! { @map

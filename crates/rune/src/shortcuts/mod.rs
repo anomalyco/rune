@@ -27,10 +27,10 @@ mod wayland_session;
 pub use double_tap::{DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, ShortcutModifier};
 pub use hold::{GlobalShortcutEvent, ShortcutPhase};
 pub use parse::Shortcut;
-pub(crate) use service::{Guard, Hub, register_shortcuts};
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use service::HubCore;
-use service::ShortcutHandler;
+#[allow(unused_imports)]
+pub(crate) use crate::app::shell_hooks::ShortcutsGuard as Guard;
+pub(crate) use service::{HubCore, core_new, guard_attach, hub_new, register_shortcuts};
+use service::{Hub, ShortcutHandler};
 use std::sync::Arc;
 
 pub use rune_el::shortcuts::{ShortcutError, ShortcutId};
@@ -288,90 +288,60 @@ fn native_status(code: i64, conflict: i64) -> Result<(), ShortcutError> {
     }
 }
 
-/// Forwards `App::global_shortcut*` and `App::global_double_press` into `hub` while
-/// `Hub::pending`, `ShortcutDetails`, and `ShortcutHandler` stay private to `shortcuts`.
-pub(crate) fn app_pending_press<S: 'static>(
-    hub: &Hub<S>,
-    trigger: Result<Trigger, ShortcutError>,
-    named: Option<(String, String)>,
-    handler: fn(&mut S, &mut crate::Tx),
-) {
-    let details = match named {
-        Some((id, description)) => ShortcutDetails::named(id, description),
-        None => ShortcutDetails::default(),
-    };
-    hub.pending(trigger, details, ShortcutHandler::Press(Arc::new(handler)));
+fn downcast_hub(hub: &crate::app::shell_hooks::ErasedShellCore) -> &Hub {
+    hub.downcast_ref::<Hub>().expect("ShortcutsHub backing type")
 }
 
-/// Forwards `App::global_shortcut_hold*` and `App::global_double_press_hold` into `hub` while
-/// `Hub::pending`, `ShortcutDetails`, and `ShortcutHandler` stay private to `shortcuts`.
-pub(crate) fn app_pending_phase<S: 'static>(
-    hub: &Hub<S>,
-    trigger: Result<Trigger, ShortcutError>,
-    named: Option<(String, String)>,
-    handler: fn(&mut S, GlobalShortcutEvent, &mut crate::Tx),
-) {
-    let details = match named {
-        Some((id, description)) => ShortcutDetails::named_hold(id, description),
-        None => ShortcutDetails::hold(),
-    };
-    hub.pending(trigger, details, ShortcutHandler::Phase(Arc::new(handler)));
+fn details_for(named: Option<(String, String)>, hold: bool) -> ShortcutDetails {
+    match (named, hold) {
+        (Some((id, description)), false) => ShortcutDetails::named(id, description),
+        (Some((id, description)), true) => ShortcutDetails::named_hold(id, description),
+        (None, false) => ShortcutDetails::default(),
+        (None, true) => ShortcutDetails::hold(),
+    }
 }
 
-/// Forwards `App::allow_unmodified_shortcuts` into `hub`.
-pub(crate) fn app_allow_unmodified(hub: &HubCore) {
+pub(crate) fn hub_pending(
+    hub: &crate::app::shell_hooks::ErasedShellCore,
+    trigger: Result<Trigger, ShortcutError>,
+    named: Option<(String, String)>,
+    handler: crate::app::shell_hooks::ErasedShortcutHandler,
+) {
+    let hold = matches!(handler, crate::app::shell_hooks::ErasedShortcutHandler::Phase(_));
+    let details = details_for(named, hold);
+    downcast_hub(hub).pending(trigger, details, ShortcutHandler::from(handler));
+}
+
+pub(crate) fn hub_register(
+    hub: &crate::app::shell_hooks::ErasedShellCore,
+    trigger: Trigger,
+    named: Option<(String, String)>,
+    handler: crate::app::shell_hooks::ErasedShortcutHandler,
+) -> Result<ShortcutId, ShortcutError> {
+    let hold = matches!(handler, crate::app::shell_hooks::ErasedShortcutHandler::Phase(_));
+    let details = details_for(named, hold);
+    downcast_hub(hub).register(trigger, details, ShortcutHandler::from(handler))
+}
+
+pub(crate) fn hub_unregister(
+    hub: &crate::app::shell_hooks::ErasedShellCore,
+    id: ShortcutId,
+) -> Result<(), ShortcutError> {
+    register_shortcuts();
+    downcast_hub(hub).unregister(id)
+}
+
+pub(crate) fn core_allow_unmodified(hub: &Arc<HubCore>) {
     register_shortcuts();
     hub.allow_unmodified();
 }
 
-/// Forwards `AppHandle::register_shortcut*` and `AppHandle::register_double_press` into `hub`
-/// while `Hub::register`, `ShortcutDetails`, and `ShortcutHandler` stay private to `shortcuts`.
-pub(crate) fn handle_register_press<S: 'static>(
-    hub: &Hub<S>,
-    trigger: Trigger,
-    named: Option<(String, String)>,
-    handler: Arc<dyn Fn(&mut S, &mut crate::Tx) + Send + Sync>,
-) -> Result<ShortcutId, ShortcutError> {
-    let details = match named {
-        Some((id, description)) => ShortcutDetails::named(id, description),
-        None => ShortcutDetails::default(),
-    };
-    hub.register(trigger, details, ShortcutHandler::Press(handler))
-}
-
-/// Forwards `AppHandle::register_hold_shortcut*` and `AppHandle::register_double_press_hold` into
-/// `hub` while `Hub::register`, `ShortcutDetails`, and `ShortcutHandler` stay private to
-/// `shortcuts`.
-pub(crate) fn handle_register_phase<S: 'static>(
-    hub: &Hub<S>,
-    trigger: Trigger,
-    named: Option<(String, String)>,
-    handler: Arc<dyn Fn(&mut S, GlobalShortcutEvent, &mut crate::Tx) + Send + Sync>,
-) -> Result<ShortcutId, ShortcutError> {
-    let details = match named {
-        Some((id, description)) => ShortcutDetails::named_hold(id, description),
-        None => ShortcutDetails::hold(),
-    };
-    hub.register(trigger, details, ShortcutHandler::Phase(handler))
-}
-
-/// Forwards `AppHandle::unregister_shortcut` into `hub`.
-pub(crate) fn handle_unregister<S: 'static>(
-    hub: &Hub<S>,
-    id: ShortcutId,
-) -> Result<(), ShortcutError> {
-    register_shortcuts();
-    hub.unregister(id)
-}
-
-/// Forwards `AppHandle::shortcut_owner` into `hub`.
-pub(crate) fn handle_owner(hub: &HubCore, shortcut: &Shortcut) -> Option<String> {
+pub(crate) fn core_owner(hub: &Arc<HubCore>, shortcut: &Shortcut) -> Option<String> {
     register_shortcuts();
     hub.owner(shortcut)
 }
 
-/// Forwards `AppHandle::take_shortcut_errors` into `hub`.
-pub(crate) fn handle_errors(hub: &HubCore) -> Vec<ShortcutError> {
+pub(crate) fn core_errors(hub: &Arc<HubCore>) -> Vec<ShortcutError> {
     register_shortcuts();
     hub.errors()
 }

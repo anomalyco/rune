@@ -90,11 +90,10 @@ const NATIVE_SUPPORTED: bool = cfg!(all(
         all(target_os = "linux", feature = "dbus"),
     )
 ));
-pub(crate) use hub::Hub;
 use hub::{HubCore, Presence, enqueue_core, validate};
 #[cfg(test)]
 pub(crate) use hub::fire;
-pub(crate) use guard::MenuGuard;
+pub(crate) use crate::app::shell_hooks::MenuGuard;
 pub(crate) use hooks::register_native_menu;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use guard::{bar_state, ensure_default_menu};
@@ -147,6 +146,7 @@ struct ItemMeta {
     checkable: bool,
     alternate: bool,
     replaces_about: bool,
+    stateless: bool,
 }
 
 impl ItemMeta {
@@ -165,6 +165,7 @@ impl ItemMeta {
             checkable: false,
             alternate: false,
             replaces_about: false,
+            stateless: false,
         }
     }
 }
@@ -482,32 +483,95 @@ impl<S> MenuItem<S> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MenuError {
-    Unsupported,
-    NotRunning,
-    InUse,
-    Invalid(String),
-    UnknownItem(String),
-    AmbiguousTitle(String),
-    Disabled(String),
-    Backend(String),
+pub use crate::app::shell_hooks::MenuError;
+
+fn downcast_core(core: &crate::app::shell_hooks::ErasedShellCore) -> &HubCore {
+    core.downcast_ref::<HubCore>()
+        .expect("MenusHub core must be native_menu::hub::HubCore")
 }
-impl std::fmt::Display for MenuError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unsupported => f.write_str("native menus are unsupported on this platform"),
-            Self::NotRunning => f.write_str("the menu's app is not running"),
-            Self::InUse => f.write_str("another Rune app owns the native menu"),
-            Self::Invalid(message) => write!(f, "invalid menu: {message}"),
-            Self::UnknownItem(item) => write!(f, "unknown menu item: {item}"),
-            Self::AmbiguousTitle(item) => write!(f, "ambiguous menu title: {item}; use its id"),
-            Self::Disabled(item) => write!(f, "menu item is disabled: {item}"),
-            Self::Backend(message) => write!(f, "native menu: {message}"),
-        }
-    }
+
+pub(crate) fn core_new() -> crate::app::shell_hooks::ErasedShellCore {
+    Arc::new(HubCore::default())
 }
-impl std::error::Error for MenuError {}
+
+pub(crate) fn core_set_app_menu_title(
+    core: &crate::app::shell_hooks::ErasedShellCore,
+    title: Option<String>,
+) -> bool {
+    downcast_core(core).set_app_menu_title(title)
+}
+
+#[inline]
+pub(crate) fn core_take_errors(core: &crate::app::shell_hooks::ErasedShellCore) -> Vec<MenuError> {
+    register_native_menu();
+    downcast_core(core).take_errors()
+}
+
+pub(crate) fn core_sync_app_menu_title(
+    core: &crate::app::shell_hooks::ErasedShellCore,
+    runtime_core: &mut crate::runtime::RuntimeCore,
+) -> bool {
+    downcast_core(core).sync_app_menu_title(runtime_core)
+}
+
+#[cfg(any(feature = "devtools", test))]
+pub(crate) fn core_push_playground(
+    core: &crate::app::shell_hooks::ErasedShellCore,
+    shortcut: Option<Shortcut>,
+    fire: crate::app::shell_hooks::StatelessMenuFire,
+) {
+    let mut meta = ItemMeta::new("Playground".into());
+    meta.id = "rune.playground".into();
+    meta.location = Location::Named("View".into());
+    meta.equivalent = shortcut;
+    meta.stateless = true;
+    rune_core::render_used::mark_layer_isolation();
+    downcast_core(core).push_stateless(Description { meta, kind: EntryKind::Action }, fire);
+}
+
+pub(crate) fn attach_erased(
+    core: &crate::app::shell_hooks::ErasedShellCore,
+    headless: bool,
+) -> MenuGuard {
+    let core = Arc::clone(core)
+        .downcast::<HubCore>()
+        .expect("MenusHub core must be native_menu::hub::HubCore");
+    #[cfg(feature = "desktop-shell")]
+    let inner = guard::MenuGuard::attach_core(&core, headless);
+    #[cfg(not(feature = "desktop-shell"))]
+    let inner = {
+        let core: crate::app::shell_hooks::ErasedShellCore = core;
+        let dummy = Arc::new(Shared::<()>::with_menus(
+            crate::app::shell_hooks::MenusHub::from_core(core),
+        ));
+        guard::MenuGuard::attach(&dummy, headless)
+    };
+    MenuGuard::from_host(Box::new(inner))
+}
+
+#[rustfmt::skip]
+#[allow(clippy::type_complexity)]
+impl crate::app::shell_hooks::NativeMenuGuardHost for guard::MenuGuard {
+    #[cfg(target_os = "windows")]
+    #[inline] fn attach_window(&mut self, window: &winit::window::Window) { Self::attach_window(self, window); }
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    #[inline] fn attach_window(&mut self, window: &winit::window::Window, wake: crate::runtime::Waker) { Self::attach_window(self, window, wake); }
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    #[inline] fn needs_window_attach(&self) -> bool { Self::needs_window_attach(self) }
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    #[inline] fn detach_window(&mut self) { Self::detach_window(self); }
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    #[inline] fn detach_destroyed(&mut self) { Self::detach_destroyed(self); }
+    #[inline] fn has_native_menubar(&self) -> bool { Self::has_native_menubar(self) }
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    #[inline] fn match_accelerator(&self, physical: Option<rune_el::shortcuts::PhysicalKeyCode>, logical: Option<&crate::KeyEvent>, mods: crate::Mods) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> { Self::match_accelerator(self, physical, logical, mods) }
+    #[inline] fn sync_app_menu_title(&mut self, runtime_core: &mut crate::runtime::RuntimeCore) -> bool { Self::sync_app_menu_title(self, runtime_core) }
+    #[inline] fn fire(&self, selector: &str) -> Result<(), MenuError> { Self::fire(self, selector) }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline] fn claim(&mut self) { Self::claim(self); }
+    #[cfg(any(not(target_arch = "wasm32"), feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[inline] fn drain(&mut self) { Self::drain(self); }
+}
 
 /// Forwards `App::menu_item` into `shared.menus` while `Hub::push` stays private to
 /// `native_menu`.
@@ -515,11 +579,6 @@ pub(crate) fn app_menu_item<S: 'static>(shared: &Arc<Shared<S>>, item: MenuItem<
     register_native_menu();
     rune_core::render_used::mark_layer_isolation();
     shared.menus.push(shared, item);
-}
-
-/// Forwards `App::app_menu_title` into `hub` while `Hub::core` stays private to `native_menu`.
-pub(crate) fn app_menu_title<S>(hub: &Hub<S>, title: String) {
-    hub.core.set_app_menu_title(Some(title));
 }
 
 /// Forwards `AppHandle::set_menu` into `shared.menus` while `Hub::set` and `MenuItem::split`
@@ -536,55 +595,11 @@ pub(crate) fn handle_set_menu<S: 'static>(
     shared.menus.set(shared, descriptions, actions)
 }
 
-/// Forwards `AppHandle::set_app_menu_title` into `hub` while `Hub::core` stays private to
-/// `native_menu`, returning `true` when the normalized title changed.
-pub(crate) fn handle_set_app_menu_title<S>(hub: &Hub<S>, title: Option<String>) -> bool {
-    hub.core.set_app_menu_title(title)
-}
-
-/// Forwards `AppHandle::take_menu_errors` into `hub` while `Hub::core` and
-/// `HubCore::take_errors` stay private to `native_menu`.
-#[inline]
-pub(crate) fn handle_take_errors<S>(hub: &Hub<S>) -> Vec<MenuError> {
-    register_native_menu();
-    hub.core.take_errors()
-}
-
 /// The jump list as the Dock menu (`set_jump_list` on macOS).
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
     register_native_menu();
     macos::set_jump_menu(list);
-}
-
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-impl crate::overlay::runtime_hooks::shell_presenters::NativeMenuGuard for MenuGuard {
-    #[inline]
-    fn drain(&mut self) {
-        Self::drain(self);
-    }
-
-    #[inline]
-    fn sync_app_menu_title(&mut self, runtime_core: &mut crate::runtime::RuntimeCore) -> bool {
-        Self::sync_app_menu_title(self, runtime_core)
-    }
-
-    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
-    #[inline]
-    fn has_native_menubar(&self) -> bool {
-        Self::has_native_menubar(self)
-    }
-
-    #[cfg(any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "json"),
-        test
-    ))]
-    #[inline]
-    fn fire(&self, selector: &str) -> Result<(), MenuError> {
-        Self::fire(self, selector)
-    }
 }
 
 #[cfg(test)]
