@@ -230,12 +230,12 @@ impl TooltipState {
                 Effects::none()
             }
             TooltipPhase::Open => {
-                if self.close_delay <= 0.0 {
+                let due = now + self.close_delay;
+                if self.close_delay <= 0.0 || !due.is_finite() {
                     self.phase = TooltipPhase::Closed;
                     self.last_closed = Some(now);
                     Effects::one(TooltipEffect::Closed)
                 } else {
-                    let due = now + self.close_delay;
                     self.phase = TooltipPhase::Closing { due };
                     Effects::one(TooltipEffect::WakeAt(due))
                 }
@@ -281,11 +281,11 @@ impl TooltipState {
                 self.trigger_hovered = true;
                 match self.phase {
                     TooltipPhase::Closed => {
-                        if self.should_skip_open_delay(now) {
+                        let due = now + self.open_delay;
+                        if self.should_skip_open_delay(now) || !due.is_finite() {
                             self.phase = TooltipPhase::Open;
                             Effects::one(TooltipEffect::Opened)
                         } else {
-                            let due = now + self.open_delay;
                             self.phase = TooltipPhase::Opening { due };
                             Effects::one(TooltipEffect::WakeAt(due))
                         }
@@ -348,11 +348,11 @@ impl TooltipState {
                 }
             }
             TooltipEvent::Tick { now } => match self.phase {
-                TooltipPhase::Opening { due } if now + TICK_EPS >= due => {
+                TooltipPhase::Opening { due } if !due.is_finite() || now + TICK_EPS >= due => {
                     self.phase = TooltipPhase::Open;
                     Effects::one(TooltipEffect::Opened)
                 }
-                TooltipPhase::Closing { due } if now + TICK_EPS >= due => {
+                TooltipPhase::Closing { due } if !due.is_finite() || now + TICK_EPS >= due => {
                     self.phase = TooltipPhase::Closed;
                     self.last_closed = Some(now);
                     Effects::one(TooltipEffect::Closed)

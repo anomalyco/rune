@@ -318,6 +318,9 @@ macro_rules! step_scrub_machine {
             ScrubEvent::Move { point, shift, alt } => match $state {
                 $State::Idle => Effects::none(),
                 $State::Pending { press, grip } => {
+                    if !point[0].is_finite() {
+                        return Effects::none();
+                    }
                     let _ = grip.moved(point);
                     let $dx = point[0] - press[0];
                     if !$dx.is_finite() || $dx.abs() <= SCRUB_DEAD_ZONE {
@@ -329,6 +332,9 @@ macro_rules! step_scrub_machine {
                     effects
                 }
                 $State::Active { last_x, grip, $($mfield),+, .. } => {
+                    if !point[0].is_finite() {
+                        return Effects::none();
+                    }
                     let _ = grip.moved(point);
                     let $mdx = point[0] - *last_x;
                     *last_x = point[0];

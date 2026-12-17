@@ -546,3 +546,31 @@ fn runtime_end_to_end_drag_wire_nudge_delete_and_a11y() {
     assert_eq!(rt.state.graph.nodes().len(), 1);
     assert!(rt.state.graph.edges().is_empty());
 }
+
+#[test]
+fn bounds_of_skips_non_finite_rects_and_returns_none_when_all_non_finite() {
+    let mut g = NodeGraphState::new();
+    let mut nan_node = GraphNode::new("nan", "NaN", [0.0, 10.0]).size(100.0, 50.0);
+    nan_node.position = [f32::NAN, 10.0];
+    let mut inf_node = GraphNode::new("inf", "Inf", [0.0, 0.0]).size(100.0, 50.0);
+    inf_node.position = [0.0, f32::INFINITY];
+    g.add_node(nan_node);
+    g.add_node(inf_node);
+    assert_eq!(g.graph_bounds(), None);
+
+    g.select_node(&"nan".into(), false);
+    assert_eq!(g.selection_bounds(), None);
+
+    // Adding a finite node yields its exact bounds while skipping the non-finite nodes.
+    g.add_node(GraphNode::new("ok", "Ok", [20.0, 30.0]).size(160.0, 80.0));
+    assert_eq!(g.graph_bounds(), Some([20.0, 30.0, 160.0, 80.0]));
+
+    // Auto-sized group with only non-finite members falls back to finite fallback_size.
+    g.add_node(GraphNode::new("grp", "Group", [5.0, 15.0]));
+    g.set_group_layout(&"grp".into(), Some(GroupLayout::default()));
+    let mut bad_child = GraphNode::new("bad_child", "Bad", [0.0, 0.0]).parent("grp");
+    bad_child.position = [f32::NAN, 0.0];
+    g.add_node(bad_child);
+    let grp_rect = g.effective_node_rect(&"grp".into()).expect("group rect");
+    assert!(grp_rect.iter().all(|v| v.is_finite()), "group rect must stay finite: {grp_rect:?}");
+}

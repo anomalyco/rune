@@ -163,7 +163,7 @@ pub(crate) fn compute_effective_rects(
         }
     }
 
-    let mut rects = vec![[0.0; 4]; n];
+    let mut rects: Vec<[f32; 4]> = vec![[0.0; 4]; n];
     for &i in &h.acyclic_bottom_up {
         if let Some(layout) = groups.get(&nodes[i].id) {
             let mut min_x = f32::INFINITY;
@@ -174,20 +174,27 @@ pub(crate) fn compute_effective_rects(
             for &c in &h.children_of[i] {
                 if !h.in_cycle[c] && !is_detached[c] {
                     let r = rects[c];
-                    min_x = min_x.min(r[0]);
-                    min_y = min_y.min(r[1]);
-                    max_x = max_x.max(r[0] + r[2]);
-                    max_y = max_y.max(r[1] + r[3]);
-                    any = true;
+                    let x2 = r[0] + r[2];
+                    let y2 = r[1] + r[3];
+                    if r.iter().all(|v| v.is_finite()) && x2.is_finite() && y2.is_finite() {
+                        min_x = min_x.min(r[0]);
+                        min_y = min_y.min(r[1]);
+                        max_x = max_x.max(x2);
+                        max_y = max_y.max(y2);
+                        any = true;
+                    }
                 }
             }
-            if any {
+            let derived = any.then(|| {
                 let pad = layout.padding;
                 let gx = min_x - pad.left;
                 let gy = min_y - pad.top;
                 let gw = ((max_x + pad.right) - gx).max(24.0);
                 let gh = ((max_y + pad.bottom) - gy).max(24.0);
-                rects[i] = [gx, gy, gw, gh];
+                [gx, gy, gw, gh]
+            }).filter(|r| r.iter().all(|v| v.is_finite()));
+            if let Some(rect) = derived {
+                rects[i] = rect;
             } else {
                 let fb = [layout.fallback_size[0].max(24.0), layout.fallback_size[1].max(24.0)];
                 rects[i] = [moved_world[i][0], moved_world[i][1], fb[0], fb[1]];
@@ -229,7 +236,7 @@ pub(crate) fn refit_groups_in_place(
         };
     }
 
-    let mut rects = vec![[0.0; 4]; n];
+    let mut rects: Vec<[f32; 4]> = vec![[0.0; 4]; n];
     for &i in &h.acyclic_bottom_up {
         if let Some(layout) = groups.get(&nodes[i].id) {
             let mut min_x = f32::INFINITY;
@@ -240,19 +247,26 @@ pub(crate) fn refit_groups_in_place(
             for &c in &h.children_of[i] {
                 if !h.in_cycle[c] {
                     let r = rects[c];
-                    min_x = min_x.min(r[0]);
-                    min_y = min_y.min(r[1]);
-                    max_x = max_x.max(r[0] + r[2]);
-                    max_y = max_y.max(r[1] + r[3]);
-                    any = true;
+                    let x2 = r[0] + r[2];
+                    let y2 = r[1] + r[3];
+                    if r.iter().all(|v| v.is_finite()) && x2.is_finite() && y2.is_finite() {
+                        min_x = min_x.min(r[0]);
+                        min_y = min_y.min(r[1]);
+                        max_x = max_x.max(x2);
+                        max_y = max_y.max(y2);
+                        any = true;
+                    }
                 }
             }
-            if any {
+            let derived = any.then(|| {
                 let pad = layout.padding;
                 let gx = min_x - pad.left;
                 let gy = min_y - pad.top;
                 let gw = ((max_x + pad.right) - gx).max(24.0);
                 let gh = ((max_y + pad.bottom) - gy).max(24.0);
+                [gx, gy, gw, gh]
+            }).filter(|r| r.iter().all(|v| v.is_finite()));
+            if let Some([gx, gy, gw, gh]) = derived {
                 world_pos[i] = [gx, gy];
                 nodes[i].size = [gw, gh];
                 rects[i] = [gx, gy, gw, gh];

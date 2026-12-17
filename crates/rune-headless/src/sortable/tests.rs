@@ -948,3 +948,28 @@ fn sortable_pointer_and_auto_scroll_guard_non_finite_and_negative_inputs() {
     let fx: Vec<_> = tick(&mut st, 1.05).into_iter().collect();
     assert!(matches!(fx.as_slice(), [SortableEffect::ScrollTo(off)] if off.is_finite() && *off > 0.0));
 }
+
+#[test]
+fn sortable_target_resolution_skips_non_finite_rects() {
+    // Ungrouped cross-axis resolution: a NaN rect must not score 0.0 and beat a finite group.
+    let items = vec![
+        SortableItemBounds::new("bad", 0, [f32::NAN, 0.0, 100.0, 40.0]).group("bad"),
+        SortableItemBounds::new("inf", 0, [f32::INFINITY, 0.0, 100.0, 40.0]).group("inf"),
+        SortableItemBounds::new("good", 0, [200.0, 0.0, 100.0, 40.0]).group("good"),
+    ];
+    let target = resolve_sortable_target(&items, &[], [210.0, 10.0], SortableAxis::Vertical, 0.0);
+    assert_eq!(target, Some(SortableTarget::gap(Some("good".into()), 0)));
+
+    let only_bad = vec![SortableItemBounds::new("bad", 0, [f32::NAN, 0.0, 100.0, 40.0])];
+    assert_eq!(resolve_sortable_target(&only_bad, &[], [10.0, 10.0], SortableAxis::Vertical, 0.0), None);
+
+    // Grouped 2D fallback (`rect_distance_sq`): NaN/Inf header/body rects must not beat finite groups.
+    let groups = vec![
+        SortableGroupBounds::new("bad", 0)
+            .header_rect([f32::NAN, 0.0, 100.0, 30.0])
+            .body_rect([0.0, f32::NAN, 100.0, 100.0]),
+        SortableGroupBounds::new("good", 0).body_rect([300.0, 0.0, 100.0, 100.0]),
+    ];
+    let grouped = resolve_sortable_target_in_groups(&[], &groups, &[], [250.0, 50.0], SortableAxis::Vertical, 0.0, None);
+    assert_eq!(grouped, Some(SortableTarget::gap(Some("good".into()), 0)));
+}

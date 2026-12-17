@@ -201,7 +201,17 @@ pub(super) fn any_dragged_in_locked_group(
 }
 
 #[inline]
+fn rect_is_finite(rect: [f32; 4]) -> bool {
+    rect.iter().all(|v| v.is_finite())
+        && (rect[0] + rect[2].max(0.0)).is_finite()
+        && (rect[1] + rect[3].max(0.0)).is_finite()
+}
+
+#[inline]
 fn rect_contains(rect: [f32; 4], pt: [f32; 2]) -> bool {
+    if !rect_is_finite(rect) || !pt[0].is_finite() || !pt[1].is_finite() {
+        return false;
+    }
     let w = rect[2].max(0.0);
     let h = rect[3].max(0.0);
     w > 0.0
@@ -214,6 +224,9 @@ fn rect_contains(rect: [f32; 4], pt: [f32; 2]) -> bool {
 
 #[inline]
 fn rect_distance_sq(rect: [f32; 4], pt: [f32; 2]) -> f32 {
+    if !rect_is_finite(rect) || !pt[0].is_finite() || !pt[1].is_finite() {
+        return f32::INFINITY;
+    }
     let w = rect[2].max(0.0);
     let h = rect[3].max(0.0);
     let dx = if pt[0] < rect[0] {
@@ -270,6 +283,12 @@ fn resolve_items_in_group(
     let mut remaining_seen = 0usize;
     for it in &group_items {
         let dragged = is_dragged(&it.id);
+        if !rect_is_finite(it.rect) {
+            if !dragged {
+                remaining_seen += 1;
+            }
+            continue;
+        }
         let (start, len) = axis.rect_span(it.rect);
         let end = start + len;
 
@@ -336,6 +355,9 @@ pub fn resolve_sortable_target_in_groups(
         let p_cross = axis.cross(pointer);
 
         for it in items {
+            if !rect_is_finite(it.rect) {
+                continue;
+            }
             let (c_start, c_len) = match axis {
                 SortableAxis::Vertical => (it.rect[0], it.rect[2].max(0.0)),
                 SortableAxis::Horizontal => (it.rect[1], it.rect[3].max(0.0)),
@@ -347,7 +369,7 @@ pub fn resolve_sortable_target_in_groups(
             } else {
                 0.0
             };
-            if c_dist < best_cross_dist {
+            if c_dist.is_finite() && c_dist < best_cross_dist {
                 best_cross_dist = c_dist;
                 best_group = Some(&it.group);
             }

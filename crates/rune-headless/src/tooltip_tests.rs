@@ -486,3 +486,24 @@ fn tooltip_and_hover_card_anchor_rect_anchor_key_and_build_overlay() {
     assert_eq!(find_el(&rt, "ht-tooltip").target, [30.0, 64.0, 80.0, 24.0]);
     assert_eq!(find_el(&rt, "hh-card").target, [86.0, 40.0, 90.0, 30.0]);
 }
+
+#[test]
+fn tooltip_state_deadline_overflow_completes_immediately_without_infinite_wake() {
+    let mut st = TooltipState::new(f64::MAX, f64::MAX);
+
+    // `now + open_delay` overflows to +inf -> opens immediately instead of wedging in Opening.
+    assert_eq!(
+        effects(st.step(TooltipEvent::TriggerEnter { now: f64::MAX })),
+        vec![TooltipEffect::Opened]
+    );
+    assert_eq!(st.phase(), TooltipPhase::Open);
+    assert_eq!(st.next_due(), None);
+
+    // `now + close_delay` overflows to +inf -> closes immediately instead of wedging in Closing.
+    assert_eq!(
+        effects(st.step(TooltipEvent::TriggerLeave { now: f64::MAX })),
+        vec![TooltipEffect::Closed]
+    );
+    assert_eq!(st.phase(), TooltipPhase::Closed);
+    assert_eq!(st.next_due(), None);
+}

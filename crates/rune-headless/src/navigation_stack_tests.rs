@@ -301,3 +301,28 @@ fn focus_generation_tracks_active_page_changes_only() {
     assert!(commit_eff.iter().any(|e| matches!(e, NavigationEffect::FocusTop)));
     assert_eq!(nav.focus_generation(), 3);
 }
+
+#[test]
+fn deadline_overflow_settles_immediately_without_infinite_wake() {
+    let mut nav = NavigationStackState::new(Route::Home).with_transition_duration(f64::MAX);
+
+    // Push whose `now + dur` overflows to +inf settles directly to Idle without WakeAt.
+    let push_eff = collect(nav.push_at(Route::List, f64::MAX));
+    assert!(nav.phase().is_idle());
+    assert_eq!(nav.due(), None);
+    assert!(!push_eff.iter().any(|e| matches!(e, NavigationEffect::WakeAt { .. })));
+
+    // Cancelled swipe whose settle deadline overflows settles directly to Idle without WakeAt.
+    drop(nav.begin_swipe(400.0, f64::MAX));
+    drop(nav.update_swipe(40.0, 400.0, f64::MAX));
+    let cancel_eff = collect(nav.end_swipe(Some(0.0), false, f64::MAX));
+    assert!(nav.phase().is_idle());
+    assert_eq!(nav.due(), None);
+    assert!(!cancel_eff.iter().any(|e| matches!(e, NavigationEffect::WakeAt { .. })));
+
+    // Pop whose deadline overflows settles directly to Idle without WakeAt.
+    let pop_eff = collect(nav.pop_at(f64::MAX));
+    assert!(nav.phase().is_idle());
+    assert_eq!(nav.due(), None);
+    assert!(!pop_eff.iter().any(|e| matches!(e, NavigationEffect::WakeAt { .. })));
+}

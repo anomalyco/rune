@@ -242,23 +242,34 @@ impl NodeGraphState {
 
     fn bounds_of<'a>(&self, ids: impl IntoIterator<Item = &'a GraphNodeId>) -> Option<[f32; 4]> {
         let rects = self.compute_effective_rects();
+        let index = self.node_index_map();
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         let mut any = false;
         for id in ids {
-            let Some(idx) = self.nodes.iter().position(|n| &n.id == id) else {
+            let Some(&idx) = index.get(id) else {
                 continue;
             };
             let rect = rects[idx];
+            let x2 = rect[0] + rect[2];
+            let y2 = rect[1] + rect[3];
+            if !rect.iter().all(|v| v.is_finite()) || !x2.is_finite() || !y2.is_finite() {
+                continue;
+            }
             any = true;
             min_x = min_x.min(rect[0]);
             min_y = min_y.min(rect[1]);
-            max_x = max_x.max(rect[0] + rect[2]);
-            max_y = max_y.max(rect[1] + rect[3]);
+            max_x = max_x.max(x2);
+            max_y = max_y.max(y2);
         }
-        any.then_some([min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0)])
+        if !any {
+            return None;
+        }
+        let width = (max_x - min_x).max(1.0);
+        let height = (max_y - min_y).max(1.0);
+        (width.is_finite() && height.is_finite()).then_some([min_x, min_y, width, height])
     }
 
     /// World-space rectangle `[x, y, w, h]` visible in `viewport`, inflated by `overscan` world
