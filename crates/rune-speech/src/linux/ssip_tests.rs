@@ -722,6 +722,19 @@ mod linux_hardening {
         }
     }
 
+    fn make_test_engine(sock_path: &std::path::Path, timeout_ms: u64) -> (Arc<SpeechEngine>, Arc<LinuxBackend>) {
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let cell = Arc::new(OnceLock::new());
+        let cc = cell.clone();
+        let engine = SpeechEngine::new(None, move |sink| {
+            let b = LinuxBackend::with_endpoint_and_timeout_arc(SsipEndpoint::Unix(sock_str), Duration::from_millis(timeout_ms), sink);
+            let _ok = cc.set(b.clone()).is_ok();
+            b as Arc<dyn crate::machine::SpeechBackend>
+        });
+        let backend = cell.get().expect("backend stored").clone();
+        (engine, backend)
+    }
+
     #[test]
     fn linux_writer_timeout_clears_conn_slot_before_reporting_failure() {
         let sock_path = temp_sock_path("timeout-clears-slot");
@@ -766,19 +779,7 @@ mod linux_hardening {
             serve_normal_conn(stream2, 91, true, None);
         });
 
-        let sock_str = sock_path.to_string_lossy().into_owned();
-        let backend_cell = Arc::new(OnceLock::new());
-        let cell_clone = backend_cell.clone();
-        let engine = SpeechEngine::new(None, move |sink| {
-            let backend = LinuxBackend::with_endpoint_and_timeout_arc(
-                SsipEndpoint::Unix(sock_str),
-                Duration::from_millis(100),
-                sink,
-            );
-            let _ok = cell_clone.set(backend.clone()).is_ok();
-            backend as Arc<dyn crate::machine::SpeechBackend>
-        });
-        let backend = backend_cell.get().expect("backend stored");
+        let (engine, backend) = make_test_engine(&sock_path, 100);
         assert!(engine.is_available());
         assert!(backend.has_conn());
 
@@ -805,19 +806,7 @@ mod linux_hardening {
     #[test]
     fn linux_detach_conn_retires_handles_and_shutdown_joins_them() {
         let sock_path = temp_sock_path("unused-shutdown-retired");
-        let sock_str = sock_path.to_string_lossy().into_owned();
-        let backend_cell = Arc::new(OnceLock::new());
-        let cell_clone = backend_cell.clone();
-        let engine = SpeechEngine::new(None, move |sink| {
-            let backend = LinuxBackend::with_endpoint_and_timeout_arc(
-                SsipEndpoint::Unix(sock_str),
-                Duration::from_millis(100),
-                sink,
-            );
-            let _ok = cell_clone.set(backend.clone()).is_ok();
-            backend as Arc<dyn crate::machine::SpeechBackend>
-        });
-        let backend = backend_cell.get().expect("backend stored");
+        let (engine, backend) = make_test_engine(&sock_path, 100);
 
         let (w_tx, w_rx) = mpsc::channel::<()>();
         let (r_tx, r_rx) = mpsc::channel::<()>();
@@ -892,19 +881,7 @@ mod linux_hardening {
             serve_normal_conn(stream, 77, true, None);
         });
 
-        let sock_str = sock_path.to_string_lossy().into_owned();
-        let backend_cell = Arc::new(OnceLock::new());
-        let cell_clone = backend_cell.clone();
-        let engine = SpeechEngine::new(None, move |sink| {
-            let backend = LinuxBackend::with_endpoint_and_timeout_arc(
-                SsipEndpoint::Unix(sock_str),
-                Duration::from_millis(200),
-                sink,
-            );
-            let _ok = cell_clone.set(backend.clone()).is_ok();
-            backend as Arc<dyn crate::machine::SpeechBackend>
-        });
-        let backend = backend_cell.get().expect("backend stored");
+        let (engine, backend) = make_test_engine(&sock_path, 200);
 
         let (rel_tx, rel_rx) = mpsc::channel::<()>();
         let done = Arc::new(AtomicBool::new(false));
@@ -949,47 +926,54 @@ mod linux_hardening {
     }
 
     #[test]
-    fn linux_reentrant_call_retains_self_handle_for_external_shutdown() {
-        let sock_str = temp_sock_path("unused-reentrant-self").to_string_lossy().into_owned();
-        let backend_cell = Arc::new(OnceLock::new());
-        let cc = backend_cell.clone();
-        let engine = SpeechEngine::new(None, move |sink| {
-            let b = LinuxBackend::with_endpoint_and_timeout_arc(SsipEndpoint::Unix(sock_str), Duration::from_millis(100), sink);
-            let _ok = cc.set(b.clone()).is_ok();
-            b as Arc<dyn crate::machine::SpeechBackend>
-        });
-        let backend = backend_cell.get().expect("backend stored").clone();
-        let ((armed_tx, armed_rx), (checked_tx, checked_rx), (release_tx, release_rx)) = (mpsc::channel(), mpsc::channel(), mpsc::channel());
-        let worker_done = Arc::new(AtomicBool::new(false));
-        let (wd, bw, ew) = (worker_done.clone(), backend.clone(), engine.clone());
-        let worker = thread::spawn(move || {
-            let _ok = armed_rx.recv_timeout(Duration::from_secs(3)).is_ok();
-            assert!(!ew.is_available()); // stashes self reader handle from disconnected active conn
-            assert!(bw.conn_slot().lock().expect("slot lock").active.is_none());
-            assert!(take_joinable(&mut bw.conn_slot().lock().expect("slot lock").retired).is_empty());
+    fn linux_reentrant_workers_defer_all_retired_joins_for_external_shutdown() {
+        let (engine, backend) = make_test_engine(&temp_sock_path("unused-reentrant-both"), 100);
+        let ((arm_w_tx, arm_w_rx), (arm_r_tx, arm_r_rx)) = (mpsc::channel::<()>(), mpsc::channel::<()>());
+        let ((rel_w_tx, rel_w_rx), (rel_r_tx, rel_r_rx)) = (mpsc::channel::<()>(), mpsc::channel::<()>());
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (w_done, r_done, sync_bar) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(Barrier::new(2)));
+        let (bw, ew, wd, dw, bar_w) = (backend.clone(), engine.clone(), w_done.clone(), done_tx.clone(), sync_bar.clone());
+        let writer = thread::spawn(move || {
+            let _ok = arm_w_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            assert!(!ew.is_available()); // retires both writer and reader from disconnected active conn without joining reader
+            let _ok = arm_r_tx.send(()).is_ok();
+            bar_w.wait();
+            assert!(take_joinable(&mut bw.conn_slot().lock().expect("slot lock")).is_empty());
             assert!(!ew.is_available());
-            assert_eq!(bw.conn_slot().lock().expect("slot lock").retired.len(), 1);
-            let _ok = checked_tx.send(()).is_ok();
-            let _ok = release_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            let _ok = dw.send(()).is_ok();
+            let _ok = rel_w_rx.recv_timeout(Duration::from_secs(3)).is_ok();
             wd.store(true, Ordering::Release);
         });
-        let worker_id = worker.thread().id();
+        let (br, er, rd, dr, bar_r) = (backend.clone(), engine.clone(), r_done.clone(), done_tx, sync_bar);
+        let reader = thread::spawn(move || {
+            let _ok = arm_r_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            bar_r.wait();
+            assert!(take_joinable(&mut br.conn_slot().lock().expect("slot lock")).is_empty());
+            assert!(!er.is_available());
+            let _ok = dr.send(()).is_ok();
+            let _ok = rel_r_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            rd.store(true, Ordering::Release);
+        });
+        let (w_id, r_id) = (writer.thread().id(), reader.thread().id());
         let (s, _p) = UnixStream::pair().expect("pair");
         let (mut conn, _rx, disc) = new_test_conn(s);
         disc.store(true, Ordering::Release);
-        conn.reader = Some(worker);
+        (conn.writer, conn.reader) = (Some(writer), Some(reader));
         backend.conn_slot().lock().expect("slot lock").active = Some(conn);
-        let _ok = armed_tx.send(()).is_ok();
-        assert!(checked_rx.recv_timeout(Duration::from_secs(3)).is_ok());
-        assert_eq!(backend.conn_slot().lock().expect("slot lock").retired[0].thread().id(), worker_id);
+        let _ok = arm_w_tx.send(()).is_ok();
+        assert!(done_rx.recv_timeout(Duration::from_secs(3)).is_ok() && done_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+        {
+            let g = backend.conn_slot().lock().expect("slot lock");
+            assert!(g.active.is_none() && g.retired.len() == 2 && g.retired[0].thread().id() == w_id && g.retired[1].thread().id() == r_id);
+        }
         let (bar, shut_done) = (Arc::new(Barrier::new(2)), Arc::new(AtomicBool::new(false)));
         let (sb, sd, es) = (bar.clone(), shut_done.clone(), engine.clone());
         let shut = thread::spawn(move || { sb.wait(); es.shutdown(); sd.store(true, Ordering::Release); });
         bar.wait();
         thread::sleep(Duration::from_millis(20));
-        assert!(!shut_done.load(Ordering::Acquire), "external shutdown must join retained self-handle");
-        let _ok = release_tx.send(()).is_ok();
+        assert!(!shut_done.load(Ordering::Acquire), "external shutdown must wait for both retired workers");
+        let _ok = rel_w_tx.send(()).is_ok(); let _ok = rel_r_tx.send(()).is_ok();
         shut.join().expect("join shutdown");
-        assert!(worker_done.load(Ordering::Acquire) && backend.conn_slot().lock().expect("slot lock").retired.is_empty());
+        assert!(w_done.load(Ordering::Acquire) && r_done.load(Ordering::Acquire) && backend.conn_slot().lock().expect("slot lock").retired.is_empty());
     }
 }
