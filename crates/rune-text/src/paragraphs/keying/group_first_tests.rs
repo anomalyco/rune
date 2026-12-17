@@ -99,8 +99,9 @@ fn assert_line_offsets(pl: &ParagraphLayout, label: &str) {
     let mut off = 0u32;
     for (i, p) in pl.resolved_paragraphs().enumerate() {
         assert_eq!(p.line_offset, off, "{label}: para {i} line_offset");
-        assert!(p.lines >= 1, "{label}: para {i} lines");
-        off = off.checked_add(p.lines).expect("line_offset overflow");
+        let vlines = u32::try_from(p.visual_lines()).expect("visual_lines overflow");
+        assert!(vlines >= 1, "{label}: para {i} visual_lines");
+        off = off.checked_add(vlines).expect("line_offset overflow");
     }
     assert_eq!(off as usize, pl.total_visual_lines(), "{label}: total_visual_lines");
 }
