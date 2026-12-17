@@ -153,6 +153,74 @@ use super::*;
     #[doc(hidden)] pub quiet_loop_patches: u64,
 }
 
+impl crate::runtime::paint::state::PaintEngineSlot for PaintFastState {
+    #[inline(always)]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    #[inline(always)]
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl std::ops::Deref for crate::runtime::paint::state::PaintFastSlot {
+    type Target = PaintFastState;
+
+    #[inline]
+    fn deref(&self) -> &PaintFastState {
+        self.get_or_init_slot(|| {
+            Box::<PaintFastState>::default()
+                as Box<dyn crate::runtime::paint::state::PaintEngineSlot>
+        })
+        .as_any()
+        .downcast_ref::<PaintFastState>()
+        .expect("PaintState::fast slot must hold PaintFastState")
+    }
+}
+
+impl std::ops::DerefMut for crate::runtime::paint::state::PaintFastSlot {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut PaintFastState {
+        self.get_or_init_slot_mut(|| {
+            Box::<PaintFastState>::default()
+                as Box<dyn crate::runtime::paint::state::PaintEngineSlot>
+        })
+        .as_any_mut()
+        .downcast_mut::<PaintFastState>()
+        .expect("PaintState::fast slot must hold PaintFastState")
+    }
+}
+
+impl crate::runtime::paint::state::PaintState {
+    #[inline]
+    #[doc(hidden)]
+    pub fn fast(&self) -> Option<&PaintFastState> {
+        self.fast_slot()
+            .and_then(|slot| slot.as_any().downcast_ref::<PaintFastState>())
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn fast_mut(&mut self) -> Option<&mut PaintFastState> {
+        self.fast_slot_mut()
+            .and_then(|slot| slot.as_any_mut().downcast_mut::<PaintFastState>())
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn fast_or_insert(&mut self) -> &mut PaintFastState {
+        self.fast_slot_or_insert_with(|| {
+            Box::<PaintFastState>::default()
+                as Box<dyn crate::runtime::paint::state::PaintEngineSlot>
+        })
+        .as_any_mut()
+        .downcast_mut::<PaintFastState>()
+        .expect("PaintState::fast slot must hold PaintFastState")
+    }
+}
+
 impl PaintFastState {
     #[inline]
     #[doc(hidden)] pub fn begin_build(&mut self, tree_order: bool) {

@@ -514,3 +514,46 @@ pub fn caret_radius_px(
     }
     (radius_pt * s * scale).clamp(0.0, rect[2].min(rect[3]).max(0.0) * 0.5)
 }
+
+/// Expands horizontal bounds `r_px` (`[x0, y0, x1, y1]`, device px) for a text leaf whose
+/// per-line [`LineLayout`](crate::LineLayout) overflows horizontally (`nowrap: true`) or outdents
+/// past its content origin (negative `first_line_x` / `wrap_x`). Returns `r_px` unchanged for all
+/// other nodes.
+#[inline]
+#[doc(hidden)]
+pub fn expand_text_line_layout_x(
+    n: &crate::runtime::Node,
+    inset: [f32; 4],
+    r_px: [f32; 4],
+    sc: f32,
+    s: f32,
+) -> [f32; 4] {
+    let Some(spec) = n.text_spec() else {
+        return r_px;
+    };
+    if spec.cold.line_layouts.is_empty() {
+        return r_px;
+    }
+    let has_nowrap = spec.cold.has_nowrap_line_layout();
+    let has_neg = spec.cold.has_negative_line_layout();
+    if !has_nowrap && !has_neg {
+        return r_px;
+    }
+    let Some(laid) = n.text_layout() else {
+        return r_px;
+    };
+    let flow = laid.view();
+    let ins_l = inset[0] * sc * s;
+    let ins_r = inset[2] * sc * s;
+    let x0_base = r_px[0] + ins_l;
+    let mut out = r_px;
+    if has_nowrap {
+        let caret_pad = if n.input.is_some() { 2.0 * sc * s } else { 0.0 };
+        out[2] = out[2].max(x0_base + flow.full_width() * sc + ins_r.max(caret_pad));
+    }
+    if let Some((lo, hi)) = flow.extent() {
+        out[0] = out[0].min(x0_base + lo * sc);
+        out[2] = out[2].max(x0_base + hi * sc);
+    }
+    out
+}

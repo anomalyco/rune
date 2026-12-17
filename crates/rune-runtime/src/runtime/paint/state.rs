@@ -5,12 +5,15 @@ use super::*;
 #[doc(hidden)] pub mod bitvec;
 #[doc(hidden)] pub mod layer_order;
 #[doc(hidden)] pub mod scratch;
+#[doc(hidden)] pub mod slot;
 
 #[doc(hidden)] pub use bitvec::BitVec;
 #[doc(hidden)] pub use scratch::{
     PooledRanges, caret_center_offset_px, caret_pixel_rect, caret_radius_px, caret_vertical_span,
-    caret_width_px, current_epoch, highlight_caret_style, next_epoch, shrink_live_vec,
+    caret_width_px, current_epoch, expand_text_line_layout_x, highlight_caret_style, next_epoch,
+    shrink_live_vec,
 };
+#[doc(hidden)] pub use slot::{PaintEngineSlot, PaintFastSlot};
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use scratch::clear_range_pool_for_test;
 
@@ -245,9 +248,9 @@ use super::*;
     /// While `paint_rank` is kept: per-node unsnapped exact rect, snapped box rect, and emitted
     /// glyph bounds in device pixels, for `motion_gate`'s `pixel-jitter` check.
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-    #[doc(hidden)] pub pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,
+    #[doc(hidden)] pub pixel_probes: Option<Box<dyn PaintEngineSlot>>,
     /// Retained state for in-place `El::shape_with_rev` splicing and quiet idle-paint skipping.
-    #[doc(hidden)] pub fast: super::content::shape_patch::PaintFastState,
+    #[doc(hidden)] pub fast: PaintFastSlot,
     #[doc(hidden)] pub paint_gauge: procwatch::Lease,
     #[doc(hidden)] pub interaction_gauge: procwatch::Lease,
     /// Strictly lazy per-window independent presentation bridge (`None` when unused: 0 allocs/threads).
@@ -381,8 +384,8 @@ impl PaintState {
             paint_rank: None,
             icon_aprons: Vec::new(),
             #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-            pixel_probes: Vec::new(),
-            fast: super::content::shape_patch::PaintFastState::default(),
+            pixel_probes: None,
+            fast: PaintFastSlot::new(),
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
             interaction_gauge: procwatch::Lease::empty(&INTERACTION_GAUGE),
             present: None,

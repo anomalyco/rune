@@ -38,7 +38,9 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
             self.marks.clear();
             self.paint.icon_aprons.clear();
             #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-            if !self.paint.pixel_probes.is_empty() { self.paint.pixel_probes.clear(); }
+            if let Some(probes) = self.paint.pixel_probes_mut() && !probes.is_empty() {
+                probes.clear();
+            }
             self.surfaces.clear();
             self.paint.clear_materials();
             self.paint.clear_web_images();

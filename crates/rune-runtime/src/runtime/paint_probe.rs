@@ -13,6 +13,53 @@ use rune_el::runtime_pods::motion_gate::{C_BORDER, C_FILL, C_GRADIENT, C_OUTLINE
     #[doc(hidden)] pub glyph_px: Option<GlyphProbe>,
 }
 
+#[derive(Default)]
+struct PixelProbesSlot(Vec<Option<PixelProbe>>);
+
+impl crate::runtime::paint::state::PaintEngineSlot for PixelProbesSlot {
+    #[inline(always)]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    #[inline(always)]
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl crate::runtime::paint::state::PaintState {
+    #[inline]
+    #[doc(hidden)]
+    pub fn pixel_probes(&self) -> Option<&Vec<Option<PixelProbe>>> {
+        self.pixel_probes_slot()
+            .and_then(|slot| slot.as_any().downcast_ref::<PixelProbesSlot>())
+            .map(|slot| &slot.0)
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn pixel_probes_mut(&mut self) -> Option<&mut Vec<Option<PixelProbe>>> {
+        self.pixel_probes_slot_mut()
+            .and_then(|slot| slot.as_any_mut().downcast_mut::<PixelProbesSlot>())
+            .map(|slot| &mut slot.0)
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn pixel_probes_or_insert(&mut self) -> &mut Vec<Option<PixelProbe>> {
+        &mut self
+            .pixel_probes_slot_or_insert_with(|| {
+                Box::<PixelProbesSlot>::default()
+                    as Box<dyn crate::runtime::paint::state::PaintEngineSlot>
+            })
+            .as_any_mut()
+            .downcast_mut::<PixelProbesSlot>()
+            .expect("PaintState::pixel_probes slot must hold PixelProbesSlot")
+            .0
+    }
+}
+
 impl PaintProbeCoreExt for RuntimeCore {
     /// Captures node `i`'s unsnapped exact rect, snapped box rect, and emitted `KIND_GLYPH`
     /// device-pixel bounds + per-glyph origins when `motion_gate` recording (`paint_rank`) is
@@ -52,10 +99,11 @@ impl PaintProbeCoreExt for RuntimeCore {
             origins: std::sync::Arc::from(g_origins),
         });
         let n_nodes = self.tree.nodes.len();
-        if self.paint.pixel_probes.len() < n_nodes {
-            self.paint.pixel_probes.resize(n_nodes, None);
+        let probes = self.paint.pixel_probes_or_insert();
+        if probes.len() < n_nodes {
+            probes.resize(n_nodes, None);
         }
-        self.paint.pixel_probes[i] = Some(PixelProbe { exact_px, box_px, glyph_px });
+        probes[i] = Some(PixelProbe { exact_px, box_px, glyph_px });
     }
 
     /// Every presented node's paint, keyed by its path and whether it's leaving. Paint ranks come
@@ -161,7 +209,11 @@ impl PaintProbeCoreExt for RuntimeCore {
                 gradient_end = gradient_end.brightness(eff_b);
             }
             let intent = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent()).fold(0u16, |bits, j| bits | self.tree.nodes[j].vis.motion_intent.bits());
-            let probe = self.paint.pixel_probes.get(i).and_then(Option::as_ref);
+            let probe = self
+                .paint
+                .pixel_probes()
+                .and_then(|probes| probes.get(i))
+                .and_then(Option::as_ref);
             let paint = Paint {
                 colors,
                 sizes,

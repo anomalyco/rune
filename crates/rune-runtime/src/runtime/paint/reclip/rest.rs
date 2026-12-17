@@ -344,14 +344,15 @@ impl PaintState {
             + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks)
             + vb(&self.icon_aprons) + {
                 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-                { vb(&self.pixel_probes) }
+                { self.pixel_probes().map_or(0, vb) }
                 #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))))]
                 { 0 }
             }
             + win_mat + self.paint_rank.as_ref().map_or(0, vb)
             + mb(&self.icon_anim_clocks) + mb(&self.edge_top) + mb(&self.static_scales)
             + mb(&self.last_anchor_targets) + mb(&self.node_caches) + mb(&self.text_rows)
-            + self.fast.retained_bytes() + self.gradient_glyphs.retained_bytes()
+            + self.fast().map_or(0, |fast| fast.retained_bytes())
+            + self.gradient_glyphs.retained_bytes()
             + unresolved_tbl + unresolved_str
     }
 
@@ -364,7 +365,9 @@ impl PaintState {
         self.text_quads.clear();
         self.clear_isolated_caches();
         self.gradient_glyphs.clear();
-        self.fast.release_hidden();
+        if let Some(fast) = self.fast_mut() {
+            fast.release_hidden();
+        }
         self.inh_scratch = Vec::new();
         self.inh_clips = Vec::new();
         self.inh_cold = Vec::new();
@@ -442,7 +445,7 @@ impl PaintState {
         self.paint_rank = None;
         self.icon_aprons = Vec::new();
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-        { self.pixel_probes = Vec::new(); }
+        { self.pixel_probes = None; }
         self.sync_paint_gauge(0, 0);
     }
 }
@@ -528,7 +531,9 @@ impl PaintState {
     shrink_live_vec(&mut ps.material_fallbacks, 16, idle_rest);
     shrink_live_vec(&mut ps.icon_aprons, 16, idle_rest);
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-    shrink_live_vec(&mut ps.pixel_probes, 16, idle_rest);
+    if let Some(probes) = ps.pixel_probes_mut() {
+        shrink_live_vec(probes, 16, idle_rest);
+    }
     #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
     shrink_live_vec(&mut ps.windows_material_draws, 16, idle_rest);
     if let Some(rank) = ps.paint_rank.as_mut() {
@@ -561,7 +566,9 @@ impl PaintState {
         );
     }
     ps.gradient_glyphs.rest();
-    ps.fast.rest(idle_rest, tree);
+    if let Some(fast) = ps.fast_mut() {
+        fast.rest(idle_rest, tree);
+    }
     let live_side = (ps.inh_clips.len(), ps.inh_cold.len(), live_sticky_frames, ps.inh_mods.len());
     ps.keep.rest_with_side_tables(live_nodes, live_inst, live_hits, live_marks, live_side, idle_rest);
 }
