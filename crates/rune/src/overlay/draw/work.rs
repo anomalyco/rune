@@ -38,7 +38,7 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
         overlay.materials_checked = true;
         if let Some(live) = overlay.core.surface.live_mut() {
             let Backing::Window(window) = &live.backing;
-            let (nv_draws, nv_scale) = crate::native_view::present_draws(overlay.app.rt());
+            let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(overlay.app.rt());
             let mat_re = live.materials.update(overlay.app.rt().transparent, !overlay.app.rt().system_materials().is_empty(), window, &live.surface);
             let nv_re = live.native_views.update_draws(nv_draws, nv_scale, window, &live.surface);
             if mat_re | nv_re {
@@ -57,10 +57,8 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
         if let Some(live) = overlay.core.surface.live_mut()
             && (found || live.materials.native())
         {
-            let mut effects = crate::system_material::windows::current_policy();
-            effects.high_contrast |= high_contrast;
             let hwnd = live.backing.window().and_then(|w| crate::platform::win32::hwnd(w)).map(|h| h as isize);
-            let inputs = crate::system_material::windows::MaterialInputs {
+            let frame = crate::window::shell_hooks::WindowsMaterialFrame {
                 transparent: true,
                 build: crate::platform::win32::dark_mode::windows_build(),
                 swapchain: crate::render::Gpu::dx12_swapchain_kind(),
@@ -69,13 +67,18 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
                 renderer_kind: overlay.app.rt().renderer_kind(),
                 device_type,
                 window_backdrop,
-                mode: live.materials.mode(),
                 has_handover: live.handover.is_some(),
                 composition_topmost: false,
                 has_native_views,
-                effects,
+                high_contrast,
             };
-            if live.materials.update(hwnd, inputs, found, live.handover.as_mut()) {
+            if crate::window::shell_hooks::system_material_windows_update(
+                &mut live.materials,
+                hwnd,
+                frame,
+                found,
+                live.handover.as_mut(),
+            ) {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
             }
         }

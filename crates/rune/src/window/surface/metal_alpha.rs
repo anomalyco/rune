@@ -14,6 +14,8 @@
 //! the last under-host unmounts before restoring `CompositeAlphaMode::Opaque` ahead of the next
 //! drawable acquisition.
 
+use rune_runtime::native_view::{NativeViewDraw, NativeViewPlacement};
+
 use crate::machine::Effects;
 
 /// Consecutive presented frames without an under-hosted native view before an opaque macOS window
@@ -22,10 +24,10 @@ pub(crate) const ALPHA_IDLE_FRAMES: u32 = super::usage::COPY_SRC_IDLE_FRAMES;
 
 /// Whether any recorded draw in `draws` is hosted beneath Rune's canvas.
 #[inline]
-pub(crate) fn draws_need_under_alpha(draws: &[crate::NativeViewDraw]) -> bool {
+pub(crate) fn draws_need_under_alpha(draws: &[NativeViewDraw]) -> bool {
     draws
         .iter()
-        .any(|d| d.placement == crate::NativeViewPlacement::Under)
+        .any(|d| d.placement == NativeViewPlacement::Under)
 }
 
 /// Whether an opaque macOS window needs dynamic `CompositeAlphaMode::PostMultiplied` for `draws`.
@@ -34,7 +36,7 @@ pub(crate) fn draws_need_under_alpha(draws: &[crate::NativeViewDraw]) -> bool {
 #[inline]
 pub(crate) fn frame_needs_under_alpha(
     window_transparent: bool,
-    draws: &[crate::NativeViewDraw],
+    draws: &[NativeViewDraw],
 ) -> bool {
     !window_transparent && draws_need_under_alpha(draws)
 }

@@ -413,9 +413,9 @@ impl OverlayCore {
             crate::window::damage::vulkan_present::presents_rects(&surface),
         );
         #[cfg(target_os = "macos")]
-        let materials = crate::system_material::macos::Materials::new();
+        let materials = crate::window::shell_hooks::MacosMaterials::new();
         #[cfg(target_os = "macos")]
-        let native_views = crate::native_view::macos::NativeViews::new(materials.present_flag());
+        let native_views = crate::window::shell_hooks::MacosNativeViews::new(materials.present_flag());
         Some(Live {
             #[cfg(target_os = "macos")]
             pacing,
@@ -432,9 +432,9 @@ impl OverlayCore {
             #[cfg(target_os = "macos")]
             hidden_drawable: crate::window::HiddenDrawable::Full,
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-            materials: crate::system_material::windows::Materials::new(),
+            materials: crate::window::shell_hooks::WindowsMaterials::new(),
             #[cfg(target_os = "windows")]
-            native_views: crate::native_view::windows::NativeViews::default(),
+            native_views: crate::window::shell_hooks::WindowsNativeViews::default(),
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             handover,
             #[cfg(target_os = "windows")]

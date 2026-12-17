@@ -223,11 +223,11 @@ pub(super) fn try_submit_on_macos_worker(
     frame: rune_gpu::SurfaceTexture,
     prewarm: bool,
     terminal: bool,
-    on_materials: &mut Option<crate::system_material::OnMaterials>,
+    on_materials: &mut Option<crate::window::shell_hooks::OnMaterials>,
 ) -> Result<(), (rune_gpu::CommandEncoder, rune_gpu::SurfaceTexture)> {
     #[cfg(target_os = "macos")]
     if !terminal && !prewarm && live.materials.presents_plainly() && live.native_views.presents_plainly() && renderer.submits_plainly() && !crate::gpu::native(&gpu.queue) {
-        crate::system_material::announce(on_materials, rt);
+        crate::window::shell_hooks::system_material_announce(on_materials, rt);
         #[allow(irrefutable_let_patterns)]
         if let Backing::Window(w) = &live.backing {
             w.pre_present_notify();
@@ -273,9 +273,9 @@ pub(super) fn present_submitted(
     want_present_feedback: bool,
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     present_input: Option<crate::window::damage::PresentInput>,
-    on_materials: &mut Option<crate::system_material::OnMaterials>,
+    on_materials: &mut Option<crate::window::shell_hooks::OnMaterials>,
 ) -> PresentSubmitted {
-    crate::system_material::announce(on_materials, rt);
+    crate::window::shell_hooks::system_material_announce(on_materials, rt);
     #[allow(irrefutable_let_patterns)]
     if let Backing::Window(w) = &live.backing {
         w.pre_present_notify();
@@ -283,8 +283,8 @@ pub(super) fn present_submitted(
     #[cfg(target_os = "macos")]
     {
         let _ = (prewarm, window_backdrop);
-        let (draws, scale) = crate::system_material::present_draws(rt);
-        let (nv_draws, _) = crate::native_view::present_draws(rt);
+        let (draws, scale) = crate::window::shell_hooks::system_material_present_draws(rt);
+        let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
         live.native_views.present(nv_draws, scale, || live.materials.present(draws, scale, || gpu.queue.present(frame)));
         let after_presented_wait = (want_present_feedback && !gpu.is_lost())
             .then_some(crate::frame::after_presented::WaitKind::NextTurn { ready: false });
@@ -367,12 +367,12 @@ pub(super) fn present_submitted(
         }
         #[cfg(target_os = "windows")]
         if let Some(hwnd) = live.backing.window().and_then(|w| crate::platform::win32::hwnd(w)) {
-            let (nv_draws, _) = crate::native_view::present_draws(rt);
+            let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
             live.native_views.sync(hwnd, nv_draws);
         }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let materials_ok = {
-            let draws = crate::system_material::windows_present_draws(rt);
+            let draws = crate::window::shell_hooks::system_material_windows_present_draws(rt);
             live.materials.present(draws, rt.env.system_dark, live.handover.as_mut(), || {
                 gpu.queue.present(frame);
             })
