@@ -301,6 +301,7 @@ fn non_sole_virtual_list_collapse_stays_mounted_with_taller_thumb_on_frame_zero(
         let list = col()
             .key("rows")
             .w_full()
+            .growth(crate::GrowthSpec::default())
             .virtual_overscan(0.0, 0.0)
             .virtual_rows_version(s.version)
             .virtual_rows(
@@ -441,7 +442,10 @@ fn on_scroll_offset_view_reads_shrink_recommits_same_frame_without_looping() {
     rt.frame(0.0);
 
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 3300.0));
-    rt.frame(1.0 / 60.0);
+    // Step past `NUDGE_HOLD` (`2.0 / 60.0`) so the shrink frame isolates shrink wakes.
+    for _ in 0..4 {
+        let _ = rt.frame(1.0 / 60.0);
+    }
     assert!((rt.scroll_offset_f64("scroll").expect("offset").1 - 3300.0).abs() < 0.5);
     assert!(rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-99")));
     let thumb_before = rt.state.thumb.get()[3];
@@ -624,10 +628,13 @@ fn on_scroll_offset_cascading_shrink_and_exhausted_feedback_recover_without_loop
 
         let anim2 = rt.frame(1.0 / 60.0);
         assert!(!anim2 && !rt.core().needs_commit(), "follow-up frame must settle cleanly");
+        assert_eq!(rt.core().scroll.tell_followups, 0, "settled follow-up must reset tell_followups");
         assert!(rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-29")));
         assert!(!rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-30")));
         let views_settled = rt.state.views.get();
+        rt.core_mut().scroll.tell_followups = 2;
         assert!(!rt.frame(1.0 / 60.0));
+        assert_eq!(rt.core().scroll.tell_followups, 0, "quiet frame without told_scroll must reset tell_followups");
         assert_eq!(rt.state.views.get(), views_settled);
 
         // Runaway observer unconditionally bumping `Tracked` stops in finite frames and stays quiet.
@@ -648,4 +655,75 @@ fn on_scroll_offset_cascading_shrink_and_exhausted_feedback_recover_without_loop
         assert!(!rt.frame(1.0 / 60.0));
         assert_eq!(rt.state.views.get(), views_stopped);
     }
+}
+
+#[test]
+fn negative_top_overscroll_clamp_skips_clamp_pending_and_early_observer_report() {
+    use std::ops::Range;
+    use crate::{Cx, El, Env, GrowthSpec, Runtime, el};
+
+    struct S {
+        fully: Range<usize>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col()
+            .key("scroll")
+            .size(300.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        2,
+                        50.0,
+                        |_: &S, i| format!("r{i}").into(),
+                        |_: &S, _| el().w_full().h(50.0),
+                    )
+                    .virtual_rows_version(0u32)
+                    .on_fully_visible_rows(|s: &mut S, r| {
+                        s.fully = r;
+                        false
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new(S { fully: 0..0 }, view, (300.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(
+        (0..240).any(|_| !rt.frame(1.0 / 60.0)),
+        "virtual list runtime must settle"
+    );
+    assert_eq!(rt.state.fully, 0..2);
+
+    let scroll_id = rt.node("scroll").expect("scroll node").id;
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).expect("scroll state").offset = -20.0;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scroll.scrolls[&scroll_id].offset, 0.0);
+    assert_eq!(
+        rt.state.fully,
+        0..1,
+        "negative top overscroll clamp must keep observer updates on the next-frame cadence"
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.fully, 0..2);
+
+    rt.core_mut().scroll.clamp_pending = false;
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).expect("scroll state").offset = -20.0;
+    let _ = rt.core_mut().step_scroll(0.0);
+    assert_eq!(rt.core().scroll.scrolls[&scroll_id].offset, 0.0);
+    assert!(
+        !rt.core().scroll.clamp_pending,
+        "negative top overscroll returning to 0.0 must not set clamp_pending"
+    );
+
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).expect("scroll state").offset = 50.0;
+    let _ = rt.core_mut().step_scroll(0.0);
+    assert_eq!(rt.core().scroll.scrolls[&scroll_id].offset, 0.0);
+    assert!(
+        rt.core().scroll.clamp_pending,
+        "trailing max-shrink clamp must set clamp_pending"
+    );
 }

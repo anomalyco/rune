@@ -420,9 +420,10 @@ impl RuntimeCore {
                     self.commit.dirty = true;
                     scroll_tell_followup = true;
                 }
-            } else {
-                self.scroll.tell_followups = 0;
             }
+        }
+        if !scroll_tell_followup && self.scroll.tell_followups & SCROLL_TELL_PENDING == 0 {
+            self.scroll.tell_followups = 0;
         }
         let materialized_scroll = self.materialize_eager_scroll_culls();
         let wrapped_text = self.wrap_presented_text();

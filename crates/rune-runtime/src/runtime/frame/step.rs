@@ -342,6 +342,10 @@ impl RuntimeCore {
                 }
                 commit::PendingSettle::None => {}
             }
+            if scroll_tell_deferred && !non_scroll_tell_other {
+                tx.commit = tx.commit.instant();
+                tx.preserve_scroll_slack = true;
+            }
             self.settled = tx.commit.lands();
             self.commit.set_state_unchanged(
                 !ran && !self.commit.dirty && !ran_layout && !settling && self.commit.commits > 0,
