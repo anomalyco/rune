@@ -2,10 +2,7 @@ use std::sync::Arc;
 
 use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
-use skrifa::instance::{LocationRef, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::string::StringId;
-use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
+use rune_font::{FontRef, GlyphId, GlyphScratch, OutlineSink, name_id, tags};
 
 use super::{
     HEAD_CHECKSUM_MAGIC, MAX_WOFF2_DECOMPRESSED_BYTES, Woff2Error, decode_if_woff2, decode_woff2,
@@ -23,7 +20,7 @@ const BROTLI_2MIB_BOMB: &[u8] = &[155, 255, 255, 31, 248, 39, 0, 226, 177, 64, 3
 #[derive(Debug, Default, PartialEq)]
 struct RecordPen(Vec<(u8, Vec<u32>)>);
 
-impl OutlinePen for RecordPen {
+impl OutlineSink for RecordPen {
     fn move_to(&mut self, x: f32, y: f32) {
         self.0.push((0, vec![x.to_bits(), y.to_bits()]));
     }
@@ -236,25 +233,22 @@ fn decodes_real_woff2_fonts_to_valid_sfnt_matching_ttf_outlines() {
             "decoded SFNT head.checkSumAdjustment must make whole-font checksum 0xB1B0AFBA",
         );
 
-        let face = FontRef::from_index(&sfnt, 0).expect("decoded SFNT must parse with skrifa");
+        let face = FontRef::from_index(&sfnt, 0).expect("decoded SFNT must parse with rune-font");
         let family = face
-            .localized_strings(StringId::FAMILY_NAME)
-            .english_or_first()
+            .name()
+            .ok()
+            .and_then(|n| n.localized_strings(name_id::FAMILY).english_or_first())
             .map(|s| s.to_string());
         assert_eq!(family.as_deref(), Some(expected_family));
 
-        let unscaled = Size::unscaled();
-        let loc = LocationRef::default();
-        let metrics = face.metrics(unscaled, loc);
+        let metrics = face.scaled_metrics(None, &[]);
         assert!(metrics.glyph_count > 500);
 
-        let outlines = face.outline_glyphs();
+        let mut scratch = GlyphScratch::default();
         for gid in 0..metrics.glyph_count {
-            if let Some(og) = outlines.get(GlyphId::new(u32::from(gid))) {
-                let mut pen = RecordPen::default();
-                og.draw(DrawSettings::unhinted(unscaled, loc), &mut pen)
-                    .expect("every decoded glyph outline must draw");
-            }
+            let mut pen = RecordPen::default();
+            face.outline_glyph(GlyphId::new(gid), &[], &mut scratch, &mut pen)
+                .expect("every decoded glyph outline must draw");
         }
     }
 
@@ -262,24 +256,18 @@ fn decodes_real_woff2_fonts_to_valid_sfnt_matching_ttf_outlines() {
     let decoded_geist = decode_woff2(GEIST_WOFF2).expect("geist.woff2 decode");
     let a = FontRef::from_index(&decoded_geist, 0).unwrap();
     let b = FontRef::from_index(GEIST_TTF, 0).unwrap();
-    let unscaled = Size::unscaled();
-    let loc = LocationRef::default();
-    let (ma, mb) = (a.glyph_metrics(unscaled, loc), b.glyph_metrics(unscaled, loc));
-    let (oa, ob) = (a.outline_glyphs(), b.outline_glyphs());
+    let (ca, cb) = (a.cmap().unwrap(), b.cmap().unwrap());
+    let mut scratch = GlyphScratch::default();
     let mut compared = 0usize;
     for ch in '!'..='~' {
-        let (Some(ga), Some(gb)) = (a.charmap().map(ch), b.charmap().map(ch)) else {
+        let (Some(ga), Some(gb)) = (ca.map(ch), cb.map(ch)) else {
             continue;
         };
-        assert_eq!(ma.advance_width(ga), mb.advance_width(gb), "advance mismatch for {ch:?}");
+        assert_eq!(a.advance_width(ga, None, &[]), b.advance_width(gb, None, &[]), "advance mismatch for {ch:?}");
         let mut pa = RecordPen::default();
         let mut pb = RecordPen::default();
-        if let Some(og) = oa.get(ga) {
-            og.draw(DrawSettings::unhinted(unscaled, loc), &mut pa).unwrap();
-        }
-        if let Some(og) = ob.get(gb) {
-            og.draw(DrawSettings::unhinted(unscaled, loc), &mut pb).unwrap();
-        }
+        a.outline_glyph(ga, &[], &mut scratch, &mut pa).unwrap();
+        b.outline_glyph(gb, &[], &mut scratch, &mut pb).unwrap();
         assert_eq!(pa, pb, "outline mismatch for {ch:?}");
         compared += 1;
     }
@@ -341,13 +329,13 @@ fn decodes_transformed_hmtx_from_glyf_xmins() {
 
     let sfnt = decode_woff2(&woff2).expect("transformed hmtx WOFF2 must decode");
     let face = FontRef::from_index(&sfnt, 0).expect("decoded SFNT must parse");
-    let hmtx_bytes = face.table_data(Tag::new(b"hmtx")).expect("hmtx table present");
-    assert_eq!(hmtx_bytes.as_bytes().len(), 6);
+    let hmtx_bytes = face.table_data(tags::HMTX).expect("hmtx table present");
+    assert_eq!(hmtx_bytes.len(), 6);
     // Glyph 0: advance 600, lsb 0 (empty glyph xMin = 0).
-    assert_eq!(u16::from_be_bytes([hmtx_bytes.as_bytes()[0], hmtx_bytes.as_bytes()[1]]), 600);
-    assert_eq!(i16::from_be_bytes([hmtx_bytes.as_bytes()[2], hmtx_bytes.as_bytes()[3]]), 0);
+    assert_eq!(u16::from_be_bytes([hmtx_bytes[0], hmtx_bytes[1]]), 600);
+    assert_eq!(i16::from_be_bytes([hmtx_bytes[2], hmtx_bytes[3]]), 0);
     // Glyph 1: monospaced lsb = 100 (triangle xMin = 100).
-    assert_eq!(i16::from_be_bytes([hmtx_bytes.as_bytes()[4], hmtx_bytes.as_bytes()[5]]), 100);
+    assert_eq!(i16::from_be_bytes([hmtx_bytes[4], hmtx_bytes[5]]), 100);
 }
 
 #[test]
@@ -570,17 +558,15 @@ fn collection_shares_transformed_tables_and_enforces_cumulative_budget() {
     assert_eq!(&ttc[0..4], b"ttcf");
     assert!(ttc.len() <= tight_limit);
 
+    let mut scratch = GlyphScratch::default();
     for face_idx in [0u32, u32::from(num_fonts - 1)] {
         let face = FontRef::from_index(&ttc, face_idx).expect("shared TTC face must parse");
-        let hmtx_bytes = face.table_data(Tag::new(b"hmtx")).expect("hmtx present");
-        assert_eq!(hmtx_bytes.as_bytes().len(), hmtx_orig_len as usize);
-        assert_eq!(u16::from_be_bytes([hmtx_bytes.as_bytes()[0], hmtx_bytes.as_bytes()[1]]), 600);
-        assert_eq!(i16::from_be_bytes([hmtx_bytes.as_bytes()[4], hmtx_bytes.as_bytes()[5]]), 100);
+        let hmtx_bytes = face.table_data(tags::HMTX).expect("hmtx present");
+        assert_eq!(hmtx_bytes.len(), hmtx_orig_len as usize);
+        assert_eq!(u16::from_be_bytes([hmtx_bytes[0], hmtx_bytes[1]]), 600);
+        assert_eq!(i16::from_be_bytes([hmtx_bytes[4], hmtx_bytes[5]]), 100);
         let mut pen = RecordPen::default();
-        face.outline_glyphs()
-            .get(GlyphId::new(1))
-            .expect("triangle glyph present")
-            .draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut pen)
+        face.outline_glyph(GlyphId::new(1), &[], &mut scratch, &mut pen)
             .expect("shared triangle glyph must draw");
         assert!(!pen.0.is_empty());
     }

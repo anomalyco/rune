@@ -217,16 +217,13 @@ impl FamilyFace {
 /// usable Unicode/symbol `cmap` subtable.
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(super) fn count_mapped_chars(data: &[u8], index: u32, chars: &[char]) -> Option<usize> {
-    use skrifa::MetadataProvider;
-    let face = skrifa::FontRef::from_index(data, index).ok()?;
-    let cmap = face.charmap();
-    if !cmap.has_map() {
-        return None;
-    }
+    let face = rune_font::FontRef::from_index(data, index).ok()?;
+    let cmap = face.cmap().ok()?;
+    cmap.primary_subtable_index(0)?;
     Some(
         chars
             .iter()
-            .filter(|&&ch| cmap.map(ch).is_some_and(|gid| gid.to_u32() != 0))
+            .filter(|&&ch| cmap.map(ch).is_some_and(|gid| gid != rune_font::GlyphId::NOTDEF))
             .count(),
     )
 }
@@ -257,9 +254,9 @@ pub(super) fn select_family_face_from_paths(
     name: &str,
     paths: Vec<std::path::PathBuf>,
 ) -> Option<FamilyFace> {
-    use skrifa::MetadataProvider;
-    use skrifa::attribute::Style;
-    use skrifa::string::StringId;
+    use crate::fonts::collection::scan::read_attributes;
+    use crate::fonts::locale::FontStyle;
+    use rune_font::{FontRef, face_count, name_id};
 
     let wanted = (!name.is_ascii()).then(|| name.to_lowercase());
     let mut scratch = String::new();
@@ -268,16 +265,15 @@ pub(super) fn select_family_face_from_paths(
         let Some(blob) = super::blobs::load_blob(&path) else {
             continue;
         };
-        let Ok(file) = skrifa::raw::FileRef::new(blob.as_ref()) else {
+        let data: &[u8] = blob.as_ref();
+        let Ok(count) = face_count(data) else {
             continue;
         };
-        for (idx, face) in file.fonts().enumerate() {
-            let Ok(face) = face else { continue };
-            let Ok(index) = u32::try_from(idx) else { break };
-            let name_matches = [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME]
-                .into_iter()
-                .any(|id| {
-                    face.localized_strings(id).any(|s| {
+        for index in 0..count {
+            let Ok(face) = FontRef::from_index(data, index) else { continue };
+            let name_matches = face.name().ok().is_some_and(|names| {
+                [name_id::TYPO_FAMILY, name_id::FAMILY].into_iter().any(|id| {
+                    names.localized_strings(id).any(|s| {
                         scratch.clear();
                         scratch.extend(s.chars());
                         crate::fonts::aliases::eq_ignore_case_with_lower(
@@ -286,16 +282,17 @@ pub(super) fn select_family_face_from_paths(
                             wanted.as_deref(),
                         )
                     })
-                });
+                })
+            });
             let name_rank = u8::from(!name_matches);
-            let attrs = face.attributes();
-            let style_rank = match attrs.style {
-                Style::Normal => 0u8,
-                Style::Oblique(_) => 1,
-                Style::Italic => 2,
+            let (width, style, weight) = read_attributes(&face);
+            let style_rank = match style {
+                FontStyle::Normal => 0u8,
+                FontStyle::Oblique(_) => 1,
+                FontStyle::Italic => 2,
             };
-            let stretch_dist = ((attrs.stretch.ratio() - 1.0).abs() * 1000.0).round() as u32;
-            let weight_dist = ((attrs.weight.value() - 400.0).abs() * 10.0).round() as u32;
+            let stretch_dist = ((width.ratio() - 1.0).abs() * 1000.0).round() as u32;
+            let weight_dist = ((weight.value() - 400.0).abs() * 10.0).round() as u32;
             let rank = (name_rank, style_rank, stretch_dist, weight_dist);
             if rank == (0, 0, 0, 0) {
                 return Some(FamilyFace::from_path(path, index));

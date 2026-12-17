@@ -40,11 +40,12 @@ fn shaped_run_families(ts: &mut TextSystem, text: &str, spans: &[Span], style: T
 }
 
 fn family_name_of_blob(bytes: &[u8], index: u32) -> String {
-    use skrifa::MetadataProvider;
-    use skrifa::string::StringId;
-    if let Ok(face) = skrifa::FontRef::from_index(bytes, index) {
-        for id in [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME] {
-            if let Some(s) = face.localized_strings(id).english_or_first() {
+    use rune_font::name_id;
+    if let Ok(face) = rune_font::FontRef::from_index(bytes, index)
+        && let Ok(names) = face.name()
+    {
+        for id in [name_id::TYPO_FAMILY, name_id::FAMILY] {
+            if let Some(s) = names.localized_strings(id).english_or_first() {
                 let name = s.to_string();
                 if !name.trim().is_empty() {
                     return name;

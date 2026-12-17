@@ -13,8 +13,6 @@
 //!   place (or poisons their keys on an edit+arrival frame so `lay_out_paragraphs` keeps clean
 //!   paragraphs while reshaping only edited and unclean ones).
 
-use skrifa::MetadataProvider;
-
 use super::*;
 
 /// Mask XOR'd into `!is_base_clean()` paragraph keys on an edit+arrival frame so
@@ -204,9 +202,9 @@ pub(super) fn is_paragraph_base_clean(layout: &BrokenParagraph, words: &str, pri
         return true;
     }
     let Some((blob, index)) = non_ascii_font else { return false };
-    let Ok(face) = skrifa::FontRef::from_index(blob.as_ref(), index) else { return false };
-    let charmap = face.charmap();
-    words.chars().all(|ch| charmap.map(ch).is_some_and(|gid| gid.to_u32() != 0))
+    let Ok(face) = rune_font::FontRef::from_index(blob.as_ref(), index) else { return false };
+    let Ok(charmap) = face.cmap() else { return false };
+    words.chars().all(|ch| charmap.map(ch).is_some_and(|gid| gid != rune_font::GlyphId::NOTDEF))
 }
 
 /// Compares a run's `Synthesis` (which may originate from `parley`/`fontique 0.12`, where `slnt`

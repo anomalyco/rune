@@ -1,8 +1,6 @@
 use crate::*;
 use crate::PositionedItem;
-use skrifa::instance::{LocationRef, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
+use rune_font::{FontRef, GlyphId, GlyphScratch, OutlineSink, Tag};
 
 const PLEX: &[u8] = include_bytes!("../../assets/IBMPlexMono-Regular.ttf");
 const NATIVE: [&[u8]; 3] = [
@@ -19,7 +17,7 @@ const WEB: [&[u8]; 3] = [
 #[derive(Debug, PartialEq)]
 struct RecordPen(Vec<(u8, Vec<u32>)>);
 
-impl OutlinePen for RecordPen {
+impl OutlineSink for RecordPen {
     fn move_to(&mut self, x: f32, y: f32) { self.0.push((0, vec![x.to_bits(), y.to_bits()])); }
     fn line_to(&mut self, x: f32, y: f32) { self.0.push((1, vec![x.to_bits(), y.to_bits()])); }
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
@@ -35,33 +33,32 @@ impl OutlinePen for RecordPen {
 /// names): every glyph's outline and advance, the character map and the metrics match.
 #[test]
 fn web_fonts_keep_every_outline_advance_and_mapping() {
-    let unscaled = Size::unscaled();
-    let loc = LocationRef::default();
     for (native, web) in NATIVE.iter().zip(WEB) {
         let (a, b) = (FontRef::from_index(native, 0).unwrap(), FontRef::from_index(web, 0).unwrap());
         assert!(web.len() < native.len() * 3 / 4, "web copy should be smaller: {} vs {}", web.len(), native.len());
         for t in [b"fpgm", b"prep", b"cvt "] {
-            assert!(b.table_data(Tag::new(t)).is_none(), "web copy still has hinting table {}", String::from_utf8_lossy(t));
+            assert!(b.table_data(Tag::new(*t)).is_none(), "web copy still has hinting table {}", String::from_utf8_lossy(t));
         }
-        assert_eq!(a.metrics(unscaled, loc), b.metrics(unscaled, loc));
-        let count = a.metrics(unscaled, loc).glyph_count;
-        assert_eq!(count, b.metrics(unscaled, loc).glyph_count);
+        let (ma, mb) = (a.scaled_metrics(None, &[]), b.scaled_metrics(None, &[]));
+        assert_eq!(ma, mb);
+        let count = ma.glyph_count;
+        assert_eq!(count, mb.glyph_count);
+        let (ca, cb) = (a.cmap().unwrap(), b.cmap().unwrap());
         for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
-            assert_eq!(a.charmap().map(c), b.charmap().map(c), "cmap differs at {c:?}");
+            assert_eq!(ca.map(c), cb.map(c), "cmap differs at {c:?}");
         }
-        let (ma, mb) = (a.glyph_metrics(unscaled, loc), b.glyph_metrics(unscaled, loc));
-        let (oa, ob) = (a.outline_glyphs(), b.outline_glyphs());
-        let draw = |coll: &skrifa::outline::OutlineGlyphCollection<'_>, g: GlyphId| {
-            coll.get(g).map(|og| {
-                let mut pen = RecordPen(Vec::new());
-                og.draw(DrawSettings::unhinted(unscaled, loc), &mut pen).unwrap();
-                pen
-            })
+        let mut scratch = GlyphScratch::default();
+        let mut draw = |font: &FontRef<'_>, g: GlyphId| {
+            let mut pen = RecordPen(Vec::new());
+            font.outline_glyph(g, &[], &mut scratch, &mut pen).unwrap();
+            pen
         };
         for g in 0..count {
-            let gid = GlyphId::new(g as u32);
-            assert_eq!(ma.advance_width(gid), mb.advance_width(gid), "advance differs for glyph {g}");
-            assert_eq!(draw(&oa, gid), draw(&ob, gid), "outline differs for glyph {g}");
+            let gid = GlyphId::new(g);
+            assert_eq!(a.advance_width(gid, None, &[]), b.advance_width(gid, None, &[]), "advance differs for glyph {g}");
+            let pa = draw(&a, gid);
+            let pb = draw(&b, gid);
+            assert_eq!(pa, pb, "outline differs for glyph {g}");
         }
     }
 }

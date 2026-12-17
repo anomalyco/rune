@@ -417,7 +417,7 @@ impl TextSystem {
         }
         let font = self.primary_font(family, weight, italic);
         let axes: Rc<[crate::engine::Variation]> = font
-            .and_then(|f| FontRef::from_index(f.face.blob().as_ref(), f.face.index()).ok().map(|r| hidden_axes(&r, weight)))
+            .and_then(|f| rune_font::FontRef::from_index(f.face.blob().as_ref(), f.face.index()).ok().map(|r| hidden_axes(&r, weight)))
             .unwrap_or_default()
             .into();
         let at_cap = self.primary_axes.len() >= 256;
@@ -439,10 +439,9 @@ impl TextSystem {
 
     /// The ascent and descent per em of the font text in `family` at `weight` shapes with first.
     pub(crate) fn primary_extents(&mut self, family: Family, weight: f32, italic: bool) -> Option<(f32, f32)> {
-        use skrifa::MetadataProvider;
         let font = self.primary_font(family, weight, italic)?;
-        let face = FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
-        let m = face.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+        let face = rune_font::FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
+        let m = face.scaled_metrics(None, &[]);
         let em = f32::from(m.units_per_em.max(1));
         Some((m.ascent / em, -m.descent / em))
     }

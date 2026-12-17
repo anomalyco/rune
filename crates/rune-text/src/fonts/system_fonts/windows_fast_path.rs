@@ -144,19 +144,20 @@ pub(super) fn uncovered_chars_in_blobs(
     face_index: u32,
     chars: &[char],
 ) -> Vec<char> {
-    use skrifa::MetadataProvider;
-    let faces: Vec<skrifa::FontRef<'_>> = entries
+    let cmaps: Vec<rune_font::Cmap<'_>> = entries
         .iter()
-        .filter_map(|(_, blob)| skrifa::FontRef::from_index(blob.as_ref(), face_index).ok())
+        .filter_map(|(_, blob)| {
+            rune_font::FontRef::from_index(blob.as_ref(), face_index).ok()?.cmap().ok()
+        })
         .collect();
-    if faces.is_empty() {
+    if cmaps.is_empty() {
         return chars.to_vec();
     }
     let mut uncovered = Vec::new();
     for &ch in chars {
-        let covered = faces
+        let covered = cmaps
             .iter()
-            .any(|face| face.charmap().map(ch).is_some_and(|gid| gid.to_u32() != 0));
+            .any(|cmap| cmap.map(ch).is_some_and(|gid| gid != rune_font::GlyphId::NOTDEF));
         if !covered {
             uncovered.push(ch);
         }

@@ -7,7 +7,7 @@ use crate::PositionedItem;
 use crate::fonts::locale::Language;
 use crate::fonts::locale::{FallbackKey, Script};
 use rune_core::tok::TextStyle;
-use skrifa::{FontRef, MetadataProvider, string::StringId};
+use rune_font::{FontRef, name_id};
 
 use super::*;
 use crate::{Span, TextSystem};
@@ -94,10 +94,11 @@ fn shaped_glyphs(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextSty
             let font = gr.run().font();
             let family = FontRef::from_index(font.blob.as_ref(), font.index)
                 .ok()
-                .and_then(|f| {
-                    f.localized_strings(StringId::FAMILY_NAME)
+                .and_then(|f| f.name().ok())
+                .and_then(|n| {
+                    n.localized_strings(name_id::FAMILY)
                         .english_or_first()
-                        .map(|n| n.to_string())
+                        .map(|s| s.to_string())
                 })
                 .unwrap_or_default();
             for g in gr.glyphs() {

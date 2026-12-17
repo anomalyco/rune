@@ -88,15 +88,13 @@ fn glyph_ids_for(
         for item in line.items() {
             if let PositionedItem::GlyphRun(gr) = item {
                 let font = gr.run().font();
-                let face = skrifa::FontRef::from_index(font.blob.as_ref(), font.index).ok();
+                let face = rune_font::FontRef::from_index(font.blob.as_ref(), font.index).ok();
                 let name = face
-                    .and_then(|f| {
-                        skrifa::MetadataProvider::localized_strings(
-                            &f,
-                            skrifa::string::StringId::FAMILY_NAME,
-                        )
-                        .english_or_first()
-                        .map(|s| s.to_string())
+                    .and_then(|f| f.name().ok())
+                    .and_then(|n| {
+                        n.localized_strings(rune_font::name_id::FAMILY)
+                            .english_or_first()
+                            .map(|s| s.to_string())
                     })
                     .unwrap_or_default();
                 for g in gr.glyphs() {

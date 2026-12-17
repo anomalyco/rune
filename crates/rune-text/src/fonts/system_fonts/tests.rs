@@ -369,13 +369,13 @@ pub(super) fn glyph_signature(ts: &mut TextSystem, text: &str, spans: &[Span], s
         for item in line.items() {
             let PositionedItem::GlyphRun(run) = item else { continue };
             let font = run.run().font();
-            let family = FontRef::from_index(font.blob.as_ref(), font.index)
+            let family = rune_font::FontRef::from_index(font.blob.as_ref(), font.index)
                 .ok()
-                .and_then(|f| {
-                    use skrifa::MetadataProvider;
-                    f.localized_strings(skrifa::string::StringId::FAMILY_NAME)
+                .and_then(|f| f.name().ok())
+                .and_then(|n| {
+                    n.localized_strings(rune_font::name_id::FAMILY)
                         .english_or_first()
-                        .map(|n| n.to_string())
+                        .map(|s| s.to_string())
                 })
                 .unwrap_or_default();
             for g in run.glyphs() {
@@ -545,9 +545,8 @@ fn lazy_fallback_matches_eager_fallback_glyphs_and_fonts() {
 fn mono_span_checks_mono_font_coverage_not_sans() {
     const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
     const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
-    use skrifa::MetadataProvider;
-    let inter = FontRef::from_index(INTER, 0).expect("Inter");
-    let plex = FontRef::from_index(PLEX, 0).expect("IBM Plex Mono");
+    let inter = rune_font::FontRef::from_index(INTER, 0).expect("Inter").cmap().expect("Inter cmap");
+    let plex = rune_font::FontRef::from_index(PLEX, 0).expect("IBM Plex Mono").cmap().expect("IBM Plex Mono cmap");
     // Find a non-ASCII, non-emoji, non-CJK char covered by Inter but missing in IBM Plex Mono.
     let ch = (0x00A1u32..=0x2BFF)
         .filter_map(char::from_u32)
@@ -557,8 +556,8 @@ fn mono_span_checks_mono_font_coverage_not_sans() {
                 && !fallback::SCRIPT_FONTS.iter().any(|s| s.covers(c))
                 && !fallback::is_emoji(c.encode_utf8(&mut [0; 4]))
                 && !fallback::is_math_symbol(c)
-                && inter.charmap().map(c).is_some_and(|g| g.to_u32() != 0)
-                && plex.charmap().map(c).is_none_or(|g| g.to_u32() == 0)
+                && inter.map(c).is_some_and(|g| g != rune_font::GlyphId::NOTDEF)
+                && plex.map(c).is_none_or(|g| g == rune_font::GlyphId::NOTDEF)
         })
         .expect("Inter should cover at least one symbol IBM Plex Mono lacks");
 

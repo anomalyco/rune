@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::fonts::css::FontFamilyName;
 use crate::BrokenParagraph;
 use rune_core::tok::Family;
-use skrifa::string::StringId;
-use skrifa::{FontRef, MetadataProvider};
+use rune_font::{FontRef, name_id};
 
 use crate::{TextLayout, TextSystem, family_list, is_hidden_size, measure, named_list, named_list_uses_system_mono, names_system_mono};
 
@@ -523,13 +522,15 @@ fn layout_resolved_family(layout: &BrokenParagraph) -> Option<String> {
 }
 
 fn font_family_name(font: &FontRef<'_>) -> Option<String> {
+    let names = font.name().ok()?;
     let pick = |id| {
-        font.localized_strings(id)
+        names
+            .localized_strings(id)
             .english_or_first()
             .map(|s| s.to_string())
             .filter(|s| !s.is_empty())
     };
-    pick(StringId::TYPOGRAPHIC_FAMILY_NAME).or_else(|| pick(StringId::FAMILY_NAME))
+    pick(name_id::TYPO_FAMILY).or_else(|| pick(name_id::FAMILY))
 }
 
 #[cfg(test)]
