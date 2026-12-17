@@ -182,7 +182,7 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     let image_jxl = feature_list(&image_manifest, "jxl").expect("rune-image manifest must declare a jxl feature");
     assert_eq!(image_jxl, vec!["runtime", "icc", "dep:jxl-oxide"]);
     let rune_jxl = feature_list(&rune_manifest, "jxl").expect("rune manifest must declare a jxl feature");
-    assert_eq!(rune_jxl, vec!["rune-image/jxl"]);
+    assert_eq!(rune_jxl, vec!["rune-image?/jxl"]);
 }
 
 fn feature_list<'a>(manifest: &'a str, feature: &str) -> Option<Vec<&'a str>> {

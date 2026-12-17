@@ -7,9 +7,7 @@ use rune_core::Color;
 #[cfg(any(feature = "text-system", feature = "text-system-core"))]
 use rune_core::tok::{Family, TextStyle};
 #[cfg(any(feature = "text-system", feature = "text-system-core"))]
-use rune_el::Align;
-#[cfg(any(feature = "text-system", feature = "text-system-core"))]
-use rune_el::el::TextSpec;
+use super::el::{Align, TextSpec};
 use rune_layout::{AvailableSpace, LayoutStore, Size, SlotId, compute_leaf_layout};
 use rune_paint::{Instance, KIND_RECT, NO_CLIP};
 #[cfg(any(feature = "text-system", feature = "text-system-core"))]

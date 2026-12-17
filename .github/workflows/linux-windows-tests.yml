@@ -266,7 +266,8 @@ jobs:
             cargo check -p rune-kit-core --no-default-features --features "$feat" --tests
           done
           cargo check -p rune-kit --no-default-features --tests
-          cargo check -p rune --no-default-features --lib --tests
+          cargo check -p rune --no-default-features --features full-runtime --lib --tests
+          cargo check -p rune --no-default-features --features flat-core --lib
           cargo check -p rune --no-default-features --features dbus,accessibility,embedded-fonts,hunspell,ogg-audio,png,svg,wayland-csd-title --lib
           cargo check --no-default-features --features desktop-shell -p rune-el -p rune --lib
           cargo check --locked -p rune-update --no-default-features --lib

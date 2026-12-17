@@ -5,6 +5,7 @@
 //! type-erased state, driving one desktop window through `FlatScene`, `SpringTable`,
 //! `FlatLayoutText`, and `FlatGpu`.
 
+mod el;
 mod gpu_pass;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod layout_text;
@@ -16,8 +17,8 @@ mod spring;
 use std::any::Any;
 
 use rune_core::Waker;
-use rune_el::runtime::CxCore;
-use rune_el::{Cx, El, KeyEvent, Tx};
+
+pub use el::{Cx, El, KeyEvent, Tx, col, el, row, text};
 
 /// Application specification matching the full runtime's `AppSpec<S>` literal shape.
 pub struct AppSpec<S: 'static> {
@@ -66,17 +67,17 @@ impl<S: 'static> AppSpec<S> {
     }
 }
 
-type ViewFn = Box<dyn Fn(&dyn Any, CxCore) -> El>;
+type ViewFn = Box<dyn Fn(&dyn Any) -> El>;
 
 /// Runs `spec` in a single-window flat-core event loop, erasing `S` before entering the loop.
 pub fn run<S: 'static>(spec: AppSpec<S>) {
     let state: Box<dyn Any> = Box::new((spec.init)());
     let view_fn = spec.view;
-    let view: ViewFn = Box::new(move |any, core| {
+    let view: ViewFn = Box::new(move |any| {
         let Some(s) = any.downcast_ref::<S>() else {
-            return rune_el::el();
+            return el();
         };
-        let mut typed = Cx::from_core(core);
+        let mut typed = Cx::new();
         (view_fn)(s, &mut typed)
     });
     let _ = (
@@ -112,9 +113,6 @@ mod native {
 
     use rune_core::machine::Effects;
     use rune_core::time::{Instant, now};
-    use rune_el::Tx;
-    use rune_el::runtime::{CxCore, Env, ViewportMetrics};
-    use rune_el::states::States;
     use rune_window::application::ApplicationHandler;
     use rune_window::dpi::LogicalSize;
     use rune_window::event::{ElementState, MouseButton, WindowEvent};
@@ -123,6 +121,7 @@ mod native {
     use rune_window::window::{Window, WindowId};
 
     use super::ViewFn;
+    use super::el::Tx;
     use super::gpu_pass::FlatGpu;
     use super::layout_text::{ATLAS_INIT_ROWS, DrawList, FlatLayoutText};
     use super::scene::{FlatScene, NO_NODE};
@@ -530,7 +529,7 @@ mod native {
                 return false;
             }
             let vp = [pw as f32 / self.scale, ph as f32 / self.scale];
-            let root = (self.view)(self.state.as_ref(), new_cx_core((vp[0], vp[1]), self.scale));
+            let root = (self.view)(self.state.as_ref());
             self.scene.flatten(root);
             if let Some(id) = self.focused
                 && !is_focusable_key(&self.scene, id)
@@ -612,8 +611,8 @@ mod native {
             let Some(handler) = self.scene.on_press[idx].clone() else {
                 return false;
             };
-            let mut tx = Tx::default();
-            handler(States::one(self.state.as_mut()), &mut tx);
+            let mut tx = Tx;
+            handler(self.state.as_mut(), &mut tx);
             self.sync = FrameSync::Rebuild;
             true
         }
@@ -722,32 +721,4 @@ mod native {
         None
     }
 
-    macro_rules! cx_core_defaults {
-        ($($k:ident: $v:expr),+ $(,)?; $($d:ident),+ $(,)?) => {
-            CxCore { $($k: $v,)+ $($d: Default::default(),)+ }
-        };
-    }
-
-    fn new_cx_core(window_size: (f32, f32), scale: f32) -> CxCore {
-        cx_core_defaults!(
-            env: Env::new(true, scale), system_text_scale: 1.0, double_click_interval: 0.5,
-            window_focused: true, time_scale: 1.0, zoom: 1.0, window_size: window_size,
-            viewport_metrics: ViewportMetrics::from_window_size(window_size);
-            window_key, current_url, a11y_active, a11y_read, titlebar_inset, chrome, maximized,
-            full_screen, has_native_menubar, app_menu_title, keep_awake, system_chrome,
-            window_backdrop, window_backdrop_supported, renderer_kind, render_tier,
-            gpu_adapter_info, caption_color, defaults, titlebar, system_accent, system_contrast,
-            system_increased_contrast, large_content_viewer_enabled, system_reduced_transparency,
-            system_bold_text, system_button_shapes, system_differentiate_without_color,
-            system_invert_colors, system_scroll_bars, system_languages, system_hour_cycle,
-            system_reduced_motion, pointer_locked, window_focused_read, pointer_mode,
-            reduced_motion, window_size_read, caret, caret_read, wm_state, wm_state_read,
-            primary_pointer, primary_pointer_read, app_drag_pointer, app_drag_read, safe_area,
-            keyboard_inset, keyboard_inset_target, keyboard_inset_read, popup_fallback_open,
-            keymap, edr_headroom, edr_headroom_read, shader_statuses, shader_status_reads,
-            network_status, network_status_read, clock_generation, clock_generation_read,
-            shortcuts_inhibit_status, shortcuts_inhibit_status_read, wall_now_ns, wall_wake,
-            display_features, layout, layout_reads, provided
-        )
-    }
 }
