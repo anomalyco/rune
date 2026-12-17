@@ -79,6 +79,7 @@ struct WavFmt {
 }
 
 /// Decodes a `RIFF`/`WAVE` stream directly into interleaved `f32` PCM samples.
+/// Truncated or `0xFFFF_FFFF`-sized `data` chunks decode all complete frames present.
 pub(crate) fn decode_wav(bytes: &[u8]) -> Result<DecodedPcm, AudioClipError> {
     if !is_wav(bytes) {
         return Err(AudioClipError::Decode("not a RIFF/WAVE file".into()));
@@ -98,18 +99,23 @@ pub(crate) fn decode_wav(bytes: &[u8]) -> Result<DecodedPcm, AudioClipError> {
             bytes[pos + 7],
         ]) as usize;
         let payload_start = pos + 8;
-        let Some(payload_end) = payload_start.checked_add(size) else {
-            return Err(AudioClipError::Decode("WAV chunk size overflow".into()));
+        let (payload_end, clamped_data) = if id == b"data" && size > bytes.len() - payload_start {
+            (bytes.len(), true)
+        } else {
+            let Some(payload_end) = payload_start.checked_add(size) else {
+                return Err(AudioClipError::Decode("WAV chunk size overflow".into()));
+            };
+            if payload_end > bytes.len() {
+                return Err(AudioClipError::Decode("truncated WAV chunk".into()));
+            }
+            (payload_end, false)
         };
-        if payload_end > bytes.len() {
-            return Err(AudioClipError::Decode("truncated WAV chunk".into()));
-        }
         let payload = &bytes[payload_start..payload_end];
         if id == b"fmt " {
             fmt = Some(parse_wav_fmt(payload)?);
         } else if id == b"data" {
             data = Some(payload);
-            if fmt.is_some() {
+            if fmt.is_some() || clamped_data {
                 break;
             }
         }
