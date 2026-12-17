@@ -51,13 +51,38 @@ fn plain_typing_and_marked_text_and_shortcuts_stay_unchanged() {
     for bad in ["", "\r", "\n", "\t", "\u{1b}", "\u{7f}", "，\n"] {
         assert!(!should_direct_commit(&key(Some(",")), false, bad), "{bad:?}");
     }
-    // Cmd and Ctrl chords never turn into IME commits.
+    // Cmd chords never turn into IME commits, and Ctrl chords only commit non-alphabetic,
+    // non-whitespace text whose base key (`chars_ignoring_mods`) is present and differs.
     let mut cmd = key(Some("c"));
     cmd.cmd = true;
     assert!(!should_direct_commit(&cmd, false, "ç"));
     let mut ctrl = key(Some("c"));
     ctrl.ctrl = true;
     assert!(!should_direct_commit(&ctrl, false, "ç"));
+    let ctrl_kd = |chars: Option<&str>, ign: Option<&str>, alt: bool, cmd: bool, option_as_alt: bool| {
+        KeyDown {
+            view: 1,
+            chars: chars.map(str::to_owned),
+            chars_ignoring_mods: ign.map(str::to_owned),
+            ctrl: true,
+            cmd,
+            alt,
+            option_as_alt,
+        }
+    };
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, false), false, ","));
+    assert!(should_direct_commit(&ctrl_kd(Some("."), Some("ю"), true, false, false), false, "."));
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), false, false, false), false, ","));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, true), false, ","));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, true, false), false, ","));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some(","), true, false, false), false, ","));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some(" "), true, false, false), false, " "));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some("б"), true, false, false), false, " "));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{01}"), Some("a"), false, false, false), false, "\u{01}"));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{03}"), Some("c"), false, false, false), false, "\u{03}"));
+    assert!(!should_direct_commit(&ctrl_kd(Some("t"), Some("е"), true, false, false), false, "t"));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, true, false, false), false, ","));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, false, false, false), false, ","));
     // Option text whose characters already match the NSEvent stays on KeyboardInput.
     let mut opt = KeyDown {
         view: 1,

@@ -86,7 +86,9 @@ pub(crate) struct KeyDown {
 
 /// Decides whether an `insertText:replacementRange:` call without marked text during `key_down`
 /// is text the input method substituted for the key (such as full-width CJK punctuation `，`
-/// for `,`) and should be committed as `Ime::Commit` instead of falling through as the raw
+/// for `,`) or non-alphabetic, non-whitespace layout output produced under `Ctrl` that differs
+/// from `charactersIgnoringModifiers` (such as `Ctrl+Option+,` / `Ctrl+Option+.` on the Russian
+/// layout), and should be committed as `Ime::Commit` instead of falling through as the raw
 /// `KeyboardInput`.
 #[cfg(test)]
 pub(crate) fn should_direct_commit(
@@ -97,8 +99,12 @@ pub(crate) fn should_direct_commit(
     if has_marked_text || inserted.is_empty() || inserted.chars().any(char::is_control) {
         return false;
     }
-    if key_down.ctrl || key_down.cmd || (key_down.alt && key_down.option_as_alt) {
+    if key_down.cmd || (key_down.alt && key_down.option_as_alt) {
         return false;
+    }
+    if key_down.ctrl {
+        return key_down.chars_ignoring_mods.as_deref().is_some_and(|ign| ign != inserted)
+            && !inserted.chars().all(|c| c.is_alphabetic() || c.is_whitespace());
     }
     if key_down.chars.as_deref() == Some(inserted) {
         return false;
