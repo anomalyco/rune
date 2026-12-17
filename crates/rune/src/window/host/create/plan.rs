@@ -13,11 +13,11 @@ pub(in crate::window::host) struct WindowPlan {
     pub(in crate::window::host) effective_theme: Option<winit::window::Theme>,
     pub(in crate::window::host) chrome: crate::app::Chrome,
     pub(in crate::window::host) focus: bool,
-    #[cfg(any(target_os = "windows", target_os = "macos", x11))]
+    #[cfg(any(target_os = "windows", target_os = "macos", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     pub(in crate::window::host) open_as: crate::windows::OpenAs,
     #[cfg(target_os = "macos")]
     pub(in crate::window::host) defer_show: bool,
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     pub(in crate::window::host) x11_defer_show: bool,
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window::host) own_frame: bool,
@@ -41,7 +41,7 @@ pub(crate) const fn macos_defers_initial_show(
 /// Whether X11 defers mapping a newly created window until pre-map hints (`WM_TRANSIENT_FOR`,
 /// `_NET_WM_STATE_MODAL`, or `_NET_WM_STATE_SKIP_TASKBAR`) have been committed and synced on the
 /// X server. Applies on every creation (including recreations after hide, close, or GPU release).
-#[cfg_attr(not(any(x11, test)), allow(dead_code))]
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
 pub(crate) const fn x11_defers_initial_show(
     wayland: bool,
     has_transient_parent: bool,
@@ -73,15 +73,15 @@ impl Host {
         );
         #[cfg(not(target_os = "macos"))]
         let defer_show = false;
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let x11_defer_show = x11_defers_initial_show(
             self.wayland,
             self.transient.has_parent(),
             self.linux_window.skip_taskbar,
         ) || (!self.wayland && self.recreating_for_transparency);
-        #[cfg(not(x11))]
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         let x11_defer_show = false;
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if x11_defer_show {
             attrs = attrs.with_visible(false);
         }
@@ -124,7 +124,7 @@ impl Host {
             self.placement.is_some(),
             plan.position,
         );
-        #[cfg(any(target_os = "windows", target_os = "macos", x11))]
+        #[cfg(any(target_os = "windows", target_os = "macos", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         let open_as = plan.open_as;
         attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows") || defer_show || x11_defer_show);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -137,7 +137,7 @@ impl Host {
             // directly to `monitors[0]`. Centring here uses `attrs.inner_size` because X11 WM
             // frame extents are unavailable before `map_window`: exact for borderless windows,
             // approximate by the WM border size for server-decorated windows without a post-map jump.
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             if !self.wayland && center_on_create
                 && let Some(monitor) = crate::overlay::monitor_at(event_loop, &crate::DisplayTarget::UnderPointer, None)
             {
@@ -183,11 +183,11 @@ impl Host {
             effective_theme,
             chrome,
             focus,
-            #[cfg(any(target_os = "windows", target_os = "macos", x11))]
+            #[cfg(any(target_os = "windows", target_os = "macos", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
             open_as,
             #[cfg(target_os = "macos")]
             defer_show,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             x11_defer_show,
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             own_frame,

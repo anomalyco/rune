@@ -9,7 +9,7 @@ use crate::window::spec::TransientOutcome;
 
 /// Validates a child/parent X11 window ID pair before talking to the X server.
 /// Rejects XID `0` (`NONE`) and self-parenting.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) const fn validate_parent_xid(child_xid: u32, parent_xid: u32) -> Result<u32, TransientOutcome> {
     if parent_xid == 0 || parent_xid == child_xid {
         Err(TransientOutcome::ParentGone)
@@ -41,7 +41,7 @@ pub(crate) fn merge_atom_property(existing: &[u32], atom: u32) -> Option<Vec<u32
     Some(out)
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod native {
     use winit::platform::x11::WindowExtX11;
 
@@ -85,7 +85,7 @@ mod native {
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) use native::apply;
 
 #[cfg(test)]

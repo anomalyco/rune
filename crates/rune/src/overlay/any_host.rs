@@ -415,7 +415,7 @@ impl AnyHost for OverlayHost {
         {
             return;
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. })
             && let Some(x11) = &core.x11 { x11.update_geometry(); }
         #[cfg(target_os = "windows")]
@@ -423,7 +423,7 @@ impl AnyHost for OverlayHost {
             && let Some(native) = &core.native { native.update_geometry(); }
         // A click gives an overlay that may take keys the focus, as it does the macOS panel; the
         // window manager gives an override-redirect window none.
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. } = event
             && !core.pointer_owner.captured_by_injected()
             && let Some(x11) = &core.x11 { x11.request_keys(); }
@@ -487,7 +487,7 @@ impl AnyHost for OverlayHost {
             core.poll_after_hidden(app);
             return core.a11y_turn(app.rt_mut()) || more || core.after_committed.has_pending_next_turn();
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Some(live) = core.surface.live()
             && let Some(x11) = &core.x11
             && let Some((point, desktop)) = x11.take_pointer(live.scale)

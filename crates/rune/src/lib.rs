@@ -672,7 +672,7 @@ pub use platform::app_icon::{AppIcon, set_app_icon, set_app_icon_choice};
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub use platform::desktop_settings::{DesktopSetting, DesktopSettingWatch, desktop_setting};
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
-#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows")))]
 pub use platform::embed;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub use platform::foreground::{ForegroundRequest, allow_foreground, bring_window_to_front};

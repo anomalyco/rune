@@ -751,7 +751,7 @@ impl WindowFrame<'_> {
             && !self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending())
             && !self.host.app.has_updates();
         if !ok { return false; }
-        #[cfg(any(x11, target_os = "windows"))] if w.has_pending_surface_resize() { return false; }
+        #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))] if w.has_pending_surface_resize() { return false; }
         #[cfg(all(target_os = "windows", feature = "media"))] if w.native.video_layers.needs_frame() { return false; }
         let (rt, now) = (self.host.app.rt(), crate::time::now());
         let armed_pose = !comp_own && rt.armed_pose_idle_unchanged();

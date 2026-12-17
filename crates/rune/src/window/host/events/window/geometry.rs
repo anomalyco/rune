@@ -321,9 +321,9 @@ impl Host {
         let (chrome, titlebar) = (self.chrome, self.titlebar);
         sync_chrome_core(app.rt_mut(), l, chrome, titlebar);
         let recorded_minimized = if self.life.shown() {
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             let known_inner = (!self.wayland).then_some(size);
-            #[cfg(not(x11))]
+            #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
             let known_inner = None;
             let live = l.live_state_with_inner(self.wayland, known_inner);
             let live_minimized = live.minimized;
@@ -364,7 +364,7 @@ impl Host {
         }
         if size.width == 0 || size.height == 0 {
             self.secure_input.set(false);
-            #[cfg(any(x11, target_os = "windows"))]
+            #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
             l.clear_pending_surface_resize();
             l.stop_pacing();
             l.presented = None;

@@ -197,9 +197,9 @@ static LINUX_DISPLAY: LinuxDisplayState = LinuxDisplayState::new();
 
 #[cfg(target_os = "linux")]
 fn read_x11_xft_dpi() -> Option<f64> {
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     { crate::platform::x11::query::xft_dpi(None) }
-    #[cfg(not(x11))]
+    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     { None }
 }
 

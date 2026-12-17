@@ -131,7 +131,7 @@ impl Host {
                     if reveal == Reveal::Open && let Some(w) = &self.win {
                         restore_maximized = crate::platform::win32::is_minimized_from_maximized(&w.window);
                     }
-                    #[cfg(x11)]
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                     if !self.wayland
                         && self.linux_window.skip_taskbar
                         && let Some(w) = &self.win
@@ -146,7 +146,7 @@ impl Host {
                     if let Some(w) = &mut self.win { w.show(focus); }
                     #[cfg(target_os = "macos")]
                     self.sync_metal_surface_host_occluded(false);
-                    #[cfg(x11)]
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                     if !self.wayland
                         && self.linux_window.skip_taskbar
                         && self.options.always_on_top
@@ -247,7 +247,7 @@ impl Host {
             self.wayland_activate(token);
             return;
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Some(token) = token.as_deref()
             && let Some(w) = self.win.as_ref()
             && crate::platform::x11::activation::activate(&w.window, token)

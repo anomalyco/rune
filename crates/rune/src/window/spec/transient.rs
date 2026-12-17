@@ -168,7 +168,7 @@ impl TransientSpec {
         self.modal.unwrap_or(false)
     }
 
-    #[cfg_attr(not(any(test, x11)), allow(dead_code))]
+    #[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     pub(crate) fn has_parent(&self) -> bool {
         self.parent.is_some()
     }

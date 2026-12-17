@@ -32,7 +32,7 @@ pub(crate) mod macos;
 mod wayland;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod win32;
-#[cfg(all(target_os = "linux", feature = "dbus", x11))]
+#[cfg(all(target_os = "linux", feature = "dbus", feature = "x11"))]
 mod x11;
 
 pub use guard::{KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported};
@@ -52,7 +52,7 @@ enum PlatformGuard {
     Win32(win32::Win32Guard),
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     Wayland(wayland::WaylandGuard),
-    #[cfg(all(target_os = "linux", feature = "dbus", x11))]
+    #[cfg(all(target_os = "linux", feature = "dbus", feature = "x11"))]
     X11(x11::X11Guard),
 }
 
@@ -176,14 +176,14 @@ fn acquire_platform(
                 .map(PlatformGuard::Wayland)
                 .map_err(str::to_owned);
         }
-        #[cfg(all(target_os = "linux", feature = "dbus", x11))]
+        #[cfg(all(target_os = "linux", feature = "dbus", feature = "x11"))]
         {
             let app = crate::app::app_id().unwrap_or("rune");
             return x11::X11Guard::acquire(app, reason)
                 .map(PlatformGuard::X11)
                 .map_err(str::to_owned);
         }
-        #[cfg(not(all(target_os = "linux", feature = "dbus", x11)))]
+        #[cfg(not(all(target_os = "linux", feature = "dbus", feature = "x11")))]
         {
             let _ = (window, reason);
             return Ok(PlatformGuard::None);

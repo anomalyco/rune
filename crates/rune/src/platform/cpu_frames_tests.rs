@@ -309,7 +309,7 @@ fn wayland_present_returns_false_on_fatal_flush_or_backend_error() {
     assert_eq!(slots.pick(), Some((2, Fill::All { from: 1 })));
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[test]
 fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
     use super::super::x11::{PixmapFormat, VisualFormat, VisualInfo, match_visual};
@@ -353,7 +353,7 @@ fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
     );
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[test]
 fn x11_frame_buffer_length_is_checked_and_capped() {
     use super::super::x11::{MAX_FRAME_BYTES, frame_len};
@@ -371,7 +371,7 @@ fn x11_frame_buffer_length_is_checked_and_capped() {
     assert_eq!(frame_len((u32::MAX, 1)), None);
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[test]
 fn x11_strip_scratch_reuses_allocation_and_shrinks_oversized_spikes_after_quiet_frames() {
     use super::super::x11::{STRIP_RETAIN_BYTES, STRIP_SHRINK_QUIET_FRAMES, StripScratch};

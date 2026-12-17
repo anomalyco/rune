@@ -113,13 +113,13 @@ pub(in crate::overlay) fn sample_pointer(event_loop: &ActiveEventLoop) -> Option
         let _ = event_loop;
         crate::platform::win32::pointer_position()
     }
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     {
         (!crate::window::is_wayland(event_loop))
             .then(crate::platform::x11::overlay::pointer_position)
             .flatten()
     }
-    #[cfg(not(any(target_os = "windows", x11)))]
+    #[cfg(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
     {
         let _ = event_loop;
         None
@@ -381,7 +381,7 @@ pub(crate) fn monitor_at(
     let primary = event_loop
         .primary_monitor()
         .and_then(|p| monitors.iter().position(|m| *m == p));
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     let resolved = if let DisplayTarget::Native(crate::NativeDisplayId::X11Output(output)) = target
     {
         if !crate::window::is_wayland(event_loop) {
@@ -393,7 +393,7 @@ pub(crate) fn monitor_at(
     } else {
         None
     };
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     let target = resolved.as_ref().unwrap_or(target);
     let requested = match target {
         DisplayTarget::Id(id) => id

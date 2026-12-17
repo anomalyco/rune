@@ -427,7 +427,7 @@ fn run_configured(
         drop(dead_display_guard);
         windows.session_lock.forget_wayland();
         crate::platform::wayland::teardown::shutdown_globals();
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         crate::drag_out::shutdown_x11();
     }
     // The windows' interaction timing queued its last rollups as they closed.

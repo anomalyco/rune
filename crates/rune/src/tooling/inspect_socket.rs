@@ -60,8 +60,17 @@ pub(crate) const PROTOCOL_VERSION: u32 = 2;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const RUNE_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Rune git revision captured at compile time (empty when built outside git/Cargo git checkout).
+#[cfg(feature = "devtools")]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) const RUNE_BUILD_REV: &str = env!("RUNE_BUILD_REV");
+pub(crate) const RUNE_BUILD_REV: &str = rune_preview::RUNE_BUILD_REV;
+/// Rune git revision captured at compile time (empty unless `RUNE_BUILD_REV` is set in the
+/// build environment when `devtools` is disabled).
+#[cfg(not(feature = "devtools"))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const RUNE_BUILD_REV: &str = match option_env!("RUNE_BUILD_REV") {
+    Some(rev) => rev,
+    None => "",
+};
 /// Maximum byte length of a single newline-delimited JSON-RPC request line (1 MiB).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;

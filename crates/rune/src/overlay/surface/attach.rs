@@ -23,7 +23,7 @@ impl OverlayCore {
                 Backing::Window(window) => crate::a11y_host::Adapter::new(window, wake),
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 Backing::Layer(_) => crate::a11y_host::Adapter::windowless(wake),
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 Backing::Xwayland(_) => crate::a11y_host::Adapter::windowless(wake),
             })
         };
@@ -77,7 +77,7 @@ impl OverlayCore {
                     }
                     .ok()
                 }
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 Backing::Xwayland(surface) => {
                     let (display, window) = surface.raw_handles()?;
                     // SAFETY: the X window and its connection outlive this wgpu surface (`Live`
@@ -366,7 +366,7 @@ impl OverlayCore {
         let os_drag = match &backing {
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             Backing::Layer(_) => crate::drag_out::supported_overlay_backing(true, false, false),
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Backing::Xwayland(_) => crate::drag_out::supported_overlay_backing(false, true, false),
             Backing::Window(window) => {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

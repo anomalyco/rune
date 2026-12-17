@@ -28,7 +28,7 @@ pub(crate) mod macos;
 mod wayland;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod win32;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod x11;
 
 pub use rune_core::system_prefs::ShortcutsInhibitStatus;
@@ -76,7 +76,7 @@ enum PlatformGuard {
     Win32(win32::Win32Guard),
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     Wayland(wayland::WaylandGuard),
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     X11(x11::X11Guard),
 }
 
@@ -171,7 +171,7 @@ impl ShortcutsInhibit {
                     None
                 }
             },
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             PlatformGuard::X11(_) => None,
         };
         if drop_dead_guard {
@@ -273,12 +273,12 @@ fn acquire_platform(
             return wayland::WaylandGuard::acquire(window)
                 .map(|(guard, status)| (PlatformGuard::Wayland(guard), status));
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         {
             return x11::X11Guard::acquire(window)
                 .map(|(guard, status)| (PlatformGuard::X11(guard), status));
         }
-        #[cfg(not(x11))]
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         {
             let _ = window;
             return Err(AcquireError::Unsupported);

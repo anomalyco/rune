@@ -77,7 +77,7 @@ impl OverlayCore {
         if let Some(panel) = &self.panel { panel.set_cursor(active.then_some(want)); }
     }
 
-    #[cfg_attr(any(target_os = "ios", target_os = "android", wayland_only), allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11"))), allow(dead_code))]
     pub(in crate::overlay) fn observe_pointer(&mut self, app: &mut dyn OverlayApp, x: f32, y: f32) {
         if self.options.input.resolved(self.interactive) == OverlayInput::None {
             return;
@@ -450,7 +450,7 @@ impl OverlayCore {
     /// True when a layer surface's input region changed and waits for a commit.
     pub(in crate::overlay) fn publish_regions(&mut self, rt: &RuntimeCore) -> bool {
         // An X11 window's input shape applies at once, with no commit to wait for.
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Some(Live { backing: Backing::Xwayland(surface), .. }) = self.surface.live_mut() {
             let regions = window_hit_regions(rt);
             surface.regions(&regions);
@@ -466,7 +466,7 @@ impl OverlayCore {
         #[cfg(target_os = "windows")]
         if let Some(native) = &self.native { native.set_regions(&regions, scale); }
         let Some(live) = self.surface.live() else { return false };
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if self.options.input.resolved(self.interactive) == OverlayInput::Regions && let Some(x11) = &mut self.x11 { x11.regions(&regions, live.scale); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Backing::Layer(layer) = &live.backing { return layer.input_regions(&regions, self.interactive); }
@@ -489,11 +489,11 @@ impl OverlayCore {
         if let Some(native) = &mut self.native { native.set_input(resolved); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             if let Some(x11) = &mut self.x11 { x11.set_input(resolved); }
             match self.surface.live_mut() {
                 Some(Live { backing: Backing::Layer(layer), .. }) => layer.set_input(resolved),
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 Some(Live { backing: Backing::Xwayland(surface), .. }) => surface.set_input(resolved),
                 // A Wayland toplevel's input region is all or nothing.
                 Some(Live { backing: Backing::Window(window), .. }) if super::toplevel::is_toplevel(window) => {

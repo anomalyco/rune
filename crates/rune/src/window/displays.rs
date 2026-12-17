@@ -4,7 +4,7 @@
 //! Rune makes is tracked here (weakly), so `displays()` asks the first one still open. With no
 //! window open (a tray-only app, a headless run) it gives the displays last read.
 use std::cell::RefCell;
-#[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
 use std::sync::Mutex;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::sync::{Arc, Weak};
@@ -39,22 +39,22 @@ thread_local! {
 /// Synchronized primary-display origin (physical px) and scale snapshot published whenever
 /// displays are read, allowing off-thread pointer hooks to convert physical coordinates with
 /// zero syscalls and zero torn reads across `origin_px` and `scale`.
-#[cfg(any(test, target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(test, target_os = "windows", all(target_os = "linux", feature = "x11")))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PrimaryDisplayMetrics {
     pub(crate) origin_px: (i32, i32),
     pub(crate) scale: f64,
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
 impl PrimaryDisplayMetrics {
     const DEFAULT: Self = Self { origin_px: (0, 0), scale: 1.0 };
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
 static PRIMARY_METRICS: Mutex<PrimaryDisplayMetrics> = Mutex::new(PrimaryDisplayMetrics::DEFAULT);
 
-#[cfg(any(test, target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(test, target_os = "windows", all(target_os = "linux", feature = "x11")))]
 pub(crate) fn primary_metrics_from(displays: &[Display]) -> Option<PrimaryDisplayMetrics> {
     let primary = displays.iter().find(|d| d.primary).or_else(|| displays.first())?;
     let scale = if primary.scale.is_finite() && primary.scale > 0.0 {
@@ -66,26 +66,26 @@ pub(crate) fn primary_metrics_from(displays: &[Display]) -> Option<PrimaryDispla
 }
 
 fn publish_primary_metrics(displays: &[Display]) {
-    #[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
     {
         let Some(metrics) = primary_metrics_from(displays) else {
             return;
         };
         *crate::sync::lock_unpoisoned(&PRIMARY_METRICS) = metrics;
     }
-    #[cfg(not(any(target_os = "windows", all(target_os = "linux", x11))))]
+    #[cfg(not(any(target_os = "windows", all(target_os = "linux", feature = "x11"))))]
     let _ = displays;
 }
 
 fn reset_primary_metrics() {
-    #[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
     {
         *crate::sync::lock_unpoisoned(&PRIMARY_METRICS) = PrimaryDisplayMetrics::DEFAULT;
     }
 }
 
 /// Reads the latest synchronized primary-display `(origin_px, scale)` snapshot without syscalls.
-#[cfg(any(target_os = "windows", all(target_os = "linux", x11)))]
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "x11")))]
 pub(crate) fn primary_display_metrics() -> PrimaryDisplayMetrics {
     *crate::sync::lock_unpoisoned(&PRIMARY_METRICS)
 }

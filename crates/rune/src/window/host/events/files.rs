@@ -8,7 +8,7 @@ impl Host {
     /// sample; and, while the drag is over the window, a new sample, which redraws only when it
     /// changes the drop target. Runs even while the window is covered, as queued input does.
     pub(in crate::window) fn flush_files(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         crate::drag_out::pump_x11();
         if self.poll_gpu_loss() { self.files = FileDrop::default(); return; }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

@@ -3,17 +3,17 @@
 
 use std::cell::RefCell;
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::{DisplayHandle, HandleError, WindowHandle};
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 use super::x11::X11Slot;
 use super::wayland::{RetiredWaylandSurface, WaylandSlot};
 
 pub(super) enum BackendState {
     Unbacked,
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     X11(X11Slot),
     Wayland(WaylandSlot),
 }
@@ -28,7 +28,7 @@ pub(super) enum BackendState {
 pub(crate) struct Backend {
     state: RefCell<BackendState>,
     retired_wayland: RefCell<Vec<RetiredWaylandSurface>>,
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     retired_displays: RefCell<Vec<OwnedDisplayHandle>>,
 }
 
@@ -38,7 +38,7 @@ impl Backend {
         Self {
             state: RefCell::new(BackendState::Unbacked),
             retired_wayland: RefCell::new(Vec::new()),
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             retired_displays: RefCell::new(Vec::new()),
         }
     }
@@ -47,7 +47,7 @@ impl Backend {
     pub(crate) fn is_backed(&self) -> bool {
         match &*self.state.borrow() {
             BackendState::Unbacked => false,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             BackendState::X11(slot) => slot.is_alive(),
             BackendState::Wayland(slot) => slot.is_alive(),
         }
@@ -62,7 +62,7 @@ impl Backend {
     pub(crate) fn has_subviews(&self) -> bool {
         match &*self.state.borrow() {
             BackendState::Unbacked => false,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             BackendState::X11(slot) => slot.has_subviews(),
             // Core Wayland `wl_subsurface` does not report child subsurfaces or attached buffers;
             // apps declare occupancy via `NativeView::set_occupied`.
@@ -82,7 +82,7 @@ impl Backend {
     pub(crate) fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let raw = match &*self.state.borrow() {
             BackendState::Unbacked => return Err(HandleError::Unavailable),
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             BackendState::X11(slot) => slot.raw_window_handle()?,
             BackendState::Wayland(slot) => slot.raw_window_handle()?,
         };
@@ -99,7 +99,7 @@ impl Backend {
     pub(crate) fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         let raw = match &*self.state.borrow() {
             BackendState::Unbacked => return Err(HandleError::Unavailable),
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             BackendState::X11(slot) => slot.raw_display_handle()?,
             BackendState::Wayland(slot) => slot.raw_display_handle()?,
         };
@@ -123,7 +123,7 @@ impl Backend {
     fn retire_state(&self, prev: BackendState) {
         match prev {
             BackendState::Unbacked => {}
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             BackendState::X11(mut slot) => {
                 let disp = slot.take_owned_display();
                 slot.destroy_now();
@@ -144,17 +144,17 @@ impl Backend {
         self.retire_state(prev);
     }
 
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     pub(super) fn detach_if_in_x11_parent(&self, parent_win: u32) -> bool {
         self.detach_x11_parent(parent_win, false)
     }
 
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     pub(super) fn detach_destroyed_x11_parent(&self, parent_win: u32) {
         let _ = self.detach_x11_parent(parent_win, true);
     }
 
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     fn detach_x11_parent(&self, parent_win: u32, host_destroyed: bool) -> bool {
         let mut state = self.state.borrow_mut();
         if let BackendState::X11(slot) = &mut *state
@@ -192,14 +192,14 @@ impl Drop for Backend {
     fn drop(&mut self) {
         match self.state.get_mut() {
             BackendState::Unbacked => {}
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             BackendState::X11(slot) => slot.destroy_now(),
             BackendState::Wayland(slot) => slot.destroy_now(),
         }
         for mut retired in self.retired_wayland.get_mut().drain(..) {
             retired.destroy_now();
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         self.retired_displays.get_mut().clear();
     }
 }

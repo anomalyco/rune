@@ -376,7 +376,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         if owed || !plan.is_empty() { l.window.pre_present_notify(); }
         let sent = cpu.frames.present(put);
         state.presented = sent && visible;
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if !host.wayland && sent {
             crate::platform::x11::resize_sync::ack_after_present(&l.window);
         }
@@ -384,9 +384,9 @@ impl CpuFrameBackend for LinuxCpuFrame {
     }
 
     fn on_presented_win(&mut self, win: &mut Win, _state: &CpuFrameState) {
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         win.reveal_x11_pending();
-        #[cfg(not(x11))]
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         let _ = win;
     }
 

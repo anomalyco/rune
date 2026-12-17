@@ -252,7 +252,7 @@ fn zoomed_window_hit_regions_round_outward_for_wayland_and_x11_surfaces() {
         ],
     );
 
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     {
         let x11_1x: Vec<(i16, i16, u16, u16)> = z125
             .iter()
@@ -746,7 +746,7 @@ fn overlay_whole_window_modal_preserves_native_input_regions_while_normal_overla
                 .filter_map(crate::platform::layer_shell::wayland_input_rect)
                 .collect();
             assert_eq!(wayland, vec![[0, 0, 400, 300]]);
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             {
                 let x11: Vec<(i16, i16, u16, u16)> = while_open
                     .iter()

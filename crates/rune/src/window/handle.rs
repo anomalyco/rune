@@ -172,11 +172,11 @@ impl NativeWindow {
             let window = self.live_window()?;
             crate::platform::macos::is_minimized_on_main(&window)?
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         {
             self.live_window()?.is_minimized()
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos", x11)))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
         {
             None
         }

@@ -158,7 +158,7 @@ pub(crate) use crate::window::{PendingSurfaceResize, should_defer_surface_config
 /// Acknowledges a configured X11 `_NET_WM_SYNC_REQUEST` right after presenting a frame by updating
 /// `_NET_WM_SYNC_REQUEST_COUNTER` and flushing the XCB connection. Returns `true` if a pending
 /// sync request was acknowledged; always `false` on Wayland or when XSync is unavailable.
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[inline]
 pub(crate) fn ack_after_present(window: &winit::window::Window) -> bool {
     winit::platform::x11::WindowExtX11::ack_sync_request(window)

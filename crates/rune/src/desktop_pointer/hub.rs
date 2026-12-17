@@ -2,7 +2,7 @@
 //! pointer observation.
 
 #![cfg_attr(
-    not(any(test, target_os = "macos", target_os = "windows", all(target_os = "linux", x11))),
+    not(any(test, target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "x11"))),
     allow(dead_code)
 )]
 
@@ -35,7 +35,7 @@ pub(crate) enum DispatchMode {
     Direct,
     /// Backend pushes from an OS hook/reader thread into [`SampleRing`] and wakes the event loop.
     #[cfg_attr(
-        not(any(test, target_os = "windows", all(target_os = "linux", x11))),
+        not(any(test, target_os = "windows", all(target_os = "linux", feature = "x11"))),
         allow(dead_code)
     )]
     Queued,
@@ -162,7 +162,7 @@ impl SampleRing {
     }
 
     #[cfg_attr(
-        not(any(test, target_os = "windows", all(target_os = "linux", x11))),
+        not(any(test, target_os = "windows", all(target_os = "linux", feature = "x11"))),
         allow(dead_code)
     )]
     pub(crate) fn drain_into(&mut self, out: &mut Vec<StampedEvent>) {
@@ -267,7 +267,7 @@ impl<B: PointerBackend> Hub<B> {
         crate::sync::lock_unpoisoned(&self.state).running
     }
 
-    #[cfg(all(target_os = "linux", x11))]
+    #[cfg(all(target_os = "linux", feature = "x11"))]
     pub(crate) fn has_live_subscribers(&self) -> bool {
         let st = crate::sync::lock_unpoisoned(&self.state);
         st.running && st.has_live_slots()
@@ -431,7 +431,7 @@ impl<B: PointerBackend> Hub<B> {
 
     #[cfg(any(test, not(target_arch = "wasm32")))]
     #[cfg_attr(
-        not(any(test, target_os = "windows", all(target_os = "linux", x11))),
+        not(any(test, target_os = "windows", all(target_os = "linux", feature = "x11"))),
         allow(dead_code)
     )]
     pub(crate) fn drain(&self) {

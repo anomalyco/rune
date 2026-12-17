@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Fixture-backed, static-first story preview bundle manifest, sanitizer, renderer, diff engine, and content-addressed disk format for Rune."
 
+[features]
+hot = []
+
 [dependencies]
 rune-json = { workspace = true }
 

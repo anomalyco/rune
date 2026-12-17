@@ -544,7 +544,7 @@ impl WindowFrame<'_> {
         {
             return false;
         }
-        #[cfg(any(x11, target_os = "windows"))]
+        #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
         if l.has_pending_surface_resize() {
             return false;
         }

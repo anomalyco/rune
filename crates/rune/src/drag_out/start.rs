@@ -24,9 +24,9 @@ struct DragOutHooks {
     ),
     #[cfg(target_os = "macos")]
     consume_macos_escape: fn(bool, bool) -> bool,
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     x11_pump: fn(),
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     x11_shutdown: fn(),
 }
 
@@ -50,9 +50,9 @@ fn register_drag_out_cold() {
         begin_from: begin_from_impl,
         #[cfg(target_os = "macos")]
         consume_macos_escape: rune_transfer::drag_out::macos::consume_escape,
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         x11_pump: crate::platform::x11::drag_source::pump,
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         x11_shutdown: crate::platform::x11::drag_source::shutdown,
     });
     #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -96,7 +96,7 @@ pub(crate) fn consume_macos_escape(pressed: bool, repeat: bool) -> bool {
 }
 
 /// Pumps any active X11 XDND drag-out source session; no-op when drag-out is unregistered.
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[inline]
 pub(crate) fn pump_x11() {
     if let Some(h) = drag_out_hooks() {
@@ -105,7 +105,7 @@ pub(crate) fn pump_x11() {
 }
 
 /// Tears down any X11 XDND drag-out source helper on event-loop exit; no-op when unregistered.
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[inline]
 pub(crate) fn shutdown_x11() {
     if let Some(h) = drag_out_hooks() {

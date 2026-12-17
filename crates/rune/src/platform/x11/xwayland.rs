@@ -163,7 +163,7 @@ fn parse_xft_scale(resources: &str) -> f32 {
 
 /// Logical size in points for an XWayland window of `size` pixels at `scale`, matching the
 /// coordinate space of `dispatch` pointer events and `regions` hit rects.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn logical_size(size: (u16, u16), scale: f32) -> (f32, f32) {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     (f32::from(size.0) / scale, f32::from(size.1) / scale)
@@ -172,7 +172,7 @@ pub(crate) fn logical_size(size: (u16, u16), scale: f32) -> (f32, f32) {
 /// Computes an XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR
 /// monitor with pixel bounds `[x0, y0, x1, y1]` at desktop `scale`, using optional display-local
 /// logical `pointer` coordinates and `policy` for pointer-anchored placements.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn monitor_window_rect_with_pointer_policy(
     bounds: [f64; 4],
     at: crate::overlay::Placement,
@@ -237,7 +237,7 @@ pub(crate) fn monitor_window_rect(
     monitor_window_rect_with_pointer(bounds, at, options, sizing, scale, None)
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod native {
     use std::num::NonZeroU32;
     use std::os::fd::AsRawFd;
@@ -695,7 +695,7 @@ mod native {
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) use native::XwaylandSurface;
 
 #[cfg(test)]

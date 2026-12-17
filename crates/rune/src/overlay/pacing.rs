@@ -50,7 +50,7 @@ impl OverlayCore {
                 let mhz = match backing {
                     Backing::Window(w) => crate::window::poll_pace::window_refresh_mhz(w),
                     Backing::Layer(layer) => layer.refresh_rate_millihertz(),
-                    #[cfg(x11)]
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                     Backing::Xwayland(_) => None,
                 };
                 crate::window::poll_pace::monitor_grid(mhz, previous, polled)

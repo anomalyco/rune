@@ -232,7 +232,7 @@ impl OverlayCore {
     /// `PositionOwner`. While user-dragged (`PositionOwner::User`), continuous tracking pauses
     /// until an explicit placement or `refollow_pointer` request restores `Managed` ownership.
     pub(in crate::overlay) fn sync_native_follow(&mut self) {
-        #[cfg(any(target_os = "macos", target_os = "windows", x11))]
+        #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         let mode = if self.position_owner.is_managed() {
             crate::input::pointer_observer::FollowMode::from_options(&self.options)
         } else {
@@ -251,7 +251,7 @@ impl OverlayCore {
         if let Some(native) = &mut self.native {
             native.set_follow_mode(mode);
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Some(x11) = &self.x11 {
             x11.set_follow_mode(mode);
         }
@@ -334,7 +334,7 @@ impl OverlayCore {
         if let Some(p) = pos {
             window.set_outer_position(p);
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Some(x11) = &self.x11 {
             x11.update_geometry();
         }
@@ -384,7 +384,7 @@ impl OverlayCore {
             let _ = app;
             window.set_visible(true);
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Some(x11) = &self.x11 {
             x11.show(self.options.level);
         }
@@ -441,7 +441,7 @@ impl OverlayCore {
                 layer.place(self.at);
                 commit_layer = true;
             }
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Backing::Xwayland(_) => {
                 self.place_xwayland(app, Some(event_loop));
                 return;
@@ -536,7 +536,7 @@ impl OverlayCore {
         }
     }
 
-    #[cfg(any(target_os = "windows", x11))]
+    #[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     pub(in crate::overlay) fn follow_pointer(
         &mut self,
         app: &mut dyn OverlayApp,
@@ -562,7 +562,7 @@ impl OverlayCore {
     /// Repositions a `FollowPointer` overlay within its resolved display without marking the
     /// view dirty or triggering a rebuild/draw when `OverlayInput::None` and no screen-layout
     /// watchers exist.
-    #[cfg(any(target_os = "windows", x11))]
+    #[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     pub(in crate::overlay) fn reposition_at_pointer(
         &mut self,
         app: &mut dyn OverlayApp,
@@ -592,7 +592,7 @@ impl OverlayCore {
             return;
         }
         window.set_outer_position(pos);
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Some(x11) = &self.x11 {
             x11.update_geometry();
         }

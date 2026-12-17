@@ -302,7 +302,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     overlay.core.poll_after_presented(overlay.app);
     overlay.core.poll_after_committed(overlay.app);
     if !overlay.prewarm && !overlay.core.presence.drawing() { return Gate::Skip; }
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     if let Some(Live { backing: Backing::Xwayland(surface), .. }) = overlay.core.surface.live_mut() {
         let input = surface.dispatch();
         for input in input { overlay.core.surface_input(overlay.app, input); }

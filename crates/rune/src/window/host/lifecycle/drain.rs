@@ -12,7 +12,7 @@ impl Host {
     /// Applies everything other threads asked for since the last wake-up. A `wake` polls a
     /// hidden window first, so a reveal in the same turn sees what `poll` changed.
     pub(in crate::window) fn drain(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         crate::drag_out::pump_x11();
         if self.poll_gpu_loss() { self.drain_terminal(event_loop, wake); return; }
         if wake && self.app.compositor_offscreen_pending() && self.app.rt().has_input_waiting() {

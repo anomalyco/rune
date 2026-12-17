@@ -615,7 +615,7 @@ pub(crate) fn ensure_window_shell_hooks() {
         desktop_pointer_drain: crate::desktop_pointer::drain,
         #[cfg(feature = "desktop-shell")]
         desktop_pointer_shutdown: crate::desktop_pointer::shutdown,
-        #[cfg(all(feature = "desktop-shell", target_os = "linux", x11))]
+        #[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "x11"))]
         desktop_pointer_has_active_subscribers: crate::desktop_pointer::has_active_subscribers,
         #[cfg(feature = "desktop-shell")]
         new_power_watch: || Box::new(crate::power::PowerWatch::default()),

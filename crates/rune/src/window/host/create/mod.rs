@@ -90,7 +90,7 @@ impl Host {
         let built = self.shown && self.build_for_show();
         let plan = self.window_plan(event_loop, token, focus);
         let attrs = plan.attrs;
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let window_level = attrs.window_level;
         #[cfg(target_os = "macos")]
         let size = plan.size;
@@ -98,13 +98,13 @@ impl Host {
         let visible = plan.visible;
         let effective_theme = plan.effective_theme;
         let chrome = plan.chrome;
-        #[cfg_attr(not(any(target_os = "macos", target_os = "windows", x11)), allow(unused_variables))]
+        #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(unused_variables))]
         let focus = plan.focus;
-        #[cfg(any(target_os = "windows", target_os = "macos", x11))]
+        #[cfg(any(target_os = "windows", target_os = "macos", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         let open_as = plan.open_as;
         #[cfg(target_os = "macos")]
         let mac_defer_show = plan.defer_show;
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let x11_defer_show = plan.x11_defer_show;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let own_frame = plan.own_frame;
@@ -315,7 +315,7 @@ impl Host {
         if cpu_first { return self.open_on_cpu(event_loop, window, a11y, a11y_start, frame, cloak, focus, open_as, built); }
         // Linux: its first frame on the CPU renderer too, sent before any GPU is made
         // (`linux::cpu_frame`); a display that takes no CPU frames gives the window back.
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if !self.wayland && self.aspect_ratio.is_some() {
             crate::platform::x11::aspect_ratio::set_aspect_ratio(&window, self.aspect_ratio);
         }
@@ -327,9 +327,9 @@ impl Host {
                 let (guard, outcome) = crate::platform::wayland::transient::attach(&window, parent, self.transient.is_modal());
                 (guard, Some(outcome))
             } else {
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 let outcome = crate::platform::x11::transient::apply(&window, parent, self.transient.is_modal());
-                #[cfg(not(x11))]
+                #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
                 let outcome = crate::TransientOutcome::Unsupported;
                 (None, Some(outcome))
             }
@@ -339,7 +339,7 @@ impl Host {
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         let transient_outcome = self.transient.parent.as_ref().map(|_| crate::TransientOutcome::Unsupported);
         self.native_handle.set_transient_outcome(transient_outcome);
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if !self.wayland
             && (self.linux_window.skip_taskbar
                 || (x11_defer_show && window_level != winit::window::WindowLevel::Normal))
@@ -350,7 +350,7 @@ impl Host {
                 window_level,
             );
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let x11_pending_show = if x11_defer_show && visible && self.recreating_for_transparency && !self.wayland {
             Some(crate::window::surface::native::X11PendingShow {
                 open_as,
@@ -398,7 +398,7 @@ impl Host {
         let (window, mut a11y, mut wayland_transient) = if cfg!(feature = "cpu-boot") && crate::window::CpuFirst::linux_can_open_on_cpu(visible, self.wayland) && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
             match self.open_on_cpu(event_loop, window, a11y, wayland_transient, crate::window::linux::cpu_frame::CpuOpen { built, visible, own_frame }) {
                 Ok(()) => {
-                    #[cfg(x11)]
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                     if let (Some(pending), Some(w)) = (x11_pending_show, self.win.as_ref()) {
                         w.native.x11_pending_show.set(Some(pending));
                     }
@@ -423,7 +423,7 @@ impl Host {
         #[cfg(not(target_os = "linux"))]
         let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend)?;
         let Some(parts) = gpu_parts else {
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             if let (Some(pending), Some(w)) = (x11_pending_show, self.win.as_ref()) {
                 w.native.x11_pending_show.set(Some(pending));
             }
@@ -655,11 +655,11 @@ impl Host {
                     .flatten(),
                 wayland_present_probed: self.frame_presented.wanted(),
                 wayland_transient,
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 x11_drag_window: (!self.wayland)
                     .then(|| crate::platform::x11::drag_source::WindowGuard::register(&window))
                     .flatten(),
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 x11_pending_show: std::cell::Cell::new(x11_pending_show.map(|mut pending| {
                     pending.deadline = crate::time::now() + crate::window::surface::win::READY_FALLBACK;
                     pending

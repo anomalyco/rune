@@ -26,13 +26,13 @@ impl AppMenuAtoms {
 /// Pure per-window state for X11 AppMenu property announcements (XID validation, consecutive write
 /// deduplication, and idempotent clear).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(test, all(x11, target_os = "linux", feature = "dbus"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(feature = "x11", target_os = "linux", feature = "dbus"))), allow(dead_code))]
 pub(crate) struct X11AppMenuState {
     window_id: u32,
     announced: Option<(String, String)>,
 }
 
-#[cfg_attr(not(any(test, all(x11, target_os = "linux", feature = "dbus"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(feature = "x11", target_os = "linux", feature = "dbus"))), allow(dead_code))]
 impl X11AppMenuState {
     /// Creates state for `window_id`, rejecting invalid XID `0`.
     pub(crate) fn new(window_id: u32) -> Option<Self> {
@@ -86,13 +86,13 @@ impl X11AppMenuState {
 
     /// Drops local announcement tracking without issuing X11 `DeleteProperty` calls (used when
     /// the X11 window has already been destroyed externally).
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     pub(crate) fn discard_announced(&mut self) {
         self.announced = None;
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod native {
     use winit::platform::x11::{WindowExtX11, X11ConnectionHandle};
 
@@ -151,7 +151,7 @@ mod native {
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(unused_imports))]
 pub(crate) use native::X11AppMenu;
 

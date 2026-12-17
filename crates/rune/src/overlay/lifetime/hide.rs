@@ -233,7 +233,7 @@ impl OverlayCore {
                     crate::platform::ime::cancel(window);
                     window.set_ime_allowed(false);
                 }
-                #[cfg(x11)]
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 if let Some(x11) = &self.x11 { x11.hide(); }
                 #[cfg(target_os = "windows")]
                 {
@@ -272,7 +272,7 @@ impl OverlayCore {
                 self.drop_hidden_images(app);
                 surface_destroyed = true;
             }
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Backing::Xwayland(_) => {
                 self.wayland_resize.step(sizing::WaylandResizeEvent::Reset);
                 self.surface.take_live();

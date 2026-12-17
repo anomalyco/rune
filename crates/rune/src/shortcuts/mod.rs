@@ -15,9 +15,9 @@ mod service;
 mod macos;
 #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 mod windows;
-#[cfg(all(feature = "desktop-shell", target_os = "linux", x11))]
+#[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "x11"))]
 mod x11;
-#[cfg(all(feature = "desktop-shell", any(all(target_os = "linux", x11), test)))]
+#[cfg(all(feature = "desktop-shell", any(all(target_os = "linux", feature = "x11"), test)))]
 mod x11_repeat;
 #[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "dbus"))]
 mod wayland;
@@ -155,7 +155,7 @@ fn open_linux_backend<T>(
 /// Number of keycodes to request from X11 `GetKeyboardMapping` without `u8` overflow or
 /// underflow when a server reports degenerate bounds (`min_keycode == 0 && max_keycode == 255` or
 /// `max_keycode < min_keycode`).
-#[cfg(any(test, all(target_os = "linux", x11)))]
+#[cfg(any(test, all(target_os = "linux", feature = "x11")))]
 pub(super) fn x11_keyboard_mapping_count(min_keycode: u8, max_keycode: u8) -> u8 {
     if max_keycode < min_keycode {
         return 0;
@@ -166,7 +166,7 @@ pub(super) fn x11_keyboard_mapping_count(min_keycode: u8, max_keycode: u8) -> u8
 
 /// Keycodes mapped to `XK_Num_Lock` (`0xff7f`) in an X11 `GetKeyboardMapping` reply, guarding
 /// against `keysyms_per_keycode == 0` (`chunks(0)` panic) and `u8` keycode addition overflow.
-#[cfg(any(test, all(target_os = "linux", x11)))]
+#[cfg(any(test, all(target_os = "linux", feature = "x11")))]
 pub(super) fn x11_numlock_keycodes(
     min_keycode: u8,
     keysyms_per_keycode: u8,
@@ -194,7 +194,7 @@ pub(super) fn x11_numlock_keycodes(
 
 /// Modifier mask bits for any of the 8 X11 modifier rows containing a NumLock keycode, guarding
 /// against `keycodes_per_modifier == 0` and shift overflow on malformed server replies.
-#[cfg(any(test, all(target_os = "linux", x11)))]
+#[cfg(any(test, all(target_os = "linux", feature = "x11")))]
 pub(super) fn x11_numlock_mask(
     numcodes: &[u8],
     keycodes_per_modifier: u8,
@@ -231,7 +231,7 @@ fn cached_linux_env() -> &'static CachedLinuxEnv {
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(all(feature = "desktop-shell", any(x11, feature = "dbus"))), allow(unused_variables))]
+#[cfg_attr(not(all(feature = "desktop-shell", any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), feature = "dbus"))), allow(unused_variables))]
 fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
     let cached = cached_linux_env();
     let env = LinuxEnv {
@@ -250,9 +250,9 @@ fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutErr
             { Err(ShortcutError::Unsupported) }
         },
         || {
-            #[cfg(all(feature = "desktop-shell", x11))]
+            #[cfg(all(feature = "desktop-shell", unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             { Ok(Box::new(x11::Native::new(sink.clone())?) as NativeBackend) }
-            #[cfg(not(all(feature = "desktop-shell", x11)))]
+            #[cfg(not(all(feature = "desktop-shell", unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
             { Err(ShortcutError::Unsupported) }
         },
     )

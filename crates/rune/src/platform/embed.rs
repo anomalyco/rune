@@ -781,7 +781,7 @@ mod android;
 #[cfg(target_os = "android")]
 pub(crate) use android::create_android_surface;
 
-#[cfg(desktop_embed)]
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))))]
 mod desktop;
 
 #[cfg(all(test, target_os = "macos"))]

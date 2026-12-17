@@ -40,7 +40,7 @@ pub(crate) fn live_gpu() -> Result<Arc<Gpu>, PopupFallbackReason> {
 
 /// Maximum 2D surface dimension supported by the currently live shared GPU device (falling back to
 /// 8192 when no GPU is currently attached).
-#[cfg(any(target_os = "windows", x11))]
+#[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 pub(crate) fn live_max_texture_dim() -> u32 {
     let gpu = crate::render::live_surface_gpu();
     crate::window::max_surface_dim(gpu.as_deref())

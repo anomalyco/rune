@@ -1,8 +1,10 @@
-//! Emits build-time target cfgs (`desktop_embed`, `x11` / `wayland_only`), `RUNE_BUILD_REV`, and
-//! `RUNE_DYLIB_ABI_FINGERPRINT`.
+#![forbid(unsafe_code)]
+
+//! Emits `RUNE_BUILD_REV` and `RUNE_DYLIB_ABI_FINGERPRINT` for `devtools`-enabled `rune` builds.
 //!
-//! Built-in WGSL shader minification, assembly, and DXBC/metallib hash verification live in
-//! `crates/rune-render/build.rs`; WGSL ABI constants live in `crates/rune-paint/build.rs`.
+//! Kept in `rune-preview` (gated behind `rune`'s `devtools` feature, with `rune-preview/hot`
+//! enabled by `rune/hot`) so lean `default-features = false` apps skip compiling a workspace
+//! build script altogether.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -11,9 +13,6 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     rune_build_rev();
     rune_dylib_abi_fingerprint();
-    x11_cfg();
-    desktop_embed_cfg();
-    println!("cargo::rustc-check-cfg=cfg(rune_wasm_split)");
 }
 
 fn env(key: &str) -> OsString {
@@ -46,7 +45,11 @@ fn rune_build_rev() {
 
     let manifest_dir = PathBuf::from(env("CARGO_MANIFEST_DIR"));
     let rev = read_git_head_rev(&manifest_dir, track_git_head)
-        .or_else(|| track_git_head.then(|| git_head_rev(&manifest_dir, true)).flatten())
+        .or_else(|| {
+            track_git_head
+                .then(|| git_head_rev(&manifest_dir, true))
+                .flatten()
+        })
         .or_else(|| cargo_git_checkout_rev(&manifest_dir))
         .unwrap_or_default();
     println!("cargo::rustc-env=RUNE_BUILD_REV={rev}");
@@ -55,6 +58,11 @@ fn rune_build_rev() {
 /// Emits a non-empty compile-time compiler, target, and profile fingerprint for
 /// `rune::hot::RUNE_DYLIB_ABI_HASH` so host binaries and hot-reloaded `cdylib` modules verify
 /// exact toolchain and build-flag identity even when `RUNE_DYLIB_RUSTC_TAG` is unset.
+///
+/// Because this build script runs for `rune-preview`, `OPT_LEVEL` and `DEBUG` reflect
+/// `rune-preview`'s profile settings (mirrored with `rune` in the workspace `Cargo.toml`).
+/// Downstream callers with custom per-package `opt-level` or `debug` overrides on `rune` should
+/// set `RUNE_DYLIB_RUSTC_TAG` or mirror the same override on `rune-preview`.
 ///
 /// Skips spawning `rustc -Vv` when `feature = "hot"` is disabled (or on `wasm32`, where
 /// `hot::slot` is not compiled).
@@ -115,7 +123,9 @@ fn read_git_head_rev(dir: &Path, watch_head: bool) -> Option<String> {
     let symref = head.strip_prefix("ref:")?.trim();
     if symref.is_empty()
         || symref.starts_with('/')
-        || symref.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || symref
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
         return None;
     }
@@ -216,34 +226,4 @@ fn cargo_git_checkout_rev(dir: &Path) -> Option<String> {
         }
     }
     None
-}
-
-/// Linux and the BSDs: a Unix target that is neither Apple's nor Android.
-fn unix_desktop() -> bool {
-    let os = env("CARGO_CFG_TARGET_OS");
-    std::env::var_os("CARGO_CFG_UNIX").is_some()
-        && !["macos", "ios", "android"].iter().any(|o| os == *o)
-}
-
-/// `cfg(desktop_embed)`: Windows, Linux and the BSDs, where `embed::LayerHost` draws into a
-/// native window by its raw handle (Apple and Android have their own layer and window paths).
-fn desktop_embed_cfg() {
-    println!("cargo::rustc-check-cfg=cfg(desktop_embed)");
-    let windows = env("CARGO_CFG_TARGET_OS") == "windows";
-    if env("CARGO_CFG_TARGET_ARCH") != "wasm32" && (windows || unix_desktop()) {
-        println!("cargo::rustc-cfg=desktop_embed");
-    }
-}
-
-/// `cfg(x11)`: a Linux or BSD build with the `x11` feature, where X11 windows, overlays,
-/// shortcuts, pointer queries and arboard's clipboard are compiled in. `cfg(wayland_only)`: the
-/// same targets without it, Wayland only, with the clipboard on Wayland data-control (Cargo.toml, `x11`).
-fn x11_cfg() {
-    println!("cargo::rustc-check-cfg=cfg(x11)");
-    println!("cargo::rustc-check-cfg=cfg(wayland_only)");
-    if unix_desktop() {
-        let x11 = std::env::var_os("CARGO_FEATURE_X11").is_some();
-        let cfg = if x11 { "x11" } else { "wayland_only" };
-        println!("cargo::rustc-cfg={cfg}");
-    }
 }

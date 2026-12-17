@@ -18,7 +18,7 @@
 use crate::render::cpu_boot::{ScrollBlit, UploadPlan};
 #[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowExtWayland;
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(target_os = "linux", feature = "x11"))]
 use winit::platform::x11::WindowExtX11;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use winit::window::Window;
@@ -29,7 +29,7 @@ pub(crate) mod fake;
 pub(crate) mod macos;
 #[cfg(target_os = "linux")]
 mod wayland;
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(target_os = "linux", feature = "x11"))]
 mod x11;
 
 /// The buffer a frame is painted into: B, G, R, A bytes, `stride` from one row to the next,
@@ -117,11 +117,11 @@ impl<'a> Put<'a> {
 // Without the `x11` feature a test build's only other variant is the small `Fake`; one `Frames`
 // per window, so the size difference costs nothing worth a box.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[cfg_attr(all(test, wayland_only), allow(clippy::large_enum_variant))]
+#[cfg_attr(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")), allow(clippy::large_enum_variant))]
 pub(crate) enum Frames {
     #[cfg(target_os = "linux")]
     Wayland(wayland::Frames),
-    #[cfg(all(target_os = "linux", x11))]
+    #[cfg(all(target_os = "linux", feature = "x11"))]
     X11(x11::Frames),
     #[cfg(target_os = "macos")]
     MacOs(macos::Frames),
@@ -173,7 +173,7 @@ impl Frames {
             )
             .map(Frames::Wayland);
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let (Some(xwin), Some(visual)) = (window.x11_window_id(), window.x11_visual_id()) {
             return x11::Frames::new(xwin, visual, alpha).map(Frames::X11);
         }
@@ -238,7 +238,7 @@ impl Frames {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.has_alpha(),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.has_alpha(),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.has_alpha(),
@@ -253,7 +253,7 @@ impl Frames {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.begin(size),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.begin(size),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.begin(size),
@@ -267,7 +267,7 @@ impl Frames {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.stride(),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.stride(),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.stride(),
@@ -282,7 +282,7 @@ impl Frames {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.painted_size(),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.painted_size(),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.painted_size(),
@@ -296,7 +296,7 @@ impl Frames {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.present(put),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.present(put),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.present(put),
@@ -309,11 +309,11 @@ impl Frames {
     /// Expose; the server keeps nothing of a window that was covered or not yet mapped).
     /// `wait`: every request the display has had so far is answered first (a round trip).
     #[cfg(target_os = "linux")]
-    #[cfg_attr(not(x11), allow(unused_variables))]
+    #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(unused_variables))]
     pub(crate) fn exposed(&mut self, wait: bool) -> bool {
         match self {
             Frames::Wayland(_) => false,
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Frames::X11(frames) => frames.exposed(wait),
             #[cfg(test)]
             Frames::Fake(_) => false,
@@ -326,7 +326,7 @@ impl Frames {
     pub(crate) fn commit(&self) {
         match self {
             Frames::Wayland(frames) => frames.commit(),
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Frames::X11(_) => {}
             #[cfg(test)]
             Frames::Fake(_) => {}
@@ -339,7 +339,7 @@ impl Frames {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.forget(),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.forget(),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.forget(),
@@ -353,9 +353,9 @@ impl Frames {
     /// server has every frame sent so far, so what the driver's connection draws lands after
     /// them. Wayland: one connection, nothing to wait for.
     #[cfg(target_os = "linux")]
-    #[cfg_attr(not(x11), allow(unused_mut))]
+    #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(unused_mut))]
     pub(crate) fn retire(mut self) -> Retired {
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let Frames::X11(frames) = &mut self { frames.exposed(true); }
         Retired(self)
     }
@@ -366,7 +366,7 @@ impl Frames {
     fn explicit_sync(&self) -> bool {
         match self {
             Frames::Wayland(frames) => frames.explicit_sync(),
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Frames::X11(_) => false,
             #[cfg(all(test, target_os = "linux"))]
             Frames::Fake(frames) => frames.explicit_sync,
@@ -384,7 +384,7 @@ impl Frames {
         match self {
             #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.last(),
-            #[cfg(all(target_os = "linux", x11))]
+            #[cfg(all(target_os = "linux", feature = "x11"))]
             Frames::X11(frames) => frames.last(),
             #[cfg(target_os = "macos")]
             Frames::MacOs(frames) => frames.last(),
@@ -395,7 +395,7 @@ impl Frames {
 }
 
 /// The smallest rectangle around `rects`, cut to `size`; None when it's empty.
-#[cfg_attr(not(any(test, x11, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "macos")), allow(dead_code))]
 fn bounds(rects: &[[u32; 4]], size: (u32, u32)) -> Option<[u32; 4]> {
     let all = rects.iter().fold([u32::MAX, u32::MAX, 0, 0], |u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]);
     let cut = [all[0].min(size.0), all[1].min(size.1), all[2].min(size.0), all[3].min(size.1)];

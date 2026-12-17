@@ -50,7 +50,7 @@ pub(crate) fn encode_x11_aspect_ratio(ratio: (f32, f32)) -> Option<(i32, i32)> {
     Some((nw / g, nh / g))
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod native {
     use winit::platform::x11::WindowExtX11;
 
@@ -63,7 +63,7 @@ mod native {
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(crate) use native::set_aspect_ratio;
 
 #[cfg(test)]

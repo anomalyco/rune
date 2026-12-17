@@ -1,5 +1,5 @@
 //! Desktop raw-window-handle attachment for [`LayerHost`]: Win32 `HWND` on Windows, and Xlib,
-//! Xcb, or Wayland surfaces on Linux and the BSDs (`cfg(desktop_embed)`).
+//! Xcb, or Wayland surfaces on Linux and the BSDs.
 //!
 //! Designed for hosts that own both the native window and the OS event loop (such as CLAP and
 //! VST3 audio plugin editors): Rune never starts or blocks on an event loop, shares a single

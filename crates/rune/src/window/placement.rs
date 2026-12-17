@@ -418,7 +418,7 @@ impl PlacementWatch {
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn monitor_work_area_for(
     monitor: &winit::monitor::MonitorHandle,
-    #[cfg_attr(not(x11), allow(unused_variables))] wayland: bool,
+    #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(unused_variables))] wayland: bool,
 ) -> ((i32, i32), (u32, u32)) {
     let fallback = ((monitor.position().x, monitor.position().y), (monitor.size().width, monitor.size().height));
     #[cfg(target_os = "macos")]
@@ -430,7 +430,7 @@ fn monitor_work_area_for(
     {
         crate::platform::win32::work_area(monitor).unwrap_or(fallback)
     }
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     {
         if wayland {
             fallback
@@ -438,7 +438,7 @@ fn monitor_work_area_for(
             crate::platform::x11::wm_state::work_area(fallback.0, fallback.1).unwrap_or(fallback)
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", x11)))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
     {
         fallback
     }
@@ -492,12 +492,12 @@ pub(in crate::window) fn sample_native_placement(
     let display = monitor
         .as_ref()
         .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height)));
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     let wayland = {
         use winit::platform::wayland::WindowExtWayland;
         window.is_wayland()
     };
-    #[cfg(not(x11))]
+    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
     let wayland = false;
     let work_area = monitor.as_ref().map(|m| monitor_work_area_for(m, wayland));
     Some(WindowPlacement {
@@ -749,7 +749,7 @@ pub(in crate::window) fn should_center_on_create(
 /// extents are not yet available (exact for borderless windows, approximate by frame borders for
 /// server-decorated windows).
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-#[cfg_attr(not(any(x11, test)), allow(dead_code))]
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
 pub(in crate::window) fn centered_physical_position(
     inner_size: Option<Size>,
     min_inner_size: Option<Size>,

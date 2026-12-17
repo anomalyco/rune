@@ -128,7 +128,7 @@ impl DisplayId {
         let native = { use winit::platform::macos::MonitorHandleExtMacOS; Some(NativeDisplayId::MacOS(monitor.native_id())) };
         #[cfg(target_os = "windows")]
         let native = { use winit::platform::windows::MonitorHandleExtWindows; Some(NativeDisplayId::Windows(monitor.hmonitor())) };
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let native = Some(if _wayland {
             use winit::platform::wayland::MonitorHandleExtWayland;
             NativeDisplayId::Wayland(monitor.native_id())
@@ -137,7 +137,7 @@ impl DisplayId {
             NativeDisplayId::X11Crtc(monitor.native_id())
         });
         // Without the `x11` feature every Linux/BSD monitor is a Wayland output.
-        #[cfg(wayland_only)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
         let native = { use winit::platform::wayland::MonitorHandleExtWayland; Some(NativeDisplayId::Wayland(monitor.native_id())) };
         #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
         let native = None;

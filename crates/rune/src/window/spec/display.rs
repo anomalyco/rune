@@ -27,7 +27,7 @@ impl PlaceRequest {
                 |id| crate::DisplayTarget::Native(crate::NativeDisplayId::MacOS(id))); }
             #[cfg(target_os = "windows")]
             { request.pointer = crate::platform::win32::pointer_position(); }
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             { request.pointer = crate::platform::x11::overlay::pointer_position(); }
         }
         request
@@ -124,7 +124,7 @@ impl Display {
         {
             return work;
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if matches!(
             self.native_id(),
             Some(crate::NativeDisplayId::X11Crtc(_) | crate::NativeDisplayId::X11Output(_))
