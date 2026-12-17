@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use super::buffer::UnicodeBuffer;
 use super::context::OuterContext;
-use super::digest::{FirstGlyphDigest, NO_DIGEST, hash_gsub};
+use super::digest::{DigestKind, FirstGlyphDigest, NO_DIGEST, hash_gsub};
 use super::features::Feature;
 use super::gsub::Gsub;
 use super::layout::{GlyphInfo, LookupEntry};
@@ -221,7 +221,7 @@ fn digest_exact_containment_and_fallback_bounds() {
     // Direct call with wrong expected kind -> None.
     let gsub_ok = Gsub::parse(&raw_direct).unwrap();
     let hdr = gsub_ok.layout.lookup(0).unwrap();
-    assert_eq!(FirstGlyphDigest::try_build(&hdr, GSUB_EXTENSION, GSUB_CONTEXT, false), None);
+    assert_eq!(FirstGlyphDigest::try_build(&hdr, GSUB_EXTENSION, GSUB_CONTEXT, DigestKind::Context), None);
 }
 
 #[test]
