@@ -859,6 +859,13 @@ fn cpu_effects_and_sim_uniform_stay_finite_on_degenerate_inputs() {
             }
         }
     }
+    let huge = ElectricParams { style: ElectricStyle::Border, amplitude: 1e38, glow: 20.0, ..Default::default() };
+    data.clear();
+    cpu::electric(&huge, card(), 0.5, 3, false, &mut data);
+    assert!(data.iter().flatten().all(|v| v.is_finite()), "blur3 f64 sum at 1e38");
+    data.clear();
+    cpu::embers(&FireParams::default(), card().rect, 4.0, 0.5, 813_096_354, &mut data);
+    cpu::sparkles(&SparkleParams::default(), card().rect, 0.5, 813_096_354, false, &mut data);
 
     for (t, life, burst) in [(f32::NAN, 1.0, None), (f32::INFINITY, 1.0, None), (0.5, 0.0, None), (0.5, -1.0, None), (0.5, f32::NAN, None), (0.5, 1.0, Some(f32::NAN))] {
         data.clear();
@@ -911,15 +918,18 @@ fn pack_motion_samples_and_time_helpers_guard_non_finite_inputs() {
         assert!(l.pack().is_none() && !l.is_animating(), "{l:?}");
     }
     let bad_windows = [
-        Fx::pulse(PulseParams { style: PulseStyle::Ripple { at: [0.0; 2] }, t0: 0.0, duration: 0.0, ..Default::default() }).on(card()),
+        Fx::pulse(PulseParams { style: PulseStyle::Ripple { at: [0.0; 2] }, t0: 0.0, duration: 0.0, ..Default::default() }).on(card()).at(-1.0),
         Fx::pulse(PulseParams { style: PulseStyle::Ripple { at: [0.0; 2] }, t0: f32::NAN, duration: 1.0, ..Default::default() }).on(card()),
         Fx::pulse(PulseParams { style: PulseStyle::Ping { from: [0.0; 2], dir: [1.0, 0.0], travel: 10.0 }, t0: 0.0, duration: f32::INFINITY, ..Default::default() }).on(card()).at(0.5),
+        Fx::pulse(PulseParams { style: PulseStyle::Ping { from: [0.0; 2], dir: [1.0, 0.0], travel: 10.0 }, t0: 0.0, duration: f32::NAN, ..Default::default() }).on(card()).at(-1.0),
+        Fx::pulse(PulseParams { style: PulseStyle::Ping { from: [0.0; 2], dir: [1.0, 0.0], travel: 10.0 }, t0: 0.0, duration: 0.0, repeat: f32::INFINITY, ..Default::default() }).on(card()),
         Fx::electric(ElectricParams { zap: Some(f32::NAN), ..Default::default() }).on(card()).at(0.1),
         Fx::distort(DistortParams::shockwave([0.0; 2], 0.0)).on(card()).at(f32::NAN),
+        Fx::distort(DistortParams::Shockwave { at: [0.0; 2], reach: 10.0, width: 2.0, amount: 1.0, chroma: 0.0, t0: 0.0, duration: f32::INFINITY }).on(card()),
         Fx::sparkles(SparkleParams { burst: Some(0.0), life: -0.05, ..Default::default() }).on(card()).at(0.01),
     ];
     for l in bad_windows {
-        assert!(l.pack().is_none(), "{l:?}");
+        assert!(l.pack().is_none() && !l.is_animating(), "{l:?}");
     }
 
     let id = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];

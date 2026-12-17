@@ -108,7 +108,7 @@ pub(crate) fn embers(p: &FireParams, rect: Rect, radius: f32, t: f32, seed: u32,
         if !life.is_finite() || life <= 0.0 {
             continue;
         }
-        let tau = t / life + u01(hk0 + 1);
+        let tau = t / life + u01(hk0.wrapping_add(1));
         if !tau.is_finite() {
             continue;
         }
@@ -116,25 +116,25 @@ pub(crate) fn embers(p: &FireParams, rect: Rect, radius: f32, t: f32, seed: u32,
         let a = tau - kk;
         let hk = hu(hk0, kk as i32 as u32);
         let age = a * life;
-        let x0 = rx + radius * 0.6 + (rw - radius * 1.2) * u01(hk + 2);
-        let y0 = ry - height * (0.1 + 0.45 * u01(hk + 3));
-        let v0 = -rise * (1.0 + 0.8 * u01(hk + 4));
+        let x0 = rx + radius * 0.6 + (rw - radius * 1.2) * u01(hk.wrapping_add(2));
+        let y0 = ry - height * (0.1 + 0.45 * u01(hk.wrapping_add(3)));
+        let v0 = -rise * (1.0 + 0.8 * u01(hk.wrapping_add(4)));
         let vt = -rise * 0.32;
         let ek = (-k * age).exp();
         let y = y0 + vt * age + (v0 - vt) * (1.0 - ek) / k;
         let vy = vt + (v0 - vt) * ek;
-        let sway = 2.5 + 5.0 * u01(hk + 5);
-        let fq = 3.0 + 4.0 * u01(hk + 6);
-        let ph = TAU * u01(hk + 7);
-        let drift = (u01(hk + 8) - 0.5) * 14.0;
+        let sway = 2.5 + 5.0 * u01(hk.wrapping_add(5));
+        let fq = 3.0 + 4.0 * u01(hk.wrapping_add(6));
+        let ph = TAU * u01(hk.wrapping_add(7));
+        let drift = (u01(hk.wrapping_add(8)) - 0.5) * 14.0;
         let settle = (-age * 3.0).exp();
         let grow = 1.0 - settle;
         let (sin, cos) = (age * fq + ph).sin_cos();
         let x = x0 + drift * age + sway * sin * grow;
         let vx = drift + sway * (cos * fq * grow + sin * 3.0 * settle);
-        let sz = size0 * (0.5 + 0.8 * u01(hk + 9)) * (1.0 - 0.4 * a);
+        let sz = size0 * (0.5 + 0.8 * u01(hk.wrapping_add(9))) * (1.0 - 0.4 * a);
         let attack = (age / 0.05).clamp(0.0, 1.0);
-        let temp = (-age / (life * 0.42)).exp() * (1.0 - a * a) * (0.8 + 0.3 * u01(hk + 10)) * attack;
+        let temp = (-age / (life * 0.42)).exp() * (1.0 - a * a) * (0.8 + 0.3 * u01(hk.wrapping_add(10))) * attack;
         if !temp.is_finite() || temp < 0.004 {
             continue;
         }
@@ -193,11 +193,11 @@ pub(crate) fn sparkles(p: &SparkleParams, rect: Rect, t: f32, seed: u32, reduced
         let (hk, age, life) = match p.burst {
             Some(t0) => {
                 let life = p.life * BURST_LIFE * (0.7 + 0.6 * u01(h0));
-                (h0, t - t0 - SPARKLE_STAGGER * u01(h0 + 1), life)
+                (h0, t - t0 - SPARKLE_STAGGER * u01(h0.wrapping_add(1)), life)
             }
             None if reduced => {
                 // Still: a fixed handful, lit at rest.
-                if u01(h0 + 9) > 0.6 {
+                if u01(h0.wrapping_add(9)) > 0.6 {
                     continue;
                 }
                 (h0, 0.5, 1.0)
@@ -205,11 +205,11 @@ pub(crate) fn sparkles(p: &SparkleParams, rect: Rect, t: f32, seed: u32, reduced
             None => {
                 // Each cycle: lit for `life`, then dark for a while, so the stars take turns.
                 let life = p.life * (0.7 + 0.6 * u01(h0));
-                let cycle = life * (1.5 + 0.8 * u01(h0 + 2));
+                let cycle = life * (1.5 + 0.8 * u01(h0.wrapping_add(2)));
                 if !cycle.is_finite() || cycle <= 0.0 {
                     continue;
                 }
-                let tau = t / cycle + u01(h0 + 1);
+                let tau = t / cycle + u01(h0.wrapping_add(1));
                 if !tau.is_finite() {
                     continue;
                 }
@@ -222,28 +222,28 @@ pub(crate) fn sparkles(p: &SparkleParams, rect: Rect, t: f32, seed: u32, reduced
         }
         let a = (age / life).clamp(0.0, 1.0);
         // Around the shape: a point on its outline, pushed out into the margin.
-        let th = TAU * u01(hk + 2);
+        let th = TAU * u01(hk.wrapping_add(2));
         let (dy, dx) = th.sin_cos();
         let edge = 1.0 / (dx.abs() / hw.max(1.0)).max(dy.abs() / hh.max(1.0));
-        let mut out = margin * (0.15 + 0.85 * u01(hk + 3));
+        let mut out = margin * (0.15 + 0.85 * u01(hk.wrapping_add(3)));
         if p.burst.is_some() && !reduced {
             out *= 0.35 + 0.65 * (1.0 - (-age * 5.0).exp());
         }
         let pos = [cx + dx * (edge + out), cy + dy * (edge + out)];
-        let v = u01(hk + 4);
+        let v = u01(hk.wrapping_add(4));
         let size = size0 * (0.45 + 0.9 * v * v);
         let (sc, env) = if reduced {
             (1.0, (PI * a).sin() * 0.7)
         } else {
-            let fq = 5.0 + 4.0 * u01(hk + 5);
-            let tw = 0.5 + 0.5 * (TAU * fq * age + TAU * u01(hk + 6)).sin();
+            let fq = 5.0 + 4.0 * u01(hk.wrapping_add(5));
+            let tw = 0.5 + 0.5 * (TAU * fq * age + TAU * u01(hk.wrapping_add(6))).sin();
             (star_scale(a), 1.0 - 0.3 * tw * tw)
         };
         if !(sc * env).is_finite() || sc * env < 0.01 {
             continue;
         }
-        let spin = if reduced { 0.0 } else { (u01(hk + 7) - 0.5) * 1.2 * age };
-        let ang = (u01(hk + 8) - 0.5) * 0.35 + spin;
+        let spin = if reduced { 0.0 } else { (u01(hk.wrapping_add(7)) - 0.5) * 1.2 * age };
+        let ang = (u01(hk.wrapping_add(8)) - 0.5) * 0.35 + spin;
         let (sa, ca) = ang.sin_cos();
         let q0 = [pos[0], pos[1], size * sc, env];
         let q1 = [ca, sa, 0.0, 0.0];
@@ -334,7 +334,7 @@ pub(crate) fn metaballs(p: &MetaballParams, rect: Rect, t: f32, seed: u32, data:
         let x = tt + k as f32 * 7.3;
         let wx = gnoise(x, 1.5, 0, h) * 0.5;
         let wy = gnoise(x, 4.5, 0, h.wrapping_add(5)) * 0.5;
-        let r = fin(size * short * (0.7 + 0.6 * u01(h + 2)), 0.0);
+        let r = fin(size * short * (0.7 + 0.6 * u01(h.wrapping_add(2))), 0.0);
         data.push([fin(rx + rw * (base[0] + wx), 0.0), fin(ry + rh * (base[1] + wy), 0.0), r, (k % colors) as f32]);
     }
 }

@@ -22,18 +22,22 @@ impl FxLayer {
         match &self.fx {
             Fx::Glow(p) => (p.breathe > 0.0 && !rm) || p.style == GlowStyle::Aura && p.aura_speed > 0.0 && !rm,
             Fx::Pulse(p) => match p.style {
-                PulseStyle::Ping { .. } => p.repeat > 0.0 || t < p.t0 + p.duration * PING_LIFE,
-                PulseStyle::Ripple { .. } => t < p.t0 + p.duration,
+                PulseStyle::Ping { .. } => {
+                    (p.repeat.is_finite() && p.repeat > 0.0) || before_end(t, p.t0, p.duration * PING_LIFE)
+                }
+                PulseStyle::Ripple { .. } => before_end(t, p.t0, p.duration),
                 _ => !rm,
             },
-            Fx::Distort(DistortParams::Shockwave { t0, duration, .. }) => t < t0 + duration,
+            Fx::Distort(DistortParams::Shockwave { t0, duration, .. }) => before_end(t, *t0, *duration),
             Fx::Distort(DistortParams::Lens(_)) => false,
             Fx::Distort(DistortParams::ChromaSplit { glitch, .. }) => *glitch > 0.0 && !rm,
             Fx::MotionBlur(_, s) => s.is_moving(),
             Fx::Grain(g) => g.fps > 0.0 && !rm,
             Fx::Fill(p) => p.animates() && !rm,
-            Fx::Electric(ElectricParams { zap: Some(t0), .. }) => t < t0 + ElectricParams::ZAP_LIFE,
-            Fx::Sparkles(p @ SparkleParams { burst: Some(t0), .. }) => t < t0 + p.burst_life(),
+            Fx::Electric(ElectricParams { zap: Some(t0), .. }) => before_end(t, *t0, ElectricParams::ZAP_LIFE),
+            Fx::Sparkles(p @ SparkleParams { burst: Some(t0), .. }) => {
+                p.life.is_finite() && p.life > 0.0 && before_end(t, *t0, p.burst_life())
+            }
             _ => !rm,
         }
     }
@@ -75,14 +79,26 @@ fn empty(x: f32) -> bool {
     x.is_nan() || x <= 0.0
 }
 
+/// Inclusive end `t0 + len` of a finite, positive-length one-shot window, or `None` if invalid.
+#[inline]
+fn window_end(t0: f32, len: f32) -> Option<f32> {
+    if !t0.is_finite() || !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    let end = t0 + len;
+    end.is_finite().then_some(end)
+}
+
 /// Whether `t` lies inside a finite, positive-length one-shot window `[t0, t0 + len]`.
 #[inline]
 fn in_window(t: f32, t0: f32, len: f32) -> bool {
-    if !t.is_finite() || !t0.is_finite() || !len.is_finite() || len <= 0.0 {
-        return false;
-    }
-    let end = t0 + len;
-    end.is_finite() && t >= t0 && t <= end
+    t.is_finite() && window_end(t0, len).is_some_and(|end| t >= t0 && t <= end)
+}
+
+/// Whether a finite, positive-length one-shot window has not yet ended at finite time `t`.
+#[inline]
+fn before_end(t: f32, t0: f32, len: f32) -> bool {
+    t.is_finite() && window_end(t0, len).is_some_and(|end| t < end)
 }
 
 /// A ping's life in multiples of its duration: the head arrives at 1, then blooms and cools.

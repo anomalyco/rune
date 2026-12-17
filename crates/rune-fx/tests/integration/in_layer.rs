@@ -939,6 +939,7 @@ fn write_demo_still() {
     std::fs::write(path, encoded).unwrap();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn set_layer_backdrop_preserves_source_texture_view() {
     let Some(gpu) = Gpu::test_headless() else { return };
