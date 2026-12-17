@@ -17,6 +17,7 @@ pub struct SystemSubstitutionPrefs {
     pub smart_quotes: bool,
     pub smart_dashes: bool,
     pub text_replacement: bool,
+    pub smart_period: bool,
 }
 
 #[doc(hidden)]

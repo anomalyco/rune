@@ -139,6 +139,16 @@ impl NSSpellChecker {
         from_objc_bool(ok)
     }
 
+    /// Returns `true` if automatic double-space period substitution is enabled system-wide
+    /// (`NSAutomaticPeriodSubstitutionEnabled`).
+    #[inline]
+    pub fn is_automatic_period_substitution_enabled() -> bool {
+        let cls = class!(NSSpellChecker);
+        // SAFETY: Standard `NSSpellChecker` class getter (macOS 10.12+).
+        let ok: BOOL = unsafe { msg_send![cls, isAutomaticPeriodSubstitutionEnabled] };
+        from_objc_bool(ok)
+    }
+
     /// Returns the user's text-replacement dictionary (`NSDictionary<NSString, NSString>`).
     #[cfg(feature = "foundation")]
     #[inline]

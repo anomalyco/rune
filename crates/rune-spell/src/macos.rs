@@ -349,6 +349,7 @@ pub(super) fn system_substitution_prefs() -> crate::SystemSubstitutionPrefs {
         smart_quotes: NSSpellChecker::is_automatic_quote_substitution_enabled(),
         smart_dashes: NSSpellChecker::is_automatic_dash_substitution_enabled(),
         text_replacement: NSSpellChecker::is_automatic_text_replacement_enabled(),
+        smart_period: NSSpellChecker::is_automatic_period_substitution_enabled(),
     }
 }
 

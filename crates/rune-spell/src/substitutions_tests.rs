@@ -32,6 +32,7 @@ fn test_override_guards_restore_previous_state_on_drop() {
             smart_quotes: true,
             smart_dashes: true,
             text_replacement: true,
+            smart_period: true,
         });
         assert_eq!(
             system_substitution_prefs(),
@@ -39,6 +40,7 @@ fn test_override_guards_restore_previous_state_on_drop() {
                 smart_quotes: true,
                 smart_dashes: true,
                 text_replacement: true,
+                smart_period: true,
             }
         );
     }

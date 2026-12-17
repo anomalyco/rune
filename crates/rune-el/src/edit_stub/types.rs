@@ -546,16 +546,18 @@ pub struct TextSubstitutions {
     pub smart_quotes: bool,
     pub smart_dashes: bool,
     pub text_replacement: bool,
+    pub smart_period: bool,
 }
 
 impl TextSubstitutions {
-    pub const NONE: Self = Self { smart_quotes: false, smart_dashes: false, text_replacement: false };
-    pub const PROSE: Self = Self { smart_quotes: true, smart_dashes: true, text_replacement: true };
+    pub const NONE: Self = Self { smart_quotes: false, smart_dashes: false, text_replacement: false, smart_period: false };
+    pub const PROSE: Self = Self { smart_quotes: true, smart_dashes: true, text_replacement: true, smart_period: true };
     pub const ALL: Self = Self::PROSE;
-    pub const fn any(self) -> bool { self.smart_quotes || self.smart_dashes || self.text_replacement }
+    pub const fn any(self) -> bool { self.smart_quotes || self.smart_dashes || self.text_replacement || self.smart_period }
     pub const fn with_smart_quotes(mut self, on: bool) -> Self { self.smart_quotes = on; self }
     pub const fn with_smart_dashes(mut self, on: bool) -> Self { self.smart_dashes = on; self }
     pub const fn with_text_replacement(mut self, on: bool) -> Self { self.text_replacement = on; self }
+    pub const fn with_smart_period(mut self, on: bool) -> Self { self.smart_period = on; self }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -691,6 +691,7 @@ impl RuntimeCore {
         let node_is_secure = self.tree.node_is_secure(i);
         match step {
             Step::Down { clicks, mods, touch, .. } => {
+                self.edit.pending_period_space = None;
                 let was_composing = match access(app.states()) {
                     Some(e) => e.preedit().is_some(),
                     None => {

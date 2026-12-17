@@ -207,6 +207,7 @@ macro_rules! stub_voids {
         #[doc(hidden)] pub clear_secret_request: bool,
         #[doc(hidden)] pub kill_buffer: rune_core::zeroize::Zeroizing<String>,
         #[doc(hidden)] pub key_cause_override: Option<crate::InputCause>,
+        #[doc(hidden)] pub pending_period_space: Option<crate::runtime::input::keys::smart_period::PendingPeriodSpace>,
         #[doc(hidden)] pub clipboard: Option<crate::clipboard::MemoryClipboard>,
         preserve_shared_input_pool: bool,
     }
@@ -262,6 +263,7 @@ macro_rules! stub_voids {
                 clear_secret_request: false,
                 kill_buffer: rune_core::zeroize::Zeroizing::new(String::new()),
                 key_cause_override: None,
+                pending_period_space: None,
                 clipboard: None,
                 preserve_shared_input_pool: false,
             }
@@ -271,6 +273,7 @@ macro_rules! stub_voids {
             crate::el::InputSpec::clear_pool();
             crate::runtime::rest::shrink_map(&mut self.input_scroll, 16);
             self.reflow_caret = None;
+            self.pending_period_space = None;
         }
 
         #[inline]

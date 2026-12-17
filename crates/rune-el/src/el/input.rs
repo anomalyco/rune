@@ -446,6 +446,15 @@ impl El {
                 i.edit.set_substitutions(next);
             }
         };
+        /// Enable or disable automatic period substitution on double-space (`"  "` -> `". "`) on
+        /// this [`text_input`]. Automatically suppressed on secure and non-prose fields.
+        [input(i)] smart_period(on: bool) => {
+            let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_smart_period(on);
+            i.substitutions_override = Some(next);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(next);
+            }
+        };
         /// Enable or disable system Text Replacement (e.g. macOS System Settings shortcuts such
         /// as `omw` -> `On my way!`) on this [`text_input`]. Automatically suppressed on secure
         /// and non-prose fields.

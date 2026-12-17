@@ -295,6 +295,7 @@ impl RuntimeCore {
         ev: Ime,
         one: &mut Tx,
     ) -> bool {
+        self.edit.pending_period_space = None;
         if !app_target && self.focused_input_read_only() {
             return false;
         }
@@ -559,6 +560,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn finish_ime_impl(&mut self, app: &mut dyn AppDriver, one: &mut Tx, reset_ime: bool) -> bool {
+        self.edit.pending_period_space = None;
         let had_empty = std::mem::take(&mut self.edit.ime_empty_preedit);
         if self.app_ime_composing(app) {
             let Some(text) = self.edit.take_app_ime_composing() else { return false };
@@ -591,6 +593,7 @@ impl RuntimeCore {
     }
 
     fn finish_field_composition_inner(&mut self, app: &mut dyn AppDriver, one: &mut Tx, reset_ime: bool) -> bool {
+        self.edit.pending_period_space = None;
         if self.focused_input_read_only() || !self.focused_input().is_some_and(|i| i.access.is_some()) || !self.composing(app) { return false; }
         let mut finished = false;
         self.with_focused(app, crate::InputCause::ImeCommit, |e| { finished = e.finish_composition(); EditOutcome::default() }, one);

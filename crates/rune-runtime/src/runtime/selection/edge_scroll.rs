@@ -270,6 +270,7 @@ impl caret::TextInputState {
         if self.input_click.dragging_path().is_some() { self.stop_edge_scroll(); }
         self.input_click.clear();
         self.text_drag.cancel();
+        self.pending_period_space = None;
     }
 
     /// Stops following a dragged text field and stops any edge scroll it was driving.
