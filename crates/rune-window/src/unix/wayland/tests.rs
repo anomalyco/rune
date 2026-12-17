@@ -4,8 +4,8 @@
 use crate::dpi::{LogicalSize, PhysicalSize};
 use crate::event::Ime;
 use crate::platform::wayland::{
-    WaylandTextInputMachine, pad_argb8888_buffer, plan_wayland_cursor_surface,
-    rgba_to_padded_premultiplied_argb8888,
+    WaylandTextInputMachine, WaylandTextInputRequests, pad_argb8888_buffer,
+    plan_wayland_cursor_surface, rgba_to_padded_premultiplied_argb8888,
 };
 use crate::window::{ImePurpose, WaylandWmCapabilities, WindowId};
 
@@ -127,26 +127,43 @@ fn confirmed_configure_wm_state_and_evaluate_configure_track_has_capabilities() 
 }
 
 #[test]
-fn wayland_text_input_end_to_end_leave_clears_preedit_without_wire_commit() {
+fn wayland_text_input_end_to_end_leave_disables_on_wire_and_refocuses() {
     let wid = WindowId(99);
     let mut ti = WaylandTextInputMachine::new();
+    let disable = WaylandTextInputRequests { disable: true, commit: true, ..Default::default() };
     let enter = ti.on_enter(wid, true, ImePurpose::Normal, Some((8, 12, 2, 16)));
     assert_eq!(enter.requests.len(), 1);
     assert!(enter.requests[0].enable && enter.requests[0].commit);
     assert_eq!(enter.events, vec![(wid, Ime::Enabled)]);
+    let s1 = ti.commit_serial();
 
     ti.on_preedit_string(Some("日本語".into()), 4, 1);
-    assert_eq!(
-        ti.on_done(ti.commit_serial()),
-        vec![(wid, Ime::Preedit("日本語".into(), Some((0, 3))))]
-    );
+    assert_eq!(ti.on_done(s1), vec![(wid, Ime::Preedit("日本語".into(), Some((0, 3))))]);
 
     let leave = ti.on_leave(wid);
-    assert!(leave.requests.is_empty());
+    assert_eq!(leave.requests, vec![disable]);
+    assert_eq!(ti.commit_serial(), s1.wrapping_add(1));
     assert_eq!(
         leave.events,
         vec![(wid, Ime::Preedit(String::new(), None)), (wid, Ime::Disabled)]
     );
+
+    let deferred = ti.on_enter(wid, false, ImePurpose::Normal, None);
+    assert!(deferred.requests.is_empty() && deferred.events.is_empty());
+    let synced = ti.sync_for_window(true, false, ImePurpose::Normal, Some((8, 12, 2, 16)));
+    assert_eq!(synced.requests.len(), 1);
+    assert!(synced.requests[0].enable && synced.requests[0].commit);
+    assert_eq!(synced.events, vec![(wid, Ime::Enabled)]);
+    assert_eq!(ti.commit_serial(), s1.wrapping_add(2));
+
+    let closed = ti.on_window_closed(wid);
+    assert_eq!(closed.requests, vec![disable]);
+    assert_eq!(closed.events, vec![(wid, Ime::Disabled)]);
+    assert_eq!(ti.commit_serial(), s1.wrapping_add(3));
+    let direct = ti.on_enter(wid, true, ImePurpose::Normal, None);
+    assert_eq!(direct.requests.len(), 1);
+    assert!(direct.requests[0].enable && direct.requests[0].commit);
+    assert_eq!(direct.events, vec![(wid, Ime::Enabled)]);
 }
 
 #[test]

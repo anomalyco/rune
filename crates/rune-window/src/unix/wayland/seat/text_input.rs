@@ -90,7 +90,13 @@ impl TextInputState {
     }
 
     pub(crate) fn on_enter_unknown(&mut self) -> Vec<(WindowId, Ime)> {
-        self.machine.on_enter_unknown()
+        let step = self.machine.on_enter_unknown();
+        self.apply_requests(&step.requests);
+        step.events
+    }
+
+    pub(crate) fn on_seat_removed(&mut self) -> Vec<(WindowId, Ime)> {
+        self.machine.on_seat_removed()
     }
 
     pub(crate) fn on_leave(&mut self, window_id: WindowId) -> Vec<(WindowId, Ime)> {
@@ -100,7 +106,8 @@ impl TextInputState {
     }
 
     pub(crate) fn on_window_closed(&mut self, window_id: WindowId) {
-        let _ = self.machine.on_window_closed(window_id);
+        let step = self.machine.on_window_closed(window_id);
+        self.apply_requests(&step.requests);
     }
 
     pub(crate) fn sync_for_window(
