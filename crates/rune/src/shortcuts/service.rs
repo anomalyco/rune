@@ -63,7 +63,7 @@ pub(crate) fn register_shortcuts() {
 #[cold]
 #[inline(never)]
 fn register_shortcuts_cold() {
-    crate::ensure_el_hooks();
+    rune_host::app::ensure_host_hooks();
     rune_core::render_used::mark_layer_isolation();
     SHORTCUTS_HOOK.register(ShortcutsHooks {
         connect: super::backend,

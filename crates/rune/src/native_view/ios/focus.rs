@@ -14,7 +14,7 @@ use rune_objc::{
     AnyObject, BOOL, Retained, Sel, from_objc_bool, lookup_class, msg_send, msg_send_super,
 };
 
-use crate::platform::ios::keys::{
+use rune_host::platform::target_hooks::ios_keys::{
     HID_KEYBOARD_TAB, UI_KEY_MODIFIER_ALTERNATE, UI_KEY_MODIFIER_COMMAND, UI_KEY_MODIFIER_CONTROL,
     UI_KEY_MODIFIER_SHIFT,
 };

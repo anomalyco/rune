@@ -70,7 +70,7 @@ pub(crate) fn register_native_menu() {
 #[cold]
 #[inline(never)]
 fn register_native_menu_cold() {
-    crate::ensure_el_hooks();
+    rune_host::app::ensure_host_hooks();
     #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "dbus")))]
     crate::overlay::runtime_hooks::shell_presenters::register_native_menu_host(
         crate::overlay::runtime_hooks::shell_presenters::NativeMenuHostHooks {

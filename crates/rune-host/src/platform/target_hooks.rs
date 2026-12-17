@@ -26,9 +26,30 @@
 use std::sync::OnceLock;
 
 #[cfg(target_arch = "wasm32")]
+use js_sys::wasm_bindgen::JsValue;
+#[cfg(target_os = "ios")]
+use rune_el::open_url::OpenUrlError;
+
+#[cfg(target_arch = "wasm32")]
 use crate::app::IslandMemory;
 #[cfg(target_os = "android")]
 use crate::window::spec::{AnyWindowSpec, Display};
+
+/// UIKit `UIKeyModifierFlags` and USB HID usage constants shared between `platform::ios::keys`,
+/// `native_menu::ios`, and `native_view::ios::focus` so shell modules do not import `platform::ios`.
+#[doc(hidden)]
+pub mod ios_keys {
+    /// `UIKeyModifierShift` (`1 << 17`).
+    pub const UI_KEY_MODIFIER_SHIFT: isize = 1 << 17;
+    /// `UIKeyModifierControl` (`1 << 18`).
+    pub const UI_KEY_MODIFIER_CONTROL: isize = 1 << 18;
+    /// `UIKeyModifierAlternate` (Option / Alt, `1 << 19`).
+    pub const UI_KEY_MODIFIER_ALTERNATE: isize = 1 << 19;
+    /// `UIKeyModifierCommand` (`⌘`, `1 << 20`).
+    pub const UI_KEY_MODIFIER_COMMAND: isize = 1 << 20;
+    /// USB HID keyboard Tab usage (`0x2B`).
+    pub const HID_KEYBOARD_TAB: isize = 0x2B;
+}
 
 #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
 #[doc(hidden)] pub mod android;
@@ -133,6 +154,36 @@ impl Default for WebGpuCanvasProfile {
     #[doc(hidden)] pub web_run_app: fn(ErasedWebApp) -> Result<(), String>,
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub web_report_island_error: fn(&str, &str),
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_read_clipboard: fn(bool, bool, u32) -> js_sys::Promise,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_write_clipboard: fn(&str, &str, &[u8]) -> js_sys::Promise,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_write_clipboard_image:
+        fn(&js_sys::Function, &js_sys::Function, u32) -> js_sys::Promise,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_claim_picked_file: fn(u32) -> bool,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_attach_native_view: fn(&JsValue, &str, &JsValue, &JsValue),
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_sync_native_views: fn(&JsValue, &str),
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_focus_native_view: fn(&JsValue, &str),
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_has_native_view_focus: fn(&JsValue) -> bool,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_detach_native_views: fn(&JsValue),
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_open_url: fn(&str) -> Result<(), String>,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_open_url_same_tab: fn(&str) -> Result<(), String>,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_print_pdf: fn(&[u8], &str) -> Result<bool, JsValue>,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_print_html: fn(&str) -> Result<bool, JsValue>,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub web_print_rgba_pages:
+        fn(&js_sys::Uint32Array, &js_sys::Array, &str, &str) -> Result<bool, JsValue>,
     #[cfg(all(target_arch = "wasm32", debug_assertions))]
     #[doc(hidden)] pub web_take_dev_state: fn(&str) -> Option<Vec<u8>>,
     #[cfg(target_os = "android")]
@@ -140,8 +191,12 @@ impl Default for WebGpuCanvasProfile {
         fn(Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>, Option<String>) -> Result<(), String>,
     #[cfg(target_os = "android")]
     #[doc(hidden)] pub android_notify_opened: fn(),
+    #[cfg(target_os = "android")]
+    #[doc(hidden)] pub android_open_url: fn(&str) -> Result<(), String>,
     #[cfg(target_os = "ios")]
     #[doc(hidden)] pub ios_register_remote_notifications: fn(),
+    #[cfg(target_os = "ios")]
+    #[doc(hidden)] pub ios_open_url: fn(&str, bool) -> Result<(), OpenUrlError>,
 }
 
 #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
@@ -177,11 +232,19 @@ fn get() -> Option<&'static TargetHostHooks> {
     register_default()
 }
 
+/// Ensures the lazy target-host bootstrap and companion target hook tables have run.
 #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[inline]
+#[doc(hidden)] pub fn ensure_registered() {
+    if HOOKS.get().is_none() {
+        run_bootstrap();
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
 #[cold]
 #[inline(never)]
-fn register_default() -> Option<&'static TargetHostHooks> {
+fn run_bootstrap() {
     if BOOTSTRAP.get().is_none() {
         #[cfg(target_arch = "wasm32")]
         ensure_wasm_el_hooks();
@@ -191,6 +254,14 @@ fn register_default() -> Option<&'static TargetHostHooks> {
     if let Some(boot) = BOOTSTRAP.get() {
         boot();
     }
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cold]
+#[inline(never)]
+fn register_default() -> Option<&'static TargetHostHooks> {
+    run_bootstrap();
     HOOKS.get()
 }
 
@@ -354,6 +425,143 @@ fn register_default() -> Option<&'static TargetHostHooks> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
+fn unregistered_web_promise() -> js_sys::Promise {
+    js_sys::Promise::reject(&JsValue::from_str("web host is not registered"))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_read_clipboard(rich: bool, image: bool, max_image: u32) -> js_sys::Promise {
+    match get() {
+        Some(hooks) => (hooks.web_read_clipboard)(rich, image, max_image),
+        None => unregistered_web_promise(),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_write_clipboard(text: &str, html: &str, png: &[u8]) -> js_sys::Promise {
+    match get() {
+        Some(hooks) => (hooks.web_write_clipboard)(text, html, png),
+        None => unregistered_web_promise(),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_write_clipboard_image(
+    extract: &js_sys::Function,
+    check_outcome: &js_sys::Function,
+    max_bytes: u32,
+) -> js_sys::Promise {
+    match get() {
+        Some(hooks) => (hooks.web_write_clipboard_image)(extract, check_outcome, max_bytes),
+        None => unregistered_web_promise(),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_claim_picked_file(id: u32) -> bool {
+    get().is_some_and(|hooks| (hooks.web_claim_picked_file)(id))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_attach_native_view(
+    handle: &JsValue,
+    id: &str,
+    clip_el: &JsValue,
+    container_el: &JsValue,
+) {
+    if let Some(hooks) = get() {
+        (hooks.web_attach_native_view)(handle, id, clip_el, container_el);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_sync_native_views(handle: &JsValue, json: &str) {
+    if let Some(hooks) = get() {
+        (hooks.web_sync_native_views)(handle, json);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_focus_native_view(handle: &JsValue, json: &str) {
+    if let Some(hooks) = get() {
+        (hooks.web_focus_native_view)(handle, json);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_has_native_view_focus(handle: &JsValue) -> bool {
+    get().is_some_and(|hooks| (hooks.web_has_native_view_focus)(handle))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_detach_native_views(handle: &JsValue) {
+    if let Some(hooks) = get() {
+        (hooks.web_detach_native_views)(handle);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_open_url(url: &str) -> Result<(), String> {
+    match get() {
+        Some(hooks) => (hooks.web_open_url)(url),
+        None => Err("web host is not registered".into()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_open_url_same_tab(url: &str) -> Result<(), String> {
+    match get() {
+        Some(hooks) => (hooks.web_open_url_same_tab)(url),
+        None => Err("web host is not registered".into()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_print_pdf(bytes: &[u8], title: &str) -> Result<bool, JsValue> {
+    match get() {
+        Some(hooks) => (hooks.web_print_pdf)(bytes, title),
+        None => Ok(false),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_print_html(html: &str) -> Result<bool, JsValue> {
+    match get() {
+        Some(hooks) => (hooks.web_print_html)(html),
+        None => Ok(false),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)] pub fn web_print_rgba_pages(
+    dims: &js_sys::Uint32Array,
+    buffers: &js_sys::Array,
+    css: &str,
+    title: &str,
+) -> Result<bool, JsValue> {
+    match get() {
+        Some(hooks) => (hooks.web_print_rgba_pages)(dims, buffers, css, title),
+        None => Ok(false),
+    }
+}
+
 #[cfg(all(target_arch = "wasm32", debug_assertions))]
 #[inline]
 #[doc(hidden)] pub fn web_take_dev_state(key: &str) -> Option<Vec<u8>> {
@@ -379,6 +587,15 @@ fn register_default() -> Option<&'static TargetHostHooks> {
 #[doc(hidden)] pub fn android_notify_opened() {
     if let Some(hooks) = get() {
         (hooks.android_notify_opened)();
+    }
+}
+
+#[cfg(target_os = "android")]
+#[inline]
+#[doc(hidden)] pub fn android_open_url(url: &str) -> Result<(), String> {
+    match get() {
+        Some(hooks) => (hooks.android_open_url)(url),
+        None => Err("android host is not registered".into()),
     }
 }
 
@@ -410,5 +627,14 @@ static IOS_RUN: OnceLock<fn(ErasedIosApp) -> Result<(), String>> = OnceLock::new
 #[doc(hidden)] pub fn ios_register_remote_notifications() {
     if let Some(hooks) = get() {
         (hooks.ios_register_remote_notifications)();
+    }
+}
+
+#[cfg(target_os = "ios")]
+#[inline]
+#[doc(hidden)] pub fn ios_open_url(url: &str, redact_logs: bool) -> Result<(), OpenUrlError> {
+    match get() {
+        Some(hooks) => (hooks.ios_open_url)(url, redact_logs),
+        None => Err(OpenUrlError::Failed("iOS host is not registered".into())),
     }
 }

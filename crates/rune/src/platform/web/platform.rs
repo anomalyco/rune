@@ -80,3 +80,65 @@ extern "C" {
     #[wasm_bindgen(js_name = clearStaticSnapshot)]
     pub(crate) fn clear_static_snapshot(key: &str);
 }
+
+#[wasm_bindgen(module = "/src/platform/web/bridge.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = claimWebFile)]
+    fn claim_web_file(id: u32) -> bool;
+    #[wasm_bindgen(js_name = webFile)]
+    fn web_file(id: u32) -> JsValue;
+    #[wasm_bindgen(js_name = releaseWebFile)]
+    fn release_web_file(id: u32);
+    #[wasm_bindgen(js_name = readWebFile)]
+    fn read_web_file(id: u32, max: u32) -> js_sys::Promise;
+
+    #[wasm_bindgen(js_name = claimPickedFile)]
+    pub(super) fn claim_picked_file(id: u32) -> bool;
+    #[wasm_bindgen(js_name = pickedFile)]
+    fn picked_file(id: u32) -> JsValue;
+    #[wasm_bindgen(js_name = releasePickedFile)]
+    fn release_picked_file(id: u32);
+    #[wasm_bindgen(js_name = readPickedFile)]
+    fn read_picked_file(id: u32) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = readPickedFileRange)]
+    fn read_picked_file_range(id: u32, start: f64, end: f64) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = writePickedFile)]
+    fn write_picked_file(id: u32, bytes: &js_sys::Uint8Array) -> js_sys::Promise;
+
+    #[wasm_bindgen(js_name = attachNativeView)]
+    pub(super) fn attach_native_view(
+        handle: &JsValue,
+        id: &str,
+        clip_el: &JsValue,
+        container_el: &JsValue,
+    );
+    #[wasm_bindgen(js_name = syncNativeViews)]
+    pub(super) fn sync_native_views(handle: &JsValue, json: &str);
+    #[wasm_bindgen(js_name = focusNativeView)]
+    pub(super) fn focus_native_view(handle: &JsValue, json: &str);
+    #[wasm_bindgen(js_name = hasNativeViewFocus)]
+    pub(super) fn has_native_view_focus(handle: &JsValue) -> bool;
+    #[wasm_bindgen(js_name = detachNativeViews)]
+    pub(super) fn detach_native_views(handle: &JsValue);
+}
+
+/// Registers the `bridge.js` clipboard file callbacks in `rune-transfer`.
+pub(super) fn register_web_file_ops() {
+    rune_transfer::clipboard::web_file::register_ops(rune_transfer::clipboard::web_file::WebFileOps {
+        claim_web_file,
+        web_file,
+        release_web_file,
+        read_web_file,
+    });
+}
+
+/// Registers the `bridge.js` picked/dropped file-handle callbacks in `rune-transfer`.
+pub(super) fn register_file_handle_ops() {
+    rune_transfer::file_handle::register_web_ops(rune_transfer::file_handle::FileHandleWebOps {
+        picked_file,
+        release_picked_file,
+        read_picked_file,
+        read_picked_file_range,
+        write_picked_file,
+    });
+}

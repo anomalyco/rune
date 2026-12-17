@@ -67,7 +67,7 @@ use rune_el::open_path::{SUPPORTED_PLATFORM, make_open_with_request, make_reques
 /// without launching an external program. When a [`crate::Tx`] is available, prefer
 /// [`crate::Tx::open_path`] so headless runtimes record requests for [`crate::Runtime::take_path_requests`].
 pub fn open_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
-    crate::ensure_el_hooks();
+    rune_host::app::ensure_host_hooks();
     dispatch_path_for_platform(
         path.as_ref(),
         PathAction::Open,
@@ -83,7 +83,7 @@ pub fn open_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
 /// Shares the exact syntax validation, caller confinement responsibility, headless no-op, and
 /// off-thread OS launcher guarantees of [`open_path`] and [`crate::Tx::reveal_path`].
 pub fn reveal_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
-    crate::ensure_el_hooks();
+    rune_host::app::ensure_host_hooks();
     dispatch_path_for_platform(
         path.as_ref(),
         PathAction::Reveal,
@@ -111,7 +111,7 @@ pub fn open_paths_with(
     application: impl AsRef<OsStr>,
     paths: impl IntoIterator<Item = impl AsRef<Path>>,
 ) -> Result<(), OpenPathError> {
-    crate::ensure_el_hooks();
+    rune_host::app::ensure_host_hooks();
     let mut iter = paths.into_iter();
     let mut next = || iter.next().map(|p| p.as_ref().to_path_buf());
     dispatch_open_with_for_platform(

@@ -38,12 +38,13 @@ pub(crate) use rune_el::open_url::{check_link, has_scheme, opened, redact_url_fo
 pub(crate) fn open_system(link: &Link) -> Result<(), OpenUrlError> {
     #[cfg(target_arch = "wasm32")]
     let opened = if link.same_tab {
-        crate::platform::web::open_url_same_tab(&link.url).map_err(OpenUrlError::Failed)
+        rune_host::platform::target_hooks::web_open_url_same_tab(&link.url)
+            .map_err(OpenUrlError::Failed)
     } else {
         open(&link.url)
     };
     #[cfg(target_os = "ios")]
-    let opened = crate::platform::ios::links::open_url(&link.url, link.redact_logs);
+    let opened = rune_host::platform::target_hooks::ios_open_url(&link.url, link.redact_logs);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     let opened = open(&link.url);
     if let Err(e) = &opened {
@@ -63,7 +64,9 @@ pub(crate) fn open_system_with_token(link: &Link, token: Option<&str>) -> Result
 }
 
 #[cfg(target_arch = "wasm32")]
-fn open(url: &str) -> Result<(), OpenUrlError> { crate::platform::web::open_url(url).map_err(OpenUrlError::Failed) }
+fn open(url: &str) -> Result<(), OpenUrlError> {
+    rune_host::platform::target_hooks::web_open_url(url).map_err(OpenUrlError::Failed)
+}
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -139,7 +142,7 @@ fn open(url: &str) -> Result<(), OpenUrlError> {
 
 #[cfg(target_os = "android")]
 fn open(url: &str) -> Result<(), OpenUrlError> {
-    crate::platform::android::open_url(url).map_err(OpenUrlError::Failed)
+    rune_host::platform::target_hooks::android_open_url(url).map_err(OpenUrlError::Failed)
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "ios", target_os = "windows", target_os = "android", all(unix, not(any(target_os = "ios", target_os = "android"))))))]

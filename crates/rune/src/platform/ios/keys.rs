@@ -16,14 +16,14 @@ pub(crate) use repeat::*;
 
 /// `UIKeyModifierAlphaShift` (Caps Lock, `1 << 16`).
 pub(crate) const UI_KEY_MODIFIER_ALPHA_SHIFT: isize = 1 << 16;
-/// `UIKeyModifierShift` (`1 << 17`).
-pub(crate) const UI_KEY_MODIFIER_SHIFT: isize = 1 << 17;
-/// `UIKeyModifierControl` (`1 << 18`).
-pub(crate) const UI_KEY_MODIFIER_CONTROL: isize = 1 << 18;
-/// `UIKeyModifierAlternate` (Option / Alt, `1 << 19`).
-pub(crate) const UI_KEY_MODIFIER_ALTERNATE: isize = 1 << 19;
-/// `UIKeyModifierCommand` (`⌘`, `1 << 20`).
-pub(crate) const UI_KEY_MODIFIER_COMMAND: isize = 1 << 20;
+pub(crate) use rune_host::platform::target_hooks::ios_keys::{
+    UI_KEY_MODIFIER_ALTERNATE, UI_KEY_MODIFIER_COMMAND, UI_KEY_MODIFIER_CONTROL,
+    UI_KEY_MODIFIER_SHIFT,
+};
+
+const _: () = assert!(
+    HID_KEYBOARD_TAB == rune_host::platform::target_hooks::ios_keys::HID_KEYBOARD_TAB
+);
 /// `UIKeyModifierNumericPad` (`1 << 21`).
 #[cfg(test)]
 pub(crate) const UI_KEY_MODIFIER_NUMERIC_PAD: isize = 1 << 21;
