@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use super::{NeedsGpu, Report, Target};
 use rune_image::pixels::ImageAtlas;
-use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance};
+use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, SubtreeCapture};
 use rune_text::{Atlas, FontSmoothing};
 
 const CPU_BOOT_DISABLED: &str =
@@ -367,7 +367,7 @@ impl CpuPainter {
 
     pub(crate) fn capture_prepared_subtree(
         &mut self,
-        _capture: &crate::render::SubtreeCapture,
+        _capture: &SubtreeCapture<FontSmoothing>,
         _key: &str,
         _atlas: &mut Atlas,
         _images: &ImageAtlas,
@@ -444,10 +444,11 @@ impl CpuPainter {
 pub(crate) mod subtree {
     use super::CPU_BOOT_DISABLED;
     use rune_image::pixels::ImageAtlas;
-    use rune_text::Atlas;
+    use rune_paint::SubtreeCapture;
+    use rune_text::{Atlas, FontSmoothing};
 
     pub(crate) fn paint_prepared_subtree_pixels(
-        _capture: &crate::render::SubtreeCapture,
+        _capture: &SubtreeCapture<FontSmoothing>,
         _key: &str,
         _atlas: &mut Atlas,
         _images: &ImageAtlas,

@@ -3,7 +3,7 @@
 
 use super::scroll_fade_blur::{
     LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, ScrollFadeBlurEdge,
-    ScrollFadeBlurUniforms, composite_source, compute_strip_layout, pass1_source,
+    ScrollFadeBlurUniforms, StripLayout, composite_source, compute_strip_layout, pass1_source,
 };
 use crate::color::srgb_decode;
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
@@ -78,7 +78,7 @@ fn scroll_fade_blur_api_clamping_quadratic_curve_and_strip_partition() {
     assert!(approx(draw.eval_sigma(1, [50.0, 100.0]), 0.0, 1e-5), "d=0 past inner end");
 
     // Strip layout: disjoint integer partition with strip-sized capture bounds.
-    let layout = draw.strip_layout();
+    let layout = StripLayout::from_draw(&draw);
     assert_eq!(layout.active_count(), 1);
     let top = layout.strips[1].expect("top strip");
     assert_eq!(top.vis_rect, [10.0, 20.0, 210.0, 68.0]);

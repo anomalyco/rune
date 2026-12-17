@@ -275,7 +275,7 @@ impl Scratch {
         if self.last_key == Some(key) {
             return;
         }
-        let block = draw.uniform_block_with_bound(layer_rect, srgb_blend, bound_mask);
+        let block = UniformBlock::from_draw_with_bound(draw, layer_rect, srgb_blend, bound_mask);
         staging.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&block));
         self.last_key = Some(key);
     }

@@ -167,13 +167,12 @@ impl CpuPainter {
         }
     }
 
-    /// Paints a prepared isolated [`SubtreeCapture`](crate::render::SubtreeCapture) using this
+    /// Paints a prepared isolated [`SubtreeCapture`](rune_paint::SubtreeCapture) using this
     /// painter's worker pool without disturbing its retained window buffer or tile cache.
     /// Public runtime entry point: `CpuPainter::capture_subtree`.
     pub(crate) fn capture_prepared_subtree(
         &mut self,
-        // Kept on `crate::render::SubtreeCapture` until `rune-render` re-exports `rune_paint::SubtreeCapture`.
-        capture: &crate::render::SubtreeCapture,
+        capture: &rune_paint::SubtreeCapture<rune_text::FontSmoothing>,
         key: &str,
         atlas: &mut rune_text::Atlas,
         images: &rune_image::pixels::ImageAtlas,
