@@ -29,7 +29,9 @@ pub use hold::{GlobalShortcutEvent, ShortcutPhase};
 pub use parse::Shortcut;
 #[allow(unused_imports)]
 pub(crate) use crate::app::shell_hooks::ShortcutsGuard as Guard;
-pub(crate) use service::{HubCore, ShortcutsHubExt, core_new, guard_attach, hub_new, register_shortcuts};
+pub(crate) use service::{HubCore, core_new, guard_attach, hub_new, register_shortcuts};
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+pub(crate) use service::ShortcutsHubExt;
 use service::{Hub, ShortcutHandler, ShortcutsCoreExt};
 use std::sync::Arc;
 
