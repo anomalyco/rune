@@ -6,9 +6,19 @@ use super::math::{ZoomBounds, ZoomView, axis_range_f64, non_neg_f64, sanitize_ma
 
 /// `FLIGHT_SPRING` (`image-flight.ts`): 0.3 s, no bounce.
 const DURATION: f64 = 0.3;
+const POS_EPS: f64 = 0.005;
+const VEL_EPS: f64 = 0.02;
+const REL_POS_EPS: f64 = 1.0e-4;
+const REL_VEL_EPS: f64 = 4.0e-4;
+const STALL_REL_EPS: f64 = 1.0e-3;
 
 fn finite_or(v: f64, fallback: f64) -> f64 {
     if v.is_finite() { v } else { fallback }
+}
+
+fn tolerances(value: f64, target: f64) -> (f64, f64) {
+    let scale = value.abs().max(target.abs()).max(1.0);
+    (POS_EPS.max(scale * REL_POS_EPS), VEL_EPS.max(scale * REL_VEL_EPS))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,20 +34,26 @@ impl Spring {
         Spring { value, target: value, velocity: 0.0 }
     }
 
-    fn resting(&self) -> bool { (self.value - self.target).abs() < 0.005 && self.velocity.abs() < 0.02 }
+    fn resting(&self) -> bool {
+        let (pos_tol, vel_tol) = tolerances(self.value, self.target);
+        (self.value - self.target).abs() < pos_tol && self.velocity.abs() < vel_tol
+    }
 
     pub(super) fn step(&mut self, dt: f64, fallback: f64) {
         if !self.value.is_finite() || !self.target.is_finite() || !self.velocity.is_finite() {
             *self = Spring::at(finite_or(self.target, fallback));
             return;
         }
+        if self.resting() {
+            *self = Spring::at(self.target);
+            return;
+        }
         if !dt.is_finite() || dt <= 0.0 { return; }
-        let (x0, v0) = (self.value - self.target, self.velocity);
+        let (prev, x0, v0) = (self.value, self.value - self.target, self.velocity);
         if !x0.is_finite() {
             *self = Spring::at(self.target);
             return;
         }
-        if x0 == 0.0 && v0 == 0.0 { return; }
         let t = dt.min(0.1);
         // Critically damped: omega = 2π / duration, zeta = 1.
         let w = std::f64::consts::TAU / DURATION;
@@ -45,7 +61,13 @@ impl Spring {
         let d = e * (1.0 + w * t) * x0 + e * t * v0;
         let velocity = -e * w * w * t * x0 + e * (1.0 - w * t) * v0;
         let next = self.target + d;
-        if !next.is_finite() || !velocity.is_finite() || (d.abs() < 0.005 && velocity.abs() < 0.02) {
+        let (pos_tol, vel_tol) = tolerances(next, self.target);
+        let scale = prev.abs().max(self.target.abs()).max(1.0);
+        let settled = (next - self.target).abs() < pos_tol && velocity.abs() < vel_tol;
+        let stalled = next == prev
+            && (self.target - prev).abs() <= POS_EPS.max(scale * STALL_REL_EPS)
+            && velocity.abs() <= vel_tol;
+        if !next.is_finite() || !velocity.is_finite() || settled || stalled {
             *self = Spring::at(self.target);
             return;
         }

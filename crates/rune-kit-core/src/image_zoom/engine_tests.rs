@@ -376,6 +376,7 @@ fn image_zoom_math_guards_non_finite_and_extreme_bounds() {
     assert_eq!(max_scale(16.0), 1.0);
     assert!(detail_scale(f32::MIN_POSITIVE).is_finite() && detail_scale(f32::MIN_POSITIVE) > 1.0);
     assert_eq!(detail_scale(f32::from_bits(1)), f32::MAX);
+    assert_eq!(detail_scale(2.0_f32 / 3.0_f32), 1.5);
     assert_eq!(wheel_zoom_factor(f32::NAN), 1.0);
     assert!(wheel_zoom_factor(f32::INFINITY).is_finite() && wheel_zoom_factor(f32::NEG_INFINITY).is_finite());
 
@@ -502,6 +503,34 @@ fn image_zoom_glide_and_poll_guard_non_finite_springs_and_clocks() {
     assert_eq!(z.level(), u32::MAX);
     z.fit_ratio.set(f32::NAN);
     assert_eq!(z.level(), 0);
+
+    // Huge finite targets settle in bounded steps despite coarse float ULP spacing.
+    let mut ulp_short = Spring { value: 1.0e20 - 16_384.0, target: 1.0e20, velocity: 0.0 };
+    ulp_short.step(1.0 / 60.0, 0.0);
+    assert_eq!(ulp_short, Spring::at(1.0e20));
+    let mut big_z = ImageZoom::new();
+    let mut btx = Tx::default();
+    big_z.glide.get_mut().x = Spring { value: 0.0, target: 1.0e20, velocity: 0.0 };
+    big_z.glide.get_mut().scale = Spring { value: 1.0, target: f64::from(f32::MAX), velocity: 0.0 };
+    big_z.state = State::Gliding { gesture: Gesture::Idle, last: 0.0 };
+    for i in 1..=200 {
+        btx.wakes.clear();
+        if !big_z.poll(i as f64 / 60.0, &mut btx) { break; }
+    }
+    assert!(!big_z.gliding());
+    assert!(btx.wakes.is_empty());
+    assert_eq!(big_z.glide.get().x, Spring::at(1.0e20));
+    assert_eq!(big_z.glide.get().scale, Spring::at(f64::from(f32::MAX)));
+
+    // Preview base rect and hit-testing remain finite for f32::MAX natural dimensions at max zoom.
+    let mut p = ImageZoom::new();
+    let mut ptx = Tx::default();
+    p.set_reduced_motion(true);
+    let (body, fitted) = p.measure_in([512.0, 512.0], [0.0; 4], [f32::MAX, f32::MAX]);
+    p.zoom_at(p.max_scale(), [256.0, 256.0], &mut ptx);
+    assert!(p.image_base_rect(body, fitted).iter().all(|v| v.is_finite()));
+    assert!(p.hits_image([256.0, 256.0]));
+    assert!(!p.hits_image([f32::NAN, 256.0]));
 }
 
 #[test]

@@ -136,8 +136,8 @@ pub fn detail_scale(fit_ratio: f32) -> f32 {
     if !fit_ratio.is_finite() || fit_ratio <= 0.0 {
         return 2.0;
     }
-    let actual = (1.0 / f64::from(fit_ratio)).min(f64::from(f32::MAX));
-    if actual >= 1.5 { actual as f32 } else { 2.0 }
+    let actual = (1.0 / f64::from(fit_ratio)).min(f64::from(f32::MAX)) as f32;
+    if actual >= 1.5 { actual } else { 2.0 }
 }
 
 /// The zoom factor for one wheel event of `delta_y` (a browser's sign: positive scrolls down),
