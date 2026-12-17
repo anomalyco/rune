@@ -98,27 +98,50 @@ const RAW_ARRAY_DEPTH_ERR: &str = "HLSL: storage struct array nesting exceeds ma
 /// (and FXC treats legacy `half` as `float`), so `f16` storage blocks cannot be lowered race-free
 /// or with native 16-bit packing (matching SPIR-V 1.3's `F16_BLOCK_ERR`).
 const F16_STORAGE_ERR: &str = "HLSL: f16 in storage buffers is not supported in SM 5.1";
+const RAW_TYPE_DEPTH_ERR: &str = "HLSL: storage buffer type nesting exceeds maximum depth (64)";
 
 fn raw_array_stride(stride: u32) -> u32 {
     stride.max(1)
 }
 
-fn type_contains_f16(ty: &Type, module: &ValidatedModule, depth: usize) -> bool {
+fn check_raw_storage_type<'m>(
+    ty: &'m Type,
+    module: &'m ValidatedModule,
+    depth: usize,
+    visiting: &mut HashSet<&'m str>,
+    visited: &mut HashSet<&'m str>,
+) -> Option<&'static str> {
     if depth > MAX_RAW_STORAGE_TYPE_DEPTH {
-        return false;
+        return Some(RAW_TYPE_DEPTH_ERR);
     }
     match ty {
         Type::Scalar(Scalar::F16)
         | Type::Vec(_, Scalar::F16)
         | Type::Mat(_, _, Scalar::F16)
-        | Type::Atomic(Scalar::F16) => true,
+        | Type::Atomic(Scalar::F16) => Some(F16_STORAGE_ERR),
         Type::Array { elem, .. } | Type::Ptr { inner: elem, .. } => {
-            type_contains_f16(elem, module, depth + 1)
+            check_raw_storage_type(elem, module, depth + 1, visiting, visited)
         }
-        Type::Struct(sn) => module.struct_layout_for(sn, false).is_some_and(|sl| {
-            sl.fields.iter().any(|fl| type_contains_f16(&fl.ty, module, depth + 1))
-        }),
-        _ => false,
+        Type::Struct(sn) => {
+            let name = sn.as_str();
+            if visited.contains(name) {
+                return None;
+            }
+            if !visiting.insert(name) {
+                return Some(RAW_TYPE_DEPTH_ERR);
+            }
+            let err = module.struct_layout_for(sn, false).and_then(|sl| {
+                sl.fields.iter().find_map(|fl| {
+                    check_raw_storage_type(&fl.ty, module, depth + 1, visiting, visited)
+                })
+            });
+            visiting.remove(name);
+            if err.is_none() {
+                visited.insert(name);
+            }
+            err
+        }
+        _ => None,
     }
 }
 
@@ -197,8 +220,9 @@ fn emit_raw_storage_field_store(
 
 impl<'a> HlslWriter<'a> {
     fn reject_f16_storage(&self, ty: &Type) -> bool {
-        if type_contains_f16(ty, self.module, 0) {
-            self.record_emit_error(WgslError::msg(F16_STORAGE_ERR));
+        let (mut visiting, mut visited) = (HashSet::new(), HashSet::new());
+        if let Some(msg) = check_raw_storage_type(ty, self.module, 0, &mut visiting, &mut visited) {
+            self.record_emit_error(WgslError::msg(msg));
             return true;
         }
         false
