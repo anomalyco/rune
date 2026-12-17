@@ -459,10 +459,7 @@ fn a_fold_carries_an_inner_scroll_that_is_still_settling() {
         outer.scroll(ScrollSpec { stick_bottom: matches!(kind, Pinned | Collapse) }).child(content)
     }
 
-    for (kind, moving) in [
-        (Pinned, false), (AboveFold, false), (BelowFold, false),
-        (AboveFold, true), (BelowFold, true), (Standalone, false), (Collapse, false),
-    ] {
+    let check = |kind: Stack, moving: bool, pan: bool| {
         let mut rt = Runtime::new((kind == Collapse, kind), view, (400.0, 360.0), Env::new(true, 2.0));
         rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
         rt.text.atlas.outlines.set_support(rune::text::outline::Support::Drawn);
@@ -493,15 +490,24 @@ fn a_fold_carries_an_inner_scroll_that_is_still_settling() {
         });
         let mut checked = 0;
         for k in 0..145 {
+            if pan && (7..12).contains(&k) { rt.wheel(60.0, 50.0, 0.3); }
             rt.frame(dt);
             if rt.scroll_offset_f64("inner") != Some((0.0, 12.25)) { continue; }
             checked += 1;
             let [a, b] = lines(&rt);
-            assert!((a - b).abs() <= 0.01, "stack={kind:?} frame={k}: {a} vs {b}");
+            assert!((a - b).abs() <= 0.01, "stack={kind:?} pan={pan} frame={k}: {a} vs {b}");
             assert_eq!(rt.paint_keep_mismatches(), 0);
         }
         assert!(checked >= 90, "inner failed to land during the fold");
+    };
+    for kind in [Pinned, AboveFold, BelowFold, Standalone, Collapse] {
+        check(kind, false, false);
     }
+    for kind in [AboveFold, BelowFold] { check(kind, true, false); }
+    // A slow wheel interrupts a pinned opening or a held collapse. Both
+    // strings should move together, including when the shrinking end
+    // catches up with the viewport and when the hand lets go.
+    for kind in [Pinned, Collapse] { check(kind, false, true); }
 }
 
 #[test]

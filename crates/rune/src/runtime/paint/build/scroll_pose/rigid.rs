@@ -202,15 +202,22 @@ impl RuntimeCore {
                 .requests
                 .keeps()
                 .any(|k| k.viewport == n.path.as_str());
-        let growth_tracks_scroll = st.pinned() || hold_target_y || holding_keep_y;
+        // A shrinking stack can catch the reader after a wheel gesture
+        // drops the header hold. Once clamped, the collapsing edge sets
+        // the pace. Counting that travel as wheel speed snaps the glyphs
+        // on every tick, even below a row that cancels the whole scroll.
+        let clamped = !scroll_driven && st.shrink_cut() && st.offset == st.max
+            && st.laid().is_some_and(|end| end <= st.max);
+        let follows_end = st.pinned() || hold_target_y || clamped;
+        let growth_tracks_scroll = follows_end || holding_keep_y;
         let hold_corr_y = n.scroll.is_some()
             && !scroll_driven
-            && !user_hand_y
+            && (!user_hand_y || clamped)
             && stack_moving
             && growth_tracks_scroll;
         let y_driven = scroll_driven || stuck_y
-            || (n.scroll.is_some() && (st.pinned() || hold_target_y) && stack_moving);
-        let target_y_end = hold_corr_y && (hold_target_y || st.pinned());
+            || (n.scroll.is_some() && follows_end && stack_moving);
+        let target_y_end = hold_corr_y && follows_end;
         let reflow_only_y = !y_driven
             && !hand_y
             && !user_hand_y

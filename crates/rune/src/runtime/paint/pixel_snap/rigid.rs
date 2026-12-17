@@ -488,8 +488,10 @@ impl Glides {
         let outer = owner.last_raw[1];
         if !active && round(outer) - outer == round(raw) - raw { return None; }
         match owner.phase[1] {
-            RigidPhase::Moving { held, target, .. } => {
-                Some((true, held, target.map(|y| y - outer)))
+            RigidPhase::Moving { held, target, carry, .. } => {
+                // A wheel has taken over a held fold. Both viewports must
+                // carry their corrections until the hand lets go.
+                Some((true, held && !carry, target.map(|y| y - outer)))
             }
             RigidPhase::Settling { .. } => Some((false, false, None)),
             RigidPhase::Rest => None,
