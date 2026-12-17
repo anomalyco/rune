@@ -40,7 +40,7 @@ impl State {
     }
 
     /// Whether keep-awake is currently requested for this window.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) const fn requested(self) -> bool {
         match self {
             Self::Hidden { requested } | Self::ShownIdle { requested } => requested,
@@ -149,9 +149,10 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
 }
 
 /// Shared reference-counting state machine for single-scope keep-awake APIs
-/// (Linux D-Bus `org.freedesktop.ScreenSaver`, `systemd-logind`, and `org.freedesktop.portal.Inhibit`).
+/// (Linux D-Bus `org.freedesktop.ScreenSaver`, `systemd-logind`, `org.freedesktop.portal.Inhibit`,
+/// and iOS `UIApplication.idleTimerDisabled`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), target_os = "ios", test)), allow(dead_code))]
 pub(crate) enum RefCountState {
     /// No caller currently holds an active request.
     #[default]
@@ -173,7 +174,7 @@ impl RefCountState {
 
 /// Inputs driving [`step_refcount`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), target_os = "ios", test)), allow(dead_code))]
 pub(crate) enum RefCountEvent {
     /// One caller acquired a hold.
     Acquire,
@@ -185,7 +186,7 @@ pub(crate) enum RefCountEvent {
 
 /// OS-level transition emitted by [`step_refcount`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), target_os = "ios", test)), allow(dead_code))]
 pub(crate) enum RefCountEffect {
     /// Transitioned `0 -> 1`: engage the shared OS hold.
     Engage,
@@ -194,7 +195,7 @@ pub(crate) enum RefCountEffect {
 }
 
 /// Advances `state` on `event` and returns the shared OS transition to perform, if any.
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), target_os = "ios", test)), allow(dead_code))]
 pub(crate) fn step_refcount(
     state: &mut RefCountState,
     event: RefCountEvent,
