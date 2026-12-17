@@ -627,6 +627,7 @@ impl PaintKeepCoreExt for RuntimeCore {
 #[doc(hidden)] pub mod close;
 #[doc(hidden)] pub mod copy;
 #[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
+#[allow(unused_imports)]
 use copy::should_panic_on_mismatch;
 #[doc(hidden)] pub mod layout_shift;
 #[doc(hidden)] pub mod pages;
@@ -644,6 +645,7 @@ use copy::should_panic_on_mismatch;
     rest_paint_state, shrink_tight_clear, shrink_tight_vec,
 };
 #[cfg(any(test, feature = "test-helpers"))]
+#[allow(unused_imports)]
 use reclip::{LARGE_ALLOC_BYTES, headroom_1_125};
 #[doc(hidden)] pub use scan::NodeImage;
 #[doc(hidden)] pub use scan::upload_prefix::UploadPrefixTracker;

@@ -78,7 +78,7 @@ fn non_neg_finite(v: f32) -> f32 {
             };
             let deco = deco_at_byte(line_bytes.start, false);
             let link_url = link_at_byte(line_bytes.start);
-            rec.push(PaintCommand::Text(PaintTextRun {
+            rec.push(PaintCommand::Text(PaintTextRun::from_fields(rune_runtime::runtime::paint::build::snapshot::types::PaintTextRunFields {
                 element_index,
                 key: key.clone(),
                 line_index,
@@ -101,7 +101,7 @@ fn non_neg_finite(v: f32) -> f32 {
                     x: 0.0,
                     advance: line_adv_px * inv_s,
                 }],
-            }));
+            })));
             continue;
         }
 
@@ -145,7 +145,7 @@ fn non_neg_finite(v: f32) -> f32 {
             } else {
                 0..0
             };
-            rec.push(PaintCommand::Text(PaintTextRun {
+            rec.push(PaintCommand::Text(PaintTextRun::from_fields(rune_runtime::runtime::paint::build::snapshot::types::PaintTextRunFields {
                 element_index,
                 key: key.clone(),
                 line_index,
@@ -164,7 +164,7 @@ fn non_neg_finite(v: f32) -> f32 {
                 placeholder,
                 marker: false,
                 clusters: std::mem::take(clusters),
-            }));
+            })));
             *cur_start = usize::MAX;
             *cur_end = 0;
         };

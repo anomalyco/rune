@@ -194,7 +194,7 @@ fn push_snapshot_selection_box(
     }
     let half = shape.rect[2].min(shape.rect[3]) * 0.5;
     shape.radii = shape.radii.map(|v| v.min(half));
-    rec.push(PaintCommand::Fill {
+    rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
         element_index,
         key: key.clone(),
         role,
@@ -204,7 +204,7 @@ fn push_snapshot_selection_box(
         text_bytes: Some(text_bytes),
         decoration_style: None,
         composition_target: false,
-    });
+    }));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -586,7 +586,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                         let h = thick * s;
                         let rect = [lx0 + inset, origin[1] + bb.y1 * tk - h, (lx1 - lx0 - 2.0 * inset).max(0.0), h];
                         if rect[2] > 0.0 && comp_c.a > 0.0005 && selection::visibility::rect_in_clip(rect, clip) {
-                            rec.push(PaintCommand::Fill {
+                            rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                                 element_index: Some(i),
                                 key: key.clone(),
                                 role: "composition",
@@ -596,7 +596,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                                 text_bytes: Some(flow_box_text_bytes(flow, &boxes, bi, ca, cb)),
                                 decoration_style: Some(crate::DecorationStyle::Solid),
                                 composition_target: is_target,
-                            });
+                            }));
                         }
                     }
                 }
@@ -641,7 +641,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                             let (lx0, lx1) = (origin[0] + bb.x0 * tk, origin[0] + bb.x1 * tk);
                             let rect = [lx0, top, (lx1 - lx0).max(0.0), (s * tk).max(1.0)];
                             if rect[2] > 0.0 && selection::visibility::rect_in_clip(rect, clip) {
-                                rec.push(PaintCommand::Fill {
+                                rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                                     element_index: Some(i),
                                     key: key.clone(),
                                     role: "spelling",
@@ -655,7 +655,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                                         crate::DecorationStyle::Wavy
                                     }),
                                     composition_target: false,
-                                });
+                                }));
                             }
                         }
                     }

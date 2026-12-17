@@ -49,6 +49,7 @@ use crate::runtime::HashMap;
 use layer::{IDENTITY, Layer, LayerPhase, LayerPose, LayerSnap, NO_LAYER, affine, far, reach, scale_map};
 use edges::{snap_with_shift_cap, start};
 #[cfg(any(test, feature = "test-helpers"))]
+#[allow(unused_imports)]
 use edges::snap_with;
 #[doc(hidden)] pub use crate::runtime::paint::state::pixel_snap::{
     Parent, Rest, frames, hairline, line_width, offset_delta_px, offset_snap_rect, quantize_px,

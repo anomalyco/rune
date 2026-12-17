@@ -126,7 +126,7 @@ impl PaintBuildSnapshotTextCaretsCoreExt for RuntimeCore {
             if fc.a > 0.0005 && Self::caret_rect_in_clip(rect, clip) {
                 let radius = crate::runtime::paint::helpers::caret_radius_px(rect, tk, s, Some(style));
                 let line_idx = flow.visual_line(drawn_byte, affinity).0;
-                rec.push(PaintCommand::Fill {
+                rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                     element_index: Some(i),
                     key: key.clone(),
                     role: "highlight",
@@ -136,7 +136,7 @@ impl PaintBuildSnapshotTextCaretsCoreExt for RuntimeCore {
                     text_bytes: Some(drawn_byte..drawn_byte),
                     decoration_style: None,
                     composition_target: false,
-                });
+                }));
             }
         }
     }
@@ -168,7 +168,7 @@ impl PaintBuildSnapshotTextCaretsCoreExt for RuntimeCore {
         if cc.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             let mut emit = |caret: SnapshotCaret, kind: CaretKind| {
                 if Self::caret_rect_in_clip(caret.rect, clip) {
-                    rec.push(PaintCommand::Caret {
+                    rec.push(PaintCommand::caret(rune_runtime::runtime::paint::build::snapshot::types::PaintCaretFields {
                         element_index: Some(i),
                         rect: xywh_pt(caret.rect, inv_s),
                         color: cc,
@@ -177,7 +177,7 @@ impl PaintBuildSnapshotTextCaretsCoreExt for RuntimeCore {
                         line_index: caret.line_index,
                         byte_offset: caret.byte_offset,
                         anchor_x: caret.anchor_x,
-                    });
+                    }));
                 }
             };
             if let Some(primary) = carets.primary {

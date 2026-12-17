@@ -164,7 +164,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             if has_area && base_c.a > 0.0005
                 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
             {
-                rec.push(PaintCommand::Fill {
+                rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                     element_index: Some(i),
                     key: key_arc.clone(),
                     role: "surface",
@@ -174,7 +174,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                     text_bytes: None,
                     decoration_style: None,
                     composition_target: false,
-                });
+                }));
             }
             let grad_keep = (1.0 - fill_replace_w).clamp(0.0, 1.0);
             if has_area && has_grad && grad_keep > 0.0005 {
@@ -210,7 +210,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             if has_area && ov[3] > 0.0005
                 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
             {
-                rec.push(PaintCommand::Fill {
+                rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                     element_index: Some(i),
                     key: key_arc.clone(),
                     role: "surface",
@@ -220,7 +220,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                     text_bytes: None,
                     decoration_style: None,
                     composition_target: false,
-                });
+                }));
             }
         } else if has_area {
             let final_fill = if overlay[3] <= 0.0 {
@@ -232,7 +232,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             if final_fill.a > 0.0005
                 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
             {
-                rec.push(PaintCommand::Fill {
+                rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                     element_index: Some(i),
                     key: key_arc.clone(),
                     role: "surface",
@@ -242,7 +242,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                     text_bytes: None,
                     decoration_style: None,
                     composition_target: false,
-                });
+                }));
             }
         }
 
@@ -306,13 +306,13 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                 rec.warn("border_gradient", key_arc.as_deref());
             }
             if border_visible {
-                rec.push(PaintCommand::Border {
+                rec.push(PaintCommand::border(rune_runtime::runtime::paint::build::snapshot::types::PaintBorderFields {
                     element_index: Some(i),
                     shape,
                     widths: padding_px.map(|v| v * inv_s),
                     color: border_c,
                     dash: border_dash,
-                });
+                }));
             }
             if !effect_emitted && self.tree.nodes[i].vis.effect.is_some() {
                 rec.warn("effect", key_arc.as_deref());
@@ -336,13 +336,13 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                     ol_shape.radii = [rr.max(0.0) * sc; 4];
                 }
                 if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-                    rec.push(PaintCommand::Outline {
+                    rec.push(PaintCommand::outline(rune_runtime::runtime::paint::build::snapshot::types::PaintOutlineFields {
                         element_index: Some(i),
                         shape: ol_shape,
                         width: ol.width * sc,
                         offset: ol.offset * sc,
                         color: oc,
-                    });
+                    }));
                 }
             }
         }
@@ -553,14 +553,14 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         if wrap_alpha {
             rec.push(PaintCommand::PushOpacityGroup(o));
         }
-        rec.push(PaintCommand::Image {
+        rec.push(PaintCommand::image(rune_runtime::runtime::paint::build::snapshot::types::PaintImageFields {
             element_index: Some(i),
             rect: xywh_pt(rect_px, inv_s),
             size_px,
             rgba8,
             crop,
             tint,
-        });
+        }));
         if wrap_alpha {
             rec.push(PaintCommand::Pop);
         }
@@ -644,7 +644,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         // snapshot consumers match GPU `paint_leaf_icon` (which mirrors first via
         // `Facing::Mirrored` and rotates second by `turn`).
         let rotation = if mirror && rotation != 0.0 { -rotation } else { rotation };
-        rec.push(PaintCommand::Icon {
+        rec.push(PaintCommand::icon(rune_runtime::runtime::paint::build::snapshot::types::PaintIconFields {
             element_index: Some(i),
             rect,
             name: ic.name_cow(),
@@ -652,7 +652,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             view_box: icon_source_view_box(ic),
             tint,
             rotation,
-        });
+        }));
         if mirror {
             rec.push(PaintCommand::Pop);
         }
@@ -760,7 +760,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             if shape.radii[0] > 0.0 {
                 any_rounded_dot = true;
             }
-            rec.push(PaintCommand::Fill {
+            rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                 element_index: Some(i),
                 key: key.clone(),
                 role: "dot_cycle",
@@ -770,7 +770,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                 text_bytes: None,
                 decoration_style: None,
                 composition_target: false,
-            });
+            }));
         }
         if needs_content_clip {
             rec.pop_one();

@@ -33,7 +33,7 @@ fn emit_snapshot_inline_icon(
     if wrap_a {
         rec.push(PaintCommand::PushOpacityGroup(icon_o.clamp(0.0, 1.0)));
     }
-    rec.push(PaintCommand::Icon {
+    rec.push(PaintCommand::icon(rune_runtime::runtime::paint::build::snapshot::types::PaintIconFields {
         element_index,
         rect: xywh_pt(rect_px, inv_s),
         name: std::borrow::Cow::Borrowed(icon.name),
@@ -41,7 +41,7 @@ fn emit_snapshot_inline_icon(
         view_box: icon_view_box(icon),
         tint,
         rotation: 0.0,
-    });
+    }));
     if wrap_a {
         rec.push(PaintCommand::Pop);
     }
@@ -71,14 +71,14 @@ fn emit_snapshot_inline_image(
     if vis && let Some((size_px, rgba8)) = pixels_to_rgba_arc(pixels) {
         let wrap_a = o < 0.9999;
         if wrap_a { rec.push(PaintCommand::PushOpacityGroup(o.clamp(0.0, 1.0))); }
-        rec.push(PaintCommand::Image {
+        rec.push(PaintCommand::image(rune_runtime::runtime::paint::build::snapshot::types::PaintImageFields {
             element_index,
             rect: xywh_pt(rect, inv_s),
             size_px,
             rgba8,
             crop: [0.0, 0.0, 1.0, 1.0],
             tint: None,
-        });
+        }));
         if wrap_a { rec.push(PaintCommand::Pop); }
     }
 }
@@ -211,7 +211,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                         let r_px = [x0 + glide[0], bg_top + glide[1], box_w, bg_h];
                         let c = scale_color_alpha(rich_style.code_block_bg, o);
                         if c.a > 0.0005 && r_px[2] > 0.0 && r_px[3] > 0.0 {
-                            rec.push(PaintCommand::Fill {
+                            rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                                 element_index: Some(i),
                                 key: key.clone(),
                                 role: "block_background",
@@ -219,7 +219,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                                 color: c,
                                 text_line_index: None,
                                 text_bytes: None, decoration_style: None, composition_target: false,
-                            });
+                            }));
                         }
                         if code_style.has_line_numbers() {
                             code_gutter_runs.push((bg_top, bg_h, para_count, nums));
@@ -234,7 +234,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                         let r_px = [bar_x, top + inset_y + glide[1], bar_w, (bot - top - 2.0 * inset_y).max(4.0 * s * tk)];
                         let c = scale_color_alpha(rich_style.quote_bar, o);
                         if c.a > 0.0005 && r_px[2] > 0.0 && r_px[3] > 0.0 {
-                            rec.push(PaintCommand::Fill {
+                            rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                                 element_index: Some(i),
                                 key: key.clone(),
                                 role: "block_background",
@@ -242,7 +242,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                                 color: c,
                                 text_line_index: None,
                                 text_bytes: None, decoration_style: None, composition_target: false,
-                            });
+                            }));
                         }
                     }
                 };
@@ -253,7 +253,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                     let r_px = [x0 + glide[0], ry + glide[1], box_w, rule_h];
                     let c = scale_color_alpha(rich_style.quote_bar, o);
                     if c.a > 0.0005 && r_px[2] > 0.0 && r_px[3] > 0.0 {
-                        rec.push(PaintCommand::Fill {
+                        rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                             element_index: Some(i),
                             key: key.clone(),
                             role: "block_background",
@@ -261,7 +261,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                             color: c,
                             text_line_index: None,
                             text_bytes: None, decoration_style: None, composition_target: false,
-                        });
+                        }));
                     }
                 };
                 let mut had_lines = false;
@@ -394,7 +394,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                         if let Some(div_x_px) = geom.divider_x && dc.a > 0.0005 && bg_h > 0.0 {
                             let dx = origin[0] + div_x_px * tk;
                             let dx = if tk == 1.0 { dx.round() } else { dx };
-                            rec.push(PaintCommand::Fill {
+                            rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                                 element_index: Some(i),
                                 key: key.clone(),
                                 role: "block_background",
@@ -402,7 +402,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                                 color: dc,
                                 text_line_index: None,
                                 text_bytes: None, decoration_style: None, composition_target: false,
-                            });
+                            }));
                         }
                         for (baseline_y, line_idx, num) in nums {
                             if baseline_y + glide[1] + cull_pad < clip[1] || baseline_y + glide[1] - cull_pad > clip[3] {
@@ -536,7 +536,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                     let c = scale_color_alpha(bg, o);
                     if c.a > 0.0005 {
                         let r_px = [x0 - ox + glide[0], top + glide[1], box_w + 2.0 * ox, height];
-                        rec.push(PaintCommand::Fill {
+                        rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                             element_index: Some(i),
                             key: key.clone(),
                             role: "line_fill",
@@ -544,7 +544,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                             color: c,
                             text_line_index: None,
                             text_bytes: None, decoration_style: None, composition_target: false,
-                        });
+                        }));
                     }
                 }
             }
@@ -612,7 +612,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                 if fc.a > 0.0005 {
                     let (raw_s, raw_e) = (d.start_byte as usize, (d.end_byte as usize).max(d.start_byte as usize));
                     let text_bytes = unelided_display.map_or(raw_s..raw_e, |s| super::clamp_utf8_range(s, raw_s, raw_e));
-                    rec.push(PaintCommand::Fill {
+                    rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                         element_index: Some(i),
                         key: key.clone(),
                         role,
@@ -622,7 +622,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                         text_bytes: Some(text_bytes),
                         decoration_style,
                         composition_target: false,
-                    });
+                    }));
                 }
                 if let Some((rc, rw)) = d.ring {
                     let bc = scale_color_alpha(rc, o * alpha);
@@ -630,13 +630,13 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                         let widths = d
                             .ring_sides
                             .map_or([rw * tk * inv_s; 4], |sides| sides.map(|w| w * tk * inv_s));
-                        rec.push(PaintCommand::Border {
+                        rec.push(PaintCommand::border(rune_runtime::runtime::paint::build::snapshot::types::PaintBorderFields {
                             element_index: Some(i),
                             shape,
                             widths,
                             color: bc,
                             dash: None,
-                        });
+                        }));
                     }
                 }
             }
@@ -762,11 +762,11 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                 let cap = [at, top + ((row.ch - key.height) * 0.5 * s).round(), cw * s, key.height * s].map(|v| v.round());
                 let (cap_r, cap_fill) = (rect_k(cap), scale_color_alpha(key.fill, alpha));
                 if cap_r[2] > 0.0 && cap_r[3] > 0.0 && cap_fill.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-                    rec.push(PaintCommand::Fill {
+                    rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                         element_index: None, key: None, role: "tooltip_keycap",
                         shape: rounded_box_pt(cap_r, [key.radius * s * k; 4], inv_s),
                         color: cap_fill, text_line_index: None, text_bytes: None, decoration_style: None, composition_target: false,
-                    });
+                    }));
                 }
                 match cap_item {
                     TipCap::Text(label, layout, _) => {

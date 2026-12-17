@@ -442,6 +442,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
                 | PaintCommand::PushClip(_)
                 | PaintCommand::PushOpacityGroup(_)
                 | PaintCommand::Pop => {}
+                _ => {}
             }
         }
         if untinted_media {
@@ -479,6 +480,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
                 | PaintCommand::PushClip(_)
                 | PaintCommand::PushOpacityGroup(_)
                 | PaintCommand::Pop => {}
+                _ => {}
             }
         }
         if untinted_media {

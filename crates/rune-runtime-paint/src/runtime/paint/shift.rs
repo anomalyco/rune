@@ -33,6 +33,7 @@ use crate::runtime::rect::{inset_edge, union};
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use siblings::{reset_shifted_sibling_bulk_copy_stats, shifted_sibling_bulk_copy_stats};
 #[cfg(any(test, feature = "test-helpers"))]
+#[allow(unused_imports)]
 use super::reclip::{near_coord, near_rect};
 
 #[doc(hidden)] pub const ANY_SEEN: u16 = 1 << 0;

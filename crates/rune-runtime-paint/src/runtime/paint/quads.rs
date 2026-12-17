@@ -9,6 +9,7 @@ use crate::text::LayoutId;
     GlideKey, GlyphQuad, QuadStyle, band_pen_metrics_in_x, quantize_glide, quarter_pens_mode,
 };
 #[cfg(any(test, feature = "test-helpers"))]
+#[allow(unused_imports)]
 use packed::{
     MAX_EXTRA_STYLES, band_pen_metrics, valid_axis_delta_for_test, x_half_dist_for_test,
     y_half_dist_for_test,

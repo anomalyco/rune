@@ -275,7 +275,7 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
                 } else {
                     0..0
                 };
-                rec.push(PaintCommand::Text(PaintTextRun {
+                rec.push(PaintCommand::Text(PaintTextRun::from_fields(rune_runtime::runtime::paint::build::snapshot::types::PaintTextRunFields {
                     element_index,
                     key: key.clone(),
                     line_index,
@@ -294,7 +294,7 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
                     placeholder,
                     marker,
                     clusters: std::mem::take(clusters),
-                }));
+                })));
                 *cur_start = usize::MAX;
                 *cur_end = 0;
             };

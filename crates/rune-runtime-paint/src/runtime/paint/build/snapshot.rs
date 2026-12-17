@@ -123,10 +123,10 @@ impl SnapshotRecorder {
 
     #[inline]
     #[doc(hidden)] pub fn warn(&mut self, feature: &'static str, key: Option<&str>) {
-        self.diagnostics.push(UnsupportedPaint {
+        self.diagnostics.push(UnsupportedPaint::from_fields(rune_runtime::runtime::paint::build::snapshot::types::UnsupportedPaintFields {
             feature,
             element_key: key.map(str::to_owned),
-        });
+        }));
     }
 }
 
@@ -389,19 +389,20 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
                     | PaintCommand::PushClip(_)
                     | PaintCommand::PushOpacityGroup(_)
                     | PaintCommand::Pop => {}
+                    _ => {}
                 }
             }
         }
-        let snapshot = FrameSnapshot {
+        let snapshot = FrameSnapshot::from_fields(rune_runtime::runtime::paint::build::snapshot::types::FrameSnapshotFields {
             viewport: [guard.core.viewport.0, guard.core.viewport.1],
             device_scale: guard.core.env.scale,
             clear_color: guard.core.snapshot_clear_color(),
             srgb_blend: guard.core.paint.srgb_blend,
             commands: rec.commands,
             diagnostics: rec.diagnostics,
-        };
+        });
         drop(guard);
-        SnapshotFrame { animating, snapshot }
+        SnapshotFrame::from_fields(rune_runtime::runtime::paint::build::snapshot::types::SnapshotFrameFields { animating, snapshot })
     }
 
     #[inline]
@@ -456,7 +457,7 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
             }
             let fc = scale_color_alpha(fill, alpha);
             if shape.rect[2] > 0.0 && shape.rect[3] > 0.0 && fc.a > 0.0005 {
-                rec.push(PaintCommand::Fill {
+                rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
                     element_index: None,
                     key: None,
                     role: "tooltip",
@@ -466,18 +467,18 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
                     text_bytes: None,
                     decoration_style: None,
                     composition_target: false,
-                });
+                }));
             }
             if let Some((rw, rc)) = ring {
                 let bc = scale_color_alpha(rc, alpha);
                 if rw > 0.0 && bc.a > 0.0005 {
-                    rec.push(PaintCommand::Border {
+                    rec.push(PaintCommand::border(rune_runtime::runtime::paint::build::snapshot::types::PaintBorderFields {
                         element_index: None,
                         shape,
                         widths: [rw; 4],
                         color: bc,
                         dash: None,
-                    });
+                    }));
                 }
             }
             if has_arrow || has_content {

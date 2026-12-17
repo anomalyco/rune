@@ -94,20 +94,20 @@ impl PaintStateBuildSnapshotStubExt for paint_state::PaintState {
 impl PaintBuildSnapshotStubCoreExt for RuntimeCore {
     fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame {
         let animating = self.frame(app, dt);
-        SnapshotFrame {
+        SnapshotFrame::from_fields(rune_runtime::runtime::paint::build::snapshot::types::SnapshotFrameFields {
             animating,
-            snapshot: FrameSnapshot {
+            snapshot: FrameSnapshot::from_fields(rune_runtime::runtime::paint::build::snapshot::types::FrameSnapshotFields {
                 viewport: [self.viewport.0, self.viewport.1],
                 device_scale: self.env.scale,
                 clear_color: Color::TRANSPARENT,
                 srgb_blend: self.paint.srgb_blend,
                 commands: Vec::new(),
-                diagnostics: vec![UnsupportedPaint {
+                diagnostics: vec![UnsupportedPaint::from_fields(rune_runtime::runtime::paint::build::snapshot::types::UnsupportedPaintFields {
                     feature: "headless",
                     element_key: None,
-                }],
-            },
-        }
+                })],
+            }),
+        })
     }
 
     #[inline]
