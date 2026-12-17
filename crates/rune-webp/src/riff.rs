@@ -252,6 +252,7 @@ pub(crate) fn parse_container<'a>(
     match &first.fourcc {
         b"VP8 " => {
             let hdr = vp8::parse_header(first.payload, limits)?;
+            drain_simple_trailing(&mut iter, &mut budget)?;
             Ok(ParsedWebp {
                 info: WebpInfo {
                     width: hdr.width,
@@ -270,6 +271,7 @@ pub(crate) fn parse_container<'a>(
         }
         b"VP8L" => {
             let hdr = vp8l::parse_header(first.payload, limits)?;
+            drain_simple_trailing(&mut iter, &mut budget)?;
             Ok(ParsedWebp {
                 info: WebpInfo {
                     width: hdr.width,
@@ -289,6 +291,18 @@ pub(crate) fn parse_container<'a>(
         b"VP8X" => parse_extended(first.payload, body, iter.pos, limits, budget, include_metadata),
         _ => Err(WebpError::InvalidChunk),
     }
+}
+
+fn drain_simple_trailing(
+    iter: &mut ChunkIter<'_>,
+    budget: &mut ChunkBudget,
+) -> Result<(), WebpError> {
+    while let Some(chunk) = iter.next_chunk(budget)? {
+        if matches!(&chunk.fourcc, b"VP8 " | b"VP8L" | b"VP8X" | b"ALPH" | b"ANIM" | b"ANMF") {
+            return Err(WebpError::InvalidChunk);
+        }
+    }
+    Ok(())
 }
 
 fn parse_extended<'a>(

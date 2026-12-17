@@ -348,3 +348,190 @@ fn truncated_large_headers_and_meta_groups_fail_before_large_allocations() {
     assert_eq!(dec_lim.next_composited(AlphaMode::Straight), None);
     assert_eq!(dec_lim.next_frame(), None);
 }
+
+/// Multi-partition `VP8 ` keyframes ignore empty partitions past `mb_h` and defer empty active
+/// partitions when `mb_no_skip_coeff` is set, while still rejecting empty active partitions before
+/// plane allocation when `mb_no_skip_coeff` is clear or when a non-skipped macroblock reads one.
+#[test]
+fn vp8_multipartition_unused_and_all_skipped_empty_partitions_decode() {
+    let def = DecodeLimits::default();
+    let unlim = DecodeLimits::unlimited();
+    // Minimal 2-partition (log2_parts = 1) VP8 partition-0 payloads: seg = 0, lf_level = 0,
+    // lf_delta = 0, y_ac_qi = 0, no quant deltas, no coeff-prob updates, DC_PRED for Y/UV.
+    // 1 MB, mb_no_skip_coeff = false:
+    let p0_no_skip: &[u8] = &[0, 1, 0, 0, 0, 13, 192];
+    // 2 MBs, mb_no_skip_coeff = true (prob_skip_false = 128), skip flags per row:
+    let p0_skip_ft: &[u8] = &[0, 1, 0, 0, 0, 36, 71, 174, 0];
+    let p0_skip_tf: &[u8] = &[0, 1, 0, 0, 0, 36, 83, 32, 0];
+    let p0_skip_tt: &[u8] = &[0, 1, 0, 0, 0, 36, 83, 174, 0];
+    // All-EOB token partition for one DC_PRED macroblock (Y2 + 16 Y + 4 U + 4 V).
+    let eob: &[u8] = &[0, 0, 0, 0];
+
+    let make_vp8_2part = |w: u16, h: u16, part0: &[u8], tok0: &[u8], tok1: &[u8]| -> Vec<u8> {
+        let mut chunk = Vec::with_capacity(10 + part0.len() + 3 + tok0.len() + tok1.len());
+        let tag = ((part0.len() as u32) << 5) | (1 << 4);
+        chunk.extend_from_slice(&tag.to_le_bytes()[..3]);
+        chunk.extend_from_slice(&[0x9d, 0x01, 0x2a]);
+        chunk.extend_from_slice(&w.to_le_bytes());
+        chunk.extend_from_slice(&h.to_le_bytes());
+        chunk.extend_from_slice(part0);
+        chunk.extend_from_slice(&(tok0.len() as u32).to_le_bytes()[..3]);
+        chunk.extend_from_slice(tok0);
+        chunk.extend_from_slice(tok1);
+        wrap_riff(&[(b"VP8 ", &chunk)])
+    };
+
+    // DC_PRED with no borders or residuals yields Y=U=V=128 -> BT.601 RGB = 130.
+    let gray_16x16 = [130u8, 130, 130, 255].repeat(16 * 16);
+    let gray_16x32 = [130u8, 130, 130, 255].repeat(16 * 32);
+
+    // 16x16 (mb_h = 1): partition 1 is unused and may be empty even without mb_no_skip_coeff.
+    let unused = decode_rgba8(&make_vp8_2part(16, 16, p0_no_skip, eob, &[]), def).unwrap();
+    assert_eq!(unused.info.dimensions(), (16, 16));
+    assert_eq!(unused.pixels, gray_16x16);
+
+    // Empty active partition without mb_no_skip_coeff fails immediately (including huge frames).
+    assert_eq!(
+        decode_rgba8(&make_vp8_2part(16, 16, p0_no_skip, &[], eob), def),
+        Err(WebpError::UnexpectedEof)
+    );
+    assert_eq!(
+        decode_rgba8(&make_vp8_2part(16, 32, p0_no_skip, eob, &[]), def),
+        Err(WebpError::UnexpectedEof)
+    );
+    assert_eq!(
+        decode_rgba8(&make_vp8_2part(16_383, 16_383, p0_no_skip, eob, &[]), unlim),
+        Err(WebpError::UnexpectedEof)
+    );
+    assert_eq!(
+        decode_rgba8(&make_vp8_2part(16_383, 16_383, p0_no_skip, &[], &[]), unlim),
+        Err(WebpError::UnexpectedEof)
+    );
+
+    // 16x32 (mb_h = 2) with mb_no_skip_coeff = true: all-skipped partitions may be empty.
+    let empty: &[u8] = &[];
+    for (part0, tok0, tok1) in [
+        (p0_skip_ft, eob, empty),
+        (p0_skip_tf, empty, eob),
+        (p0_skip_tt, empty, empty),
+    ] {
+        let dec = decode_rgba8(&make_vp8_2part(16, 32, part0, tok0, tok1), def).unwrap();
+        assert_eq!(dec.info.dimensions(), (16, 32));
+        assert_eq!(dec.pixels, gray_16x32);
+    }
+
+    // Reading a non-skipped macroblock from an empty partition returns UnexpectedEof.
+    assert_eq!(
+        decode_rgba8(&make_vp8_2part(16, 32, p0_skip_ft, &[], &[]), def),
+        Err(WebpError::UnexpectedEof)
+    );
+    assert_eq!(
+        decode_rgba8(&make_vp8_2part(16, 32, p0_skip_tf, &[], &[]), def),
+        Err(WebpError::UnexpectedEof)
+    );
+}
+
+/// Simple `VP8 ` and `VP8L` containers drain trailing RIFF chunks through the shared chunk
+/// budget, skipping unknown chunks while rejecting truncated chunks, bad odd padding, and
+/// duplicate or extended/animation WebP chunks.
+#[test]
+fn simple_webp_validates_trailing_chunks_budget_padding_and_duplicates() {
+    let lim = DecodeLimits::default();
+    let solid_vp8 = unhex(VEC_VP8_SOLID);
+    let vp8_len = u32::from_le_bytes(solid_vp8[16..20].try_into().unwrap()) as usize;
+    let vp8_payload = &solid_vp8[20..20 + vp8_len];
+    let vp8l_payload = make_vp8l_chunk(1, 1, false, &encode_vp8l_solid_payload(5, 6, 7, 255));
+
+    let build_raw_tail = |first_cc: &[u8; 4], first_pay: &[u8], tail: &[u8]| -> Vec<u8> {
+        let mut body = b"WEBP".to_vec();
+        body.extend_from_slice(first_cc);
+        body.extend_from_slice(&(first_pay.len() as u32).to_le_bytes());
+        body.extend_from_slice(first_pay);
+        if first_pay.len() & 1 == 1 {
+            body.push(0);
+        }
+        body.extend_from_slice(tail);
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    };
+
+    for (first_cc, first_pay) in [(b"VP8 ", vp8_payload), (b"VP8L", vp8l_payload.as_slice())] {
+        let with_unknown = wrap_riff(&[(first_cc, first_pay), (b"JUNK", b"ab"), (b"SKIP", b"xyz")]);
+        let info = decode_info(&with_unknown, lim.with_max_chunks(3)).unwrap();
+        assert!(info.icc_profile.is_none());
+        assert!(info.exif.is_none());
+        assert!(decode_rgba8(&with_unknown, lim.with_max_chunks(3)).is_ok());
+
+        // Trailing chunks count toward max_chunks (1 image chunk + 2 unknown chunks = 3).
+        assert_eq!(
+            decode_info(&with_unknown, lim.with_max_chunks(2)),
+            Err(WebpError::TooManyChunks { max: 2 })
+        );
+        assert_eq!(
+            decode_rgba8(&with_unknown, lim.with_max_chunks(2)),
+            Err(WebpError::TooManyChunks { max: 2 })
+        );
+
+        let bad_tails: [(&[u8], WebpError); 4] = [
+            (b"JUNK\x01\x00\x00\x00x", WebpError::UnexpectedEof),
+            (b"JUNK\x01\x00\x00\x00x\x01", WebpError::InvalidChunk),
+            (b"JUNK\x00\x00", WebpError::UnexpectedEof),
+            (b"JUNK\x04\x00\x00\x00ab", WebpError::UnexpectedEof),
+        ];
+        for (tail, expected) in bad_tails {
+            let raw = build_raw_tail(first_cc, first_pay, tail);
+            assert_eq!(decode_info(&raw, lim), Err(expected));
+            assert_eq!(decode_rgba8(&raw, lim), Err(expected));
+        }
+
+        for forbidden in [b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF"] {
+            let dup = wrap_riff(&[(first_cc, first_pay), (forbidden, b"abcd")]);
+            assert_eq!(decode_info(&dup, lim), Err(WebpError::InvalidChunk));
+            assert_eq!(decode_rgba8(&dup, lim), Err(WebpError::InvalidChunk));
+        }
+
+        // Forbidden chunks appearing after a valid unknown chunk are still rejected.
+        let after_junk = wrap_riff(&[(first_cc, first_pay), (b"JUNK", b"ab"), (b"ALPH", b"abcd")]);
+        assert_eq!(decode_info(&after_junk, lim), Err(WebpError::InvalidChunk));
+    }
+
+    let with_junk_vp8l = wrap_riff(&[(b"VP8L", &vp8l_payload), (b"JUNK", b"z")]);
+    assert_eq!(decode_rgba8(&with_junk_vp8l, lim).unwrap().pixels, [5, 6, 7, 255]);
+}
+
+/// `ALPH` rejects non-zero reserved bits (7..=6) and preprocessing values above 1 with
+/// `InvalidAlpha`, while continuing to accept preprocessing 0 and 1.
+#[test]
+fn alph_rejects_reserved_and_invalid_preprocessing_bits() {
+    let lim = DecodeLimits::default();
+    let solid_vp8 = unhex(VEC_VP8_SOLID);
+    let vp8_len = u32::from_le_bytes(solid_vp8[16..20].try_into().unwrap()) as usize;
+    let vp8_payload = &solid_vp8[20..20 + vp8_len];
+    let vp8x = make_vp8x(1 << 4, 16, 16);
+
+    for rsv in 0..=3u8 {
+        for prep in 0..=3u8 {
+            let mut alph = [200u8; 257];
+            alph[0] = (rsv << 6) | (prep << 4);
+            let webp = wrap_riff(&[(b"VP8X", &vp8x), (b"ALPH", &alph), (b"VP8 ", vp8_payload)]);
+            if rsv != 0 || prep > 1 {
+                assert_eq!(
+                    decode_rgba8(&webp, lim),
+                    Err(WebpError::InvalidAlpha),
+                    "rsv={rsv} prep={prep}"
+                );
+            } else {
+                let dec = decode_rgba8(&webp, lim).unwrap();
+                assert!(dec.pixels.chunks_exact(4).all(|px| px[3] == 200), "rsv={rsv} prep={prep}");
+            }
+        }
+    }
+
+    // Invalid header flags fail with InvalidAlpha before unsupported compression or truncation.
+    for bad in [&[0x22u8; 257][..], &[0x42u8; 257][..], &[0x40u8][..], &[0x30u8][..]] {
+        let webp = wrap_riff(&[(b"VP8X", &vp8x), (b"ALPH", bad), (b"VP8 ", vp8_payload)]);
+        assert_eq!(decode_rgba8(&webp, lim), Err(WebpError::InvalidAlpha));
+    }
+}
