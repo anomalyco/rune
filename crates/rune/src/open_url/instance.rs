@@ -666,12 +666,9 @@ extern "C" fn register_window_shell_hooks_bootstrap_ctor() {
 // SAFETY: ELF `.init_array` holds C-ABI function pointers invoked when the binary or shared
 // library loads (before `main`). `register_bootstrap` only stores a static `fn` pointer into an
 // uncontended `OnceLock` slot with zero heap allocation, TLS, or OS syscalls.
-#[cfg(any(
-    all(
-        unix,
-        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-    ),
-    all(target_os = "windows", not(target_env = "msvc")),
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
 ))]
 #[allow(unsafe_code)]
 #[used]
@@ -689,9 +686,10 @@ static REGISTER_WINDOW_SHELL_HOOKS_BOOTSTRAP: extern "C" fn() =
 static REGISTER_WINDOW_SHELL_HOOKS_BOOTSTRAP: extern "C" fn() =
     register_window_shell_hooks_bootstrap_ctor;
 
-// SAFETY: PE/COFF `.CRT$XCU` holds C-ABI static initializer pointers invoked by the MSVC CRT
-// before `main`. `register_bootstrap` only stores a static `fn` pointer into a `OnceLock` slot.
-#[cfg(all(target_os = "windows", target_env = "msvc"))]
+// SAFETY: PE/COFF `.CRT$XCU` holds C-ABI static initializer pointers invoked by the Windows CRT
+// (both MSVC and GNU/MinGW) before `main`, matching `rune-window/src/win32/event_loop.rs`.
+// `register_bootstrap` only stores a static `fn` pointer into a `OnceLock` slot.
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 #[used]
 #[unsafe(link_section = ".CRT$XCU")]
