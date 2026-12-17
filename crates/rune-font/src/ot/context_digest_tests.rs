@@ -328,6 +328,8 @@ fn shape_plan_deduplicates_digests_by_lookup_index() {
 #[test]
 fn inter_regular_parity_and_buffer_bytes() {
     let font = FontRef::from_data(INTER_REGULAR).unwrap();
+    let data = ShaperData::new(&font);
+    let shaper = data.shaper(&font).build();
     let long_prose = format_row("The quick brown fox jumps over the lazy dog. ", "");
     let long_accent = format_row("words here. ", "caf\u{00E9} end.");
     let long_decomp = format_row("words here. ", "cafe\u{0301} end.");
@@ -344,15 +346,45 @@ fn inter_regular_parity_and_buffer_bytes() {
     ];
 
     for dir in [Direction::Ltr, Direction::Rtl] {
-        let plan_fast = ShapePlan::new(&font, tags::LATN, None, dir, &[], &[]).unwrap();
+        let plan_fast = ShapePlan::for_shaper(&shaper, dir, Some(tags::LATN), None, &[]).unwrap();
         assert!(plan_fast.gsub_digests.len() >= 1);
+        assert!(
+            plan_fast
+                .gsub_digests
+                .for_view(TableView::new(&font, Some(&data)))
+                .len()
+                >= 1
+        );
+        assert!(plan_fast.gsub_digests.for_view(TableView::new(&font, None)).is_empty());
         let mut plan_plain = plan_fast.clone();
         clear_gsub_digests(&mut plan_plain);
         assert_eq!(plan_plain.gsub_digests.len(), 0);
 
+        let mut ub_fast = UnicodeBuffer::new();
+        let mut ub_plain = UnicodeBuffer::new();
         let mut buf_fast = ShapeBuffer::new();
         let mut buf_plain = ShapeBuffer::new();
         for text in samples {
+            for (i, ch) in text.char_indices() {
+                ub_fast.add(ch, i as u32);
+                ub_plain.add(ch, i as u32);
+            }
+            let gb_fast = shaper.shape(ub_fast, ShapeOptions::new().plan(Some(&plan_fast)));
+            let gb_plain = shaper.shape(ub_plain, ShapeOptions::new().plan(Some(&plan_plain)));
+            assert_eq!(gb_fast.glyph_infos(), gb_plain.glyph_infos(), "dir={dir:?} text={text:?}");
+            assert_eq!(
+                gb_fast.glyph_positions(),
+                gb_plain.glyph_positions(),
+                "dir={dir:?} text={text:?}"
+            );
+            assert_eq!(
+                gb_fast.allocated_bytes(),
+                gb_plain.allocated_bytes(),
+                "dir={dir:?} text={text:?}"
+            );
+            ub_fast = gb_fast.clear();
+            ub_plain = gb_plain.clear();
+
             plan_fast.shape(&font, text, &[], &mut buf_fast).unwrap();
             plan_plain.shape(&font, text, &[], &mut buf_plain).unwrap();
             assert_eq!(buf_fast.glyphs(), buf_plain.glyphs(), "dir={dir:?} text={text:?}");
@@ -424,10 +456,12 @@ fn mismatched_font_skips_cached_gsub_digests() {
 
         let data_a = ShaperData::new(&font_a);
         let data_b = ShaperData::new(&font_b);
-        assert_eq!(plan_a.gsub_digests.for_view(TableView::new(&font_a, None), 2).len(), 1);
-        assert!(plan_a.gsub_digests.for_view(TableView::new(&font_b, None), 2).is_empty());
-        assert_eq!(plan_a.gsub_digests.for_view(TableView::new(&font_a, Some(&data_a)), 1).len(), 1);
-        assert!(plan_a.gsub_digests.for_view(TableView::new(&font_b, Some(&data_b)), 1).is_empty());
+        // Uncached views skip digests in O(1) without re-hashing GSUB; cached ShaperData views
+        // activate digests only when the full-table fingerprint matches.
+        assert!(plan_a.gsub_digests.for_view(TableView::new(&font_a, None)).is_empty());
+        assert!(plan_a.gsub_digests.for_view(TableView::new(&font_b, None)).is_empty());
+        assert_eq!(plan_a.gsub_digests.for_view(TableView::new(&font_a, Some(&data_a))).len(), 1);
+        assert!(plan_a.gsub_digests.for_view(TableView::new(&font_b, Some(&data_b))).is_empty());
 
         let (mut buf_mismatch, mut buf_expected) = (ShapeBuffer::new(), ShapeBuffer::new());
         plan_a.shape(&font_b, "ab", &[], &mut buf_mismatch).unwrap();
@@ -436,15 +470,25 @@ fn mismatched_font_skips_cached_gsub_digests() {
         assert_eq!(buf_mismatch.glyphs()[0].gid, GlyphId(1));
         assert_eq!(buf_mismatch.glyphs()[1].gid, GlyphId(5));
 
-        let mut ub = UnicodeBuffer::new();
-        ub.add('a', 0);
-        ub.add('b', 1);
-        let gb = data_b
+        let mut ub_a = UnicodeBuffer::new();
+        ub_a.add('a', 0);
+        ub_a.add('b', 1);
+        let gb_a = data_a
+            .shaper(&font_a)
+            .build()
+            .shape(ub_a, ShapeOptions::new().plan(Some(&plan_a)));
+        assert_eq!(gb_a.glyph_infos()[0].glyph_id, 4);
+        assert_eq!(gb_a.glyph_infos()[1].glyph_id, 2);
+
+        let mut ub_b = gb_a.clear();
+        ub_b.add('a', 0);
+        ub_b.add('b', 1);
+        let gb_b = data_b
             .shaper(&font_b)
             .build()
-            .shape(ub, ShapeOptions::new().plan(Some(&plan_a)));
-        assert_eq!(gb.glyph_infos()[0].glyph_id, 1);
-        assert_eq!(gb.glyph_infos()[1].glyph_id, 5);
+            .shape(ub_b, ShapeOptions::new().plan(Some(&plan_a)));
+        assert_eq!(gb_b.glyph_infos()[0].glyph_id, 1);
+        assert_eq!(gb_b.glyph_infos()[1].glyph_id, 5);
     }
 }
 

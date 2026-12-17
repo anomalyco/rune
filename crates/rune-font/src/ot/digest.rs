@@ -145,7 +145,6 @@ impl FirstGlyphDigest {
 }
 
 const MAX_GSUB_HASH_BYTES: usize = 2 * 1024 * 1024;
-const MAX_UNCACHED_HASH_BYTES_PER_GLYPH: usize = 8192;
 
 /// Deterministic 128-bit full-table content fingerprint of a `GSUB` table plus its byte length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,41 +241,18 @@ impl GsubDigests {
         })
     }
 
-    /// Returns the digest table when `tv`'s full `GSUB` fingerprint matches; otherwise returns
-    /// `&[]` so lookup execution falls back cleanly to the unfiltered matcher.
+    /// Returns the digest table when `tv` carries a [`crate::ShaperData`] whose cached full-table
+    /// `GSUB` fingerprint matches; otherwise returns `&[]` in `O(1)` time so lookup execution
+    /// falls back cleanly to the unfiltered matcher without re-hashing `GSUB` per call.
     ///
-    /// When [`crate::ShaperData`] is attached, this is an `O(1)` comparison against its cached
-    /// single-face `gsub_sig`. Without `ShaperData`, the full `GSUB` slice is hashed only when its
-    /// length is amortized by `glyph_count` (and capped at [`MAX_GSUB_HASH_BYTES`]).
+    /// Callers reusing a [`crate::ShapePlan`] across runs should shape via [`crate::Shaper`]
+    /// (backed by a cached [`crate::ShaperData`]) to enable digest filtering; uncached
+    /// [`crate::ShapePlan::shape`] / [`crate::ShapePlan::shape_scaled`] calls skip digests.
     #[inline]
-    pub(crate) fn for_view(&self, tv: TableView<'_>, glyph_count: usize) -> &[FirstGlyphDigest] {
-        if self.entries.is_empty() {
-            return &[];
-        }
-        let Some(expected) = self.sig else {
-            return &[];
-        };
-        let actual = if let Some(data) = tv.data {
-            data.gsub_sig
-        } else {
-            let max_bytes = glyph_count
-                .saturating_mul(MAX_UNCACHED_HASH_BYTES_PER_GLYPH)
-                .min(MAX_GSUB_HASH_BYTES);
-            if expected.length as usize > max_bytes {
-                return &[];
-            }
-            let Some(raw) = tv.font.table_data(tags::GSUB) else {
-                return &[];
-            };
-            if raw.len() != expected.length as usize {
-                return &[];
-            }
-            hash_gsub(raw)
-        };
-        if actual == Some(expected) {
-            &self.entries
-        } else {
-            &[]
+    pub(crate) fn for_view(&self, tv: TableView<'_>) -> &[FirstGlyphDigest] {
+        match (self.sig, tv.data) {
+            (Some(expected), Some(data)) if data.gsub_sig == Some(expected) => &self.entries,
+            _ => &[],
         }
     }
 
